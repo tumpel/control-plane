@@ -42,15 +42,15 @@ These findings drive the decisions. The appendix holds the source for each.
 
 5. Turns. tumpel/deploy adds `MistralAgent` to `HARNESS_RUNS`: protocol `PromptOnStdin`, binary `vibe`, flags `-p --output streaming --auto-approve --trust`. Fixed variables: `VIBE_ENABLE_UPDATE_CHECKS=false`, `VIBE_TERMINAL_KEY=tumpel` and `PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring`. `PromptOnStdin` adds `--model` and, from the second turn, `--continue`, in the working directory `/root/workspace`. A turn ends Completed on exit 0 and HarnessExited otherwise. `goals` is false, because Vibe has no goals in `-p`. `compactTranscript` is false.
 
-6. Turn output scrubbing. The guest replaces every value of the turn's credential variables with `[credential]` in each stdout line before it forwards the line, and in the stderr tail and every failure detail before it sends them. Failure details keep their existing bounds. It matches values, so it covers every harness alike. It ships in the same guest protocol version as decision 9.
+6. Turn output scrubbing. The guest replaces every nonempty value of the turn's credential variables with `[credential]` in each stdout line before it forwards the line, and in the stderr tail and every failure detail before it sends them. Failure details keep their existing bounds. It matches values, so it covers every harness alike. It ships in the same guest protocol version as decision 9.
 
 7. Setup flow. `ClaudeSetupHarness` gains `MistralAgent`, and `ClaudeSetupMember` gains `MISTRAL_API_KEY`. `SETUP_CREDENTIALS.MistralAgent` is the ApiKey `MISTRAL_API_KEY` for Mistral. Each entry gets two fields. `takesCode` is false for Codex and Mistral Vibe and decides whether a code is accepted and whether Stored completes from AwaitingCode. `noCodeRefusal` holds the refusal copy: Codex keeps "open its signInUrl and enter its userCode there", and Mistral Vibe gets "open its signInUrl and approve the sign-in there; the setup finishes by itself". The AwaitingCode timeout copy splits the same way. The code deadline is the shorter of `claudeSetupCodeBudgetSeconds` and `VIBE_SIGN_IN_SECONDS`, a constant set from the attempt lifetime E2 records, as Gemini's 300 seconds is. The URL frame carries no deadline.
 
-   An ApiKey has no expiry, so the write and Completed contract changes. A Mistral Vibe `ClaudeSetupTokenWrite` must omit `expiresAt`, and one that carries it is refused and fails the setup TokenNotStored. The Stored path writes the member with no expiry and leaves `claude_setups.expires_at` NULL. `ClaudeSetupCompleted.expiresAt` becomes optional, absent when the member is an ApiKey. The dashboard and the CLI release that read a Completed without `expiresAt` ship before the control plane serves one.
+   An ApiKey has no expiry, so the write and Completed contract changes. A Mistral Vibe `ClaudeSetupTokenWrite` must omit `expiresAt`, and one that carries it is refused and fails the setup TokenNotStored. `replaceCredentialMember` takes an expiry or none. With none, for an ApiKey, it still deletes the member's rows from `secret_expiries`, `secret_credentials` and `secret_values`, inserts the credential and its sealed value, and skips the `secret_expiries` insert, whose `expires_at` is NOT NULL. This all runs inside the existing completion transaction. The Stored path leaves `claude_setups.expires_at` SQL NULL. `ClaudeSetupCompleted.expiresAt` becomes optional, and `statusOf` leaves the field out when the row holds NULL, so no response carries `expiresAt: null`. The dashboard and the CLI release that read a Completed without `expiresAt` ship before the control plane serves one.
 
 8. Replacing a credential. The setup reuses the existing conflict rule. A start fails 409 OtherCredential, and the token write fails TokenNotStored, when the set holds a Mistral credential under another name. A set that holds a pasted `MISTRAL_API_KEY` holds the same member, so the write replaces it in the transaction that completes the setup, as `replaceCredentialMember` does today.
 
-9. Guest. A `MistralAgent` image starts `vibe-acp` from beside the harness binary, with the image environment and `PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring`. It sends `initialize` with the client meta flag `browser-auth-delegated` and reads replies by request id until the matching one arrives. It sends `authenticate` with action `start` and sends `GuestClaudeSetupUrl` with `signInUrl` and no user code. It sends `complete` with the `attemptId` and waits. On `status` completed with `persistResult` completed, it reads `MISTRAL_API_KEY` from `~/.vibe/.env`, POSTs it as a `ClaudeSetupTokenWrite` without `expiresAt`, unlinks the file and sends `GuestClaudeSetupStored`. An unlink failure after a successful POST still sends Stored, because the secret set already holds the key. A POST error unlinks the file and sends `GuestClaudeSetupFailed` TokenNotStored.
+9. Guest. A `MistralAgent` image starts `vibe-acp` from beside the harness binary, with the image environment and `PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring`. It sends `initialize` with the client meta flag `browser-auth-delegated` and reads replies by request id until the matching one arrives. It sends `authenticate` with action `start` and sends `GuestClaudeSetupUrl` with `signInUrl` and no user code. It sends `complete` with the `attemptId` and waits. On `status` completed with `persistResult` completed, it reads the `MISTRAL_API_KEY` line of `~/.vibe/.env` and decodes it as python-dotenv does. Vibe writes it with `set_key`, which single-quotes the value by default. A single-quoted value unescapes `\\` and `\'`, a double-quoted value unescapes dotenv's escapes, and a bare value stands as written. A missing line, an empty decoded value or a value that does not decode fails the setup TokenNotStored with the detail "Mistral Vibe stored no key the box can read." and sends nothing. Otherwise the guest POSTs the decoded key as a `ClaudeSetupTokenWrite` without `expiresAt`, unlinks the file and sends `GuestClaudeSetupStored`. An unlink failure after a successful POST still sends Stored, because the secret set already holds the key. A POST error unlinks the file and sends `GuestClaudeSetupFailed` TokenNotStored.
 
    Failures map to the guest enum, with fixed text in place of Mistral's answer:
 
@@ -79,8 +79,8 @@ The Vibe sign-in reuses the Claude setup surfaces as Codex uses them: `ClaudeSet
    - When the set holds `MISTRAL_API_KEY`: "Replaces the MISTRAL_API_KEY this set holds."
    - Button "Sign in to Mistral Vibe".
 3. The panel then follows the state table below. `LABELS.MistralAgent` is section "Sign in to Mistral Vibe", saved "Mistral Vibe key saved", restart "Start a new sign-in".
-4. Badge. A refused start shows "Not connected" and takes precedence over "Setting up", even though the flow stays active after the refusal. Otherwise the badge reads "Setting up" while the setup runs, "Connected" on Completed or when the set holds `MISTRAL_API_KEY`, and "Failed" on Failed.
-5. The panel's dismiss button reads "Close", because it closes the panel only. The box stops by itself at its deadline.
+4. Badge. The reused Codex wrapper keeps `flow.active` true after a refused start, so the badge cannot read `flow.active` first. It takes the first rule that holds: the setup read is Completed, "Connected"; the setup read is Failed, "Failed"; the start was refused, "Connected" when the set holds `MISTRAL_API_KEY`, else "Not connected"; `flow.active`, "Setting up"; the set holds `MISTRAL_API_KEY`, "Connected"; otherwise "Not connected".
+5. The panel's dismiss button reads "Close" in every state, passed as `closeLabel`, because it only hides the panel. Under it, while the setup is Starting or AwaitingCode: "Closing this panel does not stop the sign-in. It ends when you approve or when the time runs out."
 6. Completed shows the existing Done button. The set lists `MISTRAL_API_KEY` as "API key", with no expiry.
 
 ### On the phone
@@ -106,7 +106,7 @@ $ tumpel claude-setup get <claudeSetupId>
 2. The person opens `signInUrl` and approves. A code sent anyway is refused with the Mistral Vibe `noCodeRefusal` of decision 7.
 3. Running `get` again shows Completed with `memberName` `MISTRAL_API_KEY` and no `expiresAt`, or Failed with `reason` and `detail`.
 4. Help text. `start`: "Start a box that runs a harness sign-in; read it with get until it shows the sign-in URL." `--harness`: "The harness to sign in to: ClaudeCode (the default), Codex, Gemini or MistralAgent."
-5. MCP. `tumpel_claude_setup_start` gains: "With harness MistralAgent the box runs the pinned Mistral Vibe sign-in: give the person the signInUrl of AwaitingCode to open and approve, with no code to submit, and the box stores the key as the ApiKey MISTRAL_API_KEY."
+5. MCP. `tumpel_claude_setup_start` gains: "With harness MistralAgent the box runs the pinned Mistral Vibe sign-in: give the person the signInUrl of AwaitingCode to open and approve, with no code to submit, and the box stores the key as the ApiKey MISTRAL_API_KEY." `tumpel_claude_setup_get` stops promising `CLAUDE_CODE_OAUTH_TOKEN` and an expiry on every Completed: "memberName is the member the harness wrote; expiresAt is present only for a member that expires."
 
 ### Errors
 
@@ -137,7 +137,7 @@ Superseded, NoHostOnline and RateLimited keep the shared wording, which also cov
 | Setup state | Badge | Element | Copy | Action |
 | ----------- | ----- | ------- | ---- | ------ |
 | Start pending | Setting up | `Status` Waiting | Starting a setup box. Placing a box on one of your hosts. | Close |
-| Start refused | Not connected | `ProblemBlock` | The problem's title, detail and fix | Try again, Add a host on NoHostOnline |
+| Start refused | Not connected, or Connected when the set holds MISTRAL_API_KEY (badge rule 3, ahead of `flow.active`) | `ProblemBlock` | The problem's title, detail and fix | Try again, Add a host on NoHostOnline |
 | Starting | Setting up | `Status` Waiting and `Countdown` | The setup box is booting. The sign-in link shows here as soon as the box prints it. / The sign-in link shows within m:ss. | Close |
 | AwaitingCode | Setting up | Text, link, `Countdown` | Open this link on your phone and approve. This page updates by itself. / the URL / Finish signing in within m:ss. | Close |
 | Minting | Setting up | `Status` Waiting | Not reached: a Mistral Vibe setup completes from AwaitingCode. The shared Minting copy stays. | Close |
@@ -160,14 +160,14 @@ Superseded, NoHostOnline and RateLimited keep the shared wording, which also cov
 
 1. In a setup box the key lives in `vibe-acp`'s memory, the guest's memory and `~/.vibe/.env` on the box's overlay until the guest unlinks it. Decision 9 covers POST errors, unlink failures and the session directory.
 2. The key never appears in a response, a log, the MCP output or a failure detail. Setup details come from the fixed table of decision 9. Turn output and details pass the scrubbing of decision 6.
-3. A turn gets the key only as `MISTRAL_API_KEY` in the harness environment. E8 checks that the overlay a snapshot carries holds no copy. A copy found there blocks the release until a fix removes it.
+3. A turn gets the key only as `MISTRAL_API_KEY` in the harness environment. The release waits for E8's gate to pass. The gate fails on a copy of the key, on a scan error and on a missing input.
 4. The fail keyring backend keeps Vibe from probing D-Bus and from storing the key where the guest cannot read it.
 
 ## Test plan
 
 1. control-plane unit: `advance` for `MistralAgent` refuses a code with its own copy, completes from AwaitingCode on Stored and caps the deadline at `VIBE_SIGN_IN_SECONDS`. Codex keeps its device-code refusal.
-2. control-plane scenarios: a setup that completes with no code and writes `MISTRAL_API_KEY` as an ApiKey with no expiry, replacing a pasted one. A write with `expiresAt` refused. A start refused 409 when the set holds another Mistral member. A session start on `MistralAgent` that selects `MISTRAL_API_KEY`, and ModelUnsupported for an unlisted model. A setup and a session refused NoHostOnline on a host that reports an old guest and on one that reports none.
-3. supervisor: the ACP reader on the replies E2 records, with the key and URL redacted. The answer-to-reason mapping. Scrubbing of a dispatched value from stdout, the stderr tail and a detail. `ChannelHello` carries the range.
+2. control-plane scenarios: a setup that completes with no code and writes `MISTRAL_API_KEY` as an ApiKey with no `secret_expiries` row, replacing a pasted one, and whose Completed read carries no `expiresAt`. A write with `expiresAt` refused. A start refused 409 when the set holds another Mistral member. A session start on `MistralAgent` that selects `MISTRAL_API_KEY`, and ModelUnsupported for an unlisted model. A setup and a session refused NoHostOnline on a host that reports an old guest and on one that reports none.
+3. supervisor: the ACP reader on the replies E2 records, with the key and URL redacted. The answer-to-reason mapping. Scrubbing of a dispatched value from stdout, the stderr tail and a detail, asserting the value is gone and the rest of the text is unchanged, and that an empty value scrubs nothing. Decoding of each quoting `set_key` writes, and TokenNotStored for a missing or empty key. `ChannelHello` carries the range.
 4. deploy: the mounted-layer check of decision 2 runs in every layer build. A wheel with the wrong digest stops the build.
 5. cli and dashboard: `--harness` left out sends no harness. A Completed without `expiresAt` renders. The refused-start badge.
 6. Live, after merge: a phone approval stores the key, and a two-turn session on `mistral-medium-3.5` keeps its context.
@@ -184,41 +184,51 @@ uv tool install --python 3.14 mistral-vibe==3.2.0
 home() { rm -rf "$X/$1" && mkdir -m 700 "$X/$1"; }   # a fresh HOME per experiment
 run() { h=$1; shift; env -i HOME="$X/$h" PATH="$X/vibe/bin:/usr/bin:/bin" TERM=xterm-256color \
   PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring VIBE_ENABLE_UPDATE_CHECKS=false VIBE_TERMINAL_KEY=tumpel "$@"; }
-present() { test -s "$1" && echo "present: $(basename "$1")" || echo "missing: $(basename "$1")"; }
+present() { test -s "$1" || { echo "missing or empty: $(basename "$1")"; return 1; }; echo "present: $(basename "$1")"; }
+# decode the key as python-dotenv does, with the dotenv Vibe wrote it with; prints nothing on failure
+decode() { "$X/vibe/tools/mistral-vibe/bin/python" -I -c 'import sys; from dotenv import dotenv_values; sys.stdout.write(dotenv_values(sys.argv[1]).get("MISTRAL_API_KEY") or "")' "$1"; }
 ```
 
-1. E2, delegated sign-in over ACP. This confirms decision 9's frames and sets `VIBE_SIGN_IN_SECONDS`.
+1. E2, delegated sign-in over ACP. This confirms decision 9's frames and sets `VIBE_SIGN_IN_SECONDS`. Each run gets its own home and reply files.
 
    ```sh
-   home e2; coproc ACP { run e2 vibe-acp 2>"$X/e2.err"; }
-   send() { printf '%s\n' "$1" >&"${ACP[1]}"; }
-   reply() { local line; while IFS= read -r -t "$2" line <&"${ACP[0]}"; do
-       [ "$(jq -r '.id // empty' <<<"$line")" = "$1" ] && { printf '%s\n' "$line" > "$X/r$1.json"; return 0; }; done
-     echo "no reply $1 within $2 s"; return 1; }
-   send '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"_meta":{"browser-auth-delegated":true}}}}'
-   reply 1 30 && jq '[.result.authMethods[].id]' "$X/r1.json"
-   send '{"jsonrpc":"2.0","id":2,"method":"authenticate","params":{"methodId":"browser-auth-delegated","action":"start"}}'
-   reply 2 30 && date -u +%FT%TZ && jq -e '.result._meta["browser-auth-delegated"] | (.attemptId|length>0) and (.signInUrl|length>0) and .expiresAt' "$X/r2.json" \
-     && jq -r '.result._meta["browser-auth-delegated"].expiresAt' "$X/r2.json"
-   jq -r '.result._meta["browser-auth-delegated"].signInUrl' "$X/r2.json" | qrencode -t ansiutf8   # the approver scans it; nothing is kept
-   A=$(jq -r '.result._meta["browser-auth-delegated"].attemptId' "$X/r2.json")
-   send "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"authenticate\",\"params\":{\"methodId\":\"browser-auth-delegated\",\"action\":\"complete\",\"attemptId\":\"$A\"}}"
-   reply 3 900 && jq '.result._meta["browser-auth-delegated"] | {status, persistResult}, .error.message' "$X/r3.json"
-   grep -c '^MISTRAL_API_KEY=' "$X/e2/.vibe/.env"
+   e2() { r=$1; home "$r"; coproc ACP { run "$r" vibe-acp 2>"$X/$r.err"; }
+     send() { printf '%s\n' "$1" >&"${ACP[1]}"; }
+     reply() { local line; while IFS= read -r -t "$2" line <&"${ACP[0]}"; do
+         [ "$(jq -r '.id // empty' <<<"$line")" = "$1" ] && { printf '%s\n' "$line" > "$X/$r-r$1.json"; return 0; }; done
+       echo "no reply $1 within $2 s"; return 1; }
+     M='.result._meta["browser-auth-delegated"]'
+     send '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"_meta":{"browser-auth-delegated":true}}}}'
+     reply 1 30 && jq '[.result.authMethods[].id]' "$X/$r-r1.json" || return 1
+     send '{"jsonrpc":"2.0","id":2,"method":"authenticate","params":{"methodId":"browser-auth-delegated","action":"start"}}'
+     reply 2 30 && date -u +%FT%TZ && jq -e "$M | (.attemptId|length>0) and (.signInUrl|length>0) and (.expiresAt|length>0)" "$X/$r-r2.json" \
+       && jq -r "$M.expiresAt" "$X/$r-r2.json" || return 1
+     jq -r "$M.signInUrl" "$X/$r-r2.json" | qrencode -t ansiutf8   # the approver scans it
+     A=$(jq -r "$M.attemptId" "$X/$r-r2.json")
+     send "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"authenticate\",\"params\":{\"methodId\":\"browser-auth-delegated\",\"action\":\"complete\",\"attemptId\":\"$A\"}}"
+     reply 3 900 || return 1
+     jq 'if .error then {error: .error.message} else .result._meta["browser-auth-delegated"] | {status, persistResult} end' "$X/$r-r3.json"
+     jq "del($M.signInUrl, $M.attemptId)" "$X/$r-r2.json" > "$X/$r-r2.kept.json" && rm "$X/$r-r2.json"   # keep only a redacted copy
+   }
+   e2 e2-approve && jq -e '.result._meta["browser-auth-delegated"] | .status == "completed" and .persistResult == "completed"' "$X/e2-approve-r3.json"   # approve on the phone
+   e2 e2-deny && jq -e '.error.message == "Browser sign-in was denied."' "$X/e2-deny-r3.json"   # deny on the phone
+   e2 e2-expire && jq -e '.error.message | IN("Browser sign-in expired.", "Browser sign-in timed out.")' "$X/e2-expire-r3.json"   # wait until it expires
+   decode "$X/e2-approve/.vibe/.env" > "$X/key" && chmod 600 "$X/key" && present "$X/key"
    ```
 
-   Run it three times: approve, deny, and let it expire. Approval must answer `status` and `persistResult` completed, and the count must be 1. Denial and expiry must answer the errors of finding 3. `expiresAt` minus the printed start time sets `VIBE_SIGN_IN_SECONDS`. When `initialize` lacks the method or the replies differ, the design returns to the architect. E1, the TUI wizard, runs only then, to evaluate it as the setup path.
+   Each `jq -e` exits nonzero when its run answers anything else, and `present` fails without a decoded key. A run that stops early fails at its first missing reply. `expiresAt` minus the printed start time sets `VIBE_SIGN_IN_SECONDS`. The later probes use only the approve run's key in `$X/key`. When `initialize` lacks the method or the replies differ, the design returns to the architect. E1, the TUI wizard, runs only then, to evaluate it as the setup path.
 
-2. E3, a turn with only the injected key. Copy the E2 key into protected state, then start from a fresh home with no `.env` and no auth-mechanism file.
+2. E3, a turn with only the injected key. Use the decoded key from E2 and a fresh home with no `.env` and no auth-mechanism file.
 
    ```sh
-   sed -n 's/^MISTRAL_API_KEY=//p' "$X/e2/.vibe/.env" > "$X/key" && chmod 600 "$X/key" && present "$X/key"
+   present "$X/key" || exit 1
    home e3 && mkdir -p "$X/e3/workspace" && cd "$X/e3/workspace"
-   printf 'Reply with the word ok.' | run e3 MISTRAL_API_KEY="$(cat "$X/key")" vibe -p --output streaming --auto-approve --trust --model mistral-medium-3.5 > "$X/e3.out" 2> "$X/e3.err"; echo "exit $?"
-   jq -s 'map(select(.role == "assistant" and (.content | tostring | length > 0))) | length' "$X/e3.out"
+   printf 'Reply with the word ok.' | run e3 MISTRAL_API_KEY="$(cat "$X/key")" vibe -p --output streaming --auto-approve --trust --model mistral-medium-3.5 > "$X/e3.out" 2> "$X/e3.err"; s=$?
+   [ "$s" -eq 0 ] || { echo "fail: exit $s"; exit 1; }
+   present "$X/e3.out" && jq -e -s 'map(select(.role == "assistant" and (.content | tostring | length > 0))) | length > 0' "$X/e3.out"
    ```
 
-   Exit 0 and at least one assistant message confirm decision 5. The key reaches `env` through `$(cat ...)`, so it stays out of shell history.
+   Exit 0 and at least one assistant message with content confirm decision 5. Any other result fails the probe. The key reaches `env` through `$(cat ...)`, so it stays out of shell history.
 
 3. E4, model change on resume. In the E3 workspace, run a fresh first turn with `--model mistral-medium-3.5`, then `--continue --model mistral-large-4-0 --output-dir "$X/e4"`, with the same `VIBE_TERMINAL_KEY` and folder. Read the effective model and each message's model from `$X/e4/export.json`. If Vibe keeps `mistral-medium-3.5`, a turn send that changes the model of a `MistralAgent` session is refused beside the ModelUnsupported check, with a plain reason.
 
@@ -228,13 +238,25 @@ present() { test -s "$1" && echo "present: $(basename "$1")" || echo "missing: $
 
 6. E7, key lifetime. After E2, open the key in the console's API keys and record any expiry, and run `/whoami` in `vibe` with that key. Confirm that the turns of E3 count against the Vibe allowance. An expiry that Vibe or the console exposes reopens the SubscriptionToken lane, with that expiry written by the Stored path.
 
-7. E8, nothing a snapshot carries holds the key. Use a disposable key. In a box on the new layer, run one turn that succeeds and one that fails (E6's alias), each capturing stdout and stderr to files. Then search the whole overlay upper directory, including `~/.vibe/logs/session` and `~/.vibe/logs/vibe.log`, and both captures, printing counts only:
+7. E8, nothing a snapshot carries holds the key. This is a release gate. In a box on the new layer, decode a disposable key into `$X/key` as in E2. Run one turn that succeeds and one that fails (E6's alias) as in E3, with stdout and stderr captured to `$X/e8-ok.out`, `$X/e8-ok.err`, `$X/e8-fail.out` and `$X/e8-fail.err`. Then run the gate as root in the same box. `/rom/overlay/upper` is the overlay upper directory after the guest drive's `pivot_root`, and it holds `~/.vibe/logs/session` and `~/.vibe/logs/vibe.log`.
 
    ```sh
-   grep -rlF -f "$X/key" /overlay/upper "$X"/e8.out "$X"/e8.err | wc -l
+   gate() { U=/rom/overlay/upper
+     present "$X/key" || return 1
+     [ "$(wc -l < "$X/key")" -eq 0 ] || { echo "the key file holds more than one line"; return 1; }
+     [ -d "$U" ] && [ -n "$(find "$U" -mindepth 1 -print -quit)" ] || { echo "no overlay upper at $U"; return 1; }
+     present "$X/e8-ok.out" || return 1
+     for f in "$X/e8-ok.err" "$X/e8-fail.out" "$X/e8-fail.err"; do [ -r "$f" ] || { echo "unreadable: $f"; return 1; }; done
+     grep -rlF -f "$X/key" -- "$U" "$X/e8-ok.out" "$X/e8-ok.err" "$X/e8-fail.out" "$X/e8-fail.err" > "$X/e8.hits"; s=$?
+     case $s in
+       1) echo "pass: every input scanned, no match" ;;
+       0) echo "fail: $(wc -l < "$X/e8.hits") files hold the key"; return 1 ;;
+       *) echo "fail: the scan stopped with status $s"; return 1 ;;
+     esac; }
+   gate
    ```
 
-   A count of 0 passes. Any hit blocks the release until the guest or a Vibe setting keeps the key out.
+   The gate passes only when every input exists and was read, and grep ends with status 1, no match. A match, a grep error or a missing input fails it. The release waits for a pass, and any hit blocks it until the guest or a Vibe setting keeps the key out.
 
 ## Follow-ups
 
