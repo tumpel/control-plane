@@ -76,6 +76,20 @@ export const shortOf = (usage: ReportedHostUsage, { boxMemoryMib, boxDiskMib }: 
   return null;
 };
 
+export const shortDetail = (
+  host: string,
+  usage: ReportedHostUsage,
+  box: BoxSize,
+  short: "Memory" | "Disk",
+  subject: string,
+): string => {
+  const held =
+    short === "Memory"
+      ? `${usage.memoryBudgetMib} MiB of memory and its other boxes hold ${usage.memoryHeldMib} MiB of it, so ${subject}'s box of ${box.boxMemoryMib} MiB`
+      : `${usage.diskBudgetMib} MiB of disk and its other boxes hold ${usage.diskHeldMib} MiB of it, so ${subject}'s box disk of ${box.boxDiskMib} MiB`;
+  return `the idle boxes were asked to make room for ${subject}, and host ${host} is still short of ${short.toLowerCase()}: it gives boxes ${held} does not fit`;
+};
+
 const assess = (
   host: Host,
   usages: ReadonlyMap<string, ReportedHostUsage>,

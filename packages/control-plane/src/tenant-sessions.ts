@@ -45,6 +45,7 @@ import type {
   SnapshotDownload,
   StoredControlMessage,
 } from "./channel/protocol.ts";
+import { SETUP_BOX } from "./claude-setup.ts";
 import { successResultOf } from "./compact.ts";
 import { TURN_TOKEN_PURPOSE, turnToken } from "./connector-oauth.ts";
 import {
@@ -99,6 +100,7 @@ import {
   type ReportedHostUsage,
   roomFreed,
   sessionFreesRoom,
+  shortDetail,
   shortOf,
   type Unplaceable,
 } from "./placement";
@@ -1550,12 +1552,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         continue;
       }
       if (onShort === "Wait" || this.stoppingOn(hostId)) return;
-      const host = await this.hostName(tenantId, hostId);
-      const held =
-        short === "Memory"
-          ? `${usage.memoryBudgetMib} MiB of memory and its other boxes hold ${usage.memoryHeldMib} MiB of it, so this turn's box of ${box.boxMemoryMib} MiB`
-          : `${usage.diskBudgetMib} MiB of disk and its other boxes hold ${usage.diskHeldMib} MiB of it, so this turn's box disk of ${box.boxDiskMib} MiB`;
-      const detail = `the idle boxes were asked to make room for this turn, and host ${host} is still short of ${short.toLowerCase()}: it gives boxes ${held} does not fit; send the turn again`;
+      const detail = `${shortDetail(await this.hostName(tenantId, hostId), usage, box, short, "this turn")}; send the turn again`;
       await this.failTurn(tenantId, turn.turn_id, "PoolExhausted", detail, iso(Date.now()));
     }
   }
@@ -1953,14 +1950,22 @@ export abstract class TenantSessions extends DurableObject<Env> {
           r.created_at, COALESCE(b.running, 0) AS boxes_running, COALESCE(b.warm, 0) AS boxes_warm,
           COALESCE(b.memory_mib, 0) AS boxes_memory_mib, COALESCE(b.disk_mib, 0) AS boxes_disk_mib
         FROM host_reports r LEFT JOIN (
-          SELECT s.host_id, SUM(s.state IN ('Starting', 'Running')) AS running,
-            SUM(s.state IN ('Idle', 'Stopping')) AS warm,
-            SUM(COALESCE(m.box_memory_mib, s.box_memory_mib)) AS memory_mib, SUM(s.box_disk_mib) AS disk_mib
-          FROM sessions s LEFT JOIN session_box_memory m ON m.session_id = s.session_id
-          WHERE s.state IN ('Starting', 'Running', 'Idle', 'Stopping') AND s.session_id IS NOT ?1 GROUP BY s.host_id
+          SELECT host_id, SUM(running) AS running, SUM(warm) AS warm, SUM(memory_mib) AS memory_mib, SUM(disk_mib) AS disk_mib
+          FROM (
+            SELECT s.host_id, s.state IN ('Starting', 'Running') AS running, s.state IN ('Idle', 'Stopping') AS warm,
+              COALESCE(m.box_memory_mib, s.box_memory_mib) AS memory_mib, s.box_disk_mib AS disk_mib
+            FROM sessions s LEFT JOIN session_box_memory m ON m.session_id = s.session_id
+            WHERE s.state IN ('Starting', 'Running', 'Idle', 'Stopping') AND s.session_id IS NOT ?1
+            UNION ALL
+            SELECT c.host_id, 0, 0, ?2, ?3 FROM claude_setups c
+            WHERE c.state IN ('Starting', 'AwaitingCode', 'Minting')
+              AND NOT EXISTS (SELECT 1 FROM claude_setup_waits w WHERE w.claude_setup_id = c.claude_setup_id)
+          ) GROUP BY host_id
         ) b ON b.host_id = r.host_id
         ORDER BY r.created_at, r.host_id`,
         sessionId,
+        SETUP_BOX.boxMemoryMib,
+        SETUP_BOX.boxDiskMib,
       )
       .toArray()
       .map((row) => ({
@@ -2015,7 +2020,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
   }
 
-  private async imageAvailability(harness: string, harnessVersion: string, now: number): Promise<ImageLookup> {
+  protected async imageAvailability(harness: string, harnessVersion: string, now: number): Promise<ImageLookup> {
     const release = await readRelease(this.env.RELEASES, now);
     if (release.kind === "Unreadable") return { kind: "ReleaseUnreadable", detail: release.detail };
     return {

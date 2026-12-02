@@ -1,4 +1,3 @@
-import { BoxDiskLimit } from "@tumpel/schemas";
 import type {
   BootImage,
   HostMessage,
@@ -15,6 +14,7 @@ import {
   type ClaudeSetupRow,
   harnessOf,
   overdue,
+  SETUP_BOX,
   SETUP_CREDENTIALS,
   setupOffer,
   stateOf,
@@ -25,9 +25,10 @@ import { base64Url, sameSecret } from "./crypto";
 import { seal, unseal } from "./envelope.ts";
 import { type HostRecord, hostOf } from "./hosts";
 import { keyStoreOf } from "./key-store.ts";
-import { type BoxSize, placeSession, shortOf, type Unplaceable } from "./placement";
+import { type HeldBox, type Placement, placeSession, shortDetail, shortOf, type Unplaceable } from "./placement";
 import { signerOf } from "./presign";
-import { bootArchitectures, bootFor, bootImage, readRelease } from "./releases";
+import { bootFor, bootImage, readRelease } from "./releases";
+import { why } from "./sessions.ts";
 import { presenceGraceMs, settingsOf } from "./settings";
 import { TenantPrebuilds } from "./tenant-prebuilds";
 import { type HostReply, sealContext, type TenantHostMessage } from "./tenant-sessions";
@@ -35,8 +36,6 @@ import { type HostReply, sealContext, type TenantHostMessage } from "./tenant-se
 type ClaudeSetupDiscard = Extract<HostReply, { type: "ClaudeSetupBoxDiscard" }>;
 
 const BOX_TOKEN_PURPOSE = "tumpel-claude-setup-box-token-v1";
-const LARGEST_HOST_DEFAULT_BOX_MIB = 4096;
-const SETUP_BOX: BoxSize = { boxMemoryMib: LARGEST_HOST_DEFAULT_BOX_MIB, boxDiskMib: BoxDiskLimit.DefaultMib };
 const CLAUDE_SETUP_SELECT = `SELECT claude_setup_id, principal_id, secret_set_id, host_id, box_id, harness, harness_version, endpoint, state,
   phase_due_at, sign_in_url, user_code, reason, detail, expires_at, ended_at, created_at, updated_at FROM claude_setups`;
 
@@ -126,20 +125,8 @@ export class TenantClaudeSetups extends TenantPrebuilds {
     if (set === undefined) return { kind: "NoSecretSet" };
     const other = this.otherCredential(input.secretSetId, input.harness);
     if (other !== null) return { kind: "OtherCredential", name: other };
-    const release = await readRelease(this.env.RELEASES, now);
-    if (release.kind === "Unreadable") return { kind: "ReleaseUnreadable", detail: release.detail };
-    const placement = placeSession(
-      input.hosts,
-      this.listHostUsage(tenantId),
-      {
-        harness: input.harness,
-        harnessVersion: input.harnessVersion,
-        architectures: bootArchitectures(release, input.harness, input.harnessVersion),
-      },
-      SETUP_BOX,
-      this.heldBoxes(),
-      now - presenceGraceMs(settingsOf(this.env)),
-    );
+    const placement = await this.placeClaudeSetupBox(tenantId, input.hosts, input.harness, input.harnessVersion, now);
+    if (placement.kind === "ReleaseUnreadable") return placement;
     if (placement.kind === "Refused") return { kind: "Unplaced", hosts: placement.hosts };
     const settings = settingsOf(this.env);
     const claudeSetupId = crypto.randomUUID();
@@ -175,12 +162,32 @@ export class TenantClaudeSetups extends TenantPrebuilds {
     if (running !== null && superseded) {
       await this.discardClaudeSetupBox(running, await this.endFailedClaudeSetup(running, true));
     }
-    if (placement.evict.length > 0) await this.evictBoxes(tenantId, placement.evict, now);
-    else await this.offerClaudeSetupBox(row);
+    await this.offerOrEvict(tenantId, row, placement.evict, now);
     return { kind: "Started", setup: toClaudeSetup(tenantId, row) };
   }
 
-  private async offerClaudeSetupBox(row: ClaudeSetupRow): Promise<void> {
+  private async placeClaudeSetupBox(
+    tenantId: string,
+    hosts: HostRecord[],
+    harness: string,
+    harnessVersion: string,
+    now: number,
+  ): Promise<Placement | { kind: "ReleaseUnreadable"; detail: string }> {
+    const image = await this.imageAvailability(harness, harnessVersion, now);
+    if (image.kind === "ReleaseUnreadable") return image;
+    return placeSession(
+      hosts,
+      this.listHostUsage(tenantId),
+      image.image,
+      SETUP_BOX,
+      this.heldBoxes(),
+      now - presenceGraceMs(settingsOf(this.env)),
+    );
+  }
+
+  private async offerOrEvict(tenantId: string, row: ClaudeSetupRow, evict: HeldBox[], now: number): Promise<void> {
+    if (evict.length > 0) return this.evictBoxes(tenantId, evict, now);
+    this.ctx.storage.sql.exec("DELETE FROM claude_setup_waits WHERE claude_setup_id = ?", row.claude_setup_id);
     const offer: StoredClaudeSetupOffer = {
       type: "ClaudeSetupBoxOffer",
       claudeSetupId: row.claude_setup_id,
@@ -201,19 +208,38 @@ export class TenantClaudeSetups extends TenantPrebuilds {
     if (row === undefined) return;
     const usage = this.listHostUsage(tenantId).find((each) => each.hostId === hostId);
     if (usage === undefined) return;
+    const now = Date.now();
     const short = shortOf(usage, SETUP_BOX);
-    if (short === null) {
-      sql.exec("DELETE FROM claude_setup_waits WHERE claude_setup_id = ?", row.claude_setup_id);
-      return this.offerClaudeSetupBox(row);
-    }
+    if (short === null) return this.offerOrEvict(tenantId, row, [], now);
     if (onShort === "Wait" || this.stoppingOn(hostId)) return;
-    const host = await this.hostName(tenantId, hostId);
-    const held =
-      short === "Memory"
-        ? `${usage.memoryBudgetMib} MiB of memory and its other boxes hold ${usage.memoryHeldMib} MiB of it, so the setup box of ${SETUP_BOX.boxMemoryMib} MiB`
-        : `${usage.diskBudgetMib} MiB of disk and its other boxes hold ${usage.diskHeldMib} MiB of it, so the setup box disk of ${SETUP_BOX.boxDiskMib} MiB`;
-    const detail = `the idle boxes were asked to make room for the setup box, and host ${host} is still short of ${short.toLowerCase()}: it gives boxes ${held} does not fit; start the setup again`;
-    await this.failClaudeSetup(row, "NoHostOnline", detail, Date.now(), false);
+    const placement = await this.placeClaudeSetupBox(
+      tenantId,
+      await this.hostRecords(tenantId),
+      row.harness,
+      row.harness_version,
+      now,
+    );
+    if (placement.kind === "Placed") {
+      sql.exec(
+        "UPDATE claude_setups SET host_id = ?, updated_at = ? WHERE claude_setup_id = ? AND state = 'Starting'",
+        placement.host.hostId,
+        now,
+        row.claude_setup_id,
+      );
+      return this.offerOrEvict(tenantId, { ...row, host_id: placement.host.hostId }, placement.evict, now);
+    }
+    const unplaced =
+      placement.kind === "ReleaseUnreadable"
+        ? `the published release is unreadable: ${placement.detail}`
+        : `no host of your tenant can take it: ${placement.hosts.map(why).join(", ")}`;
+    const stillShort = shortDetail(await this.hostName(tenantId, hostId), usage, SETUP_BOX, short, "the setup");
+    await this.failClaudeSetup(
+      row,
+      "NoHostOnline",
+      `${stillShort}, and ${unplaced}; start the setup again`,
+      now,
+      false,
+    );
   }
 
   protected async getClaudeSetup(tenantId: string, claudeSetupId: string, now: number): Promise<ClaudeSetup | null> {
