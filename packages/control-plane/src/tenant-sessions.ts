@@ -1352,7 +1352,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (victims.length === 0) return this.offer(tenantId, session, turn);
     this.ctx.storage.sql.exec("UPDATE turns SET offer_sent = 0 WHERE turn_id = ?", turn.turn_id);
     if ((await this.armOffer(tenantId, session, turn)) === null) return;
-    const now = Date.now();
+    await this.evictBoxes(tenantId, victims, Date.now());
+  }
+
+  protected async evictBoxes(tenantId: string, victims: HeldBox[], now: number): Promise<void> {
     for (const victim of victims) {
       const evicted = this.sessionRow(victim.sessionId);
       if (evicted === null) throw new Error(`session ${victim.sessionId} was picked for eviction and then not found`);
@@ -1513,7 +1516,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (settled?.state === "Stopping") return;
     const next = this.nextQueued(sessionId);
     if (next !== null) await this.runQueued(tenantId, next);
-    if (settled !== null) await this.offerRoomed(tenantId, settled.host_id, "Wait");
+    if (settled === null) return;
+    await this.offerRoomed(tenantId, settled.host_id, "Wait");
+    await this.offerRoomedSetup(tenantId, settled.host_id, "Wait");
   }
 
   private async offerRoomed(tenantId: string, hostId: string, onShort: "Wait" | "Fail"): Promise<void> {
@@ -1555,7 +1560,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
   }
 
-  private stoppingOn(hostId: string): boolean {
+  protected stoppingOn(hostId: string): boolean {
     return (
       this.ctx.storage.sql
         .exec("SELECT 1 FROM sessions WHERE host_id = ? AND state = ? LIMIT 1", hostId, "Stopping")
@@ -1658,6 +1663,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected abstract hasUnsignaledRoomWait(): boolean;
+
+  protected abstract offerRoomedSetup(tenantId: string, hostId: string, onShort: "Wait" | "Fail"): Promise<void>;
 
   private hostHeadroom(hostId: string): HostHeadroom | undefined {
     return durableDb(this.ctx.storage, {}).get<HostHeadroom>(query`
@@ -1842,6 +1849,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.snapshotsGone(tenantId, requests, detail, "Idle", now);
     }
     await this.offerRoomed(tenantId, hostId, "Fail");
+    await this.offerRoomedSetup(tenantId, hostId, "Fail");
   }
 
   private async releaseUnneededBoxes(
@@ -3353,7 +3361,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
   }
 
-  private async hostName(tenantId: string, hostId: string): Promise<string> {
+  protected async hostName(tenantId: string, hostId: string): Promise<string> {
     const host = await hostOf(this.env.DB, tenantId, hostId);
     if (host === null) throw new Error(`host ${hostId} runs a session of tenant ${tenantId}, which does not list it`);
     return host.name;

@@ -1,4 +1,4 @@
-import { BoxDiskLimit, BoxMemoryLimit } from "@tumpel/schemas";
+import { BoxDiskLimit } from "@tumpel/schemas";
 import type {
   BootImage,
   HostMessage,
@@ -25,7 +25,7 @@ import { base64Url, sameSecret } from "./crypto";
 import { seal, unseal } from "./envelope.ts";
 import { type HostRecord, hostOf } from "./hosts";
 import { keyStoreOf } from "./key-store.ts";
-import { placeSession, type Unplaceable } from "./placement";
+import { type BoxSize, placeSession, shortOf, type Unplaceable } from "./placement";
 import { signerOf } from "./presign";
 import { bootArchitectures, bootFor, bootImage, readRelease } from "./releases";
 import { presenceGraceMs, settingsOf } from "./settings";
@@ -35,6 +35,8 @@ import { type HostReply, sealContext, type TenantHostMessage } from "./tenant-se
 type ClaudeSetupDiscard = Extract<HostReply, { type: "ClaudeSetupBoxDiscard" }>;
 
 const BOX_TOKEN_PURPOSE = "tumpel-claude-setup-box-token-v1";
+const LARGEST_HOST_DEFAULT_BOX_MIB = 4096;
+const SETUP_BOX: BoxSize = { boxMemoryMib: LARGEST_HOST_DEFAULT_BOX_MIB, boxDiskMib: BoxDiskLimit.DefaultMib };
 const CLAUDE_SETUP_SELECT = `SELECT claude_setup_id, principal_id, secret_set_id, host_id, box_id, harness, harness_version, endpoint, state,
   phase_due_at, sign_in_url, user_code, reason, detail, expires_at, ended_at, created_at, updated_at FROM claude_setups`;
 
@@ -134,7 +136,7 @@ export class TenantClaudeSetups extends TenantPrebuilds {
         harnessVersion: input.harnessVersion,
         architectures: bootArchitectures(release, input.harness, input.harnessVersion),
       },
-      { boxMemoryMib: BoxMemoryLimit.DefaultMib, boxDiskMib: BoxDiskLimit.DefaultMib },
+      SETUP_BOX,
       this.heldBoxes(),
       now - presenceGraceMs(settingsOf(this.env)),
     );
@@ -166,14 +168,52 @@ export class TenantClaudeSetups extends TenantPrebuilds {
       now,
       now,
     );
+    if (placement.evict.length > 0)
+      sql.exec("INSERT INTO claude_setup_waits (claude_setup_id) VALUES (?)", claudeSetupId);
     const row = this.claudeSetupRow(claudeSetupId);
     if (row === null) throw new Error(`Claude setup ${claudeSetupId} was created and then not found`);
     if (running !== null && superseded) {
       await this.discardClaudeSetupBox(running, await this.endFailedClaudeSetup(running, true));
     }
-    const offer: StoredClaudeSetupOffer = { type: "ClaudeSetupBoxOffer", claudeSetupId, boxId: row.box_id };
-    await this.host(row.host_id).send(offer);
+    if (placement.evict.length > 0) await this.evictBoxes(tenantId, placement.evict, now);
+    else await this.offerClaudeSetupBox(row);
     return { kind: "Started", setup: toClaudeSetup(tenantId, row) };
+  }
+
+  private async offerClaudeSetupBox(row: ClaudeSetupRow): Promise<void> {
+    const offer: StoredClaudeSetupOffer = {
+      type: "ClaudeSetupBoxOffer",
+      claudeSetupId: row.claude_setup_id,
+      boxId: row.box_id,
+    };
+    await this.host(row.host_id).send(offer);
+  }
+
+  protected async offerRoomedSetup(tenantId: string, hostId: string, onShort: "Wait" | "Fail"): Promise<void> {
+    const sql = this.ctx.storage.sql;
+    const [row] = sql
+      .exec<ClaudeSetupRow>(
+        `${CLAUDE_SETUP_SELECT} WHERE host_id = ? AND state = 'Starting'
+          AND claude_setup_id IN (SELECT claude_setup_id FROM claude_setup_waits) ORDER BY created_at LIMIT 1`,
+        hostId,
+      )
+      .toArray();
+    if (row === undefined) return;
+    const usage = this.listHostUsage(tenantId).find((each) => each.hostId === hostId);
+    if (usage === undefined) return;
+    const short = shortOf(usage, SETUP_BOX);
+    if (short === null) {
+      sql.exec("DELETE FROM claude_setup_waits WHERE claude_setup_id = ?", row.claude_setup_id);
+      return this.offerClaudeSetupBox(row);
+    }
+    if (onShort === "Wait" || this.stoppingOn(hostId)) return;
+    const host = await this.hostName(tenantId, hostId);
+    const held =
+      short === "Memory"
+        ? `${usage.memoryBudgetMib} MiB of memory and its other boxes hold ${usage.memoryHeldMib} MiB of it, so the setup box of ${SETUP_BOX.boxMemoryMib} MiB`
+        : `${usage.diskBudgetMib} MiB of disk and its other boxes hold ${usage.diskHeldMib} MiB of it, so the setup box disk of ${SETUP_BOX.boxDiskMib} MiB`;
+    const detail = `the idle boxes were asked to make room for the setup box, and host ${host} is still short of ${short.toLowerCase()}: it gives boxes ${held} does not fit; start the setup again`;
+    await this.failClaudeSetup(row, "NoHostOnline", detail, Date.now(), false);
   }
 
   protected async getClaudeSetup(tenantId: string, claudeSetupId: string, now: number): Promise<ClaudeSetup | null> {
@@ -333,17 +373,19 @@ export class TenantClaudeSetups extends TenantPrebuilds {
     detail: string,
     now: number,
   ): boolean {
-    return (
-      this.ctx.storage.sql.exec(
-        `UPDATE claude_setups SET state = 'Failed', reason = ?, detail = ?, sealed_code = NULL, ended_at = ?, updated_at = ?
+    const sql = this.ctx.storage.sql;
+    const failed = sql.exec(
+      `UPDATE claude_setups SET state = 'Failed', reason = ?, detail = ?, sealed_code = NULL, ended_at = ?, updated_at = ?
         WHERE claude_setup_id = ? AND state IN ('Starting', 'AwaitingCode', 'Minting')`,
-        reason,
-        detail,
-        now,
-        now,
-        row.claude_setup_id,
-      ).rowsWritten > 0
-    );
+      reason,
+      detail,
+      now,
+      now,
+      row.claude_setup_id,
+    ).rowsWritten;
+    if (failed === 0) return false;
+    sql.exec("DELETE FROM claude_setup_waits WHERE claude_setup_id = ?", row.claude_setup_id);
+    return true;
   }
 
   private async endFailedClaudeSetup(row: ClaudeSetupRow, discard: boolean): Promise<ClaudeSetupDiscard | null> {

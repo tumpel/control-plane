@@ -12,6 +12,12 @@ import {
   uniqueIndex,
 } from "drizzle-orm/sqlite-core";
 
+export const claudeSetupWaits = sqliteTable("claude_setup_waits", {
+  claudeSetupId: text("claude_setup_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => claudeSetups.claudeSetupId),
+});
+
 export const claudeSetups = sqliteTable(
   "claude_setups",
   {

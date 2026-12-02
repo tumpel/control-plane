@@ -96,7 +96,7 @@ const toPrebuild = (tenantId: string, row: PrebuildRow): Prebuild =>
     updatedAt: row.updated_at,
   });
 
-export class TenantPrebuilds extends TenantPushSubscriptions {
+export abstract class TenantPrebuilds extends TenantPushSubscriptions {
   protected listPrebuilds(tenantId: string, repository: string | null): Prebuild[] {
     return this.ctx.storage.sql
       .exec<PrebuildRow>(

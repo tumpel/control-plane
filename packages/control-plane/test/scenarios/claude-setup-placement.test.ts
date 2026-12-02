@@ -1,0 +1,87 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { ClaudeSetupSchema, SecretSetSchema } from "@tumpel/schemas";
+import { DEFAULT_USAGE } from "./harness/supervisor.ts";
+import { World } from "./harness/world.ts";
+
+const startSetup = async (world: World): Promise<Response> => {
+  const created = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/secret-sets",
+    JSON.stringify({ name: "setup", secrets: [] }),
+  );
+  assert.equal(created.status, 200, await created.clone().text());
+  const { secretSetId } = SecretSetSchema.parse(await created.json());
+  return world.fetch(world.owner, "POST", "/v1/claude-setups", JSON.stringify({ secretSetId }));
+};
+
+test("a setup box skips a host whose box memory cannot hold a 4096 MiB box and lands on the host with room", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const small = await world.online(world.owner, "tumpel", {
+    usage: { ...DEFAULT_USAGE, memoryBudgetMib: 7864, memoryHeldMib: 4096, memoryAvailableMib: 30_000 },
+  });
+  const roomy = await world.online(world.owner, "tumpel-host", {
+    usage: { ...DEFAULT_USAGE, loadAverage: 4.24, memoryBudgetMib: 36_130, memoryAvailableMib: 20_000 },
+  });
+
+  const started = await startSetup(world);
+
+  assert.equal(started.status, 200, await started.clone().text());
+  assert.equal(small.holds("ClaudeSetupBoxOffer"), false);
+  const { claudeSetupId } = ClaudeSetupSchema.parse(await started.json());
+  assert.equal((await roomy.next("ClaudeSetupBoxOffer")).claudeSetupId, claudeSetupId);
+});
+
+test("a setup box short of memory evicts an idle Auto box and is offered once the host reports the box gone", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "small", { usage: { ...DEFAULT_USAGE, memoryBudgetMib: 6000 } });
+  await world.startSession({ prompt: "keep work on the box", tags: [] });
+  const idle = host.takeOffer();
+  await host.claims(idle);
+  await host.finishes(idle);
+  host.report({ memoryHeldMib: 2048 });
+  await host.beats();
+
+  const started = await startSetup(world);
+
+  assert.equal(started.status, 200, await started.clone().text());
+  const { claudeSetupId } = ClaudeSetupSchema.parse(await started.json());
+  assert.deepEqual(host.take("BoxTeardown"), { type: "BoxTeardown", sessionId: idle.sessionId, boxId: idle.boxId });
+  assert.equal(host.holds("ClaudeSetupBoxOffer"), false);
+  await host.dropsIdleBox(idle);
+  assert.equal(host.holds("ClaudeSetupBoxOffer"), false, "the host has not yet reported the evicted box's memory free");
+
+  host.report({ memoryHeldMib: 0 });
+  await host.beats();
+
+  assert.equal((await host.next("ClaudeSetupBoxOffer")).claudeSetupId, claudeSetupId);
+});
+
+test("a setup box still short of memory once its evicted box is gone fails NoHostOnline, naming the memory", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "small", { usage: { ...DEFAULT_USAGE, memoryBudgetMib: 6000 } });
+  await world.startSession({ prompt: "keep work on the box", tags: [] });
+  const idle = host.takeOffer();
+  await host.claims(idle);
+  await host.finishes(idle);
+  host.report({ memoryHeldMib: 2048 });
+  await host.beats();
+
+  const started = await startSetup(world);
+  const { claudeSetupId } = ClaudeSetupSchema.parse(await started.json());
+  host.take("BoxTeardown");
+  await host.dropsIdleBox(idle);
+  await host.beats();
+
+  const read = await world.fetch(world.owner, "GET", `/v1/claude-setups/${claudeSetupId}`);
+  const { status } = ClaudeSetupSchema.parse(await read.json());
+  assert.equal(host.holds("ClaudeSetupBoxOffer"), false);
+  assert.deepEqual(status.state === "Failed" ? [status.reason, status.detail] : [status.state], [
+    "NoHostOnline",
+    "the idle boxes were asked to make room for the setup box, and host small is still short of memory: it gives boxes 6000 MiB of memory and its other boxes hold 2048 MiB of it, so the setup box of 4096 MiB does not fit; start the setup again",
+  ]);
+});
