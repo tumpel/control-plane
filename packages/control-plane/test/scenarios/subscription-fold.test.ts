@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { World } from "./harness/world.ts";
+import { TENANT_ID, World } from "./harness/world.ts";
 
 test("a person send and a crew event queued behind a running foreman turn run as one turn in queue order, and the subscription moves past the event", async (t) => {
   const world = await World.open();
@@ -106,3 +106,66 @@ test("a delivery that does not fit beside a long goal turn stays uncomposed, and
   assert.ok(Math.min(...second) > Math.max(...first), "the second batch starts after the first");
   assert.equal(first.length + second.length, 30);
 });
+
+for (const action of ["pauseSubscription", "deleteSubscription"] as const) {
+  test(`${action} while a delivery is folded into an unclaimed offer cancels the delivery when a handover releases it, before the replacement goes out`, async (t) => {
+    const world = await World.open();
+    t.after(() => world.close());
+    const updating = await world.hostOnline("host-1");
+
+    const foreman = await world.startSession({ prompt: "plan the epic", tags: ["role:foreman"] });
+    const enabled = await world.fetch(
+      world.owner,
+      "PATCH",
+      `/v1/personas/${foreman.personaId}`,
+      JSON.stringify({ tumpelMcp: true }),
+    );
+    assert.equal(enabled.status, 200);
+    const subscription = await world.subscribe(foreman, {
+      prompt: "hand out the next step",
+      goal: "the epic is merged",
+      events: ["TurnCompleted"],
+      crewTags: ["crew:epic"],
+    });
+    const foremanTurn = updating.takeOffer();
+    await updating.claims(foremanTurn);
+    const person = await world.sendTurn(foreman.sessionId, "also bump the version");
+    await world.passes(1);
+    await world.startSession({ prompt: "build part one", tags: ["crew:epic"] });
+    const crewTurn = updating.takeOffer();
+    await updating.claims(crewTurn);
+    await updating.finishes(crewTurn);
+    await updating.finishes(foremanTurn);
+
+    const folded = updating.takeOffer();
+    assert.equal(folded.turnId, person.turnId);
+    const delivery = new RegExp(
+      `Prompt from the events of subscription ${subscription.subscriptionId}, turn ([^:]+):`,
+    ).exec(folded.prompt)?.[1];
+    if (delivery === undefined) throw new Error("the offer folds the delivery");
+
+    await world.call(action, {
+      tenantId: TENANT_ID,
+      subscriptionId: subscription.subscriptionId,
+      ...(action === "pauseSubscription" ? { message: "hold the epic" } : {}),
+      now: Date.now(),
+    });
+    assert.equal((await world.turn(delivery)).state, "Offered", "the delivery still rides the unclaimed offer");
+
+    const replacement = await world.online(world.owner, "replacement");
+    await updating.says({
+      type: "TurnFailed",
+      turnId: person.turnId,
+      reason: "HostUpdating",
+      detail: "the supervisor is updating",
+      failedAt: new Date().toISOString(),
+    });
+    const moved = replacement.takeOffer();
+    assert.deepEqual([moved.turnId, moved.prompt], [person.turnId, "also bump the version"]);
+    const cancelled = await world.turn(delivery);
+    assert.deepEqual(
+      [cancelled.state, cancelled.state === "Failed" ? cancelled.reason : null],
+      ["Failed", "Cancelled"],
+    );
+  });
+}

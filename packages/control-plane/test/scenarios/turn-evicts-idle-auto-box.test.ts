@@ -263,3 +263,37 @@ test("a folded offer handed over from an updating host drops its fold while it w
   assert.equal((await world.turn(second.turnId)).state, "Completed");
   assert.equal((await world.turn(fourth.turnId)).state, "Completed");
 });
+
+test("revoking the replacement host before it claims a folded offer fails only that turn, and the folded prompt waits for its own turn", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const updating = await world.online(world.owner, "updating");
+  const foreman = await world.startSession({ prompt: "plan the epic", tags: [] });
+  const first = updating.takeOffer();
+  await updating.claims(first);
+  const second = await world.sendTurn(foreman.sessionId, "two");
+  await world.passes(1);
+  const third = await world.sendTurn(foreman.sessionId, "three");
+  await updating.finishes(first);
+  assert.equal(updating.takeOffer().turnId, second.turnId);
+
+  const replacement = await world.online(world.owner, "replacement");
+  await updating.says({
+    type: "TurnFailed",
+    turnId: second.turnId,
+    reason: "HostUpdating",
+    detail: "the supervisor is updating",
+    failedAt: new Date().toISOString(),
+  });
+  const moved = replacement.takeOffer();
+  assert.equal(moved.turnId, second.turnId);
+  assert.match(moved.prompt, new RegExp(`turn ${third.turnId}:\\nthree`));
+
+  const revoked = await world.fetch(world.owner, "POST", `/v1/hosts/${replacement.hostId}/revoke`, "{}");
+  assert.equal(revoked.status, 200);
+  const failed = await world.turn(second.turnId);
+  assert.deepEqual([failed.state, failed.state === "Failed" ? failed.reason : null], ["Failed", "HostRevoked"]);
+  const waiting = await world.turn(third.turnId);
+  assert.notEqual(waiting.state, "Failed", "the folded prompt never ran on the revoked host");
+  assert.equal(waiting.state, "Offered");
+});

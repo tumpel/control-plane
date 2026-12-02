@@ -556,24 +556,24 @@ export abstract class TenantSubscriptions extends TenantSessions {
 
   private cancelDelivery(row: SubscriptionRow, now: number): void {
     const sql = this.ctx.storage.sql;
+    const detail =
+      "the subscription that queued this turn was paused, completed, ended or deleted, so the turn never ran";
     const waitingIds = new Set(this.waitingTurns(row.session_id));
-    const waiting = sql
+    const deliveries = sql
       .exec<{ turn_id: string }>(
         "SELECT turn_id FROM subscription_turns WHERE subscription_id = ?",
         row.subscription_id,
       )
-      .toArray()
-      .filter(({ turn_id }) => waitingIds.has(turn_id));
-    for (const { turn_id } of waiting) {
-      sql.exec("DELETE FROM subscription_turns WHERE turn_id = ?", turn_id);
-      this.cancelWaiting(
-        row.session_id,
-        turn_id,
-        "Cancelled",
-        "the subscription that queued this turn was paused, completed, ended or deleted, so the turn never ran",
-        now,
-      );
+      .toArray();
+    for (const { turn_id } of deliveries) {
+      if (this.foldedInto(turn_id) !== null) this.cancelIfReleased(turn_id, detail);
+      else if (waitingIds.has(turn_id)) this.cancelReleased(row.session_id, turn_id, detail, now);
     }
+  }
+
+  protected override cancelReleased(sessionId: string, turnId: string, detail: string, now: number): void {
+    this.ctx.storage.sql.exec("DELETE FROM subscription_turns WHERE turn_id = ?", turnId);
+    super.cancelReleased(sessionId, turnId, detail, now);
   }
 
   private pause(row: SubscriptionRow, reason: PauseReason, now: number): void {

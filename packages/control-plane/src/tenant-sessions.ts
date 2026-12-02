@@ -1017,7 +1017,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return "a send";
   }
 
-  private foldedInto(turnId: string): string | null {
+  protected foldedInto(turnId: string): string | null {
     const [fold] = this.ctx.storage.sql
       .exec<{ head_turn_id: string }>("SELECT head_turn_id FROM turn_folds WHERE turn_id = ?", turnId)
       .toArray();
@@ -1040,7 +1040,34 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private unfold(headTurnId: string): void {
-    this.ctx.storage.sql.exec("DELETE FROM turn_folds WHERE head_turn_id = ?", headTurnId);
+    const sql = this.ctx.storage.sql;
+    const cancels = sql
+      .exec<{ turn_id: string; session_id: string; detail: string }>(
+        `SELECT c.turn_id, t.session_id, c.detail FROM turn_fold_cancels AS c
+        JOIN turn_folds AS f USING (turn_id) JOIN turns AS t USING (turn_id)
+        WHERE f.head_turn_id = ? AND t.state = 'Offered' ORDER BY t.created_at, t.turn_id`,
+        headTurnId,
+      )
+      .toArray();
+    sql.exec(
+      "DELETE FROM turn_fold_cancels WHERE turn_id IN (SELECT turn_id FROM turn_folds WHERE head_turn_id = ?)",
+      headTurnId,
+    );
+    sql.exec("DELETE FROM turn_folds WHERE head_turn_id = ?", headTurnId);
+    const now = Date.now();
+    for (const cancel of cancels) this.cancelReleased(cancel.session_id, cancel.turn_id, cancel.detail, now);
+  }
+
+  protected cancelReleased(sessionId: string, turnId: string, detail: string, now: number): void {
+    this.cancelWaiting(sessionId, turnId, "Cancelled", detail, now);
+  }
+
+  protected cancelIfReleased(turnId: string, detail: string): void {
+    this.ctx.storage.sql.exec(
+      "INSERT INTO turn_fold_cancels (turn_id, detail) VALUES (?, ?) ON CONFLICT (turn_id) DO NOTHING",
+      turnId,
+      detail,
+    );
   }
 
   private foldedOffer(harness: string, head: TurnRow): OfferedPrompt {
@@ -1548,6 +1575,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private mirrorFolds(headTurnId: string, state: "Completed" | "Failed", now: number): void {
+    this.ctx.storage.sql.exec(
+      "DELETE FROM turn_fold_cancels WHERE turn_id IN (SELECT turn_id FROM turn_folds WHERE head_turn_id = ?)",
+      headTurnId,
+    );
     this.ctx.storage.sql.exec(
       `UPDATE turns SET state = ?, updated_at = ? WHERE state = 'Offered'
         AND turn_id IN (SELECT turn_id FROM turn_folds WHERE head_turn_id = ?)`,
@@ -3205,7 +3236,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected async prepareOffer(tenantId: string, turnId: string, hostId: string, now: number): Promise<PreparedOffer> {
     const turn = this.turnRow(turnId);
     const session = turn === null ? null : this.sessionRow(turn.session_id);
-    if (turn === null || session === null || turn.state !== "Offered") return { kind: "Withdrawn" };
+    if (turn === null || session === null || turn.state !== "Offered" || this.foldedInto(turnId) !== null)
+      return { kind: "Withdrawn" };
     const entry = catalogEntry(session.harness, session.harness_version);
     if (entry === undefined) {
       const detail = `the session runs ${session.harness} ${session.harness_version}, which left the harness catalog, so no image runs the turn; start a new session on a listed version`;
@@ -3457,9 +3489,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       )
       .toArray();
     for (const { turn_id } of running) {
-      const folded = this.foldedTurnIds(turn_id);
-      for (const turnId of [turn_id, ...folded])
-        await this.failTurn(tenantId, turnId, "HostRevoked", turnDetail, iso(now));
+      if (this.turnRow(turn_id)?.host_id !== hostId) continue;
+      await this.failTurn(tenantId, turn_id, "HostRevoked", turnDetail, iso(now));
     }
     const requests = this.ctx.storage.sql
       .exec<SnapshotRequestRow>(

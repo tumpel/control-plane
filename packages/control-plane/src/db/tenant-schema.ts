@@ -828,6 +828,14 @@ export const turnFailures = sqliteTable("turn_failures", {
   createdAt: integer("created_at").notNull(),
 });
 
+export const turnFoldCancels = sqliteTable("turn_fold_cancels", {
+  turnId: text("turn_id")
+    .notNull()
+    .primaryKey()
+    .references((): AnySQLiteColumn => turnFolds.turnId, { onDelete: "cascade" }),
+  detail: text("detail").notNull(),
+});
+
 export const turnFolds = sqliteTable(
   "turn_folds",
   {
