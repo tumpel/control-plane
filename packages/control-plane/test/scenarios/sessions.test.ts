@@ -2043,8 +2043,8 @@ suite("sessions", () => {
     assert.equal((await tool("tumpel_turn_failure", { turnId }, TurnFailureSchema)).reason, "Cancelled");
   });
 
-  test("turns sent while a turn runs wait Offered and start in send order, each when the turn before it ends", async () => {
-    const { host, tool, sessionStart } = await tenant();
+  test("turns sent while a turn runs fold, in send order, into one turn that starts when it ends, and end with it", async () => {
+    const { host, refused, tool, sessionStart } = await tenant();
     const started = await tool(
       "tumpel_session_start",
       { ...(await sessionStart()), prompt: "one" },
@@ -2060,6 +2060,7 @@ suite("sessions", () => {
     );
 
     const second = await tool("tumpel_turn_send", { sessionId, prompt: "two" }, TurnSchema);
+    await wait(1);
     const third = await tool("tumpel_turn_send", { sessionId, prompt: "three" }, TurnSchema);
     assert.deepEqual([second.state, third.state], ["Offered", "Offered"]);
     assert.equal(host.holds("TurnOffer"), false);
@@ -2071,10 +2072,19 @@ suite("sessions", () => {
       detail: "the harness exited",
       failedAt: new Date().toISOString(),
     });
-    const secondOffer = await host.next("TurnOffer");
-    assert.deepEqual([secondOffer.turnId, secondOffer.boxId], [second.turnId, first.boxId]);
-    assert.equal(host.holds("TurnOffer"), false);
-    host.send({ type: "TurnClaim", turnId: second.turnId, boxId: secondOffer.boxId });
+    const offer = await host.next("TurnOffer");
+    assert.deepEqual([offer.turnId, offer.boxId], [second.turnId, first.boxId]);
+    assert.equal(
+      offer.prompt,
+      `Prompt from a send, turn ${second.turnId}:\ntwo\n\n---\n\nPrompt from a send, turn ${third.turnId}:\nthree`,
+    );
+    assert.equal(host.holds("TurnOffer"), false, "the folded turn gets no offer of its own");
+    const folded = await refused(`/v1/turns/${third.turnId}/cancel`);
+    assert.equal(folded.code, "TurnNotWaiting");
+    assert.match(folded.detail, /folded with the other waiting prompts/);
+
+    const before = await tool("tumpel_events_list", { sessionId }, EventPageSchema);
+    host.send({ type: "TurnClaim", turnId: second.turnId, boxId: offer.boxId });
     host.send({
       type: "TurnLines",
       turnId: second.turnId,
@@ -2084,11 +2094,95 @@ suite("sessions", () => {
     host.send({ type: "TurnComplete", turnId: second.turnId, lastLineSeq: 1, completedAt: new Date().toISOString() });
     const snapshot = await host.next("SnapshotRequest");
     assert.equal(snapshot.turnId, second.turnId);
-    assert.equal(host.holds("TurnOffer"), false, "the third turn waits for the second turn's snapshot");
     await snapshotDone(host, snapshot, 14);
+    await until(
+      "the turn reading Completed",
+      () => tool("tumpel_turn_get", { turnId: second.turnId }, TurnSchema),
+      (turn) => turn.state === "Completed",
+    );
 
-    assert.equal((await host.next("TurnOffer")).turnId, third.turnId);
-    assert.equal((await tool("tumpel_turn_get", { turnId: second.turnId }, TurnSchema)).state, "Completed");
+    assert.equal((await tool("tumpel_turn_get", { turnId: third.turnId }, TurnSchema)).state, "Completed");
+    const events = await tool("tumpel_events_list", { afterEventId: before.lastEventId, sessionId }, EventPageSchema);
+    assert.deepEqual(
+      events.events.map((event) => [event.event, "turnId" in event ? event.turnId : null]),
+      [
+        ["TurnStarted", second.turnId],
+        ["TurnCompleted", second.turnId],
+        ["SessionIdle", second.turnId],
+      ],
+    );
+    assert.equal(host.holds("TurnOffer"), false);
+  });
+
+  test("a refused offer undoes the fold, and the next waiting turn folds the rest again", async () => {
+    const { host, tool, sessionStart } = await tenant();
+    const started = await tool(
+      "tumpel_session_start",
+      { ...(await sessionStart()), prompt: "one" },
+      StartedSessionSchema,
+    );
+    const { sessionId } = started.session;
+    const first = await host.next("TurnOffer");
+    host.send({ type: "TurnClaim", turnId: first.turnId, boxId: first.boxId });
+    await until(
+      "the turn reading Running",
+      () => tool("tumpel_turn_get", { turnId: first.turnId }, TurnSchema),
+      (turn) => turn.state === "Running",
+    );
+    const second = await tool("tumpel_turn_send", { sessionId, prompt: "two" }, TurnSchema);
+    await wait(1);
+    const third = await tool("tumpel_turn_send", { sessionId, prompt: "three" }, TurnSchema);
+    await wait(1);
+    const fourth = await tool("tumpel_turn_send", { sessionId, prompt: "four" }, TurnSchema);
+
+    host.send({
+      type: "TurnFailed",
+      turnId: first.turnId,
+      reason: "HarnessExited",
+      detail: "the harness exited",
+      failedAt: new Date().toISOString(),
+    });
+    assert.equal((await host.next("TurnOffer")).turnId, second.turnId);
+    host.send({
+      type: "TurnFailed",
+      turnId: second.turnId,
+      reason: "HarnessExited",
+      detail: "the box refused the turn",
+      failedAt: new Date().toISOString(),
+    });
+
+    const again = await host.next("TurnOffer");
+    assert.equal(again.turnId, third.turnId);
+    assert.equal(
+      again.prompt,
+      `Prompt from a send, turn ${third.turnId}:\nthree\n\n---\n\nPrompt from a send, turn ${fourth.turnId}:\nfour`,
+    );
+    assert.equal((await tool("tumpel_turn_get", { turnId: second.turnId }, TurnSchema)).state, "Failed");
+    assert.equal((await tool("tumpel_turn_get", { turnId: third.turnId }, TurnSchema)).state, "Offered");
+
+    host.send({ type: "TurnClaim", turnId: third.turnId, boxId: again.boxId });
+    await until(
+      "the turn reading Running",
+      () => tool("tumpel_turn_get", { turnId: third.turnId }, TurnSchema),
+      (turn) => turn.state === "Running",
+    );
+    host.send({
+      type: "TurnFailed",
+      turnId: third.turnId,
+      reason: "HarnessExited",
+      detail: "the harness exited",
+      failedAt: new Date().toISOString(),
+    });
+    const mirrored = await until(
+      "the folded turn reading Failed",
+      () => tool("tumpel_turn_failure", { turnId: fourth.turnId }, TurnFailureSchema),
+      () => true,
+    );
+    assert.deepEqual(
+      [mirrored.reason, mirrored.detail],
+      ["HarnessExited", `the prompt ran folded into turn ${third.turnId}, which failed: the harness exited`],
+    );
+    assert.equal(host.holds("TurnOffer"), false);
   });
 
   test("a cancel fails a waiting turn Cancelled and the turns behind it keep their order, and a running turn is refused", async () => {

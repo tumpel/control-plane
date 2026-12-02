@@ -925,7 +925,7 @@ export const TOOLS: ToolDefinition[] = [
     "POST",
     "/v1/sessions/{sessionId}/turns",
     SessionPathSchema.extend(TurnSendSchema.shape),
-    "Send a session its next prompt. Pass goal to name when the work is done: the harness keeps working toward it until it holds. Only a harness that tumpel_harness_list shows with goals true takes a goal. Returns the turn, with its goal; the turn is Offered: accepted, not started or confirmed. Check back later with tumpel_turn_get for Running, Completed or Failed. A turn sent while another turn of the session is in flight waits Offered, and the waiting turns start in send order, each when the turn before it ends; its time budget starts when it starts.",
+    "Send a session its next prompt. Pass goal to name when the work is done: the harness keeps working toward it until it holds. Only a harness that tumpel_harness_list shows with goals true takes a goal. Returns the turn, with its goal; the turn is Offered: accepted, not started or confirmed. Check back later with tumpel_turn_get for Running, Completed or Failed. A turn sent while another turn of the session is in flight waits Offered. When that turn ends, the next waiting turn starts and carries every prompt still waiting behind it, in send order, each under a header that names its source and turn id; a folded turn ends with the state of the turn that ran it and sends no event of its own. Its time budget starts when it starts.",
   ),
   rest(
     "tumpel_turn_list",
@@ -953,7 +953,7 @@ export const TOOLS: ToolDefinition[] = [
     "POST",
     "/v1/turns/{turnId}/cancel",
     TurnPathSchema,
-    "Cancel a turn that waits Offered behind another turn of its session and has not started: it fails Cancelled, naming you in its failure detail, and the turns behind it keep their order. Returns the turn. Refused TurnNotWaiting once the turn started or ended; tumpel_session_stop with cancelTurn true ends a running turn.",
+    "Cancel a turn that waits Offered behind another turn of its session and has not started: it fails Cancelled, naming you in its failure detail, and the turns behind it keep their order. Returns the turn. Refused TurnNotWaiting once the turn started or ended, or once its prompt was folded into the turn that runs next; tumpel_session_stop with cancelTurn true ends a running turn.",
   ),
   rest(
     "tumpel_turn_steer",

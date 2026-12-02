@@ -895,7 +895,10 @@ export const cancelTurn = async (env: Env, caller: Caller, turnId: string, now: 
   return refuse(409, {
     code: "TurnNotWaiting",
     title: "Turn not waiting",
-    detail: `turn ${turnId} is ${cancelled.state} and no longer waits behind another turn, so it cannot be cancelled`,
+    detail:
+      cancelled.state === "Offered"
+        ? `turn ${turnId} already went to a host, on its own or folded with the other waiting prompts into the session's next turn, so it cannot be cancelled`
+        : `turn ${turnId} is ${cancelled.state} and no longer waits behind another turn, so it cannot be cancelled`,
     fix: "Cancel only a turn that waits Offered behind another turn of its session; stop the session with cancelTurn true to end a running turn",
   });
 };

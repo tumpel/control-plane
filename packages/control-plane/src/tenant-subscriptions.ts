@@ -340,8 +340,13 @@ export abstract class TenantSubscriptions extends TenantSessions {
       return eventId;
     }
     if (!("sessionId" in event)) return eventId;
-    if (event.event === "TurnStarted") this.acknowledgeDelivery(event.turnId);
-    if (event.event === "TurnCompleted" || event.event === "TurnFailed") this.deliveryEnded(event, now);
+    if (event.event === "TurnStarted") {
+      for (const turnId of [event.turnId, ...this.foldedTurnIds(event.turnId)]) this.acknowledgeDelivery(turnId);
+    }
+    if (event.event === "TurnCompleted" || event.event === "TurnFailed") {
+      for (const turnId of [event.turnId, ...this.foldedTurnIds(event.turnId)])
+        this.deliveryEnded({ event: event.event, turnId }, now);
+    }
     if (event.event === "SessionArchived" || event.event === "SessionFailed") {
       const ended = event.event;
       for (const row of this.openSubscriptions(event.sessionId)) this.end(row, ended, now);
@@ -396,6 +401,15 @@ export abstract class TenantSubscriptions extends TenantSessions {
     db.run(query`DELETE FROM subscription_room_waits WHERE subscription_id = ${delivery.subscription_id}
       AND EXISTS (SELECT 1 FROM subscription_room_signals AS s
         WHERE s.subscription_id = ${delivery.subscription_id} AND s.signal_event_id <= ${delivery.last_event_id})`);
+  }
+
+  protected override promptSource(turnId: string): string {
+    const [delivery] = this.ctx.storage.sql
+      .exec<{ subscription_id: string }>("SELECT subscription_id FROM subscription_turns WHERE turn_id = ?", turnId)
+      .toArray();
+    return delivery === undefined
+      ? super.promptSource(turnId)
+      : `the events of subscription ${delivery.subscription_id}`;
   }
 
   protected override offeredPrompt(harness: string, turn: TurnRow): OfferedPrompt {

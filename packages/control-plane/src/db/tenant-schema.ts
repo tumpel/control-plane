@@ -828,6 +828,20 @@ export const turnFailures = sqliteTable("turn_failures", {
   createdAt: integer("created_at").notNull(),
 });
 
+export const turnFolds = sqliteTable(
+  "turn_folds",
+  {
+    turnId: text("turn_id")
+      .primaryKey()
+      .references((): AnySQLiteColumn => turns.turnId, { onDelete: "cascade" }),
+    headTurnId: text("head_turn_id")
+      .notNull()
+      .references((): AnySQLiteColumn => turns.turnId, { onDelete: "cascade" }),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [index("turn_folds_head").on(table.headTurnId)],
+);
+
 export const turnFullImages = sqliteTable("turn_full_images", {
   turnId: text("turn_id")
     .primaryKey()
