@@ -198,3 +198,68 @@ test("a turn handed over from an updating host reaches the other host once, what
     [offer.turnId],
   );
 });
+
+test("a folded offer handed over from an updating host drops its fold while it waits for room, folds again when it goes out, and outlives the old host", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const full = await world.online(world.owner, "full", { usage: { ...DEFAULT_USAGE, memoryBudgetMib: BOX } });
+  await world.startSession({ prompt: "idle crew", tags: [] });
+  const crew = full.takeOffer();
+  await full.claims(crew);
+  await full.finishes(crew);
+
+  const updating = await world.online(world.owner, "updating");
+  const foreman = await world.startSession({ prompt: "plan the epic", tags: [] });
+  const first = updating.takeOffer();
+  await updating.claims(first);
+  const second = await world.sendTurn(foreman.sessionId, "two");
+  await world.passes(1);
+  const third = await world.sendTurn(foreman.sessionId, "three");
+  await world.passes(1);
+  const fourth = await world.sendTurn(foreman.sessionId, "four");
+  await updating.finishes(first);
+  const folded = updating.takeOffer();
+  assert.equal(folded.turnId, second.turnId);
+  assert.match(folded.prompt, new RegExp(`turn ${third.turnId}:\\nthree`));
+
+  await updating.says({
+    type: "TurnFailed",
+    turnId: second.turnId,
+    reason: "HostUpdating",
+    detail: "the supervisor is updating",
+    failedAt: new Date().toISOString(),
+  });
+  assert.deepEqual(full.take("BoxTeardown"), { type: "BoxTeardown", sessionId: crew.sessionId, boxId: crew.boxId });
+  assert.equal(full.holds("TurnOffer"), false, "the turn waits until the evicted box is gone");
+  const cancelled = await world.call("cancelTurn", {
+    tenantId: TENANT_ID,
+    turnId: third.turnId,
+    cancelledBy: "owner@example.test",
+    now: Date.now(),
+  });
+  assert.equal((cancelled as { cancelled: { kind: string } }).cancelled.kind, "Cancelled");
+
+  await full.dropsIdleBox(crew);
+  const moved = full.takeOffer();
+  assert.equal(moved.turnId, second.turnId);
+  assert.equal(
+    moved.prompt,
+    `Prompt from a send, turn ${second.turnId}:\ntwo\n\n---\n\nPrompt from a send, turn ${fourth.turnId}:\nfour`,
+  );
+
+  const revoked = await world.fetch(world.owner, "POST", `/v1/hosts/${updating.hostId}/revoke`, "{}");
+  assert.equal(revoked.status, 200);
+  assert.equal((await world.turn(fourth.turnId)).state, "Offered");
+  await full.claims(moved);
+  const lineSeq = 2;
+  await full.writes(moved.turnId, lineSeq, ['{"type":"result","subtype":"success","is_error":false}']);
+  await full.says({
+    type: "TurnComplete",
+    turnId: moved.turnId,
+    lastLineSeq: lineSeq,
+    completedAt: new Date().toISOString(),
+  });
+  await full.answersSnapshot(foreman.sessionId);
+  assert.equal((await world.turn(second.turnId)).state, "Completed");
+  assert.equal((await world.turn(fourth.turnId)).state, "Completed");
+});

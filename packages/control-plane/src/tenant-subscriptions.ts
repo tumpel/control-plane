@@ -13,7 +13,13 @@ import type { z } from "zod";
 import { durableDb } from "./db/client.ts";
 import { DELIVERY_BATCH, type DeliveryEvent, deliveryPrompt, subscriptionPrompt } from "./delivery-prompt.ts";
 import { endOfLog, type NewTenantEvent, oldestKept } from "./tenant-events.ts";
-import { type OfferedPrompt, type Session, TenantSessions, type TurnRow } from "./tenant-sessions.ts";
+import {
+  type FragmentPrompt,
+  type OfferedPrompt,
+  type Session,
+  TenantSessions,
+  type TurnRow,
+} from "./tenant-sessions.ts";
 
 export type Subscription = z.infer<typeof SubscriptionSchema>;
 type SubscriptionCreate = z.infer<typeof CreateSubscriptionInputSchema>["subscription"];
@@ -426,7 +432,40 @@ export abstract class TenantSubscriptions extends TenantSessions {
     return this.compose(row, turn);
   }
 
+  protected override fragmentPrompt(harness: string, turn: TurnRow): FragmentPrompt {
+    const [delivery] = this.ctx.storage.sql
+      .exec<{ subscription_id: string; composed: number; composed_elsewhere: number }>(
+        `SELECT subscription_id, composed, EXISTS (SELECT 1 FROM subscription_turns AS other
+          WHERE other.subscription_id = st.subscription_id AND other.turn_id != st.turn_id AND other.composed = 1
+        ) AS composed_elsewhere FROM subscription_turns AS st WHERE turn_id = ?`,
+        turn.turn_id,
+      )
+      .toArray();
+    if (delivery === undefined) return super.fragmentPrompt(harness, turn);
+    if (delivery.composed === 1) return { kind: "Composed", prompt: turn.prompt };
+    if (delivery.composed_elsewhere === 1) return { kind: "Held" };
+    const row = this.subscriptionRow(delivery.subscription_id);
+    if (row === null) throw new Error(`delivery turn ${turn.turn_id} lost its subscription`);
+    const batch = this.batch(row, turn);
+    if (batch.kind === "Uncomposable") return { kind: "Held" };
+    return {
+      kind: "Composed",
+      prompt: batch.prompt,
+      commit: () => this.commitBatch(row, turn.turn_id, batch.prompt, batch.lastEventId),
+    };
+  }
+
   private compose(row: SubscriptionRow, turn: TurnRow): OfferedPrompt {
+    const batch = this.batch(row, turn);
+    if (batch.kind === "Uncomposable") return batch;
+    this.commitBatch(row, turn.turn_id, batch.prompt, batch.lastEventId);
+    return { kind: "Composed", prompt: batch.prompt };
+  }
+
+  private batch(
+    row: SubscriptionRow,
+    turn: TurnRow,
+  ): { kind: "Composed"; prompt: string; lastEventId: number } | { kind: "Uncomposable"; cause: string } {
     const sql = this.ctx.storage.sql;
     const subscriptionId = row.subscription_id;
     const events = sql
@@ -445,18 +484,20 @@ export abstract class TenantSubscriptions extends TenantSessions {
       if (row.state === "Active") this.pause(row, { kind: "DeliveryFailed", turnId: turn.turn_id }, Date.now());
       return { kind: "Uncomposable", cause: batch.cause };
     }
-    const prompt = batch?.prompt ?? plan;
-    const lastEventId = batch?.lastEventId ?? row.cursor_event_id;
-    sql.exec("UPDATE turns SET prompt = ? WHERE turn_id = ?", prompt, turn.turn_id);
-    sql.exec(
-      "UPDATE subscription_turns SET composed = 1, last_event_id = ? WHERE turn_id = ?",
-      lastEventId,
-      turn.turn_id,
-    );
-    if (row.state === "Active" && this.undeliveredAfter(subscriptionId, lastEventId)) {
-      this.ensureDelivery(subscriptionId, Date.now());
+    return {
+      kind: "Composed",
+      prompt: batch?.prompt ?? plan,
+      lastEventId: batch?.lastEventId ?? row.cursor_event_id,
+    };
+  }
+
+  private commitBatch(row: SubscriptionRow, turnId: string, prompt: string, lastEventId: number): void {
+    const sql = this.ctx.storage.sql;
+    sql.exec("UPDATE turns SET prompt = ? WHERE turn_id = ?", prompt, turnId);
+    sql.exec("UPDATE subscription_turns SET composed = 1, last_event_id = ? WHERE turn_id = ?", lastEventId, turnId);
+    if (row.state === "Active" && this.undeliveredAfter(row.subscription_id, lastEventId)) {
+      this.ensureDelivery(row.subscription_id, Date.now());
     }
-    return { kind: "Composed", prompt };
   }
 
   private subscriptionRow(subscriptionId: string): SubscriptionRow | null {

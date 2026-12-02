@@ -1,6 +1,6 @@
 export type PromptFragment = { turnId: string; source: string; prompt: string; goal: string | null };
 
-export type FoldedPrompt = { prompt: string; folded: PromptFragment[] };
+export type FoldCandidate = { fragment: PromptFragment; accept: () => void };
 
 const FRAGMENT_RULE = "\n\n---\n\n";
 
@@ -13,16 +13,17 @@ const section = (fragment: PromptFragment): string =>
 
 export const foldPrompts = (
   head: PromptFragment,
-  queued: PromptFragment[],
+  next: () => FoldCandidate | null,
   finish: (prompt: string) => string,
   limit: number,
-): FoldedPrompt => {
-  let result: FoldedPrompt = { prompt: finish(head.prompt), folded: [] };
-  for (const fragment of queued) {
-    const folded = [...result.folded, fragment];
-    const prompt = finish([{ ...head, goal: null }, ...folded].map(section).join(FRAGMENT_RULE));
-    if (prompt.length > limit) return result;
-    result = { prompt, folded };
+): string => {
+  const room = limit - finish("").length;
+  let body: string | null = null;
+  for (let candidate = next(); candidate !== null; candidate = next()) {
+    const longer: string = `${body ?? section({ ...head, goal: null })}${FRAGMENT_RULE}${section(candidate.fragment)}`;
+    if (longer.length > room) break;
+    candidate.accept();
+    body = longer;
   }
-  return result;
+  return finish(body ?? head.prompt);
 };
