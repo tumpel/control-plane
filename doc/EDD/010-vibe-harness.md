@@ -57,6 +57,92 @@ The goal is to send a task to the lane that fits it: front-end work to a Mistral
 4. Models. `tumpel_harness_list` shows `mistral-large-4-0` and `mistral-medium-3.5` for the sign-in lane. A start naming another model fails ModelUnsupported before a box boots. Pick the model at session start, because a resumed Vibe session can keep its first model (E4).
 5. Out of scope: picking a lane from the task text, falling back to another lane when the allowance runs out, budget tracking per lane, and a turn that switches harness mid-session.
 
+## UX
+
+The Vibe sign-in reuses the Claude setup surfaces as Codex uses them: `ClaudeSetupPanel`, `Status`, `Countdown`, `ProblemCard`, `ConnectSection` and the add-secret chooser. It adds no component. Every label reads "Mistral Vibe". `HARNESS_LABELS` in `catalog.ts` and `HARNESS_NAMES` in `fleet.ts` change from "Mistral agent" to "Mistral Vibe".
+
+### Dashboard: start a sign-in
+
+1. Entry. Secret sets, a set, Add a secret. The chooser gets a fifth card after "Codex subscription": title "Mistral Vibe subscription", detail "Sign in to Mistral to connect Mistral Vibe." The first-run persona step stays Claude Code only, as it is for Codex. "The setup wizard" in Changes per repository means this chooser.
+2. Before the start. A `ConnectSection` labelled "Mistral Vibe subscription", badge "Not connected", reuses `CodexSignIn` with its three lines per harness:
+   - "Sign in with your Mistral account."
+   - "A short-lived box on one of your hosts runs the Mistral Vibe sign-in."
+   - "Your key is stored here as MISTRAL_VIBE_KEY."
+   - When the set holds `MISTRAL_API_KEY`, the existing line "Replaces MISTRAL_API_KEY." follows, because a set holds one Mistral credential.
+   - Button "Sign in to Mistral Vibe".
+3. The panel then follows the state table below. `LABELS.MistralAgent` is section "Sign in to Mistral Vibe", saved "Mistral Vibe key saved", restart "Start a new sign-in". The badge reads "Setting up" while the setup runs, "Connected" on Completed and "Failed" on Failed, as for Codex.
+4. Completed shows the existing Done button, which returns to the secret set. The set lists `MISTRAL_VIBE_KEY` as "Subscription token" with its expiry. The expiry warning "Sessions on this set fail (CredentialExpired) until you replace the token." applies unchanged.
+
+### On the phone
+
+1. The link opens `console.mistral.ai`. A person signed out of Mistral signs in there with their Mistral account first.
+2. The console then asks them to approve the sign-in for Mistral Vibe. Approving mints an API key for their account and their Vibe plan. Denying ends the sign-in.
+3. After the approval the phone page has nothing left to do. The person returns to the dashboard tab. The page may say to go back to a terminal, because Vibe's own sign-in runs in one. E1 and E2 record the exact page text. When it names a terminal, the AwaitingCode line gains "Then come back to this page."
+4. The key then appears among the API keys in the Mistral console. Revoking it there makes the next turn fail (see Errors).
+5. The dashboard learns of the approval through its existing read. `nextSetupReadIn` reads the setup every second while it is Starting or AwaitingCode. The guest polls Mistral, stores the key and sends Stored, and the next read shows Completed. The person never presses a button.
+
+### CLI
+
+The CLI prints the setup as JSON and never waits, as it does for every setup today.
+
+```text
+$ tumpel claude-setup start <secretSetId> --harness MistralAgent
+{ "claudeSetupId": "...", "harness": "MistralAgent", "status": { "state": "Starting", "urlDueAt": "..." } }
+$ tumpel claude-setup get <claudeSetupId>
+{ ..., "status": { "state": "AwaitingCode", "signInUrl": "https://console.mistral.ai/...", "codeDueAt": "..." } }
+```
+
+1. The person opens `signInUrl` and approves. AwaitingCode carries no `userCode`, and `submit-code` has nothing to send. A code sent anyway is refused with the existing refusal for a setup that takes no code.
+2. Running `get` again shows Completed with `memberName` `MISTRAL_VIBE_KEY` and `expiresAt`, or Failed with `reason` and `detail`.
+3. A refused start prints the problem as `title: detail. fix` and exits non-zero, as today.
+4. Help text. `start`: "Start a box that runs a harness sign-in; read it with get until it shows the sign-in URL." `--harness`: "The harness to sign in to: ClaudeCode (the default), Codex, Gemini or MistralAgent. The secret set gets CLAUDE_CODE_OAUTH_TOKEN, CODEX_AUTH_JSON, GEMINI_OAUTH_CREDS_JSON or MISTRAL_VIBE_KEY."
+5. MCP. `tumpel_claude_setup_start` gains: "With harness MistralAgent the box runs the pinned Mistral Vibe sign-in: give the person the signInUrl of AwaitingCode to open and approve, with no code to submit, and the box stores the key as the SubscriptionToken MISTRAL_VIBE_KEY." `tumpel_claude_setup_get` names the member as "the member the harness writes" in place of `CLAUDE_CODE_OAUTH_TOKEN`, and lists `ClaudeCodeExited`.
+
+### Errors
+
+`failureWording` picks the harness's wording table, as it does for Codex. The Vibe table:
+
+| Reason | Title | Fix |
+| ------ | ----- | --- |
+| SetupUrlMissing | The setup box showed no sign-in link (SetupUrlMissing) | Check that the host is Online and can fetch the Mistral Vibe image, then start a new sign-in. |
+| CodeRejected | Mistral denied the sign-in (CodeRejected) | Start a new sign-in and choose to approve on the Mistral page. The secret set is unchanged. |
+| SetupTimedOut | The sign-in ran out of time (SetupTimedOut) | Start a new sign-in and approve within the time shown. The secret set is unchanged. |
+| ClaudeCodeExited | Mistral Vibe stopped before you signed in (ClaudeCodeExited) | Start a new sign-in. If it stops again, report it with the detail above. |
+| TokenNotStored | The key was not stored (TokenNotStored) | Start a new sign-in. The secret set is unchanged. |
+
+Superseded and NoHostOnline keep the shared wording. RateLimited never occurs for Vibe.
+
+1. Expired sign-in. Mistral's `expired` and the code deadline both end SetupTimedOut. The countdown reads "Finish signing in within m:ss." and, at zero, the existing "This step ran out of time. Check again to see the setup."
+2. Denied. `denied` ends CodeRejected with the row above. The detail repeats Mistral's answer.
+3. A guest too old. The start is refused NoHostOnline, before a box boots. A new placement reason adds the host's line to the existing detail, as `NoConnectors` does: "no host of your tenant can run the setup box: atlas runs a supervisor too old to sign in to Mistral Vibe". The fix reads "Let a host update its supervisor to the current release, then start the setup again." The dashboard shows the existing `ProblemBlock` with "Try again" and "Add a host". `START_AGAIN` becomes "start the setup again", which fits every harness.
+4. E1 and E2 outcomes.
+   - E2 holds: the screens above.
+   - E2 fails and the wizard fallback runs: the same screens and copy. The person cannot tell the two apart.
+   - E1 finds a localhost listener: `takesCode` is true and AwaitingCode shows the existing `CodeForm`. Its lead becomes "Sign in and approve. Your browser then fails to open a page on localhost. Copy that page's full address and paste it below." The field label becomes "Address of the page that failed". This follows the pasted address of ADR-006. The phone flow then needs a copy of the address bar, so the no-code copy above does not apply.
+5. Key refused in a turn. The session shows the existing `TurnFailureBlock`. When E6 finds a distinct exit code, the turn fails CredentialRefused and the detail reads "Mistral refused the key MISTRAL_VIBE_KEY of secret set <name>. Sign in to Mistral Vibe again on that set." Otherwise the turn fails HarnessExited with Vibe's last stderr line as the detail. The fix stays "Fix what the detail names, then send the next prompt to start a new turn." A new sign-in replaces the member, and the next prompt runs on the new key.
+
+### Personas and secret sets
+
+1. Persona form. The Harness select lists "Mistral Vibe". The files hint reads "Paths come from the catalog for Mistral Vibe 3.2.0." and offers `.vibe/config.toml` and `.vibe/AGENTS.md`. Switching a persona to another harness clears them through the existing dialog.
+2. Sign-in lane. The "Mistral Vibe subscription" card above. Its key is a Subscription token with an expiry.
+3. Pasted lane. The "API key or token" card. "For" lists Mistral, and "Type" offers only "API key", so the form picks it and fills `MISTRAL_API_KEY` from the catalog. A Mistral Subscription token comes only from the sign-in, because the person has no expiry to enter for it.
+4. Harnesses screen. Mistral Vibe 3.2.0 appears with its credentials "Mistral SubscriptionToken, Mistral ApiKey", and pins like any harness.
+5. Model choice. The Model field stays free text. On the sign-in key, a model other than `mistral-large-4-0` or `mistral-medium-3.5` is refused ModelUnsupported before a box boots, and the start form shows the problem. Its detail names the two models. A pasted API key takes any model Mistral serves.
+
+### State table
+
+| Setup state | Badge | Element | Copy | Action |
+| ----------- | ----- | ------- | ---- | ------ |
+| Start pending | Setting up | `Status` Waiting | Starting a setup box. Placing a box on one of your hosts. | Cancel |
+| Start refused | Not connected | `ProblemBlock` | The problem's title, detail and fix | Try again, Add a host on NoHostOnline |
+| Starting | Setting up | `Status` Waiting and `Countdown` | The setup box is booting. It runs the Mistral Vibe sign-in from your pinned Mistral Vibe 3.2.0. The sign-in link shows here as soon as the box prints it. / The sign-in link shows within m:ss. | Cancel |
+| AwaitingCode, no code | Setting up | Text, link, `Countdown` | Open this link on your phone and approve. This page updates by itself. / the URL / Finish signing in within m:ss. | Cancel |
+| AwaitingCode, code (E1 listener) | Setting up | `CodeForm` | Sign in and approve. Your browser then fails to open a page on localhost. Copy that page's full address and paste it below. | Send code, Cancel |
+| Minting | | | Never shown: a Vibe setup completes from AwaitingCode. | |
+| Completed | Connected | `Status` Done | Mistral Vibe key saved. The secret set holds MISTRAL_VIBE_KEY. It expires 2027-12-02. | Done |
+| Failed | Failed | `ProblemCard` | The Errors table row and the setup's detail | Start a new sign-in, Add a host on NoHostOnline |
+| Countdown at zero | Setting up | Text and `CheckAgain` | This step ran out of time. Check again to see the setup. | Check again |
+
 ## Changes per repository
 
 1. tumpel/protocol: `UvToolInstallRecipe` in the `InstallRecipe` union (`models.tsp`). `MistralAgent` and `MISTRAL_VIBE_KEY` in `claude-setup.tsp`, with the setup docs. The Vibe branch in the `GuestClaudeSetupStart` doc and a guest protocol bump (`supervisor.tsp`). The start operation doc (`operations.tsp`). Regenerated Rust and npm output.
