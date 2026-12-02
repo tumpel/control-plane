@@ -18,6 +18,7 @@ import {
   type OfferedPrompt,
   type Session,
   TenantSessions,
+  type TurnFailureReason,
   type TurnRow,
 } from "./tenant-sessions.ts";
 
@@ -494,7 +495,12 @@ export abstract class TenantSubscriptions extends TenantSessions {
   private commitBatch(row: SubscriptionRow, turnId: string, prompt: string, lastEventId: number): void {
     const sql = this.ctx.storage.sql;
     sql.exec("UPDATE turns SET prompt = ? WHERE turn_id = ?", prompt, turnId);
-    sql.exec("UPDATE subscription_turns SET composed = 1, last_event_id = ? WHERE turn_id = ?", lastEventId, turnId);
+    sql.exec(
+      "UPDATE subscription_turns SET composed = 1, after_event_id = ?, last_event_id = ? WHERE turn_id = ?",
+      row.cursor_event_id,
+      lastEventId,
+      turnId,
+    );
     if (row.state === "Active" && this.undeliveredAfter(row.subscription_id, lastEventId)) {
       this.ensureDelivery(row.subscription_id, Date.now());
     }
@@ -572,8 +578,29 @@ export abstract class TenantSubscriptions extends TenantSessions {
   }
 
   protected override cancelReleased(sessionId: string, turnId: string, detail: string, now: number): void {
+    this.returnEvents(turnId);
     this.ctx.storage.sql.exec("DELETE FROM subscription_turns WHERE turn_id = ?", turnId);
     super.cancelReleased(sessionId, turnId, detail, now);
+  }
+
+  protected override cancelWaiting(
+    sessionId: string,
+    turnId: string,
+    reason: TurnFailureReason,
+    detail: string,
+    now: number,
+  ): void {
+    this.returnEvents(turnId);
+    super.cancelWaiting(sessionId, turnId, reason, detail, now);
+  }
+
+  private returnEvents(turnId: string): void {
+    this.ctx.storage.sql.exec(
+      `UPDATE subscriptions SET cursor_event_id = st.after_event_id FROM subscription_turns AS st
+      WHERE st.turn_id = ? AND st.composed = 1 AND st.subscription_id = subscriptions.subscription_id
+        AND subscriptions.cursor_event_id > st.after_event_id`,
+      turnId,
+    );
   }
 
   private pause(row: SubscriptionRow, reason: PauseReason, now: number): void {

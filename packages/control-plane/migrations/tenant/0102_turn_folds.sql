@@ -10,3 +10,6 @@ CREATE TABLE turn_fold_cancels (
   turn_id TEXT NOT NULL PRIMARY KEY REFERENCES turn_folds (turn_id) ON DELETE CASCADE,
   detail TEXT NOT NULL CHECK (length(detail) > 0)
 );
+
+ALTER TABLE subscription_turns ADD COLUMN after_event_id INTEGER NOT NULL DEFAULT 0;
+UPDATE subscription_turns SET after_event_id = last_event_id;

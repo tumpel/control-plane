@@ -152,7 +152,7 @@ type BoxRetention = z.infer<typeof BoxRetentionSchema>;
 type ConnectorTokenServed = z.infer<typeof ServeConnectorTokenResultSchema>["served"];
 export type SessionIssue = z.infer<typeof SessionIssueSchema>;
 export type IssueOfSession = Omit<SessionIssue, "sessionId">;
-type TurnFailureReason = TurnFailure["reason"];
+export type TurnFailureReason = TurnFailure["reason"];
 type SessionState = Session["state"];
 export type StopFailure = z.infer<typeof StopFailureSchema>;
 type IdentityAnswer = { kind: "Identity"; identity: CommitIdentity } | { kind: "Refused"; detail: string };
@@ -3489,7 +3489,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
       )
       .toArray();
     for (const { turn_id } of running) {
-      if (this.turnRow(turn_id)?.host_id !== hostId) continue;
+      const turn = this.turnRow(turn_id);
+      if (turn === null || !IN_FLIGHT.includes(turn.state) || turn.host_id !== hostId) continue;
+      if (this.foldedInto(turn_id) !== null) continue;
       await this.failTurn(tenantId, turn_id, "HostRevoked", turnDetail, iso(now));
     }
     const requests = this.ctx.storage.sql
@@ -4008,8 +4010,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const now = Date.now();
     const sql = this.ctx.storage.sql;
     await this.endTurn(tenantId, turn, now, (ended) => {
-      this.recordTurnFailure(turn.session_id, turnId, failure.reason, failure.detail, failedAt, ended.lineCount, now);
       const unborn = sessionState === "Idle" && turn.state === "Offered" && this.boxUnborn(turn);
+      this.recordTurnFailure(turn.session_id, turnId, failure.reason, failure.detail, failedAt, ended.lineCount, now);
       const entered = unborn ? "Stopped" : sessionState;
       sql.exec(
         "UPDATE sessions SET state = ?, last_line_seq = ?, updated_at = ? WHERE session_id = ?",
