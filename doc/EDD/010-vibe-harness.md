@@ -47,6 +47,16 @@ These findings drive the decisions. The appendix holds the source for each.
 
 8. Old hosts. An older guest runs `claude setup-token` for a harness it does not know. The control plane places a `MistralAgent` setup only on a host whose `guestProtocol` range reaches the version that adds the branch. Otherwise the start fails NoHostOnline, and the detail names the supervisor update. Turns run on every host, because `PromptOnStdin` already exists.
 
+## Per-task model routing
+
+The goal is to send a task to the lane that fits it: front-end work to a Mistral builder on the plan's Vibe allowance, heavier tasks to Claude Code on Opus. Routing uses the persona and model that every session start already names. Tumpel adds no router.
+
+1. Persona. An Owner creates a persona with `harness: MistralAgent` and a secret set whose Mistral credential is the setup's `MISTRAL_VIBE_KEY` (`tumpel_persona_create`). The persona fixes the harness and the secret set. Its `.vibe/AGENTS.md` carries the builder's instructions. Its `.vibe/config.toml` may set `active_model`.
+2. Pick per session. A Foreman starts each crew session with `tumpel_session_start`, naming the persona and the model for that task. A front-end task names the Mistral persona and `mistral-medium-3.5`. Any other task names a Claude Code persona and `claude-opus-5-5`. Crew tags work the same on every harness.
+3. Lane. A Mistral persona's secret set holds the sign-in key, so its turns spend the Vibe allowance (decision 4, confirmed by E7). A set holding a pasted `MISTRAL_API_KEY` spends API credit instead.
+4. Models. `tumpel_harness_list` shows `mistral-large-4-0` and `mistral-medium-3.5` for the sign-in lane. A start naming another model fails ModelUnsupported before a box boots. Pick the model at session start, because a resumed Vibe session can keep its first model (E4).
+5. Out of scope: picking a lane from the task text, falling back to another lane when the allowance runs out, budget tracking per lane, and a turn that switches harness mid-session.
+
 ## Changes per repository
 
 1. tumpel/protocol: `UvToolInstallRecipe` in the `InstallRecipe` union (`models.tsp`). `MistralAgent` and `MISTRAL_VIBE_KEY` in `claude-setup.tsp`, with the setup docs. The Vibe branch in the `GuestClaudeSetupStart` doc and a guest protocol bump (`supervisor.tsp`). The start operation doc (`operations.tsp`). Regenerated Rust and npm output.
