@@ -79,9 +79,7 @@ test("a stop offers capacity once and a claim clears the wait and signal", async
   assert.equal(sql.exec("SELECT COUNT(*) AS count FROM subscription_room_signals").one().count, 1);
   const claimBefore = world.tenantRowsWritten();
   await host.claims(first);
-  assert.equal(world.tenantRowsWritten() - claimBefore, 13);
-  assert.equal(sql.exec("SELECT COUNT(*) AS count FROM subscription_room_waits").one().count, 0);
-  assert.equal(sql.exec("SELECT COUNT(*) AS count FROM subscription_room_signals").one().count, 0);
+  assert.equal(world.tenantRowsWritten() - claimBefore, 9);
   await host.says({
     type: "TurnFailed",
     turnId: first.turnId,
@@ -94,7 +92,10 @@ test("a stop offers capacity once and a claim clears the wait and signal", async
   const reclaimBefore = world.tenantRowsWritten();
   await host.claims(reoffered);
   assert.equal(world.tenantRowsWritten() - reclaimBefore, 9);
+  assert.equal(sql.exec("SELECT COUNT(*) AS count FROM subscription_room_waits").one().count, 1);
+  await host.finishes(reoffered);
   assert.equal(sql.exec("SELECT COUNT(*) AS count FROM subscription_room_waits").one().count, 0);
+  assert.equal(sql.exec("SELECT COUNT(*) AS count FROM subscription_room_signals").one().count, 0);
 });
 
 test("a stop needs a wait and a new refusal allows a later stop to signal", async (t) => {

@@ -308,10 +308,19 @@ for (const code of ["PoolExhausted", "HarnessNotInCatalog", "ModelUnsupported"] 
       await world.call("pin", { pin: { harness: "ClaudeCode", harnessVersion: "2.1.1" }, now: Date.now() });
     }
     for (let refused = 1; refused <= 9; refused++) {
-      await refuse(wake.member, refused === 1 && code === "PoolExhausted" ? 13 : 11);
+      await refuse(wake.member, 11);
       assert.equal(deliveries(), 1);
       assert.equal(counter(), refused);
       await host.finishes(wake.offer);
+      assert.deepEqual(
+        sql
+          .exec(
+            "SELECT subscription_id FROM subscription_room_waits UNION ALL SELECT subscription_id FROM subscription_room_signals",
+          )
+          .toArray()
+          .map((row) => row.subscription_id),
+        fullBox === null ? [] : [subscription.subscriptionId],
+      );
       wake = await claimForeman(world, host, foreman.sessionId);
       assert.match(wake.offer.prompt, new RegExp(`"code":"${code}"`));
     }

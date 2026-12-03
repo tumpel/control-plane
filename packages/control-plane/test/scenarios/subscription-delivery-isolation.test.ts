@@ -66,6 +66,7 @@ test("a rejected host send preserves refusal signals and lets another Foreman cl
   const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${crew.session.sessionId}/archive`);
   assert.equal(archived.status, 200, await archived.clone().text());
   patched.mock.restore();
+  await a.host.answersSnapshot(a.subscription.sessionId);
 
   assert.deepEqual(
     rejected.map(({ previousFailures }) => previousFailures),
@@ -122,5 +123,6 @@ test("a rejected host send preserves refusal signals and lets another Foreman cl
   );
   await a.host.claims(redelivered);
   assert.equal((await world.turn(redelivered.turnId)).state, "Running");
+  await a.host.finishes(redelivered);
   assert.equal((await world.subscription(a.subscription.subscriptionId)).cursorEventId, signal.eventId);
 });
