@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PrepareOfferResultSchema, StartedSessionSchema, SteerSchema } from "@tumpel/schemas";
-import { TENANT_ID, World } from "./harness/world.ts";
+import { StartedSessionSchema, SteerSchema } from "@tumpel/schemas";
+import { World } from "./harness/world.ts";
 import { mcpPersona } from "./signal-fixtures.ts";
 
 test("a steer on a running turn is stored Pending in one row and two index entries, and the harness hook takes it as Delivered in one write", async (t) => {
@@ -17,18 +17,10 @@ test("a steer on a running turn is stored Pending in one row and two index entri
   );
   assert.equal(started.status, 200, await started.clone().text());
   const { turn } = StartedSessionSchema.parse(await started.json());
-  const offer = host.takeOffer();
+  const offer = host.take("TurnOffer");
+  assert.ok(offer.type === "TurnOffer");
   assert.equal(offer.turnId, turn.turnId);
-  const { prepared } = PrepareOfferResultSchema.parse(
-    await world.call("prepareOffer", {
-      tenantId: TENANT_ID,
-      turnId: offer.turnId,
-      hostId: host.hostId,
-      now: Date.now(),
-    }),
-  );
-  assert.equal(prepared.kind, "Ready");
-  const inbox = prepared.credential.connectors.find(({ connectorId }) => connectorId === "steer");
+  const inbox = offer.credential.connectors.find(({ connectorId }) => connectorId === "steer");
   assert.ok(inbox);
   await host.claims(offer);
   const listSteers = async () => {
