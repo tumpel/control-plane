@@ -669,9 +669,7 @@ const handlePersona = async (request: Request, url: URL, env: Env): Promise<Resp
     if (current === null) return personaNotFound(personaId);
     const patched = await patchFiles(env.STORE, caller.tenantId, current.files, body.value, "personas.patchFile");
     if (!patched.ok) return problem(patched.status, patched.problem);
-    const { name, secretSetId, connectorIds, boxMemoryMib, boxDiskMib, boxRetention } = current;
-    const change = { name, secretSetId, connectorIds, boxMemoryMib, boxDiskMib, boxRetention, files: patched.files };
-    return updatePersona(env, caller, current, change, "personas.patchFile");
+    return updatePersona(env, caller, current, { ...current, files: patched.files }, "personas.patchFile");
   }
   if (request.method === "PUT") {
     const body = await personaBody(request, PersonaUpdateSchema, "personas.update");
