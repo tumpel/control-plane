@@ -170,6 +170,9 @@ export const roomFreed = (before: HostHeadroom, after: HostHeadroom): "PoolExhau
     : null;
 };
 
+export const waitsForRoom = (hosts: readonly Unplaceable[]): boolean =>
+  hosts.some(({ reason }) => reason === "MemoryFull");
+
 export const degradedOnly = (hosts: readonly Unplaceable[]): boolean =>
   hosts.some(({ reason, host }) => reason === "NotOnline" && host.state === "Offline") &&
   hosts.every(({ reason }) => reason === "NotOnline" || reason === "NotHealthy");
