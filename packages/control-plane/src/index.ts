@@ -27,6 +27,7 @@ import {
   DeviceTokenRequestSchema,
   DeviceTokenSchema,
   EffectiveHarnessVersionSchema,
+  EnrolledHostSchema,
   EnrolmentTokenMintSchema,
   HarnessCatalogEntrySchema,
   HarnessPathSchema,
@@ -1136,7 +1137,7 @@ const handleEnrol = async (request: Request, _url: URL, env: Env): Promise<Respo
   const body = await parseBody(request, HostEnrolSchema, "enrol");
   if (!body.ok) return body.response;
   const enrolled = await enrolHost(env, body.value, Date.now());
-  return enrolled.ok ? json(enrolled.value) : refusal(enrolled);
+  return enrolled.ok ? json(EnrolledHostSchema.parse(enrolled.value)) : refusal(enrolled);
 };
 
 const handleListHosts = async (request: Request, _url: URL, env: Env): Promise<Response> => {
@@ -1489,7 +1490,7 @@ const corsHeaders = (request: Request, env: Env): Record<string, string> => {
   if (origin === null || !allowed.includes(origin)) return {};
   return {
     "access-control-allow-origin": origin,
-    "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
+    "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
     "access-control-allow-headers": "authorization, content-type, accept, mcp-protocol-version, mcp-method, mcp-name",
     "access-control-expose-headers": "www-authenticate",
     "access-control-max-age": "86400",

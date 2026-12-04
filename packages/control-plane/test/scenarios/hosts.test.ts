@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import {
   CloseCode,
+  EnrolledHostSchema,
   EnrolmentTokenSchema,
-  HostRecordSchema,
   HostSchema,
   MintedEnrolmentTokenSchema,
   ProblemSchema,
@@ -73,7 +73,7 @@ test("a host enrols with a one-time token, holds its channel, reads Degraded whe
   const key = hostKey();
   const first = await enrolWith("first", token, key.publicKey);
   assert.equal(first.status, 200);
-  const host = HostRecordSchema.parse(await first.json());
+  const host = EnrolledHostSchema.parse(await first.json());
   assert.equal(host.state, "Enrolled");
   assert.equal(host.name, "first");
 

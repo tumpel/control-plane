@@ -328,7 +328,7 @@ export const TOOLS: ToolDefinition[] = [
     "tumpel_host_patch",
     "PATCH",
     "/v1/hosts/{hostId}",
-    HostPathSchema.extend(HostPatchSchema.shape),
+    HostPathSchema.extend(HostPatchSchema.shape).strict(),
     "Change a host's name, its memoryOversubscriptionPercent (0 to 100: how far past its memory budget later admissions may reserve), or both; every other field stays.",
   ),
   rest(

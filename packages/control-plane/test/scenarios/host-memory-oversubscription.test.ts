@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { BoxDiskLimit, BoxMemoryLimit, HostSchema } from "@tumpel/schemas";
 import { UNMETERED, World } from "./harness/world.ts";
 
-test("a v42 host reads back its oversubscription percent, usage and channel, and fails a turn HostOutOfMemory", async (t) => {
+test("a v42 host reads back its oversubscription percent, usage and channel, and a replayed TurnFailed HostOutOfMemory lands", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", { protocolVersion: 42 });
@@ -34,13 +34,26 @@ test("a v42 host reads back its oversubscription percent, usage and channel, and
     },
   ]);
 
-  await host.says({
-    type: "TurnFailed",
-    turnId: offer.turnId,
-    reason: "HostOutOfMemory",
-    detail: "the kernel killed the box's harness",
-    failedAt: new Date().toISOString(),
-  });
+  const carried = host.carried();
+  const pending = {
+    type: "Frame" as const,
+    seq: carried.sent + 1,
+    ack: carried.received,
+    message: {
+      type: "TurnFailed" as const,
+      turnId: offer.turnId,
+      reason: "HostOutOfMemory" as const,
+      detail: "the kernel killed the box's harness",
+      failedAt: new Date().toISOString(),
+    },
+  };
+  const reconnected = await world.reconnect(host, { carried: { ...carried, sent: pending.seq }, unacked: [pending] });
+  await world.until(
+    "the replayed TurnFailed acked",
+    () => reconnected.unackedSeqs(),
+    (seqs) => seqs.length === 0,
+  );
+  assert.equal(reconnected.welcomedVersion(), 42);
   const turn = await world.turn(offer.turnId);
   assert.equal(turn.state === "Failed" ? turn.reason : turn.state, "HostOutOfMemory");
 });

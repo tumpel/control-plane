@@ -265,7 +265,7 @@ export class HostChannel extends DurableObject<Env> {
     await db.batch([
       db
         .prepare(
-          "UPDATE hosts SET supervisor_version = ?1, updated_at = ?2 WHERE host_id = ?3 AND supervisor_version IS NOT ?1",
+          "UPDATE hosts SET supervisor_version = ?1, updated_at = MAX(?2, updated_at + 1) WHERE host_id = ?3 AND supervisor_version IS NOT ?1",
         )
         .bind(welcomed.supervisorVersion, now, hostId),
       channelProtocolOldest === undefined

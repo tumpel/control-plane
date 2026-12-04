@@ -31,16 +31,52 @@ test("a host patch changes name and percentage, keeps an explicit 0 and refuses 
 
   assert.deepEqual(await problem(await patch(crypto.randomUUID(), { name: "ghost" })), [404, "NotFound"]);
 
+  type Statement = ReturnType<typeof world.db.prepare>;
+  const reached = (value: string) => {
+    let resolve = (): void => undefined;
+    const done = new Promise<void>((settle) => {
+      resolve = settle;
+    });
+    return { value, done, resolve };
+  };
+  const loserAtWrite = reached("loser");
+  const winnerWritten = reached("winner");
+  const holdWrite = (statement: Statement, params: unknown[]): void => {
+    const run = statement.run.bind(statement);
+    if (params.includes(winnerWritten.value)) {
+      statement.run = async () => {
+        await loserAtWrite.done;
+        const ran = await run();
+        winnerWritten.resolve();
+        return ran;
+      };
+    }
+    if (params.includes(loserAtWrite.value)) {
+      statement.run = async () => {
+        loserAtWrite.resolve();
+        await winnerWritten.done;
+        return run();
+      };
+    }
+  };
   const prepare = world.db.prepare.bind(world.db);
   t.mock.method(world.db, "prepare", (query: string) => {
-    if (query.includes("AND updated_at = ? AND state != 'Revoked'")) {
-      world.db.sql.exec("UPDATE hosts SET name = 'racer', updated_at = updated_at + 1 WHERE host_id = ?", hostId);
-    }
-    return prepare(query);
+    const statement = prepare(query);
+    const bind = statement.bind.bind(statement);
+    statement.bind = (...params: unknown[]) => {
+      holdWrite(statement, params);
+      return bind(...params);
+    };
+    return statement;
   });
-  assert.deepEqual(await problem(await patch(hostId, { name: "loser" })), [409, "Conflict"]);
+  const [won, lost] = await Promise.all([
+    patch(hostId, { name: "winner", memoryOversubscriptionPercent: 40 }),
+    patch(hostId, { name: "loser", memoryOversubscriptionPercent: 70 }),
+  ]);
   t.mock.restoreAll();
-  assert.deepEqual(await read(), ["racer", 0]);
+  assert.equal(won.status, 200);
+  assert.deepEqual(await problem(lost), [409, "Conflict"]);
+  assert.deepEqual(await read(), ["winner", 40]);
 
   assert.equal((await world.fetch(world.owner, "POST", `/v1/hosts/${hostId}/revoke`, "{}")).status, 200);
   assert.deepEqual(await problem(await patch(hostId, { name: "revoked" })), [410, "HostRevoked"]);
