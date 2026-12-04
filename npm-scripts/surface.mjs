@@ -110,6 +110,7 @@ const ALLOWLIST = {
   DeviceFlow_start: DEVICE_WIRE,
   DeviceFlow_token: DEVICE_WIRE,
   health: "liveness probe of the control plane, no principal",
+  Hosts_patch: "no route serves it yet; it leaves this list with its MCP tool and CLI command",
   Hosts_enrol: "host channel: the supervisor trades its one-time enrolment token for the host's identity",
   Releases_cli: RELEASE_DOWNLOAD,
   Releases_supervisor: RELEASE_DOWNLOAD,

@@ -166,6 +166,7 @@ Allowlist: operations that are not tenant operations, with no tool or command:
 - `DeviceFlow_start`: device-code wire the CLI signs in with before it holds a token.
 - `DeviceFlow_token`: device-code wire the CLI signs in with before it holds a token.
 - `health`: liveness probe of the control plane, no principal.
+- `Hosts_patch`: no route serves it yet; it leaves this list with its MCP tool and CLI command.
 - `Hosts_enrol`: host channel: the supervisor trades its one-time enrolment token for the host's identity.
 - `Releases_cli`: release download the installer and the supervisor fetch without sign-in.
 - `Releases_supervisor`: release download the installer and the supervisor fetch without sign-in.

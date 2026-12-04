@@ -3,7 +3,9 @@ import {
   type HostEnrolSchema,
   type HostLabelsPatchSchema,
   type HostSchema,
+  type HostUsageSchema,
   MintedEnrolmentTokenSchema,
+  type ReportedHostUsageSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
 import { decodeBase64 } from "./channel/protocol.ts";
@@ -20,6 +22,8 @@ export type Host = z.infer<typeof HostSchema>;
 export type { HostEntry, HostRecord };
 export type MintedEnrolmentToken = z.infer<typeof MintedEnrolmentTokenSchema>;
 export type EnrolmentToken = z.infer<typeof EnrolmentTokenSchema>;
+type ReportedHostUsage = z.infer<typeof ReportedHostUsageSchema>;
+type HostUsage = z.infer<typeof HostUsageSchema>;
 export type HostEnrol = z.infer<typeof HostEnrolSchema>;
 
 export type Outcome<T> = { ok: true; value: T } | Refused;
@@ -35,6 +39,7 @@ interface HostRow {
   public_key: string;
   supervisor_version: string;
   labels: string;
+  memory_oversubscription_percent: number;
   created_at: number;
   updated_at: number;
 }
@@ -42,7 +47,7 @@ interface HostRow {
 const HOST_COLUMNS =
   "host_id, tenant_id, name, state, architecture, cpu_count, memory_bytes, public_key, supervisor_version, created_at, updated_at";
 
-const HOST_SELECT = `${HOST_COLUMNS}, labels`;
+const HOST_SELECT = `${HOST_COLUMNS}, labels, memory_oversubscription_percent`;
 
 const toHost = (row: HostRow): HostEntry =>
   HostEntrySchema.parse({
@@ -57,6 +62,7 @@ const toHost = (row: HostRow): HostEntry =>
     publicKey: row.public_key,
     supervisorVersion: row.supervisor_version,
     labels: JSON.parse(row.labels),
+    memoryOversubscriptionPercent: row.memory_oversubscription_percent,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   });
@@ -270,15 +276,32 @@ export const listHosts = async (env: Pick<Env, "DB">, tenantId: string): Promise
 
 type HostPresence =
   | { state: HostEntry["state"]; presence: "Offline" }
-  | { state: "Online" | "Offline"; presence: "Online" | "Degraded"; heardAt: string };
+  | {
+      state: "Online" | "Offline";
+      presence: "Online" | "Degraded";
+      heardAt: string;
+      negotiatedChannelProtocol: number;
+      usage: HostUsage;
+    };
 
-const presenceOf = (host: HostEntry, usage: { updatedAt: number } | undefined, heardSince: number): HostPresence => {
+const presenceOf = (host: HostEntry, report: ReportedHostUsage | undefined, heardSince: number): HostPresence => {
   if (host.state === "Revoked") return { state: "Revoked", presence: "Offline" };
-  if (usage === undefined) return { state: host.state === "Enrolled" ? "Enrolled" : "Offline", presence: "Offline" };
-  const heardAt = new Date(usage.updatedAt).toISOString();
-  return usage.updatedAt < heardSince
-    ? { state: "Offline", presence: "Degraded", heardAt }
-    : { state: "Online", presence: "Online", heardAt };
+  if (report === undefined) return { state: host.state === "Enrolled" ? "Enrolled" : "Offline", presence: "Offline" };
+  const heard = {
+    heardAt: new Date(report.updatedAt).toISOString(),
+    negotiatedChannelProtocol: report.channelProtocol,
+    usage: {
+      loadAverage: report.loadAverage,
+      memoryAvailableMib: report.memoryAvailableMib,
+      diskBudgetMib: report.diskBudgetMib,
+      diskHeldMib: report.diskHeldMib,
+      memoryBudgetMib: report.memoryBudgetMib,
+      memoryHeldMib: report.memoryHeldMib,
+    },
+  };
+  return report.updatedAt < heardSince
+    ? { state: "Offline", presence: "Degraded", ...heard }
+    : { state: "Online", presence: "Online", ...heard };
 };
 
 export const hostOf = async (db: D1Database, tenantId: string, hostId: string): Promise<HostEntry | null> => {
@@ -291,7 +314,7 @@ export const hostOf = async (db: D1Database, tenantId: string, hostId: string): 
 
 export const withReportedHealth = (
   hosts: HostEntry[],
-  reports: { hostId: string; reportedHealth: HostRecord["reportedHealth"]; updatedAt: number }[],
+  reports: ReportedHostUsage[],
   heardSince: number,
 ): HostRecord[] => {
   const byHost = new Map(reports.map((report) => [report.hostId, report]));
