@@ -138,6 +138,7 @@ export class World {
   private api!: TenantApi;
   private tenants!: Namespace<object>;
   private hostChannels!: Namespace<HostChannel>;
+  private clocks!: Namespace<object>;
   private server!: ScenarioServer;
   github!: GitHubStub;
   access!: AccessStub;
@@ -181,6 +182,7 @@ export class World {
     const EventChannel = await imported<DurableObjectClass>("event-channel.ts", "EventChannel");
     const TenantMetrics = await imported<DurableObjectClass>("tenant-metrics.ts", "TenantMetrics");
     const WebhookSender = await imported<DurableObjectClass>("webhook-sender.ts", "WebhookSender");
+    const SubscriptionClock = await imported<DurableObjectClass>("subscription-clock.ts", "SubscriptionClock");
     const unreachable = () =>
       this.runtime.stubs(() => ({
         wake: () => Promise.reject(new Error("the webhook sender Durable Object is unreachable")),
@@ -198,6 +200,7 @@ export class World {
       WEBHOOKS:
         options.webhookSenders === "Running" ? this.runtime.namespace(WebhookSender, () => env, true) : unreachable(),
       TENANT_METRICS: this.runtime.namespace(TenantMetrics, () => env),
+      SUBSCRIPTION_CLOCKS: this.runtime.namespace(SubscriptionClock, () => env),
       METRICS: { writeDataPoint: (point: World["dataPoints"][number]) => this.dataPoints.push(point) },
       METRICS_DATASET: "tumpel_metrics_scenario",
       TUMPEL_SETTINGS: SETTINGS,
@@ -228,6 +231,7 @@ export class World {
     };
     this.tenants = this.runtime.namespace(Tenant, () => env);
     this.hostChannels = env.HOST as Namespace<HostChannel>;
+    this.clocks = env.SUBSCRIPTION_CLOCKS as Namespace<object>;
     env.TENANT = this.tenants;
     this.env = env;
     this.server = await ScenarioServer.listen((incoming) => this.worker.fetch(incoming, this.env));
@@ -507,6 +511,20 @@ export class World {
     const elapsed = performance.now() - started - (ioClock.spentMs - spent);
     await this.runtime.settle();
     return elapsed;
+  }
+
+  clockAlarm(subscriptionId: string): number | null {
+    return this.clocks.instance(`${TENANT_ID}/${subscriptionId}`).ctx.storage.alarmAt;
+  }
+
+  async clockStep(subscriptionId: string): Promise<void> {
+    const { object, ctx } = this.clocks.instance(`${TENANT_ID}/${subscriptionId}`);
+    const at = ctx.storage.alarmAt;
+    if (at === null || at > Date.now()) throw new Error(`the clock of subscription ${subscriptionId} has no alarm due`);
+    ctx.storage.alarmAt = null;
+    await ctx.unblocked();
+    await (object as unknown as { alarm(): Promise<void> }).alarm();
+    await this.settle();
   }
 
   hostOnline(name: string): Promise<Host> {

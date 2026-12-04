@@ -1,8 +1,12 @@
 language js(typescript)
 
+// SubscriptionClock may set an alarm: it arms only the next tick a person scheduled, so a cron subscription costs nothing between ticks.
 or {
-  `setAlarm`,
-  JsMethodClassMember(name=`alarm`) as $method where { $method <: not within JsClassDeclaration(id=`Tenant`) }
+  `setAlarm` as $call where { $call <: not within JsClassDeclaration(id=`SubscriptionClock`) },
+  JsMethodClassMember(name=`alarm`) as $method where {
+    $method <: not within JsClassDeclaration(id=`Tenant`),
+    $method <: not within JsClassDeclaration(id=`SubscriptionClock`)
+  }
 } as $found where {
   register_diagnostic(span=$found, message="No alarms: send inline, check expiry at read time, and let a failure fail.", severity="error")
 }

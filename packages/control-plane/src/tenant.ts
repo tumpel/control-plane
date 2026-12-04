@@ -43,6 +43,7 @@ import {
   type UnreadableSecretSet,
 } from "./secret-members.ts";
 import { checkStart } from "./sessions.ts";
+import { subscriptionClockName } from "./subscription-clock.ts";
 import {
   recordSupervisorUpdate,
   type SupervisorUpdateMessage,
@@ -372,6 +373,7 @@ export class Tenant extends TenantConnectors {
     );
     await this.meterUsage(operation);
     await this.offerDue(this.tenantName());
+    await this.syncClocks();
     this.wakeEvents();
     this.wakeWebhooks();
     this.ctx.waitUntil(this.deliverPushes(this.tenantName()));
@@ -388,6 +390,16 @@ export class Tenant extends TenantConnectors {
     if (!this.eventsAppended) return;
     this.eventsAppended = false;
     this.ctx.waitUntil(this.env.EVENTS.getByName(this.tenantName()).wake());
+  }
+
+  private async syncClocks(): Promise<void> {
+    const tenantId = this.tenantName();
+    await Promise.all(
+      this.takeClockChanges().map(({ subscriptionId, tickAt }) => {
+        const clock = this.env.SUBSCRIPTION_CLOCKS.getByName(subscriptionClockName(tenantId, subscriptionId));
+        return tickAt === null ? clock.disarm() : clock.arm({ tenantId, subscriptionId, tickAt });
+      }),
+    );
   }
 
   private wakeWebhooks(): void {
@@ -578,6 +590,9 @@ export class Tenant extends TenantConnectors {
     }),
     completeSubscription: ({ tenantId, subscriptionId, now }) => ({
       completed: this.completeSubscription(tenantId, subscriptionId, now),
+    }),
+    tickSubscription: ({ subscriptionId, tickAt, now }) => ({
+      nextTickAt: this.tickSubscription(subscriptionId, tickAt, now),
     }),
     setSessionTags: ({ tenantId, sessionId, tags, now }) => ({
       tagged: this.setSessionTags(tenantId, sessionId, tags, now),

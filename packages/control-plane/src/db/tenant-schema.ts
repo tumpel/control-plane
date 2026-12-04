@@ -650,6 +650,13 @@ export const subscriptionActives = sqliteTable("subscription_actives", {
     .references((): AnySQLiteColumn => subscriptions.subscriptionId, { onDelete: "cascade" }),
 });
 
+export const subscriptionArmedTicks = sqliteTable("subscription_armed_ticks", {
+  subscriptionId: text("subscription_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => subscriptionSchedules.subscriptionId, { onDelete: "cascade" }),
+  tickAt: integer("tick_at").notNull(),
+});
+
 export const subscriptionCrewFailingPauses = sqliteTable("subscription_crew_failing_pauses", {
   subscriptionId: text("subscription_id")
     .primaryKey()
@@ -716,6 +723,14 @@ export const subscriptionRoomWaits = sqliteTable("subscription_room_waits", {
   subscriptionId: text("subscription_id")
     .primaryKey()
     .references((): AnySQLiteColumn => subscriptions.subscriptionId, { onDelete: "cascade" }),
+});
+
+export const subscriptionSchedules = sqliteTable("subscription_schedules", {
+  subscriptionId: text("subscription_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => subscriptions.subscriptionId, { onDelete: "cascade" }),
+  cron: text("cron").notNull(),
+  timeZone: text("time_zone").notNull(),
 });
 
 export const subscriptionStartsRefusedPauses = sqliteTable("subscription_starts_refused_pauses", {

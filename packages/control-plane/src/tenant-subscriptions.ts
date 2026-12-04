@@ -18,6 +18,7 @@ import {
   deliveryPrompt,
   subscriptionPrompt,
 } from "./delivery-prompt.ts";
+import { tickAfter } from "./subscription-schedule.ts";
 import { endOfLog, type NewTenantEvent, oldestKept } from "./tenant-events.ts";
 import { type OfferedPrompt, type Session, TenantSessions, type TurnRow } from "./tenant-sessions.ts";
 
@@ -52,6 +53,7 @@ type SubscriptionRow = {
   updated_at: number;
   events: string;
   crew_tags: string;
+  schedule: string | null;
 };
 
 const SUBSCRIPTION_STATES = `WITH paused (subscription_id, state, variant) AS (
@@ -79,7 +81,8 @@ const crewMatch = (subscription: string, session: string, tags: string): string 
 const SUBSCRIPTION_SELECT = `${SUBSCRIPTION_STATES} SELECT s.subscription_id, s.session_id, s.prompt, s.goal, s.expires_at, s.cursor_event_id,
   s.crew_failures_in_a_row, s.delivery_failures_in_a_row, st.state, st.variant, s.created_at, s.updated_at,
   (SELECT json_group_array(event) FROM (SELECT event FROM subscription_events WHERE subscription_id = s.subscription_id ORDER BY event)) AS events,
-  (SELECT json_group_array(tag) FROM (SELECT tag FROM subscription_crew_tags WHERE subscription_id = s.subscription_id ORDER BY tag)) AS crew_tags
+  (SELECT json_group_array(tag) FROM (SELECT tag FROM subscription_crew_tags WHERE subscription_id = s.subscription_id ORDER BY tag)) AS crew_tags,
+  (SELECT json_object('cron', cron, 'timeZone', time_zone) FROM subscription_schedules WHERE subscription_id = s.subscription_id) AS schedule
   FROM subscriptions AS s JOIN states AS st ON st.subscription_id = s.subscription_id`;
 
 const STATE_TABLES = [
@@ -101,6 +104,7 @@ const toSubscription = (tenantId: string, row: SubscriptionRow): Subscription =>
     goal: row.goal,
     events: JSON.parse(row.events),
     crewTags: JSON.parse(row.crew_tags),
+    ...(row.schedule === null ? {} : { schedule: JSON.parse(row.schedule) }),
     expiresAt: row.expires_at,
     cursorEventId: row.cursor_event_id,
     crewFailuresInARow: row.crew_failures_in_a_row,
@@ -128,13 +132,15 @@ const eventMatch = (subscription: string, crew: string): string =>
 const MATCHED_EVENTS = `SELECT e.event_id, e.payload, e.created_at FROM events AS e
   LEFT JOIN event_sessions AS es ON es.event_id = e.event_id
   WHERE e.event_id > ?2
-    AND json_extract(e.payload, '$.event') IN (SELECT event FROM subscription_events WHERE subscription_id = ?1)
-    AND ${eventMatch("?1", `es.event_id IS NOT NULL AND (${crewMatch("?1", "es.session_id", "es.tags")})`)}`;
+    AND ((json_extract(e.payload, '$.event') = 'SubscriptionTicked' AND json_extract(e.payload, '$.subscriptionId') = ?1)
+      OR (json_extract(e.payload, '$.event') IN (SELECT event FROM subscription_events WHERE subscription_id = ?1)
+        AND ${eventMatch("?1", `es.event_id IS NOT NULL AND (${crewMatch("?1", "es.session_id", "es.tags")})`)}))`;
 
 const iso = (epochMs: number): string => new Date(epochMs).toISOString();
 
 export abstract class TenantSubscriptions extends TenantSessions {
   private due: Set<string> | null = null;
+  private readonly clockChanges = new Map<string, number | null>();
 
   protected getSubscription(tenantId: string, subscriptionId: string): Subscription | null {
     const row = this.subscriptionRow(subscriptionId);
@@ -189,6 +195,10 @@ export abstract class TenantSubscriptions extends TenantSessions {
       for (const tag of new Set(create.crewTags)) {
         sql.exec("INSERT INTO subscription_crew_tags (subscription_id, tag) VALUES (?, ?)", subscriptionId, tag);
       }
+      if (create.schedule === undefined) return;
+      durableDb(this.ctx.storage, {}).run(query`INSERT INTO subscription_schedules (subscription_id, cron, time_zone)
+        VALUES (${subscriptionId}, ${create.schedule.cron}, ${create.schedule.timeZone})`);
+      this.armClock(subscriptionId, now);
     });
     return { kind: "Created", subscription: this.presentSubscription(tenantId, subscriptionId) };
   }
@@ -228,6 +238,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
           now,
           subscriptionId,
         );
+        this.armClock(subscriptionId, now);
         this.deliverIfDue(subscriptionId, now);
       });
     }
@@ -258,9 +269,60 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (row === null) return false;
     this.ctx.storage.transactionSync(() => {
       this.cancelDelivery(row, now);
+      this.disarmClock(subscriptionId);
       this.ctx.storage.sql.exec("DELETE FROM subscriptions WHERE subscription_id = ?", subscriptionId);
     });
     return true;
+  }
+
+  protected tickSubscription(subscriptionId: string, tickAt: string, now: number): string | null {
+    const due = Date.parse(tickAt);
+    const db = durableDb(this.ctx.storage, {});
+    return this.ctx.storage.transactionSync(() => {
+      const armed = db.get<{ tick_at: number; session_id: string }>(
+        query`SELECT a.tick_at, s.session_id FROM subscription_armed_ticks AS a
+          JOIN subscriptions AS s ON s.subscription_id = a.subscription_id WHERE a.subscription_id = ${subscriptionId}`,
+      );
+      if (armed === undefined) return null;
+      if (armed.tick_at !== due) return iso(armed.tick_at);
+      this.appendEvent({ event: "SubscriptionTicked", subscriptionId, sessionId: armed.session_id, tickAt }, now);
+      const next = this.armTick(subscriptionId, Math.max(due, now));
+      if (next === null) db.run(query`DELETE FROM subscription_armed_ticks WHERE subscription_id = ${subscriptionId}`);
+      this.deliverIfDue(subscriptionId, now);
+      return next === null ? null : iso(next);
+    });
+  }
+
+  protected takeClockChanges(): { subscriptionId: string; tickAt: number | null }[] {
+    const changes = [...this.clockChanges].map(([subscriptionId, tickAt]) => ({ subscriptionId, tickAt }));
+    this.clockChanges.clear();
+    return changes;
+  }
+
+  private armTick(subscriptionId: string, after: number): number | null {
+    const db = durableDb(this.ctx.storage, {});
+    const scheduled = db.get<{ cron: string; time_zone: string; expires_at: string }>(
+      query`SELECT sc.cron, sc.time_zone, s.expires_at FROM subscription_schedules AS sc
+        JOIN subscriptions AS s ON s.subscription_id = sc.subscription_id WHERE sc.subscription_id = ${subscriptionId}`,
+    );
+    if (scheduled === undefined) return null;
+    const tickAt = tickAfter({ cron: scheduled.cron, timeZone: scheduled.time_zone }, after, scheduled.expires_at);
+    if (tickAt === null) return null;
+    db.run(query`INSERT INTO subscription_armed_ticks (subscription_id, tick_at) VALUES (${subscriptionId}, ${tickAt})
+      ON CONFLICT (subscription_id) DO UPDATE SET tick_at = excluded.tick_at`);
+    return tickAt;
+  }
+
+  private armClock(subscriptionId: string, now: number): void {
+    const tickAt = this.armTick(subscriptionId, now);
+    if (tickAt !== null) this.clockChanges.set(subscriptionId, tickAt);
+  }
+
+  private disarmClock(subscriptionId: string): void {
+    const disarmed = durableDb(this.ctx.storage, {}).get(
+      query`DELETE FROM subscription_armed_ticks WHERE subscription_id = ${subscriptionId} RETURNING subscription_id`,
+    );
+    if (disarmed !== undefined) this.clockChanges.set(subscriptionId, null);
   }
 
   protected expireSubscriptions(now: number): void {
@@ -524,6 +586,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
   private pause(row: SubscriptionRow, reason: PauseReason, now: number): void {
     const sql = this.ctx.storage.sql;
     this.cancelDelivery(row, now);
+    this.disarmClock(row.subscription_id);
     this.clearState(row.subscription_id);
     sql.exec("UPDATE subscriptions SET updated_at = ? WHERE subscription_id = ?", now, row.subscription_id);
     if (reason.kind === "ByRequest") {
@@ -571,6 +634,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
   private end(row: SubscriptionRow, reason: EndReason, now: number): void {
     const sql = this.ctx.storage.sql;
     this.cancelDelivery(row, now);
+    this.disarmClock(row.subscription_id);
     this.clearState(row.subscription_id);
     const db = durableDb(this.ctx.storage, {});
     db.run(query`DELETE FROM subscription_room_waits WHERE subscription_id = ${row.subscription_id}`);

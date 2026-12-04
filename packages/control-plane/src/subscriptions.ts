@@ -10,6 +10,7 @@ import { DELIVERY_PROMPT_LIMIT, subscriptionPrompt, widestReference } from "./de
 import { issues, json, type Problem, type ProblemStatus, parseBody, problem } from "./http.ts";
 import type { Caller } from "./identity.ts";
 import type { Env } from "./index.ts";
+import { scheduleRefusal, tickAfter } from "./subscription-schedule.ts";
 import { tenantApi } from "./tenant-api.ts";
 import type { Subscription } from "./tenant-subscriptions.ts";
 
@@ -82,8 +83,34 @@ const create = async (request: Request, env: Env, caller: Caller): Promise<Respo
       "Give an expiresAt in the future, such as seven days from now",
     );
   }
+  const { schedule } = subscription;
+  if (subscription.events.length === 0 && schedule === undefined) {
+    return invalid(
+      "Nothing starts a turn",
+      "the subscription lists no event type and has no schedule, so no delivery turn would ever start",
+      "List at least one event type in events, or give a schedule",
+    );
+  }
+  if (schedule !== undefined) {
+    const refusal = scheduleRefusal(schedule);
+    if (refusal !== null) {
+      return invalid(
+        "Invalid schedule",
+        refusal,
+        "Give five cron fields with values in range, such as 0 9 * * 1-5, and an IANA time zone, such as Europe/Amsterdam",
+      );
+    }
+    if (tickAfter(schedule, now, subscription.expiresAt) === null) {
+      return invalid(
+        "Schedule never ticks",
+        `cron ${schedule.cron} in ${schedule.timeZone} matches no time before expiresAt ${subscription.expiresAt}`,
+        "Give a cron expression that matches a time before expiresAt, or a later expiresAt",
+      );
+    }
+  }
   const tenant = tenantApi(env.TENANT, caller.tenantId);
-  const leanest = `${subscription.prompt}\n\n${widestReference(subscription.events)}`;
+  const delivered = schedule === undefined ? subscription.events : [...subscription.events, "SubscriptionTicked"];
+  const leanest = `${subscription.prompt}\n\n${widestReference(delivered)}`;
   const length = subscriptionPrompt(leanest, subscription.goal).length;
   if (length > DELIVERY_PROMPT_LIMIT) {
     return invalid(

@@ -83,7 +83,8 @@
       { "name": "HOST", "class_name": "HostChannel" },
       { "name": "TENANT_METRICS", "class_name": "TenantMetrics" },
       { "name": "EVENTS", "class_name": "EventChannel" },
-      { "name": "WEBHOOKS", "class_name": "WebhookSender" }
+      { "name": "WEBHOOKS", "class_name": "WebhookSender" },
+      { "name": "SUBSCRIPTION_CLOCKS", "class_name": "SubscriptionClock" }
     ]
   },
   "migrations": [
@@ -93,7 +94,8 @@
     { "tag": "v4", "new_sqlite_classes": ["TenantMetrics"] },
     { "tag": "v5", "new_sqlite_classes": ["EventChannel"] },
     { "tag": "v6", "new_sqlite_classes": ["WebhookSender"] },
-    { "tag": "v7", "deleted_classes": ["SessionTimer"] }
+    { "tag": "v7", "deleted_classes": ["SessionTimer"] },
+    { "tag": "v8", "new_sqlite_classes": ["SubscriptionClock"] }
   ],
   "rules": [{ "type": "Text", "globs": ["**/*.sql", "**/*.css", "**/*.sh", "**/*.jsonc"], "fallthrough": true }],
   "env": {
@@ -176,7 +178,8 @@
           { "name": "HOST", "class_name": "HostChannel" },
           { "name": "TENANT_METRICS", "class_name": "TenantMetrics" },
           { "name": "EVENTS", "class_name": "EventChannel" },
-          { "name": "WEBHOOKS", "class_name": "WebhookSender" }
+          { "name": "WEBHOOKS", "class_name": "WebhookSender" },
+          { "name": "SUBSCRIPTION_CLOCKS", "class_name": "SubscriptionClock" }
         ]
       },
       "migrations": [
@@ -186,7 +189,8 @@
         { "tag": "v4", "new_sqlite_classes": ["TenantMetrics"] },
         { "tag": "v5", "new_sqlite_classes": ["EventChannel"] },
         { "tag": "v6", "new_sqlite_classes": ["WebhookSender"] },
-        { "tag": "v7", "deleted_classes": ["SessionTimer"] }
+        { "tag": "v7", "deleted_classes": ["SessionTimer"] },
+        { "tag": "v8", "new_sqlite_classes": ["SubscriptionClock"] }
       ]
     }
   }

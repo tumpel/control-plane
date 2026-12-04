@@ -214,6 +214,7 @@ import { readRelease } from "./releases";
 import { keyPrefixMismatch, type UnreadableSecretSet, unreadableSecretSet } from "./secret-members.ts";
 import { handleSessions } from "./sessions";
 import { settingsOf } from "./settings";
+import type { SubscriptionClock } from "./subscription-clock.ts";
 import { handleSubscriptions } from "./subscriptions.ts";
 import type { PersonaWrite, Tenant } from "./tenant";
 import { tenantApi } from "./tenant-api.ts";
@@ -226,6 +227,7 @@ import { harnessCredential, noRelease, personaFiles, pinRefusal, repositoryToken
 
 export { EventChannel } from "./event-channel.ts";
 export { HostChannel } from "./host-channel";
+export { SubscriptionClock } from "./subscription-clock.ts";
 export { Tenant } from "./tenant";
 export { TenantMetrics } from "./tenant-metrics";
 export { WebhookSender } from "./webhook-sender.ts";
@@ -241,6 +243,7 @@ export interface Env extends SignerEnv {
   TENANT: DurableObjectNamespace<Tenant>;
   EVENTS: DurableObjectNamespace<EventChannel>;
   WEBHOOKS: DurableObjectNamespace<WebhookSender>;
+  SUBSCRIPTION_CLOCKS: DurableObjectNamespace<SubscriptionClock>;
   HOST: DurableObjectNamespace<HostChannel>;
   TENANT_METRICS: DurableObjectNamespace<TenantMetrics>;
   METRICS: AnalyticsEngineDataset;
