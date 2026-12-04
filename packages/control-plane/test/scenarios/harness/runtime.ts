@@ -583,10 +583,10 @@ export class Runtime {
   }
 }
 
-export const migratedDatabase = (directory: URL): DatabaseSync => {
+export const migratedDatabase = (directory: URL, before?: string): DatabaseSync => {
   const db = new DatabaseSync(":memory:", { enableForeignKeyConstraints: false });
   for (const name of readdirSync(directory)
-    .filter((file) => file.endsWith(".sql"))
+    .filter((file) => file.endsWith(".sql") && (before === undefined || file < before))
     .sort()) {
     db.exec(readFileSync(new URL(name, directory), "utf8"));
   }

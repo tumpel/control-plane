@@ -2440,7 +2440,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (this.turnRow(turnId)?.state !== "Running") return { kind: "NotRunning", state: turn.state };
     const steerId = crypto.randomUUID();
     sql.exec(
-      "INSERT INTO steers (steer_id, turn_id, prompt, created_at) VALUES (?, ?, ?, ?)",
+      "INSERT INTO steers (steer_id, turn_id, prompt, created_at, delivered) VALUES (?, ?, ?, ?, 0)",
       steerId,
       turnId,
       prompt,
