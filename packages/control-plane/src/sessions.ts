@@ -35,6 +35,7 @@ import type { Env } from "./index.ts";
 import type { StoredPersona } from "./persona-files.ts";
 import {
   degradedOnly,
+  diskShortDetail,
   fullUsages,
   memoryAction,
   placementRefusals,
@@ -174,7 +175,7 @@ export const why = (refused: Unplaceable): string => {
     return `${named} runs a supervisor too old to serve connectors`;
   }
   if (refused.reason === "NoDisk") {
-    return `${named} gives box disks ${refused.usage.diskBudgetMib} MiB and its boxes hold ${refused.usage.diskHeldMib} MiB of it, and the persona's boxes need ${refused.boxDiskMib} MiB`;
+    return `${named} ${diskShortDetail(refused.usage, refused.host.diskOversubscriptionPercent, refused.boxDiskMib)}`;
   }
   return `${named} has ${reservationLimit(refused.usage, refused.host.memoryOversubscriptionPercent)}, its boxes reserve ${refused.usage.memoryHeldMib} MiB of it, and the persona's boxes need ${refused.boxMemoryMib} MiB`;
 };
