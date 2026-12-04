@@ -2,11 +2,11 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { githubApi } from "./release-github.mjs";
 
-export const dispatchDeploy = async ({ token, event, run, github, notice = console.log }) => {
-  if (!token) {
-    notice("::notice::DEPLOY_DISPATCH_TOKEN is empty; skipping component-released dispatch to deploy.");
-    return { status: "skipped" };
-  }
+export const dispatchDeploy = async ({ token, event, run, github }) => {
+  if (!token)
+    throw new Error(
+      "DEPLOY_DISPATCH_TOKEN is empty, so component-released cannot reach tumpel/deploy; restore the repository secret and rerun this job.",
+    );
   if (
     event !== "workflow_run" ||
     run.name !== "checks" ||
