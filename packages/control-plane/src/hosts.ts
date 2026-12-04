@@ -345,8 +345,8 @@ export const revokeHost = async (env: Env, tenantId: string, hostId: string, now
     .bind(now, hostId, tenantId)
     .first<{ updated_at: number }>();
   if (revoked === null) throw new Error(`host ${hostId} was read and then not found to revoke`);
-  await tenantApi(env.TENANT, tenantId).call("forgetHostUsage", { hostId });
   await env.HOST.get(env.HOST.idFromName(hostId)).revoke("the tenant revoked this host");
+  await tenantApi(env.TENANT, tenantId).call("forgetHostUsage", { hostId });
   return {
     ok: true,
     value: {

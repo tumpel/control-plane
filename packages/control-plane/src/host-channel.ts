@@ -68,13 +68,14 @@ export class HostChannel extends DurableObject<Env> {
     );
   }
 
-  revoke(reason: string): void {
+  async revoke(reason: string): Promise<void> {
     const host = this.host();
     if (host === null) throw new Error("revoke reached a host object that was never registered");
     this.ctx.storage.sql.exec("UPDATE host SET revoked = 1");
     for (const socket of this.ctx.getWebSockets()) {
       control.revoke(this.context(socket, { ...host, revoked: 1 }, this.attachment(socket)), reason);
     }
+    await this.inbound;
   }
 
   releasePublished(releaseVersion: string): void {
@@ -181,7 +182,7 @@ export class HostChannel extends DurableObject<Env> {
       console.error(`FrameRefused: host ${host.host_id} frame ${event.seq}: ${event.reason}`);
     }
     if (event.kind === "Message") return this.take(socket, host.host_id, event.frame, attachment, context);
-    if (event.kind === "Heartbeat") return this.heartbeat(host.host_id, event, now, attachment, context);
+    if (event.kind === "Heartbeat") return this.heartbeat(socket, host.host_id, event, now, attachment, context);
     if (event.kind !== "Welcomed") return;
     await this.hello(host.host_id, event, now);
     for (const other of this.ctx.getWebSockets()) {
@@ -214,6 +215,7 @@ export class HostChannel extends DurableObject<Env> {
   }
 
   private async heartbeat(
+    socket: WebSocket,
     hostId: string,
     beat: Heartbeat,
     now: number,
@@ -240,7 +242,7 @@ export class HostChannel extends DurableObject<Env> {
       heldClaudeSetupIds: beat.heldClaudeSetupIds,
       heldTurnIds,
     });
-    control.beat(context);
+    if (socket.readyState === WebSocket.READY_STATE_OPEN) control.beat(context);
   }
 
   private async answer(
