@@ -2043,7 +2043,7 @@ suite("sessions", () => {
     assert.equal((await tool("tumpel_turn_failure", { turnId }, TurnFailureSchema)).reason, "Cancelled");
   });
 
-  test("turns sent while a turn runs wait Offered and start in send order, each when the turn before it ends", async () => {
+  test("turns sent while a turn runs wait Offered and go out as one turn, in send order, when the turn before them ends", async () => {
     const { host, tool, sessionStart } = await tenant();
     const started = await tool(
       "tumpel_session_start",
@@ -2072,23 +2072,16 @@ suite("sessions", () => {
       failedAt: new Date().toISOString(),
     });
     const secondOffer = await host.next("TurnOffer");
-    assert.deepEqual([secondOffer.turnId, secondOffer.boxId], [second.turnId, first.boxId]);
+    assert.deepEqual(
+      [secondOffer.turnId, secondOffer.boxId, secondOffer.prompt],
+      [
+        second.turnId,
+        first.boxId,
+        `Prompt from a send, turn ${second.turnId}:\ntwo\n\n---\n\nPrompt from a send, turn ${third.turnId}:\nthree`,
+      ],
+    );
     assert.equal(host.holds("TurnOffer"), false);
-    host.send({ type: "TurnClaim", turnId: second.turnId, boxId: secondOffer.boxId });
-    host.send({
-      type: "TurnLines",
-      turnId: second.turnId,
-      firstLineSeq: 1,
-      lines: ['{"type":"result","subtype":"success","is_error":false}'],
-    });
-    host.send({ type: "TurnComplete", turnId: second.turnId, lastLineSeq: 1, completedAt: new Date().toISOString() });
-    const snapshot = await host.next("SnapshotRequest");
-    assert.equal(snapshot.turnId, second.turnId);
-    assert.equal(host.holds("TurnOffer"), false, "the third turn waits for the second turn's snapshot");
-    await snapshotDone(host, snapshot, 14);
-
-    assert.equal((await host.next("TurnOffer")).turnId, third.turnId);
-    assert.equal((await tool("tumpel_turn_get", { turnId: second.turnId }, TurnSchema)).state, "Completed");
+    assert.equal((await tool("tumpel_turn_failure", { turnId: third.turnId }, TurnFailureSchema)).reason, "Cancelled");
   });
 
   test("a cancel fails a waiting turn Cancelled and the turns behind it keep their order, and a running turn is refused", async () => {

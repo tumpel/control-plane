@@ -27,6 +27,7 @@ import {
   TurnFailedEventSchema,
   TurnFailureSchema,
   TurnImageSchema,
+  TurnOfferSchema,
   TurnSchema,
   type TurnSendSchema,
 } from "@tumpel/schemas";
@@ -61,6 +62,7 @@ import { durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { deployDraining, type RunningTurns } from "./deploy-drain";
 import { generateDataKey, seal, unseal } from "./envelope.ts";
+import { type FoldCandidate, foldPrompts } from "./fold-prompt.ts";
 import {
   AGENT_SCOPE,
   botLogin,
@@ -313,6 +315,7 @@ type PersonaRow = {
 };
 
 export type OfferedPrompt = { kind: "Composed"; prompt: string } | { kind: "Uncomposable"; cause: string };
+export type FragmentPrompt = { kind: "Composed"; prompt: string; commit?: () => void } | { kind: "Uncomposable" };
 
 export type TurnRow = {
   turn_id: string;
@@ -458,6 +461,7 @@ const TURN_SELECT = `SELECT * FROM (
   SELECT turn_id, turns.session_id, host_id, box_id, prompt, (SELECT goal FROM turn_goals WHERE turn_goals.turn_id = turns.turn_id) AS goal, (SELECT warning FROM turn_warnings WHERE turn_warnings.turn_id = turns.turn_id) AS warning, state, line_count, turns.created_at, updated_at, reason, detail, failed_at
   FROM turns LEFT JOIN turn_failures USING (turn_id)
 )`;
+const NOT_FOLDED = (alias: string): string => `${alias}.turn_id NOT IN (SELECT turn_id FROM turn_folds)`;
 const SESSION_VIEW_SELECT = `SELECT s.session_id, s.principal_id, s.host_id, s.box_id, s.persona_id, s.repository, s.harness, s.harness_version, s.model, s.state, s.last_line_seq, s.endpoint, COALESCE(m.box_memory_mib, s.box_memory_mib) AS box_memory_mib, s.box_disk_mib, COALESCE(r.box_retention, 'Auto') AS box_retention, s.created_at, s.updated_at,
   t.turn_id AS last_turn_id, t.host_id AS last_turn_host_id, t.box_id AS last_turn_box_id, t.prompt AS last_turn_prompt, t.goal AS last_turn_goal, t.warning AS last_turn_warning, t.state AS last_turn_state,
   t.line_count AS last_turn_line_count, t.created_at AS last_turn_created_at, t.updated_at AS last_turn_at,
@@ -469,7 +473,7 @@ const SESSION_VIEW_SELECT = `SELECT s.session_id, s.principal_id, s.host_id, s.b
   COALESCE(fi.guest_image_digest, li.base_image_digest) AS image_digest, li.harness_layer_digest AS image_harness_layer_digest,
   pl.prebuild_id AS layer_prebuild_id, pl.layer_digest, la.reason AS layer_reason, la.detail AS layer_detail
   FROM sessions AS s
-  JOIN (${TURN_SELECT}) AS t ON t.turn_id = (SELECT turn_id FROM turns WHERE session_id = s.session_id ORDER BY created_at DESC, turn_id DESC LIMIT 1)
+  JOIN (${TURN_SELECT}) AS t ON t.turn_id = (SELECT v.turn_id FROM turns AS v WHERE v.session_id = s.session_id AND ${NOT_FOLDED("v")} ORDER BY v.created_at DESC, v.turn_id DESC LIMIT 1)
   LEFT JOIN session_issues AS i ON i.session_id = s.session_id
   LEFT JOIN session_box_memory AS m ON m.session_id = s.session_id
   LEFT JOIN session_box_retention AS r ON r.session_id = s.session_id
@@ -981,7 +985,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private latestTurn(sessionId: string, state: string | null): TurnRow | null {
     const [row] = this.ctx.storage.sql
       .exec<TurnRow>(
-        `${TURN_SELECT} AS v WHERE v.session_id = ?1 AND (?2 IS NULL OR v.state = ?2)
+        `${TURN_SELECT} AS v WHERE v.session_id = ?1 AND (?2 IS NULL OR v.state = ?2) AND ${NOT_FOLDED("v")}
         AND NOT (v.state IN ('Offered', 'Running') AND EXISTS (
           SELECT 1 FROM turns AS older WHERE older.session_id = v.session_id AND older.state IN ('Offered', 'Running')
           AND (older.created_at, older.turn_id) < (v.created_at, v.turn_id)))
@@ -1010,6 +1014,57 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   protected offeredPrompt(harness: string, turn: TurnRow): OfferedPrompt {
     return { kind: "Composed", prompt: offerPrompt(harness, turn) };
+  }
+
+  protected fragmentPrompt(turn: TurnRow): FragmentPrompt {
+    return { kind: "Composed", prompt: turn.prompt };
+  }
+
+  protected promptSource(_turnId: string): string {
+    return "a send";
+  }
+
+  private foldedPrompt(harness: string, head: TurnRow, next: () => FoldCandidate | null): OfferedPrompt {
+    const own = this.offeredPrompt(harness, { ...head, goal: null });
+    if (own.kind === "Uncomposable") return own;
+    const limit =
+      (head.goal === null ? undefined : GOAL_FOLDS.get(harness)?.limit) ?? TurnOfferSchema.shape.prompt.maxLength;
+    if (limit === null) throw new Error("the turn offer schema sets no prompt limit");
+    const prompt = foldPrompts(
+      { turnId: head.turn_id, source: this.promptSource(head.turn_id), prompt: own.prompt, goal: null },
+      next,
+      (merged) => offerPrompt(harness, { ...head, prompt: merged }),
+      limit,
+    );
+    return { kind: "Composed", prompt };
+  }
+
+  private fold(harness: string, head: TurnRow, now: number): void {
+    const sql = this.ctx.storage.sql;
+    const waiting = this.inFlightTurns(head.session_id).filter((row) => row.offer_sent === 0);
+    const detail = `This prompt was folded into turn ${head.turn_id}, which runs it with the prompts queued beside it. Read turn ${head.turn_id} for the outcome.`;
+    let at = 0;
+    this.foldedPrompt(harness, head, () => {
+      const row = waiting[at];
+      at += 1;
+      const turn = row === undefined ? null : this.turnRow(row.turn_id);
+      if (turn === null) return null;
+      const fragment = this.fragmentPrompt(turn);
+      if (fragment.kind === "Uncomposable") return null;
+      return {
+        fragment: {
+          turnId: turn.turn_id,
+          source: this.promptSource(turn.turn_id),
+          prompt: fragment.prompt,
+          goal: turn.goal,
+        },
+        accept: () => {
+          fragment.commit?.();
+          sql.exec("INSERT INTO turn_folds (turn_id, head_turn_id) VALUES (?, ?)", turn.turn_id, head.turn_id);
+          this.writeTurnFailure(turn.session_id, turn.turn_id, "Cancelled", detail, iso(now), 0, now);
+        },
+      };
+    });
   }
 
   private sessionEntered(sessionId: string, state: SessionState, now: number): void {
@@ -1320,7 +1375,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private async offer(tenantId: string, session: SessionRow, turn: TurnRow): Promise<void> {
-    this.ctx.storage.sql.exec("UPDATE turns SET offer_sent = 1, unheld_heartbeats = 0 WHERE turn_id = ?", turn.turn_id);
+    this.ctx.storage.transactionSync(() => {
+      const flipped = this.ctx.storage.sql.exec(
+        "UPDATE turns SET offer_sent = 1, unheld_heartbeats = 0 WHERE turn_id = ? AND offer_sent = 0",
+        turn.turn_id,
+      ).rowsWritten;
+      if (flipped > 0) this.fold(session.harness, turn, Date.now());
+    });
     const offer = await this.armOffer(tenantId, session, turn);
     if (offer === null) return;
     const refused = this.reportRefusesOffer(session.host_id, Date.now());
@@ -1428,6 +1489,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
     lineCount: number,
     now: number,
   ): void {
+    this.writeTurnFailure(sessionId, turnId, reason, fullDetail, failedAt, lineCount, now);
+    this.appendEvent({ event: "TurnFailed", turnId, sessionId, reason, detail: turnFailureDetail(fullDetail) }, now);
+  }
+
+  private writeTurnFailure(
+    sessionId: string,
+    turnId: string,
+    reason: TurnFailureReason,
+    fullDetail: string,
+    failedAt: string,
+    lineCount: number,
+    now: number,
+  ): void {
     const sql = this.ctx.storage.sql;
     const detail = turnFailureDetail(fullDetail);
     sql.exec(
@@ -1436,7 +1510,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       now,
       turnId,
     );
-    this.appendEvent({ event: "TurnFailed", turnId, sessionId, reason, detail }, now);
     sql.exec(
       "INSERT INTO turn_failures (turn_id, session_id, reason, detail, failed_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
       turnId,
@@ -1657,8 +1730,30 @@ export abstract class TenantSessions extends DurableObject<Env> {
     session: SessionRow,
     turn: TurnRow,
   ): { kind: "Composed"; offer: StoredTurnOffer } | { kind: "Uncomposable"; cause: string } {
-    const prompt = this.offeredPrompt(session.harness, turn);
+    const folds = this.ctx.storage.sql
+      .exec<{ turn_id: string }>(
+        `SELECT f.turn_id FROM turn_folds AS f JOIN turns AS t USING (turn_id)
+        WHERE f.head_turn_id = ? ORDER BY t.created_at, t.rowid`,
+        turn.turn_id,
+      )
+      .toArray();
+    let at = 0;
+    let accepted = 0;
+    const prompt = this.foldedPrompt(session.harness, turn, () => {
+      const row = folds[at];
+      at += 1;
+      const folded = row === undefined ? null : this.turnRow(row.turn_id);
+      if (folded === null) return null;
+      const source = this.promptSource(folded.turn_id);
+      return {
+        fragment: { turnId: folded.turn_id, source, prompt: folded.prompt, goal: folded.goal },
+        accept: () => {
+          accepted += 1;
+        },
+      };
+    });
     if (prompt.kind === "Uncomposable") return prompt;
+    if (accepted < folds.length) throw new Error(`turn ${turn.turn_id} no longer fits the prompts folded into it`);
     const prebuild = this.hostPrebuild(session.session_id);
     const offer: StoredTurnOffer = {
       type: "TurnOffer",
@@ -3975,7 +4070,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.ctx.storage.sql
         .exec(
           `SELECT 1 FROM sessions WHERE session_id = ?1 AND box_id = ?2
-          AND NOT EXISTS (SELECT 1 FROM turns WHERE session_id = ?1 AND box_id = ?2 AND turn_id != ?3 AND state != 'Offered')`,
+          AND NOT EXISTS (SELECT 1 FROM turns AS b WHERE b.session_id = ?1 AND b.box_id = ?2 AND b.turn_id != ?3 AND b.state != 'Offered'
+            AND ${NOT_FOLDED("b")})`,
           turn.session_id,
           turn.box_id,
           turn.turn_id,

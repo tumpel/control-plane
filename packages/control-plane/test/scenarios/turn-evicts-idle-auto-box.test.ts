@@ -198,3 +198,38 @@ test("a turn handed over from an updating host reaches the other host once, what
     [offer.turnId],
   );
 });
+
+test("a turn held for an eviction folds nothing, a send behind it stays cancellable, and the sends left fold in when it goes out", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "full", { usage: { ...DEFAULT_USAGE, memoryBudgetMib: BOX } });
+  const foreman = await world.startSession({ prompt: "plan the epic", tags: [] });
+  const foremanTurn = host.takeOffer();
+  await host.claims(foremanTurn);
+  await host.finishes(foremanTurn);
+  await host.dropsIdleBox(foremanTurn);
+  await world.startSession({ prompt: "idle crew", tags: [] });
+  const crew = host.takeOffer();
+  await host.claims(crew);
+  await host.finishes(crew);
+
+  const head = await world.sendTurn(foreman.sessionId, "resume the epic");
+  assert.deepEqual(host.take("BoxTeardown"), { type: "BoxTeardown", sessionId: crew.sessionId, boxId: crew.boxId });
+  await world.passes(1);
+  const cancelled = await world.sendTurn(foreman.sessionId, "never mind");
+  await world.passes(1);
+  const folded = await world.sendTurn(foreman.sessionId, "and tag the release");
+  const cancel = await world.fetch(world.owner, "POST", `/v1/turns/${cancelled.turnId}/cancel`);
+  assert.equal(cancel.status, 200, await cancel.clone().text());
+  assert.equal((await world.turn(folded.turnId)).state, "Offered");
+
+  await host.dropsIdleBox(crew);
+  const offer = host.takeOffer();
+  assert.deepEqual(
+    [offer.turnId, offer.prompt],
+    [
+      head.turnId,
+      `Prompt from a send, turn ${head.turnId}:\nresume the epic\n\n---\n\nPrompt from a send, turn ${folded.turnId}:\nand tag the release`,
+    ],
+  );
+});
