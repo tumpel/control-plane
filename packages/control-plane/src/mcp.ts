@@ -25,6 +25,7 @@ import {
   HarnessPinCreateSchema,
   HostLabelsPatchSchema,
   HostLabelsSchema,
+  HostPatchSchema,
   HostPathSchema,
   InvitationCreateSchema,
   InvitationPathSchema,
@@ -322,6 +323,13 @@ export const TOOLS: ToolDefinition[] = [
     "/v1/hosts/{hostId}",
     HostPathSchema,
     "Read one host with its presence, labels and the latest supervisor update phase and failure it reported.",
+  ),
+  rest(
+    "tumpel_host_patch",
+    "PATCH",
+    "/v1/hosts/{hostId}",
+    HostPathSchema.extend(HostPatchSchema.shape),
+    "Change a host's name, its memoryOversubscriptionPercent (0 to 100: how far past its memory budget later admissions may reserve), or both; every other field stays.",
   ),
   rest(
     "tumpel_host_revoke",

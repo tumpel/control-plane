@@ -2,6 +2,7 @@ import {
   EnrolmentTokenSchema,
   type HostEnrolSchema,
   type HostLabelsPatchSchema,
+  type HostPatchSchema,
   type HostSchema,
   type HostUsageSchema,
   MintedEnrolmentTokenSchema,
@@ -419,6 +420,50 @@ export const setHostLabels = async (
     .run();
   return { ok: true, value: { ...host, labels, updatedAt: now } };
 };
+
+const HOST_PATCH_COLUMNS = { name: "name", memoryOversubscriptionPercent: "memory_oversubscription_percent" } as const;
+
+export const patchHost = async (
+  db: D1Database,
+  tenantId: string,
+  hostId: string,
+  patch: z.infer<typeof HostPatchSchema>,
+  now: number,
+): Promise<Outcome<HostEntry>> => {
+  const host = await hostOf(db, tenantId, hostId);
+  if (host === null) return hostNotFound(hostId);
+  if (host.state === "Revoked") return hostRevokedForPatch(hostId);
+  const fields = Object.entries(patch).map(([key, value]) => ({
+    column: HOST_PATCH_COLUMNS[key as keyof typeof HOST_PATCH_COLUMNS],
+    value,
+  }));
+  const updated = await db
+    .prepare(
+      `UPDATE hosts SET ${fields.map(({ column }) => `${column} = ?`).join(", ")}, updated_at = MAX(?, updated_at + 1)
+      WHERE tenant_id = ? AND host_id = ? AND updated_at = ? AND state != 'Revoked'
+      RETURNING ${HOST_SELECT}`,
+    )
+    .bind(...fields.map(({ value }) => value), now, tenantId, hostId, host.updatedAt)
+    .first<HostRow>();
+  if (updated !== null) return { ok: true, value: toHost(updated) };
+  const current = await hostOf(db, tenantId, hostId);
+  if (current === null) return hostNotFound(hostId);
+  if (current.state === "Revoked") return hostRevokedForPatch(hostId);
+  return refuse(409, {
+    code: "Conflict",
+    title: "Host changed during the patch",
+    detail: `host ${hostId} changed after the patch read it; nothing was changed`,
+    fix: "Read the host again, then send the patch again",
+  });
+};
+
+const hostRevokedForPatch = (hostId: string): Refused =>
+  refuse(410, {
+    code: "HostRevoked",
+    title: "Host revoked",
+    detail: `host ${hostId} is revoked and takes no changes`,
+    fix: "Enrol the machine again and patch the new host",
+  });
 
 export const patchHostLabels = async (
   db: D1Database,

@@ -110,7 +110,6 @@ const ALLOWLIST = {
   DeviceFlow_start: DEVICE_WIRE,
   DeviceFlow_token: DEVICE_WIRE,
   health: "liveness probe of the control plane, no principal",
-  Hosts_patch: "no route serves it yet; it leaves this list with its MCP tool and CLI command",
   Hosts_enrol: "host channel: the supervisor trades its one-time enrolment token for the host's identity",
   Releases_cli: RELEASE_DOWNLOAD,
   Releases_supervisor: RELEASE_DOWNLOAD,
@@ -137,6 +136,10 @@ const CLI_ONLY = {
 };
 
 const MCP_ONLY = {
+  Hosts_patch: {
+    tool: "tumpel_host_patch",
+    reason: "the pinned CLI has no tumpel host patch yet; it leaves this list when the CLI ships the command",
+  },
   Personas_listMetadata: {
     tool: "tumpel_persona_list",
     reason: "MCP lists persona and file metadata through GET /v2/personas; the pinned CLI keeps the full v1 list",

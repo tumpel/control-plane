@@ -36,6 +36,7 @@ import {
   HostEnrolSchema,
   HostLabelsPatchSchema,
   HostLabelsSchema,
+  HostPatchSchema,
   IssuerJwksSchema,
   OAuthAuthorizationCodeRequestSchema,
   OAuthClientRegistrationSchema,
@@ -109,6 +110,7 @@ import {
   listEnrolmentTokens,
   listHosts,
   mintEnrolmentToken,
+  patchHost,
   patchHostLabels,
   revokeEnrolmentToken,
   revokeHost,
@@ -1256,9 +1258,18 @@ const handleHost = async (request: Request, url: URL, env: Env): Promise<Respons
   const action = matched?.[2];
   const revoking = action === "/revoke";
   const method = { "/revoke": "POST", "/labels": "PUT" }[action ?? ""] ?? "GET";
-  if (hostId === "" || request.method !== method) return null;
+  const patching = action === undefined && request.method === "PATCH";
+  if (hostId === "" || (request.method !== method && !patching)) return null;
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
+  if (patching) {
+    const body = await parseBody(request, HostPatchSchema, "hosts.patch");
+    if (!body.ok) return body.response;
+    const patched = await patchHost(env.DB, caller.tenantId, hostId, body.value, Date.now());
+    if (!patched.ok) return refusal(patched);
+    const [host] = await hostReads(env, caller.tenantId, [patched.value]);
+    return json(host);
+  }
   if (action === "/labels") {
     const body = await parseBody(request, HostLabelsSchema, "hosts.setLabels");
     if (!body.ok) return body.response;
