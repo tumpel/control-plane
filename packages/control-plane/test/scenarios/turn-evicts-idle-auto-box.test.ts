@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BoxDiskLimit, BoxMemoryLimit, GetTurnFailureResultSchema, StartSessionResultSchema } from "@tumpel/schemas";
+import {
+  BoxDiskLimit,
+  BoxMemoryLimit,
+  EventPageSchema,
+  GetTurnFailureResultSchema,
+  StartSessionResultSchema,
+} from "@tumpel/schemas";
+import { GOAL_FOLDS, GOAL_TURN_CAP } from "../../src/harness-catalog.ts";
 import { failsSnapshot, SnapshotRequestSchema } from "./harness/snapshot-chunks.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { TENANT_ID, type TurnOffer, World } from "./harness/world.ts";
@@ -234,7 +241,7 @@ test("a turn held for an eviction folds nothing, a send behind it stays cancella
   );
 });
 
-test("a folded head handed over to a host that must evict first adds a late send after its recorded folds, and a late send that does not fit runs next", async (t) => {
+test("a folded head handed over to a host that must evict first adds a late send after its recorded folds, and a late send that does not fit beside its recorded fold runs next", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const full = await world.online(world.owner, "full", { usage: { ...DEFAULT_USAGE, memoryBudgetMib: BOX } });
@@ -249,7 +256,10 @@ test("a folded head handed over to a host that must evict first adds a late send
   await world.passes(1);
   const head = await world.sendTurn(foreman.sessionId, "ship the release", "the release is out");
   await world.passes(1);
-  await world.sendTurn(foreman.sessionId, "bump the version");
+  const recorded = await world.sendTurn(
+    foreman.sessionId,
+    "bump the version in every package manifest and the changelog",
+  );
   await updating.finishes(first);
   const offered = updating.takeOffer();
   assert.equal(offered.turnId, head.turnId);
@@ -266,7 +276,24 @@ test("a folded head handed over to a host that must evict first adds a late send
   await world.passes(1);
   const late = await world.sendTurn(foreman.sessionId, "and tag it");
   await world.passes(1);
-  const oversized = await world.sendTurn(foreman.sessionId, "x".repeat(4_000));
+  const goal = GOAL_FOLDS.get("ClaudeCode");
+  if (goal === undefined) throw new Error("ClaudeCode takes a goal");
+  const section = (turnId: string, prompt: string): string => `Prompt from a send, turn ${turnId}:\n${prompt}`;
+  const length = (sections: string[]): number =>
+    goal.fold(sections.join("\n\n---\n\n"), "the release is out", GOAL_TURN_CAP).length;
+  const headSection = section(head.turnId, "ship the release");
+  const room = goal.limit - length([headSection, section(late.turnId, "and tag it"), section(late.turnId, "")]);
+  const tight = await world.sendTurn(foreman.sessionId, "x".repeat(room));
+  const tightSection = section(tight.turnId, "x".repeat(room));
+  assert.ok(length([headSection, tightSection]) <= goal.limit, "it fits beside the head alone");
+  assert.ok(
+    length([
+      headSection,
+      section(recorded.turnId, "bump the version in every package manifest and the changelog"),
+      tightSection,
+    ]) > goal.limit,
+    "it does not fit beside the head and its recorded fold",
+  );
 
   await full.dropsIdleBox(crew);
   const replacement = full.takeOffer();
@@ -283,9 +310,9 @@ test("a folded head handed over to a host that must evict first adds a late send
     "Cancelled",
     true,
   ]);
-  assert.equal((await world.turn(oversized.turnId)).state, "Offered");
+  assert.equal((await world.turn(tight.turnId)).state, "Offered");
 
-  const before = Number(world.tenantSql().exec("SELECT MAX(event_id) AS id FROM events").one().id);
+  const start = EventPageSchema.parse(await (await world.fetch(world.owner, "GET", "/v1/events")).json()).lastEventId;
   await full.claims(replacement);
   const lineSeq =
     Number(
@@ -300,13 +327,19 @@ test("a folded head handed over to a host that must evict first adds a late send
     completedAt: new Date().toISOString(),
   });
   await full.answersSnapshot(foreman.sessionId);
-  const ended = world
-    .tenantSql()
-    .exec("SELECT payload FROM events WHERE event_id > ? ORDER BY event_id", before)
-    .toArray()
-    .map((row) => JSON.parse(String(row.payload)) as { event: string; turnId?: string })
-    .filter(({ event }) => event === "TurnCompleted" || event === "TurnFailed")
-    .map(({ event, turnId }) => [event, turnId]);
+  const ended = [];
+  for (let after = start; ; ) {
+    const listed = await world.fetch(
+      world.owner,
+      "GET",
+      `/v1/events?afterEventId=${after}&event=TurnCompleted&event=TurnFailed`,
+    );
+    assert.equal(listed.status, 200);
+    const page = EventPageSchema.parse(await listed.json());
+    if (page.events.length === 0) break;
+    ended.push(...page.events.map((event) => [event.event, "turnId" in event ? event.turnId : null]));
+    after = page.lastEventId;
+  }
   assert.deepEqual(ended, [["TurnCompleted", head.turnId]]);
-  assert.equal(full.takeOffer().turnId, oversized.turnId);
+  assert.equal(full.takeOffer().turnId, tight.turnId);
 });

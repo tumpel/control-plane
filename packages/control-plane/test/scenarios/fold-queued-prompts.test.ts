@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ProblemSchema } from "@tumpel/schemas";
-import { TENANT_ID, World } from "./harness/world.ts";
+import { EventPageSchema, ProblemSchema } from "@tumpel/schemas";
+import { World } from "./harness/world.ts";
 
 const foldedDetail = (head: string): string =>
   `This prompt was folded into turn ${head}, which runs it with the prompts queued beside it. Read turn ${head} for the outcome.`;
@@ -69,23 +69,26 @@ test("a person send and two deliveries queued behind a running turn run as one t
     ]);
   }
 
-  const before = Number(world.tenantSql().exec("SELECT MAX(event_id) AS id FROM events").one().id);
+  const start = EventPageSchema.parse(await (await world.fetch(world.owner, "GET", "/v1/events")).json()).lastEventId;
   await host.claims(head);
   await host.finishes(head);
-  const ended = world
-    .tenantSql()
-    .exec("SELECT payload FROM events WHERE event_id > ? ORDER BY event_id", before)
-    .toArray()
-    .map((row) => JSON.parse(String(row.payload)) as { event: string; turnId?: string });
-  assert.deepEqual(
-    ended
-      .filter(({ event }) => event === "TurnCompleted" || event === "TurnFailed" || event === "SessionIdle")
-      .map(({ event, turnId }) => [event, turnId]),
-    [
-      ["TurnCompleted", person.turnId],
-      ["SessionIdle", person.turnId],
-    ],
-  );
+  const ended = [];
+  for (let after = start; ; ) {
+    const listed = await world.fetch(
+      world.owner,
+      "GET",
+      `/v1/events?afterEventId=${after}&event=TurnCompleted&event=TurnFailed&event=SessionIdle`,
+    );
+    assert.equal(listed.status, 200);
+    const page = EventPageSchema.parse(await listed.json());
+    if (page.events.length === 0) break;
+    ended.push(...page.events.map((event) => [event.event, "turnId" in event ? event.turnId : null]));
+    after = page.lastEventId;
+  }
+  assert.deepEqual(ended, [
+    ["TurnCompleted", person.turnId],
+    ["SessionIdle", person.turnId],
+  ]);
   for (const { subscriptionId, lastEventId } of deliveries) {
     const cursor = world
       .tenantSql()
@@ -290,14 +293,8 @@ test("a subscription deleted while its delivery rides an unclaimed head leaves t
   if (delivery === undefined) throw new Error(`the offer folds the delivery: ${head.prompt}`);
   const batch = (await world.turn(delivery)).prompt;
 
-  assert.deepEqual(
-    await world.call("deleteSubscription", {
-      tenantId: TENANT_ID,
-      subscriptionId: subscription.subscriptionId,
-      now: Date.now(),
-    }),
-    { deleted: true },
-  );
+  const deleted = await world.fetch(world.owner, "DELETE", `/v1/subscriptions/${subscription.subscriptionId}`);
+  assert.equal(deleted.status, 204, await deleted.clone().text());
   const replacement = await world.hostOnline("replacement");
   await updating.says({
     type: "TurnFailed",
