@@ -66,7 +66,7 @@ test("a stop offers capacity once and a claim clears the wait and signal", async
   assert.ok(extra);
   const before = world.tenantRowsWritten();
   await host.dropsIdleBox(crew.offer);
-  assert.equal(world.tenantRowsWritten() - before, 30);
+  assert.equal(world.tenantRowsWritten() - before, 32);
   assert.equal(signals(), 1);
   const first = takeCapacity();
 
@@ -198,7 +198,7 @@ test("a memory drop signals capacity without a box change", async (t) => {
   await world.settle();
   assert.equal(signals(), 1);
   assert.equal((await world.session(crew.session.sessionId)).state, "Running");
-  assert.equal(world.tenantRowsWritten() - before, 25);
+  assert.equal(world.tenantRowsWritten() - before, 27);
   takeCapacity();
   for (const memoryHeldMib of [24_000, 23_000, 22_000]) {
     const change = world.tenantRowsWritten();
@@ -222,7 +222,7 @@ test("a disk-only change signals when the heard-at refresh commits it", async (t
   const commitBefore = world.tenantRowsWritten();
   host.report({ diskHeldMib: 50_000 });
   await world.settle();
-  assert.equal(world.tenantRowsWritten() - commitBefore, 25);
+  assert.equal(world.tenantRowsWritten() - commitBefore, 27);
   assert.equal(signals(), 1);
   takeCapacity();
 });
@@ -244,7 +244,7 @@ test("a host becoming Healthy emits one HostDegraded capacity signal", async (t)
   host.raw({ ...heartbeat(), health: "Healthy" });
   await world.settle();
   assert.equal(signals(), 1);
-  assert.equal(world.tenantRowsWritten() - before, 25);
+  assert.equal(world.tenantRowsWritten() - before, 27);
   assert.match(takeCapacity().prompt, /"code":"HostDegraded"/);
   await host.beats();
   assert.equal(signals(), 1);
@@ -268,7 +268,7 @@ for (const presence of ["new host", "reconnect after grace"] as const) {
       FROM events WHERE json_extract(payload, '$.event') = 'CapacityAvailable'`)
       .one();
     assert.deepEqual({ ...signal }, { hostId: arrived.hostId, code: "NoHostAvailable" });
-    assert.equal(world.tenantRowsWritten() - before, 28);
+    assert.equal(world.tenantRowsWritten() - before, 30);
     await arrived.beats();
     assert.equal(signals(), 1);
   });

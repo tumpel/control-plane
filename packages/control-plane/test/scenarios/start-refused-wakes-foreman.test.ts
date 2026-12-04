@@ -83,7 +83,7 @@ test("a busy Foreman records a full-host refusal and skips prebuilds, unreadable
   assert.equal(refused.status, 409, await refused.clone().text());
   const pool = ProblemSchema.parse(await refused.json());
   assert.equal(pool.code, "PoolExhausted");
-  assert.equal(world.tenantRowsWritten() - beforeStart, 13);
+  assert.equal(world.tenantRowsWritten() - beforeStart, 15);
   const first = await listRefusals();
   assert.equal(first.length, 1);
   assert.deepEqual(
@@ -245,7 +245,7 @@ for (const code of ["PoolExhausted", "HarnessNotInCatalog", "ModelUnsupported"] 
       assert.equal(world.tenantRowsWritten() - before, writes);
     };
     for (let attempt = 1; attempt <= 6; attempt++) {
-      await refuse(foremanTurn.member, attempt === 1 ? (code === "PoolExhausted" ? 13 : 11) : 3);
+      await refuse(foremanTurn.member, attempt === 1 ? (code === "PoolExhausted" ? 15 : 13) : 3);
       assert.equal(count("StartRefused"), attempt);
       assert.equal(counter(), attempt);
       assert.equal(deliveries(), 1);
@@ -269,7 +269,7 @@ for (const code of ["PoolExhausted", "HarnessNotInCatalog", "ModelUnsupported"] 
       assert.equal(host.holds("TurnOffer"), false);
       const beforeStop = world.tenantRowsWritten();
       await host.dropsIdleBox(fullBox.offer);
-      assert.equal(world.tenantRowsWritten() - beforeStop, 30);
+      assert.equal(world.tenantRowsWritten() - beforeStop, 32);
       assert.equal((await world.session(fullBox.session.sessionId)).state, "Stopped");
       assert.equal(count("CapacityAvailable"), 1);
       assert.equal(deliveries(), 1);
@@ -295,7 +295,7 @@ for (const code of ["PoolExhausted", "HarnessNotInCatalog", "ModelUnsupported"] 
     );
     assert.equal(retry.status, 200, await retry.clone().text());
     const { session: crew } = StartedSessionSchema.parse(await retry.json());
-    assert.equal(world.tenantRowsWritten() - retryBefore, 27);
+    assert.equal(world.tenantRowsWritten() - retryBefore, 28);
     assert.equal(count("CapacityAvailable"), fullBox === null ? 0 : 1);
     assert.equal(counter(), 0);
     const crewOffer = host.takeOffer();
@@ -308,7 +308,7 @@ for (const code of ["PoolExhausted", "HarnessNotInCatalog", "ModelUnsupported"] 
       await world.call("pin", { pin: { harness: "ClaudeCode", harnessVersion: "2.1.1" }, now: Date.now() });
     }
     for (let refused = 1; refused <= 9; refused++) {
-      await refuse(wake.member, refused === 1 && code === "PoolExhausted" ? 13 : 11);
+      await refuse(wake.member, refused === 1 && code === "PoolExhausted" ? 15 : 13);
       assert.equal(deliveries(), 1);
       assert.equal(counter(), refused);
       await host.finishes(wake.offer);

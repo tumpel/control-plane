@@ -59,7 +59,7 @@ const foremanBusyOnFullHost = async (t: TestContext) => {
 test("nine refusals keep one delivery and the tenth pauses StartsRefused", async (t) => {
   const { world, host, foreman, subscription, count, deliveries, refuse } = await foremanBusyOnFullHost(t);
   for (let refused = 1; refused <= 9; refused++) {
-    assert.equal(await refuse(foreman.offer), refused === 1 ? 11 : 3);
+    assert.equal(await refuse(foreman.offer), refused === 1 ? 13 : 3);
     assert.equal(count(), refused);
     assert.equal(deliveries(), 1);
   }

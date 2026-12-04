@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BoxDiskLimit, BoxMemoryLimit, GetTurnFailureResultSchema, StartSessionResultSchema } from "@tumpel/schemas";
+import { BoxDiskLimit, BoxMemoryLimit, StartSessionResultSchema } from "@tumpel/schemas";
 import { failsSnapshot, SnapshotRequestSchema } from "./harness/snapshot-chunks.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
-import { TENANT_ID, type TurnOffer, World } from "./harness/world.ts";
+import { type TurnOffer, World } from "./harness/world.ts";
 
 const BOX = BoxMemoryLimit.DefaultMib;
 const DISK = BoxDiskLimit.DefaultMib;
@@ -47,7 +47,7 @@ test("a start short of disk snapshots and evicts an idle Auto box whose last sna
   assert.deepEqual([offered.sessionId, offered.turnId], [session.sessionId, turn.turnId]);
 });
 
-test("a failed eviction snapshot leaves the box Idle and fails the start on the first heartbeat", async (t) => {
+test("a failed eviction snapshot leaves the box Idle and holds the start Offered until the box is gone and the host reports room", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "full", { usage: { ...DEFAULT_USAGE, diskBudgetMib: DISK } });
@@ -76,19 +76,16 @@ test("a failed eviction snapshot leaves the box Idle and fails the start on the 
   assert.equal((await world.turn(turnId)).state, "Offered");
   await host.beats();
 
-  assert.equal((await world.turn(turnId)).state, "Failed");
-  const { failure } = GetTurnFailureResultSchema.parse(
-    await world.call("getTurnFailure", { tenantId: TENANT_ID, turnId }),
-  );
-  assert.equal(failure?.reason, "PoolExhausted");
-  assert.equal(
-    failure.detail,
-    `the idle boxes were asked to make room for this turn, and host full is still short of disk: it gives boxes ${DISK} MiB of disk and its other boxes hold ${DISK} MiB of it, so this turn's box disk of ${DISK} MiB does not fit; send the turn again`,
-  );
+  assert.equal((await world.turn(turnId)).state, "Offered");
   assert.equal((await world.session(idle.sessionId)).state, "Idle");
   assert.equal(host.holds("SnapshotRequest"), false);
   assert.equal(host.holds("BoxTeardown"), false);
   assert.equal(host.holds("TurnOffer"), false);
+
+  await host.dropsIdleBox(idle);
+  host.report({ memoryHeldMib: 0, diskHeldMib: 0 });
+  await world.settle();
+  assert.equal(host.takeOffer().turnId, turnId);
 });
 
 test("a turn to a session with no box, on a host whose memory idle Auto boxes of other sessions hold, tears down the oldest of them and is offered", async (t) => {
@@ -136,7 +133,7 @@ test("a turn to a session with no box, on a host whose memory idle Auto boxes of
   assert.deepEqual([resumed.turnId, resumed.sessionId], [sent.turnId, foreman.sessionId]);
   assert.notEqual(resumed.boxId, foremanTurn.boxId);
   const written = world.tenantRowsWritten() - before;
-  assert.ok(written <= 22, `the send, the eviction and the offer wrote ${written} tenant rows, over the bound of 22`);
+  assert.ok(written <= 23, `the send, the eviction and the offer wrote ${written} tenant rows, over the bound of 23`);
 });
 
 test("a Stopping box the host drops without a BoxGone becomes Stopped on its next heartbeat, and the turn waiting for its room is offered", async (t) => {

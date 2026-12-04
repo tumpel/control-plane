@@ -33,7 +33,7 @@ import { issues, json, noContent, type Parsed, parseBody, problem, type Refused,
 import { type Caller, whoamiOf } from "./identity.ts";
 import type { Env } from "./index.ts";
 import type { StoredPersona } from "./persona-files.ts";
-import { degradedOnly, placementRefusals, type Unplaceable, waitsForRoom } from "./placement.ts";
+import { degradedOnly, placementRefusals, type Unplaceable } from "./placement.ts";
 import { imageNotReleased, releaseUnreadable } from "./releases.ts";
 import { unreadableSecretSet } from "./secret-members.ts";
 import { settingsOf } from "./settings.ts";
@@ -222,7 +222,7 @@ const unplaced = (
       fix: `Check that tumpel-supervisor runs on a host and reaches the control plane, then ${retry}`,
     });
   }
-  if (waitsForRoom(hosts)) {
+  if (hosts.some(({ reason }) => reason === "MemoryFull")) {
     return refuse(409, {
       code: "PoolExhausted",
       title: "Every host's box memory is in use",

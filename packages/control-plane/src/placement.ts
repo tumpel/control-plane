@@ -170,8 +170,12 @@ export const roomFreed = (before: HostHeadroom, after: HostHeadroom): "PoolExhau
     : null;
 };
 
-export const waitsForRoom = (hosts: readonly Unplaceable[]): boolean =>
-  hosts.some(({ reason }) => reason === "MemoryFull");
+const roomCanFree = (refused: Unplaceable): boolean => {
+  if (refused.reason === "MemoryFull") return refused.boxMemoryMib <= refused.usage.memoryBudgetMib;
+  return (refused.reason === "NotOnline" || refused.reason === "NotHealthy") && refused.host.state !== "Revoked";
+};
+
+export const waitsForRoom = (hosts: readonly Unplaceable[]): boolean => hosts.some(roomCanFree);
 
 export const degradedOnly = (hosts: readonly Unplaceable[]): boolean =>
   hosts.some(({ reason, host }) => reason === "NotOnline" && host.state === "Offline") &&

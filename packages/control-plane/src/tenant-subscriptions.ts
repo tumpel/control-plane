@@ -308,13 +308,11 @@ export abstract class TenantSubscriptions extends TenantSessions {
   }
 
   protected async startDeliveries(tenantId: string): Promise<void> {
-    const sessions = this.ctx.storage.sql
-      .exec<{ session_id: string }>(
-        `SELECT DISTINCT t.session_id FROM subscription_turns AS st JOIN turns AS t ON t.turn_id = st.turn_id
-        WHERE t.state = 'Offered' ORDER BY t.session_id`,
-      )
-      .toArray();
-    for (const { session_id: sessionId } of sessions) {
+    const handedOff = durableDb(this.ctx.storage, {}).all<{ session_id: string }>(
+      query`UPDATE subscription_turns SET handed_off = 1 WHERE handed_off = 0
+        RETURNING (SELECT session_id FROM turns WHERE turns.turn_id = subscription_turns.turn_id) AS session_id`,
+    );
+    for (const sessionId of [...new Set(handedOff.map((row) => row.session_id))].sort()) {
       const now = Date.now();
       const next = this.ctx.storage.transactionSync(() => this.takeNextWaiting(sessionId, now));
       if (next !== null) await this.startWaiting(tenantId, sessionId, next);
