@@ -169,6 +169,10 @@ export class HostChannel extends DurableObject<Env> {
     if (host === null) throw new Error("a message reached a host object that was never registered");
     const attachment = this.attachment(socket);
     const context = this.context(socket, host, attachment);
+    if (host.revoked === 1) {
+      if (socket.readyState === WebSocket.READY_STATE_OPEN) control.revoke(context, "the tenant revoked this host");
+      return;
+    }
     if (typeof message !== "string") {
       control.close(context.port, CloseCode.ProtocolError, "channel messages are JSON text, not binary");
       return;

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ReportedHostUsageSchema } from "@tumpel/schemas";
+import { CloseCode, ReportedHostUsageSchema } from "@tumpel/schemas";
 import { World } from "./harness/world.ts";
 
 const reported = async (world: World, hostId: string) => {
@@ -21,17 +21,20 @@ type Gated = {
 };
 
 const HELD_GIVE_UP_MS = 5_000;
+const { setTimeout: realSetTimeout, clearTimeout: realClearTimeout } = globalThis;
 
 const within = async (what: string, reached: Promise<void>): Promise<void> => {
-  let done = false;
-  void reached.then(() => {
-    done = true;
+  let timer: ReturnType<typeof realSetTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = realSetTimeout(
+      () => reject(new Error(`gave up after ${HELD_GIVE_UP_MS} ms waiting for ${what}`)),
+      HELD_GIVE_UP_MS,
+    );
   });
-  const started = performance.now();
-  while (!done) {
-    if (performance.now() - started > HELD_GIVE_UP_MS)
-      assert.fail(`gave up after ${HELD_GIVE_UP_MS} ms waiting for ${what}`);
-    await new Promise<void>((resolve) => setImmediate(resolve));
+  try {
+    await Promise.race([reached, deadline]);
+  } finally {
+    realClearTimeout(timer);
   }
 };
 
@@ -200,6 +203,72 @@ test("a v44 Hello past verification when revoke starts finishes first, the frame
   assert.equal(beats.mock.callCount(), 0);
   assert.deepEqual(world.tenantSql().exec("SELECT host_id FROM host_reports").toArray(), []);
   assert.equal(storedRows(world), 0);
+});
+
+test("a Heartbeat queued behind a revoke leaves the host's unacknowledged frames in the ledger, and the socket closes revoked", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  await world.holdsAgentCredentials();
+  const host = await world.online(world.owner, "host-1", { protocolVersion: 44 });
+  host.quiet();
+  await world.startSession({ prompt: "hold an unacknowledged offer", tags: [] });
+  const offer = host.takeOffer();
+  const unacked = () =>
+    (
+      JSON.parse(
+        String(world.hostStorage(host.hostId).sql.exec("SELECT unacked FROM ledger").toArray()[0]?.unacked),
+      ) as {
+        message: { type: string; turnId?: string };
+      }[]
+    ).map((frame) => [frame.message.type, frame.message.turnId]);
+  assert.deepEqual(unacked(), [["TurnOffer", offer.turnId]]);
+
+  const channel = world.hostChannel(host.hostId) as unknown as Gated;
+  const entered = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
+  const arrived = Promise.withResolvers<void>();
+  const revoking = Promise.withResolvers<void>();
+  const hello = channel.hello.bind(channel);
+  const message = channel.webSocketMessage.bind(channel);
+  const revoke = channel.revoke.bind(channel);
+  t.mock.method(channel, "hello", async (...args: unknown[]) => {
+    entered.resolve();
+    await held.promise;
+    return hello(...args);
+  });
+  t.mock.method(channel, "webSocketMessage", (socket: unknown, data: unknown) => {
+    if (String(data).includes('"type":"Heartbeat"')) arrived.resolve();
+    return message(socket, data);
+  });
+  t.mock.method(channel, "revoke", (reason: string) => {
+    revoking.resolve();
+    return revoke(reason);
+  });
+
+  const reconnecting = world.reconnect(host, { protocolVersion: 44 });
+  let revoked: Promise<Response>;
+  try {
+    await within("the v44 Hello to reach the host channel", entered.promise);
+    host.report({});
+    await within("the old socket's acknowledging Heartbeat to queue behind the Hello", arrived.promise);
+    revoked = world.fetch(world.owner, "POST", `/v1/hosts/${host.hostId}/revoke`, "{}");
+    await within("revoke to reach the host channel", revoking.promise);
+  } catch (error) {
+    host.close();
+    void reconnecting.then(
+      (side) => side.close(),
+      () => undefined,
+    );
+    throw error;
+  } finally {
+    held.resolve();
+  }
+  assert.equal((await revoked).status, 200);
+  await reconnecting;
+  await world.settle();
+
+  assert.deepEqual(unacked(), [["TurnOffer", offer.turnId]]);
+  assert.equal((await host.closed()).code, CloseCode.Revoked);
 });
 
 test("a host that advertises 45 negotiates down to 44 and reports its free disk", async (t) => {
