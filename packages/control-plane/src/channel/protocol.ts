@@ -2,6 +2,7 @@ import {
   ControlEnvelopeSchema,
   type ControlFrameSchema,
   HelloSchema,
+  type HostDiskFreeSchema,
   HostEnvelopeSchema,
   HostFrameSchema,
   HostHeartbeatSchema,
@@ -24,12 +25,18 @@ export const HostEnvelopeBeforeDiskFreeSchema = z.discriminatedUnion("type", [
   HostFrameSchema,
 ]);
 
-export type HostEnvelope = z.infer<typeof HostEnvelopeBeforeDiskFreeSchema>;
+export type HostEnvelope = z.infer<typeof HostEnvelopeSchema> | z.infer<typeof HostEnvelopeBeforeDiskFreeSchema>;
 export type ControlEnvelope = z.infer<typeof ControlEnvelopeSchema>;
 export type Hello = Extract<HostEnvelope, { type: "Hello" }>;
 export type HostHeartbeat = Extract<HostEnvelope, { type: "Heartbeat" }>;
 
 export type ReportedUsage = z.infer<typeof HostUsageSchema>;
+export type HostDiskFree = z.infer<typeof HostDiskFreeSchema>;
+
+export const diskFreeOf = (report: Hello | HostHeartbeat): HostDiskFree =>
+  "diskAvailableMib" in report
+    ? { state: "Reported", diskAvailableMib: report.diskAvailableMib, diskFloorMib: report.diskFloorMib }
+    : { state: "NotReported" };
 export type MetricBatch = z.infer<typeof MetricBatchSchema>;
 export type HostReportedHealth = z.infer<typeof HostReportedHealthSchema>;
 export type HostFrame = z.infer<typeof HostFrameSchema>;

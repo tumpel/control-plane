@@ -685,13 +685,14 @@ export class Tenant extends TenantConnectors {
     transcriptCursor: async ({ tenantId, sessionId, after, turnId }) => ({
       cursor: await this.transcriptCursor(tenantId, sessionId, after, turnId),
     }),
-    hostHello: async ({ tenantId, hostId, boxCapacity, usage, now, channelProtocol, heldTurnIds }) => {
-      await this.hostHello(tenantId, hostId, { boxCapacity, channelProtocol, usage, now }, heldTurnIds);
+    hostHello: async ({ tenantId, hostId, boxCapacity, usage, diskFree, now, channelProtocol, heldTurnIds }) => {
+      await this.hostHello(tenantId, hostId, { boxCapacity, channelProtocol, usage, diskFree, now }, heldTurnIds);
       return {};
     },
     hostHeartbeat: async (input) => {
-      const { tenantId, hostId, boxCapacity, usage, reportedHealth, now, channelProtocol } = input;
-      await this.hostHeartbeat(tenantId, hostId, { boxCapacity, channelProtocol, usage, now }, reportedHealth, input);
+      const { tenantId, hostId, boxCapacity, usage, diskFree, reportedHealth, now, channelProtocol } = input;
+      const report = { boxCapacity, channelProtocol, usage, diskFree, now };
+      await this.hostHeartbeat(tenantId, hostId, report, reportedHealth, input);
       await this.failUnheldClaudeSetups(hostId, input.heldClaudeSetupIds, now);
       return {};
     },

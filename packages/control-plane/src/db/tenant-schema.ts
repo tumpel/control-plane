@@ -146,6 +146,14 @@ export const harnessPins = sqliteTable("harness_pins", {
   updatedAt: integer("updated_at").notNull(),
 });
 
+export const hostDiskFree = sqliteTable("host_disk_free", {
+  hostId: text("host_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => hostReports.hostId, { onDelete: "cascade" }),
+  diskAvailableMib: integer("disk_available_mib").notNull(),
+  diskFloorMib: integer("disk_floor_mib").notNull(),
+});
+
 export const hostReports = sqliteTable("host_reports", {
   hostId: text("host_id").primaryKey(),
   boxCapacity: integer("box_capacity").notNull(),

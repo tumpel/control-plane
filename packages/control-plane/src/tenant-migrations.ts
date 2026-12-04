@@ -109,6 +109,7 @@ import tenant0102 from "../migrations/tenant/0102_claude_setup_waits.sql";
 import tenant0103 from "../migrations/tenant/0103_room_signals_outlive_waits.sql";
 import tenant0104 from "../migrations/tenant/0104_turn_folds.sql";
 import tenant0105 from "../migrations/tenant/0105_room_wait_box_size.sql";
+import tenant0106 from "../migrations/tenant/0106_host_disk_free.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -223,4 +224,5 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0103_room_signals_outlive_waits", sql: tenant0103 },
   { name: "0104_turn_folds", sql: tenant0104 },
   { name: "0105_room_wait_box_size", sql: tenant0105 },
+  { name: "0106_host_disk_free", sql: tenant0106 },
 ];

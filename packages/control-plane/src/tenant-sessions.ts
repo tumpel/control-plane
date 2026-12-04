@@ -31,13 +31,14 @@ import {
   TurnSchema,
   type TurnSendSchema,
 } from "@tumpel/schemas";
-import { eq, inArray, sql as query } from "drizzle-orm";
+import { eq, inArray, ne, sql as query } from "drizzle-orm";
 import type { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import { boundedTo, turnFailureDetail } from "./bounded-detail.ts";
 import type {
   BootImage,
   DispatchConnector,
+  HostDiskFree,
   HostMessage,
   HostReportedHealth,
   PersonaFileDownload,
@@ -410,14 +411,24 @@ type HostReportRow = {
   boxes_warm: number;
   boxes_memory_mib: number;
   boxes_disk_mib: number;
+  disk_available_mib: number | null;
+  disk_floor_mib: number | null;
 };
 
+const storedDiskFree = ({ disk_available_mib, disk_floor_mib }: HostReportRow): HostDiskFree =>
+  disk_available_mib === null || disk_floor_mib === null
+    ? { state: "NotReported" }
+    : { state: "Reported", diskAvailableMib: disk_available_mib, diskFloorMib: disk_floor_mib };
+
 const HEARD_REFRESH_MS = 30_000;
+
+type HeardReport = { heard_at: number; channel_protocol: number };
 
 export type HostReport = {
   boxCapacity: number;
   channelProtocol: number;
   usage: ReportedUsage;
+  diskFree: HostDiskFree;
   now: number;
 };
 
@@ -1876,9 +1887,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   protected abstract offerRoomedSetup(tenantId: string, hostId: string, onShort: "Wait" | "Fail"): Promise<void>;
 
-  protected hostHeadroom(hostId: string): (HostHeadroom & { heard_at: number }) | undefined {
-    return durableDb(this.ctx.storage, {}).get<HostHeadroom & { heard_at: number }>(query`
-      SELECT reported_health, memory_held_mib, memory_budget_mib, disk_held_mib, disk_budget_mib, heard_at
+  protected hostHeadroom(hostId: string): (HostHeadroom & HeardReport) | undefined {
+    return durableDb(this.ctx.storage, {}).get<HostHeadroom & HeardReport>(query`
+      SELECT reported_health, memory_held_mib, memory_budget_mib, disk_held_mib, disk_budget_mib, heard_at,
+        channel_protocol
       FROM host_reports WHERE host_id = ${hostId}`);
   }
 
@@ -1889,8 +1901,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (code !== null) this.releaseRoom(hostId, code);
   }
 
-  private reportHost(hostId: string, report: HostReport): void {
-    this.ctx.storage.sql.exec(
+  private reportHost(hostId: string, report: HostReport): number {
+    return this.ctx.storage.sql.exec(
       `INSERT INTO host_reports (host_id, box_capacity, channel_protocol, memory_budget_mib, memory_held_mib,
         memory_available_mib, disk_budget_mib, disk_held_mib, load_average, heard_at, created_at)
       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
@@ -1915,7 +1927,25 @@ export abstract class TenantSessions extends DurableObject<Env> {
       report.usage.loadAverage,
       report.now,
       HEARD_REFRESH_MS,
-    );
+    ).rowsWritten;
+  }
+
+  private reportDiskFree(hostId: string, diskFree: HostDiskFree, reportWritten: boolean): void {
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const { hostDiskFree } = tenantSchema;
+    if (diskFree.state === "NotReported") {
+      db.delete(hostDiskFree).where(eq(hostDiskFree.hostId, hostId)).run();
+      return;
+    }
+    const { diskAvailableMib, diskFloorMib } = diskFree;
+    db.insert(hostDiskFree)
+      .values({ hostId, diskAvailableMib, diskFloorMib })
+      .onConflictDoUpdate({
+        target: hostDiskFree.hostId,
+        set: { diskAvailableMib, diskFloorMib },
+        setWhere: reportWritten ? undefined : ne(hostDiskFree.diskFloorMib, diskFloorMib),
+      })
+      .run();
   }
 
   private unheldTurns(hostId: string, heldTurnIds: string[]): UnheldTurnRow[] {
@@ -1978,7 +2008,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const becamePresent = this.becamePresent(heard, report.now);
       if (becamePresent) this.appendEvent({ event: "HostOnline", hostId }, report.now);
       const before = becamePresent ? undefined : heard;
-      this.reportHost(hostId, report);
+      this.reportDiskFree(hostId, report.diskFree, this.reportHost(hostId, report) > 0);
       if (before !== undefined) this.headroomChanged(hostId, before);
       if (becamePresent) this.releaseRoom(hostId, "NoHostAvailable");
       clearSupersededFailure(this.ctx.storage.sql, hostId);
@@ -2017,6 +2047,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
         report.now,
         HEARD_REFRESH_MS,
       );
+      if (before?.channel_protocol === report.channelProtocol)
+        this.reportDiskFree(hostId, report.diskFree, rowsWritten > 0);
       if (before !== undefined && rowsWritten > 0) this.headroomChanged(hostId, before);
       return {
         dropped: this.judgeHeldTurns(hostId, [...heldTurnIds, ...this.dispatchingOffers]),
@@ -2168,31 +2200,28 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private hostUsageWithout(tenantId: string, sessionId: string | null): ReportedHostUsage[] {
-    return this.ctx.storage.sql
-      .exec<HostReportRow>(
-        `SELECT r.host_id, r.box_capacity, r.channel_protocol, r.memory_budget_mib, r.memory_held_mib,
+    return durableDb(this.ctx.storage, tenantSchema)
+      .all<HostReportRow>(query`
+        SELECT r.host_id, r.box_capacity, r.channel_protocol, r.memory_budget_mib, r.memory_held_mib,
           r.memory_available_mib, r.disk_budget_mib, r.disk_held_mib, r.load_average, r.reported_health, r.heard_at,
-          r.created_at, COALESCE(b.running, 0) AS boxes_running, COALESCE(b.warm, 0) AS boxes_warm,
-          COALESCE(b.memory_mib, 0) AS boxes_memory_mib, COALESCE(b.disk_mib, 0) AS boxes_disk_mib
+          r.created_at, d.disk_available_mib, d.disk_floor_mib, COALESCE(b.running, 0) AS boxes_running,
+          COALESCE(b.warm, 0) AS boxes_warm, COALESCE(b.memory_mib, 0) AS boxes_memory_mib,
+          COALESCE(b.disk_mib, 0) AS boxes_disk_mib
         FROM host_reports r LEFT JOIN (
           SELECT host_id, SUM(running) AS running, SUM(warm) AS warm, SUM(memory_mib) AS memory_mib, SUM(disk_mib) AS disk_mib
           FROM (
             SELECT s.host_id, s.state IN ('Starting', 'Running') AS running, s.state IN ('Idle', 'Stopping') AS warm,
               COALESCE(m.box_memory_mib, s.box_memory_mib) AS memory_mib, s.box_disk_mib AS disk_mib
             FROM sessions s LEFT JOIN session_box_memory m ON m.session_id = s.session_id
-            WHERE s.state IN ('Starting', 'Running', 'Idle', 'Stopping') AND s.session_id IS NOT ?1
+            WHERE s.state IN ('Starting', 'Running', 'Idle', 'Stopping') AND s.session_id IS NOT ${sessionId}
             UNION ALL
-            SELECT c.host_id, 0, 0, ?2, ?3 FROM claude_setups c
+            SELECT c.host_id, 0, 0, ${SETUP_BOX.boxMemoryMib}, ${SETUP_BOX.boxDiskMib} FROM claude_setups c
             WHERE c.state IN ('Starting', 'AwaitingCode', 'Minting')
               AND NOT EXISTS (SELECT 1 FROM claude_setup_waits w WHERE w.claude_setup_id = c.claude_setup_id)
           ) GROUP BY host_id
         ) b ON b.host_id = r.host_id
-        ORDER BY r.created_at, r.host_id`,
-        sessionId,
-        SETUP_BOX.boxMemoryMib,
-        SETUP_BOX.boxDiskMib,
-      )
-      .toArray()
+        LEFT JOIN ${tenantSchema.hostDiskFree} d ON d.host_id = r.host_id
+        ORDER BY r.created_at, r.host_id`)
       .map((row) => ({
         hostId: row.host_id,
         tenantId,
@@ -2205,7 +2234,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         diskHeldMib: Math.max(row.disk_held_mib, row.boxes_disk_mib),
         memoryBudgetMib: row.memory_budget_mib,
         memoryHeldMib: Math.max(row.memory_held_mib, row.boxes_memory_mib),
-        diskFree: { state: "NotReported" } as const,
+        diskFree: storedDiskFree(row),
         reportedHealth: row.reported_health,
         channelProtocol: row.channel_protocol,
         createdAt: row.created_at,
