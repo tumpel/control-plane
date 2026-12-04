@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
-import { PersonaSchema, ProblemSchema } from "@tumpel/schemas";
+import { PersonaSchema, ProblemSchema, TenantEventSchema, TurnSchema } from "@tumpel/schemas";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
-import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
+import { World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
 
 const startOnHeldHost = async (t: TestContext, protocolVersion: number) => {
@@ -47,7 +47,7 @@ test("a v42 host refuses a 4096 MiB box with 34816 of 36130 MiB held against its
   assert.equal(problem.code, "PoolExhausted");
   assert.match(
     problem.detail,
-    /host-1 gives boxes 36130 MiB of memory and its boxes hold 34816 MiB of it, and the persona's boxes need 4096 MiB/,
+    /host-1 has a box memory reservation limit of 36130 MiB, its reported memory budget, its boxes reserve 34816 MiB of it, and the persona's boxes need 4096 MiB/,
   );
 });
 
@@ -66,37 +66,45 @@ test("raising a v43 host's percentage offers a held turn and appends CapacityAva
     events: ["StartRefused", "CapacityAvailable"],
     crewTags: ["crew:x"],
   });
-  const session = await world.startSession({ prompt: "start work", tags: [] });
-  const first = host.takeOffer();
-  await host.claims(first);
-  await host.finishes(first);
-  await host.dropsIdleBox(first);
+  const worker = await startBox(world, host, personaId, "start work", "Auto");
+  await host.finishes(worker.offer);
+  await host.dropsIdleBox(worker.offer);
   host.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib });
   await world.settle();
-  const held = await world.sendTurn(session.sessionId, "continue work");
-  assert.deepEqual(
-    await world.call("recordStartRefusal", {
-      tenantId: TENANT_ID,
-      refusal: { code: "PoolExhausted", detail: "The host has no room." },
-      caller: { kind: "Person", principalId: PRINCIPAL_ID },
-      personaId,
-      model: "opus",
-      requestedTags: ["crew:x"],
-      now: Date.now(),
-    }),
-    { kind: "Recorded" },
+  const sent = await world.fetch(
+    world.owner,
+    "POST",
+    `/v1/sessions/${worker.session.sessionId}/turns`,
+    JSON.stringify({ prompt: "continue work" }),
   );
+  assert.equal(sent.status, 200, await sent.clone().text());
+  const held = TurnSchema.parse(await sent.json());
+  const refused = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/sessions",
+    JSON.stringify({
+      personaId,
+      repository: "https://github.com/acme/app",
+      model: "opus",
+      prompt: "build part two",
+      tags: ["crew:x"],
+    }),
+  );
+  assert.equal(ProblemSchema.parse(await refused.json()).code, "PoolExhausted");
   await world.settle();
   assert.equal(host.holds("TurnOffer"), false);
-  const signals = () =>
-    world
-      .tenantSql()
-      .exec("SELECT COUNT(*) AS count FROM events WHERE json_extract(payload, '$.event') = 'CapacityAvailable'")
-      .one().count;
-  assert.equal(signals(), 0);
+  const signals = async () => {
+    const listed = await world.fetch(world.owner, "GET", "/v1/events?afterEventId=0&event=CapacityAvailable");
+    assert.equal(listed.status, 200);
+    return TenantEventSchema.array()
+      .parse((await listed.json()).events)
+      .map((event) => event.event === "CapacityAvailable" && { hostId: event.hostId, code: event.code });
+  };
+  assert.deepEqual(await signals(), []);
 
   assert.equal((await patch(25)).status, 200);
   await world.settle();
-  assert.equal(signals(), 1);
+  assert.deepEqual(await signals(), [{ hostId: host.hostId, code: "PoolExhausted" }]);
   assert.equal(host.takeOffer().turnId, held.turnId);
 });

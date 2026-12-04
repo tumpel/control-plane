@@ -46,11 +46,11 @@ export const oversubscribes = (channelProtocol: number): boolean => channelProto
 export const admissionBudgetMib = ({ memoryBudgetMib, channelProtocol }: ReportedHostUsage, percent: number): number =>
   oversubscribes(channelProtocol) ? Math.floor((memoryBudgetMib * (100 + percent)) / 100) : memoryBudgetMib;
 
-export const boxMemoryGiven = (usage: ReportedHostUsage, percent: number): string => {
-  const admitted = admissionBudgetMib(usage, percent);
-  return admitted === usage.memoryBudgetMib
-    ? `${admitted} MiB of memory`
-    : `${admitted} MiB of memory, its ${usage.memoryBudgetMib} MiB budget oversubscribed by ${percent}%,`;
+export const reservationLimit = (usage: ReportedHostUsage, percent: number): string => {
+  const limit = admissionBudgetMib(usage, percent);
+  return limit === usage.memoryBudgetMib
+    ? `a box memory reservation limit of ${limit} MiB, its reported memory budget`
+    : `a box memory reservation limit of ${limit} MiB, its reported memory budget of ${usage.memoryBudgetMib} MiB plus ${percent}%`;
 };
 
 const freeMemoryMib = (usage: ReportedHostUsage, percent: number): number =>
@@ -102,9 +102,9 @@ export const shortDetail = (
 ): string => {
   const held =
     short === "Memory"
-      ? `${boxMemoryGiven(usage, host.memoryOversubscriptionPercent)} and its other boxes hold ${usage.memoryHeldMib} MiB of it, so ${subject}'s box of ${box.boxMemoryMib} MiB`
-      : `${usage.diskBudgetMib} MiB of disk and its other boxes hold ${usage.diskHeldMib} MiB of it, so ${subject}'s box disk of ${box.boxDiskMib} MiB`;
-  return `the idle boxes were asked to make room for ${subject}, and host ${host.name} is still short of ${short.toLowerCase()}: it gives boxes ${held} does not fit`;
+      ? `it has ${reservationLimit(usage, host.memoryOversubscriptionPercent)}, and its other boxes reserve ${usage.memoryHeldMib} MiB of it, so ${subject}'s box of ${box.boxMemoryMib} MiB`
+      : `it gives boxes ${usage.diskBudgetMib} MiB of disk and its other boxes hold ${usage.diskHeldMib} MiB of it, so ${subject}'s box disk of ${box.boxDiskMib} MiB`;
+  return `the idle boxes were asked to make room for ${subject}, and host ${host.name} is still short of ${short.toLowerCase()}: ${held} does not fit`;
 };
 
 const assess = (

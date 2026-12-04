@@ -518,8 +518,8 @@ type ChunkReply = Extract<
 >;
 type StoredTurnOffer = Extract<StoredControlMessage, { type: "TurnOffer" }>;
 type SnapshotNotStored = Extract<StoredControlMessage, { type: "SnapshotNotStored" }>;
-type Handoff = { hostId: string; offer: StoredTurnOffer };
-type TurnHandoff = Handoff & { type: "TurnHandoff" };
+type Handoff = { hostId: string; offer: StoredTurnOffer; admittedOn: number | undefined };
+type TurnHandoff = Omit<Handoff, "admittedOn"> & { type: "TurnHandoff" };
 type StaleHosts = ReadonlyMap<string, number>;
 const NONE_STALE: StaleHosts = new Map();
 const UNKNOWN_SESSION_STATES: readonly string[] = ["Starting", "Running", "Idle", "Stopping"];
@@ -659,7 +659,10 @@ const toTurn = (tenantId: string, row: TurnRow, image: TurnImage | null, stale: 
     updatedAt: row.updated_at,
   });
 
-const undelivered = (host: string, sent: Exclude<OfferSent, "Sent"> | Error): [TurnFailureReason, string] => {
+const undelivered = (
+  host: string,
+  sent: Exclude<OfferSent, "Sent" | "Downgraded"> | Error,
+): [TurnFailureReason, string] => {
   if (sent instanceof Error)
     return [
       "Undelivered",
@@ -1322,17 +1325,26 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async offer(tenantId: string, session: SessionRow, turn: TurnRow): Promise<void> {
     this.ctx.storage.sql.exec("UPDATE turns SET offer_sent = 1, unheld_heartbeats = 0 WHERE turn_id = ?", turn.turn_id);
+    const admittedOn = this.reportedChannel(session.host_id);
     const offer = await this.armOffer(tenantId, session, turn);
     if (offer === null) return;
     const refused = this.reportRefusesOffer(session.host_id, Date.now());
     if (refused !== null) return this.sendSettled(tenantId, turn.turn_id, session.host_id, refused);
-    await this.dispatchOffer(tenantId, turn.turn_id, session.host_id, offer);
+    await this.dispatchOffer(tenantId, turn.turn_id, { hostId: session.host_id, offer, admittedOn });
   }
 
-  private async dispatchOffer(tenantId: string, turnId: string, hostId: string, offer: StoredTurnOffer): Promise<void> {
+  private reportedChannel(hostId: string): number | undefined {
+    return durableDb(this.ctx.storage, tenantSchema)
+      .select({ channelProtocol: tenantSchema.hostReports.channelProtocol })
+      .from(tenantSchema.hostReports)
+      .where(eq(tenantSchema.hostReports.hostId, hostId))
+      .get()?.channelProtocol;
+  }
+
+  private async dispatchOffer(tenantId: string, turnId: string, { hostId, offer, admittedOn }: Handoff): Promise<void> {
     this.dispatchingOffers.add(turnId);
     const sent = await this.host(hostId)
-      .send(offer)
+      .send(offer, admittedOn)
       .finally(() => {
         this.dispatchingOffers.delete(turnId);
       })
@@ -1489,8 +1501,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       });
     if (session.state === "Idle") return this.offer(tenantId, move(session.host_id, session.box_id), turn);
     if (session.state !== "Stopped") return;
-    const hosts = await this.hostRecords(tenantId);
     const image = await this.imageAvailability(session.harness, session.harness_version, now);
+    const hosts = await this.hostRecords(tenantId);
     if (this.turnRow(turnId)?.state !== "Offered" || this.sessionRow(session.session_id)?.state !== "Stopped") return;
     if (image.kind === "ReleaseUnreadable") {
       return this.failTurn(tenantId, turnId, "ImageNotReleased", image.detail, iso(now), "Stopped");
@@ -1521,9 +1533,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const next = settled?.state === "Stopped" ? null : this.nextQueued(sessionId);
     if (next !== null) await this.runQueued(tenantId, next);
     if (settled === null) return;
-    await this.offerRoomed(tenantId, settled.host_id, "Wait");
-    await this.offerRoomedSetup(tenantId, settled.host_id, "Wait");
-    if (settled.state === "Stopped") await this.offerHeld(tenantId, null);
+    await this.roomAvailable(tenantId, settled.host_id, settled.state === "Stopped");
+  }
+
+  private async roomAvailable(tenantId: string, hostId: string, held: boolean): Promise<void> {
+    await this.offerRoomed(tenantId, hostId, "Wait");
+    await this.offerRoomedSetup(tenantId, hostId, "Wait");
+    if (held) await this.offerHeld(tenantId, null);
   }
 
   protected async offerHeld(tenantId: string, sessionIds: string[] | null): Promise<void> {
@@ -1570,12 +1586,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return before !== undefined && after !== undefined && roomFreed(before, after) !== null;
   }
 
-  private async offerRoomed(tenantId: string, hostId: string, onShort: "Wait" | "Fail"): Promise<boolean> {
-    let released = false;
-    for (;;) {
-      const [waiting] = this.ctx.storage.sql
-        .exec<{ turn_id: string }>(
-          `SELECT t.turn_id FROM turns t JOIN sessions s ON s.session_id = t.session_id
+  private waitingTurn(hostId: string): { turn_id: string } | undefined {
+    const [waiting] = this.ctx.storage.sql
+      .exec<{ turn_id: string }>(
+        `SELECT t.turn_id FROM turns t JOIN sessions s ON s.session_id = t.session_id
           WHERE t.host_id = ?1 AND t.state = 'Offered' AND t.offer_sent = 0
             AND s.host_id = t.host_id AND s.box_id = t.box_id AND s.state IN ('Starting', 'Running')
             AND NOT EXISTS (
@@ -1583,11 +1597,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
                 AND (e.created_at, e.rowid) < (t.created_at, t.rowid)
             )
           ORDER BY t.created_at, t.rowid LIMIT 1`,
-          hostId,
-        )
-        .toArray();
-      if (waiting === undefined) return released;
+        hostId,
+      )
+      .toArray();
+    return waiting;
+  }
+
+  private async offerRoomed(tenantId: string, hostId: string, onShort: "Wait" | "Fail"): Promise<boolean> {
+    let released = false;
+    for (;;) {
+      if (this.waitingTurn(hostId) === undefined) return released;
       const host = await this.hostEntry(tenantId, hostId);
+      const waiting = this.waitingTurn(hostId);
+      if (waiting === undefined) return released;
       const turn = this.turnRow(waiting.turn_id);
       const session = turn === null ? null : this.sessionRow(turn.session_id);
       if (turn === null || session === null)
@@ -1630,6 +1652,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async sendSettled(tenantId: string, turnId: string, hostId: string, sent: OfferSent | Error): Promise<void> {
     if (sent === "Sent") return;
+    if (sent === "Downgraded") {
+      this.ctx.storage.sql.exec("UPDATE turns SET offer_sent = 0 WHERE turn_id = ? AND state = 'Offered'", turnId);
+      return;
+    }
     const host = await this.hostName(tenantId, hostId);
     const [reason, detail] = undelivered(host, sent);
     await this.failTurn(tenantId, turnId, reason, detail, iso(Date.now()));
@@ -1948,15 +1974,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected async hostAdmissionRaised(tenantId: string, hostId: string, now: number): Promise<void> {
-    const [report] = this.ctx.storage.sql
-      .exec<{ channel_protocol: number }>("SELECT channel_protocol FROM host_reports WHERE host_id = ?", hostId)
-      .toArray();
-    if (report === undefined || !oversubscribes(report.channel_protocol)) return;
+    const channel = this.reportedChannel(hostId);
+    if (channel === undefined || !oversubscribes(channel)) return;
     if (this.hasUnsignaledRoomWait())
       this.appendEvent({ event: "CapacityAvailable", hostId, code: "PoolExhausted" }, now);
-    await this.offerRoomed(tenantId, hostId, "Wait");
-    await this.offerRoomedSetup(tenantId, hostId, "Wait");
-    await this.offerHeld(tenantId, null);
+    await this.roomAvailable(tenantId, hostId, true);
   }
 
   protected async forgetHostUsage(hostId: string, now: number): Promise<void> {
@@ -2200,8 +2222,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (unusable.length > 0) return { kind: "ConnectorDisconnected", names: unusable };
     const persona = this.boxSize(start.personaId);
     const { boxMemoryMib, boxDiskMib } = persona;
+    const hosts = await this.admissionHosts(tenantId, input.hosts);
     const placed = placeSession(
-      input.hosts,
+      hosts,
       this.listHostUsage(tenantId),
       image.image,
       { boxMemoryMib, boxDiskMib },
@@ -2345,6 +2368,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const image = await this.imageAvailability(session.harness, session.harness_version, now);
     if (image.kind === "ReleaseUnreadable") return image;
     const from = await this.hostName(tenantId, session.host_id);
+    const admitted = await this.admissionHosts(tenantId, hosts);
     const usages = this.listHostUsage(tenantId);
     const place = (candidates: HostRecord[]) =>
       placeSession(
@@ -2355,12 +2379,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
         this.heldBoxes(),
         now - presenceGraceMs(settingsOf(this.env)),
       );
-    const stays = online ? place(hosts.filter((host) => host.hostId === session.host_id)) : null;
-    const placement = stays?.kind === "Placed" && stays.evict.length === 0 ? stays : place(hosts);
+    const stays = online ? place(admitted.filter((host) => host.hostId === session.host_id)) : null;
+    const placement = stays?.kind === "Placed" && stays.evict.length === 0 ? stays : place(admitted);
     const held =
       placement.kind === "Refused" &&
       session.state === "Stopped" &&
-      this.fitsSomeHost(hosts, usages, image.image, boxSizeOf(session));
+      this.fitsSomeHost(admitted, usages, image.image, boxSizeOf(session));
     if (placement.kind === "Refused" && !held) return { kind: "Unplaced", hosts: placement.hosts };
     if (placement.kind === "Refused" || this.inFlightTurns(sessionId).length > 0)
       return this.sendWaiting(tenantId, session, send, caller, now, claim);
@@ -2381,22 +2405,23 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private async offerElsewhere(tenantId: string, session: SessionRow, turn: TurnRow): Promise<void> {
     const handoff = await this.placeElsewhere(tenantId, session, turn);
     if (handoff === null) return;
-    await this.dispatchOffer(tenantId, turn.turn_id, handoff.hostId, handoff.offer);
+    await this.dispatchOffer(tenantId, turn.turn_id, handoff);
   }
 
   private async placeElsewhere(tenantId: string, session: SessionRow, turn: TurnRow): Promise<Handoff | null> {
     const now = Date.now();
     const movable = this.unsnapshottedTurns(session.session_id).length === 0;
     const prebuild = this.hostPrebuild(session.session_id) !== null;
-    const hosts = (await this.hostRecords(tenantId)).filter(
-      (host) =>
-        host.hostId !== session.host_id && movable && (!prebuild || host.architecture === PREBUILD_ARCHITECTURE),
-    );
     const image = await this.imageAvailability(session.harness, session.harness_version, now);
     if (image.kind === "ReleaseUnreadable") {
       await this.failTurn(tenantId, turn.turn_id, "ImageNotReleased", image.detail, iso(now));
       return null;
     }
+    const from = await this.hostName(tenantId, session.host_id);
+    const hosts = (await this.hostRecords(tenantId)).filter(
+      (host) =>
+        host.hostId !== session.host_id && movable && (!prebuild || host.architecture === PREBUILD_ARCHITECTURE),
+    );
     const placement = placeSession(
       hosts,
       this.listHostUsage(tenantId),
@@ -2411,7 +2436,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.failTurn(tenantId, turn.turn_id, healthy ? "PoolExhausted" : "HostDegraded", detail, iso(now));
       return null;
     }
-    const from = await this.hostName(tenantId, session.host_id);
     const hostId = placement.host.hostId;
     const boxId = crypto.randomUUID();
     this.settleSnapshotRequests(session, from, placement.host.name, iso(now));
@@ -2434,9 +2458,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     });
     const moved = { ...session, host_id: hostId, box_id: boxId };
     if (placement.evict.length > 0) return this.evictFirst(tenantId, moved, turn, placement.evict);
+    const admittedOn = this.reportedChannel(hostId);
     const offer = await this.armOffer(tenantId, moved, turn);
     if (offer === null) return null;
-    return { hostId, offer };
+    return { hostId, offer, admittedOn };
   }
 
   private async evictFirst(tenantId: string, session: SessionRow, turn: TurnRow, victims: HeldBox[]): Promise<null> {
@@ -3463,6 +3488,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.prebuildUnstored(session, snapshotDetail);
     }
     await this.offerHeld(tenantId, null);
+  }
+
+  protected async admissionHosts(tenantId: string, hosts: readonly HostRecord[]): Promise<HostRecord[]> {
+    const policies = new Map((await listHosts(this.env, tenantId)).map((host) => [host.hostId, host]));
+    return hosts.map((host) => {
+      const policy = policies.get(host.hostId);
+      if (policy === undefined)
+        throw new Error(`host ${host.hostId} was offered for placement and is no longer listed`);
+      return { ...host, memoryOversubscriptionPercent: policy.memoryOversubscriptionPercent };
+    });
   }
 
   protected async hostEntry(tenantId: string, hostId: string): Promise<HostEntry> {
