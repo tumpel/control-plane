@@ -478,6 +478,13 @@ test("an Origin outside the allow-list gets no access-control-allow-origin, the 
   });
   assert.equal(preflight.status, 204);
   assert.equal(preflight.headers.get("access-control-allow-origin"), DASHBOARD);
+  const patchPreflight = await call("/v1/hosts/any-host", {
+    method: "OPTIONS",
+    headers: { origin: DASHBOARD, "access-control-request-method": "PATCH" },
+  });
+  assert.equal(patchPreflight.status, 204);
+  assert.equal(patchPreflight.headers.get("access-control-allow-origin"), DASHBOARD);
+  assert.ok(patchPreflight.headers.get("access-control-allow-methods")?.split(", ").includes("PATCH"));
 });
 
 test("a consent error still names the client whose request expired, and stays generic when the request is gone", async () => {

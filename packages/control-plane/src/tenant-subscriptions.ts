@@ -134,6 +134,8 @@ const MATCHED_EVENTS = `SELECT e.event_id, e.payload, e.created_at FROM events A
 const iso = (epochMs: number): string => new Date(epochMs).toISOString();
 
 export abstract class TenantSubscriptions extends TenantSessions {
+  private due: Set<string> | null = null;
+
   protected getSubscription(tenantId: string, subscriptionId: string): Subscription | null {
     const row = this.subscriptionRow(subscriptionId);
     return row === null ? null : toSubscription(tenantId, row);
@@ -310,18 +312,10 @@ export abstract class TenantSubscriptions extends TenantSessions {
     return super.tumpelMcp(sessionId) || this.subscribed(sessionId);
   }
 
-  protected async startDeliveries(tenantId: string): Promise<void> {
-    const sessions = this.ctx.storage.sql
-      .exec<{ session_id: string }>(
-        `SELECT DISTINCT t.session_id FROM subscription_turns AS st JOIN turns AS t ON t.turn_id = st.turn_id
-        WHERE t.state = 'Offered' ORDER BY t.session_id`,
-      )
-      .toArray();
-    for (const { session_id: sessionId } of sessions) {
-      const now = Date.now();
-      const next = this.ctx.storage.transactionSync(() => this.takeNextWaiting(sessionId, now));
-      if (next !== null) await this.startWaiting(tenantId, sessionId, next);
-    }
+  protected async offerDue(tenantId: string): Promise<void> {
+    const due = this.due;
+    this.due = new Set();
+    if (due === null || due.size > 0) await this.offerHeld(tenantId, due === null ? null : [...due]);
   }
 
   protected override appendEvent(event: NewTenantEvent, now: number): number {
@@ -502,6 +496,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (row.host_id === null) throw new Error(`subscription ${subscriptionId} lost its session while it queued a turn`);
     const turn = this.newTurn(row.session_id, row.host_id, row.box_id, { prompt: row.prompt }, now);
     sql.exec("INSERT INTO subscription_turns (turn_id, subscription_id) VALUES (?, ?)", turn.turn_id, subscriptionId);
+    this.due?.add(row.session_id);
   }
 
   private cancelDelivery(row: SubscriptionRow, now: number): void {
@@ -593,7 +588,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     );
   }
 
-  private deliveryEnded(event: { event: "TurnCompleted" | "TurnFailed"; turnId: string }, now: number): void {
+  private deliveryEnded(event: Extract<NewTenantEvent, { event: "TurnCompleted" | "TurnFailed" }>, now: number): void {
     const sql = this.ctx.storage.sql;
     const [delivery] = sql
       .exec<{ subscription_id: string; composed: number; last_event_id: number }>(
@@ -607,6 +602,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (event.event === "TurnCompleted" || delivery.composed === 0) {
       sql.exec("DELETE FROM subscription_turns WHERE turn_id = ?", event.turnId);
     }
+    if (event.event === "TurnFailed" && event.reason === "Cancelled") return;
     sql.exec(
       `UPDATE subscriptions SET delivery_failures_in_a_row = CASE WHEN ?1 THEN delivery_failures_in_a_row + 1 ELSE 0 END,
         updated_at = ?2 WHERE subscription_id = ?3`,
