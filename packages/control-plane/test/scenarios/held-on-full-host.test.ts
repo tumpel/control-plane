@@ -108,22 +108,30 @@ test("a delivery to a stopped subscriber on a full host waits without counting a
   assert.equal((await world.subscription(subscription.subscriptionId)).deliveryFailuresInARow, 0);
 });
 
-test("sends to a held session in one millisecond run in send order", async (t) => {
+test("sends to a held session in one millisecond stay cancellable, then fold into the head in send order once room frees", async (t) => {
   const { world, host, session } = await stoppedOnFullHost(t);
   const sent = [];
   for (const prompt of ["one", "two", "three", "four", "five"])
     sent.push(await world.sendTurn(session.sessionId, prompt));
   const turns = await Promise.all(sent.map(({ turnId }) => world.turn(turnId)));
   assert.equal(new Set(turns.map((turn) => turn.createdAt)).size, 1);
+  const [head, cancelled, ...rest] = sent;
+  if (head === undefined || cancelled === undefined) throw new Error("five sends were made");
+  const cancel = await world.fetch(world.owner, "POST", `/v1/turns/${cancelled.turnId}/cancel`);
+  assert.equal(cancel.status, 200, await cancel.clone().text());
 
   host.report({ memoryHeldMib: 0 });
   await world.settle();
-  for (const { turnId } of sent) {
-    const offer = host.takeOffer();
-    assert.equal(offer.turnId, turnId);
-    await host.claims(offer);
-    await host.finishes(offer);
-  }
+  const offer = host.takeOffer();
+  assert.equal(offer.turnId, head.turnId);
+  assert.equal(
+    offer.prompt,
+    [
+      `Prompt from a send, turn ${head.turnId}:\none`,
+      ...rest.map(({ turnId }, at) => `Prompt from a send, turn ${turnId}:\n${["three", "four", "five"][at]}`),
+    ].join("\n\n---\n\n"),
+  );
+  assert.equal(host.holds("TurnOffer"), false);
 });
 
 test("a held send is cancelled alone, by a stop or by an archive, and never reaches a host", async (t) => {
@@ -315,14 +323,14 @@ test("a held head cancelled while the capacity wake places it exposes the next h
     answered = resolve;
   });
   const statement = Object.getPrototypeOf(world.db.prepare("SELECT 1"));
-  const all = statement.all;
+  const raw = statement.raw;
   let gated = false;
-  t.mock.method(statement, "all", function (this: { query: string }) {
-    if (gated || !this.query.includes("FROM hosts WHERE tenant_id")) return all.call(this);
+  t.mock.method(statement, "raw", function (this: { query: string }) {
+    if (gated || !this.query.includes('from "hosts" where')) return raw.call(this);
     gated = true;
     const headers = { authorization: `Bearer ${world.owner.token}` };
     request(`${world.origin}/v1/turns/${cancelled.turnId}/cancel`, { method: "POST", headers }).then(answered);
-    return cancel.then(() => all.call(this));
+    return cancel.then(() => raw.call(this));
   });
 
   host.report({ memoryHeldMib: 0 });
@@ -443,7 +451,7 @@ test("while a turn is held, an unchanged heartbeat or a read places nothing", as
   const prepare = world.db.prepare.bind(world.db);
   let placements = 0;
   t.mock.method(world.db, "prepare", (query: string) => {
-    if (query.includes("FROM hosts WHERE tenant_id")) placements += 1;
+    if (query.includes('from "hosts" where')) placements += 1;
     return prepare(query);
   });
   const exec = t.mock.method(world.tenantSql(), "exec");

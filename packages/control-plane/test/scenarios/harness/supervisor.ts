@@ -5,6 +5,7 @@ import type { WebSocket } from "ws";
 import { z } from "zod";
 import {
   ControlEnvelopeSchema,
+  DISK_FREE_CHANNEL_PROTOCOL,
   helloBytes,
   type MetricBatch,
   type ReportedUsage,
@@ -41,6 +42,9 @@ export type Carried = { received: number; sent: number; held: string[]; turns: s
 export type Holding = { heldTurnIds: string[]; heldSessionIds: string[]; heldClaudeSetupIds: string[] };
 type SentFrame = { type: "Frame"; seq: number; ack: number; message: HostMessage };
 export type Closed = { code: number; reason: string; wasClean: boolean };
+
+const diskFreeOn = (version: number | null) =>
+  (version ?? 0) >= DISK_FREE_CHANNEL_PROTOCOL ? { diskAvailableMib: 500_000, diskFloorMib: 16_384 } : {};
 
 export const DEFAULT_USAGE: HostUsage = {
   loadAverage: 0,
@@ -193,6 +197,7 @@ export class Supervisor {
       type: "Heartbeat",
       sentAt: new Date().toISOString(),
       usage: this.usage,
+      ...diskFreeOn(this.welcomedOn),
       heldSessionIds: holding.heldSessionIds,
       heldClaudeSetupIds: holding.heldClaudeSetupIds,
       heldTurnIds: holding.heldTurnIds,
@@ -268,6 +273,7 @@ export class Supervisor {
         signature: sign(null, helloBytes(envelope.nonce, this.hostId), this.key).toString("base64"),
         boxCapacity: this.options.boxCapacity,
         usage: this.usage,
+        ...diskFreeOn(this.options.protocolVersion),
         heldTurnIds: [...this.turns],
         resendFrom: this.unacked[0]?.seq ?? this.sent + 1,
       });

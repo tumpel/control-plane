@@ -18,6 +18,7 @@ const HOST: Host = {
   supervisorVersion: "0.1.0",
   labels: [],
   memoryOversubscriptionPercent: 25,
+  diskOversubscriptionPercent: 100,
   createdAt: 0,
   updatedAt: 0,
 };
@@ -37,6 +38,7 @@ const EMPTY = {
   memoryHeldMib: 0,
   diskBudgetMib: 200_000,
   diskHeldMib: 0,
+  diskFree: { state: "NotReported" } as const,
   reportedHealth: "Healthy" as const,
   channelProtocol: 28,
   createdAt: 0,

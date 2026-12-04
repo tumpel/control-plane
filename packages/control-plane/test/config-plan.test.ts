@@ -87,6 +87,7 @@ const liveHost = (hostId: string, state: string, labels: string[]) =>
     supervisorVersion: "0.1.0",
     labels,
     memoryOversubscriptionPercent: 25,
+    diskOversubscriptionPercent: 100,
     supervisorUpdateStep: { state: "NotReported" },
     supervisorUpdateFailure: { state: "NotReported" },
     channelProtocol: { state: "NotReported" },

@@ -248,6 +248,7 @@ const seeded = async (t: { after(fn: () => void): void }) => {
     heldTurnIds: [],
     boxCapacity: 64,
     usage: { boxesWarm: 0, loadAverage: 0, memoryAvailableMib: 30000, ...BUDGETS },
+    diskFree: { state: "NotReported" },
     now: Date.now(),
     channelProtocol: ChannelProtocol.Oldest,
   });
@@ -376,6 +377,7 @@ test("a session list page stays inside the budget and reads no more rows as the 
       memoryAvailableMib: 500_000,
       diskBudgetMib: 5_000_000,
     },
+    diskFree: { state: "NotReported" },
     now: Date.now(),
     channelProtocol: ChannelProtocol.Oldest,
   });

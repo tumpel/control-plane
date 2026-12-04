@@ -74,14 +74,15 @@ const gateFirstHostEntry = (t: TestContext, world: World, caller: RegExp) => {
   let gated = false;
   t.mock.method(world.db, "prepare", (query: string) => {
     const statement = prepare(query);
-    if (gated || !query.includes("FROM hosts WHERE tenant_id = ? AND host_id = ?")) return statement;
+    if (gated || !query.includes('from "hosts" where ("hosts"."tenant_id" = ? and "hosts"."host_id" = ?)'))
+      return statement;
     if (!caller.test(new Error().stack ?? "")) return statement;
     gated = true;
-    const first = statement.first.bind(statement);
-    statement.first = async (column?: string) => {
+    const raw = statement.raw.bind(statement);
+    statement.raw = async () => {
       reached.resolve();
       await gate.promise;
-      return first(column);
+      return raw();
     };
     return statement;
   });
@@ -155,7 +156,7 @@ test("a v42 host refuses a 4096 MiB box with 34816 of 36130 MiB held against its
   );
 });
 
-test("only a raise of a v43 host's percentage appends CapacityAvailable and offers the held turn", async (t) => {
+test("a disk percentage raise appends nothing, and only a raise of a v43 host's memory percentage appends CapacityAvailable and offers the held turn", async (t) => {
   const { world, host, personaId, held, worker } = await heldOnFullHost(t, 10, 33000);
   await world.subscribe(worker.session, {
     prompt: "Continue the work",
@@ -186,8 +187,17 @@ test("only a raise of a v43 host's percentage appends CapacityAvailable and offe
       .map((event) => event.event === "CapacityAvailable" && { hostId: event.hostId, code: event.code });
   };
 
+  const patchDisk = (diskOversubscriptionPercent: number) =>
+    world.fetch(world.owner, "PATCH", `/v1/hosts/${host.hostId}`, JSON.stringify({ diskOversubscriptionPercent }));
+
   assert.equal((await patch(10)).status, 200);
   assert.equal((await patch(5)).status, 200);
+  assert.equal((await patchDisk(100)).status, 200);
+  assert.equal((await patchDisk(50)).status, 200);
+  assert.deepEqual(await signals(), []);
+  assert.equal(host.holds("TurnOffer"), false);
+
+  assert.equal((await patchDisk(150)).status, 200);
   assert.deepEqual(await signals(), []);
   assert.equal(host.holds("TurnOffer"), false);
 

@@ -91,6 +91,8 @@ const openChannel = async () => {
       diskBudgetMib: 100000,
       diskHeldMib: 0,
     },
+    diskAvailableMib: 100000,
+    diskFloorMib: 16384,
   });
   const frame = (seq: number, message: HostMessage) => receive({ type: "Frame", seq, ack: 0, message });
   const refusals = () =>
