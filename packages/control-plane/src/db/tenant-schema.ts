@@ -705,12 +705,16 @@ export const subscriptionRequestedPauses = sqliteTable("subscription_requested_p
   pausedAt: text("paused_at").notNull(),
 });
 
-export const subscriptionRoomSignals = sqliteTable("subscription_room_signals", {
-  subscriptionId: text("subscription_id")
-    .primaryKey()
-    .references((): AnySQLiteColumn => subscriptionRoomWaits.subscriptionId, { onDelete: "cascade" }),
-  signalEventId: integer("signal_event_id").notNull(),
-});
+export const subscriptionRoomSignals = sqliteTable(
+  "subscription_room_signals",
+  {
+    subscriptionId: text("subscription_id")
+      .notNull()
+      .references((): AnySQLiteColumn => subscriptions.subscriptionId, { onDelete: "cascade" }),
+    signalEventId: integer("signal_event_id").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.subscriptionId, table.signalEventId] })],
+);
 
 export const subscriptionRoomWaits = sqliteTable("subscription_room_waits", {
   subscriptionId: text("subscription_id")

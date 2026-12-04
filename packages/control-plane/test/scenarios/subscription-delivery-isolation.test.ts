@@ -110,19 +110,22 @@ test("a rejected host send preserves refusal signals and lets another Foreman cl
   const resumed = await world.fetch(world.owner, "POST", `/v1/subscriptions/${a.subscription.subscriptionId}/resume`);
   assert.equal(resumed.status, 200, await resumed.clone().text());
   assert.equal(SubscriptionSchema.parse(await resumed.json()).state, "Active");
-  const redelivered = a.host.takeOffer();
-  assert.equal(redelivered.sessionId, a.subscription.sessionId);
-  assert.deepEqual(
+  const delivered = (prompt: string) =>
     TenantEventSchema.array().parse(
-      redelivered.prompt
+      prompt
         .split("\n")
         .filter((line) => line.startsWith("{"))
         .map((line) => JSON.parse(line)),
-    ),
-    events,
-  );
+    );
+  const redelivered = a.host.takeOffer();
+  assert.equal(redelivered.sessionId, a.subscription.sessionId);
+  assert.deepEqual(delivered(redelivered.prompt), events.slice(0, 1));
   await a.host.claims(redelivered);
   assert.equal((await world.turn(redelivered.turnId)).state, "Running");
   await a.host.finishes(redelivered);
+  const next = a.host.takeOffer();
+  assert.deepEqual(delivered(next.prompt), [signal]);
+  await a.host.claims(next);
+  await a.host.finishes(next);
   assert.equal((await world.subscription(a.subscription.subscriptionId)).cursorEventId, signal.eventId);
 });

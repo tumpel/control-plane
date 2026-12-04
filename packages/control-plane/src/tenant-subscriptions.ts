@@ -11,7 +11,13 @@ import {
 import { sql as query } from "drizzle-orm";
 import type { z } from "zod";
 import { durableDb } from "./db/client.ts";
-import { DELIVERY_BATCH, type DeliveryEvent, deliveryPrompt, subscriptionPrompt } from "./delivery-prompt.ts";
+import {
+  DELIVERY_BATCH,
+  type DeliveryBatch,
+  type DeliveryEvent,
+  deliveryPrompt,
+  subscriptionPrompt,
+} from "./delivery-prompt.ts";
 import { endOfLog, type NewTenantEvent, oldestKept } from "./tenant-events.ts";
 import { type OfferedPrompt, type Session, TenantSessions, type TurnRow } from "./tenant-sessions.ts";
 
@@ -125,11 +131,6 @@ const MATCHED_EVENTS = `SELECT e.event_id, e.payload, e.created_at FROM events A
     AND json_extract(e.payload, '$.event') IN (SELECT event FROM subscription_events WHERE subscription_id = ?1)
     AND ${eventMatch("?1", `es.event_id IS NOT NULL AND (${crewMatch("?1", "es.session_id", "es.tags")})`)}`;
 
-const UNSIGNALED_ROOM_WAITS = query`FROM subscription_room_waits AS w
-  WHERE NOT EXISTS (SELECT 1 FROM subscription_room_signals AS s WHERE s.subscription_id = w.subscription_id)`;
-
-const ROOM_REFUSALS: ReadonlySet<string> = new Set(["PoolExhausted", "NoHostAvailable", "HostDegraded", "HostOffline"]);
-
 const iso = (epochMs: number): string => new Date(epochMs).toISOString();
 
 export abstract class TenantSubscriptions extends TenantSessions {
@@ -225,7 +226,9 @@ export abstract class TenantSubscriptions extends TenantSessions {
           now,
           subscriptionId,
         );
-        if (this.undelivered(subscriptionId)) this.ensureDelivery(subscriptionId, now);
+        if (this.undelivered(subscriptionId) && !this.deliveryInFlight(subscriptionId)) {
+          this.ensureDelivery(subscriptionId, now);
+        }
       });
     }
     return { kind: "Changed", subscription: this.presentSubscription(tenantId, subscriptionId) };
@@ -330,12 +333,14 @@ export abstract class TenantSubscriptions extends TenantSessions {
       return eventId;
     }
     if (event.event === "CapacityAvailable") {
-      const waits = durableDb(this.ctx.storage, {}).all<{ subscription_id: string; active: number }>(
+      const db = durableDb(this.ctx.storage, {});
+      const waits = db.all<{ subscription_id: string; active: number }>(
         query`INSERT INTO subscription_room_signals (subscription_id, signal_event_id)
-          SELECT w.subscription_id, ${eventId} ${UNSIGNALED_ROOM_WAITS}
+          SELECT subscription_id, ${eventId} FROM subscription_room_waits
           RETURNING subscription_id, EXISTS (SELECT 1 FROM subscription_actives AS a
             WHERE a.subscription_id = subscription_room_signals.subscription_id) AS active`,
       );
+      db.run(query`DELETE FROM subscription_room_waits`);
       for (const wait of waits) {
         if (wait.active === 1) this.ensureDelivery(wait.subscription_id, now);
       }
@@ -352,7 +357,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
   }
 
   protected override hasUnsignaledRoomWait(): boolean {
-    return durableDb(this.ctx.storage, {}).get(query`SELECT 1 ${UNSIGNALED_ROOM_WAITS} LIMIT 1`) !== undefined;
+    return durableDb(this.ctx.storage, {}).get(query`SELECT 1 FROM subscription_room_waits LIMIT 1`) !== undefined;
   }
 
   private routeRefusal(
@@ -360,7 +365,8 @@ export abstract class TenantSubscriptions extends TenantSessions {
     code: Extract<NewTenantEvent, { event: "StartRefused" }>["refusal"]["code"],
     now: number,
   ): void {
-    const room = ROOM_REFUSALS.has(code);
+    const room =
+      code === "PoolExhausted" || code === "NoHostAvailable" || code === "HostDegraded" || code === "HostOffline";
     const db = durableDb(this.ctx.storage, {});
     const recipients = db.all<{ subscription_id: string; active: number; listed: number; wait: number }>(
       query`WITH recipients AS (SELECT live.subscription_id,
@@ -384,24 +390,13 @@ export abstract class TenantSubscriptions extends TenantSessions {
     }
   }
 
-  private acknowledgeDelivery(turnId: string): void {
+  private acknowledgeDelivery(subscriptionId: string, lastEventId: number): void {
     const db = durableDb(this.ctx.storage, {});
-    const delivery = db.get<{ subscription_id: string; last_event_id: number }>(
-      query`SELECT subscription_id, last_event_id FROM subscription_turns WHERE turn_id = ${turnId}`,
-    );
-    if (delivery === undefined) return;
     db.run(query`
-      UPDATE subscriptions SET cursor_event_id = ${delivery.last_event_id}
-      WHERE subscription_id = ${delivery.subscription_id} AND cursor_event_id < ${delivery.last_event_id}`);
-    db.run(query`DELETE FROM subscription_room_waits WHERE subscription_id = ${delivery.subscription_id}
-      AND EXISTS (SELECT 1 FROM subscription_room_signals AS s
-        WHERE s.subscription_id = ${delivery.subscription_id} AND s.signal_event_id <= ${delivery.last_event_id}
-          AND NOT EXISTS (SELECT 1 FROM events AS e WHERE e.event_id > s.signal_event_id
-            AND json_extract(e.payload, '$.event') = 'StartRefused'
-            AND json_extract(e.payload, '$.refusal.code') IN (${query.raw([...ROOM_REFUSALS].map((code) => `'${code}'`).join(", "))})
-            AND ${query.raw(refusalMatch("s.subscription_id", "e"))}))`);
-    db.run(query`DELETE FROM subscription_room_signals WHERE subscription_id = ${delivery.subscription_id}
-      AND signal_event_id <= ${delivery.last_event_id}`);
+      UPDATE subscriptions SET cursor_event_id = ${lastEventId}
+      WHERE subscription_id = ${subscriptionId} AND cursor_event_id < ${lastEventId}`);
+    db.run(query`DELETE FROM subscription_room_signals
+      WHERE subscription_id = ${subscriptionId} AND signal_event_id <= ${lastEventId}`);
   }
 
   protected override offeredPrompt(harness: string, turn: TurnRow): OfferedPrompt {
@@ -421,18 +416,32 @@ export abstract class TenantSubscriptions extends TenantSessions {
   private compose(row: SubscriptionRow, turn: TurnRow): OfferedPrompt {
     const sql = this.ctx.storage.sql;
     const subscriptionId = row.subscription_id;
-    const events = sql
-      .exec<DeliveryEvent>(
-        `${MATCHED_EVENTS} ORDER BY e.event_id LIMIT ?3`,
-        subscriptionId,
-        row.cursor_event_id,
-        DELIVERY_BATCH,
-      )
-      .toArray();
     const tenantId = this.ctx.id.name;
     if (tenantId === undefined) throw new Error("the tenant Durable Object composes a delivery turn but has no name");
     const plan = subscriptionPrompt(row.prompt, row.goal);
-    const batch = deliveryPrompt(plan, tenantId, events);
+    const [failed] = sql
+      .exec<{ turn_id: string; prompt: string; last_event_id: number }>(
+        `SELECT st.turn_id, t.prompt, st.last_event_id FROM subscription_turns AS st JOIN turns AS t ON t.turn_id = st.turn_id
+        WHERE st.subscription_id = ? AND st.composed = 1 AND t.state = 'Failed'`,
+        subscriptionId,
+      )
+      .toArray();
+    if (failed !== undefined) sql.exec("DELETE FROM subscription_turns WHERE turn_id = ?", failed.turn_id);
+    const batch: DeliveryBatch | null =
+      failed === undefined
+        ? deliveryPrompt(
+            plan,
+            tenantId,
+            sql
+              .exec<DeliveryEvent>(
+                `${MATCHED_EVENTS} ORDER BY e.event_id LIMIT ?3`,
+                subscriptionId,
+                row.cursor_event_id,
+                DELIVERY_BATCH,
+              )
+              .toArray(),
+          )
+        : { kind: "Batch", prompt: failed.prompt, lastEventId: failed.last_event_id };
     if (batch?.kind === "Malformed") {
       if (row.state === "Active") this.pause(row, { kind: "DeliveryFailed", turnId: turn.turn_id }, Date.now());
       return { kind: "Uncomposable", cause: batch.cause };
@@ -477,6 +486,18 @@ export abstract class TenantSubscriptions extends TenantSessions {
 
   private undeliveredAfter(subscriptionId: string, eventId: number): boolean {
     return this.ctx.storage.sql.exec(`${MATCHED_EVENTS} LIMIT 1`, subscriptionId, eventId).toArray().length > 0;
+  }
+
+  private deliveryInFlight(subscriptionId: string): boolean {
+    return (
+      this.ctx.storage.sql
+        .exec(
+          `SELECT 1 FROM subscription_turns AS st JOIN turns AS t ON t.turn_id = st.turn_id
+          WHERE st.subscription_id = ? AND t.state IN ('Offered', 'Running')`,
+          subscriptionId,
+        )
+        .toArray().length > 0
+    );
   }
 
   private waitingDelivery(subscriptionId: string): string | null {
@@ -578,9 +599,9 @@ export abstract class TenantSubscriptions extends TenantSessions {
     const sql = this.ctx.storage.sql;
     this.cancelDelivery(row, now);
     this.clearState(row.subscription_id);
-    durableDb(this.ctx.storage, {}).run(
-      query`DELETE FROM subscription_room_waits WHERE subscription_id = ${row.subscription_id}`,
-    );
+    const db = durableDb(this.ctx.storage, {});
+    db.run(query`DELETE FROM subscription_room_waits WHERE subscription_id = ${row.subscription_id}`);
+    db.run(query`DELETE FROM subscription_room_signals WHERE subscription_id = ${row.subscription_id}`);
     sql.exec("UPDATE subscriptions SET updated_at = ? WHERE subscription_id = ?", now, row.subscription_id);
     sql.exec(
       "INSERT INTO subscription_ends (subscription_id, reason, ended_at) VALUES (?, ?, ?)",
@@ -597,15 +618,17 @@ export abstract class TenantSubscriptions extends TenantSessions {
   private deliveryEnded(event: { event: "TurnCompleted" | "TurnFailed"; turnId: string }, now: number): void {
     const sql = this.ctx.storage.sql;
     const [delivery] = sql
-      .exec<{ subscription_id: string }>(
-        "SELECT subscription_id FROM subscription_turns WHERE turn_id = ?",
+      .exec<{ subscription_id: string; composed: number; last_event_id: number }>(
+        "SELECT subscription_id, composed, last_event_id FROM subscription_turns WHERE turn_id = ?",
         event.turnId,
       )
       .toArray();
     if (delivery === undefined) return;
     const { subscription_id: subscriptionId } = delivery;
-    if (event.event === "TurnCompleted") this.acknowledgeDelivery(event.turnId);
-    sql.exec("DELETE FROM subscription_turns WHERE turn_id = ?", event.turnId);
+    if (event.event === "TurnCompleted") this.acknowledgeDelivery(subscriptionId, delivery.last_event_id);
+    if (event.event === "TurnCompleted" || delivery.composed === 0) {
+      sql.exec("DELETE FROM subscription_turns WHERE turn_id = ?", event.turnId);
+    }
     sql.exec(
       `UPDATE subscriptions SET delivery_failures_in_a_row = CASE WHEN ?1 THEN delivery_failures_in_a_row + 1 ELSE 0 END,
         updated_at = ?2 WHERE subscription_id = ?3`,

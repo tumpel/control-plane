@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { SubscriptionSchema, TenantEventSchema } from "@tumpel/schemas";
-import { World } from "./harness/world.ts";
+import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
 
-test("a failed delivery keeps its events for the next delivery and a resume, and a completed one does not repeat them", async (t) => {
+test("a failed delivery keeps its batch for the retry and a resume, and later events wait for the next batch", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -19,20 +19,29 @@ test("a failed delivery keeps its events for the next delivery and a resume, and
   const subscription = await world.subscribe(foreman, {
     prompt: "hand out the next step of the epic",
     goal: "the epic is merged",
-    events: ["TurnCompleted"],
+    events: ["StartRefused"],
     crewTags: ["crew:epic"],
   });
   const foremanTurn = host.takeOffer();
   await host.claims(foremanTurn);
   await host.finishes(foremanTurn);
 
-  const crew = await world.startSession({ prompt: "build part one", tags: ["crew:epic"] });
-  const crewTurn = host.takeOffer();
-  assert.equal(crewTurn.sessionId, crew.sessionId);
-  await host.claims(crewTurn);
-  await host.finishes(crewTurn);
-
-  const delivered = (prompt: string): string[] =>
+  const refuse = async (): Promise<number> => {
+    assert.deepEqual(
+      await world.call("recordStartRefusal", {
+        tenantId: TENANT_ID,
+        refusal: { code: "ModelUnsupported", detail: "The model is unavailable." },
+        caller: { kind: "Person", principalId: PRINCIPAL_ID },
+        personaId: foreman.personaId,
+        model: "opus",
+        requestedTags: ["crew:epic"],
+        now: Date.now(),
+      }),
+      { kind: "Recorded" },
+    );
+    return Number(world.tenantSql().exec("SELECT MAX(event_id) AS id FROM events").one().id);
+  };
+  const delivered = (prompt: string): number[] =>
     TenantEventSchema.array()
       .parse(
         prompt
@@ -40,7 +49,7 @@ test("a failed delivery keeps its events for the next delivery and a resume, and
           .filter((line) => line.startsWith("{"))
           .map((line) => JSON.parse(line)),
       )
-      .map((event) => `${event.event} ${event.eventId}`);
+      .map((event) => event.eventId);
   const fails = (turnId: string) =>
     host.says({
       type: "TurnFailed",
@@ -49,43 +58,48 @@ test("a failed delivery keeps its events for the next delivery and a resume, and
       detail: "the harness exited",
       failedAt: new Date(Date.now()).toISOString(),
     });
+  const path = `/v1/subscriptions/${subscription.subscriptionId}`;
+  const pause = async (): Promise<void> => {
+    const paused = await world.fetch(world.owner, "POST", `${path}/pause`, JSON.stringify({ message: "hold on" }));
+    assert.equal(paused.status, 200);
+  };
+  const resume = async (): Promise<void> => {
+    const resumed = await world.fetch(world.owner, "POST", `${path}/resume`);
+    assert.equal(resumed.status, 200);
+    assert.equal(SubscriptionSchema.parse(await resumed.json()).state, "Active");
+  };
 
-  const first = host.takeOffer();
-  assert.equal(first.sessionId, foreman.sessionId);
-  const batch = delivered(first.prompt);
-  assert.equal(batch.length, 1);
-  await host.claims(first);
-  await fails(first.turnId);
+  const first = await refuse();
+  const failed = host.takeOffer();
+  assert.equal(failed.sessionId, foreman.sessionId);
+  assert.deepEqual(delivered(failed.prompt), [first]);
+  await host.claims(failed);
+  const later = await refuse();
+  await world.tick(1);
+  await fails(failed.turnId);
 
   const retried = host.takeOffer();
   assert.equal(retried.sessionId, foreman.sessionId);
-  assert.deepEqual(delivered(retried.prompt), batch);
+  assert.deepEqual(delivered(retried.prompt), [first]);
   await host.claims(retried);
-  const path = `/v1/subscriptions/${subscription.subscriptionId}`;
-  const paused = await world.fetch(world.owner, "POST", `${path}/pause`, JSON.stringify({ message: "hold on" }));
-  assert.equal(paused.status, 200);
+  await pause();
   await fails(retried.turnId);
+  await world.until("the failed delivery's snapshot request", () => host.holds("SnapshotRequest"), Boolean);
   await host.answersSnapshot(foreman.sessionId);
   assert.equal(host.holds("TurnOffer"), false);
 
-  const resumed = await world.fetch(world.owner, "POST", `${path}/resume`);
-  assert.equal(resumed.status, 200);
-  assert.equal(SubscriptionSchema.parse(await resumed.json()).state, "Active");
+  await resume();
   const replayed = host.takeOffer();
-  assert.equal(replayed.sessionId, foreman.sessionId);
-  assert.deepEqual(delivered(replayed.prompt), batch);
+  assert.deepEqual(delivered(replayed.prompt), [first]);
   await host.claims(replayed);
   await host.finishes(replayed);
-  assert.equal(host.holds("TurnOffer"), false);
 
-  await world.sendTurn(crew.sessionId, "build part two");
-  const nextCrewTurn = host.takeOffer();
-  assert.equal(nextCrewTurn.sessionId, crew.sessionId);
-  await host.claims(nextCrewTurn);
-  await host.finishes(nextCrewTurn);
   const next = host.takeOffer();
-  assert.equal(next.sessionId, foreman.sessionId);
-  const nextBatch = delivered(next.prompt);
-  assert.equal(nextBatch.length, 1);
-  assert.notDeepEqual(nextBatch, batch);
+  assert.deepEqual(delivered(next.prompt), [later]);
+  await host.claims(next);
+  await pause();
+  await resume();
+  await host.finishes(next);
+  assert.equal(host.holds("TurnOffer"), false);
+  assert.equal((await world.subscription(subscription.subscriptionId)).cursorEventId, later);
 });

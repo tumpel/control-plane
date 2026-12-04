@@ -70,7 +70,7 @@ for (const [n, refusalBudget] of [
       const stopEvents = count();
       const stopBefore = world.tenantRowsWritten();
       await host.dropsIdleBox(crew.offer);
-      assert.equal(world.tenantRowsWritten() - stopBefore, 1059);
+      assert.equal(world.tenantRowsWritten() - stopBefore, 1110);
       assert.equal(count(), stopEvents + 2);
       assert.equal(
         sql
