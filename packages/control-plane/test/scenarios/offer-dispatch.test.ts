@@ -18,8 +18,11 @@ test("an unacked offer is resent with the secret set used to build each grant", 
   const carried = host.carried();
   await host.closesSocket();
   assert.equal(original.credential.secretSetId, persona.secretSetId);
-  const originalKey = original.credential.variables.find(({ name }) => name === "ANTHROPIC_API_KEY");
-  assert.ok(originalKey);
+  const keyName = "ANTHROPIC_API_KEY";
+  assert.ok(
+    original.credential.variables.some(({ name, value }) => name === keyName && value === "sk-ant-scenario"),
+    "the original grant carries the default set's key",
+  );
 
   const replacementKey = "sk-ant-second";
   const { written } = CreateSecretSetResultSchema.parse(
@@ -27,7 +30,7 @@ test("an unacked offer is resent with the secret set used to build each grant", 
       tenantId: TENANT_ID,
       secretSet: {
         name: "replacement",
-        secrets: [{ kind: "ApiKey", name: "ANTHROPIC_API_KEY", provider: "Anthropic", value: replacementKey }],
+        secrets: [{ kind: "ApiKey", name: keyName, provider: "Anthropic", value: replacementKey }],
       },
       githubUser: null,
       now: Date.now(),
@@ -51,9 +54,9 @@ test("an unacked offer is resent with the secret set used to build each grant", 
   assert.equal(back.carried().received, carried.received);
   assert.equal(resent.turnId, original.turnId);
   assert.equal(resent.credential.secretSetId, secretSetId);
-  assert.ok(originalKey.value !== replacementKey);
   assert.ok(
-    resent.credential.variables.some(({ name, value }) => name === originalKey.name && value === replacementKey),
+    resent.credential.variables.some(({ name, value }) => name === keyName && value === replacementKey),
+    "the resent grant carries the replacement set's key",
   );
 });
 
