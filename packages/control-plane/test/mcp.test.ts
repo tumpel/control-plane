@@ -11,9 +11,9 @@ import {
   DeviceSchema,
   DeviceTokenSchema,
   EffectiveHarnessVersionSchema,
+  EnrolledHostSchema,
   HarnessCatalogEntrySchema,
   HarnessPinSchema,
-  HostRecordSchema,
   HostSchema,
   MintedEnrolmentTokenSchema,
   OAuthClientSchema,
@@ -176,7 +176,7 @@ const enrolHost = async (): Promise<string> => {
     supervisorVersion: "0.1.0",
   });
   assert.equal(enrolled.status, 200);
-  return HostRecordSchema.parse(await enrolled.json()).hostId;
+  return EnrolledHostSchema.parse(await enrolled.json()).hostId;
 };
 
 before(async () => {
@@ -240,6 +240,10 @@ test("every MCP tool answers what its REST operation answers, and no secret valu
   assert.deepEqual(relabelled.labels, ["gpu", "arm"]);
   const unlabelled = await toolJson(HostSchema, "tumpel_host_patch_labels", { hostId, remove: ["gpu"] });
   assert.deepEqual(unlabelled.labels, ["arm"]);
+  const hostRenamed = await toolJson(HostSchema, "tumpel_host_patch", { hostId, name: "renamed" });
+  assert.equal(hostRenamed.name, "renamed");
+  assert.ok((await tool("tumpel_host_patch", { hostId, name: "smuggled", labels: [] })).isError);
+  assert.equal((await rest(HostSchema, "GET", `/v1/hosts/${hostId}`)).name, "renamed");
 
   assert.deepEqual(
     await toolJson(HarnessCatalogEntrySchema.array(), "tumpel_harness_list"),

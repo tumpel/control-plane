@@ -166,6 +166,7 @@ export const hosts = sqliteTable(
     labels: text("labels").notNull().default(sql`'[]'`),
     health: text("health").notNull().default(sql`'Healthy'`),
     memoryOversubscriptionPercent: integer("memory_oversubscription_percent").notNull().default(sql`25`),
+    diskOversubscriptionPercent: integer("disk_oversubscription_percent").notNull().default(sql`100`),
   },
   (table) => [index("hosts_by_tenant").on(table.tenantId, table.createdAt)],
 );
