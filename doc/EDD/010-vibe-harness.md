@@ -21,14 +21,15 @@ These findings drive the decisions. The appendix holds the source for each.
 7. Vibe reads `~/.vibe/config.toml` and the user instructions at `~/.vibe/AGENTS.md`. `~/.vibe/.env` holds credentials only. Sessions are saved under `~/.vibe/logs/session`.
 8. A key made under Code, Vibe CLI in the console works on the Free, paid and pay-as-you-go plans, per the docs. The kind tumpel stores it under does not change what Mistral bills.
 9. On Linux, `uv tool install` puts the tool's venv under `UV_TOOL_DIR`, symlinks the console scripts into `UV_TOOL_BIN_DIR` and writes each script with an absolute shebang to the venv's interpreter, which links to the managed Python under `UV_PYTHON_INSTALL_DIR`.
+10. The `vibe` script execs the Rust CLI `vibe-rs` bundled in the wheel (about 200 MB). `vibe-rs` starts the Python `vibe-app-server`, which it finds beside the resolved `vibe` script, in the venv's `bin`. The wheel pins every dependency to an exact version, and several of them are compiled.
 
 ## Decisions
 
 1. Harness name. The catalog entry uses the existing `Harness` value `MistralAgent`. Every generated client already decodes it, and no session has run it. The dashboard and the CLI show it as "Mistral Vibe". A new value `Vibe` buys a matching name and costs a second unused enum value.
 
-2. Install recipe. The protocol adds `UvToolInstallRecipe`: `kind: "UvTool"`, `package`, `packageVersion`, `python` and one `wheels` item per architecture with `url` and `sha256`. The entry pins `mistral-vibe` 3.2.0, Python `3.14` and the `manylinux_2_28_x86_64` wheel only. The first release is amd64 only: the release workflow builds layers on `ubuntu-latest` with `BUILD_ARM64` false, and a layer build for arm64 stops on the missing wheel. An arm64 layer needs the aarch64 wheel and a native arm64 runner in the release workflow's layer job, as a follow-up.
+2. Install recipe. The protocol adds `UvToolInstallRecipe`: `kind: "UvTool"`, `package`, `packageVersion`, `python` and one `wheels` item per architecture with `url` and `sha256`. The entry pins `mistral-vibe` 3.2.0, Python `3.14` and the `manylinux_2_28_x86_64` wheel only (sha256 `9dcc7cce94405869af50c3f8ea2f7026ef71425000314379f9d01119ba6f1bb8`). The first release is amd64 only: the release workflow builds layers on `ubuntu-latest` with `BUILD_ARM64` false, and a layer build for arm64 stops because the entry names no arm64 wheel. PyPI carries the `manylinux_2_28_aarch64` wheel. The arm64 follow-up pins it and adds a native arm64 runner to the release workflow's layer job.
 
-   tumpel/deploy builds the layer at its final path. In a user and mount namespace (`unshare --user --map-root-user --mount`) it mounts a tmpfs on `/opt` and binds the staging tree at `/opt/harness/MistralAgent/3.2.0`. It checks the wheel digest and runs `uv tool install --python 3.14 <wheel>` with `UV_TOOL_DIR=<root>/tools`, `UV_TOOL_BIN_DIR=<root>/bin`, `UV_PYTHON_INSTALL_DIR=<root>/python`, `UV_PYTHON_PREFERENCE=only-managed`, `UV_LINK_MODE=copy`, `UV_COMPILE_BYTECODE=1` and a cache under the work directory. The venv, the `vibe` and `vibe-acp` symlinks, their shebangs and the managed Python 3.14 then name paths under the final mount. Bytecode is compiled at build time because the mount is read-only. After packing, the build deletes the staging tree, mounts the squashfs read-only at the same path with `squashfuse` in a fresh namespace, and runs `vibe --version` and a `vibe-acp` `initialize` whose reply must list `browser-auth-delegated`. A failure, a missing reply or a missing method stops the build.
+   tumpel/deploy builds the layer at its final path. In a user and mount namespace (`unshare --user --map-root-user --mount`) it mounts a tmpfs on `/opt` and binds the staging tree at `/opt/harness/MistralAgent/3.2.0`. It checks the wheel digest and runs `uv tool install --python 3.14 <wheel>` with `UV_TOOL_DIR=<root>/tools`, `UV_TOOL_BIN_DIR=<root>/bin`, `UV_PYTHON_INSTALL_DIR=<root>/python`, `UV_PYTHON_PREFERENCE=only-managed`, `UV_LINK_MODE=copy`, `UV_COMPILE_BYTECODE=1`, `UV_NO_BUILD=1` and a cache under the work directory. `UV_NO_BUILD=1` installs every dependency from a wheel, so a dependency with no wheel for Python 3.14 stops the build instead of compiling from source. The venv, the `vibe`, `vibe-acp` and `vibe-app-server` symlinks, their shebangs and the managed Python 3.14 then name paths under the final mount. Bytecode is compiled at build time because the mount is read-only. After packing, the build deletes the staging tree, mounts the squashfs read-only at the same path with `squashfuse` in a fresh namespace, and runs `vibe --version`, `vibe-app-server --help` and a `vibe-acp` `initialize` whose reply must list `browser-auth-delegated`. A failure, a missing reply or a missing method stops the build.
 
 3. Persona files. `personaFilePaths` is `.vibe/config.toml` and `.vibe/AGENTS.md`. A persona never writes `.vibe/.env`.
 
@@ -40,7 +41,7 @@ These findings drive the decisions. The appendix holds the source for each.
 
    The sign-in key is an API key (finding 1) with no expiry Vibe reports. Storing it as a SubscriptionToken would need an `expiresAt` that the shared credential check enforces, and a guessed date can disable a working key. The setup and the pasted lane write the same member, so the dashboard's pasted chooser offers only "API key" for Mistral, as `catalogKinds` derives it from this entry. E7 checks for a real key lifetime. A SubscriptionToken lane comes back only when E7 finds one Vibe or the console exposes. Both lanes read NotReported, because Vibe calls its cost "indicative only" and `PromptOnStdin` reads no usage.
 
-5. Turns. tumpel/deploy adds `MistralAgent` to `HARNESS_RUNS`: protocol `PromptOnStdin`, binary `vibe`, flags `-p --output streaming --auto-approve --trust`. Fixed variables: `VIBE_ENABLE_UPDATE_CHECKS=false`, `VIBE_TERMINAL_KEY=tumpel` and `PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring`. `PromptOnStdin` adds `--model` and, from the second turn, `--continue`, in the working directory `/root/workspace`. A turn ends Completed on exit 0 and HarnessExited otherwise. `goals` is false, because Vibe has no goals in `-p`. `compactTranscript` is false.
+5. Turns. tumpel/deploy adds `MistralAgent` to `HARNESS_RUNS`: protocol `PromptOnStdin`, binary `vibe`, flags `-p --output streaming --auto-approve --trust`. Fixed variables: `VIBE_ENABLE_UPDATE_CHECKS=false`, `VIBE_TERMINAL_KEY=tumpel` and `PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring`. `PromptOnStdin` adds `--model` and, from the second turn, `--continue`, in the working directory `/root/workspace`. A turn ends Completed on exit 0 and HarnessExited otherwise. `goals` is false, because Vibe has no goals in `-p`. `compactTranscript` is false. `PromptOnStdin` hands connectors only to OpenCode, through `OPENCODE_CONFIG`, so a Mistral Vibe turn reaches neither the persona's connectors nor the built-in `tumpel` connector, as a Gemini turn does today. Wiring them through Vibe's `config.toml` MCP servers is a follow-up.
 
 6. Turn output scrubbing. The guest replaces every nonempty value of the turn's credential variables with `[credential]` in each stdout line before it forwards the line, and in the stderr tail and every failure detail before it sends them. Failure details keep their existing bounds. It matches values, so it covers every harness alike. It ships in the same guest protocol version as decision 9.
 
@@ -50,7 +51,7 @@ These findings drive the decisions. The appendix holds the source for each.
 
 8. Replacing a credential. The setup reuses the existing conflict rule. A start fails 409 OtherCredential, and the token write fails TokenNotStored, when the set holds a Mistral credential under another name. A set that holds a pasted `MISTRAL_API_KEY` holds the same member, so the write replaces it in the transaction that completes the setup, as `replaceCredentialMember` does today.
 
-9. Guest. A `MistralAgent` image starts `vibe-acp` from beside the harness binary, with the image environment and `PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring`. It sends `initialize` with the client meta flag `browser-auth-delegated` and reads replies by request id until the matching one arrives. It sends `authenticate` with action `start` and sends `GuestClaudeSetupUrl` with `signInUrl` and no user code. It sends `complete` with the `attemptId` and waits. On `status` completed with `persistResult` completed, it reads the `MISTRAL_API_KEY` line of `~/.vibe/.env` and decodes it as python-dotenv does. Vibe writes it with `set_key`, which single-quotes the value by default. A single-quoted value unescapes `\\` and `\'`, a double-quoted value unescapes dotenv's escapes, and a bare value stands as written. A missing line, an empty decoded value or a value that does not decode sends `GuestClaudeSetupFailed` with TokenNotStored and the detail "Mistral Vibe stored no key the box can read.", and skips the POST. Otherwise the guest POSTs the decoded key as a `ClaudeSetupTokenWrite` without `expiresAt`, unlinks the file and sends `GuestClaudeSetupStored`. An unlink failure after a successful POST still sends Stored, because the secret set already holds the key. A POST error unlinks the file and sends `GuestClaudeSetupFailed` TokenNotStored.
+9. Guest. A `MistralAgent` image starts `vibe-acp` from beside the harness binary, with the image environment and `PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring`. It sends `initialize` with the client meta flag `browser-auth-delegated` and reads replies by request id until the matching one arrives. A line that carries a `method` is a request or a notification from `vibe-acp`, not a reply, so the reader skips it whatever its id. It sends `authenticate` with action `start` and sends `GuestClaudeSetupUrl` with `signInUrl` and no user code. It sends `complete` with the `attemptId` and waits. On `status` completed with `persistResult` completed, it reads the `MISTRAL_API_KEY` line of `~/.vibe/.env` and decodes it as python-dotenv does. Vibe writes it with `set_key`, which single-quotes the value by default. A single-quoted value unescapes `\\` and `\'`, a double-quoted value unescapes dotenv's escapes, and a bare value stands as written. A missing line, an empty decoded value or a value that does not decode sends `GuestClaudeSetupFailed` with TokenNotStored and the detail "Mistral Vibe stored no key the box can read.", and skips the POST. Otherwise the guest POSTs the decoded key as a `ClaudeSetupTokenWrite` without `expiresAt`, unlinks the file and sends `GuestClaudeSetupStored`. An unlink failure after a successful POST still sends Stored, because the secret set already holds the key. A POST error unlinks the file and sends `GuestClaudeSetupFailed` TokenNotStored.
 
    Failures map to the guest enum, with fixed text in place of Mistral's answer:
 
@@ -63,7 +64,7 @@ These findings drive the decisions. The appendix holds the source for each.
 
    In every case the host ends the box. `machine.stop` removes the box directory. The overlay drive lives in the setup's session directory, which today stays until `remove_leftovers` runs at the next supervisor start. The supervisor change removes that directory after `end_box` for every setup, so a key file that failed to unlink leaves the host with the box.
 
-10. Host rollout. The supervisor fills `ChannelHello.guest_protocol` with `GuestProtocol::OLDEST` and `GuestProtocol::VERSION`, which the control plane already stores in `host_guest_protocols`. Setup placement and session placement read that range through `protocolsOf`, as `hostReads` does, beside `listHostRecords`. A `MistralAgent` setup or turn places only on a host whose reported `guestProtocolVersion` is at least the version that adds decisions 6 and 9. A host that reports nothing counts as too old. When no host qualifies, the start fails NoHostOnline, and the detail names each host whose supervisor is too old. A box runs the guest from its own host's guest drive (`/opt/tumpel/guest/tumpel-guest`), and the layered base carries no guest, so a box always speaks its host's guest protocol. The bump leaves `GuestProtocol::OLDEST` unchanged, so whole images built for an older guest keep booting.
+10. Host rollout. The supervisor fills `ChannelHello.guest_protocol` with `GuestProtocol::OLDEST` and `GuestProtocol::VERSION`, which the control plane already stores in `host_guest_protocols`. Setup placement and session placement read that range through `protocolsOf`, as `hostReads` does, beside `listHostRecords`. A `MistralAgent` setup or turn places only on a host whose reported `guestProtocolVersion` is at least the version that adds decisions 6 and 9. A host that reports nothing counts as too old. When no host qualifies, a setup start fails NoHostOnline, and a session start is refused NoHostAvailable through `unplaced`, with a per-host reason for a guest too old. Both details name each host whose supervisor is too old. A box runs the guest from its own host's guest drive (`/opt/tumpel/guest/tumpel-guest`), and the layered base carries no guest, so a box always speaks its host's guest protocol. The bump leaves `GuestProtocol::OLDEST` unchanged, so whole images built for an older guest keep booting.
 
 ## UX
 
@@ -122,7 +123,7 @@ $ tumpel claude-setup get <claudeSetupId>
 
 Superseded, NoHostOnline and RateLimited keep the shared wording, which also covers any reason this table lacks.
 
-1. A host too old. The start is refused NoHostOnline before a box boots. The detail reads "no host of your tenant can run the setup box: atlas runs a supervisor too old for Mistral Vibe". The fix reads "Let a host update its supervisor to the current release, then start the setup again." A session start on a Mistral Vibe persona gets the same detail.
+1. A host too old. The start is refused NoHostOnline before a box boots. The detail reads "no host of your tenant can run the setup box: atlas runs a supervisor too old for Mistral Vibe". The fix reads "Let a host update its supervisor to the current release, then start the setup again." A session start on a Mistral Vibe persona is refused NoHostAvailable, "No host can take the session", with the same host reason and fix.
 2. Key refused in a turn. The turn fails HarnessExited with the scrubbed stderr tail as the detail. The fix reads "Mistral refused MISTRAL_API_KEY of this secret set. Replace it: sign in to Mistral Vibe again on that set, or paste a new key." When E6 finds a signal only credential failures give, CredentialRefused replaces HarnessExited (E6 names the guest change).
 
 ### Personas and secret sets
@@ -131,6 +132,19 @@ Superseded, NoHostOnline and RateLimited keep the shared wording, which also cov
 2. Pasted lane. The "API key or token" card. "For" lists Mistral, and "Type" offers only "API key", which fills `MISTRAL_API_KEY` from the catalog.
 3. Harnesses screen. Mistral Vibe 3.2.0 appears with the credential "Mistral ApiKey".
 4. Model choice. A start naming a model other than `mistral-large-4-0` or `mistral-medium-3.5` is refused ModelUnsupported before a box boots.
+
+### Using a Mistral Vibe persona
+
+A Mistral Vibe persona starts sessions through the existing surfaces. No command, operation or picker is added for it.
+
+```text
+$ tumpel persona create --name vibe-builder --harness MistralAgent --secret-set-id <secretSetId> --no-connectors
+$ tumpel session start --persona-id <personaId> --model mistral-medium-3.5 --repository https://github.com/owner/name --prompt "..."
+```
+
+1. The dashboard's start-session form lists every persona, a Mistral Vibe one included. The first-run persona step stays Claude Code only.
+2. A Foreman on a Claude Code persona with the Tumpel MCP starts a Mistral Vibe crew session with `tumpel_session_start`, naming the Vibe persona, a listed model and the crew tags. Crew events reach the Foreman's subscription as for any crew session.
+3. A Mistral Vibe session can receive the turns of a subscription. It cannot call the Tumpel MCP, because its turns get no connectors (decision 5), so it cannot hold a subscription that starts crew or pauses and completes itself.
 
 ### State table
 
@@ -166,7 +180,7 @@ Superseded, NoHostOnline and RateLimited keep the shared wording, which also cov
 ## Test plan
 
 1. control-plane unit: `advance` for `MistralAgent` refuses a code with its own copy, completes from AwaitingCode on Stored and caps the deadline at `VIBE_SIGN_IN_SECONDS`. Codex keeps its device-code refusal.
-2. control-plane scenarios: a setup that completes with no code and writes `MISTRAL_API_KEY` as an ApiKey with no `secret_expiries` row, replacing a pasted one, and whose Completed read carries no `expiresAt`. A write with `expiresAt` refused. A start refused 409 when the set holds another Mistral member. A session start on `MistralAgent` that selects `MISTRAL_API_KEY`, and ModelUnsupported for an unlisted model. A setup and a session refused NoHostOnline on a host that reports an old guest and on one that reports none.
+2. control-plane scenarios: a setup that completes with no code and writes `MISTRAL_API_KEY` as an ApiKey with no `secret_expiries` row, replacing a pasted one, and whose Completed read carries no `expiresAt`. A write with `expiresAt` refused. A start refused 409 when the set holds another Mistral member. A session start on `MistralAgent` that selects `MISTRAL_API_KEY`, and ModelUnsupported for an unlisted model. A setup refused NoHostOnline and a session refused NoHostAvailable on a host that reports an old guest and on one that reports none.
 3. supervisor: the ACP reader on the replies E2 records, with the key and URL redacted. The answer-to-reason mapping. Scrubbing of a dispatched value from stdout, the stderr tail and a detail, asserting the value is gone and the rest of the text is unchanged, and that an empty value scrubs nothing. Decoding of each quoting `set_key` writes, and TokenNotStored for a missing or empty key. `ChannelHello` carries the range.
 4. deploy: the mounted-layer check of decision 2 runs in every layer build. A wheel with the wrong digest stops the build.
 5. cli and dashboard: `--harness` left out sends no harness. A Completed without `expiresAt` renders. The refused-start badge.
@@ -174,7 +188,7 @@ Superseded, NoHostOnline and RateLimited keep the shared wording, which also cov
 
 ## Open questions
 
-Run E2 to E7 in a Linux VM with no display, no `xdg-open` and no D-Bus, as a box has. Each experiment is a script that starts with the setup below. Every check fails closed: the script runs under `set -euo pipefail`, tests each command's status and stops at the first failure. An experiment whose capture is missing or does not parse gives no result, and the decision it feeds stays open. Probe-only secrets (decoded keys, replies with sign-in URLs, captures) live in `$X` on the `/run` tmpfs. Homes and workspaces live in `$W` on the ordinary disk.
+Run E2 to E7 in a Linux VM with no display, no `xdg-open` and no D-Bus, as a box has. Each experiment is a script that starts with the setup below. Every check fails closed: the script runs under `set -euo pipefail`, tests each command's status and stops at the first failure. An experiment whose capture is missing or does not parse gives no result, and the decision it feeds stays open. Probe-only secrets (decoded keys, replies with sign-in URLs, captures) live in `$X` on the `/run` tmpfs. Homes and workspaces live in `$W` on the ordinary disk. The scripts run as root, as a box does, because only root writes to `/run`. After E7 the operator revokes the E2 key in the console and removes `$X` and `$W`, because the E2 home still holds that key in `.vibe/.env`.
 
 ```sh
 set -euo pipefail
@@ -205,10 +219,12 @@ assistant_text() { jq -e -s 'map(select(.role == "assistant" and (.content | typ
    M='.result._meta["browser-auth-delegated"]'
    e2() { r=$1 want=$2; home "$r"
      coproc ACP { run "$r" vibe-acp 2> "$X/$r.err"; }
+     pid=$ACP_PID
      send() { printf '%s\n' "$1" >&"${ACP[1]}" || fail "$r: vibe-acp closed its input"; }
      reply() { local line id
        while IFS= read -r -t "$2" line <&"${ACP[0]}"; do
-         id=$(jq -r '.id // empty' <<< "$line") || fail "$r: a line from vibe-acp is not JSON"
+         # a line with a method is a request or notification from vibe-acp, never a reply
+         id=$(jq -r 'if has("method") then empty else .id // empty end' <<< "$line") || fail "$r: a line from vibe-acp is not JSON"
          if [ "$id" = "$1" ]; then printf '%s\n' "$line" > "$X/$r-r$1.json"; return 0; fi
        done
        fail "$r: no reply $1 within $2 s"; }
@@ -226,7 +242,7 @@ assistant_text() { jq -e -s 'map(select(.role == "assistant" and (.content | typ
      jq -er "$M.signInUrl" "$X/$r-r2.json" | qrencode -t ansiutf8   # the approver scans it
      A=$(jq -er "$M.attemptId" "$X/$r-r2.json")
      send "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"authenticate\",\"params\":{\"methodId\":\"browser-auth-delegated\",\"action\":\"complete\",\"attemptId\":\"$A\"}}"
-     reply 3 900
+     reply 3 $((expires - $(date -u +%s) + 60))   # complete answers by the attempt's expiresAt
      case $want in
        approve) jq -e "$M | .status == \"completed\" and .persistResult == \"completed\"" "$X/$r-r3.json" > /dev/null || fail "$r: not completed" ;;
        deny) jq -e '.error.message == "Browser sign-in was denied."' "$X/$r-r3.json" > /dev/null || fail "$r: not denied" ;;
@@ -234,7 +250,7 @@ assistant_text() { jq -e -s 'map(select(.role == "assistant" and (.content | typ
      esac
      jq "del($M.signInUrl, $M.attemptId)" "$X/$r-r2.json" > "$X/$r-r2.kept.json"
      rm "$X/$r-r2.json"
-     kill "$ACP_PID" 2> /dev/null || true; wait "$ACP_PID" || true   # cleanup only; every check above already passed
+     kill "$pid" 2> /dev/null || true; wait "$pid" 2> /dev/null || true   # cleanup only; every check above already passed
    }
    e2 e2-approve approve   # approve on the phone
    e2 e2-deny deny         # deny on the phone
@@ -256,7 +272,7 @@ assistant_text() { jq -e -s 'map(select(.role == "assistant" and (.content | typ
 
    Exit 0 and an assistant record whose `content` is a string with text confirm decision 5. When the records carry the reply in another shape, the probe fails, and the shape it shows replaces the filter.
 
-3. E4, model change on resume. In the E3 workspace, run a fresh first turn with `--model mistral-medium-3.5`, then `--continue --model mistral-large-4-0 --output-dir "$X/e4"`, both through `runkey` with the same `VIBE_TERMINAL_KEY` and folder, each checked as in E3. Read the effective model and each message's model from `$X/e4/export.json`. If Vibe keeps `mistral-medium-3.5`, a turn send that changes the model of a `MistralAgent` session is refused beside the ModelUnsupported check, with a plain reason.
+3. E4, resume with `--model`. `PromptOnStdin` passes `--model` on every turn, and the bundled `vibe-rs` carries the message "--model only applies to a new session". In the E3 workspace, run a fresh first turn with `--model mistral-medium-3.5`, then `--continue --model mistral-medium-3.5`, then `--continue --model mistral-large-4-0 --output-dir "$X/e4"`, all through `runkey` with the same `VIBE_TERMINAL_KEY` and folder, each checked as in E3. Read the effective model and each message's model from `$X/e4/export.json`. If the second run exits nonzero, the guest drops `--model` from resumed `MistralAgent` turns in the guest version of decision 10, and the design records it here. If Vibe keeps `mistral-medium-3.5` on the third run, or refuses it, a turn send that changes the model of a `MistralAgent` session is refused beside the ModelUnsupported check, with a plain reason.
 
 4. E5, models outside the built-ins. In a fresh home, write `.vibe/config.toml` with a `[[models]]` entry `name = "mistral-medium-latest"`, `provider = "mistral"`, `alias = "medium-latest"`. Run E3 with `--model medium-latest`, first with a key made in the console as the control, then with the E2 key. A key reaches the model when the run passes E3's checks. Record each failing exit code and whether the error came from Vibe (exit 1, before any request) or from Mistral (exit 2). When both keys reach the model, the credential becomes ProviderChecked. When the control fails, the experiment has no result. Otherwise Listed stays.
 
@@ -290,7 +306,7 @@ assistant_text() { jq -e -s 'map(select(.role == "assistant" and (.content | typ
    turn() { p=$1 n=$2
      tumpel session start --repository "$REPO" --persona-id "$p" --model mistral-medium-3.5 \
        --prompt 'Reply with the word ok.' --box-retention Warm > "$X/$n.session.json"
-     jq -er .sessionId "$X/$n.session.json" > "$X/$n.sid"; jq -er .lastTurnId "$X/$n.session.json" > "$X/$n.tid"
+     jq -er .session.sessionId "$X/$n.session.json" > "$X/$n.sid"; jq -er .turn.turnId "$X/$n.session.json" > "$X/$n.tid"
      tumpel transcript read "$(cat "$X/$n.tid")" --follow > "$X/$n.transcript"
      tumpel turn get "$(cat "$X/$n.tid")" > "$X/$n.turn.json"; }
    turn "$OK" ok
@@ -302,7 +318,13 @@ assistant_text() { jq -e -s 'map(select(.role == "assistant" and (.content | typ
    jq -e '.reason == "HarnessExited"' "$X/broken.failure.json" > /dev/null || fail "the BROKEN turn failed for another reason"
    for n in ok broken; do s=$(cat "$X/$n.sid")
      img="$D/sessions/$s/overlay.ext4"; file "$img"
-     mkdir "$X/upper-$n" && debugfs -c -R "rdump /upper $X/upper-$n" "$img" 2> "$X/upper-$n.log"
+     # the box keeps the drive mounted, so metadata can sit in the ext4 journal; replay it on a copy
+     cp --sparse=always "$img" "$X/$n.ext4"
+     fsck=0; e2fsck -fy "$X/$n.ext4" > "$X/$n.fsck.log" 2>&1 || fsck=$?
+     [ "$fsck" -lt 4 ] || fail "e2fsck could not repair the copy of the $n overlay (status $fsck)"
+     mkdir "$X/upper-$n" && debugfs -R "rdump /upper $X/upper-$n" "$X/$n.ext4" 2> "$X/upper-$n.log"
+     # debugfs exits 0 on a failed command; anything beyond its banner on stderr is an error
+     ! grep -qv '^debugfs [0-9]' "$X/upper-$n.log" || fail "debugfs reported errors dumping the $n overlay"
      [ -d "$X/upper-$n/upper/root/.vibe/logs/session" ] || fail "the $n overlay dump holds no Vibe session journal"
    done
    inputs=("$X/ok.transcript" "$X/ok.turn.json" "$X/broken.transcript" "$X/broken.failure.json")
@@ -316,12 +338,13 @@ assistant_text() { jq -e -s 'map(select(.role == "assistant" and (.content | typ
    esac
    ```
 
-   The gate passes only when the OK turn completed, the BROKEN turn failed HarnessExited on the same key, the four captures are readable regular files, both overlays dumped with a Vibe session journal present, and grep ended with status 1. A legitimately empty capture, such as the BROKEN transcript, is scanned as an empty file. Afterwards the operator stops both sessions, revokes the key and removes `$X`. The release waits for a pass, and a hit blocks it until the guest or a Vibe setting keeps the key out.
+   The gate passes only when the OK turn completed, the BROKEN turn failed HarnessExited on the same key, the four captures are readable regular files, both overlays dumped from a journal-replayed copy without a debugfs error and with a Vibe session journal present, and grep ended with status 1. The copies live on the `/run` tmpfs, so `REPO` is a small repository. A legitimately empty capture, such as the BROKEN transcript, is scanned as an empty file. Afterwards the operator stops both sessions, revokes the key and removes `$X`. The release waits for a pass, and a hit blocks it until the guest or a Vibe setting keeps the key out.
 
 ## Follow-ups
 
 1. Usage and cost. `vibe -p --output-dir` writes token usage and cost to `export.json`. Reading it needs a Vibe guest protocol, so both lanes stay NotReported.
 2. arm64 layers, per decision 2.
+3. Connectors and the Tumpel MCP on Mistral Vibe turns, per decision 5. A Mistral Vibe session then holds a crew subscription like a Claude Code one.
 
 ## Appendix: sources
 
