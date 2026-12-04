@@ -81,7 +81,8 @@ const diskAdmissionBudgetMib = ({ diskBudgetMib, channelProtocol }: ReportedHost
 const diskAllowanceMib = (boxDiskMib: number): number => Math.min(boxDiskMib, DISK_ALLOWANCE_MIB);
 
 const overDiskBudget = (usage: ReportedHostUsage, percent: number, boxDiskMib: number): boolean =>
-  usage.diskHeldMib > 0 && usage.diskHeldMib + boxDiskMib > diskAdmissionBudgetMib(usage, percent);
+  (usage.diskHeldMib > 0 || usage.channelProtocol >= DISK_FREE_CHANNEL_PROTOCOL) &&
+  usage.diskHeldMib + boxDiskMib > diskAdmissionBudgetMib(usage, percent);
 
 const underDiskFloor = (
   { channelProtocol, diskFree, diskAllowanceHeldMib }: ReportedHostUsage,

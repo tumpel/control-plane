@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { type TestContext, test } from "node:test";
-import { ProblemSchema, TenantEventSchema, TurnSchema } from "@tumpel/schemas";
+import { test } from "node:test";
+import { ProblemSchema, ReportedHostUsageSchema, TenantEventSchema, TurnSchema } from "@tumpel/schemas";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
@@ -8,30 +8,37 @@ import { mcpPersona, startBox } from "./signal-fixtures.ts";
 const HELD = { ...DEFAULT_USAGE, diskBudgetMib: 380_000, diskHeldMib: 360_448 };
 const ROOMY = { diskAvailableMib: 120_000, diskFloorMib: 47_628 };
 
-const startOnHeldDisk = async (t: TestContext, protocolVersion: number, diskOversubscriptionPercent: number) => {
-  const world = await World.open();
-  t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion, usage: HELD, diskRoom: ROOMY });
-  const patched = await world.fetch(
-    world.owner,
-    "PATCH",
-    `/v1/hosts/${host.hostId}`,
-    JSON.stringify({ diskOversubscriptionPercent }),
-  );
-  assert.equal(patched.status, 200, await patched.clone().text());
-  const personaId = await mcpPersona(world);
-  const started = await world.fetch(
-    world.owner,
-    "POST",
-    "/v1/sessions",
-    JSON.stringify({ personaId, repository: "https://github.com/acme/app", model: "opus", prompt: "build it" }),
-  );
-  return { host, started };
-};
+const CASES = [
+  { protocolVersion: 43, diskOversubscriptionPercent: 0, placed: false },
+  { protocolVersion: 44, diskOversubscriptionPercent: 0, placed: false },
+  { protocolVersion: 44, diskOversubscriptionPercent: 100, placed: true },
+  { protocolVersion: 43, diskOversubscriptionPercent: 100, placed: false },
+];
 
-for (const protocolVersion of [43, 44]) {
-  test(`a 32768 MiB box disk with 360448 of 380000 MiB held is refused at 0% on a v${protocolVersion} host`, async (t) => {
-    const { started } = await startOnHeldDisk(t, protocolVersion, 0);
+for (const { protocolVersion, diskOversubscriptionPercent, placed } of CASES) {
+  test(`a 32768 MiB box disk with 360448 of 380000 MiB held at ${diskOversubscriptionPercent}% on a v${protocolVersion} host is ${placed ? "placed" : "refused"}`, async (t) => {
+    const world = await World.open();
+    t.after(() => world.close());
+    const host = await world.online(world.owner, "host-1", { protocolVersion, usage: HELD, diskRoom: ROOMY });
+    const patched = await world.fetch(
+      world.owner,
+      "PATCH",
+      `/v1/hosts/${host.hostId}`,
+      JSON.stringify({ diskOversubscriptionPercent }),
+    );
+    assert.equal(patched.status, 200, await patched.clone().text());
+    const personaId = await mcpPersona(world);
+    const started = await world.fetch(
+      world.owner,
+      "POST",
+      "/v1/sessions",
+      JSON.stringify({ personaId, repository: "https://github.com/acme/app", model: "opus", prompt: "build it" }),
+    );
+    if (placed) {
+      assert.equal(started.status, 200, await started.clone().text());
+      assert.equal(host.takeOffer().boxDiskMib, 32768);
+      return;
+    }
     assert.equal(started.status, 409);
     assert.match(
       ProblemSchema.parse(await started.json()).detail,
@@ -40,34 +47,25 @@ for (const protocolVersion of [43, 44]) {
   });
 }
 
-test("a 32768 MiB box disk with 360448 of 380000 MiB held is placed at 100% on a v44 host with free disk", async (t) => {
-  const { host, started } = await startOnHeldDisk(t, 44, 100);
-  assert.equal(started.status, 200, await started.clone().text());
-  assert.equal(host.takeOffer().boxDiskMib, 32768);
-});
-
-test("a 32768 MiB box disk with 360448 of 380000 MiB held is still refused at 100% on a v43 host", async (t) => {
-  const { started } = await startOnHeldDisk(t, 43, 100);
-  assert.equal(started.status, 409);
-  assert.match(
-    ProblemSchema.parse(await started.json()).detail,
-    /host-1 has a box disk limit of 380000 MiB, and its boxes hold 360448 MiB of it/,
-  );
-});
-
 test("a heartbeat sample and an earlier offer still restoring leave too little room above the floor for another box", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", {
-    protocolVersion: 44,
-    diskRoom: { diskAvailableMib: 47_628 + 8192 + 4096, diskFloorMib: 47_628 },
-  });
+  const host = await world.online(world.owner, "host-1", { protocolVersion: 44, diskRoom: ROOMY });
   const session = await world.startSession({ prompt: "start work", tags: [] });
   const first = host.takeOffer();
   await host.claims(first);
   await host.finishes(first);
   await host.dropsIdleBox(first);
   assert.equal((await world.session(session.sessionId)).state, "Stopped");
+  await world.passes(30_001);
+  host.report({}, { diskAvailableMib: 47_628 + 8192 + 4096, diskFloorMib: 47_628 });
+  await world.settle();
+  const usage = await world.fetch(world.owner, "GET", "/v1/hosts/usage");
+  assert.deepEqual(ReportedHostUsageSchema.array().parse(await usage.json())[0]?.diskFree, {
+    state: "Reported",
+    diskAvailableMib: 59_916,
+    diskFloorMib: 47_628,
+  });
   const sent = await world.fetch(
     world.owner,
     "POST",
@@ -93,10 +91,11 @@ test("a heartbeat sample and an earlier offer still restoring leave too little r
   assert.equal(host.holds("TurnOffer"), false);
 });
 
-test("raising a v44 host's disk percentage appends CapacityAvailable and offers the turn waiting for disk", async (t) => {
+test("raising a v44 host's disk percentage with one allowance above the floor appends CapacityAvailable and offers the turn waiting for disk", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: 44, usage: HELD, diskRoom: ROOMY });
+  const diskRoom = { diskAvailableMib: 47_628 + 8192, diskFloorMib: 47_628 };
+  const host = await world.online(world.owner, "host-1", { protocolVersion: 44, usage: HELD, diskRoom });
   const patch = (diskOversubscriptionPercent: number) =>
     world.fetch(world.owner, "PATCH", `/v1/hosts/${host.hostId}`, JSON.stringify({ diskOversubscriptionPercent }));
   const personaId = await mcpPersona(world);

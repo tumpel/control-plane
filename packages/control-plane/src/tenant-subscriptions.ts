@@ -350,7 +350,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (!this.released.has(hostId)) this.released.set(hostId, code);
   }
 
-  private async releaseRooms(tenantId: string): Promise<void> {
+  protected override async releaseRooms(tenantId: string): Promise<void> {
     const released = this.released;
     this.released = new Map();
     if (released.size === 0) return;
