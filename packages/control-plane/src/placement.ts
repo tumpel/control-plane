@@ -170,12 +170,15 @@ export const roomFreed = (before: HostHeadroom, after: HostHeadroom): "PoolExhau
     : null;
 };
 
-const roomCanFree = (refused: Unplaceable): boolean => {
-  if (refused.reason === "MemoryFull") return refused.boxMemoryMib <= refused.usage.memoryBudgetMib;
-  return (refused.reason === "NotOnline" || refused.reason === "NotHealthy") && refused.host.state !== "Revoked";
-};
-
-export const waitsForRoom = (hosts: readonly Unplaceable[]): boolean => hosts.some(roomCanFree);
+export const fitsEver = (
+  host: Host,
+  usage: ReportedHostUsage | undefined,
+  image: ImageAvailability,
+  box: BoxSize,
+): boolean =>
+  host.state !== "Revoked" &&
+  image.architectures.includes(host.architecture) &&
+  (usage === undefined || shortOf({ ...usage, memoryHeldMib: 0, diskHeldMib: 0 }, box) === null);
 
 export const degradedOnly = (hosts: readonly Unplaceable[]): boolean =>
   hosts.some(({ reason, host }) => reason === "NotOnline" && host.state === "Offline") &&

@@ -52,7 +52,7 @@ test("a busy Foreman queues one delivery on a refusal and writes only the event 
   const initialRows = events();
   const initialMeter = world.tenantRowsWritten();
   assert.deepEqual(await world.call("recordStartRefusal", input), { kind: "Recorded" });
-  assert.equal(world.tenantRowsWritten() - initialMeter, 15);
+  assert.equal(world.tenantRowsWritten() - initialMeter, 13);
   assert.equal(events() - initialRows, 1);
   assert.equal(deliveries(), 1);
   assert.equal(host.holds("TurnOffer"), false);

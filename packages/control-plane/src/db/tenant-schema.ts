@@ -736,7 +736,6 @@ export const subscriptionTurns = sqliteTable(
       .references((): AnySQLiteColumn => subscriptions.subscriptionId, { onDelete: "cascade" }),
     composed: integer("composed").notNull().default(sql`0`),
     lastEventId: integer("last_event_id").notNull().default(sql`0`),
-    handedOff: integer("handed_off").notNull().default(sql`0`),
   },
   (table) => [index("subscription_turns_subscription").on(table.subscriptionId)],
 );
@@ -885,10 +884,8 @@ export const turns = sqliteTable(
     resultPrinted: integer("result_printed").notNull().default(sql`0`),
     offerSent: integer("offer_sent").notNull().default(sql`0`),
     unheldHeartbeats: integer("unheld_heartbeats").notNull().default(sql`0`),
-    enqueueSeq: integer("enqueue_seq").notNull().default(sql`0`),
   },
   (table) => [
-    uniqueIndex("turns_enqueue_seq").on(table.enqueueSeq),
     index("turns_in_flight").on(table.hostId, table.sessionId).where(sql`state IN ('Offered', 'Running')`),
     index("turns_offered").on(table.sessionId).where(sql`state = 'Offered'`),
     index("turns_session").on(table.sessionId, table.createdAt),

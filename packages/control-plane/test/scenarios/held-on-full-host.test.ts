@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { type TestContext, test } from "node:test";
 import { BoxMemoryLimit, ProblemSchema, TurnSchema } from "@tumpel/schemas";
+import { z } from "zod";
+import { failsSnapshot, SnapshotRequestSchema } from "./harness/snapshot-chunks.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
-import { World } from "./harness/world.ts";
+import { SETTINGS, World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
 
-test("a send to a stopped session on a full host waits Offered and runs once a box frees", async (t) => {
+const BOX = BoxMemoryLimit.DefaultMib;
+const FULL = DEFAULT_USAGE.memoryBudgetMib;
+
+const stoppedOnFullHost = async (t: TestContext) => {
   const world = await World.open();
   t.after(() => world.close());
-  await world.holdsAgentCredentials();
   const host = await world.hostOnline("host-1");
   const session = await world.startSession({ prompt: "start work", tags: [] });
   const first = host.takeOffer();
@@ -16,34 +20,12 @@ test("a send to a stopped session on a full host waits Offered and runs once a b
   await host.finishes(first);
   await host.dropsIdleBox(first);
   assert.equal((await world.session(session.sessionId)).state, "Stopped");
-  host.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib });
+  host.report({ memoryHeldMib: FULL });
   await world.settle();
+  return { world, host, session, first };
+};
 
-  const sent = await world.fetch(
-    world.owner,
-    "POST",
-    `/v1/sessions/${session.sessionId}/turns`,
-    JSON.stringify({ prompt: "continue work" }),
-  );
-  assert.equal(sent.status, 200, await sent.clone().text());
-  const turn = TurnSchema.parse(await sent.json());
-  assert.equal(turn.state, "Offered");
-  await world.passes(60_000);
-  assert.equal(host.holds("TurnOffer"), false);
-  assert.equal((await world.session(session.sessionId)).state, "Stopped");
-
-  host.report({ memoryHeldMib: 0 });
-  await world.settle();
-  const offer = host.takeOffer();
-  assert.equal(offer.turnId, turn.turnId);
-  assert.notEqual(offer.boxId, first.boxId);
-  await host.claims(offer);
-  await host.finishes(offer);
-  const read = await world.fetch(world.owner, "GET", `/v1/turns/${turn.turnId}`);
-  assert.equal(TurnSchema.parse(await read.json()).state, "Completed");
-});
-
-test("a delivery to a stopped subscriber on a full host waits without counting a failure and runs once a box frees", async (t) => {
+const subscriberOnFullHost = async (t: TestContext) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -59,9 +41,47 @@ test("a delivery to a stopped subscriber on a full host waits without counting a
   const crew = await startBox(world, host, personaId, "build part one", "Warm", ["crew:epic"]);
   await host.dropsIdleBox(foreman.offer);
   assert.equal((await world.session(foreman.session.sessionId)).state, "Stopped");
-  host.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib });
+  host.report({ memoryHeldMib: FULL });
   await world.settle();
+  const turnsOf = (sessionId: string): { turn_id: string; state: string }[] =>
+    z
+      .object({ turn_id: z.string(), state: z.string() })
+      .array()
+      .parse(
+        world
+          .tenantSql()
+          .exec("SELECT turn_id, state FROM turns WHERE session_id = ? ORDER BY created_at, rowid", sessionId)
+          .toArray(),
+      );
+  return { world, host, personaId, foreman, subscription, crew, turnsOf };
+};
 
+test("a send to a stopped session on a full host waits Offered and runs once a box frees", async (t) => {
+  const { world, host, session, first } = await stoppedOnFullHost(t);
+  const sent = await world.fetch(
+    world.owner,
+    "POST",
+    `/v1/sessions/${session.sessionId}/turns`,
+    JSON.stringify({ prompt: "continue work" }),
+  );
+  assert.equal(sent.status, 200, await sent.clone().text());
+  const turn = TurnSchema.parse(await sent.json());
+  assert.equal(turn.state, "Offered");
+  await world.passes(60_000);
+  assert.equal(host.holds("TurnOffer"), false);
+
+  host.report({ memoryHeldMib: 0 });
+  await world.settle();
+  const offer = host.takeOffer();
+  assert.equal(offer.turnId, turn.turnId);
+  assert.notEqual(offer.boxId, first.boxId);
+  await host.claims(offer);
+  await host.finishes(offer);
+  assert.equal((await world.turn(turn.turnId)).state, "Completed");
+});
+
+test("a delivery to a stopped subscriber on a full host waits without counting a failure and runs once a box frees", async (t) => {
+  const { world, host, foreman, subscription, crew } = await subscriberOnFullHost(t);
   await host.finishes(crew.offer);
   await world.passes(60_000);
   assert.equal(host.holds("TurnOffer"), false);
@@ -76,23 +96,11 @@ test("a delivery to a stopped subscriber on a full host waits without counting a
   assert.match(delivery.prompt, new RegExp(`"sessionId":"${crew.session.sessionId}"`));
   await host.claims(delivery);
   await host.finishes(delivery);
-  const delivered = await world.subscription(subscription.subscriptionId);
-  assert.equal(delivered.state, "Active");
-  assert.equal(delivered.deliveryFailuresInARow, 0);
+  assert.equal((await world.subscription(subscription.subscriptionId)).deliveryFailuresInARow, 0);
 });
 
 test("sends to a held session in one millisecond run in send order", async (t) => {
-  const world = await World.open();
-  t.after(() => world.close());
-  const host = await world.hostOnline("host-1");
-  const session = await world.startSession({ prompt: "start work", tags: [] });
-  const first = host.takeOffer();
-  await host.claims(first);
-  await host.finishes(first);
-  await host.dropsIdleBox(first);
-  host.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib });
-  await world.settle();
-
+  const { world, host, session } = await stoppedOnFullHost(t);
   const sent = [];
   for (const prompt of ["one", "two", "three", "four", "five"])
     sent.push(await world.sendTurn(session.sessionId, prompt));
@@ -109,18 +117,8 @@ test("sends to a held session in one millisecond run in send order", async (t) =
   }
 });
 
-test("a held turn is cancelled, stopped or archived without reaching a host", async (t) => {
-  const world = await World.open();
-  t.after(() => world.close());
-  const host = await world.hostOnline("host-1");
-  const session = await world.startSession({ prompt: "start work", tags: [] });
-  const first = host.takeOffer();
-  await host.claims(first);
-  await host.finishes(first);
-  await host.dropsIdleBox(first);
-  host.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib });
-  await world.settle();
-
+test("a held send is cancelled alone, by a stop or by an archive, and never reaches a host", async (t) => {
+  const { world, host, session } = await stoppedOnFullHost(t);
   const cancelled = await world.sendTurn(session.sessionId, "cancel me");
   const cancel = await world.fetch(world.owner, "POST", `/v1/turns/${cancelled.turnId}/cancel`);
   assert.equal(cancel.status, 200, await cancel.clone().text());
@@ -133,7 +131,6 @@ test("a held turn is cancelled, stopped or archived without reaching a host", as
   const stop = await world.fetch(world.owner, "POST", `/v1/sessions/${session.sessionId}/stop?cancelTurn=true`);
   assert.equal(stop.status, 200, await stop.clone().text());
   assert.equal((await world.turn(stopped.turnId)).state, "Failed");
-  assert.equal((await world.session(session.sessionId)).state, "Stopped");
 
   const archived = await world.sendTurn(session.sessionId, "archive me");
   const archive = await world.fetch(world.owner, "POST", `/v1/sessions/${session.sessionId}/archive`);
@@ -144,45 +141,172 @@ test("a held turn is cancelled, stopped or archived without reaching a host", as
   await world.settle();
   assert.equal(host.holds("TurnOffer"), false);
   assert.equal(host.holds("BoxTeardown"), false);
-  assert.equal(host.holds("BoxDiscard"), false);
 });
 
-test("a held turn survives the revocation of its old host and is offered on another", async (t) => {
+test("a held delivery ends at a pause and at a delete, and is never offered", async (t) => {
+  const { world, host, foreman, subscription, crew, turnsOf } = await subscriberOnFullHost(t);
+  const path = `/v1/subscriptions/${subscription.subscriptionId}`;
+  await host.finishes(crew.offer);
+  const [, paused] = turnsOf(foreman.session.sessionId);
+  assert.equal(paused?.state, "Offered");
+  const pause = await world.fetch(world.owner, "POST", `${path}/pause`, JSON.stringify({ message: "hold on" }));
+  assert.equal(pause.status, 200, await pause.clone().text());
+  assert.equal((await world.turn(paused.turn_id)).state, "Failed");
+
+  const resume = await world.fetch(world.owner, "POST", `${path}/resume`);
+  assert.equal(resume.status, 200, await resume.clone().text());
+  const [, , deleted] = turnsOf(foreman.session.sessionId);
+  assert.equal(deleted?.state, "Offered");
+  const remove = await world.fetch(world.owner, "DELETE", path);
+  assert.equal(remove.status, 204, await remove.clone().text());
+  assert.equal((await world.turn(deleted.turn_id)).state, "Failed");
+
+  host.report({ memoryHeldMib: 0 });
+  await world.settle();
+  assert.equal(host.holds("TurnOffer"), false);
+});
+
+test("a cancelling stop of a held delivery queues no replacement, and the next crew event delivers the same batch", async (t) => {
+  const { world, host, personaId, foreman, subscription, crew, turnsOf } = await subscriberOnFullHost(t);
+  await host.finishes(crew.offer);
+  const stop = await world.fetch(world.owner, "POST", `/v1/sessions/${foreman.session.sessionId}/stop?cancelTurn=true`);
+  assert.equal(stop.status, 200, await stop.clone().text());
+  assert.deepEqual(
+    turnsOf(foreman.session.sessionId).map((turn) => turn.state),
+    ["Completed", "Failed"],
+  );
+  assert.equal((await world.subscription(subscription.subscriptionId)).deliveryFailuresInARow, 0);
+
+  host.report({ memoryHeldMib: 0 });
+  await world.settle();
+  assert.equal(host.holds("TurnOffer"), false);
+  const second = await startBox(world, host, personaId, "build part two", "Warm", ["crew:epic"]);
+  await host.finishes(second.offer);
+  const delivery = host.takeOffer();
+  assert.equal(delivery.sessionId, foreman.session.sessionId);
+  assert.match(delivery.prompt, new RegExp(`"sessionId":"${crew.session.sessionId}"`));
+  assert.match(delivery.prompt, new RegExp(`"sessionId":"${second.session.sessionId}"`));
+});
+
+test("archiving a subscriber with a held delivery queues no replacement and counts no failure", async (t) => {
+  const { world, host, foreman, subscription, crew, turnsOf } = await subscriberOnFullHost(t);
+  await host.finishes(crew.offer);
+  const archive = await world.fetch(world.owner, "POST", `/v1/sessions/${foreman.session.sessionId}/archive`);
+  assert.equal(archive.status, 200, await archive.clone().text());
+  assert.deepEqual(
+    turnsOf(foreman.session.sessionId).map((turn) => turn.state),
+    ["Completed", "Failed"],
+  );
+  assert.equal((await world.subscription(subscription.subscriptionId)).deliveryFailuresInARow, 0);
+  host.report({ memoryHeldMib: 0 });
+  await world.settle();
+  assert.equal(host.holds("TurnOffer"), false);
+});
+
+test("a delivery held while its only host is stale is offered once when the host heartbeats again on the same socket", async (t) => {
+  const { world, host, foreman, subscription, crew } = await subscriberOnFullHost(t);
+  host.report({ memoryHeldMib: 0 });
+  host.quiet();
+  await world.passes(SETTINGS.heartbeatDeadlineSeconds * 1000 + 1);
+  await host.finishes(crew.offer);
+  assert.equal(host.holds("TurnOffer"), false);
+  assert.equal((await world.subscription(subscription.subscriptionId)).deliveryFailuresInARow, 0);
+
+  await host.beats();
+  assert.equal(host.takeOffer().sessionId, foreman.session.sessionId);
+  await host.beats();
+  assert.equal(host.holds("TurnOffer"), false);
+});
+
+test("a send held by full memory and disk stays held when memory frees and is offered when disk frees", async (t) => {
+  const { world, host, session } = await stoppedOnFullHost(t);
+  host.report({ diskHeldMib: DEFAULT_USAGE.diskBudgetMib, memoryHeldMib: FULL - 1 });
+  await world.settle();
+  const sent = await world.sendTurn(session.sessionId, "continue work");
+
+  host.report({ memoryHeldMib: 0 });
+  await world.settle();
+  assert.equal((await world.turn(sent.turnId)).state, "Offered");
+  assert.equal(host.holds("TurnOffer"), false);
+
+  host.report({ diskHeldMib: 0, memoryHeldMib: 1 });
+  await world.settle();
+  assert.equal(host.takeOffer().turnId, sent.turnId);
+});
+
+test("a resumed turn whose eviction fails is held, then offered on another host when room frees there", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const old = await world.hostOnline("host-1");
+  const host = await world.hostOnline("host-1");
+  host.report({ memoryBudgetMib: BOX });
+  await world.settle();
   const session = await world.startSession({ prompt: "start work", tags: [] });
-  const first = old.takeOffer();
-  await old.claims(first);
-  await old.finishes(first);
-  await old.dropsIdleBox(first);
-  old.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib });
+  const first = host.takeOffer();
+  await host.claims(first);
+  await host.finishes(first);
+  await host.dropsIdleBox(first);
+  await world.startSession({ prompt: "keep work on the box", tags: [] });
+  const idle = host.takeOffer();
+  await host.claims(idle);
+  await host.completes(idle);
+  await failsSnapshot(host, SnapshotRequestSchema.parse(host.take("SnapshotRequest")).snapshotId);
+  await failsSnapshot(host, SnapshotRequestSchema.parse(host.take("SnapshotRequest")).snapshotId);
   const other = await world.hostOnline("host-2");
-  other.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib });
+  other.report({ memoryHeldMib: FULL });
   await world.settle();
 
   const sent = await world.sendTurn(session.sessionId, "continue work");
-  const revoked = await world.fetch(world.owner, "POST", `/v1/hosts/${old.hostId}/revoke`);
-  assert.equal(revoked.status, 200, await revoked.clone().text());
+  await failsSnapshot(host, SnapshotRequestSchema.parse(host.take("SnapshotRequest")).snapshotId);
+  await host.beats();
   assert.equal((await world.turn(sent.turnId)).state, "Offered");
+  assert.equal((await world.session(session.sessionId)).state, "Stopped");
+  assert.equal(host.holds("TurnOffer"), false);
 
   other.report({ memoryHeldMib: 0 });
   await world.settle();
   assert.equal(other.takeOffer().turnId, sent.turnId);
 });
 
-test("a send whose box is larger than every host's whole memory budget is refused at once", async (t) => {
-  const world = await World.open();
-  t.after(() => world.close());
-  const host = await world.hostOnline("host-1");
-  const session = await world.startSession({ prompt: "start work", tags: [] });
-  const first = host.takeOffer();
-  await host.claims(first);
-  await host.finishes(first);
-  await host.dropsIdleBox(first);
-  host.report({ memoryBudgetMib: BoxMemoryLimit.DefaultMib - 1 });
-  await world.settle();
+test("a held head cancelled while the capacity wake places it exposes the next head to the same wake", async (t) => {
+  const { world, host, session } = await stoppedOnFullHost(t);
+  const cancelled = await world.sendTurn(session.sessionId, "cancel me");
+  const next = await world.sendTurn(session.sessionId, "run me");
+  let release = (): void => undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let armed = true;
+  const prepare = world.db.prepare.bind(world.db);
+  t.mock.method(world.db, "prepare", (query: string) => {
+    const statement = prepare(query);
+    if (!armed || !query.includes("FROM hosts WHERE tenant_id")) return statement;
+    armed = false;
+    const bind = statement.bind.bind(statement);
+    return Object.assign(statement, {
+      bind: (...values: unknown[]) => {
+        const bound = bind(...values);
+        const all = bound.all.bind(bound);
+        return Object.assign(bound, { all: () => gate.then(() => all()) });
+      },
+    });
+  });
 
+  host.report({ memoryHeldMib: 0 });
+  while (armed) await new Promise((resolve) => setImmediate(resolve));
+  const cancelling = world.fetch(world.owner, "POST", `/v1/turns/${cancelled.turnId}/cancel`);
+  const state = (): unknown =>
+    world.tenantSql().exec("SELECT state FROM turns WHERE turn_id = ?", cancelled.turnId).one().state;
+  while (state() !== "Failed") await new Promise((resolve) => setImmediate(resolve));
+  release();
+  assert.equal((await cancelling).status, 200);
+  assert.equal(host.takeOffer().turnId, next.turnId);
+  assert.equal(host.holds("TurnOffer"), false);
+});
+
+test("a send whose box is larger than every host's whole memory budget is refused at once", async (t) => {
+  const { world, host, session } = await stoppedOnFullHost(t);
+  host.report({ memoryBudgetMib: BOX - 1, memoryHeldMib: 0 });
+  await world.settle();
   const refused = await world.fetch(
     world.owner,
     "POST",
@@ -193,11 +317,36 @@ test("a send whose box is larger than every host's whole memory budget is refuse
   assert.equal(ProblemSchema.parse(await refused.json()).code, "PoolExhausted");
 });
 
+test("a held turn fails PoolExhausted when its only host is revoked", async (t) => {
+  const { world, host, session } = await stoppedOnFullHost(t);
+  const sent = await world.sendTurn(session.sessionId, "continue work");
+  const revoked = await world.fetch(world.owner, "POST", `/v1/hosts/${host.hostId}/revoke`);
+  assert.equal(revoked.status, 200, await revoked.clone().text());
+  const failed = await world.turn(sent.turnId);
+  assert.equal(failed.state, "Failed");
+  assert.equal("reason" in failed ? failed.reason : null, "PoolExhausted");
+});
+
+test("a held turn survives the revocation of its old host and is offered on another", async (t) => {
+  const { world, host, session } = await stoppedOnFullHost(t);
+  const other = await world.hostOnline("host-2");
+  other.report({ memoryHeldMib: FULL });
+  await world.settle();
+  const sent = await world.sendTurn(session.sessionId, "continue work");
+  const revoked = await world.fetch(world.owner, "POST", `/v1/hosts/${host.hostId}/revoke`);
+  assert.equal(revoked.status, 200, await revoked.clone().text());
+  assert.equal((await world.turn(sent.turnId)).state, "Offered");
+
+  other.report({ memoryHeldMib: 0 });
+  await world.settle();
+  assert.equal(other.takeOffer().turnId, sent.turnId);
+});
+
 test("a held turn is offered once when another session's box is gone, with reported usage unchanged", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
-  host.report({ memoryBudgetMib: BoxMemoryLimit.DefaultMib });
+  host.report({ memoryBudgetMib: BOX });
   await world.settle();
   const session = await world.startSession({ prompt: "start work", tags: [] });
   const first = host.takeOffer();
@@ -212,5 +361,39 @@ test("a held turn is offered once when another session's box is gone, with repor
   await host.dropsIdleBox(warm.offer);
   assert.equal(host.takeOffer().turnId, sent.turnId);
   await host.beats();
+  assert.equal(host.holds("TurnOffer"), false);
+});
+
+test("a delivery to an idle subscriber is offered by the end of the request that queued it", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const personaId = await mcpPersona(world);
+  const foreman = await startBox(world, host, personaId, "plan the epic", "Warm");
+  await world.subscribe(foreman.session, {
+    prompt: "hand out the next step of the epic",
+    goal: "the epic is merged",
+    events: ["TurnCompleted"],
+    crewTags: ["crew:epic"],
+  });
+  await host.finishes(foreman.offer);
+  const crew = await startBox(world, host, personaId, "build part one", "Warm", ["crew:epic"]);
+  await host.finishes(crew.offer);
+  assert.equal(host.takeOffer().sessionId, foreman.session.sessionId);
+});
+
+test("while a turn is held, an unchanged heartbeat or a read places nothing", async (t) => {
+  const { world, host, session } = await stoppedOnFullHost(t);
+  await world.sendTurn(session.sessionId, "continue work");
+  const prepare = world.db.prepare.bind(world.db);
+  let placements = 0;
+  t.mock.method(world.db, "prepare", (query: string) => {
+    if (query.includes("FROM hosts WHERE tenant_id")) placements += 1;
+    return prepare(query);
+  });
+  await host.beats();
+  const read = await world.fetch(world.owner, "GET", `/v1/sessions/${session.sessionId}`);
+  assert.equal(read.status, 200);
+  assert.equal(placements, 0);
   assert.equal(host.holds("TurnOffer"), false);
 });

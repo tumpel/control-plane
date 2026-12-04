@@ -517,7 +517,7 @@ test("a cold session list page of 50 on a tenant of 1400 sessions stays inside t
     sql.exec("UPDATE sessions SET created_at = created_at + ? WHERE session_id = ?", at + 1, sessionId);
     copy("session_tags", "session_id", claimed.sessionId, { session_id: sessionId });
     copy("session_layer_absences", "session_id", claimed.sessionId, { session_id: sessionId });
-    copy("turns", "turn_id", offer.turnId, { turn_id: turnId, session_id: sessionId, enqueue_seq: String(at + 2) });
+    copy("turns", "turn_id", offer.turnId, { turn_id: turnId, session_id: sessionId });
     copy("turn_layered_images", "turn_id", offer.turnId, { turn_id: turnId });
     const image = at % 5 === 4 ? "None" : at % 2 === 1 ? "Full" : "Layered";
     if (image !== "Layered") sql.exec("DELETE FROM turn_layered_images WHERE turn_id = ?", turnId);

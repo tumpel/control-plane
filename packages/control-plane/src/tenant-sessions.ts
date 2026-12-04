@@ -93,6 +93,7 @@ import { personaFileKey, sha256Hex } from "./persona-files";
 import {
   type BoxSize,
   degradedOnly,
+  fitsEver,
   type HeldBox,
   type HostHeadroom,
   type ImageAvailability,
@@ -100,9 +101,9 @@ import {
   type ReportedHostUsage,
   roomFreed,
   sessionFreesRoom,
+  shortDetail,
   shortOf,
   type Unplaceable,
-  waitsForRoom,
 } from "./placement";
 import { signerOf } from "./presign";
 import { bootArchitectures, bootFor, bootImage, type ReleaseRead, readRelease } from "./releases";
@@ -970,7 +971,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return this.ctx.storage.sql
       .exec<{ turn_id: string; state: string; offer_sent: number }>(
         `SELECT turn_id, state, offer_sent FROM turns WHERE session_id = ? AND state IN (${IN_FLIGHT.map(() => "?").join(", ")})
-        ORDER BY enqueue_seq`,
+        ORDER BY created_at, rowid`,
         sessionId,
         ...IN_FLIGHT,
       )
@@ -1376,8 +1377,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected waitingTurns(sessionId: string): string[] {
     const [head, ...rest] = this.inFlightTurns(sessionId);
     if (head === undefined) return [];
-    const boxless = head.offer_sent === 0 && this.sessionRow(sessionId)?.state === "Stopped";
-    return (boxless ? [head, ...rest] : rest).map((row) => row.turn_id);
+    const state = this.sessionRow(sessionId)?.state;
+    const held = head.state === "Offered" && head.offer_sent === 0 && (state === "Idle" || state === "Stopped");
+    return (held ? [head, ...rest] : rest).map((row) => row.turn_id);
   }
 
   private nextQueued(sessionId: string): string | null {
@@ -1485,7 +1487,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
         return { ...session, state: "Running", host_id: hostId, box_id: boxId };
       });
     if (session.state === "Idle") return this.offer(tenantId, move(session.host_id, session.box_id), turn);
-    if (session.state === "Starting" || session.state === "Running") return this.offerReserved(tenantId, session, turn);
     if (session.state !== "Stopped") return;
     const hosts = await this.hostRecords(tenantId);
     const image = await this.imageAvailability(session.harness, session.harness_version, now);
@@ -1504,9 +1505,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
       );
     const stays = place(hosts.filter((host) => host.hostId === session.host_id && host.state === "Online"));
     const placement = stays.kind === "Placed" && stays.evict.length === 0 ? stays : place(hosts);
-    if (placement.kind === "Refused" && waitsForRoom(placement.hosts)) return;
+    if (placement.kind === "Refused" && this.fitsSomeHost(tenantId, hosts, image.image, boxSizeOf(session))) return;
     if (placement.kind === "Refused") {
-      const detail = `the session's box was released while the turn waited, and no host can ever take it: ${placement.hosts.map(why).join(", ")}`;
+      const detail = `no host of your tenant can ever take this box: ${placement.hosts.map(why).join(", ")}`;
       return this.failTurn(tenantId, turnId, "PoolExhausted", detail, iso(now), "Stopped");
     }
     await this.offerAfter(tenantId, move(placement.host.hostId, crypto.randomUUID()), turn, placement.evict);
@@ -1515,36 +1516,107 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private async evictionSettled(tenantId: string, sessionId: string): Promise<void> {
     const settled = this.sessionRow(sessionId);
     if (settled?.state === "Stopping") return;
-    await this.offerWaiting(tenantId);
+    const next = settled?.state === "Stopped" ? null : this.nextQueued(sessionId);
+    if (next !== null) await this.runQueued(tenantId, next);
     if (settled === null) return;
+    await this.offerRoomed(tenantId, settled.host_id, "Wait");
     await this.offerRoomedSetup(tenantId, settled.host_id, "Wait");
+    if (settled.state === "Stopped") await this.offerHeld(tenantId, null);
   }
 
-  private async offerWaiting(tenantId: string): Promise<void> {
-    const heads = durableDb(this.ctx.storage, {}).all<{ turn_id: string }>(query`
-      SELECT t.turn_id FROM turns t JOIN sessions s ON s.session_id = t.session_id
-      WHERE t.state = 'Offered' AND t.offer_sent = 0
-        AND (s.state IN ('Idle', 'Stopped') OR (s.state IN ('Starting', 'Running') AND s.host_id = t.host_id AND s.box_id = t.box_id))
-        AND NOT EXISTS (
-          SELECT 1 FROM turns e WHERE e.session_id = t.session_id AND e.state IN ('Offered', 'Running')
-            AND e.enqueue_seq < t.enqueue_seq
+  protected async offerHeld(tenantId: string, sessionIds: string[] | null): Promise<void> {
+    const tried = new Set<string>();
+    for (;;) {
+      const heads = durableDb(this.ctx.storage, {}).all<{ turn_id: string }>(query`
+        SELECT t.turn_id FROM turns t JOIN sessions s ON s.session_id = t.session_id
+        WHERE t.state = 'Offered' AND t.offer_sent = 0 AND s.state IN ('Idle', 'Stopped')
+          AND (${sessionIds === null ? 1 : 0} OR t.session_id IN (SELECT value FROM json_each(${JSON.stringify(sessionIds ?? [])})))
+          AND NOT EXISTS (
+            SELECT 1 FROM turns e WHERE e.session_id = t.session_id AND e.state IN ('Offered', 'Running')
+              AND (e.created_at, e.rowid) < (t.created_at, t.rowid)
+          )
+        ORDER BY t.created_at, t.rowid`);
+      const head = heads.find((each) => !tried.has(each.turn_id));
+      if (head === undefined) return;
+      tried.add(head.turn_id);
+      await this.runQueued(tenantId, head.turn_id);
+    }
+  }
+
+  private fitsSomeHost(tenantId: string, hosts: HostRecord[], image: ImageAvailability, box: BoxSize): boolean {
+    const usages = this.listHostUsage(tenantId);
+    return hosts.some((host) =>
+      fitsEver(
+        host,
+        usages.find((each) => each.hostId === host.hostId),
+        image,
+        box,
+      ),
+    );
+  }
+
+  private hasHeldTurn(): boolean {
+    return (
+      durableDb(this.ctx.storage, {}).get(query`
+        SELECT 1 FROM turns t JOIN sessions s ON s.session_id = t.session_id
+        WHERE t.state = 'Offered' AND t.offer_sent = 0 AND s.state IN ('Idle', 'Stopped') LIMIT 1`) !== undefined
+    );
+  }
+
+  private becamePresent(hostId: string, now: number): boolean {
+    const heard = durableDb(this.ctx.storage, {}).get<{ heard_at: number }>(
+      query`SELECT heard_at FROM host_reports WHERE host_id = ${hostId}`,
+    );
+    return heard === undefined || heard.heard_at < now - presenceGraceMs(settingsOf(this.env));
+  }
+
+  private roomFreedSince(hostId: string, before: HostHeadroom | undefined): boolean {
+    const after = this.hostHeadroom(hostId);
+    return before !== undefined && after !== undefined && roomFreed(before, after) !== null;
+  }
+
+  private async offerRoomed(tenantId: string, hostId: string, onShort: "Wait" | "Fail"): Promise<void> {
+    for (;;) {
+      const [waiting] = this.ctx.storage.sql
+        .exec<{ turn_id: string }>(
+          `SELECT t.turn_id FROM turns t JOIN sessions s ON s.session_id = t.session_id
+          WHERE t.host_id = ?1 AND t.state = 'Offered' AND t.offer_sent = 0
+            AND s.host_id = t.host_id AND s.box_id = t.box_id AND s.state IN ('Starting', 'Running')
+            AND NOT EXISTS (
+              SELECT 1 FROM turns e WHERE e.session_id = t.session_id AND e.state IN ('Offered', 'Running')
+                AND (e.created_at, e.rowid) < (t.created_at, t.rowid)
+            )
+          ORDER BY t.created_at, t.rowid LIMIT 1`,
+          hostId,
         )
-      ORDER BY t.enqueue_seq`);
-    for (const head of heads) await this.runQueued(tenantId, head.turn_id);
+        .toArray();
+      if (waiting === undefined) return;
+      const turn = this.turnRow(waiting.turn_id);
+      const session = turn === null ? null : this.sessionRow(turn.session_id);
+      if (turn === null || session === null)
+        throw new Error(`turn ${waiting.turn_id} vanished while it waited for room`);
+      const usage = this.hostUsageWithout(tenantId, session.session_id).find((each) => each.hostId === hostId);
+      if (usage === undefined) return;
+      const box = boxSizeOf(session);
+      const short = shortOf(usage, box);
+      if (short === null) {
+        await this.offer(tenantId, session, turn);
+        continue;
+      }
+      if (onShort === "Wait" || this.stoppingOn(hostId)) return;
+      if (this.resumed(turn)) {
+        this.ctx.storage.sql.exec("UPDATE sessions SET state = 'Stopped' WHERE session_id = ?", session.session_id);
+        continue;
+      }
+      const detail = `${shortDetail(await this.hostName(tenantId, hostId), usage, box, short, "this turn")}; send the turn again`;
+      await this.failTurn(tenantId, turn.turn_id, "PoolExhausted", detail, iso(Date.now()));
+    }
   }
 
-  private async offerReserved(tenantId: string, session: SessionRow, turn: TurnRow): Promise<void> {
-    if (this.nextQueued(session.session_id) !== turn.turn_id) return;
-    if (session.host_id !== turn.host_id || session.box_id !== turn.box_id) return;
-    const usage = this.hostUsageWithout(tenantId, session.session_id).find((each) => each.hostId === session.host_id);
-    if (usage === undefined || shortOf(usage, boxSizeOf(session)) !== null) return;
-    await this.offer(tenantId, session, turn);
-  }
-
-  private hasWaitingTurn(): boolean {
+  private resumed(turn: TurnRow): boolean {
     return (
       durableDb(this.ctx.storage, {}).get(
-        query`SELECT 1 FROM turns WHERE state = 'Offered' AND offer_sent = 0 LIMIT 1`,
+        query`SELECT 1 FROM turns WHERE session_id = ${turn.session_id} AND turn_id != ${turn.turn_id} LIMIT 1`,
       ) !== undefined
     );
   }
@@ -1629,8 +1701,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       failed_at: null,
     };
     this.ctx.storage.sql.exec(
-      `INSERT INTO turns (turn_id, session_id, host_id, box_id, prompt, state, line_count, created_at, updated_at, enqueue_seq)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(enqueue_seq), 0) + 1 FROM turns))`,
+      "INSERT INTO turns (turn_id, session_id, host_id, box_id, prompt, state, line_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
       turn.turn_id,
       turn.session_id,
       turn.host_id,
@@ -1754,13 +1825,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     heldTurnIds: string[],
   ): Promise<void> {
     const { dropped, freed } = this.ctx.storage.transactionSync(() => {
-      const [heard] = this.ctx.storage.sql
-        .exec<{ heard_at: number }>("SELECT heard_at FROM host_reports WHERE host_id = ?", hostId)
-        .toArray();
-      const becamePresent = heard === undefined || heard.heard_at < report.now - presenceGraceMs(settingsOf(this.env));
+      const becamePresent = this.becamePresent(hostId, report.now);
       if (becamePresent) this.appendEvent({ event: "HostOnline", hostId }, report.now);
       const waiting = this.hasUnsignaledRoomWait();
-      const held = this.hasWaitingTurn();
+      const held = this.hasHeldTurn();
       const before = (waiting || held) && !becamePresent ? this.hostHeadroom(hostId) : undefined;
       this.reportHost(hostId, report);
       if (waiting && before !== undefined) this.headroomChanged(hostId, before, report.now);
@@ -1773,13 +1841,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       };
     });
     await this.dropTurns(tenantId, hostId, dropped, report.now);
-    if (freed) await this.offerWaiting(tenantId);
-  }
-
-  private roomFreedSince(hostId: string, before: HostHeadroom | undefined): boolean {
-    const after = this.hostHeadroom(hostId);
-    if (before === undefined || after === undefined) return false;
-    return roomFreed(before, after) !== null;
+    if (freed) await this.offerHeld(tenantId, null);
   }
 
   protected async hostHeartbeat(
@@ -1792,7 +1854,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const { heldTurnIds, heldSessionIds } = held;
     const { dropped, freed } = this.ctx.storage.transactionSync(() => {
       const waiting = this.hasUnsignaledRoomWait();
-      const held = this.hasWaitingTurn();
+      const held = this.hasHeldTurn();
+      const present = held && this.becamePresent(hostId, report.now);
       const before = waiting || held ? this.hostHeadroom(hostId) : undefined;
       this.ctx.storage.sql.exec(
         `UPDATE host_reports SET memory_budget_mib = ?2, memory_held_mib = ?3, memory_available_mib = ?4,
@@ -1812,12 +1875,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (waiting && before !== undefined) this.headroomChanged(hostId, before, report.now);
       return {
         dropped: this.judgeHeldTurns(hostId, [...heldTurnIds, ...this.dispatchingOffers]),
-        freed: held && this.roomFreedSince(hostId, before),
+        freed: held && (present || this.roomFreedSince(hostId, before)),
       };
     });
     await this.dropTurns(tenantId, hostId, dropped, report.now);
-    if (freed) await this.offerWaiting(tenantId);
     await this.reconcileHeldSessions(tenantId, hostId, heldSessionIds, report.now);
+    if (freed) await this.offerHeld(tenantId, null);
   }
 
   private async reconcileHeldSessions(
@@ -1840,7 +1903,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       )
       .toArray();
     for (const { session_id } of gone) this.sessionEntered(session_id, "Stopped", now);
-    for (const { session_id } of gone) await this.evictionSettled(tenantId, session_id);
     const requests = this.ctx.storage.sql
       .exec<SnapshotRequestRow>(
         `SELECT r.snapshot_id, r.session_id, r.box_id, r.turn_id, r.snapshot_seq, r.storage_key
@@ -1855,7 +1917,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const detail = `host ${host} reported the boxes it holds and the box of this snapshot was not among them, so the snapshot is gone`;
       await this.snapshotsGone(tenantId, requests, detail, "Idle", now);
     }
+    await this.offerRoomed(tenantId, hostId, "Fail");
     await this.offerRoomedSetup(tenantId, hostId, "Fail");
+    if (gone.length > 0) await this.offerHeld(tenantId, null);
   }
 
   private async releaseUnneededBoxes(
@@ -2282,8 +2346,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
       );
     const stays = online ? place(hosts.filter((host) => host.hostId === session.host_id)) : null;
     const placement = stays?.kind === "Placed" && stays.evict.length === 0 ? stays : place(hosts);
-    if (placement.kind === "Refused" && (session.state !== "Stopped" || !waitsForRoom(placement.hosts)))
-      return { kind: "Unplaced", hosts: placement.hosts };
+    const held =
+      placement.kind === "Refused" &&
+      session.state === "Stopped" &&
+      this.fitsSomeHost(tenantId, hosts, image.image, boxSizeOf(session));
+    if (placement.kind === "Refused" && !held) return { kind: "Unplaced", hosts: placement.hosts };
     if (placement.kind === "Refused" || this.inFlightTurns(sessionId).length > 0)
       return this.sendWaiting(tenantId, session, send, caller, now, claim);
     const hostId = placement.host.hostId;
@@ -2580,11 +2647,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return { kind: "NotStopped", state: SessionStateSchema.parse(session.state) };
     }
     const sql = this.ctx.storage.sql;
-    if (session.state === "Stopped") {
-      const detail = "the session was archived while the turn waited for a box, so the turn never ran";
-      for (const turnId of this.waitingTurns(sessionId))
-        this.cancelWaiting(sessionId, turnId, "Cancelled", detail, now);
-    }
+    const detail = "the session was archived while the turn waited for a box, so the turn never ran";
+    for (const turnId of this.waitingTurns(sessionId)) this.cancelWaiting(sessionId, turnId, "Cancelled", detail, now);
     if (session.state !== "Archived") this.setSessionState(sessionId, "Archived", now);
     if (session.state === "Idle") {
       await this.host(session.host_id).send({ type: "BoxDiscard", sessionId, boxId: session.box_id });
@@ -3387,6 +3451,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (session.state === "Stopping") await this.returnToIdle(tenantId, session.session_id);
       await this.prebuildUnstored(session, snapshotDetail);
     }
+    await this.offerHeld(tenantId, null);
   }
 
   protected async hostName(tenantId: string, hostId: string): Promise<string> {
