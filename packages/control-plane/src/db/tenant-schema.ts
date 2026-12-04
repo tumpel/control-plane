@@ -721,6 +721,7 @@ export const subscriptionRoomWaitHosts = sqliteTable(
     hostId: text("host_id").notNull(),
     boxMemoryMib: integer("box_memory_mib").notNull(),
     boxDiskMib: integer("box_disk_mib").notNull(),
+    memoryOversubscriptionPercent: integer("memory_oversubscription_percent").notNull(),
   },
   (table) => [primaryKey({ columns: [table.subscriptionId, table.hostId, table.boxMemoryMib, table.boxDiskMib] })],
 );

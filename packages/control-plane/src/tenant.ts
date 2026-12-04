@@ -689,6 +689,10 @@ export class Tenant extends TenantConnectors {
       await this.failUnheldClaudeSetups(hostId, input.heldClaudeSetupIds, now);
       return {};
     },
+    hostAdmissionRaised: async ({ tenantId, hostId, now }) => {
+      await this.hostAdmissionRaised(tenantId, hostId, now);
+      return {};
+    },
     forgetHostUsage: async ({ hostId }) => {
       await this.forgetHostUsage(hostId, Date.now());
       return {};

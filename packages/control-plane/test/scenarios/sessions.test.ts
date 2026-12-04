@@ -2887,7 +2887,7 @@ suite("sessions", () => {
       [full.code, full.detail],
       [
         "PoolExhausted",
-        `no host of your tenant has memory for another box: box is Revoked, budgeted gives boxes ${budget} MiB of memory and its boxes hold ${2 * box} MiB of it, and the persona's boxes need ${box} MiB`,
+        `no host of your tenant has memory for another box: box is Revoked, budgeted has a box memory reservation limit of ${budget} MiB, its reported memory budget, its boxes reserve ${2 * box} MiB of it, and the persona's boxes need ${box} MiB`,
       ],
     );
     side.close();

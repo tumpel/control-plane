@@ -33,7 +33,14 @@ import { issues, json, noContent, type Parsed, parseBody, problem, type Refused,
 import { type Caller, whoamiOf } from "./identity.ts";
 import type { Env } from "./index.ts";
 import type { StoredPersona } from "./persona-files.ts";
-import { degradedOnly, placementRefusals, type Unplaceable } from "./placement.ts";
+import {
+  degradedOnly,
+  fullUsages,
+  memoryAction,
+  placementRefusals,
+  reservationLimit,
+  type Unplaceable,
+} from "./placement.ts";
 import { imageNotReleased, releaseUnreadable } from "./releases.ts";
 import { unreadableSecretSet } from "./secret-members.ts";
 import { settingsOf } from "./settings.ts";
@@ -169,10 +176,13 @@ export const why = (refused: Unplaceable): string => {
   if (refused.reason === "NoDisk") {
     return `${named} gives box disks ${refused.usage.diskBudgetMib} MiB and its boxes hold ${refused.usage.diskHeldMib} MiB of it, and the persona's boxes need ${refused.boxDiskMib} MiB`;
   }
-  return `${named} gives boxes ${refused.usage.memoryBudgetMib} MiB of memory and its boxes hold ${refused.usage.memoryHeldMib} MiB of it, and the persona's boxes need ${refused.boxMemoryMib} MiB`;
+  return `${named} has ${reservationLimit(refused.usage, refused.host.memoryOversubscriptionPercent)}, its boxes reserve ${refused.usage.memoryHeldMib} MiB of it, and the persona's boxes need ${refused.boxMemoryMib} MiB`;
 };
 
-export const placeableFix = (hosts: Unplaceable[], retry: string): string => {
+const capitalized = (text: string): string => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
+
+export const placeableFix = (hosts: Unplaceable[], box: "Session" | "Setup", retry: string): string => {
+  const full = fullUsages(hosts);
   const [lacking] = hosts.flatMap((each) => (each.reason === "NoImage" ? [each.image] : []));
   if (lacking === undefined && hosts.some(({ reason }) => reason === "NoConnectors")) {
     return `Let a host update its supervisor to the current release, or use a persona without connectors, then ${retry}`;
@@ -180,6 +190,7 @@ export const placeableFix = (hosts: Unplaceable[], retry: string): string => {
   if (lacking === undefined && hosts.some(({ reason }) => reason === "NoDisk")) {
     return `Lower the persona's boxDiskMib toward the 32768 MiB default, free disk on a host, or enrol a host with more disk, then ${retry}`;
   }
+  if (lacking === undefined && full.length > 0) return capitalized(memoryAction(full, box, retry));
   if (lacking === undefined) {
     return `Start the supervisor on a host, or enrol a new host, then ${retry}`;
   }
@@ -230,19 +241,20 @@ export const unplaced = (
       fix: `Check that tumpel-supervisor runs on a host and reaches the control plane, then ${retry}`,
     });
   }
-  if (hosts.some(({ reason }) => reason === "MemoryFull")) {
+  const full = fullUsages(hosts);
+  if (full.length > 0) {
     return refuse(409, {
       code: "PoolExhausted",
       title: "Every host's box memory is in use",
       detail: `no host of your tenant has memory for another box: ${detail}`,
-      fix: `Wait for a running turn to finish, lower the persona's boxMemoryMib, or enrol another host, then ${retry}`,
+      fix: capitalized(memoryAction(full, "Session", retry)),
     });
   }
   return refuse(409, {
     code: "NoHostAvailable",
     title: "No host can take the session",
     detail: `no host of your tenant can take a session: ${detail}`,
-    fix: placeableFix(hosts, retry),
+    fix: placeableFix(hosts, "Session", retry),
   });
 };
 

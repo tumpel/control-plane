@@ -41,10 +41,34 @@ const MIB = 1024 ** 2;
 
 const freeSlots = (usage: ReportedHostUsage): number => usage.boxCapacity - usage.boxesRunning - usage.boxesWarm;
 
-const freeMemoryMib = ({ memoryBudgetMib, memoryHeldMib }: ReportedHostUsage): number =>
-  memoryBudgetMib - memoryHeldMib;
+export const oversubscribes = (channelProtocol: number): boolean => channelProtocol >= 43;
 
-const freeShare = (usage: ReportedHostUsage): number => freeMemoryMib(usage) / Math.max(usage.memoryBudgetMib, 1);
+export const admissionBudgetMib = ({ memoryBudgetMib, channelProtocol }: ReportedHostUsage, percent: number): number =>
+  oversubscribes(channelProtocol) ? Math.floor((memoryBudgetMib * (100 + percent)) / 100) : memoryBudgetMib;
+
+export const memoryAction = (usages: readonly ReportedHostUsage[], box: "Session" | "Setup", retry: string): string =>
+  `wait for a box to end, ${usages.some(({ channelProtocol }) => oversubscribes(channelProtocol)) ? "raise the host's memoryOversubscriptionPercent, " : ""}${box === "Session" ? "lower the persona's boxMemoryMib, " : ""}or enrol another host, then ${retry}`;
+
+export const fullUsages = (hosts: readonly Unplaceable[]): ReportedHostUsage[] =>
+  hosts.flatMap((each) => (each.reason === "MemoryFull" ? [each.usage] : []));
+
+export const refusedAction = (hosts: readonly Unplaceable[], retry: string): string => {
+  const full = fullUsages(hosts);
+  return full.length > 0 ? memoryAction(full, "Session", retry) : retry;
+};
+
+export const reservationLimit = (usage: ReportedHostUsage, percent: number): string => {
+  const limit = admissionBudgetMib(usage, percent);
+  return limit === usage.memoryBudgetMib
+    ? `a box memory reservation limit of ${limit} MiB, its reported memory budget`
+    : `a box memory reservation limit of ${limit} MiB, its reported memory budget of ${usage.memoryBudgetMib} MiB plus ${percent}%`;
+};
+
+const freeMemoryMib = (usage: ReportedHostUsage, percent: number): number =>
+  admissionBudgetMib(usage, percent) - usage.memoryHeldMib;
+
+const freeShare = (usage: ReportedHostUsage, percent: number): number =>
+  freeMemoryMib(usage, percent) / Math.max(admissionBudgetMib(usage, percent), 1);
 
 const withHeld = (usage: ReportedHostUsage, held: readonly HeldBox[]): ReportedHostUsage => ({
   ...usage,
@@ -63,21 +87,25 @@ const diskHeld = ({ diskBudgetMib, diskHeldMib }: ReportedHostUsage): number =>
 
 const busyness = ({ host, usage }: Candidate): number =>
   usage.loadAverage / host.cpuCount -
-  freeShare(usage) -
+  freeShare(usage, host.memoryOversubscriptionPercent) -
   (usage.memoryAvailableMib * MIB) / host.memoryBytes +
   diskHeld(usage);
 
 const lacksDisk = ({ diskBudgetMib, diskHeldMib }: ReportedHostUsage, boxDiskMib: number): boolean =>
   diskHeldMib > 0 && diskHeldMib + boxDiskMib > diskBudgetMib;
 
-export const shortOf = (usage: ReportedHostUsage, { boxMemoryMib, boxDiskMib }: BoxSize): "Memory" | "Disk" | null => {
-  if (boxMemoryMib > freeMemoryMib(usage)) return "Memory";
+export const shortOf = (
+  usage: ReportedHostUsage,
+  percent: number,
+  { boxMemoryMib, boxDiskMib }: BoxSize,
+): "Memory" | "Disk" | null => {
+  if (boxMemoryMib > freeMemoryMib(usage, percent)) return "Memory";
   if (lacksDisk(usage, boxDiskMib)) return "Disk";
   return null;
 };
 
 export const shortDetail = (
-  host: string,
+  host: Pick<Host, "name" | "memoryOversubscriptionPercent">,
   usage: ReportedHostUsage,
   box: BoxSize,
   short: "Memory" | "Disk",
@@ -85,13 +113,14 @@ export const shortDetail = (
 ): string => {
   const held =
     short === "Memory"
-      ? `${usage.memoryBudgetMib} MiB of memory and its other boxes hold ${usage.memoryHeldMib} MiB of it, so ${subject}'s box of ${box.boxMemoryMib} MiB`
-      : `${usage.diskBudgetMib} MiB of disk and its other boxes hold ${usage.diskHeldMib} MiB of it, so ${subject}'s box disk of ${box.boxDiskMib} MiB`;
-  return `the idle boxes were asked to make room for ${subject}, and host ${host} is still short of ${short.toLowerCase()}: it gives boxes ${held} does not fit`;
+      ? `it has ${reservationLimit(usage, host.memoryOversubscriptionPercent)}, and its other boxes reserve ${usage.memoryHeldMib} MiB of it, so ${subject}'s box of ${box.boxMemoryMib} MiB`
+      : `it gives boxes ${usage.diskBudgetMib} MiB of disk and its other boxes hold ${usage.diskHeldMib} MiB of it, so ${subject}'s box disk of ${box.boxDiskMib} MiB`;
+  return `the idle boxes were asked to make room for ${subject}, and host ${host.name} is still short of ${short.toLowerCase()}: ${held} does not fit`;
 };
 
 export const placeOn = (
   usage: ReportedHostUsage | undefined,
+  percent: number,
   box: BoxSize,
   victims: readonly HeldBox[],
   heardSince: number,
@@ -100,9 +129,9 @@ export const placeOn = (
   if (usage.reportedHealth !== "Healthy") return { reason: "NotHealthy" };
   for (let count = 0; count <= victims.length; count++) {
     const evict = victims.slice(0, count);
-    if (shortOf(freeing(usage, evict), box) === null) return { evict };
+    if (shortOf(freeing(usage, evict), percent, box) === null) return { evict };
   }
-  return { reason: shortOf(usage, box) === "Disk" ? "NoDisk" : "MemoryFull" };
+  return { reason: shortOf(usage, percent, box) === "Disk" ? "NoDisk" : "MemoryFull" };
 };
 
 const assess = (
@@ -115,7 +144,7 @@ const assess = (
   const { boxMemoryMib, boxDiskMib } = box;
   const usage = usages.get(host.hostId);
   if (host.state === "Revoked") return { kind: "Unplaceable", host, reason: "NotOnline" };
-  const placed = placeOn(usage, box, [], heardSince);
+  const placed = placeOn(usage, host.memoryOversubscriptionPercent, box, [], heardSince);
   if (usage === undefined || ("reason" in placed && placed.reason === "NotOnline"))
     return { kind: "Unplaceable", host, reason: "NotOnline" };
   if ("reason" in placed && placed.reason === "NotHealthy")
@@ -181,7 +210,9 @@ export const fitsEver = (
   box: BoxSize,
 ): boolean =>
   carries(host, image) &&
-  (usage === undefined || (box.boxMemoryMib <= usage.memoryBudgetMib && box.boxDiskMib <= usage.diskBudgetMib));
+  (usage === undefined ||
+    (box.boxMemoryMib <= admissionBudgetMib(usage, host.memoryOversubscriptionPercent) &&
+      box.boxDiskMib <= usage.diskBudgetMib));
 
 export const degradedOnly = (hosts: readonly Unplaceable[]): boolean =>
   hosts.some(({ reason, host }) => reason === "NotOnline" && host.state === "Offline") &&
@@ -209,6 +240,7 @@ export const placeSession = (
     if (short?.kind !== "Unplaceable" || (short.reason !== "MemoryFull" && short.reason !== "NoDisk")) continue;
     const placed = placeOn(
       short.usage,
+      short.host.memoryOversubscriptionPercent,
       box,
       evictable.filter((each) => each.hostId === hostId),
       heardSince,

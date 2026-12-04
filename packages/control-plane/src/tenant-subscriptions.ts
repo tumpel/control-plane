@@ -344,8 +344,14 @@ export abstract class TenantSubscriptions extends TenantSessions {
         FROM subscription_room_waits AS w JOIN subscriptions AS s ON s.subscription_id = w.subscription_id`,
     );
     if (waits.length === 0) return;
-    const sizes = db.all<{ subscription_id: string; box_memory_mib: number; box_disk_mib: number }>(
-      query`SELECT DISTINCT subscription_id, box_memory_mib, box_disk_mib FROM subscription_room_wait_hosts
+    const sizes = db.all<{
+      subscription_id: string;
+      box_memory_mib: number;
+      box_disk_mib: number;
+      memory_oversubscription_percent: number;
+    }>(
+      query`SELECT DISTINCT subscription_id, box_memory_mib, box_disk_mib, memory_oversubscription_percent
+        FROM subscription_room_wait_hosts
         WHERE ${Number(newHost)} OR host_id = ${hostId}`,
     );
     const tenantId = this.ctx.id.name;
@@ -363,6 +369,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
               "evict" in
                 placeOn(
                   usage,
+                  size.memory_oversubscription_percent,
                   { boxMemoryMib: size.box_memory_mib, boxDiskMib: size.box_disk_mib },
                   victims.filter((box) => box.sessionId !== wait.session_id),
                   heardSince,
@@ -378,6 +385,14 @@ export abstract class TenantSubscriptions extends TenantSessions {
       ON CONFLICT (subscription_id) DO UPDATE SET signal_event_id = excluded.signal_event_id`);
     db.run(query`DELETE FROM subscription_room_waits WHERE subscription_id IN (SELECT value FROM json_each(${ids}))`);
     for (const subscriptionId of fitting) this.deliverIfDue(subscriptionId, now);
+  }
+
+  protected override async hostAdmissionRaised(tenantId: string, hostId: string, now: number): Promise<void> {
+    const host = (await this.hostRecords(tenantId)).find((each) => each.hostId === hostId);
+    if (host === undefined) throw new Error(`host ${hostId} raised its admission but its tenant does not list it`);
+    durableDb(this.ctx.storage, {}).run(query`UPDATE subscription_room_wait_hosts
+      SET memory_oversubscription_percent = ${host.memoryOversubscriptionPercent} WHERE host_id = ${hostId}`);
+    await super.hostAdmissionRaised(tenantId, hostId, now);
   }
 
   protected recordRefused(
@@ -413,12 +428,16 @@ export abstract class TenantSubscriptions extends TenantSessions {
     );
     for (const { subscription_id: subscriptionId, active, listed, wait } of recipients) {
       if (wait === 1 && launch !== null) {
-        const { box, hostIds } = launch;
+        const { box, hosts } = launch;
+        const eligible = JSON.stringify(
+          hosts.map(({ hostId, memoryOversubscriptionPercent }) => [hostId, memoryOversubscriptionPercent]),
+        );
         db.run(query`INSERT INTO subscription_room_waits (subscription_id, sized)
           VALUES (${subscriptionId}, 1) ON CONFLICT (subscription_id) DO NOTHING`);
-        db.run(query`INSERT INTO subscription_room_wait_hosts (subscription_id, host_id, box_memory_mib, box_disk_mib)
-          SELECT ${subscriptionId}, value, ${box.boxMemoryMib}, ${box.boxDiskMib} FROM json_each(${JSON.stringify(hostIds)})
-          WHERE true ON CONFLICT DO NOTHING`);
+        db.run(query`INSERT INTO subscription_room_wait_hosts
+          (subscription_id, host_id, box_memory_mib, box_disk_mib, memory_oversubscription_percent)
+          SELECT ${subscriptionId}, value ->> 0, ${box.boxMemoryMib}, ${box.boxDiskMib}, value ->> 1
+          FROM json_each(${eligible}) WHERE true ON CONFLICT DO NOTHING`);
       }
       if (active === 1 && !this.countFailure(subscriptionId, "StartsRefused", now) && listed === 1) {
         this.deliverIfDue(subscriptionId, now);
