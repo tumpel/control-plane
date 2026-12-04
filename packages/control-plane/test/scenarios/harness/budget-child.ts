@@ -27,6 +27,9 @@ env.TENANT = tenants;
 const { object, ctx } = tenants.open(seeded.tenantId, new Storage(seeded.tenant));
 await ctx.unblocked();
 await runtime.settle();
+const api = tenantApi(tenants, seeded.tenantId);
+await api.call("listPins", {});
+await runtime.settle();
 
 const cpuMs = (): number => {
   const { user, system } = process.cpuUsage();
@@ -50,7 +53,6 @@ const alarm = async (): Promise<boolean> => {
 
 const measured = async (): Promise<number | null> => {
   if (budgetCase.kind === "Operation") {
-    const api = tenantApi(tenants, seeded.tenantId);
     return timed(() =>
       api.call(budgetCase.operation, budgetCase.input).catch((error: unknown) => {
         if (error instanceof Error && /as invalid:/.test(error.message)) throw error;
