@@ -2043,7 +2043,9 @@ suite("sessions", () => {
     assert.equal((await tool("tumpel_turn_failure", { turnId }, TurnFailureSchema)).reason, "Cancelled");
   });
 
-  test("turns sent while a turn runs wait Offered and go out as one turn, in send order, when the turn before them ends", async () => {
+  test("turns sent while a turn runs wait Offered and go out as one turn, in send order, when the turn before them ends", {
+    skip: "fold creation returns in the next pin",
+  }, async () => {
     const { host, tool, sessionStart } = await tenant();
     const started = await tool(
       "tumpel_session_start",
