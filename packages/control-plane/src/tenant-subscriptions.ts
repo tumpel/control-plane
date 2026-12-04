@@ -18,7 +18,9 @@ import {
   deliveryPrompt,
   subscriptionPrompt,
 } from "./delivery-prompt.ts";
-import { placeOn } from "./placement.ts";
+import type { HostRecord } from "./hosts";
+import { carries, placeOn } from "./placement.ts";
+import type { HostArchitecture } from "./releases.ts";
 import { presenceGraceMs, settingsOf } from "./settings";
 import { endOfLog, type NewTenantEvent, oldestKept } from "./tenant-events.ts";
 import { type Launch, type OfferedPrompt, type Session, TenantSessions, type TurnRow } from "./tenant-sessions.ts";
@@ -137,6 +139,7 @@ const iso = (epochMs: number): string => new Date(epochMs).toISOString();
 
 export abstract class TenantSubscriptions extends TenantSessions {
   private due: Set<string> | null = null;
+  private released = new Map<string, Extract<NewTenantEvent, { event: "CapacityAvailable" }>["code"]>();
 
   protected getSubscription(tenantId: string, subscriptionId: string): Subscription | null {
     const row = this.subscriptionRow(subscriptionId);
@@ -315,6 +318,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
   }
 
   protected async offerDue(tenantId: string): Promise<void> {
+    await this.releaseRooms(tenantId);
     const due = this.due;
     this.due = new Set();
     if (due === null || due.size > 0) await this.offerHeld(tenantId, due === null ? null : [...due]);
@@ -335,64 +339,80 @@ export abstract class TenantSubscriptions extends TenantSessions {
   protected override releaseRoom(
     hostId: string,
     code: Extract<NewTenantEvent, { event: "CapacityAvailable" }>["code"],
+  ): void {
+    if (!this.released.has(hostId)) this.released.set(hostId, code);
+  }
+
+  private async releaseRooms(tenantId: string): Promise<void> {
+    const released = this.released;
+    this.released = new Map();
+    if (released.size === 0) return;
+    const db = durableDb(this.ctx.storage, {});
+    const waiting = db.get<{ sized: number | null }>(query`SELECT MAX(sized) AS sized FROM subscription_room_waits`);
+    if (waiting?.sized === null || waiting?.sized === undefined) return;
+    const hosts = waiting.sized === 1 ? await this.hostRecords(tenantId) : [];
+    const now = Date.now();
+    this.ctx.storage.transactionSync(() => {
+      for (const [hostId, code] of released) this.releaseHost(tenantId, hosts, hostId, code, now);
+    });
+  }
+
+  private releaseHost(
+    tenantId: string,
+    hosts: HostRecord[],
+    hostId: string,
+    code: Extract<NewTenantEvent, { event: "CapacityAvailable" }>["code"],
     now: number,
-    newHost: boolean,
   ): void {
     const db = durableDb(this.ctx.storage, {});
     const waits = db.all<{ subscription_id: string; session_id: string; sized: number }>(
       query`SELECT w.subscription_id, s.session_id, w.sized
         FROM subscription_room_waits AS w JOIN subscriptions AS s ON s.subscription_id = w.subscription_id`,
     );
-    if (waits.length === 0) return;
-    const sizes = db.all<{
-      subscription_id: string;
-      box_memory_mib: number;
-      box_disk_mib: number;
-      memory_oversubscription_percent: number;
-    }>(
-      query`SELECT DISTINCT subscription_id, box_memory_mib, box_disk_mib, memory_oversubscription_percent
-        FROM subscription_room_wait_hosts
-        WHERE ${Number(newHost)} OR host_id = ${hostId}`,
-    );
-    const tenantId = this.ctx.id.name;
-    if (tenantId === undefined) throw new Error("the tenant Durable Object releases room but has no name");
-    const usage = this.listHostUsage(tenantId).find((each) => each.hostId === hostId);
-    const victims = this.heldBoxes().filter((box) => box.evictable && box.hostId === hostId);
-    const heardSince = now - presenceGraceMs(settingsOf(this.env));
-    const fitting = waits
-      .filter(
-        (wait) =>
-          wait.sized === 0 ||
-          sizes.some(
-            (size) =>
-              size.subscription_id === wait.subscription_id &&
-              "evict" in
-                placeOn(
-                  usage,
-                  size.memory_oversubscription_percent,
-                  { boxMemoryMib: size.box_memory_mib, boxDiskMib: size.box_disk_mib },
-                  victims.filter((box) => box.sessionId !== wait.session_id),
-                  heardSince,
-                ),
-          ),
-      )
-      .map((wait) => wait.subscription_id);
-    if (fitting.length === 0) return;
+    const fitting = new Set(waits.filter((wait) => wait.sized === 0).map((wait) => wait.subscription_id));
+    const host = hosts.find((each) => each.hostId === hostId);
+    const sized = waits.some((wait) => wait.sized === 1);
+    if (sized && !this.becamePresent(this.hostHeadroom(hostId), now)) {
+      for (const { subscription_id } of db.all<{ subscription_id: string }>(
+        query`SELECT subscription_id FROM subscription_room_wait_hosts WHERE host_id = ${hostId}`,
+      ))
+        fitting.add(subscription_id);
+    }
+    if (sized && host !== undefined) {
+      const sizes = db.all<{
+        subscription_id: string;
+        architecture: HostArchitecture;
+        box_memory_mib: number;
+        box_disk_mib: number;
+      }>(query`SELECT subscription_id, architecture, box_memory_mib, box_disk_mib FROM subscription_room_wait_sizes`);
+      const usage = this.listHostUsage(tenantId).find((each) => each.hostId === hostId);
+      const victims = this.heldBoxes().filter((box) => box.evictable && box.hostId === hostId);
+      const heardSince = now - presenceGraceMs(settingsOf(this.env));
+      for (const wait of waits) {
+        const fits = sizes.some(
+          (size) =>
+            size.subscription_id === wait.subscription_id &&
+            carries(host, { architectures: [size.architecture] }) &&
+            "evict" in
+              placeOn(
+                usage,
+                host.memoryOversubscriptionPercent,
+                { boxMemoryMib: size.box_memory_mib, boxDiskMib: size.box_disk_mib },
+                victims.filter((box) => box.sessionId !== wait.session_id),
+                heardSince,
+              ),
+        );
+        if (fits) fitting.add(wait.subscription_id);
+      }
+    }
+    if (fitting.size === 0) return;
     const eventId = this.appendEvent({ event: "CapacityAvailable", hostId, code }, now);
-    const ids = JSON.stringify(fitting);
+    const ids = JSON.stringify([...fitting]);
     db.run(query`INSERT INTO subscription_room_signals (subscription_id, signal_event_id)
       SELECT value, ${eventId} FROM json_each(${ids}) WHERE true
       ON CONFLICT (subscription_id) DO UPDATE SET signal_event_id = excluded.signal_event_id`);
     db.run(query`DELETE FROM subscription_room_waits WHERE subscription_id IN (SELECT value FROM json_each(${ids}))`);
     for (const subscriptionId of fitting) this.deliverIfDue(subscriptionId, now);
-  }
-
-  protected override async hostAdmissionRaised(tenantId: string, hostId: string, now: number): Promise<void> {
-    const host = (await this.hostRecords(tenantId)).find((each) => each.hostId === hostId);
-    if (host === undefined) throw new Error(`host ${hostId} raised its admission but its tenant does not list it`);
-    durableDb(this.ctx.storage, {}).run(query`UPDATE subscription_room_wait_hosts
-      SET memory_oversubscription_percent = ${host.memoryOversubscriptionPercent} WHERE host_id = ${hostId}`);
-    await super.hostAdmissionRaised(tenantId, hostId, now);
   }
 
   protected recordRefused(
@@ -428,16 +448,15 @@ export abstract class TenantSubscriptions extends TenantSessions {
     );
     for (const { subscription_id: subscriptionId, active, listed, wait } of recipients) {
       if (wait === 1 && launch !== null) {
-        const { box, hosts } = launch;
-        const eligible = JSON.stringify(
-          hosts.map(({ hostId, memoryOversubscriptionPercent }) => [hostId, memoryOversubscriptionPercent]),
-        );
         db.run(query`INSERT INTO subscription_room_waits (subscription_id, sized)
           VALUES (${subscriptionId}, 1) ON CONFLICT (subscription_id) DO NOTHING`);
-        db.run(query`INSERT INTO subscription_room_wait_hosts
-          (subscription_id, host_id, box_memory_mib, box_disk_mib, memory_oversubscription_percent)
-          SELECT ${subscriptionId}, value ->> 0, ${box.boxMemoryMib}, ${box.boxDiskMib}, value ->> 1
-          FROM json_each(${eligible}) WHERE true ON CONFLICT DO NOTHING`);
+        if ("hostId" in launch)
+          db.run(query`INSERT INTO subscription_room_wait_hosts (subscription_id, host_id)
+            VALUES (${subscriptionId}, ${launch.hostId}) ON CONFLICT DO NOTHING`);
+        else
+          db.run(query`INSERT INTO subscription_room_wait_sizes (subscription_id, architecture, box_memory_mib, box_disk_mib)
+            SELECT ${subscriptionId}, value, ${launch.box.boxMemoryMib}, ${launch.box.boxDiskMib}
+            FROM json_each(${JSON.stringify(launch.architectures)}) WHERE true ON CONFLICT DO NOTHING`);
       }
       if (active === 1 && !this.countFailure(subscriptionId, "StartsRefused", now) && listed === 1) {
         this.deliverIfDue(subscriptionId, now);

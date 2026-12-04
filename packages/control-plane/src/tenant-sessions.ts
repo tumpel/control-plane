@@ -92,7 +92,6 @@ import { PackCleanup } from "./pack-cleanup.ts";
 import { personaFileKey, sha256Hex } from "./persona-files";
 import {
   type BoxSize,
-  carries,
   degradedOnly,
   fitsEver,
   type HeldBox,
@@ -110,7 +109,14 @@ import {
   type Unplaceable,
 } from "./placement";
 import { signerOf } from "./presign";
-import { bootArchitectures, bootFor, bootImage, type ReleaseRead, readRelease } from "./releases";
+import {
+  bootArchitectures,
+  bootFor,
+  bootImage,
+  type HostArchitecture,
+  type ReleaseRead,
+  readRelease,
+} from "./releases";
 import { type MemberRow, storedKeys, toMember } from "./secret-members.ts";
 import { why } from "./sessions.ts";
 import { presenceGraceMs, settingsOf, turnCredentialSeconds } from "./settings";
@@ -218,13 +224,13 @@ export type Sent =
 
 type SendRefusal = Exclude<Sent, { kind: "Sent" }>;
 
-export type Launch = { box: BoxSize; hosts: Pick<HostRecord, "hostId" | "memoryOversubscriptionPercent">[] };
+export type Launch = { box: BoxSize; architectures: HostArchitecture[] } | { hostId: string };
 
 export type StartRefusedBy = (launch: Launch, hosts: Unplaceable[], tags: string[]) => void;
 
 export type SendRefusedBy = (
   launch: Launch,
-  session: Session,
+  session: Pick<SessionRow, "session_id" | "persona_id" | "model">,
   refused: Extract<Sent, { kind: "Unplaced" | "Stranded" }>,
 ) => void;
 
@@ -1040,7 +1046,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (code === null) return;
     const session = this.sessionRow(sessionId);
     if (session === null) throw new Error(`session ${sessionId} vanished before its capacity signal`);
-    this.releaseRoom(session.host_id, code, now, false);
+    this.releaseRoom(session.host_id, code);
   }
 
   protected personaRow(personaId: string): PersonaRow | null {
@@ -1582,7 +1588,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     );
   }
 
-  private becamePresent(heard: { heard_at: number } | undefined, now: number): boolean {
+  protected becamePresent(heard: { heard_at: number } | undefined, now: number): boolean {
     return heard === undefined || heard.heard_at < now - presenceGraceMs(settingsOf(this.env));
   }
 
@@ -1753,23 +1759,21 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected abstract releaseRoom(
     hostId: string,
     code: Extract<NewTenantEvent, { event: "CapacityAvailable" }>["code"],
-    now: number,
-    newHost: boolean,
   ): void;
 
   protected abstract offerRoomedSetup(tenantId: string, hostId: string, onShort: "Wait" | "Fail"): Promise<void>;
 
-  private hostHeadroom(hostId: string): (HostHeadroom & { heard_at: number }) | undefined {
+  protected hostHeadroom(hostId: string): (HostHeadroom & { heard_at: number }) | undefined {
     return durableDb(this.ctx.storage, {}).get<HostHeadroom & { heard_at: number }>(query`
       SELECT reported_health, memory_held_mib, memory_budget_mib, disk_held_mib, disk_budget_mib, heard_at
       FROM host_reports WHERE host_id = ${hostId}`);
   }
 
-  private headroomChanged(hostId: string, before: HostHeadroom, now: number): void {
+  private headroomChanged(hostId: string, before: HostHeadroom): void {
     const after = this.hostHeadroom(hostId);
     if (after === undefined) throw new Error(`host ${hostId} has no committed report`);
     const code = roomFreed(before, after);
-    if (code !== null) this.releaseRoom(hostId, code, now, false);
+    if (code !== null) this.releaseRoom(hostId, code);
   }
 
   private reportHost(hostId: string, report: HostReport): void {
@@ -1862,8 +1866,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (becamePresent) this.appendEvent({ event: "HostOnline", hostId }, report.now);
       const before = becamePresent ? undefined : heard;
       this.reportHost(hostId, report);
-      if (before !== undefined) this.headroomChanged(hostId, before, report.now);
-      if (becamePresent) this.releaseRoom(hostId, "NoHostAvailable", report.now, heard === undefined);
+      if (before !== undefined) this.headroomChanged(hostId, before);
+      if (becamePresent) this.releaseRoom(hostId, "NoHostAvailable");
       clearSupersededFailure(this.ctx.storage.sql, hostId);
       return {
         dropped: this.unheldRunningTurns(hostId, heldTurnIds),
@@ -1900,7 +1904,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         report.now,
         HEARD_REFRESH_MS,
       );
-      if (before !== undefined && rowsWritten > 0) this.headroomChanged(hostId, before, report.now);
+      if (before !== undefined && rowsWritten > 0) this.headroomChanged(hostId, before);
       return {
         dropped: this.judgeHeldTurns(hostId, [...heldTurnIds, ...this.dispatchingOffers]),
         freed: present || (rowsWritten > 0 && this.roomFreedSince(hostId, before)),
@@ -1977,10 +1981,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
   }
 
-  protected async hostAdmissionRaised(tenantId: string, hostId: string, now: number): Promise<void> {
+  protected async hostAdmissionRaised(tenantId: string, hostId: string): Promise<void> {
     const report = this.listHostUsage(tenantId).find((usage) => usage.hostId === hostId);
     if (report === undefined || !oversubscribes(report.channelProtocol)) return;
-    this.releaseRoom(hostId, "PoolExhausted", now, false);
+    this.releaseRoom(hostId, "PoolExhausted");
     await this.roomAvailable(tenantId, hostId, true);
   }
 
@@ -2249,8 +2253,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     );
     const placement = placed;
     if (placement.kind === "Refused") {
-      const eligible = hosts.filter((host) => carries(host, image.image));
-      onRefused({ box: { boxMemoryMib, boxDiskMib }, hosts: eligible }, placement.hosts, tags);
+      onRefused({ box: { boxMemoryMib, boxDiskMib }, architectures: image.image.architectures }, placement.hosts, tags);
       return { kind: "Unplaced", hosts: placement.hosts };
     }
     const session: SessionRow = {
@@ -2385,17 +2388,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return { kind: "Sent", turn: toTurn(tenantId, turn, null, NONE_STALE) };
     }
     const missingTurnIds = session.state === "Stopped" ? [] : this.unsnapshottedTurns(sessionId);
-    const refuse = (refused: Extract<Sent, { kind: "Unplaced" | "Stranded" }>, eligible: HostRecord[]): Sent => {
-      const view = this.getSession(tenantId, sessionId);
-      if (view === null) throw new Error(`session ${sessionId} vanished while its send was refused`);
-      onRefused({ box: boxSizeOf(session), hosts: eligible }, view, refused);
-      return refused;
-    };
-    if (missingTurnIds.length > 0)
-      return refuse(
-        { kind: "Stranded", missingTurnIds },
-        hosts.filter((host) => host.hostId === session.host_id),
-      );
+    if (missingTurnIds.length > 0) {
+      const stranded: Extract<Sent, { kind: "Stranded" }> = { kind: "Stranded", missingTurnIds };
+      onRefused({ hostId: session.host_id }, session, stranded);
+      return stranded;
+    }
     const image = await this.imageAvailability(session.harness, session.harness_version, now);
     if (image.kind === "ReleaseUnreadable") return image;
     const from = await this.hostName(tenantId, session.host_id);
@@ -2417,11 +2414,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
       placement.kind === "Refused" &&
       session.state === "Stopped" &&
       this.fitsSomeHost(admitted, usages, image.image, boxSizeOf(session));
-    if (placement.kind === "Refused" && !held)
-      return refuse(
-        { kind: "Unplaced", hosts: placement.hosts },
-        admitted.filter((host) => carries(host, image.image)),
-      );
+    if (placement.kind === "Refused" && !held) {
+      const unplaced: Extract<Sent, { kind: "Unplaced" }> = { kind: "Unplaced", hosts: placement.hosts };
+      onRefused({ box: boxSizeOf(session), architectures: image.image.architectures }, session, unplaced);
+      return unplaced;
+    }
     if (placement.kind === "Refused" || this.inFlightTurns(sessionId).length > 0)
       return this.sendWaiting(tenantId, session, send, caller, now, claim);
     const hostId = placement.host.hostId;

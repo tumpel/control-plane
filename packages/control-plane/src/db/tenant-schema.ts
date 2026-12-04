@@ -719,11 +719,23 @@ export const subscriptionRoomWaitHosts = sqliteTable(
       .notNull()
       .references((): AnySQLiteColumn => subscriptionRoomWaits.subscriptionId, { onDelete: "cascade" }),
     hostId: text("host_id").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.subscriptionId, table.hostId] })],
+);
+
+export const subscriptionRoomWaitSizes = sqliteTable(
+  "subscription_room_wait_sizes",
+  {
+    subscriptionId: text("subscription_id")
+      .notNull()
+      .references((): AnySQLiteColumn => subscriptionRoomWaits.subscriptionId, { onDelete: "cascade" }),
+    architecture: text("architecture").notNull(),
     boxMemoryMib: integer("box_memory_mib").notNull(),
     boxDiskMib: integer("box_disk_mib").notNull(),
-    memoryOversubscriptionPercent: integer("memory_oversubscription_percent").notNull(),
   },
-  (table) => [primaryKey({ columns: [table.subscriptionId, table.hostId, table.boxMemoryMib, table.boxDiskMib] })],
+  (table) => [
+    primaryKey({ columns: [table.subscriptionId, table.architecture, table.boxMemoryMib, table.boxDiskMib] }),
+  ],
 );
 
 export const subscriptionRoomWaits = sqliteTable("subscription_room_waits", {

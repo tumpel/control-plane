@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { PersonaSchema, ProblemSchema } from "@tumpel/schemas";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
-import { World } from "./harness/world.ts";
+import { SETTINGS, World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
 
 test("capacity fires only when a waiting box size fits, once, and that start is placed", async (t) => {
@@ -183,4 +183,58 @@ test("a wait armed before sizes were stored gets one release, even from a revoke
   host.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib - 1_024 });
   await world.settle();
   assert.equal(signals(), 1);
+});
+
+test("a stranded send's wait is released when its host returns full with the box still held", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const away = await world.hostOnline("host-2");
+  const personaId = await mcpPersona(world);
+  const foreman = await startBox(world, host, personaId, "plan the work", "Warm");
+  await host.finishes(foreman.offer);
+  await world.subscribe(foreman.session, {
+    prompt: "Continue the work",
+    goal: "Land the work",
+    events: ["CapacityAvailable"],
+    crewTags: ["crew:x"],
+  });
+  const crew = await startBox(world, away, personaId, "build the work", "Warm", ["crew:x"]);
+  await away.finishes(crew.offer);
+  world.tenantSql().exec("DELETE FROM snapshots WHERE session_id = ?", crew.session.sessionId);
+  away.quiet();
+  await world.passes(SETTINGS.heartbeatDeadlineSeconds * 1000 + 1);
+  const send = (): Promise<Response> =>
+    world.fetch(
+      world.owner,
+      "POST",
+      `/v1/sessions/${crew.session.sessionId}/turns`,
+      JSON.stringify({ prompt: "continue work" }),
+    );
+  const refused = await send();
+  assert.equal(refused.status, 409, await refused.clone().text());
+  assert.equal(ProblemSchema.parse(await refused.json()).code, "HostOffline");
+  const signals = (): number =>
+    Number(
+      world
+        .tenantSql()
+        .exec("SELECT COUNT(*) AS count FROM events WHERE json_extract(payload, '$.event') = 'CapacityAvailable'")
+        .one().count,
+    );
+  assert.equal(signals(), 0);
+
+  const back = await world.reconnect(away, {
+    usage: { ...DEFAULT_USAGE, memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib },
+  });
+  await world.settle();
+  assert.equal(signals(), 1);
+  const capacity = host.takeOffer();
+  assert.equal(capacity.sessionId, foreman.session.sessionId);
+  assert.match(capacity.prompt, /"event":"CapacityAvailable"/);
+
+  const resent = await send();
+  assert.equal(resent.status, 200, await resent.clone().text());
+  const offer = back.takeOffer();
+  assert.equal(offer.sessionId, crew.session.sessionId);
+  assert.equal(offer.boxId, crew.offer.boxId);
 });

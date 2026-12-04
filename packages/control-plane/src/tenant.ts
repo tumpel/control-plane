@@ -330,17 +330,23 @@ export class Tenant extends TenantConnectors {
     now: number,
   ): SendRefusedBy {
     return (launch, session, refused) => {
-      const { problem } =
-        refused.kind === "Unplaced"
-          ? unplaced(refused.hosts, "send the turn again")
-          : stranded(session, hosts, refused.missingTurnIds);
-      const refusal = startRefusal(problem.code, problem.detail);
-      const { personaId, model, tags: crewTags } = session;
-      this.recordRefused(
-        { event: "StartRefused", operation: "Send", refusal, personaId, model, caller, crewTags },
-        launch,
-        now,
-      );
+      const record = ({ code, detail }: { code: Parameters<typeof startRefusal>[0]; detail: string }): void => {
+        const crewTags = this.ctx.storage.sql
+          .exec<{ tag: string }>("SELECT tag FROM session_tags WHERE session_id = ? ORDER BY tag", session.session_id)
+          .toArray()
+          .map((row) => row.tag);
+        const { persona_id: personaId, model } = session;
+        const refusal = startRefusal(code, detail);
+        this.recordRefused(
+          { event: "StartRefused", operation: "Send", refusal, personaId, model, caller, crewTags },
+          launch,
+          now,
+        );
+      };
+      if (refused.kind === "Unplaced") return record(unplaced(refused.hosts, "send the turn again").problem);
+      if (!("hostId" in launch))
+        throw new Error(`stranded send of session ${session.session_id} came without its host`);
+      record(stranded({ sessionId: session.session_id, hostId: launch.hostId }, hosts, refused.missingTurnIds).problem);
     };
   }
 
@@ -689,8 +695,8 @@ export class Tenant extends TenantConnectors {
       await this.failUnheldClaudeSetups(hostId, input.heldClaudeSetupIds, now);
       return {};
     },
-    hostAdmissionRaised: async ({ tenantId, hostId, now }) => {
-      await this.hostAdmissionRaised(tenantId, hostId, now);
+    hostAdmissionRaised: async ({ tenantId, hostId }) => {
+      await this.hostAdmissionRaised(tenantId, hostId);
       return {};
     },
     forgetHostUsage: async ({ hostId }) => {

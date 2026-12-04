@@ -200,7 +200,7 @@ export const roomFreed = (before: HostHeadroom, after: HostHeadroom): "PoolExhau
     : null;
 };
 
-export const carries = (host: Host, image: ImageAvailability): boolean =>
+export const carries = (host: Host, image: Pick<ImageAvailability, "architectures">): boolean =>
   host.state !== "Revoked" && image.architectures.includes(host.architecture);
 
 export const fitsEver = (
