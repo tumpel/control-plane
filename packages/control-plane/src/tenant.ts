@@ -42,7 +42,7 @@ import {
   storedKeys,
   type UnreadableSecretSet,
 } from "./secret-members.ts";
-import { checkStart } from "./sessions.ts";
+import { checkStart, startRefusal, stranded, unplaced } from "./sessions.ts";
 import {
   recordSupervisorUpdate,
   type SupervisorUpdateMessage,
@@ -59,7 +59,14 @@ import {
 import { TenantConnectors } from "./tenant-connectors.ts";
 import { appendEvent, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
-import { memberRows, SESSION_TAG_LIMIT, sealContext } from "./tenant-sessions";
+import {
+  memberRows,
+  type NewSession,
+  SESSION_TAG_LIMIT,
+  type Sent,
+  type SessionStarted,
+  sealContext,
+} from "./tenant-sessions";
 import { type SavedCounter, UsageMeter } from "./usage-meter.ts";
 import { webhookSenderName } from "./webhook-sender.ts";
 
@@ -312,6 +319,67 @@ export class Tenant extends TenantConnectors {
     return { kind: "Recorded" };
   }
 
+  private unplacedStart<T>(input: NewSession, started: SessionStarted<T>, now: number): SessionStarted<T> {
+    if (started.kind !== "Unplaced") return started;
+    const { personaId, model, tags = [] } = input.start;
+    const caller = input.startedBy;
+    if (caller.kind !== "Person" && caller.kind !== "Turn")
+      throw new Error(
+        `the start operation records refusals for people and turns, and this start came from a ${caller.kind}`,
+      );
+    const { problem } = unplaced(started.hosts, "start again");
+    this.ctx.storage.transactionSync(() =>
+      this.recordRefused(
+        {
+          event: "StartRefused",
+          operation: "Start",
+          refusal: startRefusal(problem.code, problem.detail),
+          personaId,
+          model,
+          caller,
+          crewTags: this.startTags(caller, tags),
+        },
+        this.boxSize(personaId),
+        now,
+      ),
+    );
+    return started;
+  }
+
+  private unplacedSend(
+    tenantId: string,
+    sessionId: string,
+    caller: TenantInput<"sendTurn">["caller"],
+    hosts: TenantInput<"sendTurn">["hosts"],
+    sent: Sent,
+    now: number,
+  ): Sent {
+    if (sent.kind !== "Unplaced" && sent.kind !== "Stranded") return sent;
+    const session = this.getSession(tenantId, sessionId);
+    if (session === null) throw new Error(`session ${sessionId} vanished before its refused send was recorded`);
+    const { problem } =
+      sent.kind === "Unplaced"
+        ? unplaced(sent.hosts, "send the turn again")
+        : stranded(session, hosts, sent.missingTurnIds);
+    const { personaId, model, tags: crewTags } = session;
+    this.ctx.storage.transactionSync(() =>
+      this.recordRefused(
+        {
+          event: "StartRefused",
+          operation: "Send",
+          refusal: startRefusal(problem.code, problem.detail),
+          personaId,
+          model,
+          caller,
+          crewTags,
+        },
+        this.sessionBox(sessionId),
+        now,
+      ),
+    );
+    return sent;
+  }
+
   private async recordSendRefusal({
     tenantId,
     refusal,
@@ -529,12 +597,21 @@ export class Tenant extends TenantConnectors {
     repositoryReadToken: async ({ tenantId, personaId, repository, now, permissions }) => ({
       read: await this.repositoryReadToken(tenantId, personaId, repository, now, permissions),
     }),
-    startSession: async ({ tenantId, input, now }) => ({ started: await this.startSession(tenantId, input, now) }),
+    startSession: async ({ tenantId, input, now }) => ({
+      started: this.unplacedStart(input, await this.startSession(tenantId, input, now), now),
+    }),
     startSessionFromIssue: async ({ tenantId, input, issue, now }) => ({
-      started: await this.startSessionFromIssue(tenantId, input, issue, now),
+      started: this.unplacedStart(input, await this.startSessionFromIssue(tenantId, input, issue, now), now),
     }),
     sendTurn: async ({ tenantId, sessionId, send, caller, hosts, now }) => ({
-      sent: await this.sendTurn(tenantId, sessionId, send, caller, hosts, now),
+      sent: this.unplacedSend(
+        tenantId,
+        sessionId,
+        caller,
+        hosts,
+        await this.sendTurn(tenantId, sessionId, send, caller, hosts, now),
+        now,
+      ),
     }),
     stopSession: async ({ tenantId, sessionId, cancelledBy, now }) => ({
       stopped: await this.stopSession(tenantId, sessionId, cancelledBy, now),

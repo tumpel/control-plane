@@ -90,6 +90,27 @@ export const shortDetail = (
   return `the idle boxes were asked to make room for ${subject}, and host ${host} is still short of ${short.toLowerCase()}: it gives boxes ${held} does not fit`;
 };
 
+const unreachable = (usage: ReportedHostUsage, heardSince: number): "NotOnline" | "NotHealthy" | null => {
+  if (usage.updatedAt < heardSince) return "NotOnline";
+  if (usage.reportedHealth !== "Healthy") return "NotHealthy";
+  return null;
+};
+
+const evicting = (usage: ReportedHostUsage, box: BoxSize, victims: readonly HeldBox[]): HeldBox[] | null => {
+  for (let count = 0; count <= victims.length; count++) {
+    const evict = victims.slice(0, count);
+    if (shortOf(freeing(usage, evict), box) === null) return evict;
+  }
+  return null;
+};
+
+export const roomFor = (
+  usage: ReportedHostUsage,
+  box: BoxSize,
+  victims: readonly HeldBox[],
+  heardSince: number,
+): boolean => unreachable(usage, heardSince) === null && evicting(usage, box, victims) !== null;
+
 const assess = (
   host: Host,
   usages: ReadonlyMap<string, ReportedHostUsage>,
@@ -99,31 +120,16 @@ const assess = (
 ): Candidate | Unplaceable => {
   const { boxMemoryMib, boxDiskMib } = box;
   const usage = usages.get(host.hostId);
-  if (host.state !== "Online" || usage === undefined || usage.updatedAt < heardSince)
-    return { kind: "Unplaceable", host, reason: "NotOnline" };
-  if (usage.reportedHealth !== "Healthy")
+  if (host.state !== "Online" || usage === undefined) return { kind: "Unplaceable", host, reason: "NotOnline" };
+  const away = unreachable(usage, heardSince);
+  if (away === "NotOnline") return { kind: "Unplaceable", host, reason: "NotOnline" };
+  if (away === "NotHealthy")
     return { kind: "Unplaceable", host: { ...host, reportedHealth: usage.reportedHealth }, reason: "NotHealthy" };
   if (!image.architectures.includes(host.architecture)) return { kind: "Unplaceable", host, reason: "NoImage", image };
   const short = shortOf(usage, box);
   if (short === "Memory") return { kind: "Unplaceable", host, reason: "MemoryFull", usage, boxMemoryMib };
   if (short === "Disk") return { kind: "Unplaceable", host, reason: "NoDisk", usage, boxDiskMib };
   return { kind: "Candidate", host, usage };
-};
-
-const evicting = (
-  host: Host,
-  usage: ReportedHostUsage,
-  image: ImageAvailability,
-  box: BoxSize,
-  victims: readonly HeldBox[],
-  heardSince: number,
-): HeldBox[] | null => {
-  for (let count = 1; count <= victims.length; count++) {
-    const evict = victims.slice(0, count);
-    const freed = assess(host, new Map([[host.hostId, freeing(usage, evict)]]), image, box, heardSince);
-    if (freed.kind === "Candidate") return evict;
-  }
-  return null;
 };
 
 const isPlacementRefusal = (refused: TenantUnplaceable): refused is Unplaceable =>
@@ -159,16 +165,6 @@ export const sessionFreesRoom = (
   state: "Idle" | "Stopped" | "Failed" | "Archived",
   box: HeldBox | undefined,
 ): "PoolExhausted" | null => (state !== "Idle" || box?.evictable ? "PoolExhausted" : null);
-
-export const roomFor = (usage: ReportedHostUsage, box: BoxSize, held: readonly HeldBox[]): boolean =>
-  usage.reportedHealth === "Healthy" &&
-  shortOf(
-    freeing(
-      usage,
-      held.filter((each) => each.evictable && each.hostId === usage.hostId),
-    ),
-    box,
-  ) === null;
 
 export const roomFreed = (before: HostHeadroom, after: HostHeadroom): "PoolExhausted" | "HostDegraded" | null => {
   if (before.reported_health !== "Healthy" && after.reported_health === "Healthy") return "HostDegraded";
@@ -215,8 +211,13 @@ export const placeSession = (
     const host = hosts.find((each) => each.hostId === hostId);
     const usage = byHost.get(hostId);
     if (host === undefined || usage === undefined) continue;
-    const victims = evictable.filter((each) => each.hostId === hostId);
-    const evict = evicting(host, usage, image, box, victims, heardSince);
+    const refused = assess(host, byHost, image, box, heardSince);
+    if (refused.kind !== "Unplaceable" || (refused.reason !== "MemoryFull" && refused.reason !== "NoDisk")) continue;
+    const evict = evicting(
+      usage,
+      box,
+      evictable.filter((each) => each.hostId === hostId),
+    );
     if (evict !== null) return { kind: "Placed", host, evict };
   }
   return { kind: "Refused", hosts: assessed.filter((each): each is Unplaceable => each.kind === "Unplaceable") };

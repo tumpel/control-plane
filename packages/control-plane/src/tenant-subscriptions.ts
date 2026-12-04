@@ -19,6 +19,7 @@ import {
   subscriptionPrompt,
 } from "./delivery-prompt.ts";
 import { type BoxSize, roomFor } from "./placement.ts";
+import { presenceGraceMs, settingsOf } from "./settings";
 import { endOfLog, type NewTenantEvent, oldestKept } from "./tenant-events.ts";
 import { type OfferedPrompt, type Session, TenantSessions, type TurnRow } from "./tenant-sessions.ts";
 
@@ -337,31 +338,46 @@ export abstract class TenantSubscriptions extends TenantSessions {
     now: number,
   ): void {
     const db = durableDb(this.ctx.storage, {});
-    const waits = db.all<{ subscription_id: string; session_id: string; box_memory_mib: number; box_disk_mib: number }>(
-      query`SELECT w.subscription_id, s.session_id, w.box_memory_mib, w.box_disk_mib
-        FROM subscription_room_waits AS w JOIN subscriptions AS s ON s.subscription_id = w.subscription_id`,
+    const waits = db.all<{
+      subscription_id: string;
+      session_id: string;
+      box_memory_mib: number | null;
+      box_disk_mib: number | null;
+    }>(
+      query`SELECT w.subscription_id, s.session_id, z.box_memory_mib, z.box_disk_mib
+        FROM subscription_room_waits AS w JOIN subscriptions AS s ON s.subscription_id = w.subscription_id
+        LEFT JOIN subscription_room_wait_sizes AS z ON z.subscription_id = w.subscription_id`,
     );
     if (waits.length === 0) return;
     const tenantId = this.ctx.id.name;
     if (tenantId === undefined) throw new Error("the tenant Durable Object releases room but has no name");
     const usage = this.listHostUsage(tenantId).find((each) => each.hostId === hostId);
     if (usage === undefined) return;
-    const held = this.heldBoxes();
-    const fitting = waits.filter((wait) =>
-      roomFor(
-        usage,
-        { boxMemoryMib: wait.box_memory_mib, boxDiskMib: wait.box_disk_mib },
-        held.filter((box) => box.sessionId !== wait.session_id),
-      ),
+    const victims = this.heldBoxes().filter((box) => box.evictable && box.hostId === hostId);
+    const heardSince = now - presenceGraceMs(settingsOf(this.env));
+    const fitting = new Set(
+      waits
+        .filter(
+          ({ session_id: sessionId, box_memory_mib: boxMemoryMib, box_disk_mib: boxDiskMib }) =>
+            boxMemoryMib === null ||
+            boxDiskMib === null ||
+            roomFor(
+              usage,
+              { boxMemoryMib, boxDiskMib },
+              victims.filter((box) => box.sessionId !== sessionId),
+              heardSince,
+            ),
+        )
+        .map((wait) => wait.subscription_id),
     );
-    if (fitting.length === 0) return;
+    if (fitting.size === 0) return;
     const eventId = this.appendEvent({ event: "CapacityAvailable", hostId, code }, now);
-    const ids = JSON.stringify(fitting.map((wait) => wait.subscription_id));
+    const ids = JSON.stringify([...fitting]);
     db.run(query`INSERT INTO subscription_room_signals (subscription_id, signal_event_id)
       SELECT value, ${eventId} FROM json_each(${ids}) WHERE true
       ON CONFLICT (subscription_id) DO UPDATE SET signal_event_id = excluded.signal_event_id`);
     db.run(query`DELETE FROM subscription_room_waits WHERE subscription_id IN (SELECT value FROM json_each(${ids}))`);
-    for (const { subscription_id: subscriptionId } of fitting) this.deliverIfDue(subscriptionId, now);
+    for (const subscriptionId of fitting) this.deliverIfDue(subscriptionId, now);
   }
 
   protected recordRefused(event: Extract<NewTenantEvent, { event: "StartRefused" }>, box: BoxSize, now: number): void {
@@ -389,16 +405,24 @@ export abstract class TenantSubscriptions extends TenantSessions {
         SELECT subscription_id, active, listed, wait FROM recipients WHERE active = 1 OR wait = 1 ORDER BY subscription_id`,
     );
     for (const { subscription_id: subscriptionId, active, listed, wait } of recipients) {
-      if (wait === 1)
-        db.run(query`
-        INSERT INTO subscription_room_waits (subscription_id, box_memory_mib, box_disk_mib)
-        VALUES (${subscriptionId}, ${box.boxMemoryMib}, ${box.boxDiskMib}) ON CONFLICT (subscription_id) DO UPDATE
-        SET box_memory_mib = excluded.box_memory_mib, box_disk_mib = excluded.box_disk_mib
-        WHERE excluded.box_memory_mib < subscription_room_waits.box_memory_mib`);
+      if (wait === 1) this.armWait(subscriptionId, box);
       if (active === 1 && !this.countFailure(subscriptionId, "StartsRefused", now) && listed === 1) {
         this.deliverIfDue(subscriptionId, now);
       }
     }
+  }
+
+  private armWait(subscriptionId: string, { boxMemoryMib, boxDiskMib }: BoxSize): void {
+    const db = durableDb(this.ctx.storage, {});
+    db.run(query`INSERT INTO subscription_room_waits (subscription_id)
+      VALUES (${subscriptionId}) ON CONFLICT (subscription_id) DO NOTHING`);
+    db.run(query`INSERT INTO subscription_room_wait_sizes (subscription_id, box_memory_mib, box_disk_mib)
+      SELECT ${subscriptionId}, ${boxMemoryMib}, ${boxDiskMib} WHERE NOT EXISTS (
+        SELECT 1 FROM subscription_room_wait_sizes WHERE subscription_id = ${subscriptionId}
+          AND box_memory_mib <= ${boxMemoryMib} AND box_disk_mib <= ${boxDiskMib})`);
+    db.run(query`DELETE FROM subscription_room_wait_sizes WHERE subscription_id = ${subscriptionId}
+      AND box_memory_mib >= ${boxMemoryMib} AND box_disk_mib >= ${boxDiskMib}
+      AND (box_memory_mib > ${boxMemoryMib} OR box_disk_mib > ${boxDiskMib})`);
   }
 
   private acknowledgeDelivery(subscriptionId: string, lastEventId: number): void {

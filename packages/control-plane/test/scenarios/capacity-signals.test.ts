@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
+import { ProblemSchema } from "@tumpel/schemas";
 import { DEFAULT_USAGE, type HostUsage } from "./harness/supervisor.ts";
 import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
@@ -82,7 +83,7 @@ test("a stop offers capacity once and consumes the wait, and completion clears t
   assert.ok(extra);
   const before = world.tenantRowsWritten();
   await host.dropsIdleBox(crew.offer);
-  assert.equal(world.tenantRowsWritten() - before, 32);
+  assert.equal(world.tenantRowsWritten() - before, 33);
   assert.equal(signals(), 1);
   const first = takeCapacity();
 
@@ -115,7 +116,7 @@ test("a stop offers capacity once and consumes the wait, and completion clears t
 });
 
 test("a stop needs a wait and a new refusal allows a later stop to signal", async (t) => {
-  const { host, crew, extra, refuse, signals, takeCapacity } = await foremanIdleOnFullHost(
+  const { world, host, personaId, crew, extra, signals, takeCapacity } = await foremanIdleOnFullHost(
     t,
     false,
     false,
@@ -126,9 +127,25 @@ test("a stop needs a wait and a new refusal allows a later stop to signal", asyn
   await host.dropsIdleBox(crew.offer);
   const first = takeCapacity();
   await host.claims(first);
-  await refuse();
+  const filler = await startBox(world, host, personaId, "take the freed room", "Warm");
+  await host.finishes(filler.offer);
+  const refused = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/sessions",
+    JSON.stringify({
+      personaId,
+      repository: "https://github.com/acme/app",
+      model: "opus",
+      prompt: "build more work",
+      tags: ["crew:x"],
+    }),
+  );
+  assert.equal(refused.status, 409, await refused.clone().text());
+  assert.equal(ProblemSchema.parse(await refused.json()).code, "PoolExhausted");
   await host.dropsIdleBox(extra.offer);
   assert.equal(signals(), 2);
+  assert.equal(host.holds("TurnOffer"), false);
   await host.finishes(first);
 
   const events = (prompt: string): { event: string; eventId: number }[] =>
@@ -225,7 +242,7 @@ test("a memory drop signals capacity without a box change", async (t) => {
   await world.settle();
   assert.equal(signals(), 1);
   assert.equal((await world.session(crew.session.sessionId)).state, "Running");
-  assert.equal(world.tenantRowsWritten() - before, 27);
+  assert.equal(world.tenantRowsWritten() - before, 28);
   takeCapacity();
   for (const memoryHeldMib of [24_000, 23_000, 22_000]) {
     const change = world.tenantRowsWritten();
@@ -252,7 +269,7 @@ test("a disk-only change signals when the heard-at refresh commits it", async (t
   const commitBefore = world.tenantRowsWritten();
   host.report({ diskHeldMib: 50_000 });
   await world.settle();
-  assert.equal(world.tenantRowsWritten() - commitBefore, 27);
+  assert.equal(world.tenantRowsWritten() - commitBefore, 28);
   assert.equal(signals(), 1);
   takeCapacity();
 });
@@ -274,7 +291,7 @@ test("a host becoming Healthy emits one HostDegraded capacity signal", async (t)
   host.raw({ ...heartbeat(), health: "Healthy" });
   await world.settle();
   assert.equal(signals(), 1);
-  assert.equal(world.tenantRowsWritten() - before, 27);
+  assert.equal(world.tenantRowsWritten() - before, 28);
   assert.match(takeCapacity().prompt, /"code":"HostDegraded"/);
   await host.beats();
   assert.equal(signals(), 1);
@@ -301,7 +318,7 @@ for (const presence of ["new host", "reconnect after grace"] as const) {
       FROM events WHERE json_extract(payload, '$.event') = 'CapacityAvailable'`)
       .one();
     assert.deepEqual({ ...signal }, { hostId: arrived.hostId, code: "NoHostAvailable" });
-    assert.equal(world.tenantRowsWritten() - before, 30);
+    assert.equal(world.tenantRowsWritten() - before, 31);
     await arrived.beats();
     assert.equal(signals(), 1);
   });

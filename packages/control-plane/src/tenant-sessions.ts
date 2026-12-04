@@ -1087,7 +1087,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return { kind: "Served", token: { accessToken, expiresAt: iso(expiresAt) } };
   }
 
-  private boxSize(personaId: string): PersonaRow {
+  protected boxSize(personaId: string): PersonaRow {
     const persona = this.personaRow(personaId);
     if (persona === null) throw new Error(`persona ${personaId} is gone, so its box size is unknown`);
     return persona;
@@ -2910,7 +2910,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return this.getSession(tenantId, sessionId, this.staleHosts(Date.now()));
   }
 
-  private getSession(tenantId: string, sessionId: string, stale: StaleHosts = NONE_STALE): Session | null {
+  protected getSession(tenantId: string, sessionId: string, stale: StaleHosts = NONE_STALE): Session | null {
     const [row] = this.ctx.storage.sql
       .exec<SessionViewRow>(`${SESSION_VIEW_SELECT} WHERE s.session_id = ?`, sessionId)
       .toArray();

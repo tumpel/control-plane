@@ -192,7 +192,15 @@ export const placeableFix = (hosts: Unplaceable[], retry: string): string => {
 
 type PlacementRefusalCode = "PoolExhausted" | "NoHostAvailable" | "HostDegraded" | "ImageNotReleased";
 
-const unplaced = (
+export const startRefusal = (
+  code: z.infer<typeof StartRefusalSchema>["code"],
+  detail: string,
+): z.infer<typeof StartRefusalSchema> => ({
+  code,
+  detail: boundedTo(StartRefusalSchema.shape.detail.maxLength, detail),
+});
+
+export const unplaced = (
   tenantRefusals: Parameters<typeof placementRefusals>[0],
   retry: string,
 ): Refused<PlacementRefusalCode> => {
@@ -238,7 +246,11 @@ const unplaced = (
   });
 };
 
-const stranded = (session: Session, hosts: HostRecord[], missingTurnIds: string[]): Refused => {
+export const stranded = (
+  session: Pick<Session, "sessionId" | "hostId">,
+  hosts: HostRecord[],
+  missingTurnIds: string[],
+): Refused<"HostOffline"> => {
   const host = hosts.find((listed) => listed.hostId === session.hostId);
   if (host === undefined) {
     throw new Error(`session ${session.sessionId} runs on host ${session.hostId}, which its tenant does not list`);
@@ -423,10 +435,6 @@ export type SendFailure =
 
 const refusalCode = (reply: StartFailure | SendFailure): z.infer<typeof StartRefusalSchema>["code"] | null => {
   switch (reply.kind) {
-    case "Stranded":
-      return "HostOffline";
-    case "Unplaced":
-      return reply.problem.code;
     case "Catalog":
       return "HarnessNotInCatalog";
     case "CredentialRefused":
@@ -442,6 +450,8 @@ const refusalCode = (reply: StartFailure | SendFailure): z.infer<typeof StartRef
           return null;
       }
       break;
+    case "Stranded":
+    case "Unplaced":
     case "PersonaNotFound":
     case "SecretSetUnreadable":
     case "RepositoryInvalid":
@@ -472,7 +482,7 @@ const recordRefusal = async <T>(
   if (reply.ok) return reply;
   const code = refusalCode(reply);
   if (code === null) return reply;
-  const refusal = { code, detail: boundedTo(StartRefusalSchema.shape.detail.maxLength, reply.problem.detail) };
+  const refusal = startRefusal(code, reply.problem.detail);
   const tenant = tenantOf(env, caller);
   if (refusing.operation === "Start") {
     await tenant.call("recordStartRefusal", {
