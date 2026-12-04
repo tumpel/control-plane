@@ -212,6 +212,7 @@ test("the handshake verifies the signed nonce, welcomes the host and carries fra
       kind: "Welcomed",
       boxCapacity: 8,
       usage: USAGE,
+      diskFree: { state: "NotReported" },
       supervisorVersion: "0.1.0",
       protocolVersion: ChannelProtocol.Oldest,
       channelProtocol: ChannelProtocol.Oldest,
@@ -595,6 +596,7 @@ test("every heartbeat reports what the host holds", async () => {
   const reported = (heldTurnIds: string[]) => ({
     kind: "Heartbeat",
     usage: USAGE,
+    diskFree: { state: "NotReported" },
     reportedHealth: "Healthy",
     heldTurnIds,
     heldSessionIds: ["session-1"],
@@ -678,6 +680,7 @@ test("on 39 a Heartbeat ack drops the stored outbound frames up to it and carrie
   assert.deepEqual(link.events.at(-1), {
     kind: "Heartbeat",
     usage: USAGE,
+    diskFree: { state: "NotReported" },
     reportedHealth: "Healthy",
     heldTurnIds: [],
     heldSessionIds: [],

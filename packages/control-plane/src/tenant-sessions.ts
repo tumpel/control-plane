@@ -37,6 +37,7 @@ import { boundedTo, turnFailureDetail } from "./bounded-detail.ts";
 import type {
   BootImage,
   DispatchConnector,
+  HostDiskFree,
   HostMessage,
   HostReportedHealth,
   PersonaFileDownload,
@@ -388,7 +389,14 @@ type HostReportRow = {
   boxes_warm: number;
   boxes_memory_mib: number;
   boxes_disk_mib: number;
+  disk_available_mib: number | null;
+  disk_floor_mib: number | null;
 };
+
+const storedDiskFree = ({ disk_available_mib, disk_floor_mib }: HostReportRow): HostDiskFree =>
+  disk_available_mib === null || disk_floor_mib === null
+    ? { state: "NotReported" }
+    : { state: "Reported", diskAvailableMib: disk_available_mib, diskFloorMib: disk_floor_mib };
 
 const HEARD_REFRESH_MS = 30_000;
 
@@ -396,6 +404,7 @@ export type HostReport = {
   boxCapacity: number;
   channelProtocol: number;
   usage: ReportedUsage;
+  diskFree: HostDiskFree;
   now: number;
 };
 
@@ -1756,8 +1765,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (code !== null) this.appendEvent({ event: "CapacityAvailable", hostId, code }, now);
   }
 
-  private reportHost(hostId: string, report: HostReport): void {
-    this.ctx.storage.sql.exec(
+  private reportHost(hostId: string, report: HostReport): number {
+    return this.ctx.storage.sql.exec(
       `INSERT INTO host_reports (host_id, box_capacity, channel_protocol, memory_budget_mib, memory_held_mib,
         memory_available_mib, disk_budget_mib, disk_held_mib, load_average, heard_at, created_at)
       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
@@ -1782,6 +1791,25 @@ export abstract class TenantSessions extends DurableObject<Env> {
       report.usage.loadAverage,
       report.now,
       HEARD_REFRESH_MS,
+    ).rowsWritten;
+  }
+
+  private reportDiskFree(hostId: string, diskFree: HostDiskFree, reportWritten: boolean): void {
+    const sql = this.ctx.storage.sql;
+    if (diskFree.state === "NotReported") {
+      sql.exec("DELETE FROM host_disk_free WHERE host_id = ?", hostId);
+      return;
+    }
+    sql.exec(
+      `INSERT INTO host_disk_free (host_id, disk_available_mib, disk_floor_mib)
+      SELECT host_id, ?2, ?3 FROM host_reports WHERE host_id = ?1
+      ON CONFLICT (host_id) DO UPDATE SET disk_available_mib = excluded.disk_available_mib,
+        disk_floor_mib = excluded.disk_floor_mib
+      WHERE ?4 OR host_disk_free.disk_floor_mib != excluded.disk_floor_mib`,
+      hostId,
+      diskFree.diskAvailableMib,
+      diskFree.diskFloorMib,
+      reportWritten ? 1 : 0,
     );
   }
 
@@ -1846,7 +1874,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (becamePresent) this.appendEvent({ event: "HostOnline", hostId }, report.now);
       const waiting = this.hasUnsignaledRoomWait();
       const before = becamePresent ? undefined : heard;
-      this.reportHost(hostId, report);
+      this.reportDiskFree(hostId, report.diskFree, this.reportHost(hostId, report) > 0);
       if (waiting && before !== undefined) this.headroomChanged(hostId, before, report.now);
       if (waiting && becamePresent)
         this.appendEvent({ event: "CapacityAvailable", hostId, code: "NoHostAvailable" }, report.now);
@@ -1887,6 +1915,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         report.now,
         HEARD_REFRESH_MS,
       );
+      this.reportDiskFree(hostId, report.diskFree, rowsWritten > 0);
       if (waiting && before !== undefined) this.headroomChanged(hostId, before, report.now);
       return {
         dropped: this.judgeHeldTurns(hostId, [...heldTurnIds, ...this.dispatchingOffers]),
@@ -2043,7 +2072,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .exec<HostReportRow>(
         `SELECT r.host_id, r.box_capacity, r.channel_protocol, r.memory_budget_mib, r.memory_held_mib,
           r.memory_available_mib, r.disk_budget_mib, r.disk_held_mib, r.load_average, r.reported_health, r.heard_at,
-          r.created_at, COALESCE(b.running, 0) AS boxes_running, COALESCE(b.warm, 0) AS boxes_warm,
+          r.created_at, d.disk_available_mib, d.disk_floor_mib, COALESCE(b.running, 0) AS boxes_running, COALESCE(b.warm, 0) AS boxes_warm,
           COALESCE(b.memory_mib, 0) AS boxes_memory_mib, COALESCE(b.disk_mib, 0) AS boxes_disk_mib
         FROM host_reports r LEFT JOIN (
           SELECT host_id, SUM(running) AS running, SUM(warm) AS warm, SUM(memory_mib) AS memory_mib, SUM(disk_mib) AS disk_mib
@@ -2058,6 +2087,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
               AND NOT EXISTS (SELECT 1 FROM claude_setup_waits w WHERE w.claude_setup_id = c.claude_setup_id)
           ) GROUP BY host_id
         ) b ON b.host_id = r.host_id
+        LEFT JOIN host_disk_free d ON d.host_id = r.host_id
         ORDER BY r.created_at, r.host_id`,
         sessionId,
         SETUP_BOX.boxMemoryMib,
@@ -2076,7 +2106,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         diskHeldMib: Math.max(row.disk_held_mib, row.boxes_disk_mib),
         memoryBudgetMib: row.memory_budget_mib,
         memoryHeldMib: Math.max(row.memory_held_mib, row.boxes_memory_mib),
-        diskFree: { state: "NotReported" } as const,
+        diskFree: storedDiskFree(row),
         reportedHealth: row.reported_health,
         channelProtocol: row.channel_protocol,
         createdAt: row.created_at,
