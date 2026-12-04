@@ -27,6 +27,7 @@ import {
   DeviceTokenRequestSchema,
   DeviceTokenSchema,
   EffectiveHarnessVersionSchema,
+  EnrolledHostSchema,
   EnrolmentTokenMintSchema,
   HarnessCatalogEntrySchema,
   HarnessPathSchema,
@@ -36,6 +37,7 @@ import {
   HostEnrolSchema,
   HostLabelsPatchSchema,
   HostLabelsSchema,
+  HostPatchSchema,
   IssuerJwksSchema,
   OAuthAuthorizationCodeRequestSchema,
   OAuthClientRegistrationSchema,
@@ -109,6 +111,7 @@ import {
   listEnrolmentTokens,
   listHosts,
   mintEnrolmentToken,
+  patchHost,
   patchHostLabels,
   revokeEnrolmentToken,
   revokeHost,
@@ -1134,7 +1137,7 @@ const handleEnrol = async (request: Request, _url: URL, env: Env): Promise<Respo
   const body = await parseBody(request, HostEnrolSchema, "enrol");
   if (!body.ok) return body.response;
   const enrolled = await enrolHost(env, body.value, Date.now());
-  return enrolled.ok ? json(enrolled.value) : refusal(enrolled);
+  return enrolled.ok ? json(EnrolledHostSchema.parse(enrolled.value)) : refusal(enrolled);
 };
 
 const handleListHosts = async (request: Request, _url: URL, env: Env): Promise<Response> => {
@@ -1256,9 +1259,18 @@ const handleHost = async (request: Request, url: URL, env: Env): Promise<Respons
   const action = matched?.[2];
   const revoking = action === "/revoke";
   const method = { "/revoke": "POST", "/labels": "PUT" }[action ?? ""] ?? "GET";
-  if (hostId === "" || request.method !== method) return null;
+  const patching = action === undefined && request.method === "PATCH";
+  if (hostId === "" || (request.method !== method && !patching)) return null;
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
+  if (patching) {
+    const body = await parseBody(request, HostPatchSchema, "hosts.patch");
+    if (!body.ok) return body.response;
+    const patched = await patchHost(env.DB, caller.tenantId, hostId, body.value, Date.now());
+    if (!patched.ok) return refusal(patched);
+    const [host] = await hostReads(env, caller.tenantId, [patched.value]);
+    return json(host);
+  }
   if (action === "/labels") {
     const body = await parseBody(request, HostLabelsSchema, "hosts.setLabels");
     if (!body.ok) return body.response;
@@ -1478,7 +1490,7 @@ const corsHeaders = (request: Request, env: Env): Record<string, string> => {
   if (origin === null || !allowed.includes(origin)) return {};
   return {
     "access-control-allow-origin": origin,
-    "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
+    "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
     "access-control-allow-headers": "authorization, content-type, accept, mcp-protocol-version, mcp-method, mcp-name",
     "access-control-expose-headers": "www-authenticate",
     "access-control-max-age": "86400",
