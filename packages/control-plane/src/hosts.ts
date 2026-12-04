@@ -4,9 +4,7 @@ import {
   type HostLabelsPatchSchema,
   type HostPatchSchema,
   type HostSchema,
-  type HostUsageSchema,
   MintedEnrolmentTokenSchema,
-  type ReportedHostUsageSchema,
 } from "@tumpel/schemas";
 import { and, eq, ne, sql } from "drizzle-orm";
 import type { z } from "zod";
@@ -26,8 +24,6 @@ export type Host = z.infer<typeof HostSchema>;
 export type { HostEntry, HostRecord };
 export type MintedEnrolmentToken = z.infer<typeof MintedEnrolmentTokenSchema>;
 export type EnrolmentToken = z.infer<typeof EnrolmentTokenSchema>;
-type ReportedHostUsage = z.infer<typeof ReportedHostUsageSchema>;
-type HostUsage = z.infer<typeof HostUsageSchema>;
 export type HostEnrol = z.infer<typeof HostEnrolSchema>;
 
 export type Outcome<T> = { ok: true; value: T } | Refused;
@@ -44,6 +40,7 @@ interface HostRow {
   supervisor_version: string;
   labels: string;
   memory_oversubscription_percent: number;
+  disk_oversubscription_percent: number;
   created_at: number;
   updated_at: number;
 }
@@ -51,7 +48,7 @@ interface HostRow {
 const HOST_COLUMNS =
   "host_id, tenant_id, name, state, architecture, cpu_count, memory_bytes, public_key, supervisor_version, created_at, updated_at";
 
-const HOST_SELECT = `${HOST_COLUMNS}, labels, memory_oversubscription_percent`;
+const HOST_SELECT = `${HOST_COLUMNS}, labels, memory_oversubscription_percent, disk_oversubscription_percent`;
 
 const toHost = (row: HostRow): HostEntry =>
   HostEntrySchema.parse({
@@ -67,6 +64,7 @@ const toHost = (row: HostRow): HostEntry =>
     supervisorVersion: row.supervisor_version,
     labels: JSON.parse(row.labels),
     memoryOversubscriptionPercent: row.memory_oversubscription_percent,
+    diskOversubscriptionPercent: row.disk_oversubscription_percent,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   });
@@ -278,30 +276,11 @@ export const listHosts = async (env: Pick<Env, "DB">, tenantId: string): Promise
   return results.map(toHost);
 };
 
-type HostPresence =
-  | { state: HostEntry["state"]; presence: "Offline" }
-  | { state: "Online" | "Offline"; presence: "Online" | "Degraded"; heardAt: string };
-
-const presenceOf = (host: HostEntry, usage: { updatedAt: number } | undefined, heardSince: number): HostPresence => {
-  if (host.state === "Revoked") return { state: "Revoked", presence: "Offline" };
-  if (usage === undefined) return { state: host.state === "Enrolled" ? "Enrolled" : "Offline", presence: "Offline" };
-  const heardAt = new Date(usage.updatedAt).toISOString();
-  return usage.updatedAt < heardSince
-    ? { state: "Offline", presence: "Degraded", heardAt }
-    : { state: "Online", presence: "Online", heardAt };
+const stateOf = (host: HostEntry, usage: { updatedAt: number } | undefined, heardSince: number): HostEntry["state"] => {
+  if (host.state === "Revoked") return "Revoked";
+  if (usage === undefined) return host.state === "Enrolled" ? "Enrolled" : "Offline";
+  return usage.updatedAt < heardSince ? "Offline" : "Online";
 };
-
-const projectionOf = (report: ReportedHostUsage): { negotiatedChannelProtocol: number; usage: HostUsage } => ({
-  negotiatedChannelProtocol: report.channelProtocol,
-  usage: {
-    loadAverage: report.loadAverage,
-    memoryAvailableMib: report.memoryAvailableMib,
-    diskBudgetMib: report.diskBudgetMib,
-    diskHeldMib: report.diskHeldMib,
-    memoryBudgetMib: report.memoryBudgetMib,
-    memoryHeldMib: report.memoryHeldMib,
-  },
-});
 
 export const hostOf = async (db: D1Database, tenantId: string, hostId: string): Promise<HostEntry | null> => {
   const row = await db
@@ -321,7 +300,7 @@ export const withReportedHealth = (
     const report = byHost.get(host.hostId);
     return {
       ...host,
-      state: presenceOf(host, report, heardSince).state,
+      state: stateOf(host, report, heardSince),
       reportedHealth: report?.reportedHealth ?? "Healthy",
     };
   });
@@ -353,16 +332,29 @@ export const hostReads = async (env: Env, tenantId: string, hosts: HostEntry[]):
   const heardSince = Date.now() - presenceGraceMs(settingsOf(env));
   return hosts.map((host): Host => {
     const report = reports.get(host.hostId);
-    const presence = presenceOf(host, report, heardSince);
+    const state = stateOf(host, report, heardSince);
     const read = {
       ...host,
       reportedHealth: report?.reportedHealth ?? "Healthy",
       ...(updates[host.hostId] ?? NO_SUPERVISOR_UPDATES),
       ...(protocols[host.hostId] ?? NO_PROTOCOLS),
     };
-    if (presence.presence === "Offline") return { ...read, ...presence };
-    if (report === undefined) throw new Error(`host ${host.hostId} reads ${presence.presence} without a report`);
-    return { ...read, ...presence, ...projectionOf(report) };
+    if (report === undefined || state === "Revoked") return { ...read, state, presence: "Offline" };
+    return {
+      ...read,
+      state,
+      presence: state === "Online" ? "Online" : "Degraded",
+      heardAt: new Date(report.updatedAt).toISOString(),
+      negotiatedChannelProtocol: report.channelProtocol,
+      usage: {
+        loadAverage: report.loadAverage,
+        memoryAvailableMib: report.memoryAvailableMib,
+        diskBudgetMib: report.diskBudgetMib,
+        diskHeldMib: report.diskHeldMib,
+        memoryBudgetMib: report.memoryBudgetMib,
+        memoryHeldMib: report.memoryHeldMib,
+      },
+    };
   });
 };
 
@@ -443,6 +435,7 @@ export const patchHost = async (
     .set({
       name: patch.name,
       memoryOversubscriptionPercent: patch.memoryOversubscriptionPercent,
+      diskOversubscriptionPercent: patch.diskOversubscriptionPercent,
       updatedAt: sql`MAX(${now}, ${hostsTable.updatedAt} + 1)`,
     })
     .where(
@@ -453,11 +446,15 @@ export const patchHost = async (
         ne(hostsTable.state, "Revoked"),
       ),
     )
-    .returning({ hostId: hostsTable.hostId })
+    .returning()
     .get();
+  if (updated !== undefined)
+    return {
+      ok: true,
+      value: HostEntrySchema.parse({ ...updated, health: "Healthy", labels: JSON.parse(updated.labels) }),
+    };
   const current = await hostOf(db, tenantId, hostId);
   if (current === null) return hostNotFound(hostId);
-  if (updated !== undefined) return { ok: true, value: current };
   if (current.state === "Revoked") return hostRevokedForPatch(hostId);
   return refuse(409, {
     code: "Conflict",
