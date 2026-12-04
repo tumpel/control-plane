@@ -31,8 +31,6 @@ import { TEST_SETTINGS } from "../../timing.ts";
 import { ACCESS_AUDIENCE, AccessStub } from "./access.ts";
 import { GitHubStub, installApp } from "./github.ts";
 import {
-  budgetClock,
-  cpuMs,
   D1Database,
   flight,
   ioClock,
@@ -54,9 +52,10 @@ register("./hooks.mjs", import.meta.url);
 
 const SOURCE = new URL("../../../src/", import.meta.url);
 const BUDGET_CHILD = fileURLToPath(new URL("./budget-child.ts", import.meta.url));
-const BUDGET_CACHE = join(tmpdir(), "tumpel-budget-compile-cache");
 
-export type BudgetCase = { kind: "Operation"; operation: string; input: unknown } | { kind: "CleanupRun" };
+export type BudgetCase =
+  | { kind: "Operation"; operation: string; input: unknown }
+  | { kind: "CleanupStep"; step: number };
 
 export type Seeded = {
   now: number;
@@ -506,15 +505,13 @@ export class World {
     return supervisor;
   }
 
-  async coldMs(operation: string, input: unknown): Promise<number> {
-    budgetClock();
+  async computeMs(operation: string, input: unknown): Promise<number> {
     const spent = ioClock.spentMs;
-    const started = cpuMs();
-    this.tenants.restart(TENANT_ID);
+    const started = performance.now();
     await this.api.call(operation, input).catch((error: unknown) => {
       if (error instanceof Error && /as invalid:/.test(error.message)) throw error;
     });
-    const elapsed = cpuMs() - started - (ioClock.spentMs - spent);
+    const elapsed = performance.now() - started - (ioClock.spentMs - spent);
     await this.runtime.settle();
     return elapsed;
   }
@@ -527,14 +524,14 @@ export class World {
       ),
     );
     const directory = mkdtempSync(join(tmpdir(), "budget-"));
-    const centralPath = join(directory, "central.sqlite");
-    this.db.sql.db.exec(`VACUUM INTO '${centralPath}'`);
+    const db = join(directory, "central.sqlite");
+    this.db.sql.db.exec(`VACUUM INTO '${db}'`);
     const seeded: Seeded = {
       now: Date.now(),
       tenantId: TENANT_ID,
       tenant: this.tenantStorage(TENANT_ID).copy(join(directory, "tenant.sqlite")),
       store: this.store.copy(),
-      db: centralPath,
+      db,
       vars,
     };
     const path = join(directory, "seeded.bin");
@@ -542,21 +539,25 @@ export class World {
     return path;
   }
 
-  childMs(seeded: string, budgetCase: BudgetCase): number[] {
+  childMs(seeded: string, budgetCase: BudgetCase): number | null {
     const output = execFileSync(
       process.execPath,
       ["--single-threaded", BUDGET_CHILD, seeded, JSON.stringify(budgetCase)],
       {
         encoding: "utf8",
         maxBuffer: 64 * 1024 * 1024,
-        env: { ...process.env, NODE_COMPILE_CACHE: BUDGET_CACHE },
       },
     );
-    return z.object({ ms: z.array(z.number()) }).parse(JSON.parse(output.trim().split("\n").at(-1) ?? "")).ms;
+    return z.object({ ms: z.number().nullable() }).parse(JSON.parse(output.trim().split("\n").at(-1) ?? "")).ms;
   }
 
   childCleanupSteps(seeded: string): number[] {
-    return this.childMs(seeded, { kind: "CleanupRun" });
+    const steps: number[] = [];
+    for (let ms = this.childMs(seeded, { kind: "CleanupStep", step: 1 }); ms !== null; ) {
+      steps.push(ms);
+      ms = this.childMs(seeded, { kind: "CleanupStep", step: steps.length + 1 });
+    }
+    return steps;
   }
 
   async alarmStep(tenantId: string = TENANT_ID): Promise<number | null> {
@@ -565,11 +566,10 @@ export class World {
     if (at === null || at > Date.now()) return null;
     ctx.storage.alarmAt = null;
     await ctx.unblocked();
-    budgetClock();
     const spent = ioClock.spentMs;
-    const started = cpuMs();
+    const started = performance.now();
     await (object as unknown as { alarm(): Promise<void> }).alarm();
-    const elapsed = cpuMs() - started - (ioClock.spentMs - spent);
+    const elapsed = performance.now() - started - (ioClock.spentMs - spent);
     await this.runtime.settle();
     return elapsed;
   }

@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { register } from "node:module";
 import { deserialize, setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
-import { budgetClock, copiedDatabase, cpuMs, D1Database, R2Bucket, Runtime, Storage } from "./runtime.ts";
+import { copiedDatabase, D1Database, R2Bucket, Runtime, Storage } from "./runtime.ts";
 import type { BudgetCase, Seeded } from "./world.ts";
 
 register("./hooks.mjs", import.meta.url);
@@ -28,33 +28,43 @@ const { object, ctx } = tenants.open(seeded.tenantId, new Storage(seeded.tenant)
 await ctx.unblocked();
 await runtime.settle();
 
+const cpuMs = (): number => {
+  const { user, system } = process.cpuUsage();
+  return (user + system) / 1000;
+};
+
 const timed = async (step: () => Promise<unknown>): Promise<number> => {
-  budgetClock();
   collectGarbage();
   const started = cpuMs();
   await step();
   return cpuMs() - started;
 };
 
-const measured = async (): Promise<number[]> => {
+const alarm = async (): Promise<boolean> => {
+  const at = ctx.storage.alarmAt;
+  if (at === null || at > Date.now()) return false;
+  ctx.storage.alarmAt = null;
+  await ctx.unblocked();
+  return true;
+};
+
+const measured = async (): Promise<number | null> => {
   if (budgetCase.kind === "Operation") {
     const api = tenantApi(tenants, seeded.tenantId);
-    return [
-      await timed(() =>
-        api.call(budgetCase.operation, budgetCase.input).catch((error: unknown) => {
-          if (error instanceof Error && /as invalid:/.test(error.message)) throw error;
-        }),
-      ),
-    ];
+    return timed(() =>
+      api.call(budgetCase.operation, budgetCase.input).catch((error: unknown) => {
+        if (error instanceof Error && /as invalid:/.test(error.message)) throw error;
+      }),
+    );
   }
-  const steps: number[] = [];
-  for (let at = ctx.storage.alarmAt; at !== null && at <= Date.now(); at = ctx.storage.alarmAt) {
-    ctx.storage.alarmAt = null;
-    await ctx.unblocked();
-    steps.push(await timed(() => (object as { alarm(): Promise<void> }).alarm()));
+  const run = () => (object as { alarm(): Promise<void> }).alarm();
+  for (let step = 1; step < budgetCase.step; step++) {
+    if (!(await alarm())) return null;
+    await run();
     await runtime.settle();
   }
-  return steps;
+  if (!(await alarm())) return null;
+  return timed(run);
 };
 
 process.stdout.write(`${JSON.stringify({ ms: await measured() })}\n`);

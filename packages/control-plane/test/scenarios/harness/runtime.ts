@@ -16,40 +16,27 @@ Object.defineProperty(crypto.subtle, "timingSafeEqual", {
   configurable: true,
 });
 
-export const budgetClock = (): void => {
-  if (!process.execArgv.includes("--single-threaded")) {
-    throw new Error(
-      "budget tests read the process CPU clock, so run them with node --single-threaded, as npm test does",
-    );
-  }
-};
-
-export const cpuMs = (): number => {
-  const { user, system } = process.cpuUsage();
-  return (user + system) / 1000;
-};
-
 export const ioClock = { spentMs: 0, depth: 0 };
 
 const spendingOnIo = <T>(work: () => T): T => {
-  const started = cpuMs();
+  const started = performance.now();
   ioClock.depth += 1;
   try {
     return work();
   } finally {
     ioClock.depth -= 1;
-    if (ioClock.depth === 0) ioClock.spentMs += cpuMs() - started;
+    if (ioClock.depth === 0) ioClock.spentMs += performance.now() - started;
   }
 };
 
 const awaitingIo = async <T>(work: () => Promise<T>): Promise<T> => {
-  const started = cpuMs();
+  const started = performance.now();
   ioClock.depth += 1;
   try {
     return await work();
   } finally {
     ioClock.depth -= 1;
-    if (ioClock.depth === 0) ioClock.spentMs += cpuMs() - started;
+    if (ioClock.depth === 0) ioClock.spentMs += performance.now() - started;
   }
 };
 
@@ -453,7 +440,6 @@ export class DurableObjectState {
   readonly storage: Storage;
   readonly id: { name: string; toString(): string };
   object: object | null = null;
-  retired = false;
   private readonly pending: Promise<unknown>[] = [];
   private readonly sockets: ServerSocket[] = [];
   private blocking: Promise<unknown> = Promise.resolve();
@@ -562,7 +548,6 @@ export class Namespace<T extends object> {
   restart(name: string): void {
     const held = this.instance(name);
     held.ctx.sever();
-    held.ctx.retired = true;
     this.born(name, new DurableObjectState(name, held.ctx.storage));
   }
 
@@ -588,7 +573,7 @@ export class Namespace<T extends object> {
 }
 
 export class Runtime {
-  private objects: { object: object; ctx: DurableObjectState }[] = [];
+  private readonly objects: { object: object; ctx: DurableObjectState }[] = [];
 
   constructor(start: number) {
     mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: start });
@@ -616,7 +601,6 @@ export class Runtime {
 
   async settle(): Promise<void> {
     for (const { ctx } of this.objects) await ctx.settle();
-    this.objects = this.objects.filter(({ ctx }) => !ctx.retired);
   }
 
   async advance(ms: number): Promise<void> {
@@ -771,24 +755,11 @@ class R2ObjectBody extends R2Object {
   }
 }
 
-const firstAbove = (sorted: string[], key: string): number => {
-  let low = 0;
-  let high = sorted.length;
-  while (low < high) {
-    const middle = (low + high) >>> 1;
-    if ((sorted[middle] ?? "") <= key) low = middle + 1;
-    else high = middle;
-  }
-  return low;
-};
-
 export class R2Bucket {
   private readonly objects: Map<string, Stored>;
-  private readonly keys: string[];
 
   constructor(copy: [string, Stored][] = []) {
     this.objects = new Map(copy);
-    this.keys = [...this.objects.keys()].sort();
   }
 
   copy(): [string, Stored][] {
@@ -806,8 +777,6 @@ export class R2Bucket {
   private async store(key: string, value: string | ArrayBuffer | Uint8Array): Promise<R2Object> {
     const body = typeof value === "string" ? new TextEncoder().encode(value) : new Uint8Array(value);
     const stored = { body, uploaded: new Date(Date.now()), etag: createHash("md5").update(body).digest("hex") };
-    const at = firstAbove(this.keys, key);
-    if (this.keys[at - 1] !== key) this.keys.splice(at, 0, key);
     this.objects.set(key, stored);
     return new R2Object(key, stored);
   }
@@ -880,19 +849,11 @@ export class R2Bucket {
   }): { objects: R2ObjectBody[]; truncated: true; cursor: string } | { objects: R2ObjectBody[]; truncated: false } {
     const prefix = options?.prefix ?? "";
     const after = options?.cursor ?? options?.startAfter ?? "";
-    const limit = options?.limit ?? 1000;
-    const page: string[] = [];
-    for (let at = firstAbove(this.keys, after > prefix ? after : prefix.slice(0, -1)); at < this.keys.length; at++) {
-      const key = this.keys[at] ?? "";
-      if (key < prefix || !this.objects.has(key)) continue;
-      if (!key.startsWith(prefix) || page.length > limit) break;
-      page.push(key);
-    }
-    const truncated = page.length > limit;
-    const listed = page.slice(0, limit);
-    const objects = listed.flatMap((key) => this.read(key, undefined) ?? []);
-    const last = listed.at(-1);
-    if (truncated && last !== undefined) return { objects, truncated: true, cursor: last };
+    const keys = [...this.objects.keys()].filter((key) => key.startsWith(prefix) && key > after).sort();
+    const page = keys.slice(0, options?.limit ?? 1000);
+    const objects = page.flatMap((key) => this.read(key, undefined) ?? []);
+    const last = page.at(-1);
+    if (page.length < keys.length && last !== undefined) return { objects, truncated: true, cursor: last };
     return { objects, truncated: false };
   }
 }
