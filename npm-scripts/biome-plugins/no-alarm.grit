@@ -1,6 +1,6 @@
 language js(typescript)
 
-// SubscriptionClock may set an alarm: it arms only the next tick a person scheduled, so a cron subscription costs nothing between ticks.
+// Only SubscriptionClock may set an alarm: the control plane never relies on scheduled work for its own infrastructure, but a subscription tick is a wake-up call a user scheduled.
 or {
   `setAlarm` as $call where { $call <: not within JsClassDeclaration(id=`SubscriptionClock`) },
   JsMethodClassMember(name=`alarm`) as $method where {
