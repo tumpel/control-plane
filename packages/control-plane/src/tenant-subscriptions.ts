@@ -601,7 +601,8 @@ export abstract class TenantSubscriptions extends TenantSessions {
         saved: number;
       }>(
         `SELECT s.session_id, x.host_id, x.box_id, s.prompt, s.cursor_event_id,
-          EXISTS (SELECT 1 FROM subscription_turns AS st WHERE st.subscription_id = s.subscription_id AND st.composed = 1) AS saved
+          EXISTS (SELECT 1 FROM subscription_turns AS st JOIN turns AS carrier ON carrier.turn_id = ${CARRIER}
+            WHERE st.subscription_id = s.subscription_id AND st.composed = 1 AND carrier.state = 'Failed') AS saved
         FROM subscriptions AS s JOIN subscription_actives AS a ON a.subscription_id = s.subscription_id
         LEFT JOIN sessions AS x ON x.session_id = s.session_id
         WHERE s.subscription_id = ? AND NOT EXISTS (SELECT 1 FROM subscription_turns AS st JOIN turns AS t ON t.turn_id = ${CARRIER}
