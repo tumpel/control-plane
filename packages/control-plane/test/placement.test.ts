@@ -38,6 +38,7 @@ const EMPTY = {
   memoryHeldMib: 0,
   diskBudgetMib: 200_000,
   diskHeldMib: 0,
+  diskAllowanceHeldMib: 0,
   diskFree: { state: "NotReported" } as const,
   reportedHealth: "Healthy" as const,
   channelProtocol: 28,
@@ -281,4 +282,17 @@ test("a host out of reserved memory evicts its oldest Auto box, never a Warm one
   ];
   const placement = placeSession([host], [usage], AMD64_IMAGES, box, held, 0);
   assert.deepEqual(placement.kind === "Placed" && placement.evict.map((each) => each.sessionId), ["auto-old"]);
+});
+
+test("a v44 host refuses a box disk above its disk reservation limit while it holds no disk, as first box and after evicting its only box", () => {
+  const host = { ...HOST, hostId: "small", name: "small" };
+  const empty = usageOf("small", {
+    channelProtocol: 44,
+    diskBudgetMib: 10_000,
+    diskFree: { state: "Reported", diskAvailableMib: 500_000, diskFloorMib: 16_384 },
+  });
+  assert.deepEqual(reasons(placeSession([host], [empty], AMD64_IMAGES, BOX, [], 0)), [["small", "NoDisk"]]);
+  const holding = { ...empty, diskHeldMib: BOX.boxDiskMib, diskAllowanceHeldMib: 8192 };
+  const evicting = placeSession([host], [holding], AMD64_IMAGES, BOX, [heldBox("idle", "small", true, 1)], 0);
+  assert.deepEqual(reasons(evicting), [["small", "NoDisk"]]);
 });

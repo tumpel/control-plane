@@ -1,9 +1,17 @@
 import type { ReportedHostUsageSchema, UnplaceableSchema } from "@tumpel/schemas";
 import type { z } from "zod";
+import { DISK_FREE_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
 import type { HostRecord as Host } from "./host-record.ts";
 import type { HostArchitecture } from "./releases.ts";
 
-export type ReportedHostUsage = Required<z.infer<typeof ReportedHostUsageSchema>> & { boxesWarm: number };
+export type ReportedHostUsage = Required<z.infer<typeof ReportedHostUsageSchema>> & {
+  boxesWarm: number;
+  diskAllowanceHeldMib: number;
+};
+
+export type AdmissionPolicy = Pick<Host, "memoryOversubscriptionPercent" | "diskOversubscriptionPercent">;
+
+export const DISK_ALLOWANCE_MIB = 8192;
 
 type TenantUnplaceable = z.infer<typeof UnplaceableSchema>;
 
@@ -67,6 +75,36 @@ export const reservationLimit = (usage: ReportedHostUsage, percent: number): str
 const freeMemoryMib = (usage: ReportedHostUsage, percent: number): number =>
   admissionBudgetMib(usage, percent) - usage.memoryHeldMib;
 
+const diskAdmissionBudgetMib = ({ diskBudgetMib, channelProtocol }: ReportedHostUsage, percent: number): number =>
+  channelProtocol >= DISK_FREE_CHANNEL_PROTOCOL ? Math.floor((diskBudgetMib * (100 + percent)) / 100) : diskBudgetMib;
+
+const diskAllowanceMib = (boxDiskMib: number): number => Math.min(boxDiskMib, DISK_ALLOWANCE_MIB);
+
+const overDiskBudget = (usage: ReportedHostUsage, percent: number, boxDiskMib: number): boolean =>
+  (usage.diskHeldMib > 0 || usage.channelProtocol >= DISK_FREE_CHANNEL_PROTOCOL) &&
+  usage.diskHeldMib + boxDiskMib > diskAdmissionBudgetMib(usage, percent);
+
+const underDiskFloor = (
+  { channelProtocol, diskFree, diskAllowanceHeldMib }: ReportedHostUsage,
+  boxDiskMib: number,
+): boolean =>
+  channelProtocol >= DISK_FREE_CHANNEL_PROTOCOL &&
+  diskFree.state === "Reported" &&
+  diskFree.diskAvailableMib - diskAllowanceHeldMib - diskAllowanceMib(boxDiskMib) < diskFree.diskFloorMib;
+
+export const diskShortDetail = (usage: ReportedHostUsage, percent: number, boxDiskMib: number): string => {
+  const { diskFree } = usage;
+  if (overDiskBudget(usage, percent, boxDiskMib) || diskFree.state !== "Reported") {
+    const limit = diskAdmissionBudgetMib(usage, percent);
+    const budget =
+      limit === usage.diskBudgetMib
+        ? `a box disk limit of ${limit} MiB`
+        : `a box disk limit of ${limit} MiB, its disk budget of ${usage.diskBudgetMib} MiB plus ${percent}%`;
+    return `has ${budget}, and its boxes hold ${usage.diskHeldMib} MiB of it, so a box disk of ${boxDiskMib} MiB does not fit`;
+  }
+  return `has ${diskFree.diskAvailableMib} MiB of free disk and keeps ${diskFree.diskFloorMib} MiB of it free, so it has no room for the growth of its boxes plus ${diskAllowanceMib(boxDiskMib)} MiB of growth for a new box`;
+};
+
 const freeShare = (usage: ReportedHostUsage, percent: number): number =>
   freeMemoryMib(usage, percent) / Math.max(admissionBudgetMib(usage, percent), 1);
 
@@ -80,6 +118,8 @@ const freeing = (usage: ReportedHostUsage, victims: readonly HeldBox[]): Reporte
   boxesWarm: usage.boxesWarm - victims.length,
   memoryHeldMib: usage.memoryHeldMib - victims.reduce((sum, each) => sum + each.boxMemoryMib, 0),
   diskHeldMib: usage.diskHeldMib - victims.reduce((sum, each) => sum + each.boxDiskMib, 0),
+  diskAllowanceHeldMib:
+    usage.diskAllowanceHeldMib - victims.reduce((sum, each) => sum + diskAllowanceMib(each.boxDiskMib), 0),
 });
 
 const diskHeld = ({ diskBudgetMib, diskHeldMib }: ReportedHostUsage): number =>
@@ -91,21 +131,19 @@ const busyness = ({ host, usage }: Candidate): number =>
   (usage.memoryAvailableMib * MIB) / host.memoryBytes +
   diskHeld(usage);
 
-const lacksDisk = ({ diskBudgetMib, diskHeldMib }: ReportedHostUsage, boxDiskMib: number): boolean =>
-  diskHeldMib > 0 && diskHeldMib + boxDiskMib > diskBudgetMib;
-
 export const shortOf = (
   usage: ReportedHostUsage,
-  percent: number,
+  policy: AdmissionPolicy,
   { boxMemoryMib, boxDiskMib }: BoxSize,
 ): "Memory" | "Disk" | null => {
-  if (boxMemoryMib > freeMemoryMib(usage, percent)) return "Memory";
-  if (lacksDisk(usage, boxDiskMib)) return "Disk";
+  if (boxMemoryMib > freeMemoryMib(usage, policy.memoryOversubscriptionPercent)) return "Memory";
+  if (overDiskBudget(usage, policy.diskOversubscriptionPercent, boxDiskMib)) return "Disk";
+  if (underDiskFloor(usage, boxDiskMib)) return "Disk";
   return null;
 };
 
 export const shortDetail = (
-  host: Pick<Host, "name" | "memoryOversubscriptionPercent">,
+  host: Pick<Host, "name"> & AdmissionPolicy,
   usage: ReportedHostUsage,
   box: BoxSize,
   short: "Memory" | "Disk",
@@ -113,14 +151,14 @@ export const shortDetail = (
 ): string => {
   const held =
     short === "Memory"
-      ? `it has ${reservationLimit(usage, host.memoryOversubscriptionPercent)}, and its other boxes reserve ${usage.memoryHeldMib} MiB of it, so ${subject}'s box of ${box.boxMemoryMib} MiB`
-      : `it gives boxes ${usage.diskBudgetMib} MiB of disk and its other boxes hold ${usage.diskHeldMib} MiB of it, so ${subject}'s box disk of ${box.boxDiskMib} MiB`;
-  return `the idle boxes were asked to make room for ${subject}, and host ${host.name} is still short of ${short.toLowerCase()}: ${held} does not fit`;
+      ? `it has ${reservationLimit(usage, host.memoryOversubscriptionPercent)}, and its other boxes reserve ${usage.memoryHeldMib} MiB of it, so ${subject}'s box of ${box.boxMemoryMib} MiB does not fit`
+      : `it ${diskShortDetail(usage, host.diskOversubscriptionPercent, box.boxDiskMib)}`;
+  return `the idle boxes were asked to make room for ${subject}, and host ${host.name} is still short of ${short.toLowerCase()}: ${held}`;
 };
 
 export const placeOn = (
   usage: ReportedHostUsage | undefined,
-  percent: number,
+  policy: AdmissionPolicy,
   box: BoxSize,
   victims: readonly HeldBox[],
   heardSince: number,
@@ -129,9 +167,9 @@ export const placeOn = (
   if (usage.reportedHealth !== "Healthy") return { reason: "NotHealthy" };
   for (let count = 0; count <= victims.length; count++) {
     const evict = victims.slice(0, count);
-    if (shortOf(freeing(usage, evict), percent, box) === null) return { evict };
+    if (shortOf(freeing(usage, evict), policy, box) === null) return { evict };
   }
-  return { reason: shortOf(usage, percent, box) === "Disk" ? "NoDisk" : "MemoryFull" };
+  return { reason: shortOf(usage, policy, box) === "Disk" ? "NoDisk" : "MemoryFull" };
 };
 
 const assess = (
@@ -144,7 +182,7 @@ const assess = (
   const { boxMemoryMib, boxDiskMib } = box;
   const usage = usages.get(host.hostId);
   if (host.state === "Revoked") return { kind: "Unplaceable", host, reason: "NotOnline" };
-  const placed = placeOn(usage, host.memoryOversubscriptionPercent, box, [], heardSince);
+  const placed = placeOn(usage, host, box, [], heardSince);
   if (usage === undefined || ("reason" in placed && placed.reason === "NotOnline"))
     return { kind: "Unplaceable", host, reason: "NotOnline" };
   if ("reason" in placed && placed.reason === "NotHealthy")
@@ -212,7 +250,7 @@ export const fitsEver = (
   carries(host, image) &&
   (usage === undefined ||
     (box.boxMemoryMib <= admissionBudgetMib(usage, host.memoryOversubscriptionPercent) &&
-      box.boxDiskMib <= usage.diskBudgetMib));
+      box.boxDiskMib <= diskAdmissionBudgetMib(usage, host.diskOversubscriptionPercent)));
 
 export const degradedOnly = (hosts: readonly Unplaceable[]): boolean =>
   hosts.some(({ reason, host }) => reason === "NotOnline" && host.state === "Offline") &&
@@ -240,7 +278,7 @@ export const placeSession = (
     if (short?.kind !== "Unplaceable" || (short.reason !== "MemoryFull" && short.reason !== "NoDisk")) continue;
     const placed = placeOn(
       short.usage,
-      short.host.memoryOversubscriptionPercent,
+      short.host,
       box,
       evictable.filter((each) => each.hostId === hostId),
       heardSince,
