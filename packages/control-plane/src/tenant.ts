@@ -371,7 +371,7 @@ export class Tenant extends TenantConnectors {
       this.ctx.abort("Tenant API reset onto the deployed code"),
     );
     await this.meterUsage(operation);
-    await this.startDeliveries(this.tenantName());
+    await this.offerDue(this.tenantName());
     this.wakeEvents();
     this.wakeWebhooks();
     this.ctx.waitUntil(this.deliverPushes(this.tenantName()));

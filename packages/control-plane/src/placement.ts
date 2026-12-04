@@ -170,6 +170,16 @@ export const roomFreed = (before: HostHeadroom, after: HostHeadroom): "PoolExhau
     : null;
 };
 
+export const fitsEver = (
+  host: Host,
+  usage: ReportedHostUsage | undefined,
+  image: ImageAvailability,
+  box: BoxSize,
+): boolean =>
+  host.state !== "Revoked" &&
+  image.architectures.includes(host.architecture) &&
+  (usage === undefined || (box.boxMemoryMib <= usage.memoryBudgetMib && box.boxDiskMib <= usage.diskBudgetMib));
+
 export const degradedOnly = (hosts: readonly Unplaceable[]): boolean =>
   hosts.some(({ reason, host }) => reason === "NotOnline" && host.state === "Offline") &&
   hosts.every(({ reason }) => reason === "NotOnline" || reason === "NotHealthy");
