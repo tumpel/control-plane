@@ -933,7 +933,7 @@ export const TOOLS: ToolDefinition[] = [
     "POST",
     "/v1/sessions/{sessionId}/turns",
     SessionPathSchema.extend(TurnSendSchema.shape),
-    "Send a session its next prompt. Pass goal to name when the work is done: the harness keeps working toward it until it holds. Only a harness that tumpel_harness_list shows with goals true takes a goal. Returns the turn, with its goal; the turn is Offered: accepted, not started or confirmed. Check back later with tumpel_turn_get for Running, Completed or Failed. A turn sent while another turn of the session is in flight waits Offered, and the waiting turns start in send order, each when the turn before it ends; its time budget starts when it starts. A turn sent to a session whose box was freed while no host has room for a new box also waits Offered, and starts when room frees.",
+    "Send a session its next prompt. Pass goal to name when the work is done: the harness keeps working toward it until it holds. Only a harness that tumpel_harness_list shows with goals true takes a goal. Returns the turn, with its goal; the turn is Offered: accepted, not started or confirmed. Check back later with tumpel_turn_get for Running, Completed or Failed. A turn sent while another turn of the session is in flight waits Offered. When the next waiting turn goes to a host, it carries the prompts waiting behind it, in send order and as many as fit in one turn's prompt, each under a header that names its source and turn id; the rest wait for the turn after. A folded turn ends Failed Cancelled at once, sends no event of its own and names the turn that runs its prompt: read that turn for the outcome. A turn's time budget starts when it starts. A turn sent to a session whose box was freed while no host has room for a new box also waits Offered, and starts when room frees.",
   ),
   rest(
     "tumpel_turn_list",
@@ -961,7 +961,7 @@ export const TOOLS: ToolDefinition[] = [
     "POST",
     "/v1/turns/{turnId}/cancel",
     TurnPathSchema,
-    "Cancel a turn that waits Offered behind another turn of its session and has not started: it fails Cancelled, naming you in its failure detail, and the turns behind it keep their order. Returns the turn. Refused TurnNotWaiting once the turn started or ended; tumpel_session_stop with cancelTurn true ends a running turn.",
+    "Cancel a turn that waits Offered behind another turn of its session and has not started: it fails Cancelled, naming you in its failure detail, and the turns behind it keep their order. Returns the turn. Refused TurnNotWaiting once the turn started or ended, which includes a turn whose prompt was folded into the turn that runs next; tumpel_session_stop with cancelTurn true ends a running turn.",
   ),
   rest(
     "tumpel_turn_steer",
