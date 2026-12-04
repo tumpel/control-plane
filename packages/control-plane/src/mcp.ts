@@ -329,7 +329,7 @@ export const TOOLS: ToolDefinition[] = [
     "PATCH",
     "/v1/hosts/{hostId}",
     HostPathSchema.extend(HostPatchSchema.shape).strict(),
-    "Change a host's name, its memoryOversubscriptionPercent (0 to 100: how far past its memory budget later admissions may reserve), or both; every other field stays.",
+    "Change a host's name, its memoryOversubscriptionPercent (0 to 100: how far past its memory budget later admissions may reserve), its diskOversubscriptionPercent (0 to 300: the same for its disk budget), or any of them; every other field stays.",
   ),
   rest(
     "tumpel_host_revoke",

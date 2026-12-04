@@ -252,6 +252,16 @@ test("a Hello above ChannelProtocol.Version that names no older version it speak
   assert.equal(link.connection.phase, "Closed");
 });
 
+test("a Hello on 43 opens without the free disk fields that a Hello on 44 must carry", async () => {
+  const before = setup().connect();
+  await before.hello(undefined, 43);
+  assert.equal(before.connection.phase, "Open");
+  const after = setup().connect();
+  await after.hello(undefined, 44);
+  assert.equal(after.closed?.code, CloseCode.ProtocolError);
+  assert.match(after.closed?.reason ?? "", /diskAvailableMib/);
+});
+
 test("a Hello signed by another key is closed as a bad signature", async () => {
   const link = setup().connect();
   await link.hello(keyPair().privateKey);

@@ -2076,6 +2076,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         diskHeldMib: Math.max(row.disk_held_mib, row.boxes_disk_mib),
         memoryBudgetMib: row.memory_budget_mib,
         memoryHeldMib: Math.max(row.memory_held_mib, row.boxes_memory_mib),
+        diskFree: { state: "NotReported" } as const,
         reportedHealth: row.reported_health,
         channelProtocol: row.channel_protocol,
         createdAt: row.created_at,

@@ -4,10 +4,12 @@ import {
   arrival,
   type ControlEnvelope,
   type ControlMessage,
+  DISK_FREE_CHANNEL_PROTOCOL,
   decodeBase64,
   type Frame,
   type Hello,
   HelloVersionSchema,
+  HostEnvelopeBeforeDiskFreeSchema,
   HostEnvelopeSchema,
   type HostMessage,
   type HostReportedHealth,
@@ -326,7 +328,10 @@ export const receive = async (
   }
   const version = helloVersion(connection, text, context);
   if (typeof version !== "number") return version;
-  const parsed = parseEnvelope(HostEnvelopeSchema, text);
+  const parsed = parseEnvelope(
+    version < DISK_FREE_CHANNEL_PROTOCOL ? HostEnvelopeBeforeDiskFreeSchema : HostEnvelopeSchema,
+    text,
+  );
   if (!parsed.ok && connection.phase === "Open") return refuse(connection, text, parsed.reason, context);
   if (!parsed.ok) return close(context.port, CloseCode.ProtocolError, parsed.reason);
   const envelope = parsed.value;
