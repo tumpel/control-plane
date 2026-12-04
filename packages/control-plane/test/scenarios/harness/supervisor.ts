@@ -123,6 +123,9 @@ export class Supervisor {
   private closedWith: Closed | null = null;
   private broken: Error | null = null;
   private heartbeat: ReturnType<typeof setInterval> | null = null;
+  private beatsSent = 0;
+  private beatsAnswered = 0;
+  private readonly answerWaits: { beat: number; answered: () => void }[] = [];
   private readonly socket: WebSocket;
 
   private constructor(clock: Clock, origin: string, hostId: string, key: KeyObject, options: SupervisorOptions) {
@@ -199,6 +202,7 @@ export class Supervisor {
   private heartbeatWith(holding: Holding): void {
     const telemetry = this.telemetry;
     this.telemetry = { instruments: [], samples: [], turns: [] };
+    this.beatsSent += 1;
     this.raw({
       type: "Heartbeat",
       sentAt: new Date().toISOString(),
@@ -251,6 +255,14 @@ export class Supervisor {
     this.beat();
   }
 
+  async reports(usage: Partial<HostUsage>, diskRoom: DiskRoom = this.diskRoom): Promise<void> {
+    this.report(usage, diskRoom);
+    const beat = this.beatsSent;
+    if (this.beatsAnswered >= beat) return;
+    await new Promise<void>((answered) => this.answerWaits.push({ beat, answered }));
+    this.assertOpen("after the control plane answered a Heartbeat");
+  }
+
   raw(envelope: unknown): void {
     this.socket.send(JSON.stringify(envelope));
   }
@@ -291,6 +303,14 @@ export class Supervisor {
       this.welcomedOn = envelope.protocolVersion;
       for (const frame of this.unacked) this.raw({ ...frame, ack: this.heard });
       for (const message of this.options.resend) this.send(message);
+      return;
+    }
+    if (envelope.type === "Heartbeat") {
+      this.beatsAnswered += 1;
+      for (const wait of this.answerWaits.filter(({ beat }) => beat <= this.beatsAnswered)) {
+        this.answerWaits.splice(this.answerWaits.indexOf(wait), 1);
+        wait.answered();
+      }
       return;
     }
     if (envelope.type === "FrameRateLimited") {

@@ -19,7 +19,7 @@ import {
   subscriptionPrompt,
 } from "./delivery-prompt.ts";
 import type { HostRecord } from "./hosts";
-import { carries, oversubscribes, placeOn } from "./placement.ts";
+import { carries, oversubscribes, placeOn, pressureOn } from "./placement.ts";
 import type { HostArchitecture } from "./releases.ts";
 import { presenceGraceMs, settingsOf } from "./settings";
 import { endOfLog, type NewTenantEvent, oldestKept } from "./tenant-events.ts";
@@ -384,7 +384,8 @@ export abstract class TenantSubscriptions extends TenantSessions {
     const fitting = new Set(waits.filter((wait) => wait.sized === 0).map((wait) => wait.subscription_id));
     const host = hosts.find((each) => each.hostId === hostId);
     const sized = waits.some((wait) => wait.sized === 1);
-    if (sized && !this.becamePresent(this.hostHeadroom(hostId), now)) {
+    const heard = this.hostHeadroom(hostId);
+    if (sized && heard !== undefined && !this.becamePresent(heard, now) && pressureOn(heard) === null) {
       for (const { subscription_id } of db.all<{ subscription_id: string }>(
         query`SELECT subscription_id FROM subscription_room_wait_hosts WHERE host_id = ${hostId}`,
       ))
