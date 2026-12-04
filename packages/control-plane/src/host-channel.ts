@@ -181,9 +181,13 @@ export class HostChannel extends DurableObject<Env> {
     if (event.kind === "FrameRefused") {
       console.error(`FrameRefused: host ${host.host_id} frame ${event.seq}: ${event.reason}`);
     }
+    if (event.kind !== "Message" && event.kind !== "Heartbeat" && event.kind !== "Welcomed") return;
+    if (this.host()?.revoked === 1) {
+      if (socket.readyState === WebSocket.READY_STATE_OPEN) control.revoke(context, "the tenant revoked this host");
+      return;
+    }
     if (event.kind === "Message") return this.take(socket, host.host_id, event.frame, attachment, context);
     if (event.kind === "Heartbeat") return this.heartbeat(socket, host.host_id, event, now, attachment, context);
-    if (event.kind !== "Welcomed") return;
     await this.hello(host.host_id, event, now);
     for (const other of this.ctx.getWebSockets()) {
       if (other !== socket) other.close(CloseCode.Replaced, "a newer connection from this host replaced this one");

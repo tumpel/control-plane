@@ -15,16 +15,24 @@ const reported = async (world: World, hostId: string) => {
 
 type Gated = {
   hello(...args: unknown[]): Promise<void>;
+  heartbeat(...args: unknown[]): Promise<void>;
   revoke(reason: string): Promise<void>;
   webSocketMessage(socket: unknown, data: unknown): Promise<void>;
 };
 
-const withResolvers = () => {
-  let resolve = (): void => undefined;
-  const promise = new Promise<void>((settle) => {
-    resolve = settle;
+const HELD_GIVE_UP_MS = 5_000;
+
+const within = async (what: string, reached: Promise<void>): Promise<void> => {
+  let done = false;
+  void reached.then(() => {
+    done = true;
   });
-  return { promise, resolve };
+  const started = performance.now();
+  while (!done) {
+    if (performance.now() - started > HELD_GIVE_UP_MS)
+      assert.fail(`gave up after ${HELD_GIVE_UP_MS} ms waiting for ${what}`);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
 };
 
 const storedRows = (world: World): number =>
@@ -47,7 +55,7 @@ test("v42 and v43 hosts say Hello and Heartbeat without free disk and read it as
   assert.equal(storedRows(world), 0);
 });
 
-test("a v44 host's free disk reads back after Hello and Heartbeat, a Hello on 43 clears it even with a v44 Heartbeat queued behind it, and revoke removes it", async (t) => {
+test("a v44 host's free disk reads back after Hello and Heartbeat, a Hello on 43 clears it with a replaced v44 Heartbeat queued behind it, a Hello on 44 keeps it past a queued v43 one, and revoke removes it", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", {
@@ -70,9 +78,9 @@ test("a v44 host's free disk reads back after Hello and Heartbeat, a Hello on 43
   });
 
   const channel = world.hostChannel(host.hostId) as unknown as Gated;
-  let entered = withResolvers();
-  let held = withResolvers();
-  let arrived = withResolvers();
+  let entered = Promise.withResolvers<void>();
+  let held = Promise.withResolvers<void>();
+  let arrived = Promise.withResolvers<void>();
   const hello = channel.hello.bind(channel);
   const message = channel.webSocketMessage.bind(channel);
   t.mock.method(channel, "hello", async (...args: unknown[]) => {
@@ -86,30 +94,51 @@ test("a v44 host's free disk reads back after Hello and Heartbeat, a Hello on 43
   });
 
   const downgrading = world.reconnect(host, { protocolVersion: 43 });
-  await entered.promise;
-  host.report({ memoryHeldMib: 3072 }, { diskAvailableMib: 60_000, diskFloorMib: 47_628 });
-  await arrived.promise;
-  held.resolve();
+  try {
+    await within("the v43 Hello to reach the host channel", entered.promise);
+    host.report({}, { diskAvailableMib: 60_000, diskFloorMib: 40_960 });
+    await within("the replaced socket's v44 Heartbeat to queue behind the Hello", arrived.promise);
+  } catch (error) {
+    host.close();
+    void downgrading.then(
+      (side) => side.close(),
+      () => undefined,
+    );
+    throw error;
+  } finally {
+    held.resolve();
+  }
   const downgraded = await downgrading;
   downgraded.quiet();
   await world.settle();
-  assert.deepEqual(await reported(world, host.hostId), { memoryHeldMib: 3072, diskFree: { state: "NotReported" } });
+  assert.deepEqual((await reported(world, host.hostId)).diskFree, { state: "NotReported" });
   assert.equal(storedRows(world), 0);
 
-  entered = withResolvers();
-  held = withResolvers();
-  arrived = withResolvers();
+  entered = Promise.withResolvers<void>();
+  held = Promise.withResolvers<void>();
+  arrived = Promise.withResolvers<void>();
   const upgrading = world.reconnect(downgraded, { protocolVersion: 44 });
-  await entered.promise;
-  downgraded.report({ memoryHeldMib: 1024 });
-  await arrived.promise;
-  held.resolve();
+  try {
+    await within("the v44 Hello to reach the host channel", entered.promise);
+    downgraded.report({});
+    await within("the replaced socket's v43 Heartbeat to queue behind the Hello", arrived.promise);
+  } catch (error) {
+    downgraded.close();
+    void upgrading.then(
+      (side) => side.close(),
+      () => undefined,
+    );
+    throw error;
+  } finally {
+    held.resolve();
+  }
   const upgraded = await upgrading;
   upgraded.quiet();
   await world.settle();
-  assert.deepEqual(await reported(world, host.hostId), {
-    memoryHeldMib: 1024,
-    diskFree: { state: "Reported", diskAvailableMib: 90_000, diskFloorMib: 47_628 },
+  assert.deepEqual((await reported(world, host.hostId)).diskFree, {
+    state: "Reported",
+    diskAvailableMib: 90_000,
+    diskFloorMib: 47_628,
   });
 
   const revoked = await world.fetch(world.owner, "POST", `/v1/hosts/${host.hostId}/revoke`, "{}");
@@ -118,36 +147,57 @@ test("a v44 host's free disk reads back after Hello and Heartbeat, a Hello on 43
   assert.equal(storedRows(world), 0);
 });
 
-test("a v44 Hello past verification when revoke starts finishes first, and revoke then removes its report and free disk", async (t) => {
+test("a v44 Hello past verification when revoke starts finishes first, the frame queued behind it is refused, and revoke removes the report and free disk", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", { protocolVersion: 44 });
   host.quiet();
   const channel = world.hostChannel(host.hostId) as unknown as Gated;
-  const entered = withResolvers();
-  const held = withResolvers();
-  const revoking = withResolvers();
+  const entered = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
+  const arrived = Promise.withResolvers<void>();
+  const revoking = Promise.withResolvers<void>();
   const hello = channel.hello.bind(channel);
+  const message = channel.webSocketMessage.bind(channel);
   const revoke = channel.revoke.bind(channel);
   t.mock.method(channel, "hello", async (...args: unknown[]) => {
     entered.resolve();
     await held.promise;
     return hello(...args);
   });
+  t.mock.method(channel, "webSocketMessage", (socket: unknown, data: unknown) => {
+    if (String(data).includes('"type":"Heartbeat"')) arrived.resolve();
+    return message(socket, data);
+  });
   t.mock.method(channel, "revoke", (reason: string) => {
     revoking.resolve();
     return revoke(reason);
   });
+  const beats = t.mock.method(channel, "heartbeat");
 
   const reconnecting = world.reconnect(host, { protocolVersion: 44 });
-  await entered.promise;
-  const revoked = world.fetch(world.owner, "POST", `/v1/hosts/${host.hostId}/revoke`, "{}");
-  await revoking.promise;
-  held.resolve();
+  let revoked: Promise<Response>;
+  try {
+    await within("the v44 Hello to reach the host channel", entered.promise);
+    host.report({});
+    await within("the old socket's Heartbeat to queue behind the Hello", arrived.promise);
+    revoked = world.fetch(world.owner, "POST", `/v1/hosts/${host.hostId}/revoke`, "{}");
+    await within("revoke to reach the host channel", revoking.promise);
+  } catch (error) {
+    host.close();
+    void reconnecting.then(
+      (side) => side.close(),
+      () => undefined,
+    );
+    throw error;
+  } finally {
+    held.resolve();
+  }
   assert.equal((await revoked).status, 200);
   await reconnecting;
   await world.settle();
 
+  assert.equal(beats.mock.callCount(), 0);
   assert.deepEqual(world.tenantSql().exec("SELECT host_id FROM host_reports").toArray(), []);
   assert.equal(storedRows(world), 0);
 });
