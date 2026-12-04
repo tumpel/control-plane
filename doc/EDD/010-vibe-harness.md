@@ -41,7 +41,7 @@ These findings drive the decisions. The appendix holds the source for each.
 
    The sign-in key is an API key (finding 1) with no expiry Vibe reports. Storing it as a SubscriptionToken would need an `expiresAt` that the shared credential check enforces, and a guessed date can disable a working key. The setup and the pasted lane write the same member, so the dashboard's pasted chooser offers only "API key" for Mistral, as `catalogKinds` derives it from this entry. E7 checks for a real key lifetime. A SubscriptionToken lane comes back only when E7 finds one Vibe or the console exposes. Both lanes read NotReported, because Vibe calls its cost "indicative only" and `PromptOnStdin` reads no usage.
 
-5. Turns. tumpel/deploy adds `MistralAgent` to `HARNESS_RUNS`: protocol `PromptOnStdin`, binary `vibe`, flags `-p --output streaming --auto-approve --trust`. Fixed variables: `VIBE_ENABLE_UPDATE_CHECKS=false`, `VIBE_TERMINAL_KEY=tumpel` and `PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring`. `PromptOnStdin` adds `--model` and, from the second turn, `--continue`, in the working directory `/root/workspace`. A turn ends Completed on exit 0 and HarnessExited otherwise. `goals` is false, because Vibe has no goals in `-p`. `compactTranscript` is false. `PromptOnStdin` hands connectors only to OpenCode, through `OPENCODE_CONFIG`, so a Mistral Vibe turn reaches neither the persona's connectors nor the built-in `tumpel` connector, as a Gemini turn does today. Wiring them through Vibe's `config.toml` MCP servers is a follow-up.
+5. Turns. tumpel/deploy adds `MistralAgent` to `HARNESS_RUNS`: protocol `PromptOnStdin`, binary `vibe`, flags `-p --output streaming --auto-approve --trust`. Fixed variables: `VIBE_ENABLE_UPDATE_CHECKS=false`, `VIBE_TERMINAL_KEY=tumpel` and `PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring`. `PromptOnStdin` adds `--model` and, from the second turn, `--continue`, in the working directory `/root/workspace`. A turn ends Completed on exit 0 and HarnessExited otherwise. `goals` is false, because Vibe has no goals in `-p`. `compactTranscript` is false. `PromptOnStdin` hands connectors only to OpenCode, through `OPENCODE_CONFIG_CONTENT`, so a Mistral Vibe turn reaches neither the persona's connectors nor the built-in `tumpel` connector, as a Gemini turn does today. Wiring them through Vibe's `config.toml` MCP servers is a follow-up.
 
 6. Turn output scrubbing. The guest replaces every nonempty value of the turn's credential variables with `[credential]` in each stdout line before it forwards the line, and in the stderr tail and every failure detail before it sends them. Failure details keep their existing bounds. It matches values, so it covers every harness alike. It ships in the same guest protocol version as decision 9.
 
@@ -72,7 +72,7 @@ The Vibe sign-in reuses the Claude setup surfaces as Codex uses them: `ClaudeSet
 
 ### Dashboard: start a sign-in
 
-1. Entry. Secret sets, a set, Add a secret. The chooser gets a card after "Codex subscription": title "Mistral Vibe sign-in", detail "Sign in to Mistral to add a Mistral Vibe key." The first-run persona step stays Claude Code only, as it is for Codex.
+1. Entry. Secret sets, a set, Add a secret. The chooser gets a card after "Codex subscription": title "Mistral Vibe sign-in", detail "Sign in to Mistral to add a Mistral Vibe key." The first-run persona step's credential form stays Claude Code only, as it is for Codex. The step counts as done for any persona whose secret set holds a usable credential, so a Mistral Vibe persona with `MISTRAL_API_KEY` completes it.
 2. Before the start. A `ConnectSection` labelled "Mistral Vibe sign-in", badge "Not connected", reuses `CodexSignIn` with its three lines per harness:
    - "Sign in with your Mistral account."
    - "A short-lived box on one of your hosts runs the Mistral Vibe sign-in."
@@ -123,7 +123,7 @@ $ tumpel claude-setup get <claudeSetupId>
 
 Superseded, NoHostOnline and RateLimited keep the shared wording, which also covers any reason this table lacks.
 
-1. A host too old. The start is refused NoHostOnline before a box boots. The detail reads "no host of your tenant can run the setup box: atlas runs a supervisor too old for Mistral Vibe". The fix reads "Let a host update its supervisor to the current release, then start the setup again." A session start on a Mistral Vibe persona is refused NoHostAvailable, "No host can take the session", with the same host reason and fix.
+1. A host too old. The start is refused NoHostOnline before a box boots. The detail reads "no host of your tenant can run the setup box: atlas runs a supervisor too old for Mistral Vibe". The fix reads "Let a host update its supervisor to the current release, then start the setup again." A session start on a Mistral Vibe persona is refused NoHostAvailable, "No host can take the session", with the same host reason. Its fix reads "Let a host update its supervisor to the current release, then start the session again."
 2. Key refused in a turn. The turn fails HarnessExited with the scrubbed stderr tail as the detail. The fix reads "Mistral refused MISTRAL_API_KEY of this secret set. Replace it: sign in to Mistral Vibe again on that set, or paste a new key." When E6 finds a signal only credential failures give, CredentialRefused replaces HarnessExited (E6 names the guest change).
 
 ### Personas and secret sets
@@ -142,7 +142,7 @@ $ tumpel persona create --name vibe-builder --harness MistralAgent --secret-set-
 $ tumpel session start --persona-id <personaId> --model mistral-medium-3.5 --repository https://github.com/owner/name --prompt "..."
 ```
 
-1. The dashboard's start-session form lists every persona, a Mistral Vibe one included. The first-run persona step stays Claude Code only.
+1. The dashboard's start-session form lists every persona, a Mistral Vibe one included. The first-run persona step accepts a Mistral Vibe persona whose set holds `MISTRAL_API_KEY`, while its credential form takes only a Claude token.
 2. A Foreman on a Claude Code persona with the Tumpel MCP starts a Mistral Vibe crew session with `tumpel_session_start`, naming the Vibe persona, a listed model and the crew tags. Crew events reach the Foreman's subscription as for any crew session.
 3. A Mistral Vibe session can receive the turns of a subscription. It cannot call the Tumpel MCP, because its turns get no connectors (decision 5), so it cannot hold a subscription that starts crew or pauses and completes itself.
 
@@ -188,7 +188,7 @@ $ tumpel session start --persona-id <personaId> --model mistral-medium-3.5 --rep
 
 ## Open questions
 
-Run E2 to E7 in a Linux VM with no display, no `xdg-open` and no D-Bus, as a box has. Each experiment is a script that starts with the setup below. Every check fails closed: the script runs under `set -euo pipefail`, tests each command's status and stops at the first failure. An experiment whose capture is missing or does not parse gives no result, and the decision it feeds stays open. Probe-only secrets (decoded keys, replies with sign-in URLs, captures) live in `$X` on the `/run` tmpfs. Homes and workspaces live in `$W` on the ordinary disk. The scripts run as root, as a box does, because only root writes to `/run`. After E7 the operator revokes the E2 key in the console and removes `$X` and `$W`, because the E2 home still holds that key in `.vibe/.env`.
+Run E2 to E7 in a Linux VM with no display, no `xdg-open` and no D-Bus, as a box has. Each experiment is a script that starts with the setup below. Every check fails closed: the script runs under `set -euo pipefail`, tests each command's status and stops at the first failure. An experiment whose capture is missing or does not parse gives no result, and the decision it feeds stays open. Probe-only secrets (decoded keys, replies with sign-in URLs, captures) live in `$X` on the `/run` tmpfs. Homes and workspaces live in `$W` on the ordinary disk. The scripts run as root, as a box does, because only root writes to `/run`. Once the approve run of E2 has run, the E2 home holds a live key in `.vibe/.env`. After E7, and whenever the operator abandons the experiments earlier, the operator revokes the E2 key in the console and removes `$X` and `$W`.
 
 ```sh
 set -euo pipefail
@@ -221,8 +221,9 @@ assistant_text() { jq -e -s 'map(select(.role == "assistant" and (.content | typ
      coproc ACP { run "$r" vibe-acp 2> "$X/$r.err"; }
      pid=$ACP_PID
      send() { printf '%s\n' "$1" >&"${ACP[1]}" || fail "$r: vibe-acp closed its input"; }
-     reply() { local line id
-       while IFS= read -r -t "$2" line <&"${ACP[0]}"; do
+     # reply <id> <seconds>: one deadline for the whole wait, so skipped frames never extend it
+     reply() { local line id left end=$(($(date -u +%s) + $2))
+       while left=$((end - $(date -u +%s))) && [ "$left" -gt 0 ] && IFS= read -r -t "$left" line <&"${ACP[0]}"; do
          # a line with a method is a request or notification from vibe-acp, never a reply
          id=$(jq -r 'if has("method") then empty else .id // empty end' <<< "$line") || fail "$r: a line from vibe-acp is not JSON"
          if [ "$id" = "$1" ]; then printf '%s\n' "$line" > "$X/$r-r$1.json"; return 0; fi
@@ -247,6 +248,7 @@ assistant_text() { jq -e -s 'map(select(.role == "assistant" and (.content | typ
        approve) jq -e "$M | .status == \"completed\" and .persistResult == \"completed\"" "$X/$r-r3.json" > /dev/null || fail "$r: not completed" ;;
        deny) jq -e '.error.message == "Browser sign-in was denied."' "$X/$r-r3.json" > /dev/null || fail "$r: not denied" ;;
        expire) jq -e '.error.message | IN("Browser sign-in expired.", "Browser sign-in timed out.")' "$X/$r-r3.json" > /dev/null || fail "$r: not expired" ;;
+       *) fail "$r: no outcome $want" ;;
      esac
      jq "del($M.signInUrl, $M.attemptId)" "$X/$r-r2.json" > "$X/$r-r2.kept.json"
      rm "$X/$r-r2.json"
@@ -272,7 +274,13 @@ assistant_text() { jq -e -s 'map(select(.role == "assistant" and (.content | typ
 
    Exit 0 and an assistant record whose `content` is a string with text confirm decision 5. When the records carry the reply in another shape, the probe fails, and the shape it shows replaces the filter.
 
-3. E4, resume with `--model`. `PromptOnStdin` passes `--model` on every turn, and the bundled `vibe-rs` carries the message "--model only applies to a new session". In the E3 workspace, run a fresh first turn with `--model mistral-medium-3.5`, then `--continue --model mistral-medium-3.5`, then `--continue --model mistral-large-4-0 --output-dir "$X/e4"`, all through `runkey` with the same `VIBE_TERMINAL_KEY` and folder, each checked as in E3. Read the effective model and each message's model from `$X/e4/export.json`. If the second run exits nonzero, the guest drops `--model` from resumed `MistralAgent` turns in the guest version of decision 10, and the design records it here. If Vibe keeps `mistral-medium-3.5` on the third run, or refuses it, a turn send that changes the model of a `MistralAgent` session is refused beside the ModelUnsupported check, with a plain reason.
+3. E4, resume with `--model`. `PromptOnStdin` passes `--model` on every turn, and the bundled `vibe-rs` carries the usage error "--model only applies to a new session". In a fresh home and workspace, run these turns through `runkey` with the same `VIBE_TERMINAL_KEY` and folder. "Recalls" means exit 0 and an assistant record that passes E3's filter with `test("tangerine"; "i")` added.
+   - A, a first turn with `--model mistral-medium-3.5` and the prompt "Remember the word tangerine. Reply with the word ok.", checked as in E3.
+   - B, `--continue --model mistral-medium-3.5` and the prompt "Reply with the word you were asked to remember.": the guest's own argument list.
+   - C, only when B exits 1 and its stderr holds that usage error: `--continue` alone, with B's prompt.
+   - D, `--continue --model mistral-large-4-0 --output-dir "$X/e4"`, with B's prompt.
+
+   When B recalls, decision 5 stands. When B exits 1 with the usage error and C recalls, the guest drops `--model` from resumed `MistralAgent` turns in the guest version of decision 10, and the design records it here. Any other outcome of B or C gives no result. The script reads `$X/e4/export.json` only after D exits 0. When D exits 1 with the usage error, or its export shows `mistral-medium-3.5` as the effective model, a turn send that changes the model of a `MistralAgent` session is refused beside the ModelUnsupported check, with a plain reason. When the export shows `mistral-large-4-0`, a model change stands. Any other outcome of D gives no result.
 
 4. E5, models outside the built-ins. In a fresh home, write `.vibe/config.toml` with a `[[models]]` entry `name = "mistral-medium-latest"`, `provider = "mistral"`, `alias = "medium-latest"`. Run E3 with `--model medium-latest`, first with a key made in the console as the control, then with the E2 key. A key reaches the model when the run passes E3's checks. Record each failing exit code and whether the error came from Vibe (exit 1, before any request) or from Mistral (exit 2). When both keys reach the model, the credential becomes ProviderChecked. When the control fails, the experiment has no result. Otherwise Listed stays.
 
@@ -316,15 +324,26 @@ assistant_text() { jq -e -s 'map(select(.role == "assistant" and (.content | typ
    jq -e '.state == "Failed"' "$X/broken.turn.json" > /dev/null || fail "the BROKEN turn did not fail"
    tumpel turn failure "$(cat "$X/broken.tid")" > "$X/broken.failure.json"
    jq -e '.reason == "HarnessExited"' "$X/broken.failure.json" > /dev/null || fail "the BROKEN turn failed for another reason"
+   # the supervisor reports a turn before it pauses the box; copy only once every box on H is paused
+   paused() { local state; state=$(curl -sf --unix-socket "$1" http://localhost/ | jq -er .state) && [ "$state" = Paused ]; }
+   socks=("$D"/box*/api.sock); [ "${#socks[@]}" -eq 2 ] || fail "H runs ${#socks[@]} boxes, not the two gate boxes"
+   for sock in "${socks[@]}"; do [ -S "$sock" ] || fail "no Firecracker socket at $sock"
+     for _ in $(seq 60); do paused "$sock" && break; sleep 2; done
+     paused "$sock" || fail "the box at $sock did not pause within 120 s"
+   done
    for n in ok broken; do s=$(cat "$X/$n.sid")
      img="$D/sessions/$s/overlay.ext4"; file "$img"
-     # the box keeps the drive mounted, so metadata can sit in the ext4 journal; replay it on a copy
+     # the paused guest still holds the drive mounted; replay its journal on a copy, repair nothing
      cp --sparse=always "$img" "$X/$n.ext4"
-     fsck=0; e2fsck -fy "$X/$n.ext4" > "$X/$n.fsck.log" 2>&1 || fsck=$?
-     [ "$fsck" -lt 4 ] || fail "e2fsck could not repair the copy of the $n overlay (status $fsck)"
+     replay=0; e2fsck -p -E journal_only "$X/$n.ext4" > "$X/$n.replay.log" 2>&1 || replay=$?
+     [ "$replay" -le 1 ] || fail "e2fsck failed to replay the journal of the $n overlay (status $replay)"
+     check=0; e2fsck -fn "$X/$n.ext4" > "$X/$n.check.log" 2>&1 || check=$?
+     [ "$check" -eq 0 ] || fail "the $n overlay needs repairs after the replay (status $check); the dump would be partial"
      mkdir "$X/upper-$n" && debugfs -R "rdump /upper $X/upper-$n" "$X/$n.ext4" 2> "$X/upper-$n.log"
-     # debugfs exits 0 on a failed command; anything beyond its banner on stderr is an error
-     ! grep -qv '^debugfs [0-9]' "$X/upper-$n.log" || fail "debugfs reported errors dumping the $n overlay"
+     # debugfs exits 0 on a failed command, so its stderr must be exactly the one banner line
+     lines=$(wc -l < "$X/upper-$n.log") || fail "the debugfs log of the $n overlay is unreadable"
+     [ "$lines" -eq 1 ] && grep -qx 'debugfs [0-9.]* ([^)]*)' "$X/upper-$n.log" \
+       || fail "debugfs reported errors dumping the $n overlay"
      [ -d "$X/upper-$n/upper/root/.vibe/logs/session" ] || fail "the $n overlay dump holds no Vibe session journal"
    done
    inputs=("$X/ok.transcript" "$X/ok.turn.json" "$X/broken.transcript" "$X/broken.failure.json")
@@ -338,7 +357,7 @@ assistant_text() { jq -e -s 'map(select(.role == "assistant" and (.content | typ
    esac
    ```
 
-   The gate passes only when the OK turn completed, the BROKEN turn failed HarnessExited on the same key, the four captures are readable regular files, both overlays dumped from a journal-replayed copy without a debugfs error and with a Vibe session journal present, and grep ended with status 1. The copies live on the `/run` tmpfs, so `REPO` is a small repository. A legitimately empty capture, such as the BROKEN transcript, is scanned as an empty file. Afterwards the operator stops both sessions, revokes the key and removes `$X`. The release waits for a pass, and a hit blocks it until the guest or a Vibe setting keeps the key out.
+   The gate passes only when the OK turn completed, the BROKEN turn failed HarnessExited on the same key, the four captures are readable regular files, both boxes reported Paused to Firecracker before the copy, each copy replayed its journal and then checked clean with no repair, both overlays dumped with only the debugfs banner on stderr and with a Vibe session journal present, and grep ended with status 1. H runs only the two gate boxes. The copies live on the `/run` tmpfs, so `REPO` is a small repository. A box that is stopped instead of paused takes its overlay with it, and the gate fails on the missing image. A legitimately empty capture, such as the BROKEN transcript, is scanned as an empty file. Afterwards the operator stops both sessions, revokes the key and removes `$X`. The release waits for a pass, and a hit blocks it until the guest or a Vibe setting keeps the key out.
 
 ## Follow-ups
 
