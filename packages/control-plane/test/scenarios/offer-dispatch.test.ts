@@ -21,7 +21,7 @@ test("an unacked offer is resent with the secret set used to build each grant", 
   const originalKey = original.credential.variables.find(({ name }) => name === "ANTHROPIC_API_KEY");
   assert.ok(originalKey);
 
-  const replacementKey = "sk-ant-scenario-replacement";
+  const replacementKey = "sk-ant-second";
   const { written } = CreateSecretSetResultSchema.parse(
     await world.call("createSecretSet", {
       tenantId: TENANT_ID,
