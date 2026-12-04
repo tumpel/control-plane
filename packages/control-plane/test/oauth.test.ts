@@ -280,16 +280,21 @@ test("the proof's service token consents, PKCE refuses a wrong verifier, and the
     assert.equal(whoami.tenant.name, "Tumpel proof");
   }
 
+  const third = OAuthTokenSchema.parse(
+    await (
+      await token({ grant_type: "refresh_token", client_id: client.client_id, refresh_token: second.refresh_token })
+    ).json(),
+  );
   const replay = await token({
     grant_type: "refresh_token",
     client_id: client.client_id,
     refresh_token: first.refresh_token,
   });
   assert.equal(await oauthErrorOf(replay), "invalid_grant");
-  assert.equal((await mcp(second.access_token, 6, "tools/list")).status, 401);
+  assert.equal((await mcp(third.access_token, 6, "tools/list")).status, 401);
   assert.equal(
     await oauthErrorOf(
-      await token({ grant_type: "refresh_token", client_id: client.client_id, refresh_token: second.refresh_token }),
+      await token({ grant_type: "refresh_token", client_id: client.client_id, refresh_token: third.refresh_token }),
     ),
     "invalid_grant",
   );

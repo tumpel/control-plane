@@ -358,17 +358,24 @@ interface Grant {
   principalId: string;
 }
 
-const issue = async (db: D1Database, grant: Grant, now: number): Promise<OAuthToken> => {
+const issue = async (
+  db: D1Database,
+  grant: Grant,
+  parentSha256: string,
+  now: number,
+  retire: D1PreparedStatement[] = [],
+): Promise<OAuthToken> => {
   const accessToken = randomToken();
   const refreshToken = randomToken();
-  const insert = `INSERT INTO oauth_tokens (token_sha256, grant_id, client_id, tenant_id, principal_id, kind, created_at,
-    expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
+  const insert = `INSERT INTO oauth_tokens (token_sha256, grant_id, parent_sha256, client_id, tenant_id, principal_id, kind,
+    created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`;
   const row = async (token: string, kind: string, ttl: number) =>
     db
       .prepare(insert)
       .bind(
         await sha256Hex(token),
         grant.grantId,
+        parentSha256,
         grant.clientId,
         grant.tenantId,
         grant.principalId,
@@ -377,6 +384,7 @@ const issue = async (db: D1Database, grant: Grant, now: number): Promise<OAuthTo
         now + ttl,
       );
   await db.batch([
+    ...retire,
     db.prepare("DELETE FROM oauth_tokens WHERE expires_at <= ?").bind(now),
     await row(accessToken, "access", ACCESS_TTL_MS),
     await row(refreshToken, "refresh", REFRESH_TTL_MS),
@@ -450,7 +458,7 @@ export const redeemCode = async (
     tenantId: spent.tenant_id,
     principalId: spent.principal_id,
   };
-  return { ok: true, token: await issue(db, grant, now) };
+  return { ok: true, token: await issue(db, grant, codeHash, now) };
 };
 
 export const refreshGrant = async (
@@ -465,29 +473,42 @@ export const refreshGrant = async (
     return refuseGrant("invalid_target", `resource must be ${resourceOf(origin)}`);
   }
   const refreshHash = await sha256Hex(refreshToken);
-  const spent = await db
+  const presented = await db
     .prepare(
-      "UPDATE oauth_tokens SET spent = 1 WHERE token_sha256 = ? AND kind = 'refresh' AND spent = 0 RETURNING grant_id, client_id, tenant_id, principal_id, expires_at",
+      "SELECT grant_id, parent_sha256, client_id, tenant_id, principal_id, expires_at, spent FROM oauth_tokens WHERE token_sha256 = ? AND kind = 'refresh'",
     )
     .bind(refreshHash)
-    .first<{ grant_id: string; client_id: string; tenant_id: string; principal_id: string; expires_at: number }>();
-  if (spent === null) {
-    const reused = await db
-      .prepare("SELECT grant_id FROM oauth_tokens WHERE token_sha256 = ? AND kind = 'refresh' AND spent = 1")
-      .bind(refreshHash)
-      .first<{ grant_id: string }>();
-    if (reused !== null) await revokeGrant(db, reused.grant_id);
-    return refuseGrant("invalid_grant", "the refresh token is unknown or already used");
+    .first<{
+      grant_id: string;
+      parent_sha256: string;
+      client_id: string;
+      tenant_id: string;
+      principal_id: string;
+      expires_at: number;
+      spent: number;
+    }>();
+  if (presented === null) return refuseGrant("invalid_grant", "the refresh token is unknown or revoked");
+  if (presented.spent === 1) {
+    await revokeGrant(db, presented.grant_id);
+    return refuseGrant("invalid_grant", "the refresh token was replaced and its replacement already used");
   }
-  if (spent.expires_at <= now) return refuseGrant("invalid_grant", "the refresh token expired");
-  if (spent.client_id !== clientId) return refuseGrant("invalid_grant", "the refresh token belongs to another client");
+  if (presented.expires_at <= now) return refuseGrant("invalid_grant", "the refresh token expired");
+  if (presented.client_id !== clientId) {
+    return refuseGrant("invalid_grant", "the refresh token belongs to another client");
+  }
   const grant = {
-    grantId: spent.grant_id,
-    clientId: spent.client_id,
-    tenantId: spent.tenant_id,
-    principalId: spent.principal_id,
+    grantId: presented.grant_id,
+    clientId: presented.client_id,
+    tenantId: presented.tenant_id,
+    principalId: presented.principal_id,
   };
-  return { ok: true, token: await issue(db, grant, now) };
+  const retire = [
+    db
+      .prepare("UPDATE oauth_tokens SET spent = 1 WHERE token_sha256 = ? AND kind = 'refresh'")
+      .bind(presented.parent_sha256),
+    db.prepare("UPDATE oauth_tokens SET spent = 1 WHERE parent_sha256 = ? AND kind = 'refresh'").bind(refreshHash),
+  ];
+  return { ok: true, token: await issue(db, grant, refreshHash, now, retire) };
 };
 
 export const revokeToken = async (db: D1Database, token: string, clientId: string): Promise<Refusal | null> => {

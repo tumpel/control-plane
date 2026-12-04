@@ -270,6 +270,7 @@ export const oauthTokens = sqliteTable(
   {
     tokenSha256: text("token_sha256").primaryKey(),
     grantId: text("grant_id").notNull(),
+    parentSha256: text("parent_sha256").notNull(),
     clientId: text("client_id")
       .notNull()
       .references((): AnySQLiteColumn => oauthClients.clientId, { onDelete: "cascade" }),
@@ -285,6 +286,7 @@ export const oauthTokens = sqliteTable(
       columns: [table.tenantId, table.principalId],
       foreignColumns: [memberships.tenantId, memberships.principalId],
     }).onDelete("cascade"),
+    index("oauth_tokens_by_parent").on(table.parentSha256),
     index("oauth_tokens_by_membership").on(table.tenantId, table.principalId),
     index("oauth_tokens_by_grant").on(table.grantId),
     index("oauth_tokens_by_client").on(table.clientId, table.expiresAt),
