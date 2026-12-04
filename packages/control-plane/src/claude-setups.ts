@@ -112,7 +112,7 @@ const start = async (request: Request, url: URL, env: Env, caller: Caller): Prom
       refused.length === 0
         ? "your tenant has no hosts"
         : `no host of your tenant can run the setup box: ${refused.map(why).join(", ")}`,
-    fix: placeableFix(refused, START_AGAIN),
+    fix: placeableFix(refused, "Setup", START_AGAIN),
   });
 };
 

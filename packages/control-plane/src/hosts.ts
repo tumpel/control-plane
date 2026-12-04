@@ -421,16 +421,16 @@ export const setHostLabels = async (
 };
 
 export const patchHost = async (
-  db: D1Database,
+  env: Pick<Env, "DB" | "TENANT">,
   tenantId: string,
   hostId: string,
   patch: z.infer<typeof HostPatchSchema>,
   now: number,
 ): Promise<Outcome<HostEntry>> => {
-  const host = await hostOf(db, tenantId, hostId);
+  const host = await hostOf(env.DB, tenantId, hostId);
   if (host === null) return hostNotFound(hostId);
   if (host.state === "Revoked") return hostRevokedForPatch(hostId);
-  const updated = await centralDb(db)
+  const updated = await centralDb(env.DB)
     .update(hostsTable)
     .set({
       name: patch.name,
@@ -448,13 +448,20 @@ export const patchHost = async (
     )
     .returning()
     .get();
-  if (updated !== undefined)
-    return {
-      ok: true,
-      value: HostEntrySchema.parse({ ...updated, health: "Healthy", labels: JSON.parse(updated.labels) }),
-    };
-  const current = await hostOf(db, tenantId, hostId);
-  if (current === null) return hostNotFound(hostId);
+  if (updated === undefined) {
+    const current = await hostOf(env.DB, tenantId, hostId);
+    if (current === null) return hostNotFound(hostId);
+    return refusedPatch(hostId, current);
+  }
+  if (updated.memoryOversubscriptionPercent > host.memoryOversubscriptionPercent)
+    await tenantApi(env.TENANT, tenantId).call("hostAdmissionRaised", { tenantId, hostId, now });
+  return {
+    ok: true,
+    value: HostEntrySchema.parse({ ...updated, health: "Healthy", labels: JSON.parse(updated.labels) }),
+  };
+};
+
+const refusedPatch = (hostId: string, current: HostEntry): Refused => {
   if (current.state === "Revoked") return hostRevokedForPatch(hostId);
   return refuse(409, {
     code: "Conflict",
