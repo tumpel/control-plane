@@ -27,6 +27,7 @@ import {
   type FragmentPrompt,
   type Launch,
   type OfferedPrompt,
+  type ReleaseCode,
   type Session,
   TenantSessions,
   type TurnRow,
@@ -148,7 +149,7 @@ const iso = (epochMs: number): string => new Date(epochMs).toISOString();
 
 export abstract class TenantSubscriptions extends TenantSessions {
   private due: Set<string> | null = null;
-  private released = new Map<string, Extract<NewTenantEvent, { event: "CapacityAvailable" }>["code"]>();
+  private released = new Map<string, ReleaseCode>();
 
   protected getSubscription(tenantId: string, subscriptionId: string): Subscription | null {
     const row = this.subscriptionRow(subscriptionId);
@@ -345,10 +346,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     return eventId;
   }
 
-  protected override releaseRoom(
-    hostId: string,
-    code: Extract<NewTenantEvent, { event: "CapacityAvailable" }>["code"],
-  ): void {
+  protected override releaseRoom(hostId: string, code: ReleaseCode): void {
     if (!this.released.has(hostId)) this.released.set(hostId, code);
   }
 
@@ -357,22 +355,18 @@ export abstract class TenantSubscriptions extends TenantSessions {
     this.released = new Map();
     if (released.size === 0) return;
     const db = durableDb(this.ctx.storage, {});
-    const waiting = db.get<{ sized: number | null }>(query`SELECT MAX(sized) AS sized FROM subscription_room_waits`);
-    if (waiting?.sized === null || waiting?.sized === undefined) return;
-    const hosts = waiting.sized === 1 ? await this.hostRecords(tenantId) : [];
+    const sized = db.get<{ sized: number | null }>(
+      query`SELECT MAX(sized) AS sized FROM subscription_room_waits`,
+    )?.sized;
+    if (sized === null || sized === undefined) return;
+    const hosts = sized === 1 ? await this.hostRecords(tenantId) : [];
     const now = Date.now();
     this.ctx.storage.transactionSync(() => {
       for (const [hostId, code] of released) this.releaseHost(tenantId, hosts, hostId, code, now);
     });
   }
 
-  private releaseHost(
-    tenantId: string,
-    hosts: HostRecord[],
-    hostId: string,
-    code: Extract<NewTenantEvent, { event: "CapacityAvailable" }>["code"],
-    now: number,
-  ): void {
+  private releaseHost(tenantId: string, hosts: HostRecord[], hostId: string, code: ReleaseCode, now: number): void {
     const db = durableDb(this.ctx.storage, {});
     const waits = db.all<{ subscription_id: string; session_id: string; sized: number }>(
       query`SELECT w.subscription_id, s.session_id, w.sized

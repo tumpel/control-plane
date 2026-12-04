@@ -226,6 +226,8 @@ export type Sent =
 
 type SendRefusal = Exclude<Sent, { kind: "Sent" }>;
 
+export type ReleaseCode = Extract<NewTenantEvent, { event: "CapacityAvailable" }>["code"];
+
 export type Launch = { box: BoxSize; architectures: HostArchitecture[] } | { hostId: string };
 
 export type StartRefusedBy = (launch: Launch, hosts: Unplaceable[], tags: string[]) => void;
@@ -1870,10 +1872,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return turn;
   }
 
-  protected abstract releaseRoom(
-    hostId: string,
-    code: Extract<NewTenantEvent, { event: "CapacityAvailable" }>["code"],
-  ): void;
+  protected abstract releaseRoom(hostId: string, code: ReleaseCode): void;
 
   protected abstract offerRoomedSetup(tenantId: string, hostId: string, onShort: "Wait" | "Fail"): Promise<void>;
 
