@@ -1266,7 +1266,7 @@ const handleHost = async (request: Request, url: URL, env: Env): Promise<Respons
   if (patching) {
     const body = await parseBody(request, HostPatchSchema, "hosts.patch");
     if (!body.ok) return body.response;
-    const patched = await patchHost(env.DB, caller.tenantId, hostId, body.value, Date.now());
+    const patched = await patchHost(env, caller.tenantId, hostId, body.value, Date.now());
     if (!patched.ok) return refusal(patched);
     const [host] = await hostReads(env, caller.tenantId, [patched.value]);
     return json(host);
