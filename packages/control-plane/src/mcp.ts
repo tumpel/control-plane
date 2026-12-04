@@ -25,6 +25,7 @@ import {
   HarnessPinCreateSchema,
   HostLabelsPatchSchema,
   HostLabelsSchema,
+  HostPatchSchema,
   HostPathSchema,
   InvitationCreateSchema,
   InvitationPathSchema,
@@ -322,6 +323,13 @@ export const TOOLS: ToolDefinition[] = [
     "/v1/hosts/{hostId}",
     HostPathSchema,
     "Read one host with its presence, labels and the latest supervisor update phase and failure it reported.",
+  ),
+  rest(
+    "tumpel_host_patch",
+    "PATCH",
+    "/v1/hosts/{hostId}",
+    HostPathSchema.extend(HostPatchSchema.shape).strict(),
+    "Change a host's name, its memoryOversubscriptionPercent (0 to 100: how far past its memory budget later admissions may reserve), or both; every other field stays.",
   ),
   rest(
     "tumpel_host_revoke",
@@ -925,7 +933,7 @@ export const TOOLS: ToolDefinition[] = [
     "POST",
     "/v1/sessions/{sessionId}/turns",
     SessionPathSchema.extend(TurnSendSchema.shape),
-    "Send a session its next prompt. Pass goal to name when the work is done: the harness keeps working toward it until it holds. Only a harness that tumpel_harness_list shows with goals true takes a goal. Returns the turn, with its goal; the turn is Offered: accepted, not started or confirmed. Check back later with tumpel_turn_get for Running, Completed or Failed. A turn sent while another turn of the session is in flight waits Offered, and the waiting turns start in send order, each when the turn before it ends; its time budget starts when it starts.",
+    "Send a session its next prompt. Pass goal to name when the work is done: the harness keeps working toward it until it holds. Only a harness that tumpel_harness_list shows with goals true takes a goal. Returns the turn, with its goal; the turn is Offered: accepted, not started or confirmed. Check back later with tumpel_turn_get for Running, Completed or Failed. A turn sent while another turn of the session is in flight waits Offered, and the waiting turns start in send order, each when the turn before it ends; its time budget starts when it starts. A turn sent to a session whose box was freed while no host has room for a new box also waits Offered, and starts when room frees.",
   ),
   rest(
     "tumpel_turn_list",

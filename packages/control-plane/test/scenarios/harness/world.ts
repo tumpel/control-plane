@@ -11,7 +11,7 @@ import { serialize } from "node:v8";
 import {
   DeviceAuthorizationSchema,
   DeviceTokenSchema,
-  HostRecordSchema,
+  EnrolledHostSchema,
   MintedEnrolmentTokenSchema,
   type RecordStartRefusalInputSchema,
   SessionSchema,
@@ -463,7 +463,7 @@ export class World {
       }),
     });
     if (enrolled.status !== 200) throw new Error(`enrolling answered ${enrolled.status}: ${await enrolled.text()}`);
-    return { hostId: HostRecordSchema.parse(await enrolled.json()).hostId, key };
+    return { hostId: EnrolledHostSchema.parse(await enrolled.json()).hostId, key };
   }
 
   async connect(

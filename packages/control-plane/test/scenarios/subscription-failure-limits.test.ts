@@ -95,8 +95,7 @@ test("a foreman pauses DeliveryFailed only after the limit of delivery failures 
     await host.claims(crewTurn);
     await host.finishes(crewTurn);
   };
-  const deliveryFails = async (prompt: string): Promise<void> => {
-    await crewCompletes(prompt);
+  const deliveryFails = async (): Promise<void> => {
     const delivery = host.takeOffer();
     assert.equal(delivery.sessionId, foreman.sessionId);
     await host.claims(delivery);
@@ -107,7 +106,6 @@ test("a foreman pauses DeliveryFailed only after the limit of delivery failures 
       detail: "workspace routing discovery timed out",
       failedAt: new Date(Date.now()).toISOString(),
     });
-    await host.answersSnapshot(foreman.sessionId);
   };
   const read = async (): Promise<[string, number]> => {
     const read = await world.subscription(subscription.subscriptionId);
@@ -120,19 +118,20 @@ test("a foreman pauses DeliveryFailed only after the limit of delivery failures 
   await host.claims(delivery);
   await host.finishes(delivery);
 
-  for (let failure = 1; failure <= 2; failure++) await deliveryFails(`build part ${failure}`);
+  await crewCompletes("build part two");
+  for (let failure = 1; failure <= 2; failure++) await deliveryFails();
   assert.deepEqual(await read(), ["Active", 2]);
 
-  await crewCompletes("build the next part");
   const delivered = host.takeOffer();
   assert.equal(delivered.sessionId, foreman.sessionId);
   await host.claims(delivered);
   await host.finishes(delivered);
   assert.deepEqual(await read(), ["Active", 0]);
 
-  for (let failure = 1; failure <= 2; failure++) await deliveryFails(`fix part ${failure}`);
+  await crewCompletes("fix part one");
+  for (let failure = 1; failure <= 2; failure++) await deliveryFails();
   assert.deepEqual(await read(), ["Active", 2]);
-  await deliveryFails("fix the last part");
+  await deliveryFails();
   const paused = await world.subscription(subscription.subscriptionId);
   assert.equal(paused.state, "Paused");
   assert.equal(paused.state === "Paused" && paused.reason.kind, "DeliveryFailed");

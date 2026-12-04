@@ -122,8 +122,8 @@ test("a refusal delivery keeps its prompt and cursor across a host retry and a r
       .one();
   const claimBefore = world.tenantRowsWritten();
   await host.claims(retried);
-  assert.equal(world.tenantRowsWritten() - claimBefore, 10);
-  assert.deepEqual({ ...state() }, { cursor_event_id: refusalId, start_refusals_in_a_row: 1 });
+  assert.equal(world.tenantRowsWritten() - claimBefore, 9);
+  assert.deepEqual({ ...state() }, { cursor_event_id: cursorAfterCompose, start_refusals_in_a_row: 1 });
 
   await host.says({
     type: "TurnFailed",
@@ -136,6 +136,8 @@ test("a refusal delivery keeps its prompt and cursor across a host retry and a r
   const repeatBefore = world.tenantRowsWritten();
   await host.claims(retried);
   assert.equal(world.tenantRowsWritten() - repeatBefore, 9);
+  assert.deepEqual({ ...state() }, { cursor_event_id: cursorAfterCompose, start_refusals_in_a_row: 1 });
+  await host.finishes(retried);
   assert.deepEqual({ ...state() }, { cursor_event_id: refusalId, start_refusals_in_a_row: 1 });
 });
 
@@ -183,7 +185,8 @@ test("refusal routing uses refused tags and an unmatched refusal counts nothing"
     .one().event_id;
   const claimBefore = world.tenantRowsWritten();
   await host.claims(ordinary);
-  assert.equal(world.tenantRowsWritten() - claimBefore, 10);
+  assert.equal(world.tenantRowsWritten() - claimBefore, 9);
+  await host.finishes(ordinary);
   const state = sql
     .exec(
       "SELECT cursor_event_id, start_refusals_in_a_row FROM subscriptions WHERE subscription_id = ?",

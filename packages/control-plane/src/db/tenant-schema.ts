@@ -12,6 +12,12 @@ import {
   uniqueIndex,
 } from "drizzle-orm/sqlite-core";
 
+export const claudeSetupWaits = sqliteTable("claude_setup_waits", {
+  claudeSetupId: text("claude_setup_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => claudeSetups.claudeSetupId),
+});
+
 export const claudeSetups = sqliteTable(
   "claude_setups",
   {
@@ -702,7 +708,7 @@ export const subscriptionRequestedPauses = sqliteTable("subscription_requested_p
 export const subscriptionRoomSignals = sqliteTable("subscription_room_signals", {
   subscriptionId: text("subscription_id")
     .primaryKey()
-    .references((): AnySQLiteColumn => subscriptionRoomWaits.subscriptionId, { onDelete: "cascade" }),
+    .references((): AnySQLiteColumn => subscriptions.subscriptionId, { onDelete: "cascade" }),
   signalEventId: integer("signal_event_id").notNull(),
 });
 

@@ -104,14 +104,15 @@ test("a paused Foreman gets one capacity delivery on resume and none on a second
     [["CapacityAvailable", latest("CapacityAvailable")]],
   );
   await host.claims(offer);
-  assert.deepEqual(waits(), []);
-  assert.deepEqual(signals(), []);
   const resumeAgain = world.tenantRowsWritten();
   assert.equal((await resume(path)).status, 200);
   assert.equal(world.tenantRowsWritten() - resumeAgain, 0);
   const replay = world.tenantRowsWritten();
   await host.claims(offer);
   assert.equal(world.tenantRowsWritten() - replay, 0);
+  await host.finishes(offer);
+  assert.deepEqual(waits(), []);
+  assert.deepEqual(signals(), []);
   assert.equal(host.holds("TurnOffer"), false);
 });
 

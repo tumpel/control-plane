@@ -371,7 +371,7 @@ export class Tenant extends TenantConnectors {
       this.ctx.abort("Tenant API reset onto the deployed code"),
     );
     await this.meterUsage(operation);
-    await this.startDeliveries(this.tenantName());
+    await this.offerDue(this.tenantName());
     this.wakeEvents();
     this.wakeWebhooks();
     this.ctx.waitUntil(this.deliverPushes(this.tenantName()));
@@ -636,6 +636,10 @@ export class Tenant extends TenantConnectors {
       const { tenantId, hostId, boxCapacity, usage, reportedHealth, now, channelProtocol } = input;
       await this.hostHeartbeat(tenantId, hostId, { boxCapacity, channelProtocol, usage, now }, reportedHealth, input);
       await this.failUnheldClaudeSetups(hostId, input.heldClaudeSetupIds, now);
+      return {};
+    },
+    hostAdmissionRaised: async ({ tenantId, hostId, now }) => {
+      await this.hostAdmissionRaised(tenantId, hostId, now);
       return {};
     },
     forgetHostUsage: async ({ hostId }) => {

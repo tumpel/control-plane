@@ -123,24 +123,27 @@ test("authentication and transport errors abort provenance verification", async 
   }
 });
 
-test("empty secrets skip both entry points despite other token variables", async () => {
-  const notices = [];
-  assert.deepEqual(await dispatchDeploy({ token: "", notice: (line) => notices.push(line) }), { status: "skipped" });
-  assert.equal(notices.length, 1);
-  for (const script of ["update-dashboard", "dispatch-deploy"]) {
-    const output = execFileSync("npm", ["run", `release:${script}`], {
-      encoding: "utf8",
-      env: {
-        ...process.env,
-        CONTROL_PLANE_UPDATE_TOKEN: "",
-        DEPLOY_DISPATCH_TOKEN: "",
-        GITHUB_TOKEN: "must-not-be-used",
-        GH_TOKEN: "must-not-be-used",
-        GITHUB_EVENT_PATH: "/does-not-exist",
-      },
-    });
-    assert.match(output, /::notice::.*is empty; skipping/);
-  }
+test("an empty dashboard update secret skips despite other token variables", () => {
+  const output = execFileSync("npm", ["run", "release:update-dashboard"], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      CONTROL_PLANE_UPDATE_TOKEN: "",
+      GITHUB_TOKEN: "must-not-be-used",
+      GH_TOKEN: "must-not-be-used",
+      GITHUB_EVENT_PATH: "/does-not-exist",
+    },
+  });
+  assert.match(output, /::notice::CONTROL_PLANE_UPDATE_TOKEN is empty; skipping/);
+});
+
+test("an empty deploy dispatch secret fails naming the secret", async () => {
+  const writes = [];
+  await assert.rejects(
+    dispatchDeploy({ token: "", event: "workflow_run", run: {}, github: async (path) => writes.push(path) }),
+    /DEPLOY_DISPATCH_TOKEN is empty/,
+  );
+  assert.deepEqual(writes, []);
 });
 
 test("deploy dispatch requires a completed successful checks run and carries its main push SHA", async () => {

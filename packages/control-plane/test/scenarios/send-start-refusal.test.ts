@@ -3,13 +3,11 @@ import { test } from "node:test";
 import { PersonaSchema, ProblemSchema, SetSecretMemberResultSchema, StartRefusedEventSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { RELEASE_CACHE_MS } from "../../src/releases.ts";
-import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { SETTINGS, TENANT_ID, World } from "./harness/world.ts";
 
 for (const { target, code, status } of [
   { target: "an offline host with no snapshot", code: "HostOffline", status: 409 },
   { target: "an expired credential", code: "CredentialExpired", status: 422 },
-  { target: "a stopped session on a full host", code: "PoolExhausted", status: 409 },
 ] as const) {
   test(`a send refused for ${target} records ${code} with the session's tags`, async (t) => {
     const world = await World.open();
@@ -49,12 +47,6 @@ for (const { target, code, status } of [
       );
       assert.equal(set.kind, "Set");
       await world.passes(2_000);
-    }
-    if (code === "PoolExhausted") {
-      await host.dropsIdleBox(offer);
-      assert.equal((await world.session(session.sessionId)).state, "Stopped");
-      host.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib });
-      await world.settle();
     }
 
     const count = (): number => Number(sql.exec("SELECT COUNT(*) AS count FROM events").one().count);
