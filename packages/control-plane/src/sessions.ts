@@ -33,7 +33,14 @@ import { issues, json, noContent, type Parsed, parseBody, problem, type Refused,
 import { type Caller, whoamiOf } from "./identity.ts";
 import type { Env } from "./index.ts";
 import type { StoredPersona } from "./persona-files.ts";
-import { degradedOnly, memoryAction, placementRefusals, reservationLimit, type Unplaceable } from "./placement.ts";
+import {
+  degradedOnly,
+  fullUsages,
+  memoryAction,
+  placementRefusals,
+  reservationLimit,
+  type Unplaceable,
+} from "./placement.ts";
 import { imageNotReleased, releaseUnreadable } from "./releases.ts";
 import { unreadableSecretSet } from "./secret-members.ts";
 import { settingsOf } from "./settings.ts";
@@ -174,10 +181,7 @@ export const why = (refused: Unplaceable): string => {
 
 const capitalized = (text: string): string => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
 
-const fullUsages = (hosts: Unplaceable[]) =>
-  hosts.flatMap((each) => (each.reason === "MemoryFull" ? [each.usage] : []));
-
-export const placeableFix = (hosts: Unplaceable[], retry: string): string => {
+export const placeableFix = (hosts: Unplaceable[], box: "Session" | "Setup", retry: string): string => {
   const full = fullUsages(hosts);
   const [lacking] = hosts.flatMap((each) => (each.reason === "NoImage" ? [each.image] : []));
   if (lacking === undefined && hosts.some(({ reason }) => reason === "NoConnectors")) {
@@ -186,7 +190,7 @@ export const placeableFix = (hosts: Unplaceable[], retry: string): string => {
   if (lacking === undefined && hosts.some(({ reason }) => reason === "NoDisk")) {
     return `Lower the persona's boxDiskMib toward the 32768 MiB default, free disk on a host, or enrol a host with more disk, then ${retry}`;
   }
-  if (lacking === undefined && full.length > 0) return capitalized(memoryAction(full, retry));
+  if (lacking === undefined && full.length > 0) return capitalized(memoryAction(full, box, retry));
   if (lacking === undefined) {
     return `Start the supervisor on a host, or enrol a new host, then ${retry}`;
   }
@@ -235,14 +239,14 @@ const unplaced = (
       code: "PoolExhausted",
       title: "Every host's box memory is in use",
       detail: `no host of your tenant has memory for another box: ${detail}`,
-      fix: capitalized(memoryAction(full, retry)),
+      fix: capitalized(memoryAction(full, "Session", retry)),
     });
   }
   return refuse(409, {
     code: "NoHostAvailable",
     title: "No host can take the session",
     detail: `no host of your tenant can take a session: ${detail}`,
-    fix: placeableFix(hosts, retry),
+    fix: placeableFix(hosts, "Session", retry),
   });
 };
 

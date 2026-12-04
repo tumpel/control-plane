@@ -25,7 +25,15 @@ import { base64Url, sameSecret } from "./crypto";
 import { seal, unseal } from "./envelope.ts";
 import { type HostRecord, hostOf } from "./hosts";
 import { keyStoreOf } from "./key-store.ts";
-import { memoryAction, type Placement, placeSession, shortDetail, shortOf, type Unplaceable } from "./placement";
+import {
+  type ImageAvailability,
+  memoryAction,
+  type Placement,
+  placeSession,
+  shortDetail,
+  shortOf,
+  type Unplaceable,
+} from "./placement";
 import { signerOf } from "./presign";
 import { bootFor, bootImage, readRelease } from "./releases";
 import { why } from "./sessions.ts";
@@ -79,6 +87,8 @@ const isClaudeSetupMessage = (message: HostMessage): message is ClaudeSetupHostM
 
 const codeContext = (claudeSetupId: string): string => `claude-setup/${claudeSetupId}/code`;
 
+type SetupPlacementInputs = { kind: "Read"; image: ImageAvailability; hosts: HostRecord[] };
+
 export class TenantClaudeSetups extends TenantPrebuilds {
   private claudeSetupRow(claudeSetupId: string): ClaudeSetupRow | null {
     const [row] = this.ctx.storage.sql
@@ -125,8 +135,9 @@ export class TenantClaudeSetups extends TenantPrebuilds {
     if (set === undefined) return { kind: "NoSecretSet" };
     const other = this.otherCredential(input.secretSetId, input.harness);
     if (other !== null) return { kind: "OtherCredential", name: other };
-    const placement = await this.placeClaudeSetupBox(tenantId, input.harness, input.harnessVersion, now);
-    if (placement.kind === "ReleaseUnreadable") return placement;
+    const inputs = await this.setupPlacementInputs(tenantId, input.harness, input.harnessVersion, now);
+    if (inputs.kind === "ReleaseUnreadable") return inputs;
+    const placement = this.placeSetupBox(tenantId, inputs, now);
     if (placement.kind === "Refused") return { kind: "Unplaced", hosts: placement.hosts };
     const settings = settingsOf(this.env);
     const claudeSetupId = crypto.randomUUID();
@@ -167,19 +178,22 @@ export class TenantClaudeSetups extends TenantPrebuilds {
     return { kind: "Started", setup: toClaudeSetup(tenantId, row) };
   }
 
-  private async placeClaudeSetupBox(
+  private async setupPlacementInputs(
     tenantId: string,
     harness: string,
     harnessVersion: string,
     now: number,
-  ): Promise<Placement | { kind: "ReleaseUnreadable"; detail: string }> {
+  ): Promise<SetupPlacementInputs | { kind: "ReleaseUnreadable"; detail: string }> {
     const image = await this.imageAvailability(harness, harnessVersion, now);
     if (image.kind === "ReleaseUnreadable") return image;
-    const hosts = await this.hostRecords(tenantId);
+    return { kind: "Read", image: image.image, hosts: await this.hostRecords(tenantId) };
+  }
+
+  private placeSetupBox(tenantId: string, { image, hosts }: SetupPlacementInputs, now: number): Placement {
     return placeSession(
       hosts,
       this.listHostUsage(tenantId),
-      image.image,
+      image,
       SETUP_BOX,
       this.heldBoxes(),
       now - presenceGraceMs(settingsOf(this.env)),
@@ -220,7 +234,8 @@ export class TenantClaudeSetups extends TenantPrebuilds {
       return;
     }
     if (onShort === "Wait" || this.stoppingOn(hostId)) return;
-    const placement = await this.placeClaudeSetupBox(tenantId, row.harness, row.harness_version, now);
+    const inputs = await this.setupPlacementInputs(tenantId, row.harness, row.harness_version, now);
+    const placement = inputs.kind === "ReleaseUnreadable" ? inputs : this.placeSetupBox(tenantId, inputs, now);
     if (!this.claimsWait(row)) return;
     if (placement.kind === "Placed") {
       const moved = { ...row, host_id: placement.host.hostId };
@@ -240,7 +255,7 @@ export class TenantClaudeSetups extends TenantPrebuilds {
         : `no host of your tenant can take it: ${placement.hosts.map(why).join(", ")}`;
     const stillShort = shortDetail(host, usage, SETUP_BOX, short, "the setup");
     const retry = "start the setup again";
-    const action = short === "Memory" ? memoryAction([usage], retry) : retry;
+    const action = short === "Memory" ? memoryAction([usage], "Setup", retry) : retry;
     await this.failClaudeSetup(row, "NoHostOnline", `${stillShort}, and ${unplaced}; ${action}`, now, false);
   }
 

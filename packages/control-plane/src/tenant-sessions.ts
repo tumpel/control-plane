@@ -101,6 +101,7 @@ import {
   oversubscribes,
   placeSession,
   type ReportedHostUsage,
+  refusedAction,
   roomFreed,
   sessionFreesRoom,
   shortDetail,
@@ -1514,7 +1515,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const placement = stays.kind === "Placed" && stays.evict.length === 0 ? stays : place(hosts);
     if (placement.kind === "Refused" && this.fitsSomeHost(hosts, usages, image.image, boxSizeOf(session))) return;
     if (placement.kind === "Refused") {
-      const detail = `no host of your tenant can ever take this box: ${placement.hosts.map(why).join(", ")}`;
+      const detail = `no host of your tenant can ever take this box: ${placement.hosts.map(why).join(", ")}; ${refusedAction(placement.hosts, "send the turn again")}`;
       return this.failTurn(tenantId, turnId, "PoolExhausted", detail, iso(now), "Stopped");
     }
     await this.offerAfter(tenantId, move(placement.host.hostId, crypto.randomUUID()), turn, placement.evict);
@@ -1622,7 +1623,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         continue;
       }
       const retry = "send the turn again";
-      const detail = `${shortDetail(host, usage, box, short, "this turn")}; ${short === "Memory" ? memoryAction([usage], retry) : retry}`;
+      const detail = `${shortDetail(host, usage, box, short, "this turn")}; ${short === "Memory" ? memoryAction([usage], "Session", retry) : retry}`;
       await this.failTurn(tenantId, turn.turn_id, "PoolExhausted", detail, iso(Date.now()));
     }
   }
@@ -2369,7 +2370,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
         this.heldBoxes(),
         now - presenceGraceMs(settingsOf(this.env)),
       );
-    const stays = online ? place(admitted.filter((host) => host.hostId === session.host_id)) : null;
+    const stayable = admitted.filter((host) => host.hostId === session.host_id && host.state === "Online");
+    const stays = !this.staleHosts(now).has(session.host_id) && stayable.length > 0 ? place(stayable) : null;
     const placement = stays?.kind === "Placed" && stays.evict.length === 0 ? stays : place(admitted);
     const held =
       placement.kind === "Refused" &&
@@ -2422,7 +2424,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     );
     if (placement.kind === "Refused") {
       const healthy = !degradedOnly(placement.hosts);
-      const detail = `no host of your tenant ${healthy ? "has room for" : "is healthy enough to take"} the turn: ${placement.hosts.map(why).join(", ")}`;
+      const reasons = placement.hosts.map(why).join(", ");
+      const detail = healthy
+        ? `no host of your tenant has room for the turn: ${reasons}; ${refusedAction(placement.hosts, "send the turn again")}`
+        : `no host of your tenant is healthy enough to take the turn: ${reasons}`;
       await this.failTurn(tenantId, turn.turn_id, healthy ? "PoolExhausted" : "HostDegraded", detail, iso(now));
       return null;
     }

@@ -67,20 +67,21 @@ const gateFirstRelease = (t: TestContext, world: World) => {
   return { reached: reached.promise, open: gate.resolve };
 };
 
-const gateFirstHostsRead = (t: TestContext, world: World) => {
+const gateFirstHostEntry = (t: TestContext, world: World, caller: RegExp) => {
   const reached = withResolvers();
   const gate = withResolvers();
   const prepare = world.db.prepare.bind(world.db);
   let gated = false;
   t.mock.method(world.db, "prepare", (query: string) => {
     const statement = prepare(query);
-    if (gated || !query.includes("FROM hosts WHERE tenant_id = ? ORDER BY")) return statement;
+    if (gated || !query.includes("FROM hosts WHERE tenant_id = ? AND host_id = ?")) return statement;
+    if (!caller.test(new Error().stack ?? "")) return statement;
     gated = true;
-    const all = statement.all.bind(statement);
-    statement.all = async () => {
+    const first = statement.first.bind(statement);
+    statement.first = async (column?: string) => {
       reached.resolve();
       await gate.promise;
-      return all();
+      return first(column);
     };
     return statement;
   });
@@ -212,47 +213,80 @@ test("a percentage decrease committed while a held turn's placement reads the re
   assert.equal(TurnSchema.parse(await read.json()).state, "Offered");
 });
 
-test("a heartbeat and a raise racing for one held turn send it one TurnOffer", async (t) => {
-  const { world, host, held } = await heldOnFullHost(t, 0, 30000);
-  const release = gateFirstHostsRead(t, world);
+test("a heartbeat and a raise racing for one turn waiting on an eviction send it one TurnOffer", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const usage = { ...DEFAULT_USAGE, memoryBudgetMib: 4000 };
+  const host = await world.online(world.owner, "host-1", { protocolVersion: 43, usage });
+  const zeroed = await world.fetch(
+    world.owner,
+    "PATCH",
+    `/v1/hosts/${host.hostId}`,
+    JSON.stringify({ memoryOversubscriptionPercent: 0 }),
+  );
+  assert.equal(zeroed.status, 200);
+  await world.startSession({ prompt: "keep work on the box", tags: [] });
+  const idle = host.takeOffer();
+  await host.claims(idle);
+  await host.finishes(idle);
+  host.report({ memoryHeldMib: 2048 });
+  await host.beats();
+  const waiting = await world.startSession({ prompt: "needs the room", tags: [] });
+  host.take("BoxTeardown");
+  await host.dropsIdleBox(idle);
+  assert.equal(host.holds("TurnOffer"), false);
+
+  const entry = gateFirstHostEntry(t, world, /\.offerRoomed \(/);
   const offered = arrives(t, host, "TurnOffer");
-  let raised: Promise<Response> | undefined;
+  const raised = patchRequest(world, host.hostId, 25);
   try {
-    raised = patchRequest(world, host.hostId, 25);
-    await release.reached;
-    host.report({ memoryHeldMib: 29000 });
+    await entry.reached;
+    host.report({ memoryHeldMib: 0 });
     await offered;
   } finally {
-    release.open();
+    entry.open();
   }
   assert.equal((await raised).status, 200);
   await world.settle();
-  assert.equal(host.takeOffer().turnId, held.turnId);
-  assert.equal(host.holds("TurnOffer"), false);
+  assert.deepEqual(
+    host.received("TurnOffer").map((offer) => offer.type === "TurnOffer" && offer.sessionId),
+    [waiting.sessionId],
+  );
 });
 
-test("two dispatches racing for one waiting setup send one offer and never move it after the claim", async (t) => {
+test("a setup moved by a heartbeat while the old host's dispatch waits is offered only by its new host", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const usage = { ...DEFAULT_USAGE, memoryBudgetMib: 6000 };
   const small = await world.online(world.owner, "small", { protocolVersion: 43, usage });
   const busy = await world.online(world.owner, "busy", {
     protocolVersion: 43,
-    usage: { ...DEFAULT_USAGE, memoryHeldMib: 37500 },
+    usage: { ...usage, memoryHeldMib: 6000 },
   });
-  const zeroed = await world.fetch(
-    world.owner,
-    "PATCH",
-    `/v1/hosts/${small.hostId}`,
-    JSON.stringify({ memoryOversubscriptionPercent: 0 }),
-  );
-  assert.equal(zeroed.status, 200);
-  await world.startSession({ prompt: "keep work on the box", tags: [] });
-  const idle = small.takeOffer();
-  await small.claims(idle);
-  await small.finishes(idle);
+  for (const host of [small, busy]) {
+    const zeroed = await world.fetch(
+      world.owner,
+      "PATCH",
+      `/v1/hosts/${host.hostId}`,
+      JSON.stringify({ memoryOversubscriptionPercent: 0 }),
+    );
+    assert.equal(zeroed.status, 200);
+  }
+  await world.startSession({ prompt: "keep work on small", tags: [] });
+  const onSmall = small.takeOffer();
+  await small.claims(onSmall);
+  await small.finishes(onSmall);
   small.report({ memoryHeldMib: 2048 });
   await small.beats();
+  await world.passes(1);
+  busy.report({ memoryHeldMib: 0 });
+  await busy.beats();
+  await world.startSession({ prompt: "keep work on busy", tags: [] });
+  const onBusy = busy.takeOffer();
+  await busy.claims(onBusy);
+  await busy.finishes(onBusy);
+  busy.report({ memoryHeldMib: 2048 });
+  await busy.beats();
   const created = await world.fetch(
     world.owner,
     "POST",
@@ -264,22 +298,30 @@ test("two dispatches racing for one waiting setup send one offer and never move 
   assert.equal(started.status, 200, await started.clone().text());
   const { claudeSetupId } = ClaudeSetupSchema.parse(await started.json());
   small.take("BoxTeardown");
-  await small.dropsIdleBox(idle);
+  await small.dropsIdleBox(onSmall);
+  assert.equal(small.holds("ClaudeSetupBoxOffer"), false);
+
+  const entry = gateFirstHostEntry(t, world, /\.offerRoomedSetup \(/);
+  const evicting = arrives(t, busy, "BoxTeardown");
+  const raised = patchRequest(world, small.hostId, 1);
+  try {
+    await entry.reached;
+    small.report({ memoryHeldMib: 2048 });
+    await evicting;
+  } finally {
+    entry.open();
+  }
+  assert.equal((await raised).status, 200);
+  await world.settle();
+  busy.take("BoxTeardown");
+  await busy.dropsIdleBox(onBusy);
   busy.report({ memoryHeldMib: 0 });
   await busy.beats();
   assert.equal(small.holds("ClaudeSetupBoxOffer"), false);
-
-  const release = gateFirstHostsRead(t, world);
-  try {
-    small.report({ memoryHeldMib: 2048 });
-    await release.reached;
-    assert.equal((await patchRequest(world, small.hostId, 25)).status, 200);
-  } finally {
-    release.open();
-  }
-  await world.settle();
-  assert.equal(small.received("ClaudeSetupBoxOffer").length, 1);
-  assert.equal(busy.holds("ClaudeSetupBoxOffer"), false);
+  assert.deepEqual(
+    busy.received("ClaudeSetupBoxOffer").map((offer) => offer.type === "ClaudeSetupBoxOffer" && offer.claudeSetupId),
+    [claudeSetupId],
+  );
   const read = await world.fetch(world.owner, "GET", `/v1/claude-setups/${claudeSetupId}`);
   assert.equal(ClaudeSetupSchema.parse(await read.json()).status.state, "Starting");
 });

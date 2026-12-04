@@ -46,8 +46,16 @@ export const oversubscribes = (channelProtocol: number): boolean => channelProto
 export const admissionBudgetMib = ({ memoryBudgetMib, channelProtocol }: ReportedHostUsage, percent: number): number =>
   oversubscribes(channelProtocol) ? Math.floor((memoryBudgetMib * (100 + percent)) / 100) : memoryBudgetMib;
 
-export const memoryAction = (usages: readonly ReportedHostUsage[], retry: string): string =>
-  `wait for a box to end, ${usages.some(({ channelProtocol }) => oversubscribes(channelProtocol)) ? "raise the host's memoryOversubscriptionPercent, " : ""}lower the persona's boxMemoryMib, or enrol another host, then ${retry}`;
+export const memoryAction = (usages: readonly ReportedHostUsage[], box: "Session" | "Setup", retry: string): string =>
+  `wait for a box to end, ${usages.some(({ channelProtocol }) => oversubscribes(channelProtocol)) ? "raise the host's memoryOversubscriptionPercent, " : ""}${box === "Session" ? "lower the persona's boxMemoryMib, " : ""}or enrol another host, then ${retry}`;
+
+export const fullUsages = (hosts: readonly Unplaceable[]): ReportedHostUsage[] =>
+  hosts.flatMap((each) => (each.reason === "MemoryFull" ? [each.usage] : []));
+
+export const refusedAction = (hosts: readonly Unplaceable[], retry: string): string => {
+  const full = fullUsages(hosts);
+  return full.length > 0 ? memoryAction(full, "Session", retry) : retry;
+};
 
 export const reservationLimit = (usage: ReportedHostUsage, percent: number): string => {
   const limit = admissionBudgetMib(usage, percent);
