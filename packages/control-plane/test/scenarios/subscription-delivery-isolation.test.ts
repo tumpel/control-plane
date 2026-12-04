@@ -2,8 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { SubscriptionSchema, TenantEventSchema } from "@tumpel/schemas";
 import { z } from "zod";
-import { DEFAULT_USAGE } from "./harness/supervisor.ts";
-import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
+import { World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
 
 test("a rejected host send preserves refusal signals and lets another Foreman claim its delivery", async (t) => {
@@ -15,11 +14,16 @@ test("a rejected host send preserves refusal signals and lets another Foreman cl
   await firstHost.finishes(first.offer);
   const crew = await startBox(world, firstHost, personaId, "build the work", "Warm");
   await firstHost.finishes(crew.offer);
-  firstHost.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib });
+  const box = Number(
+    world.tenantSql().exec("SELECT box_memory_mib FROM personas WHERE persona_id = ?", personaId).one().box_memory_mib,
+  );
+  firstHost.report({ memoryBudgetMib: 2 * box });
   await world.settle();
   const secondHost = await world.hostOnline("host-2");
   const second = await startBox(world, secondHost, personaId, "plan the second work", "Warm");
   await secondHost.finishes(second.offer);
+  secondHost.report({ memoryBudgetMib: box });
+  await world.settle();
 
   const subscription = {
     prompt: "Continue the work",
@@ -51,18 +55,19 @@ test("a rejected host send preserves refusal signals and lets another Foreman cl
     return Promise.reject(injected);
   });
 
-  assert.deepEqual(
-    world.tenantOperations().recordStartRefusal({
-      tenantId: TENANT_ID,
+  const refused = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/sessions",
+    JSON.stringify({
       personaId,
+      repository: "https://github.com/acme/app",
       model: "opus",
-      refusal: { code: "PoolExhausted", detail: "The host has no room." },
-      caller: { kind: "Person", principalId: PRINCIPAL_ID },
-      requestedTags: ["crew:x"],
-      now: Date.now(),
+      prompt: "build more work",
+      tags: ["crew:x"],
     }),
-    { kind: "Recorded" },
   );
+  assert.equal(refused.status, 409, await refused.clone().text());
   const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${crew.session.sessionId}/archive`);
   assert.equal(archived.status, 200, await archived.clone().text());
   patched.mock.restore();

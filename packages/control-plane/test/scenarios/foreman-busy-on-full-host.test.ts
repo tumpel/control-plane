@@ -39,7 +39,7 @@ const foremanBusyOnFullHost = async (t: TestContext) => {
     assert.deepEqual(
       await world.call("recordStartRefusal", {
         tenantId: TENANT_ID,
-        refusal: { code: "PoolExhausted", detail: "The host has no room." },
+        refusal: { code: "NoCredential", detail: "The persona has no credential." },
         caller: { kind: "Turn", sessionId: caller.sessionId, turnId: caller.turnId },
         personaId,
         model: "opus",

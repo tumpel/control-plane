@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
 import { ProblemSchema, SubscriptionSchema, TenantEventSchema } from "@tumpel/schemas";
-import { TENANT_ID, World } from "./harness/world.ts";
+import { World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
 
 const day = 24 * 60 * 60 * 1000;
@@ -49,19 +49,25 @@ const fixture = async (t: TestContext) => {
         )
         .one().event_id,
     );
+  const box = Number(
+    sql.exec("SELECT box_memory_mib FROM personas WHERE persona_id = ?", personaId).one().box_memory_mib,
+  );
+  host.report({ memoryBudgetMib: 2 * box });
+  await world.settle();
   const refuse = async (): Promise<number> => {
-    assert.deepEqual(
-      await world.call("recordStartRefusal", {
-        tenantId: TENANT_ID,
-        refusal: { code: "PoolExhausted", detail: "The host has no room." },
-        caller: { kind: "Turn", sessionId: foreman.session.sessionId, turnId: foreman.offer.turnId },
+    const refused = await world.fetch(
+      world.owner,
+      "POST",
+      "/v1/sessions",
+      JSON.stringify({
         personaId,
+        repository: "https://github.com/acme/app",
         model: "opus",
-        requestedTags: ["crew:x"],
-        now: Date.now(),
+        prompt: "build more work",
+        tags: ["crew:x"],
       }),
-      { kind: "Recorded" },
     );
+    assert.equal(refused.status, 409, await refused.clone().text());
     return latest("StartRefused");
   };
   const delivery = () => {

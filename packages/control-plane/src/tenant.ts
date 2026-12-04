@@ -42,7 +42,7 @@ import {
   storedKeys,
   type UnreadableSecretSet,
 } from "./secret-members.ts";
-import { checkStart } from "./sessions.ts";
+import { checkStart, startRefusal, stranded, unplaced } from "./sessions.ts";
 import {
   recordSupervisorUpdate,
   type SupervisorUpdateMessage,
@@ -59,7 +59,7 @@ import {
 import { TenantConnectors } from "./tenant-connectors.ts";
 import { appendEvent, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
-import { memberRows, SESSION_TAG_LIMIT, sealContext } from "./tenant-sessions";
+import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, type StartRefusedBy, sealContext } from "./tenant-sessions";
 import { type SavedCounter, UsageMeter } from "./usage-meter.ts";
 import { webhookSenderName } from "./webhook-sender.ts";
 
@@ -300,10 +300,54 @@ export class Tenant extends TenantConnectors {
   }: TenantInput<"recordStartRefusal">): z.infer<typeof RecordStartRefusalResultSchema> {
     const crewTags = this.startTags(caller, requestedTags);
     if (crewTags.length > SESSION_TAG_LIMIT) return { kind: "TagsOverLimit", tagCount: crewTags.length };
-    this.ctx.storage.transactionSync(() =>
-      this.appendEvent({ event: "StartRefused", operation: "Start", refusal, personaId, model, caller, crewTags }, now),
+    this.recordRefused(
+      { event: "StartRefused", operation: "Start", refusal, personaId, model, caller, crewTags },
+      null,
+      now,
     );
     return { kind: "Recorded" };
+  }
+
+  private startRefused(input: TenantInput<"startSession">["input"], now: number): StartRefusedBy {
+    return (launch, hosts, crewTags) => {
+      const { startedBy: caller, start } = input;
+      if (caller.kind !== "Person" && caller.kind !== "Turn")
+        throw new Error(`the start operation serves people and turns, and this start came from a ${caller.kind}`);
+      const { problem } = unplaced(hosts, "start again");
+      const refusal = startRefusal(problem.code, problem.detail);
+      const { personaId, model } = start;
+      this.recordRefused(
+        { event: "StartRefused", operation: "Start", refusal, personaId, model, caller, crewTags },
+        launch,
+        now,
+      );
+    };
+  }
+
+  private sendRefused(
+    caller: TenantInput<"sendTurn">["caller"],
+    hosts: TenantInput<"sendTurn">["hosts"],
+    now: number,
+  ): SendRefusedBy {
+    return (launch, session, refused) => {
+      const record = ({ code, detail }: { code: Parameters<typeof startRefusal>[0]; detail: string }): void => {
+        const crewTags = this.ctx.storage.sql
+          .exec<{ tag: string }>("SELECT tag FROM session_tags WHERE session_id = ? ORDER BY tag", session.session_id)
+          .toArray()
+          .map((row) => row.tag);
+        const { persona_id: personaId, model } = session;
+        const refusal = startRefusal(code, detail);
+        this.recordRefused(
+          { event: "StartRefused", operation: "Send", refusal, personaId, model, caller, crewTags },
+          launch,
+          now,
+        );
+      };
+      if (refused.kind === "Unplaced") return record(unplaced(refused.hosts, "send the turn again").problem);
+      if (!("hostId" in launch))
+        throw new Error(`stranded send of session ${session.session_id} came without its host`);
+      record(stranded({ sessionId: session.session_id, hostId: launch.hostId }, hosts, refused.missingTurnIds).problem);
+    };
   }
 
   private async recordSendRefusal({
@@ -316,8 +360,10 @@ export class Tenant extends TenantConnectors {
     const session = await this.readSession(tenantId, sessionId);
     if (session === null) return { kind: "NotFound" };
     const { personaId, model, tags: crewTags } = session;
-    this.ctx.storage.transactionSync(() =>
-      this.appendEvent({ event: "StartRefused", operation: "Send", refusal, personaId, model, caller, crewTags }, now),
+    this.recordRefused(
+      { event: "StartRefused", operation: "Send", refusal, personaId, model, caller, crewTags },
+      null,
+      now,
     );
     return { kind: "Recorded" };
   }
@@ -519,12 +565,23 @@ export class Tenant extends TenantConnectors {
     repositoryReadToken: async ({ tenantId, personaId, repository, now, permissions }) => ({
       read: await this.repositoryReadToken(tenantId, personaId, repository, now, permissions),
     }),
-    startSession: async ({ tenantId, input, now }) => ({ started: await this.startSession(tenantId, input, now) }),
+    startSession: async ({ tenantId, input, now }) => ({
+      started: await this.startSession(tenantId, input, now, this.startRefused(input, now)),
+    }),
     startSessionFromIssue: async ({ tenantId, input, issue, now }) => ({
-      started: await this.startSessionFromIssue(tenantId, input, issue, now),
+      started: await this.startSessionFromIssue(tenantId, input, issue, now, this.startRefused(input, now)),
     }),
     sendTurn: async ({ tenantId, sessionId, send, caller, hosts, now }) => ({
-      sent: await this.sendTurn(tenantId, sessionId, send, caller, hosts, now),
+      sent: await this.sendTurn(
+        tenantId,
+        sessionId,
+        send,
+        caller,
+        hosts,
+        now,
+        null,
+        this.sendRefused(caller, hosts, now),
+      ),
     }),
     stopSession: async ({ tenantId, sessionId, cancelledBy, now }) => ({
       stopped: await this.stopSession(tenantId, sessionId, cancelledBy, now),
@@ -638,8 +695,8 @@ export class Tenant extends TenantConnectors {
       await this.failUnheldClaudeSetups(hostId, input.heldClaudeSetupIds, now);
       return {};
     },
-    hostAdmissionRaised: async ({ tenantId, hostId, now }) => {
-      await this.hostAdmissionRaised(tenantId, hostId, now);
+    hostAdmissionRaised: async ({ tenantId, hostId }) => {
+      await this.hostAdmissionRaised(tenantId, hostId);
       return {};
     },
     forgetHostUsage: async ({ hostId }) => {
