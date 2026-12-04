@@ -103,6 +103,7 @@ import {
   type ImageAvailability,
   memoryAction,
   oversubscribes,
+  type Placement,
   placeSession,
   pressureOn,
   type ReportedHostUsage,
@@ -1453,7 +1454,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private async offer(tenantId: string, session: SessionRow, turn: TurnRow): Promise<void> {
-    if (this.pressedUsage(tenantId, session.host_id) !== null) return;
     const prompt = this.ctx.storage.transactionSync(() => {
       const { rowsWritten } = this.ctx.storage.sql.exec(
         "UPDATE turns SET offer_sent = 1, unheld_heartbeats = 0 WHERE turn_id = ? AND state = 'Offered' AND offer_sent = 0",
@@ -1659,7 +1659,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       );
     const stays = place(hosts.filter((host) => host.hostId === session.host_id && host.state === "Online"));
     const placement = stays.kind === "Placed" && stays.evict.length === 0 ? stays : place(hosts);
-    if (placement.kind === "Refused" && this.fitsSomeHost(hosts, usages, image.image, boxSizeOf(session))) return;
+    if (this.holdsTurn(session, turn, placement, hosts, usages, image.image, now)) return;
     if (placement.kind === "Refused") {
       const detail = `no host of your tenant can ever take this box: ${placement.hosts.map(why).join(", ")}; ${refusedAction(placement.hosts, "send the turn again")}`;
       return this.failTurn(tenantId, turnId, "PoolExhausted", detail, iso(now), "Stopped");
@@ -1699,6 +1699,26 @@ export abstract class TenantSessions extends DurableObject<Env> {
       tried.add(head.turn_id);
       await this.runQueued(tenantId, head.turn_id);
     }
+  }
+
+  private holdsTurn(
+    session: SessionRow,
+    turn: TurnRow,
+    placement: Placement,
+    hosts: HostRecord[],
+    usages: ReportedHostUsage[],
+    image: ImageAvailability,
+    now: number,
+  ): boolean {
+    if (placement.kind !== "Refused" || !this.fitsSomeHost(hosts, usages, image, boxSizeOf(session))) return false;
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        "UPDATE turns SET offer_sent = 0, unheld_heartbeats = 0 WHERE turn_id = ? AND offer_sent = 1",
+        turn.turn_id,
+      );
+      if (session.state !== "Stopped") this.setSessionState(session.session_id, "Stopped", now);
+    });
+    return true;
   }
 
   private fitsSomeHost(
@@ -1755,7 +1775,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (turn === null || session === null)
         throw new Error(`turn ${waiting.turn_id} vanished while it waited for room`);
       const [usage] = this.hostUsageWithout(tenantId, session.session_id, hostId);
-      if (usage === undefined || pressureOn(usage) !== null) return released;
+      if (usage === undefined) return released;
       const box = boxSizeOf(session);
       const short = shortOf(usage, host.memoryOversubscriptionPercent, box);
       if (short === null) {
@@ -2231,9 +2251,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return this.hostUsageWithout(tenantId, null, null);
   }
 
-  private pressedUsage(tenantId: string, hostId: string): ReportedHostUsage | null {
-    const [usage] = this.hostUsageWithout(tenantId, null, hostId);
-    return usage !== undefined && pressureOn(usage) !== null ? usage : null;
+  protected underPressure(hostId: string): boolean {
+    const heard = this.hostHeadroom(hostId);
+    return heard !== undefined && pressureOn(heard) !== null;
   }
 
   private hostUsageWithout(tenantId: string, sessionId: string | null, hostId: string | null): ReportedHostUsage[] {
@@ -2562,8 +2582,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const home = hosts.find((host) => host.hostId === session.host_id && host.state !== "Revoked");
     const online = home !== undefined && !this.becamePresent(this.hostHeadroom(session.host_id), now);
     if (online && session.state !== "Stopped") {
-      const usage = this.pressedUsage(tenantId, session.host_id);
-      if (usage !== null) {
+      if (this.underPressure(session.host_id)) {
+        const [usage] = this.hostUsageWithout(tenantId, null, session.host_id);
+        if (usage === undefined) throw new Error(`host ${session.host_id} is under pressure with no report`);
         const pressed: Extract<Sent, { kind: "Unplaced" }> = {
           kind: "Unplaced",
           hosts: [{ kind: "Unplaceable", host: home, reason: "UnderPressure", usage }],
@@ -2645,24 +2666,17 @@ export abstract class TenantSessions extends DurableObject<Env> {
       (host) =>
         host.hostId !== session.host_id && movable && (!prebuild || host.architecture === PREBUILD_ARCHITECTURE),
     );
+    const usages = this.listHostUsage(tenantId);
     const placement = placeSession(
       hosts,
-      this.listHostUsage(tenantId),
+      usages,
       image.image,
       boxSizeOf(session),
       this.heldBoxes().filter((each) => each.sessionId !== session.session_id),
       now - presenceGraceMs(settingsOf(this.env)),
     );
+    if (this.holdsTurn(session, turn, placement, hosts, usages, image.image, now)) return null;
     if (placement.kind === "Refused") {
-      const pressed = placement.hosts.find(({ reason }) => reason === "UnderPressure");
-      if (pressed !== undefined) {
-        this.moveTurn(session, turn, from, pressed.host, now);
-        this.ctx.storage.sql.exec(
-          "UPDATE turns SET offer_sent = 0, unheld_heartbeats = 0 WHERE turn_id = ?",
-          turn.turn_id,
-        );
-        return null;
-      }
       const healthy = !degradedOnly(placement.hosts);
       const reasons = placement.hosts.map(why).join(", ");
       const detail = healthy
@@ -2671,34 +2685,31 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.failTurn(tenantId, turn.turn_id, healthy ? "PoolExhausted" : "HostDegraded", detail, iso(now));
       return null;
     }
-    const moved = this.moveTurn(session, turn, from, placement.host, now);
-    if (placement.evict.length > 0) return this.evictFirst(tenantId, moved, turn, placement.evict);
-    const offer = await this.armOffer(tenantId, moved, turn);
-    if (offer === null) return null;
-    return { hostId: moved.host_id, offer };
-  }
-
-  private moveTurn(session: SessionRow, turn: TurnRow, from: string, host: HostRecord, now: number): SessionRow {
+    const hostId = placement.host.hostId;
     const boxId = crypto.randomUUID();
-    this.settleSnapshotRequests(session, from, host.name, iso(now));
+    this.settleSnapshotRequests(session, from, placement.host.name, iso(now));
     const sql = this.ctx.storage.sql;
     this.ctx.storage.transactionSync(() => {
       sql.exec(
         "UPDATE sessions SET host_id = ?, box_id = ?, updated_at = ? WHERE session_id = ?",
-        host.hostId,
+        hostId,
         boxId,
         now,
         session.session_id,
       );
       sql.exec(
         "UPDATE turns SET host_id = ?, box_id = ?, updated_at = ? WHERE turn_id = ?",
-        host.hostId,
+        hostId,
         boxId,
         now,
         turn.turn_id,
       );
     });
-    return { ...session, host_id: host.hostId, box_id: boxId };
+    const moved = { ...session, host_id: hostId, box_id: boxId };
+    if (placement.evict.length > 0) return this.evictFirst(tenantId, moved, turn, placement.evict);
+    const offer = await this.armOffer(tenantId, moved, turn);
+    if (offer === null) return null;
+    return { hostId, offer };
   }
 
   private async evictFirst(tenantId: string, session: SessionRow, turn: TurnRow, victims: HeldBox[]): Promise<null> {
@@ -3606,6 +3617,22 @@ export abstract class TenantSessions extends DurableObject<Env> {
         : null;
     const personaFiles = inbox === null ? files : inbox.personaFiles;
     if (inbox !== null) connectors.push(inbox.connector);
+    if (this.underPressure(hostId)) {
+      this.ctx.storage.transactionSync(() => {
+        const sql = this.ctx.storage.sql;
+        sql.exec("UPDATE turns SET offer_sent = 0 WHERE turn_id = ? AND state = 'Offered'", turnId);
+        sql.exec(
+          `UPDATE sessions SET state = 'Idle', updated_at = ?1 WHERE session_id = ?2 AND state = 'Running' AND box_id = ?3
+            AND EXISTS (SELECT 1 FROM turns e WHERE e.session_id = ?2 AND e.box_id = ?3
+              AND (e.created_at, e.rowid) < (SELECT created_at, rowid FROM turns WHERE turn_id = ?4))`,
+          now,
+          session.session_id,
+          turn.box_id,
+          turnId,
+        );
+      });
+      return { kind: "Withdrawn" };
+    }
     return {
       kind: "Ready",
       credential: {
