@@ -1039,11 +1039,40 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return { kind: "Composed", prompt };
   }
 
-  private fold(harness: string, head: TurnRow, now: number): OfferedPrompt {
+  private fold(harness: string, head: TurnRow, waiting: boolean): OfferedPrompt {
     const sql = this.ctx.storage.sql;
+    const now = Date.now();
     const detail = `This prompt was folded into turn ${head.turn_id}, which runs it with the prompts queued beside it. Read turn ${head.turn_id} for the outcome.`;
+    const recorded = sql
+      .exec<{ turn_id: string }>(
+        `SELECT f.turn_id FROM turn_folds AS f JOIN turns AS t USING (turn_id)
+        WHERE f.head_turn_id = ? ORDER BY t.created_at, t.rowid`,
+        head.turn_id,
+      )
+      .toArray();
+    let at = 0;
+    let kept = 0;
     let behind = head.turn_id;
-    return this.foldedPrompt(harness, head, () => {
+    const prompt = this.foldedPrompt(harness, head, () => {
+      const folded = recorded[at];
+      at += 1;
+      if (folded !== undefined) {
+        const turn = this.turnRow(folded.turn_id);
+        if (turn === null)
+          throw new Error(`turn ${folded.turn_id} was folded into turn ${head.turn_id} and has no row`);
+        return {
+          fragment: {
+            turnId: turn.turn_id,
+            source: this.promptSource(turn.turn_id),
+            prompt: turn.prompt,
+            goal: turn.goal,
+          },
+          accept: () => {
+            kept += 1;
+          },
+        };
+      }
+      if (!waiting) return null;
       const [row] = sql
         .exec<{ turn_id: string }>(
           `SELECT turn_id FROM turns WHERE session_id = ?1 AND state = 'Offered' AND offer_sent = 0
@@ -1072,6 +1101,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
         },
       };
     });
+    if (prompt.kind === "Composed" && kept < recorded.length)
+      throw new Error(`turn ${head.turn_id} no longer fits the prompts folded into it`);
+    return prompt;
   }
 
   private sessionEntered(sessionId: string, state: SessionState, now: number): void {
@@ -1387,7 +1419,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         "UPDATE turns SET offer_sent = 1, unheld_heartbeats = 0 WHERE turn_id = ? AND offer_sent = 0",
         turn.turn_id,
       ).rowsWritten;
-      return flipped > 0 ? this.fold(session.harness, turn, Date.now()) : this.recordedPrompt(session.harness, turn);
+      return this.fold(session.harness, turn, flipped > 0);
     });
     const offer = await this.composeOffer(tenantId, session, turn, prompt);
     if (offer === null) return;
@@ -1723,7 +1755,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     tenantId: string,
     session: SessionRow,
     turn: TurnRow,
-    prompt: OfferedPrompt = this.recordedPrompt(session.harness, turn),
+    prompt: OfferedPrompt = this.fold(session.harness, turn, false),
   ): Promise<StoredTurnOffer | null> {
     const composed = this.offerMessage(session, turn, prompt);
     if (composed.kind === "Composed") return composed.offer;
@@ -1736,34 +1768,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       iso(Date.now()),
     );
     return null;
-  }
-
-  private recordedPrompt(harness: string, turn: TurnRow): OfferedPrompt {
-    const folds = this.ctx.storage.sql
-      .exec<{ turn_id: string }>(
-        `SELECT f.turn_id FROM turn_folds AS f JOIN turns AS t USING (turn_id)
-        WHERE f.head_turn_id = ? ORDER BY t.created_at, t.rowid`,
-        turn.turn_id,
-      )
-      .toArray();
-    let at = 0;
-    let accepted = 0;
-    const prompt = this.foldedPrompt(harness, turn, () => {
-      const row = folds[at];
-      at += 1;
-      const folded = row === undefined ? null : this.turnRow(row.turn_id);
-      if (folded === null) return null;
-      const source = this.promptSource(folded.turn_id);
-      return {
-        fragment: { turnId: folded.turn_id, source, prompt: folded.prompt, goal: folded.goal },
-        accept: () => {
-          accepted += 1;
-        },
-      };
-    });
-    if (prompt.kind === "Composed" && accepted < folds.length)
-      throw new Error(`turn ${turn.turn_id} no longer fits the prompts folded into it`);
-    return prompt;
   }
 
   private offerMessage(
@@ -3295,9 +3299,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const turn = this.turnRow(turnId);
     const session = turn === null ? null : this.sessionRow(turn.session_id);
     if (turn === null || session === null || turn.state !== "Offered") return { kind: "Withdrawn" };
-    const prompt = this.recordedPrompt(session.harness, turn);
-    if (prompt.kind === "Uncomposable")
-      throw new Error(`turn ${turnId} was offered and then could not be composed: ${prompt.cause}`);
     const entry = catalogEntry(session.harness, session.harness_version);
     if (entry === undefined) {
       const detail = `the session runs ${session.harness} ${session.harness_version}, which left the harness catalog, so no image runs the turn; start a new session on a listed version`;

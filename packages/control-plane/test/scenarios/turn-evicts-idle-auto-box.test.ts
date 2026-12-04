@@ -233,3 +233,80 @@ test("a turn held for an eviction folds nothing, a send behind it stays cancella
     ],
   );
 });
+
+test("a folded head handed over to a host that must evict first adds a late send after its recorded folds, and a late send that does not fit runs next", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const full = await world.online(world.owner, "full", { usage: { ...DEFAULT_USAGE, memoryBudgetMib: BOX } });
+  await world.startSession({ prompt: "idle crew", tags: [] });
+  const crew = full.takeOffer();
+  await full.claims(crew);
+  await full.finishes(crew);
+  const updating = await world.online(world.owner, "updating");
+  const foreman = await world.startSession({ prompt: "plan the epic", tags: [] });
+  const first = updating.takeOffer();
+  await updating.claims(first);
+  await world.passes(1);
+  const head = await world.sendTurn(foreman.sessionId, "ship the release", "the release is out");
+  await world.passes(1);
+  await world.sendTurn(foreman.sessionId, "bump the version");
+  await updating.finishes(first);
+  const offered = updating.takeOffer();
+  assert.equal(offered.turnId, head.turnId);
+
+  await updating.says({
+    type: "TurnFailed",
+    turnId: head.turnId,
+    reason: "HostUpdating",
+    detail: "the supervisor is updating",
+    failedAt: new Date().toISOString(),
+  });
+  assert.deepEqual(full.take("BoxTeardown"), { type: "BoxTeardown", sessionId: crew.sessionId, boxId: crew.boxId });
+  assert.equal(full.holds("TurnOffer"), false, "the turn waits until the evicted box is gone");
+  await world.passes(1);
+  const late = await world.sendTurn(foreman.sessionId, "and tag it");
+  await world.passes(1);
+  const oversized = await world.sendTurn(foreman.sessionId, "x".repeat(4_000));
+
+  await full.dropsIdleBox(crew);
+  const replacement = full.takeOffer();
+  assert.equal(replacement.turnId, head.turnId);
+  const body = offered.prompt.slice(0, offered.prompt.indexOf("\n\nDone when: "));
+  assert.ok(
+    replacement.prompt.startsWith(
+      `${body}\n\n---\n\nPrompt from a send, turn ${late.turnId}:\nand tag it\n\nDone when: `,
+    ),
+    replacement.prompt,
+  );
+  const folded = await world.turn(late.turnId);
+  assert.deepEqual(folded.state === "Failed" ? [folded.reason, folded.detail.includes(head.turnId)] : [folded.state], [
+    "Cancelled",
+    true,
+  ]);
+  assert.equal((await world.turn(oversized.turnId)).state, "Offered");
+
+  const before = Number(world.tenantSql().exec("SELECT MAX(event_id) AS id FROM events").one().id);
+  await full.claims(replacement);
+  const lineSeq =
+    Number(
+      world.tenantSql().exec("SELECT last_line_seq FROM sessions WHERE session_id = ?", replacement.sessionId).one()
+        .last_line_seq,
+    ) + 1;
+  await full.writes(replacement.turnId, lineSeq, ['{"type":"result","subtype":"success","is_error":false}']);
+  await full.says({
+    type: "TurnComplete",
+    turnId: replacement.turnId,
+    lastLineSeq: lineSeq,
+    completedAt: new Date().toISOString(),
+  });
+  await full.answersSnapshot(foreman.sessionId);
+  const ended = world
+    .tenantSql()
+    .exec("SELECT payload FROM events WHERE event_id > ? ORDER BY event_id", before)
+    .toArray()
+    .map((row) => JSON.parse(String(row.payload)) as { event: string; turnId?: string })
+    .filter(({ event }) => event === "TurnCompleted" || event === "TurnFailed")
+    .map(({ event, turnId }) => [event, turnId]);
+  assert.deepEqual(ended, [["TurnCompleted", head.turnId]]);
+  assert.equal(full.takeOffer().turnId, oversized.turnId);
+});

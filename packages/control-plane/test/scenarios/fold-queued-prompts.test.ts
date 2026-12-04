@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ProblemSchema } from "@tumpel/schemas";
-import { World } from "./harness/world.ts";
+import { TENANT_ID, World } from "./harness/world.ts";
 
 const foldedDetail = (head: string): string =>
   `This prompt was folded into turn ${head}, which runs it with the prompts queued beside it. Read turn ${head} for the outcome.`;
@@ -252,4 +252,76 @@ test("a goal head near the limit folds the short send before an oversized delive
   assert.ok(second.length > 0);
   assert.ok(Math.min(...second) > Math.max(...first), "the second batch starts after the first");
   assert.equal(first.length + second.length, 30);
+});
+
+test("a subscription deleted while its delivery rides an unclaimed head leaves the batch in the handed-over prompt, and the head completes", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const updating = await world.hostOnline("updating");
+  const foreman = await world.startSession({ prompt: "plan the epic", tags: ["role:foreman"] });
+  const enabled = await world.fetch(
+    world.owner,
+    "PATCH",
+    `/v1/personas/${foreman.personaId}`,
+    JSON.stringify({ tumpelMcp: true }),
+  );
+  assert.equal(enabled.status, 200);
+  const subscription = await world.subscribe(foreman, {
+    prompt: "hand out the next step",
+    goal: "the epic is merged",
+    events: ["TurnCompleted"],
+    crewTags: ["crew:epic"],
+  });
+  const foremanTurn = updating.takeOffer();
+  await updating.claims(foremanTurn);
+  await world.passes(1);
+  const person = await world.sendTurn(foreman.sessionId, "also bump the version");
+  await world.passes(1);
+  await world.startSession({ prompt: "build part one", tags: ["crew:epic"] });
+  const crewTurn = updating.takeOffer();
+  await updating.claims(crewTurn);
+  await updating.finishes(crewTurn);
+  await updating.finishes(foremanTurn);
+  const head = updating.takeOffer();
+  assert.equal(head.turnId, person.turnId);
+  const delivery = new RegExp(
+    `Prompt from the events of subscription ${subscription.subscriptionId}, turn ([^:]+):`,
+  ).exec(head.prompt)?.[1];
+  if (delivery === undefined) throw new Error(`the offer folds the delivery: ${head.prompt}`);
+  const batch = (await world.turn(delivery)).prompt;
+
+  assert.deepEqual(
+    await world.call("deleteSubscription", {
+      tenantId: TENANT_ID,
+      subscriptionId: subscription.subscriptionId,
+      now: Date.now(),
+    }),
+    { deleted: true },
+  );
+  const replacement = await world.hostOnline("replacement");
+  await updating.says({
+    type: "TurnFailed",
+    turnId: person.turnId,
+    reason: "HostUpdating",
+    detail: "the supervisor is updating",
+    failedAt: new Date().toISOString(),
+  });
+  const handedOver = replacement.takeOffer();
+  assert.equal(handedOver.turnId, person.turnId);
+  assert.ok(handedOver.prompt.includes(`, turn ${delivery}:\n${batch}`), handedOver.prompt);
+  await replacement.claims(handedOver);
+  const lineSeq =
+    Number(
+      world.tenantSql().exec("SELECT last_line_seq FROM sessions WHERE session_id = ?", handedOver.sessionId).one()
+        .last_line_seq,
+    ) + 1;
+  await replacement.writes(handedOver.turnId, lineSeq, ['{"type":"result","subtype":"success","is_error":false}']);
+  await replacement.says({
+    type: "TurnComplete",
+    turnId: handedOver.turnId,
+    lastLineSeq: lineSeq,
+    completedAt: new Date().toISOString(),
+  });
+  await replacement.answersSnapshot(handedOver.sessionId);
+  assert.equal((await world.turn(person.turnId)).state, "Completed");
 });
