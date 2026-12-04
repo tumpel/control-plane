@@ -308,8 +308,8 @@ for (const code of ["PoolExhausted", "HarnessNotInCatalog", "ModelUnsupported"] 
       await world.call("pin", { pin: { harness: "ClaudeCode", harnessVersion: "2.1.1" }, now: Date.now() });
     }
     for (let refused = 1; refused <= 9; refused++) {
-      await refuse(wake.member, refused === 1 && code === "PoolExhausted" ? 13 : 11);
-      assert.equal(deliveries(), 1);
+      await refuse(wake.member, refused === 1 && code === "PoolExhausted" ? 5 : 3);
+      assert.equal(deliveries(), 0);
       assert.equal(counter(), refused);
       await host.finishes(wake.offer);
       assert.deepEqual(

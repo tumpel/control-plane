@@ -1,8 +1,7 @@
--- bulk-data-reviewed: one key per capacity signal a subscription has not yet completed a delivery for
+-- bulk-data-reviewed: one row per subscription holding the event id of its pending capacity signal
 CREATE TABLE subscription_room_signals_next (
-  subscription_id TEXT NOT NULL REFERENCES subscriptions (subscription_id) ON DELETE CASCADE,
-  signal_event_id INTEGER NOT NULL,
-  PRIMARY KEY (subscription_id, signal_event_id)
+  subscription_id TEXT PRIMARY KEY REFERENCES subscriptions (subscription_id) ON DELETE CASCADE,
+  signal_event_id INTEGER NOT NULL
 );
 INSERT INTO subscription_room_signals_next (subscription_id, signal_event_id)
   SELECT subscription_id, signal_event_id FROM subscription_room_signals;

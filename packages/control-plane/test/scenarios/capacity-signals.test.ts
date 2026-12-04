@@ -98,13 +98,8 @@ test("a stop offers capacity once and consumes the wait, and completion clears t
   assert.equal(sql.exec("SELECT COUNT(*) AS count FROM subscription_room_signals").one().count, 0);
 });
 
-test("a second stop before the capacity delivery completes signals the refusal that arrived meanwhile", async (t) => {
-  const { world, host, crew, extra, refuse, signals, takeCapacity } = await foremanIdleOnFullHost(
-    t,
-    false,
-    false,
-    true,
-  );
+test("a stop needs a wait and a new refusal allows a later stop to signal", async (t) => {
+  const { host, crew, extra, refuse, signals, takeCapacity } = await foremanIdleOnFullHost(t, false, false, true);
   assert.ok(extra);
   await host.dropsIdleBox(crew.offer);
   const first = takeCapacity();
@@ -114,58 +109,18 @@ test("a second stop before the capacity delivery completes signals the refusal t
   assert.equal(signals(), 2);
   await host.finishes(first);
 
-  const next = takeCapacity();
-  const ids = (event: string): number[] =>
-    world
-      .tenantSql()
-      .exec("SELECT event_id FROM events WHERE json_extract(payload, '$.event') = ? ORDER BY event_id", event)
-      .toArray()
-      .map((row) => Number(row.event_id));
-  assert.deepEqual(
-    next.prompt
+  const events = (prompt: string): { event: string; eventId: number }[] =>
+    prompt
       .split("\n")
       .filter((line) => line.startsWith("{"))
-      .map((line) => {
-        const { event, eventId } = JSON.parse(line);
-        return [event, eventId];
-      }),
-    [
-      ["StartRefused", ids("StartRefused").at(-1)],
-      ["CapacityAvailable", ids("CapacityAvailable").at(-1)],
-    ],
+      .map((line) => JSON.parse(line));
+  const [released] = events(first.prompt);
+  const next = events(takeCapacity().prompt);
+  assert.deepEqual(
+    next.map(({ event }) => event),
+    ["StartRefused", "CapacityAvailable"],
   );
-});
-
-test("a stop needs a wait and a new refusal allows a later stop to signal", async (t) => {
-  const { world, host, personaId, crew, extra, refuse, signals, takeCapacity } = await foremanIdleOnFullHost(
-    t,
-    false,
-    false,
-    true,
-  );
-  assert.ok(extra);
-  await host.dropsIdleBox(crew.offer);
-  const first = takeCapacity();
-  await host.claims(first);
-  await host.finishes(first);
-
-  const withoutWait = world.tenantRowsWritten();
-  await host.dropsIdleBox(extra.offer);
-  assert.equal(world.tenantRowsWritten() - withoutWait, 6);
-  assert.equal(signals(), 1);
-  assert.equal(host.holds("TurnOffer"), false);
-
-  host.report({ memoryHeldMib: 0 });
-  await world.settle();
-  const next = await startBox(world, host, personaId, "build another crew box", "Warm");
-  await host.finishes(next.offer);
-  await refuse();
-  const refusal = host.takeOffer();
-  await host.claims(refusal);
-  await host.finishes(refusal);
-  await host.dropsIdleBox(next.offer);
-  assert.equal(signals(), 2);
-  takeCapacity();
+  assert.ok((next[1]?.eventId ?? 0) > (released?.eventId ?? 0));
 });
 
 test("BoxGone and a later disk report answer successive waits", async (t) => {

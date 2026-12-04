@@ -226,9 +226,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
           now,
           subscriptionId,
         );
-        if (this.undelivered(subscriptionId) && !this.deliveryInFlight(subscriptionId)) {
-          this.ensureDelivery(subscriptionId, now);
-        }
+        this.deliverIfDue(subscriptionId, now);
       });
     }
     return { kind: "Changed", subscription: this.presentSubscription(tenantId, subscriptionId) };
@@ -334,16 +332,14 @@ export abstract class TenantSubscriptions extends TenantSessions {
     }
     if (event.event === "CapacityAvailable") {
       const db = durableDb(this.ctx.storage, {});
-      const waits = db.all<{ subscription_id: string; active: number }>(
+      const signaled = db.all<{ subscription_id: string }>(
         query`INSERT INTO subscription_room_signals (subscription_id, signal_event_id)
-          SELECT subscription_id, ${eventId} FROM subscription_room_waits
-          RETURNING subscription_id, EXISTS (SELECT 1 FROM subscription_actives AS a
-            WHERE a.subscription_id = subscription_room_signals.subscription_id) AS active`,
+          SELECT subscription_id, ${eventId} FROM subscription_room_waits WHERE true
+          ON CONFLICT (subscription_id) DO UPDATE SET signal_event_id = excluded.signal_event_id
+          RETURNING subscription_id`,
       );
       db.run(query`DELETE FROM subscription_room_waits`);
-      for (const wait of waits) {
-        if (wait.active === 1) this.ensureDelivery(wait.subscription_id, now);
-      }
+      for (const { subscription_id: subscriptionId } of signaled) this.deliverIfDue(subscriptionId, now);
       return eventId;
     }
     if (!("sessionId" in event)) return eventId;
@@ -385,7 +381,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
         INSERT INTO subscription_room_waits (subscription_id)
         VALUES (${subscriptionId}) ON CONFLICT (subscription_id) DO NOTHING`);
       if (active === 1 && !this.countFailure(subscriptionId, "StartsRefused", now) && listed === 1) {
-        this.ensureDelivery(subscriptionId, now);
+        this.deliverIfDue(subscriptionId, now);
       }
     }
   }
@@ -454,9 +450,6 @@ export abstract class TenantSubscriptions extends TenantSessions {
       lastEventId,
       turn.turn_id,
     );
-    if (row.state === "Active" && this.undeliveredAfter(subscriptionId, lastEventId)) {
-      this.ensureDelivery(subscriptionId, Date.now());
-    }
     return { kind: "Composed", prompt };
   }
 
@@ -479,49 +472,34 @@ export abstract class TenantSubscriptions extends TenantSessions {
       .toArray();
   }
 
-  private undelivered(subscriptionId: string): boolean {
-    const row = this.subscriptionRow(subscriptionId);
-    return row !== null && this.undeliveredAfter(subscriptionId, row.cursor_event_id);
-  }
-
-  private undeliveredAfter(subscriptionId: string, eventId: number): boolean {
-    return this.ctx.storage.sql.exec(`${MATCHED_EVENTS} LIMIT 1`, subscriptionId, eventId).toArray().length > 0;
-  }
-
-  private deliveryInFlight(subscriptionId: string): boolean {
-    return (
-      this.ctx.storage.sql
-        .exec(
-          `SELECT 1 FROM subscription_turns AS st JOIN turns AS t ON t.turn_id = st.turn_id
-          WHERE st.subscription_id = ? AND t.state IN ('Offered', 'Running')`,
-          subscriptionId,
-        )
-        .toArray().length > 0
-    );
-  }
-
-  private waitingDelivery(subscriptionId: string): string | null {
-    const [row] = this.ctx.storage.sql
-      .exec<{ turn_id: string }>(
-        `SELECT st.turn_id FROM subscription_turns AS st JOIN turns AS t ON t.turn_id = st.turn_id
-        WHERE st.subscription_id = ? AND t.state = 'Offered' AND st.composed = 0`,
-        subscriptionId,
-      )
-      .toArray();
-    return row?.turn_id ?? null;
-  }
-
-  private ensureDelivery(subscriptionId: string, now: number): void {
-    if (this.waitingDelivery(subscriptionId) !== null) return;
+  private deliverIfDue(subscriptionId: string, now: number): void {
     const sql = this.ctx.storage.sql;
     const [row] = sql
-      .exec<{ session_id: string; host_id: string; box_id: string; prompt: string }>(
-        `SELECT s.session_id, x.host_id, x.box_id, s.prompt FROM subscriptions AS s
-        JOIN sessions AS x ON x.session_id = s.session_id WHERE s.subscription_id = ?`,
+      .exec<{
+        session_id: string;
+        host_id: string | null;
+        box_id: string;
+        prompt: string;
+        cursor_event_id: number;
+        saved: number;
+      }>(
+        `SELECT s.session_id, x.host_id, x.box_id, s.prompt, s.cursor_event_id,
+          EXISTS (SELECT 1 FROM subscription_turns AS st WHERE st.subscription_id = s.subscription_id AND st.composed = 1) AS saved
+        FROM subscriptions AS s JOIN subscription_actives AS a ON a.subscription_id = s.subscription_id
+        LEFT JOIN sessions AS x ON x.session_id = s.session_id
+        WHERE s.subscription_id = ? AND NOT EXISTS (SELECT 1 FROM subscription_turns AS st JOIN turns AS t ON t.turn_id = st.turn_id
+          WHERE st.subscription_id = s.subscription_id AND t.state IN ('Offered', 'Running'))`,
         subscriptionId,
       )
       .toArray();
-    if (row === undefined) throw new Error(`subscription ${subscriptionId} lost its session while it queued a turn`);
+    if (row === undefined) return;
+    if (
+      row.saved === 0 &&
+      sql.exec(`${MATCHED_EVENTS} LIMIT 1`, subscriptionId, row.cursor_event_id).toArray().length === 0
+    ) {
+      return;
+    }
+    if (row.host_id === null) throw new Error(`subscription ${subscriptionId} lost its session while it queued a turn`);
     const turn = this.newTurn(row.session_id, row.host_id, row.box_id, { prompt: row.prompt }, now);
     sql.exec("INSERT INTO subscription_turns (turn_id, subscription_id) VALUES (?, ?)", turn.turn_id, subscriptionId);
   }
@@ -642,7 +620,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
       this.pause(row, { kind: "DeliveryFailed", turnId: event.turnId }, now);
       return;
     }
-    if (this.undelivered(subscriptionId)) this.ensureDelivery(subscriptionId, now);
+    this.deliverIfDue(subscriptionId, now);
   }
 
   private matchCrew(event: NewTenantEvent & { sessionId: string }, now: number): void {
@@ -679,7 +657,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
       ) {
         continue;
       }
-      if (crew.listed === 1) this.ensureDelivery(subscriptionId, now);
+      if (crew.listed === 1) this.deliverIfDue(subscriptionId, now);
     }
   }
 
