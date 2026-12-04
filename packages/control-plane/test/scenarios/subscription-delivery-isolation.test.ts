@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { SubscriptionSchema, TenantEventSchema } from "@tumpel/schemas";
 import { z } from "zod";
-import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
 
@@ -15,7 +14,10 @@ test("a rejected host send preserves refusal signals and lets another Foreman cl
   await firstHost.finishes(first.offer);
   const crew = await startBox(world, firstHost, personaId, "build the work", "Warm");
   await firstHost.finishes(crew.offer);
-  firstHost.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib });
+  const box = Number(
+    world.tenantSql().exec("SELECT box_memory_mib FROM personas WHERE persona_id = ?", personaId).one().box_memory_mib,
+  );
+  firstHost.report({ memoryBudgetMib: 2 * box });
   await world.settle();
   const secondHost = await world.hostOnline("host-2");
   const second = await startBox(world, secondHost, personaId, "plan the second work", "Warm");

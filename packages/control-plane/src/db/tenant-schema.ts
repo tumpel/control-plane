@@ -716,6 +716,8 @@ export const subscriptionRoomWaits = sqliteTable("subscription_room_waits", {
   subscriptionId: text("subscription_id")
     .primaryKey()
     .references((): AnySQLiteColumn => subscriptions.subscriptionId, { onDelete: "cascade" }),
+  boxMemoryMib: integer("box_memory_mib").notNull().default(sql`0`),
+  boxDiskMib: integer("box_disk_mib").notNull().default(sql`0`),
 });
 
 export const subscriptionStartsRefusedPauses = sqliteTable("subscription_starts_refused_pauses", {

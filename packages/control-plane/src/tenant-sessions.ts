@@ -1022,11 +1022,17 @@ export abstract class TenantSessions extends DurableObject<Env> {
     else if (state === "Failed") this.appendEvent({ event: "SessionFailed", sessionId }, now);
     else if (state === "Archived") this.appendEvent({ event: "SessionArchived", sessionId }, now);
     else return;
-    if (!this.hasUnsignaledRoomWait()) return;
     const code = sessionFreesRoom(state, state === "Idle" ? this.heldBoxes(sessionId)[0] : undefined);
+    if (code === null) return;
     const session = this.sessionRow(sessionId);
     if (session === null) throw new Error(`session ${sessionId} vanished before its capacity signal`);
-    if (code !== null) this.appendEvent({ event: "CapacityAvailable", hostId: session.host_id, code }, now);
+    this.releaseRoom(session.host_id, code, now);
+  }
+
+  protected sessionBox(sessionId: string): BoxSize {
+    const session = this.sessionRow(sessionId);
+    if (session === null) throw new Error(`session ${sessionId} vanished before its box size was read`);
+    return boxSizeOf(session);
   }
 
   protected personaRow(personaId: string): PersonaRow | null {
@@ -1720,7 +1726,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return turn;
   }
 
-  protected abstract hasUnsignaledRoomWait(): boolean;
+  protected abstract releaseRoom(
+    hostId: string,
+    code: Extract<NewTenantEvent, { event: "CapacityAvailable" }>["code"],
+    now: number,
+  ): void;
 
   protected abstract offerRoomedSetup(tenantId: string, hostId: string, onShort: "Wait" | "Fail"): Promise<void>;
 
@@ -1734,7 +1744,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const after = this.hostHeadroom(hostId);
     if (after === undefined) throw new Error(`host ${hostId} has no committed report`);
     const code = roomFreed(before, after);
-    if (code !== null) this.appendEvent({ event: "CapacityAvailable", hostId, code }, now);
+    if (code !== null) this.releaseRoom(hostId, code, now);
   }
 
   private reportHost(hostId: string, report: HostReport): void {
@@ -1825,12 +1835,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const heard = this.hostHeadroom(hostId);
       const becamePresent = this.becamePresent(heard, report.now);
       if (becamePresent) this.appendEvent({ event: "HostOnline", hostId }, report.now);
-      const waiting = this.hasUnsignaledRoomWait();
       const before = becamePresent ? undefined : heard;
       this.reportHost(hostId, report);
-      if (waiting && before !== undefined) this.headroomChanged(hostId, before, report.now);
-      if (waiting && becamePresent)
-        this.appendEvent({ event: "CapacityAvailable", hostId, code: "NoHostAvailable" }, report.now);
+      if (before !== undefined) this.headroomChanged(hostId, before, report.now);
+      if (becamePresent) this.releaseRoom(hostId, "NoHostAvailable", report.now);
       clearSupersededFailure(this.ctx.storage.sql, hostId);
       return {
         dropped: this.unheldRunningTurns(hostId, heldTurnIds),
@@ -1850,7 +1858,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
   ): Promise<void> {
     const { heldTurnIds, heldSessionIds } = held;
     const { dropped, freed } = this.ctx.storage.transactionSync(() => {
-      const waiting = this.hasUnsignaledRoomWait();
       const before = this.hostHeadroom(hostId);
       const present = this.becamePresent(before, report.now);
       const { rowsWritten } = this.ctx.storage.sql.exec(
@@ -1868,7 +1875,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         report.now,
         HEARD_REFRESH_MS,
       );
-      if (waiting && before !== undefined) this.headroomChanged(hostId, before, report.now);
+      if (before !== undefined && rowsWritten > 0) this.headroomChanged(hostId, before, report.now);
       return {
         dropped: this.judgeHeldTurns(hostId, [...heldTurnIds, ...this.dispatchingOffers]),
         freed: present || (rowsWritten > 0 && this.roomFreedSince(hostId, before)),

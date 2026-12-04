@@ -160,6 +160,16 @@ export const sessionFreesRoom = (
   box: HeldBox | undefined,
 ): "PoolExhausted" | null => (state !== "Idle" || box?.evictable ? "PoolExhausted" : null);
 
+export const roomFor = (usage: ReportedHostUsage, box: BoxSize, held: readonly HeldBox[]): boolean =>
+  usage.reportedHealth === "Healthy" &&
+  shortOf(
+    freeing(
+      usage,
+      held.filter((each) => each.evictable && each.hostId === usage.hostId),
+    ),
+    box,
+  ) === null;
+
 export const roomFreed = (before: HostHeadroom, after: HostHeadroom): "PoolExhausted" | "HostDegraded" | null => {
   if (before.reported_health !== "Healthy" && after.reported_health === "Healthy") return "HostDegraded";
   return rose(after.memory_held_mib, before.memory_held_mib) ||

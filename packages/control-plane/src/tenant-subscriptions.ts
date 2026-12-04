@@ -18,6 +18,7 @@ import {
   deliveryPrompt,
   subscriptionPrompt,
 } from "./delivery-prompt.ts";
+import { type BoxSize, roomFor } from "./placement.ts";
 import { endOfLog, type NewTenantEvent, oldestKept } from "./tenant-events.ts";
 import { type OfferedPrompt, type Session, TenantSessions, type TurnRow } from "./tenant-sessions.ts";
 
@@ -320,22 +321,6 @@ export abstract class TenantSubscriptions extends TenantSessions {
 
   protected override appendEvent(event: NewTenantEvent, now: number): number {
     const eventId = super.appendEvent(event, now);
-    if (event.event === "StartRefused") {
-      this.routeRefusal(eventId, event.refusal.code, now);
-      return eventId;
-    }
-    if (event.event === "CapacityAvailable") {
-      const db = durableDb(this.ctx.storage, {});
-      const signaled = db.all<{ subscription_id: string }>(
-        query`INSERT INTO subscription_room_signals (subscription_id, signal_event_id)
-          SELECT subscription_id, ${eventId} FROM subscription_room_waits WHERE true
-          ON CONFLICT (subscription_id) DO UPDATE SET signal_event_id = excluded.signal_event_id
-          RETURNING subscription_id`,
-      );
-      db.run(query`DELETE FROM subscription_room_waits`);
-      for (const { subscription_id: subscriptionId } of signaled) this.deliverIfDue(subscriptionId, now);
-      return eventId;
-    }
     if (!("sessionId" in event)) return eventId;
     if (event.event === "TurnCompleted" || event.event === "TurnFailed") this.deliveryEnded(event, now);
     if (event.event === "SessionArchived" || event.event === "SessionFailed") {
@@ -346,13 +331,47 @@ export abstract class TenantSubscriptions extends TenantSessions {
     return eventId;
   }
 
-  protected override hasUnsignaledRoomWait(): boolean {
-    return durableDb(this.ctx.storage, {}).get(query`SELECT 1 FROM subscription_room_waits LIMIT 1`) !== undefined;
+  protected override releaseRoom(
+    hostId: string,
+    code: Extract<NewTenantEvent, { event: "CapacityAvailable" }>["code"],
+    now: number,
+  ): void {
+    const db = durableDb(this.ctx.storage, {});
+    const waits = db.all<{ subscription_id: string; session_id: string; box_memory_mib: number; box_disk_mib: number }>(
+      query`SELECT w.subscription_id, s.session_id, w.box_memory_mib, w.box_disk_mib
+        FROM subscription_room_waits AS w JOIN subscriptions AS s ON s.subscription_id = w.subscription_id`,
+    );
+    if (waits.length === 0) return;
+    const tenantId = this.ctx.id.name;
+    if (tenantId === undefined) throw new Error("the tenant Durable Object releases room but has no name");
+    const usage = this.listHostUsage(tenantId).find((each) => each.hostId === hostId);
+    if (usage === undefined) return;
+    const held = this.heldBoxes();
+    const fitting = waits.filter((wait) =>
+      roomFor(
+        usage,
+        { boxMemoryMib: wait.box_memory_mib, boxDiskMib: wait.box_disk_mib },
+        held.filter((box) => box.sessionId !== wait.session_id),
+      ),
+    );
+    if (fitting.length === 0) return;
+    const eventId = this.appendEvent({ event: "CapacityAvailable", hostId, code }, now);
+    const ids = JSON.stringify(fitting.map((wait) => wait.subscription_id));
+    db.run(query`INSERT INTO subscription_room_signals (subscription_id, signal_event_id)
+      SELECT value, ${eventId} FROM json_each(${ids}) WHERE true
+      ON CONFLICT (subscription_id) DO UPDATE SET signal_event_id = excluded.signal_event_id`);
+    db.run(query`DELETE FROM subscription_room_waits WHERE subscription_id IN (SELECT value FROM json_each(${ids}))`);
+    for (const { subscription_id: subscriptionId } of fitting) this.deliverIfDue(subscriptionId, now);
+  }
+
+  protected recordRefused(event: Extract<NewTenantEvent, { event: "StartRefused" }>, box: BoxSize, now: number): void {
+    this.routeRefusal(this.appendEvent(event, now), event.refusal.code, box, now);
   }
 
   private routeRefusal(
     eventId: number,
     code: Extract<NewTenantEvent, { event: "StartRefused" }>["refusal"]["code"],
+    box: BoxSize,
     now: number,
   ): void {
     const room =
@@ -372,8 +391,10 @@ export abstract class TenantSubscriptions extends TenantSessions {
     for (const { subscription_id: subscriptionId, active, listed, wait } of recipients) {
       if (wait === 1)
         db.run(query`
-        INSERT INTO subscription_room_waits (subscription_id)
-        VALUES (${subscriptionId}) ON CONFLICT (subscription_id) DO NOTHING`);
+        INSERT INTO subscription_room_waits (subscription_id, box_memory_mib, box_disk_mib)
+        VALUES (${subscriptionId}, ${box.boxMemoryMib}, ${box.boxDiskMib}) ON CONFLICT (subscription_id) DO UPDATE
+        SET box_memory_mib = excluded.box_memory_mib, box_disk_mib = excluded.box_disk_mib
+        WHERE excluded.box_memory_mib < subscription_room_waits.box_memory_mib`);
       if (active === 1 && !this.countFailure(subscriptionId, "StartsRefused", now) && listed === 1) {
         this.deliverIfDue(subscriptionId, now);
       }

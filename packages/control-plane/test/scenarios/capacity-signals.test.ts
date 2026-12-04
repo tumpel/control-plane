@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
-import { DEFAULT_USAGE } from "./harness/supervisor.ts";
+import { DEFAULT_USAGE, type HostUsage } from "./harness/supervisor.ts";
 import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
 
-const foremanIdleOnFullHost = async (t: TestContext, runningBox: boolean, auto: boolean, extraBox = false) => {
+const foremanIdleOnFullHost = async (
+  t: TestContext,
+  runningBox: boolean,
+  auto: boolean,
+  extraBox = false,
+  full: Partial<HostUsage> | "Boxes" = { memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib, diskHeldMib: 100_000 },
+) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -20,7 +26,11 @@ const foremanIdleOnFullHost = async (t: TestContext, runningBox: boolean, auto: 
   if (!runningBox) await host.finishes(crew.offer);
   const extra = extraBox ? await startBox(world, host, personaId, "build another box", "Warm") : null;
   if (extra !== null) await host.finishes(extra.offer);
-  host.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib, diskHeldMib: 100_000 });
+  const box = Number(
+    world.tenantSql().exec("SELECT box_memory_mib FROM personas WHERE persona_id = ?", personaId).one().box_memory_mib,
+  );
+  const boxes = extra === null ? 2 : 3;
+  host.report(full === "Boxes" ? { memoryBudgetMib: boxes * box, memoryHeldMib: 0, diskHeldMib: 100_000 } : full);
   await world.settle();
   const refuse = async (): Promise<void> => {
     assert.deepEqual(
@@ -62,7 +72,13 @@ const foremanIdleOnFullHost = async (t: TestContext, runningBox: boolean, auto: 
 };
 
 test("a stop offers capacity once and consumes the wait, and completion clears the signal", async (t) => {
-  const { world, host, crew, extra, signals, takeCapacity } = await foremanIdleOnFullHost(t, false, false, true);
+  const { world, host, crew, extra, signals, takeCapacity } = await foremanIdleOnFullHost(
+    t,
+    false,
+    false,
+    true,
+    "Boxes",
+  );
   assert.ok(extra);
   const before = world.tenantRowsWritten();
   await host.dropsIdleBox(crew.offer);
@@ -99,7 +115,13 @@ test("a stop offers capacity once and consumes the wait, and completion clears t
 });
 
 test("a stop needs a wait and a new refusal allows a later stop to signal", async (t) => {
-  const { host, crew, extra, refuse, signals, takeCapacity } = await foremanIdleOnFullHost(t, false, false, true);
+  const { host, crew, extra, refuse, signals, takeCapacity } = await foremanIdleOnFullHost(
+    t,
+    false,
+    false,
+    true,
+    "Boxes",
+  );
   assert.ok(extra);
   await host.dropsIdleBox(crew.offer);
   const first = takeCapacity();
@@ -124,12 +146,21 @@ test("a stop needs a wait and a new refusal allows a later stop to signal", asyn
 });
 
 test("BoxGone and a later disk report answer successive waits", async (t) => {
-  const { world, host, crew, refuse, signals, takeCapacity } = await foremanIdleOnFullHost(t, false, false);
+  const { world, host, crew, refuse, signals, takeCapacity } = await foremanIdleOnFullHost(
+    t,
+    false,
+    false,
+    false,
+    "Boxes",
+  );
   await host.dropsIdleBox(crew.offer);
   assert.equal(signals(), 1);
   const first = takeCapacity();
   await host.claims(first);
   await host.finishes(first);
+  await world.passes(30_001);
+  host.report({ diskHeldMib: DEFAULT_USAGE.diskBudgetMib });
+  await world.settle();
   await refuse();
   const refusal = host.takeOffer();
   await host.claims(refusal);
@@ -157,6 +188,8 @@ for (const source of [
       t,
       source.endsWith("Idle") || source === "Running BoxGone",
       source === "Auto Idle",
+      false,
+      "Boxes",
     );
     const { sessionId } = crew.session;
     if (source === "Archive") {
@@ -205,7 +238,10 @@ test("a memory drop signals capacity without a box change", async (t) => {
 });
 
 test("a disk-only change signals when the heard-at refresh commits it", async (t) => {
-  const { world, host, signals, takeCapacity } = await foremanIdleOnFullHost(t, true, false);
+  const { world, host, signals, takeCapacity } = await foremanIdleOnFullHost(t, true, false, false, {
+    memoryHeldMib: 2_048,
+    diskHeldMib: DEFAULT_USAGE.diskBudgetMib,
+  });
   await world.passes(30_000);
   const before = world.tenantRowsWritten();
   host.report({ diskHeldMib: 50_000 });
@@ -226,7 +262,7 @@ test("a host becoming Healthy emits one HostDegraded capacity signal", async (t)
   const heartbeat = () => ({
     type: "Heartbeat",
     sentAt: new Date(Date.now()).toISOString(),
-    usage: { ...DEFAULT_USAGE, memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib, diskHeldMib: 100_000 },
+    usage: { ...DEFAULT_USAGE, diskHeldMib: 100_000 },
     ...host.holding(),
     ack: host.carried().received,
     telemetry: { instruments: [], samples: [], turns: [] },
@@ -252,7 +288,10 @@ for (const presence of ["new host", "reconnect after grace"] as const) {
       await world.passes(world.settings.heartbeatDeadlineSeconds * 1000 + 1);
     }
     const before = world.tenantRowsWritten();
-    const arrived = presence === "new host" ? await world.hostOnline("host-2") : await world.reconnect(host);
+    const arrived =
+      presence === "new host"
+        ? await world.hostOnline("host-2")
+        : await world.reconnect(host, { usage: DEFAULT_USAGE });
     await world.settle();
     assert.equal(signals(), 1);
     const signal = world

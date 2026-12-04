@@ -300,8 +300,14 @@ export class Tenant extends TenantConnectors {
   }: TenantInput<"recordStartRefusal">): z.infer<typeof RecordStartRefusalResultSchema> {
     const crewTags = this.startTags(caller, requestedTags);
     if (crewTags.length > SESSION_TAG_LIMIT) return { kind: "TagsOverLimit", tagCount: crewTags.length };
+    const persona = this.personaRow(personaId);
+    if (persona === null) throw new Error(`persona ${personaId} vanished before its refused start was recorded`);
     this.ctx.storage.transactionSync(() =>
-      this.appendEvent({ event: "StartRefused", operation: "Start", refusal, personaId, model, caller, crewTags }, now),
+      this.recordRefused(
+        { event: "StartRefused", operation: "Start", refusal, personaId, model, caller, crewTags },
+        persona,
+        now,
+      ),
     );
     return { kind: "Recorded" };
   }
@@ -317,7 +323,11 @@ export class Tenant extends TenantConnectors {
     if (session === null) return { kind: "NotFound" };
     const { personaId, model, tags: crewTags } = session;
     this.ctx.storage.transactionSync(() =>
-      this.appendEvent({ event: "StartRefused", operation: "Send", refusal, personaId, model, caller, crewTags }, now),
+      this.recordRefused(
+        { event: "StartRefused", operation: "Send", refusal, personaId, model, caller, crewTags },
+        this.sessionBox(sessionId),
+        now,
+      ),
     );
     return { kind: "Recorded" };
   }

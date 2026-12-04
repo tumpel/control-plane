@@ -191,7 +191,11 @@ for (const code of ["PoolExhausted", "HarnessNotInCatalog", "ModelUnsupported"] 
       crewTags: ["crew:x"],
     });
     const foremanTurn = await claimForeman(world, host, foreman.sessionId);
-    host.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib });
+    const box = Number(
+      world.tenantSql().exec("SELECT box_memory_mib FROM personas WHERE persona_id = ?", personaId).one()
+        .box_memory_mib,
+    );
+    host.report(fullBox === null ? { memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib } : { memoryBudgetMib: 2 * box });
     await world.settle();
     host.quiet();
 

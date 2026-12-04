@@ -26,7 +26,10 @@ const idleForemenOnFullHost = async (t: TestContext, n: number) => {
   }
   const crew = await startBox(world, host, personaId, "box to stop", "Warm");
   await host.finishes(crew.offer);
-  host.report({ memoryHeldMib: 200_000 });
+  const box = Number(
+    world.tenantSql().exec("SELECT box_memory_mib FROM personas WHERE persona_id = ?", personaId).one().box_memory_mib,
+  );
+  host.report({ memoryBudgetMib: (n + 1) * box });
   await world.settle();
   return { world, host, personaId, foremen, crew };
 };
