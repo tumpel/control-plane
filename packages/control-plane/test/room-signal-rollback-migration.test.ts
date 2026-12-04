@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import type { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { migratedDatabase } from "./scenarios/harness/runtime.ts";
 
@@ -21,36 +20,39 @@ const FE8FE36_ACKNOWLEDGE_WAIT_DELETE = `DELETE FROM subscription_room_waits WHE
       AND EXISTS (SELECT 1 FROM subscription_room_signals AS s
         WHERE s.subscription_id = ? AND s.signal_event_id <= ?)`;
 
-const subscribed = (db: DatabaseSync, signalEventId: number): void => {
+test("fe8fe36 on the migrated schema signals every room wait after the delivery that consumed the last signal", () => {
+  const db = migratedDatabase(MIGRATIONS);
   db.exec(`INSERT INTO sessions (session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state, last_line_seq, endpoint, created_at, updated_at)
     VALUES ('ses', 'prn', 'hst', 'box', 'per', 'https://github.com/acme/app', 'claude-code', '1.0.0', 'opus', 'Idle', 0, 'https://box', 1000, 1000)`);
   db.exec(`INSERT INTO subscriptions (subscription_id, session_id, prompt, goal, expires_at, cursor_event_id, created_at, updated_at)
     VALUES ('sub', 'ses', 'plan', 'goal', '2027-01-01T00:00:00.000Z', 0, 1000, 1000)`);
   db.exec("INSERT INTO subscription_actives (subscription_id) VALUES ('sub')");
-  db.exec(`INSERT INTO subscription_room_signals (subscription_id, signal_event_id) VALUES ('sub', ${signalEventId})`);
-};
+  db.exec("INSERT INTO subscription_room_signals (subscription_id, signal_event_id) VALUES ('sub', 5)");
 
-const capacityAfterDelivery = (db: DatabaseSync, delivered: number, capacityEventId: number): unknown[] => {
-  db.prepare(FE8FE36_ACKNOWLEDGE_CURSOR).run(delivered, "sub", delivered);
-  db.prepare(FE8FE36_ACKNOWLEDGE_WAIT_DELETE).run("sub", "sub", delivered);
-  db.prepare(FE8FE36_REFUSAL_WAIT).run("sub");
-  return db
-    .prepare(FE8FE36_CAPACITY_SIGNAL)
-    .all(capacityEventId)
-    .map((row) => ({ ...row }));
-};
-
-test("fe8fe36 on the migrated schema signals every room wait after the delivery that consumed the last signal", () => {
-  const db = migratedDatabase(MIGRATIONS);
-  subscribed(db, 5);
-
-  assert.deepEqual(capacityAfterDelivery(db, 5, 7), [{ subscription_id: "sub", active: 1 }]);
-  assert.deepEqual(capacityAfterDelivery(db, 7, 9), [{ subscription_id: "sub", active: 1 }]);
+  for (const [delivered, capacityEventId] of [
+    [5, 7],
+    [7, 9],
+  ] as const) {
+    db.prepare(FE8FE36_ACKNOWLEDGE_CURSOR).run(delivered, "sub", delivered);
+    db.prepare(FE8FE36_ACKNOWLEDGE_WAIT_DELETE).run("sub", "sub", delivered);
+    db.prepare(FE8FE36_REFUSAL_WAIT).run("sub");
+    assert.deepEqual(
+      db
+        .prepare(FE8FE36_CAPACITY_SIGNAL)
+        .all(capacityEventId)
+        .map((row) => ({ ...row })),
+      [{ subscription_id: "sub", active: 1 }],
+    );
+  }
 });
 
 test("a room wait leaves a pending signal above the cursor in place", () => {
   const db = migratedDatabase(MIGRATIONS);
-  subscribed(db, 5);
+  db.exec(`INSERT INTO sessions (session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state, last_line_seq, endpoint, created_at, updated_at)
+    VALUES ('ses', 'prn', 'hst', 'box', 'per', 'https://github.com/acme/app', 'claude-code', '1.0.0', 'opus', 'Idle', 0, 'https://box', 1000, 1000)`);
+  db.exec(`INSERT INTO subscriptions (subscription_id, session_id, prompt, goal, expires_at, cursor_event_id, created_at, updated_at)
+    VALUES ('sub', 'ses', 'plan', 'goal', '2027-01-01T00:00:00.000Z', 0, 1000, 1000)`);
+  db.exec("INSERT INTO subscription_room_signals (subscription_id, signal_event_id) VALUES ('sub', 5)");
 
   db.prepare(FE8FE36_REFUSAL_WAIT).run("sub");
 
