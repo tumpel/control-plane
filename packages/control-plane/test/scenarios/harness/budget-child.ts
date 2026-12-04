@@ -2,9 +2,11 @@ import { readFileSync } from "node:fs";
 import { register } from "node:module";
 import { deserialize, setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
+import { config } from "zod";
 import { copiedDatabase, D1Database, R2Bucket, Runtime, Storage } from "./runtime.ts";
 import type { BudgetCase, Seeded } from "./world.ts";
 
+config({ jitless: true });
 register("./hooks.mjs", import.meta.url);
 setFlagsFromString("--expose-gc");
 const collectGarbage = runInNewContext("gc") as () => void;
