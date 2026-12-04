@@ -8,6 +8,7 @@ import {
 } from "@tumpel/schemas";
 import { z } from "zod";
 import { base64Url, randomToken, sameSecret, sha256Hex } from "./crypto";
+import { fromBase64 } from "./envelope";
 import type { OAuthErrorCode } from "./http";
 import { type Caller, personCaller, type Role } from "./identity";
 
@@ -367,11 +368,13 @@ const tokenAnswer = (accessToken: string, refreshToken: string): OAuthToken =>
     scope: SCOPE,
   });
 
+const INSERT_TOKEN =
+  "INSERT INTO oauth_tokens (token_sha256, grant_id, client_id, tenant_id, principal_id, kind, created_at, expires_at)";
+
 const issue = async (db: D1Database, grant: Grant, now: number): Promise<OAuthToken> => {
   const accessToken = randomToken();
   const refreshToken = randomToken();
-  const insert = `INSERT INTO oauth_tokens (token_sha256, grant_id, client_id, tenant_id, principal_id, kind, created_at,
-    expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
+  const insert = `${INSERT_TOKEN} VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
   const row = async (token: string, kind: string, ttl: number) =>
     db
       .prepare(insert)
@@ -489,15 +492,10 @@ export const refreshGrant = async (
   return rotate(db, refreshToken, refreshHash, clientId, now);
 };
 
-const INSERT_TOKEN =
-  "INSERT INTO oauth_tokens (token_sha256, grant_id, client_id, tenant_id, principal_id, kind, created_at, expires_at)";
-
 const successorOf = async (nonce: string, parent: string): Promise<string> => {
-  const encoder = new TextEncoder();
-  const key = await crypto.subtle.importKey("raw", encoder.encode(nonce), { name: "HMAC", hash: "SHA-256" }, false, [
-    "sign",
-  ]);
-  return base64Url(new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(parent))));
+  const nonceBytes = fromBase64(nonce.replaceAll("-", "+").replaceAll("_", "/"));
+  const key = await crypto.subtle.importKey("raw", nonceBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return base64Url(new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(parent))));
 };
 
 const rotate = async (
@@ -519,7 +517,6 @@ const rotate = async (
       )
       .bind(await sha256Hex(token), kind, now, now + ttl, refreshHash, refreshHash, nonce);
   const results = await db.batch<{ nonce: string }>([
-    db.prepare("DELETE FROM oauth_tokens WHERE expires_at <= ?").bind(now),
     db
       .prepare(
         `INSERT INTO oauth_refresh_rotations (parent_sha256, nonce) SELECT ?, ? FROM oauth_tokens
@@ -529,6 +526,7 @@ const rotate = async (
     db
       .prepare(`UPDATE oauth_tokens SET spent = 1, expires_at = ? WHERE token_sha256 = ? AND ${rotated}`)
       .bind(now + REFRESH_TTL_MS, refreshHash, refreshHash, nonce),
+    db.prepare(`DELETE FROM oauth_tokens WHERE expires_at <= ? AND ${rotated}`).bind(now, refreshHash, nonce),
     await insert(accessToken, "access", ACCESS_TTL_MS),
     await insert(successor, "refresh", REFRESH_TTL_MS),
     db.prepare("SELECT nonce FROM oauth_refresh_rotations WHERE parent_sha256 = ?").bind(refreshHash),
@@ -548,21 +546,24 @@ const replayRotation = async (
   const successor = await successorOf(nonce, refreshToken);
   const successorHash = await sha256Hex(successor);
   const accessToken = randomToken();
-  const inserted = await db
-    .prepare(
-      `${INSERT_TOKEN} SELECT ?, grant_id, client_id, tenant_id, principal_id, 'access', ?, ? FROM oauth_tokens
-      WHERE token_sha256 = ? AND kind = 'refresh' AND spent = 0 AND expires_at > ?`,
-    )
-    .bind(await sha256Hex(accessToken), now, now + ACCESS_TTL_MS, successorHash, now)
-    .run();
-  if (inserted.meta.changes === 1) return { ok: true, token: tokenAnswer(accessToken, successor) };
-  const used = await db
-    .prepare("SELECT grant_id FROM oauth_tokens WHERE token_sha256 = ? AND kind = 'refresh' AND spent = 1")
-    .bind(successorHash)
-    .first<{ grant_id: string }>();
-  if (used === null) return refuseGrant("invalid_grant", "the refresh token expired or was revoked");
-  await revokeGrant(db, used.grant_id);
-  return refuseGrant("invalid_grant", "the refresh token was replaced and its replacement already used");
+  const [inserted, revoked] = await db.batch([
+    db
+      .prepare(
+        `${INSERT_TOKEN} SELECT ?, grant_id, client_id, tenant_id, principal_id, 'access', ?, ? FROM oauth_tokens
+        WHERE token_sha256 = ? AND kind = 'refresh' AND spent = 0 AND expires_at > ?`,
+      )
+      .bind(await sha256Hex(accessToken), now, now + ACCESS_TTL_MS, successorHash, now),
+    db
+      .prepare(
+        "DELETE FROM oauth_tokens WHERE grant_id = (SELECT grant_id FROM oauth_tokens WHERE token_sha256 = ? AND kind = 'refresh' AND spent = 1)",
+      )
+      .bind(successorHash),
+  ]);
+  if (inserted?.meta.changes === 1) return { ok: true, token: tokenAnswer(accessToken, successor) };
+  if ((revoked?.meta.changes ?? 0) > 0) {
+    return refuseGrant("invalid_grant", "the refresh token was replaced and its replacement already used");
+  }
+  return refuseGrant("invalid_grant", "the refresh token expired or was revoked");
 };
 
 export const revokeToken = async (db: D1Database, token: string, clientId: string): Promise<Refusal | null> => {
