@@ -41,10 +41,23 @@ const MIB = 1024 ** 2;
 
 const freeSlots = (usage: ReportedHostUsage): number => usage.boxCapacity - usage.boxesRunning - usage.boxesWarm;
 
-const freeMemoryMib = ({ memoryBudgetMib, memoryHeldMib }: ReportedHostUsage): number =>
-  memoryBudgetMib - memoryHeldMib;
+export const oversubscribes = (channelProtocol: number): boolean => channelProtocol >= 43;
 
-const freeShare = (usage: ReportedHostUsage): number => freeMemoryMib(usage) / Math.max(usage.memoryBudgetMib, 1);
+export const admissionBudgetMib = ({ memoryBudgetMib, channelProtocol }: ReportedHostUsage, percent: number): number =>
+  oversubscribes(channelProtocol) ? Math.floor((memoryBudgetMib * (100 + percent)) / 100) : memoryBudgetMib;
+
+export const boxMemoryGiven = (usage: ReportedHostUsage, percent: number): string => {
+  const admitted = admissionBudgetMib(usage, percent);
+  return admitted === usage.memoryBudgetMib
+    ? `${admitted} MiB of memory`
+    : `${admitted} MiB of memory, its ${usage.memoryBudgetMib} MiB budget oversubscribed by ${percent}%,`;
+};
+
+const freeMemoryMib = (usage: ReportedHostUsage, percent: number): number =>
+  admissionBudgetMib(usage, percent) - usage.memoryHeldMib;
+
+const freeShare = (usage: ReportedHostUsage, percent: number): number =>
+  freeMemoryMib(usage, percent) / Math.max(admissionBudgetMib(usage, percent), 1);
 
 const withHeld = (usage: ReportedHostUsage, held: readonly HeldBox[]): ReportedHostUsage => ({
   ...usage,
@@ -63,21 +76,25 @@ const diskHeld = ({ diskBudgetMib, diskHeldMib }: ReportedHostUsage): number =>
 
 const busyness = ({ host, usage }: Candidate): number =>
   usage.loadAverage / host.cpuCount -
-  freeShare(usage) -
+  freeShare(usage, host.memoryOversubscriptionPercent) -
   (usage.memoryAvailableMib * MIB) / host.memoryBytes +
   diskHeld(usage);
 
 const lacksDisk = ({ diskBudgetMib, diskHeldMib }: ReportedHostUsage, boxDiskMib: number): boolean =>
   diskHeldMib > 0 && diskHeldMib + boxDiskMib > diskBudgetMib;
 
-export const shortOf = (usage: ReportedHostUsage, { boxMemoryMib, boxDiskMib }: BoxSize): "Memory" | "Disk" | null => {
-  if (boxMemoryMib > freeMemoryMib(usage)) return "Memory";
+export const shortOf = (
+  usage: ReportedHostUsage,
+  percent: number,
+  { boxMemoryMib, boxDiskMib }: BoxSize,
+): "Memory" | "Disk" | null => {
+  if (boxMemoryMib > freeMemoryMib(usage, percent)) return "Memory";
   if (lacksDisk(usage, boxDiskMib)) return "Disk";
   return null;
 };
 
 export const shortDetail = (
-  host: string,
+  host: Pick<Host, "name" | "memoryOversubscriptionPercent">,
   usage: ReportedHostUsage,
   box: BoxSize,
   short: "Memory" | "Disk",
@@ -85,9 +102,9 @@ export const shortDetail = (
 ): string => {
   const held =
     short === "Memory"
-      ? `${usage.memoryBudgetMib} MiB of memory and its other boxes hold ${usage.memoryHeldMib} MiB of it, so ${subject}'s box of ${box.boxMemoryMib} MiB`
+      ? `${boxMemoryGiven(usage, host.memoryOversubscriptionPercent)} and its other boxes hold ${usage.memoryHeldMib} MiB of it, so ${subject}'s box of ${box.boxMemoryMib} MiB`
       : `${usage.diskBudgetMib} MiB of disk and its other boxes hold ${usage.diskHeldMib} MiB of it, so ${subject}'s box disk of ${box.boxDiskMib} MiB`;
-  return `the idle boxes were asked to make room for ${subject}, and host ${host} is still short of ${short.toLowerCase()}: it gives boxes ${held} does not fit`;
+  return `the idle boxes were asked to make room for ${subject}, and host ${host.name} is still short of ${short.toLowerCase()}: it gives boxes ${held} does not fit`;
 };
 
 const assess = (
@@ -104,7 +121,7 @@ const assess = (
   if (usage.reportedHealth !== "Healthy")
     return { kind: "Unplaceable", host: { ...host, reportedHealth: usage.reportedHealth }, reason: "NotHealthy" };
   if (!image.architectures.includes(host.architecture)) return { kind: "Unplaceable", host, reason: "NoImage", image };
-  const short = shortOf(usage, box);
+  const short = shortOf(usage, host.memoryOversubscriptionPercent, box);
   if (short === "Memory") return { kind: "Unplaceable", host, reason: "MemoryFull", usage, boxMemoryMib };
   if (short === "Disk") return { kind: "Unplaceable", host, reason: "NoDisk", usage, boxDiskMib };
   return { kind: "Candidate", host, usage };

@@ -96,6 +96,7 @@ import {
   type HeldBox,
   type HostHeadroom,
   type ImageAvailability,
+  oversubscribes,
   placeSession,
   type ReportedHostUsage,
   roomFreed,
@@ -1539,6 +1540,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         )
         .toArray();
       if (waiting === undefined) return;
+      const host = await this.hostEntry(tenantId, hostId);
       const turn = this.turnRow(waiting.turn_id);
       const session = turn === null ? null : this.sessionRow(turn.session_id);
       if (turn === null || session === null)
@@ -1546,13 +1548,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const usage = this.hostUsageWithout(tenantId, session.session_id).find((each) => each.hostId === hostId);
       if (usage === undefined) return;
       const box = boxSizeOf(session);
-      const short = shortOf(usage, box);
+      const short = shortOf(usage, host.memoryOversubscriptionPercent, box);
       if (short === null) {
         await this.offer(tenantId, session, turn);
         continue;
       }
       if (onShort === "Wait" || this.stoppingOn(hostId)) return;
-      const detail = `${shortDetail(await this.hostName(tenantId, hostId), usage, box, short, "this turn")}; send the turn again`;
+      const detail = `${shortDetail(host, usage, box, short, "this turn")}; send the turn again`;
       await this.failTurn(tenantId, turn.turn_id, "PoolExhausted", detail, iso(Date.now()));
     }
   }
@@ -1874,6 +1876,17 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.setSessionState(session.session_id, "Stopping", now);
       await this.snapshotOrTeardown(tenantId, { ...session, state: "Stopping" }, latest);
     }
+  }
+
+  protected async hostAdmissionRaised(tenantId: string, hostId: string, now: number): Promise<void> {
+    const [report] = this.ctx.storage.sql
+      .exec<{ channel_protocol: number }>("SELECT channel_protocol FROM host_reports WHERE host_id = ?", hostId)
+      .toArray();
+    if (report === undefined || !oversubscribes(report.channel_protocol)) return;
+    if (this.hasUnsignaledRoomWait())
+      this.appendEvent({ event: "CapacityAvailable", hostId, code: "PoolExhausted" }, now);
+    await this.offerRoomed(tenantId, hostId, "Wait");
+    await this.offerRoomedSetup(tenantId, hostId, "Wait");
   }
 
   protected async forgetHostUsage(hostId: string, now: number): Promise<void> {
@@ -3366,10 +3379,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
   }
 
-  protected async hostName(tenantId: string, hostId: string): Promise<string> {
+  protected async hostEntry(tenantId: string, hostId: string): Promise<HostEntry> {
     const host = await hostOf(this.env.DB, tenantId, hostId);
     if (host === null) throw new Error(`host ${hostId} runs a session of tenant ${tenantId}, which does not list it`);
-    return host.name;
+    return host;
+  }
+
+  protected async hostName(tenantId: string, hostId: string): Promise<string> {
+    return (await this.hostEntry(tenantId, hostId)).name;
   }
 
   protected async hostMessage(

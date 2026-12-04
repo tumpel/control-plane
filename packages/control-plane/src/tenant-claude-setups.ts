@@ -206,10 +206,11 @@ export class TenantClaudeSetups extends TenantPrebuilds {
       )
       .toArray();
     if (row === undefined) return;
+    const host = await this.hostEntry(tenantId, hostId);
     const usage = this.listHostUsage(tenantId).find((each) => each.hostId === hostId);
     if (usage === undefined) return;
     const now = Date.now();
-    const short = shortOf(usage, SETUP_BOX);
+    const short = shortOf(usage, host.memoryOversubscriptionPercent, SETUP_BOX);
     if (short === null) return this.offerOrEvict(tenantId, row, [], now);
     if (onShort === "Wait" || this.stoppingOn(hostId)) return;
     const placement = await this.placeClaudeSetupBox(
@@ -232,7 +233,7 @@ export class TenantClaudeSetups extends TenantPrebuilds {
       placement.kind === "ReleaseUnreadable"
         ? `the published release is unreadable: ${placement.detail}`
         : `no host of your tenant can take it: ${placement.hosts.map(why).join(", ")}`;
-    const stillShort = shortDetail(await this.hostName(tenantId, hostId), usage, SETUP_BOX, short, "the setup");
+    const stillShort = shortDetail(host, usage, SETUP_BOX, short, "the setup");
     await this.failClaudeSetup(
       row,
       "NoHostOnline",
