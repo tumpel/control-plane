@@ -3617,22 +3617,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
         : null;
     const personaFiles = inbox === null ? files : inbox.personaFiles;
     if (inbox !== null) connectors.push(inbox.connector);
-    if (this.underPressure(hostId)) {
-      this.ctx.storage.transactionSync(() => {
-        const sql = this.ctx.storage.sql;
-        sql.exec("UPDATE turns SET offer_sent = 0 WHERE turn_id = ? AND state = 'Offered'", turnId);
-        sql.exec(
-          `UPDATE sessions SET state = 'Idle', updated_at = ?1 WHERE session_id = ?2 AND state = 'Running' AND box_id = ?3
-            AND EXISTS (SELECT 1 FROM turns e WHERE e.session_id = ?2 AND e.box_id = ?3
-              AND (e.created_at, e.rowid) < (SELECT created_at, rowid FROM turns WHERE turn_id = ?4))`,
-          now,
-          session.session_id,
-          turn.box_id,
-          turnId,
-        );
-      });
-      return { kind: "Withdrawn" };
-    }
     return {
       kind: "Ready",
       credential: {

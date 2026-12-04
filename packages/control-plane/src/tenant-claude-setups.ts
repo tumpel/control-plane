@@ -568,16 +568,6 @@ export class TenantClaudeSetups extends TenantPrebuilds {
       return withdrawn;
     }
     const token = await this.boxToken(tenantId, row.claude_setup_id);
-    if (this.underPressure(hostId)) {
-      this.ctx.storage.sql.exec(
-        `INSERT INTO claude_setup_waits (claude_setup_id) SELECT claude_setup_id FROM claude_setups
-          WHERE claude_setup_id = ? AND host_id = ? AND box_id = ? AND state = 'Starting' ON CONFLICT DO NOTHING`,
-        row.claude_setup_id,
-        row.host_id,
-        row.box_id,
-      );
-      return withdrawn;
-    }
     return { kind: "Ready", message: setupOffer(tenantId, row, image, token, settingsOf(this.env)) };
   }
 }
