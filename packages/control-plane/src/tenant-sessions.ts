@@ -31,7 +31,7 @@ import {
   TurnSchema,
   type TurnSendSchema,
 } from "@tumpel/schemas";
-import { eq, inArray, ne, sql as query } from "drizzle-orm";
+import { eq, inArray, ne, or, sql as query } from "drizzle-orm";
 import type { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import { boundedTo, turnFailureDetail } from "./bounded-detail.ts";
@@ -98,11 +98,13 @@ import {
   degradedOnly,
   fitsEver,
   type HeldBox,
+  HOST_PRESSURE_FLOOR_MIB,
   type HostHeadroom,
   type ImageAvailability,
   memoryAction,
   oversubscribes,
   placeSession,
+  pressureOn,
   type ReportedHostUsage,
   refusedAction,
   roomFreed,
@@ -1915,7 +1917,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
         OR host_reports.channel_protocol != excluded.channel_protocol
         OR host_reports.memory_budget_mib != excluded.memory_budget_mib
         OR host_reports.memory_held_mib != excluded.memory_held_mib
-        OR host_reports.heard_at < excluded.heard_at - ?11`,
+        OR host_reports.heard_at < excluded.heard_at - ?11
+        OR (host_reports.memory_available_mib < ?12) != (excluded.memory_available_mib < ?12)`,
       hostId,
       report.boxCapacity,
       report.channelProtocol,
@@ -1927,6 +1930,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       report.usage.loadAverage,
       report.now,
       HEARD_REFRESH_MS,
+      HOST_PRESSURE_FLOOR_MIB,
     ).rowsWritten;
   }
 
@@ -1943,7 +1947,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .onConflictDoUpdate({
         target: hostDiskFree.hostId,
         set: { diskAvailableMib, diskFloorMib },
-        setWhere: reportWritten ? undefined : ne(hostDiskFree.diskFloorMib, diskFloorMib),
+        setWhere: reportWritten
+          ? undefined
+          : or(
+              ne(hostDiskFree.diskFloorMib, diskFloorMib),
+              query`(${hostDiskFree.diskAvailableMib} < ${hostDiskFree.diskFloorMib}) != ${Number(diskAvailableMib < diskFloorMib)}`,
+            ),
       })
       .run();
   }
@@ -2035,7 +2044,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const { rowsWritten } = this.ctx.storage.sql.exec(
         `UPDATE host_reports SET memory_budget_mib = ?2, memory_held_mib = ?3, memory_available_mib = ?4,
           disk_budget_mib = ?5, disk_held_mib = ?6, load_average = ?7, reported_health = ?8, heard_at = ?9
-        WHERE host_id = ?1 AND (memory_budget_mib != ?2 OR memory_held_mib != ?3 OR reported_health != ?8 OR heard_at < ?9 - ?10)`,
+        WHERE host_id = ?1 AND (memory_budget_mib != ?2 OR memory_held_mib != ?3 OR reported_health != ?8 OR heard_at < ?9 - ?10
+          OR (memory_available_mib < ?11) != (?4 < ?11))`,
         hostId,
         report.usage.memoryBudgetMib ?? null,
         report.usage.memoryHeldMib ?? null,
@@ -2046,6 +2056,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         reportedHealth,
         report.now,
         HEARD_REFRESH_MS,
+        HOST_PRESSURE_FLOOR_MIB,
       );
       if (before?.channel_protocol === report.channelProtocol)
         this.reportDiskFree(hostId, report.diskFree, rowsWritten > 0);
@@ -2520,10 +2531,18 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (unusable.length > 0) return { kind: "ConnectorDisconnected", names: unusable };
     if (await deployDraining(this.env.RELEASES)) return { kind: "Draining" };
     if (this.inFlightTurns(sessionId).length > 0) return this.sendWaiting(tenantId, session, send, caller, now, claim);
-    const online =
-      hosts.some((host) => host.hostId === session.host_id && host.state !== "Revoked") &&
-      !this.becamePresent(this.hostHeadroom(session.host_id), now);
+    const home = hosts.find((host) => host.hostId === session.host_id && host.state !== "Revoked");
+    const online = home !== undefined && !this.becamePresent(this.hostHeadroom(session.host_id), now);
     if (online && session.state !== "Stopped") {
+      const usage = this.listHostUsage(tenantId).find(({ hostId }) => hostId === session.host_id);
+      if (usage !== undefined && pressureOn(usage) !== null) {
+        const pressed: Extract<Sent, { kind: "Unplaced" }> = {
+          kind: "Unplaced",
+          hosts: [{ kind: "Unplaceable", host: home, reason: "UnderPressure", usage }],
+        };
+        onRefused({ hostId: session.host_id }, session, pressed);
+        return pressed;
+      }
       const boxId = session.state === "Stopped" ? crypto.randomUUID() : session.box_id;
       const turn = this.runTurn(session, session.host_id, boxId, send, caller, now, claim);
       if ("kind" in turn) return turn;

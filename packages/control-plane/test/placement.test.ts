@@ -70,7 +70,7 @@ test("a session goes to the online host least busy across load, memory and disk,
     usageOf("offline", { memoryAvailableMib: 8192, updatedAt: -1 }),
     usageOf("full", { memoryHeldMib: 10_240, loadAverage: 0.5, memoryAvailableMib: 8192 }),
     usageOf("free", { memoryHeldMib: 4096, loadAverage: 0.5, memoryAvailableMib: 8192 }),
-    usageOf("freer", { memoryHeldMib: 2048, loadAverage: 3.5, memoryAvailableMib: 2048 }),
+    usageOf("freer", { memoryHeldMib: 2048, loadAverage: 3.5, memoryAvailableMib: 4096 }),
   ];
   assert.equal(placed(placeSession(hosts, usages, AMD64_IMAGES, BOX, [], 0)), "free");
 });
@@ -90,7 +90,7 @@ test("a loaded host with much free box memory loses to an idle host with little"
   ];
   const box = usageOf("box", {
     loadAverage: 14,
-    memoryAvailableMib: 3072,
+    memoryAvailableMib: 4096,
     memoryBudgetMib: 40_960,
     memoryHeldMib: 20_480,
   });

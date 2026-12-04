@@ -19,6 +19,7 @@ export type Unplaceable =
   | { kind: "Unplaceable"; host: Host; reason: "NoImage"; image: ImageAvailability }
   | { kind: "Unplaceable"; host: Host; reason: "MemoryFull"; usage: ReportedHostUsage; boxMemoryMib: number }
   | { kind: "Unplaceable"; host: Host; reason: "NoDisk"; usage: ReportedHostUsage; boxDiskMib: number }
+  | { kind: "Unplaceable"; host: Host; reason: "UnderPressure"; usage: ReportedHostUsage }
   | { kind: "Unplaceable"; host: Host; reason: "NoConnectors"; usage: ReportedHostUsage };
 
 export interface BoxSize {
@@ -38,6 +39,16 @@ type Candidate = { kind: "Candidate"; host: Host; usage: ReportedHostUsage };
 export type Placement = { kind: "Placed"; host: Host; evict: HeldBox[] } | { kind: "Refused"; hosts: Unplaceable[] };
 
 const MIB = 1024 ** 2;
+
+export const HOST_PRESSURE_FLOOR_MIB = 4096;
+
+export const pressureOn = ({ memoryAvailableMib, diskFree }: ReportedHostUsage): string | null => {
+  if (memoryAvailableMib < HOST_PRESSURE_FLOOR_MIB)
+    return `${memoryAvailableMib} MiB of free memory, under the ${HOST_PRESSURE_FLOOR_MIB} MiB floor`;
+  if (diskFree.state === "Reported" && diskFree.diskAvailableMib < diskFree.diskFloorMib)
+    return `${diskFree.diskAvailableMib} MiB of free disk, under its ${diskFree.diskFloorMib} MiB floor`;
+  return null;
+};
 
 const freeSlots = (usage: ReportedHostUsage): number => usage.boxCapacity - usage.boxesRunning - usage.boxesWarm;
 
@@ -124,9 +135,10 @@ export const placeOn = (
   box: BoxSize,
   victims: readonly HeldBox[],
   heardSince: number,
-): { evict: HeldBox[] } | { reason: "NotOnline" | "NotHealthy" | "MemoryFull" | "NoDisk" } => {
+): { evict: HeldBox[] } | { reason: "NotOnline" | "NotHealthy" | "UnderPressure" | "MemoryFull" | "NoDisk" } => {
   if (usage === undefined || usage.updatedAt < heardSince) return { reason: "NotOnline" };
   if (usage.reportedHealth !== "Healthy") return { reason: "NotHealthy" };
+  if (pressureOn(usage) !== null) return { reason: "UnderPressure" };
   for (let count = 0; count <= victims.length; count++) {
     const evict = victims.slice(0, count);
     if (shortOf(freeing(usage, evict), percent, box) === null) return { evict };
@@ -150,6 +162,8 @@ const assess = (
   if ("reason" in placed && placed.reason === "NotHealthy")
     return { kind: "Unplaceable", host: { ...host, reportedHealth: usage.reportedHealth }, reason: "NotHealthy" };
   if (!image.architectures.includes(host.architecture)) return { kind: "Unplaceable", host, reason: "NoImage", image };
+  if ("reason" in placed && placed.reason === "UnderPressure")
+    return { kind: "Unplaceable", host, reason: "UnderPressure", usage };
   if ("reason" in placed && placed.reason === "MemoryFull")
     return { kind: "Unplaceable", host, reason: "MemoryFull", usage, boxMemoryMib };
   if ("reason" in placed) return { kind: "Unplaceable", host, reason: "NoDisk", usage, boxDiskMib };

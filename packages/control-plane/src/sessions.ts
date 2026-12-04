@@ -38,6 +38,7 @@ import {
   fullUsages,
   memoryAction,
   placementRefusals,
+  pressureOn,
   reservationLimit,
   type Unplaceable,
 } from "./placement.ts";
@@ -173,6 +174,9 @@ export const why = (refused: Unplaceable): string => {
   if (refused.reason === "NoConnectors") {
     return `${named} runs a supervisor too old to serve connectors`;
   }
+  if (refused.reason === "UnderPressure") {
+    return `${named} reports ${pressureOn(refused.usage)}, so it takes no new box until a report shows it above the floor`;
+  }
   if (refused.reason === "NoDisk") {
     return `${named} gives box disks ${refused.usage.diskBudgetMib} MiB and its boxes hold ${refused.usage.diskHeldMib} MiB of it, and the persona's boxes need ${refused.boxDiskMib} MiB`;
   }
@@ -191,6 +195,9 @@ export const placeableFix = (hosts: Unplaceable[], box: "Session" | "Setup", ret
     return `Lower the persona's boxDiskMib toward the 32768 MiB default, free disk on a host, or enrol a host with more disk, then ${retry}`;
   }
   if (lacking === undefined && full.length > 0) return capitalized(memoryAction(full, box, retry));
+  if (lacking === undefined && hosts.some(({ reason }) => reason === "UnderPressure")) {
+    return `Wait for the host's running boxes to free memory or disk, or enrol another host, then ${retry}`;
+  }
   if (lacking === undefined) {
     return `Start the supervisor on a host, or enrol a new host, then ${retry}`;
   }
@@ -248,6 +255,14 @@ export const unplaced = (
       title: "Every host's box memory is in use",
       detail: `no host of your tenant has memory for another box: ${detail}`,
       fix: capitalized(memoryAction(full, "Session", retry)),
+    });
+  }
+  if (hosts.some(({ reason }) => reason === "UnderPressure")) {
+    return refuse(409, {
+      code: "PoolExhausted",
+      title: "Every host is short of free memory or disk",
+      detail: `no host of your tenant has room for another box: ${detail}`,
+      fix: placeableFix(hosts, "Session", retry),
     });
   }
   return refuse(409, {
