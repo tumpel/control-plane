@@ -5,21 +5,19 @@ import { migratedDatabase } from "./scenarios/harness/runtime.ts";
 
 const MIGRATIONS = new URL("../migrations/tenant/", import.meta.url);
 
-// fe8fe36 statements, verbatim: the room wait insert from routeRefusal, UNSIGNALED_ROOM_WAITS and the
-// CapacityAvailable signal insert from appendEvent, and the cursor update plus wait delete from acknowledgeDelivery.
-const UNSIGNALED_ROOM_WAITS = `FROM subscription_room_waits AS w
+const FE8FE36_UNSIGNALED_ROOM_WAITS = `FROM subscription_room_waits AS w
   WHERE NOT EXISTS (SELECT 1 FROM subscription_room_signals AS s WHERE s.subscription_id = w.subscription_id)`;
-const SIGNAL = `INSERT INTO subscription_room_signals (subscription_id, signal_event_id)
-          SELECT w.subscription_id, ? ${UNSIGNALED_ROOM_WAITS}
+const FE8FE36_CAPACITY_SIGNAL = `INSERT INTO subscription_room_signals (subscription_id, signal_event_id)
+          SELECT w.subscription_id, ? ${FE8FE36_UNSIGNALED_ROOM_WAITS}
           RETURNING subscription_id, EXISTS (SELECT 1 FROM subscription_actives AS a
             WHERE a.subscription_id = subscription_room_signals.subscription_id) AS active`;
-const WAIT = `
+const FE8FE36_REFUSAL_WAIT = `
         INSERT INTO subscription_room_waits (subscription_id)
         VALUES (?) ON CONFLICT (subscription_id) DO NOTHING`;
-const CURSOR = `
+const FE8FE36_ACKNOWLEDGE_CURSOR = `
       UPDATE subscriptions SET cursor_event_id = ?
       WHERE subscription_id = ? AND cursor_event_id < ?`;
-const WAIT_DELETE = `DELETE FROM subscription_room_waits WHERE subscription_id = ?
+const FE8FE36_ACKNOWLEDGE_WAIT_DELETE = `DELETE FROM subscription_room_waits WHERE subscription_id = ?
       AND EXISTS (SELECT 1 FROM subscription_room_signals AS s
         WHERE s.subscription_id = ? AND s.signal_event_id <= ?)`;
 
@@ -33,11 +31,11 @@ const subscribed = (db: DatabaseSync, signalEventId: number): void => {
 };
 
 const capacityAfterDelivery = (db: DatabaseSync, delivered: number, capacityEventId: number): unknown[] => {
-  db.prepare(CURSOR).run(delivered, "sub", delivered);
-  db.prepare(WAIT_DELETE).run("sub", "sub", delivered);
-  db.prepare(WAIT).run("sub");
+  db.prepare(FE8FE36_ACKNOWLEDGE_CURSOR).run(delivered, "sub", delivered);
+  db.prepare(FE8FE36_ACKNOWLEDGE_WAIT_DELETE).run("sub", "sub", delivered);
+  db.prepare(FE8FE36_REFUSAL_WAIT).run("sub");
   return db
-    .prepare(SIGNAL)
+    .prepare(FE8FE36_CAPACITY_SIGNAL)
     .all(capacityEventId)
     .map((row) => ({ ...row }));
 };
@@ -54,7 +52,7 @@ test("a room wait leaves a pending signal above the cursor in place", () => {
   const db = migratedDatabase(MIGRATIONS);
   subscribed(db, 5);
 
-  db.prepare(WAIT).run("sub");
+  db.prepare(FE8FE36_REFUSAL_WAIT).run("sub");
 
   assert.deepEqual(
     db
