@@ -228,7 +228,7 @@ export class TenantClaudeSetups extends TenantPrebuilds {
     const usage = this.listHostUsage(tenantId).find((each) => each.hostId === hostId);
     if (usage === undefined) return;
     const now = Date.now();
-    const short = shortOf(usage, host.memoryOversubscriptionPercent, SETUP_BOX);
+    const short = shortOf(usage, host, SETUP_BOX);
     if (short === null) {
       if (this.claimsWait(row)) await this.offerSetupBox(row);
       return;
