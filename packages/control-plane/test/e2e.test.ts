@@ -281,7 +281,7 @@ test("a signed-in owner signs up, logs a device in, and is the same principal ov
     "For HarnessNotInCatalog, start a fresh session so it uses the current catalog version.",
     "For ImageNotReleased, tell the person.",
     "For NoCredential or CredentialExpired, ask the person to fix the credential.",
-    "For PoolExhausted, NoHostAvailable, HostDegraded or HostOffline, end the turn and wait for CapacityAvailable if your subscription lists it. Otherwise, move the work onto a session that has room. Never poll.",
+    "For PoolExhausted, NoHostAvailable, HostDegraded or HostOffline, end the turn and let a CapacityAvailable event wake the session. A Foreman lists CapacityAvailable in its subscription's events. Never retry the start or send in a loop. Never queue work on the control plane to wait for room.",
     "Only an Owner creates a trigger that starts sessions. A session may create a trigger targeting itself with sessionId, which sends it one turn and then deletes itself.",
     "A Foreman waiting on a crew pull request creates targeted triggers after the pull request is pushed: one per thing it waits on, such as a status with context agent-review and state success, failure or error on the head sha,",
     "plus a pull_request trigger for synchronize and closed, so pushes, merge and close wake it too. Each trigger's prompt names the pull request and the {{field}} values the Foreman needs.",
