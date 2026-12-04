@@ -1889,6 +1889,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   protected abstract releaseRooms(tenantId: string): Promise<void>;
 
+  protected abstract heldDue(): void;
+
   protected abstract offerRoomedSetup(tenantId: string, hostId: string, onShort: "Wait" | "Fail"): Promise<void>;
 
   protected hostHeadroom(hostId: string): (HostHeadroom & HeardReport) | undefined {
@@ -2135,7 +2137,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (report === undefined || !oversubscribes(report.channelProtocol)) return;
     this.releaseRoom(hostId, "PoolExhausted");
     await this.releaseRooms(tenantId);
-    await this.roomAvailable(tenantId, hostId, true);
+    await this.roomAvailable(tenantId, hostId, false);
+    this.heldDue();
   }
 
   protected async forgetHostUsage(hostId: string, now: number): Promise<void> {
