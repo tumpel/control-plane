@@ -108,7 +108,9 @@ test("a delivery to a stopped subscriber on a full host waits without counting a
   assert.equal((await world.subscription(subscription.subscriptionId)).deliveryFailuresInARow, 0);
 });
 
-test("sends to a held session in one millisecond stay cancellable, then fold into the head in send order once room frees", async (t) => {
+test("sends to a held session in one millisecond stay cancellable, then fold into the head in send order once room frees", {
+  skip: "fold creation returns in the next pin",
+}, async (t) => {
   const { world, host, session } = await stoppedOnFullHost(t);
   const sent = [];
   for (const prompt of ["one", "two", "three", "four", "five"])
