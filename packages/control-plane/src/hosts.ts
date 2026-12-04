@@ -453,7 +453,10 @@ export const patchHost = async (
     if (current === null) return hostNotFound(hostId);
     return refusedPatch(hostId, current);
   }
-  if (updated.memoryOversubscriptionPercent > host.memoryOversubscriptionPercent)
+  if (
+    updated.memoryOversubscriptionPercent > host.memoryOversubscriptionPercent ||
+    updated.diskOversubscriptionPercent > host.diskOversubscriptionPercent
+  )
     await tenantApi(env.TENANT, tenantId).call("hostAdmissionRaised", { tenantId, hostId, now });
   return {
     ok: true,

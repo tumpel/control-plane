@@ -155,7 +155,7 @@ test("a v42 host refuses a 4096 MiB box with 34816 of 36130 MiB held against its
   );
 });
 
-test("only a raise of a v43 host's percentage appends CapacityAvailable and offers the held turn", async (t) => {
+test("only a raise of a v43 host's disk or memory percentage appends CapacityAvailable, and the memory raise offers the held turn", async (t) => {
   const { world, host, personaId, held, worker } = await heldOnFullHost(t, 10, 33000);
   await world.subscribe(worker.session, {
     prompt: "Continue the work",
@@ -186,9 +186,18 @@ test("only a raise of a v43 host's percentage appends CapacityAvailable and offe
       .map((event) => event.event === "CapacityAvailable" && { hostId: event.hostId, code: event.code });
   };
 
+  const patchDisk = (diskOversubscriptionPercent: number) =>
+    world.fetch(world.owner, "PATCH", `/v1/hosts/${host.hostId}`, JSON.stringify({ diskOversubscriptionPercent }));
+
   assert.equal((await patch(10)).status, 200);
   assert.equal((await patch(5)).status, 200);
+  assert.equal((await patchDisk(100)).status, 200);
+  assert.equal((await patchDisk(50)).status, 200);
   assert.deepEqual(await signals(), []);
+  assert.equal(host.holds("TurnOffer"), false);
+
+  assert.equal((await patchDisk(150)).status, 200);
+  assert.deepEqual(await signals(), [{ hostId: host.hostId, code: "PoolExhausted" }]);
   assert.equal(host.holds("TurnOffer"), false);
 
   assert.equal((await patch(25)).status, 200);
