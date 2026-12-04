@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ProblemSchema } from "@tumpel/schemas";
+import { PersonaSchema, ProblemSchema } from "@tumpel/schemas";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
@@ -10,68 +10,60 @@ test("capacity fires only when a waiting box size fits, once, and that start is 
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
   const personaId = await mcpPersona(world);
-  const big = await startBox(world, host, personaId, "plan the big work", "Warm");
-  await host.finishes(big.offer);
-  const bigSubscription = await world.subscribe(big.session, {
-    prompt: "Continue the work",
-    goal: "Land the work",
-    events: ["CapacityAvailable"],
-    crewTags: ["crew:big"],
-  });
-  const small = await startBox(world, host, personaId, "plan the small work", "Warm");
-  await host.finishes(small.offer);
-  const smallSubscription = await world.subscribe(small.session, {
-    prompt: "Continue the work",
-    goal: "Land the work",
-    events: ["CapacityAvailable"],
-    crewTags: ["crew:small"],
-  });
-  const crew = await startBox(world, host, personaId, "build the work", "Warm");
-  await host.finishes(crew.offer);
-  host.report({ memoryBudgetMib: 7_864 });
-  await world.settle();
-  const start = async (boxMemoryMib: number, tag: string): Promise<Response> => {
-    const sized = await world.fetch(
+  const { secretSetId } = PersonaSchema.parse(
+    await (await world.fetch(world.owner, "GET", `/v1/personas/${personaId}`)).json(),
+  );
+  const persona = async (name: string, boxMemoryMib: number, boxDiskMib: number): Promise<string> => {
+    const created = await world.fetch(
       world.owner,
-      "PATCH",
-      `/v1/personas/${personaId}`,
-      JSON.stringify({ boxMemoryMib }),
+      "POST",
+      "/v1/personas",
+      JSON.stringify({
+        name,
+        harness: "ClaudeCode",
+        secretSetId,
+        connectorIds: [],
+        files: [],
+        boxMemoryMib,
+        boxDiskMib,
+      }),
     );
-    assert.equal(sized.status, 200, await sized.clone().text());
-    return world.fetch(
+    assert.equal(created.status, 200, await created.clone().text());
+    return PersonaSchema.parse(await created.json()).personaId;
+  };
+  const wide = await persona("Wide", 4_096, 32_768);
+  const deep = await persona("Deep", 2_048, 65_536);
+  const foreman = await startBox(world, host, personaId, "plan the work", "Warm");
+  await host.finishes(foreman.offer);
+  await world.subscribe(foreman.session, {
+    prompt: "Continue the work",
+    goal: "Land the work",
+    events: ["CapacityAvailable"],
+    crewTags: ["crew:x"],
+  });
+  const crew = await startBox(world, host, wide, "build the work", "Warm");
+  await host.finishes(crew.offer);
+  host.report({ memoryBudgetMib: 7_864, diskBudgetMib: 82_768 });
+  await world.settle();
+  const start = (crewPersonaId: string): Promise<Response> =>
+    world.fetch(
       world.owner,
       "POST",
       "/v1/sessions",
       JSON.stringify({
-        personaId,
+        personaId: crewPersonaId,
         repository: "https://github.com/acme/app",
         model: "opus",
         prompt: "build crew work",
-        tags: [tag],
+        tags: ["crew:x"],
       }),
     );
-  };
-  for (const [boxMemoryMib, tag] of [
-    [4_096, "crew:big"],
-    [2_048, "crew:small"],
-  ] as const) {
-    const refused = await start(boxMemoryMib, tag);
+  for (const crewPersonaId of [wide, deep]) {
+    const refused = await start(crewPersonaId);
     assert.equal(refused.status, 409, await refused.clone().text());
     assert.equal(ProblemSchema.parse(await refused.json()).code, "PoolExhausted");
   }
   const sql = world.tenantSql();
-  const waits = () =>
-    sql
-      .exec(
-        `SELECT w.subscription_id, z.box_memory_mib FROM subscription_room_waits AS w
-        JOIN subscription_room_wait_sizes AS z ON z.subscription_id = w.subscription_id ORDER BY z.box_memory_mib`,
-      )
-      .toArray()
-      .map((row) => [row.subscription_id, row.box_memory_mib]);
-  assert.deepEqual(waits(), [
-    [smallSubscription.subscriptionId, 2_048],
-    [bigSubscription.subscriptionId, 4_096],
-  ]);
   const signals = (): number =>
     Number(
       sql
@@ -89,16 +81,14 @@ test("capacity fires only when a waiting box size fits, once, and that start is 
   await host.dropsIdleBox(crew.offer);
   assert.equal(signals(), 1);
   const capacity = host.takeOffer();
-  assert.equal(capacity.sessionId, small.session.sessionId);
+  assert.equal(capacity.sessionId, foreman.session.sessionId);
   assert.match(capacity.prompt, /"event":"CapacityAvailable"/);
   assert.equal(host.holds("TurnOffer"), false);
-  assert.deepEqual(waits(), [[bigSubscription.subscriptionId, 4_096]]);
 
-  const retried = await start(2_048, "crew:small");
+  const retried = await start(wide);
   assert.equal(retried.status, 200, await retried.clone().text());
   const offer = host.takeOffer();
-  assert.equal(offer.boxMemoryMib, 2_048);
-  assert.notEqual(offer.sessionId, small.session.sessionId);
+  assert.equal(offer.boxMemoryMib, 4_096);
   assert.equal(signals(), 1);
 });
 
@@ -151,8 +141,7 @@ test("a waiting Foreman's own idle Auto box does not wake it until room frees el
   assert.equal(capacity.sessionId, foreman.session.sessionId);
   assert.match(capacity.prompt, /"event":"CapacityAvailable"/);
 });
-
-test("a wait armed before sizes were stored gets one release on the next freed room", async (t) => {
+test("a wait armed before sizes were stored gets one release, even from a revoked host with no room", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -166,7 +155,15 @@ test("a wait armed before sizes were stored gets one release on the next freed r
     crewTags: ["crew:x"],
   });
   host.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib });
-  await world.settle();
+  const other = await world.hostOnline("host-2");
+  const stopped = await startBox(world, other, personaId, "work elsewhere", "Warm");
+  await other.finishes(stopped.offer);
+  const stop = await world.fetch(world.owner, "POST", `/v1/sessions/${stopped.session.sessionId}/stop`);
+  assert.equal(stop.status, 200, await stop.clone().text());
+  await other.dropsIdleBox(stopped.offer);
+  assert.equal((await world.session(stopped.session.sessionId)).state, "Stopped");
+  const revoked = await world.fetch(world.owner, "POST", `/v1/hosts/${other.hostId}/revoke`);
+  assert.equal(revoked.status, 200, await revoked.clone().text());
   const sql = world.tenantSql();
   sql.exec("INSERT INTO subscription_room_waits (subscription_id) VALUES (?)", subscription.subscriptionId);
   const signals = (): number =>
@@ -176,13 +173,12 @@ test("a wait armed before sizes were stored gets one release on the next freed r
         .one().count,
     );
 
-  host.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib - 512 });
-  await world.settle();
+  const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${stopped.session.sessionId}/archive`);
+  assert.equal(archived.status, 200, await archived.clone().text());
   assert.equal(signals(), 1);
   const capacity = host.takeOffer();
   assert.equal(capacity.sessionId, foreman.session.sessionId);
   assert.match(capacity.prompt, /"event":"CapacityAvailable"/);
-  assert.equal(sql.exec("SELECT COUNT(*) AS count FROM subscription_room_waits").one().count, 0);
 
   host.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib - 1_024 });
   await world.settle();

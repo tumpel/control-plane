@@ -25,7 +25,7 @@ const foremanBusyOnFullHost = async (t: TestContext) => {
 
 const refusalOf = (foreman: { sessionId: string; personaId: string; model: string }, turnId: string) => ({
   tenantId: TENANT_ID,
-  refusal: { code: "PoolExhausted", detail: "The host has no room." },
+  refusal: { code: "NoCredential", detail: "The persona has no credential." },
   caller: { kind: "Turn", sessionId: foreman.sessionId, turnId },
   personaId: foreman.personaId,
   model: foreman.model,
@@ -52,7 +52,7 @@ test("a busy Foreman queues one delivery on a refusal and writes only the event 
   const initialRows = events();
   const initialMeter = world.tenantRowsWritten();
   assert.deepEqual(await world.call("recordStartRefusal", input), { kind: "Recorded" });
-  assert.equal(world.tenantRowsWritten() - initialMeter, 15);
+  assert.equal(world.tenantRowsWritten() - initialMeter, 11);
   assert.equal(events() - initialRows, 1);
   assert.equal(deliveries(), 1);
   assert.equal(host.holds("TurnOffer"), false);
@@ -96,7 +96,7 @@ test("a refusal delivery keeps its prompt and cursor across a host retry and a r
   await host.finishes(foremanTurn);
   const first = host.takeOffer();
   assert.equal(first.sessionId, foreman.sessionId);
-  assert.match(first.prompt, /"code":"PoolExhausted"/);
+  assert.match(first.prompt, /"code":"NoCredential"/);
   const cursorAfterCompose = (await world.subscription(subscription.subscriptionId)).cursorEventId;
   assert.equal(cursorAfterCompose, subscription.cursorEventId);
 

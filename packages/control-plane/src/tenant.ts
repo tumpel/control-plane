@@ -59,14 +59,7 @@ import {
 import { TenantConnectors } from "./tenant-connectors.ts";
 import { appendEvent, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
-import {
-  memberRows,
-  type NewSession,
-  SESSION_TAG_LIMIT,
-  type Sent,
-  type SessionStarted,
-  sealContext,
-} from "./tenant-sessions";
+import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, type StartRefusedBy, sealContext } from "./tenant-sessions";
 import { type SavedCounter, UsageMeter } from "./usage-meter.ts";
 import { webhookSenderName } from "./webhook-sender.ts";
 
@@ -307,77 +300,48 @@ export class Tenant extends TenantConnectors {
   }: TenantInput<"recordStartRefusal">): z.infer<typeof RecordStartRefusalResultSchema> {
     const crewTags = this.startTags(caller, requestedTags);
     if (crewTags.length > SESSION_TAG_LIMIT) return { kind: "TagsOverLimit", tagCount: crewTags.length };
-    const persona = this.personaRow(personaId);
-    if (persona === null) throw new Error(`persona ${personaId} vanished before its refused start was recorded`);
-    this.ctx.storage.transactionSync(() =>
-      this.recordRefused(
-        { event: "StartRefused", operation: "Start", refusal, personaId, model, caller, crewTags },
-        persona,
-        now,
-      ),
+    this.recordRefused(
+      { event: "StartRefused", operation: "Start", refusal, personaId, model, caller, crewTags },
+      null,
+      now,
     );
     return { kind: "Recorded" };
   }
 
-  private unplacedStart<T>(input: NewSession, started: SessionStarted<T>, now: number): SessionStarted<T> {
-    if (started.kind !== "Unplaced") return started;
-    const { personaId, model, tags = [] } = input.start;
-    const caller = input.startedBy;
-    if (caller.kind !== "Person" && caller.kind !== "Turn")
-      throw new Error(
-        `the start operation records refusals for people and turns, and this start came from a ${caller.kind}`,
-      );
-    const { problem } = unplaced(started.hosts, "start again");
-    this.ctx.storage.transactionSync(() =>
+  private startRefused(input: TenantInput<"startSession">["input"], now: number): StartRefusedBy {
+    return (launch, hosts, crewTags) => {
+      const { startedBy: caller, start } = input;
+      if (caller.kind !== "Person" && caller.kind !== "Turn")
+        throw new Error(`the start operation serves people and turns, and this start came from a ${caller.kind}`);
+      const { problem } = unplaced(hosts, "start again");
+      const refusal = startRefusal(problem.code, problem.detail);
+      const { personaId, model } = start;
       this.recordRefused(
-        {
-          event: "StartRefused",
-          operation: "Start",
-          refusal: startRefusal(problem.code, problem.detail),
-          personaId,
-          model,
-          caller,
-          crewTags: this.startTags(caller, tags),
-        },
-        this.boxSize(personaId),
+        { event: "StartRefused", operation: "Start", refusal, personaId, model, caller, crewTags },
+        launch,
         now,
-      ),
-    );
-    return started;
+      );
+    };
   }
 
-  private unplacedSend(
-    tenantId: string,
-    sessionId: string,
+  private sendRefused(
     caller: TenantInput<"sendTurn">["caller"],
     hosts: TenantInput<"sendTurn">["hosts"],
-    sent: Sent,
     now: number,
-  ): Sent {
-    if (sent.kind !== "Unplaced" && sent.kind !== "Stranded") return sent;
-    const session = this.getSession(tenantId, sessionId);
-    if (session === null) throw new Error(`session ${sessionId} vanished before its refused send was recorded`);
-    const { problem } =
-      sent.kind === "Unplaced"
-        ? unplaced(sent.hosts, "send the turn again")
-        : stranded(session, hosts, sent.missingTurnIds);
-    const { personaId, model, tags: crewTags } = session;
-    this.ctx.storage.transactionSync(() =>
+  ): SendRefusedBy {
+    return (launch, session, refused) => {
+      const { problem } =
+        refused.kind === "Unplaced"
+          ? unplaced(refused.hosts, "send the turn again")
+          : stranded(session, hosts, refused.missingTurnIds);
+      const refusal = startRefusal(problem.code, problem.detail);
+      const { personaId, model, tags: crewTags } = session;
       this.recordRefused(
-        {
-          event: "StartRefused",
-          operation: "Send",
-          refusal: startRefusal(problem.code, problem.detail),
-          personaId,
-          model,
-          caller,
-          crewTags,
-        },
-        this.sessionBox(sessionId),
+        { event: "StartRefused", operation: "Send", refusal, personaId, model, caller, crewTags },
+        launch,
         now,
-      ),
-    );
-    return sent;
+      );
+    };
   }
 
   private async recordSendRefusal({
@@ -390,12 +354,10 @@ export class Tenant extends TenantConnectors {
     const session = await this.readSession(tenantId, sessionId);
     if (session === null) return { kind: "NotFound" };
     const { personaId, model, tags: crewTags } = session;
-    this.ctx.storage.transactionSync(() =>
-      this.recordRefused(
-        { event: "StartRefused", operation: "Send", refusal, personaId, model, caller, crewTags },
-        this.sessionBox(sessionId),
-        now,
-      ),
+    this.recordRefused(
+      { event: "StartRefused", operation: "Send", refusal, personaId, model, caller, crewTags },
+      null,
+      now,
     );
     return { kind: "Recorded" };
   }
@@ -598,19 +560,21 @@ export class Tenant extends TenantConnectors {
       read: await this.repositoryReadToken(tenantId, personaId, repository, now, permissions),
     }),
     startSession: async ({ tenantId, input, now }) => ({
-      started: this.unplacedStart(input, await this.startSession(tenantId, input, now), now),
+      started: await this.startSession(tenantId, input, now, this.startRefused(input, now)),
     }),
     startSessionFromIssue: async ({ tenantId, input, issue, now }) => ({
-      started: this.unplacedStart(input, await this.startSessionFromIssue(tenantId, input, issue, now), now),
+      started: await this.startSessionFromIssue(tenantId, input, issue, now, this.startRefused(input, now)),
     }),
     sendTurn: async ({ tenantId, sessionId, send, caller, hosts, now }) => ({
-      sent: this.unplacedSend(
+      sent: await this.sendTurn(
         tenantId,
         sessionId,
+        send,
         caller,
         hosts,
-        await this.sendTurn(tenantId, sessionId, send, caller, hosts, now),
         now,
+        null,
+        this.sendRefused(caller, hosts, now),
       ),
     }),
     stopSession: async ({ tenantId, sessionId, cancelledBy, now }) => ({

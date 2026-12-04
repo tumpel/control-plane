@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
 import { ProblemSchema } from "@tumpel/schemas";
 import { DEFAULT_USAGE, type HostUsage } from "./harness/supervisor.ts";
-import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
+import { World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
 
 const foremanIdleOnFullHost = async (
@@ -34,18 +34,19 @@ const foremanIdleOnFullHost = async (
   host.report(full === "Boxes" ? { memoryBudgetMib: boxes * box, memoryHeldMib: 0, diskHeldMib: 100_000 } : full);
   await world.settle();
   const refuse = async (): Promise<void> => {
-    assert.deepEqual(
-      await world.call("recordStartRefusal", {
-        tenantId: TENANT_ID,
-        refusal: { code: "PoolExhausted", detail: "The host has no room." },
-        caller: { kind: "Person", principalId: PRINCIPAL_ID },
+    const refused = await world.fetch(
+      world.owner,
+      "POST",
+      "/v1/sessions",
+      JSON.stringify({
         personaId,
+        repository: "https://github.com/acme/app",
         model: "opus",
-        requestedTags: ["crew:x"],
-        now: Date.now(),
+        prompt: "build more work",
+        tags: ["crew:x"],
       }),
-      { kind: "Recorded" },
     );
+    assert.equal(refused.status, 409, await refused.clone().text());
   };
   await refuse();
   await host.finishes(foreman.offer);

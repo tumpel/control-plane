@@ -92,6 +92,7 @@ import { PackCleanup } from "./pack-cleanup.ts";
 import { personaFileKey, sha256Hex } from "./persona-files";
 import {
   type BoxSize,
+  carries,
   degradedOnly,
   fitsEver,
   type HeldBox,
@@ -213,6 +214,16 @@ export type Sent =
   | { kind: "CredentialRefused"; personaId: string; refusal: CredentialRefusal };
 
 type SendRefusal = Exclude<Sent, { kind: "Sent" }>;
+
+export type Launch = { box: BoxSize; hostIds: string[] };
+
+export type StartRefusedBy = (launch: Launch, hosts: Unplaceable[], tags: string[]) => void;
+
+export type SendRefusedBy = (
+  launch: Launch,
+  session: Session,
+  refused: Extract<Sent, { kind: "Unplaced" | "Stranded" }>,
+) => void;
 
 export type Claim = () => SendRefusal | null;
 
@@ -1026,13 +1037,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (code === null) return;
     const session = this.sessionRow(sessionId);
     if (session === null) throw new Error(`session ${sessionId} vanished before its capacity signal`);
-    this.releaseRoom(session.host_id, code, now);
-  }
-
-  protected sessionBox(sessionId: string): BoxSize {
-    const session = this.sessionRow(sessionId);
-    if (session === null) throw new Error(`session ${sessionId} vanished before its box size was read`);
-    return boxSizeOf(session);
+    this.releaseRoom(session.host_id, code, now, false);
   }
 
   protected personaRow(personaId: string): PersonaRow | null {
@@ -1087,7 +1092,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return { kind: "Served", token: { accessToken, expiresAt: iso(expiresAt) } };
   }
 
-  protected boxSize(personaId: string): PersonaRow {
+  private boxSize(personaId: string): PersonaRow {
     const persona = this.personaRow(personaId);
     if (persona === null) throw new Error(`persona ${personaId} is gone, so its box size is unknown`);
     return persona;
@@ -1730,6 +1735,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     hostId: string,
     code: Extract<NewTenantEvent, { event: "CapacityAvailable" }>["code"],
     now: number,
+    newHost: boolean,
   ): void;
 
   protected abstract offerRoomedSetup(tenantId: string, hostId: string, onShort: "Wait" | "Fail"): Promise<void>;
@@ -1744,7 +1750,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const after = this.hostHeadroom(hostId);
     if (after === undefined) throw new Error(`host ${hostId} has no committed report`);
     const code = roomFreed(before, after);
-    if (code !== null) this.releaseRoom(hostId, code, now);
+    if (code !== null) this.releaseRoom(hostId, code, now, false);
   }
 
   private reportHost(hostId: string, report: HostReport): void {
@@ -1838,7 +1844,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const before = becamePresent ? undefined : heard;
       this.reportHost(hostId, report);
       if (before !== undefined) this.headroomChanged(hostId, before, report.now);
-      if (becamePresent) this.releaseRoom(hostId, "NoHostAvailable", report.now);
+      if (becamePresent) this.releaseRoom(hostId, "NoHostAvailable", report.now, heard === undefined);
       clearSupersededFailure(this.ctx.storage.sql, hostId);
       return {
         dropped: this.unheldRunningTurns(hostId, heldTurnIds),
@@ -2149,8 +2155,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  protected startSession(tenantId: string, input: NewSession, now: number): Promise<SessionStarted<StartedSession>> {
-    return this.begin(tenantId, input, now, () => undefined);
+  protected startSession(
+    tenantId: string,
+    input: NewSession,
+    now: number,
+    onRefused?: StartRefusedBy,
+  ): Promise<SessionStarted<StartedSession>> {
+    return this.begin(tenantId, input, now, () => undefined, onRefused);
   }
 
   protected async startSessionFromIssue(
@@ -2158,17 +2169,24 @@ export abstract class TenantSessions extends DurableObject<Env> {
     input: NewSession,
     issue: IssueOfSession,
     now: number,
+    onRefused?: StartRefusedBy,
   ): Promise<SessionStarted<StartedSessionFromIssue>> {
-    const begun = await this.begin(tenantId, input, now, (sessionId) => {
-      this.ctx.storage.sql.exec(
-        "INSERT INTO session_issues (session_id, issue_number, title, html_url, branch) VALUES (?, ?, ?, ?, ?)",
-        sessionId,
-        issue.issueNumber,
-        issue.title,
-        issue.htmlUrl,
-        issue.branch,
-      );
-    });
+    const begun = await this.begin(
+      tenantId,
+      input,
+      now,
+      (sessionId) => {
+        this.ctx.storage.sql.exec(
+          "INSERT INTO session_issues (session_id, issue_number, title, html_url, branch) VALUES (?, ?, ?, ?, ?)",
+          sessionId,
+          issue.issueNumber,
+          issue.title,
+          issue.htmlUrl,
+          issue.branch,
+        );
+      },
+      onRefused,
+    );
     if (begun.kind !== "Started") return begun;
     return {
       kind: "Started",
@@ -2181,6 +2199,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     input: NewSession,
     now: number,
     record: (sessionId: string) => void,
+    onRefused: StartRefusedBy = () => undefined,
   ): Promise<SessionStarted<StartedSession>> {
     const { start } = input;
     const tags = this.startTags(input.startedBy, start.tags ?? []);
@@ -2202,7 +2221,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
       now - presenceGraceMs(settingsOf(this.env)),
     );
     const placement = placed;
-    if (placement.kind === "Refused") return { kind: "Unplaced", hosts: placement.hosts };
+    if (placement.kind === "Refused") {
+      const hostIds = input.hosts.filter((host) => carries(host, image.image)).map((host) => host.hostId);
+      onRefused({ box: { boxMemoryMib, boxDiskMib }, hostIds }, placement.hosts, tags);
+      return { kind: "Unplaced", hosts: placement.hosts };
+    }
     const session: SessionRow = {
       session_id: crypto.randomUUID(),
       principal_id: input.principalId,
@@ -2310,6 +2333,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     hosts: HostRecord[],
     now: number,
     claim: Claim | null = null,
+    onRefused: SendRefusedBy = () => undefined,
   ): Promise<Sent> {
     const session = this.sessionRow(sessionId);
     if (session === null) return { kind: "NotFound" };
@@ -2324,8 +2348,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (await deployDraining(this.env.RELEASES)) return { kind: "Draining" };
     if (this.inFlightTurns(sessionId).length > 0) return this.sendWaiting(tenantId, session, send, caller, now, claim);
     const online =
-      !this.staleHosts(now).has(session.host_id) &&
-      hosts.some((host) => host.hostId === session.host_id && host.state === "Online");
+      hosts.some((host) => host.hostId === session.host_id && host.state !== "Revoked") &&
+      !this.becamePresent(this.hostHeadroom(session.host_id), now);
     if (online && session.state !== "Stopped") {
       const boxId = session.state === "Stopped" ? crypto.randomUUID() : session.box_id;
       const turn = this.runTurn(session, session.host_id, boxId, send, caller, now, claim);
@@ -2334,7 +2358,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return { kind: "Sent", turn: toTurn(tenantId, turn, null, NONE_STALE) };
     }
     const missingTurnIds = session.state === "Stopped" ? [] : this.unsnapshottedTurns(sessionId);
-    if (missingTurnIds.length > 0) return { kind: "Stranded", missingTurnIds };
+    const refuse = (refused: Extract<Sent, { kind: "Unplaced" | "Stranded" }>, hostIds: string[]): Sent => {
+      const view = this.getSession(tenantId, sessionId);
+      if (view === null) throw new Error(`session ${sessionId} vanished while its send was refused`);
+      onRefused({ box: boxSizeOf(session), hostIds }, view, refused);
+      return refused;
+    };
+    if (missingTurnIds.length > 0) return refuse({ kind: "Stranded", missingTurnIds }, [session.host_id]);
     const image = await this.imageAvailability(session.harness, session.harness_version, now);
     if (image.kind === "ReleaseUnreadable") return image;
     const from = await this.hostName(tenantId, session.host_id);
@@ -2354,7 +2384,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
       placement.kind === "Refused" &&
       session.state === "Stopped" &&
       this.fitsSomeHost(hosts, usages, image.image, boxSizeOf(session));
-    if (placement.kind === "Refused" && !held) return { kind: "Unplaced", hosts: placement.hosts };
+    if (placement.kind === "Refused" && !held)
+      return refuse(
+        { kind: "Unplaced", hosts: placement.hosts },
+        hosts.filter((host) => carries(host, image.image)).map((host) => host.hostId),
+      );
     if (placement.kind === "Refused" || this.inFlightTurns(sessionId).length > 0)
       return this.sendWaiting(tenantId, session, send, caller, now, claim);
     const hostId = placement.host.hostId;
@@ -2910,7 +2944,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return this.getSession(tenantId, sessionId, this.staleHosts(Date.now()));
   }
 
-  protected getSession(tenantId: string, sessionId: string, stale: StaleHosts = NONE_STALE): Session | null {
+  private getSession(tenantId: string, sessionId: string, stale: StaleHosts = NONE_STALE): Session | null {
     const [row] = this.ctx.storage.sql
       .exec<SessionViewRow>(`${SESSION_VIEW_SELECT} WHERE s.session_id = ?`, sessionId)
       .toArray();
