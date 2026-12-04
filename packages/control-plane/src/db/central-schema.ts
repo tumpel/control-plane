@@ -251,6 +251,13 @@ export const oauthCodes = sqliteTable(
   ],
 );
 
+export const oauthRefreshRotations = sqliteTable("oauth_refresh_rotations", {
+  parentSha256: text("parent_sha256")
+    .primaryKey()
+    .references((): AnySQLiteColumn => oauthTokens.tokenSha256, { onDelete: "cascade" }),
+  nonce: text("nonce").notNull(),
+});
+
 export const oauthRequests = sqliteTable("oauth_requests", {
   requestId: text("request_id").primaryKey(),
   clientId: text("client_id")
