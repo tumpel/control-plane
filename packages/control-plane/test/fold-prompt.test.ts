@@ -62,7 +62,7 @@ test("a goal prompt folds a queued prompt that brings it to exactly the limit, a
   assert.deepEqual(refused, []);
 });
 
-test("folding stops at the first queued prompt that does not fit or is held, and asks for no candidate after it", () => {
+test("folding stops at the first queued prompt that does not fit, and asks for no candidate after it", () => {
   const head = { turnId: "t1", source: "a send", prompt: "one", goal: null };
   const fits = { turnId: "t2", source: "a send", prompt: "two", goal: null };
   const large = { turnId: "t3", source: "a send", prompt: "x".repeat(200), goal: null };

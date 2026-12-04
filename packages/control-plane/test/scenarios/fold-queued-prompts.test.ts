@@ -6,7 +6,7 @@ import { World } from "./harness/world.ts";
 const foldedDetail = (head: string): string =>
   `This prompt was folded into turn ${head}, which runs it with the prompts queued beside it. Read turn ${head} for the outcome.`;
 
-test("a person send and a delivery queued behind a running turn run as one turn, and the head settles the delivery", async (t) => {
+test("a person send and two deliveries queued behind a running turn run as one turn, and the head settles both deliveries", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -24,6 +24,12 @@ test("a person send and a delivery queued behind a running turn run as one turn,
     events: ["TurnCompleted"],
     crewTags: ["crew:epic"],
   });
+  const review = await world.subscribe(foreman, {
+    prompt: "review the step",
+    goal: "the epic is reviewed",
+    events: ["TurnCompleted"],
+    crewTags: ["crew:epic"],
+  });
   const foremanTurn = host.takeOffer();
   await host.claims(foremanTurn);
   await world.passes(1);
@@ -38,36 +44,55 @@ test("a person send and a delivery queued behind a running turn run as one turn,
   await host.finishes(foremanTurn);
   const head = host.takeOffer();
   assert.deepEqual([head.sessionId, head.turnId], [foreman.sessionId, person.turnId]);
-  const delivery = new RegExp(
-    `^Prompt from a send, turn ${person.turnId}:\\nalso bump the version\\n\\n---\\n\\nPrompt from the events of subscription ${subscription.subscriptionId}, turn ([^:]+):\\nhand out the next step\\n`,
-  ).exec(head.prompt)?.[1];
-  if (delivery === undefined) throw new Error(`the offer folds the delivery: ${head.prompt}`);
-  assert.match(head.prompt, new RegExp(`"turnId":"${crewTurn.turnId}"`));
-  assert.equal(host.holds("TurnOffer"), false);
-  const folded = await world.turn(delivery);
-  assert.deepEqual(folded.state === "Failed" ? [folded.reason, folded.detail] : [folded.state], [
-    "Cancelled",
-    foldedDetail(person.turnId),
-  ]);
-  const lastEventId = Number(
-    world.tenantSql().exec("SELECT last_event_id FROM subscription_turns WHERE turn_id = ?", delivery).one()
-      .last_event_id,
+  assert.match(
+    head.prompt,
+    new RegExp(`^Prompt from a send, turn ${person.turnId}:\\nalso bump the version\\n\\n---\\n\\n`),
   );
+  const deliveries = [subscription, review].map(({ subscriptionId, prompt }) => {
+    const turnId = new RegExp(
+      `Prompt from the events of subscription ${subscriptionId}, turn ([^:]+):\\n${prompt}\\n`,
+    ).exec(head.prompt)?.[1];
+    if (turnId === undefined) throw new Error(`the offer folds the delivery of ${subscriptionId}: ${head.prompt}`);
+    const lastEventId = Number(
+      world.tenantSql().exec("SELECT last_event_id FROM subscription_turns WHERE turn_id = ?", turnId).one()
+        .last_event_id,
+    );
+    return { subscriptionId, turnId, lastEventId };
+  });
+  assert.equal([...head.prompt.matchAll(new RegExp(`"turnId":"${crewTurn.turnId}"`, "g"))].length, 2);
+  assert.equal(host.holds("TurnOffer"), false);
+  for (const { turnId } of deliveries) {
+    const folded = await world.turn(turnId);
+    assert.deepEqual(folded.state === "Failed" ? [folded.reason, folded.detail] : [folded.state], [
+      "Cancelled",
+      foldedDetail(person.turnId),
+    ]);
+  }
 
-  const before = world.events(world.owner).length;
+  const before = Number(world.tenantSql().exec("SELECT MAX(event_id) AS id FROM events").one().id);
   await host.claims(head);
   await host.finishes(head);
-  const ended = world.events(world.owner).slice(before);
-  assert.deepEqual(
-    ended.filter((event) => event === "TurnCompleted" || event === "TurnFailed"),
-    ["TurnCompleted"],
-  );
-  assert.ok(ended.includes("SessionIdle"));
-  const cursor = world
+  const ended = world
     .tenantSql()
-    .exec("SELECT cursor_event_id FROM subscriptions WHERE subscription_id = ?", subscription.subscriptionId)
-    .one().cursor_event_id;
-  assert.equal(Number(cursor), lastEventId);
+    .exec("SELECT payload FROM events WHERE event_id > ? ORDER BY event_id", before)
+    .toArray()
+    .map((row) => JSON.parse(String(row.payload)) as { event: string; turnId?: string });
+  assert.deepEqual(
+    ended
+      .filter(({ event }) => event === "TurnCompleted" || event === "TurnFailed" || event === "SessionIdle")
+      .map(({ event, turnId }) => [event, turnId]),
+    [
+      ["TurnCompleted", person.turnId],
+      ["SessionIdle", person.turnId],
+    ],
+  );
+  for (const { subscriptionId, lastEventId } of deliveries) {
+    const cursor = world
+      .tenantSql()
+      .exec("SELECT cursor_event_id FROM subscriptions WHERE subscription_id = ?", subscriptionId)
+      .one().cursor_event_id;
+    assert.equal(Number(cursor), lastEventId);
+  }
   const session = await world.session(foreman.sessionId);
   assert.deepEqual([session.state, session.lastTurn.turnId], ["Idle", person.turnId]);
   assert.equal(host.holds("TurnOffer"), false, "the delivered event is not delivered again");
@@ -171,7 +196,7 @@ test("a waiting send is cancelled before the fold, and refused TurnNotWaiting af
   assert.equal(ProblemSchema.parse(await refused.json()).code, "TurnNotWaiting");
 });
 
-test("a goal head near the limit folds no delivery, and the backlog goes out in two batches with no event twice", async (t) => {
+test("a goal head near the limit folds the short send before an oversized delivery and stops there, and the backlog goes out in two batches with no event twice", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -191,7 +216,9 @@ test("a goal head near the limit folds no delivery, and the backlog goes out in 
   });
   const foremanTurn = host.takeOffer();
   await host.claims(foremanTurn);
-  const person = await world.sendTurn(foreman.sessionId, "x".repeat(3_850), "the release is out");
+  const person = await world.sendTurn(foreman.sessionId, "x".repeat(3_700), "the release is out");
+  await world.passes(1);
+  const before = await world.sendTurn(foreman.sessionId, "short before");
   await world.passes(1);
   const crew = await world.startSession({ prompt: "build part 0", tags: ["crew:epic"] });
   for (let part = 1; part <= 30; part += 1) {
@@ -200,17 +227,22 @@ test("a goal head near the limit folds no delivery, and the backlog goes out in 
     await host.finishes(offer);
     if (part < 30) await world.sendTurn(crew.sessionId, `build part ${part}`);
   }
+  await world.passes(1);
+  const after = await world.sendTurn(foreman.sessionId, "short after");
 
   await host.finishes(foremanTurn);
   const goalTurn = host.takeOffer();
   assert.equal(goalTurn.turnId, person.turnId);
-  assert.doesNotMatch(goalTurn.prompt, /Prompt from/);
+  assert.match(goalTurn.prompt, new RegExp(`Prompt from a send, turn ${before.turnId}:\\nshort before\\n`));
+  assert.doesNotMatch(goalTurn.prompt, /Prompt from the events|short after/);
+  assert.equal((await world.turn(after.turnId)).state, "Offered");
   await host.claims(goalTurn);
   await host.finishes(goalTurn);
 
   const eventIds = (prompt: string): number[] =>
     [...prompt.matchAll(/"eventId":(\d+)/g)].map((match) => Number(match[1]));
   const firstBatch = host.takeOffer();
+  assert.match(firstBatch.prompt, new RegExp(`Prompt from a send, turn ${after.turnId}:\\nshort after$`));
   const first = eventIds(firstBatch.prompt);
   assert.equal(new Set(first).size, first.length, "no event twice in one turn");
   await host.claims(firstBatch);

@@ -637,7 +637,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     const carried = sql
       .exec<{ turn_id: string; subscription_id: string; composed: number; last_event_id: number }>(
         `SELECT st.turn_id, st.subscription_id, st.composed, st.last_event_id FROM subscription_turns AS st
-        WHERE ${CARRIER} = ? ORDER BY st.turn_id`,
+        WHERE st.turn_id = ?1 OR st.turn_id IN (SELECT turn_id FROM turn_folds WHERE head_turn_id = ?1) ORDER BY st.turn_id`,
         event.turnId,
       )
       .toArray();

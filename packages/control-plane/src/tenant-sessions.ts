@@ -1039,16 +1039,23 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return { kind: "Composed", prompt };
   }
 
-  private fold(harness: string, head: TurnRow, now: number): void {
+  private fold(harness: string, head: TurnRow, now: number): OfferedPrompt {
     const sql = this.ctx.storage.sql;
-    const waiting = this.inFlightTurns(head.session_id).filter((row) => row.offer_sent === 0);
     const detail = `This prompt was folded into turn ${head.turn_id}, which runs it with the prompts queued beside it. Read turn ${head.turn_id} for the outcome.`;
-    let at = 0;
-    this.foldedPrompt(harness, head, () => {
-      const row = waiting[at];
-      at += 1;
+    let behind = head.turn_id;
+    return this.foldedPrompt(harness, head, () => {
+      const [row] = sql
+        .exec<{ turn_id: string }>(
+          `SELECT turn_id FROM turns WHERE session_id = ?1 AND state = 'Offered' AND offer_sent = 0
+            AND (created_at, rowid) > (SELECT created_at, rowid FROM turns WHERE turn_id = ?2)
+          ORDER BY created_at, rowid LIMIT 1`,
+          head.session_id,
+          behind,
+        )
+        .toArray();
       const turn = row === undefined ? null : this.turnRow(row.turn_id);
       if (turn === null) return null;
+      behind = turn.turn_id;
       const fragment = this.fragmentPrompt(turn);
       if (fragment.kind === "Uncomposable") return null;
       return {
@@ -1375,14 +1382,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private async offer(tenantId: string, session: SessionRow, turn: TurnRow): Promise<void> {
-    this.ctx.storage.transactionSync(() => {
+    const prompt = this.ctx.storage.transactionSync(() => {
       const flipped = this.ctx.storage.sql.exec(
         "UPDATE turns SET offer_sent = 1, unheld_heartbeats = 0 WHERE turn_id = ? AND offer_sent = 0",
         turn.turn_id,
       ).rowsWritten;
-      if (flipped > 0) this.fold(session.harness, turn, Date.now());
+      return flipped > 0 ? this.fold(session.harness, turn, Date.now()) : this.recordedPrompt(session.harness, turn);
     });
-    const offer = await this.armOffer(tenantId, session, turn);
+    const offer = await this.composeOffer(tenantId, session, turn, prompt);
     if (offer === null) return;
     const refused = this.reportRefusesOffer(session.host_id, Date.now());
     if (refused !== null) return this.sendSettled(tenantId, turn.turn_id, session.host_id, refused);
@@ -1712,8 +1719,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return offer;
   }
 
-  private async composeOffer(tenantId: string, session: SessionRow, turn: TurnRow): Promise<StoredTurnOffer | null> {
-    const composed = this.offerMessage(session, turn);
+  private async composeOffer(
+    tenantId: string,
+    session: SessionRow,
+    turn: TurnRow,
+    prompt: OfferedPrompt = this.recordedPrompt(session.harness, turn),
+  ): Promise<StoredTurnOffer | null> {
+    const composed = this.offerMessage(session, turn, prompt);
     if (composed.kind === "Composed") return composed.offer;
     const detail = `the turn's offer could not be composed, so it never reached a host; report this to the tumpel maintainers, then send the turn again: ${composed.cause}`;
     await this.failTurn(
@@ -1726,10 +1738,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return null;
   }
 
-  private offerMessage(
-    session: SessionRow,
-    turn: TurnRow,
-  ): { kind: "Composed"; offer: StoredTurnOffer } | { kind: "Uncomposable"; cause: string } {
+  private recordedPrompt(harness: string, turn: TurnRow): OfferedPrompt {
     const folds = this.ctx.storage.sql
       .exec<{ turn_id: string }>(
         `SELECT f.turn_id FROM turn_folds AS f JOIN turns AS t USING (turn_id)
@@ -1739,7 +1748,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .toArray();
     let at = 0;
     let accepted = 0;
-    const prompt = this.foldedPrompt(session.harness, turn, () => {
+    const prompt = this.foldedPrompt(harness, turn, () => {
       const row = folds[at];
       at += 1;
       const folded = row === undefined ? null : this.turnRow(row.turn_id);
@@ -1752,8 +1761,17 @@ export abstract class TenantSessions extends DurableObject<Env> {
         },
       };
     });
+    if (prompt.kind === "Composed" && accepted < folds.length)
+      throw new Error(`turn ${turn.turn_id} no longer fits the prompts folded into it`);
+    return prompt;
+  }
+
+  private offerMessage(
+    session: SessionRow,
+    turn: TurnRow,
+    prompt: OfferedPrompt,
+  ): { kind: "Composed"; offer: StoredTurnOffer } | { kind: "Uncomposable"; cause: string } {
     if (prompt.kind === "Uncomposable") return prompt;
-    if (accepted < folds.length) throw new Error(`turn ${turn.turn_id} no longer fits the prompts folded into it`);
     const prebuild = this.hostPrebuild(session.session_id);
     const offer: StoredTurnOffer = {
       type: "TurnOffer",
@@ -3277,6 +3295,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const turn = this.turnRow(turnId);
     const session = turn === null ? null : this.sessionRow(turn.session_id);
     if (turn === null || session === null || turn.state !== "Offered") return { kind: "Withdrawn" };
+    const prompt = this.recordedPrompt(session.harness, turn);
+    if (prompt.kind === "Uncomposable")
+      throw new Error(`turn ${turnId} was offered and then could not be composed: ${prompt.cause}`);
     const entry = catalogEntry(session.harness, session.harness_version);
     if (entry === undefined) {
       const detail = `the session runs ${session.harness} ${session.harness_version}, which left the harness catalog, so no image runs the turn; start a new session on a listed version`;
