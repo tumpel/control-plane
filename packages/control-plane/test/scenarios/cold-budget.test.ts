@@ -30,6 +30,7 @@ test("a session list page stays inside the budget and reads no more rows as the 
       memoryAvailableMib: 500_000,
       diskBudgetMib: 5_000_000,
     },
+    diskFree: { state: "NotReported" },
     now: Date.now(),
     channelProtocol: ChannelProtocol.Oldest,
   });

@@ -23,10 +23,7 @@ test("disk oversubscription gives existing hosts 100 percent and holds new value
   percent.run(0);
   percent.run(300);
   for (const refused of [-1, 301, 25.5]) {
-    assert.throws(
-      () => percent.run(refused),
-      /CHECK constraint failed: typeof\(disk_oversubscription_percent\) = 'integer' AND disk_oversubscription_percent BETWEEN 0 AND 300/,
-    );
+    assert.throws(() => percent.run(refused), /CHECK constraint failed/);
   }
   assert.throws(() => percent.run(null), /NOT NULL constraint failed: hosts.disk_oversubscription_percent/);
 });

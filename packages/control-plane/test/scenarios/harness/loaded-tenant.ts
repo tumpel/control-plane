@@ -45,6 +45,7 @@ export const loadedTenant = async (t: { after(fn: () => void): void }) => {
     heldTurnIds: [],
     boxCapacity: 64,
     usage: { boxesWarm: 0, loadAverage: 0, memoryAvailableMib: 30000, ...BUDGETS },
+    diskFree: { state: "NotReported" },
     now: Date.now(),
     channelProtocol: ChannelProtocol.Oldest,
   });

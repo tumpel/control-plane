@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { HostSchema, ProblemSchema } from "@tumpel/schemas";
 import { UNMETERED, World } from "./harness/world.ts";
 
-test("a host patch changes name and percentage, keeps an explicit 0 and refuses null, unknown keys, gone, revoked and raced hosts", async (t) => {
+test("a host patch changes name and both percentages, keeps an explicit 0 and refuses null, out of range, unknown keys, gone, revoked and raced hosts", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
   const { hostId } = await world.enrol(world.owner, "before");
@@ -11,73 +11,96 @@ test("a host patch changes name and percentage, keeps an explicit 0 and refuses 
     world.fetch(world.owner, "PATCH", `/v1/hosts/${id}`, JSON.stringify(body));
   const read = async () => {
     const host = HostSchema.parse(await (await world.fetch(world.owner, "GET", `/v1/hosts/${hostId}`)).json());
-    return [host.name, host.memoryOversubscriptionPercent];
+    return [host.name, host.memoryOversubscriptionPercent, host.diskOversubscriptionPercent];
   };
   const problem = async (response: Response) => [response.status, ProblemSchema.parse(await response.json()).code];
 
-  const patched = await patch(hostId, { name: "after", memoryOversubscriptionPercent: 60 });
+  assert.deepEqual(await read(), ["before", 25, 100]);
+  const patched = await patch(hostId, {
+    name: "after",
+    memoryOversubscriptionPercent: 60,
+    diskOversubscriptionPercent: 300,
+  });
   assert.equal(patched.status, 200);
-  const both = HostSchema.parse(await patched.json());
-  assert.deepEqual([both.name, both.memoryOversubscriptionPercent], ["after", 60]);
-  assert.deepEqual(await read(), ["after", 60]);
+  const all = HostSchema.parse(await patched.json());
+  assert.deepEqual([all.name, all.memoryOversubscriptionPercent, all.diskOversubscriptionPercent], ["after", 60, 300]);
+  assert.deepEqual(await read(), ["after", 60, 300]);
 
   assert.equal((await patch(hostId, { memoryOversubscriptionPercent: 0 })).status, 200);
-  assert.deepEqual(await read(), ["after", 0]);
+  assert.deepEqual(await read(), ["after", 0, 300]);
+  assert.equal((await patch(hostId, { diskOversubscriptionPercent: 0 })).status, 200);
+  assert.deepEqual(await read(), ["after", 0, 0]);
 
   assert.equal((await patch(hostId, { name: null })).status, 400);
+  assert.equal((await patch(hostId, { diskOversubscriptionPercent: 301 })).status, 400);
   assert.equal((await patch(hostId, { name: "x", labels: [] })).status, 400);
   assert.equal((await patch(hostId, {})).status, 400);
-  assert.deepEqual(await read(), ["after", 0]);
+  assert.deepEqual(await read(), ["after", 0, 0]);
 
   assert.deepEqual(await problem(await patch(crypto.randomUUID(), { name: "ghost" })), [404, "NotFound"]);
 
-  type Statement = ReturnType<typeof world.db.prepare>;
-  const reached = (value: string) => {
-    let resolve = (): void => undefined;
-    const done = new Promise<void>((settle) => {
-      resolve = settle;
-    });
-    return { value, done, resolve };
-  };
-  const loserAtWrite = reached("loser");
-  const winnerWritten = reached("winner");
-  const holdWrite = (statement: Statement, params: unknown[]): void => {
-    const run = statement.run.bind(statement);
-    if (params.includes(winnerWritten.value)) {
-      statement.run = async () => {
-        await loserAtWrite.done;
-        const ran = await run();
-        winnerWritten.resolve();
-        return ran;
-      };
-    }
-    if (params.includes(loserAtWrite.value)) {
-      statement.run = async () => {
-        loserAtWrite.resolve();
-        await winnerWritten.done;
-        return run();
-      };
-    }
-  };
+  let reads = 0;
+  let release = (): void => undefined;
+  const bothRead = new Promise<void>((settle) => {
+    release = settle;
+  });
   const prepare = world.db.prepare.bind(world.db);
   t.mock.method(world.db, "prepare", (query: string) => {
     const statement = prepare(query);
-    const bind = statement.bind.bind(statement);
-    statement.bind = (...params: unknown[]) => {
-      holdWrite(statement, params);
-      return bind(...params);
+    if (!query.includes('from "hosts" where ("hosts"."tenant_id" = ? and "hosts"."host_id" = ?)')) return statement;
+    const raw = statement.raw.bind(statement);
+    statement.raw = async () => {
+      const rows = await raw();
+      if (reads >= 2) return rows;
+      reads += 1;
+      if (reads === 2) release();
+      await bothRead;
+      return rows;
     };
     return statement;
   });
-  const [won, lost] = await Promise.all([
-    patch(hostId, { name: "winner", memoryOversubscriptionPercent: 40 }),
-    patch(hostId, { name: "loser", memoryOversubscriptionPercent: 70 }),
-  ]);
+  const raced = await Promise.all(
+    (
+      [
+        ["first", 40],
+        ["second", 70],
+      ] as const
+    ).map(async ([name, percent]) => {
+      const response = await patch(hostId, { name, diskOversubscriptionPercent: percent });
+      return { values: [name, 0, percent], status: response.status, body: await response.json() };
+    }),
+  );
   t.mock.restoreAll();
-  assert.equal(won.status, 200);
-  assert.deepEqual(await problem(lost), [409, "Conflict"]);
-  assert.deepEqual(await read(), ["winner", 40]);
+  assert.deepEqual(raced.map((race) => race.status).sort(), [200, 409]);
+  assert.equal(ProblemSchema.parse(raced.find((race) => race.status === 409)?.body).code, "Conflict");
+  assert.deepEqual(await read(), raced.find((race) => race.status === 200)?.values);
 
   assert.equal((await world.fetch(world.owner, "POST", `/v1/hosts/${hostId}/revoke`, "{}")).status, 200);
   assert.deepEqual(await problem(await patch(hostId, { name: "revoked" })), [410, "HostRevoked"]);
+});
+
+test("a patch, both label writes and a Hello that changes the supervisor version each advance updatedAt within one clock tick", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "ticks");
+  const stamp = async () =>
+    HostSchema.parse(await (await world.fetch(world.owner, "GET", `/v1/hosts/${host.hostId}`)).json()).updatedAt;
+  const stamps = [await stamp()];
+
+  assert.equal((await world.fetch(world.owner, "PATCH", `/v1/hosts/${host.hostId}`, '{"name":"patched"}')).status, 200);
+  stamps.push(await stamp());
+  const labels = await world.fetch(world.owner, "PUT", `/v1/hosts/${host.hostId}/labels`, '{"labels":["a"]}');
+  assert.equal(labels.status, 200);
+  stamps.push(await stamp());
+  const added = await world.fetch(world.owner, "PATCH", `/v1/hosts/${host.hostId}/labels`, '{"add":["b"]}');
+  assert.equal(added.status, 200);
+  stamps.push(await stamp());
+  await world.reconnect(host, { supervisorVersion: "0.2.0" });
+  await world.runtime.settle();
+  const helloed = HostSchema.parse(await (await world.fetch(world.owner, "GET", `/v1/hosts/${host.hostId}`)).json());
+  assert.equal(helloed.supervisorVersion, "0.2.0");
+  stamps.push(helloed.updatedAt);
+
+  const first = stamps[0] ?? 0;
+  assert.deepEqual(stamps, [first, first + 1, first + 2, first + 3, first + 4]);
 });

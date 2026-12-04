@@ -692,7 +692,7 @@ export class World {
     });
   }
 
-  async sendTurn(sessionId: string, prompt: string): Promise<{ turnId: string }> {
+  async sendTurn(sessionId: string, prompt: string, goal?: string): Promise<{ turnId: string }> {
     const listHosts = await imported<(env: unknown, tenantId: string) => Promise<HostRecord[]>>(
       "hosts.ts",
       "listHostRecords",
@@ -701,7 +701,7 @@ export class World {
       await this.call("sendTurn", {
         tenantId: TENANT_ID,
         sessionId,
-        send: { prompt },
+        send: goal === undefined ? { prompt } : { prompt, goal },
         caller: { kind: "Person", principalId: PRINCIPAL_ID },
         hosts: await listHosts(this.env, TENANT_ID),
         now: Date.now(),
