@@ -38,6 +38,7 @@ const EMPTY = {
   memoryHeldMib: 0,
   diskBudgetMib: 200_000,
   diskHeldMib: 0,
+  diskAllowanceHeldMib: 0,
   diskFree: { state: "NotReported" } as const,
   reportedHealth: "Healthy" as const,
   channelProtocol: 28,

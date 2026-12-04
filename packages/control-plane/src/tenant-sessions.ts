@@ -95,6 +95,7 @@ import { PackCleanup } from "./pack-cleanup.ts";
 import { personaFileKey, sha256Hex } from "./persona-files";
 import {
   type BoxSize,
+  DISK_ALLOWANCE_MIB,
   degradedOnly,
   fitsEver,
   type HeldBox,
@@ -411,6 +412,7 @@ type HostReportRow = {
   boxes_warm: number;
   boxes_memory_mib: number;
   boxes_disk_mib: number;
+  boxes_disk_allowance_mib: number;
   disk_available_mib: number | null;
   disk_floor_mib: number | null;
 };
@@ -1750,7 +1752,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const usage = this.hostUsageWithout(tenantId, session.session_id).find((each) => each.hostId === hostId);
       if (usage === undefined) return released;
       const box = boxSizeOf(session);
-      const short = shortOf(usage, host.memoryOversubscriptionPercent, box);
+      const short = shortOf(usage, host, box);
       if (short === null) {
         await this.offer(tenantId, session, turn);
         continue;
@@ -2206,9 +2208,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
           r.memory_available_mib, r.disk_budget_mib, r.disk_held_mib, r.load_average, r.reported_health, r.heard_at,
           r.created_at, d.disk_available_mib, d.disk_floor_mib, COALESCE(b.running, 0) AS boxes_running,
           COALESCE(b.warm, 0) AS boxes_warm, COALESCE(b.memory_mib, 0) AS boxes_memory_mib,
-          COALESCE(b.disk_mib, 0) AS boxes_disk_mib
+          COALESCE(b.disk_mib, 0) AS boxes_disk_mib,
+          COALESCE(b.disk_allowance_mib, 0) AS boxes_disk_allowance_mib
         FROM host_reports r LEFT JOIN (
-          SELECT host_id, SUM(running) AS running, SUM(warm) AS warm, SUM(memory_mib) AS memory_mib, SUM(disk_mib) AS disk_mib
+          SELECT host_id, SUM(running) AS running, SUM(warm) AS warm, SUM(memory_mib) AS memory_mib, SUM(disk_mib) AS disk_mib,
+            SUM(MIN(disk_mib, ${DISK_ALLOWANCE_MIB})) AS disk_allowance_mib
           FROM (
             SELECT s.host_id, s.state IN ('Starting', 'Running') AS running, s.state IN ('Idle', 'Stopping') AS warm,
               COALESCE(m.box_memory_mib, s.box_memory_mib) AS memory_mib, s.box_disk_mib AS disk_mib
@@ -2232,6 +2236,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         memoryAvailableMib: row.memory_available_mib,
         diskBudgetMib: row.disk_budget_mib,
         diskHeldMib: Math.max(row.disk_held_mib, row.boxes_disk_mib),
+        diskAllowanceHeldMib: row.boxes_disk_allowance_mib,
         memoryBudgetMib: row.memory_budget_mib,
         memoryHeldMib: Math.max(row.memory_held_mib, row.boxes_memory_mib),
         diskFree: storedDiskFree(row),

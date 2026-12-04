@@ -399,7 +399,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
             "evict" in
               placeOn(
                 usage,
-                host.memoryOversubscriptionPercent,
+                host,
                 { boxMemoryMib: size.box_memory_mib, boxDiskMib: size.box_disk_mib },
                 victims.filter((box) => box.sessionId !== wait.session_id),
                 heardSince,
