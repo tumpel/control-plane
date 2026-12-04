@@ -1,7 +1,72 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { CreateSecretSetResultSchema, ListPersonasResultSchema, PatchPersonaResultSchema } from "@tumpel/schemas";
 import { installApp } from "./harness/github.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
+
+test("an unacked offer is resent with the secret set used to build each grant", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  await installApp(world.db, TENANT_ID, "acme");
+  const host = await world.online(world.owner, "host-1");
+  host.quiet();
+  const [persona] = ListPersonasResultSchema.parse(await world.call("listPersonas", { tenantId: TENANT_ID })).personas;
+  assert.ok(persona);
+
+  await world.startSession({ prompt: "run on the current secret set", tags: [] });
+  const original = await host.next("TurnOffer");
+  const carried = host.carried();
+  await host.closesSocket();
+  assert.equal(original.credential.secretSetId, persona.secretSetId);
+  const originalKey = original.credential.variables.find(({ name }) => name === "ANTHROPIC_API_KEY");
+  assert.ok(originalKey);
+
+  const replacementKey = "sk-ant-scenario-replacement";
+  const { written } = CreateSecretSetResultSchema.parse(
+    await world.call("createSecretSet", {
+      tenantId: TENANT_ID,
+      secretSet: {
+        name: "replacement",
+        secrets: [{ kind: "ApiKey", name: "ANTHROPIC_API_KEY", provider: "Anthropic", value: replacementKey }],
+      },
+      githubUser: null,
+      now: Date.now(),
+    }),
+  );
+  assert.ok(written.ok);
+  const { secretSetId } = written.value;
+  const patched = PatchPersonaResultSchema.parse(
+    await world.call("patchPersona", {
+      tenantId: TENANT_ID,
+      personaId: persona.personaId,
+      patch: { secretSetId },
+      now: Date.now(),
+    }),
+  );
+  assert.ok(patched.written.ok);
+
+  const back = await world.reconnect(host, { carried: { ...carried, received: carried.received - 1 } });
+  back.quiet();
+  const resent = await back.next("TurnOffer");
+  assert.equal(back.carried().received, carried.received);
+  assert.equal(resent.turnId, original.turnId);
+  assert.equal(resent.credential.secretSetId, secretSetId);
+  assert.ok(originalKey.value !== replacementKey);
+  assert.ok(
+    resent.credential.variables.some(({ name, value }) => name === originalKey.name && value === replacementKey),
+  );
+});
+
+test("a prebuild offer omits the secret set from its grant", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1");
+  host.quiet();
+
+  await world.startPrebuild();
+  const offer = await host.next("TurnOffer");
+  assert.equal(Object.hasOwn(offer.credential, "secretSetId"), false);
+});
 
 test("an offered turn survives heartbeats while dispatch waits for a GitHub token", async (t) => {
   const world = await World.open();
