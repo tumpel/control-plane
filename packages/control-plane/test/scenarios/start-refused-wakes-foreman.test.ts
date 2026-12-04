@@ -83,7 +83,7 @@ test("a busy Foreman records a full-host refusal and skips prebuilds, unreadable
   assert.equal(refused.status, 409, await refused.clone().text());
   const pool = ProblemSchema.parse(await refused.json());
   assert.equal(pool.code, "PoolExhausted");
-  assert.equal(world.tenantRowsWritten() - beforeStart, 13);
+  assert.equal(world.tenantRowsWritten() - beforeStart, 15);
   const first = await listRefusals();
   assert.equal(first.length, 1);
   assert.deepEqual(
@@ -191,7 +191,11 @@ for (const code of ["PoolExhausted", "HarnessNotInCatalog", "ModelUnsupported"] 
       crewTags: ["crew:x"],
     });
     const foremanTurn = await claimForeman(world, host, foreman.sessionId);
-    host.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib });
+    const box = Number(
+      world.tenantSql().exec("SELECT box_memory_mib FROM personas WHERE persona_id = ?", personaId).one()
+        .box_memory_mib,
+    );
+    host.report(fullBox === null ? { memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib } : { memoryBudgetMib: 2 * box });
     await world.settle();
     host.quiet();
 
@@ -245,7 +249,7 @@ for (const code of ["PoolExhausted", "HarnessNotInCatalog", "ModelUnsupported"] 
       assert.equal(world.tenantRowsWritten() - before, writes);
     };
     for (let attempt = 1; attempt <= 6; attempt++) {
-      await refuse(foremanTurn.member, attempt === 1 ? (code === "PoolExhausted" ? 13 : 11) : 3);
+      await refuse(foremanTurn.member, attempt === 1 ? (code === "PoolExhausted" ? 15 : 11) : 3);
       assert.equal(count("StartRefused"), attempt);
       assert.equal(counter(), attempt);
       assert.equal(deliveries(), 1);
@@ -269,7 +273,7 @@ for (const code of ["PoolExhausted", "HarnessNotInCatalog", "ModelUnsupported"] 
       assert.equal(host.holds("TurnOffer"), false);
       const beforeStop = world.tenantRowsWritten();
       await host.dropsIdleBox(fullBox.offer);
-      assert.equal(world.tenantRowsWritten() - beforeStop, 30);
+      assert.equal(world.tenantRowsWritten() - beforeStop, 33);
       assert.equal((await world.session(fullBox.session.sessionId)).state, "Stopped");
       assert.equal(count("CapacityAvailable"), 1);
       assert.equal(deliveries(), 1);
@@ -308,10 +312,19 @@ for (const code of ["PoolExhausted", "HarnessNotInCatalog", "ModelUnsupported"] 
       await world.call("pin", { pin: { harness: "ClaudeCode", harnessVersion: "2.1.1" }, now: Date.now() });
     }
     for (let refused = 1; refused <= 9; refused++) {
-      await refuse(wake.member, refused === 1 && code === "PoolExhausted" ? 13 : 11);
-      assert.equal(deliveries(), 1);
+      await refuse(wake.member, refused === 1 && code === "PoolExhausted" ? 7 : 3);
+      assert.equal(deliveries(), 0);
       assert.equal(counter(), refused);
       await host.finishes(wake.offer);
+      assert.deepEqual(
+        sql
+          .exec(
+            "SELECT subscription_id FROM subscription_room_waits UNION ALL SELECT subscription_id FROM subscription_room_signals",
+          )
+          .toArray()
+          .map((row) => row.subscription_id),
+        fullBox === null ? [] : [subscription.subscriptionId],
+      );
       wake = await claimForeman(world, host, foreman.sessionId);
       assert.match(wake.offer.prompt, new RegExp(`"code":"${code}"`));
     }

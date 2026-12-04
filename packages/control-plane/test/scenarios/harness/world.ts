@@ -5,7 +5,7 @@ import { mock } from "node:test";
 import {
   DeviceAuthorizationSchema,
   DeviceTokenSchema,
-  HostRecordSchema,
+  EnrolledHostSchema,
   MintedEnrolmentTokenSchema,
   type RecordStartRefusalInputSchema,
   SessionSchema,
@@ -422,6 +422,7 @@ export class World {
     member: Member,
     name: string,
     key = hostKey(),
+    architecture: "Amd64" | "Arm64" = "Amd64",
   ): Promise<{ hostId: string; key: ReturnType<typeof hostKey> }> {
     const minted = await this.fetch(member, "POST", "/v1/enrolment-tokens", JSON.stringify({ expiresInSeconds: 600 }));
     if (minted.status !== 200)
@@ -433,7 +434,7 @@ export class World {
       body: JSON.stringify({
         enrolmentToken: token,
         name,
-        architecture: "Amd64",
+        architecture,
         cpuCount: 8,
         memoryBytes: 32 * 1024 ** 3,
         publicKey: key.publicKey,
@@ -441,7 +442,7 @@ export class World {
       }),
     });
     if (enrolled.status !== 200) throw new Error(`enrolling answered ${enrolled.status}: ${await enrolled.text()}`);
-    return { hostId: HostRecordSchema.parse(await enrolled.json()).hostId, key };
+    return { hostId: EnrolledHostSchema.parse(await enrolled.json()).hostId, key };
   }
 
   async connect(
@@ -469,8 +470,9 @@ export class World {
     member: Member,
     name: string,
     options: Partial<Omit<SupervisorOptions, "store">> = {},
+    architecture: "Amd64" | "Arm64" = "Amd64",
   ): Promise<Supervisor> {
-    const { hostId, key } = await this.enrol(member, name);
+    const { hostId, key } = await this.enrol(member, name, hostKey(), architecture);
     const supervisor = await this.connect(hostId, key, options);
     await this.until(
       `host ${hostId} reporting to its tenant`,
@@ -627,7 +629,7 @@ export class World {
     });
   }
 
-  async sendTurn(sessionId: string, prompt: string): Promise<{ turnId: string }> {
+  async sendTurn(sessionId: string, prompt: string, goal?: string): Promise<{ turnId: string }> {
     const listHosts = await imported<(env: unknown, tenantId: string) => Promise<HostRecord[]>>(
       "hosts.ts",
       "listHostRecords",
@@ -636,7 +638,7 @@ export class World {
       await this.call("sendTurn", {
         tenantId: TENANT_ID,
         sessionId,
-        send: { prompt },
+        send: goal === undefined ? { prompt } : { prompt, goal },
         caller: { kind: "Person", principalId: PRINCIPAL_ID },
         hosts: await listHosts(this.env, TENANT_ID),
         now: Date.now(),

@@ -2,25 +2,41 @@ import {
   ControlEnvelopeSchema,
   type ControlFrameSchema,
   HelloSchema,
+  type HostDiskFreeSchema,
   HostEnvelopeSchema,
-  type HostFrameSchema,
+  HostFrameSchema,
+  HostHeartbeatSchema,
   type HostReportedHealthSchema,
   type HostUsageSchema,
   type MetricBatchSchema,
 } from "@tumpel/schemas";
-import type { z } from "zod";
+import { z } from "zod";
 
 export const CHANNEL_PATH = /^\/v1\/hosts\/([^/]+)\/channel$/;
 
 export const HelloVersionSchema = HelloSchema.pick({ type: true, protocolVersion: true, channelProtocolOldest: true });
 export { ControlEnvelopeSchema, HostEnvelopeSchema };
 
-export type HostEnvelope = z.infer<typeof HostEnvelopeSchema>;
+export const DISK_FREE_CHANNEL_PROTOCOL = 44;
+const DISK_FREE = { diskAvailableMib: true, diskFloorMib: true } as const;
+export const HostEnvelopeBeforeDiskFreeSchema = z.discriminatedUnion("type", [
+  HelloSchema.omit(DISK_FREE),
+  HostHeartbeatSchema.omit(DISK_FREE),
+  HostFrameSchema,
+]);
+
+export type HostEnvelope = z.infer<typeof HostEnvelopeSchema> | z.infer<typeof HostEnvelopeBeforeDiskFreeSchema>;
 export type ControlEnvelope = z.infer<typeof ControlEnvelopeSchema>;
 export type Hello = Extract<HostEnvelope, { type: "Hello" }>;
 export type HostHeartbeat = Extract<HostEnvelope, { type: "Heartbeat" }>;
 
 export type ReportedUsage = z.infer<typeof HostUsageSchema>;
+export type HostDiskFree = z.infer<typeof HostDiskFreeSchema>;
+
+export const diskFreeOf = (report: Hello | HostHeartbeat): HostDiskFree =>
+  "diskAvailableMib" in report
+    ? { state: "Reported", diskAvailableMib: report.diskAvailableMib, diskFloorMib: report.diskFloorMib }
+    : { state: "NotReported" };
 export type MetricBatch = z.infer<typeof MetricBatchSchema>;
 export type HostReportedHealth = z.infer<typeof HostReportedHealthSchema>;
 export type HostFrame = z.infer<typeof HostFrameSchema>;

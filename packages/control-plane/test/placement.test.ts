@@ -17,6 +17,8 @@ const HOST: Host = {
   publicKey: "key",
   supervisorVersion: "0.1.0",
   labels: [],
+  memoryOversubscriptionPercent: 25,
+  diskOversubscriptionPercent: 100,
   createdAt: 0,
   updatedAt: 0,
 };
@@ -36,6 +38,7 @@ const EMPTY = {
   memoryHeldMib: 0,
   diskBudgetMib: 200_000,
   diskHeldMib: 0,
+  diskFree: { state: "NotReported" } as const,
   reportedHealth: "Healthy" as const,
   channelProtocol: 28,
   createdAt: 0,
@@ -64,12 +67,20 @@ test("a session goes to the online host least busy across load, memory and disk,
     { ...HOST, hostId: "freer", name: "freer" },
   ];
   const usages = [
-    usageOf("offline", { memoryAvailableMib: 8192 }),
+    usageOf("offline", { memoryAvailableMib: 8192, updatedAt: -1 }),
     usageOf("full", { memoryHeldMib: 10_240, loadAverage: 0.5, memoryAvailableMib: 8192 }),
     usageOf("free", { memoryHeldMib: 4096, loadAverage: 0.5, memoryAvailableMib: 8192 }),
     usageOf("freer", { memoryHeldMib: 2048, loadAverage: 3.5, memoryAvailableMib: 2048 }),
   ];
   assert.equal(placed(placeSession(hosts, usages, AMD64_IMAGES, BOX, [], 0)), "free");
+});
+
+test("a host whose record says Offline takes the session once the tenant holds a fresh report from it", () => {
+  const hosts: Host[] = [{ ...HOST, hostId: "hello", name: "hello", state: "Offline" }];
+  assert.equal(placed(placeSession(hosts, [usageOf("hello", { updatedAt: 10 })], AMD64_IMAGES, BOX, [], 10)), "hello");
+  assert.deepEqual(reasons(placeSession(hosts, [usageOf("hello", { updatedAt: 9 })], AMD64_IMAGES, BOX, [], 10)), [
+    ["hello", "NotOnline"],
+  ]);
 });
 
 test("a loaded host with much free box memory loses to an idle host with little", () => {

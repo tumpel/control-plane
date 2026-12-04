@@ -68,13 +68,14 @@ export class HostChannel extends DurableObject<Env> {
     );
   }
 
-  revoke(reason: string): void {
+  async revoke(reason: string): Promise<void> {
     const host = this.host();
     if (host === null) throw new Error("revoke reached a host object that was never registered");
     this.ctx.storage.sql.exec("UPDATE host SET revoked = 1");
     for (const socket of this.ctx.getWebSockets()) {
       control.revoke(this.context(socket, { ...host, revoked: 1 }, this.attachment(socket)), reason);
     }
+    await this.inbound;
   }
 
   releasePublished(releaseVersion: string): void {
@@ -168,6 +169,10 @@ export class HostChannel extends DurableObject<Env> {
     if (host === null) throw new Error("a message reached a host object that was never registered");
     const attachment = this.attachment(socket);
     const context = this.context(socket, host, attachment);
+    if (host.revoked === 1) {
+      if (socket.readyState === WebSocket.READY_STATE_OPEN) control.revoke(context, "the tenant revoked this host");
+      return;
+    }
     if (typeof message !== "string") {
       control.close(context.port, CloseCode.ProtocolError, "channel messages are JSON text, not binary");
       return;
@@ -180,9 +185,13 @@ export class HostChannel extends DurableObject<Env> {
     if (event.kind === "FrameRefused") {
       console.error(`FrameRefused: host ${host.host_id} frame ${event.seq}: ${event.reason}`);
     }
+    if (event.kind !== "Message" && event.kind !== "Heartbeat" && event.kind !== "Welcomed") return;
+    if (this.host()?.revoked === 1) {
+      if (socket.readyState === WebSocket.READY_STATE_OPEN) control.revoke(context, "the tenant revoked this host");
+      return;
+    }
     if (event.kind === "Message") return this.take(socket, host.host_id, event.frame, attachment, context);
-    if (event.kind === "Heartbeat") return this.heartbeat(host.host_id, event, now, attachment, context);
-    if (event.kind !== "Welcomed") return;
+    if (event.kind === "Heartbeat") return this.heartbeat(socket, host.host_id, event, now, attachment, context);
     await this.hello(host.host_id, event, now);
     for (const other of this.ctx.getWebSockets()) {
       if (other !== socket) other.close(CloseCode.Replaced, "a newer connection from this host replaced this one");
@@ -214,6 +223,7 @@ export class HostChannel extends DurableObject<Env> {
   }
 
   private async heartbeat(
+    socket: WebSocket,
     hostId: string,
     beat: Heartbeat,
     now: number,
@@ -232,6 +242,7 @@ export class HostChannel extends DurableObject<Env> {
       hostId,
       boxCapacity: boxCapacityOf(attachment),
       usage: beat.usage,
+      diskFree: beat.diskFree,
       reportedHealth: beat.reportedHealth,
       now,
       channelProtocol: attachment.connection.protocolVersion,
@@ -239,7 +250,7 @@ export class HostChannel extends DurableObject<Env> {
       heldClaudeSetupIds: beat.heldClaudeSetupIds,
       heldTurnIds,
     });
-    control.beat(context);
+    if (socket.readyState === WebSocket.READY_STATE_OPEN) control.beat(context);
   }
 
   private async answer(
@@ -265,7 +276,7 @@ export class HostChannel extends DurableObject<Env> {
     await db.batch([
       db
         .prepare(
-          "UPDATE hosts SET supervisor_version = ?1, updated_at = ?2 WHERE host_id = ?3 AND supervisor_version IS NOT ?1",
+          "UPDATE hosts SET supervisor_version = ?1, updated_at = MAX(?2, updated_at + 1) WHERE host_id = ?3 AND supervisor_version IS NOT ?1",
         )
         .bind(welcomed.supervisorVersion, now, hostId),
       channelProtocolOldest === undefined
@@ -297,6 +308,7 @@ export class HostChannel extends DurableObject<Env> {
       hostId,
       boxCapacity: welcomed.boxCapacity,
       usage: welcomed.usage,
+      diskFree: welcomed.diskFree,
       now,
       channelProtocol: welcomed.channelProtocol,
       heldTurnIds: welcomed.heldTurnIds,

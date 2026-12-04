@@ -61,6 +61,7 @@ test("a subscription resumes over a backlog that holds a TurnFailed event stored
     heldTurnIds: host.holding().heldTurnIds,
     boxCapacity: 8,
     usage: { boxesWarm: 0, loadAverage: 0, memoryAvailableMib: 30000, ...BUDGETS },
+    diskFree: { state: "NotReported" },
     now: Date.now(),
     channelProtocol: ChannelProtocol.Oldest,
   });

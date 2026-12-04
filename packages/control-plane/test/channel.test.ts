@@ -212,6 +212,7 @@ test("the handshake verifies the signed nonce, welcomes the host and carries fra
       kind: "Welcomed",
       boxCapacity: 8,
       usage: USAGE,
+      diskFree: { state: "NotReported" },
       supervisorVersion: "0.1.0",
       protocolVersion: ChannelProtocol.Oldest,
       channelProtocol: ChannelProtocol.Oldest,
@@ -250,6 +251,16 @@ test("a Hello above ChannelProtocol.Version that names no older version it speak
   await link.hello(undefined, ChannelProtocol.Version + 1);
   assert.equal(link.closed?.code, CloseCode.UnsupportedVersion);
   assert.equal(link.connection.phase, "Closed");
+});
+
+test("a Hello on 43 opens without the free disk fields that a Hello on 44 must carry", async () => {
+  const before = setup().connect();
+  await before.hello(undefined, 43);
+  assert.equal(before.connection.phase, "Open");
+  const after = setup().connect();
+  await after.hello(undefined, 44);
+  assert.equal(after.closed?.code, CloseCode.ProtocolError);
+  assert.match(after.closed?.reason ?? "", /diskAvailableMib/);
 });
 
 test("a Hello signed by another key is closed as a bad signature", async () => {
@@ -585,6 +596,7 @@ test("every heartbeat reports what the host holds", async () => {
   const reported = (heldTurnIds: string[]) => ({
     kind: "Heartbeat",
     usage: USAGE,
+    diskFree: { state: "NotReported" },
     reportedHealth: "Healthy",
     heldTurnIds,
     heldSessionIds: ["session-1"],
@@ -668,6 +680,7 @@ test("on 39 a Heartbeat ack drops the stored outbound frames up to it and carrie
   assert.deepEqual(link.events.at(-1), {
     kind: "Heartbeat",
     usage: USAGE,
+    diskFree: { state: "NotReported" },
     reportedHealth: "Healthy",
     heldTurnIds: [],
     heldSessionIds: [],

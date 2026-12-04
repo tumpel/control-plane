@@ -2,8 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { SubscriptionSchema, TenantEventSchema } from "@tumpel/schemas";
 import { z } from "zod";
-import { DEFAULT_USAGE } from "./harness/supervisor.ts";
-import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
+import { World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
 
 test("a rejected host send preserves refusal signals and lets another Foreman claim its delivery", async (t) => {
@@ -15,11 +14,16 @@ test("a rejected host send preserves refusal signals and lets another Foreman cl
   await firstHost.finishes(first.offer);
   const crew = await startBox(world, firstHost, personaId, "build the work", "Warm");
   await firstHost.finishes(crew.offer);
-  firstHost.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib });
+  const box = Number(
+    world.tenantSql().exec("SELECT box_memory_mib FROM personas WHERE persona_id = ?", personaId).one().box_memory_mib,
+  );
+  firstHost.report({ memoryBudgetMib: 2 * box });
   await world.settle();
   const secondHost = await world.hostOnline("host-2");
   const second = await startBox(world, secondHost, personaId, "plan the second work", "Warm");
   await secondHost.finishes(second.offer);
+  secondHost.report({ memoryBudgetMib: box });
+  await world.settle();
 
   const subscription = {
     prompt: "Continue the work",
@@ -51,21 +55,23 @@ test("a rejected host send preserves refusal signals and lets another Foreman cl
     return Promise.reject(injected);
   });
 
-  assert.deepEqual(
-    world.tenantOperations().recordStartRefusal({
-      tenantId: TENANT_ID,
+  const refused = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/sessions",
+    JSON.stringify({
       personaId,
+      repository: "https://github.com/acme/app",
       model: "opus",
-      refusal: { code: "PoolExhausted", detail: "The host has no room." },
-      caller: { kind: "Person", principalId: PRINCIPAL_ID },
-      requestedTags: ["crew:x"],
-      now: Date.now(),
+      prompt: "build more work",
+      tags: ["crew:x"],
     }),
-    { kind: "Recorded" },
   );
+  assert.equal(refused.status, 409, await refused.clone().text());
   const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${crew.session.sessionId}/archive`);
   assert.equal(archived.status, 200, await archived.clone().text());
   patched.mock.restore();
+  await a.host.answersSnapshot(a.subscription.sessionId);
 
   assert.deepEqual(
     rejected.map(({ previousFailures }) => previousFailures),
@@ -109,18 +115,22 @@ test("a rejected host send preserves refusal signals and lets another Foreman cl
   const resumed = await world.fetch(world.owner, "POST", `/v1/subscriptions/${a.subscription.subscriptionId}/resume`);
   assert.equal(resumed.status, 200, await resumed.clone().text());
   assert.equal(SubscriptionSchema.parse(await resumed.json()).state, "Active");
-  const redelivered = a.host.takeOffer();
-  assert.equal(redelivered.sessionId, a.subscription.sessionId);
-  assert.deepEqual(
+  const delivered = (prompt: string) =>
     TenantEventSchema.array().parse(
-      redelivered.prompt
+      prompt
         .split("\n")
         .filter((line) => line.startsWith("{"))
         .map((line) => JSON.parse(line)),
-    ),
-    events,
-  );
+    );
+  const redelivered = a.host.takeOffer();
+  assert.equal(redelivered.sessionId, a.subscription.sessionId);
+  assert.deepEqual(delivered(redelivered.prompt), events.slice(0, 1));
   await a.host.claims(redelivered);
   assert.equal((await world.turn(redelivered.turnId)).state, "Running");
+  await a.host.finishes(redelivered);
+  const next = a.host.takeOffer();
+  assert.deepEqual(delivered(next.prompt), [signal]);
+  await a.host.claims(next);
+  await a.host.finishes(next);
   assert.equal((await world.subscription(a.subscription.subscriptionId)).cursorEventId, signal.eventId);
 });

@@ -1,4 +1,5 @@
 import {
+  BoxDiskLimit,
   type ClaudeSetupFailureReasonSchema,
   ClaudeSetupHarnessSchema,
   ClaudeSetupMemberSchema,
@@ -7,7 +8,11 @@ import {
 } from "@tumpel/schemas";
 import type { z } from "zod";
 import type { BootImage, ClaudeSetupBoxOffer } from "./channel/protocol.ts";
+import type { BoxSize } from "./placement.ts";
 import type { Settings } from "./settings.ts";
+
+const LARGEST_HOST_DEFAULT_BOX_MIB = 4096;
+export const SETUP_BOX: BoxSize = { boxMemoryMib: LARGEST_HOST_DEFAULT_BOX_MIB, boxDiskMib: BoxDiskLimit.DefaultMib };
 
 export type ClaudeSetup = z.infer<typeof ClaudeSetupSchema>;
 export type ClaudeSetupFailureReason = z.infer<typeof ClaudeSetupFailureReasonSchema>;
