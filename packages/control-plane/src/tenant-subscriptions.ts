@@ -19,7 +19,7 @@ import {
   subscriptionPrompt,
 } from "./delivery-prompt.ts";
 import type { HostRecord } from "./hosts";
-import { carries, placeOn } from "./placement.ts";
+import { carries, oversubscribes, placeOn } from "./placement.ts";
 import type { HostArchitecture } from "./releases.ts";
 import { presenceGraceMs, settingsOf } from "./settings";
 import { endOfLog, type NewTenantEvent, oldestKept } from "./tenant-events.ts";
@@ -350,11 +350,16 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (!this.released.has(hostId)) this.released.set(hostId, code);
   }
 
-  protected override heldDue(): void {
+  protected async hostAdmissionRaised(tenantId: string, hostId: string): Promise<void> {
+    const report = this.listHostUsage(tenantId).find((usage) => usage.hostId === hostId);
+    if (report === undefined || !oversubscribes(report.channelProtocol)) return;
+    this.releaseRoom(hostId, "PoolExhausted");
+    await this.releaseRooms(tenantId);
+    await this.roomAvailable(tenantId, hostId, false);
     this.due = null;
   }
 
-  protected override async releaseRooms(tenantId: string): Promise<void> {
+  private async releaseRooms(tenantId: string): Promise<void> {
     const released = this.released;
     this.released = new Map();
     if (released.size === 0) return;

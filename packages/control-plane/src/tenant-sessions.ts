@@ -102,7 +102,6 @@ import {
   type HostHeadroom,
   type ImageAvailability,
   memoryAction,
-  oversubscribes,
   placeSession,
   type ReportedHostUsage,
   refusedAction,
@@ -1671,7 +1670,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     await this.roomAvailable(tenantId, settled.host_id, settled.state === "Stopped");
   }
 
-  private async roomAvailable(tenantId: string, hostId: string, held: boolean): Promise<void> {
+  protected async roomAvailable(tenantId: string, hostId: string, held: boolean): Promise<void> {
     await this.offerRoomed(tenantId, hostId, "Wait");
     await this.offerRoomedSetup(tenantId, hostId, "Wait");
     if (held) await this.offerHeld(tenantId, null);
@@ -1886,10 +1885,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected abstract releaseRoom(hostId: string, code: ReleaseCode): void;
-
-  protected abstract releaseRooms(tenantId: string): Promise<void>;
-
-  protected abstract heldDue(): void;
 
   protected abstract offerRoomedSetup(tenantId: string, hostId: string, onShort: "Wait" | "Fail"): Promise<void>;
 
@@ -2130,15 +2125,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.setSessionState(session.session_id, "Stopping", now);
       await this.snapshotOrTeardown(tenantId, { ...session, state: "Stopping" }, latest);
     }
-  }
-
-  protected async hostAdmissionRaised(tenantId: string, hostId: string): Promise<void> {
-    const report = this.listHostUsage(tenantId).find((usage) => usage.hostId === hostId);
-    if (report === undefined || !oversubscribes(report.channelProtocol)) return;
-    this.releaseRoom(hostId, "PoolExhausted");
-    await this.releaseRooms(tenantId);
-    await this.roomAvailable(tenantId, hostId, false);
-    this.heldDue();
   }
 
   protected async forgetHostUsage(hostId: string, now: number): Promise<void> {
