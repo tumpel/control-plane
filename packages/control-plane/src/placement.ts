@@ -42,7 +42,9 @@ const MIB = 1024 ** 2;
 
 export const HOST_PRESSURE_FLOOR_MIB = 4096;
 
-export const pressureOn = ({ memoryAvailableMib, diskFree }: ReportedHostUsage): string | null => {
+export type ReportedPressure = Pick<ReportedHostUsage, "memoryAvailableMib" | "diskFree">;
+
+export const pressureOn = ({ memoryAvailableMib, diskFree }: ReportedPressure): string | null => {
   if (memoryAvailableMib < HOST_PRESSURE_FLOOR_MIB)
     return `${memoryAvailableMib} MiB of free memory, under the ${HOST_PRESSURE_FLOOR_MIB} MiB floor`;
   if (diskFree.state === "Reported" && diskFree.diskAvailableMib < diskFree.diskFloorMib)
@@ -138,10 +140,10 @@ export const placeOn = (
 ): { evict: HeldBox[] } | { reason: "NotOnline" | "NotHealthy" | "UnderPressure" | "MemoryFull" | "NoDisk" } => {
   if (usage === undefined || usage.updatedAt < heardSince) return { reason: "NotOnline" };
   if (usage.reportedHealth !== "Healthy") return { reason: "NotHealthy" };
-  if (pressureOn(usage) !== null) return { reason: "UnderPressure" };
   for (let count = 0; count <= victims.length; count++) {
     const evict = victims.slice(0, count);
-    if (shortOf(freeing(usage, evict), percent, box) === null) return { evict };
+    if (shortOf(freeing(usage, evict), percent, box) !== null) continue;
+    return pressureOn(usage) === null ? { evict } : { reason: "UnderPressure" };
   }
   return { reason: shortOf(usage, percent, box) === "Disk" ? "NoDisk" : "MemoryFull" };
 };
@@ -188,7 +190,7 @@ export const placementRefusals = (hosts: readonly TenantUnplaceable[]): Unplacea
     return refused;
   });
 
-export type HostHeadroom = {
+export type HostHeadroom = ReportedPressure & {
   reported_health: Host["reportedHealth"];
   memory_held_mib: number | null;
   memory_budget_mib: number | null;
@@ -206,7 +208,8 @@ export const sessionFreesRoom = (
 
 export const roomFreed = (before: HostHeadroom, after: HostHeadroom): "PoolExhausted" | "HostDegraded" | null => {
   if (before.reported_health !== "Healthy" && after.reported_health === "Healthy") return "HostDegraded";
-  return rose(after.memory_held_mib, before.memory_held_mib) ||
+  return (pressureOn(before) !== null && pressureOn(after) === null) ||
+    rose(after.memory_held_mib, before.memory_held_mib) ||
     rose(after.disk_held_mib, before.disk_held_mib) ||
     rose(before.memory_budget_mib, after.memory_budget_mib) ||
     rose(before.disk_budget_mib, after.disk_budget_mib)

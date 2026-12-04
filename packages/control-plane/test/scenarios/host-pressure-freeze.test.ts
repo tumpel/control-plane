@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PersonaSchema, ProblemSchema } from "@tumpel/schemas";
+import { PersonaSchema, ProblemSchema, TenantEventSchema } from "@tumpel/schemas";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { World } from "./harness/world.ts";
+import { mcpPersona, startBox } from "./signal-fixtures.ts";
 
 const PRESSURES = [
   {
@@ -21,7 +22,18 @@ const PRESSURES = [
   },
 ];
 
-const turnCount = (world: World): number => world.tenantSql().exec("SELECT turn_id FROM turns").toArray().length;
+const RECOVERED = { memoryAvailableMib: DEFAULT_USAGE.memoryAvailableMib };
+const RECOVERED_DISK = { diskAvailableMib: 500_000, diskFloorMib: 16_384 };
+
+const turnCount = (world: World): unknown => world.tenantSql().exec("SELECT COUNT(*) AS turns FROM turns").one().turns;
+
+const capacitySignals = async (world: World) => {
+  const listed = await world.fetch(world.owner, "GET", "/v1/events?afterEventId=0&event=CapacityAvailable");
+  assert.equal(listed.status, 200);
+  return TenantEventSchema.array()
+    .parse((await listed.json()).events)
+    .map((event) => event.event === "CapacityAvailable" && { hostId: event.hostId, code: event.code });
+};
 
 for (const { floor, protocolVersion, usage, diskRoom, detail } of PRESSURES) {
   test(`a heartbeat under the ${floor} floor refuses a start and a warm send with PoolExhausted and no turn, and a running turn completes`, async (t) => {
@@ -77,7 +89,7 @@ for (const { floor, protocolVersion, usage, diskRoom, detail } of PRESSURES) {
     assert.equal((await world.session(running.sessionId)).state, "Idle");
   });
 
-  test(`a heartbeat under the ${floor} floor that frees memory keeps a held turn Offered and unsent`, async (t) => {
+  test(`a heartbeat under the ${floor} floor that frees memory keeps a held turn Offered and unsent, and one above both floors places it`, async (t) => {
     const world = await World.open();
     t.after(() => world.close());
     const host = await world.online(world.owner, "host-1", { protocolVersion });
@@ -89,11 +101,100 @@ for (const { floor, protocolVersion, usage, diskRoom, detail } of PRESSURES) {
     host.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib * 2 });
     await world.settle();
     const held = await world.sendTurn(session.sessionId, "continue work");
-
-    host.report({ memoryHeldMib: 0, ...usage }, diskRoom);
-    await world.passes(60_000);
-
     assert.equal((await world.turn(held.turnId)).state, "Offered");
     assert.equal(host.holds("TurnOffer"), false);
+
+    host.report({ memoryHeldMib: 0, ...usage }, diskRoom);
+    await world.settle();
+    assert.equal((await world.turn(held.turnId)).state, "Offered");
+    assert.equal(host.holds("TurnOffer"), false);
+
+    host.report(RECOVERED, RECOVERED_DISK);
+    await world.settle();
+    assert.equal(host.takeOffer().turnId, held.turnId);
+  });
+
+  test(`a heartbeat under the ${floor} floor leaves an accepted turn Offered and unsent and keeps a refused warm send waiting, and the next above both floors appends CapacityAvailable and dispatches it`, async (t) => {
+    const world = await World.open();
+    t.after(() => world.close());
+    const host = await world.online(world.owner, "host-1", { protocolVersion });
+    const personaId = await mcpPersona(world);
+    const foreman = await startBox(world, host, personaId, "plan the work", "Warm");
+    await host.finishes(foreman.offer);
+    await world.subscribe(foreman.session, {
+      prompt: "hand out the next step",
+      goal: "the work is merged",
+      events: ["CapacityAvailable"],
+      crewTags: ["crew:x"],
+    });
+    const crew = await startBox(world, host, personaId, "review part one", "Warm", ["crew:x"]);
+    await host.finishes(crew.offer);
+    const worker = await startBox(world, host, personaId, "build part one", "Warm");
+    const queued = await world.sendTurn(worker.session.sessionId, "build part two");
+
+    host.report({ memoryHeldMib: 8192, ...usage }, diskRoom);
+    await world.settle();
+    const refused = await world.fetch(
+      world.owner,
+      "POST",
+      `/v1/sessions/${crew.session.sessionId}/turns`,
+      JSON.stringify({ prompt: "review part two" }),
+    );
+    assert.equal(ProblemSchema.parse(await refused.json()).code, "PoolExhausted");
+    await host.finishes(worker.offer);
+    host.report({ memoryHeldMib: 0, ...usage }, diskRoom);
+    await world.settle();
+    assert.equal((await world.turn(queued.turnId)).state, "Offered");
+    assert.equal(host.holds("TurnOffer"), false);
+    assert.deepEqual(await capacitySignals(world), []);
+
+    host.report(RECOVERED, RECOVERED_DISK);
+    await world.settle();
+    assert.deepEqual(await capacitySignals(world), [{ hostId: host.hostId, code: "PoolExhausted" }]);
+    assert.ok(
+      host.received("TurnOffer").some((message) => message.type === "TurnOffer" && message.turnId === queued.turnId),
+    );
+  });
+
+  test(`a HostUpdating handoff whose only viable host is under the ${floor} floor keeps the turn Offered and unsent until that host recovers`, async (t) => {
+    const world = await World.open();
+    t.after(() => world.close());
+    const updating = await world.online(world.owner, "host-1", { protocolVersion });
+    const pressed = await world.online(world.owner, "host-2", { protocolVersion });
+    pressed.report(usage, diskRoom);
+    await world.settle();
+    await world.startSession({ prompt: "move with the update", tags: [] });
+    const offer = updating.takeOffer();
+
+    await updating.says({
+      type: "TurnFailed",
+      turnId: offer.turnId,
+      reason: "HostUpdating",
+      detail: "the supervisor is updating",
+      failedAt: new Date().toISOString(),
+    });
+    await world.settle();
+    assert.equal((await world.turn(offer.turnId)).state, "Offered");
+    assert.equal(pressed.holds("TurnOffer"), false);
+
+    pressed.report(RECOVERED, RECOVERED_DISK);
+    await world.settle();
+    assert.equal(pressed.takeOffer().turnId, offer.turnId);
+  });
+
+  test(`a heartbeat repeating a sample under the ${floor} floor within 30 s writes no tenant row`, async (t) => {
+    const world = await World.open();
+    t.after(() => world.close());
+    const host = await world.online(world.owner, "host-1", { protocolVersion });
+    host.quiet();
+    host.report(usage, diskRoom);
+    await world.settle();
+    await world.passes(1_000);
+    const before = world.tenantRowsWritten();
+
+    host.report(usage, diskRoom);
+    await world.settle();
+
+    assert.equal(world.tenantRowsWritten() - before, 0);
   });
 }

@@ -185,8 +185,17 @@ export const why = (refused: Unplaceable): string => {
 
 const capitalized = (text: string): string => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
 
-export const placeableFix = (hosts: Unplaceable[], box: "Session" | "Setup", retry: string): string => {
+const roomless = (hosts: readonly Unplaceable[]): boolean =>
+  hosts.some(({ reason }) => reason === "MemoryFull" || reason === "UnderPressure");
+
+const roomFix = (hosts: readonly Unplaceable[], box: "Session" | "Setup", retry: string): string => {
   const full = fullUsages(hosts);
+  return full.length > 0
+    ? capitalized(memoryAction(full, box, retry))
+    : `Wait for the host's running boxes to free memory or disk, or enrol another host, then ${retry}`;
+};
+
+export const placeableFix = (hosts: Unplaceable[], box: "Session" | "Setup", retry: string): string => {
   const [lacking] = hosts.flatMap((each) => (each.reason === "NoImage" ? [each.image] : []));
   if (lacking === undefined && hosts.some(({ reason }) => reason === "NoConnectors")) {
     return `Let a host update its supervisor to the current release, or use a persona without connectors, then ${retry}`;
@@ -194,10 +203,7 @@ export const placeableFix = (hosts: Unplaceable[], box: "Session" | "Setup", ret
   if (lacking === undefined && hosts.some(({ reason }) => reason === "NoDisk")) {
     return `Lower the persona's boxDiskMib toward the 32768 MiB default, free disk on a host, or enrol a host with more disk, then ${retry}`;
   }
-  if (lacking === undefined && full.length > 0) return capitalized(memoryAction(full, box, retry));
-  if (lacking === undefined && hosts.some(({ reason }) => reason === "UnderPressure")) {
-    return `Wait for the host's running boxes to free memory or disk, or enrol another host, then ${retry}`;
-  }
+  if (lacking === undefined && roomless(hosts)) return roomFix(hosts, box, retry);
   if (lacking === undefined) {
     return `Start the supervisor on a host, or enrol a new host, then ${retry}`;
   }
@@ -248,21 +254,12 @@ export const unplaced = (
       fix: `Check that tumpel-supervisor runs on a host and reaches the control plane, then ${retry}`,
     });
   }
-  const full = fullUsages(hosts);
-  if (full.length > 0) {
+  if (roomless(hosts)) {
     return refuse(409, {
       code: "PoolExhausted",
-      title: "Every host's box memory is in use",
-      detail: `no host of your tenant has memory for another box: ${detail}`,
-      fix: capitalized(memoryAction(full, "Session", retry)),
-    });
-  }
-  if (hosts.some(({ reason }) => reason === "UnderPressure")) {
-    return refuse(409, {
-      code: "PoolExhausted",
-      title: "Every host is short of free memory or disk",
+      title: "No host has room for another box",
       detail: `no host of your tenant has room for another box: ${detail}`,
-      fix: placeableFix(hosts, "Session", retry),
+      fix: roomFix(hosts, "Session", retry),
     });
   }
   return refuse(409, {
