@@ -15,7 +15,6 @@ import { problem } from "./http";
 import type { Env } from "./index";
 import { hostLimitsOf, limitsOf } from "./limits.ts";
 import { METRICS_LIMITS, metricBatches } from "./metrics-store.ts";
-import { oversubscribes } from "./placement";
 import { isSupervisorUpdate } from "./supervisor-updates";
 import { tenantApi } from "./tenant-api.ts";
 import type { HostReply } from "./tenant-sessions";
@@ -88,14 +87,11 @@ export class HostChannel extends DurableObject<Env> {
     }
   }
 
-  async send(message: StoredControlMessage, admittedOn?: number): Promise<OfferSent> {
+  async send(message: StoredControlMessage): Promise<OfferSent> {
     const host = this.host();
     if (host === null) throw new Error(`a ${message.type} reached a host object that was never registered`);
     const needed = control.CONTROL_MESSAGE_VERSIONS[message.type];
-    const onlyOpen =
-      message.type === "TurnOffer" ||
-      needed > ChannelProtocol.Oldest ||
-      (admittedOn !== undefined && oversubscribes(admittedOn));
+    const onlyOpen = message.type === "TurnOffer" || needed > ChannelProtocol.Oldest;
     if (onlyOpen && this.openSocket() === undefined) return "Offline";
     if (this.openSocket() === undefined) {
       await control.send({ phase: "Closed" }, message, this.context(null, host, null));
@@ -110,13 +106,6 @@ export class HostChannel extends DurableObject<Env> {
     }
     const attachment = this.attachment(open);
     if (attachment.connection.phase === "Open" && attachment.connection.protocolVersion < needed) return "Offline";
-    if (
-      attachment.connection.phase === "Open" &&
-      admittedOn !== undefined &&
-      oversubscribes(admittedOn) &&
-      !oversubscribes(attachment.connection.protocolVersion)
-    )
-      return "Downgraded";
     const sent = control.send(attachment.connection, message, this.context(open, host, attachment), spoken);
     open.serializeAttachment(attachment);
     await sent;

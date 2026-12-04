@@ -46,6 +46,9 @@ export const oversubscribes = (channelProtocol: number): boolean => channelProto
 export const admissionBudgetMib = ({ memoryBudgetMib, channelProtocol }: ReportedHostUsage, percent: number): number =>
   oversubscribes(channelProtocol) ? Math.floor((memoryBudgetMib * (100 + percent)) / 100) : memoryBudgetMib;
 
+export const memoryAction = (usages: readonly ReportedHostUsage[], retry: string): string =>
+  `wait for a box to end, ${usages.some(({ channelProtocol }) => oversubscribes(channelProtocol)) ? "raise the host's memoryOversubscriptionPercent, " : ""}lower the persona's boxMemoryMib, or enrol another host, then ${retry}`;
+
 export const reservationLimit = (usage: ReportedHostUsage, percent: number): string => {
   const limit = admissionBudgetMib(usage, percent);
   return limit === usage.memoryBudgetMib

@@ -33,7 +33,7 @@ import { issues, json, noContent, type Parsed, parseBody, problem, type Refused,
 import { type Caller, whoamiOf } from "./identity.ts";
 import type { Env } from "./index.ts";
 import type { StoredPersona } from "./persona-files.ts";
-import { degradedOnly, placementRefusals, reservationLimit, type Unplaceable } from "./placement.ts";
+import { degradedOnly, memoryAction, placementRefusals, reservationLimit, type Unplaceable } from "./placement.ts";
 import { imageNotReleased, releaseUnreadable } from "./releases.ts";
 import { unreadableSecretSet } from "./secret-members.ts";
 import { settingsOf } from "./settings.ts";
@@ -172,7 +172,13 @@ export const why = (refused: Unplaceable): string => {
   return `${named} has ${reservationLimit(refused.usage, refused.host.memoryOversubscriptionPercent)}, its boxes reserve ${refused.usage.memoryHeldMib} MiB of it, and the persona's boxes need ${refused.boxMemoryMib} MiB`;
 };
 
+const capitalized = (text: string): string => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
+
+const fullUsages = (hosts: Unplaceable[]) =>
+  hosts.flatMap((each) => (each.reason === "MemoryFull" ? [each.usage] : []));
+
 export const placeableFix = (hosts: Unplaceable[], retry: string): string => {
+  const full = fullUsages(hosts);
   const [lacking] = hosts.flatMap((each) => (each.reason === "NoImage" ? [each.image] : []));
   if (lacking === undefined && hosts.some(({ reason }) => reason === "NoConnectors")) {
     return `Let a host update its supervisor to the current release, or use a persona without connectors, then ${retry}`;
@@ -180,9 +186,7 @@ export const placeableFix = (hosts: Unplaceable[], retry: string): string => {
   if (lacking === undefined && hosts.some(({ reason }) => reason === "NoDisk")) {
     return `Lower the persona's boxDiskMib toward the 32768 MiB default, free disk on a host, or enrol a host with more disk, then ${retry}`;
   }
-  if (lacking === undefined && hosts.some(({ reason }) => reason === "MemoryFull")) {
-    return `Wait for a box to end, raise a host's memoryOversubscriptionPercent, lower the persona's boxMemoryMib, or enrol another host, then ${retry}`;
-  }
+  if (lacking === undefined && full.length > 0) return capitalized(memoryAction(full, retry));
   if (lacking === undefined) {
     return `Start the supervisor on a host, or enrol a new host, then ${retry}`;
   }
@@ -225,12 +229,13 @@ const unplaced = (
       fix: `Check that tumpel-supervisor runs on a host and reaches the control plane, then ${retry}`,
     });
   }
-  if (hosts.some(({ reason }) => reason === "MemoryFull")) {
+  const full = fullUsages(hosts);
+  if (full.length > 0) {
     return refuse(409, {
       code: "PoolExhausted",
       title: "Every host's box memory is in use",
       detail: `no host of your tenant has memory for another box: ${detail}`,
-      fix: `Wait for a running turn to finish, raise a host's memoryOversubscriptionPercent, lower the persona's boxMemoryMib, or enrol another host, then ${retry}`,
+      fix: capitalized(memoryAction(full, retry)),
     });
   }
   return refuse(409, {

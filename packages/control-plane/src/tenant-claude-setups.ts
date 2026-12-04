@@ -25,7 +25,7 @@ import { base64Url, sameSecret } from "./crypto";
 import { seal, unseal } from "./envelope.ts";
 import { type HostRecord, hostOf } from "./hosts";
 import { keyStoreOf } from "./key-store.ts";
-import { type Placement, placeSession, shortDetail, shortOf, type Unplaceable } from "./placement";
+import { memoryAction, type Placement, placeSession, shortDetail, shortOf, type Unplaceable } from "./placement";
 import { signerOf } from "./presign";
 import { bootFor, bootImage, readRelease } from "./releases";
 import { why } from "./sessions.ts";
@@ -125,7 +125,7 @@ export class TenantClaudeSetups extends TenantPrebuilds {
     if (set === undefined) return { kind: "NoSecretSet" };
     const other = this.otherCredential(input.secretSetId, input.harness);
     if (other !== null) return { kind: "OtherCredential", name: other };
-    const placement = await this.placeClaudeSetupBox(tenantId, input.hosts, input.harness, input.harnessVersion, now);
+    const placement = await this.placeClaudeSetupBox(tenantId, input.harness, input.harnessVersion, now);
     if (placement.kind === "ReleaseUnreadable") return placement;
     if (placement.kind === "Refused") return { kind: "Unplaced", hosts: placement.hosts };
     const settings = settingsOf(this.env);
@@ -163,22 +163,21 @@ export class TenantClaudeSetups extends TenantPrebuilds {
       await this.discardClaudeSetupBox(running, await this.endFailedClaudeSetup(running, true));
     }
     if (placement.evict.length > 0) await this.evictBoxes(tenantId, placement.evict, now);
-    else await this.offerSetupBox(row, this.reportedChannel(row.host_id));
+    else await this.offerSetupBox(row);
     return { kind: "Started", setup: toClaudeSetup(tenantId, row) };
   }
 
   private async placeClaudeSetupBox(
     tenantId: string,
-    hosts: HostRecord[],
     harness: string,
     harnessVersion: string,
     now: number,
   ): Promise<Placement | { kind: "ReleaseUnreadable"; detail: string }> {
     const image = await this.imageAvailability(harness, harnessVersion, now);
     if (image.kind === "ReleaseUnreadable") return image;
-    const admitted = await this.admissionHosts(tenantId, hosts);
+    const hosts = await this.hostRecords(tenantId);
     return placeSession(
-      admitted,
+      hosts,
       this.listHostUsage(tenantId),
       image.image,
       SETUP_BOX,
@@ -187,22 +186,24 @@ export class TenantClaudeSetups extends TenantPrebuilds {
     );
   }
 
-  private consumesWait(claudeSetupId: string): boolean {
-    return (
-      this.ctx.storage.sql.exec("DELETE FROM claude_setup_waits WHERE claude_setup_id = ?", claudeSetupId).rowsWritten >
-      0
+  private claimsWait({ claude_setup_id, host_id, box_id }: ClaudeSetupRow): boolean {
+    const { rowsWritten } = this.ctx.storage.sql.exec(
+      `DELETE FROM claude_setup_waits WHERE claude_setup_id = ?1 AND claude_setup_id IN (
+        SELECT claude_setup_id FROM claude_setups WHERE host_id = ?2 AND box_id = ?3 AND state = 'Starting')`,
+      claude_setup_id,
+      host_id,
+      box_id,
     );
+    return rowsWritten > 0;
   }
 
-  private async offerSetupBox(row: ClaudeSetupRow, admittedOn: number | undefined): Promise<void> {
+  private async offerSetupBox(row: ClaudeSetupRow): Promise<void> {
     const offer: StoredClaudeSetupOffer = {
       type: "ClaudeSetupBoxOffer",
       claudeSetupId: row.claude_setup_id,
       boxId: row.box_id,
     };
-    const sent = await this.host(row.host_id).send(offer, admittedOn);
-    if (sent === "Downgraded" || sent === "Offline")
-      this.ctx.storage.sql.exec("INSERT INTO claude_setup_waits (claude_setup_id) VALUES (?)", row.claude_setup_id);
+    await this.host(row.host_id).send(offer);
   }
 
   protected async offerRoomedSetup(tenantId: string, hostId: string, onShort: "Wait" | "Fail"): Promise<void> {
@@ -215,47 +216,32 @@ export class TenantClaudeSetups extends TenantPrebuilds {
     const now = Date.now();
     const short = shortOf(usage, host.memoryOversubscriptionPercent, SETUP_BOX);
     if (short === null) {
-      if (this.consumesWait(row.claude_setup_id)) await this.offerSetupBox(row, this.reportedChannel(hostId));
+      if (this.claimsWait(row)) await this.offerSetupBox(row);
       return;
     }
     if (onShort === "Wait" || this.stoppingOn(hostId)) return;
-    const placement = await this.placeClaudeSetupBox(
-      tenantId,
-      await this.hostRecords(tenantId),
-      row.harness,
-      row.harness_version,
-      now,
-    );
-    const current = this.claudeSetupRow(row.claude_setup_id);
-    const waits = this.ctx.storage.sql
-      .exec("SELECT 1 FROM claude_setup_waits WHERE claude_setup_id = ?", row.claude_setup_id)
-      .toArray();
-    if (current?.state !== "Starting" || waits.length === 0) return;
+    const placement = await this.placeClaudeSetupBox(tenantId, row.harness, row.harness_version, now);
+    if (!this.claimsWait(row)) return;
     if (placement.kind === "Placed") {
-      const moved = { ...current, host_id: placement.host.hostId };
+      const moved = { ...row, host_id: placement.host.hostId };
       this.ctx.storage.sql.exec(
-        "UPDATE claude_setups SET host_id = ?, updated_at = ? WHERE claude_setup_id = ? AND state = 'Starting'",
+        "UPDATE claude_setups SET host_id = ?, updated_at = ? WHERE claude_setup_id = ?",
         moved.host_id,
         now,
         moved.claude_setup_id,
       );
-      if (placement.evict.length > 0) return this.evictBoxes(tenantId, placement.evict, now);
-      if (this.consumesWait(moved.claude_setup_id))
-        await this.offerSetupBox(moved, this.reportedChannel(moved.host_id));
-      return;
+      if (placement.evict.length === 0) return this.offerSetupBox(moved);
+      this.ctx.storage.sql.exec("INSERT INTO claude_setup_waits (claude_setup_id) VALUES (?)", moved.claude_setup_id);
+      return this.evictBoxes(tenantId, placement.evict, now);
     }
     const unplaced =
       placement.kind === "ReleaseUnreadable"
         ? `the published release is unreadable: ${placement.detail}`
         : `no host of your tenant can take it: ${placement.hosts.map(why).join(", ")}`;
     const stillShort = shortDetail(host, usage, SETUP_BOX, short, "the setup");
-    await this.failClaudeSetup(
-      current,
-      "NoHostOnline",
-      `${stillShort}, and ${unplaced}; start the setup again`,
-      now,
-      false,
-    );
+    const retry = "start the setup again";
+    const action = short === "Memory" ? memoryAction([usage], retry) : retry;
+    await this.failClaudeSetup(row, "NoHostOnline", `${stillShort}, and ${unplaced}; ${action}`, now, false);
   }
 
   private waitingSetup(hostId: string): ClaudeSetupRow | undefined {

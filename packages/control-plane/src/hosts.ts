@@ -269,7 +269,7 @@ export const enrolHost = async (env: Env, body: HostEnrol, now: number): Promise
   return { ok: true, value: host };
 };
 
-export type OfferSent = "Sent" | "RateLimited" | "Offline" | "Degraded" | "Downgraded";
+export type OfferSent = "Sent" | "RateLimited" | "Offline" | "Degraded";
 
 export const listHosts = async (env: Pick<Env, "DB">, tenantId: string): Promise<HostEntry[]> => {
   const { results } = await env.DB.prepare(`SELECT ${HOST_SELECT} FROM hosts WHERE tenant_id = ? ORDER BY created_at`)
@@ -458,7 +458,7 @@ export const patchHost = async (
   const current = await hostOf(env.DB, tenantId, hostId);
   if (current === null) return hostNotFound(hostId);
   if (updated === undefined) return refusedPatch(hostId, current);
-  if (patch.memoryOversubscriptionPercent !== undefined)
+  if ((patch.memoryOversubscriptionPercent ?? 0) > host.memoryOversubscriptionPercent)
     await tenantApi(env.TENANT, tenantId).call("hostAdmissionRaised", { tenantId, hostId, now });
   return { ok: true, value: current };
 };

@@ -77,7 +77,7 @@ test("a setup box still short of memory once its evicted box is gone fails NoHos
   assert.equal(host.holds("ClaudeSetupBoxOffer"), false);
   assert.deepEqual(status.state === "Failed" ? [status.reason, status.detail] : [status.state], [
     "NoHostOnline",
-    "the idle boxes were asked to make room for the setup, and host small is still short of memory: it has a box memory reservation limit of 6000 MiB, its reported memory budget, and its other boxes reserve 2048 MiB of it, so the setup's box of 4096 MiB does not fit, and no host of your tenant can take it: small has a box memory reservation limit of 6000 MiB, its reported memory budget, its boxes reserve 2048 MiB of it, and the persona's boxes need 4096 MiB; start the setup again",
+    "the idle boxes were asked to make room for the setup, and host small is still short of memory: it has a box memory reservation limit of 6000 MiB, its reported memory budget, and its other boxes reserve 2048 MiB of it, so the setup's box of 4096 MiB does not fit, and no host of your tenant can take it: small has a box memory reservation limit of 6000 MiB, its reported memory budget, its boxes reserve 2048 MiB of it, and the persona's boxes need 4096 MiB; wait for a box to end, lower the persona's boxMemoryMib, or enrol another host, then start the setup again",
   ]);
 });
 
