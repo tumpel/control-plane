@@ -28,46 +28,11 @@ export type HostEnrol = z.infer<typeof HostEnrolSchema>;
 
 export type Outcome<T> = { ok: true; value: T } | Refused;
 
-interface HostRow {
-  host_id: string;
-  tenant_id: string;
-  name: string;
-  state: string;
-  architecture: string;
-  cpu_count: number;
-  memory_bytes: number;
-  public_key: string;
-  supervisor_version: string;
-  labels: string;
-  memory_oversubscription_percent: number;
-  disk_oversubscription_percent: number;
-  created_at: number;
-  updated_at: number;
-}
-
 const HOST_COLUMNS =
   "host_id, tenant_id, name, state, architecture, cpu_count, memory_bytes, public_key, supervisor_version, created_at, updated_at";
 
-const HOST_SELECT = `${HOST_COLUMNS}, labels, memory_oversubscription_percent, disk_oversubscription_percent`;
-
-const toHost = (row: HostRow): HostEntry =>
-  HostEntrySchema.parse({
-    hostId: row.host_id,
-    tenantId: row.tenant_id,
-    name: row.name,
-    state: row.state,
-    health: "Healthy",
-    architecture: row.architecture,
-    cpuCount: row.cpu_count,
-    memoryBytes: row.memory_bytes,
-    publicKey: row.public_key,
-    supervisorVersion: row.supervisor_version,
-    labels: JSON.parse(row.labels),
-    memoryOversubscriptionPercent: row.memory_oversubscription_percent,
-    diskOversubscriptionPercent: row.disk_oversubscription_percent,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  });
+const toHost = (row: typeof hostsTable.$inferSelect): HostEntry =>
+  HostEntrySchema.parse({ ...row, health: "Healthy", labels: JSON.parse(row.labels) });
 
 type HostProtocols = Pick<Host, "channelProtocol" | "guestProtocol">;
 
@@ -270,10 +235,12 @@ export const enrolHost = async (env: Env, body: HostEnrol, now: number): Promise
 export type OfferSent = "Sent" | "RateLimited" | "Offline" | "Degraded";
 
 export const listHosts = async (env: Pick<Env, "DB">, tenantId: string): Promise<HostEntry[]> => {
-  const { results } = await env.DB.prepare(`SELECT ${HOST_SELECT} FROM hosts WHERE tenant_id = ? ORDER BY created_at`)
-    .bind(tenantId)
-    .all<HostRow>();
-  return results.map(toHost);
+  const rows = await centralDb(env.DB)
+    .select()
+    .from(hostsTable)
+    .where(eq(hostsTable.tenantId, tenantId))
+    .orderBy(hostsTable.createdAt);
+  return rows.map(toHost);
 };
 
 const stateOf = (host: HostEntry, usage: { updatedAt: number } | undefined, heardSince: number): HostEntry["state"] => {
@@ -283,11 +250,12 @@ const stateOf = (host: HostEntry, usage: { updatedAt: number } | undefined, hear
 };
 
 export const hostOf = async (db: D1Database, tenantId: string, hostId: string): Promise<HostEntry | null> => {
-  const row = await db
-    .prepare(`SELECT ${HOST_SELECT} FROM hosts WHERE tenant_id = ? AND host_id = ?`)
-    .bind(tenantId, hostId)
-    .first<HostRow>();
-  return row === null ? null : toHost(row);
+  const row = await centralDb(db)
+    .select()
+    .from(hostsTable)
+    .where(and(eq(hostsTable.tenantId, tenantId), eq(hostsTable.hostId, hostId)))
+    .get();
+  return row === undefined ? null : toHost(row);
 };
 
 export const withReportedHealth = (
@@ -458,10 +426,7 @@ export const patchHost = async (
     updated.diskOversubscriptionPercent > host.diskOversubscriptionPercent
   )
     await tenantApi(env.TENANT, tenantId).call("hostAdmissionRaised", { tenantId, hostId, now });
-  return {
-    ok: true,
-    value: HostEntrySchema.parse({ ...updated, health: "Healthy", labels: JSON.parse(updated.labels) }),
-  };
+  return { ok: true, value: toHost(updated) };
 };
 
 const refusedPatch = (hostId: string, current: HostEntry): Refused => {
@@ -489,26 +454,29 @@ export const patchHostLabels = async (
   patch: z.infer<typeof HostLabelsPatchSchema>,
   now: number,
 ): Promise<Outcome<HostEntry>> => {
-  const row = await db
-    .prepare(
-      `UPDATE hosts SET labels = (
+  const remove = JSON.stringify(patch.remove ?? []);
+  const add = JSON.stringify(patch.add ?? []);
+  const row = await centralDb(db)
+    .update(hostsTable)
+    .set({
+      labels: sql`(
         SELECT json_group_array(value) FROM (
           SELECT value, 0 AS part, key AS at FROM json_each(hosts.labels)
-          WHERE value NOT IN (SELECT value FROM json_each(?1))
+          WHERE value NOT IN (SELECT value FROM json_each(${remove}))
           UNION ALL
-          SELECT value, 1, MIN(key) FROM json_each(?2)
+          SELECT value, 1, MIN(key) FROM json_each(${add})
           WHERE value NOT IN (
-            SELECT value FROM json_each(hosts.labels) WHERE value NOT IN (SELECT value FROM json_each(?1))
+            SELECT value FROM json_each(hosts.labels) WHERE value NOT IN (SELECT value FROM json_each(${remove}))
           )
           GROUP BY value
           ORDER BY part, at
         )
-      ), updated_at = MAX(?3, updated_at + 1)
-      WHERE host_id = ?4 AND tenant_id = ?5 AND state != 'Revoked'
-      RETURNING ${HOST_SELECT}`,
-    )
-    .bind(JSON.stringify(patch.remove ?? []), JSON.stringify(patch.add ?? []), now, hostId, tenantId)
-    .first<HostRow>();
-  if (row !== null) return { ok: true, value: toHost(row) };
+      )`,
+      updatedAt: sql`MAX(${now}, ${hostsTable.updatedAt} + 1)`,
+    })
+    .where(and(eq(hostsTable.hostId, hostId), eq(hostsTable.tenantId, tenantId), ne(hostsTable.state, "Revoked")))
+    .returning()
+    .get();
+  if (row !== undefined) return { ok: true, value: toHost(row) };
   return (await hostOf(db, tenantId, hostId)) === null ? hostNotFound(hostId) : hostRevoked(hostId);
 };

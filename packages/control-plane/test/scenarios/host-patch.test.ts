@@ -47,14 +47,15 @@ test("a host patch changes name and both percentages, keeps an explicit 0 and re
   const prepare = world.db.prepare.bind(world.db);
   t.mock.method(world.db, "prepare", (query: string) => {
     const statement = prepare(query);
-    const first = statement.first.bind(statement);
-    statement.first = async (column?: string) => {
-      const row = await first(column);
-      if ((row as { host_id?: string } | null)?.host_id !== hostId || reads >= 2) return row;
+    if (!query.includes('from "hosts" where ("hosts"."tenant_id" = ? and "hosts"."host_id" = ?)')) return statement;
+    const raw = statement.raw.bind(statement);
+    statement.raw = async () => {
+      const rows = await raw();
+      if (reads >= 2) return rows;
       reads += 1;
       if (reads === 2) release();
       await bothRead;
-      return row;
+      return rows;
     };
     return statement;
   });

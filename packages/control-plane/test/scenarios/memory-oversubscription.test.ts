@@ -74,14 +74,15 @@ const gateFirstHostEntry = (t: TestContext, world: World, caller: RegExp) => {
   let gated = false;
   t.mock.method(world.db, "prepare", (query: string) => {
     const statement = prepare(query);
-    if (gated || !query.includes("FROM hosts WHERE tenant_id = ? AND host_id = ?")) return statement;
+    if (gated || !query.includes('from "hosts" where ("hosts"."tenant_id" = ? and "hosts"."host_id" = ?)'))
+      return statement;
     if (!caller.test(new Error().stack ?? "")) return statement;
     gated = true;
-    const first = statement.first.bind(statement);
-    statement.first = async (column?: string) => {
+    const raw = statement.raw.bind(statement);
+    statement.raw = async () => {
       reached.resolve();
       await gate.promise;
-      return first(column);
+      return raw();
     };
     return statement;
   });
