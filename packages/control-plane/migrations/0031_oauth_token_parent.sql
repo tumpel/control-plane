@@ -1,3 +1,5 @@
+-- bulk-data-reviewed: parent_sha256 holds a 64-character token hash, metadata like token_sha256.
+
 CREATE TABLE oauth_tokens_next (
   token_sha256 TEXT PRIMARY KEY,
   grant_id TEXT NOT NULL,
