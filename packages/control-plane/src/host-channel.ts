@@ -92,7 +92,10 @@ export class HostChannel extends DurableObject<Env> {
     const host = this.host();
     if (host === null) throw new Error(`a ${message.type} reached a host object that was never registered`);
     const needed = control.CONTROL_MESSAGE_VERSIONS[message.type];
-    const onlyOpen = message.type === "TurnOffer" || needed > ChannelProtocol.Oldest;
+    const onlyOpen =
+      message.type === "TurnOffer" ||
+      needed > ChannelProtocol.Oldest ||
+      (admittedOn !== undefined && oversubscribes(admittedOn));
     if (onlyOpen && this.openSocket() === undefined) return "Offline";
     if (this.openSocket() === undefined) {
       await control.send({ phase: "Closed" }, message, this.context(null, host, null));

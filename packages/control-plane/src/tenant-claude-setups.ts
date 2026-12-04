@@ -163,7 +163,7 @@ export class TenantClaudeSetups extends TenantPrebuilds {
       await this.discardClaudeSetupBox(running, await this.endFailedClaudeSetup(running, true));
     }
     if (placement.evict.length > 0) await this.evictBoxes(tenantId, placement.evict, now);
-    else await this.offerSetupBox(row);
+    else await this.offerSetupBox(row, this.reportedChannel(row.host_id));
     return { kind: "Started", setup: toClaudeSetup(tenantId, row) };
   }
 
@@ -194,13 +194,15 @@ export class TenantClaudeSetups extends TenantPrebuilds {
     );
   }
 
-  private async offerSetupBox(row: ClaudeSetupRow): Promise<void> {
+  private async offerSetupBox(row: ClaudeSetupRow, admittedOn: number | undefined): Promise<void> {
     const offer: StoredClaudeSetupOffer = {
       type: "ClaudeSetupBoxOffer",
       claudeSetupId: row.claude_setup_id,
       boxId: row.box_id,
     };
-    await this.host(row.host_id).send(offer);
+    const sent = await this.host(row.host_id).send(offer, admittedOn);
+    if (sent === "Downgraded" || sent === "Offline")
+      this.ctx.storage.sql.exec("INSERT INTO claude_setup_waits (claude_setup_id) VALUES (?)", row.claude_setup_id);
   }
 
   protected async offerRoomedSetup(tenantId: string, hostId: string, onShort: "Wait" | "Fail"): Promise<void> {
@@ -213,7 +215,7 @@ export class TenantClaudeSetups extends TenantPrebuilds {
     const now = Date.now();
     const short = shortOf(usage, host.memoryOversubscriptionPercent, SETUP_BOX);
     if (short === null) {
-      if (this.consumesWait(row.claude_setup_id)) await this.offerSetupBox(row);
+      if (this.consumesWait(row.claude_setup_id)) await this.offerSetupBox(row, this.reportedChannel(hostId));
       return;
     }
     if (onShort === "Wait" || this.stoppingOn(hostId)) return;
@@ -238,7 +240,8 @@ export class TenantClaudeSetups extends TenantPrebuilds {
         moved.claude_setup_id,
       );
       if (placement.evict.length > 0) return this.evictBoxes(tenantId, placement.evict, now);
-      if (this.consumesWait(moved.claude_setup_id)) await this.offerSetupBox(moved);
+      if (this.consumesWait(moved.claude_setup_id))
+        await this.offerSetupBox(moved, this.reportedChannel(moved.host_id));
       return;
     }
     const unplaced =

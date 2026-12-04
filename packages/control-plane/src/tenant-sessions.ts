@@ -1333,7 +1333,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     await this.dispatchOffer(tenantId, turn.turn_id, { hostId: session.host_id, offer, admittedOn });
   }
 
-  private reportedChannel(hostId: string): number | undefined {
+  protected reportedChannel(hostId: string): number | undefined {
     return durableDb(this.ctx.storage, tenantSchema)
       .select({ channelProtocol: tenantSchema.hostReports.channelProtocol })
       .from(tenantSchema.hostReports)
