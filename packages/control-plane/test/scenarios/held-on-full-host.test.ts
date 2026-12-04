@@ -1,13 +1,22 @@
 import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
-import { BoxMemoryLimit, ProblemSchema, TurnSchema } from "@tumpel/schemas";
+import {
+  BoxDiskLimit,
+  BoxMemoryLimit,
+  GetTurnFailureResultSchema,
+  ProblemSchema,
+  StartSessionResultSchema,
+  TurnSchema,
+} from "@tumpel/schemas";
 import { z } from "zod";
+import { request } from "./harness/server.ts";
 import { failsSnapshot, SnapshotRequestSchema } from "./harness/snapshot-chunks.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
-import { SETTINGS, World } from "./harness/world.ts";
+import { SETTINGS, TENANT_ID, World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
 
 const BOX = BoxMemoryLimit.DefaultMib;
+const DISK = BoxDiskLimit.DefaultMib;
 const FULL = DEFAULT_USAGE.memoryBudgetMib;
 
 const stoppedOnFullHost = async (t: TestContext) => {
@@ -234,7 +243,7 @@ test("a send held by full memory and disk stays held when memory frees and is of
   assert.equal(host.takeOffer().turnId, sent.turnId);
 });
 
-test("a resumed turn whose eviction fails is held, then offered on another host when room frees there", async (t) => {
+test("a resumed turn whose eviction fails is released by its host's heartbeat and offered on another host that freed room before", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -257,48 +266,69 @@ test("a resumed turn whose eviction fails is held, then offered on another host 
 
   const sent = await world.sendTurn(session.sessionId, "continue work");
   await failsSnapshot(host, SnapshotRequestSchema.parse(host.take("SnapshotRequest")).snapshotId);
-  await host.beats();
-  assert.equal((await world.turn(sent.turnId)).state, "Offered");
-  assert.equal((await world.session(session.sessionId)).state, "Stopped");
-  assert.equal(host.holds("TurnOffer"), false);
-
   other.report({ memoryHeldMib: 0 });
   await world.settle();
+  assert.equal(other.holds("TurnOffer"), false);
+
+  await host.beats();
   assert.equal(other.takeOffer().turnId, sent.turnId);
+});
+
+test("a fresh start whose eviction fails keeps its named PoolExhausted with a prompt queued behind it", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "full", { usage: { ...DEFAULT_USAGE, diskBudgetMib: DISK } });
+  await world.startSession({ prompt: "keep work on the box", tags: [] });
+  const idle = host.takeOffer();
+  await host.claims(idle);
+  await host.completes(idle);
+  await failsSnapshot(host, SnapshotRequestSchema.parse(host.take("SnapshotRequest")).snapshotId);
+  await failsSnapshot(host, SnapshotRequestSchema.parse(host.take("SnapshotRequest")).snapshotId);
+  host.report({ memoryHeldMib: BOX, diskHeldMib: DISK });
+  await world.settle();
+
+  const { started } = StartSessionResultSchema.parse(
+    await world.tryStartSession({ prompt: "start another session", tags: [] }),
+  );
+  assert.equal(started.kind, "Started", JSON.stringify(started));
+  const { turnId } = started.started.turn;
+  await world.sendTurn(started.started.session.sessionId, "queued behind the start");
+  await failsSnapshot(host, SnapshotRequestSchema.parse(host.take("SnapshotRequest")).snapshotId);
+  await host.beats();
+
+  const { failure } = GetTurnFailureResultSchema.parse(
+    await world.call("getTurnFailure", { tenantId: TENANT_ID, turnId }),
+  );
+  assert.equal(failure?.reason, "PoolExhausted");
+  assert.equal(
+    failure.detail,
+    `the idle boxes were asked to make room for this turn, and host full is still short of disk: it gives boxes ${DISK} MiB of disk and its other boxes hold ${DISK} MiB of it, so this turn's box disk of ${DISK} MiB does not fit; send the turn again`,
+  );
 });
 
 test("a held head cancelled while the capacity wake places it exposes the next head to the same wake", async (t) => {
   const { world, host, session } = await stoppedOnFullHost(t);
   const cancelled = await world.sendTurn(session.sessionId, "cancel me");
   const next = await world.sendTurn(session.sessionId, "run me");
-  let release = (): void => undefined;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
+  let answered = (_: Response): void => undefined;
+  const cancel = new Promise<Response>((resolve) => {
+    answered = resolve;
   });
-  let armed = true;
-  const prepare = world.db.prepare.bind(world.db);
-  t.mock.method(world.db, "prepare", (query: string) => {
-    const statement = prepare(query);
-    if (!armed || !query.includes("FROM hosts WHERE tenant_id")) return statement;
-    armed = false;
-    const bind = statement.bind.bind(statement);
-    return Object.assign(statement, {
-      bind: (...values: unknown[]) => {
-        const bound = bind(...values);
-        const all = bound.all.bind(bound);
-        return Object.assign(bound, { all: () => gate.then(() => all()) });
-      },
-    });
+  const statement = Object.getPrototypeOf(world.db.prepare("SELECT 1"));
+  const all = statement.all;
+  let gated = false;
+  t.mock.method(statement, "all", function (this: { query: string }) {
+    if (gated || !this.query.includes("FROM hosts WHERE tenant_id")) return all.call(this);
+    gated = true;
+    const headers = { authorization: `Bearer ${world.owner.token}` };
+    request(`${world.origin}/v1/turns/${cancelled.turnId}/cancel`, { method: "POST", headers }).then(answered);
+    return cancel.then(() => all.call(this));
   });
 
   host.report({ memoryHeldMib: 0 });
-  while (armed) await new Promise((resolve) => setImmediate(resolve));
-  const cancelling = world.fetch(world.owner, "POST", `/v1/turns/${cancelled.turnId}/cancel`);
-  const state = (): unknown =>
-    world.tenantSql().exec("SELECT state FROM turns WHERE turn_id = ?", cancelled.turnId).one().state;
-  while (state() !== "Failed") await new Promise((resolve) => setImmediate(resolve));
-  release();
-  assert.equal((await cancelling).status, 200);
+  await world.settle();
+  assert.equal((await cancel).status, 200);
+  assert.equal((await world.turn(cancelled.turnId)).state, "Failed");
   assert.equal(host.takeOffer().turnId, next.turnId);
   assert.equal(host.holds("TurnOffer"), false);
 });
@@ -315,6 +345,31 @@ test("a send whose box is larger than every host's whole memory budget is refuse
   );
   assert.equal(refused.status, 409);
   assert.equal(ProblemSchema.parse(await refused.json()).code, "PoolExhausted");
+});
+
+test("a box disk larger than every host's whole disk budget is refused at send, and a held turn fails PoolExhausted", async (t) => {
+  const { world, host, session } = await stoppedOnFullHost(t);
+  host.report({ diskBudgetMib: 20_000, memoryHeldMib: FULL - 1 });
+  await world.settle();
+  const refused = await world.fetch(
+    world.owner,
+    "POST",
+    `/v1/sessions/${session.sessionId}/turns`,
+    JSON.stringify({ prompt: "never fits" }),
+  );
+  assert.equal(refused.status, 409);
+  assert.equal(ProblemSchema.parse(await refused.json()).code, "PoolExhausted");
+
+  host.report({ diskBudgetMib: DEFAULT_USAGE.diskBudgetMib, memoryHeldMib: FULL });
+  await world.settle();
+  const sent = await world.sendTurn(session.sessionId, "continue work");
+  host.report({ diskBudgetMib: 20_000, diskHeldMib: 1, memoryHeldMib: FULL - 1 });
+  await world.settle();
+  host.report({ memoryHeldMib: 0 });
+  await world.settle();
+  const failed = await world.turn(sent.turnId);
+  assert.equal(failed.state, "Failed");
+  assert.equal("reason" in failed ? failed.reason : null, "PoolExhausted");
 });
 
 test("a held turn fails PoolExhausted when its only host is revoked", async (t) => {
@@ -391,9 +446,14 @@ test("while a turn is held, an unchanged heartbeat or a read places nothing", as
     if (query.includes("FROM hosts WHERE tenant_id")) placements += 1;
     return prepare(query);
   });
+  const exec = t.mock.method(world.tenantSql(), "exec");
   await host.beats();
   const read = await world.fetch(world.owner, "GET", `/v1/sessions/${session.sessionId}`);
   assert.equal(read.status, 200);
   assert.equal(placements, 0);
+  assert.equal(
+    exec.mock.calls.reduce((sum, call) => sum + (call.result?.toArray().length ?? 0), 0),
+    3,
+  );
   assert.equal(host.holds("TurnOffer"), false);
 });

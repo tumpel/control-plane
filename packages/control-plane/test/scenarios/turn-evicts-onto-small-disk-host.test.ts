@@ -42,7 +42,7 @@ test("a turn that evicts the only idle box of a host whose disk budget is under 
   assert.deepEqual([resumed.turnId, resumed.sessionId], [sent.turnId, foreman.sessionId]);
 });
 
-test("a turn that evicts the only idle box of a host still short of disk once the box is gone holds the resumed turn without a box", async (t) => {
+test("a turn that evicts the only idle box of a host still short of disk once the box is gone fails, since its box disk exceeds the whole budget", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "small", { usage: { ...DEFAULT_USAGE, diskBudgetMib: 20_000 } });
@@ -66,7 +66,8 @@ test("a turn that evicts the only idle box of a host still short of disk once th
   host.report({ memoryHeldMib: 0, diskHeldMib: 8192 });
   await host.beats();
 
-  assert.equal((await world.turn(sent.turnId)).state, "Offered");
-  assert.equal((await world.session(foreman.sessionId)).state, "Stopped");
+  const failed = await world.turn(sent.turnId);
+  assert.equal(failed.state, "Failed");
+  assert.equal("reason" in failed ? failed.reason : null, "PoolExhausted");
   assert.equal(host.holds("TurnOffer"), false);
 });

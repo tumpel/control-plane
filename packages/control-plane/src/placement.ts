@@ -178,7 +178,7 @@ export const fitsEver = (
 ): boolean =>
   host.state !== "Revoked" &&
   image.architectures.includes(host.architecture) &&
-  (usage === undefined || shortOf({ ...usage, memoryHeldMib: 0, diskHeldMib: 0 }, box) === null);
+  (usage === undefined || (box.boxMemoryMib <= usage.memoryBudgetMib && box.boxDiskMib <= usage.diskBudgetMib));
 
 export const degradedOnly = (hosts: readonly Unplaceable[]): boolean =>
   hosts.some(({ reason, host }) => reason === "NotOnline" && host.state === "Offline") &&
