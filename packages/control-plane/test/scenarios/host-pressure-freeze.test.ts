@@ -42,7 +42,7 @@ const reserveNoMore = async (world: World, hostId: string): Promise<void> => {
 };
 
 for (const { floor, protocolVersion, usage, diskRoom, detail } of PRESSURES) {
-  test(`a heartbeat under the ${floor} floor refuses a start and a warm send with PoolExhausted and no turn, and a running turn completes`, async (t) => {
+  test(`a heartbeat under the ${floor} floor refuses a start, a warm send and a cold send with PoolExhausted and no turn, and a running turn completes`, async (t) => {
     const world = await World.open();
     t.after(() => world.close());
     const host = await world.online(world.owner, "host-1", { protocolVersion });
@@ -54,6 +54,12 @@ for (const { floor, protocolVersion, usage, diskRoom, detail } of PRESSURES) {
     await host.claims(warmOffer);
     await host.finishes(warmOffer);
     assert.equal((await world.session(warm.sessionId)).state, "Idle");
+    const cold = await world.startSession({ prompt: "leave a stopped session", tags: [] });
+    const coldOffer = host.takeOffer();
+    await host.claims(coldOffer);
+    await host.finishes(coldOffer);
+    await host.dropsIdleBox(coldOffer);
+    assert.equal((await world.session(cold.sessionId)).state, "Stopped");
 
     await host.reports(usage, diskRoom);
     const turns = turnCount(world);
@@ -86,6 +92,17 @@ for (const { floor, protocolVersion, usage, diskRoom, detail } of PRESSURES) {
     const sendProblem = ProblemSchema.parse(await sent.json());
     assert.equal(sendProblem.code, "PoolExhausted");
     assert.match(sendProblem.detail, detail);
+
+    const coldSent = await world.fetch(
+      world.owner,
+      "POST",
+      `/v1/sessions/${cold.sessionId}/turns`,
+      JSON.stringify({ prompt: "start the stopped session again" }),
+    );
+    assert.equal(coldSent.status, 409);
+    const coldProblem = ProblemSchema.parse(await coldSent.json());
+    assert.equal(coldProblem.code, "PoolExhausted");
+    assert.match(coldProblem.detail, detail);
     assert.equal(turnCount(world), turns);
     assert.equal(host.holds("TurnOffer"), false);
 
