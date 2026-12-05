@@ -385,7 +385,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     const host = hosts.find((each) => each.hostId === hostId);
     const sized = waits.some((wait) => wait.sized === 1);
     const heard = this.hostHeadroom(hostId);
-    if (sized && heard !== undefined && !this.becamePresent(heard, now) && pressureOn(heard) === null) {
+    if (sized && heard !== undefined && !this.becamePresent(heard) && pressureOn(heard) === null) {
       for (const { subscription_id } of db.all<{ subscription_id: string }>(
         query`SELECT subscription_id FROM subscription_room_wait_hosts WHERE host_id = ${hostId}`,
       ))

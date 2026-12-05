@@ -155,3 +155,19 @@ export const checkKinds = (sql: MetricsSql, batch: MetricBatch): void => {
     }
   }
 };
+
+export const refusedKind = (batch: MetricBatch): string | null => {
+  const kinds = new Map(batch.instruments.map(({ metric, kind }) => [metric, kind]));
+  const points = [
+    ...batch.samples.map(({ metric }) => ({ metric, kind: "Sample" })),
+    ...batch.turns.map(({ metric }) => ({ metric, kind: "Turn" })),
+  ];
+  for (const { metric, kind } of points) {
+    const declared = kinds.get(metric);
+    if (declared === undefined)
+      return `metric ${metric} has no instrument in the batch; send its MetricInstrument with every batch that carries its points`;
+    if (declared !== kind)
+      return `metric ${metric} is a ${declared} metric but the batch sends it ${kind} points; send its points in ${declared === "Turn" ? "turns" : "samples"}`;
+  }
+  return null;
+};

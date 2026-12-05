@@ -185,10 +185,6 @@ test("BoxGone and a later disk report answer successive waits", async (t) => {
   await host.finishes(refusal);
   host.report({ diskHeldMib: 50_000 });
   await world.settle();
-  assert.equal(signals(), 1);
-  await world.passes(30_001);
-  host.report({ diskHeldMib: 50_000 });
-  await world.settle();
   assert.equal(signals(), 2);
   takeCapacity();
 });
@@ -255,22 +251,15 @@ test("a memory drop signals capacity without a box change", async (t) => {
   }
 });
 
-test("a disk-only change signals when the heard-at refresh commits it", async (t) => {
+test("a disk-only change signals on the heartbeat that reports it", async (t) => {
   const { world, host, signals, takeCapacity } = await foremanIdleOnFullHost(t, true, false, false, {
     memoryHeldMib: 2_048,
     diskHeldMib: DEFAULT_USAGE.diskBudgetMib,
   });
-  await world.passes(30_000);
   const before = world.tenantRowsWritten();
   host.report({ diskHeldMib: 50_000 });
   await world.settle();
-  assert.equal(world.tenantRowsWritten() - before, 0);
-  assert.equal(signals(), 0);
-  await world.passes(1);
-  const commitBefore = world.tenantRowsWritten();
-  host.report({ diskHeldMib: 50_000 });
-  await world.settle();
-  assert.equal(world.tenantRowsWritten() - commitBefore, 28);
+  assert.equal(world.tenantRowsWritten() - before, 28);
   assert.equal(signals(), 1);
   takeCapacity();
 });

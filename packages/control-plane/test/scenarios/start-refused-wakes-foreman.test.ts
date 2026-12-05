@@ -225,7 +225,7 @@ for (const code of ["PoolExhausted", "HarnessNotInCatalog", "ModelUnsupported"] 
       );
     const quiet = world.tenantRowsWritten();
     await world.tick(3_600_000);
-    assert.equal(world.tenantRowsWritten() - quiet, 0);
+    assert.equal(world.tenantRowsWritten() - quiet, 1, "the silent host is marked absent once");
     assert.equal(count("StartRefused"), 0);
     assert.equal(count("CapacityAvailable"), 0);
     assert.equal(deliveries(), 0);

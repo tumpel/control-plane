@@ -33,6 +33,7 @@ import {
   R2Bucket,
   RateLimiter,
   Runtime,
+  type ServerSocket,
   type SqlStorage,
   type Storage,
 } from "./runtime.ts";
@@ -352,6 +353,14 @@ export class World {
   async tick(ms: number): Promise<void> {
     mock.timers.tick(ms);
     await this.settle();
+    for (const { object, ctx } of this.hostChannels.instances.values()) {
+      const at = ctx.storage.alarmAt;
+      if (at === null || at > Date.now()) continue;
+      ctx.storage.alarmAt = null;
+      await ctx.unblocked();
+      await (object as unknown as { alarm(): Promise<void> }).alarm();
+      await this.settle();
+    }
   }
 
   until<T>(what: string, read: () => Promise<T> | T, done: (value: T) => boolean): Promise<T> {
@@ -382,6 +391,12 @@ export class World {
     const held = this.hostChannels.instances.get(hostId);
     if (held === undefined) throw new Error(`host ${hostId} has no channel Durable Object yet`);
     return held.object;
+  }
+
+  hostChannelSockets(hostId: string): ServerSocket[] {
+    const held = this.hostChannels.instances.get(hostId);
+    if (held === undefined) throw new Error(`host ${hostId} has no channel Durable Object yet`);
+    return held.ctx.getWebSockets();
   }
 
   hibernateHostChannel(hostId: string): void {
@@ -687,6 +702,10 @@ export class World {
 
   tenantSteps(): TenantSteps {
     return this.tenants.instance(TENANT_ID).object as TenantSteps;
+  }
+
+  tenantMetrics(): { record(batch: unknown): void } {
+    return (this.env.TENANT_METRICS as Namespace<{ record(batch: unknown): void }>).instance(TENANT_ID).object;
   }
 
   tenantSql(): SqlStorage {

@@ -167,6 +167,7 @@ export const hostReports = sqliteTable("host_reports", {
   heardAt: integer("heard_at").notNull(),
   createdAt: integer("created_at").notNull(),
   reportedHealth: text("reported_health").notNull().default(sql`'Healthy'`),
+  present: integer("present").notNull().default(sql`0`),
 });
 
 export const oauthConnectorGrants = sqliteTable("oauth_connector_grants", {

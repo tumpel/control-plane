@@ -31,7 +31,7 @@ import {
   TurnSchema,
   type TurnSendSchema,
 } from "@tumpel/schemas";
-import { eq, inArray, ne, or, sql as query } from "drizzle-orm";
+import { and, eq, inArray, ne, or, sql as query } from "drizzle-orm";
 import type { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import { boundedTo, turnFailureDetail } from "./bounded-detail.ts";
@@ -410,6 +410,7 @@ type HostReportRow = {
   load_average: number;
   reported_health: HostReportedHealth;
   heard_at: number;
+  present: number;
   created_at: number;
   boxes_running: number;
   boxes_warm: number;
@@ -430,7 +431,7 @@ const storedDiskFree = ({
 
 const HEARD_REFRESH_MS = 30_000;
 
-type HeardReport = { heard_at: number; channel_protocol: number };
+type HeardReport = { heard_at: number; channel_protocol: number; present: number };
 
 export type HostReport = {
   boxCapacity: number;
@@ -1465,7 +1466,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (prompt === null) return;
     const offer = await this.composeOffer(tenantId, session, turn, prompt);
     if (offer === null) return;
-    const refused = this.reportRefusesOffer(session.host_id, Date.now());
+    const refused = this.reportRefusesOffer(session.host_id);
     if (refused !== null) return this.sendSettled(tenantId, turn.turn_id, session.host_id, refused);
     await this.dispatchOffer(tenantId, turn.turn_id, session.host_id, offer);
   }
@@ -1481,16 +1482,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
     await this.sendSettled(tenantId, turnId, hostId, sent);
   }
 
-  private reportRefusesOffer(hostId: string, now: number): "RateLimited" | "Degraded" | null {
+  private reportRefusesOffer(hostId: string): "RateLimited" | "Degraded" | null {
     const [row] = this.ctx.storage.sql
-      .exec<{ reported_health: string; heard_at: number }>(
-        "SELECT reported_health, heard_at FROM host_reports WHERE host_id = ?",
+      .exec<{ reported_health: string; present: number }>(
+        "SELECT reported_health, present FROM host_reports WHERE host_id = ?",
         hostId,
       )
       .toArray();
     if (row === undefined) return null;
     if (row.reported_health === "RateLimited") return "RateLimited";
-    return row.heard_at < now - presenceGraceMs(settingsOf(this.env)) ? "Degraded" : null;
+    return row.present === 0 ? "Degraded" : null;
   }
 
   private async offerAfter(tenantId: string, session: SessionRow, turn: TurnRow, victims: HeldBox[]): Promise<void> {
@@ -1738,8 +1739,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     );
   }
 
-  protected becamePresent(heard: { heard_at: number } | undefined, now: number): boolean {
-    return heard === undefined || heard.heard_at < now - presenceGraceMs(settingsOf(this.env));
+  protected becamePresent(heard: { present: number } | undefined): boolean {
+    return heard === undefined || heard.present === 0;
   }
 
   private roomFreedSince(hostId: string, before: HostHeadroom | undefined): boolean {
@@ -1922,7 +1923,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         Pick<HostReportRow, "memory_available_mib" | "disk_available_mib" | "disk_floor_mib">
     >(query`
       SELECT r.reported_health, r.memory_held_mib, r.memory_budget_mib, r.disk_held_mib, r.disk_budget_mib, r.heard_at,
-        r.channel_protocol, r.memory_available_mib, d.disk_available_mib, d.disk_floor_mib
+        r.present, r.channel_protocol, r.memory_available_mib, d.disk_available_mib, d.disk_floor_mib
       FROM host_reports r LEFT JOIN ${tenantSchema.hostDiskFree} d ON d.host_id = r.host_id
       WHERE r.host_id = ${hostId}`);
     return row === undefined
@@ -1940,14 +1941,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private reportHost(hostId: string, report: HostReport): number {
     return this.ctx.storage.sql.exec(
       `INSERT INTO host_reports (host_id, box_capacity, channel_protocol, memory_budget_mib, memory_held_mib,
-        memory_available_mib, disk_budget_mib, disk_held_mib, load_average, heard_at, created_at)
-      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
+        memory_available_mib, disk_budget_mib, disk_held_mib, load_average, heard_at, created_at, present)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, 1)
       ON CONFLICT (host_id) DO UPDATE SET box_capacity = excluded.box_capacity,
         channel_protocol = excluded.channel_protocol, memory_budget_mib = excluded.memory_budget_mib,
         memory_held_mib = excluded.memory_held_mib, memory_available_mib = excluded.memory_available_mib,
         disk_budget_mib = excluded.disk_budget_mib, disk_held_mib = excluded.disk_held_mib,
-        load_average = excluded.load_average, heard_at = excluded.heard_at
-      WHERE host_reports.box_capacity != excluded.box_capacity
+        load_average = excluded.load_average, heard_at = excluded.heard_at, present = 1
+      WHERE host_reports.present = 0
+        OR host_reports.box_capacity != excluded.box_capacity
         OR host_reports.channel_protocol != excluded.channel_protocol
         OR host_reports.memory_budget_mib != excluded.memory_budget_mib
         OR host_reports.memory_held_mib != excluded.memory_held_mib
@@ -1987,10 +1989,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         set: { diskAvailableMib, diskFloorMib },
         setWhere: reportWritten
           ? undefined
-          : or(
-              ne(hostDiskFree.diskFloorMib, diskFloorMib),
-              query`(${hostDiskFree.diskAvailableMib} < ${hostDiskFree.diskFloorMib}) != ${Number(diskAvailableMib < diskFloorMib)}`,
-            ),
+          : or(ne(hostDiskFree.diskFloorMib, diskFloorMib), ne(hostDiskFree.diskAvailableMib, diskAvailableMib)),
       })
       .returning({ hostId: hostDiskFree.hostId })
       .all().length;
@@ -2053,7 +2052,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   ): Promise<void> {
     const { dropped, freed } = this.ctx.storage.transactionSync(() => {
       const heard = this.hostHeadroom(hostId);
-      const becamePresent = this.becamePresent(heard, report.now);
+      const becamePresent = this.becamePresent(heard);
       if (becamePresent) this.appendEvent({ event: "HostOnline", hostId }, report.now);
       const before = becamePresent ? undefined : heard;
       this.reportDiskFree(hostId, report.diskFree, this.reportHost(hostId, report) > 0);
@@ -2079,11 +2078,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const { heldTurnIds, heldSessionIds } = held;
     const { dropped, freed } = this.ctx.storage.transactionSync(() => {
       const before = this.hostHeadroom(hostId);
-      const present = this.becamePresent(before, report.now);
+      const present = this.becamePresent(before);
       const { rowsWritten } = this.ctx.storage.sql.exec(
         `UPDATE host_reports SET memory_budget_mib = ?2, memory_held_mib = ?3, memory_available_mib = ?4,
-          disk_budget_mib = ?5, disk_held_mib = ?6, load_average = ?7, reported_health = ?8, heard_at = ?9
-        WHERE host_id = ?1 AND (memory_budget_mib != ?2 OR memory_held_mib != ?3 OR reported_health != ?8 OR heard_at < ?9 - ?10
+          disk_budget_mib = ?5, disk_held_mib = ?6, load_average = ?7, reported_health = ?8, heard_at = ?9, present = 1
+        WHERE host_id = ?1 AND (present = 0 OR memory_budget_mib != ?2 OR memory_held_mib != ?3 OR disk_budget_mib != ?5
+          OR disk_held_mib != ?6 OR reported_health != ?8 OR heard_at < ?9 - ?10
           OR (memory_available_mib < ?11) != (?4 < ?11))`,
         hostId,
         report.usage.memoryBudgetMib ?? null,
@@ -2179,6 +2179,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
   }
 
+  protected hostGone(hostId: string, heardAt: number): void {
+    const { hostReports } = tenantSchema;
+    durableDb(this.ctx.storage, tenantSchema)
+      .update(hostReports)
+      .set({ present: 0, heardAt: query`MAX(${hostReports.heardAt}, ${heardAt})` })
+      .where(and(eq(hostReports.hostId, hostId), eq(hostReports.present, 1)))
+      .run();
+  }
+
   protected async forgetHostUsage(hostId: string, now: number): Promise<void> {
     const tenantId = this.ctx.id.name;
     if (tenantId === undefined) throw new Error(`the tenant Durable Object revoking host ${hostId} has no name`);
@@ -2251,11 +2260,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private hostUsageWithout(tenantId: string, sessionId: string | null, hostId: string | null): ReportedHostUsage[] {
+    const now = Date.now();
     return durableDb(this.ctx.storage, tenantSchema)
       .all<HostReportRow>(query`
         SELECT r.host_id, r.box_capacity, r.channel_protocol, r.memory_budget_mib, r.memory_held_mib,
           r.memory_available_mib, r.disk_budget_mib, r.disk_held_mib, r.load_average, r.reported_health, r.heard_at,
-          r.created_at, d.disk_available_mib, d.disk_floor_mib, COALESCE(b.running, 0) AS boxes_running,
+          r.present, r.created_at, d.disk_available_mib, d.disk_floor_mib, COALESCE(b.running, 0) AS boxes_running,
           COALESCE(b.warm, 0) AS boxes_warm, COALESCE(b.memory_mib, 0) AS boxes_memory_mib,
           COALESCE(b.disk_mib, 0) AS boxes_disk_mib,
           COALESCE(b.disk_allowance_mib, 0) AS boxes_disk_allowance_mib
@@ -2294,7 +2304,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         reportedHealth: row.reported_health,
         channelProtocol: row.channel_protocol,
         createdAt: row.created_at,
-        updatedAt: row.heard_at,
+        updatedAt: row.present === 1 ? now : row.heard_at,
       }));
   }
 
@@ -2577,7 +2587,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (await deployDraining(this.env.RELEASES)) return { kind: "Draining" };
     if (this.inFlightTurns(sessionId).length > 0) return this.sendWaiting(tenantId, session, send, caller, now, claim);
     const home = hosts.find((host) => host.hostId === session.host_id && host.state !== "Revoked");
-    const online = home !== undefined && !this.becamePresent(this.hostHeadroom(session.host_id), now);
+    const online = home !== undefined && !this.becamePresent(this.hostHeadroom(session.host_id));
     if (online && session.state !== "Stopped") {
       if (this.underPressure(session.host_id)) {
         const [usage] = this.hostUsageWithout(tenantId, null, session.host_id);
@@ -2616,7 +2626,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         now - presenceGraceMs(settingsOf(this.env)),
       );
     const stayable = admitted.filter((host) => host.hostId === session.host_id && host.state === "Online");
-    const stays = !this.staleHosts(now).has(session.host_id) && stayable.length > 0 ? place(stayable) : null;
+    const stays = !this.staleHosts().has(session.host_id) && stayable.length > 0 ? place(stayable) : null;
     const placement = stays?.kind === "Placed" && stays.evict.length === 0 ? stays : place(admitted);
     const held =
       placement.kind === "Refused" &&
@@ -3185,7 +3195,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected async readSession(tenantId: string, sessionId: string): Promise<Session | null> {
-    return this.getSession(tenantId, sessionId, this.staleHosts(Date.now()));
+    return this.getSession(tenantId, sessionId, this.staleHosts());
   }
 
   private getSession(tenantId: string, sessionId: string, stale: StaleHosts = NONE_STALE): Session | null {
@@ -3204,7 +3214,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (after === undefined) return null;
       keyset = [after.created_at, filter.after];
     }
-    const stale = this.staleHosts(Date.now());
+    const stale = this.staleHosts();
     return this.ctx.storage.sql
       .exec<SessionViewRow>(
         `${SESSION_VIEW_SELECT} WHERE (?1 IS NULL OR s.state = ?1) AND (?2 IS NULL OR s.host_id = ?2)
@@ -3271,7 +3281,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const rows = await Promise.all(
       this.turnRows(sessionId).map(async (row) => ({ ...row, line_count: await this.lineCount(tenantId, row) })),
     );
-    const stale = this.staleHosts(Date.now());
+    const stale = this.staleHosts();
     return rows.map((row) => toTurn(tenantId, row, this.turnImage(row.turn_id), stale));
   }
 
@@ -3285,7 +3295,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const row = this.turnRow(turnId);
     if (row === null) return null;
     const read = { ...row, line_count: await this.lineCount(tenantId, row) };
-    return toTurn(tenantId, read, this.turnImage(turnId), this.staleHosts(Date.now()));
+    return toTurn(tenantId, read, this.turnImage(turnId), this.staleHosts());
   }
 
   private getTurn(tenantId: string, turnId: string, stale: StaleHosts = NONE_STALE): Turn | null {
@@ -3293,12 +3303,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return row === null ? null : toTurn(tenantId, row, this.turnImage(turnId), stale);
   }
 
-  private staleHosts(now: number): StaleHosts {
+  private staleHosts(): StaleHosts {
     const rows = this.ctx.storage.sql
-      .exec<{ host_id: string; heard_at: number }>(
-        "SELECT host_id, heard_at FROM host_reports WHERE heard_at < ?",
-        now - presenceGraceMs(settingsOf(this.env)),
-      )
+      .exec<{ host_id: string; heard_at: number }>("SELECT host_id, heard_at FROM host_reports WHERE present = 0")
       .toArray();
     return new Map(rows.map((row) => [row.host_id, row.heard_at]));
   }

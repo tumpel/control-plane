@@ -252,7 +252,7 @@ test("a host reads Online within the grace of its last report, Degraded after, a
   assert.equal(await presence(world, host.hostId), "Offline");
 });
 
-test("a session and its running turn on a Degraded host read Unknown with no row written, and read Running again once it reports", async (t) => {
+test("a session and its running turn on a Degraded host read Unknown with one presence row written, and read Running again once it reports", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await quietHost(world);
@@ -266,7 +266,7 @@ test("a session and its running turn on a Degraded host read Unknown with no row
   assert.equal(session.state, "Unknown");
   assert.equal(session.lastTurn.state, "Unknown");
   assert.equal((await world.turn(offer.turnId)).state, "Unknown");
-  assert.equal(world.tenantRowsWritten(), rows);
+  assert.equal(world.tenantRowsWritten(), rows + 1);
 
   await host.beats({ heldTurnIds: [offer.turnId] });
   assert.equal((await world.session(offer.sessionId)).state, "Running");
