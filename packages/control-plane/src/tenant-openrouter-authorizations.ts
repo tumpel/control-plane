@@ -107,7 +107,7 @@ const statusOf = (phase: Phase, keyLabel: string): unknown => {
   };
 };
 
-export class TenantOpenRouterAuthorizations extends TenantClaudeSetups {
+export abstract class TenantOpenRouterAuthorizations extends TenantClaudeSetups {
   private openRouterRow(openRouterAuthorizationId: string): AuthorizationRow | null {
     const [row] = this.ctx.storage.sql
       .exec<AuthorizationRow>(`${SELECT} WHERE openrouter_authorization_id = ?`, openRouterAuthorizationId)

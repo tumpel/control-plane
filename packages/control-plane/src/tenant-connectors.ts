@@ -15,6 +15,7 @@ import {
   exchangeCode,
   needsRefresh,
   pkcePair,
+  REFRESH_MARGIN_MS,
   refreshBundle,
   register,
   STATE_PURPOSE,
@@ -534,12 +535,22 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
       .toArray();
     if (turn === undefined) return { kind: "Refused" };
     if (turn.state !== "Running") return { kind: "NotRunning" };
+    return this.connectorAccessToken(connectorId, now, REFRESH_MARGIN_MS);
+  }
+
+  protected async connectorAccessToken(
+    connectorId: string,
+    now: number,
+    refreshMarginMs: number,
+  ): Promise<ConnectorTokenServed> {
     const row = this.connectorRow(connectorId);
     if (row === null) return { kind: "Refused" };
     if (row.auth === "OAuth") {
-      return singleFlight(this.refreshes, connectorId, () => this.oauthToken(connectorId, row.name, now));
+      return singleFlight(this.refreshes, connectorId, () =>
+        this.oauthToken(connectorId, row.name, now, refreshMarginMs),
+      );
     }
-    const [token] = sql
+    const [token] = this.ctx.storage.sql
       .exec<{ token_sealed: string }>(
         "SELECT token_sealed FROM static_connector_tokens WHERE connector_id = ?",
         connectorId,
@@ -555,7 +566,12 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
     return { kind: "Served", token: { accessToken } };
   }
 
-  private async oauthToken(connectorId: string, name: string, now: number): Promise<ConnectorTokenServed> {
+  private async oauthToken(
+    connectorId: string,
+    name: string,
+    now: number,
+    refreshMarginMs: number,
+  ): Promise<ConnectorTokenServed> {
     const sql = this.ctx.storage.sql;
     const [grant] = sql
       .exec<GrantRow>(
@@ -567,7 +583,7 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
     const bundle = BundleSchema.parse(
       JSON.parse(await unseal(await this.dataKey(), grant.bundle_sealed, credentialContext(connectorId), RECONNECT)),
     );
-    if (!needsRefresh(bundle, now)) return this.served(bundle, name, now);
+    if (!needsRefresh(bundle, now, refreshMarginMs)) return this.served(bundle, name, now);
     if (bundle.kind !== "Refreshable")
       throw new Error(`connector ${connectorId} needs a refresh and holds no refresh token`);
     const endpoints = { issuer: grant.issuer, resource: grant.resource, tokenEndpoint: grant.token_endpoint };
