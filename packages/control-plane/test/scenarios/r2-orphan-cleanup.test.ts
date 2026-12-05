@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
-import { PersonaSchema } from "@tumpel/schemas";
 import { CLAUDE_CODE_VERSION } from "../../src/harness-catalog.ts";
 import { sha256, snapshotAsked, TENANT_ID, tree, uploadsChunks } from "./harness/snapshot-chunks.ts";
 import { type Host, UNMETERED, World } from "./harness/world.ts";
@@ -54,29 +53,10 @@ test("dev release cleanup keeps live data and deletes orphaned objects", async (
   const live = await storesTree(world, host, "live");
   const archived = await storesTree(world, host, "archived");
   await world.call("archiveSession", { tenantId: TENANT_ID, sessionId: archived.sessionId, now: Date.now() });
-  const [defaults] = PersonaSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/personas")).json());
-  assert.ok(defaults);
-  const { name, harness, secretSetId } = defaults;
-  const files = [
-    { source: "Inline", path: ".claude/CLAUDE.md", content: Buffer.from("Answer briefly.").toString("base64") },
-  ];
-  const written = await world.fetch(
-    world.owner,
-    "PUT",
-    `/v1/personas/${defaults.personaId}`,
-    JSON.stringify({ name, harness, secretSetId, connectorIds: [], files }),
-  );
-  assert.equal(written.status, 200, await written.clone().text());
-  const persona = `${TENANT_ID}/persona-files/${sha256("Answer briefly.")}`;
-  assert.notEqual(await world.store.head(persona), null, "the persona write stores its file");
-  const unnamedPersonaFile = `${TENANT_ID}/persona-files/${sha256("unnamed")}`;
-  await world.store.put(unnamedPersonaFile, "unnamed");
-  const dead = [
-    "tenant-dead/s1/snapshots/00000001-x",
-    "tenant-dead/packs/p1",
-    "tenant-dead/transcripts/s1/1.jsonl",
-    `tenant-dead/persona-files/${sha256("Answer briefly.")}`,
-  ];
+  const persona = `${TENANT_ID}/persona-files/${sha256("persona")}`;
+  const deadPersona = `tenant-dead/persona-files/${sha256("persona")}`;
+  for (const key of [persona, deadPersona]) await world.store.put(key, "persona");
+  const dead = ["tenant-dead/s1/snapshots/00000001-x", "tenant-dead/packs/p1", "tenant-dead/transcripts/s1/1.jsonl"];
   for (const key of dead) await world.store.put(key, "dead");
   await world.tick(1000);
   const passStart = Date.now();
@@ -100,11 +80,11 @@ test("dev release cleanup keeps live data and deletes orphaned objects", async (
   for (const key of archived.packs.filter((pack) => !live.packs.includes(pack))) {
     assert.equal(await world.store.head(key), null, `${key} of the archived session goes`);
   }
-  assert.deepEqual(await keysUnder(world, "tenant-dead/"), []);
-  assert.equal(await world.store.head(unnamedPersonaFile), null, "a persona file no persona names goes");
+  assert.deepEqual(await keysUnder(world, "tenant-dead/"), [deadPersona], "persona files stay, even a dead tenant's");
   assert.equal(await world.releases.head(`${images}/${"7".repeat(64)}`), null, "the stale release artifact goes");
   assert.notEqual(await world.releases.head(`${images}/${"b".repeat(64)}`), null, "the current image stays");
   const record = JSON.parse((await (await world.releases.get("r2-orphan-cleanup.json"))?.text()) ?? "null");
+  assert.equal(record.state, "Finished");
   assert.deepEqual([record.sessionObjects.deleted.count, record.sessionObjects.kept.count], [before - after, after]);
   assert.equal(record.releaseArtifacts.deleted.count, 1, "the record counts the stale release artifact");
 
@@ -137,4 +117,41 @@ test("cleanup keeps an old pack while a session started after the cutoff has a s
 
   assert.notEqual(await world.store.head(rewritten), null, "an old pack stays while an upload can still name it");
   assert.equal(await world.store.head(goneTranscript), null, "the pass still deletes other orphans");
+});
+
+test("a release after a killed pass resumes it at the saved key with the saved cutoff", async (t) => {
+  const world = await World.open(CLEANING);
+  t.after(() => world.close());
+  await world.releases.put(`oci/ClaudeCode/${CLAUDE_CODE_VERSION}/amd64/${"e".repeat(64)}`, oci("a", "f"));
+  await world.releases.put(`oci/base/amd64/${"5".repeat(64)}`, oci("a", "9"));
+  await world.store.put("tenant-a/packs/p1", "done before the kill");
+  await world.store.put("tenant-b/packs/p1", "next on the saved tenant");
+  await world.tick(1000);
+  const cutoff = Date.now();
+  await world.tick(1000);
+  await world.store.put("tenant-b/packs/p2", "after the saved cutoff");
+  await world.store.put("tenant-c/packs/p1", "after the saved cutoff");
+  const tally = { count: 3, bytes: 30 };
+  const running = {
+    state: "Running",
+    startedAt: new Date(cutoff).toISOString(),
+    tenant: "tenant-a",
+    after: "tenant-a/packs/p1",
+    sessionObjects: { bucket: "store", deleted: tally, kept: tally },
+    releaseArtifacts: { bucket: "releases", deleted: tally, kept: tally },
+  };
+  await world.releases.put("r2-orphan-cleanup.json", JSON.stringify(running));
+  await world.tick(1000);
+
+  await world.noticesRelease(Date.now());
+
+  assert.notEqual(await world.store.head("tenant-a/packs/p1"), null, "the resumed pass starts after the saved key");
+  assert.equal(await world.store.head("tenant-b/packs/p1"), null, "an orphan older than the saved cutoff goes");
+  assert.notEqual(await world.store.head("tenant-b/packs/p2"), null, "an upload after the saved cutoff stays");
+  assert.notEqual(await world.store.head("tenant-c/packs/p1"), null, "an upload after the saved cutoff stays");
+  const record = JSON.parse((await (await world.releases.get("r2-orphan-cleanup.json"))?.text()) ?? "null");
+  assert.deepEqual(
+    [record.state, record.startedAt, record.sessionObjects.deleted.count],
+    ["Finished", new Date(cutoff).toISOString(), 4],
+  );
 });

@@ -9,7 +9,7 @@ const MARK_BYTES = 1024 * 1024;
 
 export type Tally = { count: number; bytes: number };
 export type OrphanTally = { deleted: Tally; kept: Tally };
-export type OrphanPage = OrphanTally & ({ truncated: true; last: string } | { truncated: false });
+export type OrphanPage = OrphanTally & { truncated: boolean; last: string };
 
 type Listed = { key: string; size: number; uploaded: Date };
 
@@ -51,13 +51,6 @@ const namedSnapshotKeys = (storage: DurableObjectStorage): Set<string> =>
       ]),
   );
 
-const namedPersonaFiles = (storage: DurableObjectStorage): Set<string> =>
-  new Set(
-    durableDb(storage, {})
-      .all<{ digest: string }>(query`SELECT digest FROM persona_files`)
-      .map((row) => row.digest),
-  );
-
 const uploadsOpen = (storage: DurableObjectStorage): boolean =>
   durableDb(storage, {}).get(query`SELECT 1 FROM snapshot_requests LIMIT 1`) !== undefined;
 
@@ -97,11 +90,10 @@ export class OrphanCleanup {
     }
     const live = liveSessions(storage);
     const named = namedSnapshotKeys(storage);
-    const personaFiles = namedPersonaFiles(storage);
     const open = uploadsOpen(storage);
     return (key) => {
       const [family = "", second = ""] = key.slice(prefix.length).split("/");
-      if (family === "persona-files") return personaFiles.has(second);
+      if (family === "persona-files") return true;
       if (family === "packs") return open || marking.marked.has(second);
       if (family === "transcripts") return live.has(second);
       return live.has(family) || named.has(key);
@@ -126,32 +118,15 @@ export class OrphanCleanup {
       for (const object of listed.objects) {
         (object.uploaded.getTime() < passStart && !kept(object.key) ? doomed : survivors).push(object);
       }
-      const overwritten = await this.overwritten(store, prefix, passStart, doomed);
-      const deleted = doomed.filter((object) => !overwritten.has(object.key));
-      if (deleted.length > 0) await store.delete(deleted.map((object) => object.key));
-      return {
-        deleted: tallied(deleted),
-        kept: tallied([...survivors, ...doomed.filter((o) => overwritten.has(o.key))]),
-      };
+      if (doomed.length > 0) await store.delete(doomed.map((object) => object.key));
+      return { deleted: tallied(doomed), kept: tallied(survivors) };
     });
-    if (!listed.truncated) return { ...tally, truncated: false };
-    const last = listed.objects.at(-1)?.key;
-    if (last === undefined) {
+    const last = listed.objects.at(-1)?.key ?? startAfter;
+    if (listed.truncated && last === startAfter) {
       throw new Error(
         `R2 marked an empty listing page as incomplete for ${prefix} after ${startAfter}. Check the bucket listing and publish the release again.`,
       );
     }
-    return { ...tally, truncated: true, last };
-  }
-
-  private async overwritten(
-    store: R2Bucket,
-    prefix: string,
-    passStart: number,
-    doomed: Listed[],
-  ): Promise<Set<string>> {
-    const personaFiles = doomed.filter((object) => object.key.startsWith(`${prefix}persona-files/`));
-    const heads = await Promise.all(personaFiles.map((object) => store.head(object.key)));
-    return new Set(heads.flatMap((head) => (head !== null && head.uploaded.getTime() >= passStart ? [head.key] : [])));
+    return { ...tally, truncated: listed.truncated, last };
   }
 }
