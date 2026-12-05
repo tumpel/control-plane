@@ -31,6 +31,7 @@
   },
   "vars": {
     "R2_BUCKET_NAME": "tumpel-sessions",
+    "R2_ORPHAN_CLEANUP": false,
     "RELEASES_BUCKET_NAME": "tumpel-releases",
     "METRICS_DATASET": "tumpel_metrics",
     "GITHUB_API_ORIGIN": "https://api.github.com",
@@ -117,6 +118,7 @@
           {
             "queue": "tumpel-releases-dev",
             "max_batch_size": 10,
+            "max_concurrency": 1,
             "max_retries": 0,
             "dead_letter_queue": "tumpel-releases-dev-dlq"
           }
@@ -124,6 +126,7 @@
       },
       "vars": {
         "R2_BUCKET_NAME": "tumpel-sessions-dev",
+        "R2_ORPHAN_CLEANUP": true,
         "RELEASES_BUCKET_NAME": "tumpel-releases-dev",
         "METRICS_DATASET": "tumpel_metrics_dev",
         "GITHUB_API_ORIGIN": "https://api.github.com",

@@ -684,6 +684,11 @@ export class RateLimiter {
 }
 
 type Stored = { body: Uint8Array; uploaded: Date; etag: string };
+type ListOptions = { prefix?: string; cursor?: string; startAfter?: string; limit?: number; delimiter?: string };
+type Listing = { objects: R2ObjectBody[]; delimitedPrefixes: string[] } & (
+  | { truncated: true; cursor: string }
+  | { truncated: false }
+);
 
 class R2Object {
   readonly key: string;
@@ -800,30 +805,28 @@ export class R2Bucket {
     });
   }
 
-  list(options?: {
-    prefix?: string;
-    cursor?: string;
-    startAfter?: string;
-    limit?: number;
-  }): Promise<
-    { objects: R2ObjectBody[]; truncated: true; cursor: string } | { objects: R2ObjectBody[]; truncated: false }
-  > {
+  list(options?: ListOptions): Promise<Listing> {
     return awaitingIo(async () => this.listed(options));
   }
 
-  private listed(options?: {
-    prefix?: string;
-    cursor?: string;
-    startAfter?: string;
-    limit?: number;
-  }): { objects: R2ObjectBody[]; truncated: true; cursor: string } | { objects: R2ObjectBody[]; truncated: false } {
+  private listed(options?: ListOptions): Listing {
     const prefix = options?.prefix ?? "";
     const after = options?.cursor ?? options?.startAfter ?? "";
-    const keys = [...this.objects.keys()].filter((key) => key.startsWith(prefix) && key > after).sort();
-    const page = keys.slice(0, options?.limit ?? 1000);
+    const matching = [...this.objects.keys()].filter((key) => key.startsWith(prefix) && key > after).sort();
+    const delimiter = options?.delimiter;
+    if (delimiter !== undefined) {
+      const nested = (key: string): number => key.indexOf(delimiter, prefix.length);
+      const delimitedPrefixes = [
+        ...new Set(matching.filter((key) => nested(key) !== -1).map((key) => key.slice(0, nested(key) + 1))),
+      ];
+      const objects = matching.filter((key) => nested(key) === -1).flatMap((key) => this.read(key, undefined) ?? []);
+      return { objects, delimitedPrefixes, truncated: false };
+    }
+    const page = matching.slice(0, options?.limit ?? 1000);
     const objects = page.flatMap((key) => this.read(key, undefined) ?? []);
     const last = page.at(-1);
-    if (page.length < keys.length && last !== undefined) return { objects, truncated: true, cursor: last };
-    return { objects, truncated: false };
+    if (page.length < matching.length && last !== undefined)
+      return { objects, delimitedPrefixes: [], truncated: true, cursor: last };
+    return { objects, delimitedPrefixes: [], truncated: false };
   }
 }
