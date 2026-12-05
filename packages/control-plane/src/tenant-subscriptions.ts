@@ -21,7 +21,6 @@ import {
 import type { HostRecord } from "./hosts";
 import { carries, oversubscribes, placeOn, pressureOn } from "./placement.ts";
 import type { HostArchitecture } from "./releases.ts";
-import { presenceGraceMs, settingsOf } from "./settings";
 import { endOfLog, type NewTenantEvent, oldestKept } from "./tenant-events.ts";
 import {
   type FragmentPrompt,
@@ -400,7 +399,6 @@ export abstract class TenantSubscriptions extends TenantSessions {
       }>(query`SELECT subscription_id, architecture, box_memory_mib, box_disk_mib FROM subscription_room_wait_sizes`);
       const usage = this.listHostUsage(tenantId).find((each) => each.hostId === hostId);
       const victims = this.heldBoxes().filter((box) => box.evictable && box.hostId === hostId);
-      const heardSince = now - presenceGraceMs(settingsOf(this.env));
       for (const wait of waits) {
         const fits = sizes.some(
           (size) =>
@@ -412,7 +410,6 @@ export abstract class TenantSubscriptions extends TenantSessions {
                 host,
                 { boxMemoryMib: size.box_memory_mib, boxDiskMib: size.box_disk_mib },
                 victims.filter((box) => box.sessionId !== wait.session_id),
-                heardSince,
               ),
         );
         if (fits) fitting.add(wait.subscription_id);

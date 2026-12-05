@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
-import { HostSchema } from "@tumpel/schemas";
+import { randomBytes } from "node:crypto";
+import { mock, test } from "node:test";
+import { HostSchema, ReleaseRolloutSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { SETTINGS, World } from "./harness/world.ts";
@@ -218,4 +219,41 @@ test("the host channel arms the alarm and forwards the first heartbeat on a sock
 
   assert.equal(heartbeats.mock.callCount(), 1);
   assert.equal(storage.alarmAt, Date.now() + GRACE_MS);
+});
+
+test("an absent host takes no session and leaves the rollout while each tenant read runs 5 ms after its caller", async (t) => {
+  const world = await World.open({ vars: { DEPLOYED_COMMIT: "0".repeat(40) } });
+  t.after(() => world.close());
+  await world.holdsAgentCredentials();
+  const host = await world.hostOnline("host-1");
+  host.quiet();
+  await world.startSession({ prompt: "run until the host vanishes", tags: [] });
+  const offer = host.takeOffer();
+  await host.claims(offer);
+  await host.beats();
+  await world.passes(GRACE_MS);
+  const operations = world.tenantOperations();
+  for (const [name, operation] of Object.entries(operations)) {
+    t.mock.method(operations, name, (input: never) => {
+      mock.timers.tick(5);
+      return operation(input);
+    });
+  }
+
+  const drainToken = randomBytes(32).toString("base64url");
+  await world.releases.put("deploy-drain.json", JSON.stringify({ drainToken }));
+  const rollout = ReleaseRolloutSchema.parse(
+    await (await world.request("/v1/releases/rollout", { headers: { authorization: `Bearer ${drainToken}` } })).json(),
+  );
+  assert.deepEqual(rollout.hosts, []);
+  assert.deepEqual(rollout.channelProtocols, []);
+  await world.releases.delete("deploy-drain.json");
+
+  const started = z
+    .object({ started: z.object({ kind: z.literal("Unplaced"), hosts: z.array(z.object({ reason: z.string() })) }) })
+    .parse(await world.tryStartSession({ prompt: "start on the absent host", tags: [] }));
+  assert.deepEqual(
+    started.started.hosts.map((each) => each.reason),
+    ["NotOnline"],
+  );
 });

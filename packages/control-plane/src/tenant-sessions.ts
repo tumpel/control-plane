@@ -1648,14 +1648,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const usages = this.listHostUsage(tenantId);
     const place = (candidates: HostRecord[]) =>
-      placeSession(
-        candidates,
-        usages,
-        image.image,
-        boxSizeOf(session),
-        this.heldBoxes(),
-        now - presenceGraceMs(settingsOf(this.env)),
-      );
+      placeSession(candidates, usages, image.image, boxSizeOf(session), this.heldBoxes());
     const stays = place(hosts.filter((host) => host.hostId === session.host_id && host.state === "Online"));
     const placement = stays.kind === "Placed" && stays.evict.length === 0 ? stays : place(hosts);
     if (this.holdsTurn(session, turn, placement, hosts, usages, image.image, now)) return;
@@ -2237,11 +2230,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected async hostRecords(tenantId: string): Promise<HostRecord[]> {
-    return withReportedHealth(
-      await listHosts(this.env, tenantId),
-      this.listHostUsage(tenantId),
-      Date.now() - presenceGraceMs(settingsOf(this.env)),
-    );
+    return withReportedHealth(await listHosts(this.env, tenantId), this.listHostUsage(tenantId));
   }
 
   protected listHostUsage(tenantId: string): ReportedHostUsage[] {
@@ -2299,6 +2288,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         reportedHealth: row.reported_health,
         channelProtocol: row.channel_protocol,
         createdAt: row.created_at,
+        present: row.present === 1,
         updatedAt: row.present === 1 ? now : Math.min(row.heard_at, absentBefore),
       }));
   }
@@ -2453,7 +2443,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       image.image,
       { boxMemoryMib, boxDiskMib },
       this.heldBoxes(),
-      now - presenceGraceMs(settingsOf(this.env)),
     );
     const placement = placed;
     if (placement.kind === "Refused") {
@@ -2612,14 +2601,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const admitted = await this.hostRecords(tenantId);
     const usages = this.listHostUsage(tenantId);
     const place = (candidates: HostRecord[]) =>
-      placeSession(
-        candidates,
-        usages,
-        image.image,
-        boxSizeOf(session),
-        this.heldBoxes(),
-        now - presenceGraceMs(settingsOf(this.env)),
-      );
+      placeSession(candidates, usages, image.image, boxSizeOf(session), this.heldBoxes());
     const stayable = admitted.filter((host) => host.hostId === session.host_id && host.state === "Online");
     const stays = !this.staleHosts().has(session.host_id) && stayable.length > 0 ? place(stayable) : null;
     const placement = stays?.kind === "Placed" && stays.evict.length === 0 ? stays : place(admitted);
@@ -2676,7 +2658,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       image.image,
       boxSizeOf(session),
       this.heldBoxes().filter((each) => each.sessionId !== session.session_id),
-      now - presenceGraceMs(settingsOf(this.env)),
     );
     if (this.holdsTurn(session, turn, placement, hosts, usages, image.image, now)) return null;
     if (placement.kind === "Refused") {
