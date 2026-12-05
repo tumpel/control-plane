@@ -5,7 +5,6 @@ import { CLAUDE_CODE_VERSION } from "../../src/harness-catalog.ts";
 import { sha256, snapshotAsked, TENANT_ID, tree, uploadsChunks } from "./harness/snapshot-chunks.ts";
 import { type Host, UNMETERED, World } from "./harness/world.ts";
 
-const HOUR_MS = 60 * 60_000;
 const CLEANING = { limits: UNMETERED, vars: { R2_ORPHAN_CLEANUP: true } };
 
 const keysUnder = async (world: World, prefix: string): Promise<string[]> =>
@@ -43,12 +42,8 @@ const storesTree = async (world: World, host: Host, name: string): Promise<{ ses
 test("dev release cleanup keeps live data and deletes orphaned objects", async (t) => {
   const world = await World.open(CLEANING);
   t.after(() => world.close());
-  const images = `images/ClaudeCode/${CLAUDE_CODE_VERSION}/amd64`;
   await world.releases.put(`oci/ClaudeCode/${CLAUDE_CODE_VERSION}/amd64/${"e".repeat(64)}`, oci("a", "f"));
   await world.releases.put(`oci/base/amd64/${"5".repeat(64)}`, oci("a", "9"));
-  await world.releases.put(`${images}/${"b".repeat(64)}`, "current image");
-  await world.releases.put(`${images}/${"7".repeat(64)}`, "stale image");
-  await world.tick(25 * HOUR_MS);
   const host = await world.hostOnline("host-1");
   const live = await storesTree(world, host, "live");
   const archived = await storesTree(world, host, "archived");
@@ -81,12 +76,9 @@ test("dev release cleanup keeps live data and deletes orphaned objects", async (
     assert.equal(await world.store.head(key), null, `${key} of the archived session goes`);
   }
   assert.deepEqual(await keysUnder(world, "tenant-dead/"), [deadPersona], "persona files stay, even a dead tenant's");
-  assert.equal(await world.releases.head(`${images}/${"7".repeat(64)}`), null, "the stale release artifact goes");
-  assert.notEqual(await world.releases.head(`${images}/${"b".repeat(64)}`), null, "the current image stays");
   const record = JSON.parse((await (await world.releases.get("r2-orphan-cleanup.json"))?.text()) ?? "null");
   assert.equal(record.state, "Finished");
   assert.deepEqual([record.sessionObjects.deleted.count, record.sessionObjects.kept.count], [before - after, after]);
-  assert.equal(record.releaseArtifacts.deleted.count, 1, "the record counts the stale release artifact");
 
   await world.store.put("tenant-dead/packs/p2", "dead");
   await world.tick(1000);
@@ -138,7 +130,6 @@ test("a release after a killed pass resumes it at the saved key with the saved c
     tenant: "tenant-a",
     after: "tenant-a/packs/p1",
     sessionObjects: { bucket: "store", deleted: tally, kept: tally },
-    releaseArtifacts: { bucket: "releases", deleted: tally, kept: tally },
   };
   await world.releases.put("r2-orphan-cleanup.json", JSON.stringify(running));
   await world.tick(1000);
@@ -154,4 +145,32 @@ test("a release after a killed pass resumes it at the saved key with the saved c
     [record.state, record.startedAt, record.sessionObjects.deleted.count],
     ["Finished", new Date(cutoff).toISOString(), 4],
   );
+});
+
+test("a pass killed on its first page resumes with its first cutoff and keeps an upload after it", async (t) => {
+  const world = await World.open(CLEANING);
+  t.after(() => world.close());
+  await world.releases.put(`oci/ClaudeCode/${CLAUDE_CODE_VERSION}/amd64/${"e".repeat(64)}`, oci("a", "f"));
+  await world.releases.put(`oci/base/amd64/${"5".repeat(64)}`, oci("a", "9"));
+  await world.store.put("tenant-a/packs/p1", "orphan before the first cutoff");
+  await world.tick(1000);
+  const cutoff = Date.now();
+  world.store.failure = { operation: "delete", prefix: "tenant-a/", error: new Error("the worker died") };
+
+  await assert.rejects(world.noticesRelease(cutoff), /the worker died/);
+
+  const killed = JSON.parse((await (await world.releases.get("r2-orphan-cleanup.json"))?.text()) ?? "null");
+  assert.deepEqual([killed.state, killed.startedAt], ["Running", new Date(cutoff).toISOString()]);
+  world.store.failure = null;
+  await assert.rejects(world.settle(), /the worker died/, "the tenant whose delete failed resets");
+  await world.tick(1000);
+  await world.store.put("tenant-a/packs/p2", "upload between the two cutoffs");
+  await world.tick(1000);
+
+  await world.noticesRelease(Date.now());
+
+  assert.equal(await world.store.head("tenant-a/packs/p1"), null, "the orphan older than the first cutoff goes");
+  assert.notEqual(await world.store.head("tenant-a/packs/p2"), null, "the upload after the first cutoff stays");
+  const record = JSON.parse((await (await world.releases.get("r2-orphan-cleanup.json"))?.text()) ?? "null");
+  assert.deepEqual([record.state, record.startedAt], ["Finished", new Date(cutoff).toISOString()]);
 });

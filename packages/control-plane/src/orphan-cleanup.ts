@@ -54,40 +54,41 @@ const namedSnapshotKeys = (storage: DurableObjectStorage): Set<string> =>
 const uploadsOpen = (storage: DurableObjectStorage): boolean =>
   durableDb(storage, {}).get(query`SELECT 1 FROM snapshot_requests LIMIT 1`) !== undefined;
 
+const enqueued = (storage: DurableObjectStorage, marking: Marking): void => {
+  for (const input of snapshotInputs(storage)) {
+    if (marking.known.has(input.snapshot_id)) continue;
+    marking.inputs.push(input);
+    marking.known.add(input.snapshot_id);
+  }
+};
+
+const caughtUp = (marking: Marking): boolean => marking.next >= marking.inputs.length;
+
 export class OrphanCleanup {
   private marking: Marking | null = null;
 
   private async marked(storage: DurableObjectStorage, store: R2Bucket, passStart: number): Promise<Marking | null> {
     if (this.marking?.passStart !== passStart) {
-      const inputs = snapshotInputs(storage);
-      this.marking = {
-        passStart,
-        inputs,
-        next: 0,
-        known: new Set(inputs.map((input) => input.snapshot_id)),
-        marked: new Set(),
-      };
+      this.marking = { passStart, inputs: [], next: 0, known: new Set(), marked: new Set() };
     }
     const marking = this.marking;
+    enqueued(storage, marking);
     const last = marking.next + MARK_INPUTS;
     for (let read = 0; marking.next < Math.min(marking.inputs.length, last) && read < MARK_BYTES; marking.next += 1) {
       const input = marking.inputs[marking.next];
       if (input !== undefined) read += await markPacks(storage, store, marking.marked, input);
     }
-    return marking.next < marking.inputs.length ? null : marking;
+    return caughtUp(marking) ? marking : null;
   }
 
-  private async keeper(
+  private keeper(
     storage: DurableObjectStorage,
-    store: R2Bucket,
     prefix: string,
     marking: Marking,
-  ): Promise<(key: string) => boolean> {
-    for (const input of snapshotInputs(storage)) {
-      if (marking.known.has(input.snapshot_id)) continue;
-      await markPacks(storage, store, marking.marked, input);
-      marking.known.add(input.snapshot_id);
-    }
+    objects: Listed[],
+  ): ((key: string) => boolean) | null {
+    enqueued(storage, marking);
+    if (!caughtUp(marking) && objects.some((object) => object.key.startsWith(`${prefix}packs/`))) return null;
     const live = liveSessions(storage);
     const named = namedSnapshotKeys(storage);
     const open = uploadsOpen(storage);
@@ -111,8 +112,9 @@ export class OrphanCleanup {
     if (marking === null) return { ...NO_OBJECTS, truncated: true, last: startAfter };
     const prefix = `${tenantId}/`;
     const listed = await store.list({ prefix, startAfter, limit: ORPHAN_PAGE });
-    const tally = await ctx.blockConcurrencyWhile(async (): Promise<OrphanTally> => {
-      const kept = await this.keeper(ctx.storage, store, prefix, marking);
+    const tally = await ctx.blockConcurrencyWhile(async (): Promise<OrphanTally | null> => {
+      const kept = this.keeper(ctx.storage, prefix, marking, listed.objects);
+      if (kept === null) return null;
       const doomed: Listed[] = [];
       const survivors: Listed[] = [];
       for (const object of listed.objects) {
@@ -121,6 +123,7 @@ export class OrphanCleanup {
       if (doomed.length > 0) await store.delete(doomed.map((object) => object.key));
       return { deleted: tallied(doomed), kept: tallied(survivors) };
     });
+    if (tally === null) return { ...NO_OBJECTS, truncated: true, last: startAfter };
     const last = listed.objects.at(-1)?.key ?? startAfter;
     if (listed.truncated && last === startAfter) {
       throw new Error(

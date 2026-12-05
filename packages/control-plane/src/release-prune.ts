@@ -2,7 +2,6 @@ import { ImageReleaseSchema, ReleaseHarnessLayerSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import {
   basePrefix,
-  CURRENT_RELEASE_KEY,
   imageKey,
   imagePrefix,
   kernelKey,
@@ -12,7 +11,6 @@ import {
   type ReleaseBaseImage,
   type ReleaseHarnessLayer,
   type ReleaseImage,
-  type ReleaseManifest,
   rootfsKey,
 } from "./releases.ts";
 
@@ -29,7 +27,7 @@ const OciManifestSchema = z.object({
   layers: z.array(z.object({ digest: z.string() })),
 });
 
-type Listed = { key: string; size: number; uploaded: Date };
+type Listed = { key: string; uploaded: Date };
 
 export interface PrunedBucket {
   get(key: string): Promise<{ text(): Promise<string> } | null>;
@@ -98,60 +96,41 @@ const releasedKeys = async (bucket: PrunedBucket, released: Released): Promise<s
   ).flat(),
 ];
 
-const previousReleases = async (
-  bucket: PrunedBucket,
-  currentKey: string,
-  releasesKept: number,
-): Promise<Released[]> => {
-  if (releasesKept === 1) return [];
+const keptReleases = async (bucket: PrunedBucket): Promise<Released[]> => {
   const history = (await listAll(bucket, RELEASE_HISTORY_PREFIX))
-    .filter((object) => object.key !== currentKey)
     .sort((a, b) => b.uploaded.getTime() - a.uploaded.getTime())
-    .slice(0, releasesKept - 1);
+    .slice(0, RELEASES_KEPT);
   const releases: Released[] = [];
   for (const { key } of history) {
     const parsed = parseRelease(await textOf(bucket, key));
     if (!parsed.ok) throw new Error(`${key}: ${parsed.detail}`);
     releases.push(parsed.manifest);
   }
-  return releases;
-};
-
-const textOrNull = async (bucket: PrunedBucket, key: string): Promise<string | null> => {
-  const object = await bucket.get(key);
-  return object === null ? null : object.text();
-};
-
-const stagedRelease = (staged: string | null): Released[] => {
-  if (staged === null) return [];
-  const { images, bases } = ImageReleaseSchema.parse(JSON.parse(staged));
-  return [{ images, bases, harnessLayers: [] }];
+  const staged = await bucket.get(IMAGE_RELEASE_KEY);
+  if (staged === null) return releases;
+  const { images, bases } = ImageReleaseSchema.parse(JSON.parse(await staged.text()));
+  return [...releases, { images, bases, harnessLayers: [] }];
 };
 
 export const pruneReleases = async (
   bucket: PrunedBucket,
-  current: ReleaseManifest,
+  releaseVersion: string,
   stored: string,
   now: number,
-  releasesKept: number,
-): Promise<{ deleted: Listed[]; kept: Listed[] }> => {
-  const currentKey = `${RELEASE_HISTORY_PREFIX}${current.releaseVersion}.json`;
-  await bucket.put(currentKey, stored);
-  const staged = await textOrNull(bucket, IMAGE_RELEASE_KEY);
-  const released = [current, ...(await previousReleases(bucket, currentKey, releasesKept)), ...stagedRelease(staged)];
+): Promise<string[]> => {
+  await bucket.put(`${RELEASE_HISTORY_PREFIX}${releaseVersion}.json`, stored);
+  const released = await keptReleases(bucket);
   const kept = new Set((await Promise.all(released.map((each) => releasedKeys(bucket, each)))).flat());
   const artifacts = (await Promise.all(ARTIFACT_PREFIXES.map((prefix) => listAll(bucket, prefix)))).flat();
   for (const recipe of artifacts.filter((object) => object.key.includes("/recipes/"))) {
     const layer = ReleaseHarnessLayerSchema.parse(JSON.parse(await textOf(bucket, recipe.key)));
     if (kept.has(`${layerPrefix(layer)}/${layer.layerDigest}`)) kept.add(recipe.key);
   }
-  const dead = (object: Listed): boolean =>
-    !kept.has(object.key) && now - object.uploaded.getTime() > ARTIFACT_GRACE_MS;
-  const published = [await textOrNull(bucket, CURRENT_RELEASE_KEY), await textOrNull(bucket, IMAGE_RELEASE_KEY)];
-  if (published[0] !== stored || published[1] !== staged) return { deleted: [], kept: artifacts };
-  const deleted = artifacts.filter(dead);
-  for (let start = 0; start < deleted.length; start += DELETE_BATCH) {
-    await bucket.delete(deleted.slice(start, start + DELETE_BATCH).map((object) => object.key));
+  const dead = artifacts
+    .filter((object) => !kept.has(object.key) && now - object.uploaded.getTime() > ARTIFACT_GRACE_MS)
+    .map((object) => object.key);
+  for (let start = 0; start < dead.length; start += DELETE_BATCH) {
+    await bucket.delete(dead.slice(start, start + DELETE_BATCH));
   }
-  return { deleted, kept: artifacts.filter((object) => !dead(object)) };
+  return dead;
 };
