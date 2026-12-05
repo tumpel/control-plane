@@ -6,7 +6,7 @@ import { migratedDatabase } from "./scenarios/harness/runtime.ts";
 const MIGRATIONS = new URL("../migrations/tenant/", import.meta.url);
 const PRESENT = readFileSync(new URL("0108_host_reports_present.sql", MIGRATIONS), "utf8");
 
-test("the presence migration marks a host heard within the 90-second grace present and an older one absent", () => {
+test("the migration sets host presence from the 90-second report cutoff", () => {
   const db = migratedDatabase(MIGRATIONS, "0108_host_reports_present.sql");
   const now = Date.now();
   for (const [hostId, heardAt] of [

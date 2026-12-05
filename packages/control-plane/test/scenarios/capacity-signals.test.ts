@@ -251,7 +251,7 @@ test("a memory drop signals capacity without a box change", async (t) => {
   }
 });
 
-test("a disk-only change signals on the heartbeat that reports it", async (t) => {
+test("the tenant signals available capacity on the heartbeat that reports freed disk space", async (t) => {
   const { world, host, signals, takeCapacity } = await foremanIdleOnFullHost(t, true, false, false, {
     memoryHeldMib: 2_048,
     diskHeldMib: DEFAULT_USAGE.diskBudgetMib,

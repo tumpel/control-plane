@@ -14,7 +14,7 @@ const INSTRUMENTS = [
   { metric: "host.memory.available", unit: "MiB", kind: "Sample" as const, description: "Available memory" },
 ];
 
-test("an idle host whose load and free memory move calls neither the tenant nor the metrics store, and its samples still land", async (t) => {
+test("the host channel writes idle host samples directly as load and free memory change", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -51,7 +51,7 @@ test("an idle host whose load and free memory move calls neither the tenant nor 
   assert.equal(world.dataPoints.length - points, 12);
 });
 
-test("an idle host whose free disk drifts by a few MiB above its floor calls the tenant on none of ten beats", async (t) => {
+test("the host channel skips ten tenant calls for small free disk changes above the floor", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", { protocolVersion: 44 });
@@ -72,7 +72,7 @@ test("an idle host whose free disk drifts by a few MiB above its floor calls the
   assert.equal(heartbeats.mock.callCount(), 0);
 });
 
-test("a held-set change forwards that beat and one more, and the turn the host dropped fails", async (t) => {
+test("the host channel forwards the first two heartbeats that omit a running turn", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
@@ -98,7 +98,7 @@ test("a held-set change forwards that beat and one more, and the turn the host d
   assert.equal(heartbeats.mock.callCount(), 2);
 });
 
-test("a silent host goes Degraded through its channel alarm and reads Online again on its next beat", async (t) => {
+test("the tenant reports Degraded after the host alarm and Online after the next heartbeat", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -120,7 +120,7 @@ test("a silent host goes Degraded through its channel alarm and reads Online aga
   assert.equal((await read()).presence, "Online");
 });
 
-test("a host that reconnects inside the grace stays Online and its old deadline never fires", async (t) => {
+test("a host stays Online when it reconnects before the heartbeat deadline", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -138,7 +138,7 @@ test("a host that reconnects inside the grace stays Online and its old deadline 
   assert.equal(read.presence, "Online");
 });
 
-test("a socket the previous host channel accepted arms the deadline and forwards on its first beat", async (t) => {
+test("the host channel arms the alarm and forwards the first heartbeat on a socket with an old attachment", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");

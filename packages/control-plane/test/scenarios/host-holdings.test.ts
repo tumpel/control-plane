@@ -252,7 +252,7 @@ test("a host reads Online within the grace of its last report, Degraded after, a
   assert.equal(await presence(world, host.hostId), "Offline");
 });
 
-test("a session and its running turn on a Degraded host read Unknown with one presence row written, and read Running again once it reports", async (t) => {
+test("the tenant reports Unknown for a running session and turn until their Degraded host reports again", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await quietHost(world);

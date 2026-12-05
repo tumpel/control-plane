@@ -285,7 +285,7 @@ test("a host that advertises 45 negotiates down to 44 and reports its free disk"
   });
 });
 
-test("a v44 heartbeat whose free disk moves writes its row, its repeat writes none, and a floor move writes it", async (t) => {
+test("the tenant skips duplicate v44 disk writes and stores the changed floor", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", { protocolVersion: 44 });
