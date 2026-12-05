@@ -2255,6 +2255,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private hostUsageWithout(tenantId: string, sessionId: string | null, hostId: string | null): ReportedHostUsage[] {
     const now = Date.now();
+    const absentBefore = now - presenceGraceMs(settingsOf(this.env)) - 1;
     return durableDb(this.ctx.storage, tenantSchema)
       .all<HostReportRow>(query`
         SELECT r.host_id, r.box_capacity, r.channel_protocol, r.memory_budget_mib, r.memory_held_mib,
@@ -2298,7 +2299,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         reportedHealth: row.reported_health,
         channelProtocol: row.channel_protocol,
         createdAt: row.created_at,
-        updatedAt: row.present === 1 ? now : row.heard_at,
+        updatedAt: row.present === 1 ? now : Math.min(row.heard_at, absentBefore),
       }));
   }
 

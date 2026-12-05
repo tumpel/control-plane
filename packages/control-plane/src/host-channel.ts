@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { ChannelProtocol, CloseCode } from "@tumpel/schemas";
-import { sql } from "drizzle-orm";
+import { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import * as control from "./channel/control.ts";
 import { refusal, resendable } from "./channel/failure.ts";
@@ -68,6 +68,17 @@ const isAttachment = (value: unknown): value is AttachmentBeforePresence & Parti
   typeof value === "object" && value !== null && "connection" in value && "boxCapacity" in value && "frames" in value;
 
 const HEARD_AT_KEY = "heardAt";
+const METRIC_KIND_PREFIX = "metricKind:";
+const STORAGE_KEYS_PER_CALL = 128;
+
+const STORE_ON_PREVIOUS_CODE = undefined;
+
+const RecordedKindsSchema = z.array(z.object({ metric: z.string(), kind: z.string() }));
+
+const chunksOf = <T>(items: T[]): T[][] =>
+  Array.from({ length: Math.ceil(items.length / STORAGE_KEYS_PER_CALL) }, (_, index) =>
+    items.slice(index * STORAGE_KEYS_PER_CALL, (index + 1) * STORAGE_KEYS_PER_CALL),
+  );
 
 const tenantRelevant = (beat: Heartbeat, heldTurnIds: string[], boxCapacity: number, framesSent: number): unknown => [
   framesSent,
@@ -250,8 +261,9 @@ export class HostChannel extends DurableObject<Env> {
   }
 
   private async armDeadline(now: number): Promise<void> {
-    await this.ctx.storage.put(HEARD_AT_KEY, now);
-    await this.ctx.storage.setAlarm(now + presenceGraceMs(settingsOf(this.env)));
+    const heard = this.ctx.storage.put(HEARD_AT_KEY, now);
+    const armed = this.ctx.storage.setAlarm(now + presenceGraceMs(settingsOf(this.env)));
+    await Promise.all([heard, armed]);
   }
 
   private async handle(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
@@ -447,16 +459,7 @@ export class HostChannel extends DurableObject<Env> {
       dimensions: { ...point.dimensions, hostId },
     });
     const batch = { instruments, samples: samples.map(signed), turns: stampTurnPoints(turns, hostId) };
-    const db = durableDb(this.ctx.storage, hostSchema);
-    const { metricKinds } = hostSchema;
-    const known = new Map(
-      db
-        .select()
-        .from(metricKinds)
-        .where(sql`${metricKinds.metric} IN (SELECT value FROM json_each(${JSON.stringify(metricsOf(batch))}))`)
-        .all()
-        .map(({ metric, kind }) => [metric, kind]),
-    );
+    const known = await this.knownKinds(metricsOf(batch));
     if (metricsOf(batch).every((metric) => known.has(metric)) && pointCount(batch) <= METRICS_LIMITS.pointsPerRecord) {
       const refusal = kindRefusal(batch, (metric) => known.get(metric));
       if (refusal !== null) {
@@ -468,14 +471,28 @@ export class HostChannel extends DurableObject<Env> {
     }
     const metrics = this.env.TENANT_METRICS.getByName(tenantId);
     for (const part of metricBatches(batch, METRICS_LIMITS)) {
-      const kinds = await metrics.record(part).catch((error: unknown) => {
+      const recorded: unknown = await metrics.record(part).catch((error: unknown) => {
         console.error(
           `TelemetryRejected: host ${hostId} sent a telemetry batch the metrics store refused: ${error instanceof Error ? error.message : String(error)}`,
         );
         return [];
       });
-      for (const { metric, kind } of kinds) db.insert(metricKinds).values({ metric, kind }).onConflictDoNothing().run();
+      const kinds = recorded === STORE_ON_PREVIOUS_CODE ? [] : RecordedKindsSchema.parse(recorded);
+      for (const fresh of chunksOf(kinds.filter(({ metric }) => !known.has(metric)))) {
+        await this.ctx.storage.put(
+          Object.fromEntries(fresh.map(({ metric, kind }) => [METRIC_KIND_PREFIX + metric, kind])),
+        );
+      }
     }
+  }
+
+  private async knownKinds(metrics: string[]): Promise<Map<string, string>> {
+    const known = new Map<string, string>();
+    for (const chunk of chunksOf(metrics)) {
+      const stored = await this.ctx.storage.get<string>(chunk.map((metric) => METRIC_KIND_PREFIX + metric));
+      for (const [key, kind] of stored) known.set(key.slice(METRIC_KIND_PREFIX.length), kind);
+    }
+    return known;
   }
 
   private host(): HostRow | null {

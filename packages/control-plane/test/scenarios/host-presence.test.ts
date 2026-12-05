@@ -72,6 +72,31 @@ test("the host channel writes every point of consecutive batches that omit an in
   assert.equal(world.dataPoints.length - points, 3);
 });
 
+test("a beat whose new metric reaches a metrics store on older code still reaches the tenant and lands its points", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  host.quiet();
+  const store = world.tenantMetrics();
+  const record = store.record.bind(store);
+  t.mock.method(store, "record", (batch: unknown): void => {
+    record(batch);
+  });
+  const heartbeats = t.mock.method(world.tenantOperations(), "hostHeartbeat");
+  const points = world.dataPoints.length;
+
+  host.measures({
+    instruments: INSTRUMENTS.slice(0, 1),
+    samples: [{ metric: "host.load.1m", at: new Date().toISOString(), value: 1, dimensions: {} }],
+    turns: [],
+  });
+  host.report({ memoryHeldMib: 1024 });
+  await world.settle();
+
+  assert.equal(heartbeats.mock.callCount(), 1);
+  assert.equal(world.dataPoints.length - points, 1);
+});
+
 test("the host channel skips ten tenant calls for small free disk changes above the floor", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
@@ -138,6 +163,24 @@ test("the tenant fails an offer the host acknowledged and never held, after two 
 
   const turn = await world.turn(offer.turnId);
   assert.equal(turn.state === "Failed" ? turn.reason : turn.state, "HostDropped");
+});
+
+test("a host whose report is absent but recently heard reads Degraded and takes no session until it beats", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  await world.holdsAgentCredentials();
+  const host = await world.hostOnline("host-1");
+  host.quiet();
+  world.tenantSql().exec("UPDATE host_reports SET present = 0");
+  const read = async () =>
+    HostSchema.parse(await (await world.fetch(world.owner, "GET", `/v1/hosts/${host.hostId}`)).json());
+
+  assert.equal((await read()).presence, "Degraded");
+  const started = await world.tryStartSession({ prompt: "start on an absent host", tags: [] });
+  assert.match(JSON.stringify(started), /NotOnline/);
+
+  await host.beats();
+  assert.equal((await read()).presence, "Online");
 });
 
 test("a host stays Online when it reconnects before the heartbeat deadline", async (t) => {
