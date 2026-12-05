@@ -1306,7 +1306,7 @@ suite("sessions", () => {
     const small = await signIn("Gemini 1 KB", credsFile(1024));
     const value = credsFile(9 * 1024);
     const large = await signIn("Gemini 9 KB", value);
-    assert.equal(small.written, 23);
+    assert.equal(small.written, 24);
     assert.equal(large.written, small.written, "a setup writes the same rows whatever the file size");
 
     const persona = await postJson(

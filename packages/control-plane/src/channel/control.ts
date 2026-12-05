@@ -374,6 +374,7 @@ export const receive = async (
     return { connection, event: { kind: "FrameRateLimited", seq: envelope.seq, reason: overRate.reason } };
   }
   if (arrived.kind === "Gap") return gap(context, arrived.expected, arrived.got);
+  dropAcked(context, envelope.ack);
   return {
     connection,
     event: {
