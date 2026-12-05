@@ -132,42 +132,32 @@ export const declareInstruments = (
   }
 };
 
-export const checkKinds = (sql: MetricsSql, batch: MetricBatch): void => {
+export const kindRefusal = (batch: MetricBatch, kindOf: (metric: string) => string | undefined): string | null => {
   const wanted = new Map<string, string>();
   for (const { metric } of batch.samples) wanted.set(metric, "Sample");
   for (const { metric } of batch.turns) {
-    if (wanted.get(metric) === "Sample") {
-      throw new Error(`metric ${metric} has both sample and turn points in one batch; send each metric as one kind`);
-    }
+    if (wanted.get(metric) === "Sample")
+      return `metric ${metric} has both sample and turn points in one batch; send each metric as one kind`;
     wanted.set(metric, "Turn");
   }
   for (const [metric, kind] of wanted) {
-    const [declared] = sql.exec<{ kind: string }>("SELECT kind FROM metric WHERE metric = ?", metric).toArray();
-    if (declared === undefined) {
-      throw new Error(
-        `metric ${metric} has no instrument; send its MetricInstrument in the batch with its first points`,
-      );
-    }
-    if (declared.kind !== kind) {
-      throw new Error(
-        `metric ${metric} is a ${declared.kind} metric but the batch sends it ${kind} points; send its points in ${declared.kind === "Turn" ? "turns" : "samples"}`,
-      );
-    }
-  }
-};
-
-export const refusedKind = (batch: MetricBatch): string | null => {
-  const kinds = new Map(batch.instruments.map(({ metric, kind }) => [metric, kind]));
-  const points = [
-    ...batch.samples.map(({ metric }) => ({ metric, kind: "Sample" })),
-    ...batch.turns.map(({ metric }) => ({ metric, kind: "Turn" })),
-  ];
-  for (const { metric, kind } of points) {
-    const declared = kinds.get(metric);
+    const declared = kindOf(metric);
     if (declared === undefined)
-      return `metric ${metric} has no instrument in the batch; send its MetricInstrument with every batch that carries its points`;
+      return `metric ${metric} has no instrument; send its MetricInstrument in the batch with its first points`;
     if (declared !== kind)
       return `metric ${metric} is a ${declared} metric but the batch sends it ${kind} points; send its points in ${declared === "Turn" ? "turns" : "samples"}`;
   }
   return null;
 };
+
+export const declaredKinds = (sql: MetricsSql, metrics: string[]): { metric: string; kind: string }[] =>
+  sql
+    .exec<{ metric: string; kind: string }>(
+      "SELECT metric, kind FROM metric WHERE metric IN (SELECT value FROM json_each(?))",
+      JSON.stringify(metrics),
+    )
+    .toArray();
+
+export const metricsOf = (batch: MetricBatch): string[] => [
+  ...new Set([...batch.instruments, ...batch.samples, ...batch.turns].map(({ metric }) => metric)),
+];

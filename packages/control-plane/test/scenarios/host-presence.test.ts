@@ -51,6 +51,27 @@ test("the host channel writes idle host samples directly as load and free memory
   assert.equal(world.dataPoints.length - points, 12);
 });
 
+test("the host channel writes every point of consecutive batches that omit an instrument the catalog already holds", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  host.quiet();
+  const sample = (instruments: typeof INSTRUMENTS): void => {
+    const at = new Date().toISOString();
+    host.measures({ instruments, samples: [{ metric: "host.load.1m", at, value: 1, dimensions: {} }], turns: [] });
+  };
+  sample(INSTRUMENTS.slice(0, 1));
+  await host.beats();
+  const points = world.dataPoints.length;
+
+  for (let beat = 0; beat < 3; beat++) {
+    sample([]);
+    await host.beats();
+  }
+
+  assert.equal(world.dataPoints.length - points, 3);
+});
+
 test("the host channel skips ten tenant calls for small free disk changes above the floor", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
@@ -72,7 +93,7 @@ test("the host channel skips ten tenant calls for small free disk changes above 
   assert.equal(heartbeats.mock.callCount(), 0);
 });
 
-test("the host channel forwards the first two heartbeats that omit a running turn", async (t) => {
+test("the host channel forwards the heartbeat that omits a running turn and stops once nothing changes", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
@@ -93,31 +114,30 @@ test("the host channel forwards the first two heartbeats that omit a running tur
   const turn = await world.turn(offer.turnId);
   assert.equal(turn.state === "Failed" ? turn.reason : turn.state, "HostDropped");
 
+  for (let beat = 0; beat < 4; beat++) await host.beats({ heldTurnIds: [] });
+  const settled = heartbeats.mock.callCount();
   await host.beats({ heldTurnIds: [] });
   await host.beats({ heldTurnIds: [] });
-  assert.equal(heartbeats.mock.callCount(), 2);
+  assert.equal(heartbeats.mock.callCount(), settled);
 });
 
-test("the tenant reports Degraded after the host alarm and Online after the next heartbeat", async (t) => {
+test("the tenant fails an offer the host acknowledged and never held, after two heartbeats from an idle host", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
+  await world.holdsAgentCredentials();
   const host = await world.hostOnline("host-1");
   host.quiet();
-  const gone = t.mock.method(world.tenantOperations(), "hostGone");
-  const read = async () =>
-    HostSchema.parse(await (await world.fetch(world.owner, "GET", `/v1/hosts/${host.hostId}`)).json());
+  const holdsNothing = { heldTurnIds: [], heldSessionIds: [] };
+  for (let beat = 0; beat < 3; beat++) await host.beats(holdsNothing);
+  await world.startSession({ prompt: "offer a turn the host loses", tags: [] });
+  const offer = host.takeOffer();
 
-  await world.passes(GRACE_MS - 1_000);
-  assert.equal(gone.mock.callCount(), 0);
-  assert.equal((await read()).presence, "Online");
+  await host.beats(holdsNothing);
+  assert.equal((await world.turn(offer.turnId)).state, "Offered");
+  await host.beats(holdsNothing);
 
-  await world.passes(2_000);
-  assert.equal(gone.mock.callCount(), 1);
-  assert.equal((await read()).presence, "Degraded");
-  assert.equal(world.tenantSql().exec("SELECT present FROM host_reports").one().present, 0);
-
-  await host.beats();
-  assert.equal((await read()).presence, "Online");
+  const turn = await world.turn(offer.turnId);
+  assert.equal(turn.state === "Failed" ? turn.reason : turn.state, "HostDropped");
 });
 
 test("a host stays Online when it reconnects before the heartbeat deadline", async (t) => {

@@ -12,3 +12,8 @@ export const ledger = sqliteTable("ledger", {
   sent: integer("sent").notNull(),
   unacked: text("unacked").notNull(),
 });
+
+export const metricKinds = sqliteTable("metric_kinds", {
+  metric: text("metric").primaryKey(),
+  kind: text("kind").notNull(),
+});

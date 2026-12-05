@@ -298,7 +298,7 @@ test("the tenant skips duplicate v44 disk writes and stores the changed floor", 
   };
 
   await world.passes(1_000);
-  assert.ok((await beat(400_000, 16_384)) <= 2);
+  assert.equal(await beat(400_000, 16_384), 2, "one upsert of the free disk row");
   await world.passes(1_000);
   assert.equal(await beat(400_000, 16_384), 0);
   await world.passes(1_000);

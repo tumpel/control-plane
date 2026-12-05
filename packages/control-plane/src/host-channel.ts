@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { ChannelProtocol, CloseCode } from "@tumpel/schemas";
+import { sql } from "drizzle-orm";
 import { errorOf } from "./backoff.ts";
 import * as control from "./channel/control.ts";
 import { refusal, resendable } from "./channel/failure.ts";
@@ -13,6 +14,7 @@ import type {
   MetricBatch,
   StoredControlMessage,
 } from "./channel/protocol.ts";
+import { sha256Hex } from "./crypto.ts";
 import { durableDb } from "./db/client.ts";
 import * as hostSchema from "./db/host-schema.ts";
 import { migrateDurableObject } from "./durable-migrate";
@@ -21,7 +23,7 @@ import type { OfferSent } from "./hosts";
 import { problem } from "./http";
 import type { Env } from "./index";
 import { hostLimitsOf, limitsOf } from "./limits.ts";
-import { dataPointsOf, METRICS_LIMITS, metricBatches, pointCount, refusedKind } from "./metrics-store.ts";
+import { dataPointsOf, kindRefusal, METRICS_LIMITS, metricBatches, metricsOf, pointCount } from "./metrics-store.ts";
 import { DISK_ALLOWANCE_MIB, HOST_PRESSURE_FLOOR_MIB } from "./placement.ts";
 import { presenceGraceMs, settingsOf } from "./settings.ts";
 import { isSupervisorUpdate } from "./supervisor-updates";
@@ -49,10 +51,9 @@ interface Attachment {
   boxCapacity: number | null;
   frames: FrameWindow;
   forwarded: ForwardedBeat | null;
-  recordedInstruments: string | null;
 }
 
-type AttachmentBeforePresence = Omit<Attachment, "forwarded" | "recordedInstruments">;
+type AttachmentBeforePresence = Omit<Attachment, "forwarded">;
 
 type Heartbeat = Extract<control.ControlEvent, { kind: "Heartbeat" }>;
 
@@ -66,17 +67,13 @@ const boxCapacityOf = (attachment: Attachment): number => {
 const isAttachment = (value: unknown): value is AttachmentBeforePresence & Partial<Attachment> =>
   typeof value === "object" && value !== null && "connection" in value && "boxCapacity" in value && "frames" in value;
 
-const digestOf = async (value: unknown): Promise<string> => {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(value)));
-  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-};
+const HEARD_AT_KEY = "heardAt";
 
-const sorted = (ids: readonly string[]): string[] => [...ids].sort();
-
-const tenantRelevant = (beat: Heartbeat, heldTurnIds: string[], boxCapacity: number): unknown => [
-  sorted(heldTurnIds),
-  sorted(beat.heldSessionIds),
-  sorted(beat.heldClaudeSetupIds),
+const tenantRelevant = (beat: Heartbeat, heldTurnIds: string[], boxCapacity: number, framesSent: number): unknown => [
+  framesSent,
+  heldTurnIds.toSorted(),
+  beat.heldSessionIds.toSorted(),
+  beat.heldClaudeSetupIds.toSorted(),
   beat.reportedHealth,
   boxCapacity,
   beat.usage.memoryBudgetMib ?? null,
@@ -97,7 +94,7 @@ const freeDiskMoved = (forwarded: HostDiskFree, diskFree: HostDiskFree): boolean
 const nextForward = (forwarded: ForwardedBeat | null, digest: string, diskFree: HostDiskFree): ForwardedBeat | null => {
   if (forwarded === null || forwarded.digest !== digest || freeDiskMoved(forwarded.diskFree, diskFree))
     return { digest, diskFree, repeated: false };
-  if (!forwarded.repeated) return { ...forwarded, repeated: true };
+  if (!forwarded.repeated) return { digest, diskFree, repeated: true };
   return null;
 };
 
@@ -205,7 +202,6 @@ export class HostChannel extends DurableObject<Env> {
       boxCapacity: null,
       frames: openWindow(limits.hostFramesPerMinute),
       forwarded: null,
-      recordedInstruments: null,
     };
     attachment.connection = control.challenge(this.port(server, attachment));
     server.serializeAttachment(attachment);
@@ -237,7 +233,7 @@ export class HostChannel extends DurableObject<Env> {
     await tenantApi(this.env.TENANT, tenantId).call("hostGone", {
       tenantId,
       hostId: host.host_id,
-      heardAt: new Date(Date.now() - presenceGraceMs(settingsOf(this.env))).toISOString(),
+      heardAt: new Date(await this.heardAt()).toISOString(),
     });
     for (const socket of this.ctx.getWebSockets()) {
       const attachment = this.attachment(socket);
@@ -246,8 +242,16 @@ export class HostChannel extends DurableObject<Env> {
     }
   }
 
-  private armDeadline(now: number): Promise<void> {
-    return this.ctx.storage.setAlarm(now + presenceGraceMs(settingsOf(this.env)));
+  private async heardAt(): Promise<number> {
+    const heardAt = await this.ctx.storage.get<number>(HEARD_AT_KEY);
+    if (heardAt === undefined)
+      throw new Error("a host channel alarm fired before the channel heard a Hello or Heartbeat");
+    return heardAt;
+  }
+
+  private async armDeadline(now: number): Promise<void> {
+    await this.ctx.storage.put(HEARD_AT_KEY, now);
+    await this.ctx.storage.setAlarm(now + presenceGraceMs(settingsOf(this.env)));
   }
 
   private async handle(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
@@ -319,14 +323,14 @@ export class HostChannel extends DurableObject<Env> {
     if (attachment.connection.phase !== "Open") return;
     await this.armDeadline(now);
     const tenantId = await this.tenantOf(hostId);
-    await this.telemetry(tenantId, hostId, beat.telemetry, attachment);
-    socket.serializeAttachment(attachment);
+    await this.telemetry(tenantId, hostId, beat.telemetry);
     const heldTurnIds = [...beat.heldTurnIds];
-    for (const { message } of context.ledger.load().unacked) {
+    const ledger = context.ledger.load();
+    for (const { message } of ledger.unacked) {
       if (message.type === "TurnOffer") heldTurnIds.push(message.turnId);
     }
     const boxCapacity = boxCapacityOf(attachment);
-    const digest = await digestOf(tenantRelevant(beat, heldTurnIds, boxCapacity));
+    const digest = await sha256Hex(JSON.stringify(tenantRelevant(beat, heldTurnIds, boxCapacity, ledger.sent)));
     const forward = nextForward(attachment.forwarded, digest, beat.diskFree);
     if (forward !== null) {
       await tenantApi(this.env.TENANT, tenantId).call("hostHeartbeat", {
@@ -436,7 +440,6 @@ export class HostChannel extends DurableObject<Env> {
     tenantId: string,
     hostId: string,
     { instruments, samples, turns }: MetricBatch,
-    attachment: Attachment,
   ): Promise<void> {
     if (instruments.length === 0 && samples.length === 0 && turns.length === 0) return;
     const signed = <Point extends { dimensions: Record<string, string> }>(point: Point): Point => ({
@@ -444,27 +447,35 @@ export class HostChannel extends DurableObject<Env> {
       dimensions: { ...point.dimensions, hostId },
     });
     const batch = { instruments, samples: samples.map(signed), turns: stampTurnPoints(turns, hostId) };
-    const instrumentsDigest = await digestOf(instruments);
-    if (instrumentsDigest === attachment.recordedInstruments && pointCount(batch) <= METRICS_LIMITS.pointsPerRecord) {
-      const refused = refusedKind(batch);
-      if (refused !== null) {
-        console.error(`TelemetryRejected: host ${hostId} sent a telemetry batch the control plane refused: ${refused}`);
+    const db = durableDb(this.ctx.storage, hostSchema);
+    const { metricKinds } = hostSchema;
+    const known = new Map(
+      db
+        .select()
+        .from(metricKinds)
+        .where(sql`${metricKinds.metric} IN (SELECT value FROM json_each(${JSON.stringify(metricsOf(batch))}))`)
+        .all()
+        .map(({ metric, kind }) => [metric, kind]),
+    );
+    if (metricsOf(batch).every((metric) => known.has(metric)) && pointCount(batch) <= METRICS_LIMITS.pointsPerRecord) {
+      const refusal = kindRefusal(batch, (metric) => known.get(metric));
+      if (refusal !== null) {
+        console.error(`TelemetryRejected: host ${hostId} sent a telemetry batch the control plane refused: ${refusal}`);
         return;
       }
       for (const point of dataPointsOf(tenantId, batch, METRICS_LIMITS)) this.env.METRICS.writeDataPoint(point);
       return;
     }
     const metrics = this.env.TENANT_METRICS.getByName(tenantId);
-    let recorded = true;
     for (const part of metricBatches(batch, METRICS_LIMITS)) {
-      await metrics.record(part).catch((error: unknown) => {
-        recorded = false;
+      const kinds = await metrics.record(part).catch((error: unknown) => {
         console.error(
           `TelemetryRejected: host ${hostId} sent a telemetry batch the metrics store refused: ${error instanceof Error ? error.message : String(error)}`,
         );
+        return [];
       });
+      for (const { metric, kind } of kinds) db.insert(metricKinds).values({ metric, kind }).onConflictDoNothing().run();
     }
-    if (recorded) attachment.recordedInstruments = instrumentsDigest;
   }
 
   private host(): HostRow | null {
@@ -477,7 +488,7 @@ export class HostChannel extends DurableObject<Env> {
   private attachment(socket: WebSocket): Attachment {
     const attachment: unknown = socket.deserializeAttachment();
     if (!isAttachment(attachment)) throw new Error("a host channel socket carries no connection state");
-    return { forwarded: null, recordedInstruments: null, ...attachment };
+    return { forwarded: null, ...attachment };
   }
 
   private port(socket: WebSocket | null, attachment: Attachment | null): control.ControlContext["port"] {

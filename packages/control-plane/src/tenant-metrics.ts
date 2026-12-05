@@ -24,7 +24,15 @@ import {
   seriesSet,
   turnPage,
 } from "./metrics-query.ts";
-import { checkKinds, dataPointsOf, declareInstruments, METRICS_LIMITS, pointCount } from "./metrics-store.ts";
+import {
+  dataPointsOf,
+  declaredKinds,
+  declareInstruments,
+  kindRefusal,
+  METRICS_LIMITS,
+  metricsOf,
+  pointCount,
+} from "./metrics-store.ts";
 
 const METRICS_MIGRATIONS = [
   { name: "0001_metrics", sql: metrics0001 },
@@ -39,7 +47,7 @@ export class TenantMetrics extends DurableObject<Env> {
     });
   }
 
-  record(batch: unknown): void {
+  record(batch: unknown): { metric: string; kind: string }[] {
     const parsed = MetricBatchSchema.safeParse(batch);
     if (!parsed.success) {
       throw new Error(
@@ -52,13 +60,17 @@ export class TenantMetrics extends DurableObject<Env> {
       );
     }
     const sql = this.ctx.storage.sql;
-    this.ctx.storage.transactionSync(() => {
+    const kinds = this.ctx.storage.transactionSync(() => {
       declareInstruments(sql, parsed.data.instruments, Date.now(), METRICS_LIMITS);
-      checkKinds(sql, parsed.data);
+      const declared = declaredKinds(sql, metricsOf(parsed.data));
+      const refusal = kindRefusal(parsed.data, (metric) => declared.find((each) => each.metric === metric)?.kind);
+      if (refusal !== null) throw new Error(refusal);
+      return declared;
     });
     for (const point of dataPointsOf(this.table().tenantId, parsed.data, METRICS_LIMITS)) {
       this.env.METRICS.writeDataPoint(point);
     }
+    return kinds;
   }
 
   async catalog(query: MetricWindow): Promise<Outcome<MetricCatalog>> {

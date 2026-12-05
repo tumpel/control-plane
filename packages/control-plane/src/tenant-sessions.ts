@@ -99,7 +99,6 @@ import {
   degradedOnly,
   fitsEver,
   type HeldBox,
-  HOST_PRESSURE_FLOOR_MIB,
   type HostHeadroom,
   type ImageAvailability,
   memoryAction,
@@ -428,8 +427,6 @@ const storedDiskFree = ({
   disk_available_mib === null || disk_floor_mib === null
     ? { state: "NotReported" }
     : { state: "Reported", diskAvailableMib: disk_available_mib, diskFloorMib: disk_floor_mib };
-
-const HEARD_REFRESH_MS = 30_000;
 
 type HeardReport = { heard_at: number; channel_protocol: number; present: number };
 
@@ -1953,8 +1950,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
         OR host_reports.channel_protocol != excluded.channel_protocol
         OR host_reports.memory_budget_mib != excluded.memory_budget_mib
         OR host_reports.memory_held_mib != excluded.memory_held_mib
-        OR host_reports.heard_at < excluded.heard_at - ?11
-        OR (host_reports.memory_available_mib < ?12) != (excluded.memory_available_mib < ?12)`,
+        OR host_reports.memory_available_mib != excluded.memory_available_mib
+        OR host_reports.disk_budget_mib != excluded.disk_budget_mib
+        OR host_reports.disk_held_mib != excluded.disk_held_mib
+        OR host_reports.load_average != excluded.load_average`,
       hostId,
       report.boxCapacity,
       report.channelProtocol,
@@ -1965,8 +1964,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       report.usage.diskHeldMib ?? null,
       report.usage.loadAverage,
       report.now,
-      HEARD_REFRESH_MS,
-      HOST_PRESSURE_FLOOR_MIB,
     ).rowsWritten;
   }
 
@@ -2082,9 +2079,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const { rowsWritten } = this.ctx.storage.sql.exec(
         `UPDATE host_reports SET memory_budget_mib = ?2, memory_held_mib = ?3, memory_available_mib = ?4,
           disk_budget_mib = ?5, disk_held_mib = ?6, load_average = ?7, reported_health = ?8, heard_at = ?9, present = 1
-        WHERE host_id = ?1 AND (present = 0 OR memory_budget_mib != ?2 OR memory_held_mib != ?3 OR disk_budget_mib != ?5
-          OR disk_held_mib != ?6 OR reported_health != ?8 OR heard_at < ?9 - ?10
-          OR (memory_available_mib < ?11) != (?4 < ?11))`,
+        WHERE host_id = ?1 AND (present = 0 OR memory_budget_mib != ?2 OR memory_held_mib != ?3 OR memory_available_mib != ?4
+          OR disk_budget_mib != ?5 OR disk_held_mib != ?6 OR load_average != ?7 OR reported_health != ?8)`,
         hostId,
         report.usage.memoryBudgetMib ?? null,
         report.usage.memoryHeldMib ?? null,
@@ -2094,8 +2090,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
         report.usage.loadAverage,
         reportedHealth,
         report.now,
-        HEARD_REFRESH_MS,
-        HOST_PRESSURE_FLOOR_MIB,
       );
       const diskWritten =
         before?.channel_protocol === report.channelProtocol
