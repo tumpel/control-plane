@@ -1460,7 +1460,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         "UPDATE turns SET offer_sent = 1, unheld_heartbeats = 0 WHERE turn_id = ? AND state = 'Offered' AND offer_sent = 0",
         turn.turn_id,
       );
-      return rowsWritten === 0 ? null : this.fold(session.harness, turn, false);
+      return rowsWritten === 0 ? null : this.fold(session.harness, turn, true);
     });
     if (prompt === null) return;
     const offer = await this.composeOffer(tenantId, session, turn, prompt);
