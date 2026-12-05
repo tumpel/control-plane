@@ -206,9 +206,7 @@ test("a turn handed over from an updating host reaches the other host once, what
   );
 });
 
-test("a turn held for an eviction folds nothing, a send behind it stays cancellable, and the sends left fold in when it goes out", {
-  skip: "fold creation returns in the next pin",
-}, async (t) => {
+test("a turn held for an eviction folds nothing, a send behind it stays cancellable, and the sends left fold in when it goes out", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "full", { usage: { ...DEFAULT_USAGE, memoryBudgetMib: BOX } });
@@ -243,9 +241,7 @@ test("a turn held for an eviction folds nothing, a send behind it stays cancella
   );
 });
 
-test("a folded head handed over to a host that must evict first adds a late send after its recorded folds, and a late send that does not fit beside its recorded fold runs next", {
-  skip: "fold creation returns in the next pin",
-}, async (t) => {
+test("a folded head handed over to a host that must evict first adds a late send after its recorded folds, and a late send that does not fit beside its recorded fold runs next", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const full = await world.online(world.owner, "full", { usage: { ...DEFAULT_USAGE, memoryBudgetMib: BOX } });

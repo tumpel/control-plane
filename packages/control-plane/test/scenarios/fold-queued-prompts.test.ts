@@ -6,9 +6,7 @@ import { World } from "./harness/world.ts";
 const foldedDetail = (head: string): string =>
   `This prompt was folded into turn ${head}, which runs it with the prompts queued beside it. Read turn ${head} for the outcome.`;
 
-test("a person send and two deliveries queued behind a running turn run as one turn, and the head settles both deliveries", {
-  skip: "fold creation returns in the next pin",
-}, async (t) => {
+test("a person send and two deliveries queued behind a running turn run as one turn, and the head settles both deliveries", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -103,9 +101,7 @@ test("a person send and two deliveries queued behind a running turn run as one t
   assert.equal(host.holds("TurnOffer"), false, "the delivered event is not delivered again");
 });
 
-test("a folded head re-offered after NotClaimed and a handover carries the identical prompt, and a revoke before its claim fails it, resends the saved batch and stops the unborn box", {
-  skip: "fold creation returns in the next pin",
-}, async (t) => {
+test("a folded head re-offered after NotClaimed and a handover carries the identical prompt, and a revoke before its claim fails it, resends the saved batch and stops the unborn box", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const updating = await world.hostOnline("updating");
@@ -177,9 +173,7 @@ test("a folded head re-offered after NotClaimed and a handover carries the ident
   assert.equal([...resent.prompt.matchAll(/"event":"TurnCompleted"/g)].length, 1);
 });
 
-test("a waiting send is cancelled before the fold, and refused TurnNotWaiting after it", {
-  skip: "fold creation returns in the next pin",
-}, async (t) => {
+test("a waiting send is cancelled before the fold, and refused TurnNotWaiting after it", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -205,9 +199,7 @@ test("a waiting send is cancelled before the fold, and refused TurnNotWaiting af
   assert.equal(ProblemSchema.parse(await refused.json()).code, "TurnNotWaiting");
 });
 
-test("a goal head near the limit folds the short send before an oversized delivery and stops there, and the backlog goes out in two batches with no event twice", {
-  skip: "fold creation returns in the next pin",
-}, async (t) => {
+test("a goal head near the limit folds the short send before an oversized delivery and stops there, and the backlog goes out in two batches with no event twice", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -265,9 +257,7 @@ test("a goal head near the limit folds the short send before an oversized delive
   assert.equal(first.length + second.length, 30);
 });
 
-test("a subscription deleted while its delivery rides an unclaimed head leaves the batch in the handed-over prompt, and the head completes", {
-  skip: "fold creation returns in the next pin",
-}, async (t) => {
+test("a subscription deleted while its delivery rides an unclaimed head leaves the batch in the handed-over prompt, and the head completes", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const updating = await world.hostOnline("updating");
@@ -331,26 +321,4 @@ test("a subscription deleted while its delivery rides an unclaimed head leaves t
   });
   await replacement.answersSnapshot(handedOver.sessionId);
   assert.equal((await world.turn(person.turnId)).state, "Completed");
-});
-
-test("two sends queued behind a waiting head run as three turns and leave no fold", async (t) => {
-  const world = await World.open();
-  t.after(() => world.close());
-  const host = await world.hostOnline("host-1");
-  const session = await world.startSession({ prompt: "busy", tags: [] });
-  const first = host.takeOffer();
-  await host.claims(first);
-  const prompts = ["next", "and this", "and that"];
-  const queued = [];
-  for (const prompt of prompts) queued.push(await world.sendTurn(session.sessionId, prompt));
-  await host.finishes(first);
-
-  for (const [i, turn] of queued.entries()) {
-    const offer = host.takeOffer();
-    assert.deepEqual([offer.turnId, offer.prompt], [turn.turnId, prompts[i]]);
-    assert.equal(host.holds("TurnOffer"), false);
-    await host.claims(offer);
-    await host.finishes(offer);
-  }
-  assert.equal(world.tenantSql().exec("SELECT COUNT(*) AS count FROM turn_folds").one().count, 0);
 });
