@@ -5,7 +5,14 @@ import * as control from "./channel/control.ts";
 import { refusal, resendable } from "./channel/failure.ts";
 import { admit, type FrameWindow, openWindow, rateLimitDetail } from "./channel/frame-rate.ts";
 import { HostLedger } from "./channel/ledger.ts";
-import type { ControlEnvelope, Frame, HostMessage, MetricBatch, StoredControlMessage } from "./channel/protocol.ts";
+import type {
+  ControlEnvelope,
+  Frame,
+  HostDiskFree,
+  HostMessage,
+  MetricBatch,
+  StoredControlMessage,
+} from "./channel/protocol.ts";
 import { durableDb } from "./db/client.ts";
 import * as hostSchema from "./db/host-schema.ts";
 import { migrateDurableObject } from "./durable-migrate";
@@ -15,7 +22,7 @@ import { problem } from "./http";
 import type { Env } from "./index";
 import { hostLimitsOf, limitsOf } from "./limits.ts";
 import { dataPointsOf, METRICS_LIMITS, metricBatches, pointCount, refusedKind } from "./metrics-store.ts";
-import { HOST_PRESSURE_FLOOR_MIB } from "./placement.ts";
+import { DISK_ALLOWANCE_MIB, HOST_PRESSURE_FLOOR_MIB } from "./placement.ts";
 import { presenceGraceMs, settingsOf } from "./settings.ts";
 import { isSupervisorUpdate } from "./supervisor-updates";
 import { tenantApi } from "./tenant-api.ts";
@@ -33,6 +40,7 @@ interface HostRow {
 
 interface ForwardedBeat {
   digest: string;
+  diskFree: HostDiskFree;
   repeated: boolean;
 }
 
@@ -76,12 +84,20 @@ const tenantRelevant = (beat: Heartbeat, heldTurnIds: string[], boxCapacity: num
   beat.usage.diskBudgetMib ?? null,
   beat.usage.diskHeldMib ?? null,
   beat.usage.memoryAvailableMib < HOST_PRESSURE_FLOOR_MIB,
-  beat.diskFree,
+  beat.diskFree.state === "Reported"
+    ? [beat.diskFree.diskFloorMib, beat.diskFree.diskAvailableMib < beat.diskFree.diskFloorMib]
+    : beat.diskFree.state,
 ];
 
-const nextForward = (forwarded: ForwardedBeat | null, digest: string): ForwardedBeat | null => {
-  if (forwarded === null || forwarded.digest !== digest) return { digest, repeated: false };
-  if (!forwarded.repeated) return { digest, repeated: true };
+const freeDiskMoved = (forwarded: HostDiskFree, diskFree: HostDiskFree): boolean =>
+  forwarded.state === "Reported" &&
+  diskFree.state === "Reported" &&
+  Math.abs(diskFree.diskAvailableMib - forwarded.diskAvailableMib) >= DISK_ALLOWANCE_MIB;
+
+const nextForward = (forwarded: ForwardedBeat | null, digest: string, diskFree: HostDiskFree): ForwardedBeat | null => {
+  if (forwarded === null || forwarded.digest !== digest || freeDiskMoved(forwarded.diskFree, diskFree))
+    return { digest, diskFree, repeated: false };
+  if (!forwarded.repeated) return { ...forwarded, repeated: true };
   return null;
 };
 
@@ -310,7 +326,8 @@ export class HostChannel extends DurableObject<Env> {
       if (message.type === "TurnOffer") heldTurnIds.push(message.turnId);
     }
     const boxCapacity = boxCapacityOf(attachment);
-    const forward = nextForward(attachment.forwarded, await digestOf(tenantRelevant(beat, heldTurnIds, boxCapacity)));
+    const digest = await digestOf(tenantRelevant(beat, heldTurnIds, boxCapacity));
+    const forward = nextForward(attachment.forwarded, digest, beat.diskFree);
     if (forward !== null) {
       await tenantApi(this.env.TENANT, tenantId).call("hostHeartbeat", {
         tenantId,

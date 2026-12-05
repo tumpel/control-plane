@@ -51,6 +51,27 @@ test("an idle host whose load and free memory move calls neither the tenant nor 
   assert.equal(world.dataPoints.length - points, 12);
 });
 
+test("an idle host whose free disk drifts by a few MiB above its floor calls the tenant on none of ten beats", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1", { protocolVersion: 44 });
+  host.quiet();
+  for (const step of [0, 1]) {
+    await world.passes(HEARTBEAT_MS);
+    host.report({}, { diskAvailableMib: 400_000 - step, diskFloorMib: 16_384 });
+    await world.settle();
+  }
+  const heartbeats = t.mock.method(world.tenantOperations(), "hostHeartbeat");
+
+  for (let step = 2; step <= 11; step++) {
+    await world.passes(HEARTBEAT_MS);
+    host.report({}, { diskAvailableMib: 400_000 - step * 3, diskFloorMib: 16_384 });
+    await world.settle();
+  }
+
+  assert.equal(heartbeats.mock.callCount(), 0);
+});
+
 test("a held-set change forwards that beat and one more, and the turn the host dropped fails", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
