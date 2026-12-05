@@ -39,6 +39,13 @@ const namedSnapshotKeys = (storage: DurableObjectStorage): Set<string> =>
       ]),
   );
 
+const namedPersonaFiles = (storage: DurableObjectStorage): Set<string> =>
+  new Set(
+    durableDb(storage, {})
+      .all<{ digest: string }>(query`SELECT digest FROM persona_files`)
+      .map((row) => row.digest),
+  );
+
 const uploadsOpen = (storage: DurableObjectStorage): boolean =>
   durableDb(storage, {}).get(query`SELECT 1 FROM snapshot_requests LIMIT 1`) !== undefined;
 
@@ -56,15 +63,16 @@ const keeper = async (
 ): Promise<(key: string) => boolean> => {
   const live = liveSessions(storage);
   const named = namedSnapshotKeys(storage);
+  const personaFiles = namedPersonaFiles(storage);
   const packPrefix = `${prefix}packs/`;
   const open = uploadsOpen(storage);
   const listsPacks = objects.some((object) => object.key.startsWith(packPrefix));
   const marked = listsPacks && !open ? await markedPacks(storage, store) : new Set<string>();
   return (key) => {
-    const [family = "", sessionId = ""] = key.slice(prefix.length).split("/");
-    if (family === "persona-files") return true;
+    const [family = "", second = ""] = key.slice(prefix.length).split("/");
+    if (family === "persona-files") return personaFiles.has(second);
     if (family === "packs") return open || marked.has(key.slice(packPrefix.length));
-    if (family === "transcripts") return live.has(sessionId);
+    if (family === "transcripts") return live.has(second);
     return live.has(family) || named.has(key);
   };
 };

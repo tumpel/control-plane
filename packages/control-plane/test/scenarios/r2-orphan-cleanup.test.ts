@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
+import { PersonaSchema } from "@tumpel/schemas";
 import { CLAUDE_CODE_VERSION } from "../../src/harness-catalog.ts";
 import { sha256, snapshotAsked, TENANT_ID, tree, uploadsChunks } from "./harness/snapshot-chunks.ts";
 import { type Host, UNMETERED, World } from "./harness/world.ts";
@@ -53,9 +54,29 @@ test("a cleanup pass keeps a live session's snapshot, packs and transcript and a
   const live = await storesTree(world, host, "live");
   const archived = await storesTree(world, host, "archived");
   await world.call("archiveSession", { tenantId: TENANT_ID, sessionId: archived.sessionId, now: Date.now() });
-  const persona = `${TENANT_ID}/persona-files/${sha256("persona")}`;
-  await world.store.put(persona, "persona");
-  const dead = ["tenant-dead/s1/snapshots/00000001-x", "tenant-dead/packs/p1", "tenant-dead/transcripts/s1/1.jsonl"];
+  const [defaults] = PersonaSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/personas")).json());
+  assert.ok(defaults);
+  const { name, harness, secretSetId } = defaults;
+  const files = [
+    { source: "Inline", path: ".claude/CLAUDE.md", content: Buffer.from("Answer briefly.").toString("base64") },
+  ];
+  const written = await world.fetch(
+    world.owner,
+    "PUT",
+    `/v1/personas/${defaults.personaId}`,
+    JSON.stringify({ name, harness, secretSetId, connectorIds: [], files }),
+  );
+  assert.equal(written.status, 200, await written.clone().text());
+  const persona = `${TENANT_ID}/persona-files/${sha256("Answer briefly.")}`;
+  assert.notEqual(await world.store.head(persona), null, "the persona write stores its file");
+  const unnamedPersonaFile = `${TENANT_ID}/persona-files/${sha256("unnamed")}`;
+  await world.store.put(unnamedPersonaFile, "unnamed");
+  const dead = [
+    "tenant-dead/s1/snapshots/00000001-x",
+    "tenant-dead/packs/p1",
+    "tenant-dead/transcripts/s1/1.jsonl",
+    `tenant-dead/persona-files/${sha256("Answer briefly.")}`,
+  ];
   for (const key of dead) await world.store.put(key, "dead");
   await world.tick(1000);
   const passStart = Date.now();
@@ -81,6 +102,7 @@ test("a cleanup pass keeps a live session's snapshot, packs and transcript and a
     assert.equal(await world.store.head(key), null, `${key} of the archived session goes`);
   }
   assert.deepEqual(await keysUnder(world, "tenant-dead/"), []);
+  assert.equal(await world.store.head(unnamedPersonaFile), null, "a persona file no persona names goes");
   assert.equal(await world.releases.head(`${images}/${"7".repeat(64)}`), null, "the stale release artifact goes");
   assert.notEqual(await world.releases.head(`${images}/${"b".repeat(64)}`), null, "the current image stays");
   const record = JSON.parse((await (await world.releases.get("r2-orphan-cleanup.json"))?.text()) ?? "null");
