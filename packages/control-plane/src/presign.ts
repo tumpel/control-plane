@@ -157,7 +157,7 @@ export const signerOf = (
   const { R2_ACCOUNT_ID } = env;
   if (!R2_ACCOUNT_ID || !accessKeyId || !secretAccessKey) {
     throw new Error(
-      `R2_ACCOUNT_ID and the S3 key pair of bucket ${bucket} must all be set to presign its URLs; npm run deploy puts them on the Worker from the tofu output worker_secrets, as doc/deploy.md describes`,
+      `R2_ACCOUNT_ID and the S3 key pair of bucket ${bucket} must all be set to presign its URLs; set them on the Worker from the worker_secrets output of the tumpel/infra repository`,
     );
   }
   return r2Signer(R2_ACCOUNT_ID, bucket, { accessKeyId, secretAccessKey, region: "auto", service: "s3" });
