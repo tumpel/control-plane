@@ -1,28 +1,7 @@
 import { z } from "zod";
 import type { Env } from "./index";
-import { type OrphanPage, type Tally, tallied } from "./orphan-cleanup.ts";
 import { pruneReleases } from "./release-prune";
 import { CURRENT_RELEASE_KEY, readRelease } from "./releases";
-
-export const ORPHAN_CLEANUP_KEY = "r2-orphan-cleanup.json";
-
-const TallySchema = z.object({ count: z.number(), bytes: z.number() });
-const BucketTallySchema = z.object({ bucket: z.string(), deleted: TallySchema, kept: TallySchema });
-const PassSchema = z.discriminatedUnion("state", [
-  z.object({
-    state: z.literal("Running"),
-    startedAt: z.iso.datetime(),
-    tenant: z.string(),
-    after: z.string(),
-    sessionObjects: BucketTallySchema,
-  }),
-  z.object({
-    state: z.literal("Finished"),
-    startedAt: z.iso.datetime(),
-    finishedAt: z.iso.datetime(),
-    sessionObjects: BucketTallySchema,
-  }),
-]);
 
 const ObjectEventSchema = z.object({ object: z.object({ key: z.string() }) });
 
@@ -41,63 +20,6 @@ const enrolledHosts = async (db: D1Database): Promise<string[]> => {
   return results.map((row) => row.host_id);
 };
 
-const tenantPrefixes = async (store: R2Bucket): Promise<string[]> => {
-  const prefixes: string[] = [];
-  let cursor: string | undefined;
-  do {
-    const page = await store.list(cursor === undefined ? { delimiter: "/" } : { delimiter: "/", cursor });
-    prefixes.push(...page.delimitedPrefixes);
-    cursor = page.truncated ? page.cursor : undefined;
-  } while (cursor !== undefined);
-  return prefixes;
-};
-
-type Pass = z.infer<typeof PassSchema>;
-type Running = Extract<Pass, { state: "Running" }>;
-
-const savedPass = async (bucket: R2Bucket): Promise<Pass | null> => {
-  const object = await bucket.get(ORPHAN_CLEANUP_KEY);
-  if (object === null) return null;
-  const parsed = PassSchema.safeParse(JSON.parse(await object.text()));
-  if (!parsed.success) {
-    throw new Error(
-      `${ORPHAN_CLEANUP_KEY} in the release bucket does not match the cleanup pass record: ${parsed.error.message}; delete it to start the pass again`,
-    );
-  }
-  return parsed.data;
-};
-
-const added = (a: Tally, b: Tally): Tally => ({ count: a.count + b.count, bytes: a.bytes + b.bytes });
-
-const cleanSessions = async (env: Env, prefixes: string[], started: Running): Promise<Running> => {
-  let pass = started;
-  const passStart = Date.parse(pass.startedAt);
-  for (const prefix of prefixes) {
-    const name = prefix.slice(0, -1);
-    if (name < pass.tenant) continue;
-    const tenant = env.TENANT.getByName(name);
-    let after = name === pass.tenant ? pass.after : prefix;
-    for (let more = true; more; ) {
-      const page: OrphanPage = await tenant.cleanOrphans(passStart, after);
-      const { sessionObjects } = pass;
-      pass = {
-        ...pass,
-        tenant: name,
-        after: page.last,
-        sessionObjects: {
-          bucket: sessionObjects.bucket,
-          deleted: added(sessionObjects.deleted, page.deleted),
-          kept: added(sessionObjects.kept, page.kept),
-        },
-      };
-      await env.RELEASES.put(ORPHAN_CLEANUP_KEY, JSON.stringify(pass));
-      after = page.last;
-      more = page.truncated;
-    }
-  }
-  return pass;
-};
-
 export const noticeRelease = async (env: Env, bodies: unknown[], now: number): Promise<void> => {
   if (!bodies.map(keyOf).includes(CURRENT_RELEASE_KEY)) return;
   const release = await readRelease(env.RELEASES, now);
@@ -109,24 +31,4 @@ export const noticeRelease = async (env: Env, bodies: unknown[], now: number): P
   const hosts = await enrolledHosts(env.DB);
   await Promise.all(hosts.map((hostId) => env.HOST.get(env.HOST.idFromName(hostId)).releasePublished(releaseVersion)));
   await pruneReleases(env.RELEASES, releaseVersion, release.stored, now);
-  if (!env.R2_ORPHAN_CLEANUP) return;
-  const saved = await savedPass(env.RELEASES);
-  if (saved?.state === "Finished") return;
-  const started: Running = saved ?? {
-    state: "Running",
-    startedAt: new Date(now).toISOString(),
-    tenant: "",
-    after: "",
-    sessionObjects: { bucket: env.R2_BUCKET_NAME, deleted: tallied([]), kept: tallied([]) },
-  };
-  if (saved === null) await env.RELEASES.put(ORPHAN_CLEANUP_KEY, JSON.stringify(started));
-  const cleaned = await cleanSessions(env, await tenantPrefixes(env.STORE), started);
-  const record: Pass = {
-    state: "Finished",
-    startedAt: cleaned.startedAt,
-    finishedAt: new Date().toISOString(),
-    sessionObjects: cleaned.sessionObjects,
-  };
-  console.log(`R2 orphan cleanup totals: ${JSON.stringify(record)}`);
-  await env.RELEASES.put(ORPHAN_CLEANUP_KEY, JSON.stringify(record));
 };

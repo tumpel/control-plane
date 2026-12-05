@@ -235,7 +235,6 @@ export { WebhookSender } from "./webhook-sender.ts";
 
 export interface Env extends SignerEnv {
   R2_BUCKET_NAME: string;
-  R2_ORPHAN_CLEANUP: boolean;
   R2_ACCESS_KEY_ID?: string;
   R2_SECRET_ACCESS_KEY?: string;
   RELEASES_BUCKET_NAME: string;
