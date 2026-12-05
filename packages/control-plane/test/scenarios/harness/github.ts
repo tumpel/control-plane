@@ -79,7 +79,7 @@ const bodyOf = async (request: IncomingMessage): Promise<string> => {
 export class GitHubStub {
   readonly tokenRequests: unknown[] = [];
   readonly dispatches: unknown[] = [];
-  dispatchStatus = 204;
+  answerDispatch = (response: ServerResponse): void => void response.writeHead(204).end();
   beforeInstallationToken = (): Promise<void> => Promise.resolve();
   private readonly userReads = new Map<string, number>();
   private readonly server: Server;
@@ -108,8 +108,7 @@ export class GitHubStub {
     const body = await bodyOf(request);
     if (request.method === "POST" && path === "/repos/tumpel/deploy/dispatches") {
       this.dispatches.push(JSON.parse(body));
-      if (this.dispatchStatus === 204) return void response.writeHead(204).end();
-      return answer(response, this.dispatchStatus, { message: "Unexpected inputs provided" });
+      return this.answerDispatch(response);
     }
     const known = repository(request.method ?? "", path, Date.now());
     if (known !== null) {

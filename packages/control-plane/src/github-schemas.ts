@@ -211,20 +211,21 @@ export const GitHubCommitSchema = z.object({
   commit: z.object({ tree: z.object({ sha: z.string().regex(/^[0-9a-f]{40}$/) }) }),
 });
 
-export const GitHubWorkflowRunDeliverySchema = z.object({
+export const GitHubWorkflowRunSchema = z.object({
   action: z.string(),
-  installation: z.object({ id: GitHubIdSchema }),
   repository: z.object({ full_name: z.string() }),
   workflow_run: z.object({
-    name: z.string(),
+    name: z.string().nullable(),
     event: z.string(),
     conclusion: z.string().nullable(),
     head_branch: z.string().nullable(),
-    head_sha: z.string(),
   }),
 });
 
-export const GitHubNoContentSchema = z.null();
+export const GitHubReleaseRunSchema = z.object({
+  installation: z.object({ id: GitHubIdSchema }),
+  workflow_run: z.object({ head_sha: z.string().regex(/^[0-9a-f]{40}$/) }),
+});
 
 export const GitHubTriggerDeliverySchema = z.object({
   installation: z.object({ id: GitHubIdSchema }),

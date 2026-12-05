@@ -25,7 +25,6 @@ import {
   GitHubIssueSchema,
   GitHubRepositorySchema,
   GitHubTriggerEventSchema,
-  ProblemSchema,
   type WhoamiSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
@@ -55,7 +54,6 @@ import {
   notARepository,
   parseJson,
   RELEASE_TARGET,
-  RELEASE_WORKFLOWS,
   type RecordedInstaller,
   readInstallation,
   readState,
@@ -76,10 +74,11 @@ import {
   GitHubInstallStateSchema,
   GitHubManifestCallbackSchema,
   GitHubManifestStateSchema,
+  GitHubReleaseRunSchema,
   GitHubSetupActionSchema,
   GitHubSetupCallbackSchema,
   GitHubTriggerDeliverySchema,
-  GitHubWorkflowRunDeliverySchema,
+  GitHubWorkflowRunSchema,
 } from "./github-schemas.ts";
 import {
   appKey,
@@ -863,47 +862,58 @@ const handleTriggerEvent = async (
   return noContent;
 };
 
+const RELEASE_WORKFLOWS: ReadonlyMap<string, string> = new Map([
+  ["tumpel/control-plane", "checks"],
+  ["tumpel/infra", "checks"],
+  ["tumpel/supervisor", "release"],
+  ["tumpel/cli", "release"],
+]);
+const RELEASE_DEADLINE_MS = 8_000;
+
 const handleWorkflowRun = async (env: Env, url: URL, body: ArrayBuffer, noContent: Response): Promise<Response> => {
-  const delivery = GitHubWorkflowRunDeliverySchema.safeParse(parseJson(new TextDecoder().decode(body)));
-  if (!delivery.success) {
-    return problem(400, {
+  const payload = parseJson(new TextDecoder().decode(body));
+  const unparsed = (error: z.ZodError): Response =>
+    problem(400, {
       code: "InvalidRequest",
       title: "Not a workflow_run event",
-      detail: `the workflow_run delivery does not parse: ${issues(delivery.error)}`,
+      detail: `the workflow_run delivery does not parse: ${issues(error)}`,
       fix: "Send workflow_run events as GitHub does, with an action, an installation, a repository and a workflow_run",
     });
-  }
-  const { action, installation, repository, workflow_run: run } = delivery.data;
+  const delivery = GitHubWorkflowRunSchema.safeParse(payload);
+  if (!delivery.success) return unparsed(delivery.error);
+  const { action, repository, workflow_run: run } = delivery.data;
   const released =
     action === "completed" &&
     run.conclusion === "success" &&
     run.event === "push" &&
     run.head_branch === "main" &&
-    RELEASE_WORKFLOWS[repository.full_name] === run.name;
+    RELEASE_WORKFLOWS.get(repository.full_name) === run.name;
   if (!released) return noContent;
+  const release = GitHubReleaseRunSchema.safeParse(payload);
+  if (!release.success) return unparsed(release.error);
+  const { installation, workflow_run: head } = release.data;
   const app = await appKey(env.DB, keyStoreOf(env));
   if (app === null) return appMissing(url.origin);
+  const deadline = AbortSignal.timeout(RELEASE_DEADLINE_MS);
+  const bounded: Fetch = (address, init) => fetcher(address, { ...init, signal: deadline });
   const target = `${RELEASE_TARGET.owner}/${RELEASE_TARGET.name}`;
   const dispatched = await dispatchRelease(
-    fetcher,
+    bounded,
     env.GITHUB_API_ORIGIN,
     app,
     installation.id,
     repository.full_name,
-    run.head_sha,
+    head.head_sha,
     Date.now(),
   );
   if (dispatched.ok) return noContent;
-  console.error(`ReleaseDispatchFailed: ${repository.full_name} ${run.head_sha} to ${target}: ${dispatched.detail}`);
-  return json(
-    ProblemSchema.parse({
-      code: "GitHubRefused",
-      title: "GitHub refused the release dispatch",
-      detail: `${dispatched.detail}; ${repository.full_name} at ${run.head_sha} did not reach ${target}`,
-      fix: `Redeliver this delivery from Recent Deliveries in the GitHub App's advanced settings, or run assemble-rc in ${target} by hand; check that the App installation covers ${target} with contents write`,
-    }),
-    502,
-  );
+  console.error(`ReleaseDispatchFailed: ${repository.full_name} ${head.head_sha} to ${target}: ${dispatched.detail}`);
+  return problem(502, {
+    code: "GitHubRefused",
+    title: "GitHub refused the release dispatch",
+    detail: `${dispatched.detail}; ${repository.full_name} at ${head.head_sha} did not reach ${target}, and the dispatch gets ${RELEASE_DEADLINE_MS / 1000} s of GitHub's 10 s webhook limit`,
+    fix: `Redeliver this delivery from Recent Deliveries in the GitHub App's advanced settings, or run assemble-rc in ${target} by hand; check that the App installation covers ${target} with contents write`,
+  });
 };
 
 export const handleGitHubWebhook = async (request: Request, url: URL, env: Env): Promise<Response | null> => {

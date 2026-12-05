@@ -1,6 +1,6 @@
 import type { DispatchVariable } from "@tumpel/api/credentials";
 import type { GitHubIssueSchema, GitHubRepositorySchema, RepositoryCredentialSourceSchema } from "@tumpel/schemas";
-import type { z } from "zod";
+import { z } from "zod";
 import {
   GitHubAppConversionSchema,
   type GitHubAppManifestSchema,
@@ -17,7 +17,6 @@ import {
   GitHubIssueRecordSchema,
   GitHubIssueRecordsSchema,
   type GitHubManifestStateSchema,
-  GitHubNoContentSchema,
   GitHubUserInstallationsSchema,
   GitHubUserSchema,
   GitHubUserTokenSchema,
@@ -74,7 +73,6 @@ export const APP_EVENTS = [
   "push",
   "status",
   "workflow_job",
-  "workflow_run",
 ];
 
 export const AGENT_PERMISSIONS = {
@@ -254,20 +252,25 @@ export const callGitHub = async <T>(
   };
   if (bearer !== null) headers.authorization = `Bearer ${bearer}`;
   if (body !== null) headers["content-type"] = "application/json";
+  const signal = AbortSignal.timeout(GITHUB_TIMEOUT_MS);
   const response = await fetcher(url, {
     method,
     headers,
     body: body === null ? null : JSON.stringify(body),
-    signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
+    signal,
   }).catch(failed);
   if (response instanceof Error) {
+    const limit = signal.aborted ? ` within ${GITHUB_TIMEOUT_MS / 1000} s` : "";
+    return { ok: false, status: 0, detail: `GitHub did not answer ${method} ${path}${limit}: ${response.message}` };
+  }
+  const text = await response.text().catch(failed);
+  if (text instanceof Error) {
     return {
       ok: false,
-      status: 0,
-      detail: `GitHub did not answer ${method} ${path} within ${GITHUB_TIMEOUT_MS / 1000} s: ${response.message}`,
+      status: response.status,
+      detail: `GitHub answered ${method} ${path} with ${response.status}, and the body broke off: ${text.message}`,
     };
   }
-  const text = await response.text();
   if (!response.ok) {
     const error = GitHubErrorSchema.safeParse(parseJson(text));
     return {
@@ -496,13 +499,6 @@ export const mintInstallationWideToken = async (
 
 export const RELEASE_TARGET: GitHubRepository = { owner: "tumpel", name: "deploy" };
 
-export const RELEASE_WORKFLOWS: Readonly<Record<string, string>> = {
-  "tumpel/control-plane": "checks",
-  "tumpel/infra": "checks",
-  "tumpel/supervisor": "release",
-  "tumpel/cli": "release",
-};
-
 export const dispatchRelease = async (
   fetcher: Fetch,
   api: string,
@@ -531,7 +527,7 @@ export const dispatchRelease = async (
       bearer: token.value.token,
       body: { event_type: "component-released", client_payload: { repo, sha } },
     },
-    GitHubNoContentSchema,
+    z.null(),
     "empty answer",
   );
 };
