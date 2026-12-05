@@ -174,9 +174,8 @@ export const placeOn = (
   policy: AdmissionPolicy,
   box: BoxSize,
   victims: readonly HeldBox[],
-  heardSince: number,
 ): { evict: HeldBox[] } | { reason: "NotOnline" | "NotHealthy" | "UnderPressure" | "MemoryFull" | "NoDisk" } => {
-  if (usage === undefined || usage.updatedAt < heardSince) return { reason: "NotOnline" };
+  if (usage === undefined || !usage.present) return { reason: "NotOnline" };
   if (usage.reportedHealth !== "Healthy") return { reason: "NotHealthy" };
   if (pressureOn(usage) !== null) return { reason: "UnderPressure" };
   for (let count = 0; count <= victims.length; count++) {
@@ -191,12 +190,11 @@ const assess = (
   usages: ReadonlyMap<string, ReportedHostUsage>,
   image: ImageAvailability,
   box: BoxSize,
-  heardSince: number,
 ): Candidate | Unplaceable => {
   const { boxMemoryMib, boxDiskMib } = box;
   const usage = usages.get(host.hostId);
   if (host.state === "Revoked") return { kind: "Unplaceable", host, reason: "NotOnline" };
-  const placed = placeOn(usage, host, box, [], heardSince);
+  const placed = placeOn(usage, host, box, []);
   if (usage === undefined || ("reason" in placed && placed.reason === "NotOnline"))
     return { kind: "Unplaceable", host, reason: "NotOnline" };
   if ("reason" in placed && placed.reason === "NotHealthy")
@@ -279,10 +277,9 @@ export const placeSession = (
   image: ImageAvailability,
   box: BoxSize,
   held: readonly HeldBox[],
-  heardSince: number,
 ): Placement => {
   const byHost = new Map(usages.map((usage) => [usage.hostId, withHeld(usage, held)]));
-  const assessed = hosts.map((host) => assess(host, byHost, image, box, heardSince));
+  const assessed = hosts.map((host) => assess(host, byHost, image, box));
   const [best] = assessed
     .filter((each): each is Candidate => each.kind === "Candidate")
     .sort((a, b) => busyness(a) - busyness(b) || freeSlots(b.usage) - freeSlots(a.usage));
@@ -298,7 +295,6 @@ export const placeSession = (
       short.host,
       box,
       evictable.filter((each) => each.hostId === hostId),
-      heardSince,
     );
     if ("evict" in placed) return { kind: "Placed", host: short.host, evict: placed.evict };
   }

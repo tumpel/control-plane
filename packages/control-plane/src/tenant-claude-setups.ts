@@ -37,7 +37,7 @@ import {
 import { signerOf } from "./presign";
 import { bootFor, bootImage, readRelease } from "./releases";
 import { why } from "./sessions.ts";
-import { presenceGraceMs, settingsOf } from "./settings";
+import { settingsOf } from "./settings";
 import { TenantPrebuilds } from "./tenant-prebuilds";
 import { type HostReply, sealContext, type TenantHostMessage } from "./tenant-sessions";
 
@@ -190,14 +190,7 @@ export class TenantClaudeSetups extends TenantPrebuilds {
   }
 
   private placeSetupBox(tenantId: string, { image, hosts }: SetupPlacementInputs, now: number): Placement {
-    return placeSession(
-      hosts,
-      this.listHostUsage(tenantId),
-      image,
-      SETUP_BOX,
-      this.heldBoxes(),
-      now - presenceGraceMs(settingsOf(this.env)),
-    );
+    return placeSession(hosts, this.listHostUsage(tenantId), image, SETUP_BOX, this.heldBoxes());
   }
 
   private claimsWait({ claude_setup_id, host_id, box_id }: ClaudeSetupRow): boolean {

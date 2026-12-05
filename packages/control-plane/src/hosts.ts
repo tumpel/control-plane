@@ -16,7 +16,6 @@ import { type HostEntry, HostEntrySchema, type HostRecord } from "./host-record"
 import { type Refused, refuse } from "./http";
 import type { Caller } from "./identity";
 import type { Env } from "./index";
-import { presenceGraceMs, settingsOf } from "./settings";
 import { NO_SUPERVISOR_UPDATES } from "./supervisor-updates";
 import { tenantApi } from "./tenant-api.ts";
 
@@ -243,10 +242,10 @@ export const listHosts = async (env: Pick<Env, "DB">, tenantId: string): Promise
   return rows.map(toHost);
 };
 
-const stateOf = (host: HostEntry, usage: { updatedAt: number } | undefined, heardSince: number): HostEntry["state"] => {
+const stateOf = (host: HostEntry, usage: { present: boolean } | undefined): HostEntry["state"] => {
   if (host.state === "Revoked") return "Revoked";
   if (usage === undefined) return host.state === "Enrolled" ? "Enrolled" : "Offline";
-  return usage.updatedAt < heardSince ? "Offline" : "Online";
+  return usage.present ? "Online" : "Offline";
 };
 
 export const hostOf = async (db: D1Database, tenantId: string, hostId: string): Promise<HostEntry | null> => {
@@ -260,15 +259,14 @@ export const hostOf = async (db: D1Database, tenantId: string, hostId: string): 
 
 export const withReportedHealth = (
   hosts: HostEntry[],
-  reports: { hostId: string; reportedHealth: HostRecord["reportedHealth"]; updatedAt: number }[],
-  heardSince: number,
+  reports: { hostId: string; reportedHealth: HostRecord["reportedHealth"]; present: boolean }[],
 ): HostRecord[] => {
   const byHost = new Map(reports.map((report) => [report.hostId, report]));
   return hosts.map((host) => {
     const report = byHost.get(host.hostId);
     return {
       ...host,
-      state: stateOf(host, report, heardSince),
+      state: stateOf(host, report),
       reportedHealth: report?.reportedHealth ?? "Healthy",
     };
   });
@@ -280,7 +278,7 @@ export const hostRecords = async (
   hosts: HostEntry[],
 ): Promise<HostRecord[]> => {
   const { usage } = await tenantApi(env.TENANT, tenantId).call("listHostUsage", { tenantId });
-  return withReportedHealth(hosts, usage, Date.now() - presenceGraceMs(settingsOf(env)));
+  return withReportedHealth(hosts, usage);
 };
 
 export const listHostRecords = async (
@@ -297,10 +295,9 @@ export const hostReads = async (env: Env, tenantId: string, hosts: HostEntry[]):
     protocolsOf(env.DB, hostIds),
   ]);
   const reports = new Map(usage.map((report) => [report.hostId, report]));
-  const heardSince = Date.now() - presenceGraceMs(settingsOf(env));
   return hosts.map((host): Host => {
     const report = reports.get(host.hostId);
-    const state = stateOf(host, report, heardSince);
+    const state = stateOf(host, report);
     const read = {
       ...host,
       reportedHealth: report?.reportedHealth ?? "Healthy",

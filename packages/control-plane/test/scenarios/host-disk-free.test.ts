@@ -285,7 +285,7 @@ test("a host that advertises 45 negotiates down to 44 and reports its free disk"
   });
 });
 
-test("a v44 heartbeat whose free disk moves writes no tenant row within 30 s, and one whose floor moves writes it", async (t) => {
+test("the tenant skips duplicate v44 disk writes and stores the changed floor", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", { protocolVersion: 44 });
@@ -297,6 +297,8 @@ test("a v44 heartbeat whose free disk moves writes no tenant row within 30 s, an
     return world.tenantRowsWritten() - before;
   };
 
+  await world.passes(1_000);
+  assert.equal(await beat(400_000, 16_384), 2, "one upsert of the free disk row");
   await world.passes(1_000);
   assert.equal(await beat(400_000, 16_384), 0);
   await world.passes(1_000);
