@@ -32,7 +32,6 @@ import {
   windowStart,
 } from "./limits.ts";
 import { meteredState } from "./metered-state.ts";
-import { OrphanCleanup, type OrphanPage } from "./orphan-cleanup.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
 import type { WriteRateRefusal } from "./rate-limit.ts";
 import {
@@ -230,7 +229,6 @@ export class Tenant extends TenantConnectors {
   private writeWindow: WriteWindow = { start: 0, writes: 0 };
   private tierRead: Promise<void> | null = null;
   private readonly opened: Promise<void>;
-  private readonly orphans = new OrphanCleanup();
 
   constructor(ctx: DurableObjectState, env: Env) {
     const cursors: { readonly rowsRead: number; readonly rowsWritten: number }[] = [];
@@ -249,11 +247,6 @@ export class Tenant extends TenantConnectors {
 
   async alarm(): Promise<void> {
     await this.cleanPacks();
-  }
-
-  async cleanOrphans(passStart: number, startAfter: string): Promise<OrphanPage> {
-    await this.opened;
-    return this.orphans.page(this.ctx, this.env.STORE, this.tenantName(), passStart, startAfter);
   }
 
   private async openMeter(): Promise<void> {

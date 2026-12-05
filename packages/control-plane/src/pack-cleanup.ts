@@ -11,11 +11,11 @@ const LOCKED_DRAFT_BYTES = 256 * 1024;
 const SWEEP_PAGE = 1000;
 const PACK_LIST_ENTRY_BYTES = 67;
 
-export type SnapshotInput = { snapshot_id: string; storage_key: string; stored: number };
+type Input = { snapshot_id: string; storage_key: string; stored: number };
 
 type Run = {
   startedAt: number;
-  inputs: SnapshotInput[];
+  inputs: Input[];
   known: Set<string>;
   next: number;
   marked: Set<string>;
@@ -27,25 +27,25 @@ type Run = {
 
 type ChangedDraft = { storageKey: string; draft: R2ObjectBody };
 
-export const snapshotInputs = (storage: DurableObjectStorage): SnapshotInput[] =>
-  durableDb(storage, {}).all<SnapshotInput>(query`SELECT snapshot_id, storage_key, 1 AS stored FROM snapshots
+const inputs = (storage: DurableObjectStorage): Input[] =>
+  durableDb(storage, {}).all<Input>(query`SELECT snapshot_id, storage_key, 1 AS stored FROM snapshots
     UNION ALL SELECT snapshot_id, storage_key, 0 FROM snapshot_failures WHERE storage_key != ''`);
 
-const held = (storage: DurableObjectStorage, input: SnapshotInput): boolean =>
+const held = (storage: DurableObjectStorage, input: Input): boolean =>
   durableDb(storage, {}).get(query`SELECT 1 FROM snapshots WHERE snapshot_id = ${input.snapshot_id}`) !== undefined;
 
-const failedPackList = async (store: R2Bucket, input: SnapshotInput): Promise<string[]> => {
+const failedPackList = async (store: R2Bucket, input: Input): Promise<string[]> => {
   const listed = await packList(store, input.storage_key);
   if (listed === null) return [];
   if (listed.kind !== "Read") throw new Error(listed.detail);
   return [...listed.value];
 };
 
-export const markPacks = async (
+const mark = async (
   storage: DurableObjectStorage,
   store: R2Bucket,
   marked: Set<string>,
-  input: SnapshotInput,
+  input: Input,
 ): Promise<number> => {
   if (input.stored === 0) {
     const packs = (await snapshotDraft(store, input.storage_key))?.packs ?? (await failedPackList(store, input));
@@ -92,7 +92,7 @@ export class PackCleanup {
   async step(ctx: DurableObjectState, store: R2Bucket, tenantId: string, now: number): Promise<void> {
     const run = this.run;
     if (run === null) {
-      const found = snapshotInputs(ctx.storage);
+      const found = inputs(ctx.storage);
       this.run = {
         startedAt: now,
         inputs: found,
@@ -110,7 +110,7 @@ export class PackCleanup {
       const last = run.next + MARK_INPUTS;
       for (let read = 0; run.next < Math.min(run.inputs.length, last) && read < MARK_BYTES; run.next += 1) {
         const input = run.inputs[run.next];
-        if (input !== undefined) read += await markPacks(ctx.storage, store, run.marked, input);
+        if (input !== undefined) read += await mark(ctx.storage, store, run.marked, input);
       }
       return ctx.storage.setAlarm(now);
     }
@@ -129,9 +129,9 @@ export class PackCleanup {
     const prefix = `${tenantId}/packs/`;
     const listed = await store.list({ prefix, startAfter: run.after, limit: SWEEP_PAGE });
     const swept = await ctx.blockConcurrencyWhile(async () => {
-      for (const input of snapshotInputs(ctx.storage)) {
+      for (const input of inputs(ctx.storage)) {
         if (run.known.has(input.snapshot_id)) continue;
-        await markPacks(ctx.storage, store, run.marked, input);
+        await mark(ctx.storage, store, run.marked, input);
         run.known.add(input.snapshot_id);
       }
       const changed = (
