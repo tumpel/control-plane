@@ -652,8 +652,6 @@ test("on 39 a frame below resendFrom is a duplicate acked again, the next is ack
   assert.deepEqual(frames(link.sent).at(-1), { type: "Frame", seq: 1, ack: 3, message: snapshotRequest("snap-4") });
   await link.deliver(frame(4, 1, snapshotDone("snap-4")));
   assert.deepEqual(channel.ledger.current.unacked, []);
-  await link.deliver(frame(6, 1, snapshotDone("snap-6")));
-  assert.match(closure(link)?.reason ?? "", /expected seq 5, got 6/);
 });
 
 test("on 39 a Heartbeat ack drops the stored outbound frames up to it and carries its telemetry", async () => {

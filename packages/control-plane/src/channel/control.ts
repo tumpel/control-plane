@@ -368,13 +368,13 @@ export const receive = async (
   const { message } = envelope;
   const arrived = arrival(connection.cursor, envelope.seq);
   if (arrived.kind === "Duplicate") return duplicate(connection, envelope.seq, context);
-  dropAcked(context, envelope.ack);
   const overRate = context.admitFrame();
   if (overRate !== null) {
     refuseOverRate(context.port, envelope.seq, overRate);
     return { connection, event: { kind: "FrameRateLimited", seq: envelope.seq, reason: overRate.reason } };
   }
   if (arrived.kind === "Gap") return gap(context, arrived.expected, arrived.got);
+  dropAcked(context, envelope.ack);
   return {
     connection,
     event: {
