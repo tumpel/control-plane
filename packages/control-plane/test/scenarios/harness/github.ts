@@ -78,6 +78,8 @@ const bodyOf = async (request: IncomingMessage): Promise<string> => {
 
 export class GitHubStub {
   readonly tokenRequests: unknown[] = [];
+  readonly dispatches: unknown[] = [];
+  answerDispatch = (response: ServerResponse): void => void response.writeHead(204).end();
   beforeInstallationToken = (): Promise<void> => Promise.resolve();
   private readonly userReads = new Map<string, number>();
   private readonly server: Server;
@@ -104,6 +106,10 @@ export class GitHubStub {
   private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const path = (request.url ?? "").toLowerCase();
     const body = await bodyOf(request);
+    if (request.method === "POST" && path === "/repos/tumpel/deploy/dispatches") {
+      this.dispatches.push(JSON.parse(body));
+      return this.answerDispatch(response);
+    }
     const known = repository(request.method ?? "", path, Date.now());
     if (known !== null) {
       if (body !== "") this.tokenRequests.push(JSON.parse(body));

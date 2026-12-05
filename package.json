@@ -21,10 +21,6 @@
     "check": "npm run lint && npm run comments:check && npm run secrets:check && npm run templates:check && npm run typecheck && npm run surface:check",
     "test": "npm test --workspaces --if-present && npm run test:scripts",
     "test:scripts": "node --test --test-timeout=30000 npm-scripts/*.test.mjs",
-    "deploy": "node npm-scripts/deploy.mjs",
-    "deploy:infra": "node npm-scripts/deploy.mjs infra",
-    "deploy:code": "node npm-scripts/deploy.mjs code",
-    "deploy:migrate": "node npm-scripts/deploy.mjs migrate",
     "proof": "node npm-scripts/proof-env.mjs",
     "ticket": "node npm-scripts/ticket-run.mjs",
     "proof:e2e": "node npm-scripts/proof-env.mjs node npm-scripts/e2e-proof.mjs",
@@ -36,14 +32,13 @@
     "smoke:pi": "node npm-scripts/pi-smoke.mjs",
     "release:publish": "node npm-scripts/release-publish.mjs",
     "release:update-dashboard": "node npm-scripts/update-dashboard.mjs",
-    "release:dispatch-deploy": "node npm-scripts/dispatch-deploy.mjs",
     "release:secrets": "node npm-scripts/release-secrets.mjs",
     "db:schema": "node npm-scripts/db-schema.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.0",
-    "@tumpel/openapi": "https://github.com/tumpel/protocol/releases/download/v1.0.0-rc.80/tumpel-openapi-1.0.0-rc.80.tgz",
-    "@tumpel/schemas": "https://github.com/tumpel/protocol/releases/download/v1.0.0-rc.80/tumpel-schemas-1.0.0-rc.80.tgz",
+    "@tumpel/openapi": "https://github.com/tumpel/protocol/releases/download/v1.0.0-rc.83/tumpel-openapi-1.0.0-rc.83.tgz",
+    "@tumpel/schemas": "https://github.com/tumpel/protocol/releases/download/v1.0.0-rc.83/tumpel-schemas-1.0.0-rc.83.tgz",
     "esbuild": "^0.28.2",
     "typescript": "^5.9.0"
   },

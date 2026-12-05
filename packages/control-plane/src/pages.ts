@@ -18,7 +18,7 @@ export interface PageEnv {
 export const dashboardOrigin = (env: PageEnv): string => {
   if (!env.DASHBOARD_ORIGIN) {
     throw new Error(
-      "DASHBOARD_ORIGIN is not set; deploy with npm run deploy, which sets it to https:// plus the tofu output dashboard_hostname, or pass --var DASHBOARD_ORIGIN:https://<dashboard hostname> to wrangler",
+      "DASHBOARD_ORIGIN is not set; set it to https:// plus the dashboard_hostname output of the tumpel/infra repository, or pass --var DASHBOARD_ORIGIN:https://<dashboard hostname> to wrangler",
     );
   }
   return env.DASHBOARD_ORIGIN;

@@ -1306,7 +1306,7 @@ suite("sessions", () => {
     const small = await signIn("Gemini 1 KB", credsFile(1024));
     const value = credsFile(9 * 1024);
     const large = await signIn("Gemini 9 KB", value);
-    assert.equal(small.written, 23);
+    assert.equal(small.written, 24);
     assert.equal(large.written, small.written, "a setup writes the same rows whatever the file size");
 
     const persona = await postJson(
@@ -2792,7 +2792,7 @@ suite("sessions", () => {
     assert.equal(refused.status, 409);
     assert.match(
       ProblemSchema.parse(await refused.json()).detail,
-      /gives box disks 200000 MiB and its boxes hold 1 MiB of it, and the persona's boxes need 262144 MiB/,
+      /has a box disk limit of 200000 MiB, and its boxes hold 1 MiB of it, so a box disk of 262144 MiB does not fit/,
     );
     const response = await sized(131072);
     assert.equal(response.status, 200, await response.clone().text());
@@ -2880,7 +2880,7 @@ suite("sessions", () => {
       [full.code, full.detail],
       [
         "PoolExhausted",
-        `no host of your tenant has memory for another box: box is Revoked, budgeted has a box memory reservation limit of ${budget} MiB, its reported memory budget, its boxes reserve ${2 * box} MiB of it, and the persona's boxes need ${box} MiB`,
+        `no host of your tenant has room for another box: box is Revoked, budgeted has a box memory reservation limit of ${budget} MiB, its reported memory budget, its boxes reserve ${2 * box} MiB of it, and the persona's boxes need ${box} MiB`,
       ],
     );
     side.close();

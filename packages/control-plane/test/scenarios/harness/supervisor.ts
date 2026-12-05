@@ -43,8 +43,9 @@ export type Holding = { heldTurnIds: string[]; heldSessionIds: string[]; heldCla
 type SentFrame = { type: "Frame"; seq: number; ack: number; message: HostMessage };
 export type Closed = { code: number; reason: string; wasClean: boolean };
 
-const diskFreeOn = (version: number | null) =>
-  (version ?? 0) >= DISK_FREE_CHANNEL_PROTOCOL ? { diskAvailableMib: 500_000, diskFloorMib: 16_384 } : {};
+export type DiskRoom = { diskAvailableMib: number; diskFloorMib: number };
+const diskFreeOn = (version: number | null, room: DiskRoom) =>
+  (version ?? 0) >= DISK_FREE_CHANNEL_PROTOCOL ? room : {};
 
 export const DEFAULT_USAGE: HostUsage = {
   loadAverage: 0,
@@ -86,6 +87,7 @@ export type SupervisorOptions = {
   carried: Carried;
   resend: HostMessage[];
   usage: HostUsage;
+  diskRoom: DiskRoom;
   heartbeatMs: number;
   supervisorVersion: string;
   unacked: SentFrame[];
@@ -108,6 +110,7 @@ export class Supervisor {
   private readonly released = new Set<string>();
   private unacked: SentFrame[];
   private usage: HostUsage;
+  private diskRoom: DiskRoom;
   private welcomed = false;
   private welcomedOn: number | null = null;
   private challenged = false;
@@ -120,6 +123,9 @@ export class Supervisor {
   private closedWith: Closed | null = null;
   private broken: Error | null = null;
   private heartbeat: ReturnType<typeof setInterval> | null = null;
+  private beatsSent = 0;
+  private beatsAnswered = 0;
+  private readonly answerWaits: { beat: number; answered: () => void }[] = [];
   private readonly socket: WebSocket;
 
   private constructor(clock: Clock, origin: string, hostId: string, key: KeyObject, options: SupervisorOptions) {
@@ -129,6 +135,7 @@ export class Supervisor {
     this.key = key;
     this.options = options;
     this.usage = options.usage;
+    this.diskRoom = options.diskRoom;
     this.heard = options.carried.received;
     this.sent = options.carried.sent;
     this.held = new Set(options.carried.held);
@@ -158,6 +165,7 @@ export class Supervisor {
       carried: { received: 0, sent: 0, held: [], turns: [] },
       resend: [],
       usage: DEFAULT_USAGE,
+      diskRoom: { diskAvailableMib: 500_000, diskFloorMib: 16_384 },
       supervisorVersion: "0.1.0",
       unacked: [],
       ...options,
@@ -176,6 +184,7 @@ export class Supervisor {
     const side = await Supervisor.connect(this.clock, this.origin, this.hostId, this.key, {
       ...this.options,
       usage: this.usage,
+      diskRoom: this.diskRoom,
       carried: this.carried(),
       unacked: this.unacked,
       resend: [],
@@ -193,11 +202,12 @@ export class Supervisor {
   private heartbeatWith(holding: Holding): void {
     const telemetry = this.telemetry;
     this.telemetry = { instruments: [], samples: [], turns: [] };
+    this.beatsSent += 1;
     this.raw({
       type: "Heartbeat",
       sentAt: new Date().toISOString(),
       usage: this.usage,
-      ...diskFreeOn(this.welcomedOn),
+      ...diskFreeOn(this.welcomedOn, this.diskRoom),
       heldSessionIds: holding.heldSessionIds,
       heldClaudeSetupIds: holding.heldClaudeSetupIds,
       heldTurnIds: holding.heldTurnIds,
@@ -239,9 +249,18 @@ export class Supervisor {
     this.beat();
   }
 
-  report(usage: Partial<HostUsage>): void {
+  report(usage: Partial<HostUsage>, diskRoom: DiskRoom = this.diskRoom): void {
     this.usage = { ...this.usage, ...usage };
+    this.diskRoom = diskRoom;
     this.beat();
+  }
+
+  async reports(usage: Partial<HostUsage>, diskRoom: DiskRoom = this.diskRoom): Promise<void> {
+    this.report(usage, diskRoom);
+    const beat = this.beatsSent;
+    if (this.beatsAnswered >= beat) return;
+    await new Promise<void>((answered) => this.answerWaits.push({ beat, answered }));
+    this.assertOpen("after the control plane answered a Heartbeat");
   }
 
   raw(envelope: unknown): void {
@@ -273,7 +292,7 @@ export class Supervisor {
         signature: sign(null, helloBytes(envelope.nonce, this.hostId), this.key).toString("base64"),
         boxCapacity: this.options.boxCapacity,
         usage: this.usage,
-        ...diskFreeOn(this.options.protocolVersion),
+        ...diskFreeOn(this.options.protocolVersion, this.diskRoom),
         heldTurnIds: [...this.turns],
         resendFrom: this.unacked[0]?.seq ?? this.sent + 1,
       });
@@ -284,6 +303,14 @@ export class Supervisor {
       this.welcomedOn = envelope.protocolVersion;
       for (const frame of this.unacked) this.raw({ ...frame, ack: this.heard });
       for (const message of this.options.resend) this.send(message);
+      return;
+    }
+    if (envelope.type === "Heartbeat") {
+      this.beatsAnswered += 1;
+      for (const wait of this.answerWaits.filter(({ beat }) => beat <= this.beatsAnswered)) {
+        this.answerWaits.splice(this.answerWaits.indexOf(wait), 1);
+        wait.answered();
+      }
       return;
     }
     if (envelope.type === "FrameRateLimited") {

@@ -233,8 +233,18 @@ export class Storage {
     return run(this);
   }
 
-  async get<T>(key: string): Promise<T | undefined> {
-    const value = this.values.get(key);
+  async get<T>(key: string): Promise<T | undefined>;
+  async get<T>(keys: string[]): Promise<Map<string, T>>;
+  async get<T>(keys: string | string[]): Promise<T | undefined | Map<string, T>> {
+    if (typeof keys !== "string") {
+      return new Map(
+        keys.flatMap((key): [string, T][] => {
+          const value = this.values.get(key);
+          return value === undefined ? [] : [[key, structuredClone(value) as T]];
+        }),
+      );
+    }
+    const value = this.values.get(keys);
     return value === undefined ? undefined : (structuredClone(value) as T);
   }
 

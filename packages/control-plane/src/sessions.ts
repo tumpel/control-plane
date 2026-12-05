@@ -35,9 +35,11 @@ import type { Env } from "./index.ts";
 import type { StoredPersona } from "./persona-files.ts";
 import {
   degradedOnly,
+  diskShortDetail,
   fullUsages,
   memoryAction,
   placementRefusals,
+  pressureOn,
   reservationLimit,
   type Unplaceable,
 } from "./placement.ts";
@@ -173,16 +175,28 @@ export const why = (refused: Unplaceable): string => {
   if (refused.reason === "NoConnectors") {
     return `${named} runs a supervisor too old to serve connectors`;
   }
+  if (refused.reason === "UnderPressure") {
+    return `${named} reports ${pressureOn(refused.usage)}, so it takes no new box until a report shows it above the floor`;
+  }
   if (refused.reason === "NoDisk") {
-    return `${named} gives box disks ${refused.usage.diskBudgetMib} MiB and its boxes hold ${refused.usage.diskHeldMib} MiB of it, and the persona's boxes need ${refused.boxDiskMib} MiB`;
+    return `${named} ${diskShortDetail(refused.usage, refused.host.diskOversubscriptionPercent, refused.boxDiskMib)}`;
   }
   return `${named} has ${reservationLimit(refused.usage, refused.host.memoryOversubscriptionPercent)}, its boxes reserve ${refused.usage.memoryHeldMib} MiB of it, and the persona's boxes need ${refused.boxMemoryMib} MiB`;
 };
 
 const capitalized = (text: string): string => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
 
-export const placeableFix = (hosts: Unplaceable[], box: "Session" | "Setup", retry: string): string => {
+const roomless = (hosts: readonly Unplaceable[]): boolean =>
+  hosts.some(({ reason }) => reason === "MemoryFull" || reason === "UnderPressure");
+
+const roomFix = (hosts: readonly Unplaceable[], box: "Session" | "Setup", retry: string): string => {
   const full = fullUsages(hosts);
+  return full.length > 0
+    ? capitalized(memoryAction(full, box, retry))
+    : `Wait for the host's running boxes to free memory or disk, or enrol another host, then ${retry}`;
+};
+
+export const placeableFix = (hosts: Unplaceable[], box: "Session" | "Setup", retry: string): string => {
   const [lacking] = hosts.flatMap((each) => (each.reason === "NoImage" ? [each.image] : []));
   if (lacking === undefined && hosts.some(({ reason }) => reason === "NoConnectors")) {
     return `Let a host update its supervisor to the current release, or use a persona without connectors, then ${retry}`;
@@ -190,7 +204,7 @@ export const placeableFix = (hosts: Unplaceable[], box: "Session" | "Setup", ret
   if (lacking === undefined && hosts.some(({ reason }) => reason === "NoDisk")) {
     return `Lower the persona's boxDiskMib toward the 32768 MiB default, free disk on a host, or enrol a host with more disk, then ${retry}`;
   }
-  if (lacking === undefined && full.length > 0) return capitalized(memoryAction(full, box, retry));
+  if (lacking === undefined && roomless(hosts)) return roomFix(hosts, box, retry);
   if (lacking === undefined) {
     return `Start the supervisor on a host, or enrol a new host, then ${retry}`;
   }
@@ -203,7 +217,15 @@ export const placeableFix = (hosts: Unplaceable[], box: "Session" | "Setup", ret
 
 type PlacementRefusalCode = "PoolExhausted" | "NoHostAvailable" | "HostDegraded" | "ImageNotReleased";
 
-const unplaced = (
+export const startRefusal = (
+  code: z.infer<typeof StartRefusalSchema>["code"],
+  detail: string,
+): z.infer<typeof StartRefusalSchema> => ({
+  code,
+  detail: boundedTo(StartRefusalSchema.shape.detail.maxLength, detail),
+});
+
+export const unplaced = (
   tenantRefusals: Parameters<typeof placementRefusals>[0],
   retry: string,
 ): Refused<PlacementRefusalCode> => {
@@ -233,13 +255,12 @@ const unplaced = (
       fix: `Check that tumpel-supervisor runs on a host and reaches the control plane, then ${retry}`,
     });
   }
-  const full = fullUsages(hosts);
-  if (full.length > 0) {
+  if (roomless(hosts)) {
     return refuse(409, {
       code: "PoolExhausted",
-      title: "Every host's box memory is in use",
-      detail: `no host of your tenant has memory for another box: ${detail}`,
-      fix: capitalized(memoryAction(full, "Session", retry)),
+      title: "No host has room for another box",
+      detail: `no host of your tenant has room for another box: ${detail}`,
+      fix: roomFix(hosts, "Session", retry),
     });
   }
   return refuse(409, {
@@ -250,7 +271,11 @@ const unplaced = (
   });
 };
 
-const stranded = (session: Session, hosts: HostRecord[], missingTurnIds: string[]): Refused => {
+export const stranded = (
+  session: Pick<Session, "sessionId" | "hostId">,
+  hosts: HostRecord[],
+  missingTurnIds: string[],
+): Refused<"HostOffline"> => {
   const host = hosts.find((listed) => listed.hostId === session.hostId);
   if (host === undefined) {
     throw new Error(`session ${session.sessionId} runs on host ${session.hostId}, which its tenant does not list`);
@@ -435,10 +460,6 @@ export type SendFailure =
 
 const refusalCode = (reply: StartFailure | SendFailure): z.infer<typeof StartRefusalSchema>["code"] | null => {
   switch (reply.kind) {
-    case "Stranded":
-      return "HostOffline";
-    case "Unplaced":
-      return reply.problem.code;
     case "Catalog":
       return "HarnessNotInCatalog";
     case "CredentialRefused":
@@ -454,6 +475,8 @@ const refusalCode = (reply: StartFailure | SendFailure): z.infer<typeof StartRef
           return null;
       }
       break;
+    case "Stranded":
+    case "Unplaced":
     case "PersonaNotFound":
     case "SecretSetUnreadable":
     case "RepositoryInvalid":
@@ -484,7 +507,7 @@ const recordRefusal = async <T>(
   if (reply.ok) return reply;
   const code = refusalCode(reply);
   if (code === null) return reply;
-  const refusal = { code, detail: boundedTo(StartRefusalSchema.shape.detail.maxLength, reply.problem.detail) };
+  const refusal = startRefusal(code, reply.problem.detail);
   const tenant = tenantOf(env, caller);
   if (refusing.operation === "Start") {
     await tenant.call("recordStartRefusal", {
