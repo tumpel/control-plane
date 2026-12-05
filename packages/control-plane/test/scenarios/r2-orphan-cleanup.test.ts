@@ -41,7 +41,7 @@ const storesTree = async (world: World, host: Host, name: string): Promise<{ ses
   return { sessionId: session.sessionId, packs: packs.map((pack) => `${TENANT_ID}/packs/${pack}`) };
 };
 
-test("a cleanup pass keeps a live session's snapshot, packs and transcript and a later upload, and deletes an archived session's, a dead tenant's and a stale release artifact", async (t) => {
+test("dev release cleanup keeps live data and deletes orphaned objects", async (t) => {
   const world = await World.open(CLEANING);
   t.after(() => world.close());
   const images = `images/ClaudeCode/${CLAUDE_CODE_VERSION}/amd64`;
@@ -115,7 +115,7 @@ test("a cleanup pass keeps a live session's snapshot, packs and transcript and a
   assert.notEqual(await world.store.head("tenant-dead/packs/p2"), null, "a finished pass does not run again");
 });
 
-test("an old pack that a session started during the pass reuses stays, and another old orphan pack goes", async (t) => {
+test("cleanup keeps a pack reused after the cutoff and deletes an unreferenced pack", async (t) => {
   const world = await World.open(CLEANING);
   t.after(() => world.close());
   await world.releases.put(`oci/ClaudeCode/${CLAUDE_CODE_VERSION}/amd64/${"e".repeat(64)}`, oci("a", "f"));

@@ -98,6 +98,9 @@ export const cleanOrphanPage = async (
   });
   if (!listed.truncated) return { ...tally, truncated: false };
   const last = listed.objects.at(-1)?.key;
-  if (last === undefined) throw new Error(`listing ${prefix} after ${startAfter} answered truncated with no objects`);
+  if (last === undefined)
+    throw new Error(
+      `R2 marked an empty listing page as incomplete for ${prefix} after ${startAfter}. Check the bucket listing and publish the release again.`,
+    );
   return { ...tally, truncated: true, last };
 };

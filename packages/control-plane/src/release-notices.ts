@@ -70,6 +70,6 @@ export const noticeRelease = async (env: Env, bodies: unknown[], now: number): P
     [env.R2_BUCKET_NAME]: sessions,
     [env.RELEASES_BUCKET_NAME]: { deleted: tallied(pruned.deleted), kept: tallied(pruned.kept) },
   };
-  console.log(`R2OrphanCleanup: ${JSON.stringify(record)}`);
+  console.log(`R2 orphan cleanup totals: ${JSON.stringify(record)}`);
   await env.RELEASES.put(ORPHAN_CLEANUP_KEY, JSON.stringify(record));
 };
