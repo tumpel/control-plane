@@ -25,6 +25,7 @@ import {
   GitHubIssueSchema,
   GitHubRepositorySchema,
   GitHubTriggerEventSchema,
+  ProblemSchema,
   type WhoamiSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
@@ -38,6 +39,7 @@ import {
   botUserId,
   convertManifest,
   dashboardReturn,
+  dispatchRelease,
   type Fetch,
   type GitHubAnswer,
   type GitHubInstallationRecord,
@@ -52,6 +54,8 @@ import {
   mintInstallationWideToken,
   notARepository,
   parseJson,
+  RELEASE_TARGET,
+  RELEASE_WORKFLOWS,
   type RecordedInstaller,
   readInstallation,
   readState,
@@ -75,6 +79,7 @@ import {
   GitHubSetupActionSchema,
   GitHubSetupCallbackSchema,
   GitHubTriggerDeliverySchema,
+  GitHubWorkflowRunDeliverySchema,
 } from "./github-schemas.ts";
 import {
   appKey,
@@ -858,6 +863,49 @@ const handleTriggerEvent = async (
   return noContent;
 };
 
+const handleWorkflowRun = async (env: Env, url: URL, body: ArrayBuffer, noContent: Response): Promise<Response> => {
+  const delivery = GitHubWorkflowRunDeliverySchema.safeParse(parseJson(new TextDecoder().decode(body)));
+  if (!delivery.success) {
+    return problem(400, {
+      code: "InvalidRequest",
+      title: "Not a workflow_run event",
+      detail: `the workflow_run delivery does not parse: ${issues(delivery.error)}`,
+      fix: "Send workflow_run events as GitHub does, with an action, an installation, a repository and a workflow_run",
+    });
+  }
+  const { action, installation, repository, workflow_run: run } = delivery.data;
+  const released =
+    action === "completed" &&
+    run.conclusion === "success" &&
+    run.event === "push" &&
+    run.head_branch === "main" &&
+    RELEASE_WORKFLOWS[repository.full_name] === run.name;
+  if (!released) return noContent;
+  const app = await appKey(env.DB, keyStoreOf(env));
+  if (app === null) return appMissing(url.origin);
+  const target = `${RELEASE_TARGET.owner}/${RELEASE_TARGET.name}`;
+  const dispatched = await dispatchRelease(
+    fetcher,
+    env.GITHUB_API_ORIGIN,
+    app,
+    installation.id,
+    repository.full_name,
+    run.head_sha,
+    Date.now(),
+  );
+  if (dispatched.ok) return noContent;
+  console.error(`ReleaseDispatchFailed: ${repository.full_name} ${run.head_sha} to ${target}: ${dispatched.detail}`);
+  return json(
+    ProblemSchema.parse({
+      code: "GitHubRefused",
+      title: "GitHub refused the release dispatch",
+      detail: `${dispatched.detail}; ${repository.full_name} at ${run.head_sha} did not reach ${target}`,
+      fix: `Redeliver this delivery from Recent Deliveries in the GitHub App's advanced settings, or run assemble-rc in ${target} by hand; check that the App installation covers ${target} with contents write`,
+    }),
+    502,
+  );
+};
+
 export const handleGitHubWebhook = async (request: Request, url: URL, env: Env): Promise<Response | null> => {
   if (request.method !== "POST" || url.pathname !== WEBHOOK_PATH) return null;
   const secret = await webhookSecret(env.DB, keyStoreOf(env));
@@ -885,6 +933,7 @@ export const handleGitHubWebhook = async (request: Request, url: URL, env: Env):
     const deliveryId = request.headers.get("x-github-delivery");
     return handleTriggerEvent(env, triggered.data, deliveryId, body, noContent);
   }
+  if (event === "workflow_run") return handleWorkflowRun(env, url, body, noContent);
   if (event !== "installation") return noContent;
   const delivery = GitHubInstallationEventSchema.safeParse(parseJson(new TextDecoder().decode(body)));
   if (!delivery.success) {

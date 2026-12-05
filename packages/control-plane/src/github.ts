@@ -17,6 +17,7 @@ import {
   GitHubIssueRecordSchema,
   GitHubIssueRecordsSchema,
   type GitHubManifestStateSchema,
+  GitHubNoContentSchema,
   GitHubUserInstallationsSchema,
   GitHubUserSchema,
   GitHubUserTokenSchema,
@@ -73,6 +74,7 @@ export const APP_EVENTS = [
   "push",
   "status",
   "workflow_job",
+  "workflow_run",
 ];
 
 export const AGENT_PERMISSIONS = {
@@ -490,6 +492,48 @@ export const mintInstallationWideToken = async (
 ): Promise<GitHubAnswer<string>> => {
   const answer = await accessToken(fetcher, api, app, installationId, now, scope, null);
   return answer.ok ? { ok: true, value: answer.value.token } : answer;
+};
+
+export const RELEASE_TARGET: GitHubRepository = { owner: "tumpel", name: "deploy" };
+
+export const RELEASE_WORKFLOWS: Readonly<Record<string, string>> = {
+  "tumpel/control-plane": "checks",
+  "tumpel/infra": "checks",
+  "tumpel/supervisor": "release",
+  "tumpel/cli": "release",
+};
+
+export const dispatchRelease = async (
+  fetcher: Fetch,
+  api: string,
+  app: AppKey,
+  installationId: number,
+  repo: string,
+  sha: string,
+  now: number,
+): Promise<GitHubAnswer<null>> => {
+  const token = await accessToken(
+    fetcher,
+    api,
+    app,
+    installationId,
+    now,
+    { kind: "Exact", permissions: { contents: "write" } },
+    [RELEASE_TARGET.name],
+  );
+  if (!token.ok) return token;
+  return callGitHub(
+    fetcher,
+    {
+      method: "POST",
+      url: `${api}/repos/${RELEASE_TARGET.owner}/${RELEASE_TARGET.name}/dispatches`,
+      accept: API_MEDIA_TYPE,
+      bearer: token.value.token,
+      body: { event_type: "component-released", client_payload: { repo, sha } },
+    },
+    GitHubNoContentSchema,
+    "empty answer",
+  );
 };
 
 const PAGE_SIZE = 100;
