@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { ProblemSchema } from "@tumpel/schemas";
-import { GITHUB_TIMEOUT_MS } from "../../src/github.ts";
 import { INSTALLATION_ID, storeApp } from "./harness/github.ts";
 import { World } from "./harness/world.ts";
 
@@ -120,5 +119,5 @@ test("a token request that never answers fails the delivery inside GitHub's webh
     workflow_run: { name: "checks", event: "push", conclusion: "success", head_branch: "main", head_sha: SHA },
   });
   assert.equal(response.status, 502);
-  assert.ok(performance.now() - started < GITHUB_TIMEOUT_MS, `answered after ${performance.now() - started} ms`);
+  assert.ok(performance.now() - started < 10_000);
 });

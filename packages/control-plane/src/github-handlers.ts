@@ -74,11 +74,11 @@ import {
   GitHubInstallStateSchema,
   GitHubManifestCallbackSchema,
   GitHubManifestStateSchema,
+  GitHubReleaseCandidateSchema,
   GitHubReleaseRunSchema,
   GitHubSetupActionSchema,
   GitHubSetupCallbackSchema,
   GitHubTriggerDeliverySchema,
-  GitHubWorkflowRunSchema,
 } from "./github-schemas.ts";
 import {
   appKey,
@@ -870,31 +870,30 @@ const RELEASE_WORKFLOWS: ReadonlyMap<string, string> = new Map([
 ]);
 const RELEASE_DEADLINE_MS = 8_000;
 
-const handleWorkflowRun = async (env: Env, url: URL, body: ArrayBuffer, noContent: Response): Promise<Response> => {
+const handleWorkflowRun = async (
+  env: Env,
+  url: URL,
+  body: ArrayBuffer,
+  noContent: Response,
+  deadline: AbortSignal,
+): Promise<Response> => {
   const payload = parseJson(new TextDecoder().decode(body));
-  const unparsed = (error: z.ZodError): Response =>
-    problem(400, {
+  const candidate = GitHubReleaseCandidateSchema.safeParse(payload);
+  if (!candidate.success) return noContent;
+  const { repository, workflow_run: run } = candidate.data;
+  if (RELEASE_WORKFLOWS.get(repository.full_name) !== run.name) return noContent;
+  const release = GitHubReleaseRunSchema.safeParse(payload);
+  if (!release.success) {
+    return problem(400, {
       code: "InvalidRequest",
       title: "Not a workflow_run event",
-      detail: `the workflow_run delivery does not parse: ${issues(error)}`,
-      fix: "Send workflow_run events as GitHub does, with an action, an installation, a repository and a workflow_run",
+      detail: `the workflow_run delivery does not parse: ${issues(release.error)}`,
+      fix: "Send workflow_run events as GitHub does, with an installation and a 40-character head SHA",
     });
-  const delivery = GitHubWorkflowRunSchema.safeParse(payload);
-  if (!delivery.success) return unparsed(delivery.error);
-  const { action, repository, workflow_run: run } = delivery.data;
-  const released =
-    action === "completed" &&
-    run.conclusion === "success" &&
-    run.event === "push" &&
-    run.head_branch === "main" &&
-    RELEASE_WORKFLOWS.get(repository.full_name) === run.name;
-  if (!released) return noContent;
-  const release = GitHubReleaseRunSchema.safeParse(payload);
-  if (!release.success) return unparsed(release.error);
+  }
   const { installation, workflow_run: head } = release.data;
   const app = await appKey(env.DB, keyStoreOf(env));
   if (app === null) return appMissing(url.origin);
-  const deadline = AbortSignal.timeout(RELEASE_DEADLINE_MS);
   const bounded: Fetch = (address, init) => fetcher(address, { ...init, signal: deadline });
   const target = `${RELEASE_TARGET.owner}/${RELEASE_TARGET.name}`;
   const dispatched = await dispatchRelease(
@@ -911,13 +910,14 @@ const handleWorkflowRun = async (env: Env, url: URL, body: ArrayBuffer, noConten
   return problem(502, {
     code: "GitHubRefused",
     title: "GitHub refused the release dispatch",
-    detail: `${dispatched.detail}; ${repository.full_name} at ${head.head_sha} did not reach ${target}, and the dispatch gets ${RELEASE_DEADLINE_MS / 1000} s of GitHub's 10 s webhook limit`,
+    detail: `${dispatched.detail}; ${repository.full_name} at ${head.head_sha} did not reach ${target}`,
     fix: `Redeliver this delivery from Recent Deliveries in the GitHub App's advanced settings, or run assemble-rc in ${target} by hand; check that the App installation covers ${target} with contents write`,
   });
 };
 
 export const handleGitHubWebhook = async (request: Request, url: URL, env: Env): Promise<Response | null> => {
   if (request.method !== "POST" || url.pathname !== WEBHOOK_PATH) return null;
+  const deadline = AbortSignal.timeout(RELEASE_DEADLINE_MS);
   const secret = await webhookSecret(env.DB, keyStoreOf(env));
   if (secret === null) {
     return problem(404, {
@@ -943,7 +943,7 @@ export const handleGitHubWebhook = async (request: Request, url: URL, env: Env):
     const deliveryId = request.headers.get("x-github-delivery");
     return handleTriggerEvent(env, triggered.data, deliveryId, body, noContent);
   }
-  if (event === "workflow_run") return handleWorkflowRun(env, url, body, noContent);
+  if (event === "workflow_run") return handleWorkflowRun(env, url, body, noContent, deadline);
   if (event !== "installation") return noContent;
   const delivery = GitHubInstallationEventSchema.safeParse(parseJson(new TextDecoder().decode(body)));
   if (!delivery.success) {
