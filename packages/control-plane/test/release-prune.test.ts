@@ -58,30 +58,20 @@ test("a published release deletes the artifacts that neither the newest five rel
   await sleep(5);
 
   const late = Date.now() + 2 * ARTIFACT_GRACE_MS;
-  assert.deepEqual(
-    (await pruneReleases(bucket, "0.2.0", JSON.stringify(current), Date.now(), RELEASES_KEPT)).deleted,
-    [],
-  );
-  assert.deepEqual((await pruneReleases(bucket, "0.2.0", JSON.stringify(current), late, RELEASES_KEPT)).deleted, []);
+  const publishes = async (manifest: ReleaseManifest, now: number) => {
+    const stored = JSON.stringify(manifest);
+    await bucket.put("current.json", stored);
+    return pruneReleases(bucket, manifest, stored, now, RELEASES_KEPT);
+  };
+  assert.deepEqual((await publishes(current, Date.now())).deleted, []);
+  assert.deepEqual((await publishes(current, late)).deleted, []);
 
   for (const version of ["0.3.0", "0.4.0", "0.5.0", "0.6.0"]) {
     await sleep(5);
-    await pruneReleases(
-      bucket,
-      version,
-      JSON.stringify({ ...current, releaseVersion: version }),
-      Date.now(),
-      RELEASES_KEPT,
-    );
+    await publishes({ ...current, releaseVersion: version }, Date.now());
   }
   await sleep(5);
-  const pruned = await pruneReleases(
-    bucket,
-    "0.7.0",
-    JSON.stringify({ ...current, releaseVersion: "0.7.0" }),
-    late,
-    RELEASES_KEPT,
-  );
+  const pruned = await publishes({ ...current, releaseVersion: "0.7.0" }, late);
   assert.deepEqual(pruned.deleted.map((object) => object.key).sort(), [
     `${imageDir}/${"7".repeat(64)}`,
     `${layerDir}/${"8".repeat(64)}`,
@@ -91,4 +81,37 @@ test("a published release deletes the artifacts that neither the newest five rel
   ]);
   assert.equal(await bucket.get(`${imageDir}/${"7".repeat(64)}`), null);
   assert.notEqual(await bucket.get(`${ociDir}/${"f".repeat(64)}`), null);
+});
+
+test("a release published while the prune runs makes that prune delete nothing", async () => {
+  const bucket = (await server.getWorker<{ RELEASES: PrunedBucket }>().getEnv()).RELEASES;
+  const current = CLAUDE_CODE_AMD64_RELEASE;
+  const [image] = current.images;
+  assert.ok(image);
+  const imageDir = `images/ClaudeCode/${image.harnessVersion}/amd64`;
+  await bucket.put(
+    `oci/ClaudeCode/${image.harnessVersion}/amd64/${"e".repeat(64)}`,
+    oci("a".repeat(64), "f".repeat(64)),
+  );
+  await bucket.put(`oci/base/amd64/${"5".repeat(64)}`, oci("a".repeat(64), "9".repeat(64)));
+  await bucket.put(`${imageDir}/${"4".repeat(64)}`, "image the next release reuses");
+  const stored = JSON.stringify(current);
+  await bucket.put("current.json", stored);
+  const racing: PrunedBucket = {
+    get: (key) => bucket.get(key),
+    put: (key, value) => bucket.put(key, value),
+    delete: (keys) => bucket.delete(keys),
+    list: async (options) => {
+      const listed = await bucket.list(options);
+      if (options.prefix === "images/") {
+        await bucket.put("current.json", JSON.stringify({ ...current, releaseVersion: "0.9.0" }));
+      }
+      return listed;
+    },
+  };
+
+  const pruned = await pruneReleases(racing, current, stored, Date.now() + 2 * ARTIFACT_GRACE_MS, 1);
+
+  assert.deepEqual(pruned.deleted, []);
+  assert.notEqual(await bucket.get(`${imageDir}/${"4".repeat(64)}`), null);
 });

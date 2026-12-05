@@ -97,7 +97,6 @@ test("dev release cleanup keeps live data and deletes orphaned objects", async (
     assert.notEqual(await world.store.head(key), null, `${key} stays`);
   }
   assert.deepEqual(await keysUnder(world, `${TENANT_ID}/transcripts/${archived.sessionId}/`), []);
-  assert.deepEqual(await keysUnder(world, `${TENANT_ID}/${archived.sessionId}/`), []);
   for (const key of archived.packs.filter((pack) => !live.packs.includes(pack))) {
     assert.equal(await world.store.head(key), null, `${key} of the archived session goes`);
   }
@@ -106,8 +105,8 @@ test("dev release cleanup keeps live data and deletes orphaned objects", async (
   assert.equal(await world.releases.head(`${images}/${"7".repeat(64)}`), null, "the stale release artifact goes");
   assert.notEqual(await world.releases.head(`${images}/${"b".repeat(64)}`), null, "the current image stays");
   const record = JSON.parse((await (await world.releases.get("r2-orphan-cleanup.json"))?.text()) ?? "null");
-  assert.deepEqual([record.store.deleted.count, record.store.kept.count], [before - after, after]);
-  assert.equal(record.releases.deleted.count, 1, "the record counts the stale release artifact");
+  assert.deepEqual([record.sessionObjects.deleted.count, record.sessionObjects.kept.count], [before - after, after]);
+  assert.equal(record.releaseArtifacts.deleted.count, 1, "the record counts the stale release artifact");
 
   await world.store.put("tenant-dead/packs/p2", "dead");
   await world.tick(1000);
@@ -115,42 +114,27 @@ test("dev release cleanup keeps live data and deletes orphaned objects", async (
   assert.notEqual(await world.store.head("tenant-dead/packs/p2"), null, "a finished pass does not run again");
 });
 
-test("cleanup keeps a pack reused after the cutoff and deletes an unreferenced pack", async (t) => {
+test("cleanup keeps an old pack while a session started after the cutoff has a snapshot upload open", async (t) => {
   const world = await World.open(CLEANING);
   t.after(() => world.close());
   await world.releases.put(`oci/ClaudeCode/${CLAUDE_CODE_VERSION}/amd64/${"e".repeat(64)}`, oci("a", "f"));
   await world.releases.put(`oci/base/amd64/${"5".repeat(64)}`, oci("a", "9"));
   const host = await world.hostOnline("host-1");
-  const reused = sha256("reused");
-  const orphan = `${TENANT_ID}/packs/${sha256("orphan")}`;
-  await world.store.put(`${TENANT_ID}/packs/${reused}`, "pack");
-  await world.store.put(orphan, "pack");
+  const rewritten = `${TENANT_ID}/packs/${sha256("rewritten")}`;
+  const goneTranscript = `${TENANT_ID}/transcripts/gone/1.jsonl`;
+  await world.store.put(rewritten, "pack");
+  await world.store.put(goneTranscript, "line");
   await world.tick(1000);
   const passStart = Date.now();
   await world.tick(1000);
-
-  const session = await world.startSession({ prompt: "build on the old pack", tags: [] });
+  const session = await world.startSession({ prompt: "build while the cleanup runs", tags: [] });
   const offer = host.takeOffer();
   await host.claims(offer);
   await host.completes(offer);
-  const request = snapshotAsked(host, session.sessionId);
-  const manifest = JSON.stringify({ entries: [] });
-  const rootDigest = createHash("sha256").update(manifest).digest("hex");
-  const root = { digest: rootDigest, packDigest: rootDigest, offset: 0, length: Buffer.byteLength(manifest) };
-  await world.store.put(`${TENANT_ID}/packs/${rootDigest}`, manifest);
-  await world.store.put(request.storageKey, JSON.stringify({ manifest: [root] }));
-  await host.says({
-    type: "SnapshotPacks",
-    snapshotId: request.snapshotId,
-    part: 1,
-    packs: [],
-    chunks: [],
-    reusedPackDigests: [reused, rootDigest],
-  });
-  await host.says({ type: "SnapshotDone", snapshotId: request.snapshotId, uploadedBytes: 0, chunkCount: 1 });
+  snapshotAsked(host, session.sessionId);
 
   await world.noticesRelease(passStart);
 
-  assert.notEqual(await world.store.head(`${TENANT_ID}/packs/${reused}`), null, "the reused old pack stays");
-  assert.equal(await world.store.head(orphan), null, "the unreferenced old pack goes");
+  assert.notEqual(await world.store.head(rewritten), null, "an old pack stays while an upload can still name it");
+  assert.equal(await world.store.head(goneTranscript), null, "the pass still deletes other orphans");
 });

@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { Env } from "./index";
 import { type OrphanPage, type OrphanTally, tallied } from "./orphan-cleanup.ts";
 import { pruneReleases, RELEASES_KEPT } from "./release-prune";
-import { CURRENT_RELEASE_KEY, readRelease } from "./releases";
+import { CURRENT_RELEASE_KEY, parseRelease } from "./releases";
 
 export const ORPHAN_CLEANUP_KEY = "r2-orphan-cleanup.json";
 
@@ -52,23 +52,29 @@ const cleanSessions = async (env: Env, passStart: number): Promise<OrphanTally> 
 
 export const noticeRelease = async (env: Env, bodies: unknown[], now: number): Promise<void> => {
   if (!bodies.map(keyOf).includes(CURRENT_RELEASE_KEY)) return;
-  const release = await readRelease(env.RELEASES, now);
-  if (release.kind === "Unpublished") {
+  const object = await env.RELEASES.get(CURRENT_RELEASE_KEY);
+  if (object === null) {
     throw new Error(`the release bucket announced ${CURRENT_RELEASE_KEY} and holds none; publish the release again`);
   }
-  if (release.kind === "Unreadable") throw new Error(`${release.detail}; publish the release again`);
+  const stored = await object.text();
+  const release = parseRelease(stored);
+  if (!release.ok) throw new Error(`${release.detail}; publish the release again`);
   const { releaseVersion } = release.manifest;
   const hosts = await enrolledHosts(env.DB);
   await Promise.all(hosts.map((hostId) => env.HOST.get(env.HOST.idFromName(hostId)).releasePublished(releaseVersion)));
   const cleaning = env.R2_ORPHAN_CLEANUP;
-  const pruned = await pruneReleases(env.RELEASES, releaseVersion, release.stored, now, cleaning ? 1 : RELEASES_KEPT);
+  const pruned = await pruneReleases(env.RELEASES, release.manifest, stored, now, cleaning ? 1 : RELEASES_KEPT);
   if (!cleaning || (await env.RELEASES.head(ORPHAN_CLEANUP_KEY)) !== null) return;
   const sessions = await cleanSessions(env, now);
   const record = {
     startedAt: new Date(now).toISOString(),
     finishedAt: new Date().toISOString(),
-    [env.R2_BUCKET_NAME]: sessions,
-    [env.RELEASES_BUCKET_NAME]: { deleted: tallied(pruned.deleted), kept: tallied(pruned.kept) },
+    sessionObjects: { bucket: env.R2_BUCKET_NAME, ...sessions },
+    releaseArtifacts: {
+      bucket: env.RELEASES_BUCKET_NAME,
+      deleted: tallied(pruned.deleted),
+      kept: tallied(pruned.kept),
+    },
   };
   console.log(`R2 orphan cleanup totals: ${JSON.stringify(record)}`);
   await env.RELEASES.put(ORPHAN_CLEANUP_KEY, JSON.stringify(record));
