@@ -27,7 +27,7 @@ const OciManifestSchema = z.object({
   layers: z.array(z.object({ digest: z.string() })),
 });
 
-type Listed = { key: string; uploaded: Date };
+type Listed = { key: string; size: number; uploaded: Date };
 
 export interface PrunedBucket {
   get(key: string): Promise<{ text(): Promise<string> } | null>;
@@ -96,12 +96,13 @@ const releasedKeys = async (bucket: PrunedBucket, released: Released): Promise<s
   ).flat(),
 ];
 
-const keptReleases = async (bucket: PrunedBucket): Promise<Released[]> => {
+const keptReleases = async (bucket: PrunedBucket, currentKey: string, releasesKept: number): Promise<Released[]> => {
   const history = (await listAll(bucket, RELEASE_HISTORY_PREFIX))
+    .filter((object) => object.key !== currentKey)
     .sort((a, b) => b.uploaded.getTime() - a.uploaded.getTime())
-    .slice(0, RELEASES_KEPT);
+    .slice(0, releasesKept - 1);
   const releases: Released[] = [];
-  for (const { key } of history) {
+  for (const key of [currentKey, ...history.map((object) => object.key)]) {
     const parsed = parseRelease(await textOf(bucket, key));
     if (!parsed.ok) throw new Error(`${key}: ${parsed.detail}`);
     releases.push(parsed.manifest);
@@ -117,20 +118,22 @@ export const pruneReleases = async (
   releaseVersion: string,
   stored: string,
   now: number,
-): Promise<string[]> => {
-  await bucket.put(`${RELEASE_HISTORY_PREFIX}${releaseVersion}.json`, stored);
-  const released = await keptReleases(bucket);
+  releasesKept: number,
+): Promise<{ deleted: Listed[]; kept: Listed[] }> => {
+  const currentKey = `${RELEASE_HISTORY_PREFIX}${releaseVersion}.json`;
+  await bucket.put(currentKey, stored);
+  const released = await keptReleases(bucket, currentKey, releasesKept);
   const kept = new Set((await Promise.all(released.map((each) => releasedKeys(bucket, each)))).flat());
   const artifacts = (await Promise.all(ARTIFACT_PREFIXES.map((prefix) => listAll(bucket, prefix)))).flat();
   for (const recipe of artifacts.filter((object) => object.key.includes("/recipes/"))) {
     const layer = ReleaseHarnessLayerSchema.parse(JSON.parse(await textOf(bucket, recipe.key)));
     if (kept.has(`${layerPrefix(layer)}/${layer.layerDigest}`)) kept.add(recipe.key);
   }
-  const dead = artifacts
-    .filter((object) => !kept.has(object.key) && now - object.uploaded.getTime() > ARTIFACT_GRACE_MS)
-    .map((object) => object.key);
-  for (let start = 0; start < dead.length; start += DELETE_BATCH) {
-    await bucket.delete(dead.slice(start, start + DELETE_BATCH));
+  const dead = (object: Listed): boolean =>
+    !kept.has(object.key) && now - object.uploaded.getTime() > ARTIFACT_GRACE_MS;
+  const deleted = artifacts.filter(dead);
+  for (let start = 0; start < deleted.length; start += DELETE_BATCH) {
+    await bucket.delete(deleted.slice(start, start + DELETE_BATCH).map((object) => object.key));
   }
-  return dead;
+  return { deleted, kept: artifacts.filter((object) => !dead(object)) };
 };

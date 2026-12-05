@@ -32,6 +32,7 @@ import {
   windowStart,
 } from "./limits.ts";
 import { meteredState } from "./metered-state.ts";
+import { cleanOrphanPage, type OrphanPage } from "./orphan-cleanup.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
 import type { WriteRateRefusal } from "./rate-limit.ts";
 import {
@@ -247,6 +248,11 @@ export class Tenant extends TenantConnectors {
 
   async alarm(): Promise<void> {
     await this.cleanPacks();
+  }
+
+  async cleanOrphans(passStart: number, startAfter: string): Promise<OrphanPage> {
+    await this.opened;
+    return cleanOrphanPage(this.ctx, this.env.STORE, this.tenantName(), passStart, startAfter);
   }
 
   private async openMeter(): Promise<void> {

@@ -31,6 +31,7 @@
   },
   "vars": {
     "R2_BUCKET_NAME": "tumpel-sessions",
+    "R2_ORPHAN_CLEANUP": false,
     "RELEASES_BUCKET_NAME": "tumpel-releases",
     "METRICS_DATASET": "tumpel_metrics",
     "GITHUB_API_ORIGIN": "https://api.github.com",
@@ -124,6 +125,7 @@
       },
       "vars": {
         "R2_BUCKET_NAME": "tumpel-sessions-dev",
+        "R2_ORPHAN_CLEANUP": true,
         "RELEASES_BUCKET_NAME": "tumpel-releases-dev",
         "METRICS_DATASET": "tumpel_metrics_dev",
         "GITHUB_API_ORIGIN": "https://api.github.com",

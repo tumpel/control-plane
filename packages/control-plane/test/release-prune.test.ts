@@ -3,7 +3,7 @@ import { after, before, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { createTestHarness, type TestHarness } from "wrangler";
-import { ARTIFACT_GRACE_MS, type PrunedBucket, pruneReleases } from "../src/release-prune.ts";
+import { ARTIFACT_GRACE_MS, type PrunedBucket, pruneReleases, RELEASES_KEPT } from "../src/release-prune.ts";
 import type { ReleaseManifest } from "../src/releases.ts";
 import { CLAUDE_CODE_AMD64_RELEASE } from "./release-fixture.ts";
 
@@ -58,16 +58,31 @@ test("a published release deletes the artifacts that neither the newest five rel
   await sleep(5);
 
   const late = Date.now() + 2 * ARTIFACT_GRACE_MS;
-  assert.deepEqual(await pruneReleases(bucket, "0.2.0", JSON.stringify(current), Date.now()), []);
-  assert.deepEqual(await pruneReleases(bucket, "0.2.0", JSON.stringify(current), late), []);
+  assert.deepEqual(
+    (await pruneReleases(bucket, "0.2.0", JSON.stringify(current), Date.now(), RELEASES_KEPT)).deleted,
+    [],
+  );
+  assert.deepEqual((await pruneReleases(bucket, "0.2.0", JSON.stringify(current), late, RELEASES_KEPT)).deleted, []);
 
   for (const version of ["0.3.0", "0.4.0", "0.5.0", "0.6.0"]) {
     await sleep(5);
-    await pruneReleases(bucket, version, JSON.stringify({ ...current, releaseVersion: version }), Date.now());
+    await pruneReleases(
+      bucket,
+      version,
+      JSON.stringify({ ...current, releaseVersion: version }),
+      Date.now(),
+      RELEASES_KEPT,
+    );
   }
   await sleep(5);
-  const dead = await pruneReleases(bucket, "0.7.0", JSON.stringify({ ...current, releaseVersion: "0.7.0" }), late);
-  assert.deepEqual(dead.sort(), [
+  const pruned = await pruneReleases(
+    bucket,
+    "0.7.0",
+    JSON.stringify({ ...current, releaseVersion: "0.7.0" }),
+    late,
+    RELEASES_KEPT,
+  );
+  assert.deepEqual(pruned.deleted.map((object) => object.key).sort(), [
     `${imageDir}/${"7".repeat(64)}`,
     `${layerDir}/${"8".repeat(64)}`,
     `${layerDir}/recipes/r8`,

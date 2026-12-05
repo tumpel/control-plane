@@ -530,6 +530,15 @@ export class World {
     return this.online(this.owner, name);
   }
 
+  async noticesRelease(passStart: number): Promise<void> {
+    const noticeRelease = await imported<(env: unknown, bodies: unknown[], now: number) => Promise<void>>(
+      "release-notices.ts",
+      "noticeRelease",
+    );
+    await noticeRelease(this.env, [{ object: { key: "current.json" } }], passStart);
+    await this.runtime.settle();
+  }
+
   async restartTenant(tenantId: string = TENANT_ID): Promise<void> {
     this.tenants.restart(tenantId);
     await this.runtime.settle();
