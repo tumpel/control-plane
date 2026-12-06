@@ -461,6 +461,10 @@ test("a turn's PUT and PATCH succeed while they keep the persona's secret set, c
     [await put({ connectorIds: [connectorId] }), "PUT connectorIds"],
     [await put({ files: [inlineFile("changed")] }), "PUT files"],
     [await put({ files: [] }), "PUT without files"],
+    [
+      await put({ files: files.map((file: { sizeBytes: number }) => ({ ...file, sizeBytes: file.sizeBytes + 1 })) }),
+      "PUT with another sizeBytes",
+    ],
   ] as const) {
     assert.equal(answered.status, 403, body);
     assert.match(ProblemSchema.parse(await answered.json()).detail, /only a person chooses which secrets/, body);

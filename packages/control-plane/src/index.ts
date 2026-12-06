@@ -417,7 +417,10 @@ type Bindings = { secretSetId?: string; connectorIds?: string[]; files?: Persona
 const sameSet = (left: readonly string[], right: readonly string[]): boolean =>
   [...left].sort().join("\n") === [...right].sort().join("\n");
 
-const fileKey = async (file: PersonaFileWrite): Promise<string> => `${file.path} ${(await decoded(file))?.digest}`;
+const fileKey = async (file: PersonaFileWrite): Promise<string> => {
+  const read = await decoded(file);
+  return `${file.path} ${read?.digest} ${read?.sizeBytes}`;
+};
 
 const turnBindings = async <T extends Bindings>(
   current: StoredPersona,
@@ -431,7 +434,7 @@ const turnBindings = async <T extends Bindings>(
     (files === undefined ||
       sameSet(
         await Promise.all(files.map(fileKey)),
-        current.files.map((file) => `${file.path} ${file.digest}`),
+        current.files.map((file) => `${file.path} ${file.digest} ${file.sizeBytes}`),
       ));
   if (kept) return { ok: true, change };
   return {
