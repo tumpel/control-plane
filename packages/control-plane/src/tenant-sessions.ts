@@ -2538,6 +2538,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
     const turn = this.ctx.storage.transactionSync(() => {
       this.insertNamedSession(session);
+      if (start.spineItem !== undefined) {
+        durableDb(this.ctx.storage, tenantSchema)
+          .insert(tenantSchema.sessionSpineItems)
+          .values({ sessionId: session.session_id, spineItem: start.spineItem })
+          .run();
+      }
       copyPersonaConnectors(this.ctx.storage.sql, session.session_id, session.persona_id);
       this.ctx.storage.sql.exec(
         "INSERT INTO session_box_memory (session_id, box_memory_mib) VALUES (?, ?)",
@@ -3656,6 +3662,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
         ? credential.variables
         : withOwnerTokens(credential.variables, owners.value, target);
     const variables = [...repositoryVariables, ...recallVariables];
+    const spine = durableDb(this.ctx.storage, tenantSchema)
+      .select({ spineItem: tenantSchema.sessionSpineItems.spineItem })
+      .from(tenantSchema.sessionSpineItems)
+      .where(eq(tenantSchema.sessionSpineItems.sessionId, session.session_id))
+      .get();
+    if (spine !== undefined) variables.push({ name: "RECALL_SPINE_ITEM", value: spine.spineItem });
     const identity = await this.commitIdentityOf(minted, source, secretSetId, this.secretSetName(session));
     if (identity.kind === "Refused") {
       await this.failTurn(tenantId, turnId, "RepositoryTokenRefused", identity.detail, iso(now));
