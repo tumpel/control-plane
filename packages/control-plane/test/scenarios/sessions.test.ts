@@ -676,6 +676,7 @@ suite("sessions", () => {
     assert.deepEqual(offer.credential.variables, [
       { name: "ANTHROPIC_API_KEY", value: PROVIDER_KEY },
       { name: "GITHUB_TOKEN", value: github },
+      { name: "RECALL_PROVIDER_SESSION_ID", value: started.session.sessionId },
     ]);
     assert.ok(Date.parse(offer.credential.expiresAt) > Date.now());
     assert.equal(offer.lastLineSeq, 0);
@@ -749,7 +750,7 @@ suite("sessions", () => {
           turn: turnId,
           host: hostId,
           boxId: offer.boxId,
-          variableNames: ["ANTHROPIC_API_KEY", "GITHUB_TOKEN"],
+          variableNames: ["ANTHROPIC_API_KEY", "GITHUB_TOKEN", "RECALL_PROVIDER_SESSION_ID"],
           repositoryCredentialSource: "SecretSet",
         },
       ],
@@ -3131,6 +3132,7 @@ test("a prebuild runs as a turn on a free host, its snapshot is its layer, and t
   assert.deepEqual(offer.credential.variables, [
     { name: "GITHUB_TOKEN", value: "installation-token" },
     { name: "GH_TOKEN", value: "installation-token" },
+    { name: "RECALL_PROVIDER_SESSION_ID", value: offer.sessionId },
   ]);
   assert.deepEqual({ files: offer.personaFiles, snapshots: offer.snapshots }, { files: [], snapshots: [] });
   const building = await getJson(`/v1/sessions/${offer.sessionId}`, SessionSchema);

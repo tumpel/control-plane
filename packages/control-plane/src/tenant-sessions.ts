@@ -3769,6 +3769,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .where(eq(tenantSchema.sessionSpineItems.sessionId, session.session_id))
       .get();
     if (spine !== undefined) variables.push({ name: "RECALL_SPINE_ITEM", value: spine.spineItem });
+    variables.push({ name: "RECALL_PROVIDER_SESSION_ID", value: session.session_id });
     const identity = await this.commitIdentityOf(minted, source, secretSetId, this.secretSetName(session));
     if (identity.kind === "Refused") {
       await this.failTurn(tenantId, turnId, "RepositoryTokenRefused", identity.detail, iso(now));
