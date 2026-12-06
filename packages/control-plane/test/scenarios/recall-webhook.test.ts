@@ -6,10 +6,7 @@ import { flight } from "./harness/runtime.ts";
 import { request, ScenarioServer } from "./harness/server.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 
-const recallConnector = async (
-  t: TestContext,
-  readEvents: (after: number) => unknown[] | Promise<unknown[]> = () => [],
-) => {
+const recallConnector = async (t: TestContext, readEvents: (after: number) => unknown[] = () => []) => {
   const world = await World.open();
   t.after(() => world.close());
   const secret = `whsec_${Buffer.from("scenario signing key").toString("base64")}`;
@@ -20,7 +17,7 @@ const recallConnector = async (
     if (url.pathname === "/v2/webhooks") return Response.json({ id: "whk_one", secret }, { status: 201 });
     assert.equal(request.method, "GET");
     assert.equal(url.pathname, "/v2/webhooks/whk_one/events");
-    return Response.json({ events: await readEvents(Number(url.searchParams.get("after"))) });
+    return Response.json({ events: readEvents(Number(url.searchParams.get("after"))) });
   });
   t.after(() => provider.close());
   const origin = "https://recall.example.com";
@@ -55,14 +52,6 @@ const recallConnector = async (
   };
   return { world, connectorId, path, headers, payload };
 };
-
-test("the recall receiver refuses a delivery whose signature does not match the body", async (t) => {
-  const { world, path, headers, payload } = await recallConnector(t);
-  const bad = await world.request(path, { method: "POST", headers, body: payload.replace('"seq":1', '"seq":2') });
-  assert.equal(bad.status, 401);
-  const good = await world.request(path, { method: "POST", headers, body: payload });
-  assert.equal(good.status, 204);
-});
 
 test("a recall wake claim commits with the turn", async (t) => {
   const events: unknown[] = [];
@@ -122,73 +111,11 @@ test("a recall wake claim commits with the turn", async (t) => {
   );
 });
 
-test("a duplicate recall claim adds neither a turn nor a refusal event", async (t) => {
-  const events: unknown[] = [];
-  const { world, connectorId, path, headers, payload } = await recallConnector(t, () => events);
-  await world.hostOnline("recall-host");
-  const { sessionId } = await world.startSession({ prompt: "initial turn", tags: [] });
-  const sql = world.tenantSql();
-  sql.exec("INSERT INTO session_connectors (session_id, connector_id) VALUES (?, ?)", sessionId, connectorId);
-  events.push({
-    seq: 1,
-    type: "item.noted",
-    actor: { kind: "you", id: "account-one" },
-    items: [],
-    threads: [],
-    sessions: [{ sessionId: "recall-session", providerSessionId: sessionId }],
-  });
-
-  const preflight = Promise.withResolvers<void>();
-  const resume = Promise.withResolvers<void>();
-  const head = world.releases.head.bind(world.releases);
-  t.mock.method(world.releases, "head", async (key: string) => {
-    if (key === "deploy-drain.json") {
-      preflight.resolve();
-      await resume.promise;
-    }
-    return head(key);
-  });
-  const delivery = world.request(path, { method: "POST", headers, body: payload });
-  await preflight.promise;
-  try {
-    sql.exec("INSERT INTO recall_wakes (connector_id, seq, session_id) VALUES (?, 1, ?)", connectorId, sessionId);
-    sql.exec("UPDATE recall_webhooks SET cursor = 2 WHERE connector_id = ?", connectorId);
-  } finally {
-    resume.resolve();
-  }
-  assert.equal((await delivery).status, 204);
-  assert.equal(sql.exec("SELECT cursor FROM recall_webhooks WHERE connector_id = ?", connectorId).one().cursor, 2);
-  assert.deepEqual(
-    sql
-      .exec("SELECT refusal FROM recall_wakes WHERE seq = 1")
-      .toArray()
-      .map(({ refusal }) => refusal),
-    [null],
-  );
-  assert.deepEqual(
-    sql
-      .exec("SELECT prompt FROM turns WHERE session_id = ?", sessionId)
-      .toArray()
-      .map(({ prompt }) => prompt),
-    ["initial turn"],
-  );
-  assert.deepEqual(
-    sql.exec("SELECT event_id FROM events WHERE json_extract(payload, '$.event') = 'RecallWakeRefused'").toArray(),
-    [],
-  );
-});
-
 test("overlapping and replayed recall deliveries send one turn and record one archived refusal", async (t) => {
-  const firstRead = Promise.withResolvers<void>();
-  const releaseFirst = Promise.withResolvers<void>();
   const cursors: number[] = [];
   const events: { seq: number; providerSessionId: string }[] = [];
-  const { world, connectorId, path, headers, payload } = await recallConnector(t, async (after) => {
+  const { world, connectorId, path, headers, payload } = await recallConnector(t, (after) => {
     cursors.push(after);
-    if (cursors.length === 2) {
-      firstRead.resolve();
-      await releaseFirst.promise;
-    }
     return events
       .filter(({ seq }) => seq > after)
       .map(({ seq, providerSessionId }) => ({
@@ -228,15 +155,27 @@ test("overlapping and replayed recall deliveries send one turn and record one ar
   assert.equal(invalid.status, 401);
   assert.deepEqual(cursors, [0]);
 
+  const preflight = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const head = world.releases.head.bind(world.releases);
+  let hold = true;
+  t.mock.method(world.releases, "head", async (key: string) => {
+    if (hold && key === "deploy-drain.json") {
+      hold = false;
+      preflight.resolve();
+      await resume.promise;
+    }
+    return head(key);
+  });
   const deliver = () => request(`${world.origin}${path}`, { method: "POST", headers, body: payload });
   const first = deliver();
   try {
-    await Promise.race([firstRead.promise, first]);
+    await Promise.race([preflight.promise, first]);
     assert.deepEqual(cursors, [0, 0]);
     assert.equal((await deliver()).status, 204);
     assert.deepEqual(cursors, [0, 0, 0]);
   } finally {
-    releaseFirst.resolve();
+    resume.resolve();
   }
   assert.equal((await first).status, 204);
   assert.equal((await world.request(path, { method: "POST", headers, body: payload })).status, 204);

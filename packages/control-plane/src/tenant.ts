@@ -13,7 +13,7 @@ import {
   TenantTierSchema,
 } from "@tumpel/schemas";
 import { eq } from "drizzle-orm";
-import { Webhook, type WebhookUnbrandedRequiredHeaders } from "standardwebhooks";
+import { Webhook, type WebhookUnbrandedRequiredHeaders, WebhookVerificationError } from "standardwebhooks";
 import type { z } from "zod";
 import type { ConfigWrite } from "./configs.ts";
 import { tenantLimits, tenants } from "./db/central-schema.ts";
@@ -36,6 +36,7 @@ import {
 import { meteredState } from "./metered-state.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
 import type { WriteRateRefusal } from "./rate-limit.ts";
+import { TenantRecallWebhooks } from "./recall-webhooks.ts";
 import {
   type MemberUpdate,
   memberWith,
@@ -58,7 +59,6 @@ import {
   type TenantRequest,
   type TenantResponse,
 } from "./tenant-api.ts";
-import { TenantConnectors } from "./tenant-connectors.ts";
 import { appendEvent, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, type StartRefusedBy, sealContext } from "./tenant-sessions";
@@ -223,7 +223,7 @@ type WriteWindow = { start: number; writes: number };
 
 const UNMETERED = new Set(["readUsage", "readLimits", "setLimits"]);
 
-export class Tenant extends TenantConnectors {
+export class Tenant extends TenantRecallWebhooks {
   private readonly cursors: { readonly rowsRead: number; readonly rowsWritten: number }[];
   private meter: UsageMeter | undefined;
   private tier: TenantTier;
@@ -418,8 +418,9 @@ export class Tenant extends TenantConnectors {
     const webhook = new Webhook(registered.secret);
     try {
       webhook.verify(body, headers, { jsonParse: false });
-    } catch {
-      return false;
+    } catch (error) {
+      if (error instanceof WebhookVerificationError) return false;
+      throw error;
     }
     await this.catchUpRecall(this.tenantName(), connectorId);
     await this.meterUsage(null);
