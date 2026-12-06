@@ -746,7 +746,7 @@ const firstAtOrAbove = (sorted: string[], key: string): number => {
 
 export class R2Bucket {
   private readonly objects: Map<string, Stored>;
-  private readonly keys: string[];
+  private keys: string[];
 
   constructor(copy: [string, Stored][] = []) {
     this.objects = new Map(copy);
@@ -802,9 +802,9 @@ export class R2Bucket {
 
   async delete(keys: string | string[]): Promise<void> {
     for (const key of Array.isArray(keys) ? keys : [keys]) this.fails("delete", key);
-    for (const key of Array.isArray(keys) ? keys : [keys]) {
-      if (this.objects.delete(key)) this.keys.splice(firstAtOrAbove(this.keys, key), 1);
-    }
+    const gone = new Set(Array.isArray(keys) ? keys : [keys]);
+    for (const key of gone) this.objects.delete(key);
+    this.keys = this.keys.filter((key) => !gone.has(key));
   }
 
   async list(options?: {

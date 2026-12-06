@@ -57,7 +57,8 @@ const WORST_CI_CHILD_MS = 40.7;
 export const COLD_CHILD_BUDGET_MS = Math.ceil((WORST_CI_CHILD_MS * 1.25) / 5) * 5;
 
 setFlagsFromString("--expose-gc");
-const collectGarbage = runInNewContext("gc") as () => void;
+const gc = runInNewContext("gc") as (options: { type: "minor" }) => void;
+const collectYoungGarbage = (): void => gc({ type: "minor" });
 
 const cpuMs = (): number => {
   const { user, system } = process.cpuUsage();
@@ -533,7 +534,7 @@ export class World {
   }
 
   private async coldMs(step: () => Promise<unknown>): Promise<number> {
-    collectGarbage();
+    collectYoungGarbage();
     const started = cpuMs();
     await step();
     const elapsed = cpuMs() - started;
