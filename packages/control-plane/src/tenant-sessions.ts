@@ -697,7 +697,7 @@ const turnState = (row: TurnRow, stale: StaleHosts): Record<string, unknown> => 
   return { state: row.state };
 };
 
-const toTurn = (tenantId: string, row: TurnRow, image: TurnImage | null, stale: StaleHosts): Turn =>
+const toTurn = (tenantId: string, row: Omit<TurnRow, "offer_sent">, image: TurnImage | null, stale: StaleHosts): Turn =>
   TurnSchema.parse({
     turnId: row.turn_id,
     tenantId,
