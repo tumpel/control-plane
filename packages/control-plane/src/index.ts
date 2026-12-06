@@ -672,7 +672,26 @@ const handlePersona = async (request: Request, url: URL, env: Env): Promise<Resp
     if (current === null) return personaNotFound(personaId);
     const patched = await patchFiles(env.STORE, caller.tenantId, current.files, body.value, "personas.patchFile");
     if (!patched.ok) return problem(patched.status, patched.problem);
-    return updatePersona(env, caller, current, { ...current, files: patched.files }, "personas.patchFile");
+    const write = await personaWrite(env, caller, { ...current, files: patched.files }, "personas.patchFile", false);
+    if (!write.ok) return write.response;
+    const { written } = await tenant.call("patchPersonaFiles", {
+      tenantId: caller.tenantId,
+      personaId,
+      expectedFiles: current.files,
+      files: write.value.files,
+      now: Date.now(),
+    });
+    if (!written.ok) {
+      return problem(409, {
+        code: "Conflict",
+        title: "Persona files changed",
+        detail: `personas.patchFile read the files of persona ${personaId}, and another write changed them before this patch was stored`,
+        fix: "Send the file patch again",
+      });
+    }
+    return written.value === null
+      ? personaNotFound(personaId)
+      : json(await readPersona(env, written.value, Date.now()));
   }
   if (request.method === "PUT") {
     const body = await personaBody(request, PersonaUpdateSchema, "personas.update");

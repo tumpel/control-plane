@@ -455,6 +455,9 @@ export class Tenant extends TenantConnectors {
     patchPersona: ({ tenantId, personaId, patch, now }) => ({
       written: this.patchPersona(tenantId, personaId, patch, now),
     }),
+    patchPersonaFiles: ({ tenantId, personaId, expectedFiles, files, now }) => ({
+      written: this.patchPersonaFiles(tenantId, personaId, expectedFiles, files, now),
+    }),
     deletePersona: async ({ tenantId, personaId }) => ({ deleted: await this.deletePersona(tenantId, personaId) }),
     open: ({ tenantId, now }) => {
       this.open(tenantId, now);
@@ -947,6 +950,26 @@ export class Tenant extends TenantConnectors {
     );
     if (!written.ok) return written;
     return { ok: true, value: written.value ? this.getPersona(tenantId, personaId) : null };
+  }
+
+  protected patchPersonaFiles(
+    tenantId: string,
+    personaId: string,
+    expectedFiles: readonly StoredFile[],
+    files: readonly StoredFile[],
+    now: number,
+  ): { ok: true; value: StoredPersona | null } | { ok: false; reason: "FilesChanged" } {
+    const sql = this.ctx.storage.sql;
+    const key = (held: readonly StoredFile[]) =>
+      JSON.stringify(held.map(({ path, digest, sizeBytes }) => [path, digest, sizeBytes]).sort());
+    return this.ctx.storage.transactionSync(() => {
+      const current = this.getPersona(tenantId, personaId);
+      if (current === null) return { ok: true, value: null };
+      if (key(current.files) !== key(expectedFiles)) return { ok: false, reason: "FilesChanged" };
+      sql.exec("UPDATE personas SET updated_at = ? WHERE tenant_id = ? AND persona_id = ?", now, tenantId, personaId);
+      this.writeFiles(personaId, files, now);
+      return { ok: true, value: this.getPersona(tenantId, personaId) };
+    });
   }
 
   protected async deletePersona(tenantId: string, personaId: string): Promise<PersonaDeleted> {
