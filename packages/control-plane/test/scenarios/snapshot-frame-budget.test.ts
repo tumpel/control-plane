@@ -51,8 +51,9 @@ test("a host of the tenant gets the restore URLs of a 200000-chunk snapshot with
       hostId: host.hostId,
       message: { type: "RestoreChunks", turnId: offer.turnId, part: at + 1, chunks: part },
     };
-    spent.push(await world.computeMs("hostMessage", input));
-    const { reply } = RestoreReplySchema.parse(await world.call("hostMessage", input));
+    const { result, ms } = await world.computeMs("hostMessage", input);
+    spent.push(ms);
+    const { reply } = RestoreReplySchema.parse(result);
     const packs = [...new Set(part.map((chunk) => chunk.packDigest))].filter((packDigest) => packDigest !== lost);
     assert.deepEqual(
       reply.packs.map((pack) => pack.packDigest),
@@ -87,7 +88,7 @@ test("a chunk ask after a restart stays inside the budget, whatever the size of 
   const request = z.object({ snapshotId: z.string() }).parse(host.received("SnapshotRequest").at(-1));
 
   await world.restartTenant();
-  const ms = await world.computeMs("hostMessage", {
+  const { result, ms } = await world.computeMs("hostMessage", {
     tenantId: TENANT_ID,
     hostId: host.hostId,
     message: {
@@ -98,12 +99,17 @@ test("a chunk ask after a restart stays inside the budget, whatever the size of 
     },
   });
   console.log(`${ms.toFixed(2)} ms for the first chunk ask after a restart`);
+  assert.deepEqual(z.object({ reply: z.unknown() }).parse(result).reply, {
+    type: "SnapshotChunksHeld",
+    snapshotId: request.snapshotId,
+    part: 1,
+    held: [],
+  });
   assert.ok(ms <= BUDGET_MS, `the first chunk ask after a restart took ${ms.toFixed(2)} ms`);
 });
 
 const MIB = 1_048_576;
 const CHUNKS_PER_PACK = 16;
-const R2_LATENCY_MS = 25;
 const MAX_INDEX_BYTES = 3_014_672;
 
 const ChunkCheckReplySchema = z.object({
@@ -169,7 +175,6 @@ for (const entries of [2_098, 32_768, 65_536]) {
     const asked = [...held.slice(0, 30), ...unheld, ...held.slice(30)];
 
     await world.restartTenant();
-    world.store.latencyMs = R2_LATENCY_MS;
     const input = {
       tenantId: TENANT_ID,
       hostId: host.hostId,
@@ -181,13 +186,11 @@ for (const entries of [2_098, 32_768, 65_536]) {
       },
     };
     const gets = world.store.gets;
-    const started = performance.now();
-    const cpu = await world.computeMs("hostMessage", input);
-    const wall = performance.now() - started;
+    const { result, ms: cpu } = await world.computeMs("hostMessage", input);
     assert.equal(world.store.gets - gets, 1, "one GET of the whole .idx");
-    console.log(`${entries} entries: ${cpu.toFixed(2)} ms CPU, ${wall.toFixed(2)} ms wall, cold`);
+    console.log(`${entries} entries: ${cpu.toFixed(2)} ms CPU, cold`);
     assert.ok(cpu <= BUDGET_MS, `the first chunk check after a restart took ${cpu.toFixed(2)} ms`);
-    const { reply } = ChunkCheckReplySchema.parse(await world.call("hostMessage", input));
+    const { reply } = ChunkCheckReplySchema.parse(result);
     assert.deepEqual(reply, { type: "SnapshotChunkCheckHeld", snapshotId: request.snapshotId, check: 1, held });
   });
 }

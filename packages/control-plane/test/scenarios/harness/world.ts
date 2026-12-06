@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { register } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock } from "node:test";
 import { fileURLToPath } from "node:url";
-import { serialize } from "node:v8";
+import { serialize, setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import {
   DeviceAuthorizationSchema,
   DeviceTokenSchema,
@@ -33,7 +34,6 @@ import { GitHubStub, installApp } from "./github.ts";
 import {
   D1Database,
   flight,
-  ioClock,
   migratedDatabase,
   type Namespace,
   R2Bucket,
@@ -53,6 +53,17 @@ register("./hooks.mjs", import.meta.url);
 
 const SOURCE = new URL("../../../src/", import.meta.url);
 const BUDGET_CHILD = fileURLToPath(new URL("./budget-child.ts", import.meta.url));
+const WORST_CI_CHILD_MS = 40.7;
+export const COLD_CHILD_BUDGET_MS = Math.ceil((WORST_CI_CHILD_MS * 1.25) / 5) * 5;
+
+setFlagsFromString("--expose-gc");
+const gc = runInNewContext("gc") as (options: { type: "minor" }) => void;
+const collectYoungGarbage = (): void => gc({ type: "minor" });
+
+const cpuMs = (): number => {
+  const { user, system } = process.cpuUsage();
+  return (user + system) / 1000;
+};
 
 export type BudgetCase =
   | { kind: "Operation"; operation: string; input: unknown }
@@ -155,6 +166,7 @@ export class World {
   readonly releases = new R2Bucket();
   readonly db = new D1Database(migratedDatabase(MIGRATIONS));
   private readonly hosts = new Map<string, Supervisor>();
+  private readonly seedDirectories: string[] = [];
   private readonly dispatcher = new Agent();
   readonly dataPoints: { blobs?: string[]; doubles?: number[]; indexes?: string[] }[] = [];
   private api!: TenantApi;
@@ -217,11 +229,11 @@ export class World {
       RELEASES: this.releases,
       HOST: this.runtime.namespace(HostChannel, () => env),
       EVENTS: this.runtime.namespace(EventChannel, () => env),
-      WEBHOOKS:
-        options.webhookSenders === "Running" ? this.runtime.namespace(WebhookSender, () => env, true) : unreachable(),
+      WEBHOOKS: options.webhookSenders === "Running" ? this.runtime.namespace(WebhookSender, () => env) : unreachable(),
       TENANT_METRICS: this.runtime.namespace(TenantMetrics, () => env),
       METRICS: { writeDataPoint: (point: World["dataPoints"][number]) => this.dataPoints.push(point) },
       METRICS_DATASET: "tumpel_metrics_scenario",
+      OPENROUTER_ORIGIN: "https://openrouter.scenario.test",
       TUMPEL_SETTINGS: SETTINGS,
       SECRETS_KEK: Buffer.alloc(32, 7).toString("base64"),
       R2_BUCKET_NAME: "store",
@@ -233,7 +245,6 @@ export class World {
       RELEASES_SECRET_ACCESS_KEY: "scenario",
       API_ORIGIN: "https://api.scenario.test",
       GITHUB_API_ORIGIN: this.github.origin,
-      OPENROUTER_ORIGIN: "https://openrouter.scenario.test",
       ACCESS_ISSUER: this.access.issuer,
       ACCESS_AUD: ACCESS_AUDIENCE,
       VAPID_PRIVATE_KEY:
@@ -523,15 +534,17 @@ export class World {
     return supervisor;
   }
 
-  async computeMs(operation: string, input: unknown): Promise<number> {
-    const spent = ioClock.spentMs;
-    const started = performance.now();
-    await this.api.call(operation, input).catch((error: unknown) => {
-      if (error instanceof Error && /as invalid:/.test(error.message)) throw error;
-    });
-    const elapsed = performance.now() - started - (ioClock.spentMs - spent);
+  private async coldMs<T>(step: () => Promise<T>): Promise<{ result: T; ms: number }> {
+    collectYoungGarbage();
+    const started = cpuMs();
+    const result = await step();
+    const ms = cpuMs() - started;
     await this.runtime.settle();
-    return elapsed;
+    return { result, ms };
+  }
+
+  computeMs(operation: string, input: unknown): Promise<{ result: unknown; ms: number }> {
+    return this.coldMs(() => this.api.call(operation, input));
   }
 
   async seeded(): Promise<string> {
@@ -542,6 +555,7 @@ export class World {
       ),
     );
     const directory = mkdtempSync(join(tmpdir(), "budget-"));
+    this.seedDirectories.push(directory);
     const db = join(directory, "central.sqlite");
     this.db.sql.db.exec(`VACUUM INTO '${db}'`);
     const seeded: Seeded = {
@@ -557,7 +571,7 @@ export class World {
     return path;
   }
 
-  childMs(seeded: string, budgetCase: BudgetCase): number | null {
+  childRun(seeded: string, budgetCase: BudgetCase): { ms: number | null; result?: unknown } {
     const output = execFileSync(
       process.execPath,
       ["--single-threaded", BUDGET_CHILD, seeded, JSON.stringify(budgetCase)],
@@ -566,34 +580,56 @@ export class World {
         maxBuffer: 64 * 1024 * 1024,
       },
     );
-    return z.object({ ms: z.number().nullable() }).parse(JSON.parse(output.trim().split("\n").at(-1) ?? "")).ms;
+    return z
+      .object({ ms: z.number().nullable(), result: z.unknown().optional() })
+      .parse(JSON.parse(output.trim().split("\n").at(-1) ?? ""));
+  }
+
+  childCleanupStepMs(seeded: string, step: number): number | null {
+    return this.childRun(seeded, { kind: "CleanupStep", step }).ms;
   }
 
   childCleanupSteps(seeded: string): number[] {
     const steps: number[] = [];
-    for (let ms = this.childMs(seeded, { kind: "CleanupStep", step: 1 }); ms !== null; ) {
+    for (let ms = this.childCleanupStepMs(seeded, 1); ms !== null; ) {
       steps.push(ms);
-      ms = this.childMs(seeded, { kind: "CleanupStep", step: steps.length + 1 });
+      ms = this.childCleanupStepMs(seeded, steps.length + 1);
     }
     return steps;
   }
 
-  async alarmStep(tenantId: string = TENANT_ID): Promise<number | null> {
+  private async dueAlarm(tenantId: string): Promise<(() => Promise<void>) | null> {
     const { object, ctx } = this.tenants.instance(tenantId);
     const at = ctx.storage.alarmAt;
     if (at === null || at > Date.now()) return null;
     ctx.storage.alarmAt = null;
     await ctx.unblocked();
-    const spent = ioClock.spentMs;
-    const started = performance.now();
-    await (object as unknown as { alarm(): Promise<void> }).alarm();
-    const elapsed = performance.now() - started - (ioClock.spentMs - spent);
+    return () => (object as unknown as { alarm(): Promise<void> }).alarm();
+  }
+
+  async alarmStep(tenantId: string = TENANT_ID): Promise<boolean> {
+    const alarm = await this.dueAlarm(tenantId);
+    if (alarm === null) return false;
+    await alarm();
     await this.runtime.settle();
-    return elapsed;
+    return true;
+  }
+
+  async alarmStepMs(tenantId: string = TENANT_ID): Promise<number | null> {
+    const alarm = await this.dueAlarm(tenantId);
+    return alarm === null ? null : (await this.coldMs(alarm)).ms;
   }
 
   hostOnline(name: string): Promise<Host> {
     return this.online(this.owner, name);
+  }
+
+  async hostRecords(): Promise<HostRecord[]> {
+    const listHostRecords = await imported<(env: unknown, tenantId: string) => Promise<HostRecord[]>>(
+      "hosts.ts",
+      "listHostRecords",
+    );
+    return listHostRecords(this.env, TENANT_ID);
   }
 
   async restartTenant(tenantId: string = TENANT_ID): Promise<void> {
@@ -818,6 +854,7 @@ export class World {
     const faults = flight.faults;
     flight.reset();
     this.runtime.close();
+    for (const directory of this.seedDirectories) rmSync(directory, { recursive: true });
     assert.deepEqual(faults, [], "a Durable Object or the Worker threw during the scenario");
   }
 }
