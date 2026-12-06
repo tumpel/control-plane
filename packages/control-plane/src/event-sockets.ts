@@ -1,4 +1,4 @@
-import { type EventPageSchema, TenantEventTypeSchema } from "@tumpel/schemas";
+import { type EventPageSchema, EventsReadySchema, TenantEventTypeSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { type ListEventsInput, type Listed, type NewTenantEvent, PAGE_SIZE } from "./tenant-events.ts";
 
@@ -8,6 +8,7 @@ export const SubscriptionSchema = z.object({
   events: z.array(TenantEventTypeSchema),
   sessionId: z.string().nullable(),
   triggerId: z.string().nullable().default(null),
+  transcripts: z.boolean().default(false),
 });
 export type Subscription = z.infer<typeof SubscriptionSchema>;
 
@@ -22,16 +23,19 @@ export const acceptEventSocket = (
   ctx: Pick<DurableObjectState, "acceptWebSocket">,
   subscription: Subscription,
   page: EventPage,
-): WebSocket => {
+): { client: WebSocket; server: WebSocket } => {
   const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
   ctx.acceptWebSocket(server);
   for (const event of page.events) server.send(JSON.stringify(event));
   subscription.cursor = Math.max(subscription.cursor, page.lastEventId);
   server.serializeAttachment(subscription);
-  return client;
+  return { client, server };
 };
 
-export function* pendingEvents(webSockets: readonly WebSocket[]): Generator<ListEventsInput, void, Listed> {
+export function* pendingEvents(
+  webSockets: readonly WebSocket[],
+  opening?: WebSocket,
+): Generator<ListEventsInput, void, Listed> {
   const sockets = webSockets.filter((socket) => socket.readyState === WebSocket.READY_STATE_OPEN);
   const subscriptions = sockets.map((socket) => SubscriptionSchema.parse(socket.deserializeAttachment()));
   const [first] = subscriptions;
@@ -60,12 +64,21 @@ export function* pendingEvents(webSockets: readonly WebSocket[]): Generator<List
       socket.serializeAttachment(subscription);
     });
     cursor = listed.page.lastEventId;
-    if (listed.page.events.length < PAGE_SIZE) return;
+    if (listed.page.events.length < PAGE_SIZE) break;
+  }
+  if (opening === undefined) return;
+  const subscription = subscriptions[sockets.indexOf(opening)];
+  if (subscription?.transcripts) {
+    opening.send(JSON.stringify(EventsReadySchema.parse({ event: "EventsReady", lastEventId: subscription.cursor })));
   }
 }
 
-export const deliverEvents = (sockets: readonly WebSocket[], listEvents: (input: ListEventsInput) => Listed): void => {
-  const pending = pendingEvents(sockets);
+export const deliverEvents = (
+  sockets: readonly WebSocket[],
+  listEvents: (input: ListEventsInput) => Listed,
+  opening?: WebSocket,
+): void => {
+  const pending = pendingEvents(sockets, opening);
   for (let next = pending.next(); !next.done; ) {
     next = pending.next(listEvents(next.value));
   }

@@ -41,8 +41,8 @@ export class EventChannel extends DurableObject<Env> {
       triggerId: subscription.triggerId,
     });
     if (listed.kind === "CursorExpired") return eventCursorExpired(subscription.cursor, listed.oldestEventId);
-    const client = acceptEventSocket(this.ctx, subscription, listed.page);
-    await this.deliver();
+    const { client, server } = acceptEventSocket(this.ctx, subscription, listed.page);
+    await this.deliver(server);
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -58,9 +58,9 @@ export class EventChannel extends DurableObject<Env> {
     socket.close(code, reason);
   }
 
-  private deliver(): Promise<void> {
+  private deliver(opening?: WebSocket): Promise<void> {
     const send = async (): Promise<void> => {
-      const pending = pendingEvents(this.ctx.getWebSockets());
+      const pending = pendingEvents(this.ctx.getWebSockets(), opening);
       for (let next = pending.next(); !next.done; ) {
         const { listed } = await tenantApi(this.env.TENANT, next.value.tenantId).call("listEvents", next.value);
         next = pending.next(listed);
