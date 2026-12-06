@@ -62,7 +62,7 @@ const refused = (title: string, detail: string, fix: string): Checked => ({
   problem: { code: "InvalidRequest", title, detail, fix },
 });
 
-export const decoded = async (write: PersonaFileWrite): Promise<CheckedFile | null> => {
+const decoded = async (write: PersonaFileWrite): Promise<CheckedFile | null> => {
   if (write.source === "Stored") {
     return { path: write.path, digest: write.digest, sizeBytes: write.sizeBytes, bytes: null };
   }

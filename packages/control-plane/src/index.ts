@@ -208,15 +208,7 @@ import {
   SIGN_UP_PATH,
   wantsHtml,
 } from "./pages";
-import {
-  decoded,
-  type PersonaFileWrite,
-  patchFiles,
-  personaFileKey,
-  readPersona,
-  type StoredPersona,
-  UPLOAD_TTL_SECONDS,
-} from "./persona-files";
+import { patchFiles, personaFileKey, readPersona, type StoredPersona, UPLOAD_TTL_SECONDS } from "./persona-files";
 import { handlePrebuildTemplates } from "./prebuild-templates.ts";
 import { handlePrebuilds } from "./prebuilds";
 import { type SignerEnv, signerOf } from "./presign";
@@ -228,7 +220,7 @@ import { keyPrefixMismatch, type UnreadableSecretSet, unreadableSecretSet } from
 import { handleSessions } from "./sessions";
 import { settingsOf } from "./settings";
 import { handleSubscriptions } from "./subscriptions.ts";
-import type { PersonaWrite, Tenant } from "./tenant";
+import type { PersonaPatch, PersonaWrite, Tenant } from "./tenant";
 import { tenantApi } from "./tenant-api.ts";
 import type { TenantMetrics } from "./tenant-metrics";
 import { handleTriggers } from "./triggers.ts";
@@ -385,6 +377,7 @@ const TURN_WRITES: readonly (readonly [string, RegExp])[] = [
   ["PUT", PERSONA_ROUTE],
   ["PATCH", PERSONA_ROUTE],
   ["DELETE", PERSONA_ROUTE],
+  ["POST", /^\/v1\/personas\/[^/]+\/file-patches$/],
   ["POST", /^\/v1\/tenant-config\/plan$/],
   ["POST", /^\/v1\/prebuilds\/preview$/],
 ];
@@ -410,40 +403,30 @@ const turnRefusal = (caller: Caller, request: Request): Response | null => {
   if (turnAllowed(request, pathname)) return null;
   return personOnly(
     `${request.method} ${pathname}`,
-    "only a person administers the tenant, its hosts, members, connections, sign-ins and secrets, writes a persona's files, and deletes a session",
+    "only a person administers the tenant, its hosts, members, connections, sign-ins and secrets, and deletes a session",
   );
 };
 
-type Bindings = { secretSetId?: string; connectorIds?: string[]; files?: PersonaFileWrite[] };
+type Bindings = { secretSetId?: string; connectorIds?: string[] };
 
 const sameSet = (left: readonly string[], right: readonly string[]): boolean =>
   [...left].sort().join("\n") === [...right].sort().join("\n");
 
-const fileKey = async (file: PersonaFileWrite): Promise<string> => {
-  const read = await decoded(file);
-  return `${file.path} ${read?.digest} ${read?.sizeBytes}`;
-};
-
-const turnBindings = async <T extends Bindings>(
+const turnBindings = <T extends Bindings>(
   current: StoredPersona,
   body: T,
   operation: string,
-): Promise<{ ok: true; change: Omit<T, keyof Bindings> } | { ok: false; response: Response }> => {
-  const { secretSetId, connectorIds, files, ...change } = body;
+): { ok: true; change: Omit<T, keyof Bindings> } | { ok: false; response: Response } => {
+  const { secretSetId, connectorIds, ...change } = body;
   const kept =
     (secretSetId === undefined || secretSetId === current.secretSetId) &&
-    (connectorIds === undefined || sameSet(connectorIds, current.connectorIds)) &&
-    (files === undefined ||
-      sameSet(
-        await Promise.all(files.map(fileKey)),
-        current.files.map((file) => `${file.path} ${file.digest} ${file.sizeBytes}`),
-      ));
+    (connectorIds === undefined || sameSet(connectorIds, current.connectorIds));
   if (kept) return { ok: true, change };
   return {
     ok: false,
     response: personOnly(
-      `${operation} that changes the persona's secret set, connectors or files`,
-      "only a person chooses which secrets, connectors and files a persona's sessions receive",
+      `${operation} that changes the persona's secret set or connectors`,
+      "only a person chooses which secrets and connectors a persona's sessions receive",
     ),
   };
 };
@@ -786,16 +769,23 @@ const handlePersona = async (request: Request, url: URL, env: Env): Promise<Resp
     const current = await read();
     if (current === null) return personaNotFound(personaId);
     if (caller.origin.kind !== "Turn") return updatePersona(env, caller, current, body.value, "personas.update");
-    const kept = await turnBindings(current, body.value, "personas.update");
+    const kept = turnBindings(current, body.value, "personas.update");
     if (!kept.ok) return kept.response;
-    const { name, boxMemoryMib, boxDiskMib, boxRetention, tumpelMcp } = kept.change;
-    return patchPersona(env, caller, current, "personas.update", {
-      name,
-      boxMemoryMib: boxMemoryMib ?? BoxMemoryLimit.DefaultMib,
-      boxDiskMib: boxDiskMib ?? BoxDiskLimit.DefaultMib,
-      boxRetention: boxRetention ?? "Auto",
-      tumpelMcp: tumpelMcp ?? false,
-    });
+    const write = await personaWrite(
+      env,
+      caller,
+      {
+        ...kept.change,
+        harness: current.harness,
+        secretSetId: current.secretSetId,
+        connectorIds: current.connectorIds,
+      },
+      "personas.update",
+      false,
+    );
+    if (!write.ok) return write.response;
+    const { harness: _fixed, secretSetId: _secretSet, connectorIds: _connectors, ...change } = write.value;
+    return patchPersona(env, caller, current, "personas.update", change);
   }
   const persona = await read();
   return persona === null ? personaNotFound(personaId) : json(await readPersona(env, persona, Date.now()));
@@ -830,7 +820,7 @@ const patchPersona = async (
   caller: Caller,
   current: StoredPersona,
   operation: string,
-  patch: z.infer<typeof PersonaPatchSchema>,
+  patch: PersonaPatch,
 ): Promise<Response> => {
   const { personaId } = current;
   const { written } = await tenantApi(env.TENANT, caller.tenantId).call("patchPersona", {
@@ -859,7 +849,7 @@ const handlePersonaPatch = async (request: Request, url: URL, env: Env): Promise
   const { persona: current } = await tenant.call("getPersona", { tenantId: caller.tenantId, personaId });
   if (current === null) return personaNotFound(personaId);
   if (caller.origin.kind === "Turn") {
-    const kept = await turnBindings(current, patch, "personas.patch");
+    const kept = turnBindings(current, patch, "personas.patch");
     return kept.ok ? patchPersona(env, caller, current, "personas.patch", kept.change) : kept.response;
   }
   if (patch.connectorIds !== undefined) {
