@@ -22,6 +22,7 @@ import {
   type StartedSessionSchema,
   type SteerSchema,
   StopFailureSchema,
+  type TranscriptCursorResultSchema,
   TranscriptLineSchema,
   TurnCredentialRefusedSchema,
   TurnFailedEventSchema,
@@ -141,7 +142,7 @@ import {
 } from "./snapshot-manifests.ts";
 import { STEER_CONNECTOR_ID, STEER_SETTINGS_PATH, steerSettings } from "./steer.ts";
 import { clearSupersededFailure, forgetSupervisorUpdates, type SupervisorUpdateMessage } from "./supervisor-updates";
-import type { TenantInput, TenantResult } from "./tenant-api.ts";
+import type { TenantInput } from "./tenant-api.ts";
 import { appendEvent, type NewTenantEvent } from "./tenant-events.ts";
 import {
   chunkKey,
@@ -270,6 +271,8 @@ export type Archive =
   | { kind: "NotStopped"; state: SessionState };
 
 export type SessionDeleted = { kind: "Deleted"; triggerIds: string[] } | Exclude<Archive, { kind: "Archived" }>;
+
+export type TranscriptCursor = NonNullable<z.infer<typeof TranscriptCursorResultSchema>["cursor"]>;
 
 type UnheldTurnRow = { turn_id: string; state: string; offer_sent: number; unheld_heartbeats: number };
 
@@ -3503,9 +3506,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     sessionId: string,
     after: number,
     turnId: string | null,
-  ): Promise<TenantResult<"transcriptCursor">> {
+  ): Promise<TranscriptCursor | null> {
     const session = this.sessionRow(sessionId);
-    if (session === null) return { cursor: null };
+    if (session === null) return null;
     const turns = this.turnRows(sessionId);
     const index = turnId === null ? -1 : turns.findIndex((turn) => turn.turn_id === turnId);
     const read = turnId === null ? turns : turns.slice(index, index + 1);
@@ -3513,23 +3516,21 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const tail = running === undefined ? null : await this.runningTail(tenantId, running);
     const before = turns.slice(0, Math.max(index, 0)).reduce((lines, turn) => lines + turn.line_count, 0);
     const ended = turnId === null ? session.last_line_seq : before + (read[0]?.line_count ?? 0);
+    const start = Math.max(after, before);
     const known = {
       sessionState: SessionStateSchema.parse(session.state),
       harness: HarnessSchema.parse(session.harness),
+      start,
       lastLineSeq: tail?.last ?? ended,
       inFlight: read.some((turn) => IN_FLIGHT.includes(turn.state)),
     };
-    const start = Math.max(after, before);
     const chunk =
       read.length === 0 || start >= known.lastLineSeq
         ? null
         : await firstChunkAfter(this.env.STORE, transcriptPrefix(tenantId, sessionId), start);
     if (chunk !== null && (turnId === null || chunk.turnId === turnId))
-      return {
-        start,
-        cursor: { ...known, kind: "Chunk", storageKey: chunk.storageKey, range: { offset: 0, length: chunk.size } },
-      };
-    return { start, cursor: { ...known, kind: "Lines" } };
+      return { ...known, kind: "Chunk", storageKey: chunk.storageKey, range: { offset: 0, length: chunk.size } };
+    return { ...known, kind: "Lines" };
   }
 
   protected async prepareOffer(tenantId: string, turnId: string, hostId: string, now: number): Promise<PreparedOffer> {

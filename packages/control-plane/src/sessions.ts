@@ -61,6 +61,7 @@ import {
   type StartedSession,
   type StartedSessionFromIssue,
   type StopFailure,
+  type TranscriptCursor,
   type Turn,
   type TurnFailure,
   type TurnSend,
@@ -991,8 +992,6 @@ export const getTurnFailure = async (env: Env, caller: Caller, turnId: string): 
   });
 };
 
-type TranscriptCursor = NonNullable<TenantResult<"transcriptCursor">["cursor"]>;
-
 const readChunk = async (env: Env, storageKey: string, range: Range): Promise<TranscriptLine[]> => {
   const object = await env.STORE.get(storageKey, { range });
   if (object === null) throw new Error(`transcript chunk ${storageKey} is indexed but missing from the store`);
@@ -1038,10 +1037,9 @@ export const readTranscript = async (
       after,
       turnId: query.turnId ?? null,
     });
-  const after = query.after ?? 0;
-  const { cursor, start } = await readAfter(after);
+  const { cursor } = await readAfter(query.after ?? 0);
   if (cursor === null) return sessionNotFound(sessionId);
-  let page = emptyPage(start ?? after);
+  let page = emptyPage(cursor.start);
   const compactor = compact ? compactorOf(cursor.harness) : null;
   if (compact && compactor === null) {
     return refuse(422, {

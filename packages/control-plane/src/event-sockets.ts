@@ -1,6 +1,6 @@
 import { type EventPageSchema, TenantEventTypeSchema } from "@tumpel/schemas";
 import { z } from "zod";
-import type { ListEventsInput, Listed, NewTenantEvent } from "./tenant-events.ts";
+import { type ListEventsInput, type Listed, type NewTenantEvent, PAGE_SIZE } from "./tenant-events.ts";
 
 export const SubscriptionSchema = z.object({
   tenantId: z.string(),
@@ -11,7 +11,6 @@ export const SubscriptionSchema = z.object({
 });
 export type Subscription = z.infer<typeof SubscriptionSchema>;
 
-const PAGE_SIZE = 100;
 type EventPage = z.infer<typeof EventPageSchema>;
 
 const matches = (subscription: Subscription, event: NewTenantEvent): boolean =>

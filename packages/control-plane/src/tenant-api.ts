@@ -332,10 +332,7 @@ export const TENANT_OPERATIONS = {
   listSnapshots: { input: ListSnapshotsInputSchema, result: ListSnapshotsResultSchema },
   listCredentialHandovers: { input: ListCredentialHandoversInputSchema, result: ListCredentialHandoversResultSchema },
   getSnapshot: { input: GetSnapshotInputSchema, result: GetSnapshotResultSchema },
-  transcriptCursor: {
-    input: TranscriptCursorInputSchema,
-    result: TranscriptCursorResultSchema.extend({ start: z.int().nonnegative().optional() }),
-  },
+  transcriptCursor: { input: TranscriptCursorInputSchema, result: TranscriptCursorResultSchema },
   hostHello: { input: HostHelloInputSchema, result: HostHelloResultSchema },
   hostHeartbeat: { input: HostHeartbeatInputSchema, result: HostHeartbeatResultSchema },
   hostGone: { input: HostGoneInputSchema, result: HostGoneResultSchema },

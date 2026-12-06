@@ -10,7 +10,7 @@ export type ListEventsInput = z.infer<typeof ListEventsInputSchema>;
 export type Listed = z.infer<typeof ListEventsResultSchema>["listed"];
 
 export const EVENT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
-const PAGE_SIZE = 100;
+export const PAGE_SIZE = 100;
 
 export const appendEvent = (sql: SqlStorage, event: NewTenantEvent, now: number): number => {
   const [row] = sql
