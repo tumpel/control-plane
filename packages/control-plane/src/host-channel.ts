@@ -440,6 +440,12 @@ export class HostChannel extends DurableObject<Env> {
   private async forward(hostId: string, message: HostMessage): Promise<HostReply | null> {
     const tenantId = await this.tenantOf(hostId);
     const tenant = tenantApi(this.env.TENANT, tenantId);
+    if (message.type === "SnapshotUploadsRenew") {
+      return {
+        type: "Refused",
+        reason: `this control plane renews no snapshot upload URLs yet, so snapshot ${message.snapshotId} part ${message.part} keeps the URLs it has`,
+      };
+    }
     if (isSupervisorUpdate(message)) {
       if (message.type === "SupervisorUpdateStep" && message.phase === "WaitingForIdle") return null;
       await tenant.call("supervisorUpdate", { hostId, message });
