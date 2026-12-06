@@ -1,4 +1,6 @@
 import {
+  type BoxHoldSchema,
+  type BoxHoldTurnSchema,
   ControlEnvelopeSchema,
   type ControlFrameSchema,
   HelloSchema,
@@ -27,6 +29,8 @@ export const HostEnvelopeBeforeDiskFreeSchema = z.discriminatedUnion("type", [
 
 export type HostEnvelope = z.infer<typeof HostEnvelopeSchema> | z.infer<typeof HostEnvelopeBeforeDiskFreeSchema>;
 export type ControlEnvelope = z.infer<typeof ControlEnvelopeSchema>;
+export type BoxHold = z.infer<typeof BoxHoldSchema>;
+export type BoxHoldTurn = z.infer<typeof BoxHoldTurnSchema>;
 export type Hello = Extract<HostEnvelope, { type: "Hello" }>;
 export type HostHeartbeat = Extract<HostEnvelope, { type: "Heartbeat" }>;
 

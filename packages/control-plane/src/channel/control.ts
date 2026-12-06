@@ -7,6 +7,8 @@ import {
   DISK_FREE_CHANNEL_PROTOCOL,
   decodeBase64,
   diskFreeOf,
+  type BoxHold,
+  type BoxHoldTurn,
   type Frame,
   type Hello,
   HelloVersionSchema,
@@ -35,10 +37,16 @@ import {
 
 export type ControlConnection =
   | { phase: "AwaitingHello"; nonce: string }
+  | { phase: "Welcoming"; protocolVersion: number; cursor: number }
   | { phase: "Open"; protocolVersion: number; cursor: number }
   | { phase: "Closed" };
 
 export type OpenConnection = Extract<ControlConnection, { phase: "Open" }>;
+export type WelcomingConnection = Extract<ControlConnection, { phase: "Welcoming" }>;
+
+export const HOLDS_CHANNEL_PROTOCOL = 47;
+
+export type TenantHold = Omit<BoxHold, "turn"> & { turn?: Omit<BoxHoldTurn, "cancelPending"> };
 
 export const MAX_HOST_FRAME_BYTES = 4_000_000;
 
@@ -265,11 +273,12 @@ const hello = async (
     if (refused !== null) return refused;
   }
   const cursor = envelope.resendFrom - 1;
-  const resent = await resend(ledger, cursor, (stored) => prepare(stored, context));
-  context.port.send({ type: "Welcome", hostId: context.host.hostId, protocolVersion: channelProtocol });
-  for (const frame of resent) context.port.send(frame);
+  const welcomed: ControlConnection =
+    channelProtocol >= HOLDS_CHANNEL_PROTOCOL
+      ? { phase: "Welcoming", protocolVersion: channelProtocol, cursor }
+      : await welcome({ phase: "Welcoming", protocolVersion: channelProtocol, cursor }, null, context);
   return {
-    connection: { phase: "Open", protocolVersion: channelProtocol, cursor },
+    connection: welcomed,
     event: {
       kind: "Welcomed",
       boxCapacity: envelope.boxCapacity,
@@ -283,6 +292,29 @@ const hello = async (
       heldTurnIds: envelope.heldTurnIds,
     },
   };
+};
+
+export const welcome = async (
+  connection: WelcomingConnection,
+  holds: TenantHold[] | null,
+  context: ControlContext,
+): Promise<OpenConnection> => {
+  const ledger = context.ledger.load();
+  const resent = await resend(ledger, connection.cursor, (stored) => prepare(stored, context));
+  const cancelled = new Set(ledger.unacked.flatMap(({ message }) => (message.type === "TurnCancel" ? [message.turnId] : [])));
+  const welcomed = { type: "Welcome" as const, hostId: context.host.hostId, protocolVersion: connection.protocolVersion };
+  context.port.send(
+    holds === null
+      ? welcomed
+      : {
+          ...welcomed,
+          holds: holds.map(({ turn, ...hold }) =>
+            turn === undefined ? hold : { ...hold, turn: { ...turn, cancelPending: cancelled.has(turn.turnId) } },
+          ),
+        },
+  );
+  for (const frame of resent) context.port.send(frame);
+  return { phase: "Open", protocolVersion: connection.protocolVersion, cursor: connection.cursor };
 };
 
 const helloVersion = (connection: ControlConnection, text: string, context: ControlContext): number | Received => {
@@ -325,6 +357,9 @@ export const receive = async (
   context: ControlContext,
 ): Promise<Received> => {
   if (connection.phase === "Closed") return { connection, event: { kind: "None" } };
+  if (connection.phase === "Welcoming") {
+    return close(context.port, CloseCode.ProtocolError, "the host sent a message before the control plane's Welcome");
+  }
   const bytes = new TextEncoder().encode(text).byteLength;
   if (bytes > MAX_HOST_FRAME_BYTES) {
     const reason = `a host frame of ${bytes} bytes is over the ${MAX_HOST_FRAME_BYTES}-byte bound the control plane stores; split the message or shorten its text`;

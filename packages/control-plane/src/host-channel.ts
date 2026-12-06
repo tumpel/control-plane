@@ -180,6 +180,17 @@ export class HostChannel extends DurableObject<Env> {
     return "Sent";
   }
 
+  async welcome(holds: control.TenantHold[]): Promise<void> {
+    const host = this.host();
+    if (host === null) throw new Error("a Welcome reached a host object that was never registered");
+    const socket = this.ctx.getWebSockets().find((open) => this.attachment(open).connection.phase === "Welcoming");
+    if (socket === undefined || socket.readyState !== WebSocket.READY_STATE_OPEN) return;
+    const attachment = this.attachment(socket);
+    if (attachment.connection.phase !== "Welcoming") return;
+    attachment.connection = await control.welcome(attachment.connection, holds, this.context(socket, host, attachment));
+    socket.serializeAttachment(attachment);
+  }
+
   private openSocket(): WebSocket | undefined {
     return this.ctx
       .getWebSockets()
@@ -464,6 +475,9 @@ export class HostChannel extends DurableObject<Env> {
       if (message.type === "SupervisorUpdateStep" && message.phase === "WaitingForIdle") return null;
       await tenant.call("supervisorUpdate", { hostId, message });
       return null;
+    }
+    if (message.type === "SnapshotUploadsRenew") {
+      return { type: "Refused", reason: `snapshot ${message.snapshotId}: this control plane renews no upload URLs` };
     }
     return (await tenant.call("hostMessage", { tenantId, hostId, message })).reply;
   }
