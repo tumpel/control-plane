@@ -357,6 +357,16 @@ export const revokeHost = async (env: Env, tenantId: string, hostId: string, now
   };
 };
 
+export const removeHost = async (env: Env, tenantId: string, hostId: string, now: number): Promise<Outcome<null>> => {
+  const revoked = await revokeHost(env, tenantId, hostId, now);
+  if (!revoked.ok) return revoked;
+  await centralDb(env.DB)
+    .delete(hostsTable)
+    .where(and(eq(hostsTable.tenantId, tenantId), eq(hostsTable.hostId, hostId), eq(hostsTable.state, "Revoked")))
+    .run();
+  return { ok: true, value: null };
+};
+
 const hostRevoked = (hostId: string): Refused =>
   refuse(410, {
     code: "HostRevoked",

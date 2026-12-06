@@ -203,7 +203,10 @@ export class HostChannel extends DurableObject<Env> {
         fix: "Connect with tumpel-supervisor run",
       });
     }
-    const limits = await hostLimitsOf(this.env.DB, limitsOf(this.env), host.host_id);
+    const limits =
+      host.revoked === 1
+        ? { hostFramesPerMinute: 0 }
+        : await hostLimitsOf(this.env.DB, limitsOf(this.env), host.host_id);
     if (limits === null)
       throw new Error(`host ${host.host_id} has a channel but no row in the hosts table; enrol it again`);
     const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];

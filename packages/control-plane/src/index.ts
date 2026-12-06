@@ -113,6 +113,7 @@ import {
   mintEnrolmentToken,
   patchHost,
   patchHostLabels,
+  removeHost,
   revokeEnrolmentToken,
   revokeHost,
   setHostLabels,
@@ -1260,7 +1261,8 @@ const handleHost = async (request: Request, url: URL, env: Env): Promise<Respons
   const revoking = action === "/revoke";
   const method = { "/revoke": "POST", "/labels": "PUT" }[action ?? ""] ?? "GET";
   const patching = action === undefined && request.method === "PATCH";
-  if (hostId === "" || (request.method !== method && !patching)) return null;
+  const removing = action === undefined && request.method === "DELETE";
+  if (hostId === "" || (request.method !== method && !patching && !removing)) return null;
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
   if (patching) {
@@ -1278,6 +1280,12 @@ const handleHost = async (request: Request, url: URL, env: Env): Promise<Respons
     if (!labelled.ok) return refusal(labelled);
     const [host] = await hostReads(env, caller.tenantId, [labelled.value]);
     return json(host);
+  }
+  if (removing) {
+    const removed = await removeHost(env, caller.tenantId, hostId, Date.now());
+    return removed.ok
+      ? new Response(null, { status: 204, headers: { "cache-control": "no-store" } })
+      : refusal(removed);
   }
   if (revoking) {
     const revoked = await revokeHost(env, caller.tenantId, hostId, Date.now());
