@@ -3,6 +3,7 @@ import { createHash, generateKeyPairSync, type KeyObject, sign } from "node:cryp
 import { ChannelProtocol, StoredTurnOfferSchema } from "@tumpel/schemas";
 import type { WebSocket } from "ws";
 import { z } from "zod";
+import { HOLDS_CHANNEL_PROTOCOL } from "../../../src/channel/control.ts";
 import {
   ControlEnvelopeSchema,
   DISK_FREE_CHANNEL_PROTOCOL,
@@ -93,6 +94,7 @@ export type SupervisorOptions = {
   unacked: SentFrame[];
   store: { put(key: string, body: string): Promise<unknown> };
   afterHello?: () => void;
+  helloReceived?: number | null;
 };
 
 const RESULT = '{"type":"result","subtype":"success","is_error":false}';
@@ -300,6 +302,9 @@ export class Supervisor {
         ...diskFreeOn(this.options.protocolVersion, this.diskRoom),
         heldTurnIds: [...this.turns],
         resendFrom: this.unacked[0]?.seq ?? this.sent + 1,
+        ...(this.options.protocolVersion >= HOLDS_CHANNEL_PROTOCOL && this.options.helloReceived !== null
+          ? { received: this.options.helloReceived ?? this.heard }
+          : {}),
       });
       this.options.afterHello?.();
       return;

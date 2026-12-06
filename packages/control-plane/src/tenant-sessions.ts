@@ -3318,6 +3318,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private async boxGone(tenantId: string, hostId: string, session: SessionRow): Promise<void> {
+    const offered = this.latestTurn(session.session_id, "Offered");
+    if (offered?.box_id === session.box_id && offered.offer_sent === 1 && this.boxUnborn(offered)) return;
     const requests = this.boxSnapshotRequests(session.session_id, session.box_id);
     const unasked = this.ctx.storage.sql
       .exec<{ turn_id: string }>(

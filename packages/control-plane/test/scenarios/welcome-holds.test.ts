@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ChannelProtocol, CloseCode } from "@tumpel/schemas";
+import { BoxMemoryLimit, ChannelProtocol, CloseCode, HostFrameSchema, SnapshotSchema } from "@tumpel/schemas";
 import { flight } from "./harness/runtime.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { type Host, TENANT_ID, type TurnOffer, World } from "./harness/world.ts";
@@ -155,18 +155,33 @@ test("Welcome sends each unanswered snapshot request, cancel and teardown once",
   assert.equal(teardown.boxId, warm.boxId);
 
   const carried = host.carried();
-  const replayed = await world.reconnect(host, { carried: { ...carried, received: carried.received - 3 } });
-  replayed.quiet();
-  await world.settle();
-  for (const order of [cancel, snapshot, teardown]) {
-    assert.deepEqual(replayed.received(order.type), [order]);
-    replayed.take(order.type);
+  const unread = { ...carried, received: carried.received - 3 };
+  let replayed = host;
+  for (let reconnect = 0; reconnect < 5; reconnect++) {
+    replayed = await world.reconnect(replayed, { carried: unread });
+    replayed.quiet();
+    const orders = sinceWelcome(replayed).flatMap((frame) =>
+      frame.type === "Frame" && ["SnapshotRequest", "TurnCancel", "BoxTeardown"].includes(frame.message.type)
+        ? [[frame.seq, frame.message]]
+        : [],
+    );
+    assert.deepEqual(orders, [
+      [unread.received + 1, snapshot],
+      [unread.received + 2, cancel],
+      [unread.received + 3, teardown],
+    ]);
+    assert.equal(world.hostStorage(host.hostId).sql.exec("SELECT sent FROM ledger").one().sent, carried.received);
+    for (const order of [cancel, snapshot, teardown]) replayed.take(order.type);
   }
 
-  await replayed.beats();
   const back = await world.reconnect(replayed);
   back.quiet();
   await world.settle();
+  const reissued = sinceWelcome(back).filter((frame) => frame.type === "Frame");
+  assert.deepEqual(
+    reissued.map(({ seq }) => seq),
+    [carried.received + 1, carried.received + 2, carried.received + 3],
+  );
   for (const order of [cancel, snapshot, teardown]) assert.deepEqual(back.received(order.type), [order]);
 
   await back.says({ type: "BoxGone", sessionId: running.sessionId, boxId: running.boxId });
@@ -176,6 +191,88 @@ test("Welcome sends each unanswered snapshot request, cancel and teardown once",
     .tenantSql()
     .exec("SELECT reason FROM snapshot_failures WHERE snapshot_id = ?", snapshot.snapshotId);
   assert.equal(failure.one().reason, "BoxNotFound");
+});
+
+test("a channel 47 Hello rejects a missing, invalid or regressed receive cursor", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const { host } = await holdingTwo(world, ChannelProtocol.Version);
+  await host.beats();
+  const { received } = host.carried();
+  for (const helloReceived of [null, -1, received + 1, received - 1]) {
+    const refused = await world.reconnect(host, { helloReceived });
+    assert.equal((await refused.closed()).code, CloseCode.ProtocolError);
+    assert.equal(refused.isWelcomed(), false);
+  }
+  const back = await world.reconnect(host);
+  assert.equal(back.isWelcomed(), true);
+  assert.equal(back.carried().received, received);
+});
+
+test("channel 45 replays a pending snapshot at its original sequence and leaves acked orders alone", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const { host, running } = await holdingTwo(world, 45);
+  await host.completes(running);
+  const snapshot = await host.next("SnapshotRequest");
+  const carried = host.carried();
+  const back = await world.reconnect(host, { carried: { ...carried, received: carried.received - 1 } });
+  back.quiet();
+  assert.deepEqual(snapshotFrames(back), [
+    { type: "Frame", seq: carried.received, ack: carried.sent, message: snapshot },
+  ]);
+  back.take("SnapshotRequest");
+  await back.beats();
+  const again = await world.reconnect(back);
+  again.quiet();
+  assert.deepEqual(snapshotFrames(again), []);
+  await again.says({ type: "BoxGone", sessionId: running.sessionId, boxId: running.boxId });
+  assert.equal(reasonOf(await world.turn(running.turnId)), "SnapshotNotStored");
+});
+
+test("an Off box stops after its host reconnects with SnapshotDone unacked", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1", {
+    protocolVersion: ChannelProtocol.Version,
+    boxCapacity: 1,
+    usage: { ...DEFAULT_USAGE, memoryBudgetMib: BoxMemoryLimit.DefaultMib },
+  });
+  host.quiet();
+  const session = await world.startSession({ prompt: "finish and release this box", tags: [], boxRetention: "Off" });
+  const offer = host.takeOffer();
+  await host.claims(offer);
+  await host.completes(offer);
+  const [original] = snapshotFrames(host);
+  assert.ok(original);
+  const raw = host.raw.bind(host);
+  t.mock.method(host, "raw", (envelope: unknown) => {
+    const frame = HostFrameSchema.safeParse(envelope);
+    if (!frame.success || frame.data.message.type !== "SnapshotDone") raw(envelope);
+  });
+  await host.answersSnapshot(session.sessionId);
+  const { received, sent } = host.carried();
+  assert.deepEqual(host.unackedSeqs(), [sent]);
+  assert.equal((await world.turn(offer.turnId)).state, "Running");
+  await host.closesSocket();
+  await world.tick(1_000);
+
+  const back = await world.reconnect(host);
+  back.quiet();
+  assert.deepEqual(
+    snapshotFrames(back).map(({ seq, message }) => [seq, message]),
+    [[received + 1, original.message]],
+  );
+  const teardown = await back.next("BoxTeardown");
+  assert.equal(teardown.boxId, offer.boxId);
+  assert.deepEqual(back.unackedSeqs(), []);
+  assert.equal((await world.turn(offer.turnId)).state, "Completed");
+  const snapshots = await world.fetch(world.owner, "GET", `/v1/sessions/${session.sessionId}/snapshots`);
+  assert.equal(SnapshotSchema.array().parse(await snapshots.json()).length, 1);
+  await back.says({ type: "BoxGone", sessionId: session.sessionId, boxId: teardown.boxId });
+  assert.equal((await world.session(session.sessionId)).state, "Stopped");
+  const next = await world.startSession({ prompt: "use the released capacity", tags: [] });
+  assert.equal((await back.next("TurnOffer")).sessionId, next.sessionId);
 });
 
 test("unsolicited BoxGone after Welcome releases an idle box and fails a running turn", async (t) => {
@@ -225,7 +322,7 @@ test("a reconnect during the first snapshot send sequences the snapshot and canc
   assert.deepEqual(back.received("TurnCancel"), [{ type: "TurnCancel", turnId: running.turnId }]);
 });
 
-test("BoxGone before a replayed cold offer is claimed puts the turn back through dispatch", async (t) => {
+test("BoxGone before a replayed cold offer is claimed leaves its claim dispatchable", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
@@ -239,12 +336,12 @@ test("BoxGone before a replayed cold offer is claimed puts the turn back through
     resend: [gone],
   });
   back.quiet();
-  assert.equal((await back.next("TurnOffer")).boxId, old.boxId);
-  const replacement = await back.next("TurnOffer");
-  assert.equal(replacement.turnId, old.turnId);
-  assert.notEqual(replacement.boxId, old.boxId);
-  await back.claims(replacement);
-  await back.finishes(replacement);
+  const replayed = await back.next("TurnOffer");
+  assert.equal(replayed.turnId, old.turnId);
+  assert.equal(replayed.boxId, old.boxId);
+  await back.claims(replayed);
+  assert.equal((await world.turn(old.turnId)).state, "Running");
+  await back.finishes(replayed);
   assert.equal((await world.turn(old.turnId)).state, "Completed");
 });
 
@@ -304,6 +401,10 @@ test(`a channel ${ChannelProtocol.Oldest} host that reconnects gets a Welcome wi
 });
 
 const sinceWelcome = (host: Host) => host.envelopes.slice(host.envelopes.findIndex(({ type }) => type === "Welcome"));
+const snapshotFrames = (host: Host) =>
+  sinceWelcome(host)
+    .filter((frame) => frame.type === "Frame")
+    .filter((frame) => frame.message.type === "SnapshotRequest");
 
 for (const channel of [ChannelProtocol.Version, 44]) {
   test(`a channel ${channel} host gets a frame sent while its replay is prepared right after the replay, without a gap`, async (t) => {
@@ -332,7 +433,10 @@ for (const channel of [ChannelProtocol.Version, 44]) {
       await stopping;
     });
     let seenByOld = -1;
-    const back = await world.reconnect(host, { afterHello: () => (seenByOld = host.envelopes.length) });
+    const back = await world.reconnect(host, {
+      carried: { ...host.carried(), received: replayedThrough - 2 },
+      afterHello: () => (seenByOld = host.envelopes.length),
+    });
     back.quiet();
     await stopped;
     await world.settle();

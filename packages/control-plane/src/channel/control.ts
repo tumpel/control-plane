@@ -20,6 +20,7 @@ import {
   type HostReportedHealth,
   heartbeat,
   helloBytes,
+  type Ledger,
   type LedgerStore,
   type MetricBatch,
   type Port,
@@ -203,10 +204,14 @@ const store = (
   return frame;
 };
 
-const dropAcked = (context: ControlContext, ack: number): void => {
-  const ledger = context.ledger.load();
+const dropAcked = (
+  context: ControlContext,
+  ack: number,
+  ledger = context.ledger.load(),
+): Ledger<StoredControlMessage> => {
   const kept = acked(ledger, ack);
   if (kept.unacked.length !== ledger.unacked.length) context.ledger.save(kept);
+  return kept;
 };
 
 const sending = new WeakMap<LedgerStore<StoredControlMessage>, Promise<void>>();
@@ -272,7 +277,18 @@ const hello = async (
     );
   }
   if (context.host.revoked) return revoke(context, "the tenant revoked this host");
-  const ledger = context.ledger.load();
+  let ledger = context.ledger.load();
+  if (channelProtocol >= HOLDS_CHANNEL_PROTOCOL) {
+    const { received } = envelope;
+    const lastAck = ledger.unacked[0] === undefined ? ledger.sent : ledger.unacked[0].seq - 1;
+    if (received === undefined || received < lastAck || received > ledger.sent)
+      return close(
+        context.port,
+        CloseCode.ProtocolError,
+        `Hello must report received between ${lastAck} and ${ledger.sent}; reconnect with the saved channel cursor`,
+      );
+    ledger = dropAcked(context, received, ledger);
+  }
   for (const frame of ledger.unacked) {
     const refused = unspoken(channelProtocol, frame.message.type, frame.seq, context);
     if (refused !== null) return refused;
