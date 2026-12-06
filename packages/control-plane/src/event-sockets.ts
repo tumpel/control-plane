@@ -1,10 +1,12 @@
 import {
+  EventCursorExpiredProblemSchema,
   EventsReadySchema,
   EventsResetSchema,
   TenantEventTypeSchema,
   TranscriptFollowSetSchema,
 } from "@tumpel/schemas";
 import { z } from "zod";
+import { json } from "./http.ts";
 import { type ListEventsInput, type Listed, type NewTenantEvent, PAGE_SIZE } from "./tenant-events.ts";
 
 export const SubscriptionSchema = z.object({
@@ -20,6 +22,18 @@ export type Subscription = z.infer<typeof SubscriptionSchema>;
 export const EventAttachmentSchema = SubscriptionSchema.extend({
   follows: TranscriptFollowSetSchema.default([]),
 });
+
+export const eventCursorExpired = (afterEventId: number, oldestEventId: number): Response =>
+  json(
+    EventCursorExpiredProblemSchema.parse({
+      code: "EventCursorExpired",
+      title: "Event cursor expired",
+      detail: `event ${afterEventId} is older than the oldest event kept, ${oldestEventId}; the log keeps 7 days`,
+      fix: "Read the current state of what you follow, then read events again without afterEventId",
+      oldestEventId,
+    }),
+    410,
+  );
 
 export const readEventSubscription = (request: Request): Subscription => {
   if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {

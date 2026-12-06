@@ -21,11 +21,11 @@ import { tenantLimits, tenants } from "./db/central-schema.ts";
 import { centralDb } from "./db/client.ts";
 import { migrateDurableObject } from "./durable-migrate";
 import { seal, unseal } from "./envelope.ts";
-import { eventCursorExpired } from "./event-channel.ts";
 import {
   acceptEventSocket,
   deliverEvents,
   EventAttachmentSchema,
+  eventCursorExpired,
   readEventPages,
   readEventSubscription,
   sendEvent,
@@ -69,7 +69,7 @@ import {
   type TenantResponse,
 } from "./tenant-api.ts";
 import { TenantConnectors } from "./tenant-connectors.ts";
-import { appendEvent, endOfLog, type ListEventsInput, type Listed, listEvents, oldestKept } from "./tenant-events.ts";
+import { appendEvent, eventCursor, type ListEventsInput, type Listed, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, type StartRefusedBy, sealContext } from "./tenant-sessions";
 import { type SavedCounter, UsageMeter } from "./usage-meter.ts";
@@ -704,12 +704,9 @@ export class Tenant extends TenantConnectors {
     getTurn: async ({ tenantId, turnId }) => ({ turn: await this.readTurn(tenantId, turnId) }),
     listEvents: (input) => ({ listed: this.readEvents(input) }),
     followEvents: ({ afterEventId }) => {
-      const sql = this.ctx.storage.sql;
-      const lastEventId = endOfLog(sql);
-      if (afterEventId === null) return { kind: "Followed", lastEventId };
-      const oldestEventId = oldestKept(sql, lastEventId);
-      if (afterEventId < oldestEventId - 1) return { kind: "CursorExpired", oldestEventId, lastEventId };
-      return { kind: "Followed", lastEventId: afterEventId };
+      const cursor = eventCursor(this.ctx.storage.sql, afterEventId);
+      if (cursor.kind === "CursorExpired") return cursor;
+      return { kind: "Followed", lastEventId: afterEventId ?? cursor.lastEventId };
     },
     recordStartRefusal: (input) => this.recordStartRefusal(input),
     recordSendRefusal: (input) => this.recordSendRefusal(input),

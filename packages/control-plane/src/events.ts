@@ -1,7 +1,7 @@
 import { type EventPageSchema, EventQuerySchema } from "@tumpel/schemas";
 import type { z } from "zod";
-import { channelUrl, eventCursorExpired } from "./event-channel.ts";
-import type { Subscription } from "./event-sockets.ts";
+import { channelUrl } from "./event-channel.ts";
+import { eventCursorExpired, type Subscription } from "./event-sockets.ts";
 import type { Authenticate } from "./github-handlers.ts";
 import { issues, json, problem } from "./http.ts";
 import type { Caller } from "./identity.ts";

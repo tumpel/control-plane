@@ -51,7 +51,7 @@ test("an opted-in follower receives more than one page of replay in order before
   t.after(() => world.close());
   await world.hostOnline("host-1");
   const { sessionId } = await world.startSession({ prompt: "write an answer", tags: [] });
-  const sql = world.tenantSql() as unknown as Parameters<typeof appendEvent>[0];
+  const sql = world.tenantSql();
   const createdAt = Date.now();
   const events = Array.from({ length: 105 }, (_, index) => {
     const payload = { event: "TurnStarted" as const, sessionId, turnId: `turn-${index + 1}` };

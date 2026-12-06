@@ -1,13 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
-import { EventCursorExpiredProblemSchema } from "@tumpel/schemas";
 import {
   acceptEventSocket,
+  eventCursorExpired,
   pendingEvents,
   readEventSubscription,
   type Subscription,
   sendReady,
 } from "./event-sockets.ts";
-import { json } from "./http.ts";
 import type { Env } from "./index.ts";
 import { tenantApi } from "./tenant-api.ts";
 import type { ListEventsInput, Listed } from "./tenant-events.ts";
@@ -17,18 +16,6 @@ export const channelUrl = (subscription: Subscription): string => {
   url.searchParams.set("subscription", JSON.stringify(subscription));
   return url.toString();
 };
-
-export const eventCursorExpired = (afterEventId: number, oldestEventId: number): Response =>
-  json(
-    EventCursorExpiredProblemSchema.parse({
-      code: "EventCursorExpired",
-      title: "Event cursor expired",
-      detail: `event ${afterEventId} is older than the oldest event kept, ${oldestEventId}; the log keeps 7 days`,
-      fix: "Read the current state of what you follow, then read events again without afterEventId",
-      oldestEventId,
-    }),
-    410,
-  );
 
 export class EventChannel extends DurableObject<Env> {
   private delivering: Promise<void> = Promise.resolve();
