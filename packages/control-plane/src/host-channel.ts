@@ -294,10 +294,10 @@ export class HostChannel extends DurableObject<Env> {
     }
     if (event.kind === "Message") return this.take(socket, host.host_id, event.frame, attachment, context);
     if (event.kind === "Heartbeat") return this.heartbeat(socket, host.host_id, event, now, attachment, context);
-    await this.hello(host.host_id, event, now);
     for (const other of this.ctx.getWebSockets()) {
       if (other !== socket) other.close(CloseCode.Replaced, "a newer connection from this host replaced this one");
     }
+    await this.hello(host.host_id, event, now);
   }
 
   private async take(

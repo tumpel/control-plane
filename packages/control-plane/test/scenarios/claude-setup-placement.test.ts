@@ -159,10 +159,11 @@ test("a sized setup offer still unacknowledged when its host reconnects on chann
   const { boxId } = await host.next("ClaudeSetupBoxOffer");
   const discard = { type: "ClaudeSetupBoxDiscard", claudeSetupId, boxId };
   const carried = { ...host.carried(), received: host.carried().received - 1 };
+  assert.equal(host.holds("ClaudeSetupBoxDiscard") || host.holds("ClaudeSetupBoxOffer"), false);
   const back = await world.reconnect(host, { protocolVersion: 44, carried });
   back.quiet();
-  assert.deepEqual(await back.next("ClaudeSetupBoxDiscard"), discard);
-  assert.deepEqual(await back.next("ClaudeSetupBoxDiscard"), discard);
+  assert.deepEqual(await back.next("ClaudeSetupBoxDiscard"), discard, "the replayed offer slot");
+  assert.deepEqual(await back.next("ClaudeSetupBoxDiscard"), discard, "the sweep's discard");
   assert.equal(back.holds("ClaudeSetupBoxOffer"), false);
   const read = await world.fetch(world.owner, "GET", `/v1/claude-setups/${claudeSetupId}`);
   const { status } = ClaudeSetupSchema.parse(await read.json());
@@ -172,6 +173,14 @@ test("a sized setup offer still unacknowledged when its host reconnects on chann
   ]);
   const usage = await world.fetch(world.owner, "GET", "/v1/hosts/usage");
   assert.equal(ReportedHostUsageSchema.array().parse(await usage.json())[0]?.memoryHeldMib, 0);
+  const second = ClaudeSetupSchema.parse(await (await startSetup(world, "second")).json());
+  const fresh = await back.next("ClaudeSetupBoxOffer");
+  assert.deepEqual(
+    [fresh.claudeSetupId, fresh.boxMemoryMib, fresh.boxDiskMib],
+    [second.claudeSetupId, undefined, undefined],
+  );
+  assert.equal(back.closure(), null);
+  assert.equal(back.holds("ClaudeSetupBoxDiscard") || back.holds("ClaudeSetupBoxOffer"), false);
   const again = await world.reconnect(back, { protocolVersion: 44, carried });
   assert.deepEqual(await again.next("ClaudeSetupBoxDiscard"), discard);
 });
