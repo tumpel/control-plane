@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
-import { ConnectorSchema } from "@tumpel/schemas";
+import { ConnectorSchema, EventPageSchema, PersonaSchema, TurnSchema } from "@tumpel/schemas";
 import { Webhook } from "standardwebhooks";
 import { flight } from "./harness/runtime.ts";
-import { ScenarioServer } from "./harness/server.ts";
+import { request, ScenarioServer } from "./harness/server.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 
-const recallConnector = async (t: TestContext, readEvents: (after: number) => unknown[] = () => []) => {
+const recallConnector = async (
+  t: TestContext,
+  readEvents: (after: number) => unknown[] | Promise<unknown[]> = () => [],
+) => {
   const world = await World.open();
   t.after(() => world.close());
   const secret = `whsec_${Buffer.from("scenario signing key").toString("base64")}`;
@@ -17,7 +20,7 @@ const recallConnector = async (t: TestContext, readEvents: (after: number) => un
     if (url.pathname === "/v2/webhooks") return Response.json({ id: "whk_one", secret }, { status: 201 });
     assert.equal(request.method, "GET");
     assert.equal(url.pathname, "/v2/webhooks/whk_one/events");
-    return Response.json({ events: readEvents(Number(url.searchParams.get("after"))) });
+    return Response.json({ events: await readEvents(Number(url.searchParams.get("after"))) });
   });
   t.after(() => provider.close());
   const origin = "https://recall.example.com";
@@ -173,4 +176,99 @@ test("a duplicate recall claim adds neither a turn nor a refusal event", async (
     sql.exec("SELECT event_id FROM events WHERE json_extract(payload, '$.event') = 'RecallWakeRefused'").toArray(),
     [],
   );
+});
+
+test("overlapping and replayed recall deliveries send one turn and record one archived refusal", async (t) => {
+  const firstRead = Promise.withResolvers<void>();
+  const releaseFirst = Promise.withResolvers<void>();
+  const cursors: number[] = [];
+  const events: { seq: number; providerSessionId: string }[] = [];
+  const { world, connectorId, path, headers, payload } = await recallConnector(t, async (after) => {
+    cursors.push(after);
+    if (cursors.length === 2) {
+      firstRead.resolve();
+      await releaseFirst.promise;
+    }
+    return events
+      .filter(({ seq }) => seq > after)
+      .map(({ seq, providerSessionId }) => ({
+        seq,
+        type: "item.noted",
+        actor: { kind: "you", id: "account-one" },
+        items: ["itm_00000000000000000000000000000000"],
+        threads: [],
+        sessions: [{ sessionId: `recall-session-${seq}`, providerSessionId }],
+      }));
+  });
+  const personas = await world.fetch(world.owner, "GET", "/v1/personas");
+  const [persona] = PersonaSchema.array().parse(await personas.json());
+  assert.ok(persona);
+  const attached = await world.fetch(
+    world.owner,
+    "PATCH",
+    `/v1/personas/${persona.personaId}`,
+    JSON.stringify({ connectorIds: [connectorId] }),
+  );
+  assert.equal(attached.status, 200, await attached.clone().text());
+
+  const host = await world.hostOnline("recall-host");
+  const archived = await world.startSession({ prompt: "archive this session", tags: [] });
+  const archivedOffer = host.takeOffer();
+  await host.claims(archivedOffer);
+  await host.finishes(archivedOffer);
+  const archive = await world.fetch(world.owner, "POST", `/v1/sessions/${archived.sessionId}/archive`);
+  assert.equal(archive.status, 200, await archive.clone().text());
+  const active = await world.startSession({ prompt: "keep this session", tags: [], boxRetention: "Warm" });
+  const initialOffer = host.takeOffer();
+  await host.claims(initialOffer);
+  await host.finishes(initialOffer);
+  events.push({ seq: 1, providerSessionId: active.sessionId }, { seq: 2, providerSessionId: archived.sessionId });
+
+  const invalid = await world.request(path, { method: "POST", headers, body: payload.replace('"seq":1', '"seq":2') });
+  assert.equal(invalid.status, 401);
+  assert.deepEqual(cursors, [0]);
+
+  const deliver = () => request(`${world.origin}${path}`, { method: "POST", headers, body: payload });
+  const first = deliver();
+  try {
+    await Promise.race([firstRead.promise, first]);
+    assert.deepEqual(cursors, [0, 0]);
+    assert.equal((await deliver()).status, 204);
+    assert.deepEqual(cursors, [0, 0, 0]);
+  } finally {
+    releaseFirst.resolve();
+  }
+  assert.equal((await first).status, 204);
+  assert.equal((await world.request(path, { method: "POST", headers, body: payload })).status, 204);
+  assert.deepEqual(cursors, [0, 0, 0, 2]);
+
+  const wakeOffer = host.takeOffer();
+  assert.equal(wakeOffer.sessionId, active.sessionId);
+  assert.match(wakeOffer.prompt, /^recall: item\.noted /);
+  const turns = await world.fetch(world.owner, "GET", `/v1/sessions/${active.sessionId}/turns`);
+  assert.deepEqual(
+    TurnSchema.array()
+      .parse(await turns.json())
+      .map(({ turnId }) => turnId)
+      .sort(),
+    [initialOffer.turnId, wakeOffer.turnId].sort(),
+  );
+  const archivedTurns = await world.fetch(world.owner, "GET", `/v1/sessions/${archived.sessionId}/turns`);
+  assert.deepEqual(
+    TurnSchema.array()
+      .parse(await archivedTurns.json())
+      .map(({ turnId }) => turnId),
+    [archivedOffer.turnId],
+  );
+  const refused = await world.fetch(world.owner, "GET", "/v1/events?afterEventId=0&event=RecallWakeRefused");
+  const { events: refusals } = EventPageSchema.parse(await refused.json());
+  assert.deepEqual(
+    refusals.map((event) => {
+      assert.equal(event.event, "RecallWakeRefused");
+      return [event.sessionId, event.seq, event.type, event.refusal.code];
+    }),
+    [[archived.sessionId, 2, "item.noted", "SessionArchived"]],
+  );
+  const cursor = world.tenantSql().exec("SELECT cursor FROM recall_webhooks WHERE connector_id = ?", connectorId).one();
+  assert.equal(cursor.cursor, 2);
 });
