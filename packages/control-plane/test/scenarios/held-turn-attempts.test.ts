@@ -64,24 +64,23 @@ test("a dispatch answering Degraded requeues the held turn and places it on a se
   const statement = Object.getPrototypeOf(world.db.prepare("SELECT 1"));
   const raw = statement.raw;
   const gated: (() => void)[] = [];
+  const { promise: firstDrain, resolve: firstDrainGated } = Promise.withResolvers<void>();
   const { promise: secondDrain, resolve: secondDrainGated } = Promise.withResolvers<void>();
   t.mock.method(statement, "raw", function (this: { query: string }) {
     if (!this.query.includes('from "hosts" where') || gated.length === 2) return raw.call(this);
     const { promise, resolve } = Promise.withResolvers<void>();
     gated.push(resolve);
+    if (gated.length === 1) firstDrainGated();
     if (gated.length === 2) secondDrainGated();
     return promise.then(() => raw.call(this));
   });
   degraded.report({ memoryHeldMib: 0 });
-  while (gated.length === 0) await new Promise((resolve) => setImmediate(resolve));
+  await firstDrain;
   await world.hostGoneUnsettled(degraded.hostId);
   taking.report({ memoryHeldMib: 0 });
   await secondDrain;
   gated[0]?.();
-  for (let turn = 0; turn < 1_000 && !taking.holds("TurnOffer"); turn++) {
-    await new Promise((resolve) => setImmediate(resolve));
-  }
-  assert.equal(taking.holds("TurnOffer"), true, "the first drain placed the turn on the second host");
+  await taking.arrives("TurnOffer");
   const placed = taking.takeOffer();
   gated[1]?.();
   await world.settle();
