@@ -194,6 +194,89 @@ test("unsolicited BoxGone after Welcome releases an idle box and fails a running
   assert.equal(reasonOf(await world.turn(running.turnId)), "BoxLost");
 });
 
+test("a reconnect during the first snapshot send sequences the snapshot and cancel once", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const { host, running } = await holdingTwo(world, ChannelProtocol.Version);
+  const channel = world.hostChannel(host.hostId);
+  const send = channel.send.bind(channel);
+  const reached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  t.mock.method(channel, "send", async (message: Parameters<typeof send>[0]) => {
+    if (message.type === "SnapshotRequest") {
+      reached.resolve();
+      await release.promise;
+    }
+    return send(message);
+  });
+
+  const stopping = world.call("stopSession", {
+    tenantId: TENANT_ID,
+    sessionId: running.sessionId,
+    cancelledBy: "person",
+    now: Date.now(),
+  });
+  await Promise.race([reached.promise, stopping]);
+  const back = await world.reconnect(host).finally(release.resolve);
+  back.quiet();
+  await stopping;
+  await world.settle();
+  assert.equal(back.received("SnapshotRequest").length, 1);
+  assert.deepEqual(back.received("TurnCancel"), [{ type: "TurnCancel", turnId: running.turnId }]);
+});
+
+test("BoxGone before a replayed cold offer is claimed puts the turn back through dispatch", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
+  host.quiet();
+  await world.startSession({ prompt: "run after reconnect", tags: [] });
+  const old = host.takeOffer();
+  const gone = { type: "BoxGone", sessionId: old.sessionId, boxId: old.boxId };
+  const carried = host.carried();
+  const back = await world.reconnect(host, {
+    carried: { ...carried, received: carried.received - 1, held: [], turns: [] },
+    resend: [gone],
+  });
+  back.quiet();
+  assert.equal((await back.next("TurnOffer")).boxId, old.boxId);
+  const replacement = await back.next("TurnOffer");
+  assert.equal(replacement.turnId, old.turnId);
+  assert.notEqual(replacement.boxId, old.boxId);
+  await back.claims(replacement);
+  await back.finishes(replacement);
+  assert.equal((await world.turn(old.turnId)).state, "Completed");
+});
+
+test("a stop across Welcome waits for its snapshot and then sends its teardown", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const { host, running } = await holdingTwo(world, ChannelProtocol.Version);
+  await world.call("stopSession", {
+    tenantId: TENANT_ID,
+    sessionId: running.sessionId,
+    cancelledBy: "person",
+    now: Date.now(),
+  });
+  const snapshot = await host.next("SnapshotRequest");
+  await host.beats();
+  const back = await world.reconnect(host);
+  back.quiet();
+  await world.settle();
+  assert.deepEqual(back.received("SnapshotRequest"), [snapshot]);
+  assert.equal(back.holds("BoxTeardown"), false);
+  await back.answersSnapshot(running.sessionId);
+  const teardown = await back.next("BoxTeardown");
+  assert.equal(teardown.boxId, running.boxId);
+  await back.beats();
+
+  const again = await world.reconnect(back);
+  again.quiet();
+  await world.settle();
+  assert.deepEqual(again.received("BoxTeardown"), [teardown]);
+  assert.equal(again.holds("SnapshotRequest"), false);
+});
+
 test(`a later heartbeat on channel ${ChannelProtocol.Version} fails a turn it leaves out HostDropped, box or not`, async (t) => {
   const world = await World.open();
   t.after(() => world.close());
