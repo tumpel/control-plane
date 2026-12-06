@@ -57,8 +57,9 @@ const WORST_CI_CHILD_MS = 40.7;
 export const COLD_CHILD_BUDGET_MS = Math.ceil((WORST_CI_CHILD_MS * 1.25) / 5) * 5;
 
 setFlagsFromString("--expose-gc");
-const gc = runInNewContext("gc") as (options: { type: "minor" }) => void;
+const gc = runInNewContext("gc") as (options?: { type: "minor" }) => void;
 const collectYoungGarbage = (): void => gc({ type: "minor" });
+const collectAllGarbage = (): void => gc();
 
 const cpuMs = (): number => {
   const { user, system } = process.cpuUsage();
@@ -611,6 +612,7 @@ export class World {
   async restartTenant(tenantId: string = TENANT_ID): Promise<void> {
     this.tenants.restart(tenantId);
     await this.runtime.settle();
+    collectAllGarbage();
   }
 
   tenantRowsWritten(): number {
