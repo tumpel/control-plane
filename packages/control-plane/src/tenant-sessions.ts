@@ -800,11 +800,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private readonly runningTails = new Map<string, Promise<RunningTail>>();
   private readonly dispatchingOffers = new Set<string>();
 
-  protected abstract connectorAccessToken(
-    connectorId: string,
-    now: number,
-    refreshMarginMs: number,
-  ): Promise<ConnectorTokenServed>;
+  protected abstract storedConnectorToken(connectorId: string, now: number): Promise<string | null>;
 
   protected abstract failPrebuild(
     prebuildId: string,
@@ -3458,9 +3454,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected async prepareOffer(tenantId: string, turnId: string, hostId: string, now: number): Promise<PreparedOffer> {
     const turn = this.turnRow(turnId);
     const session = turn === null ? null : this.sessionRow(turn.session_id);
-    if (turn === null || session === null || turn.state !== "Offered" || turn.host_id !== hostId) {
-      return { kind: "Withdrawn" };
-    }
+    if (turn === null || session === null || turn.state !== "Offered") return { kind: "Withdrawn" };
     const entry = catalogEntry(session.harness, session.harness_version);
     if (entry === undefined) {
       const detail = `the session runs ${session.harness} ${session.harness_version}, which left the harness catalog, so no image runs the turn; start a new session on a listed version`;
@@ -3490,19 +3484,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
       session.harness === "ClaudeCode" && prebuild === null
         ? uses.find((use) => use.name === RECALL_CONNECTOR_NAME)
         : undefined;
-    const recallToken =
-      recall === undefined
-        ? null
-        : await this.connectorAccessToken(recall.connector_id, now, settingsOf(this.env).turnTotalBudgetSeconds * 1000);
-    const current = this.turnRow(turnId);
-    if (current?.state !== "Offered" || current.host_id !== hostId || current.box_id !== turn.box_id) {
-      return { kind: "Withdrawn" };
-    }
+    const recallToken = recall === undefined ? null : await this.storedConnectorToken(recall.connector_id, now);
     const recallVariables =
-      recall === undefined || recallToken?.kind !== "Served"
+      recall === undefined || recallToken === null
         ? []
         : [
-            { name: RECALL_TOKEN_VARIABLE, value: recallToken.token.accessToken },
+            { name: RECALL_TOKEN_VARIABLE, value: recallToken },
             { name: RECALL_ENDPOINT_VARIABLE, value: new URL(recall.url).origin },
           ];
     const turnKey = await keyStoreOf(this.env).signingKey(TURN_TOKEN_PURPOSE);

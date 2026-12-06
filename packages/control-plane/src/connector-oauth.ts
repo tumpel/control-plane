@@ -331,8 +331,8 @@ export const refreshBundle = (
     now,
   );
 
-export const needsRefresh = (bundle: Bundle, now: number, marginMs: number): boolean =>
-  bundle.kind === "Refreshable" && bundle.expiresAt !== null && bundle.expiresAt - now < marginMs;
+export const needsRefresh = (bundle: Bundle, now: number): boolean =>
+  bundle.kind === "Refreshable" && bundle.expiresAt !== null && bundle.expiresAt - now < REFRESH_MARGIN_MS;
 
 export const pkcePair = async (): Promise<{ verifier: string; challenge: string }> => {
   const verifier = base64Url(crypto.getRandomValues(new Uint8Array(48)));

@@ -15,7 +15,6 @@ import {
   exchangeCode,
   needsRefresh,
   pkcePair,
-  REFRESH_MARGIN_MS,
   refreshBundle,
   register,
   STATE_PURPOSE,
@@ -535,20 +534,12 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
       .toArray();
     if (turn === undefined) return { kind: "Refused" };
     if (turn.state !== "Running") return { kind: "NotRunning" };
-    return this.connectorAccessToken(connectorId, now, REFRESH_MARGIN_MS);
-  }
-
-  protected async connectorAccessToken(
-    connectorId: string,
-    now: number,
-    refreshMarginMs: number,
-  ): Promise<ConnectorTokenServed> {
     const row = this.connectorRow(connectorId);
     if (row === null) return { kind: "Refused" };
     if (row.auth === "OAuth") {
-      return this.oauthToken(connectorId, row.name, now, refreshMarginMs);
+      return singleFlight(this.refreshes, connectorId, () => this.oauthToken(connectorId, row.name, now));
     }
-    const [token] = this.ctx.storage.sql
+    const [token] = sql
       .exec<{ token_sealed: string }>(
         "SELECT token_sealed FROM static_connector_tokens WHERE connector_id = ?",
         connectorId,
@@ -564,71 +555,58 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
     return { kind: "Served", token: { accessToken } };
   }
 
-  private async oauthToken(
-    connectorId: string,
-    name: string,
-    now: number,
-    refreshMarginMs: number,
-  ): Promise<ConnectorTokenServed> {
-    const grant = this.grantRow(connectorId);
-    if (grant === null) return { kind: "NoCredential", name };
-    const bundle = await this.grantBundle(connectorId, grant);
-    if (!needsRefresh(bundle, now, refreshMarginMs)) return this.served(bundle, name, now);
-    return singleFlight(this.refreshes, connectorId, () => this.refreshGrant(connectorId, name, now));
-  }
-
-  private async refreshGrant(connectorId: string, name: string, now: number): Promise<ConnectorTokenServed> {
+  private async oauthToken(connectorId: string, name: string, now: number): Promise<ConnectorTokenServed> {
     const sql = this.ctx.storage.sql;
-    const grant = this.grantRow(connectorId);
-    if (grant === null) return { kind: "NoCredential", name };
-    const bundle = await this.grantBundle(connectorId, grant);
-    if (bundle.kind !== "Refreshable") return this.served(bundle, name, now);
+    const [grant] = sql
+      .exec<GrantRow>(
+        "SELECT issuer, token_endpoint, client_id, resource, bundle_sealed, updated_at FROM oauth_connector_grants WHERE connector_id = ?",
+        connectorId,
+      )
+      .toArray();
+    if (grant === undefined) return { kind: "NoCredential", name };
+    const bundle = await this.grantBundle(connectorId, grant.bundle_sealed);
+    if (!needsRefresh(bundle, now)) return this.served(bundle, name, now);
+    if (bundle.kind !== "Refreshable")
+      throw new Error(`connector ${connectorId} needs a refresh and holds no refresh token`);
     const endpoints = { issuer: grant.issuer, resource: grant.resource, tokenEndpoint: grant.token_endpoint };
     const refreshed = await refreshBundle(fetcher, endpoints, grant.client_id, bundle.refreshToken, now);
-    const replaced = {
-      kind: "RefreshFailed",
-      detail: `connector ${name} was connected again while its refresh ran; fetch its token again`,
-    } as const;
     if (refreshed.kind === "InvalidGrant") {
       const detail = `${grant.issuer} refused the stored grant of connector ${name}; ${RECONNECT}`;
-      const deleted = this.ctx.storage.transactionSync(() => {
-        const { rowsWritten } = sql.exec(
-          "DELETE FROM oauth_connector_grants WHERE connector_id = ? AND updated_at = ?",
-          connectorId,
-          grant.updated_at,
-        );
-        if (rowsWritten > 0) this.failConnectorAuthorization(connectorId, "RefreshRefused", detail, Date.now());
-        return rowsWritten > 0;
+      this.ctx.storage.transactionSync(() => {
+        sql.exec("DELETE FROM oauth_connector_grants WHERE connector_id = ?", connectorId);
+        this.failConnectorAuthorization(connectorId, "RefreshRefused", detail, Date.now());
       });
-      return deleted ? { kind: "RefreshFailed", detail } : replaced;
+      return { kind: "RefreshFailed", detail };
     }
     if (refreshed.kind !== "Issued") {
       return { kind: "RefreshFailed", detail: `the refresh of connector ${name} failed: ${refreshed.detail}` };
     }
     const sealed = await seal(await this.dataKey(), JSON.stringify(refreshed.bundle), credentialContext(connectorId));
-    const { rowsWritten } = sql.exec(
+    sql.exec(
       "UPDATE oauth_connector_grants SET bundle_sealed = ?, updated_at = ? WHERE connector_id = ? AND updated_at = ?",
       sealed,
       Date.now(),
       connectorId,
       grant.updated_at,
     );
-    return rowsWritten > 0 ? this.served(refreshed.bundle, name, now) : replaced;
+    return this.served(refreshed.bundle, name, now);
   }
 
-  private grantRow(connectorId: string): GrantRow | null {
+  protected async storedConnectorToken(connectorId: string, now: number): Promise<string | null> {
     const [grant] = this.ctx.storage.sql
-      .exec<GrantRow>(
-        "SELECT issuer, token_endpoint, client_id, resource, bundle_sealed, updated_at FROM oauth_connector_grants WHERE connector_id = ?",
+      .exec<{ bundle_sealed: string }>(
+        "SELECT bundle_sealed FROM oauth_connector_grants WHERE connector_id = ?",
         connectorId,
       )
       .toArray();
-    return grant ?? null;
+    if (grant === undefined) return null;
+    const bundle = await this.grantBundle(connectorId, grant.bundle_sealed);
+    return needsRefresh(bundle, now) ? null : bundle.accessToken;
   }
 
-  private async grantBundle(connectorId: string, grant: GrantRow): Promise<Bundle> {
+  private async grantBundle(connectorId: string, sealed: string): Promise<Bundle> {
     return BundleSchema.parse(
-      JSON.parse(await unseal(await this.dataKey(), grant.bundle_sealed, credentialContext(connectorId), RECONNECT)),
+      JSON.parse(await unseal(await this.dataKey(), sealed, credentialContext(connectorId), RECONNECT)),
     );
   }
 
