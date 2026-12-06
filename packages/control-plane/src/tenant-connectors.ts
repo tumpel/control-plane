@@ -546,9 +546,7 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
     const row = this.connectorRow(connectorId);
     if (row === null) return { kind: "Refused" };
     if (row.auth === "OAuth") {
-      return singleFlight(this.refreshes, connectorId, () =>
-        this.oauthToken(connectorId, row.name, now, refreshMarginMs),
-      );
+      return this.oauthToken(connectorId, row.name, now, refreshMarginMs);
     }
     const [token] = this.ctx.storage.sql
       .exec<{ token_sealed: string }>(
@@ -572,42 +570,66 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
     now: number,
     refreshMarginMs: number,
   ): Promise<ConnectorTokenServed> {
-    const sql = this.ctx.storage.sql;
-    const [grant] = sql
-      .exec<GrantRow>(
-        "SELECT issuer, token_endpoint, client_id, resource, bundle_sealed, updated_at FROM oauth_connector_grants WHERE connector_id = ?",
-        connectorId,
-      )
-      .toArray();
-    if (grant === undefined) return { kind: "NoCredential", name };
-    const bundle = BundleSchema.parse(
-      JSON.parse(await unseal(await this.dataKey(), grant.bundle_sealed, credentialContext(connectorId), RECONNECT)),
-    );
+    const grant = this.grantRow(connectorId);
+    if (grant === null) return { kind: "NoCredential", name };
+    const bundle = await this.grantBundle(connectorId, grant);
     if (!needsRefresh(bundle, now, refreshMarginMs)) return this.served(bundle, name, now);
-    if (bundle.kind !== "Refreshable")
-      throw new Error(`connector ${connectorId} needs a refresh and holds no refresh token`);
+    return singleFlight(this.refreshes, connectorId, () => this.refreshGrant(connectorId, name, now));
+  }
+
+  private async refreshGrant(connectorId: string, name: string, now: number): Promise<ConnectorTokenServed> {
+    const sql = this.ctx.storage.sql;
+    const grant = this.grantRow(connectorId);
+    if (grant === null) return { kind: "NoCredential", name };
+    const bundle = await this.grantBundle(connectorId, grant);
+    if (bundle.kind !== "Refreshable") return this.served(bundle, name, now);
     const endpoints = { issuer: grant.issuer, resource: grant.resource, tokenEndpoint: grant.token_endpoint };
     const refreshed = await refreshBundle(fetcher, endpoints, grant.client_id, bundle.refreshToken, now);
+    const replaced = {
+      kind: "RefreshFailed",
+      detail: `connector ${name} was connected again while its refresh ran; fetch its token again`,
+    } as const;
     if (refreshed.kind === "InvalidGrant") {
       const detail = `${grant.issuer} refused the stored grant of connector ${name}; ${RECONNECT}`;
-      this.ctx.storage.transactionSync(() => {
-        sql.exec("DELETE FROM oauth_connector_grants WHERE connector_id = ?", connectorId);
-        this.failConnectorAuthorization(connectorId, "RefreshRefused", detail, Date.now());
+      const deleted = this.ctx.storage.transactionSync(() => {
+        const { rowsWritten } = sql.exec(
+          "DELETE FROM oauth_connector_grants WHERE connector_id = ? AND updated_at = ?",
+          connectorId,
+          grant.updated_at,
+        );
+        if (rowsWritten > 0) this.failConnectorAuthorization(connectorId, "RefreshRefused", detail, Date.now());
+        return rowsWritten > 0;
       });
-      return { kind: "RefreshFailed", detail };
+      return deleted ? { kind: "RefreshFailed", detail } : replaced;
     }
     if (refreshed.kind !== "Issued") {
       return { kind: "RefreshFailed", detail: `the refresh of connector ${name} failed: ${refreshed.detail}` };
     }
     const sealed = await seal(await this.dataKey(), JSON.stringify(refreshed.bundle), credentialContext(connectorId));
-    sql.exec(
+    const { rowsWritten } = sql.exec(
       "UPDATE oauth_connector_grants SET bundle_sealed = ?, updated_at = ? WHERE connector_id = ? AND updated_at = ?",
       sealed,
       Date.now(),
       connectorId,
       grant.updated_at,
     );
-    return this.served(refreshed.bundle, name, now);
+    return rowsWritten > 0 ? this.served(refreshed.bundle, name, now) : replaced;
+  }
+
+  private grantRow(connectorId: string): GrantRow | null {
+    const [grant] = this.ctx.storage.sql
+      .exec<GrantRow>(
+        "SELECT issuer, token_endpoint, client_id, resource, bundle_sealed, updated_at FROM oauth_connector_grants WHERE connector_id = ?",
+        connectorId,
+      )
+      .toArray();
+    return grant ?? null;
+  }
+
+  private async grantBundle(connectorId: string, grant: GrantRow): Promise<Bundle> {
+    return BundleSchema.parse(
+      JSON.parse(await unseal(await this.dataKey(), grant.bundle_sealed, credentialContext(connectorId), RECONNECT)),
+    );
   }
 
   private served(bundle: Bundle, name: string, now: number): ConnectorTokenServed {
