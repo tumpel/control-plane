@@ -2221,11 +2221,24 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return { requests, inFlight, stopped };
     });
     for (const { session_id } of stopped) this.sessionEntered(session_id, "Stopped", now);
-    const settled = new Map(requests.map((request) => [request.turn_id, request]));
     for (const { turn_id } of inFlight) {
-      const request = settled.get(turn_id);
-      if (request === undefined) await this.failTurn(tenantId, turn_id, "HostRevoked", turnDetail, iso(now), "Stopped");
-      else await this.snapshotNotStored(tenantId, request, snapshotDetail, "Stopped");
+      const [unanswered] = sql
+        .exec<{ detail: string }>(
+          "SELECT detail FROM snapshot_failures WHERE turn_id = ? AND reason = 'NotAnswered' LIMIT 1",
+          turn_id,
+        )
+        .toArray();
+      if (unanswered === undefined)
+        await this.failTurn(tenantId, turn_id, "HostRevoked", turnDetail, iso(now), "Stopped");
+      else
+        await this.failTurn(
+          tenantId,
+          turn_id,
+          "SnapshotNotStored",
+          `${unanswered.detail}; send the turn again`,
+          iso(now),
+          "Stopped",
+        );
     }
     for (const request of requests) {
       const session = this.sessionRow(request.session_id);

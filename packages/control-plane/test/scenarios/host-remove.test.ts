@@ -3,11 +3,13 @@ import { test } from "node:test";
 import {
   CloseCode,
   HostSchema,
+  PersonaSchema,
   ProblemSchema,
   ReportedHostUsageSchema,
   SessionSchema,
   TurnSchema,
 } from "@tumpel/schemas";
+import { z } from "zod";
 import { RELEASE_CACHE_MS } from "../../src/releases.ts";
 import { transcriptPrefix } from "../../src/transcript.ts";
 import { openSocket } from "./harness/server.ts";
@@ -172,21 +174,49 @@ test("a held turn behind an unanswered snapshot on a removed host is placed only
   const running = await world.startSession({ prompt: "run while the host is removed", tags: [] });
   const offer = host.takeOffer();
   await host.claims(offer);
-  const snapshotting = await world.startSession({ prompt: "save a snapshot", tags: [] });
+  const listed = await world.fetch(world.owner, "GET", "/v1/personas");
+  const [persona] = PersonaSchema.array().parse(await listed.json());
+  assert.ok(persona);
+  const started = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/sessions",
+    JSON.stringify({
+      personaId: persona.personaId,
+      repository: "https://github.com/acme/app",
+      model: "opus",
+      prompt: "save a snapshot",
+      boxRetention: "Off",
+    }),
+  );
+  assert.equal(started.status, 200, await started.clone().text());
+  const snapshotting = z.object({ session: SessionSchema }).parse(await started.json()).session;
   const saved = host.takeOffer();
   await host.claims(saved);
   await host.finishes(saved);
+  const state = async () =>
+    SessionSchema.parse(await (await world.fetch(world.owner, "GET", `/v1/sessions/${snapshotting.sessionId}`)).json())
+      .state;
+  await host.dropsIdleBox(saved);
   await sendTurn(world, snapshotting.sessionId, "change more before the removal");
-  const unsaved = host.takeOffer();
+  const unsaved = await host.next("TurnOffer");
   await host.claims(unsaved);
   const held = await sendTurn(world, snapshotting.sessionId, "wait for the snapshot");
   await host.completes(unsaved);
+  await host.says({
+    type: "TurnFailed",
+    turnId: unsaved.turnId,
+    reason: "HarnessExited",
+    detail: "the harness exited before the snapshot was stored",
+    failedAt: new Date(Date.now()).toISOString(),
+  });
   const snapshotIds = world
     .tenantSql()
     .exec("SELECT snapshot_id FROM snapshot_requests WHERE session_id = ?", snapshotting.sessionId)
     .toArray()
     .map((row) => String(row.snapshot_id));
   assert.equal(snapshotIds.length, 1);
+  assert.equal(await state(), "Stopping");
   assert.equal((await readTurn(world, held)).state, "Offered");
   const other = await world.online(world.owner, "host-2", { protocolVersion: 44 });
   other.quiet();
@@ -196,12 +226,17 @@ test("a held turn behind an unanswered snapshot on a removed host is placed only
     send(message: { type: string }): Promise<string>;
   };
   const send = otherChannel.send.bind(otherChannel);
-  const requestOpenAtOffer: boolean[] = [];
+  const failuresAtOffer: string[][] = [];
   t.mock.method(otherChannel, "send", (message: { type: string }) => {
     if (message.type === "TurnOffer")
-      requestOpenAtOffer.push(
-        world.tenantSql().exec("SELECT 1 FROM snapshot_requests WHERE session_id = ?", snapshotting.sessionId).toArray()
-          .length > 0,
+      failuresAtOffer.push(
+        snapshotIds.flatMap((snapshotId) =>
+          world
+            .tenantSql()
+            .exec("SELECT reason FROM snapshot_failures WHERE snapshot_id = ?", snapshotId)
+            .toArray()
+            .map((row) => String(row.reason)),
+        ),
       );
     return send(message);
   });
@@ -253,7 +288,7 @@ test("a held turn behind an unanswered snapshot on a removed host is placed only
     placed.snapshots.map((snapshot) => snapshot.snapshotSeq),
     [1],
   );
-  assert.deepEqual(requestOpenAtOffer, [false]);
+  assert.deepEqual(failuresAtOffer, [["NotAnswered"]]);
   assert.deepEqual(
     snapshotIds.map(
       (snapshotId) =>
