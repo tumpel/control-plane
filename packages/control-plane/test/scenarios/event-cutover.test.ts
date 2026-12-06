@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { test } from "node:test";
-import { EventsReadySchema, TurnStartedEventSchema } from "@tumpel/schemas";
+import { EventPageSchema, EventsReadySchema, TenantApiProtocol, TurnStartedEventSchema } from "@tumpel/schemas";
 import type { TenantRequest } from "../../src/tenant-api.ts";
 import { openSocket } from "./harness/server.ts";
 import { World } from "./harness/world.ts";
@@ -57,53 +57,55 @@ test("a legacy follower reconnects to a restarted tenant with its cursor and fil
   assert.ok((events[0]?.eventId ?? 0) > started.eventId && (events[1]?.eventId ?? 0) > (events[0]?.eventId ?? 0));
 });
 
-test("a tenant running older code hands off one upgrade and accepts the next after restart", async (t) => {
-  const world = await World.open();
-  t.after(() => world.close());
-  const host = await world.hostOnline("host-1");
-  await world.startSession({ prompt: "write an answer", tags: [] });
-  const offer = host.takeOffer();
-  const stale = world.tenantRpc();
-  const handle = stale.handleForTenant.bind(stale);
-  const refused: string[] = [];
-  let restarted: Promise<void> | undefined;
-  t.mock.method(stale, "handleForTenant", async (request: TenantRequest, writes: number) => {
-    if (request.operation !== "followEvents") return handle(request, writes);
-    refused.push(request.operation);
-    setTimeout(() => {
-      restarted = world.restartTenant();
-    }, 0);
-    return { refusal: "TenantOperationUnknown", operation: request.operation };
+for (const withCursor of [false, true]) {
+  test(`an older tenant hands off an upgrade ${withCursor ? "with" : "without"} a cursor and accepts the next after restart`, async (t) => {
+    const world = await World.open();
+    t.after(() => world.close());
+    const host = await world.hostOnline("host-1");
+    await world.startSession({ prompt: "write an answer", tags: [] });
+    const offer = host.takeOffer();
+    const tail = await world.fetch(world.owner, "GET", "/v1/events");
+    assert.equal(tail.status, 200);
+    const { lastEventId } = EventPageSchema.parse(await tail.json());
+    const stale = world.tenantRpc();
+    const refused: string[] = [];
+    t.mock.method(stale, "handleForTenant", async (request: TenantRequest) => {
+      refused.push(request.operation);
+      if (refused.length === 1) void world.restartTenant();
+      return {
+        refusal: "TenantApiVersionUnsupported",
+        oldestTenantApiVersion: TenantApiProtocol.Oldest,
+        tenantApiVersion: TenantApiProtocol.Version - 1,
+      };
+    });
+
+    const cursor = withCursor ? `&afterEventId=${lastEventId}` : "";
+    const url = `${world.origin.replace(/^http/, "ws")}/v1/events?transcripts=true&event=TurnStarted${cursor}`;
+    const headers = { authorization: `Bearer ${world.owner.token}` };
+    const fallback = openSocket(url, { headers });
+    const legacy: unknown[] = [];
+    fallback.on("message", (data) => legacy.push(JSON.parse(String(data))));
+    await once(fallback, "open");
+    await world.settle();
+    assert.equal(world.eventChannelSockets().length, 1);
+    assert.equal(world.tenantSockets().length, 0);
+
+    const direct = openSocket(url, { headers });
+    const current: unknown[] = [];
+    direct.on("message", (data) => current.push(JSON.parse(String(data))));
+    await once(direct, "open");
+    await world.settle();
+    assert.equal(world.eventChannelSockets().length, 1);
+    assert.equal(world.tenantSockets().length, 1);
+    const ready = EventsReadySchema.parse(current[0]);
+    assert.deepEqual(legacy, [ready]);
+    assert.deepEqual(current, [ready]);
+
+    await host.claims(offer);
+    const event = TurnStartedEventSchema.parse(current[1]);
+    assert.equal(event.turnId, offer.turnId);
+    assert.deepEqual(current, [ready, event]);
+    assert.deepEqual(legacy, [ready, event]);
+    assert.deepEqual(refused, ["followEvents"]);
   });
-
-  const url = `${world.origin.replace(/^http/, "ws")}/v1/events?transcripts=true&event=TurnStarted`;
-  const headers = { authorization: `Bearer ${world.owner.token}` };
-  const fallback = openSocket(url, { headers });
-  const legacy: unknown[] = [];
-  fallback.on("message", (data) => legacy.push(JSON.parse(String(data))));
-  await once(fallback, "open");
-  await world.settle();
-  assert.deepEqual(refused, ["followEvents"]);
-  assert.equal(world.eventChannelSockets().length, 1);
-  assert.equal(world.tenantSockets().length, 0);
-
-  await world.tick(1);
-  assert.ok(restarted);
-  await restarted;
-  const direct = openSocket(url, { headers });
-  const current: unknown[] = [];
-  direct.on("message", (data) => current.push(JSON.parse(String(data))));
-  await once(direct, "open");
-  await world.settle();
-  assert.equal(world.eventChannelSockets().length, 1);
-  assert.equal(world.tenantSockets().length, 1);
-  const ready = EventsReadySchema.parse(current[0]);
-  assert.deepEqual(legacy, [ready]);
-  assert.deepEqual(current, [ready]);
-
-  await host.claims(offer);
-  const event = TurnStartedEventSchema.parse(current[1]);
-  assert.equal(event.turnId, offer.turnId);
-  assert.deepEqual(current, [ready, event]);
-  assert.deepEqual(legacy, [ready, event]);
-});
+}
