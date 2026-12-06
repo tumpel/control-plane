@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { register } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock } from "node:test";
 import { fileURLToPath } from "node:url";
-import { serialize } from "node:v8";
+import { serialize, setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import {
   DeviceAuthorizationSchema,
   DeviceTokenSchema,
@@ -33,7 +34,6 @@ import { GitHubStub, installApp } from "./github.ts";
 import {
   D1Database,
   flight,
-  ioClock,
   migratedDatabase,
   type Namespace,
   R2Bucket,
@@ -53,6 +53,16 @@ register("./hooks.mjs", import.meta.url);
 
 const SOURCE = new URL("../../../src/", import.meta.url);
 const BUDGET_CHILD = fileURLToPath(new URL("./budget-child.ts", import.meta.url));
+const WORST_CI_CHILD_MS = 40.7;
+export const COLD_CHILD_BUDGET_MS = Math.ceil((WORST_CI_CHILD_MS * 1.25) / 5) * 5;
+
+setFlagsFromString("--expose-gc");
+const collectGarbage = runInNewContext("gc") as () => void;
+
+const cpuMs = (): number => {
+  const { user, system } = process.cpuUsage();
+  return (user + system) / 1000;
+};
 
 export type BudgetCase =
   | { kind: "Operation"; operation: string; input: unknown }
@@ -155,6 +165,7 @@ export class World {
   readonly releases = new R2Bucket();
   readonly db = new D1Database(migratedDatabase(MIGRATIONS));
   private readonly hosts = new Map<string, Supervisor>();
+  private readonly seedDirectories: string[] = [];
   private readonly dispatcher = new Agent();
   readonly dataPoints: { blobs?: string[]; doubles?: number[]; indexes?: string[] }[] = [];
   private api!: TenantApi;
@@ -217,8 +228,7 @@ export class World {
       RELEASES: this.releases,
       HOST: this.runtime.namespace(HostChannel, () => env),
       EVENTS: this.runtime.namespace(EventChannel, () => env),
-      WEBHOOKS:
-        options.webhookSenders === "Running" ? this.runtime.namespace(WebhookSender, () => env, true) : unreachable(),
+      WEBHOOKS: options.webhookSenders === "Running" ? this.runtime.namespace(WebhookSender, () => env) : unreachable(),
       TENANT_METRICS: this.runtime.namespace(TenantMetrics, () => env),
       METRICS: { writeDataPoint: (point: World["dataPoints"][number]) => this.dataPoints.push(point) },
       METRICS_DATASET: "tumpel_metrics_scenario",
@@ -522,15 +532,21 @@ export class World {
     return supervisor;
   }
 
-  async computeMs(operation: string, input: unknown): Promise<number> {
-    const spent = ioClock.spentMs;
-    const started = performance.now();
-    await this.api.call(operation, input).catch((error: unknown) => {
-      if (error instanceof Error && /as invalid:/.test(error.message)) throw error;
-    });
-    const elapsed = performance.now() - started - (ioClock.spentMs - spent);
+  private async coldMs(step: () => Promise<unknown>): Promise<number> {
+    collectGarbage();
+    const started = cpuMs();
+    await step();
+    const elapsed = cpuMs() - started;
     await this.runtime.settle();
     return elapsed;
+  }
+
+  computeMs(operation: string, input: unknown): Promise<number> {
+    return this.coldMs(() =>
+      this.api.call(operation, input).catch((error: unknown) => {
+        if (error instanceof Error && /as invalid:/.test(error.message)) throw error;
+      }),
+    );
   }
 
   async seeded(): Promise<string> {
@@ -541,6 +557,7 @@ export class World {
       ),
     );
     const directory = mkdtempSync(join(tmpdir(), "budget-"));
+    this.seedDirectories.push(directory);
     const db = join(directory, "central.sqlite");
     this.db.sql.db.exec(`VACUUM INTO '${db}'`);
     const seeded: Seeded = {
@@ -583,12 +600,7 @@ export class World {
     if (at === null || at > Date.now()) return null;
     ctx.storage.alarmAt = null;
     await ctx.unblocked();
-    const spent = ioClock.spentMs;
-    const started = performance.now();
-    await (object as unknown as { alarm(): Promise<void> }).alarm();
-    const elapsed = performance.now() - started - (ioClock.spentMs - spent);
-    await this.runtime.settle();
-    return elapsed;
+    return this.coldMs(() => (object as unknown as { alarm(): Promise<void> }).alarm());
   }
 
   hostOnline(name: string): Promise<Host> {
@@ -817,6 +829,7 @@ export class World {
     const faults = flight.faults;
     flight.reset();
     this.runtime.close();
+    for (const directory of this.seedDirectories) rmSync(directory, { recursive: true });
     assert.deepEqual(faults, [], "a Durable Object or the Worker threw during the scenario");
   }
 }

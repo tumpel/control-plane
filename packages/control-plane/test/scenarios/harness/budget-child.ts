@@ -55,11 +55,7 @@ const alarm = async (): Promise<boolean> => {
 
 const measured = async (): Promise<number | null> => {
   if (budgetCase.kind === "Operation") {
-    return timed(() =>
-      api.call(budgetCase.operation, budgetCase.input).catch((error: unknown) => {
-        if (error instanceof Error && /as invalid:/.test(error.message)) throw error;
-      }),
-    );
+    return timed(() => api.call(budgetCase.operation, budgetCase.input));
   }
   const run = () => (object as { alarm(): Promise<void> }).alarm();
   for (let step = 1; step < budgetCase.step; step++) {

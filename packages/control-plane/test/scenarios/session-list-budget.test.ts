@@ -3,10 +3,8 @@ import { test } from "node:test";
 import { ChannelProtocol, SessionSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { loadedTenant } from "./harness/loaded-tenant.ts";
-import { BUDGETS, TENANT_ID } from "./harness/world.ts";
+import { BUDGETS, COLD_CHILD_BUDGET_MS, TENANT_ID } from "./harness/world.ts";
 
-const WORST_CI_CHILD_MS = 40.7;
-const BUDGET_MS = Math.ceil((WORST_CI_CHILD_MS * 1.25) / 5) * 5;
 const PAGE_CASE = {
   kind: "Operation",
   operation: "listSessions",
@@ -56,7 +54,7 @@ test("a session list page stays inside the budget and reads no more rows as the 
   assert.deepEqual(first.ids, ordered.slice(0, 50));
   const ms = world.childMs(await world.seeded(), PAGE_CASE) ?? Number.POSITIVE_INFINITY;
   console.log(`${ms.toFixed(2)} ms cold, ${first.rows} rows read`);
-  assert.ok(ms <= BUDGET_MS, `a page of 50 took ${ms.toFixed(2)} ms, over ${BUDGET_MS} ms`);
+  assert.ok(ms <= COLD_CHILD_BUDGET_MS, `a page of 50 took ${ms.toFixed(2)} ms, over ${COLD_CHILD_BUDGET_MS} ms`);
 
   await world.tick(1);
   for (let at = 60; at < 90; at++) {
@@ -67,7 +65,10 @@ test("a session list page stays inside the budget and reads no more rows as the 
   assert.deepEqual(grown.ids, first.ids);
   assert.equal(grown.rows, first.rows);
   const grownMs = world.childMs(await world.seeded(), PAGE_CASE) ?? Number.POSITIVE_INFINITY;
-  assert.ok(grownMs <= BUDGET_MS, `a page of 50 of 100 took ${grownMs.toFixed(2)} ms, over ${BUDGET_MS} ms`);
+  assert.ok(
+    grownMs <= COLD_CHILD_BUDGET_MS,
+    `a page of 50 of 100 took ${grownMs.toFixed(2)} ms, over ${COLD_CHILD_BUDGET_MS} ms`,
+  );
 
   const unpagedHttp = await world.fetch(world.owner, "GET", "/v1/sessions");
   assert.equal(unpagedHttp.status, 400);
