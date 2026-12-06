@@ -11,6 +11,8 @@ import {
   SecretSetSchema,
   type SecretSetUpdateSchema,
   TenantTierSchema,
+  TranscriptFollowingSchema,
+  TranscriptFollowSchema,
 } from "@tumpel/schemas";
 import { eq } from "drizzle-orm";
 import type { z } from "zod";
@@ -20,8 +22,16 @@ import { centralDb } from "./db/client.ts";
 import { migrateDurableObject } from "./durable-migrate";
 import { seal, unseal } from "./envelope.ts";
 import { eventCursorExpired } from "./event-channel.ts";
-import { acceptEventSocket, deliverEvents, readEventPages, readEventSubscription, sendReady } from "./event-sockets.ts";
-import { type GitHubUser, REPOSITORY_TOKEN } from "./github.ts";
+import {
+  acceptEventSocket,
+  deliverEvents,
+  EventAttachmentSchema,
+  readEventPages,
+  readEventSubscription,
+  sendEvent,
+  sendReady,
+} from "./event-sockets.ts";
+import { type GitHubUser, parseJson, REPOSITORY_TOKEN } from "./github.ts";
 import type { Env } from "./index";
 import { type LegacyMember, legacyMembers, type PlaintextRow } from "./legacy-secrets.ts";
 import {
@@ -414,8 +424,23 @@ export class Tenant extends TenantConnectors {
     return new Response(null, { status: 101, webSocket: accepted.client });
   }
 
-  override webSocketMessage(socket: WebSocket): void {
-    socket.close(1003, "the event channel sends events and takes no messages");
+  override webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): void {
+    const subscription = EventAttachmentSchema.parse(socket.deserializeAttachment());
+    if (!subscription.transcripts) {
+      socket.close(1003, "the event channel sends events and takes no messages");
+      return;
+    }
+    const follow = TranscriptFollowSchema.safeParse(typeof message === "string" ? parseJson(message) : null);
+    if (!follow.success) {
+      socket.close(1003, "send a valid TranscriptFollow message");
+      return;
+    }
+    subscription.follows = follow.data.sessions;
+    socket.serializeAttachment(subscription);
+    sendEvent(
+      socket,
+      JSON.stringify(TranscriptFollowingSchema.parse({ event: "TranscriptFollowing", sessions: subscription.follows })),
+    );
   }
 
   override webSocketClose(socket: WebSocket, code: number, reason: string): void {

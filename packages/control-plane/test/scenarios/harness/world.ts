@@ -431,6 +431,10 @@ export class World {
     return this.tenants.instance(this.owner.tenantId).ctx.getWebSockets();
   }
 
+  hibernateTenant(): void {
+    this.tenants.hibernate(this.owner.tenantId);
+  }
+
   tenantRpc(): { handleForTenant(request: TenantRequest, writes: number): Promise<unknown> } {
     return this.tenants.instance(this.owner.tenantId).object as ReturnType<World["tenantRpc"]>;
   }

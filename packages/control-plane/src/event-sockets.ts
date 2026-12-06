@@ -1,4 +1,9 @@
-import { EventsReadySchema, EventsResetSchema, TenantEventTypeSchema } from "@tumpel/schemas";
+import {
+  EventsReadySchema,
+  EventsResetSchema,
+  TenantEventTypeSchema,
+  TranscriptFollowSetSchema,
+} from "@tumpel/schemas";
 import { z } from "zod";
 import { type ListEventsInput, type Listed, type NewTenantEvent, PAGE_SIZE } from "./tenant-events.ts";
 
@@ -12,6 +17,10 @@ export const SubscriptionSchema = z.object({
 });
 export type Subscription = z.infer<typeof SubscriptionSchema>;
 
+export const EventAttachmentSchema = SubscriptionSchema.extend({
+  follows: TranscriptFollowSetSchema.default([]),
+});
+
 export const readEventSubscription = (request: Request): Subscription => {
   if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
     throw new Error("the event channel answers WebSocket upgrades only, which the Worker sends");
@@ -24,7 +33,7 @@ const matches = (subscription: Subscription, event: NewTenantEvent): boolean =>
   (subscription.sessionId === null || ("sessionId" in event && event.sessionId === subscription.sessionId)) &&
   (subscription.triggerId === null || ("triggerId" in event && event.triggerId === subscription.triggerId));
 
-const sendEvent = (socket: WebSocket, message: string): boolean => {
+export const sendEvent = (socket: WebSocket, message: string): boolean => {
   try {
     socket.send(message);
     return true;
@@ -76,7 +85,7 @@ export function* acceptEventSocket(
 
 export const sendReady = (socket: WebSocket): void => {
   if (socket.readyState !== WebSocket.READY_STATE_OPEN) return;
-  const { transcripts, cursor } = SubscriptionSchema.parse(socket.deserializeAttachment());
+  const { transcripts, cursor } = EventAttachmentSchema.parse(socket.deserializeAttachment());
   if (transcripts) {
     sendEvent(socket, JSON.stringify(EventsReadySchema.parse({ event: "EventsReady", lastEventId: cursor })));
   }
@@ -84,7 +93,7 @@ export const sendReady = (socket: WebSocket): void => {
 
 export function* pendingEvents(webSockets: readonly WebSocket[]): Generator<ListEventsInput, void, Listed> {
   const sockets = webSockets.filter((socket) => socket.readyState === WebSocket.READY_STATE_OPEN);
-  const subscriptions = sockets.map((socket) => SubscriptionSchema.parse(socket.deserializeAttachment()));
+  const subscriptions = sockets.map((socket) => EventAttachmentSchema.parse(socket.deserializeAttachment()));
   const [first] = subscriptions;
   if (first === undefined) return;
   let cursor = Math.min(...subscriptions.map((subscription) => subscription.cursor));
