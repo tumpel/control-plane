@@ -171,7 +171,9 @@ test("a child times a small step under 10 ms while the parent holds a large heap
   const input = { tenantId: TENANT_ID, afterEventId: null, events: [], sessionId: null, triggerId: null };
   const { ms, result } = world.childRun(seeded, { kind: "Operation", operation: "listEvents", input });
 
-  z.object({ listed: EventsReadSchema }).parse(result);
+  const { listed } = z.object({ listed: EventsReadSchema }).parse(result);
+  assert.equal(listed.kind, "Read");
+  assert.deepEqual(listed.page.events, []);
   console.log(`listEvents in a child beside ${ballast.length} parent objects: ${ms?.toFixed(2)} ms`);
   assert.ok(ms !== null && ms < 10, `the child step took ${ms} ms`);
 });

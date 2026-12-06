@@ -67,5 +67,8 @@ const measured = async (): Promise<{ ms: number | null; result?: unknown }> => {
   return { ms: (await timed(run)).ms };
 };
 
-process.stdout.write(`${JSON.stringify(await measured())}\n`);
+const line = `${JSON.stringify(await measured())}\n`;
+await new Promise<void>((resolve, reject) =>
+  process.stdout.write(line, (error) => (error ? reject(error) : resolve())),
+);
 process.exit(0);
