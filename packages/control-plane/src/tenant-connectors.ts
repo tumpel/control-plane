@@ -35,6 +35,7 @@ import {
   deleteRecallWebhook,
   type RecallAccount,
   readRecallAccount,
+  recallWebhookPath,
   registerRecallWebhook,
 } from "./recall-webhooks.ts";
 import { apiOriginOf } from "./settings.ts";
@@ -327,10 +328,7 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
       throw new Error(`recall webhook registration failed because ${detail}`);
     }
     const { accessToken } = served.token;
-    const callback = new URL(
-      `/v1/recall/webhook/${encodeURIComponent(tenantId)}/${encodeURIComponent(connectorId)}`,
-      apiOriginOf(this.env),
-    );
+    const callback = new URL(recallWebhookPath(tenantId, connectorId), apiOriginOf(this.env));
     const registration = await registerRecallWebhook(account.origin, accessToken, callback.href);
     const { recallWebhooks } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);

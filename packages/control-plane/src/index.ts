@@ -222,6 +222,7 @@ import { handlePrebuilds } from "./prebuilds";
 import { type SignerEnv, signerOf } from "./presign";
 import { handlePushSubscriptions } from "./push-subscriptions.ts";
 import { admitCaller, limitRefused, type RateLimit, rateLimited } from "./rate-limit.ts";
+import { handleRecallWebhook } from "./recall-webhooks.ts";
 import { noticeRelease } from "./release-notices.ts";
 import { readRelease } from "./releases";
 import { keyPrefixMismatch, type UnreadableSecretSet, unreadableSecretSet } from "./secret-members.ts";
@@ -2062,6 +2063,8 @@ export default {
     }
     const bounded = await withinBodyBound(request, bodyBoundOf(request.method, url.pathname));
     if (bounded instanceof Response) return withHeaders(bounded, cors);
+    const recall = await handleRecallWebhook(bounded, url, env);
+    if (recall !== null) return withHeaders(recall, cors);
     const response = await dispatch(bounded, url, rateLimited(env, signedWebhook(url.pathname))).catch(limitRefused);
     return withHeaders(response, cors);
   },
