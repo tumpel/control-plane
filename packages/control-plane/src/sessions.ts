@@ -11,7 +11,6 @@ import {
   StartRefusalSchema,
   SteerCreateSchema,
   type SteerSchema,
-  TranscriptPageSchema,
   TranscriptQuerySchema,
   TurnPathSchema,
   TurnSendSchema,
@@ -68,7 +67,6 @@ import {
 } from "./tenant-sessions.ts";
 import { ticketBranch, ticketPrompt } from "./ticket-prompt.ts";
 import {
-  byTurn,
   chunksFrom,
   chunksWithin,
   DEFAULT_PAGE_BYTES,
@@ -78,11 +76,12 @@ import {
   type Range,
   type StoredChunk,
   type TranscriptLine,
+  type TranscriptPage,
+  transcriptPage,
   transcriptPrefix,
 } from "./transcript.ts";
 import { dropRoute } from "./trigger-routes.ts";
 
-export type TranscriptPage = z.infer<typeof TranscriptPageSchema>;
 export type TranscriptQuery = z.infer<typeof TranscriptQuerySchema>;
 const PAGE_LIMIT = SessionListQuerySchema.shape.limit;
 const unpagedList: z.core.$ZodErrorMap = (issue) =>
@@ -1074,14 +1073,7 @@ export const readTranscript = async (
       page = paged.page;
       if (page.full) break;
     }
-    return ok({
-      form: "Compact" as const,
-      sessionId,
-      sessionState: cursor.sessionState,
-      turns: byTurn(page.lines),
-      cursor: page.cursor,
-      finished: !cursor.inFlight && page.cursor >= cursor.lastLineSeq,
-    });
+    return ok(transcriptPage(page, true, { ...cursor, sessionId }));
   }
   let read = cursor;
   for (;;) {
@@ -1090,16 +1082,7 @@ export const readTranscript = async (
     if (!paged.ok) return unreadable(paged.lineSeq);
     page = paged.page;
     if (page.full || fetched.length === 0 || page.cursor >= read.lastLineSeq) {
-      const finished = !read.inFlight && page.cursor >= read.lastLineSeq;
-      return ok(
-        TranscriptPageSchema.parse({
-          form: "Raw",
-          sessionState: read.sessionState,
-          lines: page.lines,
-          cursor: page.cursor,
-          finished,
-        }),
-      );
+      return ok(transcriptPage(page, false, { ...read, sessionId }));
     }
     const { cursor: next } = await readAfter(page.cursor);
     if (next === null) return sessionNotFound(sessionId);
