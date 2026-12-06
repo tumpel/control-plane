@@ -33,15 +33,15 @@ An Owner enables events on a connector. The control plane finds the sender's eve
 
 7. Completion. A 201 `{id, secret}` writes the registration, the sender's id and the `whsec_` key sealed with the tenant's envelope encryption, only if `updatedAt` still equals the reservation's value. The receiver is then `Active`. The key never enters a persona secret set, an MCP result, a log or any read.
 
-8. Stale completion. When another change moved `updatedAt` during the call, the completion writes nothing, so acceptance stays revoked. It removes the route and calls `deregister` when a token remains. Otherwise, or when that fails, the enable answers 409 `ConnectorChanged`, and the detail names the receiver URL and the sender's registration id.
+8. Stale completion. When another change moved `updatedAt` during the call, the completion writes nothing, so acceptance stays revoked. It removes that attempt's route and calls `deregister` when a token remains. Otherwise, or when that fails, the enable answers 409 `ConnectorChanged`, and the detail names the receiver URL and the sender's registration id.
 
-9. Registration failure. A sender refusal deletes the receiver and the route, and the enable fails with the sender's status and bounded detail. A lost response or a timeout leaves the receiver `Registering` with its URL. The Owner finds the orphan by that URL through the sender's list operation and removes it with the sender's delete operation.
+9. Registration failure. A sender refusal runs the guard of decision 7. If the guard holds, it deletes that attempt's receiver and route, and the enable fails with the sender's status and bounded detail. Otherwise it changes nothing, and the enable answers 409 `ConnectorChanged`. A lost response or a timeout leaves the receiver `Registering` with its URL. The Owner finds the orphan by that URL through the sender's list operation and removes it with the sender's delete operation.
 
-10. Removal. Disable, disconnect and delete revoke acceptance first: one transaction deletes the registration and the receiver. Then the route goes, and `deregister` runs with the connector's token. Disconnect clears the credential last. A failed `deregister` fails the operation and names the URL and the sender's registration id. A retry finds no receiver. Event replacement disables each removed event and enables each added one.
+10. Removal. Disable, disconnect and delete revoke acceptance first: one transaction deletes the registration and the receiver. Then the route goes, and `deregister` runs with the connector's token. Disconnect clears the credential last, guarded by the `updatedAt` its revocation wrote. A concurrent credential change stays in place, and the disconnect answers 409 `ConnectorChanged`. A failed `deregister` fails the operation and names the URL and the sender's registration id. A retry finds no receiver. Event replacement disables each removed event and enables each added one.
 
-11. Admission. Before the route lookup, a Workers rate limit keyed on the client address allows 600 requests a minute. Before any key work the receiver checks: `receiverId` is a UUID, the raw body is at most 4000 bytes, `webhook-id` is at most 255 characters, `webhook-timestamp` is at most 12 decimal digits, and `webhook-signature` is at most 8 entries and 1024 characters.
+11. Admission. Before the D1 route lookup, `receiverId` must be a UUID, and a Workers rate limit keyed on the client address allows 600 requests a minute. Before any key work the receiver checks: the raw body is at most 4000 bytes, `webhook-id` is at most 255 characters, `webhook-timestamp` is at most 12 decimal digits, and `webhook-signature` is at most 8 entries and 1024 characters.
 
-12. Verification. The route resolves `receiverId` to one tenant, and the rest runs in that tenant's Durable Object. The receiver must be `Active` and its connector connected. Any `v1,` entry must equal, in constant time, the base64 HMAC-SHA256 under the base64-decoded `whsec_` key of the literal bytes `<webhook-id>.<webhook-timestamp>.` and the raw body. A timestamp more than 300 seconds old or ahead fails.
+12. Verification. The route resolves `receiverId` to one tenant, and the rest runs in that tenant's Durable Object. The receiver must be `Active` and its connector connected. At least one `v1,` entry must equal, compared in constant time, the base64 HMAC-SHA256 under the base64-decoded `whsec_` key of the literal bytes `<webhook-id>.<webhook-timestamp>.` and the raw body. Nonmatching entries beside it do not fail it. A timestamp more than 300 seconds old or ahead fails.
 
 13. Payload. A verified delivery spends the tenant's `WEBHOOK_RATE` budget. Only then is the body parsed as JSON. Its `type` must equal the receiver's event, and `data.sessionId` must be an `EntityId`. A failure from here on appends a `WebhookDeliveryRefused` tenant event. Earlier failures append nothing.
 
@@ -49,7 +49,7 @@ An Owner enables events on a connector. The control plane finds the sender's eve
 
 15. Retention. A receipt lives until its session is deleted, when it cascades with its turn. Disable keeps receipts, because a replay to a removed route answers 404 before any receipt is read.
 
-16. Routing and prompt. `data.sessionId` is looked up only in the tenant's sessions, so a foreign session answers as an unknown one. The prompt names the connector, the event and the `webhook-id`, then carries the body. A prompt over the 4000-character delivery prompt limit answers 413. Success is durable acceptance. Dispatch belongs to the turn lifecycle, and retries stay at the sender.
+16. Routing and prompt. `data.sessionId` is looked up only in the tenant's sessions, so a foreign session answers as an unknown one. The prompt reserves room for the connector, the event and the `webhook-id`, then carries as much of the verified body as fits the 4000-character delivery prompt limit. A cut body ends with a marker. Success is durable acceptance. Dispatch belongs to the turn lifecycle, and retries stay at the sender.
 
 17. Session id. The shared offer sets `TUMPEL_SESSION_ID` after the secret-set variables, for all five harnesses. The guest passes it, and no other offer variable, into a prebuild's setup through `image_environment`. The value is fixed per session, so an existing session restarts its harness once, at its next turn start.
 
@@ -66,7 +66,6 @@ An Owner enables events on a connector. The control plane finds the sender's eve
 | 13       | Not JSON, another `type`, or a bad `data.sessionId`           | 400    | `InvalidRequest`                  |
 | 14       | Accepted, or a duplicate                                      | 200    | `{turnId}`                        |
 | 16       | Unknown or foreign session                                    | 404    | `SessionNotFound`                 |
-| 16       | Prompt over 4000 characters                                   | 413    | `PayloadTooLarge`                 |
 | 16       | Session Archived, Failed or Stopping, or another send refusal | 409    | the send refusal's code           |
 | 16       | Deploy draining                                               | 503    | `Draining`, with `Retry-After`    |
 
@@ -87,10 +86,10 @@ An Owner enables events on a connector. The control plane finds the sender's eve
 
 ## Test plan
 
-1. Unit: verification against a signature built per the specification, several entries, a bad key, timestamps 301 seconds old and ahead, every bound, and a prompt one character over the limit.
+1. Unit: verification against a signature built per the specification, several entries, a bad key, timestamps 301 seconds old and ahead, every bound, a nonmatching entry beside a matching one, and a body cut to fit the prompt.
 2. Scenarios, through the real request path: concurrent duplicates share one `turnId` and one receipt. A replay after archive and during drain returns the accepted `turnId`. A valid signature naming another tenant's session answers 404. A refusal writes no receipt. A stale completion leaves the receiver revoked. A redirect and a foreign-origin document fail the enable.
 3. Dev: a turn on each harness and a prebuild setup print the session id from their own process.
-4. Dev, last: a session posts a recall question with `$TUMPEL_SESSION_ID`, and the answer starts one turn. After recall redelivers it, the record names recall's delivery id, both attempt outcomes with the same accepted `turnId`, and the session's turn count before and after the redelivery.
+4. Dev, last: a session posts a recall question with `$TUMPEL_SESSION_ID`, and the answer starts one turn. After recall redelivers it, the record names recall's delivery id, both attempt outcomes with the same accepted `turnId`, and the session's turn count before and after the redelivery. Pass: the first attempt adds one turn, and the redelivery leaves the count unchanged.
 
 ## FAQ
 
