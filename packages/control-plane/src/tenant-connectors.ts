@@ -15,6 +15,7 @@ import {
   exchangeCode,
   needsRefresh,
   pkcePair,
+  REFRESH_MARGIN_MS,
   refreshBundle,
   register,
   STATE_PURPOSE,
@@ -600,8 +601,9 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
       )
       .toArray();
     if (grant === undefined) return null;
-    const bundle = await this.grantBundle(connectorId, grant.bundle_sealed);
-    return needsRefresh(bundle, now) ? null : bundle.accessToken;
+    const bundle = await this.grantBundle(connectorId, grant.bundle_sealed).catch(() => null);
+    if (bundle === null || bundle.expiresAt === null || bundle.expiresAt - now <= REFRESH_MARGIN_MS) return null;
+    return bundle.accessToken;
   }
 
   private async grantBundle(connectorId: string, sealed: string): Promise<Bundle> {
