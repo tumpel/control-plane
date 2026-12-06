@@ -528,6 +528,9 @@ const SNAPSHOT_SELECT = `SELECT * FROM (
   SELECT snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key, NULL, reason, detail, failed_at, created_at, created_at FROM snapshot_failures
 )`;
 
+const RECALL_CONNECTOR_NAME = "recall";
+const RECALL_TOKEN_VARIABLE = "CDE_CONNECTOR_RECALL";
+const RECALL_ENDPOINT_VARIABLE = "RECALL_ENDPOINT";
 const BOX_IDLE_SECONDS = 15 * 60;
 const IN_FLIGHT = ["Offered", "Running"];
 const PREBUILD_FIX = "Fix what the detail names, then start the prebuild again with rebuild set";
@@ -795,6 +798,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected eventsAppended = false;
   private readonly runningTails = new Map<string, Promise<RunningTail>>();
   private readonly dispatchingOffers = new Set<string>();
+
+  protected abstract storedConnectorToken(connectorId: string, now: number): Promise<string | null>;
 
   protected abstract failPrebuild(
     prebuildId: string,
@@ -3473,6 +3478,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
       );
       return { kind: "Withdrawn" };
     }
+    const prebuild = this.hostPrebuild(session.session_id);
+    const recall =
+      session.harness === "ClaudeCode" && prebuild === null
+        ? uses.find((use) => use.name === RECALL_CONNECTOR_NAME)
+        : undefined;
+    const recallToken = recall === undefined ? null : await this.storedConnectorToken(recall.connector_id, now);
+    const recallVariables =
+      recall === undefined || recallToken === null
+        ? []
+        : [
+            { name: RECALL_TOKEN_VARIABLE, value: recallToken },
+            { name: RECALL_ENDPOINT_VARIABLE, value: new URL(recall.url).origin },
+          ];
     const turnKey = await keyStoreOf(this.env).signingKey(TURN_TOKEN_PURPOSE);
     const builtIn = this.tumpelMcp(session.session_id)
       ? [{ connector_id: TUMPEL_CONNECTOR_ID, name: TUMPEL_CONNECTOR_ID, url: `${session.endpoint}${MCP_PATH}` }]
@@ -3487,7 +3505,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       })),
     );
     const { secretSetId } = persona;
-    const prebuild = this.hostPrebuild(session.session_id);
     const members = prebuild === null ? await this.members(secretSetId) : [];
     const dispatch =
       prebuild === null
@@ -3553,10 +3570,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
       );
       return { kind: "Withdrawn" };
     }
-    const variables =
+    const repositoryVariables =
       owners === null || target === null
         ? credential.variables
         : withOwnerTokens(credential.variables, owners.value, target);
+    const variables = [...repositoryVariables, ...recallVariables];
     const identity = await this.commitIdentityOf(minted, source, secretSetId, this.secretSetName(session));
     if (identity.kind === "Refused") {
       await this.failTurn(tenantId, turnId, "RepositoryTokenRefused", identity.detail, iso(now));

@@ -93,7 +93,7 @@ const codeContext = (claudeSetupId: string): string => `claude-setup/${claudeSet
 
 type SetupPlacementInputs = { kind: "Read"; image: ImageAvailability; hosts: HostRecord[] };
 
-export class TenantClaudeSetups extends TenantPrebuilds {
+export abstract class TenantClaudeSetups extends TenantPrebuilds {
   private claudeSetupRow(claudeSetupId: string): ClaudeSetupRow | null {
     const [row] = this.ctx.storage.sql
       .exec<ClaudeSetupRow>(`${CLAUDE_SETUP_SELECT} WHERE claude_setup_id = ?`, claudeSetupId)
