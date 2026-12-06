@@ -3,6 +3,7 @@ import {
   acked,
   arrival,
   type BoxHold,
+  CHANNEL_PROTOCOL_NEWEST,
   type ControlEnvelope,
   type ControlMessage,
   DISK_FREE_CHANNEL_PROTOCOL,
@@ -300,15 +301,15 @@ export const welcome = (holds: BoxHold[] | null, context: ControlContext): Promi
 const helloVersion = (connection: ControlConnection, text: string, context: ControlContext): number | Received => {
   if (connection.phase === "Open") return connection.protocolVersion;
   const greeting = parseEnvelope(HelloVersionSchema, text);
-  if (!greeting.ok) return ChannelProtocol.Version;
+  if (!greeting.ok) return CHANNEL_PROTOCOL_NEWEST;
   const { protocolVersion, channelProtocolOldest } = greeting.value;
   const oldest = channelProtocolOldest ?? protocolVersion;
-  const negotiated = Math.min(protocolVersion, ChannelProtocol.Version);
+  const negotiated = Math.min(protocolVersion, CHANNEL_PROTOCOL_NEWEST);
   if (negotiated >= Math.max(oldest, ChannelProtocol.Oldest)) return negotiated;
   return close(
     context.port,
     CloseCode.UnsupportedVersion,
-    `${oldest === protocolVersion ? `protocol version ${protocolVersion} is` : `protocol versions ${oldest} to ${protocolVersion} are`} not supported; this control plane speaks ${ChannelProtocol.Oldest} to ${ChannelProtocol.Version}, update the supervisor`,
+    `${oldest === protocolVersion ? `protocol version ${protocolVersion} is` : `protocol versions ${oldest} to ${protocolVersion} are`} not supported; this control plane speaks ${ChannelProtocol.Oldest} to ${CHANNEL_PROTOCOL_NEWEST}, update the supervisor`,
   );
 };
 

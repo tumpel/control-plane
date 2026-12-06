@@ -240,6 +240,7 @@ export class World {
       RELEASES_SECRET_ACCESS_KEY: "scenario",
       API_ORIGIN: "https://api.scenario.test",
       GITHUB_API_ORIGIN: this.github.origin,
+      OPENROUTER_ORIGIN: "https://openrouter.scenario.test",
       ACCESS_ISSUER: this.access.issuer,
       ACCESS_AUD: ACCESS_AUDIENCE,
       VAPID_PRIVATE_KEY:

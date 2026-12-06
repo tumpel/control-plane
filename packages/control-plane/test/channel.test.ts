@@ -5,6 +5,7 @@ import { ChannelProtocol, CloseCode } from "@tumpel/schemas";
 import * as control from "../src/channel/control.ts";
 import { refusal, resendable } from "../src/channel/failure.ts";
 import {
+  CHANNEL_PROTOCOL_NEWEST,
   type ControlEnvelope,
   emptyLedger,
   type HostEnvelope,
@@ -247,15 +248,15 @@ for (const version of [ChannelProtocol.Oldest - 2, ChannelProtocol.Oldest - 1]) 
     await link.hello(undefined, version);
     assert.deepEqual(link.closed, {
       code: CloseCode.UnsupportedVersion,
-      reason: `protocol version ${version} is not supported; this control plane speaks ${ChannelProtocol.Oldest} to ${ChannelProtocol.Version}, update the supervisor`,
+      reason: `protocol version ${version} is not supported; this control plane speaks ${ChannelProtocol.Oldest} to ${CHANNEL_PROTOCOL_NEWEST}, update the supervisor`,
     });
     assert.equal(link.connection.phase, "Closed");
   });
 }
 
-test("a Hello above ChannelProtocol.Version that names no older version it speaks is refused as an unsupported version", async () => {
+test("a Hello above the newest channel version this control plane speaks that names no older version it speaks is refused as an unsupported version", async () => {
   const link = setup().connect();
-  await link.hello(undefined, ChannelProtocol.Version + 1);
+  await link.hello(undefined, CHANNEL_PROTOCOL_NEWEST + 1);
   assert.equal(link.closed?.code, CloseCode.UnsupportedVersion);
   assert.equal(link.connection.phase, "Closed");
 });
@@ -283,7 +284,7 @@ test("a Hello on protocol version 1, without the fields later versions added, is
   assert.equal(link.closed?.code, CloseCode.UnsupportedVersion);
   assert.equal(
     link.closed?.reason,
-    `protocol version 1 is not supported; this control plane speaks ${ChannelProtocol.Oldest} to ${ChannelProtocol.Version}, update the supervisor`,
+    `protocol version 1 is not supported; this control plane speaks ${ChannelProtocol.Oldest} to ${CHANNEL_PROTOCOL_NEWEST}, update the supervisor`,
   );
   assert.equal(link.connection.phase, "Closed");
 });

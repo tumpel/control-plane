@@ -816,7 +816,6 @@ export const sealContext = (secretSetId: string, name: string): string => `${sec
 export abstract class TenantSessions extends DurableObject<Env> {
   protected eventsAppended = false;
   private readonly runningTails = new Map<string, Promise<RunningTail>>();
-  private readonly settlingHosts = new Set<string>();
   private readonly dispatchingOffers = new Set<string>();
 
   protected abstract storedConnectorToken(connectorId: string, now: number): Promise<string | null>;
@@ -1570,9 +1569,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected async startWaiting(tenantId: string, sessionId: string, turnId: string): Promise<void> {
-    const session = this.sessionRow(sessionId);
-    if (session !== null && this.settlingHosts.has(session.host_id)) return;
-    if (session?.state !== "Stopping") return this.runQueued(tenantId, turnId);
+    if (this.sessionRow(sessionId)?.state !== "Stopping") return this.runQueued(tenantId, turnId);
   }
 
   protected cancelWaiting(
@@ -2276,16 +2273,31 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .run();
   }
 
-  protected async forgetHostUsage(hostId: string, now: number): Promise<void> {
+  protected async forgetHostUsage(hostId: string, host: string, now: number): Promise<void> {
     const tenantId = this.ctx.id.name;
     if (tenantId === undefined) throw new Error(`the tenant Durable Object revoking host ${hostId} has no name`);
-    const host = await this.hostName(tenantId, hostId);
+    const turnDetail = `host ${host} was revoked during the turn; send the turn again on another host`;
+    const snapshotDetail = `host ${host} was revoked before it answered the snapshot`;
     const sql = this.ctx.storage.sql;
-    this.settlingHosts.add(hostId);
-    const stopped = this.ctx.storage.transactionSync(() => {
+    const { requests, inFlight, stopped } = this.ctx.storage.transactionSync(() => {
       sql.exec("DELETE FROM host_reports WHERE host_id = ?", hostId);
       forgetSupervisorUpdates(sql, hostId);
-      return sql
+      const requests = sql
+        .exec<SnapshotRequestRow>(
+          `SELECT r.snapshot_id, r.session_id, r.box_id, r.turn_id, r.snapshot_seq, r.storage_key
+          FROM snapshot_requests r JOIN sessions s ON s.session_id = r.session_id WHERE s.host_id = ?`,
+          hostId,
+        )
+        .toArray();
+      for (const request of requests) this.writeSnapshotFailure(request, "NotAnswered", snapshotDetail, iso(now));
+      const inFlight = sql
+        .exec<{ turn_id: string }>(
+          `SELECT t.turn_id FROM turns t JOIN sessions s ON s.session_id = t.session_id
+          WHERE s.host_id = ? AND ${DISPATCHED("t")} ORDER BY t.created_at, t.rowid`,
+          hostId,
+        )
+        .toArray();
+      const stopped = sql
         .exec<{ session_id: string }>(
           `UPDATE sessions SET state = 'Stopped', updated_at = ? WHERE host_id = ?
             AND state IN ('Starting', 'Running', 'Idle', 'Stopping')
@@ -2295,12 +2307,31 @@ export abstract class TenantSessions extends DurableObject<Env> {
           hostId,
         )
         .toArray();
+      return { requests, inFlight, stopped };
     });
     for (const { session_id } of stopped) this.sessionEntered(session_id, "Stopped", now);
-    try {
-      await this.failRevokedHostWork(tenantId, hostId, host, now);
-    } finally {
-      this.settlingHosts.delete(hostId);
+    for (const { turn_id } of inFlight) {
+      const [unanswered] = sql
+        .exec<{ detail: string }>(
+          "SELECT detail FROM snapshot_failures WHERE turn_id = ? AND reason = 'NotAnswered' LIMIT 1",
+          turn_id,
+        )
+        .toArray();
+      if (unanswered === undefined)
+        await this.failTurn(tenantId, turn_id, "HostRevoked", turnDetail, iso(now), "Stopped");
+      else
+        await this.failTurn(
+          tenantId,
+          turn_id,
+          "SnapshotNotStored",
+          `${unanswered.detail}; send the turn again`,
+          iso(now),
+          "Stopped",
+        );
+    }
+    for (const request of requests) {
+      const session = this.sessionRow(request.session_id);
+      if (session !== null) await this.prebuildUnstored(session, snapshotDetail);
     }
     await this.offerHeld(tenantId, null);
   }
@@ -3832,34 +3863,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return snapshots;
   }
 
-  private async failRevokedHostWork(tenantId: string, hostId: string, host: string, now: number): Promise<void> {
-    const turnDetail = `host ${host} was revoked during the turn; send the turn again on another host`;
-    const snapshotDetail = `host ${host} was revoked before it answered the snapshot`;
-    const running = this.ctx.storage.sql
-      .exec<{ turn_id: string }>(
-        `SELECT t.turn_id FROM turns t JOIN sessions s ON s.session_id = t.session_id
-        WHERE t.host_id = ? AND ${DISPATCHED("t")} AND s.state != 'Stopped'`,
-        hostId,
-      )
-      .toArray();
-    for (const { turn_id } of running)
-      await this.failTurn(tenantId, turn_id, "HostRevoked", turnDetail, iso(now), "Stopped");
-    const requests = this.ctx.storage.sql
-      .exec<SnapshotRequestRow>(
-        `SELECT r.snapshot_id, r.session_id, r.box_id, r.turn_id, r.snapshot_seq, r.storage_key
-        FROM snapshot_requests r JOIN sessions s ON s.session_id = r.session_id WHERE s.host_id = ?`,
-        hostId,
-      )
-      .toArray();
-    for (const request of requests) {
-      this.recordSnapshotFailure(request, "NotAnswered", snapshotDetail, iso(now));
-      await this.snapshotNotStored(tenantId, request, snapshotDetail, "Stopped");
-      const session = this.sessionRow(request.session_id);
-      if (session === null) continue;
-      await this.prebuildUnstored(session, snapshotDetail);
-    }
-  }
-
   protected async hostEntry(tenantId: string, hostId: string): Promise<HostEntry> {
     const host = await hostOf(this.env.DB, tenantId, hostId);
     if (host === null) throw new Error(`host ${hostId} runs a session of tenant ${tenantId}, which does not list it`);
@@ -4545,23 +4548,25 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private recordSnapshotFailure(request: SnapshotRequestRow, reason: string, detail: string, failedAt: string): void {
+    this.ctx.storage.transactionSync(() => this.writeSnapshotFailure(request, reason, detail, failedAt));
+  }
+
+  private writeSnapshotFailure(request: SnapshotRequestRow, reason: string, detail: string, failedAt: string): void {
     const sql = this.ctx.storage.sql;
-    this.ctx.storage.transactionSync(() => {
-      sql.exec("DELETE FROM snapshot_requests WHERE snapshot_id = ?", request.snapshot_id);
-      sql.exec(
-        "INSERT INTO snapshot_failures (snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key, reason, detail, failed_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        request.snapshot_id,
-        request.session_id,
-        request.box_id,
-        request.turn_id,
-        request.snapshot_seq,
-        request.storage_key,
-        reason,
-        detail,
-        failedAt,
-        Date.now(),
-      );
-    });
+    sql.exec("DELETE FROM snapshot_requests WHERE snapshot_id = ?", request.snapshot_id);
+    sql.exec(
+      "INSERT INTO snapshot_failures (snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key, reason, detail, failed_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      request.snapshot_id,
+      request.session_id,
+      request.box_id,
+      request.turn_id,
+      request.snapshot_seq,
+      request.storage_key,
+      reason,
+      detail,
+      failedAt,
+      Date.now(),
+    );
   }
 
   private async snapshotAnswer(
