@@ -112,6 +112,7 @@ import tenant0105 from "../migrations/tenant/0105_room_wait_box_size.sql";
 import tenant0106 from "../migrations/tenant/0106_host_disk_free.sql";
 import tenant0107 from "../migrations/tenant/0107_room_signal_rollback.sql";
 import tenant0108 from "../migrations/tenant/0108_host_reports_present.sql";
+import tenant0109 from "../migrations/tenant/0109_host_welcomes.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -229,4 +230,5 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0106_host_disk_free", sql: tenant0106 },
   { name: "0107_room_signal_rollback", sql: tenant0107 },
   { name: "0108_host_reports_present", sql: tenant0108 },
+  { name: "0109_host_welcomes", sql: tenant0109 },
 ];
