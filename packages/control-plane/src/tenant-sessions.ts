@@ -22,7 +22,6 @@ import {
   type StartedSessionSchema,
   type SteerSchema,
   StopFailureSchema,
-  type TranscriptCursorResultSchema,
   TranscriptLineSchema,
   TurnCredentialRefusedSchema,
   TurnFailedEventSchema,
@@ -150,6 +149,7 @@ import {
   deleteTranscript,
   encodeChunk,
   firstChunkAfter,
+  type TranscriptCursor,
   type TranscriptLine,
   transcriptPrefix,
 } from "./transcript";
@@ -271,8 +271,6 @@ export type Archive =
   | { kind: "NotStopped"; state: SessionState };
 
 export type SessionDeleted = { kind: "Deleted"; triggerIds: string[] } | Exclude<Archive, { kind: "Archived" }>;
-
-export type TranscriptCursor = NonNullable<z.infer<typeof TranscriptCursorResultSchema>["cursor"]>;
 
 type UnheldTurnRow = { turn_id: string; state: string; offer_sent: number; unheld_heartbeats: number };
 

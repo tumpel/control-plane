@@ -1,10 +1,11 @@
 import type { R2Bucket } from "@cloudflare/workers-types/index.ts";
-import { TranscriptLineSchema, type TranscriptLinesSchema, TranscriptPageSchema } from "@tumpel/schemas";
+import { type TranscriptCursorResultSchema, TranscriptLineSchema, type TranscriptPageSchema } from "@tumpel/schemas";
 import type { z } from "zod";
 import type { Compactor } from "./compact.ts";
 
 export type TranscriptLine = z.infer<typeof TranscriptLineSchema>;
 export type TranscriptPage = z.infer<typeof TranscriptPageSchema>;
+export type TranscriptCursor = NonNullable<z.infer<typeof TranscriptCursorResultSchema>["cursor"]>;
 
 const LINE_SEQ_DIGITS = 16;
 
@@ -210,26 +211,25 @@ const byTurn = (lines: readonly TranscriptLine[]): CompactTranscriptTurn[] => {
 export const transcriptPage = (
   page: Page,
   compact: boolean,
-  cursor: Pick<z.infer<typeof TranscriptLinesSchema>, "sessionState" | "lastLineSeq" | "inFlight"> & {
-    sessionId: string;
-  },
+  cursor: TranscriptCursor,
+  sessionId: string,
 ): TranscriptPage => {
   const finished = !cursor.inFlight && page.cursor >= cursor.lastLineSeq;
   if (compact) {
     return {
       form: "Compact",
-      sessionId: cursor.sessionId,
+      sessionId,
       sessionState: cursor.sessionState,
       turns: byTurn(page.lines),
       cursor: page.cursor,
       finished,
     };
   }
-  return TranscriptPageSchema.parse({
+  return {
     form: "Raw",
     sessionState: cursor.sessionState,
     lines: page.lines,
     cursor: page.cursor,
     finished,
-  });
+  };
 };

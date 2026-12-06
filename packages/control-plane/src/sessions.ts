@@ -61,7 +61,6 @@ import {
   type StartedSession,
   type StartedSessionFromIssue,
   type StopFailure,
-  type TranscriptCursor,
   type Turn,
   type TurnFailure,
   type TurnSend,
@@ -76,6 +75,7 @@ import {
   pageOf,
   type Range,
   type StoredChunk,
+  type TranscriptCursor,
   type TranscriptLine,
   type TranscriptPage,
   transcriptPage,
@@ -1071,7 +1071,7 @@ export const readTranscript = async (
       page = paged.page;
       if (page.full) break;
     }
-    return ok(transcriptPage(page, true, { ...cursor, sessionId }));
+    return ok(transcriptPage(page, true, cursor, sessionId));
   }
   let read = cursor;
   for (;;) {
@@ -1080,7 +1080,7 @@ export const readTranscript = async (
     if (!paged.ok) return unreadable(paged.lineSeq);
     page = paged.page;
     if (page.full || fetched.length === 0 || page.cursor >= read.lastLineSeq) {
-      return ok(transcriptPage(page, false, { ...read, sessionId }));
+      return ok(transcriptPage(page, false, read, sessionId));
     }
     const { cursor: next } = await readAfter(page.cursor);
     if (next === null) return sessionNotFound(sessionId);
