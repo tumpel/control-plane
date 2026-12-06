@@ -423,8 +423,12 @@ export class World {
   }
 
   eventChannelSockets(): ServerSocket[] {
-    const channel = (this.env.EVENTS as Namespace<object>).instances.get(this.owner.tenantId);
+    const channel = this.eventChannels().instances.get(this.owner.tenantId);
     return channel?.ctx.getWebSockets() ?? [];
+  }
+
+  eventChannels(): Namespace<object> {
+    return this.env.EVENTS as Namespace<object>;
   }
 
   tenantSockets(): ServerSocket[] {

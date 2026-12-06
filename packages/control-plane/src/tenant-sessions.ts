@@ -63,6 +63,7 @@ import { durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { deployDraining, type RunningTurns } from "./deploy-drain";
 import { generateDataKey, seal, unseal } from "./envelope.ts";
+import { EventAttachmentSchema, sendEvent } from "./event-sockets.ts";
 import { type FoldCandidate, foldPrompts } from "./fold-prompt.ts";
 import {
   AGENT_SCOPE,
@@ -151,6 +152,7 @@ import {
   firstChunkAfter,
   type TranscriptCursor,
   type TranscriptLine,
+  transcriptBatchFrame,
   transcriptPrefix,
 } from "./transcript";
 import { mintTurnToken, TUMPEL_CONNECTOR_ID, TURN_TOKEN_SIGNING_PURPOSE } from "./turn-token.ts";
@@ -4250,7 +4252,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
         created_at: now,
       }),
     );
-    const succeeded = successResultOf(HarnessSchema.parse(session.harness));
+    const harness = HarnessSchema.parse(session.harness);
+    const succeeded = successResultOf(harness);
     if (succeeded !== null && fresh.some((text) => succeeded(parseJson(text)) === true))
       this.ctx.storage.sql.exec(
         "UPDATE turns SET result_printed = 1 WHERE turn_id = ? AND result_printed = 0",
@@ -4275,6 +4278,38 @@ export abstract class TenantSessions extends DurableObject<Env> {
       turn.turn_id,
       this.runningTail(tenantId, turn).then((tail) => withChunk(tail, last + 1, lastLineSeq)),
     );
+
+    const sockets = this.ctx.getWebSockets();
+    if (sockets.length === 0) return;
+    const raw = new Set<WebSocket>();
+    const compact = new Set<WebSocket>();
+    for (const socket of sockets) {
+      if (socket.readyState !== WebSocket.READY_STATE_OPEN) continue;
+      const { transcripts, follows } = EventAttachmentSchema.parse(socket.deserializeAttachment());
+      if (!transcripts) continue;
+      for (const follow of follows) {
+        if (follow.sessionId === session.session_id) (follow.compact ? compact : raw).add(socket);
+      }
+    }
+    if (raw.size === 0 && compact.size === 0) return;
+    const cursor: TranscriptCursor = {
+      kind: "Lines",
+      sessionState: SessionStateSchema.parse(session.state),
+      harness,
+      start: last,
+      lastLineSeq,
+      inFlight: true,
+    };
+    for (const [isCompact, followers] of [
+      [false, raw],
+      [true, compact],
+    ] as const) {
+      if (followers.size === 0) continue;
+      const frame = transcriptBatchFrame(lines, isCompact, cursor, session.session_id, turn.turn_id);
+      if (frame === null) continue;
+      const data = JSON.stringify(frame);
+      for (const socket of followers) sendEvent(socket, data);
+    }
   }
 
   private async failTurn(

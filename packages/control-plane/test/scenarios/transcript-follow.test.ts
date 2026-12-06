@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { test } from "node:test";
-import { TranscriptFollowSetSchema, TurnStartedEventSchema } from "@tumpel/schemas";
+import { TranscriptAppendedSchema, TranscriptFollowSetSchema, TurnStartedEventSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { openSocket } from "./harness/server.ts";
 import { World } from "./harness/world.ts";
@@ -56,16 +56,26 @@ test("a transcript follow is installed before acknowledgement and survives hiber
   const page = await world.transcript(sessionId, { turnId: offer.turnId });
   assert.deepEqual(page.lines, [{ lineSeq: 1, turnId: offer.turnId }]);
   assert.deepEqual(FollowedAttachmentSchema.parse(server.deserializeAttachment()).follows, compact);
+  assert.deepEqual(TranscriptAppendedSchema.parse(received[2]), {
+    event: "TranscriptAppended",
+    sessionId,
+    turnId: offer.turnId,
+    after: 0,
+    page: { form: "Compact", sessionId, sessionState: "Running", turns: [], cursor: 1, finished: false },
+  });
+
+  await host.writes(offer.turnId, 2, ["a line that is not JSON"]);
+  assert.deepEqual(received[3], { event: "TranscriptStored", sessionId, turnId: offer.turnId, cursor: 2 });
 
   await world.startSession({ prompt: "write another answer", tags: [] });
   const other = host.takeOffer();
   await host.claims(other);
-  assert.equal(TurnStartedEventSchema.parse(received[2]).turnId, other.turnId);
+  assert.equal(TurnStartedEventSchema.parse(received[4]).turnId, other.turnId);
   assert.deepEqual(FollowedAttachmentSchema.parse(server.deserializeAttachment()).follows, compact);
 
   const closed = once(socket, "close");
   socket.send(JSON.stringify({ type: "TranscriptFollow", sessions: [{ sessionId, compact: "true" }] }));
   const [code] = await closed;
   assert.equal(code, 1003);
-  assert.equal(received.length, 3);
+  assert.equal(received.length, 5);
 });

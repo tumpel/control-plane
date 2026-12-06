@@ -1,7 +1,13 @@
 import type { R2Bucket } from "@cloudflare/workers-types/index.ts";
-import { type TranscriptCursorResultSchema, TranscriptLineSchema, type TranscriptPageSchema } from "@tumpel/schemas";
+import {
+  type TranscriptAppendedSchema,
+  type TranscriptCursorResultSchema,
+  TranscriptLineSchema,
+  type TranscriptPageSchema,
+  type TranscriptStoredSchema,
+} from "@tumpel/schemas";
 import type { z } from "zod";
-import type { Compactor } from "./compact.ts";
+import { type Compactor, compactorOf } from "./compact.ts";
 
 export type TranscriptLine = z.infer<typeof TranscriptLineSchema>;
 export type TranscriptPage = z.infer<typeof TranscriptPageSchema>;
@@ -231,5 +237,26 @@ export const transcriptPage = (
     lines: page.lines,
     cursor: page.cursor,
     finished,
+  };
+};
+
+export const transcriptBatchFrame = (
+  lines: TranscriptLine[],
+  compact: boolean,
+  cursor: TranscriptCursor,
+  sessionId: string,
+  turnId: string,
+): z.infer<typeof TranscriptAppendedSchema> | z.infer<typeof TranscriptStoredSchema> | null => {
+  const compactor = compact ? compactorOf(cursor.harness) : null;
+  if (compact && compactor === null) return null;
+  const after = cursor.start;
+  const projected = pageOf(emptyPage(after), lines, compactor, null, Infinity);
+  if (!projected.ok) return { event: "TranscriptStored", sessionId, turnId, cursor: cursor.lastLineSeq };
+  return {
+    event: "TranscriptAppended",
+    sessionId,
+    turnId,
+    after,
+    page: transcriptPage(projected.page, compact, cursor, sessionId),
   };
 };
