@@ -28,6 +28,7 @@ import {
   type ReportedUsage,
   randomNonce,
   resend,
+  SIZED_SETUP_CHANNEL_PROTOCOL,
   type StoredClaudeSetupCode,
   type StoredClaudeSetupOffer,
   type StoredControlMessage,
@@ -169,6 +170,13 @@ export const prepare = async (stored: StoredControlMessage, context: ControlCont
   };
 };
 
+const spokenAt = (message: ControlMessage, protocolVersion: number): ControlMessage =>
+  message.type === "ClaudeSetupBoxOffer" &&
+  message.boxMemoryMib !== undefined &&
+  protocolVersion < SIZED_SETUP_CHANNEL_PROTOCOL
+    ? { type: "ClaudeSetupBoxDiscard", claudeSetupId: message.claudeSetupId, boxId: message.boxId }
+    : message;
+
 const unspoken = (
   protocolVersion: number,
   type: StoredControlMessage["type"],
@@ -227,7 +235,7 @@ export const send = async (
     const spoken = prepared ?? (await prepare(message, context));
     const current = context.connection.load();
     if (current.phase === "Open" && frame.seq > current.replayedThrough)
-      context.port.send({ ...frame, message: spoken });
+      context.port.send({ ...frame, message: spokenAt(spoken, current.protocolVersion) });
   });
 };
 
@@ -290,8 +298,10 @@ export const welcome = (holds: BoxHold[] | null, context: ControlContext): Promi
     const connection = context.connection.load();
     if (connection.phase !== "Welcoming") throw new Error(`Welcome reached a connection in phase ${connection.phase}`);
     const ledger = context.ledger.load();
-    const resent = await resend(ledger, connection.cursor, (stored) => prepare(stored, context));
     const { protocolVersion, cursor } = connection;
+    const resent = await resend(ledger, cursor, async (stored) =>
+      spokenAt(await prepare(stored, context), protocolVersion),
+    );
     const welcomed = { type: "Welcome" as const, hostId: context.host.hostId, protocolVersion };
     context.port.send(holds === null ? welcomed : { ...welcomed, holds });
     for (const frame of resent) context.port.send(frame);

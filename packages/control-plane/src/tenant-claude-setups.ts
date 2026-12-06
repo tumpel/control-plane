@@ -5,8 +5,10 @@ import type {
   StoredClaudeSetupCode,
   StoredClaudeSetupOffer,
 } from "./channel/protocol.ts";
+import { SIZED_SETUP_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
 import {
   advance,
+  boxOf,
   type ClaudeSetup,
   type ClaudeSetupEvent,
   type ClaudeSetupFailureReason,
@@ -16,6 +18,7 @@ import {
   overdue,
   SETUP_BOX,
   SETUP_CREDENTIALS,
+  setupBox,
   setupOffer,
   stateOf,
   TOKEN_LIFETIME_MS,
@@ -45,7 +48,8 @@ type ClaudeSetupDiscard = Extract<HostReply, { type: "ClaudeSetupBoxDiscard" }>;
 
 const BOX_TOKEN_PURPOSE = "tumpel-claude-setup-box-token-v1";
 const CLAUDE_SETUP_SELECT = `SELECT claude_setup_id, principal_id, secret_set_id, host_id, box_id, harness, harness_version, endpoint, state,
-  phase_due_at, sign_in_url, user_code, reason, detail, expires_at, ended_at, created_at, updated_at FROM claude_setups`;
+  phase_due_at, sign_in_url, user_code, reason, detail, expires_at, ended_at, created_at, updated_at, box_memory_mib, box_disk_mib
+  FROM claude_setups`;
 
 export interface NewClaudeSetup {
   principalId: string;
@@ -152,8 +156,8 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
         now,
       );
     sql.exec(
-      `INSERT INTO claude_setups (claude_setup_id, principal_id, secret_set_id, host_id, box_id, harness, harness_version, endpoint, state, phase_due_at, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Starting', ?, ?, ?)`,
+      `INSERT INTO claude_setups (claude_setup_id, principal_id, secret_set_id, host_id, box_id, harness, harness_version, endpoint, state, phase_due_at, created_at, updated_at, box_memory_mib, box_disk_mib)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Starting', ?, ?, ?, ?, ?)`,
       claudeSetupId,
       input.principalId,
       input.secretSetId,
@@ -165,6 +169,8 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
       dueAt,
       now,
       now,
+      placement.box.boxMemoryMib,
+      placement.box.boxDiskMib,
     );
     if (placement.evict.length > 0)
       sql.exec("INSERT INTO claude_setup_waits (claude_setup_id) VALUES (?)", claudeSetupId);
@@ -190,7 +196,7 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
   }
 
   private placeSetupBox(tenantId: string, { image, hosts }: SetupPlacementInputs, now: number): Placement {
-    return placeSession(hosts, this.listHostUsage(tenantId), image, SETUP_BOX, this.heldBoxes());
+    return placeSession(hosts, this.listHostUsage(tenantId), image, setupBox, this.heldBoxes());
   }
 
   private claimsWait({ claude_setup_id, host_id, box_id }: ClaudeSetupRow): boolean {
@@ -221,7 +227,8 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
     const usage = this.listHostUsage(tenantId).find((each) => each.hostId === hostId);
     if (usage === undefined) return;
     const now = Date.now();
-    const short = shortOf(usage, host, SETUP_BOX);
+    const box = boxOf(row);
+    const short = shortOf(usage, host, box);
     if (short === null) {
       if (this.claimsWait(row)) await this.offerSetupBox(row);
       return;
@@ -231,10 +238,17 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
     const placement = inputs.kind === "ReleaseUnreadable" ? inputs : this.placeSetupBox(tenantId, inputs, now);
     if (!this.claimsWait(row)) return;
     if (placement.kind === "Placed") {
-      const moved = { ...row, host_id: placement.host.hostId };
+      const moved = {
+        ...row,
+        host_id: placement.host.hostId,
+        box_memory_mib: placement.box.boxMemoryMib,
+        box_disk_mib: placement.box.boxDiskMib,
+      };
       this.ctx.storage.sql.exec(
-        "UPDATE claude_setups SET host_id = ?, updated_at = ? WHERE claude_setup_id = ?",
+        "UPDATE claude_setups SET host_id = ?, box_memory_mib = ?, box_disk_mib = ?, updated_at = ? WHERE claude_setup_id = ?",
         moved.host_id,
+        moved.box_memory_mib,
+        moved.box_disk_mib,
         now,
         moved.claude_setup_id,
       );
@@ -246,10 +260,26 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
       placement.kind === "ReleaseUnreadable"
         ? `the published release is unreadable: ${placement.detail}`
         : `no host of your tenant can take it: ${placement.hosts.map(why).join(", ")}`;
-    const stillShort = shortDetail(host, usage, SETUP_BOX, short, "the setup");
+    const stillShort = shortDetail(host, usage, box, short, "the setup");
     const retry = "start the setup again";
     const action = short === "Memory" ? memoryAction([usage], "Setup", retry) : retry;
     await this.failClaudeSetup(row, "NoHostOnline", `${stillShort}, and ${unplaced}; ${action}`, now, false);
+  }
+
+  protected async failUncarriedSetups(hostId: string, channelProtocol: number, now: number): Promise<void> {
+    if (channelProtocol >= SIZED_SETUP_CHANNEL_PROTOCOL) return;
+    const rows = this.ctx.storage.sql
+      .exec<ClaudeSetupRow>(
+        `${CLAUDE_SETUP_SELECT} WHERE host_id = ? AND state = 'Starting' AND (box_memory_mib != ? OR box_disk_mib != ?)`,
+        hostId,
+        SETUP_BOX.boxMemoryMib,
+        SETUP_BOX.boxDiskMib,
+      )
+      .toArray();
+    for (const row of rows) {
+      const detail = `host ${hostId} reconnected on channel ${channelProtocol}, which cannot carry the setup's box of ${row.box_memory_mib} MiB of memory and ${row.box_disk_mib} MiB of disk it was placed with; start the setup again`;
+      await this.discardClaudeSetupBox(row, await this.failClaudeSetup(row, "NoHostOnline", detail, now, true));
+    }
   }
 
   private waitingSetup(hostId: string): ClaudeSetupRow | undefined {
