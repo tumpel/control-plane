@@ -6,8 +6,8 @@ type TenantEvent = z.infer<typeof TenantEventSchema>;
 
 type Envelope = "eventId" | "tenantId" | "createdAt";
 export type NewTenantEvent = TenantEvent extends infer E ? (E extends TenantEvent ? Omit<E, Envelope> : never) : never;
-type ListEventsInput = z.infer<typeof ListEventsInputSchema>;
-type Listed = z.infer<typeof ListEventsResultSchema>["listed"];
+export type ListEventsInput = z.infer<typeof ListEventsInputSchema>;
+export type Listed = z.infer<typeof ListEventsResultSchema>["listed"];
 
 export const EVENT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const PAGE_SIZE = 100;

@@ -1,9 +1,10 @@
 import type { R2Bucket } from "@cloudflare/workers-types/index.ts";
-import { TranscriptLineSchema } from "@tumpel/schemas";
+import { TranscriptLineSchema, type TranscriptLinesSchema, TranscriptPageSchema } from "@tumpel/schemas";
 import type { z } from "zod";
 import type { Compactor } from "./compact.ts";
 
 export type TranscriptLine = z.infer<typeof TranscriptLineSchema>;
+export type TranscriptPage = z.infer<typeof TranscriptPageSchema>;
 
 const LINE_SEQ_DIGITS = 16;
 
@@ -172,4 +173,63 @@ export const pageOf = (
     if (limit !== null && lines.length >= limit) return done(true);
   }
   return done(false);
+};
+
+interface CompactTranscriptLine {
+  lineSeq: number;
+  text: string;
+  createdAt: number;
+  durationMs: number;
+}
+
+interface CompactTranscriptTurn {
+  turnId: string;
+  lines: CompactTranscriptLine[];
+  startedAt: number;
+  endedAt: number;
+}
+
+const byTurn = (lines: readonly TranscriptLine[]): CompactTranscriptTurn[] => {
+  const turns: CompactTranscriptTurn[] = [];
+  let previousAt: number | null = null;
+  for (const { turnId, lineSeq, text, createdAt } of lines) {
+    const last = turns.at(-1);
+    const durationMs = previousAt === null ? 0 : createdAt - previousAt;
+    const line: CompactTranscriptLine = { lineSeq, text, createdAt, durationMs };
+    if (last !== undefined && last.turnId === turnId) {
+      last.lines.push(line);
+      last.endedAt = createdAt;
+    } else {
+      turns.push({ turnId, lines: [line], startedAt: createdAt, endedAt: createdAt });
+    }
+    previousAt = createdAt;
+  }
+  return turns;
+};
+
+export const transcriptPage = (
+  page: Page,
+  compact: boolean,
+  cursor: Pick<z.infer<typeof TranscriptLinesSchema>, "sessionState" | "lastLineSeq" | "inFlight"> & {
+    sessionId: string;
+  },
+): TranscriptPage => {
+  const finished = !cursor.inFlight && page.cursor >= cursor.lastLineSeq;
+  if (compact) {
+    return {
+      form: "Compact",
+      sessionId: cursor.sessionId,
+      sessionState: cursor.sessionState,
+      turns: byTurn(page.lines),
+      cursor: page.cursor,
+      finished,
+    };
+  }
+  return TranscriptPageSchema.parse({
+    form: "Raw",
+    sessionState: cursor.sessionState,
+    lines: page.lines,
+    cursor: page.cursor,
+    finished,
+  });
 };

@@ -685,9 +685,8 @@ export class Tenant extends TenantConnectors {
       handovers: this.listCredentialHandovers(tenantId, sessionId),
     }),
     getSnapshot: ({ tenantId, snapshotId }) => ({ snapshot: this.getSnapshot(tenantId, snapshotId) }),
-    transcriptCursor: async ({ tenantId, sessionId, after, turnId }) => ({
-      cursor: await this.transcriptCursor(tenantId, sessionId, after, turnId),
-    }),
+    transcriptCursor: ({ tenantId, sessionId, after, turnId }) =>
+      this.transcriptCursor(tenantId, sessionId, after, turnId),
     hostHello: async ({ tenantId, hostId, boxCapacity, usage, diskFree, now, channelProtocol, heldTurnIds }) => {
       await this.hostHello(tenantId, hostId, { boxCapacity, channelProtocol, usage, diskFree, now }, heldTurnIds);
       return {};
