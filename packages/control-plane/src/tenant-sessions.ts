@@ -1810,6 +1810,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async sendSettled(tenantId: string, turnId: string, hostId: string, sent: OfferSent | Error): Promise<void> {
     if (sent === "Sent") return;
+    const turn = this.turnRow(turnId);
+    if (turn === null || !IN_FLIGHT.includes(turn.state)) return;
     const host = await this.hostName(tenantId, hostId);
     const [reason, detail] = undelivered(host, sent);
     await this.failTurn(tenantId, turnId, reason, detail, iso(Date.now()));
@@ -2183,9 +2185,23 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected async forgetHostUsage(hostId: string, now: number): Promise<void> {
     const tenantId = this.ctx.id.name;
     if (tenantId === undefined) throw new Error(`the tenant Durable Object revoking host ${hostId} has no name`);
-    this.ctx.storage.sql.exec("DELETE FROM host_reports WHERE host_id = ?", hostId);
-    forgetSupervisorUpdates(this.ctx.storage.sql, hostId);
     const host = await this.hostName(tenantId, hostId);
+    const sql = this.ctx.storage.sql;
+    const stopped = this.ctx.storage.transactionSync(() => {
+      sql.exec("DELETE FROM host_reports WHERE host_id = ?", hostId);
+      forgetSupervisorUpdates(sql, hostId);
+      return sql
+        .exec<{ session_id: string }>(
+          `UPDATE sessions SET state = 'Stopped', updated_at = ? WHERE host_id = ?
+            AND state IN ('Starting', 'Running', 'Idle', 'Stopping')
+            AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.session_id = sessions.session_id AND t.state IN ('Offered', 'Running'))
+          RETURNING session_id`,
+          now,
+          hostId,
+        )
+        .toArray();
+    });
+    for (const { session_id } of stopped) this.sessionEntered(session_id, "Stopped", now);
     await this.failRevokedHostWork(tenantId, hostId, host, now);
   }
 
@@ -2325,7 +2341,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.recordSnapshotFailure(
         request,
         "NotAnswered",
-        `host ${from} had not answered a snapshot when the session moved to host ${to}`,
+        `${from} had not answered a snapshot when the session moved to host ${to}`,
         failedAt,
       );
     }
@@ -2602,7 +2618,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const image = await this.imageAvailability(session.harness, session.harness_version, now);
     if (image.kind === "ReleaseUnreadable") return image;
-    const from = await this.hostName(tenantId, session.host_id);
+    const former = await hostOf(this.env.DB, tenantId, session.host_id);
+    const from = former === null ? "a removed host" : `host ${former.name}`;
     const admitted = await this.hostRecords(tenantId);
     const usages = this.listHostUsage(tenantId);
     const place = (candidates: HostRecord[]) =>
@@ -2651,7 +2668,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.failTurn(tenantId, turn.turn_id, "ImageNotReleased", image.detail, iso(now));
       return null;
     }
-    const from = await this.hostName(tenantId, session.host_id);
+    const from = `host ${await this.hostName(tenantId, session.host_id)}`;
     const hosts = (await this.hostRecords(tenantId)).filter(
       (host) =>
         host.hostId !== session.host_id && movable && (!prebuild || host.architecture === PREBUILD_ARCHITECTURE),
@@ -3719,7 +3736,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
         hostId,
       )
       .toArray();
-    for (const { turn_id } of running) await this.failTurn(tenantId, turn_id, "HostRevoked", turnDetail, iso(now));
+    for (const { turn_id } of running) {
+      if (this.turnRow(turn_id)?.host_id !== hostId) continue;
+      await this.failTurn(tenantId, turn_id, "HostRevoked", turnDetail, iso(now), "Stopped");
+    }
     const requests = this.ctx.storage.sql
       .exec<SnapshotRequestRow>(
         `SELECT r.snapshot_id, r.session_id, r.box_id, r.turn_id, r.snapshot_seq, r.storage_key
@@ -3732,16 +3752,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.snapshotNotStored(tenantId, request, snapshotDetail);
       const session = this.sessionRow(request.session_id);
       if (session === null) continue;
-      if (session.state === "Stopping") await this.returnToIdle(tenantId, session.session_id);
       await this.prebuildUnstored(session, snapshotDetail);
     }
-    const lost = this.ctx.storage.sql
-      .exec<{ session_id: string }>(
-        "SELECT session_id FROM sessions WHERE host_id = ? AND state IN ('Starting', 'Running', 'Idle', 'Stopping')",
-        hostId,
-      )
-      .toArray();
-    for (const { session_id } of lost) this.setSessionState(session_id, "Stopped", now);
     await this.offerHeld(tenantId, null);
   }
 
@@ -3752,7 +3764,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected async hostName(tenantId: string, hostId: string): Promise<string> {
-    return (await hostOf(this.env.DB, tenantId, hostId))?.name ?? `removed host ${hostId}`;
+    return (await this.hostEntry(tenantId, hostId)).name;
   }
 
   protected async hostMessage(
@@ -4151,11 +4163,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
     record: (ended: EndedTranscript) => void,
   ): Promise<void> {
     const ended = await this.endedTranscript(tenantId, turn);
-    const next = this.ctx.storage.transactionSync(() => {
+    const advanced = this.ctx.storage.transactionSync(() => {
+      const current = this.turnRow(turn.turn_id);
+      if (current === null || !IN_FLIGHT.includes(current.state) || current.host_id !== turn.host_id) return null;
       record(ended);
       releaseConnectorCredentials(this.ctx.storage.sql);
-      return this.takeNextWaiting(turn.session_id, now);
+      return { next: this.takeNextWaiting(turn.session_id, now) };
     });
+    if (advanced === null) return;
+    const { next } = advanced;
     this.runningTails.delete(turn.turn_id);
     const session = this.sessionRow(turn.session_id);
     const release = session?.state === "Idle" && session.box_retention === "Off";
