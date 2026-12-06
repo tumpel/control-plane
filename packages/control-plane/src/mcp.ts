@@ -135,6 +135,7 @@ const DONE: Record<string, string> = {
   tumpel_member_remove: "Member removed",
   tumpel_invitation_revoke: "Invitation revoked",
   tumpel_host_revoke_token: "Enrolment token revoked",
+  tumpel_host_remove: "Host removed",
   tumpel_harness_unpin: "Pin removed",
   tumpel_persona_delete: "Persona deleted",
   tumpel_subscription_delete: "Subscription deleted",
@@ -337,6 +338,13 @@ export const TOOLS: ToolDefinition[] = [
     "/v1/hosts/{hostId}/revoke",
     HostPathSchema,
     "Revoke a host: its channel closes and it cannot connect again.",
+  ),
+  rest(
+    "tumpel_host_remove",
+    "DELETE",
+    "/v1/hosts/{hostId}",
+    HostPathSchema,
+    "Remove a host: revoke it, closing its channel, then delete it with its labels and usage so it leaves the host list. A host already revoked, also by an interrupted revoke, is revoked again first.",
   ),
   rest(
     "tumpel_host_set_labels",

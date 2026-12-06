@@ -707,8 +707,8 @@ export class Tenant extends TenantConnectors {
       await this.hostAdmissionRaised(tenantId, hostId);
       return {};
     },
-    forgetHostUsage: async ({ hostId }) => {
-      await this.forgetHostUsage(hostId, Date.now());
+    forgetHostUsage: async ({ hostId, hostName }) => {
+      await this.forgetHostUsage(hostId, hostName, Date.now());
       return {};
     },
     runningTurnsByHost: () => ({ running: this.runningTurnsByHost() }),

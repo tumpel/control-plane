@@ -337,13 +337,13 @@ export const revokeHost = async (env: Env, tenantId: string, hostId: string, now
   const [host] = await hostRecords(env, tenantId, [entry]);
   if (host === undefined) throw new Error(`host ${hostId} was read and then lost its record`);
   const revoked = await env.DB.prepare(
-    "UPDATE hosts SET state = 'Revoked', updated_at = MAX(?, updated_at + 1) WHERE host_id = ? AND tenant_id = ? RETURNING updated_at",
+    "UPDATE hosts SET state = 'Revoked', updated_at = MAX(?, updated_at + 1) WHERE host_id = ? AND tenant_id = ? RETURNING updated_at, name",
   )
     .bind(now, hostId, tenantId)
-    .first<{ updated_at: number }>();
-  if (revoked === null) throw new Error(`host ${hostId} was read and then not found to revoke`);
+    .first<{ updated_at: number; name: string }>();
+  if (revoked === null) return hostNotFound(hostId);
   await env.HOST.get(env.HOST.idFromName(hostId)).revoke("the tenant revoked this host");
-  await tenantApi(env.TENANT, tenantId).call("forgetHostUsage", { hostId });
+  await tenantApi(env.TENANT, tenantId).call("forgetHostUsage", { hostId, hostName: revoked.name });
   return {
     ok: true,
     value: {
@@ -355,6 +355,17 @@ export const revokeHost = async (env: Env, tenantId: string, hostId: string, now
       presence: "Offline",
     },
   };
+};
+
+export const removeHost = async (env: Env, tenantId: string, hostId: string, now: number): Promise<Outcome<null>> => {
+  const revoked = await revokeHost(env, tenantId, hostId, now);
+  if (!revoked.ok) return revoked;
+  const deleted = await centralDb(env.DB)
+    .delete(hostsTable)
+    .where(and(eq(hostsTable.tenantId, tenantId), eq(hostsTable.hostId, hostId), eq(hostsTable.state, "Revoked")))
+    .returning({ hostId: hostsTable.hostId })
+    .get();
+  return deleted === undefined ? hostNotFound(hostId) : { ok: true, value: null };
 };
 
 const hostRevoked = (hostId: string): Refused =>
