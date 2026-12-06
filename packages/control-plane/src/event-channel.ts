@@ -1,11 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
-import {
-  acceptEventSocket,
-  deliverEvents,
-  eventCursorExpired,
-  type Subscription,
-  SubscriptionSchema,
-} from "./event-sockets.ts";
+import { EventCursorExpiredProblemSchema } from "@tumpel/schemas";
+import { acceptEventSocket, pendingEvents, type Subscription, SubscriptionSchema } from "./event-sockets.ts";
+import { json } from "./http.ts";
 import type { Env } from "./index.ts";
 import { tenantApi } from "./tenant-api.ts";
 
@@ -14,6 +10,18 @@ export const channelUrl = (subscription: Subscription): string => {
   url.searchParams.set("subscription", JSON.stringify(subscription));
   return url.toString();
 };
+
+export const eventCursorExpired = (afterEventId: number, oldestEventId: number): Response =>
+  json(
+    EventCursorExpiredProblemSchema.parse({
+      code: "EventCursorExpired",
+      title: "Event cursor expired",
+      detail: `event ${afterEventId} is older than the oldest event kept, ${oldestEventId}; the log keeps 7 days`,
+      fix: "Read the current state of what you follow, then read events again without afterEventId",
+      oldestEventId,
+    }),
+    410,
+  );
 
 export class EventChannel extends DurableObject<Env> {
   private delivering: Promise<void> = Promise.resolve();
@@ -51,11 +59,13 @@ export class EventChannel extends DurableObject<Env> {
   }
 
   private deliver(): Promise<void> {
-    const send = (): void | Promise<void> =>
-      deliverEvents(this.ctx.getWebSockets(), async (input) => {
-        const { listed } = await tenantApi(this.env.TENANT, input.tenantId).call("listEvents", input);
-        return listed;
-      });
+    const send = async (): Promise<void> => {
+      const pending = pendingEvents(this.ctx.getWebSockets());
+      for (let next = pending.next(); !next.done; ) {
+        const { listed } = await tenantApi(this.env.TENANT, next.value.tenantId).call("listEvents", next.value);
+        next = pending.next(listed);
+      }
+    };
     this.delivering = this.delivering.then(send, send);
     return this.delivering;
   }

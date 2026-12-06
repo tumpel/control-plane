@@ -1,8 +1,6 @@
-import { EventCursorExpiredProblemSchema, type EventPageSchema, TenantEventTypeSchema } from "@tumpel/schemas";
+import { type EventPageSchema, TenantEventTypeSchema } from "@tumpel/schemas";
 import { z } from "zod";
-import { json } from "./http.ts";
-import type { TenantInput, TenantResult } from "./tenant-api.ts";
-import type { NewTenantEvent } from "./tenant-events.ts";
+import type { ListEventsInput, Listed, NewTenantEvent } from "./tenant-events.ts";
 
 export const SubscriptionSchema = z.object({
   tenantId: z.string(),
@@ -15,25 +13,11 @@ export type Subscription = z.infer<typeof SubscriptionSchema>;
 
 const PAGE_SIZE = 100;
 type EventPage = z.infer<typeof EventPageSchema>;
-type ListEventsInput = TenantInput<"listEvents">;
-type Listed = TenantResult<"listEvents">["listed"];
 
 const matches = (subscription: Subscription, event: NewTenantEvent): boolean =>
   (subscription.events.length === 0 || subscription.events.includes(event.event)) &&
   (subscription.sessionId === null || ("sessionId" in event && event.sessionId === subscription.sessionId)) &&
   (subscription.triggerId === null || ("triggerId" in event && event.triggerId === subscription.triggerId));
-
-export const eventCursorExpired = (afterEventId: number, oldestEventId: number): Response =>
-  json(
-    EventCursorExpiredProblemSchema.parse({
-      code: "EventCursorExpired",
-      title: "Event cursor expired",
-      detail: `event ${afterEventId} is older than the oldest event kept, ${oldestEventId}; the log keeps 7 days`,
-      fix: "Read the current state of what you follow, then read events again without afterEventId",
-      oldestEventId,
-    }),
-    410,
-  );
 
 export const acceptEventSocket = (
   ctx: Pick<DurableObjectState, "acceptWebSocket">,
@@ -48,7 +32,7 @@ export const acceptEventSocket = (
   return client;
 };
 
-function* pendingEvents(webSockets: readonly WebSocket[]): Generator<ListEventsInput, void, Listed> {
+export function* pendingEvents(webSockets: readonly WebSocket[]): Generator<ListEventsInput, void, Listed> {
   const sockets = webSockets.filter((socket) => socket.readyState === WebSocket.READY_STATE_OPEN);
   const subscriptions = sockets.map((socket) => SubscriptionSchema.parse(socket.deserializeAttachment()));
   const [first] = subscriptions;
@@ -81,20 +65,9 @@ function* pendingEvents(webSockets: readonly WebSocket[]): Generator<ListEventsI
   }
 }
 
-export const deliverEvents = (
-  sockets: readonly WebSocket[],
-  listEvents: (input: ListEventsInput) => Listed | Promise<Listed>,
-): void | Promise<void> => {
+export const deliverEvents = (sockets: readonly WebSocket[], listEvents: (input: ListEventsInput) => Listed): void => {
   const pending = pendingEvents(sockets);
   for (let next = pending.next(); !next.done; ) {
-    const listed = listEvents(next.value);
-    if (listed instanceof Promise) {
-      return listed.then(async (first) => {
-        for (let next = pending.next(first); !next.done; ) {
-          next = pending.next(await listEvents(next.value));
-        }
-      });
-    }
-    next = pending.next(listed);
+    next = pending.next(listEvents(next.value));
   }
 };
