@@ -1,3 +1,4 @@
+import type { SqlStorage } from "@cloudflare/workers-types/index.ts";
 import { type ListEventsInputSchema, type ListEventsResultSchema, TenantEventSchema } from "@tumpel/schemas";
 import type { z } from "zod";
 import { storedEvent } from "./bounded-detail.ts";
