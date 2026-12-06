@@ -50,7 +50,7 @@ import type {
   StoredControlMessage,
 } from "./channel/protocol.ts";
 import { SETUP_BOX } from "./claude-setup.ts";
-import { successResultOf } from "./compact.ts";
+import { compactorOf, successResultOf } from "./compact.ts";
 import { TURN_TOKEN_PURPOSE, turnToken } from "./connector-oauth.ts";
 import {
   copyPersonaConnectors,
@@ -65,6 +65,7 @@ import { durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { deployDraining, type RunningTurns } from "./deploy-drain";
 import { generateDataKey, seal, unseal } from "./envelope.ts";
+import { EventAttachmentSchema, sendEvent } from "./event-sockets.ts";
 import { type FoldCandidate, foldPrompts } from "./fold-prompt.ts";
 import {
   AGENT_SCOPE,
@@ -151,8 +152,9 @@ import {
   deleteTranscript,
   encodeChunk,
   firstChunkAfter,
-  type Range,
+  type TranscriptCursor,
   type TranscriptLine,
+  transcriptBatchFrame,
   transcriptPrefix,
 } from "./transcript";
 import { mintTurnToken, TUMPEL_CONNECTOR_ID, TURN_TOKEN_SIGNING_PURPOSE } from "./turn-token.ts";
@@ -273,13 +275,6 @@ export type Archive =
   | { kind: "NotStopped"; state: SessionState };
 
 export type SessionDeleted = { kind: "Deleted"; triggerIds: string[] } | Exclude<Archive, { kind: "Archived" }>;
-
-export type TranscriptCursor = {
-  sessionState: SessionState;
-  harness: Session["harness"];
-  lastLineSeq: number;
-  inFlight: boolean;
-} & ({ kind: "Chunk"; storageKey: string; range: Range } | { kind: "Lines" });
 
 type UnheldTurnRow = { turn_id: string; state: string; offer_sent: number; unheld_heartbeats: number };
 
@@ -3620,13 +3615,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const tail = running === undefined ? null : await this.runningTail(tenantId, running);
     const before = turns.slice(0, Math.max(index, 0)).reduce((lines, turn) => lines + turn.line_count, 0);
     const ended = turnId === null ? session.last_line_seq : before + (read[0]?.line_count ?? 0);
+    const start = Math.max(after, before);
     const known = {
       sessionState: SessionStateSchema.parse(session.state),
       harness: HarnessSchema.parse(session.harness),
+      start,
       lastLineSeq: tail?.last ?? ended,
       inFlight: read.some((turn) => IN_FLIGHT.includes(turn.state)),
     };
-    const start = Math.max(after, before);
     const chunk =
       read.length === 0 || start >= known.lastLineSeq
         ? null
@@ -4358,7 +4354,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
         created_at: now,
       }),
     );
-    const succeeded = successResultOf(HarnessSchema.parse(session.harness));
+    const harness = HarnessSchema.parse(session.harness);
+    const succeeded = successResultOf(harness);
     if (succeeded !== null && fresh.some((text) => succeeded(parseJson(text)) === true))
       this.ctx.storage.sql.exec(
         "UPDATE turns SET result_printed = 1 WHERE turn_id = ? AND result_printed = 0",
@@ -4383,6 +4380,37 @@ export abstract class TenantSessions extends DurableObject<Env> {
       turn.turn_id,
       this.runningTail(tenantId, turn).then((tail) => withChunk(tail, last + 1, lastLineSeq)),
     );
+
+    const sockets = this.ctx.getWebSockets();
+    if (sockets.length === 0) return;
+    const raw = new Set<WebSocket>();
+    const compact = new Set<WebSocket>();
+    for (const socket of sockets) {
+      if (socket.readyState !== WebSocket.READY_STATE_OPEN) continue;
+      const { transcripts, follows } = EventAttachmentSchema.parse(socket.deserializeAttachment());
+      if (!transcripts) continue;
+      for (const follow of follows) {
+        if (follow.sessionId === session.session_id) (follow.compact ? compact : raw).add(socket);
+      }
+    }
+    if (raw.size === 0 && compact.size === 0) return;
+    const batch = {
+      sessionId: session.session_id,
+      turnId: turn.turn_id,
+      after: last,
+      sessionState: SessionStateSchema.parse(session.state),
+      lastLineSeq,
+    };
+    const compactor = compact.size === 0 ? null : compactorOf(harness);
+    for (const [isCompact, followers] of [
+      [false, raw],
+      [true, compact],
+    ] as const) {
+      if (followers.size === 0 || (isCompact && compactor === null)) continue;
+      const frame = transcriptBatchFrame(lines, isCompact ? compactor : null, batch);
+      const data = JSON.stringify(frame);
+      for (const socket of followers) sendEvent(socket, data);
+    }
   }
 
   private async failTurn(

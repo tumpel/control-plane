@@ -161,6 +161,6 @@ export const pastBound = (profile: TenantLimitsProfile, bound: TenantLimitsProfi
     .map((budget) => `usage needs ${budget.measure} per ${budget.window.toLowerCase()} at most ${budget.limit}`),
 ];
 
-const READ_OPERATION = /^(list|get|read)[A-Z]|^(transcriptCursor|connectedAccounts|runningTurnsByHost)$/;
+const READ_OPERATION = /^(list|get|read)[A-Z]|^(transcriptCursor|connectedAccounts|runningTurnsByHost|followEvents)$/;
 
 export const writes = (operation: string): boolean => !READ_OPERATION.test(operation);
