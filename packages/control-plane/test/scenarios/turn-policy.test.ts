@@ -5,7 +5,6 @@ import {
   BoxDiskLimit,
   BoxMemoryLimit,
   ConnectorSchema,
-  PersonaFileUploadSchema,
   PersonaSchema,
   ProblemSchema,
   SecretSetSchema,
@@ -312,6 +311,12 @@ test("a turn token is refused 403 on every person-only operation over REST, and 
       person: 200,
     },
     { method: "PATCH", path: `/v1/personas/${personaId}`, body: { secretSetId: keyed }, person: 200 },
+    {
+      method: "POST",
+      path: "/v1/personas/file-uploads",
+      body: { digest: "a".repeat(64), sizeBytes: 100_000 },
+      person: 200,
+    },
     { method: "DELETE", path: `/v1/secret-sets/${set}`, person: 204 },
     { method: "DELETE", path: `/v1/sessions/${archived.sessionId}`, person: 204 },
     { method: "POST", path: `/v1/hosts/${spare.hostId}/revoke`, person: 200 },
@@ -371,7 +376,7 @@ test("a turn token is refused 403 on every person-only operation over REST, and 
 });
 
 test("a turn can replace persona files and gets 403 if it changes the secret set or connectors", async (t) => {
-  const world = await World.open({ vars: { R2_STUB_ORIGIN: "https://r2.example.test" } });
+  const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
   const personaId = await mcpPersona(world);
@@ -474,16 +479,7 @@ test("a turn can replace persona files and gets 403 if it changes the secret set
   assert.ok(patched?.source === "Inline");
   assert.equal(patched.content, filePatch.file.content);
   const upload = { digest: "a".repeat(64), sizeBytes: 100_000 };
-  const signed = await world.fetch(token, "POST", "/v1/personas/file-uploads", JSON.stringify(upload));
-  assert.equal(signed.status, 200, await signed.clone().text());
-  const signedOverMcp = await tool(world, token, "tumpel_persona_upload_file", upload);
-  assert.equal(signedOverMcp.ok, true, signedOverMcp.text);
-  for (const response of [await signed.json(), JSON.parse(signedOverMcp.text)]) {
-    const { uploadUrl } = PersonaFileUploadSchema.parse(response);
-    const { searchParams } = new URL(uploadUrl);
-    assert.equal(searchParams.get("X-Tumpel-Checksum"), Buffer.from(upload.digest, "hex").toString("base64"));
-    assert.equal(searchParams.get("X-Tumpel-Length"), String(upload.sizeBytes));
-  }
+  assert.match((await tool(world, token, "tumpel_persona_upload_file", upload)).text, REFUSED);
   const createdByTurn = await world.fetch(
     token,
     "POST",

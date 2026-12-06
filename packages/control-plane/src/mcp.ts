@@ -421,7 +421,7 @@ export const TOOLS: ToolDefinition[] = [
     "POST",
     "/v1/personas/file-uploads",
     PersonaFileUploadRequestSchema,
-    "Presign the upload of one persona file larger than 65536 bytes, named by the sha256 digest and size of its bytes. PUT the bytes to uploadUrl before uploadExpiresAt. Send Content-Length with the byte count and x-amz-checksum-sha256 with the base64-encoded SHA-256 digest, then name the file as Stored by digest in a persona write.",
+    "Presign the upload of one persona file larger than 65536 bytes, named by the sha256 digest and size of its bytes. Returns uploadUrl and uploadExpiresAt: PUT the bytes to uploadUrl before uploadExpiresAt, then name the file as Stored by digest in a persona write.",
   ),
   rest(
     "tumpel_persona_list",

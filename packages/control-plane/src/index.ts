@@ -377,7 +377,7 @@ const TURN_WRITES: readonly (readonly [string, RegExp])[] = [
   ["PUT", PERSONA_ROUTE],
   ["PATCH", PERSONA_ROUTE],
   ["DELETE", PERSONA_ROUTE],
-  ["POST", /^\/v1\/personas\/(?:[^/]+\/file-patches|file-uploads)$/],
+  ["POST", /^\/v1\/personas\/[^/]+\/file-patches$/],
   ["POST", /^\/v1\/tenant-config\/plan$/],
   ["POST", /^\/v1\/prebuilds\/preview$/],
 ];
@@ -873,10 +873,9 @@ const handlePersonaFileUpload = async (request: Request, _url: URL, env: Env): P
   return json(
     PersonaFileUploadSchema.parse({
       ...body.value,
-      uploadUrl: await signerOf(env, env.R2_BUCKET_NAME, env.R2_ACCESS_KEY_ID, env.R2_SECRET_ACCESS_KEY).presignChecked(
+      uploadUrl: await signerOf(env, env.R2_BUCKET_NAME, env.R2_ACCESS_KEY_ID, env.R2_SECRET_ACCESS_KEY).presign(
+        "PUT",
         key,
-        body.value.digest,
-        body.value.sizeBytes,
         UPLOAD_TTL_SECONDS,
         new Date(now),
       ),
