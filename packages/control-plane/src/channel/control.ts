@@ -194,14 +194,32 @@ const unspoken = (
   );
 };
 
+const boxOrderKey = (message: StoredControlMessage): string | null => {
+  if (message.type === "SnapshotRequest") return `${message.type}:${message.snapshotId}`;
+  if (message.type === "TurnCancel") return `${message.type}:${message.turnId}`;
+  if (message.type === "BoxTeardown") return `${message.type}:${message.boxId}`;
+  return null;
+};
+
+const sequenceMessage = (
+  ledger: Ledger<StoredControlMessage>,
+  message: StoredControlMessage,
+  cursor: number,
+): { ledger: Ledger<StoredControlMessage>; frame: Frame<StoredControlMessage> } | null => {
+  const key = boxOrderKey(message);
+  if (key !== null && ledger.unacked.some((frame) => boxOrderKey(frame.message) === key)) return null;
+  return sequence(ledger, message, cursor);
+};
+
 const store = (
   message: StoredControlMessage,
   connection: ControlConnection,
   context: ControlContext,
-): Frame<StoredControlMessage> => {
-  const { ledger, frame } = sequence(context.ledger.load(), message, "cursor" in connection ? connection.cursor : 0);
-  context.ledger.save(ledger);
-  return frame;
+): Frame<StoredControlMessage> | null => {
+  const sequenced = sequenceMessage(context.ledger.load(), message, "cursor" in connection ? connection.cursor : 0);
+  if (sequenced === null) return null;
+  context.ledger.save(sequenced.ledger);
+  return sequenced.frame;
 };
 
 const dropAcked = (
@@ -235,6 +253,7 @@ export const send = async (
   prepared?: ControlMessage,
 ): Promise<void> => {
   const frame = store(message, connection, context);
+  if (frame === null) return;
   if (connection.phase !== "Open" && connection.phase !== "Welcoming") return;
   if (unspoken(connection.protocolVersion, message.type, frame.seq, context) !== null) return;
   return inSeqOrder(context, async () => {
@@ -310,13 +329,6 @@ const hello = async (
   };
 };
 
-const boxOrderKey = (message: StoredControlMessage): string | null => {
-  if (message.type === "SnapshotRequest") return `${message.type}:${message.snapshotId}`;
-  if (message.type === "TurnCancel") return `${message.type}:${message.turnId}`;
-  if (message.type === "BoxTeardown") return `${message.type}:${message.boxId}`;
-  return null;
-};
-
 export const welcome = (holds: BoxHold[] | null, context: ControlContext, orders: BoxOrder[] = []): Promise<void> =>
   inSeqOrder(context, async () => {
     const connection = context.connection.load();
@@ -324,11 +336,9 @@ export const welcome = (holds: BoxHold[] | null, context: ControlContext, orders
     const stored = context.ledger.load();
     const { protocolVersion, cursor } = connection;
     let ledger = stored;
-    if (orders.length > 0) {
-      const queued = new Set(stored.unacked.map(({ message }) => boxOrderKey(message)));
-      for (const order of orders) {
-        if (!queued.has(boxOrderKey(order))) ledger = sequence<StoredControlMessage>(ledger, order, cursor).ledger;
-      }
+    for (const order of orders) {
+      const sequenced = sequenceMessage(ledger, order, cursor);
+      if (sequenced !== null) ledger = sequenced.ledger;
     }
     if (ledger !== stored) context.ledger.save(ledger);
     const resent = await resend(ledger, cursor, async (stored) =>

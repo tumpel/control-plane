@@ -820,7 +820,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected eventsAppended = false;
   private readonly runningTails = new Map<string, Promise<RunningTail>>();
   private readonly dispatchingOffers = new Set<string>();
-  private readonly sendingBoxOrders = new Set<string>();
 
   protected abstract storedConnectorToken(connectorId: string, now: number): Promise<string | null>;
 
@@ -2147,10 +2146,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const orders: (BoxOrder | Promise<BoxOrder>)[] = [];
     for (const { sessionId, boxId } of holds) {
       const requests = this.boxSnapshotRequests(sessionId, boxId);
-      for (const request of requests) {
-        if (!this.sendingBoxOrders.has(request.snapshot_id))
-          orders.push(this.snapshotOrder(request, request.created_at));
-      }
+      for (const request of requests) orders.push(this.snapshotOrder(request, request.created_at));
       const cancels = this.ctx.storage.sql
         .exec<{ turn_id: string }>(
           `SELECT t.turn_id FROM turn_cancels c JOIN turns t ON t.turn_id = c.turn_id
@@ -2160,11 +2156,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
           hostId,
         )
         .toArray();
-      for (const { turn_id } of cancels) {
-        if (!this.sendingBoxOrders.has(turn_id)) orders.push({ type: "TurnCancel", turnId: turn_id });
-      }
+      for (const { turn_id } of cancels) orders.push({ type: "TurnCancel", turnId: turn_id });
 
-      if (this.sendingBoxOrders.has(boxId) || this.sessionRow(sessionId)?.state !== "Stopping") continue;
+      if (this.sessionRow(sessionId)?.state !== "Stopping") continue;
       const latest = this.latestTurn(sessionId, null);
       if (latest !== null) {
         const order = this.snapshotOrTeardown(sessionId, boxId, latest.turn_id);
@@ -3104,14 +3098,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
           this.cancelWaiting(sessionId, turnId, "Cancelled", waited, now);
       });
       const detail = `${cancelledBy} stopped the session and cancelled the turn while it was ${turn.state}`;
-      const fail = () => this.failTurn(tenantId, running, "Cancelled", detail, iso(now), "Stopping");
+      await this.failTurn(tenantId, running, "Cancelled", detail, iso(now), "Stopping");
       if (turn.state === "Running") {
-        await this.sendBoxOrder(session.host_id, running, async () => {
-          await fail();
-          return { type: "TurnCancel", turnId: running };
-        });
-      } else {
-        await fail();
+        await this.host(session.host_id).send({ type: "TurnCancel", turnId: running });
       }
     }
     const latest = this.latestTurn(sessionId, null);
@@ -3272,7 +3261,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const order = this.snapshotOrTeardown(session.session_id, session.box_id, latest.turn_id);
     if (order === null) return;
     if (order === "Snapshot") return this.requestSnapshot(tenantId, session, latest);
-    await this.sendBoxOrder(session.host_id, session.box_id, () => order);
+    await this.host(session.host_id).send(order);
   }
 
   private async teardownAnswer(
@@ -4547,8 +4536,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       storageKey,
       now,
     );
-    await this.sendBoxOrder(session.host_id, snapshotId, () =>
-      this.snapshotOrder(
+    await this.host(session.host_id).send(
+      await this.snapshotOrder(
         {
           snapshot_id: snapshotId,
           session_id: session.session_id,
@@ -4560,20 +4549,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
         now,
       ),
     );
-  }
-
-  private async sendBoxOrder(
-    hostId: string,
-    orderId: string,
-    compose: () => BoxOrder | Promise<BoxOrder>,
-  ): Promise<void> {
-    if (this.sendingBoxOrders.has(orderId)) return;
-    this.sendingBoxOrders.add(orderId);
-    try {
-      await this.host(hostId).send(await compose());
-    } finally {
-      this.sendingBoxOrders.delete(orderId);
-    }
   }
 
   private async snapshotOrder(

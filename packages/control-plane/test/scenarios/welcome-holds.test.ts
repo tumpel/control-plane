@@ -275,6 +275,47 @@ test("an Off box stops after its host reconnects with SnapshotDone unacked", asy
   assert.equal((await back.next("TurnOffer")).sessionId, next.sessionId);
 });
 
+test("Welcome reissues a received but unanswered Auto snapshot with its original upload window", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  await world.holdsAgentCredentials();
+  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
+  host.quiet();
+  const session = await world.startSession({ prompt: "finish and take a snapshot", tags: [], boxRetention: "Auto" });
+  const offer = host.takeOffer();
+  await host.claims(offer);
+  await host.completes(offer);
+  const snapshot = await host.next("SnapshotRequest");
+  const [original] = snapshotFrames(host);
+  assert.ok(original);
+  const carried = host.carried();
+  assert.equal(carried.received, original.seq);
+  assert.deepEqual(carried.turns, []);
+  await host.closesSocket();
+  await world.tick(1_000);
+
+  const back = await world.reconnect(host);
+  back.quiet();
+  await world.settle();
+  assert.deepEqual(
+    snapshotFrames(back).map(({ seq, message }) => [seq, message]),
+    [[original.seq + 1, snapshot]],
+  );
+  await back.answersSnapshot(session.sessionId);
+  const snapshots = await world.fetch(world.owner, "GET", `/v1/sessions/${session.sessionId}/snapshots`);
+  assert.deepEqual(
+    SnapshotSchema.array()
+      .parse(await snapshots.json())
+      .map(({ snapshotId }) => snapshotId),
+    [snapshot.snapshotId],
+  );
+  assert.equal((await world.turn(offer.turnId)).state, "Completed");
+  assert.equal(
+    world.tenantSql().exec("SELECT count(*) AS running FROM turns WHERE state = 'Running'").one().running,
+    0,
+  );
+});
+
 test("unsolicited BoxGone after Welcome releases an idle box and fails a running turn", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
@@ -314,12 +355,51 @@ test("a reconnect during the first snapshot send sequences the snapshot and canc
     now: Date.now(),
   });
   await Promise.race([reached.promise, stopping]);
-  const back = await world.reconnect(host).finally(release.resolve);
-  back.quiet();
+  const back = await world
+    .reconnect(host)
+    .then(async (reconnected) => {
+      reconnected.quiet();
+      await reconnected.next("SnapshotRequest");
+      return reconnected;
+    })
+    .finally(release.resolve);
   await stopping;
   await world.settle();
-  assert.equal(back.received("SnapshotRequest").length, 1);
+  assert.equal(snapshotFrames(back).length, 1);
+  assert.equal(world.hostStorage(host.hostId).sql.exec("SELECT sent FROM ledger").one().sent, back.carried().received);
   assert.deepEqual(back.received("TurnCancel"), [{ type: "TurnCancel", turnId: running.turnId }]);
+});
+
+test("orders stored before Welcome replay once even when the warm session is stopped twice", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const { host, warm, running } = await holdingTwo(world, ChannelProtocol.Version);
+  await host.beats();
+  const { received } = host.carried();
+  await host.closesSocket();
+  for (const { sessionId } of [running, warm, warm]) {
+    await world.call("stopSession", {
+      tenantId: TENANT_ID,
+      sessionId,
+      cancelledBy: "person",
+      now: Date.now(),
+    });
+  }
+  assert.equal(world.hostStorage(host.hostId).sql.exec("SELECT sent FROM ledger").one().sent, received + 3);
+
+  const back = await world.reconnect(host);
+  back.quiet();
+  await world.settle();
+  assert.deepEqual(
+    sinceWelcome(back)
+      .filter((frame) => frame.type === "Frame")
+      .map(({ seq, message }) => [seq, message.type]),
+    [
+      [received + 1, "SnapshotRequest"],
+      [received + 2, "TurnCancel"],
+      [received + 3, "BoxTeardown"],
+    ],
+  );
 });
 
 test("BoxGone before a replayed cold offer is claimed leaves its claim dispatchable", async (t) => {
@@ -343,6 +423,45 @@ test("BoxGone before a replayed cold offer is claimed leaves its claim dispatcha
   assert.equal((await world.turn(old.turnId)).state, "Running");
   await back.finishes(replayed);
   assert.equal((await world.turn(old.turnId)).state, "Completed");
+});
+
+test("BoxGone before a warm follow-up is claimed offers it again from the session snapshot", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  await world.holdsAgentCredentials();
+  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
+  host.quiet();
+  const session = await world.startSession({ prompt: "leave a warm box", tags: [], boxRetention: "Warm" });
+  const first = host.takeOffer();
+  await host.claims(first);
+  await host.completes(first);
+  const [snapshot] = snapshotFrames(host);
+  assert.ok(snapshot?.message.type === "SnapshotRequest");
+  await host.answersSnapshot(session.sessionId);
+  assert.equal((await world.session(session.sessionId)).state, "Idle");
+
+  const { turnId } = await world.sendTurn(session.sessionId, "continue after the box is gone");
+  const warm = await host.next("TurnOffer");
+  assert.equal(warm.turnId, turnId);
+  assert.equal(warm.boxId, first.boxId);
+  await host.says({ type: "BoxGone", sessionId: session.sessionId, boxId: warm.boxId });
+  assert.equal((await world.turn(turnId)).state, "Offered");
+
+  const restored = await host.next("TurnOffer");
+  assert.equal(restored.turnId, turnId);
+  assert.notEqual(restored.boxId, warm.boxId);
+  assert.deepEqual(
+    restored.snapshots.map(({ snapshotId }) => snapshotId),
+    [snapshot.message.snapshotId],
+  );
+  await host.claims(restored);
+  assert.equal((await world.turn(turnId)).state, "Running");
+
+  host.send({ type: "TurnClaim", turnId, boxId: warm.boxId });
+  assert.deepEqual(await host.next("TurnWithdrawn"), { type: "TurnWithdrawn", turnId });
+  await host.finishes(restored);
+  assert.equal((await world.turn(turnId)).state, "Completed");
+  assert.equal(host.holds("TurnOffer"), false);
 });
 
 test("a stop across Welcome waits for its snapshot and then sends its teardown", async (t) => {
