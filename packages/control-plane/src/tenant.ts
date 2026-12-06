@@ -1001,6 +1001,7 @@ export class Tenant extends TenantConnectors {
           personaId,
         );
         if (patch.connectorIds !== undefined) this.writeConnectors(personaId, patch.connectorIds);
+        if (patch.files !== undefined) this.writeFiles(personaId, patch.files, now);
         return true;
       }),
     );
@@ -1012,19 +1013,18 @@ export class Tenant extends TenantConnectors {
     tenantId: string,
     personaId: string,
     expectedFiles: readonly StoredFile[],
-    files: readonly StoredFile[],
+    files: StoredFile[],
     now: number,
   ): { ok: true; value: StoredPersona | null } | { ok: false; reason: "FilesChanged" } {
-    const sql = this.ctx.storage.sql;
     const key = (held: readonly StoredFile[]) =>
       JSON.stringify(held.map(({ path, digest, sizeBytes }) => [path, digest, sizeBytes]).sort());
     return this.ctx.storage.transactionSync(() => {
       const current = this.getPersona(tenantId, personaId);
       if (current === null) return { ok: true, value: null };
       if (key(current.files) !== key(expectedFiles)) return { ok: false, reason: "FilesChanged" };
-      sql.exec("UPDATE personas SET updated_at = ? WHERE tenant_id = ? AND persona_id = ?", now, tenantId, personaId);
-      this.writeFiles(personaId, files, now);
-      return { ok: true, value: this.getPersona(tenantId, personaId) };
+      const written = this.patchPersona(tenantId, personaId, { files }, now);
+      if (!written.ok) throw new Error(`persona ${personaId} file patch failed on ${written.constraint}`);
+      return written;
     });
   }
 
