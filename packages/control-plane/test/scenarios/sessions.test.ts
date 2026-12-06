@@ -651,6 +651,7 @@ suite("sessions", () => {
       { ...(await sessionStart()), prompt: "fix the build" },
       StartedSessionSchema,
     );
+    assert.ok("hostId" in started.session);
     assert.equal(started.session.hostId, hostId);
     assert.equal(started.turn.state, "Offered");
     const [usage] = await getJson("/v1/hosts/usage", ReportedHostUsageSchema.array());
@@ -1652,6 +1653,7 @@ suite("sessions", () => {
       { ...(await sessionStart()), prompt: "after the restart" },
       StartedSessionSchema,
     );
+    assert.ok("hostId" in started.session);
     assert.equal(started.session.hostId, hostId);
     assert.equal((await host.next("TurnOffer")).turnId, started.turn.turnId);
     await wait(2 * TEST_SETTINGS.heartbeatIntervalSeconds * 1000);
@@ -2666,7 +2668,9 @@ suite("sessions", () => {
     const placed: string[] = [];
     for (const response of responses) {
       assert.equal(response.status, 200, await response.clone().text());
-      placed.push(StartedSessionSchema.parse(await response.json()).session.hostId);
+      const { session } = StartedSessionSchema.parse(await response.json());
+      assert.ok("hostId" in session);
+      placed.push(session.hostId);
     }
     assert.deepEqual(placed.toSorted(), [first.id, second.id].toSorted());
     for (const side of sides) side.close();
@@ -2706,6 +2710,7 @@ suite("sessions", () => {
     const response = await postJson("/v1/sessions", { ...(await sessionStart()), prompt: "during a swap" }, bearer);
     assert.equal(response.status, 200, await response.clone().text());
     const started = StartedSessionSchema.parse(await response.json());
+    assert.ok("hostId" in started.session);
     const refusing = started.session.hostId;
     const taking = refusing === first.id ? second.id : first.id;
     assert.equal((await side(refusing).next("TurnOffer")).turnId, started.turn.turnId);
@@ -2719,6 +2724,7 @@ suite("sessions", () => {
     const moved = await side(taking).next("TurnOffer");
     assert.equal(moved.turnId, started.turn.turnId);
     const session = await getJson(`/v1/sessions/${started.session.sessionId}`, SessionSchema);
+    assert.ok("hostId" in session);
     assert.deepEqual({ hostId: session.hostId, boxId: session.boxId }, { hostId: taking, boxId: moved.boxId });
     assert.equal((await getJson(`/v1/turns/${started.turn.turnId}`, TurnSchema)).state, "Offered");
     for (const side of sides.values()) side.close();
@@ -2869,7 +2875,9 @@ suite("sessions", () => {
     const start = async (prompt: string) =>
       postJson("/v1/sessions", { ...(await sessionStart()), prompt }, bearer).then(async (response) => {
         assert.equal(response.status, 200, await response.clone().text());
-        return StartedSessionSchema.parse(await response.json()).session.hostId;
+        const { session } = StartedSessionSchema.parse(await response.json());
+        assert.ok("hostId" in session);
+        return session.hostId;
       });
     assert.deepEqual([await start("first"), await start("second")], [budgeted.id, budgeted.id]);
     const full = await refused("/v1/sessions", {
@@ -3090,7 +3098,9 @@ suite("sessions", () => {
     const started = [];
     for (const response of responses) {
       assert.equal(response.status, 200, await response.clone().text());
-      started.push(StartedSessionSchema.parse(await response.json()));
+      const { session, turn } = StartedSessionSchema.parse(await response.json());
+      assert.ok("hostId" in session);
+      started.push({ session, turn });
     }
     assert.deepEqual(started.map(({ session }) => session.hostId).toSorted(), [first.id, second.id].toSorted());
     for (const { session, turn } of started) {
@@ -3110,6 +3120,7 @@ suite("sessions", () => {
       const moved = await side(taking).next("TurnOffer");
       assert.equal(moved.turnId, turn.turnId);
       const placed = await getJson(`/v1/sessions/${session.sessionId}`, SessionSchema);
+      assert.ok("hostId" in placed);
       assert.deepEqual({ hostId: placed.hostId, boxId: placed.boxId }, { hostId: taking, boxId: moved.boxId });
       assert.equal((await getJson(`/v1/turns/${turn.turnId}`, TurnSchema)).state, "Offered");
     }
