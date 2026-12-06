@@ -586,11 +586,15 @@ export class World {
     return z.object({ ms: z.number().nullable() }).parse(JSON.parse(output.trim().split("\n").at(-1) ?? "")).ms;
   }
 
+  childCleanupStepMs(seeded: string, step: number): number | null {
+    return this.childMs(seeded, { kind: "CleanupStep", step });
+  }
+
   childCleanupSteps(seeded: string): number[] {
     const steps: number[] = [];
-    for (let ms = this.childMs(seeded, { kind: "CleanupStep", step: 1 }); ms !== null; ) {
+    for (let ms = this.childCleanupStepMs(seeded, 1); ms !== null; ) {
       steps.push(ms);
-      ms = this.childMs(seeded, { kind: "CleanupStep", step: steps.length + 1 });
+      ms = this.childCleanupStepMs(seeded, steps.length + 1);
     }
     return steps;
   }

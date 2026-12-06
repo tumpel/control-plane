@@ -14,11 +14,9 @@ import {
   tree,
   uploadsChunks,
 } from "./harness/snapshot-chunks.ts";
-import { type Host, UNMETERED, World } from "./harness/world.ts";
+import { COLD_CHILD_BUDGET_MS, type Host, UNMETERED, World } from "./harness/world.ts";
 
 const BUDGET_MS = 30;
-const WORST_CI_RESTARTED_CLEANUP_MS = 35.22;
-const RESTARTED_CLEANUP_BUDGET_MS = Math.ceil((WORST_CI_RESTARTED_CLEANUP_MS * 1.25) / 5) * 5;
 const MINUTE_MS = 60_000;
 
 const RestoreDownloadsSchema = z.object({
@@ -491,21 +489,48 @@ for (const packsPerList of [30, 1]) {
     await world.tick(firstAt + 10 * MINUTE_MS - Date.now());
     await world.store.put(`${TENANT_ID}/live-packs.json`, "{}");
     await world.restartTenant();
+    const seeded = await world.seeded();
     const get = world.store.get.bind(world.store);
     const read: string[] = [];
     t.mock.method(world.store, "get", (key: string, options?: Parameters<typeof get>[1]) => {
       read.push(key);
       return get(key, options);
     });
-    const steps = await cleanupSteps(world);
+    const list = world.store.list.bind(world.store);
+    const sweeps: number[] = [];
+    let steps = 0;
+    t.mock.method(world.store, "list", (options?: Parameters<typeof list>[0]) => {
+      sweeps.push(steps + 1);
+      return list(options);
+    });
+    while ((await world.alarmStep()) !== null) steps += 1;
     assert.ok(!read.includes(`${TENANT_ID}/live-packs.json`), "no cleanup step reads the live pack names");
+    assert.ok(steps > 1, "one run of several steps");
 
-    console.log(`${packsPerList} packs a list: ${steps.length} steps, the slowest ${Math.max(...steps).toFixed(2)} ms`);
-    assert.ok(steps.length > 1, "one run of several steps");
-    assert.ok(
-      Math.max(...steps) <= RESTARTED_CLEANUP_BUDGET_MS,
-      `every step stays within ${RESTARTED_CLEANUP_BUDGET_MS} ms, ${WORST_CI_RESTARTED_CLEANUP_MS} ms x 1.25 rounded up to 5 ms from run 47597517599 attempt 1 at 8f04e0e: ${steps.join(", ")}`,
+    const firstSweep = sweeps[0] ?? Number.NaN;
+    const timed = {
+      start: 1,
+      firstMark: 2,
+      lastMark: firstSweep - 1,
+      firstSweep,
+      latePage: steps - 5,
+      lastPage: steps,
+    };
+    const cold = Object.entries(timed).map(([name, step]) => ({
+      name,
+      step,
+      ms: world.childCleanupStepMs(seeded, step),
+    }));
+    console.log(
+      `${packsPerList} packs a list: ${steps} steps, cold ${cold.map(({ name, step, ms }) => `${name} ${step}: ${ms?.toFixed(2)} ms`).join(", ")}`,
     );
+    for (const { name, step, ms } of cold) {
+      assert.ok(ms !== null, `the child measured step ${step}, the ${name}`);
+      assert.ok(
+        ms <= COLD_CHILD_BUDGET_MS,
+        `step ${step}, the ${name}, took ${ms.toFixed(2)} ms cold, over ${COLD_CHILD_BUDGET_MS} ms`,
+      );
+    }
     assert.equal(await world.tenantStorage(TENANT_ID).getAlarm(), null, "the archives fold into that one run");
     for (const key of orphans) assert.equal(await world.store.head(key), null, "every old orphan goes");
     assert.notEqual(
