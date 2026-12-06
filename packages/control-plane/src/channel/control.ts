@@ -26,6 +26,7 @@ import {
   type ReportedUsage,
   randomNonce,
   resend,
+  SIZED_SETUP_CHANNEL_PROTOCOL,
   type StoredClaudeSetupCode,
   type StoredClaudeSetupOffer,
   type StoredControlMessage,
@@ -163,6 +164,13 @@ export const prepare = async (stored: StoredControlMessage, context: ControlCont
   };
 };
 
+const spokenAt = (message: ControlMessage, protocolVersion: number): ControlMessage =>
+  message.type === "ClaudeSetupBoxOffer" &&
+  message.boxMemoryMib !== undefined &&
+  protocolVersion < SIZED_SETUP_CHANNEL_PROTOCOL
+    ? { type: "ClaudeSetupBoxDiscard", claudeSetupId: message.claudeSetupId, boxId: message.boxId }
+    : message;
+
 const unspoken = (
   protocolVersion: number,
   type: StoredControlMessage["type"],
@@ -223,7 +231,7 @@ export const send = async (
   if (unspoken(connection.protocolVersion, message.type, frame.seq, context) !== null) return;
   return inSeqOrder(context, async () => {
     const spoken = prepared ?? (await prepare(message, context));
-    context.port.send({ ...frame, message: spoken });
+    context.port.send({ ...frame, message: spokenAt(spoken, connection.protocolVersion) });
   });
 };
 
@@ -265,7 +273,9 @@ const hello = async (
     if (refused !== null) return refused;
   }
   const cursor = envelope.resendFrom - 1;
-  const resent = await resend(ledger, cursor, (stored) => prepare(stored, context));
+  const resent = await resend(ledger, cursor, async (stored) =>
+    spokenAt(await prepare(stored, context), channelProtocol),
+  );
   context.port.send({ type: "Welcome", hostId: context.host.hostId, protocolVersion: channelProtocol });
   for (const frame of resent) context.port.send(frame);
   return {
