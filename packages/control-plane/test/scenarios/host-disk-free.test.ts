@@ -205,7 +205,7 @@ test("a v44 Hello past verification when revoke starts finishes first, the frame
   assert.equal(storedRows(world), 0);
 });
 
-test("a Heartbeat queued behind a revoke leaves the host's unacknowledged frames in the ledger, and the socket closes revoked", async (t) => {
+test("a revoke with a Heartbeat queued behind it clears the host's undeliverable ledger, and the socket closes revoked", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
@@ -267,7 +267,7 @@ test("a Heartbeat queued behind a revoke leaves the host's unacknowledged frames
   await reconnecting;
   await world.settle();
 
-  assert.deepEqual(unacked(), [["TurnOffer", offer.turnId]]);
+  assert.deepEqual(world.hostStorage(host.hostId).sql.exec("SELECT ledger_id FROM ledger").toArray(), []);
   assert.equal((await host.closed()).code, CloseCode.Revoked);
 });
 

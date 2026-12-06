@@ -136,9 +136,12 @@ export class HostChannel extends DurableObject<Env> {
     this.ctx.storage.sql.exec("UPDATE host SET revoked = 1");
     await this.ctx.storage.deleteAlarm();
     for (const socket of this.ctx.getWebSockets()) {
-      control.revoke(this.context(socket, { ...host, revoked: 1 }, this.attachment(socket)), reason);
+      control.revoke(this.context(socket, { ...host, revoked: 1 }, null), reason);
     }
     await this.inbound;
+    this.ledger.clear();
+    await this.ctx.storage.deleteAlarm();
+    await this.ctx.storage.delete(HEARD_AT_KEY);
   }
 
   releasePublished(releaseVersion: string): void {
@@ -146,7 +149,7 @@ export class HostChannel extends DurableObject<Env> {
       if (socket.readyState !== WebSocket.READY_STATE_OPEN) continue;
       const attachment = this.attachment(socket);
       if (attachment.connection.phase !== "Open") continue;
-      this.port(socket, attachment).send({ type: "ReleasePublished", releaseVersion });
+      this.port(socket).send({ type: "ReleasePublished", releaseVersion });
       socket.serializeAttachment(attachment);
     }
   }
@@ -154,6 +157,7 @@ export class HostChannel extends DurableObject<Env> {
   async send(message: StoredControlMessage): Promise<OfferSent> {
     const host = this.host();
     if (host === null) throw new Error(`a ${message.type} reached a host object that was never registered`);
+    if (host.revoked === 1) return "Offline";
     const needed = control.CONTROL_MESSAGE_VERSIONS[message.type];
     const onlyOpen = message.type === "TurnOffer" || needed > ChannelProtocol.Oldest;
     if (onlyOpen && this.openSocket() === undefined) return "Offline";
@@ -203,10 +207,10 @@ export class HostChannel extends DurableObject<Env> {
         fix: "Connect with tumpel-supervisor run",
       });
     }
-    const limits =
-      host.revoked === 1
-        ? { hostFramesPerMinute: 0 }
-        : await hostLimitsOf(this.env.DB, limitsOf(this.env), host.host_id);
+    if (host.revoked === 1) return this.closeRevoked(host);
+    const limits = await hostLimitsOf(this.env.DB, limitsOf(this.env), host.host_id);
+    const current = this.host();
+    if (current?.revoked === 1) return this.closeRevoked(current);
     if (limits === null)
       throw new Error(`host ${host.host_id} has a channel but no row in the hosts table; enrol it again`);
     const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
@@ -217,8 +221,15 @@ export class HostChannel extends DurableObject<Env> {
       frames: openWindow(limits.hostFramesPerMinute),
       forwarded: null,
     };
-    attachment.connection = control.challenge(this.port(server, attachment));
+    attachment.connection = control.challenge(this.port(server));
     server.serializeAttachment(attachment);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  private closeRevoked(host: HostRow): Response {
+    const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
+    this.ctx.acceptWebSocket(server);
+    control.revoke(this.context(server, host, null), "the tenant revoked this host");
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -517,8 +528,8 @@ export class HostChannel extends DurableObject<Env> {
     return { forwarded: null, ...attachment };
   }
 
-  private port(socket: WebSocket | null, attachment: Attachment | null): control.ControlContext["port"] {
-    if (socket === null || attachment === null) {
+  private port(socket: WebSocket | null): control.ControlContext["port"] {
+    if (socket === null) {
       return {
         send: (envelope: ControlEnvelope) => {
           throw new Error(`a ${envelope.type} was sent to a host with no open connection`);
@@ -534,7 +545,7 @@ export class HostChannel extends DurableObject<Env> {
 
   private context(socket: WebSocket | null, host: HostRow, attachment: Attachment | null): control.ControlContext {
     return {
-      port: this.port(socket, attachment),
+      port: this.port(socket),
       host: { hostId: host.host_id, publicKey: host.public_key, revoked: host.revoked === 1 },
       ledger: this.ledger,
       prepareOffer: async (offer) => {

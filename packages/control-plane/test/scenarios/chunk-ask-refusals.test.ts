@@ -20,7 +20,7 @@ test("a snapshot chunk ask after its upload window expires is refused", async (t
   assert.ok(refusal.reason.includes(`upload window for snapshot ${snapshotId} has expired`), refusal.reason);
 });
 
-test("a v46 host asking to renew its snapshot upload URLs is refused, so it fails the snapshot as before", async (t) => {
+test("a v46 host asking to renew its snapshot upload URLs is refused", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", { protocolVersion: 46 });

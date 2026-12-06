@@ -341,7 +341,7 @@ export const revokeHost = async (env: Env, tenantId: string, hostId: string, now
   )
     .bind(now, hostId, tenantId)
     .first<{ updated_at: number }>();
-  if (revoked === null) throw new Error(`host ${hostId} was read and then not found to revoke`);
+  if (revoked === null) return hostNotFound(hostId);
   await env.HOST.get(env.HOST.idFromName(hostId)).revoke("the tenant revoked this host");
   await tenantApi(env.TENANT, tenantId).call("forgetHostUsage", { hostId });
   return {
@@ -360,11 +360,12 @@ export const revokeHost = async (env: Env, tenantId: string, hostId: string, now
 export const removeHost = async (env: Env, tenantId: string, hostId: string, now: number): Promise<Outcome<null>> => {
   const revoked = await revokeHost(env, tenantId, hostId, now);
   if (!revoked.ok) return revoked;
-  await centralDb(env.DB)
+  const deleted = await centralDb(env.DB)
     .delete(hostsTable)
     .where(and(eq(hostsTable.tenantId, tenantId), eq(hostsTable.hostId, hostId), eq(hostsTable.state, "Revoked")))
-    .run();
-  return { ok: true, value: null };
+    .returning({ hostId: hostsTable.hostId })
+    .get();
+  return deleted === undefined ? hostNotFound(hostId) : { ok: true, value: null };
 };
 
 const hostRevoked = (hostId: string): Refused =>

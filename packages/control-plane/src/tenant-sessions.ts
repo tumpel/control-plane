@@ -3717,6 +3717,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (session.state === "Stopping") await this.returnToIdle(tenantId, session.session_id);
       await this.prebuildUnstored(session, snapshotDetail);
     }
+    const lost = this.ctx.storage.sql
+      .exec<{ session_id: string }>(
+        "SELECT session_id FROM sessions WHERE host_id = ? AND state IN ('Starting', 'Running', 'Idle', 'Stopping')",
+        hostId,
+      )
+      .toArray();
+    for (const { session_id } of lost) this.setSessionState(session_id, "Stopped", now);
     await this.offerHeld(tenantId, null);
   }
 
@@ -3727,7 +3734,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected async hostName(tenantId: string, hostId: string): Promise<string> {
-    return (await this.hostEntry(tenantId, hostId)).name;
+    return (await hostOf(this.env.DB, tenantId, hostId))?.name ?? `removed host ${hostId}`;
   }
 
   protected async hostMessage(
