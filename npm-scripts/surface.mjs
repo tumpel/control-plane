@@ -207,6 +207,8 @@ const render = (rows) =>
     "principal reads it too. The CLI's `transcript read` takes a turnId and reads that turn's lines of its",
     "session; `session get` also prints the session's stop failures.",
     "",
+    "`Sessions_start` and `tumpel_session_start` accept an optional `spineItem`. It must be an HTTPS URI with no user info and at most 2,048 bytes. The harness receives it as `RECALL_SPINE_ITEM` on every turn in the session.",
+    "",
     "`tumpel_secret_set_create` and `_update` take key names and `valueFrom.env` names only and write",
     "nothing: the server cannot read your environment, so they return the config entry for",
     "`tumpel config apply`, which writes the values.",
