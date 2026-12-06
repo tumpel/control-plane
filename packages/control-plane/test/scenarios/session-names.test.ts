@@ -89,6 +89,30 @@ test("a session path with a malformed percent escape or a reference over 64 char
   }
 });
 
+test("a session name behind a byte order mark is refused 400 and does not reach the session with that name", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  await world.hostOnline("host-1");
+  const session = await world.startSession({ prompt: "hold a name", tags: [] });
+  assert.ok(session.name);
+
+  const answer = await world.fetch(
+    world.owner,
+    "GET",
+    `/v1/sessions/%EF%BB%BF${encodeURIComponent(session.name)}/turns`,
+  );
+
+  assert.equal(answer.status, 400);
+  const problem = ProblemSchema.parse(await answer.json());
+  assert.deepEqual(
+    [problem.code, problem.detail],
+    [
+      "InvalidRequest",
+      "the session reference in the path is neither a session id nor a session name of two words of letters joined by one space",
+    ],
+  );
+});
+
 test("a start whose drawn name a session holds draws again, an archive frees the name, and ten taken draws refuse the start", async (t) => {
   const world = await World.open();
   t.after(() => world.close());

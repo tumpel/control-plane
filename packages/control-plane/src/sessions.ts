@@ -127,18 +127,14 @@ export const sessionNotFound = (sessionId: string): Refused =>
 
 const SessionNameSchema = SessionBaseSchema.shape.name.unwrap();
 
-const PERCENT_ENCODED = /^(?:[^%]|%[0-9A-Fa-f]{2})*$/;
-
 const SESSION_SEGMENT_MAX = 64 * 12;
 
 const decodedSegment = (segment: string): string | null => {
-  if (!PERCENT_ENCODED.test(segment)) return null;
-  const bytes = segment
-    .split(/(%[0-9A-Fa-f]{2})/)
-    .flatMap((part) =>
-      part.startsWith("%") ? [Number.parseInt(part.slice(1), 16)] : [...new TextEncoder().encode(part)],
-    );
-  return new TextDecoder().decode(new Uint8Array(bytes));
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return null;
+  }
 };
 
 const malformedSessionReference = (detail: string): Refused =>
