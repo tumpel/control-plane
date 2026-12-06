@@ -57,6 +57,7 @@ import {
   DISCONNECTED_FIX,
   disconnectedDetail,
   personaConnectorUses,
+  RECALL_CONNECTOR_NAME,
   releaseConnectorCredentials,
   sessionConnectorUses,
 } from "./connector-rows.ts";
@@ -549,7 +550,6 @@ const SNAPSHOT_SELECT = `SELECT * FROM (
   SELECT snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key, NULL, reason, detail, failed_at, created_at, created_at FROM snapshot_failures
 )`;
 
-const RECALL_CONNECTOR_NAME = "recall";
 const RECALL_TOKEN_VARIABLE = "CDE_CONNECTOR_RECALL";
 const RECALL_ENDPOINT_VARIABLE = "RECALL_ENDPOINT";
 const BOX_IDLE_SECONDS = 15 * 60;
@@ -3769,6 +3769,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .where(eq(tenantSchema.sessionSpineItems.sessionId, session.session_id))
       .get();
     if (spine !== undefined) variables.push({ name: "RECALL_SPINE_ITEM", value: spine.spineItem });
+    variables.push({ name: "RECALL_PROVIDER_SESSION_ID", value: session.session_id });
     const identity = await this.commitIdentityOf(minted, source, secretSetId, this.secretSetName(session));
     if (identity.kind === "Refused") {
       await this.failTurn(tenantId, turnId, "RepositoryTokenRefused", identity.detail, iso(now));

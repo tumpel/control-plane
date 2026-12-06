@@ -372,6 +372,18 @@ export const pushSubscriptions = sqliteTable(
   ],
 );
 
+export const recallWebhooks = sqliteTable("recall_webhooks", {
+  connectorId: text("connector_id")
+    .notNull()
+    .primaryKey()
+    .references((): AnySQLiteColumn => connectorNames.connectorId, { onDelete: "cascade" }),
+  origin: text("origin").notNull(),
+  accountId: text("account_id").notNull(),
+  webhookId: text("webhook_id").notNull(),
+  secret: text("secret").notNull(),
+  cursor: integer("cursor").notNull(),
+});
+
 export const secretCredentials = sqliteTable(
   "secret_credentials",
   {

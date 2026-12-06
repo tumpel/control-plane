@@ -13,10 +13,12 @@ import {
   TenantTierSchema,
 } from "@tumpel/schemas";
 import { eq } from "drizzle-orm";
+import { Webhook, type WebhookUnbrandedRequiredHeaders } from "standardwebhooks";
 import type { z } from "zod";
 import type { ConfigWrite } from "./configs.ts";
 import { tenantLimits, tenants } from "./db/central-schema.ts";
-import { centralDb } from "./db/client.ts";
+import { centralDb, durableDb } from "./db/client.ts";
+import * as tenantSchema from "./db/tenant-schema.ts";
 import { migrateDurableObject } from "./durable-migrate";
 import { seal, unseal } from "./envelope.ts";
 import { type GitHubUser, REPOSITORY_TOKEN } from "./github.ts";
@@ -398,6 +400,28 @@ export class Tenant extends TenantConnectors {
     await this.opened;
     await this.settleTier();
     return this.serve(request, null);
+  }
+
+  async receiveRecallWebhook(
+    connectorId: string,
+    body: Uint8Array,
+    headers: WebhookUnbrandedRequiredHeaders,
+  ): Promise<boolean> {
+    await this.opened;
+    const { recallWebhooks } = tenantSchema;
+    const registered = durableDb(this.ctx.storage, tenantSchema)
+      .select({ secret: recallWebhooks.secret })
+      .from(recallWebhooks)
+      .where(eq(recallWebhooks.connectorId, connectorId))
+      .get();
+    if (registered === undefined) return false;
+    const webhook = new Webhook(registered.secret);
+    try {
+      webhook.verify(body, headers, { jsonParse: false });
+    } catch {
+      return false;
+    }
+    return true;
   }
 
   async handleForTenant(request: TenantRequest, writes: number): Promise<TenantResponse | WriteRateRefusal> {
