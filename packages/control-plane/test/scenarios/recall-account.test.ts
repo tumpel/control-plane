@@ -45,17 +45,36 @@ test("a different recall account cannot replace the connector credential", async
   assert.deepEqual(credential(), before);
 });
 
-test("overlapping recall credential writes leave the newer registration and keep the cursor", async (t) => {
+test("overlapping recall credential writes leave the newer registration, then catch up from its cursor", async (t) => {
   const firstRegistered = Promise.withResolvers<void>();
   const finishFirst = Promise.withResolvers<void>();
   const active = new Set(["whk_previous"]);
   const deleted: { id: string; token: string | null }[] = [];
+  const reads: { path: string; after: string | null }[] = [];
   const secret = "whsec_dGVzdC1zaWduaW5nLWtleQ==";
   let connectorId = "";
   const provider = await ScenarioServer.listen(async (request) => {
-    const path = new URL(request.url).pathname;
+    const url = new URL(request.url);
+    const path = url.pathname;
     const token = request.headers.get("authorization");
     if (path === "/v2/me") return Response.json({ accountId: "account-one" });
+    if (request.method === "GET") {
+      const after = url.searchParams.get("after");
+      reads.push({ path, after });
+      assert.equal(token, "Bearer later-token");
+      return Response.json({
+        events: [7, 8, 11]
+          .filter((seq) => seq > Number(after))
+          .map((seq) => ({
+            seq,
+            type: "item.noted",
+            actor: { kind: "you", id: "account-one" },
+            items: [],
+            threads: [],
+            sessions: [],
+          })),
+      });
+    }
     if (request.method === "DELETE") {
       const id = path.slice("/v2/webhooks/".length);
       assert.equal(active.delete(id), true);
@@ -64,8 +83,8 @@ test("overlapping recall credential writes leave the newer registration and keep
     }
     assert.equal(request.method, "POST");
     assert.equal(path, "/v2/webhooks");
-    const { url, events } = await request.json();
-    assert.equal(url, `https://api.scenario.test/v1/recall/webhook/${TENANT_ID}/${connectorId}`);
+    const { url: callback, events } = await request.json();
+    assert.equal(callback, `https://api.scenario.test/v1/recall/webhook/${TENANT_ID}/${connectorId}`);
     assert.ok(events.includes("item.noted"));
     assert.ok(events.includes("answer.posted"));
     assert.ok(token === "Bearer earlier-token" || token === "Bearer later-token");
@@ -85,7 +104,9 @@ test("overlapping recall credential writes leave the newer registration and keep
   const outbound = globalThis.fetch.bind(globalThis);
   t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : input);
-    return url.origin === origin ? outbound(new URL(url.pathname, provider.origin), init) : outbound(input, init);
+    return url.origin === origin
+      ? outbound(new URL(url.pathname + url.search, provider.origin), init)
+      : outbound(input, init);
   });
   const created = await world.fetch(
     world.owner,
@@ -127,11 +148,12 @@ test("overlapping recall credential writes leave the newer registration and keep
     { id: "whk_previous", token: "Bearer later-token" },
     { id: "whk_earlier", token: "Bearer earlier-token" },
   ]);
+  assert.deepEqual(reads, [{ path: "/v2/webhooks/whk_later/events", after: "7" }]);
   assert.deepEqual(
     sql
       .exec("SELECT webhook_id, cursor FROM recall_webhooks")
       .toArray()
       .map(({ webhook_id, cursor }) => [webhook_id, cursor]),
-    [["whk_later", 7]],
+    [["whk_later", 11]],
   );
 });

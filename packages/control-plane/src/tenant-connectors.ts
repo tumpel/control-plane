@@ -360,6 +360,9 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
       return previous?.webhookId;
     });
     if (removed !== undefined) await deleteRecallWebhook(account.origin, accessToken, removed);
+    if (removed !== registration.id && this.connectorConnectedAt(connectorId) === connectedAt) {
+      await this.catchUpRecall(tenantId, connectorId);
+    }
   }
 
   protected async catchUpRecall(tenantId: string, connectorId: string): Promise<void> {
@@ -385,7 +388,7 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
       const ids = event.sessions.flatMap(({ providerSessionId }) =>
         providerSessionId === undefined ? [] : [providerSessionId],
       );
-      const targets = db
+      const pending = db
         .select({ sessionId: sessions.sessionId, principalId: sessions.principalId })
         .from(sessions)
         .innerJoin(sessionConnectors, eq(sessionConnectors.sessionId, sessions.sessionId))
@@ -406,10 +409,9 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
                 ),
             ),
           ),
-        )
-        .all();
-      if (targets.length === 0) continue;
-      const hosts = await this.hostRecords(tenantId);
+        );
+      const targets = pending.all();
+      const hosts = targets.length === 0 ? [] : await this.hostRecords(tenantId);
       const prompt = recallPrompt(event);
       for (const { sessionId, principalId } of targets) {
         const now = Date.now();
@@ -457,6 +459,13 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
           this.appendEvent({ event: "RecallWakeRefused", sessionId, seq: event.seq, type: event.type, refusal }, now);
         });
       }
+      const advanced = db
+        .update(recallWebhooks)
+        .set({ cursor: sql`MAX(${recallWebhooks.cursor}, ${event.seq})` })
+        .where(and(eq(recallWebhooks.connectorId, connectorId), notExists(pending)))
+        .returning({ cursor: recallWebhooks.cursor })
+        .get();
+      if (advanced === undefined) return;
     }
   }
 

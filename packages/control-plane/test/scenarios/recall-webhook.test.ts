@@ -66,6 +66,7 @@ test("a recall wake claim commits with the turn", async (t) => {
   const { world, connectorId, path, headers, payload } = await recallConnector(t, () => events);
   await world.hostOnline("recall-host");
   const { sessionId } = await world.startSession({ prompt: "initial turn", tags: [] });
+  const unattached = await world.startSession({ prompt: "unattached turn", tags: [] });
   const sql = world.tenantSql();
   sql.exec("INSERT INTO session_connectors (session_id, connector_id) VALUES (?, ?)", sessionId, connectorId);
   events.push({
@@ -74,7 +75,10 @@ test("a recall wake claim commits with the turn", async (t) => {
     actor: { kind: "you", id: "account-one" },
     items: ["itm_00000000000000000000000000000000"],
     threads: [],
-    sessions: [{ sessionId: "recall-session", providerSessionId: sessionId }],
+    sessions: [
+      { sessionId: "recall-session", providerSessionId: sessionId },
+      { sessionId: "unattached-recall-session", providerSessionId: unattached.sessionId },
+    ],
   });
 
   sql.exec(`CREATE TRIGGER reject_recall_turn BEFORE INSERT ON turns
@@ -88,6 +92,14 @@ test("a recall wake claim commits with the turn", async (t) => {
 
   const response = await world.request(path, { method: "POST", headers, body: payload });
   assert.equal(response.status, 204);
+  assert.equal(sql.exec("SELECT cursor FROM recall_webhooks WHERE connector_id = ?", connectorId).one().cursor, 1);
+  assert.deepEqual(
+    sql
+      .exec("SELECT prompt FROM turns WHERE session_id = ?", unattached.sessionId)
+      .toArray()
+      .map(({ prompt }) => prompt),
+    ["unattached turn"],
+  );
   assert.deepEqual(
     sql
       .exec(
@@ -137,10 +149,12 @@ test("a duplicate recall claim adds neither a turn nor a refusal event", async (
   await preflight.promise;
   try {
     sql.exec("INSERT INTO recall_wakes (connector_id, seq, session_id) VALUES (?, 1, ?)", connectorId, sessionId);
+    sql.exec("UPDATE recall_webhooks SET cursor = 2 WHERE connector_id = ?", connectorId);
   } finally {
     resume.resolve();
   }
   assert.equal((await delivery).status, 204);
+  assert.equal(sql.exec("SELECT cursor FROM recall_webhooks WHERE connector_id = ?", connectorId).one().cursor, 2);
   assert.deepEqual(
     sql
       .exec("SELECT refusal FROM recall_wakes WHERE seq = 1")
