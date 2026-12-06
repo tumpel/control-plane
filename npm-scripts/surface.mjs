@@ -136,6 +136,10 @@ const CLI_ONLY = {
 };
 
 const MCP_ONLY = {
+  Hosts_remove: {
+    tool: "tumpel_host_remove",
+    reason: "the pinned CLI has no tumpel host remove yet; it leaves this list when the CLI ships the command",
+  },
   Hosts_patch: {
     tool: "tumpel_host_patch",
     reason: "the pinned CLI has no tumpel host patch yet; it leaves this list when the CLI ships the command",
