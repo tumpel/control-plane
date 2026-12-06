@@ -113,6 +113,7 @@ export class Supervisor {
   private usage: HostUsage;
   private diskRoom: DiskRoom;
   private welcomed = false;
+  readonly envelopes: ControlEnvelope[] = [];
   private welcomedOn: number | null = null;
   private welcomedHolds: Extract<ControlEnvelope, { type: "Welcome" }>["holds"];
   private challenged = false;
@@ -271,7 +272,9 @@ export class Supervisor {
 
   private receive(text: string): void {
     try {
-      this.accept(ControlEnvelopeSchema.parse(JSON.parse(text)));
+      const envelope = ControlEnvelopeSchema.parse(JSON.parse(text));
+      this.envelopes.push(envelope);
+      this.accept(envelope);
     } catch (error) {
       this.broken ??= error instanceof Error ? error : new Error(String(error));
     }

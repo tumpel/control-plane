@@ -75,7 +75,10 @@ const MIGRATIONS = new URL("../../../migrations/", import.meta.url);
 type DurableObjectClass = new (ctx: never, env: never) => object;
 type TenantApi = { call(operation: string, input: unknown): Promise<unknown> };
 type HostRecord = { hostId: string };
-type HostChannel = { send(message: StoredControlMessage): Promise<unknown> };
+type HostChannel = {
+  send(message: StoredControlMessage): Promise<unknown>;
+  releasePublished(releaseVersion: string): void;
+};
 type Worker = { fetch(request: Request, env: unknown): Promise<Response> };
 type Tier = "Free" | "Configured";
 type Limit = { measure: string; window: string; limit: number };
@@ -394,6 +397,10 @@ export class World {
 
   private storageOf(member: Member): Storage {
     return this.tenantStorage(member.tenantId);
+  }
+
+  holdTenantCall(operation: string): ReturnType<Namespace<object>["hold"]> {
+    return this.tenants.hold(operation);
   }
 
   tenantStorage(tenantId: string): Storage {

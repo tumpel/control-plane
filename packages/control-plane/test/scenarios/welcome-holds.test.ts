@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ChannelProtocol } from "@tumpel/schemas";
+import { ChannelProtocol, CloseCode } from "@tumpel/schemas";
+import { flight } from "./harness/runtime.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { type Host, TENANT_ID, type TurnOffer, World } from "./harness/world.ts";
 
@@ -158,4 +159,150 @@ test(`a channel ${ChannelProtocol.Oldest} host that reconnects gets a Welcome wi
   assert.equal(back.welcomedVersion(), ChannelProtocol.Oldest);
   assert.equal(back.holdsWelcomed(), undefined);
   assert.equal(reasonOf(await world.turn(running.turnId)), "HostDropped");
+});
+
+const sinceWelcome = (host: Host) => host.envelopes.slice(host.envelopes.findIndex(({ type }) => type === "Welcome"));
+
+for (const channel of [ChannelProtocol.Version, 44]) {
+  test(`a channel ${channel} host gets a frame sent while its replay is prepared right after the replay, without a gap`, async (t) => {
+    const world = await World.open();
+    t.after(() => world.close());
+    await world.holdsAgentCredentials();
+    const host = await world.online(world.owner, "host-1", { protocolVersion: channel });
+    host.quiet();
+    await world.startSession({ prompt: "keep running", tags: [] });
+    const running = host.takeOffer();
+    await host.claims(running);
+    await world.startSession({ prompt: "wait unacknowledged", tags: [] });
+    const waiting = host.takeOffer();
+    const sent = () => Number(world.hostStorage(host.hostId).sql.exec("SELECT sent FROM ledger").one().sent);
+    const replayedThrough = sent();
+    const held = world.holdTenantCall("prepareOffer");
+    const stopped = held.reached.then(async () => {
+      const stopping = world.call("stopSession", {
+        tenantId: TENANT_ID,
+        sessionId: running.sessionId,
+        cancelledBy: "person",
+        now: Date.now(),
+      });
+      while (sent() === replayedThrough) await new Promise((resolve) => setImmediate(resolve));
+      held.release();
+      await stopping;
+    });
+    let seenByOld = -1;
+    const back = await world.reconnect(host, { afterHello: () => (seenByOld = host.envelopes.length) });
+    back.quiet();
+    await stopped;
+    await world.settle();
+
+    assert.equal(host.envelopes.length, seenByOld);
+    assert.equal(host.closure()?.code, CloseCode.Replaced);
+    const frames = sinceWelcome(back).flatMap((envelope) => (envelope.type === "Frame" ? [envelope] : []));
+    assert.deepEqual(
+      frames.map(({ seq, message }) => [seq, message.type, "turnId" in message ? message.turnId : null]),
+      [
+        [replayedThrough - 1, "TurnClaimed", running.turnId],
+        [replayedThrough, "TurnOffer", waiting.turnId],
+        [replayedThrough + 1, "SnapshotRequest", running.turnId],
+        [replayedThrough + 2, "TurnCancel", running.turnId],
+      ],
+    );
+  });
+}
+
+test(`a release announced while a channel ${ChannelProtocol.Version} host waits for Welcome does not reach it before Welcome`, async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  await world.holdsAgentCredentials();
+  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
+  host.quiet();
+  const held = world.holdTenantCall("hostHello");
+  const announced = held.reached.then(() => {
+    world.hostChannel(host.hostId).releasePublished("9.9.9");
+    held.release();
+  });
+  const back = await world.reconnect(host);
+  back.quiet();
+  await announced;
+  await world.settle();
+
+  assert.deepEqual(
+    back.envelopes.map(({ type }) => type),
+    ["Challenge", "Welcome"],
+  );
+  assert.equal(back.closure(), null);
+});
+
+test(`a channel ${ChannelProtocol.Version} Hello whose tenant call fails leaves its socket without Welcome until a new Hello replaces it`, async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  await world.holdsAgentCredentials();
+  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
+  host.quiet();
+  const held = world.holdTenantCall("hostHello");
+  const lost = held.reached.then(() => held.fail(new Error("the tenant call was lost on the network")));
+  const stale = await world.reconnect(host);
+  stale.quiet();
+  await lost;
+  await world.settle();
+  assert.deepEqual(flight.faults.splice(0).map(String), ["Error: the tenant call was lost on the network"]);
+
+  const back = await world.reconnect(stale);
+  back.quiet();
+  await world.settle();
+
+  assert.deepEqual(
+    stale.envelopes.map(({ type }) => type),
+    ["Challenge"],
+  );
+  assert.equal(stale.closure()?.code, CloseCode.Replaced);
+  assert.equal(sinceWelcome(back)[0]?.type, "Welcome");
+});
+
+test(`only the host that runs a cancelled turn clears its pending cancel in channel ${ChannelProtocol.Version} holds`, async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const { host, running } = await holdingTwo(world, ChannelProtocol.Version);
+  const other = await world.online(world.owner, "host-2", { protocolVersion: ChannelProtocol.Version });
+  other.quiet();
+  await world.call("stopSession", {
+    tenantId: TENANT_ID,
+    sessionId: running.sessionId,
+    cancelledBy: "person",
+    now: Date.now(),
+  });
+
+  await assert.rejects(
+    other.says({
+      type: "TurnFailed",
+      turnId: running.turnId,
+      reason: "Cancelled",
+      detail: "cancelled",
+      failedAt: new Date().toISOString(),
+    }),
+    /refused TurnFailed/,
+  );
+  await assert.rejects(
+    other.says({ type: "BoxGone", sessionId: running.sessionId, boxId: running.boxId }),
+    /refused BoxGone/,
+  );
+  const once = await world.reconnect(host);
+  once.quiet();
+  assert.deepEqual(once.holdsWelcomed()?.find(({ sessionId }) => sessionId === running.sessionId)?.turn, {
+    turnId: running.turnId,
+    deadline: once.holdsWelcomed()?.find(({ sessionId }) => sessionId === running.sessionId)?.turn?.deadline,
+    cancelPending: true,
+  });
+
+  await once.says({
+    type: "TurnFailed",
+    turnId: running.turnId,
+    reason: "Cancelled",
+    detail: "cancelled",
+    failedAt: new Date().toISOString(),
+  });
+  const twice = await world.reconnect(once);
+  twice.quiet();
+
+  assert.equal(twice.holdsWelcomed()?.find(({ sessionId }) => sessionId === running.sessionId)?.turn, undefined);
 });

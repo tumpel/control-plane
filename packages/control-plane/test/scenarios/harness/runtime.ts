@@ -523,6 +523,7 @@ export class Namespace<T extends object> {
   private readonly runtime: Runtime;
   private readonly create: (ctx: DurableObjectState) => T;
   private readonly io: boolean;
+  private readonly holds = new Map<string, { gate: Promise<void>; arrived: () => void }>();
 
   constructor(runtime: Runtime, create: (ctx: DurableObjectState) => T, io = false) {
     this.runtime = runtime;
@@ -530,8 +531,24 @@ export class Namespace<T extends object> {
     this.io = io;
   }
 
+  hold(operation: string): { reached: Promise<void>; release(): void; fail(error: Error): void } {
+    let release = (): void => undefined;
+    let fail: (error: Error) => void = () => undefined;
+    const gate = new Promise<void>((resolve, reject) => {
+      release = resolve;
+      fail = reject;
+    });
+    let arrived = (): void => undefined;
+    const reached = new Promise<void>((resolve) => {
+      arrived = resolve;
+    });
+    this.holds.set(operation, { gate, arrived });
+    return { reached, release, fail };
+  }
+
   getByName(name: string): T {
     const io = this.io;
+    const holds = this.holds;
     const live = (): { object: T; ctx: DurableObjectState } => this.instance(name);
     return new Proxy(live().object, {
       get(_target, property) {
@@ -543,6 +560,14 @@ export class Namespace<T extends object> {
             property === "fetch" && !(given[0] instanceof Request)
               ? [new Request(String(given[0]), given[1] as RequestInit | undefined)]
               : given;
+          const operation = property === "handle" ? (args[0] as { operation?: string }).operation : undefined;
+          const held = operation === undefined ? undefined : holds.get(operation);
+          if (operation !== undefined && held !== undefined) {
+            holds.delete(operation);
+            const done = flight.hold();
+            held.arrived();
+            await held.gate.finally(done);
+          }
           await ctx.unblocked();
           if (!io) return value.apply(object, args);
           return awaitingIo(async () => value.apply(object, args));
