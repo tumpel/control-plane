@@ -420,6 +420,10 @@ export class World {
     return held.ctx.getWebSockets();
   }
 
+  restartHostChannel(hostId: string): Promise<unknown> {
+    return this.hostChannels.restart(hostId);
+  }
+
   hibernateHostChannel(hostId: string): void {
     this.hostChannels.hibernate(hostId);
   }
@@ -596,7 +600,7 @@ export class World {
   }
 
   async restartTenant(tenantId: string = TENANT_ID): Promise<void> {
-    this.tenants.restart(tenantId);
+    void this.tenants.restart(tenantId);
     await this.runtime.settle();
   }
 
