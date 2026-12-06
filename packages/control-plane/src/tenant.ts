@@ -19,6 +19,8 @@ import { tenantLimits, tenants } from "./db/central-schema.ts";
 import { centralDb } from "./db/client.ts";
 import { migrateDurableObject } from "./durable-migrate";
 import { seal, unseal } from "./envelope.ts";
+import { eventCursorExpired } from "./event-channel.ts";
+import { acceptEventSocket, deliverEvents, readEventPages, readEventSubscription, sendReady } from "./event-sockets.ts";
 import { type GitHubUser, REPOSITORY_TOKEN } from "./github.ts";
 import type { Env } from "./index";
 import { type LegacyMember, legacyMembers, type PlaintextRow } from "./legacy-secrets.ts";
@@ -57,7 +59,7 @@ import {
   type TenantResponse,
 } from "./tenant-api.ts";
 import { TenantConnectors } from "./tenant-connectors.ts";
-import { appendEvent, listEvents } from "./tenant-events.ts";
+import { appendEvent, endOfLog, type ListEventsInput, type Listed, listEvents, oldestKept } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, type StartRefusedBy, sealContext } from "./tenant-sessions";
 import { type SavedCounter, UsageMeter } from "./usage-meter.ts";
@@ -400,6 +402,26 @@ export class Tenant extends TenantConnectors {
     return this.serve(request, null);
   }
 
+  override async fetch(request: Request): Promise<Response> {
+    const subscription = readEventSubscription(request);
+    await this.opened;
+    const accepted = readEventPages(acceptEventSocket(this.ctx, subscription), this.readEvents);
+    if (accepted.kind === "CursorExpired") return eventCursorExpired(subscription.cursor, accepted.oldestEventId);
+    if (!accepted.reset) {
+      deliverEvents([accepted.server], this.readEvents);
+      sendReady(accepted.server);
+    }
+    return new Response(null, { status: 101, webSocket: accepted.client });
+  }
+
+  override webSocketMessage(socket: WebSocket): void {
+    socket.close(1003, "the event channel sends events and takes no messages");
+  }
+
+  override webSocketClose(socket: WebSocket, code: number, reason: string): void {
+    socket.close(code, reason);
+  }
+
   async handleForTenant(request: TenantRequest, writes: number): Promise<TenantResponse | WriteRateRefusal> {
     await this.opened;
     const operation = typeof request.operation === "string" ? request.operation : "";
@@ -433,8 +455,11 @@ export class Tenant extends TenantConnectors {
   private wakeEvents(): void {
     if (!this.eventsAppended) return;
     this.eventsAppended = false;
+    deliverEvents(this.ctx.getWebSockets(), this.readEvents);
     this.ctx.waitUntil(this.env.EVENTS.getByName(this.tenantName()).wake());
   }
+
+  private readonly readEvents = (input: ListEventsInput): Listed => listEvents(this.ctx.storage.sql, input);
 
   private wakeWebhooks(): void {
     const tenantId = this.tenantName();
@@ -652,7 +677,15 @@ export class Tenant extends TenantConnectors {
     listSessions: async ({ tenantId, filter }) => ({ sessions: await this.listSessions(tenantId, filter) }),
     listTurns: async ({ tenantId, sessionId }) => ({ turns: await this.listTurns(tenantId, sessionId) }),
     getTurn: async ({ tenantId, turnId }) => ({ turn: await this.readTurn(tenantId, turnId) }),
-    listEvents: (input) => ({ listed: listEvents(this.ctx.storage.sql, input) }),
+    listEvents: (input) => ({ listed: this.readEvents(input) }),
+    followEvents: ({ afterEventId }) => {
+      const sql = this.ctx.storage.sql;
+      const lastEventId = endOfLog(sql);
+      if (afterEventId === null) return { kind: "Followed", lastEventId };
+      const oldestEventId = oldestKept(sql, lastEventId);
+      if (afterEventId < oldestEventId - 1) return { kind: "CursorExpired", oldestEventId, lastEventId };
+      return { kind: "Followed", lastEventId: afterEventId };
+    },
     recordStartRefusal: (input) => this.recordStartRefusal(input),
     recordSendRefusal: (input) => this.recordSendRefusal(input),
     listPushSubscriptions: ({ tenantId, principalId }) => ({

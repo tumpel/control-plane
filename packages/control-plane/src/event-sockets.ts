@@ -12,6 +12,13 @@ export const SubscriptionSchema = z.object({
 });
 export type Subscription = z.infer<typeof SubscriptionSchema>;
 
+export const readEventSubscription = (request: Request): Subscription => {
+  if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+    throw new Error("the event channel answers WebSocket upgrades only, which the Worker sends");
+  }
+  return SubscriptionSchema.parse(JSON.parse(new URL(request.url).searchParams.get("subscription") ?? "null"));
+};
+
 const matches = (subscription: Subscription, event: NewTenantEvent): boolean =>
   (subscription.events.length === 0 || subscription.events.includes(event.event)) &&
   (subscription.sessionId === null || ("sessionId" in event && event.sessionId === subscription.sessionId)) &&
@@ -109,9 +116,16 @@ export function* pendingEvents(webSockets: readonly WebSocket[]): Generator<List
   }
 }
 
-export const deliverEvents = (sockets: readonly WebSocket[], listEvents: (input: ListEventsInput) => Listed): void => {
-  const pending = pendingEvents(sockets);
-  for (let next = pending.next(); !next.done; ) {
+export const readEventPages = <Result>(
+  pending: Generator<ListEventsInput, Result, Listed>,
+  listEvents: (input: ListEventsInput) => Listed,
+): Result => {
+  let next = pending.next();
+  while (!next.done) {
     next = pending.next(listEvents(next.value));
   }
+  return next.value;
 };
+
+export const deliverEvents = (sockets: readonly WebSocket[], listEvents: (input: ListEventsInput) => Listed): void =>
+  readEventPages(pendingEvents(sockets), listEvents);

@@ -1,6 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
 import { EventCursorExpiredProblemSchema } from "@tumpel/schemas";
-import { acceptEventSocket, pendingEvents, type Subscription, SubscriptionSchema, sendReady } from "./event-sockets.ts";
+import {
+  acceptEventSocket,
+  pendingEvents,
+  readEventSubscription,
+  type Subscription,
+  sendReady,
+} from "./event-sockets.ts";
 import { json } from "./http.ts";
 import type { Env } from "./index.ts";
 import { tenantApi } from "./tenant-api.ts";
@@ -28,12 +34,7 @@ export class EventChannel extends DurableObject<Env> {
   private delivering: Promise<void> = Promise.resolve();
 
   override async fetch(request: Request): Promise<Response> {
-    if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
-      throw new Error("the event channel answers WebSocket upgrades only, which the Worker sends");
-    }
-    const subscription = SubscriptionSchema.parse(
-      JSON.parse(new URL(request.url).searchParams.get("subscription") ?? "null"),
-    );
+    const subscription = readEventSubscription(request);
     const accepted = await this.readEvents(acceptEventSocket(this.ctx, subscription));
     if (accepted.kind === "CursorExpired") return eventCursorExpired(subscription.cursor, accepted.oldestEventId);
     await this.deliver();

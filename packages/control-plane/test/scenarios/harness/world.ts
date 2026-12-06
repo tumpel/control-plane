@@ -26,6 +26,7 @@ import { Agent, setGlobalDispatcher } from "undici";
 import { z } from "zod";
 import type { StoredControlMessage } from "../../../src/channel/protocol.ts";
 import { CLAUDE_CODE_VERSION } from "../../../src/harness-catalog.ts";
+import type { TenantRequest } from "../../../src/tenant-api.ts";
 import { CLAUDE_CODE_AMD64_RELEASE } from "../../release-fixture.ts";
 import { TEST_SETTINGS } from "../../timing.ts";
 import { ACCESS_AUDIENCE, AccessStub } from "./access.ts";
@@ -423,8 +424,15 @@ export class World {
 
   eventChannelSockets(): ServerSocket[] {
     const channel = (this.env.EVENTS as Namespace<object>).instances.get(this.owner.tenantId);
-    if (channel === undefined) throw new Error("the tenant has no event channel Durable Object yet");
-    return channel.ctx.getWebSockets();
+    return channel?.ctx.getWebSockets() ?? [];
+  }
+
+  tenantSockets(): ServerSocket[] {
+    return this.tenants.instance(this.owner.tenantId).ctx.getWebSockets();
+  }
+
+  tenantRpc(): { handleForTenant(request: TenantRequest, writes: number): Promise<unknown> } {
+    return this.tenants.instance(this.owner.tenantId).object as ReturnType<World["tenantRpc"]>;
   }
 
   hibernateHostChannel(hostId: string): void {

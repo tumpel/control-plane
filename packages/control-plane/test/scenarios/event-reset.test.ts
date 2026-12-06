@@ -80,7 +80,7 @@ test("a throwing event send closes that follower while a healthy follower receiv
   const headers = { authorization: `Bearer ${world.owner.token}` };
   const failing = openSocket(url, { headers });
   await once(failing, "open");
-  const [server] = world.eventChannelSockets();
+  const [server] = world.tenantSockets();
   assert.ok(server);
   const healthy = openSocket(url, { headers });
   const received: unknown[] = [];
