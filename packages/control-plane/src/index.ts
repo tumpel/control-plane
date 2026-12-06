@@ -358,15 +358,26 @@ const turnCaller = async (env: Env, token: string, now: number): Promise<Caller 
     async (tenantId, turnId) => (await tenantApi(env.TENANT, tenantId).call("getTurn", { tenantId, turnId })).turn,
   );
 
+const TURN_WRITES =
+  /^\/v1\/(?:(?:sessions|turns|subscriptions|triggers|personas)(?:\/.*)?|tenant-config\/plan|prebuilds\/preview)$/;
+
+const turnRefusal = (caller: Caller, request: Request): Response | null => {
+  if (caller.origin.kind !== "Turn" || request.method === "GET") return null;
+  const { pathname } = new URL(request.url);
+  if (TURN_WRITES.test(pathname)) return null;
+  return problem(403, {
+    code: "Forbidden",
+    title: "Only a person can do this",
+    detail: `${request.method} ${pathname} refuses calls from inside a tumpel session; only a person administers the tenant, its hosts, members, connections and secrets`,
+    fix: "Tell your person what it must do, and let them do it",
+  });
+};
+
 const deviceCaller = async (request: Request, env: Env): Promise<Caller | Response> => {
-  const connector = connectorCallers.get(request);
-  if (connector !== undefined) {
-    await admitCaller(env, connector.tenantId);
-    return connector;
-  }
   const token = bearerOf(request);
   const now = Date.now();
   const caller =
+    connectorCallers.get(request) ??
     (await callerForDeviceToken(env.DB, token, now)) ??
     (await callerForAccessToken(env.DB, token, now)) ??
     (await turnCaller(env, token, now));
@@ -376,9 +387,19 @@ const deviceCaller = async (request: Request, env: Env): Promise<Caller | Respon
       "Run tumpel login, or sign the dashboard in again",
     );
   }
+  const refused = turnRefusal(caller, request);
+  if (refused !== null) return refused;
   await admitCaller(env, caller.tenantId);
   return caller;
 };
+
+const secretSetAttachRefused = (operation: string): Response =>
+  problem(403, {
+    code: "Forbidden",
+    title: "Only a person can do this",
+    detail: `${operation} refuses calls from inside a tumpel session that give a persona another secret set; only a person chooses which secrets a persona's sessions receive`,
+    fix: "Leave secretSetId as it is, or tell your person which secret set the persona needs",
+  });
 
 const handleWhoami = async (request: Request, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
@@ -559,6 +580,7 @@ const personaWrite = async (
   operation: string,
   newSecretSet: boolean,
 ): Promise<PersonaWritten> => {
+  if (newSecretSet && caller.origin.kind === "Turn") return { ok: false, response: secretSetAttachRefused(operation) };
   const refused = await connectorRefusal(env, caller, body.connectorIds, operation);
   if (refused !== null) return { ok: false, response: refused };
   const { read } = await tenantApi(env.TENANT, caller.tenantId).call("getSecretSet", {
@@ -694,6 +716,7 @@ const secretSetRefusal = async (
   secretSetId: string,
   operation: string,
 ): Promise<Response | null> => {
+  if (caller.origin.kind === "Turn") return secretSetAttachRefused(operation);
   const tenant = tenantApi(env.TENANT, caller.tenantId);
   const { read } = await tenant.call("getSecretSet", { tenantId: caller.tenantId, secretSetId });
   if (read.kind === "NotFound") return unknownSecretSet(secretSetId);
