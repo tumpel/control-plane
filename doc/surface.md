@@ -13,6 +13,8 @@ the verbs `create-static` and `create-oauth`,
 principal reads it too. The CLI's `transcript read` takes a turnId and reads that turn's lines of its
 session; `session get` also prints the session's stop failures.
 
+`Sessions_start` and `tumpel_session_start` accept an optional `spineItem`. It must be an HTTPS URI with no user info and at most 2,048 bytes. The harness receives it as `RECALL_SPINE_ITEM` on every turn in the session.
+
 `tumpel_secret_set_create` and `_update` take key names and `valueFrom.env` names only and write
 nothing: the server cannot read your environment, so they return the config entry for
 `tumpel config apply`, which writes the values.
@@ -52,6 +54,7 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Hosts_listUsage`                        | `tumpel_host_list_usage`                     | `tumpel host list-usage`                     |
 | `Hosts_patch`                            | `tumpel_host_patch`                          | `(none)`                                     |
 | `Hosts_patchLabels`                      | `tumpel_host_patch_labels`                   | `tumpel host patch-labels`                   |
+| `Hosts_remove`                           | `tumpel_host_remove`                         | `(none)`                                     |
 | `Hosts_revoke`                           | `tumpel_host_revoke`                         | `tumpel host revoke`                         |
 | `Hosts_setLabels`                        | `tumpel_host_set_labels`                     | `tumpel host set-labels`                     |
 | `Identity_listTenants`                   | `tumpel_tenants`                             | `tumpel tenants`                             |
@@ -146,6 +149,7 @@ CLI only: tenant operations with a CLI command and no MCP tool:
 
 MCP only: tenant operations with an MCP tool and no CLI command:
 
+- `Hosts_remove`: the pinned CLI has no tumpel host remove yet; it leaves this list when the CLI ships the command.
 - `Hosts_patch`: the pinned CLI has no tumpel host patch yet; it leaves this list when the CLI ships the command.
 - `Personas_listMetadata`: MCP lists persona and file metadata through GET /v2/personas; the pinned CLI keeps the full v1 list.
 

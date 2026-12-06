@@ -5,6 +5,7 @@ import { ChannelProtocol, CloseCode } from "@tumpel/schemas";
 import * as control from "../src/channel/control.ts";
 import { refusal, resendable } from "../src/channel/failure.ts";
 import {
+  CHANNEL_PROTOCOL_NEWEST,
   type ControlEnvelope,
   emptyLedger,
   type HostEnvelope,
@@ -141,6 +142,12 @@ const setup = (revoked = false, newer: Partial<control.MessageVersions> = {}) =>
         },
         host: peer,
         ledger,
+        connection: {
+          load: (): control.ControlConnection => link.connection,
+          save: (connection: control.ControlConnection) => {
+            link.connection = connection;
+          },
+        },
         prepareOffer,
         prepareClaudeSetup: async (stored) => ({
           kind: "Withdrawn",
@@ -153,6 +160,7 @@ const setup = (revoked = false, newer: Partial<control.MessageVersions> = {}) =>
       deliver: async (envelope: HostEnvelope) => {
         const received = await control.receive(link.connection, JSON.stringify(envelope), link.context);
         link.connection = received.connection;
+        if (received.event.kind === "Welcomed") await control.welcome(null, link.context);
         if (received.event.kind === "Message" && link.connection.phase === "Open")
           link.connection = control.acknowledge(link.connection, received.event.frame.seq, link.context);
         if (received.event.kind !== "None") link.events.push(received.event);
@@ -240,15 +248,15 @@ for (const version of [ChannelProtocol.Oldest - 2, ChannelProtocol.Oldest - 1]) 
     await link.hello(undefined, version);
     assert.deepEqual(link.closed, {
       code: CloseCode.UnsupportedVersion,
-      reason: `protocol version ${version} is not supported; this control plane speaks ${ChannelProtocol.Oldest} to ${ChannelProtocol.Version}, update the supervisor`,
+      reason: `protocol version ${version} is not supported; this control plane speaks ${ChannelProtocol.Oldest} to ${CHANNEL_PROTOCOL_NEWEST}, update the supervisor`,
     });
     assert.equal(link.connection.phase, "Closed");
   });
 }
 
-test("a Hello above ChannelProtocol.Version that names no older version it speaks is refused as an unsupported version", async () => {
+test("a Hello above the newest channel version this control plane speaks that names no older version it speaks is refused as an unsupported version", async () => {
   const link = setup().connect();
-  await link.hello(undefined, ChannelProtocol.Version + 1);
+  await link.hello(undefined, CHANNEL_PROTOCOL_NEWEST + 1);
   assert.equal(link.closed?.code, CloseCode.UnsupportedVersion);
   assert.equal(link.connection.phase, "Closed");
 });
@@ -276,7 +284,7 @@ test("a Hello on protocol version 1, without the fields later versions added, is
   assert.equal(link.closed?.code, CloseCode.UnsupportedVersion);
   assert.equal(
     link.closed?.reason,
-    `protocol version 1 is not supported; this control plane speaks ${ChannelProtocol.Oldest} to ${ChannelProtocol.Version}, update the supervisor`,
+    `protocol version 1 is not supported; this control plane speaks ${ChannelProtocol.Oldest} to ${CHANNEL_PROTOCOL_NEWEST}, update the supervisor`,
   );
   assert.equal(link.connection.phase, "Closed");
 });
@@ -623,7 +631,7 @@ test("a Hello offering 37 to 39 is welcomed on 39 with no ack and its resendFrom
     heldTurnIds: [],
     resendFrom: 4,
   } as HostEnvelope);
-  assert.deepEqual(link.connection, { phase: "Open", protocolVersion: 39, cursor: 3 });
+  assert.deepEqual(link.connection, { phase: "Open", protocolVersion: 39, cursor: 3, replayedThrough: 0 });
   assert.deepEqual(link.sent.at(-1), {
     type: "Welcome",
     hostId: HOST_ID,

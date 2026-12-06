@@ -3,6 +3,7 @@ import {
   type ConnectorAuthorizationSchema,
   ConnectorSchema,
   type ConnectorStatusSchema,
+  type SetStaticTokenResultSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
 import {
@@ -36,11 +37,8 @@ export type ConnectorAccessToken = z.infer<typeof ConnectorAccessTokenSchema>;
 type ConnectorStatus = z.infer<typeof ConnectorStatusSchema>;
 type FailureReason = Extract<ConnectorStatus, { state: "AuthorizationFailed" }>["reason"];
 
-export type ConnectorWritten =
-  | { kind: "Written"; connector: Connector }
-  | { kind: "NotFound" }
-  | { kind: "NameTaken" }
-  | { kind: "Changed" };
+export type ConnectorWritten = z.infer<typeof SetStaticTokenResultSchema>["written"];
+type ConnectorMetadataWritten = Exclude<ConnectorWritten, { kind: "RecallAccountConflict" }>;
 export type ConnectorDeleted =
   | { kind: "Deleted" }
   | { kind: "NotFound" }
@@ -199,7 +197,7 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
     name: string,
     url: string,
     now: number,
-  ): ConnectorWritten {
+  ): ConnectorMetadataWritten {
     const connectorId = crypto.randomUUID();
     if (this.nameTaken(name, connectorId)) return { kind: "NameTaken" };
     const sql = this.ctx.storage.sql;
@@ -220,7 +218,7 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
     return this.written(tenantId, connectorId, now);
   }
 
-  private written(tenantId: string, connectorId: string, now: number): ConnectorWritten {
+  private written(tenantId: string, connectorId: string, now: number): ConnectorMetadataWritten {
     const connector = this.getConnector(tenantId, connectorId, now);
     return connector === null ? { kind: "NotFound" } : { kind: "Written", connector };
   }
@@ -242,7 +240,7 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
     updatedAt: number,
     name: string,
     now: number,
-  ): ConnectorWritten {
+  ): ConnectorMetadataWritten {
     if (this.connectorRow(connectorId) === null) return { kind: "NotFound" };
     if (this.nameTaken(name, connectorId)) return { kind: "NameTaken" };
     const renamed = this.ctx.storage.transactionSync(() => {
@@ -316,7 +314,7 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
     connectorId: string,
     updatedAt: number,
     now: number,
-  ): ConnectorWritten {
+  ): ConnectorMetadataWritten {
     if (this.connectorRow(connectorId) === null) return { kind: "NotFound" };
     const sql = this.ctx.storage.sql;
     const cleared = this.ctx.storage.transactionSync(() => {

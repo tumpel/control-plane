@@ -38,11 +38,11 @@ const cpuMs = (): number => {
   return (user + system) / 1000;
 };
 
-const timed = async (step: () => Promise<unknown>): Promise<number> => {
+const timed = async (step: () => Promise<unknown>): Promise<{ ms: number; result?: unknown }> => {
   collectGarbage();
   const started = cpuMs();
-  await step();
-  return cpuMs() - started;
+  const result = await step();
+  return { ms: cpuMs() - started, result };
 };
 
 const alarm = async (): Promise<boolean> => {
@@ -53,23 +53,22 @@ const alarm = async (): Promise<boolean> => {
   return true;
 };
 
-const measured = async (): Promise<number | null> => {
+const measured = async (): Promise<{ ms: number | null; result?: unknown }> => {
   if (budgetCase.kind === "Operation") {
-    return timed(() =>
-      api.call(budgetCase.operation, budgetCase.input).catch((error: unknown) => {
-        if (error instanceof Error && /as invalid:/.test(error.message)) throw error;
-      }),
-    );
+    return timed(() => api.call(budgetCase.operation, budgetCase.input));
   }
   const run = () => (object as { alarm(): Promise<void> }).alarm();
   for (let step = 1; step < budgetCase.step; step++) {
-    if (!(await alarm())) return null;
+    if (!(await alarm())) return { ms: null };
     await run();
     await runtime.settle();
   }
-  if (!(await alarm())) return null;
-  return timed(run);
+  if (!(await alarm())) return { ms: null };
+  return { ms: (await timed(run)).ms };
 };
 
-process.stdout.write(`${JSON.stringify({ ms: await measured() })}\n`);
+const line = `${JSON.stringify(await measured())}\n`;
+await new Promise<void>((resolve, reject) =>
+  process.stdout.write(line, (error) => (error ? reject(error) : resolve())),
+);
 process.exit(0);

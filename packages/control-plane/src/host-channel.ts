@@ -7,6 +7,7 @@ import { refusal, resendable } from "./channel/failure.ts";
 import { admit, type FrameWindow, openWindow, rateLimitDetail } from "./channel/frame-rate.ts";
 import { HostLedger } from "./channel/ledger.ts";
 import type {
+  BoxHold,
   ControlEnvelope,
   Frame,
   HostDiskFree,
@@ -134,10 +135,10 @@ export class HostChannel extends DurableObject<Env> {
     const host = this.host();
     if (host === null) throw new Error("revoke reached a host object that was never registered");
     this.ctx.storage.sql.exec("UPDATE host SET revoked = 1");
-    await this.ctx.storage.deleteAlarm();
     for (const socket of this.ctx.getWebSockets()) {
-      control.revoke(this.context(socket, { ...host, revoked: 1 }, this.attachment(socket)), reason);
+      control.revoke(this.context(socket, { ...host, revoked: 1 }, null), reason);
     }
+    await this.ctx.storage.deleteAlarm();
     await this.inbound;
   }
 
@@ -146,7 +147,7 @@ export class HostChannel extends DurableObject<Env> {
       if (socket.readyState !== WebSocket.READY_STATE_OPEN) continue;
       const attachment = this.attachment(socket);
       if (attachment.connection.phase !== "Open") continue;
-      this.port(socket, attachment).send({ type: "ReleasePublished", releaseVersion });
+      this.port(socket).send({ type: "ReleasePublished", releaseVersion });
       socket.serializeAttachment(attachment);
     }
   }
@@ -154,35 +155,55 @@ export class HostChannel extends DurableObject<Env> {
   async send(message: StoredControlMessage): Promise<OfferSent> {
     const host = this.host();
     if (host === null) throw new Error(`a ${message.type} reached a host object that was never registered`);
+    if (host.revoked === 1) return "Offline";
     const needed = control.CONTROL_MESSAGE_VERSIONS[message.type];
     const onlyOpen = message.type === "TurnOffer" || needed > ChannelProtocol.Oldest;
     if (onlyOpen && this.openSocket() === undefined) return "Offline";
     if (this.openSocket() === undefined) {
       await control.send({ phase: "Closed" }, message, this.context(null, host, null));
-      return "Sent";
+      return this.revokedMark() ? "Offline" : "Sent";
     }
     const spoken = await control.prepare(message, this.context(null, host, null));
     const open = this.openSocket();
     if (onlyOpen && open === undefined) return "Offline";
     if (open === undefined) {
       await control.send({ phase: "Closed" }, message, this.context(null, host, null), spoken);
-      return "Sent";
+      return this.revokedMark() ? "Offline" : "Sent";
     }
     const attachment = this.attachment(open);
-    if (attachment.connection.phase === "Open" && attachment.connection.protocolVersion < needed) return "Offline";
+    if ("protocolVersion" in attachment.connection && attachment.connection.protocolVersion < needed) return "Offline";
     const sent = control.send(attachment.connection, message, this.context(open, host, attachment), spoken);
     open.serializeAttachment(attachment);
     await sent;
-    return "Sent";
+    return this.revokedMark() ? "Offline" : "Sent";
+  }
+
+  private revokedMark(): boolean {
+    return this.host()?.revoked === 1;
+  }
+
+  private closeRevoked(socket: WebSocket): void {
+    const host = this.host();
+    if (host === null) throw new Error("a revoked host object lost its host row");
+    if (socket.readyState === WebSocket.READY_STATE_OPEN)
+      control.revoke(this.context(socket, host, null), "the tenant revoked this host");
+  }
+
+  async welcome(holds: BoxHold[]): Promise<void> {
+    const host = this.host();
+    const welcoming = this.ctx
+      .getWebSockets()
+      .filter((socket) => this.attachment(socket).connection.phase === "Welcoming");
+    const [socket] = welcoming;
+    if (host === null || socket === undefined || welcoming.length > 1)
+      throw new Error(`holds reached a host object with ${welcoming.length} connections waiting for Welcome, not one`);
+    await control.welcome(holds, this.context(socket, host, this.attachment(socket)));
   }
 
   private openSocket(): WebSocket | undefined {
     return this.ctx
       .getWebSockets()
-      .find(
-        (socket) =>
-          socket.readyState === WebSocket.READY_STATE_OPEN && this.attachment(socket).connection.phase === "Open",
-      );
+      .find((socket) => !["Closed", "AwaitingHello"].includes(this.attachment(socket).connection.phase));
   }
 
   override async fetch(request: Request): Promise<Response> {
@@ -203,7 +224,9 @@ export class HostChannel extends DurableObject<Env> {
         fix: "Connect with tumpel-supervisor run",
       });
     }
+    if (host.revoked === 1) return this.refuseUpgrade();
     const limits = await hostLimitsOf(this.env.DB, limitsOf(this.env), host.host_id);
+    if (this.revokedMark()) return this.refuseUpgrade();
     if (limits === null)
       throw new Error(`host ${host.host_id} has a channel but no row in the hosts table; enrol it again`);
     const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
@@ -214,21 +237,34 @@ export class HostChannel extends DurableObject<Env> {
       frames: openWindow(limits.hostFramesPerMinute),
       forwarded: null,
     };
-    attachment.connection = control.challenge(this.port(server, attachment));
+    attachment.connection = control.challenge(this.port(server));
     server.serializeAttachment(attachment);
     return new Response(null, { status: 101, webSocket: client });
   }
 
+  private refuseUpgrade(): Response {
+    const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
+    server.accept();
+    this.closeRevoked(server);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
   override webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    return this.inOrder(() => this.handle(socket, message));
+    return this.inOrder(
+      () => this.handle(socket, message),
+      () => this.closeRevoked(socket),
+    );
   }
 
   override alarm(): Promise<void> {
-    return this.inOrder(() => this.gone());
+    return this.inOrder(
+      () => this.gone(),
+      () => undefined,
+    );
   }
 
-  private inOrder(run: () => Promise<void>): Promise<void> {
-    const ran = this.inbound.then(run);
+  private inOrder(run: () => Promise<void>, revoked: () => void): Promise<void> {
+    const ran = this.inbound.then(() => (this.revokedMark() ? revoked() : run()));
     this.inbound = ran.then(
       () => undefined,
       () => undefined,
@@ -271,10 +307,6 @@ export class HostChannel extends DurableObject<Env> {
     if (host === null) throw new Error("a message reached a host object that was never registered");
     const attachment = this.attachment(socket);
     const context = this.context(socket, host, attachment);
-    if (host.revoked === 1) {
-      if (socket.readyState === WebSocket.READY_STATE_OPEN) control.revoke(context, "the tenant revoked this host");
-      return;
-    }
     if (typeof message !== "string") {
       control.close(context.port, CloseCode.ProtocolError, "channel messages are JSON text, not binary");
       return;
@@ -284,20 +316,21 @@ export class HostChannel extends DurableObject<Env> {
     attachment.connection = connection;
     if (event.kind === "Welcomed") attachment.boxCapacity = event.boxCapacity;
     socket.serializeAttachment(attachment);
+    if (event.kind === "Welcomed") {
+      for (const other of this.ctx.getWebSockets()) {
+        if (other === socket) continue;
+        other.serializeAttachment({ ...this.attachment(other), connection: { phase: "Closed" } });
+        other.close(CloseCode.Replaced, "a newer connection from this host replaced this one");
+      }
+    }
     if (event.kind === "FrameRefused") {
       console.error(`FrameRefused: host ${host.host_id} frame ${event.seq}: ${event.reason}`);
     }
-    if (event.kind !== "Message" && event.kind !== "Heartbeat" && event.kind !== "Welcomed") return;
-    if (this.host()?.revoked === 1) {
-      if (socket.readyState === WebSocket.READY_STATE_OPEN) control.revoke(context, "the tenant revoked this host");
-      return;
-    }
     if (event.kind === "Message") return this.take(socket, host.host_id, event.frame, attachment, context);
     if (event.kind === "Heartbeat") return this.heartbeat(socket, host.host_id, event, now, attachment, context);
-    await this.hello(host.host_id, event, now);
-    for (const other of this.ctx.getWebSockets()) {
-      if (other !== socket) other.close(CloseCode.Replaced, "a newer connection from this host replaced this one");
-    }
+    if (event.kind !== "Welcomed") return;
+    const welcomed = event.channelProtocol < control.HOLDS_CHANNEL_PROTOCOL ? control.welcome(null, context) : null;
+    await Promise.all([welcomed, this.hello(host.host_id, event, now)]);
   }
 
   private async take(
@@ -440,6 +473,12 @@ export class HostChannel extends DurableObject<Env> {
   private async forward(hostId: string, message: HostMessage): Promise<HostReply | null> {
     const tenantId = await this.tenantOf(hostId);
     const tenant = tenantApi(this.env.TENANT, tenantId);
+    if (message.type === "SnapshotUploadsRenew") {
+      return {
+        type: "Refused",
+        reason: `this control plane renews no snapshot upload URLs yet, so snapshot ${message.snapshotId} part ${message.part} keeps the URLs it has`,
+      };
+    }
     if (isSupervisorUpdate(message)) {
       if (message.type === "SupervisorUpdateStep" && message.phase === "WaitingForIdle") return null;
       await tenant.call("supervisorUpdate", { hostId, message });
@@ -505,11 +544,17 @@ export class HostChannel extends DurableObject<Env> {
   private attachment(socket: WebSocket): Attachment {
     const attachment: unknown = socket.deserializeAttachment();
     if (!isAttachment(attachment)) throw new Error("a host channel socket carries no connection state");
-    return { forwarded: null, ...attachment };
+    const { connection } = attachment;
+    return {
+      forwarded: null,
+      ...attachment,
+      connection:
+        connection.phase === "Open" ? { ...connection, replayedThrough: connection.replayedThrough ?? 0 } : connection,
+    };
   }
 
-  private port(socket: WebSocket | null, attachment: Attachment | null): control.ControlContext["port"] {
-    if (socket === null || attachment === null) {
+  private port(socket: WebSocket | null): control.ControlContext["port"] {
+    if (socket === null) {
       return {
         send: (envelope: ControlEnvelope) => {
           throw new Error(`a ${envelope.type} was sent to a host with no open connection`);
@@ -518,16 +563,26 @@ export class HostChannel extends DurableObject<Env> {
       };
     }
     return {
-      send: (envelope: ControlEnvelope) => socket.send(JSON.stringify(envelope)),
+      send: (envelope: ControlEnvelope) => {
+        if (this.revokedMark()) return this.closeRevoked(socket);
+        socket.send(JSON.stringify(envelope));
+      },
       close: (code: number, reason: string) => socket.close(code, reason.slice(0, CLOSE_REASON_LIMIT)),
     };
   }
 
   private context(socket: WebSocket | null, host: HostRow, attachment: Attachment | null): control.ControlContext {
     return {
-      port: this.port(socket, attachment),
+      port: this.port(socket),
       host: { hostId: host.host_id, publicKey: host.public_key, revoked: host.revoked === 1 },
       ledger: this.ledger,
+      connection: {
+        load: () => (socket === null ? { phase: "Closed" } : this.attachment(socket).connection),
+        save: (connection) => {
+          if (socket === null) throw new Error("a connection was saved for a host with no socket");
+          socket.serializeAttachment({ ...this.attachment(socket), connection });
+        },
+      },
       prepareOffer: async (offer) => {
         const tenantId = await this.tenantOf(host.host_id);
         const { prepared } = await tenantApi(this.env.TENANT, tenantId).call("prepareOffer", {

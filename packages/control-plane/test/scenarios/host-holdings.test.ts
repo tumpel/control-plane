@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ChannelProtocol, ClaudeSetupSchema, HostSchema, SecretSetSchema } from "@tumpel/schemas";
+import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { type Host, SETTINGS, TENANT_ID, type TurnOffer, World } from "./harness/world.ts";
 
@@ -222,12 +223,12 @@ test(`a channel ${ChannelProtocol.Oldest} host connects and its heartbeats judge
   assert.equal(reasonOf(await world.turn(offer.turnId)), "HostDropped");
 });
 
-test(`a channel ${ChannelProtocol.Version} Hello is welcomed on ${ChannelProtocol.Version}, the newest this control plane speaks`, async (t) => {
+test(`a channel ${CHANNEL_PROTOCOL_NEWEST} Hello is welcomed on ${CHANNEL_PROTOCOL_NEWEST}, the newest this control plane speaks`, async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await quietHost(world, { protocolVersion: ChannelProtocol.Version });
+  const host = await quietHost(world, { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
 
-  assert.equal(host.welcomedVersion(), ChannelProtocol.Version);
+  assert.equal(host.welcomedVersion(), CHANNEL_PROTOCOL_NEWEST);
   await host.beats();
   assert.equal(host.closure(), null);
 });
@@ -283,7 +284,7 @@ test("an idle heartbeat reads sessions and turns only through their indexes, how
     await world.call("archiveSession", { tenantId: TENANT_ID, sessionId: offer.sessionId, now: Date.now() });
   }
   await host.beats({ heldTurnIds: [], heldSessionIds: [] });
-  const sql = world.tenantSql();
+  const sql = world.tenantStorage(TENANT_ID).sql;
   const exec = sql.exec.bind(sql);
   const ran: { query: string; params: unknown[] }[] = [];
   sql.exec = (query: string, ...params: unknown[]) => {

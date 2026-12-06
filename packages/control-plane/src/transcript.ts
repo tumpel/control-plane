@@ -1,9 +1,17 @@
 import type { R2Bucket } from "@cloudflare/workers-types/index.ts";
-import { TranscriptLineSchema } from "@tumpel/schemas";
+import {
+  type TranscriptAppendedSchema,
+  type TranscriptCursorResultSchema,
+  TranscriptLineSchema,
+  type TranscriptPageSchema,
+  type TranscriptStoredSchema,
+} from "@tumpel/schemas";
 import type { z } from "zod";
 import type { Compactor } from "./compact.ts";
 
 export type TranscriptLine = z.infer<typeof TranscriptLineSchema>;
+export type TranscriptPage = z.infer<typeof TranscriptPageSchema>;
+export type TranscriptCursor = NonNullable<z.infer<typeof TranscriptCursorResultSchema>["cursor"]>;
 
 const LINE_SEQ_DIGITS = 16;
 
@@ -172,4 +180,90 @@ export const pageOf = (
     if (limit !== null && lines.length >= limit) return done(true);
   }
   return done(false);
+};
+
+interface CompactTranscriptLine {
+  lineSeq: number;
+  text: string;
+  createdAt: number;
+  durationMs: number;
+}
+
+interface CompactTranscriptTurn {
+  turnId: string;
+  lines: CompactTranscriptLine[];
+  startedAt: number;
+  endedAt: number;
+}
+
+const byTurn = (lines: readonly TranscriptLine[]): CompactTranscriptTurn[] => {
+  const turns: CompactTranscriptTurn[] = [];
+  let previousAt: number | null = null;
+  for (const { turnId, lineSeq, text, createdAt } of lines) {
+    const last = turns.at(-1);
+    const durationMs = previousAt === null ? 0 : createdAt - previousAt;
+    const line: CompactTranscriptLine = { lineSeq, text, createdAt, durationMs };
+    if (last !== undefined && last.turnId === turnId) {
+      last.lines.push(line);
+      last.endedAt = createdAt;
+    } else {
+      turns.push({ turnId, lines: [line], startedAt: createdAt, endedAt: createdAt });
+    }
+    previousAt = createdAt;
+  }
+  return turns;
+};
+
+export const transcriptPage = (
+  page: Page,
+  compact: boolean,
+  cursor: Pick<TranscriptCursor, "sessionState" | "lastLineSeq" | "inFlight">,
+  sessionId: string,
+): TranscriptPage => {
+  const finished = !cursor.inFlight && page.cursor >= cursor.lastLineSeq;
+  if (compact) {
+    return {
+      form: "Compact",
+      sessionId,
+      sessionState: cursor.sessionState,
+      turns: byTurn(page.lines),
+      cursor: page.cursor,
+      finished,
+    };
+  }
+  return {
+    form: "Raw",
+    sessionState: cursor.sessionState,
+    lines: page.lines,
+    cursor: page.cursor,
+    finished,
+  };
+};
+
+export const transcriptBatchFrame = (
+  lines: TranscriptLine[],
+  compactor: Compactor | null,
+  {
+    sessionId,
+    turnId,
+    after,
+    sessionState,
+    lastLineSeq,
+  }: {
+    sessionId: string;
+    turnId: string;
+    after: number;
+    sessionState: TranscriptCursor["sessionState"];
+    lastLineSeq: number;
+  },
+): z.infer<typeof TranscriptAppendedSchema> | z.infer<typeof TranscriptStoredSchema> => {
+  const projected = pageOf(emptyPage(after), lines, compactor, null, Infinity);
+  if (!projected.ok) return { event: "TranscriptStored", sessionId, turnId, cursor: lastLineSeq };
+  return {
+    event: "TranscriptAppended",
+    sessionId,
+    turnId,
+    after,
+    page: transcriptPage(projected.page, compactor !== null, { sessionState, lastLineSeq, inFlight: true }, sessionId),
+  };
 };

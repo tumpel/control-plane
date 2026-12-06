@@ -1,4 +1,6 @@
 import {
+  type BoxHoldSchema,
+  type BoxHoldTurnSchema,
   ControlEnvelopeSchema,
   type ControlFrameSchema,
   HelloSchema,
@@ -18,6 +20,7 @@ export const HelloVersionSchema = HelloSchema.pick({ type: true, protocolVersion
 export { ControlEnvelopeSchema, HostEnvelopeSchema };
 
 export const DISK_FREE_CHANNEL_PROTOCOL = 44;
+export const CHANNEL_PROTOCOL_NEWEST = 47;
 const DISK_FREE = { diskAvailableMib: true, diskFloorMib: true } as const;
 export const HostEnvelopeBeforeDiskFreeSchema = z.discriminatedUnion("type", [
   HelloSchema.omit(DISK_FREE),
@@ -27,6 +30,8 @@ export const HostEnvelopeBeforeDiskFreeSchema = z.discriminatedUnion("type", [
 
 export type HostEnvelope = z.infer<typeof HostEnvelopeSchema> | z.infer<typeof HostEnvelopeBeforeDiskFreeSchema>;
 export type ControlEnvelope = z.infer<typeof ControlEnvelopeSchema>;
+export type BoxHold = z.infer<typeof BoxHoldSchema>;
+export type BoxHoldTurn = z.infer<typeof BoxHoldTurnSchema>;
 export type Hello = Extract<HostEnvelope, { type: "Hello" }>;
 export type HostHeartbeat = Extract<HostEnvelope, { type: "Heartbeat" }>;
 

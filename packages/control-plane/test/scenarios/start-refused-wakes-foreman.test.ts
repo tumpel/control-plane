@@ -273,7 +273,7 @@ for (const code of ["PoolExhausted", "HarnessNotInCatalog", "ModelUnsupported"] 
       assert.equal(host.holds("TurnOffer"), false);
       const beforeStop = world.tenantRowsWritten();
       await host.dropsIdleBox(fullBox.offer);
-      assert.equal(world.tenantRowsWritten() - beforeStop, 33);
+      assert.equal(world.tenantRowsWritten() - beforeStop, 35);
       assert.equal((await world.session(fullBox.session.sessionId)).state, "Stopped");
       assert.equal(count("CapacityAvailable"), 1);
       assert.equal(deliveries(), 1);
@@ -299,7 +299,7 @@ for (const code of ["PoolExhausted", "HarnessNotInCatalog", "ModelUnsupported"] 
     );
     assert.equal(retry.status, 200, await retry.clone().text());
     const { session: crew } = StartedSessionSchema.parse(await retry.json());
-    assert.equal(world.tenantRowsWritten() - retryBefore, 27);
+    assert.equal(world.tenantRowsWritten() - retryBefore, 28);
     assert.equal(count("CapacityAvailable"), fullBox === null ? 0 : 1);
     assert.equal(counter(), 0);
     const crewOffer = host.takeOffer();
