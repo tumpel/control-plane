@@ -512,6 +512,8 @@ const TURN_SELECT = `SELECT * FROM (
   SELECT turn_id, turns.session_id, host_id, box_id, prompt, (SELECT goal FROM turn_goals WHERE turn_goals.turn_id = turns.turn_id) AS goal, (SELECT warning FROM turn_warnings WHERE turn_warnings.turn_id = turns.turn_id) AS warning, state, line_count, turns.created_at, updated_at, reason, detail, failed_at
   FROM turns LEFT JOIN turn_failures USING (turn_id)
 )`;
+const DISPATCHED = (alias: string): string =>
+  `(${alias}.state = 'Running' OR (${alias}.state = 'Offered' AND ${alias}.offer_sent = 1))`;
 const NOT_FOLDED = (alias: string): string => `${alias}.turn_id NOT IN (SELECT turn_id FROM turn_folds)`;
 const SESSION_VIEW_SELECT = `SELECT s.session_id, s.principal_id, s.host_id, s.box_id, s.persona_id, s.repository, s.harness, s.harness_version, s.model, s.state, s.last_line_seq, s.endpoint, COALESCE(m.box_memory_mib, s.box_memory_mib) AS box_memory_mib, s.box_disk_mib, COALESCE(r.box_retention, 'Auto') AS box_retention, s.created_at, s.updated_at,
   t.turn_id AS last_turn_id, t.host_id AS last_turn_host_id, t.box_id AS last_turn_box_id, t.prompt AS last_turn_prompt, t.goal AS last_turn_goal, t.warning AS last_turn_warning, t.state AS last_turn_state,
@@ -541,6 +543,9 @@ const SNAPSHOT_SELECT = `SELECT * FROM (
   SELECT snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key, NULL, reason, detail, failed_at, created_at, created_at FROM snapshot_failures
 )`;
 
+const RECALL_CONNECTOR_NAME = "recall";
+const RECALL_TOKEN_VARIABLE = "CDE_CONNECTOR_RECALL";
+const RECALL_ENDPOINT_VARIABLE = "RECALL_ENDPOINT";
 const BOX_IDLE_SECONDS = 15 * 60;
 const IN_FLIGHT = ["Offered", "Running"];
 const BUDGET_START = (turn: string): string =>
@@ -811,7 +816,10 @@ export const sealContext = (secretSetId: string, name: string): string => `${sec
 export abstract class TenantSessions extends DurableObject<Env> {
   protected eventsAppended = false;
   private readonly runningTails = new Map<string, Promise<RunningTail>>();
+  private readonly settlingHosts = new Set<string>();
   private readonly dispatchingOffers = new Set<string>();
+
+  protected abstract storedConnectorToken(connectorId: string, now: number): Promise<string | null>;
 
   protected abstract failPrebuild(
     prebuildId: string,
@@ -1562,7 +1570,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected async startWaiting(tenantId: string, sessionId: string, turnId: string): Promise<void> {
-    if (this.sessionRow(sessionId)?.state !== "Stopping") return this.runQueued(tenantId, turnId);
+    const session = this.sessionRow(sessionId);
+    if (session !== null && this.settlingHosts.has(session.host_id)) return;
+    if (session?.state !== "Stopping") return this.runQueued(tenantId, turnId);
   }
 
   protected cancelWaiting(
@@ -1815,6 +1825,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async sendSettled(tenantId: string, turnId: string, hostId: string, sent: OfferSent | Error): Promise<void> {
     if (sent === "Sent") return;
+    const turn = this.turnRow(turnId);
+    if (turn === null || !IN_FLIGHT.includes(turn.state)) return;
     const host = await this.hostName(tenantId, hostId);
     const [reason, detail] = undelivered(host, sent);
     await this.failTurn(tenantId, turnId, reason, detail, iso(Date.now()));
@@ -2267,10 +2279,30 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected async forgetHostUsage(hostId: string, now: number): Promise<void> {
     const tenantId = this.ctx.id.name;
     if (tenantId === undefined) throw new Error(`the tenant Durable Object revoking host ${hostId} has no name`);
-    this.ctx.storage.sql.exec("DELETE FROM host_reports WHERE host_id = ?", hostId);
-    forgetSupervisorUpdates(this.ctx.storage.sql, hostId);
     const host = await this.hostName(tenantId, hostId);
-    await this.failRevokedHostWork(tenantId, hostId, host, now);
+    const sql = this.ctx.storage.sql;
+    this.settlingHosts.add(hostId);
+    const stopped = this.ctx.storage.transactionSync(() => {
+      sql.exec("DELETE FROM host_reports WHERE host_id = ?", hostId);
+      forgetSupervisorUpdates(sql, hostId);
+      return sql
+        .exec<{ session_id: string }>(
+          `UPDATE sessions SET state = 'Stopped', updated_at = ? WHERE host_id = ?
+            AND state IN ('Starting', 'Running', 'Idle', 'Stopping')
+            AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.session_id = sessions.session_id AND ${DISPATCHED("t")})
+          RETURNING session_id`,
+          now,
+          hostId,
+        )
+        .toArray();
+    });
+    for (const { session_id } of stopped) this.sessionEntered(session_id, "Stopped", now);
+    try {
+      await this.failRevokedHostWork(tenantId, hostId, host, now);
+    } finally {
+      this.settlingHosts.delete(hostId);
+    }
+    await this.offerHeld(tenantId, null);
   }
 
   protected runningTurnsByHost(): RunningTurns[] {
@@ -2409,7 +2441,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.recordSnapshotFailure(
         request,
         "NotAnswered",
-        `host ${from} had not answered a snapshot when the session moved to host ${to}`,
+        `${from} had not answered a snapshot when the session moved to host ${to}`,
         failedAt,
       );
     }
@@ -2686,7 +2718,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const image = await this.imageAvailability(session.harness, session.harness_version, now);
     if (image.kind === "ReleaseUnreadable") return image;
-    const from = await this.hostName(tenantId, session.host_id);
+    const former = await hostOf(this.env.DB, tenantId, session.host_id);
+    const from = former === null ? "a removed host" : `host ${former.name}`;
     const admitted = await this.hostRecords(tenantId);
     const usages = this.listHostUsage(tenantId);
     const place = (candidates: HostRecord[]) =>
@@ -2735,7 +2768,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.failTurn(tenantId, turn.turn_id, "ImageNotReleased", image.detail, iso(now));
       return null;
     }
-    const from = await this.hostName(tenantId, session.host_id);
+    const from = `host ${await this.hostName(tenantId, session.host_id)}`;
     const hosts = (await this.hostRecords(tenantId)).filter(
       (host) =>
         host.hostId !== session.host_id && movable && (!prebuild || host.architecture === PREBUILD_ARCHITECTURE),
@@ -3569,6 +3602,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
       );
       return { kind: "Withdrawn" };
     }
+    const prebuild = this.hostPrebuild(session.session_id);
+    const recall =
+      session.harness === "ClaudeCode" && prebuild === null
+        ? uses.find((use) => use.name === RECALL_CONNECTOR_NAME)
+        : undefined;
+    const recallToken = recall === undefined ? null : await this.storedConnectorToken(recall.connector_id, now);
+    const recallVariables =
+      recall === undefined || recallToken === null
+        ? []
+        : [
+            { name: RECALL_TOKEN_VARIABLE, value: recallToken },
+            { name: RECALL_ENDPOINT_VARIABLE, value: new URL(recall.url).origin },
+          ];
     const turnKey = await keyStoreOf(this.env).signingKey(TURN_TOKEN_PURPOSE);
     const builtIn = this.tumpelMcp(session.session_id)
       ? [{ connector_id: TUMPEL_CONNECTOR_ID, name: TUMPEL_CONNECTOR_ID, url: `${session.endpoint}${MCP_PATH}` }]
@@ -3583,7 +3629,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       })),
     );
     const { secretSetId } = persona;
-    const prebuild = this.hostPrebuild(session.session_id);
     const members = prebuild === null ? await this.members(secretSetId) : [];
     const dispatch =
       prebuild === null
@@ -3649,10 +3694,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
       );
       return { kind: "Withdrawn" };
     }
-    const variables =
+    const repositoryVariables =
       owners === null || target === null
         ? credential.variables
         : withOwnerTokens(credential.variables, owners.value, target);
+    const variables = [...repositoryVariables, ...recallVariables];
     const identity = await this.commitIdentityOf(minted, source, secretSetId, this.secretSetName(session));
     if (identity.kind === "Refused") {
       await this.failTurn(tenantId, turnId, "RepositoryTokenRefused", identity.detail, iso(now));
@@ -3792,11 +3838,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const running = this.ctx.storage.sql
       .exec<{ turn_id: string }>(
         `SELECT t.turn_id FROM turns t JOIN sessions s ON s.session_id = t.session_id
-        WHERE t.host_id = ? AND t.state IN ('Offered', 'Running') AND s.state != 'Stopped'`,
+        WHERE t.host_id = ? AND ${DISPATCHED("t")} AND s.state != 'Stopped'`,
         hostId,
       )
       .toArray();
-    for (const { turn_id } of running) await this.failTurn(tenantId, turn_id, "HostRevoked", turnDetail, iso(now));
+    for (const { turn_id } of running)
+      await this.failTurn(tenantId, turn_id, "HostRevoked", turnDetail, iso(now), "Stopped");
     const requests = this.ctx.storage.sql
       .exec<SnapshotRequestRow>(
         `SELECT r.snapshot_id, r.session_id, r.box_id, r.turn_id, r.snapshot_seq, r.storage_key
@@ -3806,20 +3853,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .toArray();
     for (const request of requests) {
       this.recordSnapshotFailure(request, "NotAnswered", snapshotDetail, iso(now));
-      await this.snapshotNotStored(tenantId, request, snapshotDetail);
+      await this.snapshotNotStored(tenantId, request, snapshotDetail, "Stopped");
       const session = this.sessionRow(request.session_id);
       if (session === null) continue;
-      if (session.state === "Stopping") await this.returnToIdle(tenantId, session.session_id);
       await this.prebuildUnstored(session, snapshotDetail);
     }
-    const lost = this.ctx.storage.sql
-      .exec<{ session_id: string }>(
-        "SELECT session_id FROM sessions WHERE host_id = ? AND state IN ('Starting', 'Running', 'Idle', 'Stopping')",
-        hostId,
-      )
-      .toArray();
-    for (const { session_id } of lost) this.setSessionState(session_id, "Stopped", now);
-    await this.offerHeld(tenantId, null);
   }
 
   protected async hostEntry(tenantId: string, hostId: string): Promise<HostEntry> {
@@ -3829,7 +3867,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected async hostName(tenantId: string, hostId: string): Promise<string> {
-    return (await hostOf(this.env.DB, tenantId, hostId))?.name ?? `removed host ${hostId}`;
+    return (await this.hostEntry(tenantId, hostId)).name;
   }
 
   protected async hostMessage(
@@ -4231,11 +4269,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
     record: (ended: EndedTranscript) => void,
   ): Promise<void> {
     const ended = await this.endedTranscript(tenantId, turn);
-    const next = this.ctx.storage.transactionSync(() => {
+    const advanced = this.ctx.storage.transactionSync(() => {
+      const current = this.turnRow(turn.turn_id);
+      if (current === null || !IN_FLIGHT.includes(current.state) || current.host_id !== turn.host_id) return null;
       record(ended);
       releaseConnectorCredentials(this.ctx.storage.sql);
-      return this.takeNextWaiting(turn.session_id, now);
+      return { next: this.takeNextWaiting(turn.session_id, now) };
     });
+    if (advanced === null) return;
+    const { next } = advanced;
     this.runningTails.delete(turn.turn_id);
     const session = this.sessionRow(turn.session_id);
     const release = session?.state === "Idle" && session.box_retention === "Off";

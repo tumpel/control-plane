@@ -1252,23 +1252,23 @@ const handleReleaseDownload = async (request: Request, url: URL, env: Env): Prom
 const HOST_PATH = /^\/v1\/hosts\/([^/]+)(\/revoke|\/labels)?$/;
 
 const hostPathOf = (segment: string): Parsed<z.infer<typeof HostPathSchema>> => {
-  const invalid = (detail: string): Parsed<never> => ({
-    ok: false,
-    response: problem(400, {
-      code: "InvalidRequest",
-      title: "Invalid host id",
-      detail,
-      fix: "Use a host id from the host list",
-    }),
-  });
   let hostId: string;
   try {
     hostId = decodeURIComponent(segment);
   } catch {
-    return invalid(`the host id ${segment} is not a valid percent-encoded path segment`);
+    hostId = "";
   }
   const parsed = HostPathSchema.safeParse({ hostId });
-  return parsed.success ? { ok: true, value: parsed.data } : invalid(`the host id is invalid: ${issues(parsed.error)}`);
+  if (parsed.success) return { ok: true, value: parsed.data };
+  return {
+    ok: false,
+    response: problem(400, {
+      code: "InvalidRequest",
+      title: "Invalid host id",
+      detail: "the host id is not a valid host id",
+      fix: "Use a host id from the host list",
+    }),
+  };
 };
 
 const handleHost = async (request: Request, url: URL, env: Env): Promise<Response | null> => {

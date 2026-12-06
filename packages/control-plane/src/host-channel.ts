@@ -135,14 +135,11 @@ export class HostChannel extends DurableObject<Env> {
     const host = this.host();
     if (host === null) throw new Error("revoke reached a host object that was never registered");
     this.ctx.storage.sql.exec("UPDATE host SET revoked = 1");
-    await this.ctx.storage.deleteAlarm();
     for (const socket of this.ctx.getWebSockets()) {
       control.revoke(this.context(socket, { ...host, revoked: 1 }, null), reason);
     }
-    await this.inbound;
-    this.ledger.clear();
     await this.ctx.storage.deleteAlarm();
-    await this.ctx.storage.delete(HEARD_AT_KEY);
+    await this.inbound;
   }
 
   releasePublished(releaseVersion: string): void {
@@ -164,21 +161,32 @@ export class HostChannel extends DurableObject<Env> {
     if (onlyOpen && this.openSocket() === undefined) return "Offline";
     if (this.openSocket() === undefined) {
       await control.send({ phase: "Closed" }, message, this.context(null, host, null));
-      return "Sent";
+      return this.revokedMark() ? "Offline" : "Sent";
     }
     const spoken = await control.prepare(message, this.context(null, host, null));
     const open = this.openSocket();
     if (onlyOpen && open === undefined) return "Offline";
     if (open === undefined) {
       await control.send({ phase: "Closed" }, message, this.context(null, host, null), spoken);
-      return "Sent";
+      return this.revokedMark() ? "Offline" : "Sent";
     }
     const attachment = this.attachment(open);
     if ("protocolVersion" in attachment.connection && attachment.connection.protocolVersion < needed) return "Offline";
     const sent = control.send(attachment.connection, message, this.context(open, host, attachment), spoken);
     open.serializeAttachment(attachment);
     await sent;
-    return "Sent";
+    return this.revokedMark() ? "Offline" : "Sent";
+  }
+
+  private revokedMark(): boolean {
+    return this.host()?.revoked === 1;
+  }
+
+  private closeRevoked(socket: WebSocket): void {
+    const host = this.host();
+    if (host === null) throw new Error("a revoked host object lost its host row");
+    if (socket.readyState === WebSocket.READY_STATE_OPEN)
+      control.revoke(this.context(socket, host, null), "the tenant revoked this host");
   }
 
   async welcome(holds: BoxHold[]): Promise<void> {
@@ -216,10 +224,9 @@ export class HostChannel extends DurableObject<Env> {
         fix: "Connect with tumpel-supervisor run",
       });
     }
-    if (host.revoked === 1) return this.closeRevoked(host);
+    if (host.revoked === 1) return this.refuseUpgrade();
     const limits = await hostLimitsOf(this.env.DB, limitsOf(this.env), host.host_id);
-    const current = this.host();
-    if (current?.revoked === 1) return this.closeRevoked(current);
+    if (this.revokedMark()) return this.refuseUpgrade();
     if (limits === null)
       throw new Error(`host ${host.host_id} has a channel but no row in the hosts table; enrol it again`);
     const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
@@ -235,23 +242,29 @@ export class HostChannel extends DurableObject<Env> {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  private closeRevoked(host: HostRow): Response {
+  private refuseUpgrade(): Response {
     const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
-    this.ctx.acceptWebSocket(server);
-    control.revoke(this.context(server, host, null), "the tenant revoked this host");
+    server.accept();
+    this.closeRevoked(server);
     return new Response(null, { status: 101, webSocket: client });
   }
 
   override webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    return this.inOrder(() => this.handle(socket, message));
+    return this.inOrder(
+      () => this.handle(socket, message),
+      () => this.closeRevoked(socket),
+    );
   }
 
   override alarm(): Promise<void> {
-    return this.inOrder(() => this.gone());
+    return this.inOrder(
+      () => this.gone(),
+      () => undefined,
+    );
   }
 
-  private inOrder(run: () => Promise<void>): Promise<void> {
-    const ran = this.inbound.then(run);
+  private inOrder(run: () => Promise<void>, revoked: () => void): Promise<void> {
+    const ran = this.inbound.then(() => (this.revokedMark() ? revoked() : run()));
     this.inbound = ran.then(
       () => undefined,
       () => undefined,
@@ -294,10 +307,6 @@ export class HostChannel extends DurableObject<Env> {
     if (host === null) throw new Error("a message reached a host object that was never registered");
     const attachment = this.attachment(socket);
     const context = this.context(socket, host, attachment);
-    if (host.revoked === 1) {
-      if (socket.readyState === WebSocket.READY_STATE_OPEN) control.revoke(context, "the tenant revoked this host");
-      return;
-    }
     if (typeof message !== "string") {
       control.close(context.port, CloseCode.ProtocolError, "channel messages are JSON text, not binary");
       return;
@@ -317,13 +326,9 @@ export class HostChannel extends DurableObject<Env> {
     if (event.kind === "FrameRefused") {
       console.error(`FrameRefused: host ${host.host_id} frame ${event.seq}: ${event.reason}`);
     }
-    if (event.kind !== "Message" && event.kind !== "Heartbeat" && event.kind !== "Welcomed") return;
-    if (this.host()?.revoked === 1) {
-      if (socket.readyState === WebSocket.READY_STATE_OPEN) control.revoke(context, "the tenant revoked this host");
-      return;
-    }
     if (event.kind === "Message") return this.take(socket, host.host_id, event.frame, attachment, context);
     if (event.kind === "Heartbeat") return this.heartbeat(socket, host.host_id, event, now, attachment, context);
+    if (event.kind !== "Welcomed") return;
     const welcomed = event.channelProtocol < control.HOLDS_CHANNEL_PROTOCOL ? control.welcome(null, context) : null;
     await this.hello(host.host_id, event, now);
     await welcomed;
@@ -553,7 +558,10 @@ export class HostChannel extends DurableObject<Env> {
       };
     }
     return {
-      send: (envelope: ControlEnvelope) => socket.send(JSON.stringify(envelope)),
+      send: (envelope: ControlEnvelope) => {
+        if (this.revokedMark()) return this.closeRevoked(socket);
+        socket.send(JSON.stringify(envelope));
+      },
       close: (code: number, reason: string) => socket.close(code, reason.slice(0, CLOSE_REASON_LIMIT)),
     };
   }

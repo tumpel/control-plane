@@ -20,10 +20,6 @@ export class HostLedger implements LedgerStore<StoredControlMessage> {
     return { sent: row.sent, unacked: JSON.parse(row.unacked) };
   }
 
-  clear(): void {
-    this.#db.delete(hostLedger).run();
-  }
-
   save(ledger: Ledger<StoredControlMessage>): void {
     const { sent } = ledger;
     const unacked = JSON.stringify(ledger.unacked);
