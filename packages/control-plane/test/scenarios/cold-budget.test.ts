@@ -1,12 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { SessionSchema } from "@tumpel/schemas";
+import { EventsReadSchema, SessionSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { DIGESTS_PER_PART, sha256, storageKeyOf, storesTree, tree } from "./harness/snapshot-chunks.ts";
-import { TENANT_ID, UNMETERED, World } from "./harness/world.ts";
+import { COLD_CHILD_BUDGET_MS, TENANT_ID, UNMETERED, World } from "./harness/world.ts";
 
-const WORST_CI_CHILD_MS = 40.7;
-const BUDGET_MS = Math.ceil((WORST_CI_CHILD_MS * 1.25) / 5) * 5;
 const PAGE_CASE = {
   kind: "Operation",
   operation: "listSessions",
@@ -88,8 +86,9 @@ test("a cold session list page of 50 on a tenant of 1400 sessions stays inside t
   ]);
   const ordered = [...expected.keys()];
 
-  const ms = world.childMs(await world.seeded(), PAGE_CASE) ?? Number.POSITIVE_INFINITY;
-  const page = SessionSchema.array().parse(await read("/v1/sessions?limit=50"));
+  const cold = world.childRun(await world.seeded(), PAGE_CASE);
+  const ms = cold.ms ?? Number.POSITIVE_INFINITY;
+  const page = z.object({ sessions: SessionSchema.array() }).parse(cold.result).sessions;
   console.log(`a cold page of 50 of 1400 sessions took ${ms.toFixed(2)} ms`);
   assert.deepEqual(
     page.map(({ sessionId }) => sessionId),
@@ -106,7 +105,10 @@ test("a cold session list page of 50 on a tenant of 1400 sessions stays inside t
   );
   for (const session of page)
     assert.deepEqual(session, SessionSchema.parse(await read(`/v1/sessions/${session.sessionId}`)));
-  assert.ok(ms <= BUDGET_MS, `a cold page of 50 of 1400 sessions took ${ms.toFixed(2)} ms, over ${BUDGET_MS} ms`);
+  assert.ok(
+    ms <= COLD_CHILD_BUDGET_MS,
+    `a cold page of 50 of 1400 sessions took ${ms.toFixed(2)} ms, over ${COLD_CHILD_BUDGET_MS} ms`,
+  );
 });
 
 test("every cleanup step, the delete step too, stays within the budget beside 20 open uploads, one naming 16384 packs, on a restarted tenant", {
@@ -149,9 +151,14 @@ test("every cleanup step, the delete step too, stays within the budget beside 20
   await world.tick(10 * 60_000);
   const steps = world.childCleanupSteps(await world.seeded());
   await world.restartTenant();
-  while ((await world.alarmStep()) !== null);
+  let replayed = 0;
+  while (await world.alarmStep()) replayed += 1;
+  assert.equal(steps.length, replayed, "the child measures every step the parent replays");
   console.log(`cleanup beside 20 open uploads: ${steps.map((ms) => ms.toFixed(2)).join(", ")} ms`);
-  assert.ok(Math.max(...steps) <= BUDGET_MS, `every step stays within ${BUDGET_MS} ms: ${steps.join(", ")}`);
+  assert.ok(
+    Math.max(...steps) <= COLD_CHILD_BUDGET_MS,
+    `every step stays within ${COLD_CHILD_BUDGET_MS} ms: ${steps.join(", ")}`,
+  );
   assert.equal(await world.store.head(orphan), null, "the old orphan goes");
   assert.notEqual(await world.store.head(`${TENANT_ID}/packs/${largest[0]}`), null, "an open upload's old pack stays");
 });
@@ -163,8 +170,11 @@ test("a child times a small step under 10 ms while the parent holds a large heap
   const ballast = Array.from({ length: 3_000_000 }, (_, at) => ({ at, text: `ballast ${at}` }));
 
   const input = { tenantId: TENANT_ID, afterEventId: null, events: [], sessionId: null, triggerId: null };
-  const ms = world.childMs(seeded, { kind: "Operation", operation: "listEvents", input });
+  const { ms, result } = world.childRun(seeded, { kind: "Operation", operation: "listEvents", input });
 
+  const { listed } = z.object({ listed: EventsReadSchema }).parse(result);
+  assert.equal(listed.kind, "Read");
+  assert.deepEqual(listed.page.events, []);
   console.log(`listEvents in a child beside ${ballast.length} parent objects: ${ms?.toFixed(2)} ms`);
   assert.ok(ms !== null && ms < 10, `the child step took ${ms} ms`);
 });
