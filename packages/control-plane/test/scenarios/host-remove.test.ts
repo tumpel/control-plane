@@ -10,6 +10,7 @@ import {
 } from "@tumpel/schemas";
 import { RELEASE_CACHE_MS } from "../../src/releases.ts";
 import { transcriptPrefix } from "../../src/transcript.ts";
+import { openSocket } from "./harness/server.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 
 const HELD_GIVE_UP_MS = 5_000;
@@ -232,9 +233,15 @@ test("a removed host's reconnect closes Revoked, and a frame sent on it is never
   const channel = world.hostChannel(hostId) as unknown as { webSocketMessage(...args: unknown[]): Promise<void> };
   const handled = t.mock.method(channel, "webSocketMessage");
 
-  const reconnected = await world.connect(hostId, key, { protocolVersion: 44 });
-  reconnected.raw({ type: "Heartbeat" });
-  assert.equal((await reconnected.closed()).code, CloseCode.Revoked);
+  const socket = openSocket(`${world.origin.replace(/^http/, "ws")}/v1/hosts/${hostId}/channel`);
+  const sent = new Promise<Error | null>((resolve) => {
+    socket.on("open", () => socket.send(JSON.stringify({ type: "Heartbeat" }), (error) => resolve(error ?? null)));
+  });
+  const closed = new Promise<number>((resolve) => {
+    socket.on("close", (code) => resolve(code));
+  });
+  assert.equal(await within("the frame sent when the socket opened", sent), null);
+  assert.equal(await within("the reconnect to close", closed), CloseCode.Revoked);
   await world.settle();
   assert.equal(handled.mock.callCount(), 0);
 });

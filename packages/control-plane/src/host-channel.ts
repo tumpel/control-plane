@@ -134,10 +134,10 @@ export class HostChannel extends DurableObject<Env> {
     const host = this.host();
     if (host === null) throw new Error("revoke reached a host object that was never registered");
     this.ctx.storage.sql.exec("UPDATE host SET revoked = 1");
-    await this.ctx.storage.deleteAlarm();
     for (const socket of this.ctx.getWebSockets()) {
       control.revoke(this.context(socket, { ...host, revoked: 1 }, null), reason);
     }
+    await this.ctx.storage.deleteAlarm();
     await this.inbound;
   }
 
