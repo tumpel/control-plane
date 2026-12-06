@@ -1,0 +1,87 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { test } from "node:test";
+import { ChannelProtocol } from "@tumpel/schemas";
+import { snapshotAsked, TENANT_ID } from "./harness/snapshot-chunks.ts";
+import { UNMETERED, World } from "./harness/world.ts";
+
+const R2_LATENCY_MS = 25;
+
+test("a SnapshotDone resent after a host channel reset while the first run is still out stores the snapshot once", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const first = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
+  world.store.latencyMs = R2_LATENCY_MS;
+  const session = await world.startSession({ prompt: "build the tree", tags: [] });
+  const offer = first.takeOffer();
+  await first.claims(offer);
+  await first.completes(offer);
+  const request = snapshotAsked(first, session.sessionId);
+  const manifest = JSON.stringify({ entries: [] });
+  const digest = createHash("sha256").update(manifest).digest("hex");
+  const root = { digest, packDigest: digest, offset: 0, length: manifest.length };
+  await first.says({
+    type: "SnapshotPacks",
+    snapshotId: request.snapshotId,
+    part: 1,
+    packs: [{ packDigest: digest, sizeBytes: manifest.length }],
+    chunks: [root],
+    reusedPackDigests: [],
+  });
+  await world.store.put(`${TENANT_ID}/packs/${digest}`, manifest);
+  await world.store.put(request.storageKey, JSON.stringify({ manifest: [root] }));
+
+  const held = world.store.holdsGet(request.storageKey);
+  first.send({ type: "SnapshotDone", snapshotId: request.snapshotId, uploadedBytes: manifest.length, chunkCount: 1 });
+  await held.reached;
+  const firstRun = world.restartHostChannel(first.hostId);
+  const host = await world.reconnect(first);
+  await world.settle();
+  held.release();
+  await firstRun;
+  await world.settle();
+
+  const sql = world.tenantStorage(TENANT_ID).sql;
+  assert.equal((await world.turn(offer.turnId)).state, "Completed");
+  assert.equal(world.events(world.owner).filter((event) => event === "TurnCompleted").length, 1);
+  assert.deepEqual(
+    sql
+      .exec("SELECT snapshot_id FROM snapshots")
+      .toArray()
+      .map((row) => row.snapshot_id),
+    [request.snapshotId],
+  );
+  assert.deepEqual(
+    sql
+      .exec("SELECT detail FROM snapshot_failures")
+      .toArray()
+      .map((row) => row.detail),
+    [],
+  );
+  assert.deepEqual(host.received("SnapshotNotStored"), []);
+});
+
+test("a stored snapshot's draft goes with its root when a later snapshot of the session releases it", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  world.store.latencyMs = R2_LATENCY_MS;
+  const session = await world.startSession({ prompt: "build the tree", tags: [] });
+  const offer = host.takeOffer();
+  await host.claims(offer);
+  await host.finishes(offer);
+  const sql = world.tenantStorage(TENANT_ID).sql;
+  const [stored] = sql.exec("SELECT storage_key FROM snapshots").toArray();
+  const earlier = String(stored?.storage_key);
+  assert.notEqual(await world.store.get(`${earlier}.draft`), null);
+
+  const later = await world.sendTurn(session.sessionId, "change the tree");
+  const next = host.takeOffer();
+  assert.equal(next.turnId, later.turnId);
+  await host.claims(next);
+  await host.finishes(next);
+  await world.settle();
+
+  assert.equal(await world.store.get(earlier), null);
+  assert.equal(await world.store.get(`${earlier}.draft`), null);
+});

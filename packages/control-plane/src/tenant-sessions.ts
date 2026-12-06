@@ -4324,7 +4324,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const draft = await snapshotDraft(this.env.STORE, request.storage_key);
     if (draft === null) {
       return rejected(
-        `answered SnapshotDone for snapshot ${request.snapshot_id} without sending SnapshotPacks part 1, so the control plane cannot name its packs and the session keeps its previous snapshot; update the supervisor`,
+        `answered SnapshotDone, but the control plane holds no SnapshotPacks draft for snapshot ${request.snapshot_id}, so it cannot name its packs and the session keeps its previous snapshot`,
       );
     }
     const packs = new Set(draft.packs);
@@ -4390,7 +4390,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .toArray();
       if (stillPending === undefined) return { kind: "Answered" };
       await this.env.STORE.put(packListKey(request.storage_key), JSON.stringify(sorted));
-      await this.env.STORE.delete(draftKey(request.storage_key));
       return { kind: "Stored", ...this.storeSnapshot(request, message.uploadedBytes, ended) };
     });
   }
@@ -4425,6 +4424,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return null;
     };
     const sql = this.ctx.storage.sql;
+    const answered = (): Promise<null> | null => {
+      const [stored] = sql.exec("SELECT 1 FROM snapshots WHERE snapshot_id = ?", message.snapshotId).toArray();
+      return stored === undefined ? notStored("RequestNotPending") : null;
+    };
     const [request] = sql
       .exec<SnapshotRequestRow>(
         "SELECT snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key FROM snapshot_requests WHERE snapshot_id = ?",
@@ -4433,8 +4436,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .toArray();
     if (request === undefined) {
       if (message.type === "SnapshotFailed") return null;
-      const [stored] = sql.exec("SELECT 1 FROM snapshots WHERE snapshot_id = ?", message.snapshotId).toArray();
-      return stored === undefined ? notStored("RequestNotPending") : null;
+      return answered();
     }
     const session = this.sessionRow(request.session_id);
     if (session?.host_id !== hostId) {
@@ -4458,7 +4460,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return null;
     }
     const outcome = await this.snapshotOutcome(tenantId, hostId, request, message);
-    if (outcome.kind === "Answered") return notStored("RequestNotPending");
+    if (outcome.kind === "Answered") return answered();
     if (outcome.kind === "Rejected") {
       this.recordSnapshotFailure(request, "UploadRejected", outcome.detail, iso(Date.now()));
       await this.prebuildUnstored(session, outcome.detail);

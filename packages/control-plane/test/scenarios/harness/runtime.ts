@@ -304,6 +304,7 @@ export class ServerSocket {
   private wire: Wire | null = null;
   private severed = false;
   private readonly queued: ((wire: Wire) => void)[] = [];
+  private readonly receiving = new Set<Promise<void>>();
 
   serializeAttachment(value: unknown): void {
     this.attachment = structuredClone(value);
@@ -314,6 +315,7 @@ export class ServerSocket {
   }
 
   send(data: string | ArrayBuffer): void {
+    if (this.severed) return;
     if (this.readyState !== 1) throw new TypeError("Can't call WebSocket send() after close().");
     this.link.toClient.sent();
     const bytes = typeof data === "string" ? data : Buffer.from(data);
@@ -343,7 +345,17 @@ export class ServerSocket {
     this.wire?.terminate();
   }
 
-  async receive(message: string | ArrayBuffer): Promise<void> {
+  receive(message: string | ArrayBuffer): Promise<void> {
+    const received = this.received(message);
+    this.receiving.add(received);
+    return received.finally(() => this.receiving.delete(received));
+  }
+
+  inFlight(): Promise<unknown> {
+    return Promise.all(this.receiving);
+  }
+
+  private async received(message: string | ArrayBuffer): Promise<void> {
     try {
       const ctx = this.ctx;
       if (ctx === null || this.readyState === 3) return;
@@ -472,8 +484,10 @@ export class DurableObjectState {
     return this.object as SocketHandler;
   }
 
-  sever(): void {
-    for (const socket of this.sockets.splice(0)) socket.sever();
+  sever(): Promise<unknown> {
+    const severed = this.sockets.splice(0);
+    for (const socket of severed) socket.sever();
+    return Promise.all(severed.map((socket) => socket.inFlight()));
   }
 
   idle(): boolean {
@@ -528,10 +542,11 @@ export class Namespace<T extends object> {
     return this.getByName(id);
   }
 
-  restart(name: string): void {
+  restart(name: string): Promise<unknown> {
     const held = this.instance(name);
-    held.ctx.sever();
+    const inFlight = held.ctx.sever();
     this.born(name, new DurableObjectState(name, held.ctx.storage));
+    return inFlight;
   }
 
   hibernate(name: string): void {
@@ -738,6 +753,7 @@ export class R2Bucket {
   private readonly objects = new Map<string, Stored>();
   gets = 0;
   latencyMs = 0;
+  private hold: { key: string; reached: () => void; released: Promise<void> } | null = null;
   failure: { operation: "get" | "head" | "delete"; prefix: string; error: Error } | null = null;
 
   put(key: string, value: string | ArrayBuffer | Uint8Array): Promise<R2Object> {
@@ -762,6 +778,12 @@ export class R2Bucket {
   ): Promise<R2ObjectBody | R2Object | null> {
     return awaitingIo(async () => {
       await this.travels();
+      const hold = this.hold;
+      if (hold?.key === key) {
+        this.hold = null;
+        hold.reached();
+        await hold.released;
+      }
       this.gets += 1;
       this.fails("get", key);
       const stored = this.objects.get(key);
@@ -775,6 +797,19 @@ export class R2Bucket {
       this.fails("head", key);
       return this.read(key, undefined);
     });
+  }
+
+  holdsGet(key: string): { reached: Promise<void>; release: () => void } {
+    let reached = (): void => undefined;
+    let release = (): void => undefined;
+    const arrived = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.hold = { key, reached, released };
+    return { reached: arrived, release };
   }
 
   private async travels(): Promise<void> {
