@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { advance, type ClaudeSetupRow, SETUP_BOX, setupOffer } from "../src/claude-setup.ts";
+import { advance, type ClaudeSetupRow, setupOffer } from "../src/claude-setup.ts";
 
 const budgets = {
   claudeSetupUrlBudgetSeconds: 300,
@@ -103,6 +103,8 @@ test("the setup offer carries the box's image, its token URL and credential, and
     ended_at: null,
     created_at: 1_000_000_000,
     updated_at: 1_000_000_000,
+    box_memory_mib: 4096,
+    box_disk_mib: 32_768,
   };
   const image = {
     kind: "Full" as const,
@@ -115,7 +117,7 @@ test("the setup offer carries the box's image, its token URL and credential, and
     downloadExpiresAt: "2001-09-09T01:51:40.000Z",
     fetchSeconds: 300,
   };
-  const offer = setupOffer("tenant-1", row, image, "t".repeat(43), budgets, SETUP_BOX);
+  const offer = setupOffer("tenant-1", row, image, "t".repeat(43), budgets);
   assert.equal(offer.harness, "ClaudeCode");
   assert.equal(offer.tokenUrl, "https://api.example.test/v1/claude-setups/setup-1/token");
   assert.match(offer.expiresAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/);

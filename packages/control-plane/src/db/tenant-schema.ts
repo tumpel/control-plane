@@ -40,6 +40,8 @@ export const claudeSetups = sqliteTable(
     updatedAt: integer("updated_at").notNull(),
     harness: text("harness").notNull().default(sql`'ClaudeCode'`),
     userCode: text("user_code"),
+    boxMemoryMib: integer("box_memory_mib").notNull().default(sql`4096`),
+    boxDiskMib: integer("box_disk_mib").notNull().default(sql`32768`),
   },
   (table) => [
     uniqueIndex("claude_setups_running")

@@ -47,8 +47,6 @@ import type {
   SnapshotDownload,
   StoredControlMessage,
 } from "./channel/protocol.ts";
-import { SIZED_SETUP_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
-import { SETUP_BOX, setupBox } from "./claude-setup.ts";
 import { successResultOf } from "./compact.ts";
 import { TURN_TOKEN_PURPOSE, turnToken } from "./connector-oauth.ts";
 import {
@@ -2264,10 +2262,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
             WHERE s.state IN ('Starting', 'Running', 'Idle', 'Stopping') AND s.session_id IS NOT ${sessionId}
               AND (${hostId} IS NULL OR s.host_id = ${hostId})
             UNION ALL
-            SELECT c.host_id, 0, 0,
-              CASE WHEN h.channel_protocol >= ${SIZED_SETUP_CHANNEL_PROTOCOL} THEN ${setupBox(SIZED_SETUP_CHANNEL_PROTOCOL).boxMemoryMib} ELSE ${SETUP_BOX.boxMemoryMib} END,
-              ${SETUP_BOX.boxDiskMib}
-            FROM claude_setups c LEFT JOIN host_reports h ON h.host_id = c.host_id
+            SELECT c.host_id, 0, 0, c.box_memory_mib, c.box_disk_mib FROM claude_setups c
             WHERE c.state IN ('Starting', 'AwaitingCode', 'Minting') AND (${hostId} IS NULL OR c.host_id = ${hostId})
               AND NOT EXISTS (SELECT 1 FROM claude_setup_waits w WHERE w.claude_setup_id = c.claude_setup_id)
           ) GROUP BY host_id

@@ -190,7 +190,17 @@ export type ClaudeSetupRow = {
   ended_at: number | null;
   created_at: number;
   updated_at: number;
+  box_memory_mib: number;
+  box_disk_mib: number;
 };
+
+export const boxOf = (row: ClaudeSetupRow): BoxSize => ({
+  boxMemoryMib: row.box_memory_mib,
+  boxDiskMib: row.box_disk_mib,
+});
+
+const offeredSize = (box: BoxSize): Partial<BoxSize> =>
+  box.boxMemoryMib === SETUP_BOX.boxMemoryMib && box.boxDiskMib === SETUP_BOX.boxDiskMib ? {} : box;
 
 export const stateOf = (row: ClaudeSetupRow): ClaudeSetupState => ClaudeSetupStateSchema.parse(row.state);
 
@@ -266,7 +276,6 @@ export const setupOffer = (
   image: BootImage,
   tokenCredential: string,
   budgets: ClaudeSetupBudgets,
-  box: BoxSize,
 ): ClaudeSetupBoxOffer => ({
   type: "ClaudeSetupBoxOffer",
   claudeSetupId: row.claude_setup_id,
@@ -280,5 +289,5 @@ export const setupOffer = (
   expiresAt: iso(boxEndsAt(row.created_at, budgets)),
   urlSeconds: budgets.claudeSetupUrlBudgetSeconds,
   codeSeconds: codeSeconds(harnessOf(row), budgets),
-  ...box,
+  ...offeredSize(boxOf(row)),
 });

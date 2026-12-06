@@ -164,11 +164,12 @@ export const prepare = async (stored: StoredControlMessage, context: ControlCont
   };
 };
 
-const spokenAt = (message: ControlMessage, protocolVersion: number): ControlMessage => {
-  if (message.type !== "ClaudeSetupBoxOffer" || protocolVersion >= SIZED_SETUP_CHANNEL_PROTOCOL) return message;
-  const { boxMemoryMib: _memory, boxDiskMib: _disk, ...offer } = message;
-  return offer;
-};
+const spokenAt = (message: ControlMessage, protocolVersion: number): ControlMessage =>
+  message.type === "ClaudeSetupBoxOffer" &&
+  message.boxMemoryMib !== undefined &&
+  protocolVersion < SIZED_SETUP_CHANNEL_PROTOCOL
+    ? { type: "ClaudeSetupBoxDiscard", claudeSetupId: message.claudeSetupId, boxId: message.boxId }
+    : message;
 
 const unspoken = (
   protocolVersion: number,

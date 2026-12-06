@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ClaudeSetupSchema, SecretSetSchema } from "@tumpel/schemas";
+import { ClaudeSetupSchema, ReportedHostUsageSchema, SecretSetSchema } from "@tumpel/schemas";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { World } from "./harness/world.ts";
 
@@ -148,4 +148,39 @@ test("a channel 45 host takes a setup box at the default box size, and an older 
 
   const second = await older.next("ClaudeSetupBoxOffer");
   assert.deepEqual([second.boxMemoryMib, second.boxDiskMib], [undefined, undefined]);
+});
+
+test("a sized setup offer still unacknowledged when its host reconnects on channel 44 is withdrawn and offered again at 4096 MiB", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host", { protocolVersion: 45 });
+  host.quiet();
+  const heldMemory = async (): Promise<number | undefined> => {
+    const usage = await world.fetch(world.owner, "GET", "/v1/hosts/usage");
+    return ReportedHostUsageSchema.array().parse(await usage.json())[0]?.memoryHeldMib;
+  };
+
+  const { claudeSetupId } = ClaudeSetupSchema.parse(await (await startSetup(world)).json());
+  const offered = await host.next("ClaudeSetupBoxOffer");
+  assert.deepEqual([offered.boxMemoryMib, offered.boxDiskMib], [2048, 32_768]);
+  assert.equal(await heldMemory(), 2048);
+
+  const carried = host.carried();
+  const back = await world.reconnect(host, {
+    protocolVersion: 44,
+    carried: { ...carried, received: carried.received - 1 },
+  });
+  back.quiet();
+
+  assert.deepEqual(await back.next("ClaudeSetupBoxDiscard"), {
+    type: "ClaudeSetupBoxDiscard",
+    claudeSetupId,
+    boxId: offered.boxId,
+  });
+  const again = await back.next("ClaudeSetupBoxOffer");
+  assert.deepEqual(
+    [again.claudeSetupId, again.boxId, again.boxMemoryMib, again.boxDiskMib],
+    [claudeSetupId, offered.boxId, undefined, undefined],
+  );
+  assert.equal(await heldMemory(), 4096);
 });

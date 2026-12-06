@@ -687,6 +687,7 @@ export class Tenant extends TenantConnectors {
     }),
     hostHello: async ({ tenantId, hostId, boxCapacity, usage, diskFree, now, channelProtocol, heldTurnIds }) => {
       await this.hostHello(tenantId, hostId, { boxCapacity, channelProtocol, usage, diskFree, now }, heldTurnIds);
+      await this.replaceUncarriedSetups(tenantId, hostId, channelProtocol);
       return {};
     },
     hostHeartbeat: async (input) => {
