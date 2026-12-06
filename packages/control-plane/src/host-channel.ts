@@ -476,9 +476,6 @@ export class HostChannel extends DurableObject<Env> {
       await tenant.call("supervisorUpdate", { hostId, message });
       return null;
     }
-    if (message.type === "SnapshotUploadsRenew") {
-      return { type: "Refused", reason: `snapshot ${message.snapshotId}: this control plane renews no upload URLs` };
-    }
     return (await tenant.call("hostMessage", { tenantId, hostId, message })).reply;
   }
 
