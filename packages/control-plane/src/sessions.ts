@@ -1,5 +1,6 @@
 import { type CredentialRefusal, checkModelCredential, credentialProblem } from "@tumpel/api/credentials";
 import {
+  SessionBaseSchema,
   SessionListQuerySchema,
   SessionPathSchema,
   SessionStartFromIssueSchema,
@@ -15,6 +16,7 @@ import {
   TurnPathSchema,
   TurnSendSchema,
 } from "@tumpel/schemas";
+import { validate as isUuid } from "uuid";
 import type { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
 import { compactorOf } from "./compact.ts";
@@ -121,6 +123,26 @@ export const sessionNotFound = (sessionId: string): Refused =>
     title: "No such session",
     detail: `your tenant has no session ${sessionId}`,
     fix: "List your sessions and use one of their ids",
+  });
+
+const SessionNameSchema = SessionBaseSchema.shape.name.unwrap();
+
+const SESSION_SEGMENT_MAX = 64 * 12;
+
+const decodedSegment = (segment: string): string | null => {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return null;
+  }
+};
+
+const malformedSessionReference = (detail: string): Refused =>
+  refuse(400, {
+    code: "InvalidRequest",
+    title: "Not a session id or name",
+    detail,
+    fix: "Name the session by its sessionId or by its name, such as wise owl",
   });
 
 const sessionArchived = (sessionId: string, refused: string): Refused =>
@@ -1193,12 +1215,27 @@ const sessionRoute = async (
   url: URL,
   env: Env,
   caller: Caller,
-  raw: string,
+  segment: string,
   action: string | undefined,
 ): Promise<Response> => {
+  const tooLong = malformedSessionReference("the session reference in the path is longer than 64 characters");
+  if (segment.length > SESSION_SEGMENT_MAX) return answer(tooLong);
+  const raw = decodedSegment(segment);
+  if (raw === null)
+    return answer(malformedSessionReference("the session reference in the path is not valid percent-encoding"));
   const path = SessionPathSchema.safeParse({ sessionId: raw });
-  if (!path.success) return answer(sessionNotFound(raw));
-  const { sessionId } = path.data;
+  if (!path.success) return answer(tooLong);
+  const named = SessionNameSchema.safeParse(raw.toLowerCase());
+  if (!isUuid(raw) && !named.success) {
+    return answer(
+      malformedSessionReference(
+        "the session reference in the path is neither a session id nor a session name of two words of letters joined by one space",
+      ),
+    );
+  }
+  const read = named.success ? await getSession(env, caller, named.data) : null;
+  if (read !== null && (!read.ok || (action === undefined && request.method === "GET"))) return answer(read);
+  const sessionId = read === null ? path.data.sessionId : read.value.sessionId;
   if (action === "/turns" && request.method === "POST") {
     const body = await parseBody(request, TurnSendSchema, "sessions.sendTurn");
     if (!body.ok) return body.response;
@@ -1280,7 +1317,7 @@ export const handleSessions = async (
     return answer(await listSessions(env, caller, query.data));
   }
   if (session?.[1] !== undefined) {
-    return sessionRoute(request, url, env, caller, decodeURIComponent(session[1]), session[2]);
+    return sessionRoute(request, url, env, caller, session[1], session[2]);
   }
   if (turn?.[1] !== undefined) {
     const raw = decodeURIComponent(turn[1]);

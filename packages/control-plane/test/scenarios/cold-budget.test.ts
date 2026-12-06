@@ -40,7 +40,8 @@ test("a cold session list page of 50 on a tenant of 1400 sessions stays inside t
   for (let at = 0; at < 1399; at++) {
     const sessionId = crypto.randomUUID();
     const turnId = crypto.randomUUID();
-    copy("sessions", "session_id", claimed.sessionId, { session_id: sessionId });
+    const name = `fixture ${[...sessionId.replaceAll("-", "")].map((digit) => "abcdefghijklmnop"[Number.parseInt(digit, 16)]).join("")}`;
+    copy("sessions", "session_id", claimed.sessionId, { session_id: sessionId, name });
     sql.exec("UPDATE sessions SET created_at = created_at + ? WHERE session_id = ?", at + 1, sessionId);
     copy("session_tags", "session_id", claimed.sessionId, { session_id: sessionId });
     copy("session_layer_absences", "session_id", claimed.sessionId, { session_id: sessionId });
