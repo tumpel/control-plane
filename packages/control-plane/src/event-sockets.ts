@@ -1,4 +1,4 @@
-import { type EventPageSchema, EventsReadySchema, TenantEventTypeSchema } from "@tumpel/schemas";
+import { EventsReadySchema, EventsResetSchema, TenantEventTypeSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { type ListEventsInput, type Listed, type NewTenantEvent, PAGE_SIZE } from "./tenant-events.ts";
 
@@ -12,25 +12,55 @@ export const SubscriptionSchema = z.object({
 });
 export type Subscription = z.infer<typeof SubscriptionSchema>;
 
-type EventPage = z.infer<typeof EventPageSchema>;
-
 const matches = (subscription: Subscription, event: NewTenantEvent): boolean =>
   (subscription.events.length === 0 || subscription.events.includes(event.event)) &&
   (subscription.sessionId === null || ("sessionId" in event && event.sessionId === subscription.sessionId)) &&
   (subscription.triggerId === null || ("triggerId" in event && event.triggerId === subscription.triggerId));
 
-export const acceptEventSocket = (
+const sendEvent = (socket: WebSocket, message: string): boolean => {
+  try {
+    socket.send(message);
+    return true;
+  } catch {
+    socket.close(1011, "event send failed");
+    return false;
+  }
+};
+
+export function* acceptEventSocket(
   ctx: Pick<DurableObjectState, "acceptWebSocket">,
   subscription: Subscription,
-  page: EventPage,
-): { client: WebSocket; server: WebSocket } => {
+): Generator<ListEventsInput, { oldestEventId: number } | { client: WebSocket; opening?: WebSocket }, Listed> {
+  const input = {
+    tenantId: subscription.tenantId,
+    afterEventId: subscription.cursor,
+    events: subscription.events,
+    sessionId: subscription.sessionId,
+    triggerId: subscription.triggerId,
+  };
+  const listed = yield input;
+  const reset = listed.kind === "CursorExpired";
+  if (reset && !subscription.transcripts) return { oldestEventId: listed.oldestEventId };
+  const replay = reset ? yield { ...input, afterEventId: null } : listed;
+  if (replay.kind === "CursorExpired") throw new Error("the tail of the event log returned an expired cursor");
+
+  const { page } = replay;
   const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
   ctx.acceptWebSocket(server);
-  for (const event of page.events) server.send(JSON.stringify(event));
-  subscription.cursor = Math.max(subscription.cursor, page.lastEventId);
+  subscription.cursor = reset ? page.lastEventId : Math.max(subscription.cursor, page.lastEventId);
   server.serializeAttachment(subscription);
-  return { client, server };
-};
+  if (reset) {
+    sendEvent(
+      server,
+      JSON.stringify(EventsResetSchema.parse({ event: "EventsReset", lastEventId: subscription.cursor })),
+    );
+    return { client };
+  }
+  for (const event of page.events) {
+    if (!sendEvent(server, JSON.stringify(event))) return { client };
+  }
+  return { client, opening: server };
+}
 
 export function* pendingEvents(
   webSockets: readonly WebSocket[],
@@ -56,9 +86,10 @@ export function* pendingEvents(
     }
     sockets.forEach((socket, index) => {
       const subscription = subscriptions[index];
-      if (subscription === undefined) return;
+      if (subscription === undefined || socket.readyState !== WebSocket.READY_STATE_OPEN) return;
       for (const event of listed.page.events) {
-        if (event.eventId > subscription.cursor && matches(subscription, event)) socket.send(JSON.stringify(event));
+        if (event.eventId <= subscription.cursor || !matches(subscription, event)) continue;
+        if (!sendEvent(socket, JSON.stringify(event))) return;
       }
       subscription.cursor = Math.max(subscription.cursor, listed.page.lastEventId);
       socket.serializeAttachment(subscription);
@@ -66,10 +97,13 @@ export function* pendingEvents(
     cursor = listed.page.lastEventId;
     if (listed.page.events.length < PAGE_SIZE) break;
   }
-  if (opening === undefined) return;
+  if (opening === undefined || opening.readyState !== WebSocket.READY_STATE_OPEN) return;
   const subscription = subscriptions[sockets.indexOf(opening)];
   if (subscription?.transcripts) {
-    opening.send(JSON.stringify(EventsReadySchema.parse({ event: "EventsReady", lastEventId: subscription.cursor })));
+    sendEvent(
+      opening,
+      JSON.stringify(EventsReadySchema.parse({ event: "EventsReady", lastEventId: subscription.cursor })),
+    );
   }
 }
 

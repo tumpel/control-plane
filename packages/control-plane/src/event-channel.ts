@@ -4,6 +4,7 @@ import { acceptEventSocket, pendingEvents, type Subscription, SubscriptionSchema
 import { json } from "./http.ts";
 import type { Env } from "./index.ts";
 import { tenantApi } from "./tenant-api.ts";
+import type { ListEventsInput, Listed } from "./tenant-events.ts";
 
 export const channelUrl = (subscription: Subscription): string => {
   const url = new URL("https://event-channel/");
@@ -33,17 +34,10 @@ export class EventChannel extends DurableObject<Env> {
     const subscription = SubscriptionSchema.parse(
       JSON.parse(new URL(request.url).searchParams.get("subscription") ?? "null"),
     );
-    const { listed } = await tenantApi(this.env.TENANT, subscription.tenantId).call("listEvents", {
-      tenantId: subscription.tenantId,
-      afterEventId: subscription.cursor,
-      events: subscription.events,
-      sessionId: subscription.sessionId,
-      triggerId: subscription.triggerId,
-    });
-    if (listed.kind === "CursorExpired") return eventCursorExpired(subscription.cursor, listed.oldestEventId);
-    const { client, server } = acceptEventSocket(this.ctx, subscription, listed.page);
-    await this.deliver(server);
-    return new Response(null, { status: 101, webSocket: client });
+    const accepted = await this.readEvents(acceptEventSocket(this.ctx, subscription));
+    if ("oldestEventId" in accepted) return eventCursorExpired(subscription.cursor, accepted.oldestEventId);
+    await this.deliver(accepted.opening);
+    return new Response(null, { status: 101, webSocket: accepted.client });
   }
 
   async wake(): Promise<void> {
@@ -59,14 +53,17 @@ export class EventChannel extends DurableObject<Env> {
   }
 
   private deliver(opening?: WebSocket): Promise<void> {
-    const send = async (): Promise<void> => {
-      const pending = pendingEvents(this.ctx.getWebSockets(), opening);
-      for (let next = pending.next(); !next.done; ) {
-        const { listed } = await tenantApi(this.env.TENANT, next.value.tenantId).call("listEvents", next.value);
-        next = pending.next(listed);
-      }
-    };
+    const send = (): Promise<void> => this.readEvents(pendingEvents(this.ctx.getWebSockets(), opening));
     this.delivering = this.delivering.then(send, send);
     return this.delivering;
+  }
+
+  private async readEvents<Result>(pending: Generator<ListEventsInput, Result, Listed>): Promise<Result> {
+    let next = pending.next();
+    while (!next.done) {
+      const { listed } = await tenantApi(this.env.TENANT, next.value.tenantId).call("listEvents", next.value);
+      next = pending.next(listed);
+    }
+    return next.value;
   }
 }

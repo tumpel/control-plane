@@ -421,6 +421,12 @@ export class World {
     return held.ctx.getWebSockets();
   }
 
+  eventChannelSockets(): ServerSocket[] {
+    const channel = (this.env.EVENTS as Namespace<object>).instances.get(this.owner.tenantId);
+    if (channel === undefined) throw new Error("the tenant has no event channel Durable Object yet");
+    return channel.ctx.getWebSockets();
+  }
+
   hibernateHostChannel(hostId: string): void {
     this.hostChannels.hibernate(hostId);
   }
