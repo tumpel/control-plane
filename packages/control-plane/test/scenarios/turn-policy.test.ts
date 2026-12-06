@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { createECDH, randomBytes } from "node:crypto";
-import { test } from "node:test";
+import { type TestContext, test } from "node:test";
 import { ProblemSchema, SecretSetSchema } from "@tumpel/schemas";
-import { HARNESS_CATALOG } from "../../src/harness-catalog.ts";
+import { CODEX_VERSION, HARNESS_CATALOG } from "../../src/harness-catalog.ts";
+import { RELEASE_CACHE_MS } from "../../src/releases.ts";
+import { RESOURCE, SERVER, served } from "../oauth-provider.ts";
+import { CLAUDE_CODE_AMD64_RELEASE } from "../release-fixture.ts";
 import { installApp } from "./harness/github.ts";
-import { openSocket } from "./harness/server.ts";
+import { openSocket, request } from "./harness/server.ts";
+import type { Host, TurnOffer } from "./harness/world.ts";
 import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
 import { mcpPersona } from "./signal-fixtures.ts";
 import { claimedForeman, tool } from "./trigger-fixtures.ts";
@@ -17,11 +21,88 @@ const pushKeys = () => {
   return { p256dh: key.generateKeys().toString("base64url"), auth: randomBytes(16).toString("base64url") };
 };
 
+const PROVIDER = served({
+  "https://mcp.example.com/.well-known/oauth-protected-resource/mcp": RESOURCE,
+  "https://auth.example.com/.well-known/oauth-authorization-server": { status: 200, body: SERVER },
+  "https://auth.example.com/register": { status: 201, body: { client_id: "tumpel-client" } },
+});
+
+const atProvider = (t: TestContext): void => {
+  const outbound = globalThis.fetch.bind(globalThis);
+  t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : String(input);
+    return url.startsWith("https://mcp.example.com/") || url.startsWith("https://auth.example.com/")
+      ? PROVIDER(url, init ?? {})
+      : outbound(input, init);
+  });
+};
+
+const holdTenant = (
+  t: TestContext,
+  world: World,
+  operation: "getTurn" | "getPersona",
+  skip: number,
+  at: "Before" | "After",
+) => {
+  const operations = world.tenantOperations();
+  const handler = operations[operation];
+  assert.ok(handler, `the tenant serves no ${operation}`);
+  const original = handler.bind(operations);
+  let reached = (): void => undefined;
+  const arrived = new Promise<void>((resolve) => {
+    reached = resolve;
+  });
+  let open = (): void => undefined;
+  const gate = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  let seen = 0;
+  t.mock.method(operations, operation, async (input: never) => {
+    const held = seen++ === skip;
+    if (held && at === "Before") {
+      reached();
+      await gate;
+    }
+    const result = await original(input);
+    if (held && at === "After") {
+      reached();
+      await gate;
+    }
+    return result;
+  });
+  t.after(() => open());
+  return { arrived, open };
+};
+
+const endTurn = async (world: World, host: Host, offer: TurnOffer): Promise<void> => {
+  host.send({
+    type: "TurnFailed",
+    turnId: offer.turnId,
+    reason: "HarnessExited",
+    detail: "the harness exited",
+    failedAt: new Date().toISOString(),
+  });
+  const deadline = performance.now() + GIVE_UP_MS;
+  const stateOf = () => world.tenantSql().exec("SELECT state FROM turns WHERE turn_id = ?", offer.turnId).one().state;
+  while (stateOf() === "Running") {
+    assert.ok(performance.now() < deadline, `turn ${offer.turnId} never left Running`);
+    await world.runtime.settle();
+    await new Promise((resolve) => realSetTimeout(resolve, 10));
+  }
+};
+
+const inlineFile = (text: string) => ({
+  source: "Inline",
+  path: ".claude/CLAUDE.md",
+  content: Buffer.from(text).toString("base64"),
+});
+
 type Row = { method: string; path: string | (() => Promise<string>); body?: unknown; person: number };
 
 test("a turn token is refused 403 on every person-only operation over REST, and the same valid request from a person succeeds", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
+  atProvider(t);
   const host = await world.hostOnline("host-1");
   const personaId = await mcpPersona(world);
   const { token } = await claimedForeman(world, host, personaId);
@@ -78,7 +159,7 @@ test("a turn token is refused 403 on every person-only operation over REST, and 
   const coded = await world.fetch(world.owner, "POST", `/v1/claude-setups/${setup}/code`, code);
   assert.equal(coded.status, 200, await coded.clone().text());
   const linear = await idOf(
-    await owner("POST", "/v1/oauth-connectors", { name: "tracker", url: "https://mcp.tracker.example/mcp" }),
+    await owner("POST", "/v1/oauth-connectors", { name: "tracker", url: "https://mcp.example.com/mcp" }),
     (body) => body.connectorId,
   );
   const authorization = await idOf(
@@ -97,8 +178,7 @@ test("a turn token is refused 403 on every person-only operation over REST, and 
   await world.device(TENANT_ID, `${PRINCIPAL_ID}@scenario.test`);
   const devices = await (await owner("GET", "/v1/devices")).json();
   const device = devices.find((each: { name: string }) => each.name !== "scenario").deviceId;
-  const persona = await (await owner("GET", `/v1/personas/${personaId}`)).json();
-  await installApp(world.db, TENANT_ID, "acme");
+  await installApp(world.db, TENANT_ID, "prebuilt");
   world.db.sql.exec(
     "INSERT INTO oauth_clients (client_id, client_name, redirect_uris, created_at) VALUES (?, ?, ?, ?)",
     "client-1",
@@ -155,12 +235,12 @@ test("a turn token is refused 403 on every person-only operation over REST, and 
       method: "POST",
       path: "/v1/prebuild-templates/pull-request",
       body: {
-        repository: "https://github.com/acme/app",
+        repository: "https://github.com/prebuilt/bare",
         prebuildTemplateId: template.prebuildTemplateId,
         prebuildTemplateVersion: template.versions[0].prebuildTemplateVersion,
         replace: false,
       },
-      person: 409,
+      person: 200,
     },
     { method: "DELETE", path: "/v1/github-connection/installations/77", person: 204 },
     {
@@ -214,7 +294,7 @@ test("a turn token is refused 403 on every person-only operation over REST, and 
       method: "POST",
       path: async () => `/v1/oauth-connectors/${linear}/authorize?updatedAt=${await current(linear)}`,
       body: {},
-      person: 422,
+      person: 200,
     },
     { method: "DELETE", path: "/v1/oauth-grants/grant-1", person: 204 },
     { method: "GET", path: `/v1/openrouter-connection/authorizations/${authorization}`, person: 200 },
@@ -236,11 +316,16 @@ test("a turn token is refused 403 on every person-only operation over REST, and 
       person: 200,
     },
     { method: "PATCH", path: `/v1/personas/${personaId}`, body: { secretSetId: keyed }, person: 200 },
-    { method: "PATCH", path: `/v1/personas/${personaId}`, body: { connectorIds: [] }, person: 200 },
     {
-      method: "PUT",
-      path: `/v1/personas/${personaId}`,
-      body: { name: persona.name, secretSetId: persona.secretSetId, connectorIds: [], files: [], tumpelMcp: true },
+      method: "POST",
+      path: `/v1/personas/${personaId}/file-patches`,
+      body: { kind: "Put", file: inlineFile("notes") },
+      person: 200,
+    },
+    {
+      method: "POST",
+      path: "/v1/personas/file-uploads",
+      body: { digest: "a".repeat(64), sizeBytes: 100_000 },
       person: 200,
     },
     { method: "DELETE", path: `/v1/secret-sets/${set}`, person: 204 },
@@ -301,7 +386,7 @@ test("a turn token is refused 403 on every person-only operation over REST, and 
   assert.equal(applied.status, 200, await applied.clone().text());
 });
 
-test("a turn keeps its crew operations, may edit a persona's other fields and is refused a persona write that changes its set", async (t) => {
+test("a turn's PUT and PATCH succeed while they keep the persona's secret set, connectors and files, and answer 403 when they change them", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -316,53 +401,88 @@ test("a turn keeps its crew operations, may edit a persona's other fields and is
       secrets: [{ kind: "ApiKey", name: "ANTHROPIC_API_KEY", provider: "Anthropic", value: "sk-ant-other" }],
     }),
   );
-  const { secretSetId } = SecretSetSchema.parse(await other.json());
-
-  const renamed = await world.fetch(token, "PATCH", `/v1/personas/${personaId}`, JSON.stringify({ name: "Renamed" }));
-  assert.equal(renamed.status, 200, await renamed.clone().text());
-  const moved = await world.fetch(token, "PATCH", `/v1/personas/${personaId}`, JSON.stringify({ secretSetId }));
-  assert.equal(moved.status, 403);
-  assert.match(ProblemSchema.parse(await moved.json()).detail, /only a person chooses which secrets/);
-  const persona = await world.fetch(token, "GET", `/v1/personas/${personaId}`);
-  const current = await persona.json();
-  const replaced = await world.fetch(
-    token,
-    "PUT",
-    `/v1/personas/${personaId}`,
-    JSON.stringify({ name: current.name, secretSetId, connectorIds: [], files: [] }),
+  const { secretSetId: otherSet } = SecretSetSchema.parse(await other.json());
+  const docs = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/static-connectors",
+    JSON.stringify({ name: "docs", url: "https://mcp.example.com/mcp", token: "t0" }),
   );
-  assert.equal(replaced.status, 403);
+  const { connectorId } = await docs.json();
+  const filed = await world.fetch(
+    world.owner,
+    "POST",
+    `/v1/personas/${personaId}/file-patches`,
+    JSON.stringify({ kind: "Put", file: inlineFile("notes") }),
+  );
+  assert.equal(filed.status, 200, await filed.clone().text());
+  const persona = await filed.json();
+  const files = persona.files.map((file: { path: string; digest: string; sizeBytes: number }) => ({
+    source: "Stored",
+    path: file.path,
+    digest: file.digest,
+    sizeBytes: file.sizeBytes,
+  }));
+  const put = (body: Record<string, unknown>) =>
+    world.fetch(
+      token,
+      "PUT",
+      `/v1/personas/${personaId}`,
+      JSON.stringify({
+        name: "Kept",
+        secretSetId: persona.secretSetId,
+        connectorIds: [],
+        files,
+        tumpelMcp: true,
+        ...body,
+      }),
+    );
+  const patch = (body: Record<string, unknown>) =>
+    world.fetch(token, "PATCH", `/v1/personas/${personaId}`, JSON.stringify(body));
+
+  const renamed = await patch({ name: "Renamed" });
+  assert.equal(renamed.status, 200, await renamed.clone().text());
+  const unchanged = await patch({ name: "Same", secretSetId: persona.secretSetId, connectorIds: [] });
+  assert.equal(unchanged.status, 200, await unchanged.clone().text());
+  const replaced = await put({});
+  assert.equal(replaced.status, 200, await replaced.clone().text());
+  const inline = await put({ name: "Inline", files: [inlineFile("notes")] });
+  assert.equal(inline.status, 200, await inline.clone().text());
+  const read = await (await world.fetch(world.owner, "GET", `/v1/personas/${personaId}`)).json();
+  assert.deepEqual(
+    [read.name, read.secretSetId, read.connectorIds, read.files.length, read.tumpelMcp],
+    ["Inline", persona.secretSetId, [], 1, true],
+  );
+
+  for (const [answered, body] of [
+    [await patch({ secretSetId: otherSet }), "PATCH secretSetId"],
+    [await patch({ connectorIds: [connectorId] }), "PATCH connectorIds"],
+    [await put({ secretSetId: otherSet }), "PUT secretSetId"],
+    [await put({ connectorIds: [connectorId] }), "PUT connectorIds"],
+    [await put({ files: [inlineFile("changed")] }), "PUT files"],
+    [await put({ files: [] }), "PUT without files"],
+  ] as const) {
+    assert.equal(answered.status, 403, body);
+    assert.match(ProblemSchema.parse(await answered.json()).detail, /only a person chooses which secrets/, body);
+  }
+  const filePatch = { kind: "Put", file: inlineFile("from a turn") };
+  const refused = await world.fetch(token, "POST", `/v1/personas/${personaId}/file-patches`, JSON.stringify(filePatch));
+  assert.equal(refused.status, 403);
+  const overMcp = await tool(world, token, "tumpel_persona_patch_file", { personaId, ...filePatch });
+  assert.equal(overMcp.ok, false, overMcp.text);
+  assert.match(overMcp.text, REFUSED);
+  const upload = { digest: "a".repeat(64), sizeBytes: 100_000 };
+  assert.equal((await world.fetch(token, "POST", "/v1/personas/file-uploads", JSON.stringify(upload))).status, 403);
+  assert.match((await tool(world, token, "tumpel_persona_upload_file", upload)).text, REFUSED);
   const createdByTurn = await world.fetch(
     token,
     "POST",
     "/v1/personas",
-    JSON.stringify({ name: "Crew", harness: "ClaudeCode", secretSetId, connectorIds: [] }),
+    JSON.stringify({ name: "Crew", harness: "ClaudeCode", secretSetId: otherSet, connectorIds: [] }),
   );
   assert.equal(createdByTurn.status, 403);
-  const movedByPerson = await world.fetch(
-    world.owner,
-    "PATCH",
-    `/v1/personas/${personaId}`,
-    JSON.stringify({ secretSetId }),
-  );
-  assert.equal(movedByPerson.status, 200, await movedByPerson.clone().text());
-  for (const binding of [{ secretSetId }, { connectorIds: [] }]) {
-    const kept = await world.fetch(token, "PATCH", `/v1/personas/${personaId}`, JSON.stringify(binding));
-    assert.equal(kept.status, 403, JSON.stringify(binding));
-  }
-  const filed = await world.fetch(
-    token,
-    "POST",
-    `/v1/personas/${personaId}/file-patches`,
-    JSON.stringify({
-      kind: "Put",
-      file: { source: "Inline", path: ".claude/CLAUDE.md", content: Buffer.from("notes").toString("base64") },
-    }),
-  );
-  assert.equal(filed.status, 200, await filed.clone().text());
-  assert.equal((await filed.json()).secretSetId, secretSetId);
-  assert.equal((await world.fetch(token, "POST", "/v1/sessions/missing/archive")).status, 404);
 
+  assert.equal((await world.fetch(token, "POST", "/v1/sessions/missing/archive")).status, 404);
   const tagged = await world.fetch(
     token,
     "PUT",
@@ -374,6 +494,57 @@ test("a turn keeps its crew operations, may edit a persona's other fields and is
   assert.notEqual(planned.status, 403);
   assert.equal((await world.fetch(token, "GET", "/v1/hosts")).status, 200);
   assert.equal((await world.fetch(token, "GET", "/v1/secret-sets")).status, 200);
+});
+
+test("a person's secret set and connector change while a turn's PUT waits after its persona read survives the PUT", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const personaId = await mcpPersona(world);
+  const { token } = await claimedForeman(world, host, personaId);
+  const other = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/secret-sets",
+    JSON.stringify({
+      name: "other",
+      secrets: [{ kind: "ApiKey", name: "ANTHROPIC_API_KEY", provider: "Anthropic", value: "sk-ant-other" }],
+    }),
+  );
+  const { secretSetId: otherSet } = SecretSetSchema.parse(await other.json());
+  const docs = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/static-connectors",
+    JSON.stringify({ name: "docs", url: "https://mcp.example.com/mcp", token: "t0" }),
+  );
+  const { connectorId } = await docs.json();
+  const persona = await (await world.fetch(world.owner, "GET", `/v1/personas/${personaId}`)).json();
+  const write = (bearer: string, method: string, body: unknown) =>
+    request(`${world.origin}/v1/personas/${personaId}`, {
+      method,
+      headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+
+  const read = holdTenant(t, world, "getPersona", 0, "After");
+  const turnPut = write(token.token, "PUT", {
+    name: "Turn",
+    secretSetId: persona.secretSetId,
+    connectorIds: persona.connectorIds,
+    files: [],
+    tumpelMcp: true,
+  });
+  await read.arrived;
+  const moved = await write(world.owner.token, "PATCH", { secretSetId: otherSet, connectorIds: [connectorId] });
+  assert.equal(moved.status, 200, await moved.clone().text());
+  read.open();
+  const put = await turnPut;
+  assert.equal(put.status, 200, await put.clone().text());
+  await world.settle();
+
+  const after = await (await world.fetch(world.owner, "GET", `/v1/personas/${personaId}`)).json();
+  assert.deepEqual([after.name, after.secretSetId, after.connectorIds], ["Turn", otherSet, [connectorId]]);
 });
 
 test("a turn token acts only in its own tenant, never on another session's subscription, and stops working when its turn ends", async (t) => {
@@ -422,8 +593,33 @@ test("a turn token acts only in its own tenant, never on another session's subsc
 test("over MCP a turn token is refused sign-in setups, OpenRouter, host tokens, invitations and session deletes, and a person's same calls succeed", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
+  await world.releases.put(
+    "current.json",
+    JSON.stringify({
+      ...CLAUDE_CODE_AMD64_RELEASE,
+      harnessLayers: [
+        ...CLAUDE_CODE_AMD64_RELEASE.harnessLayers,
+        {
+          harness: "Codex",
+          harnessVersion: CODEX_VERSION,
+          architecture: "Amd64",
+          layerDigest: "7".repeat(64),
+          manifestDigest: "8".repeat(64),
+          sizeBytes: 65536,
+        },
+      ],
+    }),
+  );
+  await world.passes(RELEASE_CACHE_MS + 1);
   const host = await world.hostOnline("host-1");
   const { token } = await claimedForeman(world, host, await mcpPersona(world));
+  const codexSet = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/secret-sets",
+    JSON.stringify({ name: "codex sign-in", secrets: [] }),
+  );
+  const { secretSetId: codexSetId } = SecretSetSchema.parse(await codexSet.json());
   const created = await world.fetch(
     world.owner,
     "POST",
@@ -445,8 +641,8 @@ test("over MCP a turn token is refused sign-in setups, OpenRouter, host tokens, 
     assert.equal(called.ok, true, `${name} answered a person ${called.text}`);
     return called.text;
   };
-  const codex = await tool(world, token, "tumpel_claude_setup_start", { secretSetId, harness: "Codex" });
-  assert.match(codex.text, REFUSED);
+  const codex = JSON.parse(await both("tumpel_claude_setup_start", { secretSetId: codexSetId, harness: "Codex" }));
+  assert.equal(codex.harness, "Codex");
   const claude = JSON.parse(await both("tumpel_claude_setup_start", { secretSetId }));
   await both("tumpel_claude_setup_list", { secretSetId });
   await both("tumpel_claude_setup_get", { claudeSetupId: claude.claudeSetupId });
@@ -459,52 +655,32 @@ test("over MCP a turn token is refused sign-in setups, OpenRouter, host tokens, 
   await both("tumpel_session_delete", { sessionId: archived.sessionId });
 });
 
-test("an MCP tool call whose turn ends after the MCP request signed in and before the call dispatches is refused", async (t) => {
+test("an MCP tool call whose turn ends while its dispatch resolves the bearer again is refused", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
   const { token, offer } = await claimedForeman(world, host, await mcpPersona(world));
-  let release = (): void => undefined;
-  const held = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  let signedIn = (): void => undefined;
-  const signing = new Promise<void>((resolve) => {
-    signedIn = resolve;
-  });
-  const prepare = world.db.prepare.bind(world.db);
-  let gated = false;
-  t.mock.method(world.db, "prepare", (query: string) => {
-    const statement = prepare(query);
-    if (gated || !query.startsWith("SELECT role FROM memberships") || !/mcpCaller/.test(new Error().stack ?? ""))
-      return statement;
-    gated = true;
-    const first = statement.first.bind(statement);
-    statement.first = async (column?: string) => {
-      signedIn();
-      await held;
-      return first(column);
-    };
-    return statement;
-  });
+  const dispatch = holdTenant(t, world, "getTurn", 1, "Before");
   const called = tool(world, token, "tumpel_whoami", {});
-  await signing;
-  host.send({
-    type: "TurnFailed",
-    turnId: offer.turnId,
-    reason: "HarnessExited",
-    detail: "the harness exited",
-    failedAt: new Date().toISOString(),
-  });
-  const deadline = performance.now() + GIVE_UP_MS;
-  const stateOf = () => world.tenantSql().exec("SELECT state FROM turns WHERE turn_id = ?", offer.turnId).one().state;
-  while (stateOf() === "Running") {
-    assert.ok(performance.now() < deadline, `turn ${offer.turnId} never left Running`);
-    await world.runtime.settle();
-    await new Promise((resolve) => realSetTimeout(resolve, 10));
-  }
-  release();
+  await dispatch.arrived;
+  await endTurn(world, host, offer);
+  dispatch.open();
   const answered = await called;
   assert.equal(answered.ok, false, answered.text);
   assert.match(answered.text, /SignedOut/);
+});
+
+test("a REST call whose turn ends while the call resolves the bearer is refused", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const { token, offer } = await claimedForeman(world, host, await mcpPersona(world));
+  const resolving = holdTenant(t, world, "getTurn", 0, "Before");
+  const called = request(`${world.origin}/v1/whoami`, { headers: { authorization: `Bearer ${token.token}` } });
+  await resolving.arrived;
+  await endTurn(world, host, offer);
+  resolving.open();
+  const answered = await called;
+  assert.equal(answered.status, 401, await answered.clone().text());
+  assert.equal(ProblemSchema.parse(await answered.json()).code, "SignedOut");
 });
