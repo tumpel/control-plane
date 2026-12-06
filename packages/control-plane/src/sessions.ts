@@ -127,11 +127,25 @@ export const sessionNotFound = (sessionId: string): Refused =>
 
 const SessionNameSchema = SessionBaseSchema.shape.name.unwrap();
 
-const malformedSessionReference = (raw: string): Refused =>
+const PERCENT_ENCODED = /^(?:[^%]|%[0-9A-Fa-f]{2})*$/;
+
+const SESSION_SEGMENT_MAX = 64 * 12;
+
+const decodedSegment = (segment: string): string | null => {
+  if (!PERCENT_ENCODED.test(segment)) return null;
+  const bytes = segment
+    .split(/(%[0-9A-Fa-f]{2})/)
+    .flatMap((part) =>
+      part.startsWith("%") ? [Number.parseInt(part.slice(1), 16)] : [...new TextEncoder().encode(part)],
+    );
+  return new TextDecoder().decode(new Uint8Array(bytes));
+};
+
+const malformedSessionReference = (detail: string): Refused =>
   refuse(400, {
     code: "InvalidRequest",
     title: "Not a session id or name",
-    detail: `${raw} is neither a session id nor a session name of two words of letters joined by one space`,
+    detail,
     fix: "Name the session by its sessionId or by its name, such as wise owl",
   });
 
@@ -1205,12 +1219,24 @@ const sessionRoute = async (
   url: URL,
   env: Env,
   caller: Caller,
-  raw: string,
+  segment: string,
   action: string | undefined,
 ): Promise<Response> => {
+  const tooLong = malformedSessionReference("the session reference in the path is longer than 64 characters");
+  if (segment.length > SESSION_SEGMENT_MAX) return answer(tooLong);
+  const raw = decodedSegment(segment);
+  if (raw === null)
+    return answer(malformedSessionReference("the session reference in the path is not valid percent-encoding"));
   const path = SessionPathSchema.safeParse({ sessionId: raw });
+  if (!path.success) return answer(tooLong);
   const named = SessionNameSchema.safeParse(raw.toLowerCase());
-  if (!path.success || (!isUuid(raw) && !named.success)) return answer(malformedSessionReference(raw));
+  if (!isUuid(raw) && !named.success) {
+    return answer(
+      malformedSessionReference(
+        "the session reference in the path is neither a session id nor a session name of two words of letters joined by one space",
+      ),
+    );
+  }
   const read = named.success ? await getSession(env, caller, named.data) : null;
   if (read !== null && (!read.ok || (action === undefined && request.method === "GET"))) return answer(read);
   const sessionId = read === null ? path.data.sessionId : read.value.sessionId;
@@ -1295,7 +1321,7 @@ export const handleSessions = async (
     return answer(await listSessions(env, caller, query.data));
   }
   if (session?.[1] !== undefined) {
-    return sessionRoute(request, url, env, caller, decodeURIComponent(session[1]), session[2]);
+    return sessionRoute(request, url, env, caller, session[1], session[2]);
   }
   if (turn?.[1] !== undefined) {
     const raw = decodeURIComponent(turn[1]);

@@ -72,6 +72,23 @@ test("a session reference that is neither a UUID nor a two-word name is refused 
   }
 });
 
+test("a session path with a malformed percent escape or a reference over 64 characters is refused 400 with a fixed detail", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const overlong = `${"a".repeat(40)}%20${"b".repeat(40)}`;
+  for (const [segment, detail] of [
+    ["%E0%A4%A", "the session reference in the path is not valid percent-encoding"],
+    ["wise%zzowl", "the session reference in the path is not valid percent-encoding"],
+    [overlong, "the session reference in the path is longer than 64 characters"],
+    [`${overlong}${"c".repeat(2000)}`, "the session reference in the path is longer than 64 characters"],
+  ]) {
+    const answer = await world.fetch(world.owner, "GET", `/v1/sessions/${segment}/turns`);
+    assert.equal(answer.status, 400, segment);
+    const problem = ProblemSchema.parse(await answer.json());
+    assert.deepEqual([problem.code, problem.detail], ["InvalidRequest", detail]);
+  }
+});
+
 test("a start whose drawn name a session holds draws again, an archive frees the name, and ten taken draws refuse the start", async (t) => {
   const world = await World.open();
   t.after(() => world.close());

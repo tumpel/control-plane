@@ -302,7 +302,7 @@ type SessionRow = {
 };
 
 type SessionViewRow = SessionRow & {
-  name: string;
+  name: string | null;
   last_turn_id: string;
   last_turn_host_id: string;
   last_turn_box_id: string;
@@ -641,7 +641,7 @@ const toSession = (tenantId: string, row: SessionViewRow, stale: StaleHosts): Se
   const heardAt = UNKNOWN_SESSION_STATES.includes(row.state) ? stale.get(row.host_id) : undefined;
   return SessionSchema.parse({
     sessionId: row.session_id,
-    ...(row.state === "Archived" ? {} : { name: row.name }),
+    ...(row.name === null || row.state === "Archived" ? {} : { name: row.name }),
     tenantId,
     principalId: row.principal_id,
     startedBy: startedByOf(row),
@@ -2519,7 +2519,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     for (let draw = 0; draw < SESSION_NAME_DRAWS; draw++) {
       const { rowsWritten } = this.ctx.storage.sql.exec(
         `INSERT INTO sessions (session_id, name, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state, last_line_seq, endpoint, box_disk_mib, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (name) WHERE state != 'Archived' DO NOTHING`,
         session.session_id,
         drawSessionName(),
         session.principal_id,
