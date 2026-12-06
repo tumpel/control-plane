@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ConnectorSchema, ProblemSchema } from "@tumpel/schemas";
-import { ScenarioServer } from "./harness/server.ts";
-import { World } from "./harness/world.ts";
+import { request, ScenarioServer } from "./harness/server.ts";
+import { TENANT_ID, World } from "./harness/world.ts";
 
 test("a different recall account cannot replace the connector credential", async (t) => {
   const provider = await ScenarioServer.listen(async (request) => {
@@ -43,4 +43,95 @@ test("a different recall account cannot replace the connector credential", async
   assert.equal(refused.status, 409);
   assert.equal(ProblemSchema.parse(await refused.json()).code, "RecallAccountConflict");
   assert.deepEqual(credential(), before);
+});
+
+test("overlapping recall credential writes leave the newer registration and keep the cursor", async (t) => {
+  const firstRegistered = Promise.withResolvers<void>();
+  const finishFirst = Promise.withResolvers<void>();
+  const active = new Set(["whk_previous"]);
+  const deleted: { id: string; token: string | null }[] = [];
+  const secret = "whsec_dGVzdC1zaWduaW5nLWtleQ==";
+  let connectorId = "";
+  const provider = await ScenarioServer.listen(async (request) => {
+    const path = new URL(request.url).pathname;
+    const token = request.headers.get("authorization");
+    if (path === "/v2/me") return Response.json({ accountId: "account-one" });
+    if (request.method === "DELETE") {
+      const id = path.slice("/v2/webhooks/".length);
+      assert.equal(active.delete(id), true);
+      deleted.push({ id, token });
+      return new Response(null, { status: 204 });
+    }
+    assert.equal(request.method, "POST");
+    assert.equal(path, "/v2/webhooks");
+    const { url, events } = await request.json();
+    assert.equal(url, `https://api.scenario.test/v1/recall/webhook/${TENANT_ID}/${connectorId}`);
+    assert.ok(events.includes("item.noted"));
+    assert.ok(events.includes("answer.posted"));
+    assert.ok(token === "Bearer earlier-token" || token === "Bearer later-token");
+    const id = token === "Bearer earlier-token" ? "whk_earlier" : "whk_later";
+    active.add(id);
+    if (id === "whk_earlier") {
+      firstRegistered.resolve();
+      await finishFirst.promise;
+    }
+    return Response.json({ id, secret }, { status: 201 });
+  });
+  t.after(() => finishFirst.resolve());
+  t.after(() => provider.close());
+  const world = await World.open();
+  t.after(() => world.close());
+  const origin = "https://recall.example.com";
+  const outbound = globalThis.fetch.bind(globalThis);
+  t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    return url.origin === origin ? outbound(new URL(url.pathname, provider.origin), init) : outbound(input, init);
+  });
+  const created = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/static-connectors",
+    JSON.stringify({ name: "recall", url: `${origin}/mcp` }),
+  );
+  const initial = ConnectorSchema.parse(await created.json());
+  connectorId = initial.connectorId;
+  const sql = world.tenantSql();
+  sql.exec(
+    `INSERT INTO recall_webhooks (connector_id, origin, account_id, webhook_id, secret, cursor)
+    VALUES (?, ?, 'account-one', 'whk_previous', ?, 7)`,
+    connectorId,
+    origin,
+    secret,
+  );
+  const write = (updatedAt: number, value: string) =>
+    request(`${world.origin}/v1/static-connectors/${connectorId}/token?updatedAt=${updatedAt}`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${world.owner.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ value }),
+    });
+  const earlier = write(initial.updatedAt, "earlier-token");
+  await firstRegistered.promise;
+  const between = await request(`${world.origin}/v1/connectors/${connectorId}`, {
+    headers: { authorization: `Bearer ${world.owner.token}` },
+  });
+  const current = ConnectorSchema.parse(await between.json());
+  assert.equal(current.status.state, "Connected");
+  const later = await write(current.updatedAt, "later-token");
+  assert.equal(later.status, 200, await later.clone().text());
+  finishFirst.resolve();
+  const first = await earlier;
+  assert.equal(first.status, 200, await first.clone().text());
+
+  assert.deepEqual([...active], ["whk_later"]);
+  assert.deepEqual(deleted, [
+    { id: "whk_previous", token: "Bearer later-token" },
+    { id: "whk_earlier", token: "Bearer earlier-token" },
+  ]);
+  assert.deepEqual(
+    sql
+      .exec("SELECT webhook_id, cursor FROM recall_webhooks")
+      .toArray()
+      .map(({ webhook_id, cursor }) => [webhook_id, cursor]),
+    [["whk_later", 7]],
+  );
 });
