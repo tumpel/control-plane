@@ -535,12 +535,16 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
       .toArray();
     if (turn === undefined) return { kind: "Refused" };
     if (turn.state !== "Running") return { kind: "NotRunning" };
+    return this.connectorToken(connectorId, now);
+  }
+
+  protected async connectorToken(connectorId: string, now: number): Promise<ConnectorTokenServed> {
     const row = this.connectorRow(connectorId);
     if (row === null) return { kind: "Refused" };
     if (row.auth === "OAuth") {
       return singleFlight(this.refreshes, connectorId, () => this.oauthToken(connectorId, row.name, now));
     }
-    const [token] = sql
+    const [token] = this.ctx.storage.sql
       .exec<{ token_sealed: string }>(
         "SELECT token_sealed FROM static_connector_tokens WHERE connector_id = ?",
         connectorId,
