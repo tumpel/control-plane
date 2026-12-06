@@ -173,3 +173,35 @@ export const pageOf = (
   }
   return done(false);
 };
+
+interface CompactTranscriptLine {
+  lineSeq: number;
+  text: string;
+  createdAt: number;
+  durationMs: number;
+}
+
+interface CompactTranscriptTurn {
+  turnId: string;
+  lines: CompactTranscriptLine[];
+  startedAt: number;
+  endedAt: number;
+}
+
+export const byTurn = (lines: readonly TranscriptLine[]): CompactTranscriptTurn[] => {
+  const turns: CompactTranscriptTurn[] = [];
+  let previousAt: number | null = null;
+  for (const { turnId, lineSeq, text, createdAt } of lines) {
+    const last = turns.at(-1);
+    const durationMs = previousAt === null ? 0 : createdAt - previousAt;
+    const line: CompactTranscriptLine = { lineSeq, text, createdAt, durationMs };
+    if (last !== undefined && last.turnId === turnId) {
+      last.lines.push(line);
+      last.endedAt = createdAt;
+    } else {
+      turns.push({ turnId, lines: [line], startedAt: createdAt, endedAt: createdAt });
+    }
+    previousAt = createdAt;
+  }
+  return turns;
+};

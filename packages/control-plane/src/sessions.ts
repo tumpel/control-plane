@@ -62,19 +62,18 @@ import {
   type StartedSession,
   type StartedSessionFromIssue,
   type StopFailure,
-  type TranscriptCursor,
   type Turn,
   type TurnFailure,
   type TurnSend,
 } from "./tenant-sessions.ts";
 import { ticketBranch, ticketPrompt } from "./ticket-prompt.ts";
 import {
+  byTurn,
   chunksFrom,
   chunksWithin,
   DEFAULT_PAGE_BYTES,
   decodeLines,
   emptyPage,
-  type Page,
   pageOf,
   type Range,
   type StoredChunk,
@@ -98,20 +97,6 @@ export type SessionListQuery = z.infer<typeof PagedSessionListQuerySchema>;
 type Steer = z.infer<typeof SteerSchema>;
 type SessionStopQuery = z.infer<typeof SessionStopQuerySchema>;
 export type SessionStartFromIssue = z.infer<typeof SessionStartFromIssueSchema>;
-
-export interface CompactTranscriptLine {
-  lineSeq: number;
-  text: string;
-  createdAt: number;
-  durationMs: number;
-}
-
-export interface CompactTranscriptTurn {
-  turnId: string;
-  lines: CompactTranscriptLine[];
-  startedAt: number;
-  endedAt: number;
-}
 
 type Accepted<T> = Extract<Outcome<T>, { ok: true }>;
 
@@ -1007,6 +992,8 @@ export const getTurnFailure = async (env: Env, caller: Caller, turnId: string): 
   });
 };
 
+type TranscriptCursor = NonNullable<TenantResult<"transcriptCursor">["cursor"]>;
+
 const readChunk = async (env: Env, storageKey: string, range: Range): Promise<TranscriptLine[]> => {
   const object = await env.STORE.get(storageKey, { range });
   if (object === null) throw new Error(`transcript chunk ${storageKey} is indexed but missing from the store`);
@@ -1031,24 +1018,6 @@ const compactChunks = async (
   return chunksWithin(other === -1 ? listed : listed.slice(0, other), maxBytes * COMPACT_READ_RAW_BYTES_PER_PAGE_BYTE);
 };
 
-export const byTurn = (lines: readonly TranscriptLine[]): CompactTranscriptTurn[] => {
-  const turns: CompactTranscriptTurn[] = [];
-  let previousAt: number | null = null;
-  for (const { turnId, lineSeq, text, createdAt } of lines) {
-    const last = turns.at(-1);
-    const durationMs = previousAt === null ? 0 : createdAt - previousAt;
-    const line: CompactTranscriptLine = { lineSeq, text, createdAt, durationMs };
-    if (last !== undefined && last.turnId === turnId) {
-      last.lines.push(line);
-      last.endedAt = createdAt;
-    } else {
-      turns.push({ turnId, lines: [line], startedAt: createdAt, endedAt: createdAt });
-    }
-    previousAt = createdAt;
-  }
-  return turns;
-};
-
 const COMPACT_HARNESSES = [
   ...new Set(HARNESS_CATALOG.filter((entry) => entry.compactTranscript).map((entry) => entry.harness)),
 ];
@@ -1063,18 +1032,17 @@ export const readTranscript = async (
   const maxBytes = query.maxBytes ?? DEFAULT_PAGE_BYTES;
   const chunkLines = settingsOf(env).transcriptChunkLines;
   const limit = query.limit ?? (compact ? null : chunkLines);
-  const readAfter = async (page: Page) =>
-    (
-      await tenantOf(env, caller).call("transcriptCursor", {
-        tenantId: caller.tenantId,
-        sessionId,
-        after: page.cursor,
-        turnId: query.turnId ?? null,
-      })
-    ).cursor;
-  let page = emptyPage(query.after ?? 0);
-  const cursor = await readAfter(page);
+  const readAfter = (after: number): Promise<TenantResult<"transcriptCursor">> =>
+    tenantOf(env, caller).call("transcriptCursor", {
+      tenantId: caller.tenantId,
+      sessionId,
+      after,
+      turnId: query.turnId ?? null,
+    });
+  const after = query.after ?? 0;
+  const { cursor, start } = await readAfter(after);
   if (cursor === null) return sessionNotFound(sessionId);
+  let page = emptyPage(start ?? after);
   const compactor = compact ? compactorOf(cursor.harness) : null;
   if (compact && compactor === null) {
     return refuse(422, {
@@ -1133,7 +1101,7 @@ export const readTranscript = async (
         }),
       );
     }
-    const next = await readAfter(page);
+    const { cursor: next } = await readAfter(page.cursor);
     if (next === null) return sessionNotFound(sessionId);
     read = next;
   }

@@ -141,7 +141,7 @@ import {
 } from "./snapshot-manifests.ts";
 import { STEER_CONNECTOR_ID, STEER_SETTINGS_PATH, steerSettings } from "./steer.ts";
 import { clearSupersededFailure, forgetSupervisorUpdates, type SupervisorUpdateMessage } from "./supervisor-updates";
-import type { TenantInput } from "./tenant-api.ts";
+import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { appendEvent, type NewTenantEvent } from "./tenant-events.ts";
 import {
   chunkKey,
@@ -149,7 +149,6 @@ import {
   deleteTranscript,
   encodeChunk,
   firstChunkAfter,
-  type Range,
   type TranscriptLine,
   transcriptPrefix,
 } from "./transcript";
@@ -271,13 +270,6 @@ export type Archive =
   | { kind: "NotStopped"; state: SessionState };
 
 export type SessionDeleted = { kind: "Deleted"; triggerIds: string[] } | Exclude<Archive, { kind: "Archived" }>;
-
-export type TranscriptCursor = {
-  sessionState: SessionState;
-  harness: Session["harness"];
-  lastLineSeq: number;
-  inFlight: boolean;
-} & ({ kind: "Chunk"; storageKey: string; range: Range } | { kind: "Lines" });
 
 type UnheldTurnRow = { turn_id: string; state: string; offer_sent: number; unheld_heartbeats: number };
 
@@ -3511,9 +3503,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     sessionId: string,
     after: number,
     turnId: string | null,
-  ): Promise<TranscriptCursor | null> {
+  ): Promise<TenantResult<"transcriptCursor">> {
     const session = this.sessionRow(sessionId);
-    if (session === null) return null;
+    if (session === null) return { cursor: null };
     const turns = this.turnRows(sessionId);
     const index = turnId === null ? -1 : turns.findIndex((turn) => turn.turn_id === turnId);
     const read = turnId === null ? turns : turns.slice(index, index + 1);
@@ -3533,8 +3525,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
         ? null
         : await firstChunkAfter(this.env.STORE, transcriptPrefix(tenantId, sessionId), start);
     if (chunk !== null && (turnId === null || chunk.turnId === turnId))
-      return { ...known, kind: "Chunk", storageKey: chunk.storageKey, range: { offset: 0, length: chunk.size } };
-    return { ...known, kind: "Lines" };
+      return {
+        start,
+        cursor: { ...known, kind: "Chunk", storageKey: chunk.storageKey, range: { offset: 0, length: chunk.size } },
+      };
+    return { start, cursor: { ...known, kind: "Lines" } };
   }
 
   protected async prepareOffer(tenantId: string, turnId: string, hostId: string, now: number): Promise<PreparedOffer> {
