@@ -170,6 +170,10 @@ export const hostReports = sqliteTable("host_reports", {
   present: integer("present").notNull().default(sql`0`),
 });
 
+export const hostWelcomes = sqliteTable("host_welcomes", {
+  hostId: text("host_id").notNull().primaryKey(),
+});
+
 export const oauthConnectorGrants = sqliteTable("oauth_connector_grants", {
   connectorId: text("connector_id")
     .primaryKey()
