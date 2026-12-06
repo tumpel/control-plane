@@ -354,6 +354,7 @@ export type TurnRow = {
   goal: string | null;
   warning: string | null;
   state: string;
+  offer_sent: number;
   line_count: number;
   created_at: number;
   updated_at: number;
@@ -501,7 +502,7 @@ type SnapshotRequestRow = {
 const SESSION_SELECT =
   "SELECT session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state, last_line_seq, endpoint, COALESCE((SELECT box_memory_mib FROM session_box_memory WHERE session_box_memory.session_id = sessions.session_id), box_memory_mib) AS box_memory_mib, box_disk_mib, COALESCE((SELECT box_retention FROM session_box_retention WHERE session_box_retention.session_id = sessions.session_id), 'Auto') AS box_retention, created_at, updated_at FROM sessions";
 const TURN_SELECT = `SELECT * FROM (
-  SELECT turn_id, turns.session_id, host_id, box_id, prompt, (SELECT goal FROM turn_goals WHERE turn_goals.turn_id = turns.turn_id) AS goal, (SELECT warning FROM turn_warnings WHERE turn_warnings.turn_id = turns.turn_id) AS warning, state, line_count, turns.created_at, updated_at, reason, detail, failed_at
+  SELECT turn_id, turns.session_id, host_id, box_id, prompt, (SELECT goal FROM turn_goals WHERE turn_goals.turn_id = turns.turn_id) AS goal, (SELECT warning FROM turn_warnings WHERE turn_warnings.turn_id = turns.turn_id) AS warning, state, offer_sent, line_count, turns.created_at, updated_at, reason, detail, failed_at
   FROM turns LEFT JOIN turn_failures USING (turn_id)
 )`;
 const DISPATCHED = (alias: string): string =>
@@ -1886,6 +1887,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       goal: send.goal ?? null,
       warning: null,
       state: "Offered",
+      offer_sent: 0,
       line_count: 0,
       created_at: now,
       updated_at: now,
@@ -3539,8 +3541,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   protected async prepareOffer(tenantId: string, turnId: string, hostId: string, now: number): Promise<PreparedOffer> {
     const turn = this.turnRow(turnId);
-    const session = turn === null ? null : this.sessionRow(turn.session_id);
-    if (turn === null || session === null || turn.state !== "Offered") return { kind: "Withdrawn" };
+    if (turn === null || turn.state !== "Offered" || turn.host_id !== hostId || turn.offer_sent !== 1)
+      return { kind: "Withdrawn" };
+    const session = this.sessionRow(turn.session_id);
+    if (session === null) return { kind: "Withdrawn" };
     const entry = catalogEntry(session.harness, session.harness_version);
     if (entry === undefined) {
       const detail = `the session runs ${session.harness} ${session.harness_version}, which left the harness catalog, so no image runs the turn; start a new session on a listed version`;
@@ -4087,10 +4091,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return null;
   }
 
-  private offeredTurn(
-    hostId: string,
-    message: TurnEvent | CloneFailed | TurnFailed | TurnClaim,
-  ): OfferedTurn | Refused {
+  private offeredTurn(hostId: string, message: TurnEvent | CloneFailed | TurnFailed): OfferedTurn | Refused {
     const turn = this.turnRow(message.turnId);
     const session = turn === null ? null : this.sessionRow(turn.session_id);
     if (turn === null || session === null || turn.host_id !== hostId) {
@@ -4100,29 +4101,27 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private async turnClaim(hostId: string, message: TurnClaim): Promise<HostReply> {
-    const elsewhere = this.turnRow(message.turnId);
-    if (elsewhere !== null && elsewhere.host_id !== hostId) return { type: "TurnWithdrawn", turnId: elsewhere.turn_id };
-    const offered = this.offeredTurn(hostId, message);
-    if (offered.type === "Refused") return offered;
-    const { turn, session } = offered;
-    if (turn.state === "Running" && turn.box_id === message.boxId) return { type: "TurnClaimed", turnId: turn.turn_id };
-    if (turn.state !== "Offered") {
-      if (session.state === "Stopped" && session.box_id === turn.box_id) {
-        await this.host(hostId).send({ type: "BoxDiscard", sessionId: session.session_id, boxId: turn.box_id });
-      }
+    const turn = this.turnRow(message.turnId);
+    if (turn === null) {
+      return refused(`host ${hostId} sent ${message.type} for turn ${message.turnId}, which is not offered to it`);
+    }
+    const matches = turn.host_id === hostId && turn.box_id === message.boxId;
+    if (matches && turn.state === "Running") return { type: "TurnClaimed", turnId: turn.turn_id };
+    if (!matches || turn.state !== "Offered" || turn.offer_sent !== 1) {
+      await this.host(hostId).send({ type: "BoxDiscard", sessionId: turn.session_id, boxId: message.boxId });
       return { type: "TurnWithdrawn", turnId: turn.turn_id };
     }
     const now = Date.now();
     const sql = this.ctx.storage.sql;
     this.ctx.storage.transactionSync(() => {
       sql.exec("UPDATE turns SET state = 'Running', updated_at = ? WHERE turn_id = ?", now, turn.turn_id);
-      sql.exec("UPDATE sessions SET state = 'Running', updated_at = ? WHERE session_id = ?", now, session.session_id);
-      this.appendEvent({ event: "TurnStarted", turnId: turn.turn_id, sessionId: session.session_id }, now);
+      sql.exec("UPDATE sessions SET state = 'Running', updated_at = ? WHERE session_id = ?", now, turn.session_id);
+      this.appendEvent({ event: "TurnStarted", turnId: turn.turn_id, sessionId: turn.session_id }, now);
       sql.exec(
         `UPDATE prebuilds SET state = 'Building', updated_at = ?1 WHERE state = 'Dispatched'
         AND prebuild_id IN (SELECT prebuild_id FROM prebuild_sessions WHERE session_id = ?2)`,
         now,
-        session.session_id,
+        turn.session_id,
       );
     });
     return { type: "TurnClaimed", turnId: turn.turn_id };
