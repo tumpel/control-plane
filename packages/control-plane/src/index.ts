@@ -347,7 +347,7 @@ const handleSignUp = async (request: Request, url: URL, env: Env): Promise<Respo
   return json(WhoamiSchema.parse(whoami));
 };
 
-const connectorCallers = new WeakMap<Request, Caller>();
+const connectorTokens = new WeakMap<Request, string>();
 
 const turnCaller = async (env: Env, token: string, now: number): Promise<Caller | null> =>
   callerForTurnToken(
@@ -358,26 +358,66 @@ const turnCaller = async (env: Env, token: string, now: number): Promise<Caller 
     async (tenantId, turnId) => (await tenantApi(env.TENANT, tenantId).call("getTurn", { tenantId, turnId })).turn,
   );
 
-const TURN_WRITES =
-  /^\/v1\/(?:(?:sessions|turns|subscriptions|triggers|personas)(?:\/.*)?|tenant-config\/plan|prebuilds\/preview)$/;
+const PERSONA_ROUTE = /^\/v1\/personas\/[^/]+$/;
 
-const turnRefusal = (caller: Caller, request: Request): Response | null => {
-  if (caller.origin.kind !== "Turn" || request.method === "GET") return null;
-  const { pathname } = new URL(request.url);
-  if (TURN_WRITES.test(pathname)) return null;
-  return problem(403, {
+const TURN_WRITES: readonly (readonly [string, RegExp])[] = [
+  ["POST", /^\/v1\/sessions(?:\/from-issue)?$/],
+  ["POST", /^\/v1\/sessions\/[^/]+\/(?:turns|stop|archive)$/],
+  ["PUT", /^\/v1\/sessions\/[^/]+\/tags$/],
+  ["PATCH", /^\/v1\/sessions\/[^/]+\/tags$/],
+  ["POST", /^\/v1\/turns\/[^/]+\/(?:cancel|steers)$/],
+  ["POST", /^\/v1\/subscriptions$/],
+  ["DELETE", /^\/v1\/subscriptions\/[^/]+$/],
+  ["POST", /^\/v1\/subscriptions\/[^/]+\/(?:pause|resume|complete)$/],
+  ["POST", /^\/v1\/triggers(?:\/test)?$/],
+  ["PATCH", /^\/v1\/triggers\/[^/]+$/],
+  ["DELETE", /^\/v1\/triggers\/[^/]+$/],
+  ["PATCH", PERSONA_ROUTE],
+  ["DELETE", PERSONA_ROUTE],
+  ["POST", /^\/v1\/personas\/[^/]+\/file-patches$/],
+  ["POST", /^\/v1\/personas\/file-uploads$/],
+  ["POST", /^\/v1\/tenant-config\/plan$/],
+  ["POST", /^\/v1\/prebuilds\/preview$/],
+];
+
+const PERSON_READS = /^\/v1\/(?:claude-setups(?:\/[^/]+)?|openrouter-connection\/authorizations\/[^/]+)$/;
+
+const personOnly = (operation: string, reason: string): Response =>
+  problem(403, {
     code: "Forbidden",
     title: "Only a person can do this",
-    detail: `${request.method} ${pathname} refuses calls from inside a tumpel session; only a person administers the tenant, its hosts, members, connections and secrets`,
+    detail: `${operation} refuses calls from inside a tumpel session; ${reason}`,
     fix: "Tell your person what it must do, and let them do it",
   });
+
+const turnAllowed = (request: Request, pathname: string): boolean =>
+  request.method === "GET"
+    ? !PERSON_READS.test(pathname) && request.headers.get("upgrade")?.toLowerCase() !== "websocket"
+    : TURN_WRITES.some(([method, route]) => method === request.method && route.test(pathname));
+
+const turnRefusal = async (caller: Caller, request: Request): Promise<Response | null> => {
+  if (caller.origin.kind !== "Turn") return null;
+  const { pathname } = new URL(request.url);
+  if (!turnAllowed(request, pathname)) {
+    return personOnly(
+      `${request.method} ${pathname}`,
+      "only a person administers the tenant, its hosts, members, connections, sign-ins and secrets, and deletes a session",
+    );
+  }
+  if (request.method !== "PATCH" || !PERSONA_ROUTE.test(pathname)) return null;
+  const patch = await parseBody(request.clone(), PersonaPatchSchema, "personas.patch");
+  if (!patch.ok) return patch.response;
+  if (patch.value.secretSetId === undefined && patch.value.connectorIds === undefined) return null;
+  return personOnly(
+    "personas.patch with secretSetId or connectorIds",
+    "only a person chooses which secrets and connectors a persona's sessions receive",
+  );
 };
 
 const deviceCaller = async (request: Request, env: Env): Promise<Caller | Response> => {
-  const token = bearerOf(request);
+  const token = connectorTokens.get(request) ?? bearerOf(request);
   const now = Date.now();
   const caller =
-    connectorCallers.get(request) ??
     (await callerForDeviceToken(env.DB, token, now)) ??
     (await callerForAccessToken(env.DB, token, now)) ??
     (await turnCaller(env, token, now));
@@ -387,19 +427,11 @@ const deviceCaller = async (request: Request, env: Env): Promise<Caller | Respon
       "Run tumpel login, or sign the dashboard in again",
     );
   }
-  const refused = turnRefusal(caller, request);
+  const refused = await turnRefusal(caller, request);
   if (refused !== null) return refused;
   await admitCaller(env, caller.tenantId);
   return caller;
 };
-
-const secretSetAttachRefused = (operation: string): Response =>
-  problem(403, {
-    code: "Forbidden",
-    title: "Only a person can do this",
-    detail: `${operation} refuses calls from inside a tumpel session that give a persona another secret set; only a person chooses which secrets a persona's sessions receive`,
-    fix: "Leave secretSetId as it is, or tell your person which secret set the persona needs",
-  });
 
 const handleWhoami = async (request: Request, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
@@ -580,7 +612,6 @@ const personaWrite = async (
   operation: string,
   newSecretSet: boolean,
 ): Promise<PersonaWritten> => {
-  if (newSecretSet && caller.origin.kind === "Turn") return { ok: false, response: secretSetAttachRefused(operation) };
   const refused = await connectorRefusal(env, caller, body.connectorIds, operation);
   if (refused !== null) return { ok: false, response: refused };
   const { read } = await tenantApi(env.TENANT, caller.tenantId).call("getSecretSet", {
@@ -716,7 +747,6 @@ const secretSetRefusal = async (
   secretSetId: string,
   operation: string,
 ): Promise<Response | null> => {
-  if (caller.origin.kind === "Turn") return secretSetAttachRefused(operation);
   const tenant = tenantApi(env.TENANT, caller.tenantId);
   const { read } = await tenant.call("getSecretSet", { tenantId: caller.tenantId, secretSetId });
   if (read.kind === "NotFound") return unknownSecretSet(secretSetId);
@@ -1574,16 +1604,16 @@ const mcpCaller = async (request: Request, env: Env): Promise<Caller | Response>
 };
 
 const asConnector =
-  (env: Env, caller: Caller): Dispatch =>
+  (env: Env, token: string): Dispatch =>
   async (request) => {
-    connectorCallers.set(request, caller);
+    connectorTokens.set(request, token);
     return dispatch(request, new URL(request.url), env);
   };
 
 const handleMcp = (request: Request, env: Env): Promise<Response> =>
   mcpEndpoint(request, async () => {
     const caller = await mcpCaller(request, env);
-    return caller instanceof Response ? caller : asConnector(env, caller);
+    return caller instanceof Response ? caller : asConnector(env, bearerOf(request));
   });
 
 const handleRegister = async (request: Request, env: Env): Promise<Response> => {
