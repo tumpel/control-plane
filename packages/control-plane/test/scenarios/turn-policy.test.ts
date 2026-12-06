@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { createECDH, randomBytes } from "node:crypto";
 import { type TestContext, test } from "node:test";
 import {
+  BoxDiskLimit,
+  BoxMemoryLimit,
   ConnectorSchema,
   PersonaFileUploadSchema,
   PersonaSchema,
@@ -369,7 +371,7 @@ test("a turn token is refused 403 on every person-only operation over REST, and 
 });
 
 test("a turn can replace persona files and gets 403 if it changes the secret set or connectors", async (t) => {
-  const world = await World.open();
+  const world = await World.open({ vars: { R2_STUB_ORIGIN: "https://r2.example.test" } });
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
   const personaId = await mcpPersona(world);
@@ -424,10 +426,22 @@ test("a turn can replace persona files and gets 403 if it changes the secret set
 
   const renamed = await patch({ name: "Renamed" });
   assert.equal(renamed.status, 200, await renamed.clone().text());
-  const unchanged = await patch({ name: "Same", secretSetId: persona.secretSetId, connectorIds: [] });
+  const unchanged = await patch({
+    name: "Same",
+    secretSetId: persona.secretSetId,
+    connectorIds: [],
+    boxMemoryMib: 4096,
+    boxDiskMib: 65536,
+    boxRetention: "Warm",
+  });
   assert.equal(unchanged.status, 200, await unchanged.clone().text());
-  const replaced = await put({});
+  const replaced = await put({ tumpelMcp: undefined });
   assert.equal(replaced.status, 200, await replaced.clone().text());
+  const defaults = PersonaSchema.parse(await replaced.json());
+  assert.deepEqual(
+    [defaults.boxMemoryMib, defaults.boxDiskMib, defaults.boxRetention, defaults.tumpelMcp],
+    [BoxMemoryLimit.DefaultMib, BoxDiskLimit.DefaultMib, "Auto", false],
+  );
   const file = inlineFile("changed");
   const inline = await put({ name: "Inline", files: [file] });
   assert.equal(inline.status, 200, await inline.clone().text());
@@ -462,10 +476,14 @@ test("a turn can replace persona files and gets 403 if it changes the secret set
   const upload = { digest: "a".repeat(64), sizeBytes: 100_000 };
   const signed = await world.fetch(token, "POST", "/v1/personas/file-uploads", JSON.stringify(upload));
   assert.equal(signed.status, 200, await signed.clone().text());
-  assert.equal(PersonaFileUploadSchema.parse(await signed.json()).digest, upload.digest);
   const signedOverMcp = await tool(world, token, "tumpel_persona_upload_file", upload);
   assert.equal(signedOverMcp.ok, true, signedOverMcp.text);
-  assert.equal(PersonaFileUploadSchema.parse(JSON.parse(signedOverMcp.text)).digest, upload.digest);
+  for (const response of [await signed.json(), JSON.parse(signedOverMcp.text)]) {
+    const { uploadUrl } = PersonaFileUploadSchema.parse(response);
+    const { searchParams } = new URL(uploadUrl);
+    assert.equal(searchParams.get("X-Tumpel-Checksum"), Buffer.from(upload.digest, "hex").toString("base64"));
+    assert.equal(searchParams.get("X-Tumpel-Length"), String(upload.sizeBytes));
+  }
   const createdByTurn = await world.fetch(
     token,
     "POST",

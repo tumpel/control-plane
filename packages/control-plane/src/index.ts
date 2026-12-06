@@ -771,7 +771,18 @@ const handlePersona = async (request: Request, url: URL, env: Env): Promise<Resp
     if (caller.origin.kind !== "Turn") return updatePersona(env, caller, current, body.value, "personas.update");
     const kept = turnBindings(current, body.value, "personas.update");
     if (!kept.ok) return kept.response;
-    const write = await personaWrite(env, caller, { ...current, ...kept.change }, "personas.update", false);
+    const write = await personaWrite(
+      env,
+      caller,
+      {
+        ...kept.change,
+        harness: current.harness,
+        secretSetId: current.secretSetId,
+        connectorIds: current.connectorIds,
+      },
+      "personas.update",
+      false,
+    );
     if (!write.ok) return write.response;
     const { harness: _fixed, secretSetId: _secretSet, connectorIds: _connectors, ...change } = write.value;
     return patchPersona(env, caller, current, "personas.update", change);
@@ -862,9 +873,10 @@ const handlePersonaFileUpload = async (request: Request, _url: URL, env: Env): P
   return json(
     PersonaFileUploadSchema.parse({
       ...body.value,
-      uploadUrl: await signerOf(env, env.R2_BUCKET_NAME, env.R2_ACCESS_KEY_ID, env.R2_SECRET_ACCESS_KEY).presign(
-        "PUT",
+      uploadUrl: await signerOf(env, env.R2_BUCKET_NAME, env.R2_ACCESS_KEY_ID, env.R2_SECRET_ACCESS_KEY).presignChecked(
         key,
+        body.value.digest,
+        body.value.sizeBytes,
         UPLOAD_TTL_SECONDS,
         new Date(now),
       ),
