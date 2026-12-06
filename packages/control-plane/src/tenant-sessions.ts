@@ -57,6 +57,7 @@ import {
   DISCONNECTED_FIX,
   disconnectedDetail,
   personaConnectorUses,
+  RECALL_CONNECTOR_NAME,
   releaseConnectorCredentials,
   sessionConnectorUses,
 } from "./connector-rows.ts";
@@ -549,7 +550,6 @@ const SNAPSHOT_SELECT = `SELECT * FROM (
   SELECT snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key, NULL, reason, detail, failed_at, created_at, created_at FROM snapshot_failures
 )`;
 
-const RECALL_CONNECTOR_NAME = "recall";
 const RECALL_TOKEN_VARIABLE = "CDE_CONNECTOR_RECALL";
 const RECALL_ENDPOINT_VARIABLE = "RECALL_ENDPOINT";
 const BOX_IDLE_SECONDS = 15 * 60;

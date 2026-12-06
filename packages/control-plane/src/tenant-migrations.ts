@@ -115,6 +115,7 @@ import tenant0108 from "../migrations/tenant/0108_host_reports_present.sql";
 import tenant0109 from "../migrations/tenant/0109_session_names.sql";
 import tenant0110 from "../migrations/tenant/0110_session_spine_items.sql";
 import tenant0111 from "../migrations/tenant/0111_welcome_holds.sql";
+import tenant0112 from "../migrations/tenant/0112_recall_webhooks.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -235,4 +236,5 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0109_session_names", sql: tenant0109 },
   { name: "0110_session_spine_items", sql: tenant0110 },
   { name: "0111_welcome_holds", sql: tenant0111 },
+  { name: "0112_recall_webhooks", sql: tenant0112 },
 ];

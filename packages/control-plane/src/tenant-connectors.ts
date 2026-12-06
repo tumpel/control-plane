@@ -5,7 +5,8 @@ import {
   type ConnectorStatusSchema,
   type SetStaticTokenResultSchema,
 } from "@tumpel/schemas";
-import type { z } from "zod";
+import { eq } from "drizzle-orm";
+import { z } from "zod";
 import {
   authorizeUrl,
   type Bundle,
@@ -23,8 +24,10 @@ import {
   type StateClaims,
   singleFlight,
 } from "./connector-oauth.ts";
-import { releaseConnectorCredentials } from "./connector-rows.ts";
+import { RECALL_CONNECTOR_NAME, releaseConnectorCredentials } from "./connector-rows.ts";
 import { sha256Hex } from "./crypto.ts";
+import { durableDb } from "./db/client.ts";
+import * as tenantSchema from "./db/tenant-schema.ts";
 import { seal, unseal } from "./envelope.ts";
 import { type Fetch, signState } from "./github.ts";
 import { keyStoreOf } from "./key-store.ts";
@@ -99,6 +102,8 @@ const credentialContext = (connectorId: string): string => `connector/${connecto
 const verifierContext = (connectorId: string): string => `connector/${connectorId}/verifier`;
 
 const RECONNECT = "an Owner authorizes the connector again with tumpel connector authorize";
+const RECALL_ACCOUNT_CONFLICT = "this connector belongs to another recall account; add a new connector";
+const RecallAccountSchema = z.object({ accountId: z.string() });
 
 const fetcher: Fetch = (url, init) => fetch(url, init);
 
@@ -283,6 +288,25 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
     return deleted === 0 ? { kind: "Changed" } : { kind: "Deleted" };
   }
 
+  private async recallAccountConflict(row: NameRow, accessToken: string): Promise<boolean> {
+    if (row.name !== RECALL_CONNECTOR_NAME) return false;
+    const { origin } = new URL(row.url);
+    const response = await fetcher(`${origin}/v2/me`, {
+      headers: { authorization: `Bearer ${accessToken}` },
+      redirect: "error",
+    });
+    if (!response.ok) throw new Error(`recall account check at ${origin} returned HTTP ${response.status}`);
+    const account = RecallAccountSchema.safeParse(await response.json());
+    if (!account.success) throw new Error(`recall account check at ${origin} returned no valid account id`);
+    const { recallWebhooks } = tenantSchema;
+    const webhook = durableDb(this.ctx.storage, tenantSchema)
+      .select({ origin: recallWebhooks.origin, accountId: recallWebhooks.accountId })
+      .from(recallWebhooks)
+      .where(eq(recallWebhooks.connectorId, row.connector_id))
+      .get();
+    return webhook !== undefined && (webhook.origin !== origin || webhook.accountId !== account.data.accountId);
+  }
+
   protected async setStaticToken(
     tenantId: string,
     connectorId: string,
@@ -293,6 +317,7 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
     const row = this.connectorRow(connectorId);
     if (row === null || row.auth !== "Static") return { kind: "NotFound" };
     const sealed = await seal(await this.dataKey(), value, credentialContext(connectorId));
+    if (await this.recallAccountConflict(row, value)) return { kind: "RecallAccountConflict" };
     const sql = this.ctx.storage.sql;
     const set = this.ctx.storage.transactionSync(() => {
       if (!this.advance(connectorId, updatedAt, now)) return false;
@@ -496,6 +521,10 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
       );
     }
     const sealed = await seal(await this.dataKey(), JSON.stringify(exchanged.bundle), credentialContext(connectorId));
+    const row = this.connectorRow(connectorId);
+    if (row !== null && (await this.recallAccountConflict(row, exchanged.bundle.accessToken))) {
+      return this.failConnectorAuthorization(connectorId, "RecallAccountConflict", RECALL_ACCOUNT_CONFLICT, now);
+    }
     const stored = Date.now();
     this.ctx.storage.transactionSync(() => {
       sql.exec(
