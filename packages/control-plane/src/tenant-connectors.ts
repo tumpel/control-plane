@@ -15,6 +15,7 @@ import {
   exchangeCode,
   needsRefresh,
   pkcePair,
+  REFRESH_MARGIN_MS,
   refreshBundle,
   register,
   STATE_PURPOSE,
@@ -564,9 +565,7 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
       )
       .toArray();
     if (grant === undefined) return { kind: "NoCredential", name };
-    const bundle = BundleSchema.parse(
-      JSON.parse(await unseal(await this.dataKey(), grant.bundle_sealed, credentialContext(connectorId), RECONNECT)),
-    );
+    const bundle = await this.grantBundle(connectorId, grant.bundle_sealed);
     if (!needsRefresh(bundle, now)) return this.served(bundle, name, now);
     if (bundle.kind !== "Refreshable")
       throw new Error(`connector ${connectorId} needs a refresh and holds no refresh token`);
@@ -592,6 +591,25 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
       grant.updated_at,
     );
     return this.served(refreshed.bundle, name, now);
+  }
+
+  protected async storedConnectorToken(connectorId: string, now: number): Promise<string | null> {
+    const [grant] = this.ctx.storage.sql
+      .exec<{ bundle_sealed: string }>(
+        "SELECT bundle_sealed FROM oauth_connector_grants WHERE connector_id = ?",
+        connectorId,
+      )
+      .toArray();
+    if (grant === undefined) return null;
+    const bundle = await this.grantBundle(connectorId, grant.bundle_sealed).catch(() => null);
+    if (bundle === null || bundle.expiresAt === null || bundle.expiresAt - now <= REFRESH_MARGIN_MS) return null;
+    return bundle.accessToken;
+  }
+
+  private async grantBundle(connectorId: string, sealed: string): Promise<Bundle> {
+    return BundleSchema.parse(
+      JSON.parse(await unseal(await this.dataKey(), sealed, credentialContext(connectorId), RECONNECT)),
+    );
   }
 
   private served(bundle: Bundle, name: string, now: number): ConnectorTokenServed {
