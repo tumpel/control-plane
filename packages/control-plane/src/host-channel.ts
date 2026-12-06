@@ -8,6 +8,7 @@ import { admit, type FrameWindow, openWindow, rateLimitDetail } from "./channel/
 import { HostLedger } from "./channel/ledger.ts";
 import type {
   BoxHold,
+  BoxOrder,
   ControlEnvelope,
   Frame,
   HostDiskFree,
@@ -189,7 +190,7 @@ export class HostChannel extends DurableObject<Env> {
       control.revoke(this.context(socket, host, null), "the tenant revoked this host");
   }
 
-  async welcome(holds: BoxHold[]): Promise<void> {
+  async welcome(holds: BoxHold[], orders: BoxOrder[]): Promise<void> {
     const host = this.host();
     const welcoming = this.ctx
       .getWebSockets()
@@ -197,7 +198,7 @@ export class HostChannel extends DurableObject<Env> {
     const [socket] = welcoming;
     if (host === null || socket === undefined || welcoming.length > 1)
       throw new Error(`holds reached a host object with ${welcoming.length} connections waiting for Welcome, not one`);
-    await control.welcome(holds, this.context(socket, host, this.attachment(socket)));
+    await control.welcome(holds, this.context(socket, host, this.attachment(socket)), orders);
   }
 
   private openSocket(): WebSocket | undefined {

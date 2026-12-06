@@ -3,6 +3,7 @@ import {
   acked,
   arrival,
   type BoxHold,
+  type BoxOrder,
   CHANNEL_PROTOCOL_NEWEST,
   type ControlEnvelope,
   type ControlMessage,
@@ -293,12 +294,27 @@ const hello = async (
   };
 };
 
-export const welcome = (holds: BoxHold[] | null, context: ControlContext): Promise<void> =>
+const boxOrderKey = (message: StoredControlMessage): string | null => {
+  if (message.type === "SnapshotRequest") return `${message.type}:${message.snapshotId}`;
+  if (message.type === "TurnCancel") return `${message.type}:${message.turnId}`;
+  if (message.type === "BoxTeardown") return `${message.type}:${message.boxId}`;
+  return null;
+};
+
+export const welcome = (holds: BoxHold[] | null, context: ControlContext, orders: BoxOrder[] = []): Promise<void> =>
   inSeqOrder(context, async () => {
     const connection = context.connection.load();
     if (connection.phase !== "Welcoming") throw new Error(`Welcome reached a connection in phase ${connection.phase}`);
-    const ledger = context.ledger.load();
+    const stored = context.ledger.load();
     const { protocolVersion, cursor } = connection;
+    let ledger = stored;
+    if (orders.length > 0) {
+      const queued = new Set(stored.unacked.map(({ message }) => boxOrderKey(message)));
+      for (const order of orders) {
+        if (!queued.has(boxOrderKey(order))) ledger = sequence<StoredControlMessage>(ledger, order, cursor).ledger;
+      }
+    }
+    if (ledger !== stored) context.ledger.save(ledger);
     const resent = await resend(ledger, cursor, async (stored) =>
       spokenAt(await prepare(stored, context), protocolVersion),
     );

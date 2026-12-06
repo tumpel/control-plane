@@ -135,6 +135,65 @@ test(`a channel ${ChannelProtocol.Version} Welcome names a cancelled turn the ho
   assert.equal(hold?.turn?.cancelPending, true);
 });
 
+test("Welcome sends each unanswered snapshot request, cancel and teardown once", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const { host, warm, running } = await holdingTwo(world, ChannelProtocol.Version);
+  for (const offer of [running, warm]) {
+    await world.call("stopSession", {
+      tenantId: TENANT_ID,
+      sessionId: offer.sessionId,
+      cancelledBy: "person",
+      now: Date.now(),
+    });
+  }
+  const snapshot = await host.next("SnapshotRequest");
+  const cancel = await host.next("TurnCancel");
+  const teardown = await host.next("BoxTeardown");
+  assert.equal(snapshot.boxId, running.boxId);
+  assert.equal(cancel.turnId, running.turnId);
+  assert.equal(teardown.boxId, warm.boxId);
+
+  const carried = host.carried();
+  const replayed = await world.reconnect(host, { carried: { ...carried, received: carried.received - 3 } });
+  replayed.quiet();
+  await world.settle();
+  for (const order of [cancel, snapshot, teardown]) {
+    assert.deepEqual(replayed.received(order.type), [order]);
+    replayed.take(order.type);
+  }
+
+  await replayed.beats();
+  const back = await world.reconnect(replayed);
+  back.quiet();
+  await world.settle();
+  for (const order of [cancel, snapshot, teardown]) assert.deepEqual(back.received(order.type), [order]);
+
+  await back.says({ type: "BoxGone", sessionId: running.sessionId, boxId: running.boxId });
+  assert.equal((await world.session(running.sessionId)).state, "Stopped");
+  assert.equal(reasonOf(await world.turn(running.turnId)), "Cancelled");
+  const failure = world
+    .tenantSql()
+    .exec("SELECT reason FROM snapshot_failures WHERE snapshot_id = ?", snapshot.snapshotId);
+  assert.equal(failure.one().reason, "BoxNotFound");
+});
+
+test("unsolicited BoxGone after Welcome releases an idle box and fails a running turn", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const { host, warm, running } = await holdingTwo(world, ChannelProtocol.Version);
+  const back = await world.reconnect(host);
+  back.quiet();
+  assert.equal(back.holdsWelcomed()?.length, 2);
+
+  await back.says({ type: "BoxGone", sessionId: warm.sessionId, boxId: warm.boxId });
+  await back.says({ type: "BoxGone", sessionId: running.sessionId, boxId: running.boxId });
+  assert.equal((await world.session(warm.sessionId)).state, "Stopped");
+  assert.equal((await world.turn(warm.turnId)).state, "Completed");
+  assert.equal((await world.session(running.sessionId)).state, "Stopped");
+  assert.equal(reasonOf(await world.turn(running.turnId)), "BoxLost");
+});
+
 test(`a later heartbeat on channel ${ChannelProtocol.Version} fails a turn it leaves out HostDropped, box or not`, async (t) => {
   const world = await World.open();
   t.after(() => world.close());

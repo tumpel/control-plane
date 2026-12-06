@@ -39,6 +39,7 @@ import { HOLDS_CHANNEL_PROTOCOL } from "./channel/control.ts";
 import type {
   BootImage,
   BoxHold,
+  BoxOrder,
   DispatchConnector,
   HostDiskFree,
   HostMessage,
@@ -2084,7 +2085,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         holds: welcoming ? this.holdsOn(hostId) : null,
       };
     });
-    if (holds !== null) await this.host(hostId).welcome(holds);
+    if (holds !== null) await this.host(hostId).welcome(holds, await this.welcomeOrders(hostId, holds));
     await this.dropTurns(tenantId, hostId, dropped, report.now);
     if (freed) await this.offerHeld(tenantId, null);
   }
@@ -2139,6 +2140,30 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private welcomeBeat(hostId: string): boolean {
     return this.ctx.storage.sql.exec("DELETE FROM host_welcomes WHERE host_id = ?", hostId).rowsWritten > 0;
+  }
+
+  private welcomeOrders(hostId: string, holds: BoxHold[]): Promise<BoxOrder[]> {
+    const orders: (BoxOrder | Promise<BoxOrder>)[] = [];
+    for (const { sessionId, boxId } of holds) {
+      const requests = this.boxSnapshotRequests(sessionId, boxId);
+      for (const request of requests) orders.push(this.snapshotOrder(request, request.created_at));
+      const cancels = this.ctx.storage.sql
+        .exec<{ turn_id: string }>(
+          `SELECT t.turn_id FROM turn_cancels c JOIN turns t ON t.turn_id = c.turn_id
+           WHERE t.session_id = ? AND t.box_id = ? AND t.host_id = ? ORDER BY t.created_at, t.turn_id`,
+          sessionId,
+          boxId,
+          hostId,
+        )
+        .toArray();
+      for (const { turn_id } of cancels) orders.push({ type: "TurnCancel", turnId: turn_id });
+
+      if (requests.length > 0 || this.sessionRow(sessionId)?.state !== "Stopping") continue;
+      const latest = this.latestTurn(sessionId, null);
+      if (latest !== null && this.hasSnapshot(sessionId, latest.turn_id))
+        orders.push({ type: "BoxTeardown", sessionId, boxId });
+    }
+    return Promise.all(orders);
   }
 
   private async loseBoxes(tenantId: string, hostId: string, turnIds: string[], now: number): Promise<void> {
@@ -3214,15 +3239,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
       )
       .toArray();
     if (pending !== undefined) return;
+    if (this.hasSnapshot(session.session_id, latest.turn_id)) return this.teardown(session);
+    return this.requestSnapshot(tenantId, session, latest);
+  }
+
+  private hasSnapshot(sessionId: string, turnId: string): boolean {
     const [held] = this.ctx.storage.sql
       .exec<{ snapshot_id: string }>(
         "SELECT snapshot_id FROM snapshots WHERE session_id = ? AND turn_id = ? LIMIT 1",
-        session.session_id,
-        latest.turn_id,
+        sessionId,
+        turnId,
       )
       .toArray();
-    if (held !== undefined) return this.teardown(session);
-    return this.requestSnapshot(tenantId, session, latest);
+    return held !== undefined;
   }
 
   private async teardown(session: SessionRow): Promise<void> {
@@ -3254,51 +3283,49 @@ export abstract class TenantSessions extends DurableObject<Env> {
         message.boxId,
       );
     if (session.box_id !== message.boxId) return null;
-    if (message.type === "BoxGone" && session.state === "Running") {
-      await this.boxGoneUnderTurn(tenantId, hostId, session);
-      await this.evictionSettled(tenantId, session.session_id);
-      return null;
-    }
-    if (message.type === "BoxGone" && session.state === "Idle") {
-      this.setSessionState(session.session_id, "Stopped", Date.now());
-      await this.evictionSettled(tenantId, session.session_id);
+    if (message.type === "BoxGone") {
+      if (["Starting", "Running", "Idle", "Stopping"].includes(session.state))
+        await this.boxGone(tenantId, hostId, session);
       return null;
     }
     if (session.state !== "Stopping") return null;
-    if (message.type === "BoxGone") {
-      this.setSessionState(session.session_id, "Stopped", Date.now());
-      await this.evictionSettled(tenantId, session.session_id);
-      return null;
-    }
     this.recordStopFailure(session.session_id, message.reason, message.detail, message.failedAt);
     await this.returnToIdle(tenantId, session.session_id);
     return null;
   }
 
-  private async boxGoneUnderTurn(tenantId: string, hostId: string, session: SessionRow): Promise<void> {
-    const sql = this.ctx.storage.sql;
-    const requests = sql
-      .exec<SnapshotRequestRow>(
-        "SELECT snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key FROM snapshot_requests WHERE session_id = ? AND box_id = ?",
-        session.session_id,
-        session.box_id,
+  private boxSnapshotRequests(sessionId: string, boxId: string): (SnapshotRequestRow & { created_at: number })[] {
+    return this.ctx.storage.sql
+      .exec<SnapshotRequestRow & { created_at: number }>(
+        "SELECT snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key, created_at FROM snapshot_requests WHERE session_id = ? AND box_id = ?",
+        sessionId,
+        boxId,
       )
       .toArray();
-    const unasked = sql
+  }
+
+  private async boxGone(tenantId: string, hostId: string, session: SessionRow): Promise<void> {
+    const requests = this.boxSnapshotRequests(session.session_id, session.box_id);
+    const unasked = this.ctx.storage.sql
       .exec<{ turn_id: string }>(
-        `SELECT turn_id FROM turns WHERE session_id = ? AND box_id = ? AND state = 'Running'
+        `SELECT turn_id FROM turns t WHERE session_id = ? AND box_id = ? AND ${DISPATCHED("t")}
           AND turn_id NOT IN (SELECT turn_id FROM snapshot_requests)`,
         session.session_id,
         session.box_id,
       )
       .toArray();
-    if (requests.length === 0 && unasked.length === 0) return;
-    const host = await this.hostName(tenantId, hostId);
-    const detail = `host ${host} answered BoxGone for box ${session.box_id} while the session was Running, so the box and the work it held since the last snapshot are gone`;
     const now = Date.now();
-    await this.snapshotsGone(tenantId, requests, detail, "Stopped", now);
-    for (const { turn_id } of unasked)
-      await this.failTurn(tenantId, turn_id, "BoxLost", `${detail}; send the turn again`, iso(now), "Stopped");
+    if (requests.length > 0 || unasked.length > 0) {
+      const host = await this.hostName(tenantId, hostId);
+      const detail = `host ${host} answered BoxGone for box ${session.box_id} while the session was ${session.state}, so the box and the work it held since the last snapshot are gone`;
+      await this.snapshotsGone(tenantId, requests, detail, "Stopped", now);
+      for (const { turn_id } of unasked)
+        await this.failTurn(tenantId, turn_id, "BoxLost", `${detail}; send the turn again`, iso(now), "Stopped");
+    }
+    const current = this.sessionRow(session.session_id);
+    if (current?.box_id !== session.box_id || current.host_id !== hostId || current.state === "Archived") return;
+    if (current.state !== "Stopped") this.setSessionState(session.session_id, "Stopped", now);
+    await this.evictionSettled(tenantId, session.session_id);
   }
 
   private async snapshotsGone(
@@ -3309,11 +3336,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     now: number,
   ): Promise<void> {
     for (const request of requests) {
-      this.recordSnapshotFailure(request, "BoxNotFound", detail, iso(now));
+      if (!this.recordSnapshotFailure(request, "BoxNotFound", detail, iso(now))) continue;
       await this.snapshotNotStored(tenantId, request, detail, sessionState);
       const session = this.sessionRow(request.session_id);
       if (session === null) continue;
-      if (session.state === "Stopping") await this.returnToIdle(tenantId, session.session_id);
+      if (session.state === "Stopping" && sessionState === "Idle")
+        await this.returnToIdle(tenantId, session.session_id);
       await this.prebuildUnstored(session, detail);
     }
   }
@@ -4496,24 +4524,43 @@ export abstract class TenantSessions extends DurableObject<Env> {
       storageKey,
       now,
     );
+    await this.host(session.host_id).send(
+      await this.snapshotOrder(
+        {
+          snapshot_id: snapshotId,
+          session_id: session.session_id,
+          box_id: session.box_id,
+          turn_id: turn.turn_id,
+          snapshot_seq: snapshotSeq,
+          storage_key: storageKey,
+        },
+        now,
+      ),
+    );
+  }
+
+  private async snapshotOrder(
+    request: SnapshotRequestRow,
+    createdAt: number,
+  ): Promise<Extract<BoxOrder, { type: "SnapshotRequest" }>> {
     const deadlineSeconds = settingsOf(this.env).snapshotDeadlineSeconds;
     const uploadUrl = await signerOf(
       this.env,
       this.env.R2_BUCKET_NAME,
       this.env.R2_ACCESS_KEY_ID,
       this.env.R2_SECRET_ACCESS_KEY,
-    ).presign("PUT", storageKey, deadlineSeconds, new Date(now));
-    await this.host(session.host_id).send({
+    ).presign("PUT", request.storage_key, deadlineSeconds, new Date(createdAt));
+    return {
       type: "SnapshotRequest",
-      snapshotId,
-      sessionId: session.session_id,
-      boxId: session.box_id,
-      turnId: turn.turn_id,
-      snapshotSeq,
-      storageKey,
+      snapshotId: request.snapshot_id,
+      sessionId: request.session_id,
+      boxId: request.box_id,
+      turnId: request.turn_id,
+      snapshotSeq: request.snapshot_seq,
+      storageKey: request.storage_key,
       uploadUrl,
-      uploadExpiresAt: iso(now + deadlineSeconds * 1000),
-    });
+      uploadExpiresAt: iso(this.uploadExpiresAt(createdAt)),
+    };
   }
 
   private async snapshotChecked(
