@@ -2517,31 +2517,32 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private insertNamedSession(session: SessionRow): void {
     for (let draw = 0; draw < SESSION_NAME_DRAWS; draw++) {
-      const { rowsWritten } = this.ctx.storage.sql.exec(
-        `INSERT INTO sessions (session_id, name, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state, last_line_seq, endpoint, box_disk_mib, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (name) WHERE state != 'Archived' DO NOTHING`,
-        session.session_id,
-        drawSessionName(),
-        session.principal_id,
-        session.host_id,
-        session.box_id,
-        session.persona_id,
-        session.repository,
-        session.harness,
-        session.harness_version,
-        session.model,
-        session.state,
-        session.last_line_seq,
-        session.endpoint,
-        session.box_disk_mib,
-        session.created_at,
-        session.updated_at,
-      );
-      if (rowsWritten > 0) return;
+      if (this.insertSession(session, drawSessionName()) > 0) return;
     }
-    throw new Error(
-      `each of ${SESSION_NAME_DRAWS} names drawn for session ${session.session_id} belongs to another of the tenant's sessions that is not archived; archive the sessions you no longer need, then start again`,
-    );
+    this.insertSession(session, null);
+  }
+
+  private insertSession(session: SessionRow, name: string | null): number {
+    return this.ctx.storage.sql.exec(
+      `INSERT INTO sessions (session_id, name, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state, last_line_seq, endpoint, box_disk_mib, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (name) WHERE state != 'Archived' DO NOTHING`,
+      session.session_id,
+      name,
+      session.principal_id,
+      session.host_id,
+      session.box_id,
+      session.persona_id,
+      session.repository,
+      session.harness,
+      session.harness_version,
+      session.model,
+      session.state,
+      session.last_line_seq,
+      session.endpoint,
+      session.box_disk_mib,
+      session.created_at,
+      session.updated_at,
+    ).rowsWritten;
   }
 
   private recordProgress(sessionId: string): void {

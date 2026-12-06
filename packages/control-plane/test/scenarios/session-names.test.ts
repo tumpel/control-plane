@@ -113,7 +113,7 @@ test("a session name behind a byte order mark is refused 400 and does not reach 
   );
 });
 
-test("a start whose drawn name a session holds draws again, an archive frees the name, and ten taken draws refuse the start", async (t) => {
+test("a start whose drawn name a session holds draws again, an archive frees the name, and ten taken draws start the session unnamed", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -136,13 +136,12 @@ test("a start whose drawn name a session holds draws again, an archive frees the
     t,
     Array.from({ length: 20 }, () => 0),
   );
-  const sessions = (): unknown => world.tenantSql().exec("SELECT COUNT(*) AS count FROM sessions").one().count;
-  const before = sessions();
-  await assert.rejects(
-    world.tryStartSession({ prompt: "no name left", tags: [] }),
-    /each of 10 names drawn for session/,
-  );
-  assert.equal(sessions(), before);
+  const unnamed = await world.startSession({ prompt: "no name left", tags: [] });
+  assert.equal(unnamed.name, undefined);
+  const byId = await read(world, unnamed.sessionId);
+  assert.equal(byId.status, 200);
+  const unnamedRead = SessionSchema.parse(await byId.json());
+  assert.deepEqual([unnamedRead.sessionId, unnamedRead.name], [unnamed.sessionId, undefined]);
 
   const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${holder.sessionId}/archive`);
   assert.equal(archived.status, 200, await archived.clone().text());
