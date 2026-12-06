@@ -174,7 +174,7 @@ export interface IssuerEnv {
 export const issuerOf = (env: IssuerEnv): ReturnType<typeof d1Issuer> => {
   if (!env.ISSUER_HOSTNAME) {
     throw new Error(
-      "ISSUER_HOSTNAME is not set; npm run deploy sets it from the issuer_hostname output of packages/control-plane/infra",
+      "ISSUER_HOSTNAME is not set; set it from the issuer_hostname output of the tumpel/infra repository",
     );
   }
   return d1Issuer(env.DB, keyStoreOf(env), `https://${env.ISSUER_HOSTNAME}`, Date.now);

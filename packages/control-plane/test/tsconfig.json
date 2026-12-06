@@ -1,7 +1,7 @@
 {
   "compilerOptions": {
     "target": "es2023",
-    "lib": ["es2023", "es2024.string", "dom"],
+    "lib": ["es2023", "es2024.string", "es2024.promise", "dom"],
     "module": "nodenext",
     "moduleResolution": "nodenext",
     "strict": true,

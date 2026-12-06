@@ -11,7 +11,6 @@ import {
   releaseNeedsUpdate,
   verifyDashboardProvenance,
 } from "./dashboard-release.mjs";
-import { dispatchDeploy } from "./dispatch-deploy.mjs";
 import { exactChecks, githubApi } from "./release-github.mjs";
 
 test("published dashboard tags resolve to the checked main commit even when target_commitish is main", () => {
@@ -123,69 +122,18 @@ test("authentication and transport errors abort provenance verification", async 
   }
 });
 
-test("empty secrets skip both entry points despite other token variables", async () => {
-  const notices = [];
-  assert.deepEqual(await dispatchDeploy({ token: "", notice: (line) => notices.push(line) }), { status: "skipped" });
-  assert.equal(notices.length, 1);
-  for (const script of ["update-dashboard", "dispatch-deploy"]) {
-    const output = execFileSync("npm", ["run", `release:${script}`], {
-      encoding: "utf8",
-      env: {
-        ...process.env,
-        CONTROL_PLANE_UPDATE_TOKEN: "",
-        DEPLOY_DISPATCH_TOKEN: "",
-        GITHUB_TOKEN: "must-not-be-used",
-        GH_TOKEN: "must-not-be-used",
-        GITHUB_EVENT_PATH: "/does-not-exist",
-      },
-    });
-    assert.match(output, /::notice::.*is empty; skipping/);
-  }
-});
-
-test("deploy dispatch requires a completed successful checks run and carries its main push SHA", async () => {
-  const sha = "2".repeat(40);
-  const run = {
-    name: "checks",
-    event: "push",
-    head_branch: "main",
-    head_sha: sha,
-    status: "completed",
-    conclusion: "success",
-  };
-  const writes = [];
-  const github = async (path, options) => writes.push({ path, ...options });
-  assert.deepEqual(await dispatchDeploy({ token: "test-dispatch", event: "workflow_run", run, github }), {
-    status: "dispatched",
-  });
-  assert.deepEqual(writes, [
-    {
-      path: "/repos/tumpel/deploy/dispatches",
-      method: "POST",
-      body: {
-        event_type: "component-released",
-        client_payload: { component: "control-plane", repository: "tumpel/control-plane", sha },
-      },
+test("an empty dashboard update secret skips despite other token variables", () => {
+  const output = execFileSync("npm", ["run", "release:update-dashboard"], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      CONTROL_PLANE_UPDATE_TOKEN: "",
+      GITHUB_TOKEN: "must-not-be-used",
+      GH_TOKEN: "must-not-be-used",
+      GITHUB_EVENT_PATH: "/does-not-exist",
     },
-  ]);
-  for (const change of [
-    { name: "other" },
-    { event: "pull_request" },
-    { head_branch: "feature" },
-    { head_sha: "short" },
-    { status: "in_progress", conclusion: null },
-    { conclusion: "failure" },
-    { conclusion: "cancelled" },
-  ])
-    await assert.rejects(
-      dispatchDeploy({ token: "test-dispatch", event: "workflow_run", run: { ...run, ...change }, github }),
-      /requires completed successful checks/,
-    );
-  await assert.rejects(
-    dispatchDeploy({ token: "test-dispatch", event: "push", run, github }),
-    /requires completed successful checks/,
-  );
-  assert.equal(writes.length, 1);
+  });
+  assert.match(output, /::notice::CONTROL_PLANE_UPDATE_TOKEN is empty; skipping/);
 });
 
 test("the lock must name both exact published URLs and verified tarball integrities", () => {

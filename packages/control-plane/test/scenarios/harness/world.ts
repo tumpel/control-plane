@@ -5,7 +5,7 @@ import { mock } from "node:test";
 import {
   DeviceAuthorizationSchema,
   DeviceTokenSchema,
-  HostRecordSchema,
+  EnrolledHostSchema,
   MintedEnrolmentTokenSchema,
   type RecordStartRefusalInputSchema,
   SessionSchema,
@@ -33,6 +33,7 @@ import {
   R2Bucket,
   RateLimiter,
   Runtime,
+  type ServerSocket,
   type SqlStorage,
   type Storage,
 } from "./runtime.ts";
@@ -352,6 +353,14 @@ export class World {
   async tick(ms: number): Promise<void> {
     mock.timers.tick(ms);
     await this.settle();
+    for (const { object, ctx } of this.hostChannels.instances.values()) {
+      const at = ctx.storage.alarmAt;
+      if (at === null || at > Date.now()) continue;
+      ctx.storage.alarmAt = null;
+      await ctx.unblocked();
+      await (object as unknown as { alarm(): Promise<void> }).alarm();
+      await this.settle();
+    }
   }
 
   until<T>(what: string, read: () => Promise<T> | T, done: (value: T) => boolean): Promise<T> {
@@ -382,6 +391,12 @@ export class World {
     const held = this.hostChannels.instances.get(hostId);
     if (held === undefined) throw new Error(`host ${hostId} has no channel Durable Object yet`);
     return held.object;
+  }
+
+  hostChannelSockets(hostId: string): ServerSocket[] {
+    const held = this.hostChannels.instances.get(hostId);
+    if (held === undefined) throw new Error(`host ${hostId} has no channel Durable Object yet`);
+    return held.ctx.getWebSockets();
   }
 
   hibernateHostChannel(hostId: string): void {
@@ -422,6 +437,7 @@ export class World {
     member: Member,
     name: string,
     key = hostKey(),
+    architecture: "Amd64" | "Arm64" = "Amd64",
   ): Promise<{ hostId: string; key: ReturnType<typeof hostKey> }> {
     const minted = await this.fetch(member, "POST", "/v1/enrolment-tokens", JSON.stringify({ expiresInSeconds: 600 }));
     if (minted.status !== 200)
@@ -433,7 +449,7 @@ export class World {
       body: JSON.stringify({
         enrolmentToken: token,
         name,
-        architecture: "Amd64",
+        architecture,
         cpuCount: 8,
         memoryBytes: 32 * 1024 ** 3,
         publicKey: key.publicKey,
@@ -441,7 +457,7 @@ export class World {
       }),
     });
     if (enrolled.status !== 200) throw new Error(`enrolling answered ${enrolled.status}: ${await enrolled.text()}`);
-    return { hostId: HostRecordSchema.parse(await enrolled.json()).hostId, key };
+    return { hostId: EnrolledHostSchema.parse(await enrolled.json()).hostId, key };
   }
 
   async connect(
@@ -469,8 +485,9 @@ export class World {
     member: Member,
     name: string,
     options: Partial<Omit<SupervisorOptions, "store">> = {},
+    architecture: "Amd64" | "Arm64" = "Amd64",
   ): Promise<Supervisor> {
-    const { hostId, key } = await this.enrol(member, name);
+    const { hostId, key } = await this.enrol(member, name, hostKey(), architecture);
     const supervisor = await this.connect(hostId, key, options);
     await this.until(
       `host ${hostId} reporting to its tenant`,
@@ -627,7 +644,7 @@ export class World {
     });
   }
 
-  async sendTurn(sessionId: string, prompt: string): Promise<{ turnId: string }> {
+  async sendTurn(sessionId: string, prompt: string, goal?: string): Promise<{ turnId: string }> {
     const listHosts = await imported<(env: unknown, tenantId: string) => Promise<HostRecord[]>>(
       "hosts.ts",
       "listHostRecords",
@@ -636,7 +653,7 @@ export class World {
       await this.call("sendTurn", {
         tenantId: TENANT_ID,
         sessionId,
-        send: { prompt },
+        send: goal === undefined ? { prompt } : { prompt, goal },
         caller: { kind: "Person", principalId: PRINCIPAL_ID },
         hosts: await listHosts(this.env, TENANT_ID),
         now: Date.now(),
@@ -685,6 +702,10 @@ export class World {
 
   tenantSteps(): TenantSteps {
     return this.tenants.instance(TENANT_ID).object as TenantSteps;
+  }
+
+  tenantMetrics(): { record(batch: unknown): void } {
+    return (this.env.TENANT_METRICS as Namespace<{ record(batch: unknown): void }>).instance(TENANT_ID).object;
   }
 
   tenantSql(): SqlStorage {

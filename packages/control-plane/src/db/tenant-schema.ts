@@ -146,6 +146,14 @@ export const harnessPins = sqliteTable("harness_pins", {
   updatedAt: integer("updated_at").notNull(),
 });
 
+export const hostDiskFree = sqliteTable("host_disk_free", {
+  hostId: text("host_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => hostReports.hostId, { onDelete: "cascade" }),
+  diskAvailableMib: integer("disk_available_mib").notNull(),
+  diskFloorMib: integer("disk_floor_mib").notNull(),
+});
+
 export const hostReports = sqliteTable("host_reports", {
   hostId: text("host_id").primaryKey(),
   boxCapacity: integer("box_capacity").notNull(),
@@ -159,6 +167,7 @@ export const hostReports = sqliteTable("host_reports", {
   heardAt: integer("heard_at").notNull(),
   createdAt: integer("created_at").notNull(),
   reportedHealth: text("reported_health").notNull().default(sql`'Healthy'`),
+  present: integer("present").notNull().default(sql`0`),
 });
 
 export const oauthConnectorGrants = sqliteTable("oauth_connector_grants", {
@@ -708,14 +717,41 @@ export const subscriptionRequestedPauses = sqliteTable("subscription_requested_p
 export const subscriptionRoomSignals = sqliteTable("subscription_room_signals", {
   subscriptionId: text("subscription_id")
     .primaryKey()
-    .references((): AnySQLiteColumn => subscriptionRoomWaits.subscriptionId, { onDelete: "cascade" }),
+    .references((): AnySQLiteColumn => subscriptions.subscriptionId, { onDelete: "cascade" }),
   signalEventId: integer("signal_event_id").notNull(),
 });
+
+export const subscriptionRoomWaitHosts = sqliteTable(
+  "subscription_room_wait_hosts",
+  {
+    subscriptionId: text("subscription_id")
+      .notNull()
+      .references((): AnySQLiteColumn => subscriptionRoomWaits.subscriptionId, { onDelete: "cascade" }),
+    hostId: text("host_id").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.subscriptionId, table.hostId] })],
+);
+
+export const subscriptionRoomWaitSizes = sqliteTable(
+  "subscription_room_wait_sizes",
+  {
+    subscriptionId: text("subscription_id")
+      .notNull()
+      .references((): AnySQLiteColumn => subscriptionRoomWaits.subscriptionId, { onDelete: "cascade" }),
+    architecture: text("architecture").notNull(),
+    boxMemoryMib: integer("box_memory_mib").notNull(),
+    boxDiskMib: integer("box_disk_mib").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.subscriptionId, table.architecture, table.boxMemoryMib, table.boxDiskMib] }),
+  ],
+);
 
 export const subscriptionRoomWaits = sqliteTable("subscription_room_waits", {
   subscriptionId: text("subscription_id")
     .primaryKey()
     .references((): AnySQLiteColumn => subscriptions.subscriptionId, { onDelete: "cascade" }),
+  sized: integer("sized").notNull().default(sql`0`),
 });
 
 export const subscriptionStartsRefusedPauses = sqliteTable("subscription_starts_refused_pauses", {
@@ -833,6 +869,20 @@ export const turnFailures = sqliteTable("turn_failures", {
   failedAt: text("failed_at").notNull(),
   createdAt: integer("created_at").notNull(),
 });
+
+export const turnFolds = sqliteTable(
+  "turn_folds",
+  {
+    turnId: text("turn_id")
+      .notNull()
+      .primaryKey()
+      .references((): AnySQLiteColumn => turns.turnId, { onDelete: "cascade" }),
+    headTurnId: text("head_turn_id")
+      .notNull()
+      .references((): AnySQLiteColumn => turns.turnId, { onDelete: "cascade" }),
+  },
+  (table) => [index("turn_folds_head").on(table.headTurnId)],
+);
 
 export const turnFullImages = sqliteTable("turn_full_images", {
   turnId: text("turn_id")

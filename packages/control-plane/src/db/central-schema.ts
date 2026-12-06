@@ -165,6 +165,8 @@ export const hosts = sqliteTable(
     updatedAt: integer("updated_at").notNull(),
     labels: text("labels").notNull().default(sql`'[]'`),
     health: text("health").notNull().default(sql`'Healthy'`),
+    memoryOversubscriptionPercent: integer("memory_oversubscription_percent").notNull().default(sql`25`),
+    diskOversubscriptionPercent: integer("disk_oversubscription_percent").notNull().default(sql`100`),
   },
   (table) => [index("hosts_by_tenant").on(table.tenantId, table.createdAt)],
 );
@@ -249,6 +251,13 @@ export const oauthCodes = sqliteTable(
     index("oauth_codes_by_membership").on(table.tenantId, table.principalId),
   ],
 );
+
+export const oauthRefreshRotations = sqliteTable("oauth_refresh_rotations", {
+  parentSha256: text("parent_sha256")
+    .primaryKey()
+    .references((): AnySQLiteColumn => oauthTokens.tokenSha256, { onDelete: "cascade" }),
+  nonce: text("nonce").notNull(),
+});
 
 export const oauthRequests = sqliteTable("oauth_requests", {
   requestId: text("request_id").primaryKey(),

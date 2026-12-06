@@ -25,7 +25,7 @@ const foremanBusyOnFullHost = async (t: TestContext) => {
 
 const refusalOf = (foreman: { sessionId: string; personaId: string; model: string }, turnId: string) => ({
   tenantId: TENANT_ID,
-  refusal: { code: "PoolExhausted", detail: "The host has no room." },
+  refusal: { code: "NoCredential", detail: "The persona has no credential." },
   caller: { kind: "Turn", sessionId: foreman.sessionId, turnId },
   personaId: foreman.personaId,
   model: foreman.model,
@@ -52,7 +52,7 @@ test("a busy Foreman queues one delivery on a refusal and writes only the event 
   const initialRows = events();
   const initialMeter = world.tenantRowsWritten();
   assert.deepEqual(await world.call("recordStartRefusal", input), { kind: "Recorded" });
-  assert.equal(world.tenantRowsWritten() - initialMeter, 13);
+  assert.equal(world.tenantRowsWritten() - initialMeter, 11);
   assert.equal(events() - initialRows, 1);
   assert.equal(deliveries(), 1);
   assert.equal(host.holds("TurnOffer"), false);
@@ -96,7 +96,7 @@ test("a refusal delivery keeps its prompt and cursor across a host retry and a r
   await host.finishes(foremanTurn);
   const first = host.takeOffer();
   assert.equal(first.sessionId, foreman.sessionId);
-  assert.match(first.prompt, /"code":"PoolExhausted"/);
+  assert.match(first.prompt, /"code":"NoCredential"/);
   const cursorAfterCompose = (await world.subscription(subscription.subscriptionId)).cursorEventId;
   assert.equal(cursorAfterCompose, subscription.cursorEventId);
 
@@ -122,8 +122,8 @@ test("a refusal delivery keeps its prompt and cursor across a host retry and a r
       .one();
   const claimBefore = world.tenantRowsWritten();
   await host.claims(retried);
-  assert.equal(world.tenantRowsWritten() - claimBefore, 10);
-  assert.deepEqual({ ...state() }, { cursor_event_id: refusalId, start_refusals_in_a_row: 1 });
+  assert.equal(world.tenantRowsWritten() - claimBefore, 9);
+  assert.deepEqual({ ...state() }, { cursor_event_id: cursorAfterCompose, start_refusals_in_a_row: 1 });
 
   await host.says({
     type: "TurnFailed",
@@ -136,6 +136,8 @@ test("a refusal delivery keeps its prompt and cursor across a host retry and a r
   const repeatBefore = world.tenantRowsWritten();
   await host.claims(retried);
   assert.equal(world.tenantRowsWritten() - repeatBefore, 9);
+  assert.deepEqual({ ...state() }, { cursor_event_id: cursorAfterCompose, start_refusals_in_a_row: 1 });
+  await host.finishes(retried);
   assert.deepEqual({ ...state() }, { cursor_event_id: refusalId, start_refusals_in_a_row: 1 });
 });
 
@@ -183,7 +185,8 @@ test("refusal routing uses refused tags and an unmatched refusal counts nothing"
     .one().event_id;
   const claimBefore = world.tenantRowsWritten();
   await host.claims(ordinary);
-  assert.equal(world.tenantRowsWritten() - claimBefore, 10);
+  assert.equal(world.tenantRowsWritten() - claimBefore, 9);
+  await host.finishes(ordinary);
   const state = sql
     .exec(
       "SELECT cursor_event_id, start_refusals_in_a_row FROM subscriptions WHERE subscription_id = ?",

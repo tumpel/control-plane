@@ -280,16 +280,21 @@ test("the proof's service token consents, PKCE refuses a wrong verifier, and the
     assert.equal(whoami.tenant.name, "Tumpel proof");
   }
 
+  const third = OAuthTokenSchema.parse(
+    await (
+      await token({ grant_type: "refresh_token", client_id: client.client_id, refresh_token: second.refresh_token })
+    ).json(),
+  );
   const replay = await token({
     grant_type: "refresh_token",
     client_id: client.client_id,
     refresh_token: first.refresh_token,
   });
   assert.equal(await oauthErrorOf(replay), "invalid_grant");
-  assert.equal((await mcp(second.access_token, 6, "tools/list")).status, 401);
+  assert.equal((await mcp(third.access_token, 6, "tools/list")).status, 401);
   assert.equal(
     await oauthErrorOf(
-      await token({ grant_type: "refresh_token", client_id: client.client_id, refresh_token: second.refresh_token }),
+      await token({ grant_type: "refresh_token", client_id: client.client_id, refresh_token: third.refresh_token }),
     ),
     "invalid_grant",
   );
@@ -467,12 +472,13 @@ test("an Origin outside the allow-list gets no access-control-allow-origin, the 
     const answered = await call("/v1/whoami", { method, headers: { origin: "https://app.elsewhere.test" } });
     assert.equal(answered.headers.get("access-control-allow-origin"), null, method);
   }
-  const preflight = await call("/v1/hosts", {
+  const preflight = await call("/v1/hosts/any-host", {
     method: "OPTIONS",
-    headers: { origin: DASHBOARD, "access-control-request-method": "GET" },
+    headers: { origin: DASHBOARD, "access-control-request-method": "PATCH" },
   });
   assert.equal(preflight.status, 204);
   assert.equal(preflight.headers.get("access-control-allow-origin"), DASHBOARD);
+  assert.ok(preflight.headers.get("access-control-allow-methods")?.split(", ").includes("PATCH"));
 });
 
 test("a consent error still names the client whose request expired, and stays generic when the request is gone", async () => {

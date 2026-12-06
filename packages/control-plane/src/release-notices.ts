@@ -9,7 +9,7 @@ const keyOf = (body: unknown): string => {
   const parsed = ObjectEventSchema.safeParse(body);
   if (!parsed.success) {
     throw new Error(
-      `a release bucket event carries no object key: ${JSON.stringify(body)}; check the event notification of the release bucket in packages/control-plane/infra`,
+      `a release bucket event carries no object key: ${JSON.stringify(body)}; check the event notification of the release bucket in the tumpel/infra repository`,
     );
   }
   return parsed.data.object.key;

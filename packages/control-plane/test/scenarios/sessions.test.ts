@@ -1306,7 +1306,7 @@ suite("sessions", () => {
     const small = await signIn("Gemini 1 KB", credsFile(1024));
     const value = credsFile(9 * 1024);
     const large = await signIn("Gemini 9 KB", value);
-    assert.equal(small.written, 23);
+    assert.equal(small.written, 24);
     assert.equal(large.written, small.written, "a setup writes the same rows whatever the file size");
 
     const persona = await postJson(
@@ -2043,7 +2043,7 @@ suite("sessions", () => {
     assert.equal((await tool("tumpel_turn_failure", { turnId }, TurnFailureSchema)).reason, "Cancelled");
   });
 
-  test("turns sent while a turn runs wait Offered and start in send order, each when the turn before it ends", async () => {
+  test("turns sent while a turn runs wait Offered and go out as one turn, in send order, when the turn before them ends", async () => {
     const { host, tool, sessionStart } = await tenant();
     const started = await tool(
       "tumpel_session_start",
@@ -2072,23 +2072,16 @@ suite("sessions", () => {
       failedAt: new Date().toISOString(),
     });
     const secondOffer = await host.next("TurnOffer");
-    assert.deepEqual([secondOffer.turnId, secondOffer.boxId], [second.turnId, first.boxId]);
+    assert.deepEqual(
+      [secondOffer.turnId, secondOffer.boxId, secondOffer.prompt],
+      [
+        second.turnId,
+        first.boxId,
+        `Prompt from a send, turn ${second.turnId}:\ntwo\n\n---\n\nPrompt from a send, turn ${third.turnId}:\nthree`,
+      ],
+    );
     assert.equal(host.holds("TurnOffer"), false);
-    host.send({ type: "TurnClaim", turnId: second.turnId, boxId: secondOffer.boxId });
-    host.send({
-      type: "TurnLines",
-      turnId: second.turnId,
-      firstLineSeq: 1,
-      lines: ['{"type":"result","subtype":"success","is_error":false}'],
-    });
-    host.send({ type: "TurnComplete", turnId: second.turnId, lastLineSeq: 1, completedAt: new Date().toISOString() });
-    const snapshot = await host.next("SnapshotRequest");
-    assert.equal(snapshot.turnId, second.turnId);
-    assert.equal(host.holds("TurnOffer"), false, "the third turn waits for the second turn's snapshot");
-    await snapshotDone(host, snapshot, 14);
-
-    assert.equal((await host.next("TurnOffer")).turnId, third.turnId);
-    assert.equal((await tool("tumpel_turn_get", { turnId: second.turnId }, TurnSchema)).state, "Completed");
+    assert.equal((await tool("tumpel_turn_failure", { turnId: third.turnId }, TurnFailureSchema)).reason, "Cancelled");
   });
 
   test("a cancel fails a waiting turn Cancelled and the turns behind it keep their order, and a running turn is refused", async () => {
@@ -2799,7 +2792,7 @@ suite("sessions", () => {
     assert.equal(refused.status, 409);
     assert.match(
       ProblemSchema.parse(await refused.json()).detail,
-      /gives box disks 200000 MiB and its boxes hold 1 MiB of it, and the persona's boxes need 262144 MiB/,
+      /has a box disk limit of 200000 MiB, and its boxes hold 1 MiB of it, so a box disk of 262144 MiB does not fit/,
     );
     const response = await sized(131072);
     assert.equal(response.status, 200, await response.clone().text());
@@ -2887,7 +2880,7 @@ suite("sessions", () => {
       [full.code, full.detail],
       [
         "PoolExhausted",
-        `no host of your tenant has memory for another box: box is Revoked, budgeted gives boxes ${budget} MiB of memory and its boxes hold ${2 * box} MiB of it, and the persona's boxes need ${box} MiB`,
+        `no host of your tenant has room for another box: box is Revoked, budgeted has a box memory reservation limit of ${budget} MiB, its reported memory budget, its boxes reserve ${2 * box} MiB of it, and the persona's boxes need ${box} MiB`,
       ],
     );
     side.close();

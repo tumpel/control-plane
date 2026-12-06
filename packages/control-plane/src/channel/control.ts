@@ -4,10 +4,14 @@ import {
   arrival,
   type ControlEnvelope,
   type ControlMessage,
+  DISK_FREE_CHANNEL_PROTOCOL,
   decodeBase64,
+  diskFreeOf,
   type Frame,
   type Hello,
   HelloVersionSchema,
+  type HostDiskFree,
+  HostEnvelopeBeforeDiskFreeSchema,
   HostEnvelopeSchema,
   type HostMessage,
   type HostReportedHealth,
@@ -88,6 +92,7 @@ export type ControlEvent =
       kind: "Welcomed";
       boxCapacity: number;
       usage: ReportedUsage;
+      diskFree: HostDiskFree;
       supervisorVersion: string;
       protocolVersion: number;
       channelProtocol: number;
@@ -98,6 +103,7 @@ export type ControlEvent =
   | {
       kind: "Heartbeat";
       usage: ReportedUsage;
+      diskFree: HostDiskFree;
       reportedHealth: HostReportedHealth;
       heldTurnIds: string[];
       heldSessionIds: string[];
@@ -268,6 +274,7 @@ const hello = async (
       kind: "Welcomed",
       boxCapacity: envelope.boxCapacity,
       usage: envelope.usage,
+      diskFree: diskFreeOf(envelope),
       supervisorVersion: envelope.supervisorVersion,
       protocolVersion: envelope.protocolVersion,
       channelProtocol,
@@ -326,7 +333,10 @@ export const receive = async (
   }
   const version = helloVersion(connection, text, context);
   if (typeof version !== "number") return version;
-  const parsed = parseEnvelope(HostEnvelopeSchema, text);
+  const parsed = parseEnvelope(
+    version < DISK_FREE_CHANNEL_PROTOCOL ? HostEnvelopeBeforeDiskFreeSchema : HostEnvelopeSchema,
+    text,
+  );
   if (!parsed.ok && connection.phase === "Open") return refuse(connection, text, parsed.reason, context);
   if (!parsed.ok) return close(context.port, CloseCode.ProtocolError, parsed.reason);
   const envelope = parsed.value;
@@ -346,6 +356,7 @@ export const receive = async (
       event: {
         kind: "Heartbeat",
         usage: envelope.usage,
+        diskFree: diskFreeOf(envelope),
         reportedHealth: envelope.health ?? "Healthy",
         heldTurnIds: envelope.heldTurnIds,
         heldSessionIds: envelope.heldSessionIds,
@@ -363,6 +374,7 @@ export const receive = async (
     return { connection, event: { kind: "FrameRateLimited", seq: envelope.seq, reason: overRate.reason } };
   }
   if (arrived.kind === "Gap") return gap(context, arrived.expected, arrived.got);
+  dropAcked(context, envelope.ack);
   return {
     connection,
     event: {

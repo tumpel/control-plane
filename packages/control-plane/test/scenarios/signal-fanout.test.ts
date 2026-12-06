@@ -26,15 +26,18 @@ const idleForemenOnFullHost = async (t: TestContext, n: number) => {
   }
   const crew = await startBox(world, host, personaId, "box to stop", "Warm");
   await host.finishes(crew.offer);
-  host.report({ memoryHeldMib: 200_000 });
+  const box = Number(
+    world.tenantSql().exec("SELECT box_memory_mib FROM personas WHERE persona_id = ?", personaId).one().box_memory_mib,
+  );
+  host.report({ memoryBudgetMib: (n + 1) * box });
   await world.settle();
   return { world, host, personaId, foremen, crew };
 };
 
 for (const [n, refusalBudget] of [
-  [1, 25],
-  [10, 232],
-  [50, 1152],
+  [1, 27],
+  [10, 252],
+  [50, 1252],
 ] as const) {
   test(`a matched refusal offers a delivery to each of ${n} idle Foremen`, async (t) => {
     const { world, host, personaId, foremen, crew } = await idleForemenOnFullHost(t, n);
@@ -70,7 +73,7 @@ for (const [n, refusalBudget] of [
       const stopEvents = count();
       const stopBefore = world.tenantRowsWritten();
       await host.dropsIdleBox(crew.offer);
-      assert.equal(world.tenantRowsWritten() - stopBefore, 1059);
+      assert.equal(world.tenantRowsWritten() - stopBefore, 1160);
       assert.equal(count(), stopEvents + 2);
       assert.equal(
         sql

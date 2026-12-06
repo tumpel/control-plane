@@ -1,6 +1,6 @@
 import type { DispatchVariable } from "@tumpel/api/credentials";
 import type { GitHubIssueSchema, GitHubRepositorySchema, RepositoryCredentialSourceSchema } from "@tumpel/schemas";
-import type { z } from "zod";
+import { z } from "zod";
 import {
   GitHubAppConversionSchema,
   type GitHubAppManifestSchema,
@@ -252,20 +252,25 @@ export const callGitHub = async <T>(
   };
   if (bearer !== null) headers.authorization = `Bearer ${bearer}`;
   if (body !== null) headers["content-type"] = "application/json";
+  const signal = AbortSignal.timeout(GITHUB_TIMEOUT_MS);
   const response = await fetcher(url, {
     method,
     headers,
     body: body === null ? null : JSON.stringify(body),
-    signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
+    signal,
   }).catch(failed);
   if (response instanceof Error) {
+    const limit = signal.aborted ? ` within ${GITHUB_TIMEOUT_MS / 1000} s` : "";
+    return { ok: false, status: 0, detail: `GitHub did not answer ${method} ${path}${limit}: ${response.message}` };
+  }
+  const text = await response.text().catch(failed);
+  if (text instanceof Error) {
     return {
       ok: false,
-      status: 0,
-      detail: `GitHub did not answer ${method} ${path} within ${GITHUB_TIMEOUT_MS / 1000} s: ${response.message}`,
+      status: response.status,
+      detail: `GitHub answered ${method} ${path} with ${response.status}, and the body broke off: ${text.message}`,
     };
   }
-  const text = await response.text();
   if (!response.ok) {
     const error = GitHubErrorSchema.safeParse(parseJson(text));
     return {
@@ -490,6 +495,41 @@ export const mintInstallationWideToken = async (
 ): Promise<GitHubAnswer<string>> => {
   const answer = await accessToken(fetcher, api, app, installationId, now, scope, null);
   return answer.ok ? { ok: true, value: answer.value.token } : answer;
+};
+
+export const RELEASE_TARGET: GitHubRepository = { owner: "tumpel", name: "deploy" };
+
+export const dispatchRelease = async (
+  fetcher: Fetch,
+  api: string,
+  app: AppKey,
+  installationId: number,
+  repo: string,
+  sha: string,
+  now: number,
+): Promise<GitHubAnswer<null>> => {
+  const token = await accessToken(
+    fetcher,
+    api,
+    app,
+    installationId,
+    now,
+    { kind: "Exact", permissions: { contents: "write" } },
+    [RELEASE_TARGET.name],
+  );
+  if (!token.ok) return token;
+  return callGitHub(
+    fetcher,
+    {
+      method: "POST",
+      url: `${api}/repos/${RELEASE_TARGET.owner}/${RELEASE_TARGET.name}/dispatches`,
+      accept: API_MEDIA_TYPE,
+      bearer: token.value.token,
+      body: { event_type: "component-released", client_payload: { repo, sha } },
+    },
+    z.null(),
+    "empty answer",
+  );
 };
 
 const PAGE_SIZE = 100;
