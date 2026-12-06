@@ -35,7 +35,7 @@ export class EventChannel extends DurableObject<Env> {
       JSON.parse(new URL(request.url).searchParams.get("subscription") ?? "null"),
     );
     const accepted = await this.readEvents(acceptEventSocket(this.ctx, subscription));
-    if ("oldestEventId" in accepted) return eventCursorExpired(subscription.cursor, accepted.oldestEventId);
+    if (accepted.kind === "CursorExpired") return eventCursorExpired(subscription.cursor, accepted.oldestEventId);
     await this.deliver();
     if (!accepted.reset) sendReady(accepted.server);
     return new Response(null, { status: 101, webSocket: accepted.client });

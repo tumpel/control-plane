@@ -32,7 +32,8 @@ export function* acceptEventSocket(
   subscription: Subscription,
 ): Generator<
   ListEventsInput,
-  { oldestEventId: number } | { client: WebSocket; server: WebSocket; reset: boolean },
+  | { kind: "CursorExpired"; oldestEventId: number }
+  | { kind: "Accepted"; client: WebSocket; server: WebSocket; reset: boolean },
   Listed
 > {
   const input = {
@@ -44,7 +45,7 @@ export function* acceptEventSocket(
   };
   const listed = yield input;
   const reset = listed.kind === "CursorExpired";
-  if (reset && !subscription.transcripts) return { oldestEventId: listed.oldestEventId };
+  if (reset && !subscription.transcripts) return { kind: "CursorExpired", oldestEventId: listed.oldestEventId };
   const replay = reset ? yield { ...input, afterEventId: null } : listed;
   if (replay.kind === "CursorExpired") throw new Error("the tail of the event log returned an expired cursor");
 
@@ -63,7 +64,7 @@ export function* acceptEventSocket(
       if (!sendEvent(server, JSON.stringify(event))) break;
     }
   }
-  return { client, server, reset };
+  return { kind: "Accepted", client, server, reset };
 }
 
 export const sendReady = (socket: WebSocket): void => {
