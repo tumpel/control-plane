@@ -445,6 +445,10 @@ export class World {
     return held.ctx.getWebSockets();
   }
 
+  restartHostChannel(hostId: string): Promise<unknown> {
+    return this.hostChannels.restart(hostId);
+  }
+
   eventChannelSockets(): ServerSocket[] {
     const channel = this.eventChannels().instances.get(this.owner.tenantId);
     return channel?.ctx.getWebSockets() ?? [];
@@ -670,7 +674,7 @@ export class World {
   }
 
   async restartTenant(tenantId: string = TENANT_ID): Promise<void> {
-    this.tenants.restart(tenantId);
+    void this.tenants.restart(tenantId);
     await this.runtime.settle();
   }
 
