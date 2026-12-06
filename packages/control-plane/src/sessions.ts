@@ -1,5 +1,6 @@
 import { type CredentialRefusal, checkModelCredential, credentialProblem } from "@tumpel/api/credentials";
 import {
+  SessionBaseSchema,
   SessionListQuerySchema,
   SessionPathSchema,
   SessionStartFromIssueSchema,
@@ -15,6 +16,7 @@ import {
   TurnPathSchema,
   TurnSendSchema,
 } from "@tumpel/schemas";
+import { validate as isUuid } from "uuid";
 import type { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
 import { compactorOf } from "./compact.ts";
@@ -121,6 +123,16 @@ export const sessionNotFound = (sessionId: string): Refused =>
     title: "No such session",
     detail: `your tenant has no session ${sessionId}`,
     fix: "List your sessions and use one of their ids",
+  });
+
+const SessionNameSchema = SessionBaseSchema.shape.name.unwrap();
+
+const malformedSessionReference = (raw: string): Refused =>
+  refuse(400, {
+    code: "InvalidRequest",
+    title: "Not a session id or name",
+    detail: `${raw} is neither a session id nor a session name of two words of letters joined by one space`,
+    fix: "Name the session by its sessionId or by its name, such as wise owl",
   });
 
 const sessionArchived = (sessionId: string, refused: string): Refused =>
@@ -1197,8 +1209,11 @@ const sessionRoute = async (
   action: string | undefined,
 ): Promise<Response> => {
   const path = SessionPathSchema.safeParse({ sessionId: raw });
-  if (!path.success) return answer(sessionNotFound(raw));
-  const { sessionId } = path.data;
+  const named = SessionNameSchema.safeParse(raw.toLowerCase());
+  if (!path.success || (!isUuid(raw) && !named.success)) return answer(malformedSessionReference(raw));
+  const read = named.success ? await getSession(env, caller, named.data) : null;
+  if (read !== null && (!read.ok || (action === undefined && request.method === "GET"))) return answer(read);
+  const sessionId = read === null ? path.data.sessionId : read.value.sessionId;
   if (action === "/turns" && request.method === "POST") {
     const body = await parseBody(request, TurnSendSchema, "sessions.sendTurn");
     if (!body.ok) return body.response;

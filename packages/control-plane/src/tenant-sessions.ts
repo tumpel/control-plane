@@ -124,6 +124,7 @@ import {
   readRelease,
 } from "./releases";
 import { type MemberRow, storedKeys, toMember } from "./secret-members.ts";
+import { drawSessionName } from "./session-names.ts";
 import { why } from "./sessions.ts";
 import { presenceGraceMs, settingsOf, turnCredentialSeconds } from "./settings";
 import {
@@ -301,6 +302,7 @@ type SessionRow = {
 };
 
 type SessionViewRow = SessionRow & {
+  name: string;
   last_turn_id: string;
   last_turn_host_id: string;
   last_turn_box_id: string;
@@ -428,6 +430,8 @@ const storedDiskFree = ({
     ? { state: "NotReported" }
     : { state: "Reported", diskAvailableMib: disk_available_mib, diskFloorMib: disk_floor_mib };
 
+const SESSION_NAME_DRAWS = 10;
+
 type HeardReport = { heard_at: number; channel_protocol: number; present: number };
 
 export type HostReport = {
@@ -501,7 +505,7 @@ const TURN_SELECT = `SELECT * FROM (
   FROM turns LEFT JOIN turn_failures USING (turn_id)
 )`;
 const NOT_FOLDED = (alias: string): string => `${alias}.turn_id NOT IN (SELECT turn_id FROM turn_folds)`;
-const SESSION_VIEW_SELECT = `SELECT s.session_id, s.principal_id, s.host_id, s.box_id, s.persona_id, s.repository, s.harness, s.harness_version, s.model, s.state, s.last_line_seq, s.endpoint, COALESCE(m.box_memory_mib, s.box_memory_mib) AS box_memory_mib, s.box_disk_mib, COALESCE(r.box_retention, 'Auto') AS box_retention, s.created_at, s.updated_at,
+const SESSION_VIEW_SELECT = `SELECT s.session_id, s.name, s.principal_id, s.host_id, s.box_id, s.persona_id, s.repository, s.harness, s.harness_version, s.model, s.state, s.last_line_seq, s.endpoint, COALESCE(m.box_memory_mib, s.box_memory_mib) AS box_memory_mib, s.box_disk_mib, COALESCE(r.box_retention, 'Auto') AS box_retention, s.created_at, s.updated_at,
   t.turn_id AS last_turn_id, t.host_id AS last_turn_host_id, t.box_id AS last_turn_box_id, t.prompt AS last_turn_prompt, t.goal AS last_turn_goal, t.warning AS last_turn_warning, t.state AS last_turn_state,
   t.line_count AS last_turn_line_count, t.created_at AS last_turn_created_at, t.updated_at AS last_turn_at,
   t.reason AS last_turn_reason, t.detail AS last_turn_detail, t.failed_at AS last_turn_failed_at,
@@ -536,7 +540,7 @@ const BOX_IDLE_SECONDS = 15 * 60;
 const IN_FLIGHT = ["Offered", "Running"];
 const PREBUILD_FIX = "Fix what the detail names, then start the prebuild again with rebuild set";
 
-export type TenantHostMessage = Exclude<HostMessage, SupervisorUpdateMessage>;
+export type TenantHostMessage = Exclude<HostMessage, SupervisorUpdateMessage | { type: "SnapshotUploadsRenew" }>;
 export type SessionHostMessage = Exclude<TenantHostMessage, { type: "ClaudeSetupBoxUrl" | "ClaudeSetupBoxFailed" }>;
 type ChunkAsk = Extract<
   SessionHostMessage,
@@ -637,6 +641,7 @@ const toSession = (tenantId: string, row: SessionViewRow, stale: StaleHosts): Se
   const heardAt = UNKNOWN_SESSION_STATES.includes(row.state) ? stale.get(row.host_id) : undefined;
   return SessionSchema.parse({
     sessionId: row.session_id,
+    ...(row.state === "Archived" ? {} : { name: row.name }),
     tenantId,
     principalId: row.principal_id,
     startedBy: startedByOf(row),
@@ -2474,25 +2479,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       updated_at: now,
     };
     const turn = this.ctx.storage.transactionSync(() => {
-      this.ctx.storage.sql.exec(
-        `INSERT INTO sessions (session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state, last_line_seq, endpoint, box_disk_mib, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        session.session_id,
-        session.principal_id,
-        session.host_id,
-        session.box_id,
-        session.persona_id,
-        session.repository,
-        session.harness,
-        session.harness_version,
-        session.model,
-        session.state,
-        session.last_line_seq,
-        session.endpoint,
-        session.box_disk_mib,
-        session.created_at,
-        session.updated_at,
-      );
+      this.insertNamedSession(session);
       copyPersonaConnectors(this.ctx.storage.sql, session.session_id, session.persona_id);
       this.ctx.storage.sql.exec(
         "INSERT INTO session_box_memory (session_id, box_memory_mib) VALUES (?, ?)",
@@ -2526,6 +2513,35 @@ export abstract class TenantSessions extends DurableObject<Env> {
         turn: toTurn(tenantId, turn, null, NONE_STALE),
       },
     };
+  }
+
+  private insertNamedSession(session: SessionRow): void {
+    for (let draw = 0; draw < SESSION_NAME_DRAWS; draw++) {
+      const { rowsWritten } = this.ctx.storage.sql.exec(
+        `INSERT INTO sessions (session_id, name, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state, last_line_seq, endpoint, box_disk_mib, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+        session.session_id,
+        drawSessionName(),
+        session.principal_id,
+        session.host_id,
+        session.box_id,
+        session.persona_id,
+        session.repository,
+        session.harness,
+        session.harness_version,
+        session.model,
+        session.state,
+        session.last_line_seq,
+        session.endpoint,
+        session.box_disk_mib,
+        session.created_at,
+        session.updated_at,
+      );
+      if (rowsWritten > 0) return;
+    }
+    throw new Error(
+      `each of ${SESSION_NAME_DRAWS} names drawn for session ${session.session_id} belongs to another of the tenant's sessions that is not archived; archive the sessions you no longer need, then start again`,
+    );
   }
 
   private recordProgress(sessionId: string): void {
@@ -3181,7 +3197,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private getSession(tenantId: string, sessionId: string, stale: StaleHosts = NONE_STALE): Session | null {
     const [row] = this.ctx.storage.sql
-      .exec<SessionViewRow>(`${SESSION_VIEW_SELECT} WHERE s.session_id = ?`, sessionId)
+      .exec<SessionViewRow>(
+        `${SESSION_VIEW_SELECT} WHERE s.session_id = (SELECT session_id FROM sessions
+          WHERE session_id = ?1 OR (name = ?1 AND state != 'Archived') LIMIT 1)`,
+        sessionId,
+      )
       .toArray();
     return row === undefined ? null : toSession(tenantId, row, stale);
   }

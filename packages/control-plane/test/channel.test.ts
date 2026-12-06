@@ -240,7 +240,7 @@ for (const version of [ChannelProtocol.Oldest - 2, ChannelProtocol.Oldest - 1]) 
     await link.hello(undefined, version);
     assert.deepEqual(link.closed, {
       code: CloseCode.UnsupportedVersion,
-      reason: `protocol version ${version} is not supported; this control plane speaks ${ChannelProtocol.Oldest} to ${ChannelProtocol.Version}, update the supervisor`,
+      reason: `protocol version ${version} is not supported; this control plane speaks ${ChannelProtocol.Oldest} to ${control.CHANNEL_PROTOCOL_SPOKEN}, update the supervisor`,
     });
     assert.equal(link.connection.phase, "Closed");
   });
@@ -276,7 +276,7 @@ test("a Hello on protocol version 1, without the fields later versions added, is
   assert.equal(link.closed?.code, CloseCode.UnsupportedVersion);
   assert.equal(
     link.closed?.reason,
-    `protocol version 1 is not supported; this control plane speaks ${ChannelProtocol.Oldest} to ${ChannelProtocol.Version}, update the supervisor`,
+    `protocol version 1 is not supported; this control plane speaks ${ChannelProtocol.Oldest} to ${control.CHANNEL_PROTOCOL_SPOKEN}, update the supervisor`,
   );
   assert.equal(link.connection.phase, "Closed");
 });

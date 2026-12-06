@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { test } from "node:test";
-import { ChannelProtocol } from "@tumpel/schemas";
 import * as control from "../../src/channel/control.ts";
 import { admit, openWindow, rateLimitDetail } from "../../src/channel/frame-rate.ts";
 import {
@@ -76,7 +75,7 @@ const openChannel = async () => {
   await receive({
     type: "Hello",
     hostId: HOST_ID,
-    protocolVersion: ChannelProtocol.Version,
+    protocolVersion: control.CHANNEL_PROTOCOL_SPOKEN,
     supervisorVersion: "0.1.0",
     signature: sign(null, helloBytes(challenge.nonce, HOST_ID), pair.privateKey).toString("base64"),
     boxCapacity: 8,
