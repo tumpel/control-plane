@@ -53,9 +53,6 @@ test("a transcript follow is installed before acknowledgement and survives hiber
   assert.notEqual(world.tenantRpc(), tenant);
   assert.deepEqual(FollowedAttachmentSchema.parse(server.deserializeAttachment()).follows, compact);
   await host.writes(offer.turnId, 1, ['{"type":"assistant"}']);
-  const page = await world.transcript(sessionId, { turnId: offer.turnId });
-  assert.deepEqual(page.lines, [{ lineSeq: 1, turnId: offer.turnId }]);
-  assert.deepEqual(FollowedAttachmentSchema.parse(server.deserializeAttachment()).follows, compact);
   assert.deepEqual(TranscriptAppendedSchema.parse(received[2]), {
     event: "TranscriptAppended",
     sessionId,

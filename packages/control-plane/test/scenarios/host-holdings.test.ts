@@ -284,7 +284,7 @@ test("an idle heartbeat reads sessions and turns only through their indexes, how
     await world.call("archiveSession", { tenantId: TENANT_ID, sessionId: offer.sessionId, now: Date.now() });
   }
   await host.beats({ heldTurnIds: [], heldSessionIds: [] });
-  const sql = world.tenantSql();
+  const sql = world.tenantStorage(TENANT_ID).sql;
   const exec = sql.exec.bind(sql);
   const ran: { query: string; params: unknown[] }[] = [];
   sql.exec = (query: string, ...params: unknown[]) => {

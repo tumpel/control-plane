@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { test } from "node:test";
 import { EventPageSchema, EventsReadySchema, TenantApiProtocol, TurnStartedEventSchema } from "@tumpel/schemas";
-import type { TenantRequest } from "../../src/tenant-api.ts";
+import type { TenantRefusal, TenantRequest } from "../../src/tenant-api.ts";
 import { openSocket } from "./harness/server.ts";
 import { World } from "./harness/world.ts";
 
@@ -69,7 +69,7 @@ for (const withCursor of [false, true]) {
     const { lastEventId } = EventPageSchema.parse(await tail.json());
     const stale = world.tenantRpc();
     const refused: string[] = [];
-    t.mock.method(stale, "handleForTenant", async (request: TenantRequest) => {
+    const refuse = async (request: TenantRequest): Promise<TenantRefusal> => {
       refused.push(request.operation);
       if (refused.length === 1) void world.restartTenant();
       return {
@@ -77,7 +77,9 @@ for (const withCursor of [false, true]) {
         oldestTenantApiVersion: TenantApiProtocol.Oldest,
         tenantApiVersion: TenantApiProtocol.Version - 1,
       };
-    });
+    };
+    t.mock.method(stale, "handleForTenant", refuse);
+    t.mock.method(stale, "handle", refuse);
 
     const cursor = withCursor ? `&afterEventId=${lastEventId}` : "";
     const url = `${world.origin.replace(/^http/, "ws")}/v1/events?transcripts=true&event=TurnStarted${cursor}`;

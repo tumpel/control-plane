@@ -15,29 +15,29 @@ export type NewTenantEvent = TenantEvent extends infer E ? (E extends TenantEven
 export type ListEventsInput = z.infer<typeof ListEventsInputSchema>;
 export type Listed = z.infer<typeof ListEventsResultSchema>["listed"];
 type EventCursor = z.infer<typeof FollowEventsResultSchema>;
-type EventWriter = {
-  exec(query: string, ...bindings: (string | number)[]): { toArray(): Record<string, unknown>[] };
-};
 
 export const EVENT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 export const PAGE_SIZE = 100;
 
-export const appendEvent = (sql: EventWriter, event: NewTenantEvent, now: number): number => {
+export const appendEvent = (sql: SqlStorage, event: NewTenantEvent, now: number): number => {
   const [row] = sql
-    .exec("INSERT INTO events (payload, created_at) VALUES (?, ?) RETURNING event_id", JSON.stringify(event), now)
+    .exec<{ event_id: number }>(
+      "INSERT INTO events (payload, created_at) VALUES (?, ?) RETURNING event_id",
+      JSON.stringify(event),
+      now,
+    )
     .toArray();
-  const eventId = row?.event_id;
-  if (typeof eventId !== "number") throw new Error(`the events table returned no id for a ${event.event} event`);
+  if (row === undefined) throw new Error(`the events table returned no id for a ${event.event} event`);
   if ("sessionId" in event) {
     sql.exec(
       "INSERT INTO event_sessions (event_id, session_id, tags) VALUES (?, ?, (SELECT json_group_array(tag) FROM session_tags WHERE session_id = ?))",
-      eventId,
+      row.event_id,
       event.sessionId,
       event.sessionId,
     );
   }
   sql.exec("DELETE FROM events WHERE created_at < ?", now - EVENT_RETENTION_MS);
-  return eventId;
+  return row.event_id;
 };
 
 export const endOfLog = (sql: SqlStorage): number =>

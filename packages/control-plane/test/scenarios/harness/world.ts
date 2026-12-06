@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { mock } from "node:test";
 import { fileURLToPath } from "node:url";
 import { serialize } from "node:v8";
+import type { SqlStorage } from "@cloudflare/workers-types/index.ts";
 import {
   DeviceAuthorizationSchema,
   DeviceTokenSchema,
@@ -41,7 +42,6 @@ import {
   RateLimiter,
   Runtime,
   type ServerSocket,
-  type SqlStorage,
   type Storage,
   type StorageCopy,
 } from "./runtime.ts";
@@ -439,7 +439,10 @@ export class World {
     this.tenants.hibernate(this.owner.tenantId);
   }
 
-  tenantRpc(): { handleForTenant(request: TenantRequest, writes: number): Promise<unknown> } {
+  tenantRpc(): {
+    handle(request: TenantRequest): Promise<unknown>;
+    handleForTenant(request: TenantRequest, writes: number): Promise<unknown>;
+  } {
     return this.tenants.instance(this.owner.tenantId).object as ReturnType<World["tenantRpc"]>;
   }
 
@@ -797,7 +800,7 @@ export class World {
   }
 
   tenantSql(): SqlStorage {
-    return this.tenants.instance(TENANT_ID).ctx.storage.sql;
+    return this.tenants.instance(TENANT_ID).ctx.storage.sql as unknown as SqlStorage;
   }
 
   async transcript(
