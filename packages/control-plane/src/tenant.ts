@@ -11,6 +11,8 @@ import {
   SecretSetSchema,
   type SecretSetUpdateSchema,
   TenantTierSchema,
+  TranscriptFollowingSchema,
+  TranscriptFollowSchema,
 } from "@tumpel/schemas";
 import { eq } from "drizzle-orm";
 import { Webhook, type WebhookUnbrandedRequiredHeaders, WebhookVerificationError } from "standardwebhooks";
@@ -21,7 +23,17 @@ import { centralDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { migrateDurableObject } from "./durable-migrate";
 import { seal, unseal } from "./envelope.ts";
-import { type GitHubUser, REPOSITORY_TOKEN } from "./github.ts";
+import {
+  acceptEventSocket,
+  deliverEvents,
+  EventAttachmentSchema,
+  eventCursorExpired,
+  readEventPages,
+  readEventSubscription,
+  sendEvent,
+  sendReady,
+} from "./event-sockets.ts";
+import { type GitHubUser, parseJson, REPOSITORY_TOKEN } from "./github.ts";
 import type { Env } from "./index";
 import { type LegacyMember, legacyMembers, type PlaintextRow } from "./legacy-secrets.ts";
 import {
@@ -59,7 +71,7 @@ import {
   type TenantRequest,
   type TenantResponse,
 } from "./tenant-api.ts";
-import { appendEvent, listEvents } from "./tenant-events.ts";
+import { appendEvent, eventCursor, type ListEventsInput, type Listed, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, type StartRefusedBy, sealContext } from "./tenant-sessions";
 import { type SavedCounter, UsageMeter } from "./usage-meter.ts";
@@ -429,6 +441,41 @@ export class Tenant extends TenantRecallWebhooks {
     return true;
   }
 
+  override async fetch(request: Request): Promise<Response> {
+    const subscription = readEventSubscription(request);
+    await this.opened;
+    const accepted = readEventPages(acceptEventSocket(this.ctx, subscription), this.readEvents);
+    if (accepted.kind === "CursorExpired") return eventCursorExpired(subscription.cursor, accepted.oldestEventId);
+    if (!accepted.reset) {
+      deliverEvents([accepted.server], this.readEvents);
+      sendReady(accepted.server);
+    }
+    return new Response(null, { status: 101, webSocket: accepted.client });
+  }
+
+  override webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): void {
+    const subscription = EventAttachmentSchema.parse(socket.deserializeAttachment());
+    if (!subscription.transcripts) {
+      socket.close(1003, "the event channel sends events and takes no messages");
+      return;
+    }
+    const follow = TranscriptFollowSchema.safeParse(typeof message === "string" ? parseJson(message) : null);
+    if (!follow.success) {
+      socket.close(1003, "send a valid TranscriptFollow message");
+      return;
+    }
+    subscription.follows = follow.data.sessions;
+    socket.serializeAttachment(subscription);
+    sendEvent(
+      socket,
+      JSON.stringify(TranscriptFollowingSchema.parse({ event: "TranscriptFollowing", sessions: subscription.follows })),
+    );
+  }
+
+  override webSocketClose(socket: WebSocket, code: number, reason: string): void {
+    socket.close(code, reason);
+  }
+
   async handleForTenant(request: TenantRequest, writes: number): Promise<TenantResponse | WriteRateRefusal> {
     await this.opened;
     const operation = typeof request.operation === "string" ? request.operation : "";
@@ -462,8 +509,11 @@ export class Tenant extends TenantRecallWebhooks {
   private wakeEvents(): void {
     if (!this.eventsAppended) return;
     this.eventsAppended = false;
+    deliverEvents(this.ctx.getWebSockets(), this.readEvents);
     this.ctx.waitUntil(this.env.EVENTS.getByName(this.tenantName()).wake());
   }
+
+  private readonly readEvents = (input: ListEventsInput): Listed => listEvents(this.ctx.storage.sql, input);
 
   private wakeWebhooks(): void {
     const tenantId = this.tenantName();
@@ -681,7 +731,12 @@ export class Tenant extends TenantRecallWebhooks {
     listSessions: async ({ tenantId, filter }) => ({ sessions: await this.listSessions(tenantId, filter) }),
     listTurns: async ({ tenantId, sessionId }) => ({ turns: await this.listTurns(tenantId, sessionId) }),
     getTurn: async ({ tenantId, turnId }) => ({ turn: await this.readTurn(tenantId, turnId) }),
-    listEvents: (input) => ({ listed: listEvents(this.ctx.storage.sql, input) }),
+    listEvents: (input) => ({ listed: this.readEvents(input) }),
+    followEvents: ({ afterEventId }) => {
+      const cursor = eventCursor(this.ctx.storage.sql, afterEventId);
+      if (cursor.kind === "CursorExpired") return cursor;
+      return { kind: "Followed", lastEventId: afterEventId ?? cursor.lastEventId };
+    },
     recordStartRefusal: (input) => this.recordStartRefusal(input),
     recordSendRefusal: (input) => this.recordSendRefusal(input),
     listPushSubscriptions: ({ tenantId, principalId }) => ({
@@ -719,6 +774,7 @@ export class Tenant extends TenantRecallWebhooks {
     }),
     hostHello: async ({ tenantId, hostId, boxCapacity, usage, diskFree, now, channelProtocol, heldTurnIds }) => {
       await this.hostHello(tenantId, hostId, { boxCapacity, channelProtocol, usage, diskFree, now }, heldTurnIds);
+      await this.failUncarriedSetups(hostId, channelProtocol, now);
       return {};
     },
     hostHeartbeat: async (input) => {
@@ -974,6 +1030,7 @@ export class Tenant extends TenantRecallWebhooks {
           personaId,
         );
         if (patch.connectorIds !== undefined) this.writeConnectors(personaId, patch.connectorIds);
+        if (patch.files !== undefined) this.writeFiles(personaId, patch.files, now);
         return true;
       }),
     );
@@ -985,19 +1042,18 @@ export class Tenant extends TenantRecallWebhooks {
     tenantId: string,
     personaId: string,
     expectedFiles: readonly StoredFile[],
-    files: readonly StoredFile[],
+    files: StoredFile[],
     now: number,
   ): { ok: true; value: StoredPersona | null } | { ok: false; reason: "FilesChanged" } {
-    const sql = this.ctx.storage.sql;
     const key = (held: readonly StoredFile[]) =>
       JSON.stringify(held.map(({ path, digest, sizeBytes }) => [path, digest, sizeBytes]).sort());
     return this.ctx.storage.transactionSync(() => {
       const current = this.getPersona(tenantId, personaId);
       if (current === null) return { ok: true, value: null };
       if (key(current.files) !== key(expectedFiles)) return { ok: false, reason: "FilesChanged" };
-      sql.exec("UPDATE personas SET updated_at = ? WHERE tenant_id = ? AND persona_id = ?", now, tenantId, personaId);
-      this.writeFiles(personaId, files, now);
-      return { ok: true, value: this.getPersona(tenantId, personaId) };
+      const written = this.patchPersona(tenantId, personaId, { files }, now);
+      if (!written.ok) throw new Error(`persona ${personaId} file patch failed on ${written.constraint}`);
+      return written;
     });
   }
 

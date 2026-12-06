@@ -1,5 +1,6 @@
 import {
   BoxDiskLimit,
+  BoxMemoryLimit,
   type ClaudeSetupFailureReasonSchema,
   ClaudeSetupHarnessSchema,
   ClaudeSetupMemberSchema,
@@ -7,12 +8,15 @@ import {
   ClaudeSetupStateSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
-import type { BootImage, ClaudeSetupBoxOffer } from "./channel/protocol.ts";
+import { type BootImage, type ClaudeSetupBoxOffer, SIZED_SETUP_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
 import type { BoxSize } from "./placement.ts";
 import type { Settings } from "./settings.ts";
 
 const LARGEST_HOST_DEFAULT_BOX_MIB = 4096;
 export const SETUP_BOX: BoxSize = { boxMemoryMib: LARGEST_HOST_DEFAULT_BOX_MIB, boxDiskMib: BoxDiskLimit.DefaultMib };
+const SIZED_SETUP_BOX: BoxSize = { boxMemoryMib: BoxMemoryLimit.DefaultMib, boxDiskMib: BoxDiskLimit.DefaultMib };
+export const setupBox = (channelProtocol: number): BoxSize =>
+  channelProtocol >= SIZED_SETUP_CHANNEL_PROTOCOL ? SIZED_SETUP_BOX : SETUP_BOX;
 
 export type ClaudeSetup = z.infer<typeof ClaudeSetupSchema>;
 export type ClaudeSetupFailureReason = z.infer<typeof ClaudeSetupFailureReasonSchema>;
@@ -185,7 +189,17 @@ export type ClaudeSetupRow = {
   ended_at: number | null;
   created_at: number;
   updated_at: number;
+  box_memory_mib: number;
+  box_disk_mib: number;
 };
+
+export const boxOf = (row: ClaudeSetupRow): BoxSize => ({
+  boxMemoryMib: row.box_memory_mib,
+  boxDiskMib: row.box_disk_mib,
+});
+
+const offeredSize = (box: BoxSize): Partial<BoxSize> =>
+  box.boxMemoryMib === SETUP_BOX.boxMemoryMib && box.boxDiskMib === SETUP_BOX.boxDiskMib ? {} : box;
 
 export const stateOf = (row: ClaudeSetupRow): ClaudeSetupState => ClaudeSetupStateSchema.parse(row.state);
 
@@ -274,4 +288,5 @@ export const setupOffer = (
   expiresAt: iso(boxEndsAt(row.created_at, budgets)),
   urlSeconds: budgets.claudeSetupUrlBudgetSeconds,
   codeSeconds: codeSeconds(harnessOf(row), budgets),
+  ...offeredSize(boxOf(row)),
 });

@@ -74,7 +74,6 @@ test("every turn, snapshot, restore and teardown frame applied twice has one eff
     chunks: [chunk],
     reusedPackDigests: [],
   });
-  const draft = async () => (await world.store.get(`${request.storageKey}.draft`))?.text();
   assert.deepEqual(
     await world.call("hostMessage", {
       tenantId: TENANT_ID,
@@ -104,7 +103,6 @@ test("every turn, snapshot, restore and teardown frame applied twice has one eff
     chunkCount: 1,
   });
   assert.equal(await (await world.store.get(`${request.storageKey}.packs`))?.text(), JSON.stringify([digest]));
-  assert.equal(await draft(), undefined);
   assert.equal((await world.turn(turnId)).state, "Completed");
   assert.equal((await world.session(session.sessionId)).state, "Idle");
 

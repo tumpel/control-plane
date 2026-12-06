@@ -49,8 +49,7 @@ import type {
   SnapshotDownload,
   StoredControlMessage,
 } from "./channel/protocol.ts";
-import { SETUP_BOX } from "./claude-setup.ts";
-import { successResultOf } from "./compact.ts";
+import { compactorOf, successResultOf } from "./compact.ts";
 import { TURN_TOKEN_PURPOSE, turnToken } from "./connector-oauth.ts";
 import {
   copyPersonaConnectors,
@@ -66,6 +65,7 @@ import { durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { deployDraining, type RunningTurns } from "./deploy-drain";
 import { generateDataKey, seal, unseal } from "./envelope.ts";
+import { EventAttachmentSchema, sendEvent } from "./event-sockets.ts";
 import { type FoldCandidate, foldPrompts } from "./fold-prompt.ts";
 import {
   AGENT_SCOPE,
@@ -152,8 +152,9 @@ import {
   deleteTranscript,
   encodeChunk,
   firstChunkAfter,
-  type Range,
+  type TranscriptCursor,
   type TranscriptLine,
+  transcriptBatchFrame,
   transcriptPrefix,
 } from "./transcript";
 import { mintTurnToken, TUMPEL_CONNECTOR_ID, TURN_TOKEN_SIGNING_PURPOSE } from "./turn-token.ts";
@@ -274,13 +275,6 @@ export type Archive =
   | { kind: "NotStopped"; state: SessionState };
 
 export type SessionDeleted = { kind: "Deleted"; triggerIds: string[] } | Exclude<Archive, { kind: "Archived" }>;
-
-export type TranscriptCursor = {
-  sessionState: SessionState;
-  harness: Session["harness"];
-  lastLineSeq: number;
-  inFlight: boolean;
-} & ({ kind: "Chunk"; storageKey: string; range: Range } | { kind: "Lines" });
 
 type UnheldTurnRow = { turn_id: string; state: string; offer_sent: number; unheld_heartbeats: number };
 
@@ -1673,7 +1667,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const usages = this.listHostUsage(tenantId);
     const place = (candidates: HostRecord[]) =>
-      placeSession(candidates, usages, image.image, boxSizeOf(session), this.heldBoxes());
+      placeSession(candidates, usages, image.image, () => boxSizeOf(session), this.heldBoxes());
     const stays = place(hosts.filter((host) => host.hostId === session.host_id && host.state === "Online"));
     const placement = stays.kind === "Placed" && stays.evict.length === 0 ? stays : place(hosts);
     if (this.holdsTurn(session, turn, placement, hosts, usages, image.image, now)) return;
@@ -2424,7 +2418,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
             WHERE s.state IN ('Starting', 'Running', 'Idle', 'Stopping') AND s.session_id IS NOT ${sessionId}
               AND (${hostId} IS NULL OR s.host_id = ${hostId})
             UNION ALL
-            SELECT c.host_id, 0, 0, ${SETUP_BOX.boxMemoryMib}, ${SETUP_BOX.boxDiskMib} FROM claude_setups c
+            SELECT c.host_id, 0, 0, c.box_memory_mib, c.box_disk_mib FROM claude_setups c
             WHERE c.state IN ('Starting', 'AwaitingCode', 'Minting') AND (${hostId} IS NULL OR c.host_id = ${hostId})
               AND NOT EXISTS (SELECT 1 FROM claude_setup_waits w WHERE w.claude_setup_id = c.claude_setup_id)
           ) GROUP BY host_id
@@ -2602,7 +2596,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       hosts,
       this.listHostUsage(tenantId),
       image.image,
-      { boxMemoryMib, boxDiskMib },
+      () => ({ boxMemoryMib, boxDiskMib }),
       this.heldBoxes(),
     );
     const placement = placed;
@@ -2781,7 +2775,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const admitted = await this.hostRecords(tenantId);
     const usages = this.listHostUsage(tenantId);
     const place = (candidates: HostRecord[]) =>
-      placeSession(candidates, usages, image.image, boxSizeOf(session), this.heldBoxes());
+      placeSession(candidates, usages, image.image, () => boxSizeOf(session), this.heldBoxes());
     const stayable = admitted.filter((host) => host.hostId === session.host_id && host.state === "Online");
     const stays = !this.staleHosts().has(session.host_id) && stayable.length > 0 ? place(stayable) : null;
     const placement = stays?.kind === "Placed" && stays.evict.length === 0 ? stays : place(admitted);
@@ -2836,7 +2830,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       hosts,
       usages,
       image.image,
-      boxSizeOf(session),
+      () => boxSizeOf(session),
       this.heldBoxes().filter((each) => each.sessionId !== session.session_id),
     );
     if (this.holdsTurn(session, turn, placement, hosts, usages, image.image, now)) return null;
@@ -3620,13 +3614,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const tail = running === undefined ? null : await this.runningTail(tenantId, running);
     const before = turns.slice(0, Math.max(index, 0)).reduce((lines, turn) => lines + turn.line_count, 0);
     const ended = turnId === null ? session.last_line_seq : before + (read[0]?.line_count ?? 0);
+    const start = Math.max(after, before);
     const known = {
       sessionState: SessionStateSchema.parse(session.state),
       harness: HarnessSchema.parse(session.harness),
+      start,
       lastLineSeq: tail?.last ?? ended,
       inFlight: read.some((turn) => IN_FLIGHT.includes(turn.state)),
     };
-    const start = Math.max(after, before);
     const chunk =
       read.length === 0 || start >= known.lastLineSeq
         ? null
@@ -4359,7 +4354,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
         created_at: now,
       }),
     );
-    const succeeded = successResultOf(HarnessSchema.parse(session.harness));
+    const harness = HarnessSchema.parse(session.harness);
+    const succeeded = successResultOf(harness);
     if (succeeded !== null && fresh.some((text) => succeeded(parseJson(text)) === true))
       this.ctx.storage.sql.exec(
         "UPDATE turns SET result_printed = 1 WHERE turn_id = ? AND result_printed = 0",
@@ -4384,6 +4380,37 @@ export abstract class TenantSessions extends DurableObject<Env> {
       turn.turn_id,
       this.runningTail(tenantId, turn).then((tail) => withChunk(tail, last + 1, lastLineSeq)),
     );
+
+    const sockets = this.ctx.getWebSockets();
+    if (sockets.length === 0) return;
+    const raw = new Set<WebSocket>();
+    const compact = new Set<WebSocket>();
+    for (const socket of sockets) {
+      if (socket.readyState !== WebSocket.READY_STATE_OPEN) continue;
+      const { transcripts, follows } = EventAttachmentSchema.parse(socket.deserializeAttachment());
+      if (!transcripts) continue;
+      for (const follow of follows) {
+        if (follow.sessionId === session.session_id) (follow.compact ? compact : raw).add(socket);
+      }
+    }
+    if (raw.size === 0 && compact.size === 0) return;
+    const batch = {
+      sessionId: session.session_id,
+      turnId: turn.turn_id,
+      after: last,
+      sessionState: SessionStateSchema.parse(session.state),
+      lastLineSeq,
+    };
+    const compactor = compact.size === 0 ? null : compactorOf(harness);
+    for (const [isCompact, followers] of [
+      [false, raw],
+      [true, compact],
+    ] as const) {
+      if (followers.size === 0 || (isCompact && compactor === null)) continue;
+      const frame = transcriptBatchFrame(lines, isCompact ? compactor : null, batch);
+      const data = JSON.stringify(frame);
+      for (const socket of followers) sendEvent(socket, data);
+    }
   }
 
   private async failTurn(
@@ -4514,7 +4541,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const draft = await snapshotDraft(this.env.STORE, request.storage_key);
     if (draft === null) {
       return rejected(
-        `answered SnapshotDone for snapshot ${request.snapshot_id} without sending SnapshotPacks part 1, so the control plane cannot name its packs and the session keeps its previous snapshot; update the supervisor`,
+        `answered SnapshotDone, but the control plane holds no SnapshotPacks draft for snapshot ${request.snapshot_id}, so it cannot name its packs and the session keeps its previous snapshot`,
       );
     }
     const packs = new Set(draft.packs);
@@ -4580,18 +4607,24 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .toArray();
       if (stillPending === undefined) return { kind: "Answered" };
       await this.env.STORE.put(packListKey(request.storage_key), JSON.stringify(sorted));
-      await this.env.STORE.delete(draftKey(request.storage_key));
       return { kind: "Stored", ...this.storeSnapshot(request, message.uploadedBytes, ended) };
     });
   }
 
-  private recordSnapshotFailure(request: SnapshotRequestRow, reason: string, detail: string, failedAt: string): void {
-    this.ctx.storage.transactionSync(() => this.writeSnapshotFailure(request, reason, detail, failedAt));
+  private recordSnapshotFailure(
+    request: SnapshotRequestRow,
+    reason: string,
+    detail: string,
+    failedAt: string,
+  ): boolean {
+    return this.ctx.storage.transactionSync(() => this.writeSnapshotFailure(request, reason, detail, failedAt));
   }
 
-  private writeSnapshotFailure(request: SnapshotRequestRow, reason: string, detail: string, failedAt: string): void {
+  private writeSnapshotFailure(request: SnapshotRequestRow, reason: string, detail: string, failedAt: string): boolean {
     const sql = this.ctx.storage.sql;
-    sql.exec("DELETE FROM snapshot_requests WHERE snapshot_id = ?", request.snapshot_id);
+    const ended =
+      sql.exec("DELETE FROM snapshot_requests WHERE snapshot_id = ?", request.snapshot_id).rowsWritten === 0;
+    if (ended) return false;
     sql.exec(
       "INSERT INTO snapshot_failures (snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key, reason, detail, failed_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       request.snapshot_id,
@@ -4605,6 +4638,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       failedAt,
       Date.now(),
     );
+    return true;
   }
 
   private async snapshotAnswer(
@@ -4617,6 +4651,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return null;
     };
     const sql = this.ctx.storage.sql;
+    const answered = (): Promise<null> | null => {
+      const [stored] = sql.exec("SELECT 1 FROM snapshots WHERE snapshot_id = ?", message.snapshotId).toArray();
+      return stored === undefined ? notStored("RequestNotPending") : null;
+    };
     const [request] = sql
       .exec<SnapshotRequestRow>(
         "SELECT snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key FROM snapshot_requests WHERE snapshot_id = ?",
@@ -4625,8 +4663,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .toArray();
     if (request === undefined) {
       if (message.type === "SnapshotFailed") return null;
-      const [stored] = sql.exec("SELECT 1 FROM snapshots WHERE snapshot_id = ?", message.snapshotId).toArray();
-      return stored === undefined ? notStored("RequestNotPending") : null;
+      return answered();
     }
     const session = this.sessionRow(request.session_id);
     if (session?.host_id !== hostId) {
@@ -4650,9 +4687,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return null;
     }
     const outcome = await this.snapshotOutcome(tenantId, hostId, request, message);
-    if (outcome.kind === "Answered") return notStored("RequestNotPending");
+    if (outcome.kind === "Answered") return answered();
     if (outcome.kind === "Rejected") {
-      this.recordSnapshotFailure(request, "UploadRejected", outcome.detail, iso(Date.now()));
+      if (!this.recordSnapshotFailure(request, "UploadRejected", outcome.detail, iso(Date.now()))) return answered();
       await this.prebuildUnstored(session, outcome.detail);
       await this.snapshotNotStored(tenantId, request, outcome.detail);
       if (session.state === "Stopping") await this.returnToIdle(tenantId, session.session_id);

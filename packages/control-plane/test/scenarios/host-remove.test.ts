@@ -116,7 +116,9 @@ test("removing a host with a running turn and a queued one fails the running tur
   const restoring = await other.next("TurnOffer");
   assert.deepEqual([restoring.turnId, restoring.snapshots.length], [queued, 1]);
   const moved = await world.fetch(world.owner, "GET", `/v1/sessions/${session.sessionId}`);
-  assert.equal(SessionSchema.parse(await moved.json()).hostId, other.hostId);
+  const movedSession = SessionSchema.parse(await moved.json());
+  assert.ok("hostId" in movedSession);
+  assert.equal(movedSession.hostId, other.hostId);
   assert.equal(ledgerSent(world, host.hostId), sentBefore);
 });
 

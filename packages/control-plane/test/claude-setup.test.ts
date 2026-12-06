@@ -103,6 +103,8 @@ test("the setup offer carries the box's image, its token URL and credential, and
     ended_at: null,
     created_at: 1_000_000_000,
     updated_at: 1_000_000_000,
+    box_memory_mib: 4096,
+    box_disk_mib: 32_768,
   };
   const image = {
     kind: "Full" as const,

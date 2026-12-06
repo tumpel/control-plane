@@ -28,6 +28,7 @@ import { Agent, setGlobalDispatcher } from "undici";
 import { z } from "zod";
 import type { StoredControlMessage } from "../../../src/channel/protocol.ts";
 import { CLAUDE_CODE_VERSION } from "../../../src/harness-catalog.ts";
+import type { TenantRequest } from "../../../src/tenant-api.ts";
 import { CLAUDE_CODE_AMD64_RELEASE } from "../../release-fixture.ts";
 import { TEST_SETTINGS } from "../../timing.ts";
 
@@ -44,12 +45,13 @@ import {
   RateLimiter,
   Runtime,
   type ServerSocket,
-  type SqlStorage,
   type Storage,
   type StorageCopy,
 } from "./runtime.ts";
 import { type RequestInit, request, ScenarioServer, settle } from "./server.ts";
 import { hostKey, Supervisor, type SupervisorOptions, until } from "./supervisor.ts";
+
+type SqlStorage = import("@cloudflare/workers-types/index.ts").SqlStorage;
 
 export type { TurnOffer } from "./supervisor.ts";
 
@@ -443,6 +445,34 @@ export class World {
     return held.ctx.getWebSockets();
   }
 
+  restartHostChannel(hostId: string): Promise<unknown> {
+    return this.hostChannels.restart(hostId);
+  }
+
+  eventChannelSockets(): ServerSocket[] {
+    const channel = this.eventChannels().instances.get(this.owner.tenantId);
+    return channel?.ctx.getWebSockets() ?? [];
+  }
+
+  eventChannels(): Namespace<object> {
+    return this.env.EVENTS as Namespace<object>;
+  }
+
+  tenantSockets(): ServerSocket[] {
+    return this.tenants.instance(this.owner.tenantId).ctx.getWebSockets();
+  }
+
+  hibernateTenant(): void {
+    this.tenants.hibernate(this.owner.tenantId);
+  }
+
+  tenantRpc(): {
+    handle(request: TenantRequest): Promise<unknown>;
+    handleForTenant(request: TenantRequest, writes: number): Promise<unknown>;
+  } {
+    return this.tenants.instance(this.owner.tenantId).object as ReturnType<World["tenantRpc"]>;
+  }
+
   hibernateHostChannel(hostId: string): void {
     this.hostChannels.hibernate(hostId);
   }
@@ -644,7 +674,7 @@ export class World {
   }
 
   async restartTenant(tenantId: string = TENANT_ID): Promise<void> {
-    this.tenants.restart(tenantId);
+    void this.tenants.restart(tenantId);
     await this.runtime.settle();
   }
 
@@ -822,7 +852,7 @@ export class World {
   }
 
   tenantSql(): SqlStorage {
-    return this.tenants.instance(TENANT_ID).ctx.storage.sql;
+    return this.tenants.instance(TENANT_ID).ctx.storage.sql as unknown as SqlStorage;
   }
 
   async transcript(
