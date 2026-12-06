@@ -139,6 +139,7 @@ const sessionArchived = (sessionId: string, refused: string): Refused =>
   });
 
 const hostOffline = async (env: Env, caller: Caller, session: Session, retry: string): Promise<Refused | null> => {
+  if (session.state === "Queued") return null;
   const host = await hostOf(env.DB, caller.tenantId, session.hostId);
   if (host !== null && host.state !== "Revoked" && session.state !== "Unknown") return null;
   return refuse(409, {
@@ -279,7 +280,7 @@ export const unplaced = (
 };
 
 export const stranded = (
-  session: Pick<Session, "sessionId" | "hostId">,
+  session: { sessionId: string; hostId: string },
   hosts: HostRecord[],
   missingTurnIds: string[],
 ): Refused<"HostOffline"> => {
@@ -757,7 +758,11 @@ export const sendFailure = (
   session: Session,
   hosts: HostRecord[],
 ): SendFailure => {
-  if (sent.kind === "Stranded") return { kind: sent.kind, ...stranded(session, hosts, sent.missingTurnIds) };
+  if (sent.kind === "Stranded") {
+    if (session.state === "Queued")
+      throw new Error(`session ${sessionId} is queued on no host, and its send was stranded`);
+    return { kind: sent.kind, ...stranded(session, hosts, sent.missingTurnIds) };
+  }
   if (sent.kind === "Unplaced") return { kind: sent.kind, ...unplaced(sent.hosts, "send the turn again") };
   if (sent.kind === "Draining") return { kind: sent.kind, ...refuse(503, deployInProgress("send the turn again")) };
   if (sent.kind === "ReleaseUnreadable") {
