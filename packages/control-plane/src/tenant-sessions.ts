@@ -543,6 +543,10 @@ const SNAPSHOT_SELECT = `SELECT * FROM (
 
 const BOX_IDLE_SECONDS = 15 * 60;
 const IN_FLIGHT = ["Offered", "Running"];
+const BUDGET_START = (turn: string): string =>
+  `MAX(${turn}.created_at, COALESCE((SELECT MAX(e.updated_at) FROM turns e WHERE e.session_id = ${turn}.session_id
+    AND e.state NOT IN (${IN_FLIGHT.map((state) => `'${state}'`).join(", ")})
+    AND (e.created_at, e.turn_id) < (${turn}.created_at, ${turn}.turn_id)), 0))`;
 const PREBUILD_FIX = "Fix what the detail names, then start the prebuild again with rebuild set";
 
 export type TenantHostMessage = Exclude<HostMessage, SupervisorUpdateMessage | { type: "SnapshotUploadsRenew" }>;
@@ -1613,17 +1617,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private budgetStart(turn: TurnRow): number {
-    const [ended] = this.ctx.storage.sql
-      .exec<{ at: number | null }>(
-        `SELECT MAX(updated_at) AS at FROM turns WHERE session_id = ? AND state NOT IN (${IN_FLIGHT.map(() => "?").join(", ")})
-        AND (created_at, turn_id) < (?, ?)`,
-        turn.session_id,
-        ...IN_FLIGHT,
-        turn.created_at,
-        turn.turn_id,
-      )
+    const [started] = this.ctx.storage.sql
+      .exec<{ at: number }>(`SELECT ${BUDGET_START("t")} AS at FROM turns t WHERE t.turn_id = ?`, turn.turn_id)
       .toArray();
-    return Math.max(turn.created_at, ended?.at ?? 0);
+    if (started === undefined) throw new Error(`turn ${turn.turn_id} has no row to start its budget from`);
+    return started.at;
   }
 
   private async runQueued(tenantId: string, turnId: string): Promise<void> {
@@ -2097,8 +2095,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .exec<HoldRow>(
         `SELECT s.session_id, s.box_id, t.turn_id,
           COALESCE((SELECT r.box_retention FROM session_box_retention r WHERE r.session_id = s.session_id), 'Auto') AS box_retention, c.turn_id IS NOT NULL AS cancel_pending,
-          MAX(t.created_at, COALESCE((SELECT MAX(e.updated_at) FROM turns e WHERE e.session_id = s.session_id
-            AND e.state NOT IN ('Offered', 'Running') AND (e.created_at, e.turn_id) < (t.created_at, t.turn_id)), 0)) AS budget_start,
+          ${BUDGET_START("t")} AS budget_start,
           lc.turn_id IS NULL OR (st.turn_id IS NOT NULL AND (st.created_at, st.turn_id) >= (lc.created_at, lc.turn_id)) AS snapshot_current
         FROM sessions s
         LEFT JOIN turns t ON t.turn_id = (SELECT x.turn_id FROM turns x WHERE x.session_id = s.session_id AND x.box_id = s.box_id
@@ -2990,10 +2987,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       });
       const detail = `${cancelledBy} stopped the session and cancelled the turn while it was ${turn.state}`;
       await this.failTurn(tenantId, running, "Cancelled", detail, iso(now), "Stopping");
-      if (turn.state === "Running") {
-        this.ctx.storage.sql.exec("INSERT OR IGNORE INTO turn_cancels (turn_id) VALUES (?)", running);
-        await this.host(session.host_id).send({ type: "TurnCancel", turnId: running });
-      }
+      if (turn.state === "Running") await this.host(session.host_id).send({ type: "TurnCancel", turnId: running });
     }
     const latest = this.latestTurn(sessionId, null);
     if (latest === null) throw new Error(`session ${sessionId} has no turn, though a start always offers one`);
@@ -3168,6 +3162,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
         `host ${hostId} answered the teardown of box ${message.boxId} of session ${message.sessionId} of tenant ${tenantId}, which it was not asked for`,
       );
     }
+    if (message.type === "BoxGone")
+      this.ctx.storage.sql.exec(
+        "DELETE FROM turn_cancels WHERE turn_id IN (SELECT turn_id FROM turns WHERE session_id = ? AND box_id = ?)",
+        session.session_id,
+        message.boxId,
+      );
     if (session.box_id !== message.boxId) return null;
     if (message.type === "BoxGone" && session.state === "Running") {
       await this.boxGoneUnderTurn(tenantId, hostId, session);
@@ -3837,13 +3837,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     hostId: string,
     message: SessionHostMessage,
   ): Promise<HostReply | null> {
-    if (message.type === "TurnFailed" || message.type === "TurnComplete")
-      this.ctx.storage.sql.exec("DELETE FROM turn_cancels WHERE turn_id = ?", message.turnId);
-    if (message.type === "BoxGone")
-      this.ctx.storage.sql.exec(
-        "DELETE FROM turn_cancels WHERE turn_id IN (SELECT turn_id FROM turns WHERE box_id = ?)",
-        message.boxId,
-      );
     if (message.type === "SnapshotChunks") return this.snapshotChunks(tenantId, hostId, message);
     if (message.type === "SnapshotChunkCheck") return this.snapshotChunkCheck(tenantId, hostId, message);
     if (message.type === "SnapshotIndexAsk") return this.snapshotIndexAsk(tenantId, hostId, message);
@@ -3865,6 +3858,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const offered = this.offeredTurn(hostId, message);
     if (offered.type === "Refused") return offered;
+    if (message.type === "TurnComplete")
+      this.ctx.storage.sql.exec("DELETE FROM turn_cancels WHERE turn_id = ?", message.turnId);
     await this.turnEvent(tenantId, offered, message);
     return null;
   }
@@ -4091,6 +4086,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const offered = this.offeredTurn(hostId, message);
     if (offered.type === "Refused") return offered;
     const { turn, session } = offered;
+    this.ctx.storage.sql.exec("DELETE FROM turn_cancels WHERE turn_id = ?", turn.turn_id);
     const now = Date.now();
     if (message.reason === "HostUpdating" && turn.state === "Offered") {
       await this.offerElsewhere(tenantId, session, turn);
@@ -4330,6 +4326,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const sql = this.ctx.storage.sql;
     await this.endTurn(tenantId, turn, now, (ended) => {
       this.recordTurnFailure(turn.session_id, turnId, failure.reason, failure.detail, failedAt, ended.lineCount, now);
+      if (reason === "Cancelled" && turn.state === "Running")
+        sql.exec("INSERT INTO turn_cancels (turn_id) VALUES (?)", turnId);
       const unborn = sessionState === "Idle" && turn.state === "Offered" && this.boxUnborn(turn);
       const entered = unborn ? "Stopped" : sessionState;
       sql.exec(

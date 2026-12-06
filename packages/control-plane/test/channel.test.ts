@@ -141,6 +141,12 @@ const setup = (revoked = false, newer: Partial<control.MessageVersions> = {}) =>
         },
         host: peer,
         ledger,
+        connection: {
+          load: (): control.ControlConnection => link.connection,
+          save: (connection: control.ControlConnection) => {
+            link.connection = connection;
+          },
+        },
         prepareOffer,
         prepareClaudeSetup: async (stored) => ({
           kind: "Withdrawn",
@@ -153,6 +159,7 @@ const setup = (revoked = false, newer: Partial<control.MessageVersions> = {}) =>
       deliver: async (envelope: HostEnvelope) => {
         const received = await control.receive(link.connection, JSON.stringify(envelope), link.context);
         link.connection = received.connection;
+        if (received.event.kind === "Welcomed") await control.welcome(null, link.context);
         if (received.event.kind === "Message" && link.connection.phase === "Open")
           link.connection = control.acknowledge(link.connection, received.event.frame.seq, link.context);
         if (received.event.kind !== "None") link.events.push(received.event);
@@ -623,7 +630,7 @@ test("a Hello offering 37 to 39 is welcomed on 39 with no ack and its resendFrom
     heldTurnIds: [],
     resendFrom: 4,
   } as HostEnvelope);
-  assert.deepEqual(link.connection, { phase: "Open", protocolVersion: 39, cursor: 3 });
+  assert.deepEqual(link.connection, { phase: "Open", protocolVersion: 39, cursor: 3, replayedThrough: 0 });
   assert.deepEqual(link.sent.at(-1), {
     type: "Welcome",
     hostId: HOST_ID,
