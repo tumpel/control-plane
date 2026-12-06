@@ -48,7 +48,7 @@ import type {
   StoredControlMessage,
 } from "./channel/protocol.ts";
 import { SETUP_BOX } from "./claude-setup.ts";
-import { successResultOf } from "./compact.ts";
+import { compactorOf, successResultOf } from "./compact.ts";
 import { TURN_TOKEN_PURPOSE, turnToken } from "./connector-oauth.ts";
 import {
   copyPersonaConnectors,
@@ -4292,21 +4292,20 @@ export abstract class TenantSessions extends DurableObject<Env> {
       }
     }
     if (raw.size === 0 && compact.size === 0) return;
-    const cursor: TranscriptCursor = {
-      kind: "Lines",
+    const batch = {
+      sessionId: session.session_id,
+      turnId: turn.turn_id,
+      after: last,
       sessionState: SessionStateSchema.parse(session.state),
-      harness,
-      start: last,
       lastLineSeq,
-      inFlight: true,
     };
+    const compactor = compact.size === 0 ? null : compactorOf(harness);
     for (const [isCompact, followers] of [
       [false, raw],
       [true, compact],
     ] as const) {
-      if (followers.size === 0) continue;
-      const frame = transcriptBatchFrame(lines, isCompact, cursor, session.session_id, turn.turn_id);
-      if (frame === null) continue;
+      if (followers.size === 0 || (isCompact && compactor === null)) continue;
+      const frame = transcriptBatchFrame(lines, isCompact ? compactor : null, batch);
       const data = JSON.stringify(frame);
       for (const socket of followers) sendEvent(socket, data);
     }

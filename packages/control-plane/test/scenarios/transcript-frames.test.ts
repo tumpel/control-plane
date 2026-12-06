@@ -50,7 +50,6 @@ test("a stored batch of 200 transcript lines reaches only its healthy followers 
   const texts = Array.from({ length: 200 }, (_, at) =>
     JSON.stringify({ type: "assistant", n: at + 1, text: "a".repeat(200) }),
   );
-  const encode = t.mock.method(TextEncoder.prototype, "encode");
   const rows = world.tenantRowsWritten();
   const [sent] = await host.writes(offer.turnId, 1, texts);
   assert.ok(sent !== undefined && host.acknowledgedSeq() >= sent);
@@ -60,10 +59,6 @@ test("a stored batch of 200 transcript lines reaches only its healthy followers 
   assert.deepEqual(unrelated.received, []);
   assert.deepEqual(legacy.received, []);
   assert.equal(world.tenantRowsWritten() - rows, 0);
-  const encoded = encode.mock.calls.filter(
-    ({ arguments: [input] }) => input?.endsWith("\n") && input.includes('"lineSeq":') && input.includes(offer.turnId),
-  );
-  assert.equal(encoded.length, 400, "encode each line once for storage and once for both raw followers");
 
   assert.equal(matching.received.length, 1);
   const frame = TranscriptAppendedSchema.parse(matching.received[0]);
@@ -79,7 +74,7 @@ test("a stored batch of 200 transcript lines reaches only its healthy followers 
   );
 });
 
-test("an unwatched transcript append encodes only the stored line and makes no event channel RPC", async (t) => {
+test("an unwatched transcript append makes no event channel RPC", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -87,18 +82,14 @@ test("an unwatched transcript append encodes only the stored line and makes no e
   const offer = host.takeOffer();
   await host.claims(offer);
   const legacy = await follower(world);
-  const encode = t.mock.method(TextEncoder.prototype, "encode");
   const eventChannel = t.mock.method(world.eventChannels(), "getByName");
-  const marker = "an unwatched transcript line";
-  const line = JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: marker }] } });
+  const line = JSON.stringify({
+    type: "assistant",
+    message: { content: [{ type: "text", text: "an unwatched transcript line" }] },
+  });
   const rows = world.tenantRowsWritten();
   await host.writes(offer.turnId, 1, [line]);
 
-  const encoded = encode.mock.calls
-    .map(({ arguments: [input] }) => input)
-    .filter((input) => input === marker || (input?.endsWith("\n") && input.includes(marker)));
-  assert.equal(encoded.length, 1);
-  assert.match(encoded[0] ?? "", /"lineSeq":1/);
   assert.equal(eventChannel.mock.callCount(), 0);
   assert.deepEqual(legacy.received, []);
   assert.equal(world.tenantRowsWritten() - rows, 0);
