@@ -73,9 +73,15 @@ const startsStored = async (
 const archives = (world: World, sessionId: string): Promise<unknown> =>
   world.call("archiveSession", { tenantId: TENANT_ID, sessionId, now: Date.now() });
 
-const cleanupSteps = async (world: World): Promise<number[]> => {
+const cleanupSteps = async (world: World): Promise<number> => {
+  let steps = 0;
+  while (await world.alarmStep()) steps += 1;
+  return steps;
+};
+
+const timedCleanupSteps = async (world: World): Promise<number[]> => {
   const steps: number[] = [];
-  for (let ms = await world.alarmStep(); ms !== null; ms = await world.alarmStep()) steps.push(ms);
+  for (let ms = await world.alarmStepMs(); ms !== null; ms = await world.alarmStepMs()) steps.push(ms);
   return steps;
 };
 
@@ -95,12 +101,11 @@ test("a cleanup run after a release deletes an orphan pack older than an hour, k
 
   await archives(world, released.sessionId);
   await world.restartTenant();
-  assert.equal(await world.alarmStep(), null, "the run waits 10 minutes for more releases");
+  assert.equal(await world.alarmStep(), false, "the run waits 10 minutes for more releases");
   await world.tick(10 * MINUTE_MS);
-  const first = await world.alarmStep();
-  assert.notEqual(first, null, "the release starts a run after 10 minutes");
+  assert.ok(await world.alarmStep(), "the release starts a run after 10 minutes");
   await world.restartTenant();
-  const steps = await cleanupSteps(world);
+  const steps = await timedCleanupSteps(world);
 
   assert.ok(steps.length > 0, "the restarted tenant runs a fresh run to its end");
   assert.ok(Math.max(...steps) <= BUDGET_MS, `every step stays within ${BUDGET_MS} ms: ${steps.join(", ")}`);
@@ -123,7 +128,7 @@ test("a snapshot stored during a run keeps the old pack it reuses from the snaps
   await world.tick(61 * MINUTE_MS);
   await archives(world, other.sessionId);
   await world.tick(10 * MINUTE_MS);
-  assert.notEqual(await world.alarmStep(), null, "the archive starts a run");
+  assert.ok(await world.alarmStep(), "the archive starts a run");
 
   await world.sendTurn(kept.sessionId, "change one file");
   const second = host.takeOffer();
@@ -146,7 +151,7 @@ test("a snapshot stored during a run keeps the old pack it reuses from the snaps
   assert.equal(await world.store.head(`${kept.storageKey}.packs`), null, "the newer snapshot released the older");
   const steps = await cleanupSteps(world);
 
-  assert.ok(steps.length > 0, "the run finishes past the released input");
+  assert.ok(steps > 0, "the run finishes past the released input");
   assert.notEqual(await world.store.head(packKey(reused)), null, "the reused old pack stays");
 });
 
@@ -176,7 +181,7 @@ test("a pack only a failed upload names stays through a cleanup run, and another
   await archives(world, other.sessionId);
   await world.tick(10 * MINUTE_MS);
   const steps = await cleanupSteps(world);
-  assert.ok(steps.length > 0, "the archive runs a cleanup");
+  assert.ok(steps > 0, "the archive runs a cleanup");
   assert.notEqual(await world.store.head(packKey(held)), null, "the failed upload's pack list keeps its pack");
 
   const second = await world.startSession({ prompt: "build on the held tree", tags: [] });
@@ -236,7 +241,7 @@ test("a refused snapshot's packs survive a cleanup run, so the box's next snapsh
   await archives(world, other.sessionId);
   await world.tick(10 * MINUTE_MS);
   const steps = await cleanupSteps(world);
-  assert.ok(steps.length > 0, "the archive runs a cleanup");
+  assert.ok(steps > 0, "the archive runs a cleanup");
 
   const { turnId } = await world.sendTurn(session.sessionId, "change one file");
   const next = host.takeOffer();
@@ -302,7 +307,7 @@ test("a failure recorded before this change, with a draft and no pack list, has 
   await world.tick(10 * MINUTE_MS);
   const steps = await cleanupSteps(world);
 
-  assert.ok(steps.length > 0, "the archive runs a cleanup");
+  assert.ok(steps > 0, "the archive runs a cleanup");
   assert.notEqual(await world.store.head(packKey(held)), null, "the failure's draft keeps its pack");
 });
 
@@ -336,7 +341,7 @@ test("an idle session whose last snapshot was refused does not stop cleanup: a r
   await world.tick(10 * MINUTE_MS);
   const steps = await cleanupSteps(world);
 
-  assert.ok(steps.length > 0, "the archive runs a cleanup");
+  assert.ok(steps > 0, "the archive runs a cleanup");
   assert.equal(await world.store.head(orphan), null, "the unrelated old orphan goes");
   assert.notEqual(await world.store.head(packKey(base)), null, "the refused snapshot's pack stays");
 });
@@ -379,7 +384,7 @@ test("a written pack object storage already holds is presigned again and survive
   await world.tick(10 * MINUTE_MS);
   const steps = await cleanupSteps(world);
 
-  assert.ok(steps.length > 0, "the archive runs a cleanup");
+  assert.ok(steps > 0, "the archive runs a cleanup");
   assert.notEqual(await world.store.head(packKey(written)), null, "the written pack stays");
 });
 
@@ -399,7 +404,7 @@ test("a pack an open upload names and writes again between the sweep's draft mar
   await archives(world, other.sessionId);
   await world.restartTenant();
   await world.tick(10 * MINUTE_MS);
-  assert.notEqual(await world.alarmStep(), null, "the archive starts a run");
+  assert.ok(await world.alarmStep(), "the archive starts a run");
   const manifest = JSON.stringify({ entries: [] }, null, 1);
   const rootDigest = createHash("sha256").update(manifest).digest("hex");
   const root = { digest: rootDigest, packDigest: rootDigest, offset: 0, length: Buffer.byteLength(manifest) };
@@ -503,11 +508,12 @@ for (const packsPerList of [30, 1]) {
       sweeps.push(steps + 1);
       return list(options);
     });
-    while ((await world.alarmStep()) !== null) steps += 1;
+    while (await world.alarmStep()) steps += 1;
     assert.ok(!read.includes(`${TENANT_ID}/live-packs.json`), "no cleanup step reads the live pack names");
     assert.ok(steps > 1, "one run of several steps");
 
-    const firstSweep = sweeps[0] ?? Number.NaN;
+    const [firstSweep] = sweeps;
+    assert.ok(firstSweep !== undefined, "the run reaches its sweep");
     const timed = {
       start: 1,
       firstMark: 2,
@@ -516,11 +522,16 @@ for (const packsPerList of [30, 1]) {
       latePage: steps - 5,
       lastPage: steps,
     };
-    const cold = Object.entries(timed).map(([name, step]) => ({
-      name,
-      step,
-      ms: world.childCleanupStepMs(seeded, step),
-    }));
+    for (const [name, step] of Object.entries(timed)) {
+      assert.ok(
+        Number.isInteger(step) && step >= 1 && step <= steps,
+        `the ${name}, step ${step}, is a step of the run`,
+      );
+    }
+    const measured = new Map(
+      [...new Set(Object.values(timed))].map((step) => [step, world.childCleanupStepMs(seeded, step)]),
+    );
+    const cold = Object.entries(timed).map(([name, step]) => ({ name, step, ms: measured.get(step) ?? null }));
     console.log(
       `${packsPerList} packs a list: ${steps} steps, cold ${cold.map(({ name, step, ms }) => `${name} ${step}: ${ms?.toFixed(2)} ms`).join(", ")}`,
     );
@@ -581,7 +592,7 @@ test("a draft that grows past 256 KiB between the sweep's draft mark and its del
     }
     return list(options);
   });
-  while (lists === 0) assert.notEqual(await world.alarmStep(), null, "the run reaches its first delete step");
+  while (lists === 0) assert.ok(await world.alarmStep(), "the run reaches its first delete step");
 
   assert.notEqual(await world.store.head(orphan), null, "the step that saw the grown draft deletes nothing");
   await cleanupSteps(world);

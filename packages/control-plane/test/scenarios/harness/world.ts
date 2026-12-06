@@ -233,6 +233,7 @@ export class World {
       TENANT_METRICS: this.runtime.namespace(TenantMetrics, () => env),
       METRICS: { writeDataPoint: (point: World["dataPoints"][number]) => this.dataPoints.push(point) },
       METRICS_DATASET: "tumpel_metrics_scenario",
+      OPENROUTER_ORIGIN: "https://openrouter.scenario.test",
       TUMPEL_SETTINGS: SETTINGS,
       SECRETS_KEK: Buffer.alloc(32, 7).toString("base64"),
       R2_BUCKET_NAME: "store",
@@ -533,21 +534,17 @@ export class World {
     return supervisor;
   }
 
-  private async coldMs(step: () => Promise<unknown>): Promise<number> {
+  private async coldMs<T>(step: () => Promise<T>): Promise<{ result: T; ms: number }> {
     collectYoungGarbage();
     const started = cpuMs();
-    await step();
-    const elapsed = cpuMs() - started;
+    const result = await step();
+    const ms = cpuMs() - started;
     await this.runtime.settle();
-    return elapsed;
+    return { result, ms };
   }
 
-  computeMs(operation: string, input: unknown): Promise<number> {
-    return this.coldMs(() =>
-      this.api.call(operation, input).catch((error: unknown) => {
-        if (error instanceof Error && /as invalid:/.test(error.message)) throw error;
-      }),
-    );
+  computeMs(operation: string, input: unknown): Promise<{ result: unknown; ms: number }> {
+    return this.coldMs(() => this.api.call(operation, input));
   }
 
   async seeded(): Promise<string> {
@@ -599,17 +596,38 @@ export class World {
     return steps;
   }
 
-  async alarmStep(tenantId: string = TENANT_ID): Promise<number | null> {
+  private async dueAlarm(tenantId: string): Promise<(() => Promise<void>) | null> {
     const { object, ctx } = this.tenants.instance(tenantId);
     const at = ctx.storage.alarmAt;
     if (at === null || at > Date.now()) return null;
     ctx.storage.alarmAt = null;
     await ctx.unblocked();
-    return this.coldMs(() => (object as unknown as { alarm(): Promise<void> }).alarm());
+    return () => (object as unknown as { alarm(): Promise<void> }).alarm();
+  }
+
+  async alarmStep(tenantId: string = TENANT_ID): Promise<boolean> {
+    const alarm = await this.dueAlarm(tenantId);
+    if (alarm === null) return false;
+    await alarm();
+    await this.runtime.settle();
+    return true;
+  }
+
+  async alarmStepMs(tenantId: string = TENANT_ID): Promise<number | null> {
+    const alarm = await this.dueAlarm(tenantId);
+    return alarm === null ? null : (await this.coldMs(alarm)).ms;
   }
 
   hostOnline(name: string): Promise<Host> {
     return this.online(this.owner, name);
+  }
+
+  async hostRecords(): Promise<HostRecord[]> {
+    const listHostRecords = await imported<(env: unknown, tenantId: string) => Promise<HostRecord[]>>(
+      "hosts.ts",
+      "listHostRecords",
+    );
+    return listHostRecords(this.env, TENANT_ID);
   }
 
   async restartTenant(tenantId: string = TENANT_ID): Promise<void> {

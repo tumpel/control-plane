@@ -150,7 +150,7 @@ test("every cleanup step, the delete step too, stays within the budget beside 20
   const steps = world.childCleanupSteps(await world.seeded());
   await world.restartTenant();
   let replayed = 0;
-  while ((await world.alarmStep()) !== null) replayed += 1;
+  while (await world.alarmStep()) replayed += 1;
   assert.equal(steps.length, replayed, "the child measures every step the parent replays");
   console.log(`cleanup beside 20 open uploads: ${steps.map((ms) => ms.toFixed(2)).join(", ")} ms`);
   assert.ok(

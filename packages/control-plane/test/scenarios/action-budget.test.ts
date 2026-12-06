@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { test } from "node:test";
-import { HostFrameSchema } from "@tumpel/schemas";
+import { HostFrameSchema, SecretSetSchema } from "@tumpel/schemas";
 import type { z } from "zod";
 import { TENANT_OPERATIONS } from "../../src/tenant-api.ts";
 import { type Known, loadedTenant } from "./harness/loaded-tenant.ts";
@@ -123,7 +124,7 @@ const timed = async (
     world.childMs(await world.seeded(), { kind: "Operation", operation: name, input }) ?? Number.POSITIVE_INFINITY;
   const afterRestart = async (): Promise<number> => {
     await world.restartTenant();
-    return world.computeMs(name, input);
+    return (await world.computeMs(name, input)).ms;
   };
   const child = CHILD_OPERATIONS.has(name);
   const ms = await (child ? inChild() : afterRestart()).catch((error: unknown) => {
@@ -136,7 +137,34 @@ const timed = async (
 test("every Tenant API operation and host frame computes within its budget once after a restart on a loaded tenant", {
   timeout: 900_000,
 }, async (t) => {
-  const { world, known } = await loadedTenant(t);
+  const loaded = await loadedTenant(t);
+  const { world, host } = loaded;
+  const secretSet = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/secret-sets",
+    JSON.stringify({ name: "setup", secrets: [] }),
+  );
+  const { secretSetId } = SecretSetSchema.parse(await secretSet.json());
+  const setup = await world.fetch(world.owner, "POST", "/v1/claude-setups", JSON.stringify({ secretSetId }));
+  assert.equal(setup.status, 200, await setup.clone().text());
+  const offer = await host.next("ClaudeSetupBoxOffer");
+  const p256dh = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).publicKey.export({ format: "jwk" });
+  const known: Known = {
+    ...loaded.known,
+    url: "https://scenario.test/x",
+    controlPlaneOrigin: "https://scenario.test",
+    p256dh: Buffer.concat([
+      Buffer.from([4]),
+      Buffer.from(p256dh.x ?? "", "base64url"),
+      Buffer.from(p256dh.y ?? "", "base64url"),
+    ]).toString("base64url"),
+    auth: randomBytes(16).toString("base64url"),
+    hosts: await world.hostRecords(),
+    hostId: host.hostId,
+    claudeSetupId: offer.claudeSetupId,
+    boxId: offer.boxId,
+  };
   const results: Result[] = [];
   const broken: string[] = [];
   const operations = Object.entries(TENANT_OPERATIONS)
