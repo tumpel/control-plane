@@ -170,6 +170,10 @@ export const hostReports = sqliteTable("host_reports", {
   present: integer("present").notNull().default(sql`0`),
 });
 
+export const hostWelcomes = sqliteTable("host_welcomes", {
+  hostId: text("host_id").notNull().primaryKey(),
+});
+
 export const oauthConnectorGrants = sqliteTable("oauth_connector_grants", {
   connectorId: text("connector_id")
     .primaryKey()
@@ -868,6 +872,13 @@ export const triggers = sqliteTable(
   },
   (table) => [unique().on(table.name)],
 );
+
+export const turnCancels = sqliteTable("turn_cancels", {
+  turnId: text("turn_id")
+    .notNull()
+    .primaryKey()
+    .references((): AnySQLiteColumn => turns.turnId, { onDelete: "cascade" }),
+});
 
 export const turnFailures = sqliteTable("turn_failures", {
   turnId: text("turn_id")
