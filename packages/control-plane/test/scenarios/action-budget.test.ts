@@ -121,7 +121,7 @@ const timed = async (
     return;
   }
   const inChild = async (): Promise<number> =>
-    world.childMs(await world.seeded(), { kind: "Operation", operation: name, input }) ?? Number.POSITIVE_INFINITY;
+    world.childRun(await world.seeded(), { kind: "Operation", operation: name, input }).ms ?? Number.POSITIVE_INFINITY;
   const afterRestart = async (): Promise<number> => {
     await world.restartTenant();
     return (await world.computeMs(name, input)).ms;

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { SessionSchema } from "@tumpel/schemas";
+import { EventsReadSchema, SessionSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { DIGESTS_PER_PART, sha256, storageKeyOf, storesTree, tree } from "./harness/snapshot-chunks.ts";
 import { COLD_CHILD_BUDGET_MS, TENANT_ID, UNMETERED, World } from "./harness/world.ts";
@@ -85,8 +85,9 @@ test("a cold session list page of 50 on a tenant of 1400 sessions stays inside t
   ]);
   const ordered = [...expected.keys()];
 
-  const ms = world.childMs(await world.seeded(), PAGE_CASE) ?? Number.POSITIVE_INFINITY;
-  const page = SessionSchema.array().parse(await read("/v1/sessions?limit=50"));
+  const cold = world.childRun(await world.seeded(), PAGE_CASE);
+  const ms = cold.ms ?? Number.POSITIVE_INFINITY;
+  const page = z.object({ sessions: SessionSchema.array() }).parse(cold.result).sessions;
   console.log(`a cold page of 50 of 1400 sessions took ${ms.toFixed(2)} ms`);
   assert.deepEqual(
     page.map(({ sessionId }) => sessionId),
@@ -168,8 +169,9 @@ test("a child times a small step under 10 ms while the parent holds a large heap
   const ballast = Array.from({ length: 3_000_000 }, (_, at) => ({ at, text: `ballast ${at}` }));
 
   const input = { tenantId: TENANT_ID, afterEventId: null, events: [], sessionId: null, triggerId: null };
-  const ms = world.childMs(seeded, { kind: "Operation", operation: "listEvents", input });
+  const { ms, result } = world.childRun(seeded, { kind: "Operation", operation: "listEvents", input });
 
+  z.object({ listed: EventsReadSchema }).parse(result);
   console.log(`listEvents in a child beside ${ballast.length} parent objects: ${ms?.toFixed(2)} ms`);
   assert.ok(ms !== null && ms < 10, `the child step took ${ms} ms`);
 });

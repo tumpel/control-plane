@@ -144,19 +144,45 @@ test("a SnapshotPacks part and a SnapshotDone each stay within the budget on a r
   const { message, manifest, root } = snapshotPacks(request, written, [sha256("seeded 0 pack 0")]);
 
   await world.restartTenant();
-  const { ms: packsMs } = await world.computeMs("hostMessage", { tenantId: TENANT_ID, hostId: host.hostId, message });
+  const { result: packsResult, ms: packsMs } = await world.computeMs("hostMessage", {
+    tenantId: TENANT_ID,
+    hostId: host.hostId,
+    message,
+  });
+  const uploads = z
+    .object({
+      reply: z.object({
+        type: z.literal("SnapshotPackUploads"),
+        snapshotId: z.string(),
+        part: z.number(),
+        uploads: z.array(z.object({ packDigest: z.string() })),
+      }),
+    })
+    .parse(packsResult).reply;
+  assert.deepEqual(
+    { snapshotId: uploads.snapshotId, part: uploads.part, packs: uploads.uploads.map(({ packDigest }) => packDigest) },
+    {
+      snapshotId: request.snapshotId,
+      part: 1,
+      packs: z
+        .array(z.object({ packDigest: z.string() }))
+        .parse(message.packs)
+        .map(({ packDigest }) => packDigest),
+    },
+  );
   for (const packDigest of written) await world.store.put(packKey(packDigest), "pack");
   await world.store.put(packKey(sha256("seeded 0 pack 0")), "pack");
   await world.store.put(packKey(root.packDigest), manifest);
   await world.store.put(request.storageKey, JSON.stringify({ manifest: [root] }));
   await world.restartTenant();
-  const { ms: doneMs } = await world.computeMs("hostMessage", {
+  const { result: doneResult, ms: doneMs } = await world.computeMs("hostMessage", {
     tenantId: TENANT_ID,
     hostId: host.hostId,
     message: { type: "SnapshotDone", snapshotId: request.snapshotId, uploadedBytes: 0, chunkCount: 31 },
   });
 
   console.log(`SnapshotPacks ${packsMs.toFixed(2)} ms, SnapshotDone ${doneMs.toFixed(2)} ms after a restart`);
+  assert.deepEqual(doneResult, { reply: null }, "the SnapshotDone is stored");
   assert.deepEqual(await states(world, session.sessionId), ["Stored"]);
   assert.ok(packsMs <= BUDGET_MS, `the SnapshotPacks part took ${packsMs.toFixed(2)} ms`);
   assert.ok(doneMs <= BUDGET_MS, `the SnapshotDone took ${doneMs.toFixed(2)} ms`);
@@ -222,13 +248,14 @@ test("a SnapshotDone naming 3000 reused packs and 30 written ones stays within t
   await world.store.put(request.storageKey, JSON.stringify({ manifest: [last.root] }));
   await world.restartTenant();
   const heads = t.mock.method(world.store, "head");
-  const { ms: doneMs } = await world.computeMs("hostMessage", {
+  const { result: doneResult, ms: doneMs } = await world.computeMs("hostMessage", {
     tenantId: TENANT_ID,
     hostId: host.hostId,
     message: { type: "SnapshotDone", snapshotId: request.snapshotId, uploadedBytes: 0, chunkCount: 3031 },
   });
 
   console.log(`SnapshotDone of 3031 packs ${doneMs.toFixed(2)} ms after a restart, ${heads.mock.callCount()} HEADs`);
+  assert.deepEqual(doneResult, { reply: null }, "the SnapshotDone is stored");
   assert.deepEqual(await states(world, session.sessionId), ["Stored"]);
   assert.equal(heads.mock.callCount(), 31, "only the written packs and the root are checked");
   assert.ok(doneMs <= BUDGET_MS, `the SnapshotDone took ${doneMs.toFixed(2)} ms`);

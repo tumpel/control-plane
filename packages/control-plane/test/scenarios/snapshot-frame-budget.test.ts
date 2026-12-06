@@ -51,8 +51,9 @@ test("a host of the tenant gets the restore URLs of a 200000-chunk snapshot with
       hostId: host.hostId,
       message: { type: "RestoreChunks", turnId: offer.turnId, part: at + 1, chunks: part },
     };
-    spent.push((await world.computeMs("hostMessage", input)).ms);
-    const { reply } = RestoreReplySchema.parse(await world.call("hostMessage", input));
+    const { result, ms } = await world.computeMs("hostMessage", input);
+    spent.push(ms);
+    const { reply } = RestoreReplySchema.parse(result);
     const packs = [...new Set(part.map((chunk) => chunk.packDigest))].filter((packDigest) => packDigest !== lost);
     assert.deepEqual(
       reply.packs.map((pack) => pack.packDigest),
@@ -87,7 +88,7 @@ test("a chunk ask after a restart stays inside the budget, whatever the size of 
   const request = z.object({ snapshotId: z.string() }).parse(host.received("SnapshotRequest").at(-1));
 
   await world.restartTenant();
-  const { ms } = await world.computeMs("hostMessage", {
+  const { result, ms } = await world.computeMs("hostMessage", {
     tenantId: TENANT_ID,
     hostId: host.hostId,
     message: {
@@ -98,6 +99,12 @@ test("a chunk ask after a restart stays inside the budget, whatever the size of 
     },
   });
   console.log(`${ms.toFixed(2)} ms for the first chunk ask after a restart`);
+  assert.deepEqual(z.object({ reply: z.unknown() }).parse(result).reply, {
+    type: "SnapshotChunksHeld",
+    snapshotId: request.snapshotId,
+    part: 1,
+    held: [],
+  });
   assert.ok(ms <= BUDGET_MS, `the first chunk ask after a restart took ${ms.toFixed(2)} ms`);
 });
 

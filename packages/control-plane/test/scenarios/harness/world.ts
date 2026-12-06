@@ -571,7 +571,7 @@ export class World {
     return path;
   }
 
-  childMs(seeded: string, budgetCase: BudgetCase): number | null {
+  childRun(seeded: string, budgetCase: BudgetCase): { ms: number | null; result?: unknown } {
     const output = execFileSync(
       process.execPath,
       ["--single-threaded", BUDGET_CHILD, seeded, JSON.stringify(budgetCase)],
@@ -580,11 +580,13 @@ export class World {
         maxBuffer: 64 * 1024 * 1024,
       },
     );
-    return z.object({ ms: z.number().nullable() }).parse(JSON.parse(output.trim().split("\n").at(-1) ?? "")).ms;
+    return z
+      .object({ ms: z.number().nullable(), result: z.unknown().optional() })
+      .parse(JSON.parse(output.trim().split("\n").at(-1) ?? ""));
   }
 
   childCleanupStepMs(seeded: string, step: number): number | null {
-    return this.childMs(seeded, { kind: "CleanupStep", step });
+    return this.childRun(seeded, { kind: "CleanupStep", step }).ms;
   }
 
   childCleanupSteps(seeded: string): number[] {

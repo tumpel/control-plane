@@ -5,6 +5,12 @@ import { z } from "zod";
 import { loadedTenant } from "./harness/loaded-tenant.ts";
 import { BUDGETS, COLD_CHILD_BUDGET_MS, TENANT_ID } from "./harness/world.ts";
 
+const pageIds = (result: unknown): string[] =>
+  z
+    .object({ sessions: SessionSchema.array() })
+    .parse(result)
+    .sessions.map(({ sessionId }) => sessionId);
+
 const PAGE_CASE = {
   kind: "Operation",
   operation: "listSessions",
@@ -52,7 +58,9 @@ test("a session list page stays inside the budget and reads no more rows as the 
 
   const first = await rowsRead("/v1/sessions?limit=50");
   assert.deepEqual(first.ids, ordered.slice(0, 50));
-  const ms = world.childMs(await world.seeded(), PAGE_CASE) ?? Number.POSITIVE_INFINITY;
+  const firstCold = world.childRun(await world.seeded(), PAGE_CASE);
+  const ms = firstCold.ms ?? Number.POSITIVE_INFINITY;
+  assert.deepEqual(pageIds(firstCold.result), ordered.slice(0, 50));
   console.log(`${ms.toFixed(2)} ms cold, ${first.rows} rows read`);
   assert.ok(ms <= COLD_CHILD_BUDGET_MS, `a page of 50 took ${ms.toFixed(2)} ms, over ${COLD_CHILD_BUDGET_MS} ms`);
 
@@ -64,7 +72,9 @@ test("a session list page stays inside the budget and reads no more rows as the 
   const grown = await rowsRead("/v1/sessions?limit=50");
   assert.deepEqual(grown.ids, first.ids);
   assert.equal(grown.rows, first.rows);
-  const grownMs = world.childMs(await world.seeded(), PAGE_CASE) ?? Number.POSITIVE_INFINITY;
+  const grownCold = world.childRun(await world.seeded(), PAGE_CASE);
+  const grownMs = grownCold.ms ?? Number.POSITIVE_INFINITY;
+  assert.deepEqual(pageIds(grownCold.result), ordered.slice(0, 50));
   assert.ok(
     grownMs <= COLD_CHILD_BUDGET_MS,
     `a page of 50 of 100 took ${grownMs.toFixed(2)} ms, over ${COLD_CHILD_BUDGET_MS} ms`,
