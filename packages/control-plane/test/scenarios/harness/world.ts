@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { serialize, setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import {
+  type BoxRetentionSchema,
   DeviceAuthorizationSchema,
   DeviceTokenSchema,
   EnrolledHostSchema,
@@ -29,6 +30,9 @@ import type { StoredControlMessage } from "../../../src/channel/protocol.ts";
 import { CLAUDE_CODE_VERSION } from "../../../src/harness-catalog.ts";
 import { CLAUDE_CODE_AMD64_RELEASE } from "../../release-fixture.ts";
 import { TEST_SETTINGS } from "../../timing.ts";
+
+type BoxRetention = z.infer<typeof BoxRetentionSchema>;
+
 import { ACCESS_AUDIENCE, AccessStub } from "./access.ts";
 import { GitHubStub, installApp } from "./github.ts";
 import {
@@ -82,7 +86,10 @@ const MIGRATIONS = new URL("../../../migrations/", import.meta.url);
 type DurableObjectClass = new (ctx: never, env: never) => object;
 type TenantApi = { call(operation: string, input: unknown): Promise<unknown> };
 type HostRecord = { hostId: string };
-type HostChannel = { send(message: StoredControlMessage): Promise<unknown> };
+type HostChannel = {
+  send(message: StoredControlMessage): Promise<unknown>;
+  releasePublished(releaseVersion: string): void;
+};
 type Worker = { fetch(request: Request, env: unknown): Promise<Response> };
 type Tier = "Free" | "Configured";
 type Limit = { measure: string; window: string; limit: number };
@@ -404,6 +411,10 @@ export class World {
     return this.tenantStorage(member.tenantId);
   }
 
+  holdTenantCall(operation: string): ReturnType<Namespace<object>["hold"]> {
+    return this.tenants.hold(operation);
+  }
+
   tenantStorage(tenantId: string): Storage {
     const held = this.tenants.instances.get(tenantId);
     if (held === undefined) throw new Error(`tenant ${tenantId} has no Durable Object yet`);
@@ -711,14 +722,14 @@ export class World {
     });
   }
 
-  async startSession(start: { prompt: string; tags: string[] }): Promise<Session> {
+  async startSession(start: { prompt: string; tags: string[]; boxRetention?: BoxRetention }): Promise<Session> {
     const answer = z
       .object({ started: z.object({ kind: z.literal("Started"), started: StartedSessionSchema }) })
       .parse(await this.tryStartSession(start));
     return answer.started.started.session;
   }
 
-  async tryStartSession(start: { prompt: string; tags: string[] }): Promise<unknown> {
+  async tryStartSession(start: { prompt: string; tags: string[]; boxRetention?: BoxRetention }): Promise<unknown> {
     const listHosts = await imported<(env: unknown, tenantId: string) => Promise<HostRecord[]>>(
       "hosts.ts",
       "listHostRecords",
@@ -739,7 +750,7 @@ export class World {
           repository: REPOSITORY,
           model: "opus",
           prompt: start.prompt,
-          boxRetention: "Auto",
+          boxRetention: start.boxRetention ?? "Auto",
           tags: start.tags,
         },
       },

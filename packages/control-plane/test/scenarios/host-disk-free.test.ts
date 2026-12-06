@@ -264,11 +264,12 @@ test("a Heartbeat queued behind a revoke leaves the host's unacknowledged frames
     held.resolve();
   }
   assert.equal((await revoked).status, 200);
-  await reconnecting;
+  const back = await reconnecting;
   await world.settle();
 
   assert.deepEqual(unacked(), [["TurnOffer", offer.turnId]]);
-  assert.equal((await host.closed()).code, CloseCode.Revoked);
+  assert.equal((await host.closed()).code, CloseCode.Replaced);
+  assert.equal((await back.closed()).code, CloseCode.Revoked);
 });
 
 test("a host that advertises 45 negotiates down to 44 and reports its free disk", async (t) => {

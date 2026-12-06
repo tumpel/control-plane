@@ -35,8 +35,10 @@ import { and, eq, inArray, ne, or, sql as query } from "drizzle-orm";
 import type { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import { boundedTo, turnFailureDetail } from "./bounded-detail.ts";
+import { HOLDS_CHANNEL_PROTOCOL } from "./channel/control.ts";
 import type {
   BootImage,
+  BoxHold,
   DispatchConnector,
   HostDiskFree,
   HostMessage,
@@ -364,6 +366,16 @@ export type TurnRow = {
   failed_at: string | null;
 };
 
+type HoldRow = {
+  session_id: string;
+  box_id: string;
+  box_retention: SessionRow["box_retention"];
+  turn_id: string | null;
+  cancel_pending: number;
+  budget_start: number;
+  snapshot_current: number;
+};
+
 type FailureRow = {
   turn_id: string;
   session_id: string;
@@ -542,6 +554,10 @@ const RECALL_TOKEN_VARIABLE = "CDE_CONNECTOR_RECALL";
 const RECALL_ENDPOINT_VARIABLE = "RECALL_ENDPOINT";
 const BOX_IDLE_SECONDS = 15 * 60;
 const IN_FLIGHT = ["Offered", "Running"];
+const BUDGET_START = (turn: string): string =>
+  `MAX(${turn}.created_at, COALESCE((SELECT MAX(e.updated_at) FROM turns e WHERE e.session_id = ${turn}.session_id
+    AND e.state NOT IN (${IN_FLIGHT.map((state) => `'${state}'`).join(", ")})
+    AND (e.created_at, e.turn_id) < (${turn}.created_at, ${turn}.turn_id)), 0))`;
 const PREBUILD_FIX = "Fix what the detail names, then start the prebuild again with rebuild set";
 
 export type TenantHostMessage = Exclude<HostMessage, SupervisorUpdateMessage | { type: "SnapshotUploadsRenew" }>;
@@ -1616,17 +1632,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private budgetStart(turn: TurnRow): number {
-    const [ended] = this.ctx.storage.sql
-      .exec<{ at: number | null }>(
-        `SELECT MAX(updated_at) AS at FROM turns WHERE session_id = ? AND state NOT IN (${IN_FLIGHT.map(() => "?").join(", ")})
-        AND (created_at, turn_id) < (?, ?)`,
-        turn.session_id,
-        ...IN_FLIGHT,
-        turn.created_at,
-        turn.turn_id,
-      )
+    const [started] = this.ctx.storage.sql
+      .exec<{ at: number }>(`SELECT ${BUDGET_START("t")} AS at FROM turns t WHERE t.turn_id = ?`, turn.turn_id)
       .toArray();
-    return Math.max(turn.created_at, ended?.at ?? 0);
+    if (started === undefined) throw new Error(`turn ${turn.turn_id} has no row to start its budget from`);
+    return started.at;
   }
 
   private async runQueued(tenantId: string, turnId: string): Promise<void> {
@@ -2058,7 +2068,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     report: HostReport,
     heldTurnIds: string[],
   ): Promise<void> {
-    const { dropped, freed } = this.ctx.storage.transactionSync(() => {
+    const welcoming = report.channelProtocol >= HOLDS_CHANNEL_PROTOCOL;
+    const { dropped, freed, holds } = this.ctx.storage.transactionSync(() => {
       const heard = this.hostHeadroom(hostId);
       const becamePresent = this.becamePresent(heard);
       if (becamePresent) this.appendEvent({ event: "HostOnline", hostId }, report.now);
@@ -2067,13 +2078,87 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (before !== undefined) this.headroomChanged(hostId, before);
       if (becamePresent) this.releaseRoom(hostId, "NoHostAvailable");
       clearSupersededFailure(this.ctx.storage.sql, hostId);
+      this.ctx.storage.sql.exec(
+        welcoming
+          ? "INSERT OR IGNORE INTO host_welcomes (host_id) VALUES (?)"
+          : "DELETE FROM host_welcomes WHERE host_id = ?",
+        hostId,
+      );
       return {
-        dropped: this.unheldRunningTurns(hostId, heldTurnIds),
+        dropped: welcoming ? [] : this.unheldRunningTurns(hostId, heldTurnIds),
         freed: becamePresent || this.roomFreedSince(hostId, before),
+        holds: welcoming ? this.holdsOn(hostId) : null,
       };
     });
+    if (holds !== null) await this.host(hostId).welcome(holds);
     await this.dropTurns(tenantId, hostId, dropped, report.now);
     if (freed) await this.offerHeld(tenantId, null);
+  }
+
+  private boxlessRunningTurns(turnIds: string[], heldSessionIds: string[]): Set<string> {
+    const rows = this.ctx.storage.sql
+      .exec<{ turn_id: string }>(
+        `SELECT turn_id FROM turns WHERE turn_id IN (SELECT value FROM json_each(?)) AND state = 'Running'
+          AND session_id NOT IN (SELECT value FROM json_each(?))`,
+        JSON.stringify(turnIds),
+        JSON.stringify(heldSessionIds),
+      )
+      .toArray();
+    return new Set(rows.map((row) => row.turn_id));
+  }
+
+  private holdsOn(hostId: string): BoxHold[] {
+    const budgetMs = settingsOf(this.env).turnTotalBudgetSeconds * 1000;
+    const rows = this.ctx.storage.sql
+      .exec<HoldRow>(
+        `SELECT s.session_id, s.box_id, t.turn_id,
+          COALESCE((SELECT r.box_retention FROM session_box_retention r WHERE r.session_id = s.session_id), 'Auto') AS box_retention, c.turn_id IS NOT NULL AS cancel_pending,
+          ${BUDGET_START("t")} AS budget_start,
+          lc.turn_id IS NULL OR (st.turn_id IS NOT NULL AND (st.created_at, st.turn_id) >= (lc.created_at, lc.turn_id)) AS snapshot_current
+        FROM sessions s
+        LEFT JOIN turns t ON t.turn_id = (SELECT x.turn_id FROM turns x WHERE x.session_id = s.session_id AND x.box_id = s.box_id
+          AND (x.state = 'Running' OR x.turn_id IN (SELECT turn_id FROM turn_cancels))
+          ORDER BY x.created_at DESC, x.turn_id DESC LIMIT 1)
+        LEFT JOIN turn_cancels c ON c.turn_id = t.turn_id
+        LEFT JOIN turns lc ON lc.turn_id = (SELECT y.turn_id FROM turns y WHERE y.session_id = s.session_id
+          AND y.state = 'Completed' ORDER BY y.created_at DESC, y.turn_id DESC LIMIT 1)
+        LEFT JOIN turns st ON st.turn_id = (SELECT z.turn_id FROM snapshots z WHERE z.session_id = s.session_id
+          ORDER BY z.snapshot_seq DESC LIMIT 1)
+        WHERE s.host_id = ? AND s.state IN ('Starting', 'Running', 'Idle', 'Stopping')
+        ORDER BY s.session_id`,
+        hostId,
+      )
+      .toArray();
+    return rows.map((row) => {
+      const hold: BoxHold = {
+        sessionId: row.session_id,
+        boxId: row.box_id,
+        boxRetention: row.box_retention,
+        idleSeconds: BOX_IDLE_SECONDS,
+        snapshotCurrent: row.snapshot_current === 1,
+      };
+      if (row.turn_id === null) return hold;
+      const deadline = iso(row.budget_start + budgetMs);
+      return { ...hold, turn: { turnId: row.turn_id, deadline, cancelPending: row.cancel_pending === 1 } };
+    });
+  }
+
+  private welcomeBeat(hostId: string): boolean {
+    return this.ctx.storage.sql.exec("DELETE FROM host_welcomes WHERE host_id = ?", hostId).rowsWritten > 0;
+  }
+
+  private async loseBoxes(tenantId: string, hostId: string, turnIds: string[], now: number): Promise<void> {
+    if (turnIds.length === 0) return;
+    const host = await this.hostName(tenantId, hostId);
+    for (const turnId of turnIds)
+      await this.failTurn(
+        tenantId,
+        turnId,
+        "BoxLost",
+        `host ${host} reconnected without the box of this turn, so the box and its work since the last snapshot are gone; send the turn again`,
+        iso(now),
+        "Stopped",
+      );
   }
 
   protected async hostHeartbeat(
@@ -2084,7 +2169,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     held: { heldTurnIds: string[]; heldSessionIds: string[]; heldClaudeSetupIds: string[] },
   ): Promise<void> {
     const { heldTurnIds, heldSessionIds } = held;
-    const { dropped, freed } = this.ctx.storage.transactionSync(() => {
+    const { dropped, lost, freed } = this.ctx.storage.transactionSync(() => {
       const before = this.hostHeadroom(hostId);
       const present = this.becamePresent(before);
       const { rowsWritten } = this.ctx.storage.sql.exec(
@@ -2108,11 +2193,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
           : 0;
       const written = rowsWritten + diskWritten > 0;
       if (before !== undefined && written) this.headroomChanged(hostId, before);
+      const judged = this.judgeHeldTurns(hostId, [...heldTurnIds, ...this.dispatchingOffers]);
+      const boxless = this.welcomeBeat(hostId) ? this.boxlessRunningTurns(judged, heldSessionIds) : new Set<string>();
       return {
-        dropped: this.judgeHeldTurns(hostId, [...heldTurnIds, ...this.dispatchingOffers]),
+        dropped: judged.filter((turnId) => !boxless.has(turnId)),
+        lost: [...boxless],
         freed: present || (written && this.roomFreedSince(hostId, before)),
       };
     });
+    await this.loseBoxes(tenantId, hostId, lost, report.now);
     await this.dropTurns(tenantId, hostId, dropped, report.now);
     const settled = await this.reconcileHeldSessions(tenantId, hostId, heldSessionIds, report.now);
     if (freed || settled) await this.offerHeld(tenantId, null);
@@ -3164,6 +3253,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
         `host ${hostId} answered the teardown of box ${message.boxId} of session ${message.sessionId} of tenant ${tenantId}, which it was not asked for`,
       );
     }
+    if (message.type === "BoxGone")
+      this.ctx.storage.sql.exec(
+        "DELETE FROM turn_cancels WHERE turn_id IN (SELECT turn_id FROM turns WHERE session_id = ? AND box_id = ?)",
+        session.session_id,
+        message.boxId,
+      );
     if (session.box_id !== message.boxId) return null;
     if (message.type === "BoxGone" && session.state === "Running") {
       await this.boxGoneUnderTurn(tenantId, hostId, session);
@@ -3843,6 +3938,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const offered = this.offeredTurn(hostId, message);
     if (offered.type === "Refused") return offered;
+    if (message.type === "TurnComplete")
+      this.ctx.storage.sql.exec("DELETE FROM turn_cancels WHERE turn_id = ?", message.turnId);
     await this.turnEvent(tenantId, offered, message);
     return null;
   }
@@ -4069,6 +4166,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const offered = this.offeredTurn(hostId, message);
     if (offered.type === "Refused") return offered;
     const { turn, session } = offered;
+    this.ctx.storage.sql.exec("DELETE FROM turn_cancels WHERE turn_id = ?", turn.turn_id);
     const now = Date.now();
     if (message.reason === "HostUpdating" && turn.state === "Offered") {
       await this.offerElsewhere(tenantId, session, turn);
@@ -4310,6 +4408,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const sql = this.ctx.storage.sql;
     await this.endTurn(tenantId, turn, now, (ended) => {
       this.recordTurnFailure(turn.session_id, turnId, failure.reason, failure.detail, failedAt, ended.lineCount, now);
+      if (reason === "Cancelled" && turn.state === "Running")
+        sql.exec("INSERT INTO turn_cancels (turn_id) VALUES (?)", turnId);
       const unborn = sessionState === "Idle" && turn.state === "Offered" && this.boxUnborn(turn);
       const entered = unborn ? "Stopped" : sessionState;
       sql.exec(

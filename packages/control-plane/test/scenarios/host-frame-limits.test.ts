@@ -37,6 +37,12 @@ const openChannel = async () => {
       },
     },
     host: { hostId: HOST_ID, publicKey, revoked: false },
+    connection: {
+      load: () => channel.connection,
+      save: (connection) => {
+        channel.connection = connection;
+      },
+    },
     ledger: {
       load: () => structuredClone(ledger),
       save: (next) => {
@@ -94,6 +100,8 @@ const openChannel = async () => {
     diskAvailableMib: 100000,
     diskFloorMib: 16384,
   });
+  if (channel.connection.phase !== "Welcoming") assert.fail(`the Hello left the channel ${channel.connection.phase}`);
+  await control.welcome([], context);
   const frame = (seq: number, message: HostMessage) => receive({ type: "Frame", seq, ack: 0, message });
   const refusals = () =>
     channel.sent.flatMap((envelope) =>

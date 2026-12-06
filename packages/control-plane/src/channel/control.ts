@@ -2,6 +2,7 @@ import { ChannelProtocol, CloseCode, StoredHostFrameSchema } from "@tumpel/schem
 import {
   acked,
   arrival,
+  type BoxHold,
   CHANNEL_PROTOCOL_NEWEST,
   type ControlEnvelope,
   type ControlMessage,
@@ -36,10 +37,13 @@ import {
 
 export type ControlConnection =
   | { phase: "AwaitingHello"; nonce: string }
-  | { phase: "Open"; protocolVersion: number; cursor: number }
+  | { phase: "Welcoming"; protocolVersion: number; cursor: number }
+  | { phase: "Open"; protocolVersion: number; cursor: number; replayedThrough: number }
   | { phase: "Closed" };
 
 export type OpenConnection = Extract<ControlConnection, { phase: "Open" }>;
+
+export const HOLDS_CHANNEL_PROTOCOL = 47;
 
 export const MAX_HOST_FRAME_BYTES = 4_000_000;
 
@@ -74,6 +78,7 @@ export interface ControlContext {
   port: Port<ControlEnvelope>;
   host: ControlHost;
   ledger: LedgerStore<StoredControlMessage>;
+  connection: { load(): ControlConnection; save(connection: ControlConnection): void };
   prepareOffer(offer: StoredOffer): Promise<PreparedOffer>;
   prepareClaudeSetup(stored: StoredClaudeSetupOffer | StoredClaudeSetupCode): Promise<PreparedClaudeSetup>;
   messageVersions: MessageVersions;
@@ -184,11 +189,7 @@ const store = (
   connection: ControlConnection,
   context: ControlContext,
 ): Frame<StoredControlMessage> => {
-  const { ledger, frame } = sequence(
-    context.ledger.load(),
-    message,
-    connection.phase === "Open" ? connection.cursor : 0,
-  );
+  const { ledger, frame } = sequence(context.ledger.load(), message, "cursor" in connection ? connection.cursor : 0);
   context.ledger.save(ledger);
   return frame;
 };
@@ -220,11 +221,13 @@ export const send = async (
   prepared?: ControlMessage,
 ): Promise<void> => {
   const frame = store(message, connection, context);
-  if (connection.phase !== "Open") return;
+  if (connection.phase !== "Open" && connection.phase !== "Welcoming") return;
   if (unspoken(connection.protocolVersion, message.type, frame.seq, context) !== null) return;
   return inSeqOrder(context, async () => {
     const spoken = prepared ?? (await prepare(message, context));
-    context.port.send({ ...frame, message: spoken });
+    const current = context.connection.load();
+    if (current.phase === "Open" && frame.seq > current.replayedThrough)
+      context.port.send({ ...frame, message: spoken });
   });
 };
 
@@ -265,12 +268,8 @@ const hello = async (
     const refused = unspoken(channelProtocol, frame.message.type, frame.seq, context);
     if (refused !== null) return refused;
   }
-  const cursor = envelope.resendFrom - 1;
-  const resent = await resend(ledger, cursor, (stored) => prepare(stored, context));
-  context.port.send({ type: "Welcome", hostId: context.host.hostId, protocolVersion: channelProtocol });
-  for (const frame of resent) context.port.send(frame);
   return {
-    connection: { phase: "Open", protocolVersion: channelProtocol, cursor },
+    connection: { phase: "Welcoming", protocolVersion: channelProtocol, cursor: envelope.resendFrom - 1 },
     event: {
       kind: "Welcomed",
       boxCapacity: envelope.boxCapacity,
@@ -285,6 +284,19 @@ const hello = async (
     },
   };
 };
+
+export const welcome = (holds: BoxHold[] | null, context: ControlContext): Promise<void> =>
+  inSeqOrder(context, async () => {
+    const connection = context.connection.load();
+    if (connection.phase !== "Welcoming") throw new Error(`Welcome reached a connection in phase ${connection.phase}`);
+    const ledger = context.ledger.load();
+    const resent = await resend(ledger, connection.cursor, (stored) => prepare(stored, context));
+    const { protocolVersion, cursor } = connection;
+    const welcomed = { type: "Welcome" as const, hostId: context.host.hostId, protocolVersion };
+    context.port.send(holds === null ? welcomed : { ...welcomed, holds });
+    for (const frame of resent) context.port.send(frame);
+    context.connection.save({ phase: "Open", protocolVersion, cursor, replayedThrough: ledger.sent });
+  });
 
 const helloVersion = (connection: ControlConnection, text: string, context: ControlContext): number | Received => {
   if (connection.phase === "Open") return connection.protocolVersion;
@@ -326,6 +338,9 @@ export const receive = async (
   context: ControlContext,
 ): Promise<Received> => {
   if (connection.phase === "Closed") return { connection, event: { kind: "None" } };
+  if (connection.phase === "Welcoming") {
+    return close(context.port, CloseCode.ProtocolError, "the host sent a message before the control plane's Welcome");
+  }
   const bytes = new TextEncoder().encode(text).byteLength;
   if (bytes > MAX_HOST_FRAME_BYTES) {
     const reason = `a host frame of ${bytes} bytes is over the ${MAX_HOST_FRAME_BYTES}-byte bound the control plane stores; split the message or shorten its text`;
