@@ -728,6 +728,8 @@ type DrainReads = { hosts: HostRecord[]; usages: ReportedHostUsage[]; held: Held
 
 type Drain = { reads: DrainReads | null; refused: Set<string> };
 
+const DISPATCH_ATTEMPTS = 2;
+
 const newDrain = (): Drain => ({ reads: null, refused: new Set() });
 
 const undelivered = (host: string, sent: Exclude<OfferSent, "Sent"> | Error): [TurnFailureReason, string] => {
@@ -1484,16 +1486,20 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private async offer(tenantId: string, session: SessionRow, turn: TurnRow): Promise<void> {
-    const prompt = this.ctx.storage.transactionSync(() => {
+    const prompt = this.markSent(session, turn);
+    if (prompt === null) return;
+    const sent = await this.deliver(tenantId, session, turn, prompt).catch((error: unknown) => errorOf(error));
+    if (sent !== null) await this.sendSettled(tenantId, turn.turn_id, session.host_id, sent);
+  }
+
+  private markSent(session: SessionRow, turn: TurnRow): OfferedPrompt | null {
+    return this.ctx.storage.transactionSync(() => {
       const { rowsWritten } = this.ctx.storage.sql.exec(
         "UPDATE turns SET offer_sent = 1, unheld_heartbeats = 0 WHERE turn_id = ? AND state = 'Offered' AND offer_sent = 0",
         turn.turn_id,
       );
       return rowsWritten === 0 ? null : this.fold(session.harness, turn, true);
     });
-    if (prompt === null) return;
-    const sent = await this.deliver(tenantId, session, turn, prompt);
-    if (sent !== null) await this.sendSettled(tenantId, turn.turn_id, session.host_id, sent);
   }
 
   private async deliver(
@@ -1501,24 +1507,39 @@ export abstract class TenantSessions extends DurableObject<Env> {
     session: SessionRow,
     turn: TurnRow,
     prompt: OfferedPrompt,
-  ): Promise<OfferSent | Error | null> {
+  ): Promise<OfferSent | null> {
     const offer = await this.composeOffer(tenantId, session, turn, prompt);
     if (offer === null) return null;
     return this.reportRefusesOffer(session.host_id) ?? this.sendOffer(turn.turn_id, session.host_id, offer);
   }
 
   private async dispatchOffer(tenantId: string, turnId: string, hostId: string, offer: StoredTurnOffer): Promise<void> {
-    await this.sendSettled(tenantId, turnId, hostId, await this.sendOffer(turnId, hostId, offer));
+    const sent = await this.sendOffer(turnId, hostId, offer).catch((error: unknown) => errorOf(error));
+    await this.sendSettled(tenantId, turnId, hostId, sent);
   }
 
-  private sendOffer(turnId: string, hostId: string, offer: StoredTurnOffer): Promise<OfferSent | Error> {
+  private sendOffer(turnId: string, hostId: string, offer: StoredTurnOffer): Promise<OfferSent> {
     this.dispatchingOffers.add(turnId);
     return this.host(hostId)
       .send(offer)
       .finally(() => {
         this.dispatchingOffers.delete(turnId);
-      })
-      .catch((error: unknown) => errorOf(error));
+      });
+  }
+
+  private async dispatchAttempt(
+    tenantId: string,
+    session: SessionRow,
+    turn: TurnRow,
+    prompt: OfferedPrompt,
+    drain: Drain,
+  ): Promise<"Requeued" | null> {
+    const sent = await this.deliver(tenantId, session, turn, prompt);
+    if (sent === null || sent === "Sent") return null;
+    drain.refused.add(session.host_id);
+    if (!this.requeue(turn.turn_id, session)) return null;
+    this.drainCommitted(tenantId, drain);
+    return "Requeued";
   }
 
   private reportRefusesOffer(hostId: string): "RateLimited" | "Degraded" | null {
@@ -1650,8 +1671,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return started.at;
   }
 
-  private async runQueued(tenantId: string, turnId: string, drain: Drain = newDrain()): Promise<void> {
-    while ((await this.attempt(tenantId, turnId, drain)) === "Requeued");
+  private async runQueued(
+    tenantId: string,
+    turnId: string,
+    drain: Drain = newDrain(),
+    attempts: number = DISPATCH_ATTEMPTS,
+  ): Promise<void> {
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      if ((await this.attempt(tenantId, turnId, drain)) !== "Requeued") return;
+    }
   }
 
   private async drainReads(tenantId: string, drain: Drain): Promise<DrainReads> {
@@ -1709,7 +1737,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const hostId = placement.host.hostId;
     const moved: SessionRow = { ...session, state: "Running", host_id: hostId, box_id: crypto.randomUUID() };
+    const evicts = placement.evict.length > 0;
     const prompt = this.ctx.storage.transactionSync(() => {
+      const [usage] = this.hostUsageWithout(tenantId, session.session_id, hostId);
+      if (!evicts && (usage === undefined || shortOf(usage, placement.host, boxSizeOf(session)) !== null)) return null;
       const { rowsWritten } = sql.exec(
         `UPDATE sessions SET state = 'Running', host_id = ?, box_id = ?, updated_at = ?
         WHERE session_id = ? AND updated_at = ?
@@ -1723,13 +1754,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
       );
       if (rowsWritten === 0) return null;
       sql.exec(
-        "UPDATE turns SET host_id = ?, box_id = ?, offer_sent = 1, unheld_heartbeats = 0, updated_at = ? WHERE turn_id = ?",
+        "UPDATE turns SET host_id = ?, box_id = ?, offer_sent = ?, unheld_heartbeats = 0, updated_at = ? WHERE turn_id = ?",
         hostId,
         moved.box_id,
+        evicts ? 0 : 1,
         now,
         turnId,
       );
-      return placement.evict.length === 0 ? this.fold(session.harness, turn, true) : undefined;
+      return evicts ? undefined : this.fold(session.harness, turn, true);
     });
     if (prompt === null) return null;
     this.drainCommitted(tenantId, drain);
@@ -1737,19 +1769,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.offerAfter(tenantId, moved, turn, placement.evict);
       return null;
     }
-    const sent = await this.deliver(tenantId, moved, turn, prompt);
-    if (sent === null || sent === "Sent") return null;
-    if (sent instanceof Error) {
-      await this.sendSettled(tenantId, turnId, hostId, sent);
-      return null;
-    }
-    drain.refused.add(hostId);
-    if (!this.requeue(session, turnId, moved)) return null;
-    this.drainCommitted(tenantId, drain);
-    return "Requeued";
+    return this.dispatchAttempt(tenantId, moved, turn, prompt, drain);
   }
 
-  private requeue(previous: SessionRow, turnId: string, attempt: SessionRow): boolean {
+  private requeue(turnId: string, attempt: SessionRow): boolean {
     const now = Date.now();
     const sql = this.ctx.storage.sql;
     return this.ctx.storage.transactionSync(() => {
@@ -1762,10 +1785,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
       );
       if (rowsWritten === 0) return false;
       sql.exec(
-        "UPDATE sessions SET state = ?, updated_at = ? WHERE session_id = ? AND host_id = ? AND box_id = ?",
-        previous.state,
+        "UPDATE sessions SET state = 'Stopped', updated_at = ? WHERE session_id = ? AND host_id = ? AND box_id = ?",
         now,
-        previous.session_id,
+        attempt.session_id,
         attempt.host_id,
         attempt.box_id,
       );
@@ -1886,7 +1908,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const box = boxSizeOf(session);
       const short = shortOf(usage, host, box);
       if (short === null) {
-        await this.offer(tenantId, session, turn);
+        await this.offerRoomedTurn(tenantId, session, turn);
         continue;
       }
       if (onShort === "Wait" || this.stoppingOn(hostId)) return released;
@@ -1899,6 +1921,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const detail = `${shortDetail(host, usage, box, short, "this turn")}; ${short === "Memory" ? memoryAction([usage], "Session", retry) : retry}`;
       await this.failTurn(tenantId, turn.turn_id, "PoolExhausted", detail, iso(Date.now()));
     }
+  }
+
+  private async offerRoomedTurn(tenantId: string, session: SessionRow, turn: TurnRow): Promise<void> {
+    if (!this.resumed(turn)) return this.offer(tenantId, session, turn);
+    const prompt = this.markSent(session, turn);
+    if (prompt === null) return;
+    const drain = newDrain();
+    if ((await this.dispatchAttempt(tenantId, session, turn, prompt, drain)) !== "Requeued") return;
+    await this.runQueued(tenantId, turn.turn_id, drain, DISPATCH_ATTEMPTS - 1);
   }
 
   private resumed(turn: TurnRow): boolean {
