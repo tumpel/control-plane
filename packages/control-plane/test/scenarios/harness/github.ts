@@ -59,6 +59,20 @@ const repository = (method: string, path: string, now: number): { status: number
   if (path === "/repos/prebuilt/bare/commits/main") {
     return { status: 200, body: { sha: PREBUILT_HEAD, commit: { tree: { sha: BARE_TREE } } } };
   }
+  if (method === "POST" && path === "/repos/prebuilt/bare/git/trees")
+    return { status: 201, body: { sha: "b".repeat(40) } };
+  if (method === "POST" && path === "/repos/prebuilt/bare/git/commits")
+    return { status: 201, body: { sha: "c".repeat(40) } };
+  if (method === "POST" && path === "/repos/prebuilt/bare/git/refs") {
+    return { status: 201, body: { object: { sha: "c".repeat(40) } } };
+  }
+  if (method === "GET" && path.startsWith("/repos/prebuilt/bare/pulls?")) return { status: 200, body: [] };
+  if (method === "POST" && path === "/repos/prebuilt/bare/pulls") {
+    return {
+      status: 201,
+      body: { number: 3, html_url: "https://github.com/prebuilt/bare/pull/3", state: "open", merged_at: null },
+    };
+  }
   if (path === `/repos/prebuilt/bare/git/trees/${BARE_TREE}`) {
     return { status: 200, body: { tree: [{ path: "package-lock.json", type: "blob", sha: "7".repeat(40) }] } };
   }

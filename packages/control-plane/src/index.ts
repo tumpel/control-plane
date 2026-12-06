@@ -206,7 +206,15 @@ import {
   SIGN_UP_PATH,
   wantsHtml,
 } from "./pages";
-import { patchFiles, personaFileKey, readPersona, type StoredPersona, UPLOAD_TTL_SECONDS } from "./persona-files";
+import {
+  decoded,
+  type PersonaFileWrite,
+  patchFiles,
+  personaFileKey,
+  readPersona,
+  type StoredPersona,
+  UPLOAD_TTL_SECONDS,
+} from "./persona-files";
 import { handlePrebuildTemplates } from "./prebuild-templates.ts";
 import { handlePrebuilds } from "./prebuilds";
 import { type SignerEnv, signerOf } from "./presign";
@@ -347,7 +355,7 @@ const handleSignUp = async (request: Request, url: URL, env: Env): Promise<Respo
   return json(WhoamiSchema.parse(whoami));
 };
 
-const connectorCallers = new WeakMap<Request, Caller>();
+const connectorTokens = new WeakMap<Request, string>();
 
 const turnCaller = async (env: Env, token: string, now: number): Promise<Caller | null> =>
   callerForTurnToken(
@@ -358,13 +366,88 @@ const turnCaller = async (env: Env, token: string, now: number): Promise<Caller 
     async (tenantId, turnId) => (await tenantApi(env.TENANT, tenantId).call("getTurn", { tenantId, turnId })).turn,
   );
 
+const PERSONA_ROUTE = /^\/v1\/personas\/[^/]+$/;
+
+const TURN_WRITES: readonly (readonly [string, RegExp])[] = [
+  ["POST", /^\/v1\/sessions(?:\/from-issue)?$/],
+  ["POST", /^\/v1\/sessions\/[^/]+\/(?:turns|stop|archive)$/],
+  ["PUT", /^\/v1\/sessions\/[^/]+\/tags$/],
+  ["PATCH", /^\/v1\/sessions\/[^/]+\/tags$/],
+  ["POST", /^\/v1\/turns\/[^/]+\/(?:cancel|steers)$/],
+  ["POST", /^\/v1\/subscriptions$/],
+  ["DELETE", /^\/v1\/subscriptions\/[^/]+$/],
+  ["POST", /^\/v1\/subscriptions\/[^/]+\/(?:pause|resume|complete)$/],
+  ["POST", /^\/v1\/triggers(?:\/test)?$/],
+  ["PATCH", /^\/v1\/triggers\/[^/]+$/],
+  ["DELETE", /^\/v1\/triggers\/[^/]+$/],
+  ["PUT", PERSONA_ROUTE],
+  ["PATCH", PERSONA_ROUTE],
+  ["DELETE", PERSONA_ROUTE],
+  ["POST", /^\/v1\/tenant-config\/plan$/],
+  ["POST", /^\/v1\/prebuilds\/preview$/],
+];
+
+const PERSON_READS = /^\/v1\/(?:claude-setups(?:\/[^/]+)?|openrouter-connection\/authorizations\/[^/]+)$/;
+
+const personOnly = (operation: string, reason: string): Response =>
+  problem(403, {
+    code: "Forbidden",
+    title: "Only a person can do this",
+    detail: `${operation} refuses calls from inside a tumpel session; ${reason}`,
+    fix: "Tell your person what it must do, and let them do it",
+  });
+
+const turnAllowed = (request: Request, pathname: string): boolean =>
+  request.method === "GET"
+    ? !PERSON_READS.test(pathname) && request.headers.get("upgrade")?.toLowerCase() !== "websocket"
+    : TURN_WRITES.some(([method, route]) => method === request.method && route.test(pathname));
+
+const turnRefusal = (caller: Caller, request: Request): Response | null => {
+  if (caller.origin.kind !== "Turn") return null;
+  const { pathname } = new URL(request.url);
+  if (turnAllowed(request, pathname)) return null;
+  return personOnly(
+    `${request.method} ${pathname}`,
+    "only a person administers the tenant, its hosts, members, connections, sign-ins and secrets, writes a persona's files, and deletes a session",
+  );
+};
+
+type Bindings = { secretSetId?: string; connectorIds?: string[]; files?: PersonaFileWrite[] };
+
+const sameSet = (left: readonly string[], right: readonly string[]): boolean =>
+  [...left].sort().join("\n") === [...right].sort().join("\n");
+
+const fileKey = async (file: PersonaFileWrite): Promise<string> => {
+  const read = await decoded(file);
+  return `${file.path} ${read?.digest} ${read?.sizeBytes}`;
+};
+
+const turnBindings = async <T extends Bindings>(
+  current: StoredPersona,
+  body: T,
+  operation: string,
+): Promise<{ ok: true; change: Omit<T, keyof Bindings> } | { ok: false; response: Response }> => {
+  const { secretSetId, connectorIds, files, ...change } = body;
+  const kept =
+    (secretSetId === undefined || secretSetId === current.secretSetId) &&
+    (connectorIds === undefined || sameSet(connectorIds, current.connectorIds)) &&
+    (files === undefined ||
+      sameSet(
+        await Promise.all(files.map(fileKey)),
+        current.files.map((file) => `${file.path} ${file.digest} ${file.sizeBytes}`),
+      ));
+  if (kept) return { ok: true, change };
+  return {
+    ok: false,
+    response: personOnly(
+      `${operation} that changes the persona's secret set, connectors or files`,
+      "only a person chooses which secrets, connectors and files a persona's sessions receive",
+    ),
+  };
+};
+
 const deviceCaller = async (request: Request, env: Env): Promise<Caller | Response> => {
-  const connector = connectorCallers.get(request);
-  if (connector !== undefined) {
-    await admitCaller(env, connector.tenantId);
-    return connector;
-  }
-  const token = bearerOf(request);
+  const token = connectorTokens.get(request) ?? bearerOf(request);
   const now = Date.now();
   const caller =
     (await callerForDeviceToken(env.DB, token, now)) ??
@@ -376,6 +459,8 @@ const deviceCaller = async (request: Request, env: Env): Promise<Caller | Respon
       "Run tumpel login, or sign the dashboard in again",
     );
   }
+  const refused = turnRefusal(caller, request);
+  if (refused !== null) return refused;
   await admitCaller(env, caller.tenantId);
   return caller;
 };
@@ -681,7 +766,17 @@ const handlePersona = async (request: Request, url: URL, env: Env): Promise<Resp
     if (!body.ok) return body.response;
     const current = await read();
     if (current === null) return personaNotFound(personaId);
-    return updatePersona(env, caller, current, body.value, "personas.update");
+    if (caller.origin.kind !== "Turn") return updatePersona(env, caller, current, body.value, "personas.update");
+    const kept = await turnBindings(current, body.value, "personas.update");
+    if (!kept.ok) return kept.response;
+    const { name, boxMemoryMib, boxDiskMib, boxRetention, tumpelMcp } = kept.change;
+    return patchPersona(env, caller, current, "personas.update", {
+      name,
+      boxMemoryMib: boxMemoryMib ?? BoxMemoryLimit.DefaultMib,
+      boxDiskMib: boxDiskMib ?? BoxDiskLimit.DefaultMib,
+      boxRetention: boxRetention ?? "Auto",
+      tumpelMcp: tumpelMcp ?? false,
+    });
   }
   const persona = await read();
   return persona === null ? personaNotFound(personaId) : json(await readPersona(env, persona, Date.now()));
@@ -711,6 +806,24 @@ const secretSetRefusal = async (
   return checked.ok ? null : checked.response;
 };
 
+const patchPersona = async (
+  env: Env,
+  caller: Caller,
+  current: StoredPersona,
+  operation: string,
+  patch: z.infer<typeof PersonaPatchSchema>,
+): Promise<Response> => {
+  const { personaId } = current;
+  const { written } = await tenantApi(env.TENANT, caller.tenantId).call("patchPersona", {
+    tenantId: caller.tenantId,
+    personaId,
+    patch,
+    now: Date.now(),
+  });
+  if (!written.ok) return conflict(operation, patch.name ?? current.name, written.constraint);
+  return written.value === null ? personaNotFound(personaId) : json(await readPersona(env, written.value, Date.now()));
+};
+
 const handlePersonaPatch = async (request: Request, url: URL, env: Env): Promise<Response | null> => {
   const [, matched, filePatches] = PERSONA_PATH.exec(url.pathname) ?? [];
   if (matched === undefined || filePatches !== undefined || request.method !== "PATCH") return null;
@@ -726,6 +839,10 @@ const handlePersonaPatch = async (request: Request, url: URL, env: Env): Promise
   const tenant = tenantApi(env.TENANT, caller.tenantId);
   const { persona: current } = await tenant.call("getPersona", { tenantId: caller.tenantId, personaId });
   if (current === null) return personaNotFound(personaId);
+  if (caller.origin.kind === "Turn") {
+    const kept = await turnBindings(current, patch, "personas.patch");
+    return kept.ok ? patchPersona(env, caller, current, "personas.patch", kept.change) : kept.response;
+  }
   if (patch.connectorIds !== undefined) {
     const refused = await connectorRefusal(env, caller, patch.connectorIds, "personas.patch");
     if (refused !== null) return refused;
@@ -734,14 +851,7 @@ const handlePersonaPatch = async (request: Request, url: URL, env: Env): Promise
     const refused = await secretSetRefusal(env, caller, current, patch.secretSetId, "personas.patch");
     if (refused !== null) return refused;
   }
-  const { written } = await tenant.call("patchPersona", {
-    tenantId: caller.tenantId,
-    personaId,
-    patch,
-    now: Date.now(),
-  });
-  if (!written.ok) return conflict("personas.patch", patch.name ?? current.name, written.constraint);
-  return written.value === null ? personaNotFound(personaId) : json(await readPersona(env, written.value, Date.now()));
+  return patchPersona(env, caller, current, "personas.patch", patch);
 };
 
 const handlePersonaFileUpload = async (request: Request, _url: URL, env: Env): Promise<Response> => {
@@ -1551,16 +1661,16 @@ const mcpCaller = async (request: Request, env: Env): Promise<Caller | Response>
 };
 
 const asConnector =
-  (env: Env, caller: Caller): Dispatch =>
+  (env: Env, token: string): Dispatch =>
   async (request) => {
-    connectorCallers.set(request, caller);
+    connectorTokens.set(request, token);
     return dispatch(request, new URL(request.url), env);
   };
 
 const handleMcp = (request: Request, env: Env): Promise<Response> =>
   mcpEndpoint(request, async () => {
     const caller = await mcpCaller(request, env);
-    return caller instanceof Response ? caller : asConnector(env, caller);
+    return caller instanceof Response ? caller : asConnector(env, bearerOf(request));
   });
 
 const handleRegister = async (request: Request, env: Env): Promise<Response> => {
