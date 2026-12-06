@@ -665,6 +665,10 @@ export class World {
     return this.online(this.owner, name);
   }
 
+  hostGoneUnsettled(hostId: string): Promise<unknown> {
+    return this.api.call("hostGone", { tenantId: TENANT_ID, hostId, heardAt: new Date().toISOString() });
+  }
+
   async hostRecords(): Promise<HostRecord[]> {
     const listHostRecords = await imported<(env: unknown, tenantId: string) => Promise<HostRecord[]>>(
       "hosts.ts",
