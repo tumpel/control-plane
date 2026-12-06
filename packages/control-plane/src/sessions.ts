@@ -1,5 +1,6 @@
 import { type CredentialRefusal, checkModelCredential, credentialProblem } from "@tumpel/api/credentials";
 import {
+  SessionBaseSchema,
   SessionListQuerySchema,
   SessionPathSchema,
   SessionStartFromIssueSchema,
@@ -10,11 +11,11 @@ import {
   StartRefusalSchema,
   SteerCreateSchema,
   type SteerSchema,
-  TranscriptPageSchema,
   TranscriptQuerySchema,
   TurnPathSchema,
   TurnSendSchema,
 } from "@tumpel/schemas";
+import { validate as isUuid } from "uuid";
 import type { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
 import { compactorOf } from "./compact.ts";
@@ -60,7 +61,6 @@ import {
   type StartedSession,
   type StartedSessionFromIssue,
   type StopFailure,
-  type TranscriptCursor,
   type Turn,
   type TurnFailure,
   type TurnSend,
@@ -72,16 +72,17 @@ import {
   DEFAULT_PAGE_BYTES,
   decodeLines,
   emptyPage,
-  type Page,
   pageOf,
   type Range,
   type StoredChunk,
+  type TranscriptCursor,
   type TranscriptLine,
+  type TranscriptPage,
+  transcriptPage,
   transcriptPrefix,
 } from "./transcript.ts";
 import { dropRoute } from "./trigger-routes.ts";
 
-export type TranscriptPage = z.infer<typeof TranscriptPageSchema>;
 export type TranscriptQuery = z.infer<typeof TranscriptQuerySchema>;
 const PAGE_LIMIT = SessionListQuerySchema.shape.limit;
 const unpagedList: z.core.$ZodErrorMap = (issue) =>
@@ -97,20 +98,6 @@ type Steer = z.infer<typeof SteerSchema>;
 type SessionStopQuery = z.infer<typeof SessionStopQuerySchema>;
 export type SessionStartFromIssue = z.infer<typeof SessionStartFromIssueSchema>;
 
-export interface CompactTranscriptLine {
-  lineSeq: number;
-  text: string;
-  createdAt: number;
-  durationMs: number;
-}
-
-export interface CompactTranscriptTurn {
-  turnId: string;
-  lines: CompactTranscriptLine[];
-  startedAt: number;
-  endedAt: number;
-}
-
 type Accepted<T> = Extract<Outcome<T>, { ok: true }>;
 
 const ok = <T>(value: T): Accepted<T> => ({ ok: true, value });
@@ -121,6 +108,26 @@ export const sessionNotFound = (sessionId: string): Refused =>
     title: "No such session",
     detail: `your tenant has no session ${sessionId}`,
     fix: "List your sessions and use one of their ids",
+  });
+
+const SessionNameSchema = SessionBaseSchema.shape.name.unwrap();
+
+const SESSION_SEGMENT_MAX = 64 * 12;
+
+const decodedSegment = (segment: string): string | null => {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return null;
+  }
+};
+
+const malformedSessionReference = (detail: string): Refused =>
+  refuse(400, {
+    code: "InvalidRequest",
+    title: "Not a session id or name",
+    detail,
+    fix: "Name the session by its sessionId or by its name, such as wise owl",
   });
 
 const sessionArchived = (sessionId: string, refused: string): Refused =>
@@ -1009,24 +1016,6 @@ const compactChunks = async (
   return chunksWithin(other === -1 ? listed : listed.slice(0, other), maxBytes * COMPACT_READ_RAW_BYTES_PER_PAGE_BYTE);
 };
 
-export const byTurn = (lines: readonly TranscriptLine[]): CompactTranscriptTurn[] => {
-  const turns: CompactTranscriptTurn[] = [];
-  let previousAt: number | null = null;
-  for (const { turnId, lineSeq, text, createdAt } of lines) {
-    const last = turns.at(-1);
-    const durationMs = previousAt === null ? 0 : createdAt - previousAt;
-    const line: CompactTranscriptLine = { lineSeq, text, createdAt, durationMs };
-    if (last !== undefined && last.turnId === turnId) {
-      last.lines.push(line);
-      last.endedAt = createdAt;
-    } else {
-      turns.push({ turnId, lines: [line], startedAt: createdAt, endedAt: createdAt });
-    }
-    previousAt = createdAt;
-  }
-  return turns;
-};
-
 const COMPACT_HARNESSES = [
   ...new Set(HARNESS_CATALOG.filter((entry) => entry.compactTranscript).map((entry) => entry.harness)),
 ];
@@ -1041,18 +1030,16 @@ export const readTranscript = async (
   const maxBytes = query.maxBytes ?? DEFAULT_PAGE_BYTES;
   const chunkLines = settingsOf(env).transcriptChunkLines;
   const limit = query.limit ?? (compact ? null : chunkLines);
-  const readAfter = async (page: Page) =>
-    (
-      await tenantOf(env, caller).call("transcriptCursor", {
-        tenantId: caller.tenantId,
-        sessionId,
-        after: page.cursor,
-        turnId: query.turnId ?? null,
-      })
-    ).cursor;
-  let page = emptyPage(query.after ?? 0);
-  const cursor = await readAfter(page);
+  const readAfter = (after: number): Promise<TenantResult<"transcriptCursor">> =>
+    tenantOf(env, caller).call("transcriptCursor", {
+      tenantId: caller.tenantId,
+      sessionId,
+      after,
+      turnId: query.turnId ?? null,
+    });
+  const { cursor } = await readAfter(query.after ?? 0);
   if (cursor === null) return sessionNotFound(sessionId);
+  let page = emptyPage(cursor.start);
   const compactor = compact ? compactorOf(cursor.harness) : null;
   if (compact && compactor === null) {
     return refuse(422, {
@@ -1084,14 +1071,7 @@ export const readTranscript = async (
       page = paged.page;
       if (page.full) break;
     }
-    return ok({
-      form: "Compact" as const,
-      sessionId,
-      sessionState: cursor.sessionState,
-      turns: byTurn(page.lines),
-      cursor: page.cursor,
-      finished: !cursor.inFlight && page.cursor >= cursor.lastLineSeq,
-    });
+    return ok(transcriptPage(page, true, cursor, sessionId));
   }
   let read = cursor;
   for (;;) {
@@ -1100,18 +1080,9 @@ export const readTranscript = async (
     if (!paged.ok) return unreadable(paged.lineSeq);
     page = paged.page;
     if (page.full || fetched.length === 0 || page.cursor >= read.lastLineSeq) {
-      const finished = !read.inFlight && page.cursor >= read.lastLineSeq;
-      return ok(
-        TranscriptPageSchema.parse({
-          form: "Raw",
-          sessionState: read.sessionState,
-          lines: page.lines,
-          cursor: page.cursor,
-          finished,
-        }),
-      );
+      return ok(transcriptPage(page, false, read, sessionId));
     }
-    const next = await readAfter(page);
+    const { cursor: next } = await readAfter(page.cursor);
     if (next === null) return sessionNotFound(sessionId);
     read = next;
   }
@@ -1193,12 +1164,27 @@ const sessionRoute = async (
   url: URL,
   env: Env,
   caller: Caller,
-  raw: string,
+  segment: string,
   action: string | undefined,
 ): Promise<Response> => {
+  const tooLong = malformedSessionReference("the session reference in the path is longer than 64 characters");
+  if (segment.length > SESSION_SEGMENT_MAX) return answer(tooLong);
+  const raw = decodedSegment(segment);
+  if (raw === null)
+    return answer(malformedSessionReference("the session reference in the path is not valid percent-encoding"));
   const path = SessionPathSchema.safeParse({ sessionId: raw });
-  if (!path.success) return answer(sessionNotFound(raw));
-  const { sessionId } = path.data;
+  if (!path.success) return answer(tooLong);
+  const named = SessionNameSchema.safeParse(raw.toLowerCase());
+  if (!isUuid(raw) && !named.success) {
+    return answer(
+      malformedSessionReference(
+        "the session reference in the path is neither a session id nor a session name of two words of letters joined by one space",
+      ),
+    );
+  }
+  const read = named.success ? await getSession(env, caller, named.data) : null;
+  if (read !== null && (!read.ok || (action === undefined && request.method === "GET"))) return answer(read);
+  const sessionId = read === null ? path.data.sessionId : read.value.sessionId;
   if (action === "/turns" && request.method === "POST") {
     const body = await parseBody(request, TurnSendSchema, "sessions.sendTurn");
     if (!body.ok) return body.response;
@@ -1280,7 +1266,7 @@ export const handleSessions = async (
     return answer(await listSessions(env, caller, query.data));
   }
   if (session?.[1] !== undefined) {
-    return sessionRoute(request, url, env, caller, decodeURIComponent(session[1]), session[2]);
+    return sessionRoute(request, url, env, caller, session[1], session[2]);
   }
   if (turn?.[1] !== undefined) {
     const raw = decodeURIComponent(turn[1]);

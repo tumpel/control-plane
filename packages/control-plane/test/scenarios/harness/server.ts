@@ -220,9 +220,9 @@ export const openSocket = (
     }),
   );
   const send = socket.send.bind(socket);
-  socket.send = ((data: string) => {
+  socket.send = ((data: string, sent?: (error?: Error) => void) => {
     link?.toServer.sent();
-    send(data);
+    send(data, sent);
   }) as typeof socket.send;
   const close = socket.close.bind(socket);
   socket.close = ((code?: number, reason?: string) => {

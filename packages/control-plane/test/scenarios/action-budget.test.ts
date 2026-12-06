@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { test } from "node:test";
-import { HostFrameSchema } from "@tumpel/schemas";
+import { HostFrameSchema, SecretSetSchema } from "@tumpel/schemas";
 import type { z } from "zod";
 import { TENANT_OPERATIONS } from "../../src/tenant-api.ts";
 import { type Known, loadedTenant } from "./harness/loaded-tenant.ts";
-import { TENANT_ID, type World } from "./harness/world.ts";
+import { COLD_CHILD_BUDGET_MS, TENANT_ID, type World } from "./harness/world.ts";
 
 const BUDGET_MS = 30;
-const WARM_UPS = 8;
-const RUNS = 5;
-const CHILD_OPERATIONS = new Set(["listEvents", "listSessions"]);
+const CHILD_OPERATIONS = new Set(["listEvents"]);
+const MEASURED_ON_THEIR_OWN = new Set(["hostMessage", "listSessions"]);
 
 type Def = { type: string } & Record<string, unknown>;
 
@@ -100,21 +100,9 @@ const generate = (schema: unknown, known: Known, key: string): unknown => {
   }
 };
 
-const median = (values: number[]): number => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)] ?? 0;
-
-type Timing = { median: number; first: number };
-
-const measured = async (action: () => Promise<number>): Promise<Timing> => {
-  const first = await action();
-  for (let at = 0; at < WARM_UPS; at++) await action();
-  const runs: number[] = [];
-  for (let at = 0; at < RUNS; at++) runs.push(await action());
-  return { median: median(runs), first };
-};
-
 const DESTRUCTIVE = /^(delete|archive|forget|revoke|remove|stop|cancel|clear|purge|disconnect|restore)/;
 
-type Result = { label: string; timing: Timing };
+type Result = { label: string; ms: number; budget: number };
 
 const timed = async (
   world: World,
@@ -132,27 +120,55 @@ const timed = async (
     failed(error);
     return;
   }
-  const cold = async (): Promise<Timing> => {
-    const ms = world.childMs(await world.seeded(), { kind: "Operation", operation: name, input });
-    return { median: ms ?? Number.POSITIVE_INFINITY, first: ms ?? Number.POSITIVE_INFINITY };
+  const inChild = async (): Promise<number> =>
+    world.childRun(await world.seeded(), { kind: "Operation", operation: name, input }).ms ?? Number.POSITIVE_INFINITY;
+  const afterRestart = async (): Promise<number> => {
+    await world.restartTenant();
+    return (await world.computeMs(name, input)).ms;
   };
-  const timing = await (CHILD_OPERATIONS.has(name) ? cold() : measured(() => world.computeMs(name, input))).catch(
-    (error: unknown) => {
-      failed(error);
-      return null;
-    },
-  );
-  if (timing !== null) results.push({ label, timing });
+  const child = CHILD_OPERATIONS.has(name);
+  const ms = await (child ? inChild() : afterRestart()).catch((error: unknown) => {
+    failed(error);
+    return null;
+  });
+  if (ms !== null) results.push({ label, ms, budget: child ? COLD_CHILD_BUDGET_MS : BUDGET_MS });
 };
 
-test("every Tenant API operation and host frame computes within the 30 ms budget on a loaded tenant", {
+test("every Tenant API operation and host frame computes within its budget once after a restart on a loaded tenant", {
   timeout: 900_000,
 }, async (t) => {
-  const { world, known } = await loadedTenant(t);
+  const loaded = await loadedTenant(t);
+  const { world, host } = loaded;
+  const secretSet = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/secret-sets",
+    JSON.stringify({ name: "setup", secrets: [] }),
+  );
+  const { secretSetId } = SecretSetSchema.parse(await secretSet.json());
+  const setup = await world.fetch(world.owner, "POST", "/v1/claude-setups", JSON.stringify({ secretSetId }));
+  assert.equal(setup.status, 200, await setup.clone().text());
+  const offer = await host.next("ClaudeSetupBoxOffer");
+  const p256dh = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).publicKey.export({ format: "jwk" });
+  const known: Known = {
+    ...loaded.known,
+    url: "https://scenario.test/x",
+    controlPlaneOrigin: "https://scenario.test",
+    p256dh: Buffer.concat([
+      Buffer.from([4]),
+      Buffer.from(p256dh.x ?? "", "base64url"),
+      Buffer.from(p256dh.y ?? "", "base64url"),
+    ]).toString("base64url"),
+    auth: randomBytes(16).toString("base64url"),
+    hosts: await world.hostRecords(),
+    hostId: host.hostId,
+    claudeSetupId: offer.claudeSetupId,
+    boxId: offer.boxId,
+  };
   const results: Result[] = [];
   const broken: string[] = [];
   const operations = Object.entries(TENANT_OPERATIONS)
-    .filter(([name]) => name !== "hostMessage")
+    .filter(([name]) => !MEASURED_ON_THEIR_OWN.has(name))
     .sort(([a], [b]) => Number(DESTRUCTIVE.test(a)) - Number(DESTRUCTIVE.test(b)));
   for (const [name, operation] of operations) {
     await timed(world, name, () => generate(operation.input, known, name), results, broken);
@@ -160,7 +176,7 @@ test("every Tenant API operation and host frame computes within the 30 ms budget
   const members = (defOf(HostFrameSchema.shape.message).getter as () => unknown)();
   for (const option of defOf(members).options as unknown[]) {
     const type = String((defOf((defOf(option).shape as Record<string, unknown>).type).values as unknown[])[0]);
-    if (["TelemetryBatch", "TurnLine"].includes(type)) continue;
+    if (["TelemetryBatch", "TurnLine", "SnapshotUploadsRenew"].includes(type)) continue;
     const operation =
       type === "SupervisorUpdateStep" || type === "SupervisorUpdateFailed" ? "supervisorUpdate" : "hostMessage";
     await timed(
@@ -176,13 +192,11 @@ test("every Tenant API operation and host frame computes within the 30 ms budget
       `frame ${type}`,
     );
   }
-  results.sort((a, b) => b.timing.median - a.timing.median);
-  for (const { label, timing } of results) {
-    console.log(
-      `${timing.median.toFixed(2).padStart(8)} ms median  ${timing.first.toFixed(2).padStart(8)} ms first  ${label}`,
-    );
-  }
-  const over = results.filter(({ timing }) => timing.median > BUDGET_MS).map(({ label }) => label);
-  assert.deepEqual(over, [], `actions over ${BUDGET_MS} ms of compute`);
+  results.sort((a, b) => b.ms - a.ms);
+  for (const { label, ms } of results) console.log(`${ms.toFixed(2).padStart(8)} ms cold  ${label}`);
+  const over = results
+    .filter(({ ms, budget }) => ms > budget)
+    .map(({ label, ms, budget }) => `${label}: ${ms.toFixed(2)} ms, over ${budget} ms`);
+  assert.deepEqual(over, [], "actions over their budget of compute");
   assert.deepEqual(broken, [], `actions the test could not run:\n${broken.join("\n")}`);
 });

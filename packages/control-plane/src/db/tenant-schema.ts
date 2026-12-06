@@ -172,6 +172,10 @@ export const hostReports = sqliteTable("host_reports", {
   present: integer("present").notNull().default(sql`0`),
 });
 
+export const hostWelcomes = sqliteTable("host_welcomes", {
+  hostId: text("host_id").notNull().primaryKey(),
+});
+
 export const oauthConnectorGrants = sqliteTable("oauth_connector_grants", {
   connectorId: text("connector_id")
     .primaryKey()
@@ -512,6 +516,14 @@ export const sessionPrebuildLayers = sqliteTable("session_prebuild_layers", {
   createdAt: integer("created_at").notNull(),
 });
 
+export const sessionSpineItems = sqliteTable("session_spine_items", {
+  sessionId: text("session_id")
+    .notNull()
+    .primaryKey()
+    .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
+  spineItem: text("spine_item").notNull(),
+});
+
 export const sessionTags = sqliteTable(
   "session_tags",
   {
@@ -557,8 +569,10 @@ export const sessions = sqliteTable(
     updatedAt: integer("updated_at").notNull(),
     boxMemoryMib: integer("box_memory_mib").notNull().default(sql`4096`),
     boxDiskMib: integer("box_disk_mib").notNull().default(sql`32768`),
+    name: text("name"),
   },
   (table) => [
+    uniqueIndex("sessions_live_name").on(table.name).where(sql`state != 'Archived'`),
     index("sessions_host_state").on(table.hostId, table.state),
     index("sessions_created").on(table.createdAt),
   ],
@@ -860,6 +874,13 @@ export const triggers = sqliteTable(
   },
   (table) => [unique().on(table.name)],
 );
+
+export const turnCancels = sqliteTable("turn_cancels", {
+  turnId: text("turn_id")
+    .notNull()
+    .primaryKey()
+    .references((): AnySQLiteColumn => turns.turnId, { onDelete: "cascade" }),
+});
 
 export const turnFailures = sqliteTable("turn_failures", {
   turnId: text("turn_id")

@@ -14,17 +14,23 @@ const channel = () => {
   const ledger = new HostLedger(durableDb({ sql } as never, hostSchema));
   const closed: string[] = [];
   const sent: unknown[] = [];
+  let connection: control.ControlConnection = {
+    phase: "Open",
+    protocolVersion: ChannelProtocol.Oldest,
+    cursor: 0,
+    replayedThrough: 0,
+  };
   const context: control.ControlContext = {
     port: { send: (envelope) => sent.push(envelope), close: (code, reason) => closed.push(`${code}: ${reason}`) },
     host: { hostId: "host-1", publicKey: "key", revoked: false },
     ledger,
+    connection: { load: () => connection, save: () => assert.fail("this channel is open already") },
     prepareOffer: () => Promise.reject(new Error("this channel offers no turns")),
     prepareClaudeSetup: () => Promise.reject(new Error("this channel offers no Claude setup")),
     messageVersions: control.CONTROL_MESSAGE_VERSIONS,
     admitFrame: () => null,
     now: () => new Date(),
   };
-  let connection: control.ControlConnection = { phase: "Open", protocolVersion: ChannelProtocol.Oldest, cursor: 0 };
   const lines = async (seq: number, text = `{"n":${seq}}`) => {
     const message = { type: "TurnLines", turnId: "turn-1", firstLineSeq: seq, lines: [text] };
     const received = await control.receive(
