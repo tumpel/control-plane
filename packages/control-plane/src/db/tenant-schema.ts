@@ -514,6 +514,14 @@ export const sessionPrebuildLayers = sqliteTable("session_prebuild_layers", {
   createdAt: integer("created_at").notNull(),
 });
 
+export const sessionSpineItems = sqliteTable("session_spine_items", {
+  sessionId: text("session_id")
+    .notNull()
+    .primaryKey()
+    .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
+  spineItem: text("spine_item").notNull(),
+});
+
 export const sessionTags = sqliteTable(
   "session_tags",
   {

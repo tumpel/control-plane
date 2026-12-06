@@ -113,7 +113,8 @@ import tenant0106 from "../migrations/tenant/0106_host_disk_free.sql";
 import tenant0107 from "../migrations/tenant/0107_room_signal_rollback.sql";
 import tenant0108 from "../migrations/tenant/0108_host_reports_present.sql";
 import tenant0109 from "../migrations/tenant/0109_session_names.sql";
-import tenant0110 from "../migrations/tenant/0110_welcome_holds.sql";
+import tenant0110 from "../migrations/tenant/0110_session_spine_items.sql";
+import tenant0111 from "../migrations/tenant/0111_welcome_holds.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -232,5 +233,6 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0107_room_signal_rollback", sql: tenant0107 },
   { name: "0108_host_reports_present", sql: tenant0108 },
   { name: "0109_session_names", sql: tenant0109 },
-  { name: "0110_welcome_holds", sql: tenant0110 },
+  { name: "0110_session_spine_items", sql: tenant0110 },
+  { name: "0111_welcome_holds", sql: tenant0111 },
 ];
