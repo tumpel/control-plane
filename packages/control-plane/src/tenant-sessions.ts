@@ -47,7 +47,8 @@ import type {
   SnapshotDownload,
   StoredControlMessage,
 } from "./channel/protocol.ts";
-import { SETUP_BOX } from "./claude-setup.ts";
+import { SIZED_SETUP_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
+import { SETUP_BOX, setupBox } from "./claude-setup.ts";
 import { successResultOf } from "./compact.ts";
 import { TURN_TOKEN_PURPOSE, turnToken } from "./connector-oauth.ts";
 import {
@@ -1648,7 +1649,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const usages = this.listHostUsage(tenantId);
     const place = (candidates: HostRecord[]) =>
-      placeSession(candidates, usages, image.image, boxSizeOf(session), this.heldBoxes());
+      placeSession(candidates, usages, image.image, () => boxSizeOf(session), this.heldBoxes());
     const stays = place(hosts.filter((host) => host.hostId === session.host_id && host.state === "Online"));
     const placement = stays.kind === "Placed" && stays.evict.length === 0 ? stays : place(hosts);
     if (this.holdsTurn(session, turn, placement, hosts, usages, image.image, now)) return;
@@ -2263,7 +2264,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
             WHERE s.state IN ('Starting', 'Running', 'Idle', 'Stopping') AND s.session_id IS NOT ${sessionId}
               AND (${hostId} IS NULL OR s.host_id = ${hostId})
             UNION ALL
-            SELECT c.host_id, 0, 0, ${SETUP_BOX.boxMemoryMib}, ${SETUP_BOX.boxDiskMib} FROM claude_setups c
+            SELECT c.host_id, 0, 0,
+              CASE WHEN h.channel_protocol >= ${SIZED_SETUP_CHANNEL_PROTOCOL} THEN ${setupBox(SIZED_SETUP_CHANNEL_PROTOCOL).boxMemoryMib} ELSE ${SETUP_BOX.boxMemoryMib} END,
+              ${SETUP_BOX.boxDiskMib}
+            FROM claude_setups c LEFT JOIN host_reports h ON h.host_id = c.host_id
             WHERE c.state IN ('Starting', 'AwaitingCode', 'Minting') AND (${hostId} IS NULL OR c.host_id = ${hostId})
               AND NOT EXISTS (SELECT 1 FROM claude_setup_waits w WHERE w.claude_setup_id = c.claude_setup_id)
           ) GROUP BY host_id
@@ -2441,7 +2445,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       hosts,
       this.listHostUsage(tenantId),
       image.image,
-      { boxMemoryMib, boxDiskMib },
+      () => ({ boxMemoryMib, boxDiskMib }),
       this.heldBoxes(),
     );
     const placement = placed;
@@ -2601,7 +2605,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const admitted = await this.hostRecords(tenantId);
     const usages = this.listHostUsage(tenantId);
     const place = (candidates: HostRecord[]) =>
-      placeSession(candidates, usages, image.image, boxSizeOf(session), this.heldBoxes());
+      placeSession(candidates, usages, image.image, () => boxSizeOf(session), this.heldBoxes());
     const stayable = admitted.filter((host) => host.hostId === session.host_id && host.state === "Online");
     const stays = !this.staleHosts().has(session.host_id) && stayable.length > 0 ? place(stayable) : null;
     const placement = stays?.kind === "Placed" && stays.evict.length === 0 ? stays : place(admitted);
@@ -2656,7 +2660,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       hosts,
       usages,
       image.image,
-      boxSizeOf(session),
+      () => boxSizeOf(session),
       this.heldBoxes().filter((each) => each.sessionId !== session.session_id),
     );
     if (this.holdsTurn(session, turn, placement, hosts, usages, image.image, now)) return null;

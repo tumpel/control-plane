@@ -14,8 +14,8 @@ import {
   type ClaudeSetupRow,
   harnessOf,
   overdue,
-  SETUP_BOX,
   SETUP_CREDENTIALS,
+  setupBox,
   setupOffer,
   stateOf,
   TOKEN_LIFETIME_MS,
@@ -190,7 +190,7 @@ export class TenantClaudeSetups extends TenantPrebuilds {
   }
 
   private placeSetupBox(tenantId: string, { image, hosts }: SetupPlacementInputs, now: number): Placement {
-    return placeSession(hosts, this.listHostUsage(tenantId), image, SETUP_BOX, this.heldBoxes());
+    return placeSession(hosts, this.listHostUsage(tenantId), image, setupBox, this.heldBoxes());
   }
 
   private claimsWait({ claude_setup_id, host_id, box_id }: ClaudeSetupRow): boolean {
@@ -221,7 +221,8 @@ export class TenantClaudeSetups extends TenantPrebuilds {
     const usage = this.listHostUsage(tenantId).find((each) => each.hostId === hostId);
     if (usage === undefined) return;
     const now = Date.now();
-    const short = shortOf(usage, host, SETUP_BOX);
+    const box = setupBox(usage.channelProtocol);
+    const short = shortOf(usage, host, box);
     if (short === null) {
       if (this.claimsWait(row)) await this.offerSetupBox(row);
       return;
@@ -246,7 +247,7 @@ export class TenantClaudeSetups extends TenantPrebuilds {
       placement.kind === "ReleaseUnreadable"
         ? `the published release is unreadable: ${placement.detail}`
         : `no host of your tenant can take it: ${placement.hosts.map(why).join(", ")}`;
-    const stillShort = shortDetail(host, usage, SETUP_BOX, short, "the setup");
+    const stillShort = shortDetail(host, usage, box, short, "the setup");
     const retry = "start the setup again";
     const action = short === "Memory" ? memoryAction([usage], "Setup", retry) : retry;
     await this.failClaudeSetup(row, "NoHostOnline", `${stillShort}, and ${unplaced}; ${action}`, now, false);
@@ -561,6 +562,10 @@ export class TenantClaudeSetups extends TenantPrebuilds {
       return withdrawn;
     }
     const token = await this.boxToken(tenantId, row.claude_setup_id);
-    return { kind: "Ready", message: setupOffer(tenantId, row, image, token, settingsOf(this.env)) };
+    const report = this.hostHeadroom(hostId);
+    if (report === undefined)
+      throw new Error(`host ${hostId} holds Claude setup ${row.claude_setup_id} and has no report`);
+    const box = setupBox(report.channel_protocol);
+    return { kind: "Ready", message: setupOffer(tenantId, row, image, token, settingsOf(this.env), box) };
   }
 }

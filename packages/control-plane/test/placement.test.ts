@@ -74,13 +74,16 @@ test("a session goes to the online host least busy across load, memory and disk,
     usageOf("free", { memoryHeldMib: 4096, loadAverage: 0.5, memoryAvailableMib: 8192 }),
     usageOf("freer", { memoryHeldMib: 2048, loadAverage: 3.5, memoryAvailableMib: 4096 }),
   ];
-  assert.equal(placed(placeSession(hosts, usages, AMD64_IMAGES, BOX, [])), "free");
+  assert.equal(placed(placeSession(hosts, usages, AMD64_IMAGES, () => BOX, [])), "free");
 });
 
 test("a host whose record says Offline takes the session once the tenant marks its report present", () => {
   const hosts: Host[] = [{ ...HOST, hostId: "hello", name: "hello", state: "Offline" }];
-  assert.equal(placed(placeSession(hosts, [usageOf("hello", { present: true })], AMD64_IMAGES, BOX, [])), "hello");
-  assert.deepEqual(reasons(placeSession(hosts, [usageOf("hello", { present: false })], AMD64_IMAGES, BOX, [])), [
+  assert.equal(
+    placed(placeSession(hosts, [usageOf("hello", { present: true })], AMD64_IMAGES, () => BOX, [])),
+    "hello",
+  );
+  assert.deepEqual(reasons(placeSession(hosts, [usageOf("hello", { present: false })], AMD64_IMAGES, () => BOX, [])), [
     ["hello", "NotOnline"],
   ]);
 });
@@ -97,9 +100,11 @@ test("a loaded host with much free box memory loses to an idle host with little"
     memoryHeldMib: 20_480,
   });
   const homelab = usageOf("homelab", { loadAverage: 0.05, memoryBudgetMib: 6144 });
-  assert.equal(placed(placeSession(hosts, [box, homelab], AMD64_IMAGES, BOX, [])), "homelab");
+  assert.equal(placed(placeSession(hosts, [box, homelab], AMD64_IMAGES, () => BOX, [])), "homelab");
   assert.equal(
-    placed(placeSession(hosts, [box, { ...homelab, loadAverage: 3.9, memoryHeldMib: 4096 }], AMD64_IMAGES, BOX, [])),
+    placed(
+      placeSession(hosts, [box, { ...homelab, loadAverage: 3.9, memoryHeldMib: 4096 }], AMD64_IMAGES, () => BOX, []),
+    ),
     "box",
   );
 });
@@ -111,7 +116,7 @@ test("a tenant whose hosts' box memory is all held is refused with each host's r
     { ...HOST, hostId: "gone", name: "gone", state: "Offline" },
   ];
   const full = usageOf("full", { memoryBudgetMib: 4096, memoryHeldMib: 4096 });
-  const placement = placeSession(hosts, [full, { ...full, hostId: "arm" }], AMD64_IMAGES, BOX, []);
+  const placement = placeSession(hosts, [full, { ...full, hostId: "arm" }], AMD64_IMAGES, () => BOX, []);
   assert.deepEqual(reasons(placement), [
     ["full", "MemoryFull"],
     ["arm", "NoImage"],
@@ -128,7 +133,7 @@ test("a host whose architecture has no image of the session's harness version in
     [{ harness: "ClaudeCode", harnessVersion: "2.0.0", architectures: [] }, []],
   ];
   for (const [image, architectures] of cases) {
-    const placement = placeSession([HOST], [usage], image, BOX, []);
+    const placement = placeSession([HOST], [usage], image, () => BOX, []);
     assert.deepEqual(
       placement.kind === "Refused"
         ? placement.hosts.map((each) => [each.reason, each.reason === "NoImage" ? [...each.image.architectures] : []])
@@ -136,7 +141,7 @@ test("a host whose architecture has no image of the session's harness version in
       [["NoImage", architectures]],
     );
   }
-  assert.equal(placed(placeSession([{ ...HOST, architecture: "Arm64" }], [usage], arm, BOX, [])), "base");
+  assert.equal(placed(placeSession([{ ...HOST, architecture: "Arm64" }], [usage], arm, () => BOX, [])), "base");
 });
 
 test("a held turn goes to a host with disk room, the fullest disk loses ties, and a host holding no box takes any disk", () => {
@@ -145,7 +150,7 @@ test("a held turn goes to a host with disk room, the fullest disk loses ties, an
   const full = { ...HOST, hostId: "full", name: "full" };
   const roomy = { ...HOST, hostId: "roomy", name: "roomy" };
   const busier = { ...HOST, hostId: "busier", name: "busier" };
-  const refused = placeSession([full], [usage("full", 70_000, 65_536)], AMD64_IMAGES, BOX, []);
+  const refused = placeSession([full], [usage("full", 70_000, 65_536)], AMD64_IMAGES, () => BOX, []);
   assert.deepEqual(
     refused.kind === "Refused"
       ? refused.hosts.map((each) => [each.reason, each.reason === "NoDisk" ? each.boxDiskMib : 0])
@@ -158,7 +163,7 @@ test("a held turn goes to a host with disk room, the fullest disk loses ties, an
         [full, roomy],
         [usage("full", 70_000, 65_536), usage("roomy", 200_000, 32_768)],
         AMD64_IMAGES,
-        BOX,
+        () => BOX,
         [],
       ),
     ),
@@ -170,13 +175,13 @@ test("a held turn goes to a host with disk room, the fullest disk loses ties, an
         [busier, roomy],
         [usage("busier", 200_000, 131_072), usage("roomy", 200_000, 32_768)],
         AMD64_IMAGES,
-        BOX,
+        () => BOX,
         [],
       ),
     ),
     "roomy",
   );
-  assert.equal(placed(placeSession([full], [usage("full", 10_000, 0)], AMD64_IMAGES, BOX, [])), "full");
+  assert.equal(placed(placeSession([full], [usage("full", 10_000, 0)], AMD64_IMAGES, () => BOX, [])), "full");
 });
 
 test("a placement refusal captures each host's name and reason: MemoryFull, NoDisk, NoImage, NotOnline", () => {
@@ -191,7 +196,7 @@ test("a placement refusal captures each host's name and reason: MemoryFull, NoDi
     usageOf("small", { diskBudgetMib: 21_000, diskHeldMib: 19_000 }),
     usageOf("arm", { diskBudgetMib: 21_000 }),
   ];
-  assert.deepEqual(reasons(placeSession(hosts, usages, AMD64_IMAGES, BOX, [])), [
+  assert.deepEqual(reasons(placeSession(hosts, usages, AMD64_IMAGES, () => BOX, [])), [
     ["example-host", "MemoryFull"],
     ["tumpel", "NoDisk"],
     ["arm-box", "NoImage"],
@@ -206,10 +211,10 @@ test("a host is refused only when the box's memory does not fit its budget, what
   const tight = { ...HOST, hostId: "tight", name: "tight" };
   const box = { boxMemoryMib: 2048, boxDiskMib: BoxDiskLimit.DefaultMib };
   assert.equal(
-    placed(placeSession([tight, fits], [usage("tight", 8193), usage("fits", 8192)], AMD64_IMAGES, box, [])),
+    placed(placeSession([tight, fits], [usage("tight", 8193), usage("fits", 8192)], AMD64_IMAGES, () => box, [])),
     "fits",
   );
-  assert.deepEqual(reasons(placeSession([tight], [usage("tight", 8193)], AMD64_IMAGES, box, [])), [
+  assert.deepEqual(reasons(placeSession([tight], [usage("tight", 8193)], AMD64_IMAGES, () => box, [])), [
     ["tight", "MemoryFull"],
   ]);
 });
@@ -233,7 +238,7 @@ test("free box memory on any host wins over evicting an Auto box", () => {
     usageOf("held", { memoryBudgetMib: ONE_BOX, memoryHeldMib: ONE_BOX }),
     usageOf("spare", { memoryBudgetMib: ONE_BOX, loadAverage: 3.9 }),
   ];
-  const placement = placeSession(hosts, usages, AMD64_IMAGES, BOX, [heldBox("old", "held", true, 1)]);
+  const placement = placeSession(hosts, usages, AMD64_IMAGES, () => BOX, [heldBox("old", "held", true, 1)]);
   assert.deepEqual(placement.kind === "Placed" && [placement.host.name, placement.evict], ["spare", []]);
 });
 
@@ -247,7 +252,7 @@ test("with no free box memory the least recently used Auto box across hosts goes
     usageOf("b", { memoryBudgetMib: ONE_BOX, memoryHeldMib: ONE_BOX }),
   ];
   const held = [heldBox("a-new", "a", true, 30), heldBox("a-old", "a", true, 20), heldBox("b-oldest", "b", true, 10)];
-  const placement = placeSession(hosts, usages, AMD64_IMAGES, BOX, held);
+  const placement = placeSession(hosts, usages, AMD64_IMAGES, () => BOX, held);
   assert.deepEqual(
     placement.kind === "Placed" && [placement.host.name, placement.evict.map((each) => each.sessionId)],
     ["b", ["b-oldest"]],
@@ -263,7 +268,7 @@ test("a Warm box is never evicted, so a start beside only Warm and running boxes
     usageOf("warm", { memoryBudgetMib: ONE_BOX, memoryHeldMib: ONE_BOX }),
     usageOf("busy", { boxesRunning: 1, memoryBudgetMib: ONE_BOX, memoryHeldMib: ONE_BOX }),
   ];
-  const placement = placeSession(hosts, usages, AMD64_IMAGES, BOX, [heldBox("kept", "warm", false, 1)]);
+  const placement = placeSession(hosts, usages, AMD64_IMAGES, () => BOX, [heldBox("kept", "warm", false, 1)]);
   assert.deepEqual(reasons(placement), [
     ["warm", "MemoryFull"],
     ["busy", "MemoryFull"],
@@ -279,7 +284,7 @@ test("a host out of reserved memory evicts its oldest Auto box, never a Warm one
     { ...heldBox("auto-old", "budget", true, 2), boxMemoryMib: 2048 },
     { ...heldBox("auto-new", "budget", true, 3), boxMemoryMib: 2048 },
   ];
-  const placement = placeSession([host], [usage], AMD64_IMAGES, box, held);
+  const placement = placeSession([host], [usage], AMD64_IMAGES, () => box, held);
   assert.deepEqual(placement.kind === "Placed" && placement.evict.map((each) => each.sessionId), ["auto-old"]);
 });
 
@@ -290,8 +295,8 @@ test("a v44 host refuses a box disk above its disk reservation limit while it ho
     diskBudgetMib: 10_000,
     diskFree: { state: "Reported", diskAvailableMib: 500_000, diskFloorMib: 16_384 },
   });
-  assert.deepEqual(reasons(placeSession([host], [empty], AMD64_IMAGES, BOX, [])), [["small", "NoDisk"]]);
+  assert.deepEqual(reasons(placeSession([host], [empty], AMD64_IMAGES, () => BOX, [])), [["small", "NoDisk"]]);
   const holding = { ...empty, diskHeldMib: BOX.boxDiskMib, diskAllowanceHeldMib: 8192 };
-  const evicting = placeSession([host], [holding], AMD64_IMAGES, BOX, [heldBox("idle", "small", true, 1)]);
+  const evicting = placeSession([host], [holding], AMD64_IMAGES, () => BOX, [heldBox("idle", "small", true, 1)]);
   assert.deepEqual(reasons(evicting), [["small", "NoDisk"]]);
 });

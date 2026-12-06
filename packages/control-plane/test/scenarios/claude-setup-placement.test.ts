@@ -126,3 +126,26 @@ test("a second setup started before the host reports the first setup's box goes 
   assert.equal((await roomy.next("ClaudeSetupBoxOffer")).claudeSetupId, second.claudeSetupId);
   assert.equal(small.holds("ClaudeSetupBoxOffer"), false);
 });
+
+test("a channel 45 host takes a setup box at the default box size, and an older host gets the offer without a size", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const usage = { ...DEFAULT_USAGE, memoryBudgetMib: 6000, memoryHeldMib: 3952 };
+  const older = await world.online(world.owner, "older", { protocolVersion: 44, usage });
+  const sized = await world.online(world.owner, "sized", { protocolVersion: 45, usage });
+
+  await startSetup(world, "first");
+
+  const first = await sized.next("ClaudeSetupBoxOffer");
+  assert.deepEqual([first.boxMemoryMib, first.boxDiskMib], [2048, 32_768]);
+  assert.equal(older.holds("ClaudeSetupBoxOffer"), false, "2048 MiB free does not hold a 4096 MiB box");
+
+  sized.report({ memoryHeldMib: 6000 });
+  await sized.beats();
+  older.report({ memoryHeldMib: 0 });
+  await older.beats();
+  await startSetup(world, "second");
+
+  const second = await older.next("ClaudeSetupBoxOffer");
+  assert.deepEqual([second.boxMemoryMib, second.boxDiskMib], [undefined, undefined]);
+});

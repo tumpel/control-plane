@@ -35,6 +35,8 @@ export interface BoxSize {
   boxDiskMib: number;
 }
 
+export type SizeOn = (channelProtocol: number) => BoxSize;
+
 export interface HeldBox extends BoxSize {
   sessionId: string;
   hostId: string;
@@ -189,14 +191,14 @@ const assess = (
   host: Host,
   usages: ReadonlyMap<string, ReportedHostUsage>,
   image: ImageAvailability,
-  box: BoxSize,
+  sizeOn: SizeOn,
 ): Candidate | Unplaceable => {
-  const { boxMemoryMib, boxDiskMib } = box;
   const usage = usages.get(host.hostId);
-  if (host.state === "Revoked") return { kind: "Unplaceable", host, reason: "NotOnline" };
+  if (host.state === "Revoked" || usage === undefined) return { kind: "Unplaceable", host, reason: "NotOnline" };
+  const box = sizeOn(usage.channelProtocol);
+  const { boxMemoryMib, boxDiskMib } = box;
   const placed = placeOn(usage, host, box, []);
-  if (usage === undefined || ("reason" in placed && placed.reason === "NotOnline"))
-    return { kind: "Unplaceable", host, reason: "NotOnline" };
+  if ("reason" in placed && placed.reason === "NotOnline") return { kind: "Unplaceable", host, reason: "NotOnline" };
   if ("reason" in placed && placed.reason === "NotHealthy")
     return { kind: "Unplaceable", host: { ...host, reportedHealth: usage.reportedHealth }, reason: "NotHealthy" };
   if (!image.architectures.includes(host.architecture)) return { kind: "Unplaceable", host, reason: "NoImage", image };
@@ -275,11 +277,11 @@ export const placeSession = (
   hosts: readonly Host[],
   usages: readonly ReportedHostUsage[],
   image: ImageAvailability,
-  box: BoxSize,
+  sizeOn: SizeOn,
   held: readonly HeldBox[],
 ): Placement => {
   const byHost = new Map(usages.map((usage) => [usage.hostId, withHeld(usage, held)]));
-  const assessed = hosts.map((host) => assess(host, byHost, image, box));
+  const assessed = hosts.map((host) => assess(host, byHost, image, sizeOn));
   const [best] = assessed
     .filter((each): each is Candidate => each.kind === "Candidate")
     .sort((a, b) => busyness(a) - busyness(b) || freeSlots(b.usage) - freeSlots(a.usage));
@@ -293,7 +295,7 @@ export const placeSession = (
     const placed = placeOn(
       short.usage,
       short.host,
-      box,
+      sizeOn(short.usage.channelProtocol),
       evictable.filter((each) => each.hostId === hostId),
     );
     if ("evict" in placed) return { kind: "Placed", host: short.host, evict: placed.evict };
