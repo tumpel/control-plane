@@ -486,7 +486,7 @@ test("a turn's PUT and PATCH succeed while they keep the persona's secret set, c
   );
   assert.equal(createdByTurn.status, 403);
 
-  assert.equal((await world.fetch(token, "POST", "/v1/sessions/missing/archive")).status, 404);
+  assert.equal((await world.fetch(token, "POST", `/v1/sessions/${crypto.randomUUID()}/archive`)).status, 404);
   const tagged = await world.fetch(
     token,
     "PUT",
