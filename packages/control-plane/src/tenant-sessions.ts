@@ -354,7 +354,6 @@ export type TurnRow = {
   goal: string | null;
   warning: string | null;
   state: string;
-  offer_sent: number;
   line_count: number;
   created_at: number;
   updated_at: number;
@@ -362,6 +361,8 @@ export type TurnRow = {
   detail: string | null;
   failed_at: string | null;
 };
+
+type StoredTurnRow = TurnRow & Pick<UnheldTurnRow, "offer_sent">;
 
 type FailureRow = {
   turn_id: string;
@@ -697,7 +698,7 @@ const turnState = (row: TurnRow, stale: StaleHosts): Record<string, unknown> => 
   return { state: row.state };
 };
 
-const toTurn = (tenantId: string, row: Omit<TurnRow, "offer_sent">, image: TurnImage | null, stale: StaleHosts): Turn =>
+const toTurn = (tenantId: string, row: TurnRow, image: TurnImage | null, stale: StaleHosts): Turn =>
   TurnSchema.parse({
     turnId: row.turn_id,
     tenantId,
@@ -1018,8 +1019,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return session;
   }
 
-  private turnRow(turnId: string): TurnRow | null {
-    const [row] = this.ctx.storage.sql.exec<TurnRow>(`${TURN_SELECT} WHERE turn_id = ?`, turnId).toArray();
+  private turnRow(turnId: string): StoredTurnRow | null {
+    const [row] = this.ctx.storage.sql.exec<StoredTurnRow>(`${TURN_SELECT} WHERE turn_id = ?`, turnId).toArray();
     return row ?? null;
   }
 
@@ -1887,7 +1888,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       goal: send.goal ?? null,
       warning: null,
       state: "Offered",
-      offer_sent: 0,
       line_count: 0,
       created_at: now,
       updated_at: now,
