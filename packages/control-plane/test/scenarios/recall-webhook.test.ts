@@ -1,28 +1,47 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { type TestContext, test } from "node:test";
 import { ConnectorSchema } from "@tumpel/schemas";
 import { Webhook } from "standardwebhooks";
+import { flight } from "./harness/runtime.ts";
+import { ScenarioServer } from "./harness/server.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 
-test("the recall receiver refuses a delivery whose signature does not match the body", async (t) => {
+const recallConnector = async (t: TestContext, readEvents: (after: number) => unknown[] = () => []) => {
   const world = await World.open();
   t.after(() => world.close());
+  const secret = `whsec_${Buffer.from("scenario signing key").toString("base64")}`;
+  const provider = await ScenarioServer.listen(async (request) => {
+    const url = new URL(request.url);
+    assert.equal(request.headers.get("authorization"), "Bearer recall-token");
+    if (url.pathname === "/v2/me") return Response.json({ accountId: "account-one" });
+    if (url.pathname === "/v2/webhooks") return Response.json({ id: "whk_one", secret }, { status: 201 });
+    assert.equal(request.method, "GET");
+    assert.equal(url.pathname, "/v2/webhooks/whk_one/events");
+    return Response.json({ events: readEvents(Number(url.searchParams.get("after"))) });
+  });
+  t.after(() => provider.close());
   const origin = "https://recall.example.com";
+  const outbound = globalThis.fetch.bind(globalThis);
+  t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    return url.origin === origin
+      ? outbound(new URL(url.pathname + url.search, provider.origin), init)
+      : outbound(input, init);
+  });
   const created = await world.fetch(
     world.owner,
     "POST",
     "/v1/static-connectors",
     JSON.stringify({ name: "recall", url: `${origin}/mcp` }),
   );
-  const { connectorId } = ConnectorSchema.parse(await created.json());
-  const secret = `whsec_${Buffer.from("scenario signing key").toString("base64")}`;
-  world.tenantSql().exec(
-    `INSERT INTO recall_webhooks (connector_id, origin, account_id, webhook_id, secret, cursor)
-    VALUES (?, ?, 'account-one', 'whk_one', ?, 0)`,
-    connectorId,
-    origin,
-    secret,
+  const { connectorId, updatedAt } = ConnectorSchema.parse(await created.json());
+  const connected = await world.fetch(
+    world.owner,
+    "PUT",
+    `/v1/static-connectors/${connectorId}/token?updatedAt=${updatedAt}`,
+    JSON.stringify({ value: "recall-token" }),
   );
+  assert.equal(connected.status, 200, await connected.clone().text());
   const path = `/v1/recall/webhook/${TENANT_ID}/${connectorId}`;
   const timestamp = new Date();
   const payload = JSON.stringify({ type: "item.noted", timestamp: timestamp.toISOString(), data: { seq: 1 } });
@@ -31,8 +50,59 @@ test("the recall receiver refuses a delivery whose signature does not match the 
     "webhook-timestamp": String(Math.floor(timestamp.getTime() / 1000)),
     "webhook-signature": new Webhook(secret).sign("msg_whk_one_1", timestamp, payload),
   };
+  return { world, connectorId, path, headers, payload };
+};
+
+test("the recall receiver refuses a delivery whose signature does not match the body", async (t) => {
+  const { world, path, headers, payload } = await recallConnector(t);
   const bad = await world.request(path, { method: "POST", headers, body: payload.replace('"seq":1', '"seq":2') });
   assert.equal(bad.status, 401);
   const good = await world.request(path, { method: "POST", headers, body: payload });
   assert.equal(good.status, 204);
+});
+
+test("a recall wake claim commits with the turn", async (t) => {
+  const events: unknown[] = [];
+  const { world, connectorId, path, headers, payload } = await recallConnector(t, () => events);
+  await world.hostOnline("recall-host");
+  const { sessionId } = await world.startSession({ prompt: "initial turn", tags: [] });
+  const sql = world.tenantSql();
+  sql.exec("INSERT INTO session_connectors (session_id, connector_id) VALUES (?, ?)", sessionId, connectorId);
+  events.push({
+    seq: 1,
+    type: "item.noted",
+    actor: { kind: "you", id: "account-one" },
+    items: ["itm_00000000000000000000000000000000"],
+    threads: [],
+    sessions: [{ sessionId: "recall-session", providerSessionId: sessionId }],
+  });
+
+  sql.exec(`CREATE TRIGGER reject_recall_turn BEFORE INSERT ON turns
+    WHEN NEW.prompt LIKE 'recall:%'
+    BEGIN SELECT RAISE(ABORT, 'recall turn insert refused'); END`);
+  const failed = await world.request(path, { method: "POST", headers, body: payload });
+  assert.equal(failed.status, 500);
+  assert.deepEqual(flight.faults.splice(0).map(String), ["Error: recall turn insert refused"]);
+  assert.deepEqual(sql.exec("SELECT seq FROM recall_wakes").toArray(), []);
+  sql.exec("DROP TRIGGER reject_recall_turn");
+
+  const response = await world.request(path, { method: "POST", headers, body: payload });
+  assert.equal(response.status, 204);
+  assert.deepEqual(
+    sql
+      .exec(
+        `SELECT w.refusal, t.prompt FROM recall_wakes w JOIN turns t ON t.session_id = w.session_id
+      WHERE w.connector_id = ? AND w.seq = 1 AND w.session_id = ? AND t.prompt LIKE 'recall:%'`,
+        connectorId,
+        sessionId,
+      )
+      .toArray()
+      .map(({ refusal, prompt }) => [refusal, prompt]),
+    [
+      [
+        null,
+        'recall: item.noted on itm_00000000000000000000000000000000 by you "account-one" (event 1). Read it with recall_work_item / recall_inbox_thread and act if it concerns you.',
+      ],
+    ],
+  );
 });

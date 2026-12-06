@@ -5,7 +5,7 @@ import {
   type ConnectorStatusSchema,
   type SetStaticTokenResultSchema,
 } from "@tumpel/schemas";
-import { eq } from "drizzle-orm";
+import { and, eq, notExists, sql } from "drizzle-orm";
 import type { z } from "zod";
 import {
   authorizeUrl,
@@ -34,12 +34,15 @@ import { keyStoreOf } from "./key-store.ts";
 import {
   deleteRecallWebhook,
   type RecallAccount,
+  type RecallWorkEvent,
   readRecallAccount,
+  readRecallEvents,
   recallWebhookPath,
   registerRecallWebhook,
 } from "./recall-webhooks.ts";
 import { apiOriginOf } from "./settings.ts";
 import { TenantOpenRouterAuthorizations } from "./tenant-openrouter-authorizations";
+import type { Claim } from "./tenant-sessions.ts";
 import { TUMPEL_CONNECTOR_ID } from "./turn-token.ts";
 
 export type Connector = z.infer<typeof ConnectorSchema>;
@@ -114,6 +117,13 @@ const RECONNECT = "an Owner authorizes the connector again with tumpel connector
 const RECALL_ACCOUNT_CONFLICT = "this connector belongs to another recall account; add a new connector";
 
 const fetcher: Fetch = (url, init) => fetch(url, init);
+
+const recallPrompt = (event: RecallWorkEvent): string => {
+  const { actor, items, threads, projectId, type, seq } = event;
+  const subjects = [...items, ...threads.map((id) => `thread ${id}`), ...(projectId === undefined ? [] : [projectId])];
+  const subject = subjects.length === 0 ? "" : ` on ${subjects.join(", ")}`;
+  return `recall: ${type}${subject} by ${actor.kind} ${JSON.stringify(actor.id)} (event ${seq}). Read it with recall_work_item / recall_inbox_thread and act if it concerns you.`;
+};
 
 export class TenantConnectors extends TenantOpenRouterAuthorizations {
   private readonly refreshes = new Map<string, Promise<ConnectorTokenServed>>();
@@ -347,6 +357,81 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
       return previous?.webhookId;
     });
     if (removed !== undefined) await deleteRecallWebhook(account.origin, accessToken, removed);
+  }
+
+  protected async catchUpRecall(tenantId: string, connectorId: string): Promise<void> {
+    const { recallWebhooks, recallWakes, sessionConnectors, sessions } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const connector = this.connectorRow(connectorId);
+    if (connector === null) return;
+    const registration = db
+      .select({ webhookId: recallWebhooks.webhookId, cursor: recallWebhooks.cursor })
+      .from(recallWebhooks)
+      .where(eq(recallWebhooks.connectorId, connectorId))
+      .get();
+    if (registration === undefined) return;
+    const served = await this.connectorToken(connectorId, Date.now());
+    if (served.kind !== "Served") {
+      const detail =
+        served.kind === "RefreshFailed" ? served.detail : `connector ${connectorId} has no usable credential`;
+      throw new Error(`recall catch-up failed because ${detail}`);
+    }
+    const { webhookId, cursor } = registration;
+    const events = await readRecallEvents(new URL(connector.url).origin, served.token.accessToken, webhookId, cursor);
+    for (const event of events) {
+      const ids = event.sessions.flatMap(({ providerSessionId }) =>
+        providerSessionId === undefined ? [] : [providerSessionId],
+      );
+      const targets = db
+        .select({ sessionId: sessions.sessionId, principalId: sessions.principalId })
+        .from(sessions)
+        .innerJoin(sessionConnectors, eq(sessionConnectors.sessionId, sessions.sessionId))
+        .where(
+          and(
+            eq(sessionConnectors.connectorId, connectorId),
+            sql`${sessions.sessionId} IN (SELECT value FROM json_each(${JSON.stringify(ids)}))`,
+            notExists(
+              db
+                .select({ seq: recallWakes.seq })
+                .from(recallWakes)
+                .where(
+                  and(
+                    eq(recallWakes.connectorId, connectorId),
+                    eq(recallWakes.seq, event.seq),
+                    eq(recallWakes.sessionId, sessions.sessionId),
+                  ),
+                ),
+            ),
+          ),
+        )
+        .all();
+      if (targets.length === 0) continue;
+      const hosts = await this.hostRecords(tenantId);
+      const prompt = recallPrompt(event);
+      for (const { sessionId, principalId } of targets) {
+        const now = Date.now();
+        const key = { connectorId, seq: event.seq, sessionId };
+        const claim: Claim = () => {
+          const target = db
+            .select({ state: sessions.state })
+            .from(sessions)
+            .innerJoin(sessionConnectors, eq(sessionConnectors.sessionId, sessions.sessionId))
+            .where(and(eq(sessionConnectors.connectorId, connectorId), eq(sessions.sessionId, sessionId)))
+            .get();
+          if (target === undefined) return { kind: "NotFound" };
+          const { state } = target;
+          if (state === "Archived" || state === "Failed" || state === "Stopping") return { kind: state };
+          const claimed = db
+            .insert(recallWakes)
+            .values(key)
+            .onConflictDoNothing()
+            .returning({ seq: recallWakes.seq })
+            .get();
+          return claimed === undefined ? { kind: "NotFound" } : null;
+        };
+        await this.sendTurn(tenantId, sessionId, { prompt }, { kind: "Person", principalId }, hosts, now, claim);
+      }
+    }
   }
 
   protected async setStaticToken(

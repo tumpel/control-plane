@@ -421,6 +421,10 @@ export class Tenant extends TenantConnectors {
     } catch {
       return false;
     }
+    await this.catchUpRecall(this.tenantName(), connectorId);
+    await this.meterUsage(null);
+    this.wakeEvents();
+    this.wakeWebhooks();
     return true;
   }
 

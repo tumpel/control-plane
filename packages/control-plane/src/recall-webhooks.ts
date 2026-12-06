@@ -63,12 +63,26 @@ const RECALL_EVENTS = [
   "thread.withdrawn",
   "thread.archived",
   "thread.deleted",
-];
+] as const;
 
 const RecallAccountSchema = z.object({ accountId: z.string() });
 const RecallRegistrationSchema = z.object({ id: z.string(), secret: z.string().regex(/^whsec_[A-Za-z0-9+/]+={0,2}$/) });
+const RecallWorkEventSchema = z.object({
+  seq: z.int().nonnegative(),
+  type: z.enum(RECALL_EVENTS),
+  actor: z.object({ kind: z.enum(["you", "session", "chat_agent"]), id: z.string() }),
+  items: z.array(z.string().regex(/^itm_[0-9a-f]{32}$/)),
+  threads: z.array(z.int().positive()),
+  projectId: z
+    .string()
+    .regex(/^prj_[0-9a-f]{32}$/)
+    .optional(),
+  sessions: z.array(z.object({ providerSessionId: z.string().optional() })),
+});
+const RecallWorkEventListSchema = z.object({ events: z.array(RecallWorkEventSchema) });
 
 export type RecallAccount = { origin: string; accountId: string };
+export type RecallWorkEvent = z.infer<typeof RecallWorkEventSchema>;
 type RecallRegistration = z.infer<typeof RecallRegistrationSchema>;
 
 const recallRequest = async (url: URL, accessToken: string, method: string, body?: string): Promise<Response> => {
@@ -104,4 +118,18 @@ export const registerRecallWebhook = async (
 
 export const deleteRecallWebhook = async (origin: string, accessToken: string, webhookId: string): Promise<void> => {
   await recallRequest(new URL(`/v2/webhooks/${encodeURIComponent(webhookId)}`, origin), accessToken, "DELETE");
+};
+
+export const readRecallEvents = async (
+  origin: string,
+  accessToken: string,
+  webhookId: string,
+  cursor: number,
+): Promise<RecallWorkEvent[]> => {
+  const url = new URL(`/v2/webhooks/${encodeURIComponent(webhookId)}/events`, origin);
+  url.searchParams.set("after", String(cursor));
+  const response = await recallRequest(url, accessToken, "GET");
+  const read = RecallWorkEventListSchema.safeParse(await response.json());
+  if (!read.success) throw new Error(`recall webhook ${webhookId} at ${origin} returned invalid work events`);
+  return read.data.events;
 };

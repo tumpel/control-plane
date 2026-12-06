@@ -372,6 +372,21 @@ export const pushSubscriptions = sqliteTable(
   ],
 );
 
+export const recallWakes = sqliteTable(
+  "recall_wakes",
+  {
+    connectorId: text("connector_id")
+      .notNull()
+      .references((): AnySQLiteColumn => recallWebhooks.connectorId, { onDelete: "cascade" }),
+    seq: integer("seq").notNull(),
+    sessionId: text("session_id")
+      .notNull()
+      .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
+    refusal: text("refusal"),
+  },
+  (table) => [primaryKey({ columns: [table.connectorId, table.seq, table.sessionId] })],
+);
+
 export const recallWebhooks = sqliteTable("recall_webhooks", {
   connectorId: text("connector_id")
     .notNull()
