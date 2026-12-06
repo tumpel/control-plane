@@ -2,6 +2,7 @@ import { ChannelProtocol, CloseCode, StoredHostFrameSchema } from "@tumpel/schem
 import {
   acked,
   arrival,
+  CHANNEL_PROTOCOL_NEWEST,
   type ControlEnvelope,
   type ControlMessage,
   DISK_FREE_CHANNEL_PROTOCOL,
@@ -285,20 +286,18 @@ const hello = async (
   };
 };
 
-export const CHANNEL_PROTOCOL_SPOKEN = 44;
-
 const helloVersion = (connection: ControlConnection, text: string, context: ControlContext): number | Received => {
   if (connection.phase === "Open") return connection.protocolVersion;
   const greeting = parseEnvelope(HelloVersionSchema, text);
-  if (!greeting.ok) return CHANNEL_PROTOCOL_SPOKEN;
+  if (!greeting.ok) return CHANNEL_PROTOCOL_NEWEST;
   const { protocolVersion, channelProtocolOldest } = greeting.value;
   const oldest = channelProtocolOldest ?? protocolVersion;
-  const negotiated = Math.min(protocolVersion, CHANNEL_PROTOCOL_SPOKEN);
+  const negotiated = Math.min(protocolVersion, CHANNEL_PROTOCOL_NEWEST);
   if (negotiated >= Math.max(oldest, ChannelProtocol.Oldest)) return negotiated;
   return close(
     context.port,
     CloseCode.UnsupportedVersion,
-    `${oldest === protocolVersion ? `protocol version ${protocolVersion} is` : `protocol versions ${oldest} to ${protocolVersion} are`} not supported; this control plane speaks ${ChannelProtocol.Oldest} to ${CHANNEL_PROTOCOL_SPOKEN}, update the supervisor`,
+    `${oldest === protocolVersion ? `protocol version ${protocolVersion} is` : `protocol versions ${oldest} to ${protocolVersion} are`} not supported; this control plane speaks ${ChannelProtocol.Oldest} to ${CHANNEL_PROTOCOL_NEWEST}, update the supervisor`,
   );
 };
 

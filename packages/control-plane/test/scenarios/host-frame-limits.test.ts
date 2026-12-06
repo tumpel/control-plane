@@ -4,6 +4,7 @@ import { test } from "node:test";
 import * as control from "../../src/channel/control.ts";
 import { admit, openWindow, rateLimitDetail } from "../../src/channel/frame-rate.ts";
 import {
+  CHANNEL_PROTOCOL_NEWEST,
   type ControlEnvelope,
   emptyLedger,
   type HostMessage,
@@ -75,7 +76,7 @@ const openChannel = async () => {
   await receive({
     type: "Hello",
     hostId: HOST_ID,
-    protocolVersion: control.CHANNEL_PROTOCOL_SPOKEN,
+    protocolVersion: CHANNEL_PROTOCOL_NEWEST,
     supervisorVersion: "0.1.0",
     signature: sign(null, helloBytes(challenge.nonce, HOST_ID), pair.privateKey).toString("base64"),
     boxCapacity: 8,
