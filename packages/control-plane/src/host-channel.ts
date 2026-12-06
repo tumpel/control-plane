@@ -330,8 +330,7 @@ export class HostChannel extends DurableObject<Env> {
     if (event.kind === "Heartbeat") return this.heartbeat(socket, host.host_id, event, now, attachment, context);
     if (event.kind !== "Welcomed") return;
     const welcomed = event.channelProtocol < control.HOLDS_CHANNEL_PROTOCOL ? control.welcome(null, context) : null;
-    await this.hello(host.host_id, event, now);
-    await welcomed;
+    await Promise.all([welcomed, this.hello(host.host_id, event, now)]);
   }
 
   private async take(
@@ -545,7 +544,13 @@ export class HostChannel extends DurableObject<Env> {
   private attachment(socket: WebSocket): Attachment {
     const attachment: unknown = socket.deserializeAttachment();
     if (!isAttachment(attachment)) throw new Error("a host channel socket carries no connection state");
-    return { forwarded: null, ...attachment };
+    const { connection } = attachment;
+    return {
+      forwarded: null,
+      ...attachment,
+      connection:
+        connection.phase === "Open" ? { ...connection, replayedThrough: connection.replayedThrough ?? 0 } : connection,
+    };
   }
 
   private port(socket: WebSocket | null): control.ControlContext["port"] {

@@ -306,3 +306,55 @@ test(`only the host that runs a cancelled turn clears its pending cancel in chan
 
   assert.equal(twice.holdsWelcomed()?.find(({ sessionId }) => sessionId === running.sessionId)?.turn, undefined);
 });
+
+test("a socket opened before replayedThrough existed still gets the next frame live", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  await world.holdsAgentCredentials();
+  const host = await world.online(world.owner, "host-1");
+  host.quiet();
+  await world.startSession({ prompt: "finish", tags: [] });
+  const offer = host.takeOffer();
+  await host.claims(offer);
+  const [socket] = world.hostChannelSockets(host.hostId).filter(({ readyState }) => readyState === 1);
+  const attachment = socket?.deserializeAttachment() as { connection: { replayedThrough?: number } };
+  delete attachment.connection.replayedThrough;
+  socket?.serializeAttachment(attachment);
+  const sent = Number(world.hostStorage(host.hostId).sql.exec("SELECT sent FROM ledger").one().sent);
+
+  await host.completes(offer);
+
+  const request = host.envelopes.findLast(
+    (envelope) => envelope.type === "Frame" && envelope.message.type === "SnapshotRequest",
+  );
+  assert.equal(request?.type === "Frame" ? request.seq : null, sent + 1);
+});
+
+test("a channel 44 Hello whose replay and tenant call both fail records one fault and leaves no rejection unhandled", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const unhandled: unknown[] = [];
+  const record = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", record);
+  t.after(() => process.off("unhandledRejection", record));
+  await world.holdsAgentCredentials();
+  const host = await world.online(world.owner, "host-1", { protocolVersion: 44 });
+  host.quiet();
+  await world.startSession({ prompt: "wait unacknowledged", tags: [] });
+  host.takeOffer();
+  const replay = world.holdTenantCall("prepareOffer");
+  const hello = world.holdTenantCall("hostHello");
+  const lost = Promise.all([replay.reached, hello.reached]).then(async () => {
+    replay.fail(new Error("the replay's tenant call was lost"));
+    await new Promise((resolve) => setImmediate(resolve));
+    hello.fail(new Error("the Hello's tenant call was lost"));
+  });
+
+  const back = await world.reconnect(host);
+  back.quiet();
+  await lost;
+  await world.settle();
+
+  assert.deepEqual(flight.faults.splice(0).map(String), ["Error: the replay's tenant call was lost"]);
+  assert.deepEqual(unhandled, []);
+});
