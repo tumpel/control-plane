@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { EventCursorExpiredProblemSchema } from "@tumpel/schemas";
-import { acceptEventSocket, pendingEvents, type Subscription, SubscriptionSchema } from "./event-sockets.ts";
+import { acceptEventSocket, pendingEvents, type Subscription, SubscriptionSchema, sendReady } from "./event-sockets.ts";
 import { json } from "./http.ts";
 import type { Env } from "./index.ts";
 import { tenantApi } from "./tenant-api.ts";
@@ -36,7 +36,8 @@ export class EventChannel extends DurableObject<Env> {
     );
     const accepted = await this.readEvents(acceptEventSocket(this.ctx, subscription));
     if ("oldestEventId" in accepted) return eventCursorExpired(subscription.cursor, accepted.oldestEventId);
-    await this.deliver(accepted.opening);
+    await this.deliver();
+    if (!accepted.reset) sendReady(accepted.server);
     return new Response(null, { status: 101, webSocket: accepted.client });
   }
 
@@ -52,8 +53,8 @@ export class EventChannel extends DurableObject<Env> {
     socket.close(code, reason);
   }
 
-  private deliver(opening?: WebSocket): Promise<void> {
-    const send = (): Promise<void> => this.readEvents(pendingEvents(this.ctx.getWebSockets(), opening));
+  private deliver(): Promise<void> {
+    const send = (): Promise<void> => this.readEvents(pendingEvents(this.ctx.getWebSockets()));
     this.delivering = this.delivering.then(send, send);
     return this.delivering;
   }

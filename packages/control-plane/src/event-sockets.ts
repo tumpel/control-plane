@@ -30,7 +30,11 @@ const sendEvent = (socket: WebSocket, message: string): boolean => {
 export function* acceptEventSocket(
   ctx: Pick<DurableObjectState, "acceptWebSocket">,
   subscription: Subscription,
-): Generator<ListEventsInput, { oldestEventId: number } | { client: WebSocket; opening?: WebSocket }, Listed> {
+): Generator<
+  ListEventsInput,
+  { oldestEventId: number } | { client: WebSocket; server: WebSocket; reset: boolean },
+  Listed
+> {
   const input = {
     tenantId: subscription.tenantId,
     afterEventId: subscription.cursor,
@@ -54,18 +58,23 @@ export function* acceptEventSocket(
       server,
       JSON.stringify(EventsResetSchema.parse({ event: "EventsReset", lastEventId: subscription.cursor })),
     );
-    return { client };
+  } else {
+    for (const event of page.events) {
+      if (!sendEvent(server, JSON.stringify(event))) break;
+    }
   }
-  for (const event of page.events) {
-    if (!sendEvent(server, JSON.stringify(event))) return { client };
-  }
-  return { client, opening: server };
+  return { client, server, reset };
 }
 
-export function* pendingEvents(
-  webSockets: readonly WebSocket[],
-  opening?: WebSocket,
-): Generator<ListEventsInput, void, Listed> {
+export const sendReady = (socket: WebSocket): void => {
+  if (socket.readyState !== WebSocket.READY_STATE_OPEN) return;
+  const { transcripts, cursor } = SubscriptionSchema.parse(socket.deserializeAttachment());
+  if (transcripts) {
+    sendEvent(socket, JSON.stringify(EventsReadySchema.parse({ event: "EventsReady", lastEventId: cursor })));
+  }
+};
+
+export function* pendingEvents(webSockets: readonly WebSocket[]): Generator<ListEventsInput, void, Listed> {
   const sockets = webSockets.filter((socket) => socket.readyState === WebSocket.READY_STATE_OPEN);
   const subscriptions = sockets.map((socket) => SubscriptionSchema.parse(socket.deserializeAttachment()));
   const [first] = subscriptions;
@@ -95,24 +104,12 @@ export function* pendingEvents(
       socket.serializeAttachment(subscription);
     });
     cursor = listed.page.lastEventId;
-    if (listed.page.events.length < PAGE_SIZE) break;
-  }
-  if (opening === undefined || opening.readyState !== WebSocket.READY_STATE_OPEN) return;
-  const subscription = subscriptions[sockets.indexOf(opening)];
-  if (subscription?.transcripts) {
-    sendEvent(
-      opening,
-      JSON.stringify(EventsReadySchema.parse({ event: "EventsReady", lastEventId: subscription.cursor })),
-    );
+    if (listed.page.events.length < PAGE_SIZE) return;
   }
 }
 
-export const deliverEvents = (
-  sockets: readonly WebSocket[],
-  listEvents: (input: ListEventsInput) => Listed,
-  opening?: WebSocket,
-): void => {
-  const pending = pendingEvents(sockets, opening);
+export const deliverEvents = (sockets: readonly WebSocket[], listEvents: (input: ListEventsInput) => Listed): void => {
+  const pending = pendingEvents(sockets);
   for (let next = pending.next(); !next.done; ) {
     next = pending.next(listEvents(next.value));
   }

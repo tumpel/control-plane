@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { test } from "node:test";
 import { EventPageSchema, EventsReadySchema } from "@tumpel/schemas";
+import { appendEvent } from "../../src/tenant-events.ts";
 import { openSocket } from "./harness/server.ts";
 import { World } from "./harness/world.ts";
 
@@ -48,18 +49,13 @@ test("a follower that disconnects before its first event resumes from EventsRead
 test("an opted-in follower receives more than one page of replay in order before EventsReady", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const sql = world.tenantSql();
+  await world.hostOnline("host-1");
+  const { sessionId } = await world.startSession({ prompt: "write an answer", tags: [] });
+  const sql = world.tenantSql() as unknown as Parameters<typeof appendEvent>[0];
   const createdAt = Date.now();
   const events = Array.from({ length: 105 }, (_, index) => {
-    const payload = { event: "TurnStarted", sessionId: "session-1", turnId: `turn-${index + 1}` };
-    const { event_id: eventId } = sql
-      .exec(
-        "INSERT INTO events (payload, created_at) VALUES (?, ?) RETURNING event_id",
-        JSON.stringify(payload),
-        createdAt,
-      )
-      .one();
-    assert.ok(typeof eventId === "number");
+    const payload = { event: "TurnStarted" as const, sessionId, turnId: `turn-${index + 1}` };
+    const eventId = appendEvent(sql, payload, createdAt);
     return { ...payload, eventId, tenantId: world.owner.tenantId, createdAt };
   });
   const first = events[0];

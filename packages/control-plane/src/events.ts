@@ -91,16 +91,17 @@ export const handleEvents = async (
     const value = url.searchParams.get(name);
     return value === null ? undefined : /^\d+$/.test(value) ? Number(value) : value;
   };
+  const boolean = (name: string): boolean | string | undefined => {
+    const value = url.searchParams.get(name);
+    return value === "true" || value === "false" ? value === "true" : (value ?? undefined);
+  };
   const events = url.searchParams.getAll("event");
-  const upgrade = request.headers.get("upgrade")?.toLowerCase() === "websocket";
-  const transcripts = upgrade ? url.searchParams.get("transcripts") : null;
   const query = EventQuerySchema.safeParse({
     afterEventId: number("afterEventId"),
     event: events.length > 0 ? events : undefined,
     sessionId: url.searchParams.get("sessionId") ?? undefined,
     triggerId: url.searchParams.get("triggerId") ?? undefined,
-    transcripts:
-      transcripts === "true" || transcripts === "false" ? transcripts === "true" : (transcripts ?? undefined),
+    transcripts: boolean("transcripts"),
   });
   if (!query.success) {
     return problem(400, {
@@ -111,6 +112,6 @@ export const handleEvents = async (
     });
   }
   if (token !== null) return echoSubprotocol(await followEvents(env, caller, query.data));
-  if (upgrade) return followEvents(env, caller, query.data);
+  if (request.headers.get("upgrade")?.toLowerCase() === "websocket") return followEvents(env, caller, query.data);
   return listEvents(env, caller, query.data);
 };
