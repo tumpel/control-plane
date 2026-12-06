@@ -5,13 +5,8 @@ import { ChannelProtocol } from "@tumpel/schemas";
 import { snapshotAsked, TENANT_ID } from "./harness/snapshot-chunks.ts";
 import { UNMETERED, World } from "./harness/world.ts";
 
-const R2_LATENCY_MS = 25;
-
-test("a SnapshotDone resent after a host channel reset while the first run is still out stores the snapshot once", async (t) => {
-  const world = await World.open({ limits: UNMETERED });
-  t.after(() => world.close());
+const resentWhileOut = async (world: World, lateReadFails: boolean) => {
   const first = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
-  world.store.latencyMs = R2_LATENCY_MS;
   const session = await world.startSession({ prompt: "build the tree", tags: [] });
   const offer = first.takeOffer();
   await first.claims(offer);
@@ -37,35 +32,51 @@ test("a SnapshotDone resent after a host channel reset while the first run is st
   const firstRun = world.restartHostChannel(first.hostId);
   const host = await world.reconnect(first);
   await world.settle();
+
+  const sql = world.tenantStorage(TENANT_ID).sql;
+  const snapshots = () =>
+    sql
+      .exec("SELECT snapshot_id, storage_key, size_bytes, updated_at FROM snapshots")
+      .toArray()
+      .map((row) => ({ ...row }));
+  const replayed = snapshots();
+  assert.deepEqual(
+    replayed.map((row) => row.snapshot_id),
+    [request.snapshotId],
+  );
+  const turn = await world.turn(offer.turnId);
+  assert.equal(turn.state, "Completed");
+
+  if (lateReadFails) {
+    world.store.failure = { operation: "get", prefix: request.storageKey, error: new Error("R2 is unreachable") };
+  }
   held.release();
   await firstRun;
   await world.settle();
 
-  const sql = world.tenantStorage(TENANT_ID).sql;
-  assert.equal((await world.turn(offer.turnId)).state, "Completed");
+  assert.deepEqual(snapshots(), replayed);
+  assert.deepEqual(await world.turn(offer.turnId), turn);
   assert.equal(world.events(world.owner).filter((event) => event === "TurnCompleted").length, 1);
-  assert.deepEqual(
-    sql
-      .exec("SELECT snapshot_id FROM snapshots")
-      .toArray()
-      .map((row) => row.snapshot_id),
-    [request.snapshotId],
-  );
-  assert.deepEqual(
-    sql
-      .exec("SELECT detail FROM snapshot_failures")
-      .toArray()
-      .map((row) => row.detail),
-    [],
-  );
+  assert.deepEqual(sql.exec("SELECT detail FROM snapshot_failures").toArray(), []);
   assert.deepEqual(host.received("SnapshotNotStored"), []);
+};
+
+test("a SnapshotDone resent after a host channel reset while the first run is still out stores the snapshot once", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  await resentWhileOut(world, false);
+});
+
+test("a first run whose root read fails after the resent SnapshotDone stored the snapshot leaves snapshot and turn alone", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  await resentWhileOut(world, true);
 });
 
 test("a stored snapshot's draft goes with its root when a later snapshot of the session releases it", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
-  world.store.latencyMs = R2_LATENCY_MS;
   const session = await world.startSession({ prompt: "build the tree", tags: [] });
   const offer = host.takeOffer();
   await host.claims(offer);

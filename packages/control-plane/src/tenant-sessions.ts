@@ -4394,10 +4394,17 @@ export abstract class TenantSessions extends DurableObject<Env> {
     });
   }
 
-  private recordSnapshotFailure(request: SnapshotRequestRow, reason: string, detail: string, failedAt: string): void {
+  private recordSnapshotFailure(
+    request: SnapshotRequestRow,
+    reason: string,
+    detail: string,
+    failedAt: string,
+  ): boolean {
     const sql = this.ctx.storage.sql;
-    this.ctx.storage.transactionSync(() => {
-      sql.exec("DELETE FROM snapshot_requests WHERE snapshot_id = ?", request.snapshot_id);
+    return this.ctx.storage.transactionSync(() => {
+      const ended =
+        sql.exec("DELETE FROM snapshot_requests WHERE snapshot_id = ?", request.snapshot_id).rowsWritten === 0;
+      if (ended) return false;
       sql.exec(
         "INSERT INTO snapshot_failures (snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key, reason, detail, failed_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         request.snapshot_id,
@@ -4411,6 +4418,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         failedAt,
         Date.now(),
       );
+      return true;
     });
   }
 
@@ -4462,7 +4470,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const outcome = await this.snapshotOutcome(tenantId, hostId, request, message);
     if (outcome.kind === "Answered") return answered();
     if (outcome.kind === "Rejected") {
-      this.recordSnapshotFailure(request, "UploadRejected", outcome.detail, iso(Date.now()));
+      if (!this.recordSnapshotFailure(request, "UploadRejected", outcome.detail, iso(Date.now()))) return answered();
       await this.prebuildUnstored(session, outcome.detail);
       await this.snapshotNotStored(tenantId, request, outcome.detail);
       if (session.state === "Stopping") await this.returnToIdle(tenantId, session.session_id);
