@@ -15,7 +15,6 @@ import type { Settings } from "./settings.ts";
 const LARGEST_HOST_DEFAULT_BOX_MIB = 4096;
 export const SETUP_BOX: BoxSize = { boxMemoryMib: LARGEST_HOST_DEFAULT_BOX_MIB, boxDiskMib: BoxDiskLimit.DefaultMib };
 const SIZED_SETUP_BOX: BoxSize = { boxMemoryMib: BoxMemoryLimit.DefaultMib, boxDiskMib: BoxDiskLimit.DefaultMib };
-
 export const setupBox = (channelProtocol: number): BoxSize =>
   channelProtocol >= SIZED_SETUP_CHANNEL_PROTOCOL ? SIZED_SETUP_BOX : SETUP_BOX;
 

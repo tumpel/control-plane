@@ -266,23 +266,19 @@ export class TenantClaudeSetups extends TenantPrebuilds {
     await this.failClaudeSetup(row, "NoHostOnline", `${stillShort}, and ${unplaced}; ${action}`, now, false);
   }
 
-  protected async replaceUncarriedSetups(tenantId: string, hostId: string, channelProtocol: number): Promise<void> {
+  protected async failUncarriedSetups(hostId: string, channelProtocol: number, now: number): Promise<void> {
     if (channelProtocol >= SIZED_SETUP_CHANNEL_PROTOCOL) return;
-    const uncarried = this.ctx.storage.sql
-      .exec<{ claude_setup_id: string }>(
-        `UPDATE claude_setups SET box_memory_mib = ?1, box_disk_mib = ?2, updated_at = MAX(?3, updated_at + 1)
-        WHERE host_id = ?4 AND state = 'Starting' AND (box_memory_mib != ?1 OR box_disk_mib != ?2)
-          AND claude_setup_id NOT IN (SELECT claude_setup_id FROM claude_setup_waits)
-        RETURNING claude_setup_id`,
+    const rows = this.ctx.storage.sql
+      .exec<ClaudeSetupRow>(
+        `${CLAUDE_SETUP_SELECT} WHERE host_id = ? AND state = 'Starting' AND (box_memory_mib != ? OR box_disk_mib != ?)`,
+        hostId,
         SETUP_BOX.boxMemoryMib,
         SETUP_BOX.boxDiskMib,
-        Date.now(),
-        hostId,
       )
       .toArray();
-    for (const { claude_setup_id } of uncarried) {
-      this.ctx.storage.sql.exec("INSERT INTO claude_setup_waits (claude_setup_id) VALUES (?)", claude_setup_id);
-      await this.offerRoomedSetup(tenantId, hostId, "Fail");
+    for (const row of rows) {
+      const detail = `host ${hostId} reconnected on channel ${channelProtocol}, which cannot carry the setup's box of ${row.box_memory_mib} MiB of memory and ${row.box_disk_mib} MiB of disk it was placed with; start the setup again`;
+      await this.discardClaudeSetupBox(row, await this.failClaudeSetup(row, "NoHostOnline", detail, now, true));
     }
   }
 
