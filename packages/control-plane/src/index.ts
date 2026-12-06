@@ -38,6 +38,7 @@ import {
   HostLabelsPatchSchema,
   HostLabelsSchema,
   HostPatchSchema,
+  HostPathSchema,
   IssuerJwksSchema,
   OAuthAuthorizationCodeRequestSchema,
   OAuthClientRegistrationSchema,
@@ -113,6 +114,7 @@ import {
   mintEnrolmentToken,
   patchHost,
   patchHostLabels,
+  removeHost,
   revokeEnrolmentToken,
   revokeHost,
   setHostLabels,
@@ -1359,18 +1361,41 @@ const handleReleaseDownload = async (request: Request, url: URL, env: Env): Prom
 
 const HOST_PATH = /^\/v1\/hosts\/([^/]+)(\/revoke|\/labels)?$/;
 
+const hostPathOf = (segment: string): Parsed<z.infer<typeof HostPathSchema>> => {
+  let hostId: string;
+  try {
+    hostId = decodeURIComponent(segment);
+  } catch {
+    hostId = "";
+  }
+  const parsed = HostPathSchema.safeParse({ hostId });
+  if (parsed.success) return { ok: true, value: parsed.data };
+  return {
+    ok: false,
+    response: problem(400, {
+      code: "InvalidRequest",
+      title: "Invalid host id",
+      detail: "the host id is not a valid host id",
+      fix: "Use a host id from the host list",
+    }),
+  };
+};
+
 const handleHost = async (request: Request, url: URL, env: Env): Promise<Response | null> => {
   const channel = CHANNEL_PATH.exec(url.pathname);
   if (request.method === "GET" && channel?.[1]) {
     return env.HOST.get(env.HOST.idFromName(decodeURIComponent(channel[1]))).fetch(request);
   }
   const matched = HOST_PATH.exec(url.pathname);
-  const hostId = matched?.[1] === undefined ? "" : decodeURIComponent(matched[1]);
   const action = matched?.[2];
   const revoking = action === "/revoke";
   const method = { "/revoke": "POST", "/labels": "PUT" }[action ?? ""] ?? "GET";
   const patching = action === undefined && request.method === "PATCH";
-  if (hostId === "" || (request.method !== method && !patching)) return null;
+  const removing = action === undefined && request.method === "DELETE";
+  if (matched?.[1] === undefined || (request.method !== method && !patching && !removing)) return null;
+  const hostPath = hostPathOf(matched[1]);
+  if (!hostPath.ok) return hostPath.response;
+  const { hostId } = hostPath.value;
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
   if (patching) {
@@ -1388,6 +1413,10 @@ const handleHost = async (request: Request, url: URL, env: Env): Promise<Respons
     if (!labelled.ok) return refusal(labelled);
     const [host] = await hostReads(env, caller.tenantId, [labelled.value]);
     return json(host);
+  }
+  if (removing) {
+    const removed = await removeHost(env, caller.tenantId, hostId, Date.now());
+    return removed.ok ? noContent() : refusal(removed);
   }
   if (revoking) {
     const revoked = await revokeHost(env, caller.tenantId, hostId, Date.now());

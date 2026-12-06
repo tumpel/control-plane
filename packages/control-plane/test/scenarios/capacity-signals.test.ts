@@ -84,20 +84,20 @@ test("a stop offers capacity once and consumes the wait, and completion clears t
   assert.ok(extra);
   const before = world.tenantRowsWritten();
   await host.dropsIdleBox(crew.offer);
-  assert.equal(world.tenantRowsWritten() - before, 33);
+  assert.equal(world.tenantRowsWritten() - before, 35);
   assert.equal(signals(), 1);
   const first = takeCapacity();
 
   const secondBefore = world.tenantRowsWritten();
   await host.dropsIdleBox(extra.offer);
-  assert.equal(world.tenantRowsWritten() - secondBefore, 6);
+  assert.equal(world.tenantRowsWritten() - secondBefore, 7);
   assert.equal(signals(), 1);
   assert.equal(host.holds("TurnOffer"), false);
   const sql = world.tenantSql();
   assert.equal(sql.exec("SELECT COUNT(*) AS count FROM subscription_room_signals").one().count, 1);
   const claimBefore = world.tenantRowsWritten();
   await host.claims(first);
-  assert.equal(world.tenantRowsWritten() - claimBefore, 9);
+  assert.equal(world.tenantRowsWritten() - claimBefore, 10);
   await host.says({
     type: "TurnFailed",
     turnId: first.turnId,
@@ -109,7 +109,7 @@ test("a stop offers capacity once and consumes the wait, and completion clears t
   assert.equal(reoffered.turnId, first.turnId);
   const reclaimBefore = world.tenantRowsWritten();
   await host.claims(reoffered);
-  assert.equal(world.tenantRowsWritten() - reclaimBefore, 9);
+  assert.equal(world.tenantRowsWritten() - reclaimBefore, 10);
   assert.equal(sql.exec("SELECT COUNT(*) AS count FROM subscription_room_waits").one().count, 0);
   assert.equal(sql.exec("SELECT COUNT(*) AS count FROM subscription_room_signals").one().count, 1);
   await host.finishes(reoffered);
@@ -239,7 +239,7 @@ test("a memory drop signals capacity without a box change", async (t) => {
   await world.settle();
   assert.equal(signals(), 1);
   assert.equal((await world.session(crew.session.sessionId)).state, "Running");
-  assert.equal(world.tenantRowsWritten() - before, 28);
+  assert.equal(world.tenantRowsWritten() - before, 29);
   takeCapacity();
   for (const memoryHeldMib of [24_000, 23_000, 22_000]) {
     const change = world.tenantRowsWritten();
@@ -259,7 +259,7 @@ test("the tenant signals available capacity on the heartbeat that reports freed 
   const before = world.tenantRowsWritten();
   host.report({ diskHeldMib: 50_000 });
   await world.settle();
-  assert.equal(world.tenantRowsWritten() - before, 28);
+  assert.equal(world.tenantRowsWritten() - before, 29);
   assert.equal(signals(), 1);
   takeCapacity();
 });
@@ -281,7 +281,7 @@ test("a host becoming Healthy emits one HostDegraded capacity signal", async (t)
   host.raw({ ...heartbeat(), health: "Healthy" });
   await world.settle();
   assert.equal(signals(), 1);
-  assert.equal(world.tenantRowsWritten() - before, 28);
+  assert.equal(world.tenantRowsWritten() - before, 29);
   assert.match(takeCapacity().prompt, /"code":"HostDegraded"/);
   await host.beats();
   assert.equal(signals(), 1);
@@ -308,7 +308,7 @@ for (const presence of ["new host", "reconnect after grace"] as const) {
       FROM events WHERE json_extract(payload, '$.event') = 'CapacityAvailable'`)
       .one();
     assert.deepEqual({ ...signal }, { hostId: arrived.hostId, code: "NoHostAvailable" });
-    assert.equal(world.tenantRowsWritten() - before, 31);
+    assert.equal(world.tenantRowsWritten() - before, 32);
     await arrived.beats();
     assert.equal(signals(), 1);
   });

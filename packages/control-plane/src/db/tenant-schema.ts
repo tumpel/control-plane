@@ -555,8 +555,10 @@ export const sessions = sqliteTable(
     updatedAt: integer("updated_at").notNull(),
     boxMemoryMib: integer("box_memory_mib").notNull().default(sql`4096`),
     boxDiskMib: integer("box_disk_mib").notNull().default(sql`32768`),
+    name: text("name"),
   },
   (table) => [
+    uniqueIndex("sessions_live_name").on(table.name).where(sql`state != 'Archived'`),
     index("sessions_host_state").on(table.hostId, table.state),
     index("sessions_created").on(table.createdAt),
   ],

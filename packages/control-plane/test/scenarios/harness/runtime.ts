@@ -308,6 +308,10 @@ export class ServerSocket {
   private severed = false;
   private readonly queued: ((wire: Wire) => void)[] = [];
 
+  accept(): void {
+    this.ctx = null;
+  }
+
   serializeAttachment(value: unknown): void {
     this.attachment = structuredClone(value);
   }
