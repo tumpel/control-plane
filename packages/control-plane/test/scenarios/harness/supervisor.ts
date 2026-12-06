@@ -113,6 +113,7 @@ export class Supervisor {
   private diskRoom: DiskRoom;
   private welcomed = false;
   private welcomedOn: number | null = null;
+  private welcomedHolds: Extract<ControlEnvelope, { type: "Welcome" }>["holds"];
   private challenged = false;
   private readonly inbox: ControlMessage[] = [];
   private readonly refusals: { seq: number; reason: string }[] = [];
@@ -301,6 +302,7 @@ export class Supervisor {
     if (envelope.type === "Welcome") {
       this.welcomed = true;
       this.welcomedOn = envelope.protocolVersion;
+      this.welcomedHolds = envelope.holds;
       for (const frame of this.unacked) this.raw({ ...frame, ack: this.heard });
       for (const message of this.options.resend) this.send(message);
       return;
@@ -412,6 +414,10 @@ export class Supervisor {
 
   isWelcomed(): boolean {
     return this.welcomed;
+  }
+
+  holdsWelcomed(): Extract<ControlEnvelope, { type: "Welcome" }>["holds"] {
+    return this.welcomedHolds;
   }
 
   welcomedVersion(): number | null {

@@ -2,13 +2,13 @@ import { ChannelProtocol, CloseCode, StoredHostFrameSchema } from "@tumpel/schem
 import {
   acked,
   arrival,
+  type BoxHold,
+  type BoxHoldTurn,
   type ControlEnvelope,
   type ControlMessage,
   DISK_FREE_CHANNEL_PROTOCOL,
   decodeBase64,
   diskFreeOf,
-  type BoxHold,
-  type BoxHoldTurn,
   type Frame,
   type Hello,
   HelloVersionSchema,
@@ -301,8 +301,14 @@ export const welcome = async (
 ): Promise<OpenConnection> => {
   const ledger = context.ledger.load();
   const resent = await resend(ledger, connection.cursor, (stored) => prepare(stored, context));
-  const cancelled = new Set(ledger.unacked.flatMap(({ message }) => (message.type === "TurnCancel" ? [message.turnId] : [])));
-  const welcomed = { type: "Welcome" as const, hostId: context.host.hostId, protocolVersion: connection.protocolVersion };
+  const cancelled = new Set(
+    ledger.unacked.flatMap(({ message }) => (message.type === "TurnCancel" ? [message.turnId] : [])),
+  );
+  const welcomed = {
+    type: "Welcome" as const,
+    hostId: context.host.hostId,
+    protocolVersion: connection.protocolVersion,
+  };
   context.port.send(
     holds === null
       ? welcomed

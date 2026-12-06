@@ -35,6 +35,7 @@ import { and, eq, inArray, ne, or, sql as query } from "drizzle-orm";
 import type { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import { boundedTo, turnFailureDetail } from "./bounded-detail.ts";
+import { HOLDS_CHANNEL_PROTOCOL, type TenantHold } from "./channel/control.ts";
 import type {
   BootImage,
   DispatchConnector,
@@ -2040,7 +2041,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     report: HostReport,
     heldTurnIds: string[],
   ): Promise<void> {
-    const { dropped, freed } = this.ctx.storage.transactionSync(() => {
+    const welcoming = report.channelProtocol >= HOLDS_CHANNEL_PROTOCOL;
+    const { dropped, freed, holds } = this.ctx.storage.transactionSync(() => {
       const heard = this.hostHeadroom(hostId);
       const becamePresent = this.becamePresent(heard);
       if (becamePresent) this.appendEvent({ event: "HostOnline", hostId }, report.now);
@@ -2049,13 +2051,81 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (before !== undefined) this.headroomChanged(hostId, before);
       if (becamePresent) this.releaseRoom(hostId, "NoHostAvailable");
       clearSupersededFailure(this.ctx.storage.sql, hostId);
+      this.ctx.storage.sql.exec(
+        welcoming
+          ? "INSERT OR IGNORE INTO host_welcomes (host_id) VALUES (?)"
+          : "DELETE FROM host_welcomes WHERE host_id = ?",
+        hostId,
+      );
       return {
-        dropped: this.unheldRunningTurns(hostId, heldTurnIds),
+        dropped: welcoming ? [] : this.unheldRunningTurns(hostId, heldTurnIds),
         freed: becamePresent || this.roomFreedSince(hostId, before),
+        holds: welcoming ? this.holdsOn(hostId) : null,
       };
     });
+    if (holds !== null) await this.host(hostId).welcome(holds);
     await this.dropTurns(tenantId, hostId, dropped, report.now);
     if (freed) await this.offerHeld(tenantId, null);
+  }
+
+  private boxlessRunningTurns(turnIds: string[], heldSessionIds: string[]): Set<string> {
+    const rows = this.ctx.storage.sql
+      .exec<{ turn_id: string }>(
+        `SELECT turn_id FROM turns WHERE turn_id IN (SELECT value FROM json_each(?)) AND state = 'Running'
+          AND session_id NOT IN (SELECT value FROM json_each(?))`,
+        JSON.stringify(turnIds),
+        JSON.stringify(heldSessionIds),
+      )
+      .toArray();
+    return new Set(rows.map((row) => row.turn_id));
+  }
+
+  private holdsOn(hostId: string): TenantHold[] {
+    const sessions = this.ctx.storage.sql
+      .exec<SessionRow>(
+        `${SESSION_SELECT} WHERE host_id = ? AND state IN ('Starting', 'Running', 'Idle', 'Stopping') ORDER BY session_id`,
+        hostId,
+      )
+      .toArray();
+    return sessions.map((session) => {
+      const [finished] = this.ctx.storage.sql
+        .exec<{ snapshot_current: number }>(
+          `SELECT EXISTS (SELECT 1 FROM snapshots WHERE session_id = t.session_id AND turn_id = t.turn_id) AS snapshot_current
+          FROM turns t WHERE t.session_id = ? AND t.state NOT IN ('Offered', 'Running')
+          ORDER BY t.created_at DESC, t.turn_id DESC LIMIT 1`,
+          session.session_id,
+        )
+        .toArray();
+      const running = this.latestTurn(session.session_id, "Running");
+      const hold: TenantHold = {
+        sessionId: session.session_id,
+        boxId: session.box_id,
+        boxRetention: session.box_retention,
+        idleSeconds: BOX_IDLE_SECONDS,
+        snapshotCurrent: finished === undefined || finished.snapshot_current === 1,
+      };
+      if (running === null || running.box_id !== session.box_id) return hold;
+      const deadline = iso(this.budgetStart(running) + settingsOf(this.env).turnTotalBudgetSeconds * 1000);
+      return { ...hold, turn: { turnId: running.turn_id, deadline } };
+    });
+  }
+
+  private welcomeBeat(hostId: string): boolean {
+    return this.ctx.storage.sql.exec("DELETE FROM host_welcomes WHERE host_id = ?", hostId).rowsWritten > 0;
+  }
+
+  private async loseBoxes(tenantId: string, hostId: string, turnIds: string[], now: number): Promise<void> {
+    if (turnIds.length === 0) return;
+    const host = await this.hostName(tenantId, hostId);
+    for (const turnId of turnIds)
+      await this.failTurn(
+        tenantId,
+        turnId,
+        "BoxLost",
+        `host ${host} reconnected without the box of this turn, so the box and its work since the last snapshot are gone; send the turn again`,
+        iso(now),
+        "Stopped",
+      );
   }
 
   protected async hostHeartbeat(
@@ -2066,7 +2136,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     held: { heldTurnIds: string[]; heldSessionIds: string[]; heldClaudeSetupIds: string[] },
   ): Promise<void> {
     const { heldTurnIds, heldSessionIds } = held;
-    const { dropped, freed } = this.ctx.storage.transactionSync(() => {
+    const { dropped, lost, freed } = this.ctx.storage.transactionSync(() => {
       const before = this.hostHeadroom(hostId);
       const present = this.becamePresent(before);
       const { rowsWritten } = this.ctx.storage.sql.exec(
@@ -2090,11 +2160,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
           : 0;
       const written = rowsWritten + diskWritten > 0;
       if (before !== undefined && written) this.headroomChanged(hostId, before);
+      const judged = this.judgeHeldTurns(hostId, [...heldTurnIds, ...this.dispatchingOffers]);
+      const boxless = this.welcomeBeat(hostId) ? this.boxlessRunningTurns(judged, heldSessionIds) : new Set<string>();
       return {
-        dropped: this.judgeHeldTurns(hostId, [...heldTurnIds, ...this.dispatchingOffers]),
+        dropped: judged.filter((turnId) => !boxless.has(turnId)),
+        lost: [...boxless],
         freed: present || (written && this.roomFreedSince(hostId, before)),
       };
     });
+    await this.loseBoxes(tenantId, hostId, lost, report.now);
     await this.dropTurns(tenantId, hostId, dropped, report.now);
     const settled = await this.reconcileHeldSessions(tenantId, hostId, heldSessionIds, report.now);
     if (freed || settled) await this.offerHeld(tenantId, null);
