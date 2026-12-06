@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ChannelProtocol } from "@tumpel/schemas";
-import { type Host, type TurnOffer, World } from "./harness/world.ts";
+import { DEFAULT_USAGE } from "./harness/supervisor.ts";
+import { type Host, TENANT_ID, type TurnOffer, World } from "./harness/world.ts";
 
 const reasonOf = (turn: { state: string; reason?: string }): string | null =>
   turn.state === "Failed" ? (turn.reason ?? null) : null;
@@ -83,6 +84,54 @@ test(`the first heartbeat after a channel ${ChannelProtocol.Version} Welcome fai
   await back.beats({ heldTurnIds: [], heldSessionIds: [warm.sessionId, running.sessionId] });
 
   assert.equal(reasonOf(await world.turn(running.turnId)), "HostDropped");
+});
+
+test(`a heartbeat queued on the replaced connection leaves the first heartbeat of the new channel ${ChannelProtocol.Version} connection to judge`, async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const { host, warm, running } = await holdingTwo(world, ChannelProtocol.Version);
+  const staleBeat = {
+    type: "Heartbeat",
+    sentAt: new Date().toISOString(),
+    usage: DEFAULT_USAGE,
+    diskAvailableMib: 500_000,
+    diskFloorMib: 16_384,
+    heldTurnIds: [warm.turnId, running.turnId],
+    heldSessionIds: [warm.sessionId, running.sessionId],
+    heldClaudeSetupIds: [],
+    ack: host.carried().received,
+    telemetry: { instruments: [], samples: [], turns: [] },
+  };
+  const back = await world.reconnect(host, {
+    carried: { ...host.carried(), turns: [] },
+    afterHello: () => host.raw(staleBeat),
+  });
+  back.quiet();
+  await world.settle();
+
+  await back.beats({ heldTurnIds: [], heldSessionIds: [warm.sessionId] });
+
+  assert.equal(reasonOf(await world.turn(running.turnId)), "BoxLost");
+});
+
+test(`a channel ${ChannelProtocol.Version} Welcome names a cancelled turn the host has not answered as a pending cancel`, async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const { host, running } = await holdingTwo(world, ChannelProtocol.Version);
+  await world.call("stopSession", {
+    tenantId: TENANT_ID,
+    sessionId: running.sessionId,
+    cancelledBy: "person",
+    now: Date.now(),
+  });
+  await host.beats();
+
+  const back = await world.reconnect(host, { carried: { ...host.carried(), turns: [] } });
+  back.quiet();
+
+  const hold = back.holdsWelcomed()?.find(({ sessionId }) => sessionId === running.sessionId);
+  assert.equal(hold?.turn?.turnId, running.turnId);
+  assert.equal(hold?.turn?.cancelPending, true);
 });
 
 test(`a later heartbeat on channel ${ChannelProtocol.Version} fails a turn it leaves out HostDropped, box or not`, async (t) => {

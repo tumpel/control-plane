@@ -35,9 +35,10 @@ import { and, eq, inArray, ne, or, sql as query } from "drizzle-orm";
 import type { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import { boundedTo, turnFailureDetail } from "./bounded-detail.ts";
-import { HOLDS_CHANNEL_PROTOCOL, type TenantHold } from "./channel/control.ts";
+import { HOLDS_CHANNEL_PROTOCOL } from "./channel/control.ts";
 import type {
   BootImage,
+  BoxHold,
   DispatchConnector,
   HostDiskFree,
   HostMessage,
@@ -359,6 +360,16 @@ export type TurnRow = {
   reason: string | null;
   detail: string | null;
   failed_at: string | null;
+};
+
+type HoldRow = {
+  session_id: string;
+  box_id: string;
+  box_retention: SessionRow["box_retention"];
+  turn_id: string | null;
+  cancel_pending: number;
+  budget_start: number;
+  snapshot_current: number;
 };
 
 type FailureRow = {
@@ -2080,33 +2091,40 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return new Set(rows.map((row) => row.turn_id));
   }
 
-  private holdsOn(hostId: string): TenantHold[] {
-    const sessions = this.ctx.storage.sql
-      .exec<SessionRow>(
-        `${SESSION_SELECT} WHERE host_id = ? AND state IN ('Starting', 'Running', 'Idle', 'Stopping') ORDER BY session_id`,
+  private holdsOn(hostId: string): BoxHold[] {
+    const budgetMs = settingsOf(this.env).turnTotalBudgetSeconds * 1000;
+    const rows = this.ctx.storage.sql
+      .exec<HoldRow>(
+        `SELECT s.session_id, s.box_id, t.turn_id,
+          COALESCE((SELECT r.box_retention FROM session_box_retention r WHERE r.session_id = s.session_id), 'Auto') AS box_retention, c.turn_id IS NOT NULL AS cancel_pending,
+          MAX(t.created_at, COALESCE((SELECT MAX(e.updated_at) FROM turns e WHERE e.session_id = s.session_id
+            AND e.state NOT IN ('Offered', 'Running') AND (e.created_at, e.turn_id) < (t.created_at, t.turn_id)), 0)) AS budget_start,
+          lc.turn_id IS NULL OR (st.turn_id IS NOT NULL AND (st.created_at, st.turn_id) >= (lc.created_at, lc.turn_id)) AS snapshot_current
+        FROM sessions s
+        LEFT JOIN turns t ON t.turn_id = (SELECT x.turn_id FROM turns x WHERE x.session_id = s.session_id AND x.box_id = s.box_id
+          AND (x.state = 'Running' OR x.turn_id IN (SELECT turn_id FROM turn_cancels))
+          ORDER BY x.created_at DESC, x.turn_id DESC LIMIT 1)
+        LEFT JOIN turn_cancels c ON c.turn_id = t.turn_id
+        LEFT JOIN turns lc ON lc.turn_id = (SELECT y.turn_id FROM turns y WHERE y.session_id = s.session_id
+          AND y.state = 'Completed' ORDER BY y.created_at DESC, y.turn_id DESC LIMIT 1)
+        LEFT JOIN turns st ON st.turn_id = (SELECT z.turn_id FROM snapshots z WHERE z.session_id = s.session_id
+          ORDER BY z.snapshot_seq DESC LIMIT 1)
+        WHERE s.host_id = ? AND s.state IN ('Starting', 'Running', 'Idle', 'Stopping')
+        ORDER BY s.session_id`,
         hostId,
       )
       .toArray();
-    return sessions.map((session) => {
-      const [finished] = this.ctx.storage.sql
-        .exec<{ snapshot_current: number }>(
-          `SELECT EXISTS (SELECT 1 FROM snapshots WHERE session_id = t.session_id AND turn_id = t.turn_id) AS snapshot_current
-          FROM turns t WHERE t.session_id = ? AND t.state NOT IN ('Offered', 'Running')
-          ORDER BY t.created_at DESC, t.turn_id DESC LIMIT 1`,
-          session.session_id,
-        )
-        .toArray();
-      const running = this.latestTurn(session.session_id, "Running");
-      const hold: TenantHold = {
-        sessionId: session.session_id,
-        boxId: session.box_id,
-        boxRetention: session.box_retention,
+    return rows.map((row) => {
+      const hold: BoxHold = {
+        sessionId: row.session_id,
+        boxId: row.box_id,
+        boxRetention: row.box_retention,
         idleSeconds: BOX_IDLE_SECONDS,
-        snapshotCurrent: finished === undefined || finished.snapshot_current === 1,
+        snapshotCurrent: row.snapshot_current === 1,
       };
-      if (running === null || running.box_id !== session.box_id) return hold;
-      const deadline = iso(this.budgetStart(running) + settingsOf(this.env).turnTotalBudgetSeconds * 1000);
-      return { ...hold, turn: { turnId: running.turn_id, deadline } };
+      if (row.turn_id === null) return hold;
+      const deadline = iso(row.budget_start + budgetMs);
+      return { ...hold, turn: { turnId: row.turn_id, deadline, cancelPending: row.cancel_pending === 1 } };
     });
   }
 
@@ -2972,7 +2990,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       });
       const detail = `${cancelledBy} stopped the session and cancelled the turn while it was ${turn.state}`;
       await this.failTurn(tenantId, running, "Cancelled", detail, iso(now), "Stopping");
-      if (turn.state === "Running") await this.host(session.host_id).send({ type: "TurnCancel", turnId: running });
+      if (turn.state === "Running") {
+        this.ctx.storage.sql.exec("INSERT OR IGNORE INTO turn_cancels (turn_id) VALUES (?)", running);
+        await this.host(session.host_id).send({ type: "TurnCancel", turnId: running });
+      }
     }
     const latest = this.latestTurn(sessionId, null);
     if (latest === null) throw new Error(`session ${sessionId} has no turn, though a start always offers one`);
@@ -3816,6 +3837,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     hostId: string,
     message: SessionHostMessage,
   ): Promise<HostReply | null> {
+    if (message.type === "TurnFailed" || message.type === "TurnComplete")
+      this.ctx.storage.sql.exec("DELETE FROM turn_cancels WHERE turn_id = ?", message.turnId);
+    if (message.type === "BoxGone")
+      this.ctx.storage.sql.exec(
+        "DELETE FROM turn_cancels WHERE turn_id IN (SELECT turn_id FROM turns WHERE box_id = ?)",
+        message.boxId,
+      );
     if (message.type === "SnapshotChunks") return this.snapshotChunks(tenantId, hostId, message);
     if (message.type === "SnapshotChunkCheck") return this.snapshotChunkCheck(tenantId, hostId, message);
     if (message.type === "SnapshotIndexAsk") return this.snapshotIndexAsk(tenantId, hostId, message);

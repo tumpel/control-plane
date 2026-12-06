@@ -92,6 +92,7 @@ export type SupervisorOptions = {
   supervisorVersion: string;
   unacked: SentFrame[];
   store: { put(key: string, body: string): Promise<unknown> };
+  afterHello?: () => void;
 };
 
 const RESULT = '{"type":"result","subtype":"success","is_error":false}';
@@ -297,6 +298,7 @@ export class Supervisor {
         heldTurnIds: [...this.turns],
         resendFrom: this.unacked[0]?.seq ?? this.sent + 1,
       });
+      this.options.afterHello?.();
       return;
     }
     if (envelope.type === "Welcome") {

@@ -7,6 +7,7 @@ import { refusal, resendable } from "./channel/failure.ts";
 import { admit, type FrameWindow, openWindow, rateLimitDetail } from "./channel/frame-rate.ts";
 import { HostLedger } from "./channel/ledger.ts";
 import type {
+  BoxHold,
   ControlEnvelope,
   Frame,
   HostDiskFree,
@@ -112,6 +113,7 @@ const nextForward = (forwarded: ForwardedBeat | null, digest: string, diskFree: 
 export class HostChannel extends DurableObject<Env> {
   private tenantId: string | undefined;
   private inbound: Promise<void> = Promise.resolve();
+  private welcoming: WebSocket | null = null;
   private readonly ledger: HostLedger;
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -180,15 +182,20 @@ export class HostChannel extends DurableObject<Env> {
     return "Sent";
   }
 
-  async welcome(holds: control.TenantHold[]): Promise<void> {
+  async welcome(holds: BoxHold[]): Promise<void> {
     const host = this.host();
-    if (host === null) throw new Error("a Welcome reached a host object that was never registered");
-    const socket = this.ctx.getWebSockets().find((open) => this.attachment(open).connection.phase === "Welcoming");
-    if (socket === undefined || socket.readyState !== WebSocket.READY_STATE_OPEN) return;
+    const socket = this.welcoming;
+    if (host === null || socket === null) throw new Error("holds reached a host object with no Hello waiting for them");
     const attachment = this.attachment(socket);
-    if (attachment.connection.phase !== "Welcoming") return;
-    attachment.connection = await control.welcome(attachment.connection, holds, this.context(socket, host, attachment));
+    if (attachment.connection.phase !== "Welcoming")
+      throw new Error(
+        `holds reached a connection in phase ${attachment.connection.phase}, not one waiting for Welcome`,
+      );
+    this.welcoming = null;
+    const welcomed = control.welcome(attachment.connection, holds, this.context(socket, host, attachment));
+    attachment.connection = welcomed.connection;
     socket.serializeAttachment(attachment);
+    await welcomed.sent;
   }
 
   private openSocket(): WebSocket | undefined {
@@ -319,9 +326,20 @@ export class HostChannel extends DurableObject<Env> {
     }
     if (event.kind === "Message") return this.take(socket, host.host_id, event.frame, attachment, context);
     if (event.kind === "Heartbeat") return this.heartbeat(socket, host.host_id, event, now, attachment, context);
-    await this.hello(host.host_id, event, now);
+    this.welcoming = attachment.connection.phase === "Welcoming" ? socket : null;
+    try {
+      await this.hello(host.host_id, event, now);
+    } finally {
+      this.welcoming = null;
+    }
+    if (this.attachment(socket).connection.phase !== "Open")
+      throw new Error(
+        `host ${host.host_id} said Hello on channel ${event.channelProtocol} and its tenant sent no holds`,
+      );
     for (const other of this.ctx.getWebSockets()) {
-      if (other !== socket) other.close(CloseCode.Replaced, "a newer connection from this host replaced this one");
+      if (other === socket) continue;
+      other.serializeAttachment({ ...this.attachment(other), connection: { phase: "Closed" } });
+      other.close(CloseCode.Replaced, "a newer connection from this host replaced this one");
     }
   }
 

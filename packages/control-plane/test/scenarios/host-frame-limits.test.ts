@@ -95,7 +95,9 @@ const openChannel = async () => {
     diskFloorMib: 16384,
   });
   if (channel.connection.phase !== "Welcoming") assert.fail(`the Hello left the channel ${channel.connection.phase}`);
-  channel.connection = await control.welcome(channel.connection, [], context);
+  const welcomed = control.welcome(channel.connection, [], context);
+  channel.connection = welcomed.connection;
+  await welcomed.sent;
   const frame = (seq: number, message: HostMessage) => receive({ type: "Frame", seq, ack: 0, message });
   const refusals = () =>
     channel.sent.flatMap((envelope) =>

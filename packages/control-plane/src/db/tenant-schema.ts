@@ -863,6 +863,13 @@ export const triggers = sqliteTable(
   (table) => [unique().on(table.name)],
 );
 
+export const turnCancels = sqliteTable("turn_cancels", {
+  turnId: text("turn_id")
+    .notNull()
+    .primaryKey()
+    .references((): AnySQLiteColumn => turns.turnId, { onDelete: "cascade" }),
+});
+
 export const turnFailures = sqliteTable("turn_failures", {
   turnId: text("turn_id")
     .primaryKey()

@@ -3,7 +3,6 @@ import {
   acked,
   arrival,
   type BoxHold,
-  type BoxHoldTurn,
   type ControlEnvelope,
   type ControlMessage,
   DISK_FREE_CHANNEL_PROTOCOL,
@@ -45,8 +44,6 @@ export type OpenConnection = Extract<ControlConnection, { phase: "Open" }>;
 export type WelcomingConnection = Extract<ControlConnection, { phase: "Welcoming" }>;
 
 export const HOLDS_CHANNEL_PROTOCOL = 47;
-
-export type TenantHold = Omit<BoxHold, "turn"> & { turn?: Omit<BoxHoldTurn, "cancelPending"> };
 
 export const MAX_HOST_FRAME_BYTES = 4_000_000;
 
@@ -273,12 +270,11 @@ const hello = async (
     if (refused !== null) return refused;
   }
   const cursor = envelope.resendFrom - 1;
-  const welcomed: ControlConnection =
-    channelProtocol >= HOLDS_CHANNEL_PROTOCOL
-      ? { phase: "Welcoming", protocolVersion: channelProtocol, cursor }
-      : await welcome({ phase: "Welcoming", protocolVersion: channelProtocol, cursor }, null, context);
+  const welcoming: WelcomingConnection = { phase: "Welcoming", protocolVersion: channelProtocol, cursor };
+  const welcomed = channelProtocol >= HOLDS_CHANNEL_PROTOCOL ? null : welcome(welcoming, null, context);
+  await welcomed?.sent;
   return {
-    connection: welcomed,
+    connection: welcomed?.connection ?? welcoming,
     event: {
       kind: "Welcomed",
       boxCapacity: envelope.boxCapacity,
@@ -294,33 +290,26 @@ const hello = async (
   };
 };
 
-export const welcome = async (
+export const welcome = (
   connection: WelcomingConnection,
-  holds: TenantHold[] | null,
+  holds: BoxHold[] | null,
   context: ControlContext,
-): Promise<OpenConnection> => {
+): { connection: OpenConnection; sent: Promise<void> } => {
   const ledger = context.ledger.load();
-  const resent = await resend(ledger, connection.cursor, (stored) => prepare(stored, context));
-  const cancelled = new Set(
-    ledger.unacked.flatMap(({ message }) => (message.type === "TurnCancel" ? [message.turnId] : [])),
-  );
   const welcomed = {
     type: "Welcome" as const,
     hostId: context.host.hostId,
     protocolVersion: connection.protocolVersion,
   };
-  context.port.send(
-    holds === null
-      ? welcomed
-      : {
-          ...welcomed,
-          holds: holds.map(({ turn, ...hold }) =>
-            turn === undefined ? hold : { ...hold, turn: { ...turn, cancelPending: cancelled.has(turn.turnId) } },
-          ),
-        },
-  );
-  for (const frame of resent) context.port.send(frame);
-  return { phase: "Open", protocolVersion: connection.protocolVersion, cursor: connection.cursor };
+  const sent = inSeqOrder(context, async () => {
+    const resent = await resend(ledger, connection.cursor, (stored) => prepare(stored, context));
+    context.port.send(holds === null ? welcomed : { ...welcomed, holds });
+    for (const frame of resent) context.port.send(frame);
+  });
+  return {
+    connection: { phase: "Open", protocolVersion: connection.protocolVersion, cursor: connection.cursor },
+    sent,
+  };
 };
 
 const helloVersion = (connection: ControlConnection, text: string, context: ControlContext): number | Received => {
