@@ -3,10 +3,12 @@ import {
   type ConnectorAuthorizationSchema,
   ConnectorSchema,
   type ConnectorStatusSchema,
+  RecallWakeRefusalSchema,
   type SetStaticTokenResultSchema,
 } from "@tumpel/schemas";
 import { and, eq, notExists, sql } from "drizzle-orm";
 import type { z } from "zod";
+import { boundedTo } from "./bounded-detail.ts";
 import {
   authorizeUrl,
   type Bundle,
@@ -40,6 +42,7 @@ import {
   recallWebhookPath,
   registerRecallWebhook,
 } from "./recall-webhooks.ts";
+import { sendFailure } from "./sessions.ts";
 import { apiOriginOf } from "./settings.ts";
 import { TenantOpenRouterAuthorizations } from "./tenant-openrouter-authorizations";
 import type { Claim } from "./tenant-sessions.ts";
@@ -411,25 +414,48 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
       for (const { sessionId, principalId } of targets) {
         const now = Date.now();
         const key = { connectorId, seq: event.seq, sessionId };
-        const claim: Claim = () => {
-          const target = db
+        const target = () =>
+          db
             .select({ state: sessions.state })
             .from(sessions)
             .innerJoin(sessionConnectors, eq(sessionConnectors.sessionId, sessions.sessionId))
             .where(and(eq(sessionConnectors.connectorId, connectorId), eq(sessions.sessionId, sessionId)))
             .get();
-          if (target === undefined) return { kind: "NotFound" };
-          const { state } = target;
-          if (state === "Archived" || state === "Failed" || state === "Stopping") return { kind: state };
-          const claimed = db
+        const record = (refusal: string | null): boolean =>
+          db
             .insert(recallWakes)
-            .values(key)
+            .values({ ...key, refusal })
             .onConflictDoNothing()
             .returning({ seq: recallWakes.seq })
-            .get();
-          return claimed === undefined ? { kind: "NotFound" } : null;
+            .get() !== undefined;
+        const claim: Claim = () => {
+          const current = target();
+          if (current === undefined) return { kind: "NotFound" };
+          const { state } = current;
+          if (state === "Archived" || state === "Failed" || state === "Stopping") return { kind: state };
+          return record(null) ? null : { kind: "NotFound" };
         };
-        await this.sendTurn(tenantId, sessionId, { prompt }, { kind: "Person", principalId }, hosts, now, claim);
+        const sent = await this.sendTurn(
+          tenantId,
+          sessionId,
+          { prompt },
+          { kind: "Person", principalId },
+          hosts,
+          now,
+          claim,
+        );
+        if (sent.kind === "Sent") continue;
+        const session = await this.readSession(tenantId, sessionId);
+        if (session === null) continue;
+        const { code, detail, fix } = sendFailure(sent, sessionId, session, hosts).problem;
+        const refusal = {
+          code,
+          detail: boundedTo(RecallWakeRefusalSchema.shape.detail.maxLength, `${detail}. ${fix}`),
+        };
+        this.ctx.storage.transactionSync(() => {
+          if (target() === undefined || !record(JSON.stringify(refusal))) return;
+          this.appendEvent({ event: "RecallWakeRefused", sessionId, seq: event.seq, type: event.type, refusal }, now);
+        });
       }
     }
   }

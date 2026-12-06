@@ -106,3 +106,57 @@ test("a recall wake claim commits with the turn", async (t) => {
     ],
   );
 });
+
+test("a duplicate recall claim adds neither a turn nor a refusal event", async (t) => {
+  const events: unknown[] = [];
+  const { world, connectorId, path, headers, payload } = await recallConnector(t, () => events);
+  await world.hostOnline("recall-host");
+  const { sessionId } = await world.startSession({ prompt: "initial turn", tags: [] });
+  const sql = world.tenantSql();
+  sql.exec("INSERT INTO session_connectors (session_id, connector_id) VALUES (?, ?)", sessionId, connectorId);
+  events.push({
+    seq: 1,
+    type: "item.noted",
+    actor: { kind: "you", id: "account-one" },
+    items: [],
+    threads: [],
+    sessions: [{ sessionId: "recall-session", providerSessionId: sessionId }],
+  });
+
+  const preflight = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const head = world.releases.head.bind(world.releases);
+  t.mock.method(world.releases, "head", async (key: string) => {
+    if (key === "deploy-drain.json") {
+      preflight.resolve();
+      await resume.promise;
+    }
+    return head(key);
+  });
+  const delivery = world.request(path, { method: "POST", headers, body: payload });
+  await preflight.promise;
+  try {
+    sql.exec("INSERT INTO recall_wakes (connector_id, seq, session_id) VALUES (?, 1, ?)", connectorId, sessionId);
+  } finally {
+    resume.resolve();
+  }
+  assert.equal((await delivery).status, 204);
+  assert.deepEqual(
+    sql
+      .exec("SELECT refusal FROM recall_wakes WHERE seq = 1")
+      .toArray()
+      .map(({ refusal }) => refusal),
+    [null],
+  );
+  assert.deepEqual(
+    sql
+      .exec("SELECT prompt FROM turns WHERE session_id = ?", sessionId)
+      .toArray()
+      .map(({ prompt }) => prompt),
+    ["initial turn"],
+  );
+  assert.deepEqual(
+    sql.exec("SELECT event_id FROM events WHERE json_extract(payload, '$.event') = 'RecallWakeRefused'").toArray(),
+    [],
+  );
+});
