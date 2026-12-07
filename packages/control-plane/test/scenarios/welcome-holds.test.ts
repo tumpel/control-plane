@@ -65,58 +65,59 @@ test(`a channel ${ChannelProtocol.Version} host that reconnects is welcomed with
 
 const EXITED = '{"type":"result","subtype":"error_during_execution","is_error":false}';
 
-const failsAfterSnapshot = async (world: World): Promise<{ host: Host; failed: TurnOffer; snapshotId: string }> => {
-  await world.holdsAgentCredentials();
-  const host = await world.online(world.owner, "host-1", { protocolVersion: 47 });
-  host.quiet();
-  const session = await world.startSession({ prompt: "finish and take a snapshot", tags: [], boxRetention: "Auto" });
-  const first = host.takeOffer();
-  await host.claims(first);
-  await host.completes(first);
-  await world.settle();
-  await host.answersSnapshot(session.sessionId);
-  await world.tick(1_000);
-  await world.sendTurn(session.sessionId, "change the box and exit");
-  const failed = host.takeOffer();
-  await host.claims(failed);
-  await host.completes(failed, EXITED);
-  assert.equal(reasonOf(await world.turn(failed.turnId)), "HarnessExitedWithoutResult");
-  const { snapshotId } = await host.next("SnapshotRequest");
-  return { host, failed, snapshotId };
-};
+for (const { when, queued, snapshotFails } of [
+  { when: "pending", queued: false, snapshotFails: false },
+  { when: "failed", queued: false, snapshotFails: true },
+  { when: "pending, and it was queued at the created_at of the turn before it", queued: true, snapshotFails: false },
+]) {
+  test(`a channel 47 Welcome holds a box as not current while the snapshot of its failed latest turn is ${when}`, async (t) => {
+    const world = await World.open();
+    t.after(() => world.close());
+    await world.holdsAgentCredentials();
+    const host = await world.online(world.owner, "host-1", { protocolVersion: 47 });
+    host.quiet();
+    const session = await world.startSession({ prompt: "finish and take a snapshot", tags: [], boxRetention: "Auto" });
+    const first = host.takeOffer();
+    await host.claims(first);
+    if (queued) await world.sendTurn(session.sessionId, "change the box and exit");
+    await host.completes(first);
+    await world.settle();
+    await host.answersSnapshot(session.sessionId);
+    if (!queued) {
+      await world.tick(1_000);
+      await world.sendTurn(session.sessionId, "change the box and exit");
+    }
+    const failed = host.takeOffer();
+    const createdAt = (turnId: string): unknown =>
+      world.tenantSql().exec("SELECT created_at FROM turns WHERE turn_id = ?", turnId).one().created_at;
+    assert.equal(createdAt(failed.turnId) === createdAt(first.turnId), queued);
+    await host.claims(failed);
+    await host.completes(failed, EXITED);
+    assert.equal(reasonOf(await world.turn(failed.turnId)), "HarnessExitedWithoutResult");
+    const { snapshotId } = await host.next("SnapshotRequest");
+    if (snapshotFails) {
+      await failsSnapshot(host, snapshotId);
+      const read = await world.fetch(world.owner, "GET", `/v1/snapshots/${snapshotId}`);
+      const snapshot = SnapshotSchema.parse(await read.json());
+      assert.deepEqual([snapshot.turnId, snapshot.outcome.state], [failed.turnId, "Failed"]);
+    }
+    await host.closesSocket();
+    await world.tick(1_000);
 
-const snapshotCurrentAt = async (world: World, host: Host, sessionId: string): Promise<[Host, boolean]> => {
-  await host.closesSocket();
-  await world.tick(1_000);
-  const back = await world.reconnect(host);
-  back.quiet();
-  const holds = back.holdsWelcomed() ?? assert.fail("the Welcome carries no holds");
-  const hold = holds.find((each) => each.sessionId === sessionId) ?? assert.fail(`no hold for ${sessionId}`);
-  return [back, hold.snapshotCurrent];
-};
+    const back = await world.reconnect(host);
+    back.quiet();
+    const hold = back.holdsWelcomed()?.find((each) => each.sessionId === session.sessionId);
+    assert.equal(hold?.snapshotCurrent, false);
+    if (snapshotFails) return;
 
-test(`a channel 47 Welcome holds a box whose failed latest turn has only a pending snapshot as not current, and as current once that snapshot is stored`, async (t) => {
-  const world = await World.open();
-  t.after(() => world.close());
-  const { host, failed } = await failsAfterSnapshot(world);
-
-  const [back, pending] = await snapshotCurrentAt(world, host, failed.sessionId);
-  assert.equal(pending, false);
-
-  await back.answersSnapshot(failed.sessionId);
-  const [, stored] = await snapshotCurrentAt(world, back, failed.sessionId);
-  assert.equal(stored, true);
-});
-
-test(`a channel 47 Welcome holds a box whose failed latest turn has only a failed snapshot as not current`, async (t) => {
-  const world = await World.open();
-  t.after(() => world.close());
-  const { host, failed, snapshotId } = await failsAfterSnapshot(world);
-  await failsSnapshot(host, snapshotId);
-
-  const [, current] = await snapshotCurrentAt(world, host, failed.sessionId);
-  assert.equal(current, false);
-});
+    await back.answersSnapshot(session.sessionId);
+    await back.closesSocket();
+    await world.tick(1_000);
+    const again = await world.reconnect(back);
+    again.quiet();
+    assert.equal(again.holdsWelcomed()?.find((each) => each.sessionId === session.sessionId)?.snapshotCurrent, true);
+  });
+}
 
 test(`the first heartbeat after a channel ${ChannelProtocol.Version} Welcome fails a turn whose box it leaves out BoxLost`, async (t) => {
   const world = await World.open();
