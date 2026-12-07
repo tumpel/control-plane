@@ -4391,6 +4391,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.offerElsewhere(tenantId, session, turn);
       return null;
     }
+    if (message.reason === "HostDegraded" && turn.state === "Offered") {
+      this.requeue(turn.turn_id, session, this.boxUnborn(turn) ? "Stopped" : "Idle");
+      return null;
+    }
     const handedOver =
       message.reason === "HostUpdating" && turn.state === "Running" && (await this.lineCount(tenantId, turn)) === 0;
     if (handedOver || (message.reason === "NotClaimed" && IN_FLIGHT.includes(turn.state))) {
@@ -4525,6 +4529,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     tenantId: string,
     turn: TurnRow,
     now: number,
+    snapshotFirst: boolean,
     record: (ended: EndedTranscript) => string | undefined,
   ): Promise<void> {
     const ended = await this.endedTranscript(tenantId, turn);
@@ -4533,7 +4538,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (current === null || !IN_FLIGHT.includes(current.state) || current.host_id !== turn.host_id) return null;
       const resetsAt = record(ended);
       releaseConnectorCredentials(this.ctx.storage.sql);
-      const next = this.takeNextWaiting(turn.session_id, now);
+      const next = snapshotFirst ? null : this.takeNextWaiting(turn.session_id, now);
       const reset = resetsAt === undefined ? null : Date.parse(resetsAt);
       const resendScheduled = reset !== null && reset > Date.now() && next === null;
       if (resendScheduled) scheduleResend(this.ctx.storage, turn.turn_id, turn.session_id, iso(reset));
@@ -4663,7 +4668,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       : { reason, detail };
     const now = Date.now();
     const sql = this.ctx.storage.sql;
-    await this.endTurn(tenantId, turn, now, (ended) => {
+    const stopped = failure.reason === "HostDegraded" && turn.state === "Running";
+    await this.endTurn(tenantId, turn, now, stopped, (ended) => {
       this.recordTurnFailure(turn.session_id, turnId, failure.reason, failure.detail, failedAt, ended.lineCount, now);
       if (reason === "Cancelled" && turn.state === "Running")
         sql.exec("INSERT INTO turn_cancels (turn_id) VALUES (?)", turnId);
