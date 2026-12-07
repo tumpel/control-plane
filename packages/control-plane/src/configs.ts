@@ -496,7 +496,13 @@ export const planOf = (desired: Desired, live: Live): Planned => {
     const current = live.personas.find(({ name }) => name === persona.name);
     if (current !== undefined && current.secretSetIds.length > 1) {
       const names = live.secretSets.filter(({ secretSetId }) => current.secretSetIds.includes(secretSetId));
-      return { ok: false, detail: legacySetsDetail(current.name, names.map(({ name }) => name).sort()) };
+      return {
+        ok: false,
+        detail: legacySetsDetail(
+          current.name,
+          names.map(({ name }) => name),
+        ),
+      };
     }
   }
   const problems: string[] = [];

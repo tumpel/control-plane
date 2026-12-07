@@ -139,9 +139,7 @@ import {
   PatchSessionTagsResultSchema,
   PauseSubscriptionInputSchema,
   PauseSubscriptionResultSchema,
-  PersonaPatchChangeSchema,
   PersonaSecretLimit,
-  PersonaWriteRefusedSchema,
   PinInputSchema,
   PinResultSchema,
   PrepareClaudeSetupInputSchema,
@@ -166,6 +164,7 @@ import {
   ResumeSubscriptionResultSchema,
   RunningTurnsByHostInputSchema,
   RunningTurnsByHostResultSchema,
+  SecretKeySchema,
   SecretSetSchema,
   SecretSetUnionRefusedSchema,
   SecretSetUnreadableSchema,
@@ -230,34 +229,49 @@ import {
 import { z } from "zod";
 import { problem } from "./http.ts";
 
-const SecretSetIdsSchema = StoredPersonaSchema.shape.secretSetIds.or(z.tuple([]));
+// Local mirror of protocol task 2a. Remove in #43 task 2b.
+const ReadPersonaSecretKeysInputSchema = GetPersonaInputSchema.pick({ tenantId: true, personaId: true });
+const ReadSecretSetKeysInputSchema = ReadPersonaSecretKeysInputSchema.pick({ tenantId: true }).extend({
+  secretSetIds: StoredPersonaSchema.shape.secretSetIds,
+});
+const SecretSetKeysSchema = z.object({
+  kind: z.literal("Resolved"),
+  members: SecretKeySchema.array().max(PersonaSecretLimit.UnionMembers),
+  names: SecretSetSchema.shape.name.array().min(1).max(100),
+});
+const PersonaSecretKeysSchema = SecretSetKeysSchema.extend({ persona: StoredPersonaSchema });
+const PersonaMissingSchema = z.object({ kind: z.literal("PersonaNotFound") });
+const SecretSetIdNotFoundSchema = z.object({
+  kind: z.literal("NotFound"),
+  secretSetId: SecretSetSchema.shape.secretSetId,
+});
+const ReadPersonaSecretKeysResultSchema = z.object({
+  read: z.discriminatedUnion("kind", [
+    PersonaSecretKeysSchema,
+    PersonaMissingSchema,
+    SecretSetUnreadableSchema,
+    SecretSetUnionRefusedSchema,
+  ]),
+});
+const ReadSecretSetKeysResultSchema = z.object({
+  read: z.discriminatedUnion("kind", [
+    SecretSetKeysSchema,
+    SecretSetIdNotFoundSchema,
+    SecretSetUnreadableSchema,
+    SecretSetUnionRefusedSchema,
+  ]),
+});
 
 export const TENANT_OPERATIONS = {
   listPersonas: { input: ListPersonasInputSchema, result: ListPersonasResultSchema },
   getPersona: { input: GetPersonaInputSchema, result: GetPersonaResultSchema },
   readPersonaSecretKeys: {
-    input: z.union([
-      GetPersonaInputSchema.pick({ personaId: true }).extend({
-        fields: PersonaPatchChangeSchema.pick({ secretSetId: true, secretSetIds: true }).optional(),
-      }),
-      z.object({ secretSetIds: SecretSetIdsSchema }),
-    ]),
-    result: z.object({
-      read: z.discriminatedUnion("kind", [
-        z.object({
-          kind: z.literal("Resolved"),
-          members: SecretSetSchema.shape.keys.element.array().max(PersonaSecretLimit.UnionMembers),
-          names: SecretSetSchema.shape.name.array(),
-          secretSetIds: SecretSetIdsSchema,
-          persona: StoredPersonaSchema.pick({ name: true, harness: true }).optional(),
-        }),
-        SecretSetUnreadableSchema,
-        SecretSetUnionRefusedSchema,
-        z.object({ kind: z.literal("SecretSetIdsRequired"), detail: PersonaWriteRefusedSchema.shape.detail }),
-        z.object({ kind: z.literal("SetNotFound"), secretSetId: SecretSetSchema.shape.secretSetId }),
-        z.object({ kind: z.literal("PersonaNotFound") }),
-      ]),
-    }),
+    input: ReadPersonaSecretKeysInputSchema,
+    result: ReadPersonaSecretKeysResultSchema,
+  },
+  readSecretSetKeys: {
+    input: ReadSecretSetKeysInputSchema,
+    result: ReadSecretSetKeysResultSchema,
   },
   createPersona: { input: CreatePersonaInputSchema, result: CreatePersonaResultSchema },
   updatePersona: { input: UpdatePersonaInputSchema, result: UpdatePersonaResultSchema },

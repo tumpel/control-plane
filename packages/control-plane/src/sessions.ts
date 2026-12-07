@@ -335,8 +335,6 @@ export const checkStart = (check: StartCheck): Accepted<HarnessCatalogEntry> | C
   if (union.kind === "Unreadable") {
     return { kind: "SecretSetUnreadable", ...refuse(409, unreadableSecretSet(check.operation, union)) };
   }
-  if (union.kind !== "Resolved" || union.persona === undefined)
-    throw new Error(`the secret sets of persona ${personaId} could not be read: ${union.kind}`);
   const { persona } = union;
   const entry = pinnedEntry(check.pins, persona.harness);
   if (entry === undefined) {
@@ -375,8 +373,8 @@ export const startable = async (
   now: number,
 ): Promise<Accepted<HarnessCatalogEntry> | CheckFailure> => {
   const tenant = tenantApi(env.TENANT, tenantId);
-  const { read: union } = await tenant.call("readPersonaSecretKeys", { personaId });
-  const pins = union.kind === "Resolved" ? (await tenant.call("listPins", {})).pins : [];
+  const { read: union } = await tenant.call("readPersonaSecretKeys", { tenantId, personaId });
+  const { pins } = await tenant.call("listPins", {});
   return checkStart({ personaId, pins, union, model, operation, now });
 };
 

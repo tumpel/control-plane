@@ -130,9 +130,9 @@ import {
 import {
   type HeldMember,
   type MemberRow,
-  type PersonaSecretKeys,
   resolveSecretUnion,
   type SecretSetBinding,
+  type SecretSetKeysRead,
   type SecretSetUnionRefused,
   type SecretUnion,
   storedKeys,
@@ -1297,7 +1297,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return `${hostDetail}. Check the credential in the persona's secret sets (${names}), then send the turn again`;
   }
 
-  protected secretUnionKeys(sets: readonly SecretSetBinding[]): PersonaSecretKeys {
+  protected secretUnionKeys(sets: readonly SecretSetBinding[]): Exclude<SecretSetKeysRead, { kind: "NotFound" }> {
     const union = this.secretUnion(sets);
     if (union.kind !== "Resolved") return union;
     const members = [];
@@ -1311,7 +1311,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       kind: "Resolved",
       members,
       names: sets.map(({ name }) => name),
-      secretSetIds: sets.map(({ secretSetId }) => secretSetId),
     };
   }
 

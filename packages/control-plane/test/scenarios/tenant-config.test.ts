@@ -544,9 +544,10 @@ test("config applies several sets and a legacy file cannot collapse the list", a
   await apply(config, local, SECRET);
   assert.deepEqual(await plan(config, local), []);
   const [stored] = PersonaSchema.array().parse(await getJson("/v1/personas"));
+  assert.ok(stored);
   const sets = SecretSetSchema.array().parse(await getJson("/v1/secret-sets"));
   assert.deepEqual(
-    stored?.secretSetIds,
+    stored.secretSetIds,
     ["extras", "prod"].map((name) => sets.find((set) => set.name === name)?.secretSetId),
   );
 
@@ -559,5 +560,9 @@ test("config applies several sets and a legacy file cannot collapse the list", a
   assert.equal(problem.code, "Conflict");
   assert.match(problem.detail, /Reviewer.*extras, prod/);
   assert.match(problem.fix, /secretSetNames/);
-  assert.deepEqual(PersonaSchema.array().parse(await getJson("/v1/personas"))[0]?.secretSetIds, stored?.secretSetIds);
+  const patched = await send("PATCH", `/v1/personas/${stored.personaId}`, { secretSetId: stored.secretSetId });
+  assert.equal(patched.status, 409);
+  assert.equal(ProblemSchema.parse(await patched.json()).detail, problem.detail);
+  assert.ok(ProblemSchema.parse(await planned.json()).detail.includes(problem.detail));
+  assert.deepEqual(PersonaSchema.array().parse(await getJson("/v1/personas"))[0]?.secretSetIds, stored.secretSetIds);
 });

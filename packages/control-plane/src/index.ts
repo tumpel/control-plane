@@ -219,7 +219,7 @@ import { readRelease } from "./releases";
 import {
   keyPrefixMismatch,
   type PersonaSecretFields,
-  type PersonaSecretKeys,
+  type SecretSetKeysRead,
   secretSetIdsOf,
   type UnreadableSecretSet,
   unreadableSecretSet,
@@ -423,13 +423,18 @@ const turnBindings = <T extends Bindings>(
   current: StoredPersona,
   body: T,
   operation: string,
-): { ok: true; change: Omit<T, keyof Bindings> } | { ok: false; response: Response } => {
+):
+  | { ok: true; change: Omit<T, keyof Bindings> & Pick<Bindings, "secretSetId"> }
+  | { ok: false; response: Response } => {
   const { secretSetId, secretSetIds, connectorIds, ...change } = body;
   const kept =
     (secretSetId === undefined || current.secretSetIds.includes(secretSetId)) &&
     (secretSetIds === undefined || sameSet(secretSetIds, current.secretSetIds)) &&
     (connectorIds === undefined || sameSet(connectorIds, current.connectorIds));
-  if (kept) return { ok: true, change };
+  if (kept) {
+    const legacy = secretSetIdsOf(current.secretSetIds, body) === "SecretSetIdsRequired";
+    return { ok: true, change: legacy ? { ...change, secretSetId } : change };
+  }
   return {
     ok: false,
     response: personOnly(
@@ -673,26 +678,15 @@ const readPersonaKeys = async (
   env: Env,
   caller: Caller,
   operation: string,
-  fields: PersonaSecretFields,
-  current?: StoredPersona,
-): Promise<Parsed<Extract<PersonaSecretKeys, { kind: "Resolved" }>>> => {
-  const { read: union } = await tenantApi(env.TENANT, caller.tenantId).call(
-    "readPersonaSecretKeys",
-    current === undefined ? { secretSetIds: secretSetIdsOf([], fields) } : { personaId: current.personaId, fields },
-  );
+  secretSetIds: string[],
+): Promise<Parsed<Extract<SecretSetKeysRead, { kind: "Resolved" }>>> => {
+  const { tenantId } = caller;
+  const { read: union } = await tenantApi(env.TENANT, tenantId).call("readSecretSetKeys", { tenantId, secretSetIds });
   if (union.kind === "Resolved") return { ok: true, value: union };
-  if (union.kind === "SetNotFound") return { ok: false, response: unknownSecretSet(union.secretSetId) };
+  if (union.kind === "NotFound") return { ok: false, response: unknownSecretSet(union.secretSetId) };
   if (union.kind === "Unreadable") return { ok: false, response: unreadable(operation, union) };
-  if (union.kind === "SecretSetUnionRefused") {
-    const refused = secretUnionConflict(union);
-    return { ok: false, response: problem(refused.status, refused.problem) };
-  }
-  if (current === undefined) throw new Error(`unbound persona secret sets returned ${union.kind}`);
-  const response =
-    union.kind === "PersonaNotFound"
-      ? personaNotFound(current.personaId)
-      : personaWriteRefused({ ok: false, reason: union.kind, detail: union.detail }, operation, current.name);
-  return { ok: false, response };
+  const refused = secretUnionConflict(union);
+  return { ok: false, response: problem(refused.status, refused.problem) };
 };
 
 const personaWrite = async (
@@ -704,9 +698,12 @@ const personaWrite = async (
 ): Promise<PersonaWritten> => {
   const refused = await connectorRefusal(env, caller, body.connectorIds, operation);
   if (refused !== null) return { ok: false, response: refused };
-  const union = await readPersonaKeys(env, caller, operation, body, current);
+  const held = current?.secretSetIds ?? [];
+  const requested = secretSetIdsOf(held, body);
+  const secretSetIds = requested === "SecretSetIdsRequired" ? held : requested;
+  const union = await readPersonaKeys(env, caller, operation, secretSetIds);
   if (!union.ok) return union;
-  const { secretSetIds, members, names } = union.value;
+  const { members, names } = union.value;
   const stored = await personaFiles(
     env,
     caller.tenantId,
@@ -847,8 +844,6 @@ const handlePersona = async (request: Request, url: URL, env: Env): Promise<Resp
       {
         ...kept.change,
         harness: current.harness,
-        secretSetId: body.value.secretSetId,
-        secretSetIds: body.value.secretSetIds,
         connectorIds: current.connectorIds,
       },
       "personas.update",
@@ -856,7 +851,7 @@ const handlePersona = async (request: Request, url: URL, env: Env): Promise<Resp
     );
     if (!write.ok) return write.response;
     const { harness: _fixed, secretSetIds: _sets, connectorIds: _connectors, ...change } = write.value;
-    return patchPersona(env, caller, current, "personas.update", change);
+    return patchPersona(env, caller, current, "personas.update", { ...change, secretSetId: kept.change.secretSetId });
   }
   const persona = await read();
   return persona === null ? personaNotFound(personaId) : json(await readPersona(env, persona, Date.now()));
@@ -871,8 +866,8 @@ const secretSetRefusal = async (
 ): Promise<Response | null> => {
   const tenant = tenantApi(env.TENANT, caller.tenantId);
   const ids = secretSetIdsOf(current.secretSetIds, fields);
-  if (Array.isArray(ids) && sameSet(ids, current.secretSetIds)) return null;
-  const union = await readPersonaKeys(env, caller, operation, fields, current);
+  if (ids === "SecretSetIdsRequired" || sameSet(ids, current.secretSetIds)) return null;
+  const union = await readPersonaKeys(env, caller, operation, ids);
   if (!union.ok) return union.response;
   const checked = harnessCredential(
     {
@@ -925,9 +920,7 @@ const handlePersonaPatch = async (request: Request, url: URL, env: Env): Promise
   if (current === null) return personaNotFound(personaId);
   if (caller.origin.kind === "Turn") {
     const kept = turnBindings(current, patch, "personas.patch");
-    if (!kept.ok) return kept.response;
-    const refused = await secretSetRefusal(env, caller, current, patch, "personas.patch");
-    return refused ?? patchPersona(env, caller, current, "personas.patch", kept.change);
+    return kept.ok ? patchPersona(env, caller, current, "personas.patch", kept.change) : kept.response;
   }
   if (patch.connectorIds !== undefined) {
     const refused = await connectorRefusal(env, caller, patch.connectorIds, "personas.patch");

@@ -15,7 +15,6 @@ import {
   TranscriptFollowSchema,
 } from "@tumpel/schemas";
 import { and, eq, inArray } from "drizzle-orm";
-import { v4 as uuidV4 } from "uuid";
 import type { z } from "zod";
 import type { ConfigWrite } from "./configs.ts";
 import { tenantLimits, tenants } from "./db/central-schema.ts";
@@ -57,6 +56,7 @@ import {
   planUpdate,
   resolveSecretUnion,
   type SecretSetBinding,
+  type SecretSetKeysRead,
   secretSetIdsOf,
   storedKeys,
   type UnreadableSecretSet,
@@ -573,12 +573,13 @@ export class Tenant extends TenantConnectors {
     listPersonas: ({ tenantId }) => ({ personas: this.listPersonas(tenantId) }),
     getPersona: ({ tenantId, personaId }) => ({ persona: this.getPersona(tenantId, personaId) }),
     readPersonaSecretKeys: (input) => ({ read: this.#readPersonaSecretKeys(input) }),
+    readSecretSetKeys: ({ secretSetIds }) => ({ read: this.#readSecretSetKeys(secretSetIds) }),
     createPersona: ({ tenantId, persona, now }) => ({ written: this.createPersona(tenantId, persona, now) }),
-    updatePersona: ({ tenantId, personaId, persona, now }) => ({
-      written: this.patchPersona(tenantId, personaId, persona, now),
+    updatePersona: ({ tenantId, personaId, caller, persona, now }) => ({
+      written: this.patchPersona(tenantId, personaId, caller, persona, now),
     }),
-    patchPersona: ({ tenantId, personaId, patch, now }) => ({
-      written: this.patchPersona(tenantId, personaId, patch, now),
+    patchPersona: ({ tenantId, personaId, caller, patch, now }) => ({
+      written: this.patchPersona(tenantId, personaId, caller, patch, now),
     }),
     patchPersonaFiles: ({ tenantId, personaId, expectedFiles, files, now }) => ({
       written: this.patchPersonaFiles(tenantId, personaId, expectedFiles, files, now),
@@ -753,7 +754,7 @@ export class Tenant extends TenantConnectors {
         checkStart({
           personaId: trigger.personaId,
           pins: this.listPins(),
-          union: this.#readPersonaSecretKeys({ personaId: trigger.personaId }),
+          union: this.#readPersonaSecretKeys({ tenantId: input.tenantId, personaId: trigger.personaId }),
           model: trigger.model,
           operation: "triggers.fire",
           now: input.now,
@@ -1021,21 +1022,17 @@ export class Tenant extends TenantConnectors {
       .all();
   }
 
-  #readPersonaSecretKeys(input: TenantInput<"readPersonaSecretKeys">): PersonaSecretRead {
-    if ("secretSetIds" in input) return this.readSecretKeys(input.secretSetIds);
-    const persona = this.getPersona(this.tenantName(), input.personaId);
+  #readPersonaSecretKeys({ tenantId, personaId }: TenantInput<"readPersonaSecretKeys">): PersonaSecretRead {
+    const persona = this.getPersona(tenantId, personaId);
     if (persona === null) return { kind: "PersonaNotFound" };
-    const ids = secretSetIdsOf(persona.secretSetIds, input.fields ?? {});
-    if (ids === "SecretSetIdsRequired") return { kind: ids, detail: this.legacySetRefusal(persona).detail };
-    const union = this.readSecretKeys(ids);
-    const { name, harness } = persona;
-    return union.kind === "Resolved" ? { ...union, persona: { name, harness } } : union;
+    const union = this.secretUnionKeys(this.personaSecretSets(personaId));
+    return union.kind === "Resolved" ? { ...union, persona } : union;
   }
 
-  private readSecretKeys(ids: string[]): PersonaSecretRead {
+  #readSecretSetKeys(ids: string[]): SecretSetKeysRead {
     const sets = this.namedSets(ids);
     const missing = ids.find((id) => !sets.some(({ secretSetId }) => secretSetId === id));
-    return missing === undefined ? this.secretUnionKeys(sets) : { kind: "SetNotFound", secretSetId: missing };
+    return missing === undefined ? this.secretUnionKeys(sets) : { kind: "NotFound", secretSetId: missing };
   }
 
   private legacySetRefusal(persona: StoredPersona): PersonaWriteRefusal & { reason: "SecretSetIdsRequired" } {
@@ -1112,6 +1109,7 @@ export class Tenant extends TenantConnectors {
   protected patchPersona(
     tenantId: string,
     personaId: string,
+    caller: TenantInput<"patchPersona">["caller"],
     patch: PersonaPatch,
     now: number,
   ): TenantResult<"patchPersona">["written"] {
@@ -1119,8 +1117,9 @@ export class Tenant extends TenantConnectors {
       this.ctx.storage.transactionSync(() => {
         const current = this.getPersona(tenantId, personaId);
         if (current === null) return { ok: true as const, value: null };
-        const ids = secretSetIdsOf(current.secretSetIds, patch);
-        if (ids === "SecretSetIdsRequired") return this.legacySetRefusal(current);
+        const requested = secretSetIdsOf(current.secretSetIds, patch);
+        if (requested === "SecretSetIdsRequired") return this.legacySetRefusal(current);
+        const ids = caller.kind === "Turn" && patch.secretSetIds === undefined ? current.secretSetIds : requested;
         const union = this.secretUnion(this.namedSets(ids));
         if (union.kind !== "Resolved") return { ok: false as const, reason: union.reason, detail: union.detail };
         this.editPersona(current, patch, ids, now);
@@ -1498,7 +1497,7 @@ export class Tenant extends TenantConnectors {
         sql.exec("DELETE FROM secret_sets WHERE secret_set_id = ?", write.secretSetId);
         return;
       case "CreatePersona":
-        this.insertPersona(tenantId, uuidV4(), write.persona, now);
+        this.insertPersona(tenantId, crypto.randomUUID(), write.persona, now);
         return;
       case "UpdatePersona": {
         const current = this.getPersona(tenantId, write.personaId);

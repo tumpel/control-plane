@@ -1,6 +1,7 @@
 import type { SecretMember } from "@tumpel/api/credentials";
 import {
   type ModelProviderSchema,
+  type PersonaPatchChangeSchema,
   PersonaSecretLimit,
   type SecretMemberUpdateSchema,
   SecretSetCreateSchema,
@@ -10,7 +11,7 @@ import {
 import type { z } from "zod";
 import { REPOSITORY_TOKEN } from "./github.ts";
 import { issues, type Problem } from "./http.ts";
-import type { TenantInput, TenantResult } from "./tenant-api.ts";
+import type { TenantResult } from "./tenant-api.ts";
 
 export type MemberRow = {
   name: string;
@@ -126,29 +127,22 @@ export const keyPrefixMismatch = (
   return null;
 };
 
-export type PersonaSecretFields = NonNullable<
-  Extract<TenantInput<"readPersonaSecretKeys">, { personaId: string }>["fields"]
->;
+export type PersonaSecretFields = Pick<z.infer<typeof PersonaPatchChangeSchema>, "secretSetId" | "secretSetIds">;
 
-export function secretSetIdsOf(currentIds: [], fields: PersonaSecretFields): string[];
-export function secretSetIdsOf(currentIds: string[], fields: PersonaSecretFields): string[] | "SecretSetIdsRequired";
-export function secretSetIdsOf(
+export const secretSetIdsOf = (
   currentIds: string[],
   { secretSetId, secretSetIds }: PersonaSecretFields,
-): string[] | "SecretSetIdsRequired" {
+): string[] | "SecretSetIdsRequired" => {
   if (secretSetIds !== undefined) return secretSetIds;
   if (secretSetId === undefined) return currentIds;
   return currentIds.length > 1 ? "SecretSetIdsRequired" : [secretSetId];
-}
+};
 
 export const legacySetsDetail = (personaName: string, setNames: readonly string[]): string =>
-  `Persona "${personaName}" lists ${setNames.join(", ")}.`;
+  `Persona "${personaName}" lists ${[...setNames].sort().join(", ")}.`;
 
 export type PersonaSecretRead = TenantResult<"readPersonaSecretKeys">["read"];
-export type PersonaSecretKeys = Extract<
-  PersonaSecretRead,
-  { kind: "Resolved" | "Unreadable" | "SecretSetUnionRefused" }
->;
+export type SecretSetKeysRead = TenantResult<"readSecretSetKeys">["read"];
 
 export type SecretSetUnionRefused = z.infer<typeof SecretSetUnionRefusedSchema>;
 export type SecretSetBinding = { secretSetId: string; name: string };
