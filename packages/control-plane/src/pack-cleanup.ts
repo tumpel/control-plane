@@ -10,6 +10,7 @@ const DRAFT_BYTES = 4 * 1024 * 1024;
 const LOCKED_DRAFT_BYTES = 256 * 1024;
 const SWEEP_PAGE = 1000;
 const PACK_LIST_ENTRY_BYTES = 67;
+const CLEANUP_AT = "pack-cleanup-at";
 
 type Input = { snapshot_id: string; storage_key: string; stored: number };
 
@@ -84,12 +85,29 @@ const markDraft = async (run: Run, changed: ChangedDraft): Promise<void> => {
 export class PackCleanup {
   private run: Run | null = null;
 
+  async initialize(storage: DurableObjectStorage): Promise<void> {
+    if ((await storage.get(CLEANUP_AT)) === undefined) await storage.put(CLEANUP_AT, await storage.getAlarm());
+  }
+
+  async dueAt(storage: DurableObjectStorage): Promise<number | null> {
+    return (await storage.get<number | null>(CLEANUP_AT)) ?? null;
+  }
+
   async request(storage: DurableObjectStorage, now: number): Promise<void> {
-    if (this.run !== null) this.run.again = true;
-    if ((await storage.getAlarm()) === null) await storage.setAlarm(now + CLEANUP_DELAY_MS);
+    if (this.run !== null) {
+      this.run.again = true;
+      return;
+    }
+    const requested = await this.dueAt(storage);
+    const due = Math.min(requested ?? Infinity, now + CLEANUP_DELAY_MS);
+    if (requested !== due) await storage.put(CLEANUP_AT, due);
+    const armed = await storage.getAlarm();
+    if (armed === null || armed > due) await storage.setAlarm(due);
   }
 
   async step(ctx: DurableObjectState, store: R2Bucket, tenantId: string, now: number): Promise<void> {
+    const due = await this.dueAt(ctx.storage);
+    if (due === null || now < due) return;
     const run = this.run;
     if (run === null) {
       const found = inputs(ctx.storage);
@@ -104,7 +122,7 @@ export class PackCleanup {
         draftEtags: new Map(),
         unmarkedDrafts: null,
       };
-      return ctx.storage.setAlarm(now);
+      return;
     }
     if (run.next < run.inputs.length) {
       const last = run.next + MARK_INPUTS;
@@ -112,7 +130,7 @@ export class PackCleanup {
         const input = run.inputs[run.next];
         if (input !== undefined) read += await mark(ctx.storage, store, run.marked, input);
       }
-      return ctx.storage.setAlarm(now);
+      return;
     }
     run.unmarkedDrafts ??= openRequests(ctx.storage);
     if (run.unmarkedDrafts.length > 0) {
@@ -124,7 +142,7 @@ export class PackCleanup {
         read += changed.draft.size;
         await markDraft(run, changed);
       }
-      return ctx.storage.setAlarm(now);
+      return;
     }
     const prefix = `${tenantId}/packs/`;
     const listed = await store.list({ prefix, startAfter: run.after, limit: SWEEP_PAGE });
@@ -149,11 +167,11 @@ export class PackCleanup {
       if (doomed.length > 0) await store.delete(doomed);
       return true;
     });
-    if (!swept) return ctx.storage.setAlarm(now);
+    if (!swept) return;
     run.unmarkedDrafts = null;
     run.after = listed.objects.at(-1)?.key ?? run.after;
-    if (listed.truncated) return ctx.storage.setAlarm(now);
+    if (listed.truncated) return;
     this.run = null;
-    if (run.again) await ctx.storage.setAlarm(now + CLEANUP_DELAY_MS);
+    await ctx.storage.put(CLEANUP_AT, run.again ? now + CLEANUP_DELAY_MS : null);
   }
 }

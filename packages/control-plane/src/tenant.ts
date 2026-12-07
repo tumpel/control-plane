@@ -6,6 +6,7 @@ import {
   type PersonaPatchChangeSchema,
   type RecordSendRefusalResultSchema,
   type RecordStartRefusalResultSchema,
+  RequestCallerSchema,
   type SecretSetCreateSchema,
   type SecretSetPatchSchema,
   SecretSetSchema,
@@ -54,7 +55,7 @@ import {
   storedKeys,
   type UnreadableSecretSet,
 } from "./secret-members.ts";
-import { checkStart, startRefusal, stranded, unplaced } from "./sessions.ts";
+import { checkStart, refusalCode, sendFailure, startRefusal, stranded, unplaced } from "./sessions.ts";
 import {
   recordSupervisorUpdate,
   type SupervisorUpdateMessage,
@@ -72,6 +73,7 @@ import { TenantConnectors } from "./tenant-connectors.ts";
 import { appendEvent, eventCursor, type ListEventsInput, type Listed, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, type StartRefusedBy, sealContext } from "./tenant-sessions";
+import { dueResends, pendingResend, takeResend } from "./turn-resend.ts";
 import { type SavedCounter, UsageMeter } from "./usage-meter.ts";
 import { webhookSenderName } from "./webhook-sender.ts";
 
@@ -251,6 +253,7 @@ export class Tenant extends TenantConnectors {
     this.limits = effectiveLimits(limitsOf(env), this.tier, null);
     this.opened = this.ctx.blockConcurrencyWhile(async () => {
       await migrateDurableObject(this.ctx.storage, TENANT_MIGRATIONS);
+      await this.cleanup.initialize(this.ctx.storage);
       await this.holdDataKey();
       await this.sealPlaintext();
       await this.openMeter();
@@ -258,7 +261,55 @@ export class Tenant extends TenantConnectors {
   }
 
   async alarm(): Promise<void> {
-    await this.cleanPacks();
+    await this.opened;
+    const tenantId = this.tenantName();
+    const now = Date.now();
+    const resent = await this.resendDue(tenantId, now);
+    await this.cleanup.step(this.ctx, this.env.STORE, tenantId, Date.now());
+    await this.armResendAlarm();
+    if (resent) await this.finish();
+  }
+
+  private async resendDue(tenantId: string, now: number): Promise<boolean> {
+    const storage = this.ctx.storage;
+    const due = dueResends(storage, new Date(now).toISOString());
+    if (due.length === 0) return false;
+    const hosts = await this.hostRecords(tenantId);
+    for (const { turnId, sessionId, prompt, goal, caller: storedCaller, principalId } of due) {
+      if (pendingResend(storage, turnId) === undefined) continue;
+      const caller = RequestCallerSchema.parse(
+        storedCaller === null ? { kind: "Person", principalId } : JSON.parse(storedCaller),
+      );
+      const send = { prompt, ...(goal === null ? {} : { goal }) };
+      const record = this.sendRefused(caller, hosts, now);
+      const sent = await this.sendTurn(
+        tenantId,
+        sessionId,
+        send,
+        caller,
+        hosts,
+        now,
+        () => (takeResend(storage, turnId) ? null : { kind: "NotFound" }),
+        (launch, session, refusal) => {
+          if (takeResend(storage, turnId)) record(launch, session, refusal);
+        },
+      );
+      if (sent.kind === "Sent" || !takeResend(storage, turnId)) continue;
+      const session = await this.readSession(tenantId, sessionId);
+      if (session === null) continue;
+      const failure = sendFailure(sent, sessionId, session, hosts);
+      const code = refusalCode(failure);
+      if (code !== null) {
+        await this.recordSendRefusal({
+          tenantId,
+          caller,
+          sessionId,
+          now,
+          refusal: startRefusal(code, failure.problem.detail),
+        });
+      }
+    }
+    return true;
   }
 
   private async openMeter(): Promise<void> {
@@ -464,11 +515,15 @@ export class Tenant extends TenantConnectors {
       this.ctx.abort("Tenant API reset onto the deployed code"),
     );
     await this.meterUsage(operation);
+    await this.finish();
+    return response;
+  }
+
+  private async finish(): Promise<void> {
     await this.offerDue(this.tenantName());
     this.wakeEvents();
     this.wakeWebhooks();
     this.ctx.waitUntil(this.deliverPushes(this.tenantName()));
-    return response;
   }
 
   private tenantName(): string {

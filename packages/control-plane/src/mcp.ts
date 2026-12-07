@@ -990,7 +990,7 @@ export const TOOLS: ToolDefinition[] = [
     "GET",
     "/v1/turns/{turnId}/failure",
     TurnPathSchema,
-    "Read why a Failed turn failed. Returns {reason, detail}.",
+    "Read why a Failed turn failed. For PlanLimitReached with resendAt, Tumpel sends the turn again at that time. End your turn when a resend is pending.",
   ),
   {
     name: "tumpel_transcript_read",
