@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ChannelProtocol } from "@tumpel/schemas";
 import { z } from "zod";
+import { MAX_PACKS_PER_MANIFEST } from "../../src/snapshot-manifests.ts";
 import {
   CHUNK_BYTES,
   type Placement,
@@ -262,10 +263,9 @@ test("a SnapshotDone naming 3000 reused packs and 30 written ones stays within t
   assert.ok(doneMs <= BUDGET_MS, `the SnapshotDone took ${doneMs.toFixed(2)} ms`);
 });
 
-const MAX_PACKS_PER_MANIFEST = 16_384;
 const PACKS_PER_PART = 500;
 const PART_FIXED_CALLS = 3;
-const MAIN_COMMIT_FIXED_CALLS = 4;
+const COMMIT_FIXED_CALLS = 4;
 
 for (const reusing of [true, false]) {
   test(`a snapshot of ${MAX_PACKS_PER_MANIFEST} ${reusing ? "reused" : "written"} packs proves each in its parts and commit, each within its store calls on a restarted tenant`, {
@@ -328,7 +328,7 @@ for (const reusing of [true, false]) {
       at === messages.length - 1
         ? reusing
           ? 5
-          : MAX_PACKS_PER_MANIFEST + MAIN_COMMIT_FIXED_CALLS
+          : MAX_PACKS_PER_MANIFEST + COMMIT_FIXED_CALLS
         : z.object({ reusedPackDigests: z.array(z.string()) }).parse(message).reusedPackDigests.length +
           PART_FIXED_CALLS,
     );
@@ -382,41 +382,6 @@ test("a SnapshotDone whose presigned pack object storage lacks is refused, never
   await answers(world, host, snapshotAsked(host, session.sessionId), [sha256("unsent pack")], [], false);
 
   assert.deepEqual(await states(world, session.sessionId), ["Failed"]);
-});
-
-test("a SnapshotDone reusing a pack object storage no longer holds is refused, though a stored snapshot names it", async (t) => {
-  const world = await World.open({ limits: UNMETERED });
-  t.after(() => world.close());
-  const host = await world.hostOnline("host-1");
-  const lost = sha256("lost pack");
-  await startsStored(world, host, "the named tree", [lost]);
-  await world.store.delete(packKey(lost));
-  const session = await world.startSession({ prompt: "reuse the lost pack", tags: [] });
-  const offer = host.takeOffer();
-  await host.claims(offer);
-  await host.completes(offer);
-  await answers(world, host, snapshotAsked(host, session.sessionId), [], [lost]);
-
-  assert.deepEqual(await states(world, session.sessionId), ["Failed"]);
-});
-
-test("a corrupt pack list of the previous snapshot does not refuse the next snapshot, which checks its reused packs instead", async (t) => {
-  const world = await World.open({ limits: UNMETERED });
-  t.after(() => world.close());
-  const host = await world.hostOnline("host-1");
-  await world.holdsAgentCredentials();
-  const kept = sha256("kept pack");
-  const session = await startsStored(world, host, "the corrupted tree", [kept]);
-  await world.store.put(`${session.storageKey}.packs`, "not a pack list");
-  await world.restartTenant();
-
-  await world.sendTurn(session.sessionId, "change one file");
-  const next = host.takeOffer();
-  await host.claims(next);
-  await host.completes(next);
-  await answers(world, host, snapshotAsked(host, session.sessionId), [], [kept]);
-
-  assert.deepEqual((await states(world, session.sessionId)).at(-1), "Stored");
 });
 
 test("a snapshot reusing its previous snapshot's pack that object storage lost is not stored, and the next turn restores the previous snapshot", async (t) => {

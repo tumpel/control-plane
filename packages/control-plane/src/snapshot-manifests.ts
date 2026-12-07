@@ -1,3 +1,4 @@
+import type { R2Bucket } from "@cloudflare/workers-types/index.ts";
 import type { ChunkPlacementSchema } from "@tumpel/schemas";
 import { z } from "zod";
 
