@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { ChannelProtocol, TurnFailureSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
-import { type Host, TENANT_ID, World } from "./harness/world.ts";
+import { type Host, TENANT_ID, UNMETERED, World } from "./harness/world.ts";
 
 const MINUTE_MS = 60_000;
 const BoxTeardownSchema = z.object({ boxId: z.string() });
@@ -224,6 +225,40 @@ test("a stopped session holding a turn that waits for room is left alone at the 
 
   assert.equal((await world.turn(held.turnId)).state, "Offered");
   assert.equal((await world.session(sessionId)).state, "Stopped");
+  assert.notDeepEqual(await storedKeys(world, prefixes), []);
+  assert.deepEqual(
+    world.archiveDeliveries.map((delivery) => delivery.outcome),
+    ["Acked"],
+  );
+});
+
+test("a stopped session holding a resend for a plan reset hours away is left alone at the hour", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
+  const { sessionId } = await world.startSession({ prompt: "finish after the reset", tags: [], boxRetention: "Off" });
+  const first = host.takeOffer();
+  await host.claims(first);
+  const reset = Date.now() + 5 * 60 * MINUTE_MS;
+  await host.says({
+    type: "TurnFailed",
+    turnId: first.turnId,
+    reason: "PlanLimitReached",
+    detail: "The five-hour plan limit was reached",
+    failedAt: new Date().toISOString(),
+    resetsAt: new Date(reset).toISOString(),
+  });
+  await host.answersSnapshot(sessionId);
+  assert.equal((await host.next("BoxTeardown")).boxId, first.boxId);
+  await host.dropsIdleBox(first);
+  assert.equal((await world.session(sessionId)).state, "Stopped");
+  const prefixes = storedPrefixes(world, sessionId);
+
+  await world.tick(61 * MINUTE_MS);
+
+  assert.equal((await world.session(sessionId)).state, "Stopped");
+  const failed = await world.fetch(world.owner, "GET", `/v1/turns/${first.turnId}/failure`);
+  assert.equal(TurnFailureSchema.parse(await failed.json()).resendAt, new Date(reset).toISOString());
   assert.notDeepEqual(await storedKeys(world, prefixes), []);
   assert.deepEqual(
     world.archiveDeliveries.map((delivery) => delivery.outcome),
