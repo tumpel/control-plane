@@ -294,6 +294,18 @@ export const personaSecretSets = sqliteTable(
   ],
 );
 
+export const personaTools = sqliteTable(
+  "persona_tools",
+  {
+    personaId: text("persona_id")
+      .notNull()
+      .references((): AnySQLiteColumn => personas.personaId, { onDelete: "cascade" }),
+    position: integer("position").notNull(),
+    toolId: text("tool_id").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.personaId, table.position] }), unique().on(table.personaId, table.toolId)],
+);
+
 export const personas = sqliteTable(
   "personas",
   {

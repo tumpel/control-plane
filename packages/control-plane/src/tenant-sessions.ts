@@ -230,7 +230,7 @@ export type SessionStarted<T> = Started<T> | z.infer<typeof SessionTagsOverLimit
 
 type ImageLookup = { kind: "Read"; image: ImageAvailability } | ReleaseUnreadable;
 
-type CredentialRefusal = z.infer<typeof TurnCredentialRefusedSchema>["refusal"];
+export type CredentialRefusal = z.infer<typeof TurnCredentialRefusedSchema>["refusal"];
 
 export type Sent =
   | { kind: "Sent"; turn: Turn }
@@ -4214,6 +4214,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       lastLineSeq: session.last_line_seq,
       snapshots,
       personaFiles,
+      tools: [],
       image: guest.image,
       ...identity.identity,
     };

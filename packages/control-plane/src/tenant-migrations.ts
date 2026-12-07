@@ -119,6 +119,7 @@ import tenant0112 from "../migrations/tenant/0112_claude_setup_box_size.sql";
 import tenant0113 from "../migrations/tenant/0113_turn_resends.sql";
 import tenant0114 from "../migrations/tenant/0114_persona_secret_sets.sql";
 import tenant0115 from "../migrations/tenant/0115_credential_handover_holders.sql";
+import tenant0116 from "../migrations/tenant/0116_persona_tools.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -243,4 +244,5 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0113_turn_resends", sql: tenant0113 },
   { name: "0114_persona_secret_sets", sql: tenant0114 },
   { name: "0115_credential_handover_holders", sql: tenant0115 },
+  { name: "0116_persona_tools", sql: tenant0116 },
 ];

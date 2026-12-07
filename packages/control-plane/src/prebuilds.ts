@@ -197,7 +197,7 @@ export const startPrebuild = async (
     apiOrigin,
     now,
   });
-  return placed(started);
+  return placed(started, entry.harness);
 };
 
 const LIFECYCLE_NAMES: Record<LifecycleCommand, PrebuildPreview["commands"][number]["lifecycle"]> = {

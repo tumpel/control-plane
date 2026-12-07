@@ -657,12 +657,39 @@ const invalidPersonaSets = ({ secretSetId, secretSetIds }: PersonaSecretFields):
   });
 };
 
+const toolRefusal = (caller: Caller, toolIds: string[] | undefined, operation: string): Response | null => {
+  if (toolIds === undefined) return null;
+  if (new Set(toolIds).size !== toolIds.length) {
+    return problem(422, {
+      code: "InvalidRequest",
+      title: "Invalid persona tools",
+      detail: "The persona lists a tool more than once.",
+      fix: "List each tool once in toolIds",
+    });
+  }
+  if (caller.role !== "Owner" || toolIds.length === 0) return null;
+  return problem(404, {
+    code: "NotFound",
+    title: "No such tool",
+    detail: `your tenant has no tool ${toolIds.join(", ")}`,
+    fix: `Send ${operation} without those tools`,
+  });
+};
+
 const personaWriteRefused = (
-  written: Extract<TenantResult<"createPersona">["written"], { ok: false }>,
+  written: Extract<TenantResult<"patchPersona">["written"], { ok: false }>,
   operation: string,
   name: string,
 ): Response => {
   if ("constraint" in written) return conflict(operation, name, written.constraint);
+  if (written.reason === "ToolsOwnerRequired") {
+    return problem(403, {
+      code: "OwnerRequired",
+      title: "Owner only",
+      detail: `${operation} would change the tools of persona ${name}, and only an Owner of the tenant changes them`,
+      fix: "Leave toolIds out or send the persona's current list, or ask an Owner of the tenant to change it",
+    });
+  }
   return problem(written.reason === "Forbidden" ? 403 : 409, {
     code: written.reason === "Forbidden" ? "Forbidden" : "Conflict",
     title: "Persona secret sets refused",
@@ -741,12 +768,17 @@ const handlePersonaCreate = async (request: Request, _url: URL, env: Env): Promi
   if (!body.ok) return body.response;
   const invalid = invalidPersonaSets(body.value);
   if (invalid !== null) return invalid;
+  const { toolIds } = body.value;
+  const ownerOnly =
+    toolIds === undefined || toolIds.length === 0 ? null : ownerRequired(caller, "personas.create with tools");
+  const tools = ownerOnly ?? toolRefusal(caller, toolIds, "personas.create");
+  if (tools !== null) return tools;
   const write = await personaWrite(env, caller, body.value, "personas.create");
   if (!write.ok) return write.response;
   const { written } = await tenantApi(env.TENANT, caller.tenantId).call("createPersona", {
     tenantId: caller.tenantId,
     caller: caller.origin,
-    persona: write.value,
+    persona: { ...write.value, toolIds },
     now: Date.now(),
   });
   if (!written.ok) return personaWriteRefused(written, "personas.create", body.value.name);
@@ -770,7 +802,8 @@ const updatePersona = async (
     tenantId: caller.tenantId,
     personaId,
     caller: caller.origin,
-    persona: { ...change, secretSetId: body.secretSetId, secretSetIds: body.secretSetIds },
+    persona: { ...change, secretSetId: body.secretSetId, secretSetIds: body.secretSetIds, toolIds: body.toolIds },
+    role: caller.role,
     now: Date.now(),
   });
   if (!written.ok) return personaWriteRefused(written, operation, body.name);
@@ -831,7 +864,7 @@ const handlePersona = async (request: Request, url: URL, env: Env): Promise<Resp
   if (request.method === "PUT") {
     const body = await personaBody(request, PersonaUpdateSchema, "personas.update");
     if (!body.ok) return body.response;
-    const invalid = invalidPersonaSets(body.value);
+    const invalid = invalidPersonaSets(body.value) ?? toolRefusal(caller, body.value.toolIds, "personas.update");
     if (invalid !== null) return invalid;
     const current = await read();
     if (current === null) return personaNotFound(personaId);
@@ -851,7 +884,11 @@ const handlePersona = async (request: Request, url: URL, env: Env): Promise<Resp
     );
     if (!write.ok) return write.response;
     const { harness: _fixed, secretSetIds: _sets, connectorIds: _connectors, ...change } = write.value;
-    return patchPersona(env, caller, current, "personas.update", { ...change, secretSetId: kept.change.secretSetId });
+    return patchPersona(env, caller, current, "personas.update", {
+      ...change,
+      secretSetId: kept.change.secretSetId,
+      toolIds: kept.change.toolIds,
+    });
   }
   const persona = await read();
   return persona === null ? personaNotFound(personaId) : json(await readPersona(env, persona, Date.now()));
@@ -895,6 +932,7 @@ const patchPersona = async (
     personaId,
     caller: caller.origin,
     patch,
+    role: caller.role,
     now: Date.now(),
   });
   if (!written.ok) return personaWriteRefused(written, operation, patch.name ?? current.name);
@@ -913,7 +951,7 @@ const handlePersonaPatch = async (request: Request, url: URL, env: Env): Promise
   const body = await parseBody(request, PersonaPatchSchema, "personas.patch");
   if (!body.ok) return body.response;
   const patch = body.value;
-  const invalid = invalidPersonaSets(patch);
+  const invalid = invalidPersonaSets(patch) ?? toolRefusal(caller, patch.toolIds, "personas.patch");
   if (invalid !== null) return invalid;
   const tenant = tenantApi(env.TENANT, caller.tenantId);
   const { persona: current } = await tenant.call("getPersona", { tenantId: caller.tenantId, personaId });

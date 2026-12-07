@@ -31,11 +31,13 @@ import {
   randomNonce,
   resend,
   SIZED_SETUP_CHANNEL_PROTOCOL,
+  type SpokenMessage,
   type StoredClaudeSetupCode,
   type StoredClaudeSetupOffer,
   type StoredControlMessage,
   type StoredOffer,
   sequence,
+  TOOLS_CHANNEL_PROTOCOL,
 } from "./protocol.ts";
 
 export type ControlConnection =
@@ -159,25 +161,31 @@ export const prepare = async (stored: StoredControlMessage, context: ControlCont
   if (stored.type !== "TurnOffer") return stored;
   const prepared = await context.prepareOffer(stored);
   if (prepared.kind === "Withdrawn") return { type: "TurnWithdrawn", turnId: stored.turnId };
-  const { credential, lastLineSeq, snapshots, personaFiles, image, gitAuthorName, gitAuthorEmail } = prepared;
+  const { credential, lastLineSeq, snapshots, personaFiles, tools, image, gitAuthorName, gitAuthorEmail } = prepared;
   return {
     ...stored,
     credential,
     lastLineSeq,
     snapshots,
     personaFiles,
+    tools,
     image,
     gitAuthorName,
     gitAuthorEmail,
   };
 };
 
-const spokenAt = (message: ControlMessage, protocolVersion: number): ControlMessage =>
-  message.type === "ClaudeSetupBoxOffer" &&
-  message.boxMemoryMib !== undefined &&
-  protocolVersion < SIZED_SETUP_CHANNEL_PROTOCOL
+const spokenAt = (message: ControlMessage, protocolVersion: number): SpokenMessage => {
+  if (message.type === "TurnOffer" && protocolVersion < TOOLS_CHANNEL_PROTOCOL) {
+    const { tools: _unspoken, ...offer } = message;
+    return offer;
+  }
+  return message.type === "ClaudeSetupBoxOffer" &&
+    message.boxMemoryMib !== undefined &&
+    protocolVersion < SIZED_SETUP_CHANNEL_PROTOCOL
     ? { type: "ClaudeSetupBoxDiscard", claudeSetupId: message.claudeSetupId, boxId: message.boxId }
     : message;
+};
 
 const unspoken = (
   protocolVersion: number,

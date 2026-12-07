@@ -150,6 +150,7 @@ test("a file patch keeps a field patch stored after its read and refuses a file 
         caller: { kind: "Person", principalId: PRINCIPAL_ID },
         personaId,
         patch: fields,
+        role: "Owner",
         now: Date.now(),
       });
     const patched = stored(await patchFile(put(".claude/CLAUDE.md", "Review.\n")));

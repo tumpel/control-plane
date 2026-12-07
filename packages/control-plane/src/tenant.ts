@@ -184,14 +184,19 @@ export const personaFileRows = (sql: SqlStorage, personaId: string): PersonaFile
     )
     .toArray();
 
+const sameList = (left: readonly string[], right: readonly string[]): boolean =>
+  left.length === right.length && left.every((each, index) => each === right[index]);
+
 const toPersona = (
   row: PersonaRow,
   files: PersonaFileRow[],
   connectorIds: string[],
   secretSetIds: string[],
+  toolIds: string[],
 ): StoredPersona =>
   StoredPersonaSchema.parse({
     connectorIds,
+    toolIds,
     personaId: row.persona_id,
     tenantId: row.tenant_id,
     name: row.name,
@@ -575,11 +580,11 @@ export class Tenant extends TenantConnectors {
     readPersonaSecretKeys: (input) => ({ read: this.#readPersonaSecretKeys(input) }),
     readSecretSetKeys: ({ secretSetIds }) => ({ read: this.#readSecretSetKeys(secretSetIds) }),
     createPersona: ({ tenantId, persona, now }) => ({ written: this.createPersona(tenantId, persona, now) }),
-    updatePersona: ({ tenantId, personaId, persona, now }) => ({
-      written: this.patchPersona(tenantId, personaId, persona, now),
+    updatePersona: ({ tenantId, personaId, persona, role, now }) => ({
+      written: this.patchPersona(tenantId, personaId, persona, role, now),
     }),
-    patchPersona: ({ tenantId, personaId, patch, now }) => ({
-      written: this.patchPersona(tenantId, personaId, patch, now),
+    patchPersona: ({ tenantId, personaId, patch, role, now }) => ({
+      written: this.patchPersona(tenantId, personaId, patch, role, now),
     }),
     patchPersonaFiles: ({ tenantId, personaId, expectedFiles, files, now }) => ({
       written: this.patchPersonaFiles(tenantId, personaId, expectedFiles, files, now),
@@ -952,7 +957,14 @@ export class Tenant extends TenantConnectors {
       .toArray()
       .map((each) => each.connector_id);
     const secretSetIds = this.personaSecretSets(row.persona_id).map(({ secretSetId }) => secretSetId);
-    return toPersona(row, personaFileRows(sql, row.persona_id), connectorIds, secretSetIds);
+    const toolIds = sql
+      .exec<{ tool_id: string }>(
+        "SELECT tool_id FROM persona_tools WHERE persona_id = ? ORDER BY position",
+        row.persona_id,
+      )
+      .toArray()
+      .map((each) => each.tool_id);
+    return toPersona(row, personaFileRows(sql, row.persona_id), connectorIds, secretSetIds, toolIds);
   }
 
   protected listPersonas(tenantId: string): StoredPersona[] {
@@ -996,6 +1008,19 @@ export class Tenant extends TenantConnectors {
     for (const connectorId of connectorIds) {
       sql.exec("INSERT INTO persona_connectors (persona_id, connector_id) VALUES (?, ?)", personaId, connectorId);
     }
+  }
+
+  private writeTools(personaId: string, toolIds: readonly string[]): void {
+    const sql = this.ctx.storage.sql;
+    sql.exec("DELETE FROM persona_tools WHERE persona_id = ?", personaId);
+    toolIds.forEach((toolId, position) => {
+      sql.exec(
+        "INSERT INTO persona_tools (persona_id, position, tool_id) VALUES (?, ?, ?)",
+        personaId,
+        position,
+        toolId,
+      );
+    });
   }
 
   private writeSecretSets(personaId: string, ids: readonly string[]): void {
@@ -1064,6 +1089,7 @@ export class Tenant extends TenantConnectors {
     this.writeSecretSets(personaId, persona.secretSetIds);
     this.writeFiles(personaId, persona.files, now);
     this.writeConnectors(personaId, persona.connectorIds);
+    this.writeTools(personaId, persona.toolIds ?? []);
   }
 
   private editPersona(current: StoredPersona, patch: PersonaPatch, ids: readonly string[], now: number): void {
@@ -1084,6 +1110,7 @@ export class Tenant extends TenantConnectors {
       .run();
     if (patch.secretSetId !== undefined || patch.secretSetIds !== undefined) this.writeSecretSets(personaId, ids);
     if (patch.connectorIds !== undefined) this.writeConnectors(personaId, patch.connectorIds);
+    if (patch.toolIds !== undefined) this.writeTools(personaId, patch.toolIds);
     if (patch.files !== undefined) this.writeFiles(personaId, patch.files, now);
   }
 
@@ -1110,12 +1137,17 @@ export class Tenant extends TenantConnectors {
     tenantId: string,
     personaId: string,
     patch: PersonaPatch,
+    role: TenantInput<"patchPersona">["role"],
     now: number,
   ): TenantResult<"patchPersona">["written"] {
     const written = uniquely(() =>
       this.ctx.storage.transactionSync(() => {
         const current = this.getPersona(tenantId, personaId);
         if (current === null) return { ok: true as const, value: null };
+        const { toolIds } = patch;
+        if (role !== "Owner" && toolIds !== undefined && !sameList(toolIds, current.toolIds)) {
+          return { ok: false as const, reason: "ToolsOwnerRequired" as const };
+        }
         const ids = secretSetIdsOf(current.secretSetIds, patch);
         if (ids === "SecretSetIdsRequired") return this.legacySetRefusal(current);
         const union = this.secretUnion(this.namedSets(ids));
