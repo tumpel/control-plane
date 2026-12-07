@@ -101,6 +101,7 @@ import {
   type BoxSize,
   DISK_ALLOWANCE_MIB,
   degradedOnly,
+  diskWakeMib,
   fitsEver,
   type HeldBox,
   type HostHeadroom,
@@ -1543,6 +1544,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (sent === null || sent === "Sent") return null;
     drain.refused.add(session.host_id);
     if (!this.requeue(turn.turn_id, session, previous)) return null;
+    if (previous === "Stopped") await this.wakeDiskShort(tenantId, [session.box_disk_mib]);
     this.drainCommitted(tenantId, drain);
     return "Requeued";
   }
@@ -2186,7 +2188,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .map((turn) => turn.turn_id);
   }
 
-  private judgeHeldTurns(hostId: string, heldTurnIds: string[], heldSessionIds: string[]): string[] {
+  private judgeHeldTurns(
+    hostId: string,
+    heldTurnIds: string[],
+    heldSessionIds: string[],
+  ): { dropped: string[]; waiting: number[] } {
     const sql = this.ctx.storage.sql;
     sql.exec(
       `UPDATE turns SET unheld_heartbeats = 0 WHERE turn_id IN (SELECT value FROM json_each(?))
@@ -2195,15 +2201,18 @@ export abstract class TenantSessions extends DurableObject<Env> {
       hostId,
     );
     const dropped: string[] = [];
+    const waiting: number[] = [];
     for (const turn of this.unheldTurns(hostId, heldTurnIds)) {
       if (turn.state === "Running") dropped.push(turn.turn_id);
       else if (turn.unheld_heartbeats === 1) {
         const previous = turn.warm === 1 && heldSessionIds.includes(turn.session_id) ? "Idle" : "Stopped";
-        this.requeue(turn.turn_id, turn, previous);
+        const requeued = this.requeue(turn.turn_id, turn, previous) && previous === "Stopped";
+        const session = requeued ? this.sessionRow(turn.session_id) : null;
+        if (session !== null) waiting.push(session.box_disk_mib);
       } else if (turn.offer_sent === 1)
         sql.exec("UPDATE turns SET unheld_heartbeats = 1 WHERE turn_id = ?", turn.turn_id);
     }
-    return dropped;
+    return { dropped, waiting };
   }
 
   private async dropTurns(tenantId: string, hostId: string, turnIds: string[], now: number): Promise<void> {
@@ -2339,6 +2348,27 @@ export abstract class TenantSessions extends DurableObject<Env> {
       );
   }
 
+  protected wakeDisk(tenantId: string, hostId: string): number | undefined {
+    const waiting = this.ctx.storage.sql
+      .exec<{ box_disk_mib: number | null }>(
+        `SELECT MIN(s.box_disk_mib) AS box_disk_mib FROM turns t JOIN sessions s ON s.session_id = t.session_id
+          WHERE t.state = 'Offered' AND t.offer_sent = 0 AND s.state = 'Stopped'`,
+      )
+      .one();
+    if (waiting.box_disk_mib === null) return undefined;
+    const [usage] = this.hostUsageWithout(tenantId, null, hostId);
+    if (usage === undefined) return undefined;
+    return diskWakeMib(usage, waiting.box_disk_mib);
+  }
+
+  private async wakeDiskShort(tenantId: string, boxDiskMib: number[]): Promise<void> {
+    if (boxDiskMib.length === 0) return;
+    const short = this.listHostUsage(tenantId).filter((usage) =>
+      boxDiskMib.some((box) => diskWakeMib(usage, box) !== undefined),
+    );
+    await Promise.all(short.map((usage) => this.host(usage.hostId).raiseWake()));
+  }
+
   protected async hostHeartbeat(
     tenantId: string,
     hostId: string,
@@ -2347,7 +2377,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     held: { heldTurnIds: string[]; heldSessionIds: string[]; heldClaudeSetupIds: string[] },
   ): Promise<void> {
     const { heldTurnIds, heldSessionIds } = held;
-    const { dropped, lost } = this.ctx.storage.transactionSync(() => {
+    const { dropped, lost, waiting } = this.ctx.storage.transactionSync(() => {
       const before = this.hostHeadroom(hostId);
       const { rowsWritten } = this.ctx.storage.sql.exec(
         `UPDATE host_reports SET memory_budget_mib = ?2, memory_held_mib = ?3, memory_available_mib = ?4,
@@ -2371,9 +2401,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const written = rowsWritten + diskWritten > 0;
       if (before !== undefined && written) this.headroomChanged(hostId, before);
       const judged = this.judgeHeldTurns(hostId, [...heldTurnIds, ...this.dispatchingOffers], heldSessionIds);
-      const boxless = this.welcomeBeat(hostId) ? this.boxlessRunningTurns(judged, heldSessionIds) : new Set<string>();
-      return { dropped: judged.filter((turnId) => !boxless.has(turnId)), lost: [...boxless] };
+      const boxless = this.welcomeBeat(hostId)
+        ? this.boxlessRunningTurns(judged.dropped, heldSessionIds)
+        : new Set<string>();
+      return {
+        dropped: judged.dropped.filter((turnId) => !boxless.has(turnId)),
+        lost: [...boxless],
+        waiting: judged.waiting,
+      };
     });
+    await this.wakeDiskShort(tenantId, waiting);
     await this.loseBoxes(tenantId, hostId, lost, report.now);
     await this.dropTurns(tenantId, hostId, dropped, report.now);
     await this.reconcileHeldSessions(tenantId, hostId, heldSessionIds, report.now);
@@ -2460,7 +2497,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const turnDetail = `host ${host} was revoked during the turn; send the turn again on another host`;
     const snapshotDetail = `host ${host} was revoked before it answered the snapshot`;
     const sql = this.ctx.storage.sql;
-    const { requests, inFlight, stopped } = this.ctx.storage.transactionSync(() => {
+    const { requests, inFlight, stopped, waiting } = this.ctx.storage.transactionSync(() => {
       sql.exec("DELETE FROM host_reports WHERE host_id = ?", hostId);
       forgetSupervisorUpdates(sql, hostId);
       const requests = sql
@@ -2471,6 +2508,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
         )
         .toArray();
       for (const request of requests) this.writeSnapshotFailure(request, "NotAnswered", snapshotDetail, iso(now));
+      const waiting = sql
+        .exec<{ box_disk_mib: number }>(
+          `SELECT s.box_disk_mib FROM turns t JOIN sessions s ON s.session_id = t.session_id
+            WHERE s.host_id = ? AND t.state = 'Offered' AND t.offer_sent = 1`,
+          hostId,
+        )
+        .toArray()
+        .map((row) => row.box_disk_mib);
       sql.exec(
         `UPDATE turns SET offer_sent = 0, unheld_heartbeats = 0, updated_at = ?1 WHERE state = 'Offered' AND offer_sent = 1
           AND session_id IN (SELECT session_id FROM sessions WHERE host_id = ?2)`,
@@ -2494,8 +2539,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
           hostId,
         )
         .toArray();
-      return { requests, inFlight, stopped };
+      return { requests, inFlight, stopped, waiting };
     });
+    await this.wakeDiskShort(tenantId, waiting);
     for (const { session_id } of stopped) this.sessionEntered(session_id, "Stopped", now);
     for (const { turn_id } of inFlight) {
       const [unanswered] = sql
@@ -2976,8 +3022,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
       onRefused({ box: boxSizeOf(session), architectures: image.image.architectures }, session, unplaced);
       return unplaced;
     }
-    if (placement.kind === "Refused" || this.inFlightTurns(sessionId).length > 0)
-      return this.sendWaiting(tenantId, session, send, caller, now, claim);
+    if (placement.kind === "Refused") {
+      const waiting = this.sendWaiting(tenantId, session, send, caller, now, claim);
+      if (waiting.kind === "Sent") await this.wakeDiskShort(tenantId, [session.box_disk_mib]);
+      return waiting;
+    }
+    if (this.inFlightTurns(sessionId).length > 0) return this.sendWaiting(tenantId, session, send, caller, now, claim);
     const hostId = placement.host.hostId;
     const boxId = crypto.randomUUID();
     const turn = this.committed(claim, () => {
@@ -3020,7 +3070,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       () => boxSizeOf(session),
       this.heldBoxes().filter((each) => each.sessionId !== session.session_id),
     );
-    if (this.holdsTurn(session, turn, placement, hosts, usages, image.image, now)) return null;
+    if (this.holdsTurn(session, turn, placement, hosts, usages, image.image, now)) {
+      await this.wakeDiskShort(tenantId, [session.box_disk_mib]);
+      return null;
+    }
     if (placement.kind === "Refused") {
       const healthy = !degradedOnly(placement.hosts);
       const reasons = placement.hosts.map(why).join(", ");
@@ -3496,15 +3549,17 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const current = this.sessionRow(session.session_id);
     if (current?.box_id !== session.box_id || current.host_id !== hostId || current.state === "Archived") return;
-    this.ctx.storage.transactionSync(() => {
-      this.ctx.storage.sql.exec(
+    const requeued = this.ctx.storage.transactionSync(() => {
+      const { rowsWritten } = this.ctx.storage.sql.exec(
         "UPDATE turns SET offer_sent = 0, unheld_heartbeats = 0 WHERE session_id = ? AND host_id = ? AND box_id = ? AND state = 'Offered' AND offer_sent = 1",
         session.session_id,
         hostId,
         session.box_id,
       );
       if (current.state !== "Stopped") this.setSessionState(session.session_id, "Stopped", now);
+      return rowsWritten > 0;
     });
+    if (requeued) await this.wakeDiskShort(tenantId, [current.box_disk_mib]);
     await this.evictionSettled(tenantId, session.session_id);
   }
 
