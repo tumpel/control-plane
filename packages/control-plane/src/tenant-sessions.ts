@@ -2185,7 +2185,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .map((turn) => turn.turn_id);
   }
 
-  private judgeHeldTurns(hostId: string, heldTurnIds: string[]): { dropped: string[]; requeued: boolean } {
+  private judgeHeldTurns(
+    hostId: string,
+    heldTurnIds: string[],
+    heldSessionIds: string[],
+  ): { dropped: string[]; requeued: boolean } {
     const sql = this.ctx.storage.sql;
     sql.exec(
       `UPDATE turns SET unheld_heartbeats = 0 WHERE turn_id IN (SELECT value FROM json_each(?))
@@ -2197,8 +2201,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     let requeued = false;
     for (const turn of this.unheldTurns(hostId, heldTurnIds)) {
       if (turn.state === "Running") dropped.push(turn.turn_id);
-      else if (turn.unheld_heartbeats === 1) requeued = this.requeue(turn.turn_id, turn, "Stopped") || requeued;
-      else if (turn.offer_sent === 1)
+      else if (turn.unheld_heartbeats === 1) {
+        const previous = heldSessionIds.includes(turn.session_id) ? "Idle" : "Stopped";
+        requeued = this.requeue(turn.turn_id, turn, previous) || requeued;
+      } else if (turn.offer_sent === 1)
         sql.exec("UPDATE turns SET unheld_heartbeats = 1 WHERE turn_id = ?", turn.turn_id);
     }
     return { dropped, requeued };
@@ -2370,7 +2376,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
           : 0;
       const written = rowsWritten + diskWritten > 0;
       if (before !== undefined && written) this.headroomChanged(hostId, before);
-      const judged = this.judgeHeldTurns(hostId, [...heldTurnIds, ...this.dispatchingOffers]);
+      const judged = this.judgeHeldTurns(hostId, [...heldTurnIds, ...this.dispatchingOffers], heldSessionIds);
       const boxless = this.welcomeBeat(hostId)
         ? this.boxlessRunningTurns(judged.dropped, heldSessionIds)
         : new Set<string>();

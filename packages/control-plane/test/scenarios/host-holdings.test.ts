@@ -65,14 +65,36 @@ test("an offered turn survives one heartbeat that does not name it and is requeu
   const lost = host.takeOffer();
   await host.beats();
 
-  await host.beats({ heldTurnIds: [] });
+  await host.beats({ heldTurnIds: [], heldSessionIds: [] });
   assert.equal((await world.turn(lost.turnId)).state, "Offered");
   assert.equal(host.holds("TurnOffer"), false);
 
-  await host.beats({ heldTurnIds: [] });
+  await host.beats({ heldTurnIds: [], heldSessionIds: [] });
   const again = host.takeOffer();
   assert.deepEqual([again.sessionId, again.turnId], [lost.sessionId, lost.turnId]);
   assert.notEqual(again.boxId, lost.boxId);
+  await host.claims(again);
+  assert.equal((await world.turn(lost.turnId)).state, "Running");
+});
+
+test("a follow-up to an Idle session that two heartbeats leave out is offered again on the same warm box and runs", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await quietHost(world);
+  const session = await world.startSession({ prompt: "start work", tags: [] });
+  const first = host.takeOffer();
+  await host.claims(first);
+  await host.finishes(first);
+  assert.equal((await world.session(session.sessionId)).state, "Idle");
+  await world.sendTurn(session.sessionId, "continue on the warm box");
+  const lost = host.takeOffer();
+  assert.equal(lost.boxId, first.boxId);
+
+  await host.beats({ heldTurnIds: [] });
+  await host.beats({ heldTurnIds: [] });
+  assert.equal(host.holds("BoxDiscard"), false);
+  const again = host.takeOffer();
+  assert.deepEqual([again.turnId, again.boxId], [lost.turnId, first.boxId]);
   await host.claims(again);
   assert.equal((await world.turn(lost.turnId)).state, "Running");
 });
