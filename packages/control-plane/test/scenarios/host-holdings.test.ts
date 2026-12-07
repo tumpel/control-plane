@@ -214,6 +214,7 @@ test("a Hello that does not name a running turn fails it HostDropped", async (t)
   const offer = await running(world, host);
 
   const back = await world.reconnect(host, { carried: { ...host.carried(), turns: [] } });
+  await world.settle();
   back.quiet();
 
   assert.equal(reasonOf(await world.turn(offer.turnId)), "HostDropped");

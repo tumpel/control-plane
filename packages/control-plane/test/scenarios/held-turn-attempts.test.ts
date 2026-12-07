@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { BoxMemoryLimit, ProblemSchema } from "@tumpel/schemas";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { SETTINGS, World } from "./harness/world.ts";
-import { startBox } from "./signal-fixtures.ts";
+import { mcpPersona, startBox } from "./signal-fixtures.ts";
 
 const BOX = BoxMemoryLimit.DefaultMib;
 const FULL = DEFAULT_USAGE.memoryBudgetMib;
@@ -153,32 +153,49 @@ test("a dispatch answering Offline requeues the held turn and places it on a sec
   const world = await World.open();
   t.after(() => world.close());
   const closing = await world.hostOnline("host-1");
-  const session = await world.startSession({ prompt: "start work", tags: [] });
-  const offer = closing.takeOffer();
-  await closing.claims(offer);
-  await closing.finishes(offer);
-  await closing.dropsIdleBox(offer);
+  const personaId = await mcpPersona(world);
+  const foreman = await startBox(world, closing, personaId, "plan the work", "Auto");
+  await world.subscribe(foreman.session, {
+    prompt: "hand out the next step",
+    goal: "the work is merged",
+    events: ["TurnCompleted"],
+    crewTags: ["crew:x"],
+  });
+  await closing.finishes(foreman.offer);
+  await closing.dropsIdleBox(foreman.offer);
   const taking = await world.hostOnline("host-2");
   closing.report({ memoryHeldMib: FULL });
-  taking.report({ memoryHeldMib: FULL });
   await world.settle();
-  const held = await world.sendTurn(session.sessionId, "continue work");
-
+  const crew = await startBox(world, taking, personaId, "build part one", "Warm", ["crew:x"]);
   closing.report({ memoryHeldMib: 0 });
+  await world.settle();
   closing.close();
   await world.settle();
-  assert.equal(closing.holds("TurnOffer"), false);
-  assert.equal((await world.turn(held.turnId)).state, "Offered");
-  assert.equal(taking.holds("TurnOffer"), false);
+  assert.equal(
+    world.tenantSql().exec("SELECT state FROM sessions WHERE session_id = ?", foreman.session.sessionId).one().state,
+    "Stopped",
+  );
 
-  taking.report({ memoryHeldMib: 0 });
-  await world.settle();
+  await taking.finishes(crew.offer);
+
   assert.equal(closing.holds("TurnOffer"), false);
   const placed = taking.takeOffer();
-  assert.equal(placed.turnId, held.turnId);
-  assert.notEqual(placed.boxId, offer.boxId);
+  assert.equal(placed.sessionId, foreman.session.sessionId);
+  const deliveries = world
+    .tenantSql()
+    .exec(
+      "SELECT turn_id FROM turns WHERE session_id = ? AND turn_id != ?",
+      foreman.session.sessionId,
+      foreman.offer.turnId,
+    )
+    .toArray();
+  assert.deepEqual(
+    deliveries.map(({ turn_id }) => turn_id),
+    [placed.turnId],
+  );
+  assert.notEqual(placed.boxId, foreman.offer.boxId);
   await taking.claims(placed);
-  assert.equal((await world.turn(held.turnId)).state, "Running");
+  assert.equal((await world.turn(placed.turnId)).state, "Running");
 });
 
 test("a dispatch answering Degraded on an Idle session leaves it Idle with the turn held", async (t) => {
