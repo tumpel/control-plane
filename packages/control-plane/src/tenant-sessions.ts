@@ -1929,31 +1929,23 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return this.commitAttempt(tenantId, session, turnId, target, drain, now, queued);
   }
 
-  private queuedStartRow(sessionId: string): SessionRow | null {
+  private queuedStartRow(key: "session_id" | "turn_id", id: string): QueuedAttempt | null {
     const [row] = this.ctx.storage.sql
       .exec<QueuedStartView>(
         `SELECT session_id, turn_id, input, created_at, failure_reason, failure_detail, failed_at
-        FROM queued_starts WHERE session_id = ?`,
-        sessionId,
+        FROM queued_starts WHERE ${key} = ?`,
+        id,
       )
       .toArray();
     if (row === undefined) return null;
     const start: QueuedStart = JSON.parse(row.input);
     const state = row.failed_at === null ? "Stopped" : "Failed";
-    return { ...startRow(row.session_id, start, "", start.boxId, row.created_at), state };
+    return { session: { ...startRow(row.session_id, start, "", start.boxId, row.created_at), state }, start };
   }
 
   private queuedAttempt(turnId: string): QueuedAttempt | null {
-    const [row] = this.ctx.storage.sql
-      .exec<QueuedStartRow>(
-        "SELECT session_id, turn_id, input, created_at FROM queued_starts WHERE turn_id = ? AND failed_at IS NULL",
-        turnId,
-      )
-      .toArray();
-    if (row === undefined) return null;
-    const start: QueuedStart = JSON.parse(row.input);
-    const session = { ...startRow(row.session_id, start, "", start.boxId, row.created_at), state: "Stopped" as const };
-    return { session, start };
+    const queued = this.queuedStartRow("turn_id", turnId);
+    return queued?.session.state === "Stopped" ? queued : null;
   }
 
   private async commitAttempt(
@@ -3358,8 +3350,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     claim: Claim | null = null,
     onRefused: SendRefusedBy = () => undefined,
   ): Promise<Sent> {
+    const draining = await deployDraining(this.env.RELEASES);
     const placed = this.sessionRow(sessionId);
-    const session = placed ?? this.queuedStartRow(sessionId);
+    const session = placed ?? this.queuedStartRow("session_id", sessionId)?.session ?? null;
     if (session === null) return { kind: "NotFound" };
     if (session.state === "Archived") return { kind: "Archived" };
     if (session.state === "Stopping") return { kind: "Stopping" };
@@ -3383,7 +3376,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         : sessionConnectorUses(this.ctx.storage.sql, sessionId);
     const unusable = uses.filter((use) => !use.usable).map((use) => use.name);
     if (unusable.length > 0) return { kind: "ConnectorDisconnected", names: unusable };
-    if (await deployDraining(this.env.RELEASES)) return { kind: "Draining" };
+    if (draining) return { kind: "Draining" };
     if (placed === null) return this.sendQueued(tenantId, sessionId, send, caller, now, claim);
     if (this.inFlightTurns(sessionId).length > 0) return this.sendWaiting(tenantId, session, send, caller, now, claim);
     const home = hosts.find((host) => host.hostId === session.host_id && host.state !== "Revoked");
