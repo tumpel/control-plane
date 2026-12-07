@@ -171,3 +171,23 @@ test("free disk rising by half an allowance to a waiting box's fit threshold off
   await host.reports({}, { diskAvailableMib: 47_628 + 8192 + 8192, diskFloorMib: 47_628 });
   assert.equal(host.takeOffer().turnId, held.turnId);
 });
+
+test("a turn requeued off a revoked host onto a host short of disk is offered once that host's free disk rises by half an allowance to its threshold", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const revoked = await world.online(world.owner, "host-1", { protocolVersion: 44, diskRoom: ROOMY });
+  revoked.quiet();
+  await world.startSession({ prompt: "wait for the claim", tags: [] });
+  const unclaimed = revoked.takeOffer();
+  const diskRoom = { diskAvailableMib: 47_628 + 4096, diskFloorMib: 47_628 };
+  const host = await world.online(world.owner, "host-2", { protocolVersion: 44, diskRoom });
+  host.quiet();
+  for (let beat = 0; beat < 3; beat++) await host.reports({});
+  const revoke = await world.fetch(world.owner, "POST", `/v1/hosts/${revoked.hostId}/revoke`, "{}");
+  assert.equal(revoke.status, 200, await revoke.clone().text());
+  for (let beat = 0; beat < 2; beat++) await host.reports({});
+  assert.equal(host.holds("TurnOffer"), false);
+
+  await host.reports({}, { diskAvailableMib: 47_628 + 8192, diskFloorMib: 47_628 });
+  assert.equal(host.takeOffer().turnId, unclaimed.turnId);
+});
