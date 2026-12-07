@@ -572,7 +572,7 @@ export class Tenant extends TenantConnectors {
   private readonly operations: TenantHandlers = {
     listPersonas: ({ tenantId }) => ({ personas: this.listPersonas(tenantId) }),
     getPersona: ({ tenantId, personaId }) => ({ persona: this.getPersona(tenantId, personaId) }),
-    readPersonaSecretKeys: (input) => ({ read: this.readPersonaSecretKeys(input) }),
+    readPersonaSecretKeys: (input) => ({ read: this.#readPersonaSecretKeys(input) }),
     createPersona: ({ tenantId, persona, now }) => ({ written: this.createPersona(tenantId, persona, now) }),
     updatePersona: ({ tenantId, personaId, persona, now }) => ({
       written: this.patchPersona(tenantId, personaId, persona, now),
@@ -753,7 +753,7 @@ export class Tenant extends TenantConnectors {
         checkStart({
           personaId: trigger.personaId,
           pins: this.listPins(),
-          union: this.readPersonaSecretKeys({ personaId: trigger.personaId }),
+          union: this.#readPersonaSecretKeys({ personaId: trigger.personaId }),
           model: trigger.model,
           operation: "triggers.fire",
           now: input.now,
@@ -1021,7 +1021,7 @@ export class Tenant extends TenantConnectors {
       .all();
   }
 
-  private readPersonaSecretKeys(input: TenantInput<"readPersonaSecretKeys">): PersonaSecretRead {
+  #readPersonaSecretKeys(input: TenantInput<"readPersonaSecretKeys">): PersonaSecretRead {
     if ("secretSetIds" in input) return this.readSecretKeys(input.secretSetIds);
     const persona = this.getPersona(this.tenantName(), input.personaId);
     if (persona === null) return { kind: "PersonaNotFound" };
