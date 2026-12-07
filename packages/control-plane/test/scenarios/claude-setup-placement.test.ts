@@ -199,6 +199,7 @@ test("a sized setup waiting for an eviction fails NoHostOnline when its host rec
   const { claudeSetupId, boxId } = ClaudeSetupSchema.parse(await (await startSetup(world)).json());
   assert.deepEqual(host.take("BoxTeardown"), { type: "BoxTeardown", sessionId: idle.sessionId, boxId: idle.boxId });
   const back = await world.reconnect(host, { protocolVersion: 44 });
+  await world.settle();
   await back.dropsIdleBox(idle);
   back.report({ memoryHeldMib: 0 });
   await back.beats();

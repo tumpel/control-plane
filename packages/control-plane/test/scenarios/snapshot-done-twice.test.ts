@@ -36,7 +36,7 @@ const resentWhileOut = async (world: World, lateReadFails: boolean) => {
   });
   await held.reached;
   const firstRun = world.restartHostChannel(first.hostId);
-  const host = await world.reconnect(first, { connected: "Challenged" });
+  const host = await world.reconnect(first);
   await host.acks(done);
 
   const sql = world.tenantStorage(TENANT_ID).sql;

@@ -32,6 +32,7 @@ test(`a channel ${ChannelProtocol.Version} host that reconnects is welcomed with
   const { host, warm, running } = await holdingTwo(world, ChannelProtocol.Version);
 
   const back = await world.reconnect(host, { carried: { ...host.carried(), turns: [] } });
+  await world.settle();
   back.quiet();
 
   const holds = back.holdsWelcomed() ?? assert.fail("the Welcome carries no holds");
@@ -105,6 +106,7 @@ for (const { when, queued, snapshotFails } of [
     await world.tick(1_000);
 
     const back = await world.reconnect(host);
+    await world.settle();
     back.quiet();
     const hold = back.holdsWelcomed()?.find((each) => each.sessionId === session.sessionId);
     assert.equal(hold?.snapshotCurrent, false);
@@ -114,6 +116,7 @@ for (const { when, queued, snapshotFails } of [
     await back.closesSocket();
     await world.tick(1_000);
     const again = await world.reconnect(back);
+    await world.settle();
     again.quiet();
     assert.equal(again.holdsWelcomed()?.find((each) => each.sessionId === session.sessionId)?.snapshotCurrent, true);
   });
@@ -124,6 +127,7 @@ test(`the first heartbeat after a channel ${ChannelProtocol.Version} Welcome fai
   t.after(() => world.close());
   const { host, warm, running } = await holdingTwo(world, ChannelProtocol.Version);
   const back = await world.reconnect(host, { carried: { ...host.carried(), turns: [] } });
+  await world.settle();
   back.quiet();
 
   await back.beats({ heldTurnIds: [], heldSessionIds: [warm.sessionId] });
@@ -137,6 +141,7 @@ test(`the first heartbeat after a channel ${ChannelProtocol.Version} Welcome fai
   t.after(() => world.close());
   const { host, warm, running } = await holdingTwo(world, ChannelProtocol.Version);
   const back = await world.reconnect(host, { carried: { ...host.carried(), turns: [] } });
+  await world.settle();
   back.quiet();
 
   await back.beats({ heldTurnIds: [], heldSessionIds: [warm.sessionId, running.sessionId] });
@@ -185,6 +190,7 @@ test(`a channel ${ChannelProtocol.Version} Welcome names a cancelled turn the ho
   await host.beats();
 
   const back = await world.reconnect(host, { carried: { ...host.carried(), turns: [] } });
+  await world.settle();
   back.quiet();
 
   const hold = back.holdsWelcomed()?.find(({ sessionId }) => sessionId === running.sessionId);
@@ -216,6 +222,7 @@ test("Welcome sends each unanswered snapshot request, cancel and teardown once",
   let replayed = host;
   for (let reconnect = 0; reconnect < 5; reconnect++) {
     replayed = await world.reconnect(replayed, { carried: unread });
+    await world.settle();
     replayed.quiet();
     const orders = sinceWelcome(replayed).flatMap((frame) =>
       frame.type === "Frame" && ["SnapshotRequest", "TurnCancel", "BoxTeardown"].includes(frame.message.type)
@@ -262,6 +269,7 @@ test("a channel 47 Hello rejects a missing, invalid or regressed receive cursor"
     assert.equal(refused.isWelcomed(), false);
   }
   const back = await world.reconnect(host);
+  await world.settle();
   assert.equal(back.isWelcomed(), true);
   assert.equal(back.carried().received, received);
 });
@@ -274,6 +282,7 @@ test("channel 45 replays a pending snapshot at its original sequence and leaves 
   const snapshot = await host.next("SnapshotRequest");
   const carried = host.carried();
   const back = await world.reconnect(host, { carried: { ...carried, received: carried.received - 1 } });
+  await world.settle();
   back.quiet();
   assert.deepEqual(snapshotFrames(back), [
     { type: "Frame", seq: carried.received, ack: carried.sent, message: snapshot },
@@ -315,6 +324,7 @@ test("an Off box stops after its host reconnects with SnapshotDone unacked", asy
   await world.tick(1_000);
 
   const back = await world.reconnect(host);
+  await world.settle();
   back.quiet();
   assert.deepEqual(
     snapshotFrames(back).map(({ seq, message }) => [seq, message]),
@@ -378,6 +388,7 @@ test("unsolicited BoxGone after Welcome releases an idle box and fails a running
   t.after(() => world.close());
   const { host, warm, running } = await holdingTwo(world, ChannelProtocol.Version);
   const back = await world.reconnect(host);
+  await world.settle();
   back.quiet();
   assert.equal(back.holdsWelcomed()?.length, 2);
 
@@ -555,6 +566,7 @@ test(`a later heartbeat on channel ${ChannelProtocol.Version} fails a turn it le
   t.after(() => world.close());
   const { host, warm, running } = await holdingTwo(world, ChannelProtocol.Version);
   const back = await world.reconnect(host, { carried: { ...host.carried(), turns: [] } });
+  await world.settle();
   back.quiet();
   await back.beats({ heldTurnIds: [running.turnId], heldSessionIds: [warm.sessionId, running.sessionId] });
 
@@ -569,6 +581,7 @@ test(`a channel ${ChannelProtocol.Oldest} host that reconnects gets a Welcome wi
   const { host, running } = await holdingTwo(world, ChannelProtocol.Oldest);
 
   const back = await world.reconnect(host, { carried: { ...host.carried(), turns: [] } });
+  await world.settle();
   back.quiet();
 
   assert.equal(back.welcomedVersion(), ChannelProtocol.Oldest);
@@ -709,6 +722,7 @@ test(`only the host that runs a cancelled turn clears its pending cancel in chan
     /refused BoxGone/,
   );
   const once = await world.reconnect(host);
+  await world.settle();
   once.quiet();
   assert.deepEqual(once.holdsWelcomed()?.find(({ sessionId }) => sessionId === running.sessionId)?.turn, {
     turnId: running.turnId,

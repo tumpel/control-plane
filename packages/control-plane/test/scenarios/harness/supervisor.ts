@@ -95,7 +95,6 @@ export type SupervisorOptions = {
   store: { put(key: string, body: string): Promise<unknown> };
   afterHello?: () => void;
   helloReceived?: number | null;
-  connected?: "Settled" | "Challenged";
 };
 
 const RESULT = '{"type":"result","subtype":"success","is_error":false}';
@@ -120,7 +119,6 @@ export class Supervisor {
   readonly envelopes: ControlEnvelope[] = [];
   private welcomedOn: number | null = null;
   private welcomedHolds: Extract<ControlEnvelope, { type: "Welcome" }>["holds"];
-  private challenged = false;
   private readonly answered = Promise.withResolvers<void>();
   private readonly inbox: ControlMessage[] = [];
   private readonly arrivals: (() => void)[] = [];
@@ -180,16 +178,7 @@ export class Supervisor {
       unacked: [],
       ...options,
     });
-    if (options.connected === "Challenged") {
-      await side.answered.promise;
-      return side;
-    }
-    await until(
-      clock,
-      `the Challenge of host ${hostId}`,
-      () => side.challenged || side.closedWith !== null,
-      (done) => done,
-    );
+    await side.answered.promise;
     return side;
   }
 
@@ -298,7 +287,6 @@ export class Supervisor {
     }
     if (envelope.type === "Frame") this.acknowledged(envelope.ack);
     if (envelope.type === "Challenge") {
-      this.challenged = true;
       this.answered.resolve();
       this.raw({
         type: "Hello",
