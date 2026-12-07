@@ -15,7 +15,7 @@ import { z } from "zod";
 import { CURRENT_RELEASE_KEY, RELEASE_CACHE_MS } from "../../src/releases.ts";
 import { flight } from "./harness/runtime.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
-import { World } from "./harness/world.ts";
+import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
 
 test("a start on a full host waits Queued in queued_starts alone and runs under its ids once a box ends", async (t) => {
   const world = await World.open();
