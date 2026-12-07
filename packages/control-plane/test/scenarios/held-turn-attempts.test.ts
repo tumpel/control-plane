@@ -1,12 +1,19 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BoxMemoryLimit } from "@tumpel/schemas";
+import { BoxMemoryLimit, ProblemSchema } from "@tumpel/schemas";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { SETTINGS, World } from "./harness/world.ts";
 import { startBox } from "./signal-fixtures.ts";
 
 const BOX = BoxMemoryLimit.DefaultMib;
 const FULL = DEFAULT_USAGE.memoryBudgetMib;
+
+const placedOn = (world: World, sessionId: string): unknown => ({
+  ...world.tenantSql().exec("SELECT state, host_id, box_id FROM sessions WHERE session_id = ?", sessionId).one(),
+});
+
+const offerSent = (world: World, turnId: string): unknown =>
+  world.tenantSql().exec("SELECT offer_sent FROM turns WHERE turn_id = ?", turnId).one().offer_sent;
 
 test("two capacity events at once place one held turn once", async (t) => {
   const world = await World.open();
@@ -64,6 +71,7 @@ test("two drains at once with room for one box place one of two held turns", asy
   const held: string[] = [];
   for (const session of sessions) held.push((await world.sendTurn(session.sessionId, "continue work")).turnId);
   assert.equal(host.holds("TurnOffer") || other.holds("TurnOffer"), false);
+  const before = sessions.map((session) => placedOn(world, session.sessionId));
 
   host.report({ memoryBudgetMib: 3 * BOX });
   other.report({ memoryHeldMib: FULL - 1 });
@@ -72,9 +80,14 @@ test("two drains at once with room for one box place one of two held turns", asy
   const offered = host.received("TurnOffer").map((offer) => ("turnId" in offer ? offer.turnId : null));
   assert.equal(offered.length, 1);
   assert.equal(other.holds("TurnOffer"), false);
-  const waiting = held.filter((turnId) => !offered.includes(turnId));
+  const waiting = held.flatMap((turnId, at) => (offered.includes(turnId) ? [] : [at]));
   assert.equal(waiting.length, 1);
-  for (const turnId of waiting) assert.equal((await world.turn(turnId)).state, "Offered");
+  for (const at of waiting) {
+    const turnId = held[at] ?? "";
+    assert.equal((await world.turn(turnId)).state, "Offered");
+    assert.equal(offerSent(world, turnId), 0);
+    assert.deepEqual(placedOn(world, sessions[at]?.sessionId ?? ""), before[at]);
+  }
 });
 
 test("held turns that need an eviction evict one box once and the older turn runs after its BoxGone", async (t) => {
@@ -104,6 +117,7 @@ test("held turns that need an eviction evict one box once and the older turn run
   assert.ok(older !== undefined && younger !== undefined);
   await host.finishes(auto.offer);
   assert.equal(host.holds("TurnOffer"), false);
+  const before = sessions.map((session) => placedOn(world, session.sessionId));
 
   host.report({ memoryHeldMib: 0 });
   other.report({ memoryHeldMib: FULL - 1 });
@@ -112,12 +126,15 @@ test("held turns that need an eviction evict one box once and the older turn run
   const evictions = [...host.received("SnapshotRequest"), ...host.received("BoxTeardown")];
   assert.equal(evictions.length, 1);
   assert.equal((await world.session(auto.session.sessionId)).state, "Stopping");
-  const unsent = (turnId: string): unknown =>
-    world.tenantSql().exec("SELECT offer_sent FROM turns WHERE turn_id = ?", turnId).one().offer_sent;
   for (const turnId of held) {
     assert.equal((await world.turn(turnId)).state, "Offered");
-    assert.equal(unsent(turnId), 0);
+    assert.equal(offerSent(world, turnId), 0);
   }
+  assert.deepEqual(
+    sessions.map((session) => placedOn(world, session.sessionId)),
+    before,
+  );
+  for (const placed of before) assert.equal((placed as { state: string }).state, "Stopped");
   assert.equal(host.holds("TurnOffer") || other.holds("TurnOffer"), false);
 
   if (host.holds("SnapshotRequest")) await host.answersSnapshot(auto.session.sessionId);
@@ -129,7 +146,7 @@ test("held turns that need an eviction evict one box once and the older turn run
   await host.claims(placed);
   assert.equal((await world.turn(older)).state, "Running");
   assert.equal((await world.turn(younger)).state, "Offered");
-  assert.equal(unsent(younger), 0);
+  assert.equal(offerSent(world, younger), 0);
 });
 
 test("a dispatch answering Offline requeues the held turn and places it on a second host in the same drain", async (t) => {
@@ -155,7 +172,8 @@ test("a dispatch answering Offline requeues the held turn and places it on a sec
   assert.equal(taking.holds("TurnOffer"), false);
 
   taking.report({ memoryHeldMib: 0 });
-  await taking.arrives("TurnOffer");
+  await world.settle();
+  assert.equal(closing.holds("TurnOffer"), false);
   const placed = taking.takeOffer();
   assert.equal(placed.turnId, held.turnId);
   assert.notEqual(placed.boxId, offer.boxId);
@@ -182,5 +200,40 @@ test("a dispatch answering Degraded on an Idle session leaves it Idle with the t
     { ...sql.exec("SELECT state, offer_sent FROM turns WHERE turn_id = ?", queued.turnId).one() },
     { state: "Offered", offer_sent: 0 },
   );
+  assert.equal(host.holds("TurnOffer"), false);
+});
+
+test("a start on a host whose only room is a stopping box is refused as on main and is not offered", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const session = await world.startSession({ prompt: "start work", tags: [] });
+  const first = host.takeOffer();
+  await host.claims(first);
+  await host.finishes(first);
+  await host.dropsIdleBox(first);
+  const warm = await startBox(world, host, session.personaId, "hold the only box", "Warm");
+  await host.finishes(warm.offer);
+  host.report({ memoryBudgetMib: BOX });
+  await world.settle();
+  const stopped = await world.fetch(world.owner, "POST", `/v1/sessions/${warm.session.sessionId}/stop`);
+  assert.equal(stopped.status, 200, await stopped.clone().text());
+  assert.equal((await world.session(warm.session.sessionId)).state, "Stopping");
+
+  const started = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/sessions",
+    JSON.stringify({
+      personaId: session.personaId,
+      repository: "https://github.com/acme/app",
+      model: "opus",
+      prompt: "start more work",
+    }),
+  );
+  await world.settle();
+
+  assert.equal(started.status, 409, await started.clone().text());
+  assert.equal(ProblemSchema.parse(await started.json()).code, "PoolExhausted");
   assert.equal(host.holds("TurnOffer"), false);
 });

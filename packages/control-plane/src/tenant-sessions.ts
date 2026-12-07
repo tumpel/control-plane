@@ -1497,11 +1497,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return rowsWritten === 0 ? null : this.fold(session.harness, turn, true);
     });
     if (prompt === null) return;
-    const offer = await this.composeOffer(tenantId, session, turn, prompt);
-    if (offer === null) return;
-    const refused = this.reportRefusesOffer(session.host_id);
-    if (refused !== null) return this.sendSettled(tenantId, turn.turn_id, session.host_id, session.box_id, refused);
-    await this.dispatchOffer(tenantId, turn.turn_id, session.host_id, offer);
+    const sent = await this.deliver(tenantId, session, turn, prompt);
+    if (sent !== null) await this.sendSettled(tenantId, turn.turn_id, session.host_id, session.box_id, sent);
   }
 
   private async deliver(
@@ -1512,24 +1509,21 @@ export abstract class TenantSessions extends DurableObject<Env> {
   ): Promise<OfferSent | Error | null> {
     const offer = await this.composeOffer(tenantId, session, turn, prompt);
     if (offer === null) return null;
-    return (
-      this.reportRefusesOffer(session.host_id) ??
-      this.sendOffer(turn.turn_id, session.host_id, offer).catch((error: unknown) => errorOf(error))
-    );
+    return this.reportRefusesOffer(session.host_id) ?? this.sendOffer(turn.turn_id, session.host_id, offer);
   }
 
   private async dispatchOffer(tenantId: string, turnId: string, hostId: string, offer: StoredTurnOffer): Promise<void> {
-    const sent = await this.sendOffer(turnId, hostId, offer).catch((error: unknown) => errorOf(error));
-    await this.sendSettled(tenantId, turnId, hostId, offer.boxId, sent);
+    await this.sendSettled(tenantId, turnId, hostId, offer.boxId, await this.sendOffer(turnId, hostId, offer));
   }
 
-  private sendOffer(turnId: string, hostId: string, offer: StoredTurnOffer): Promise<OfferSent> {
+  private sendOffer(turnId: string, hostId: string, offer: StoredTurnOffer): Promise<OfferSent | Error> {
     this.dispatchingOffers.add(turnId);
     return this.host(hostId)
       .send(offer)
       .finally(() => {
         this.dispatchingOffers.delete(turnId);
-      });
+      })
+      .catch((error: unknown) => errorOf(error));
   }
 
   private async dispatchAttempt(
@@ -1681,13 +1675,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return started.at;
   }
 
-  private async runQueued(
-    tenantId: string,
-    turnId: string,
-    drain: Drain = newDrain(),
-    attempts: number = DISPATCH_ATTEMPTS,
-  ): Promise<void> {
-    for (let attempt = 0; attempt < attempts; attempt++) {
+  private async runQueued(tenantId: string, turnId: string, drain: Drain = newDrain()): Promise<void> {
+    for (let attempt = 0; attempt < DISPATCH_ATTEMPTS; attempt++) {
       if ((await this.attempt(tenantId, turnId, drain)) !== "Requeued") return;
     }
   }
@@ -1724,7 +1713,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return null;
     }
     const place = (candidates: HostRecord[]) =>
-      placeSession(candidates, usages, image.image, () => boxSizeOf(session), held);
+      placeSession(
+        candidates,
+        usages,
+        image.image,
+        () => boxSizeOf(session),
+        held,
+        held.filter((each) => each.stopping),
+      );
     const open = hosts.filter((host) => !drain.refused.has(host.hostId));
     const stays = place(open.filter((host) => host.hostId === session.host_id && host.state === "Online"));
     const placement = stays.kind === "Placed" && stays.evict.length === 0 ? stays : place(open);
@@ -1970,8 +1966,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (!(sent instanceof Error)) return true;
       return turn.state === "Offered" && turn.offer_sent === 1 && turn.host_id === hostId && turn.box_id === boxId;
     };
-    if (!settles()) return;
-    const host = await this.hostName(tenantId, hostId);
+    const host = (await hostOf(this.env.DB, tenantId, hostId))?.name ?? hostId;
     if (!settles()) return;
     const [reason, detail] = undelivered(host, sent);
     await this.failTurn(tenantId, turnId, reason, detail, iso(Date.now()));
