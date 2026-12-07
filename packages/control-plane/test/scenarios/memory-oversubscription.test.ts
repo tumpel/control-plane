@@ -113,7 +113,7 @@ const patchRequest = (world: World, hostId: string, memoryOversubscriptionPercen
     body: JSON.stringify({ memoryOversubscriptionPercent }),
   });
 
-const heldOnFullHost = async (t: TestContext, percent: number, memoryHeldMib: number) => {
+const heldOnFullHost = async (t: TestContext, percent: number, memoryHeldMib: number, crew = false) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", { protocolVersion: 43 });
@@ -128,6 +128,11 @@ const heldOnFullHost = async (t: TestContext, percent: number, memoryHeldMib: nu
   const worker = await startBox(world, host, personaId, "start work", "Auto");
   await host.finishes(worker.offer);
   await host.dropsIdleBox(worker.offer);
+  const cold = crew ? await startBox(world, host, personaId, "wait for room", "Auto", ["crew:x"]) : null;
+  if (cold !== null) {
+    await host.finishes(cold.offer);
+    await host.dropsIdleBox(cold.offer);
+  }
   host.report({ memoryHeldMib });
   await world.settle();
   const sent = await world.fetch(
@@ -139,7 +144,7 @@ const heldOnFullHost = async (t: TestContext, percent: number, memoryHeldMib: nu
   assert.equal(sent.status, 200, await sent.clone().text());
   const held = TurnSchema.parse(await sent.json());
   assert.equal(host.holds("TurnOffer"), false);
-  return { world, host, personaId, held, worker };
+  return { world, host, personaId, held, worker, cold };
 };
 
 test("a v43 host admits a 4096 MiB box with 34816 of 36130 MiB held", async (t) => {
@@ -156,26 +161,25 @@ test("a v42 host queues a 4096 MiB box with 34816 of 36130 MiB held against its 
 });
 
 test("a disk percentage raise appends nothing, and only a raise of a v43 host's memory percentage appends CapacityAvailable and offers the held turn at the next unchanged heartbeat", async (t) => {
-  const { world, host, personaId, held, worker } = await heldOnFullHost(t, 10, 33000);
+  const { world, host, held, worker, cold } = await heldOnFullHost(t, 10, 33000, true);
+  assert.ok(cold);
   await world.subscribe(worker.session, {
     prompt: "Continue the work",
     goal: "Land the work",
     events: ["StartRefused", "CapacityAvailable"],
     crewTags: ["crew:x"],
   });
+  host.report({ memoryAvailableMib: 4095 });
+  await world.settle();
   const refused = await world.fetch(
     world.owner,
     "POST",
-    "/v1/sessions",
-    JSON.stringify({
-      personaId,
-      repository: "https://github.com/acme/app",
-      model: "opus",
-      prompt: "build part two",
-      tags: ["crew:x"],
-    }),
+    `/v1/sessions/${cold.session.sessionId}/turns`,
+    JSON.stringify({ prompt: "build part two" }),
   );
   assert.equal(ProblemSchema.parse(await refused.json()).code, "PoolExhausted");
+  host.report({ memoryAvailableMib: DEFAULT_USAGE.memoryAvailableMib });
+  await world.settle();
   const patch = (memoryOversubscriptionPercent: number) =>
     world.fetch(world.owner, "PATCH", `/v1/hosts/${host.hostId}`, JSON.stringify({ memoryOversubscriptionPercent }));
   const signals = async () => {
