@@ -49,7 +49,7 @@ test("a resumed turn requeued onto the same host rejects a claim for its old box
   assert.equal((await world.turn(turnId)).state, "Completed");
 });
 
-test("a late claim for an undelivered turn leaves its warm box available for the next turn", async (t) => {
+test("a send that throws after delivery leaves the attempt standing, so the host's claim runs the turn on its warm box", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -70,24 +70,13 @@ test("a late claim for an undelivered turn leaves its warm box available for the
     { times: 1 },
   );
   const { turnId } = await world.sendTurn(session.sessionId, "continue work");
-  const late = host.takeOffer();
-  assert.equal(late.turnId, turnId);
-  assert.equal(late.boxId, first.boxId);
-  const failed = await world.turn(turnId);
-  assert.equal(failed.state, "Failed");
-  assert.equal(failed.reason, "Undelivered");
-  assert.equal((await world.session(session.sessionId)).state, "Idle");
-
-  host.send({ type: "TurnClaim", turnId, boxId: late.boxId });
-  assert.deepEqual(await host.next("TurnWithdrawn"), { type: "TurnWithdrawn", turnId });
-  assert.equal(host.holds("BoxDiscard"), false);
-
-  const next = await world.sendTurn(session.sessionId, "keep working on the warm box");
   const offer = host.takeOffer();
-  assert.equal(offer.turnId, next.turnId);
-  assert.equal(offer.boxId, first.boxId);
+  assert.deepEqual([offer.turnId, offer.boxId], [turnId, first.boxId]);
+  assert.equal((await world.turn(turnId)).state, "Offered");
+
   await host.claims(offer);
-  assert.equal((await world.turn(next.turnId)).state, "Running");
+  assert.equal((await world.turn(turnId)).state, "Running");
+  assert.equal(host.holds("TurnWithdrawn"), false);
 });
 
 test("a reconnect withdraws the unacked offer for a held turn", async (t) => {
