@@ -49,9 +49,9 @@ import { meteredState } from "./metered-state.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
 import type { WriteRateRefusal } from "./rate-limit.ts";
 import {
+  legacySetsDetail,
   type MemberUpdate,
   memberWith,
-  type PersonaSecretFields,
   type PersonaSecretRead,
   type PlannedMember,
   planUpdate,
@@ -572,6 +572,7 @@ export class Tenant extends TenantConnectors {
   private readonly operations: TenantHandlers = {
     listPersonas: ({ tenantId }) => ({ personas: this.listPersonas(tenantId) }),
     getPersona: ({ tenantId, personaId }) => ({ persona: this.getPersona(tenantId, personaId) }),
+    readPersonaSecretKeys: (input) => ({ read: this.readPersonaSecretKeys(input) }),
     createPersona: ({ tenantId, persona, now }) => ({ written: this.createPersona(tenantId, persona, now) }),
     updatePersona: ({ tenantId, personaId, persona, now }) => ({
       written: this.patchPersona(tenantId, personaId, persona, now),
@@ -751,9 +752,8 @@ export class Tenant extends TenantConnectors {
       fired: await this.triggerFired(input, (trigger) =>
         checkStart({
           personaId: trigger.personaId,
-          persona: this.getPersona(input.tenantId, trigger.personaId),
           pins: this.listPins(),
-          secretKeys: () => this.secretUnionKeys(this.personaSecretSets(trigger.personaId)),
+          union: this.readPersonaSecretKeys({ personaId: trigger.personaId }),
           model: trigger.model,
           operation: "triggers.fire",
           now: input.now,
@@ -925,7 +925,7 @@ export class Tenant extends TenantConnectors {
       );
       this.insertPersona(
         tenantId,
-        uuidV4(),
+        crypto.randomUUID(),
         {
           ...DEFAULT_PERSONA,
           secretSetIds: [secretSetId],
@@ -1021,17 +1021,15 @@ export class Tenant extends TenantConnectors {
       .all();
   }
 
-  async readPersonaSecretKeys(
-    input: { secretSetIds: string[] } | { personaId: string; fields: PersonaSecretFields },
-  ): Promise<PersonaSecretRead> {
-    await this.opened;
+  private readPersonaSecretKeys(input: TenantInput<"readPersonaSecretKeys">): PersonaSecretRead {
     if ("secretSetIds" in input) return this.readSecretKeys(input.secretSetIds);
     const persona = this.getPersona(this.tenantName(), input.personaId);
     if (persona === null) return { kind: "PersonaNotFound" };
-    const ids = secretSetIdsOf(persona.secretSetIds, input.fields);
-    return ids === "SecretSetIdsRequired"
-      ? { kind: ids, detail: this.legacySetRefusal(persona).detail }
-      : this.readSecretKeys(ids);
+    const ids = secretSetIdsOf(persona.secretSetIds, input.fields ?? {});
+    if (ids === "SecretSetIdsRequired") return { kind: ids, detail: this.legacySetRefusal(persona).detail };
+    const union = this.readSecretKeys(ids);
+    const { name, harness } = persona;
+    return union.kind === "Resolved" ? { ...union, persona: { name, harness } } : union;
   }
 
   private readSecretKeys(ids: string[]): PersonaSecretRead {
@@ -1041,13 +1039,11 @@ export class Tenant extends TenantConnectors {
   }
 
   private legacySetRefusal(persona: StoredPersona): PersonaWriteRefusal & { reason: "SecretSetIdsRequired" } {
-    const names = this.personaSecretSets(persona.personaId)
-      .map(({ name }) => name)
-      .join(", ");
+    const names = this.personaSecretSets(persona.personaId).map(({ name }) => name);
     return {
       ok: false,
       reason: "SecretSetIdsRequired",
-      detail: `Persona "${persona.name}" lists ${names}.`,
+      detail: legacySetsDetail(persona.name, names),
     };
   }
 
@@ -1099,7 +1095,7 @@ export class Tenant extends TenantConnectors {
     persona: PersonaWrite,
     now: number,
   ): TenantResult<"createPersona">["written"] {
-    const personaId = uuidV4();
+    const personaId = crypto.randomUUID();
     const written = uniquely(() =>
       this.ctx.storage.transactionSync(() => {
         const union = this.secretUnion(this.namedSets(persona.secretSetIds));

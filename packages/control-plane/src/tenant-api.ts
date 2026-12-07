@@ -139,6 +139,9 @@ import {
   PatchSessionTagsResultSchema,
   PauseSubscriptionInputSchema,
   PauseSubscriptionResultSchema,
+  PersonaPatchChangeSchema,
+  PersonaSecretLimit,
+  PersonaWriteRefusedSchema,
   PinInputSchema,
   PinResultSchema,
   PrepareClaudeSetupInputSchema,
@@ -163,6 +166,9 @@ import {
   ResumeSubscriptionResultSchema,
   RunningTurnsByHostInputSchema,
   RunningTurnsByHostResultSchema,
+  SecretSetSchema,
+  SecretSetUnionRefusedSchema,
+  SecretSetUnreadableSchema,
   SendTurnInputSchema,
   SendTurnResultSchema,
   ServeConnectorTokenInputSchema,
@@ -193,6 +199,7 @@ import {
   SteerTurnResultSchema,
   StopSessionInputSchema,
   StopSessionResultSchema,
+  StoredPersonaSchema,
   SubmitClaudeSetupCodeInputSchema,
   SubmitClaudeSetupCodeResultSchema,
   SupervisorUpdateInputSchema,
@@ -223,9 +230,35 @@ import {
 import { z } from "zod";
 import { problem } from "./http.ts";
 
+const SecretSetIdsSchema = StoredPersonaSchema.shape.secretSetIds.or(z.tuple([]));
+
 export const TENANT_OPERATIONS = {
   listPersonas: { input: ListPersonasInputSchema, result: ListPersonasResultSchema },
   getPersona: { input: GetPersonaInputSchema, result: GetPersonaResultSchema },
+  readPersonaSecretKeys: {
+    input: z.union([
+      GetPersonaInputSchema.pick({ personaId: true }).extend({
+        fields: PersonaPatchChangeSchema.pick({ secretSetId: true, secretSetIds: true }).optional(),
+      }),
+      z.object({ secretSetIds: SecretSetIdsSchema }),
+    ]),
+    result: z.object({
+      read: z.discriminatedUnion("kind", [
+        z.object({
+          kind: z.literal("Resolved"),
+          members: SecretSetSchema.shape.keys.element.array().max(PersonaSecretLimit.UnionMembers),
+          names: SecretSetSchema.shape.name.array(),
+          secretSetIds: SecretSetIdsSchema,
+          persona: StoredPersonaSchema.pick({ name: true, harness: true }).optional(),
+        }),
+        SecretSetUnreadableSchema,
+        SecretSetUnionRefusedSchema,
+        z.object({ kind: z.literal("SecretSetIdsRequired"), detail: PersonaWriteRefusedSchema.shape.detail }),
+        z.object({ kind: z.literal("SetNotFound"), secretSetId: SecretSetSchema.shape.secretSetId }),
+        z.object({ kind: z.literal("PersonaNotFound") }),
+      ]),
+    }),
+  },
   createPersona: { input: CreatePersonaInputSchema, result: CreatePersonaResultSchema },
   updatePersona: { input: UpdatePersonaInputSchema, result: UpdatePersonaResultSchema },
   patchPersona: { input: PatchPersonaInputSchema, result: PatchPersonaResultSchema },

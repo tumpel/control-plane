@@ -33,7 +33,6 @@ import {
   type TurnSendSchema,
 } from "@tumpel/schemas";
 import { and, eq, inArray, ne, or, sql as query } from "drizzle-orm";
-import { v4 as uuidV4 } from "uuid";
 import type { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import { boundedTo, turnFailureDetail } from "./bounded-detail.ts";
@@ -3974,7 +3973,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return { kind: "Withdrawn" };
     }
     const handover = {
-      credentialHandoverId: uuidV4(),
+      credentialHandoverId: crypto.randomUUID(),
       turnId,
       hostId,
       variableNames: variables.map((variable) => variable.name),

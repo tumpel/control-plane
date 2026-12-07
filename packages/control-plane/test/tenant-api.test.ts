@@ -75,14 +75,14 @@ test("an input that fails its schema is refused as invalid", async () => {
   assert.equal(resets, 0);
 });
 
-test("the client turns a refusal from a stale instance into a retryable skew", async () => {
+test("the persona secret read turns a refusal from a stale tenant into a retryable skew", async () => {
   const stale = tenantApi(
-    { getByName: () => ({ handle: async () => ({ refusal: "TenantOperationUnknown", operation: "getPersona" }) }) },
+    { getByName: () => ({ handle: async ({ operation }) => ({ refusal: "TenantOperationUnknown", operation }) }) },
     "t1",
   );
-  await assert.rejects(stale.call("getPersona", { tenantId: "t1", personaId: "p1" }), TenantSkew);
+  await assert.rejects(stale.call("readPersonaSecretKeys", { personaId: "p1" }), TenantSkew);
   const answered = await stale
-    .call("getPersona", { tenantId: "t1", personaId: "p1" })
+    .call("readPersonaSecretKeys", { personaId: "p1" })
     .then(() => assert.fail("a stale instance served the call"), tenantSkewed);
   assert.equal(answered.status, 503);
   assert.equal(answered.headers.get("retry-after"), "30");

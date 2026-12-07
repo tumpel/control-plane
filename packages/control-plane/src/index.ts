@@ -676,11 +676,9 @@ const readPersonaKeys = async (
   fields: PersonaSecretFields,
   current?: StoredPersona,
 ): Promise<Parsed<Extract<PersonaSecretKeys, { kind: "Resolved" }>>> => {
-  const tenant = env.TENANT.getByName(caller.tenantId);
-  const union = await tenant.readPersonaSecretKeys(
-    current === undefined
-      ? { secretSetIds: fields.secretSetIds ?? (fields.secretSetId === undefined ? [] : [fields.secretSetId]) }
-      : { personaId: current.personaId, fields },
+  const { read: union } = await tenantApi(env.TENANT, caller.tenantId).call(
+    "readPersonaSecretKeys",
+    current === undefined ? { secretSetIds: secretSetIdsOf([], fields) } : { personaId: current.personaId, fields },
   );
   if (union.kind === "Resolved") return { ok: true, value: union };
   if (union.kind === "SetNotFound") return { ok: false, response: unknownSecretSet(union.secretSetId) };

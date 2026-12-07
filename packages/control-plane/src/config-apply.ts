@@ -348,7 +348,7 @@ export const planConfig = async (body: PlanRequest, env: Env, caller: Caller): P
     },
     live.value,
   );
-  if (!planned.ok) return refusedPlan(env, caller, planned, "Plan");
+  if (!planned.ok) return refusedPlan(planned, "Plan");
   return json(ConfigPlanSchema.parse({ changes: planned.steps.map(changeOf) }));
 };
 
@@ -366,21 +366,11 @@ const configPersonaConflict = (
         : "Update the persona's secret sets or their members, then apply again",
   });
 
-const refusedPlan = async (
-  env: Env,
-  caller: Caller,
-  planned: Extract<Planned, { ok: false }>,
-  action: "Plan" | "Apply",
-): Promise<Response> => {
+const refusedPlan = (planned: Extract<Planned, { ok: false }>, action: "Plan" | "Apply"): Response => {
   if ("problems" in planned) return stopped(planned.problems);
-  const union = await env.TENANT.getByName(caller.tenantId).readPersonaSecretKeys({
-    personaId: planned.personaId,
-    fields: { secretSetId: planned.secretSetId },
-  });
-  const detail = union.kind === "SecretSetIdsRequired" ? union.detail : "The persona changed during planning.";
   return action === "Plan"
-    ? stopped([`${detail} Send secretSetNames with the whole list.`])
-    : configPersonaConflict(detail, "SecretSetIdsRequired");
+    ? stopped([`${planned.detail} Send secretSetNames with the whole list.`])
+    : configPersonaConflict(planned.detail, "SecretSetIdsRequired");
 };
 
 const committed = (applied: ConfigApplied): Response | null => {
@@ -416,7 +406,7 @@ export const applyConfig = async (body: ApplyRequest, env: Env, caller: Caller):
     { config: body.config, files, expiryValues: body.expiryValues, secretEnvs: new Set(values.keys()) },
     live.value,
   );
-  if (!planned.ok) return refusedPlan(env, caller, planned, "Apply");
+  if (!planned.ok) return refusedPlan(planned, "Apply");
   const missing = missingValues(planned.steps, values);
   if (missing.length > 0) return stopped(missing);
   const touchesTriggers = planned.steps.some((step) => TRIGGER_STEPS.includes(step.kind));

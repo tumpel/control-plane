@@ -10,6 +10,7 @@ import {
 import type { z } from "zod";
 import { REPOSITORY_TOKEN } from "./github.ts";
 import { issues, type Problem } from "./http.ts";
+import type { TenantInput, TenantResult } from "./tenant-api.ts";
 
 export type MemberRow = {
   name: string;
@@ -125,27 +126,29 @@ export const keyPrefixMismatch = (
   return null;
 };
 
-export type PersonaSecretFields = { secretSetId?: string; secretSetIds?: string[] };
+export type PersonaSecretFields = NonNullable<
+  Extract<TenantInput<"readPersonaSecretKeys">, { personaId: string }>["fields"]
+>;
 
-export const secretSetIdsOf = (
+export function secretSetIdsOf(currentIds: [], fields: PersonaSecretFields): string[];
+export function secretSetIdsOf(currentIds: string[], fields: PersonaSecretFields): string[] | "SecretSetIdsRequired";
+export function secretSetIdsOf(
   currentIds: string[],
   { secretSetId, secretSetIds }: PersonaSecretFields,
-): string[] | "SecretSetIdsRequired" => {
+): string[] | "SecretSetIdsRequired" {
   if (secretSetIds !== undefined) return secretSetIds;
   if (secretSetId === undefined) return currentIds;
   return currentIds.length > 1 ? "SecretSetIdsRequired" : [secretSetId];
-};
+}
 
-export type PersonaSecretKeys =
-  | { kind: "Resolved"; members: SecretKey[]; names: string[]; secretSetIds: string[] }
-  | UnreadableSecretSet
-  | SecretSetUnionRefused;
+export const legacySetsDetail = (personaName: string, setNames: readonly string[]): string =>
+  `Persona "${personaName}" lists ${setNames.join(", ")}.`;
 
-export type PersonaSecretRead =
-  | PersonaSecretKeys
-  | { kind: "SecretSetIdsRequired"; detail: string }
-  | { kind: "SetNotFound"; secretSetId: string }
-  | { kind: "PersonaNotFound" };
+export type PersonaSecretRead = TenantResult<"readPersonaSecretKeys">["read"];
+export type PersonaSecretKeys = Extract<
+  PersonaSecretRead,
+  { kind: "Resolved" | "Unreadable" | "SecretSetUnionRefused" }
+>;
 
 export type SecretSetUnionRefused = z.infer<typeof SecretSetUnionRefusedSchema>;
 export type SecretSetBinding = { secretSetId: string; name: string };
