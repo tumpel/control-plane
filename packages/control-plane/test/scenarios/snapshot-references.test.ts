@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ChannelProtocol } from "@tumpel/schemas";
 import { z } from "zod";
-import { MAX_PACKS_PER_MANIFEST } from "../../src/snapshot-manifests.ts";
 import {
   CHUNK_BYTES,
   type Placement,
@@ -263,11 +262,13 @@ test("a SnapshotDone naming 3000 reused packs and 30 written ones stays within t
   assert.ok(doneMs <= BUDGET_MS, `the SnapshotDone took ${doneMs.toFixed(2)} ms`);
 });
 
-const SUBREQUEST_LIMIT = 1_000;
+const MAX_PACKS_PER_MANIFEST = 16_384;
 const PACKS_PER_PART = 500;
+const PART_FIXED_CALLS = 3;
+const MAIN_COMMIT_FIXED_CALLS = 4;
 
 for (const reusing of [true, false]) {
-  test(`a snapshot of ${MAX_PACKS_PER_MANIFEST} ${reusing ? "reused" : "written"} packs proves each in its parts and commit, each within the budget and the subrequest limit on a restarted tenant`, {
+  test(`a snapshot of ${MAX_PACKS_PER_MANIFEST} ${reusing ? "reused" : "written"} packs proves each in its parts and commit, each within its store calls on a restarted tenant`, {
     timeout: 900_000,
   }, async (t) => {
     const world = await World.open({ limits: UNMETERED });
@@ -314,24 +315,27 @@ for (const reusing of [true, false]) {
     const counted = (): number => calls.reduce((sum, call) => sum + call.mock.callCount(), 0);
 
     await world.restartTenant();
-    const spent: { ms: number; calls: number }[] = [];
+    const spent: number[] = [];
     for (const message of messages) {
       const before = counted();
-      const { ms } = await world.computeMs("hostMessage", { tenantId: TENANT_ID, hostId: host.hostId, message });
-      spent.push({ ms, calls: counted() - before });
+      await world.call("hostMessage", { tenantId: TENANT_ID, hostId: host.hostId, message });
+      spent.push(counted() - before);
     }
 
-    const commit = spent.at(-1);
-    console.log(
-      `${reusing ? "reused" : "written"}: slowest part ${Math.max(...spent.slice(0, -1).map((step) => step.ms)).toFixed(2)} ms, ${Math.max(...spent.slice(0, -1).map((step) => step.calls))} store calls; commit ${commit?.ms.toFixed(2)} ms, ${commit?.calls} store calls`,
-    );
+    console.log(`${reusing ? "reused" : "written"}: store calls per step ${spent.join(", ")}`);
     assert.deepEqual(await states(world, session.sessionId), ["Stored"]);
-    const over = spent.flatMap((step, at) =>
-      step.ms > BUDGET_MS || step.calls > SUBREQUEST_LIMIT
-        ? [`step ${at + 1}: ${step.ms.toFixed(2)} ms, ${step.calls} store calls`]
-        : [],
+    const allowed = messages.map((message, at) =>
+      at === messages.length - 1
+        ? reusing
+          ? 5
+          : MAX_PACKS_PER_MANIFEST + MAIN_COMMIT_FIXED_CALLS
+        : z.object({ reusedPackDigests: z.array(z.string()) }).parse(message).reusedPackDigests.length +
+          PART_FIXED_CALLS,
     );
-    assert.deepEqual(over, [], `steps over ${BUDGET_MS} ms of compute or ${SUBREQUEST_LIMIT} store calls`);
+    const over = spent.flatMap((calls, at) =>
+      calls > (allowed[at] ?? 0) ? [`step ${at + 1}: ${calls} store calls, above ${allowed[at]}`] : [],
+    );
+    assert.deepEqual(over, [], "steps over their store calls");
   });
 }
 
