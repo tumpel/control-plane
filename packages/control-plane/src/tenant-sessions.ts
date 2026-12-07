@@ -1050,11 +1050,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private latestTurn(sessionId: string, state: string | null): TurnRow | null {
     const [row] = this.ctx.storage.sql
       .exec<TurnRow>(
-        `${TURN_SELECT} AS v WHERE v.session_id = ?1 AND (?2 IS NULL OR v.state = ?2) AND ${NOT_FOLDED("v")}
+        `SELECT v.* FROM (${TURN_SELECT}) AS v JOIN turns AS q ON q.turn_id = v.turn_id
+        WHERE v.session_id = ?1 AND (?2 IS NULL OR v.state = ?2) AND ${NOT_FOLDED("v")}
         AND NOT (v.state IN ('Offered', 'Running') AND EXISTS (
           SELECT 1 FROM turns AS older WHERE older.session_id = v.session_id AND older.state IN ('Offered', 'Running')
-          AND (older.created_at, older.turn_id) < (v.created_at, v.turn_id)))
-        ORDER BY v.created_at DESC, v.turn_id DESC LIMIT 1`,
+          AND (older.created_at, older.rowid) < (q.created_at, q.rowid)))
+        ORDER BY q.created_at DESC, q.rowid DESC LIMIT 1`,
         sessionId,
         state,
       )
