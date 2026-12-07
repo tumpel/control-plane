@@ -72,18 +72,74 @@ test("a plan limit resends the same prompt and model at the reset after a Tenant
   assert.equal((await failure(world, first.turnId)).resendAt, undefined);
 });
 
-for (const action of ["stop", "archive", "delete", "send"] as const) {
-  test(`${action} cancels the pending plan-limit resend`, async (t) => {
+test("a resend restores the session after retention Off tears down its box", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
+  const { sessionId } = await world.startSession({ prompt: "finish after the reset", tags: [], boxRetention: "Off" });
+  const first = host.takeOffer();
+  await host.claims(first);
+  const reset = Date.now() + MINUTE;
+  await planLimit(host, first, reset);
+  await host.answersSnapshot(sessionId);
+  assert.equal((await host.next("BoxTeardown")).boxId, first.boxId);
+  await host.dropsIdleBox(first);
+  assert.equal((await world.session(sessionId)).state, "Stopped");
+  assert.equal((await failure(world, first.turnId)).resendAt, new Date(reset).toISOString());
+
+  await world.tick(reset - Date.now() - 1);
+  assert.equal(await world.alarmStep(), false);
+  await world.tick(1);
+  assert.ok(await world.alarmStep());
+  const resent = await host.next("TurnOffer");
+  assert.equal(resent.sessionId, sessionId);
+  assert.notEqual(resent.boxId, first.boxId);
+  assert.equal(resent.snapshots?.length, 1);
+  assert.equal(resent.prompt, first.prompt);
+  assert.equal((await world.turn(resent.turnId)).createdAt, reset);
+});
+
+test("a plan limit with a reset at or before the failure has no pending resend", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
+  for (const offset of [-MINUTE, 0]) {
+    const { sessionId } = await world.startSession({ prompt: "report the old reset", tags: [] });
+    const turn = host.takeOffer();
+    await host.claims(turn);
+    await planLimit(host, turn, Date.now() + offset);
+    await host.answersSnapshot(sessionId);
+    const result = await failure(world, turn.turnId);
+    assert.equal(result.reason, "PlanLimitReached");
+    assert.equal(result.resendAt, undefined);
+  }
+  assert.equal(await world.alarmStep(), false);
+  assert.equal(host.received("TurnOffer").length, 0);
+});
+
+for (const [action, boxRetention] of [
+  ["stop", "Auto"],
+  ["stop", "Off"],
+  ["archive", "Auto"],
+  ["delete", "Auto"],
+  ["send", "Auto"],
+] as const) {
+  test(`${action} cancels the pending plan-limit resend with box retention ${boxRetention}`, async (t) => {
     const world = await World.open({ limits: UNMETERED });
     t.after(() => world.close());
     const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
     host.quiet();
-    const { sessionId } = await world.startSession({ prompt: "waiting for a reset", tags: [] });
+    const { sessionId } = await world.startSession({ prompt: "waiting for a reset", tags: [], boxRetention });
     const first = host.takeOffer();
     await host.claims(first);
     const reset = Date.now() + HOUR;
     await planLimit(host, first, reset);
     await host.answersSnapshot(sessionId);
+    if (boxRetention === "Off") {
+      assert.equal((await host.next("BoxTeardown")).boxId, first.boxId);
+      await host.dropsIdleBox(first);
+      assert.equal((await world.session(sessionId)).state, "Stopped");
+    }
     assert.equal((await failure(world, first.turnId)).resendAt, new Date(reset).toISOString());
 
     if (action === "send") {
@@ -105,6 +161,7 @@ for (const action of ["stop", "archive", "delete", "send"] as const) {
       for (let steps = 0; await world.alarmStep(); steps += 1) assert.ok(steps < 10);
     }
     await world.tick(reset - Date.now());
+    assert.equal(await world.alarmStep(), action === "stop" || action === "send");
     assert.equal(await world.alarmStep(), false);
     assert.equal(host.received("TurnOffer").length, 0);
   });
@@ -152,6 +209,83 @@ test("pack cleanup runs at its own delay while a plan-limit resend waits for its
   assert.equal(resent.sessionId, waiting.sessionId);
   assert.equal(resent.prompt, limited.prompt);
   assert.equal((await world.turn(resent.turnId)).createdAt, reset);
+});
+
+test("a cleanup fault leaves the next resend armed", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
+  const released = await world.startSession({ prompt: "release a snapshot", tags: [] });
+  const done = host.takeOffer();
+  await host.claims(done);
+  await host.finishes(done);
+  const waiting = await world.startSession({ prompt: "resend after the cleanup fault", tags: [] });
+  const limited = host.takeOffer();
+  await host.claims(limited);
+  const reset = Date.now() + 20 * MINUTE;
+  await planLimit(host, limited, reset);
+  await host.answersSnapshot(waiting.sessionId);
+  assert.ok((await world.fetch(world.owner, "POST", `/v1/sessions/${released.sessionId}/archive`)).ok);
+
+  const list = t.mock.method(world.store, "list", async () => {
+    throw new Error("pack listing failed");
+  });
+  await world.tick(10 * MINUTE);
+  await assert.rejects(async () => {
+    for (let steps = 0; await world.alarmStep(); steps += 1) assert.ok(steps < 10);
+  }, /pack listing failed/);
+  list.mock.restore();
+
+  await world.tick(reset - Date.now() - 1);
+  await host.beats();
+  assert.equal(await world.alarmStep(), false);
+  await world.tick(1);
+  assert.ok(await world.alarmStep());
+  assert.equal((await host.next("TurnOffer")).sessionId, waiting.sessionId);
+});
+
+test("a resend fault leaves the next resend and pack cleanup armed", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
+  host.quiet();
+  const released = await world.startSession({ prompt: "release cleanup work", tags: [] });
+  const done = host.takeOffer();
+  await host.claims(done);
+  await host.finishes(done);
+  const orphan = `${TENANT_ID}/packs/${"b".repeat(64)}`;
+  await world.store.put(orphan, "orphan pack");
+  await world.tick(HOUR);
+  await host.beats();
+  assert.ok((await world.fetch(world.owner, "POST", `/v1/sessions/${released.sessionId}/archive`)).ok);
+
+  const reset = Date.now() + MINUTE;
+  const turns: TurnOffer[] = [];
+  for (const prompt of ["fail during the resend", "resend after the fault"]) {
+    const { sessionId } = await world.startSession({ prompt, tags: [] });
+    const turn = host.takeOffer();
+    await host.claims(turn);
+    await planLimit(host, turn, reset);
+    await host.answersSnapshot(sessionId);
+    turns.push(turn);
+  }
+  const [first, second] = turns;
+  assert.ok(first && second);
+  const head = t.mock.method(world.releases, "head", async () => {
+    throw new Error("release lookup failed");
+  });
+  await world.tick(reset - Date.now());
+  await assert.rejects(world.alarmStep(), /release lookup failed/);
+  head.mock.restore();
+
+  assert.ok(await world.alarmStep());
+  assert.equal((await host.next("TurnOffer")).sessionId, second.sessionId);
+  assert.equal((await failure(world, first.turnId)).resendAt, undefined);
+  assert.notEqual(await world.store.head(orphan), null);
+  await world.tick(9 * MINUTE);
+  assert.ok(await world.alarmStep());
+  for (let steps = 0; await world.alarmStep(); steps += 1) assert.ok(steps < 10);
+  assert.equal(await world.store.head(orphan), null);
 });
 
 test("refused resends record each refusal once with the caller that started or sent the turn", async (t) => {

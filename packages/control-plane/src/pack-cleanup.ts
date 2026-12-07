@@ -85,10 +85,6 @@ const markDraft = async (run: Run, changed: ChangedDraft): Promise<void> => {
 export class PackCleanup {
   private run: Run | null = null;
 
-  async initialize(storage: DurableObjectStorage): Promise<void> {
-    if ((await storage.get(CLEANUP_AT)) === undefined) await storage.put(CLEANUP_AT, await storage.getAlarm());
-  }
-
   async dueAt(storage: DurableObjectStorage): Promise<number | null> {
     return (await storage.get<number | null>(CLEANUP_AT)) ?? null;
   }
@@ -106,8 +102,6 @@ export class PackCleanup {
   }
 
   async step(ctx: DurableObjectState, store: R2Bucket, tenantId: string, now: number): Promise<void> {
-    const due = await this.dueAt(ctx.storage);
-    if (due === null || now < due) return;
     const run = this.run;
     if (run === null) {
       const found = inputs(ctx.storage);

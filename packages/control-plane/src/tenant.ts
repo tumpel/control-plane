@@ -72,7 +72,7 @@ import { TenantConnectors } from "./tenant-connectors.ts";
 import { appendEvent, eventCursor, type ListEventsInput, type Listed, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, type StartRefusedBy, sealContext } from "./tenant-sessions";
-import { dueResends, pendingResend, takeResend } from "./turn-resend.ts";
+import { armAfterResendChange, type DueResend, dueResends, pendingResend, takeResend } from "./turn-resend.ts";
 import { type SavedCounter, UsageMeter } from "./usage-meter.ts";
 import { webhookSenderName } from "./webhook-sender.ts";
 
@@ -252,7 +252,6 @@ export class Tenant extends TenantConnectors {
     this.limits = effectiveLimits(limitsOf(env), this.tier, null);
     this.opened = this.ctx.blockConcurrencyWhile(async () => {
       await migrateDurableObject(this.ctx.storage, TENANT_MIGRATIONS);
-      await this.cleanup.initialize(this.ctx.storage);
       await this.holdDataKey();
       await this.sealPlaintext();
       await this.openMeter();
@@ -262,9 +261,14 @@ export class Tenant extends TenantConnectors {
   async alarm(): Promise<void> {
     await this.opened;
     const tenantId = this.tenantName();
+    const resent = await this.resendDue(tenantId, Date.now());
+    const storage = this.ctx.storage;
     const now = Date.now();
-    const resent = await this.resendDue(tenantId, now);
-    await this.cleanup.step(this.ctx, this.env.STORE, tenantId, Date.now());
+    const cleanupAt = await this.cleanup.dueAt(storage);
+    if (cleanupAt !== null && cleanupAt <= now) {
+      await armAfterResendChange(storage, null);
+      await this.cleanup.step(this.ctx, this.env.STORE, tenantId, now);
+    }
     await this.armResendAlarm();
     if (resent) await this.finish();
   }
@@ -273,40 +277,54 @@ export class Tenant extends TenantConnectors {
     const storage = this.ctx.storage;
     const due = dueResends(storage, new Date(now).toISOString());
     if (due.length === 0) return false;
-    const hosts = await this.hostRecords(tenantId);
-    for (const { turnId, sessionId, prompt, goal, caller: storedCaller, principalId } of due) {
-      if (pendingResend(storage, turnId) === undefined) continue;
-      const caller = this.resendCaller(turnId, sessionId, principalId, storedCaller);
-      const send = { prompt, ...(goal === null ? {} : { goal }) };
-      const record = this.sendRefused(caller, hosts, now);
-      const sent = await this.sendTurn(
-        tenantId,
-        sessionId,
-        send,
-        caller,
-        hosts,
-        now,
-        () => (takeResend(storage, turnId) ? null : { kind: "NotFound" }),
-        (launch, session, refusal) => {
-          if (takeResend(storage, turnId)) record(launch, session, refusal);
-        },
-      );
-      if (sent.kind === "Sent" || !takeResend(storage, turnId)) continue;
-      const session = await this.readSession(tenantId, sessionId);
-      if (session === null) continue;
-      const failure = sendFailure(sent, sessionId, session, hosts);
-      const code = refusalCode(failure);
-      if (code !== null) {
-        await this.recordSendRefusal({
-          tenantId,
-          caller,
-          sessionId,
-          now,
-          refusal: startRefusal(code, failure.problem.detail),
-        });
-      }
+    let hosts: Promise<TenantInput<"sendTurn">["hosts"]> | undefined;
+    for (const resend of due) {
+      if (pendingResend(storage, resend.turnId) === undefined) continue;
+      await this.armResendAlarm(resend.turnId);
+      hosts ??= this.hostRecords(tenantId);
+      await hosts
+        .then((records) => this.resend(tenantId, resend, records, now))
+        .finally(() => takeResend(storage, resend.turnId));
     }
     return true;
+  }
+
+  private async resend(
+    tenantId: string,
+    { turnId, sessionId, prompt, goal, caller: storedCaller, principalId }: DueResend,
+    hosts: TenantInput<"sendTurn">["hosts"],
+    now: number,
+  ): Promise<void> {
+    const storage = this.ctx.storage;
+    const caller = this.resendCaller(turnId, sessionId, principalId, storedCaller);
+    const send = { prompt, ...(goal === null ? {} : { goal }) };
+    const record = this.sendRefused(caller, hosts, now);
+    const sent = await this.sendTurn(
+      tenantId,
+      sessionId,
+      send,
+      caller,
+      hosts,
+      now,
+      () => (takeResend(storage, turnId) ? null : { kind: "NotFound" }),
+      (launch, session, refusal) => {
+        if (takeResend(storage, turnId)) record(launch, session, refusal);
+      },
+    );
+    if (sent.kind === "Sent" || !takeResend(storage, turnId)) return;
+    const session = await this.readSession(tenantId, sessionId);
+    if (session === null) return;
+    const failure = sendFailure(sent, sessionId, session, hosts);
+    const code = refusalCode(failure);
+    if (code !== null) {
+      await this.recordSendRefusal({
+        tenantId,
+        caller,
+        sessionId,
+        now,
+        refusal: startRefusal(code, failure.problem.detail),
+      });
+    }
   }
 
   private async openMeter(): Promise<void> {

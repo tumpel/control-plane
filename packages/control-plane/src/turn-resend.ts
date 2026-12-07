@@ -1,8 +1,8 @@
-import { eq, lte } from "drizzle-orm";
+import { eq, lte, ne } from "drizzle-orm";
 import { durableDb } from "./db/client.ts";
 import { sessions, turnCallers, turnGoals, turnResends, turns } from "./db/tenant-schema.ts";
 
-type DueResend = {
+export type DueResend = {
   turnId: string;
   sessionId: string;
   prompt: string;
@@ -46,12 +46,9 @@ export const dueResends = (storage: DurableObjectStorage, now: string): DueResen
     .orderBy(turnResends.resendAt)
     .all();
 
-export const cancelResend = (storage: DurableObjectStorage, sessionId: string): boolean =>
-  durableDb(storage, {})
-    .delete(turnResends)
-    .where(eq(turnResends.sessionId, sessionId))
-    .returning({ turnId: turnResends.turnId })
-    .get() !== undefined;
+export const cancelResend = (storage: DurableObjectStorage, sessionId: string): void => {
+  durableDb(storage, {}).delete(turnResends).where(eq(turnResends.sessionId, sessionId)).run();
+};
 
 export const takeResend = (storage: DurableObjectStorage, turnId: string): boolean =>
   durableDb(storage, {})
@@ -60,11 +57,16 @@ export const takeResend = (storage: DurableObjectStorage, turnId: string): boole
     .returning({ turnId: turnResends.turnId })
     .get() !== undefined;
 
-export const armAfterResendChange = async (storage: DurableObjectStorage, cleanupAt: number | null): Promise<void> => {
+export const armAfterResendChange = async (
+  storage: DurableObjectStorage,
+  cleanupAt: number | null,
+  sendingTurnId?: string,
+): Promise<void> => {
   const armed = await storage.getAlarm();
   const next = durableDb(storage, {})
     .select({ resendAt: turnResends.resendAt })
     .from(turnResends)
+    .where(sendingTurnId === undefined ? undefined : ne(turnResends.turnId, sendingTurnId))
     .orderBy(turnResends.resendAt)
     .limit(1)
     .get();
