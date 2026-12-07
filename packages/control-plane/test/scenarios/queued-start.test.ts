@@ -12,7 +12,8 @@ import { z } from "zod";
 import { CURRENT_RELEASE_KEY, RELEASE_CACHE_MS } from "../../src/releases.ts";
 import { flight } from "./harness/runtime.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
-import { World } from "./harness/world.ts";
+import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
+import { mcpPersona, startBox } from "./signal-fixtures.ts";
 
 test("a start on a full host waits Queued in queued_starts alone and runs under its ids once a box ends", async (t) => {
   const world = await World.open();
@@ -322,4 +323,70 @@ test("a queued start whose release becomes unreadable fails in place with ImageN
   const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${session.sessionId}/archive`);
   assert.equal(archived.status, 200, await archived.clone().text());
   assert.equal(world.tenantSql().exec("SELECT COUNT(*) AS n FROM queued_starts").one().n, 0);
+});
+
+test("no start arms a room wait: a queued start, a never-placeable start and a recorded start refusal for room", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const personaId = await mcpPersona(world);
+  const foreman = await startBox(world, host, personaId, "plan the work", "Warm");
+  await host.finishes(foreman.offer);
+  await world.subscribe(foreman.session, {
+    prompt: "Continue the work",
+    goal: "Land the work",
+    events: ["StartRefused", "CapacityAvailable"],
+    crewTags: ["crew:x"],
+  });
+  host.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib });
+  await world.settle();
+  const waits = (): unknown => world.tenantSql().exec("SELECT COUNT(*) AS n FROM subscription_room_waits").one().n;
+  const start = (body: Record<string, unknown>): Promise<Response> =>
+    world.fetch(
+      world.owner,
+      "POST",
+      "/v1/sessions",
+      JSON.stringify({
+        personaId,
+        repository: "https://github.com/acme/app",
+        model: "opus",
+        tags: ["crew:x"],
+        ...body,
+      }),
+    );
+
+  const queued = await start({ prompt: "build part one" });
+  assert.equal(queued.status, 200, await queued.clone().text());
+  assert.equal(StartedSessionSchema.parse(await queued.json()).session.state, "Queued");
+  assert.equal(waits(), 0);
+
+  const patched = await world.fetch(
+    world.owner,
+    "PATCH",
+    `/v1/personas/${personaId}`,
+    JSON.stringify({ boxMemoryMib: 65536 }),
+  );
+  assert.equal(patched.status, 200, await patched.clone().text());
+  const never = await start({ prompt: "build part two" });
+  assert.equal(never.status, 409, await never.clone().text());
+  assert.equal(ProblemSchema.parse(await never.json()).code, "NoHostAvailable");
+  assert.equal(waits(), 0);
+
+  await world.call("recordStartRefusal", {
+    tenantId: TENANT_ID,
+    refusal: { code: "PoolExhausted", detail: "no host of your tenant has room for another box" },
+    personaId,
+    model: "opus",
+    caller: { kind: "Person", principalId: PRINCIPAL_ID },
+    requestedTags: ["crew:x"],
+    now: Date.now(),
+  });
+  assert.equal(
+    world
+      .tenantSql()
+      .exec("SELECT COUNT(*) AS n FROM events WHERE json_extract(payload, '$.event') = 'StartRefused'")
+      .one().n,
+    1,
+  );
+  assert.equal(waits(), 0);
 });
