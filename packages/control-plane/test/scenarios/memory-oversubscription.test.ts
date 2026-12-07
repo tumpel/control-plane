@@ -67,14 +67,17 @@ const gateFirstRelease = (t: TestContext, world: World) => {
   return { reached: reached.promise, open: gate.resolve };
 };
 
-const gateFirstHostEntry = (t: TestContext, world: World, caller: RegExp) => {
+const HOST_READ = 'from "hosts" where ("hosts"."tenant_id" = ? and "hosts"."host_id" = ?)';
+const HOSTS_LIST = 'from "hosts" where "hosts"."tenant_id" = ?';
+
+const gateFirstHostEntry = (t: TestContext, world: World, caller: RegExp, read = HOST_READ) => {
   const reached = withResolvers();
   const gate = withResolvers();
   const prepare = world.db.prepare.bind(world.db);
   let gated = false;
   t.mock.method(world.db, "prepare", (query: string) => {
     const statement = prepare(query);
-    if (gated || !query.includes('from "hosts" where ("hosts"."tenant_id" = ? and "hosts"."host_id" = ?)'))
+    if (gated || !query.includes(read))
       return statement;
     if (!caller.test(new Error().stack ?? "")) return statement;
     gated = true;
@@ -250,7 +253,7 @@ test("a heartbeat and a raise racing for one turn waiting on an eviction send it
   await host.dropsIdleBox(idle);
   assert.equal(host.holds("TurnOffer"), false);
 
-  const entry = gateFirstHostEntry(t, world, /\.offerRoomed \(/);
+  const entry = gateFirstHostEntry(t, world, /(?:)/, HOSTS_LIST);
   const offered = arrives(t, host, "TurnOffer");
   const raised = patchRequest(world, host.hostId, 25);
   try {
