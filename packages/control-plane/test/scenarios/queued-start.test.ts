@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BoxMemoryLimit, SessionSchema, StartedSessionSchema, StartSessionResultSchema } from "@tumpel/schemas";
+import {
+  BoxMemoryLimit,
+  ProblemSchema,
+  SessionSchema,
+  StartedSessionSchema,
+  StartSessionResultSchema,
+} from "@tumpel/schemas";
 import { z } from "zod";
+import { CURRENT_RELEASE_KEY, RELEASE_CACHE_MS } from "../../src/releases.ts";
 import { flight } from "./harness/runtime.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { World } from "./harness/world.ts";
@@ -154,4 +161,82 @@ test("a queued start committed before a tenant restart whose offer never reached
   assert.equal(again.turnId, turnId);
   await host.claims(again);
   assert.equal((await world.turn(turnId)).state, "Running");
+});
+
+const turnFailedEvents = (world: World, turnId: string): unknown[] =>
+  world
+    .tenantSql()
+    .exec(
+      "SELECT json_extract(payload, '$.reason') AS reason FROM events WHERE json_extract(payload, '$.event') = 'TurnFailed' AND json_extract(payload, '$.turnId') = ?",
+      turnId,
+    )
+    .toArray()
+    .map((row) => row.reason);
+
+test("a queued start whose only host is revoked fails in place with PoolExhausted, once, is no longer drained, refuses sends and is deleted by stop", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  host.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib });
+  await world.settle();
+  const { started } = StartSessionResultSchema.parse(await world.tryStartSession({ prompt: "queued", tags: [] }));
+  assert.ok(started.kind === "Started");
+  const { session, turn } = started.started;
+  assert.equal(session.state, "Queued");
+
+  const revoked = await world.fetch(world.owner, "POST", `/v1/hosts/${host.hostId}/revoke`);
+  assert.equal(revoked.status, 200, await revoked.clone().text());
+  await world.settle();
+  const failed = await world.session(session.sessionId);
+  assert.equal(failed.state, "Queued");
+  assert.ok(failed.lastTurn.state === "Failed");
+  assert.equal(failed.lastTurn.reason, "PoolExhausted");
+  assert.match(failed.lastTurn.detail ?? "", /no host of your tenant can ever take this box/);
+  assert.deepEqual(turnFailedEvents(world, turn.turnId), ["PoolExhausted"]);
+
+  const other = await world.hostOnline("host-2");
+  await other.beats();
+  assert.equal(other.holds("TurnOffer"), false);
+  assert.deepEqual(turnFailedEvents(world, turn.turnId), ["PoolExhausted"]);
+
+  const sent = await world.fetch(
+    world.owner,
+    "POST",
+    `/v1/sessions/${session.sessionId}/turns`,
+    JSON.stringify({ prompt: "try again" }),
+  );
+  assert.equal(sent.status, 409, await sent.clone().text());
+  assert.equal(ProblemSchema.parse(await sent.json()).code, "SessionFailed");
+
+  const stopped = await world.fetch(world.owner, "POST", `/v1/sessions/${session.sessionId}/stop`);
+  assert.equal(stopped.status, 200, await stopped.clone().text());
+  assert.equal(world.tenantSql().exec("SELECT COUNT(*) AS n FROM queued_starts").one().n, 0);
+  const gone = await world.fetch(world.owner, "GET", `/v1/sessions/${session.sessionId}`);
+  assert.equal(gone.status, 404);
+});
+
+test("a queued start whose release becomes unreadable fails in place with ImageNotReleased and archive deletes it", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  host.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib });
+  await world.settle();
+  const { started } = StartSessionResultSchema.parse(await world.tryStartSession({ prompt: "queued", tags: [] }));
+  assert.ok(started.kind === "Started");
+  const { session, turn } = started.started;
+
+  await world.releases.put(CURRENT_RELEASE_KEY, "unreadable release");
+  await world.passes(RELEASE_CACHE_MS + 1);
+  host.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib - 1 });
+  await world.settle();
+  const failed = await world.session(session.sessionId);
+  assert.equal(failed.state, "Queued");
+  assert.ok(failed.lastTurn.state === "Failed");
+  assert.equal(failed.lastTurn.reason, "ImageNotReleased");
+  assert.deepEqual(turnFailedEvents(world, turn.turnId), ["ImageNotReleased"]);
+  assert.equal(host.holds("TurnOffer"), false);
+
+  const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${session.sessionId}/archive`);
+  assert.equal(archived.status, 200, await archived.clone().text());
+  assert.equal(world.tenantSql().exec("SELECT COUNT(*) AS n FROM queued_starts").one().n, 0);
 });

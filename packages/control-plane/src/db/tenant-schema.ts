@@ -417,6 +417,9 @@ export const queuedStarts = sqliteTable(
     input: text("input").notNull(),
     boxDiskMib: integer("box_disk_mib").notNull(),
     createdAt: integer("created_at").notNull(),
+    failureReason: text("failure_reason"),
+    failureDetail: text("failure_detail"),
+    failedAt: text("failed_at"),
   },
   (table) => [unique().on(table.turnId)],
 );
