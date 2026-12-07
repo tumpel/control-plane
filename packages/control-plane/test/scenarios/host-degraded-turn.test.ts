@@ -79,3 +79,18 @@ test("a waiting turn the host refuses while it stops the running turn HostDegrad
   await host.claims(again);
   assert.equal((await world.turn(waiting.turnId)).state, "Running");
 });
+
+test("a refused turn with an unheld heartbeat before the refusal stays Offered after the next heartbeat", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1");
+  host.quiet();
+  await world.startSession({ prompt: "start the box", tags: [], boxRetention: "Warm" });
+  const offer = host.takeOffer();
+
+  await host.beats({ heldTurnIds: [] });
+  await degraded(host, offer);
+  await host.beats({ heldTurnIds: [] });
+
+  assert.equal((await world.turn(offer.turnId)).state, "Offered");
+});
