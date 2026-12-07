@@ -120,6 +120,7 @@ export class Supervisor {
   private welcomedHolds: Extract<ControlEnvelope, { type: "Welcome" }>["holds"];
   private challenged = false;
   private readonly inbox: ControlMessage[] = [];
+  private readonly arrivals: (() => void)[] = [];
   private readonly refusals: { seq: number; reason: string }[] = [];
   private readonly limited: number[] = [];
   private readonly retryAfters: string[] = [];
@@ -344,6 +345,15 @@ export class Supervisor {
     }
     if (envelope.message.type === "BoxDiscard") this.released.add(envelope.message.sessionId);
     this.inbox.push(envelope.message);
+    for (const arrived of this.arrivals.splice(0)) arrived();
+  }
+
+  async arrives(type: ControlMessage["type"]): Promise<void> {
+    while (!this.holds(type)) {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      this.arrivals.push(resolve);
+      await promise;
+    }
   }
 
   private acknowledged(ack: number): void {
@@ -525,10 +535,10 @@ export class Supervisor {
     return seqs;
   }
 
-  async completes(offer: TurnOffer): Promise<void> {
+  async completes(offer: TurnOffer, result = RESULT): Promise<void> {
     const lineSeq = (this.lineSeqs.get(offer.sessionId) ?? 0) + 1;
     this.lineSeqs.set(offer.sessionId, lineSeq);
-    await this.writes(offer.turnId, lineSeq, [RESULT]);
+    await this.writes(offer.turnId, lineSeq, [result]);
     await this.says({
       type: "TurnComplete",
       turnId: offer.turnId,

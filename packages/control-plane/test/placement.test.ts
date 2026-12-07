@@ -223,6 +223,7 @@ const heldBox = (sessionId: string, hostId: string, evictable: boolean, lastTurn
   sessionId,
   hostId,
   evictable,
+  stopping: false,
   lastTurnEndedAt,
   ...BOX,
 });
@@ -299,4 +300,13 @@ test("a v44 host refuses a box disk above its disk reservation limit while it ho
   const holding = { ...empty, diskHeldMib: BOX.boxDiskMib, diskAllowanceHeldMib: 8192 };
   const evicting = placeSession([host], [holding], AMD64_IMAGES, () => BOX, [heldBox("idle", "small", true, 1)]);
   assert.deepEqual(reasons(evicting), [["small", "NoDisk"]]);
+});
+
+test("a stopping box makes room only when it is passed as coming, and is never evicted", () => {
+  const hosts = [{ ...HOST, hostId: "full", name: "full" }];
+  const usages = [usageOf("full", { memoryBudgetMib: ONE_BOX, memoryHeldMib: ONE_BOX })];
+  const stopping = { ...heldBox("stopping", "full", false, 1), stopping: true };
+  assert.equal(placeSession(hosts, usages, AMD64_IMAGES, () => BOX, [stopping]).kind, "Refused");
+  const placement = placeSession(hosts, usages, AMD64_IMAGES, () => BOX, [stopping], [stopping]);
+  assert.deepEqual(placement.kind === "Placed" && [placement.host.name, placement.evict], ["full", []]);
 });

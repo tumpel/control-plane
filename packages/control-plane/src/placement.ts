@@ -41,6 +41,7 @@ export interface HeldBox extends BoxSize {
   sessionId: string;
   hostId: string;
   evictable: boolean;
+  stopping: boolean;
   lastTurnEndedAt: number;
 }
 
@@ -281,6 +282,7 @@ export const placeSession = (
   image: ImageAvailability,
   sizeOn: SizeOn,
   held: readonly HeldBox[],
+  coming: readonly HeldBox[] = [],
 ): Placement => {
   const byHost = new Map(usages.map((usage) => [usage.hostId, withHeld(usage, held)]));
   const assessed = hosts.map((host) => assess(host, byHost, image, sizeOn));
@@ -292,7 +294,8 @@ export const placeSession = (
   const evictable = held
     .filter((each) => each.evictable)
     .sort((a, b) => a.lastTurnEndedAt - b.lastTurnEndedAt || a.sessionId.localeCompare(b.sessionId));
-  for (const hostId of new Set(evictable.map((each) => each.hostId))) {
+  const incoming = [...coming, ...evictable];
+  for (const hostId of new Set(incoming.map((each) => each.hostId))) {
     const short = assessed.find((each) => each.host.hostId === hostId);
     if (short?.kind !== "Unplaceable" || (short.reason !== "MemoryFull" && short.reason !== "NoDisk")) continue;
     const box = sizeOn(short.usage.channelProtocol);
@@ -300,9 +303,10 @@ export const placeSession = (
       short.usage,
       short.host,
       box,
-      evictable.filter((each) => each.hostId === hostId),
+      incoming.filter((each) => each.hostId === hostId),
     );
-    if ("evict" in placed) return { kind: "Placed", host: short.host, evict: placed.evict, box };
+    if ("evict" in placed)
+      return { kind: "Placed", host: short.host, evict: placed.evict.filter((each) => each.evictable), box };
   }
   return { kind: "Refused", hosts: assessed.filter((each): each is Unplaceable => each.kind === "Unplaceable") };
 };

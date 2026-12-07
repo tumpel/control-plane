@@ -35,9 +35,9 @@ const idleForemenOnFullHost = async (t: TestContext, n: number) => {
 };
 
 for (const [n, refusalBudget] of [
-  [1, 30],
-  [10, 282],
-  [50, 1402],
+  [1, 29],
+  [10, 272],
+  [50, 1352],
 ] as const) {
   test(`a matched refusal offers a delivery to each of ${n} idle Foremen`, async (t) => {
     const { world, host, personaId, foremen, crew } = await idleForemenOnFullHost(t, n);
@@ -73,7 +73,7 @@ for (const [n, refusalBudget] of [
       const stopEvents = count();
       const stopBefore = world.tenantRowsWritten();
       await host.dropsIdleBox(crew.offer);
-      assert.equal(world.tenantRowsWritten() - stopBefore, 1311);
+      assert.equal(world.tenantRowsWritten() - stopBefore, 1261);
       assert.equal(count(), stopEvents + 2);
       assert.equal(
         sql
