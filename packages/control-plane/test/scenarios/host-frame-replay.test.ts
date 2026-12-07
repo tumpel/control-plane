@@ -91,7 +91,7 @@ test("every turn, snapshot, restore and teardown frame applied twice has one eff
     {
       reply: {
         type: "Refused",
-        reason: `host ${host.hostId} sent SnapshotPacks part 3 of snapshot ${request.snapshotId}, but the control plane expects part 2, so the snapshot cannot name its packs`,
+        reason: `host ${host.hostId} sent SnapshotPacks part 3 of snapshot ${request.snapshotId}, but the control plane holds no part 2, so the snapshot cannot name its packs`,
       },
     },
   );

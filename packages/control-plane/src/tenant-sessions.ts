@@ -149,6 +149,7 @@ import {
   draftPartObjects,
   draftPartOf,
   draftParts,
+  draftPrefix,
   heldPlacements,
   indexKey,
   MAX_INDEX_BYTES,
@@ -4476,14 +4477,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
         `host ${hostId} listed pack ${twice} of snapshot ${message.snapshotId} in part ${message.part} as both written and reused`,
       );
     }
-    const earlier = await draftPartObjects(this.env.STORE, window.request.storage_key);
     if (message.part === 1) {
+      const earlier = await draftPartObjects(this.env.STORE, window.request.storage_key);
       await this.deleteObjects(earlier.map(({ key }) => key));
     } else {
-      const highest = Math.max(0, ...earlier.map(({ key }) => draftPartOf(key)));
+      const near = await this.env.STORE.list({
+        prefix: draftPrefix(window.request.storage_key),
+        startAfter: draftPartKey(window.request.storage_key, message.part - 2),
+        limit: 3,
+      });
+      const highest = Math.max(0, ...near.objects.map(({ key }) => draftPartOf(key)));
       if (message.part !== highest && message.part !== highest + 1) {
         return refused(
-          `host ${hostId} sent SnapshotPacks part ${message.part} of snapshot ${message.snapshotId}, but the control plane expects part ${highest + 1}, so the snapshot cannot name its packs`,
+          `host ${hostId} sent SnapshotPacks part ${message.part} of snapshot ${message.snapshotId}, but the control plane ${highest === 0 ? `holds no part ${message.part - 1}` : `expects part ${highest + 1}`}, so the snapshot cannot name its packs`,
         );
       }
     }

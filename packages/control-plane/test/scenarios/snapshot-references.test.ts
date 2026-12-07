@@ -401,6 +401,42 @@ test(`the last part of a ${MAX_PACKS_PER_MANIFEST - 1}-pack snapshot writes only
   assert.ok(last <= second + 2, `part ${slices.length} took ${last.toFixed(2)} ms, part 2 ${second.toFixed(2)} ms`);
 });
 
+test("part 400 and the commit of a 400-part snapshot each stay within the budget on a restarted tenant", {
+  timeout: 600_000,
+}, async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const request = await asked(world, host, "the tree of many parts");
+  const reused = Array.from({ length: 399 }, (_, part) =>
+    Array.from({ length: 10 }, (_, pack) => sha256(`many parts pack ${part}/${pack}`)),
+  );
+  for (const packDigest of reused.flat()) await world.store.put(packKey(packDigest), "pack");
+  for (const [at, packs] of reused.entries()) await host.says(reusingPart(request, at + 1, packs) as never);
+  const { message, manifest, root } = snapshotPacks(request, [], []);
+  await world.store.put(packKey(root.packDigest), manifest);
+  await world.store.put(request.storageKey, JSON.stringify({ manifest: [root] }));
+
+  await world.restartTenant();
+  const part = await world.computeMs("hostMessage", {
+    tenantId: TENANT_ID,
+    hostId: host.hostId,
+    message: { ...message, part: 400 },
+  });
+  await world.restartTenant();
+  const done = await world.computeMs("hostMessage", {
+    tenantId: TENANT_ID,
+    hostId: host.hostId,
+    message: { type: "SnapshotDone", snapshotId: request.snapshotId, uploadedBytes: 0, chunkCount: 3991 },
+  });
+
+  console.log(`part 400 ${part.ms.toFixed(2)} ms, SnapshotDone of 400 parts ${done.ms.toFixed(2)} ms after a restart`);
+  assert.deepEqual(done.result, { reply: null }, "the SnapshotDone is stored");
+  assert.deepEqual(await states(world, request.sessionId), ["Stored"]);
+  assert.ok(part.ms <= BUDGET_MS, `part 400 took ${part.ms.toFixed(2)} ms`);
+  assert.ok(done.ms <= BUDGET_MS, `the SnapshotDone took ${done.ms.toFixed(2)} ms`);
+});
+
 test("parts 1 to 5, then parts 1 to 3 and the commit store a snapshot naming only the second attempt's packs", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());

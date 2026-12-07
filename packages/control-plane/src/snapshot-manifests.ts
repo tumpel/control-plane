@@ -16,7 +16,7 @@ export const packListKey = (storageKey: string): string => `${storageKey}.packs`
 
 export const draftKey = (storageKey: string): string => `${storageKey}.draft`;
 
-const draftPrefix = (storageKey: string): string => `${storageKey}.draft/`;
+export const draftPrefix = (storageKey: string): string => `${storageKey}.draft/`;
 
 export const draftPartKey = (storageKey: string, part: number): string =>
   `${draftPrefix(storageKey)}${String(part).padStart(5, "0")}`;

@@ -2,7 +2,6 @@ import { sql as query } from "drizzle-orm";
 import { durableDb } from "./db/client.ts";
 import {
   draftPartObjects,
-  draftParts,
   PackListSchema,
   packList,
   packListKey,
@@ -57,10 +56,12 @@ const mark = async (
   input: Input,
 ): Promise<number> => {
   if (input.stored === 0) {
-    const parts = await draftParts(store, input.storage_key);
+    const parts = await changedDrafts(store, new Map(), input.storage_key);
     const packs =
       parts.length > 0
-        ? parts.flatMap((part) => part.packs)
+        ? (await Promise.all(parts.map(async ({ key, draft }) => parsedDraftPart(key, await draft.text())))).flatMap(
+            (part) => part.packs,
+          )
         : ((await snapshotDraft(store, input.storage_key))?.packs ?? (await failedPackList(store, input)));
     for (const packDigest of packs) marked.add(packDigest);
     return packs.length * PACK_LIST_ENTRY_BYTES;
