@@ -327,8 +327,8 @@ for (const reusing of [true, false]) {
     const allowed = messages.map((message, at) =>
       at === messages.length - 1
         ? reusing
-          ? 5
-          : MAX_PACKS_PER_MANIFEST + COMMIT_FIXED_CALLS
+          ? 5 + messages.length - 1
+          : MAX_PACKS_PER_MANIFEST + COMMIT_FIXED_CALLS + messages.length - 1
         : z.object({ reusedPackDigests: z.array(z.string()) }).parse(message).reusedPackDigests.length +
           PART_FIXED_CALLS,
     );
@@ -338,6 +338,152 @@ for (const reusing of [true, false]) {
     assert.deepEqual(over, [], "steps over their store calls");
   });
 }
+
+const reusingPart = (request: Request, part: number, reused: string[]) => ({
+  type: "SnapshotPacks",
+  snapshotId: request.snapshotId,
+  part,
+  packs: [],
+  chunks: [],
+  reusedPackDigests: reused,
+});
+
+const asked = async (world: World, host: Host, name: string): Promise<Request> => {
+  const session = await world.startSession({ prompt: `build ${name}`, tags: [] });
+  const offer = host.takeOffer();
+  await host.claims(offer);
+  await host.completes(offer);
+  return snapshotAsked(host, session.sessionId);
+};
+
+test(`the last part of a ${MAX_PACKS_PER_MANIFEST - 1}-pack snapshot writes only its own key, within 2 ms of part 2's CPU on a restarted tenant`, {
+  timeout: 600_000,
+}, async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const request = await asked(world, host, "the widest tree");
+  const packs = Array.from({ length: MAX_PACKS_PER_MANIFEST - 1 }, (_, pack) => sha256(`wide pack ${pack}`));
+  for (const packDigest of packs) await world.store.put(packKey(packDigest), "pack");
+  const first = packs.length % PACKS_PER_PART;
+  const slices = [packs.slice(0, first)];
+  for (let at = first; at < packs.length; at += PACKS_PER_PART) slices.push(packs.slice(at, at + PACKS_PER_PART));
+  const part = (number: number) =>
+    world.computeMs("hostMessage", {
+      tenantId: TENANT_ID,
+      hostId: host.hostId,
+      message: reusingPart(request, number, slices[number - 1] ?? []),
+    });
+
+  const coldest = async (number: number): Promise<number> => {
+    const runs = [];
+    for (let run = 0; run < 3; run++) {
+      await world.restartTenant();
+      runs.push((await part(number)).ms);
+    }
+    return Math.min(...runs);
+  };
+
+  await part(1);
+  const second = await coldest(2);
+  for (let number = 3; number < slices.length; number++) await part(number);
+  await world.restartTenant();
+  const puts = t.mock.method(world.store, "put");
+  await part(slices.length);
+  t.mock.restoreAll();
+  const last = await coldest(slices.length);
+
+  console.log(`part 2 ${second.toFixed(2)} ms, part ${slices.length} ${last.toFixed(2)} ms after a restart`);
+  assert.deepEqual(
+    [...new Set(puts.mock.calls.map((call) => call.arguments[0]))],
+    [`${request.storageKey}.draft/${String(slices.length).padStart(5, "0")}`],
+  );
+  assert.ok(last <= second + 2, `part ${slices.length} took ${last.toFixed(2)} ms, part 2 ${second.toFixed(2)} ms`);
+});
+
+test("part 400 and the commit of a 400-part snapshot each stay within the budget on a restarted tenant", {
+  timeout: 600_000,
+}, async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const request = await asked(world, host, "the tree of many parts");
+  const reused = Array.from({ length: 399 }, (_, part) =>
+    Array.from({ length: 10 }, (_, pack) => sha256(`many parts pack ${part}/${pack}`)),
+  );
+  for (const packDigest of reused.flat()) await world.store.put(packKey(packDigest), "pack");
+  for (const [at, packs] of reused.entries()) await host.says(reusingPart(request, at + 1, packs) as never);
+  const { message, manifest, root } = snapshotPacks(request, [], []);
+  await world.store.put(packKey(root.packDigest), manifest);
+  await world.store.put(request.storageKey, JSON.stringify({ manifest: [root] }));
+
+  await world.restartTenant();
+  const part = await world.computeMs("hostMessage", {
+    tenantId: TENANT_ID,
+    hostId: host.hostId,
+    message: { ...message, part: 400 },
+  });
+  await world.restartTenant();
+  const done = await world.computeMs("hostMessage", {
+    tenantId: TENANT_ID,
+    hostId: host.hostId,
+    message: { type: "SnapshotDone", snapshotId: request.snapshotId, uploadedBytes: 0, chunkCount: 3991 },
+  });
+
+  console.log(`part 400 ${part.ms.toFixed(2)} ms, SnapshotDone of 400 parts ${done.ms.toFixed(2)} ms after a restart`);
+  assert.deepEqual(done.result, { reply: null }, "the SnapshotDone is stored");
+  assert.deepEqual(await states(world, request.sessionId), ["Stored"]);
+  assert.ok(part.ms <= BUDGET_MS, `part 400 took ${part.ms.toFixed(2)} ms`);
+  assert.ok(done.ms <= BUDGET_MS, `the SnapshotDone took ${done.ms.toFixed(2)} ms`);
+});
+
+test("parts 1 to 5, then parts 1 to 3 and the commit store a snapshot naming only the second attempt's packs", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const request = await asked(world, host, "the restarted tree");
+  const attempt = (name: string, count: number) =>
+    Array.from({ length: count }, (_, part) => [sha256(`${name} pack ${part}`)]);
+  const earlier = attempt("earlier", 5);
+  const later = attempt("later", 3);
+  for (const packDigest of [...earlier, ...later].flat()) await world.store.put(packKey(packDigest), "pack");
+  for (const [at, reused] of earlier.entries()) await host.says(reusingPart(request, at + 1, reused) as never);
+  for (const [at, reused] of later.slice(0, 2).entries()) {
+    await host.says(reusingPart(request, at + 1, reused) as never);
+  }
+  const { message, manifest, root } = snapshotPacks(request, [], later[2] ?? []);
+  await host.says({ ...message, part: 3 } as never);
+  await world.store.put(packKey(root.packDigest), manifest);
+  await world.store.put(request.storageKey, JSON.stringify({ manifest: [root] }));
+  await host.says({ type: "SnapshotDone", snapshotId: request.snapshotId, uploadedBytes: 0, chunkCount: 1 });
+
+  assert.deepEqual(await states(world, request.sessionId), ["Stored"]);
+  assert.deepEqual(
+    JSON.parse((await (await world.store.get(`${request.storageKey}.packs`))?.text()) ?? ""),
+    [...later.flat(), root.packDigest].sort(),
+  );
+});
+
+test("after parts 1, 2 and 3, a part 2 and a part 5 are refused, and a part 3 again and a part 4 pass", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const request = await asked(world, host, "the ordered tree");
+  const reply = async (part: number) =>
+    z.object({ reply: z.object({ type: z.string() }) }).parse(
+      await world.call("hostMessage", {
+        tenantId: TENANT_ID,
+        hostId: host.hostId,
+        message: reusingPart(request, part, [sha256(`ordered pack ${part}`)]),
+      }),
+    ).reply.type;
+  for (const part of [1, 2, 3]) assert.equal(await reply(part), "SnapshotPackUploads");
+
+  assert.equal(await reply(2), "Refused");
+  assert.equal(await reply(5), "Refused");
+  assert.equal(await reply(3), "SnapshotPackUploads");
+  assert.equal(await reply(4), "SnapshotPackUploads");
+});
 
 test("a pack shared with another session survives a reset between a store and its collection, the next store and a cleanup run", async (t) => {
   const world = await World.open({ limits: UNMETERED });

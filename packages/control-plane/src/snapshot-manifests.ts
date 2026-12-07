@@ -1,4 +1,4 @@
-import type { R2Bucket } from "@cloudflare/workers-types/index.ts";
+import type { R2Bucket, R2Object } from "@cloudflare/workers-types/index.ts";
 import type { ChunkPlacementSchema } from "@tumpel/schemas";
 import { z } from "zod";
 
@@ -15,6 +15,13 @@ export const packKey = (tenantId: string, packDigest: string): string => `${tena
 export const packListKey = (storageKey: string): string => `${storageKey}.packs`;
 
 export const draftKey = (storageKey: string): string => `${storageKey}.draft`;
+
+export const draftPrefix = (storageKey: string): string => `${storageKey}.draft/`;
+
+export const draftPartKey = (storageKey: string, part: number): string =>
+  `${draftPrefix(storageKey)}${String(part).padStart(5, "0")}`;
+
+export const draftPartOf = (key: string): number => Number(key.slice(key.lastIndexOf("/") + 1));
 
 export const indexKey = (storageKey: string): string => `${storageKey}.idx`;
 
@@ -129,32 +136,35 @@ const SnapshotDraftSchema = z.object({
 
 type SnapshotDraft = z.infer<typeof SnapshotDraftSchema>;
 
-export const mergedDraft = (
-  draft: SnapshotDraft | null,
-  part: number,
-  written: string[],
-  reused: string[],
-): { kind: "Merged"; draft: SnapshotDraft } | { kind: "Refused"; detail: string } => {
-  const continues = draft !== null && (part === draft.lastPart || part === draft.lastPart + 1);
-  if (part !== 1 && !continues) {
-    return {
-      kind: "Refused",
-      detail: `but the control plane expects part ${draft === null ? 1 : draft.lastPart + 1}, so the snapshot cannot name its packs`,
-    };
-  }
-  const earlier = part === 1 || draft === null ? { packs: [], reused: [] } : draft;
-  const merged = new Set([...earlier.packs, ...written, ...reused]);
-  if (merged.size > MAX_PACKS_PER_MANIFEST) {
-    return {
-      kind: "Refused",
-      detail: `which brings it to ${merged.size} packs, above the ${MAX_PACKS_PER_MANIFEST} the control plane indexes, so the snapshot cannot name its packs`,
-    };
-  }
-  return {
-    kind: "Merged",
-    draft: { lastPart: part, packs: [...merged], reused: earlier.reused },
-  };
+const DraftPartSchema = z.object({ packs: z.array(z.string()), reused: z.array(z.string()) });
+
+export type DraftPart = z.infer<typeof DraftPartSchema>;
+
+export const draftPartObjects = async (store: R2Bucket, storageKey: string): Promise<R2Object[]> => {
+  const objects: R2Object[] = [];
+  let cursor: string | undefined;
+  do {
+    const listed = await store.list({ prefix: draftPrefix(storageKey), cursor });
+    objects.push(...listed.objects);
+    cursor = listed.truncated ? listed.cursor : undefined;
+  } while (cursor !== undefined);
+  return objects;
 };
+
+export const parsedDraftPart = (key: string, text: string): DraftPart => {
+  const parsed = DraftPartSchema.safeParse(parsedJson(text));
+  if (!parsed.success) throw new Error(`the pack draft part ${key} does not parse: ${issues(parsed.error)}`);
+  return parsed.data;
+};
+
+export const draftParts = async (store: R2Bucket, storageKey: string): Promise<DraftPart[]> =>
+  Promise.all(
+    (await draftPartObjects(store, storageKey)).map(async ({ key }) => {
+      const part = await store.get(key);
+      if (part === null) throw new Error(`the pack draft part ${key} was listed but is gone`);
+      return parsedDraftPart(key, await part.text());
+    }),
+  );
 
 export const parsedDraft = (storageKey: string, text: string): SnapshotDraft => {
   const parsed = SnapshotDraftSchema.safeParse(parsedJson(text));
