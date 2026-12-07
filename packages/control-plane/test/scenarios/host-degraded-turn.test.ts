@@ -53,3 +53,29 @@ for (const start of ["cold", "warm"] as const) {
     assert.equal((await world.turn(offer.turnId)).state, "Running");
   });
 }
+
+test("a waiting turn the host refuses while it stops the running turn HostDegraded is offered again after BoxGone", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1");
+  host.quiet();
+  const { sessionId } = await world.startSession({ prompt: "fill the memory", tags: [] });
+  const running = host.takeOffer();
+  await host.claims(running);
+  const waiting = await world.sendTurn(sessionId, "wait for the box");
+
+  await degraded(host, running);
+  const refused = host.takeOffer();
+  assert.equal(refused.turnId, waiting.turnId);
+  await degraded(host, refused);
+
+  assert.equal((await world.turn(running.turnId)).state, "Failed");
+  assert.equal((await world.turn(waiting.turnId)).state, "Offered");
+  assert.equal(host.received("TurnOffer").length, 0);
+  await host.dropsIdleBox(running);
+  const again = host.takeOffer();
+  assert.equal(again.turnId, waiting.turnId);
+  assert.notEqual(again.boxId, running.boxId);
+  await host.claims(again);
+  assert.equal((await world.turn(waiting.turnId)).state, "Running");
+});
