@@ -137,7 +137,8 @@ export class GitHubStub {
       return answer(response, 200, GITHUB_USER);
     }
     const issue = ISSUES[path];
-    if (issue === undefined || !recognised) return answer(response, 404, { message: "Not Found" });
+    if (issue === undefined || (!recognised && token !== "installation-token"))
+      return answer(response, 404, { message: "Not Found" });
     return answer(response, 200, {
       ...issue,
       number: Number(path.split("/").at(-1)),

@@ -1352,7 +1352,7 @@ suite("sessions", () => {
       (written) => written > 0,
     );
     await world.runtime.settle();
-    assert.equal(turnState(), 19, "the turn end, its write-back included, writes a fixed count");
+    assert.equal(turnState(), 5, "the turn end, its write-back included, writes a fixed count");
   });
 
   test("a box whose Claude Code mints no token within the code's mint budget is waited on past that budget and fails SetupTimedOut when its box says so", async () => {
@@ -1642,7 +1642,7 @@ suite("sessions", () => {
     const hostAfter = await hostRows();
 
     const spent = { tenantWritten: tenantAfter - tenantBefore, hostWritten: hostAfter - hostBefore };
-    assert.ok(spent.tenantWritten <= 56, `the turn wrote ${spent.tenantWritten} tenant rows`);
+    assert.ok(spent.tenantWritten <= 64, `the turn wrote ${spent.tenantWritten} tenant rows`);
     assert.ok(spent.hostWritten <= 13, `the turn wrote ${spent.hostWritten} host rows`);
   });
 
@@ -2766,8 +2766,8 @@ suite("sessions", () => {
     assert.equal(lastTurn.state === "Completed" ? lastTurn.warning : undefined, warning);
   });
 
-  test("a persona's box disk reads back, a host without disk room refuses its session by name, and every offer carries it", async () => {
-    const { bearer, host, getJson } = await tenant();
+  test("a persona's box disk reads back, a host without disk room refuses its session by name without a row or an event, and every offer carries it", async () => {
+    const { tenantId, bearer, host, getJson } = await tenant();
     const [persona] = await getJson("/v1/personas", PersonaSchema.array());
     assert.ok(persona);
     const sized = async (boxDiskMib: number) => {
@@ -2797,9 +2797,16 @@ suite("sessions", () => {
     };
     const refused = await sized(262144);
     assert.equal(refused.status, 409);
-    assert.match(
-      ProblemSchema.parse(await refused.json()).detail,
-      /has a box disk limit of 200000 MiB, and its boxes hold 1 MiB of it, so a box disk of 262144 MiB does not fit/,
+    const problem = ProblemSchema.parse(await refused.json());
+    assert.equal(problem.code, "NoHostAvailable");
+    assert.equal(
+      problem.detail,
+      "the persona's boxes need 2048 MiB of memory and 262144 MiB of disk, and the largest admission budget of any host is 16384 MiB of memory and 200000 MiB of disk",
+    );
+    assert.deepEqual(await tenantSql(tenantId, "SELECT session_id FROM sessions"), []);
+    assert.deepEqual(
+      await tenantSql(tenantId, "SELECT event_id FROM events WHERE json_extract(payload, '$.event') = 'StartRefused'"),
+      [],
     );
     const response = await sized(131072);
     assert.equal(response.status, 200, await response.clone().text());
@@ -2861,7 +2868,7 @@ suite("sessions", () => {
   });
 
   test("a host reporting a memory budget takes boxes past its box slots until their memory fills it, counting boxes placed before the host reports them", async () => {
-    const { bearer, hostId, revoke, refused, enrol, sessionStart, hostState } = await tenant();
+    const { bearer, hostId, revoke, enrol, sessionStart, hostState } = await tenant();
     await revoke(hostId);
     const budgeted = await enrol("budgeted");
     const box = BoxMemoryLimit.DefaultMib;
@@ -2881,17 +2888,9 @@ suite("sessions", () => {
         return session.hostId;
       });
     assert.deepEqual([await start("first"), await start("second")], [budgeted.id, budgeted.id]);
-    const full = await refused("/v1/sessions", {
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ ...(await sessionStart()), prompt: "third" }),
-    });
-    assert.deepEqual(
-      [full.code, full.detail],
-      [
-        "PoolExhausted",
-        `no host of your tenant has room for another box: box is Revoked, budgeted has a box memory reservation limit of ${budget} MiB, its reported memory budget, its boxes reserve ${2 * box} MiB of it, and the persona's boxes need ${box} MiB`,
-      ],
-    );
+    const third = await postJson("/v1/sessions", { ...(await sessionStart()), prompt: "third" }, bearer);
+    assert.equal(third.status, 200, await third.clone().text());
+    assert.equal(StartedSessionSchema.parse(await third.json()).session.state, "Queued");
     side.close();
   });
 

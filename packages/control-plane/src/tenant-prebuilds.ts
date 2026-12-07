@@ -259,13 +259,15 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
   ): Promise<ReadToken> {
     const persona = this.personaRow(personaId);
     if (persona === null) throw new Error(`persona ${personaId} is gone; the start checked it a moment ago`);
-    const variables = (await this.members(persona.secretSetId)).flatMap((member) =>
-      member.kind === "Variable" ? [{ name: member.name, value: member.value }] : [],
-    );
-    const credential = repositoryCredential(
-      variables,
-      await this.repositoryToken(tenantId, repository, now, { kind: "Exact", permissions }),
-    );
+    const minted = await this.repositoryToken(tenantId, repository, now, { kind: "Exact", permissions });
+    if (minted.kind === "Minted") return { kind: "Token", token: minted.token };
+    if (minted.kind === "Refused") return minted;
+    const sets = this.personaSecretSets(personaId);
+    const union = this.secretUnion(sets);
+    if (union.kind !== "Resolved") return { kind: "Refused", detail: union.detail };
+    const members = union.members.filter(({ row }) => row.kind === "Variable" && row.name === REPOSITORY_TOKEN);
+    const variables = (await this.unsealMembers(members)).map(({ name, value }) => ({ name, value }));
+    const credential = repositoryCredential(variables, minted);
     if (credential.kind === "Refused") return credential;
     const token = credential.variables.find((variable) => variable.name === REPOSITORY_TOKEN)?.value;
     if (token === undefined) {

@@ -11,7 +11,6 @@ import {
   type ReleaseBaseImage,
   type ReleaseHarnessLayer,
   type ReleaseImage,
-  rootfsKey,
 } from "./releases.ts";
 
 export const RELEASES_KEPT = 5;
@@ -20,6 +19,7 @@ export const ARTIFACT_GRACE_MS = 24 * 60 * 60 * 1000;
 const RELEASE_HISTORY_PREFIX = "releases/";
 const IMAGE_RELEASE_KEY = "images.json";
 const ARTIFACT_PREFIXES = ["images/", "kernels/", "layers/", "oci/"];
+const ROLLBACK_READ_PREFIX = "oci/base/";
 const DELETE_BATCH = 1000;
 
 const OciManifestSchema = z.object({
@@ -75,7 +75,6 @@ const releasedKeys = async (bucket: PrunedBucket, released: Released): Promise<s
   ...released.bases.flatMap((base) => [
     `${basePrefix(base)}/${base.imageDigest}`,
     `${basePrefix(base)}/${base.manifestDigest}`,
-    rootfsKey(base),
     kernelKey(base),
   ]),
   ...released.harnessLayers.flatMap((layer) => [
@@ -83,16 +82,15 @@ const releasedKeys = async (bucket: PrunedBucket, released: Released): Promise<s
     `${layerPrefix(layer)}/${layer.manifestDigest}`,
   ]),
   ...(
-    await Promise.all([
-      ...released.images.map((image) =>
+    await Promise.all(
+      released.images.map((image) =>
         ociKeys(
           bucket,
           `oci/${image.harness}/${image.harnessVersion}/${image.architecture.toLowerCase()}`,
           image.ociDigest,
         ),
       ),
-      ...released.bases.map((base) => ociKeys(bucket, `oci/base/${base.architecture.toLowerCase()}`, base.ociDigest)),
-    ])
+    )
   ).flat(),
 ];
 
@@ -121,7 +119,9 @@ export const pruneReleases = async (
   await bucket.put(`${RELEASE_HISTORY_PREFIX}${releaseVersion}.json`, stored);
   const released = await keptReleases(bucket);
   const kept = new Set((await Promise.all(released.map((each) => releasedKeys(bucket, each)))).flat());
-  const artifacts = (await Promise.all(ARTIFACT_PREFIXES.map((prefix) => listAll(bucket, prefix)))).flat();
+  const artifacts = (await Promise.all(ARTIFACT_PREFIXES.map((prefix) => listAll(bucket, prefix))))
+    .flat()
+    .filter((object) => !object.key.startsWith(ROLLBACK_READ_PREFIX));
   for (const recipe of artifacts.filter((object) => object.key.includes("/recipes/"))) {
     const layer = ReleaseHarnessLayerSchema.parse(JSON.parse(await textOf(bucket, recipe.key)));
     if (kept.has(`${layerPrefix(layer)}/${layer.layerDigest}`)) kept.add(recipe.key);

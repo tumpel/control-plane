@@ -1,6 +1,7 @@
 import type { OpenRouterAuthorizationFailureReasonSchema, OpenRouterAuthorizationSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { type Fetch, parseJson } from "./github.ts";
+import { EXCHANGE_TIMEOUT_MS } from "./provider-connect.ts";
 
 export type OpenRouterAuthorization = z.infer<typeof OpenRouterAuthorizationSchema>;
 export type OpenRouterAuthorizationFailureReason = z.infer<typeof OpenRouterAuthorizationFailureReasonSchema>;
@@ -9,10 +10,8 @@ export const OPENROUTER_MEMBER = "OPENROUTER_API_KEY";
 export const OPENROUTER_PROVIDER = "OpenRouter";
 export const CALLBACK_PATH = "/openrouter/callback/";
 export const CALLBACK_BUDGET_SECONDS = 600;
-export const EXCHANGE_BUDGET_SECONDS = 60;
 export const STATE_PURPOSE = "tumpel-openrouter-state-v1";
 
-const EXCHANGE_TIMEOUT_MS = 15_000;
 const KEY_LABEL_LIMIT = 100;
 export const CONNECT_AGAIN =
   "choose Connect OpenRouter again on the secret set's page in the dashboard, or run tumpel openrouter authorize";

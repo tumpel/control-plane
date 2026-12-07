@@ -152,6 +152,7 @@ test("every Tenant API operation and host frame computes within its budget once 
   const p256dh = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).publicKey.export({ format: "jwk" });
   const known: Known = {
     ...loaded.known,
+    secretSetIds: [secretSetId],
     url: "https://scenario.test/x",
     controlPlaneOrigin: "https://scenario.test",
     p256dh: Buffer.concat([

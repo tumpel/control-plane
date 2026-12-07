@@ -20,7 +20,7 @@ import type { Host, World } from "./harness/world.ts";
 
 const LARGE = 100_000;
 const ROWS_PER_STORED_SNAPSHOT = 20;
-const ROWS_PER_FORK = 22;
+const ROWS_PER_FORK = 30;
 const CONCURRENT_SESSIONS = 4;
 const CONCURRENT_CHUNKS = 20_000;
 
@@ -416,7 +416,13 @@ test("a snapshot of 3 new packs and 2 reused ones lists all 5 and its manifest p
       ["Stored"],
     );
     const listed = await world.store.get(`${request.storageKey}.packs`);
-    assert.deepEqual(JSON.parse((await listed?.text()) ?? "[]"), [...reused, ...written, root.packDigest].sort());
+    assert.deepEqual(
+      z
+        .array(z.string())
+        .parse(JSON.parse((await listed?.text()) ?? "[]"))
+        .sort(),
+      [...reused, ...written, root.packDigest].sort(),
+    );
     for (const packDigest of reused) {
       assert.notEqual(
         await world.store.get(`${TENANT_ID}/packs/${packDigest}`),

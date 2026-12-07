@@ -1,6 +1,13 @@
 import { sql as query } from "drizzle-orm";
 import { durableDb } from "./db/client.ts";
-import { draftKey, PackListSchema, packList, packListKey, parsedDraft, snapshotDraft } from "./snapshot-manifests.ts";
+import {
+  draftPartObjects,
+  PackListSchema,
+  packList,
+  packListKey,
+  parsedDraftPart,
+  snapshotDraft,
+} from "./snapshot-manifests.ts";
 
 export const CLEANUP_DELAY_MS = 10 * 60_000;
 export const PACK_GRACE_MS = 60 * 60_000;
@@ -10,6 +17,7 @@ const DRAFT_BYTES = 4 * 1024 * 1024;
 const LOCKED_DRAFT_BYTES = 256 * 1024;
 const SWEEP_PAGE = 1000;
 const PACK_LIST_ENTRY_BYTES = 67;
+const CLEANUP_AT = "pack-cleanup-at";
 
 type Input = { snapshot_id: string; storage_key: string; stored: number };
 
@@ -25,7 +33,7 @@ type Run = {
   unmarkedDrafts: string[] | null;
 };
 
-type ChangedDraft = { storageKey: string; draft: R2ObjectBody };
+type ChangedDraft = { storageKey: string; key: string; draft: R2ObjectBody };
 
 const inputs = (storage: DurableObjectStorage): Input[] =>
   durableDb(storage, {}).all<Input>(query`SELECT snapshot_id, storage_key, 1 AS stored FROM snapshots
@@ -48,7 +56,13 @@ const mark = async (
   input: Input,
 ): Promise<number> => {
   if (input.stored === 0) {
-    const packs = (await snapshotDraft(store, input.storage_key))?.packs ?? (await failedPackList(store, input));
+    const parts = await changedDrafts(store, new Map(), input.storage_key);
+    const packs =
+      parts.length > 0
+        ? (await Promise.all(parts.map(async ({ key, draft }) => parsedDraftPart(key, await draft.text())))).flatMap(
+            (part) => part.packs,
+          )
+        : ((await snapshotDraft(store, input.storage_key))?.packs ?? (await failedPackList(store, input)));
     for (const packDigest of packs) marked.add(packDigest);
     return packs.length * PACK_LIST_ENTRY_BYTES;
   }
@@ -64,29 +78,38 @@ const openRequests = (storage: DurableObjectStorage): string[] =>
     .all<{ storage_key: string }>(query`SELECT storage_key FROM snapshot_requests`)
     .map((request) => request.storage_key);
 
-const changedDraft = async (
+const changedDrafts = async (
   store: R2Bucket,
   etags: Map<string, string>,
   storageKey: string,
-): Promise<ChangedDraft | null> => {
-  const etag = etags.get(storageKey);
-  const draft = await store.get(draftKey(storageKey), { onlyIf: etag === undefined ? {} : { etagDoesNotMatch: etag } });
-  if (draft === null || !("body" in draft)) return null;
-  return { storageKey, draft };
+): Promise<ChangedDraft[]> => {
+  const changed = (await draftPartObjects(store, storageKey)).filter(({ key, etag }) => etags.get(key) !== etag);
+  const read = await Promise.all(changed.map(async ({ key }) => ({ storageKey, key, draft: await store.get(key) })));
+  return read.flatMap(({ draft, ...part }) => (draft === null ? [] : [{ ...part, draft }]));
 };
 
 const markDraft = async (run: Run, changed: ChangedDraft): Promise<void> => {
-  for (const packDigest of parsedDraft(changed.storageKey, await changed.draft.text()).packs)
-    run.marked.add(packDigest);
-  run.draftEtags.set(changed.storageKey, changed.draft.etag);
+  for (const packDigest of parsedDraftPart(changed.key, await changed.draft.text()).packs) run.marked.add(packDigest);
+  run.draftEtags.set(changed.key, changed.draft.etag);
 };
 
 export class PackCleanup {
   private run: Run | null = null;
 
+  async dueAt(storage: DurableObjectStorage): Promise<number | null> {
+    return (await storage.get<number | null>(CLEANUP_AT)) ?? null;
+  }
+
   async request(storage: DurableObjectStorage, now: number): Promise<void> {
-    if (this.run !== null) this.run.again = true;
-    if ((await storage.getAlarm()) === null) await storage.setAlarm(now + CLEANUP_DELAY_MS);
+    if (this.run !== null) {
+      this.run.again = true;
+      return;
+    }
+    const requested = await this.dueAt(storage);
+    const due = Math.min(requested ?? Infinity, now + CLEANUP_DELAY_MS);
+    if (requested !== due) await storage.put(CLEANUP_AT, due);
+    const armed = await storage.getAlarm();
+    if (armed === null || armed > due) await storage.setAlarm(due);
   }
 
   async step(ctx: DurableObjectState, store: R2Bucket, tenantId: string, now: number): Promise<void> {
@@ -104,7 +127,7 @@ export class PackCleanup {
         draftEtags: new Map(),
         unmarkedDrafts: null,
       };
-      return ctx.storage.setAlarm(now);
+      return;
     }
     if (run.next < run.inputs.length) {
       const last = run.next + MARK_INPUTS;
@@ -112,19 +135,19 @@ export class PackCleanup {
         const input = run.inputs[run.next];
         if (input !== undefined) read += await mark(ctx.storage, store, run.marked, input);
       }
-      return ctx.storage.setAlarm(now);
+      return;
     }
     run.unmarkedDrafts ??= openRequests(ctx.storage);
     if (run.unmarkedDrafts.length > 0) {
       for (let read = 0; read < DRAFT_BYTES; ) {
         const storageKey = run.unmarkedDrafts.pop();
         if (storageKey === undefined) break;
-        const changed = await changedDraft(store, run.draftEtags, storageKey);
-        if (changed === null) continue;
-        read += changed.draft.size;
-        await markDraft(run, changed);
+        for (const changed of await changedDrafts(store, run.draftEtags, storageKey)) {
+          read += changed.draft.size;
+          await markDraft(run, changed);
+        }
       }
-      return ctx.storage.setAlarm(now);
+      return;
     }
     const prefix = `${tenantId}/packs/`;
     const listed = await store.list({ prefix, startAfter: run.after, limit: SWEEP_PAGE });
@@ -135,10 +158,10 @@ export class PackCleanup {
         run.known.add(input.snapshot_id);
       }
       const changed = (
-        await Promise.all(openRequests(ctx.storage).map((key) => changedDraft(store, run.draftEtags, key)))
-      ).filter((draft) => draft !== null);
+        await Promise.all(openRequests(ctx.storage).map((key) => changedDrafts(store, run.draftEtags, key)))
+      ).flat();
       if (changed.reduce((bytes, { draft }) => bytes + draft.size, 0) > LOCKED_DRAFT_BYTES) {
-        run.unmarkedDrafts = changed.map(({ storageKey }) => storageKey);
+        run.unmarkedDrafts = [...new Set(changed.map(({ storageKey }) => storageKey))];
         return false;
       }
       for (const draft of changed) await markDraft(run, draft);
@@ -149,11 +172,11 @@ export class PackCleanup {
       if (doomed.length > 0) await store.delete(doomed);
       return true;
     });
-    if (!swept) return ctx.storage.setAlarm(now);
+    if (!swept) return;
     run.unmarkedDrafts = null;
     run.after = listed.objects.at(-1)?.key ?? run.after;
-    if (listed.truncated) return ctx.storage.setAlarm(now);
+    if (listed.truncated) return;
     this.run = null;
-    if (run.again) await ctx.storage.setAlarm(now + CLEANUP_DELAY_MS);
+    await ctx.storage.put(CLEANUP_AT, run.again ? now + CLEANUP_DELAY_MS : null);
   }
 }

@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  CapacityAvailableEventSchema,
   PersonaSchema,
   PrepareOfferResultSchema,
   ProblemSchema,
@@ -12,8 +11,8 @@ import { z } from "zod";
 import { RELEASE_CACHE_MS } from "../../src/releases.ts";
 import { GITHUB_TOKEN_PREFIX, installApp } from "./harness/github.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
-import { type Host, type Member, SETTINGS, TENANT_ID, type TurnOffer, World } from "./harness/world.ts";
-import { mcpPersona, startBox } from "./signal-fixtures.ts";
+import { type Host, type Member, PRINCIPAL_ID, SETTINGS, TENANT_ID, type TurnOffer, World } from "./harness/world.ts";
+import { mcpPersona } from "./signal-fixtures.ts";
 
 const claimForeman = async (
   world: World,
@@ -43,7 +42,7 @@ const claimForeman = async (
   return { offer, member: { ...world.owner, token: accessToken } };
 };
 
-test("a busy Foreman records a full-host refusal and skips prebuilds, unreadable releases and tag overflow", async (t) => {
+test("a busy Foreman records a refused start and skips prebuilds, unreadable releases and tag overflow", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -78,12 +77,12 @@ test("a busy Foreman records a full-host refusal and skips prebuilds, unreadable
     member,
     "POST",
     "/v1/sessions",
-    JSON.stringify({ ...start, tags: ["crew:y", "crew:x"] }),
+    JSON.stringify({ ...start, model: "unsupported-model", tags: ["crew:y", "crew:x"] }),
   );
-  assert.equal(refused.status, 409, await refused.clone().text());
+  assert.equal(refused.status, 422, await refused.clone().text());
   const pool = ProblemSchema.parse(await refused.json());
-  assert.equal(pool.code, "PoolExhausted");
-  assert.equal(world.tenantRowsWritten() - beforeStart, 15);
+  assert.equal(pool.code, "ModelUnsupported");
+  assert.equal(world.tenantRowsWritten() - beforeStart, 11);
   const first = await listRefusals();
   assert.equal(first.length, 1);
   assert.deepEqual(
@@ -123,6 +122,7 @@ test("a busy Foreman records a full-host refusal and skips prebuilds, unreadable
   assert.ok(persona);
   await world.call("setSecretMember", {
     tenantId: TENANT_ID,
+    caller: { kind: "Person", principalId: PRINCIPAL_ID },
     secretSetId: persona.secretSetId,
     member: { kind: "Variable", name: "GITHUB_TOKEN", value: `${GITHUB_TOKEN_PREFIX}refusal` },
     githubUser: { githubUserId: 1, login: "scenario" },
@@ -166,14 +166,12 @@ test("a busy Foreman records a full-host refusal and skips prebuilds, unreadable
   assert.deepEqual(await listRefusals(), first);
 });
 
-for (const code of ["PoolExhausted", "HarnessNotInCatalog", "ModelUnsupported"] as const) {
+for (const code of ["HarnessNotInCatalog", "ModelUnsupported"] as const) {
   test(`a Foreman wakes after ${code}, resets on a successful retry and pauses on the tenth refusal in a row`, async (t) => {
     const world = await World.open({ vars: { TUMPEL_SETTINGS: { ...SETTINGS, turnTotalBudgetSeconds: 7_200 } } });
     t.after(() => world.close());
     const host = await world.hostOnline("host-1");
     const personaId = await mcpPersona(world);
-    const fullBox = code === "PoolExhausted" ? await startBox(world, host, personaId, "occupy the host", "Warm") : null;
-    if (fullBox !== null) await host.finishes(fullBox.offer);
     const start = {
       personaId,
       repository: "https://github.com/acme/app",
@@ -191,11 +189,7 @@ for (const code of ["PoolExhausted", "HarnessNotInCatalog", "ModelUnsupported"] 
       crewTags: ["crew:x"],
     });
     const foremanTurn = await claimForeman(world, host, foreman.sessionId);
-    const box = Number(
-      world.tenantSql().exec("SELECT box_memory_mib FROM personas WHERE persona_id = ?", personaId).one()
-        .box_memory_mib,
-    );
-    host.report(fullBox === null ? { memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib } : { memoryBudgetMib: 2 * box });
+    host.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib });
     await world.settle();
     host.quiet();
 
@@ -244,12 +238,12 @@ for (const code of ["PoolExhausted", "HarnessNotInCatalog", "ModelUnsupported"] 
     const refuse = async (member: Member, writes: number): Promise<void> => {
       const before = world.tenantRowsWritten();
       const refused = await world.fetch(member, "POST", "/v1/sessions", refusedStart);
-      assert.equal(refused.status, code === "PoolExhausted" ? 409 : 422, await refused.clone().text());
+      assert.equal(refused.status, 422, await refused.clone().text());
       assert.equal(ProblemSchema.parse(await refused.json()).code, code);
       assert.equal(world.tenantRowsWritten() - before, writes);
     };
     for (let attempt = 1; attempt <= 6; attempt++) {
-      await refuse(foremanTurn.member, attempt === 1 ? (code === "PoolExhausted" ? 15 : 11) : 3);
+      await refuse(foremanTurn.member, attempt === 1 ? 11 : 3);
       assert.equal(count("StartRefused"), attempt);
       assert.equal(counter(), attempt);
       assert.equal(deliveries(), 1);
@@ -268,25 +262,6 @@ for (const code of ["PoolExhausted", "HarnessNotInCatalog", "ModelUnsupported"] 
     assert.deepEqual(refusal.crewTags, ["crew:x"]);
     assert.equal(counter(), 6);
 
-    if (fullBox !== null) {
-      await host.finishes(wake.offer);
-      assert.equal(host.holds("TurnOffer"), false);
-      const beforeStop = world.tenantRowsWritten();
-      await host.dropsIdleBox(fullBox.offer);
-      assert.equal(world.tenantRowsWritten() - beforeStop, 35);
-      assert.equal((await world.session(fullBox.session.sessionId)).state, "Stopped");
-      assert.equal(count("CapacityAvailable"), 1);
-      assert.equal(deliveries(), 1);
-      wake = await claimForeman(world, host, foreman.sessionId);
-      const capacity = wake.offer.prompt.split("\n").filter((line) => line.startsWith("{"));
-      assert.equal(capacity.length, 1);
-      const signal = CapacityAvailableEventSchema.parse(JSON.parse(capacity[0] ?? ""));
-      assert.equal(signal.code, "PoolExhausted");
-      assert.equal(signal.hostId, host.hostId);
-      assert.equal(counter(), 6);
-      assert.equal(host.holds("TurnOffer"), false);
-    }
-
     if (code === "HarnessNotInCatalog") await world.call("unpin", { harness: "ClaudeCode" });
     host.report({ memoryHeldMib: 0 });
     await world.settle();
@@ -299,8 +274,8 @@ for (const code of ["PoolExhausted", "HarnessNotInCatalog", "ModelUnsupported"] 
     );
     assert.equal(retry.status, 200, await retry.clone().text());
     const { session: crew } = StartedSessionSchema.parse(await retry.json());
-    assert.equal(world.tenantRowsWritten() - retryBefore, 28);
-    assert.equal(count("CapacityAvailable"), fullBox === null ? 0 : 1);
+    assert.equal(world.tenantRowsWritten() - retryBefore, 36, "30 for the start and 6 for its queued row");
+    assert.equal(count("CapacityAvailable"), 0);
     assert.equal(counter(), 0);
     const crewOffer = host.takeOffer();
     assert.equal(crewOffer.sessionId, crew.sessionId);
@@ -312,7 +287,7 @@ for (const code of ["PoolExhausted", "HarnessNotInCatalog", "ModelUnsupported"] 
       await world.call("pin", { pin: { harness: "ClaudeCode", harnessVersion: "2.1.1" }, now: Date.now() });
     }
     for (let refused = 1; refused <= 9; refused++) {
-      await refuse(wake.member, refused === 1 && code === "PoolExhausted" ? 7 : 3);
+      await refuse(wake.member, 3);
       assert.equal(deliveries(), 0);
       assert.equal(counter(), refused);
       await host.finishes(wake.offer);
@@ -323,7 +298,7 @@ for (const code of ["PoolExhausted", "HarnessNotInCatalog", "ModelUnsupported"] 
           )
           .toArray()
           .map((row) => row.subscription_id),
-        fullBox === null ? [] : [subscription.subscriptionId],
+        [],
       );
       wake = await claimForeman(world, host, foreman.sessionId);
       assert.match(wake.offer.prompt, new RegExp(`"code":"${code}"`));

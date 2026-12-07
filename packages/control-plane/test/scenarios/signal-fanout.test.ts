@@ -5,13 +5,18 @@ import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
 
-const idleForemenOnFullHost = async (t: TestContext, n: number) => {
+const UNDER_FLOOR = 4095;
+
+const idleForemenOnPressedHost = async (t: TestContext, n: number) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", {
     usage: { ...DEFAULT_USAGE, memoryBudgetMib: 200_000, memoryAvailableMib: 200_000, diskBudgetMib: 2_000_000 },
   });
   const personaId = await mcpPersona(world);
+  const cold = await startBox(world, host, personaId, "wait for room", "Auto", ["crew:x"]);
+  await host.finishes(cold.offer);
+  await host.dropsIdleBox(cold.offer);
   const foremen = [];
   for (let index = 0; index < n; index++) {
     const foreman = await startBox(world, host, personaId, "plan the work", "Warm");
@@ -24,23 +29,18 @@ const idleForemenOnFullHost = async (t: TestContext, n: number) => {
     });
     foremen.push(foreman.session.sessionId);
   }
-  const crew = await startBox(world, host, personaId, "box to stop", "Warm");
-  await host.finishes(crew.offer);
-  const box = Number(
-    world.tenantSql().exec("SELECT box_memory_mib FROM personas WHERE persona_id = ?", personaId).one().box_memory_mib,
-  );
-  host.report({ memoryBudgetMib: (n + 1) * box });
+  host.report({ memoryAvailableMib: UNDER_FLOOR });
   await world.settle();
-  return { world, host, personaId, foremen, crew };
+  return { world, host, foremen, cold };
 };
 
 for (const [n, refusalBudget] of [
-  [1, 28],
-  [10, 262],
-  [50, 1302],
+  [1, 29],
+  [10, 272],
+  [50, 1352],
 ] as const) {
   test(`a matched refusal offers a delivery to each of ${n} idle Foremen`, async (t) => {
-    const { world, host, personaId, foremen, crew } = await idleForemenOnFullHost(t, n);
+    const { world, host, foremen, cold } = await idleForemenOnPressedHost(t, n);
     const sql = world.tenantSql();
     const count = (): number => Number(sql.exec("SELECT COUNT(*) AS count FROM events").one().count);
     const eventsBefore = count();
@@ -48,14 +48,8 @@ for (const [n, refusalBudget] of [
     const refused = await world.fetch(
       world.owner,
       "POST",
-      "/v1/sessions",
-      JSON.stringify({
-        personaId,
-        model: "opus",
-        prompt: "start crew work",
-        repository: "https://github.com/acme/app",
-        tags: ["crew:x"],
-      }),
+      `/v1/sessions/${cold.session.sessionId}/turns`,
+      JSON.stringify({ prompt: "resume crew work" }),
     );
     assert.equal(refused.status, 409, await refused.clone().text());
     assert.equal(ProblemSchema.parse(await refused.json()).code, "PoolExhausted");
@@ -72,9 +66,10 @@ for (const [n, refusalBudget] of [
       }
       const stopEvents = count();
       const stopBefore = world.tenantRowsWritten();
-      await host.dropsIdleBox(crew.offer);
-      assert.equal(world.tenantRowsWritten() - stopBefore, 1211);
-      assert.equal(count(), stopEvents + 2);
+      host.report({ memoryAvailableMib: DEFAULT_USAGE.memoryAvailableMib });
+      await world.settle();
+      assert.equal(world.tenantRowsWritten() - stopBefore, 1255);
+      assert.equal(count(), stopEvents + 1);
       assert.equal(
         sql
           .exec("SELECT COUNT(*) AS count FROM events WHERE json_extract(payload, '$.event') = 'CapacityAvailable'")

@@ -3,12 +3,14 @@ import { createHash, generateKeyPairSync, type KeyObject, sign } from "node:cryp
 import { ChannelProtocol, StoredTurnOfferSchema } from "@tumpel/schemas";
 import type { WebSocket } from "ws";
 import { z } from "zod";
+import { HOLDS_CHANNEL_PROTOCOL } from "../../../src/channel/control.ts";
 import {
   ControlEnvelopeSchema,
   DISK_FREE_CHANNEL_PROTOCOL,
   helloBytes,
   type MetricBatch,
   type ReportedUsage,
+  TOOLS_CHANNEL_PROTOCOL,
 } from "../../../src/channel/protocol.ts";
 import { openSocket } from "./server.ts";
 
@@ -93,6 +95,7 @@ export type SupervisorOptions = {
   unacked: SentFrame[];
   store: { put(key: string, body: string): Promise<unknown> };
   afterHello?: () => void;
+  helloReceived?: number | null;
 };
 
 const RESULT = '{"type":"result","subtype":"success","is_error":false}';
@@ -106,6 +109,7 @@ export class Supervisor {
   private heard: number;
   private sent: number;
   private acked = 0;
+  private readonly ackWaits: { seq: number; acked: () => void }[] = [];
   private readonly held: Set<string>;
   private readonly turns: Set<string>;
   private readonly released = new Set<string>();
@@ -116,8 +120,9 @@ export class Supervisor {
   readonly envelopes: ControlEnvelope[] = [];
   private welcomedOn: number | null = null;
   private welcomedHolds: Extract<ControlEnvelope, { type: "Welcome" }>["holds"];
-  private challenged = false;
+  private readonly answered = Promise.withResolvers<void>();
   private readonly inbox: ControlMessage[] = [];
+  private readonly arrivals: (() => void)[] = [];
   private readonly refusals: { seq: number; reason: string }[] = [];
   private readonly limited: number[] = [];
   private readonly retryAfters: string[] = [];
@@ -150,6 +155,7 @@ export class Supervisor {
     this.socket.on("close", (code, reason) => {
       this.closedWith = { code, reason: reason.toString(), wasClean: code !== 1006 };
       this.quiet();
+      this.answered.resolve();
     });
     this.heartbeat = setInterval(() => this.beat(), options.heartbeatMs);
   }
@@ -173,12 +179,7 @@ export class Supervisor {
       unacked: [],
       ...options,
     });
-    await until(
-      clock,
-      `the Challenge of host ${hostId}`,
-      () => side.challenged || side.closedWith !== null,
-      (done) => done,
-    );
+    await side.answered.promise;
     return side;
   }
 
@@ -272,12 +273,21 @@ export class Supervisor {
 
   private receive(text: string): void {
     try {
-      const envelope = ControlEnvelopeSchema.parse(JSON.parse(text));
+      const envelope = ControlEnvelopeSchema.parse(this.readAsBeforeTools(JSON.parse(text)));
       this.envelopes.push(envelope);
       this.accept(envelope);
     } catch (error) {
       this.broken ??= error instanceof Error ? error : new Error(String(error));
     }
+  }
+
+  private readAsBeforeTools(raw: { type: string; message?: { type: string } }): unknown {
+    if (raw.type !== "Frame" || raw.message?.type !== "TurnOffer") return raw;
+    if (this.welcomedOn === null || this.welcomedOn >= TOOLS_CHANNEL_PROTOCOL) return raw;
+    if (Object.hasOwn(raw.message, "tools")) {
+      throw new Error(`a TurnOffer on channel ${this.welcomedOn} carries tools, which channel 49 added`);
+    }
+    return { ...raw, message: { ...raw.message, tools: [] } };
   }
 
   private accept(envelope: ControlEnvelope): void {
@@ -287,7 +297,7 @@ export class Supervisor {
     }
     if (envelope.type === "Frame") this.acknowledged(envelope.ack);
     if (envelope.type === "Challenge") {
-      this.challenged = true;
+      this.answered.resolve();
       this.raw({
         type: "Hello",
         hostId: this.hostId,
@@ -300,6 +310,9 @@ export class Supervisor {
         ...diskFreeOn(this.options.protocolVersion, this.diskRoom),
         heldTurnIds: [...this.turns],
         resendFrom: this.unacked[0]?.seq ?? this.sent + 1,
+        ...(this.options.protocolVersion >= HOLDS_CHANNEL_PROTOCOL && this.options.helloReceived !== null
+          ? { received: this.options.helloReceived ?? this.heard }
+          : {}),
       });
       this.options.afterHello?.();
       return;
@@ -339,11 +352,29 @@ export class Supervisor {
     }
     if (envelope.message.type === "BoxDiscard") this.released.add(envelope.message.sessionId);
     this.inbox.push(envelope.message);
+    for (const arrived of this.arrivals.splice(0)) arrived();
+  }
+
+  async arrives(type: ControlMessage["type"]): Promise<void> {
+    while (!this.holds(type)) {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      this.arrivals.push(resolve);
+      await promise;
+    }
   }
 
   private acknowledged(ack: number): void {
     this.acked = Math.max(this.acked, ack);
     this.unacked = this.unacked.filter((frame) => frame.seq > this.acked);
+    for (const wait of this.ackWaits.filter(({ seq }) => seq <= this.acked)) {
+      this.ackWaits.splice(this.ackWaits.indexOf(wait), 1);
+      wait.acked();
+    }
+  }
+
+  acks(seq: number): Promise<void> {
+    if (this.acked >= seq) return Promise.resolve();
+    return new Promise((acked) => this.ackWaits.push({ seq, acked }));
   }
 
   send(message: HostMessage): number {
@@ -520,10 +551,10 @@ export class Supervisor {
     return seqs;
   }
 
-  async completes(offer: TurnOffer): Promise<void> {
+  async completes(offer: TurnOffer, result = RESULT): Promise<void> {
     const lineSeq = (this.lineSeqs.get(offer.sessionId) ?? 0) + 1;
     this.lineSeqs.set(offer.sessionId, lineSeq);
-    await this.writes(offer.turnId, lineSeq, [RESULT]);
+    await this.writes(offer.turnId, lineSeq, [result]);
     await this.says({
       type: "TurnComplete",
       turnId: offer.turnId,

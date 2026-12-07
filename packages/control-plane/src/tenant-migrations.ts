@@ -116,8 +116,14 @@ import tenant0109 from "../migrations/tenant/0109_session_names.sql";
 import tenant0110 from "../migrations/tenant/0110_session_spine_items.sql";
 import tenant0111 from "../migrations/tenant/0111_welcome_holds.sql";
 import tenant0112 from "../migrations/tenant/0112_claude_setup_box_size.sql";
-import tenant0113 from "../migrations/tenant/0113_recall_webhooks.sql";
-import tenant0114 from "../migrations/tenant/0114_recall_wakes.sql";
+import tenant0113 from "../migrations/tenant/0113_turn_resends.sql";
+import tenant0114 from "../migrations/tenant/0114_persona_secret_sets.sql";
+import tenant0115 from "../migrations/tenant/0115_credential_handover_holders.sql";
+import tenant0116 from "../migrations/tenant/0116_persona_tools.sql";
+import tenant0117 from "../migrations/tenant/0117_queued_starts.sql";
+import tenant0118 from "../migrations/tenant/0118_queued_start_sends.sql";
+import tenant0119 from "../migrations/tenant/0119_recall_webhooks.sql";
+import tenant0120 from "../migrations/tenant/0120_recall_wakes.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -239,6 +245,12 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0110_session_spine_items", sql: tenant0110 },
   { name: "0111_welcome_holds", sql: tenant0111 },
   { name: "0112_claude_setup_box_size", sql: tenant0112 },
-  { name: "0113_recall_webhooks", sql: tenant0113 },
-  { name: "0114_recall_wakes", sql: tenant0114 },
+  { name: "0113_turn_resends", sql: tenant0113 },
+  { name: "0114_persona_secret_sets", sql: tenant0114 },
+  { name: "0115_credential_handover_holders", sql: tenant0115 },
+  { name: "0116_persona_tools", sql: tenant0116 },
+  { name: "0117_queued_starts", sql: tenant0117 },
+  { name: "0118_queued_start_sends", sql: tenant0118 },
+  { name: "0119_recall_webhooks", sql: tenant0119 },
+  { name: "0120_recall_wakes", sql: tenant0120 },
 ];
