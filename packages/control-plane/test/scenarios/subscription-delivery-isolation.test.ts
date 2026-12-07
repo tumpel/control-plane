@@ -15,6 +15,9 @@ test("a host send that breaks the socket leaves the caller and the delivery turn
   await firstHost.finishes(first.offer);
   const crew = await startBox(world, firstHost, personaId, "build the work", "Warm");
   await firstHost.finishes(crew.offer);
+  const cold = await startBox(world, firstHost, personaId, "wait for room", "Auto", ["crew:x"]);
+  await firstHost.finishes(cold.offer);
+  await firstHost.dropsIdleBox(cold.offer);
   const box = Number(
     world.tenantSql().exec("SELECT box_memory_mib FROM personas WHERE persona_id = ?", personaId).one().box_memory_mib,
   );
@@ -24,6 +27,9 @@ test("a host send that breaks the socket leaves the caller and the delivery turn
   const second = await startBox(world, secondHost, personaId, "plan the second work", "Warm");
   await secondHost.finishes(second.offer);
   secondHost.report({ memoryBudgetMib: box });
+  await world.settle();
+  const pressed = await world.hostOnline("host-3");
+  pressed.report({ memoryAvailableMib: 4095 });
   await world.settle();
 
   const subscription = {
@@ -61,14 +67,8 @@ test("a host send that breaks the socket leaves the caller and the delivery turn
   const refused = await world.fetch(
     world.owner,
     "POST",
-    "/v1/sessions",
-    JSON.stringify({
-      personaId,
-      repository: "https://github.com/acme/app",
-      model: "opus",
-      prompt: "build more work",
-      tags: ["crew:x"],
-    }),
+    `/v1/sessions/${cold.session.sessionId}/turns`,
+    JSON.stringify({ prompt: "build more work" }),
   );
   assert.equal(refused.status, 409, await refused.clone().text());
   await world.settle();
