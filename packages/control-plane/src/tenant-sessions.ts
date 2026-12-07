@@ -370,7 +370,6 @@ type HoldRow = {
   turn_id: string | null;
   cancel_pending: number;
   budget_start: number;
-  snapshot_current: number;
 };
 
 type FailureRow = {
@@ -1051,11 +1050,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private latestTurn(sessionId: string, state: string | null): TurnRow | null {
     const [row] = this.ctx.storage.sql
       .exec<TurnRow>(
-        `${TURN_SELECT} AS v WHERE v.session_id = ?1 AND (?2 IS NULL OR v.state = ?2) AND ${NOT_FOLDED("v")}
+        `SELECT v.* FROM (${TURN_SELECT}) AS v JOIN turns AS q ON q.turn_id = v.turn_id
+        WHERE v.session_id = ?1 AND (?2 IS NULL OR v.state = ?2) AND ${NOT_FOLDED("v")}
         AND NOT (v.state IN ('Offered', 'Running') AND EXISTS (
           SELECT 1 FROM turns AS older WHERE older.session_id = v.session_id AND older.state IN ('Offered', 'Running')
-          AND (older.created_at, older.turn_id) < (v.created_at, v.turn_id)))
-        ORDER BY v.created_at DESC, v.turn_id DESC LIMIT 1`,
+          AND (older.created_at, older.rowid) < (q.created_at, q.rowid)))
+        ORDER BY q.created_at DESC, q.rowid DESC LIMIT 1`,
         sessionId,
         state,
       )
@@ -2142,29 +2142,25 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .exec<HoldRow>(
         `SELECT s.session_id, s.box_id, t.turn_id,
           COALESCE((SELECT r.box_retention FROM session_box_retention r WHERE r.session_id = s.session_id), 'Auto') AS box_retention, c.turn_id IS NOT NULL AS cancel_pending,
-          ${BUDGET_START("t")} AS budget_start,
-          lc.turn_id IS NULL OR (st.turn_id IS NOT NULL AND (st.created_at, st.turn_id) >= (lc.created_at, lc.turn_id)) AS snapshot_current
+          ${BUDGET_START("t")} AS budget_start
         FROM sessions s
         LEFT JOIN turns t ON t.turn_id = (SELECT x.turn_id FROM turns x WHERE x.session_id = s.session_id AND x.box_id = s.box_id
           AND (x.state = 'Running' OR x.turn_id IN (SELECT turn_id FROM turn_cancels))
           ORDER BY x.created_at DESC, x.turn_id DESC LIMIT 1)
         LEFT JOIN turn_cancels c ON c.turn_id = t.turn_id
-        LEFT JOIN turns lc ON lc.turn_id = (SELECT y.turn_id FROM turns y WHERE y.session_id = s.session_id
-          AND y.state = 'Completed' ORDER BY y.created_at DESC, y.turn_id DESC LIMIT 1)
-        LEFT JOIN turns st ON st.turn_id = (SELECT z.turn_id FROM snapshots z WHERE z.session_id = s.session_id
-          ORDER BY z.snapshot_seq DESC LIMIT 1)
         WHERE s.host_id = ? AND s.state IN ('Starting', 'Running', 'Idle', 'Stopping')
         ORDER BY s.session_id`,
         hostId,
       )
       .toArray();
     return rows.map((row) => {
+      const latest = this.latestTurn(row.session_id, null);
       const hold: BoxHold = {
         sessionId: row.session_id,
         boxId: row.box_id,
         boxRetention: row.box_retention,
         idleSeconds: BOX_IDLE_SECONDS,
-        snapshotCurrent: row.snapshot_current === 1,
+        snapshotCurrent: latest === null || this.snapshotHeld(row.session_id, latest.turn_id),
       };
       if (row.turn_id === null) return hold;
       const deadline = iso(row.budget_start + budgetMs);
@@ -3285,6 +3281,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       )
       .toArray();
     if (pending !== undefined) return null;
+    return this.snapshotHeld(sessionId, turnId) ? { type: "BoxTeardown", sessionId, boxId } : "Snapshot";
+  }
+
+  private snapshotHeld(sessionId: string, turnId: string): boolean {
     const [held] = this.ctx.storage.sql
       .exec<{ snapshot_id: string }>(
         "SELECT snapshot_id FROM snapshots WHERE session_id = ? AND turn_id = ? LIMIT 1",
@@ -3292,7 +3292,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         turnId,
       )
       .toArray();
-    return held === undefined ? "Snapshot" : { type: "BoxTeardown", sessionId, boxId };
+    return held !== undefined;
   }
 
   private async stopBox(tenantId: string, session: SessionRow, latest: TurnRow): Promise<void> {
