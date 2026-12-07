@@ -79,7 +79,7 @@ import {
 import { TenantConnectors } from "./tenant-connectors.ts";
 import { appendEvent, eventCursor, type ListEventsInput, type Listed, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
-import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, type StartRefusedBy, sealContext } from "./tenant-sessions";
+import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, sealContext } from "./tenant-sessions";
 import { armAfterResendChange, type DueResend, dueResends, pendingResend, takeResend } from "./turn-resend.ts";
 import { type SavedCounter, UsageMeter } from "./usage-meter.ts";
 import { webhookSenderName } from "./webhook-sender.ts";
@@ -395,22 +395,6 @@ export class Tenant extends TenantConnectors {
     return { kind: "Recorded" };
   }
 
-  private startRefused(input: TenantInput<"startSession">["input"], now: number): StartRefusedBy {
-    return (launch, hosts, crewTags) => {
-      const { startedBy: caller, start } = input;
-      if (caller.kind !== "Person" && caller.kind !== "Turn")
-        throw new Error(`the start operation serves people and turns, and this start came from a ${caller.kind}`);
-      const { problem } = unplaced(hosts, "start again");
-      const refusal = startRefusal(problem.code, problem.detail);
-      const { personaId, model } = start;
-      this.recordRefused(
-        { event: "StartRefused", operation: "Start", refusal, personaId, model, caller, crewTags },
-        launch,
-        now,
-      );
-    };
-  }
-
   private sendRefused(
     caller: TenantInput<"sendTurn">["caller"],
     hosts: TenantInput<"sendTurn">["hosts"],
@@ -700,10 +684,10 @@ export class Tenant extends TenantConnectors {
       read: await this.repositoryReadToken(tenantId, personaId, repository, now, permissions),
     }),
     startSession: async ({ tenantId, input, now }) => ({
-      started: await this.startSession(tenantId, input, now, this.startRefused(input, now)),
+      started: await this.startSession(tenantId, input, now),
     }),
     startSessionFromIssue: async ({ tenantId, input, issue, now }) => ({
-      started: await this.startSessionFromIssue(tenantId, input, issue, now, this.startRefused(input, now)),
+      started: await this.startSessionFromIssue(tenantId, input, issue, now),
     }),
     sendTurn: async ({ tenantId, sessionId, send, caller, hosts, now }) => ({
       sent: await this.sendTurn(

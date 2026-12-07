@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { mock, test } from "node:test";
-import { HostSchema, ReleaseRolloutSchema } from "@tumpel/schemas";
+import { HostSchema, ReleaseRolloutSchema, StartSessionResultSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { SETTINGS, World } from "./harness/world.ts";
@@ -166,7 +166,7 @@ test("the tenant requeues and offers again an offer the host acknowledged and ne
   assert.equal(host.takeOffer().turnId, offer.turnId);
 });
 
-test("a host whose report is absent but recently heard reads Degraded and takes no session until it beats", async (t) => {
+test("a host whose report is absent but recently heard reads Degraded and takes a queued start only once it beats", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
@@ -177,11 +177,16 @@ test("a host whose report is absent but recently heard reads Degraded and takes 
     HostSchema.parse(await (await world.fetch(world.owner, "GET", `/v1/hosts/${host.hostId}`)).json());
 
   assert.equal((await read()).presence, "Degraded");
-  const started = await world.tryStartSession({ prompt: "start on an absent host", tags: [] });
-  assert.match(JSON.stringify(started), /NotOnline/);
+  const { started } = StartSessionResultSchema.parse(
+    await world.tryStartSession({ prompt: "start on an absent host", tags: [] }),
+  );
+  assert.ok(started.kind === "Started");
+  assert.equal(started.started.session.state, "Queued");
+  assert.equal(host.holds("TurnOffer"), false);
 
   await host.beats();
   assert.equal((await read()).presence, "Online");
+  assert.equal(host.takeOffer().turnId, started.started.turn.turnId);
 });
 
 test("a host stays Online when it reconnects before the heartbeat deadline", async (t) => {
@@ -221,7 +226,7 @@ test("the host channel arms the alarm and forwards the first heartbeat on a sock
   assert.equal(storage.alarmAt, Date.now() + GRACE_MS);
 });
 
-test("an absent host takes no session and leaves the rollout while each tenant read runs 5 ms after its caller", async (t) => {
+test("an absent host queues a start without offering it and leaves the rollout while each tenant read runs 5 ms after its caller", async (t) => {
   const world = await World.open({ vars: { DEPLOYED_COMMIT: "0".repeat(40) } });
   t.after(() => world.close());
   await world.holdsAgentCredentials();
@@ -249,11 +254,10 @@ test("an absent host takes no session and leaves the rollout while each tenant r
   assert.deepEqual(rollout.channelProtocols, []);
   await world.releases.delete("deploy-drain.json");
 
-  const started = z
-    .object({ started: z.object({ kind: z.literal("Unplaced"), hosts: z.array(z.object({ reason: z.string() })) }) })
-    .parse(await world.tryStartSession({ prompt: "start on the absent host", tags: [] }));
-  assert.deepEqual(
-    started.started.hosts.map((each) => each.reason),
-    ["NotOnline"],
+  const { started } = StartSessionResultSchema.parse(
+    await world.tryStartSession({ prompt: "start on the absent host", tags: [] }),
   );
+  assert.ok(started.kind === "Started");
+  assert.equal(started.started.session.state, "Queued");
+  assert.equal(host.holds("TurnOffer"), false);
 });

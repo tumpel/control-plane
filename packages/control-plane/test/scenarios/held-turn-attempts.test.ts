@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BoxMemoryLimit, ProblemSchema } from "@tumpel/schemas";
+import { BoxMemoryLimit, StartedSessionSchema } from "@tumpel/schemas";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { SETTINGS, World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
@@ -220,7 +220,7 @@ test("a dispatch answering Degraded on an Idle session leaves it Idle with the t
   assert.equal(host.holds("TurnOffer"), false);
 });
 
-test("a start on a host whose only room is a stopping box is refused as on main and is not offered", async (t) => {
+test("a start on a host whose only room is a stopping box waits Queued and is not offered", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -250,7 +250,7 @@ test("a start on a host whose only room is a stopping box is refused as on main 
   );
   await world.settle();
 
-  assert.equal(started.status, 409, await started.clone().text());
-  assert.equal(ProblemSchema.parse(await started.json()).code, "PoolExhausted");
+  assert.equal(started.status, 200, await started.clone().text());
+  assert.equal(StartedSessionSchema.parse(await started.json()).session.state, "Queued");
   assert.equal(host.holds("TurnOffer"), false);
 });

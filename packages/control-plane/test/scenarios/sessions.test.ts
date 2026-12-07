@@ -1641,7 +1641,7 @@ suite("sessions", () => {
     const hostAfter = await hostRows();
 
     const spent = { tenantWritten: tenantAfter - tenantBefore, hostWritten: hostAfter - hostBefore };
-    assert.ok(spent.tenantWritten <= 58, `the turn wrote ${spent.tenantWritten} tenant rows`);
+    assert.ok(spent.tenantWritten <= 64, `the turn wrote ${spent.tenantWritten} tenant rows`);
     assert.ok(spent.hostWritten <= 13, `the turn wrote ${spent.hostWritten} host rows`);
   });
 
@@ -2867,7 +2867,7 @@ suite("sessions", () => {
   });
 
   test("a host reporting a memory budget takes boxes past its box slots until their memory fills it, counting boxes placed before the host reports them", async () => {
-    const { bearer, hostId, revoke, refused, enrol, sessionStart, hostState } = await tenant();
+    const { bearer, hostId, revoke, enrol, sessionStart, hostState } = await tenant();
     await revoke(hostId);
     const budgeted = await enrol("budgeted");
     const box = BoxMemoryLimit.DefaultMib;
@@ -2887,17 +2887,9 @@ suite("sessions", () => {
         return session.hostId;
       });
     assert.deepEqual([await start("first"), await start("second")], [budgeted.id, budgeted.id]);
-    const full = await refused("/v1/sessions", {
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ ...(await sessionStart()), prompt: "third" }),
-    });
-    assert.deepEqual(
-      [full.code, full.detail],
-      [
-        "PoolExhausted",
-        `no host of your tenant has room for another box: box is Revoked, budgeted has a box memory reservation limit of ${budget} MiB, its reported memory budget, its boxes reserve ${2 * box} MiB of it, and the persona's boxes need ${box} MiB`,
-      ],
-    );
+    const third = await postJson("/v1/sessions", { ...(await sessionStart()), prompt: "third" }, bearer);
+    assert.equal(third.status, 200, await third.clone().text());
+    assert.equal(StartedSessionSchema.parse(await third.json()).session.state, "Queued");
     side.close();
   });
 

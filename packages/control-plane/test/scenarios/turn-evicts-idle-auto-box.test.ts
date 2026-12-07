@@ -48,7 +48,7 @@ test("a start short of disk snapshots and evicts an idle Auto box whose last sna
   assert.deepEqual([offered.sessionId, offered.turnId], [session.sessionId, turn.turnId]);
 });
 
-test("a failed eviction snapshot leaves the box Idle and requeues the start on the first heartbeat until room frees", async (t) => {
+test("a failed eviction snapshot leaves the box Idle and keeps the start queued until the Idle Auto box's teardown within BOX_IDLE_SECONDS, reported by BoxGone, frees room", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "full", { usage: { ...DEFAULT_USAGE, diskBudgetMib: DISK } });
@@ -74,11 +74,12 @@ test("a failed eviction snapshot leaves the box Idle and requeues the start on t
   await failsSnapshot(host, eviction.snapshotId);
 
   assert.equal((await world.session(idle.sessionId)).state, "Idle");
-  assert.equal((await world.turn(turn.turnId)).state, "Offered");
+  const queued = await world.session(session.sessionId);
+  assert.deepEqual([queued.state, queued.lastTurnId, queued.lastTurn.state], ["Queued", turn.turnId, "Offered"]);
   await host.beats();
 
-  assert.equal((await world.turn(turn.turnId)).state, "Offered");
-  assert.equal((await world.session(session.sessionId)).state, "Stopped");
+  const requeued = await world.session(session.sessionId);
+  assert.deepEqual([requeued.state, requeued.lastTurnId, requeued.lastTurn.state], ["Queued", turn.turnId, "Offered"]);
   assert.equal(host.holds("TurnOffer"), false);
   assert.equal((await world.session(idle.sessionId)).state, "Stopping");
 

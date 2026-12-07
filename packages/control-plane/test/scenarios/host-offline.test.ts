@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { z } from "zod";
+import { StartSessionResultSchema } from "@tumpel/schemas";
 import { SETTINGS, World } from "./harness/world.ts";
 
 const reasonOf = (turn: { state: string; reason?: string }): string | null =>
@@ -31,7 +31,7 @@ test("a running turn stays Running across a socket close and reconnect, and fail
   assert.equal(reasonOf(await world.turn(offer.turnId)), "HostDropped");
 });
 
-test("a silent host counts as Degraded and takes no new session", async (t) => {
+test("a silent host counts as Degraded and queues a new session without offering it", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
@@ -40,12 +40,10 @@ test("a silent host counts as Degraded and takes no new session", async (t) => {
   host.quiet();
   await world.passes((SETTINGS.heartbeatDeadlineSeconds + 1) * 1000);
 
-  const started = z
-    .object({ started: z.object({ kind: z.literal("Unplaced"), hosts: z.array(z.object({ reason: z.string() })) }) })
-    .parse(await world.tryStartSession({ prompt: "start while the host is silent", tags: [] }));
-  assert.deepEqual(
-    started.started.hosts.map((each) => each.reason),
-    ["NotOnline"],
+  const { started } = StartSessionResultSchema.parse(
+    await world.tryStartSession({ prompt: "start while the host is silent", tags: [] }),
   );
+  assert.ok(started.kind === "Started");
+  assert.equal(started.started.session.state, "Queued");
   assert.equal(host.received("TurnOffer").length, 0);
 });

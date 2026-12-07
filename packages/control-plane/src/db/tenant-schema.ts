@@ -409,6 +409,21 @@ export const pushSubscriptions = sqliteTable(
   ],
 );
 
+export const queuedStarts = sqliteTable(
+  "queued_starts",
+  {
+    sessionId: text("session_id").primaryKey(),
+    turnId: text("turn_id").notNull(),
+    input: text("input").notNull(),
+    boxDiskMib: integer("box_disk_mib").notNull(),
+    createdAt: integer("created_at").notNull(),
+    failureReason: text("failure_reason"),
+    failureDetail: text("failure_detail"),
+    failedAt: text("failed_at"),
+  },
+  (table) => [unique().on(table.turnId)],
+);
+
 export const secretCredentials = sqliteTable(
   "secret_credentials",
   {
