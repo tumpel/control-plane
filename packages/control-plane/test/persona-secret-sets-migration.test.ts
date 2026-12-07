@@ -8,7 +8,7 @@ const migrations = new URL("../migrations/tenant/", import.meta.url);
 test("the persona sets migration keeps existing bindings and files", () => {
   const db = new DatabaseSync(":memory:");
   for (const name of readdirSync(migrations).sort()) {
-    if (name >= "0113") break;
+    if (name >= "0114") break;
     db.exec(readFileSync(new URL(name, migrations), "utf8"));
   }
   db.exec(`
@@ -18,7 +18,7 @@ test("the persona sets migration keeps existing bindings and files", () => {
     INSERT INTO persona_files (persona_id, path, digest, size_bytes, created_at, updated_at)
     VALUES ('persona', '.claude/CLAUDE.md', 'digest', 10, 1, 1);
   `);
-  db.exec(readFileSync(new URL("0113_persona_secret_sets.sql", migrations), "utf8"));
+  db.exec(readFileSync(new URL("0114_persona_secret_sets.sql", migrations), "utf8"));
   const binding = db.prepare("SELECT secret_set_id FROM persona_secret_sets WHERE persona_id = 'persona'").get();
   assert.equal(binding?.secret_set_id, "set");
   const file = db.prepare("SELECT digest FROM persona_files WHERE persona_id = 'persona'").get();

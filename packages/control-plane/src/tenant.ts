@@ -58,7 +58,15 @@ import {
   storedKeys,
   type UnreadableSecretSet,
 } from "./secret-members.ts";
-import { checkStart, secretUnionConflict, startRefusal, stranded, unplaced } from "./sessions.ts";
+import {
+  checkStart,
+  refusalCode,
+  secretUnionConflict,
+  sendFailure,
+  startRefusal,
+  stranded,
+  unplaced,
+} from "./sessions.ts";
 import {
   recordSupervisorUpdate,
   type SupervisorUpdateMessage,
@@ -77,6 +85,7 @@ import { TenantConnectors } from "./tenant-connectors.ts";
 import { appendEvent, eventCursor, type ListEventsInput, type Listed, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, type StartRefusedBy, sealContext } from "./tenant-sessions";
+import { armAfterResendChange, type DueResend, dueResends, pendingResend, takeResend } from "./turn-resend.ts";
 import { type SavedCounter, UsageMeter } from "./usage-meter.ts";
 import { webhookSenderName } from "./webhook-sender.ts";
 
@@ -259,7 +268,72 @@ export class Tenant extends TenantConnectors {
   }
 
   async alarm(): Promise<void> {
-    await this.cleanPacks();
+    await this.opened;
+    const tenantId = this.tenantName();
+    const resent = await this.resendDue(tenantId, Date.now());
+    const storage = this.ctx.storage;
+    const now = Date.now();
+    const cleanupAt = await this.cleanup.dueAt(storage);
+    if (cleanupAt !== null && cleanupAt <= now) {
+      await armAfterResendChange(storage, null);
+      await this.cleanup.step(this.ctx, this.env.STORE, tenantId, now);
+    }
+    await this.armResendAlarm();
+    if (resent) await this.finish();
+  }
+
+  private async resendDue(tenantId: string, now: number): Promise<boolean> {
+    const storage = this.ctx.storage;
+    const due = dueResends(storage, new Date(now).toISOString());
+    if (due.length === 0) return false;
+    let hosts: Promise<TenantInput<"sendTurn">["hosts"]> | undefined;
+    for (const resend of due) {
+      if (pendingResend(storage, resend.turnId) === undefined) continue;
+      await this.armResendAlarm(resend.turnId);
+      hosts ??= this.hostRecords(tenantId);
+      await hosts
+        .then((records) => this.resend(tenantId, resend, records, now))
+        .finally(() => takeResend(storage, resend.turnId));
+    }
+    return true;
+  }
+
+  private async resend(
+    tenantId: string,
+    { turnId, sessionId, prompt, goal, caller: storedCaller, principalId }: DueResend,
+    hosts: TenantInput<"sendTurn">["hosts"],
+    now: number,
+  ): Promise<void> {
+    const storage = this.ctx.storage;
+    const caller = this.resendCaller(turnId, sessionId, principalId, storedCaller);
+    const send = { prompt, ...(goal === null ? {} : { goal }) };
+    const record = this.sendRefused(caller, hosts, now);
+    const sent = await this.sendTurn(
+      tenantId,
+      sessionId,
+      send,
+      caller,
+      hosts,
+      now,
+      () => (takeResend(storage, turnId) ? null : { kind: "NotFound" }),
+      (launch, session, refusal) => {
+        if (takeResend(storage, turnId)) record(launch, session, refusal);
+      },
+    );
+    if (sent.kind === "Sent" || !takeResend(storage, turnId)) return;
+    const session = await this.readSession(tenantId, sessionId);
+    if (session === null) return;
+    const failure = sendFailure(sent, sessionId, session, hosts);
+    const code = refusalCode(failure);
+    if (code !== null) {
+      await this.recordSendRefusal({
+        tenantId,
+        caller,
+        sessionId,
+        now,
+        refusal: startRefusal(code, failure.problem.detail),
+      });
+    }
   }
 
   private async openMeter(): Promise<void> {
@@ -465,11 +539,15 @@ export class Tenant extends TenantConnectors {
       this.ctx.abort("Tenant API reset onto the deployed code"),
     );
     await this.meterUsage(operation);
+    await this.finish();
+    return response;
+  }
+
+  private async finish(): Promise<void> {
     await this.offerDue(this.tenantName());
     this.wakeEvents();
     this.wakeWebhooks();
     this.ctx.waitUntil(this.deliverPushes(this.tenantName()));
-    return response;
   }
 
   private tenantName(): string {

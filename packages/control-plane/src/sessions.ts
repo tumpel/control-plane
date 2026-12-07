@@ -490,7 +490,7 @@ export type SendFailure =
   | (Refused & { kind: "CredentialRefused"; credential: CredentialRefusal })
   | (Refused & { kind: "SecretSetUnionRefused" });
 
-const refusalCode = (reply: StartFailure | SendFailure): z.infer<typeof StartRefusalSchema>["code"] | null => {
+export const refusalCode = (reply: StartFailure | SendFailure): z.infer<typeof StartRefusalSchema>["code"] | null => {
   switch (reply.kind) {
     case "Catalog":
       return "HarnessNotInCatalog";

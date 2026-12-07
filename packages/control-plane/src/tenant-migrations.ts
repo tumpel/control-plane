@@ -116,8 +116,9 @@ import tenant0109 from "../migrations/tenant/0109_session_names.sql";
 import tenant0110 from "../migrations/tenant/0110_session_spine_items.sql";
 import tenant0111 from "../migrations/tenant/0111_welcome_holds.sql";
 import tenant0112 from "../migrations/tenant/0112_claude_setup_box_size.sql";
-import tenant0113 from "../migrations/tenant/0113_persona_secret_sets.sql";
-import tenant0114 from "../migrations/tenant/0114_credential_handover_holders.sql";
+import tenant0113 from "../migrations/tenant/0113_turn_resends.sql";
+import tenant0114 from "../migrations/tenant/0114_persona_secret_sets.sql";
+import tenant0115 from "../migrations/tenant/0115_credential_handover_holders.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -239,6 +240,7 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0110_session_spine_items", sql: tenant0110 },
   { name: "0111_welcome_holds", sql: tenant0111 },
   { name: "0112_claude_setup_box_size", sql: tenant0112 },
-  { name: "0113_persona_secret_sets", sql: tenant0113 },
-  { name: "0114_credential_handover_holders", sql: tenant0114 },
+  { name: "0113_turn_resends", sql: tenant0113 },
+  { name: "0114_persona_secret_sets", sql: tenant0114 },
+  { name: "0115_credential_handover_holders", sql: tenant0115 },
 ];

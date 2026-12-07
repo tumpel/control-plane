@@ -1,5 +1,6 @@
 language js(typescript)
 
+// The turn-resend exclusion serves the owner-requested wake-up at a plan reset.
 or {
   `setAlarm`,
   JsMethodClassMember(name=`alarm`) as $method where { $method <: not within JsClassDeclaration(id=`Tenant`) }
