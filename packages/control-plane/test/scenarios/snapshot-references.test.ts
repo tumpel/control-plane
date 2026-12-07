@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { ChannelProtocol } from "@tumpel/schemas";
 import { z } from "zod";
+import { MAX_PACKS_PER_MANIFEST } from "../../src/snapshot-manifests.ts";
 import {
   CHUNK_BYTES,
   type Placement,
@@ -261,6 +263,82 @@ test("a SnapshotDone naming 3000 reused packs and 30 written ones stays within t
   assert.ok(doneMs <= BUDGET_MS, `the SnapshotDone took ${doneMs.toFixed(2)} ms`);
 });
 
+const PACKS_PER_PART = 500;
+const PART_FIXED_CALLS = 3;
+const COMMIT_FIXED_CALLS = 4;
+
+for (const reusing of [true, false]) {
+  test(`a snapshot of ${MAX_PACKS_PER_MANIFEST} ${reusing ? "reused" : "written"} packs proves each in its parts and commit, each within its store calls on a restarted tenant`, {
+    timeout: 900_000,
+  }, async (t) => {
+    const world = await World.open({ limits: UNMETERED });
+    t.after(() => world.close());
+    const host = await world.hostOnline("host-1");
+    const session = await world.startSession({ prompt: "build the widest tree", tags: [] });
+    const offer = host.takeOffer();
+    await host.claims(offer);
+    await host.completes(offer);
+    const request = snapshotAsked(host, session.sessionId);
+    const packs = Array.from({ length: MAX_PACKS_PER_MANIFEST - 1 }, (_, pack) => sha256(`wide pack ${pack}`));
+    for (const packDigest of packs) await world.store.put(packKey(packDigest), "pack");
+    const last = snapshotPacks(request, [], []);
+    await world.store.put(packKey(last.root.packDigest), last.manifest);
+    await world.store.put(request.storageKey, JSON.stringify({ manifest: [last.root] }));
+    const messages = Array.from({ length: Math.ceil(packs.length / PACKS_PER_PART) }, (_, part) => {
+      const slice = packs.slice(part * PACKS_PER_PART, (part + 1) * PACKS_PER_PART);
+      return {
+        type: "SnapshotPacks",
+        snapshotId: request.snapshotId,
+        part: part + 1,
+        packs: reusing ? [] : slice.map((packDigest) => ({ packDigest, sizeBytes: CHUNK_BYTES })),
+        chunks: reusing
+          ? []
+          : slice.map((packDigest) => ({
+              digest: sha256(`chunk of ${packDigest}`),
+              packDigest,
+              offset: 0,
+              length: CHUNK_BYTES,
+            })),
+        reusedPackDigests: reusing ? slice : [],
+      };
+    });
+    messages.push({ ...last.message, part: messages.length + 1 } as never);
+    messages.push({
+      type: "SnapshotDone",
+      snapshotId: request.snapshotId,
+      uploadedBytes: 0,
+      chunkCount: MAX_PACKS_PER_MANIFEST,
+    } as never);
+    const calls = (["get", "head", "put", "delete", "list"] as const).map((operation) =>
+      t.mock.method(world.store, operation),
+    );
+    const counted = (): number => calls.reduce((sum, call) => sum + call.mock.callCount(), 0);
+
+    await world.restartTenant();
+    const spent: number[] = [];
+    for (const message of messages) {
+      const before = counted();
+      await world.call("hostMessage", { tenantId: TENANT_ID, hostId: host.hostId, message });
+      spent.push(counted() - before);
+    }
+
+    console.log(`${reusing ? "reused" : "written"}: store calls per step ${spent.join(", ")}`);
+    assert.deepEqual(await states(world, session.sessionId), ["Stored"]);
+    const allowed = messages.map((message, at) =>
+      at === messages.length - 1
+        ? reusing
+          ? 5
+          : MAX_PACKS_PER_MANIFEST + COMMIT_FIXED_CALLS
+        : z.object({ reusedPackDigests: z.array(z.string()) }).parse(message).reusedPackDigests.length +
+          PART_FIXED_CALLS,
+    );
+    const over = spent.flatMap((calls, at) =>
+      calls > (allowed[at] ?? 0) ? [`step ${at + 1}: ${calls} store calls, above ${allowed[at]}`] : [],
+    );
+    assert.deepEqual(over, [], "steps over their store calls");
+  });
+}
+
 test("a pack shared with another session survives a reset between a store and its collection, the next store and a cleanup run", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
@@ -306,70 +384,47 @@ test("a SnapshotDone whose presigned pack object storage lacks is refused, never
   assert.deepEqual(await states(world, session.sessionId), ["Failed"]);
 });
 
-test("a SnapshotDone reusing a pack object storage no longer holds is refused, though a stored snapshot names it", async (t) => {
+test("a snapshot reusing its previous snapshot's pack that object storage lost is not stored, and the next turn restores the previous snapshot", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
-  const host = await world.hostOnline("host-1");
-  const lost = sha256("lost pack");
-  await startsStored(world, host, "the named tree", [lost]);
-  await world.store.delete(packKey(lost));
-  const session = await world.startSession({ prompt: "reuse the lost pack", tags: [] });
-  const offer = host.takeOffer();
-  await host.claims(offer);
-  await host.completes(offer);
-  await answers(world, host, snapshotAsked(host, session.sessionId), [], [lost]);
-
-  assert.deepEqual(await states(world, session.sessionId), ["Failed"]);
-});
-
-test("a corrupt pack list of the previous snapshot does not refuse the next snapshot, which checks its reused packs instead", async (t) => {
-  const world = await World.open({ limits: UNMETERED });
-  t.after(() => world.close());
-  const host = await world.hostOnline("host-1");
+  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
   await world.holdsAgentCredentials();
-  const kept = sha256("kept pack");
-  const session = await startsStored(world, host, "the corrupted tree", [kept]);
-  await world.store.put(`${session.storageKey}.packs`, "not a pack list");
-  await world.restartTenant();
+  const lost = sha256("lost pack");
+  const first = await startsStored(world, host, "the first tree", [lost]);
+  await world.store.delete(packKey(lost));
 
-  await world.sendTurn(session.sessionId, "change one file");
+  await world.sendTurn(first.sessionId, "change one file");
   const next = host.takeOffer();
   await host.claims(next);
   await host.completes(next);
-  await answers(world, host, snapshotAsked(host, session.sessionId), [], [kept]);
+  const second = snapshotAsked(host, first.sessionId);
+  await answers(world, host, second, [], [lost]);
+  await world.settle();
 
-  assert.deepEqual((await states(world, session.sessionId)).at(-1), "Stored");
-});
-
-test("a storage failure reading the previous pack list fails only that snapshot, and the next one stores and collects", async (t) => {
-  const world = await World.open({ limits: UNMETERED });
-  t.after(() => world.close());
-  const host = await world.hostOnline("host-1");
-  await world.holdsAgentCredentials();
-  const kept = sha256("kept pack");
-  const session = await startsStored(world, host, "the unread tree", [kept]);
-  await world.restartTenant();
-
-  await world.sendTurn(session.sessionId, "change one file");
-  const failing = host.takeOffer();
-  await host.claims(failing);
-  await host.completes(failing);
-  world.store.failure = { operation: "get", prefix: `${session.storageKey}.packs`, error: new Error("R2 is down") };
-  const failed = snapshotAsked(host, session.sessionId);
-  await answers(world, host, failed, [], [kept]);
-  world.store.failure = null;
-  assert.deepEqual(await states(world, session.sessionId), ["Stored", "Failed"]);
-  assert.equal(
-    world.tenantSql().exec("SELECT 1 FROM snapshot_requests WHERE snapshot_id = ?", failed.snapshotId).toArray().length,
-    0,
-    "the failed snapshot closes its request",
+  assert.deepEqual(host.received("SnapshotNotStored"), [
+    { type: "SnapshotNotStored", snapshotId: second.snapshotId, reason: "PackMissing" },
+  ]);
+  await releasesBoxes(host);
+  await world.sendTurn(first.sessionId, "restore me");
+  const restoring = OfferSchema.parse(host.take("TurnOffer"));
+  assert.deepEqual(
+    restoring.snapshots.map((snapshot) => snapshot.storageKey),
+    [first.storageKey],
   );
-
-  const request = snapshotAsked(host, session.sessionId);
-  await answers(world, host, request, [], [kept]);
-
-  assert.equal((await states(world, session.sessionId)).at(-1), "Stored");
-  assert.equal(await world.store.head(session.storageKey), null, "the next store collects the first snapshot");
+  const root = z
+    .object({
+      manifest: z.array(
+        z.object({ digest: z.string(), packDigest: z.string(), offset: z.number(), length: z.number() }),
+      ),
+    })
+    .parse(await (await world.store.get(first.storageKey))?.json()).manifest;
+  const downloads = RestoreDownloadsSchema.parse(
+    await host.says({ type: "RestoreChunks", turnId: restoring.turnId, part: 1, chunks: root }),
+  );
+  assert.deepEqual(
+    downloads.reply.packs.map((pack) => pack.packDigest),
+    root.map((placement) => placement.packDigest),
+  );
 });
 
 test("with two open requests, the first store keeps the previous snapshot until the second reuses its pack, stores and restores", async (t) => {

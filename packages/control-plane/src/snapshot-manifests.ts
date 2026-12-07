@@ -1,3 +1,4 @@
+import type { R2Bucket } from "@cloudflare/workers-types/index.ts";
 import type { ChunkPlacementSchema } from "@tumpel/schemas";
 import { z } from "zod";
 
@@ -151,7 +152,7 @@ export const mergedDraft = (
   }
   return {
     kind: "Merged",
-    draft: { lastPart: part, packs: [...merged], reused: [...new Set([...earlier.reused, ...reused])] },
+    draft: { lastPart: part, packs: [...merged], reused: earlier.reused },
   };
 };
 
