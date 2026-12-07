@@ -2,16 +2,20 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   BoxMemoryLimit,
+  PersonaSchema,
   ProblemSchema,
   SessionSchema,
+  SetSecretMemberResultSchema,
   StartedSessionSchema,
+  StartRefusedEventSchema,
   StartSessionResultSchema,
+  TurnSchema,
 } from "@tumpel/schemas";
 import { z } from "zod";
 import { CURRENT_RELEASE_KEY, RELEASE_CACHE_MS } from "../../src/releases.ts";
 import { flight } from "./harness/runtime.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
-import { World } from "./harness/world.ts";
+import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
 
 test("a start on a full host waits Queued in queued_starts alone and runs under its ids once a box ends", async (t) => {
   const world = await World.open();
@@ -55,6 +59,147 @@ test("a start on a full host waits Queued in queued_starts alone and runs under 
   assert.equal(sql.exec("SELECT COUNT(*) AS n FROM queued_starts").one().n, 0);
   await host.claims(offer);
   assert.equal((await world.session(session.sessionId)).state, "Running");
+});
+
+test("a send to a queued start answers an Offered turn that every read agrees on and that runs after the first turn", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  await world.startSession({ prompt: "fill the host", tags: [] });
+  const running = host.takeOffer();
+  await host.claims(running);
+  host.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib });
+  await host.beats();
+  const { started } = StartSessionResultSchema.parse(await world.tryStartSession({ prompt: "first", tags: ["crew"] }));
+  assert.ok(started.kind === "Started");
+  const { session, turn } = started.started;
+
+  const sent = await world.sendTurn(session.sessionId, "second");
+  const read = await world.session(session.sessionId);
+  assert.equal(read.state, "Queued");
+  assert.equal(read.lastTurnId, sent.turnId);
+  assert.equal((await world.turn(sent.turnId)).state, "Offered");
+  const turns = await world.fetch(world.owner, "GET", `/v1/sessions/${session.sessionId}/turns`);
+  assert.deepEqual(
+    TurnSchema.array()
+      .parse(await turns.json())
+      .map((each) => [each.turnId, each.state]),
+    [
+      [turn.turnId, "Offered"],
+      [sent.turnId, "Offered"],
+    ],
+  );
+  const listed = async (query: string) =>
+    SessionSchema.array()
+      .parse(await (await world.fetch(world.owner, "GET", `/v1/sessions?limit=50${query}`)).json())
+      .filter((each) => each.sessionId === session.sessionId);
+  assert.deepEqual(await listed(""), [read]);
+  assert.deepEqual(await listed("&tags=crew&state=Queued"), [read]);
+  assert.deepEqual(await listed(`&hostId=${host.hostId}`), []);
+
+  await host.finishes(running);
+  await host.dropsIdleBox(running);
+  host.report({ memoryHeldMib: 0 });
+  await world.settle();
+  const first = host.takeOffer();
+  assert.equal(first.turnId, turn.turnId);
+  assert.equal(host.holds("TurnOffer"), false);
+  assert.equal(world.tenantSql().exec("SELECT COUNT(*) AS n FROM queued_start_sends").one().n, 0);
+  assert.equal((await world.turn(sent.turnId)).state, "Offered");
+  await host.claims(first);
+  await host.finishes(first);
+  await world.settle();
+  assert.equal(host.takeOffer().turnId, sent.turnId);
+});
+
+test("a cancel deletes a queued send and a stop deletes the queued start, each ending on the event stream, so later reads answer NotFound", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  host.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib });
+  await world.settle();
+  const { started } = StartSessionResultSchema.parse(await world.tryStartSession({ prompt: "queued", tags: [] }));
+  assert.ok(started.kind === "Started");
+  const { session, turn } = started.started;
+  const sent = await world.sendTurn(session.sessionId, "second");
+
+  const cancelled = await world.fetch(world.owner, "POST", `/v1/turns/${sent.turnId}/cancel`);
+  assert.equal(cancelled.status, 200, await cancelled.clone().text());
+  assert.equal((await world.fetch(world.owner, "GET", `/v1/turns/${sent.turnId}`)).status, 404);
+  assert.equal((await world.session(session.sessionId)).lastTurnId, turn.turnId);
+  assert.deepEqual(turnFailedEvents(world, sent.turnId), ["Cancelled"]);
+
+  const stopped = await world.fetch(world.owner, "POST", `/v1/sessions/${session.sessionId}/stop`);
+  assert.equal(stopped.status, 200, await stopped.clone().text());
+  assert.equal((await world.fetch(world.owner, "GET", `/v1/sessions/${session.sessionId}`)).status, 404);
+  assert.equal((await world.fetch(world.owner, "GET", `/v1/turns/${turn.turnId}`)).status, 404);
+  assert.deepEqual(turnFailedEvents(world, turn.turnId), ["Cancelled"]);
+  assert.equal(
+    world
+      .tenantSql()
+      .exec("SELECT COUNT(*) AS n FROM events WHERE json_extract(payload, '$.event') = 'SessionStopped'")
+      .one().n,
+    1,
+  );
+  host.report({ memoryHeldMib: 0 });
+  await world.settle();
+  assert.equal(host.holds("TurnOffer"), false);
+});
+
+test("a send to a queued start under an expired credential is refused as a send to a placed session is", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  await world.holdsAgentCredentials();
+  const host = await world.hostOnline("host-1");
+  host.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib });
+  await world.settle();
+  const { started } = StartSessionResultSchema.parse(
+    await world.tryStartSession({ prompt: "queued", tags: ["crew:x"] }),
+  );
+  assert.ok(started.kind === "Started");
+  const { session } = started.started;
+  assert.equal(session.state, "Queued");
+
+  const found = await world.fetch(world.owner, "GET", `/v1/personas/${session.personaId}`);
+  const { secretSetId } = PersonaSchema.parse(await found.json());
+  const now = Date.now();
+  const caller = { kind: "Person", principalId: PRINCIPAL_ID };
+  await world.call("removeSecretMember", { tenantId: TENANT_ID, caller, secretSetId, name: "ANTHROPIC_API_KEY", now });
+  const { set } = SetSecretMemberResultSchema.parse(
+    await world.call("setSecretMember", {
+      tenantId: TENANT_ID,
+      caller,
+      secretSetId,
+      member: {
+        kind: "SubscriptionToken",
+        name: "CLAUDE_TOKEN",
+        provider: "Anthropic",
+        expiresAt: new Date(now + 1_000).toISOString(),
+        value: "test-subscription-token",
+      },
+      githubUser: null,
+      now,
+    }),
+  );
+  assert.equal(set.kind, "Set");
+  await world.passes(2_000);
+
+  const refused = await world.fetch(
+    world.owner,
+    "POST",
+    `/v1/sessions/${session.sessionId}/turns`,
+    JSON.stringify({ prompt: "continue work" }),
+  );
+  assert.equal(refused.status, 422);
+  const problem = ProblemSchema.parse(await refused.json());
+  assert.equal(problem.code, "CredentialExpired");
+  assert.equal(world.tenantSql().exec("SELECT COUNT(*) AS n FROM queued_start_sends").one().n, 0);
+  const listed = await world.fetch(world.owner, "GET", "/v1/events?afterEventId=0&event=StartRefused");
+  const { events } = z.object({ events: StartRefusedEventSchema.array() }).parse(await listed.json());
+  assert.deepEqual(
+    events.map(({ operation, refusal, crewTags }) => ({ operation, refusal, crewTags })),
+    [{ operation: "Send", refusal: { code: "CredentialExpired", detail: problem.detail }, crewTags: ["crew:x"] }],
+  );
 });
 
 test("a queued start whose dispatch answers Offline is requeued under its ids, not failed, and runs on another host", async (t) => {
@@ -183,6 +328,7 @@ test("a queued start whose only host is revoked fails in place with PoolExhauste
   assert.ok(started.kind === "Started");
   const { session, turn } = started.started;
   assert.equal(session.state, "Queued");
+  const queuedSend = await world.sendTurn(session.sessionId, "second");
 
   const revoked = await world.fetch(world.owner, "POST", `/v1/hosts/${host.hostId}/revoke`);
   assert.equal(revoked.status, 200, await revoked.clone().text());
@@ -192,7 +338,12 @@ test("a queued start whose only host is revoked fails in place with PoolExhauste
   assert.ok(failed.lastTurn.state === "Failed");
   assert.equal(failed.lastTurn.reason, "PoolExhausted");
   assert.match(failed.lastTurn.detail ?? "", /no host of your tenant can ever take this box/);
+  assert.equal(failed.lastTurnId, queuedSend.turnId);
   assert.deepEqual(turnFailedEvents(world, turn.turnId), ["PoolExhausted"]);
+  assert.deepEqual(turnFailedEvents(world, queuedSend.turnId), ["PoolExhausted"]);
+  assert.equal((await world.turn(turn.turnId)).state, "Failed");
+  const listed = await world.fetch(world.owner, "GET", "/v1/sessions?limit=50&state=Queued");
+  assert.deepEqual(SessionSchema.array().parse(await listed.json()), [failed]);
 
   const other = await world.hostOnline("host-2");
   await other.beats();
