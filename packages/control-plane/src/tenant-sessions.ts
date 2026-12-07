@@ -1274,7 +1274,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private cloneFailureDetail(session: SessionRow, hostDetail: string): string {
-    return `${hostDetail}. Check that ${session.repository} exists and that the GitHub App installation or the GITHUB_TOKEN in the persona's secret sets (${this.secretSetNames(session)}) can read it, then start a new session`;
+    const sets = this.personaSecretSets(session.persona_id);
+    const [set] = sets;
+    const token =
+      set !== undefined && sets.length === 1
+        ? `GITHUB_TOKEN of secret set ${set.name}`
+        : `GITHUB_TOKEN in the persona's secret sets (${sets.map(({ name }) => name).join(", ")})`;
+    return `${hostDetail}. Check that ${session.repository} exists and that the GitHub App installation or the ${token} can read it, then start a new session`;
   }
 
   private refusedSetDetail(session: SessionRow, turnId: string, hostId: string, hostDetail: string): string {
