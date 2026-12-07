@@ -423,6 +423,7 @@ test("a pack an open upload names and writes again between the sweep's draft mar
   const presigned: string[] = [];
   t.mock.method(world.store, "list", async (options: Parameters<typeof list>[0]) => {
     const listed = await list(options);
+    if (options?.prefix !== `${TENANT_ID}/packs/`) return listed;
     const answer = PackUploadsSchema.parse(
       await host.says({
         type: "SnapshotPacks",
@@ -574,21 +575,19 @@ test("a draft that grows past 256 KiB between the sweep's draft mark and its del
       Date.now(),
       live.storageKey,
     );
-  await world.store.put(
-    `${storageKey}.draft`,
-    JSON.stringify({ lastPart: 1, packs: [sha256("first pack")], reused: [] }),
-  );
+  await world.store.put(`${storageKey}.draft/00001`, JSON.stringify({ packs: [sha256("first pack")], reused: [] }));
   await archives(world, archived.sessionId);
   await world.tick(10 * MINUTE_MS);
   await world.restartTenant();
   const list = world.store.list.bind(world.store);
   let lists = 0;
   t.mock.method(world.store, "list", async (options: Parameters<typeof list>[0]) => {
+    if (options?.prefix !== `${TENANT_ID}/packs/`) return list(options);
     lists += 1;
     if (lists === 1) {
-      const draft = JSON.stringify({ lastPart: 2, packs: grown, reused: [] });
+      const draft = JSON.stringify({ packs: grown, reused: [] });
       assert.ok(Buffer.byteLength(draft) > 256 * 1024);
-      await world.store.put(`${storageKey}.draft`, draft);
+      await world.store.put(`${storageKey}.draft/00002`, draft);
     }
     return list(options);
   });

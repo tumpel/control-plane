@@ -96,7 +96,7 @@ test("a stored snapshot's draft goes with its root when a later snapshot of the 
   const sql = world.tenantStorage(TENANT_ID).sql;
   const [stored] = sql.exec("SELECT storage_key FROM snapshots").toArray();
   const earlier = String(stored?.storage_key);
-  assert.notEqual(await world.store.get(`${earlier}.draft`), null);
+  assert.notEqual(await world.store.get(`${earlier}.draft/00001`), null);
 
   const later = await world.sendTurn(session.sessionId, "change the tree");
   const next = host.takeOffer();
@@ -106,5 +106,5 @@ test("a stored snapshot's draft goes with its root when a later snapshot of the 
   await world.settle();
 
   assert.equal(await world.store.get(earlier), null);
-  assert.equal(await world.store.get(`${earlier}.draft`), null);
+  assert.equal(await world.store.get(`${earlier}.draft/00001`), null);
 });

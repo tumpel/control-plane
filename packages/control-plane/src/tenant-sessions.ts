@@ -143,15 +143,19 @@ import { drawSessionName } from "./session-names.ts";
 import { why } from "./sessions.ts";
 import { presenceGraceMs, settingsOf, turnCredentialSeconds } from "./settings";
 import {
+  type DraftPart,
   draftKey,
+  draftPartKey,
+  draftPartObjects,
+  draftPartOf,
+  draftParts,
   heldPlacements,
   indexKey,
   MAX_INDEX_BYTES,
-  mergedDraft,
+  MAX_PACKS_PER_MANIFEST,
   packKey,
   packListKey,
   STORE_DELETE_BATCH,
-  snapshotDraft,
 } from "./snapshot-manifests.ts";
 import { STEER_CONNECTOR_ID, STEER_SETTINGS_PATH, steerSettings } from "./steer.ts";
 import { clearSupersededFailure, forgetSupervisorUpdates, type SupervisorUpdateMessage } from "./supervisor-updates";
@@ -3464,7 +3468,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       )
       .toArray();
     const stored = this.storedSnapshots("WHERE session_id = ?", sessionId);
-    await this.deleteObjects([...this.objectKeys(unstored), ...this.objectKeys(stored)]);
+    await this.deleteObjects([...(await this.objectKeys(unstored)), ...(await this.objectKeys(stored))]);
     this.ctx.storage.transactionSync(() => {
       this.releaseSnapshots(stored);
       sql.exec("DELETE FROM snapshot_failures WHERE session_id = ?", sessionId);
@@ -3514,7 +3518,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       stored.session_id,
       stored.snapshot_seq,
     );
-    await this.deleteObjects([...this.objectKeys(older), ...this.objectKeys(failed)]);
+    await this.deleteObjects([...(await this.objectKeys(older)), ...(await this.objectKeys(failed))]);
     this.ctx.storage.transactionSync(() => this.releaseSnapshots(older));
     if (older.length + failed.length > 0) await this.cleanup.request(this.ctx.storage, now);
     await this.archiveSupersededPrebuilds(tenantId, now);
@@ -3526,13 +3530,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
   }
 
-  private objectKeys(snapshots: { storage_key: string }[]): string[] {
-    return snapshots.flatMap((snapshot) => [
-      snapshot.storage_key,
-      packListKey(snapshot.storage_key),
-      draftKey(snapshot.storage_key),
-      indexKey(snapshot.storage_key),
-    ]);
+  private async objectKeys(snapshots: { storage_key: string }[]): Promise<string[]> {
+    const keys = [];
+    for (const snapshot of snapshots) {
+      const parts = await draftPartObjects(this.env.STORE, snapshot.storage_key);
+      keys.push(
+        snapshot.storage_key,
+        packListKey(snapshot.storage_key),
+        draftKey(snapshot.storage_key),
+        ...parts.map(({ key }) => key),
+        indexKey(snapshot.storage_key),
+      );
+    }
+    return keys;
   }
 
   private async deleteObjects(keys: string[]): Promise<void> {
@@ -4466,27 +4476,25 @@ export abstract class TenantSessions extends DurableObject<Env> {
         `host ${hostId} listed pack ${twice} of snapshot ${message.snapshotId} in part ${message.part} as both written and reused`,
       );
     }
-    const merged = mergedDraft(
-      await snapshotDraft(this.env.STORE, window.request.storage_key),
-      message.part,
-      [...listed],
-      message.reusedPackDigests,
-    );
-    if (merged.kind === "Refused") {
-      return refused(
-        `host ${hostId} sent SnapshotPacks part ${message.part} of snapshot ${message.snapshotId}, ${merged.detail}`,
-      );
+    const earlier = await draftPartObjects(this.env.STORE, window.request.storage_key);
+    if (message.part === 1) {
+      await this.deleteObjects(earlier.map(({ key }) => key));
+    } else {
+      const highest = Math.max(0, ...earlier.map(({ key }) => draftPartOf(key)));
+      if (message.part !== highest && message.part !== highest + 1) {
+        return refused(
+          `host ${hostId} sent SnapshotPacks part ${message.part} of snapshot ${message.snapshotId}, but the control plane expects part ${highest + 1}, so the snapshot cannot name its packs`,
+        );
+      }
     }
-    const key = draftKey(window.request.storage_key);
-    await this.env.STORE.put(key, JSON.stringify(merged.draft));
+    const key = draftPartKey(window.request.storage_key, message.part);
+    const packs = [...new Set([...listed, ...message.reusedPackDigests])];
+    await this.env.STORE.put(key, JSON.stringify({ packs, reused: [] } satisfies DraftPart));
     const found = await Promise.all(
       message.reusedPackDigests.map((packDigest) => this.env.STORE.head(packKey(tenantId, packDigest))),
     );
     const proven = message.reusedPackDigests.filter((_, at) => found[at] !== null);
-    if (proven.length > 0) {
-      const reused = [...new Set([...merged.draft.reused, ...proven])];
-      await this.env.STORE.put(key, JSON.stringify({ ...merged.draft, reused }));
-    }
+    if (proven.length > 0) await this.env.STORE.put(key, JSON.stringify({ packs, reused: proven } satisfies DraftPart));
     const signer = signerOf(
       this.env,
       this.env.R2_BUCKET_NAME,
@@ -4971,20 +4979,25 @@ export abstract class TenantSessions extends DurableObject<Env> {
         `stored snapshot root ${request.storage_key}, which is no snapshot root: ${parsed.error.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`).join("; ")}`,
       );
     }
-    const draft = await snapshotDraft(this.env.STORE, request.storage_key);
-    if (draft === null) {
+    const parts = await draftParts(this.env.STORE, request.storage_key);
+    if (parts.length === 0) {
       return rejected(
         `answered SnapshotDone, but the control plane holds no SnapshotPacks draft for snapshot ${request.snapshot_id}, so it cannot name its packs and the session keeps its previous snapshot`,
       );
     }
-    const packs = new Set(draft.packs);
+    const packs = new Set(parts.flatMap((part) => part.packs));
+    if (packs.size > MAX_PACKS_PER_MANIFEST) {
+      return rejected(
+        `named ${packs.size} packs in the SnapshotPacks parts of snapshot ${request.snapshot_id}, above the ${MAX_PACKS_PER_MANIFEST} the control plane indexes, so the session keeps its previous snapshot`,
+      );
+    }
     const unnamed = parsed.data.manifest.find((placement) => !packs.has(placement.packDigest));
     if (unnamed !== undefined) {
       return rejected(
         `stored snapshot ${request.snapshot_id} whose root places its manifest in pack ${unnamed.packDigest}, which no SnapshotPacks part named, so the control plane cannot keep it and the session keeps its previous snapshot; update the supervisor`,
       );
     }
-    return { kind: "Checked", packs: [...packs].sort(), reused: new Set(draft.reused) };
+    return { kind: "Checked", packs: [...packs].sort(), reused: new Set(parts.flatMap((part) => part.reused)) };
   }
 
   private async unheldPack(

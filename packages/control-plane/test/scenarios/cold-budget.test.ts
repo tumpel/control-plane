@@ -145,7 +145,7 @@ test("every cleanup step, the delete step too, stays within the budget beside 20
         storageKeyOf(world, live),
       );
     const packs = at === 0 ? largest : Array.from({ length: 300 }, (_, pack) => sha256(`open ${at} pack ${pack}`));
-    await world.store.put(`${storageKey}.draft`, JSON.stringify({ lastPart: 1, packs, reused: [] }));
+    await world.store.put(`${storageKey}.draft/00001`, JSON.stringify({ packs, reused: [] }));
   }
   await world.call("archiveSession", { tenantId: TENANT_ID, sessionId: archived, now: Date.now() });
   await world.tick(10 * 60_000);
