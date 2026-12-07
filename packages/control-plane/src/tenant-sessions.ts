@@ -759,8 +759,7 @@ type AdmittedStart = {
 type Admitted = {
   kind: "Admitted";
   image: ImageAvailability;
-  hosts: HostRecord[];
-  usages: ReportedHostUsage[];
+  placement: Placement;
   start: AdmittedStart;
 };
 
@@ -2938,14 +2937,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const box = { boxMemoryMib: persona.boxMemoryMib, boxDiskMib: persona.boxDiskMib };
     const hosts = await this.hostRecords(tenantId);
     const usages = this.listHostUsage(tenantId);
-    const cause = neverPlaceable(hosts, usages, image.image, box);
+    const placement = placeSession(hosts, usages, image.image, () => box, this.heldBoxes());
+    const cause = placement.kind === "Refused" ? neverPlaceable(hosts, usages, image.image, box) : null;
     if (cause !== null) return { kind: "NeverPlaceable", cause };
     const { hosts: _hosts, ...rest } = input;
     return {
       kind: "Admitted",
       image: image.image,
-      hosts,
-      usages,
+      placement,
       start: { input: rest, tags, box, boxRetention: start.boxRetention ?? persona.boxRetention },
     };
   }
@@ -2959,8 +2958,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   ): Promise<SessionStarted<StartedSession>> {
     const admitted = await this.admitStart(tenantId, input, now);
     if (admitted.kind !== "Admitted") return admitted;
-    const { start } = admitted;
-    const placement = placeSession(admitted.hosts, admitted.usages, admitted.image, () => start.box, this.heldBoxes());
+    const { start, placement } = admitted;
     if (placement.kind === "Refused") {
       onRefused({ box: start.box, architectures: admitted.image.architectures }, placement.hosts, start.tags);
       return { kind: "Unplaced", hosts: placement.hosts };
