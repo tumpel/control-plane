@@ -1501,7 +1501,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     });
     if (prompt === null) return;
     const sent = await this.deliver(tenantId, session, turn, prompt);
-    await this.sendSettled(tenantId, turn.turn_id, session.host_id, sent);
+    if (sent !== null) await this.sendSettled(tenantId, turn.turn_id, session.host_id, sent);
   }
 
   private async deliver(
@@ -1519,14 +1519,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     await this.sendSettled(tenantId, turnId, hostId, await this.sendOffer(turnId, hostId, offer));
   }
 
-  private sendOffer(turnId: string, hostId: string, offer: StoredTurnOffer): Promise<OfferSent | null> {
+  private sendOffer(turnId: string, hostId: string, offer: StoredTurnOffer): Promise<OfferSent> {
     this.dispatchingOffers.add(turnId);
     return this.host(hostId)
       .send(offer)
       .finally(() => {
         this.dispatchingOffers.delete(turnId);
-      })
-      .catch(() => null);
+      });
   }
 
   private async dispatchAttempt(
@@ -1968,8 +1967,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     );
   }
 
-  private async sendSettled(tenantId: string, turnId: string, hostId: string, sent: OfferSent | null): Promise<void> {
-    if (sent === null || sent === "Sent") return;
+  private async sendSettled(tenantId: string, turnId: string, hostId: string, sent: OfferSent): Promise<void> {
+    if (sent === "Sent") return;
     const host = (await hostOf(this.env.DB, tenantId, hostId))?.name ?? hostId;
     const turn = this.turnRow(turnId);
     if (turn === null || !IN_FLIGHT.includes(turn.state)) return;
