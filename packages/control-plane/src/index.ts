@@ -214,6 +214,7 @@ import { handlePrebuilds } from "./prebuilds";
 import { type SignerEnv, signerOf } from "./presign";
 import { handlePushSubscriptions } from "./push-subscriptions.ts";
 import { admitCaller, limitRefused, type RateLimit, rateLimited } from "./rate-limit.ts";
+import { handleRecallWebhook, isRecallWebhook } from "./recall-webhooks.ts";
 import { noticeRelease } from "./release-notices.ts";
 import { readRelease } from "./releases";
 import {
@@ -2131,11 +2132,12 @@ const dispatch = async (request: Request, url: URL, env: Env): Promise<Response>
     signedOut: browserSignedOut,
   });
   if (members) return members;
-  const github =
+  const webhook =
     (await handleGitHubConnection(request, url, env, deviceCaller)) ??
     (await handleGitHubPage(request, url, env, assertedEmail)) ??
-    (await handleGitHubWebhook(request, url, env));
-  if (github) return github;
+    (await handleGitHubWebhook(request, url, env)) ??
+    (await handleRecallWebhook(request, url, env));
+  if (webhook) return webhook;
   const host = (await handleHostLabelsPatch(request, url, env)) ?? (await handleHost(request, url, env));
   if (host) return host;
   if (request.method === "GET") {
@@ -2153,7 +2155,11 @@ const dispatch = async (request: Request, url: URL, env: Env): Promise<Response>
   });
 };
 
-const signedWebhook = (pathname: string): boolean => pathname === GITHUB_WEBHOOK_PATH;
+const signedWebhook = (pathname: string): "GitHub" | "Recall" | undefined => {
+  if (pathname === GITHUB_WEBHOOK_PATH) return "GitHub";
+  if (isRecallWebhook(pathname)) return "Recall";
+  return undefined;
+};
 
 export default {
   async fetch(request, env): Promise<Response> {

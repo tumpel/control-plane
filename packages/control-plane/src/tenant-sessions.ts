@@ -58,6 +58,7 @@ import {
   DISCONNECTED_FIX,
   disconnectedDetail,
   personaConnectorUses,
+  RECALL_CONNECTOR_NAME,
   releaseConnectorCredentials,
   sessionConnectorUses,
 } from "./connector-rows.ts";
@@ -571,7 +572,6 @@ const SNAPSHOT_SELECT = `SELECT * FROM (
   SELECT snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key, NULL, reason, detail, failed_at, created_at, created_at FROM snapshot_failures
 )`;
 
-const RECALL_CONNECTOR_NAME = "recall";
 const RECALL_TOKEN_VARIABLE = "CDE_CONNECTOR_RECALL";
 const RECALL_ENDPOINT_VARIABLE = "RECALL_ENDPOINT";
 const BOX_IDLE_SECONDS = 15 * 60;
@@ -3301,8 +3301,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
       WHERE session_id = ${sessionId} AND start_refusals_in_a_row > 0`);
   }
 
-  private committed(claim: Claim | null, commit: () => TurnRow | SendRefusal): TurnRow | SendRefusal {
-    return this.ctx.storage.transactionSync(() => claim?.() ?? commit());
+  private claimed(sessionId: string, claim: Claim | null): SendRefusal | null {
+    if (claim === null) return null;
+    const state = this.sessionRow(sessionId)?.state;
+    if (state === "Archived" || state === "Failed" || state === "Stopping") return { kind: state };
+    return claim();
+  }
+
+  private committed(
+    sessionId: string,
+    claim: Claim | null,
+    commit: () => TurnRow | SendRefusal,
+  ): TurnRow | SendRefusal {
+    return this.ctx.storage.transactionSync(() => this.claimed(sessionId, claim) ?? commit());
   }
 
   private sendWaiting(
@@ -3313,7 +3324,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     now: number,
     claim: Claim | null,
   ): Sent {
-    const turn = this.committed(claim, () => {
+    const turn = this.committed(session.session_id, claim, () => {
       if (caller.kind === "Turn") this.recordProgress(caller.sessionId);
       return this.newTurn(session, session.host_id, session.box_id, send, now, caller);
     });
@@ -3331,7 +3342,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   ): Sent {
     const turnId = crypto.randomUUID();
     const refused = this.ctx.storage.transactionSync(() => {
-      const refusal = claim?.() ?? null;
+      const refusal = this.claimed(sessionId, claim);
       if (refusal !== null) return refusal;
       if (caller.kind === "Turn") this.recordProgress(caller.sessionId);
       this.ctx.storage.sql.exec(
@@ -3443,7 +3454,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (this.inFlightTurns(sessionId).length > 0) return this.sendWaiting(tenantId, session, send, caller, now, claim);
     const hostId = placement.host.hostId;
     const boxId = crypto.randomUUID();
-    const turn = this.committed(claim, () => {
+    const turn = this.committed(sessionId, claim, () => {
       this.settleSnapshotRequests(session, from, placement.host.name, iso(now));
       return this.runTurn(session, hostId, boxId, send, caller, now, null);
     });
@@ -3537,7 +3548,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     now: number,
     claim: Claim | null,
   ): TurnRow | SendRefusal {
-    return this.committed(claim, () => {
+    return this.committed(session.session_id, claim, () => {
       if (caller.kind === "Turn") this.recordProgress(caller.sessionId);
       this.ctx.storage.sql.exec(
         "UPDATE sessions SET state = 'Running', host_id = ?, box_id = ?, updated_at = ? WHERE session_id = ?",
@@ -4527,6 +4538,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .where(eq(tenantSchema.sessionSpineItems.sessionId, session.session_id))
       .get();
     if (spine !== undefined) variables.push({ name: "RECALL_SPINE_ITEM", value: spine.spineItem });
+    variables.push({ name: "RECALL_PROVIDER_SESSION_ID", value: session.session_id });
     const repositoryHolder = union.members.find(({ row }) => row.name === REPOSITORY_TOKEN && row.kind === "Variable");
     const identity = await this.commitIdentityOf(
       minted,
