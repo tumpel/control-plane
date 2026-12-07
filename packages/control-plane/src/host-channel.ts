@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { ChannelProtocol, CloseCode } from "@tumpel/schemas";
+import { gt, sql } from "drizzle-orm";
 import { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import * as control from "./channel/control.ts";
@@ -17,7 +18,7 @@ import type {
   StoredControlMessage,
 } from "./channel/protocol.ts";
 import { sha256Hex } from "./crypto.ts";
-import { durableDb } from "./db/client.ts";
+import { type DurableDb, durableDb } from "./db/client.ts";
 import * as hostSchema from "./db/host-schema.ts";
 import { migrateDurableObject } from "./durable-migrate";
 import { HOST_MIGRATIONS } from "./host-migrations.ts";
@@ -53,6 +54,7 @@ interface Attachment {
   boxCapacity: number | null;
   frames: FrameWindow;
   forwarded: ForwardedBeat | null;
+  wakeDiskAvailableMib?: number;
 }
 
 type AttachmentBeforePresence = Omit<Attachment, "forwarded">;
@@ -104,21 +106,33 @@ const freeDiskMoved = (forwarded: HostDiskFree, diskFree: HostDiskFree): boolean
   diskFree.state === "Reported" &&
   Math.abs(diskFree.diskAvailableMib - forwarded.diskAvailableMib) >= DISK_ALLOWANCE_MIB;
 
-const nextForward = (forwarded: ForwardedBeat | null, digest: string, diskFree: HostDiskFree): ForwardedBeat | null => {
-  if (forwarded === null || forwarded.digest !== digest || freeDiskMoved(forwarded.diskFree, diskFree))
+const nextForward = (
+  forwarded: ForwardedBeat | null,
+  digest: string,
+  diskFree: HostDiskFree,
+  woken: boolean,
+): ForwardedBeat | null => {
+  if (woken || forwarded === null || forwarded.digest !== digest || freeDiskMoved(forwarded.diskFree, diskFree))
     return { digest, diskFree, repeated: false };
   if (!forwarded.repeated) return { digest, diskFree, repeated: true };
   return null;
 };
 
+const reachedWakeDisk = (wakeDiskAvailableMib: number | undefined, diskFree: HostDiskFree): boolean =>
+  wakeDiskAvailableMib !== undefined &&
+  diskFree.state === "Reported" &&
+  diskFree.diskAvailableMib >= wakeDiskAvailableMib;
+
 export class HostChannel extends DurableObject<Env> {
   private tenantId: string | undefined;
   private inbound: Promise<void> = Promise.resolve();
+  private readonly db: DurableDb<typeof hostSchema>;
   private readonly ledger: HostLedger;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.ledger = new HostLedger(durableDb(ctx.storage, hostSchema));
+    this.db = durableDb(ctx.storage, hostSchema);
+    this.ledger = new HostLedger(this.db);
     void ctx.blockConcurrencyWhile(async () => {
       await migrateDurableObject(ctx.storage, HOST_MIGRATIONS);
     });
@@ -130,6 +144,24 @@ export class HostChannel extends DurableObject<Env> {
       hostId,
       publicKey,
     );
+  }
+
+  raiseWake(): void {
+    const { wake } = hostSchema;
+    this.db
+      .update(wake)
+      .set({ wakeGeneration: sql`${wake.wakeGeneration} + 1` })
+      .run();
+  }
+
+  private pendingWake(): number | null {
+    const { wake } = hostSchema;
+    const pending = this.db
+      .select({ wakeGeneration: wake.wakeGeneration })
+      .from(wake)
+      .where(gt(wake.wakeGeneration, wake.forwardedGeneration))
+      .get();
+    return pending?.wakeGeneration ?? null;
   }
 
   async revoke(reason: string): Promise<void> {
@@ -331,7 +363,8 @@ export class HostChannel extends DurableObject<Env> {
     if (event.kind === "Heartbeat") return this.heartbeat(socket, host.host_id, event, now, attachment, context);
     if (event.kind !== "Welcomed") return;
     const welcomed = event.channelProtocol < control.HOLDS_CHANNEL_PROTOCOL ? control.welcome(null, context) : null;
-    await Promise.all([welcomed, this.hello(host.host_id, event, now)]);
+    const [, wakeDiskAvailableMib] = await Promise.all([welcomed, this.hello(host.host_id, event, now)]);
+    socket.serializeAttachment({ ...this.attachment(socket), wakeDiskAvailableMib });
   }
 
   private async take(
@@ -377,9 +410,11 @@ export class HostChannel extends DurableObject<Env> {
     }
     const boxCapacity = boxCapacityOf(attachment);
     const digest = await sha256Hex(JSON.stringify(tenantRelevant(beat, heldTurnIds, boxCapacity, ledger.sent)));
-    const forward = nextForward(attachment.forwarded, digest, beat.diskFree);
+    const woken = this.pendingWake();
+    const diskRose = reachedWakeDisk(attachment.wakeDiskAvailableMib, beat.diskFree);
+    const forward = nextForward(attachment.forwarded, digest, beat.diskFree, woken !== null || diskRose);
     if (forward !== null) {
-      await tenantApi(this.env.TENANT, tenantId).call("hostHeartbeat", {
+      const { wakeDiskAvailableMib } = await tenantApi(this.env.TENANT, tenantId).call("hostHeartbeat", {
         tenantId,
         hostId,
         boxCapacity,
@@ -392,7 +427,9 @@ export class HostChannel extends DurableObject<Env> {
         heldClaudeSetupIds: beat.heldClaudeSetupIds,
         heldTurnIds,
       });
+      if (woken !== null) this.db.update(hostSchema.wake).set({ forwardedGeneration: woken }).run();
       attachment.forwarded = forward;
+      attachment.wakeDiskAvailableMib = wakeDiskAvailableMib;
       socket.serializeAttachment(attachment);
     }
     if (socket.readyState === WebSocket.READY_STATE_OPEN) control.beat(context);
@@ -415,7 +452,7 @@ export class HostChannel extends DurableObject<Env> {
     return control.send(attachment.connection, reply, context);
   }
 
-  private async hello(hostId: string, welcomed: control.Welcomed, now: number): Promise<void> {
+  private async hello(hostId: string, welcomed: control.Welcomed, now: number): Promise<number | undefined> {
     await this.armDeadline(now);
     const db = this.env.DB;
     const { channelProtocolOldest, guestProtocol } = welcomed;
@@ -449,7 +486,7 @@ export class HostChannel extends DurableObject<Env> {
             .bind(hostId, guestProtocol.guestProtocolOldest, guestProtocol.guestProtocolVersion),
     ]);
     const tenantId = await this.tenantOf(hostId);
-    await tenantApi(this.env.TENANT, tenantId).call("hostHello", {
+    const { wakeDiskAvailableMib } = await tenantApi(this.env.TENANT, tenantId).call("hostHello", {
       tenantId,
       hostId,
       boxCapacity: welcomed.boxCapacity,
@@ -459,6 +496,7 @@ export class HostChannel extends DurableObject<Env> {
       channelProtocol: welcomed.channelProtocol,
       heldTurnIds: welcomed.heldTurnIds,
     });
+    return wakeDiskAvailableMib;
   }
 
   private async tenantOf(hostId: string): Promise<string> {
@@ -565,8 +603,13 @@ export class HostChannel extends DurableObject<Env> {
     }
     return {
       send: (envelope: ControlEnvelope) => {
+        const data = JSON.stringify(envelope);
         if (this.revokedMark()) return this.closeRevoked(socket);
-        socket.send(JSON.stringify(envelope));
+        try {
+          socket.send(data);
+        } catch {
+          return;
+        }
       },
       close: (code: number, reason: string) => socket.close(code, reason.slice(0, CLOSE_REASON_LIMIT)),
     };

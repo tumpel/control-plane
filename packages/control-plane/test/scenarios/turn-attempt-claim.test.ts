@@ -49,47 +49,6 @@ test("a resumed turn requeued onto the same host rejects a claim for its old box
   assert.equal((await world.turn(turnId)).state, "Completed");
 });
 
-test("a late claim for an undelivered turn leaves its warm box available for the next turn", async (t) => {
-  const world = await World.open();
-  t.after(() => world.close());
-  const host = await world.hostOnline("host-1");
-  const session = await world.startSession({ prompt: "start work", tags: [] });
-  const first = host.takeOffer();
-  await host.claims(first);
-  await host.finishes(first);
-
-  const channel = world.hostChannel(host.hostId);
-  const send = channel.send.bind(channel);
-  t.mock.method(
-    channel,
-    "send",
-    async (message: Parameters<typeof send>[0]) => {
-      await send(message);
-      throw new Error("the offer send failed after delivery");
-    },
-    { times: 1 },
-  );
-  const { turnId } = await world.sendTurn(session.sessionId, "continue work");
-  const late = host.takeOffer();
-  assert.equal(late.turnId, turnId);
-  assert.equal(late.boxId, first.boxId);
-  const failed = await world.turn(turnId);
-  assert.equal(failed.state, "Failed");
-  assert.equal(failed.reason, "Undelivered");
-  assert.equal((await world.session(session.sessionId)).state, "Idle");
-
-  host.send({ type: "TurnClaim", turnId, boxId: late.boxId });
-  assert.deepEqual(await host.next("TurnWithdrawn"), { type: "TurnWithdrawn", turnId });
-  assert.equal(host.holds("BoxDiscard"), false);
-
-  const next = await world.sendTurn(session.sessionId, "keep working on the warm box");
-  const offer = host.takeOffer();
-  assert.equal(offer.turnId, next.turnId);
-  assert.equal(offer.boxId, first.boxId);
-  await host.claims(offer);
-  assert.equal((await world.turn(next.turnId)).state, "Running");
-});
-
 test("a reconnect withdraws the unacked offer for a held turn", async (t) => {
   const world = await World.open();
   t.after(() => world.close());

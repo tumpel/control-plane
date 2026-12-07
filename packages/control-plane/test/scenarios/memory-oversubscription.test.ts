@@ -156,7 +156,7 @@ test("a v42 host refuses a 4096 MiB box with 34816 of 36130 MiB held against its
   );
 });
 
-test("a disk percentage raise appends nothing, and only a raise of a v43 host's memory percentage appends CapacityAvailable and offers the held turn", async (t) => {
+test("a disk percentage raise appends nothing, and only a raise of a v43 host's memory percentage appends CapacityAvailable and offers the held turn at the next unchanged heartbeat", async (t) => {
   const { world, host, personaId, held, worker } = await heldOnFullHost(t, 10, 33000);
   await world.subscribe(worker.session, {
     prompt: "Continue the work",
@@ -198,11 +198,15 @@ test("a disk percentage raise appends nothing, and only a raise of a v43 host's 
   assert.equal(host.holds("TurnOffer"), false);
 
   assert.equal((await patchDisk(150)).status, 200);
+  await host.beats();
+  await host.beats();
   assert.deepEqual(await signals(), []);
   assert.equal(host.holds("TurnOffer"), false);
 
   assert.equal((await patch(25)).status, 200);
   assert.deepEqual(await signals(), [{ hostId: host.hostId, code: "PoolExhausted" }]);
+  assert.equal(host.holds("TurnOffer"), false);
+  await host.beats();
   assert.equal(host.takeOffer().turnId, held.turnId);
 });
 

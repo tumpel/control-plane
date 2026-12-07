@@ -15,7 +15,6 @@ import {
   discover,
   exchangeCode,
   needsRefresh,
-  pkcePair,
   REFRESH_MARGIN_MS,
   refreshBundle,
   register,
@@ -28,6 +27,7 @@ import { sha256Hex } from "./crypto.ts";
 import { seal, unseal } from "./envelope.ts";
 import { type Fetch, signState } from "./github.ts";
 import { keyStoreOf } from "./key-store.ts";
+import { pkcePair } from "./provider-connect.ts";
 import { TenantOpenRouterAuthorizations } from "./tenant-openrouter-authorizations";
 import { TUMPEL_CONNECTOR_ID } from "./turn-token.ts";
 

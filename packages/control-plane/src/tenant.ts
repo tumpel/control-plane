@@ -821,14 +821,14 @@ export class Tenant extends TenantConnectors {
     hostHello: async ({ tenantId, hostId, boxCapacity, usage, diskFree, now, channelProtocol, heldTurnIds }) => {
       await this.hostHello(tenantId, hostId, { boxCapacity, channelProtocol, usage, diskFree, now }, heldTurnIds);
       await this.failUncarriedSetups(hostId, channelProtocol, now);
-      return {};
+      return { wakeDiskAvailableMib: this.wakeDisk(tenantId, hostId) };
     },
     hostHeartbeat: async (input) => {
       const { tenantId, hostId, boxCapacity, usage, diskFree, reportedHealth, now, channelProtocol } = input;
       const report = { boxCapacity, channelProtocol, usage, diskFree, now };
       await this.hostHeartbeat(tenantId, hostId, report, reportedHealth, input);
       await this.failUnheldClaudeSetups(hostId, input.heldClaudeSetupIds, now);
-      return {};
+      return { wakeDiskAvailableMib: this.wakeDisk(tenantId, hostId) };
     },
     hostGone: ({ hostId, heardAt }) => {
       this.hostGone(hostId, Date.parse(heardAt));

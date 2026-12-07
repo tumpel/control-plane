@@ -147,7 +147,7 @@ test("the host channel forwards the heartbeat that omits a running turn and stop
   assert.equal(heartbeats.mock.callCount(), settled);
 });
 
-test("the tenant fails an offer the host acknowledged and never held, after two heartbeats from an idle host", async (t) => {
+test("the tenant requeues and offers again an offer the host acknowledged and never held, after two heartbeats from an idle host", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
@@ -162,8 +162,8 @@ test("the tenant fails an offer the host acknowledged and never held, after two 
   assert.equal((await world.turn(offer.turnId)).state, "Offered");
   await host.beats(holdsNothing);
 
-  const turn = await world.turn(offer.turnId);
-  assert.equal(turn.state === "Failed" ? turn.reason : turn.state, "HostDropped");
+  assert.equal((await world.turn(offer.turnId)).state, "Offered");
+  assert.equal(host.takeOffer().turnId, offer.turnId);
 });
 
 test("a host whose report is absent but recently heard reads Degraded and takes no session until it beats", async (t) => {

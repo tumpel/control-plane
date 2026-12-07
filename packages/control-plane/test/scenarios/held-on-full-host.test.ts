@@ -1,22 +1,14 @@
 import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
-import {
-  BoxDiskLimit,
-  BoxMemoryLimit,
-  GetTurnFailureResultSchema,
-  ProblemSchema,
-  StartSessionResultSchema,
-  TurnSchema,
-} from "@tumpel/schemas";
+import { BoxMemoryLimit, ProblemSchema, TurnSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { request } from "./harness/server.ts";
 import { failsSnapshot, SnapshotRequestSchema } from "./harness/snapshot-chunks.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
-import { SETTINGS, TENANT_ID, World } from "./harness/world.ts";
+import { SETTINGS, World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
 
 const BOX = BoxMemoryLimit.DefaultMib;
-const DISK = BoxDiskLimit.DefaultMib;
 const FULL = DEFAULT_USAGE.memoryBudgetMib;
 
 const stoppedOnFullHost = async (t: TestContext) => {
@@ -282,38 +274,6 @@ test("a resumed turn whose eviction fails is released by its host's heartbeat an
   assert.equal(other.takeOffer().turnId, sent.turnId);
 });
 
-test("a fresh start whose eviction fails keeps its named PoolExhausted with a prompt queued behind it", async (t) => {
-  const world = await World.open();
-  t.after(() => world.close());
-  const host = await world.online(world.owner, "full", { usage: { ...DEFAULT_USAGE, diskBudgetMib: DISK } });
-  await world.startSession({ prompt: "keep work on the box", tags: [] });
-  const idle = host.takeOffer();
-  await host.claims(idle);
-  await host.completes(idle);
-  await failsSnapshot(host, SnapshotRequestSchema.parse(host.take("SnapshotRequest")).snapshotId);
-  await failsSnapshot(host, SnapshotRequestSchema.parse(host.take("SnapshotRequest")).snapshotId);
-  host.report({ memoryHeldMib: BOX, diskHeldMib: DISK });
-  await world.settle();
-
-  const { started } = StartSessionResultSchema.parse(
-    await world.tryStartSession({ prompt: "start another session", tags: [] }),
-  );
-  assert.equal(started.kind, "Started", JSON.stringify(started));
-  const { turnId } = started.started.turn;
-  await world.sendTurn(started.started.session.sessionId, "queued behind the start");
-  await failsSnapshot(host, SnapshotRequestSchema.parse(host.take("SnapshotRequest")).snapshotId);
-  await host.beats();
-
-  const { failure } = GetTurnFailureResultSchema.parse(
-    await world.call("getTurnFailure", { tenantId: TENANT_ID, turnId }),
-  );
-  assert.equal(failure?.reason, "PoolExhausted");
-  assert.equal(
-    failure.detail,
-    `the idle boxes were asked to make room for this turn, and host full is still short of disk: it has a box disk limit of ${DISK} MiB, and its boxes hold ${DISK} MiB of it, so a box disk of ${DISK} MiB does not fit; send the turn again`,
-  );
-});
-
 test("a held head cancelled while the capacity wake places it exposes the next head to the same wake", async (t) => {
   const { world, host, session } = await stoppedOnFullHost(t);
   const cancelled = await world.sendTurn(session.sessionId, "cancel me");
@@ -445,7 +405,7 @@ test("a delivery to an idle subscriber is offered by the end of the request that
   assert.equal(host.takeOffer().sessionId, foreman.session.sessionId);
 });
 
-test("while a turn is held, an unchanged heartbeat or a read places nothing", async (t) => {
+test("while a turn is held, a forwarded unchanged heartbeat reads the hosts once and places nothing, and a read places nothing", async (t) => {
   const { world, host, session } = await stoppedOnFullHost(t);
   await world.sendTurn(session.sessionId, "continue work");
   const prepare = world.db.prepare.bind(world.db);
@@ -458,10 +418,10 @@ test("while a turn is held, an unchanged heartbeat or a read places nothing", as
   await host.beats();
   const read = await world.fetch(world.owner, "GET", `/v1/sessions/${session.sessionId}`);
   assert.equal(read.status, 200);
-  assert.equal(placements, 0);
+  assert.equal(placements, 1);
   assert.equal(
     exec.mock.calls.reduce((sum, call) => sum + (call.result?.toArray().length ?? 0), 0),
-    3,
+    11,
   );
   assert.equal(host.holds("TurnOffer"), false);
 });

@@ -397,7 +397,7 @@ export const setHostLabels = async (
 };
 
 export const patchHost = async (
-  env: Pick<Env, "DB" | "TENANT">,
+  env: Pick<Env, "DB" | "HOST" | "TENANT">,
   tenantId: string,
   hostId: string,
   patch: z.infer<typeof HostPatchSchema>,
@@ -432,8 +432,10 @@ export const patchHost = async (
   if (
     updated.memoryOversubscriptionPercent > host.memoryOversubscriptionPercent ||
     updated.diskOversubscriptionPercent > host.diskOversubscriptionPercent
-  )
+  ) {
+    await env.HOST.get(env.HOST.idFromName(hostId)).raiseWake();
     await tenantApi(env.TENANT, tenantId).call("hostAdmissionRaised", { tenantId, hostId, now });
+  }
   return { ok: true, value: toHost(updated) };
 };
 
