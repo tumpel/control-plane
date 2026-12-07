@@ -4489,7 +4489,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const highest = Math.max(0, ...near.objects.map(({ key }) => draftPartOf(key)));
       if (message.part !== highest && message.part !== highest + 1) {
         return refused(
-          `host ${hostId} sent SnapshotPacks part ${message.part} of snapshot ${message.snapshotId}, but the control plane ${highest === 0 ? `holds no part ${message.part - 1}` : `expects part ${highest + 1}`}, so the snapshot cannot name its packs`,
+          `host ${hostId} sent SnapshotPacks part ${message.part} of snapshot ${message.snapshotId}, but the control plane ${highest === 0 ? `holds no part ${message.part - 1}` : `already holds part ${highest}, above part ${message.part}`}, so the snapshot cannot name its packs`,
         );
       }
     }
