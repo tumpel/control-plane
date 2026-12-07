@@ -135,7 +135,7 @@ const sessionArchived = (sessionId: string, refused: string): Refused =>
     code: "SessionArchived",
     title: "Session archived",
     detail: `session ${sessionId} is archived and takes no ${refused}`,
-    fix: "Start a new session; the archived session's transcript stays readable",
+    fix: "Start a new session",
   });
 
 const hostOffline = async (env: Env, caller: Caller, session: Session, retry: string): Promise<Refused | null> => {

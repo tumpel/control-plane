@@ -54,6 +54,7 @@ import {
   storedKeys,
   type UnreadableSecretSet,
 } from "./secret-members.ts";
+import { type SessionArchiveMessage, sendArchives } from "./session-archive.ts";
 import { checkStart, refusalCode, sendFailure, startRefusal, stranded, unplaced } from "./sessions.ts";
 import {
   recordSupervisorUpdate,
@@ -534,11 +535,20 @@ export class Tenant extends TenantConnectors {
     return response;
   }
 
+  async archiveStopped(message: SessionArchiveMessage): Promise<void> {
+    await this.opened;
+    await this.archiveStoppedSession(message, Date.now());
+    await this.finish();
+  }
+
   private async finish(): Promise<void> {
-    await this.offerDue(this.tenantName());
+    const tenantId = this.tenantName();
+    await this.offerDue(tenantId);
     this.wakeEvents();
     this.wakeWebhooks();
-    this.ctx.waitUntil(this.deliverPushes(this.tenantName()));
+    this.ctx.waitUntil(this.deliverPushes(tenantId));
+    const stopped = this.stoppedSessions.splice(0).map((session) => ({ tenantId, ...session }));
+    await sendArchives(this.env.SESSION_ARCHIVE, stopped);
   }
 
   private tenantName(): string {
