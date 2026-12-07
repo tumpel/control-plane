@@ -4,9 +4,7 @@ import {
   type ConfigChangeSchema,
   type ConfigSecretSetSchema,
   type EffectiveHarnessVersionSchema,
-  type HarnessPinCreateSchema,
   PersonaFileLimit,
-  type SecretSetCreateSchema,
   type SecretSetSchema,
   type SecretValueSchema,
   type SessionSchema,
@@ -14,10 +12,10 @@ import {
   type TriggerSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
-import type { GitHubUser } from "./github.ts";
 import type { HostRecord } from "./host-record.ts";
 import { problem } from "./http.ts";
-import type { StoredFile, StoredPersona } from "./persona-files.ts";
+import type { StoredPersona } from "./persona-files.ts";
+import type { TenantInput } from "./tenant-api.ts";
 import { conditionRows } from "./trigger-match.ts";
 
 export type PlanRequest = z.infer<typeof TenantConfigPlanRequestSchema>;
@@ -36,29 +34,10 @@ export type SecretMember = z.infer<typeof SecretValueSchema>;
 export type Member = SecretKey | SecretMember;
 type Pin = z.infer<typeof EffectiveHarnessVersionSchema>;
 type Session = z.infer<typeof SessionSchema>;
-type SecretSetWrite = z.infer<typeof SecretSetCreateSchema>;
-type HarnessPinWrite = z.infer<typeof HarnessPinCreateSchema>;
-type PersonaWrite = Pick<
-  StoredPersona,
-  "name" | "harness" | "secretSetId" | "connectorIds" | "boxRetention" | "tumpelMcp"
-> & {
-  boxMemoryMib: number;
-  boxDiskMib: number;
-  files: StoredFile[];
-};
+export type ConfigWrite = TenantInput<"applyConfig">["writes"][number];
 
-export type ConfigWrite =
-  | { kind: "CreateSecretSet"; secretSetId: string; secretSet: SecretSetWrite; githubUser: GitHubUser | null }
-  | { kind: "RewriteSecretSet"; secretSetId: string; secretSet: SecretSetWrite; githubUser: GitHubUser | null }
-  | { kind: "DeleteSecretSet"; secretSetId: string }
-  | { kind: "CreatePersona"; persona: PersonaWrite }
-  | { kind: "UpdatePersona"; personaId: string; persona: Omit<PersonaWrite, "harness"> }
-  | { kind: "DeletePersona"; personaId: string }
-  | { kind: "Pin"; pin: HarnessPinWrite }
-  | { kind: "Unpin"; harness: string }
-  | { kind: "CreateTrigger"; trigger: ConfigTrigger; principalId: string }
-  | { kind: "UpdateTrigger"; triggerId: string; trigger: ConfigTrigger; principalId: string }
-  | { kind: "DeleteTrigger"; triggerId: string };
+export const configSetNames = (persona: ConfigPersona): string[] =>
+  "secretSetNames" in persona ? persona.secretSetNames : [persona.secretSetName];
 
 export interface Live {
   personas: StoredPersona[];
@@ -167,14 +146,14 @@ export const changeOf = (step: Step): ConfigChange => {
         action: "Create",
         resource: "Persona",
         name: step.persona.name,
-        description: `create persona ${step.persona.name} running ${step.persona.harness} on secret set ${step.persona.secretSetName}${fileList(step.files, [])}`,
+        description: `create persona ${step.persona.name} running ${step.persona.harness} on secret set ${configSetNames(step.persona).join(", ")}${fileList(step.files, [])}`,
       };
     case "UpdatePersona":
       return {
         action: "Update",
         resource: "Persona",
         name: step.persona.name,
-        description: `update persona ${step.persona.name} (${step.personaId}) running ${step.persona.harness} on secret set ${step.persona.secretSetName}${fileList(step.files, step.removed)}`,
+        description: `update persona ${step.persona.name} (${step.personaId}) running ${step.persona.harness} on secret set ${configSetNames(step.persona).join(", ")}${fileList(step.files, step.removed)}`,
       };
     case "DeletePersona":
       return {
@@ -368,7 +347,10 @@ const planPersonas = (
     const removed = [...held.keys()].filter((path) => !wanted.has(path)).sort();
     const tumpelMcp = persona.tumpelMcp ?? false;
     const unchanged =
-      setIds.get(persona.secretSetName) === current.secretSetId &&
+      configSetNames(persona)
+        .map((name) => setIds.get(name))
+        .sort()
+        .join() === [...current.secretSetIds].sort().join() &&
       persona.connectorNames.map((name) => connectorIds.get(name)).join() === current.connectorIds.join() &&
       (persona.boxMemoryMib ?? BoxMemoryLimit.DefaultMib) === current.boxMemoryMib &&
       (persona.boxDiskMib ?? BoxDiskLimit.DefaultMib) === current.boxDiskMib &&
@@ -504,10 +486,22 @@ export interface Desired {
   secretEnvs: Set<string>;
 }
 
-export type Planned = { ok: true; steps: Step[] } | { ok: false; problems: string[] };
+export type Planned = { ok: true; steps: Step[] } | { ok: false; problems: string[]; legacyPersona?: string };
 
 export const planOf = (desired: Desired, live: Live): Planned => {
   const { config } = desired;
+  for (const persona of config.personas) {
+    if ("secretSetNames" in persona) continue;
+    const current = live.personas.find(({ name }) => name === persona.name);
+    if (current === undefined || current.secretSetIds.length < 2) continue;
+    const names = live.secretSets
+      .filter(({ secretSetId }) => current.secretSetIds.includes(secretSetId))
+      .map(({ name }) => name)
+      .sort()
+      .join(", ");
+    const legacyPersona = `Persona "${persona.name}" lists ${names}.`;
+    return { ok: false, problems: [`${legacyPersona} Send secretSetNames with the whole list.`], legacyPersona };
+  }
   const problems: string[] = [];
   const rename = "give each one its own name";
   checkUnique(
@@ -563,10 +557,19 @@ export const planOf = (desired: Desired, live: Live): Planned => {
     "list each host once",
   );
   const fileSets = new Set(config.secretSets.map((set) => set.name));
-  for (const persona of config.personas.filter((each) => !fileSets.has(each.secretSetName))) {
-    problems.push(
-      `persona ${JSON.stringify(persona.name)} names secret set ${JSON.stringify(persona.secretSetName)}, which the config does not hold; add it to secretSets or name one that is there`,
+  for (const persona of config.personas) {
+    const names = configSetNames(persona);
+    checkUnique(
+      problems,
+      `in persona ${JSON.stringify(persona.name)} the secret set`,
+      names,
+      "list each secret set once",
     );
+    for (const name of names.filter((name) => !fileSets.has(name))) {
+      problems.push(
+        `persona ${JSON.stringify(persona.name)} names secret set ${JSON.stringify(name)}, which the config does not hold; add it to secretSets or name one that is there`,
+      );
+    }
   }
   const envs = [...new Set(config.secretSets.flatMap((set) => set.secrets.map((secret) => secret.valueFrom.env)))];
   const rewrite = desired.secretEnvs.size > 0;

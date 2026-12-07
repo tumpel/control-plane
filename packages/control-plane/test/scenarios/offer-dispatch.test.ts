@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { CreateSecretSetResultSchema, ListPersonasResultSchema, PatchPersonaResultSchema } from "@tumpel/schemas";
 import { installApp } from "./harness/github.ts";
-import { TENANT_ID, World } from "./harness/world.ts";
+import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
 
 test("an unacked offer is resent with the secret set used to build each grant", async (t) => {
   const world = await World.open();
@@ -28,6 +28,7 @@ test("an unacked offer is resent with the secret set used to build each grant", 
   const { written } = CreateSecretSetResultSchema.parse(
     await world.call("createSecretSet", {
       tenantId: TENANT_ID,
+      caller: { kind: "Person", principalId: PRINCIPAL_ID },
       secretSet: {
         name: "replacement",
         secrets: [{ kind: "ApiKey", name: keyName, provider: "Anthropic", value: replacementKey }],
@@ -41,6 +42,7 @@ test("an unacked offer is resent with the secret set used to build each grant", 
   const patched = PatchPersonaResultSchema.parse(
     await world.call("patchPersona", {
       tenantId: TENANT_ID,
+      caller: { kind: "Person", principalId: PRINCIPAL_ID },
       personaId: persona.personaId,
       patch: { secretSetId },
       now: Date.now(),

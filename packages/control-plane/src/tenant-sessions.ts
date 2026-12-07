@@ -32,6 +32,7 @@ import {
   type TurnSendSchema,
 } from "@tumpel/schemas";
 import { and, eq, inArray, ne, or, sql as query } from "drizzle-orm";
+import { v4 as uuidV4 } from "uuid";
 import type { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import { boundedTo, turnFailureDetail } from "./bounded-detail.ts";
@@ -126,7 +127,16 @@ import {
   type ReleaseRead,
   readRelease,
 } from "./releases";
-import { type MemberRow, storedKeys, toMember } from "./secret-members.ts";
+import {
+  type HeldMember,
+  type MemberRow,
+  resolveSecretUnion,
+  type SecretSetBinding,
+  type SecretSetUnionRefused,
+  type SecretUnion,
+  storedKeys,
+  toMember,
+} from "./secret-members.ts";
 import { drawSessionName } from "./session-names.ts";
 import { why } from "./sessions.ts";
 import { presenceGraceMs, settingsOf, turnCredentialSeconds } from "./settings";
@@ -214,7 +224,7 @@ export type Started<T> =
   | { kind: "ConnectorDisconnected"; names: string[] }
   | ReleaseUnreadable;
 
-export type SessionStarted<T> = Started<T> | z.infer<typeof SessionTagsOverLimitSchema>;
+export type SessionStarted<T> = Started<T> | z.infer<typeof SessionTagsOverLimitSchema> | SecretSetUnionRefused;
 
 type ImageLookup = { kind: "Read"; image: ImageAvailability } | ReleaseUnreadable;
 
@@ -231,7 +241,8 @@ export type Sent =
   | { kind: "Stopping" }
   | { kind: "Archived" }
   | { kind: "Failed" }
-  | { kind: "CredentialRefused"; personaId: string; refusal: CredentialRefusal };
+  | { kind: "CredentialRefused"; personaId: string; refusal: CredentialRefusal }
+  | SecretSetUnionRefused;
 
 type SendRefusal = Exclude<Sent, { kind: "Sent" }>;
 
@@ -333,7 +344,6 @@ type SessionViewRow = SessionRow & {
 };
 
 type PersonaRow = {
-  secretSetId: string;
   boxMemoryMib: number;
   boxDiskMib: number;
   boxRetention: BoxRetention;
@@ -1191,19 +1201,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected personaRow(personaId: string): PersonaRow | null {
     const [row] = this.ctx.storage.sql
       .exec<{
-        secret_set_id: string;
         box_memory_mib: number;
         box_disk_mib: number;
         box_retention: BoxRetention;
         tumpel_mcp: number;
-      }>(
-        "SELECT secret_set_id, box_memory_mib, box_disk_mib, box_retention, tumpel_mcp FROM personas WHERE persona_id = ?",
-        personaId,
-      )
+      }>("SELECT box_memory_mib, box_disk_mib, box_retention, tumpel_mcp FROM personas WHERE persona_id = ?", personaId)
       .toArray();
     if (row === undefined) return null;
     return {
-      secretSetId: row.secret_set_id,
       boxMemoryMib: row.box_memory_mib,
       boxDiskMib: row.box_disk_mib,
       boxRetention: row.box_retention,
@@ -1246,39 +1251,60 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return persona;
   }
 
-  private secretSetName(session: SessionRow): string {
-    const [row] = this.ctx.storage.sql
-      .exec<{ name: string }>(
-        "SELECT s.name FROM personas p JOIN secret_sets s ON s.secret_set_id = p.secret_set_id WHERE p.persona_id = ?",
-        session.persona_id,
-      )
-      .toArray();
-    if (row === undefined) {
-      throw new Error(`persona ${session.persona_id} of session ${session.session_id} runs on no secret set`);
-    }
-    return row.name;
+  protected personaSecretSets(personaId: string): SecretSetBinding[] {
+    const { personaSecretSets, secretSets } = tenantSchema;
+    return durableDb(this.ctx.storage, tenantSchema)
+      .select({ secretSetId: secretSets.secretSetId, name: secretSets.name })
+      .from(personaSecretSets)
+      .innerJoin(secretSets, eq(secretSets.secretSetId, personaSecretSets.secretSetId))
+      .where(eq(personaSecretSets.personaId, personaId))
+      .orderBy(secretSets.name)
+      .all();
+  }
+
+  protected secretUnion(sets: readonly SecretSetBinding[]): SecretUnion {
+    return resolveSecretUnion(sets, ({ secretSetId }) => memberRows(this.ctx.storage.sql, secretSetId));
+  }
+
+  private secretSetNames(session: SessionRow): string {
+    return this.personaSecretSets(session.persona_id)
+      .map(({ name }) => name)
+      .join(", ");
   }
 
   private cloneFailureDetail(session: SessionRow, hostDetail: string): string {
-    return `${hostDetail}. Check that ${session.repository} exists and that the GitHub App installation or the GITHUB_TOKEN of secret set ${this.secretSetName(session)} can read it, then start a new session`;
+    return `${hostDetail}. Check that ${session.repository} exists and that the GitHub App installation or the GITHUB_TOKEN in the persona's secret sets (${this.secretSetNames(session)}) can read it, then start a new session`;
   }
 
-  private refusedSetDetail(session: SessionRow, hostDetail: string): string {
-    const name = this.secretSetName(session);
-    return `${hostDetail}. The credential comes from secret set ${name}; replace its value, then send the turn again`;
+  private refusedSetDetail(session: SessionRow, turnId: string, hostId: string, hostDetail: string): string {
+    const held = this.handoverHolder(turnId, hostId);
+    const { secretSets } = tenantSchema;
+    const set =
+      held === undefined
+        ? undefined
+        : durableDb(this.ctx.storage, tenantSchema)
+            .select({ name: secretSets.name })
+            .from(secretSets)
+            .where(eq(secretSets.secretSetId, held.secretSetId))
+            .get();
+    if (set !== undefined) {
+      return `${hostDetail}. The credential comes from secret set ${set.name}; replace its value, then send the turn again`;
+    }
+    return `${hostDetail}. Check the credential in the persona's secret sets (${this.secretSetNames(session)}), then send the turn again`;
   }
 
-  private refusedCredential(session: SessionRow, now: number): CredentialRefusal | null {
+  private refusedCredential(
+    session: SessionRow,
+    members: readonly HeldMember[],
+    now: number,
+  ): CredentialRefusal | null {
     const entry = catalogEntry(session.harness, session.harness_version);
     if (entry === undefined) throw new Error(`${session.harness} ${session.harness_version} left the harness catalog`);
-    const persona = this.personaRow(session.persona_id);
-    if (persona === null) {
-      throw new Error(`session ${session.session_id} runs on persona ${session.persona_id}, which is gone`);
-    }
-    const stored = storedKeys(memberRows(this.ctx.storage.sql, persona.secretSetId));
+    const stored = storedKeys(members.map(({ row }) => row));
     if (stored.kind === "Unreadable") {
+      const holder = members.find(({ row }) => row.name === stored.name);
       throw new Error(
-        `member ${stored.name} of secret set ${persona.secretSetId} no longer matches its kind (${stored.detail}); write it again, then send the turn again`,
+        `member ${stored.name} of secret set ${holder?.set.name} no longer matches its kind (${stored.detail}); write it again, then send the turn again`,
       );
     }
     const checked = checkModelCredential(entry, stored.keys, session.model, now);
@@ -1307,6 +1333,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return keyStoreOf(this.env).unwrap(wrapped);
   }
 
+  protected secretSetRevision(secretSetId: string, now: number): number {
+    const { secretSets } = tenantSchema;
+    const set = durableDb(this.ctx.storage, tenantSchema)
+      .select({ updatedAt: secretSets.updatedAt })
+      .from(secretSets)
+      .where(eq(secretSets.secretSetId, secretSetId))
+      .get();
+    return set === undefined ? now : Math.max(now, set.updatedAt + 1);
+  }
+
   protected replaceCredentialMember(
     secretSetId: string,
     member: { kind: "SubscriptionToken" | "CredentialFile"; name: string; provider: string },
@@ -1315,6 +1351,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     now: number,
   ): void {
     const sql = this.ctx.storage.sql;
+    const revision = this.secretSetRevision(secretSetId, now);
     for (const table of ["secret_expiries", "secret_credentials", "secret_values"]) {
       sql.exec(`DELETE FROM ${table} WHERE secret_set_id = ? AND name = ?`, secretSetId, member.name);
     }
@@ -1324,7 +1361,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       member.name,
       member.kind,
       sealed,
-      now,
+      revision,
     );
     sql.exec(
       "INSERT INTO secret_credentials (secret_set_id, name, provider) VALUES (?, ?, ?)",
@@ -1338,36 +1375,88 @@ export abstract class TenantSessions extends DurableObject<Env> {
       member.name,
       expiresAt,
     );
-    sql.exec("UPDATE secret_sets SET updated_at = ? WHERE secret_set_id = ?", now, secretSetId);
+    sql.exec("UPDATE secret_sets SET updated_at = ? WHERE secret_set_id = ?", revision, secretSetId);
   }
 
-  private async storeCredentialFile(session: SessionRow, credentialFile: string): Promise<void> {
-    const persona = this.personaRow(session.persona_id);
-    if (persona === null) return;
-    const { secretSetId } = persona;
-    const [held] = this.ctx.storage.sql
-      .exec<{ name: string; provider: string; expires_at: string }>(
-        `SELECT secret_values.name, secret_credentials.provider, secret_expiries.expires_at FROM secret_values
-        JOIN secret_credentials USING (secret_set_id, name) JOIN secret_expiries USING (secret_set_id, name)
-        WHERE secret_values.secret_set_id = ? AND secret_values.kind = 'CredentialFile'`,
-        secretSetId,
-      )
-      .toArray();
+  private handoverHolder(
+    turnId: string,
+    hostId: string,
+  ):
+    | {
+        secretSetId: string;
+        memberName: string;
+        memberUpdatedAt: number;
+      }
+    | undefined {
+    const { credentialHandoverHolders: holder, credentialHandovers: handover } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const latest = db
+      .select({ id: handover.credentialHandoverId })
+      .from(handover)
+      .where(and(eq(handover.turnId, turnId), eq(handover.hostId, hostId)))
+      .orderBy(query`${handover.createdAt} DESC, ${handover}.${query.identifier("rowid")} DESC`)
+      .limit(1);
+    return db
+      .select({
+        secretSetId: holder.secretSetId,
+        memberName: holder.memberName,
+        memberUpdatedAt: holder.memberUpdatedAt,
+      })
+      .from(holder)
+      .where(eq(holder.credentialHandoverId, latest))
+      .get();
+  }
+
+  private async storeCredentialFile(
+    session: SessionRow,
+    turnId: string,
+    hostId: string,
+    credentialFile: string,
+  ): Promise<void> {
+    const held = this.handoverHolder(turnId, hostId);
     if (held === undefined) return;
-    const now = Date.now();
-    const sealed = await seal(await this.dataKey(), credentialFile, sealContext(secretSetId, held.name));
-    const member = { kind: "CredentialFile" as const, name: held.name, provider: held.provider };
-    const expiresAt = accessTokenExpiry(credentialFile) ?? held.expires_at;
-    this.ctx.storage.transactionSync(() => this.replaceCredentialMember(secretSetId, member, sealed, expiresAt, now));
+    const { secretValues: values, secretExpiries: expiries, personaSecretSets: bindings, secretSets } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const { secretSetId, memberName, memberUpdatedAt } = held;
+    const sealed = await seal(await this.dataKey(), credentialFile, sealContext(secretSetId, memberName));
+    const expiresAt = accessTokenExpiry(credentialFile);
+    this.ctx.storage.transactionSync(() => {
+      const now = this.secretSetRevision(secretSetId, Math.max(Date.now(), memberUpdatedAt + 1));
+      const currentBinding = db
+        .select({ secretSetId: bindings.secretSetId })
+        .from(bindings)
+        .where(and(eq(bindings.personaId, session.persona_id), eq(bindings.secretSetId, secretSetId)));
+      const written = db
+        .update(values)
+        .set({ sealed, updatedAt: now })
+        .where(
+          and(
+            eq(values.secretSetId, secretSetId),
+            eq(values.name, memberName),
+            eq(values.kind, "CredentialFile"),
+            eq(values.updatedAt, memberUpdatedAt),
+            inArray(values.secretSetId, currentBinding),
+          ),
+        )
+        .returning({ name: values.name })
+        .get();
+      if (written === undefined) return;
+      if (expiresAt !== null) {
+        db.update(expiries)
+          .set({ expiresAt })
+          .where(and(eq(expiries.secretSetId, secretSetId), eq(expiries.name, memberName)))
+          .run();
+      }
+      db.update(secretSets).set({ updatedAt: now }).where(eq(secretSets.secretSetId, secretSetId)).run();
+    });
   }
 
-  protected async members(secretSetId: string): Promise<SecretMember[]> {
-    const rows = memberRows(this.ctx.storage.sql, secretSetId);
+  protected async unsealMembers(rows: readonly HeldMember[]): Promise<SecretMember[]> {
     if (rows.length === 0) return [];
     const dataKey = await this.dataKey();
     const members: SecretMember[] = [];
-    for (const row of rows) {
-      const value = await unseal(dataKey, row.sealed, sealContext(secretSetId, row.name));
+    for (const { row, set } of rows) {
+      const value = await unseal(dataKey, row.sealed, sealContext(set.secretSetId, row.name));
       members.push(toMember(row, value));
     }
     return members;
@@ -1449,26 +1538,26 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private async commitIdentityOf(
     minted: Minted,
     source: RepositoryCredentialSource,
-    secretSetId: string,
-    secretSetName: string,
+    holder: SecretSetBinding | undefined,
+    secretSetNames: string,
   ): Promise<IdentityAnswer> {
     if (minted.kind === "Minted") return this.botIdentity(minted.token);
-    if (source === "None") {
+    if (source === "None" || holder === undefined) {
       return {
         kind: "Refused",
-        detail: `the turn has no GitHub credential to clone, commit and push with: no GitHub App installation of the tenant covers its repository and secret set ${secretSetName} holds no ${REPOSITORY_TOKEN}; connect GitHub, or add a Variable member ${REPOSITORY_TOKEN} to the secret set, then send the turn again`,
+        detail: `the turn has no GitHub credential to clone, commit and push with: no GitHub App installation of the tenant covers its repository and the persona's secret set list (${secretSetNames}) holds no ${REPOSITORY_TOKEN}; connect GitHub, or add a Variable member ${REPOSITORY_TOKEN} to the secret set, then send the turn again`,
       };
     }
     const [user] = this.ctx.storage.sql
       .exec<{ github_user_id: number; login: string }>(
         "SELECT github_user_id, login FROM secret_set_github_users WHERE secret_set_id = ?",
-        secretSetId,
+        holder.secretSetId,
       )
       .toArray();
     if (user === undefined) {
       return {
         kind: "Refused",
-        detail: `secret set ${secretSetName} holds a ${REPOSITORY_TOKEN} written before the control plane read its GitHub user; write it again, then send the turn again`,
+        detail: `secret set ${holder.name} holds a ${REPOSITORY_TOKEN} written before the control plane read its GitHub user; write it again, then send the turn again`,
       };
     }
     return { kind: "Identity", identity: commitIdentity({ githubUserId: user.github_user_id, login: user.login }) };
@@ -2606,6 +2695,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     now: number,
     record: (sessionId: string) => void,
     onRefused: StartRefusedBy = () => undefined,
+    prebuild = false,
   ): Promise<SessionStarted<StartedSession>> {
     const { start } = input;
     const tags = this.startTags(input.startedBy, start.tags ?? []);
@@ -2630,6 +2720,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (placement.kind === "Refused") {
       onRefused({ box: { boxMemoryMib, boxDiskMib }, architectures: image.image.architectures }, placement.hosts, tags);
       return { kind: "Unplaced", hosts: placement.hosts };
+    }
+    if (!prebuild) {
+      const union = this.secretUnion(this.personaSecretSets(start.personaId));
+      if (union.kind !== "Resolved") return union;
     }
     const session: SessionRow = {
       session_id: crypto.randomUUID(),
@@ -2763,7 +2857,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (session.state === "Archived") return { kind: "Archived" };
     if (session.state === "Stopping") return { kind: "Stopping" };
     if (session.state === "Failed") return { kind: "Failed" };
-    const refusal = this.refusedCredential(session, now);
+    const union = this.secretUnion(this.personaSecretSets(session.persona_id));
+    if (union.kind !== "Resolved") return union;
+    const refusal = this.refusedCredential(session, union.members, now);
     if (refusal !== null) return { kind: "CredentialRefused", personaId: session.persona_id, refusal };
     const uses = sessionConnectorUses(this.ctx.storage.sql, sessionId);
     const unusable = uses.filter((use) => !use.usable).map((use) => use.name);
@@ -3727,19 +3823,33 @@ export abstract class TenantSessions extends DurableObject<Env> {
         tokenCredential: await turnToken(turnKey, tenantId, turnId, use.connector_id),
       })),
     );
-    const { secretSetId } = persona;
-    const members = prebuild === null ? await this.members(secretSetId) : [];
+    const sets = prebuild === null ? this.personaSecretSets(session.persona_id) : [];
+    const union = this.secretUnion(sets);
+    if (union.kind !== "Resolved") {
+      await this.failTurn(
+        tenantId,
+        turnId,
+        "CredentialRefused",
+        `${union.detail} Update the persona's secret sets, then send the turn again`,
+        iso(now),
+      );
+      return { kind: "Withdrawn" };
+    }
+    const members = await this.unsealMembers(union.members);
+    const checked = prebuild === null ? checkModelCredential(entry, members, session.model, now) : null;
+    const harnessHolder =
+      checked?.kind === "Usable" ? union.members.find(({ row }) => row.name === checked.credential.name) : undefined;
     const dispatch =
       prebuild === null
         ? dispatchVariables(entry, members, session.model, now)
         : { kind: "Ready" as const, variables: [], arguments: [] };
     if (dispatch.kind !== "Ready") {
-      const refused = credentialProblem(
-        dispatch,
-        `secret set ${this.secretSetName(session)}`,
-        session.harness,
-        "send the turn again",
-      );
+      const holder = "name" in dispatch ? union.members.find(({ row }) => row.name === dispatch.name) : undefined;
+      const owner =
+        holder === undefined
+          ? `secret set${sets.length === 1 ? "" : "s"} ${sets.map(({ name }) => name).join(", ")}`
+          : `secret set ${holder.set.name}`;
+      const refused = credentialProblem(dispatch, owner, session.harness, "send the turn again");
       const reason = dispatch.kind === "Expired" ? "CredentialExpired" : "CredentialRefused";
       await this.failTurn(tenantId, turnId, reason, `${refused.detail}; ${refused.fix}`, iso(now));
       return { kind: "Withdrawn" };
@@ -3804,27 +3914,43 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .where(eq(tenantSchema.sessionSpineItems.sessionId, session.session_id))
       .get();
     if (spine !== undefined) variables.push({ name: "RECALL_SPINE_ITEM", value: spine.spineItem });
-    const identity = await this.commitIdentityOf(minted, source, secretSetId, this.secretSetName(session));
+    const repositoryHolder = union.members.find(({ row }) => row.name === REPOSITORY_TOKEN && row.kind === "Variable");
+    const identity = await this.commitIdentityOf(
+      minted,
+      source,
+      repositoryHolder?.set,
+      sets.map(({ name }) => name).join(", "),
+    );
     if (identity.kind === "Refused") {
       await this.failTurn(tenantId, turnId, "RepositoryTokenRefused", identity.detail, iso(now));
       return { kind: "Withdrawn" };
     }
     const handover = {
-      credentialHandoverId: crypto.randomUUID(),
+      credentialHandoverId: uuidV4(),
       turnId,
       hostId,
       variableNames: variables.map((variable) => variable.name),
       createdAt: now,
     };
-    this.ctx.storage.sql.exec(
-      "INSERT INTO credential_handovers (credential_handover_id, turn_id, host_id, variable_names, repository_credential_source, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-      handover.credentialHandoverId,
-      handover.turnId,
-      handover.hostId,
-      JSON.stringify(handover.variableNames),
-      source,
-      handover.createdAt,
-    );
+    this.ctx.storage.transactionSync(() => {
+      const db = durableDb(this.ctx.storage, tenantSchema);
+      db.insert(tenantSchema.credentialHandovers)
+        .values({
+          ...handover,
+          variableNames: JSON.stringify(handover.variableNames),
+          repositoryCredentialSource: source,
+        })
+        .run();
+      if (harnessHolder === undefined) return;
+      db.insert(tenantSchema.credentialHandoverHolders)
+        .values({
+          credentialHandoverId: handover.credentialHandoverId,
+          secretSetId: harnessHolder.set.secretSetId,
+          memberName: harnessHolder.row.name,
+          memberUpdatedAt: harnessHolder.row.updated_at,
+        })
+        .run();
+    });
     const stored = this.ctx.storage.sql
       .exec<StoredSnapshotRow>(
         "SELECT snapshot_id, snapshot_seq, storage_key FROM snapshots WHERE session_id = ? ORDER BY snapshot_seq DESC LIMIT 1",
@@ -3848,7 +3974,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       kind: "Ready",
       credential: {
         credentialHandoverId: handover.credentialHandoverId,
-        ...(prebuild === null ? { secretSetId } : {}),
+        ...(harnessHolder === undefined ? {} : { secretSetId: harnessHolder.set.secretSetId }),
         expiresAt: iso(now + credentialSeconds * 1000),
         variables,
         arguments: dispatch.arguments,
@@ -3960,7 +4086,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if ((message.type === "TurnComplete" || message.type === "TurnFailed") && message.credentialFile !== undefined) {
       const offered = this.offeredTurn(hostId, message);
       if (offered.type === "Refused") return offered;
-      await this.storeCredentialFile(offered.session, message.credentialFile);
+      await this.storeCredentialFile(offered.session, message.turnId, hostId, message.credentialFile);
     }
     if (message.type === "TurnRepositoryCloneFailed") return this.cloneFailed(tenantId, hostId, message);
     if (message.type === "TurnFailed") return this.turnFailed(tenantId, hostId, message);
@@ -4221,7 +4347,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return null;
     }
     const detail =
-      message.reason === "CredentialRefused" ? this.refusedSetDetail(session, message.detail) : message.detail;
+      message.reason === "CredentialRefused"
+        ? this.refusedSetDetail(session, turn.turn_id, hostId, message.detail)
+        : message.detail;
     await this.failTurn(tenantId, turn.turn_id, message.reason, detail, message.failedAt);
     return null;
   }

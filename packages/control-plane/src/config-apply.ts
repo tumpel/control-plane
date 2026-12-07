@@ -8,12 +8,14 @@ import {
   SecretValueSchema,
   type TenantConfigApplySchema,
 } from "@tumpel/schemas";
+import { v4 as uuidV4 } from "uuid";
 import type { z } from "zod";
 import { decodeBase64 } from "./channel/protocol.ts";
 import {
   type ConfigPersona,
   type ConfigWrite,
   changeOf,
+  configSetNames,
   type HarnessPinCreate,
   type Live,
   type Member,
@@ -98,7 +100,7 @@ interface Prepare {
   values: Map<string, string>;
   setIds: Map<string, string>;
   members: Map<string, Member[]>;
-  heldSets: Map<string, string>;
+  heldSets: Map<string, string[]>;
   connectorIds: Map<string, string>;
   pins: HarnessPinCreate[];
 }
@@ -134,8 +136,8 @@ const checkedFiles = (
     {
       harness: persona.harness,
       files: fileWrites(files),
-      secretSetName: persona.secretSetName,
-      members: membersOf(prepare, persona.secretSetName),
+      secretSetName: configSetNames(persona).join(", "),
+      members: configSetNames(persona).flatMap((name) => membersOf(prepare, name)),
       pins: prepare.pins,
       newSecretSet,
     },
@@ -178,7 +180,7 @@ const writeOf = async (step: Step, prepare: Prepare): Promise<Outcome<ConfigWrit
     case "CreatePersona": {
       const files = await checkedFiles(prepare, step.persona, step.files, true);
       if (!files.ok) return files;
-      const secretSetId = setIdOf(prepare, step.persona.secretSetName);
+      const secretSetIds = configSetNames(step.persona).map((name) => setIdOf(prepare, name));
       return {
         ok: true,
         value: {
@@ -186,7 +188,7 @@ const writeOf = async (step: Step, prepare: Prepare): Promise<Outcome<ConfigWrit
           persona: {
             name: step.persona.name,
             harness: step.persona.harness,
-            secretSetId,
+            secretSetIds,
             connectorIds: connectorIdsOf(prepare, step.persona.connectorNames),
             boxMemoryMib: step.persona.boxMemoryMib ?? BoxMemoryLimit.DefaultMib,
             boxDiskMib: step.persona.boxDiskMib ?? BoxDiskLimit.DefaultMib,
@@ -198,8 +200,9 @@ const writeOf = async (step: Step, prepare: Prepare): Promise<Outcome<ConfigWrit
       };
     }
     case "UpdatePersona": {
-      const secretSetId = setIdOf(prepare, step.persona.secretSetName);
-      const newSecretSet = prepare.heldSets.get(step.personaId) !== secretSetId;
+      const secretSetIds = configSetNames(step.persona).map((name) => setIdOf(prepare, name));
+      const held = prepare.heldSets.get(step.personaId);
+      const newSecretSet = held?.length !== secretSetIds.length || secretSetIds.some((id) => !held.includes(id));
       const files = await checkedFiles(prepare, step.persona, step.files, newSecretSet);
       if (!files.ok) return files;
       return {
@@ -209,7 +212,7 @@ const writeOf = async (step: Step, prepare: Prepare): Promise<Outcome<ConfigWrit
           personaId: step.personaId,
           persona: {
             name: step.persona.name,
-            secretSetId,
+            ...("secretSetName" in step.persona ? { secretSetId: secretSetIds[0] } : { secretSetIds }),
             connectorIds: connectorIdsOf(prepare, step.persona.connectorNames),
             boxMemoryMib: step.persona.boxMemoryMib ?? BoxMemoryLimit.DefaultMib,
             boxDiskMib: step.persona.boxDiskMib ?? BoxDiskLimit.DefaultMib,
@@ -268,12 +271,12 @@ const prepared = async (
     values,
     setIds: new Map(live.secretSets.map((set) => [set.name, set.secretSetId])),
     members: new Map(live.secretSets.map((set) => [set.name, set.keys])),
-    heldSets: new Map(live.personas.map((persona) => [persona.personaId, persona.secretSetId])),
+    heldSets: new Map(live.personas.map((persona) => [persona.personaId, persona.secretSetIds])),
     connectorIds: new Map(live.connectors.map((connector) => [connector.name, connector.connectorId])),
     pins: config.harnessPins,
   };
   for (const step of steps) {
-    if (step.kind === "CreateSecretSet") prepare.setIds.set(step.secretSet.name, crypto.randomUUID());
+    if (step.kind === "CreateSecretSet") prepare.setIds.set(step.secretSet.name, uuidV4());
     if (step.kind === "CreateSecretSet" || step.kind === "UpdateSecretSet" || step.kind === "RewriteSecretSet") {
       prepare.members.set(step.secretSet.name, secretValuesOf(step.secretSet, values));
     }
@@ -349,8 +352,23 @@ export const planConfig = async (body: PlanRequest, env: Env, caller: Caller): P
   return json(ConfigPlanSchema.parse({ changes: planned.steps.map(changeOf) }));
 };
 
+const configPersonaConflict = (
+  detail: string,
+  reason: Extract<ConfigApplied, { kind: "PersonaRefused" }>["reason"],
+): Response =>
+  problem(409, {
+    code: "Conflict",
+    title: "Persona secret sets refused",
+    detail,
+    fix:
+      reason === "SecretSetIdsRequired"
+        ? "Send secretSetNames with the persona's whole list"
+        : "Update the persona's secret sets or their members, then apply again",
+  });
+
 const committed = (applied: ConfigApplied): Response | null => {
   if (applied.kind === "Applied") return null;
+  if (applied.kind === "PersonaRefused") return configPersonaConflict(applied.detail, applied.reason);
   const broke =
     applied.kind === "Conflict"
       ? `broke the constraint ${applied.constraint}, which a change made while it ran now holds`
@@ -381,7 +399,11 @@ export const applyConfig = async (body: ApplyRequest, env: Env, caller: Caller):
     { config: body.config, files, expiryValues: body.expiryValues, secretEnvs: new Set(values.keys()) },
     live.value,
   );
-  if (!planned.ok) return stopped(planned.problems);
+  if (!planned.ok) {
+    return planned.legacyPersona === undefined
+      ? stopped(planned.problems)
+      : configPersonaConflict(planned.legacyPersona, "SecretSetIdsRequired");
+  }
   const missing = missingValues(planned.steps, values);
   if (missing.length > 0) return stopped(missing);
   const touchesTriggers = planned.steps.some((step) => TRIGGER_STEPS.includes(step.kind));

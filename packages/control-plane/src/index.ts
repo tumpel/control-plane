@@ -69,7 +69,6 @@ import {
   TenantLimitsSetSchema,
   TenantTierSchema,
   WhoamiSchema,
-  WhoamiWithEndpointSchema,
 } from "@tumpel/schemas";
 import { and, eq, sql } from "drizzle-orm";
 import type { z } from "zod";
@@ -221,7 +220,7 @@ import { handleSessions } from "./sessions";
 import { settingsOf } from "./settings";
 import { handleSubscriptions } from "./subscriptions.ts";
 import type { PersonaPatch, PersonaWrite, Tenant } from "./tenant";
-import { tenantApi } from "./tenant-api.ts";
+import { type TenantResult, tenantApi } from "./tenant-api.ts";
 import type { TenantMetrics } from "./tenant-metrics";
 import { handleTriggers } from "./triggers.ts";
 import { TURN_TOKEN_SIGNING_PURPOSE } from "./turn-token.ts";
@@ -407,7 +406,7 @@ const turnRefusal = (caller: Caller, request: Request): Response | null => {
   );
 };
 
-type Bindings = { secretSetId?: string; connectorIds?: string[] };
+type Bindings = { secretSetId?: string; secretSetIds?: string[]; connectorIds?: string[] };
 
 const sameSet = (left: readonly string[], right: readonly string[]): boolean =>
   [...left].sort().join("\n") === [...right].sort().join("\n");
@@ -417,9 +416,10 @@ const turnBindings = <T extends Bindings>(
   body: T,
   operation: string,
 ): { ok: true; change: Omit<T, keyof Bindings> } | { ok: false; response: Response } => {
-  const { secretSetId, connectorIds, ...change } = body;
+  const { secretSetId, secretSetIds, connectorIds, ...change } = body;
   const kept =
-    (secretSetId === undefined || secretSetId === current.secretSetId) &&
+    (secretSetId === undefined || current.secretSetIds.includes(secretSetId)) &&
+    (secretSetIds === undefined || sameSet(secretSetIds, current.secretSetIds)) &&
     (connectorIds === undefined || sameSet(connectorIds, current.connectorIds));
   if (kept) return { ok: true, change };
   return {
@@ -454,7 +454,7 @@ const handleWhoami = async (request: Request, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
   const endpoint = new URL(request.url).origin;
-  return json(WhoamiWithEndpointSchema.parse({ ...(await whoamiOf(env.DB, caller)), endpoint }));
+  return json({ ...(await whoamiOf(env.DB, caller)), endpoint });
 };
 
 const handleListTenants = async (request: Request, env: Env): Promise<Response> => {
@@ -567,6 +567,14 @@ const conflict = (operation: string, name: string, constraint: string): Response
 const unreadable = (operation: string, read: UnreadableSecretSet): Response =>
   problem(409, unreadableSecretSet(operation, read));
 
+const secretMemberForbidden = (detail: string): Response =>
+  problem(403, {
+    code: "Forbidden",
+    title: "Secret member write forbidden",
+    detail,
+    fix: "Ask a person with access to the secret set to change its members",
+  });
+
 const unknownSecretSet = (secretSetId: string): Response =>
   problem(422, {
     code: "NotFound",
@@ -622,29 +630,114 @@ const connectorRefusal = async (
   });
 };
 
+type PersonaSetFields = Pick<Bindings, "secretSetId" | "secretSetIds">;
+
+const personaSetIds = (body: PersonaSetFields, held: string[] = []): string[] =>
+  body.secretSetIds ?? (body.secretSetId === undefined ? held : [body.secretSetId]);
+
+const invalidPersonaSets = ({ secretSetId, secretSetIds }: PersonaSetFields): Response | null => {
+  if (secretSetIds === undefined) return null;
+  if (new Set(secretSetIds).size !== secretSetIds.length) {
+    return problem(422, {
+      code: "InvalidRequest",
+      title: "Repeated secret set",
+      detail: "The persona lists the same secret set more than once.",
+      fix: "List each secret set once in secretSetIds",
+    });
+  }
+  if (secretSetId === undefined || secretSetIds.includes(secretSetId)) return null;
+  return problem(422, {
+    code: "InvalidRequest",
+    title: "Secret set outside the list",
+    detail: "The supplied secretSetId is absent from secretSetIds.",
+    fix: "Include secretSetId in secretSetIds or send only secretSetIds",
+  });
+};
+
+const personaSetReads = async (
+  env: Env,
+  caller: Caller,
+  ids: readonly string[],
+  operation: string,
+): Promise<
+  | { ok: true; secretSetName: string; members: Parameters<typeof harnessCredential>[0]["members"] }
+  | { ok: false; response: Response }
+> => {
+  const tenant = tenantApi(env.TENANT, caller.tenantId);
+  const sets = [];
+  for (const id of ids) {
+    const { read } = await tenant.call("getSecretSet", { tenantId: caller.tenantId, secretSetId: id });
+    if (read.kind === "NotFound") return { ok: false, response: unknownSecretSet(id) };
+    if (read.kind === "Unreadable") return { ok: false, response: unreadable(operation, read) };
+    sets.push(read.secretSet);
+  }
+  return {
+    ok: true,
+    secretSetName: sets.map(({ name }) => name).join(", "),
+    members: sets.flatMap(({ keys }) => keys),
+  };
+};
+
+const personaWriteRefused = (
+  written: Extract<TenantResult<"createPersona">["written"], { ok: false }>,
+  operation: string,
+  name: string,
+): Response => {
+  if ("constraint" in written) return conflict(operation, name, written.constraint);
+  return problem(written.reason === "Forbidden" ? 403 : 409, {
+    code: written.reason === "Forbidden" ? "Forbidden" : "Conflict",
+    title: "Persona secret sets refused",
+    detail: written.detail,
+    fix:
+      written.reason === "SecretSetIdsRequired"
+        ? "Send secretSetIds with the persona's whole list"
+        : "Update the persona's secret sets or their members, then try again",
+  });
+};
+
+const legacyPersonaBinding = async (
+  env: Env,
+  caller: Caller,
+  current: StoredPersona,
+  fields: PersonaSetFields,
+  operation: string,
+): Promise<Response | null> => {
+  if (fields.secretSetId === undefined || fields.secretSetIds !== undefined || current.secretSetIds.length < 2)
+    return null;
+  const sets = await personaSetReads(env, caller, current.secretSetIds, operation);
+  if (!sets.ok) return sets.response;
+  return personaWriteRefused(
+    {
+      ok: false,
+      reason: "SecretSetIdsRequired",
+      detail: `Persona "${current.name}" lists ${sets.secretSetName}.`,
+    },
+    operation,
+    current.name,
+  );
+};
+
 const personaWrite = async (
   env: Env,
   caller: Caller,
-  body: PersonaBody,
+  body: Omit<PersonaBody, "secretSetId" | "secretSetIds"> & PersonaSetFields,
   operation: string,
   newSecretSet: boolean,
+  held?: string[],
 ): Promise<PersonaWritten> => {
   const refused = await connectorRefusal(env, caller, body.connectorIds, operation);
   if (refused !== null) return { ok: false, response: refused };
-  const { read } = await tenantApi(env.TENANT, caller.tenantId).call("getSecretSet", {
-    tenantId: caller.tenantId,
-    secretSetId: body.secretSetId,
-  });
-  if (read.kind === "NotFound") return { ok: false, response: unknownSecretSet(body.secretSetId) };
-  if (read.kind === "Unreadable") return { ok: false, response: unreadable(operation, read) };
+  const secretSetIds = personaSetIds(body, held);
+  const sets = await personaSetReads(env, caller, secretSetIds, operation);
+  if (!sets.ok) return sets;
   const stored = await personaFiles(
     env,
     caller.tenantId,
     {
       harness: body.harness,
       files: body.files ?? [],
-      secretSetName: read.secretSet.name,
-      members: read.secretSet.keys,
+      secretSetName: sets.secretSetName,
+      members: sets.members,
       pins: (await tenantApi(env.TENANT, caller.tenantId).call("listPins", {})).pins,
       newSecretSet,
     },
@@ -656,7 +749,7 @@ const personaWrite = async (
     value: {
       name: body.name,
       harness: body.harness,
-      secretSetId: body.secretSetId,
+      secretSetIds,
       connectorIds: body.connectorIds,
       boxMemoryMib: body.boxMemoryMib ?? BoxMemoryLimit.DefaultMib,
       boxDiskMib: body.boxDiskMib ?? BoxDiskLimit.DefaultMib,
@@ -672,14 +765,17 @@ const handlePersonaCreate = async (request: Request, _url: URL, env: Env): Promi
   if (caller instanceof Response) return caller;
   const body = await personaBody(request, PersonaCreateSchema, "personas.create");
   if (!body.ok) return body.response;
+  const invalid = invalidPersonaSets(body.value);
+  if (invalid !== null) return invalid;
   const write = await personaWrite(env, caller, body.value, "personas.create", true);
   if (!write.ok) return write.response;
   const { written } = await tenantApi(env.TENANT, caller.tenantId).call("createPersona", {
     tenantId: caller.tenantId,
+    caller: caller.origin,
     persona: write.value,
     now: Date.now(),
   });
-  if (!written.ok) return conflict("personas.create", body.value.name, written.constraint);
+  if (!written.ok) return personaWriteRefused(written, "personas.create", body.value.name);
   return json(await readPersona(env, written.value, Date.now()));
 };
 
@@ -698,17 +794,19 @@ const updatePersona = async (
     caller,
     { ...body, harness: current.harness },
     operation,
-    body.secretSetId !== current.secretSetId,
+    !sameSet(personaSetIds(body, current.secretSetIds), current.secretSetIds),
+    current.secretSetIds,
   );
   if (!write.ok) return write.response;
-  const { harness: _fixed, ...change } = write.value;
+  const { harness: _fixed, secretSetIds: _sets, ...change } = write.value;
   const { written } = await tenantApi(env.TENANT, caller.tenantId).call("updatePersona", {
     tenantId: caller.tenantId,
     personaId,
-    persona: change,
+    caller: caller.origin,
+    persona: { ...change, secretSetId: body.secretSetId, secretSetIds: body.secretSetIds },
     now: Date.now(),
   });
-  if (!written.ok) return conflict(operation, body.name, written.constraint);
+  if (!written.ok) return personaWriteRefused(written, operation, body.name);
   return written.value === null ? personaNotFound(personaId) : json(await readPersona(env, written.value, Date.now()));
 };
 
@@ -766,25 +864,32 @@ const handlePersona = async (request: Request, url: URL, env: Env): Promise<Resp
   if (request.method === "PUT") {
     const body = await personaBody(request, PersonaUpdateSchema, "personas.update");
     if (!body.ok) return body.response;
+    const invalid = invalidPersonaSets(body.value);
+    if (invalid !== null) return invalid;
     const current = await read();
     if (current === null) return personaNotFound(personaId);
-    if (caller.origin.kind !== "Turn") return updatePersona(env, caller, current, body.value, "personas.update");
+    if (caller.origin.kind !== "Turn") {
+      const legacy = await legacyPersonaBinding(env, caller, current, body.value, "personas.update");
+      return legacy ?? updatePersona(env, caller, current, body.value, "personas.update");
+    }
     const kept = turnBindings(current, body.value, "personas.update");
     if (!kept.ok) return kept.response;
+    const legacy = await legacyPersonaBinding(env, caller, current, body.value, "personas.update");
+    if (legacy !== null) return legacy;
     const write = await personaWrite(
       env,
       caller,
       {
         ...kept.change,
         harness: current.harness,
-        secretSetId: current.secretSetId,
+        secretSetIds: current.secretSetIds,
         connectorIds: current.connectorIds,
       },
       "personas.update",
       false,
     );
     if (!write.ok) return write.response;
-    const { harness: _fixed, secretSetId: _secretSet, connectorIds: _connectors, ...change } = write.value;
+    const { harness: _fixed, secretSetIds: _sets, connectorIds: _connectors, ...change } = write.value;
     return patchPersona(env, caller, current, "personas.update", change);
   }
   const persona = await read();
@@ -795,18 +900,17 @@ const secretSetRefusal = async (
   env: Env,
   caller: Caller,
   current: StoredPersona,
-  secretSetId: string,
+  ids: string[],
   operation: string,
 ): Promise<Response | null> => {
   const tenant = tenantApi(env.TENANT, caller.tenantId);
-  const { read } = await tenant.call("getSecretSet", { tenantId: caller.tenantId, secretSetId });
-  if (read.kind === "NotFound") return unknownSecretSet(secretSetId);
-  if (read.kind === "Unreadable") return unreadable(operation, read);
+  const sets = await personaSetReads(env, caller, ids, operation);
+  if (!sets.ok) return sets.response;
   const checked = harnessCredential(
     {
       harness: current.harness,
-      secretSetName: read.secretSet.name,
-      members: read.secretSet.keys,
+      secretSetName: sets.secretSetName,
+      members: sets.members,
       pins: (await tenant.call("listPins", {})).pins,
       newSecretSet: true,
     },
@@ -826,10 +930,11 @@ const patchPersona = async (
   const { written } = await tenantApi(env.TENANT, caller.tenantId).call("patchPersona", {
     tenantId: caller.tenantId,
     personaId,
+    caller: caller.origin,
     patch,
     now: Date.now(),
   });
-  if (!written.ok) return conflict(operation, patch.name ?? current.name, written.constraint);
+  if (!written.ok) return personaWriteRefused(written, operation, patch.name ?? current.name);
   return written.value === null ? personaNotFound(personaId) : json(await readPersona(env, written.value, Date.now()));
 };
 
@@ -845,19 +950,24 @@ const handlePersonaPatch = async (request: Request, url: URL, env: Env): Promise
   const body = await parseBody(request, PersonaPatchSchema, "personas.patch");
   if (!body.ok) return body.response;
   const patch = body.value;
+  const invalid = invalidPersonaSets(patch);
+  if (invalid !== null) return invalid;
   const tenant = tenantApi(env.TENANT, caller.tenantId);
   const { persona: current } = await tenant.call("getPersona", { tenantId: caller.tenantId, personaId });
   if (current === null) return personaNotFound(personaId);
   if (caller.origin.kind === "Turn") {
     const kept = turnBindings(current, patch, "personas.patch");
-    return kept.ok ? patchPersona(env, caller, current, "personas.patch", kept.change) : kept.response;
+    if (!kept.ok) return kept.response;
+    const legacy = await legacyPersonaBinding(env, caller, current, patch, "personas.patch");
+    return legacy ?? patchPersona(env, caller, current, "personas.patch", kept.change);
   }
   if (patch.connectorIds !== undefined) {
     const refused = await connectorRefusal(env, caller, patch.connectorIds, "personas.patch");
     if (refused !== null) return refused;
   }
-  if (patch.secretSetId !== undefined && patch.secretSetId !== current.secretSetId) {
-    const refused = await secretSetRefusal(env, caller, current, patch.secretSetId, "personas.patch");
+  const ids = personaSetIds(patch, current.secretSetIds);
+  if (!sameSet(ids, current.secretSetIds) && (patch.secretSetIds !== undefined || current.secretSetIds.length === 1)) {
+    const refused = await secretSetRefusal(env, caller, current, ids, "personas.patch");
     if (refused !== null) return refused;
   }
   return patchPersona(env, caller, current, "personas.patch", patch);
@@ -903,6 +1013,7 @@ const handleSecretSetCreate = async (request: Request, _url: URL, env: Env): Pro
   if (!githubUser.ok) return githubUser.response;
   const { written: created } = await tenantApi(env.TENANT, caller.tenantId).call("createSecretSet", {
     tenantId: caller.tenantId,
+    caller: caller.origin,
     secretSet: body.value,
     githubUser: githubUser.user,
     now: Date.now(),
@@ -930,7 +1041,7 @@ const handleSecretSet = async (request: Request, url: URL, env: Env): Promise<Re
     return problem(409, {
       code: "Conflict",
       title: "Secret set in use",
-      detail: `secret set ${secretSetId} is the secret set of persona ${deleted.personas.join(", ")}`,
+      detail: `secret set ${secretSetId} is listed by persona ${deleted.personas.join(", ")}`,
       fix: "Point each of those personas at another secret set, or delete them, then delete the secret set",
     });
   }
@@ -1040,6 +1151,7 @@ const handleSecretMember = async (request: Request, url: URL, env: Env): Promise
     const { set: written } = await tenant.call("setSecretMember", {
       tenantId: caller.tenantId,
       secretSetId,
+      caller: caller.origin,
       member: body.value,
       githubUser: githubUser.user,
       now: Date.now(),
@@ -1047,6 +1159,7 @@ const handleSecretMember = async (request: Request, url: URL, env: Env): Promise
     if (written.kind === "Conflict") return conflict("secretSets.setMember", secretSetId, written.constraint);
     if (written.kind === "SetNotFound") return secretSetNotFound(secretSetId);
     if (written.kind === "Unreadable") return unreadable("secretSets.setMember", written);
+    if (written.kind === "Forbidden") return secretMemberForbidden(written.detail);
     return json(SecretSetSchema.parse(written.secretSet));
   }
   const name = decodeURIComponent(rawName ?? "");
@@ -1056,6 +1169,7 @@ const handleSecretMember = async (request: Request, url: URL, env: Env): Promise
         await tenant.call("removeSecretMember", {
           tenantId: caller.tenantId,
           secretSetId,
+          caller: caller.origin,
           name: memberPath.data.name,
           now: Date.now(),
         })
@@ -1064,6 +1178,7 @@ const handleSecretMember = async (request: Request, url: URL, env: Env): Promise
   if (removed.kind === "Removed") return json(SecretSetSchema.parse(removed.secretSet));
   if (removed.kind === "SetNotFound") return secretSetNotFound(secretSetId);
   if (removed.kind === "Unreadable") return unreadable("secretSets.removeMember", removed);
+  if (removed.kind === "Forbidden") return secretMemberForbidden(removed.detail);
   return problem(404, {
     code: "NotFound",
     title: "No such member",

@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { PersonaSchema, PrepareOfferResultSchema, ProblemSchema, StartRefusedEventSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { GITHUB_TOKEN_PREFIX } from "./harness/github.ts";
-import { TENANT_ID, World } from "./harness/world.ts";
+import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
 
 test("person preflight records catalog and model refusals from the two start routes", async (t) => {
   const world = await World.open();
@@ -40,6 +40,7 @@ test("person preflight records catalog and model refusals from the two start rou
   await world.call("unpin", { harness: "ClaudeCode" });
   await world.call("setSecretMember", {
     tenantId: TENANT_ID,
+    caller: { kind: "Person", principalId: PRINCIPAL_ID },
     secretSetId: persona.secretSetId,
     member: { kind: "Variable", name: "GITHUB_TOKEN", value: `${GITHUB_TOKEN_PREFIX}refusal` },
     githubUser: { githubUserId: 1, login: "scenario" },

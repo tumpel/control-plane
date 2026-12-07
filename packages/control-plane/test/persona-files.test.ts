@@ -144,6 +144,7 @@ test("a read returns a file at the inline cap as an Inline write with its bytes,
       name: "Reviewer",
       harness: "ClaudeCode",
       secretSetId: "set-1",
+      secretSetIds: ["set-1"],
       boxRetention: "Auto",
       tumpelMcp: false,
       files: [

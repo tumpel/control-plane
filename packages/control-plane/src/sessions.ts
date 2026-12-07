@@ -45,7 +45,7 @@ import {
   type Unplaceable,
 } from "./placement.ts";
 import { imageNotReleased, releaseUnreadable } from "./releases.ts";
-import { unreadableSecretSet } from "./secret-members.ts";
+import { type SecretSetUnionRefused, unreadableSecretSet } from "./secret-members.ts";
 import { settingsOf } from "./settings.ts";
 import type { SecretSetRead } from "./tenant.ts";
 import { type TenantResult, tenantApi } from "./tenant-api.ts";
@@ -313,7 +313,7 @@ export interface StartCheck {
   personaId: string;
   persona: StoredPersona | null;
   pins: readonly { harness: string; harnessVersion: string }[];
-  secretSet: (persona: StoredPersona) => SecretSetRead;
+  secretSets: (persona: StoredPersona) => SecretSetRead[];
   model: string;
   operation: string;
   now: number;
@@ -321,7 +321,8 @@ export interface StartCheck {
 
 type CheckFailure =
   | (Refused & { kind: "PersonaNotFound" | "Catalog" | "SecretSetUnreadable" })
-  | (Refused & { kind: "CredentialRefused"; credential: CredentialRefusal });
+  | (Refused & { kind: "CredentialRefused"; credential: CredentialRefusal })
+  | (Refused & { kind: "SecretSetUnionRefused" });
 
 type StartFailure =
   | CheckFailure
@@ -347,22 +348,29 @@ export const checkStart = (check: StartCheck): Accepted<HarnessCatalogEntry> | C
       }),
     };
   }
-  const read = check.secretSet(persona);
-  if (read.kind === "NotFound") {
-    throw new Error(`persona ${persona.personaId} names secret set ${persona.secretSetId}, which does not exist`);
+  const sets = [];
+  for (const read of check.secretSets(persona)) {
+    if (read.kind === "NotFound") {
+      throw new Error(`a secret set of persona ${persona.personaId} does not exist`);
+    }
+    if (read.kind === "Unreadable") {
+      return { kind: "SecretSetUnreadable", ...refuse(409, unreadableSecretSet(check.operation, read)) };
+    }
+    sets.push(read.secretSet);
   }
-  if (read.kind === "Unreadable") {
-    return { kind: "SecretSetUnreadable", ...refuse(409, unreadableSecretSet(check.operation, read)) };
-  }
-  const { secretSet } = read;
-  const credential = checkModelCredential(entry, secretSet.keys, check.model, check.now);
+  const credential = checkModelCredential(
+    entry,
+    sets.flatMap(({ keys }) => keys),
+    check.model,
+    check.now,
+  );
   if (credential.kind !== "Usable") {
     return {
       kind: "CredentialRefused",
       credential,
       ...credentialRefused(
         credential,
-        `secret set ${secretSet.name} of persona ${persona.name}`,
+        `secret set${sets.length === 1 ? "" : "s"} ${sets.map(({ name }) => name).join(", ")} of persona ${persona.name}`,
         persona.harness,
         "start again",
       ),
@@ -383,8 +391,12 @@ export const startable = async (
   const { persona } = await tenant.call("getPersona", { tenantId, personaId });
   if (persona === null) return { kind: "PersonaNotFound", ...personaNotFound(personaId) };
   const { pins } = await tenant.call("listPins", {});
-  const { read } = await tenant.call("getSecretSet", { tenantId, secretSetId: persona.secretSetId });
-  return checkStart({ personaId, persona, pins, secretSet: () => read, model, operation, now });
+  const reads = await Promise.all(
+    persona.secretSetIds.map(
+      async (secretSetId) => (await tenant.call("getSecretSet", { tenantId, secretSetId })).read,
+    ),
+  );
+  return checkStart({ personaId, persona, pins, secretSets: () => reads, model, operation, now });
 };
 
 export const startTarget = (repository: string): Outcome<string> => {
@@ -423,11 +435,22 @@ const connectorDisconnected = (names: string[]): Refused =>
     fix: DISCONNECTED_FIX,
   });
 
+export const secretUnionConflict = (refusal: SecretSetUnionRefused): Refused & { kind: "SecretSetUnionRefused" } => ({
+  kind: refusal.kind,
+  ...refuse(409, {
+    code: "Conflict",
+    title: "Persona secret sets conflict",
+    detail: refusal.detail,
+    fix: "Update the persona's secret sets or their members, then try again",
+  }),
+});
+
 export const placed = <T>(
   started:
     | Exclude<SessionStarted<T>, { kind: "Unplaced" }>
     | { kind: "Unplaced"; hosts: Parameters<typeof placementRefusals>[0] },
 ): StartReply<T> => {
+  if (started.kind === "SecretSetUnionRefused") return secretUnionConflict(started);
   if (started.kind === "Unplaced") return { kind: started.kind, ...unplaced(started.hosts, "start again") };
   if (started.kind === "ConnectorDisconnected") {
     return { kind: started.kind, ...connectorDisconnected(started.names) };
@@ -464,7 +487,8 @@ export type SendFailure =
         | "ConnectorDisconnected";
     })
   | (Refused<PlacementRefusalCode> & { kind: "Unplaced" })
-  | (Refused & { kind: "CredentialRefused"; credential: CredentialRefusal });
+  | (Refused & { kind: "CredentialRefused"; credential: CredentialRefusal })
+  | (Refused & { kind: "SecretSetUnionRefused" });
 
 const refusalCode = (reply: StartFailure | SendFailure): z.infer<typeof StartRefusalSchema>["code"] | null => {
   switch (reply.kind) {
@@ -487,6 +511,7 @@ const refusalCode = (reply: StartFailure | SendFailure): z.infer<typeof StartRef
     case "Unplaced":
     case "PersonaNotFound":
     case "SecretSetUnreadable":
+    case "SecretSetUnionRefused":
     case "RepositoryInvalid":
     case "ConnectorDisconnected":
     case "TagsOverLimit":
@@ -793,6 +818,7 @@ export const sendFailure = (
     };
   }
   if (sent.kind === "ConnectorDisconnected") return { kind: sent.kind, ...connectorDisconnected(sent.names) };
+  if (sent.kind === "SecretSetUnionRefused") return secretUnionConflict(sent);
   return {
     kind: sent.kind,
     credential: sent.refusal,

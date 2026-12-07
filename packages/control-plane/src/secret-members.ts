@@ -1,9 +1,11 @@
 import type { SecretKey, SecretMember } from "@tumpel/api/credentials";
 import {
   type ModelProviderSchema,
+  PersonaSecretLimit,
   type SecretMemberUpdateSchema,
   SecretSetCreateSchema,
   SecretSetSchema,
+  type SecretSetUnionRefusedSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
 import { REPOSITORY_TOKEN } from "./github.ts";
@@ -119,4 +121,52 @@ export const keyPrefixMismatch = (
     };
   }
   return null;
+};
+
+export type SecretSetUnionRefused = z.infer<typeof SecretSetUnionRefusedSchema>;
+export type SecretSetBinding = { secretSetId: string; name: string };
+export type HeldMember<T = MemberRow> = { set: SecretSetBinding; row: T };
+export type SecretUnion<T = MemberRow> = { kind: "Resolved"; members: HeldMember<T>[] } | SecretSetUnionRefused;
+
+export const resolveSecretUnion = <T extends { name: string; provider: string | null }>(
+  sets: readonly SecretSetBinding[],
+  membersOf: (set: SecretSetBinding) => readonly T[],
+): SecretUnion<T> => {
+  const members: HeldMember<T>[] = [];
+  const names = new Map<string, HeldMember<T>>();
+  const providers = new Map<string, HeldMember<T>>();
+  for (const set of sets) {
+    for (const row of membersOf(set)) {
+      const named = names.get(row.name);
+      if (named !== undefined) {
+        return {
+          kind: "SecretSetUnionRefused",
+          reason: "SecretSetOverlap",
+          detail: `Secret sets "${named.set.name}" and "${set.name}" both hold member "${row.name}".`,
+        };
+      }
+      const provider = row.provider;
+      if (provider !== null) {
+        const held = providers.get(provider);
+        if (held !== undefined) {
+          return {
+            kind: "SecretSetUnionRefused",
+            reason: "SecretSetOverlap",
+            detail: `Secret sets "${held.set.name}" and "${set.name}" both hold a ${provider} credential, "${held.row.name}" and "${row.name}".`,
+          };
+        }
+        providers.set(provider, { set, row });
+      }
+      names.set(row.name, { set, row });
+      members.push({ set, row });
+    }
+  }
+  if (members.length > PersonaSecretLimit.UnionMembers) {
+    return {
+      kind: "SecretSetUnionRefused",
+      reason: "UnionMembersOverLimit",
+      detail: `The persona's secret sets hold ${members.length} members and the limit is ${PersonaSecretLimit.UnionMembers}. The sets are ${sets.map(({ name }) => JSON.stringify(name)).join(", ")}.`,
+    };
+  }
+  return { kind: "Resolved", members };
 };
