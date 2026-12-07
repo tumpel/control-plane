@@ -8,7 +8,6 @@ import {
   SecretValueSchema,
   type TenantConfigApplySchema,
 } from "@tumpel/schemas";
-import { v4 as uuidV4 } from "uuid";
 import type { z } from "zod";
 import { decodeBase64 } from "./channel/protocol.ts";
 import {
@@ -19,6 +18,7 @@ import {
   type HarnessPinCreate,
   type Live,
   type Member,
+  type Planned,
   type PlannedFile,
   type PlanRequest,
   planOf,
@@ -276,7 +276,7 @@ const prepared = async (
     pins: config.harnessPins,
   };
   for (const step of steps) {
-    if (step.kind === "CreateSecretSet") prepare.setIds.set(step.secretSet.name, uuidV4());
+    if (step.kind === "CreateSecretSet") prepare.setIds.set(step.secretSet.name, crypto.randomUUID());
     if (step.kind === "CreateSecretSet" || step.kind === "UpdateSecretSet" || step.kind === "RewriteSecretSet") {
       prepare.members.set(step.secretSet.name, secretValuesOf(step.secretSet, values));
     }
@@ -348,7 +348,7 @@ export const planConfig = async (body: PlanRequest, env: Env, caller: Caller): P
     },
     live.value,
   );
-  if (!planned.ok) return stopped(planned.problems);
+  if (!planned.ok) return refusedPlan(env, caller, planned, "Plan");
   return json(ConfigPlanSchema.parse({ changes: planned.steps.map(changeOf) }));
 };
 
@@ -365,6 +365,23 @@ const configPersonaConflict = (
         ? "Send secretSetNames with the persona's whole list"
         : "Update the persona's secret sets or their members, then apply again",
   });
+
+const refusedPlan = async (
+  env: Env,
+  caller: Caller,
+  planned: Extract<Planned, { ok: false }>,
+  action: "Plan" | "Apply",
+): Promise<Response> => {
+  if ("problems" in planned) return stopped(planned.problems);
+  const union = await env.TENANT.getByName(caller.tenantId).readPersonaSecretKeys({
+    personaId: planned.personaId,
+    fields: { secretSetId: planned.secretSetId },
+  });
+  const detail = union.kind === "SecretSetIdsRequired" ? union.detail : "The persona changed during planning.";
+  return action === "Plan"
+    ? stopped([`${detail} Send secretSetNames with the whole list.`])
+    : configPersonaConflict(detail, "SecretSetIdsRequired");
+};
 
 const committed = (applied: ConfigApplied): Response | null => {
   if (applied.kind === "Applied") return null;
@@ -399,11 +416,7 @@ export const applyConfig = async (body: ApplyRequest, env: Env, caller: Caller):
     { config: body.config, files, expiryValues: body.expiryValues, secretEnvs: new Set(values.keys()) },
     live.value,
   );
-  if (!planned.ok) {
-    return planned.legacyPersona === undefined
-      ? stopped(planned.problems)
-      : configPersonaConflict(planned.legacyPersona, "SecretSetIdsRequired");
-  }
+  if (!planned.ok) return refusedPlan(env, caller, planned, "Apply");
   const missing = missingValues(planned.steps, values);
   if (missing.length > 0) return stopped(missing);
   const touchesTriggers = planned.steps.some((step) => TRIGGER_STEPS.includes(step.kind));

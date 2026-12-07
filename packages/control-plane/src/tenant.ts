@@ -51,22 +51,17 @@ import type { WriteRateRefusal } from "./rate-limit.ts";
 import {
   type MemberUpdate,
   memberWith,
+  type PersonaSecretFields,
+  type PersonaSecretRead,
   type PlannedMember,
   planUpdate,
   resolveSecretUnion,
   type SecretSetBinding,
+  secretSetIdsOf,
   storedKeys,
   type UnreadableSecretSet,
 } from "./secret-members.ts";
-import {
-  checkStart,
-  refusalCode,
-  secretUnionConflict,
-  sendFailure,
-  startRefusal,
-  stranded,
-  unplaced,
-} from "./sessions.ts";
+import { checkStart, refusalCode, sendFailure, startRefusal, stranded, unplaced } from "./sessions.ts";
 import {
   recordSupervisorUpdate,
   type SupervisorUpdateMessage,
@@ -753,19 +748,17 @@ export class Tenant extends TenantConnectors {
     }),
     deleteTrigger: ({ triggerId }) => ({ deleted: this.deleteTrigger(triggerId) }),
     triggerFired: async (input) => ({
-      fired: await this.triggerFired(input, (trigger) => {
-        const union = this.secretUnion(this.personaSecretSets(trigger.personaId));
-        if (union.kind !== "Resolved") return secretUnionConflict(union);
-        return checkStart({
+      fired: await this.triggerFired(input, (trigger) =>
+        checkStart({
           personaId: trigger.personaId,
           persona: this.getPersona(input.tenantId, trigger.personaId),
           pins: this.listPins(),
-          secretSets: (persona) => persona.secretSetIds.map((id) => this.getSecretSet(input.tenantId, id)),
+          secretKeys: () => this.secretUnionKeys(this.personaSecretSets(trigger.personaId)),
           model: trigger.model,
           operation: "triggers.fire",
           now: input.now,
-        });
-      }),
+        }),
+      ),
     }),
     completeSubscription: ({ tenantId, subscriptionId, now }) => ({
       completed: this.completeSubscription(tenantId, subscriptionId, now),
@@ -922,7 +915,7 @@ export class Tenant extends TenantConnectors {
     this.ctx.storage.transactionSync(() => {
       const [existing] = sql.exec<{ persona_id: string }>("SELECT persona_id FROM personas LIMIT 1").toArray();
       if (existing !== undefined) return;
-      const secretSetId = uuidV4();
+      const secretSetId = crypto.randomUUID();
       sql.exec(
         "INSERT INTO secret_sets (secret_set_id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
         secretSetId,
@@ -1020,21 +1013,31 @@ export class Tenant extends TenantConnectors {
 
   private namedSets(ids: readonly string[]): SecretSetBinding[] {
     const { secretSets } = tenantSchema;
-    const sets = durableDb(this.ctx.storage, tenantSchema)
+    return durableDb(this.ctx.storage, tenantSchema)
       .select({ secretSetId: secretSets.secretSetId, name: secretSets.name })
       .from(secretSets)
       .where(inArray(secretSets.secretSetId, ids))
       .orderBy(secretSets.name)
       .all();
-    if (sets.length !== ids.length) throw new Error("a persona write reached the tenant with invalid secret set ids");
-    return sets;
   }
 
-  private bindingChange(current: StoredPersona, change: PersonaPatch): string[] | PersonaWriteRefusal {
-    if (change.secretSetIds !== undefined) return change.secretSetIds;
-    if (change.secretSetId === undefined) return current.secretSetIds;
-    if (current.secretSetIds.length === 1) return [change.secretSetId];
-    return this.legacySetRefusal(current);
+  async readPersonaSecretKeys(
+    input: { secretSetIds: string[] } | { personaId: string; fields: PersonaSecretFields },
+  ): Promise<PersonaSecretRead> {
+    await this.opened;
+    if ("secretSetIds" in input) return this.readSecretKeys(input.secretSetIds);
+    const persona = this.getPersona(this.tenantName(), input.personaId);
+    if (persona === null) return { kind: "PersonaNotFound" };
+    const ids = secretSetIdsOf(persona.secretSetIds, input.fields);
+    return ids === "SecretSetIdsRequired"
+      ? { kind: ids, detail: this.legacySetRefusal(persona).detail }
+      : this.readSecretKeys(ids);
+  }
+
+  private readSecretKeys(ids: string[]): PersonaSecretRead {
+    const sets = this.namedSets(ids);
+    const missing = ids.find((id) => !sets.some(({ secretSetId }) => secretSetId === id));
+    return missing === undefined ? this.secretUnionKeys(sets) : { kind: "SetNotFound", secretSetId: missing };
   }
 
   private legacySetRefusal(persona: StoredPersona): PersonaWriteRefusal & { reason: "SecretSetIdsRequired" } {
@@ -1120,8 +1123,8 @@ export class Tenant extends TenantConnectors {
       this.ctx.storage.transactionSync(() => {
         const current = this.getPersona(tenantId, personaId);
         if (current === null) return { ok: true as const, value: null };
-        const ids = this.bindingChange(current, patch);
-        if (!Array.isArray(ids)) return ids;
+        const ids = secretSetIdsOf(current.secretSetIds, patch);
+        if (ids === "SecretSetIdsRequired") return this.legacySetRefusal(current);
         const union = this.secretUnion(this.namedSets(ids));
         if (union.kind !== "Resolved") return { ok: false as const, reason: union.reason, detail: union.detail };
         this.editPersona(current, patch, ids, now);
@@ -1504,8 +1507,8 @@ export class Tenant extends TenantConnectors {
       case "UpdatePersona": {
         const current = this.getPersona(tenantId, write.personaId);
         if (current === null) throw new Error(`persona ${write.personaId} vanished during apply`);
-        const ids = this.bindingChange(current, write.persona);
-        if (!Array.isArray(ids)) throw new Error(ids.detail);
+        const ids = secretSetIdsOf(current.secretSetIds, write.persona);
+        if (ids === "SecretSetIdsRequired") throw new Error(this.legacySetRefusal(current).detail);
         this.editPersona(current, write.persona, ids, now);
         return;
       }
@@ -1563,23 +1566,15 @@ export class Tenant extends TenantConnectors {
           : [],
       ),
     );
-    const sets = tenantSchema.secretSets;
-    const db = durableDb(this.ctx.storage, tenantSchema);
     for (const write of writes) {
       if (write.kind !== "CreatePersona" && write.kind !== "UpdatePersona") continue;
       const current = write.kind === "UpdatePersona" ? this.getPersona(tenantId, write.personaId) : null;
-      const ids = current === null ? (write.persona.secretSetIds ?? []) : this.bindingChange(current, write.persona);
-      if (!Array.isArray(ids)) return { kind: "PersonaRefused", reason: "SecretSetIdsRequired", detail: ids.detail };
-      const held = db
-        .select({ secretSetId: sets.secretSetId, name: sets.name })
-        .from(sets)
-        .where(
-          inArray(
-            sets.secretSetId,
-            ids.filter((id) => !changed.has(id)),
-          ),
-        )
-        .all();
+      const ids = secretSetIdsOf(current?.secretSetIds ?? [], write.persona);
+      if (ids === "SecretSetIdsRequired") {
+        if (current === null) throw new Error("a persona's held secret sets require a persona");
+        return { kind: "PersonaRefused", reason: ids, detail: this.legacySetRefusal(current).detail };
+      }
+      const held = this.namedSets(ids.filter((id) => !changed.has(id)));
       const names = [
         ...held,
         ...ids.flatMap((secretSetId) => {

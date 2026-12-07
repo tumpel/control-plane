@@ -205,27 +205,19 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     now: number,
   ): Promise<Started<Prebuild>> {
     const hosts = input.hosts.filter((host) => host.architecture === PREBUILD_ARCHITECTURE);
-    const begun = await this.begin(
-      tenantId,
-      { ...input, hosts },
-      now,
-      (sessionId) => {
-        this.writePrebuildCommit(
-          { ...commit, logUrl: `${apiOrigin}/v1/sessions/${sessionId}/transcript` },
-          "Dispatched",
-          now,
-        );
-        this.ctx.storage.sql.exec(
-          "INSERT INTO prebuild_sessions (prebuild_id, session_id, created_at) VALUES (?, ?, ?)",
-          commit.prebuildId,
-          sessionId,
-          now,
-        );
-      },
-      undefined,
-      true,
-    );
-    if (begun.kind === "SecretSetUnionRefused") throw new Error(begun.detail);
+    const begun = await this.begin(tenantId, { ...input, hosts }, now, (sessionId) => {
+      this.writePrebuildCommit(
+        { ...commit, logUrl: `${apiOrigin}/v1/sessions/${sessionId}/transcript` },
+        "Dispatched",
+        now,
+      );
+      this.ctx.storage.sql.exec(
+        "INSERT INTO prebuild_sessions (prebuild_id, session_id, created_at) VALUES (?, ?, ?)",
+        commit.prebuildId,
+        sessionId,
+        now,
+      );
+    });
     if (begun.kind === "TagsOverLimit") {
       throw new Error(`prebuild ${commit.prebuildId} would carry ${begun.tagCount} tags, and a prebuild inherits none`);
     }

@@ -15,6 +15,7 @@ import type { z } from "zod";
 import type { HostRecord } from "./host-record.ts";
 import { problem } from "./http.ts";
 import type { StoredPersona } from "./persona-files.ts";
+import { secretSetIdsOf } from "./secret-members.ts";
 import type { TenantInput } from "./tenant-api.ts";
 import { conditionRows } from "./trigger-match.ts";
 
@@ -486,21 +487,22 @@ export interface Desired {
   secretEnvs: Set<string>;
 }
 
-export type Planned = { ok: true; steps: Step[] } | { ok: false; problems: string[]; legacyPersona?: string };
+export type Planned =
+  | { ok: true; steps: Step[] }
+  | { ok: false; problems: string[] }
+  | { ok: false; personaId: string; secretSetId: string };
 
 export const planOf = (desired: Desired, live: Live): Planned => {
   const { config } = desired;
   for (const persona of config.personas) {
     if ("secretSetNames" in persona) continue;
     const current = live.personas.find(({ name }) => name === persona.name);
-    if (current === undefined || current.secretSetIds.length < 2) continue;
-    const names = live.secretSets
-      .filter(({ secretSetId }) => current.secretSetIds.includes(secretSetId))
-      .map(({ name }) => name)
-      .sort()
-      .join(", ");
-    const legacyPersona = `Persona "${persona.name}" lists ${names}.`;
-    return { ok: false, problems: [`${legacyPersona} Send secretSetNames with the whole list.`], legacyPersona };
+    if (
+      current !== undefined &&
+      secretSetIdsOf(current.secretSetIds, { secretSetId: current.secretSetId }) === "SecretSetIdsRequired"
+    ) {
+      return { ok: false, personaId: current.personaId, secretSetId: current.secretSetId };
+    }
   }
   const problems: string[] = [];
   const rename = "give each one its own name";

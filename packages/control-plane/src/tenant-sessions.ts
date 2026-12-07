@@ -131,12 +131,14 @@ import {
 import {
   type HeldMember,
   type MemberRow,
+  type PersonaSecretKeys,
   resolveSecretUnion,
   type SecretSetBinding,
   type SecretSetUnionRefused,
   type SecretUnion,
   storedKeys,
   toMember,
+  unreadableSecretSet,
 } from "./secret-members.ts";
 import { drawSessionName } from "./session-names.ts";
 import { why } from "./sessions.ts";
@@ -226,7 +228,7 @@ export type Started<T> =
   | { kind: "ConnectorDisconnected"; names: string[] }
   | ReleaseUnreadable;
 
-export type SessionStarted<T> = Started<T> | z.infer<typeof SessionTagsOverLimitSchema> | SecretSetUnionRefused;
+export type SessionStarted<T> = Started<T> | z.infer<typeof SessionTagsOverLimitSchema>;
 
 type ImageLookup = { kind: "Read"; image: ImageAvailability } | ReleaseUnreadable;
 
@@ -1267,12 +1269,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return resolveSecretUnion(sets, ({ secretSetId }) => memberRows(this.ctx.storage.sql, secretSetId));
   }
 
-  private secretSetNames(session: SessionRow): string {
-    return this.personaSecretSets(session.persona_id)
-      .map(({ name }) => name)
-      .join(", ");
-  }
-
   private cloneFailureDetail(session: SessionRow, hostDetail: string): string {
     const sets = this.personaSecretSets(session.persona_id);
     const [set] = sets;
@@ -1287,35 +1283,37 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const held = this.handoverHolder(turnId, hostId);
     const { secretSets } = tenantSchema;
     const set =
-      held === undefined
-        ? undefined
-        : durableDb(this.ctx.storage, tenantSchema)
-            .select({ name: secretSets.name })
-            .from(secretSets)
-            .where(eq(secretSets.secretSetId, held.secretSetId))
-            .get();
+      held &&
+      durableDb(this.ctx.storage, tenantSchema)
+        .select({ name: secretSets.name })
+        .from(secretSets)
+        .where(eq(secretSets.secretSetId, held.secretSetId))
+        .get();
     if (set !== undefined) {
       return `${hostDetail}. The credential comes from secret set ${set.name}; replace its value, then send the turn again`;
     }
-    return `${hostDetail}. Check the credential in the persona's secret sets (${this.secretSetNames(session)}), then send the turn again`;
+    const names = this.personaSecretSets(session.persona_id)
+      .map(({ name }) => name)
+      .join(", ");
+    return `${hostDetail}. Check the credential in the persona's secret sets (${names}), then send the turn again`;
   }
 
-  private refusedCredential(
-    session: SessionRow,
-    members: readonly HeldMember[],
-    now: number,
-  ): CredentialRefusal | null {
-    const entry = catalogEntry(session.harness, session.harness_version);
-    if (entry === undefined) throw new Error(`${session.harness} ${session.harness_version} left the harness catalog`);
-    const stored = storedKeys(members.map(({ row }) => row));
-    if (stored.kind === "Unreadable") {
-      const holder = members.find(({ row }) => row.name === stored.name);
-      throw new Error(
-        `member ${stored.name} of secret set ${holder?.set.name} no longer matches its kind (${stored.detail}); write it again, then send the turn again`,
-      );
+  protected secretUnionKeys(sets: readonly SecretSetBinding[]): PersonaSecretKeys {
+    const union = this.secretUnion(sets);
+    if (union.kind !== "Resolved") return union;
+    const members = [];
+    for (const { row, set } of union.members) {
+      const stored = storedKeys([row]);
+      if (stored.kind === "Unreadable")
+        return { ...set, kind: "Unreadable", member: stored.name, detail: stored.detail };
+      members.push(...stored.keys);
     }
-    const checked = checkModelCredential(entry, stored.keys, session.model, now);
-    return checked.kind === "Usable" ? null : TurnCredentialRefusedSchema.shape.refusal.parse(checked);
+    return {
+      kind: "Resolved",
+      members,
+      names: sets.map(({ name }) => name),
+      secretSetIds: sets.map(({ secretSetId }) => secretSetId),
+    };
   }
 
   private wrappedDataKey(): string | null {
@@ -2735,7 +2733,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     now: number,
     record: (sessionId: string) => void,
     onRefused: StartRefusedBy = () => undefined,
-    prebuild = false,
   ): Promise<SessionStarted<StartedSession>> {
     const { start } = input;
     const tags = this.startTags(input.startedBy, start.tags ?? []);
@@ -2760,10 +2757,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (placement.kind === "Refused") {
       onRefused({ box: { boxMemoryMib, boxDiskMib }, architectures: image.image.architectures }, placement.hosts, tags);
       return { kind: "Unplaced", hosts: placement.hosts };
-    }
-    if (!prebuild) {
-      const union = this.secretUnion(this.personaSecretSets(start.personaId));
-      if (union.kind !== "Resolved") return union;
     }
     const session: SessionRow = {
       session_id: crypto.randomUUID(),
@@ -2897,10 +2890,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (session.state === "Archived") return { kind: "Archived" };
     if (session.state === "Stopping") return { kind: "Stopping" };
     if (session.state === "Failed") return { kind: "Failed" };
-    const union = this.secretUnion(this.personaSecretSets(session.persona_id));
-    if (union.kind !== "Resolved") return union;
-    const refusal = this.refusedCredential(session, union.members, now);
-    if (refusal !== null) return { kind: "CredentialRefused", personaId: session.persona_id, refusal };
+    const union = this.secretUnionKeys(this.personaSecretSets(session.persona_id));
+    if (union.kind === "SecretSetUnionRefused") return union;
+    if (union.kind === "Unreadable") throw new Error(unreadableSecretSet("turns.send", union).detail);
+    const entry = catalogEntry(session.harness, session.harness_version);
+    if (entry === undefined) throw new Error(`${session.harness} ${session.harness_version} left the harness catalog`);
+    const checked = checkModelCredential(entry, union.members, session.model, now);
+    if (checked.kind !== "Usable") {
+      return {
+        kind: "CredentialRefused",
+        personaId: session.persona_id,
+        refusal: TurnCredentialRefusedSchema.shape.refusal.parse(checked),
+      };
+    }
     const uses = sessionConnectorUses(this.ctx.storage.sql, sessionId);
     const unusable = uses.filter((use) => !use.usable).map((use) => use.name);
     if (unusable.length > 0) return { kind: "ConnectorDisconnected", names: unusable };

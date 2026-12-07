@@ -10,14 +10,13 @@ import {
   StartedSessionSchema,
   TriggerFiredResultSchema,
   TriggerSchema,
-  TurnSchema,
 } from "@tumpel/schemas";
 import { v4 as uuidV4 } from "uuid";
 import type { z } from "zod";
 import { CODEX_VERSION } from "../../src/harness-catalog.ts";
 import { RELEASE_CACHE_MS } from "../../src/releases.ts";
 import { CLAUDE_CODE_AMD64_RELEASE } from "../release-fixture.ts";
-import { GITHUB_TOKEN_PREFIX, GITHUB_USER, installApp } from "./harness/github.ts";
+import { GITHUB_TOKEN_PREFIX, GITHUB_USER } from "./harness/github.ts";
 import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
 import { statusTrigger } from "./trigger-fixtures.ts";
 
@@ -26,10 +25,15 @@ type Secret = z.infer<typeof SecretValueSchema>;
 const request = (world: World, method: string, path: string, body?: unknown): Promise<Response> =>
   world.fetch(world.owner, method, path, body === undefined ? undefined : JSON.stringify(body));
 
+const accepted = async (response: Response): Promise<unknown> => {
+  const body: unknown = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(body));
+  return body;
+};
+
 const secretSet = async (world: World, name: string, secrets: Secret[]): Promise<string> => {
-  const response = await request(world, "POST", "/v1/secret-sets", { name, secrets });
-  assert.equal(response.status, 200, await response.clone().text());
-  return SecretSetSchema.parse(await response.json()).secretSetId;
+  return SecretSetSchema.parse(await accepted(await request(world, "POST", "/v1/secret-sets", { name, secrets })))
+    .secretSetId;
 };
 
 const defaultPersona = async (world: World) => {
@@ -45,11 +49,12 @@ const start = (personaId: string, model = "opus") => ({
   prompt: "read the union",
 });
 
-const conflict = async (response: Response, detail: RegExp): Promise<void> => {
+const conflict = async (response: Response, detail: RegExp): Promise<z.infer<typeof ProblemSchema>> => {
   assert.equal(response.status, 409, await response.clone().text());
   const problem = ProblemSchema.parse(await response.json());
   assert.equal(problem.code, "Conflict");
   assert.match(problem.detail, detail);
+  return problem;
 };
 
 test("a legacy persona keeps one set and a multi-set persona projects its first set by name", async (t) => {
@@ -65,34 +70,26 @@ test("a legacy persona keeps one set and a multi-set persona projects its first 
     connectorIds: [],
     files: [],
   };
-  const oldCreate = await request(world, "POST", "/v1/personas", legacy);
-  assert.equal(oldCreate.status, 200, await oldCreate.clone().text());
-  const { personaId } = PersonaSchema.parse(await oldCreate.json());
+  const { personaId } = PersonaSchema.parse(await accepted(await request(world, "POST", "/v1/personas", legacy)));
   const path = `/v1/personas/${personaId}`;
-  for (const [method, body] of [
+  const legacyWrites = [
     ["PUT", legacy],
     ["PATCH", { secretSetId: defaults.secretSetId }],
-  ] as const) {
-    const written = await request(world, method, path, body);
-    assert.equal(written.status, 200, await written.clone().text());
-    assert.deepEqual(PersonaSchema.parse(await written.json()).secretSetIds, [defaults.secretSetId]);
+  ] as const;
+  for (const [method, body] of legacyWrites) {
+    const written = PersonaSchema.parse(await accepted(await request(world, method, path, body)));
+    assert.deepEqual(written.secretSetIds, [defaults.secretSetId]);
   }
 
   const extra = await secretSet(world, "A extras", [{ kind: "Variable", name: "REVIEW_MODE", value: "strict" }]);
   const ids = [defaults.secretSetId, extra];
-  const changed = await request(world, "PATCH", path, { secretSetIds: ids });
-  assert.equal(changed.status, 200, await changed.clone().text());
-  const persona = PersonaSchema.parse(await changed.json());
+  const persona = PersonaSchema.parse(await accepted(await request(world, "PATCH", path, { secretSetIds: ids })));
   assert.deepEqual(persona.secretSetIds, [extra, defaults.secretSetId]);
   assert.equal(persona.secretSetId, extra);
 
-  for (const [method, body] of [
-    ["PUT", legacy],
-    ["PATCH", { secretSetId: defaults.secretSetId }],
-  ] as const) {
-    const rejected = await request(world, method, path, body);
-    await conflict(rejected.clone(), /A extras, Default/);
-    assert.match(ProblemSchema.parse(await rejected.json()).fix, /secretSetIds/);
+  for (const [method, body] of legacyWrites) {
+    const problem = await conflict(await request(world, method, path, body), /A extras, Default/);
+    assert.match(problem.fix, /secretSetIds/);
   }
   const { written } = PatchPersonaResultSchema.parse(
     await world.call("patchPersona", {
@@ -110,8 +107,7 @@ test("a legacy persona keeps one set and a multi-set persona projects its first 
     kind: "Put",
     file: { source: "Inline", path: ".claude/CLAUDE.md", content: Buffer.from("Review.").toString("base64") },
   });
-  assert.equal(file.status, 200, await file.clone().text());
-  assert.deepEqual(PersonaSchema.parse(await file.json()).secretSetIds, persona.secretSetIds);
+  assert.deepEqual(PersonaSchema.parse(await accepted(file)).secretSetIds, persona.secretSetIds);
   await conflict(await request(world, "DELETE", `/v1/secret-sets/${defaults.secretSetId}`), /Review/);
   const duplicate = await request(world, "PATCH", path, { secretSetIds: [extra, extra] });
   assert.equal(ProblemSchema.parse(await duplicate.json()).code, "InvalidRequest");
@@ -138,8 +134,7 @@ test("an issue turn uses variables from both sets and the credential and GitHub 
     secretSetId: repositorySet,
     secretSetIds: [harnessSet, repositorySet],
   });
-  assert.equal(response.status, 200, await response.clone().text());
-  const { personaId } = PersonaSchema.parse(await response.json());
+  const { personaId } = PersonaSchema.parse(await accepted(response));
 
   const started = await request(world, "POST", "/v1/sessions/from-issue", {
     personaId,
@@ -148,8 +143,7 @@ test("an issue turn uses variables from both sets and the credential and GitHub 
     issueNumber: 12,
     model: "opus",
   });
-  assert.equal(started.status, 200, await started.clone().text());
-  const { session } = StartedSessionFromIssueSchema.parse(await started.json());
+  const { session } = StartedSessionFromIssueSchema.parse(await accepted(started));
   const offer = await host.next("TurnOffer");
   assert.equal(offer.sessionId, session.sessionId);
   assert.equal(offer.credential.secretSetId, harnessSet);
@@ -159,18 +153,14 @@ test("an issue turn uses variables from both sets and the credential and GitHub 
   assert.equal(variables.get("REVIEW_QUEUE"), "team");
   assert.equal(variables.get("GITHUB_TOKEN"), `${GITHUB_TOKEN_PREFIX}union`);
   assert.equal(variables.get("ANTHROPIC_API_KEY"), "sk-ant-union-test");
-  const rows = world.tenantSql().exec("SELECT secret_set_id, member_name FROM credential_handover_holders").toArray();
-  assert.deepEqual(
-    rows.map((row) => ({ ...row })),
-    [{ secret_set_id: harnessSet, member_name: "ANTHROPIC_API_KEY" }],
-  );
+  const row = world.tenantSql().exec("SELECT secret_set_id, member_name FROM credential_handover_holders").one();
+  assert.deepEqual({ ...row }, { secret_set_id: harnessSet, member_name: "ANTHROPIC_API_KEY" });
 });
 
-for (const example of ["name", "provider", "limit"] as const) {
+for (const example of ["name", "expired credential overlap", "limit"] as const) {
   test(`a union refused for ${example} cannot write, start or send`, async (t) => {
     const world = await World.open();
     t.after(() => world.close());
-    await installApp(world.db, TENANT_ID, "acme");
     const host = await world.online(world.owner, "host-1");
     const persona = await defaultPersona(world);
     const { personaId, secretSetId } = persona;
@@ -179,8 +169,8 @@ for (const example of ["name", "provider", "limit"] as const) {
     const detail =
       example === "name"
         ? /Default.*Final set.*SHARED/
-        : example === "provider"
-          ? /Default.*Final set.*Anthropic.*ANTHROPIC_API_KEY.*OTHER_KEY/
+        : example === "expired credential overlap"
+          ? /Default.*Final set.*Anthropic.*CLAUDE_TOKEN.*OTHER_KEY/
           : /901 members.*900.*Default.*Final set/;
     const fill = (batch: number, count: number): Secret[] =>
       Array.from({ length: count }, (_, n) => ({ kind: "Variable", name: `UNION_${batch}_${n}`, value: "x" }));
@@ -193,50 +183,59 @@ for (const example of ["name", "provider", "limit"] as const) {
     const last = extras.at(-1);
     assert.ok(last);
     const ids = [secretSetId, ...extras];
-    const linked = await request(world, "PATCH", personaPath, { secretSetIds: ids });
-    assert.equal(linked.status, 200, await linked.clone().text());
+    await accepted(await request(world, "PATCH", personaPath, { secretSetIds: ids }));
 
     const created = await request(world, "POST", "/v1/triggers", statusTrigger("next", personaId));
-    assert.equal(created.status, 200, await created.clone().text());
-    const { triggerId } = TriggerSchema.parse(await created.json());
-    const started = await request(world, "POST", "/v1/sessions", start(personaId));
-    assert.equal(started.status, 200, await started.clone().text());
-    const { session } = StartedSessionSchema.parse(await started.json());
+    const { triggerId } = TriggerSchema.parse(await accepted(created));
+    const { session } = StartedSessionSchema.parse(
+      await accepted(await request(world, "POST", "/v1/sessions", start(personaId))),
+    );
     const first = await host.next("TurnOffer");
     await host.claims(first);
-    const accepted = await world.sendTurn(session.sessionId, "accepted before the union changes");
+    const queued = await world.sendTurn(session.sessionId, "accepted before the union changes");
 
-    if (example === "name") {
-      const firstSet = await request(world, "PUT", `/v1/secret-sets/${secretSetId}/members`, {
-        kind: "Variable",
-        name: "SHARED",
-        value: "first",
+    if (example === "name")
+      await accepted(
+        await request(world, "PUT", `/v1/secret-sets/${secretSetId}/members`, {
+          kind: "Variable",
+          name: "SHARED",
+          value: "first",
+        }),
+      );
+    const token = (name: string, delta: number): Secret => ({
+      kind: "SubscriptionToken",
+      name,
+      provider: "Anthropic",
+      value: "test-subscription-token",
+      expiresAt: new Date(Date.now() + delta).toISOString(),
+    });
+    if (example === "expired credential overlap") {
+      const expired = await request(world, "PATCH", `/v1/secret-sets/${secretSetId}`, {
+        secrets: [{ ...token("CLAUDE_TOKEN", -1000), previousName: "ANTHROPIC_API_KEY" }],
       });
-      assert.equal(firstSet.status, 200, await firstSet.clone().text());
+      await accepted(expired);
     }
     const member =
-      example === "provider"
-        ? { kind: "ApiKey", name: "OTHER_KEY", provider: "Anthropic", value: "sk-ant-other-test" }
+      example === "expired credential overlap"
+        ? token("OTHER_KEY", 60_000)
         : { kind: "Variable", name: example === "name" ? "SHARED" : "OVER_LIMIT", value: "extra" };
-    const modified = await request(world, "PUT", `/v1/secret-sets/${last}/members`, member);
-    assert.equal(modified.status, 200, await modified.clone().text());
+    await accepted(await request(world, "PUT", `/v1/secret-sets/${last}/members`, member));
 
-    await conflict(await request(world, "PATCH", personaPath, { secretSetIds: ids }), detail);
-    await conflict(await request(world, "POST", "/v1/sessions", start(personaId)), detail);
     await conflict(
-      await request(world, "POST", "/v1/sessions/from-issue", {
-        personaId,
-        owner: "acme",
-        name: "app",
-        issueNumber: 12,
-        model: "opus",
+      await request(world, "PUT", personaPath, {
+        name: persona.name,
+        secretSetIds: ids,
+        connectorIds: [],
+        files: [],
       }),
       detail,
     );
-    await conflict(
-      await request(world, "POST", `/v1/sessions/${session.sessionId}/turns`, { prompt: "refused" }),
-      detail,
-    );
+    for (const [path, body] of [
+      ["/v1/sessions", start(personaId)],
+      ["/v1/sessions/from-issue", { personaId, owner: "acme", name: "app", issueNumber: 12, model: "opus" }],
+      [`/v1/sessions/${session.sessionId}/turns`, { prompt: "refused" }],
+    ] as const)
+      await conflict(await request(world, "POST", path, body), detail);
     const { fired } = TriggerFiredResultSchema.parse(
       await world.call("triggerFired", {
         tenantId: TENANT_ID,
@@ -251,12 +250,10 @@ for (const example of ["name", "provider", "limit"] as const) {
     assert.match(fired.refusal.detail, detail);
     if (example !== "limit") {
       await host.finishes(first);
-      const turn = TurnSchema.parse(
-        await world.until(
-          "the accepted turn's failed offer",
-          () => world.turn(accepted.turnId),
-          (value) => value.state === "Failed",
-        ),
+      const turn = await world.until(
+        "the accepted turn's failed offer",
+        () => world.turn(queued.turnId),
+        (value) => value.state === "Failed",
       );
       assert.equal(turn.state, "Failed");
       assert.equal(turn.reason, "CredentialRefused");
@@ -303,18 +300,16 @@ test("a replacement credential file survives a completion carrying the earlier r
     secretSetIds: [held, defaults.secretSetId],
     connectorIds: [],
   });
-  assert.equal(created.status, 200, await created.clone().text());
-  const { personaId } = PersonaSchema.parse(await created.json());
+  const { personaId } = PersonaSchema.parse(await accepted(created));
   const started = await request(world, "POST", "/v1/sessions", start(personaId, "gpt-5.6-sol"));
-  assert.equal(started.status, 200, await started.clone().text());
-  const { session } = StartedSessionSchema.parse(await started.json());
+  const { session } = StartedSessionSchema.parse(await accepted(started));
   const first = await host.next("TurnOffer");
   await host.claims(first);
   assert.equal(first.credential.credentialFile?.value, '{"revision":"before"}');
 
   const path = `/v1/secret-sets/${held}/members`;
   const changed = await request(world, "PUT", path, credential('{"revision":"replacement"}'));
-  assert.equal(changed.status, 200, await changed.clone().text());
+  await accepted(changed);
   await host.says({
     type: "TurnComplete",
     turnId: first.turnId,

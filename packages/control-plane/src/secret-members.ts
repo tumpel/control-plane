@@ -1,4 +1,4 @@
-import type { SecretKey, SecretMember } from "@tumpel/api/credentials";
+import type { SecretMember } from "@tumpel/api/credentials";
 import {
   type ModelProviderSchema,
   PersonaSecretLimit,
@@ -21,6 +21,8 @@ export type MemberRow = {
 };
 
 export type UnreadableMember = { kind: "Unreadable"; name: string; detail: string };
+
+type SecretKey = z.infer<typeof SecretSetSchema>["keys"][number];
 
 export type StoredKeys = { kind: "Keys"; keys: SecretKey[] } | UnreadableMember;
 
@@ -123,6 +125,28 @@ export const keyPrefixMismatch = (
   return null;
 };
 
+export type PersonaSecretFields = { secretSetId?: string; secretSetIds?: string[] };
+
+export const secretSetIdsOf = (
+  currentIds: string[],
+  { secretSetId, secretSetIds }: PersonaSecretFields,
+): string[] | "SecretSetIdsRequired" => {
+  if (secretSetIds !== undefined) return secretSetIds;
+  if (secretSetId === undefined) return currentIds;
+  return currentIds.length > 1 ? "SecretSetIdsRequired" : [secretSetId];
+};
+
+export type PersonaSecretKeys =
+  | { kind: "Resolved"; members: SecretKey[]; names: string[]; secretSetIds: string[] }
+  | UnreadableSecretSet
+  | SecretSetUnionRefused;
+
+export type PersonaSecretRead =
+  | PersonaSecretKeys
+  | { kind: "SecretSetIdsRequired"; detail: string }
+  | { kind: "SetNotFound"; secretSetId: string }
+  | { kind: "PersonaNotFound" };
+
 export type SecretSetUnionRefused = z.infer<typeof SecretSetUnionRefusedSchema>;
 export type SecretSetBinding = { secretSetId: string; name: string };
 export type HeldMember<T = MemberRow> = { set: SecretSetBinding; row: T };
@@ -132,7 +156,6 @@ export const resolveSecretUnion = <T extends { name: string; provider: string | 
   sets: readonly SecretSetBinding[],
   membersOf: (set: SecretSetBinding) => readonly T[],
 ): SecretUnion<T> => {
-  const members: HeldMember<T>[] = [];
   const names = new Map<string, HeldMember<T>>();
   const providers = new Map<string, HeldMember<T>>();
   for (const set of sets) {
@@ -158,15 +181,14 @@ export const resolveSecretUnion = <T extends { name: string; provider: string | 
         providers.set(provider, { set, row });
       }
       names.set(row.name, { set, row });
-      members.push({ set, row });
     }
   }
-  if (members.length > PersonaSecretLimit.UnionMembers) {
+  if (names.size > PersonaSecretLimit.UnionMembers) {
     return {
       kind: "SecretSetUnionRefused",
       reason: "UnionMembersOverLimit",
-      detail: `The persona's secret sets hold ${members.length} members and the limit is ${PersonaSecretLimit.UnionMembers}. The sets are ${sets.map(({ name }) => JSON.stringify(name)).join(", ")}.`,
+      detail: `The persona's secret sets hold ${names.size} members and the limit is ${PersonaSecretLimit.UnionMembers}. The sets are ${sets.map(({ name }) => JSON.stringify(name)).join(", ")}.`,
     };
   }
-  return { kind: "Resolved", members };
+  return { kind: "Resolved", members: [...names.values()] };
 };
