@@ -42,6 +42,7 @@ import {
   diskShortDetail,
   fullUsages,
   memoryAction,
+  type NeverPlaceableCause,
   placementRefusals,
   pressureOn,
   reservationLimit,
@@ -253,21 +254,14 @@ export const unplaced = (
   retry: string,
 ): Refused<PlacementRefusalCode> => {
   const hosts = placementRefusals(tenantRefusals);
-  if (hosts.length === 0) {
-    return refuse(409, {
-      code: "NoHostAvailable",
-      title: "No host online",
-      detail: "your tenant has no hosts",
-      fix: `Enrol a host and start the supervisor on it, then ${retry}`,
-    });
-  }
+  if (hosts.length === 0) return neverPlaceableProblem({ reason: "NoHost" }, retry);
   const [first] = hosts;
   if (
     first?.reason === "NoImage" &&
     first.image.architectures.length === 0 &&
     hosts.every((host) => host.reason === "NoImage")
   ) {
-    return refuse(422, imageNotReleased(first.image.harness, first.image.harnessVersion, retry));
+    return neverPlaceableProblem({ reason: "NotReleased", image: first.image }, retry);
   }
   const detail = hosts.map(why).join(", ");
   if (degradedOnly(hosts)) {
@@ -292,6 +286,37 @@ export const unplaced = (
     detail: `no host of your tenant can take a session: ${detail}`,
     fix: placeableFix(hosts, "Session", retry),
   });
+};
+
+export const neverPlaceableProblem = (
+  cause: NeverPlaceableCause,
+  retry: string,
+): Refused<"NoHostAvailable" | "ImageNotReleased"> => {
+  switch (cause.reason) {
+    case "NoHost":
+      return refuse(409, {
+        code: "NoHostAvailable",
+        title: "No host online",
+        detail: "your tenant has no hosts",
+        fix: `Enrol a host and start the supervisor on it, then ${retry}`,
+      });
+    case "NotReleased":
+      return refuse(422, imageNotReleased(cause.image.harness, cause.image.harnessVersion, retry));
+    case "NoArchitecture":
+      return refuse(409, {
+        code: "NoHostAvailable",
+        title: "No host can take the session",
+        detail: `no host of your tenant is ${cause.image.architectures.join(" or ")}, the architectures the ${cause.image.harness} ${cause.image.harnessVersion} guest image is released for`,
+        fix: `Start the supervisor on an ${cause.image.architectures.join(" or ")} host, or enrol a new one, then ${retry}`,
+      });
+    case "OverBudget":
+      return refuse(409, {
+        code: "NoHostAvailable",
+        title: "No host can take the session",
+        detail: `the persona's boxes need ${cause.boxMemoryMib} MiB of memory and ${cause.boxDiskMib} MiB of disk, and the largest admission budget of any host is ${cause.memoryBudgetMib} MiB of memory and ${cause.diskBudgetMib} MiB of disk`,
+        fix: `Lower the persona's boxMemoryMib or boxDiskMib, raise a host's oversubscription percent, or enrol a larger host, then ${retry}`,
+      });
+  }
 };
 
 export const stranded = (
@@ -341,7 +366,8 @@ type CheckFailure =
 type StartFailure =
   | CheckFailure
   | (Refused & { kind: "ConnectorDisconnected" | "TagsOverLimit" | "Draining" | "ReleaseUnreadable" })
-  | (Refused<PlacementRefusalCode> & { kind: "Unplaced" });
+  | (Refused<PlacementRefusalCode> & { kind: "Unplaced" })
+  | (Refused<"NoHostAvailable" | "ImageNotReleased"> & { kind: "NeverPlaceable" });
 
 type StartReply<T> = Accepted<T> | StartFailure;
 
@@ -451,6 +477,8 @@ export const placed = <T>(
     };
   }
   if (started.kind === "Unplaced") return { kind: started.kind, ...unplaced(started.hosts, "start again") };
+  if (started.kind === "NeverPlaceable")
+    return { kind: started.kind, ...neverPlaceableProblem(started.cause, "start again") };
   if (started.kind === "ConnectorDisconnected") {
     return { kind: started.kind, ...connectorDisconnected(started.names) };
   }
@@ -509,6 +537,7 @@ export const refusalCode = (reply: StartFailure | SendFailure): z.infer<typeof S
       break;
     case "Stranded":
     case "Unplaced":
+    case "NeverPlaceable":
     case "PersonaNotFound":
     case "SecretSetUnreadable":
     case "SecretSetUnionRefused":

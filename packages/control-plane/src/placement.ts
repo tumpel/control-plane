@@ -1,4 +1,4 @@
-import type { ReportedHostUsageSchema, UnplaceableSchema } from "@tumpel/schemas";
+import type { NeverPlaceableCauseSchema, ReportedHostUsageSchema, UnplaceableSchema } from "@tumpel/schemas";
 import type { z } from "zod";
 import { DISK_FREE_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
 import type { HostRecord as Host } from "./host-record.ts";
@@ -266,16 +266,34 @@ export const roomFreed = (before: HostHeadroom, after: HostHeadroom): "PoolExhau
 export const carries = (host: Host, image: Pick<ImageAvailability, "architectures">): boolean =>
   host.state !== "Revoked" && image.architectures.includes(host.architecture);
 
-export const fitsEver = (
-  host: Host,
-  usage: ReportedHostUsage | undefined,
+export type NeverPlaceableCause = z.infer<typeof NeverPlaceableCauseSchema>;
+
+export const neverPlaceable = (
+  hosts: readonly Host[],
+  usages: readonly ReportedHostUsage[],
   image: ImageAvailability,
   box: BoxSize,
-): boolean =>
-  carries(host, image) &&
-  (usage === undefined ||
-    (box.boxMemoryMib <= admissionBudgetMib(usage, host.memoryOversubscriptionPercent) &&
-      box.boxDiskMib <= diskAdmissionBudgetMib(usage, host.diskOversubscriptionPercent)));
+): NeverPlaceableCause | null => {
+  if (hosts.every(({ state }) => state === "Revoked")) return { reason: "NoHost" };
+  if (image.architectures.length === 0) return { reason: "NotReleased", image };
+  const carrying = hosts.filter((host) => carries(host, image));
+  if (carrying.length === 0) return { reason: "NoArchitecture", image };
+  const budgets = [];
+  for (const host of carrying) {
+    const usage = usages.find(({ hostId }) => hostId === host.hostId);
+    if (usage === undefined) return null;
+    const memory = admissionBudgetMib(usage, host.memoryOversubscriptionPercent);
+    const disk = diskAdmissionBudgetMib(usage, host.diskOversubscriptionPercent);
+    if (box.boxMemoryMib <= memory && box.boxDiskMib <= disk) return null;
+    budgets.push({ memory, disk });
+  }
+  return {
+    reason: "OverBudget",
+    ...box,
+    memoryBudgetMib: Math.max(...budgets.map(({ memory }) => memory)),
+    diskBudgetMib: Math.max(...budgets.map(({ disk }) => disk)),
+  };
+};
 
 export const degradedOnly = (hosts: readonly Unplaceable[]): boolean =>
   hosts.some(({ reason, host }) => reason === "NotOnline" && host.state === "Offline") &&
