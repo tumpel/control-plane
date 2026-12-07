@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BoxMemoryLimit, PersonaSchema, ProblemSchema } from "@tumpel/schemas";
+import { BoxMemoryLimit, PersonaSchema, ProblemSchema, StartedSessionSchema } from "@tumpel/schemas";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { World } from "./harness/world.ts";
 
@@ -42,7 +42,7 @@ const reserveNoMore = async (world: World, hostId: string): Promise<void> => {
 };
 
 for (const { floor, protocolVersion, usage, diskRoom, detail } of PRESSURES) {
-  test(`a heartbeat under the ${floor} floor refuses a start, a warm send and a cold send with PoolExhausted and no turn, and a running turn completes`, async (t) => {
+  test(`a heartbeat under the ${floor} floor queues a start, refuses a warm send and a cold send with PoolExhausted and no turn, and a running turn completes`, async (t) => {
     const world = await World.open();
     t.after(() => world.close());
     const host = await world.online(world.owner, "host-1", { protocolVersion });
@@ -77,10 +77,8 @@ for (const { floor, protocolVersion, usage, diskRoom, detail } of PRESSURES) {
         prompt: "start more work",
       }),
     );
-    assert.equal(started.status, 409);
-    const startProblem = ProblemSchema.parse(await started.json());
-    assert.equal(startProblem.code, "PoolExhausted");
-    assert.match(startProblem.detail, detail);
+    assert.equal(started.status, 200, await started.clone().text());
+    assert.equal(StartedSessionSchema.parse(await started.json()).session.state, "Queued");
 
     const sent = await world.fetch(
       world.owner,

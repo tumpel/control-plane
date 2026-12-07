@@ -5,6 +5,7 @@ import {
   PersonaSchema,
   ProblemSchema,
   SecretSetSchema,
+  StartedSessionSchema,
   TenantEventSchema,
   TurnSchema,
 } from "@tumpel/schemas";
@@ -77,8 +78,7 @@ const gateFirstHostEntry = (t: TestContext, world: World, caller: RegExp, read =
   let gated = false;
   t.mock.method(world.db, "prepare", (query: string) => {
     const statement = prepare(query);
-    if (gated || !query.includes(read))
-      return statement;
+    if (gated || !query.includes(read)) return statement;
     if (!caller.test(new Error().stack ?? "")) return statement;
     gated = true;
     const raw = statement.raw.bind(statement);
@@ -148,15 +148,11 @@ test("a v43 host admits a 4096 MiB box with 34816 of 36130 MiB held", async (t) 
   assert.equal(host.takeOffer().boxMemoryMib, 4096);
 });
 
-test("a v42 host refuses a 4096 MiB box with 34816 of 36130 MiB held against its bare budget", async (t) => {
-  const { started } = await startOnHeldHost(t, 42);
-  assert.equal(started.status, 409);
-  const problem = ProblemSchema.parse(await started.json());
-  assert.equal(problem.code, "PoolExhausted");
-  assert.match(
-    problem.detail,
-    /host-1 has a box memory reservation limit of 36130 MiB, its reported memory budget, its boxes reserve 34816 MiB of it, and the persona's boxes need 4096 MiB/,
-  );
+test("a v42 host queues a 4096 MiB box with 34816 of 36130 MiB held against its bare budget", async (t) => {
+  const { host, started } = await startOnHeldHost(t, 42);
+  assert.equal(started.status, 200, await started.clone().text());
+  assert.equal(StartedSessionSchema.parse(await started.json()).session.state, "Queued");
+  assert.equal(host.holds("TurnOffer"), false);
 });
 
 test("a disk percentage raise appends nothing, and only a raise of a v43 host's memory percentage appends CapacityAvailable and offers the held turn at the next unchanged heartbeat", async (t) => {
