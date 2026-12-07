@@ -4792,6 +4792,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.offerElsewhere(tenantId, session, turn);
       return null;
     }
+    if (message.reason === "HostDegraded" && turn.state === "Offered") {
+      this.requeue(turn.turn_id, session, this.boxUnborn(turn) ? "Stopped" : "Idle");
+      return null;
+    }
     const handedOver =
       message.reason === "HostUpdating" && turn.state === "Running" && (await this.lineCount(tenantId, turn)) === 0;
     if (handedOver || (message.reason === "NotClaimed" && IN_FLIGHT.includes(turn.state))) {
