@@ -409,6 +409,20 @@ export const pushSubscriptions = sqliteTable(
   ],
 );
 
+export const queuedStartSends = sqliteTable(
+  "queued_start_sends",
+  {
+    turnId: text("turn_id").primaryKey(),
+    sessionId: text("session_id")
+      .notNull()
+      .references((): AnySQLiteColumn => queuedStarts.sessionId, { onDelete: "cascade" }),
+    send: text("send").notNull(),
+    caller: text("caller").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [index("queued_start_sends_session").on(table.sessionId, table.createdAt)],
+);
+
 export const queuedStarts = sqliteTable(
   "queued_starts",
   {
