@@ -88,6 +88,7 @@ const openChannel = async () => {
     boxCapacity: 8,
     heldTurnIds: [],
     resendFrom: 1,
+    received: 0,
     usage: {
       boxesWarm: 0,
       loadAverage: 0,

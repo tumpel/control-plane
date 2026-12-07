@@ -3,6 +3,7 @@ import {
   acked,
   arrival,
   type BoxHold,
+  type BoxOrder,
   CHANNEL_PROTOCOL_NEWEST,
   type ControlEnvelope,
   type ControlMessage,
@@ -19,6 +20,7 @@ import {
   type HostReportedHealth,
   heartbeat,
   helloBytes,
+  type Ledger,
   type LedgerStore,
   type MetricBatch,
   type Port,
@@ -192,20 +194,42 @@ const unspoken = (
   );
 };
 
+const boxOrderKey = (message: StoredControlMessage): string | null => {
+  if (message.type === "SnapshotRequest") return `${message.type}:${message.snapshotId}`;
+  if (message.type === "TurnCancel") return `${message.type}:${message.turnId}`;
+  if (message.type === "BoxTeardown") return `${message.type}:${message.boxId}`;
+  return null;
+};
+
+const sequenceMessage = (
+  ledger: Ledger<StoredControlMessage>,
+  message: StoredControlMessage,
+  cursor: number,
+): { ledger: Ledger<StoredControlMessage>; frame: Frame<StoredControlMessage> } | null => {
+  const key = boxOrderKey(message);
+  if (key !== null && ledger.unacked.some((frame) => boxOrderKey(frame.message) === key)) return null;
+  return sequence(ledger, message, cursor);
+};
+
 const store = (
   message: StoredControlMessage,
   connection: ControlConnection,
   context: ControlContext,
-): Frame<StoredControlMessage> => {
-  const { ledger, frame } = sequence(context.ledger.load(), message, "cursor" in connection ? connection.cursor : 0);
-  context.ledger.save(ledger);
-  return frame;
+): Frame<StoredControlMessage> | null => {
+  const sequenced = sequenceMessage(context.ledger.load(), message, "cursor" in connection ? connection.cursor : 0);
+  if (sequenced === null) return null;
+  context.ledger.save(sequenced.ledger);
+  return sequenced.frame;
 };
 
-const dropAcked = (context: ControlContext, ack: number): void => {
-  const ledger = context.ledger.load();
+const dropAcked = (
+  context: ControlContext,
+  ack: number,
+  ledger = context.ledger.load(),
+): Ledger<StoredControlMessage> => {
   const kept = acked(ledger, ack);
   if (kept.unacked.length !== ledger.unacked.length) context.ledger.save(kept);
+  return kept;
 };
 
 const sending = new WeakMap<LedgerStore<StoredControlMessage>, Promise<void>>();
@@ -229,6 +253,7 @@ export const send = async (
   prepared?: ControlMessage,
 ): Promise<void> => {
   const frame = store(message, connection, context);
+  if (frame === null) return;
   if (connection.phase !== "Open" && connection.phase !== "Welcoming") return;
   if (unspoken(connection.protocolVersion, message.type, frame.seq, context) !== null) return;
   return inSeqOrder(context, async () => {
@@ -271,7 +296,18 @@ const hello = async (
     );
   }
   if (context.host.revoked) return revoke(context, "the tenant revoked this host");
-  const ledger = context.ledger.load();
+  let ledger = context.ledger.load();
+  if (channelProtocol >= HOLDS_CHANNEL_PROTOCOL) {
+    const { received } = envelope;
+    const lastAck = ledger.unacked[0] === undefined ? ledger.sent : ledger.unacked[0].seq - 1;
+    if (received === undefined || received < lastAck || received > ledger.sent)
+      return close(
+        context.port,
+        CloseCode.ProtocolError,
+        `Hello must report received between ${lastAck} and ${ledger.sent}; reconnect with the saved channel cursor`,
+      );
+    ledger = dropAcked(context, received, ledger);
+  }
   for (const frame of ledger.unacked) {
     const refused = unspoken(channelProtocol, frame.message.type, frame.seq, context);
     if (refused !== null) return refused;
@@ -293,12 +329,18 @@ const hello = async (
   };
 };
 
-export const welcome = (holds: BoxHold[] | null, context: ControlContext): Promise<void> =>
+export const welcome = (holds: BoxHold[] | null, context: ControlContext, orders: BoxOrder[] = []): Promise<void> =>
   inSeqOrder(context, async () => {
     const connection = context.connection.load();
     if (connection.phase !== "Welcoming") throw new Error(`Welcome reached a connection in phase ${connection.phase}`);
-    const ledger = context.ledger.load();
+    const stored = context.ledger.load();
     const { protocolVersion, cursor } = connection;
+    let ledger = stored;
+    for (const order of orders) {
+      const sequenced = sequenceMessage(ledger, order, cursor);
+      if (sequenced !== null) ledger = sequenced.ledger;
+    }
+    if (ledger !== stored) context.ledger.save(ledger);
     const resent = await resend(ledger, cursor, async (stored) =>
       spokenAt(await prepare(stored, context), protocolVersion),
     );
