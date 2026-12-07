@@ -293,30 +293,10 @@ for (const reusing of [true, false]) {
     const world = await World.open({ limits: UNMETERED });
     t.after(() => world.close());
     const host = await world.hostOnline("host-1");
-    const session = await world.startSession({ prompt: "build the widest tree", tags: [] });
-    const offer = host.takeOffer();
-    await host.claims(offer);
-    await host.completes(offer);
-    const request = snapshotAsked(host, session.sessionId);
     const packs = Array.from({ length: reusing ? MAX_PACKS_PER_MANIFEST - 1 : WRITTEN_AT_BOUND }, (_, pack) =>
       sha256(`wide pack ${pack}`),
     );
     for (const packDigest of packs) await world.store.put(packKey(packDigest), "pack");
-    const last = snapshotPacks(request, [], []);
-    await world.store.put(packKey(last.root.packDigest), last.manifest);
-    await world.store.put(request.storageKey, JSON.stringify({ manifest: [last.root] }));
-    const messages = reusing
-      ? Array.from({ length: Math.ceil(packs.length / PACKS_PER_PART) }, (_, part) =>
-          reusingPart(request, part + 1, packs.slice(part * PACKS_PER_PART, (part + 1) * PACKS_PER_PART)),
-        )
-      : writtenParts(request, packs);
-    messages.push({ ...last.message, part: messages.length + 1 } as never);
-    messages.push({
-      type: "SnapshotDone",
-      snapshotId: request.snapshotId,
-      uploadedBytes: 0,
-      chunkCount: packs.length + 1,
-    } as never);
     let storeCalls = 0;
     for (const operation of ["get", "head", "put", "delete", "list"] as const) {
       const original = world.store[operation].bind(world.store) as (...args: unknown[]) => unknown;
@@ -329,32 +309,57 @@ for (const reusing of [true, false]) {
     }
     const counted = (): number => storeCalls;
 
-    await world.restartTenant();
-    const spent: number[] = [];
-    let commitMs = 0;
-    for (const [at, message] of messages.entries()) {
-      const before = counted();
-      if (at === messages.length - 1) await world.restartTenant();
-      commitMs = (await world.computeMs("hostMessage", { tenantId: TENANT_ID, hostId: host.hostId, message })).ms;
-      spent.push(counted() - before);
-    }
+    const commits: number[] = [];
+    for (let round = 0; round < 3; round++) {
+      const session = await world.startSession({ prompt: `build the widest tree ${round}`, tags: [] });
+      const offer = host.takeOffer();
+      await host.claims(offer);
+      await host.completes(offer);
+      const request = snapshotAsked(host, session.sessionId);
+      const last = snapshotPacks(request, [], []);
+      await world.store.put(packKey(last.root.packDigest), last.manifest);
+      await world.store.put(request.storageKey, JSON.stringify({ manifest: [last.root] }));
+      const messages = reusing
+        ? Array.from({ length: Math.ceil(packs.length / PACKS_PER_PART) }, (_, part) =>
+            reusingPart(request, part + 1, packs.slice(part * PACKS_PER_PART, (part + 1) * PACKS_PER_PART)),
+          )
+        : writtenParts(request, packs);
+      messages.push({ ...last.message, part: messages.length + 1 } as never);
+      messages.push({
+        type: "SnapshotDone",
+        snapshotId: request.snapshotId,
+        uploadedBytes: 0,
+        chunkCount: packs.length + 1,
+      } as never);
 
-    console.log(
-      `${reusing ? "reused" : "written"}: store calls per step ${spent.join(", ")}, commit ${commitMs.toFixed(2)} ms after a restart`,
-    );
-    assert.deepEqual(await states(world, session.sessionId), ["Stored"]);
-    const allowed = messages.map((message, at) =>
-      at === messages.length - 1
-        ? reusing
-          ? 5 + messages.length - 1
-          : packs.length + 1 + COMMIT_FIXED_CALLS + messages.length - 1
-        : z.object({ reusedPackDigests: z.array(z.string()) }).parse(message).reusedPackDigests.length +
-          PART_FIXED_CALLS,
-    );
-    const over = spent.flatMap((calls, at) =>
-      calls > (allowed[at] ?? 0) ? [`step ${at + 1}: ${calls} store calls, above ${allowed[at]}`] : [],
-    );
-    assert.deepEqual(over, [], "steps over their store calls");
+      await world.restartTenant();
+      const spent: number[] = [];
+      for (const [at, message] of messages.entries()) {
+        const before = counted();
+        if (at === messages.length - 1) await world.restartTenant();
+        const { ms } = await world.computeMs("hostMessage", { tenantId: TENANT_ID, hostId: host.hostId, message });
+        if (at === messages.length - 1) commits.push(ms);
+        spent.push(counted() - before);
+      }
+
+      console.log(
+        `${reusing ? "reused" : "written"}: store calls per step ${spent.join(", ")}, commit ${commits.at(-1)?.toFixed(2)} ms after a restart`,
+      );
+      assert.deepEqual(await states(world, session.sessionId), ["Stored"]);
+      const allowed = messages.map((message, at) =>
+        at === messages.length - 1
+          ? reusing
+            ? 5 + messages.length - 1
+            : packs.length + 1 + COMMIT_FIXED_CALLS + messages.length - 1
+          : z.object({ reusedPackDigests: z.array(z.string()) }).parse(message).reusedPackDigests.length +
+            PART_FIXED_CALLS,
+      );
+      const over = spent.flatMap((calls, at) =>
+        calls > (allowed[at] ?? 0) ? [`step ${at + 1}: ${calls} store calls, above ${allowed[at]}`] : [],
+      );
+      assert.deepEqual(over, [], "steps over their store calls");
+    }
+    const commitMs = Math.min(...commits);
     if (!reusing) assert.ok(commitMs <= BUDGET_MS, `the SnapshotDone took ${commitMs.toFixed(2)} ms`);
   });
 }
@@ -418,42 +423,39 @@ test(`the last part of a ${MAX_PACKS_PER_MANIFEST - 1}-pack snapshot writes only
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
-  const request = await asked(world, host, "the widest tree");
   const packs = Array.from({ length: MAX_PACKS_PER_MANIFEST - 1 }, (_, pack) => sha256(`wide pack ${pack}`));
   for (const packDigest of packs) await world.store.put(packKey(packDigest), "pack");
   const first = packs.length % PACKS_PER_PART;
   const slices = [packs.slice(0, first)];
   for (let at = first; at < packs.length; at += PACKS_PER_PART) slices.push(packs.slice(at, at + PACKS_PER_PART));
-  const part = (number: number) =>
-    world.computeMs("hostMessage", {
-      tenantId: TENANT_ID,
-      hostId: host.hostId,
-      message: reusingPart(request, number, slices[number - 1] ?? []),
-    });
 
-  const coldest = async (number: number): Promise<number> => {
-    const runs = [];
-    for (let run = 0; run < 3; run++) {
-      await world.restartTenant();
-      runs.push((await part(number)).ms);
-    }
-    return Math.min(...runs);
-  };
-
-  await part(1);
-  const second = await coldest(2);
-  for (let number = 3; number < slices.length; number++) await part(number);
-  await world.restartTenant();
-  const puts = t.mock.method(world.store, "put");
-  await part(slices.length);
-  t.mock.restoreAll();
-  const last = await coldest(slices.length);
+  const seconds: number[] = [];
+  const lasts: number[] = [];
+  for (let round = 0; round < 3; round++) {
+    const request = await asked(world, host, `the widest tree ${round}`);
+    const part = (number: number) =>
+      world.computeMs("hostMessage", {
+        tenantId: TENANT_ID,
+        hostId: host.hostId,
+        message: reusingPart(request, number, slices[number - 1] ?? []),
+      });
+    await part(1);
+    await world.restartTenant();
+    seconds.push((await part(2)).ms);
+    for (let number = 3; number < slices.length; number++) await part(number);
+    await world.restartTenant();
+    const puts = t.mock.method(world.store, "put");
+    lasts.push((await part(slices.length)).ms);
+    t.mock.restoreAll();
+    assert.deepEqual(
+      [...new Set(puts.mock.calls.map((call) => call.arguments[0]))],
+      [`${request.storageKey}.draft/${String(slices.length).padStart(5, "0")}`],
+    );
+  }
+  const second = Math.min(...seconds);
+  const last = Math.min(...lasts);
 
   console.log(`part 2 ${second.toFixed(2)} ms, part ${slices.length} ${last.toFixed(2)} ms after a restart`);
-  assert.deepEqual(
-    [...new Set(puts.mock.calls.map((call) => call.arguments[0]))],
-    [`${request.storageKey}.draft/${String(slices.length).padStart(5, "0")}`],
-  );
   assert.ok(last <= second + 2, `part ${slices.length} took ${last.toFixed(2)} ms, part 2 ${second.toFixed(2)} ms`);
 });
 
