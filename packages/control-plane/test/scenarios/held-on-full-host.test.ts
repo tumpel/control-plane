@@ -1,22 +1,14 @@
 import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
-import {
-  BoxDiskLimit,
-  BoxMemoryLimit,
-  GetTurnFailureResultSchema,
-  ProblemSchema,
-  StartSessionResultSchema,
-  TurnSchema,
-} from "@tumpel/schemas";
+import { BoxMemoryLimit, ProblemSchema, TurnSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { request } from "./harness/server.ts";
 import { failsSnapshot, SnapshotRequestSchema } from "./harness/snapshot-chunks.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
-import { SETTINGS, TENANT_ID, World } from "./harness/world.ts";
+import { SETTINGS, World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
 
 const BOX = BoxMemoryLimit.DefaultMib;
-const DISK = BoxDiskLimit.DefaultMib;
 const FULL = DEFAULT_USAGE.memoryBudgetMib;
 
 const stoppedOnFullHost = async (t: TestContext) => {
@@ -280,38 +272,6 @@ test("a resumed turn whose eviction fails is released by its host's heartbeat an
 
   await host.beats();
   assert.equal(other.takeOffer().turnId, sent.turnId);
-});
-
-test("a fresh start whose eviction fails keeps its named PoolExhausted with a prompt queued behind it", async (t) => {
-  const world = await World.open();
-  t.after(() => world.close());
-  const host = await world.online(world.owner, "full", { usage: { ...DEFAULT_USAGE, diskBudgetMib: DISK } });
-  await world.startSession({ prompt: "keep work on the box", tags: [] });
-  const idle = host.takeOffer();
-  await host.claims(idle);
-  await host.completes(idle);
-  await failsSnapshot(host, SnapshotRequestSchema.parse(host.take("SnapshotRequest")).snapshotId);
-  await failsSnapshot(host, SnapshotRequestSchema.parse(host.take("SnapshotRequest")).snapshotId);
-  host.report({ memoryHeldMib: BOX, diskHeldMib: DISK });
-  await world.settle();
-
-  const { started } = StartSessionResultSchema.parse(
-    await world.tryStartSession({ prompt: "start another session", tags: [] }),
-  );
-  assert.equal(started.kind, "Started", JSON.stringify(started));
-  const { turnId } = started.started.turn;
-  await world.sendTurn(started.started.session.sessionId, "queued behind the start");
-  await failsSnapshot(host, SnapshotRequestSchema.parse(host.take("SnapshotRequest")).snapshotId);
-  await host.beats();
-
-  const { failure } = GetTurnFailureResultSchema.parse(
-    await world.call("getTurnFailure", { tenantId: TENANT_ID, turnId }),
-  );
-  assert.equal(failure?.reason, "PoolExhausted");
-  assert.equal(
-    failure.detail,
-    `the idle boxes were asked to make room for this turn, and host full is still short of disk: it has a box disk limit of ${DISK} MiB, and its boxes hold ${DISK} MiB of it, so a box disk of ${DISK} MiB does not fit; send the turn again`,
-  );
 });
 
 test("a held head cancelled while the capacity wake places it exposes the next head to the same wake", async (t) => {

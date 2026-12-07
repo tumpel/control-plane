@@ -101,7 +101,7 @@ test("a person send and two deliveries queued behind a running turn run as one t
   assert.equal(host.holds("TurnOffer"), false, "the delivered event is not delivered again");
 });
 
-test("a folded head re-offered after NotClaimed and a handover carries the identical prompt, and a revoke before its claim fails it, resends the saved batch and stops the unborn box", async (t) => {
+test("a folded head re-offered after NotClaimed and a handover carries the identical prompt, and a revoke before its claim requeues it with the same prompt onto another host, where it runs", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const updating = await world.hostOnline("updating");
@@ -160,17 +160,17 @@ test("a folded head re-offered after NotClaimed and a handover carries the ident
   const revoked = await world.fetch(world.owner, "POST", `/v1/hosts/${replacement.hostId}/revoke`, "{}");
   assert.equal(revoked.status, 200);
   await world.settle();
-  const failed = await world.turn(person.turnId);
-  assert.deepEqual([failed.state, failed.state === "Failed" ? failed.reason : null], ["Failed", "HostRevoked"]);
   const ended = world.events(world.owner).slice(before);
   assert.ok(ended.includes("SessionStopped"));
   assert.ok(!ended.includes("SessionIdle"));
 
-  const saved = await world.turn(delivery);
-  const resent = updating.takeOffer();
-  assert.notEqual(resent.turnId, delivery);
-  assert.deepEqual([resent.sessionId, resent.prompt], [foreman.sessionId, saved.prompt]);
-  assert.equal([...resent.prompt.matchAll(/"event":"TurnCompleted"/g)].length, 1);
+  const requeued = updating.takeOffer();
+  assert.deepEqual([requeued.turnId, requeued.prompt], [person.turnId, head.prompt]);
+  assert.notEqual(requeued.boxId, handedOver.boxId);
+  await updating.claims(requeued);
+  assert.equal((await world.turn(person.turnId)).state, "Running");
+  assert.equal(updating.holds("TurnOffer"), false);
+  assert.equal([...requeued.prompt.matchAll(/"event":"TurnCompleted"/g)].length, 1);
 });
 
 test("a waiting send is cancelled before the fold, and refused TurnNotWaiting after it", async (t) => {
