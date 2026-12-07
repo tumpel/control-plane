@@ -3084,7 +3084,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const running = this.inFlightTurns(sessionId)[0]?.turn_id ?? null;
     if (running !== null && cancelledBy === null) return { kind: "InFlight", turnId: running };
-    this.cancelSessionResend(sessionId);
     if (running !== null) {
       const turn = this.turnRow(running);
       if (turn === null) throw new Error(`turn ${running} is in flight but has no row`);
@@ -3100,6 +3099,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const latest = this.latestTurn(sessionId, null);
     if (latest === null) throw new Error(`session ${sessionId} has no turn, though a start always offers one`);
     this.setSessionState(sessionId, "Stopping", now);
+    this.cancelSessionResend(sessionId);
     const stopping = { ...session, state: "Stopping", updated_at: now };
     await this.snapshotOrTeardown(tenantId, stopping, latest);
     return { kind: "Stopping", session: this.presentSession(tenantId, sessionId) };
