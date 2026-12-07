@@ -57,22 +57,27 @@ test("a heartbeat that leaves out a finished turn whose snapshot is still in fli
   assert.equal((await world.turn(offer.turnId)).state, "Completed");
 });
 
-test("an offered turn survives one heartbeat that does not name it and fails HostDropped on the second", async (t) => {
+test("an offered turn survives one heartbeat that does not name it and is requeued and placed on a new box after the second", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await quietHost(world);
   await world.startSession({ prompt: "wait for the claim", tags: [] });
-  const { turnId } = host.takeOffer();
+  const lost = host.takeOffer();
   await host.beats();
 
   await host.beats({ heldTurnIds: [] });
-  assert.equal((await world.turn(turnId)).state, "Offered");
+  assert.equal((await world.turn(lost.turnId)).state, "Offered");
+  assert.equal(host.holds("TurnOffer"), false);
 
   await host.beats({ heldTurnIds: [] });
-  assert.equal(reasonOf(await world.turn(turnId)), "HostDropped");
+  const again = host.takeOffer();
+  assert.deepEqual([again.sessionId, again.turnId], [lost.sessionId, lost.turnId]);
+  assert.notEqual(again.boxId, lost.boxId);
+  await host.claims(again);
+  assert.equal((await world.turn(lost.turnId)).state, "Running");
 });
 
-test("an unacknowledged offer stays Offered until two heartbeats leave it out after acknowledgment", async (t) => {
+test("an unacknowledged offer stays Offered until two heartbeats leave it out after acknowledgment, then is offered again", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await quietHost(world);
@@ -97,9 +102,10 @@ test("an unacknowledged offer stays Offered until two heartbeats leave it out af
 
   await host.beats({ heldTurnIds: [] });
   assert.equal((await world.turn(turnId)).state, "Offered");
+  assert.equal(host.holds("TurnOffer"), false);
 
   await host.beats({ heldTurnIds: [] });
-  assert.equal(reasonOf(await world.turn(turnId)), "HostDropped");
+  assert.equal(host.takeOffer().turnId, turnId);
 });
 
 test("a heartbeat that names an offered turn again resets its grace", async (t) => {

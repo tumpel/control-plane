@@ -105,7 +105,6 @@ import {
   type HeldBox,
   type HostHeadroom,
   type ImageAvailability,
-  memoryAction,
   type Placement,
   placeOn,
   placeSession,
@@ -115,7 +114,6 @@ import {
   refusedAction,
   roomFreed,
   sessionFreesRoom,
-  shortDetail,
   shortOf,
   type Unplaceable,
 } from "./placement";
@@ -279,7 +277,15 @@ export type Archive =
 
 export type SessionDeleted = { kind: "Deleted"; triggerIds: string[] } | Exclude<Archive, { kind: "Archived" }>;
 
-type UnheldTurnRow = { turn_id: string; state: string; offer_sent: number; unheld_heartbeats: number };
+type UnheldTurnRow = {
+  turn_id: string;
+  session_id: string;
+  host_id: string;
+  box_id: string;
+  state: string;
+  offer_sent: number;
+  unheld_heartbeats: number;
+};
 
 type SessionRow = {
   session_id: string;
@@ -1785,12 +1791,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return this.dispatchAttempt(tenantId, moved, turn, prompt, previous, drain);
   }
 
-  private requeue(turnId: string, attempt: SessionRow, previous: "Idle" | "Stopped"): boolean {
+  private requeue(
+    turnId: string,
+    attempt: Pick<SessionRow, "session_id" | "host_id" | "box_id">,
+    previous: "Idle" | "Stopped",
+  ): boolean {
     const now = Date.now();
     const sql = this.ctx.storage.sql;
     return this.ctx.storage.transactionSync(() => {
       const { rowsWritten } = sql.exec(
-        "UPDATE turns SET offer_sent = 0, updated_at = ? WHERE turn_id = ? AND host_id = ? AND box_id = ? AND state = 'Offered' AND offer_sent = 1",
+        "UPDATE turns SET offer_sent = 0, unheld_heartbeats = 0, updated_at = ? WHERE turn_id = ? AND host_id = ? AND box_id = ? AND state = 'Offered' AND offer_sent = 1",
         now,
         turnId,
         attempt.host_id,
@@ -1926,14 +1936,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
         continue;
       }
       if (onShort === "Wait" || this.stoppingOn(hostId)) return released;
-      if (this.resumed(turn)) {
-        this.ctx.storage.sql.exec("UPDATE sessions SET state = 'Stopped' WHERE session_id = ?", session.session_id);
-        released = true;
-        continue;
-      }
-      const retry = "send the turn again";
-      const detail = `${shortDetail(host, usage, box, short, "this turn")}; ${short === "Memory" ? memoryAction([usage], "Session", retry) : retry}`;
-      await this.failTurn(tenantId, turn.turn_id, "PoolExhausted", detail, iso(Date.now()));
+      this.ctx.storage.sql.exec("UPDATE sessions SET state = 'Stopped' WHERE session_id = ?", session.session_id);
+      released = true;
     }
   }
 
@@ -2186,7 +2190,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private unheldTurns(hostId: string, heldTurnIds: string[]): UnheldTurnRow[] {
     return this.ctx.storage.sql
       .exec<UnheldTurnRow>(
-        `SELECT turn_id, state, offer_sent, unheld_heartbeats FROM turns
+        `SELECT turn_id, session_id, host_id, box_id, state, offer_sent, unheld_heartbeats FROM turns
         WHERE host_id = ? AND state IN ('Offered', 'Running')
           AND turn_id NOT IN (SELECT value FROM json_each(?))
           AND turn_id NOT IN (SELECT turn_id FROM snapshot_requests)`,
@@ -2202,7 +2206,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .map((turn) => turn.turn_id);
   }
 
-  private judgeHeldTurns(hostId: string, heldTurnIds: string[]): string[] {
+  private judgeHeldTurns(hostId: string, heldTurnIds: string[]): { dropped: string[]; requeued: boolean } {
     const sql = this.ctx.storage.sql;
     sql.exec(
       `UPDATE turns SET unheld_heartbeats = 0 WHERE turn_id IN (SELECT value FROM json_each(?))
@@ -2211,12 +2215,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
       hostId,
     );
     const dropped: string[] = [];
+    let requeued = false;
     for (const turn of this.unheldTurns(hostId, heldTurnIds)) {
-      if (turn.state === "Running" || turn.unheld_heartbeats === 1) dropped.push(turn.turn_id);
+      if (turn.state === "Running") dropped.push(turn.turn_id);
+      else if (turn.unheld_heartbeats === 1) requeued = this.requeue(turn.turn_id, turn, "Stopped") || requeued;
       else if (turn.offer_sent === 1)
         sql.exec("UPDATE turns SET unheld_heartbeats = 1 WHERE turn_id = ?", turn.turn_id);
     }
-    return dropped;
+    return { dropped, requeued };
   }
 
   private async dropTurns(tenantId: string, hostId: string, turnIds: string[], now: number): Promise<void> {
@@ -2386,11 +2392,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const written = rowsWritten + diskWritten > 0;
       if (before !== undefined && written) this.headroomChanged(hostId, before);
       const judged = this.judgeHeldTurns(hostId, [...heldTurnIds, ...this.dispatchingOffers]);
-      const boxless = this.welcomeBeat(hostId) ? this.boxlessRunningTurns(judged, heldSessionIds) : new Set<string>();
+      const boxless = this.welcomeBeat(hostId)
+        ? this.boxlessRunningTurns(judged.dropped, heldSessionIds)
+        : new Set<string>();
       return {
-        dropped: judged.filter((turnId) => !boxless.has(turnId)),
+        dropped: judged.dropped.filter((turnId) => !boxless.has(turnId)),
         lost: [...boxless],
-        freed: present || (written && this.roomFreedSince(hostId, before)),
+        freed: present || judged.requeued || (written && this.roomFreedSince(hostId, before)),
       };
     });
     await this.loseBoxes(tenantId, hostId, lost, report.now);
@@ -2491,6 +2499,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
         )
         .toArray();
       for (const request of requests) this.writeSnapshotFailure(request, "NotAnswered", snapshotDetail, iso(now));
+      sql.exec(
+        `UPDATE turns SET offer_sent = 0, unheld_heartbeats = 0, updated_at = ?1 WHERE state = 'Offered' AND offer_sent = 1
+          AND session_id IN (SELECT session_id FROM sessions WHERE host_id = ?2)`,
+        now,
+        hostId,
+      );
       const inFlight = sql
         .exec<{ turn_id: string }>(
           `SELECT t.turn_id FROM turns t JOIN sessions s ON s.session_id = t.session_id
