@@ -110,6 +110,11 @@ const underDiskFloor = (
   diskFree.state === "Reported" &&
   diskFree.diskAvailableMib - diskAllowanceHeldMib - diskAllowanceMib(boxDiskMib) < diskFree.diskFloorMib;
 
+export const diskWakeMib = (usage: ReportedHostUsage, boxDiskMib: number): number | null =>
+  usage.diskFree.state === "Reported" && underDiskFloor(usage, boxDiskMib)
+    ? usage.diskFree.diskFloorMib + usage.diskAllowanceHeldMib + diskAllowanceMib(boxDiskMib)
+    : null;
+
 export const diskShortDetail = (usage: ReportedHostUsage, percent: number, boxDiskMib: number): string => {
   const { diskFree } = usage;
   if (overDiskBudget(usage, percent, boxDiskMib) || diskFree.state !== "Reported") {

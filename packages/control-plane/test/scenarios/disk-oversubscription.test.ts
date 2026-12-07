@@ -143,3 +143,31 @@ test("raising a v44 host's disk percentage with one allowance above the floor ap
   await host.beats();
   assert.equal(host.takeOffer().turnId, held.turnId);
 });
+
+test("free disk rising by half an allowance to a waiting box's fit threshold offers its held turn", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const diskRoom = { diskAvailableMib: 47_628 + 8192 + 4096, diskFloorMib: 47_628 };
+  const host = await world.online(world.owner, "host-1", { protocolVersion: 44, diskRoom });
+  const waiting = await world.startSession({ prompt: "start work", tags: [] });
+  const first = host.takeOffer();
+  await host.claims(first);
+  await host.finishes(first);
+  await host.dropsIdleBox(first);
+  await world.startSession({ prompt: "keep a box running", tags: [] });
+  await host.claims(host.takeOffer());
+  for (let beat = 0; beat < 3; beat++) await host.reports({}, { diskAvailableMib: 60_000, diskFloorMib: 47_628 });
+  const sent = await world.fetch(
+    world.owner,
+    "POST",
+    `/v1/sessions/${waiting.sessionId}/turns`,
+    JSON.stringify({ prompt: "continue work" }),
+  );
+  assert.equal(sent.status, 200, await sent.clone().text());
+  const held = TurnSchema.parse(await sent.json());
+  for (let beat = 0; beat < 2; beat++) await host.reports({});
+  assert.equal(host.holds("TurnOffer"), false);
+
+  await host.reports({}, { diskAvailableMib: 47_628 + 8192 + 8192, diskFloorMib: 47_628 });
+  assert.equal(host.takeOffer().turnId, held.turnId);
+});

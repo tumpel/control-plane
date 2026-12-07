@@ -101,6 +101,7 @@ import {
   type BoxSize,
   DISK_ALLOWANCE_MIB,
   degradedOnly,
+  diskWakeMib,
   fitsEver,
   type HeldBox,
   type HostHeadroom,
@@ -2339,6 +2340,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
       );
   }
 
+  protected wakeDisk(tenantId: string, hostId: string): number | undefined {
+    const waiting = this.ctx.storage.sql
+      .exec<{ box_disk_mib: number | null }>(
+        `SELECT MIN(s.box_disk_mib) AS box_disk_mib FROM turns t JOIN sessions s ON s.session_id = t.session_id
+          WHERE t.state = 'Offered' AND t.offer_sent = 0 AND s.state = 'Stopped'`,
+      )
+      .one();
+    if (waiting.box_disk_mib === null) return undefined;
+    const [usage] = this.hostUsageWithout(tenantId, null, hostId);
+    if (usage === undefined) return undefined;
+    return diskWakeMib(usage, waiting.box_disk_mib) ?? undefined;
+  }
+
   protected async hostHeartbeat(
     tenantId: string,
     hostId: string,
@@ -2976,8 +2990,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
       onRefused({ box: boxSizeOf(session), architectures: image.image.architectures }, session, unplaced);
       return unplaced;
     }
-    if (placement.kind === "Refused" || this.inFlightTurns(sessionId).length > 0)
-      return this.sendWaiting(tenantId, session, send, caller, now, claim);
+    if (placement.kind === "Refused") {
+      const waiting = this.sendWaiting(tenantId, session, send, caller, now, claim);
+      const short = usages.filter((usage) => diskWakeMib(usage, session.box_disk_mib) !== null);
+      await Promise.all(short.map((usage) => this.host(usage.hostId).raiseWake()));
+      return waiting;
+    }
+    if (this.inFlightTurns(sessionId).length > 0) return this.sendWaiting(tenantId, session, send, caller, now, claim);
     const hostId = placement.host.hostId;
     const boxId = crypto.randomUUID();
     const turn = this.committed(claim, () => {

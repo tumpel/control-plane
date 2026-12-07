@@ -54,9 +54,10 @@ interface Attachment {
   boxCapacity: number | null;
   frames: FrameWindow;
   forwarded: ForwardedBeat | null;
+  wakeDiskAvailableMib: number | null;
 }
 
-type AttachmentBeforePresence = Omit<Attachment, "forwarded">;
+type AttachmentBeforePresence = Omit<Attachment, "forwarded" | "wakeDiskAvailableMib">;
 
 type Heartbeat = Extract<control.ControlEvent, { kind: "Heartbeat" }>;
 
@@ -116,6 +117,9 @@ const nextForward = (
   if (!forwarded.repeated) return { digest, diskFree, repeated: true };
   return null;
 };
+
+const reachedWakeDisk = (wakeDiskAvailableMib: number | null, diskFree: HostDiskFree): boolean =>
+  wakeDiskAvailableMib !== null && diskFree.state === "Reported" && diskFree.diskAvailableMib >= wakeDiskAvailableMib;
 
 export class HostChannel extends DurableObject<Env> {
   private tenantId: string | undefined;
@@ -263,6 +267,7 @@ export class HostChannel extends DurableObject<Env> {
       boxCapacity: null,
       frames: openWindow(limits.hostFramesPerMinute),
       forwarded: null,
+      wakeDiskAvailableMib: null,
     };
     attachment.connection = control.challenge(this.port(server));
     server.serializeAttachment(attachment);
@@ -357,7 +362,8 @@ export class HostChannel extends DurableObject<Env> {
     if (event.kind === "Heartbeat") return this.heartbeat(socket, host.host_id, event, now, attachment, context);
     if (event.kind !== "Welcomed") return;
     const welcomed = event.channelProtocol < control.HOLDS_CHANNEL_PROTOCOL ? control.welcome(null, context) : null;
-    await Promise.all([welcomed, this.hello(host.host_id, event, now)]);
+    const [, wakeDiskAvailableMib] = await Promise.all([welcomed, this.hello(host.host_id, event, now)]);
+    socket.serializeAttachment({ ...this.attachment(socket), wakeDiskAvailableMib: wakeDiskAvailableMib ?? null });
   }
 
   private async take(
@@ -404,9 +410,10 @@ export class HostChannel extends DurableObject<Env> {
     const boxCapacity = boxCapacityOf(attachment);
     const digest = await sha256Hex(JSON.stringify(tenantRelevant(beat, heldTurnIds, boxCapacity, ledger.sent)));
     const woken = this.pendingWake();
-    const forward = nextForward(attachment.forwarded, digest, beat.diskFree, woken !== null);
+    const diskRose = reachedWakeDisk(attachment.wakeDiskAvailableMib, beat.diskFree);
+    const forward = nextForward(attachment.forwarded, digest, beat.diskFree, woken !== null || diskRose);
     if (forward !== null) {
-      await tenantApi(this.env.TENANT, tenantId).call("hostHeartbeat", {
+      const { wakeDiskAvailableMib } = await tenantApi(this.env.TENANT, tenantId).call("hostHeartbeat", {
         tenantId,
         hostId,
         boxCapacity,
@@ -421,6 +428,7 @@ export class HostChannel extends DurableObject<Env> {
       });
       if (woken !== null) this.db.update(hostSchema.wake).set({ forwardedGeneration: woken }).run();
       attachment.forwarded = forward;
+      attachment.wakeDiskAvailableMib = wakeDiskAvailableMib ?? null;
       socket.serializeAttachment(attachment);
     }
     if (socket.readyState === WebSocket.READY_STATE_OPEN) control.beat(context);
@@ -443,7 +451,7 @@ export class HostChannel extends DurableObject<Env> {
     return control.send(attachment.connection, reply, context);
   }
 
-  private async hello(hostId: string, welcomed: control.Welcomed, now: number): Promise<void> {
+  private async hello(hostId: string, welcomed: control.Welcomed, now: number): Promise<number | undefined> {
     await this.armDeadline(now);
     const db = this.env.DB;
     const { channelProtocolOldest, guestProtocol } = welcomed;
@@ -477,7 +485,7 @@ export class HostChannel extends DurableObject<Env> {
             .bind(hostId, guestProtocol.guestProtocolOldest, guestProtocol.guestProtocolVersion),
     ]);
     const tenantId = await this.tenantOf(hostId);
-    await tenantApi(this.env.TENANT, tenantId).call("hostHello", {
+    const { wakeDiskAvailableMib } = await tenantApi(this.env.TENANT, tenantId).call("hostHello", {
       tenantId,
       hostId,
       boxCapacity: welcomed.boxCapacity,
@@ -487,6 +495,7 @@ export class HostChannel extends DurableObject<Env> {
       channelProtocol: welcomed.channelProtocol,
       heldTurnIds: welcomed.heldTurnIds,
     });
+    return wakeDiskAvailableMib;
   }
 
   private async tenantOf(hostId: string): Promise<string> {
@@ -576,6 +585,7 @@ export class HostChannel extends DurableObject<Env> {
     const { connection } = attachment;
     return {
       forwarded: null,
+      wakeDiskAvailableMib: null,
       ...attachment,
       connection:
         connection.phase === "Open" ? { ...connection, replayedThrough: connection.replayedThrough ?? 0 } : connection,
