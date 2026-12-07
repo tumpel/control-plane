@@ -90,8 +90,8 @@ test("a follow-up to an Idle session that two heartbeats leave out is offered ag
   const lost = host.takeOffer();
   assert.equal(lost.boxId, first.boxId);
 
-  await host.beats({ heldTurnIds: [] });
-  await host.beats({ heldTurnIds: [] });
+  await host.beats({ heldTurnIds: [], heldSessionIds: [session.sessionId] });
+  await host.beats({ heldTurnIds: [], heldSessionIds: [session.sessionId] });
   assert.equal(host.holds("BoxDiscard"), false);
   const again = host.takeOffer();
   assert.deepEqual([again.turnId, again.boxId], [lost.turnId, first.boxId]);
