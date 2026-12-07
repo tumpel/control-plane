@@ -137,7 +137,9 @@ const SnapshotDraftSchema = z.object({
 
 type SnapshotDraft = z.infer<typeof SnapshotDraftSchema>;
 
-const DraftPartSchema = z.object({ packs: z.array(z.string()), reused: z.array(z.string()) });
+const DraftPartSchema = z
+  .object({ packs: z.array(z.string()), unproven: z.array(z.string()).optional() })
+  .transform(({ packs, unproven }) => ({ packs, unproven: unproven ?? packs }));
 
 export type DraftPart = z.infer<typeof DraftPartSchema>;
 

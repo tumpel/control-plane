@@ -416,7 +416,13 @@ test("a snapshot of 3 new packs and 2 reused ones lists all 5 and its manifest p
       ["Stored"],
     );
     const listed = await world.store.get(`${request.storageKey}.packs`);
-    assert.deepEqual(JSON.parse((await listed?.text()) ?? "[]"), [...reused, ...written, root.packDigest].sort());
+    assert.deepEqual(
+      z
+        .array(z.string())
+        .parse(JSON.parse((await listed?.text()) ?? "[]"))
+        .sort(),
+      [...reused, ...written, root.packDigest].sort(),
+    );
     for (const packDigest of reused) {
       assert.notEqual(
         await world.store.get(`${TENANT_ID}/packs/${packDigest}`),

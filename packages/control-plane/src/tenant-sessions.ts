@@ -4698,12 +4698,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const key = draftPartKey(window.request.storage_key, message.part);
     const packs = [...new Set([...listed, ...message.reusedPackDigests])];
-    await this.env.STORE.put(key, JSON.stringify({ packs, reused: [] } satisfies DraftPart));
+    await this.env.STORE.put(key, JSON.stringify({ packs, unproven: packs } satisfies DraftPart));
     const found = await Promise.all(
       message.reusedPackDigests.map((packDigest) => this.env.STORE.head(packKey(tenantId, packDigest))),
     );
-    const proven = message.reusedPackDigests.filter((_, at) => found[at] !== null);
-    if (proven.length > 0) await this.env.STORE.put(key, JSON.stringify({ packs, reused: proven } satisfies DraftPart));
+    const lost = message.reusedPackDigests.filter((_, at) => found[at] === null);
+    if (lost.length < message.reusedPackDigests.length) {
+      await this.env.STORE.put(key, JSON.stringify({ packs, unproven: [...listed, ...lost] } satisfies DraftPart));
+    }
     const signer = signerOf(
       this.env,
       this.env.R2_BUCKET_NAME,
@@ -5194,19 +5196,21 @@ export abstract class TenantSessions extends DurableObject<Env> {
         `answered SnapshotDone, but the control plane holds no SnapshotPacks draft for snapshot ${request.snapshot_id}, so it cannot name its packs and the session keeps its previous snapshot`,
       );
     }
-    const packs = new Set(parts.flatMap((part) => part.packs));
+    const packs = new Set<string>();
+    const unproven = new Set<string>();
+    for (const part of parts) {
+      for (const packDigest of part.packs) packs.add(packDigest);
+      for (const packDigest of part.unproven) unproven.add(packDigest);
+    }
     if (packs.size > MAX_PACKS_PER_MANIFEST) {
       return rejected(
         `named ${packs.size} packs in the SnapshotPacks parts of snapshot ${request.snapshot_id}, above the ${MAX_PACKS_PER_MANIFEST} the control plane indexes, so the session keeps its previous snapshot`,
       );
     }
-    const reused = new Set(parts.flatMap((part) => part.reused));
-    const sorted = [...packs].sort();
-    const unproven = sorted.filter((packDigest) => !reused.has(packDigest));
     const writable = MAX_CLOSED_PACKS + parts.length + 1;
-    if (unproven.length > writable) {
+    if (unproven.size > writable) {
       return rejected(
-        `named ${unproven.length} unproven packs in ${parts.length} SnapshotPacks parts of snapshot ${request.snapshot_id}, more than the ${writable} a host can write, so the session keeps its previous snapshot`,
+        `named ${unproven.size} unproven packs in ${parts.length} SnapshotPacks parts of snapshot ${request.snapshot_id}, more than the ${writable} a host can write, so the session keeps its previous snapshot`,
       );
     }
     const unnamed = parsed.data.manifest.find((placement) => !packs.has(placement.packDigest));
@@ -5215,7 +5219,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         `stored snapshot ${request.snapshot_id} whose root places its manifest in pack ${unnamed.packDigest}, which no SnapshotPacks part named, so the control plane cannot keep it and the session keeps its previous snapshot; update the supervisor`,
       );
     }
-    return { kind: "Checked", packs: sorted, unproven };
+    return { kind: "Checked", packs: [...packs], unproven: [...unproven] };
   }
 
   private async unheldPack(tenantId: string, unproven: string[]): Promise<string | undefined> {
@@ -5242,7 +5246,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       }),
     );
     if (checked.kind === "Rejected") return { ...checked, reason: "Rejected" };
-    const sorted = checked.packs;
     const missing = await this.unheldPack(tenantId, checked.unproven).catch((error: unknown) => ({
       failed: storageFailed(error),
     }));
@@ -5261,7 +5264,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .exec("SELECT 1 FROM snapshot_requests WHERE snapshot_id = ?", request.snapshot_id)
         .toArray();
       if (stillPending === undefined) return { kind: "Answered" };
-      await this.env.STORE.put(packListKey(request.storage_key), JSON.stringify(sorted));
+      await this.env.STORE.put(packListKey(request.storage_key), JSON.stringify(checked.packs));
       return { kind: "Stored", ...this.storeSnapshot(request, message.uploadedBytes, ended) };
     });
   }
