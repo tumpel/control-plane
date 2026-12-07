@@ -108,6 +108,7 @@ export class Supervisor {
   private heard: number;
   private sent: number;
   private acked = 0;
+  private readonly ackWaits: { seq: number; acked: () => void }[] = [];
   private readonly held: Set<string>;
   private readonly turns: Set<string>;
   private readonly released = new Set<string>();
@@ -118,7 +119,7 @@ export class Supervisor {
   readonly envelopes: ControlEnvelope[] = [];
   private welcomedOn: number | null = null;
   private welcomedHolds: Extract<ControlEnvelope, { type: "Welcome" }>["holds"];
-  private challenged = false;
+  private readonly answered = Promise.withResolvers<void>();
   private readonly inbox: ControlMessage[] = [];
   private readonly arrivals: (() => void)[] = [];
   private readonly refusals: { seq: number; reason: string }[] = [];
@@ -153,6 +154,7 @@ export class Supervisor {
     this.socket.on("close", (code, reason) => {
       this.closedWith = { code, reason: reason.toString(), wasClean: code !== 1006 };
       this.quiet();
+      this.answered.resolve();
     });
     this.heartbeat = setInterval(() => this.beat(), options.heartbeatMs);
   }
@@ -176,12 +178,7 @@ export class Supervisor {
       unacked: [],
       ...options,
     });
-    await until(
-      clock,
-      `the Challenge of host ${hostId}`,
-      () => side.challenged || side.closedWith !== null,
-      (done) => done,
-    );
+    await side.answered.promise;
     return side;
   }
 
@@ -290,7 +287,7 @@ export class Supervisor {
     }
     if (envelope.type === "Frame") this.acknowledged(envelope.ack);
     if (envelope.type === "Challenge") {
-      this.challenged = true;
+      this.answered.resolve();
       this.raw({
         type: "Hello",
         hostId: this.hostId,
@@ -359,6 +356,15 @@ export class Supervisor {
   private acknowledged(ack: number): void {
     this.acked = Math.max(this.acked, ack);
     this.unacked = this.unacked.filter((frame) => frame.seq > this.acked);
+    for (const wait of this.ackWaits.filter(({ seq }) => seq <= this.acked)) {
+      this.ackWaits.splice(this.ackWaits.indexOf(wait), 1);
+      wait.acked();
+    }
+  }
+
+  acks(seq: number): Promise<void> {
+    if (this.acked >= seq) return Promise.resolve();
+    return new Promise((acked) => this.ackWaits.push({ seq, acked }));
   }
 
   send(message: HostMessage): number {
