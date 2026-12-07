@@ -229,7 +229,6 @@ import {
 import { z } from "zod";
 import { problem } from "./http.ts";
 
-// Local mirror of protocol task 2a. Remove in #43 task 2b.
 const ReadPersonaSecretKeysInputSchema = GetPersonaInputSchema.pick({ tenantId: true, personaId: true });
 const ReadSecretSetKeysInputSchema = ReadPersonaSecretKeysInputSchema.pick({ tenantId: true }).extend({
   secretSetIds: StoredPersonaSchema.shape.secretSetIds,

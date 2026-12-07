@@ -575,11 +575,11 @@ export class Tenant extends TenantConnectors {
     readPersonaSecretKeys: (input) => ({ read: this.#readPersonaSecretKeys(input) }),
     readSecretSetKeys: ({ secretSetIds }) => ({ read: this.#readSecretSetKeys(secretSetIds) }),
     createPersona: ({ tenantId, persona, now }) => ({ written: this.createPersona(tenantId, persona, now) }),
-    updatePersona: ({ tenantId, personaId, caller, persona, now }) => ({
-      written: this.patchPersona(tenantId, personaId, caller, persona, now),
+    updatePersona: ({ tenantId, personaId, persona, now }) => ({
+      written: this.patchPersona(tenantId, personaId, persona, now),
     }),
-    patchPersona: ({ tenantId, personaId, caller, patch, now }) => ({
-      written: this.patchPersona(tenantId, personaId, caller, patch, now),
+    patchPersona: ({ tenantId, personaId, patch, now }) => ({
+      written: this.patchPersona(tenantId, personaId, patch, now),
     }),
     patchPersonaFiles: ({ tenantId, personaId, expectedFiles, files, now }) => ({
       written: this.patchPersonaFiles(tenantId, personaId, expectedFiles, files, now),
@@ -1109,7 +1109,6 @@ export class Tenant extends TenantConnectors {
   protected patchPersona(
     tenantId: string,
     personaId: string,
-    caller: TenantInput<"patchPersona">["caller"],
     patch: PersonaPatch,
     now: number,
   ): TenantResult<"patchPersona">["written"] {
@@ -1117,9 +1116,8 @@ export class Tenant extends TenantConnectors {
       this.ctx.storage.transactionSync(() => {
         const current = this.getPersona(tenantId, personaId);
         if (current === null) return { ok: true as const, value: null };
-        const requested = secretSetIdsOf(current.secretSetIds, patch);
-        if (requested === "SecretSetIdsRequired") return this.legacySetRefusal(current);
-        const ids = caller.kind === "Turn" && patch.secretSetIds === undefined ? current.secretSetIds : requested;
+        const ids = secretSetIdsOf(current.secretSetIds, patch);
+        if (ids === "SecretSetIdsRequired") return this.legacySetRefusal(current);
         const union = this.secretUnion(this.namedSets(ids));
         if (union.kind !== "Resolved") return { ok: false as const, reason: union.reason, detail: union.detail };
         this.editPersona(current, patch, ids, now);
