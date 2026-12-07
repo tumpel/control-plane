@@ -91,7 +91,7 @@ test("a heartbeat sample and an earlier offer still restoring leave too little r
   assert.equal(host.holds("TurnOffer"), false);
 });
 
-test("raising a v44 host's disk percentage with one allowance above the floor appends CapacityAvailable and offers the turn waiting for disk", async (t) => {
+test("raising a v44 host's disk percentage with one allowance above the floor appends CapacityAvailable and offers the turn waiting for disk at the next heartbeat", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const diskRoom = { diskAvailableMib: 47_628 + 8192, diskFloorMib: 47_628 };
@@ -140,5 +140,6 @@ test("raising a v44 host's disk percentage with one allowance above the floor ap
       .map((event) => event.event === "CapacityAvailable" && event.hostId),
     [host.hostId],
   );
+  await host.beats();
   assert.equal(host.takeOffer().turnId, held.turnId);
 });

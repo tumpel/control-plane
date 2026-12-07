@@ -355,7 +355,6 @@ export abstract class TenantSubscriptions extends TenantSessions {
     this.releaseRoom(hostId, "PoolExhausted");
     await this.releaseRooms(tenantId);
     await this.roomAvailable(tenantId, hostId, false);
-    this.due = null;
   }
 
   private async releaseRooms(tenantId: string): Promise<void> {

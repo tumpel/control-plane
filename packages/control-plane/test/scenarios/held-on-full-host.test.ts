@@ -405,7 +405,7 @@ test("a delivery to an idle subscriber is offered by the end of the request that
   assert.equal(host.takeOffer().sessionId, foreman.session.sessionId);
 });
 
-test("while a turn is held, an unchanged heartbeat or a read places nothing", async (t) => {
+test("while a turn is held, a forwarded unchanged heartbeat reads the hosts once and places nothing, and a read places nothing", async (t) => {
   const { world, host, session } = await stoppedOnFullHost(t);
   await world.sendTurn(session.sessionId, "continue work");
   const prepare = world.db.prepare.bind(world.db);
@@ -418,10 +418,10 @@ test("while a turn is held, an unchanged heartbeat or a read places nothing", as
   await host.beats();
   const read = await world.fetch(world.owner, "GET", `/v1/sessions/${session.sessionId}`);
   assert.equal(read.status, 200);
-  assert.equal(placements, 0);
+  assert.equal(placements, 1);
   assert.equal(
     exec.mock.calls.reduce((sum, call) => sum + (call.result?.toArray().length ?? 0), 0),
-    3,
+    9,
   );
   assert.equal(host.holds("TurnOffer"), false);
 });
