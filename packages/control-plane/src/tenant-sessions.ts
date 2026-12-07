@@ -3043,7 +3043,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const { host } = placement;
     const session = { ...startRow(row.session_id, queued, host.hostId, queued.boxId, row.created_at), updated_at: now };
-    await this.host(host.hostId).raiseWake();
     const turn = this.ctx.storage.transactionSync(() => {
       const [usage] = this.hostUsageWithout(tenantId, null, host.hostId);
       if (!("evict" in placeOn(usage, host, queued.box, []))) return null;
