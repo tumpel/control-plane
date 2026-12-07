@@ -525,10 +525,10 @@ export class Supervisor {
     return seqs;
   }
 
-  async completes(offer: TurnOffer): Promise<void> {
+  async completes(offer: TurnOffer, result = RESULT): Promise<void> {
     const lineSeq = (this.lineSeqs.get(offer.sessionId) ?? 0) + 1;
     this.lineSeqs.set(offer.sessionId, lineSeq);
-    await this.writes(offer.turnId, lineSeq, [RESULT]);
+    await this.writes(offer.turnId, lineSeq, [result]);
     await this.says({
       type: "TurnComplete",
       turnId: offer.turnId,
