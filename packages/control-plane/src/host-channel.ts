@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { ChannelProtocol, CloseCode } from "@tumpel/schemas";
-import { eq, sql } from "drizzle-orm";
+import { gt, sql } from "drizzle-orm";
 import { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import * as control from "./channel/control.ts";
@@ -143,16 +143,19 @@ export class HostChannel extends DurableObject<Env> {
   raiseWake(): void {
     const { wake } = hostSchema;
     this.db
-      .insert(wake)
-      .values({ wakeId: 1, wakeGeneration: 1, forwardedGeneration: 0 })
-      .onConflictDoUpdate({ target: wake.wakeId, set: { wakeGeneration: sql`${wake.wakeGeneration} + 1` } })
+      .update(wake)
+      .set({ wakeGeneration: sql`${wake.wakeGeneration} + 1` })
       .run();
   }
 
   private pendingWake(): number | null {
     const { wake } = hostSchema;
-    const row = this.db.select().from(wake).where(eq(wake.wakeId, 1)).get();
-    return row !== undefined && row.wakeGeneration > row.forwardedGeneration ? row.wakeGeneration : null;
+    const pending = this.db
+      .select({ wakeGeneration: wake.wakeGeneration })
+      .from(wake)
+      .where(gt(wake.wakeGeneration, wake.forwardedGeneration))
+      .get();
+    return pending?.wakeGeneration ?? null;
   }
 
   async revoke(reason: string): Promise<void> {
@@ -416,8 +419,7 @@ export class HostChannel extends DurableObject<Env> {
         heldClaudeSetupIds: beat.heldClaudeSetupIds,
         heldTurnIds,
       });
-      if (woken !== null)
-        this.db.update(hostSchema.wake).set({ forwardedGeneration: woken }).where(eq(hostSchema.wake.wakeId, 1)).run();
+      if (woken !== null) this.db.update(hostSchema.wake).set({ forwardedGeneration: woken }).run();
       attachment.forwarded = forward;
       socket.serializeAttachment(attachment);
     }
