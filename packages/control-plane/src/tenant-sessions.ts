@@ -1206,12 +1206,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private holdArchive(sessionId: string, stoppedEventId: number): void {
-    const [prebuilt] = this.ctx.storage.sql
-      .exec(
-        "SELECT 1 FROM prebuild_sessions JOIN prebuilds USING (prebuild_id) WHERE session_id = ? AND prebuilds.state = 'Done'",
-        sessionId,
-      )
-      .toArray();
+    const prebuilt = durableDb(this.ctx.storage, {}).get(
+      query`SELECT 1 FROM prebuild_sessions JOIN prebuilds USING (prebuild_id)
+        WHERE session_id = ${sessionId} AND prebuilds.state = 'Done'`,
+    );
     if (prebuilt === undefined) this.stoppedSessions.push({ sessionId, stoppedEventId });
   }
 
@@ -3354,17 +3352,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
     { tenantId, sessionId, stoppedEventId }: SessionArchiveMessage,
     now: number,
   ): Promise<void> {
-    const [latest] = this.ctx.storage.sql
-      .exec(
-        `SELECT 1 FROM sessions WHERE session_id = ?1 AND state IN ('Stopped', 'Archived')
-          AND NOT EXISTS (SELECT 1 FROM event_sessions JOIN events USING (event_id)
-            WHERE event_sessions.session_id = ?1 AND event_sessions.event_id > ?2
-              AND json_extract(events.payload, '$.event') = 'SessionStopped')`,
-        sessionId,
-        stoppedEventId,
-      )
-      .toArray();
-    if (latest === undefined) return;
+    const unused = durableDb(this.ctx.storage, {}).get(
+      query`SELECT 1 FROM sessions WHERE session_id = ${sessionId} AND state IN ('Stopped', 'Archived')
+        AND NOT EXISTS (SELECT 1 FROM event_sessions JOIN events USING (event_id)
+          WHERE event_sessions.session_id = ${sessionId} AND event_sessions.event_id > ${stoppedEventId}
+            AND json_extract(events.payload, '$.event') = 'SessionStopped')
+        AND NOT EXISTS (SELECT 1 FROM turns WHERE session_id = ${sessionId} AND state IN ('Offered', 'Running'))
+        AND NOT EXISTS (SELECT 1 FROM turn_resends WHERE session_id = ${sessionId})`,
+    );
+    if (unused === undefined) return;
     await this.archiveSession(tenantId, sessionId, now);
     await deleteTranscript(this.env.STORE, transcriptPrefix(tenantId, sessionId));
   }
