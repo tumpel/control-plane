@@ -1502,6 +1502,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return rowsWritten === 0 ? null : this.fold(session.harness, turn, true);
     });
     if (prompt === null) return;
+    await this.host(session.host_id).raiseWake();
     const sent = await this.deliver(tenantId, session, turn, prompt);
     if (sent !== null) await this.sendSettled(tenantId, turn.turn_id, session.host_id, sent);
   }
@@ -1780,6 +1781,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return this.fold(session.harness, turn, true);
     });
     if (prompt === null) return null;
+    await this.host(hostId).raiseWake();
     this.drainCommitted(tenantId, drain);
     return this.dispatchAttempt(tenantId, moved, turn, prompt, previous, drain);
   }

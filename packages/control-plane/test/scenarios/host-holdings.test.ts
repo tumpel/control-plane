@@ -186,6 +186,44 @@ test("a send to an Idle session committed before a tenant restart whose offer ne
   assert.equal((await world.turn(again.turnId)).state, "Running");
 });
 
+test("a beat the tenant handles between a send's first wake and its commit leaves two beats after the commit, and the lost offer runs on its warm box", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await quietHost(world);
+  const session = await world.startSession({ prompt: "start work", tags: [] });
+  const first = host.takeOffer();
+  await host.claims(first);
+  await host.finishes(first);
+  await host.beats();
+  await host.beats();
+  const raised = world.holdHostReply("raiseWake");
+  const beaten = raised.reached.then(async () => {
+    await host.reports({});
+    raised.release();
+  });
+  const held = world.holdTenantCall("prepareOffer");
+  const lost = held.reached.then(() => held.fail(new Error("the tenant restarted before it prepared the offer")));
+  const sent = await world.fetch(
+    world.owner,
+    "POST",
+    `/v1/sessions/${session.sessionId}/turns`,
+    JSON.stringify({ prompt: "continue on the warm box" }),
+  );
+  await beaten;
+  await lost;
+  assert.equal(sent.status, 500);
+  assert.deepEqual(flight.faults.splice(0).map(String), ["Error: the tenant restarted before it prepared the offer"]);
+  await world.restartTenant();
+  assert.equal(host.holds("TurnOffer"), false);
+
+  await host.beats();
+  await host.beats();
+  const again = host.takeOffer();
+  assert.deepEqual([again.sessionId, again.boxId], [session.sessionId, first.boxId]);
+  await host.claims(again);
+  assert.equal((await world.turn(again.turnId)).state, "Running");
+});
+
 test("an unacknowledged offer stays Offered until two heartbeats leave it out after acknowledgment, then is offered again", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
