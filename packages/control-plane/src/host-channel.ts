@@ -54,10 +54,10 @@ interface Attachment {
   boxCapacity: number | null;
   frames: FrameWindow;
   forwarded: ForwardedBeat | null;
-  wakeDiskAvailableMib: number | null;
+  wakeDiskAvailableMib?: number;
 }
 
-type AttachmentBeforePresence = Omit<Attachment, "forwarded" | "wakeDiskAvailableMib">;
+type AttachmentBeforePresence = Omit<Attachment, "forwarded">;
 
 type Heartbeat = Extract<control.ControlEvent, { kind: "Heartbeat" }>;
 
@@ -118,8 +118,10 @@ const nextForward = (
   return null;
 };
 
-const reachedWakeDisk = (wakeDiskAvailableMib: number | null, diskFree: HostDiskFree): boolean =>
-  wakeDiskAvailableMib !== null && diskFree.state === "Reported" && diskFree.diskAvailableMib >= wakeDiskAvailableMib;
+const reachedWakeDisk = (wakeDiskAvailableMib: number | undefined, diskFree: HostDiskFree): boolean =>
+  wakeDiskAvailableMib !== undefined &&
+  diskFree.state === "Reported" &&
+  diskFree.diskAvailableMib >= wakeDiskAvailableMib;
 
 export class HostChannel extends DurableObject<Env> {
   private tenantId: string | undefined;
@@ -267,7 +269,6 @@ export class HostChannel extends DurableObject<Env> {
       boxCapacity: null,
       frames: openWindow(limits.hostFramesPerMinute),
       forwarded: null,
-      wakeDiskAvailableMib: null,
     };
     attachment.connection = control.challenge(this.port(server));
     server.serializeAttachment(attachment);
@@ -363,7 +364,7 @@ export class HostChannel extends DurableObject<Env> {
     if (event.kind !== "Welcomed") return;
     const welcomed = event.channelProtocol < control.HOLDS_CHANNEL_PROTOCOL ? control.welcome(null, context) : null;
     const [, wakeDiskAvailableMib] = await Promise.all([welcomed, this.hello(host.host_id, event, now)]);
-    socket.serializeAttachment({ ...this.attachment(socket), wakeDiskAvailableMib: wakeDiskAvailableMib ?? null });
+    socket.serializeAttachment({ ...this.attachment(socket), wakeDiskAvailableMib });
   }
 
   private async take(
@@ -428,7 +429,7 @@ export class HostChannel extends DurableObject<Env> {
       });
       if (woken !== null) this.db.update(hostSchema.wake).set({ forwardedGeneration: woken }).run();
       attachment.forwarded = forward;
-      attachment.wakeDiskAvailableMib = wakeDiskAvailableMib ?? null;
+      attachment.wakeDiskAvailableMib = wakeDiskAvailableMib;
       socket.serializeAttachment(attachment);
     }
     if (socket.readyState === WebSocket.READY_STATE_OPEN) control.beat(context);
@@ -585,7 +586,6 @@ export class HostChannel extends DurableObject<Env> {
     const { connection } = attachment;
     return {
       forwarded: null,
-      wakeDiskAvailableMib: null,
       ...attachment,
       connection:
         connection.phase === "Open" ? { ...connection, replayedThrough: connection.replayedThrough ?? 0 } : connection,

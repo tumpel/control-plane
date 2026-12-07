@@ -2350,7 +2350,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (waiting.box_disk_mib === null) return undefined;
     const [usage] = this.hostUsageWithout(tenantId, null, hostId);
     if (usage === undefined) return undefined;
-    return diskWakeMib(usage, waiting.box_disk_mib) ?? undefined;
+    return diskWakeMib(usage, waiting.box_disk_mib);
   }
 
   protected async hostHeartbeat(
@@ -2992,7 +2992,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     if (placement.kind === "Refused") {
       const waiting = this.sendWaiting(tenantId, session, send, caller, now, claim);
-      const short = usages.filter((usage) => diskWakeMib(usage, session.box_disk_mib) !== null);
+      const short = usages.filter((usage) => diskWakeMib(usage, session.box_disk_mib) !== undefined);
       await Promise.all(short.map((usage) => this.host(usage.hostId).raiseWake()));
       return waiting;
     }
