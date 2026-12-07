@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ChannelProtocol, PersonaSchema, StartRefusedEventSchema, TurnFailureSchema } from "@tumpel/schemas";
 import { z } from "zod";
-import { type Host, TENANT_ID, type TurnOffer, UNMETERED, World } from "./harness/world.ts";
+import { type Host, PRINCIPAL_ID, TENANT_ID, type TurnOffer, UNMETERED, World } from "./harness/world.ts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -154,7 +154,7 @@ test("pack cleanup runs at its own delay while a plan-limit resend waits for its
   assert.equal((await world.turn(resent.turnId)).createdAt, reset);
 });
 
-test("a refused resend records the send refusal once with the original caller", async (t) => {
+test("refused resends record each refusal once with the caller that started or sent the turn", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
@@ -177,6 +177,29 @@ test("a refused resend records the send refusal once with the original caller", 
   await planLimit(host, next, reset);
   await host.answersSnapshot(session.sessionId);
 
+  await world.call("startSession", {
+    tenantId: TENANT_ID,
+    input: {
+      principalId: PRINCIPAL_ID,
+      startedBy: caller,
+      hosts: await world.hostRecords(),
+      harness: session.harness,
+      harnessVersion: session.harnessVersion,
+      endpoint: "https://api.scenario.test",
+      start: {
+        personaId: session.personaId,
+        repository: session.repository,
+        model: session.model,
+        prompt: "start crew work",
+      },
+    },
+    now: Date.now(),
+  });
+  const started = host.takeOffer();
+  await host.claims(started);
+  await planLimit(host, started, reset);
+  await host.answersSnapshot(started.sessionId);
+
   const { secretSetId } = PersonaSchema.parse(
     await (await world.fetch(world.owner, "GET", `/v1/personas/${session.personaId}`)).json(),
   );
@@ -191,10 +214,14 @@ test("a refused resend records the send refusal once with the original caller", 
   assert.equal(await world.alarmStep(), false);
   assert.equal(host.received("TurnOffer").length, 0);
   assert.equal((await failure(world, next.turnId)).resendAt, undefined);
+  assert.equal((await failure(world, started.turnId)).resendAt, undefined);
   const listed = await world.fetch(world.owner, "GET", "/v1/events?afterEventId=0&event=StartRefused");
   const { events } = z.object({ events: StartRefusedEventSchema.array() }).parse(await listed.json());
   assert.deepEqual(
     events.map((event) => ({ operation: event.operation, code: event.refusal.code, caller: event.caller })),
-    [{ operation: "Send", code: "NoCredential", caller }],
+    [
+      { operation: "Send", code: "NoCredential", caller },
+      { operation: "Send", code: "NoCredential", caller },
+    ],
   );
 });

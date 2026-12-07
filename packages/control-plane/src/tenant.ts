@@ -6,7 +6,6 @@ import {
   type PersonaPatchChangeSchema,
   type RecordSendRefusalResultSchema,
   type RecordStartRefusalResultSchema,
-  RequestCallerSchema,
   type SecretSetCreateSchema,
   type SecretSetPatchSchema,
   SecretSetSchema,
@@ -277,9 +276,7 @@ export class Tenant extends TenantConnectors {
     const hosts = await this.hostRecords(tenantId);
     for (const { turnId, sessionId, prompt, goal, caller: storedCaller, principalId } of due) {
       if (pendingResend(storage, turnId) === undefined) continue;
-      const caller = RequestCallerSchema.parse(
-        storedCaller === null ? { kind: "Person", principalId } : JSON.parse(storedCaller),
-      );
+      const caller = this.resendCaller(turnId, sessionId, principalId, storedCaller);
       const send = { prompt, ...(goal === null ? {} : { goal }) };
       const record = this.sendRefused(caller, hosts, now);
       const sent = await this.sendTurn(

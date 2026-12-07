@@ -7,6 +7,7 @@ import {
   HarnessSchema,
   type PatchSessionTagsResultSchema,
   type PrebuildFailurePhaseSchema,
+  RequestCallerSchema,
   type SessionFilterSchema,
   type SessionIssueSchema,
   SessionPrebuildLayerSchema,
@@ -1811,13 +1812,32 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
   }
 
-  private resumed(turn: TurnRow): boolean {
+  private resumed(turn: Pick<TurnRow, "session_id" | "turn_id">): boolean {
     return (
       durableDb(this.ctx.storage, {}).get(
         query`SELECT 1 FROM turns WHERE session_id = ${turn.session_id}
           AND (created_at, rowid) < (SELECT created_at, rowid FROM turns WHERE turn_id = ${turn.turn_id}) LIMIT 1`,
       ) !== undefined
     );
+  }
+
+  protected resendCaller(
+    turnId: string,
+    sessionId: string,
+    principalId: string,
+    storedCaller: string | null,
+  ): TenantInput<"sendTurn">["caller"] {
+    if (storedCaller !== null) return RequestCallerSchema.parse(JSON.parse(storedCaller));
+    const origins = tenantSchema.sessionOrigins;
+    const origin = durableDb(this.ctx.storage, {})
+      .select({ sessionId: origins.originSessionId, turnId: origins.originTurnId })
+      .from(origins)
+      .where(eq(origins.sessionId, sessionId))
+      .get();
+    if (origin !== undefined && !this.resumed({ session_id: sessionId, turn_id: turnId })) {
+      return { kind: "Turn", ...origin };
+    }
+    return { kind: "Person", principalId };
   }
 
   protected stoppingOn(hostId: string): boolean {
@@ -2673,8 +2693,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         );
       }
       record(session.session_id);
-      const caller = input.startedBy.kind === "Trigger" ? undefined : input.startedBy;
-      const first = this.newTurn(session, session.host_id, session.box_id, { prompt: start.prompt }, now, caller);
+      const first = this.newTurn(session, session.host_id, session.box_id, { prompt: start.prompt }, now);
       return first;
     });
     await this.offerAfter(tenantId, session, turn, placement.evict);
