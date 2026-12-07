@@ -62,5 +62,11 @@ test("a pinned start distinguishes a missing image from an image for another arc
   await world.passes(RELEASE_CACHE_MS + 1);
   const otherArchitecture = await world.fetch(world.owner, "POST", "/v1/sessions", start);
   assert.equal(otherArchitecture.status, 409);
-  assert.equal(ProblemSchema.parse(await otherArchitecture.json()).code, "NoHostAvailable");
+  const noArchitecture = ProblemSchema.parse(await otherArchitecture.json());
+  assert.equal(noArchitecture.code, "NoHostAvailable");
+  assert.equal(
+    noArchitecture.detail,
+    `no host of your tenant is Arm64, the architectures the ClaudeCode ${CLAUDE_CODE_VERSION} guest image is released for`,
+  );
+  assert.equal(noArchitecture.fix, "Start the supervisor on an Arm64 host, or enrol a new one, then start again");
 });

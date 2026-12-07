@@ -254,14 +254,14 @@ export const unplaced = (
   retry: string,
 ): Refused<PlacementRefusalCode> => {
   const hosts = placementRefusals(tenantRefusals);
-  if (hosts.length === 0) return neverPlaceable({ reason: "NoHost" }, retry);
+  if (hosts.length === 0) return neverPlaceableProblem({ reason: "NoHost" }, retry);
   const [first] = hosts;
   if (
     first?.reason === "NoImage" &&
     first.image.architectures.length === 0 &&
     hosts.every((host) => host.reason === "NoImage")
   ) {
-    return neverPlaceable({ reason: "NotReleased", image: first.image }, retry);
+    return neverPlaceableProblem({ reason: "NotReleased", image: first.image }, retry);
   }
   const detail = hosts.map(why).join(", ");
   if (degradedOnly(hosts)) {
@@ -288,7 +288,7 @@ export const unplaced = (
   });
 };
 
-export const neverPlaceable = (
+export const neverPlaceableProblem = (
   cause: NeverPlaceableCause,
   retry: string,
 ): Refused<"NoHostAvailable" | "ImageNotReleased"> => {
@@ -477,7 +477,8 @@ export const placed = <T>(
     };
   }
   if (started.kind === "Unplaced") return { kind: started.kind, ...unplaced(started.hosts, "start again") };
-  if (started.kind === "NeverPlaceable") return { kind: started.kind, ...neverPlaceable(started.cause, "start again") };
+  if (started.kind === "NeverPlaceable")
+    return { kind: started.kind, ...neverPlaceableProblem(started.cause, "start again") };
   if (started.kind === "ConnectorDisconnected") {
     return { kind: started.kind, ...connectorDisconnected(started.names) };
   }

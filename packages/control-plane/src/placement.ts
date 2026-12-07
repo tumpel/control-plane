@@ -266,17 +266,6 @@ export const roomFreed = (before: HostHeadroom, after: HostHeadroom): "PoolExhau
 export const carries = (host: Host, image: Pick<ImageAvailability, "architectures">): boolean =>
   host.state !== "Revoked" && image.architectures.includes(host.architecture);
 
-export const fitsEver = (
-  host: Host,
-  usage: ReportedHostUsage | undefined,
-  image: ImageAvailability,
-  box: BoxSize,
-): boolean =>
-  carries(host, image) &&
-  (usage === undefined ||
-    (box.boxMemoryMib <= admissionBudgetMib(usage, host.memoryOversubscriptionPercent) &&
-      box.boxDiskMib <= diskAdmissionBudgetMib(usage, host.diskOversubscriptionPercent)));
-
 export type NeverPlaceableCause = z.infer<typeof NeverPlaceableCauseSchema>;
 
 export const neverPlaceable = (
@@ -284,19 +273,20 @@ export const neverPlaceable = (
   usages: readonly ReportedHostUsage[],
   image: ImageAvailability,
   box: BoxSize,
-): NeverPlaceableCause => {
+): NeverPlaceableCause | null => {
   if (hosts.every(({ state }) => state === "Revoked")) return { reason: "NoHost" };
   if (image.architectures.length === 0) return { reason: "NotReleased", image };
   const carrying = hosts.filter((host) => carries(host, image));
   if (carrying.length === 0) return { reason: "NoArchitecture", image };
-  const budgets = carrying.map((host) => {
+  const budgets = [];
+  for (const host of carrying) {
     const usage = usages.find(({ hostId }) => hostId === host.hostId);
-    if (usage === undefined) throw new Error(`host ${host.hostId} has no reported usage, so it may still take the box`);
-    return {
-      memory: admissionBudgetMib(usage, host.memoryOversubscriptionPercent),
-      disk: diskAdmissionBudgetMib(usage, host.diskOversubscriptionPercent),
-    };
-  });
+    if (usage === undefined) return null;
+    const memory = admissionBudgetMib(usage, host.memoryOversubscriptionPercent);
+    const disk = diskAdmissionBudgetMib(usage, host.diskOversubscriptionPercent);
+    if (box.boxMemoryMib <= memory && box.boxDiskMib <= disk) return null;
+    budgets.push({ memory, disk });
+  }
   return {
     reason: "OverBudget",
     ...box,

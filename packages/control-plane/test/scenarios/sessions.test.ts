@@ -2765,8 +2765,8 @@ suite("sessions", () => {
     assert.equal(lastTurn.state === "Completed" ? lastTurn.warning : undefined, warning);
   });
 
-  test("a persona's box disk reads back, a host without disk room refuses its session by name, and every offer carries it", async () => {
-    const { bearer, host, getJson } = await tenant();
+  test("a persona's box disk reads back, a host without disk room refuses its session by name without a row or an event, and every offer carries it", async () => {
+    const { tenantId, bearer, host, getJson } = await tenant();
     const [persona] = await getJson("/v1/personas", PersonaSchema.array());
     assert.ok(persona);
     const sized = async (boxDiskMib: number) => {
@@ -2796,9 +2796,16 @@ suite("sessions", () => {
     };
     const refused = await sized(262144);
     assert.equal(refused.status, 409);
-    assert.match(
-      ProblemSchema.parse(await refused.json()).detail,
-      /the persona's boxes need 2048 MiB of memory and 262144 MiB of disk, and the largest admission budget of any host is 16384 MiB of memory and 200000 MiB of disk/,
+    const problem = ProblemSchema.parse(await refused.json());
+    assert.equal(problem.code, "NoHostAvailable");
+    assert.equal(
+      problem.detail,
+      "the persona's boxes need 2048 MiB of memory and 262144 MiB of disk, and the largest admission budget of any host is 16384 MiB of memory and 200000 MiB of disk",
+    );
+    assert.deepEqual(await tenantSql(tenantId, "SELECT session_id FROM sessions"), []);
+    assert.deepEqual(
+      await tenantSql(tenantId, "SELECT event_id FROM events WHERE json_extract(payload, '$.event') = 'StartRefused'"),
+      [],
     );
     const response = await sized(131072);
     assert.equal(response.status, 200, await response.clone().text());

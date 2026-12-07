@@ -102,7 +102,6 @@ import {
   DISK_ALLOWANCE_MIB,
   degradedOnly,
   diskWakeMib,
-  fitsEver,
   type HeldBox,
   type HostHeadroom,
   type ImageAvailability,
@@ -1970,14 +1969,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     image: ImageAvailability,
     box: BoxSize,
   ): boolean {
-    return hosts.some((host) =>
-      fitsEver(
-        host,
-        usages.find(({ hostId }) => hostId === host.hostId),
-        image,
-        box,
-      ),
-    );
+    return neverPlaceable(hosts, usages, image, box) === null;
   }
 
   protected becamePresent(heard: { present: number } | undefined): boolean {
@@ -2922,9 +2914,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const box = { boxMemoryMib, boxDiskMib };
     const placement = placeSession(hosts, usages, image.image, () => box, this.heldBoxes());
     if (placement.kind === "Refused") {
-      if (!this.fitsSomeHost(hosts, usages, image.image, box)) {
-        return { kind: "NeverPlaceable", cause: neverPlaceable(hosts, usages, image.image, box) };
-      }
+      const cause = neverPlaceable(hosts, usages, image.image, box);
+      if (cause !== null) return { kind: "NeverPlaceable", cause };
       onRefused({ box, architectures: image.image.architectures }, placement.hosts, tags);
       return { kind: "Unplaced", hosts: placement.hosts };
     }
