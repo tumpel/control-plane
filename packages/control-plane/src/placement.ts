@@ -1,4 +1,4 @@
-import type { ReportedHostUsageSchema, UnplaceableSchema } from "@tumpel/schemas";
+import type { NeverPlaceableCauseSchema, ReportedHostUsageSchema, UnplaceableSchema } from "@tumpel/schemas";
 import type { z } from "zod";
 import { DISK_FREE_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
 import type { HostRecord as Host } from "./host-record.ts";
@@ -276,6 +276,34 @@ export const fitsEver = (
   (usage === undefined ||
     (box.boxMemoryMib <= admissionBudgetMib(usage, host.memoryOversubscriptionPercent) &&
       box.boxDiskMib <= diskAdmissionBudgetMib(usage, host.diskOversubscriptionPercent)));
+
+export type NeverPlaceableCause = z.infer<typeof NeverPlaceableCauseSchema>;
+
+export const neverPlaceable = (
+  hosts: readonly Host[],
+  usages: readonly ReportedHostUsage[],
+  image: ImageAvailability,
+  box: BoxSize,
+): NeverPlaceableCause => {
+  if (hosts.every(({ state }) => state === "Revoked")) return { reason: "NoHost" };
+  if (image.architectures.length === 0) return { reason: "NotReleased", image };
+  const carrying = hosts.filter((host) => carries(host, image));
+  if (carrying.length === 0) return { reason: "NoArchitecture", image };
+  const budgets = carrying.map((host) => {
+    const usage = usages.find(({ hostId }) => hostId === host.hostId);
+    if (usage === undefined) throw new Error(`host ${host.hostId} has no reported usage, so it may still take the box`);
+    return {
+      memory: admissionBudgetMib(usage, host.memoryOversubscriptionPercent),
+      disk: diskAdmissionBudgetMib(usage, host.diskOversubscriptionPercent),
+    };
+  });
+  return {
+    reason: "OverBudget",
+    ...box,
+    memoryBudgetMib: Math.max(...budgets.map(({ memory }) => memory)),
+    diskBudgetMib: Math.max(...budgets.map(({ disk }) => disk)),
+  };
+};
 
 export const degradedOnly = (hosts: readonly Unplaceable[]): boolean =>
   hosts.some(({ reason, host }) => reason === "NotOnline" && host.state === "Offline") &&

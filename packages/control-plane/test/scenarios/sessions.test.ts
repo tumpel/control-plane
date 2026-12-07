@@ -2798,7 +2798,7 @@ suite("sessions", () => {
     assert.equal(refused.status, 409);
     assert.match(
       ProblemSchema.parse(await refused.json()).detail,
-      /has a box disk limit of 200000 MiB, and its boxes hold 1 MiB of it, so a box disk of 262144 MiB does not fit/,
+      /the persona's boxes need 2048 MiB of memory and 262144 MiB of disk, and the largest admission budget of any host is 16384 MiB of memory and 200000 MiB of disk/,
     );
     const response = await sized(131072);
     assert.equal(response.status, 200, await response.clone().text());
