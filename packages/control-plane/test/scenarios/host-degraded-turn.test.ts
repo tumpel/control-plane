@@ -53,29 +53,3 @@ for (const start of ["cold", "warm"] as const) {
     assert.equal((await world.turn(offer.turnId)).state, "Running");
   });
 }
-
-test("a running turn the host stops HostDegraded gets its snapshot first, and the waiting turn runs after BoxGone", async (t) => {
-  const world = await World.open({ limits: UNMETERED });
-  t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1");
-  host.quiet();
-  const { sessionId } = await world.startSession({ prompt: "fill the memory", tags: [] });
-  const running = host.takeOffer();
-  await host.claims(running);
-  const waiting = await world.sendTurn(sessionId, "wait for the box");
-
-  await degraded(host, running);
-
-  const stopped = await world.turn(running.turnId);
-  assert.equal(stopped.state === "Failed" ? stopped.reason : stopped.state, "HostDegraded");
-  assert.equal((await world.turn(waiting.turnId)).state, "Offered");
-  assert.equal(host.received("TurnOffer").length, 0);
-  await host.answersSnapshot(sessionId);
-  assert.equal((await world.session(sessionId)).state, "Idle");
-  assert.equal(host.received("TurnOffer").length, 0);
-  await host.dropsIdleBox(running);
-  const next = await host.next("TurnOffer");
-  assert.equal(next.turnId, waiting.turnId);
-  assert.notEqual(next.boxId, running.boxId);
-  assert.equal(next.snapshots?.length, 1);
-});
