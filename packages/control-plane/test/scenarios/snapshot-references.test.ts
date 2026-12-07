@@ -360,7 +360,7 @@ for (const reusing of [true, false]) {
       assert.deepEqual(over, [], "steps over their store calls");
     }
     const commitMs = Math.min(...commits);
-    if (!reusing) assert.ok(commitMs <= BUDGET_MS, `the SnapshotDone took ${commitMs.toFixed(2)} ms`);
+    assert.ok(commitMs <= BUDGET_MS, `the SnapshotDone took ${commitMs.toFixed(2)} ms`);
   });
 }
 
@@ -517,7 +517,10 @@ test("parts 1 to 5, then parts 1 to 3 and the commit store a snapshot naming onl
 
   assert.deepEqual(await states(world, request.sessionId), ["Stored"]);
   assert.deepEqual(
-    JSON.parse((await (await world.store.get(`${request.storageKey}.packs`))?.text()) ?? ""),
+    z
+      .array(z.string())
+      .parse(JSON.parse((await (await world.store.get(`${request.storageKey}.packs`))?.text()) ?? ""))
+      .sort(),
     [...later.flat(), root.packDigest].sort(),
   );
 });
@@ -573,6 +576,41 @@ test("a pack shared with another session survives a reset between a store and it
 
   assert.equal(await world.store.head(session.storageKey), null, "the third store collects the first snapshot");
   assert.notEqual(await world.store.head(packKey(shared)), null, "the other session's pack stays");
+});
+
+test("a part stored as packs and reused keeps its packs through a cleanup run, and its commit HEADs every one of them", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const archivedPack = sha256("archived pack");
+  const archived = await startsStored(world, host, "the archived tree", [archivedPack]);
+  const request = await asked(world, host, "the tree drafted before unproven");
+  const reused = [sha256("drafted pack 0"), sha256("drafted pack 1")];
+  for (const packDigest of reused) await world.store.put(packKey(packDigest), "pack");
+  const { manifest, root } = snapshotPacks(request, [], []);
+  await world.store.put(packKey(root.packDigest), manifest);
+  await world.store.put(request.storageKey, JSON.stringify({ manifest: [root] }));
+  await world.store.put(
+    `${request.storageKey}.draft/00001`,
+    JSON.stringify({ packs: [...reused, root.packDigest], reused }),
+  );
+  await world.tick(61 * MINUTE_MS);
+  await world.call("archiveSession", { tenantId: TENANT_ID, sessionId: archived.sessionId, now: Date.now() });
+  await world.tick(10 * MINUTE_MS);
+  assert.ok((await cleanupSteps(world)) > 0, "the archive starts a cleanup run");
+
+  assert.equal(await world.store.head(packKey(archivedPack)), null, "the archived session's pack goes");
+  for (const packDigest of [...reused, root.packDigest]) {
+    assert.notEqual(await world.store.head(packKey(packDigest)), null, `drafted pack ${packDigest} stays`);
+  }
+  const heads = t.mock.method(world.store, "head");
+  await host.says({ type: "SnapshotDone", snapshotId: request.snapshotId, uploadedBytes: 0, chunkCount: 1 });
+
+  assert.deepEqual(await states(world, request.sessionId), ["Stored"]);
+  assert.deepEqual(
+    heads.mock.calls.map((call) => call.arguments[0]).sort(),
+    [...reused, root.packDigest].map(packKey).sort(),
+  );
 });
 
 test("a SnapshotDone whose presigned pack object storage lacks is refused, never stored", async (t) => {
