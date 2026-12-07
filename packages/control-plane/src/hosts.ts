@@ -231,7 +231,7 @@ export const enrolHost = async (env: Env, body: HostEnrol, now: number): Promise
   return { ok: true, value: host };
 };
 
-export type OfferSent = "Sent" | "RateLimited" | "Offline" | "Degraded";
+export type OfferSent = "Sent" | "Offline" | "Degraded";
 
 export const listHosts = async (env: Pick<Env, "DB">, tenantId: string): Promise<HostEntry[]> => {
   const rows = await centralDb(env.DB)
