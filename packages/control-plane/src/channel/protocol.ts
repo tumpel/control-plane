@@ -22,7 +22,7 @@ export { ControlEnvelopeSchema, HostEnvelopeSchema };
 export const DISK_FREE_CHANNEL_PROTOCOL = 44;
 export const SIZED_SETUP_CHANNEL_PROTOCOL = 45;
 export const TOOLS_CHANNEL_PROTOCOL = 49;
-export const CHANNEL_PROTOCOL_NEWEST = 49;
+export const CHANNEL_PROTOCOL_NEWEST = 50;
 const DISK_FREE = { diskAvailableMib: true, diskFloorMib: true } as const;
 export const HostEnvelopeBeforeDiskFreeSchema = z.discriminatedUnion("type", [
   HelloSchema.omit(DISK_FREE),

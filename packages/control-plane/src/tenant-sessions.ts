@@ -821,14 +821,9 @@ const undelivered = (host: string, sent: Exclude<OfferSent, "Sent">): [TurnFailu
       "Undelivered",
       `host ${host} is offline, so the turn never reached it; check that its supervisor runs, then send the turn again`,
     ];
-  if (sent === "Degraded")
-    return [
-      "HostDegraded",
-      `host ${host} missed its heartbeat and counts as Degraded, so the turn never reached it; check that its supervisor runs and reaches the control plane, then send the turn again`,
-    ];
   return [
-    "RateLimited",
-    `host ${host} is rate limited and takes no offers, so the turn never reached it; send the turn again once its health recovers`,
+    "HostDegraded",
+    `host ${host} missed its heartbeat and counts as Degraded, so the turn never reached it; check that its supervisor runs and reaches the control plane, then send the turn again`,
   ];
 };
 
@@ -1655,6 +1650,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (prompt === null) return;
     await this.host(session.host_id).raiseWake();
     const sent = await this.deliver(tenantId, session, turn, prompt);
+    if (sent === "Refused") {
+      this.requeue(turn.turn_id, session, this.boxUnborn(turn) ? "Stopped" : "Idle");
+      return;
+    }
     if (sent !== null) await this.sendSettled(tenantId, turn.turn_id, session.host_id, sent);
   }
 
@@ -1663,7 +1662,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     session: SessionRow,
     turn: TurnRow,
     prompt: OfferedPrompt,
-  ): Promise<OfferSent | null> {
+  ): Promise<OfferSent | "Refused" | null> {
     const offer = await this.composeOffer(tenantId, session, turn, prompt);
     if (offer === null) return null;
     return this.reportRefusesOffer(session.host_id) ?? this.sendOffer(turn.turn_id, session.host_id, offer);
@@ -1699,7 +1698,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return "Requeued";
   }
 
-  private reportRefusesOffer(hostId: string): "RateLimited" | "Degraded" | null {
+  private reportRefusesOffer(hostId: string): "Refused" | "Degraded" | null {
     const [row] = this.ctx.storage.sql
       .exec<{ reported_health: string; present: number }>(
         "SELECT reported_health, present FROM host_reports WHERE host_id = ?",
@@ -1707,7 +1706,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       )
       .toArray();
     if (row === undefined) return null;
-    if (row.reported_health === "RateLimited") return "RateLimited";
+    if (row.reported_health !== "Healthy") return "Refused";
     return row.present === 0 ? "Degraded" : null;
   }
 
