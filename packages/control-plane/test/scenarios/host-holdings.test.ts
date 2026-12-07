@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ChannelProtocol, ClaudeSetupSchema, HostSchema, SecretSetSchema } from "@tumpel/schemas";
 import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
+import { flight } from "./harness/runtime.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { type Host, SETTINGS, TENANT_ID, type TurnOffer, World } from "./harness/world.ts";
 
@@ -118,6 +119,36 @@ test("a turn placed on a new box that two heartbeats leave out goes back to Stop
   const again = host.takeOffer();
   assert.equal(again.turnId, lost.turnId);
   assert.notEqual(again.boxId, lost.boxId);
+});
+
+test("an attempt committed before a tenant restart whose offer never reached the host is placed after only unchanged idle heartbeats", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  await world.holdsAgentCredentials();
+  const revoked = await world.online(world.owner, "host-1");
+  revoked.quiet();
+  await world.startSession({ prompt: "wait for the claim", tags: [] });
+  const unclaimed = revoked.takeOffer();
+  const host = await world.online(world.owner, "host-2");
+  host.quiet();
+  await host.beats();
+  await host.beats();
+  const held = world.holdTenantCall("prepareOffer");
+  const lost = held.reached.then(() => held.fail(new Error("the tenant restarted before it prepared the offer")));
+  const revoke = await world.fetch(world.owner, "POST", `/v1/hosts/${revoked.hostId}/revoke`);
+  await lost;
+  assert.equal(revoke.status, 500);
+  assert.deepEqual(flight.faults.splice(0).map(String), ["Error: the tenant restarted before it prepared the offer"]);
+  await world.restartTenant();
+  assert.equal((await world.turn(unclaimed.turnId)).state, "Offered");
+  assert.equal(host.holds("TurnOffer"), false);
+
+  await host.beats();
+  await host.beats();
+  const again = host.takeOffer();
+  assert.equal(again.turnId, unclaimed.turnId);
+  await host.claims(again);
+  assert.equal((await world.turn(unclaimed.turnId)).state, "Running");
 });
 
 test("an unacknowledged offer stays Offered until two heartbeats leave it out after acknowledgment, then is offered again", async (t) => {
