@@ -387,6 +387,7 @@ export class ServerSocket {
       fault(error);
     } finally {
       this.readyState = 3;
+      await this.inFlight();
       this.link.toServer.drop();
       release();
     }
