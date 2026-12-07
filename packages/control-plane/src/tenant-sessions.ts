@@ -4961,10 +4961,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     tenantId: string,
     hostId: string,
     request: SnapshotRequestRow,
-  ): Promise<
-    | { kind: "Rejected"; detail: string }
-    | { kind: "Checked"; packs: string[]; reused: ReadonlySet<string>; parts: number }
-  > {
+  ): Promise<{ kind: "Rejected"; detail: string } | { kind: "Checked"; packs: string[]; unproven: string[] }> {
     const rejected = async (detail: string) => ({
       kind: "Rejected" as const,
       detail: `host ${await this.hostName(tenantId, hostId)} ${detail}`,
@@ -4993,26 +4990,25 @@ export abstract class TenantSessions extends DurableObject<Env> {
         `named ${packs.size} packs in the SnapshotPacks parts of snapshot ${request.snapshot_id}, above the ${MAX_PACKS_PER_MANIFEST} the control plane indexes, so the session keeps its previous snapshot`,
       );
     }
+    const reused = new Set(parts.flatMap((part) => part.reused));
+    const sorted = [...packs].sort();
+    const unproven = sorted.filter((packDigest) => !reused.has(packDigest));
+    const writable = MAX_CLOSED_PACKS + parts.length + 1;
+    if (unproven.length > writable) {
+      return rejected(
+        `named ${unproven.length} unproven packs in ${parts.length} SnapshotPacks parts of snapshot ${request.snapshot_id}, more than the ${writable} a host can write, so the session keeps its previous snapshot`,
+      );
+    }
     const unnamed = parsed.data.manifest.find((placement) => !packs.has(placement.packDigest));
     if (unnamed !== undefined) {
       return rejected(
         `stored snapshot ${request.snapshot_id} whose root places its manifest in pack ${unnamed.packDigest}, which no SnapshotPacks part named, so the control plane cannot keep it and the session keeps its previous snapshot; update the supervisor`,
       );
     }
-    return {
-      kind: "Checked",
-      packs: [...packs].sort(),
-      reused: new Set(parts.flatMap((part) => part.reused)),
-      parts: parts.length,
-    };
+    return { kind: "Checked", packs: sorted, unproven };
   }
 
-  private async unheldPack(
-    tenantId: string,
-    packs: string[],
-    reused: ReadonlySet<string>,
-  ): Promise<string | undefined> {
-    const unproven = packs.filter((packDigest) => !reused.has(packDigest));
+  private async unheldPack(tenantId: string, unproven: string[]): Promise<string | undefined> {
     const found = await Promise.all(unproven.map((packDigest) => this.env.STORE.head(packKey(tenantId, packDigest))));
     return unproven.find((_, at) => found[at] === null);
   }
@@ -5037,16 +5033,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     );
     if (checked.kind === "Rejected") return { ...checked, reason: "Rejected" };
     const sorted = checked.packs;
-    const unproven = sorted.filter((packDigest) => !checked.reused.has(packDigest)).length;
-    const writable = MAX_CLOSED_PACKS + checked.parts + 1;
-    if (unproven > writable) {
-      return {
-        kind: "Rejected",
-        reason: "Rejected",
-        detail: `snapshot ${request.snapshot_id} names ${unproven} unproven packs in ${checked.parts} parts, more than the ${writable} a host can write, so the session keeps its previous snapshot`,
-      };
-    }
-    const missing = await this.unheldPack(tenantId, sorted, checked.reused).catch((error: unknown) => ({
+    const missing = await this.unheldPack(tenantId, checked.unproven).catch((error: unknown) => ({
       failed: storageFailed(error),
     }));
     if (typeof missing === "object") return { kind: "Rejected", reason: "Rejected", detail: missing.failed };
