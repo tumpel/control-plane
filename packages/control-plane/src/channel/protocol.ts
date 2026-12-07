@@ -21,7 +21,8 @@ export { ControlEnvelopeSchema, HostEnvelopeSchema };
 
 export const DISK_FREE_CHANNEL_PROTOCOL = 44;
 export const SIZED_SETUP_CHANNEL_PROTOCOL = 45;
-export const CHANNEL_PROTOCOL_NEWEST = 48;
+export const TOOLS_CHANNEL_PROTOCOL = 49;
+export const CHANNEL_PROTOCOL_NEWEST = 49;
 const DISK_FREE = { diskAvailableMib: true, diskFloorMib: true } as const;
 export const HostEnvelopeBeforeDiskFreeSchema = z.discriminatedUnion("type", [
   HelloSchema.omit(DISK_FREE),
@@ -30,7 +31,8 @@ export const HostEnvelopeBeforeDiskFreeSchema = z.discriminatedUnion("type", [
 ]);
 
 export type HostEnvelope = z.infer<typeof HostEnvelopeSchema> | z.infer<typeof HostEnvelopeBeforeDiskFreeSchema>;
-export type ControlEnvelope = z.infer<typeof ControlEnvelopeSchema>;
+type CurrentEnvelope = z.infer<typeof ControlEnvelopeSchema>;
+export type ControlEnvelope = Exclude<CurrentEnvelope, { type: "Frame" }> | Frame<SpokenMessage>;
 export type BoxHold = z.infer<typeof BoxHoldSchema>;
 export type BoxHoldTurn = z.infer<typeof BoxHoldTurnSchema>;
 export type Hello = Extract<HostEnvelope, { type: "Hello" }>;
@@ -52,11 +54,13 @@ export type ControlMessage = ControlFrame["message"];
 export type BoxOrder = Extract<ControlMessage, { type: "SnapshotRequest" | "TurnCancel" | "BoxTeardown" }>;
 export type TurnLines = Extract<HostMessage, { type: "TurnLines" }>;
 export type TurnOffer = Extract<ControlMessage, { type: "TurnOffer" }>;
+export type OfferBeforeTools = Omit<TurnOffer, "tools">;
+export type SpokenMessage = ControlMessage | OfferBeforeTools;
 export type DispatchGrant = TurnOffer["credential"];
 export type SnapshotDownload = TurnOffer["snapshots"][number];
 export type OfferParts = Pick<
   TurnOffer,
-  "credential" | "lastLineSeq" | "snapshots" | "personaFiles" | "image" | "gitAuthorName" | "gitAuthorEmail"
+  "credential" | "lastLineSeq" | "snapshots" | "personaFiles" | "tools" | "image" | "gitAuthorName" | "gitAuthorEmail"
 >;
 export type PersonaFileDownload = TurnOffer["personaFiles"][number];
 export type DispatchConnector = TurnOffer["credential"]["connectors"][number];

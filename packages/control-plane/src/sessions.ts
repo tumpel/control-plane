@@ -1,4 +1,8 @@
-import { type CredentialRefusal, checkModelCredential, credentialProblem } from "@tumpel/api/credentials";
+import {
+  checkModelCredential,
+  credentialProblem,
+  type CredentialRefusal as HarnessRefusal,
+} from "@tumpel/api/credentials";
 import {
   SessionBaseSchema,
   SessionListQuerySchema,
@@ -44,7 +48,12 @@ import {
   type Unplaceable,
 } from "./placement.ts";
 import { imageNotReleased, releaseUnreadable } from "./releases.ts";
-import { type PersonaSecretRead, type SecretSetUnionRefused, unreadableSecretSet } from "./secret-members.ts";
+import {
+  type PersonaSecretRead,
+  type SecretSetUnionRefused,
+  toolVariableMissing,
+  unreadableSecretSet,
+} from "./secret-members.ts";
 import { settingsOf } from "./settings.ts";
 import { type TenantResult, tenantApi } from "./tenant-api.ts";
 import {
@@ -61,6 +70,7 @@ import {
   type StopFailure,
   type Turn,
   type TurnFailure,
+  type CredentialRefusal as TurnRefusal,
   type TurnSend,
 } from "./tenant-sessions.ts";
 import { ticketBranch, ticketPrompt } from "./ticket-prompt.ts";
@@ -161,8 +171,15 @@ const turnNotFound = (turnId: string): Refused =>
     fix: "List the session's turns and use one of their ids",
   });
 
+type CredentialRefusal = HarnessRefusal | Extract<TurnRefusal, { kind: "ToolVariableMissing" }>;
+
 export const credentialRefused = (refusal: CredentialRefusal, owner: string, harness: string, retry: string): Refused =>
-  refuse(422, credentialProblem(refusal, owner, harness, retry));
+  refuse(
+    422,
+    refusal.kind === "ToolVariableMissing"
+      ? toolVariableMissing(refusal, owner, retry)
+      : credentialProblem(refusal, owner, harness, retry),
+  );
 
 export const why = (refused: Unplaceable): string => {
   const named = refused.host.name;
@@ -421,9 +438,18 @@ export const placed = <T>(
   started:
     | Exclude<SessionStarted<T>, { kind: "Unplaced" }>
     | SecretSetUnionRefused
-    | { kind: "Unplaced"; hosts: Parameters<typeof placementRefusals>[0] },
+    | { kind: "Unplaced"; hosts: Parameters<typeof placementRefusals>[0] }
+    | { kind: "CredentialRefused"; personaId: string; refusal: CredentialRefusal },
+  harness: string,
 ): StartReply<T> => {
   if (started.kind === "SecretSetUnionRefused") return secretUnionConflict(started);
+  if (started.kind === "CredentialRefused") {
+    return {
+      kind: started.kind,
+      credential: started.refusal,
+      ...credentialRefused(started.refusal, `the secret set of persona ${started.personaId}`, harness, "start again"),
+    };
+  }
   if (started.kind === "Unplaced") return { kind: started.kind, ...unplaced(started.hosts, "start again") };
   if (started.kind === "ConnectorDisconnected") {
     return { kind: started.kind, ...connectorDisconnected(started.names) };
@@ -477,6 +503,7 @@ export const refusalCode = (reply: StartFailure | SendFailure): z.infer<typeof S
         case "ModelUnsupported":
           return "ModelUnsupported";
         case "Unsupported":
+        case "ToolVariableMissing":
           return null;
       }
       break;
@@ -549,7 +576,7 @@ export const startSession = async (
   if (!checked.ok) return recordRefusal(env, caller, { operation: "Start", start }, checked, now);
   const input = await prepareStart(env, caller, { ...start, repository: repository.value }, endpoint, checked.value);
   const { started } = await tenantOf(env, caller).call("startSession", { tenantId: caller.tenantId, input, now });
-  return recordRefusal(env, caller, { operation: "Start", start }, placed(started), now);
+  return recordRefusal(env, caller, { operation: "Start", start }, placed(started, checked.value.harness), now);
 };
 
 export const startSessionFromIssue = async (
@@ -632,7 +659,7 @@ export const startSessionFromIssue = async (
     issue: { issueNumber: issue.number, title: issue.title, htmlUrl: issue.html_url, branch },
     now,
   });
-  return recordRefusal(env, caller, { operation: "Start", start }, placed(started), now);
+  return recordRefusal(env, caller, { operation: "Start", start }, placed(started, checked.value.harness), now);
 };
 
 export const getSession = async (env: Env, caller: Caller, sessionId: string): Promise<Outcome<Session>> => {

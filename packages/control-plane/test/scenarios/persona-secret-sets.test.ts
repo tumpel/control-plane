@@ -97,6 +97,7 @@ test("a legacy persona keeps one set and a multi-set persona projects its first 
       caller: { kind: "Person", principalId: PRINCIPAL_ID },
       personaId,
       patch: { secretSetId: defaults.secretSetId },
+      role: "Owner",
       now: Date.now(),
     }),
   );

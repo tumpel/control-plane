@@ -220,6 +220,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
           origin.deliveryId,
         );
       }),
+      entry.harness,
     );
     if (started.ok) return { kind: "Started", started: started.value };
     return this.refuseStart(origin, refusalOf(started), now);

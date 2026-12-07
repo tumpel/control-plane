@@ -43,6 +43,17 @@ export const unreadableSecretSet = (operation: string, unreadable: UnreadableSec
   fix: `Write member ${unreadable.member} again, or rewrite secret set ${unreadable.name}`,
 });
 
+export const toolVariableMissing = (
+  refusal: { toolName: string; variableName: string },
+  owner: string,
+  retry: string,
+): Problem => ({
+  code: "ToolVariableMissing",
+  title: "Tool variable missing",
+  detail: `tool ${refusal.toolName} needs variable ${refusal.variableName}, which ${owner} does not hold`,
+  fix: `Add ${refusal.variableName} to that secret set, or remove tool ${refusal.toolName} from the persona, then ${retry}`,
+});
+
 const memberShape = (row: MemberRow): Record<string, unknown> =>
   row.kind === "Variable"
     ? { kind: row.kind, name: row.name }

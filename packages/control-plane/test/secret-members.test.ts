@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { keyPrefixMismatch, type MemberRow, planUpdate, storedKeys } from "../src/secret-members.ts";
+import {
+  keyPrefixMismatch,
+  type MemberRow,
+  planUpdate,
+  storedKeys,
+  toolVariableMissing,
+} from "../src/secret-members.ts";
 
 const row = (fields: Partial<MemberRow> & Pick<MemberRow, "name" | "kind">): MemberRow => ({
   sealed: "sealed",
@@ -149,5 +155,19 @@ test("an ApiKey value matching its provider, a provider without a known prefix, 
       "secretSets.update",
     ),
     null,
+  );
+});
+
+test("a tool variable missing from the secret set refuses as ToolVariableMissing naming the tool and the variable", () => {
+  const refused = toolVariableMissing(
+    { toolName: "linear-cli", variableName: "LINEAR_API_KEY" },
+    "secret set Default of persona reviewer",
+    "start again",
+  );
+
+  assert.equal(refused.code, "ToolVariableMissing");
+  assert.equal(
+    refused.detail,
+    "tool linear-cli needs variable LINEAR_API_KEY, which secret set Default of persona reviewer does not hold",
   );
 });
