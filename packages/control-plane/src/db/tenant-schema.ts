@@ -178,8 +178,8 @@ export const hostReports = sqliteTable("host_reports", {
   loadAverage: real("load_average").notNull(),
   heardAt: integer("heard_at").notNull(),
   createdAt: integer("created_at").notNull(),
-  reportedHealth: text("reported_health").notNull().default(sql`'Healthy'`),
   present: integer("present").notNull().default(sql`0`),
+  reportedHealth: text("reported_health").notNull().default(sql`'Healthy'`),
 });
 
 export const hostWelcomes = sqliteTable("host_welcomes", {

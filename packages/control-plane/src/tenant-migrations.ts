@@ -122,6 +122,7 @@ import tenant0115 from "../migrations/tenant/0115_credential_handover_holders.sq
 import tenant0116 from "../migrations/tenant/0116_persona_tools.sql";
 import tenant0117 from "../migrations/tenant/0117_queued_starts.sql";
 import tenant0118 from "../migrations/tenant/0118_queued_start_sends.sql";
+import tenant0119 from "../migrations/tenant/0119_deteriorated_host_health.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -249,4 +250,5 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0116_persona_tools", sql: tenant0116 },
   { name: "0117_queued_starts", sql: tenant0117 },
   { name: "0118_queued_start_sends", sql: tenant0118 },
+  { name: "0119_deteriorated_host_health", sql: tenant0119 },
 ];

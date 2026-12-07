@@ -1655,6 +1655,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (prompt === null) return;
     await this.host(session.host_id).raiseWake();
     const sent = await this.deliver(tenantId, session, turn, prompt);
+    if (sent === "RateLimited" && this.requeue(turn.turn_id, session, this.boxUnborn(turn) ? "Stopped" : "Idle"))
+      return;
     if (sent !== null) await this.sendSettled(tenantId, turn.turn_id, session.host_id, sent);
   }
 
@@ -1707,7 +1709,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       )
       .toArray();
     if (row === undefined) return null;
-    if (row.reported_health === "RateLimited") return "RateLimited";
+    if (row.reported_health === "RateLimited" || row.reported_health === "Deteriorated") return "RateLimited";
     return row.present === 0 ? "Degraded" : null;
   }
 
