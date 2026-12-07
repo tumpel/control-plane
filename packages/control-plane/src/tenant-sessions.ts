@@ -153,6 +153,7 @@ import {
   draftPrefix,
   heldPlacements,
   indexKey,
+  MAX_CLOSED_PACKS,
   MAX_INDEX_BYTES,
   MAX_PACKS_PER_MANIFEST,
   packKey,
@@ -4960,7 +4961,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     tenantId: string,
     hostId: string,
     request: SnapshotRequestRow,
-  ): Promise<{ kind: "Rejected"; detail: string } | { kind: "Checked"; packs: string[]; reused: ReadonlySet<string> }> {
+  ): Promise<
+    | { kind: "Rejected"; detail: string }
+    | { kind: "Checked"; packs: string[]; reused: ReadonlySet<string>; parts: number }
+  > {
     const rejected = async (detail: string) => ({
       kind: "Rejected" as const,
       detail: `host ${await this.hostName(tenantId, hostId)} ${detail}`,
@@ -4995,7 +4999,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
         `stored snapshot ${request.snapshot_id} whose root places its manifest in pack ${unnamed.packDigest}, which no SnapshotPacks part named, so the control plane cannot keep it and the session keeps its previous snapshot; update the supervisor`,
       );
     }
-    return { kind: "Checked", packs: [...packs].sort(), reused: new Set(parts.flatMap((part) => part.reused)) };
+    return {
+      kind: "Checked",
+      packs: [...packs].sort(),
+      reused: new Set(parts.flatMap((part) => part.reused)),
+      parts: parts.length,
+    };
   }
 
   private async unheldPack(
@@ -5028,6 +5037,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
     );
     if (checked.kind === "Rejected") return { ...checked, reason: "Rejected" };
     const sorted = checked.packs;
+    const unproven = sorted.filter((packDigest) => !checked.reused.has(packDigest)).length;
+    const writable = MAX_CLOSED_PACKS + checked.parts + 1;
+    if (unproven > writable) {
+      return {
+        kind: "Rejected",
+        reason: "Rejected",
+        detail: `snapshot ${request.snapshot_id} names ${unproven} unproven packs in ${checked.parts} parts, more than the ${writable} a host can write, so the session keeps its previous snapshot`,
+      };
+    }
     const missing = await this.unheldPack(tenantId, sorted, checked.reused).catch((error: unknown) => ({
       failed: storageFailed(error),
     }));

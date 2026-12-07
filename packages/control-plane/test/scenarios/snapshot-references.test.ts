@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ChannelProtocol } from "@tumpel/schemas";
 import { z } from "zod";
-import { MAX_PACKS_PER_MANIFEST } from "../../src/snapshot-manifests.ts";
+import { MAX_CLOSED_PACKS, MAX_PACKS_PER_MANIFEST } from "../../src/snapshot-manifests.ts";
 import {
   CHUNK_BYTES,
   type Placement,
@@ -266,9 +266,28 @@ test("a SnapshotDone naming 3000 reused packs and 30 written ones stays within t
 const PACKS_PER_PART = 500;
 const PART_FIXED_CALLS = 3;
 const COMMIT_FIXED_CALLS = 4;
+const WRITTEN_AT_BOUND = MAX_CLOSED_PACKS + 10;
+
+const writtenParts = (request: Request, packs: string[]) =>
+  Array.from({ length: Math.ceil(packs.length / PACKS_PER_PART) }, (_, part) => {
+    const slice = packs.slice(part * PACKS_PER_PART, (part + 1) * PACKS_PER_PART);
+    return {
+      type: "SnapshotPacks",
+      snapshotId: request.snapshotId,
+      part: part + 1,
+      packs: slice.map((packDigest) => ({ packDigest, sizeBytes: CHUNK_BYTES })),
+      chunks: slice.map((packDigest) => ({
+        digest: sha256(`chunk of ${packDigest}`),
+        packDigest,
+        offset: 0,
+        length: CHUNK_BYTES,
+      })),
+      reusedPackDigests: [],
+    };
+  });
 
 for (const reusing of [true, false]) {
-  test(`a snapshot of ${MAX_PACKS_PER_MANIFEST} ${reusing ? "reused" : "written"} packs proves each in its parts and commit, each within its store calls on a restarted tenant`, {
+  test(`a snapshot of ${reusing ? `${MAX_PACKS_PER_MANIFEST} reused packs` : `${WRITTEN_AT_BOUND + 1} written packs, at the bound,`} proves each in its parts and commit, each within its store calls on a restarted tenant`, {
     timeout: 900_000,
   }, async (t) => {
     const world = await World.open({ limits: UNMETERED });
@@ -279,35 +298,24 @@ for (const reusing of [true, false]) {
     await host.claims(offer);
     await host.completes(offer);
     const request = snapshotAsked(host, session.sessionId);
-    const packs = Array.from({ length: MAX_PACKS_PER_MANIFEST - 1 }, (_, pack) => sha256(`wide pack ${pack}`));
+    const packs = Array.from({ length: reusing ? MAX_PACKS_PER_MANIFEST - 1 : WRITTEN_AT_BOUND }, (_, pack) =>
+      sha256(`wide pack ${pack}`),
+    );
     for (const packDigest of packs) await world.store.put(packKey(packDigest), "pack");
     const last = snapshotPacks(request, [], []);
     await world.store.put(packKey(last.root.packDigest), last.manifest);
     await world.store.put(request.storageKey, JSON.stringify({ manifest: [last.root] }));
-    const messages = Array.from({ length: Math.ceil(packs.length / PACKS_PER_PART) }, (_, part) => {
-      const slice = packs.slice(part * PACKS_PER_PART, (part + 1) * PACKS_PER_PART);
-      return {
-        type: "SnapshotPacks",
-        snapshotId: request.snapshotId,
-        part: part + 1,
-        packs: reusing ? [] : slice.map((packDigest) => ({ packDigest, sizeBytes: CHUNK_BYTES })),
-        chunks: reusing
-          ? []
-          : slice.map((packDigest) => ({
-              digest: sha256(`chunk of ${packDigest}`),
-              packDigest,
-              offset: 0,
-              length: CHUNK_BYTES,
-            })),
-        reusedPackDigests: reusing ? slice : [],
-      };
-    });
+    const messages = reusing
+      ? Array.from({ length: Math.ceil(packs.length / PACKS_PER_PART) }, (_, part) =>
+          reusingPart(request, part + 1, packs.slice(part * PACKS_PER_PART, (part + 1) * PACKS_PER_PART)),
+        )
+      : writtenParts(request, packs);
     messages.push({ ...last.message, part: messages.length + 1 } as never);
     messages.push({
       type: "SnapshotDone",
       snapshotId: request.snapshotId,
       uploadedBytes: 0,
-      chunkCount: MAX_PACKS_PER_MANIFEST,
+      chunkCount: packs.length + 1,
     } as never);
     const calls = (["get", "head", "put", "delete", "list"] as const).map((operation) =>
       t.mock.method(world.store, operation),
@@ -328,7 +336,7 @@ for (const reusing of [true, false]) {
       at === messages.length - 1
         ? reusing
           ? 5 + messages.length - 1
-          : MAX_PACKS_PER_MANIFEST + COMMIT_FIXED_CALLS + messages.length - 1
+          : packs.length + 1 + COMMIT_FIXED_CALLS + messages.length - 1
         : z.object({ reusedPackDigests: z.array(z.string()) }).parse(message).reusedPackDigests.length +
           PART_FIXED_CALLS,
     );
@@ -338,6 +346,71 @@ for (const reusing of [true, false]) {
     assert.deepEqual(over, [], "steps over their store calls");
   });
 }
+
+test(`a SnapshotDone of ${WRITTEN_AT_BOUND + 1} written packs, at the bound, stays within the budget on a restarted tenant`, {
+  timeout: 600_000,
+}, async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const request = await asked(world, host, "the tree at the bound");
+  const packs = Array.from({ length: WRITTEN_AT_BOUND }, (_, pack) => sha256(`bound pack ${pack}`));
+  const messages = writtenParts(request, packs);
+  for (const message of messages) await host.says(message as never);
+  for (const packDigest of packs) await world.store.put(packKey(packDigest), "pack");
+  const last = snapshotPacks(request, [], []);
+  await host.says({ ...last.message, part: messages.length + 1 } as never);
+  await world.store.put(packKey(last.root.packDigest), last.manifest);
+  await world.store.put(request.storageKey, JSON.stringify({ manifest: [last.root] }));
+
+  await world.restartTenant();
+  const { result, ms } = await world.computeMs("hostMessage", {
+    tenantId: TENANT_ID,
+    hostId: host.hostId,
+    message: { type: "SnapshotDone", snapshotId: request.snapshotId, uploadedBytes: 0, chunkCount: packs.length + 1 },
+  });
+
+  console.log(`SnapshotDone of ${packs.length + 1} written packs ${ms.toFixed(2)} ms after a restart`);
+  assert.deepEqual(result, { reply: null }, "the SnapshotDone is stored");
+  assert.deepEqual(await states(world, request.sessionId), ["Stored"]);
+  assert.ok(ms <= BUDGET_MS, `the SnapshotDone took ${ms.toFixed(2)} ms`);
+});
+
+test("a snapshot of one written pack more than the bound is refused at its commit with no HEAD", {
+  timeout: 600_000,
+}, async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const request = await asked(world, host, "the tree past the bound");
+  const packs = Array.from({ length: WRITTEN_AT_BOUND + 1 }, (_, pack) => sha256(`past pack ${pack}`));
+  const messages = writtenParts(request, packs);
+  for (const message of messages) await host.says(message as never);
+  const last = snapshotPacks(request, [], []);
+  await host.says({ ...last.message, part: messages.length + 1 } as never);
+  await world.store.put(packKey(last.root.packDigest), last.manifest);
+  await world.store.put(request.storageKey, JSON.stringify({ manifest: [last.root] }));
+  const heads = t.mock.method(world.store, "head");
+  await world.call("hostMessage", {
+    tenantId: TENANT_ID,
+    hostId: host.hostId,
+    message: { type: "SnapshotDone", snapshotId: request.snapshotId, uploadedBytes: 0, chunkCount: packs.length + 1 },
+  });
+
+  assert.equal(heads.mock.callCount(), 0, "the commit HEADs no pack");
+  const listed = z
+    .object({ snapshots: z.array(z.object({ outcome: z.object({ state: z.string(), detail: z.string() }) })) })
+    .parse(await world.call("listSnapshots", { tenantId: TENANT_ID, sessionId: request.sessionId }));
+  assert.deepEqual(
+    listed.snapshots.map(({ outcome }) => outcome),
+    [
+      {
+        state: "Failed",
+        detail: `snapshot ${request.snapshotId} names ${packs.length + 1} unproven packs in ${messages.length + 1} parts, more than the ${MAX_CLOSED_PACKS + messages.length + 2} a host can write, so the session keeps its previous snapshot`,
+      },
+    ],
+  );
+});
 
 const reusingPart = (request: Request, part: number, reused: string[]) => ({
   type: "SnapshotPacks",
