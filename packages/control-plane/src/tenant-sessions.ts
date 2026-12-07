@@ -1964,12 +1964,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
     sent: OfferSent | Error,
   ): Promise<void> {
     if (sent === "Sent") return;
+    const settles = (): boolean => {
+      const turn = this.turnRow(turnId);
+      if (turn === null || !IN_FLIGHT.includes(turn.state)) return false;
+      if (!(sent instanceof Error)) return true;
+      return turn.state === "Offered" && turn.offer_sent === 1 && turn.host_id === hostId && turn.box_id === boxId;
+    };
+    if (!settles()) return;
     const host = await this.hostName(tenantId, hostId);
-    const turn = this.turnRow(turnId);
-    if (turn === null || !IN_FLIGHT.includes(turn.state)) return;
-    const unclaimed =
-      turn.state === "Offered" && turn.offer_sent === 1 && turn.host_id === hostId && turn.box_id === boxId;
-    if (sent instanceof Error && !unclaimed) return;
+    if (!settles()) return;
     const [reason, detail] = undelivered(host, sent);
     await this.failTurn(tenantId, turnId, reason, detail, iso(Date.now()));
   }
