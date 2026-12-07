@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BoxMemoryLimit, ProblemSchema, StartedSessionSchema } from "@tumpel/schemas";
+import { BoxMemoryLimit, StartedSessionSchema } from "@tumpel/schemas";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { SETTINGS, World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
