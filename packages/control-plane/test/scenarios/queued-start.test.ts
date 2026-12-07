@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   BoxMemoryLimit,
+  PersonaSchema,
   ProblemSchema,
   SessionSchema,
+  SetSecretMemberResultSchema,
   StartedSessionSchema,
+  StartRefusedEventSchema,
   StartSessionResultSchema,
   TurnSchema,
 } from "@tumpel/schemas";
@@ -110,7 +113,7 @@ test("a send to a queued start answers an Offered turn that every read agrees on
   assert.equal(host.takeOffer().turnId, sent.turnId);
 });
 
-test("a cancel deletes a queued send and a stop deletes the queued start, so later reads answer NotFound", async (t) => {
+test("a cancel deletes a queued send and a stop deletes the queued start, each ending on the event stream, so later reads answer NotFound", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -125,14 +128,79 @@ test("a cancel deletes a queued send and a stop deletes the queued start, so lat
   assert.equal(cancelled.status, 200, await cancelled.clone().text());
   assert.equal((await world.fetch(world.owner, "GET", `/v1/turns/${sent.turnId}`)).status, 404);
   assert.equal((await world.session(session.sessionId)).lastTurnId, turn.turnId);
+  assert.deepEqual(turnFailedEvents(world, sent.turnId), ["Cancelled"]);
 
   const stopped = await world.fetch(world.owner, "POST", `/v1/sessions/${session.sessionId}/stop`);
   assert.equal(stopped.status, 200, await stopped.clone().text());
   assert.equal((await world.fetch(world.owner, "GET", `/v1/sessions/${session.sessionId}`)).status, 404);
   assert.equal((await world.fetch(world.owner, "GET", `/v1/turns/${turn.turnId}`)).status, 404);
+  assert.deepEqual(turnFailedEvents(world, turn.turnId), ["Cancelled"]);
+  assert.equal(
+    world
+      .tenantSql()
+      .exec("SELECT COUNT(*) AS n FROM events WHERE json_extract(payload, '$.event') = 'SessionStopped'")
+      .one().n,
+    1,
+  );
   host.report({ memoryHeldMib: 0 });
   await world.settle();
   assert.equal(host.holds("TurnOffer"), false);
+});
+
+test("a send to a queued start under an expired credential is refused as a send to a placed session is", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  await world.holdsAgentCredentials();
+  const host = await world.hostOnline("host-1");
+  host.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib });
+  await world.settle();
+  const { started } = StartSessionResultSchema.parse(
+    await world.tryStartSession({ prompt: "queued", tags: ["crew:x"] }),
+  );
+  assert.ok(started.kind === "Started");
+  const { session } = started.started;
+  assert.equal(session.state, "Queued");
+
+  const found = await world.fetch(world.owner, "GET", `/v1/personas/${session.personaId}`);
+  const { secretSetId } = PersonaSchema.parse(await found.json());
+  const now = Date.now();
+  const caller = { kind: "Person", principalId: PRINCIPAL_ID };
+  await world.call("removeSecretMember", { tenantId: TENANT_ID, caller, secretSetId, name: "ANTHROPIC_API_KEY", now });
+  const { set } = SetSecretMemberResultSchema.parse(
+    await world.call("setSecretMember", {
+      tenantId: TENANT_ID,
+      caller,
+      secretSetId,
+      member: {
+        kind: "SubscriptionToken",
+        name: "CLAUDE_TOKEN",
+        provider: "Anthropic",
+        expiresAt: new Date(now + 1_000).toISOString(),
+        value: "test-subscription-token",
+      },
+      githubUser: null,
+      now,
+    }),
+  );
+  assert.equal(set.kind, "Set");
+  await world.passes(2_000);
+
+  const refused = await world.fetch(
+    world.owner,
+    "POST",
+    `/v1/sessions/${session.sessionId}/turns`,
+    JSON.stringify({ prompt: "continue work" }),
+  );
+  assert.equal(refused.status, 422);
+  const problem = ProblemSchema.parse(await refused.json());
+  assert.equal(problem.code, "CredentialExpired");
+  assert.equal(world.tenantSql().exec("SELECT COUNT(*) AS n FROM queued_start_sends").one().n, 0);
+  const listed = await world.fetch(world.owner, "GET", "/v1/events?afterEventId=0&event=StartRefused");
+  const { events } = z.object({ events: StartRefusedEventSchema.array() }).parse(await listed.json());
+  assert.deepEqual(
+    events.map(({ operation, refusal, crewTags }) => ({ operation, refusal, crewTags })),
+    [{ operation: "Send", refusal: { code: "CredentialExpired", detail: problem.detail }, crewTags: ["crew:x"] }],
+  );
 });
 
 test("a queued start whose dispatch answers Offline is requeued under its ids, not failed, and runs on another host", async (t) => {

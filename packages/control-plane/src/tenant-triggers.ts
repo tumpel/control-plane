@@ -74,7 +74,7 @@ const toTrigger = (tenantId: string, row: TriggerRow, sessionId: string | undefi
     sessionId,
   });
 
-const { sessions, triggerSessionTargets } = tenantSchema;
+const { queuedStarts, sessions, triggerSessionTargets } = tenantSchema;
 
 export const TARGETS_PER_SESSION = 10;
 export const TARGETS_PER_TENANT = 50;
@@ -241,8 +241,9 @@ export abstract class TenantTriggers extends TenantWebhooks {
         .from(sessions)
         .where(eq(sessions.sessionId, sessionId))
         .get();
-      if (session === undefined) return { kind: "NotFound" };
-      const { state } = session;
+      const queued = () => this.db().select().from(queuedStarts).where(eq(queuedStarts.sessionId, sessionId)).get();
+      if (session === undefined && queued() === undefined) return { kind: "NotFound" };
+      const state = session?.state;
       if (state === "Archived" || state === "Failed" || state === "Stopping") return { kind: state };
       taken = !this.deleteTrigger(trigger.triggerId);
       return taken ? { kind: "NotFound" } : null;

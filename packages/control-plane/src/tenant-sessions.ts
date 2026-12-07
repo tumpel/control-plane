@@ -1929,6 +1929,20 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return this.commitAttempt(tenantId, session, turnId, target, drain, now, queued);
   }
 
+  private queuedStartRow(sessionId: string): SessionRow | null {
+    const [row] = this.ctx.storage.sql
+      .exec<QueuedStartView>(
+        `SELECT session_id, turn_id, input, created_at, failure_reason, failure_detail, failed_at
+        FROM queued_starts WHERE session_id = ?`,
+        sessionId,
+      )
+      .toArray();
+    if (row === undefined) return null;
+    const start: QueuedStart = JSON.parse(row.input);
+    const state = row.failed_at === null ? "Stopped" : "Failed";
+    return { ...startRow(row.session_id, start, "", start.boxId, row.created_at), state };
+  }
+
   private queuedAttempt(turnId: string): QueuedAttempt | null {
     const [row] = this.ctx.storage.sql
       .exec<QueuedStartRow>(
@@ -3160,10 +3174,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
     tenantId: string,
     sessionId: string,
     kind: K,
+    now: number,
   ): { kind: K; session: Session } | { kind: "NotFound" } {
     const queued = this.queuedRead(tenantId, sessionId);
     if (queued === null) return { kind: "NotFound" };
-    this.ctx.storage.sql.exec("DELETE FROM queued_starts WHERE session_id = ?", sessionId);
+    const verb = kind === "Stopping" ? "stopped" : "archived";
+    const detail = `the session was ${verb} while the turn waited for a box, so the turn never ran`;
+    this.ctx.storage.transactionSync(() => {
+      for (const turn of queued.turns) {
+        if (turn.state === "Offered") this.appendTurnFailed(sessionId, turn.turnId, "Cancelled", detail, now);
+      }
+      this.appendEvent({ event: kind === "Stopping" ? "SessionStopped" : "SessionArchived", sessionId }, now);
+      this.ctx.storage.sql.exec("DELETE FROM queued_starts WHERE session_id = ?", sessionId);
+    });
     return { kind, session: queued.session };
   }
 
@@ -3335,13 +3358,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     claim: Claim | null = null,
     onRefused: SendRefusedBy = () => undefined,
   ): Promise<Sent> {
-    const session = this.sessionRow(sessionId);
-    if (session === null) {
-      const queued = this.queuedRead(tenantId, sessionId);
-      if (queued === null) return { kind: "NotFound" };
-      if (queued.session.lastTurn.state === "Failed") return { kind: "Failed" };
-      return this.sendQueued(tenantId, sessionId, send, caller, now, claim);
-    }
+    const placed = this.sessionRow(sessionId);
+    const session = placed ?? this.queuedStartRow(sessionId);
+    if (session === null) return { kind: "NotFound" };
     if (session.state === "Archived") return { kind: "Archived" };
     if (session.state === "Stopping") return { kind: "Stopping" };
     if (session.state === "Failed") return { kind: "Failed" };
@@ -3358,10 +3377,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
         refusal: TurnCredentialRefusedSchema.shape.refusal.parse(checked),
       };
     }
-    const uses = sessionConnectorUses(this.ctx.storage.sql, sessionId);
+    const uses =
+      placed === null
+        ? personaConnectorUses(this.ctx.storage.sql, session.persona_id)
+        : sessionConnectorUses(this.ctx.storage.sql, sessionId);
     const unusable = uses.filter((use) => !use.usable).map((use) => use.name);
     if (unusable.length > 0) return { kind: "ConnectorDisconnected", names: unusable };
     if (await deployDraining(this.env.RELEASES)) return { kind: "Draining" };
+    if (placed === null) return this.sendQueued(tenantId, sessionId, send, caller, now, claim);
     if (this.inFlightTurns(sessionId).length > 0) return this.sendWaiting(tenantId, session, send, caller, now, claim);
     const home = hosts.find((host) => host.hostId === session.host_id && host.state !== "Revoked");
     const online = home !== undefined && !this.becamePresent(this.hostHeadroom(session.host_id));
@@ -3656,9 +3679,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const turn = this.queuedTurn(tenantId, turnId);
     if (turn === null) return { kind: "NotFound" };
     if (turn.state !== "Offered") return { kind: "NotWaiting", state: turn.state };
+    const detail = `${cancelledBy} cancelled the turn while it waited`;
+    const queued = this.queuedRead(tenantId, turn.sessionId);
+    if (queued === null) throw new Error(`queued start ${turn.sessionId} vanished while turn ${turnId} was cancelled`);
+    const ended = queued.turns[0]?.turnId === turnId ? queued.turns : [turn];
+    for (const each of ended) this.appendTurnFailed(each.sessionId, each.turnId, "Cancelled", detail, now);
     this.ctx.storage.sql.exec("DELETE FROM queued_starts WHERE turn_id = ?", turnId);
     this.ctx.storage.sql.exec("DELETE FROM queued_start_sends WHERE turn_id = ?", turnId);
-    const detail = `${cancelledBy} cancelled the turn while it waited`;
     const cancelled = { ...turn, state: "Failed", reason: "Cancelled", detail, failedAt: iso(now), updatedAt: now };
     return { kind: "Cancelled", turn: TurnSchema.parse(cancelled) };
   }
@@ -3670,7 +3697,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     now: number,
   ): Promise<Stop> {
     const session = this.sessionRow(sessionId);
-    if (session === null) return this.dropQueuedStart(tenantId, sessionId, "Stopping");
+    if (session === null) return this.dropQueuedStart(tenantId, sessionId, "Stopping", now);
     if (session.state === "Archived") return { kind: "Archived" };
     if (session.state === "Stopping") {
       cancelResend(this.ctx.storage, sessionId);
@@ -3727,7 +3754,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   protected async archiveSession(tenantId: string, sessionId: string, now: number): Promise<Archive> {
     const session = this.sessionRow(sessionId);
-    if (session === null) return this.dropQueuedStart(tenantId, sessionId, "Archived");
+    if (session === null) return this.dropQueuedStart(tenantId, sessionId, "Archived", now);
     if (!["Idle", "Stopped", "Failed", "Archived"].includes(session.state)) {
       return { kind: "NotStopped", state: SessionStateSchema.parse(session.state) };
     }
