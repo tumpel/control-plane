@@ -15,7 +15,6 @@ import {
   TranscriptFollowSchema,
 } from "@tumpel/schemas";
 import { and, eq, inArray } from "drizzle-orm";
-import { Webhook, type WebhookUnbrandedRequiredHeaders, WebhookVerificationError } from "standardwebhooks";
 import type { z } from "zod";
 import type { ConfigWrite } from "./configs.ts";
 import { tenantLimits, tenants } from "./db/central-schema.ts";
@@ -472,33 +471,6 @@ export class Tenant extends TenantRecallWebhooks {
     return this.serve(request, null);
   }
 
-  async receiveRecallWebhook(
-    connectorId: string,
-    body: Uint8Array,
-    headers: WebhookUnbrandedRequiredHeaders,
-  ): Promise<boolean> {
-    await this.opened;
-    const { recallWebhooks } = tenantSchema;
-    const registered = durableDb(this.ctx.storage, tenantSchema)
-      .select({ secret: recallWebhooks.secret })
-      .from(recallWebhooks)
-      .where(eq(recallWebhooks.connectorId, connectorId))
-      .get();
-    if (registered === undefined) return false;
-    const webhook = new Webhook(registered.secret);
-    try {
-      webhook.verify(body, headers, { jsonParse: false });
-    } catch (error) {
-      if (error instanceof WebhookVerificationError) return false;
-      throw error;
-    }
-    await this.catchUpRecall(this.tenantName(), connectorId);
-    await this.meterUsage(null);
-    this.wakeEvents();
-    this.wakeWebhooks();
-    return true;
-  }
-
   override async fetch(request: Request): Promise<Response> {
     const subscription = readEventSubscription(request);
     await this.opened;
@@ -778,6 +750,7 @@ export class Tenant extends TenantRecallWebhooks {
         }),
       ),
     }),
+    recallDelivered: async (input) => ({ accepted: await this.recallDelivered(input) }),
     completeSubscription: ({ tenantId, subscriptionId, now }) => ({
       completed: this.completeSubscription(tenantId, subscriptionId, now),
     }),

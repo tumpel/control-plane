@@ -1,14 +1,23 @@
-import { ConnectorPathSchema, RecallWakeRefusalSchema, TenantSchema } from "@tumpel/schemas";
+import {
+  ConnectorPathSchema,
+  type RecallDeliveredInputSchema,
+  RecallDeliveryHeadersSchema,
+  RecallWakeRefusalSchema,
+  TenantSchema,
+} from "@tumpel/schemas";
 import { and, eq, notExists, sql } from "drizzle-orm";
+import { Webhook, WebhookVerificationError } from "standardwebhooks";
 import { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
 import { tenants } from "./db/central-schema.ts";
 import { centralDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
+import { fromBase64, toBase64 } from "./envelope.ts";
 import { noContent, problem } from "./http.ts";
 import type { Env } from "./index.ts";
 import { sendFailure } from "./sessions.ts";
 import { apiOriginOf } from "./settings.ts";
+import { tenantApi } from "./tenant-api.ts";
 import { type RecallAccount, TenantConnectors } from "./tenant-connectors.ts";
 import type { Claim } from "./tenant-sessions.ts";
 
@@ -40,15 +49,24 @@ export const handleRecallWebhook = async (request: Request, url: URL, env: Env):
     .where(eq(tenants.tenantId, tenantId))
     .get();
   if (tenant === undefined) return signatureRefused();
-  const headers = {
-    "webhook-id": request.headers.get("webhook-id") ?? "",
-    "webhook-timestamp": request.headers.get("webhook-timestamp") ?? "",
-    "webhook-signature": request.headers.get("webhook-signature") ?? "",
-  };
-  const body = new Uint8Array(await request.arrayBuffer());
-  const accepted = await env.TENANT.getByName(tenantId).receiveRecallWebhook(connectorId, body, headers);
+  const headers = RecallDeliveryHeadersSchema.safeParse({
+    webhookId: request.headers.get("webhook-id"),
+    timestamp: request.headers.get("webhook-timestamp"),
+    signature: request.headers.get("webhook-signature"),
+  });
+  if (!headers.success) return signatureRefused();
+  const body = toBase64(new Uint8Array(await request.arrayBuffer()));
+  const { accepted } = await tenantApi(env.TENANT, tenantId).call("recallDelivered", {
+    tenantId,
+    connectorId,
+    body,
+    headers: headers.data,
+    now: Date.now(),
+  });
   return accepted ? noContent() : signatureRefused();
 };
+
+export const isRecallWebhook = (pathname: string): boolean => RECALL_WEBHOOK_ROUTE.test(pathname);
 
 const RECALL_EVENTS = [
   "item.created",
@@ -141,6 +159,34 @@ export abstract class TenantRecallWebhooks extends TenantConnectors {
     const account = RecallAccountSchema.safeParse(await response.json());
     if (!account.success) throw new Error(`recall account check at ${origin} returned no valid account id`);
     return { origin, accountId: account.data.accountId };
+  }
+
+  protected async recallDelivered({
+    tenantId,
+    connectorId,
+    body,
+    headers,
+  }: z.infer<typeof RecallDeliveredInputSchema>): Promise<boolean> {
+    const { recallWebhooks } = tenantSchema;
+    const registered = durableDb(this.ctx.storage, tenantSchema)
+      .select({ secret: recallWebhooks.secret })
+      .from(recallWebhooks)
+      .where(eq(recallWebhooks.connectorId, connectorId))
+      .get();
+    if (registered === undefined) return false;
+    const signed = {
+      "webhook-id": headers.webhookId,
+      "webhook-timestamp": headers.timestamp,
+      "webhook-signature": headers.signature,
+    };
+    try {
+      new Webhook(registered.secret).verify(fromBase64(body), signed, { jsonParse: false });
+    } catch (error) {
+      if (error instanceof WebhookVerificationError) return false;
+      throw error;
+    }
+    await this.catchUpRecall(tenantId, connectorId);
+    return true;
   }
 
   private async recallAccessToken(connectorId: string): Promise<string> {
@@ -242,13 +288,8 @@ export abstract class TenantRecallWebhooks extends TenantConnectors {
             .onConflictDoNothing()
             .returning({ seq: recallWakes.seq })
             .get() !== undefined;
-        const claim: Claim = () => {
-          const current = target();
-          if (current === undefined) return { kind: "NotFound" };
-          const { state } = current;
-          if (state === "Archived" || state === "Failed" || state === "Stopping") return { kind: state };
-          return record(null) ? null : { kind: "NotFound" };
-        };
+        const claim: Claim = () =>
+          target() === undefined ? { kind: "NotFound" } : record(null) ? null : { kind: "NotFound" };
         const sent = await this.sendTurn(
           tenantId,
           sessionId,
