@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { ChannelProtocol, CloseCode } from "@tumpel/schemas";
+import { eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import * as control from "./channel/control.ts";
@@ -17,7 +18,7 @@ import type {
   StoredControlMessage,
 } from "./channel/protocol.ts";
 import { sha256Hex } from "./crypto.ts";
-import { durableDb } from "./db/client.ts";
+import { type DurableDb, durableDb } from "./db/client.ts";
 import * as hostSchema from "./db/host-schema.ts";
 import { migrateDurableObject } from "./durable-migrate";
 import { HOST_MIGRATIONS } from "./host-migrations.ts";
@@ -104,8 +105,13 @@ const freeDiskMoved = (forwarded: HostDiskFree, diskFree: HostDiskFree): boolean
   diskFree.state === "Reported" &&
   Math.abs(diskFree.diskAvailableMib - forwarded.diskAvailableMib) >= DISK_ALLOWANCE_MIB;
 
-const nextForward = (forwarded: ForwardedBeat | null, digest: string, diskFree: HostDiskFree): ForwardedBeat | null => {
-  if (forwarded === null || forwarded.digest !== digest || freeDiskMoved(forwarded.diskFree, diskFree))
+const nextForward = (
+  forwarded: ForwardedBeat | null,
+  digest: string,
+  diskFree: HostDiskFree,
+  woken: boolean,
+): ForwardedBeat | null => {
+  if (woken || forwarded === null || forwarded.digest !== digest || freeDiskMoved(forwarded.diskFree, diskFree))
     return { digest, diskFree, repeated: false };
   if (!forwarded.repeated) return { digest, diskFree, repeated: true };
   return null;
@@ -114,11 +120,13 @@ const nextForward = (forwarded: ForwardedBeat | null, digest: string, diskFree: 
 export class HostChannel extends DurableObject<Env> {
   private tenantId: string | undefined;
   private inbound: Promise<void> = Promise.resolve();
+  private readonly db: DurableDb<typeof hostSchema>;
   private readonly ledger: HostLedger;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.ledger = new HostLedger(durableDb(ctx.storage, hostSchema));
+    this.db = durableDb(ctx.storage, hostSchema);
+    this.ledger = new HostLedger(this.db);
     void ctx.blockConcurrencyWhile(async () => {
       await migrateDurableObject(ctx.storage, HOST_MIGRATIONS);
     });
@@ -130,6 +138,21 @@ export class HostChannel extends DurableObject<Env> {
       hostId,
       publicKey,
     );
+  }
+
+  raiseWake(): void {
+    const { wake } = hostSchema;
+    this.db
+      .insert(wake)
+      .values({ wakeId: 1, wakeGeneration: 1, forwardedGeneration: 0 })
+      .onConflictDoUpdate({ target: wake.wakeId, set: { wakeGeneration: sql`${wake.wakeGeneration} + 1` } })
+      .run();
+  }
+
+  private pendingWake(): number | null {
+    const { wake } = hostSchema;
+    const row = this.db.select().from(wake).where(eq(wake.wakeId, 1)).get();
+    return row !== undefined && row.wakeGeneration > row.forwardedGeneration ? row.wakeGeneration : null;
   }
 
   async revoke(reason: string): Promise<void> {
@@ -377,7 +400,8 @@ export class HostChannel extends DurableObject<Env> {
     }
     const boxCapacity = boxCapacityOf(attachment);
     const digest = await sha256Hex(JSON.stringify(tenantRelevant(beat, heldTurnIds, boxCapacity, ledger.sent)));
-    const forward = nextForward(attachment.forwarded, digest, beat.diskFree);
+    const woken = this.pendingWake();
+    const forward = nextForward(attachment.forwarded, digest, beat.diskFree, woken !== null);
     if (forward !== null) {
       await tenantApi(this.env.TENANT, tenantId).call("hostHeartbeat", {
         tenantId,
@@ -392,6 +416,8 @@ export class HostChannel extends DurableObject<Env> {
         heldClaudeSetupIds: beat.heldClaudeSetupIds,
         heldTurnIds,
       });
+      if (woken !== null)
+        this.db.update(hostSchema.wake).set({ forwardedGeneration: woken }).where(eq(hostSchema.wake.wakeId, 1)).run();
       attachment.forwarded = forward;
       socket.serializeAttachment(attachment);
     }
