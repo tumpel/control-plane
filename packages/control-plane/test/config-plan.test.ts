@@ -52,6 +52,7 @@ const livePersona = (personaId: string, name: string, harness: string, secretSet
     name,
     harness,
     secretSetId,
+    secretSetIds: [secretSetId],
     connectorIds: [],
     boxMemoryMib: 2048,
     boxDiskMib: 32768,

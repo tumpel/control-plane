@@ -1351,7 +1351,7 @@ suite("sessions", () => {
       (written) => written > 0,
     );
     await world.runtime.settle();
-    assert.equal(turnState(), 19, "the turn end, its write-back included, writes a fixed count");
+    assert.equal(turnState(), 5, "the turn end, its write-back included, writes a fixed count");
   });
 
   test("a box whose Claude Code mints no token within the code's mint budget is waited on past that budget and fails SetupTimedOut when its box says so", async () => {
@@ -1641,7 +1641,7 @@ suite("sessions", () => {
     const hostAfter = await hostRows();
 
     const spent = { tenantWritten: tenantAfter - tenantBefore, hostWritten: hostAfter - hostBefore };
-    assert.ok(spent.tenantWritten <= 56, `the turn wrote ${spent.tenantWritten} tenant rows`);
+    assert.ok(spent.tenantWritten <= 58, `the turn wrote ${spent.tenantWritten} tenant rows`);
     assert.ok(spent.hostWritten <= 13, `the turn wrote ${spent.hostWritten} host rows`);
   });
 

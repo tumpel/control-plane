@@ -704,6 +704,7 @@ export class World {
     for (const member of members) {
       await this.call("setSecretMember", {
         tenantId: TENANT_ID,
+        caller: { kind: "Person", principalId: PRINCIPAL_ID },
         secretSetId: persona.secretSetId,
         member,
         githubUser: member.kind === "Variable" ? { githubUserId: 1, login: "scenario" } : null,

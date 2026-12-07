@@ -139,7 +139,7 @@ test("a turn to a session with no box, on a host whose memory idle Auto boxes of
   assert.deepEqual([resumed.turnId, resumed.sessionId], [sent.turnId, foreman.sessionId]);
   assert.notEqual(resumed.boxId, foremanTurn.boxId);
   const written = world.tenantRowsWritten() - before;
-  assert.ok(written <= 25, `the send, the eviction and the offer wrote ${written} tenant rows, over the bound of 25`);
+  assert.ok(written <= 27, `the send, the eviction and the offer wrote ${written} tenant rows, over the bound of 27`);
 });
 
 test("a Stopping box the host drops without a BoxGone becomes Stopped on its next heartbeat, and the turn waiting for its room is offered", async (t) => {

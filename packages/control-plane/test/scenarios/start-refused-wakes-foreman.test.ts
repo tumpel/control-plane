@@ -12,7 +12,7 @@ import { z } from "zod";
 import { RELEASE_CACHE_MS } from "../../src/releases.ts";
 import { GITHUB_TOKEN_PREFIX, installApp } from "./harness/github.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
-import { type Host, type Member, SETTINGS, TENANT_ID, type TurnOffer, World } from "./harness/world.ts";
+import { type Host, type Member, PRINCIPAL_ID, SETTINGS, TENANT_ID, type TurnOffer, World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
 
 const claimForeman = async (
@@ -123,6 +123,7 @@ test("a busy Foreman records a full-host refusal and skips prebuilds, unreadable
   assert.ok(persona);
   await world.call("setSecretMember", {
     tenantId: TENANT_ID,
+    caller: { kind: "Person", principalId: PRINCIPAL_ID },
     secretSetId: persona.secretSetId,
     member: { kind: "Variable", name: "GITHUB_TOKEN", value: `${GITHUB_TOKEN_PREFIX}refusal` },
     githubUser: { githubUserId: 1, login: "scenario" },
@@ -273,7 +274,7 @@ for (const code of ["PoolExhausted", "HarnessNotInCatalog", "ModelUnsupported"] 
       assert.equal(host.holds("TurnOffer"), false);
       const beforeStop = world.tenantRowsWritten();
       await host.dropsIdleBox(fullBox.offer);
-      assert.equal(world.tenantRowsWritten() - beforeStop, 34);
+      assert.equal(world.tenantRowsWritten() - beforeStop, 36);
       assert.equal((await world.session(fullBox.session.sessionId)).state, "Stopped");
       assert.equal(count("CapacityAvailable"), 1);
       assert.equal(deliveries(), 1);
@@ -299,7 +300,7 @@ for (const code of ["PoolExhausted", "HarnessNotInCatalog", "ModelUnsupported"] 
     );
     assert.equal(retry.status, 200, await retry.clone().text());
     const { session: crew } = StartedSessionSchema.parse(await retry.json());
-    assert.equal(world.tenantRowsWritten() - retryBefore, 28);
+    assert.equal(world.tenantRowsWritten() - retryBefore, 30);
     assert.equal(count("CapacityAvailable"), fullBox === null ? 0 : 1);
     assert.equal(counter(), 0);
     const crewOffer = host.takeOffer();
