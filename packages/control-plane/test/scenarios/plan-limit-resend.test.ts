@@ -339,6 +339,7 @@ test("refused resends record each refusal once with the caller that started or s
   );
   await world.call("removeSecretMember", {
     tenantId: TENANT_ID,
+    caller: { kind: "Person", principalId: PRINCIPAL_ID },
     secretSetId,
     name: "ANTHROPIC_API_KEY",
     now: Date.now(),

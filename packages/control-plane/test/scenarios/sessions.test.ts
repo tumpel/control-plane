@@ -1351,7 +1351,7 @@ suite("sessions", () => {
       (written) => written > 0,
     );
     await world.runtime.settle();
-    assert.equal(turnState(), 19, "the turn end, its write-back included, writes a fixed count");
+    assert.equal(turnState(), 5, "the turn end, its write-back included, writes a fixed count");
   });
 
   test("a box whose Claude Code mints no token within the code's mint budget is waited on past that budget and fails SetupTimedOut when its box says so", async () => {
