@@ -99,6 +99,27 @@ test("a follow-up to an Idle session that two heartbeats leave out is offered ag
   assert.equal((await world.turn(lost.turnId)).state, "Running");
 });
 
+test("a turn placed on a new box that two heartbeats leave out goes back to Stopped though the host still names its session", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await quietHost(world);
+  const session = await world.startSession({ prompt: "start work", tags: [] });
+  const first = host.takeOffer();
+  await host.claims(first);
+  await host.finishes(first);
+  await host.dropsIdleBox(first);
+  assert.equal((await world.session(session.sessionId)).state, "Stopped");
+  await world.sendTurn(session.sessionId, "resume on a new box");
+  const lost = host.takeOffer();
+  assert.notEqual(lost.boxId, first.boxId);
+
+  await host.beats({ heldTurnIds: [], heldSessionIds: [session.sessionId] });
+  await host.beats({ heldTurnIds: [], heldSessionIds: [session.sessionId] });
+  const again = host.takeOffer();
+  assert.equal(again.turnId, lost.turnId);
+  assert.notEqual(again.boxId, lost.boxId);
+});
+
 test("an unacknowledged offer stays Offered until two heartbeats leave it out after acknowledgment, then is offered again", async (t) => {
   const world = await World.open();
   t.after(() => world.close());

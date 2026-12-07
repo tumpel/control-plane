@@ -285,6 +285,7 @@ type UnheldTurnRow = {
   state: string;
   offer_sent: number;
   unheld_heartbeats: number;
+  warm: number;
 };
 
 type SessionRow = {
@@ -2169,7 +2170,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private unheldTurns(hostId: string, heldTurnIds: string[]): UnheldTurnRow[] {
     return this.ctx.storage.sql
       .exec<UnheldTurnRow>(
-        `SELECT turn_id, session_id, host_id, box_id, state, offer_sent, unheld_heartbeats FROM turns
+        `SELECT turn_id, session_id, host_id, box_id, state, offer_sent, unheld_heartbeats,
+          EXISTS (SELECT 1 FROM turns e WHERE e.session_id = turns.session_id AND e.box_id = turns.box_id
+            AND (e.created_at, e.rowid) < (turns.created_at, turns.rowid)) AS warm
+        FROM turns
         WHERE host_id = ? AND state IN ('Offered', 'Running')
           AND turn_id NOT IN (SELECT value FROM json_each(?))
           AND turn_id NOT IN (SELECT turn_id FROM snapshot_requests)`,
@@ -2202,7 +2206,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     for (const turn of this.unheldTurns(hostId, heldTurnIds)) {
       if (turn.state === "Running") dropped.push(turn.turn_id);
       else if (turn.unheld_heartbeats === 1) {
-        const previous = heldSessionIds.includes(turn.session_id) ? "Idle" : "Stopped";
+        const previous = turn.warm === 1 && heldSessionIds.includes(turn.session_id) ? "Idle" : "Stopped";
         requeued = this.requeue(turn.turn_id, turn, previous) || requeued;
       } else if (turn.offer_sent === 1)
         sql.exec("UPDATE turns SET unheld_heartbeats = 1 WHERE turn_id = ?", turn.turn_id);
