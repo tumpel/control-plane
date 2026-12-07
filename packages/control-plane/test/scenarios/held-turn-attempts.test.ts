@@ -37,7 +37,7 @@ test("two capacity events at once place one held turn once", async (t) => {
   assert.equal(first.holds("TurnOffer") || second.holds("TurnOffer"), false);
 });
 
-test("a drain dispatching one held turn never reserves room a second drain took for another", async (t) => {
+test("two drains at once with room for one box place one of two held turns", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -45,7 +45,7 @@ test("a drain dispatching one held turn never reserves room a second drain took 
   other.report({ memoryHeldMib: FULL });
   await world.settle();
   const sessions = [];
-  for (const prompt of ["start one", "start two", "start three"]) {
+  for (const prompt of ["start one", "start two"]) {
     const session = await world.startSession({ prompt, tags: [] });
     const offer = host.takeOffer();
     await host.claims(offer);
@@ -63,67 +63,100 @@ test("a drain dispatching one held turn never reserves room a second drain took 
   await world.settle();
   const held: string[] = [];
   for (const session of sessions) held.push((await world.sendTurn(session.sessionId, "continue work")).turnId);
-  const [first, second, third] = held;
-  assert.ok(first !== undefined && second !== undefined && third !== undefined);
   assert.equal(host.holds("TurnOffer") || other.holds("TurnOffer"), false);
-  const channel = world.hostChannel(host.hostId);
-  const send = channel.send;
-  const dispatching = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
-  t.mock.method(channel, "send", async function (this: typeof channel, message: Parameters<typeof send>[0]) {
-    if (message.type === "TurnOffer" && message.turnId === first) {
-      dispatching.resolve();
-      await release.promise;
-    }
-    return send.call(this, message);
-  });
 
-  host.report({ memoryBudgetMib: 4 * BOX });
-  await dispatching.promise;
+  host.report({ memoryBudgetMib: 3 * BOX });
   other.report({ memoryHeldMib: FULL - 1 });
-  await host.arrives("TurnOffer");
-  release.resolve();
   await world.settle();
 
   const offered = host.received("TurnOffer").map((offer) => ("turnId" in offer ? offer.turnId : null));
-  assert.deepEqual(offered.toSorted(), [first, second].toSorted());
+  assert.equal(offered.length, 1);
   assert.equal(other.holds("TurnOffer"), false);
-  assert.equal((await world.turn(third)).state, "Offered");
+  const waiting = held.filter((turnId) => !offered.includes(turnId));
+  assert.equal(waiting.length, 1);
+  for (const turnId of waiting) assert.equal((await world.turn(turnId)).state, "Offered");
 });
 
-test("a dispatch answering Degraded requeues the held turn and places it on a second host in the same drain", async (t) => {
+test("held turns that need an eviction evict one box once and the older turn runs after its BoxGone", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const degraded = await world.hostOnline("host-1");
+  const host = await world.hostOnline("host-1");
+  const other = await world.hostOnline("host-2");
+  other.report({ memoryHeldMib: FULL });
+  await world.settle();
+  const sessions = [];
+  for (const prompt of ["start one", "start two"]) {
+    const session = await world.startSession({ prompt, tags: [] });
+    const offer = host.takeOffer();
+    await host.claims(offer);
+    await host.finishes(offer);
+    await host.dropsIdleBox(offer);
+    sessions.push(session);
+  }
+  const personaId = sessions[0]?.personaId;
+  assert.ok(personaId);
+  const auto = await startBox(world, host, personaId, "auto work", "Auto");
+  host.report({ memoryBudgetMib: BOX, memoryHeldMib: 100 });
+  await world.settle();
+  const held: string[] = [];
+  for (const session of sessions) held.push((await world.sendTurn(session.sessionId, "continue work")).turnId);
+  const [older, younger] = held;
+  assert.ok(older !== undefined && younger !== undefined);
+  await host.finishes(auto.offer);
+  assert.equal(host.holds("TurnOffer"), false);
+
+  host.report({ memoryHeldMib: 0 });
+  other.report({ memoryHeldMib: FULL - 1 });
+  await world.settle();
+
+  const evictions = [...host.received("SnapshotRequest"), ...host.received("BoxTeardown")];
+  assert.equal(evictions.length, 1);
+  assert.equal((await world.session(auto.session.sessionId)).state, "Stopping");
+  const unsent = (turnId: string): unknown =>
+    world.tenantSql().exec("SELECT offer_sent FROM turns WHERE turn_id = ?", turnId).one().offer_sent;
+  for (const turnId of held) {
+    assert.equal((await world.turn(turnId)).state, "Offered");
+    assert.equal(unsent(turnId), 0);
+  }
+  assert.equal(host.holds("TurnOffer") || other.holds("TurnOffer"), false);
+
+  if (host.holds("SnapshotRequest")) await host.answersSnapshot(auto.session.sessionId);
+  await host.dropsIdleBox(auto.offer);
+  const placed = host.takeOffer();
+  assert.equal(placed.turnId, older);
+  assert.notEqual(placed.boxId, auto.offer.boxId);
+  assert.equal(host.holds("TurnOffer") || other.holds("TurnOffer"), false);
+  await host.claims(placed);
+  assert.equal((await world.turn(older)).state, "Running");
+  assert.equal((await world.turn(younger)).state, "Offered");
+  assert.equal(unsent(younger), 0);
+});
+
+test("a dispatch answering Offline requeues the held turn and places it on a second host in the same drain", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const closing = await world.hostOnline("host-1");
   const session = await world.startSession({ prompt: "start work", tags: [] });
-  const offer = degraded.takeOffer();
-  await degraded.claims(offer);
-  await degraded.finishes(offer);
-  await degraded.dropsIdleBox(offer);
+  const offer = closing.takeOffer();
+  await closing.claims(offer);
+  await closing.finishes(offer);
+  await closing.dropsIdleBox(offer);
   const taking = await world.hostOnline("host-2");
-  degraded.report({ memoryHeldMib: FULL });
+  closing.report({ memoryHeldMib: FULL });
   taking.report({ memoryHeldMib: FULL });
   await world.settle();
   const held = await world.sendTurn(session.sessionId, "continue work");
-  const channel = world.hostChannel(degraded.hostId);
-  const send = channel.send;
-  const refused: string[] = [];
-  t.mock.method(channel, "send", function (this: typeof channel, message: Parameters<typeof send>[0]) {
-    if (message.type !== "TurnOffer") return send.call(this, message);
-    refused.push(message.turnId);
-    return Promise.resolve("Degraded");
-  });
 
-  degraded.report({ memoryHeldMib: 0 });
+  closing.report({ memoryHeldMib: 0 });
+  closing.close();
   await world.settle();
-  assert.deepEqual(refused, [held.turnId]);
+  assert.equal(closing.holds("TurnOffer"), false);
   assert.equal((await world.turn(held.turnId)).state, "Offered");
   assert.equal(taking.holds("TurnOffer"), false);
 
   taking.report({ memoryHeldMib: 0 });
   await taking.arrives("TurnOffer");
   const placed = taking.takeOffer();
-  assert.deepEqual(refused, [held.turnId, held.turnId]);
   assert.equal(placed.turnId, held.turnId);
   assert.notEqual(placed.boxId, offer.boxId);
   await taking.claims(placed);

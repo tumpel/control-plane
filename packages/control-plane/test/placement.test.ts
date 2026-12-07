@@ -223,6 +223,7 @@ const heldBox = (sessionId: string, hostId: string, evictable: boolean, lastTurn
   sessionId,
   hostId,
   evictable,
+  stopping: false,
   lastTurnEndedAt,
   ...BOX,
 });
