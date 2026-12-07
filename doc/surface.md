@@ -15,6 +15,8 @@ session; `session get` also prints the session's stop failures.
 
 `Sessions_start` and `tumpel_session_start` accept an optional `spineItem`. It must be an HTTPS URI with no user info and at most 2,048 bytes. The harness receives it as `RECALL_SPINE_ITEM` on every turn in the session.
 
+Persona reads list every bound set in `secretSetIds`. The legacy `secretSetId` gives the first set by name. A persona with several sets requires `secretSetIds` when changing the list. Tenant config accepts `secretSetNames` and accepts the legacy `secretSetName` for one-set personas.
+
 `tumpel_secret_set_create` and `_update` take key names and `valueFrom.env` names only and write
 nothing: the server cannot read your environment, so they return the config entry for
 `tumpel config apply`, which writes the values.
@@ -188,3 +190,9 @@ Allowlist: operations that are not tenant operations, with no tool or command:
 - `PushSubscriptions_create`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
 - `PushSubscriptions_delete`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
 - `PushSubscriptions_list`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
+- `Tools_create`: tool management of #236: served from task 4, CLI in task 7.
+- `Tools_createVersion`: tool management of #236: served from task 4, CLI in task 7.
+- `Tools_get`: tool management of #236: served from task 4, CLI in task 7.
+- `Tools_list`: tool management of #236: served from task 4, CLI in task 7.
+- `Tools_listVersions`: tool management of #236: served from task 4, CLI in task 7.
+- `Tools_patch`: tool management of #236: served from task 4, CLI in task 7.

@@ -311,6 +311,46 @@ test("a failure recorded before this change, with a draft and no pack list, has 
   assert.notEqual(await world.store.head(packKey(held)), null, "the failure's draft keeps its pack");
 });
 
+test("a refused snapshot released while a cleanup run lists its draft parts does not fail the run", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const other = await startsStored(world, host, "another tree", tree(10, "other"));
+  const session = await world.startSession({ prompt: "build the released tree", tags: [] });
+  const offer = host.takeOffer();
+  await host.claims(offer);
+  await host.completes(offer);
+  const refused = snapshotAsked(host, session.sessionId);
+  const base = sha256("released pack");
+  await host.says({
+    type: "SnapshotPacks",
+    snapshotId: refused.snapshotId,
+    part: 1,
+    packs: [{ packDigest: base, sizeBytes: CHUNK_BYTES }],
+    chunks: [{ digest: sha256("released chunk"), packDigest: base, offset: 0, length: CHUNK_BYTES }],
+    reusedPackDigests: [],
+  });
+  await host.says({ type: "SnapshotDone", snapshotId: refused.snapshotId, uploadedBytes: CHUNK_BYTES, chunkCount: 1 });
+  await world.tick(61 * MINUTE_MS);
+  await archives(world, other.sessionId);
+  await world.tick(10 * MINUTE_MS);
+  const list = world.store.list.bind(world.store);
+  const released: string[] = [];
+  t.mock.method(world.store, "list", async (options: Parameters<typeof list>[0]) => {
+    const listed = await list(options);
+    if (options?.prefix === `${refused.storageKey}.draft/` && released.length === 0) {
+      released.push(...listed.objects.map(({ key }) => key));
+      await world.store.delete(released);
+    }
+    return listed;
+  });
+  const steps = await cleanupSteps(world);
+
+  assert.ok(steps > 0, "the archive runs a cleanup");
+  assert.deepEqual(released, [`${refused.storageKey}.draft/00001`], "the run lists the part that goes");
+  assert.equal(await world.tenantStorage(TENANT_ID).getAlarm(), null, "the run completes");
+});
+
 test("an idle session whose last snapshot was refused does not stop cleanup: a run deletes an old orphan and keeps the refused snapshot's packs", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
@@ -423,6 +463,7 @@ test("a pack an open upload names and writes again between the sweep's draft mar
   const presigned: string[] = [];
   t.mock.method(world.store, "list", async (options: Parameters<typeof list>[0]) => {
     const listed = await list(options);
+    if (options?.prefix !== `${TENANT_ID}/packs/`) return listed;
     const answer = PackUploadsSchema.parse(
       await host.says({
         type: "SnapshotPacks",
@@ -574,21 +615,19 @@ test("a draft that grows past 256 KiB between the sweep's draft mark and its del
       Date.now(),
       live.storageKey,
     );
-  await world.store.put(
-    `${storageKey}.draft`,
-    JSON.stringify({ lastPart: 1, packs: [sha256("first pack")], reused: [] }),
-  );
+  await world.store.put(`${storageKey}.draft/00001`, JSON.stringify({ packs: [sha256("first pack")], reused: [] }));
   await archives(world, archived.sessionId);
   await world.tick(10 * MINUTE_MS);
   await world.restartTenant();
   const list = world.store.list.bind(world.store);
   let lists = 0;
   t.mock.method(world.store, "list", async (options: Parameters<typeof list>[0]) => {
+    if (options?.prefix !== `${TENANT_ID}/packs/`) return list(options);
     lists += 1;
     if (lists === 1) {
-      const draft = JSON.stringify({ lastPart: 2, packs: grown, reused: [] });
+      const draft = JSON.stringify({ packs: grown, reused: [] });
       assert.ok(Buffer.byteLength(draft) > 256 * 1024);
-      await world.store.put(`${storageKey}.draft`, draft);
+      await world.store.put(`${storageKey}.draft/00001`, draft);
     }
     return list(options);
   });

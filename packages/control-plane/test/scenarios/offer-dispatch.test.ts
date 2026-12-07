@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { CreateSecretSetResultSchema, ListPersonasResultSchema, PatchPersonaResultSchema } from "@tumpel/schemas";
+import { TOOLS_CHANNEL_PROTOCOL } from "../../src/channel/protocol.ts";
 import { installApp } from "./harness/github.ts";
-import { TENANT_ID, World } from "./harness/world.ts";
+import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
 
 test("an unacked offer is resent with the secret set used to build each grant", async (t) => {
   const world = await World.open();
@@ -28,6 +29,7 @@ test("an unacked offer is resent with the secret set used to build each grant", 
   const { written } = CreateSecretSetResultSchema.parse(
     await world.call("createSecretSet", {
       tenantId: TENANT_ID,
+      caller: { kind: "Person", principalId: PRINCIPAL_ID },
       secretSet: {
         name: "replacement",
         secrets: [{ kind: "ApiKey", name: keyName, provider: "Anthropic", value: replacementKey }],
@@ -41,8 +43,10 @@ test("an unacked offer is resent with the secret set used to build each grant", 
   const patched = PatchPersonaResultSchema.parse(
     await world.call("patchPersona", {
       tenantId: TENANT_ID,
+      caller: { kind: "Person", principalId: PRINCIPAL_ID },
       personaId: persona.personaId,
       patch: { secretSetId },
+      role: "Owner",
       now: Date.now(),
     }),
   );
@@ -162,4 +166,26 @@ test("a handed-over turn survives heartbeats while dispatch waits for a GitHub t
   assert.equal(offer.turnId, original.turnId);
   await other.claims(offer);
   assert.equal((await world.turn(original.turnId)).state, "Running");
+});
+
+test("an offer on the tools channel carries an empty tools list, and its resend on 48 carries no tools field", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  await installApp(world.db, TENANT_ID, "acme");
+  const tools = await world.online(world.owner, "tools", { protocolVersion: TOOLS_CHANNEL_PROTOCOL });
+  tools.quiet();
+
+  await world.startSession({ prompt: "run with no tools", tags: [] });
+  const offer = await tools.next("TurnOffer");
+  assert.deepEqual(offer.tools, []);
+  const carried = tools.carried();
+  await tools.closesSocket();
+
+  const older = await world.reconnect(tools, {
+    protocolVersion: TOOLS_CHANNEL_PROTOCOL - 1,
+    carried: { ...carried, received: carried.received - 1 },
+  });
+  older.quiet();
+  const resent = await older.next("TurnOffer");
+  assert.equal(resent.turnId, offer.turnId, "the supervisor on 48 fails on an offer that carries tools");
 });

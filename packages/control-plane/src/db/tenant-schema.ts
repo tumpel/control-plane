@@ -99,6 +99,16 @@ export const connectorNames = sqliteTable(
   (table) => [unique().on(table.name)],
 );
 
+export const credentialHandoverHolders = sqliteTable("credential_handover_holders", {
+  credentialHandoverId: text("credential_handover_id")
+    .notNull()
+    .primaryKey()
+    .references((): AnySQLiteColumn => credentialHandovers.credentialHandoverId, { onDelete: "cascade" }),
+  secretSetId: text("secret_set_id").notNull(),
+  memberName: text("member_name").notNull(),
+  memberUpdatedAt: integer("member_updated_at").notNull(),
+});
+
 export const credentialHandovers = sqliteTable(
   "credential_handovers",
   {
@@ -268,6 +278,34 @@ export const personaFiles = sqliteTable(
   (table) => [primaryKey({ columns: [table.personaId, table.path] })],
 );
 
+export const personaSecretSets = sqliteTable(
+  "persona_secret_sets",
+  {
+    personaId: text("persona_id")
+      .notNull()
+      .references((): AnySQLiteColumn => personas.personaId, { onDelete: "cascade" }),
+    secretSetId: text("secret_set_id")
+      .notNull()
+      .references((): AnySQLiteColumn => secretSets.secretSetId),
+  },
+  (table) => [
+    primaryKey({ columns: [table.personaId, table.secretSetId] }),
+    index("persona_secret_sets_by_set").on(table.secretSetId, table.personaId),
+  ],
+);
+
+export const personaTools = sqliteTable(
+  "persona_tools",
+  {
+    personaId: text("persona_id")
+      .notNull()
+      .references((): AnySQLiteColumn => personas.personaId, { onDelete: "cascade" }),
+    position: integer("position").notNull(),
+    toolId: text("tool_id").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.personaId, table.position] }), unique().on(table.personaId, table.toolId)],
+);
+
 export const personas = sqliteTable(
   "personas",
   {
@@ -275,9 +313,6 @@ export const personas = sqliteTable(
     tenantId: text("tenant_id").notNull(),
     name: text("name").notNull(),
     harness: text("harness").notNull(),
-    secretSetId: text("secret_set_id")
-      .notNull()
-      .references((): AnySQLiteColumn => secretSets.secretSetId),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
     boxDiskMib: integer("box_disk_mib").notNull().default(sql`32768`),
@@ -285,7 +320,7 @@ export const personas = sqliteTable(
     boxRetention: text("box_retention").notNull().default(sql`'Auto'`),
     tumpelMcp: integer("tumpel_mcp").notNull().default(sql`0`),
   },
-  (table) => [index("personas_secret_set").on(table.secretSetId), uniqueIndex("personas_name").on(table.name)],
+  (table) => [uniqueIndex("personas_name").on(table.name)],
 );
 
 export const prebuildFailures = sqliteTable("prebuild_failures", {
@@ -372,6 +407,35 @@ export const pushSubscriptions = sqliteTable(
     index("push_subscriptions_principal").on(table.principalId, table.createdAt, table.pushSubscriptionId),
     unique().on(table.endpoint),
   ],
+);
+
+export const queuedStartSends = sqliteTable(
+  "queued_start_sends",
+  {
+    turnId: text("turn_id").primaryKey(),
+    sessionId: text("session_id")
+      .notNull()
+      .references((): AnySQLiteColumn => queuedStarts.sessionId, { onDelete: "cascade" }),
+    send: text("send").notNull(),
+    caller: text("caller").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [index("queued_start_sends_session").on(table.sessionId, table.createdAt)],
+);
+
+export const queuedStarts = sqliteTable(
+  "queued_starts",
+  {
+    sessionId: text("session_id").primaryKey(),
+    turnId: text("turn_id").notNull(),
+    input: text("input").notNull(),
+    boxDiskMib: integer("box_disk_mib").notNull(),
+    createdAt: integer("created_at").notNull(),
+    failureReason: text("failure_reason"),
+    failureDetail: text("failure_detail"),
+    failedAt: text("failed_at"),
+  },
+  (table) => [unique().on(table.turnId)],
 );
 
 export const secretCredentials = sqliteTable(

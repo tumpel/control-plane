@@ -355,7 +355,6 @@ export abstract class TenantSubscriptions extends TenantSessions {
     this.releaseRoom(hostId, "PoolExhausted");
     await this.releaseRooms(tenantId);
     await this.roomAvailable(tenantId, hostId, false);
-    this.due = null;
   }
 
   private async releaseRooms(tenantId: string): Promise<void> {
@@ -430,19 +429,18 @@ export abstract class TenantSubscriptions extends TenantSessions {
     launch: Launch | null,
     now: number,
   ): void {
-    this.ctx.storage.transactionSync(() =>
-      this.routeRefusal(this.appendEvent(event, now), event.refusal.code, launch, now),
-    );
+    this.ctx.storage.transactionSync(() => this.routeRefusal(this.appendEvent(event, now), event, launch, now));
   }
 
   private routeRefusal(
     eventId: number,
-    code: Extract<NewTenantEvent, { event: "StartRefused" }>["refusal"]["code"],
+    { operation, refusal: { code } }: Extract<NewTenantEvent, { event: "StartRefused" }>,
     launch: Launch | null,
     now: number,
   ): void {
     const room =
-      code === "PoolExhausted" || code === "NoHostAvailable" || code === "HostDegraded" || code === "HostOffline";
+      operation === "Send" &&
+      (code === "PoolExhausted" || code === "NoHostAvailable" || code === "HostDegraded" || code === "HostOffline");
     if (room && launch === null) throw new Error(`a ${code} refusal reached routing without the launch it refused`);
     const db = durableDb(this.ctx.storage, {});
     const recipients = db.all<{ subscription_id: string; active: number; listed: number; wait: number }>(

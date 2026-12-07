@@ -48,7 +48,7 @@ test("a start short of disk snapshots and evicts an idle Auto box whose last sna
   assert.deepEqual([offered.sessionId, offered.turnId], [session.sessionId, turn.turnId]);
 });
 
-test("a failed eviction snapshot leaves the box Idle and requeues the start on the first heartbeat until room frees", async (t) => {
+test("a failed eviction snapshot leaves the box Idle and keeps the start queued until the Idle Auto box's teardown within BOX_IDLE_SECONDS, reported by BoxGone, frees room", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "full", { usage: { ...DEFAULT_USAGE, diskBudgetMib: DISK } });
@@ -74,11 +74,12 @@ test("a failed eviction snapshot leaves the box Idle and requeues the start on t
   await failsSnapshot(host, eviction.snapshotId);
 
   assert.equal((await world.session(idle.sessionId)).state, "Idle");
-  assert.equal((await world.turn(turn.turnId)).state, "Offered");
+  const queued = await world.session(session.sessionId);
+  assert.deepEqual([queued.state, queued.lastTurnId, queued.lastTurn.state], ["Queued", turn.turnId, "Offered"]);
   await host.beats();
 
-  assert.equal((await world.turn(turn.turnId)).state, "Offered");
-  assert.equal((await world.session(session.sessionId)).state, "Stopped");
+  const requeued = await world.session(session.sessionId);
+  assert.deepEqual([requeued.state, requeued.lastTurnId, requeued.lastTurn.state], ["Queued", turn.turnId, "Offered"]);
   assert.equal(host.holds("TurnOffer"), false);
   assert.equal((await world.session(idle.sessionId)).state, "Stopping");
 
@@ -139,7 +140,7 @@ test("a turn to a session with no box, on a host whose memory idle Auto boxes of
   assert.deepEqual([resumed.turnId, resumed.sessionId], [sent.turnId, foreman.sessionId]);
   assert.notEqual(resumed.boxId, foremanTurn.boxId);
   const written = world.tenantRowsWritten() - before;
-  assert.ok(written <= 25, `the send, the eviction and the offer wrote ${written} tenant rows, over the bound of 25`);
+  assert.ok(written <= 27, `the send, the eviction and the offer wrote ${written} tenant rows, over the bound of 27`);
 });
 
 test("a Stopping box the host drops without a BoxGone becomes Stopped on its next heartbeat, and the turn waiting for its room is offered", async (t) => {

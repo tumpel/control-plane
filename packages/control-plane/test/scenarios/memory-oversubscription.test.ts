@@ -5,6 +5,8 @@ import {
   PersonaSchema,
   ProblemSchema,
   SecretSetSchema,
+  StartedSessionSchema,
+  StartSessionResultSchema,
   TenantEventSchema,
   TurnSchema,
 } from "@tumpel/schemas";
@@ -67,6 +69,8 @@ const gateFirstRelease = (t: TestContext, world: World) => {
   return { reached: reached.promise, open: gate.resolve };
 };
 
+const HOST_READ = 'from "hosts" where ("hosts"."tenant_id" = ? and "hosts"."host_id" = ?)';
+
 const gateFirstHostEntry = (t: TestContext, world: World, caller: RegExp) => {
   const reached = withResolvers();
   const gate = withResolvers();
@@ -74,8 +78,7 @@ const gateFirstHostEntry = (t: TestContext, world: World, caller: RegExp) => {
   let gated = false;
   t.mock.method(world.db, "prepare", (query: string) => {
     const statement = prepare(query);
-    if (gated || !query.includes('from "hosts" where ("hosts"."tenant_id" = ? and "hosts"."host_id" = ?)'))
-      return statement;
+    if (gated || !query.includes(HOST_READ)) return statement;
     if (!caller.test(new Error().stack ?? "")) return statement;
     gated = true;
     const raw = statement.raw.bind(statement);
@@ -85,6 +88,22 @@ const gateFirstHostEntry = (t: TestContext, world: World, caller: RegExp) => {
       return raw();
     };
     return statement;
+  });
+  return { reached: reached.promise, open: gate.resolve };
+};
+
+const gateFirstDrain = (t: TestContext, world: World) => {
+  const reached = withResolvers();
+  const gate = withResolvers();
+  const tenant = world.tenantRpc() as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+  const drainReads = tenant.drainReads as (...args: unknown[]) => Promise<unknown>;
+  let gated = false;
+  t.mock.method(tenant, "drainReads", function (this: unknown, ...args: unknown[]) {
+    const reads = drainReads.apply(this, args);
+    if (gated) return reads;
+    gated = true;
+    reached.resolve();
+    return gate.promise.then(() => reads);
   });
   return { reached: reached.promise, open: gate.resolve };
 };
@@ -110,7 +129,7 @@ const patchRequest = (world: World, hostId: string, memoryOversubscriptionPercen
     body: JSON.stringify({ memoryOversubscriptionPercent }),
   });
 
-const heldOnFullHost = async (t: TestContext, percent: number, memoryHeldMib: number) => {
+const heldOnFullHost = async (t: TestContext, percent: number, memoryHeldMib: number, crew = false) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", { protocolVersion: 43 });
@@ -125,6 +144,11 @@ const heldOnFullHost = async (t: TestContext, percent: number, memoryHeldMib: nu
   const worker = await startBox(world, host, personaId, "start work", "Auto");
   await host.finishes(worker.offer);
   await host.dropsIdleBox(worker.offer);
+  const cold = crew ? await startBox(world, host, personaId, "wait for room", "Auto", ["crew:x"]) : null;
+  if (cold !== null) {
+    await host.finishes(cold.offer);
+    await host.dropsIdleBox(cold.offer);
+  }
   host.report({ memoryHeldMib });
   await world.settle();
   const sent = await world.fetch(
@@ -136,7 +160,7 @@ const heldOnFullHost = async (t: TestContext, percent: number, memoryHeldMib: nu
   assert.equal(sent.status, 200, await sent.clone().text());
   const held = TurnSchema.parse(await sent.json());
   assert.equal(host.holds("TurnOffer"), false);
-  return { world, host, personaId, held, worker };
+  return { world, host, personaId, held, worker, cold };
 };
 
 test("a v43 host admits a 4096 MiB box with 34816 of 36130 MiB held", async (t) => {
@@ -145,38 +169,33 @@ test("a v43 host admits a 4096 MiB box with 34816 of 36130 MiB held", async (t) 
   assert.equal(host.takeOffer().boxMemoryMib, 4096);
 });
 
-test("a v42 host refuses a 4096 MiB box with 34816 of 36130 MiB held against its bare budget", async (t) => {
-  const { started } = await startOnHeldHost(t, 42);
-  assert.equal(started.status, 409);
-  const problem = ProblemSchema.parse(await started.json());
-  assert.equal(problem.code, "PoolExhausted");
-  assert.match(
-    problem.detail,
-    /host-1 has a box memory reservation limit of 36130 MiB, its reported memory budget, its boxes reserve 34816 MiB of it, and the persona's boxes need 4096 MiB/,
-  );
+test("a v42 host queues a 4096 MiB box with 34816 of 36130 MiB held against its bare budget", async (t) => {
+  const { host, started } = await startOnHeldHost(t, 42);
+  assert.equal(started.status, 200, await started.clone().text());
+  assert.equal(StartedSessionSchema.parse(await started.json()).session.state, "Queued");
+  assert.equal(host.holds("TurnOffer"), false);
 });
 
-test("a disk percentage raise appends nothing, and only a raise of a v43 host's memory percentage appends CapacityAvailable and offers the held turn", async (t) => {
-  const { world, host, personaId, held, worker } = await heldOnFullHost(t, 10, 33000);
+test("a disk percentage raise appends nothing, and only a raise of a v43 host's memory percentage appends CapacityAvailable and offers the held turn at the next unchanged heartbeat", async (t) => {
+  const { world, host, held, worker, cold } = await heldOnFullHost(t, 10, 33000, true);
+  assert.ok(cold);
   await world.subscribe(worker.session, {
     prompt: "Continue the work",
     goal: "Land the work",
     events: ["StartRefused", "CapacityAvailable"],
     crewTags: ["crew:x"],
   });
+  host.report({ memoryAvailableMib: 4095 });
+  await world.settle();
   const refused = await world.fetch(
     world.owner,
     "POST",
-    "/v1/sessions",
-    JSON.stringify({
-      personaId,
-      repository: "https://github.com/acme/app",
-      model: "opus",
-      prompt: "build part two",
-      tags: ["crew:x"],
-    }),
+    `/v1/sessions/${cold.session.sessionId}/turns`,
+    JSON.stringify({ prompt: "build part two" }),
   );
   assert.equal(ProblemSchema.parse(await refused.json()).code, "PoolExhausted");
+  host.report({ memoryAvailableMib: DEFAULT_USAGE.memoryAvailableMib });
+  await world.settle();
   const patch = (memoryOversubscriptionPercent: number) =>
     world.fetch(world.owner, "PATCH", `/v1/hosts/${host.hostId}`, JSON.stringify({ memoryOversubscriptionPercent }));
   const signals = async () => {
@@ -198,11 +217,15 @@ test("a disk percentage raise appends nothing, and only a raise of a v43 host's 
   assert.equal(host.holds("TurnOffer"), false);
 
   assert.equal((await patchDisk(150)).status, 200);
+  await host.beats();
+  await host.beats();
   assert.deepEqual(await signals(), []);
   assert.equal(host.holds("TurnOffer"), false);
 
   assert.equal((await patch(25)).status, 200);
   assert.deepEqual(await signals(), [{ hostId: host.hostId, code: "PoolExhausted" }]);
+  assert.equal(host.holds("TurnOffer"), false);
+  await host.beats();
   assert.equal(host.takeOffer().turnId, held.turnId);
 });
 
@@ -223,7 +246,7 @@ test("a percentage decrease committed while a held turn's placement reads the re
   assert.equal(TurnSchema.parse(await read.json()).state, "Offered");
 });
 
-test("a heartbeat and a raise racing for one turn waiting on an eviction send it one TurnOffer", async (t) => {
+test("a heartbeat and a later start's drain racing for one queued start waiting on an eviction send it one TurnOffer", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const usage = { ...DEFAULT_USAGE, memoryBudgetMib: 4000 };
@@ -246,9 +269,9 @@ test("a heartbeat and a raise racing for one turn waiting on an eviction send it
   await host.dropsIdleBox(idle);
   assert.equal(host.holds("TurnOffer"), false);
 
-  const entry = gateFirstHostEntry(t, world, /\.offerRoomed \(/);
+  const entry = gateFirstDrain(t, world);
   const offered = arrives(t, host, "TurnOffer");
-  const raised = patchRequest(world, host.hostId, 25);
+  const later = world.tryStartSession({ prompt: "start after it", tags: [] });
   try {
     await entry.reached;
     host.report({ memoryHeldMib: 0 });
@@ -256,7 +279,8 @@ test("a heartbeat and a raise racing for one turn waiting on an eviction send it
   } finally {
     entry.open();
   }
-  assert.equal((await raised).status, 200);
+  const { started } = StartSessionResultSchema.parse(await later);
+  assert.equal(started.kind === "Started" && started.started.session.state, "Queued");
   await world.settle();
   assert.deepEqual(
     host.received("TurnOffer").map((offer) => offer.type === "TurnOffer" && offer.sessionId),

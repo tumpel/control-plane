@@ -91,6 +91,7 @@ const DISCOVERY = "OAuth and OpenID discovery document a client reads before it 
 const DEVICE_WIRE = "device-code wire the CLI signs in with before it holds a token";
 const RELEASE_DOWNLOAD = "release download the installer and the supervisor fetch without sign-in";
 const DELIVERY_CHANNEL = "delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19";
+const TOOLS_LATER = "tool management of #236: served from task 4, CLI in task 7";
 
 const ALLOWLIST = {
   DeviceFlow_approve: BROWSER_ONLY,
@@ -127,6 +128,12 @@ const ALLOWLIST = {
   PushSubscriptions_create: DELIVERY_CHANNEL,
   PushSubscriptions_delete: DELIVERY_CHANNEL,
   PushSubscriptions_list: DELIVERY_CHANNEL,
+  Tools_create: TOOLS_LATER,
+  Tools_createVersion: TOOLS_LATER,
+  Tools_get: TOOLS_LATER,
+  Tools_list: TOOLS_LATER,
+  Tools_listVersions: TOOLS_LATER,
+  Tools_patch: TOOLS_LATER,
 };
 
 const CLI_ONLY = {
@@ -208,6 +215,8 @@ const render = (rows) =>
     "session; `session get` also prints the session's stop failures.",
     "",
     "`Sessions_start` and `tumpel_session_start` accept an optional `spineItem`. It must be an HTTPS URI with no user info and at most 2,048 bytes. The harness receives it as `RECALL_SPINE_ITEM` on every turn in the session.",
+    "",
+    "Persona reads list every bound set in `secretSetIds`. The legacy `secretSetId` gives the first set by name. A persona with several sets requires `secretSetIds` when changing the list. Tenant config accepts `secretSetNames` and accepts the legacy `secretSetName` for one-set personas.",
     "",
     "`tumpel_secret_set_create` and `_update` take key names and `valueFrom.env` names only and write",
     "nothing: the server cannot read your environment, so they return the config entry for",

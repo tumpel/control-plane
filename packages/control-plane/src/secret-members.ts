@@ -1,13 +1,17 @@
-import type { SecretKey, SecretMember } from "@tumpel/api/credentials";
+import type { SecretMember } from "@tumpel/api/credentials";
 import {
   type ModelProviderSchema,
+  type PersonaPatchChangeSchema,
+  PersonaSecretLimit,
   type SecretMemberUpdateSchema,
   SecretSetCreateSchema,
   SecretSetSchema,
+  type SecretSetUnionRefusedSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
 import { REPOSITORY_TOKEN } from "./github.ts";
 import { issues, type Problem } from "./http.ts";
+import type { TenantResult } from "./tenant-api.ts";
 
 export type MemberRow = {
   name: string;
@@ -19,6 +23,8 @@ export type MemberRow = {
 };
 
 export type UnreadableMember = { kind: "Unreadable"; name: string; detail: string };
+
+type SecretKey = z.infer<typeof SecretSetSchema>["keys"][number];
 
 export type StoredKeys = { kind: "Keys"; keys: SecretKey[] } | UnreadableMember;
 
@@ -35,6 +41,17 @@ export const unreadableSecretSet = (operation: string, unreadable: UnreadableSec
   title: "Stored secret member unreadable",
   detail: `${operation} read member ${unreadable.member} of secret set ${unreadable.name} (${unreadable.secretSetId}), which no longer matches its kind: ${unreadable.detail}`,
   fix: `Write member ${unreadable.member} again, or rewrite secret set ${unreadable.name}`,
+});
+
+export const toolVariableMissing = (
+  refusal: { toolName: string; variableName: string },
+  owner: string,
+  retry: string,
+): Problem => ({
+  code: "ToolVariableMissing",
+  title: "Tool variable missing",
+  detail: `tool ${refusal.toolName} needs variable ${refusal.variableName}, which ${owner} does not hold`,
+  fix: `Add ${refusal.variableName} to that secret set, or remove tool ${refusal.toolName} from the persona, then ${retry}`,
 });
 
 const memberShape = (row: MemberRow): Record<string, unknown> =>
@@ -119,4 +136,67 @@ export const keyPrefixMismatch = (
     };
   }
   return null;
+};
+
+export type PersonaSecretFields = Pick<z.infer<typeof PersonaPatchChangeSchema>, "secretSetId" | "secretSetIds">;
+
+export const secretSetIdsOf = (
+  currentIds: string[],
+  { secretSetId, secretSetIds }: PersonaSecretFields,
+): string[] | "SecretSetIdsRequired" => {
+  if (secretSetIds !== undefined) return secretSetIds;
+  if (secretSetId === undefined) return currentIds;
+  return currentIds.length > 1 ? "SecretSetIdsRequired" : [secretSetId];
+};
+
+export const legacySetsDetail = (personaName: string, setNames: readonly string[]): string =>
+  `Persona "${personaName}" lists ${[...setNames].sort().join(", ")}.`;
+
+export type PersonaSecretRead = TenantResult<"readPersonaSecretKeys">["read"];
+export type SecretSetKeysRead = TenantResult<"readSecretSetKeys">["read"];
+
+export type SecretSetUnionRefused = z.infer<typeof SecretSetUnionRefusedSchema>;
+export type SecretSetBinding = { secretSetId: string; name: string };
+export type HeldMember<T = MemberRow> = { set: SecretSetBinding; row: T };
+export type SecretUnion<T = MemberRow> = { kind: "Resolved"; members: HeldMember<T>[] } | SecretSetUnionRefused;
+
+export const resolveSecretUnion = <T extends { name: string; provider: string | null }>(
+  sets: readonly SecretSetBinding[],
+  membersOf: (set: SecretSetBinding) => readonly T[],
+): SecretUnion<T> => {
+  const names = new Map<string, HeldMember<T>>();
+  const providers = new Map<string, HeldMember<T>>();
+  for (const set of sets) {
+    for (const row of membersOf(set)) {
+      const named = names.get(row.name);
+      if (named !== undefined) {
+        return {
+          kind: "SecretSetUnionRefused",
+          reason: "SecretSetOverlap",
+          detail: `Secret sets "${named.set.name}" and "${set.name}" both hold member "${row.name}".`,
+        };
+      }
+      const provider = row.provider;
+      if (provider !== null) {
+        const held = providers.get(provider);
+        if (held !== undefined) {
+          return {
+            kind: "SecretSetUnionRefused",
+            reason: "SecretSetOverlap",
+            detail: `Secret sets "${held.set.name}" and "${set.name}" both hold a ${provider} credential, "${held.row.name}" and "${row.name}".`,
+          };
+        }
+        providers.set(provider, { set, row });
+      }
+      names.set(row.name, { set, row });
+    }
+  }
+  if (names.size > PersonaSecretLimit.UnionMembers) {
+    return {
+      kind: "SecretSetUnionRefused",
+      reason: "UnionMembersOverLimit",
+      detail: `The persona's secret sets hold ${names.size} members and the limit is ${PersonaSecretLimit.UnionMembers}. The sets are ${sets.map(({ name }) => JSON.stringify(name)).join(", ")}.`,
+    };
+  }
+  return { kind: "Resolved", members: [...names.values()] };
 };

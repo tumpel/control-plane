@@ -10,6 +10,7 @@ import {
   helloBytes,
   type MetricBatch,
   type ReportedUsage,
+  TOOLS_CHANNEL_PROTOCOL,
 } from "../../../src/channel/protocol.ts";
 import { openSocket } from "./server.ts";
 
@@ -272,12 +273,21 @@ export class Supervisor {
 
   private receive(text: string): void {
     try {
-      const envelope = ControlEnvelopeSchema.parse(JSON.parse(text));
+      const envelope = ControlEnvelopeSchema.parse(this.readAsBeforeTools(JSON.parse(text)));
       this.envelopes.push(envelope);
       this.accept(envelope);
     } catch (error) {
       this.broken ??= error instanceof Error ? error : new Error(String(error));
     }
+  }
+
+  private readAsBeforeTools(raw: { type: string; message?: { type: string } }): unknown {
+    if (raw.type !== "Frame" || raw.message?.type !== "TurnOffer") return raw;
+    if (this.welcomedOn === null || this.welcomedOn >= TOOLS_CHANNEL_PROTOCOL) return raw;
+    if (Object.hasOwn(raw.message, "tools")) {
+      throw new Error(`a TurnOffer on channel ${this.welcomedOn} carries tools, which channel 49 added`);
+    }
+    return { ...raw, message: { ...raw.message, tools: [] } };
   }
 
   private accept(envelope: ControlEnvelope): void {
