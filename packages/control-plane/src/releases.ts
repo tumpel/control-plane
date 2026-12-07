@@ -38,7 +38,7 @@ export const kernelKey = (image: ReleaseImage | ReleaseBaseImage): string =>
 
 export const basePrefix = (base: ReleaseBaseImage): string => `images/base/${arch(base.architecture)}`;
 
-export const rootfsKey = (base: ReleaseBaseImage): string => `${basePrefix(base)}/rootfs/${base.rootfsDigest}`;
+export const rootfsKey = (base: ReleaseBaseImage): string => `${basePrefix(base)}/${base.imageDigest}`;
 
 export const layerPrefix = (layer: ReleaseHarnessLayer): string =>
   `layers/${layer.harness}/${layer.harnessVersion}/${arch(layer.architecture)}`;

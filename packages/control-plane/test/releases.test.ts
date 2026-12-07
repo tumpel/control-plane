@@ -63,8 +63,6 @@ const RELEASE: ReleaseManifest = {
       imageDigest: "3".repeat(64),
       kernelDigest: KERNEL,
       manifestDigest: "4".repeat(64),
-      ociDigest: "5".repeat(64),
-      rootfsDigest: "6".repeat(64),
     },
   ],
 };

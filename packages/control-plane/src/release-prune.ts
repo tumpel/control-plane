@@ -11,7 +11,6 @@ import {
   type ReleaseBaseImage,
   type ReleaseHarnessLayer,
   type ReleaseImage,
-  rootfsKey,
 } from "./releases.ts";
 
 export const RELEASES_KEPT = 5;
@@ -75,7 +74,6 @@ const releasedKeys = async (bucket: PrunedBucket, released: Released): Promise<s
   ...released.bases.flatMap((base) => [
     `${basePrefix(base)}/${base.imageDigest}`,
     `${basePrefix(base)}/${base.manifestDigest}`,
-    rootfsKey(base),
     kernelKey(base),
   ]),
   ...released.harnessLayers.flatMap((layer) => [
@@ -83,16 +81,15 @@ const releasedKeys = async (bucket: PrunedBucket, released: Released): Promise<s
     `${layerPrefix(layer)}/${layer.manifestDigest}`,
   ]),
   ...(
-    await Promise.all([
-      ...released.images.map((image) =>
+    await Promise.all(
+      released.images.map((image) =>
         ociKeys(
           bucket,
           `oci/${image.harness}/${image.harnessVersion}/${image.architecture.toLowerCase()}`,
           image.ociDigest,
         ),
       ),
-      ...released.bases.map((base) => ociKeys(bucket, `oci/base/${base.architecture.toLowerCase()}`, base.ociDigest)),
-    ])
+    )
   ).flat(),
 ];
 
