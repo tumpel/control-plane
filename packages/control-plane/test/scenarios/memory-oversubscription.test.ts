@@ -6,6 +6,7 @@ import {
   ProblemSchema,
   SecretSetSchema,
   StartedSessionSchema,
+  StartSessionResultSchema,
   TenantEventSchema,
   TurnSchema,
 } from "@tumpel/schemas";
@@ -71,15 +72,20 @@ const gateFirstRelease = (t: TestContext, world: World) => {
 const HOST_READ = 'from "hosts" where ("hosts"."tenant_id" = ? and "hosts"."host_id" = ?)';
 const HOSTS_LIST = 'from "hosts" where "hosts"."tenant_id" = ?';
 
-const gateFirstHostEntry = (t: TestContext, world: World, caller: RegExp, read = HOST_READ) => {
+const gateFirstHostEntry = (t: TestContext, world: World, caller: RegExp, read = HOST_READ, skip = 0) => {
   const reached = withResolvers();
   const gate = withResolvers();
   const prepare = world.db.prepare.bind(world.db);
   let gated = false;
+  let skipped = 0;
   t.mock.method(world.db, "prepare", (query: string) => {
     const statement = prepare(query);
     if (gated || !query.includes(read)) return statement;
     if (!caller.test(new Error().stack ?? "")) return statement;
+    if (skipped < skip) {
+      skipped += 1;
+      return statement;
+    }
     gated = true;
     const raw = statement.raw.bind(statement);
     statement.raw = async () => {
@@ -230,7 +236,7 @@ test("a percentage decrease committed while a held turn's placement reads the re
   assert.equal(TurnSchema.parse(await read.json()).state, "Offered");
 });
 
-test("a heartbeat and a raise racing for one turn waiting on an eviction send it one TurnOffer", async (t) => {
+test("a heartbeat and a later start's drain racing for one queued start waiting on an eviction send it one TurnOffer", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const usage = { ...DEFAULT_USAGE, memoryBudgetMib: 4000 };
@@ -253,9 +259,9 @@ test("a heartbeat and a raise racing for one turn waiting on an eviction send it
   await host.dropsIdleBox(idle);
   assert.equal(host.holds("TurnOffer"), false);
 
-  const entry = gateFirstHostEntry(t, world, /(?:)/, HOSTS_LIST);
+  const entry = gateFirstHostEntry(t, world, /(?:)/, HOSTS_LIST, 1);
   const offered = arrives(t, host, "TurnOffer");
-  const raised = patchRequest(world, host.hostId, 25);
+  const later = world.tryStartSession({ prompt: "start after it", tags: [] });
   try {
     await entry.reached;
     host.report({ memoryHeldMib: 0 });
@@ -263,7 +269,8 @@ test("a heartbeat and a raise racing for one turn waiting on an eviction send it
   } finally {
     entry.open();
   }
-  assert.equal((await raised).status, 200);
+  const { started } = StartSessionResultSchema.parse(await later);
+  assert.equal(started.kind === "Started" && started.started.session.state, "Queued");
   await world.settle();
   assert.deepEqual(
     host.received("TurnOffer").map((offer) => offer.type === "TurnOffer" && offer.sessionId),

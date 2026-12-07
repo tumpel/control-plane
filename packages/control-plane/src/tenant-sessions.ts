@@ -1961,8 +1961,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected async roomAvailable(tenantId: string, hostId: string, held: boolean): Promise<void> {
     await this.offerRoomed(tenantId, hostId, "Wait");
     await this.offerRoomedSetup(tenantId, hostId, "Wait");
-    if (held || this.ctx.storage.sql.exec("SELECT 1 FROM queued_starts LIMIT 1").toArray().length > 0)
-      await this.offerHeld(tenantId, null);
+    if (held) await this.offerHeld(tenantId, null);
   }
 
   protected async offerHeld(tenantId: string, sessionIds: string[] | null): Promise<void> {
