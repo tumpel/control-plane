@@ -260,16 +260,8 @@ export const send = async (
     const spoken = prepared ?? (await prepare(message, context));
     const current = context.connection.load();
     if (current.phase === "Open" && frame.seq > current.replayedThrough)
-      sendOrLeaveToReplay(context.port, { ...frame, message: spokenAt(spoken, current.protocolVersion) });
+      context.port.send({ ...frame, message: spokenAt(spoken, current.protocolVersion) });
   });
-};
-
-const sendOrLeaveToReplay = (port: Port<ControlEnvelope>, stored: ControlEnvelope): void => {
-  try {
-    port.send(stored);
-  } catch {
-    return;
-  }
 };
 
 export const refuseFrame = (port: Port<ControlEnvelope>, seq: number, reason: string): void =>

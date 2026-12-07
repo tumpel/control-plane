@@ -565,8 +565,13 @@ export class HostChannel extends DurableObject<Env> {
     }
     return {
       send: (envelope: ControlEnvelope) => {
+        const data = JSON.stringify(envelope);
         if (this.revokedMark()) return this.closeRevoked(socket);
-        socket.send(JSON.stringify(envelope));
+        try {
+          socket.send(data);
+        } catch {
+          return;
+        }
       },
       close: (code: number, reason: string) => socket.close(code, reason.slice(0, CLOSE_REASON_LIMIT)),
     };
