@@ -48,7 +48,7 @@ test("a start short of disk snapshots and evicts an idle Auto box whose last sna
   assert.deepEqual([offered.sessionId, offered.turnId], [session.sessionId, turn.turnId]);
 });
 
-test("a failed eviction snapshot leaves the box Idle and requeues the start on the first heartbeat until room frees", async (t) => {
+test("a failed eviction snapshot leaves the box Idle and keeps the start queued until the Idle Auto box's teardown within BOX_IDLE_SECONDS, reported by BoxGone, frees room", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "full", { usage: { ...DEFAULT_USAGE, diskBudgetMib: DISK } });
