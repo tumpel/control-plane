@@ -166,7 +166,11 @@ test("a dispatch answering Offline requeues the held turn and places it on a sec
 
   closing.report({ memoryHeldMib: 0 });
   closing.close();
-  await world.settle();
+  await world.until(
+    "the held turn requeued from its attempt on the closed host",
+    () => ({ ...world.tenantSql().exec("SELECT box_id, offer_sent FROM turns WHERE turn_id = ?", held.turnId).one() }),
+    (turn) => turn.box_id !== offer.boxId && turn.offer_sent === 0,
+  );
   assert.equal(closing.holds("TurnOffer"), false);
   assert.equal((await world.turn(held.turnId)).state, "Offered");
   assert.equal(taking.holds("TurnOffer"), false);
