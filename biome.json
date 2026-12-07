@@ -20,6 +20,7 @@
         "packages/control-plane/**/*.ts",
         "!packages/control-plane/src/host-channel.ts",
         "!packages/control-plane/src/pack-cleanup.ts",
+        "!packages/control-plane/src/turn-resend.ts",
         "!packages/control-plane/test/scenarios/harness/runtime.ts"
       ]
     },

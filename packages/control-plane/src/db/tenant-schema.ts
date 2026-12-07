@@ -875,6 +875,14 @@ export const triggers = sqliteTable(
   (table) => [unique().on(table.name)],
 );
 
+export const turnCallers = sqliteTable("turn_callers", {
+  turnId: text("turn_id")
+    .notNull()
+    .primaryKey()
+    .references((): AnySQLiteColumn => turns.turnId, { onDelete: "cascade" }),
+  caller: text("caller").notNull(),
+});
+
 export const turnCancels = sqliteTable("turn_cancels", {
   turnId: text("turn_id")
     .notNull()
@@ -931,6 +939,21 @@ export const turnLayeredImages = sqliteTable("turn_layered_images", {
   harnessLayerDigest: text("harness_layer_digest").notNull(),
   createdAt: integer("created_at").notNull(),
 });
+
+export const turnResends = sqliteTable(
+  "turn_resends",
+  {
+    turnId: text("turn_id")
+      .notNull()
+      .primaryKey()
+      .references((): AnySQLiteColumn => turnFailures.turnId, { onDelete: "cascade" }),
+    sessionId: text("session_id")
+      .notNull()
+      .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
+    resendAt: text("resend_at").notNull(),
+  },
+  (table) => [index("turn_resends_due").on(table.resendAt), uniqueIndex("turn_resends_session").on(table.sessionId)],
+);
 
 export const turnWarnings = sqliteTable("turn_warnings", {
   turnId: text("turn_id")
