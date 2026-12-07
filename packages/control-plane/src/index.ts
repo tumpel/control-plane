@@ -769,9 +769,9 @@ const handlePersonaCreate = async (request: Request, _url: URL, env: Env): Promi
   const invalid = invalidPersonaSets(body.value);
   if (invalid !== null) return invalid;
   const { toolIds } = body.value;
-  const member =
+  const ownerOnly =
     toolIds === undefined || toolIds.length === 0 ? null : ownerRequired(caller, "personas.create with tools");
-  const tools = member ?? toolRefusal(caller, toolIds, "personas.create");
+  const tools = ownerOnly ?? toolRefusal(caller, toolIds, "personas.create");
   if (tools !== null) return tools;
   const write = await personaWrite(env, caller, body.value, "personas.create");
   if (!write.ok) return write.response;
