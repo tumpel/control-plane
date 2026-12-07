@@ -1,16 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {
-  BoxDiskLimit,
-  BoxMemoryLimit,
-  EventPageSchema,
-  GetTurnFailureResultSchema,
-  StartSessionResultSchema,
-} from "@tumpel/schemas";
+import { BoxDiskLimit, BoxMemoryLimit, EventPageSchema, StartSessionResultSchema } from "@tumpel/schemas";
 import { GOAL_FOLDS, GOAL_TURN_CAP } from "../../src/harness-catalog.ts";
 import { failsSnapshot, SnapshotRequestSchema } from "./harness/snapshot-chunks.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
-import { TENANT_ID, type TurnOffer, World } from "./harness/world.ts";
+import { type TurnOffer, World } from "./harness/world.ts";
 
 const BOX = BoxMemoryLimit.DefaultMib;
 const DISK = BoxDiskLimit.DefaultMib;

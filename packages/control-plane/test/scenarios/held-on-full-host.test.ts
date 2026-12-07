@@ -1,22 +1,14 @@
 import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
-import {
-  BoxDiskLimit,
-  BoxMemoryLimit,
-  GetTurnFailureResultSchema,
-  ProblemSchema,
-  StartSessionResultSchema,
-  TurnSchema,
-} from "@tumpel/schemas";
+import { BoxMemoryLimit, ProblemSchema, TurnSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { request } from "./harness/server.ts";
 import { failsSnapshot, SnapshotRequestSchema } from "./harness/snapshot-chunks.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
-import { SETTINGS, TENANT_ID, World } from "./harness/world.ts";
+import { SETTINGS, World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
 
 const BOX = BoxMemoryLimit.DefaultMib;
-const DISK = BoxDiskLimit.DefaultMib;
 const FULL = DEFAULT_USAGE.memoryBudgetMib;
 
 const stoppedOnFullHost = async (t: TestContext) => {
