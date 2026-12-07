@@ -20,18 +20,26 @@
   ],
   "analytics_engine_datasets": [{ "binding": "METRICS", "dataset": "tumpel_metrics" }],
   "queues": {
+    "producers": [{ "binding": "SESSION_ARCHIVE", "queue": "tumpel-session-archive-prod" }],
     "consumers": [
       {
         "queue": "tumpel-releases",
         "max_batch_size": 10,
         "max_retries": 0,
         "dead_letter_queue": "tumpel-releases-prod-dlq"
+      },
+      {
+        "queue": "tumpel-session-archive-prod",
+        "max_batch_size": 10,
+        "max_retries": 10,
+        "dead_letter_queue": "tumpel-session-archive-prod-dlq"
       }
     ]
   },
   "vars": {
     "R2_BUCKET_NAME": "tumpel-sessions",
     "RELEASES_BUCKET_NAME": "tumpel-releases",
+    "SESSION_ARCHIVE_QUEUE": "tumpel-session-archive-prod",
     "METRICS_DATASET": "tumpel_metrics",
     "GITHUB_API_ORIGIN": "https://api.github.com",
     "GITHUB_WEB_ORIGIN": "https://github.com",
@@ -113,18 +121,26 @@
       ],
       "analytics_engine_datasets": [{ "binding": "METRICS", "dataset": "tumpel_metrics_dev" }],
       "queues": {
+        "producers": [{ "binding": "SESSION_ARCHIVE", "queue": "tumpel-session-archive-dev" }],
         "consumers": [
           {
             "queue": "tumpel-releases-dev",
             "max_batch_size": 10,
             "max_retries": 0,
             "dead_letter_queue": "tumpel-releases-dev-dlq"
+          },
+          {
+            "queue": "tumpel-session-archive-dev",
+            "max_batch_size": 10,
+            "max_retries": 10,
+            "dead_letter_queue": "tumpel-session-archive-dev-dlq"
           }
         ]
       },
       "vars": {
         "R2_BUCKET_NAME": "tumpel-sessions-dev",
         "RELEASES_BUCKET_NAME": "tumpel-releases-dev",
+        "SESSION_ARCHIVE_QUEUE": "tumpel-session-archive-dev",
         "METRICS_DATASET": "tumpel_metrics_dev",
         "GITHUB_API_ORIGIN": "https://api.github.com",
         "GITHUB_WEB_ORIGIN": "https://github.com",

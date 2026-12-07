@@ -54,11 +54,11 @@ const fixture = async (t: TestContext) => {
     );
   host.report({ memoryAvailableMib: UNDER_FLOOR });
   await world.settle();
-  const refuse = async (): Promise<number> => {
+  const refuse = async (sessionId = cold.session.sessionId): Promise<number> => {
     const refused = await world.fetch(
       world.owner,
       "POST",
-      `/v1/sessions/${cold.session.sessionId}/turns`,
+      `/v1/sessions/${sessionId}/turns`,
       JSON.stringify({ prompt: "build more work" }),
     );
     assert.equal(refused.status, 409, await refused.clone().text());
@@ -79,7 +79,7 @@ const fixture = async (t: TestContext) => {
     );
     return { offer, events };
   };
-  return { world, host, foreman, subscribe, pause, resume, latest, refuse, clear, delivery };
+  return { world, host, personaId, foreman, subscribe, pause, resume, latest, refuse, clear, delivery };
 };
 
 test("a paused Foreman gets one capacity delivery on resume and none on a second resume or claim", async (t) => {
@@ -174,14 +174,20 @@ test("an active wait survives the event retention window", async (t) => {
 });
 
 test("resuming with a cursor past retention returns SubscriptionCursorExpired and writes nothing", async (t) => {
-  const { world, host, foreman, subscribe, pause, resume, refuse } = await fixture(t);
+  const { world, host, personaId, foreman, subscribe, pause, resume, refuse, clear } = await fixture(t);
   const path = await subscribe(["CapacityAvailable"]);
   await pause(path);
   await host.finishes(foreman.offer);
   host.quiet();
   await world.tick(7 * day + 1);
   await host.beats();
-  await refuse();
+  await clear();
+  const cold = await startBox(world, host, personaId, "wait for room again", "Auto", ["crew:x"]);
+  await host.finishes(cold.offer);
+  await host.dropsIdleBox(cold.offer);
+  host.report({ memoryAvailableMib: UNDER_FLOOR });
+  await world.settle();
+  await refuse(cold.session.sessionId);
 
   const before = world.tenantRowsWritten();
   const expired = await resume(path);

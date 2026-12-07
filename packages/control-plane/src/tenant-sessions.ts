@@ -140,6 +140,7 @@ import {
   toMember,
   unreadableSecretSet,
 } from "./secret-members.ts";
+import type { SessionArchiveMessage } from "./session-archive.ts";
 import { drawSessionName } from "./session-names.ts";
 import { why } from "./sessions.ts";
 import { presenceGraceMs, settingsOf, turnCredentialSeconds } from "./settings";
@@ -898,6 +899,7 @@ export const sealContext = (secretSetId: string, name: string): string => `${sec
 
 export abstract class TenantSessions extends DurableObject<Env> {
   protected eventsAppended = false;
+  protected readonly stoppedSessions: Omit<SessionArchiveMessage, "tenantId">[] = [];
   private readonly runningTails = new Map<string, Promise<RunningTail>>();
   private readonly dispatchingOffers = new Set<string>();
 
@@ -1257,7 +1259,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (latest === null)
         throw new Error(`session ${sessionId} went Idle with no turn, though a start always offers one`);
       this.appendEvent({ event: "SessionIdle", sessionId, turnId: latest.turn_id }, now);
-    } else if (state === "Stopped") this.appendEvent({ event: "SessionStopped", sessionId }, now);
+    } else if (state === "Stopped")
+      this.holdArchive(sessionId, this.appendEvent({ event: "SessionStopped", sessionId }, now));
     else if (state === "Failed") this.appendEvent({ event: "SessionFailed", sessionId }, now);
     else if (state === "Archived") this.appendEvent({ event: "SessionArchived", sessionId }, now);
     else return;
@@ -1266,6 +1269,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const session = this.sessionRow(sessionId);
     if (session === null) throw new Error(`session ${sessionId} vanished before its capacity signal`);
     this.releaseRoom(session.host_id, code);
+  }
+
+  private holdArchive(sessionId: string, stoppedEventId: number): void {
+    const prebuilt = durableDb(this.ctx.storage, {}).get(
+      query`SELECT 1 FROM prebuild_sessions JOIN prebuilds USING (prebuild_id)
+        WHERE session_id = ${sessionId} AND prebuilds.state = 'Done'`,
+    );
+    if (prebuilt === undefined) this.stoppedSessions.push({ sessionId, stoppedEventId });
   }
 
   protected personaRow(personaId: string): PersonaRow | null {
@@ -3788,6 +3799,23 @@ export abstract class TenantSessions extends DurableObject<Env> {
     });
     await this.cleanup.request(this.ctx.storage, now);
     return { kind: "Archived", session: this.presentSession(tenantId, sessionId) };
+  }
+
+  protected async archiveStoppedSession(
+    { tenantId, sessionId, stoppedEventId }: SessionArchiveMessage,
+    now: number,
+  ): Promise<void> {
+    const unused = durableDb(this.ctx.storage, {}).get(
+      query`SELECT 1 FROM sessions WHERE session_id = ${sessionId} AND state IN ('Stopped', 'Archived')
+        AND NOT EXISTS (SELECT 1 FROM event_sessions JOIN events USING (event_id)
+          WHERE event_sessions.session_id = ${sessionId} AND event_sessions.event_id > ${stoppedEventId}
+            AND json_extract(events.payload, '$.event') = 'SessionStopped')
+        AND NOT EXISTS (SELECT 1 FROM turns WHERE session_id = ${sessionId} AND state IN ('Offered', 'Running'))
+        AND NOT EXISTS (SELECT 1 FROM turn_resends WHERE session_id = ${sessionId})`,
+    );
+    if (unused === undefined) return;
+    await this.archiveSession(tenantId, sessionId, now);
+    await deleteTranscript(this.env.STORE, transcriptPrefix(tenantId, sessionId));
   }
 
   protected async deleteSession(tenantId: string, sessionId: string, now: number): Promise<SessionDeleted> {

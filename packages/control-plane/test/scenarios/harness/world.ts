@@ -92,7 +92,21 @@ type HostChannel = {
   send(message: StoredControlMessage): Promise<unknown>;
   releasePublished(releaseVersion: string): void;
 };
-type Worker = { fetch(request: Request, env: unknown): Promise<Response> };
+type Worker = {
+  fetch(request: Request, env: unknown): Promise<Response>;
+  queue(batch: { queue: string; messages: QueueMessage[] }, env: unknown): Promise<void>;
+};
+type QueueMessage = {
+  id: string;
+  timestamp: Date;
+  body: unknown;
+  attempts: number;
+  ack(): void;
+  retry(options?: { delaySeconds?: number }): void;
+};
+export type ArchiveSend = { body: unknown; delaySeconds: number; sentAt: number };
+export type ArchiveDelivery = { body: unknown; outcome: "Acked" | { retryDelaySeconds: number | undefined } };
+const SESSION_ARCHIVE_QUEUE = "tumpel-session-archive-scenario";
 type Tier = "Free" | "Configured";
 type Limit = { measure: string; window: string; limit: number };
 export type ScenarioLimits = {
@@ -178,6 +192,9 @@ export class World {
   private readonly seedDirectories: string[] = [];
   private readonly dispatcher = new Agent();
   readonly dataPoints: { blobs?: string[]; doubles?: number[]; indexes?: string[] }[] = [];
+  readonly archiveSends: ArchiveSend[] = [];
+  readonly archiveDeliveries: ArchiveDelivery[] = [];
+  private delivered = 0;
   private api!: TenantApi;
   private tenants!: Namespace<object>;
   private hostChannels!: Namespace<HostChannel>;
@@ -236,6 +253,13 @@ export class World {
       DB: this.db,
       STORE: this.store,
       RELEASES: this.releases,
+      SESSION_ARCHIVE: {
+        sendBatch: async (messages: { body: unknown }[], options: { delaySeconds: number }) => {
+          for (const { body } of messages)
+            this.archiveSends.push({ body, delaySeconds: options.delaySeconds, sentAt: Date.now() });
+        },
+      },
+      SESSION_ARCHIVE_QUEUE,
       HOST: this.runtime.namespace(HostChannel, () => env),
       EVENTS: this.runtime.namespace(EventChannel, () => env),
       WEBHOOKS: options.webhookSenders === "Running" ? this.runtime.namespace(WebhookSender, () => env) : unreachable(),
@@ -403,6 +427,30 @@ export class World {
       await (object as unknown as { alarm(): Promise<void> }).alarm();
       await this.settle();
     }
+    await this.deliverArchives();
+  }
+
+  private async deliverArchives(): Promise<void> {
+    const due = this.archiveSends
+      .slice(this.delivered)
+      .filter((send) => send.sentAt + send.delaySeconds * 1000 <= Date.now());
+    if (due.length === 0) return;
+    this.delivered += due.length;
+    const messages = due.map(({ body }): QueueMessage => {
+      const deliver = (outcome: ArchiveDelivery["outcome"]): void => {
+        this.archiveDeliveries.push({ body, outcome });
+      };
+      return {
+        id: randomUUID(),
+        timestamp: new Date(),
+        body,
+        attempts: 1,
+        ack: () => deliver("Acked"),
+        retry: (options) => deliver({ retryDelaySeconds: options?.delaySeconds }),
+      };
+    });
+    await this.worker.queue({ queue: SESSION_ARCHIVE_QUEUE, messages }, this.env);
+    await this.settle();
   }
 
   until<T>(what: string, read: () => Promise<T> | T, done: (value: T) => boolean): Promise<T> {
