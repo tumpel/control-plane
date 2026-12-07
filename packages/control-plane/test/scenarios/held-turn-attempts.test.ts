@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BoxMemoryLimit } from "@tumpel/schemas";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
-import { World } from "./harness/world.ts";
+import { SETTINGS, World } from "./harness/world.ts";
 import { startBox } from "./signal-fixtures.ts";
 
 const BOX = BoxMemoryLimit.DefaultMib;
@@ -161,4 +161,26 @@ test("a dispatch answering Offline requeues the held turn and places it on a sec
   assert.notEqual(placed.boxId, offer.boxId);
   await taking.claims(placed);
   assert.equal((await world.turn(held.turnId)).state, "Running");
+});
+
+test("a dispatch answering Degraded on an Idle session leaves it Idle with the turn held", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const session = await world.startSession({ prompt: "start work", tags: [] });
+  const offer = host.takeOffer();
+  await host.claims(offer);
+  const queued = await world.sendTurn(session.sessionId, "continue work");
+  host.quiet();
+  await world.passes(SETTINGS.heartbeatDeadlineSeconds * 1000 + 1);
+
+  await host.finishes(offer);
+
+  const sql = world.tenantSql();
+  assert.equal(sql.exec("SELECT state FROM sessions WHERE session_id = ?", session.sessionId).one().state, "Idle");
+  assert.deepEqual(
+    { ...sql.exec("SELECT state, offer_sent FROM turns WHERE turn_id = ?", queued.turnId).one() },
+    { state: "Offered", offer_sent: 0 },
+  );
+  assert.equal(host.holds("TurnOffer"), false);
 });
