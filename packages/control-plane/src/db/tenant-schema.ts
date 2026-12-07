@@ -438,6 +438,33 @@ export const queuedStarts = sqliteTable(
   (table) => [unique().on(table.turnId)],
 );
 
+export const recallWakes = sqliteTable(
+  "recall_wakes",
+  {
+    connectorId: text("connector_id")
+      .notNull()
+      .references((): AnySQLiteColumn => recallWebhooks.connectorId, { onDelete: "cascade" }),
+    seq: integer("seq").notNull(),
+    sessionId: text("session_id")
+      .notNull()
+      .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
+    refusal: text("refusal"),
+  },
+  (table) => [primaryKey({ columns: [table.connectorId, table.seq, table.sessionId] })],
+);
+
+export const recallWebhooks = sqliteTable("recall_webhooks", {
+  connectorId: text("connector_id")
+    .notNull()
+    .primaryKey()
+    .references((): AnySQLiteColumn => connectorNames.connectorId, { onDelete: "cascade" }),
+  origin: text("origin").notNull(),
+  accountId: text("account_id").notNull(),
+  webhookId: text("webhook_id").notNull(),
+  secret: text("secret").notNull(),
+  cursor: integer("cursor").notNull(),
+});
+
 export const secretCredentials = sqliteTable(
   "secret_credentials",
   {

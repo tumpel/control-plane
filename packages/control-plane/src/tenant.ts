@@ -47,6 +47,7 @@ import {
 import { meteredState } from "./metered-state.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
 import type { WriteRateRefusal } from "./rate-limit.ts";
+import { TenantRecallWebhooks } from "./recall-webhooks.ts";
 import {
   legacySetsDetail,
   type MemberUpdate,
@@ -77,7 +78,6 @@ import {
   type TenantResponse,
   type TenantResult,
 } from "./tenant-api.ts";
-import { TenantConnectors } from "./tenant-connectors.ts";
 import { appendEvent, eventCursor, type ListEventsInput, type Listed, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, sealContext } from "./tenant-sessions";
@@ -244,7 +244,7 @@ type WriteWindow = { start: number; writes: number };
 
 const UNMETERED = new Set(["readUsage", "readLimits", "setLimits"]);
 
-export class Tenant extends TenantConnectors {
+export class Tenant extends TenantRecallWebhooks {
   private readonly cursors: { readonly rowsRead: number; readonly rowsWritten: number }[];
   private meter: UsageMeter | undefined;
   private tier: TenantTier;
@@ -760,6 +760,7 @@ export class Tenant extends TenantConnectors {
         }),
       ),
     }),
+    recallDelivered: async (input) => ({ accepted: await this.recallDelivered(input) }),
     completeSubscription: ({ tenantId, subscriptionId, now }) => ({
       completed: this.completeSubscription(tenantId, subscriptionId, now),
     }),

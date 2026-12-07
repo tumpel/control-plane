@@ -123,6 +123,8 @@ import tenant0116 from "../migrations/tenant/0116_persona_tools.sql";
 import tenant0117 from "../migrations/tenant/0117_queued_starts.sql";
 import tenant0118 from "../migrations/tenant/0118_queued_start_sends.sql";
 import tenant0119 from "../migrations/tenant/0119_deteriorated_host_health.sql";
+import tenant0120 from "../migrations/tenant/0120_recall_webhooks.sql";
+import tenant0121 from "../migrations/tenant/0121_recall_wakes.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -251,4 +253,6 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0117_queued_starts", sql: tenant0117 },
   { name: "0118_queued_start_sends", sql: tenant0118 },
   { name: "0119_deteriorated_host_health", sql: tenant0119 },
+  { name: "0120_recall_webhooks", sql: tenant0120 },
+  { name: "0121_recall_wakes", sql: tenant0121 },
 ];

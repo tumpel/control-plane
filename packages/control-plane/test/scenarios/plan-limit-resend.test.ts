@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ChannelProtocol, PersonaSchema, StartRefusedEventSchema, TurnFailureSchema } from "@tumpel/schemas";
+import { PersonaSchema, StartRefusedEventSchema, TurnFailureSchema } from "@tumpel/schemas";
 import { z } from "zod";
+import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
 import { type Host, PRINCIPAL_ID, TENANT_ID, type TurnOffer, UNMETERED, World } from "./harness/world.ts";
 
 const MINUTE = 60_000;
@@ -28,8 +29,8 @@ test("a plan limit resends the same prompt and model at the reset after a Tenant
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", {
-    protocolVersion: ChannelProtocol.Version,
-    channelProtocolOldest: ChannelProtocol.Version,
+    protocolVersion: CHANNEL_PROTOCOL_NEWEST,
+    channelProtocolOldest: CHANNEL_PROTOCOL_NEWEST,
   });
   host.quiet();
   const { sessionId } = await world.startSession({
@@ -75,7 +76,7 @@ test("a plan limit resends the same prompt and model at the reset after a Tenant
 test("a resend restores the session after retention Off tears down its box", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
+  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
   const { sessionId } = await world.startSession({ prompt: "finish after the reset", tags: [], boxRetention: "Off" });
   const first = host.takeOffer();
   await host.claims(first);
@@ -102,7 +103,7 @@ test("a resend restores the session after retention Off tears down its box", asy
 test("a plan limit with a reset at or before the failure has no pending resend", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
+  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
   for (const offset of [-MINUTE, 0]) {
     const { sessionId } = await world.startSession({ prompt: "report the old reset", tags: [] });
     const turn = host.takeOffer();
@@ -127,7 +128,7 @@ for (const [action, boxRetention] of [
   test(`${action} cancels the pending plan-limit resend with box retention ${boxRetention}`, async (t) => {
     const world = await World.open({ limits: UNMETERED });
     t.after(() => world.close());
-    const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
+    const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
     host.quiet();
     const { sessionId } = await world.startSession({ prompt: "waiting for a reset", tags: [], boxRetention });
     const first = host.takeOffer();
@@ -170,7 +171,7 @@ for (const [action, boxRetention] of [
 test("pack cleanup runs at its own delay while a plan-limit resend waits for its reset", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
+  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
   host.quiet();
   const released = await world.startSession({ prompt: "archive this session", tags: [] });
   const done = host.takeOffer();
@@ -214,7 +215,7 @@ test("pack cleanup runs at its own delay while a plan-limit resend waits for its
 test("a cleanup fault leaves the next resend armed", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
+  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
   const released = await world.startSession({ prompt: "release a snapshot", tags: [] });
   const done = host.takeOffer();
   await host.claims(done);
@@ -247,7 +248,7 @@ test("a cleanup fault leaves the next resend armed", async (t) => {
 test("a resend fault leaves the next resend and pack cleanup armed", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
+  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
   host.quiet();
   const released = await world.startSession({ prompt: "release cleanup work", tags: [] });
   const done = host.takeOffer();
@@ -291,7 +292,7 @@ test("a resend fault leaves the next resend and pack cleanup armed", async (t) =
 test("refused resends record each refusal once with the caller that started or sent the turn", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
+  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
   const session = await world.startSession({ prompt: "start work", tags: [] });
   const first = host.takeOffer();
   await host.claims(first);

@@ -242,8 +242,6 @@ export abstract class TenantTriggers extends TenantWebhooks {
         .where(eq(sessions.sessionId, sessionId))
         .get();
       if (session === undefined) return { kind: "NotFound" };
-      const { state } = session;
-      if (state === "Archived" || state === "Failed" || state === "Stopping") return { kind: state };
       taken = !this.deleteTrigger(trigger.triggerId);
       return taken ? { kind: "NotFound" } : null;
     };
