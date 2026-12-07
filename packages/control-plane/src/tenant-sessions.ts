@@ -138,7 +138,6 @@ import {
   MAX_INDEX_BYTES,
   mergedDraft,
   packKey,
-  packList,
   packListKey,
   STORE_DELETE_BATCH,
   snapshotDraft,
@@ -4345,7 +4344,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
         `host ${hostId} sent SnapshotPacks part ${message.part} of snapshot ${message.snapshotId}, ${merged.detail}`,
       );
     }
-    await this.env.STORE.put(draftKey(window.request.storage_key), JSON.stringify(merged.draft));
+    const key = draftKey(window.request.storage_key);
+    await this.env.STORE.put(key, JSON.stringify(merged.draft));
+    const found = await Promise.all(
+      message.reusedPackDigests.map((packDigest) => this.env.STORE.head(packKey(tenantId, packDigest))),
+    );
+    const proven = message.reusedPackDigests.filter((_, at) => found[at] !== null);
+    if (proven.length > 0) {
+      const reused = [...new Set([...merged.draft.reused, ...proven])];
+      await this.env.STORE.put(key, JSON.stringify({ ...merged.draft, reused }));
+    }
     const signer = signerOf(
       this.env,
       this.env.R2_BUCKET_NAME,
@@ -4846,13 +4854,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async unheldPack(
     tenantId: string,
-    previous: { storage_key: string } | undefined,
     packs: string[],
     reused: ReadonlySet<string>,
   ): Promise<string | undefined> {
-    const listed = previous === undefined ? null : await packList(this.env.STORE, previous.storage_key);
-    const named = listed?.kind === "Read" ? listed.value : new Set<string>();
-    const unproven = packs.filter((packDigest) => !reused.has(packDigest) || !named.has(packDigest));
+    const unproven = packs.filter((packDigest) => !reused.has(packDigest));
     const found = await Promise.all(unproven.map((packDigest) => this.env.STORE.head(packKey(tenantId, packDigest))));
     return unproven.find((_, at) => found[at] === null);
   }
@@ -4876,22 +4881,21 @@ export abstract class TenantSessions extends DurableObject<Env> {
       }),
     );
     if (checked.kind === "Rejected") return { ...checked, reason: "Rejected" };
+    const sorted = checked.packs;
+    const missing = await this.unheldPack(tenantId, sorted, checked.reused).catch((error: unknown) => ({
+      failed: storageFailed(error),
+    }));
+    if (typeof missing === "object") return { kind: "Rejected", reason: "Rejected", detail: missing.failed };
+    if (missing !== undefined) {
+      return {
+        kind: "Rejected",
+        reason: "PackMissing",
+        detail: `snapshot ${request.snapshot_id} names pack ${missing}, which object storage does not hold, so the session keeps its previous snapshot`,
+      };
+    }
     const turn = this.turnRow(request.turn_id);
     const ended = turn === null ? null : await this.endedTranscript(tenantId, turn);
     return this.ctx.blockConcurrencyWhile(async () => {
-      const sorted = checked.packs;
-      const previous = this.previousSnapshot(request.session_id);
-      const missing = await this.unheldPack(tenantId, previous, sorted, checked.reused).catch((error: unknown) => ({
-        failed: storageFailed(error),
-      }));
-      if (typeof missing === "object") return { kind: "Rejected", reason: "Rejected", detail: missing.failed };
-      if (missing !== undefined) {
-        return {
-          kind: "Rejected",
-          reason: "PackMissing",
-          detail: `snapshot ${request.snapshot_id} names pack ${missing}, which object storage does not hold, so the session keeps its previous snapshot`,
-        };
-      }
       const [stillPending] = this.ctx.storage.sql
         .exec("SELECT 1 FROM snapshot_requests WHERE snapshot_id = ?", request.snapshot_id)
         .toArray();

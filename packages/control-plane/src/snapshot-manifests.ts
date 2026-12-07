@@ -151,7 +151,7 @@ export const mergedDraft = (
   }
   return {
     kind: "Merged",
-    draft: { lastPart: part, packs: [...merged], reused: [...new Set([...earlier.reused, ...reused])] },
+    draft: { lastPart: part, packs: [...merged], reused: earlier.reused },
   };
 };
 
