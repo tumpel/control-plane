@@ -445,10 +445,6 @@ export class World {
     return held.ctx.getWebSockets();
   }
 
-  holdHostReply(method: string): ReturnType<Namespace<HostChannel>["holdReply"]> {
-    return this.hostChannels.holdReply(method);
-  }
-
   restartHostChannel(hostId: string): Promise<unknown> {
     return this.hostChannels.restart(hostId);
   }

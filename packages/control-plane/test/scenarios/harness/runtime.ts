@@ -514,7 +514,6 @@ export class Namespace<T extends object> {
   private readonly runtime: Runtime;
   private readonly create: (ctx: DurableObjectState) => T;
   private readonly holds = new Map<string, { gate: Promise<void>; arrived: () => void }>();
-  private readonly replies = new Map<string, { gate: Promise<void>; arrived: () => void }>();
 
   constructor(runtime: Runtime, create: (ctx: DurableObjectState) => T) {
     this.runtime = runtime;
@@ -522,17 +521,6 @@ export class Namespace<T extends object> {
   }
 
   hold(operation: string): { reached: Promise<void>; release(): void; fail(error: Error): void } {
-    return this.gated(this.holds, operation);
-  }
-
-  holdReply(method: string): { reached: Promise<void>; release(): void; fail(error: Error): void } {
-    return this.gated(this.replies, method);
-  }
-
-  private gated(
-    gates: Map<string, { gate: Promise<void>; arrived: () => void }>,
-    name: string,
-  ): { reached: Promise<void>; release(): void; fail(error: Error): void } {
     let release = (): void => undefined;
     let fail: (error: Error) => void = () => undefined;
     const gate = new Promise<void>((resolve, reject) => {
@@ -543,13 +531,12 @@ export class Namespace<T extends object> {
     const reached = new Promise<void>((resolve) => {
       arrived = resolve;
     });
-    gates.set(name, { gate, arrived });
+    this.holds.set(operation, { gate, arrived });
     return { reached, release, fail };
   }
 
   getByName(name: string): T {
     const holds = this.holds;
-    const replies = this.replies;
     const live = (): { object: T; ctx: DurableObjectState } => this.instance(name);
     return new Proxy(live().object, {
       get(_target, property) {
@@ -570,14 +557,7 @@ export class Namespace<T extends object> {
             await held.gate.finally(done);
           }
           await ctx.unblocked();
-          const result: unknown = await value.apply(object, args);
-          const reply = replies.get(String(property));
-          if (reply === undefined) return result;
-          replies.delete(String(property));
-          const done = flight.hold();
-          reply.arrived();
-          await reply.gate.finally(done);
-          return result;
+          return value.apply(object, args);
         };
       },
     });
