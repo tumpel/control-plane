@@ -1906,7 +1906,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return waiting;
   }
 
-  private async offerRoomed(tenantId: string, hostId: string, onShort: "Wait" | "Fail"): Promise<boolean> {
+  private async offerRoomed(tenantId: string, hostId: string, onShort: "Wait" | "Release"): Promise<boolean> {
     let released = false;
     for (;;) {
       if (this.waitingTurn(hostId) === undefined) return released;
@@ -2426,7 +2426,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const detail = `host ${host} reported the boxes it holds and the box of this snapshot was not among them, so the snapshot is gone`;
       await this.snapshotsGone(tenantId, requests, detail, "Idle", now);
     }
-    const released = await this.offerRoomed(tenantId, hostId, "Fail");
+    const released = await this.offerRoomed(tenantId, hostId, "Release");
     await this.offerRoomedSetup(tenantId, hostId, "Fail");
     return gone.length > 0 || released;
   }
