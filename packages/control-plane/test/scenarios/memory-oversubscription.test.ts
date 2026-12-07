@@ -70,22 +70,16 @@ const gateFirstRelease = (t: TestContext, world: World) => {
 };
 
 const HOST_READ = 'from "hosts" where ("hosts"."tenant_id" = ? and "hosts"."host_id" = ?)';
-const HOSTS_LIST = 'from "hosts" where "hosts"."tenant_id" = ?';
 
-const gateFirstHostEntry = (t: TestContext, world: World, caller: RegExp, read = HOST_READ, skip = 0) => {
+const gateFirstHostEntry = (t: TestContext, world: World, caller: RegExp) => {
   const reached = withResolvers();
   const gate = withResolvers();
   const prepare = world.db.prepare.bind(world.db);
   let gated = false;
-  let skipped = 0;
   t.mock.method(world.db, "prepare", (query: string) => {
     const statement = prepare(query);
-    if (gated || !query.includes(read)) return statement;
+    if (gated || !query.includes(HOST_READ)) return statement;
     if (!caller.test(new Error().stack ?? "")) return statement;
-    if (skipped < skip) {
-      skipped += 1;
-      return statement;
-    }
     gated = true;
     const raw = statement.raw.bind(statement);
     statement.raw = async () => {
@@ -94,6 +88,22 @@ const gateFirstHostEntry = (t: TestContext, world: World, caller: RegExp, read =
       return raw();
     };
     return statement;
+  });
+  return { reached: reached.promise, open: gate.resolve };
+};
+
+const gateFirstDrain = (t: TestContext, world: World) => {
+  const reached = withResolvers();
+  const gate = withResolvers();
+  const tenant = world.tenantRpc() as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+  const drainReads = tenant.drainReads as (...args: unknown[]) => Promise<unknown>;
+  let gated = false;
+  t.mock.method(tenant, "drainReads", function (this: unknown, ...args: unknown[]) {
+    const reads = drainReads.apply(this, args);
+    if (gated) return reads;
+    gated = true;
+    reached.resolve();
+    return gate.promise.then(() => reads);
   });
   return { reached: reached.promise, open: gate.resolve };
 };
@@ -259,7 +269,7 @@ test("a heartbeat and a later start's drain racing for one queued start waiting 
   await host.dropsIdleBox(idle);
   assert.equal(host.holds("TurnOffer"), false);
 
-  const entry = gateFirstHostEntry(t, world, /(?:)/, HOSTS_LIST, 1);
+  const entry = gateFirstDrain(t, world);
   const offered = arrives(t, host, "TurnOffer");
   const later = world.tryStartSession({ prompt: "start after it", tags: [] });
   try {
