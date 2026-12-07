@@ -727,6 +727,8 @@ const toTurn = (tenantId: string, row: TurnRow, image: TurnImage | null, stale: 
 
 type DrainReads = { hosts: HostRecord[]; usages: ReportedHostUsage[]; held: HeldBox[] };
 
+type AttemptTarget = { kind: "Warm" } | { kind: "Placed"; host: HostRecord; boxId: string };
+
 type Drain = { reads: DrainReads | null; refused: Set<string> };
 
 const DISPATCH_ATTEMPTS = 2;
@@ -1710,7 +1712,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const now = Date.now();
     if (session.state === "Idle") {
       if (drain.refused.has(session.host_id)) return null;
-      return this.commitAttempt(tenantId, session, turn, session.host_id, null, session.box_id, "Idle", drain, now);
+      return this.commitAttempt(tenantId, session, turn, { kind: "Warm" }, drain, now);
     }
     if (session.state !== "Stopped") return null;
     const image = await this.imageAvailability(session.harness, session.harness_version, now);
@@ -1737,36 +1739,28 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.drainCommitted(tenantId, drain);
       return null;
     }
-    const boxId = crypto.randomUUID();
-    return this.commitAttempt(
-      tenantId,
-      session,
-      turn,
-      placement.host.hostId,
-      placement.host,
-      boxId,
-      "Stopped",
-      drain,
-      now,
-    );
+    const target: AttemptTarget = { kind: "Placed", host: placement.host, boxId: crypto.randomUUID() };
+    return this.commitAttempt(tenantId, session, turn, target, drain, now);
   }
 
   private async commitAttempt(
     tenantId: string,
     session: SessionRow,
     turn: TurnRow,
-    hostId: string,
-    host: HostRecord | null,
-    boxId: string,
-    previous: "Idle" | "Stopped",
+    target: AttemptTarget,
     drain: Drain,
     now: number,
   ): Promise<"Requeued" | null> {
     const sql = this.ctx.storage.sql;
+    const hostId = target.kind === "Warm" ? session.host_id : target.host.hostId;
+    const boxId = target.kind === "Warm" ? session.box_id : target.boxId;
+    const previous = target.kind === "Warm" ? "Idle" : "Stopped";
     const moved: SessionRow = { ...session, state: "Running", host_id: hostId, box_id: boxId };
     const prompt = this.ctx.storage.transactionSync(() => {
-      const [usage] = host === null ? [] : this.hostUsageWithout(tenantId, session.session_id, hostId);
-      if (host !== null && !("evict" in placeOn(usage, host, boxSizeOf(session), []))) return null;
+      if (target.kind === "Placed") {
+        const [usage] = this.hostUsageWithout(tenantId, session.session_id, hostId);
+        if (!("evict" in placeOn(usage, target.host, boxSizeOf(session), []))) return null;
+      }
       const { rowsWritten } = sql.exec(
         `UPDATE sessions SET state = 'Running', host_id = ?, box_id = ?, updated_at = ?
         WHERE session_id = ? AND updated_at = ?
