@@ -24,7 +24,6 @@ import {
   type SteerSchema,
   StopFailureSchema,
   TranscriptLineSchema,
-  type TurnCredentialRefusedSchema,
   TurnFailedEventSchema,
   TurnFailureSchema,
   TurnImageSchema,
@@ -93,7 +92,7 @@ import {
 } from "./github.ts";
 import { appKey, installationOn, installationsOf, storeBotUserId, storedApp } from "./github-store.ts";
 import { catalogEntry, GOAL_FOLDS, GOAL_TURN_CAP } from "./harness-catalog";
-import { dispatchVariables, expiredCredential, harnessCredentialOf } from "./harness-credentials.ts";
+import { type CredentialRefusal, dispatchVariables, harnessCredentialOf } from "./harness-credentials.ts";
 import { type HostEntry, type HostRecord, hostOf, listHosts, type OfferSent, withReportedHealth } from "./hosts";
 import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
@@ -240,8 +239,6 @@ export type Started<T> =
 export type SessionStarted<T> = Started<T> | z.infer<typeof SessionTagsOverLimitSchema>;
 
 type ImageLookup = { kind: "Read"; image: ImageAvailability } | ReleaseUnreadable;
-
-export type CredentialRefusal = z.infer<typeof TurnCredentialRefusedSchema>["refusal"];
 
 export type Sent =
   | { kind: "Sent"; turn: Turn }
@@ -3384,13 +3381,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (union.kind === "Unreadable") throw new Error(unreadableSecretSet("turns.send", union).detail);
     const entry = catalogEntry(session.harness, session.harness_version);
     if (entry === undefined) throw new Error(`${session.harness} ${session.harness_version} left the harness catalog`);
-    const match = harnessCredentialOf(entry, union.members, session.model);
-    const expired = expiredCredential(match?.member, now);
-    if (expired !== undefined) {
+    const credential = harnessCredentialOf(entry, union.members, session.model, now);
+    if (credential?.kind === "Expired") {
       return {
         kind: "CredentialRefused",
         personaId: session.persona_id,
-        refusal: expired,
+        refusal: credential,
       };
     }
     const uses =
@@ -4462,13 +4458,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return { kind: "Withdrawn" };
     }
     const members = await this.unsealMembers(union.members);
-    const match = harnessCredentialOf(entry, members, session.model);
-    const harnessHolder = union.members.find(({ row }) => row.name === match?.member.name);
-    const expired = expiredCredential(match?.member, now);
-    if (expired !== undefined) {
-      if (harnessHolder === undefined) throw new Error(`the secret set for member ${expired.name} vanished`);
+    const dispatch = dispatchVariables(entry, members, session.model, now);
+    const memberName = dispatch.kind === "Expired" ? dispatch.name : dispatch.memberName;
+    const harnessHolder = union.members.find(({ row }) => row.name === memberName);
+    if (dispatch.kind === "Expired") {
+      if (harnessHolder === undefined) throw new Error(`the secret set for member ${dispatch.name} vanished`);
       const refused = credentialProblem(
-        expired,
+        dispatch,
         `secret set ${harnessHolder.set.name}`,
         session.harness,
         "send the turn again",
@@ -4476,7 +4472,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.failTurn(tenantId, turnId, "CredentialExpired", `${refused.detail}; ${refused.fix}`, iso(now));
       return { kind: "Withdrawn" };
     }
-    const dispatch = dispatchVariables(entry, members, match);
     const settings = settingsOf(this.env);
     const guest = await this.guestImage(
       tenantId,

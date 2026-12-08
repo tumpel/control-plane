@@ -1,5 +1,6 @@
-import { credentialProblem, type CredentialRefusal as HarnessRefusal } from "@tumpel/api/credentials";
+import { credentialProblem } from "@tumpel/api/credentials";
 import {
+  ExpiredCredentialRefusalSchema,
   SessionBaseSchema,
   SessionListQuerySchema,
   SessionPathSchema,
@@ -12,6 +13,7 @@ import {
   SteerCreateSchema,
   type SteerSchema,
   TranscriptQuerySchema,
+  type TurnCredentialRefusedSchema,
   TurnPathSchema,
   TurnSendSchema,
 } from "@tumpel/schemas";
@@ -29,7 +31,7 @@ import {
   type HarnessCatalogEntry,
   pinnedEntry,
 } from "./harness-catalog.ts";
-import { expiredCredential, harnessCredentialOf } from "./harness-credentials.ts";
+import { type CredentialRefusal, harnessCredentialOf } from "./harness-credentials.ts";
 import { type HostRecord, hostOf, listHostRecords, type Outcome } from "./hosts.ts";
 import { issues, json, noContent, type Parsed, parseBody, problem, type Refused, refuse } from "./http.ts";
 import { type Caller, whoamiOf } from "./identity.ts";
@@ -46,12 +48,7 @@ import {
   type Unplaceable,
 } from "./placement.ts";
 import { imageNotReleased, releaseUnreadable } from "./releases.ts";
-import {
-  type PersonaSecretRead,
-  type SecretSetUnionRefused,
-  toolVariableMissing,
-  unreadableSecretSet,
-} from "./secret-members.ts";
+import { type PersonaSecretRead, type SecretSetUnionRefused, unreadableSecretSet } from "./secret-members.ts";
 import { settingsOf } from "./settings.ts";
 import { type TenantResult, tenantApi } from "./tenant-api.ts";
 import {
@@ -68,7 +65,6 @@ import {
   type StopFailure,
   type Turn,
   type TurnFailure,
-  type CredentialRefusal as TurnRefusal,
   type TurnSend,
 } from "./tenant-sessions.ts";
 import { ticketBranch, ticketPrompt } from "./ticket-prompt.ts";
@@ -169,15 +165,8 @@ const turnNotFound = (turnId: string): Refused =>
     fix: "List the session's turns and use one of their ids",
   });
 
-type CredentialRefusal = HarnessRefusal | Extract<TurnRefusal, { kind: "ToolVariableMissing" }>;
-
-export const credentialRefused = (refusal: CredentialRefusal, owner: string, harness: string, retry: string): Refused =>
-  refuse(
-    422,
-    refusal.kind === "ToolVariableMissing"
-      ? toolVariableMissing(refusal, owner, retry)
-      : credentialProblem(refusal, owner, harness, retry),
-  );
+const credentialRefused = (refusal: CredentialRefusal, owner: string, harness: string, retry: string): Refused =>
+  refuse(422, credentialProblem(refusal, owner, harness, retry));
 
 export const why = (refused: Unplaceable): string => {
   const named = refused.host.name;
@@ -357,7 +346,7 @@ export interface StartCheck {
 
 type CheckFailure =
   | (Refused & { kind: "PersonaNotFound" | "Catalog" | "SecretSetUnreadable" })
-  | (Refused & { kind: "CredentialRefused"; credential: CredentialRefusal })
+  | (Refused & { kind: "CredentialRefused" })
   | (Refused & { kind: "SecretSetUnionRefused" });
 
 type StartFailure =
@@ -388,12 +377,10 @@ export const checkStart = (check: StartCheck): Accepted<HarnessCatalogEntry> | C
       }),
     };
   }
-  const match = harnessCredentialOf(entry, union.members, check.model);
-  const credential = expiredCredential(match?.member, check.now);
-  if (credential !== undefined) {
+  const credential = harnessCredentialOf(entry, union.members, check.model, check.now);
+  if (credential?.kind === "Expired") {
     return {
       kind: "CredentialRefused",
-      credential,
       ...credentialRefused(
         credential,
         `secret set${union.names.length === 1 ? "" : "s"} ${union.names.join(", ")} of persona ${persona.name}`,
@@ -463,15 +450,19 @@ export const placed = <T>(
     | Exclude<SessionStarted<T>, { kind: "Unplaced" }>
     | SecretSetUnionRefused
     | { kind: "Unplaced"; hosts: Parameters<typeof placementRefusals>[0] }
-    | { kind: "CredentialRefused"; personaId: string; refusal: CredentialRefusal },
+    | z.infer<typeof TurnCredentialRefusedSchema>,
   harness: string,
 ): StartReply<T> => {
   if (started.kind === "SecretSetUnionRefused") return secretUnionConflict(started);
   if (started.kind === "CredentialRefused") {
     return {
       kind: started.kind,
-      credential: started.refusal,
-      ...credentialRefused(started.refusal, `the secret set of persona ${started.personaId}`, harness, "start again"),
+      ...credentialRefused(
+        ExpiredCredentialRefusalSchema.parse(started.refusal),
+        `the secret set of persona ${started.personaId}`,
+        harness,
+        "start again",
+      ),
     };
   }
   if (started.kind === "Unplaced") return { kind: started.kind, ...unplaced(started.hosts, "start again") };
@@ -512,7 +503,7 @@ export type SendFailure =
         | "ConnectorDisconnected";
     })
   | (Refused<PlacementRefusalCode> & { kind: "Unplaced" })
-  | (Refused & { kind: "CredentialRefused"; credential: CredentialRefusal })
+  | (Refused & { kind: "CredentialRefused" })
   | (Refused & { kind: "SecretSetUnionRefused" });
 
 export const refusalCode = (reply: StartFailure | SendFailure): z.infer<typeof StartRefusalSchema>["code"] | null => {
@@ -520,7 +511,7 @@ export const refusalCode = (reply: StartFailure | SendFailure): z.infer<typeof S
     case "Catalog":
       return "HarnessNotInCatalog";
     case "CredentialRefused":
-      return reply.credential.kind === "Expired" ? "CredentialExpired" : null;
+      return "CredentialExpired";
     case "Stranded":
     case "Unplaced":
     case "NeverPlaceable":
@@ -825,8 +816,12 @@ export const sendFailure = (
   if (sent.kind === "SecretSetUnionRefused") return secretUnionConflict(sent);
   return {
     kind: sent.kind,
-    credential: sent.refusal,
-    ...credentialRefused(sent.refusal, `the secret set of persona ${sent.personaId}`, session.harness, "send again"),
+    ...credentialRefused(
+      ExpiredCredentialRefusalSchema.parse(sent.refusal),
+      `the secret set of persona ${sent.personaId}`,
+      session.harness,
+      "send again",
+    ),
   };
 };
 

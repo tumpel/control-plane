@@ -1397,37 +1397,53 @@ suite("sessions", () => {
     assert.equal(offer.credential.credentialFile, undefined);
   });
 
-  test("a Pi start passes a native provider model and its variable to the host", async () => {
-    const { bearer, host, tenantId, tool } = await tenant();
-    await installPrebuiltApp(tenantId);
-    const secret = { name: "MISTRAL_API_KEY", value: "pi-e2e-key" };
-    const created = await postJson(
-      "/v1/secret-sets",
-      { name: "Pi Mistral key", secrets: [{ kind: "Variable", ...secret }] },
-      bearer,
+  for (const secrets of [
+    [{ kind: "Variable", name: "MISTRAL_API_KEY", value: "pi-e2e-key" }],
+    [
+      { kind: "Variable", name: "MISTRAL_API_KEY", value: "pi-e2e-key" },
+      {
+        kind: "SubscriptionToken",
+        name: "ANTHROPIC_OAUTH_TOKEN",
+        provider: "Anthropic",
+        expiresAt: "2020-01-01T00:00:00Z",
+        value: "expired-pi-token",
+      },
+    ],
+  ]) {
+    test(
+      secrets.length === 1
+        ? "a Pi start passes a native provider model and its variable to the host"
+        : "a Pi Mistral start dispatches its key with an expired Anthropic token in the set",
+      async () => {
+        const { bearer, host, tenantId, tool } = await tenant();
+        await installPrebuiltApp(tenantId);
+        const created = await postJson("/v1/secret-sets", { name: "Pi Mistral key", secrets }, bearer);
+        assert.equal(created.status, 200, await created.clone().text());
+        const { secretSetId } = SecretSetSchema.parse(await created.json());
+        const persona = await postJson(
+          "/v1/personas",
+          { name: "Pi", harness: "PiDev", secretSetId, connectorIds: [], files: [] },
+          bearer,
+        );
+        assert.equal(persona.status, 200, await persona.clone().text());
+        const { personaId } = PersonaSchema.parse(await persona.json());
+        const model = "mistral/mistral-large-latest";
+        const { turn } = await tool(
+          "tumpel_session_start",
+          { repository: "https://github.com/prebuilt/app", personaId, model, prompt: "hello" },
+          StartedSessionSchema,
+        );
+        const offer = await host.next("TurnOffer");
+        assert.equal(offer.turnId, turn.turnId);
+        assert.equal(offer.model, model);
+        assert.ok(
+          offer.credential.variables.some(({ name, value }) => name === "MISTRAL_API_KEY" && value === "pi-e2e-key"),
+        );
+        assert.equal(offer.credential.secretSetId, undefined);
+        assert.deepEqual(offer.credential.arguments, []);
+      },
     );
-    assert.equal(created.status, 200, await created.clone().text());
-    const { secretSetId } = SecretSetSchema.parse(await created.json());
-    const persona = await postJson(
-      "/v1/personas",
-      { name: "Pi", harness: "PiDev", secretSetId, connectorIds: [], files: [] },
-      bearer,
-    );
-    assert.equal(persona.status, 200, await persona.clone().text());
-    const { personaId } = PersonaSchema.parse(await persona.json());
-    const model = "mistral/mistral-large-latest";
-    const { turn } = await tool(
-      "tumpel_session_start",
-      { repository: "https://github.com/prebuilt/app", personaId, model, prompt: "hello" },
-      StartedSessionSchema,
-    );
-    const offer = await host.next("TurnOffer");
-    assert.equal(offer.turnId, turn.turnId);
-    assert.equal(offer.model, model);
-    assert.ok(offer.credential.variables.some(({ name, value }) => name === secret.name && value === secret.value));
-    assert.equal(offer.credential.secretSetId, undefined);
-    assert.deepEqual(offer.credential.arguments, []);
-  });
+  }
 
   test("a box whose Claude Code mints no token within the code's mint budget is waited on past that budget and fails SetupTimedOut when its box says so", async () => {
     const { bearer, host, getJson } = await tenant();

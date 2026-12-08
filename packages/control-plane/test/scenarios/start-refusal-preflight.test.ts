@@ -36,9 +36,9 @@ test("person preflight records catalog refusals from the two start routes", asyn
   assert.equal(count() - beforeCatalog, 1);
   assert.equal(world.tenantRowsWritten() - catalogMeter, 2);
 
-  const beforeModel = count();
-  const modelMeter = world.tenantRowsWritten();
-  const model = await world.fetch(
+  const beforeIssue = count();
+  const issueMeter = world.tenantRowsWritten();
+  const issue = await world.fetch(
     world.owner,
     "POST",
     "/v1/sessions/from-issue",
@@ -51,11 +51,11 @@ test("person preflight records catalog refusals from the two start routes", asyn
       tags: ["crew:y"],
     }),
   );
-  assert.equal(model.status, 422);
-  const modelProblem = ProblemSchema.parse(await model.json());
-  assert.equal(modelProblem.code, "HarnessNotInCatalog");
-  assert.equal(count() - beforeModel, 1);
-  assert.equal(world.tenantRowsWritten() - modelMeter, 2);
+  assert.equal(issue.status, 422);
+  const issueProblem = ProblemSchema.parse(await issue.json());
+  assert.equal(issueProblem.code, "HarnessNotInCatalog");
+  assert.equal(count() - beforeIssue, 1);
+  assert.equal(world.tenantRowsWritten() - issueMeter, 2);
 
   const listed = await world.fetch(world.owner, "GET", "/v1/events?afterEventId=0&event=StartRefused");
   assert.equal(listed.status, 200);
@@ -71,7 +71,7 @@ test("person preflight records catalog refusals from the two start routes", asyn
       },
       {
         operation: "Start",
-        refusal: { code: modelProblem.code, detail: modelProblem.detail },
+        refusal: { code: issueProblem.code, detail: issueProblem.detail },
         caller: "Person",
         crewTags: ["crew:y"],
       },

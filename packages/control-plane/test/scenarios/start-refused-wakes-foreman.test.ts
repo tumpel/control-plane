@@ -168,9 +168,7 @@ test("a busy Foreman records a refused start and skips prebuilds, unreadable rel
   assert.deepEqual(await listRefusals(), first);
 });
 
-const code = "HarnessNotInCatalog";
-
-test(`a Foreman wakes after ${code}, resets on a successful retry and pauses on the tenth refusal in a row`, async (t) => {
+test("a Foreman wakes after HarnessNotInCatalog, resets on a successful retry and pauses on the tenth refusal in a row", async (t) => {
   const world = await World.open({ vars: { TUMPEL_SETTINGS: { ...SETTINGS, turnTotalBudgetSeconds: 7_200 } } });
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -239,7 +237,7 @@ test(`a Foreman wakes after ${code}, resets on a successful retry and pauses on 
     const before = world.tenantRowsWritten();
     const refused = await world.fetch(member, "POST", "/v1/sessions", refusedStart);
     assert.equal(refused.status, 422, await refused.clone().text());
-    assert.equal(ProblemSchema.parse(await refused.json()).code, code);
+    assert.equal(ProblemSchema.parse(await refused.json()).code, "HarnessNotInCatalog");
     assert.equal(world.tenantRowsWritten() - before, writes);
   };
   for (let attempt = 1; attempt <= 6; attempt++) {
@@ -257,7 +255,7 @@ test(`a Foreman wakes after ${code}, resets on a successful retry and pauses on 
   const [eventText] = events;
   assert.ok(eventText);
   const refusal = StartRefusedEventSchema.parse(JSON.parse(eventText));
-  assert.equal(refusal.refusal.code, code);
+  assert.equal(refusal.refusal.code, "HarnessNotInCatalog");
   assert.deepEqual(refusal.caller, { kind: "Turn", sessionId: foreman.sessionId, turnId: foremanTurn.offer.turnId });
   assert.deepEqual(refusal.crewTags, ["crew:x"]);
   assert.equal(counter(), 6);
@@ -299,7 +297,7 @@ test(`a Foreman wakes after ${code}, resets on a successful retry and pauses on 
       [],
     );
     wake = await claimForeman(world, host, foreman.sessionId);
-    assert.match(wake.offer.prompt, new RegExp(`"code":"${code}"`));
+    assert.match(wake.offer.prompt, /"code":"HarnessNotInCatalog"/);
   }
   assert.equal((await world.subscription(subscription.subscriptionId)).state, "Active");
   await refuse(wake.member, 12);

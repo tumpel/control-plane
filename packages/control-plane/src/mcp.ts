@@ -365,7 +365,7 @@ export const TOOLS: ToolDefinition[] = [
     "GET",
     "/v1/harnesses",
     NO_ARGUMENTS,
-    "List the harness catalog: every harness and version a tenant can pin, and for each credential it accepts, its modelSupport: Listed with the models it runs with that credential, or ProviderChecked when it takes any model its provider serves.",
+    "List the harnesses and versions a tenant can pin, and the credentials they accept. Listed gives suggested models for a credential. ProviderChecked leaves model selection to the provider.",
   ),
   rest(
     "tumpel_harness_list_pins",
