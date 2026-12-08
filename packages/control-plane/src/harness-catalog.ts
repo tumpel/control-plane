@@ -9,7 +9,7 @@ export const CLAUDE_CODE_VERSION = "2.1.325";
 export const CODEX_VERSION = "0.169.1";
 const CODEX_SIBLING_BINARY_PATHS = ["codex-code-mode-host", "codex-exec-server"];
 const OPENCODE_VERSION = "1.19.5";
-const PI_VERSION = "1.5.2";
+export const PI_VERSION = "1.5.2";
 export const GEMINI_VERSION = "0.71.1";
 const GEMINI_BUNDLE = {
   url: `https://github.com/google-gemini/gemini-cli/releases/download/v${GEMINI_VERSION}/gemini-cli-bundle.zip`,

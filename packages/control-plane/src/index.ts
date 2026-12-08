@@ -236,7 +236,7 @@ import { handleTriggers } from "./triggers.ts";
 import { TURN_TOKEN_SIGNING_PURPOSE } from "./turn-token.ts";
 import type { WebhookSender } from "./webhook-sender.ts";
 import { handleWebhooks } from "./webhooks.ts";
-import { harnessCredential, noRelease, personaFiles, pinRefusal, repositoryTokenUser } from "./write-checks.ts";
+import { noRelease, personaFiles, pinRefusal, repositoryTokenUser } from "./write-checks.ts";
 
 export { EventChannel } from "./event-channel.ts";
 export { HostChannel } from "./host-channel";
@@ -734,17 +734,13 @@ const personaWrite = async (
   const secretSetIds = requested === "SecretSetIdsRequired" ? held : requested;
   const union = await readPersonaKeys(env, caller, operation, secretSetIds);
   if (!union.ok) return union;
-  const { members, names } = union.value;
   const stored = await personaFiles(
     env,
     caller.tenantId,
     {
       harness: body.harness,
       files: body.files ?? [],
-      secretSetName: names.join(", "),
-      members,
       pins: (await tenantApi(env.TENANT, caller.tenantId).call("listPins", {})).pins,
-      newSecretSet: current === undefined || !sameSet(secretSetIds, current.secretSetIds),
     },
     operation,
   );
@@ -905,22 +901,10 @@ const secretSetRefusal = async (
   fields: PersonaSecretFields,
   operation: string,
 ): Promise<Response | null> => {
-  const tenant = tenantApi(env.TENANT, caller.tenantId);
   const ids = secretSetIdsOf(current.secretSetIds, fields);
   if (ids === "SecretSetIdsRequired" || sameSet(ids, current.secretSetIds)) return null;
   const union = await readPersonaKeys(env, caller, operation, ids);
-  if (!union.ok) return union.response;
-  const checked = harnessCredential(
-    {
-      harness: current.harness,
-      secretSetName: union.value.names.join(", "),
-      members: union.value.members,
-      pins: (await tenant.call("listPins", {})).pins,
-      newSecretSet: true,
-    },
-    operation,
-  );
-  return checked.ok ? null : checked.response;
+  return union.ok ? null : union.response;
 };
 
 const patchPersona = async (

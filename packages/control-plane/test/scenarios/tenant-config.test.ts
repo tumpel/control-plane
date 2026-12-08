@@ -343,14 +343,7 @@ test("a taken name, a repeated member, two credentials for one provider and dele
   );
   assert.equal(unknown.status, 422);
   const keyless = await world.postJson("/v1/personas", { ...persona, name: "Keyless", harness: "Codex" }, bearer);
-  assert.equal(keyless.status, 422);
-  const refusal = ProblemSchema.parse(await keyless.json());
-  assert.equal(refusal.code, "NoCredential");
-  assert.equal(
-    refusal.detail,
-    "secret set twin holds no credential Codex reads: a CredentialFile for OpenAi, or a ApiKey for OpenAi, or a ApiKey for OpenRouter",
-  );
-  assert.equal(refusal.fix, "Add one of those to that secret set, then repeat personas.create");
+  assert.equal(keyless.status, 200);
 
   const inUse = await world.request(`/v1/secret-sets/${secretSetId}`, { method: "DELETE", headers: bearer });
   assert.equal(inUse.status, 409);

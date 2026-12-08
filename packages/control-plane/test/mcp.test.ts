@@ -329,16 +329,16 @@ test("every MCP tool answers what its REST operation answers, and no secret valu
     { secretSetId: defaultSet.secretSetId },
     bearer,
   );
-  assert.equal(keylessPatch.status, 422);
-  assert.equal(ProblemSchema.parse(await keylessPatch.json()).code, "NoCredential");
+  assert.equal(keylessPatch.status, 200);
+  assert.equal(PersonaSchema.parse(await keylessPatch.json()).secretSetId, defaultSet.secretSetId);
   const keyless = await send(
     "PUT",
     `/v1/personas/${persona.personaId}`,
     { name: "Reviewer", secretSetId: defaultSet.secretSetId, connectorIds: [], files: [] },
     bearer,
   );
-  assert.equal(keyless.status, 422);
-  assert.equal(ProblemSchema.parse(await keyless.json()).code, "NoCredential");
+  assert.equal(keyless.status, 200);
+  assert.equal(PersonaSchema.parse(await keyless.json()).secretSetId, defaultSet.secretSetId);
   const unlisted = await send(
     "PUT",
     `/v1/personas/${persona.personaId}`,

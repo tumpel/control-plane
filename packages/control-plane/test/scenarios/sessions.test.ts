@@ -36,7 +36,7 @@ import {
   WhoamiSchema,
 } from "@tumpel/schemas";
 import { z } from "zod";
-import { CLAUDE_CODE_VERSION, CODEX_VERSION, GEMINI_VERSION } from "../../src/harness-catalog.ts";
+import { CLAUDE_CODE_VERSION, CODEX_VERSION, GEMINI_VERSION, PI_VERSION } from "../../src/harness-catalog.ts";
 import type { ReleaseManifest } from "../../src/releases.ts";
 import { steerSettings } from "../../src/steer.ts";
 import { CLAUDE_CODE_AMD64_RELEASE } from "../release-fixture.ts";
@@ -85,6 +85,14 @@ const RELEASE: ReleaseManifest = {
       architecture: "Amd64",
       layerDigest: "7".repeat(64),
       manifestDigest: "8".repeat(64),
+      sizeBytes: 65536,
+    },
+    {
+      harness: "PiDev",
+      harnessVersion: PI_VERSION,
+      architecture: "Amd64",
+      layerDigest: "9".repeat(64),
+      manifestDigest: "a".repeat(64),
       sizeBytes: 65536,
     },
     {
@@ -555,23 +563,6 @@ test("a start against a current.json of the previous shape is refused ImageNotRe
   assert.equal(problem.code, "ImageNotReleased");
   assert.match(problem.detail, /the published release is unreadable: current\.json .* bases/);
   assert.equal(problem.fix, "Ask the operator to publish a release with the release workflow, then start again");
-});
-
-test("a start naming a model the harness does not run is refused ModelUnsupported and places no session", async () => {
-  const { bearer, getJson, sessionStart } = await tenant();
-  const refusal = await postJson(
-    "/v1/sessions",
-    { ...(await sessionStart()), model: "gpt-5-codex", prompt: "wrong model" },
-    bearer,
-  );
-  assert.equal(refusal.status, 422);
-  const problem = ProblemSchema.parse(await refusal.json());
-  assert.equal(problem.code, "ModelUnsupported");
-  assert.match(
-    problem.detail,
-    /^ClaudeCode does not run model gpt-5-codex with ApiKey ANTHROPIC of .*; it runs opus, .*claude-sonnet-5-5/,
-  );
-  assert.deepEqual(await getJson("/v1/sessions?limit=50", SessionSchema.array()), []);
 });
 
 test("a deploy drain refuses new sessions and turns DeployInProgress and counts each host's running turns until they end", async () => {
@@ -1264,8 +1255,8 @@ suite("sessions", () => {
     await until("the secret set holding the rewritten file", keys, (read) => read[0]?.expiresAt === refreshedAt);
   });
 
-  test("a Gemini sign-in takes a code, stores oauth_creds.json in rows that do not grow with it, and a turn gets it as a file", async () => {
-    const { bearer, host, hostId, tenantId, getJson, github, tool, toolRefusal } = await tenant();
+  test("a Gemini sign-in stores oauth_creds.json, and a turn with an unlisted model gets it as a file", async () => {
+    const { bearer, host, hostId, tenantId, getJson, github, tool } = await tenant();
     const rows = () => world.rowsWritten({ tenantId, token: "" }) + world.db.sql.rowsWritten + world.hostRows(hostId);
     const credsFile = (bytes: number) =>
       JSON.stringify({ access_token: "a".repeat(bytes), refresh_token: "gemini-e2e-refresh", expiry_date: 1 });
@@ -1320,12 +1311,10 @@ suite("sessions", () => {
     assert.equal(persona.status, 200, await persona.clone().text());
     const { personaId } = PersonaSchema.parse(await persona.json());
     const start = { repository: "https://github.com/acme/app.git", personaId, prompt: "hello" };
-    assert.match(
-      await toolRefusal("tumpel_session_start", { ...start, model: "gemini-2.5-pro" }),
-      /it runs auto, pro, flash, flash-lite\./,
-    );
-    await tool("tumpel_session_start", { ...start, model: "flash" }, StartedSessionSchema);
+    const model = "gemini-2.5-pro";
+    await tool("tumpel_session_start", { ...start, model }, StartedSessionSchema);
     const turn = await host.next("TurnOffer");
+    assert.equal(turn.model, model);
     assert.deepEqual(turn.credential.credentialFile, { path: ".gemini/oauth_creds.json", value });
     for (const fixed of [
       { name: "GOOGLE_GENAI_USE_GCA", value: "true" },
@@ -1356,7 +1345,7 @@ suite("sessions", () => {
     assert.equal(turnState(), 5, "the turn end, its write-back included, writes a fixed count");
   });
 
-  test("the harness list offers a Gemini API key and a Gemini start dispatches it", async () => {
+  test("the harness list offers a Gemini API key and a Gemini start matches a variable by name", async () => {
     const { bearer, host, tenantId, tool } = await tenant();
     const catalog = await tool("tumpel_harness_list", {}, HarnessCatalogEntrySchema.array());
     const gemini = catalog.find((entry) => entry.harness === "Gemini");
@@ -1377,7 +1366,7 @@ suite("sessions", () => {
     const value = "gemini-e2e-key";
     const created = await postJson(
       "/v1/secret-sets",
-      { name: "Gemini API key", secrets: [{ kind: "ApiKey", name: "GEMINI_API_KEY", provider: "Google", value }] },
+      { name: "Gemini API key", secrets: [{ kind: "Variable", name: "GEMINI_API_KEY", value }] },
       bearer,
     );
     assert.equal(created.status, 200, await created.clone().text());
@@ -1396,6 +1385,7 @@ suite("sessions", () => {
     );
     const offer = await host.next("TurnOffer");
     assert.equal(offer.turnId, turn.turnId);
+    assert.equal(offer.credential.secretSetId, secretSetId);
     assert.deepEqual(
       offer.credential.variables.find(({ name }) => name === "GEMINI_API_KEY"),
       {
@@ -1405,6 +1395,38 @@ suite("sessions", () => {
     );
     assert.ok(!offer.credential.variables.some(({ name }) => name === "GOOGLE_GENAI_USE_GCA"));
     assert.equal(offer.credential.credentialFile, undefined);
+  });
+
+  test("a Pi start passes a native provider model and its variable to the host", async () => {
+    const { bearer, host, tenantId, tool } = await tenant();
+    await installPrebuiltApp(tenantId);
+    const secret = { name: "MISTRAL_API_KEY", value: "pi-e2e-key" };
+    const created = await postJson(
+      "/v1/secret-sets",
+      { name: "Pi Mistral key", secrets: [{ kind: "Variable", ...secret }] },
+      bearer,
+    );
+    assert.equal(created.status, 200, await created.clone().text());
+    const { secretSetId } = SecretSetSchema.parse(await created.json());
+    const persona = await postJson(
+      "/v1/personas",
+      { name: "Pi", harness: "PiDev", secretSetId, connectorIds: [], files: [] },
+      bearer,
+    );
+    assert.equal(persona.status, 200, await persona.clone().text());
+    const { personaId } = PersonaSchema.parse(await persona.json());
+    const model = "mistral/mistral-large-latest";
+    const { turn } = await tool(
+      "tumpel_session_start",
+      { repository: "https://github.com/prebuilt/app", personaId, model, prompt: "hello" },
+      StartedSessionSchema,
+    );
+    const offer = await host.next("TurnOffer");
+    assert.equal(offer.turnId, turn.turnId);
+    assert.equal(offer.model, model);
+    assert.ok(offer.credential.variables.some(({ name, value }) => name === secret.name && value === secret.value));
+    assert.equal(offer.credential.secretSetId, undefined);
+    assert.deepEqual(offer.credential.arguments, []);
   });
 
   test("a box whose Claude Code mints no token within the code's mint budget is waited on past that budget and fails SetupTimedOut when its box says so", async () => {

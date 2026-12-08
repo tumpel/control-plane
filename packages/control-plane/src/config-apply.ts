@@ -17,7 +17,6 @@ import {
   configSetNames,
   type HarnessPinCreate,
   type Live,
-  type Member,
   type Planned,
   type PlannedFile,
   type PlanRequest,
@@ -99,8 +98,6 @@ interface Prepare {
   principalId: string;
   values: Map<string, string>;
   setIds: Map<string, string>;
-  members: Map<string, Member[]>;
-  heldSets: Map<string, string[]>;
   connectorIds: Map<string, string>;
   pins: HarnessPinCreate[];
 }
@@ -118,28 +115,14 @@ const setIdOf = (prepare: Prepare, name: string): string => {
   return secretSetId;
 };
 
-const membersOf = (prepare: Prepare, name: string): Member[] => {
-  const members = prepare.members.get(name);
-  if (members === undefined) throw new Error(`secret set ${name} has no members after the plan held it`);
-  return members;
-};
-
-const checkedFiles = (
-  prepare: Prepare,
-  persona: ConfigPersona,
-  files: PlannedFile[],
-  newSecretSet: boolean,
-): Promise<Outcome<StoredFile[]>> =>
+const checkedFiles = (prepare: Prepare, persona: ConfigPersona, files: PlannedFile[]): Promise<Outcome<StoredFile[]>> =>
   personaFiles(
     prepare.env,
     prepare.tenantId,
     {
       harness: persona.harness,
       files: fileWrites(files),
-      secretSetName: configSetNames(persona).join(", "),
-      members: configSetNames(persona).flatMap((name) => membersOf(prepare, name)),
       pins: prepare.pins,
-      newSecretSet,
     },
     OPERATION,
   );
@@ -178,7 +161,7 @@ const writeOf = async (step: Step, prepare: Prepare): Promise<Outcome<ConfigWrit
     case "DeleteSecretSet":
       return { ok: true, value: { kind: "DeleteSecretSet", secretSetId: step.secretSetId } };
     case "CreatePersona": {
-      const files = await checkedFiles(prepare, step.persona, step.files, true);
+      const files = await checkedFiles(prepare, step.persona, step.files);
       if (!files.ok) return files;
       const secretSetIds = configSetNames(step.persona).map((name) => setIdOf(prepare, name));
       return {
@@ -201,9 +184,7 @@ const writeOf = async (step: Step, prepare: Prepare): Promise<Outcome<ConfigWrit
     }
     case "UpdatePersona": {
       const secretSetIds = configSetNames(step.persona).map((name) => setIdOf(prepare, name));
-      const held = prepare.heldSets.get(step.personaId);
-      const newSecretSet = held?.length !== secretSetIds.length || secretSetIds.some((id) => !held.includes(id));
-      const files = await checkedFiles(prepare, step.persona, step.files, newSecretSet);
+      const files = await checkedFiles(prepare, step.persona, step.files);
       if (!files.ok) return files;
       return {
         ok: true,
@@ -270,16 +251,11 @@ const prepared = async (
     principalId,
     values,
     setIds: new Map(live.secretSets.map((set) => [set.name, set.secretSetId])),
-    members: new Map(live.secretSets.map((set) => [set.name, set.keys])),
-    heldSets: new Map(live.personas.map((persona) => [persona.personaId, persona.secretSetIds])),
     connectorIds: new Map(live.connectors.map((connector) => [connector.name, connector.connectorId])),
     pins: config.harnessPins,
   };
   for (const step of steps) {
     if (step.kind === "CreateSecretSet") prepare.setIds.set(step.secretSet.name, crypto.randomUUID());
-    if (step.kind === "CreateSecretSet" || step.kind === "UpdateSecretSet" || step.kind === "RewriteSecretSet") {
-      prepare.members.set(step.secretSet.name, secretValuesOf(step.secretSet, values));
-    }
   }
   const writes: ConfigWrite[] = [];
   for (const step of steps) {

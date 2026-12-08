@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { MCP_PATH } from "@tumpel/api/constants";
-import { checkModelCredential, credentialProblem, dispatchVariables, type SecretMember } from "@tumpel/api/credentials";
+import { credentialProblem, type SecretMember } from "@tumpel/api/credentials";
 import type { BoxRetentionSchema, ServeConnectorTokenResultSchema } from "@tumpel/schemas";
 import {
   CredentialHandoverSchema,
@@ -24,7 +24,7 @@ import {
   type SteerSchema,
   StopFailureSchema,
   TranscriptLineSchema,
-  TurnCredentialRefusedSchema,
+  type TurnCredentialRefusedSchema,
   TurnFailedEventSchema,
   TurnFailureSchema,
   TurnImageSchema,
@@ -93,6 +93,7 @@ import {
 } from "./github.ts";
 import { appKey, installationOn, installationsOf, storeBotUserId, storedApp } from "./github-store.ts";
 import { catalogEntry, GOAL_FOLDS, GOAL_TURN_CAP } from "./harness-catalog";
+import { dispatchVariables, expiredCredential, harnessCredentialOf } from "./harness-credentials.ts";
 import { type HostEntry, type HostRecord, hostOf, listHosts, type OfferSent, withReportedHealth } from "./hosts";
 import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
@@ -3383,12 +3384,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (union.kind === "Unreadable") throw new Error(unreadableSecretSet("turns.send", union).detail);
     const entry = catalogEntry(session.harness, session.harness_version);
     if (entry === undefined) throw new Error(`${session.harness} ${session.harness_version} left the harness catalog`);
-    const checked = checkModelCredential(entry, union.members, session.model, now);
-    if (checked.kind !== "Usable") {
+    const match = harnessCredentialOf(entry, union.members, session.model);
+    const expired = expiredCredential(match?.member, now);
+    if (expired !== undefined) {
       return {
         kind: "CredentialRefused",
         personaId: session.persona_id,
-        refusal: TurnCredentialRefusedSchema.shape.refusal.parse(checked),
+        refusal: expired,
       };
     }
     const uses =
@@ -4460,24 +4462,21 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return { kind: "Withdrawn" };
     }
     const members = await this.unsealMembers(union.members);
-    const checked = prebuild === null ? checkModelCredential(entry, members, session.model, now) : null;
-    const harnessHolder =
-      checked?.kind === "Usable" ? union.members.find(({ row }) => row.name === checked.credential.name) : undefined;
-    const dispatch =
-      prebuild === null
-        ? dispatchVariables(entry, members, session.model, now)
-        : { kind: "Ready" as const, variables: [], arguments: [] };
-    if (dispatch.kind !== "Ready") {
-      const holder = "name" in dispatch ? union.members.find(({ row }) => row.name === dispatch.name) : undefined;
-      const owner =
-        holder === undefined
-          ? `secret set${sets.length === 1 ? "" : "s"} ${sets.map(({ name }) => name).join(", ")}`
-          : `secret set ${holder.set.name}`;
-      const refused = credentialProblem(dispatch, owner, session.harness, "send the turn again");
-      const reason = dispatch.kind === "Expired" ? "CredentialExpired" : "CredentialRefused";
-      await this.failTurn(tenantId, turnId, reason, `${refused.detail}; ${refused.fix}`, iso(now));
+    const match = harnessCredentialOf(entry, members, session.model);
+    const harnessHolder = union.members.find(({ row }) => row.name === match?.member.name);
+    const expired = expiredCredential(match?.member, now);
+    if (expired !== undefined) {
+      if (harnessHolder === undefined) throw new Error(`the secret set for member ${expired.name} vanished`);
+      const refused = credentialProblem(
+        expired,
+        `secret set ${harnessHolder.set.name}`,
+        session.harness,
+        "send the turn again",
+      );
+      await this.failTurn(tenantId, turnId, "CredentialExpired", `${refused.detail}; ${refused.fix}`, iso(now));
       return { kind: "Withdrawn" };
     }
+    const dispatch = dispatchVariables(entry, members, match);
     const settings = settingsOf(this.env);
     const guest = await this.guestImage(
       tenantId,

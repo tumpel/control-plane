@@ -1,8 +1,4 @@
-import {
-  checkModelCredential,
-  credentialProblem,
-  type CredentialRefusal as HarnessRefusal,
-} from "@tumpel/api/credentials";
+import { credentialProblem, type CredentialRefusal as HarnessRefusal } from "@tumpel/api/credentials";
 import {
   SessionBaseSchema,
   SessionListQuerySchema,
@@ -33,6 +29,7 @@ import {
   type HarnessCatalogEntry,
   pinnedEntry,
 } from "./harness-catalog.ts";
+import { expiredCredential, harnessCredentialOf } from "./harness-credentials.ts";
 import { type HostRecord, hostOf, listHostRecords, type Outcome } from "./hosts.ts";
 import { issues, json, noContent, type Parsed, parseBody, problem, type Refused, refuse } from "./http.ts";
 import { type Caller, whoamiOf } from "./identity.ts";
@@ -391,8 +388,9 @@ export const checkStart = (check: StartCheck): Accepted<HarnessCatalogEntry> | C
       }),
     };
   }
-  const credential = checkModelCredential(entry, union.members, check.model, check.now);
-  if (credential.kind !== "Usable") {
+  const match = harnessCredentialOf(entry, union.members, check.model);
+  const credential = expiredCredential(match?.member, check.now);
+  if (credential !== undefined) {
     return {
       kind: "CredentialRefused",
       credential,
@@ -522,19 +520,7 @@ export const refusalCode = (reply: StartFailure | SendFailure): z.infer<typeof S
     case "Catalog":
       return "HarnessNotInCatalog";
     case "CredentialRefused":
-      switch (reply.credential.kind) {
-        case "NoCredential":
-        case "NoModelCredential":
-          return "NoCredential";
-        case "Expired":
-          return "CredentialExpired";
-        case "ModelUnsupported":
-          return "ModelUnsupported";
-        case "Unsupported":
-        case "ToolVariableMissing":
-          return null;
-      }
-      break;
+      return reply.credential.kind === "Expired" ? "CredentialExpired" : null;
     case "Stranded":
     case "Unplaced":
     case "NeverPlaceable":
