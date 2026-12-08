@@ -116,6 +116,33 @@ test("a cleanup run after a release deletes an orphan pack older than an hour, k
   }
 });
 
+test("cleanup reports a stored snapshot with no manifest in object storage and sweeps old orphan packs", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const liveChunks = tree(10, "live");
+  await startsStored(world, host, "the live tree", liveChunks);
+  const missing = await startsStored(world, host, "the missing tree", tree(10, "missing"));
+  const archived = await startsStored(world, host, "the archived tree", tree(10, "archived"));
+  const missingObjects = await world.store.list({ prefix: missing.storageKey });
+  await world.store.delete(missingObjects.objects.map(({ key }) => key));
+  const orphan = packKey(sha256("old orphan beside the missing manifest"));
+  await world.store.put(orphan, "pack");
+  await world.tick(61 * MINUTE_MS);
+  const reported = t.mock.method(console, "error");
+
+  await archives(world, archived.sessionId);
+  await world.restartTenant();
+  await world.tick(10 * MINUTE_MS);
+  await cleanupSteps(world);
+
+  assert.equal(reported.mock.callCount(), 1);
+  assert.match(String(reported.mock.calls[0]?.arguments[0]), /SnapshotManifestMissing/);
+  assert.ok(String(reported.mock.calls[0]?.arguments[0]).includes(missing.storageKey));
+  assert.equal(await world.store.head(orphan), null);
+  for (const { packDigest } of liveChunks) assert.notEqual(await world.store.head(packKey(packDigest)), null);
+});
+
 test("a snapshot stored during a run keeps the old pack it reuses from the snapshot it releases, and the run skips the released input", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());

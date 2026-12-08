@@ -67,8 +67,16 @@ const mark = async (
     return packs.length * PACK_LIST_ENTRY_BYTES;
   }
   const listed = await store.get(packListKey(input.storage_key));
-  if (listed === null && !held(storage, input)) return 0;
-  if (listed === null) throw new Error(`snapshot ${input.storage_key} is stored but has no pack list to mark`);
+  if (listed === null) {
+    if (!held(storage, input)) return 0;
+    if ((await store.head(input.storage_key)) !== null) {
+      throw new Error(`snapshot ${input.storage_key} is stored but has no pack list to mark`);
+    }
+    console.error(
+      `SnapshotManifestMissing: pack cleanup skipped stored snapshot ${input.storage_key} because object storage has no root or pack list`,
+    );
+    return 0;
+  }
   for (const packDigest of PackListSchema.parse(JSON.parse(await listed.text()))) marked.add(packDigest);
   return listed.size;
 };
