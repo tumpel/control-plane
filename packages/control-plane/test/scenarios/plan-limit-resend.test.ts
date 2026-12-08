@@ -338,11 +338,18 @@ test("refused resends record each refusal once with the caller that started or s
   const { secretSetId } = PersonaSchema.parse(
     await (await world.fetch(world.owner, "GET", `/v1/personas/${session.personaId}`)).json(),
   );
-  await world.call("removeSecretMember", {
+  await world.call("setSecretMember", {
     tenantId: TENANT_ID,
     caller: { kind: "Person", principalId: PRINCIPAL_ID },
     secretSetId,
-    name: "ANTHROPIC_API_KEY",
+    member: {
+      kind: "SubscriptionToken",
+      name: "ANTHROPIC_API_KEY",
+      provider: "Anthropic",
+      expiresAt: new Date(reset).toISOString(),
+      value: "expired-token",
+    },
+    githubUser: null,
     now: Date.now(),
   });
   await world.tick(reset - Date.now());
@@ -356,8 +363,8 @@ test("refused resends record each refusal once with the caller that started or s
   assert.deepEqual(
     events.map((event) => ({ operation: event.operation, code: event.refusal.code, caller: event.caller })),
     [
-      { operation: "Send", code: "NoCredential", caller },
-      { operation: "Send", code: "NoCredential", caller },
+      { operation: "Send", code: "CredentialExpired", caller },
+      { operation: "Send", code: "CredentialExpired", caller },
     ],
   );
 });

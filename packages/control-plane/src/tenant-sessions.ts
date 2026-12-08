@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { MCP_PATH } from "@tumpel/api/constants";
-import { checkModelCredential, credentialProblem, dispatchVariables, type SecretMember } from "@tumpel/api/credentials";
+import { credentialProblem, type SecretMember } from "@tumpel/api/credentials";
 import type { BoxRetentionSchema, ServeConnectorTokenResultSchema } from "@tumpel/schemas";
 import {
   CredentialHandoverSchema,
@@ -24,7 +24,6 @@ import {
   type SteerSchema,
   StopFailureSchema,
   TranscriptLineSchema,
-  TurnCredentialRefusedSchema,
   TurnFailedEventSchema,
   TurnFailureSchema,
   TurnImageSchema,
@@ -93,6 +92,7 @@ import {
 } from "./github.ts";
 import { appKey, installationOn, installationsOf, storeBotUserId, storedApp } from "./github-store.ts";
 import { catalogEntry, GOAL_FOLDS, GOAL_TURN_CAP } from "./harness-catalog";
+import { type CredentialRefusal, dispatchVariables, harnessCredentialOf } from "./harness-credentials.ts";
 import { type HostEntry, type HostRecord, hostOf, listHosts, type OfferSent, withReportedHealth } from "./hosts";
 import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
@@ -239,8 +239,6 @@ export type Started<T> =
 export type SessionStarted<T> = Started<T> | z.infer<typeof SessionTagsOverLimitSchema>;
 
 type ImageLookup = { kind: "Read"; image: ImageAvailability } | ReleaseUnreadable;
-
-export type CredentialRefusal = z.infer<typeof TurnCredentialRefusedSchema>["refusal"];
 
 export type Sent =
   | { kind: "Sent"; turn: Turn }
@@ -3383,12 +3381,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (union.kind === "Unreadable") throw new Error(unreadableSecretSet("turns.send", union).detail);
     const entry = catalogEntry(session.harness, session.harness_version);
     if (entry === undefined) throw new Error(`${session.harness} ${session.harness_version} left the harness catalog`);
-    const checked = checkModelCredential(entry, union.members, session.model, now);
-    if (checked.kind !== "Usable") {
+    const credential = harnessCredentialOf(entry, union.members, session.model, now);
+    if (credential?.kind === "Expired") {
       return {
         kind: "CredentialRefused",
         personaId: session.persona_id,
-        refusal: TurnCredentialRefusedSchema.shape.refusal.parse(checked),
+        refusal: credential,
       };
     }
     const uses =
@@ -4460,22 +4458,18 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return { kind: "Withdrawn" };
     }
     const members = await this.unsealMembers(union.members);
-    const checked = prebuild === null ? checkModelCredential(entry, members, session.model, now) : null;
-    const harnessHolder =
-      checked?.kind === "Usable" ? union.members.find(({ row }) => row.name === checked.credential.name) : undefined;
-    const dispatch =
-      prebuild === null
-        ? dispatchVariables(entry, members, session.model, now)
-        : { kind: "Ready" as const, variables: [], arguments: [] };
-    if (dispatch.kind !== "Ready") {
-      const holder = "name" in dispatch ? union.members.find(({ row }) => row.name === dispatch.name) : undefined;
-      const owner =
-        holder === undefined
-          ? `secret set${sets.length === 1 ? "" : "s"} ${sets.map(({ name }) => name).join(", ")}`
-          : `secret set ${holder.set.name}`;
-      const refused = credentialProblem(dispatch, owner, session.harness, "send the turn again");
-      const reason = dispatch.kind === "Expired" ? "CredentialExpired" : "CredentialRefused";
-      await this.failTurn(tenantId, turnId, reason, `${refused.detail}; ${refused.fix}`, iso(now));
+    const dispatch = dispatchVariables(entry, members, session.model, now);
+    const memberName = dispatch.kind === "Expired" ? dispatch.name : dispatch.memberName;
+    const harnessHolder = union.members.find(({ row }) => row.name === memberName);
+    if (dispatch.kind === "Expired") {
+      if (harnessHolder === undefined) throw new Error(`the secret set for member ${dispatch.name} vanished`);
+      const refused = credentialProblem(
+        dispatch,
+        `secret set ${harnessHolder.set.name}`,
+        session.harness,
+        "send the turn again",
+      );
+      await this.failTurn(tenantId, turnId, "CredentialExpired", `${refused.detail}; ${refused.fix}`, iso(now));
       return { kind: "Withdrawn" };
     }
     const settings = settingsOf(this.env);

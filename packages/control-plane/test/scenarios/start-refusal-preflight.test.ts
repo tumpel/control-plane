@@ -2,10 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { PersonaSchema, PrepareOfferResultSchema, ProblemSchema, StartRefusedEventSchema } from "@tumpel/schemas";
 import { z } from "zod";
-import { GITHUB_TOKEN_PREFIX } from "./harness/github.ts";
-import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
+import { TENANT_ID, World } from "./harness/world.ts";
 
-test("person preflight records catalog and model refusals from the two start routes", async (t) => {
+test("person preflight records catalog refusals from the two start routes", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
@@ -37,18 +36,9 @@ test("person preflight records catalog and model refusals from the two start rou
   assert.equal(count() - beforeCatalog, 1);
   assert.equal(world.tenantRowsWritten() - catalogMeter, 2);
 
-  await world.call("unpin", { harness: "ClaudeCode" });
-  await world.call("setSecretMember", {
-    tenantId: TENANT_ID,
-    caller: { kind: "Person", principalId: PRINCIPAL_ID },
-    secretSetId: persona.secretSetId,
-    member: { kind: "Variable", name: "GITHUB_TOKEN", value: `${GITHUB_TOKEN_PREFIX}refusal` },
-    githubUser: { githubUserId: 1, login: "scenario" },
-    now: Date.now(),
-  });
-  const beforeModel = count();
-  const modelMeter = world.tenantRowsWritten();
-  const model = await world.fetch(
+  const beforeIssue = count();
+  const issueMeter = world.tenantRowsWritten();
+  const issue = await world.fetch(
     world.owner,
     "POST",
     "/v1/sessions/from-issue",
@@ -57,15 +47,15 @@ test("person preflight records catalog and model refusals from the two start rou
       owner: "acme",
       name: "app",
       issueNumber: 12,
-      model: "unsupported-model",
+      model: "opus",
       tags: ["crew:y"],
     }),
   );
-  assert.equal(model.status, 422);
-  const modelProblem = ProblemSchema.parse(await model.json());
-  assert.equal(modelProblem.code, "ModelUnsupported");
-  assert.equal(count() - beforeModel, 1);
-  assert.equal(world.tenantRowsWritten() - modelMeter, 2);
+  assert.equal(issue.status, 422);
+  const issueProblem = ProblemSchema.parse(await issue.json());
+  assert.equal(issueProblem.code, "HarnessNotInCatalog");
+  assert.equal(count() - beforeIssue, 1);
+  assert.equal(world.tenantRowsWritten() - issueMeter, 2);
 
   const listed = await world.fetch(world.owner, "GET", "/v1/events?afterEventId=0&event=StartRefused");
   assert.equal(listed.status, 200);
@@ -81,7 +71,7 @@ test("person preflight records catalog and model refusals from the two start rou
       },
       {
         operation: "Start",
-        refusal: { code: modelProblem.code, detail: modelProblem.detail },
+        refusal: { code: issueProblem.code, detail: issueProblem.detail },
         caller: "Person",
         crewTags: ["crew:y"],
       },
@@ -89,7 +79,7 @@ test("person preflight records catalog and model refusals from the two start rou
   );
 });
 
-test("Foreman preflight keeps its model refusal when more than 16 tags would be inherited", async (t) => {
+test("Foreman preflight keeps its catalog refusal when more than 16 tags would be inherited", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
@@ -134,6 +124,7 @@ test("Foreman preflight keeps its model refusal when more than 16 tags would be 
   const { accessToken } = z.object({ accessToken: z.string() }).parse(await token.json());
   const sql = world.tenantStorage(TENANT_ID).sql;
   const count = (): number => Number(sql.exec("SELECT COUNT(*) AS count FROM events").one().count);
+  await world.call("pin", { pin: { harness: "ClaudeCode", harnessVersion: "2.1.1" }, now: Date.now() });
   const rows = count();
   const before = world.tenantRowsWritten();
   const refused = await world.fetch(
@@ -143,14 +134,14 @@ test("Foreman preflight keeps its model refusal when more than 16 tags would be 
     JSON.stringify({
       personaId: foreman.personaId,
       repository: foreman.repository,
-      model: "unsupported-model",
+      model: "opus",
       prompt: "start work",
       tags: Array.from({ length: 16 }, (_, index) => `own:${index}`),
     }),
   );
   assert.equal(refused.status, 422);
   const problem = ProblemSchema.parse(await refused.json());
-  assert.equal(problem.code, "ModelUnsupported");
+  assert.equal(problem.code, "HarnessNotInCatalog");
   assert.equal(count() - rows, 0);
   assert.equal(world.tenantRowsWritten() - before, 0);
 });

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { dispatchVariables, type SecretMember } from "@tumpel/api/credentials";
+import type { SecretMember } from "@tumpel/api/credentials";
+import { dispatchVariables } from "../src/harness-credentials.ts";
 
 const claudeCode = {
   credentialChoice: "CatalogOrder" as const,
@@ -94,9 +95,10 @@ const apiKey: SecretMember = { kind: "ApiKey", name: "ANTHROPIC", provider: "Ant
 const openAi: SecretMember = { kind: "ApiKey", name: "OPENAI", provider: "OpenAi", value: "sk-openai" };
 const github: SecretMember = { kind: "Variable", name: "GITHUB_TOKEN", value: "ghp" };
 
-test("the credential's kind picks the variable the harness reads, and every other member keeps its name", () => {
+test("a typed credential with a custom name uses the catalog variable", () => {
   assert.deepEqual(dispatchVariables(claudeCode, [apiKey, github], MODEL, NOW), {
     kind: "Ready",
+    memberName: apiKey.name,
     variables: [
       { name: "ANTHROPIC_API_KEY", value: "sk-ant" },
       { name: "GITHUB_TOKEN", value: "ghp" },
@@ -105,6 +107,7 @@ test("the credential's kind picks the variable the harness reads, and every othe
   });
   assert.deepEqual(dispatchVariables(claudeCode, [token("2026-11-15T00:00:00+01:00"), openAi], MODEL, NOW), {
     kind: "Ready",
+    memberName: "ANTHROPIC",
     variables: [
       { name: "CLAUDE_CODE_OAUTH_TOKEN", value: "oauth-token" },
       { name: "OPENAI", value: "sk-openai" },
@@ -113,6 +116,7 @@ test("the credential's kind picks the variable the harness reads, and every othe
   });
   assert.deepEqual(dispatchVariables(codex, [apiKey, openAi], MODEL, NOW), {
     kind: "Ready",
+    memberName: openAi.name,
     variables: [
       { name: "OPENAI_API_KEY", value: "sk-openai" },
       { name: "ANTHROPIC", value: "sk-ant" },
@@ -147,13 +151,14 @@ test("a login file reaches the box as a file at its catalog path, never as a var
   };
   assert.deepEqual(dispatchVariables(signedIn, [file, github], MODEL, NOW), {
     kind: "Ready",
+    memberName: file.name,
     variables: [{ name: "GITHUB_TOKEN", value: "ghp" }],
     arguments: ["-c", 'cli_auth_credentials_store="file"'],
     credentialFile: { path: ".codex/auth.json", value: '{"tokens":{}}' },
   });
 });
 
-test("a subscription token at or past its expiry refuses the dispatch by name", () => {
+test("an expired selected subscription token refuses dispatch", () => {
   assert.deepEqual(dispatchVariables(claudeCode, [token("2026-11-14T13:00:00+01:00"), github], MODEL, NOW), {
     kind: "Expired",
     name: "ANTHROPIC",
@@ -162,27 +167,33 @@ test("a subscription token at or past its expiry refuses the dispatch by name", 
   assert.equal(dispatchVariables(claudeCode, [token("2026-11-14T13:00:01+01:00")], MODEL, NOW).kind, "Ready");
 });
 
-test("a set without a credential for the harness's provider has nothing to dispatch", () => {
+test("a set without a matching credential dispatches each member under its own name", () => {
   assert.deepEqual(dispatchVariables(codex, [apiKey, github], MODEL, NOW), {
-    kind: "NoCredential",
-    accepted: codex.credentials,
+    kind: "Ready",
+    variables: [
+      { name: apiKey.name, value: apiKey.value },
+      { name: github.name, value: github.value },
+    ],
+    arguments: [],
   });
 });
 
-test("an ApiKey of a provider serving the harness's API lands in its variables, and the first accepted credential wins", () => {
+test("a variable named for the first catalog credential takes precedence", () => {
   const openRouter: SecretMember = { kind: "ApiKey", name: "API_KEY", provider: "OpenRouter", value: "sk-or" };
   const stray: SecretMember = { kind: "Variable", name: "ANTHROPIC_API_KEY", value: "stale" };
   assert.deepEqual(dispatchVariables(claudeCode, [openRouter, stray, github], MODEL, NOW), {
     kind: "Ready",
+    memberName: stray.name,
     variables: [
-      { name: "ANTHROPIC_AUTH_TOKEN", value: "sk-or" },
-      { name: "ANTHROPIC_BASE_URL", value: "https://openrouter.ai/api" },
+      { name: "ANTHROPIC_API_KEY", value: "stale" },
+      { name: "API_KEY", value: "sk-or" },
       { name: "GITHUB_TOKEN", value: "ghp" },
     ],
     arguments: [],
   });
   assert.deepEqual(dispatchVariables(claudeCode, [openRouter, apiKey], MODEL, NOW), {
     kind: "Ready",
+    memberName: apiKey.name,
     variables: [
       { name: "ANTHROPIC_API_KEY", value: "sk-ant" },
       { name: "API_KEY", value: "sk-or" },
@@ -191,15 +202,12 @@ test("an ApiKey of a provider serving the harness's API lands in its variables, 
   });
 });
 
-test("no other member lands on a variable or fixed variable any accepted credential of the harness uses", () => {
-  const openRouter: SecretMember = { kind: "ApiKey", name: "API_KEY", provider: "OpenRouter", value: "sk-or" };
-  const strays: SecretMember[] = [
-    { kind: "Variable", name: "ANTHROPIC_BASE_URL", value: "https://elsewhere.example" },
-    { kind: "Variable", name: "CLAUDE_CODE_OAUTH_TOKEN", value: "stale" },
-    { kind: "Variable", name: "ANTHROPIC_AUTH_TOKEN", value: "stale" },
-  ];
-  assert.deepEqual(dispatchVariables(claudeCode, [...strays, openRouter, github], MODEL, NOW), {
+test("the selected credential supplies its fixed environment", () => {
+  const openRouter: SecretMember = { kind: "Variable", name: "ANTHROPIC_AUTH_TOKEN", value: "sk-or" };
+  const baseUrl: SecretMember = { kind: "Variable", name: "ANTHROPIC_BASE_URL", value: "https://elsewhere.example" };
+  assert.deepEqual(dispatchVariables(claudeCode, [baseUrl, openRouter, github], MODEL, NOW), {
     kind: "Ready",
+    memberName: openRouter.name,
     variables: [
       { name: "ANTHROPIC_AUTH_TOKEN", value: "sk-or" },
       { name: "ANTHROPIC_BASE_URL", value: "https://openrouter.ai/api" },
@@ -212,17 +220,21 @@ test("no other member lands on a variable or fixed variable any accepted credent
 test("a harness that speaks several providers takes the credential of the provider the model names", () => {
   const openRouter: SecretMember = { kind: "ApiKey", name: "OPENROUTER", provider: "OpenRouter", value: "sk-or" };
   const held = [openRouter, apiKey, openAi, github];
-  const first = (model: string) => {
-    const dispatch = dispatchVariables(openCode, held, model, NOW);
-    return dispatch.kind === "Ready" ? dispatch.variables[0] : dispatch;
-  };
-  assert.deepEqual(first("anthropic/claude-sonnet"), { name: "ANTHROPIC_API_KEY", value: "sk-ant" });
-  assert.deepEqual(first("openai/gpt-5"), { name: "OPENAI_API_KEY", value: "sk-openai" });
-  assert.deepEqual(first("moonshotai/kimi-k2"), { name: "OPENROUTER_API_KEY", value: "sk-or" });
+  for (const [model, name, value] of [
+    ["anthropic/claude-sonnet", "ANTHROPIC_API_KEY", "sk-ant"],
+    ["openai/gpt-5", "OPENAI_API_KEY", "sk-openai"],
+    ["moonshotai/kimi-k2", "OPENROUTER_API_KEY", "sk-or"],
+  ] as const) {
+    const dispatched = dispatchVariables(openCode, held, model, NOW);
+    assert.equal(dispatched.kind, "Ready");
+    assert.deepEqual(dispatched.variables[0], { name, value });
+  }
   assert.deepEqual(dispatchVariables(openCode, [apiKey, github], "openai/gpt-5", NOW), {
-    kind: "NoModelCredential",
-    model: "openai/gpt-5",
-    provider: "OpenAi",
-    accepted: [openCode.credentials[2]],
+    kind: "Ready",
+    variables: [
+      { name: apiKey.name, value: apiKey.value },
+      { name: github.name, value: github.value },
+    ],
+    arguments: [],
   });
 });
