@@ -514,6 +514,10 @@ export class Supervisor {
     return this.unacked.map((frame) => frame.seq);
   }
 
+  refusedSeqs(): number[] {
+    return this.refusals.map((refusal) => refusal.seq);
+  }
+
   carried(): Carried {
     return { received: this.heard, sent: this.sent, held: [...this.held], turns: [...this.turns] };
   }

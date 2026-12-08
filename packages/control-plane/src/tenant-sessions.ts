@@ -5170,6 +5170,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
         created_at: now,
       }),
     );
+    const storageKey = chunkKey(tenantId, session.session_id, turn.turn_id, last + 1, lastLineSeq);
+    await this.env.STORE.put(storageKey, encodeChunk(lines).body);
     const harness = HarnessSchema.parse(session.harness);
     const succeeded = successResultOf(harness);
     if (succeeded !== null && fresh.some((text) => succeeded(parseJson(text)) === true))
@@ -5177,21 +5179,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
         "UPDATE turns SET result_printed = 1 WHERE turn_id = ? AND result_printed = 0",
         turn.turn_id,
       );
-    const storageKey = chunkKey(tenantId, session.session_id, turn.turn_id, last + 1, lastLineSeq);
-    const refused = await this.env.STORE.put(storageKey, encodeChunk(lines).body).then(
-      () => null,
-      (error: unknown) => errorOf(error).message,
-    );
-    if (refused !== null) {
-      console.error(`TranscriptNotStored: the transcript store refused lines of turn ${turn.turn_id}: ${refused}`);
-      return this.failTurn(
-        tenantId,
-        turn.turn_id,
-        "TranscriptGap",
-        `TranscriptNotStored: the transcript store refused the lines of this turn, so the control plane dropped them; send the turn again: ${refused}`,
-        iso(now),
-      );
-    }
     this.rememberTail(
       turn.turn_id,
       this.runningTail(tenantId, turn).then((tail) => withChunk(tail, last + 1, lastLineSeq)),

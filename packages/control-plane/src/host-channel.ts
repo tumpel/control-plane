@@ -35,7 +35,6 @@ import type { HostReply } from "./tenant-sessions";
 import { stampTurnPoints } from "./turn-metrics.ts";
 
 const CLOSE_REASON_LIMIT = 120;
-const STORE_FAILED = 1011;
 
 interface HostRow {
   host_id: string;
@@ -382,7 +381,7 @@ export class HostChannel extends DurableObject<Env> {
     if (handled.kind === "Unstored") {
       const reason = `the control plane failed to store frame ${frame.seq} (${frame.message.type}): ${errorOf(handled.error).message}`;
       console.error(`FrameUnstored: host ${hostId}: ${reason}`);
-      control.close(context.port, STORE_FAILED, reason);
+      control.close(context.port, CloseCode.StoreFailed, reason);
       return;
     }
     await this.answer(hostId, frame, handled.reply, attachment, context);
