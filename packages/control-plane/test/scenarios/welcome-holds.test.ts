@@ -676,7 +676,7 @@ test(`a channel ${ChannelProtocol.Version} Hello whose tenant call fails leaves 
   host.quiet();
   const held = world.holdTenantCall("hostHello");
   const lost = held.reached.then(() => held.fail(new Error("the tenant call was lost on the network")));
-  const stale = await host.reconnect();
+  const stale = await world.reconnect(host);
   stale.quiet();
   await lost;
   await world.settle();
@@ -786,7 +786,7 @@ test("a channel 44 Hello whose replay and tenant call both fail records one faul
     hello.fail(new Error("the Hello's tenant call was lost"));
   });
 
-  const back = await host.reconnect();
+  const back = await world.reconnect(host);
   back.quiet();
   await lost;
   await world.settle();

@@ -121,7 +121,6 @@ export class Supervisor {
   private welcomedOn: number | null = null;
   private welcomedHolds: Extract<ControlEnvelope, { type: "Welcome" }>["holds"];
   private readonly answered = Promise.withResolvers<void>();
-  private readonly helloAnswered = Promise.withResolvers<void>();
   private readonly inbox: ControlMessage[] = [];
   private readonly arrivals: (() => void)[] = [];
   private readonly refusals: { seq: number; reason: string }[] = [];
@@ -157,7 +156,6 @@ export class Supervisor {
       this.closedWith = { code, reason: reason.toString(), wasClean: code !== 1006 };
       this.quiet();
       this.answered.resolve();
-      this.helloAnswered.resolve();
     });
     this.heartbeat = setInterval(() => this.beat(), options.heartbeatMs);
   }
@@ -320,7 +318,6 @@ export class Supervisor {
       return;
     }
     if (envelope.type === "Welcome") {
-      this.helloAnswered.resolve();
       this.welcomed = true;
       this.welcomedOn = envelope.protocolVersion;
       this.welcomedHolds = envelope.holds;
@@ -449,10 +446,6 @@ export class Supervisor {
 
   closure(): Closed | null {
     return this.closedWith;
-  }
-
-  answersHello(): Promise<void> {
-    return this.helloAnswered.promise;
   }
 
   isWelcomed(): boolean {

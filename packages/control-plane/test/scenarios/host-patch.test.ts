@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ChannelProtocol, HostSchema, ProblemSchema } from "@tumpel/schemas";
+import { HostSchema, ProblemSchema } from "@tumpel/schemas";
 import { UNMETERED, World } from "./harness/world.ts";
 
 test("a host patch changes name and both percentages, keeps an explicit 0 and refuses null, out of range, unknown keys, gone, revoked and raced hosts", async (t) => {
@@ -95,7 +95,8 @@ test("a patch, both label writes and a Hello that changes the supervisor version
   const added = await world.fetch(world.owner, "PATCH", `/v1/hosts/${host.hostId}/labels`, '{"add":["b"]}');
   assert.equal(added.status, 200);
   stamps.push(await stamp());
-  await world.reconnect(host, { protocolVersion: ChannelProtocol.Version, supervisorVersion: "0.2.0" });
+  await world.reconnect(host, { supervisorVersion: "0.2.0" });
+  await world.settle();
   const helloed = HostSchema.parse(await (await world.fetch(world.owner, "GET", `/v1/hosts/${host.hostId}`)).json());
   assert.equal(helloed.supervisorVersion, "0.2.0");
   stamps.push(helloed.updatedAt);

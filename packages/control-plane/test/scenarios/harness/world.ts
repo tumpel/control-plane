@@ -594,14 +594,12 @@ export class World {
     });
     this.hosts.get(hostId)?.quiet();
     this.hosts.set(hostId, supervisor);
-    await supervisor.answersHello();
     return supervisor;
   }
 
   async reconnect(host: Supervisor, options: Partial<SupervisorOptions> = {}): Promise<Supervisor> {
     const supervisor = await host.reconnect(options);
     this.hosts.set(host.hostId, supervisor);
-    await supervisor.answersHello();
     return supervisor;
   }
 
