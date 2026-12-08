@@ -9,6 +9,7 @@ import { matchedTriggers, projectRoute } from "../src/trigger-routes.ts";
 import { D1Database } from "./scenarios/harness/runtime.ts";
 
 type Trigger = z.infer<typeof TriggerSchema>;
+type GitHubSource = Extract<Trigger["source"], { kind: "GitHub" }>;
 
 const TENANT_MIGRATIONS = new URL("../migrations/tenant/", import.meta.url);
 const CENTRAL_MIGRATIONS = new URL("../migrations/", import.meta.url);
@@ -31,7 +32,7 @@ const trigger = (triggerId: string, event: string, conditions: Trigger["source"]
   triggerId,
   tenantId: TENANT_ID,
   name: triggerId,
-  source: { kind: "GitHub", event: event as Trigger["source"]["event"], conditions },
+  source: { kind: "GitHub", event: event as GitHubSource["event"], conditions },
   personaId: "prs_reviewer",
   model: "claude-sonnet-5-5",
   prompt: "Look at {{repository.full_name}}",
