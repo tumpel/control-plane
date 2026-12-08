@@ -32,12 +32,12 @@ test("prints the live snapshot whose manifest is JSON and skips the one whose ma
 test("stops with the key whose read R2 refused 11 times", async () => {
   const store = new R2Bucket();
   await store.put("t1/s1/snapshots/00000001-a", JSON.stringify({ manifest: [] }));
-  store.failure = { operation: "get", prefix: "t1/s1/snapshots/00000001-a", error: new Error("rate limited") };
+  store.failure = { operation: "get", prefix: "t1/s1/snapshots/00000001-a" };
   const waits = [];
 
   await assert.rejects(
     countFormat1(store, async (ms) => waits.push(ms), console.log),
-    /R2 refused the get of t1\/s1\/snapshots\/00000001-a 11 times \(rate limited\)/,
+    /R2 refused the get of t1\/s1\/snapshots\/00000001-a 11 times \(get: .* \(10001\)\)/,
   );
   assert.deepEqual(waits, [250, 500, 1000, 2000, 4000, 8000, 16000, 32000, 64000, 128000]);
 });
