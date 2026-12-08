@@ -1,7 +1,14 @@
+import type {
+  DurableObjectState,
+  DurableObjectStorage,
+  R2Bucket,
+  R2ObjectBody,
+} from "@cloudflare/workers-types/index.ts";
 import { sql as query } from "drizzle-orm";
 import { durableDb } from "./db/client.ts";
 import {
   draftPartObjects,
+  indexPacks,
   PackListSchema,
   packList,
   packListKey,
@@ -75,7 +82,14 @@ const mark = async (
     console.error(
       `SnapshotManifestMissing: pack cleanup skipped stored snapshot ${input.storage_key} because object storage has no root or pack list`,
     );
-    return 0;
+    const index = await indexPacks(store, input.storage_key);
+    for (const packDigest of index?.packs ?? []) marked.add(packDigest);
+    let read = index?.size ?? 0;
+    for (const { key, draft } of await changedDrafts(store, new Map(), input.storage_key)) {
+      for (const packDigest of parsedDraftPart(key, await draft.text()).packs) marked.add(packDigest);
+      read += draft.size;
+    }
+    return read;
   }
   for (const packDigest of PackListSchema.parse(JSON.parse(await listed.text()))) marked.add(packDigest);
   return listed.size;

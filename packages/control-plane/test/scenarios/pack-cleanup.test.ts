@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
+import { ChannelProtocol } from "@tumpel/schemas";
 import { z } from "zod";
+import { PACK_GRACE_MS } from "../../src/pack-cleanup.ts";
 import {
   CHUNK_BYTES,
   failsSnapshot,
+  indexOf,
   PackUploadsSchema,
   type Placement,
   parts,
@@ -116,16 +119,24 @@ test("a cleanup run after a release deletes an orphan pack older than an hour, k
   }
 });
 
-test("cleanup reports a stored snapshot with no manifest in object storage and sweeps old orphan packs", async (t) => {
+test("cleanup keeps packs from a stored snapshot's surviving index and drafts so its next snapshot can reuse them", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
-  const host = await world.hostOnline("host-1");
+  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
+  await world.holdsAgentCredentials();
   const liveChunks = tree(10, "live");
   await startsStored(world, host, "the live tree", liveChunks);
-  const missing = await startsStored(world, host, "the missing tree", tree(10, "missing"));
+  const [draftChunk] = tree(1, "draft only");
+  const [indexedChunk] = tree(1, "index only");
+  assert.ok(draftChunk && indexedChunk);
+  const missing = await startsStored(world, host, "the missing tree", [draftChunk]);
   const archived = await startsStored(world, host, "the archived tree", tree(10, "archived"));
-  const missingObjects = await world.store.list({ prefix: missing.storageKey });
-  await world.store.delete(missingObjects.objects.map(({ key }) => key));
+  const root = await world.store.get(missing.storageKey);
+  assert.ok(root);
+  const rootText = await root.text();
+  await world.store.put(packKey(indexedChunk.packDigest), "pack");
+  await world.store.put(`${missing.storageKey}.idx`, indexOf([indexedChunk]));
+  await world.store.delete([missing.storageKey, `${missing.storageKey}.packs`]);
   const orphan = packKey(sha256("old orphan beside the missing manifest"));
   await world.store.put(orphan, "pack");
   await world.tick(61 * MINUTE_MS);
@@ -141,6 +152,42 @@ test("cleanup reports a stored snapshot with no manifest in object storage and s
   assert.ok(String(reported.mock.calls[0]?.arguments[0]).includes(missing.storageKey));
   assert.equal(await world.store.head(orphan), null);
   for (const { packDigest } of liveChunks) assert.notEqual(await world.store.head(packKey(packDigest)), null);
+  for (const { packDigest } of [draftChunk, indexedChunk]) {
+    assert.notEqual(await world.store.head(packKey(packDigest)), null, `the surviving reference keeps ${packDigest}`);
+  }
+
+  await world.sendTurn(missing.sessionId, "reuse the indexed chunk");
+  const offer = host.takeOffer();
+  await host.claims(offer);
+  await host.completes(offer);
+  const request = snapshotAsked(host, missing.sessionId);
+  assert.deepEqual(
+    await host.says({
+      type: "SnapshotChunkCheck",
+      snapshotId: request.snapshotId,
+      check: 1,
+      digests: [indexedChunk.digest],
+    }),
+    { reply: { type: "SnapshotChunkCheckHeld", snapshotId: request.snapshotId, check: 1, held: [indexedChunk] } },
+  );
+  const manifestDigest = sha256(JSON.stringify({ entries: [] }));
+  const reusedPackDigests = [indexedChunk.packDigest, manifestDigest];
+  const { reply } = PackUploadsSchema.parse(
+    await host.says({
+      type: "SnapshotPacks",
+      snapshotId: request.snapshotId,
+      part: 1,
+      packs: [],
+      chunks: [],
+      reusedPackDigests,
+    }),
+  );
+  assert.deepEqual(reply.uploads, []);
+  await world.store.put(request.storageKey, rootText);
+  await host.says({ type: "SnapshotDone", snapshotId: request.snapshotId, uploadedBytes: 0, chunkCount: 1 });
+  const stored = await world.store.get(`${request.storageKey}.packs`);
+  assert.ok(stored, "the snapshot that reused the indexed pack stores");
+  assert.deepEqual(await stored.json(), reusedPackDigests);
 });
 
 test("a snapshot stored during a run keeps the old pack it reuses from the snapshot it releases, and the run skips the released input", async (t) => {
@@ -455,77 +502,89 @@ test("a written pack object storage already holds is presigned again and survive
   assert.notEqual(await world.store.head(packKey(written)), null, "the written pack stays");
 });
 
-test("a pack an open upload names and writes again between the sweep's draft mark and its delete survives, and the snapshot stores and restores", async (t) => {
-  const world = await World.open({ limits: UNMETERED });
-  t.after(() => world.close());
-  const host = await world.hostOnline("host-1");
-  const other = await startsStored(world, host, "another tree", tree(10, "other"));
-  const raced = sha256("raced pack");
-  await world.store.put(packKey(raced), "pack");
-  await world.tick(61 * MINUTE_MS);
-  const session = await world.startSession({ prompt: "build the raced tree", tags: [] });
-  const offer = host.takeOffer();
-  await host.claims(offer);
-  await host.completes(offer);
-  const request = snapshotAsked(host, session.sessionId);
-  await archives(world, other.sessionId);
-  await world.restartTenant();
-  await world.tick(10 * MINUTE_MS);
-  assert.ok(await world.alarmStep(), "the archive starts a run");
-  const manifest = JSON.stringify({ entries: [] }, null, 1);
-  const rootDigest = createHash("sha256").update(manifest).digest("hex");
-  const root = { digest: rootDigest, packDigest: rootDigest, offset: 0, length: Buffer.byteLength(manifest) };
-  const chunk = { digest: sha256("raced chunk"), packDigest: raced, offset: 0, length: CHUNK_BYTES };
-  await host.says({
-    type: "SnapshotPacks",
-    snapshotId: request.snapshotId,
-    part: 1,
-    packs: [{ packDigest: rootDigest, sizeBytes: root.length }],
-    chunks: [root],
-    reusedPackDigests: [],
-  });
-  await world.store.put(packKey(rootDigest), manifest);
-  await world.store.put(request.storageKey, JSON.stringify({ manifest: [root] }));
-  const list = world.store.list.bind(world.store);
-  const presigned: string[] = [];
-  t.mock.method(world.store, "list", async (options: Parameters<typeof list>[0]) => {
-    const listed = await list(options);
-    if (options?.prefix !== `${TENANT_ID}/packs/`) return listed;
-    const answer = PackUploadsSchema.parse(
-      await host.says({
-        type: "SnapshotPacks",
-        snapshotId: request.snapshotId,
-        part: 2,
-        packs: [{ packDigest: raced, sizeBytes: CHUNK_BYTES }],
-        chunks: [chunk],
-        reusedPackDigests: [],
-      }),
-    );
-    presigned.push(...answer.reply.uploads.map((upload) => upload.packDigest));
+for (const action of ["rewrite", "reuse"]) {
+  test(`an old pack an open snapshot starts to ${action} during the sweep survives and the snapshot stores`, async (t) => {
+    const world = await World.open({ limits: UNMETERED });
+    t.after(() => world.close());
+    const host = await world.hostOnline("host-1");
+    const other = await startsStored(world, host, "another tree", tree(10, "other"));
+    const raced = sha256("raced pack");
     await world.store.put(packKey(raced), "pack");
-    return listed;
-  });
-  await cleanupSteps(world);
-  t.mock.restoreAll();
-  assert.deepEqual(presigned, [raced], "the old orphan is presigned again after the draft mark");
-  await host.says({ type: "SnapshotDone", snapshotId: request.snapshotId, uploadedBytes: CHUNK_BYTES, chunkCount: 2 });
+    await world.tick(PACK_GRACE_MS + MINUTE_MS);
+    const session = await world.startSession({ prompt: "build the raced tree", tags: [] });
+    const offer = host.takeOffer();
+    await host.claims(offer);
+    await host.completes(offer);
+    const request = snapshotAsked(host, session.sessionId);
+    await archives(world, other.sessionId);
+    await world.restartTenant();
+    await world.tick(10 * MINUTE_MS);
+    assert.ok(await world.alarmStep(), "the archive starts a run");
+    const manifest = JSON.stringify({ entries: [] }, null, 1);
+    const rootDigest = createHash("sha256").update(manifest).digest("hex");
+    const root = { digest: rootDigest, packDigest: rootDigest, offset: 0, length: Buffer.byteLength(manifest) };
+    const chunk = { digest: sha256("raced chunk"), packDigest: raced, offset: 0, length: CHUNK_BYTES };
+    await host.says({
+      type: "SnapshotPacks",
+      snapshotId: request.snapshotId,
+      part: 1,
+      packs: [{ packDigest: rootDigest, sizeBytes: root.length }],
+      chunks: [root],
+      reusedPackDigests: [],
+    });
+    await world.store.put(packKey(rootDigest), manifest);
+    await world.store.put(request.storageKey, JSON.stringify({ manifest: [root] }));
+    const list = world.store.list.bind(world.store);
+    let listedOldPack = false;
+    const presigned: string[] = [];
+    t.mock.method(world.store, "list", async (options: Parameters<typeof list>[0]) => {
+      const listed = await list(options);
+      if (options?.prefix !== `${TENANT_ID}/packs/`) return listed;
+      const candidate = listed.objects.find(({ key }) => key === packKey(raced));
+      assert.ok(candidate && Date.now() - candidate.uploaded.getTime() > PACK_GRACE_MS);
+      listedOldPack = true;
+      const answer = PackUploadsSchema.parse(
+        await host.says({
+          type: "SnapshotPacks",
+          snapshotId: request.snapshotId,
+          part: 2,
+          packs: action === "rewrite" ? [{ packDigest: raced, sizeBytes: CHUNK_BYTES }] : [],
+          chunks: action === "rewrite" ? [chunk] : [],
+          reusedPackDigests: action === "reuse" ? [raced] : [],
+        }),
+      );
+      presigned.push(...answer.reply.uploads.map((upload) => upload.packDigest));
+      if (action === "rewrite") await world.store.put(packKey(raced), "pack");
+      return listed;
+    });
+    await cleanupSteps(world);
+    t.mock.restoreAll();
+    assert.ok(listedOldPack, "the snapshot first names the pack after the sweep lists it");
+    assert.deepEqual(presigned, action === "rewrite" ? [raced] : []);
+    await host.says({
+      type: "SnapshotDone",
+      snapshotId: request.snapshotId,
+      uploadedBytes: action === "rewrite" ? CHUNK_BYTES : 0,
+      chunkCount: 2,
+    });
 
-  const snapshots = SnapshotsSchema.parse(
-    await world.call("listSnapshots", { tenantId: TENANT_ID, sessionId: session.sessionId }),
-  );
-  assert.deepEqual(
-    snapshots.snapshots.map((snapshot) => snapshot.outcome.state),
-    ["Stored"],
-  );
-  assert.notEqual(await world.store.head(packKey(raced)), null, "the written pack survives the delete");
-  const restored = RestoreDownloadsSchema.parse(
-    await host.says({ type: "RestoreChunks", turnId: offer.turnId, part: 1, chunks: [chunk] }),
-  );
-  assert.deepEqual(
-    restored.reply.packs.map((pack) => pack.packDigest),
-    [raced],
-  );
-});
+    const snapshots = SnapshotsSchema.parse(
+      await world.call("listSnapshots", { tenantId: TENANT_ID, sessionId: session.sessionId }),
+    );
+    assert.deepEqual(
+      snapshots.snapshots.map((snapshot) => snapshot.outcome.state),
+      ["Stored"],
+    );
+    assert.notEqual(await world.store.head(packKey(raced)), null, "the referenced old pack survives the delete");
+    const restored = RestoreDownloadsSchema.parse(
+      await host.says({ type: "RestoreChunks", turnId: offer.turnId, part: 1, chunks: [chunk] }),
+    );
+    assert.deepEqual(
+      restored.reply.packs.map((pack) => pack.packDigest),
+      [raced],
+    );
+  });
+}
 
 for (const packsPerList of [30, 1]) {
   test(`1400 archives in 10 minutes start one run over 1400 live snapshots of ${packsPerList} packs each, each step within the budget on a restarted tenant`, {

@@ -28,6 +28,26 @@ export const tree = (count: number, name = "tree"): Placement[] =>
     length: CHUNK_BYTES,
   }));
 
+export const indexOf = (chunks: Placement[]): Uint8Array => {
+  const packs = [...new Set(chunks.map((chunk) => chunk.packDigest))].sort();
+  const records = chunks.toSorted((a, b) => (a.digest < b.digest ? -1 : 1));
+  const bytes = new Uint8Array(16 + packs.length * 32 + records.length * 44);
+  const view = new DataView(bytes.buffer);
+  bytes.set(new TextEncoder().encode("TPIX"), 0);
+  view.setUint32(4, 1, true);
+  view.setUint32(8, packs.length, true);
+  view.setUint32(12, records.length, true);
+  for (const [at, pack] of packs.entries()) bytes.set(Buffer.from(pack, "hex"), 16 + at * 32);
+  for (const [at, record] of records.entries()) {
+    const start = 16 + packs.length * 32 + at * 44;
+    bytes.set(Buffer.from(record.digest, "hex"), start);
+    view.setUint32(start + 32, packs.indexOf(record.packDigest), true);
+    view.setUint32(start + 36, record.offset, true);
+    view.setUint32(start + 40, record.length, true);
+  }
+  return bytes;
+};
+
 export const parts = (chunks: Placement[]): Placement[][] =>
   Array.from({ length: Math.ceil(chunks.length / DIGESTS_PER_PART) }, (_, at) =>
     chunks.slice(at * DIGESTS_PER_PART, (at + 1) * DIGESTS_PER_PART),
