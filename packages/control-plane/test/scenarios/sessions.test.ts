@@ -10,6 +10,7 @@ import {
   EventCursorExpiredProblemSchema,
   EventPageSchema,
   FailedTurnSchema,
+  HarnessCatalogEntrySchema,
   HostSchema,
   OAuthClientSchema,
   OAuthTokenSchema,
@@ -1353,6 +1354,57 @@ suite("sessions", () => {
     );
     await world.runtime.settle();
     assert.equal(turnState(), 5, "the turn end, its write-back included, writes a fixed count");
+  });
+
+  test("the harness list offers a Gemini API key and a Gemini start dispatches it", async () => {
+    const { bearer, host, tenantId, tool } = await tenant();
+    const catalog = await tool("tumpel_harness_list", {}, HarnessCatalogEntrySchema.array());
+    const gemini = catalog.find((entry) => entry.harness === "Gemini");
+    assert.deepEqual(
+      gemini?.credentials.find((credential) => credential.kind === "ApiKey"),
+      {
+        provider: "Google",
+        kind: "ApiKey",
+        variable: "GEMINI_API_KEY",
+        fixed: [],
+        arguments: [],
+        costBasis: "Billed",
+        modelSupport: { kind: "Listed", models: ["auto", "pro", "flash", "flash-lite"] },
+      },
+    );
+
+    await installPrebuiltApp(tenantId);
+    const value = "gemini-e2e-key";
+    const created = await postJson(
+      "/v1/secret-sets",
+      { name: "Gemini API key", secrets: [{ kind: "ApiKey", name: "GEMINI_API_KEY", provider: "Google", value }] },
+      bearer,
+    );
+    assert.equal(created.status, 200, await created.clone().text());
+    const { secretSetId } = SecretSetSchema.parse(await created.json());
+    const persona = await postJson(
+      "/v1/personas",
+      { name: "Gemini", harness: "Gemini", secretSetId, connectorIds: [], files: [] },
+      bearer,
+    );
+    assert.equal(persona.status, 200, await persona.clone().text());
+    const { personaId } = PersonaSchema.parse(await persona.json());
+    const { turn } = await tool(
+      "tumpel_session_start",
+      { repository: "https://github.com/prebuilt/app", personaId, model: "flash", prompt: "hello" },
+      StartedSessionSchema,
+    );
+    const offer = await host.next("TurnOffer");
+    assert.equal(offer.turnId, turn.turnId);
+    assert.deepEqual(
+      offer.credential.variables.find(({ name }) => name === "GEMINI_API_KEY"),
+      {
+        name: "GEMINI_API_KEY",
+        value,
+      },
+    );
+    assert.ok(!offer.credential.variables.some(({ name }) => name === "GOOGLE_GENAI_USE_GCA"));
+    assert.equal(offer.credential.credentialFile, undefined);
   });
 
   test("a box whose Claude Code mints no token within the code's mint budget is waited on past that budget and fails SetupTimedOut when its box says so", async () => {

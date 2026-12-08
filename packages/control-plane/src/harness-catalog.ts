@@ -42,6 +42,7 @@ const ANTHROPIC_MODELS = [
 ];
 const CLAUDE_CODE_MODELS = ["opus", "sonnet", "haiku", ...ANTHROPIC_MODELS];
 const ANTHROPIC_PROVIDER_MODELS = ANTHROPIC_MODELS.map((model) => `anthropic/${model}`);
+const GEMINI_MODELS = ["auto", "pro", "flash", "flash-lite"];
 const CODEX_CHATGPT_MODELS = [
   "gpt-6.2-sol",
   "gpt-6.2-astra",
@@ -316,7 +317,16 @@ export const HARNESS_CATALOG: readonly HarnessCatalogEntry[] = HarnessCatalogEnt
         ],
         arguments: [],
         costBasis: "NotBilled",
-        modelSupport: { kind: "Listed", models: ["auto", "pro", "flash", "flash-lite"] },
+        modelSupport: { kind: "Listed", models: GEMINI_MODELS },
+      },
+      {
+        provider: "Google",
+        kind: "ApiKey",
+        variable: "GEMINI_API_KEY",
+        fixed: [],
+        arguments: [],
+        costBasis: "Billed",
+        modelSupport: { kind: "Listed", models: GEMINI_MODELS },
       },
     ],
     personaFilePaths: [".gemini/settings.json", ".gemini/GEMINI.md"],
