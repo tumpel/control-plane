@@ -189,6 +189,35 @@ test("cleanup keeps packs from a stored snapshot's surviving index and drafts so
   assert.deepEqual(await stored.json(), reusedPackDigests);
 });
 
+test("cleanup reports a damaged index and deletes orphan packs when the snapshot has no root or pack list", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const [draftChunk] = tree(1, "surviving draft");
+  const [indexedChunk] = tree(1, "damaged index");
+  assert.ok(draftChunk && indexedChunk);
+  const damaged = await startsStored(world, host, "the damaged snapshot", [draftChunk]);
+  const archived = await startsStored(world, host, "the archived tree", tree(10, "archived"));
+  const indexKey = `${damaged.storageKey}.idx`;
+  await world.store.put(indexKey, indexOf([indexedChunk]).subarray(0, -1));
+  await world.store.delete([damaged.storageKey, `${damaged.storageKey}.packs`]);
+  const orphan = packKey(sha256("old orphan beside the damaged index"));
+  await world.store.put(orphan, "pack");
+  await world.store.put(packKey(indexedChunk.packDigest), "pack");
+  await world.tick(61 * MINUTE_MS);
+  const reported = t.mock.method(console, "error");
+
+  await archives(world, archived.sessionId);
+  await world.tick(10 * MINUTE_MS);
+  await cleanupSteps(world);
+
+  assert.equal(await world.store.head(orphan), null);
+  assert.equal(await world.store.head(packKey(indexedChunk.packDigest)), null);
+  assert.notEqual(await world.store.head(packKey(draftChunk.packDigest)), null);
+  const messages = reported.mock.calls.map(({ arguments: [message] }) => String(message));
+  assert.ok(messages.some((message) => message.startsWith("ChunkIndexUnreadable:") && message.includes(indexKey)));
+});
+
 test("a snapshot stored during a run keeps the old pack it reuses from the snapshot it releases, and the run skips the released input", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());

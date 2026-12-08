@@ -95,7 +95,10 @@ export const indexPacks = async (
 ): Promise<{ packs: string[]; size: number } | null> => {
   const index = await readChunkIndex(store, storageKey);
   if (index.kind === "NoIndex") return null;
-  if (index.kind !== "Read") throw new Error(index.detail);
+  if (index.kind !== "Read") {
+    console.error(`ChunkIndexUnreadable: ${index.detail}`);
+    return null;
+  }
   const { bytes, packs } = index.value;
   const digests = [];
   for (let pack = 0; pack < packs; pack++) {

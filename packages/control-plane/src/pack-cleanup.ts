@@ -74,7 +74,7 @@ const mark = async (
       throw new Error(`snapshot ${input.storage_key} is stored but has no pack list to mark`);
     }
     console.error(
-      `SnapshotManifestMissing: pack cleanup skipped stored snapshot ${input.storage_key} because object storage has no root or pack list`,
+      `SnapshotManifestMissing: stored snapshot ${input.storage_key} has no root or pack list. Pack cleanup keeps packs referenced by its readable index and surviving draft parts`,
     );
     const index = await indexPacks(store, input.storage_key);
     for (const packDigest of index?.packs ?? []) marked.add(packDigest);
