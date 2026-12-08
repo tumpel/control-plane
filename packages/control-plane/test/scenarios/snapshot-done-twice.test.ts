@@ -60,7 +60,7 @@ const resentWhileOut = async (world: World, lateReadFails: boolean) => {
   assert.equal(turn.state, "Completed");
 
   if (lateReadFails) {
-    world.store.failure = { operation: "get", prefix: request.storageKey, error: new Error("R2 is unreachable") };
+    world.store.failure = { operation: "get", prefix: request.storageKey };
   }
   held.release();
   await firstRun;

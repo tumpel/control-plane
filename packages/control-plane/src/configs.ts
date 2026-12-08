@@ -431,7 +431,7 @@ const planHosts = (desired: ConfigHost[], live: HostRecord[], steps: Step[], pro
   }
 };
 
-const triggerShape = (trigger: Pick<ConfigTrigger, "source" | "personaName" | "model" | "prompt">): string =>
+const triggerShape = (trigger: Pick<Trigger, "source" | "model" | "prompt"> & { personaName: string }): string =>
   JSON.stringify([
     trigger.source.kind,
     trigger.source.event,

@@ -231,7 +231,6 @@ test("an object storage failure while SnapshotDone reads the root fails only tha
     world.store.failure = {
       operation: "get",
       prefix: request.storageKey,
-      error: new Error("object storage timed out"),
     };
     await host.says({
       type: "SnapshotDone",
@@ -246,7 +245,7 @@ test("an object storage failure while SnapshotDone reads the root fails only tha
     );
     assert.equal(failed.snapshots.length, 1);
     assert.equal(failed.snapshots[0]?.outcome.reason, "UploadRejected");
-    assert.match(failed.snapshots[0]?.outcome.detail ?? "", /object storage timed out/);
+    assert.match(failed.snapshots[0]?.outcome.detail ?? "", /\(10001\)/);
 
     const other = await world.startSession({ prompt: "build after the failure", tags: [] });
     const next = host.takeOffer();
@@ -398,7 +397,6 @@ test("a snapshot of 3 new packs and 2 reused ones lists all 5 and its manifest p
     world.store.failure = {
       operation: "get",
       prefix: `${TENANT_ID}/packs/`,
-      error: new Error("SnapshotDone read a pack of the manifest"),
     };
     await host.says({
       type: "SnapshotDone",

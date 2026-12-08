@@ -37,12 +37,12 @@ test("a dry run prints every tenant's live-packs.json and deletes nothing; --del
 test("stops with the key whose delete R2 refused 11 times", async () => {
   const store = new R2Bucket();
   await store.put("t1/live-packs.json", "{}");
-  store.failure = { operation: "delete", prefix: "t1/live-packs.json", error: new Error("rate limited") };
+  store.failure = { operation: "delete", prefix: "t1/live-packs.json" };
   const waits = [];
 
   await assert.rejects(
     deleteLivePacks(store, async (ms) => waits.push(ms), console.log, true),
-    /R2 refused the delete of t1\/live-packs\.json 11 times \(rate limited\)/,
+    /R2 refused the delete of t1\/live-packs\.json 11 times \(delete: .* \(10001\)\)/,
   );
   assert.deepEqual(waits, [250, 500, 1000, 2000, 4000, 8000, 16000, 32000, 64000, 128000]);
 });
