@@ -96,7 +96,7 @@ test("a patch, both label writes and a Hello that changes the supervisor version
   assert.equal(added.status, 200);
   stamps.push(await stamp());
   await world.reconnect(host, { supervisorVersion: "0.2.0" });
-  await world.runtime.settle();
+  await world.settle();
   const helloed = HostSchema.parse(await (await world.fetch(world.owner, "GET", `/v1/hosts/${host.hostId}`)).json());
   assert.equal(helloed.supervisorVersion, "0.2.0");
   stamps.push(helloed.updatedAt);
