@@ -1,8 +1,5 @@
 import { ImageReleaseSchema, ReleaseHarnessLayerSchema } from "@tumpel/schemas";
 import { z } from "zod";
-import { tenants } from "./db/central-schema.ts";
-import { centralDb } from "./db/client.ts";
-import type { Env } from "./index.ts";
 import {
   basePrefix,
   imageKey,
@@ -97,24 +94,6 @@ const releasedKeys = async (bucket: PrunedBucket, released: Released): Promise<s
 
 export const recordRelease = async (bucket: PrunedBucket, version: string, stored: string): Promise<void> => {
   await bucket.put(`${RELEASE_HISTORY_PREFIX}${version}.json`, stored);
-};
-
-type LocalSessions = { tenantId: string; digests: () => Promise<string[]> };
-
-export const pruneReleaseArtifacts = async (env: Env, now: number, local?: LocalSessions): Promise<void> => {
-  await pruneReleases(
-    env.RELEASES,
-    async () => {
-      const rows = await centralDb(env.DB).select({ tenantId: tenants.tenantId }).from(tenants).all();
-      const digests = await Promise.all(
-        rows.map(({ tenantId }) =>
-          tenantId === local?.tenantId ? local.digests() : env.TENANT.getByName(tenantId).releaseImageDigests(),
-        ),
-      );
-      return new Set(digests.flat());
-    },
-    now,
-  );
 };
 
 export const pruneReleases = async (

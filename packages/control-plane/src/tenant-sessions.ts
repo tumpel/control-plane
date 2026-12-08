@@ -121,7 +121,7 @@ import {
   type Unplaceable,
 } from "./placement";
 import { signerOf } from "./presign";
-import { pruneReleaseArtifacts } from "./release-prune.ts";
+import { pruneReleaseArtifacts } from "./release-notices.ts";
 import {
   bootArchitectures,
   bootFor,

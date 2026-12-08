@@ -1,6 +1,8 @@
 import { z } from "zod";
+import { tenants } from "./db/central-schema.ts";
+import { centralDb } from "./db/client.ts";
 import type { Env } from "./index";
-import { pruneReleaseArtifacts, recordRelease } from "./release-prune";
+import { pruneReleases, recordRelease } from "./release-prune";
 import { CURRENT_RELEASE_KEY, readPublishedRelease } from "./releases";
 
 const ObjectEventSchema = z.object({ object: z.object({ key: z.string() }) });
@@ -18,6 +20,24 @@ const keyOf = (body: unknown): string => {
 const enrolledHosts = async (db: D1Database): Promise<string[]> => {
   const { results } = await db.prepare("SELECT host_id FROM hosts WHERE state != 'Revoked'").all<{ host_id: string }>();
   return results.map((row) => row.host_id);
+};
+
+type LocalSessions = { tenantId: string; digests: () => Promise<string[]> };
+
+export const pruneReleaseArtifacts = async (env: Env, now: number, local?: LocalSessions): Promise<void> => {
+  await pruneReleases(
+    env.RELEASES,
+    async () => {
+      const rows = await centralDb(env.DB).select({ tenantId: tenants.tenantId }).from(tenants).all();
+      const digests = await Promise.all(
+        rows.map(({ tenantId }) =>
+          tenantId === local?.tenantId ? local.digests() : env.TENANT.getByName(tenantId).releaseImageDigests(),
+        ),
+      );
+      return new Set(digests.flat());
+    },
+    now,
+  );
 };
 
 export const noticeRelease = async (env: Env, bodies: unknown[], now: number): Promise<void> => {

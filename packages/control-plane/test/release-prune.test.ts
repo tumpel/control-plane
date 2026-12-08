@@ -41,7 +41,8 @@ test("pruning keeps artifacts for Stopped sessions and deletes them once only Ar
     "a".repeat(64),
   );
   storage.sql.exec("INSERT INTO turn_layered_images VALUES ('layered', ?, ?)", "0".repeat(64), "8".repeat(64));
-  const inUse = async (): Promise<ReadonlySet<string>> => new Set(sessionImageDigests(storage));
+  const inUse = async (): Promise<ReadonlySet<string>> =>
+    new Set(sessionImageDigests(storage as unknown as Parameters<typeof sessionImageDigests>[0]));
   const imageDir = `images/ClaudeCode/${image.harnessVersion}/amd64`;
   const ociDir = `oci/ClaudeCode/${image.harnessVersion}/amd64`;
   const layerDir = `layers/ClaudeCode/${image.harnessVersion}/amd64`;
