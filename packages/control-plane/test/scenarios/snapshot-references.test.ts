@@ -562,7 +562,7 @@ test("a pack shared with another session survives a reset between a store and it
   await host.claims(second);
   await host.completes(second);
   const collected = snapshotAsked(host, session.sessionId);
-  world.store.failure = { operation: "delete", prefix: session.storageKey, error: new Error("the tenant reset") };
+  world.store.failure = { operation: "delete", prefix: session.storageKey };
   await answers(world, host, collected, [sha256("second pack")], []).catch(() => undefined);
   world.store.failure = null;
   await world.restartTenant();

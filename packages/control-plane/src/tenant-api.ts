@@ -230,6 +230,7 @@ import {
 } from "@tumpel/schemas";
 import { z } from "zod";
 import { problem } from "./http.ts";
+import { StorageFailed } from "./storage.ts";
 
 const ReadPersonaSecretKeysInputSchema = GetPersonaInputSchema.pick({ tenantId: true, personaId: true });
 const ReadSecretSetKeysInputSchema = ReadPersonaSecretKeysInputSchema.pick({ tenantId: true }).extend({
@@ -456,6 +457,8 @@ const refused = (tenantId: string, operation: string, refusal: TenantRefusal): E
     return new TenantSkew(`tenant ${tenantId} refused ${operation} as invalid: ${refusal.issues.join("; ")}`);
   if (refusal.refusal === "TenantOperationUnknown")
     return new TenantSkew(`tenant ${tenantId} runs older code that does not know ${operation}`);
+  if (refusal.refusal === "TenantStorageFailed")
+    return new StorageFailed(`tenant ${tenantId} could not serve ${refusal.operation}: ${refusal.detail}`);
   return new TenantSkew(
     `tenant ${tenantId} serves Tenant API ${refusal.oldestTenantApiVersion} to ${refusal.tenantApiVersion} and this Worker sends ${TenantApiProtocol.Version}`,
   );

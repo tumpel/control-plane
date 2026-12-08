@@ -2066,7 +2066,7 @@ const ROUTES: Record<string, Route> = {
   [`POST ${REVOKE_PATH}`]: (request, _url, env) => handleRevoke(request, env),
 };
 
-const dispatch = async (request: Request, url: URL, env: Env): Promise<Response> => {
+const routeRequest = async (request: Request, url: URL, env: Env): Promise<Response> => {
   if (request.method === "GET" && url.pathname === "/healthz") return json(HealthSchema.parse({ status: "Ok" }));
   const document = wellKnown(url.pathname);
   if (request.method === "GET" && document !== null) {
@@ -2155,6 +2155,9 @@ const dispatch = async (request: Request, url: URL, env: Env): Promise<Response>
   });
 };
 
+const dispatch = (request: Request, url: URL, env: Env): Promise<Response> =>
+  routeRequest(request, url, env).catch(limitRefused);
+
 const signedWebhook = (pathname: string): "GitHub" | "Recall" | undefined => {
   if (pathname === GITHUB_WEBHOOK_PATH) return "GitHub";
   if (isRecallWebhook(pathname)) return "Recall";
@@ -2171,7 +2174,7 @@ export default {
     }
     const bounded = await withinBodyBound(request, bodyBoundOf(request.method, url.pathname));
     if (bounded instanceof Response) return withHeaders(bounded, cors);
-    const response = await dispatch(bounded, url, rateLimited(env, signedWebhook(url.pathname))).catch(limitRefused);
+    const response = await dispatch(bounded, url, rateLimited(env, signedWebhook(url.pathname)));
     return withHeaders(response, cors);
   },
   async queue(batch, env): Promise<void> {

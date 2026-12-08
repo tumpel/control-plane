@@ -1,5 +1,6 @@
 import { problem } from "./http";
 import { limitsOf, WEBHOOK_DELIVERIES_PER_MINUTE, writes } from "./limits.ts";
+import { storageFailed } from "./storage.ts";
 import { TenantLimited, type TenantRequest, type TenantResponse, tenantSkewed } from "./tenant-api.ts";
 
 export type RateLimit = { limit(options: { key: string }): Promise<{ success: boolean }> };
@@ -116,6 +117,18 @@ export const limitRefused = (error: unknown): Response => {
         fix: `Retry after ${error.refusal.resetsAt}, or move the tenant to a tier with higher limits`,
       },
       { "retry-after": String(secondsUntil(error.refusal.resetsAt)) },
+    );
+  }
+  if (storageFailed(error)) {
+    return problem(
+      503,
+      {
+        code: "StorageFailed",
+        title: "Object storage failed",
+        detail: `object storage failed: ${error.message}`,
+        fix: "Try again in a minute; read the resource before you send a create again",
+      },
+      { "retry-after": "30" },
     );
   }
   return tenantSkewed(error);
