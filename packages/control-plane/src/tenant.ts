@@ -64,6 +64,7 @@ import {
 } from "./secret-members.ts";
 import { type SessionArchiveMessage, sendArchives } from "./session-archive.ts";
 import { checkStart, refusalCode, sendFailure, startRefusal, stranded, unplaced } from "./sessions.ts";
+import { storageFailed } from "./storage.ts";
 import {
   recordSupervisorUpdate,
   type SupervisorUpdateMessage,
@@ -518,7 +519,14 @@ export class Tenant extends TenantRecallWebhooks {
     return this.serve(request, operation);
   }
 
-  private async serve(request: TenantRequest, operation: string | null): Promise<TenantResponse> {
+  private serve(request: TenantRequest, operation: string | null): Promise<TenantResponse> {
+    return this.serveAndFinish(request, operation).catch((error: unknown): TenantResponse => {
+      if (!storageFailed(error)) throw error;
+      return { refusal: "TenantStorageFailed", operation: request.operation, detail: error.message };
+    });
+  }
+
+  private async serveAndFinish(request: TenantRequest, operation: string | null): Promise<TenantResponse> {
     this.expireSubscriptions(Date.now());
     const response = await serveTenantRequest(request, this.operations, () =>
       this.ctx.abort("Tenant API reset onto the deployed code"),

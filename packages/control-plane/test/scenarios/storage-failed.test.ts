@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PersonaMetadataListSchema, ProblemSchema } from "@tumpel/schemas";
+import { PersonaMetadataListSchema, ProblemSchema, StartSessionResultSchema } from "@tumpel/schemas";
 import { z } from "zod";
-import { World } from "./harness/world.ts";
+import { CURRENT_RELEASE_KEY, RELEASE_CACHE_MS } from "../../src/releases.ts";
+import { transcriptPrefix } from "../../src/transcript.ts";
+import { DEFAULT_USAGE } from "./harness/supervisor.ts";
+import { TENANT_ID, World } from "./harness/world.ts";
 
 const DASHBOARD = "https://app.scenario.test";
 
@@ -61,4 +64,63 @@ test("tumpel_persona_get over MCP answers a tool error that starts with StorageF
     result: z.object({ isError: z.literal(true), content: z.array(z.object({ text: z.string() })) }),
   });
   assert.match(reply.parse(await response.json()).result.content[0]?.text ?? "", /^StorageFailed/);
+});
+
+test("a transcript read whose chunk list fails in the tenant answers 503 StorageFailed", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  await world.holdsAgentCredentials();
+  const host = await world.hostOnline("host-1");
+  const { sessionId } = await world.startSession({ prompt: "write an answer", tags: [] });
+  const offer = host.takeOffer();
+  await host.claims(offer);
+  await host.says({ type: "TurnLines", turnId: offer.turnId, firstLineSeq: 1, lines: ['{"type":"assistant"}'] });
+  await host.says({
+    type: "TurnLines",
+    turnId: offer.turnId,
+    firstLineSeq: 2,
+    lines: ['{"type":"result","subtype":"success","is_error":false}'],
+  });
+  await host.says({
+    type: "TurnComplete",
+    turnId: offer.turnId,
+    lastLineSeq: 2,
+    completedAt: new Date().toISOString(),
+  });
+  world.store.failure = { operation: "list", prefix: transcriptPrefix(TENANT_ID, sessionId) };
+
+  const response = await world.request(`/v1/sessions/${sessionId}/transcript`, {
+    headers: { authorization: `Bearer ${world.owner.token}`, origin: DASHBOARD },
+  });
+
+  assert.equal(response.status, 503, await response.clone().text());
+  assert.equal(response.headers.get("access-control-allow-origin"), DASHBOARD);
+  const answered = ProblemSchema.parse(await response.json());
+  assert.equal(answered.code, "StorageFailed");
+  assert.match(answered.detail, new RegExp(`tenant ${TENANT_ID} could not serve \\w+: \\w+: .*\\(10001\\)$`));
+});
+
+test("a turn send whose release get fails in the tenant's finish answers 503 StorageFailed", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  host.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib });
+  await world.settle();
+  const { started } = StartSessionResultSchema.parse(await world.tryStartSession({ prompt: "queued", tags: [] }));
+  assert.ok(started.kind === "Started");
+  await world.passes(RELEASE_CACHE_MS + 1);
+  await world.restartTenant();
+  world.releases.failure = { operation: "get", prefix: CURRENT_RELEASE_KEY };
+
+  const response = await world.request(`/v1/sessions/${started.started.session.sessionId}/turns`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${world.owner.token}`, origin: DASHBOARD, "content-type": "application/json" },
+    body: JSON.stringify({ prompt: "and then this" }),
+  });
+
+  assert.equal(response.status, 503, await response.clone().text());
+  assert.equal(response.headers.get("access-control-allow-origin"), DASHBOARD);
+  const answered = ProblemSchema.parse(await response.json());
+  assert.equal(answered.code, "StorageFailed");
+  assert.match(answered.detail, new RegExp(`tenant ${TENANT_ID} could not serve \\w+: \\w+: .*\\(10001\\)$`));
 });
