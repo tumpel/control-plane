@@ -1,6 +1,4 @@
 import { z } from "zod";
-import { tenants } from "./db/central-schema.ts";
-import { centralDb } from "./db/client.ts";
 import type { Env } from "./index";
 import { pruneReleases, recordRelease } from "./release-prune";
 import { CURRENT_RELEASE_KEY, readPublishedRelease } from "./releases";
@@ -22,24 +20,6 @@ const enrolledHosts = async (db: D1Database): Promise<string[]> => {
   return results.map((row) => row.host_id);
 };
 
-type LocalSessions = { tenantId: string; digests: () => Promise<string[]> };
-
-export const pruneReleaseArtifacts = async (env: Env, now: number, local?: LocalSessions): Promise<void> => {
-  await pruneReleases(
-    env.RELEASES,
-    async () => {
-      const rows = await centralDb(env.DB).select({ tenantId: tenants.tenantId }).from(tenants).all();
-      const digests = await Promise.all(
-        rows.map(({ tenantId }) =>
-          tenantId === local?.tenantId ? local.digests() : env.TENANT.getByName(tenantId).releaseImageDigests(),
-        ),
-      );
-      return new Set(digests.flat());
-    },
-    now,
-  );
-};
-
 export const noticeRelease = async (env: Env, bodies: unknown[], now: number): Promise<void> => {
   if (!bodies.map(keyOf).includes(CURRENT_RELEASE_KEY)) return;
   const release = await readPublishedRelease(env.RELEASES);
@@ -51,5 +31,5 @@ export const noticeRelease = async (env: Env, bodies: unknown[], now: number): P
   await recordRelease(env.RELEASES, releaseVersion, release.stored);
   const hosts = await enrolledHosts(env.DB);
   await Promise.all(hosts.map((hostId) => env.HOST.get(env.HOST.idFromName(hostId)).releasePublished(releaseVersion)));
-  await pruneReleaseArtifacts(env, now);
+  await pruneReleases(env.RELEASES, release.manifest, now);
 };

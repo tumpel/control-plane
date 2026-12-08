@@ -121,7 +121,6 @@ import {
   type Unplaceable,
 } from "./placement";
 import { signerOf } from "./presign";
-import { pruneReleaseArtifacts } from "./release-notices.ts";
 import {
   bootArchitectures,
   bootFor,
@@ -143,7 +142,6 @@ import {
   unreadableSecretSet,
 } from "./secret-members.ts";
 import type { SessionArchiveMessage } from "./session-archive.ts";
-import { LAST_VISIBLE_TURN } from "./session-images.ts";
 import { drawSessionName } from "./session-names.ts";
 import { why } from "./sessions.ts";
 import { presenceGraceMs, settingsOf, turnCredentialSeconds } from "./settings";
@@ -557,7 +555,7 @@ const SESSION_VIEW_SELECT = `SELECT s.session_id, s.name, s.principal_id, s.host
   COALESCE(fi.guest_image_digest, li.base_image_digest) AS image_digest, li.harness_layer_digest AS image_harness_layer_digest,
   pl.prebuild_id AS layer_prebuild_id, pl.layer_digest, la.reason AS layer_reason, la.detail AS layer_detail
   FROM sessions AS s
-  JOIN (${TURN_SELECT}) AS t ON t.turn_id = (${LAST_VISIBLE_TURN})
+  JOIN (${TURN_SELECT}) AS t ON t.turn_id = (SELECT v.turn_id FROM turns AS v WHERE v.session_id = s.session_id AND ${NOT_FOLDED("v")} ORDER BY v.created_at DESC, v.turn_id DESC LIMIT 1)
   LEFT JOIN session_issues AS i ON i.session_id = s.session_id
   LEFT JOIN session_box_memory AS m ON m.session_id = s.session_id
   LEFT JOIN session_box_retention AS r ON r.session_id = s.session_id
@@ -904,8 +902,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected readonly stoppedSessions: Omit<SessionArchiveMessage, "tenantId">[] = [];
   private readonly runningTails = new Map<string, Promise<RunningTail>>();
   private readonly dispatchingOffers = new Set<string>();
-
-  protected abstract releaseImageDigests(): Promise<string[]>;
 
   protected abstract storedConnectorToken(connectorId: string, now: number): Promise<string | null>;
 
@@ -3784,10 +3780,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (session.state === "Idle") {
       await this.host(session.host_id).send({ type: "BoxDiscard", sessionId, boxId: session.box_id });
     }
-    await pruneReleaseArtifacts(this.env, now, {
-      tenantId,
-      digests: () => this.releaseImageDigests(),
-    });
     const [restoring] = sql
       .exec(
         `SELECT 1 FROM prebuild_sessions JOIN session_prebuild_layers AS consumer USING (prebuild_id)
