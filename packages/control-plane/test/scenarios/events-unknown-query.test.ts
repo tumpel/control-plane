@@ -22,8 +22,8 @@ test("events.list refuses an unknown query parameter and keeps the known ones", 
     [problem.code, problem.detail, problem.fix],
     [
       "InvalidRequest",
-      "events.list does not know the query parameter waitSeconds; an older tumpel CLI sends it",
-      "Update the tumpel CLI to the latest release",
+      'events.list refused the query: body: Unrecognized key: "waitSeconds"',
+      "Send query parameters that match the operation's schema in typespec; if the tumpel CLI sent it, update the CLI",
     ],
   );
 

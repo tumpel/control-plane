@@ -118,15 +118,6 @@ export const handleEvents = async (
   const token = subprotocolBearer(request);
   const caller = await authenticate(token === null ? request : withBearer(request, token), env);
   if (caller instanceof Response) return caller;
-  const unknown = [...url.searchParams.keys()].find((name) => !Object.hasOwn(EventQuerySchema.shape, name));
-  if (unknown !== undefined) {
-    return problem(400, {
-      code: "InvalidRequest",
-      title: "Invalid query",
-      detail: `events.list does not know the query parameter ${unknown}; an older tumpel CLI sends it`,
-      fix: "Update the tumpel CLI to the latest release",
-    });
-  }
   const number = (name: string): number | string | undefined => {
     const value = url.searchParams.get(name);
     return value === null ? undefined : /^\d+$/.test(value) ? Number(value) : value;
@@ -136,7 +127,8 @@ export const handleEvents = async (
     return value === "true" || value === "false" ? value === "true" : (value ?? undefined);
   };
   const events = url.searchParams.getAll("event");
-  const query = EventQuerySchema.safeParse({
+  const query = EventQuerySchema.strict().safeParse({
+    ...Object.fromEntries(url.searchParams),
     afterEventId: number("afterEventId"),
     event: events.length > 0 ? events : undefined,
     sessionId: url.searchParams.get("sessionId") ?? undefined,
@@ -148,7 +140,7 @@ export const handleEvents = async (
       code: "InvalidRequest",
       title: "Invalid query",
       detail: `events.list refused the query: ${issues(query.error)}`,
-      fix: "Send query parameters that match the operation's schema in typespec",
+      fix: "Send query parameters that match the operation's schema in typespec; if the tumpel CLI sent it, update the CLI",
     });
   }
   if (token !== null) return echoSubprotocol(await followEvents(env, caller, query.data));
