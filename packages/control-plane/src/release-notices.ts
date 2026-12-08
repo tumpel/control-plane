@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { Env } from "./index";
-import { pruneReleases } from "./release-prune";
-import { CURRENT_RELEASE_KEY, readRelease } from "./releases";
+import { pruneReleaseArtifacts, recordRelease } from "./release-prune";
+import { CURRENT_RELEASE_KEY, readPublishedRelease } from "./releases";
 
 const ObjectEventSchema = z.object({ object: z.object({ key: z.string() }) });
 
@@ -22,13 +22,14 @@ const enrolledHosts = async (db: D1Database): Promise<string[]> => {
 
 export const noticeRelease = async (env: Env, bodies: unknown[], now: number): Promise<void> => {
   if (!bodies.map(keyOf).includes(CURRENT_RELEASE_KEY)) return;
-  const release = await readRelease(env.RELEASES, now);
+  const release = await readPublishedRelease(env.RELEASES);
   if (release.kind === "Unpublished") {
     throw new Error(`the release bucket announced ${CURRENT_RELEASE_KEY} and holds none; publish the release again`);
   }
   if (release.kind === "Unreadable") throw new Error(`${release.detail}; publish the release again`);
   const { releaseVersion } = release.manifest;
+  await recordRelease(env.RELEASES, releaseVersion, release.stored);
   const hosts = await enrolledHosts(env.DB);
   await Promise.all(hosts.map((hostId) => env.HOST.get(env.HOST.idFromName(hostId)).releasePublished(releaseVersion)));
-  await pruneReleases(env.RELEASES, releaseVersion, release.stored, now);
+  await pruneReleaseArtifacts(env, now);
 };

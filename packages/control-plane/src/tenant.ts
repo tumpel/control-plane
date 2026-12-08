@@ -63,6 +63,7 @@ import {
   type UnreadableSecretSet,
 } from "./secret-members.ts";
 import { type SessionArchiveMessage, sendArchives } from "./session-archive.ts";
+import { sessionImageDigests } from "./session-images.ts";
 import { checkStart, refusalCode, sendFailure, startRefusal, stranded, unplaced } from "./sessions.ts";
 import {
   recordSupervisorUpdate,
@@ -246,6 +247,7 @@ const UNMETERED = new Set(["readUsage", "readLimits", "setLimits"]);
 
 export class Tenant extends TenantRecallWebhooks {
   private readonly cursors: { readonly rowsRead: number; readonly rowsWritten: number }[];
+  private readonly releaseStorage: DurableObjectStorage;
   private meter: UsageMeter | undefined;
   private tier: TenantTier;
   private limits: TenantLimitsView;
@@ -256,6 +258,7 @@ export class Tenant extends TenantRecallWebhooks {
   constructor(ctx: DurableObjectState, env: Env) {
     const cursors: { readonly rowsRead: number; readonly rowsWritten: number }[] = [];
     super(ctx, env);
+    this.releaseStorage = ctx.storage;
     this.ctx = meteredState(this.ctx, cursors);
     this.cursors = cursors;
     this.tier = limitsOf(env).defaultTier;
@@ -532,6 +535,11 @@ export class Tenant extends TenantRecallWebhooks {
     await this.opened;
     await this.archiveStoppedSession(message, Date.now());
     await this.finish();
+  }
+
+  async releaseImageDigests(): Promise<string[]> {
+    await this.opened;
+    return sessionImageDigests(this.releaseStorage);
   }
 
   private async finish(): Promise<void> {
