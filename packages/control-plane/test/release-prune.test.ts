@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ARTIFACT_GRACE_MS, pruneReleases, recordRelease } from "../src/release-prune.ts";
-import type { ReleaseManifest } from "../src/releases.ts";
+import { type ReleaseManifest, rootfsKey } from "../src/releases.ts";
 import { CLAUDE_CODE_AMD64_RELEASE } from "./release-fixture.ts";
 import { R2Bucket } from "./scenarios/harness/runtime.ts";
 
@@ -100,4 +100,27 @@ test("pruning keeps artifacts of releases recorded within 24 hours and removes t
   assert.notEqual(await bucket.get("images.json"), null);
   assert.notEqual(await bucket.get(`oci/base/amd64/${"5".repeat(64)}`), null);
   assert.notEqual(await bucket.get(`oci/base/amd64/${"9".repeat(64)}`), null);
+});
+
+test("publishing keeps the previous release's artifacts even when it was recorded three days ago", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-01T00:00:00Z") });
+  const bucket = new R2Bucket();
+  const current: ReleaseManifest = { ...CLAUDE_CODE_AMD64_RELEASE, images: [] };
+  const [base] = current.bases;
+  assert.ok(base);
+  const olderBase = { ...base, imageDigest: "7".repeat(64) };
+  const previousBase = { ...base, imageDigest: "8".repeat(64) };
+  const older = { ...current, releaseVersion: "0.1.9", bases: [olderBase] };
+  const previous = { ...current, releaseVersion: "0.1.0", bases: [previousBase] };
+
+  await bucket.put(rootfsKey(olderBase), "older base");
+  await recordRelease(bucket, older.releaseVersion, JSON.stringify(older));
+  t.mock.timers.tick(ARTIFACT_GRACE_MS);
+  await bucket.put(rootfsKey(previousBase), "previous base");
+  await recordRelease(bucket, previous.releaseVersion, JSON.stringify(previous));
+  t.mock.timers.tick(3 * ARTIFACT_GRACE_MS);
+  await recordRelease(bucket, current.releaseVersion, JSON.stringify(current));
+
+  assert.deepEqual(await pruneReleases(bucket, current, Date.now()), [rootfsKey(olderBase)]);
+  assert.notEqual(await bucket.get(rootfsKey(previousBase)), null);
 });

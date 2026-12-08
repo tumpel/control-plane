@@ -114,12 +114,14 @@ export const pruneReleases = async (bucket: PrunedBucket, current: ReleaseManife
     const { images, bases } = ImageReleaseSchema.parse(JSON.parse(await staged.text()));
     releases.push({ images, bases, harnessLayers: [] });
   }
-  for (const { key, uploaded } of history) {
-    if (
-      now - uploaded.getTime() > ARTIFACT_GRACE_MS ||
-      key === `${RELEASE_HISTORY_PREFIX}${current.releaseVersion}.json`
-    )
-      continue;
+  const currentKey = `${RELEASE_HISTORY_PREFIX}${current.releaseVersion}.json`;
+  const earlier = history.filter(({ key }) => key !== currentKey);
+  const previous = earlier.reduce<Listed | undefined>(
+    (latest, release) => (latest === undefined || release.uploaded > latest.uploaded ? release : latest),
+    undefined,
+  );
+  for (const { key, uploaded } of earlier) {
+    if (key !== previous?.key && now - uploaded.getTime() > ARTIFACT_GRACE_MS) continue;
     const historical = parseRelease(await textOf(bucket, key));
     if (!historical.ok) throw new Error(`${key}: ${historical.detail}`);
     releases.push(historical.manifest);
