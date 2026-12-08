@@ -118,6 +118,15 @@ export const handleEvents = async (
   const token = subprotocolBearer(request);
   const caller = await authenticate(token === null ? request : withBearer(request, token), env);
   if (caller instanceof Response) return caller;
+  const unknown = [...url.searchParams.keys()].find((name) => !Object.hasOwn(EventQuerySchema.shape, name));
+  if (unknown !== undefined) {
+    return problem(400, {
+      code: "InvalidRequest",
+      title: "Invalid query",
+      detail: `events.list does not know the query parameter ${unknown}; an older tumpel CLI sends it`,
+      fix: "Update the tumpel CLI to the latest release",
+    });
+  }
   const number = (name: string): number | string | undefined => {
     const value = url.searchParams.get(name);
     return value === null ? undefined : /^\d+$/.test(value) ? Number(value) : value;
