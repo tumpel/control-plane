@@ -3,7 +3,6 @@ import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { ChannelProtocol } from "@tumpel/schemas";
 import { z } from "zod";
-import { PACK_GRACE_MS } from "../../src/pack-cleanup.ts";
 import {
   CHUNK_BYTES,
   failsSnapshot,
@@ -509,8 +508,9 @@ for (const action of ["rewrite", "reuse"]) {
     const host = await world.hostOnline("host-1");
     const other = await startsStored(world, host, "another tree", tree(10, "other"));
     const raced = sha256("raced pack");
+    const uploadedAt = Date.now();
     await world.store.put(packKey(raced), "pack");
-    await world.tick(PACK_GRACE_MS + MINUTE_MS);
+    await world.tick(61 * MINUTE_MS);
     const session = await world.startSession({ prompt: "build the raced tree", tags: [] });
     const offer = host.takeOffer();
     await host.claims(offer);
@@ -541,7 +541,7 @@ for (const action of ["rewrite", "reuse"]) {
       const listed = await list(options);
       if (options?.prefix !== `${TENANT_ID}/packs/`) return listed;
       const candidate = listed.objects.find(({ key }) => key === packKey(raced));
-      assert.ok(candidate && Date.now() - candidate.uploaded.getTime() > PACK_GRACE_MS);
+      assert.equal(candidate?.uploaded.getTime(), uploadedAt, "the sweep lists the original old pack");
       listedOldPack = true;
       const answer = PackUploadsSchema.parse(
         await host.says({
