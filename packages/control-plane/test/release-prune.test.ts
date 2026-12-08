@@ -8,7 +8,7 @@ import { R2Bucket } from "./scenarios/harness/runtime.ts";
 const oci = (config: string, layer: string): string =>
   JSON.stringify({ config: { digest: `sha256:${config}` }, layers: [{ digest: `sha256:${layer}` }] });
 
-test("pruning keeps artifacts of releases recorded within 24 hours and removes those of older releases", async (t) => {
+test("pruning keeps artifacts until 24 hours after their release is replaced", async (t) => {
   const hour = 60 * 60 * 1000;
   t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-01T00:00:00Z") });
   const bucket = new R2Bucket();
@@ -73,9 +73,10 @@ test("pruning keeps artifacts of releases recorded within 24 hours and removes t
   );
 
   assert.deepEqual(await pruneReleases(bucket, current, Date.now()), []);
-  t.mock.timers.tick(ARTIFACT_GRACE_MS);
-  await recordRelease(bucket, recent.releaseVersion, JSON.stringify(recent));
   t.mock.timers.tick(hour);
+  await recordRelease(bucket, recent.releaseVersion, JSON.stringify(recent));
+  t.mock.timers.tick(ARTIFACT_GRACE_MS + hour);
+  await recordRelease(bucket, current.releaseVersion, JSON.stringify(current));
   const young = `${imageDir}/${"1".repeat(64)}`;
   await bucket.put(young, "unreferenced upload inside the artifact grace");
 
@@ -102,25 +103,30 @@ test("pruning keeps artifacts of releases recorded within 24 hours and removes t
   assert.notEqual(await bucket.get(`oci/base/amd64/${"9".repeat(64)}`), null);
 });
 
-test("publishing keeps the previous release's artifacts even when it was recorded three days ago", async (t) => {
+test("three releases keep their artifacts when a three-day-old release is replaced twice within seconds", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-01T00:00:00Z") });
   const bucket = new R2Bucket();
   const current: ReleaseManifest = { ...CLAUDE_CODE_AMD64_RELEASE, images: [] };
   const [base] = current.bases;
   assert.ok(base);
-  const olderBase = { ...base, imageDigest: "7".repeat(64) };
-  const previousBase = { ...base, imageDigest: "8".repeat(64) };
-  const older = { ...current, releaseVersion: "0.1.9", bases: [olderBase] };
-  const previous = { ...current, releaseVersion: "0.1.0", bases: [previousBase] };
+  const firstBase = { ...base, imageDigest: "7".repeat(64) };
+  const secondBase = { ...base, imageDigest: "8".repeat(64) };
+  const first = { ...current, releaseVersion: "0.1.9", bases: [firstBase] };
+  const second = { ...current, releaseVersion: "0.1.0", bases: [secondBase] };
 
-  await bucket.put(rootfsKey(olderBase), "older base");
-  await recordRelease(bucket, older.releaseVersion, JSON.stringify(older));
-  t.mock.timers.tick(ARTIFACT_GRACE_MS);
-  await bucket.put(rootfsKey(previousBase), "previous base");
-  await recordRelease(bucket, previous.releaseVersion, JSON.stringify(previous));
+  await bucket.put(rootfsKey(firstBase), "first base");
+  await bucket.put(rootfsKey(secondBase), "second base");
+  await recordRelease(bucket, first.releaseVersion, JSON.stringify(first));
   t.mock.timers.tick(3 * ARTIFACT_GRACE_MS);
+  await recordRelease(bucket, second.releaseVersion, JSON.stringify(second));
+  assert.deepEqual(await pruneReleases(bucket, second, Date.now()), []);
+
+  await bucket.put(rootfsKey(base), "third base");
+  t.mock.timers.tick(2_000);
   await recordRelease(bucket, current.releaseVersion, JSON.stringify(current));
 
-  assert.deepEqual(await pruneReleases(bucket, current, Date.now()), [rootfsKey(olderBase)]);
-  assert.notEqual(await bucket.get(rootfsKey(previousBase)), null);
+  assert.deepEqual(await pruneReleases(bucket, current, Date.now()), []);
+  assert.notEqual(await bucket.get(rootfsKey(firstBase)), null);
+  assert.notEqual(await bucket.get(rootfsKey(secondBase)), null);
+  assert.notEqual(await bucket.get(rootfsKey(base)), null);
 });
