@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { type TestContext, test } from "node:test";
 import { ChannelProtocol } from "@tumpel/schemas";
 import { z } from "zod";
 import { MAX_PACKS_PER_MANIFEST } from "../../src/snapshot-manifests.ts";
@@ -99,6 +99,23 @@ const startsStored = async (
   return { sessionId: session.sessionId, storageKey: request.storageKey };
 };
 
+const STORE_OPERATIONS = ["get", "head", "put", "delete", "list"] as const;
+
+const tracksWork = (t: TestContext, world: World): (() => { calls: Record<string, number>; rows: number }) => {
+  const store = STORE_OPERATIONS.map((operation) => [operation, t.mock.method(world.store, operation)] as const);
+  const exec = t.mock.method(world.tenantSql(), "exec");
+  return () => {
+    const work = {
+      calls: Object.fromEntries(
+        store.flatMap(([operation, spy]) => (spy.mock.callCount() === 0 ? [] : [[operation, spy.mock.callCount()]])),
+      ),
+      rows: exec.mock.calls.reduce((rows, call) => rows + (call.result?.toArray().length ?? 0), 0),
+    };
+    t.mock.restoreAll();
+    return work;
+  };
+};
+
 const states = async (world: World, sessionId: string): Promise<string[]> =>
   SnapshotsSchema.parse(await world.call("listSnapshots", { tenantId: TENANT_ID, sessionId })).snapshots.map(
     (snapshot) => snapshot.outcome.state,
@@ -117,7 +134,7 @@ const releasesBoxes = async (host: Host): Promise<void> => {
   }
 };
 
-test("a SnapshotPacks part and a SnapshotDone each stay within the budget on a restarted tenant of 1400 snapshots and 40000 packs", {
+test("a SnapshotPacks part and a SnapshotDone each make store calls for their own packs alone and read fewer rows than the tenant holds snapshots, on a restarted tenant of 1400 snapshots and 40000 packs", {
   timeout: 600_000,
 }, async (t) => {
   const world = await World.open({ limits: UNMETERED });
@@ -146,11 +163,9 @@ test("a SnapshotPacks part and a SnapshotDone each stay within the budget on a r
   const { message, manifest, root } = snapshotPacks(request, written, [sha256("seeded 0 pack 0")]);
 
   await world.restartTenant();
-  const { result: packsResult, ms: packsMs } = await world.computeMs("hostMessage", {
-    tenantId: TENANT_ID,
-    hostId: host.hostId,
-    message,
-  });
+  const packsWork = tracksWork(t, world);
+  const packsResult = await world.call("hostMessage", { tenantId: TENANT_ID, hostId: host.hostId, message });
+  const packs = packsWork();
   const uploads = z
     .object({
       reply: z.object({
@@ -177,20 +192,31 @@ test("a SnapshotPacks part and a SnapshotDone each stay within the budget on a r
   await world.store.put(packKey(root.packDigest), manifest);
   await world.store.put(request.storageKey, JSON.stringify({ manifest: [root] }));
   await world.restartTenant();
-  const { result: doneResult, ms: doneMs } = await world.computeMs("hostMessage", {
+  const doneWork = tracksWork(t, world);
+  const doneResult = await world.call("hostMessage", {
     tenantId: TENANT_ID,
     hostId: host.hostId,
     message: { type: "SnapshotDone", snapshotId: request.snapshotId, uploadedBytes: 0, chunkCount: 31 },
   });
+  const done = doneWork();
 
-  console.log(`SnapshotPacks ${packsMs.toFixed(2)} ms, SnapshotDone ${doneMs.toFixed(2)} ms after a restart`);
   assert.deepEqual(doneResult, { reply: null }, "the SnapshotDone is stored");
   assert.deepEqual(await states(world, session.sessionId), ["Stored"]);
-  assert.ok(packsMs <= BUDGET_MS, `the SnapshotPacks part took ${packsMs.toFixed(2)} ms`);
-  assert.ok(doneMs <= BUDGET_MS, `the SnapshotDone took ${doneMs.toFixed(2)} ms`);
+  assert.deepEqual(
+    packs.calls,
+    { list: 1, put: 1, head: 1 },
+    "the part lists its draft, writes it and HEADs its reused pack",
+  );
+  assert.deepEqual(
+    done.calls,
+    { get: 2, list: 2, head: 32, put: 1 },
+    "the commit reads the root and its draft part, and HEADs the 30 written packs, the root and the reused pack the part did not find",
+  );
+  assert.ok(packs.rows < 1400, `the part read ${packs.rows} rows`);
+  assert.ok(done.rows < 1400, `the commit read ${done.rows} rows`);
 });
 
-test("a SnapshotDone naming 3000 reused packs and 30 written ones stays within the budget on a restarted tenant", {
+test("a SnapshotDone naming 3000 reused packs and 30 written ones HEADs only the written packs and the root, on a restarted tenant", {
   timeout: 600_000,
 }, async (t) => {
   const world = await World.open({ limits: UNMETERED });
@@ -249,18 +275,21 @@ test("a SnapshotDone naming 3000 reused packs and 30 written ones stays within t
   await world.store.put(packKey(last.root.packDigest), last.manifest);
   await world.store.put(request.storageKey, JSON.stringify({ manifest: [last.root] }));
   await world.restartTenant();
-  const heads = t.mock.method(world.store, "head");
-  const { result: doneResult, ms: doneMs } = await world.computeMs("hostMessage", {
+  const doneWork = tracksWork(t, world);
+  const doneResult = await world.call("hostMessage", {
     tenantId: TENANT_ID,
     hostId: host.hostId,
     message: { type: "SnapshotDone", snapshotId: request.snapshotId, uploadedBytes: 0, chunkCount: 3031 },
   });
+  const done = doneWork();
 
-  console.log(`SnapshotDone of 3031 packs ${doneMs.toFixed(2)} ms after a restart, ${heads.mock.callCount()} HEADs`);
   assert.deepEqual(doneResult, { reply: null }, "the SnapshotDone is stored");
   assert.deepEqual(await states(world, session.sessionId), ["Stored"]);
-  assert.equal(heads.mock.callCount(), 31, "only the written packs and the root are checked");
-  assert.ok(doneMs <= BUDGET_MS, `the SnapshotDone took ${doneMs.toFixed(2)} ms`);
+  assert.deepEqual(
+    done.calls,
+    { get: 8, list: 3, head: 31, put: 1, delete: 1 },
+    "the commit reads the root and its 7 draft parts, and HEADs only the 30 written packs and the root",
+  );
 });
 
 const PACKS_PER_PART = 500;
