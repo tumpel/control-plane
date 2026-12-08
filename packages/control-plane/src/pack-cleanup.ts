@@ -2,6 +2,7 @@ import { sql as query } from "drizzle-orm";
 import { durableDb } from "./db/client.ts";
 import {
   draftPartObjects,
+  indexPacks,
   PackListSchema,
   packList,
   packListKey,
@@ -67,8 +68,23 @@ const mark = async (
     return packs.length * PACK_LIST_ENTRY_BYTES;
   }
   const listed = await store.get(packListKey(input.storage_key));
-  if (listed === null && !held(storage, input)) return 0;
-  if (listed === null) throw new Error(`snapshot ${input.storage_key} is stored but has no pack list to mark`);
+  if (listed === null) {
+    if (!held(storage, input)) return 0;
+    if ((await store.head(input.storage_key)) !== null) {
+      throw new Error(`snapshot ${input.storage_key} is stored but has no pack list to mark`);
+    }
+    console.error(
+      `SnapshotManifestMissing: stored snapshot ${input.storage_key} has no root or pack list. Pack cleanup keeps packs referenced by its readable index and surviving draft parts`,
+    );
+    const index = await indexPacks(store, input.storage_key);
+    for (const packDigest of index?.packs ?? []) marked.add(packDigest);
+    let read = index?.size ?? 0;
+    for (const { key, draft } of await changedDrafts(store, new Map(), input.storage_key)) {
+      for (const packDigest of parsedDraftPart(key, await draft.text()).packs) marked.add(packDigest);
+      read += draft.size;
+    }
+    return read;
+  }
   for (const packDigest of PackListSchema.parse(JSON.parse(await listed.text()))) marked.add(packDigest);
   return listed.size;
 };

@@ -54,11 +54,14 @@ const compared = (bytes: Uint8Array, at: number, digest: Uint8Array): number => 
   return 0;
 };
 
-export const heldPlacements = async (
+const readChunkIndex = async (
   store: R2Bucket,
   storageKey: string,
-  digests: string[],
-): Promise<ManifestRead<Placement[]> | { kind: "NoIndex" } | { kind: "BadHeader"; detail: string }> => {
+): Promise<
+  | ManifestRead<{ bytes: Uint8Array; view: DataView; packs: number; records: number; recordsAt: number }>
+  | { kind: "NoIndex" }
+  | { kind: "BadHeader"; detail: string }
+> => {
   const object = await store.get(indexKey(storageKey));
   if (object === null) return { kind: "NoIndex" };
   if (object.size > MAX_INDEX_BYTES) {
@@ -83,6 +86,36 @@ export const heldPlacements = async (
       detail: `${indexKey(storageKey)} holds ${bytes.byteLength} bytes, but its ${packs} packs and ${records} records take ${size}`,
     };
   }
+  return { kind: "Read", value: { bytes, view, packs, records, recordsAt } };
+};
+
+export const indexPacks = async (
+  store: R2Bucket,
+  storageKey: string,
+): Promise<{ packs: string[]; size: number } | null> => {
+  const index = await readChunkIndex(store, storageKey);
+  if (index.kind === "NoIndex") return null;
+  if (index.kind !== "Read") {
+    console.error(`ChunkIndexUnreadable: ${index.detail}`);
+    return null;
+  }
+  const { bytes, packs } = index.value;
+  const digests = [];
+  for (let pack = 0; pack < packs; pack++) {
+    const at = INDEX_HEADER_BYTES + pack * INDEX_PACK_BYTES;
+    digests.push(hexOf(bytes.subarray(at, at + INDEX_PACK_BYTES)));
+  }
+  return { packs: digests, size: bytes.byteLength };
+};
+
+export const heldPlacements = async (
+  store: R2Bucket,
+  storageKey: string,
+  digests: string[],
+): Promise<ManifestRead<Placement[]> | { kind: "NoIndex" } | { kind: "BadHeader"; detail: string }> => {
+  const index = await readChunkIndex(store, storageKey);
+  if (index.kind !== "Read") return index;
+  const { bytes, view, packs, records, recordsAt } = index.value;
   const held: Placement[] = [];
   for (const digest of digests) {
     const wanted = bytesOf(digest);
