@@ -21,7 +21,6 @@ import { dropRoute, matchedTriggers, projectRoute } from "./trigger-routes.ts";
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
 type TriggerCreate = z.infer<typeof TriggerCreateSchema>;
 type Fired = z.infer<typeof TriggerFiredInputSchema>["fired"];
-type TriggerTestResult = z.infer<typeof TriggerTestResultSchema>;
 
 const TRIGGERS_PATH = "/v1/triggers";
 const TEST_PATH = "/v1/triggers/test";
@@ -29,7 +28,7 @@ const TRIGGER_PATH = /^\/v1\/triggers\/([^/]+)$/;
 
 type GitHubSource = Extract<Trigger["source"], { kind: "GitHub" }>;
 
-const tryOn = (trigger: TriggerCreate, payload: unknown): Response | TriggerTestResult => {
+const tryOn = (trigger: TriggerCreate, payload: unknown): Response => {
   if (trigger.source.kind === "Schedule") {
     return problem(400, {
       code: "InvalidRequest",
@@ -40,27 +39,25 @@ const tryOn = (trigger: TriggerCreate, payload: unknown): Response | TriggerTest
     });
   }
   const conditions = verdicts(trigger.source.conditions, payload);
-  return TriggerTestResultSchema.parse({
-    matched: conditions.every((condition) => condition.holds),
-    conditions,
-    ...fillPrompt(trigger.prompt, payload),
-  });
+  return json(
+    TriggerTestResultSchema.parse({
+      matched: conditions.every((condition) => condition.holds),
+      conditions,
+      ...fillPrompt(trigger.prompt, payload),
+    }),
+  );
 };
 
 const test = async (request: Request, env: Env, caller: Caller): Promise<Response> => {
   const body = await parseBody(request, TriggerTestSchema, "triggers.test");
   if (!body.ok) return body.response;
   const tested = body.value;
-  if (tested.kind === "Draft") {
-    const tried = tryOn(tested.trigger, tested.payload);
-    return tried instanceof Response ? tried : json(tried);
-  }
+  if (tested.kind === "Draft") return tryOn(tested.trigger, tested.payload);
   const { tenantId } = caller;
   const { triggerId } = tested;
   const { trigger } = await tenantApi(env.TENANT, tenantId).call("getTrigger", { tenantId, triggerId });
   if (trigger === null) return notFound(triggerId);
-  const tried = tryOn(trigger, tested.payload);
-  return tried instanceof Response ? tried : json(tried);
+  return tryOn(trigger, tested.payload);
 };
 
 export const turnRefused = (caller: Caller, operation: string): Response | null =>
@@ -148,17 +145,6 @@ const sourceRefused = (source: TriggerCreate["source"], operation: string): Resp
         fix: "Create the trigger on a GitHub event, and tell your person what must run on a schedule",
       });
 
-const handoverRefused = (create: TriggerCreate): Response | null =>
-  create.handover === undefined
-    ? null
-    : problem(400, {
-        code: "InvalidRequest",
-        title: "Handover needs a schedule",
-        detail:
-          "a handover starts a fresh session that takes over from another, and needs a Schedule source, which this control plane does not serve",
-        fix: "Drop handover, and tell your person what must run on a schedule",
-      });
-
 const personaNotFound = (personaId: string): Response =>
   problem(404, {
     code: "NotFound",
@@ -189,7 +175,16 @@ const create = async (request: Request, env: Env, caller: Caller): Promise<Respo
   const body = await parseBody(request, TriggerCreateSchema, "triggers.create");
   if (!body.ok) return body.response;
   const trigger = body.value;
-  const refused = handoverRefused(trigger) ?? sourceRefused(trigger.source, "triggers.create");
+  if (trigger.handover !== undefined) {
+    return problem(400, {
+      code: "InvalidRequest",
+      title: "Handover needs a schedule",
+      detail:
+        "a handover starts a fresh session that takes over from another, and needs a Schedule source, which this control plane does not serve",
+      fix: "Drop handover, and tell your person what must run on a schedule",
+    });
+  }
+  const refused = sourceRefused(trigger.source, "triggers.create");
   if (refused !== null) return refused;
   const { sessionId } = trigger;
   const targeted = targetRefused(caller, sessionId, "triggers.create");

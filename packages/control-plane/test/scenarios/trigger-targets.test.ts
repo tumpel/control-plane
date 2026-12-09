@@ -279,7 +279,9 @@ test("a Schedule source, a handover and a draft schedule test are refused Invali
     }),
   );
   assert.equal(schedule.status, 400);
-  assert.match(await schedule.text(), /Unsupported trigger source/);
+  const unsupported = ProblemSchema.parse(await schedule.json());
+  assert.equal(unsupported.code, "InvalidRequest");
+  assert.equal(unsupported.title, "Unsupported trigger source");
 
   const handover = await world.fetch(
     world.owner,
@@ -288,7 +290,9 @@ test("a Schedule source, a handover and a draft schedule test are refused Invali
     JSON.stringify({ ...statusTrigger("handover", personaId), handover: { sessionId: foreman.session.sessionId } }),
   );
   assert.equal(handover.status, 400);
-  assert.match(await handover.text(), /Handover needs a schedule/);
+  const handedOver = ProblemSchema.parse(await handover.json());
+  assert.equal(handedOver.code, "InvalidRequest");
+  assert.equal(handedOver.title, "Handover needs a schedule");
 
   const draft = await world.fetch(
     world.owner,
@@ -311,7 +315,9 @@ test("a Schedule source, a handover and a draft schedule test are refused Invali
     }),
   );
   assert.equal(draft.status, 400);
-  assert.match(await draft.text(), /A schedule fires without a payload/);
+  const untestable = ProblemSchema.parse(await draft.json());
+  assert.equal(untestable.code, "InvalidRequest");
+  assert.equal(untestable.title, "A schedule fires without a payload");
   assert.deepEqual(written(quiet), { tenant: 0, central: 0 });
 
   const armed = await ownerCreate("owner-review");
@@ -324,6 +330,8 @@ test("a Schedule source, a handover and a draft schedule test are refused Invali
     JSON.stringify({ source: { kind: "Schedule", when: { kind: "At", at: "2026-12-10T07:00:00Z" } } }),
   );
   assert.equal(patch.status, 400);
-  assert.match(await patch.text(), /Unsupported trigger source/);
+  const patched = ProblemSchema.parse(await patch.json());
+  assert.equal(patched.code, "InvalidRequest");
+  assert.equal(patched.title, "Unsupported trigger source");
   assert.deepEqual(written(before), { tenant: 0, central: 0 });
 });
