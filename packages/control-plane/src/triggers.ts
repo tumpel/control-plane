@@ -28,21 +28,18 @@ const TEST_PATH = "/v1/triggers/test";
 const TRIGGER_PATH = /^\/v1\/triggers\/([^/]+)$/;
 
 type GitHubSource = Extract<Trigger["source"], { kind: "GitHub" }>;
-type TestSource = Extract<TriggerCreate["source"], { kind: "GitHub" | "Connector" }>;
 
-const testSource = (source: TriggerCreate["source"]): TestSource | Response =>
-  source.kind === "Schedule"
-    ? problem(400, {
-        code: "InvalidRequest",
-        title: "A schedule fires without a payload",
-        detail:
-          "a Schedule trigger fires on its own times and its prompt goes verbatim, so there is no webhook payload to test it on",
-        fix: "Test a trigger that listens to a GitHub event, or tell your person what must run on a schedule",
-      })
-    : source;
-
-const tryOn = (trigger: TriggerCreate, source: TestSource, payload: unknown): TriggerTestResult => {
-  const conditions = verdicts(source.conditions, payload);
+const tryOn = (trigger: TriggerCreate, payload: unknown): Response | TriggerTestResult => {
+  if (trigger.source.kind === "Schedule") {
+    return problem(400, {
+      code: "InvalidRequest",
+      title: "A schedule fires without a payload",
+      detail:
+        "a Schedule trigger fires on its own times and its prompt goes verbatim, so there is no webhook payload to test it on",
+      fix: "Test a trigger that listens to a GitHub event, or tell your person what must run on a schedule",
+    });
+  }
+  const conditions = verdicts(trigger.source.conditions, payload);
   return TriggerTestResultSchema.parse({
     matched: conditions.every((condition) => condition.holds),
     conditions,
@@ -55,17 +52,15 @@ const test = async (request: Request, env: Env, caller: Caller): Promise<Respons
   if (!body.ok) return body.response;
   const tested = body.value;
   if (tested.kind === "Draft") {
-    const source = testSource(tested.trigger.source);
-    if (source instanceof Response) return source;
-    return json(tryOn(tested.trigger, source, tested.payload));
+    const tried = tryOn(tested.trigger, tested.payload);
+    return tried instanceof Response ? tried : json(tried);
   }
   const { tenantId } = caller;
   const { triggerId } = tested;
   const { trigger } = await tenantApi(env.TENANT, tenantId).call("getTrigger", { tenantId, triggerId });
   if (trigger === null) return notFound(triggerId);
-  const stored = testSource(trigger.source);
-  if (stored instanceof Response) return stored;
-  return json(tryOn(trigger, stored, tested.payload));
+  const tried = tryOn(trigger, tested.payload);
+  return tried instanceof Response ? tried : json(tried);
 };
 
 export const turnRefused = (caller: Caller, operation: string): Response | null =>
@@ -153,27 +148,16 @@ const sourceRefused = (source: TriggerCreate["source"], operation: string): Resp
         fix: "Create the trigger on a GitHub event, and tell your person what must run on a schedule",
       });
 
-const handoverRefused = (create: TriggerCreate, operation: string): Response | null => {
-  const { handover, sessionId, source } = create;
-  if (handover === undefined) return null;
-  if (sessionId !== undefined) {
-    return problem(400, {
-      code: "InvalidRequest",
-      title: "Handover starts a session",
-      detail: `a handover starts a fresh session and never sends to one, so ${operation} refuses handover with sessionId`,
-      fix: "Drop handover, or drop sessionId",
-    });
-  }
-  if (source.kind !== "Schedule") {
-    return problem(400, {
-      code: "InvalidRequest",
-      title: "Handover without a schedule",
-      detail: `a handover goes with a Schedule source only, and a ${source.kind} trigger starts on events; ${operation} refuses handover on a ${source.kind} source`,
-      fix: "Drop handover, or tell your person what must run on a schedule",
-    });
-  }
-  return null;
-};
+const handoverRefused = (create: TriggerCreate): Response | null =>
+  create.handover === undefined
+    ? null
+    : problem(400, {
+        code: "InvalidRequest",
+        title: "Handover needs a schedule",
+        detail:
+          "a handover starts a fresh session that takes over from another, and needs a Schedule source, which this control plane does not serve",
+        fix: "Drop handover, and tell your person what must run on a schedule",
+      });
 
 const personaNotFound = (personaId: string): Response =>
   problem(404, {
@@ -205,7 +189,7 @@ const create = async (request: Request, env: Env, caller: Caller): Promise<Respo
   const body = await parseBody(request, TriggerCreateSchema, "triggers.create");
   if (!body.ok) return body.response;
   const trigger = body.value;
-  const refused = handoverRefused(trigger, "triggers.create") ?? sourceRefused(trigger.source, "triggers.create");
+  const refused = handoverRefused(trigger) ?? sourceRefused(trigger.source, "triggers.create");
   if (refused !== null) return refused;
   const { sessionId } = trigger;
   const targeted = targetRefused(caller, sessionId, "triggers.create");

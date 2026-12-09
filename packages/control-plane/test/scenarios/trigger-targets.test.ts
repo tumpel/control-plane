@@ -279,7 +279,7 @@ test("a Schedule source, a handover and a draft schedule test are refused Invali
     }),
   );
   assert.equal(schedule.status, 400);
-  assert.equal(ProblemSchema.parse(await schedule.json()).code, "InvalidRequest");
+  assert.match(await schedule.text(), /Unsupported trigger source/);
 
   const handover = await world.fetch(
     world.owner,
@@ -288,19 +288,7 @@ test("a Schedule source, a handover and a draft schedule test are refused Invali
     JSON.stringify({ ...statusTrigger("handover", personaId), handover: { sessionId: foreman.session.sessionId } }),
   );
   assert.equal(handover.status, 400);
-  assert.match(await handover.text(), /Handover without a schedule/);
-
-  const targeted = await world.fetch(
-    world.owner,
-    "POST",
-    "/v1/triggers",
-    JSON.stringify({
-      ...statusTrigger("targeted", personaId, foreman.session.sessionId),
-      handover: { sessionId: foreman.session.sessionId },
-    }),
-  );
-  assert.equal(targeted.status, 400);
-  assert.match(await targeted.text(), /Handover starts a session/);
+  assert.match(await handover.text(), /Handover needs a schedule/);
 
   const draft = await world.fetch(
     world.owner,
@@ -336,6 +324,6 @@ test("a Schedule source, a handover and a draft schedule test are refused Invali
     JSON.stringify({ source: { kind: "Schedule", when: { kind: "At", at: "2026-12-10T07:00:00Z" } } }),
   );
   assert.equal(patch.status, 400);
-  assert.equal(ProblemSchema.parse(await patch.json()).code, "InvalidRequest");
+  assert.match(await patch.text(), /Unsupported trigger source/);
   assert.deepEqual(written(before), { tenant: 0, central: 0 });
 });

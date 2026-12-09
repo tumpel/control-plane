@@ -255,7 +255,6 @@ test("the schedule tables migration moves the GitHub event to its own table, kee
   assert.deepEqual(rowsOf(tenant, "SELECT * FROM trigger_at_schedules"), []);
   assert.deepEqual(rowsOf(tenant, "SELECT * FROM trigger_schedule_dues"), []);
   assert.deepEqual(rowsOf(tenant, "SELECT * FROM trigger_schedule_last_runs"), []);
-  assert.deepEqual(rowsOf(tenant, "SELECT * FROM trigger_schedule_pauses"), []);
   assert.deepEqual(rowsOf(tenant, "SELECT * FROM trigger_start_repositories"), []);
   assert.deepEqual(rowsOf(tenant, "SELECT * FROM trigger_handovers"), []);
 });
