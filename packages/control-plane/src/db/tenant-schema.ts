@@ -923,6 +923,13 @@ export const supervisorUpdateLatestSteps = sqliteTable("supervisor_update_latest
   at: text("at").notNull(),
 });
 
+export const triggerAtSchedules = sqliteTable("trigger_at_schedules", {
+  triggerId: text("trigger_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => triggers.triggerId, { onDelete: "cascade" }),
+  at: text("at").notNull(),
+});
+
 export const triggerConditions = sqliteTable(
   "trigger_conditions",
   {
@@ -935,6 +942,60 @@ export const triggerConditions = sqliteTable(
   },
   (table) => [primaryKey({ columns: [table.triggerId, table.position, table.value] })],
 );
+
+export const triggerCronSchedules = sqliteTable("trigger_cron_schedules", {
+  triggerId: text("trigger_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => triggers.triggerId, { onDelete: "cascade" }),
+  expression: text("expression").notNull(),
+  timeZone: text("time_zone").notNull(),
+});
+
+export const triggerGithubEvents = sqliteTable("trigger_github_events", {
+  triggerId: text("trigger_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => triggers.triggerId, { onDelete: "cascade" }),
+  event: text("event").notNull(),
+});
+
+export const triggerHandovers = sqliteTable(
+  "trigger_handovers",
+  {
+    triggerId: text("trigger_id")
+      .primaryKey()
+      .references((): AnySQLiteColumn => triggers.triggerId, { onDelete: "cascade" }),
+    sessionId: text("session_id")
+      .notNull()
+      .references((): AnySQLiteColumn => sessions.sessionId),
+  },
+  (table) => [index("trigger_handovers_session").on(table.sessionId)],
+);
+
+export const triggerScheduleDues = sqliteTable(
+  "trigger_schedule_dues",
+  {
+    triggerId: text("trigger_id")
+      .primaryKey()
+      .references((): AnySQLiteColumn => triggers.triggerId, { onDelete: "cascade" }),
+    dueAt: text("due_at").notNull(),
+  },
+  (table) => [index("trigger_schedule_dues_due").on(table.dueAt)],
+);
+
+export const triggerScheduleLastRuns = sqliteTable("trigger_schedule_last_runs", {
+  triggerId: text("trigger_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => triggers.triggerId, { onDelete: "cascade" }),
+  dueAt: text("due_at").notNull(),
+  firedAt: integer("fired_at").notNull(),
+});
+
+export const triggerSchedulePauses = sqliteTable("trigger_schedule_pauses", {
+  triggerId: text("trigger_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => triggers.triggerId, { onDelete: "cascade" }),
+  pausedAt: integer("paused_at").notNull(),
+});
 
 export const triggerSessionTargets = sqliteTable(
   "trigger_session_targets",
@@ -949,13 +1010,19 @@ export const triggerSessionTargets = sqliteTable(
   (table) => [index("trigger_session_targets_session").on(table.sessionId)],
 );
 
+export const triggerStartRepositories = sqliteTable("trigger_start_repositories", {
+  triggerId: text("trigger_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => triggers.triggerId, { onDelete: "cascade" }),
+  repository: text("repository").notNull(),
+});
+
 export const triggers = sqliteTable(
   "triggers",
   {
     triggerId: text("trigger_id").primaryKey(),
     name: text("name").notNull(),
     source: text("source").notNull(),
-    event: text("event").notNull(),
     personaId: text("persona_id").notNull(),
     model: text("model").notNull(),
     prompt: text("prompt").notNull(),

@@ -21,11 +21,44 @@ import { dropRoute, matchedTriggers, projectRoute } from "./trigger-routes.ts";
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
 type TriggerCreate = z.infer<typeof TriggerCreateSchema>;
 type Fired = z.infer<typeof TriggerFiredInputSchema>["fired"];
-type TriggerTestResult = z.infer<typeof TriggerTestResultSchema>;
 
 const TRIGGERS_PATH = "/v1/triggers";
 const TEST_PATH = "/v1/triggers/test";
 const TRIGGER_PATH = /^\/v1\/triggers\/([^/]+)$/;
+
+type GitHubSource = Extract<Trigger["source"], { kind: "GitHub" }>;
+
+const tryOn = (trigger: TriggerCreate, payload: unknown): Response => {
+  if (trigger.source.kind === "Schedule") {
+    return problem(400, {
+      code: "InvalidRequest",
+      title: "A schedule fires without a payload",
+      detail:
+        "a Schedule trigger fires on its own times and its prompt goes verbatim, so there is no webhook payload to test it on",
+      fix: "Test a trigger that listens to a GitHub event, or tell your person what must run on a schedule",
+    });
+  }
+  const conditions = verdicts(trigger.source.conditions, payload);
+  return json(
+    TriggerTestResultSchema.parse({
+      matched: conditions.every((condition) => condition.holds),
+      conditions,
+      ...fillPrompt(trigger.prompt, payload),
+    }),
+  );
+};
+
+const test = async (request: Request, env: Env, caller: Caller): Promise<Response> => {
+  const body = await parseBody(request, TriggerTestSchema, "triggers.test");
+  if (!body.ok) return body.response;
+  const tested = body.value;
+  if (tested.kind === "Draft") return tryOn(tested.trigger, tested.payload);
+  const { tenantId } = caller;
+  const { triggerId } = tested;
+  const { trigger } = await tenantApi(env.TENANT, tenantId).call("getTrigger", { tenantId, triggerId });
+  if (trigger === null) return notFound(triggerId);
+  return tryOn(trigger, tested.payload);
+};
 
 export const turnRefused = (caller: Caller, operation: string): Response | null =>
   caller.origin.kind !== "Turn"
@@ -102,6 +135,16 @@ const notFound = (triggerId: string): Response =>
     fix: "List your triggers with tumpel trigger list and use one of their ids",
   });
 
+const sourceRefused = (source: TriggerCreate["source"], operation: string): Response | null =>
+  source.kind === "GitHub"
+    ? null
+    : problem(400, {
+        code: "InvalidRequest",
+        title: "Unsupported trigger source",
+        detail: `${operation} takes a trigger on a GitHub event, and this control plane serves the GitHub source only`,
+        fix: "Create the trigger on a GitHub event, and tell your person what must run on a schedule",
+      });
+
 const personaNotFound = (personaId: string): Response =>
   problem(404, {
     code: "NotFound",
@@ -132,9 +175,20 @@ const create = async (request: Request, env: Env, caller: Caller): Promise<Respo
   const body = await parseBody(request, TriggerCreateSchema, "triggers.create");
   if (!body.ok) return body.response;
   const trigger = body.value;
-  const { sessionId } = trigger;
-  const refused = targetRefused(caller, sessionId, "triggers.create");
+  if (trigger.handover !== undefined) {
+    return problem(400, {
+      code: "InvalidRequest",
+      title: "Handover needs a schedule",
+      detail:
+        "a handover starts a fresh session that takes over from another, and needs a Schedule source, which this control plane does not serve",
+      fix: "Drop handover, and tell your person what must run on a schedule",
+    });
+  }
+  const refused = sourceRefused(trigger.source, "triggers.create");
   if (refused !== null) return refused;
+  const { sessionId } = trigger;
+  const targeted = targetRefused(caller, sessionId, "triggers.create");
+  if (targeted !== null) return targeted;
   const unusable = await unstartable(env, caller, trigger, "triggers.create");
   if (unusable !== null) return unusable;
   const { tenantId, principalId } = caller;
@@ -167,6 +221,8 @@ const update = async (request: Request, env: Env, caller: Caller, current: Trigg
   const body = await parseBody(request, TriggerPatchSchema, "triggers.update");
   if (!body.ok) return body.response;
   const patch = body.value;
+  const unsupported = sourceRefused(patch.source ?? current.source, "triggers.update");
+  if (unsupported !== null) return unsupported;
   const unusable = await unstartable(env, caller, { ...current, ...patch }, "triggers.update");
   if (unusable !== null) return unusable;
   const { tenantId, principalId } = caller;
@@ -205,27 +261,6 @@ const remove = async (env: Env, caller: Caller, triggerId: string): Promise<Resp
   if (!deleted) return notFound(triggerId);
   await dropRoute(env.DB, tenantId, triggerId);
   return noContent();
-};
-
-const tryOn = (trigger: TriggerCreate, payload: unknown): TriggerTestResult => {
-  const conditions = verdicts(trigger.source.conditions, payload);
-  return TriggerTestResultSchema.parse({
-    matched: conditions.every((condition) => condition.holds),
-    conditions,
-    ...fillPrompt(trigger.prompt, payload),
-  });
-};
-
-const test = async (request: Request, env: Env, caller: Caller): Promise<Response> => {
-  const body = await parseBody(request, TriggerTestSchema, "triggers.test");
-  if (!body.ok) return body.response;
-  const tested = body.value;
-  if (tested.kind === "Draft") return json(tryOn(tested.trigger, tested.payload));
-  const { tenantId } = caller;
-  const { triggerId } = tested;
-  const { trigger } = await tenantApi(env.TENANT, tenantId).call("getTrigger", { tenantId, triggerId });
-  if (trigger === null) return notFound(triggerId);
-  return json(tryOn(trigger, tested.payload));
 };
 
 const one = async (request: Request, env: Env, caller: Caller, triggerId: string): Promise<Response> => {
@@ -269,14 +304,14 @@ const refusal = (refused: Refused): Fired => ({
   refusal: { code: refused.problem.code, detail: `${refused.problem.detail}. ${refused.problem.fix}` },
 });
 
-const matchedOf = (trigger: Trigger, payload: unknown, repository: string): Fired => {
+const matchedOf = (trigger: Trigger, source: GitHubSource, payload: unknown, repository: string): Fired => {
   const { prompt, missingFields } = fillPrompt(trigger.prompt, payload);
   if (missingFields.length > 0) {
     return {
       kind: "Refused",
       refusal: {
         code: "TriggerFieldMissing",
-        detail: `the ${trigger.source.event} event lacks ${missingFields.join(", ")}, which the prompt of trigger ${trigger.name} names. Test the trigger on a payload of the event and fix the placeholder`,
+        detail: `the ${source.event} event lacks ${missingFields.join(", ")}, which the prompt of trigger ${trigger.name} names. Test the trigger on a payload of the event and fix the placeholder`,
       },
     };
   }
@@ -303,11 +338,11 @@ export const fireTriggers = async (env: Env, delivery: Delivery): Promise<void> 
       continue;
     }
     const { source } = trigger;
-    if (source.event !== delivery.event || !matches(source.conditions, delivery.payload)) {
+    if (source.kind !== "GitHub" || source.event !== delivery.event || !matches(source.conditions, delivery.payload)) {
       await projectRoute(env.DB, trigger);
       continue;
     }
-    const fired = matchedOf(trigger, delivery.payload, delivery.repository);
+    const fired = matchedOf(trigger, source, delivery.payload, delivery.repository);
     const answer = await tenant.call("triggerFired", { tenantId, triggerId, deliveryId, fired, now: Date.now() });
     const { kind } = answer.fired;
     if (kind === "Sent" || kind === "Gone" || kind === "NotFound") await dropRoute(env.DB, tenantId, triggerId);

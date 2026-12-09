@@ -431,8 +431,9 @@ const planHosts = (desired: ConfigHost[], live: HostRecord[], steps: Step[], pro
   }
 };
 
-const triggerShape = (trigger: Pick<Trigger, "source" | "model" | "prompt"> & { personaName: string }): string =>
-  JSON.stringify([
+const triggerShape = (trigger: Pick<Trigger, "source" | "model" | "prompt"> & { personaName: string }): string => {
+  if (trigger.source.kind !== "GitHub") return trigger.source.kind;
+  return JSON.stringify([
     trigger.source.kind,
     trigger.source.event,
     trigger.personaName,
@@ -442,6 +443,7 @@ const triggerShape = (trigger: Pick<Trigger, "source" | "model" | "prompt"> & { 
       (left, right) => left.position - right.position || left.value.localeCompare(right.value),
     ),
   ]);
+};
 
 const planTriggers = (config: TenantConfig, live: Live, steps: Step[], problems: string[]): void => {
   if (config.triggers === undefined) return;

@@ -34,6 +34,7 @@ export const matchedTriggers = async (
 };
 
 export const projectRoute = async (db: D1Database, trigger: Trigger): Promise<void> => {
+  if (trigger.source.kind === "Schedule") return;
   const { triggerId, tenantId, updatedAt } = trigger;
   await db.batch([
     db

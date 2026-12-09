@@ -6,7 +6,7 @@ import { startBox } from "./signal-fixtures.ts";
 import { foremanIdle, statusTrigger, tool } from "./trigger-fixtures.ts";
 
 const CONDITION_VALUES = 4;
-const TARGETED_CREATE_TENANT_ROWS = 3 + 2 * CONDITION_VALUES + 3;
+const TARGETED_CREATE_TENANT_ROWS = 5 + 2 * CONDITION_VALUES + 3;
 const TARGETED_CREATE_CENTRAL_ROWS = 3 + 2 * CONDITION_VALUES;
 
 const configApply = async (world: World, triggerNames: string[]) => {
@@ -182,6 +182,7 @@ test("a targeted create is refused for a mismatched persona or model, and deleti
     Number(sql.exec(`SELECT COUNT(*) AS held FROM ${table} WHERE trigger_id IN (?, ?)`, ids[0], ids[1]).one().held);
   assert.equal(held("triggers"), 0);
   assert.equal(held("trigger_conditions"), 0);
+  assert.equal(held("trigger_github_events"), 0);
   assert.equal(held("trigger_session_targets"), 0);
   for (const triggerId of ids) {
     assert.equal(
@@ -255,5 +256,82 @@ test("a targeted create is refused NotFound for an unknown session and SessionAr
   const refused = await ownerCreate("wake-archived", crew.session.sessionId);
   assert.equal(refused.status, 409);
   assert.equal(ProblemSchema.parse(await refused.json()).code, "SessionArchived");
+  assert.deepEqual(written(before), { tenant: 0, central: 0 });
+});
+
+test("a Schedule source, a handover and a draft schedule test are refused InvalidRequest, writing nothing", async (t) => {
+  const { world, personaId, foreman, rows, written, ownerCreate } = await foremanIdle(t);
+  const quiet = rows();
+  const schedule = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/triggers",
+    JSON.stringify({
+      name: "morning",
+      source: {
+        kind: "Schedule",
+        when: { kind: "Cron", expression: "0 7 * * *", timeZone: "Europe/Amsterdam" },
+        repository: "https://github.com/acme/app",
+      },
+      personaId,
+      model: "opus",
+      prompt: "check the build",
+    }),
+  );
+  assert.equal(schedule.status, 400);
+  const unsupported = ProblemSchema.parse(await schedule.json());
+  assert.equal(unsupported.code, "InvalidRequest");
+  assert.equal(unsupported.title, "Unsupported trigger source");
+
+  const handover = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/triggers",
+    JSON.stringify({ ...statusTrigger("handover", personaId), handover: { sessionId: foreman.session.sessionId } }),
+  );
+  assert.equal(handover.status, 400);
+  const handedOver = ProblemSchema.parse(await handover.json());
+  assert.equal(handedOver.code, "InvalidRequest");
+  assert.equal(handedOver.title, "Handover needs a schedule");
+
+  const draft = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/triggers/test",
+    JSON.stringify({
+      kind: "Draft",
+      trigger: {
+        name: "morning",
+        source: {
+          kind: "Schedule",
+          when: { kind: "At", at: "2026-12-10T07:00:00Z" },
+          repository: "https://github.com/acme/app",
+        },
+        personaId,
+        model: "opus",
+        prompt: "check the build",
+      },
+      payload: {},
+    }),
+  );
+  assert.equal(draft.status, 400);
+  const untestable = ProblemSchema.parse(await draft.json());
+  assert.equal(untestable.code, "InvalidRequest");
+  assert.equal(untestable.title, "A schedule fires without a payload");
+  assert.deepEqual(written(quiet), { tenant: 0, central: 0 });
+
+  const armed = await ownerCreate("owner-review");
+  assert.equal(armed.status, 200, await armed.clone().text());
+  const before = rows();
+  const patch = await world.fetch(
+    world.owner,
+    "PATCH",
+    `/v1/triggers/${TriggerSchema.parse(await armed.json()).triggerId}`,
+    JSON.stringify({ source: { kind: "Schedule", when: { kind: "At", at: "2026-12-10T07:00:00Z" } } }),
+  );
+  assert.equal(patch.status, 400);
+  const patched = ProblemSchema.parse(await patch.json());
+  assert.equal(patched.code, "InvalidRequest");
+  assert.equal(patched.title, "Unsupported trigger source");
   assert.deepEqual(written(before), { tenant: 0, central: 0 });
 });

@@ -40,11 +40,13 @@ const refusalOf = ({ problem }: Refused): TriggerStartRefusal => {
   return { code: problem.code, detail: boundedTo(TriggerStartRefusalSchema.shape.detail.maxLength, detail) };
 };
 
+type GitHubSource = Extract<TriggerCreate["source"], { kind: "GitHub" }>;
+
 type TriggerRow = {
   trigger_id: string;
   name: string;
   source: string;
-  event: string;
+  event: string | null;
   persona_id: string;
   model: string;
   prompt: string;
@@ -54,18 +56,21 @@ type TriggerRow = {
   conditions: string;
 };
 
-const TRIGGER_SELECT = `SELECT t.trigger_id, t.name, t.source, t.event, t.persona_id, t.model, t.prompt, t.principal_id,
+const TRIGGER_SELECT = `SELECT t.trigger_id, t.name, t.source, g.event AS event, t.persona_id, t.model, t.prompt, t.principal_id,
   t.created_at, t.updated_at,
   (SELECT json_group_array(json_object('position', position, 'field', field, 'value', value))
     FROM (SELECT position, field, value FROM trigger_conditions WHERE trigger_id = t.trigger_id ORDER BY position, value)) AS conditions
-  FROM triggers AS t`;
+  FROM triggers AS t LEFT JOIN trigger_github_events AS g ON g.trigger_id = t.trigger_id`;
 
-const toTrigger = (tenantId: string, row: TriggerRow, sessionId: string | undefined): Trigger =>
-  TriggerSchema.parse({
+const toTrigger = (tenantId: string, row: TriggerRow, sessionId: string | undefined): Trigger => {
+  if (row.source !== "GitHub" || row.event === null) {
+    throw new Error(`trigger ${row.trigger_id} holds source ${row.source}, which the trigger store does not read back`);
+  }
+  return TriggerSchema.parse({
     triggerId: row.trigger_id,
     tenantId,
     name: row.name,
-    source: { kind: row.source, event: row.event, conditions: conditionsOf(JSON.parse(row.conditions)) },
+    source: { kind: "GitHub", event: row.event, conditions: conditionsOf(JSON.parse(row.conditions)) },
     personaId: row.persona_id,
     model: row.model,
     prompt: row.prompt,
@@ -74,6 +79,7 @@ const toTrigger = (tenantId: string, row: TriggerRow, sessionId: string | undefi
     updatedAt: row.updated_at,
     sessionId,
   });
+};
 
 const { sessions, triggerSessionTargets } = tenantSchema;
 
@@ -300,14 +306,23 @@ export abstract class TenantTriggers extends TenantWebhooks {
     );
   }
 
+  private storedSource(trigger: TriggerCreate): GitHubSource {
+    if (trigger.source.kind !== "GitHub") {
+      throw new Error(
+        `the trigger store holds only GitHub sources, and trigger ${trigger.name} takes source ${trigger.source.kind}`,
+      );
+    }
+    return trigger.source;
+  }
+
   private insertTrigger(triggerId: string, trigger: TriggerCreate, principalId: string, now: number): void {
+    const source = this.storedSource(trigger);
     this.ctx.storage.sql.exec(
-      `INSERT INTO triggers (trigger_id, name, source, event, persona_id, model, prompt, principal_id, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO triggers (trigger_id, name, source, persona_id, model, prompt, principal_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       triggerId,
       trigger.name,
-      trigger.source.kind,
-      trigger.source.event,
+      source.kind,
       trigger.personaId,
       trigger.model,
       trigger.prompt,
@@ -315,16 +330,21 @@ export abstract class TenantTriggers extends TenantWebhooks {
       now,
       now,
     );
-    this.writeConditions(triggerId, trigger.source.conditions);
+    this.ctx.storage.sql.exec(
+      "INSERT INTO trigger_github_events (trigger_id, event) VALUES (?, ?)",
+      triggerId,
+      source.event,
+    );
+    this.writeConditions(triggerId, source.conditions);
   }
 
   private replaceTrigger(triggerId: string, trigger: TriggerCreate, principalId: string, now: number): void {
+    const source = this.storedSource(trigger);
     this.ctx.storage.sql.exec(
-      `UPDATE triggers SET name = ?, source = ?, event = ?, persona_id = ?, model = ?, prompt = ?, principal_id = ?, updated_at = MAX(?, updated_at + 1)
+      `UPDATE triggers SET name = ?, source = ?, persona_id = ?, model = ?, prompt = ?, principal_id = ?, updated_at = MAX(?, updated_at + 1)
       WHERE trigger_id = ?`,
       trigger.name,
-      trigger.source.kind,
-      trigger.source.event,
+      source.kind,
       trigger.personaId,
       trigger.model,
       trigger.prompt,
@@ -332,11 +352,16 @@ export abstract class TenantTriggers extends TenantWebhooks {
       now,
       triggerId,
     );
+    this.ctx.storage.sql.exec(
+      "UPDATE trigger_github_events SET event = ? WHERE trigger_id = ?",
+      source.event,
+      triggerId,
+    );
     this.ctx.storage.sql.exec("DELETE FROM trigger_conditions WHERE trigger_id = ?", triggerId);
-    this.writeConditions(triggerId, trigger.source.conditions);
+    this.writeConditions(triggerId, source.conditions);
   }
 
-  private writeConditions(triggerId: string, conditions: TriggerCreate["source"]["conditions"]): void {
+  private writeConditions(triggerId: string, conditions: GitHubSource["conditions"]): void {
     for (const row of conditionRows(conditions)) {
       this.ctx.storage.sql.exec(
         "INSERT INTO trigger_conditions (trigger_id, position, field, value) VALUES (?, ?, ?, ?)",
