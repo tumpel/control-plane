@@ -352,11 +352,10 @@ export abstract class TenantTriggers extends TenantWebhooks {
       now,
       triggerId,
     );
-    this.ctx.storage.sql.exec("DELETE FROM trigger_github_events WHERE trigger_id = ?", triggerId);
     this.ctx.storage.sql.exec(
-      "INSERT INTO trigger_github_events (trigger_id, event) VALUES (?, ?)",
-      triggerId,
+      "UPDATE trigger_github_events SET event = ? WHERE trigger_id = ?",
       source.event,
+      triggerId,
     );
     this.ctx.storage.sql.exec("DELETE FROM trigger_conditions WHERE trigger_id = ?", triggerId);
     this.writeConditions(triggerId, source.conditions);

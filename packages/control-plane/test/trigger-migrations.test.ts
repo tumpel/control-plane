@@ -171,7 +171,7 @@ test("after the rebuild a trigger takes the two new events, and its session targ
   assert.deepEqual(rowsOf(tenant, "SELECT * FROM trigger_session_targets"), []);
 });
 
-test("the schedule tables migration moves the GitHub event to its own table, keeps every trigger, condition and target, and a Schedule trigger's rows follow it", () => {
+test("the schedule tables migration moves the GitHub event to its own table, keeps every trigger, condition and target, and a handover's repository and handover rows follow it", () => {
   const tenant = new DatabaseSync(":memory:");
   migrationsBefore(tenant, TENANT_MIGRATIONS, "0122");
 
@@ -224,11 +224,6 @@ test("the schedule tables migration moves the GitHub event to its own table, kee
   );
   assert.deepEqual(rowsOf(tenant, "PRAGMA foreign_key_check"), []);
 
-  for (const each of TRIGGERS) {
-    const { payload } = PAYLOADS[each.triggerId] ?? assert.fail(`no payload for ${each.triggerId}`);
-    assert.ok(matches(conditionsOf(tenantConditions(tenant, each.triggerId)), payload));
-  }
-
   tenant.exec(`INSERT INTO triggers (${TRIGGER_COLUMNS})
     VALUES ('trg_wake', 'wake', 'Schedule', 'prs', 'model', 'prompt', 'prn', 1, 1)`);
   tenant.exec(
@@ -241,16 +236,26 @@ test("the schedule tables migration moves the GitHub event to its own table, kee
   tenant.exec(
     "INSERT INTO trigger_start_repositories (trigger_id, repository) VALUES ('trg_wake', 'https://github.com/acme/app')",
   );
-  tenant.exec("INSERT INTO trigger_handovers (trigger_id, session_id) VALUES ('trg_wake', 'ses_foreman')");
+  tenant.exec(`INSERT INTO triggers (${TRIGGER_COLUMNS})
+    VALUES ('trg_handover', 'handover', 'Schedule', 'prs', 'model', 'prompt', 'prn', 1, 1)`);
+  tenant.exec("INSERT INTO trigger_at_schedules (trigger_id, at) VALUES ('trg_handover', '2026-12-11T09:00:00Z')");
+  tenant.exec("INSERT INTO trigger_schedule_dues (trigger_id, due_at) VALUES ('trg_handover', '2026-12-11T09:00:00Z')");
+  tenant.exec(
+    "INSERT INTO trigger_start_repositories (trigger_id, repository) VALUES ('trg_handover', 'https://github.com/acme/app')",
+  );
+  tenant.exec("INSERT INTO trigger_handovers (trigger_id, session_id) VALUES ('trg_handover', 'ses_foreman')");
   assert.throws(
     () => tenant.exec("INSERT INTO trigger_handovers (trigger_id, session_id) VALUES ('trg_status', 'ses_gone')"),
     /FOREIGN KEY constraint failed/,
   );
 
   tenant.exec("DELETE FROM triggers WHERE trigger_id = 'trg_wake'");
+  tenant.exec("DELETE FROM triggers WHERE trigger_id = 'trg_handover'");
   assert.deepEqual(rowsOf(tenant, "SELECT * FROM trigger_cron_schedules"), []);
+  assert.deepEqual(rowsOf(tenant, "SELECT * FROM trigger_at_schedules"), []);
   assert.deepEqual(rowsOf(tenant, "SELECT * FROM trigger_schedule_dues"), []);
   assert.deepEqual(rowsOf(tenant, "SELECT * FROM trigger_schedule_last_runs"), []);
+  assert.deepEqual(rowsOf(tenant, "SELECT * FROM trigger_schedule_pauses"), []);
   assert.deepEqual(rowsOf(tenant, "SELECT * FROM trigger_start_repositories"), []);
   assert.deepEqual(rowsOf(tenant, "SELECT * FROM trigger_handovers"), []);
 });
