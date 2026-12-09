@@ -134,6 +134,8 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Triggers_delete`                        | `tumpel_trigger_delete`                      | `tumpel trigger delete`                      |
 | `Triggers_get`                           | `tumpel_trigger_get`                         | `tumpel trigger get`                         |
 | `Triggers_list`                          | `tumpel_trigger_list`                        | `tumpel trigger list`                        |
+| `Triggers_pause`                         | `tumpel_trigger_pause`                       | `(none)`                                     |
+| `Triggers_resume`                        | `tumpel_trigger_resume`                      | `(none)`                                     |
 | `Triggers_test`                          | `tumpel_trigger_test`                        | `tumpel trigger test`                        |
 | `Triggers_update`                        | `tumpel_trigger_update`                      | `tumpel trigger update`                      |
 | `Turns_cancel`                           | `tumpel_turn_cancel`                         | `tumpel turn cancel`                         |
@@ -154,6 +156,8 @@ MCP only: tenant operations with an MCP tool and no CLI command:
 - `Hosts_remove`: the pinned CLI has no tumpel host remove yet; it leaves this list when the CLI ships the command.
 - `Hosts_patch`: the pinned CLI has no tumpel host patch yet; it leaves this list when the CLI ships the command.
 - `Personas_listMetadata`: MCP lists persona and file metadata through GET /v2/personas; the pinned CLI keeps the full v1 list.
+- `Triggers_pause`: the pinned CLI has no tumpel trigger pause yet; it leaves this list when the CLI ships the command.
+- `Triggers_resume`: the pinned CLI has no tumpel trigger resume yet; it leaves this list when the CLI ships the command.
 
 Allowlist: operations that are not tenant operations, with no tool or command:
 
@@ -199,5 +203,3 @@ Allowlist: operations that are not tenant operations, with no tool or command:
 - `Tools_patch`: tool management of #236: served from task 4, CLI in task 7.
 - `MistralConnections_getSignIn`: Mistral sign-in of #213: served with MCP tools from task 5, CLI in task 8.
 - `MistralConnections_signIn`: Mistral sign-in of #213: served with MCP tools from task 5, CLI in task 8.
-- `Triggers_pause`: schedule pause and resume of #371: served from task 4, tools in task 7, CLI in task 9.
-- `Triggers_resume`: schedule pause and resume of #371: served from task 4, tools in task 7, CLI in task 9.

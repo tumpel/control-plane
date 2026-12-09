@@ -289,6 +289,9 @@ test("a signed-in owner signs up, logs a device in, and is the same principal ov
     "It creates a new trigger if it still waits, and deletes its other triggers for that pull request once it is done.",
     "A refused send leaves its trigger armed and is shown in tumpel_events_list, but nothing re-sends it.",
     "It gives each trigger a unique name, such as wake-<session>-pr-<n>-<event>.",
+    "A turn never waits for a time: it schedules a wake-up with tumpel_trigger_create, source {kind: Schedule}, and ends its turn.",
+    "Write the context the next session needs into the prompt.",
+    "A turn may create, pause with tumpel_trigger_pause, resume with tumpel_trigger_resume and delete only a Schedule trigger of its own session, as a wake-up or a handover; a schedule that starts sessions on its own belongs to its person, and so does one for another session, crew included.",
   ]) {
     assert.ok(instructions.includes(sentence), sentence);
   }
@@ -296,7 +299,14 @@ test("a signed-in owner signs up, logs a device in, and is the same principal ov
     result: { tools: { name: string }[] };
   };
   const toolNames = listed.result.tools.map((tool) => tool.name);
-  for (const name of ["tumpel_whoami", "tumpel_host_mint_token", "tumpel_host_list", "tumpel_host_revoke"]) {
+  for (const name of [
+    "tumpel_whoami",
+    "tumpel_host_mint_token",
+    "tumpel_host_list",
+    "tumpel_host_revoke",
+    "tumpel_trigger_pause",
+    "tumpel_trigger_resume",
+  ]) {
     assert.ok(toolNames.includes(name), name);
   }
   const called = (await (
