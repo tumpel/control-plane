@@ -9,11 +9,11 @@ import {
   UpdateTriggerResultSchema,
 } from "@tumpel/schemas";
 import { z } from "zod";
-import { TARGETS_PER_SESSION } from "../../src/tenant-triggers.ts";
-import { type Host, PRINCIPAL_ID, TENANT_ID, type World } from "./harness/world.ts";
+import { type Host, PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
 
 const MINUTE = 60_000;
+const WAKE_UPS_PAST_THE_SESSION_CAP = 11;
 type Trigger = z.infer<typeof TriggerSchema>;
 
 const BoxTeardownSchema = z.object({ boxId: z.string() });
@@ -152,7 +152,7 @@ test("a session's wake-ups take no targeted cap and stay locked from updates", a
   const { session } = await startBox(world, host, personaId, "hold the work", "Warm");
   const now = Date.now();
   const wakeUps: Trigger[] = [];
-  for (let count = 1; count <= TARGETS_PER_SESSION + 1; count += 1) {
+  for (let count = 1; count <= WAKE_UPS_PAST_THE_SESSION_CAP; count += 1) {
     const { created } = CreateTriggerResultSchema.parse(
       await world.call("createTrigger", {
         tenantId: TENANT_ID,

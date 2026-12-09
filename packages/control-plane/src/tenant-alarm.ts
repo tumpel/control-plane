@@ -1,3 +1,4 @@
+import type { DurableObjectStorage } from "@cloudflare/workers-types/index.ts";
 import { ne } from "drizzle-orm";
 import { durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
