@@ -6,7 +6,7 @@ import { startBox } from "./signal-fixtures.ts";
 import { foremanIdle, statusTrigger, tool } from "./trigger-fixtures.ts";
 
 const CONDITION_VALUES = 4;
-const TARGETED_CREATE_TENANT_ROWS = 3 + 2 * CONDITION_VALUES + 3;
+const TARGETED_CREATE_TENANT_ROWS = 5 + 2 * CONDITION_VALUES + 3;
 const TARGETED_CREATE_CENTRAL_ROWS = 3 + 2 * CONDITION_VALUES;
 
 const configApply = async (world: World, triggerNames: string[]) => {
@@ -182,6 +182,7 @@ test("a targeted create is refused for a mismatched persona or model, and deleti
     Number(sql.exec(`SELECT COUNT(*) AS held FROM ${table} WHERE trigger_id IN (?, ?)`, ids[0], ids[1]).one().held);
   assert.equal(held("triggers"), 0);
   assert.equal(held("trigger_conditions"), 0);
+  assert.equal(held("trigger_github_events"), 0);
   assert.equal(held("trigger_session_targets"), 0);
   for (const triggerId of ids) {
     assert.equal(

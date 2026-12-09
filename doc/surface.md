@@ -199,3 +199,5 @@ Allowlist: operations that are not tenant operations, with no tool or command:
 - `Tools_patch`: tool management of #236: served from task 4, CLI in task 7.
 - `MistralConnections_getSignIn`: Mistral sign-in of #213: served with MCP tools from task 5, CLI in task 8.
 - `MistralConnections_signIn`: Mistral sign-in of #213: served with MCP tools from task 5, CLI in task 8.
+- `Triggers_pause`: schedule pause and resume of #371: served from task 4, tools in task 7, CLI in task 9.
+- `Triggers_resume`: schedule pause and resume of #371: served from task 4, tools in task 7, CLI in task 9.

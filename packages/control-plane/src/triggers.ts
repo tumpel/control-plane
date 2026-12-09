@@ -27,6 +27,8 @@ const TRIGGERS_PATH = "/v1/triggers";
 const TEST_PATH = "/v1/triggers/test";
 const TRIGGER_PATH = /^\/v1\/triggers\/([^/]+)$/;
 
+type GitHubSource = Extract<Trigger["source"], { kind: "GitHub" }>;
+
 export const turnRefused = (caller: Caller, operation: string): Response | null =>
   caller.origin.kind !== "Turn"
     ? null
@@ -208,7 +210,7 @@ const remove = async (env: Env, caller: Caller, triggerId: string): Promise<Resp
 };
 
 const tryOn = (trigger: TriggerCreate, payload: unknown): TriggerTestResult => {
-  const conditions = verdicts(trigger.source.conditions, payload);
+  const conditions = verdicts(trigger.source.kind === "Schedule" ? [] : trigger.source.conditions, payload);
   return TriggerTestResultSchema.parse({
     matched: conditions.every((condition) => condition.holds),
     conditions,
@@ -269,14 +271,14 @@ const refusal = (refused: Refused): Fired => ({
   refusal: { code: refused.problem.code, detail: `${refused.problem.detail}. ${refused.problem.fix}` },
 });
 
-const matchedOf = (trigger: Trigger, payload: unknown, repository: string): Fired => {
+const matchedOf = (trigger: Trigger, source: GitHubSource, payload: unknown, repository: string): Fired => {
   const { prompt, missingFields } = fillPrompt(trigger.prompt, payload);
   if (missingFields.length > 0) {
     return {
       kind: "Refused",
       refusal: {
         code: "TriggerFieldMissing",
-        detail: `the ${trigger.source.event} event lacks ${missingFields.join(", ")}, which the prompt of trigger ${trigger.name} names. Test the trigger on a payload of the event and fix the placeholder`,
+        detail: `the ${source.event} event lacks ${missingFields.join(", ")}, which the prompt of trigger ${trigger.name} names. Test the trigger on a payload of the event and fix the placeholder`,
       },
     };
   }
@@ -303,11 +305,11 @@ export const fireTriggers = async (env: Env, delivery: Delivery): Promise<void> 
       continue;
     }
     const { source } = trigger;
-    if (source.event !== delivery.event || !matches(source.conditions, delivery.payload)) {
+    if (source.kind !== "GitHub" || source.event !== delivery.event || !matches(source.conditions, delivery.payload)) {
       await projectRoute(env.DB, trigger);
       continue;
     }
-    const fired = matchedOf(trigger, delivery.payload, delivery.repository);
+    const fired = matchedOf(trigger, source, delivery.payload, delivery.repository);
     const answer = await tenant.call("triggerFired", { tenantId, triggerId, deliveryId, fired, now: Date.now() });
     const { kind } = answer.fired;
     if (kind === "Sent" || kind === "Gone" || kind === "NotFound") await dropRoute(env.DB, tenantId, triggerId);
