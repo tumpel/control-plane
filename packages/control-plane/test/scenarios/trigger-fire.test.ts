@@ -11,8 +11,8 @@ import { foremanIdle, statusTrigger, tool } from "./trigger-fixtures.ts";
 const WEBHOOK_SECRET = "sessions-webhook-secret";
 const CONDITION_VALUES = 4;
 const CLAIM_CENTRAL_ROWS = 3 + CONDITION_VALUES;
-const FIRE_TENANT_ROWS = { idle: 26, busy: 15, stopped: 26 };
-const GONE_TENANT_ROWS = 12;
+const FIRE_TENANT_ROWS = { idle: 25, busy: 14, stopped: 25 };
+const GONE_TENANT_ROWS = 11;
 const SUBREQUEST_BOUND = 200;
 const HEAD = "4f1c9e2";
 
