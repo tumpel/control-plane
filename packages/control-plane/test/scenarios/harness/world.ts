@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash, generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { register } from "node:module";
 import { tmpdir } from "node:os";
@@ -28,6 +28,7 @@ import { Agent, setGlobalDispatcher } from "undici";
 import { z } from "zod";
 import type { StoredControlMessage } from "../../../src/channel/protocol.ts";
 import { CLAUDE_CODE_VERSION } from "../../../src/harness-catalog.ts";
+import { newId } from "../../../src/id.ts";
 import type { TenantRequest } from "../../../src/tenant-api.ts";
 import { CLAUDE_CODE_AMD64_RELEASE } from "../../release-fixture.ts";
 import { TEST_SETTINGS } from "../../timing.ts";
@@ -332,7 +333,7 @@ export class World {
     );
     this.db.sql.exec(
       "INSERT INTO devices (device_id, token_sha256, tenant_id, principal_id, name, created_at, last_used_at) VALUES (?, ?, ?, ?, 'scenario', ?, ?)",
-      randomUUID(),
+      newId(),
       createHash("sha256").update(token).digest("hex"),
       tenantId,
       principalId,
@@ -441,7 +442,7 @@ export class World {
         this.archiveDeliveries.push({ body, outcome });
       };
       return {
-        id: randomUUID(),
+        id: newId(),
         timestamp: new Date(),
         body,
         attempts: 1,
@@ -768,7 +769,7 @@ export class World {
     );
     await installApp(this.db, TENANT_ID, "acme");
     const personaId = await this.defaultPersona();
-    const prebuildId = randomUUID();
+    const prebuildId = newId();
     const [base] = CLAUDE_CODE_AMD64_RELEASE.bases;
     if (base === undefined) throw new Error("the release fixture carries no base image");
     await this.call("startHostPrebuild", {

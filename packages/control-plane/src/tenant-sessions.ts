@@ -94,6 +94,7 @@ import { appKey, installationOn, installationsOf, storeBotUserId, storedApp } fr
 import { catalogEntry, GOAL_FOLDS, GOAL_TURN_CAP } from "./harness-catalog";
 import { type CredentialRefusal, dispatchVariables, harnessCredentialOf } from "./harness-credentials.ts";
 import { type HostEntry, type HostRecord, hostOf, listHosts, type OfferSent, withReportedHealth } from "./hosts";
+import { newId } from "./id.ts";
 import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
 import { PackCleanup } from "./pack-cleanup.ts";
@@ -1932,7 +1933,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.drainCommitted(tenantId, drain);
       return null;
     }
-    const boxId = queued?.session.box_id ?? crypto.randomUUID();
+    const boxId = queued?.session.box_id ?? newId();
     const target: AttemptTarget = { kind: "Placed", host: placement.host, boxId };
     return this.commitAttempt(tenantId, session, turnId, target, drain, now, queued);
   }
@@ -2273,7 +2274,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     send: TurnSend,
     now: number,
     caller?: TenantInput<"sendTurn">["caller"],
-    turnId: string = crypto.randomUUID(),
+    turnId: string = newId(),
   ): TurnRow {
     const turn: TurnRow = {
       turn_id: turnId,
@@ -3066,9 +3067,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (admitted.kind !== "Admitted") return admitted;
     const { start, placement } = admitted;
     if (placement.kind === "Refused") return { kind: "Unplaced", hosts: placement.hosts };
-    const session = startRow(crypto.randomUUID(), start, placement.host.hostId, crypto.randomUUID(), now);
+    const session = startRow(newId(), start, placement.host.hostId, newId(), now);
     const turn = this.ctx.storage.transactionSync(() =>
-      this.insertStart(session, crypto.randomUUID(), start, () => record(session.session_id)),
+      this.insertStart(session, newId(), start, () => record(session.session_id)),
     );
     await this.offerAfter(tenantId, session, turn, placement.evict);
     return {
@@ -3088,9 +3089,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
   ): Promise<SessionStarted<StartedSession>> {
     const admitted = await this.admitStart(tenantId, input, now);
     if (admitted.kind !== "Admitted") return admitted;
-    const queued: QueuedStart = { ...admitted.start, boxId: crypto.randomUUID(), issue };
-    const sessionId = crypto.randomUUID();
-    const turnId = crypto.randomUUID();
+    const queued: QueuedStart = { ...admitted.start, boxId: newId(), issue };
+    const sessionId = newId();
+    const turnId = newId();
     this.ctx.storage.sql.exec(
       "INSERT INTO queued_starts (session_id, turn_id, input, box_disk_mib, created_at) VALUES (?, ?, ?, ?, ?)",
       sessionId,
@@ -3338,7 +3339,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     now: number,
     claim: Claim | null,
   ): Sent {
-    const turnId = crypto.randomUUID();
+    const turnId = newId();
     const refused = this.ctx.storage.transactionSync(() => {
       const refusal = this.claimed(sessionId, claim);
       if (refusal !== null) return refusal;
@@ -3411,7 +3412,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         onRefused({ hostId: session.host_id }, session, pressed);
         return pressed;
       }
-      const boxId = session.state === "Stopped" ? crypto.randomUUID() : session.box_id;
+      const boxId = session.state === "Stopped" ? newId() : session.box_id;
       const turn = this.runTurn(session, session.host_id, boxId, send, caller, now, claim);
       if ("kind" in turn) return turn;
       await this.offer(tenantId, { ...session, box_id: boxId }, turn);
@@ -3451,7 +3452,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     if (this.inFlightTurns(sessionId).length > 0) return this.sendWaiting(tenantId, session, send, caller, now, claim);
     const hostId = placement.host.hostId;
-    const boxId = crypto.randomUUID();
+    const boxId = newId();
     const turn = this.committed(sessionId, claim, () => {
       this.settleSnapshotRequests(session, from, placement.host.name, iso(now));
       return this.runTurn(session, hostId, boxId, send, caller, now, null);
@@ -3506,7 +3507,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return null;
     }
     const hostId = placement.host.hostId;
-    const boxId = crypto.randomUUID();
+    const boxId = newId();
     this.settleSnapshotRequests(session, from, placement.host.name, iso(now));
     const sql = this.ctx.storage.sql;
     this.ctx.storage.transactionSync(() => {
@@ -3594,7 +3595,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return { kind: "Unsupported" };
     }
     if (this.turnRow(turnId)?.state !== "Running") return { kind: "NotRunning", state: turn.state };
-    const steerId = crypto.randomUUID();
+    const steerId = newId();
     sql.exec(
       "INSERT INTO steers (steer_id, turn_id, prompt, created_at, delivered) VALUES (?, ?, ?, ?, 0)",
       steerId,
@@ -4058,7 +4059,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     this.ctx.storage.transactionSync(() => {
       sql.exec(
         "INSERT INTO stop_failures (stop_failure_id, session_id, reason, detail, failed_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-        crypto.randomUUID(),
+        newId(),
         sessionId,
         reason,
         detail,
@@ -4545,7 +4546,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return { kind: "Withdrawn" };
     }
     const handover = {
-      credentialHandoverId: crypto.randomUUID(),
+      credentialHandoverId: newId(),
       turnId,
       hostId,
       variableNames: variables.map((variable) => variable.name),
@@ -5296,7 +5297,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       )
       .toArray();
     const now = Date.now();
-    const snapshotId = crypto.randomUUID();
+    const snapshotId = newId();
     const snapshotSeq = (latest?.seq ?? 0) + 1;
     const storageKey = `${tenantId}/${session.session_id}/snapshots/${String(snapshotSeq).padStart(8, "0")}-${snapshotId}`;
     sql.exec(

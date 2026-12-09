@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHmac, generateKeyPairSync, type KeyObject, randomUUID, sign } from "node:crypto";
+import { createHmac, generateKeyPairSync, type KeyObject, sign } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
@@ -19,6 +19,7 @@ import {
 import { createTestHarness, type TestHarness } from "wrangler";
 import { generateDataKey, seal } from "../src/envelope.ts";
 import { linkInstallation } from "../src/github-store.ts";
+import { newId } from "../src/id.ts";
 import { workersSecretKeyStore } from "../src/key-store.ts";
 import { projectRoute } from "../src/trigger-routes.ts";
 import { pollInterval, TEST_SETTINGS } from "./timing.ts";
@@ -160,7 +161,7 @@ const signedDelivery = async (event: string, payload: unknown) => {
     headers: {
       "content-type": "application/json",
       "x-github-event": event,
-      "x-github-delivery": randomUUID(),
+      "x-github-delivery": newId(),
       "x-hub-signature-256": signature,
     },
     body,

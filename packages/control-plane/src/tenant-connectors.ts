@@ -29,6 +29,7 @@ import { durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { seal, unseal } from "./envelope.ts";
 import { type Fetch, signState } from "./github.ts";
+import { newId } from "./id.ts";
 import { keyStoreOf } from "./key-store.ts";
 import { pkcePair } from "./provider-connect.ts";
 import { TenantOpenRouterAuthorizations } from "./tenant-openrouter-authorizations";
@@ -210,7 +211,7 @@ export abstract class TenantConnectors extends TenantOpenRouterAuthorizations {
     url: string,
     now: number,
   ): ConnectorMetadataWritten {
-    const connectorId = crypto.randomUUID();
+    const connectorId = newId();
     if (this.nameTaken(name, connectorId)) return { kind: "NameTaken" };
     const sql = this.ctx.storage.sql;
     this.ctx.storage.transactionSync(() => {
@@ -389,7 +390,7 @@ export abstract class TenantConnectors extends TenantOpenRouterAuthorizations {
     const redirectUri = `${controlPlaneOrigin}${CALLBACK_PATH}`;
     const registered = await register(fetcher, discovered.registrationEndpoint, redirectUri);
     if (registered.kind !== "Registered") return registered;
-    const connectorAuthorizationId = crypto.randomUUID();
+    const connectorAuthorizationId = newId();
     const claims: StateClaims = {
       purpose: "ConnectorAuthorization",
       tenantId,

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { HostSchema, ProblemSchema } from "@tumpel/schemas";
+import { newId } from "../../src/id.ts";
 import { UNMETERED, World } from "./harness/world.ts";
 
 test("a host patch changes name and both percentages, keeps an explicit 0 and refuses null, out of range, unknown keys, gone, revoked and raced hosts", async (t) => {
@@ -37,7 +38,7 @@ test("a host patch changes name and both percentages, keeps an explicit 0 and re
   assert.equal((await patch(hostId, {})).status, 400);
   assert.deepEqual(await read(), ["after", 0, 0]);
 
-  assert.deepEqual(await problem(await patch(crypto.randomUUID(), { name: "ghost" })), [404, "NotFound"]);
+  assert.deepEqual(await problem(await patch(newId(), { name: "ghost" })), [404, "NotFound"]);
 
   let reads = 0;
   let release = (): void => undefined;

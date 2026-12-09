@@ -19,6 +19,7 @@ import {
   subscriptionPrompt,
 } from "./delivery-prompt.ts";
 import type { HostRecord } from "./hosts";
+import { newId } from "./id.ts";
 import { carries, oversubscribes, placeOn, pressureOn } from "./placement.ts";
 import type { HostArchitecture } from "./releases.ts";
 import { endOfLog, type NewTenantEvent, oldestKept } from "./tenant-events.ts";
@@ -182,7 +183,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
         return { kind: "PersonaLacksTumpelMcp", personaId: persona.personaId, personaName: persona.personaName };
       }
     }
-    const subscriptionId = crypto.randomUUID();
+    const subscriptionId = newId();
     this.ctx.storage.transactionSync(() => {
       sql.exec(
         `INSERT INTO subscriptions (subscription_id, session_id, prompt, goal, expires_at, cursor_event_id, created_at, updated_at)

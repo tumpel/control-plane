@@ -4,6 +4,7 @@ import {
   WebhookEndpointSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
+import { newId } from "./id.ts";
 import { endOfLog, type NewTenantEvent } from "./tenant-events.ts";
 import { TenantSubscriptions } from "./tenant-subscriptions.ts";
 
@@ -61,7 +62,7 @@ export abstract class TenantWebhooks extends TenantSubscriptions {
 
   protected createWebhookEndpoint(tenantId: string, endpoint: WebhookEndpointCreate, now: number): WebhookEndpoint {
     const sql = this.ctx.storage.sql;
-    const webhookEndpointId = crypto.randomUUID();
+    const webhookEndpointId = newId();
     this.ctx.storage.transactionSync(() => {
       sql.exec(
         "INSERT INTO webhook_endpoints (webhook_endpoint_id, url, start_event_id, created_at) VALUES (?, ?, ?, ?)",

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
 import { ProblemSchema, SessionSchema } from "@tumpel/schemas";
 import { z } from "zod";
+import { newId } from "../../src/id.ts";
 import { SESSION_NAME_ADJECTIVES, SESSION_NAME_ANIMALS } from "../../src/session-names.ts";
 import { World } from "./harness/world.ts";
 
@@ -65,7 +66,7 @@ test("a session reference that is neither a UUID nor a two-word name is refused 
     assert.equal(answer.status, 400, reference);
     assert.equal(ProblemSchema.parse(await answer.json()).code, "InvalidRequest");
   }
-  for (const reference of ["wise owl", crypto.randomUUID()]) {
+  for (const reference of ["wise owl", newId()]) {
     const answer = await read(world, reference);
     assert.equal(answer.status, 404, reference);
     assert.equal(ProblemSchema.parse(await answer.json()).code, "NotFound");

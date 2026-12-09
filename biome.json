@@ -25,6 +25,10 @@
       ]
     },
     {
+      "path": "./npm-scripts/biome-plugins/no-random-uuid.grit",
+      "includes": ["packages/control-plane/**/*.ts", "!packages/control-plane/src/id.ts"]
+    },
+    {
       "path": "./npm-scripts/biome-plugins/no-sql-exec.grit",
       "includes": [
         "packages/control-plane/src/**/*.ts",

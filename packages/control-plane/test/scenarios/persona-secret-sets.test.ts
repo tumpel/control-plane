@@ -11,9 +11,9 @@ import {
   TriggerFiredResultSchema,
   TriggerSchema,
 } from "@tumpel/schemas";
-import { v4 as uuidV4 } from "uuid";
 import type { z } from "zod";
 import { CODEX_VERSION } from "../../src/harness-catalog.ts";
+import { newId } from "../../src/id.ts";
 import { RELEASE_CACHE_MS } from "../../src/releases.ts";
 import { CLAUDE_CODE_AMD64_RELEASE } from "../release-fixture.ts";
 import { GITHUB_TOKEN_PREFIX, GITHUB_USER } from "./harness/github.ts";
@@ -112,7 +112,7 @@ test("a legacy persona keeps one set and a multi-set persona projects its first 
   await conflict(await request(world, "DELETE", `/v1/secret-sets/${defaults.secretSetId}`), /Review/);
   const duplicate = await request(world, "PATCH", path, { secretSetIds: [extra, extra] });
   assert.equal(ProblemSchema.parse(await duplicate.json()).code, "InvalidRequest");
-  const unknown = await request(world, "PATCH", path, { secretSetIds: [extra, uuidV4()] });
+  const unknown = await request(world, "PATCH", path, { secretSetIds: [extra, newId()] });
   assert.equal(ProblemSchema.parse(await unknown.json()).code, "NotFound");
 });
 
@@ -241,7 +241,7 @@ for (const example of ["name", "expired credential overlap", "limit"] as const) 
       await world.call("triggerFired", {
         tenantId: TENANT_ID,
         triggerId,
-        deliveryId: uuidV4(),
+        deliveryId: newId(),
         fired: { kind: "Matched", repository: "https://github.com/acme/app", prompt: "refused" },
         now: Date.now(),
       }),

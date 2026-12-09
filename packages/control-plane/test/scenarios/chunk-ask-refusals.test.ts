@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { newId } from "../../src/id.ts";
 import { sha256 } from "./harness/snapshot-chunks.ts";
 import { World } from "./harness/world.ts";
 
@@ -24,7 +25,7 @@ test("a v46 host asking to renew its snapshot upload URLs is refused", async (t)
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", { protocolVersion: 46 });
-  const snapshotId = crypto.randomUUID();
+  const snapshotId = newId();
 
   const seq = host.send({ type: "SnapshotUploadsRenew", snapshotId, part: 1, packs: [] });
   const refusal = await host.refusal();
