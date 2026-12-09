@@ -1,6 +1,8 @@
 import {
   type ConfigTriggerSchema,
   type CreateTriggerResultSchema,
+  type ScheduleLastRunSchema,
+  type ScheduleStateSchema,
   type TriggerCreateSchema,
   type TriggerFiredInputSchema,
   type TriggerFiredResultSchema,
@@ -20,6 +22,7 @@ import type { Refused } from "./http.ts";
 import { newId } from "./id.ts";
 import { placed, sendFailure, sessionNotFound } from "./sessions.ts";
 import { apiOriginOf } from "./settings.ts";
+import { nextScheduleDue, type ScheduleWhen } from "./tenant-schedules.ts";
 import type { Claim, NewSession } from "./tenant-sessions.ts";
 import { TenantWebhooks } from "./tenant-webhooks.ts";
 import { conditionRows, conditionsOf } from "./trigger-match.ts";
@@ -41,12 +44,24 @@ const refusalOf = ({ problem }: Refused): TriggerStartRefusal => {
 };
 
 type GitHubSource = Extract<TriggerCreate["source"], { kind: "GitHub" }>;
+type ScheduleSource = Extract<TriggerCreate["source"], { kind: "Schedule" }>;
+type ScheduleState = z.infer<typeof ScheduleStateSchema>;
+type ScheduleLastRun = z.infer<typeof ScheduleLastRunSchema>;
 
 type TriggerRow = {
   trigger_id: string;
   name: string;
   source: string;
   event: string | null;
+  cron_expression: string | null;
+  cron_time_zone: string | null;
+  at: string | null;
+  repository: string | null;
+  handover_session_id: string | null;
+  due_at: string | null;
+  paused_at: number | null;
+  last_run_due_at: string | null;
+  last_run_fired_at: number | null;
   persona_id: string;
   model: string;
   prompt: string;
@@ -56,13 +71,70 @@ type TriggerRow = {
   conditions: string;
 };
 
-const TRIGGER_SELECT = `SELECT t.trigger_id, t.name, t.source, g.event AS event, t.persona_id, t.model, t.prompt, t.principal_id,
-  t.created_at, t.updated_at,
+const TRIGGER_SELECT = `SELECT t.trigger_id, t.name, t.source, g.event AS event, c.expression AS cron_expression,
+  c.time_zone AS cron_time_zone, a.at AS at, r.repository AS repository, h.session_id AS handover_session_id,
+  d.due_at AS due_at, p.paused_at AS paused_at, l.due_at AS last_run_due_at, l.fired_at AS last_run_fired_at,
+  t.persona_id, t.model, t.prompt, t.principal_id, t.created_at, t.updated_at,
   (SELECT json_group_array(json_object('position', position, 'field', field, 'value', value))
     FROM (SELECT position, field, value FROM trigger_conditions WHERE trigger_id = t.trigger_id ORDER BY position, value)) AS conditions
-  FROM triggers AS t LEFT JOIN trigger_github_events AS g ON g.trigger_id = t.trigger_id`;
+  FROM triggers AS t
+  LEFT JOIN trigger_github_events AS g ON g.trigger_id = t.trigger_id
+  LEFT JOIN trigger_cron_schedules AS c ON c.trigger_id = t.trigger_id
+  LEFT JOIN trigger_at_schedules AS a ON a.trigger_id = t.trigger_id
+  LEFT JOIN trigger_start_repositories AS r ON r.trigger_id = t.trigger_id
+  LEFT JOIN trigger_handovers AS h ON h.trigger_id = t.trigger_id
+  LEFT JOIN trigger_schedule_dues AS d ON d.trigger_id = t.trigger_id
+  LEFT JOIN trigger_schedule_pauses AS p ON p.trigger_id = t.trigger_id
+  LEFT JOIN trigger_schedule_last_runs AS l ON l.trigger_id = t.trigger_id`;
+
+const scheduleWhen = (row: TriggerRow): ScheduleWhen => {
+  if (row.cron_expression !== null && row.cron_time_zone !== null && row.at === null) {
+    return { kind: "Cron", expression: row.cron_expression, timeZone: row.cron_time_zone };
+  }
+  if (row.at !== null && row.cron_expression === null && row.cron_time_zone === null) return { kind: "At", at: row.at };
+  throw new Error(
+    `schedule trigger ${row.trigger_id} holds both a cron and an at time or neither, which the trigger store does not read back`,
+  );
+};
+
+const scheduleState = (row: TriggerRow): ScheduleState => {
+  if (row.due_at !== null && row.paused_at === null) return { kind: "Armed", nextRunAt: row.due_at };
+  if (row.due_at === null && row.paused_at !== null) {
+    return { kind: "Paused", pausedAt: new Date(row.paused_at).toISOString() };
+  }
+  throw new Error(
+    `schedule trigger ${row.trigger_id} holds both a due time and a pause or neither, which the trigger store does not read back`,
+  );
+};
+
+const scheduleLastRun = (row: TriggerRow): ScheduleLastRun => {
+  if (row.last_run_due_at === null || row.last_run_fired_at === null) return { kind: "Never" };
+  return { kind: "Ran", dueAt: row.last_run_due_at, firedAt: new Date(row.last_run_fired_at).toISOString() };
+};
 
 const toTrigger = (tenantId: string, row: TriggerRow, sessionId: string | undefined): Trigger => {
+  if (row.source === "Schedule") {
+    return TriggerSchema.parse({
+      triggerId: row.trigger_id,
+      tenantId,
+      name: row.name,
+      source: {
+        kind: "Schedule",
+        when: scheduleWhen(row),
+        ...(row.repository !== null ? { repository: row.repository } : {}),
+        state: scheduleState(row),
+        lastRun: scheduleLastRun(row),
+      },
+      personaId: row.persona_id,
+      model: row.model,
+      prompt: row.prompt,
+      principalId: row.principal_id,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      sessionId,
+      ...(row.handover_session_id !== null ? { handover: { sessionId: row.handover_session_id } } : {}),
+    });
+  }
   if (row.source !== "GitHub" || row.event === null) {
     throw new Error(`trigger ${row.trigger_id} holds source ${row.source}, which the trigger store does not read back`);
   }
@@ -146,6 +218,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     if (session.personaId !== create.personaId || session.model !== create.model) {
       return { kind: "SessionMismatch", personaId: session.personaId, model: session.model };
     }
+    if (create.source.kind === "Schedule") return null;
     const held = (where?: ReturnType<typeof eq>): number =>
       db.select({ held: count() }).from(triggerSessionTargets).where(where).get()?.held ?? 0;
     if (held(eq(triggerSessionTargets.sessionId, sessionId)) >= TARGETS_PER_SESSION) {
@@ -164,10 +237,12 @@ export abstract class TenantTriggers extends TenantWebhooks {
   ): Updated {
     const current = this.getTrigger(tenantId, triggerId);
     if (current === null) return { kind: "NotFound" };
-    if (current.sessionId !== undefined) return { kind: "Targeted" };
+    if (current.sessionId !== undefined || current.handover !== undefined) return { kind: "Targeted" };
     if (patch.personaId !== undefined && !this.personaHeld(patch.personaId)) return { kind: "PersonaNotFound" };
     if (patch.name !== undefined && this.triggerNameTaken(patch.name, triggerId)) return { kind: "NameTaken" };
-    this.ctx.storage.transactionSync(() => this.replaceTrigger(triggerId, { ...current, ...patch }, principalId, now));
+    this.ctx.storage.transactionSync(() =>
+      this.replaceTrigger(triggerId, { ...current, ...patch }, patch.source !== undefined, principalId, now),
+    );
     return { kind: "Updated", trigger: this.presentTrigger(tenantId, triggerId) };
   }
 
@@ -190,7 +265,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     }
     const write = { ...fields, personaId: persona.persona_id };
     if (triggerId === null) this.insertTrigger(newId(), write, principalId, now);
-    else this.replaceTrigger(triggerId, write, principalId, now);
+    else this.replaceTrigger(triggerId, write, true, principalId, now);
   }
 
   protected async triggerFired(
@@ -306,10 +381,10 @@ export abstract class TenantTriggers extends TenantWebhooks {
     );
   }
 
-  private storedSource(trigger: TriggerCreate): GitHubSource {
-    if (trigger.source.kind !== "GitHub") {
+  private storedSource(trigger: TriggerCreate): GitHubSource | ScheduleSource {
+    if (trigger.source.kind !== "GitHub" && trigger.source.kind !== "Schedule") {
       throw new Error(
-        `the trigger store holds only GitHub sources, and trigger ${trigger.name} takes source ${trigger.source.kind}`,
+        `the trigger store holds GitHub and Schedule sources, and trigger ${trigger.name} takes source ${trigger.source.kind}`,
       );
     }
     return trigger.source;
@@ -330,6 +405,17 @@ export abstract class TenantTriggers extends TenantWebhooks {
       now,
       now,
     );
+    if (source.kind === "Schedule") {
+      this.writeScheduleRows(triggerId, source, now);
+      if (trigger.handover !== undefined) {
+        this.ctx.storage.sql.exec(
+          "INSERT INTO trigger_handovers (trigger_id, session_id) VALUES (?, ?)",
+          triggerId,
+          trigger.handover.sessionId,
+        );
+      }
+      return;
+    }
     this.ctx.storage.sql.exec(
       "INSERT INTO trigger_github_events (trigger_id, event) VALUES (?, ?)",
       triggerId,
@@ -338,7 +424,13 @@ export abstract class TenantTriggers extends TenantWebhooks {
     this.writeConditions(triggerId, source.conditions);
   }
 
-  private replaceTrigger(triggerId: string, trigger: TriggerCreate, principalId: string, now: number): void {
+  private replaceTrigger(
+    triggerId: string,
+    trigger: TriggerCreate,
+    sourceChanged: boolean,
+    principalId: string,
+    now: number,
+  ): void {
     const source = this.storedSource(trigger);
     this.ctx.storage.sql.exec(
       `UPDATE triggers SET name = ?, source = ?, persona_id = ?, model = ?, prompt = ?, principal_id = ?, updated_at = MAX(?, updated_at + 1)
@@ -352,13 +444,61 @@ export abstract class TenantTriggers extends TenantWebhooks {
       now,
       triggerId,
     );
+    if (source.kind === "Schedule") {
+      if (!sourceChanged) return;
+      this.ctx.storage.sql.exec("DELETE FROM trigger_github_events WHERE trigger_id = ?", triggerId);
+      this.ctx.storage.sql.exec("DELETE FROM trigger_conditions WHERE trigger_id = ?", triggerId);
+      this.clearScheduleRows(triggerId);
+      this.writeScheduleRows(triggerId, source, now);
+      return;
+    }
+    if (sourceChanged) this.clearScheduleRows(triggerId);
+    this.ctx.storage.sql.exec("DELETE FROM trigger_github_events WHERE trigger_id = ?", triggerId);
     this.ctx.storage.sql.exec(
-      "UPDATE trigger_github_events SET event = ? WHERE trigger_id = ?",
-      source.event,
+      "INSERT INTO trigger_github_events (trigger_id, event) VALUES (?, ?)",
       triggerId,
+      source.event,
     );
     this.ctx.storage.sql.exec("DELETE FROM trigger_conditions WHERE trigger_id = ?", triggerId);
     this.writeConditions(triggerId, source.conditions);
+  }
+
+  private clearScheduleRows(triggerId: string): void {
+    for (const table of [
+      "trigger_cron_schedules",
+      "trigger_at_schedules",
+      "trigger_schedule_dues",
+      "trigger_schedule_pauses",
+      "trigger_start_repositories",
+    ]) {
+      this.ctx.storage.sql.exec(`DELETE FROM ${table} WHERE trigger_id = ?`, triggerId);
+    }
+  }
+
+  private writeScheduleRows(triggerId: string, source: ScheduleSource, now: number): void {
+    const { when, repository } = source;
+    if (when.kind === "Cron") {
+      this.ctx.storage.sql.exec(
+        "INSERT INTO trigger_cron_schedules (trigger_id, expression, time_zone) VALUES (?, ?, ?)",
+        triggerId,
+        when.expression,
+        when.timeZone,
+      );
+    } else {
+      this.ctx.storage.sql.exec("INSERT INTO trigger_at_schedules (trigger_id, at) VALUES (?, ?)", triggerId, when.at);
+    }
+    this.ctx.storage.sql.exec(
+      "INSERT INTO trigger_schedule_dues (trigger_id, due_at) VALUES (?, ?)",
+      triggerId,
+      nextScheduleDue(when, now),
+    );
+    if (repository !== undefined) {
+      this.ctx.storage.sql.exec(
+        "INSERT INTO trigger_start_repositories (trigger_id, repository) VALUES (?, ?)",
+        triggerId,
+        repository,
+      );
+    }
   }
 
   private writeConditions(triggerId: string, conditions: GitHubSource["conditions"]): void {

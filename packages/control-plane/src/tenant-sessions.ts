@@ -165,6 +165,7 @@ import {
 } from "./snapshot-manifests.ts";
 import { STEER_CONNECTOR_ID, STEER_SETTINGS_PATH, steerSettings } from "./steer.ts";
 import { clearSupersededFailure, forgetSupervisorUpdates, type SupervisorUpdateMessage } from "./supervisor-updates";
+import { armTenantAlarm } from "./tenant-alarm.ts";
 import type { TenantInput } from "./tenant-api.ts";
 import { appendEvent, type NewTenantEvent } from "./tenant-events.ts";
 import {
@@ -178,7 +179,7 @@ import {
   transcriptBatchFrame,
   transcriptPrefix,
 } from "./transcript";
-import { armAfterResendChange, cancelResend, pendingResend, scheduleResend } from "./turn-resend.ts";
+import { cancelResend, pendingResend, scheduleResend } from "./turn-resend.ts";
 import { mintTurnToken, TUMPEL_CONNECTOR_ID, TURN_TOKEN_SIGNING_PURPOSE } from "./turn-token.ts";
 
 export type Session = z.infer<typeof SessionSchema>;
@@ -1044,9 +1045,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   protected readonly cleanup = new PackCleanup();
 
-  protected async armResendAlarm(sendingTurnId?: string): Promise<void> {
+  protected async armAlarm(sendingTurnId?: string): Promise<void> {
     const storage = this.ctx.storage;
-    await armAfterResendChange(storage, await this.cleanup.dueAt(storage), sendingTurnId);
+    await armTenantAlarm(storage, await this.cleanup.dueAt(storage), sendingTurnId);
   }
 
   private sessionRow(sessionId: string): SessionRow | null {
@@ -3836,17 +3837,24 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (held !== undefined) return { kind: "NotStopped", state: "Archived" };
     await deleteTranscript(this.env.STORE, transcriptPrefix(tenantId, sessionId));
     const db = durableDb(this.ctx.storage, tenantSchema);
-    const triggerIds = db
-      .select({ triggerId: tenantSchema.triggerSessionTargets.triggerId })
-      .from(tenantSchema.triggerSessionTargets)
-      .where(eq(tenantSchema.triggerSessionTargets.sessionId, sessionId))
-      .all()
-      .map((target) => target.triggerId);
+    const triggerIds = [
+      ...db
+        .select({ triggerId: tenantSchema.triggerSessionTargets.triggerId })
+        .from(tenantSchema.triggerSessionTargets)
+        .where(eq(tenantSchema.triggerSessionTargets.sessionId, sessionId))
+        .all(),
+      ...db
+        .select({ triggerId: tenantSchema.triggerHandovers.triggerId })
+        .from(tenantSchema.triggerHandovers)
+        .where(eq(tenantSchema.triggerHandovers.sessionId, sessionId))
+        .all(),
+    ].map((target) => target.triggerId);
     this.ctx.storage.transactionSync(() => {
       if (triggerIds.length > 0)
         db.delete(tenantSchema.triggers).where(inArray(tenantSchema.triggers.triggerId, triggerIds)).run();
       sql.exec("DELETE FROM sessions WHERE session_id = ?", sessionId);
     });
+    if (triggerIds.length > 0) await this.armAlarm();
     return { kind: "Deleted", triggerIds };
   }
 
@@ -5124,7 +5132,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     });
     if (advanced === null) return;
     const { next, resendScheduled } = advanced;
-    if (resendScheduled) await this.armResendAlarm();
+    if (resendScheduled) await this.armAlarm();
     this.runningTails.delete(turn.turn_id);
     const session = this.sessionRow(turn.session_id);
     const release = session?.state === "Idle" && session.box_retention === "Off";

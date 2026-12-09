@@ -9,6 +9,7 @@ import {
   parsedDraftPart,
   snapshotDraft,
 } from "./snapshot-manifests.ts";
+import { armTenantAlarm } from "./tenant-alarm.ts";
 
 export const CLEANUP_DELAY_MS = 10 * 60_000;
 export const PACK_GRACE_MS = 60 * 60_000;
@@ -124,8 +125,7 @@ export class PackCleanup {
     const requested = await this.dueAt(storage);
     const due = Math.min(requested ?? Infinity, now + CLEANUP_DELAY_MS);
     if (requested !== due) await storage.put(CLEANUP_AT, due);
-    const armed = await storage.getAlarm();
-    if (armed === null || armed > due) await storage.setAlarm(due);
+    await armTenantAlarm(storage, due);
   }
 
   async step(ctx: DurableObjectState, store: R2Bucket, tenantId: string, now: number): Promise<void> {
