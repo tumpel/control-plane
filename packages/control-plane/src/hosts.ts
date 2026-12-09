@@ -14,6 +14,7 @@ import { hosts as hostsTable } from "./db/central-schema.ts";
 import { centralDb } from "./db/client.ts";
 import { type HostEntry, HostEntrySchema, type HostRecord } from "./host-record";
 import { type Refused, refuse } from "./http";
+import { newId } from "./id.ts";
 import type { Caller } from "./identity";
 import type { Env } from "./index";
 import { NO_SUPERVISOR_UPDATES } from "./supervisor-updates";
@@ -83,7 +84,7 @@ export const mintEnrolmentToken = async (
   now: number,
 ): Promise<MintedEnrolmentToken> => {
   const token = randomToken();
-  const enrolmentTokenId = crypto.randomUUID();
+  const enrolmentTokenId = newId();
   const expiresAt = now + expiresInSeconds * 1000;
   await db
     .prepare(
@@ -199,7 +200,7 @@ export const enrolHost = async (env: Env, body: HostEnrol, now: number): Promise
       fix: mintFix,
     });
   }
-  const hostId = crypto.randomUUID();
+  const hostId = newId();
   await env.HOST.get(env.HOST.idFromName(hostId)).register(hostId, body.publicKey);
   const [inserted] = await env.DB.batch([
     env.DB.prepare(

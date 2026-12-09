@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { createHmac, randomUUID } from "node:crypto";
+import { createHmac } from "node:crypto";
 import { type TestContext, test } from "node:test";
 import { TriggerSchema } from "@tumpel/schemas";
+import { newId } from "../../src/id.ts";
 import { INSTALLATION_ID, installApp } from "./harness/github.ts";
 import { TENANT_ID, type World } from "./harness/world.ts";
 import { startBox } from "./signal-fixtures.ts";
@@ -15,7 +16,7 @@ const GONE_TENANT_ROWS = 10;
 const SUBREQUEST_BOUND = 200;
 const HEAD = "4f1c9e2";
 
-const deliver = (world: World, event: string, payload: Record<string, unknown>, deliveryId = randomUUID()) => {
+const deliver = (world: World, event: string, payload: Record<string, unknown>, deliveryId = newId()) => {
   const body = JSON.stringify({
     installation: { id: INSTALLATION_ID },
     repository: { full_name: "acme/app", html_url: "https://github.com/acme/app" },
@@ -131,7 +132,7 @@ test("a delivery that loses the claim to a concurrent one commits no turn, and a
       const { fired } = await operations.triggerFired({
         tenantId: TENANT_ID,
         triggerId: trigger.triggerId,
-        deliveryId: randomUUID(),
+        deliveryId: newId(),
         fired: { kind: "Matched", repository: "https://github.com/acme/app", prompt: "the concurrent delivery" },
         now: Date.now(),
       });
@@ -139,7 +140,7 @@ test("a delivery that loses the claim to a concurrent one commits no turn, and a
     }
     return head(key);
   };
-  const deliveryId = randomUUID();
+  const deliveryId = newId();
   assert.equal((await deliver(world, "status", status("success"), deliveryId)).status, 204);
   await world.settle();
   assert.equal(raced, "Sent");

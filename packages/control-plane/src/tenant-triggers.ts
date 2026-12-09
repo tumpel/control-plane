@@ -17,6 +17,7 @@ import * as tenantSchema from "./db/tenant-schema.ts";
 import type { HarnessCatalogEntry } from "./harness-catalog.ts";
 import type { Outcome } from "./hosts.ts";
 import type { Refused } from "./http.ts";
+import { newId } from "./id.ts";
 import { placed, sendFailure, sessionNotFound } from "./sessions.ts";
 import { apiOriginOf } from "./settings.ts";
 import type { Claim, NewSession } from "./tenant-sessions.ts";
@@ -119,7 +120,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       if (refused !== null) return refused;
     }
     if (this.triggerNameTaken(create.name, null)) return { kind: "NameTaken" };
-    const triggerId = crypto.randomUUID();
+    const triggerId = newId();
     this.ctx.storage.transactionSync(() => {
       this.insertTrigger(triggerId, create, principalId, now);
       if (sessionId !== undefined) this.db().insert(triggerSessionTargets).values({ triggerId, sessionId }).run();
@@ -182,7 +183,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       throw new Error(`trigger ${trigger.name} names persona ${personaName}, which the apply did not hold`);
     }
     const write = { ...fields, personaId: persona.persona_id };
-    if (triggerId === null) this.insertTrigger(crypto.randomUUID(), write, principalId, now);
+    if (triggerId === null) this.insertTrigger(newId(), write, principalId, now);
     else this.replaceTrigger(triggerId, write, principalId, now);
   }
 

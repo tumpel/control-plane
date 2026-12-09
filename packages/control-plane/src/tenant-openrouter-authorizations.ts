@@ -1,6 +1,7 @@
 import { OpenRouterAuthorizationSchema } from "@tumpel/schemas";
 import { seal, unseal } from "./envelope.ts";
 import { type Fetch, signState } from "./github.ts";
+import { newId } from "./id.ts";
 import { keyStoreOf } from "./key-store.ts";
 import {
   authorizeUrl,
@@ -177,7 +178,7 @@ export abstract class TenantOpenRouterAuthorizations extends TenantProviderConne
     if (set === undefined) return { kind: "NoSecretSet" };
     const other = this.otherConnectCredential(LANE, input.secretSetId);
     if (other !== null) return { kind: "OtherCredential", name: other };
-    const openRouterAuthorizationId = crypto.randomUUID();
+    const openRouterAuthorizationId = newId();
     const { verifier, challenge } = await pkcePair();
     const state = await signState(await keyStoreOf(this.env).signingKey(STATE_PURPOSE), {
       purpose: "OpenRouterAuthorization",

@@ -10,6 +10,7 @@ import {
   SecretSetSchema,
 } from "@tumpel/schemas";
 import { CODEX_VERSION, HARNESS_CATALOG } from "../../src/harness-catalog.ts";
+import { newId } from "../../src/id.ts";
 import { RELEASE_CACHE_MS } from "../../src/releases.ts";
 import { RESOURCE, SERVER, served } from "../oauth-provider.ts";
 import { CLAUDE_CODE_AMD64_RELEASE } from "../release-fixture.ts";
@@ -488,7 +489,7 @@ test("a turn can replace persona files and gets 403 if it changes the secret set
   );
   assert.equal(createdByTurn.status, 403);
 
-  assert.equal((await world.fetch(token, "POST", `/v1/sessions/${crypto.randomUUID()}/archive`)).status, 404);
+  assert.equal((await world.fetch(token, "POST", `/v1/sessions/${newId()}/archive`)).status, 404);
   const tagged = await world.fetch(
     token,
     "PUT",

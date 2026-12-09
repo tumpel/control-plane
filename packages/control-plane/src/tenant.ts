@@ -33,6 +33,7 @@ import {
   sendReady,
 } from "./event-sockets.ts";
 import { type GitHubUser, parseJson, REPOSITORY_TOKEN } from "./github.ts";
+import { newId } from "./id.ts";
 import type { Env } from "./index";
 import { type LegacyMember, legacyMembers, type PlaintextRow } from "./legacy-secrets.ts";
 import {
@@ -916,7 +917,7 @@ export class Tenant extends TenantRecallWebhooks {
     this.ctx.storage.transactionSync(() => {
       const [existing] = sql.exec<{ persona_id: string }>("SELECT persona_id FROM personas LIMIT 1").toArray();
       if (existing !== undefined) return;
-      const secretSetId = crypto.randomUUID();
+      const secretSetId = newId();
       sql.exec(
         "INSERT INTO secret_sets (secret_set_id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
         secretSetId,
@@ -926,7 +927,7 @@ export class Tenant extends TenantRecallWebhooks {
       );
       this.insertPersona(
         tenantId,
-        crypto.randomUUID(),
+        newId(),
         {
           ...DEFAULT_PERSONA,
           secretSetIds: [secretSetId],
@@ -1114,7 +1115,7 @@ export class Tenant extends TenantRecallWebhooks {
     persona: PersonaWrite,
     now: number,
   ): TenantResult<"createPersona">["written"] {
-    const personaId = crypto.randomUUID();
+    const personaId = newId();
     const written = uniquely(() =>
       this.ctx.storage.transactionSync(() => {
         const union = this.secretUnion(this.namedSets(persona.secretSetIds));
@@ -1308,7 +1309,7 @@ export class Tenant extends TenantRecallWebhooks {
     githubUser: GitHubUser | null,
     now: number,
   ): Promise<Written<SecretSet>> {
-    const secretSetId = crypto.randomUUID();
+    const secretSetId = newId();
     const sealed = await this.sealMembers(secretSetId, secretSet.secrets);
     const written = uniquely(() =>
       this.ctx.storage.transactionSync(() => {
@@ -1522,7 +1523,7 @@ export class Tenant extends TenantRecallWebhooks {
         sql.exec("DELETE FROM secret_sets WHERE secret_set_id = ?", write.secretSetId);
         return;
       case "CreatePersona":
-        this.insertPersona(tenantId, crypto.randomUUID(), write.persona, now);
+        this.insertPersona(tenantId, newId(), write.persona, now);
         return;
       case "UpdatePersona": {
         const current = this.getPersona(tenantId, write.personaId);

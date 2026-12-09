@@ -1,6 +1,7 @@
 import { DeviceSchema } from "@tumpel/schemas";
 import type { z } from "zod";
 import { randomToken, sha256Hex } from "./crypto";
+import { newId } from "./id.ts";
 import type { Caller } from "./identity";
 
 export type Device = z.infer<typeof DeviceSchema>;
@@ -125,7 +126,7 @@ export const approveDeviceCode = async (
     .bind(userCode, now)
     .first<{ device_code_sha256: string; device_name: string }>();
   if (pending === null) return null;
-  const deviceId = crypto.randomUUID();
+  const deviceId = newId();
   const approved = await db
     .prepare(
       `INSERT INTO device_approvals (device_code_sha256, device_id, tenant_id, principal_id, approved_at)

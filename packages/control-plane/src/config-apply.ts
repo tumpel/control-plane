@@ -32,6 +32,7 @@ import {
 import { effectiveVersions } from "./harness-catalog.ts";
 import { hostOf, listHostRecords, setHostLabels } from "./hosts.ts";
 import { json, type Problem, problem } from "./http.ts";
+import { newId } from "./id.ts";
 import type { Caller } from "./identity.ts";
 import type { Env } from "./index.ts";
 import { ownerRequired } from "./members.ts";
@@ -255,7 +256,7 @@ const prepared = async (
     pins: config.harnessPins,
   };
   for (const step of steps) {
-    if (step.kind === "CreateSecretSet") prepare.setIds.set(step.secretSet.name, crypto.randomUUID());
+    if (step.kind === "CreateSecretSet") prepare.setIds.set(step.secretSet.name, newId());
   }
   const writes: ConfigWrite[] = [];
   for (const step of steps) {

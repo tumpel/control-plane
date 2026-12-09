@@ -37,6 +37,7 @@ import {
 } from "@tumpel/schemas";
 import { z } from "zod";
 import { CLAUDE_CODE_VERSION, CODEX_VERSION, GEMINI_VERSION, PI_VERSION } from "../../src/harness-catalog.ts";
+import { newId } from "../../src/id.ts";
 import type { ReleaseManifest } from "../../src/releases.ts";
 import { steerSettings } from "../../src/steer.ts";
 import { CLAUDE_CODE_AMD64_RELEASE } from "../release-fixture.ts";
@@ -1119,7 +1120,7 @@ suite("sessions", () => {
 
     for (const [credential, tenantId, what] of [
       [second.tokenCredential, first.tenantId, "another setup's token"],
-      [first.tokenCredential, crypto.randomUUID(), "the token under another tenant"],
+      [first.tokenCredential, newId(), "the token under another tenant"],
     ] as const) {
       const refusal = await write(first.claudeSetupId, credential, tenantId);
       assert.equal(refusal.status, 401, `${what}: ${await refusal.clone().text()}`);
@@ -2769,8 +2770,8 @@ suite("sessions", () => {
 
   test("a host frame the tenant cannot place is refused by name and the channel carries the next turn", async () => {
     const { bearer, host, sessionStart } = await tenant();
-    const stray = crypto.randomUUID();
-    host.send({ type: "TurnClaim", turnId: stray, boxId: crypto.randomUUID() });
+    const stray = newId();
+    host.send({ type: "TurnClaim", turnId: stray, boxId: newId() });
     const refused = await host.refusal();
     assert.equal(refused.seq, host.carried().sent);
     assert.match(refused.reason, new RegExp(`sent TurnClaim for turn ${stray}, which is not offered to it`));
