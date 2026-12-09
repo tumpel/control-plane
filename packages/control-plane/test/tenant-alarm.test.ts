@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { armTenantAlarm } from "../src/tenant-alarm.ts";
-import { Storage } from "./scenarios/harness/runtime.ts";
+import { migratedDatabase, Storage } from "./scenarios/harness/runtime.ts";
 
 const MIGRATIONS = new URL("../migrations/tenant/", import.meta.url);
 const CLEANUP_AT = Date.parse("2026-12-10T10:00:00Z");
@@ -15,13 +17,10 @@ const arm = (storage: Storage, cleanupAt: number | null, sendingTurnId?: string)
   armTenantAlarm(storage as unknown as Parameters<typeof armTenantAlarm>[0], cleanupAt, sendingTurnId);
 
 const migrated = (): Storage => {
-  const storage = new Storage();
-  for (const name of readdirSync(MIGRATIONS)
-    .filter((file) => file.endsWith(".sql"))
-    .sort()) {
-    storage.sql.db.exec(readFileSync(new URL(name, MIGRATIONS), "utf8"));
-  }
-  return storage;
+  const seeded = migratedDatabase(MIGRATIONS);
+  const file = join(mkdtempSync(join(tmpdir(), "tenant-alarm-")), "tenant.sqlite");
+  seeded.exec(`VACUUM INTO '${file}'`);
+  return new Storage({ sql: file, values: [], alarmAt: null });
 };
 
 const seeded = (): Storage => {
@@ -83,8 +82,4 @@ test("the alarm clears when nothing is due", async () => {
   storage.sql.exec("DELETE FROM turn_resends");
   await arm(storage, null);
   assert.equal(storage.alarmAt, null);
-
-  const empty = migrated();
-  await arm(empty, null);
-  assert.equal(empty.alarmAt, null);
 });

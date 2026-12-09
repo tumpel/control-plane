@@ -3837,22 +3837,32 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (held !== undefined) return { kind: "NotStopped", state: "Archived" };
     await deleteTranscript(this.env.STORE, transcriptPrefix(tenantId, sessionId));
     const db = durableDb(this.ctx.storage, tenantSchema);
-    const triggerIds = [
-      ...db
-        .select({ triggerId: tenantSchema.triggerSessionTargets.triggerId })
-        .from(tenantSchema.triggerSessionTargets)
-        .where(eq(tenantSchema.triggerSessionTargets.sessionId, sessionId))
-        .all(),
-      ...db
-        .select({ triggerId: tenantSchema.triggerHandovers.triggerId })
-        .from(tenantSchema.triggerHandovers)
-        .where(eq(tenantSchema.triggerHandovers.sessionId, sessionId))
-        .all(),
-    ].map((target) => target.triggerId);
-    this.ctx.storage.transactionSync(() => {
-      if (triggerIds.length > 0)
-        db.delete(tenantSchema.triggers).where(inArray(tenantSchema.triggers.triggerId, triggerIds)).run();
+    const triggerIds = this.ctx.storage.transactionSync(() => {
+      const gone = db
+        .delete(tenantSchema.triggers)
+        .where(
+          or(
+            inArray(
+              tenantSchema.triggers.triggerId,
+              db
+                .select({ triggerId: tenantSchema.triggerSessionTargets.triggerId })
+                .from(tenantSchema.triggerSessionTargets)
+                .where(eq(tenantSchema.triggerSessionTargets.sessionId, sessionId)),
+            ),
+            inArray(
+              tenantSchema.triggers.triggerId,
+              db
+                .select({ triggerId: tenantSchema.triggerHandovers.triggerId })
+                .from(tenantSchema.triggerHandovers)
+                .where(eq(tenantSchema.triggerHandovers.sessionId, sessionId)),
+            ),
+          ),
+        )
+        .returning({ triggerId: tenantSchema.triggers.triggerId })
+        .all()
+        .map((deleted) => deleted.triggerId);
       sql.exec("DELETE FROM sessions WHERE session_id = ?", sessionId);
+      return gone;
     });
     if (triggerIds.length > 0) await this.armAlarm();
     return { kind: "Deleted", triggerIds };

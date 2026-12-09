@@ -1552,10 +1552,10 @@ export class Tenant extends TenantRecallWebhooks {
         this.unpin(write.harness);
         return;
       case "CreateTrigger":
-        this.writeConfigTrigger(null, write.trigger, write.principalId, now);
+        this.writeConfigTrigger(tenantId, null, write.trigger, write.principalId, now);
         return;
       case "UpdateTrigger":
-        this.writeConfigTrigger(write.triggerId, write.trigger, write.principalId, now);
+        this.writeConfigTrigger(tenantId, write.triggerId, write.trigger, write.principalId, now);
         return;
       case "DeleteTrigger":
         this.deleteTrigger(write.triggerId);

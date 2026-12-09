@@ -2,18 +2,22 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   CreateTriggerResultSchema,
+  DeleteSessionResultSchema,
   DeleteTriggerResultSchema,
   GetTriggerResultSchema,
   ListTriggersResultSchema,
-  type TriggerSchema,
+  ScheduleTriggerSourceSchema,
+  TriggerSchema,
   UpdateTriggerResultSchema,
 } from "@tumpel/schemas";
 import { z } from "zod";
 import { type Host, PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
+import { statusTrigger } from "./trigger-fixtures.ts";
 
 const MINUTE = 60_000;
-const WAKE_UPS_PAST_THE_SESSION_CAP = 11;
+const SESSION_TARGET_CAP = 10;
+const SCHEDULE_CREATE_TENANT_ROWS = 10;
 type Trigger = z.infer<typeof TriggerSchema>;
 
 const BoxTeardownSchema = z.object({ boxId: z.string() });
@@ -39,6 +43,7 @@ test("a Cron schedule stores its next run in its time zone, arms the alarm at it
   t.after(() => world.close());
   const personaId = await personaIdOf(world);
   const now = Date.parse("2027-03-27T12:34:56Z");
+  const written = world.tenantRowsWritten();
 
   const { created } = CreateTriggerResultSchema.parse(
     await world.call("createTrigger", {
@@ -59,10 +64,9 @@ test("a Cron schedule stores its next run in its time zone, arms the alarm at it
     }),
   );
   assert.equal(created.kind, "Created");
+  assert.equal(world.tenantRowsWritten() - written, SCHEDULE_CREATE_TENANT_ROWS);
   const trigger = created.trigger;
-  const source = trigger.source;
-  assert.equal(source.kind, "Schedule");
-  if (source.kind !== "Schedule") return;
+  const source = ScheduleTriggerSourceSchema.parse(trigger.source);
   assert.deepEqual(source.when, { kind: "Cron", expression: "0 7 * * *", timeZone: "Europe/Amsterdam" });
   assert.equal(source.repository, "https://github.com/acme/app");
   assert.deepEqual(source.state, { kind: "Armed", nextRunAt: "2027-03-28T05:00:00.000Z" });
@@ -86,11 +90,9 @@ test("a Cron schedule stores its next run in its time zone, arms the alarm at it
     }),
   );
   assert.equal(updated.kind, "Updated");
-  const kept = updated.trigger;
-  const keptSource = kept.source;
-  if (keptSource.kind !== "Schedule") return;
-  assert.equal(kept.prompt, "plan the day, briefly");
-  assert.deepEqual(keptSource.state, { kind: "Armed", nextRunAt: "2027-03-28T05:00:00.000Z" });
+  const kept = ScheduleTriggerSourceSchema.parse(updated.trigger.source);
+  assert.equal(updated.trigger.prompt, "plan the day, briefly");
+  assert.deepEqual(kept.state, { kind: "Armed", nextRunAt: "2027-03-28T05:00:00.000Z" });
 
   const { updated: reArmed } = UpdateTriggerResultSchema.parse(
     await world.call("updateTrigger", {
@@ -108,19 +110,22 @@ test("a Cron schedule stores its next run in its time zone, arms the alarm at it
     }),
   );
   assert.equal(reArmed.kind, "Updated");
-  const moved = reArmed.trigger;
-  const movedSource = moved.source;
-  if (movedSource.kind !== "Schedule") return;
-  assert.deepEqual(movedSource.when, { kind: "Cron", expression: "*/15 * * * *", timeZone: "UTC" });
-  assert.deepEqual(movedSource.state, { kind: "Armed", nextRunAt: "2027-03-27T12:45:00.000Z" });
+  const moved = ScheduleTriggerSourceSchema.parse(reArmed.trigger.source);
+  assert.deepEqual(moved.when, { kind: "Cron", expression: "*/15 * * * *", timeZone: "UTC" });
+  assert.deepEqual(moved.state, { kind: "Armed", nextRunAt: "2027-03-27T12:45:00.000Z" });
   assert.equal(world.tenantStorage(TENANT_ID).alarmAt, Date.parse("2027-03-27T12:45:00.000Z"));
 
+  const beforeOverdue = world.tenantRowsWritten();
   const { created: overdue } = CreateTriggerResultSchema.parse(
     await world.call("createTrigger", {
       tenantId: TENANT_ID,
       trigger: {
         name: "catch-up",
-        source: { kind: "Schedule", when: { kind: "At", at: "2026-12-10T07:00:00Z" } },
+        source: {
+          kind: "Schedule",
+          when: { kind: "At", at: "2026-12-10T07:00:00Z" },
+          repository: "https://github.com/acme/app",
+        },
         personaId,
         model: "opus",
         prompt: "catch up at once",
@@ -130,8 +135,8 @@ test("a Cron schedule stores its next run in its time zone, arms the alarm at it
     }),
   );
   assert.equal(overdue.kind, "Created");
-  const overdueSource = overdue.trigger.source;
-  if (overdueSource.kind !== "Schedule") return;
+  assert.equal(world.tenantRowsWritten() - beforeOverdue, SCHEDULE_CREATE_TENANT_ROWS);
+  const overdueSource = ScheduleTriggerSourceSchema.parse(overdue.trigger.source);
   assert.deepEqual(overdueSource.state, { kind: "Armed", nextRunAt: "2027-03-27T12:34:56.000Z" });
   assert.equal(world.tenantStorage(TENANT_ID).alarmAt, now);
 
@@ -144,7 +149,7 @@ test("a Cron schedule stores its next run in its time zone, arms the alarm at it
   assert.equal(world.tenantStorage(TENANT_ID).alarmAt, null);
 });
 
-test("a session's wake-ups take no targeted cap and stay locked from updates", async (t) => {
+test("a session's wake-ups take no targeted cap and leave room for a GitHub trigger on the same session", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -152,7 +157,7 @@ test("a session's wake-ups take no targeted cap and stay locked from updates", a
   const { session } = await startBox(world, host, personaId, "hold the work", "Warm");
   const now = Date.now();
   const wakeUps: Trigger[] = [];
-  for (let count = 1; count <= WAKE_UPS_PAST_THE_SESSION_CAP; count += 1) {
+  for (let count = 1; count <= SESSION_TARGET_CAP + 1; count += 1) {
     const { created } = CreateTriggerResultSchema.parse(
       await world.call("createTrigger", {
         tenantId: TENANT_ID,
@@ -173,8 +178,7 @@ test("a session's wake-ups take no targeted cap and stay locked from updates", a
   }
   for (const wakeUp of wakeUps) {
     assert.equal(wakeUp.sessionId, session.sessionId);
-    const wakeSource = wakeUp.source;
-    if (wakeSource.kind !== "Schedule") return;
+    const wakeSource = ScheduleTriggerSourceSchema.parse(wakeUp.source);
     assert.equal(wakeSource.state.kind, "Armed");
   }
   const [first] = wakeUps;
@@ -189,10 +193,21 @@ test("a session's wake-ups take no targeted cap and stay locked from updates", a
     }),
   );
   assert.equal(updated.kind, "Targeted");
+
+  const github = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/triggers",
+    JSON.stringify(statusTrigger("agent-review", personaId, session.sessionId)),
+  );
+  assert.equal(github.status, 200, await github.clone().text());
+  const targeted = TriggerSchema.parse(await github.json());
+  assert.equal(targeted.sessionId, session.sessionId);
+
   const { triggers } = ListTriggersResultSchema.parse(await world.call("listTriggers", { tenantId: TENANT_ID }));
   assert.deepEqual(
     new Map(triggers.map((each) => [each.triggerId, each])),
-    new Map(wakeUps.map((each) => [each.triggerId, each])),
+    new Map([...wakeUps, targeted].map((each) => [each.triggerId, each])),
   );
 });
 
@@ -222,8 +237,7 @@ test("an At handover arms at its time and a deleted session takes its handover t
   assert.equal(created.kind, "Created");
   const handover = created.trigger;
   assert.deepEqual(handover.handover, { sessionId: session.sessionId });
-  const handoverSource = handover.source;
-  if (handoverSource.kind !== "Schedule") return;
+  const handoverSource = ScheduleTriggerSourceSchema.parse(handover.source);
   assert.deepEqual(handoverSource.state, { kind: "Armed", nextRunAt: at });
   assert.equal(world.tenantStorage(TENANT_ID).alarmAt, Date.parse(at));
 
@@ -240,9 +254,9 @@ test("an At handover arms at its time and a deleted session takes its handover t
 
   await host.finishes(offer);
   await stopped(world, host, session.sessionId);
-  const { deleted } = z
-    .object({ deleted: z.object({ kind: z.string(), triggerIds: z.array(z.string()) }) })
-    .parse(await world.call("deleteSession", { tenantId: TENANT_ID, sessionId: session.sessionId }));
+  const { deleted } = DeleteSessionResultSchema.parse(
+    await world.call("deleteSession", { tenantId: TENANT_ID, sessionId: session.sessionId }),
+  );
   assert.equal(deleted.kind, "Deleted");
   assert.ok(deleted.triggerIds.includes(handover.triggerId));
   const { trigger: gone } = GetTriggerResultSchema.parse(
