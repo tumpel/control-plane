@@ -354,6 +354,8 @@ export const TENANT_OPERATIONS = {
   createTrigger: { input: CreateTriggerInputSchema, result: CreateTriggerResultSchema },
   listTriggers: { input: ListTriggersInputSchema, result: ListTriggersResultSchema },
   getTrigger: { input: GetTriggerInputSchema, result: GetTriggerResultSchema },
+  pauseTrigger: { input: DeleteTriggerInputSchema, result: GetTriggerResultSchema },
+  resumeTrigger: { input: DeleteTriggerInputSchema, result: GetTriggerResultSchema },
   updateTrigger: { input: UpdateTriggerInputSchema, result: UpdateTriggerResultSchema },
   deleteTrigger: { input: DeleteTriggerInputSchema, result: DeleteTriggerResultSchema },
   triggerFired: { input: TriggerFiredInputSchema, result: TriggerFiredResultSchema },

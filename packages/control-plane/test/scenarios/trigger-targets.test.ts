@@ -259,30 +259,9 @@ test("a targeted create is refused NotFound for an unknown session and SessionAr
   assert.deepEqual(written(before), { tenant: 0, central: 0 });
 });
 
-test("a Schedule source, a handover and a draft schedule test are refused InvalidRequest, writing nothing", async (t) => {
-  const { world, personaId, foreman, rows, written, ownerCreate } = await foremanIdle(t);
+test("a handover on a GitHub source and a draft schedule test are refused InvalidRequest, writing nothing", async (t) => {
+  const { world, personaId, foreman, rows, written } = await foremanIdle(t);
   const quiet = rows();
-  const schedule = await world.fetch(
-    world.owner,
-    "POST",
-    "/v1/triggers",
-    JSON.stringify({
-      name: "morning",
-      source: {
-        kind: "Schedule",
-        when: { kind: "Cron", expression: "0 7 * * *", timeZone: "Europe/Amsterdam" },
-        repository: "https://github.com/acme/app",
-      },
-      personaId,
-      model: "opus",
-      prompt: "check the build",
-    }),
-  );
-  assert.equal(schedule.status, 400);
-  const unsupported = ProblemSchema.parse(await schedule.json());
-  assert.equal(unsupported.code, "InvalidRequest");
-  assert.equal(unsupported.title, "Unsupported trigger source");
-
   const handover = await world.fetch(
     world.owner,
     "POST",
@@ -319,19 +298,4 @@ test("a Schedule source, a handover and a draft schedule test are refused Invali
   assert.equal(untestable.code, "InvalidRequest");
   assert.equal(untestable.title, "A schedule fires without a payload");
   assert.deepEqual(written(quiet), { tenant: 0, central: 0 });
-
-  const armed = await ownerCreate("owner-review");
-  assert.equal(armed.status, 200, await armed.clone().text());
-  const before = rows();
-  const patch = await world.fetch(
-    world.owner,
-    "PATCH",
-    `/v1/triggers/${TriggerSchema.parse(await armed.json()).triggerId}`,
-    JSON.stringify({ source: { kind: "Schedule", when: { kind: "At", at: "2026-12-10T07:00:00Z" } } }),
-  );
-  assert.equal(patch.status, 400);
-  const patched = ProblemSchema.parse(await patch.json());
-  assert.equal(patched.code, "InvalidRequest");
-  assert.equal(patched.title, "Unsupported trigger source");
-  assert.deepEqual(written(before), { tenant: 0, central: 0 });
 });

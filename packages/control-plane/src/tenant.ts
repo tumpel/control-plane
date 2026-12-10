@@ -748,6 +748,16 @@ export class Tenant extends TenantRecallWebhooks {
     },
     listTriggers: ({ tenantId }) => ({ triggers: this.listTriggers(tenantId) }),
     getTrigger: ({ tenantId, triggerId }) => ({ trigger: this.getTrigger(tenantId, triggerId) }),
+    pauseTrigger: async ({ tenantId, triggerId, now }) => {
+      const trigger = this.pauseTrigger(tenantId, triggerId, now);
+      if (trigger?.source.kind === "Schedule") await this.armAlarm();
+      return { trigger };
+    },
+    resumeTrigger: async ({ tenantId, triggerId, now }) => {
+      const trigger = this.resumeTrigger(tenantId, triggerId, now);
+      if (trigger?.source.kind === "Schedule") await this.armAlarm();
+      return { trigger };
+    },
     updateTrigger: async ({ tenantId, triggerId, patch, principalId, now }) => {
       const updated = this.updateTrigger(tenantId, triggerId, patch, principalId, now);
       if (updated.kind === "Updated") await this.armAlarm();

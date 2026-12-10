@@ -188,13 +188,65 @@ export abstract class TenantTriggers extends TenantWebhooks {
     return toTrigger(tenantId, row, target?.sessionId);
   }
 
+  protected pauseTrigger(tenantId: string, triggerId: string, now: number): Trigger | null {
+    return this.changeSchedule(tenantId, triggerId, now, true);
+  }
+
+  protected resumeTrigger(tenantId: string, triggerId: string, now: number): Trigger | null {
+    return this.changeSchedule(tenantId, triggerId, now, false);
+  }
+
+  private changeSchedule(tenantId: string, triggerId: string, now: number, pause: boolean): Trigger | null {
+    const current = this.getTrigger(tenantId, triggerId);
+    if (current === null) return null;
+    const { source } = current;
+    if (source.kind !== "Schedule") return current;
+    if ((pause && source.state.kind === "Paused") || (!pause && source.state.kind === "Armed")) return current;
+    const db = this.db();
+    if (pause) {
+      this.ctx.storage.transactionSync(() => {
+        db.delete(tenantSchema.triggerScheduleDues)
+          .where(eq(tenantSchema.triggerScheduleDues.triggerId, triggerId))
+          .run();
+        db.insert(tenantSchema.triggerSchedulePauses).values({ triggerId, pausedAt: now }).run();
+        this.ctx.storage.sql.exec(
+          "UPDATE triggers SET updated_at = MAX(?, updated_at + 1) WHERE trigger_id = ?",
+          now,
+          triggerId,
+        );
+      });
+      return this.presentTrigger(tenantId, triggerId);
+    }
+    const dueAt = nextScheduleDue(source.when, now);
+    this.ctx.storage.transactionSync(() => {
+      db.delete(tenantSchema.triggerSchedulePauses)
+        .where(eq(tenantSchema.triggerSchedulePauses.triggerId, triggerId))
+        .run();
+      db.insert(tenantSchema.triggerScheduleDues).values({ triggerId, dueAt }).run();
+      this.ctx.storage.sql.exec(
+        "UPDATE triggers SET updated_at = MAX(?, updated_at + 1) WHERE trigger_id = ?",
+        now,
+        triggerId,
+      );
+    });
+    return this.presentTrigger(tenantId, triggerId);
+  }
+
   private db(): DurableDb<typeof tenantSchema> {
     return durableDb(this.ctx.storage, tenantSchema);
   }
 
   protected createTrigger(tenantId: string, create: TriggerCreate, principalId: string, now: number): Created {
     if (!this.personaHeld(create.personaId)) return { kind: "PersonaNotFound" };
-    const { sessionId } = create;
+    const { sessionId, handover } = create;
+    if (handover !== undefined) {
+      const held = this.db()
+        .select({ sessionId: sessions.sessionId })
+        .from(sessions)
+        .where(eq(sessions.sessionId, handover.sessionId))
+        .get();
+      if (held === undefined) return { kind: "NotFound" };
+    }
     if (sessionId !== undefined) {
       const refused = this.targetRefused(sessionId, create);
       if (refused !== null) return refused;
