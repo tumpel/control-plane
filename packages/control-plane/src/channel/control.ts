@@ -70,6 +70,7 @@ export const CONTROL_MESSAGE_VERSIONS: MessageVersions = {
   RestoreDownloads: ChannelProtocol.Oldest,
   BoxTeardown: ChannelProtocol.Oldest,
   BoxDiscard: ChannelProtocol.Oldest,
+  BoxSuspend: 52,
   ClaudeSetupBoxOffer: ChannelProtocol.Oldest,
   ClaudeSetupBoxCode: ChannelProtocol.Oldest,
   ClaudeSetupBoxDiscard: ChannelProtocol.Oldest,

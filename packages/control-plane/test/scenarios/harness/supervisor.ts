@@ -55,7 +55,7 @@ export const DEFAULT_USAGE: HostUsage = {
   memoryAvailableMib: 30000,
   memoryBudgetMib: 30000,
   memoryHeldMib: 0,
-  diskBudgetMib: 1_000_000,
+  diskBudgetMib: 10_000_000,
   diskHeldMib: 0,
 };
 

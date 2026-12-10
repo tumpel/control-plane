@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, type KeyObject, randomBytes } from "node:crypto";
 import { after, before, suite, test } from "node:test";
 import {
+  BoxDiskLimit,
   BoxMemoryLimit,
   ChannelProtocol,
   ClaudeSetupSchema,
@@ -59,7 +60,7 @@ type HostSide = Supervisor;
 const USAGE: Omit<HostUsage, "memoryBudgetMib" | "memoryHeldMib"> = {
   loadAverage: 0.25,
   memoryAvailableMib: 6144,
-  diskBudgetMib: 200000,
+  diskBudgetMib: 10_000_000,
   diskHeldMib: 1,
 };
 const SETTINGS = {
@@ -660,14 +661,20 @@ suite("sessions", () => {
         diskBudgetMib: usage?.diskBudgetMib,
         diskHeldMib: usage?.diskHeldMib,
       },
-      { hostId, boxCapacity: 8, boxesRunning: 1, diskBudgetMib: 200000, diskHeldMib: 32768 },
+      {
+        hostId,
+        boxCapacity: 8,
+        boxesRunning: 1,
+        diskBudgetMib: USAGE.diskBudgetMib,
+        diskHeldMib: BoxDiskLimit.DefaultMib,
+      },
     );
 
     const offer = await host.next("TurnOffer");
     assert.equal(offer.turnId, started.turn.turnId);
     assert.deepEqual(
       { boxMemoryMib: offer.boxMemoryMib, boxDiskMib: offer.boxDiskMib },
-      { boxMemoryMib: 2048, boxDiskMib: 32768 },
+      { boxMemoryMib: 2048, boxDiskMib: BoxDiskLimit.DefaultMib },
     );
     assert.equal(offer.sessionId, started.session.sessionId);
     assert.equal(offer.prompt, "fix the build");
@@ -2862,6 +2869,8 @@ suite("sessions", () => {
     const { tenantId, bearer, host, getJson } = await tenant();
     const [persona] = await getJson("/v1/personas", PersonaSchema.array());
     assert.ok(persona);
+    host.report({ diskBudgetMib: 200_000 });
+    await world.settle();
     const sized = async (boxDiskMib: number) => {
       const written = await call(`/v1/personas/${persona.personaId}`, {
         method: "PUT",

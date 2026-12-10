@@ -28,6 +28,13 @@ for (const { protocolVersion, diskOversubscriptionPercent, placed } of CASES) {
     );
     assert.equal(patched.status, 200, await patched.clone().text());
     const personaId = await mcpPersona(world);
+    const sized = await world.fetch(
+      world.owner,
+      "PATCH",
+      `/v1/personas/${personaId}`,
+      JSON.stringify({ boxDiskMib: 32_768 }),
+    );
+    assert.equal(sized.status, 200, await sized.clone().text());
     const started = await world.fetch(
       world.owner,
       "POST",
