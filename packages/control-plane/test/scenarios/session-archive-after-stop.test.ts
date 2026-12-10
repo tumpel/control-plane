@@ -91,6 +91,7 @@ test("a session resumed, stopped again or deleted within the twelve hours is lef
   await world.call("deleteSession", { tenantId: TENANT_ID, sessionId: deleted });
   host.quiet();
   await world.tick(690 * MINUTE_MS);
+  await host.beats();
 
   assert.equal((await world.session(resumed)).state, "Idle");
   assert.notDeepEqual(await storedKeys(world, resumedPrefixes), []);
@@ -229,6 +230,7 @@ test("a stopped session holding a turn that waits for room is left alone after t
   host.quiet();
 
   await world.tick(12 * HOUR_MS + MINUTE_MS);
+  await host.beats();
 
   assert.equal((await world.turn(held.turnId)).state, "Offered");
   assert.equal((await world.session(sessionId)).state, "Stopped");
