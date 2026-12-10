@@ -1677,11 +1677,11 @@ suite("sessions", () => {
 
     const carried = host.carried();
     const reconnect = await world.reconnect(host, {
-      protocolVersion: 50,
+      protocolVersion: 49,
       carried: { ...carried, received: carried.received - 1 },
     });
     const withdrawn = await reconnect.next("TurnWithdrawn");
-    assert.equal(reconnect.welcomedVersion(), 50);
+    assert.equal(reconnect.welcomedVersion(), 49);
     assert.equal(withdrawn.turnId, offer.turnId);
     const settled = await until(
       "the downgraded host's offer to settle",
