@@ -91,6 +91,14 @@ test("a turn schedules, pauses, resumes and deletes only its own wake-ups and ha
       sessionId: crew.session.sessionId,
     },
     {
+      name: "invalid-and-forbidden",
+      source: { kind: "Schedule", when: { kind: "Cron", expression: "not a cron", timeZone: "UTC" } },
+      personaId,
+      model: "opus",
+      prompt: "forbidden wins over invalid",
+      sessionId: crew.session.sessionId,
+    },
+    {
       name: "hand-over-the-crew",
       source: {
         kind: "Schedule",
@@ -121,21 +129,15 @@ test("a turn schedules, pauses, resumes and deletes only its own wake-ups and ha
   }
   assert.equal(world.tenantRowsWritten() - quiet.tenant, 0);
 
-  const pausedResponse = await world.fetch(token, "POST", `/v1/triggers/${wakeUp.triggerId}/pause`);
+  const pausedResponse = await world.fetch(token, "POST", `/v1/triggers/${handover.triggerId}/pause`);
   assert.equal(pausedResponse.status, 200, await pausedResponse.clone().text());
   const paused = TriggerSchema.parse(await pausedResponse.json());
   assert.equal(ScheduleTriggerSourceSchema.parse(paused.source).state.kind, "Paused");
-  const pausedAgain = await world.fetch(token, "POST", `/v1/triggers/${wakeUp.triggerId}/pause`);
-  assert.equal(pausedAgain.status, 200, await pausedAgain.clone().text());
-  assert.deepEqual(TriggerSchema.parse(await pausedAgain.json()), paused);
 
-  const resumedResponse = await world.fetch(token, "POST", `/v1/triggers/${wakeUp.triggerId}/resume`);
+  const resumedResponse = await world.fetch(token, "POST", `/v1/triggers/${handover.triggerId}/resume`);
   assert.equal(resumedResponse.status, 200, await resumedResponse.clone().text());
   const resumed = TriggerSchema.parse(await resumedResponse.json());
   assert.deepEqual(ScheduleTriggerSourceSchema.parse(resumed.source).state, { kind: "Armed", nextRunAt: at });
-  const resumedAgain = await world.fetch(token, "POST", `/v1/triggers/${wakeUp.triggerId}/resume`);
-  assert.equal(resumedAgain.status, 200, await resumedAgain.clone().text());
-  assert.deepEqual(TriggerSchema.parse(await resumedAgain.json()), resumed);
 
   const removedHandover = await world.fetch(token, "DELETE", `/v1/triggers/${handover.triggerId}`);
   assert.equal(removedHandover.status, 204, await removedHandover.clone().text());

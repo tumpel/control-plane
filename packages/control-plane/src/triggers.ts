@@ -263,12 +263,12 @@ const create = async (request: Request, env: Env, caller: Caller): Promise<Respo
   if (!body.ok) return body.response;
   const trigger = body.value;
   const now = Date.now();
+  const targeted = triggerRefused(caller, trigger, "triggers.create");
+  if (targeted !== null) return targeted;
   const invalidSchedule = scheduleRefused(trigger, now);
   if (invalidSchedule !== null) return invalidSchedule;
   const refused = sourceRefused(trigger.source, "triggers.create");
   if (refused !== null) return refused;
-  const targeted = triggerRefused(caller, trigger, "triggers.create");
-  if (targeted !== null) return targeted;
   const unusable = await unstartable(env, caller, trigger, "triggers.create");
   if (unusable !== null) return unusable;
   const { tenantId, principalId } = caller;
@@ -324,7 +324,7 @@ const update = async (request: Request, env: Env, caller: Caller, current: Trigg
   if (updated.kind === "PersonaNotFound") return personaNotFound(patch.personaId ?? current.personaId);
   if (updated.kind === "Targeted") return targetedImmutable(triggerId);
   if (updated.trigger.source.kind === "Schedule") {
-    if (current.source.kind !== "Schedule") await dropRoute(env.DB, tenantId, triggerId);
+    if (current.source.kind !== "Schedule") await dropRoute(env.DB, tenantId, triggerId, updated.trigger.updatedAt);
     return json(updated.trigger);
   }
   await projectRoute(env.DB, updated.trigger);

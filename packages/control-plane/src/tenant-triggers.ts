@@ -11,7 +11,7 @@ import {
   TriggerStartRefusalSchema,
   type UpdateTriggerResultSchema,
 } from "@tumpel/schemas";
-import { and, count, eq, ne, type SQL } from "drizzle-orm";
+import { and, count, eq, lte, ne, type SQL } from "drizzle-orm";
 import type { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
@@ -36,6 +36,7 @@ type TriggerStartRefusal = z.infer<typeof TriggerStartRefusalSchema>;
 type Created = z.infer<typeof CreateTriggerResultSchema>["created"];
 type Updated = z.infer<typeof UpdateTriggerResultSchema>["updated"];
 type Fired = z.infer<typeof TriggerFiredResultSchema>["fired"];
+type Matched = Extract<TriggerFired["fired"], { kind: "Matched" }>;
 type Origin = { kind: "Trigger"; triggerId: string; deliveryId: string };
 
 const refusalOf = ({ problem }: Refused): TriggerStartRefusal => {
@@ -203,26 +204,19 @@ export abstract class TenantTriggers extends TenantWebhooks {
     if (source.kind !== "Schedule") return current;
     if ((pause && source.state.kind === "Paused") || (!pause && source.state.kind === "Armed")) return current;
     const db = this.db();
-    if (pause) {
-      this.ctx.storage.transactionSync(() => {
+    const dueAt = pause ? null : nextScheduleDue(source.when, now);
+    this.ctx.storage.transactionSync(() => {
+      if (pause) {
         db.delete(tenantSchema.triggerScheduleDues)
           .where(eq(tenantSchema.triggerScheduleDues.triggerId, triggerId))
           .run();
         db.insert(tenantSchema.triggerSchedulePauses).values({ triggerId, pausedAt: now }).run();
-        this.ctx.storage.sql.exec(
-          "UPDATE triggers SET updated_at = MAX(?, updated_at + 1) WHERE trigger_id = ?",
-          now,
-          triggerId,
-        );
-      });
-      return this.presentTrigger(tenantId, triggerId);
-    }
-    const dueAt = nextScheduleDue(source.when, now);
-    this.ctx.storage.transactionSync(() => {
-      db.delete(tenantSchema.triggerSchedulePauses)
-        .where(eq(tenantSchema.triggerSchedulePauses.triggerId, triggerId))
-        .run();
-      db.insert(tenantSchema.triggerScheduleDues).values({ triggerId, dueAt }).run();
+      } else {
+        db.delete(tenantSchema.triggerSchedulePauses)
+          .where(eq(tenantSchema.triggerSchedulePauses.triggerId, triggerId))
+          .run();
+        if (dueAt !== null) db.insert(tenantSchema.triggerScheduleDues).values({ triggerId, dueAt }).run();
+      }
       this.ctx.storage.sql.exec(
         "UPDATE triggers SET updated_at = MAX(?, updated_at + 1) WHERE trigger_id = ?",
         now,
@@ -359,6 +353,44 @@ export abstract class TenantTriggers extends TenantWebhooks {
     return current.source;
   }
 
+  protected async fireSchedules(
+    tenantId: string,
+    now: number,
+    check: (trigger: Trigger) => Outcome<HarnessCatalogEntry>,
+  ): Promise<void> {
+    const due = this.db()
+      .select({ triggerId: tenantSchema.triggerScheduleDues.triggerId, dueAt: tenantSchema.triggerScheduleDues.dueAt })
+      .from(tenantSchema.triggerScheduleDues)
+      .where(lte(tenantSchema.triggerScheduleDues.dueAt, new Date(now).toISOString()))
+      .orderBy(tenantSchema.triggerScheduleDues.dueAt, tenantSchema.triggerScheduleDues.triggerId)
+      .all();
+    for (const { triggerId, dueAt } of due) {
+      const trigger = this.getTrigger(tenantId, triggerId);
+      if (trigger === null || trigger.source.kind !== "Schedule") continue;
+      const { source } = trigger;
+      if (source.state.kind !== "Armed" || source.state.nextRunAt !== dueAt) continue;
+      const origin = { kind: "Trigger" as const, triggerId, deliveryId: dueAt };
+      const repeated = this.startedFor(triggerId, dueAt);
+      if (repeated !== null) continue;
+      if (trigger.sessionId !== undefined) {
+        await this.sendTargeted(tenantId, trigger, trigger.sessionId, origin, trigger.prompt, now, dueAt);
+        continue;
+      }
+      if (source.repository === undefined) {
+        throw new Error(`schedule trigger ${triggerId} starts a session without its required repository`);
+      }
+      await this.startTrigger(
+        tenantId,
+        trigger,
+        origin,
+        { kind: "Matched", repository: source.repository, prompt: trigger.prompt },
+        now,
+        check,
+        dueAt,
+      );
+    }
+  }
+
   protected async triggerFired(
     input: TriggerFired,
     check: (trigger: Trigger) => Outcome<HarnessCatalogEntry>,
@@ -369,12 +401,37 @@ export abstract class TenantTriggers extends TenantWebhooks {
     if (trigger === null) return { kind: "NotFound" };
     const repeated = this.startedFor(triggerId, deliveryId);
     if (repeated !== null) return { kind: "Repeated", sessionId: repeated };
-    if (fired.kind === "Refused") return this.refuseStart(origin, fired.refusal, now);
-    if (trigger.sessionId !== undefined)
+    if (fired.kind === "Refused") return this.refuseStart(trigger, origin, fired.refusal, now);
+    if (trigger.sessionId !== undefined) {
       return this.sendTargeted(tenantId, trigger, trigger.sessionId, origin, fired.prompt, now);
+    }
+    return this.startTrigger(tenantId, trigger, origin, fired, now, check);
+  }
+
+  private async startTrigger(
+    tenantId: string,
+    trigger: Trigger,
+    origin: Origin,
+    fired: Matched,
+    now: number,
+    check: (trigger: Trigger) => Outcome<HarnessCatalogEntry>,
+    dueAt?: string,
+  ): Promise<Fired> {
     const checked = check(trigger);
-    if (!checked.ok) return this.refuseStart(origin, refusalOf(checked), now);
+    if (!checked.ok) return this.refuseStart(trigger, origin, refusalOf(checked), now, dueAt);
     const entry = checked.value;
+    const { handover } = trigger;
+    const tags =
+      handover === undefined
+        ? []
+        : this.ctx.storage.sql
+            .exec<{ tag: string }>("SELECT tag FROM session_tags WHERE session_id = ? ORDER BY tag", handover.sessionId)
+            .toArray()
+            .map((row) => row.tag);
+    const prompt =
+      handover === undefined
+        ? fired.prompt
+        : `${fired.prompt}\n\nThis session hands over from session ${handover.sessionId}; read its transcript with tumpel_transcript_read before continuing.`;
     const session: NewSession = {
       principalId: trigger.principalId,
       startedBy: origin,
@@ -382,21 +439,53 @@ export abstract class TenantTriggers extends TenantWebhooks {
       harness: entry.harness,
       harnessVersion: entry.harnessVersion,
       endpoint: apiOriginOf(this.env),
-      start: { personaId: trigger.personaId, repository: fired.repository, model: trigger.model, prompt: fired.prompt },
+      start: {
+        personaId: trigger.personaId,
+        repository: fired.repository,
+        model: trigger.model,
+        prompt,
+        tags,
+      },
     };
-    const started = placed(
-      await this.begin(tenantId, session, now, (sessionId) => {
-        this.ctx.storage.sql.exec(
-          "INSERT INTO session_trigger_origins (session_id, trigger_id, delivery_id) VALUES (?, ?, ?)",
-          sessionId,
-          origin.triggerId,
-          origin.deliveryId,
-        );
-      }),
-      entry.harness,
-    );
+    const record = (sessionId: string): void => {
+      this.ctx.storage.sql.exec(
+        "INSERT INTO session_trigger_origins (session_id, trigger_id, delivery_id) VALUES (?, ?, ?)",
+        sessionId,
+        origin.triggerId,
+        origin.deliveryId,
+      );
+    };
+    const begun =
+      dueAt === undefined
+        ? await this.begin(tenantId, session, now, record)
+        : await this.begin(tenantId, session, now, record, () => this.claimSchedule(trigger, dueAt, now));
+    if (begun.kind === "NotFound") return { kind: "NotFound" };
+    const started = placed(begun, entry.harness);
     if (started.ok) return { kind: "Started", started: started.value };
-    return this.refuseStart(origin, refusalOf(started), now);
+    return this.refuseStart(trigger, origin, refusalOf(started), now, dueAt);
+  }
+
+  private claimSchedule(trigger: Trigger, dueAt: string, now: number): boolean {
+    if (trigger.source.kind !== "Schedule") return false;
+    const claimed = this.ctx.storage.sql.exec(
+      "DELETE FROM trigger_schedule_dues WHERE trigger_id = ? AND due_at = ?",
+      trigger.triggerId,
+      dueAt,
+    ).rowsWritten;
+    if (claimed === 0) return false;
+    if (trigger.source.when.kind === "At") return this.deleteTrigger(trigger.triggerId);
+    const db = this.db();
+    db.insert(tenantSchema.triggerScheduleLastRuns)
+      .values({ triggerId: trigger.triggerId, dueAt, firedAt: now })
+      .onConflictDoUpdate({
+        target: tenantSchema.triggerScheduleLastRuns.triggerId,
+        set: { dueAt, firedAt: now },
+      })
+      .run();
+    db.insert(tenantSchema.triggerScheduleDues)
+      .values({ triggerId: trigger.triggerId, dueAt: nextScheduleDue(trigger.source.when, now) })
+      .run();
+    return true;
   }
 
   private async sendTargeted(
@@ -406,6 +495,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     origin: Origin,
     prompt: string,
     now: number,
+    dueAt?: string,
   ): Promise<Fired> {
     let taken = false;
     const claim: Claim = () => {
@@ -415,7 +505,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
         .where(eq(sessions.sessionId, sessionId))
         .get();
       if (session === undefined) return { kind: "NotFound" };
-      taken = !this.deleteTrigger(trigger.triggerId);
+      taken = dueAt === undefined ? !this.deleteTrigger(trigger.triggerId) : !this.claimSchedule(trigger, dueAt, now);
       return taken ? { kind: "NotFound" } : null;
     };
     const caller = { kind: "Person" as const, principalId: trigger.principalId };
@@ -428,7 +518,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       session === null ? sessionNotFound(sessionId) : sendFailure(sent, sessionId, session, hosts),
     );
     if (sent.kind !== "NotFound" && sent.kind !== "Archived" && sent.kind !== "Failed") {
-      return this.refuseStart(origin, refusal, now);
+      return this.refuseStart(trigger, origin, refusal, now, dueAt);
     }
     const deleted = this.ctx.storage.transactionSync(() => {
       if (!this.deleteTrigger(trigger.triggerId)) return false;
@@ -441,12 +531,29 @@ export abstract class TenantTriggers extends TenantWebhooks {
     return deleted ? { kind: "Gone", refusal } : { kind: "NotFound" };
   }
 
-  private refuseStart(origin: Origin, refusal: TriggerStartRefusal, now: number): Fired {
-    this.appendEvent(
-      { event: "TriggerStartRefused", triggerId: origin.triggerId, deliveryId: origin.deliveryId, refusal },
-      now,
-    );
-    return { kind: "Refused", refusal };
+  private refuseStart(
+    trigger: Trigger,
+    origin: Origin,
+    refusal: TriggerStartRefusal,
+    now: number,
+    dueAt?: string,
+  ): Fired {
+    if (dueAt === undefined) {
+      this.appendEvent(
+        { event: "TriggerStartRefused", triggerId: origin.triggerId, deliveryId: origin.deliveryId, refusal },
+        now,
+      );
+      return { kind: "Refused", refusal };
+    }
+    const claimed = this.ctx.storage.transactionSync(() => {
+      if (!this.claimSchedule(trigger, dueAt, now)) return false;
+      this.appendEvent(
+        { event: "TriggerStartRefused", triggerId: origin.triggerId, deliveryId: origin.deliveryId, refusal },
+        now,
+      );
+      return true;
+    });
+    return claimed ? { kind: "Refused", refusal } : { kind: "NotFound" };
   }
 
   private startedFor(triggerId: string, deliveryId: string): string | null {

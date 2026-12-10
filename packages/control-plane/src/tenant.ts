@@ -273,9 +273,19 @@ export class Tenant extends TenantRecallWebhooks {
   async alarm(): Promise<void> {
     await this.opened;
     const tenantId = this.tenantName();
-    const resent = await this.resendDue(tenantId, Date.now());
-    const storage = this.ctx.storage;
     const now = Date.now();
+    const resent = await this.resendDue(tenantId, now);
+    await this.fireSchedules(tenantId, now, (trigger) =>
+      checkStart({
+        personaId: trigger.personaId,
+        pins: this.listPins(),
+        union: this.#readPersonaSecretKeys({ tenantId, personaId: trigger.personaId }),
+        model: trigger.model,
+        operation: "triggers.fire",
+        now,
+      }),
+    );
+    const storage = this.ctx.storage;
     const cleanupAt = await this.cleanup.dueAt(storage);
     if (cleanupAt !== null && cleanupAt <= now) {
       await armTenantAlarm(storage, null);

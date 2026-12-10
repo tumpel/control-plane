@@ -21,7 +21,7 @@ import { generateDataKey, seal } from "../src/envelope.ts";
 import { linkInstallation } from "../src/github-store.ts";
 import { newId } from "../src/id.ts";
 import { workersSecretKeyStore } from "../src/key-store.ts";
-import { projectRoute } from "../src/trigger-routes.ts";
+import { dropRoute, projectRoute } from "../src/trigger-routes.ts";
 import { pollInterval, TEST_SETTINGS } from "./timing.ts";
 
 const ACCESS_AUD = "tumpel-github-installations-e2e";
@@ -308,6 +308,11 @@ test("a stale route starts nothing its trigger rejects and is repaired, and an o
     { event: "status" },
   );
   assert.deepEqual(await conditions(), { held: 2 });
+  await dropRoute(env.DB, tenantId, trigger.triggerId, trigger.updatedAt - 1);
+  assert.deepEqual(
+    await env.DB.prepare("SELECT event FROM trigger_routes WHERE trigger_id = ?").bind(trigger.triggerId).first(),
+    { event: "status" },
+  );
 });
 
 test("two trigger writes in one millisecond get increasing versions, so the older projection never replaces the newer route", async () => {
