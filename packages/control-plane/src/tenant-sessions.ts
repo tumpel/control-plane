@@ -1984,17 +1984,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
         const sends = this.queuedSends(session.session_id);
         const deleted = sql.exec("DELETE FROM queued_starts WHERE turn_id = ? AND failed_at IS NULL", turnId);
         if (deleted.rowsWritten === 0) return null;
-        const inserted = this.insertStart({ ...moved, updated_at: now }, turnId, queued.start, () => {
-          this.recordIssue(moved.session_id, queued.start.issue);
-          const { startedBy } = queued.start.input;
-          if (startedBy.kind !== "Trigger") return;
-          sql.exec(
-            "INSERT INTO session_trigger_origins (session_id, trigger_id, delivery_id) VALUES (?, ?, ?)",
-            moved.session_id,
-            startedBy.triggerId,
-            startedBy.deliveryId,
-          );
-        });
+        const inserted = this.insertStart({ ...moved, updated_at: now }, turnId, queued.start, () =>
+          this.recordIssue(moved.session_id, queued.start.issue),
+        );
         sql.exec("UPDATE turns SET offer_sent = 1 WHERE turn_id = ?", turnId);
         const prompt = this.fold(session.harness, inserted, true);
         for (const send of sends) {
@@ -3089,16 +3081,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     tenantId: string,
     input: NewSession,
     now: number,
-    record: (sessionId: string) => void,
+    record?: (sessionId: string) => void,
   ): Promise<SessionStarted<StartedSession>> {
     const admitted = await this.admitStart(tenantId, input, now);
     if (admitted.kind !== "Admitted") return admitted;
     const { start, placement } = admitted;
     if (placement.kind === "Refused") return { kind: "Unplaced", hosts: placement.hosts };
     const session = startRow(newId(), start, placement.host.hostId, newId(), now);
-    const turn = this.ctx.storage.transactionSync(() =>
-      this.insertStart(session, newId(), start, () => record(session.session_id)),
-    );
+    const turn = this.ctx.storage.transactionSync(() => this.insertStart(session, newId(), start, record));
     await this.offerAfter(tenantId, session, turn, placement.evict);
     return {
       kind: "Started",
@@ -3176,7 +3166,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     );
   }
 
-  private insertStart(session: SessionRow, turnId: string, start: AdmittedStart, record: () => void): TurnRow {
+  private insertStart(
+    session: SessionRow,
+    turnId: string,
+    start: AdmittedStart,
+    record?: (sessionId: string) => void,
+  ): TurnRow {
     const { input, tags } = start;
     this.insertNamedSession(session);
     if (input.start.spineItem !== undefined) {
@@ -3206,7 +3201,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
         input.startedBy.turnId,
       );
     }
-    record();
+    if (input.startedBy.kind === "Trigger") {
+      this.ctx.storage.sql.exec(
+        "INSERT INTO session_trigger_origins (session_id, trigger_id, delivery_id) VALUES (?, ?, ?)",
+        session.session_id,
+        input.startedBy.triggerId,
+        input.startedBy.deliveryId,
+      );
+    }
+    record?.(session.session_id);
     return this.newTurn(
       session,
       session.host_id,
@@ -4194,7 +4197,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private listQueued(tenantId: string, filter: SessionFilter, keyset: [number, string] | []): Session[] {
-    if (filter.hostId !== undefined || filter.triggerId !== undefined) return [];
+    if (filter.hostId !== undefined) return [];
     if (filter.state !== undefined && filter.state !== "Queued") return [];
     return this.ctx.storage.sql
       .exec<{ session_id: string }>(
@@ -4203,10 +4206,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
             (SELECT MAX(created_at) FROM queued_start_sends WHERE session_id = q.session_id), q.created_at) <= ?1)
         AND NOT EXISTS (SELECT 1 FROM json_each(?2) AS wanted
           WHERE wanted.value NOT IN (SELECT value FROM json_each(q.input, '$.tags')))
-        ${keyset.length === 0 ? "" : "AND (q.created_at, q.session_id) > (?4, ?5)"}
-        ORDER BY q.created_at, q.session_id LIMIT ?3`,
+        AND (?3 IS NULL OR json_extract(q.input, '$.input.startedBy.triggerId') = ?3)
+        ${keyset.length === 0 ? "" : "AND (q.created_at, q.session_id) > (?5, ?6)"}
+        ORDER BY q.created_at, q.session_id LIMIT ?4`,
         filter.lastTurnBefore ?? null,
         JSON.stringify(filter.tags ?? []),
+        filter.triggerId ?? null,
         filter.limit,
         ...keyset,
       )

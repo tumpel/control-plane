@@ -300,10 +300,10 @@ export class Tenant extends TenantRecallWebhooks {
     });
   }
 
-  private async resendDue(tenantId: string, now: number): Promise<boolean> {
+  private async resendDue(tenantId: string, now: number): Promise<void> {
     const storage = this.ctx.storage;
     const due = dueResends(storage, new Date(now).toISOString());
-    if (due.length === 0) return false;
+    if (due.length === 0) return;
     let hosts: Promise<TenantInput<"sendTurn">["hosts"]> | undefined;
     for (const resend of due) {
       if (pendingResend(storage, resend.turnId) === undefined) continue;
@@ -313,7 +313,6 @@ export class Tenant extends TenantRecallWebhooks {
         .then((records) => this.resend(tenantId, resend, records, now))
         .finally(() => takeResend(storage, resend.turnId));
     }
-    return true;
   }
 
   private async resend(

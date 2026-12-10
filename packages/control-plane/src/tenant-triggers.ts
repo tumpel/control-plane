@@ -414,7 +414,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       const sessionId = this.startedFor(trigger.triggerId, deliveryId);
       const delivered = source.lastRun.kind === "Ran" && source.lastRun.dueAt === deliveryId;
       if (sessionId === null && !delivered) return null;
-      this.scheduleClaim(trigger, deliveryId, now)();
+      this.scheduleClaim(trigger, deliveryId, now, false, false)();
       return sessionId === null ? { kind: "NotFound" } : { kind: "Repeated", sessionId };
     });
   }
@@ -461,18 +461,10 @@ export abstract class TenantTriggers extends TenantWebhooks {
       endpoint: apiOriginOf(this.env),
       start: { personaId: trigger.personaId, repository, model: trigger.model, prompt, tags },
     };
-    const record = (sessionId: string): void => {
-      this.ctx.storage.sql.exec(
-        "INSERT INTO session_trigger_origins (session_id, trigger_id, delivery_id) VALUES (?, ?, ?)",
-        sessionId,
-        origin.triggerId,
-        origin.deliveryId,
-      );
-    };
     const begun =
       trigger.source.kind === "Schedule"
         ? await this.startSession(tenantId, session, now, this.scheduleClaim(trigger, deliveryId, now))
-        : await this.begin(tenantId, { ...session, hosts: await this.hostRecords(tenantId) }, now, record);
+        : await this.begin(tenantId, { ...session, hosts: await this.hostRecords(tenantId) }, now);
     if (begun.kind === "NotFound") {
       const sessionId = this.startedFor(trigger.triggerId, deliveryId);
       return sessionId === null ? { kind: "NotFound" } : { kind: "Repeated", sessionId };
@@ -559,7 +551,13 @@ export abstract class TenantTriggers extends TenantWebhooks {
     return remove ? { kind: "Gone", refusal } : { kind: "Refused", refusal };
   }
 
-  private scheduleClaim(trigger: Trigger, deliveryId: string, now: number, remove = false): Claim {
+  private scheduleClaim(
+    trigger: Trigger,
+    deliveryId: string,
+    now: number,
+    remove = false,
+    writeLastRun = true,
+  ): Claim {
     const source = trigger.source.kind === "Schedule" ? trigger.source : null;
     if (source === null) throw new Error(`trigger ${trigger.triggerId} is not a schedule`);
     return () => {
@@ -574,13 +572,15 @@ export abstract class TenantTriggers extends TenantWebhooks {
         return null;
       }
       const db = this.db();
-      db.insert(triggerScheduleLastRuns)
-        .values({ triggerId: trigger.triggerId, dueAt: deliveryId, firedAt: now })
-        .onConflictDoUpdate({
-          target: triggerScheduleLastRuns.triggerId,
-          set: { dueAt: deliveryId, firedAt: now },
-        })
-        .run();
+      if (writeLastRun) {
+        db.insert(triggerScheduleLastRuns)
+          .values({ triggerId: trigger.triggerId, dueAt: deliveryId, firedAt: now })
+          .onConflictDoUpdate({
+            target: triggerScheduleLastRuns.triggerId,
+            set: { dueAt: deliveryId, firedAt: now },
+          })
+          .run();
+      }
       db.insert(triggerScheduleDues)
         .values({ triggerId: trigger.triggerId, dueAt: nextScheduleDue(source.when, now) })
         .run();

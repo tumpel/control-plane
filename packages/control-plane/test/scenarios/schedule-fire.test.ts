@@ -8,7 +8,6 @@ import {
   SessionSchema,
   TriggerSchema,
   TriggerStartRefusalSchema,
-  UpdateTriggerResultSchema,
 } from "@tumpel/schemas";
 import { z } from "zod";
 import { openSocket } from "./harness/server.ts";
@@ -182,7 +181,11 @@ test("a scheduled start queues on a full host and runs under its origin when cap
   await world.tick(MINUTE);
   assert.equal(await world.alarmStep(), true);
   assert.equal(host.holds("TurnOffer"), false);
-  const listed = await world.fetch(world.owner, "GET", "/v1/sessions?limit=50&state=Queued");
+  const listed = await world.fetch(
+    world.owner,
+    "GET",
+    `/v1/sessions?limit=50&state=Queued&triggerId=${created.trigger.triggerId}`,
+  );
   assert.equal(listed.status, 200);
   const [queued] = SessionSchema.array().parse(await listed.json());
   assert.ok(queued);
@@ -320,6 +323,7 @@ test("a Cron edit across a minute cannot pin its delivered due, and a stale due 
   assert.deepEqual(editedSource.state, { kind: "Armed", nextRunAt: nextDueAt });
   assert.deepEqual(editedSource.lastRun, { kind: "Ran", dueAt, firedAt: dueAt });
 
+  await world.tick(1_000);
   const sql = world.tenantSql();
   sql.exec("DELETE FROM trigger_schedule_dues WHERE trigger_id = ?", created.trigger.triggerId);
   sql.exec("INSERT INTO trigger_schedule_dues (trigger_id, due_at) VALUES (?, ?)", created.trigger.triggerId, dueAt);
@@ -330,10 +334,12 @@ test("a Cron edit across a minute cannot pin its delivered due, and a stale due 
     await world.call("getTrigger", { tenantId: TENANT_ID, triggerId: created.trigger.triggerId }),
   );
   assert.ok(trigger);
-  assert.deepEqual(ScheduleTriggerSourceSchema.parse(trigger.source).state, {
+  const replayedSource = ScheduleTriggerSourceSchema.parse(trigger.source);
+  assert.deepEqual(replayedSource.state, {
     kind: "Armed",
     nextRunAt: nextDueAt,
   });
+  assert.deepEqual(replayedSource.lastRun, editedSource.lastRun);
 });
 
 test("a trigger that changes source during an earlier fire does not abort the alarm", async (t) => {
@@ -342,60 +348,63 @@ test("a trigger that changes source during an earlier fire does not abort the al
   const host = await world.hostOnline("host-1");
   const personaId = await mcpPersona(world);
   const now = Date.now();
-  const firstDue = new Date(now + MINUTE).toISOString();
-  const secondDue = new Date(now + 2 * MINUTE).toISOString();
-  const make = async (name: string, at: string, prompt: string) => {
-    const { created } = CreateTriggerResultSchema.parse(
-      await world.call("createTrigger", {
-        tenantId: TENANT_ID,
-        trigger: {
-          name,
-          source: { kind: "Schedule", when: { kind: "At", at }, repository: "https://github.com/acme/app" },
-          personaId,
-          model: "opus",
-          prompt,
+  const { created: first } = CreateTriggerResultSchema.parse(
+    await world.call("createTrigger", {
+      tenantId: TENANT_ID,
+      trigger: {
+        name: "first-at",
+        source: {
+          kind: "Schedule",
+          when: { kind: "At", at: new Date(now + MINUTE).toISOString() },
+          repository: "https://github.com/acme/app",
         },
-        principalId: PRINCIPAL_ID,
-        now,
-      }),
-    );
-    assert.equal(created.kind, "Created");
-    if (created.kind !== "Created") throw new Error("the schedule did not arm");
-    return created.trigger;
-  };
-  await make("first-at", firstDue, "the first scheduled start");
-  const second = await make("second-at", secondDue, "the second scheduled start");
-  const operations = world.tenantOperations() as unknown as {
-    updateTrigger: (input: unknown) => Promise<unknown>;
-  };
-  const head = world.releases.head.bind(world.releases);
-  let edited = false;
-  world.releases.head = async (key) => {
-    if (!edited) {
-      edited = true;
-      const result = UpdateTriggerResultSchema.parse(
-        await operations.updateTrigger({
-          tenantId: TENANT_ID,
-          triggerId: second.triggerId,
-          patch: {
-            source: { kind: "GitHub", event: "status", conditions: [] },
-          },
-          principalId: PRINCIPAL_ID,
-          now: Date.now(),
-        }),
-      );
-      assert.equal(result.updated.kind, "Updated");
-    }
-    return head(key);
-  };
+        personaId,
+        model: "opus",
+        prompt: "the first scheduled start",
+      },
+      principalId: PRINCIPAL_ID,
+      now,
+    }),
+  );
+  assert.equal(first.kind, "Created");
+  const { created: second } = CreateTriggerResultSchema.parse(
+    await world.call("createTrigger", {
+      tenantId: TENANT_ID,
+      trigger: {
+        name: "second-at",
+        source: {
+          kind: "Schedule",
+          when: { kind: "At", at: new Date(now + 2 * MINUTE).toISOString() },
+          repository: "https://github.com/acme/app",
+        },
+        personaId,
+        model: "opus",
+        prompt: "the second scheduled start",
+      },
+      principalId: PRINCIPAL_ID,
+      now,
+    }),
+  );
+  assert.equal(second.kind, "Created");
+  if (first.kind !== "Created" || second.kind !== "Created") throw new Error("the schedules did not arm");
 
+  const held = world.releases.holdsGet("current.json");
   await world.tick(2 * MINUTE);
-  assert.equal(await world.alarmStep(), true);
-  assert.equal(edited, true);
+  const firing = world.alarmStep();
+  await held.reached;
+  const edited = await world.fetch(
+    world.owner,
+    "PATCH",
+    `/v1/triggers/${second.trigger.triggerId}`,
+    JSON.stringify({ source: { kind: "GitHub", event: "status", conditions: [] } }),
+  );
+  held.release();
+  assert.equal(edited.status, 200, await edited.clone().text());
+  assert.equal(await firing, true);
   assert.equal((await host.next("TurnOffer")).prompt, "the first scheduled start");
   assert.equal(host.holds("TurnOffer"), false);
   const { trigger } = GetTriggerResultSchema.parse(
-    await world.call("getTrigger", { tenantId: TENANT_ID, triggerId: second.triggerId }),
+    await world.call("getTrigger", { tenantId: TENANT_ID, triggerId: second.trigger.triggerId }),
   );
   assert.ok(trigger);
   assert.equal(trigger.source.kind, "GitHub");
