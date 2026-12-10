@@ -568,9 +568,9 @@ test("a handover stays out of config deletes and its name cannot become a config
   const named = {
     name: handover.name,
     source: {
-      kind: "Schedule" as const,
-      when: handover.source.when,
-      repository: handover.source.repository,
+      kind: "GitHub" as const,
+      event: "status" as const,
+      conditions: [],
     },
     personaName: "Default",
     model: handover.model,
