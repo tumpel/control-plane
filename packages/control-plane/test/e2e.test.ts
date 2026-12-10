@@ -281,7 +281,7 @@ test("a signed-in owner signs up, logs a device in, and is the same principal ov
     "For ImageNotReleased, tell the person.",
     "For CredentialExpired, ask the person to renew the credential.",
     "If no host can take the box now, the start returns a Queued session that runs once one can. If no host can ever take the box, the start is refused NoHostAvailable. Tell the person. For a send refused PoolExhausted, NoHostAvailable, HostDegraded or HostOffline, end the turn. A CapacityAvailable event wakes the session only if its active subscription lists CapacityAvailable. If the session has no such subscription, tell the person why the send was refused before ending the turn. Never retry the start or send in a loop.",
-    "Only an Owner creates a trigger that starts sessions. A session may create a trigger targeting itself with sessionId, which sends it one turn and then deletes itself.",
+    "Only an Owner creates a GitHub trigger that starts sessions. A session may create a trigger targeting itself with sessionId, which sends it one turn and then deletes itself.",
     "A Foreman waiting on a crew pull request creates targeted triggers after the pull request is pushed: one per thing it waits on, such as a status with context agent-review and state success, failure or error on the head sha,",
     "plus a pull_request trigger for synchronize and closed, so pushes, merge and close wake it too. Each trigger's prompt names the pull request and the {{field}} values the Foreman needs.",
     "It then reads the current state once with gh. It ends its turn and never polls.",
