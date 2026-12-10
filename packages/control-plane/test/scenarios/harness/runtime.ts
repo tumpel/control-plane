@@ -174,8 +174,15 @@ export class Storage {
   private readonly values: Map<string, unknown>;
   alarmAt: number | null;
 
-  constructor(copy?: StorageCopy) {
-    this.sql = new SqlStorage(copy === undefined ? new DatabaseSync(":memory:") : copiedDatabase(copy.sql));
+  constructor(seed?: StorageCopy | DatabaseSync) {
+    const copy = seed instanceof DatabaseSync ? undefined : seed;
+    this.sql = new SqlStorage(
+      seed instanceof DatabaseSync
+        ? seed
+        : copy === undefined
+          ? new DatabaseSync(":memory:")
+          : copiedDatabase(copy.sql),
+    );
     this.values = new Map(copy?.values);
     this.alarmAt = copy?.alarmAt ?? null;
   }

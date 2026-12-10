@@ -130,6 +130,8 @@ for (const [action, boxRetention] of [
     t.after(() => world.close());
     const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
     host.quiet();
+    const orphan = `${TENANT_ID}/packs/${"c".repeat(64)}`;
+    await world.store.put(orphan, "orphan pack");
     const { sessionId } = await world.startSession({ prompt: "waiting for a reset", tags: [], boxRetention });
     const first = host.takeOffer();
     await host.claims(first);
@@ -165,6 +167,11 @@ for (const [action, boxRetention] of [
     assert.equal(await world.alarmStep(), action === "stop" || action === "send");
     assert.equal(await world.alarmStep(), false);
     assert.equal(host.received("TurnOffer").length, 0);
+    if (action === "stop" && boxRetention === "Off") {
+      await world.tick(10 * MINUTE);
+      for (let steps = 0; await world.alarmStep(); steps += 1) assert.ok(steps < 10);
+      assert.equal(await world.store.head(orphan), null);
+    }
   });
 }
 

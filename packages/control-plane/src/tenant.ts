@@ -71,6 +71,7 @@ import {
   type SupervisorUpdates,
   supervisorUpdatesByHost,
 } from "./supervisor-updates";
+import { armTenantAlarm } from "./tenant-alarm.ts";
 import {
   serveTenantRequest,
   type TenantHandlers,
@@ -82,7 +83,7 @@ import {
 import { appendEvent, eventCursor, type ListEventsInput, type Listed, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, sealContext } from "./tenant-sessions";
-import { armAfterResendChange, type DueResend, dueResends, pendingResend, takeResend } from "./turn-resend.ts";
+import { type DueResend, dueResends, pendingResend, takeResend } from "./turn-resend.ts";
 import { type SavedCounter, UsageMeter } from "./usage-meter.ts";
 import { webhookSenderName } from "./webhook-sender.ts";
 
@@ -277,10 +278,10 @@ export class Tenant extends TenantRecallWebhooks {
     const now = Date.now();
     const cleanupAt = await this.cleanup.dueAt(storage);
     if (cleanupAt !== null && cleanupAt <= now) {
-      await armAfterResendChange(storage, null);
+      await armTenantAlarm(storage, null);
       await this.cleanup.step(this.ctx, this.env.STORE, tenantId, now);
     }
-    await this.armResendAlarm();
+    await this.armAlarm();
     if (resent) await this.finish();
   }
 
@@ -291,7 +292,7 @@ export class Tenant extends TenantRecallWebhooks {
     let hosts: Promise<TenantInput<"sendTurn">["hosts"]> | undefined;
     for (const resend of due) {
       if (pendingResend(storage, resend.turnId) === undefined) continue;
-      await this.armResendAlarm(resend.turnId);
+      await this.armAlarm(resend.turnId);
       hosts ??= this.hostRecords(tenantId);
       await hosts
         .then((records) => this.resend(tenantId, resend, records, now))
@@ -740,15 +741,23 @@ export class Tenant extends TenantRecallWebhooks {
       resumed: this.resumeSubscription(tenantId, subscriptionId, now),
     }),
     deleteSubscription: ({ subscriptionId, now }) => ({ deleted: this.deleteSubscription(subscriptionId, now) }),
-    createTrigger: ({ tenantId, trigger, principalId, now }) => ({
-      created: this.createTrigger(tenantId, trigger, principalId, now),
-    }),
+    createTrigger: async ({ tenantId, trigger, principalId, now }) => {
+      const created = this.createTrigger(tenantId, trigger, principalId, now);
+      if (created.kind === "Created") await this.armAlarm();
+      return { created };
+    },
     listTriggers: ({ tenantId }) => ({ triggers: this.listTriggers(tenantId) }),
     getTrigger: ({ tenantId, triggerId }) => ({ trigger: this.getTrigger(tenantId, triggerId) }),
-    updateTrigger: ({ tenantId, triggerId, patch, principalId, now }) => ({
-      updated: this.updateTrigger(tenantId, triggerId, patch, principalId, now),
-    }),
-    deleteTrigger: ({ triggerId }) => ({ deleted: this.deleteTrigger(triggerId) }),
+    updateTrigger: async ({ tenantId, triggerId, patch, principalId, now }) => {
+      const updated = this.updateTrigger(tenantId, triggerId, patch, principalId, now);
+      if (updated.kind === "Updated") await this.armAlarm();
+      return { updated };
+    },
+    deleteTrigger: async ({ triggerId }) => {
+      const deleted = this.deleteTrigger(triggerId);
+      if (deleted) await this.armAlarm();
+      return { deleted };
+    },
     triggerFired: async (input) => ({
       fired: await this.triggerFired(input, (trigger) =>
         checkStart({
@@ -1543,10 +1552,10 @@ export class Tenant extends TenantRecallWebhooks {
         this.unpin(write.harness);
         return;
       case "CreateTrigger":
-        this.writeConfigTrigger(null, write.trigger, write.principalId, now);
+        this.writeConfigTrigger(tenantId, null, write.trigger, write.principalId, now);
         return;
       case "UpdateTrigger":
-        this.writeConfigTrigger(write.triggerId, write.trigger, write.principalId, now);
+        this.writeConfigTrigger(tenantId, write.triggerId, write.trigger, write.principalId, now);
         return;
       case "DeleteTrigger":
         this.deleteTrigger(write.triggerId);
