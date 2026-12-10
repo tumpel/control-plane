@@ -8,7 +8,7 @@ import {
 } from "@tumpel/schemas";
 import { and, eq, gte, lte, ne, sql } from "drizzle-orm";
 import type { z } from "zod";
-import { decodeBase64 } from "./channel/protocol.ts";
+import { ANTIGRAVITY_GUEST_PROTOCOL, decodeBase64 } from "./channel/protocol.ts";
 import { randomToken, sha256Hex, TOKEN_PATTERN } from "./crypto";
 import { hostGuestProtocols, hosts as hostsTable } from "./db/central-schema.ts";
 import { centralDb } from "./db/client.ts";
@@ -234,7 +234,6 @@ export const enrolHost = async (env: Env, body: HostEnrol, now: number): Promise
 
 export type OfferSent = "Sent" | "Offline" | "Degraded";
 
-const ANTIGRAVITY_GUEST_PROTOCOL = 17;
 const antigravityGuestRange = and(
   gte(hostGuestProtocols.guestProtocolVersion, ANTIGRAVITY_GUEST_PROTOCOL),
   lte(hostGuestProtocols.guestProtocolOldest, ANTIGRAVITY_GUEST_PROTOCOL),

@@ -1908,7 +1908,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     if (session.state !== "Stopped") return null;
     const image = await this.imageAvailability(session.harness, session.harness_version, now);
-    const { hosts, usages, held } = await this.drainReads(tenantId, drain);
+    const { hosts: fleet, usages, held } = await this.drainReads(tenantId, drain);
+    const hosts = await this.harnessHosts(tenantId, session.harness, fleet, usages);
     const waits =
       queued === null
         ? this.turnRow(turnId)?.state === "Offered" && this.sessionRow(session.session_id)?.state === "Stopped"
@@ -2506,6 +2507,21 @@ export abstract class TenantSessions extends DurableObject<Env> {
       };
     });
     if (holds !== null) await this.host(hostId).welcome(holds, await this.welcomeOrders(hostId, holds));
+    const sent = this.ctx.storage.sql
+      .exec<{ turn_id: string }>(
+        `SELECT t.turn_id FROM turns t JOIN sessions s ON s.session_id = t.session_id
+        WHERE t.host_id = ? AND t.state = 'Offered' AND t.offer_sent = 1 AND s.harness = 'Antigravity'`,
+        hostId,
+      )
+      .toArray();
+    if (sent.length > 0 && !(await this.antigravityHost(hostId))) {
+      const detail = `host ${hostId} cannot run Antigravity on its current connection; update the supervisor and send the turn again`;
+      for (const { turn_id } of sent) {
+        const turn = this.turnRow(turn_id);
+        if (turn?.state === "Offered" && turn.host_id === hostId && turn.offer_sent === 1)
+          await this.failTurn(tenantId, turn_id, "HostUpdating", detail, iso(report.now));
+      }
+    }
     await this.dropTurns(tenantId, hostId, dropped, report.now);
     await this.offerHeld(tenantId, null);
   }
@@ -2873,17 +2889,24 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   protected async hostRecords(tenantId: string, harness?: string): Promise<HostRecord[]> {
     const reports = this.listHostUsage(tenantId);
-    const hosts = await listHosts(this.env, tenantId, harness);
-    if (harness !== "Antigravity") return withReportedHealth(hosts, reports);
-    const eligible = new Set(
+    const hosts = withReportedHealth(await listHosts(this.env, tenantId), reports);
+    return this.harnessHosts(tenantId, harness, hosts, reports);
+  }
+
+  private async harnessHosts(
+    tenantId: string,
+    harness: string | undefined,
+    hosts: HostRecord[],
+    reports: ReportedHostUsage[],
+  ): Promise<HostRecord[]> {
+    if (harness !== "Antigravity") return hosts;
+    const guests = new Set((await listHosts(this.env, tenantId, harness)).map(({ hostId }) => hostId));
+    const channels = new Set(
       reports
         .filter(({ channelProtocol }) => channelProtocol >= ANTIGRAVITY_CHANNEL_PROTOCOL)
         .map(({ hostId }) => hostId),
     );
-    return withReportedHealth(
-      hosts.filter(({ hostId }) => eligible.has(hostId)),
-      reports,
-    );
+    return hosts.filter(({ hostId }) => guests.has(hostId) && channels.has(hostId));
   }
 
   protected async antigravityHost(hostId: string): Promise<boolean> {
@@ -3069,8 +3092,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (unusable.length > 0) return { kind: "ConnectorDisconnected", names: unusable };
     const persona = this.boxSize(start.personaId);
     const box = { boxMemoryMib: persona.boxMemoryMib, boxDiskMib: persona.boxDiskMib };
-    const hosts = await this.hostRecords(tenantId, input.harness);
     const usages = this.listHostUsage(tenantId);
+    const fleet = withReportedHealth(await listHosts(this.env, tenantId), usages);
+    const hosts = await this.harnessHosts(tenantId, input.harness, fleet, usages);
     const placement = placeSession(hosts, usages, image.image, () => box, this.heldBoxes());
     const cause = placement.kind === "Refused" ? neverPlaceable(hosts, usages, image.image, box) : null;
     if (cause !== null) return { kind: "NeverPlaceable", cause };
@@ -3078,7 +3102,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return {
       kind: "Admitted",
       image: image.image,
-      hosts,
+      hosts: fleet,
       usages,
       placement,
       start: { input: rest, tags, box, boxRetention: start.boxRetention ?? persona.boxRetention },
@@ -4457,11 +4481,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return { kind: "Withdrawn" };
     const session = this.sessionRow(turn.session_id);
     if (session === null) return { kind: "Withdrawn" };
-    if (session.harness === "Antigravity" && !(await this.antigravityHost(hostId))) {
-      const detail = `host ${hostId} cannot run Antigravity on its current connection; update the supervisor and send the turn again`;
-      await this.failTurn(tenantId, turnId, "HostUpdating", detail, iso(now));
-      return { kind: "Withdrawn" };
-    }
+    if (session.harness === "Antigravity" && !(await this.antigravityHost(hostId))) return { kind: "Withdrawn" };
     const entry = catalogEntry(session.harness, session.harness_version);
     if (entry === undefined) {
       const detail = `the session runs ${session.harness} ${session.harness_version}, which left the harness catalog, so no image runs the turn; start a new session on a listed version`;

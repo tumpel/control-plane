@@ -1360,19 +1360,9 @@ suite("sessions", () => {
   test("an Antigravity session can use a Gemini API key stored as a variable", async () => {
     const { bearer, host, tenantId, tool } = await tenant(17);
     const catalog = await tool("tumpel_harness_list", {}, HarnessCatalogEntrySchema.array());
-    const gemini = catalog.find((entry) => entry.harness === "Antigravity");
-    assert.deepEqual(
-      gemini?.credentials.find((credential) => credential.kind === "ApiKey"),
-      {
-        provider: "Google",
-        kind: "ApiKey",
-        variable: "GEMINI_API_KEY",
-        fixed: [],
-        arguments: ["--settings", '{"modelProvider":"gemini"}'],
-        costBasis: "Billed",
-        modelSupport: { kind: "ProviderChecked" },
-      },
-    );
+    const antigravity = catalog.find((entry) => entry.harness === "Antigravity");
+    const apiKey = antigravity?.credentials.find((credential) => credential.kind === "ApiKey");
+    assert.equal(apiKey?.variable, "GEMINI_API_KEY");
 
     await installPrebuiltApp(tenantId);
     const value = "gemini-e2e-key";

@@ -23,6 +23,7 @@ export const DISK_FREE_CHANNEL_PROTOCOL = 44;
 export const SIZED_SETUP_CHANNEL_PROTOCOL = 45;
 export const TOOLS_CHANNEL_PROTOCOL = 49;
 export const ANTIGRAVITY_CHANNEL_PROTOCOL = 53;
+export const ANTIGRAVITY_GUEST_PROTOCOL = 17;
 export const CHANNEL_PROTOCOL_NEWEST = 50;
 const DISK_FREE = { diskAvailableMib: true, diskFloorMib: true } as const;
 export const HostEnvelopeBeforeDiskFreeSchema = z.discriminatedUnion("type", [

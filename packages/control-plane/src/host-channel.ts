@@ -191,12 +191,16 @@ export class HostChannel extends DurableObject<Env> {
     if (host.revoked === 1) return "Offline";
     const needed = control.CONTROL_MESSAGE_VERSIONS[message.type];
     const onlyOpen = message.type === "TurnOffer" || needed > ChannelProtocol.Oldest;
-    if (onlyOpen && this.openSocket() === undefined) return "Offline";
-    if (this.openSocket() === undefined) {
+    const initial = this.openSocket();
+    if (onlyOpen && initial === undefined) return "Offline";
+    if (initial === undefined) {
       await control.send({ phase: "Closed" }, message, this.context(null, host, null));
       return this.revokedMark() ? "Offline" : "Sent";
     }
-    const spoken = await control.prepare(message, this.context(null, host, null));
+    const spoken =
+      message.type === "ClaudeSetupBoxCode"
+        ? undefined
+        : await control.prepare(message, this.context(null, host, null));
     const open = this.openSocket();
     if (onlyOpen && open === undefined) return "Offline";
     if (open === undefined) {

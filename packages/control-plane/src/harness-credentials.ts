@@ -22,11 +22,19 @@ export const harnessCredentialOf = <T extends Member>(
   const provider = entry.credentialChoice === "ModelProvider" ? modelProvider(model) : null;
   for (const credential of entry.credentials) {
     if (provider !== null && credential.provider !== provider) continue;
+    const named = members.find(
+      ({ name, kind }) =>
+        name === credential.variable &&
+        (credential.kind === "CredentialFile" ? kind === "CredentialFile" : kind !== "CredentialFile"),
+    );
     const member =
-      members.find(({ name }) => name === credential.variable) ??
-      members.find(
-        (member) => member.kind === credential.kind && "provider" in member && member.provider === credential.provider,
-      );
+      credential.kind === "CredentialFile"
+        ? named
+        : (named ??
+          members.find(
+            (member) =>
+              member.kind === credential.kind && "provider" in member && member.provider === credential.provider,
+          ));
     if (member === undefined) continue;
     if (member.kind === "SubscriptionToken" && Date.parse(member.expiresAt) <= now) {
       return { kind: "Expired", name: member.name, expiresAt: member.expiresAt };
@@ -50,16 +58,17 @@ export const dispatchVariables = (
       credentialFile?: DispatchFile;
     }
   | CredentialRefusal => {
+  const environment = members.filter(({ kind }) => kind !== "CredentialFile");
   const match = harnessCredentialOf(entry, members, model, now);
   if (match === undefined) {
-    return { kind: "Ready", variables: members.map(({ name, value }) => ({ name, value })), arguments: [] };
+    return { kind: "Ready", variables: environment.map(({ name, value }) => ({ name, value })), arguments: [] };
   }
   if (match.kind === "Expired") return match;
   const { credential, member } = match;
   const taken = new Set(
     entry.credentials.flatMap(({ variable, fixed }) => [variable, ...fixed.map(({ name }) => name)]),
   );
-  const others = members
+  const others = environment
     .filter((each) => each !== member && !taken.has(each.name))
     .map(({ name, value }) => ({ name, value }));
   const variables = [...credential.fixed, ...others];
