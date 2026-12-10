@@ -212,6 +212,8 @@ export interface NewSession {
   start: SessionStart;
 }
 
+export type StartInput = Omit<NewSession, "hosts">;
+
 export type SessionFilter = z.infer<typeof SessionFilterSchema>;
 type SessionStartedBy = Session["startedBy"];
 type SessionTagsPatch = z.infer<typeof SessionTagsPatchSchema>;
@@ -755,7 +757,7 @@ const toTurn = (tenantId: string, row: TurnRow, image: TurnImage | null, stale: 
 type DrainReads = { hosts: HostRecord[]; usages: ReportedHostUsage[]; held: HeldBox[] };
 
 type AdmittedStart = {
-  input: Omit<NewSession, "hosts">;
+  input: StartInput;
   tags: string[];
   box: BoxSize;
   boxRetention: BoxRetention;
@@ -1982,9 +1984,17 @@ export abstract class TenantSessions extends DurableObject<Env> {
         const sends = this.queuedSends(session.session_id);
         const deleted = sql.exec("DELETE FROM queued_starts WHERE turn_id = ? AND failed_at IS NULL", turnId);
         if (deleted.rowsWritten === 0) return null;
-        const inserted = this.insertStart({ ...moved, updated_at: now }, turnId, queued.start, () =>
-          this.recordIssue(moved.session_id, queued.start.issue),
-        );
+        const inserted = this.insertStart({ ...moved, updated_at: now }, turnId, queued.start, () => {
+          this.recordIssue(moved.session_id, queued.start.issue);
+          const { startedBy } = queued.start.input;
+          if (startedBy.kind !== "Trigger") return;
+          sql.exec(
+            "INSERT INTO session_trigger_origins (session_id, trigger_id, delivery_id) VALUES (?, ?, ?)",
+            moved.session_id,
+            startedBy.triggerId,
+            startedBy.deliveryId,
+          );
+        });
         sql.exec("UPDATE turns SET offer_sent = 1 WHERE turn_id = ?", turnId);
         const prompt = this.fold(session.harness, inserted, true);
         for (const send of sends) {
@@ -3012,7 +3022,24 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  protected startSession(tenantId: string, input: NewSession, now: number): Promise<SessionStarted<StartedSession>> {
+  protected startSession(
+    tenantId: string,
+    input: NewSession,
+    now: number,
+  ): Promise<SessionStarted<StartedSession>>;
+  protected startSession(
+    tenantId: string,
+    input: StartInput,
+    now: number,
+    claim: Claim,
+  ): Promise<SessionStarted<StartedSession> | { kind: "NotFound" }>;
+  protected async startSession(
+    tenantId: string,
+    input: StartInput,
+    now: number,
+    claim: Claim | null = null,
+  ): Promise<SessionStarted<StartedSession> | { kind: "NotFound" }> {
+    if (claim !== null) return this.queueStart(tenantId, input, null, now, claim);
     return this.queueStart(tenantId, input, null, now);
   }
 
@@ -3030,7 +3057,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  private async admitStart(tenantId: string, input: NewSession, now: number): Promise<Admitted | StartNotAdmitted> {
+  private async admitStart(
+    tenantId: string,
+    input: StartInput & { hosts?: HostRecord[] },
+    now: number,
+  ): Promise<Admitted | StartNotAdmitted> {
     const { start } = input;
     const tags = this.startTags(input.startedBy, start.tags ?? []);
     if (tags.length > SESSION_TAG_LIMIT) return { kind: "TagsOverLimit", tagCount: tags.length };
@@ -3058,36 +3089,20 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  protected begin(
-    tenantId: string,
-    input: NewSession,
-    now: number,
-    record: (sessionId: string) => void,
-  ): Promise<SessionStarted<StartedSession>>;
   protected async begin(
     tenantId: string,
     input: NewSession,
     now: number,
     record: (sessionId: string) => void,
-    claim: Claim,
-  ): Promise<SessionStarted<StartedSession> | { kind: "NotFound" }>;
-  protected async begin(
-    tenantId: string,
-    input: NewSession,
-    now: number,
-    record: (sessionId: string) => void,
-    claim: Claim | null = null,
-  ): Promise<SessionStarted<StartedSession> | { kind: "NotFound" }> {
+  ): Promise<SessionStarted<StartedSession>> {
     const admitted = await this.admitStart(tenantId, input, now);
     if (admitted.kind !== "Admitted") return admitted;
     const { start, placement } = admitted;
     if (placement.kind === "Refused") return { kind: "Unplaced", hosts: placement.hosts };
     const session = startRow(newId(), start, placement.host.hostId, newId(), now);
-    const turn = this.ctx.storage.transactionSync(() => {
-      if (claim !== null && claim() !== null) return null;
-      return this.insertStart(session, newId(), start, () => record(session.session_id));
-    });
-    if (turn === null) return { kind: "NotFound" };
+    const turn = this.ctx.storage.transactionSync(() =>
+      this.insertStart(session, newId(), start, () => record(session.session_id)),
+    );
     await this.offerAfter(tenantId, session, turn, placement.evict);
     return {
       kind: "Started",
@@ -3098,25 +3113,44 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  private async queueStart(
+  private queueStart(
     tenantId: string,
-    input: NewSession,
+    input: StartInput,
     issue: IssueOfSession | null,
     now: number,
-  ): Promise<SessionStarted<StartedSession>> {
+  ): Promise<SessionStarted<StartedSession>>;
+  private queueStart(
+    tenantId: string,
+    input: StartInput,
+    issue: IssueOfSession | null,
+    now: number,
+    claim: Claim,
+  ): Promise<SessionStarted<StartedSession> | { kind: "NotFound" }>;
+  private async queueStart(
+    tenantId: string,
+    input: StartInput,
+    issue: IssueOfSession | null,
+    now: number,
+    claim: Claim | null = null,
+  ): Promise<SessionStarted<StartedSession> | { kind: "NotFound" }> {
     const admitted = await this.admitStart(tenantId, input, now);
     if (admitted.kind !== "Admitted") return admitted;
     const queued: QueuedStart = { ...admitted.start, boxId: newId(), issue };
     const sessionId = newId();
     const turnId = newId();
-    this.ctx.storage.sql.exec(
-      "INSERT INTO queued_starts (session_id, turn_id, input, box_disk_mib, created_at) VALUES (?, ?, ?, ?, ?)",
-      sessionId,
-      turnId,
-      JSON.stringify(queued),
-      queued.box.boxDiskMib,
-      now,
-    );
+    const inserted = this.ctx.storage.transactionSync(() => {
+      if (claim !== null && claim() !== null) return false;
+      this.ctx.storage.sql.exec(
+        "INSERT INTO queued_starts (session_id, turn_id, input, box_disk_mib, created_at) VALUES (?, ?, ?, ?, ?)",
+        sessionId,
+        turnId,
+        JSON.stringify(queued),
+        queued.box.boxDiskMib,
+        now,
+      );
+      return true;
+    });
+    if (!inserted) return { kind: "NotFound" };
     const { hosts, usages } = admitted;
     await this.offerHeld(tenantId, null, { reads: { hosts, usages, held: this.heldBoxes() }, refused: new Set() });
     const placed = this.turnRow(turnId);

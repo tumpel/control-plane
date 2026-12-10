@@ -277,7 +277,7 @@ export class Tenant extends TenantRecallWebhooks {
     await this.opened;
     const tenantId = this.tenantName();
     const now = Date.now();
-    const resent = await this.resendDue(tenantId, now);
+    await this.resendDue(tenantId, now);
     const storage = this.ctx.storage;
     await this.fireDueSchedules(tenantId, now, (trigger) => this.checkTriggerStart(tenantId, trigger, now));
     const cleanupAt = await this.cleanup.dueAt(storage);
@@ -286,7 +286,7 @@ export class Tenant extends TenantRecallWebhooks {
       await this.cleanup.step(this.ctx, this.env.STORE, tenantId, now);
     }
     await this.armAlarm();
-    if (resent) await this.finish();
+    await this.finish();
   }
 
   private checkTriggerStart(tenantId: string, trigger: Trigger, now: number): Outcome<HarnessCatalogEntry> {
