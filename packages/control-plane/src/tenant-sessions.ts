@@ -3058,7 +3058,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  protected async begin(
+  protected begin(
     tenantId: string,
     input: NewSession,
     now: number,

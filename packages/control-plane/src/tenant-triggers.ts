@@ -11,7 +11,7 @@ import {
   TriggerStartRefusalSchema,
   type UpdateTriggerResultSchema,
 } from "@tumpel/schemas";
-import { and, count, eq, lte, ne, type SQL } from "drizzle-orm";
+import { and, count, eq, lte, ne, type SQL, sql } from "drizzle-orm";
 import type { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
@@ -189,13 +189,57 @@ export abstract class TenantTriggers extends TenantWebhooks {
     return toTrigger(tenantId, row, target?.sessionId);
   }
 
+  protected pauseTrigger(tenantId: string, triggerId: string, now: number): Trigger | null {
+    return this.changeSchedule(tenantId, triggerId, now, true);
+  }
+
+  protected resumeTrigger(tenantId: string, triggerId: string, now: number): Trigger | null {
+    return this.changeSchedule(tenantId, triggerId, now, false);
+  }
+
+  private changeSchedule(tenantId: string, triggerId: string, now: number, pause: boolean): Trigger | null {
+    const current = this.getTrigger(tenantId, triggerId);
+    if (current === null) return null;
+    const { source } = current;
+    if (source.kind !== "Schedule") return current;
+    if ((pause && source.state.kind === "Paused") || (!pause && source.state.kind === "Armed")) return current;
+    const db = this.db();
+    const dueAt = pause ? null : nextScheduleDue(source.when, now);
+    this.ctx.storage.transactionSync(() => {
+      if (pause) {
+        db.delete(tenantSchema.triggerScheduleDues)
+          .where(eq(tenantSchema.triggerScheduleDues.triggerId, triggerId))
+          .run();
+        db.insert(tenantSchema.triggerSchedulePauses).values({ triggerId, pausedAt: now }).run();
+      } else {
+        db.delete(tenantSchema.triggerSchedulePauses)
+          .where(eq(tenantSchema.triggerSchedulePauses.triggerId, triggerId))
+          .run();
+        if (dueAt !== null) db.insert(tenantSchema.triggerScheduleDues).values({ triggerId, dueAt }).run();
+      }
+      db.update(tenantSchema.triggers)
+        .set({ updatedAt: sql`MAX(${now}, ${tenantSchema.triggers.updatedAt} + 1)` })
+        .where(eq(tenantSchema.triggers.triggerId, triggerId))
+        .run();
+    });
+    return this.presentTrigger(tenantId, triggerId);
+  }
+
   private db(): DurableDb<typeof tenantSchema> {
     return durableDb(this.ctx.storage, tenantSchema);
   }
 
   protected createTrigger(tenantId: string, create: TriggerCreate, principalId: string, now: number): Created {
     if (!this.personaHeld(create.personaId)) return { kind: "PersonaNotFound" };
-    const { sessionId } = create;
+    const { sessionId, handover } = create;
+    if (handover !== undefined) {
+      const held = this.db()
+        .select({ sessionId: sessions.sessionId })
+        .from(sessions)
+        .where(eq(sessions.sessionId, handover.sessionId))
+        .get();
+      if (held === undefined) return { kind: "NotFound" };
+    }
     if (sessionId !== undefined) {
       const refused = this.targetRefused(sessionId, create);
       if (refused !== null) return refused;
@@ -376,6 +420,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
             .select({ tag: sessionTags.tag })
             .from(sessionTags)
             .where(eq(sessionTags.sessionId, handover.sessionId))
+            .orderBy(sessionTags.tag)
             .all()
             .map((row) => row.tag);
     const prompt =

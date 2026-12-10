@@ -383,6 +383,7 @@ const TURN_WRITES: readonly (readonly [string, RegExp])[] = [
   ["DELETE", /^\/v1\/subscriptions\/[^/]+$/],
   ["POST", /^\/v1\/subscriptions\/[^/]+\/(?:pause|resume|complete)$/],
   ["POST", /^\/v1\/triggers(?:\/test)?$/],
+  ["POST", /^\/v1\/triggers\/[^/]+\/(?:pause|resume)$/],
   ["PATCH", /^\/v1\/triggers\/[^/]+$/],
   ["DELETE", /^\/v1\/triggers\/[^/]+$/],
   ["PUT", PERSONA_ROUTE],
