@@ -107,6 +107,8 @@ test("an alarm fires Cron, At and handover once each within the rows-written bou
   const handoverOrigin = origins.find((row) => row.trigger_id === handover.trigger.triggerId);
   assert.ok(cronOrigin);
   assert.ok(handoverOrigin);
+  await host.next("TurnOffer");
+  await host.next("TurnOffer");
   assert.equal(cronOrigin.delivery_id, dueAt);
   assert.equal(handoverOrigin.delivery_id, dueAt);
 
@@ -132,7 +134,6 @@ test("an alarm fires Cron, At and handover once each within the rows-written bou
     Number(sql.exec("SELECT COUNT(*) AS held FROM turns WHERE prompt = 'wake the running session'").one().held),
     1,
   );
-  assert.equal(host.received("TurnOffer").length, 2);
 
   const { trigger: cronAfter } = GetTriggerResultSchema.parse(
     await world.call("getTrigger", { tenantId: TENANT_ID, triggerId: cron.trigger.triggerId }),
@@ -155,7 +156,6 @@ test("an alarm fires Cron, At and handover once each within the rows-written bou
     sessions: Number(sql.exec("SELECT COUNT(*) AS held FROM sessions").one().held),
     turns: Number(sql.exec("SELECT COUNT(*) AS held FROM turns").one().held),
     origins: Number(sql.exec("SELECT COUNT(*) AS held FROM session_trigger_origins").one().held),
-    offers: host.received("TurnOffer").length,
   });
   const beforeReplay = counts();
   const replayWritten = world.tenantRowsWritten();
@@ -163,6 +163,7 @@ test("an alarm fires Cron, At and handover once each within the rows-written bou
   assert.equal(await world.alarmStep(), true);
   assert.equal(world.tenantRowsWritten() - replayWritten, 0);
   assert.deepEqual(counts(), beforeReplay);
+  assert.equal(host.holds("TurnOffer"), false);
 });
 
 test("a refused schedule records one refusal, advances Cron and writes nothing on a repeated alarm", async (t) => {
