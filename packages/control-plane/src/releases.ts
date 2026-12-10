@@ -1,6 +1,7 @@
 import { type HostArchitectureSchema, ReleaseManifestSchema } from "@tumpel/schemas";
 import type { z } from "zod";
 import type { BootImage } from "./channel/protocol.ts";
+import { sha256Hex } from "./crypto.ts";
 import { issues, type Problem } from "./http.ts";
 import type { Signer } from "./presign.ts";
 
@@ -89,6 +90,18 @@ export const readPublishedRelease = async (bucket: ReleaseBucket): Promise<Relea
   const parsed = parseRelease(stored);
   if (!parsed.ok) return { kind: "Unreadable", detail: parsed.detail };
   return { kind: "Published", manifest: parsed.manifest, stored };
+};
+
+export const readReleasePreview = async (bucket: ReleaseBucket, digest: string): Promise<ReleaseLookup> => {
+  const object = await bucket.get(`previews/${digest}.json`);
+  if (object === null) return { kind: "Unpublished" };
+  const stored = await object.text();
+  if ((await sha256Hex(stored)) !== digest)
+    return { kind: "Unreadable", detail: "the staged release does not match the requested digest" };
+  const parsed = parseRelease(stored);
+  return parsed.ok
+    ? { kind: "Published", manifest: parsed.manifest, stored }
+    : { kind: "Unreadable", detail: parsed.detail };
 };
 
 export const readRelease = async (bucket: ReleaseBucket, now: number): Promise<ReleaseLookup> => {
