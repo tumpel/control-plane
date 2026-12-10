@@ -66,7 +66,7 @@ export const dropRoute = async (
 ): Promise<void> => {
   await db
     .prepare(
-      `DELETE FROM trigger_routes WHERE trigger_id = ? AND tenant_id = ?${updatedAt === undefined ? "" : " AND updated_at = ?"}`,
+      `DELETE FROM trigger_routes WHERE trigger_id = ? AND tenant_id = ?${updatedAt === undefined ? "" : " AND updated_at <= ?"}`,
     )
     .bind(...(updatedAt === undefined ? [triggerId, tenantId] : [triggerId, tenantId, updatedAt]))
     .run();

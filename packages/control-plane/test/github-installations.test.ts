@@ -313,6 +313,12 @@ test("a stale route starts nothing its trigger rejects and is repaired, and an o
     await env.DB.prepare("SELECT event FROM trigger_routes WHERE trigger_id = ?").bind(trigger.triggerId).first(),
     { event: "status" },
   );
+  await dropRoute(env.DB, tenantId, trigger.triggerId, trigger.updatedAt + 1);
+  assert.equal(
+    await env.DB.prepare("SELECT event FROM trigger_routes WHERE trigger_id = ?").bind(trigger.triggerId).first(),
+    null,
+  );
+  await projectRoute(env.DB, trigger);
 });
 
 test("two trigger writes in one millisecond get increasing versions, so the older projection never replaces the newer route", async () => {
