@@ -1580,25 +1580,13 @@ suite("sessions", () => {
   });
 
   test("an older reconnect receives a setup discard in place of an Antigravity setup offer", async () => {
-    const { bearer, getJson, host } = await tenant(17, 50);
+    const { bearer, host } = await tenant(17, 50);
     const created = await postJson("/v1/secret-sets", { name: "Antigravity replay", secrets: [] }, bearer);
     assert.equal(created.status, 200);
     const { secretSetId } = SecretSetSchema.parse(await created.json());
     const started = await postJson("/v1/claude-setups", { secretSetId, harness: "Antigravity" }, bearer);
     assert.equal(started.status, 200, await started.clone().text());
     const offer = await host.next("ClaudeSetupBoxOffer");
-    const { claudeSetupId } = offer;
-    const url = `/v1/claude-setups/${claudeSetupId}`;
-    host.send({
-      type: "ClaudeSetupBoxUrl",
-      claudeSetupId,
-      signInUrl: "https://accounts.google.com/o/oauth2/auth?client_id=x",
-    });
-    const readSetup = () => getJson(url, ClaudeSetupSchema);
-    await until("Antigravity asking for its code", readSetup, (setup) => setup.status.state === "AwaitingCode");
-    const coded = await postJson(`${url}/code`, { code: "google-code" }, bearer);
-    assert.equal(coded.status, 200, await coded.clone().text());
-    await host.next("ClaudeSetupBoxCode");
 
     const carried = host.carried();
     const reconnect = await world.reconnect(host, {
@@ -1607,7 +1595,8 @@ suite("sessions", () => {
     });
     const withdrawn = await reconnect.next("ClaudeSetupBoxDiscard");
     assert.equal(reconnect.welcomedVersion(), 46);
-    assert.equal(withdrawn.claudeSetupId, claudeSetupId);
+    assert.equal(withdrawn.claudeSetupId, offer.claudeSetupId);
+    assert.equal(reconnect.received("ClaudeSetupBoxOffer").length, 0);
   });
 
   test("Antigravity uses a Gemini API key and withdraws an unacked offer on a channel downgrade", async () => {
