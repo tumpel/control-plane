@@ -3837,7 +3837,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (held !== undefined) return { kind: "NotStopped", state: "Archived" };
     await deleteTranscript(this.env.STORE, transcriptPrefix(tenantId, sessionId));
     const db = durableDb(this.ctx.storage, tenantSchema);
-    const triggerIds = this.ctx.storage.transactionSync(() => {
+    const deleted = this.ctx.storage.transactionSync(() => {
       const gone = db
         .delete(tenantSchema.triggers)
         .where(
@@ -3858,13 +3858,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
             ),
           ),
         )
-        .returning({ triggerId: tenantSchema.triggers.triggerId })
-        .all()
-        .map((deleted) => deleted.triggerId);
+        .returning({ triggerId: tenantSchema.triggers.triggerId, source: tenantSchema.triggers.source })
+        .all();
       sql.exec("DELETE FROM sessions WHERE session_id = ?", sessionId);
       return gone;
     });
-    if (triggerIds.length > 0) await this.armAlarm();
+    if (deleted.length > 0) await this.armAlarm();
+    const triggerIds = deleted.filter((gone) => gone.source !== "Schedule").map((gone) => gone.triggerId);
     return { kind: "Deleted", triggerIds };
   }
 

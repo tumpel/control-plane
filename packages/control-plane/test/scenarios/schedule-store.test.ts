@@ -149,32 +149,31 @@ test("a Cron schedule stores its next run in its time zone, arms the alarm at it
   assert.equal(world.tenantStorage(TENANT_ID).alarmAt, null);
 });
 
-test("a session's wake-ups take no targeted cap and leave room for a GitHub trigger on the same session", async (t) => {
+test("a session's wake-ups take no targeted cap in either direction and leave room for a GitHub trigger", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
   const personaId = await mcpPersona(world);
   const { session } = await startBox(world, host, personaId, "hold the work", "Warm");
   const now = Date.now();
-  const wakeUps: Trigger[] = [];
-  for (let count = 1; count <= SESSION_TARGET_CAP + 1; count += 1) {
-    const { created } = CreateTriggerResultSchema.parse(
+  const created = async (trigger: { name: string; source: unknown; sessionId?: string }) =>
+    CreateTriggerResultSchema.parse(
       await world.call("createTrigger", {
         tenantId: TENANT_ID,
-        trigger: {
-          name: `wake-${count}`,
-          source: { kind: "Schedule", when: { kind: "Cron", expression: "* * * * *", timeZone: "UTC" } },
-          personaId,
-          model: "opus",
-          prompt: "wake up and plan",
-          sessionId: session.sessionId,
-        },
+        trigger: { personaId, model: "opus", prompt: "wake up and plan", ...trigger },
         principalId: PRINCIPAL_ID,
-        now: now + count,
+        now: Date.now(),
       }),
-    );
-    assert.equal(created.kind, "Created");
-    wakeUps.push(created.trigger);
+    ).created;
+  const wakeUps: Trigger[] = [];
+  for (let count = 1; count <= SESSION_TARGET_CAP + 1; count += 1) {
+    const made = await created({
+      name: `wake-${count}`,
+      source: { kind: "Schedule", when: { kind: "Cron", expression: "* * * * *", timeZone: "UTC" } },
+      sessionId: session.sessionId,
+    });
+    assert.equal(made.kind, "Created");
+    wakeUps.push(made.trigger);
   }
   for (const wakeUp of wakeUps) {
     assert.equal(wakeUp.sessionId, session.sessionId);
@@ -203,11 +202,27 @@ test("a session's wake-ups take no targeted cap and leave room for a GitHub trig
   assert.equal(github.status, 200, await github.clone().text());
   const targeted = TriggerSchema.parse(await github.json());
   assert.equal(targeted.sessionId, session.sessionId);
+  const gitHubs = [targeted];
+  for (let count = 2; count <= SESSION_TARGET_CAP; count += 1) {
+    const made = await created(statusTrigger(`fill-${count}`, personaId, session.sessionId));
+    assert.equal(made.kind, "Created");
+    gitHubs.push(made.trigger);
+  }
+  const crowded = await created({
+    name: "wake-after-the-cap",
+    source: { kind: "Schedule", when: { kind: "Cron", expression: "* * * * *", timeZone: "UTC" } },
+    sessionId: session.sessionId,
+  });
+  assert.equal(crowded.kind, "Created");
+  if (crowded.kind === "Created") wakeUps.push(crowded.trigger);
+  const refused = await created(statusTrigger("over-cap", personaId, session.sessionId));
+  assert.equal(refused.kind, "LimitReached");
+  if (refused.kind === "LimitReached") assert.equal(refused.scope, "Session");
 
   const { triggers } = ListTriggersResultSchema.parse(await world.call("listTriggers", { tenantId: TENANT_ID }));
   assert.deepEqual(
     new Map(triggers.map((each) => [each.triggerId, each])),
-    new Map([...wakeUps, targeted].map((each) => [each.triggerId, each])),
+    new Map([...wakeUps, ...gitHubs].map((each) => [each.triggerId, each])),
   );
 });
 
@@ -258,7 +273,7 @@ test("an At handover arms at its time and a deleted session takes its handover t
     await world.call("deleteSession", { tenantId: TENANT_ID, sessionId: session.sessionId }),
   );
   assert.equal(deleted.kind, "Deleted");
-  assert.ok(deleted.triggerIds.includes(handover.triggerId));
+  assert.deepEqual(deleted.triggerIds, []);
   const { trigger: gone } = GetTriggerResultSchema.parse(
     await world.call("getTrigger", { tenantId: TENANT_ID, triggerId: handover.triggerId }),
   );

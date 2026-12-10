@@ -1,7 +1,4 @@
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { test } from "node:test";
 import { armTenantAlarm } from "../src/tenant-alarm.ts";
 import { migratedDatabase, Storage } from "./scenarios/harness/runtime.ts";
@@ -16,12 +13,7 @@ const LATER_DUE_AT = "2026-12-10T09:00:00Z";
 const arm = (storage: Storage, cleanupAt: number | null, sendingTurnId?: string): Promise<void> =>
   armTenantAlarm(storage as unknown as Parameters<typeof armTenantAlarm>[0], cleanupAt, sendingTurnId);
 
-const migrated = (): Storage => {
-  const seeded = migratedDatabase(MIGRATIONS);
-  const file = join(mkdtempSync(join(tmpdir(), "tenant-alarm-")), "tenant.sqlite");
-  seeded.exec(`VACUUM INTO '${file}'`);
-  return new Storage({ sql: file, values: [], alarmAt: null });
-};
+const migrated = (): Storage => new Storage(migratedDatabase(MIGRATIONS));
 
 const seeded = (): Storage => {
   const storage = migrated();

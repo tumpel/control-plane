@@ -46,6 +46,7 @@ const refusalOf = ({ problem }: Refused): TriggerStartRefusal => {
 type GitHubSource = Extract<TriggerCreate["source"], { kind: "GitHub" }>;
 type ScheduleSource = Extract<TriggerCreate["source"], { kind: "Schedule" }>;
 type StoredSchedule = Extract<Trigger["source"], { kind: "Schedule" }>;
+type PreviousSource = { kind: "GitHub" | "Connector" } | StoredSchedule;
 type ScheduleState = z.infer<typeof ScheduleStateSchema>;
 type ScheduleLastRun = z.infer<typeof ScheduleLastRunSchema>;
 
@@ -219,6 +220,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     if (session.personaId !== create.personaId || session.model !== create.model) {
       return { kind: "SessionMismatch", personaId: session.personaId, model: session.model };
     }
+    if (create.source.kind === "Schedule") return null;
     const held = (where: SQL | undefined): number =>
       db
         .select({ held: count() })
@@ -282,9 +284,27 @@ export abstract class TenantTriggers extends TenantWebhooks {
       this.insertTrigger(newId(), write, principalId, now);
       return;
     }
+    this.replaceTrigger(
+      triggerId,
+      write,
+      false,
+      this.previousSource(tenantId, triggerId, trigger.name),
+      principalId,
+      now,
+    );
+  }
+
+  private previousSource(tenantId: string, triggerId: string, name: string): PreviousSource {
+    const [stored] = this.ctx.storage.sql
+      .exec<{ source: string }>("SELECT source FROM triggers WHERE trigger_id = ?", triggerId)
+      .toArray();
+    if (stored === undefined) throw new Error(`trigger ${name} vanished during the apply`);
+    if (stored.source === "GitHub" || stored.source === "Connector") return { kind: stored.source };
     const current = this.getTrigger(tenantId, triggerId);
-    if (current === null) throw new Error(`trigger ${trigger.name} vanished during the apply`);
-    this.replaceTrigger(triggerId, write, false, current.source, principalId, now);
+    if (current === null || current.source.kind !== "Schedule") {
+      throw new Error(`trigger ${name} holds source ${stored.source}, which the apply cannot replace`);
+    }
+    return current.source;
   }
 
   protected async triggerFired(
@@ -446,7 +466,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     triggerId: string,
     trigger: TriggerCreate,
     metadataOnly: boolean,
-    previous: Trigger["source"],
+    previous: PreviousSource,
     principalId: string,
     now: number,
   ): void {
@@ -475,7 +495,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       this.writeConditions(triggerId, source.conditions);
       return;
     }
-    if (previous.kind === "GitHub") {
+    if (previous.kind !== "Schedule") {
       db.delete(tenantSchema.triggerGithubEvents)
         .where(eq(tenantSchema.triggerGithubEvents.triggerId, triggerId))
         .run();
@@ -486,21 +506,27 @@ export abstract class TenantTriggers extends TenantWebhooks {
 
   private clearScheduleRows(triggerId: string, previous: StoredSchedule): void {
     const db = this.db();
-    const { when } = previous;
-    if (when.kind === "Cron") {
+    if (previous.when.kind === "Cron") {
       db.delete(tenantSchema.triggerCronSchedules)
         .where(eq(tenantSchema.triggerCronSchedules.triggerId, triggerId))
         .run();
     } else {
       db.delete(tenantSchema.triggerAtSchedules).where(eq(tenantSchema.triggerAtSchedules.triggerId, triggerId)).run();
     }
-    db.delete(tenantSchema.triggerScheduleDues).where(eq(tenantSchema.triggerScheduleDues.triggerId, triggerId)).run();
-    db.delete(tenantSchema.triggerSchedulePauses)
-      .where(eq(tenantSchema.triggerSchedulePauses.triggerId, triggerId))
-      .run();
-    db.delete(tenantSchema.triggerStartRepositories)
-      .where(eq(tenantSchema.triggerStartRepositories.triggerId, triggerId))
-      .run();
+    if (previous.state.kind === "Armed") {
+      db.delete(tenantSchema.triggerScheduleDues)
+        .where(eq(tenantSchema.triggerScheduleDues.triggerId, triggerId))
+        .run();
+    } else {
+      db.delete(tenantSchema.triggerSchedulePauses)
+        .where(eq(tenantSchema.triggerSchedulePauses.triggerId, triggerId))
+        .run();
+    }
+    if (previous.repository !== undefined) {
+      db.delete(tenantSchema.triggerStartRepositories)
+        .where(eq(tenantSchema.triggerStartRepositories.triggerId, triggerId))
+        .run();
+    }
   }
 
   private writeScheduleRows(triggerId: string, source: ScheduleSource, now: number): void {
