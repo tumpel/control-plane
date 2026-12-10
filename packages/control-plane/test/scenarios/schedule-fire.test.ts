@@ -62,7 +62,7 @@ test("an alarm fires Cron, At and handover schedules once and a repeated alarm w
   const written = world.tenantRowsWritten() - before;
   assert.ok(written <= SCHEDULE_FIRE_ROWS, `three schedule fires wrote ${written} rows`);
 
-  const offers = [host.takeOffer(), host.takeOffer()];
+  const offers = [await host.next("TurnOffer"), await host.next("TurnOffer")];
   const started = await Promise.all(offers.map((offer) => world.session(offer.sessionId)));
   const plainStarted = started.find(
     (session) => session.startedBy.kind === "Trigger" && session.startedBy.triggerId === plain.triggerId,
