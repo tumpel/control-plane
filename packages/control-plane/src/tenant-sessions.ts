@@ -36,19 +36,20 @@ import type { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import { boundedTo, turnFailureDetail } from "./bounded-detail.ts";
 import { HOLDS_CHANNEL_PROTOCOL } from "./channel/control.ts";
-import type {
-  BootImage,
-  BoxHold,
-  BoxOrder,
-  DispatchConnector,
-  HostDiskFree,
-  HostMessage,
-  HostReportedHealth,
-  PersonaFileDownload,
-  PreparedOffer,
-  ReportedUsage,
-  SnapshotDownload,
-  StoredControlMessage,
+import {
+  type BootImage,
+  type BoxHold,
+  type BoxOrder,
+  CHANNEL_PROTOCOL_NEWEST,
+  type DispatchConnector,
+  type HostDiskFree,
+  type HostMessage,
+  type HostReportedHealth,
+  type PersonaFileDownload,
+  type PreparedOffer,
+  type ReportedUsage,
+  type SnapshotDownload,
+  type StoredControlMessage,
 } from "./channel/protocol.ts";
 import { compactorOf, successResultOf } from "./compact.ts";
 import { TURN_TOKEN_PURPOSE, turnToken } from "./connector-oauth.ts";
@@ -4753,7 +4754,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     if (message.type === "BoxSuspended" || message.type === "SuspendedDiskEvicted") {
       return refused(
-        `host ${hostId} sent ${message.type}, which this control plane does not handle; use channel protocol 50 or below`,
+        `host ${hostId} sent ${message.type}, which this control plane does not handle; use channel protocol ${CHANNEL_PROTOCOL_NEWEST} or below`,
       );
     }
     const offered = this.offeredTurn(hostId, message);
