@@ -6,7 +6,7 @@ import {
   type HostSchema,
   MintedEnrolmentTokenSchema,
 } from "@tumpel/schemas";
-import { and, eq, ne, sql } from "drizzle-orm";
+import { and, eq, gte, lte, ne, sql } from "drizzle-orm";
 import type { z } from "zod";
 import { decodeBase64 } from "./channel/protocol.ts";
 import { randomToken, sha256Hex, TOKEN_PATTERN } from "./crypto";
@@ -235,14 +235,23 @@ export const enrolHost = async (env: Env, body: HostEnrol, now: number): Promise
 export type OfferSent = "Sent" | "Offline" | "Degraded";
 
 const ANTIGRAVITY_GUEST_PROTOCOL = 17;
+const antigravityGuestRange = and(
+  gte(hostGuestProtocols.guestProtocolVersion, ANTIGRAVITY_GUEST_PROTOCOL),
+  lte(hostGuestProtocols.guestProtocolOldest, ANTIGRAVITY_GUEST_PROTOCOL),
+);
+
+export const supportsAntigravityGuest = async (db: D1Database, hostId: string): Promise<boolean> =>
+  (await centralDb(db)
+    .select({ hostId: hostGuestProtocols.hostId })
+    .from(hostGuestProtocols)
+    .where(and(eq(hostGuestProtocols.hostId, hostId), antigravityGuestRange))
+    .get()) !== undefined;
 
 export const listHosts = async (env: Pick<Env, "DB">, tenantId: string, harness?: string): Promise<HostEntry[]> => {
   const antigravity =
     harness === "Antigravity"
       ? sql`EXISTS (SELECT 1 FROM ${hostGuestProtocols}
-        WHERE ${hostGuestProtocols.hostId} = ${hostsTable.hostId}
-          AND ${hostGuestProtocols.guestProtocolVersion} >= ${ANTIGRAVITY_GUEST_PROTOCOL}
-          AND ${hostGuestProtocols.guestProtocolOldest} <= ${ANTIGRAVITY_GUEST_PROTOCOL})`
+        WHERE ${hostGuestProtocols.hostId} = ${hostsTable.hostId} AND ${antigravityGuestRange})`
       : undefined;
   const rows = await centralDb(env.DB)
     .select()

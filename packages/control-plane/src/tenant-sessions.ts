@@ -50,6 +50,7 @@ import type {
   SnapshotDownload,
   StoredControlMessage,
 } from "./channel/protocol.ts";
+import { ANTIGRAVITY_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
 import { compactorOf, successResultOf } from "./compact.ts";
 import { TURN_TOKEN_PURPOSE, turnToken } from "./connector-oauth.ts";
 import {
@@ -93,7 +94,15 @@ import {
 import { appKey, installationOn, installationsOf, storeBotUserId, storedApp } from "./github-store.ts";
 import { catalogEntry, GOAL_FOLDS, GOAL_TURN_CAP } from "./harness-catalog";
 import { type CredentialRefusal, dispatchVariables, harnessCredentialOf } from "./harness-credentials.ts";
-import { type HostEntry, type HostRecord, hostOf, listHosts, type OfferSent, withReportedHealth } from "./hosts";
+import {
+  type HostEntry,
+  type HostRecord,
+  hostOf,
+  listHosts,
+  type OfferSent,
+  supportsAntigravityGuest,
+  withReportedHealth,
+} from "./hosts";
 import { newId } from "./id.ts";
 import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
@@ -2863,7 +2872,25 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected async hostRecords(tenantId: string, harness?: string): Promise<HostRecord[]> {
-    return withReportedHealth(await listHosts(this.env, tenantId, harness), this.listHostUsage(tenantId));
+    const reports = this.listHostUsage(tenantId);
+    const hosts = await listHosts(this.env, tenantId, harness);
+    if (harness !== "Antigravity") return withReportedHealth(hosts, reports);
+    const eligible = new Set(
+      reports
+        .filter(({ channelProtocol }) => channelProtocol >= ANTIGRAVITY_CHANNEL_PROTOCOL)
+        .map(({ hostId }) => hostId),
+    );
+    return withReportedHealth(
+      hosts.filter(({ hostId }) => eligible.has(hostId)),
+      reports,
+    );
+  }
+
+  protected async antigravityHost(hostId: string): Promise<boolean> {
+    return (
+      (this.hostHeadroom(hostId)?.channel_protocol ?? 0) >= ANTIGRAVITY_CHANNEL_PROTOCOL &&
+      supportsAntigravityGuest(this.env.DB, hostId)
+    );
   }
 
   protected listHostUsage(tenantId: string): ReportedHostUsage[] {
@@ -4430,6 +4457,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return { kind: "Withdrawn" };
     const session = this.sessionRow(turn.session_id);
     if (session === null) return { kind: "Withdrawn" };
+    if (session.harness === "Antigravity" && !(await this.antigravityHost(hostId))) {
+      const detail = `host ${hostId} cannot run Antigravity on its current connection; update the supervisor and send the turn again`;
+      await this.failTurn(tenantId, turnId, "HostUpdating", detail, iso(now));
+      return { kind: "Withdrawn" };
+    }
     const entry = catalogEntry(session.harness, session.harness_version);
     if (entry === undefined) {
       const detail = `the session runs ${session.harness} ${session.harness_version}, which left the harness catalog, so no image runs the turn; start a new session on a listed version`;

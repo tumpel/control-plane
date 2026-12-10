@@ -566,6 +566,11 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
     };
     const live = row.state === "Starting" || row.state === "AwaitingCode" || row.state === "Minting";
     if (!live) return withdrawn;
+    if (row.harness === "Antigravity" && !(await this.antigravityHost(hostId))) {
+      const detail = `host ${hostId} cannot run Antigravity on its current connection; update the supervisor and start a new sign-in`;
+      await this.failClaudeSetup(row, "NoHostOnline", detail, now, false);
+      return withdrawn;
+    }
     if (stored.type === "ClaudeSetupBoxCode") {
       const [sealed] = this.ctx.storage.sql
         .exec<{ sealed_code: string | null }>(

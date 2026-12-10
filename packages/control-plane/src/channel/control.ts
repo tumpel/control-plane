@@ -1,5 +1,6 @@
 import { ChannelProtocol, CloseCode, StoredHostFrameSchema } from "@tumpel/schemas";
 import {
+  ANTIGRAVITY_CHANNEL_PROTOCOL,
   acked,
   arrival,
   type BoxHold,
@@ -176,6 +177,12 @@ export const prepare = async (stored: StoredControlMessage, context: ControlCont
 };
 
 const spokenAt = (message: ControlMessage, protocolVersion: number): SpokenMessage => {
+  if (protocolVersion < ANTIGRAVITY_CHANNEL_PROTOCOL) {
+    if (message.type === "TurnOffer" && message.harness === "Antigravity")
+      return { type: "TurnWithdrawn", turnId: message.turnId };
+    if (message.type === "ClaudeSetupBoxOffer" && message.harness === "Antigravity")
+      return { type: "ClaudeSetupBoxDiscard", claudeSetupId: message.claudeSetupId, boxId: message.boxId };
+  }
   if (message.type === "TurnOffer" && protocolVersion < TOOLS_CHANNEL_PROTOCOL) {
     const { tools: _unspoken, ...offer } = message;
     return offer;

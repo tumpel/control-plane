@@ -1260,8 +1260,8 @@ suite("sessions", () => {
     await until("the secret set holding the rewritten file", keys, (read) => read[0]?.expiresAt === refreshedAt);
   });
 
-  test("Antigravity sign-in asks for an update when the host only speaks guest protocol 16", async () => {
-    const { bearer, refused } = await tenant(16);
+  test("Antigravity sign-in asks for an update when the host supports guest protocol 17 but negotiates an older channel", async () => {
+    const { bearer, refused } = await tenant(17);
     const created = await postJson("/v1/secret-sets", { name: "Antigravity", secrets: [] }, bearer);
     assert.equal(created.status, 200);
     const { secretSetId } = SecretSetSchema.parse(await created.json());
