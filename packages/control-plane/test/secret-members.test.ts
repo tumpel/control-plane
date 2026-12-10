@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { keyPrefixMismatch, type MemberRow, planUpdate, storedKeys } from "../src/secret-members.ts";
+import {
+  ANTIGRAVITY_CREDENTIAL,
+  keyPrefixMismatch,
+  type MemberRow,
+  planUpdate,
+  storedKeys,
+} from "../src/secret-members.ts";
 
 const row = (fields: Partial<MemberRow> & Pick<MemberRow, "name" | "kind">): MemberRow => ({
   sealed: "sealed",
@@ -150,4 +156,16 @@ test("an ApiKey value matching its provider, a provider without a known prefix, 
     ),
     null,
   );
+});
+
+test("a tenant cannot copy a stored personal Antigravity sign-in into an environment variable", () => {
+  const stored = [row({ kind: "CredentialFile", name: ANTIGRAVITY_CREDENTIAL, provider: "Google" })];
+  const renamed = planUpdate(stored, [
+    {
+      kind: "Variable",
+      name: "OTHER_TOKEN",
+      previousName: ANTIGRAVITY_CREDENTIAL,
+    },
+  ]);
+  assert.equal(renamed.kind, "NoStoredValue");
 });

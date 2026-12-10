@@ -224,6 +224,7 @@ const connect = (
   resend: HostMessage[] = [],
   usage: Partial<HostUsage> = {},
   guestProtocolVersion?: number,
+  protocolVersion: number = ChannelProtocol.Oldest,
 ): Promise<HostSide> =>
   world.connect(
     id,
@@ -232,6 +233,7 @@ const connect = (
       boxCapacity,
       carried,
       resend,
+      protocolVersion,
       ...(guestProtocolVersion === undefined
         ? {}
         : { guestProtocol: { guestProtocolOldest: 9, guestProtocolVersion } }),
@@ -294,7 +296,7 @@ const placed = (packs: Record<string, string[]>): Placement[] =>
     digests.map((digest, index) => ({ digest, packDigest, offset: index * CHUNK_BYTES, length: CHUNK_BYTES })),
   );
 
-const tenant = async (guestProtocolVersion?: number) => {
+const tenant = async (guestProtocolVersion?: number, channelProtocolVersion?: number) => {
   tenants += 1;
   const email = `sessions-${tenants}@example.test`;
   const github = `${GITHUB_TOKEN_PREFIX}${tenants}`;
@@ -422,7 +424,16 @@ const tenant = async (guestProtocolVersion?: number) => {
   );
   const enrolled = await enrol();
   const hostId = enrolled.id;
-  const host = await connect(hostId, enrolled.key, undefined, undefined, undefined, undefined, guestProtocolVersion);
+  const host = await connect(
+    hostId,
+    enrolled.key,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    guestProtocolVersion,
+    channelProtocolVersion,
+  );
   await hostState(hostId, "Online");
 
   const completedTurn = async (prompt: string) => {
@@ -1281,7 +1292,18 @@ suite("sessions", () => {
   });
 
   test("an Antigravity sign-in stores antigravity-oauth-token, and a turn with an unlisted model gets it as a file", async () => {
-    const { bearer, host, hostId, tenantId, getJson, github, tool } = await tenant(17);
+    const { bearer, host, hostId, tenantId, getJson, github, tool } = await tenant(17, 53);
+    const peerEmail = `antigravity-peer-${tenantId}@example.test`;
+    const signedUp = await postJson("/v1/tenants", { name: "Antigravity peer" }, browser(peerEmail));
+    assert.equal(signedUp.status, 200);
+    const { principalId } = WhoamiSchema.parse(await signedUp.json()).principal;
+    world.db.sql.exec(
+      "INSERT INTO memberships (tenant_id, principal_id, role, created_at) VALUES (?, ?, 'Member', ?)",
+      tenantId,
+      principalId,
+      Date.now(),
+    );
+    const peerBearer = { authorization: `Bearer ${await connectorToken(tenantId, peerEmail)}` };
     const rows = () => world.rowsWritten({ tenantId, token: "" }) + world.db.sql.rowsWritten + world.hostRows(hostId);
     const credsFile = (bytes: number) =>
       JSON.stringify({ token: { access_token: "a".repeat(bytes), refresh_token: "fake-refresh" } });
@@ -1308,6 +1330,11 @@ suite("sessions", () => {
       const waiting = await until("the setup reading AwaitingCode", status, (s) => s.status.state === "AwaitingCode");
       assert.ok(waiting.status.state === "AwaitingCode");
       assert.equal(Date.parse(waiting.status.codeDueAt) - waiting.updatedAt, 300_000);
+      assert.equal((await call(`/v1/claude-setups/${claudeSetupId}`, { headers: peerBearer })).status, 404);
+      assert.equal(
+        (await postJson(`/v1/claude-setups/${claudeSetupId}/code`, { code: "peer-code" }, peerBearer)).status,
+        404,
+      );
       const coded = await postJson(`/v1/claude-setups/${claudeSetupId}/code`, { code: "google-code" }, bearer);
       assert.equal(coded.status, 200, await coded.clone().text());
       assert.equal((await host.next("ClaudeSetupBoxCode")).claudeSetupId, claudeSetupId);
@@ -1325,7 +1352,7 @@ suite("sessions", () => {
     const small = await signIn("Antigravity 1 KB", credsFile(1024));
     const value = credsFile(9 * 1024);
     const large = await signIn("Antigravity 9 KB", value);
-    assert.equal(small.written, 24);
+    assert.equal(small.written, 26);
     assert.equal(large.written, small.written, "a setup writes the same rows whatever the file size");
 
     const persona = await postJson(
@@ -1361,11 +1388,21 @@ suite("sessions", () => {
       (written) => written > 0,
     );
     await world.runtime.settle();
-    assert.equal(turnState(), 5, "the turn end, its write-back included, writes a fixed count");
+    assert.equal(turnState(), 6, "the turn end, its write-back included, writes a fixed count");
+    const peerStarted = await postJson("/v1/sessions", { ...start, model }, peerBearer);
+    assert.equal(peerStarted.status, 200, await peerStarted.clone().text());
+    const peerSession = StartedSessionSchema.parse(await peerStarted.json());
+    const peerOffer = await host.next("TurnOffer");
+    assert.equal(peerOffer.turnId, peerSession.turn.turnId);
+    assert.equal(peerOffer.credential.credentialFile, undefined);
+    assert.equal(
+      peerOffer.credential.variables.some(({ name }) => name === "ANTIGRAVITY_OAUTH_TOKEN"),
+      false,
+    );
   });
 
-  test("an Antigravity session can use a Gemini API key stored as a variable", async () => {
-    const { bearer, host, tenantId, tool } = await tenant(17);
+  test("Antigravity uses a Gemini API key and withdraws an unacked offer on a channel downgrade", async () => {
+    const { bearer, enrol, getJson, host, hostState, sessionStart, tenantId, tool } = await tenant(17, 53);
     const catalog = await tool("tumpel_harness_list", {}, HarnessCatalogEntrySchema.array());
     const antigravity = catalog.find((entry) => entry.harness === "Antigravity");
     const apiKey = antigravity?.credentials.find((credential) => credential.kind === "ApiKey");
@@ -1375,7 +1412,13 @@ suite("sessions", () => {
     const value = "gemini-e2e-key";
     const created = await postJson(
       "/v1/secret-sets",
-      { name: "Antigravity API key", secrets: [{ kind: "Variable", name: "GEMINI_API_KEY", value }] },
+      {
+        name: "Antigravity API key",
+        secrets: [
+          { kind: "Variable", name: "GEMINI_API_KEY", value },
+          { kind: "Variable", name: "GEMINI_OAUTH_CREDS_JSON", value: "legacy-oauth-file" },
+        ],
+      },
       bearer,
     );
     assert.equal(created.status, 200, await created.clone().text());
@@ -1387,11 +1430,25 @@ suite("sessions", () => {
     );
     assert.equal(persona.status, 200, await persona.clone().text());
     const { personaId } = PersonaSchema.parse(await persona.json());
-    const { turn } = await tool(
+    const legacy = await enrol("older-channel");
+    const legacyHost = await connect(legacy.id, legacy.key);
+    await hostState(legacy.id, "Online");
+    await host.reports({ memoryAvailableMib: 4095 });
+    const queued = await tool(
       "tumpel_session_start",
       { repository: "https://github.com/prebuilt/app", personaId, model: "flash", prompt: "hello" },
       StartedSessionSchema,
     );
+    assert.equal(queued.session.state, "Queued");
+    const claude = await tool(
+      "tumpel_session_start",
+      { ...(await sessionStart()), prompt: "existing harness" },
+      StartedSessionSchema,
+    );
+    assert.equal((await legacyHost.next("TurnOffer")).turnId, claude.turn.turnId);
+    assert.equal(host.holds("TurnOffer"), false);
+    await host.reports({ memoryAvailableMib: USAGE.memoryAvailableMib });
+    const { turn } = queued;
     const offer = await host.next("TurnOffer");
     assert.equal(offer.turnId, turn.turnId);
     assert.equal(offer.credential.secretSetId, secretSetId);
@@ -1404,6 +1461,25 @@ suite("sessions", () => {
     );
     assert.deepEqual(offer.credential.arguments, ["--settings", '{"modelProvider":"gemini"}']);
     assert.equal(offer.credential.credentialFile, undefined);
+    assert.equal(
+      offer.credential.variables.some(({ name }) => name === "GEMINI_OAUTH_CREDS_JSON"),
+      false,
+    );
+
+    const carried = host.carried();
+    const reconnect = await world.reconnect(host, {
+      protocolVersion: 50,
+      carried: { ...carried, received: carried.received - 1 },
+    });
+    const withdrawn = await reconnect.next("TurnWithdrawn");
+    assert.equal(reconnect.welcomedVersion(), 50);
+    assert.equal(withdrawn.turnId, offer.turnId);
+    const settled = await until(
+      "the downgraded host's offer to settle",
+      () => getJson(`/v1/turns/${turn.turnId}`, TurnSchema),
+      (read) => read.state === "Failed",
+    );
+    assert.equal(FailedTurnSchema.parse(settled).reason, "HostUpdating");
   });
 
   for (const secrets of [

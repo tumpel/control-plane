@@ -140,6 +140,7 @@ import {
   readRelease,
 } from "./releases";
 import {
+  ANTIGRAVITY_CREDENTIAL,
   type HeldMember,
   type MemberRow,
   resolveSecretUnion,
@@ -760,7 +761,9 @@ const toTurn = (tenantId: string, row: TurnRow, image: TurnImage | null, stale: 
     updatedAt: row.updated_at,
   });
 
-type DrainReads = { hosts: HostRecord[]; usages: ReportedHostUsage[]; held: HeldBox[] };
+type FleetHost = HostRecord & { antigravityGuest: boolean };
+
+type DrainReads = { hosts: FleetHost[]; usages: ReportedHostUsage[]; held: HeldBox[] };
 
 type AdmittedStart = {
   input: Omit<NewSession, "hosts">;
@@ -772,7 +775,7 @@ type AdmittedStart = {
 type Admitted = {
   kind: "Admitted";
   image: ImageAvailability;
-  hosts: HostRecord[];
+  hosts: FleetHost[];
   usages: ReportedHostUsage[];
   placement: Placement;
   start: AdmittedStart;
@@ -825,6 +828,11 @@ const DISPATCH_ATTEMPTS = 2;
 const newDrain = (): Drain => ({ reads: null, refused: new Set() });
 
 const undelivered = (host: string, sent: Exclude<OfferSent, "Sent">): [TurnFailureReason, string] => {
+  if (sent === "Incompatible")
+    return [
+      "HostUpdating",
+      `host ${host} cannot run Antigravity on its current connection; update the supervisor and send the turn again`,
+    ];
   if (sent === "Offline")
     return [
       "Undelivered",
@@ -1205,6 +1213,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
         head.turn_id,
       )
       .toArray();
+    const session = harness === "Antigravity" ? this.sessionRow(head.session_id) : null;
+    const owner = session === null ? undefined : this.antigravityPrincipal(session, head.turn_id);
     let at = 0;
     let kept = 0;
     let behind = head.turn_id;
@@ -1239,6 +1249,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .toArray();
       const turn = row === undefined ? null : this.turnRow(row.turn_id);
       if (turn === null) return null;
+      if (session !== null && owner !== undefined && owner !== this.antigravityPrincipal(session, turn.turn_id))
+        return null;
       behind = turn.turn_id;
       const fragment = this.fragmentPrompt(turn);
       if (fragment.kind === "Uncomposable") return null;
@@ -1439,7 +1451,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     sealed: string,
     expiresAt: string,
     now: number,
-  ): void {
+  ): number {
     const sql = this.ctx.storage.sql;
     const revision = this.secretSetRevision(secretSetId, now);
     for (const table of ["secret_expiries", "secret_credentials", "secret_values"]) {
@@ -1466,6 +1478,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       expiresAt,
     );
     sql.exec("UPDATE secret_sets SET updated_at = ? WHERE secret_set_id = ?", revision, secretSetId);
+    return revision;
   }
 
   private handoverHolder(
@@ -1537,15 +1550,54 @@ export abstract class TenantSessions extends DurableObject<Env> {
           .where(and(eq(expiries.secretSetId, secretSetId), eq(expiries.name, memberName)))
           .run();
       }
+      if (memberName === ANTIGRAVITY_CREDENTIAL)
+        this.ctx.storage.sql.exec(
+          "UPDATE antigravity_credential_owners SET member_updated_at = ? WHERE secret_set_id = ? AND member_updated_at = ?",
+          now,
+          secretSetId,
+          memberUpdatedAt,
+        );
       db.update(secretSets).set({ updatedAt: now }).where(eq(secretSets.secretSetId, secretSetId)).run();
     });
   }
 
-  protected async unsealMembers(rows: readonly HeldMember[]): Promise<SecretMember[]> {
+  private canUseAntigravityCredential(setId: string, revision: number, principalId: string): boolean {
+    return (
+      this.ctx.storage.sql
+        .exec(
+          "SELECT 1 FROM antigravity_credential_owners WHERE secret_set_id = ? AND member_updated_at = ? AND principal_id = ?",
+          setId,
+          revision,
+          principalId,
+        )
+        .toArray().length === 1
+    );
+  }
+
+  private antigravityPrincipal(session: SessionRow, turnId: string): string | undefined {
+    const trigger = this.ctx.storage.sql
+      .exec("SELECT 1 FROM session_trigger_origins WHERE session_id = ?", session.session_id)
+      .toArray();
+    if (trigger.length !== 0) return undefined;
+    const [stored] = this.ctx.storage.sql
+      .exec<{ caller: string }>("SELECT caller FROM turn_callers WHERE turn_id = ?", turnId)
+      .toArray();
+    const caller = this.resendCaller(turnId, session.session_id, session.principal_id, stored?.caller ?? null);
+    return caller.kind === "Person" && caller.principalId === session.principal_id ? caller.principalId : undefined;
+  }
+
+  protected async unsealMembers(rows: readonly HeldMember[], antigravityPrincipal?: string): Promise<SecretMember[]> {
     if (rows.length === 0) return [];
     const dataKey = await this.dataKey();
     const members: SecretMember[] = [];
     for (const { row, set } of rows) {
+      if (
+        row.name === ANTIGRAVITY_CREDENTIAL &&
+        (row.kind !== "CredentialFile" ||
+          antigravityPrincipal === undefined ||
+          !this.canUseAntigravityCredential(set.secretSetId, row.updated_at, antigravityPrincipal))
+      )
+        continue;
       const value = await unseal(dataKey, row.sealed, sealContext(set.secretSetId, row.name));
       members.push(toMember(row, value));
     }
@@ -1710,6 +1762,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
   ): Promise<"Requeued" | null> {
     const sent = await this.deliver(tenantId, session, turn, prompt);
     if (sent === null || sent === "Sent") return null;
+    if (sent === "Incompatible") {
+      await this.sendSettled(tenantId, turn.turn_id, session.host_id, sent);
+      return null;
+    }
     drain.refused.add(session.host_id);
     if (!this.requeue(turn.turn_id, session, previous)) return null;
     if (previous === "Stopped") await this.wakeDiskShort(tenantId, [session.box_disk_mib]);
@@ -1903,12 +1959,20 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const now = Date.now();
     if (session.state === "Idle") {
       if (drain.refused.has(session.host_id)) return null;
+      if (session.harness === "Antigravity") {
+        const { hosts, usages } = await this.drainReads(tenantId, drain);
+        const eligible = this.harnessHosts(session.harness, hosts, usages);
+        if (!eligible.some(({ hostId }) => hostId === session.host_id)) {
+          await this.sendSettled(tenantId, turnId, session.host_id, "Incompatible");
+          return null;
+        }
+      }
       return this.commitAttempt(tenantId, session, turnId, { kind: "Warm" }, drain, now);
     }
     if (session.state !== "Stopped") return null;
     const image = await this.imageAvailability(session.harness, session.harness_version, now);
     const { hosts: fleet, usages, held } = await this.drainReads(tenantId, drain);
-    const hosts = await this.harnessHosts(tenantId, session.harness, fleet, usages);
+    const hosts = this.harnessHosts(session.harness, fleet, usages);
     const waits =
       queued === null
         ? this.turnRow(turnId)?.state === "Offered" && this.sessionRow(session.session_id)?.state === "Stopped"
@@ -2889,23 +2953,17 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected async hostRecords(tenantId: string, harness?: string): Promise<HostRecord[]> {
     const reports = this.listHostUsage(tenantId);
     const hosts = withReportedHealth(await listHosts(this.env, tenantId), reports);
-    return this.harnessHosts(tenantId, harness, hosts, reports);
+    return this.harnessHosts(harness, hosts, reports);
   }
 
-  private async harnessHosts(
-    tenantId: string,
-    harness: string | undefined,
-    hosts: HostRecord[],
-    reports: ReportedHostUsage[],
-  ): Promise<HostRecord[]> {
+  private harnessHosts(harness: string | undefined, hosts: FleetHost[], reports: ReportedHostUsage[]): FleetHost[] {
     if (harness !== "Antigravity") return hosts;
-    const guests = new Set((await listHosts(this.env, tenantId, harness)).map(({ hostId }) => hostId));
     const channels = new Set(
       reports
         .filter(({ channelProtocol }) => channelProtocol >= ANTIGRAVITY_CHANNEL_PROTOCOL)
         .map(({ hostId }) => hostId),
     );
-    return hosts.filter(({ hostId }) => guests.has(hostId) && channels.has(hostId));
+    return hosts.filter(({ hostId, antigravityGuest }) => antigravityGuest && channels.has(hostId));
   }
 
   protected async antigravityHost(hostId: string): Promise<boolean> {
@@ -3093,7 +3151,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const box = { boxMemoryMib: persona.boxMemoryMib, boxDiskMib: persona.boxDiskMib };
     const usages = this.listHostUsage(tenantId);
     const fleet = withReportedHealth(await listHosts(this.env, tenantId), usages);
-    const hosts = await this.harnessHosts(tenantId, input.harness, fleet, usages);
+    const hosts = this.harnessHosts(input.harness, fleet, usages);
     const placement = placeSession(hosts, usages, image.image, () => box, this.heldBoxes());
     const cause = placement.kind === "Refused" ? neverPlaceable(hosts, usages, image.image, box) : null;
     if (cause !== null) return { kind: "NeverPlaceable", cause };
@@ -4543,7 +4601,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       );
       return { kind: "Withdrawn" };
     }
-    const members = await this.unsealMembers(union.members);
+    const principal = session.harness === "Antigravity" ? this.antigravityPrincipal(session, turnId) : undefined;
+    const members = await this.unsealMembers(union.members, principal);
     const dispatch = dispatchVariables(entry, members, session.model, now);
     const memberName = dispatch.kind === "Expired" ? dispatch.name : dispatch.memberName;
     const harnessHolder = union.members.find(({ row }) => row.name === memberName);

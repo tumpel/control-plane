@@ -232,7 +232,7 @@ export const enrolHost = async (env: Env, body: HostEnrol, now: number): Promise
   return { ok: true, value: host };
 };
 
-export type OfferSent = "Sent" | "Offline" | "Degraded";
+export type OfferSent = "Sent" | "Offline" | "Degraded" | "Incompatible";
 
 const antigravityGuestRange = and(
   gte(hostGuestProtocols.guestProtocolVersion, ANTIGRAVITY_GUEST_PROTOCOL),
@@ -246,18 +246,20 @@ export const supportsAntigravityGuest = async (db: D1Database, hostId: string): 
     .where(and(eq(hostGuestProtocols.hostId, hostId), antigravityGuestRange))
     .get()) !== undefined;
 
-export const listHosts = async (env: Pick<Env, "DB">, tenantId: string, harness?: string): Promise<HostEntry[]> => {
-  const antigravity =
-    harness === "Antigravity"
-      ? sql`EXISTS (SELECT 1 FROM ${hostGuestProtocols}
-        WHERE ${hostGuestProtocols.hostId} = ${hostsTable.hostId} AND ${antigravityGuestRange})`
-      : undefined;
+export const listHosts = async (env: Pick<Env, "DB">, tenantId: string) => {
   const rows = await centralDb(env.DB)
-    .select()
+    .select({
+      host: hostsTable,
+      antigravityGuest: sql<number>`EXISTS (SELECT 1 FROM ${hostGuestProtocols}
+        WHERE ${hostGuestProtocols.hostId} = ${hostsTable.hostId} AND ${antigravityGuestRange})`,
+    })
     .from(hostsTable)
-    .where(and(eq(hostsTable.tenantId, tenantId), antigravity))
+    .where(eq(hostsTable.tenantId, tenantId))
     .orderBy(hostsTable.createdAt);
-  return rows.map(toHost);
+  return rows.map(({ host, antigravityGuest }) => ({
+    ...toHost(host),
+    antigravityGuest: antigravityGuest === 1,
+  }));
 };
 
 const stateOf = (host: HostEntry, usage: { present: boolean } | undefined): HostEntry["state"] => {
@@ -275,10 +277,10 @@ export const hostOf = async (db: D1Database, tenantId: string, hostId: string): 
   return row === undefined ? null : toHost(row);
 };
 
-export const withReportedHealth = (
-  hosts: HostEntry[],
+export const withReportedHealth = <T extends HostEntry>(
+  hosts: T[],
   reports: { hostId: string; reportedHealth: HostRecord["reportedHealth"]; present: boolean }[],
-): HostRecord[] => {
+): (T & HostRecord)[] => {
   const byHost = new Map(reports.map((report) => [report.hostId, report]));
   return hosts.map((host) => {
     const report = byHost.get(host.hostId);

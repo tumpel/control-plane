@@ -13,6 +13,8 @@ import { REPOSITORY_TOKEN } from "./github.ts";
 import { issues, type Problem } from "./http.ts";
 import type { TenantResult } from "./tenant-api.ts";
 
+export const ANTIGRAVITY_CREDENTIAL = "ANTIGRAVITY_OAUTH_TOKEN";
+
 export type MemberRow = {
   name: string;
   kind: string;
@@ -89,6 +91,8 @@ export const planUpdate = (stored: readonly MemberRow[], updates: readonly Membe
       continue;
     }
     const source = update.previousName ?? update.name;
+    if (source === ANTIGRAVITY_CREDENTIAL && (update.name !== source || update.kind !== "CredentialFile"))
+      return { kind: "NoStoredValue", name: update.name, source };
     const from = stored.find((row) => row.name === source);
     if (from === undefined) return { kind: "NoStoredValue", name: update.name, source };
     if (isRepositoryToken(update)) {
