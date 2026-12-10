@@ -691,8 +691,8 @@ export class Tenant extends TenantRecallWebhooks {
     writeClaudeSetupToken: async ({ tenantId, claudeSetupId, credential, token, tokenExpiresAt, now }) => ({
       stored: await this.writeClaudeSetupToken(tenantId, claudeSetupId, credential, token, tokenExpiresAt, now),
     }),
-    prepareClaudeSetup: async ({ tenantId, stored, hostId, antigravityEligible, now }) => ({
-      prepared: await this.prepareClaudeSetup(tenantId, stored, hostId, antigravityEligible, now),
+    prepareClaudeSetup: async ({ tenantId, stored, hostId, now }) => ({
+      prepared: await this.prepareClaudeSetup(tenantId, stored, hostId, now),
     }),
     listPrebuilds: ({ tenantId, repository }) => ({ prebuilds: this.listPrebuilds(tenantId, repository) }),
     listLatestPrebuilds: ({ tenantId }) => ({ prebuilds: this.listLatestPrebuilds(tenantId) }),

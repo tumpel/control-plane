@@ -448,18 +448,6 @@ export const serveTenantRequest = async (
     };
   }
   if (!known(operation)) return { refusal: "TenantOperationUnknown", operation };
-  if (tenantApiVersion < TenantApiProtocol.Version && operation === "startClaudeSetup") {
-    const parsed = StartClaudeSetupInputSchema.extend({
-      input: StartClaudeSetupInputSchema.shape.input.strip(),
-    }).safeParse(input);
-    return parsed.success ? run(handlers, operation, parsed.data) : invalid(operation, parsed.error);
-  }
-  if (tenantApiVersion < TenantApiProtocol.Version && operation === "prepareClaudeSetup") {
-    const parsed = PrepareClaudeSetupInputSchema.omit({ antigravityEligible: true }).safeParse(input);
-    return parsed.success
-      ? run(handlers, operation, { ...parsed.data, antigravityEligible: false })
-      : invalid(operation, parsed.error);
-  }
   return run(handlers, operation, input);
 };
 

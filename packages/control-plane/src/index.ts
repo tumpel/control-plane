@@ -216,7 +216,7 @@ import { handlePushSubscriptions } from "./push-subscriptions.ts";
 import { admitCaller, limitRefused, type RateLimit, rateLimited } from "./rate-limit.ts";
 import { handleRecallWebhook, isRecallWebhook } from "./recall-webhooks.ts";
 import { noticeRelease } from "./release-notices.ts";
-import { readRelease, readReleasePreview } from "./releases";
+import { readRelease } from "./releases";
 import {
   keyPrefixMismatch,
   type PersonaSecretFields,
@@ -1397,18 +1397,8 @@ const unreadableRelease = (detail: string): Response =>
     fix: "Publish a release with the release workflow, then try again",
   });
 
-const handleCurrentRelease = async (_request: Request, url: URL, env: Env): Promise<Response> => {
-  const preview = url.searchParams.get("preview");
-  if (preview !== null && !/^[a-f0-9]{64}$/.test(preview)) {
-    return problem(400, {
-      code: "InvalidRequest",
-      title: "Invalid release preview digest",
-      detail: "The preview parameter needs a SHA-256 digest",
-      fix: "Use the digest of the staged release manifest",
-    });
-  }
-  const release =
-    preview === null ? await readRelease(env.RELEASES, Date.now()) : await readReleasePreview(env.RELEASES, preview);
+const handleCurrentRelease = async (_request: Request, _url: URL, env: Env): Promise<Response> => {
+  const release = await readRelease(env.RELEASES, Date.now());
   if (release.kind === "Unpublished") return noRelease();
   if (release.kind === "Unreadable") return unreadableRelease(release.detail);
   return storedJson(release.stored);

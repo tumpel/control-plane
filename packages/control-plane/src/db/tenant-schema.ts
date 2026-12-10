@@ -12,15 +12,6 @@ import {
   uniqueIndex,
 } from "drizzle-orm/sqlite-core";
 
-export const antigravityCredentialOwners = sqliteTable("antigravity_credential_owners", {
-  secretSetId: text("secret_set_id")
-    .notNull()
-    .primaryKey()
-    .references((): AnySQLiteColumn => secretSets.secretSetId, { onDelete: "cascade" }),
-  principalId: text("principal_id").notNull(),
-  memberUpdatedAt: integer("member_updated_at").notNull(),
-});
-
 export const claudeSetupWaits = sqliteTable("claude_setup_waits", {
   claudeSetupId: text("claude_setup_id")
     .primaryKey()

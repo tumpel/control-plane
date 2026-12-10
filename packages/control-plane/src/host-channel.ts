@@ -191,16 +191,12 @@ export class HostChannel extends DurableObject<Env> {
     if (host.revoked === 1) return "Offline";
     const needed = control.CONTROL_MESSAGE_VERSIONS[message.type];
     const onlyOpen = message.type === "TurnOffer" || needed > ChannelProtocol.Oldest;
-    const initial = this.openSocket();
-    if (onlyOpen && initial === undefined) return "Offline";
-    if (initial === undefined) {
+    if (onlyOpen && this.openSocket() === undefined) return "Offline";
+    if (this.openSocket() === undefined) {
       await control.send({ phase: "Closed" }, message, this.context(null, host, null));
       return this.revokedMark() ? "Offline" : "Sent";
     }
-    const spoken =
-      message.type === "ClaudeSetupBoxCode" || message.type === "ClaudeSetupBoxOffer"
-        ? undefined
-        : await control.prepare(message, this.context(null, host, null));
+    const spoken = await control.prepare(message, this.context(null, host, null));
     const open = this.openSocket();
     if (onlyOpen && open === undefined) return "Offline";
     if (open === undefined) {
@@ -648,16 +644,11 @@ export class HostChannel extends DurableObject<Env> {
         return prepared;
       },
       prepareClaudeSetup: async (stored) => {
-        if (socket === null) throw new Error("sign-in preparation requires the receiving socket");
         const tenantId = await this.tenantOf(host.host_id);
-        const connection = this.attachment(socket).connection;
-        const antigravityEligible =
-          (connection.phase === "Open" || connection.phase === "Welcoming") && connection.antigravity === true;
         const { prepared } = await tenantApi(this.env.TENANT, tenantId).call("prepareClaudeSetup", {
           tenantId,
           stored,
           hostId: host.host_id,
-          antigravityEligible,
           now: Date.now(),
         });
         return prepared;

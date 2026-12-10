@@ -3,7 +3,6 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { ChannelProtocol, ProblemSchema } from "@tumpel/schemas";
 import { createTestHarness, type TestHarness } from "wrangler";
-import { sha256Hex } from "../src/crypto.ts";
 import { bootArchitectures, bootFor, parseRelease, type ReleaseManifest } from "../src/releases.ts";
 
 const R2_STUB_ORIGIN = "https://r2.example.test";
@@ -68,10 +67,7 @@ const RELEASE: ReleaseManifest = {
   ],
 };
 
-type Bucket = {
-  put(key: string, value: string): Promise<unknown>;
-  get(key: string): Promise<{ text(): Promise<string> } | null>;
-};
+type Bucket = { put(key: string, value: string): Promise<unknown> };
 
 let server: TestHarness;
 let origin: string;
@@ -186,25 +182,6 @@ test("with no current.json the release reads NoRelease, a malformed one ReleaseU
     /release 0\.2\.0 carries supervisors for Amd64, not Arm64/,
   );
   assert.equal((await get("/v1/releases/supervisor/Sparc")).status, 400);
-});
-
-test("the serving Worker validates an Antigravity preview without making it current", async () => {
-  const { RELEASES } = await server.getWorker<{ RELEASES: Bucket }>().getEnv();
-  const current = JSON.stringify(RELEASE);
-  await RELEASES.put("current.json", current);
-  const preview = JSON.stringify({
-    ...RELEASE,
-    harnessLayers: RELEASE.harnessLayers.map((layer) => ({ ...layer, harness: "Antigravity" })),
-  });
-  const digest = await sha256Hex(preview);
-  await RELEASES.put(`previews/${digest}.json`, preview);
-  const response = await get(`/v1/releases/current?preview=${digest}`);
-  assert.equal(response.status, 200);
-  assert.equal(await response.text(), preview);
-  assert.equal(await (await RELEASES.get("current.json"))?.text(), current);
-  await RELEASES.put(`previews/${digest}.json`, current);
-  const changed = await get(`/v1/releases/current?preview=${digest}`);
-  assert.equal(changed.status, 503);
 });
 
 test("the CLI download redirects to the download URL the current release stores for the architecture's CLI", async () => {

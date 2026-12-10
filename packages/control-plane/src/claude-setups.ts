@@ -7,6 +7,7 @@ import {
 } from "@tumpel/schemas";
 import { SETUP_CREDENTIALS } from "./claude-setup";
 import { pinnedEntry } from "./harness-catalog";
+import { listHostRecords } from "./hosts";
 import { issues, json, parseBody, problem } from "./http";
 import type { Caller } from "./identity";
 import type { Env } from "./index";
@@ -53,14 +54,6 @@ const start = async (request: Request, url: URL, env: Env, caller: Caller): Prom
   if (!body.ok) return body.response;
   const tenant = tenantApi(env.TENANT, caller.tenantId);
   const harness = body.value.harness ?? "ClaudeCode";
-  if (harness === "Antigravity" && caller.origin.kind !== "Person") {
-    return problem(403, {
-      code: "Forbidden",
-      title: "Antigravity needs a personal sign-in",
-      detail: "A running turn cannot start Google sign-in for a person",
-      fix: "Sign in from the dashboard or CLI as the Google account holder",
-    });
-  }
   const { name, provider } = SETUP_CREDENTIALS[harness];
   const entry = pinnedEntry((await tenant.call("listPins", {})).pins, harness);
   if (entry === undefined) {
@@ -72,6 +65,7 @@ const start = async (request: Request, url: URL, env: Env, caller: Caller): Prom
     });
   }
   const now = Date.now();
+  const hosts = await listHostRecords(env, caller.tenantId);
   const { started } = await tenant.call("startClaudeSetup", {
     tenantId: caller.tenantId,
     input: {
@@ -79,6 +73,7 @@ const start = async (request: Request, url: URL, env: Env, caller: Caller): Prom
       secretSetId: body.value.secretSetId,
       harness,
       harnessVersion: entry.harnessVersion,
+      hosts,
       endpoint: url.origin,
     },
     now,
@@ -126,9 +121,6 @@ const start = async (request: Request, url: URL, env: Env, caller: Caller): Prom
   });
 };
 
-const canReadSetup = (setup: { harness: string; principalId: string }, caller: Caller): boolean =>
-  setup.harness !== "Antigravity" || (caller.origin.kind === "Person" && setup.principalId === caller.principalId);
-
 const list = async (url: URL, env: Env, caller: Caller): Promise<Response> => {
   const query = ClaudeSetupListQuerySchema.safeParse(Object.fromEntries(url.searchParams));
   if (!query.success) {
@@ -144,7 +136,7 @@ const list = async (url: URL, env: Env, caller: Caller): Promise<Response> => {
     secretSetId: query.data.secretSetId,
     now: Date.now(),
   });
-  return json(setups.filter((setup) => canReadSetup(setup, caller)));
+  return json(setups);
 };
 
 const writeToken = async (request: Request, env: Env, claudeSetupId: string): Promise<Response> => {
@@ -205,13 +197,14 @@ export const handleClaudeSetups = async (
   if (!path.success) return setupNotFound(raw);
   const { claudeSetupId } = path.data;
   const tenant = tenantApi(env.TENANT, caller.tenantId);
-  const { setup } = await tenant.call("getClaudeSetup", {
-    tenantId: caller.tenantId,
-    claudeSetupId,
-    now: Date.now(),
-  });
-  if (setup === null || !canReadSetup(setup, caller)) return setupNotFound(claudeSetupId);
-  if (tail === undefined) return json(setup);
+  if (tail === undefined) {
+    const { setup } = await tenant.call("getClaudeSetup", {
+      tenantId: caller.tenantId,
+      claudeSetupId,
+      now: Date.now(),
+    });
+    return setup === null ? setupNotFound(claudeSetupId) : json(setup);
+  }
   const body = await parseBody(request, ClaudeSetupCodeSubmitSchema, "claudeSetups.submitCode");
   if (!body.ok) return body.response;
   const { coded } = await tenant.call("submitClaudeSetupCode", {

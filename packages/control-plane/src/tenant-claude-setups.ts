@@ -42,7 +42,6 @@ import { signerOf } from "./presign";
 import { bootFor, bootImage, readRelease } from "./releases";
 import { why } from "./sessions.ts";
 import { settingsOf } from "./settings";
-import type { TenantInput } from "./tenant-api.ts";
 import { TenantPrebuilds } from "./tenant-prebuilds";
 import { type HostReply, sealContext, type TenantHostMessage } from "./tenant-sessions";
 
@@ -52,6 +51,15 @@ const BOX_TOKEN_PURPOSE = "tumpel-claude-setup-box-token-v1";
 const CLAUDE_SETUP_SELECT = `SELECT claude_setup_id, principal_id, secret_set_id, host_id, box_id, harness, harness_version, endpoint, state,
   phase_due_at, sign_in_url, user_code, reason, detail, expires_at, ended_at, created_at, updated_at, box_memory_mib, box_disk_mib
   FROM claude_setups`;
+
+export interface NewClaudeSetup {
+  principalId: string;
+  secretSetId: string;
+  harness: ClaudeSetupHarness;
+  harnessVersion: string;
+  hosts: HostRecord[];
+  endpoint: string;
+}
 
 export type ClaudeSetupStarted =
   | { kind: "Started"; setup: ClaudeSetup }
@@ -126,11 +134,7 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
     return row?.name ?? null;
   }
 
-  protected async startClaudeSetup(
-    tenantId: string,
-    input: TenantInput<"startClaudeSetup">["input"],
-    now: number,
-  ): Promise<ClaudeSetupStarted> {
+  protected async startClaudeSetup(tenantId: string, input: NewClaudeSetup, now: number): Promise<ClaudeSetupStarted> {
     const sql = this.ctx.storage.sql;
     const [set] = sql.exec("SELECT 1 FROM secret_sets WHERE secret_set_id = ?", input.secretSetId).toArray();
     if (set === undefined) return { kind: "NoSecretSet" };
@@ -138,7 +142,7 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
     if (other !== null) return { kind: "OtherCredential", name: other };
     const inputs = await this.setupPlacementInputs(tenantId, input.harness, input.harnessVersion, now);
     if (inputs.kind === "ReleaseUnreadable") return inputs;
-    const placement = this.placeSetupBox(tenantId, inputs);
+    const placement = this.placeSetupBox(tenantId, inputs, now);
     if (placement.kind === "Refused") return { kind: "Unplaced", hosts: placement.hosts };
     const settings = settingsOf(this.env);
     const claudeSetupId = newId();
@@ -192,7 +196,7 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
     return { kind: "Read", image: image.image, hosts: await this.hostRecords(tenantId, harness) };
   }
 
-  private placeSetupBox(tenantId: string, { image, hosts }: SetupPlacementInputs): Placement {
+  private placeSetupBox(tenantId: string, { image, hosts }: SetupPlacementInputs, now: number): Placement {
     return placeSession(hosts, this.listHostUsage(tenantId), image, setupBox, this.heldBoxes());
   }
 
@@ -232,7 +236,7 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
     }
     if (onShort === "Wait" || this.stoppingOn(hostId)) return;
     const inputs = await this.setupPlacementInputs(tenantId, row.harness, row.harness_version, now);
-    const placement = inputs.kind === "ReleaseUnreadable" ? inputs : this.placeSetupBox(tenantId, inputs);
+    const placement = inputs.kind === "ReleaseUnreadable" ? inputs : this.placeSetupBox(tenantId, inputs, now);
     if (!this.claimsWait(row)) return;
     if (placement.kind === "Placed") {
       const moved = {
@@ -404,22 +408,7 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
           detail: `Claude setup ${claudeSetupId} ended while its token was sealed and takes no token`,
         };
       }
-      const revision = this.replaceCredentialMember(
-        secretSetId,
-        { kind, name: member, provider },
-        sealed,
-        expiresAt,
-        now,
-      );
-      if (harness === "Antigravity")
-        sql.exec(
-          `INSERT INTO antigravity_credential_owners (secret_set_id, principal_id, member_updated_at)
-           VALUES (?, ?, ?)
-           ON CONFLICT (secret_set_id) DO UPDATE SET principal_id = excluded.principal_id, member_updated_at = excluded.member_updated_at`,
-          secretSetId,
-          row.principal_id,
-          revision,
-        );
+      this.replaceCredentialMember(secretSetId, { kind, name: member, provider }, sealed, expiresAt, now);
       return { kind: "Written" };
     });
     if (written.kind === "NotWaiting") return written;
@@ -563,7 +552,6 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
     tenantId: string,
     stored: StoredClaudeSetupOffer | StoredClaudeSetupCode,
     hostId: string,
-    antigravityEligible: boolean,
     now: number,
   ): Promise<PreparedClaudeSetup> {
     const row = this.claudeSetupRow(stored.claudeSetupId);
@@ -578,11 +566,6 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
     };
     const live = row.state === "Starting" || row.state === "AwaitingCode" || row.state === "Minting";
     if (!live) return withdrawn;
-    if (row.harness === "Antigravity" && !antigravityEligible) {
-      const detail = `host ${hostId} cannot run Antigravity on its current connection; update the supervisor and start a new sign-in`;
-      await this.failClaudeSetup(row, "NoHostOnline", detail, now, false);
-      return withdrawn;
-    }
     if (stored.type === "ClaudeSetupBoxCode") {
       const [sealed] = this.ctx.storage.sql
         .exec<{ sealed_code: string | null }>(

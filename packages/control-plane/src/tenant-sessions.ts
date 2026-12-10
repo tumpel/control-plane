@@ -140,7 +140,6 @@ import {
   readRelease,
 } from "./releases";
 import {
-  ANTIGRAVITY_CREDENTIAL,
   type HeldMember,
   type MemberRow,
   resolveSecretUnion,
@@ -1213,8 +1212,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
         head.turn_id,
       )
       .toArray();
-    const session = harness === "Antigravity" ? this.sessionRow(head.session_id) : null;
-    const owner = session === null ? undefined : this.antigravityPrincipal(session, head.turn_id);
     let at = 0;
     let kept = 0;
     let behind = head.turn_id;
@@ -1249,8 +1246,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .toArray();
       const turn = row === undefined ? null : this.turnRow(row.turn_id);
       if (turn === null) return null;
-      if (session !== null && owner !== undefined && owner !== this.antigravityPrincipal(session, turn.turn_id))
-        return null;
       behind = turn.turn_id;
       const fragment = this.fragmentPrompt(turn);
       if (fragment.kind === "Uncomposable") return null;
@@ -1451,7 +1446,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     sealed: string,
     expiresAt: string,
     now: number,
-  ): number {
+  ): void {
     const sql = this.ctx.storage.sql;
     const revision = this.secretSetRevision(secretSetId, now);
     for (const table of ["secret_expiries", "secret_credentials", "secret_values"]) {
@@ -1478,7 +1473,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       expiresAt,
     );
     sql.exec("UPDATE secret_sets SET updated_at = ? WHERE secret_set_id = ?", revision, secretSetId);
-    return revision;
   }
 
   private handoverHolder(
@@ -1550,54 +1544,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
           .where(and(eq(expiries.secretSetId, secretSetId), eq(expiries.name, memberName)))
           .run();
       }
-      if (memberName === ANTIGRAVITY_CREDENTIAL)
-        this.ctx.storage.sql.exec(
-          "UPDATE antigravity_credential_owners SET member_updated_at = ? WHERE secret_set_id = ? AND member_updated_at = ?",
-          now,
-          secretSetId,
-          memberUpdatedAt,
-        );
       db.update(secretSets).set({ updatedAt: now }).where(eq(secretSets.secretSetId, secretSetId)).run();
     });
   }
 
-  private canUseAntigravityCredential(setId: string, revision: number, principalId: string): boolean {
-    return (
-      this.ctx.storage.sql
-        .exec(
-          "SELECT 1 FROM antigravity_credential_owners WHERE secret_set_id = ? AND member_updated_at = ? AND principal_id = ?",
-          setId,
-          revision,
-          principalId,
-        )
-        .toArray().length === 1
-    );
-  }
-
-  private antigravityPrincipal(session: SessionRow, turnId: string): string | undefined {
-    const trigger = this.ctx.storage.sql
-      .exec("SELECT 1 FROM session_trigger_origins WHERE session_id = ?", session.session_id)
-      .toArray();
-    if (trigger.length !== 0) return undefined;
-    const [stored] = this.ctx.storage.sql
-      .exec<{ caller: string }>("SELECT caller FROM turn_callers WHERE turn_id = ?", turnId)
-      .toArray();
-    const caller = this.resendCaller(turnId, session.session_id, session.principal_id, stored?.caller ?? null);
-    return caller.kind === "Person" && caller.principalId === session.principal_id ? caller.principalId : undefined;
-  }
-
-  protected async unsealMembers(rows: readonly HeldMember[], antigravityPrincipal?: string): Promise<SecretMember[]> {
+  protected async unsealMembers(rows: readonly HeldMember[]): Promise<SecretMember[]> {
     if (rows.length === 0) return [];
     const dataKey = await this.dataKey();
     const members: SecretMember[] = [];
     for (const { row, set } of rows) {
-      if (
-        row.name === ANTIGRAVITY_CREDENTIAL &&
-        (row.kind !== "CredentialFile" ||
-          antigravityPrincipal === undefined ||
-          !this.canUseAntigravityCredential(set.secretSetId, row.updated_at, antigravityPrincipal))
-      )
-        continue;
       const value = await unseal(dataKey, row.sealed, sealContext(set.secretSetId, row.name));
       members.push(toMember(row, value));
     }
@@ -4601,8 +4556,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       );
       return { kind: "Withdrawn" };
     }
-    const principal = session.harness === "Antigravity" ? this.antigravityPrincipal(session, turnId) : undefined;
-    const members = await this.unsealMembers(union.members, principal);
+    const members = await this.unsealMembers(union.members);
     const dispatch = dispatchVariables(entry, members, session.model, now);
     const memberName = dispatch.kind === "Expired" ? dispatch.name : dispatch.memberName;
     const harnessHolder = union.members.find(({ row }) => row.name === memberName);
