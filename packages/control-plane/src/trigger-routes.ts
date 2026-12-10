@@ -58,6 +58,16 @@ export const projectRoute = async (db: D1Database, trigger: Trigger): Promise<vo
   ]);
 };
 
-export const dropRoute = async (db: D1Database, tenantId: string, triggerId: string): Promise<void> => {
-  await db.prepare("DELETE FROM trigger_routes WHERE trigger_id = ? AND tenant_id = ?").bind(triggerId, tenantId).run();
+export const dropRoute = async (
+  db: D1Database,
+  tenantId: string,
+  triggerId: string,
+  updatedAt?: number,
+): Promise<void> => {
+  await db
+    .prepare(
+      `DELETE FROM trigger_routes WHERE trigger_id = ? AND tenant_id = ?${updatedAt === undefined ? "" : " AND updated_at <= ?"}`,
+    )
+    .bind(...(updatedAt === undefined ? [triggerId, tenantId] : [triggerId, tenantId, updatedAt]))
+    .run();
 };

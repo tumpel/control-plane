@@ -544,3 +544,43 @@ test("a targeted trigger stays out of the plan, and a config trigger of its name
     ),
   );
 });
+
+test("a handover stays out of config deletes and its name cannot become a config create", () => {
+  const handover = {
+    triggerId: "g3",
+    tenantId: "t1",
+    name: "hand-over",
+    source: {
+      kind: "Schedule" as const,
+      when: { kind: "At" as const, at: "2026-12-11T07:00:00Z" },
+      repository: "https://github.com/acme/app",
+      state: { kind: "Armed" as const, nextRunAt: "2026-12-11T07:00:00Z" },
+      lastRun: { kind: "Never" as const },
+    },
+    personaId: "p1",
+    model: "claude-test",
+    prompt: "Take over",
+    principalId: "u1",
+    createdAt: 1,
+    updatedAt: 1,
+    handover: { sessionId: "s1" },
+  };
+  const named = {
+    name: handover.name,
+    source: {
+      kind: "GitHub" as const,
+      event: "status" as const,
+      conditions: [],
+    },
+    personaName: "Default",
+    model: handover.model,
+    prompt: handover.prompt,
+  };
+  assert.deepEqual(planOf(desired(config({ triggers: [] })), steady({ triggers: [handover] })), steps());
+  assert.deepEqual(
+    planOf(desired(config({ triggers: [named] })), steady({ triggers: [handover] })),
+    problems(
+      'trigger "hand-over" has the name of targeted trigger g3, which waits for session s1; give the config trigger another name',
+    ),
+  );
+});
