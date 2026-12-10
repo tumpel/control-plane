@@ -11,7 +11,7 @@ import {
   TriggerStartRefusalSchema,
   type UpdateTriggerResultSchema,
 } from "@tumpel/schemas";
-import { and, count, eq, lte, ne, type SQL } from "drizzle-orm";
+import { and, count, eq, lte, ne, type SQL, sql } from "drizzle-orm";
 import type { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
@@ -217,11 +217,10 @@ export abstract class TenantTriggers extends TenantWebhooks {
           .run();
         if (dueAt !== null) db.insert(tenantSchema.triggerScheduleDues).values({ triggerId, dueAt }).run();
       }
-      this.ctx.storage.sql.exec(
-        "UPDATE triggers SET updated_at = MAX(?, updated_at + 1) WHERE trigger_id = ?",
-        now,
-        triggerId,
-      );
+      db.update(tenantSchema.triggers)
+        .set({ updatedAt: sql`MAX(${now}, ${tenantSchema.triggers.updatedAt} + 1)` })
+        .where(eq(tenantSchema.triggers.triggerId, triggerId))
+        .run();
     });
     return this.presentTrigger(tenantId, triggerId);
   }
