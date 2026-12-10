@@ -125,7 +125,8 @@ export class PackCleanup {
     const requested = await this.dueAt(storage);
     const due = Math.min(requested ?? Infinity, now + CLEANUP_DELAY_MS);
     if (requested !== due) await storage.put(CLEANUP_AT, due);
-    await armTenantAlarm(storage, due);
+    const armed = await storage.getAlarm();
+    if (armed === null || armed > due) await armTenantAlarm(storage, due);
   }
 
   async step(ctx: DurableObjectState, store: R2Bucket, tenantId: string, now: number): Promise<void> {
