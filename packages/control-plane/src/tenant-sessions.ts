@@ -595,7 +595,10 @@ type HostEvent = Exclude<
   SessionHostMessage,
   ChunkAsk | CloneFailed | TurnFailed | TurnClaim | { type: "SnapshotDone" | "SnapshotFailed" }
 >;
-type TurnEvent = Exclude<HostEvent, { type: "BoxGone" | "BoxTeardownFailed" }>;
+type TurnEvent = Exclude<
+  HostEvent,
+  { type: "BoxGone" | "BoxTeardownFailed" | "BoxSuspended" | "SuspendedDiskEvicted" }
+>;
 type ChunkReply = Extract<
   StoredControlMessage,
   {
@@ -2914,6 +2917,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         memoryAvailableMib: row.memory_available_mib,
         diskBudgetMib: row.disk_budget_mib,
         diskHeldMib: Math.max(row.disk_held_mib, row.boxes_disk_mib),
+        suspendedDiskMib: 0,
         diskAllowanceHeldMib: row.boxes_disk_allowance_mib,
         memoryBudgetMib: row.memory_budget_mib,
         memoryHeldMib: Math.max(row.memory_held_mib, row.boxes_memory_mib),
@@ -4735,6 +4739,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     if (message.type === "BoxGone" || message.type === "BoxTeardownFailed") {
       return this.teardownAnswer(tenantId, hostId, message);
+    }
+    if (message.type === "BoxSuspended" || message.type === "SuspendedDiskEvicted") {
+      return refused(
+        `host ${hostId} sent ${message.type}, which this control plane does not handle; use channel protocol 50 or below`,
+      );
     }
     const offered = this.offeredTurn(hostId, message);
     if (offered.type === "Refused") return offered;
