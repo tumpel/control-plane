@@ -591,13 +591,9 @@ type ChunkAsk = Extract<
 type CloneFailed = Extract<SessionHostMessage, { type: "TurnRepositoryCloneFailed" }>;
 type TurnFailed = Extract<SessionHostMessage, { type: "TurnFailed" }>;
 type TurnClaim = Extract<SessionHostMessage, { type: "TurnClaim" }>;
-type HostEvent = Exclude<
+type TurnEvent = Extract<
   SessionHostMessage,
-  ChunkAsk | CloneFailed | TurnFailed | TurnClaim | { type: "SnapshotDone" | "SnapshotFailed" }
->;
-type TurnEvent = Exclude<
-  HostEvent,
-  { type: "BoxGone" | "BoxTeardownFailed" | "BoxSuspended" | "SuspendedDiskEvicted" }
+  { type: "TurnImageFetching" | "TurnRepositoryReady" | "TurnLines" | "TurnComplete" }
 >;
 type ChunkReply = Extract<
   StoredControlMessage,
@@ -2917,7 +2913,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
         memoryAvailableMib: row.memory_available_mib,
         diskBudgetMib: row.disk_budget_mib,
         diskHeldMib: Math.max(row.disk_held_mib, row.boxes_disk_mib),
-        suspendedDiskMib: 0,
         diskAllowanceHeldMib: row.boxes_disk_allowance_mib,
         memoryBudgetMib: row.memory_budget_mib,
         memoryHeldMib: Math.max(row.memory_held_mib, row.boxes_memory_mib),

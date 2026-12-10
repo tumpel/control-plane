@@ -1,5 +1,4 @@
 import {
-  BoxDiskLimit,
   BoxMemoryLimit,
   type ClaudeSetupFailureReasonSchema,
   ClaudeSetupHarnessSchema,
@@ -13,8 +12,9 @@ import type { BoxSize } from "./placement.ts";
 import type { Settings } from "./settings.ts";
 
 const LARGEST_HOST_DEFAULT_BOX_MIB = 4096;
-export const SETUP_BOX: BoxSize = { boxMemoryMib: LARGEST_HOST_DEFAULT_BOX_MIB, boxDiskMib: BoxDiskLimit.DefaultMib };
-const SIZED_SETUP_BOX: BoxSize = { boxMemoryMib: BoxMemoryLimit.DefaultMib, boxDiskMib: BoxDiskLimit.DefaultMib };
+const SETUP_DISK_MIB = 32_768;
+export const SETUP_BOX: BoxSize = { boxMemoryMib: LARGEST_HOST_DEFAULT_BOX_MIB, boxDiskMib: SETUP_DISK_MIB };
+const SIZED_SETUP_BOX: BoxSize = { boxMemoryMib: BoxMemoryLimit.DefaultMib, boxDiskMib: SETUP_DISK_MIB };
 export const setupBox = (channelProtocol: number): BoxSize =>
   channelProtocol >= SIZED_SETUP_CHANNEL_PROTOCOL ? SIZED_SETUP_BOX : SETUP_BOX;
 

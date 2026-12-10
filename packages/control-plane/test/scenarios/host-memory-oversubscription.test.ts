@@ -27,7 +27,7 @@ test("a v42 host reads back its oversubscription percent, usage and channel, and
     {
       loadAverage: 0,
       memoryAvailableMib: 30000,
-      diskBudgetMib: 1_000_000,
+      diskBudgetMib: 10_000_000,
       diskHeldMib: BoxDiskLimit.DefaultMib,
       memoryBudgetMib: 36130,
       memoryHeldMib: BoxMemoryLimit.DefaultMib,

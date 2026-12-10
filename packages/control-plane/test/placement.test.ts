@@ -25,7 +25,7 @@ const HOST: Host = {
 
 const AMD64_IMAGES: ImageAvailability = { harness: "ClaudeCode", harnessVersion: "2.0.0", architectures: ["Amd64"] };
 
-const BOX = { boxMemoryMib: BoxMemoryLimit.DefaultMib, boxDiskMib: BoxDiskLimit.DefaultMib };
+const BOX = { boxMemoryMib: BoxMemoryLimit.DefaultMib, boxDiskMib: 32_768 };
 
 const EMPTY = {
   tenantId: "tenant-placement",
@@ -38,7 +38,6 @@ const EMPTY = {
   memoryHeldMib: 0,
   diskBudgetMib: 200_000,
   diskHeldMib: 0,
-  suspendedDiskMib: 0,
   diskAllowanceHeldMib: 0,
   diskFree: { state: "NotReported" } as const,
   reportedHealth: "Healthy" as const,

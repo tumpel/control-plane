@@ -12,6 +12,13 @@ test("after the floor clears, capacity fires only when a waiting box size fits, 
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
   const personaId = await mcpPersona(world);
+  const sized = await world.fetch(
+    world.owner,
+    "PATCH",
+    `/v1/personas/${personaId}`,
+    JSON.stringify({ boxDiskMib: 32_768 }),
+  );
+  assert.equal(sized.status, 200, await sized.clone().text());
   const { secretSetId } = PersonaSchema.parse(
     await (await world.fetch(world.owner, "GET", `/v1/personas/${personaId}`)).json(),
   );

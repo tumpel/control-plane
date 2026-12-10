@@ -32,7 +32,13 @@ for (const { protocolVersion, diskOversubscriptionPercent, placed } of CASES) {
       world.owner,
       "POST",
       "/v1/sessions",
-      JSON.stringify({ personaId, repository: "https://github.com/acme/app", model: "opus", prompt: "build it" }),
+      JSON.stringify({
+        personaId,
+        repository: "https://github.com/acme/app",
+        model: "opus",
+        prompt: "build it",
+        boxDiskMib: 32_768,
+      }),
     );
     if (placed) {
       assert.equal(started.status, 200, await started.clone().text());

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import {
+  BoxDiskLimit,
   EffectiveHarnessVersionSchema,
   HostRecordSchema,
   PersonaFileLimit,
@@ -56,7 +57,7 @@ const livePersona = (personaId: string, name: string, harness: string, secretSet
     connectorIds: [],
     toolIds: [],
     boxMemoryMib: 2048,
-    boxDiskMib: 32768,
+    boxDiskMib: BoxDiskLimit.DefaultMib,
     boxRetention: "Auto",
     tumpelMcp: false,
     files,

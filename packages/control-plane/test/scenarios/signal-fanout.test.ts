@@ -11,7 +11,7 @@ const idleForemenOnPressedHost = async (t: TestContext, n: number) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", {
-    usage: { ...DEFAULT_USAGE, memoryBudgetMib: 200_000, memoryAvailableMib: 200_000, diskBudgetMib: 2_000_000 },
+    usage: { ...DEFAULT_USAGE, memoryBudgetMib: 200_000, memoryAvailableMib: 200_000 },
   });
   const personaId = await mcpPersona(world);
   const cold = await startBox(world, host, personaId, "wait for room", "Auto", ["crew:x"]);
