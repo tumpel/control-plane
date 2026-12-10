@@ -242,3 +242,71 @@ test("a refused schedule records one refusal, advances Cron and writes nothing o
     1,
   );
 });
+
+test("an archived target records one refusal and deletes its Cron schedule without a replay", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const personaId = await mcpPersona(world);
+  const { session: target, offer } = await startBox(world, host, personaId, "archive this target", "Warm");
+  const now = Date.now();
+  const dueAt = new Date(now + MINUTE).toISOString();
+  const { created } = CreateTriggerResultSchema.parse(
+    await world.call("createTrigger", {
+      tenantId: TENANT_ID,
+      trigger: {
+        name: "archived-target",
+        source: { kind: "Schedule", when: { kind: "Cron", expression: "* * * * *", timeZone: "UTC" } },
+        personaId,
+        model: "opus",
+        prompt: "send to an archived target",
+        sessionId: target.sessionId,
+      },
+      principalId: PRINCIPAL_ID,
+      now,
+    }),
+  );
+  assert.equal(created.kind, "Created");
+  if (created.kind !== "Created") throw new Error("the schedule did not arm");
+  await host.finishes(offer);
+  await world.settle();
+  const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${target.sessionId}/archive`);
+  assert.equal(archived.status, 200, await archived.clone().text());
+  const sql = world.tenantSql();
+  const turnsBefore = Number(sql.exec("SELECT COUNT(*) AS held FROM turns").one().held);
+
+  await world.tick(MINUTE);
+  assert.equal(await world.alarmStep(), true);
+  assert.equal(Number(sql.exec("SELECT COUNT(*) AS held FROM turns").one().held), turnsBefore);
+  const { trigger } = GetTriggerResultSchema.parse(
+    await world.call("getTrigger", { tenantId: TENANT_ID, triggerId: created.trigger.triggerId }),
+  );
+  assert.equal(trigger, null);
+  const refusals = sql
+    .exec<{ payload: string }>("SELECT payload FROM events WHERE payload LIKE '%TriggerStartRefused%'")
+    .toArray();
+  assert.equal(refusals.length, 1);
+  const [stored] = refusals;
+  assert.ok(stored);
+  const event = z
+    .object({
+      event: z.literal("TriggerStartRefused"),
+      triggerId: z.string(),
+      deliveryId: z.string(),
+      refusal: TriggerStartRefusalSchema,
+    })
+    .parse(JSON.parse(stored.payload));
+  assert.equal(event.triggerId, created.trigger.triggerId);
+  assert.equal(event.deliveryId, dueAt);
+  assert.equal(event.refusal.code, "SessionArchived");
+
+  const replayWritten = world.tenantRowsWritten();
+  world.tenantStorage(TENANT_ID).alarmAt = Date.now();
+  assert.equal(await world.alarmStep(), true);
+  assert.equal(world.tenantRowsWritten() - replayWritten, 0);
+  assert.equal(Number(sql.exec("SELECT COUNT(*) AS held FROM turns").one().held), turnsBefore);
+  assert.equal(
+    Number(sql.exec("SELECT COUNT(*) AS held FROM events WHERE payload LIKE '%TriggerStartRefused%'").one().held),
+    1,
+  );
+});
