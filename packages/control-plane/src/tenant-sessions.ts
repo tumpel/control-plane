@@ -2862,8 +2862,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       }));
   }
 
-  protected async hostRecords(tenantId: string): Promise<HostRecord[]> {
-    return withReportedHealth(await listHosts(this.env, tenantId), this.listHostUsage(tenantId));
+  protected async hostRecords(tenantId: string, harness?: string): Promise<HostRecord[]> {
+    return withReportedHealth(await listHosts(this.env, tenantId, harness), this.listHostUsage(tenantId));
   }
 
   protected listHostUsage(tenantId: string): ReportedHostUsage[] {
@@ -3042,7 +3042,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (unusable.length > 0) return { kind: "ConnectorDisconnected", names: unusable };
     const persona = this.boxSize(start.personaId);
     const box = { boxMemoryMib: persona.boxMemoryMib, boxDiskMib: persona.boxDiskMib };
-    const hosts = await this.hostRecords(tenantId);
+    const hosts = await this.hostRecords(tenantId, input.harness);
     const usages = this.listHostUsage(tenantId);
     const placement = placeSession(hosts, usages, image.image, () => box, this.heldBoxes());
     const cause = placement.kind === "Refused" ? neverPlaceable(hosts, usages, image.image, box) : null;
@@ -3445,7 +3445,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (image.kind === "ReleaseUnreadable") return image;
     const former = await hostOf(this.env.DB, tenantId, session.host_id);
     const from = former === null ? "a removed host" : `host ${former.name}`;
-    const admitted = await this.hostRecords(tenantId);
+    const admitted = await this.hostRecords(tenantId, session.harness);
     const usages = this.listHostUsage(tenantId);
     const place = (candidates: HostRecord[]) =>
       placeSession(candidates, usages, image.image, () => boxSizeOf(session), this.heldBoxes());
@@ -3498,7 +3498,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return null;
     }
     const from = `host ${await this.hostName(tenantId, session.host_id)}`;
-    const hosts = (await this.hostRecords(tenantId)).filter(
+    const hosts = (await this.hostRecords(tenantId, session.harness)).filter(
       (host) =>
         host.hostId !== session.host_id && movable && (!prebuild || host.architecture === PREBUILD_ARCHITECTURE),
     );

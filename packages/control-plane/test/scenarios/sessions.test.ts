@@ -36,7 +36,7 @@ import {
   WhoamiSchema,
 } from "@tumpel/schemas";
 import { z } from "zod";
-import { CLAUDE_CODE_VERSION, CODEX_VERSION, GEMINI_VERSION, PI_VERSION } from "../../src/harness-catalog.ts";
+import { ANTIGRAVITY_VERSION, CLAUDE_CODE_VERSION, CODEX_VERSION, PI_VERSION } from "../../src/harness-catalog.ts";
 import { newId } from "../../src/id.ts";
 import type { ReleaseManifest } from "../../src/releases.ts";
 import { steerSettings } from "../../src/steer.ts";
@@ -97,8 +97,8 @@ const RELEASE: ReleaseManifest = {
       sizeBytes: 65536,
     },
     {
-      harness: "Gemini",
-      harnessVersion: GEMINI_VERSION,
+      harness: "Antigravity",
+      harnessVersion: ANTIGRAVITY_VERSION,
       architecture: "Amd64",
       layerDigest: "5".repeat(64),
       manifestDigest: "6".repeat(64),
@@ -222,6 +222,7 @@ const connect = (
   carried: Carried = { received: 0, sent: 0, held: [], turns: [] },
   resend: HostMessage[] = [],
   usage: Partial<HostUsage> = {},
+  guestProtocolVersion?: number,
 ): Promise<HostSide> =>
   world.connect(
     id,
@@ -230,6 +231,9 @@ const connect = (
       boxCapacity,
       carried,
       resend,
+      ...(guestProtocolVersion === undefined
+        ? {}
+        : { guestProtocol: { guestProtocolOldest: 9, guestProtocolVersion } }),
       usage: { memoryBudgetMib: boxCapacity * BoxMemoryLimit.DefaultMib, memoryHeldMib: 0, ...USAGE, ...usage },
     },
   );
@@ -289,7 +293,7 @@ const placed = (packs: Record<string, string[]>): Placement[] =>
     digests.map((digest, index) => ({ digest, packDigest, offset: index * CHUNK_BYTES, length: CHUNK_BYTES })),
   );
 
-const tenant = async () => {
+const tenant = async (guestProtocolVersion?: number) => {
   tenants += 1;
   const email = `sessions-${tenants}@example.test`;
   const github = `${GITHUB_TOKEN_PREFIX}${tenants}`;
@@ -417,7 +421,7 @@ const tenant = async () => {
   );
   const enrolled = await enrol();
   const hostId = enrolled.id;
-  const host = await connect(hostId, enrolled.key);
+  const host = await connect(hostId, enrolled.key, undefined, undefined, undefined, undefined, guestProtocolVersion);
   await hostState(hostId, "Online");
 
   const completedTurn = async (prompt: string) => {
@@ -1256,11 +1260,24 @@ suite("sessions", () => {
     await until("the secret set holding the rewritten file", keys, (read) => read[0]?.expiresAt === refreshedAt);
   });
 
-  test("a Gemini sign-in stores oauth_creds.json, and a turn with an unlisted model gets it as a file", async () => {
-    const { bearer, host, hostId, tenantId, getJson, github, tool } = await tenant();
+  test("Antigravity sign-in asks for an update when the host only speaks guest protocol 16", async () => {
+    const { bearer, refused } = await tenant(16);
+    const created = await postJson("/v1/secret-sets", { name: "Antigravity", secrets: [] }, bearer);
+    assert.equal(created.status, 200);
+    const { secretSetId } = SecretSetSchema.parse(await created.json());
+    const problem = await refused("/v1/claude-setups", {
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ secretSetId, harness: "Antigravity" }),
+    });
+    assert.equal(problem.code, "NoHostOnline");
+    assert.match(problem.fix, /Update the supervisor/);
+  });
+
+  test("an Antigravity sign-in stores antigravity-oauth-token, and a turn with an unlisted model gets it as a file", async () => {
+    const { bearer, host, hostId, tenantId, getJson, github, tool } = await tenant(17);
     const rows = () => world.rowsWritten({ tenantId, token: "" }) + world.db.sql.rowsWritten + world.hostRows(hostId);
     const credsFile = (bytes: number) =>
-      JSON.stringify({ access_token: "a".repeat(bytes), refresh_token: "gemini-e2e-refresh", expiry_date: 1 });
+      JSON.stringify({ token: { access_token: "a".repeat(bytes), refresh_token: "fake-refresh" } });
     const signIn = async (name: string, value: string) => {
       const created = await postJson(
         "/v1/secret-sets",
@@ -1270,7 +1287,7 @@ suite("sessions", () => {
       assert.equal(created.status, 200, await created.clone().text());
       const { secretSetId } = SecretSetSchema.parse(await created.json());
       const before = rows();
-      const started = await postJson("/v1/claude-setups", { secretSetId, harness: "Gemini" }, bearer);
+      const started = await postJson("/v1/claude-setups", { secretSetId, harness: "Antigravity" }, bearer);
       assert.equal(started.status, 200, await started.clone().text());
       const offer = await host.next("ClaudeSetupBoxOffer");
       assert.equal(offer.codeSeconds, 300);
@@ -1279,7 +1296,7 @@ suite("sessions", () => {
       host.send({
         type: "ClaudeSetupBoxUrl",
         claudeSetupId,
-        signInUrl: "https://accounts.google.com/o/oauth2/v2/auth?client_id=x",
+        signInUrl: "https://accounts.google.com/o/oauth2/auth?client_id=x",
       });
       const waiting = await until("the setup reading AwaitingCode", status, (s) => s.status.state === "AwaitingCode");
       assert.ok(waiting.status.state === "AwaitingCode");
@@ -1295,18 +1312,18 @@ suite("sessions", () => {
       assert.equal(stored.status, 204, await stored.clone().text());
       const completed = await status();
       assert.ok(completed.status.state === "Completed");
-      assert.equal(completed.status.memberName, "GEMINI_OAUTH_CREDS_JSON");
+      assert.equal(completed.status.memberName, "ANTIGRAVITY_OAUTH_TOKEN");
       return { secretSetId, written: rows() - before };
     };
-    const small = await signIn("Gemini 1 KB", credsFile(1024));
+    const small = await signIn("Antigravity 1 KB", credsFile(1024));
     const value = credsFile(9 * 1024);
-    const large = await signIn("Gemini 9 KB", value);
+    const large = await signIn("Antigravity 9 KB", value);
     assert.equal(small.written, 24);
     assert.equal(large.written, small.written, "a setup writes the same rows whatever the file size");
 
     const persona = await postJson(
       "/v1/personas",
-      { name: "Gemini", harness: "Gemini", secretSetId: large.secretSetId, connectorIds: [], files: [] },
+      { name: "Antigravity", harness: "Antigravity", secretSetId: large.secretSetId, connectorIds: [], files: [] },
       bearer,
     );
     assert.equal(persona.status, 200, await persona.clone().text());
@@ -1316,16 +1333,10 @@ suite("sessions", () => {
     await tool("tumpel_session_start", { ...start, model }, StartedSessionSchema);
     const turn = await host.next("TurnOffer");
     assert.equal(turn.model, model);
-    assert.deepEqual(turn.credential.credentialFile, { path: ".gemini/oauth_creds.json", value });
-    for (const fixed of [
-      { name: "GOOGLE_GENAI_USE_GCA", value: "true" },
-      { name: "NO_BROWSER", value: "true" },
-    ]) {
-      assert.ok(
-        turn.credential.variables.some((v) => v.name === fixed.name && v.value === fixed.value),
-        fixed.name,
-      );
-    }
+    assert.deepEqual(turn.credential.credentialFile, {
+      path: ".gemini/antigravity-cli/antigravity-oauth-token",
+      value,
+    });
     host.send({ type: "TurnClaim", turnId: turn.turnId, boxId: turn.boxId });
     await host.next("TurnClaimed");
     const beforeWriteBack = world.rowsWritten({ tenantId, token: "" });
@@ -1346,10 +1357,10 @@ suite("sessions", () => {
     assert.equal(turnState(), 5, "the turn end, its write-back included, writes a fixed count");
   });
 
-  test("the harness list offers a Gemini API key and a Gemini start matches a variable by name", async () => {
-    const { bearer, host, tenantId, tool } = await tenant();
+  test("an Antigravity session can use a Gemini API key stored as a variable", async () => {
+    const { bearer, host, tenantId, tool } = await tenant(17);
     const catalog = await tool("tumpel_harness_list", {}, HarnessCatalogEntrySchema.array());
-    const gemini = catalog.find((entry) => entry.harness === "Gemini");
+    const gemini = catalog.find((entry) => entry.harness === "Antigravity");
     assert.deepEqual(
       gemini?.credentials.find((credential) => credential.kind === "ApiKey"),
       {
@@ -1357,9 +1368,9 @@ suite("sessions", () => {
         kind: "ApiKey",
         variable: "GEMINI_API_KEY",
         fixed: [],
-        arguments: [],
+        arguments: ["--settings", '{"modelProvider":"gemini"}'],
         costBasis: "Billed",
-        modelSupport: { kind: "Listed", models: ["auto", "pro", "flash", "flash-lite"] },
+        modelSupport: { kind: "ProviderChecked" },
       },
     );
 
@@ -1367,14 +1378,14 @@ suite("sessions", () => {
     const value = "gemini-e2e-key";
     const created = await postJson(
       "/v1/secret-sets",
-      { name: "Gemini API key", secrets: [{ kind: "Variable", name: "GEMINI_API_KEY", value }] },
+      { name: "Antigravity API key", secrets: [{ kind: "Variable", name: "GEMINI_API_KEY", value }] },
       bearer,
     );
     assert.equal(created.status, 200, await created.clone().text());
     const { secretSetId } = SecretSetSchema.parse(await created.json());
     const persona = await postJson(
       "/v1/personas",
-      { name: "Gemini", harness: "Gemini", secretSetId, connectorIds: [], files: [] },
+      { name: "Antigravity", harness: "Antigravity", secretSetId, connectorIds: [], files: [] },
       bearer,
     );
     assert.equal(persona.status, 200, await persona.clone().text());
@@ -1394,7 +1405,7 @@ suite("sessions", () => {
         value,
       },
     );
-    assert.ok(!offer.credential.variables.some(({ name }) => name === "GOOGLE_GENAI_USE_GCA"));
+    assert.deepEqual(offer.credential.arguments, ["--settings", '{"modelProvider":"gemini"}']);
     assert.equal(offer.credential.credentialFile, undefined);
   });
 

@@ -10,7 +10,7 @@ import { and, eq, ne, sql } from "drizzle-orm";
 import type { z } from "zod";
 import { decodeBase64 } from "./channel/protocol.ts";
 import { randomToken, sha256Hex, TOKEN_PATTERN } from "./crypto";
-import { hosts as hostsTable } from "./db/central-schema.ts";
+import { hostGuestProtocols, hosts as hostsTable } from "./db/central-schema.ts";
 import { centralDb } from "./db/client.ts";
 import { type HostEntry, HostEntrySchema, type HostRecord } from "./host-record";
 import { type Refused, refuse } from "./http";
@@ -234,11 +234,20 @@ export const enrolHost = async (env: Env, body: HostEnrol, now: number): Promise
 
 export type OfferSent = "Sent" | "Offline" | "Degraded";
 
-export const listHosts = async (env: Pick<Env, "DB">, tenantId: string): Promise<HostEntry[]> => {
+const ANTIGRAVITY_GUEST_PROTOCOL = 17;
+
+export const listHosts = async (env: Pick<Env, "DB">, tenantId: string, harness?: string): Promise<HostEntry[]> => {
+  const antigravity =
+    harness === "Antigravity"
+      ? sql`EXISTS (SELECT 1 FROM ${hostGuestProtocols}
+        WHERE ${hostGuestProtocols.hostId} = ${hostsTable.hostId}
+          AND ${hostGuestProtocols.guestProtocolVersion} >= ${ANTIGRAVITY_GUEST_PROTOCOL}
+          AND ${hostGuestProtocols.guestProtocolOldest} <= ${ANTIGRAVITY_GUEST_PROTOCOL})`
+      : undefined;
   const rows = await centralDb(env.DB)
     .select()
     .from(hostsTable)
-    .where(eq(hostsTable.tenantId, tenantId))
+    .where(and(eq(hostsTable.tenantId, tenantId), antigravity))
     .orderBy(hostsTable.createdAt);
   return rows.map(toHost);
 };

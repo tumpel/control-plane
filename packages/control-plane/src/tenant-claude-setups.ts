@@ -142,7 +142,7 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
     if (other !== null) return { kind: "OtherCredential", name: other };
     const inputs = await this.setupPlacementInputs(tenantId, input.harness, input.harnessVersion, now);
     if (inputs.kind === "ReleaseUnreadable") return inputs;
-    const placement = this.placeSetupBox(tenantId, inputs, now);
+    const placement = this.placeSetupBox(tenantId, inputs);
     if (placement.kind === "Refused") return { kind: "Unplaced", hosts: placement.hosts };
     const settings = settingsOf(this.env);
     const claudeSetupId = newId();
@@ -193,10 +193,10 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
   ): Promise<SetupPlacementInputs | { kind: "ReleaseUnreadable"; detail: string }> {
     const image = await this.imageAvailability(harness, harnessVersion, now);
     if (image.kind === "ReleaseUnreadable") return image;
-    return { kind: "Read", image: image.image, hosts: await this.hostRecords(tenantId) };
+    return { kind: "Read", image: image.image, hosts: await this.hostRecords(tenantId, harness) };
   }
 
-  private placeSetupBox(tenantId: string, { image, hosts }: SetupPlacementInputs, now: number): Placement {
+  private placeSetupBox(tenantId: string, { image, hosts }: SetupPlacementInputs): Placement {
     return placeSession(hosts, this.listHostUsage(tenantId), image, setupBox, this.heldBoxes());
   }
 
@@ -236,7 +236,7 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
     }
     if (onShort === "Wait" || this.stoppingOn(hostId)) return;
     const inputs = await this.setupPlacementInputs(tenantId, row.harness, row.harness_version, now);
-    const placement = inputs.kind === "ReleaseUnreadable" ? inputs : this.placeSetupBox(tenantId, inputs, now);
+    const placement = inputs.kind === "ReleaseUnreadable" ? inputs : this.placeSetupBox(tenantId, inputs);
     if (!this.claimsWait(row)) return;
     if (placement.kind === "Placed") {
       const moved = {
