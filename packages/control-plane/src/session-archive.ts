@@ -2,7 +2,7 @@ import { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import type { Env } from "./index";
 
-export const ARCHIVE_DELAY_SECONDS = 3600;
+export const ARCHIVE_DELAY_SECONDS = 43200;
 const QUEUE_BATCH_LIMIT = 100;
 
 export const SessionArchiveMessageSchema = z.object({
