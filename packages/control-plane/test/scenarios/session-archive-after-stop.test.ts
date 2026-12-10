@@ -6,6 +6,7 @@ import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { type Host, TENANT_ID, UNMETERED, World } from "./harness/world.ts";
 
 const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
 const BoxTeardownSchema = z.object({ boxId: z.string() });
 
 const stoppedSession = async (world: World, host: Host, prompt: string): Promise<string> => {
@@ -39,7 +40,7 @@ const storedKeys = async (world: World, prefixes: string[]): Promise<string[]> =
   return keys;
 };
 
-test("a stopped session is archived one hour after it stops and nothing it stored stays in the bucket", async (t) => {
+test("a stopped session is archived twelve hours after it stops and nothing it stored stays in the bucket", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -49,10 +50,10 @@ test("a stopped session is archived one hour after it stops and nothing it store
   const stored = await storedKeys(world, prefixes);
   assert.deepEqual(
     world.archiveSends.map((send) => send.delaySeconds),
-    [3600],
+    [43200],
   );
 
-  await world.tick(59 * MINUTE_MS);
+  await world.tick(11 * HOUR_MS + 59 * MINUTE_MS);
   assert.equal((await world.session(sessionId)).state, "Stopped");
   assert.deepEqual(await storedKeys(world, prefixes), stored);
 
@@ -65,7 +66,7 @@ test("a stopped session is archived one hour after it stops and nothing it store
   );
 });
 
-test("a session resumed, stopped again or deleted within the hour is left alone by the first stop's message", async (t) => {
+test("a session resumed, stopped again or deleted within the twelve hours is left alone by the first stop's message", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -87,7 +88,7 @@ test("a session resumed, stopped again or deleted within the hour is left alone 
   await stops(world, host, restopped);
   const restoppedLater = [...restoppedPrefixes, ...storedPrefixes(world, restopped)];
   await world.call("deleteSession", { tenantId: TENANT_ID, sessionId: deleted });
-  await world.tick(31 * MINUTE_MS);
+  await world.tick(690 * MINUTE_MS);
 
   assert.equal((await world.session(resumed)).state, "Idle");
   assert.notDeepEqual(await storedKeys(world, resumedPrefixes), []);
@@ -122,12 +123,12 @@ const redelivers = (world: World, body: unknown, delaySeconds: number): void => 
   world.archiveSends.push({ body, delaySeconds, sentAt: Date.now() });
 };
 
-test("the hour's archive appends SessionArchived, and a second delivery of the same message changes nothing", async (t) => {
+test("the twelve-hour archive appends SessionArchived, and a second delivery of the same message changes nothing", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
   const sessionId = await stoppedSession(world, host, "archive me once");
-  await world.tick(61 * MINUTE_MS);
+  await world.tick(12 * HOUR_MS + MINUTE_MS);
   assert.equal(events(world, sessionId).filter((event) => event === "SessionArchived").length, 1);
   const [sent] = world.archiveSends;
 
@@ -142,7 +143,7 @@ test("the hour's archive appends SessionArchived, and a second delivery of the s
   );
 });
 
-test("a session archived by hand at 30 minutes keeps its transcript until the hour, then has none", async (t) => {
+test("a session archived by hand at 30 minutes keeps its transcript until the twelve-hour mark, then has none", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -151,7 +152,7 @@ test("a session archived by hand at 30 minutes keeps its transcript until the ho
   await world.tick(30 * MINUTE_MS);
   await world.call("archiveSession", { tenantId: TENANT_ID, sessionId, now: Date.now() });
 
-  await world.tick(29 * MINUTE_MS);
+  await world.tick(689 * MINUTE_MS);
   assert.notDeepEqual(await storedKeys(world, [transcript]), []);
 
   await world.tick(2 * MINUTE_MS);
@@ -169,7 +170,7 @@ test("an R2 delete that throws once leaves the session Archived and retries afte
     throw new Error("object storage refused the delete");
   });
 
-  await world.tick(61 * MINUTE_MS);
+  await world.tick(12 * HOUR_MS + MINUTE_MS);
   assert.equal((await world.session(sessionId)).state, "Archived");
   assert.notDeepEqual(await storedKeys(world, prefixes), []);
   assert.deepEqual(
@@ -206,7 +207,7 @@ test("a session whose prebuild is done is never sent to the archive queue", asyn
   assert.deepEqual(world.archiveSends, []);
 });
 
-test("a stopped session holding a turn that waits for room is left alone at the hour", async (t) => {
+test("a stopped session holding a turn that waits for room is left alone after twelve hours", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -221,7 +222,7 @@ test("a stopped session holding a turn that waits for room is left alone at the 
   await world.settle();
   const held = await world.sendTurn(sessionId, "wait for a box");
 
-  await world.tick(61 * MINUTE_MS);
+  await world.tick(12 * HOUR_MS + MINUTE_MS);
 
   assert.equal((await world.turn(held.turnId)).state, "Offered");
   assert.equal((await world.session(sessionId)).state, "Stopped");
@@ -232,7 +233,7 @@ test("a stopped session holding a turn that waits for room is left alone at the 
   );
 });
 
-test("a stopped session holding a resend for a plan reset hours away is left alone at the hour", async (t) => {
+test("a stopped session holding a resend for a plan reset hours away is left alone after twelve hours", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
@@ -254,7 +255,7 @@ test("a stopped session holding a resend for a plan reset hours away is left alo
   assert.equal((await world.session(sessionId)).state, "Stopped");
   const prefixes = storedPrefixes(world, sessionId);
 
-  await world.tick(61 * MINUTE_MS);
+  await world.tick(12 * HOUR_MS + MINUTE_MS);
 
   assert.equal((await world.session(sessionId)).state, "Stopped");
   const failed = await world.fetch(world.owner, "GET", `/v1/turns/${first.turnId}/failure`);
