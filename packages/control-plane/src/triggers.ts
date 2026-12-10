@@ -216,11 +216,7 @@ const scheduleRefused = (trigger: ScheduleDraft, now: number): Response | null =
       "Give five cron fields, such as 0 7 * * 1-5",
     );
   }
-  if (
-    when.kind === "Cron" &&
-    when.timeZone !== "UTC" &&
-    !Intl.supportedValuesOf("timeZone").includes(when.timeZone)
-  ) {
+  if (when.kind === "Cron" && when.timeZone !== "UTC" && !Intl.supportedValuesOf("timeZone").includes(when.timeZone)) {
     return invalid(
       "Unknown time zone",
       `the Schedule names time zone ${when.timeZone}, which this control plane does not know`,
@@ -357,12 +353,7 @@ const remove = async (env: Env, caller: Caller, triggerId: string): Promise<Resp
   return noContent();
 };
 
-const scheduleChange = async (
-  env: Env,
-  caller: Caller,
-  trigger: Trigger,
-  action: string,
-): Promise<Response> => {
+const scheduleChange = async (env: Env, caller: Caller, trigger: Trigger, action: string): Promise<Response> => {
   const operation = action === "/pause" ? "triggers.pause" : "triggers.resume";
   const refused = triggerRefused(caller, trigger, operation);
   if (refused !== null) return refused;
@@ -419,8 +410,7 @@ export const handleTriggers = async (
   const match = testing ? null : TRIGGER_PATH.exec(pathname);
   const action = match?.[2];
   const single =
-    match !== null &&
-    (action === undefined ? ["GET", "PATCH", "DELETE"].includes(method) : method === "POST");
+    match !== null && (action === undefined ? ["GET", "PATCH", "DELETE"].includes(method) : method === "POST");
   if (!listing && !testing && !single) return null;
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
