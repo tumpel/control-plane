@@ -33,6 +33,8 @@ import {
   sendReady,
 } from "./event-sockets.ts";
 import { type GitHubUser, parseJson, REPOSITORY_TOKEN } from "./github.ts";
+import type { HarnessCatalogEntry } from "./harness-catalog.ts";
+import type { Outcome } from "./hosts.ts";
 import { newId } from "./id.ts";
 import type { Env } from "./index";
 import { type LegacyMember, legacyMembers, type PlaintextRow } from "./legacy-secrets.ts";
@@ -83,6 +85,7 @@ import {
 import { appendEvent, eventCursor, type ListEventsInput, type Listed, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, sealContext } from "./tenant-sessions";
+import type { Trigger } from "./tenant-triggers.ts";
 import { type DueResend, dueResends, pendingResend, takeResend } from "./turn-resend.ts";
 import { type SavedCounter, UsageMeter } from "./usage-meter.ts";
 import { webhookSenderName } from "./webhook-sender.ts";
@@ -276,6 +279,7 @@ export class Tenant extends TenantRecallWebhooks {
     const resent = await this.resendDue(tenantId, Date.now());
     const storage = this.ctx.storage;
     const now = Date.now();
+    await this.fireDueSchedules(tenantId, now, (trigger) => this.checkTriggerStart(tenantId, trigger, now));
     const cleanupAt = await this.cleanup.dueAt(storage);
     if (cleanupAt !== null && cleanupAt <= now) {
       await armTenantAlarm(storage, null);
@@ -283,6 +287,17 @@ export class Tenant extends TenantRecallWebhooks {
     }
     await this.armAlarm();
     if (resent) await this.finish();
+  }
+
+  private checkTriggerStart(tenantId: string, trigger: Trigger, now: number): Outcome<HarnessCatalogEntry> {
+    return checkStart({
+      personaId: trigger.personaId,
+      pins: this.listPins(),
+      union: this.#readPersonaSecretKeys({ tenantId, personaId: trigger.personaId }),
+      model: trigger.model,
+      operation: "triggers.fire",
+      now,
+    });
   }
 
   private async resendDue(tenantId: string, now: number): Promise<boolean> {
@@ -760,14 +775,7 @@ export class Tenant extends TenantRecallWebhooks {
     },
     triggerFired: async (input) => ({
       fired: await this.triggerFired(input, (trigger) =>
-        checkStart({
-          personaId: trigger.personaId,
-          pins: this.listPins(),
-          union: this.#readPersonaSecretKeys({ tenantId: input.tenantId, personaId: trigger.personaId }),
-          model: trigger.model,
-          operation: "triggers.fire",
-          now: input.now,
-        }),
+        this.checkTriggerStart(input.tenantId, trigger, input.now),
       ),
     }),
     recallDelivered: async (input) => ({ accepted: await this.recallDelivered(input) }),

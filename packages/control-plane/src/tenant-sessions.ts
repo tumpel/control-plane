@@ -3063,15 +3063,31 @@ export abstract class TenantSessions extends DurableObject<Env> {
     input: NewSession,
     now: number,
     record: (sessionId: string) => void,
-  ): Promise<SessionStarted<StartedSession>> {
+  ): Promise<SessionStarted<StartedSession>>;
+  protected async begin(
+    tenantId: string,
+    input: NewSession,
+    now: number,
+    record: (sessionId: string) => void,
+    claim: Claim,
+  ): Promise<SessionStarted<StartedSession> | { kind: "NotFound" }>;
+  protected async begin(
+    tenantId: string,
+    input: NewSession,
+    now: number,
+    record: (sessionId: string) => void,
+    claim: Claim | null = null,
+  ): Promise<SessionStarted<StartedSession> | { kind: "NotFound" }> {
     const admitted = await this.admitStart(tenantId, input, now);
     if (admitted.kind !== "Admitted") return admitted;
     const { start, placement } = admitted;
     if (placement.kind === "Refused") return { kind: "Unplaced", hosts: placement.hosts };
     const session = startRow(newId(), start, placement.host.hostId, newId(), now);
-    const turn = this.ctx.storage.transactionSync(() =>
-      this.insertStart(session, newId(), start, () => record(session.session_id)),
-    );
+    const turn = this.ctx.storage.transactionSync(() => {
+      if (claim !== null && claim() !== null) return null;
+      return this.insertStart(session, newId(), start, () => record(session.session_id));
+    });
+    if (turn === null) return { kind: "NotFound" };
     await this.offerAfter(tenantId, session, turn, placement.evict);
     return {
       kind: "Started",
