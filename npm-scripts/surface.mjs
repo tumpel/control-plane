@@ -92,7 +92,6 @@ const DEVICE_WIRE = "device-code wire the CLI signs in with before it holds a to
 const RELEASE_DOWNLOAD = "release download the installer and the supervisor fetch without sign-in";
 const DELIVERY_CHANNEL = "delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19";
 const TOOLS_LATER = "tool management of #236: served from task 4, CLI in task 7";
-const SCHEDULES_LATER = "schedule pause and resume of #371: served from task 4, tools in task 7, CLI in task 9";
 const MISTRAL_LATER = "Mistral sign-in of #213: served with MCP tools from task 5, CLI in task 8";
 
 const ALLOWLIST = {
@@ -140,8 +139,6 @@ const ALLOWLIST = {
   Tools_patch: TOOLS_LATER,
   MistralConnections_getSignIn: MISTRAL_LATER,
   MistralConnections_signIn: MISTRAL_LATER,
-  Triggers_pause: SCHEDULES_LATER,
-  Triggers_resume: SCHEDULES_LATER,
 };
 
 const CLI_ONLY = {
@@ -162,6 +159,14 @@ const MCP_ONLY = {
   Personas_listMetadata: {
     tool: "tumpel_persona_list",
     reason: "MCP lists persona and file metadata through GET /v2/personas; the pinned CLI keeps the full v1 list",
+  },
+  Triggers_pause: {
+    tool: "tumpel_trigger_pause",
+    reason: "the pinned CLI has no tumpel trigger pause yet; it leaves this list when the CLI ships the command",
+  },
+  Triggers_resume: {
+    tool: "tumpel_trigger_resume",
+    reason: "the pinned CLI has no tumpel trigger resume yet; it leaves this list when the CLI ships the command",
   },
 };
 
