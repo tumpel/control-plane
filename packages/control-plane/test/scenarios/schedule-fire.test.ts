@@ -322,11 +322,7 @@ test("a Cron edit across a minute cannot pin its delivered due, and a stale due 
 
   const sql = world.tenantSql();
   sql.exec("DELETE FROM trigger_schedule_dues WHERE trigger_id = ?", created.trigger.triggerId);
-  sql.exec(
-    "INSERT INTO trigger_schedule_dues (trigger_id, due_at) VALUES (?, ?)",
-    created.trigger.triggerId,
-    dueAt,
-  );
+  sql.exec("INSERT INTO trigger_schedule_dues (trigger_id, due_at) VALUES (?, ?)", created.trigger.triggerId, dueAt);
   world.tenantStorage(TENANT_ID).alarmAt = Date.now();
   assert.equal(await world.alarmStep(), true);
   assert.equal(host.holds("TurnOffer"), false);

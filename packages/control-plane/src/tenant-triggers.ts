@@ -385,14 +385,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     if (repeated !== null) return repeated;
     const origin = { kind: "Trigger" as const, triggerId: trigger.triggerId, deliveryId: input.deliveryId };
     if (input.fired.kind === "Refused") return this.refuseFire(trigger, origin, input.fired.refusal, input.now);
-    return this.dispatch(
-      trigger,
-      input.deliveryId,
-      input.fired.prompt,
-      input.fired.repository,
-      input.now,
-      check,
-    );
+    return this.dispatch(trigger, input.deliveryId, input.fired.prompt, input.fired.repository, input.now, check);
   }
 
   private async fireSchedule(

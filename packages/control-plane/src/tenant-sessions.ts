@@ -3022,11 +3022,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  protected startSession(
-    tenantId: string,
-    input: NewSession,
-    now: number,
-  ): Promise<SessionStarted<StartedSession>>;
+  protected startSession(tenantId: string, input: NewSession, now: number): Promise<SessionStarted<StartedSession>>;
   protected startSession(
     tenantId: string,
     input: StartInput,
