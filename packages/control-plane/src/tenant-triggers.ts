@@ -544,6 +544,10 @@ export abstract class TenantTriggers extends TenantWebhooks {
         deliveryId,
       ).rowsWritten;
       if (claimed === 0) return { kind: "NotFound" } as const;
+      if (remove || source.when.kind === "At") {
+        this.deleteTrigger(trigger.triggerId);
+        return null;
+      }
       const db = this.db();
       db.insert(triggerScheduleLastRuns)
         .values({ triggerId: trigger.triggerId, dueAt: deliveryId, firedAt: now })
@@ -552,10 +556,6 @@ export abstract class TenantTriggers extends TenantWebhooks {
           set: { dueAt: deliveryId, firedAt: now },
         })
         .run();
-      if (remove || source.when.kind === "At") {
-        this.deleteTrigger(trigger.triggerId);
-        return null;
-      }
       db.insert(triggerScheduleDues)
         .values({ triggerId: trigger.triggerId, dueAt: nextScheduleDue(source.when, now) })
         .run();
