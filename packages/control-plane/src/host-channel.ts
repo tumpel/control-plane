@@ -200,9 +200,11 @@ export class HostChannel extends DurableObject<Env> {
     const spoken = await control.prepare(message, this.context(null, host, null));
     const read = this.openSocket();
     const guest =
-      (spoken?.type === "TurnOffer" || spoken?.type === "ClaudeSetupBoxOffer") && spoken.harness === "Antigravity"
-        ? await supportsAntigravityGuest(this.env.DB, host.host_id)
-        : false;
+      read !== undefined &&
+      this.attachment(read).connection.phase === "Open" &&
+      (spoken?.type === "TurnOffer" || spoken?.type === "ClaudeSetupBoxOffer") &&
+      spoken.harness === "Antigravity" &&
+      (await supportsAntigravityGuest(this.env.DB, host.host_id));
     const open = this.openSocket();
     if (onlyOpen && open === undefined) return "Offline";
     if (open === undefined) {
