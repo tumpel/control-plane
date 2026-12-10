@@ -208,7 +208,13 @@ export class HostChannel extends DurableObject<Env> {
     const sent = control.send(attachment.connection, message, this.context(open, host, attachment), spoken);
     open.serializeAttachment(attachment);
     await sent;
-    return this.revokedMark() ? "Offline" : "Sent";
+    if (this.revokedMark()) return "Offline";
+    if (message.type === "TurnOffer" && message.harness === "Antigravity") {
+      const current = this.attachment(open).connection;
+      if (current.phase !== "Open" || current.antigravity !== true || spoken?.type === "TurnWithdrawn")
+        return "Incompatible";
+    }
+    return "Sent";
   }
 
   private revokedMark(): boolean {

@@ -37,7 +37,13 @@ import {
   WhoamiSchema,
 } from "@tumpel/schemas";
 import { z } from "zod";
-import { CLAUDE_CODE_VERSION, CODEX_VERSION, GEMINI_VERSION, PI_VERSION } from "../../src/harness-catalog.ts";
+import {
+  ANTIGRAVITY_VERSION,
+  CLAUDE_CODE_VERSION,
+  CODEX_VERSION,
+  GEMINI_VERSION,
+  PI_VERSION,
+} from "../../src/harness-catalog.ts";
 import { newId } from "../../src/id.ts";
 import type { ReleaseManifest } from "../../src/releases.ts";
 import { steerSettings } from "../../src/steer.ts";
@@ -103,6 +109,14 @@ const RELEASE: ReleaseManifest = {
       architecture: "Amd64",
       layerDigest: "5".repeat(64),
       manifestDigest: "6".repeat(64),
+      sizeBytes: 65536,
+    },
+    {
+      harness: "Antigravity",
+      harnessVersion: ANTIGRAVITY_VERSION,
+      architecture: "Amd64",
+      layerDigest: "b".repeat(64),
+      manifestDigest: "c".repeat(64),
       sizeBytes: 65536,
     },
   ],
@@ -223,6 +237,8 @@ const connect = (
   carried: Carried = { received: 0, sent: 0, held: [], turns: [] },
   resend: HostMessage[] = [],
   usage: Partial<HostUsage> = {},
+  guestProtocolVersion?: number,
+  protocolVersion: number = ChannelProtocol.Oldest,
 ): Promise<HostSide> =>
   world.connect(
     id,
@@ -231,6 +247,10 @@ const connect = (
       boxCapacity,
       carried,
       resend,
+      protocolVersion,
+      ...(guestProtocolVersion === undefined
+        ? {}
+        : { guestProtocol: { guestProtocolOldest: 9, guestProtocolVersion } }),
       usage: { memoryBudgetMib: boxCapacity * BoxMemoryLimit.DefaultMib, memoryHeldMib: 0, ...USAGE, ...usage },
     },
   );
@@ -290,7 +310,7 @@ const placed = (packs: Record<string, string[]>): Placement[] =>
     digests.map((digest, index) => ({ digest, packDigest, offset: index * CHUNK_BYTES, length: CHUNK_BYTES })),
   );
 
-const tenant = async () => {
+const tenant = async (guestProtocolVersion?: number, channelProtocolVersion?: number) => {
   tenants += 1;
   const email = `sessions-${tenants}@example.test`;
   const github = `${GITHUB_TOKEN_PREFIX}${tenants}`;
@@ -418,7 +438,16 @@ const tenant = async () => {
   );
   const enrolled = await enrol();
   const hostId = enrolled.id;
-  const host = await connect(hostId, enrolled.key);
+  const host = await connect(
+    hostId,
+    enrolled.key,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    guestProtocolVersion,
+    channelProtocolVersion,
+  );
   await hostState(hostId, "Online");
 
   const completedTurn = async (prompt: string) => {
@@ -1452,6 +1481,19 @@ suite("sessions", () => {
       },
     );
   }
+
+  test("Antigravity sign-in asks for an update when the host supports guest protocol 17 but negotiates an older channel", async () => {
+    const { bearer, refused } = await tenant(17);
+    const created = await postJson("/v1/secret-sets", { name: "Antigravity", secrets: [] }, bearer);
+    assert.equal(created.status, 200);
+    const { secretSetId } = SecretSetSchema.parse(await created.json());
+    const problem = await refused("/v1/claude-setups", {
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ secretSetId, harness: "Antigravity" }),
+    });
+    assert.equal(problem.code, "NoHostOnline");
+    assert.match(problem.fix, /Update the supervisor/);
+  });
 
   test("a box whose Claude Code mints no token within the code's mint budget is waited on past that budget and fails SetupTimedOut when its box says so", async () => {
     const { bearer, host, getJson } = await tenant();

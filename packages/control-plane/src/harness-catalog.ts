@@ -18,6 +18,9 @@ const GEMINI_BUNDLE = {
   siblingBinaryPaths: [],
 };
 
+export const ANTIGRAVITY_VERSION = "1.5.28";
+const ANTIGRAVITY_RELEASE = `https://storage.googleapis.com/antigravity-public/antigravity-cli/${ANTIGRAVITY_VERSION}-5974023193100288`;
+
 export const GOAL_TURN_CAP = 20;
 
 const ANTHROPIC_MODELS = [
@@ -335,6 +338,55 @@ export const HARNESS_CATALOG: readonly HarnessCatalogEntry[] = HarnessCatalogEnt
       archives: [
         { architecture: "Amd64", ...GEMINI_BUNDLE },
         { architecture: "Arm64", ...GEMINI_BUNDLE },
+      ],
+      stripComponents: 0,
+    },
+  },
+  {
+    harness: "Antigravity",
+    compactTranscript: compactorOf("Antigravity") !== null,
+    goals: GOAL_FOLDS.has("Antigravity"),
+    harnessVersion: ANTIGRAVITY_VERSION,
+    credentialChoice: "CatalogOrder",
+    credentials: [
+      {
+        provider: "Google",
+        kind: "CredentialFile",
+        variable: "ANTIGRAVITY_OAUTH_TOKEN",
+        path: ".gemini/antigravity-cli/antigravity-oauth-token",
+        fixed: [],
+        arguments: [],
+        costBasis: "NotBilled",
+        modelSupport: { kind: "ProviderChecked" },
+      },
+      {
+        provider: "Google",
+        kind: "ApiKey",
+        variable: "GEMINI_API_KEY",
+        fixed: [],
+        arguments: ["--settings", '{"modelProvider":"gemini"}'],
+        costBasis: "Billed",
+        modelSupport: { kind: "ProviderChecked" },
+      },
+    ],
+    personaFilePaths: [".gemini/antigravity-cli/settings.json", ".gemini/config/mcp_config.json"],
+    installRecipe: {
+      kind: "Archive",
+      archives: [
+        {
+          architecture: "Amd64",
+          url: `${ANTIGRAVITY_RELEASE}/linux-x64/cli_linux_x64.tar.gz`,
+          sha256: "b648a39bbab6d15c9b8516395cc59a14e39ae6c3ead23dc7f9d98cfe37371613",
+          binaryPath: "antigravity",
+          siblingBinaryPaths: [],
+        },
+        {
+          architecture: "Arm64",
+          url: `${ANTIGRAVITY_RELEASE}/linux-arm/cli_linux_arm64.tar.gz`,
+          sha256: "5080e164544c0fd2f94bb2734e8a510d93793f0d7f0a58e62e5b9542540d7479",
+          binaryPath: "antigravity",
+          siblingBinaryPaths: [],
+        },
       ],
       stripComponents: 0,
     },

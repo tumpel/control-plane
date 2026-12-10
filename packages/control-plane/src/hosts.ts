@@ -6,11 +6,11 @@ import {
   type HostSchema,
   MintedEnrolmentTokenSchema,
 } from "@tumpel/schemas";
-import { and, eq, ne, sql } from "drizzle-orm";
+import { and, eq, gte, lte, ne, sql } from "drizzle-orm";
 import type { z } from "zod";
-import { decodeBase64 } from "./channel/protocol.ts";
+import { ANTIGRAVITY_GUEST_PROTOCOL, decodeBase64 } from "./channel/protocol.ts";
 import { randomToken, sha256Hex, TOKEN_PATTERN } from "./crypto";
-import { hosts as hostsTable } from "./db/central-schema.ts";
+import { hostGuestProtocols, hosts as hostsTable } from "./db/central-schema.ts";
 import { centralDb } from "./db/client.ts";
 import { type HostEntry, HostEntrySchema, type HostRecord } from "./host-record";
 import { type Refused, refuse } from "./http";
@@ -232,15 +232,34 @@ export const enrolHost = async (env: Env, body: HostEnrol, now: number): Promise
   return { ok: true, value: host };
 };
 
-export type OfferSent = "Sent" | "Offline" | "Degraded";
+export type OfferSent = "Sent" | "Offline" | "Degraded" | "Incompatible";
 
-export const listHosts = async (env: Pick<Env, "DB">, tenantId: string): Promise<HostEntry[]> => {
+const antigravityGuestRange = and(
+  gte(hostGuestProtocols.guestProtocolVersion, ANTIGRAVITY_GUEST_PROTOCOL),
+  lte(hostGuestProtocols.guestProtocolOldest, ANTIGRAVITY_GUEST_PROTOCOL),
+);
+
+export const supportsAntigravityGuest = async (db: D1Database, hostId: string): Promise<boolean> =>
+  (await centralDb(db)
+    .select({ hostId: hostGuestProtocols.hostId })
+    .from(hostGuestProtocols)
+    .where(and(eq(hostGuestProtocols.hostId, hostId), antigravityGuestRange))
+    .get()) !== undefined;
+
+export const listHosts = async (env: Pick<Env, "DB">, tenantId: string) => {
   const rows = await centralDb(env.DB)
-    .select()
+    .select({
+      host: hostsTable,
+      antigravityGuest: sql<number>`EXISTS (SELECT 1 FROM ${hostGuestProtocols}
+        WHERE ${hostGuestProtocols.hostId} = ${hostsTable.hostId} AND ${antigravityGuestRange})`,
+    })
     .from(hostsTable)
     .where(eq(hostsTable.tenantId, tenantId))
     .orderBy(hostsTable.createdAt);
-  return rows.map(toHost);
+  return rows.map(({ host, antigravityGuest }) => ({
+    ...toHost(host),
+    antigravityGuest: antigravityGuest === 1,
+  }));
 };
 
 const stateOf = (host: HostEntry, usage: { present: boolean } | undefined): HostEntry["state"] => {
@@ -258,10 +277,10 @@ export const hostOf = async (db: D1Database, tenantId: string, hostId: string): 
   return row === undefined ? null : toHost(row);
 };
 
-export const withReportedHealth = (
-  hosts: HostEntry[],
+export const withReportedHealth = <T extends HostEntry>(
+  hosts: T[],
   reports: { hostId: string; reportedHealth: HostRecord["reportedHealth"]; present: boolean }[],
-): HostRecord[] => {
+): (T & HostRecord)[] => {
   const byHost = new Map(reports.map((report) => [report.hostId, report]));
   return hosts.map((host) => {
     const report = byHost.get(host.hostId);
