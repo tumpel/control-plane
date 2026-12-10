@@ -24,10 +24,6 @@
       ]
     },
     {
-      "path": "./npm-scripts/biome-plugins/no-random-uuid.grit",
-      "includes": ["packages/control-plane/**/*.ts", "!packages/control-plane/src/id.ts"]
-    },
-    {
       "path": "./npm-scripts/biome-plugins/no-sql-exec.grit",
       "includes": [
         "packages/control-plane/src/**/*.ts",
@@ -73,6 +69,42 @@
       }
     }
   },
+  "overrides": [
+    {
+      "includes": ["packages/control-plane/**/*.ts", "!packages/control-plane/src/id.ts"],
+      "linter": {
+        "rules": {
+          "nursery": {
+            "noJsRestrictedProperties": {
+              "level": "error",
+              "options": {
+                "entries": [
+                  {
+                    "object": "crypto",
+                    "property": "randomUUID",
+                    "message": "Mint ids with newId from the shared id module instead of randomUUID."
+                  }
+                ]
+              }
+            }
+          },
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "node:crypto": {
+                    "importNames": ["randomUUID"],
+                    "message": "Mint ids with newId from the shared id module instead of randomUUID."
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
   "javascript": {
     "formatter": {
       "quoteStyle": "double"
