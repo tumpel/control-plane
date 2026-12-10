@@ -198,6 +198,7 @@ export class HostChannel extends DurableObject<Env> {
       return this.revokedMark() ? "Offline" : "Sent";
     }
     const spoken = await control.prepare(message, this.context(null, host, null));
+    const read = this.openSocket();
     const guest =
       (spoken?.type === "TurnOffer" || spoken?.type === "ClaudeSetupBoxOffer") && spoken.harness === "Antigravity"
         ? await supportsAntigravityGuest(this.env.DB, host.host_id)
@@ -212,6 +213,7 @@ export class HostChannel extends DurableObject<Env> {
     if ("protocolVersion" in attachment.connection && attachment.connection.protocolVersion < needed) return "Offline";
     if (
       guest &&
+      open === read &&
       attachment.connection.phase === "Open" &&
       attachment.connection.protocolVersion >= ANTIGRAVITY_CHANNEL_PROTOCOL
     )
