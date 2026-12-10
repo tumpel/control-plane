@@ -774,9 +774,7 @@ export class Tenant extends TenantRecallWebhooks {
       return { deleted };
     },
     triggerFired: async (input) => ({
-      fired: await this.triggerFired(input, (trigger) =>
-        this.checkTriggerStart(input.tenantId, trigger, input.now),
-      ),
+      fired: await this.triggerFired(input, (trigger) => this.checkTriggerStart(input.tenantId, trigger, input.now)),
     }),
     recallDelivered: async (input) => ({ accepted: await this.recallDelivered(input) }),
     completeSubscription: ({ tenantId, subscriptionId, now }) => ({
