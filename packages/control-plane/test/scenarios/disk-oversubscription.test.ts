@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ReportedHostUsageSchema, StartedSessionSchema, TenantEventSchema, TurnSchema } from "@tumpel/schemas";
+import {
+  PersonaSchema,
+  ReportedHostUsageSchema,
+  StartedSessionSchema,
+  TenantEventSchema,
+  TurnSchema,
+} from "@tumpel/schemas";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
@@ -27,7 +33,11 @@ for (const { protocolVersion, diskOversubscriptionPercent, placed } of CASES) {
       JSON.stringify({ diskOversubscriptionPercent }),
     );
     assert.equal(patched.status, 200, await patched.clone().text());
-    const personaId = await mcpPersona(world);
+    const listed = await world.fetch(world.owner, "GET", "/v1/personas");
+    assert.equal(listed.status, 200);
+    const [persona] = PersonaSchema.array().parse(await listed.json());
+    assert.ok(persona);
+    const { personaId } = persona;
     const sized = await world.fetch(
       world.owner,
       "PATCH",
