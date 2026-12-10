@@ -414,7 +414,7 @@ export const TOOLS: ToolDefinition[] = [
     "POST",
     "/v1/personas",
     PersonaCreateSchema,
-    "Create a persona: the harness its sessions run, secretSetId from the sets its sessions use, and secretSetIds when attaching several sets, connectorIds, the connectors its sessions get ([] for none), the harness's own config files at paths the harness catalog accepts, each Inline (base64 content, up to 65536 bytes) or Stored (digest and sizeBytes of an uploaded file), optionally boxMemoryMib, the memory of each box its sessions boot, from 512 up to 65536, 2048 by default, optionally boxDiskMib, the disk of each box, from 32768 (the default) up to 262144, and optionally boxRetention, what happens to a session's box after each turn: Off tears it down once its snapshot is stored, Warm keeps it until the session is stopped or archived, and Auto, the default, keeps it until placement evicts it to make room.",
+    "Create a persona: the harness its sessions run, secretSetId from the sets its sessions use, and secretSetIds when attaching several sets, connectorIds, the connectors its sessions get ([] for none), the harness's own config files at paths the harness catalog accepts, each Inline (base64 content, up to 65536 bytes) or Stored (digest and sizeBytes of an uploaded file), optionally boxMemoryMib, the memory of each box its sessions boot, from 512 up to 65536, 2048 by default, optionally boxDiskMib, the disk of each box, from 32768 up to 262144, 131072 by default, and optionally boxRetention, what happens to a session's box after each turn: Off tears it down once its snapshot is stored, Warm keeps it until the session is stopped or archived, and Auto, the default, keeps it until placement evicts it to make room.",
   ),
   rest(
     "tumpel_persona_upload_file",
@@ -442,7 +442,7 @@ export const TOOLS: ToolDefinition[] = [
     "PUT",
     "/v1/personas/{personaId}",
     PersonaPathSchema.extend(PersonaUpdateSchema.shape),
-    "Replace a persona's name, connectors, box size and files. Send secretSetIds to replace its whole list of secret sets. Leave both secret set fields out to keep the list. Existing sessions keep their connectors. The harness stays fixed. Omitted files are deleted. Omitted boxMemoryMib and boxDiskMib default to 2048 and 32768 MiB, and boxRetention defaults to Auto. Name an unchanged file as Stored by its digest and sizeBytes.",
+    "Replace a persona's name, connectors, box size and files. Send secretSetIds to replace its whole list of secret sets. Leave both secret set fields out to keep the list. Existing sessions keep their connectors. The harness stays fixed. Omitted files are deleted. Omitted boxMemoryMib and boxDiskMib default to 2048 and 131072 MiB, and boxRetention defaults to Auto. Name an unchanged file as Stored by its digest and sizeBytes.",
   ),
   rest(
     "tumpel_persona_patch",

@@ -591,11 +591,10 @@ type ChunkAsk = Extract<
 type CloneFailed = Extract<SessionHostMessage, { type: "TurnRepositoryCloneFailed" }>;
 type TurnFailed = Extract<SessionHostMessage, { type: "TurnFailed" }>;
 type TurnClaim = Extract<SessionHostMessage, { type: "TurnClaim" }>;
-type HostEvent = Exclude<
+type TurnEvent = Extract<
   SessionHostMessage,
-  ChunkAsk | CloneFailed | TurnFailed | TurnClaim | { type: "SnapshotDone" | "SnapshotFailed" }
+  { type: "TurnImageFetching" | "TurnRepositoryReady" | "TurnLines" | "TurnComplete" }
 >;
-type TurnEvent = Exclude<HostEvent, { type: "BoxGone" | "BoxTeardownFailed" }>;
 type ChunkReply = Extract<
   StoredControlMessage,
   {
@@ -4751,6 +4750,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     if (message.type === "BoxGone" || message.type === "BoxTeardownFailed") {
       return this.teardownAnswer(tenantId, hostId, message);
+    }
+    if (message.type === "BoxSuspended" || message.type === "SuspendedDiskEvicted") {
+      return refused(
+        `host ${hostId} sent ${message.type}, which this control plane does not handle; use channel protocol 50 or below`,
+      );
     }
     const offered = this.offeredTurn(hostId, message);
     if (offered.type === "Refused") return offered;

@@ -4,10 +4,13 @@ import { DISK_FREE_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
 import type { HostRecord as Host } from "./host-record.ts";
 import type { HostArchitecture } from "./releases.ts";
 
-export type ReportedHostUsage = Required<z.infer<typeof ReportedHostUsageSchema>> & {
-  boxesWarm: number;
-  diskAllowanceHeldMib: number;
-};
+type HostUsage = z.infer<typeof ReportedHostUsageSchema>;
+
+export type ReportedHostUsage = HostUsage &
+  Required<Pick<HostUsage, "memoryBudgetMib" | "memoryHeldMib" | "diskBudgetMib" | "diskHeldMib">> & {
+    boxesWarm: number;
+    diskAllowanceHeldMib: number;
+  };
 
 export type AdmissionPolicy = Pick<Host, "memoryOversubscriptionPercent" | "diskOversubscriptionPercent">;
 
