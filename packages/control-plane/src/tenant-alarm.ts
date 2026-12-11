@@ -1,9 +1,8 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types/index.ts";
 import { lt, ne } from "drizzle-orm";
 import { durableDb } from "./db/client.ts";
-import * as tenantSchema from "./db/tenant-schema.ts";
-
-const { snapshotDeletions, triggerScheduleDues, turnResends } = tenantSchema;
+import { snapshotDeletions, triggerScheduleDues, turnResends } from "./db/tenant-schema.ts";
+import { MAX_DELETION_SEND_ATTEMPTS } from "./session-archive.ts";
 
 type AlarmStorage = Pick<DurableObjectStorage, "sql" | "transactionSync" | "getAlarm" | "setAlarm" | "deleteAlarm">;
 
@@ -13,7 +12,7 @@ export const armTenantAlarm = async (
   sendingTurnId?: string,
 ): Promise<void> => {
   const armed = await storage.getAlarm();
-  const db = durableDb(storage, tenantSchema);
+  const db = durableDb(storage, {});
   const resend = db
     .select({ resendAt: turnResends.resendAt })
     .from(turnResends)
@@ -30,7 +29,7 @@ export const armTenantAlarm = async (
   const deletion = db
     .select({ retryAt: snapshotDeletions.retryAt })
     .from(snapshotDeletions)
-    .where(lt(snapshotDeletions.attempts, 10))
+    .where(lt(snapshotDeletions.attempts, MAX_DELETION_SEND_ATTEMPTS))
     .orderBy(snapshotDeletions.retryAt)
     .limit(1)
     .get();

@@ -1065,10 +1065,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected async flushSnapshotDeletions(tenantId: string, now: number): Promise<void> {
+    let touched = true;
     try {
-      await queueSnapshotDeletions(this.ctx.storage, this.env.SESSION_ARCHIVE, tenantId, now);
+      touched = await queueSnapshotDeletions(this.ctx.storage, this.env.SESSION_ARCHIVE, tenantId, now);
     } finally {
-      await this.armAlarm();
+      if (touched) await this.armAlarm();
     }
   }
 
@@ -3881,7 +3882,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const bodies = [...unstored, ...stored].map(({ storage_key }) => ({ tenantId, storageKey: storage_key }));
     this.ctx.storage.transactionSync(() => {
       if (session.state !== "Archived") this.setSessionState(sessionId, "Archived", now);
-      const db = durableDb(this.ctx.storage, tenantSchema);
+      const db = durableDb(this.ctx.storage, {});
       db.delete(tenantSchema.suspendedDisks).where(eq(tenantSchema.suspendedDisks.sessionId, sessionId)).run();
       if (restoring !== undefined) return;
       for (const { storageKey } of bodies) {
@@ -3901,8 +3902,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.host(session.host_id).send({ type: "BoxDiscard", sessionId, boxId: session.box_id });
     }
     if (restoring !== undefined) return { kind: "Archived", session: this.presentSession(tenantId, sessionId) };
-    await this.armAlarm();
-    await this.flushSnapshotDeletions(tenantId, now);
+    if (bodies.length > 0) {
+      await this.armAlarm();
+      await this.flushSnapshotDeletions(tenantId, now);
+    }
     await this.cleanup.request(this.ctx.storage, now);
     return { kind: "Archived", session: this.presentSession(tenantId, sessionId) };
   }
@@ -4067,7 +4070,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const disks = tenantSchema.suspendedDisks;
     this.ctx.storage.transactionSync(() => {
       this.setSessionState(session.session_id, "Suspended", now);
-      durableDb(this.ctx.storage, tenantSchema)
+      durableDb(this.ctx.storage, {})
         .insert(disks)
         .values({
           sessionId: session.session_id,
@@ -4184,7 +4187,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         hostId,
         session.box_id,
       );
-      durableDb(this.ctx.storage, tenantSchema)
+      durableDb(this.ctx.storage, {})
         .delete(tenantSchema.suspendedDisks)
         .where(
           and(

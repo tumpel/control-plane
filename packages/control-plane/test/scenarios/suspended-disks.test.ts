@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ChannelProtocol, SessionSchema } from "@tumpel/schemas";
+import { ChannelProtocol, ProblemSchema, SessionSchema } from "@tumpel/schemas";
 import { z } from "zod";
+import { request } from "./harness/server.ts";
 import { type Host, TENANT_ID, World } from "./harness/world.ts";
 
 type Session = z.infer<typeof SessionSchema>;
@@ -227,4 +228,93 @@ test("an eviction keeps its deletion intent when the queue send fails and retrie
     world.deletionDeliveries.map((delivery) => delivery.outcome),
     ["Acked"],
   );
+});
+
+test("a deletion backlog over 100 keys drains in bounded batches within the SQL parameter limit", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const now = Date.now();
+  await world.call("listPersonas", { tenantId: TENANT_ID });
+  for (let at = 0; at < 105; at++) {
+    world
+      .tenantSql()
+      .exec(
+        "INSERT INTO snapshot_deletions (storage_key, attempts, retry_at) VALUES (?, 0, ?)",
+        `${TENANT_ID}/snapshots/backlog-${at}`,
+        now,
+      );
+  }
+  await world.restartTenant();
+  const sql = world.tenantStorage(TENANT_ID).sql;
+  const exec = sql.exec.bind(sql);
+  let maxParams = 0;
+  t.mock.method(sql, "exec", (query: string, ...params: unknown[]) => {
+    if (params.length > maxParams) maxParams = params.length;
+    assert.ok(params.length <= 100, `SQL query bound ${params.length} parameters, over the 100-parameter limit`);
+    return exec(query, ...params);
+  });
+
+  assert.equal(await world.alarmStep(), true);
+  assert.equal(world.deletionSends.length, 100);
+  assert.equal(
+    world.tenantSql().exec<{ count: number }>("SELECT COUNT(*) AS count FROM snapshot_deletions").one().count,
+    5,
+  );
+
+  assert.equal(await world.alarmStep(), true);
+  assert.equal(world.deletionSends.length, 105);
+  assert.equal(
+    world.tenantSql().exec<{ count: number }>("SELECT COUNT(*) AS count FROM snapshot_deletions").one().count,
+    0,
+  );
+  assert.equal(await world.alarmStep(), false);
+  assert.equal(maxParams, 100);
+});
+
+test("archiving an Idle session refuses a concurrent turn sent while awaiting BoxDiscard", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await currentHost(world);
+  const { sessionId, boxId } = await idle(world, host, "archive before a racing turn");
+  const { storage_key: storageKey } = world
+    .tenantSql()
+    .exec<{ storage_key: string }>("SELECT storage_key FROM snapshots WHERE session_id = ?", sessionId)
+    .one();
+  const channel = world.hostChannel(host.hostId);
+  const send = channel.send.bind(channel);
+  const reached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let paused = false;
+  t.mock.method(channel, "send", async (message: Parameters<typeof send>[0]) => {
+    if (message.type === "BoxDiscard" && message.sessionId === sessionId) {
+      paused = true;
+      reached.resolve();
+      await release.promise;
+    }
+    return send(message);
+  });
+
+  const headers = { authorization: `Bearer ${world.owner.token}`, "content-type": "application/json" };
+  const archiving = request(`${world.origin}/v1/sessions/${sessionId}/archive`, { method: "POST", headers });
+  await Promise.race([reached.promise, archiving]);
+  assert.equal(paused, true);
+
+  const sent = await request(`${world.origin}/v1/sessions/${sessionId}/turns`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ prompt: "turn racing archive" }),
+  });
+  assert.equal(sent.status, 409, await sent.clone().text());
+  assert.equal(ProblemSchema.parse(await sent.json()).code, "SessionArchived");
+
+  release.resolve();
+  const archived = await archiving;
+  await world.settle();
+  assert.equal(archived.status, 200, await archived.clone().text());
+  assert.equal(SessionSchema.parse(await archived.json()).state, "Archived");
+  assert.deepEqual(host.take("BoxDiscard"), { type: "BoxDiscard", sessionId, boxId });
+  assert.equal(host.received("TurnOffer").length, 0);
+
+  await world.tick(0);
+  assert.equal(await world.store.head(storageKey), null);
 });
