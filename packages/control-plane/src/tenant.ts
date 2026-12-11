@@ -1601,6 +1601,9 @@ export class Tenant extends TenantRecallWebhooks {
       if (write.kind === "UpdatePersona" && this.getPersona(tenantId, write.personaId) === null) {
         return `persona ${write.personaId}`;
       }
+      if (write.kind === "UpdateTrigger" && this.getTrigger(tenantId, write.triggerId) === null) {
+        return `trigger ${write.triggerId}`;
+      }
     }
     return null;
   }
@@ -1667,6 +1670,13 @@ export class Tenant extends TenantRecallWebhooks {
       }),
     );
     if (!written.ok) return { kind: "Conflict", constraint: written.constraint };
+    if (
+      writes.some(
+        (write) => write.kind === "CreateTrigger" || write.kind === "UpdateTrigger" || write.kind === "DeleteTrigger",
+      )
+    ) {
+      await this.armAlarm();
+    }
     return { kind: "Applied" };
   }
 

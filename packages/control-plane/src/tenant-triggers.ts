@@ -1,5 +1,4 @@
 import {
-  type ConfigTriggerSchema,
   type CreateTriggerResultSchema,
   type ScheduleLastRunSchema,
   type ScheduleStateSchema,
@@ -14,6 +13,7 @@ import {
 import { and, count, eq, lte, ne, type SQL, sql } from "drizzle-orm";
 import type { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
+import type { ConfigTrigger } from "./configs.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import type { HarnessCatalogEntry } from "./harness-catalog.ts";
@@ -30,7 +30,6 @@ import { conditionRows, conditionsOf } from "./trigger-match.ts";
 export type Trigger = z.infer<typeof TriggerSchema>;
 type TriggerCreate = z.infer<typeof TriggerCreateSchema>;
 type TriggerPatch = z.infer<typeof TriggerPatchSchema>;
-type ConfigTrigger = z.infer<typeof ConfigTriggerSchema>;
 type TriggerFired = z.infer<typeof TriggerFiredInputSchema>;
 type TriggerStartRefusal = z.infer<typeof TriggerStartRefusalSchema>;
 type Created = z.infer<typeof CreateTriggerResultSchema>["created"];
@@ -336,6 +335,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       this.previousSource(tenantId, triggerId, trigger.name),
       principalId,
       now,
+      true,
     );
   }
 
@@ -627,6 +627,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     previous: PreviousSource,
     principalId: string,
     now: number,
+    preservePause = false,
   ): void {
     const source = this.storedSource(trigger);
     this.ctx.storage.sql.exec(
@@ -643,8 +644,15 @@ export abstract class TenantTriggers extends TenantWebhooks {
     );
     if (metadataOnly) return;
     const db = this.db();
-    if (previous.kind === "Schedule") this.clearScheduleRows(triggerId, previous);
+    const keptPaused =
+      preservePause && previous.kind === "Schedule" && previous.state.kind === "Paused" && source.kind === "Schedule";
+    if (previous.kind === "Schedule") this.clearScheduleRows(triggerId, previous, keptPaused);
     if (source.kind === "GitHub") {
+      if (previous.kind === "Schedule") {
+        db.delete(tenantSchema.triggerScheduleLastRuns)
+          .where(eq(tenantSchema.triggerScheduleLastRuns.triggerId, triggerId))
+          .run();
+      }
       db.insert(tenantSchema.triggerGithubEvents)
         .values({ triggerId, event: source.event })
         .onConflictDoUpdate({ target: tenantSchema.triggerGithubEvents.triggerId, set: { event: source.event } })
@@ -659,10 +667,10 @@ export abstract class TenantTriggers extends TenantWebhooks {
         .run();
       this.ctx.storage.sql.exec("DELETE FROM trigger_conditions WHERE trigger_id = ?", triggerId);
     }
-    this.writeScheduleRows(triggerId, source, now);
+    this.writeScheduleRows(triggerId, source, now, !keptPaused);
   }
 
-  private clearScheduleRows(triggerId: string, previous: StoredSchedule): void {
+  private clearScheduleRows(triggerId: string, previous: StoredSchedule, keepPause = false): void {
     const db = this.db();
     if (previous.when.kind === "Cron") {
       db.delete(tenantSchema.triggerCronSchedules)
@@ -675,7 +683,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       db.delete(tenantSchema.triggerScheduleDues)
         .where(eq(tenantSchema.triggerScheduleDues.triggerId, triggerId))
         .run();
-    } else {
+    } else if (!keepPause) {
       db.delete(tenantSchema.triggerSchedulePauses)
         .where(eq(tenantSchema.triggerSchedulePauses.triggerId, triggerId))
         .run();
@@ -687,7 +695,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     }
   }
 
-  private writeScheduleRows(triggerId: string, source: ScheduleSource, now: number): void {
+  private writeScheduleRows(triggerId: string, source: ScheduleSource, now: number, arm = true): void {
     const db = this.db();
     const { when, repository } = source;
     if (when.kind === "Cron") {
@@ -697,9 +705,11 @@ export abstract class TenantTriggers extends TenantWebhooks {
     } else {
       db.insert(tenantSchema.triggerAtSchedules).values({ triggerId, at: when.at }).run();
     }
-    db.insert(tenantSchema.triggerScheduleDues)
-      .values({ triggerId, dueAt: nextScheduleDue(when, now) })
-      .run();
+    if (arm) {
+      db.insert(tenantSchema.triggerScheduleDues)
+        .values({ triggerId, dueAt: nextScheduleDue(when, now) })
+        .run();
+    }
     if (repository !== undefined) {
       db.insert(tenantSchema.triggerStartRepositories).values({ triggerId, repository }).run();
     }

@@ -14,7 +14,7 @@ import type { Env } from "./index.ts";
 import { ownerRequired } from "./members.ts";
 import { startable, startTarget } from "./sessions.ts";
 import { tenantApi } from "./tenant-api.ts";
-import { nextScheduleDue, type ScheduleWhen } from "./tenant-schedules.ts";
+import { scheduleIssue } from "./tenant-schedules.ts";
 import { TARGETS_PER_SESSION, TARGETS_PER_TENANT, type Trigger } from "./tenant-triggers.ts";
 import { fillPrompt, matches, verdicts } from "./trigger-match.ts";
 import { dropRoute, matchedTriggers, projectRoute } from "./trigger-routes.ts";
@@ -160,15 +160,6 @@ const sourceRefused = (source: TriggerCreate["source"], operation: string): Resp
         "Create the trigger on a GitHub event or a Schedule",
       );
 
-const dueChecked = (when: ScheduleWhen, now: number): { ok: true } | { ok: false; reason: string } => {
-  try {
-    nextScheduleDue(when, now);
-    return { ok: true };
-  } catch (error) {
-    return { ok: false, reason: error instanceof Error ? error.message : String(error) };
-  }
-};
-
 const scheduleRefused = (trigger: ScheduleDraft, now: number): Response | null => {
   const { source, handover, sessionId } = trigger;
   if (handover !== undefined && source.kind !== "Schedule") {
@@ -186,50 +177,8 @@ const scheduleRefused = (trigger: ScheduleDraft, now: number): Response | null =
       "Drop sessionId for a handover, or drop handover for a wake-up",
     );
   }
-  if (sessionId === undefined && source.repository === undefined) {
-    return invalid(
-      "Schedule needs a repository",
-      "this Schedule starts a fresh session, which needs a repository to clone",
-      "Set source.repository to the GitHub repository the started session runs on",
-    );
-  }
-  if (sessionId !== undefined && source.repository !== undefined) {
-    return invalid(
-      "Wake-up cannot name a repository",
-      `this Schedule sends its prompt to existing session ${sessionId}, which already has a repository`,
-      "Drop source.repository, or drop sessionId to start a fresh session",
-    );
-  }
-  const { missingFields } = fillPrompt(trigger.prompt, {});
-  if (missingFields.length > 0) {
-    return invalid(
-      "Schedule prompt has placeholders",
-      `a Schedule has no event payload, so its prompt cannot fill ${missingFields.join(", ")}`,
-      "Write the prompt as it must be sent, without {{field}} placeholders",
-    );
-  }
-  const { when } = source;
-  if (when.kind === "Cron" && when.expression.trim().split(/\s+/).length !== 5) {
-    return invalid(
-      "Invalid cron expression",
-      `cron ${when.expression} must have five fields: minute, hour, day of month, month and day of week`,
-      "Give five cron fields, such as 0 7 * * 1-5",
-    );
-  }
-  if (when.kind === "Cron" && when.timeZone !== "UTC" && !Intl.supportedValuesOf("timeZone").includes(when.timeZone)) {
-    return invalid(
-      "Unknown time zone",
-      `the Schedule names time zone ${when.timeZone}, which this control plane does not know`,
-      "Use an IANA time zone name, such as Europe/Amsterdam or UTC",
-    );
-  }
-  const checked = dueChecked(when, now);
-  if (checked.ok) return null;
-  return invalid(
-    "Schedule has no next run",
-    `the Schedule's time cannot produce a next run: ${checked.reason}`,
-    "Give a valid five-field cron expression and IANA time zone, or a valid At time",
-  );
+  const issue = scheduleIssue(source, trigger.prompt, sessionId, now);
+  return issue === null ? null : invalid(issue.title, issue.detail, issue.fix);
 };
 
 const personaNotFound = (personaId: string): Response =>

@@ -6,7 +6,6 @@ import {
   ProblemResponseSchema,
   ProblemSchema,
   SecretValueSchema,
-  type TenantConfigApplySchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
 import { decodeBase64 } from "./channel/protocol.ts";
@@ -40,12 +39,12 @@ import { type PersonaFileWrite, type StoredFile, sha256Hex } from "./persona-fil
 import { keyPrefixMismatch, unreadableSecretSet } from "./secret-members.ts";
 import { everySession } from "./sessions.ts";
 import type { ConfigApplied } from "./tenant.ts";
-import { tenantApi } from "./tenant-api.ts";
+import { type TenantConfigApplyWithScheduleSchema, tenantApi } from "./tenant-api.ts";
 import { dropRoute, projectRoute } from "./trigger-routes.ts";
 import { turnRefused } from "./triggers.ts";
 import { personaFiles, pinRefusal, repositoryTokenUser } from "./write-checks.ts";
 
-type ApplyRequest = z.infer<typeof TenantConfigApplySchema>;
+type ApplyRequest = z.infer<typeof TenantConfigApplyWithScheduleSchema>;
 type ConfigChange = ReturnType<typeof changeOf>;
 type ConfigFileDigest = z.infer<typeof ConfigFileDigestSchema>;
 type Outcome<T> = { ok: true; value: T } | { ok: false; response: Response };
@@ -365,10 +364,20 @@ const committed = (applied: ConfigApplied): Response | null => {
   });
 };
 
-const projectRoutes = async (env: Env, tenantId: string, steps: Step[]): Promise<void> => {
+const projectRoutes = async (env: Env, tenantId: string, steps: Step[], previous: Live["triggers"]): Promise<void> => {
   const { triggers } = await tenantApi(env.TENANT, tenantId).call("listTriggers", { tenantId });
+  const byId = new Map(triggers.map((trigger) => [trigger.triggerId, trigger]));
+  const previousById = new Map(previous.map((trigger) => [trigger.triggerId, trigger]));
   for (const trigger of triggers) await projectRoute(env.DB, trigger);
-  for (const step of steps) if (step.kind === "DeleteTrigger") await dropRoute(env.DB, tenantId, step.triggerId);
+  for (const step of steps) {
+    if (step.kind !== "DeleteTrigger" && step.kind !== "UpdateTrigger") continue;
+    const prior = previousById.get(step.triggerId);
+    if (prior === undefined || prior.source.kind === "Schedule") continue;
+    if (step.kind === "DeleteTrigger") await dropRoute(env.DB, tenantId, step.triggerId);
+    else if (step.trigger.source.kind === "Schedule") {
+      await dropRoute(env.DB, tenantId, step.triggerId, byId.get(step.triggerId)?.updatedAt);
+    }
+  }
 };
 
 export const applyConfig = async (body: ApplyRequest, env: Env, caller: Caller): Promise<Response> => {
@@ -378,10 +387,12 @@ export const applyConfig = async (body: ApplyRequest, env: Env, caller: Caller):
   if (problems.length > 0) return stopped(problems);
   const live = await readLive(env, tenantId, OPERATION);
   if (!live.ok) return live.response;
+  const now = Date.now();
   const values = new Map(body.secretValues.map((each) => [each.env, each.value]));
   const planned = planOf(
     { config: body.config, files, expiryValues: body.expiryValues, secretEnvs: new Set(values.keys()) },
     live.value,
+    now,
   );
   if (!planned.ok) return refusedPlan(planned, "Apply");
   const missing = missingValues(planned.steps, values);
@@ -392,11 +403,10 @@ export const applyConfig = async (body: ApplyRequest, env: Env, caller: Caller):
   const writes = await prepared(planned.steps, live.value, body.config, values, env, caller);
   if (!writes.ok) return writes.response;
   const refused = committed(
-    (await tenantApi(env.TENANT, tenantId).call("applyConfig", { tenantId, writes: writes.value, now: Date.now() }))
-      .applied,
+    (await tenantApi(env.TENANT, tenantId).call("applyConfig", { tenantId, writes: writes.value, now })).applied,
   );
   if (refused !== null) return refused;
-  if (body.config.triggers !== undefined) await projectRoutes(env, tenantId, planned.steps);
+  if (body.config.triggers !== undefined) await projectRoutes(env, tenantId, planned.steps, live.value.triggers);
   const applied = planned.steps.filter((step) => step.kind !== "LabelHost").map(changeOf);
   for (const step of planned.steps) {
     if (step.kind !== "LabelHost") continue;

@@ -8,13 +8,13 @@ import {
   PersonaFileLimit,
   SecretSetSchema,
   SessionSchema,
-  TenantConfigSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
-import { type Desired, type Live, type Planned, planOf, type SentFile, type Step } from "../src/configs.ts";
+import { changeOf, type Desired, type Live, type Planned, planOf, type SentFile, type Step } from "../src/configs.ts";
 import { StoredPersonaSchema } from "../src/persona-files.ts";
+import { TenantConfigWithScheduleSchema } from "../src/tenant-api.ts";
 
-type TenantConfig = z.infer<typeof TenantConfigSchema>;
+type TenantConfig = z.infer<typeof TenantConfigWithScheduleSchema>;
 type ConfigPersona = TenantConfig["personas"][number];
 type ConfigSecretSet = TenantConfig["secretSets"][number];
 
@@ -25,19 +25,19 @@ const persona = (
   files: unknown[] = [],
   connectorNames: string[] = [],
 ): ConfigPersona =>
-  TenantConfigSchema.shape.personas.element.parse({ name, harness, secretSetName, files, connectorNames });
+  TenantConfigWithScheduleSchema.shape.personas.element.parse({ name, harness, secretSetName, files, connectorNames });
 
 const member = (key: string): Record<string, string> =>
   key === "ANTHROPIC_API_KEY" ? { kind: "ApiKey", name: key, provider: "Anthropic" } : { kind: "Variable", name: key };
 
 const secretSet = (name: string, keys: string[]): ConfigSecretSet =>
-  TenantConfigSchema.shape.secretSets.element.parse({
+  TenantConfigWithScheduleSchema.shape.secretSets.element.parse({
     name,
     secrets: keys.map((key) => ({ ...member(key), valueFrom: { env: key } })),
   });
 
 const config = (parts: Partial<Omit<TenantConfig, "$schema">> = {}): TenantConfig =>
-  TenantConfigSchema.parse({
+  TenantConfigWithScheduleSchema.parse({
     $schema: "https://example.test/TenantConfig.json",
     personas: [persona("Default", "ClaudeCode", "prod")],
     secretSets: [secretSet("prod", ["ANTHROPIC_API_KEY"])],
@@ -190,7 +190,7 @@ const differs = config({
 
 const subscription = config({
   secretSets: [
-    TenantConfigSchema.shape.secretSets.element.parse({
+    TenantConfigWithScheduleSchema.shape.secretSets.element.parse({
       name: "prod",
       secrets: [
         {
@@ -582,6 +582,147 @@ test("a handover stays out of config deletes and its name cannot become a config
     planOf(desired(config({ triggers: [named] })), steady({ triggers: [handover] })),
     problems(
       'trigger "hand-over" has the name of targeted trigger g3, which waits for session s1; give the config trigger another name',
+    ),
+  );
+});
+
+test("a Cron schedule plans create, ignores pause and lastRun when unchanged, updates on change, deletes when dropped, and stays when omitted", () => {
+  const morning = {
+    name: "morning-briefing",
+    source: {
+      kind: "Schedule" as const,
+      when: { kind: "Cron" as const, expression: "0 7 * * *", timeZone: "Europe/Amsterdam" },
+      repository: "https://github.com/acme/app",
+    },
+    personaName: "Default",
+    model: "claude-test",
+    prompt: "Plan the day",
+  };
+  const paused = {
+    triggerId: "s1",
+    tenantId: "t1",
+    name: "morning-briefing",
+    source: {
+      kind: "Schedule" as const,
+      when: { kind: "Cron" as const, expression: "0 7 * * *", timeZone: "Europe/Amsterdam" },
+      repository: "https://github.com/acme/app",
+      state: { kind: "Paused" as const, pausedAt: "2026-12-10T06:00:00Z" },
+      lastRun: { kind: "Ran" as const, dueAt: "2026-12-09T06:00:00Z", firedAt: "2026-12-09T06:00:01Z" },
+    },
+    personaId: "p1",
+    model: "claude-test",
+    prompt: "Plan the day",
+    principalId: "u1",
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const created = planOf(desired(config({ triggers: [morning] })), steady());
+  assert.deepEqual(created, steps({ kind: "CreateTrigger", trigger: morning }));
+  if (created.ok && created.steps[0] !== undefined) {
+    assert.equal(
+      changeOf(created.steps[0]).description,
+      "create trigger morning-briefing on Schedule cron 0 7 * * * (Europe/Amsterdam) starting persona Default",
+    );
+  }
+  assert.deepEqual(planOf(desired(config({ triggers: [morning] })), steady({ triggers: [paused] })), steps());
+  const changed = {
+    ...morning,
+    source: {
+      ...morning.source,
+      when: { kind: "Cron" as const, expression: "30 8 * * 1-5", timeZone: "Europe/Amsterdam" },
+    },
+  };
+  const updated = planOf(desired(config({ triggers: [changed] })), steady({ triggers: [paused] }));
+  assert.deepEqual(updated, steps({ kind: "UpdateTrigger", triggerId: "s1", trigger: changed }));
+  if (updated.ok && updated.steps[0] !== undefined) {
+    assert.equal(
+      changeOf(updated.steps[0]).description,
+      "update trigger morning-briefing (s1) on Schedule cron 30 8 * * 1-5 (Europe/Amsterdam) starting persona Default",
+    );
+  }
+  assert.deepEqual(
+    planOf(desired(config({ triggers: [] })), steady({ triggers: [paused] })),
+    steps({ kind: "DeleteTrigger", triggerId: "s1", name: "morning-briefing" }),
+  );
+  assert.deepEqual(planOf(desired(config()), steady({ triggers: [paused] })), steps());
+});
+
+test("invalid schedule triggers stop the config plan", () => {
+  const base = {
+    name: "bad-schedule",
+    source: {
+      kind: "Schedule" as const,
+      when: { kind: "Cron" as const, expression: "0 7 * * *", timeZone: "UTC" },
+      repository: "https://github.com/acme/app",
+    },
+    personaName: "Default",
+    model: "claude-test",
+    prompt: "Plan the day",
+  };
+  assert.deepEqual(
+    planOf(
+      desired(
+        config({
+          triggers: [
+            {
+              ...base,
+              source: { kind: "Schedule" as const, when: base.source.when },
+            },
+          ],
+        }),
+      ),
+      steady(),
+    ),
+    problems(
+      'trigger "bad-schedule": this Schedule starts a fresh session, which needs a repository to clone; Set source.repository to the GitHub repository the started session runs on',
+    ),
+  );
+  assert.deepEqual(
+    planOf(desired(config({ triggers: [{ ...base, prompt: "Review {{sha}}" }] })), steady()),
+    problems(
+      'trigger "bad-schedule": a Schedule has no event payload, so its prompt cannot fill sha; Write the prompt as it must be sent, without {{field}} placeholders',
+    ),
+  );
+  assert.deepEqual(
+    planOf(
+      desired(
+        config({
+          triggers: [
+            {
+              ...base,
+              source: {
+                ...base.source,
+                when: { kind: "Cron" as const, expression: "* * * *", timeZone: "UTC" },
+              },
+            },
+          ],
+        }),
+      ),
+      steady(),
+    ),
+    problems(
+      'trigger "bad-schedule": cron * * * * must have five fields: minute, hour, day of month, month and day of week; Give five cron fields, such as 0 7 * * 1-5',
+    ),
+  );
+  assert.deepEqual(
+    planOf(
+      desired(
+        config({
+          triggers: [
+            {
+              ...base,
+              source: {
+                ...base.source,
+                when: { kind: "Cron" as const, expression: "0 7 * * *", timeZone: "Mars/Olympus" },
+              },
+            },
+          ],
+        }),
+      ),
+      steady(),
+    ),
+    problems(
+      'trigger "bad-schedule": the Schedule names time zone Mars/Olympus, which this control plane does not know; Use an IANA time zone name, such as Europe/Amsterdam or UTC',
     ),
   );
 });
