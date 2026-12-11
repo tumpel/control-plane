@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { PersonaFileLimit } from "@tumpel/schemas";
-import { ANTIGRAVITY_VERSION, CLAUDE_CODE_VERSION, catalogEntry } from "../src/harness-catalog.ts";
 import {
   type BlobStore,
   checkFiles,
@@ -12,12 +11,6 @@ import {
   readPersona,
   storeFiles,
 } from "../src/persona-files.ts";
-
-const claudeCode = catalogEntry("ClaudeCode", CLAUDE_CODE_VERSION);
-if (claudeCode === undefined) throw new Error(`the catalog lists no ClaudeCode ${CLAUDE_CODE_VERSION}`);
-
-const antigravity = catalogEntry("Antigravity", ANTIGRAVITY_VERSION);
-if (antigravity === undefined) throw new Error(`the catalog lists no Antigravity ${ANTIGRAVITY_VERSION}`);
 
 const inline = (path: string, bytes: number): PersonaFileWrite => ({
   source: "Inline",
@@ -33,7 +26,7 @@ const stored = (path: string, sizeBytes: number): PersonaFileWrite => ({
 });
 
 test("an inline file at the cap is accepted with its digest, and one byte more is refused with the upload route", async () => {
-  const atCap = await checkFiles(claudeCode, [inline(".claude/CLAUDE.md", PersonaFileLimit.InlineFileBytes)], "test");
+  const atCap = await checkFiles([inline(".claude/CLAUDE.md", PersonaFileLimit.InlineFileBytes)], "test");
   assert.ok(atCap.ok);
   assert.deepEqual(
     atCap.files.map(({ path, digest, sizeBytes }) => [path, digest, sizeBytes]),
@@ -45,11 +38,7 @@ test("an inline file at the cap is accepted with its digest, and one byte more i
       ],
     ],
   );
-  const over = await checkFiles(
-    claudeCode,
-    [inline(".claude/CLAUDE.md", PersonaFileLimit.InlineFileBytes + 1)],
-    "test",
-  );
+  const over = await checkFiles([inline(".claude/CLAUDE.md", PersonaFileLimit.InlineFileBytes + 1)], "test");
   assert.ok(!over.ok);
   assert.equal(over.problem.title, "Persona file too large to send inline");
   assert.match(over.problem.fix, /Upload a file larger than 65536 bytes first/);
@@ -57,7 +46,6 @@ test("an inline file at the cap is accepted with its digest, and one byte more i
 
 test("files that together pass the persona cap are refused, even when each fits", async () => {
   const fits = await checkFiles(
-    claudeCode,
     [
       stored(".claude/CLAUDE.md", PersonaFileLimit.PersonaBytes - PersonaFileLimit.InlineFileBytes),
       inline(".claude/settings.json", PersonaFileLimit.InlineFileBytes),
@@ -66,7 +54,6 @@ test("files that together pass the persona cap are refused, even when each fits"
   );
   assert.ok(fits.ok);
   const over = await checkFiles(
-    claudeCode,
     [
       stored(".claude/CLAUDE.md", PersonaFileLimit.PersonaBytes - PersonaFileLimit.InlineFileBytes + 1),
       inline(".claude/settings.json", PersonaFileLimit.InlineFileBytes),
@@ -78,30 +65,26 @@ test("files that together pass the persona cap are refused, even when each fits"
   assert.match(over.problem.detail, new RegExp(`${PersonaFileLimit.PersonaBytes + 1} bytes`));
 });
 
-test("a file at a path the harness does not read is refused with the paths it accepts", async () => {
-  const refused = await checkFiles(claudeCode, [inline(".bashrc", 4)], "personas.create");
-  assert.ok(!refused.ok);
-  assert.equal(refused.problem.title, "Path not read by the harness");
-  assert.equal(
-    refused.problem.detail,
-    `personas.create gives ClaudeCode a file at .bashrc, which ClaudeCode ${CLAUDE_CODE_VERSION} does not read; it accepts ${claudeCode.personaFilePaths.join(", ")}`,
-  );
-  const repeated = await checkFiles(claudeCode, [inline(".claude.json", 2), inline(".claude.json", 2)], "test");
-  assert.ok(!repeated.ok);
-  assert.equal(repeated.problem.title, "Repeated persona file");
-});
-
-test("Antigravity accepts global agent instruction files alongside its settings and MCP config", async () => {
+test("any safe relative path is accepted, while dot segments and repeated paths are refused", async () => {
   const accepted = await checkFiles(
-    antigravity,
-    [inline(".gemini/AGENTS.md", 4), inline(".gemini/GEMINI.md", 4)],
+    [inline(".bashrc", 4), inline(".gemini/AGENTS.md", 4), inline(".gemini/GEMINI.md", 4)],
     "personas.create",
   );
   assert.ok(accepted.ok);
   assert.deepEqual(
     accepted.files.map((file) => file.path),
-    [".gemini/AGENTS.md", ".gemini/GEMINI.md"],
+    [".bashrc", ".gemini/AGENTS.md", ".gemini/GEMINI.md"],
   );
+
+  for (const badPath of ["../.bashrc", "a/../b", "./.bashrc", "/.bashrc"]) {
+    const refused = await checkFiles([inline(badPath, 4)], "personas.create");
+    assert.ok(!refused.ok);
+    assert.equal(refused.problem.title, "Invalid persona file path");
+  }
+
+  const repeated = await checkFiles([inline(".claude.json", 2), inline(".claude.json", 2)], "test");
+  assert.ok(!repeated.ok);
+  assert.equal(repeated.problem.title, "Repeated persona file");
 });
 
 class MemoryBlobs implements BlobStore {
