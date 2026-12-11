@@ -174,7 +174,6 @@ export abstract class TenantSubscriptions extends TenantSessions {
       query`SELECT state FROM sessions WHERE session_id = ${create.sessionId}`,
     );
     if (session === undefined) return { kind: "NotFound" };
-    if (session.state === "Archived") return { kind: "Archived" };
     if (session.state === "Failed") return { kind: "Failed" };
     if (create.crewTags.length > 0) {
       const persona = this.subscriptionSession(create.sessionId);
@@ -338,9 +337,8 @@ export abstract class TenantSubscriptions extends TenantSessions {
     const eventId = super.appendEvent(event, now);
     if (!("sessionId" in event)) return eventId;
     if (event.event === "TurnCompleted" || event.event === "TurnFailed") this.deliveryEnded(event, now);
-    if (event.event === "SessionArchived" || event.event === "SessionFailed") {
-      const ended = event.event;
-      for (const row of this.openSubscriptions(event.sessionId)) this.end(row, ended, now);
+    if (event.event === "SessionFailed") {
+      for (const row of this.openSubscriptions(event.sessionId)) this.end(row, event.event, now);
     }
     this.matchCrew(event, now);
     return eventId;

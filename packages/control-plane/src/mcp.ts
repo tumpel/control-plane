@@ -827,7 +827,7 @@ export const TOOLS: ToolDefinition[] = [
     "POST",
     "/v1/sessions/{sessionId}/archive",
     SessionPathSchema,
-    "Archive an Idle, Stopped or Failed session: discard an Idle session's box without a snapshot, delete its snapshots, keep its transcript readable and refuse every later send. Final; archiving an Archived session returns it as it is. Refused while a turn runs or the session stops, and while an Idle session's host is offline. Returns the archived session.",
+    "Archive an Idle, Stopped or Failed session: discard an Idle session's box without a snapshot, delete its snapshots, and keep its transcript readable and its tags, subscriptions and triggers; a later send, subscription delivery or trigger wakes it on a fresh box. Archiving an Archived session returns it as it is. Refused while a turn runs or the session stops, and while an Idle session's host is offline. Returns the archived session.",
   ),
   rest(
     "tumpel_subscription_create",
