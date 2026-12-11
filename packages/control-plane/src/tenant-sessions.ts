@@ -4083,7 +4083,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         `host ${hostId} evicted box ${message.boxId} of session ${message.sessionId} of tenant ${tenantId}, which is not its current box on that host`,
       );
     }
-    if (session.state !== "Suspended") {
+    if (session.state !== "Suspended" && session.state !== "Archived") {
       return refused(
         `host ${hostId} evicted box ${message.boxId} while session ${message.sessionId} was ${session.state}`,
       );
