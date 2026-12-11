@@ -836,7 +836,7 @@ export const stopSession = async (
   const { session } = await tenant.call("getSession", { tenantId: caller.tenantId, sessionId });
   if (session === null) return sessionNotFound(sessionId);
   if (session.state === "Archived") return sessionArchived(sessionId, "stop");
-  if (session.state !== "Stopped" && session.state !== "Stopping" && session.state !== "Failed") {
+  if (!["Suspended", "Stopped", "Stopping", "Failed"].includes(session.state)) {
     const offline = await hostOffline(env, caller, session, "stop the session again");
     if (offline !== null) return offline;
   }

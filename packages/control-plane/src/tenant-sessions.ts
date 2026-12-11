@@ -2089,10 +2089,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private async evictionSettled(tenantId: string, sessionId: string): Promise<void> {
     const settled = this.sessionRow(sessionId);
     if (settled?.state === "Stopping") return;
-    const next = settled?.state === "Stopped" ? null : this.nextQueued(sessionId);
+    const freed = settled?.state === "Stopped" || settled?.state === "Suspended";
+    const next = freed ? null : this.nextQueued(sessionId);
     if (next !== null) await this.runQueued(tenantId, next);
     if (settled === null) return;
-    await this.roomAvailable(tenantId, settled.host_id, settled.state === "Stopped");
+    await this.roomAvailable(tenantId, settled.host_id, freed);
   }
 
   protected async roomAvailable(tenantId: string, hostId: string, held: boolean): Promise<void> {
@@ -3823,7 +3824,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.stopBox(tenantId, session, latest);
       return { kind: "Stopping", session: this.presentSession(tenantId, sessionId) };
     }
-    if (session.state === "Stopped" || session.state === "Failed") {
+    if (session.state === "Suspended" || session.state === "Stopped" || session.state === "Failed") {
       const held = session.state === "Stopped" ? this.waitingTurns(sessionId) : [];
       if (held[0] !== undefined && cancelledBy === null) return { kind: "InFlight", turnId: held[0] };
       cancelResend(this.ctx.storage, sessionId);
@@ -4060,11 +4061,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     await this.host(session.host_id).send(order);
   }
 
-  private boxSuspended(
+  private async boxSuspended(
     tenantId: string,
     hostId: string,
     message: Extract<HostMessage, { type: "BoxSuspended" }>,
-  ): Refused | null {
+  ): Promise<Refused | null> {
     const session = this.sessionRow(message.sessionId);
     if (session === null || session.host_id !== hostId || session.box_id !== message.boxId) {
       return refused(
@@ -4101,6 +4102,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         })
         .run();
     });
+    await this.evictionSettled(tenantId, session.session_id);
     return null;
   }
 

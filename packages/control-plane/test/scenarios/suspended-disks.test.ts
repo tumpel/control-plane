@@ -75,6 +75,10 @@ test("BoxSuspended records the retained disk, BoxGone stops the session, and tim
     events(world, sessionId).filter((event) => event === "SessionSuspended"),
     ["SessionSuspended"],
   );
+  const stopped = await world.fetch(world.owner, "POST", `/v1/sessions/${sessionId}/stop`);
+  assert.equal(stopped.status, 200, await stopped.clone().text());
+  assert.equal(SessionSchema.parse(await stopped.json()).state, "Suspended");
+  assert.equal(host.received("BoxTeardown").length, 0);
 
   await host.says({ type: "BoxGone", sessionId, boxId });
 
