@@ -267,6 +267,7 @@ export class Tenant extends TenantRecallWebhooks {
       await this.holdDataKey();
       await this.sealPlaintext();
       await this.openMeter();
+      await this.armAlarm();
     });
   }
 
@@ -274,6 +275,7 @@ export class Tenant extends TenantRecallWebhooks {
     await this.opened;
     const tenantId = this.tenantName();
     const now = Date.now();
+    await this.flushSnapshotDeletions(tenantId, now);
     const resent = await this.resendDue(tenantId, now);
     await this.fireSchedules(tenantId, now, (trigger) =>
       checkStart({

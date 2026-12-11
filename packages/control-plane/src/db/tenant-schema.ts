@@ -669,6 +669,12 @@ export const sessions = sqliteTable(
   ],
 );
 
+export const snapshotDeletions = sqliteTable("snapshot_deletions", {
+  storageKey: text("storage_key").primaryKey(),
+  attempts: integer("attempts").notNull(),
+  retryAt: integer("retry_at").notNull(),
+});
+
 export const snapshotFailures = sqliteTable(
   "snapshot_failures",
   {

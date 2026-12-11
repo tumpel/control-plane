@@ -151,7 +151,7 @@ import {
   toMember,
   unreadableSecretSet,
 } from "./secret-members.ts";
-import { sendDeletions } from "./session-archive.ts";
+import { queueSnapshotDeletions } from "./session-archive.ts";
 import { drawSessionName } from "./session-names.ts";
 import { why } from "./sessions.ts";
 import { presenceGraceMs, settingsOf, turnCredentialSeconds } from "./settings";
@@ -1062,6 +1062,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected async armAlarm(sendingTurnId?: string): Promise<void> {
     const storage = this.ctx.storage;
     await armTenantAlarm(storage, await this.cleanup.dueAt(storage), sendingTurnId);
+  }
+
+  protected async flushSnapshotDeletions(tenantId: string, now: number): Promise<void> {
+    try {
+      await queueSnapshotDeletions(this.ctx.storage, this.env.SESSION_ARCHIVE, tenantId, now);
+    } finally {
+      await this.armAlarm();
+    }
   }
 
   private sessionRow(sessionId: string): SessionRow | null {
@@ -3845,12 +3853,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const sql = this.ctx.storage.sql;
     const detail = "the session was archived while the turn waited for a box, so the turn never ran";
     for (const turnId of this.waitingTurns(sessionId)) this.cancelWaiting(sessionId, turnId, "Cancelled", detail, now);
-    if (session.state !== "Archived") this.setSessionState(sessionId, "Archived", now);
     cancelResend(this.ctx.storage, sessionId);
-    durableDb(this.ctx.storage, tenantSchema)
-      .delete(tenantSchema.suspendedDisks)
-      .where(eq(tenantSchema.suspendedDisks.sessionId, sessionId))
-      .run();
     if (session.state === "Idle" || (session.state === "Suspended" && !diskGone)) {
       await this.host(session.host_id).send({ type: "BoxDiscard", sessionId, boxId: session.box_id });
     }
@@ -3868,23 +3871,38 @@ export abstract class TenantSessions extends DurableObject<Env> {
         JSON.stringify(IN_FLIGHT),
       )
       .toArray();
-    if (restoring !== undefined) return { kind: "Archived", session: this.presentSession(tenantId, sessionId) };
-    const unstored = sql
-      .exec<{ storage_key: string }>(
-        "SELECT storage_key FROM snapshot_requests WHERE session_id = ?1 UNION SELECT storage_key FROM snapshot_failures WHERE session_id = ?1 AND storage_key != ''",
-        sessionId,
-      )
-      .toArray();
-    const stored = this.storedSnapshots("WHERE session_id = ?", sessionId);
-    await sendDeletions(
-      this.env.SESSION_ARCHIVE,
-      [...unstored, ...stored].map(({ storage_key }) => ({ tenantId, storageKey: storage_key })),
-    );
+    const unstored =
+      restoring === undefined
+        ? sql
+            .exec<{ storage_key: string }>(
+              "SELECT storage_key FROM snapshot_requests WHERE session_id = ?1 UNION SELECT storage_key FROM snapshot_failures WHERE session_id = ?1 AND storage_key != ''",
+              sessionId,
+            )
+            .toArray()
+        : [];
+    const stored = restoring === undefined ? this.storedSnapshots("WHERE session_id = ?", sessionId) : [];
+    const bodies = [...unstored, ...stored].map(({ storage_key }) => ({ tenantId, storageKey: storage_key }));
     this.ctx.storage.transactionSync(() => {
+      if (session.state !== "Archived") this.setSessionState(sessionId, "Archived", now);
+      const db = durableDb(this.ctx.storage, tenantSchema);
+      db.delete(tenantSchema.suspendedDisks).where(eq(tenantSchema.suspendedDisks.sessionId, sessionId)).run();
+      if (restoring !== undefined) return;
+      for (const { storageKey } of bodies) {
+        db.insert(tenantSchema.snapshotDeletions)
+          .values({ storageKey, attempts: 0, retryAt: now })
+          .onConflictDoUpdate({
+            target: tenantSchema.snapshotDeletions.storageKey,
+            set: { attempts: 0, retryAt: now },
+          })
+          .run();
+      }
       this.releaseSnapshots(stored);
       sql.exec("DELETE FROM snapshot_failures WHERE session_id = ?", sessionId);
       sql.exec("DELETE FROM snapshot_requests WHERE session_id = ?", sessionId);
     });
+    if (restoring !== undefined) return { kind: "Archived", session: this.presentSession(tenantId, sessionId) };
+    await this.armAlarm();
+    await this.flushSnapshotDeletions(tenantId, now);
     await this.cleanup.request(this.ctx.storage, now);
     return { kind: "Archived", session: this.presentSession(tenantId, sessionId) };
   }

@@ -196,6 +196,7 @@ export class World {
   readonly deletionSends: DeletionSend[] = [];
   readonly deletionDeliveries: DeletionDelivery[] = [];
   private delivered = 0;
+  private deletionSendFailures = 0;
   private api!: TenantApi;
   private tenants!: Namespace<object>;
   private hostChannels!: Namespace<HostChannel>;
@@ -256,6 +257,10 @@ export class World {
       RELEASES: this.releases,
       SESSION_ARCHIVE: {
         sendBatch: async (messages: { body: unknown }[]) => {
+          if (this.deletionSendFailures > 0) {
+            this.deletionSendFailures -= 1;
+            throw new Error("the snapshot deletion queue is unavailable");
+          }
           for (const { body } of messages) this.deletionSends.push({ body, sentAt: Date.now() });
         },
       },
@@ -414,6 +419,10 @@ export class World {
 
   async settle(): Promise<void> {
     await settle(this.runtime);
+  }
+
+  failNextDeletionSend(): void {
+    this.deletionSendFailures += 1;
   }
 
   async tick(ms: number): Promise<void> {

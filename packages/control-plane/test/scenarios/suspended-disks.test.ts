@@ -20,17 +20,6 @@ const idle = async (world: World, host: Host, prompt: string): Promise<{ session
   return { sessionId, boxId: offer.boxId };
 };
 
-const suspends = async (
-  world: World,
-  host: Host,
-  prompt: string,
-  diskBytes: number,
-): Promise<{ sessionId: string; boxId: string }> => {
-  const session = await idle(world, host, prompt);
-  await host.says({ type: "BoxSuspended", sessionId: session.sessionId, boxId: session.boxId, diskBytes });
-  return session;
-};
-
 const events = (world: World, sessionId: string): string[] =>
   z
     .object({ event: z.string() })
@@ -100,13 +89,32 @@ test("BoxSuspended records the retained disk, BoxGone stops the session, and tim
 
   assert.equal((await readSession(world, sessionId)).state, "Stopped");
   assert.deepEqual(world.deletionSends, []);
+
+  world.deletionSends.push({
+    body: { tenantId: TENANT_ID, sessionId, stoppedEventId: 1 },
+    sentAt: Date.now(),
+  });
+  await world.tick(0);
+
+  assert.deepEqual(
+    world.deletionDeliveries.map((delivery) => delivery.outcome),
+    ["Acked"],
+  );
+  assert.equal((await readSession(world, sessionId)).state, "Stopped");
 });
 
 test("SuspendedDiskEvicted archives and acks before queued snapshot deletion", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await currentHost(world);
-  const { sessionId, boxId } = await suspends(world, host, "evict my retained disk", 8_589_934_592);
+  const { sessionId, boxId } = await idle(world, host, "evict my retained disk");
+  await host.says({ type: "BoxSuspended", sessionId, boxId, diskBytes: 8_589_934_592 });
+  const subscription = await world.subscribe(await world.session(sessionId), {
+    prompt: "keep delivering after archive",
+    goal: "the subscription survives",
+    events: ["TurnCompleted"],
+    crewTags: [],
+  });
   const { storage_key: storageKey } = world
     .tenantSql()
     .exec<{ storage_key: string }>("SELECT storage_key FROM snapshots WHERE session_id = ?", sessionId)
@@ -128,6 +136,7 @@ test("SuspendedDiskEvicted archives and acks before queued snapshot deletion", a
     events(world, sessionId).filter((event) => event === "SessionArchived"),
     ["SessionArchived"],
   );
+  assert.equal((await world.subscription(subscription.subscriptionId)).state, "Active");
   assert.equal(world.deletionSends.length, 1);
   assert.equal(world.deletionDeliveries.length, 0);
   assert.notEqual(await world.store.head(storageKey), null, "the frame ack preceded object storage deletion");
@@ -146,7 +155,8 @@ test("explicit archive of a suspended session queues deletion instead of waiting
   const world = await World.open();
   t.after(() => world.close());
   const host = await currentHost(world);
-  const { sessionId } = await suspends(world, host, "archive my retained disk", 2_147_483_648);
+  const { sessionId, boxId } = await idle(world, host, "archive my retained disk");
+  await host.says({ type: "BoxSuspended", sessionId, boxId, diskBytes: 2_147_483_648 });
   const { storage_key: storageKey } = world
     .tenantSql()
     .exec<{ storage_key: string }>("SELECT storage_key FROM snapshots WHERE session_id = ?", sessionId)
@@ -163,6 +173,52 @@ test("explicit archive of a suspended session queues deletion instead of waiting
   assert.equal(world.deletionSends.length, 1);
   assert.equal(world.deletionDeliveries.length, 0);
   assert.notEqual(await world.store.head(storageKey), null, "the API response preceded object storage deletion");
+
+  await world.tick(0);
+
+  assert.equal(await world.store.head(storageKey), null);
+  assert.deepEqual(
+    world.deletionDeliveries.map((delivery) => delivery.outcome),
+    ["Acked"],
+  );
+});
+
+test("an eviction keeps its deletion intent when the queue send fails and retries from the tenant alarm", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await currentHost(world);
+  const { sessionId, boxId } = await idle(world, host, "retry my snapshot deletion");
+  await host.says({ type: "BoxSuspended", sessionId, boxId, diskBytes: 4_294_967_296 });
+  const { storage_key: storageKey } = world
+    .tenantSql()
+    .exec<{ storage_key: string }>("SELECT storage_key FROM snapshots WHERE session_id = ?", sessionId)
+    .one();
+  world.failNextDeletionSend();
+
+  const seq = host.send({ type: "SuspendedDiskEvicted", sessionId, boxId, diskBytes: 4_294_967_296 });
+  await host.acks(seq);
+  await world.settle();
+
+  assert.equal((await readSession(world, sessionId)).state, "Archived");
+  assert.equal(world.deletionSends.length, 0);
+  assert.notEqual(await world.store.head(storageKey), null);
+  const pending = world
+    .tenantSql()
+    .exec<{ attempts: number; retry_at: number }>(
+      "SELECT attempts, retry_at FROM snapshot_deletions WHERE storage_key = ?",
+      storageKey,
+    )
+    .one();
+  assert.equal(pending.attempts, 1);
+  assert.equal(pending.retry_at, Date.now() + 60_000);
+  host.quiet();
+
+  await world.tick(60_000);
+  assert.equal(await world.alarmStep(), true);
+
+  assert.equal(world.deletionSends.length, 1);
+  assert.deepEqual(world.tenantSql().exec("SELECT * FROM snapshot_deletions").toArray(), []);
+  assert.notEqual(await world.store.head(storageKey), null);
 
   await world.tick(0);
 
