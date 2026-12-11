@@ -1,53 +1,53 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { SETTINGS, World } from "./harness/world.ts";
+import { CloseCode } from "@tumpel/schemas";
+import { transcriptPrefix } from "../../src/transcript.ts";
+import { World } from "./harness/world.ts";
 
-test("a turn whose transcript write fails ends as failed, and another turn on the same host is still stored, acked and completed with no row per line", async (t) => {
+test("TurnLines whose transcript put fails close the channel with StoreFailed, and the host's resend completes the turn", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
-  await world.startSession({ prompt: "turn a", tags: [] });
-  const a = host.takeOffer();
-  await host.claims(a);
-  await world.startSession({ prompt: "turn b", tags: [] });
-  const b = host.takeOffer();
-  await host.claims(b);
-  const line = (turnId: string, lineSeq: number) =>
-    host.says({ type: "TurnLines", turnId, firstLineSeq: lineSeq, lines: [`{"type":"assistant","n":${lineSeq}}`] });
-  const heartbeat = () => host.beats();
-  const put = world.store.put.bind(world.store);
-  world.store.put = (async (key: string, ...rest: unknown[]) => {
-    if (key.includes(a.turnId)) throw new Error("the store refuses turn a");
-    return (put as (key: string, ...rest: unknown[]) => Promise<unknown>)(key, ...rest);
-  }) as typeof world.store.put;
+  const session = await world.startSession({ prompt: "write two lines", tags: [] });
+  const offer = host.takeOffer();
+  await host.claims(offer);
+  world.store.failure = { operation: "put", prefix: transcriptPrefix(world.owner.tenantId, session.sessionId) };
 
-  const lines = SETTINGS.transcriptChunkLines * 2;
-  await line(a.turnId, 1);
-  await line(b.turnId, 1);
-  await heartbeat();
-  const failed = await world.turn(a.turnId);
-  assert.equal(failed.state, "Failed");
-  assert.match(JSON.stringify(failed), /TranscriptNotStored/);
-  await host.answersSnapshot(a.sessionId);
-
-  const before = world.tenantRowsWritten();
-  for (let lineSeq = 2; lineSeq < lines; lineSeq++) await line(b.turnId, lineSeq);
-  await host.says({
+  const seq = host.send({
     type: "TurnLines",
-    turnId: b.turnId,
-    firstLineSeq: lines,
+    turnId: offer.turnId,
+    firstLineSeq: 1,
+    lines: ['{"type":"assistant","n":1}'],
+  });
+  await world.settle();
+  const closed = await host.closed();
+  assert.equal(closed.code, CloseCode.StoreFailed);
+  assert.deepEqual(host.unackedSeqs(), [seq]);
+
+  world.store.failure = null;
+  const back = await world.reconnect(host);
+  await world.until(
+    "the resent lines acked",
+    () => back.unackedSeqs(),
+    (seqs) => seqs.length === 0,
+  );
+  await back.says({
+    type: "TurnLines",
+    turnId: offer.turnId,
+    firstLineSeq: 2,
     lines: ['{"type":"result","subtype":"success","is_error":false}'],
   });
-  await heartbeat();
-  assert.ok(world.tenantRowsWritten() - before < lines / 4, "turn b writes rows per chunk, not per line");
-  await host.says({
+  await back.says({
     type: "TurnComplete",
-    turnId: b.turnId,
-    lastLineSeq: lines,
+    turnId: offer.turnId,
+    lastLineSeq: 2,
     completedAt: new Date().toISOString(),
   });
-  await host.answersSnapshot(b.sessionId);
-  const completed = await world.turn(b.turnId);
-  assert.equal(completed.state, "Completed");
-  assert.equal(completed.lineCount, lines);
+  await back.answersSnapshot(session.sessionId);
+
+  assert.equal((await world.turn(offer.turnId)).state, "Completed");
+  assert.deepEqual(
+    (await world.transcript(session.sessionId, {})).lines.map((line) => line.lineSeq),
+    [1, 2],
+  );
 });
