@@ -315,6 +315,30 @@ test("archiving an Idle session refuses a concurrent turn sent while awaiting Bo
   assert.deepEqual(host.take("BoxDiscard"), { type: "BoxDiscard", sessionId, boxId });
   assert.equal(host.received("TurnOffer").length, 0);
 
+  await host.says({ type: "BoxSuspended", sessionId, boxId, diskBytes: 4_294_967_296 });
+  assert.equal((await readSession(world, sessionId)).state, "Archived");
+  assert.deepEqual(
+    world.tenantSql().exec("SELECT * FROM suspended_disks WHERE session_id = ?", sessionId).toArray(),
+    [],
+  );
+
   await world.tick(0);
   assert.equal(await world.store.head(storageKey), null);
+});
+
+test("revoking a host stops its suspended sessions and clears their retained disks", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await currentHost(world);
+  const { sessionId, boxId } = await idle(world, host, "revoke my host while suspended");
+  await host.says({ type: "BoxSuspended", sessionId, boxId, diskBytes: 4_294_967_296 });
+
+  const revoked = await world.fetch(world.owner, "POST", `/v1/hosts/${host.hostId}/revoke`, "{}");
+  assert.equal(revoked.status, 200, await revoked.clone().text());
+
+  assert.equal((await readSession(world, sessionId)).state, "Stopped");
+  assert.deepEqual(
+    world.tenantSql().exec("SELECT * FROM suspended_disks WHERE session_id = ?", sessionId).toArray(),
+    [],
+  );
 });

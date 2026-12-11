@@ -1064,10 +1064,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     await armTenantAlarm(storage, await this.cleanup.dueAt(storage), sendingTurnId);
   }
 
-  protected async flushSnapshotDeletions(tenantId: string, now: number): Promise<void> {
+  protected async flushSnapshotDeletions(tenantId: string, now: number): Promise<boolean> {
     let touched = true;
     try {
       touched = await queueSnapshotDeletions(this.ctx.storage, this.env.SESSION_ARCHIVE, tenantId, now);
+      return touched;
     } finally {
       if (touched) await this.armAlarm();
     }
@@ -2820,13 +2821,25 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const stopped = sql
         .exec<{ session_id: string }>(
           `UPDATE sessions SET state = 'Stopped', updated_at = ? WHERE host_id = ?
-            AND state IN ('Starting', 'Running', 'Idle', 'Stopping')
+            AND state IN ('Starting', 'Running', 'Idle', 'Stopping', 'Suspended')
             AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.session_id = sessions.session_id AND ${DISPATCHED("t")})
           RETURNING session_id`,
           now,
           hostId,
         )
         .toArray();
+      const db = durableDb(this.ctx.storage, {});
+      db.delete(tenantSchema.suspendedDisks)
+        .where(
+          inArray(
+            tenantSchema.suspendedDisks.sessionId,
+            db
+              .select({ sessionId: tenantSchema.sessions.sessionId })
+              .from(tenantSchema.sessions)
+              .where(eq(tenantSchema.sessions.hostId, hostId)),
+          ),
+        )
+        .run();
       return { requests, inFlight, stopped, waiting };
     });
     await this.wakeDiskShort(tenantId, waiting);
@@ -3879,13 +3892,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
             .toArray()
         : [];
     const stored = restoring === undefined ? this.storedSnapshots("WHERE session_id = ?", sessionId) : [];
-    const bodies = [...unstored, ...stored].map(({ storage_key }) => ({ tenantId, storageKey: storage_key }));
+    const storageKeys = [...unstored, ...stored].map(({ storage_key }) => storage_key);
     this.ctx.storage.transactionSync(() => {
       if (session.state !== "Archived") this.setSessionState(sessionId, "Archived", now);
       const db = durableDb(this.ctx.storage, {});
       db.delete(tenantSchema.suspendedDisks).where(eq(tenantSchema.suspendedDisks.sessionId, sessionId)).run();
       if (restoring !== undefined) return;
-      for (const { storageKey } of bodies) {
+      for (const storageKey of storageKeys) {
         db.insert(tenantSchema.snapshotDeletions)
           .values({ storageKey, attempts: 0, retryAt: now })
           .onConflictDoUpdate({
@@ -3898,14 +3911,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
       sql.exec("DELETE FROM snapshot_failures WHERE session_id = ?", sessionId);
       sql.exec("DELETE FROM snapshot_requests WHERE session_id = ?", sessionId);
     });
+    if (restoring === undefined && storageKeys.length > 0) await this.armAlarm();
     if (session.state === "Idle" || (session.state === "Suspended" && !diskGone)) {
       await this.host(session.host_id).send({ type: "BoxDiscard", sessionId, boxId: session.box_id });
     }
     if (restoring !== undefined) return { kind: "Archived", session: this.presentSession(tenantId, sessionId) };
-    if (bodies.length > 0) {
-      await this.armAlarm();
-      await this.flushSnapshotDeletions(tenantId, now);
-    }
+    if (storageKeys.length > 0) await this.flushSnapshotDeletions(tenantId, now);
     await this.cleanup.request(this.ctx.storage, now);
     return { kind: "Archived", session: this.presentSession(tenantId, sessionId) };
   }
@@ -4060,7 +4071,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         `host ${hostId} answered BoxSuspended for box ${message.boxId} of session ${message.sessionId} of tenant ${tenantId}, which is not its current box on that host`,
       );
     }
-    if (session.state === "Suspended") return null;
+    if (session.state === "Suspended" || session.state === "Archived") return null;
     if (session.state !== "Idle" && session.state !== "Stopping") {
       return refused(
         `host ${hostId} answered BoxSuspended for box ${message.boxId} while session ${message.sessionId} was ${session.state}`,

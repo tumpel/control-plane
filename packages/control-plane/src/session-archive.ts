@@ -51,7 +51,7 @@ export const queueSnapshotDeletions = async (
             and(
               eq(snapshotDeletions.storageKey, storageKey),
               lte(snapshotDeletions.retryAt, now),
-              lt(snapshotDeletions.attempts, MAX_DELETION_SEND_ATTEMPTS),
+              eq(snapshotDeletions.attempts, attempts),
             ),
           )
           .run();
