@@ -83,6 +83,7 @@ import {
 import { appendEvent, eventCursor, type ListEventsInput, type Listed, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, sealContext } from "./tenant-sessions";
+import type { Trigger, TriggerRouteDelta } from "./tenant-triggers.ts";
 import { type DueResend, dueResends, pendingResend, takeResend } from "./turn-resend.ts";
 import { type SavedCounter, UsageMeter } from "./usage-meter.ts";
 import { webhookSenderName } from "./webhook-sender.ts";
@@ -1524,7 +1525,12 @@ export class Tenant extends TenantRecallWebhooks {
     );
   }
 
-  private writeConfig(tenantId: string, write: ConfigWrite, sealed: Map<string, SealedMember[]>, now: number): void {
+  private writeConfig(
+    tenantId: string,
+    write: ConfigWrite,
+    sealed: Map<string, SealedMember[]>,
+    now: number,
+  ): TriggerRouteDelta {
     const sql = this.ctx.storage.sql;
     switch (write.kind) {
       case "CreateSecretSet":
@@ -1536,7 +1542,7 @@ export class Tenant extends TenantRecallWebhooks {
           now,
         );
         this.writeSecrets(write.secretSetId, sealedOf(sealed, write.secretSetId), write.githubUser, now);
-        return;
+        return null;
       case "RewriteSecretSet": {
         const revision = this.secretSetRevision(write.secretSetId, now);
         sql.exec(
@@ -1546,40 +1552,37 @@ export class Tenant extends TenantRecallWebhooks {
           write.secretSetId,
         );
         this.writeSecrets(write.secretSetId, sealedOf(sealed, write.secretSetId), write.githubUser, revision);
-        return;
+        return null;
       }
       case "DeleteSecretSet":
         sql.exec("DELETE FROM secret_sets WHERE secret_set_id = ?", write.secretSetId);
-        return;
+        return null;
       case "CreatePersona":
         this.insertPersona(tenantId, newId(), write.persona, now);
-        return;
+        return null;
       case "UpdatePersona": {
         const current = this.getPersona(tenantId, write.personaId);
         if (current === null) throw new Error(`persona ${write.personaId} vanished during apply`);
         const ids = secretSetIdsOf(current.secretSetIds, write.persona);
         if (ids === "SecretSetIdsRequired") throw new Error(this.legacySetRefusal(current).detail);
         this.editPersona(current, write.persona, ids, now);
-        return;
+        return null;
       }
       case "DeletePersona":
         sql.exec("DELETE FROM personas WHERE tenant_id = ? AND persona_id = ?", tenantId, write.personaId);
-        return;
+        return null;
       case "Pin":
         this.pin(write.pin, now);
-        return;
+        return null;
       case "Unpin":
         this.unpin(write.harness);
-        return;
+        return null;
       case "CreateTrigger":
-        this.writeConfigTrigger(tenantId, null, write.trigger, write.principalId, now);
-        return;
+        return this.writeConfigTrigger(tenantId, null, write.trigger, write.principalId, now);
       case "UpdateTrigger":
-        this.writeConfigTrigger(tenantId, write.triggerId, write.trigger, write.principalId, now);
-        return;
+        return this.writeConfigTrigger(tenantId, write.triggerId, write.trigger, write.principalId, now);
       case "DeleteTrigger":
-        this.deleteTrigger(write.triggerId);
-        return;
+        return this.deleteConfigTrigger(write.triggerId);
     }
   }
 
@@ -1664,9 +1667,21 @@ export class Tenant extends TenantRecallWebhooks {
     if (deleted !== null) return { kind: "Deleted", resource: deleted };
     const refused = this.configBindingRefusal(tenantId, writes);
     if (refused !== null) return refused;
+    const projectedTriggers: Trigger[] = [];
+    const droppedRoutes: { triggerId: string; updatedAt?: number }[] = [];
     const written = uniquely(() =>
       this.ctx.storage.transactionSync(() => {
-        for (const write of writes) this.writeConfig(tenantId, write, sealed, now);
+        for (const write of writes) {
+          const delta = this.writeConfig(tenantId, write, sealed, now);
+          if (delta?.kind === "Project") projectedTriggers.push(delta.trigger);
+          else if (delta?.kind === "Drop") {
+            droppedRoutes.push(
+              delta.updatedAt === undefined
+                ? { triggerId: delta.triggerId }
+                : { triggerId: delta.triggerId, updatedAt: delta.updatedAt },
+            );
+          }
+        }
       }),
     );
     if (!written.ok) return { kind: "Conflict", constraint: written.constraint };
@@ -1677,7 +1692,7 @@ export class Tenant extends TenantRecallWebhooks {
     ) {
       await this.armAlarm();
     }
-    return { kind: "Applied" };
+    return { kind: "Applied", projectedTriggers, droppedRoutes };
   }
 
   protected listPins(): HarnessPin[] {

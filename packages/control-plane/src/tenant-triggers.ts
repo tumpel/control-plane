@@ -28,6 +28,10 @@ import { TenantWebhooks } from "./tenant-webhooks.ts";
 import { conditionRows, conditionsOf } from "./trigger-match.ts";
 
 export type Trigger = z.infer<typeof TriggerSchema>;
+export type TriggerRouteDelta =
+  | { kind: "Project"; trigger: Trigger }
+  | { kind: "Drop"; triggerId: string; updatedAt?: number }
+  | null;
 type TriggerCreate = z.infer<typeof TriggerCreateSchema>;
 type TriggerPatch = z.infer<typeof TriggerPatchSchema>;
 type TriggerFired = z.infer<typeof TriggerFiredInputSchema>;
@@ -309,13 +313,21 @@ export abstract class TenantTriggers extends TenantWebhooks {
     return this.ctx.storage.sql.exec("DELETE FROM triggers WHERE trigger_id = ?", triggerId).rowsWritten > 0;
   }
 
+  protected deleteConfigTrigger(triggerId: string): TriggerRouteDelta {
+    const [stored] = this.ctx.storage.sql
+      .exec<{ source: string }>("SELECT source FROM triggers WHERE trigger_id = ?", triggerId)
+      .toArray();
+    if (!this.deleteTrigger(triggerId) || stored === undefined || stored.source === "Schedule") return null;
+    return { kind: "Drop", triggerId };
+  }
+
   protected writeConfigTrigger(
     tenantId: string,
     triggerId: string | null,
     trigger: ConfigTrigger,
     principalId: string,
     now: number,
-  ): void {
+  ): TriggerRouteDelta {
     const { personaName, ...fields } = trigger;
     const [persona] = this.ctx.storage.sql
       .exec<{ persona_id: string }>("SELECT persona_id FROM personas WHERE name = ?", personaName)
@@ -325,18 +337,18 @@ export abstract class TenantTriggers extends TenantWebhooks {
     }
     const write = { ...fields, personaId: persona.persona_id };
     if (triggerId === null) {
-      this.insertTrigger(newId(), write, principalId, now);
-      return;
+      const createdId = newId();
+      this.insertTrigger(createdId, write, principalId, now);
+      return write.source.kind === "Schedule"
+        ? null
+        : { kind: "Project", trigger: this.presentTrigger(tenantId, createdId) };
     }
-    this.replaceTrigger(
-      triggerId,
-      write,
-      false,
-      this.previousSource(tenantId, triggerId, trigger.name),
-      principalId,
-      now,
-      true,
-    );
+    const previous = this.previousSource(tenantId, triggerId, trigger.name);
+    this.replaceTrigger(triggerId, write, false, previous, principalId, now, true);
+    const updated = this.presentTrigger(tenantId, triggerId);
+    if (updated.source.kind !== "Schedule") return { kind: "Project", trigger: updated };
+    if (previous.kind !== "Schedule") return { kind: "Drop", triggerId, updatedAt: updated.updatedAt };
+    return null;
   }
 
   private previousSource(tenantId: string, triggerId: string, name: string): PreviousSource {

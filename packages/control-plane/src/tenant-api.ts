@@ -1,6 +1,5 @@
 import {
   ApplyConfigInputSchema,
-  ApplyConfigResultSchema,
   ArchiveSessionInputSchema,
   ArchiveSessionResultSchema,
   CancelTurnInputSchema,
@@ -9,6 +8,10 @@ import {
   ClearConnectorCredentialResultSchema,
   CompleteSubscriptionInputSchema,
   CompleteSubscriptionResultSchema,
+  ConfigAppliedSchema,
+  ConfigConflictSchema,
+  ConfigPersonaRefusedSchema,
+  ConfigResourceDeletedSchema,
   ConfigTriggerSchema,
   ConnectorCallbackInputSchema,
   ConnectorCallbackResultSchema,
@@ -229,6 +232,7 @@ import {
   TranscriptCursorResultSchema,
   TriggerFiredInputSchema,
   TriggerFiredResultSchema,
+  TriggerSchema,
   UnknownConnectorsInputSchema,
   UnknownConnectorsResultSchema,
   UnpinInputSchema,
@@ -311,6 +315,21 @@ const ConfigWriteWithScheduleSchema = z.discriminatedUnion("kind", [
 const ApplyConfigWithScheduleInputSchema = ApplyConfigInputSchema.extend({
   writes: z.array(ConfigWriteWithScheduleSchema).max(5000),
 });
+const DroppedTriggerRouteSchema = z.object({
+  triggerId: TriggerSchema.shape.triggerId,
+  updatedAt: z.optional(z.int()),
+});
+export const ApplyConfigWithRoutesResultSchema = z.object({
+  applied: z.union([
+    ConfigAppliedSchema.extend({
+      projectedTriggers: z.array(TriggerSchema).max(1000),
+      droppedRoutes: z.array(DroppedTriggerRouteSchema).max(1000),
+    }),
+    ConfigConflictSchema,
+    ConfigResourceDeletedSchema,
+    ConfigPersonaRefusedSchema,
+  ]),
+});
 
 export const TENANT_OPERATIONS = {
   listPersonas: { input: ListPersonasInputSchema, result: ListPersonasResultSchema },
@@ -339,7 +358,7 @@ export const TENANT_OPERATIONS = {
   setSecretMember: { input: SetSecretMemberInputSchema, result: SetSecretMemberResultSchema },
   removeSecretMember: { input: RemoveSecretMemberInputSchema, result: RemoveSecretMemberResultSchema },
   deleteSecretSet: { input: DeleteSecretSetInputSchema, result: DeleteSecretSetResultSchema },
-  applyConfig: { input: ApplyConfigWithScheduleInputSchema, result: ApplyConfigResultSchema },
+  applyConfig: { input: ApplyConfigWithScheduleInputSchema, result: ApplyConfigWithRoutesResultSchema },
   listPins: { input: ListPinsInputSchema, result: ListPinsResultSchema },
   pin: { input: PinInputSchema, result: PinResultSchema },
   unpin: { input: UnpinInputSchema, result: UnpinResultSchema },

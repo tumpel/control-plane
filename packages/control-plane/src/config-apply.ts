@@ -364,22 +364,6 @@ const committed = (applied: ConfigApplied): Response | null => {
   });
 };
 
-const projectRoutes = async (env: Env, tenantId: string, steps: Step[], previous: Live["triggers"]): Promise<void> => {
-  const { triggers } = await tenantApi(env.TENANT, tenantId).call("listTriggers", { tenantId });
-  const byId = new Map(triggers.map((trigger) => [trigger.triggerId, trigger]));
-  const previousById = new Map(previous.map((trigger) => [trigger.triggerId, trigger]));
-  for (const trigger of triggers) await projectRoute(env.DB, trigger);
-  for (const step of steps) {
-    if (step.kind !== "DeleteTrigger" && step.kind !== "UpdateTrigger") continue;
-    const prior = previousById.get(step.triggerId);
-    if (prior === undefined || prior.source.kind === "Schedule") continue;
-    if (step.kind === "DeleteTrigger") await dropRoute(env.DB, tenantId, step.triggerId);
-    else if (step.trigger.source.kind === "Schedule") {
-      await dropRoute(env.DB, tenantId, step.triggerId, byId.get(step.triggerId)?.updatedAt);
-    }
-  }
-};
-
 export const applyConfig = async (body: ApplyRequest, env: Env, caller: Caller): Promise<Response> => {
   const { tenantId } = caller;
   const problems: string[] = [];
@@ -402,11 +386,17 @@ export const applyConfig = async (body: ApplyRequest, env: Env, caller: Caller):
   if (forbidden !== null) return forbidden;
   const writes = await prepared(planned.steps, live.value, body.config, values, env, caller);
   if (!writes.ok) return writes.response;
-  const refused = committed(
-    (await tenantApi(env.TENANT, tenantId).call("applyConfig", { tenantId, writes: writes.value, now })).applied,
-  );
+  const { applied: result } = await tenantApi(env.TENANT, tenantId).call("applyConfig", {
+    tenantId,
+    writes: writes.value,
+    now,
+  });
+  const refused = committed(result);
   if (refused !== null) return refused;
-  if (body.config.triggers !== undefined) await projectRoutes(env, tenantId, planned.steps, live.value.triggers);
+  if (result.kind === "Applied") {
+    for (const trigger of result.projectedTriggers) await projectRoute(env.DB, trigger);
+    for (const route of result.droppedRoutes) await dropRoute(env.DB, tenantId, route.triggerId, route.updatedAt);
+  }
   const applied = planned.steps.filter((step) => step.kind !== "LabelHost").map(changeOf);
   for (const step of planned.steps) {
     if (step.kind !== "LabelHost") continue;

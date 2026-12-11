@@ -8,12 +8,14 @@ import {
   ScheduleTriggerSourceSchema,
   TriggerSchema,
 } from "@tumpel/schemas";
+import { ApplyConfigWithRoutesResultSchema } from "../../src/tenant-api.ts";
+import { dropRoute } from "../../src/trigger-routes.ts";
 import { World } from "./harness/world.ts";
 
-const SECRET = "sk-ant-schedule-config-test";
+const SECRET = "sk-ant-schedule-test";
 const REPOSITORY = "https://github.com/acme/app";
 
-const baseConfig = (triggers: unknown[]) => ({
+const baseConfig = (triggers?: unknown[]) => ({
   personas: [
     {
       name: "Watcher",
@@ -38,14 +40,14 @@ const baseConfig = (triggers: unknown[]) => ({
   ],
   harnessPins: [],
   hosts: [],
-  triggers,
+  ...(triggers === undefined ? {} : { triggers }),
 });
 
-const cronTrigger = (expression: string, prompt: string) => ({
-  name: "morning-briefing",
+const cronTrigger = (expression: string, prompt: string, name = "morning-briefing") => ({
+  name,
   source: {
-    kind: "Schedule",
-    when: { kind: "Cron", expression, timeZone: "UTC" },
+    kind: "Schedule" as const,
+    when: { kind: "Cron" as const, expression, timeZone: "UTC" },
     repository: REPOSITORY,
   },
   personaName: "Watcher",
@@ -53,7 +55,15 @@ const cronTrigger = (expression: string, prompt: string) => ({
   prompt,
 });
 
-test("config plan and apply create, change while preserving pause state, and delete a Cron trigger", async (t) => {
+const githubTrigger = (name: string, prompt = "Check status") => ({
+  name,
+  source: { kind: "GitHub" as const, event: "status" as const, conditions: [] },
+  personaName: "Watcher",
+  model: "opus",
+  prompt,
+});
+
+test("config plan and apply create, change while preserving pause and last run, ignore omitted triggers, and delete a Cron trigger", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const { tenantId, bearer } = await world.signUp("Schedule Config", "schedule-config@example.test");
@@ -86,12 +96,15 @@ test("config plan and apply create, change while preserving pause state, and del
     return TriggerSchema.array().parse(await response.json());
   };
 
-  const first = baseConfig([cronTrigger("0 7 * * *", "Plan the day")]);
+  const first = baseConfig([cronTrigger("5 11 * * *", "Plan the day")]);
   const plannedCreate = await plan(first);
-  assert.ok(
-    plannedCreate.some(
-      (change) => change.action === "Create" && change.resource === "Trigger" && change.name === "morning-briefing",
-    ),
+  const createChange = plannedCreate.find(
+    (change) => change.action === "Create" && change.resource === "Trigger" && change.name === "morning-briefing",
+  );
+  assert.ok(createChange);
+  assert.equal(
+    createChange.description,
+    "create trigger morning-briefing on Schedule cron 5 11 * * * (UTC) starting persona Watcher",
   );
 
   const createdChanges = await apply(first, [{ env: "TUMPEL_E2E_ANTHROPIC_KEY", value: SECRET }]);
@@ -105,15 +118,23 @@ test("config plan and apply create, change while preserving pause state, and del
   const [created] = await listTriggers();
   assert.ok(created);
   const createdSource = ScheduleTriggerSourceSchema.parse(created.source);
-  assert.deepEqual(createdSource.when, { kind: "Cron", expression: "0 7 * * *", timeZone: "UTC" });
+  assert.deepEqual(createdSource.when, { kind: "Cron", expression: "5 11 * * *", timeZone: "UTC" });
   assert.equal(createdSource.repository, REPOSITORY);
   const createdArmed = ArmedScheduleSchema.parse(createdSource.state);
-  assert.equal(createdArmed.nextRunAt, "2026-11-22T07:00:00.000Z");
+  assert.equal(createdArmed.nextRunAt, "2026-11-21T11:05:00.000Z");
   assert.equal(world.tenantStorage(tenantId).alarmAt, Date.parse(createdArmed.nextRunAt));
   assert.equal(
     await world.db.prepare("SELECT 1 FROM trigger_routes WHERE trigger_id = ?").bind(created.triggerId).first(),
     null,
   );
+
+  await world.tick(Date.parse(createdArmed.nextRunAt) - Date.now());
+  assert.equal(await world.alarmStep(tenantId), true);
+  const [afterFire] = await listTriggers();
+  assert.ok(afterFire);
+  const lastRun = ScheduleTriggerSourceSchema.parse(afterFire.source).lastRun;
+  assert.equal(lastRun.kind, "Ran");
+  assert.equal(lastRun.dueAt, createdArmed.nextRunAt);
 
   const pausedResponse = await world.request(`/v1/triggers/${created.triggerId}/pause`, {
     method: "POST",
@@ -127,9 +148,17 @@ test("config plan and apply create, change while preserving pause state, and del
   assert.deepEqual(await plan(first), []);
 
   const changedWhilePaused = baseConfig([cronTrigger("30 9 * * *", "Plan the morning")]);
+  const plannedUpdate = await plan(changedWhilePaused);
   assert.deepEqual(
-    (await plan(changedWhilePaused)).map((change) => [change.action, change.resource, change.name]),
-    [["Update", "Trigger", "morning-briefing"]],
+    plannedUpdate.map((change) => [change.action, change.resource, change.name, change.description]),
+    [
+      [
+        "Update",
+        "Trigger",
+        "morning-briefing",
+        `update trigger morning-briefing (${created.triggerId}) on Schedule cron 30 9 * * * (UTC) starting persona Watcher`,
+      ],
+    ],
   );
   assert.deepEqual(
     (await apply(changedWhilePaused)).map((change) => [change.action, change.resource, change.name]),
@@ -144,6 +173,7 @@ test("config plan and apply create, change while preserving pause state, and del
   const stillPausedSource = ScheduleTriggerSourceSchema.parse(stillPaused.source);
   assert.deepEqual(stillPausedSource.when, { kind: "Cron", expression: "30 9 * * *", timeZone: "UTC" });
   assert.deepEqual(stillPausedSource.state, pausedState);
+  assert.deepEqual(stillPausedSource.lastRun, lastRun);
   assert.equal(world.tenantStorage(tenantId).alarmAt, null);
 
   const resumedResponse = await world.request(`/v1/triggers/${created.triggerId}/resume`, {
@@ -168,6 +198,11 @@ test("config plan and apply create, change while preserving pause state, and del
   const reArmedState = ArmedScheduleSchema.parse(reArmedSource.state);
   assert.equal(reArmedState.nextRunAt, "2026-11-21T12:15:00.000Z");
   assert.equal(world.tenantStorage(tenantId).alarmAt, Date.parse(reArmedState.nextRunAt));
+
+  const withoutTriggers = baseConfig();
+  assert.deepEqual(await plan(withoutTriggers), []);
+  assert.deepEqual(await apply(withoutTriggers), []);
+  assert.deepEqual(await listTriggers(), [reArmed]);
 
   const invalid = baseConfig([
     {
@@ -200,7 +235,7 @@ test("config plan and apply create, change while preserving pause state, and del
   assert.equal(world.tenantStorage(tenantId).alarmAt, null);
 });
 
-test("switching a GitHub trigger to a Cron trigger via config apply drops its webhook route", async (t) => {
+test("config apply projects only written webhook routes and drops converted routes at the committed revision", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const { tenantId, bearer } = await world.signUp("Switch Trigger", "switch-trigger@example.test");
@@ -216,32 +251,78 @@ test("switching a GitHub trigger to a Cron trigger via config apply drops its we
     return ConfigPlanSchema.parse(JSON.parse(text)).changes;
   };
 
-  const github = baseConfig([
-    {
-      name: "morning-briefing",
-      source: { kind: "GitHub", event: "status", conditions: [] },
-      personaName: "Watcher",
-      model: "opus",
-      prompt: "Check status",
-    },
+  await apply(baseConfig([githubTrigger("unchanged-gh"), githubTrigger("morning-briefing")]), [
+    { env: "TUMPEL_E2E_ANTHROPIC_KEY", value: SECRET },
   ]);
-  await apply(github, [{ env: "TUMPEL_E2E_ANTHROPIC_KEY", value: SECRET }]);
   const listed = TriggerSchema.array().parse(await (await world.request("/v1/triggers", { headers: bearer })).json());
-  const [created] = listed;
-  assert.ok(created);
+  const unchanged = listed.find((trigger) => trigger.name === "unchanged-gh");
+  const morning = listed.find((trigger) => trigger.name === "morning-briefing");
+  assert.ok(unchanged);
+  assert.ok(morning);
   assert.notEqual(
-    await world.db.prepare("SELECT 1 FROM trigger_routes WHERE trigger_id = ?").bind(created.triggerId).first(),
+    await world.db.prepare("SELECT 1 FROM trigger_routes WHERE trigger_id = ?").bind(morning.triggerId).first(),
     null,
   );
 
-  const schedule = baseConfig([cronTrigger("0 7 * * *", "Plan the day")]);
+  await world.db.prepare("DELETE FROM trigger_routes WHERE trigger_id = ?").bind(unchanged.triggerId).run();
+
+  const switched = baseConfig([githubTrigger("unchanged-gh"), cronTrigger("0 7 * * *", "Plan the day")]);
   assert.deepEqual(
-    (await apply(schedule)).map((change) => [change.action, change.resource, change.name]),
+    (await apply(switched)).map((change) => [change.action, change.resource, change.name]),
     [["Update", "Trigger", "morning-briefing"]],
   );
   assert.equal(
-    await world.db.prepare("SELECT 1 FROM trigger_routes WHERE trigger_id = ?").bind(created.triggerId).first(),
+    await world.db.prepare("SELECT 1 FROM trigger_routes WHERE trigger_id = ?").bind(morning.triggerId).first(),
+    null,
+  );
+  assert.equal(
+    await world.db.prepare("SELECT 1 FROM trigger_routes WHERE trigger_id = ?").bind(unchanged.triggerId).first(),
     null,
   );
   assert.equal(world.tenantStorage(tenantId).alarmAt, Date.parse("2026-11-22T07:00:00.000Z"));
+
+  const backToGitHub = await world.request(`/v1/triggers/${morning.triggerId}`, {
+    method: "PATCH",
+    headers: { "content-type": "application/json", ...bearer },
+    body: JSON.stringify({ source: { kind: "GitHub", event: "status", conditions: [] } }),
+  });
+  assert.equal(backToGitHub.status, 200, await backToGitHub.clone().text());
+
+  const { applied } = ApplyConfigWithRoutesResultSchema.parse(
+    await world.callTenant(tenantId, "applyConfig", {
+      tenantId,
+      writes: [
+        {
+          kind: "UpdateTrigger",
+          triggerId: morning.triggerId,
+          trigger: cronTrigger("0 7 * * *", "Plan the day"),
+          principalId: morning.principalId,
+        },
+      ],
+      now: Date.now(),
+    }),
+  );
+  assert.equal(applied.kind, "Applied");
+  assert.deepEqual(applied.projectedTriggers, []);
+  assert.equal(applied.droppedRoutes.length, 1);
+  const dropped = applied.droppedRoutes[0];
+  assert.ok(dropped);
+  assert.equal(dropped.triggerId, morning.triggerId);
+  assert.equal(typeof dropped.updatedAt, "number");
+
+  const concurrentGitHub = await world.request(`/v1/triggers/${morning.triggerId}`, {
+    method: "PATCH",
+    headers: { "content-type": "application/json", ...bearer },
+    body: JSON.stringify({ source: { kind: "GitHub", event: "push", conditions: [] } }),
+  });
+  assert.equal(concurrentGitHub.status, 200, await concurrentGitHub.clone().text());
+  const liveGitHub = TriggerSchema.parse(await concurrentGitHub.json());
+  assert.ok(liveGitHub.updatedAt > (dropped.updatedAt ?? 0));
+
+  await dropRoute(world.db, tenantId, dropped.triggerId, dropped.updatedAt);
+  const keptRoute = await world.db
+    .prepare("SELECT event, updated_at FROM trigger_routes WHERE trigger_id = ?")
+    .bind(morning.triggerId)
+    .first<{ event: string; updated_at: number }>();
+  assert.deepEqual(keptRoute, { event: "push", updated_at: liveGitHub.updatedAt });
 });
