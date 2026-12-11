@@ -20,7 +20,7 @@ import type { Host, World } from "./harness/world.ts";
 
 const LARGE = 100_000;
 const ROWS_PER_STORED_SNAPSHOT = 20;
-const ROWS_PER_FORK = 22;
+const ROWS_PER_FORK = 30;
 const CONCURRENT_SESSIONS = 4;
 const CONCURRENT_CHUNKS = 20_000;
 
@@ -231,7 +231,6 @@ test("an object storage failure while SnapshotDone reads the root fails only tha
     world.store.failure = {
       operation: "get",
       prefix: request.storageKey,
-      error: new Error("object storage timed out"),
     };
     await host.says({
       type: "SnapshotDone",
@@ -246,7 +245,7 @@ test("an object storage failure while SnapshotDone reads the root fails only tha
     );
     assert.equal(failed.snapshots.length, 1);
     assert.equal(failed.snapshots[0]?.outcome.reason, "UploadRejected");
-    assert.match(failed.snapshots[0]?.outcome.detail ?? "", /object storage timed out/);
+    assert.match(failed.snapshots[0]?.outcome.detail ?? "", /\(10001\)/);
 
     const other = await world.startSession({ prompt: "build after the failure", tags: [] });
     const next = host.takeOffer();
@@ -398,7 +397,6 @@ test("a snapshot of 3 new packs and 2 reused ones lists all 5 and its manifest p
     world.store.failure = {
       operation: "get",
       prefix: `${TENANT_ID}/packs/`,
-      error: new Error("SnapshotDone read a pack of the manifest"),
     };
     await host.says({
       type: "SnapshotDone",
@@ -416,7 +414,13 @@ test("a snapshot of 3 new packs and 2 reused ones lists all 5 and its manifest p
       ["Stored"],
     );
     const listed = await world.store.get(`${request.storageKey}.packs`);
-    assert.deepEqual(JSON.parse((await listed?.text()) ?? "[]"), [...reused, ...written, root.packDigest].sort());
+    assert.deepEqual(
+      z
+        .array(z.string())
+        .parse(JSON.parse((await listed?.text()) ?? "[]"))
+        .sort(),
+      [...reused, ...written, root.packDigest].sort(),
+    );
     for (const packDigest of reused) {
       assert.notEqual(
         await world.store.get(`${TENANT_ID}/packs/${packDigest}`),

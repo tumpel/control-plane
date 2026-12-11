@@ -1,5 +1,6 @@
-import { type CredentialRefusal, checkModelCredential, credentialProblem } from "@tumpel/api/credentials";
+import { credentialProblem } from "@tumpel/api/credentials";
 import {
+  ExpiredCredentialRefusalSchema,
   SessionBaseSchema,
   SessionListQuerySchema,
   SessionPathSchema,
@@ -12,6 +13,7 @@ import {
   SteerCreateSchema,
   type SteerSchema,
   TranscriptQuerySchema,
+  type TurnCredentialRefusedSchema,
   TurnPathSchema,
   TurnSendSchema,
 } from "@tumpel/schemas";
@@ -29,25 +31,25 @@ import {
   type HarnessCatalogEntry,
   pinnedEntry,
 } from "./harness-catalog.ts";
+import { type CredentialRefusal, harnessCredentialOf } from "./harness-credentials.ts";
 import { type HostRecord, hostOf, listHostRecords, type Outcome } from "./hosts.ts";
 import { issues, json, noContent, type Parsed, parseBody, problem, type Refused, refuse } from "./http.ts";
 import { type Caller, whoamiOf } from "./identity.ts";
 import type { Env } from "./index.ts";
-import type { StoredPersona } from "./persona-files.ts";
 import {
   degradedOnly,
   diskShortDetail,
   fullUsages,
   memoryAction,
+  type NeverPlaceableCause,
   placementRefusals,
   pressureOn,
   reservationLimit,
   type Unplaceable,
 } from "./placement.ts";
 import { imageNotReleased, releaseUnreadable } from "./releases.ts";
-import { unreadableSecretSet } from "./secret-members.ts";
+import { type PersonaSecretRead, type SecretSetUnionRefused, unreadableSecretSet } from "./secret-members.ts";
 import { settingsOf } from "./settings.ts";
-import type { SecretSetRead } from "./tenant.ts";
 import { type TenantResult, tenantApi } from "./tenant-api.ts";
 import {
   type CredentialHandover,
@@ -135,7 +137,7 @@ const sessionArchived = (sessionId: string, refused: string): Refused =>
     code: "SessionArchived",
     title: "Session archived",
     detail: `session ${sessionId} is archived and takes no ${refused}`,
-    fix: "Start a new session; the archived session's transcript stays readable",
+    fix: "Start a new session",
   });
 
 const hostOffline = async (env: Env, caller: Caller, session: Session, retry: string): Promise<Refused | null> => {
@@ -163,7 +165,7 @@ const turnNotFound = (turnId: string): Refused =>
     fix: "List the session's turns and use one of their ids",
   });
 
-export const credentialRefused = (refusal: CredentialRefusal, owner: string, harness: string, retry: string): Refused =>
+const credentialRefused = (refusal: CredentialRefusal, owner: string, harness: string, retry: string): Refused =>
   refuse(422, credentialProblem(refusal, owner, harness, retry));
 
 export const why = (refused: Unplaceable): string => {
@@ -210,7 +212,7 @@ export const placeableFix = (hosts: Unplaceable[], box: "Session" | "Setup", ret
     return `Let a host update its supervisor to the current release, or use a persona without connectors, then ${retry}`;
   }
   if (lacking === undefined && hosts.some(({ reason }) => reason === "NoDisk")) {
-    return `Lower the persona's boxDiskMib toward the 32768 MiB default, free disk on a host, or enrol a host with more disk, then ${retry}`;
+    return `Lower the persona's boxDiskMib toward the 131072 MiB default, free disk on a host, or enrol a host with more disk, then ${retry}`;
   }
   if (lacking === undefined && roomless(hosts)) return roomFix(hosts, box, retry);
   if (lacking === undefined) {
@@ -238,21 +240,14 @@ export const unplaced = (
   retry: string,
 ): Refused<PlacementRefusalCode> => {
   const hosts = placementRefusals(tenantRefusals);
-  if (hosts.length === 0) {
-    return refuse(409, {
-      code: "NoHostAvailable",
-      title: "No host online",
-      detail: "your tenant has no hosts",
-      fix: `Enrol a host and start the supervisor on it, then ${retry}`,
-    });
-  }
+  if (hosts.length === 0) return neverPlaceableProblem({ reason: "NoHost" }, retry);
   const [first] = hosts;
   if (
     first?.reason === "NoImage" &&
     first.image.architectures.length === 0 &&
     hosts.every((host) => host.reason === "NoImage")
   ) {
-    return refuse(422, imageNotReleased(first.image.harness, first.image.harnessVersion, retry));
+    return neverPlaceableProblem({ reason: "NotReleased", image: first.image }, retry);
   }
   const detail = hosts.map(why).join(", ");
   if (degradedOnly(hosts)) {
@@ -277,6 +272,37 @@ export const unplaced = (
     detail: `no host of your tenant can take a session: ${detail}`,
     fix: placeableFix(hosts, "Session", retry),
   });
+};
+
+export const neverPlaceableProblem = (
+  cause: NeverPlaceableCause,
+  retry: string,
+): Refused<"NoHostAvailable" | "ImageNotReleased"> => {
+  switch (cause.reason) {
+    case "NoHost":
+      return refuse(409, {
+        code: "NoHostAvailable",
+        title: "No host online",
+        detail: "your tenant has no hosts",
+        fix: `Enrol a host and start the supervisor on it, then ${retry}`,
+      });
+    case "NotReleased":
+      return refuse(422, imageNotReleased(cause.image.harness, cause.image.harnessVersion, retry));
+    case "NoArchitecture":
+      return refuse(409, {
+        code: "NoHostAvailable",
+        title: "No host can take the session",
+        detail: `no host of your tenant is ${cause.image.architectures.join(" or ")}, the architectures the ${cause.image.harness} ${cause.image.harnessVersion} guest image is released for`,
+        fix: `Start the supervisor on an ${cause.image.architectures.join(" or ")} host, or enrol a new one, then ${retry}`,
+      });
+    case "OverBudget":
+      return refuse(409, {
+        code: "NoHostAvailable",
+        title: "No host can take the session",
+        detail: `the persona's boxes need ${cause.boxMemoryMib} MiB of memory and ${cause.boxDiskMib} MiB of disk, and the largest admission budget of any host is ${cause.memoryBudgetMib} MiB of memory and ${cause.diskBudgetMib} MiB of disk`,
+        fix: `Lower the persona's boxMemoryMib or boxDiskMib, raise a host's oversubscription percent, or enrol a larger host, then ${retry}`,
+      });
+  }
 };
 
 export const stranded = (
@@ -311,9 +337,8 @@ const personaNotFound = (personaId: string): Refused =>
 
 export interface StartCheck {
   personaId: string;
-  persona: StoredPersona | null;
   pins: readonly { harness: string; harnessVersion: string }[];
-  secretSet: (persona: StoredPersona) => SecretSetRead;
+  union: PersonaSecretRead;
   model: string;
   operation: string;
   now: number;
@@ -321,20 +346,25 @@ export interface StartCheck {
 
 type CheckFailure =
   | (Refused & { kind: "PersonaNotFound" | "Catalog" | "SecretSetUnreadable" })
-  | (Refused & { kind: "CredentialRefused"; credential: CredentialRefusal });
+  | (Refused & { kind: "CredentialRefused" })
+  | (Refused & { kind: "SecretSetUnionRefused" });
 
 type StartFailure =
   | CheckFailure
-  | (Refused & {
-      kind: "RepositoryInvalid" | "ConnectorDisconnected" | "TagsOverLimit" | "Draining" | "ReleaseUnreadable";
-    })
-  | (Refused<PlacementRefusalCode> & { kind: "Unplaced" });
+  | (Refused & { kind: "ConnectorDisconnected" | "TagsOverLimit" | "Draining" | "ReleaseUnreadable" })
+  | (Refused<PlacementRefusalCode> & { kind: "Unplaced" })
+  | (Refused<"NoHostAvailable" | "ImageNotReleased"> & { kind: "NeverPlaceable" });
 
 type StartReply<T> = Accepted<T> | StartFailure;
 
 export const checkStart = (check: StartCheck): Accepted<HarnessCatalogEntry> | CheckFailure => {
-  const { persona } = check;
-  if (persona === null) return { ...personaNotFound(check.personaId), kind: "PersonaNotFound" };
+  const { union, personaId } = check;
+  if (union.kind === "PersonaNotFound") return { ...personaNotFound(personaId), kind: union.kind };
+  if (union.kind === "SecretSetUnionRefused") return secretUnionConflict(union);
+  if (union.kind === "Unreadable") {
+    return { kind: "SecretSetUnreadable", ...refuse(409, unreadableSecretSet(check.operation, union)) };
+  }
+  const { persona } = union;
   const entry = pinnedEntry(check.pins, persona.harness);
   if (entry === undefined) {
     return {
@@ -347,22 +377,13 @@ export const checkStart = (check: StartCheck): Accepted<HarnessCatalogEntry> | C
       }),
     };
   }
-  const read = check.secretSet(persona);
-  if (read.kind === "NotFound") {
-    throw new Error(`persona ${persona.personaId} names secret set ${persona.secretSetId}, which does not exist`);
-  }
-  if (read.kind === "Unreadable") {
-    return { kind: "SecretSetUnreadable", ...refuse(409, unreadableSecretSet(check.operation, read)) };
-  }
-  const { secretSet } = read;
-  const credential = checkModelCredential(entry, secretSet.keys, check.model, check.now);
-  if (credential.kind !== "Usable") {
+  const credential = harnessCredentialOf(entry, union.members, check.model, check.now);
+  if (credential?.kind === "Expired") {
     return {
       kind: "CredentialRefused",
-      credential,
       ...credentialRefused(
         credential,
-        `secret set ${secretSet.name} of persona ${persona.name}`,
+        `secret set${union.names.length === 1 ? "" : "s"} ${union.names.join(", ")} of persona ${persona.name}`,
         persona.harness,
         "start again",
       ),
@@ -380,11 +401,9 @@ export const startable = async (
   now: number,
 ): Promise<Accepted<HarnessCatalogEntry> | CheckFailure> => {
   const tenant = tenantApi(env.TENANT, tenantId);
-  const { persona } = await tenant.call("getPersona", { tenantId, personaId });
-  if (persona === null) return { kind: "PersonaNotFound", ...personaNotFound(personaId) };
+  const { read: union } = await tenant.call("readPersonaSecretKeys", { tenantId, personaId });
   const { pins } = await tenant.call("listPins", {});
-  const { read } = await tenant.call("getSecretSet", { tenantId, secretSetId: persona.secretSetId });
-  return checkStart({ personaId, persona, pins, secretSet: () => read, model, operation, now });
+  return checkStart({ personaId, pins, union, model, operation, now });
 };
 
 export const startTarget = (repository: string): Outcome<string> => {
@@ -397,23 +416,16 @@ const prepareStart = async (
   caller: Caller,
   start: SessionStart,
   endpoint: string,
-  now: number,
-): Promise<StartReply<NewSession>> => {
-  const repository = startTarget(start.repository);
-  if (!repository.ok) return { kind: "RepositoryInvalid", ...repository };
-  const checked = await startable(env, caller.tenantId, start.personaId, start.model, "sessions.start", now);
-  if (!checked.ok) return checked;
-  const entry = checked.value;
-  return ok({
-    principalId: caller.principalId,
-    startedBy: caller.origin,
-    hosts: await listHostRecords(env, caller.tenantId),
-    harness: entry.harness,
-    harnessVersion: entry.harnessVersion,
-    endpoint,
-    start: { ...start, repository: repository.value },
-  });
-};
+  checked: HarnessCatalogEntry,
+): Promise<NewSession> => ({
+  principalId: caller.principalId,
+  startedBy: caller.origin,
+  hosts: await listHostRecords(env, caller.tenantId),
+  harness: checked.harness,
+  harnessVersion: checked.harnessVersion,
+  endpoint,
+  start,
+});
 
 const connectorDisconnected = (names: string[]): Refused =>
   refuse(409, {
@@ -423,12 +435,39 @@ const connectorDisconnected = (names: string[]): Refused =>
     fix: DISCONNECTED_FIX,
   });
 
+export const secretUnionConflict = (refusal: SecretSetUnionRefused): Refused & { kind: "SecretSetUnionRefused" } => ({
+  kind: refusal.kind,
+  ...refuse(409, {
+    code: "Conflict",
+    title: "Persona secret sets conflict",
+    detail: refusal.detail,
+    fix: "Update the persona's secret sets or their members, then try again",
+  }),
+});
+
 export const placed = <T>(
   started:
     | Exclude<SessionStarted<T>, { kind: "Unplaced" }>
-    | { kind: "Unplaced"; hosts: Parameters<typeof placementRefusals>[0] },
+    | SecretSetUnionRefused
+    | { kind: "Unplaced"; hosts: Parameters<typeof placementRefusals>[0] }
+    | z.infer<typeof TurnCredentialRefusedSchema>,
+  harness: string,
 ): StartReply<T> => {
+  if (started.kind === "SecretSetUnionRefused") return secretUnionConflict(started);
+  if (started.kind === "CredentialRefused") {
+    return {
+      kind: started.kind,
+      ...credentialRefused(
+        ExpiredCredentialRefusalSchema.parse(started.refusal),
+        `the secret set of persona ${started.personaId}`,
+        harness,
+        "start again",
+      ),
+    };
+  }
   if (started.kind === "Unplaced") return { kind: started.kind, ...unplaced(started.hosts, "start again") };
+  if (started.kind === "NeverPlaceable")
+    return { kind: started.kind, ...neverPlaceableProblem(started.cause, "start again") };
   if (started.kind === "ConnectorDisconnected") {
     return { kind: started.kind, ...connectorDisconnected(started.names) };
   }
@@ -464,30 +503,21 @@ export type SendFailure =
         | "ConnectorDisconnected";
     })
   | (Refused<PlacementRefusalCode> & { kind: "Unplaced" })
-  | (Refused & { kind: "CredentialRefused"; credential: CredentialRefusal });
+  | (Refused & { kind: "CredentialRefused" })
+  | (Refused & { kind: "SecretSetUnionRefused" });
 
-const refusalCode = (reply: StartFailure | SendFailure): z.infer<typeof StartRefusalSchema>["code"] | null => {
+export const refusalCode = (reply: StartFailure | SendFailure): z.infer<typeof StartRefusalSchema>["code"] | null => {
   switch (reply.kind) {
     case "Catalog":
       return "HarnessNotInCatalog";
     case "CredentialRefused":
-      switch (reply.credential.kind) {
-        case "NoCredential":
-        case "NoModelCredential":
-          return "NoCredential";
-        case "Expired":
-          return "CredentialExpired";
-        case "ModelUnsupported":
-          return "ModelUnsupported";
-        case "Unsupported":
-          return null;
-      }
-      break;
+      return "CredentialExpired";
     case "Stranded":
     case "Unplaced":
+    case "NeverPlaceable":
     case "PersonaNotFound":
     case "SecretSetUnreadable":
-    case "RepositoryInvalid":
+    case "SecretSetUnionRefused":
     case "ConnectorDisconnected":
     case "TagsOverLimit":
     case "Draining":
@@ -546,14 +576,13 @@ export const startSession = async (
   endpoint: string,
   now: number,
 ): Promise<Outcome<StartedSession>> => {
-  const prepared = await prepareStart(env, caller, start, endpoint, now);
-  const reply = prepared.ok
-    ? placed(
-        (await tenantOf(env, caller).call("startSession", { tenantId: caller.tenantId, input: prepared.value, now }))
-          .started,
-      )
-    : prepared;
-  return recordRefusal(env, caller, { operation: "Start", start }, reply, now);
+  const repository = startTarget(start.repository);
+  if (!repository.ok) return repository;
+  const checked = await startable(env, caller.tenantId, start.personaId, start.model, "sessions.start", now);
+  if (!checked.ok) return recordRefusal(env, caller, { operation: "Start", start }, checked, now);
+  const input = await prepareStart(env, caller, { ...start, repository: repository.value }, endpoint, checked.value);
+  const { started } = await tenantOf(env, caller).call("startSession", { tenantId: caller.tenantId, input, now });
+  return recordRefusal(env, caller, { operation: "Start", start }, placed(started, checked.value.harness), now);
 };
 
 export const startSessionFromIssue = async (
@@ -567,12 +596,9 @@ export const startSessionFromIssue = async (
   if (target === null) return refuse(422, notARepository(`${start.owner}/${start.name}`));
   const issueUrl = `${repositoryUrl(target)}/issues/${start.issueNumber}`;
   const tenant = tenantOf(env, caller);
-  const { persona } = await tenantApi(env.TENANT, caller.tenantId).call("getPersona", {
-    tenantId: caller.tenantId,
-    personaId: start.personaId,
-  });
-  if (persona === null) return personaNotFound(start.personaId);
-  const { read: token } = await tenantApi(env.TENANT, caller.tenantId).call("repositoryReadToken", {
+  const checked = await startable(env, caller.tenantId, start.personaId, start.model, "sessions.start", now);
+  if (!checked.ok) return recordRefusal(env, caller, { operation: "Start", start }, checked, now);
+  const { read: token } = await tenant.call("repositoryReadToken", {
     tenantId: caller.tenantId,
     personaId: start.personaId,
     repository: target,
@@ -626,26 +652,20 @@ export const startSessionFromIssue = async (
     issue: { number: issue.number, title: issue.title, body: issue.body ?? "", url: issue.html_url },
     branch,
   });
-  const prepared = await prepareStart(
+  const input = await prepareStart(
     env,
     caller,
     { personaId: start.personaId, repository: repositoryUrl(target), model: start.model, prompt, tags: start.tags },
     endpoint,
-    now,
+    checked.value,
   );
-  const reply = prepared.ok
-    ? placed(
-        (
-          await tenant.call("startSessionFromIssue", {
-            tenantId: caller.tenantId,
-            input: prepared.value,
-            issue: { issueNumber: issue.number, title: issue.title, htmlUrl: issue.html_url, branch },
-            now,
-          })
-        ).started,
-      )
-    : prepared;
-  return recordRefusal(env, caller, { operation: "Start", start }, reply, now);
+  const { started } = await tenant.call("startSessionFromIssue", {
+    tenantId: caller.tenantId,
+    input,
+    issue: { issueNumber: issue.number, title: issue.title, htmlUrl: issue.html_url, branch },
+    now,
+  });
+  return recordRefusal(env, caller, { operation: "Start", start }, placed(started, checked.value.harness), now);
 };
 
 export const getSession = async (env: Env, caller: Caller, sessionId: string): Promise<Outcome<Session>> => {
@@ -793,10 +813,15 @@ export const sendFailure = (
     };
   }
   if (sent.kind === "ConnectorDisconnected") return { kind: sent.kind, ...connectorDisconnected(sent.names) };
+  if (sent.kind === "SecretSetUnionRefused") return secretUnionConflict(sent);
   return {
     kind: sent.kind,
-    credential: sent.refusal,
-    ...credentialRefused(sent.refusal, `the secret set of persona ${sent.personaId}`, session.harness, "send again"),
+    ...credentialRefused(
+      ExpiredCredentialRefusalSchema.parse(sent.refusal),
+      `the secret set of persona ${sent.personaId}`,
+      session.harness,
+      "send again",
+    ),
   };
 };
 

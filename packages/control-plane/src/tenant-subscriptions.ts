@@ -19,6 +19,7 @@ import {
   subscriptionPrompt,
 } from "./delivery-prompt.ts";
 import type { HostRecord } from "./hosts";
+import { newId } from "./id.ts";
 import { carries, oversubscribes, placeOn, pressureOn } from "./placement.ts";
 import type { HostArchitecture } from "./releases.ts";
 import { endOfLog, type NewTenantEvent, oldestKept } from "./tenant-events.ts";
@@ -182,7 +183,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
         return { kind: "PersonaLacksTumpelMcp", personaId: persona.personaId, personaName: persona.personaName };
       }
     }
-    const subscriptionId = crypto.randomUUID();
+    const subscriptionId = newId();
     this.ctx.storage.transactionSync(() => {
       sql.exec(
         `INSERT INTO subscriptions (subscription_id, session_id, prompt, goal, expires_at, cursor_event_id, created_at, updated_at)
@@ -355,7 +356,6 @@ export abstract class TenantSubscriptions extends TenantSessions {
     this.releaseRoom(hostId, "PoolExhausted");
     await this.releaseRooms(tenantId);
     await this.roomAvailable(tenantId, hostId, false);
-    this.due = null;
   }
 
   private async releaseRooms(tenantId: string): Promise<void> {
@@ -430,19 +430,18 @@ export abstract class TenantSubscriptions extends TenantSessions {
     launch: Launch | null,
     now: number,
   ): void {
-    this.ctx.storage.transactionSync(() =>
-      this.routeRefusal(this.appendEvent(event, now), event.refusal.code, launch, now),
-    );
+    this.ctx.storage.transactionSync(() => this.routeRefusal(this.appendEvent(event, now), event, launch, now));
   }
 
   private routeRefusal(
     eventId: number,
-    code: Extract<NewTenantEvent, { event: "StartRefused" }>["refusal"]["code"],
+    { operation, refusal: { code } }: Extract<NewTenantEvent, { event: "StartRefused" }>,
     launch: Launch | null,
     now: number,
   ): void {
     const room =
-      code === "PoolExhausted" || code === "NoHostAvailable" || code === "HostDegraded" || code === "HostOffline";
+      operation === "Send" &&
+      (code === "PoolExhausted" || code === "NoHostAvailable" || code === "HostDegraded" || code === "HostOffline");
     if (room && launch === null) throw new Error(`a ${code} refusal reached routing without the launch it refused`);
     const db = durableDb(this.ctx.storage, {});
     const recipients = db.all<{ subscription_id: string; active: number; listed: number; wait: number }>(
@@ -603,11 +602,12 @@ export abstract class TenantSubscriptions extends TenantSessions {
         session_id: string;
         host_id: string | null;
         box_id: string;
+        principal_id: string;
         prompt: string;
         cursor_event_id: number;
         saved: number;
       }>(
-        `SELECT s.session_id, x.host_id, x.box_id, s.prompt, s.cursor_event_id,
+        `SELECT s.session_id, x.host_id, x.box_id, x.principal_id, s.prompt, s.cursor_event_id,
           EXISTS (SELECT 1 FROM subscription_turns AS st WHERE st.subscription_id = s.subscription_id AND st.composed = 1) AS saved
         FROM subscriptions AS s JOIN subscription_actives AS a ON a.subscription_id = s.subscription_id
         LEFT JOIN sessions AS x ON x.session_id = s.session_id
@@ -624,7 +624,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
       return;
     }
     if (row.host_id === null) throw new Error(`subscription ${subscriptionId} lost its session while it queued a turn`);
-    const turn = this.newTurn(row.session_id, row.host_id, row.box_id, { prompt: row.prompt }, now);
+    const turn = this.newTurn(row, row.host_id, row.box_id, { prompt: row.prompt }, now);
     sql.exec("INSERT INTO subscription_turns (turn_id, subscription_id) VALUES (?, ?)", turn.turn_id, subscriptionId);
     this.due?.add(row.session_id);
   }

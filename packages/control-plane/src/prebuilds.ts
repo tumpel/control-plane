@@ -13,6 +13,7 @@ import { GUEST_TOOLCHAINS } from "./guest-toolchains.ts";
 import { HARNESS_CATALOG, type HarnessCatalogEntry, pinnedEntry } from "./harness-catalog";
 import { listHostRecords, type Outcome } from "./hosts";
 import { issues, json, parseBody, problem, type Refused } from "./http";
+import { newId } from "./id.ts";
 import type { Caller } from "./identity";
 import type { Env } from "./index";
 import {
@@ -168,7 +169,7 @@ export const startPrebuild = async (
     if (held !== null) return ok(held);
   }
   if (inputs.configSource === "Default") return devcontainerMissing(target);
-  const prebuildId = crypto.randomUUID();
+  const prebuildId = newId();
   const { started } = await tenant.call("startHostPrebuild", {
     tenantId: caller.tenantId,
     commit: {
@@ -197,7 +198,7 @@ export const startPrebuild = async (
     apiOrigin,
     now,
   });
-  return placed(started);
+  return placed(started, entry.harness);
 };
 
 const LIFECYCLE_NAMES: Record<LifecycleCommand, PrebuildPreview["commands"][number]["lifecycle"]> = {

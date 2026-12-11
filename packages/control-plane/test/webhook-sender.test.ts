@@ -14,6 +14,7 @@ import {
 } from "@tumpel/schemas";
 import { createTestHarness, type TestHarness } from "wrangler";
 import { z } from "zod";
+import { newId } from "../src/id.ts";
 import { workersSecretKeyStore } from "../src/key-store.ts";
 import { webhookPublicKey } from "../src/webhook-signing.ts";
 import { until } from "./timing.ts";
@@ -28,7 +29,7 @@ const { env: _stages, ...config }: WorkerConfig & { env?: unknown } = JSON.parse
 );
 
 const KEK = Buffer.alloc(32, 7).toString("base64");
-const TENANT_ID = crypto.randomUUID();
+const TENANT_ID = newId();
 const TLS_REJECT_UNAUTHORIZED = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
 const RECEIVER_KEY = createPrivateKey({
   key: Buffer.from(
@@ -371,7 +372,7 @@ test("push delivery drops subscriptions the push service no longer knows", async
 });
 
 test("a failed push does not block another browser", async () => {
-  const tenantId = crypto.randomUUID();
+  const tenantId = newId();
   const now = Date.now();
   const pair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
   const p256dh = Buffer.from(await crypto.subtle.exportKey("raw", pair.publicKey)).toString("base64url");
@@ -406,7 +407,7 @@ test("a failed push does not block another browser", async () => {
 });
 
 test("a legacy malformed browser key is dropped without blocking another browser", async () => {
-  const tenantId = crypto.randomUUID();
+  const tenantId = newId();
   const now = Date.now();
   const pair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
   const p256dh = Buffer.from(await crypto.subtle.exportKey("raw", pair.publicKey)).toString("base64url");
@@ -454,7 +455,7 @@ test("archiving or failing a session ends its subscription and sends the ended e
     ["SessionArchived", "The session was archived."],
     ["SessionFailed", "The session failed."],
   ] as const) {
-    const tenantId = crypto.randomUUID();
+    const tenantId = newId();
     const sessionId = `session-${event}`;
     const now = Date.now();
     const pair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
@@ -486,7 +487,7 @@ test("archiving or failing a session ends its subscription and sends the ended e
 });
 
 test("a StartsRefused pause tells the browser that crew sessions could not start or take a turn", async () => {
-  const tenantId = crypto.randomUUID();
+  const tenantId = newId();
   const sessionId = "session-starts-refused";
   const now = Date.now();
   const pair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);

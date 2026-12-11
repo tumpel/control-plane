@@ -262,7 +262,7 @@ test("a persona created while an apply waits on the tenant breaks the apply's wr
     return inherited.apply(this, args);
   };
   t.after(() => {
-    delete Tenant.prototype.applyConfig;
+    Tenant.prototype.applyConfig = inherited;
   });
   const [prod] = SecretSetSchema.array()
     .parse(await getJson("/v1/secret-sets"))
@@ -343,14 +343,7 @@ test("a taken name, a repeated member, two credentials for one provider and dele
   );
   assert.equal(unknown.status, 422);
   const keyless = await world.postJson("/v1/personas", { ...persona, name: "Keyless", harness: "Codex" }, bearer);
-  assert.equal(keyless.status, 422);
-  const refusal = ProblemSchema.parse(await keyless.json());
-  assert.equal(refusal.code, "NoCredential");
-  assert.equal(
-    refusal.detail,
-    "secret set twin holds no credential Codex reads: a CredentialFile for OpenAi, or a ApiKey for OpenAi, or a ApiKey for OpenRouter",
-  );
-  assert.equal(refusal.fix, "Add one of those to that secret set, then repeat personas.create");
+  assert.equal(keyless.status, 200);
 
   const inUse = await world.request(`/v1/secret-sets/${secretSetId}`, { method: "DELETE", headers: bearer });
   assert.equal(inUse.status, 409);
@@ -529,4 +522,40 @@ test("secret-set set-member writes one member from stdin and keeps the rest, and
   });
   assert.equal(missing.status, 404);
   assert.match(ProblemSchema.parse(await missing.json()).detail, /no member ANTHROPIC_API_KEY/);
+});
+
+test("config applies several sets and a legacy file cannot collapse the list", async () => {
+  const local = { "reviewer/CLAUDE.md": REVIEWER_MEMORY, "reviewer/settings.json": REVIEWER_SETTINGS };
+  const existing = FIXTURE.personas[0];
+  assert.ok(existing);
+  const { secretSetName, ...persona } = existing;
+  const config = {
+    ...FIXTURE,
+    personas: [{ ...persona, secretSetNames: ["extras", secretSetName] }],
+    secretSets: [...FIXTURE.secretSets, { name: "extras", secrets: [] }],
+  };
+  await apply(config, local, SECRET);
+  assert.deepEqual(await plan(config, local), []);
+  const [stored] = PersonaSchema.array().parse(await getJson("/v1/personas"));
+  assert.ok(stored);
+  const sets = SecretSetSchema.array().parse(await getJson("/v1/secret-sets"));
+  assert.deepEqual(
+    stored.secretSetIds,
+    ["extras", "prod"].map((name) => sets.find((set) => set.name === name)?.secretSetId),
+  );
+
+  const legacy = { config: { ...config, personas: [existing] }, secretValues: [], expiryValues: [] };
+  const planned = await world.postJson("/v1/tenant-config/plan", { ...legacy, files: files(local).digests }, bearer);
+  assert.equal(planned.status, 422);
+  const refused = await world.postJson("/v1/tenant-config/apply", { ...legacy, files: files(local).inline }, bearer);
+  assert.equal(refused.status, 409);
+  const problem = ProblemSchema.parse(await refused.json());
+  assert.equal(problem.code, "Conflict");
+  assert.match(problem.detail, /Reviewer.*extras, prod/);
+  assert.match(problem.fix, /secretSetNames/);
+  const patched = await send("PATCH", `/v1/personas/${stored.personaId}`, { secretSetId: stored.secretSetId });
+  assert.equal(patched.status, 409);
+  assert.equal(ProblemSchema.parse(await patched.json()).detail, problem.detail);
+  assert.ok(ProblemSchema.parse(await planned.json()).detail.includes(problem.detail));
+  assert.deepEqual(PersonaSchema.array().parse(await getJson("/v1/personas"))[0]?.secretSetIds, stored.secretSetIds);
 });

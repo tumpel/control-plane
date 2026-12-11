@@ -1,8 +1,16 @@
 import assert from "node:assert/strict";
 import { createECDH, randomBytes } from "node:crypto";
 import { type TestContext, test } from "node:test";
-import { ProblemSchema, SecretSetSchema } from "@tumpel/schemas";
+import {
+  BoxDiskLimit,
+  BoxMemoryLimit,
+  ConnectorSchema,
+  PersonaSchema,
+  ProblemSchema,
+  SecretSetSchema,
+} from "@tumpel/schemas";
 import { CODEX_VERSION, HARNESS_CATALOG } from "../../src/harness-catalog.ts";
+import { newId } from "../../src/id.ts";
 import { RELEASE_CACHE_MS } from "../../src/releases.ts";
 import { RESOURCE, SERVER, served } from "../oauth-provider.ts";
 import { CLAUDE_CODE_AMD64_RELEASE } from "../release-fixture.ts";
@@ -37,16 +45,10 @@ const atProvider = (t: TestContext): void => {
   });
 };
 
-const holdTenant = (
-  t: TestContext,
-  world: World,
-  operation: "getTurn" | "getPersona",
-  skip: number,
-  at: "Before" | "After",
-) => {
+const holdTenant = (t: TestContext, world: World, skip: number) => {
   const operations = world.tenantOperations();
-  const handler = operations[operation];
-  assert.ok(handler, `the tenant serves no ${operation}`);
+  const handler = operations.getTurn;
+  assert.ok(handler, "the tenant serves no getTurn");
   const original = handler.bind(operations);
   let reached = (): void => undefined;
   const arrived = new Promise<void>((resolve) => {
@@ -57,18 +59,12 @@ const holdTenant = (
     open = resolve;
   });
   let seen = 0;
-  t.mock.method(operations, operation, async (input: never) => {
-    const held = seen++ === skip;
-    if (held && at === "Before") {
+  t.mock.method(operations, "getTurn", async (input: never) => {
+    if (seen++ === skip) {
       reached();
       await gate;
     }
-    const result = await original(input);
-    if (held && at === "After") {
-      reached();
-      await gate;
-    }
-    return result;
+    return original(input);
   });
   t.after(() => open());
   return { arrived, open };
@@ -318,12 +314,6 @@ test("a turn token is refused 403 on every person-only operation over REST, and 
     { method: "PATCH", path: `/v1/personas/${personaId}`, body: { secretSetId: keyed }, person: 200 },
     {
       method: "POST",
-      path: `/v1/personas/${personaId}/file-patches`,
-      body: { kind: "Put", file: inlineFile("notes") },
-      person: 200,
-    },
-    {
-      method: "POST",
       path: "/v1/personas/file-uploads",
       body: { digest: "a".repeat(64), sizeBytes: 100_000 },
       person: 200,
@@ -386,7 +376,7 @@ test("a turn token is refused 403 on every person-only operation over REST, and 
   assert.equal(applied.status, 200, await applied.clone().text());
 });
 
-test("a turn's PUT and PATCH succeed while they keep the persona's secret set, connectors and files, and answer 403 when they change them", async (t) => {
+test("a turn can replace persona files and gets 403 if it changes the secret set or connectors", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -442,41 +432,54 @@ test("a turn's PUT and PATCH succeed while they keep the persona's secret set, c
 
   const renamed = await patch({ name: "Renamed" });
   assert.equal(renamed.status, 200, await renamed.clone().text());
-  const unchanged = await patch({ name: "Same", secretSetId: persona.secretSetId, connectorIds: [] });
+  const unchanged = await patch({
+    name: "Same",
+    secretSetId: persona.secretSetId,
+    connectorIds: [],
+    boxMemoryMib: 4096,
+    boxDiskMib: 65536,
+    boxRetention: "Warm",
+  });
   assert.equal(unchanged.status, 200, await unchanged.clone().text());
-  const replaced = await put({});
+  const replaced = await put({ tumpelMcp: undefined });
   assert.equal(replaced.status, 200, await replaced.clone().text());
-  const inline = await put({ name: "Inline", files: [inlineFile("notes")] });
-  assert.equal(inline.status, 200, await inline.clone().text());
-  const read = await (await world.fetch(world.owner, "GET", `/v1/personas/${personaId}`)).json();
+  const defaults = PersonaSchema.parse(await replaced.json());
   assert.deepEqual(
-    [read.name, read.secretSetId, read.connectorIds, read.files.length, read.tumpelMcp],
-    ["Inline", persona.secretSetId, [], 1, true],
+    [defaults.boxMemoryMib, defaults.boxDiskMib, defaults.boxRetention, defaults.tumpelMcp],
+    [BoxMemoryLimit.DefaultMib, BoxDiskLimit.DefaultMib, "Auto", false],
   );
+  const file = inlineFile("changed");
+  const inline = await put({ name: "Inline", files: [file] });
+  assert.equal(inline.status, 200, await inline.clone().text());
+  const read = PersonaSchema.parse(await (await world.fetch(world.owner, "GET", `/v1/personas/${personaId}`)).json());
+  assert.deepEqual(
+    [read.name, read.secretSetId, read.connectorIds, read.tumpelMcp],
+    ["Inline", persona.secretSetId, [], true],
+  );
+  assert.equal(read.files.length, 1);
+  const [stored] = read.files;
+  assert.ok(stored?.source === "Inline");
+  assert.deepEqual([stored.path, stored.content], [file.path, file.content]);
 
   for (const [answered, body] of [
     [await patch({ secretSetId: otherSet }), "PATCH secretSetId"],
     [await patch({ connectorIds: [connectorId] }), "PATCH connectorIds"],
     [await put({ secretSetId: otherSet }), "PUT secretSetId"],
     [await put({ connectorIds: [connectorId] }), "PUT connectorIds"],
-    [await put({ files: [inlineFile("changed")] }), "PUT files"],
-    [await put({ files: [] }), "PUT without files"],
-    [
-      await put({ files: files.map((file: { sizeBytes: number }) => ({ ...file, sizeBytes: file.sizeBytes + 1 })) }),
-      "PUT with another sizeBytes",
-    ],
   ] as const) {
     assert.equal(answered.status, 403, body);
     assert.match(ProblemSchema.parse(await answered.json()).detail, /only a person chooses which secrets/, body);
   }
+  const cleared = await put({ files: [] });
+  assert.equal(cleared.status, 200, await cleared.clone().text());
+  assert.deepEqual(PersonaSchema.parse(await cleared.json()).files, []);
   const filePatch = { kind: "Put", file: inlineFile("from a turn") };
-  const refused = await world.fetch(token, "POST", `/v1/personas/${personaId}/file-patches`, JSON.stringify(filePatch));
-  assert.equal(refused.status, 403);
   const overMcp = await tool(world, token, "tumpel_persona_patch_file", { personaId, ...filePatch });
-  assert.equal(overMcp.ok, false, overMcp.text);
-  assert.match(overMcp.text, REFUSED);
+  assert.equal(overMcp.ok, true, overMcp.text);
+  const [patched] = PersonaSchema.parse(JSON.parse(overMcp.text)).files;
+  assert.ok(patched?.source === "Inline");
+  assert.equal(patched.content, filePatch.file.content);
   const upload = { digest: "a".repeat(64), sizeBytes: 100_000 };
-  assert.equal((await world.fetch(token, "POST", "/v1/personas/file-uploads", JSON.stringify(upload))).status, 403);
   assert.match((await tool(world, token, "tumpel_persona_upload_file", upload)).text, REFUSED);
   const createdByTurn = await world.fetch(
     token,
@@ -486,7 +489,7 @@ test("a turn's PUT and PATCH succeed while they keep the persona's secret set, c
   );
   assert.equal(createdByTurn.status, 403);
 
-  assert.equal((await world.fetch(token, "POST", `/v1/sessions/${crypto.randomUUID()}/archive`)).status, 404);
+  assert.equal((await world.fetch(token, "POST", `/v1/sessions/${newId()}/archive`)).status, 404);
   const tagged = await world.fetch(
     token,
     "PUT",
@@ -500,56 +503,79 @@ test("a turn's PUT and PATCH succeed while they keep the persona's secret set, c
   assert.equal((await world.fetch(token, "GET", "/v1/secret-sets")).status, 200);
 });
 
-test("a person's secret set and connector change while a turn's PUT waits after its persona read survives the PUT", async (t) => {
-  const world = await World.open();
-  t.after(() => world.close());
-  const host = await world.hostOnline("host-1");
-  const personaId = await mcpPersona(world);
-  const { token } = await claimedForeman(world, host, personaId);
-  const other = await world.fetch(
-    world.owner,
-    "POST",
-    "/v1/secret-sets",
-    JSON.stringify({
-      name: "other",
-      secrets: [{ kind: "ApiKey", name: "ANTHROPIC_API_KEY", provider: "Anthropic", value: "sk-ant-other" }],
-    }),
-  );
-  const { secretSetId: otherSet } = SecretSetSchema.parse(await other.json());
-  const docs = await world.fetch(
-    world.owner,
-    "POST",
-    "/v1/static-connectors",
-    JSON.stringify({ name: "docs", url: "https://mcp.example.com/mcp", token: "t0" }),
-  );
-  const { connectorId } = await docs.json();
-  const persona = await (await world.fetch(world.owner, "GET", `/v1/personas/${personaId}`)).json();
-  const write = (bearer: string, method: string, body: unknown) =>
-    request(`${world.origin}/v1/personas/${personaId}`, {
-      method,
-      headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json" },
-      body: JSON.stringify(body),
+for (const operation of ["PUT", "file patch"] as const) {
+  test(`a person's binding changes survive a turn's ${operation} paused at the file store`, async (t) => {
+    const world = await World.open();
+    t.after(() => world.close());
+    const host = await world.hostOnline("host-1");
+    const personaId = await mcpPersona(world);
+    const { token } = await claimedForeman(world, host, personaId);
+    const other = await world.fetch(
+      world.owner,
+      "POST",
+      "/v1/secret-sets",
+      JSON.stringify({
+        name: "other",
+        secrets: [{ kind: "ApiKey", name: "ANTHROPIC_API_KEY", provider: "Anthropic", value: "sk-ant-other" }],
+      }),
+    );
+    const { secretSetId: otherSet } = SecretSetSchema.parse(await other.json());
+    const docs = await world.fetch(
+      world.owner,
+      "POST",
+      "/v1/static-connectors",
+      JSON.stringify({ name: "docs", url: "https://mcp.example.com/mcp", token: "t0" }),
+    );
+    const { connectorId } = ConnectorSchema.parse(await docs.json());
+    const path = `/v1/personas/${personaId}`;
+    const persona = PersonaSchema.parse(await (await world.fetch(world.owner, "GET", path)).json());
+    const file = inlineFile("from a turn");
+    const storing = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const put = world.store.put.bind(world.store);
+    t.mock.method(world.store, "put", async (...args: Parameters<typeof put>) => {
+      storing.resolve();
+      await release.promise;
+      return put(...args);
     });
-
-  const read = holdTenant(t, world, "getPersona", 0, "After");
-  const turnPut = write(token.token, "PUT", {
-    name: "Turn",
-    secretSetId: persona.secretSetId,
-    connectorIds: persona.connectorIds,
-    files: [],
-    tumpelMcp: true,
+    const updated =
+      operation === "PUT"
+        ? world.fetch(
+            token,
+            "PUT",
+            path,
+            JSON.stringify({
+              name: "Turn",
+              secretSetId: persona.secretSetId,
+              connectorIds: persona.connectorIds,
+              files: [file],
+              tumpelMcp: true,
+            }),
+          )
+        : world.fetch(token, "POST", `${path}/file-patches`, JSON.stringify({ kind: "Put", file }));
+    try {
+      await Promise.race([
+        storing.promise,
+        updated.then((response) => assert.fail(`file write finished before storage with status ${response.status}`)),
+      ]);
+      const moved = await request(`${world.origin}${path}`, {
+        method: "PATCH",
+        headers: { authorization: `Bearer ${world.owner.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ secretSetId: otherSet, connectorIds: [connectorId] }),
+      });
+      assert.equal(moved.status, 200, await moved.clone().text());
+    } finally {
+      release.resolve();
+    }
+    const response = await updated;
+    assert.equal(response.status, 200, await response.clone().text());
+    const after = PersonaSchema.parse(await (await world.fetch(world.owner, "GET", path)).json());
+    assert.deepEqual([after.secretSetId, after.connectorIds], [otherSet, [connectorId]]);
+    const [stored] = after.files;
+    assert.ok(stored?.source === "Inline");
+    assert.equal(stored.content, file.content);
   });
-  await read.arrived;
-  const moved = await write(world.owner.token, "PATCH", { secretSetId: otherSet, connectorIds: [connectorId] });
-  assert.equal(moved.status, 200, await moved.clone().text());
-  read.open();
-  const put = await turnPut;
-  assert.equal(put.status, 200, await put.clone().text());
-  await world.settle();
-
-  const after = await (await world.fetch(world.owner, "GET", `/v1/personas/${personaId}`)).json();
-  assert.deepEqual([after.name, after.secretSetId, after.connectorIds], ["Turn", otherSet, [connectorId]]);
-});
+}
 
 test("a turn token acts only in its own tenant, never on another session's subscription, and stops working when its turn ends", async (t) => {
   const world = await World.open();
@@ -664,7 +690,7 @@ test("an MCP tool call whose turn ends while its dispatch resolves the bearer ag
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
   const { token, offer } = await claimedForeman(world, host, await mcpPersona(world));
-  const dispatch = holdTenant(t, world, "getTurn", 1, "Before");
+  const dispatch = holdTenant(t, world, 1);
   const called = tool(world, token, "tumpel_whoami", {});
   await dispatch.arrived;
   await endTurn(world, host, offer);
@@ -679,7 +705,7 @@ test("a REST call whose turn ends while the call resolves the bearer is refused"
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
   const { token, offer } = await claimedForeman(world, host, await mcpPersona(world));
-  const resolving = holdTenant(t, world, "getTurn", 0, "Before");
+  const resolving = holdTenant(t, world, 0);
   const called = request(`${world.origin}/v1/whoami`, { headers: { authorization: `Bearer ${token.token}` } });
   await resolving.arrived;
   await endTurn(world, host, offer);

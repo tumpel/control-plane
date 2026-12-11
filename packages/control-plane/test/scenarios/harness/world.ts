@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash, generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { register } from "node:module";
 import { tmpdir } from "node:os";
@@ -28,6 +28,7 @@ import { Agent, setGlobalDispatcher } from "undici";
 import { z } from "zod";
 import type { StoredControlMessage } from "../../../src/channel/protocol.ts";
 import { CLAUDE_CODE_VERSION } from "../../../src/harness-catalog.ts";
+import { newId } from "../../../src/id.ts";
 import type { TenantRequest } from "../../../src/tenant-api.ts";
 import { CLAUDE_CODE_AMD64_RELEASE } from "../../release-fixture.ts";
 import { TEST_SETTINGS } from "../../timing.ts";
@@ -92,7 +93,21 @@ type HostChannel = {
   send(message: StoredControlMessage): Promise<unknown>;
   releasePublished(releaseVersion: string): void;
 };
-type Worker = { fetch(request: Request, env: unknown): Promise<Response> };
+type Worker = {
+  fetch(request: Request, env: unknown): Promise<Response>;
+  queue(batch: { queue: string; messages: QueueMessage[] }, env: unknown): Promise<void>;
+};
+type QueueMessage = {
+  id: string;
+  timestamp: Date;
+  body: unknown;
+  attempts: number;
+  ack(): void;
+  retry(options?: { delaySeconds?: number }): void;
+};
+export type ArchiveSend = { body: unknown; delaySeconds: number; sentAt: number };
+export type ArchiveDelivery = { body: unknown; outcome: "Acked" | { retryDelaySeconds: number | undefined } };
+const SESSION_ARCHIVE_QUEUE = "tumpel-session-archive-scenario";
 type Tier = "Free" | "Configured";
 type Limit = { measure: string; window: string; limit: number };
 export type ScenarioLimits = {
@@ -142,7 +157,7 @@ type TenantOperations = Record<string, (input: never) => unknown> & {
 const REPOSITORY = "https://github.com/acme/app";
 
 export const SETTINGS = TEST_SETTINGS;
-export const BUDGETS = { memoryBudgetMib: 30000, memoryHeldMib: 0, diskBudgetMib: 1_000_000, diskHeldMib: 0 };
+export const BUDGETS = { memoryBudgetMib: 30000, memoryHeldMib: 0, diskBudgetMib: 10_000_000, diskHeldMib: 0 };
 
 export const LIMITS: ScenarioLimits = {
   defaultTier: "Configured",
@@ -178,6 +193,9 @@ export class World {
   private readonly seedDirectories: string[] = [];
   private readonly dispatcher = new Agent();
   readonly dataPoints: { blobs?: string[]; doubles?: number[]; indexes?: string[] }[] = [];
+  readonly archiveSends: ArchiveSend[] = [];
+  readonly archiveDeliveries: ArchiveDelivery[] = [];
+  private delivered = 0;
   private api!: TenantApi;
   private tenants!: Namespace<object>;
   private hostChannels!: Namespace<HostChannel>;
@@ -236,6 +254,13 @@ export class World {
       DB: this.db,
       STORE: this.store,
       RELEASES: this.releases,
+      SESSION_ARCHIVE: {
+        sendBatch: async (messages: { body: unknown }[], options: { delaySeconds: number }) => {
+          for (const { body } of messages)
+            this.archiveSends.push({ body, delaySeconds: options.delaySeconds, sentAt: Date.now() });
+        },
+      },
+      SESSION_ARCHIVE_QUEUE,
       HOST: this.runtime.namespace(HostChannel, () => env),
       EVENTS: this.runtime.namespace(EventChannel, () => env),
       WEBHOOKS: options.webhookSenders === "Running" ? this.runtime.namespace(WebhookSender, () => env) : unreachable(),
@@ -308,7 +333,7 @@ export class World {
     );
     this.db.sql.exec(
       "INSERT INTO devices (device_id, token_sha256, tenant_id, principal_id, name, created_at, last_used_at) VALUES (?, ?, ?, ?, 'scenario', ?, ?)",
-      randomUUID(),
+      newId(),
       createHash("sha256").update(token).digest("hex"),
       tenantId,
       principalId,
@@ -403,6 +428,30 @@ export class World {
       await (object as unknown as { alarm(): Promise<void> }).alarm();
       await this.settle();
     }
+    await this.deliverArchives();
+  }
+
+  private async deliverArchives(): Promise<void> {
+    const due = this.archiveSends
+      .slice(this.delivered)
+      .filter((send) => send.sentAt + send.delaySeconds * 1000 <= Date.now());
+    if (due.length === 0) return;
+    this.delivered += due.length;
+    const messages = due.map(({ body }): QueueMessage => {
+      const deliver = (outcome: ArchiveDelivery["outcome"]): void => {
+        this.archiveDeliveries.push({ body, outcome });
+      };
+      return {
+        id: newId(),
+        timestamp: new Date(),
+        body,
+        attempts: 1,
+        ack: () => deliver("Acked"),
+        retry: (options) => deliver({ retryDelaySeconds: options?.delaySeconds }),
+      };
+    });
+    await this.worker.queue({ queue: SESSION_ARCHIVE_QUEUE, messages }, this.env);
+    await this.settle();
   }
 
   until<T>(what: string, read: () => Promise<T> | T, done: (value: T) => boolean): Promise<T> {
@@ -704,6 +753,7 @@ export class World {
     for (const member of members) {
       await this.call("setSecretMember", {
         tenantId: TENANT_ID,
+        caller: { kind: "Person", principalId: PRINCIPAL_ID },
         secretSetId: persona.secretSetId,
         member,
         githubUser: member.kind === "Variable" ? { githubUserId: 1, login: "scenario" } : null,
@@ -719,7 +769,7 @@ export class World {
     );
     await installApp(this.db, TENANT_ID, "acme");
     const personaId = await this.defaultPersona();
-    const prebuildId = randomUUID();
+    const prebuildId = newId();
     const [base] = CLAUDE_CODE_AMD64_RELEASE.bases;
     if (base === undefined) throw new Error("the release fixture carries no base image");
     await this.call("startHostPrebuild", {

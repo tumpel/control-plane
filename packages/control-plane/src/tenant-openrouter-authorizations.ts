@@ -1,14 +1,13 @@
 import { OpenRouterAuthorizationSchema } from "@tumpel/schemas";
-import { base64Url } from "./crypto";
 import { seal, unseal } from "./envelope.ts";
 import { type Fetch, signState } from "./github.ts";
+import { newId } from "./id.ts";
 import { keyStoreOf } from "./key-store.ts";
 import {
   authorizeUrl,
   CALLBACK_BUDGET_SECONDS,
   CONNECT_AGAIN,
   callbackUrl,
-  EXCHANGE_BUDGET_SECONDS,
   exchangeCode,
   exchangeStoppedDetail,
   keyLabelOf,
@@ -21,8 +20,8 @@ import {
   STATE_PURPOSE,
   timedOutDetail,
 } from "./openrouter-oauth.ts";
-import { TenantClaudeSetups } from "./tenant-claude-setups";
-import { sealContext } from "./tenant-sessions";
+import { pkcePair } from "./provider-connect.ts";
+import { type ConnectLane, type LivePhase, TenantProviderConnects } from "./tenant-provider-connects";
 
 type AuthorizationRow = {
   openrouter_authorization_id: string;
@@ -38,10 +37,12 @@ type ExchangeRow = { exchange_due_at: number };
 type CompletionRow = { completed_at: number };
 type FailureRow = { reason: string; detail: string; failed_at: number };
 
-type LivePhaseTable = "openrouter_authorization_waits" | "openrouter_authorization_exchanges";
-
-const WAITS = "openrouter_authorization_waits";
-const EXCHANGES = "openrouter_authorization_exchanges";
+const LANE: ConnectLane = {
+  name: "openrouter_authorization",
+  label: "OpenRouter authorization",
+  provider: OPENROUTER_PROVIDER,
+  member: OPENROUTER_MEMBER,
+};
 
 type Phase =
   | { state: "AwaitingCallback"; wait: WaitRow }
@@ -75,12 +76,6 @@ const iso = (epochMs: number): string => new Date(epochMs).toISOString();
 
 const fetcher: Fetch = (url, init) => fetch(url, init);
 
-const pkcePair = async (): Promise<{ verifier: string; challenge: string }> => {
-  const verifier = base64Url(crypto.getRandomValues(new Uint8Array(48)));
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
-  return { verifier, challenge: base64Url(digest) };
-};
-
 const statusOf = (phase: Phase, keyLabel: string): unknown => {
   if (phase.state === "AwaitingCallback") {
     return {
@@ -107,7 +102,7 @@ const statusOf = (phase: Phase, keyLabel: string): unknown => {
   };
 };
 
-export abstract class TenantOpenRouterAuthorizations extends TenantClaudeSetups {
+export abstract class TenantOpenRouterAuthorizations extends TenantProviderConnects {
   private openRouterRow(openRouterAuthorizationId: string): AuthorizationRow | null {
     const [row] = this.ctx.storage.sql
       .exec<AuthorizationRow>(`${SELECT} WHERE openrouter_authorization_id = ?`, openRouterAuthorizationId)
@@ -160,51 +155,14 @@ export abstract class TenantOpenRouterAuthorizations extends TenantClaudeSetups 
     });
   }
 
-  private endPhase(openRouterAuthorizationId: string, from: LivePhaseTable, now: number): boolean {
-    const sql = this.ctx.storage.sql;
-    const ended = sql.exec(
-      `DELETE FROM ${from} WHERE openrouter_authorization_id = ?`,
-      openRouterAuthorizationId,
-    ).rowsWritten;
-    if (ended === 0) return false;
-    sql.exec(
-      "UPDATE openrouter_authorizations SET updated_at = ? WHERE openrouter_authorization_id = ?",
-      now,
-      openRouterAuthorizationId,
-    );
-    return true;
-  }
-
   private failOpenRouterAuthorization(
     openRouterAuthorizationId: string,
-    from: LivePhaseTable,
+    from: LivePhase,
     reason: OpenRouterAuthorizationFailureReason,
     detail: string,
     now: number,
   ): boolean {
-    return this.ctx.storage.transactionSync(() => {
-      if (!this.endPhase(openRouterAuthorizationId, from, now)) return false;
-      this.ctx.storage.sql.exec(
-        "INSERT INTO openrouter_authorization_failures (openrouter_authorization_id, reason, detail, failed_at) VALUES (?, ?, ?, ?)",
-        openRouterAuthorizationId,
-        reason,
-        detail,
-        now,
-      );
-      return true;
-    });
-  }
-
-  private otherOpenRouterCredential(secretSetId: string): string | null {
-    const [row] = this.ctx.storage.sql
-      .exec<{ name: string }>(
-        "SELECT name FROM secret_credentials WHERE secret_set_id = ? AND provider = ? AND name != ?",
-        secretSetId,
-        OPENROUTER_PROVIDER,
-        OPENROUTER_MEMBER,
-      )
-      .toArray();
-    return row?.name ?? null;
+    return this.failConnect(LANE, openRouterAuthorizationId, from, reason, detail, now);
   }
 
   protected async startOpenRouterAuthorization(
@@ -218,9 +176,9 @@ export abstract class TenantOpenRouterAuthorizations extends TenantClaudeSetups 
       .exec<{ name: string }>("SELECT name FROM secret_sets WHERE secret_set_id = ?", input.secretSetId)
       .toArray();
     if (set === undefined) return { kind: "NoSecretSet" };
-    const other = this.otherOpenRouterCredential(input.secretSetId);
+    const other = this.otherConnectCredential(LANE, input.secretSetId);
     if (other !== null) return { kind: "OtherCredential", name: other };
-    const openRouterAuthorizationId = crypto.randomUUID();
+    const openRouterAuthorizationId = newId();
     const { verifier, challenge } = await pkcePair();
     const state = await signState(await keyStoreOf(this.env).signingKey(STATE_PURPOSE), {
       purpose: "OpenRouterAuthorization",
@@ -284,33 +242,26 @@ export abstract class TenantOpenRouterAuthorizations extends TenantClaudeSetups 
     const returned = { kind: "Returned", secretSetId: row.secret_set_id } as const;
     const phase = this.openRouterPhase(openRouterAuthorizationId);
     if (phase.state !== "AwaitingCallback") return returned;
-    const fail = (from: LivePhaseTable, reason: OpenRouterAuthorizationFailureReason, detail: string) => {
+    const fail = (from: LivePhase, reason: OpenRouterAuthorizationFailureReason, detail: string) => {
       this.failOpenRouterAuthorization(openRouterAuthorizationId, from, reason, detail, Date.now());
       return returned;
     };
     if (now >= phase.wait.callback_due_at) {
-      return fail(WAITS, "AuthorizationTimedOut", timedOutDetail(openRouterAuthorizationId));
+      return fail("waits", "AuthorizationTimedOut", timedOutDetail(openRouterAuthorizationId));
     }
-    if (callback.kind === "NoCode") return fail(WAITS, "NotConnected", notConnectedDetail());
-    const exchangeDueAt = now + EXCHANGE_BUDGET_SECONDS * 1000;
-    this.ctx.storage.transactionSync(() => {
-      this.endPhase(openRouterAuthorizationId, WAITS, now);
-      this.ctx.storage.sql.exec(
-        "INSERT INTO openrouter_authorization_exchanges (openrouter_authorization_id, exchange_due_at) VALUES (?, ?)",
-        openRouterAuthorizationId,
-        exchangeDueAt,
-      );
-    });
+    if (callback.kind === "NoCode") return fail("waits", "NotConnected", notConnectedDetail());
+    const exchangeDueAt = this.beginConnectExchange(LANE, openRouterAuthorizationId, now);
+    if (exchangeDueAt === null) return returned;
     const exchanged = await this.spendOpenRouterCode(row, phase.wait.verifier_sealed, callback.code);
-    if (exchanged.kind === "Refused") return fail(EXCHANGES, "CodeRefused", exchanged.detail);
-    if (exchanged.kind === "Failed") return fail(EXCHANGES, "ExchangeFailed", exchanged.detail);
+    if (exchanged.kind === "Refused") return fail("exchanges", "CodeRefused", exchanged.detail);
+    if (exchanged.kind === "Failed") return fail("exchanges", "ExchangeFailed", exchanged.detail);
     const exchangedAt = Date.now();
     if (exchangedAt >= exchangeDueAt) {
       this.expireOpenRouterAuthorization(row, exchangedAt);
       return returned;
     }
     const stored = await this.storeOpenRouterKey(row, exchanged.key);
-    if (stored.kind === "NotStored") return fail(EXCHANGES, "KeyNotStored", stored.detail);
+    if (stored.kind === "NotStored") return fail("exchanges", "KeyNotStored", stored.detail);
     return returned;
   }
 
@@ -330,63 +281,30 @@ export abstract class TenantOpenRouterAuthorizations extends TenantClaudeSetups 
   ): Promise<{ kind: "Stored" } | { kind: "NotStored"; detail: string }> {
     const id = row.openrouter_authorization_id;
     const secretSetId = row.secret_set_id;
-    const sealed = await seal(await this.dataKey(), key, sealContext(secretSetId, OPENROUTER_MEMBER));
-    const sql = this.ctx.storage.sql;
-    const now = Date.now();
-    return this.ctx.storage.transactionSync(() => {
-      const [set] = sql.exec("SELECT 1 FROM secret_sets WHERE secret_set_id = ?", secretSetId).toArray();
-      const discarded = `OpenRouter minted the key labelled ${row.key_label} and it was discarded; delete it at https://openrouter.ai/settings/keys`;
-      if (set === undefined) {
-        return {
-          kind: "NotStored",
-          detail: `secret set ${secretSetId} was deleted while OpenRouter authorization ${id} ran. ${discarded}, then ${CONNECT_AGAIN} on a secret set that exists`,
-        } as const;
-      }
-      const other = this.otherOpenRouterCredential(secretSetId);
-      if (other !== null) {
-        return {
-          kind: "NotStored",
-          detail: `secret set ${secretSetId} took the OpenRouter credential ${other} while OpenRouter authorization ${id} ran. ${discarded}, then remove ${other} and ${CONNECT_AGAIN}`,
-        } as const;
-      }
-      if (!this.endPhase(id, EXCHANGES, now)) {
-        throw new Error(
-          `OpenRouter authorization ${id} ran past its ${EXCHANGE_BUDGET_SECONDS} s exchange limit and failed before it stored the key. ${discarded}, then ${CONNECT_AGAIN}`,
-        );
-      }
-      sql.exec(
-        "INSERT INTO openrouter_authorization_completions (openrouter_authorization_id, completed_at) VALUES (?, ?)",
-        id,
-        now,
-      );
-      sql.exec("DELETE FROM secret_values WHERE secret_set_id = ? AND name = ?", secretSetId, OPENROUTER_MEMBER);
-      sql.exec(
-        "INSERT INTO secret_values (secret_set_id, name, kind, sealed, updated_at) VALUES (?, ?, 'ApiKey', ?, ?)",
-        secretSetId,
-        OPENROUTER_MEMBER,
-        sealed,
-        now,
-      );
-      sql.exec(
-        "INSERT INTO secret_credentials (secret_set_id, name, provider) VALUES (?, ?, ?)",
-        secretSetId,
-        OPENROUTER_MEMBER,
-        OPENROUTER_PROVIDER,
-      );
-      sql.exec("UPDATE secret_sets SET updated_at = ? WHERE secret_set_id = ?", now, secretSetId);
-      return { kind: "Stored" } as const;
-    });
+    const discarded = `OpenRouter minted the key labelled ${row.key_label} and it was discarded; delete it at https://openrouter.ai/settings/keys`;
+    const stored = await this.storeConnectKey(LANE, id, secretSetId, key, `${discarded}, then ${CONNECT_AGAIN}`);
+    if (stored.kind === "NoSecretSet") {
+      return {
+        kind: "NotStored",
+        detail: `secret set ${secretSetId} was deleted while OpenRouter authorization ${id} ran. ${discarded}, then ${CONNECT_AGAIN} on a secret set that exists`,
+      };
+    }
+    if (stored.kind === "OtherCredential") {
+      return {
+        kind: "NotStored",
+        detail: `secret set ${secretSetId} took the OpenRouter credential ${stored.name} while OpenRouter authorization ${id} ran. ${discarded}, then remove ${stored.name} and ${CONNECT_AGAIN}`,
+      };
+    }
+    return stored;
   }
 
   private expireOpenRouterAuthorization(row: AuthorizationRow, now: number): void {
     const id = row.openrouter_authorization_id;
     const phase = this.openRouterPhase(id);
     if (phase.state === "AwaitingCallback" && phase.wait.callback_due_at <= now) {
-      this.failOpenRouterAuthorization(id, WAITS, "AuthorizationTimedOut", timedOutDetail(id), now);
+      this.failOpenRouterAuthorization(id, "waits", "AuthorizationTimedOut", timedOutDetail(id), now);
     }
-    if (phase.state === "Exchanging" && phase.exchange.exchange_due_at <= now) {
-      this.failOpenRouterAuthorization(id, EXCHANGES, "ExchangeFailed", exchangeStoppedDetail(id, row.key_label), now);
-    }
+    this.expireConnectExchange(LANE, id, "ExchangeFailed", exchangeStoppedDetail(id, row.key_label), now);
   }
 
   protected openRouterSecretSets(): string[] {

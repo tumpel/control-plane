@@ -38,7 +38,7 @@ export const kernelKey = (image: ReleaseImage | ReleaseBaseImage): string =>
 
 export const basePrefix = (base: ReleaseBaseImage): string => `images/base/${arch(base.architecture)}`;
 
-export const rootfsKey = (base: ReleaseBaseImage): string => `${basePrefix(base)}/rootfs/${base.rootfsDigest}`;
+export const rootfsKey = (base: ReleaseBaseImage): string => `${basePrefix(base)}/${base.imageDigest}`;
 
 export const layerPrefix = (layer: ReleaseHarnessLayer): string =>
   `layers/${layer.harness}/${layer.harnessVersion}/${arch(layer.architecture)}`;
@@ -82,17 +82,22 @@ export const parseRelease = (text: string): ReleaseParse => {
 
 let cached: { readAt: number; manifest: ReleaseManifest; stored: string } | undefined;
 
-export const readRelease = async (bucket: ReleaseBucket, now: number): Promise<ReleaseLookup> => {
-  if (cached !== undefined && now - cached.readAt < RELEASE_CACHE_MS) {
-    return { kind: "Published", manifest: cached.manifest, stored: cached.stored };
-  }
+export const readPublishedRelease = async (bucket: ReleaseBucket): Promise<ReleaseLookup> => {
   const object = await bucket.get(CURRENT_RELEASE_KEY);
   if (object === null) return { kind: "Unpublished" };
   const stored = await object.text();
   const parsed = parseRelease(stored);
   if (!parsed.ok) return { kind: "Unreadable", detail: parsed.detail };
-  cached = { readAt: now, manifest: parsed.manifest, stored };
   return { kind: "Published", manifest: parsed.manifest, stored };
+};
+
+export const readRelease = async (bucket: ReleaseBucket, now: number): Promise<ReleaseLookup> => {
+  if (cached !== undefined && now - cached.readAt < RELEASE_CACHE_MS) {
+    return { kind: "Published", manifest: cached.manifest, stored: cached.stored };
+  }
+  const release = await readPublishedRelease(bucket);
+  if (release.kind === "Published") cached = { readAt: now, manifest: release.manifest, stored: release.stored };
+  return release;
 };
 
 export const releaseUnreadable = (detail: string, retry: string): Problem => ({

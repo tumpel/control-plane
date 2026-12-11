@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { ConnectorSchema, PersonaMetadataListSchema, PersonaSchema, ProblemSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import type { TenantHandlers } from "../../src/tenant-api.ts";
-import { World } from "./harness/world.ts";
+import { PRINCIPAL_ID, World } from "./harness/world.ts";
 
 type Sent = { ok: true; persona: z.infer<typeof PersonaSchema> } | { ok: false; code: string };
 
@@ -144,7 +144,15 @@ test("a file patch keeps a field patch stored after its read and refuses a file 
 
   for (const patchFile of transports) {
     const fields = { name: "ultra-renamed", boxRetention: "Off" } as const;
-    interleaved = () => patchPersona({ tenantId, personaId, patch: fields, now: Date.now() });
+    interleaved = () =>
+      patchPersona({
+        tenantId,
+        caller: { kind: "Person", principalId: PRINCIPAL_ID },
+        personaId,
+        patch: fields,
+        role: "Owner",
+        now: Date.now(),
+      });
     const patched = stored(await patchFile(put(".claude/CLAUDE.md", "Review.\n")));
     assert.deepEqual(withoutClaudeMd(patched), { ...before, ...fields });
     assert.deepEqual(

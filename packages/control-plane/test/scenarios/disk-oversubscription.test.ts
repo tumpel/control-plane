@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ProblemSchema, ReportedHostUsageSchema, TenantEventSchema, TurnSchema } from "@tumpel/schemas";
+import { ReportedHostUsageSchema, StartedSessionSchema, TenantEventSchema, TurnSchema } from "@tumpel/schemas";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
@@ -16,7 +16,7 @@ const CASES = [
 ];
 
 for (const { protocolVersion, diskOversubscriptionPercent, placed } of CASES) {
-  test(`a 32768 MiB box disk with 360448 of 380000 MiB held at ${diskOversubscriptionPercent}% on a v${protocolVersion} host is ${placed ? "placed" : "refused"}`, async (t) => {
+  test(`a 32768 MiB box disk with 360448 of 380000 MiB held at ${diskOversubscriptionPercent}% on a v${protocolVersion} host is ${placed ? "placed" : "queued"}`, async (t) => {
     const world = await World.open();
     t.after(() => world.close());
     const host = await world.online(world.owner, "host-1", { protocolVersion, usage: HELD, diskRoom: ROOMY });
@@ -28,6 +28,13 @@ for (const { protocolVersion, diskOversubscriptionPercent, placed } of CASES) {
     );
     assert.equal(patched.status, 200, await patched.clone().text());
     const personaId = await mcpPersona(world);
+    const sized = await world.fetch(
+      world.owner,
+      "PATCH",
+      `/v1/personas/${personaId}`,
+      JSON.stringify({ boxDiskMib: 32_768 }),
+    );
+    assert.equal(sized.status, 200, await sized.clone().text());
     const started = await world.fetch(
       world.owner,
       "POST",
@@ -39,15 +46,13 @@ for (const { protocolVersion, diskOversubscriptionPercent, placed } of CASES) {
       assert.equal(host.takeOffer().boxDiskMib, 32768);
       return;
     }
-    assert.equal(started.status, 409);
-    assert.match(
-      ProblemSchema.parse(await started.json()).detail,
-      /host-1 has a box disk limit of 380000 MiB, and its boxes hold 360448 MiB of it, so a box disk of 32768 MiB does not fit/,
-    );
+    assert.equal(started.status, 200, await started.clone().text());
+    assert.equal(StartedSessionSchema.parse(await started.json()).session.state, "Queued");
+    assert.equal(host.holds("TurnOffer"), false);
   });
 }
 
-test("a heartbeat sample and an earlier offer still restoring leave too little room above the floor for another box", async (t) => {
+test("a heartbeat sample and an earlier offer still restoring leave too little room above the floor for another box, so a start waits Queued", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", { protocolVersion: 44, diskRoom: ROOMY });
@@ -83,15 +88,12 @@ test("a heartbeat sample and an earlier offer still restoring leave too little r
     "/v1/sessions",
     JSON.stringify({ personaId, repository: "https://github.com/acme/app", model: "opus", prompt: "build more" }),
   );
-  assert.equal(refused.status, 409);
-  assert.match(
-    ProblemSchema.parse(await refused.json()).detail,
-    /host-1 has 59916 MiB of free disk and keeps 47628 MiB of it free, so it has no room for the growth of its boxes plus 8192 MiB of growth for a new box/,
-  );
+  assert.equal(refused.status, 200, await refused.clone().text());
+  assert.equal(StartedSessionSchema.parse(await refused.json()).session.state, "Queued");
   assert.equal(host.holds("TurnOffer"), false);
 });
 
-test("raising a v44 host's disk percentage with one allowance above the floor appends CapacityAvailable and offers the turn waiting for disk", async (t) => {
+test("raising a v44 host's disk percentage with one allowance above the floor appends CapacityAvailable and offers the turn waiting for disk at the next heartbeat", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const diskRoom = { diskAvailableMib: 47_628 + 8192, diskFloorMib: 47_628 };
@@ -102,6 +104,9 @@ test("raising a v44 host's disk percentage with one allowance above the floor ap
   const worker = await startBox(world, host, personaId, "start work", "Auto");
   await host.finishes(worker.offer);
   await host.dropsIdleBox(worker.offer);
+  const cold = await startBox(world, host, personaId, "wait for room", "Auto", ["crew:x"]);
+  await host.finishes(cold.offer);
+  await host.dropsIdleBox(cold.offer);
   assert.equal((await patch(0)).status, 200);
   const sent = await world.fetch(
     world.owner,
@@ -118,19 +123,17 @@ test("raising a v44 host's disk percentage with one allowance above the floor ap
     events: ["StartRefused", "CapacityAvailable"],
     crewTags: ["crew:x"],
   });
+  host.report({ memoryAvailableMib: 4095 });
+  await world.settle();
   const refused = await world.fetch(
     world.owner,
     "POST",
-    "/v1/sessions",
-    JSON.stringify({
-      personaId,
-      repository: "https://github.com/acme/app",
-      model: "opus",
-      prompt: "build part two",
-      tags: ["crew:x"],
-    }),
+    `/v1/sessions/${cold.session.sessionId}/turns`,
+    JSON.stringify({ prompt: "build part two" }),
   );
-  assert.equal(refused.status, 409);
+  assert.equal(refused.status, 409, await refused.clone().text());
+  host.report({ memoryAvailableMib: DEFAULT_USAGE.memoryAvailableMib });
+  await world.settle();
 
   assert.equal((await patch(100)).status, 200);
   const listed = await world.fetch(world.owner, "GET", "/v1/events?afterEventId=0&event=CapacityAvailable");
@@ -140,5 +143,54 @@ test("raising a v44 host's disk percentage with one allowance above the floor ap
       .map((event) => event.event === "CapacityAvailable" && event.hostId),
     [host.hostId],
   );
+  await host.beats();
   assert.equal(host.takeOffer().turnId, held.turnId);
+});
+
+test("free disk rising by half an allowance to a waiting box's fit threshold offers its held turn", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const diskRoom = { diskAvailableMib: 47_628 + 8192 + 4096, diskFloorMib: 47_628 };
+  const host = await world.online(world.owner, "host-1", { protocolVersion: 44, diskRoom });
+  const waiting = await world.startSession({ prompt: "start work", tags: [] });
+  const first = host.takeOffer();
+  await host.claims(first);
+  await host.finishes(first);
+  await host.dropsIdleBox(first);
+  await world.startSession({ prompt: "keep a box running", tags: [] });
+  await host.claims(host.takeOffer());
+  for (let beat = 0; beat < 3; beat++) await host.reports({}, { diskAvailableMib: 60_000, diskFloorMib: 47_628 });
+  const sent = await world.fetch(
+    world.owner,
+    "POST",
+    `/v1/sessions/${waiting.sessionId}/turns`,
+    JSON.stringify({ prompt: "continue work" }),
+  );
+  assert.equal(sent.status, 200, await sent.clone().text());
+  const held = TurnSchema.parse(await sent.json());
+  for (let beat = 0; beat < 2; beat++) await host.reports({});
+  assert.equal(host.holds("TurnOffer"), false);
+
+  await host.reports({}, { diskAvailableMib: 47_628 + 8192 + 8192, diskFloorMib: 47_628 });
+  assert.equal(host.takeOffer().turnId, held.turnId);
+});
+
+test("a turn requeued off a revoked host onto a host short of disk is offered once that host's free disk rises by half an allowance to its threshold", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const revoked = await world.online(world.owner, "host-1", { protocolVersion: 44, diskRoom: ROOMY });
+  revoked.quiet();
+  await world.startSession({ prompt: "wait for the claim", tags: [] });
+  const unclaimed = revoked.takeOffer();
+  const diskRoom = { diskAvailableMib: 47_628 + 4096, diskFloorMib: 47_628 };
+  const host = await world.online(world.owner, "host-2", { protocolVersion: 44, diskRoom });
+  host.quiet();
+  for (let beat = 0; beat < 3; beat++) await host.reports({});
+  const revoke = await world.fetch(world.owner, "POST", `/v1/hosts/${revoked.hostId}/revoke`, "{}");
+  assert.equal(revoke.status, 200, await revoke.clone().text());
+  for (let beat = 0; beat < 2; beat++) await host.reports({});
+  assert.equal(host.holds("TurnOffer"), false);
+
+  await host.reports({}, { diskAvailableMib: 47_628 + 8192, diskFloorMib: 47_628 });
+  assert.equal(host.takeOffer().turnId, unclaimed.turnId);
 });

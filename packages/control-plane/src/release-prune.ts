@@ -11,15 +11,15 @@ import {
   type ReleaseBaseImage,
   type ReleaseHarnessLayer,
   type ReleaseImage,
-  rootfsKey,
+  type ReleaseManifest,
 } from "./releases.ts";
 
-export const RELEASES_KEPT = 5;
 export const ARTIFACT_GRACE_MS = 24 * 60 * 60 * 1000;
 
 const RELEASE_HISTORY_PREFIX = "releases/";
 const IMAGE_RELEASE_KEY = "images.json";
 const ARTIFACT_PREFIXES = ["images/", "kernels/", "layers/", "oci/"];
+const ROLLBACK_READ_PREFIX = "oci/base/";
 const DELETE_BATCH = 1000;
 
 const OciManifestSchema = z.object({
@@ -58,77 +58,79 @@ const textOf = async (bucket: PrunedBucket, key: string): Promise<string> => {
   return object.text();
 };
 
-const ociKeys = async (bucket: PrunedBucket, prefix: string, ociDigest: string): Promise<string[]> => {
-  const key = `${prefix}/${ociDigest}`;
+const ociKeys = async (bucket: PrunedBucket, key: string): Promise<string[]> => {
+  const prefix = key.slice(0, key.lastIndexOf("/"));
   const manifest = OciManifestSchema.parse(JSON.parse(await textOf(bucket, key)));
   const blob = (digest: string): string => `${prefix}/${digest.replace(/^sha256:/, "")}`;
   return [key, blob(manifest.config.digest), ...manifest.layers.map((layer) => blob(layer.digest))];
 };
 
-const releasedKeys = async (bucket: PrunedBucket, released: Released): Promise<string[]> => [
-  ...released.images.flatMap((image) => [
-    imageKey(image),
-    manifestKey(image),
-    `${imagePrefix(image)}/rootfs/${image.rootfsDigest}`,
-    kernelKey(image),
-  ]),
-  ...released.bases.flatMap((base) => [
-    `${basePrefix(base)}/${base.imageDigest}`,
-    `${basePrefix(base)}/${base.manifestDigest}`,
-    rootfsKey(base),
-    kernelKey(base),
-  ]),
-  ...released.harnessLayers.flatMap((layer) => [
-    `${layerPrefix(layer)}/${layer.layerDigest}`,
-    `${layerPrefix(layer)}/${layer.manifestDigest}`,
-  ]),
-  ...(
-    await Promise.all([
-      ...released.images.map((image) =>
-        ociKeys(
-          bucket,
-          `oci/${image.harness}/${image.harnessVersion}/${image.architecture.toLowerCase()}`,
-          image.ociDigest,
-        ),
-      ),
-      ...released.bases.map((base) => ociKeys(bucket, `oci/base/${base.architecture.toLowerCase()}`, base.ociDigest)),
-    ])
-  ).flat(),
-];
-
-const keptReleases = async (bucket: PrunedBucket): Promise<Released[]> => {
-  const history = (await listAll(bucket, RELEASE_HISTORY_PREFIX))
-    .sort((a, b) => b.uploaded.getTime() - a.uploaded.getTime())
-    .slice(0, RELEASES_KEPT);
-  const releases: Released[] = [];
-  for (const { key } of history) {
-    const parsed = parseRelease(await textOf(bucket, key));
-    if (!parsed.ok) throw new Error(`${key}: ${parsed.detail}`);
-    releases.push(parsed.manifest);
-  }
-  const staged = await bucket.get(IMAGE_RELEASE_KEY);
-  if (staged === null) return releases;
-  const { images, bases } = ImageReleaseSchema.parse(JSON.parse(await staged.text()));
-  return [...releases, { images, bases, harnessLayers: [] }];
+const releasedKeys = async (bucket: PrunedBucket, releases: Released[]): Promise<string[]> => {
+  const images = releases.flatMap((release) => release.images);
+  const oci = new Set(
+    images.map(
+      (image) => `oci/${image.harness}/${image.harnessVersion}/${image.architecture.toLowerCase()}/${image.ociDigest}`,
+    ),
+  );
+  const keys = await Promise.all([...oci].map((key) => ociKeys(bucket, key)));
+  return [
+    ...images.flatMap((image) => [
+      imageKey(image),
+      manifestKey(image),
+      kernelKey(image),
+      `${imagePrefix(image)}/rootfs/${image.rootfsDigest}`,
+    ]),
+    ...releases.flatMap((release) =>
+      release.bases.flatMap((base) => [
+        `${basePrefix(base)}/${base.imageDigest}`,
+        `${basePrefix(base)}/${base.manifestDigest}`,
+        kernelKey(base),
+      ]),
+    ),
+    ...releases.flatMap((release) =>
+      release.harnessLayers.flatMap((layer) => [
+        `${layerPrefix(layer)}/${layer.layerDigest}`,
+        `${layerPrefix(layer)}/${layer.manifestDigest}`,
+      ]),
+    ),
+    ...keys.flat(),
+  ];
 };
 
-export const pruneReleases = async (
-  bucket: PrunedBucket,
-  releaseVersion: string,
-  stored: string,
-  now: number,
-): Promise<string[]> => {
-  await bucket.put(`${RELEASE_HISTORY_PREFIX}${releaseVersion}.json`, stored);
-  const released = await keptReleases(bucket);
-  const kept = new Set((await Promise.all(released.map((each) => releasedKeys(bucket, each)))).flat());
-  const artifacts = (await Promise.all(ARTIFACT_PREFIXES.map((prefix) => listAll(bucket, prefix)))).flat();
+export const recordRelease = async (bucket: PrunedBucket, version: string, stored: string): Promise<void> => {
+  await bucket.put(`${RELEASE_HISTORY_PREFIX}${version}.json`, stored);
+};
+
+export const pruneReleases = async (bucket: PrunedBucket, current: ReleaseManifest, now: number): Promise<string[]> => {
+  const artifacts = (await Promise.all(ARTIFACT_PREFIXES.map((prefix) => listAll(bucket, prefix))))
+    .flat()
+    .filter((object) => !object.key.startsWith(ROLLBACK_READ_PREFIX));
+  const expired = artifacts.filter((object) => now - object.uploaded.getTime() > ARTIFACT_GRACE_MS);
+  if (expired.length === 0) return [];
+
+  const releases: Released[] = [current];
+  const [staged, history] = await Promise.all([bucket.get(IMAGE_RELEASE_KEY), listAll(bucket, RELEASE_HISTORY_PREFIX)]);
+  if (staged !== null) {
+    const { images, bases } = ImageReleaseSchema.parse(JSON.parse(await staged.text()));
+    releases.push({ images, bases, harnessLayers: [] });
+  }
+  const currentKey = `${RELEASE_HISTORY_PREFIX}${current.releaseVersion}.json`;
+  history.sort((a, b) => b.uploaded.getTime() - a.uploaded.getTime());
+  for (const [index, { key }] of history.entries()) {
+    const successor = history[index - 1];
+    if (successor !== undefined && now - successor.uploaded.getTime() >= ARTIFACT_GRACE_MS) break;
+    if (key === currentKey) continue;
+    const historical = parseRelease(await textOf(bucket, key));
+    if (!historical.ok) throw new Error(`${key}: ${historical.detail}`);
+    releases.push(historical.manifest);
+  }
+
+  const kept = new Set(await releasedKeys(bucket, releases));
   for (const recipe of artifacts.filter((object) => object.key.includes("/recipes/"))) {
     const layer = ReleaseHarnessLayerSchema.parse(JSON.parse(await textOf(bucket, recipe.key)));
     if (kept.has(`${layerPrefix(layer)}/${layer.layerDigest}`)) kept.add(recipe.key);
   }
-  const dead = artifacts
-    .filter((object) => !kept.has(object.key) && now - object.uploaded.getTime() > ARTIFACT_GRACE_MS)
-    .map((object) => object.key);
+  const dead = expired.filter(({ key }) => !kept.has(key)).map(({ key }) => key);
   for (let start = 0; start < dead.length; start += DELETE_BATCH) {
     await bucket.delete(dead.slice(start, start + DELETE_BATCH));
   }

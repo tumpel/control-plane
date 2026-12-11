@@ -5,6 +5,7 @@ import { z } from "zod";
 import { turnCredentialSeconds } from "../../src/settings.ts";
 import {
   DIGESTS_PER_PART,
+  indexOf,
   type Placement,
   parts,
   releasesBoxes,
@@ -128,26 +129,6 @@ const streamChunks = (count: number): Placement[] =>
     offset: (at % CHUNKS_PER_PACK) * MIB,
     length: MIB,
   }));
-
-const indexOf = (chunks: Placement[]): Uint8Array => {
-  const packs = [...new Set(chunks.map((chunk) => chunk.packDigest))].sort();
-  const records = chunks.toSorted((a, b) => (a.digest < b.digest ? -1 : 1));
-  const bytes = new Uint8Array(16 + packs.length * 32 + records.length * 44);
-  const view = new DataView(bytes.buffer);
-  bytes.set(new TextEncoder().encode("TPIX"), 0);
-  view.setUint32(4, 1, true);
-  view.setUint32(8, packs.length, true);
-  view.setUint32(12, records.length, true);
-  for (const [at, pack] of packs.entries()) bytes.set(Buffer.from(pack, "hex"), 16 + at * 32);
-  for (const [at, record] of records.entries()) {
-    const start = 16 + packs.length * 32 + at * 44;
-    bytes.set(Buffer.from(record.digest, "hex"), start);
-    view.setUint32(start + 32, packs.indexOf(record.packDigest), true);
-    view.setUint32(start + 36, record.offset, true);
-    view.setUint32(start + 40, record.length, true);
-  }
-  return bytes;
-};
 
 for (const entries of [2_098, 32_768, 65_536]) {
   test(`a chunk check of 100 digests over a ${entries}-entry .idx gets its 60 held placements from one GET within the budget on a restarted tenant`, {

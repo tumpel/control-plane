@@ -108,6 +108,7 @@ const setup = (revoked = false, newer: Partial<control.MessageVersions> = {}) =>
       lastLineSeq: 0,
       snapshots: [],
       personaFiles: [],
+      tools: [],
       image: {
         kind: "Full",
         imageDigest: "b".repeat(64),
@@ -448,6 +449,20 @@ test("after a reconnect the control plane resends unacked frames, each turn offe
     ],
   );
   assert.equal(second.closed, null);
+});
+
+test("an older channel receives an Antigravity withdrawal on both send and replay", async () => {
+  const channel = setup();
+  const first = channel.connect();
+  await first.hello();
+  await control.send(first.connection, { ...turnOffer, harness: "Antigravity" }, first.context);
+
+  const reconnected = channel.connect();
+  await reconnected.hello();
+  for (const link of [first, reconnected]) {
+    const [frame] = frames(link.sent);
+    assert.deepEqual(frame?.message, { type: "TurnWithdrawn", turnId: turnOffer.turnId });
+  }
 });
 
 test("a frame whose handling failed stays unacknowledged, so its resend is handled again and the next frame waits for it", async () => {

@@ -10,12 +10,13 @@ test("a storm of refused starts spends the existing tenant write limit", async (
   });
   t.after(() => world.close());
   const personaId = await mcpPersona(world);
+  await world.call("pin", { pin: { harness: "ClaudeCode", harnessVersion: "2.1.1" }, now: Date.now() });
   await world.tick(60_000);
   const start = JSON.stringify({
     personaId,
     repository: "https://github.com/acme/app",
     prompt: "start the work",
-    model: "unsupported-model",
+    model: "opus",
   });
   const count = () =>
     world
@@ -26,7 +27,7 @@ test("a storm of refused starts spends the existing tenant write limit", async (
     const before = world.tenantRowsWritten();
     const response = await world.fetch(world.owner, "POST", "/v1/sessions", start);
     assert.equal(response.status, 422);
-    assert.equal(ProblemSchema.parse(await response.json()).code, "ModelUnsupported");
+    assert.equal(ProblemSchema.parse(await response.json()).code, "HarnessNotInCatalog");
     assert.equal(count(), refused);
     assert.equal(world.tenantRowsWritten() - before, 2);
   }

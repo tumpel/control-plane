@@ -139,6 +139,7 @@ import {
   PatchSessionTagsResultSchema,
   PauseSubscriptionInputSchema,
   PauseSubscriptionResultSchema,
+  PersonaSecretLimit,
   PinInputSchema,
   PinResultSchema,
   PrepareClaudeSetupInputSchema,
@@ -149,6 +150,8 @@ import {
   ReadLimitsResultSchema,
   ReadUsageInputSchema,
   ReadUsageResultSchema,
+  RecallDeliveredInputSchema,
+  RecallDeliveredResultSchema,
   RecordSendRefusalInputSchema,
   RecordSendRefusalResultSchema,
   RecordStartRefusalInputSchema,
@@ -163,6 +166,10 @@ import {
   ResumeSubscriptionResultSchema,
   RunningTurnsByHostInputSchema,
   RunningTurnsByHostResultSchema,
+  SecretKeySchema,
+  SecretSetSchema,
+  SecretSetUnionRefusedSchema,
+  SecretSetUnreadableSchema,
   SendTurnInputSchema,
   SendTurnResultSchema,
   ServeConnectorTokenInputSchema,
@@ -193,6 +200,7 @@ import {
   SteerTurnResultSchema,
   StopSessionInputSchema,
   StopSessionResultSchema,
+  StoredPersonaSchema,
   SubmitClaudeSetupCodeInputSchema,
   SubmitClaudeSetupCodeResultSchema,
   SupervisorUpdateInputSchema,
@@ -222,10 +230,51 @@ import {
 } from "@tumpel/schemas";
 import { z } from "zod";
 import { problem } from "./http.ts";
+import { StorageFailed } from "./storage.ts";
+
+const ReadPersonaSecretKeysInputSchema = GetPersonaInputSchema.pick({ tenantId: true, personaId: true });
+const ReadSecretSetKeysInputSchema = ReadPersonaSecretKeysInputSchema.pick({ tenantId: true }).extend({
+  secretSetIds: StoredPersonaSchema.shape.secretSetIds,
+});
+const SecretSetKeysSchema = z.object({
+  kind: z.literal("Resolved"),
+  members: SecretKeySchema.array().max(PersonaSecretLimit.UnionMembers),
+  names: SecretSetSchema.shape.name.array().min(1).max(100),
+});
+const PersonaSecretKeysSchema = SecretSetKeysSchema.extend({ persona: StoredPersonaSchema });
+const PersonaMissingSchema = z.object({ kind: z.literal("PersonaNotFound") });
+const SecretSetIdNotFoundSchema = z.object({
+  kind: z.literal("NotFound"),
+  secretSetId: SecretSetSchema.shape.secretSetId,
+});
+const ReadPersonaSecretKeysResultSchema = z.object({
+  read: z.discriminatedUnion("kind", [
+    PersonaSecretKeysSchema,
+    PersonaMissingSchema,
+    SecretSetUnreadableSchema,
+    SecretSetUnionRefusedSchema,
+  ]),
+});
+const ReadSecretSetKeysResultSchema = z.object({
+  read: z.discriminatedUnion("kind", [
+    SecretSetKeysSchema,
+    SecretSetIdNotFoundSchema,
+    SecretSetUnreadableSchema,
+    SecretSetUnionRefusedSchema,
+  ]),
+});
 
 export const TENANT_OPERATIONS = {
   listPersonas: { input: ListPersonasInputSchema, result: ListPersonasResultSchema },
   getPersona: { input: GetPersonaInputSchema, result: GetPersonaResultSchema },
+  readPersonaSecretKeys: {
+    input: ReadPersonaSecretKeysInputSchema,
+    result: ReadPersonaSecretKeysResultSchema,
+  },
+  readSecretSetKeys: {
+    input: ReadSecretSetKeysInputSchema,
+    result: ReadSecretSetKeysResultSchema,
+  },
   createPersona: { input: CreatePersonaInputSchema, result: CreatePersonaResultSchema },
   updatePersona: { input: UpdatePersonaInputSchema, result: UpdatePersonaResultSchema },
   patchPersona: { input: PatchPersonaInputSchema, result: PatchPersonaResultSchema },
@@ -305,9 +354,12 @@ export const TENANT_OPERATIONS = {
   createTrigger: { input: CreateTriggerInputSchema, result: CreateTriggerResultSchema },
   listTriggers: { input: ListTriggersInputSchema, result: ListTriggersResultSchema },
   getTrigger: { input: GetTriggerInputSchema, result: GetTriggerResultSchema },
+  pauseTrigger: { input: DeleteTriggerInputSchema, result: GetTriggerResultSchema },
+  resumeTrigger: { input: DeleteTriggerInputSchema, result: GetTriggerResultSchema },
   updateTrigger: { input: UpdateTriggerInputSchema, result: UpdateTriggerResultSchema },
   deleteTrigger: { input: DeleteTriggerInputSchema, result: DeleteTriggerResultSchema },
   triggerFired: { input: TriggerFiredInputSchema, result: TriggerFiredResultSchema },
+  recallDelivered: { input: RecallDeliveredInputSchema, result: RecallDeliveredResultSchema },
   setSessionTags: { input: SetSessionTagsInputSchema, result: SetSessionTagsResultSchema },
   patchSessionTags: { input: PatchSessionTagsInputSchema, result: PatchSessionTagsResultSchema },
   deleteSession: { input: DeleteSessionInputSchema, result: DeleteSessionResultSchema },
@@ -407,6 +459,8 @@ const refused = (tenantId: string, operation: string, refusal: TenantRefusal): E
     return new TenantSkew(`tenant ${tenantId} refused ${operation} as invalid: ${refusal.issues.join("; ")}`);
   if (refusal.refusal === "TenantOperationUnknown")
     return new TenantSkew(`tenant ${tenantId} runs older code that does not know ${operation}`);
+  if (refusal.refusal === "TenantStorageFailed")
+    return new StorageFailed(`tenant ${tenantId} could not serve ${refusal.operation}: ${refusal.detail}`);
   return new TenantSkew(
     `tenant ${tenantId} serves Tenant API ${refusal.oldestTenantApiVersion} to ${refusal.tenantApiVersion} and this Worker sends ${TenantApiProtocol.Version}`,
   );

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { EventsReadSchema, SessionSchema } from "@tumpel/schemas";
 import { z } from "zod";
+import { newId } from "../../src/id.ts";
 import { DIGESTS_PER_PART, sha256, storageKeyOf, storesTree, tree } from "./harness/snapshot-chunks.ts";
 import { COLD_CHILD_BUDGET_MS, TENANT_ID, UNMETERED, World } from "./harness/world.ts";
 
@@ -36,8 +37,8 @@ test("a cold session list page of 50 on a tenant of 1400 sessions stays inside t
   const fullDigest = "f".repeat(64);
   const copies: { sessionId: string; image: "Full" | "Layered" | "None"; layered: boolean }[] = [];
   for (let at = 0; at < 1399; at++) {
-    const sessionId = crypto.randomUUID();
-    const turnId = crypto.randomUUID();
+    const sessionId = newId();
+    const turnId = newId();
     const name = `fixture ${[...sessionId.replaceAll("-", "")].map((digit) => "abcdefghijklmnop"[Number.parseInt(digit, 16)]).join("")}`;
     copy("sessions", "session_id", claimed.sessionId, { session_id: sessionId, name });
     sql.exec("UPDATE sessions SET created_at = created_at + ? WHERE session_id = ?", at + 1, sessionId);
@@ -145,7 +146,7 @@ test("every cleanup step, the delete step too, stays within the budget beside 20
         storageKeyOf(world, live),
       );
     const packs = at === 0 ? largest : Array.from({ length: 300 }, (_, pack) => sha256(`open ${at} pack ${pack}`));
-    await world.store.put(`${storageKey}.draft`, JSON.stringify({ lastPart: 1, packs, reused: [] }));
+    await world.store.put(`${storageKey}.draft/00001`, JSON.stringify({ packs, reused: [] }));
   }
   await world.call("archiveSession", { tenantId: TENANT_ID, sessionId: archived, now: Date.now() });
   await world.tick(10 * 60_000);

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { createHmac, randomUUID } from "node:crypto";
+import { createHmac } from "node:crypto";
 import { test } from "node:test";
 import { ProblemSchema } from "@tumpel/schemas";
+import { newId } from "../../src/id.ts";
 import { INSTALLATION_ID, storeApp } from "./harness/github.ts";
 import { World } from "./harness/world.ts";
 
@@ -16,7 +17,7 @@ const deliver = (world: World, payload: Record<string, unknown>) => {
     headers: {
       "content-type": "application/json",
       "x-github-event": "workflow_run",
-      "x-github-delivery": randomUUID(),
+      "x-github-delivery": newId(),
       "x-hub-signature-256": `sha256=${signature}`,
     },
     body,

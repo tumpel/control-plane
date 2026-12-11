@@ -27,6 +27,7 @@ import {
 import { base64Url, sameSecret } from "./crypto";
 import { seal, unseal } from "./envelope.ts";
 import { type HostRecord, hostOf } from "./hosts";
+import { newId } from "./id.ts";
 import { keyStoreOf } from "./key-store.ts";
 import {
   type ImageAvailability,
@@ -144,7 +145,7 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
     const placement = this.placeSetupBox(tenantId, inputs, now);
     if (placement.kind === "Refused") return { kind: "Unplaced", hosts: placement.hosts };
     const settings = settingsOf(this.env);
-    const claudeSetupId = crypto.randomUUID();
+    const claudeSetupId = newId();
     const dueAt = now + settings.claudeSetupUrlBudgetSeconds * 1000;
     const running = this.runningClaudeSetupRow(input.secretSetId);
     const superseded =
@@ -162,7 +163,7 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
       input.principalId,
       input.secretSetId,
       placement.host.hostId,
-      crypto.randomUUID(),
+      newId(),
       input.harness,
       input.harnessVersion,
       input.endpoint,
@@ -192,7 +193,7 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
   ): Promise<SetupPlacementInputs | { kind: "ReleaseUnreadable"; detail: string }> {
     const image = await this.imageAvailability(harness, harnessVersion, now);
     if (image.kind === "ReleaseUnreadable") return image;
-    return { kind: "Read", image: image.image, hosts: await this.hostRecords(tenantId) };
+    return { kind: "Read", image: image.image, hosts: await this.hostRecords(tenantId, harness) };
   }
 
   private placeSetupBox(tenantId: string, { image, hosts }: SetupPlacementInputs, now: number): Placement {

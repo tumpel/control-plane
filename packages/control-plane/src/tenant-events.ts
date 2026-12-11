@@ -30,9 +30,10 @@ export const appendEvent = (sql: SqlStorage, event: NewTenantEvent, now: number)
   if (row === undefined) throw new Error(`the events table returned no id for a ${event.event} event`);
   if ("sessionId" in event) {
     sql.exec(
-      "INSERT INTO event_sessions (event_id, session_id, tags) VALUES (?, ?, (SELECT json_group_array(tag) FROM session_tags WHERE session_id = ?))",
+      `INSERT INTO event_sessions (event_id, session_id, tags) VALUES (?1, ?2, COALESCE(
+        (SELECT json_extract(input, '$.tags') FROM queued_starts WHERE session_id = ?2),
+        (SELECT json_group_array(tag) FROM session_tags WHERE session_id = ?2)))`,
       row.event_id,
-      event.sessionId,
       event.sessionId,
     );
   }

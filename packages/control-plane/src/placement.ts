@@ -1,13 +1,16 @@
-import type { ReportedHostUsageSchema, UnplaceableSchema } from "@tumpel/schemas";
+import type { NeverPlaceableCauseSchema, ReportedHostUsageSchema, UnplaceableSchema } from "@tumpel/schemas";
 import type { z } from "zod";
 import { DISK_FREE_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
 import type { HostRecord as Host } from "./host-record.ts";
 import type { HostArchitecture } from "./releases.ts";
 
-export type ReportedHostUsage = Required<z.infer<typeof ReportedHostUsageSchema>> & {
-  boxesWarm: number;
-  diskAllowanceHeldMib: number;
-};
+type HostUsage = z.infer<typeof ReportedHostUsageSchema>;
+
+export type ReportedHostUsage = HostUsage &
+  Required<Pick<HostUsage, "memoryBudgetMib" | "memoryHeldMib" | "diskBudgetMib" | "diskHeldMib">> & {
+    boxesWarm: number;
+    diskAllowanceHeldMib: number;
+  };
 
 export type AdmissionPolicy = Pick<Host, "memoryOversubscriptionPercent" | "diskOversubscriptionPercent">;
 
@@ -41,6 +44,7 @@ export interface HeldBox extends BoxSize {
   sessionId: string;
   hostId: string;
   evictable: boolean;
+  stopping: boolean;
   lastTurnEndedAt: number;
 }
 
@@ -108,6 +112,11 @@ const underDiskFloor = (
   channelProtocol >= DISK_FREE_CHANNEL_PROTOCOL &&
   diskFree.state === "Reported" &&
   diskFree.diskAvailableMib - diskAllowanceHeldMib - diskAllowanceMib(boxDiskMib) < diskFree.diskFloorMib;
+
+export const diskWakeMib = (usage: ReportedHostUsage, boxDiskMib: number): number | undefined =>
+  usage.diskFree.state === "Reported" && underDiskFloor(usage, boxDiskMib)
+    ? usage.diskFree.diskFloorMib + usage.diskAllowanceHeldMib + diskAllowanceMib(boxDiskMib)
+    : undefined;
 
 export const diskShortDetail = (usage: ReportedHostUsage, percent: number, boxDiskMib: number): string => {
   const { diskFree } = usage;
@@ -260,16 +269,34 @@ export const roomFreed = (before: HostHeadroom, after: HostHeadroom): "PoolExhau
 export const carries = (host: Host, image: Pick<ImageAvailability, "architectures">): boolean =>
   host.state !== "Revoked" && image.architectures.includes(host.architecture);
 
-export const fitsEver = (
-  host: Host,
-  usage: ReportedHostUsage | undefined,
+export type NeverPlaceableCause = z.infer<typeof NeverPlaceableCauseSchema>;
+
+export const neverPlaceable = (
+  hosts: readonly Host[],
+  usages: readonly ReportedHostUsage[],
   image: ImageAvailability,
   box: BoxSize,
-): boolean =>
-  carries(host, image) &&
-  (usage === undefined ||
-    (box.boxMemoryMib <= admissionBudgetMib(usage, host.memoryOversubscriptionPercent) &&
-      box.boxDiskMib <= diskAdmissionBudgetMib(usage, host.diskOversubscriptionPercent)));
+): NeverPlaceableCause | null => {
+  if (hosts.every(({ state }) => state === "Revoked")) return { reason: "NoHost" };
+  if (image.architectures.length === 0) return { reason: "NotReleased", image };
+  const carrying = hosts.filter((host) => carries(host, image));
+  if (carrying.length === 0) return { reason: "NoArchitecture", image };
+  const budgets = [];
+  for (const host of carrying) {
+    const usage = usages.find(({ hostId }) => hostId === host.hostId);
+    if (usage === undefined) return null;
+    const memory = admissionBudgetMib(usage, host.memoryOversubscriptionPercent);
+    const disk = diskAdmissionBudgetMib(usage, host.diskOversubscriptionPercent);
+    if (box.boxMemoryMib <= memory && box.boxDiskMib <= disk) return null;
+    budgets.push({ memory, disk });
+  }
+  return {
+    reason: "OverBudget",
+    ...box,
+    memoryBudgetMib: Math.max(...budgets.map(({ memory }) => memory)),
+    diskBudgetMib: Math.max(...budgets.map(({ disk }) => disk)),
+  };
+};
 
 export const degradedOnly = (hosts: readonly Unplaceable[]): boolean =>
   hosts.some(({ reason, host }) => reason === "NotOnline" && host.state === "Offline") &&
@@ -281,6 +308,7 @@ export const placeSession = (
   image: ImageAvailability,
   sizeOn: SizeOn,
   held: readonly HeldBox[],
+  coming: readonly HeldBox[] = [],
 ): Placement => {
   const byHost = new Map(usages.map((usage) => [usage.hostId, withHeld(usage, held)]));
   const assessed = hosts.map((host) => assess(host, byHost, image, sizeOn));
@@ -292,7 +320,8 @@ export const placeSession = (
   const evictable = held
     .filter((each) => each.evictable)
     .sort((a, b) => a.lastTurnEndedAt - b.lastTurnEndedAt || a.sessionId.localeCompare(b.sessionId));
-  for (const hostId of new Set(evictable.map((each) => each.hostId))) {
+  const incoming = [...coming, ...evictable];
+  for (const hostId of new Set(incoming.map((each) => each.hostId))) {
     const short = assessed.find((each) => each.host.hostId === hostId);
     if (short?.kind !== "Unplaceable" || (short.reason !== "MemoryFull" && short.reason !== "NoDisk")) continue;
     const box = sizeOn(short.usage.channelProtocol);
@@ -300,9 +329,10 @@ export const placeSession = (
       short.usage,
       short.host,
       box,
-      evictable.filter((each) => each.hostId === hostId),
+      incoming.filter((each) => each.hostId === hostId),
     );
-    if ("evict" in placed) return { kind: "Placed", host: short.host, evict: placed.evict, box };
+    if ("evict" in placed)
+      return { kind: "Placed", host: short.host, evict: placed.evict.filter((each) => each.evictable), box };
   }
   return { kind: "Refused", hosts: assessed.filter((each): each is Unplaceable => each.kind === "Unplaceable") };
 };

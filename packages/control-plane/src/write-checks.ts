@@ -1,32 +1,28 @@
-import { checkCredential } from "@tumpel/api/credentials";
-import type { HarnessPinCreateSchema, SecretSetSchema, SecretValueSchema } from "@tumpel/schemas";
+import type { HarnessPinCreateSchema } from "@tumpel/schemas";
 import type { z } from "zod";
 import { type GitHubUser, REPOSITORY_TOKEN, tokenUser } from "./github.ts";
-import { type HarnessCatalogEntry, inCatalog, pinnedEntry } from "./harness-catalog.ts";
+import { inCatalog, pinnedEntry } from "./harness-catalog.ts";
 import { listHosts } from "./hosts.ts";
 import { problem } from "./http.ts";
 import type { Env } from "./index.ts";
 import { checkFiles, type PersonaFileWrite, type StoredFile, storeFiles } from "./persona-files.ts";
 import { bootArchitectures, readRelease, releaseUnreadable } from "./releases.ts";
-import { credentialRefused } from "./sessions.ts";
 import type { HarnessPinWrite } from "./tenant.ts";
 
 type HarnessPinCreate = z.infer<typeof HarnessPinCreateSchema>;
-type Member = z.infer<typeof SecretSetSchema>["keys"][number] | z.infer<typeof SecretValueSchema>;
 
-export interface PersonaCheck {
+interface PersonaCheck {
   harness: string;
   files: PersonaFileWrite[];
-  secretSetName: string;
-  members: Member[];
   pins: HarnessPinCreate[];
-  newSecretSet: boolean;
 }
 
-export const harnessCredential = (
-  check: Omit<PersonaCheck, "files">,
+export const personaFiles = async (
+  env: Env,
+  tenantId: string,
+  check: PersonaCheck,
   operation: string,
-): { ok: true; entry: HarnessCatalogEntry } | { ok: false; response: Response } => {
+): Promise<{ ok: true; value: StoredFile[] } | { ok: false; response: Response }> => {
   const entry = pinnedEntry(check.pins, check.harness);
   if (entry === undefined) {
     return {
@@ -39,28 +35,7 @@ export const harnessCredential = (
       }),
     };
   }
-  const credential = checkCredential(entry, check.members, Date.now());
-  if (credential.kind === "Unsupported" || (credential.kind === "NoCredential" && check.newSecretSet)) {
-    const refused = credentialRefused(
-      credential,
-      `secret set ${check.secretSetName}`,
-      check.harness,
-      `repeat ${operation}`,
-    );
-    return { ok: false, response: problem(refused.status, refused.problem) };
-  }
-  return { ok: true, entry };
-};
-
-export const personaFiles = async (
-  env: Env,
-  tenantId: string,
-  check: PersonaCheck,
-  operation: string,
-): Promise<{ ok: true; value: StoredFile[] } | { ok: false; response: Response }> => {
-  const harness = harnessCredential(check, operation);
-  if (!harness.ok) return harness;
-  const checked = await checkFiles(harness.entry, check.files, operation);
+  const checked = await checkFiles(entry, check.files, operation);
   if (!checked.ok) return { ok: false, response: problem(422, checked.problem) };
   const stored = await storeFiles(env.STORE, tenantId, checked.files, operation);
   if (!stored.ok) return { ok: false, response: problem(422, stored.problem) };

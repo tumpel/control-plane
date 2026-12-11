@@ -6,7 +6,7 @@ import { startBox } from "./signal-fixtures.ts";
 import { foremanIdle, statusTrigger, tool } from "./trigger-fixtures.ts";
 
 const CONDITION_VALUES = 4;
-const TARGETED_CREATE_TENANT_ROWS = 3 + 2 * CONDITION_VALUES + 3;
+const TARGETED_CREATE_TENANT_ROWS = 5 + 2 * CONDITION_VALUES + 3;
 const TARGETED_CREATE_CENTRAL_ROWS = 3 + 2 * CONDITION_VALUES;
 
 const configApply = async (world: World, triggerNames: string[]) => {
@@ -182,6 +182,7 @@ test("a targeted create is refused for a mismatched persona or model, and deleti
     Number(sql.exec(`SELECT COUNT(*) AS held FROM ${table} WHERE trigger_id IN (?, ?)`, ids[0], ids[1]).one().held);
   assert.equal(held("triggers"), 0);
   assert.equal(held("trigger_conditions"), 0);
+  assert.equal(held("trigger_github_events"), 0);
   assert.equal(held("trigger_session_targets"), 0);
   for (const triggerId of ids) {
     assert.equal(
@@ -256,4 +257,45 @@ test("a targeted create is refused NotFound for an unknown session and SessionAr
   assert.equal(refused.status, 409);
   assert.equal(ProblemSchema.parse(await refused.json()).code, "SessionArchived");
   assert.deepEqual(written(before), { tenant: 0, central: 0 });
+});
+
+test("a handover on a GitHub source and a draft schedule test are refused InvalidRequest, writing nothing", async (t) => {
+  const { world, personaId, foreman, rows, written } = await foremanIdle(t);
+  const quiet = rows();
+  const handover = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/triggers",
+    JSON.stringify({ ...statusTrigger("handover", personaId), handover: { sessionId: foreman.session.sessionId } }),
+  );
+  assert.equal(handover.status, 400);
+  const handedOver = ProblemSchema.parse(await handover.json());
+  assert.equal(handedOver.code, "InvalidRequest");
+  assert.equal(handedOver.title, "Handover needs a schedule");
+
+  const draft = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/triggers/test",
+    JSON.stringify({
+      kind: "Draft",
+      trigger: {
+        name: "morning",
+        source: {
+          kind: "Schedule",
+          when: { kind: "At", at: "2026-12-10T07:00:00Z" },
+          repository: "https://github.com/acme/app",
+        },
+        personaId,
+        model: "opus",
+        prompt: "check the build",
+      },
+      payload: {},
+    }),
+  );
+  assert.equal(draft.status, 400);
+  const untestable = ProblemSchema.parse(await draft.json());
+  assert.equal(untestable.code, "InvalidRequest");
+  assert.equal(untestable.title, "A schedule fires without a payload");
+  assert.deepEqual(written(quiet), { tenant: 0, central: 0 });
 });

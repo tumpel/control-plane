@@ -5,11 +5,20 @@ import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { SETTINGS, World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
 
-test("capacity fires only when a waiting box size fits, once, and that start is placed", async (t) => {
+const UNDER_FLOOR = 4095;
+
+test("after the floor clears, capacity fires only when a waiting box size fits, once, and that send is placed", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
   const personaId = await mcpPersona(world);
+  const sized = await world.fetch(
+    world.owner,
+    "PATCH",
+    `/v1/personas/${personaId}`,
+    JSON.stringify({ boxDiskMib: 32_768 }),
+  );
+  assert.equal(sized.status, 200, await sized.clone().text());
   const { secretSetId } = PersonaSchema.parse(
     await (await world.fetch(world.owner, "GET", `/v1/personas/${personaId}`)).json(),
   );
@@ -33,6 +42,14 @@ test("capacity fires only when a waiting box size fits, once, and that start is 
   };
   const wide = await persona("Wide", 4_096, 32_768);
   const deep = await persona("Deep", 2_048, 65_536);
+  const stoppedOn = async (crewPersonaId: string): Promise<string> => {
+    const box = await startBox(world, host, crewPersonaId, "build crew work", "Auto", ["crew:x"]);
+    await host.finishes(box.offer);
+    await host.dropsIdleBox(box.offer);
+    return box.session.sessionId;
+  };
+  const wideSession = await stoppedOn(wide);
+  const deepSession = await stoppedOn(deep);
   const foreman = await startBox(world, host, personaId, "plan the work", "Warm");
   await host.finishes(foreman.offer);
   await world.subscribe(foreman.session, {
@@ -43,23 +60,12 @@ test("capacity fires only when a waiting box size fits, once, and that start is 
   });
   const crew = await startBox(world, host, wide, "build the work", "Warm");
   await host.finishes(crew.offer);
-  host.report({ memoryBudgetMib: 7_864, diskBudgetMib: 82_768 });
+  host.report({ memoryBudgetMib: 7_864, diskBudgetMib: 82_768, memoryAvailableMib: UNDER_FLOOR });
   await world.settle();
-  const start = (crewPersonaId: string): Promise<Response> =>
-    world.fetch(
-      world.owner,
-      "POST",
-      "/v1/sessions",
-      JSON.stringify({
-        personaId: crewPersonaId,
-        repository: "https://github.com/acme/app",
-        model: "opus",
-        prompt: "build crew work",
-        tags: ["crew:x"],
-      }),
-    );
-  for (const crewPersonaId of [wide, deep]) {
-    const refused = await start(crewPersonaId);
+  const send = (sessionId: string): Promise<Response> =>
+    world.fetch(world.owner, "POST", `/v1/sessions/${sessionId}/turns`, JSON.stringify({ prompt: "resume crew work" }));
+  for (const sessionId of [wideSession, deepSession]) {
+    const refused = await send(sessionId);
     assert.equal(refused.status, 409, await refused.clone().text());
     assert.equal(ProblemSchema.parse(await refused.json()).code, "PoolExhausted");
   }
@@ -71,6 +77,9 @@ test("capacity fires only when a waiting box size fits, once, and that start is 
         .one().count,
     );
 
+  host.report({ memoryAvailableMib: DEFAULT_USAGE.memoryAvailableMib });
+  await world.settle();
+  assert.equal(signals(), 0);
   host.report({ memoryHeldMib: 512 });
   await world.settle();
   host.report({ memoryHeldMib: 0 });
@@ -85,7 +94,7 @@ test("capacity fires only when a waiting box size fits, once, and that start is 
   assert.match(capacity.prompt, /"event":"CapacityAvailable"/);
   assert.equal(host.holds("TurnOffer"), false);
 
-  const retried = await start(wide);
+  const retried = await send(wideSession);
   assert.equal(retried.status, 200, await retried.clone().text());
   const offer = host.takeOffer();
   assert.equal(offer.boxMemoryMib, 4_096);
@@ -97,6 +106,9 @@ test("a waiting Foreman's own idle Auto box does not wake it until room frees el
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
   const personaId = await mcpPersona(world);
+  const cold = await startBox(world, host, personaId, "wait for room", "Auto", ["crew:x"]);
+  await host.finishes(cold.offer);
+  await host.dropsIdleBox(cold.offer);
   const foreman = await startBox(world, host, personaId, "plan the work", "Auto");
   await world.subscribe(foreman.session, {
     prompt: "Continue the work",
@@ -106,22 +118,18 @@ test("a waiting Foreman's own idle Auto box does not wake it until room frees el
   });
   const crew = await startBox(world, host, personaId, "build the work", "Warm");
   await host.finishes(crew.offer);
-  host.report({ memoryBudgetMib: 4_096 });
+  host.report({ memoryBudgetMib: 4_096, memoryAvailableMib: UNDER_FLOOR });
   await world.settle();
   const refused = await world.fetch(
     world.owner,
     "POST",
-    "/v1/sessions",
-    JSON.stringify({
-      personaId,
-      repository: "https://github.com/acme/app",
-      model: "opus",
-      prompt: "build more work",
-      tags: ["crew:x"],
-    }),
+    `/v1/sessions/${cold.session.sessionId}/turns`,
+    JSON.stringify({ prompt: "build more work" }),
   );
   assert.equal(refused.status, 409, await refused.clone().text());
   assert.equal(ProblemSchema.parse(await refused.json()).code, "PoolExhausted");
+  host.report({ memoryAvailableMib: DEFAULT_USAGE.memoryAvailableMib });
+  await world.settle();
   const sql = world.tenantSql();
   const signals = (): number =>
     Number(

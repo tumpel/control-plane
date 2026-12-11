@@ -15,6 +15,8 @@ session; `session get` also prints the session's stop failures.
 
 `Sessions_start` and `tumpel_session_start` accept an optional `spineItem`. It must be an HTTPS URI with no user info and at most 2,048 bytes. The harness receives it as `RECALL_SPINE_ITEM` on every turn in the session.
 
+Persona reads list every bound set in `secretSetIds`. The legacy `secretSetId` gives the first set by name. A persona with several sets requires `secretSetIds` when changing the list. Tenant config accepts `secretSetNames` and accepts the legacy `secretSetName` for one-set personas.
+
 `tumpel_secret_set_create` and `_update` take key names and `valueFrom.env` names only and write
 nothing: the server cannot read your environment, so they return the config entry for
 `tumpel config apply`, which writes the values.
@@ -132,6 +134,8 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Triggers_delete`                        | `tumpel_trigger_delete`                      | `tumpel trigger delete`                      |
 | `Triggers_get`                           | `tumpel_trigger_get`                         | `tumpel trigger get`                         |
 | `Triggers_list`                          | `tumpel_trigger_list`                        | `tumpel trigger list`                        |
+| `Triggers_pause`                         | `tumpel_trigger_pause`                       | `(none)`                                     |
+| `Triggers_resume`                        | `tumpel_trigger_resume`                      | `(none)`                                     |
 | `Triggers_test`                          | `tumpel_trigger_test`                        | `tumpel trigger test`                        |
 | `Triggers_update`                        | `tumpel_trigger_update`                      | `tumpel trigger update`                      |
 | `Turns_cancel`                           | `tumpel_turn_cancel`                         | `tumpel turn cancel`                         |
@@ -152,6 +156,8 @@ MCP only: tenant operations with an MCP tool and no CLI command:
 - `Hosts_remove`: the pinned CLI has no tumpel host remove yet; it leaves this list when the CLI ships the command.
 - `Hosts_patch`: the pinned CLI has no tumpel host patch yet; it leaves this list when the CLI ships the command.
 - `Personas_listMetadata`: MCP lists persona and file metadata through GET /v2/personas; the pinned CLI keeps the full v1 list.
+- `Triggers_pause`: the pinned CLI has no tumpel trigger pause yet; it leaves this list when the CLI ships the command.
+- `Triggers_resume`: the pinned CLI has no tumpel trigger resume yet; it leaves this list when the CLI ships the command.
 
 Allowlist: operations that are not tenant operations, with no tool or command:
 
@@ -179,6 +185,7 @@ Allowlist: operations that are not tenant operations, with no tool or command:
 - `Releases_rollout`: stage-wide rollout the release workflow reads with the drainToken it wrote to the release bucket, never a principal.
 - `ClaudeSetupBoxes_writeToken`: setup box wire, signed by the box's single-use token, never by a principal.
 - `ConnectorTokens_fetch`: box wire of the guest forwarder, signed by the turn's connector token, never by a principal.
+- `ConnectorWebhookDeliveries_deliver`: webhook receiver of a connector, signed by the connector's HMAC secret, never by a principal.
 - `WebhookEndpoints_create`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
 - `WebhookEndpoints_delete`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
 - `WebhookEndpoints_get`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
@@ -188,3 +195,11 @@ Allowlist: operations that are not tenant operations, with no tool or command:
 - `PushSubscriptions_create`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
 - `PushSubscriptions_delete`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
 - `PushSubscriptions_list`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
+- `Tools_create`: tool management of #236: served from task 4, CLI in task 7.
+- `Tools_createVersion`: tool management of #236: served from task 4, CLI in task 7.
+- `Tools_get`: tool management of #236: served from task 4, CLI in task 7.
+- `Tools_list`: tool management of #236: served from task 4, CLI in task 7.
+- `Tools_listVersions`: tool management of #236: served from task 4, CLI in task 7.
+- `Tools_patch`: tool management of #236: served from task 4, CLI in task 7.
+- `MistralConnections_getSignIn`: Mistral sign-in of #213: served with MCP tools from task 5, CLI in task 8.
+- `MistralConnections_signIn`: Mistral sign-in of #213: served with MCP tools from task 5, CLI in task 8.

@@ -6,14 +6,15 @@ import {
   type HostSchema,
   MintedEnrolmentTokenSchema,
 } from "@tumpel/schemas";
-import { and, eq, ne, sql } from "drizzle-orm";
+import { and, eq, gte, lte, ne, sql } from "drizzle-orm";
 import type { z } from "zod";
-import { decodeBase64 } from "./channel/protocol.ts";
+import { ANTIGRAVITY_GUEST_PROTOCOL, decodeBase64 } from "./channel/protocol.ts";
 import { randomToken, sha256Hex, TOKEN_PATTERN } from "./crypto";
-import { hosts as hostsTable } from "./db/central-schema.ts";
+import { hostGuestProtocols, hosts as hostsTable } from "./db/central-schema.ts";
 import { centralDb } from "./db/client.ts";
 import { type HostEntry, HostEntrySchema, type HostRecord } from "./host-record";
 import { type Refused, refuse } from "./http";
+import { newId } from "./id.ts";
 import type { Caller } from "./identity";
 import type { Env } from "./index";
 import { NO_SUPERVISOR_UPDATES } from "./supervisor-updates";
@@ -83,7 +84,7 @@ export const mintEnrolmentToken = async (
   now: number,
 ): Promise<MintedEnrolmentToken> => {
   const token = randomToken();
-  const enrolmentTokenId = crypto.randomUUID();
+  const enrolmentTokenId = newId();
   const expiresAt = now + expiresInSeconds * 1000;
   await db
     .prepare(
@@ -199,7 +200,7 @@ export const enrolHost = async (env: Env, body: HostEnrol, now: number): Promise
       fix: mintFix,
     });
   }
-  const hostId = crypto.randomUUID();
+  const hostId = newId();
   await env.HOST.get(env.HOST.idFromName(hostId)).register(hostId, body.publicKey);
   const [inserted] = await env.DB.batch([
     env.DB.prepare(
@@ -231,15 +232,28 @@ export const enrolHost = async (env: Env, body: HostEnrol, now: number): Promise
   return { ok: true, value: host };
 };
 
-export type OfferSent = "Sent" | "RateLimited" | "Offline" | "Degraded";
+export type OfferSent = "Sent" | "Offline" | "Degraded" | "Incompatible";
 
-export const listHosts = async (env: Pick<Env, "DB">, tenantId: string): Promise<HostEntry[]> => {
+const antigravityGuestRange = and(
+  gte(hostGuestProtocols.guestProtocolVersion, ANTIGRAVITY_GUEST_PROTOCOL),
+  lte(hostGuestProtocols.guestProtocolOldest, ANTIGRAVITY_GUEST_PROTOCOL),
+);
+
+export const supportsAntigravityGuest = async (db: D1Database, hostId: string): Promise<boolean> =>
+  (await centralDb(db)
+    .select({ hostId: hostGuestProtocols.hostId })
+    .from(hostGuestProtocols)
+    .where(and(eq(hostGuestProtocols.hostId, hostId), antigravityGuestRange))
+    .get()) !== undefined;
+
+export const listHosts = async (env: Pick<Env, "DB">, tenantId: string) => {
   const rows = await centralDb(env.DB)
-    .select()
+    .select({ host: hostsTable, guest: hostGuestProtocols.guestProtocolVersion })
     .from(hostsTable)
+    .leftJoin(hostGuestProtocols, and(eq(hostGuestProtocols.hostId, hostsTable.hostId), antigravityGuestRange))
     .where(eq(hostsTable.tenantId, tenantId))
     .orderBy(hostsTable.createdAt);
-  return rows.map(toHost);
+  return rows.map(({ host, guest }) => ({ ...toHost(host), antigravityGuest: guest !== null }));
 };
 
 const stateOf = (host: HostEntry, usage: { present: boolean } | undefined): HostEntry["state"] => {
@@ -257,10 +271,10 @@ export const hostOf = async (db: D1Database, tenantId: string, hostId: string): 
   return row === undefined ? null : toHost(row);
 };
 
-export const withReportedHealth = (
-  hosts: HostEntry[],
+export const withReportedHealth = <T extends HostEntry>(
+  hosts: T[],
   reports: { hostId: string; reportedHealth: HostRecord["reportedHealth"]; present: boolean }[],
-): HostRecord[] => {
+): (T & HostRecord)[] => {
   const byHost = new Map(reports.map((report) => [report.hostId, report]));
   return hosts.map((host) => {
     const report = byHost.get(host.hostId);
@@ -397,7 +411,7 @@ export const setHostLabels = async (
 };
 
 export const patchHost = async (
-  env: Pick<Env, "DB" | "TENANT">,
+  env: Pick<Env, "DB" | "HOST" | "TENANT">,
   tenantId: string,
   hostId: string,
   patch: z.infer<typeof HostPatchSchema>,
@@ -432,8 +446,10 @@ export const patchHost = async (
   if (
     updated.memoryOversubscriptionPercent > host.memoryOversubscriptionPercent ||
     updated.diskOversubscriptionPercent > host.diskOversubscriptionPercent
-  )
+  ) {
+    await env.HOST.get(env.HOST.idFromName(hostId)).raiseWake();
     await tenantApi(env.TENANT, tenantId).call("hostAdmissionRaised", { tenantId, hostId, now });
+  }
   return { ok: true, value: toHost(updated) };
 };
 

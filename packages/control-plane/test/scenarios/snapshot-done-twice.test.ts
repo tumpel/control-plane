@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
-import { ChannelProtocol } from "@tumpel/schemas";
+import { ChannelProtocol, TurnSchema } from "@tumpel/schemas";
+import { request as httpRequest } from "./harness/server.ts";
 import { snapshotAsked, TENANT_ID } from "./harness/snapshot-chunks.ts";
 import { UNMETERED, World } from "./harness/world.ts";
 
@@ -27,11 +28,16 @@ const resentWhileOut = async (world: World, lateReadFails: boolean) => {
   await world.store.put(request.storageKey, JSON.stringify({ manifest: [root] }));
 
   const held = world.store.holdsGet(request.storageKey);
-  first.send({ type: "SnapshotDone", snapshotId: request.snapshotId, uploadedBytes: manifest.length, chunkCount: 1 });
+  const done = first.send({
+    type: "SnapshotDone",
+    snapshotId: request.snapshotId,
+    uploadedBytes: manifest.length,
+    chunkCount: 1,
+  });
   await held.reached;
   const firstRun = world.restartHostChannel(first.hostId);
   const host = await world.reconnect(first);
-  await world.settle();
+  await host.acks(done);
 
   const sql = world.tenantStorage(TENANT_ID).sql;
   const snapshots = () =>
@@ -44,18 +50,24 @@ const resentWhileOut = async (world: World, lateReadFails: boolean) => {
     replayed.map((row) => row.snapshot_id),
     [request.snapshotId],
   );
-  const turn = await world.turn(offer.turnId);
+  const readTurn = async () => {
+    const headers = { authorization: `Bearer ${world.owner.token}` };
+    const response = await httpRequest(`${world.origin}/v1/turns/${offer.turnId}`, { headers });
+    assert.equal(response.status, 200, await response.clone().text());
+    return TurnSchema.parse(await response.json());
+  };
+  const turn = await readTurn();
   assert.equal(turn.state, "Completed");
 
   if (lateReadFails) {
-    world.store.failure = { operation: "get", prefix: request.storageKey, error: new Error("R2 is unreachable") };
+    world.store.failure = { operation: "get", prefix: request.storageKey };
   }
   held.release();
   await firstRun;
   await world.settle();
 
   assert.deepEqual(snapshots(), replayed);
-  assert.deepEqual(await world.turn(offer.turnId), turn);
+  assert.deepEqual(await readTurn(), turn);
   assert.equal(world.events(world.owner).filter((event) => event === "TurnCompleted").length, 1);
   assert.deepEqual(sql.exec("SELECT detail FROM snapshot_failures").toArray(), []);
   assert.deepEqual(host.received("SnapshotNotStored"), []);
@@ -84,7 +96,7 @@ test("a stored snapshot's draft goes with its root when a later snapshot of the 
   const sql = world.tenantStorage(TENANT_ID).sql;
   const [stored] = sql.exec("SELECT storage_key FROM snapshots").toArray();
   const earlier = String(stored?.storage_key);
-  assert.notEqual(await world.store.get(`${earlier}.draft`), null);
+  assert.notEqual(await world.store.get(`${earlier}.draft/00001`), null);
 
   const later = await world.sendTurn(session.sessionId, "change the tree");
   const next = host.takeOffer();
@@ -94,5 +106,5 @@ test("a stored snapshot's draft goes with its root when a later snapshot of the 
   await world.settle();
 
   assert.equal(await world.store.get(earlier), null);
-  assert.equal(await world.store.get(`${earlier}.draft`), null);
+  assert.equal(await world.store.get(`${earlier}.draft/00001`), null);
 });

@@ -174,8 +174,15 @@ export class Storage {
   private readonly values: Map<string, unknown>;
   alarmAt: number | null;
 
-  constructor(copy?: StorageCopy) {
-    this.sql = new SqlStorage(copy === undefined ? new DatabaseSync(":memory:") : copiedDatabase(copy.sql));
+  constructor(seed?: StorageCopy | DatabaseSync) {
+    const copy = seed instanceof DatabaseSync ? undefined : seed;
+    this.sql = new SqlStorage(
+      seed instanceof DatabaseSync
+        ? seed
+        : copy === undefined
+          ? new DatabaseSync(":memory:")
+          : copiedDatabase(copy.sql),
+    );
     this.values = new Map(copy?.values);
     this.alarmAt = copy?.alarmAt ?? null;
   }
@@ -387,6 +394,7 @@ export class ServerSocket {
       fault(error);
     } finally {
       this.readyState = 3;
+      await this.inFlight();
       this.link.toServer.drop();
       release();
     }
@@ -727,6 +735,7 @@ export class RateLimiter {
 }
 
 type Stored = { body: Uint8Array; uploaded: Date; etag: string };
+type StoreOperation = "get" | "head" | "delete" | "put" | "list";
 
 class R2Object {
   readonly key: string;
@@ -803,9 +812,10 @@ export class R2Bucket {
 
   gets = 0;
   private hold: { key: string; reached: () => void; released: Promise<void> } | null = null;
-  failure: { operation: "get" | "head" | "delete"; prefix: string; error: Error } | null = null;
+  failure: { operation: StoreOperation; prefix: string } | null = null;
 
   async put(key: string, value: string | ArrayBuffer | Uint8Array): Promise<R2Object> {
+    this.fails("put", key);
     const body = typeof value === "string" ? new TextEncoder().encode(value) : new Uint8Array(value);
     const stored = { body, uploaded: new Date(Date.now()), etag: createHash("md5").update(body).digest("hex") };
     if (!this.objects.has(key)) this.keys.splice(firstAtOrAbove(this.keys, key), 0, key);
@@ -860,8 +870,9 @@ export class R2Bucket {
     return new R2ObjectBody(key, object, object.body.subarray(range.offset, range.offset + range.length));
   }
 
-  private fails(operation: "get" | "head" | "delete", key: string): void {
-    if (this.failure?.operation === operation && key.startsWith(this.failure.prefix)) throw this.failure.error;
+  private fails(operation: StoreOperation, key: string): void {
+    if (this.failure?.operation !== operation || !key.startsWith(this.failure.prefix)) return;
+    throw new Error(`${operation}: We encountered an internal error. Please try again. (10001)`);
   }
 
   async delete(keys: string | string[]): Promise<void> {
@@ -879,6 +890,7 @@ export class R2Bucket {
   }): Promise<
     { objects: R2ObjectBody[]; truncated: true; cursor: string } | { objects: R2ObjectBody[]; truncated: false }
   > {
+    this.fails("list", options?.prefix ?? "");
     return this.listed(options);
   }
 

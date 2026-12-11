@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { PersonaSchema, ProblemSchema, SetSecretMemberResultSchema, StartRefusedEventSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { RELEASE_CACHE_MS } from "../../src/releases.ts";
-import { SETTINGS, TENANT_ID, World } from "./harness/world.ts";
+import { PRINCIPAL_ID, SETTINGS, TENANT_ID, World } from "./harness/world.ts";
 
 for (const { target, code, status } of [
   { target: "an offline host with no snapshot", code: "HostOffline", status: 409 },
@@ -29,10 +29,17 @@ for (const { target, code, status } of [
       const found = await world.fetch(world.owner, "GET", `/v1/personas/${session.personaId}`);
       const { secretSetId } = PersonaSchema.parse(await found.json());
       const now = Date.now();
-      await world.call("removeSecretMember", { tenantId: TENANT_ID, secretSetId, name: "ANTHROPIC_API_KEY", now });
+      await world.call("removeSecretMember", {
+        tenantId: TENANT_ID,
+        caller: { kind: "Person", principalId: PRINCIPAL_ID },
+        secretSetId,
+        name: "ANTHROPIC_API_KEY",
+        now,
+      });
       const { set } = SetSecretMemberResultSchema.parse(
         await world.call("setSecretMember", {
           tenantId: TENANT_ID,
+          caller: { kind: "Person", principalId: PRINCIPAL_ID },
           secretSetId,
           member: {
             kind: "SubscriptionToken",

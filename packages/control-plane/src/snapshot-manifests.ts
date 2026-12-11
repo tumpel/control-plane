@@ -1,3 +1,4 @@
+import type { R2Bucket, R2Object } from "@cloudflare/workers-types/index.ts";
 import type { ChunkPlacementSchema } from "@tumpel/schemas";
 import { z } from "zod";
 
@@ -15,6 +16,13 @@ export const packListKey = (storageKey: string): string => `${storageKey}.packs`
 
 export const draftKey = (storageKey: string): string => `${storageKey}.draft`;
 
+export const draftPrefix = (storageKey: string): string => `${storageKey}.draft/`;
+
+export const draftPartKey = (storageKey: string, part: number): string =>
+  `${draftPrefix(storageKey)}${String(part).padStart(5, "0")}`;
+
+export const draftPartOf = (key: string): number => Number(key.slice(key.lastIndexOf("/") + 1));
+
 export const indexKey = (storageKey: string): string => `${storageKey}.idx`;
 
 const INDEX_HEADER_BYTES = 16;
@@ -23,9 +31,10 @@ const INDEX_RECORD_BYTES = 44;
 const LARGEST_SNAPSHOT_BYTES = 32 * 1024 ** 3;
 const SMALLEST_CHUNK_BYTES = 512 * 1024;
 const SMALLEST_CLOSED_PACK_BYTES = 8 * 1024 ** 2;
+export const MAX_CLOSED_PACKS = LARGEST_SNAPSHOT_BYTES / SMALLEST_CLOSED_PACK_BYTES;
 export const MAX_INDEX_BYTES =
   INDEX_HEADER_BYTES +
-  (LARGEST_SNAPSHOT_BYTES / SMALLEST_CLOSED_PACK_BYTES) * INDEX_PACK_BYTES +
+  MAX_CLOSED_PACKS * INDEX_PACK_BYTES +
   (LARGEST_SNAPSHOT_BYTES / SMALLEST_CHUNK_BYTES) * INDEX_RECORD_BYTES;
 
 const hexOf = (bytes: Uint8Array): string => {
@@ -45,11 +54,14 @@ const compared = (bytes: Uint8Array, at: number, digest: Uint8Array): number => 
   return 0;
 };
 
-export const heldPlacements = async (
+const readChunkIndex = async (
   store: R2Bucket,
   storageKey: string,
-  digests: string[],
-): Promise<ManifestRead<Placement[]> | { kind: "NoIndex" } | { kind: "BadHeader"; detail: string }> => {
+): Promise<
+  | ManifestRead<{ bytes: Uint8Array; view: DataView; packs: number; records: number; recordsAt: number }>
+  | { kind: "NoIndex" }
+  | { kind: "BadHeader"; detail: string }
+> => {
   const object = await store.get(indexKey(storageKey));
   if (object === null) return { kind: "NoIndex" };
   if (object.size > MAX_INDEX_BYTES) {
@@ -74,6 +86,36 @@ export const heldPlacements = async (
       detail: `${indexKey(storageKey)} holds ${bytes.byteLength} bytes, but its ${packs} packs and ${records} records take ${size}`,
     };
   }
+  return { kind: "Read", value: { bytes, view, packs, records, recordsAt } };
+};
+
+export const indexPacks = async (
+  store: R2Bucket,
+  storageKey: string,
+): Promise<{ packs: string[]; size: number } | null> => {
+  const index = await readChunkIndex(store, storageKey);
+  if (index.kind === "NoIndex") return null;
+  if (index.kind !== "Read") {
+    console.error(`ChunkIndexUnreadable: ${index.detail}`);
+    return null;
+  }
+  const { bytes, packs } = index.value;
+  const digests = [];
+  for (let pack = 0; pack < packs; pack++) {
+    const at = INDEX_HEADER_BYTES + pack * INDEX_PACK_BYTES;
+    digests.push(hexOf(bytes.subarray(at, at + INDEX_PACK_BYTES)));
+  }
+  return { packs: digests, size: bytes.byteLength };
+};
+
+export const heldPlacements = async (
+  store: R2Bucket,
+  storageKey: string,
+  digests: string[],
+): Promise<ManifestRead<Placement[]> | { kind: "NoIndex" } | { kind: "BadHeader"; detail: string }> => {
+  const index = await readChunkIndex(store, storageKey);
+  if (index.kind !== "Read") return index;
+  const { bytes, view, packs, records, recordsAt } = index.value;
   const held: Placement[] = [];
   for (const digest of digests) {
     const wanted = bytesOf(digest);
@@ -128,32 +170,37 @@ const SnapshotDraftSchema = z.object({
 
 type SnapshotDraft = z.infer<typeof SnapshotDraftSchema>;
 
-export const mergedDraft = (
-  draft: SnapshotDraft | null,
-  part: number,
-  written: string[],
-  reused: string[],
-): { kind: "Merged"; draft: SnapshotDraft } | { kind: "Refused"; detail: string } => {
-  const continues = draft !== null && (part === draft.lastPart || part === draft.lastPart + 1);
-  if (part !== 1 && !continues) {
-    return {
-      kind: "Refused",
-      detail: `but the control plane expects part ${draft === null ? 1 : draft.lastPart + 1}, so the snapshot cannot name its packs`,
-    };
-  }
-  const earlier = part === 1 || draft === null ? { packs: [], reused: [] } : draft;
-  const merged = new Set([...earlier.packs, ...written, ...reused]);
-  if (merged.size > MAX_PACKS_PER_MANIFEST) {
-    return {
-      kind: "Refused",
-      detail: `which brings it to ${merged.size} packs, above the ${MAX_PACKS_PER_MANIFEST} the control plane indexes, so the snapshot cannot name its packs`,
-    };
-  }
-  return {
-    kind: "Merged",
-    draft: { lastPart: part, packs: [...merged], reused: [...new Set([...earlier.reused, ...reused])] },
-  };
+const DraftPartSchema = z
+  .object({ packs: z.array(z.string()), unproven: z.array(z.string()).optional() })
+  .transform(({ packs, unproven }) => ({ packs, unproven: unproven ?? packs }));
+
+export type DraftPart = z.infer<typeof DraftPartSchema>;
+
+export const draftPartObjects = async (store: R2Bucket, storageKey: string): Promise<R2Object[]> => {
+  const objects: R2Object[] = [];
+  let cursor: string | undefined;
+  do {
+    const listed = await store.list({ prefix: draftPrefix(storageKey), cursor });
+    objects.push(...listed.objects);
+    cursor = listed.truncated ? listed.cursor : undefined;
+  } while (cursor !== undefined);
+  return objects;
 };
+
+export const parsedDraftPart = (key: string, text: string): DraftPart => {
+  const parsed = DraftPartSchema.safeParse(parsedJson(text));
+  if (!parsed.success) throw new Error(`the pack draft part ${key} does not parse: ${issues(parsed.error)}`);
+  return parsed.data;
+};
+
+export const draftParts = async (store: R2Bucket, storageKey: string): Promise<DraftPart[]> =>
+  Promise.all(
+    (await draftPartObjects(store, storageKey)).map(async ({ key }) => {
+      const part = await store.get(key);
+      if (part === null) throw new Error(`the pack draft part ${key} was listed but is gone`);
+      return parsedDraftPart(key, await part.text());
+    }),
+  );
 
 export const parsedDraft = (storageKey: string, text: string): SnapshotDraft => {
   const parsed = SnapshotDraftSchema.safeParse(parsedJson(text));

@@ -99,6 +99,16 @@ export const connectorNames = sqliteTable(
   (table) => [unique().on(table.name)],
 );
 
+export const credentialHandoverHolders = sqliteTable("credential_handover_holders", {
+  credentialHandoverId: text("credential_handover_id")
+    .notNull()
+    .primaryKey()
+    .references((): AnySQLiteColumn => credentialHandovers.credentialHandoverId, { onDelete: "cascade" }),
+  secretSetId: text("secret_set_id").notNull(),
+  memberName: text("member_name").notNull(),
+  memberUpdatedAt: integer("member_updated_at").notNull(),
+});
+
 export const credentialHandovers = sqliteTable(
   "credential_handovers",
   {
@@ -168,8 +178,8 @@ export const hostReports = sqliteTable("host_reports", {
   loadAverage: real("load_average").notNull(),
   heardAt: integer("heard_at").notNull(),
   createdAt: integer("created_at").notNull(),
-  reportedHealth: text("reported_health").notNull().default(sql`'Healthy'`),
   present: integer("present").notNull().default(sql`0`),
+  reportedHealth: text("reported_health").notNull().default(sql`'Healthy'`),
 });
 
 export const hostWelcomes = sqliteTable("host_welcomes", {
@@ -268,6 +278,34 @@ export const personaFiles = sqliteTable(
   (table) => [primaryKey({ columns: [table.personaId, table.path] })],
 );
 
+export const personaSecretSets = sqliteTable(
+  "persona_secret_sets",
+  {
+    personaId: text("persona_id")
+      .notNull()
+      .references((): AnySQLiteColumn => personas.personaId, { onDelete: "cascade" }),
+    secretSetId: text("secret_set_id")
+      .notNull()
+      .references((): AnySQLiteColumn => secretSets.secretSetId),
+  },
+  (table) => [
+    primaryKey({ columns: [table.personaId, table.secretSetId] }),
+    index("persona_secret_sets_by_set").on(table.secretSetId, table.personaId),
+  ],
+);
+
+export const personaTools = sqliteTable(
+  "persona_tools",
+  {
+    personaId: text("persona_id")
+      .notNull()
+      .references((): AnySQLiteColumn => personas.personaId, { onDelete: "cascade" }),
+    position: integer("position").notNull(),
+    toolId: text("tool_id").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.personaId, table.position] }), unique().on(table.personaId, table.toolId)],
+);
+
 export const personas = sqliteTable(
   "personas",
   {
@@ -275,9 +313,6 @@ export const personas = sqliteTable(
     tenantId: text("tenant_id").notNull(),
     name: text("name").notNull(),
     harness: text("harness").notNull(),
-    secretSetId: text("secret_set_id")
-      .notNull()
-      .references((): AnySQLiteColumn => secretSets.secretSetId),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
     boxDiskMib: integer("box_disk_mib").notNull().default(sql`32768`),
@@ -285,7 +320,7 @@ export const personas = sqliteTable(
     boxRetention: text("box_retention").notNull().default(sql`'Auto'`),
     tumpelMcp: integer("tumpel_mcp").notNull().default(sql`0`),
   },
-  (table) => [index("personas_secret_set").on(table.secretSetId), uniqueIndex("personas_name").on(table.name)],
+  (table) => [uniqueIndex("personas_name").on(table.name)],
 );
 
 export const prebuildFailures = sqliteTable("prebuild_failures", {
@@ -373,6 +408,62 @@ export const pushSubscriptions = sqliteTable(
     unique().on(table.endpoint),
   ],
 );
+
+export const queuedStartSends = sqliteTable(
+  "queued_start_sends",
+  {
+    turnId: text("turn_id").primaryKey(),
+    sessionId: text("session_id")
+      .notNull()
+      .references((): AnySQLiteColumn => queuedStarts.sessionId, { onDelete: "cascade" }),
+    send: text("send").notNull(),
+    caller: text("caller").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [index("queued_start_sends_session").on(table.sessionId, table.createdAt)],
+);
+
+export const queuedStarts = sqliteTable(
+  "queued_starts",
+  {
+    sessionId: text("session_id").primaryKey(),
+    turnId: text("turn_id").notNull(),
+    input: text("input").notNull(),
+    boxDiskMib: integer("box_disk_mib").notNull(),
+    createdAt: integer("created_at").notNull(),
+    failureReason: text("failure_reason"),
+    failureDetail: text("failure_detail"),
+    failedAt: text("failed_at"),
+  },
+  (table) => [unique().on(table.turnId)],
+);
+
+export const recallWakes = sqliteTable(
+  "recall_wakes",
+  {
+    connectorId: text("connector_id")
+      .notNull()
+      .references((): AnySQLiteColumn => recallWebhooks.connectorId, { onDelete: "cascade" }),
+    seq: integer("seq").notNull(),
+    sessionId: text("session_id")
+      .notNull()
+      .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
+    refusal: text("refusal"),
+  },
+  (table) => [primaryKey({ columns: [table.connectorId, table.seq, table.sessionId] })],
+);
+
+export const recallWebhooks = sqliteTable("recall_webhooks", {
+  connectorId: text("connector_id")
+    .notNull()
+    .primaryKey()
+    .references((): AnySQLiteColumn => connectorNames.connectorId, { onDelete: "cascade" }),
+  origin: text("origin").notNull(),
+  accountId: text("account_id").notNull(),
+  webhookId: text("webhook_id").notNull(),
+  secret: text("secret").notNull(),
+  cursor: integer("cursor").notNull(),
+});
 
 export const secretCredentials = sqliteTable(
   "secret_credentials",
@@ -832,6 +923,13 @@ export const supervisorUpdateLatestSteps = sqliteTable("supervisor_update_latest
   at: text("at").notNull(),
 });
 
+export const triggerAtSchedules = sqliteTable("trigger_at_schedules", {
+  triggerId: text("trigger_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => triggers.triggerId, { onDelete: "cascade" }),
+  at: text("at").notNull(),
+});
+
 export const triggerConditions = sqliteTable(
   "trigger_conditions",
   {
@@ -844,6 +942,60 @@ export const triggerConditions = sqliteTable(
   },
   (table) => [primaryKey({ columns: [table.triggerId, table.position, table.value] })],
 );
+
+export const triggerCronSchedules = sqliteTable("trigger_cron_schedules", {
+  triggerId: text("trigger_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => triggers.triggerId, { onDelete: "cascade" }),
+  expression: text("expression").notNull(),
+  timeZone: text("time_zone").notNull(),
+});
+
+export const triggerGithubEvents = sqliteTable("trigger_github_events", {
+  triggerId: text("trigger_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => triggers.triggerId, { onDelete: "cascade" }),
+  event: text("event").notNull(),
+});
+
+export const triggerHandovers = sqliteTable(
+  "trigger_handovers",
+  {
+    triggerId: text("trigger_id")
+      .primaryKey()
+      .references((): AnySQLiteColumn => triggers.triggerId, { onDelete: "cascade" }),
+    sessionId: text("session_id")
+      .notNull()
+      .references((): AnySQLiteColumn => sessions.sessionId),
+  },
+  (table) => [index("trigger_handovers_session").on(table.sessionId)],
+);
+
+export const triggerScheduleDues = sqliteTable(
+  "trigger_schedule_dues",
+  {
+    triggerId: text("trigger_id")
+      .primaryKey()
+      .references((): AnySQLiteColumn => triggers.triggerId, { onDelete: "cascade" }),
+    dueAt: text("due_at").notNull(),
+  },
+  (table) => [index("trigger_schedule_dues_due").on(table.dueAt)],
+);
+
+export const triggerScheduleLastRuns = sqliteTable("trigger_schedule_last_runs", {
+  triggerId: text("trigger_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => triggers.triggerId, { onDelete: "cascade" }),
+  dueAt: text("due_at").notNull(),
+  firedAt: integer("fired_at").notNull(),
+});
+
+export const triggerSchedulePauses = sqliteTable("trigger_schedule_pauses", {
+  triggerId: text("trigger_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => triggers.triggerId, { onDelete: "cascade" }),
+  pausedAt: integer("paused_at").notNull(),
+});
 
 export const triggerSessionTargets = sqliteTable(
   "trigger_session_targets",
@@ -858,13 +1010,19 @@ export const triggerSessionTargets = sqliteTable(
   (table) => [index("trigger_session_targets_session").on(table.sessionId)],
 );
 
+export const triggerStartRepositories = sqliteTable("trigger_start_repositories", {
+  triggerId: text("trigger_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => triggers.triggerId, { onDelete: "cascade" }),
+  repository: text("repository").notNull(),
+});
+
 export const triggers = sqliteTable(
   "triggers",
   {
     triggerId: text("trigger_id").primaryKey(),
     name: text("name").notNull(),
     source: text("source").notNull(),
-    event: text("event").notNull(),
     personaId: text("persona_id").notNull(),
     model: text("model").notNull(),
     prompt: text("prompt").notNull(),
@@ -874,6 +1032,14 @@ export const triggers = sqliteTable(
   },
   (table) => [unique().on(table.name)],
 );
+
+export const turnCallers = sqliteTable("turn_callers", {
+  turnId: text("turn_id")
+    .notNull()
+    .primaryKey()
+    .references((): AnySQLiteColumn => turns.turnId, { onDelete: "cascade" }),
+  caller: text("caller").notNull(),
+});
 
 export const turnCancels = sqliteTable("turn_cancels", {
   turnId: text("turn_id")
@@ -931,6 +1097,21 @@ export const turnLayeredImages = sqliteTable("turn_layered_images", {
   harnessLayerDigest: text("harness_layer_digest").notNull(),
   createdAt: integer("created_at").notNull(),
 });
+
+export const turnResends = sqliteTable(
+  "turn_resends",
+  {
+    turnId: text("turn_id")
+      .notNull()
+      .primaryKey()
+      .references((): AnySQLiteColumn => turnFailures.turnId, { onDelete: "cascade" }),
+    sessionId: text("session_id")
+      .notNull()
+      .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
+    resendAt: text("resend_at").notNull(),
+  },
+  (table) => [index("turn_resends_due").on(table.resendAt), uniqueIndex("turn_resends_session").on(table.sessionId)],
+);
 
 export const turnWarnings = sqliteTable("turn_warnings", {
   turnId: text("turn_id")
