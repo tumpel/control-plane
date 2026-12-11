@@ -3854,9 +3854,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const detail = "the session was archived while the turn waited for a box, so the turn never ran";
     for (const turnId of this.waitingTurns(sessionId)) this.cancelWaiting(sessionId, turnId, "Cancelled", detail, now);
     cancelResend(this.ctx.storage, sessionId);
-    if (session.state === "Idle" || (session.state === "Suspended" && !diskGone)) {
-      await this.host(session.host_id).send({ type: "BoxDiscard", sessionId, boxId: session.box_id });
-    }
     const [restoring] = sql
       .exec(
         `SELECT 1 FROM prebuild_sessions JOIN session_prebuild_layers AS consumer USING (prebuild_id)
@@ -3900,6 +3897,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
       sql.exec("DELETE FROM snapshot_failures WHERE session_id = ?", sessionId);
       sql.exec("DELETE FROM snapshot_requests WHERE session_id = ?", sessionId);
     });
+    if (session.state === "Idle" || (session.state === "Suspended" && !diskGone)) {
+      await this.host(session.host_id).send({ type: "BoxDiscard", sessionId, boxId: session.box_id });
+    }
     if (restoring !== undefined) return { kind: "Archived", session: this.presentSession(tenantId, sessionId) };
     await this.armAlarm();
     await this.flushSnapshotDeletions(tenantId, now);

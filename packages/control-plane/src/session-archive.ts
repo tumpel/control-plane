@@ -45,6 +45,7 @@ export const queueSnapshotDeletions = async (
     .from(deletions)
     .where(and(lte(deletions.retryAt, now), lt(deletions.attempts, MAX_SEND_ATTEMPTS)))
     .orderBy(deletions.retryAt, deletions.storageKey)
+    .limit(QUEUE_BATCH_LIMIT)
     .all();
   if (pending.length === 0) return;
   try {

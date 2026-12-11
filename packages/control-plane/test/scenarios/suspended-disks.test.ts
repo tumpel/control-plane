@@ -82,13 +82,13 @@ test("BoxSuspended records the retained disk, BoxGone stops the session, and tim
     world.tenantSql().exec("SELECT * FROM suspended_disks WHERE session_id = ?", sessionId).toArray(),
     [],
   );
-  assert.deepEqual(world.deletionSends, []);
+  assert.equal(world.deletionSends.length, 0);
   host.quiet();
 
   await world.tick(13 * 60 * 60 * 1000);
 
   assert.equal((await readSession(world, sessionId)).state, "Stopped");
-  assert.deepEqual(world.deletionSends, []);
+  assert.equal(world.deletionSends.length, 0);
 
   world.deletionSends.push({
     body: { tenantId: TENANT_ID, sessionId, stoppedEventId: 1 },
