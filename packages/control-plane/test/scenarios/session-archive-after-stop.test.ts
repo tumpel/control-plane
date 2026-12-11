@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ChannelProtocol, TurnFailureSchema } from "@tumpel/schemas";
+import { ChannelProtocol, RawTranscriptPageSchema, TurnFailureSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { type Host, SETTINGS, TENANT_ID, UNMETERED, World } from "./harness/world.ts";
@@ -8,6 +8,25 @@ import { type Host, SETTINGS, TENANT_ID, UNMETERED, World } from "./harness/worl
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
 const BoxTeardownSchema = z.object({ boxId: z.string() });
+const McpTextSchema = z.object({ result: z.object({ content: z.array(z.object({ text: z.string() })) }) });
+
+const transcriptRead = async (world: World, sessionId: string): Promise<z.infer<typeof RawTranscriptPageSchema>> => {
+  const response = await world.fetch(
+    world.owner,
+    "POST",
+    "/mcp",
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "tumpel_transcript_read", arguments: { sessionId } },
+    }),
+  );
+  assert.equal(response.status, 200, await response.clone().text());
+  const text = McpTextSchema.parse(await response.json()).result.content[0]?.text;
+  assert.ok(text);
+  return RawTranscriptPageSchema.parse(JSON.parse(text));
+};
 
 const stoppedSession = async (world: World, host: Host, prompt: string): Promise<string> => {
   const { sessionId } = await world.startSession({ prompt, tags: [] });
@@ -25,14 +44,14 @@ const stops = async (world: World, host: Host, sessionId: string): Promise<void>
   assert.equal((await world.session(sessionId)).state, "Stopped");
 };
 
-const storedPrefixes = (world: World, sessionId: string): string[] => [
-  `${TENANT_ID}/transcripts/${sessionId}/`,
-  ...world
+const snapshotPrefixes = (world: World, sessionId: string): string[] =>
+  world
     .tenantSql()
     .exec<{ storage_key: string }>("SELECT storage_key FROM snapshots WHERE session_id = ?", sessionId)
     .toArray()
-    .map((row) => row.storage_key),
-];
+    .map((row) => row.storage_key);
+
+const transcriptPrefix = (sessionId: string): string => `${TENANT_ID}/transcripts/${sessionId}/`;
 
 const storedKeys = async (world: World, prefixes: string[]): Promise<string[]> => {
   const keys: string[] = [];
@@ -40,15 +59,31 @@ const storedKeys = async (world: World, prefixes: string[]): Promise<string[]> =
   return keys;
 };
 
-test("a stopped session is archived twelve hours after it stops and nothing it stored stays in the bucket", async (t) => {
+test("a stopped session is archived twelve hours after it stops, its snapshots leave the bucket and its transcript stays readable", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
-  const sessionId = await stoppedSession(world, host, "store a transcript and a snapshot");
+  const { sessionId } = await world.startSession({ prompt: "store a transcript and a snapshot", tags: [] });
+  const offer = host.takeOffer();
+  await host.claims(offer);
+  const lines = [
+    '{"type":"assistant","message":{"content":[{"type":"text","text":"working"}]}}',
+    '{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}}',
+    '{"type":"result","subtype":"success","is_error":false}',
+  ];
+  await host.writes(offer.turnId, 1, lines);
+  await host.says({
+    type: "TurnComplete",
+    turnId: offer.turnId,
+    lastLineSeq: lines.length,
+    completedAt: new Date(Date.now()).toISOString(),
+  });
+  await host.answersSnapshot(sessionId);
+  await stops(world, host, sessionId);
   host.quiet();
-  const prefixes = storedPrefixes(world, sessionId);
-  assert.equal(prefixes.length, 2, "the turn stored a transcript and a snapshot");
-  const stored = await storedKeys(world, prefixes);
+  const snapshots = snapshotPrefixes(world, sessionId);
+  assert.equal(snapshots.length, 1, "the turn stored a snapshot");
+  const storedSnapshots = await storedKeys(world, snapshots);
   assert.deepEqual(
     world.archiveSends.map((send) => send.delaySeconds),
     [43200],
@@ -56,11 +91,19 @@ test("a stopped session is archived twelve hours after it stops and nothing it s
 
   await world.tick(11 * HOUR_MS + 59 * MINUTE_MS);
   assert.equal((await world.session(sessionId)).state, "Stopped");
-  assert.deepEqual(await storedKeys(world, prefixes), stored);
+  assert.deepEqual(await storedKeys(world, snapshots), storedSnapshots);
 
   await world.tick(2 * MINUTE_MS);
   assert.equal((await world.session(sessionId)).state, "Archived");
-  assert.deepEqual(await storedKeys(world, prefixes), []);
+  assert.deepEqual(await storedKeys(world, snapshots), []);
+  const transcript = await transcriptRead(world, sessionId);
+  assert.equal(transcript.sessionState, "Archived");
+  assert.equal(transcript.cursor, lines.length);
+  assert.equal(transcript.finished, true);
+  assert.deepEqual(
+    transcript.lines.map(({ lineSeq, turnId, text }) => ({ lineSeq, turnId, text })),
+    lines.map((text, index) => ({ lineSeq: index + 1, turnId: offer.turnId, text })),
+  );
   assert.deepEqual(
     world.archiveDeliveries.map((delivery) => delivery.outcome),
     ["Acked"],
@@ -88,29 +131,31 @@ test("a session resumed, stopped again or deleted within the twelve hours is lef
   const resumed = await stoppedSession(world, host, "resume me");
   const restopped = await stoppedSession(world, host, "stop me twice");
   const deleted = await stoppedSession(world, host, "delete me");
-  const resumedPrefixes = storedPrefixes(world, resumed);
-  const restoppedPrefixes = storedPrefixes(world, restopped);
+  const restoppedSnapshots = snapshotPrefixes(world, restopped);
   await world.tick(30 * MINUTE_MS);
 
   await world.sendTurn(resumed, "keep working");
   const offer = host.takeOffer();
   await host.claims(offer);
   await host.finishes(offer);
+  const resumedSnapshots = snapshotPrefixes(world, resumed);
   await world.sendTurn(restopped, "work once more");
   const again = host.takeOffer();
   await host.claims(again);
   await host.finishes(again);
   await stops(world, host, restopped);
-  const restoppedLater = [...restoppedPrefixes, ...storedPrefixes(world, restopped)];
+  const restoppedLater = [...restoppedSnapshots, ...snapshotPrefixes(world, restopped)];
   await world.call("deleteSession", { tenantId: TENANT_ID, sessionId: deleted });
   host.quiet();
   await world.tick(690 * MINUTE_MS);
   await host.beats();
 
   assert.equal((await world.session(resumed)).state, "Idle");
-  assert.notDeepEqual(await storedKeys(world, resumedPrefixes), []);
+  assert.notDeepEqual(await storedKeys(world, resumedSnapshots), []);
+  assert.notDeepEqual(await storedKeys(world, [transcriptPrefix(resumed)]), []);
   assert.equal((await world.session(restopped)).state, "Stopped");
   assert.notDeepEqual(await storedKeys(world, restoppedLater), []);
+  assert.deepEqual(await storedKeys(world, [transcriptPrefix(deleted)]), []);
   assert.deepEqual(
     world.archiveDeliveries.map((delivery) => delivery.outcome),
     ["Acked", "Acked", "Acked"],
@@ -119,6 +164,11 @@ test("a session resumed, stopped again or deleted within the twelve hours is lef
   await world.tick(30 * MINUTE_MS);
   assert.equal((await world.session(restopped)).state, "Archived");
   assert.deepEqual(await storedKeys(world, restoppedLater), []);
+  const transcript = await transcriptRead(world, restopped);
+  assert.equal(transcript.sessionState, "Archived");
+  assert.equal(transcript.cursor, 2);
+  assert.equal(transcript.finished, true);
+  assert.equal(transcript.lines.length, 2);
 });
 
 const events = (world: World, sessionId: string): string[] =>
@@ -161,21 +211,27 @@ test("the twelve-hour archive appends SessionArchived, and a second delivery of 
   );
 });
 
-test("a session archived by hand at 30 minutes keeps its transcript until the twelve-hour mark, then has none", async (t) => {
+test("a session archived by hand at 30 minutes keeps its transcript past the twelve-hour mark", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
   const sessionId = await stoppedSession(world, host, "archive me by hand");
-  const transcript = `${TENANT_ID}/transcripts/${sessionId}/`;
   await world.tick(30 * MINUTE_MS);
   await world.call("archiveSession", { tenantId: TENANT_ID, sessionId, now: Date.now() });
   host.quiet();
 
   await world.tick(689 * MINUTE_MS);
-  assert.notDeepEqual(await storedKeys(world, [transcript]), []);
+  const before = await transcriptRead(world, sessionId);
+  assert.equal(before.sessionState, "Archived");
+  assert.equal(before.finished, true);
+  assert.equal(before.lines.length, 1);
 
   await world.tick(2 * MINUTE_MS);
-  assert.deepEqual(await storedKeys(world, [transcript]), []);
+  const after = await transcriptRead(world, sessionId);
+  assert.equal(after.sessionState, "Archived");
+  assert.equal(after.cursor, before.cursor);
+  assert.equal(after.finished, true);
+  assert.deepEqual(after.lines, before.lines);
 });
 
 test("an R2 delete that throws once leaves the session Archived and retries after 60 seconds, and the retry deletes the rest", async (t) => {
@@ -184,7 +240,7 @@ test("an R2 delete that throws once leaves the session Archived and retries afte
   const host = await world.hostOnline("host-1");
   const sessionId = await stoppedSession(world, host, "fail my first delete");
   host.quiet();
-  const prefixes = storedPrefixes(world, sessionId);
+  const snapshots = snapshotPrefixes(world, sessionId);
   const remove = t.mock.method(world.store, "delete");
   remove.mock.mockImplementationOnce(async () => {
     throw new Error("object storage refused the delete");
@@ -192,7 +248,7 @@ test("an R2 delete that throws once leaves the session Archived and retries afte
 
   await world.tick(12 * HOUR_MS + MINUTE_MS);
   assert.equal((await world.session(sessionId)).state, "Archived");
-  assert.notDeepEqual(await storedKeys(world, prefixes), []);
+  assert.notDeepEqual(await storedKeys(world, snapshots), []);
   assert.deepEqual(
     world.archiveDeliveries.map((delivery) => delivery.outcome),
     [{ retryDelaySeconds: 60 }],
@@ -200,7 +256,8 @@ test("an R2 delete that throws once leaves the session Archived and retries afte
 
   redelivers(world, world.archiveSends[0]?.body, 60);
   await world.tick(MINUTE_MS);
-  assert.deepEqual(await storedKeys(world, prefixes), []);
+  assert.deepEqual(await storedKeys(world, snapshots), []);
+  assert.equal((await transcriptRead(world, sessionId)).lines.length, 1);
   assert.deepEqual(world.archiveDeliveries.at(-1)?.outcome, "Acked");
 });
 
@@ -237,7 +294,7 @@ test("a stopped session holding a turn that waits for room is left alone after t
   await host.finishes(first);
   await host.dropsIdleBox(first);
   assert.equal((await world.session(sessionId)).state, "Stopped");
-  const prefixes = storedPrefixes(world, sessionId);
+  const snapshots = snapshotPrefixes(world, sessionId);
   host.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib });
   await world.settle();
   const held = await world.sendTurn(sessionId, "wait for a box");
@@ -248,7 +305,7 @@ test("a stopped session holding a turn that waits for room is left alone after t
 
   assert.equal((await world.turn(held.turnId)).state, "Offered");
   assert.equal((await world.session(sessionId)).state, "Stopped");
-  assert.notDeepEqual(await storedKeys(world, prefixes), []);
+  assert.notDeepEqual(await storedKeys(world, snapshots), []);
   assert.deepEqual(
     world.archiveDeliveries.map((delivery) => delivery.outcome),
     ["Acked"],
@@ -275,7 +332,7 @@ test("a stopped session holding a resend for a plan reset hours away is left alo
   assert.equal((await host.next("BoxTeardown")).boxId, first.boxId);
   await host.dropsIdleBox(first);
   assert.equal((await world.session(sessionId)).state, "Stopped");
-  const prefixes = storedPrefixes(world, sessionId);
+  const snapshots = snapshotPrefixes(world, sessionId);
   host.quiet();
 
   await world.tick(12 * HOUR_MS + MINUTE_MS);
@@ -283,7 +340,7 @@ test("a stopped session holding a resend for a plan reset hours away is left alo
   assert.equal((await world.session(sessionId)).state, "Stopped");
   const failed = await world.fetch(world.owner, "GET", `/v1/turns/${first.turnId}/failure`);
   assert.equal(TurnFailureSchema.parse(await failed.json()).resendAt, new Date(reset).toISOString());
-  assert.notDeepEqual(await storedKeys(world, prefixes), []);
+  assert.notDeepEqual(await storedKeys(world, snapshots), []);
   assert.deepEqual(
     world.archiveDeliveries.map((delivery) => delivery.outcome),
     ["Acked"],
