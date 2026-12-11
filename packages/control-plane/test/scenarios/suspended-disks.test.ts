@@ -47,15 +47,13 @@ const events = (world: World, sessionId: string): string[] =>
     .map((row) => row.event);
 
 const currentHost = (world: World): Promise<Host> =>
-  world.online(world.owner, "host-1", {
-    protocolVersion: ChannelProtocol.Version,
-    channelProtocolOldest: ChannelProtocol.Version,
-  });
+  world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
 
 test("BoxSuspended records the retained disk, BoxGone stops the session, and time never archives it", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await currentHost(world);
+  assert.equal(host.welcomedVersion(), 52);
   const { sessionId, boxId } = await idle(world, host, "retain my disk");
   const before = Date.now();
 
