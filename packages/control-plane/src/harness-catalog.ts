@@ -369,7 +369,12 @@ export const HARNESS_CATALOG: readonly HarnessCatalogEntry[] = HarnessCatalogEnt
         modelSupport: { kind: "ProviderChecked" },
       },
     ],
-    personaFilePaths: [".gemini/antigravity-cli/settings.json", ".gemini/config/mcp_config.json"],
+    personaFilePaths: [
+      ".gemini/antigravity-cli/settings.json",
+      ".gemini/config/mcp_config.json",
+      ".gemini/AGENTS.md",
+      ".gemini/GEMINI.md",
+    ],
     installRecipe: {
       kind: "Archive",
       archives: [

@@ -8,7 +8,6 @@ import {
 } from "@tumpel/schemas";
 import type { z } from "zod";
 import { decodeBase64, encodeBase64 } from "./channel/protocol.ts";
-import type { HarnessCatalogEntry } from "./harness-catalog.ts";
 import type { Problem } from "./http.ts";
 import { type SignerEnv, signerOf } from "./presign.ts";
 
@@ -71,14 +70,16 @@ const decoded = async (write: PersonaFileWrite): Promise<CheckedFile | null> => 
   return { path: write.path, digest: await sha256Hex(bytes), sizeBytes: bytes.byteLength, bytes };
 };
 
-export const checkFiles = async (
-  entry: HarnessCatalogEntry,
-  writes: readonly PersonaFileWrite[],
-  operation: string,
-): Promise<Checked> => {
+export const checkFiles = async (writes: readonly PersonaFileWrite[], operation: string): Promise<Checked> => {
   const seen = new Set<string>();
-  const accepted = entry.personaFilePaths;
   for (const write of writes) {
+    if (write.path.split("/").some((segment) => segment === "" || segment === "." || segment === "..")) {
+      return refused(
+        "Invalid persona file path",
+        `${operation} gives a persona file at ${write.path}, which is not a relative path under the harness home directory`,
+        "Use a relative path under the harness home directory with no empty, . or .. segments",
+      );
+    }
     if (seen.has(write.path)) {
       return refused(
         "Repeated persona file",
@@ -87,15 +88,6 @@ export const checkFiles = async (
       );
     }
     seen.add(write.path);
-    if (!accepted.includes(write.path)) {
-      return refused(
-        "Path not read by the harness",
-        accepted.length === 0
-          ? `${operation} gives ${entry.harness} a file at ${write.path}, and ${entry.harness} ${entry.harnessVersion} reads no persona files`
-          : `${operation} gives ${entry.harness} a file at ${write.path}, which ${entry.harness} ${entry.harnessVersion} does not read; it accepts ${accepted.join(", ")}`,
-        "Put the file at one of the accepted paths, relative to the harness home, or leave it out",
-      );
-    }
   }
   const files: CheckedFile[] = [];
   for (const write of writes) {

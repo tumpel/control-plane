@@ -35,7 +35,7 @@ export const personaFiles = async (
       }),
     };
   }
-  const checked = await checkFiles(entry, check.files, operation);
+  const checked = await checkFiles(check.files, operation);
   if (!checked.ok) return { ok: false, response: problem(422, checked.problem) };
   const stored = await storeFiles(env.STORE, tenantId, checked.files, operation);
   if (!stored.ok) return { ok: false, response: problem(422, stored.problem) };
