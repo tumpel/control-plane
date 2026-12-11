@@ -337,7 +337,7 @@ test("a Cron edit cannot pin its delivered due, and an older replay preserves th
 
   await world.tick(MINUTE);
   assert.equal(await world.alarmStep(), true);
-  assert.equal(host.takeOffer().prompt, "run after the edit");
+  assert.equal((await host.next("TurnOffer")).prompt, "run after the edit");
   const { trigger: secondRun } = GetTriggerResultSchema.parse(
     await world.call("getTrigger", { tenantId: TENANT_ID, triggerId: created.trigger.triggerId }),
   );
@@ -421,7 +421,7 @@ test("an older targeted Cron replay sends nothing and preserves the newer last r
 });
 
 test("a trigger that changes source during an earlier fire does not abort the alarm", async (t) => {
-  const world = await World.open();
+  const world = await World.open({ start: Date.parse("2026-11-21T12:00:00Z") });
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
   const personaId = await mcpPersona(world);
@@ -469,15 +469,21 @@ test("a trigger that changes source during an earlier fire does not abort the al
   const held = world.releases.holdsGet("current.json");
   await world.tick(2 * MINUTE);
   const firing = world.alarmStep();
-  await held.reached;
-  const edited = await world.fetch(
-    world.owner,
-    "PATCH",
-    `/v1/triggers/${second.trigger.triggerId}`,
-    JSON.stringify({ source: { kind: "GitHub", event: "status", conditions: [] } }),
-  );
-  held.release();
-  assert.equal(edited.status, 200, await edited.clone().text());
+  try {
+    const finishedEarly = await Promise.race([held.reached.then(() => null), firing]);
+    if (finishedEarly !== null) {
+      assert.fail(`the alarm finished (${String(finishedEarly)}) before reading current.json`);
+    }
+    const edited = await world.fetch(
+      world.owner,
+      "PATCH",
+      `/v1/triggers/${second.trigger.triggerId}`,
+      JSON.stringify({ source: { kind: "GitHub", event: "status", conditions: [] } }),
+    );
+    assert.equal(edited.status, 200, await edited.clone().text());
+  } finally {
+    held.release();
+  }
   assert.equal(await firing, true);
   assert.equal((await host.next("TurnOffer")).prompt, "the first scheduled start");
   assert.equal(host.holds("TurnOffer"), false);
