@@ -766,6 +766,16 @@ export const subscriptionActives = sqliteTable("subscription_actives", {
     .references((): AnySQLiteColumn => subscriptions.subscriptionId, { onDelete: "cascade" }),
 });
 
+export const subscriptionCreditExhaustedPauses = sqliteTable("subscription_credit_exhausted_pauses", {
+  subscriptionId: text("subscription_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => subscriptions.subscriptionId, { onDelete: "cascade" }),
+  turnId: text("turn_id")
+    .notNull()
+    .references((): AnySQLiteColumn => turns.turnId, { onDelete: "cascade" }),
+  pausedAt: text("paused_at").notNull(),
+});
+
 export const subscriptionCrewFailingPauses = sqliteTable("subscription_crew_failing_pauses", {
   subscriptionId: text("subscription_id")
     .primaryKey()
