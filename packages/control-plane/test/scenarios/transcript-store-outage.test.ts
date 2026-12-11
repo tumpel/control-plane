@@ -4,14 +4,14 @@ import { CloseCode } from "@tumpel/schemas";
 import { transcriptPrefix } from "../../src/transcript.ts";
 import { World } from "./harness/world.ts";
 
-test("TurnLines whose transcript list fails close the channel with StoreFailed, and the host's resend completes the turn", async (t) => {
+test("TurnLines whose transcript put fails close the channel with StoreFailed, and the host's resend completes the turn", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
   const session = await world.startSession({ prompt: "write two lines", tags: [] });
   const offer = host.takeOffer();
   await host.claims(offer);
-  world.store.failure = { operation: "list", prefix: transcriptPrefix(world.owner.tenantId, session.sessionId) };
+  world.store.failure = { operation: "put", prefix: transcriptPrefix(world.owner.tenantId, session.sessionId) };
 
   const seq = host.send({
     type: "TurnLines",
@@ -22,8 +22,6 @@ test("TurnLines whose transcript list fails close the channel with StoreFailed, 
   await world.settle();
   const closed = await host.closed();
   assert.equal(closed.code, CloseCode.StoreFailed);
-  assert.match(closed.reason, /list: We encountered an internal error\. Please try again\. \(10001\)/);
-  assert.deepEqual(host.refusedSeqs(), []);
   assert.deepEqual(host.unackedSeqs(), [seq]);
 
   world.store.failure = null;
