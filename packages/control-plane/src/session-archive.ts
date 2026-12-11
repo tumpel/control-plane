@@ -2,7 +2,6 @@ import { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import type { Env } from "./index";
 
-export const ARCHIVE_DELAY_SECONDS = 43200;
 const QUEUE_BATCH_LIMIT = 100;
 
 export const SessionArchiveMessageSchema = z.object({
@@ -15,10 +14,11 @@ export type SessionArchiveMessage = z.infer<typeof SessionArchiveMessageSchema>;
 export const sendArchives = async (
   queue: Queue<SessionArchiveMessage>,
   bodies: SessionArchiveMessage[],
+  delaySeconds: number,
 ): Promise<void> => {
   for (let at = 0; at < bodies.length; at += QUEUE_BATCH_LIMIT) {
     const messages = bodies.slice(at, at + QUEUE_BATCH_LIMIT).map((body) => ({ body }));
-    await queue.sendBatch(messages, { delaySeconds: ARCHIVE_DELAY_SECONDS });
+    await queue.sendBatch(messages, { delaySeconds });
   }
 };
 

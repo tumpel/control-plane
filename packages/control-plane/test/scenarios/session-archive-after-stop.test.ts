@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { ChannelProtocol, TurnFailureSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
-import { type Host, TENANT_ID, UNMETERED, World } from "./harness/world.ts";
+import { type Host, SETTINGS, TENANT_ID, UNMETERED, World } from "./harness/world.ts";
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
@@ -64,6 +64,20 @@ test("a stopped session is archived twelve hours after it stops and nothing it s
   assert.deepEqual(
     world.archiveDeliveries.map((delivery) => delivery.outcome),
     ["Acked"],
+  );
+});
+
+test("the session archive delay comes from the control plane settings", async (t) => {
+  const world = await World.open({
+    vars: { TUMPEL_SETTINGS: { ...SETTINGS, sessionArchiveDelaySeconds: 60 } },
+  });
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  await stoppedSession(world, host, "archive on the configured delay");
+
+  assert.deepEqual(
+    world.archiveSends.map((send) => send.delaySeconds),
+    [60],
   );
 });
 
