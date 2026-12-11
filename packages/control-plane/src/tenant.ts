@@ -64,8 +64,8 @@ import {
   type UnreadableSecretSet,
 } from "./secret-members.ts";
 import { type SessionArchiveMessage, sendArchives } from "./session-archive.ts";
-import { settingsOf } from "./settings.ts";
 import { checkStart, refusalCode, sendFailure, startRefusal, stranded, unplaced } from "./sessions.ts";
+import { settingsOf } from "./settings.ts";
 import {
   recordSupervisorUpdate,
   type SupervisorUpdateMessage,
