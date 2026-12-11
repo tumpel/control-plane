@@ -64,6 +64,7 @@ import {
   type UnreadableSecretSet,
 } from "./secret-members.ts";
 import { type SessionArchiveMessage, sendArchives } from "./session-archive.ts";
+import { settingsOf } from "./settings.ts";
 import { checkStart, refusalCode, sendFailure, startRefusal, stranded, unplaced } from "./sessions.ts";
 import {
   recordSupervisorUpdate,
@@ -553,7 +554,7 @@ export class Tenant extends TenantRecallWebhooks {
     this.wakeWebhooks();
     this.ctx.waitUntil(this.deliverPushes(tenantId));
     const stopped = this.stoppedSessions.splice(0).map((session) => ({ tenantId, ...session }));
-    await sendArchives(this.env.SESSION_ARCHIVE, stopped);
+    await sendArchives(this.env.SESSION_ARCHIVE, stopped, settingsOf(this.env).sessionArchiveDelaySeconds);
   }
 
   private tenantName(): string {
