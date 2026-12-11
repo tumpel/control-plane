@@ -319,7 +319,7 @@ test("a Cron edit cannot pin its delivered due, and an older replay preserves th
   );
   await held.reached;
   mock.timers.tick(MINUTE);
-  assert.equal(await world.alarmStep(), true);
+  assert.equal(await world.alarmFire(), true);
   held.release();
   const edited = await editing;
   assert.equal(edited.status, 200, await edited.clone().text());
