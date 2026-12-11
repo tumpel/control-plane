@@ -282,10 +282,8 @@ test("a subscription survives SessionArchived and delivers to the archived sessi
   assert.equal((await world.session(foreman.sessionId)).state, "Idle");
   assert.equal(
     Number(
-      world
-        .tenantSql()
-        .exec("SELECT COUNT(*) AS held FROM triggers WHERE trigger_id = ?", trigger.triggerId)
-        .one().held,
+      world.tenantSql().exec("SELECT COUNT(*) AS held FROM triggers WHERE trigger_id = ?", trigger.triggerId).one()
+        .held,
     ),
     0,
   );
@@ -341,10 +339,8 @@ test("a targeted trigger wakes a Suspended session on the host holding its retai
   assert.equal((await world.session(foreman.sessionId)).state, "Idle");
   assert.equal(
     Number(
-      world
-        .tenantSql()
-        .exec("SELECT COUNT(*) AS held FROM triggers WHERE trigger_id = ?", trigger.triggerId)
-        .one().held,
+      world.tenantSql().exec("SELECT COUNT(*) AS held FROM triggers WHERE trigger_id = ?", trigger.triggerId).one()
+        .held,
     ),
     0,
   );
