@@ -2,7 +2,8 @@ import type { DurableObjectStorage } from "@cloudflare/workers-types/index.ts";
 import { lt, ne } from "drizzle-orm";
 import { durableDb } from "./db/client.ts";
 import { snapshotDeletions, triggerScheduleDues, turnResends } from "./db/tenant-schema.ts";
-import { MAX_DELETION_SEND_ATTEMPTS } from "./session-archive.ts";
+
+export const MAX_DELETION_SEND_ATTEMPTS = 10;
 
 type AlarmStorage = Pick<DurableObjectStorage, "sql" | "transactionSync" | "getAlarm" | "setAlarm" | "deleteAlarm">;
 

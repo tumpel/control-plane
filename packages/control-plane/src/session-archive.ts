@@ -4,9 +4,9 @@ import { errorOf } from "./backoff.ts";
 import { durableDb } from "./db/client.ts";
 import { snapshotDeletions } from "./db/tenant-schema.ts";
 import type { Env } from "./index";
+import { MAX_DELETION_SEND_ATTEMPTS } from "./tenant-alarm.ts";
 
 const QUEUE_BATCH_LIMIT = 100;
-export const MAX_DELETION_SEND_ATTEMPTS = 10;
 const RETRY_BASE_MS = 60_000;
 
 export const SnapshotDeletionMessageSchema = z.object({
