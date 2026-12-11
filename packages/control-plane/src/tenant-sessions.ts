@@ -3836,12 +3836,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return { kind: "Stopping", session: this.presentSession(tenantId, sessionId) };
   }
 
-  protected async archiveSession(
-    tenantId: string,
-    sessionId: string,
-    now: number,
-    diskGone = false,
-  ): Promise<Archive> {
+  protected async archiveSession(tenantId: string, sessionId: string, now: number, diskGone = false): Promise<Archive> {
     const session = this.sessionRow(sessionId);
     if (session === null) return this.dropQueuedStart(tenantId, sessionId, "Archived", now);
     if (!["Idle", "Suspended", "Stopped", "Failed", "Archived"].includes(session.state)) {

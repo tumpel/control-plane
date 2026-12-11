@@ -70,7 +70,10 @@ test("BoxSuspended records the retained disk, BoxGone stops the session, and tim
       disk_bytes: number;
       retained_at: number;
       last_used_at: number;
-    }>("SELECT session_id, box_id, disk_bytes, retained_at, last_used_at FROM suspended_disks WHERE session_id = ?", sessionId)
+    }>(
+      "SELECT session_id, box_id, disk_bytes, retained_at, last_used_at FROM suspended_disks WHERE session_id = ?",
+      sessionId,
+    )
     .toArray();
   assert.equal(retained.length, 1);
   const disk = retained[0];
@@ -80,12 +83,18 @@ test("BoxSuspended records the retained disk, BoxGone stops the session, and tim
   assert.equal(disk.disk_bytes, 4_294_967_296);
   assert.ok(disk.retained_at >= before && disk.retained_at <= Date.now());
   assert.equal(disk.last_used_at, disk.retained_at);
-  assert.deepEqual(events(world, sessionId).filter((event) => event === "SessionSuspended"), ["SessionSuspended"]);
+  assert.deepEqual(
+    events(world, sessionId).filter((event) => event === "SessionSuspended"),
+    ["SessionSuspended"],
+  );
 
   await host.says({ type: "BoxGone", sessionId, boxId });
 
   assert.equal((await readSession(world, sessionId)).state, "Stopped");
-  assert.deepEqual(world.tenantSql().exec("SELECT * FROM suspended_disks WHERE session_id = ?", sessionId).toArray(), []);
+  assert.deepEqual(
+    world.tenantSql().exec("SELECT * FROM suspended_disks WHERE session_id = ?", sessionId).toArray(),
+    [],
+  );
   assert.deepEqual(world.deletionSends, []);
   host.quiet();
 
@@ -113,8 +122,14 @@ test("SuspendedDiskEvicted archives and acks before queued snapshot deletion", a
   await world.settle();
 
   assert.equal((await readSession(world, sessionId)).state, "Archived");
-  assert.deepEqual(world.tenantSql().exec("SELECT * FROM suspended_disks WHERE session_id = ?", sessionId).toArray(), []);
-  assert.deepEqual(events(world, sessionId).filter((event) => event === "SessionArchived"), ["SessionArchived"]);
+  assert.deepEqual(
+    world.tenantSql().exec("SELECT * FROM suspended_disks WHERE session_id = ?", sessionId).toArray(),
+    [],
+  );
+  assert.deepEqual(
+    events(world, sessionId).filter((event) => event === "SessionArchived"),
+    ["SessionArchived"],
+  );
   assert.equal(world.deletionSends.length, 1);
   assert.deepEqual(world.deletionDeliveries, []);
   assert.notEqual(await world.store.head(storageKey), null, "the frame ack preceded object storage deletion");
@@ -143,7 +158,10 @@ test("explicit archive of a suspended session queues deletion instead of waiting
 
   assert.equal(response.status, 200, await response.clone().text());
   assert.equal(SessionSchema.parse(await response.json()).state, "Archived");
-  assert.deepEqual(world.tenantSql().exec("SELECT * FROM suspended_disks WHERE session_id = ?", sessionId).toArray(), []);
+  assert.deepEqual(
+    world.tenantSql().exec("SELECT * FROM suspended_disks WHERE session_id = ?", sessionId).toArray(),
+    [],
+  );
   assert.equal(world.deletionSends.length, 1);
   assert.deepEqual(world.deletionDeliveries, []);
   assert.notEqual(await world.store.head(storageKey), null, "the API response preceded object storage deletion");
