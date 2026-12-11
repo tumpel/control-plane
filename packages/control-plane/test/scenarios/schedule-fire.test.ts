@@ -317,11 +317,20 @@ test("a Cron edit cannot pin its delivered due, and an older replay preserves th
       prompt: "run after the edit",
     }),
   );
-  await held.reached;
-  mock.timers.tick(MINUTE);
-  assert.equal(await world.alarmFire(), true);
-  held.release();
+  try {
+    await Promise.race([
+      held.reached,
+      editing.then((response) =>
+        assert.fail(`the trigger edit answered ${response.status} before reading persona secret keys`),
+      ),
+    ]);
+    mock.timers.tick(MINUTE);
+    assert.equal(await world.alarmFire(), true);
+  } finally {
+    held.release();
+  }
   const edited = await editing;
+  await world.settle();
   assert.equal(edited.status, 200, await edited.clone().text());
   assert.equal(host.takeOffer().prompt, "run before the edit");
   const editedSource = ScheduleTriggerSourceSchema.parse(TriggerSchema.parse(await edited.json()).source);
