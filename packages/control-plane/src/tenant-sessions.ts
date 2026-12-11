@@ -319,6 +319,7 @@ type UnheldTurnRow = {
 
 type SessionRow = {
   session_id: string;
+  name: string | null;
   principal_id: string;
   host_id: string;
   box_id: string;
@@ -338,7 +339,6 @@ type SessionRow = {
 };
 
 type SessionViewRow = SessionRow & {
-  name: string | null;
   last_turn_id: string;
   last_turn_host_id: string;
   last_turn_box_id: string;
@@ -545,7 +545,7 @@ type SnapshotRequestRow = {
 };
 
 const SESSION_SELECT =
-  "SELECT session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state, last_line_seq, endpoint, COALESCE((SELECT box_memory_mib FROM session_box_memory WHERE session_box_memory.session_id = sessions.session_id), box_memory_mib) AS box_memory_mib, box_disk_mib, COALESCE((SELECT box_retention FROM session_box_retention WHERE session_box_retention.session_id = sessions.session_id), 'Auto') AS box_retention, created_at, updated_at FROM sessions";
+  "SELECT session_id, name, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state, last_line_seq, endpoint, COALESCE((SELECT box_memory_mib FROM session_box_memory WHERE session_box_memory.session_id = sessions.session_id), box_memory_mib) AS box_memory_mib, box_disk_mib, COALESCE((SELECT box_retention FROM session_box_retention WHERE session_box_retention.session_id = sessions.session_id), 'Auto') AS box_retention, created_at, updated_at FROM sessions";
 const TURN_SELECT = `SELECT * FROM (
   SELECT turn_id, turns.session_id, host_id, box_id, prompt, (SELECT goal FROM turn_goals WHERE turn_goals.turn_id = turns.turn_id) AS goal, (SELECT warning FROM turn_warnings WHERE turn_warnings.turn_id = turns.turn_id) AS warning, state, offer_sent, line_count, turns.created_at, updated_at, reason, detail, failed_at
   FROM turns LEFT JOIN turn_failures USING (turn_id)
@@ -800,6 +800,7 @@ type QueuedRead = { session: Session; turns: Turn[] };
 
 const startRow = (sessionId: string, start: AdmittedStart, hostId: string, boxId: string, now: number): SessionRow => ({
   session_id: sessionId,
+  name: null,
   principal_id: start.input.principalId,
   host_id: hostId,
   box_id: boxId,
@@ -4632,6 +4633,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .get();
     if (spine !== undefined) variables.push({ name: "RECALL_SPINE_ITEM", value: spine.spineItem });
     variables.push({ name: "RECALL_PROVIDER_SESSION_ID", value: session.session_id });
+    if (recall !== undefined) {
+      const hostName = guest.host.name.trim();
+      const sessionName = session.name?.trim();
+      if (hostName) variables.push({ name: "RECALL_HOST", value: hostName });
+      if (sessionName) variables.push({ name: "RECALL_SESSION_NAME", value: sessionName });
+    }
     const repositoryHolder = union.members.find(({ row }) => row.name === REPOSITORY_TOKEN && row.kind === "Variable");
     const identity = await this.commitIdentityOf(
       minted,
