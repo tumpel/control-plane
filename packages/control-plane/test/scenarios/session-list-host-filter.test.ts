@@ -47,9 +47,10 @@ test("session list filters live sessions by the host that session get reports", 
     const read = SessionSchema.parse(await tool("tumpel_session_get", { sessionId }));
     assert.ok("hostId" in read);
     assert.equal(read.hostId, host.hostId);
-    const listed = SessionSchema.array().parse(
-      await tool("tumpel_session_list", { hostId: host.hostId, limit: 50 }),
+    const listed = SessionSchema.array().parse(await tool("tumpel_session_list", { hostId: host.hostId, limit: 50 }));
+    assert.deepEqual(
+      listed.map(({ sessionId: listedId }) => listedId),
+      [sessionId],
     );
-    assert.deepEqual(listed.map(({ sessionId: listedId }) => listedId), [sessionId]);
   }
 });
