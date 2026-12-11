@@ -330,5 +330,5 @@ test("config apply projects only written webhook routes and drops converted rout
     .prepare("SELECT event, updated_at FROM trigger_routes WHERE trigger_id = ?")
     .bind(morning.triggerId)
     .first();
-  assert.deepEqual(keptRoute, { event: "push", updated_at: liveGitHub.updatedAt });
+  assert.deepEqual(JSON.parse(JSON.stringify(keptRoute)), { event: "push", updated_at: liveGitHub.updatedAt });
 });
