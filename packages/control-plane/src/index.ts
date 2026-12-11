@@ -1361,7 +1361,8 @@ const handleEnrol = async (request: Request, _url: URL, env: Env): Promise<Respo
 const handleListHosts = async (request: Request, _url: URL, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
-  return json(await hostReads(env, caller.tenantId, await listHosts(env, caller.tenantId)));
+  const hosts = (await listHosts(env, caller.tenantId)).map(({ antigravityGuest: _, ...host }) => host);
+  return json(await hostReads(env, caller.tenantId, hosts));
 };
 
 const handleListHostUsage = async (request: Request, _url: URL, env: Env): Promise<Response> => {

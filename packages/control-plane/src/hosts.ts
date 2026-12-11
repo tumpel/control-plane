@@ -248,18 +248,12 @@ export const supportsAntigravityGuest = async (db: D1Database, hostId: string): 
 
 export const listHosts = async (env: Pick<Env, "DB">, tenantId: string) => {
   const rows = await centralDb(env.DB)
-    .select({
-      host: hostsTable,
-      antigravityGuest: sql<number>`EXISTS (SELECT 1 FROM ${hostGuestProtocols}
-        WHERE ${hostGuestProtocols.hostId} = ${hostsTable.hostId} AND ${antigravityGuestRange})`,
-    })
+    .select({ host: hostsTable, guest: hostGuestProtocols.guestProtocolVersion })
     .from(hostsTable)
+    .leftJoin(hostGuestProtocols, and(eq(hostGuestProtocols.hostId, hostsTable.hostId), antigravityGuestRange))
     .where(eq(hostsTable.tenantId, tenantId))
     .orderBy(hostsTable.createdAt);
-  return rows.map(({ host, antigravityGuest }) => ({
-    ...toHost(host),
-    antigravityGuest: antigravityGuest === 1,
-  }));
+  return rows.map(({ host, guest }) => ({ ...toHost(host), antigravityGuest: guest !== null }));
 };
 
 const stateOf = (host: HostEntry, usage: { present: boolean } | undefined): HostEntry["state"] => {
