@@ -1,15 +1,23 @@
-import { type ListEventsInputSchema, type ListEventsResultSchema, TenantEventSchema } from "@tumpel/schemas";
+import type { SqlStorage } from "@cloudflare/workers-types/index.ts";
+import {
+  type FollowEventsResultSchema,
+  type ListEventsInputSchema,
+  type ListEventsResultSchema,
+  TenantEventSchema,
+} from "@tumpel/schemas";
 import type { z } from "zod";
+import { storedEvent } from "./bounded-detail.ts";
 
 type TenantEvent = z.infer<typeof TenantEventSchema>;
 
 type Envelope = "eventId" | "tenantId" | "createdAt";
 export type NewTenantEvent = TenantEvent extends infer E ? (E extends TenantEvent ? Omit<E, Envelope> : never) : never;
-type ListEventsInput = z.infer<typeof ListEventsInputSchema>;
-type Listed = z.infer<typeof ListEventsResultSchema>["listed"];
+export type ListEventsInput = z.infer<typeof ListEventsInputSchema>;
+export type Listed = z.infer<typeof ListEventsResultSchema>["listed"];
+type EventCursor = z.infer<typeof FollowEventsResultSchema>;
 
 export const EVENT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
-const PAGE_SIZE = 100;
+export const PAGE_SIZE = 100;
 
 export const appendEvent = (sql: SqlStorage, event: NewTenantEvent, now: number): number => {
   const [row] = sql
@@ -21,7 +29,13 @@ export const appendEvent = (sql: SqlStorage, event: NewTenantEvent, now: number)
     .toArray();
   if (row === undefined) throw new Error(`the events table returned no id for a ${event.event} event`);
   if ("sessionId" in event) {
-    sql.exec("INSERT INTO event_sessions (event_id, session_id) VALUES (?, ?)", row.event_id, event.sessionId);
+    sql.exec(
+      `INSERT INTO event_sessions (event_id, session_id, tags) VALUES (?1, ?2, COALESCE(
+        (SELECT json_extract(input, '$.tags') FROM queued_starts WHERE session_id = ?2),
+        (SELECT json_group_array(tag) FROM session_tags WHERE session_id = ?2)))`,
+      row.event_id,
+      event.sessionId,
+    );
   }
   sql.exec("DELETE FROM events WHERE created_at < ?", now - EVENT_RETENTION_MS);
   return row.event_id;
@@ -33,19 +47,22 @@ export const endOfLog = (sql: SqlStorage): number =>
 export const oldestKept = (sql: SqlStorage, end: number): number =>
   sql.exec<{ oldest: number | null }>("SELECT MIN(event_id) AS oldest FROM events").one().oldest ?? end + 1;
 
+export const eventCursor = (sql: SqlStorage, afterEventId: number | null): EventCursor => {
+  const lastEventId = endOfLog(sql);
+  if (afterEventId !== null) {
+    const oldestEventId = oldestKept(sql, lastEventId);
+    if (afterEventId < oldestEventId - 1) return { kind: "CursorExpired", oldestEventId, lastEventId };
+  }
+  return { kind: "Followed", lastEventId };
+};
+
 type EventRow = { event_id: number; payload: string; created_at: number };
 
 export const listEvents = (sql: SqlStorage, input: ListEventsInput): Listed => {
-  if (input.waitSeconds !== 0) {
-    throw new Error(
-      `listEvents got waitSeconds ${input.waitSeconds}; the tenant Durable Object never waits, the Worker waits on the event channel`,
-    );
-  }
-  const end = endOfLog(sql);
   const after = input.afterEventId;
-  if (after === null) return { kind: "Read", page: { events: [], lastEventId: end } };
-  const oldest = oldestKept(sql, end);
-  if (after < oldest - 1) return { kind: "CursorExpired", oldestEventId: oldest };
+  const cursor = eventCursor(sql, after);
+  if (cursor.kind === "CursorExpired") return { kind: "CursorExpired", oldestEventId: cursor.oldestEventId };
+  if (after === null) return { kind: "Read", page: { events: [], lastEventId: cursor.lastEventId } };
   const rows = sql
     .exec<EventRow>(
       `SELECT events.event_id, events.payload, events.created_at FROM events
@@ -65,13 +82,14 @@ export const listEvents = (sql: SqlStorage, input: ListEventsInput): Listed => {
     .toArray();
   const events = rows.map((row) =>
     TenantEventSchema.parse({
-      ...JSON.parse(row.payload),
+      ...storedEvent(row.payload),
       eventId: row.event_id,
       tenantId: input.tenantId,
       createdAt: row.created_at,
     }),
   );
   const last = rows.at(-1);
-  const lastEventId = rows.length === PAGE_SIZE && last !== undefined ? last.event_id : Math.max(end, after);
+  const lastEventId =
+    rows.length === PAGE_SIZE && last !== undefined ? last.event_id : Math.max(cursor.lastEventId, after);
   return { kind: "Read", page: { events, lastEventId } };
 };

@@ -1,44 +1,68 @@
 import {
+  type BoxHoldSchema,
+  type BoxHoldTurnSchema,
   ControlEnvelopeSchema,
   type ControlFrameSchema,
   HelloSchema,
+  type HostDiskFreeSchema,
   HostEnvelopeSchema,
   HostFrameSchema,
   HostHeartbeatSchema,
+  type HostReportedHealthSchema,
   type HostUsageSchema,
+  type MetricBatchSchema,
 } from "@tumpel/schemas";
 import { z } from "zod";
 
 export const CHANNEL_PATH = /^\/v1\/hosts\/([^/]+)\/channel$/;
 
-export const HelloVersionSchema = HelloSchema.pick({ type: true, protocolVersion: true });
+export const HelloVersionSchema = HelloSchema.pick({ type: true, protocolVersion: true, channelProtocolOldest: true });
 export { ControlEnvelopeSchema, HostEnvelopeSchema };
 
-export const HELD_SESSIONS_VERSION = 22;
-export const HostEnvelopeBeforeHeldSessionsSchema = z.discriminatedUnion("type", [
-  HelloSchema,
-  HostHeartbeatSchema.omit({ heldSessionIds: true }),
+export const DISK_FREE_CHANNEL_PROTOCOL = 44;
+export const SIZED_SETUP_CHANNEL_PROTOCOL = 45;
+export const TOOLS_CHANNEL_PROTOCOL = 49;
+export const ANTIGRAVITY_CHANNEL_PROTOCOL = 50;
+export const ANTIGRAVITY_GUEST_PROTOCOL = 17;
+export const CHANNEL_PROTOCOL_NEWEST = 50;
+const DISK_FREE = { diskAvailableMib: true, diskFloorMib: true } as const;
+export const HostEnvelopeBeforeDiskFreeSchema = z.discriminatedUnion("type", [
+  HelloSchema.omit(DISK_FREE),
+  HostHeartbeatSchema.omit(DISK_FREE),
   HostFrameSchema,
 ]);
 
-export type HostEnvelope = z.infer<typeof HostEnvelopeSchema>;
-export type ControlEnvelope = z.infer<typeof ControlEnvelopeSchema>;
+export type HostEnvelope = z.infer<typeof HostEnvelopeSchema> | z.infer<typeof HostEnvelopeBeforeDiskFreeSchema>;
+type CurrentEnvelope = z.infer<typeof ControlEnvelopeSchema>;
+export type ControlEnvelope = Exclude<CurrentEnvelope, { type: "Frame" }> | Frame<SpokenMessage>;
+export type BoxHold = z.infer<typeof BoxHoldSchema>;
+export type BoxHoldTurn = z.infer<typeof BoxHoldTurnSchema>;
 export type Hello = Extract<HostEnvelope, { type: "Hello" }>;
 export type HostHeartbeat = Extract<HostEnvelope, { type: "Heartbeat" }>;
-export const reportsHeldSessions = (heartbeat: Omit<HostHeartbeat, "heldSessionIds">): heartbeat is HostHeartbeat =>
-  "heldSessionIds" in heartbeat;
-export type HostUsage = z.infer<typeof HostUsageSchema>;
+
+export type ReportedUsage = z.infer<typeof HostUsageSchema>;
+export type HostDiskFree = z.infer<typeof HostDiskFreeSchema>;
+
+export const diskFreeOf = (report: Hello | HostHeartbeat): HostDiskFree =>
+  "diskAvailableMib" in report
+    ? { state: "Reported", diskAvailableMib: report.diskAvailableMib, diskFloorMib: report.diskFloorMib }
+    : { state: "NotReported" };
+export type MetricBatch = z.infer<typeof MetricBatchSchema>;
+export type HostReportedHealth = z.infer<typeof HostReportedHealthSchema>;
 export type HostFrame = z.infer<typeof HostFrameSchema>;
 export type ControlFrame = z.infer<typeof ControlFrameSchema>;
 export type HostMessage = HostFrame["message"];
 export type ControlMessage = ControlFrame["message"];
-export type TelemetryBatch = Extract<HostMessage, { type: "TelemetryBatch" }>;
+export type BoxOrder = Extract<ControlMessage, { type: "SnapshotRequest" | "TurnCancel" | "BoxTeardown" }>;
+export type TurnLines = Extract<HostMessage, { type: "TurnLines" }>;
 export type TurnOffer = Extract<ControlMessage, { type: "TurnOffer" }>;
+export type OfferBeforeTools = Omit<TurnOffer, "tools">;
+export type SpokenMessage = ControlMessage | OfferBeforeTools;
 export type DispatchGrant = TurnOffer["credential"];
 export type SnapshotDownload = TurnOffer["snapshots"][number];
 export type OfferParts = Pick<
   TurnOffer,
-  "credential" | "lastLineSeq" | "snapshots" | "personaFiles" | "image" | "gitAuthorName" | "gitAuthorEmail"
+  "credential" | "lastLineSeq" | "snapshots" | "personaFiles" | "tools" | "image" | "gitAuthorName" | "gitAuthorEmail"
 >;
 export type PersonaFileDownload = TurnOffer["personaFiles"][number];
 export type DispatchConnector = TurnOffer["credential"]["connectors"][number];
@@ -71,7 +95,6 @@ export interface Frame<M> {
 }
 
 export interface Ledger<M> {
-  received: number;
   sent: number;
   unacked: Frame<M>[];
 }
@@ -81,7 +104,7 @@ export interface LedgerStore<M> {
   save(ledger: Ledger<M>): void;
 }
 
-export const emptyLedger = <M>(): Ledger<M> => ({ received: 0, sent: 0, unacked: [] });
+export const emptyLedger = <M>(): Ledger<M> => ({ sent: 0, unacked: [] });
 
 const HELLO_CONTEXT = "tumpel-channel-hello-v1";
 
@@ -98,37 +121,32 @@ export const helloBytes = (nonce: string, hostId: string): Uint8Array<ArrayBuffe
   return bytes;
 };
 
-export const sequence = <M>(ledger: Ledger<M>, message: M): { ledger: Ledger<M>; frame: Frame<M> } => {
-  const frame: Frame<M> = { type: "Frame", seq: ledger.sent + 1, ack: ledger.received, message };
+export const sequence = <M>(ledger: Ledger<M>, message: M, ack: number): { ledger: Ledger<M>; frame: Frame<M> } => {
+  const frame: Frame<M> = { type: "Frame", seq: ledger.sent + 1, ack, message };
   return { ledger: { ...ledger, sent: frame.seq, unacked: [...ledger.unacked, frame] }, frame };
 };
 
-export type Accepted<Own, Theirs> =
-  | { kind: "Accepted"; ledger: Ledger<Own>; message: Theirs }
-  | { kind: "Duplicate" }
-  | { kind: "Gap"; expected: number; got: number };
+export type Arrival = { kind: "Next" } | { kind: "Duplicate" } | { kind: "Gap"; expected: number; got: number };
 
-export const accept = <Own, Theirs>(ledger: Ledger<Own>, frame: Frame<Theirs>): Accepted<Own, Theirs> => {
-  if (frame.seq <= ledger.received) return { kind: "Duplicate" };
-  if (frame.seq !== ledger.received + 1) return { kind: "Gap", expected: ledger.received + 1, got: frame.seq };
-  return {
-    kind: "Accepted",
-    ledger: {
-      received: frame.seq,
-      sent: ledger.sent,
-      unacked: ledger.unacked.filter((own) => own.seq > frame.ack),
-    },
-    message: frame.message,
-  };
+export const arrival = (cursor: number, seq: number): Arrival => {
+  if (seq <= cursor) return { kind: "Duplicate" };
+  if (seq !== cursor + 1) return { kind: "Gap", expected: cursor + 1, got: seq };
+  return { kind: "Next" };
 };
+
+export const acked = <M>(ledger: Ledger<M>, ack: number): Ledger<M> => ({
+  ...ledger,
+  unacked: ledger.unacked.filter((own) => own.seq > ack),
+});
 
 export const resend = async <Stored, M>(
   ledger: Ledger<Stored>,
+  ack: number,
   restore: (stored: Stored) => Promise<M>,
 ): Promise<Frame<M>[]> => {
   const frames: Frame<M>[] = [];
   for (const frame of ledger.unacked) {
-    frames.push({ ...frame, ack: ledger.received, message: await restore(frame.message) });
+    frames.push({ ...frame, ack, message: await restore(frame.message) });
   }
   return frames;
 };

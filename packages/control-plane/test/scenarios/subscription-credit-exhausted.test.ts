@@ -1,15 +1,29 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import type { Session } from "@tumpel/schemas";
 import { World } from "./harness/world.ts";
 
-const CREDIT_ERROR = "the harness ended the turn with an error: Credit balance is too low";
+const CREDIT_ERROR =
+  "The provider's credit balance is too low. Add credits to the provider account, then send the turn again.";
+
+const startForeman = async (world: World): Promise<Session> => {
+  const foreman = await world.startSession({ prompt: "plan the epic", tags: ["role:foreman"] });
+  const enabled = await world.fetch(
+    world.owner,
+    "PATCH",
+    `/v1/personas/${foreman.personaId}`,
+    JSON.stringify({ tumpelMcp: true }),
+  );
+  assert.equal(enabled.status, 200);
+  return foreman;
+};
 
 test("a crew turn that runs out of credit pauses the foreman's subscription and offers the foreman no turn", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
 
-  const foreman = await world.startSession({ prompt: "plan the epic", tags: ["role:foreman"] });
+  const foreman = await startForeman(world);
   const subscription = await world.subscribe(foreman, {
     prompt: "hand out the next step of the epic",
     goal: "the epic is merged",
@@ -26,7 +40,7 @@ test("a crew turn that runs out of credit pauses the foreman's subscription and 
   await host.says({
     type: "TurnFailed",
     turnId: crewTurn.turnId,
-    reason: "HarnessReportedError",
+    reason: "CreditExhausted",
     detail: CREDIT_ERROR,
     failedAt: new Date().toISOString(),
   });
@@ -48,7 +62,7 @@ test("a delivery turn that runs out of credit pauses the subscription instead of
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
 
-  const foreman = await world.startSession({ prompt: "plan the epic", tags: ["role:foreman"] });
+  const foreman = await startForeman(world);
   const subscription = await world.subscribe(foreman, {
     prompt: "hand out the next step of the epic",
     goal: "the epic is merged",
@@ -75,7 +89,7 @@ test("a delivery turn that runs out of credit pauses the subscription instead of
   await host.says({
     type: "TurnFailed",
     turnId: delivery.turnId,
-    reason: "HarnessReportedError",
+    reason: "CreditExhausted",
     detail: CREDIT_ERROR,
     failedAt: new Date().toISOString(),
   });
@@ -90,7 +104,7 @@ test("after the Owner resumes a subscription paused for credit, the foreman gets
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
 
-  const foreman = await world.startSession({ prompt: "plan the epic", tags: ["role:foreman"] });
+  const foreman = await startForeman(world);
   const subscription = await world.subscribe(foreman, {
     prompt: "hand out the next step of the epic",
     goal: "the epic is merged",
@@ -107,14 +121,14 @@ test("after the Owner resumes a subscription paused for credit, the foreman gets
   await host.says({
     type: "TurnFailed",
     turnId: crewTurn.turnId,
-    reason: "HarnessReportedError",
+    reason: "CreditExhausted",
     detail: CREDIT_ERROR,
     failedAt: new Date().toISOString(),
   });
   assert.equal((await world.subscription(subscription.subscriptionId)).state, "Paused");
 
   await world.call("resumeSubscription", {
-    tenantId: "tenant-scenario",
+    tenantId: world.owner.tenantId,
     subscriptionId: subscription.subscriptionId,
     now: Date.now(),
   });
@@ -132,7 +146,7 @@ test("a crew turn that fails with another harness error leaves the subscription 
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
 
-  const foreman = await world.startSession({ prompt: "plan the epic", tags: ["role:foreman"] });
+  const foreman = await startForeman(world);
   const subscription = await world.subscribe(foreman, {
     prompt: "hand out the next step of the epic",
     goal: "the epic is merged",

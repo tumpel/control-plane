@@ -3,7 +3,9 @@ import {
   type ConnectorAuthorizationSchema,
   ConnectorSchema,
   type ConnectorStatusSchema,
+  type SetStaticTokenResultSchema,
 } from "@tumpel/schemas";
+import { eq } from "drizzle-orm";
 import type { z } from "zod";
 import {
   authorizeUrl,
@@ -14,18 +16,22 @@ import {
   discover,
   exchangeCode,
   needsRefresh,
-  pkcePair,
+  REFRESH_MARGIN_MS,
   refreshBundle,
   register,
   STATE_PURPOSE,
   type StateClaims,
   singleFlight,
 } from "./connector-oauth.ts";
-import { releaseConnectorCredentials } from "./connector-rows.ts";
+import { RECALL_CONNECTOR_NAME, releaseConnectorCredentials } from "./connector-rows.ts";
 import { sha256Hex } from "./crypto.ts";
+import { durableDb } from "./db/client.ts";
+import * as tenantSchema from "./db/tenant-schema.ts";
 import { seal, unseal } from "./envelope.ts";
 import { type Fetch, signState } from "./github.ts";
+import { newId } from "./id.ts";
 import { keyStoreOf } from "./key-store.ts";
+import { pkcePair } from "./provider-connect.ts";
 import { TenantOpenRouterAuthorizations } from "./tenant-openrouter-authorizations";
 import { TUMPEL_CONNECTOR_ID } from "./turn-token.ts";
 
@@ -35,11 +41,8 @@ export type ConnectorAccessToken = z.infer<typeof ConnectorAccessTokenSchema>;
 type ConnectorStatus = z.infer<typeof ConnectorStatusSchema>;
 type FailureReason = Extract<ConnectorStatus, { state: "AuthorizationFailed" }>["reason"];
 
-export type ConnectorWritten =
-  | { kind: "Written"; connector: Connector }
-  | { kind: "NotFound" }
-  | { kind: "NameTaken" }
-  | { kind: "Changed" };
+export type ConnectorWritten = z.infer<typeof SetStaticTokenResultSchema>["written"];
+type ConnectorMetadataWritten = Exclude<ConnectorWritten, { kind: "RecallAccountConflict" }>;
 export type ConnectorDeleted =
   | { kind: "Deleted" }
   | { kind: "NotFound" }
@@ -75,6 +78,7 @@ type GrantRow = {
   client_id: string;
   resource: string;
   bundle_sealed: string;
+  connected_at: number;
   updated_at: number;
 };
 type AuthorizationRow = {
@@ -100,15 +104,29 @@ const credentialContext = (connectorId: string): string => `connector/${connecto
 const verifierContext = (connectorId: string): string => `connector/${connectorId}/verifier`;
 
 const RECONNECT = "an Owner authorizes the connector again with tumpel connector authorize";
+const RECALL_ACCOUNT_CONFLICT = "this connector belongs to another recall account; add a new connector";
+
+export type RecallAccount = { origin: string; accountId: string };
 
 const fetcher: Fetch = (url, init) => fetch(url, init);
 
-export class TenantConnectors extends TenantOpenRouterAuthorizations {
+export abstract class TenantConnectors extends TenantOpenRouterAuthorizations {
   private readonly refreshes = new Map<string, Promise<ConnectorTokenServed>>();
 
-  private connectorRow(connectorId: string): NameRow | null {
+  protected connectorRow(connectorId: string): NameRow | null {
     const [row] = this.ctx.storage.sql.exec<NameRow>(`${NAME_SELECT} WHERE n.connector_id = ?`, connectorId).toArray();
     return row ?? null;
+  }
+
+  protected connectorConnectedAt(connectorId: string): number | undefined {
+    const [connected] = this.ctx.storage.sql
+      .exec<{ connected_at: number }>(
+        `SELECT connected_at FROM static_connector_tokens WHERE connector_id = ?1
+        UNION ALL SELECT connected_at FROM oauth_connector_grants WHERE connector_id = ?1`,
+        connectorId,
+      )
+      .toArray();
+    return connected?.connected_at;
   }
 
   private connectorStatus(connectorId: string, now: number): ConnectorStatus {
@@ -120,14 +138,8 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
       )
       .toArray();
     if (disconnected !== undefined) return { state: "Disconnected", disconnectedAt: iso(disconnected.disconnected_at) };
-    const [connected] = sql
-      .exec<{ connected_at: number }>(
-        `SELECT connected_at FROM static_connector_tokens WHERE connector_id = ?1
-        UNION ALL SELECT connected_at FROM oauth_connector_grants WHERE connector_id = ?1`,
-        connectorId,
-      )
-      .toArray();
-    if (connected !== undefined) return { state: "Connected", connectedAt: iso(connected.connected_at) };
+    const connectedAt = this.connectorConnectedAt(connectorId);
+    if (connectedAt !== undefined) return { state: "Connected", connectedAt: iso(connectedAt) };
     const [failure] = sql
       .exec<{ reason: FailureReason; detail: string; failed_at: number }>(
         "SELECT reason, detail, failed_at FROM connector_authorization_failures WHERE connector_id = ?",
@@ -198,8 +210,8 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
     name: string,
     url: string,
     now: number,
-  ): ConnectorWritten {
-    const connectorId = crypto.randomUUID();
+  ): ConnectorMetadataWritten {
+    const connectorId = newId();
     if (this.nameTaken(name, connectorId)) return { kind: "NameTaken" };
     const sql = this.ctx.storage.sql;
     this.ctx.storage.transactionSync(() => {
@@ -219,7 +231,7 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
     return this.written(tenantId, connectorId, now);
   }
 
-  private written(tenantId: string, connectorId: string, now: number): ConnectorWritten {
+  private written(tenantId: string, connectorId: string, now: number): ConnectorMetadataWritten {
     const connector = this.getConnector(tenantId, connectorId, now);
     return connector === null ? { kind: "NotFound" } : { kind: "Written", connector };
   }
@@ -241,7 +253,7 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
     updatedAt: number,
     name: string,
     now: number,
-  ): ConnectorWritten {
+  ): ConnectorMetadataWritten {
     if (this.connectorRow(connectorId) === null) return { kind: "NotFound" };
     if (this.nameTaken(name, connectorId)) return { kind: "NameTaken" };
     const renamed = this.ctx.storage.transactionSync(() => {
@@ -284,6 +296,29 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
     return deleted === 0 ? { kind: "Changed" } : { kind: "Deleted" };
   }
 
+  private recallAccount(row: NameRow | null, accessToken: string): Promise<RecallAccount> | null {
+    return row?.name === RECALL_CONNECTOR_NAME ? this.readRecallAccount(new URL(row.url).origin, accessToken) : null;
+  }
+
+  protected abstract readRecallAccount(origin: string, accessToken: string): Promise<RecallAccount>;
+
+  private recallAccountConflict(connectorId: string, account: RecallAccount): boolean {
+    const { recallWebhooks } = tenantSchema;
+    const webhook = durableDb(this.ctx.storage, tenantSchema)
+      .select({ origin: recallWebhooks.origin, accountId: recallWebhooks.accountId })
+      .from(recallWebhooks)
+      .where(eq(recallWebhooks.connectorId, connectorId))
+      .get();
+    return webhook !== undefined && (webhook.origin !== account.origin || webhook.accountId !== account.accountId);
+  }
+
+  protected abstract attachRecallWebhook(
+    tenantId: string,
+    connectorId: string,
+    account: RecallAccount,
+    connectedAt: number,
+  ): Promise<void>;
+
   protected async setStaticToken(
     tenantId: string,
     connectorId: string,
@@ -294,6 +329,9 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
     const row = this.connectorRow(connectorId);
     if (row === null || row.auth !== "Static") return { kind: "NotFound" };
     const sealed = await seal(await this.dataKey(), value, credentialContext(connectorId));
+    const account = await this.recallAccount(row, value);
+    if (account !== null && this.recallAccountConflict(connectorId, account)) return { kind: "RecallAccountConflict" };
+    const connectedAt = Math.max(now, updatedAt + 1);
     const sql = this.ctx.storage.sql;
     const set = this.ctx.storage.transactionSync(() => {
       if (!this.advance(connectorId, updatedAt, now)) return false;
@@ -302,12 +340,15 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
         ON CONFLICT (connector_id) DO UPDATE SET token_sealed = excluded.token_sealed, connected_at = excluded.connected_at`,
         connectorId,
         sealed,
-        now,
+        connectedAt,
       );
       sql.exec("DELETE FROM connector_disconnections WHERE connector_id = ?", connectorId);
       return true;
     });
-    return set ? this.written(tenantId, connectorId, now) : { kind: "Changed" };
+    if (!set) return { kind: "Changed" };
+    const written = this.written(tenantId, connectorId, now);
+    if (account !== null) await this.attachRecallWebhook(tenantId, connectorId, account, connectedAt);
+    return written;
   }
 
   protected clearConnectorCredential(
@@ -315,7 +356,7 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
     connectorId: string,
     updatedAt: number,
     now: number,
-  ): ConnectorWritten {
+  ): ConnectorMetadataWritten {
     if (this.connectorRow(connectorId) === null) return { kind: "NotFound" };
     const sql = this.ctx.storage.sql;
     const cleared = this.ctx.storage.transactionSync(() => {
@@ -349,7 +390,7 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
     const redirectUri = `${controlPlaneOrigin}${CALLBACK_PATH}`;
     const registered = await register(fetcher, discovered.registrationEndpoint, redirectUri);
     if (registered.kind !== "Registered") return registered;
-    const connectorAuthorizationId = crypto.randomUUID();
+    const connectorAuthorizationId = newId();
     const claims: StateClaims = {
       purpose: "ConnectorAuthorization",
       tenantId,
@@ -497,7 +538,12 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
       );
     }
     const sealed = await seal(await this.dataKey(), JSON.stringify(exchanged.bundle), credentialContext(connectorId));
-    const stored = Date.now();
+    const account = await this.recallAccount(this.connectorRow(connectorId), exchanged.bundle.accessToken);
+    if (account !== null && this.recallAccountConflict(connectorId, account)) {
+      return this.failConnectorAuthorization(connectorId, "RecallAccountConflict", RECALL_ACCOUNT_CONFLICT, now);
+    }
+    const row = this.connectorRow(connectorId);
+    const connectedAt = Math.max(Date.now(), (row?.updated_at ?? -1) + 1);
     this.ctx.storage.transactionSync(() => {
       sql.exec(
         `INSERT INTO oauth_connector_grants (connector_id, issuer, token_endpoint, client_id, resource, bundle_sealed, connected_at, updated_at)
@@ -511,14 +557,15 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
         attempt.client_id,
         attempt.resource,
         sealed,
-        stored,
-        stored,
+        connectedAt,
+        connectedAt,
       );
       sql.exec("DELETE FROM connector_authorization_failures WHERE connector_id = ?", connectorId);
       sql.exec("DELETE FROM connector_disconnections WHERE connector_id = ?", connectorId);
-      sql.exec("UPDATE connector_names SET updated_at = ? WHERE connector_id = ?", stored, connectorId);
+      sql.exec("UPDATE connector_names SET updated_at = ? WHERE connector_id = ?", connectedAt, connectorId);
     });
-    return { kind: "Connected", name: this.connectorRow(connectorId)?.name ?? connectorId };
+    if (account !== null) await this.attachRecallWebhook(claims.tenantId, connectorId, account, connectedAt);
+    return { kind: "Connected", name: row?.name ?? connectorId };
   }
 
   protected async serveConnectorToken(turnId: string, connectorId: string, now: number): Promise<ConnectorTokenServed> {
@@ -534,12 +581,25 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
       .toArray();
     if (turn === undefined) return { kind: "Refused" };
     if (turn.state !== "Running") return { kind: "NotRunning" };
+    return this.connectorToken(connectorId, now);
+  }
+
+  protected async connectorToken(connectorId: string, now: number): Promise<ConnectorTokenServed> {
     const row = this.connectorRow(connectorId);
     if (row === null) return { kind: "Refused" };
     if (row.auth === "OAuth") {
-      return singleFlight(this.refreshes, connectorId, () => this.oauthToken(connectorId, row.name, now));
+      const [grant] = this.ctx.storage.sql
+        .exec<GrantRow>(
+          "SELECT issuer, token_endpoint, client_id, resource, bundle_sealed, connected_at, updated_at FROM oauth_connector_grants WHERE connector_id = ?",
+          connectorId,
+        )
+        .toArray();
+      if (grant === undefined) return { kind: "NoCredential", name: row.name };
+      return singleFlight(this.refreshes, `${connectorId}/${grant.connected_at}`, () =>
+        this.oauthToken(connectorId, row.name, grant, now),
+      );
     }
-    const [token] = sql
+    const [token] = this.ctx.storage.sql
       .exec<{ token_sealed: string }>(
         "SELECT token_sealed FROM static_connector_tokens WHERE connector_id = ?",
         connectorId,
@@ -555,18 +615,14 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
     return { kind: "Served", token: { accessToken } };
   }
 
-  private async oauthToken(connectorId: string, name: string, now: number): Promise<ConnectorTokenServed> {
+  private async oauthToken(
+    connectorId: string,
+    name: string,
+    grant: GrantRow,
+    now: number,
+  ): Promise<ConnectorTokenServed> {
     const sql = this.ctx.storage.sql;
-    const [grant] = sql
-      .exec<GrantRow>(
-        "SELECT issuer, token_endpoint, client_id, resource, bundle_sealed, updated_at FROM oauth_connector_grants WHERE connector_id = ?",
-        connectorId,
-      )
-      .toArray();
-    if (grant === undefined) return { kind: "NoCredential", name };
-    const bundle = BundleSchema.parse(
-      JSON.parse(await unseal(await this.dataKey(), grant.bundle_sealed, credentialContext(connectorId), RECONNECT)),
-    );
+    const bundle = await this.grantBundle(connectorId, grant.bundle_sealed);
     if (!needsRefresh(bundle, now)) return this.served(bundle, name, now);
     if (bundle.kind !== "Refreshable")
       throw new Error(`connector ${connectorId} needs a refresh and holds no refresh token`);
@@ -575,8 +631,12 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
     if (refreshed.kind === "InvalidGrant") {
       const detail = `${grant.issuer} refused the stored grant of connector ${name}; ${RECONNECT}`;
       this.ctx.storage.transactionSync(() => {
-        sql.exec("DELETE FROM oauth_connector_grants WHERE connector_id = ?", connectorId);
-        this.failConnectorAuthorization(connectorId, "RefreshRefused", detail, Date.now());
+        const deleted = sql.exec(
+          "DELETE FROM oauth_connector_grants WHERE connector_id = ? AND connected_at = ?",
+          connectorId,
+          grant.connected_at,
+        ).rowsWritten;
+        if (deleted === 1) this.failConnectorAuthorization(connectorId, "RefreshRefused", detail, Date.now());
       });
       return { kind: "RefreshFailed", detail };
     }
@@ -585,13 +645,33 @@ export class TenantConnectors extends TenantOpenRouterAuthorizations {
     }
     const sealed = await seal(await this.dataKey(), JSON.stringify(refreshed.bundle), credentialContext(connectorId));
     sql.exec(
-      "UPDATE oauth_connector_grants SET bundle_sealed = ?, updated_at = ? WHERE connector_id = ? AND updated_at = ?",
+      "UPDATE oauth_connector_grants SET bundle_sealed = ?, updated_at = ? WHERE connector_id = ? AND connected_at = ? AND updated_at = ?",
       sealed,
       Date.now(),
       connectorId,
+      grant.connected_at,
       grant.updated_at,
     );
     return this.served(refreshed.bundle, name, now);
+  }
+
+  protected async storedConnectorToken(connectorId: string, now: number): Promise<string | null> {
+    const [grant] = this.ctx.storage.sql
+      .exec<{ bundle_sealed: string }>(
+        "SELECT bundle_sealed FROM oauth_connector_grants WHERE connector_id = ?",
+        connectorId,
+      )
+      .toArray();
+    if (grant === undefined) return null;
+    const bundle = await this.grantBundle(connectorId, grant.bundle_sealed).catch(() => null);
+    if (bundle === null || bundle.expiresAt === null || bundle.expiresAt - now <= REFRESH_MARGIN_MS) return null;
+    return bundle.accessToken;
+  }
+
+  private async grantBundle(connectorId: string, sealed: string): Promise<Bundle> {
+    return BundleSchema.parse(
+      JSON.parse(await unseal(await this.dataKey(), sealed, credentialContext(connectorId), RECONNECT)),
+    );
   }
 
   private served(bundle: Bundle, name: string, now: number): ConnectorTokenServed {

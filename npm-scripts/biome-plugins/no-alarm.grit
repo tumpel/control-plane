@@ -1,0 +1,10 @@
+language js(typescript)
+
+// The tenant-alarm exclusion serves a user-scheduled wake-up, not infrastructure: it arms the
+// Tenant's one alarm at the earliest of a plan-limit resend, a pack cleanup and a Schedule trigger.
+or {
+  `setAlarm`,
+  JsMethodClassMember(name=`alarm`) as $method where { $method <: not within JsClassDeclaration(id=`Tenant`) }
+} as $found where {
+  register_diagnostic(span=$found, message="No alarms: send inline, check expiry at read time, and let a failure fail.", severity="error")
+}

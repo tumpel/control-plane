@@ -1,34 +1,42 @@
 import { DurableObject } from "cloudflare:workers";
-import { CloseCode } from "@tumpel/schemas";
-import host0001 from "../migrations/host/0001_host.sql";
-import host0002 from "../migrations/host/0002_host_without_tenant.sql";
+import { ChannelProtocol, CloseCode } from "@tumpel/schemas";
+import { gt, sql } from "drizzle-orm";
+import { z } from "zod";
+import { errorOf } from "./backoff.ts";
 import * as control from "./channel/control.ts";
-import { refusedOrResent } from "./channel/failure.ts";
-import {
-  type ControlEnvelope,
-  emptyLedger,
-  type Frame,
-  type HostMessage,
-  type HostUsage,
-  type Ledger,
-  type LedgerStore,
-  type StoredControlMessage,
-  type TelemetryBatch,
+import { refusal, resendable } from "./channel/failure.ts";
+import { admit, type FrameWindow, openWindow, rateLimitDetail } from "./channel/frame-rate.ts";
+import { HostLedger } from "./channel/ledger.ts";
+import type {
+  BoxHold,
+  BoxOrder,
+  ControlEnvelope,
+  Frame,
+  HostDiskFree,
+  HostMessage,
+  MetricBatch,
+  StoredControlMessage,
 } from "./channel/protocol.ts";
+import { ANTIGRAVITY_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
+import { sha256Hex } from "./crypto.ts";
+import { type DurableDb, durableDb } from "./db/client.ts";
+import * as hostSchema from "./db/host-schema.ts";
 import { migrateDurableObject } from "./durable-migrate";
+import { HOST_MIGRATIONS } from "./host-migrations.ts";
+import { type OfferSent, supportsAntigravityGuest } from "./hosts";
 import { problem } from "./http";
 import type { Env } from "./index";
-import { settingsOf } from "./settings";
+import { hostLimitsOf, limitsOf } from "./limits.ts";
+import { dataPointsOf, kindRefusal, METRICS_LIMITS, metricBatches, metricsOf, pointCount } from "./metrics-store.ts";
+import { DISK_ALLOWANCE_MIB, HOST_PRESSURE_FLOOR_MIB } from "./placement.ts";
+import { presenceGraceMs, settingsOf } from "./settings.ts";
 import { isSupervisorUpdate } from "./supervisor-updates";
 import { tenantApi } from "./tenant-api.ts";
 import type { HostReply } from "./tenant-sessions";
 import { stampTurnPoints } from "./turn-metrics.ts";
 
-const HOST_MIGRATIONS = [
-  { name: "0001_host", sql: host0001 },
-  { name: "0002_host_without_tenant", sql: host0002 },
-];
 const CLOSE_REASON_LIMIT = 120;
+const STORE_FAILED = 1011;
 
 interface HostRow {
   host_id: string;
@@ -36,31 +44,98 @@ interface HostRow {
   revoked: number;
 }
 
-interface Attachment {
-  connection: control.ControlConnection;
-  lastReceivedAt: number;
-  lastSentAt: number;
+interface ForwardedBeat {
+  digest: string;
+  diskFree: HostDiskFree;
+  repeated: boolean;
 }
 
-type Presence = "Online" | "Offline";
+interface Attachment {
+  connection: control.ControlConnection;
+  boxCapacity: number | null;
+  frames: FrameWindow;
+  forwarded: ForwardedBeat | null;
+  wakeDiskAvailableMib?: number;
+}
 
-const isAttachment = (value: unknown): value is Attachment =>
-  typeof value === "object" &&
-  value !== null &&
-  "connection" in value &&
-  "lastReceivedAt" in value &&
-  typeof value.lastReceivedAt === "number" &&
-  "lastSentAt" in value &&
-  typeof value.lastSentAt === "number";
+type AttachmentBeforePresence = Omit<Attachment, "forwarded">;
+
+type Heartbeat = Extract<control.ControlEvent, { kind: "Heartbeat" }>;
+
+type Handled = { kind: "Stored"; reply: HostReply | null } | { kind: "Unstored"; error: unknown };
+
+const boxCapacityOf = (attachment: Attachment): number => {
+  if (attachment.boxCapacity === null) throw new Error("a host channel took a Heartbeat on a connection with no Hello");
+  return attachment.boxCapacity;
+};
+
+const isAttachment = (value: unknown): value is AttachmentBeforePresence & Partial<Attachment> =>
+  typeof value === "object" && value !== null && "connection" in value && "boxCapacity" in value && "frames" in value;
+
+const HEARD_AT_KEY = "heardAt";
+const METRIC_KIND_PREFIX = "metricKind:";
+const STORAGE_KEYS_PER_CALL = 128;
+
+const STORE_ON_PREVIOUS_CODE = undefined;
+
+const RecordedKindsSchema = z.array(z.object({ metric: z.string(), kind: z.string() }));
+
+const chunksOf = <T>(items: T[]): T[][] =>
+  Array.from({ length: Math.ceil(items.length / STORAGE_KEYS_PER_CALL) }, (_, index) =>
+    items.slice(index * STORAGE_KEYS_PER_CALL, (index + 1) * STORAGE_KEYS_PER_CALL),
+  );
+
+const tenantRelevant = (beat: Heartbeat, heldTurnIds: string[], boxCapacity: number, framesSent: number): unknown => [
+  framesSent,
+  heldTurnIds.toSorted(),
+  beat.heldSessionIds.toSorted(),
+  beat.heldClaudeSetupIds.toSorted(),
+  beat.reportedHealth,
+  boxCapacity,
+  beat.usage.memoryBudgetMib ?? null,
+  beat.usage.memoryHeldMib ?? null,
+  beat.usage.diskBudgetMib ?? null,
+  beat.usage.diskHeldMib ?? null,
+  beat.usage.memoryAvailableMib < HOST_PRESSURE_FLOOR_MIB,
+  beat.diskFree.state === "Reported"
+    ? [beat.diskFree.diskFloorMib, beat.diskFree.diskAvailableMib < beat.diskFree.diskFloorMib]
+    : beat.diskFree.state,
+];
+
+const freeDiskMoved = (forwarded: HostDiskFree, diskFree: HostDiskFree): boolean =>
+  forwarded.state === "Reported" &&
+  diskFree.state === "Reported" &&
+  Math.abs(diskFree.diskAvailableMib - forwarded.diskAvailableMib) >= DISK_ALLOWANCE_MIB;
+
+const nextForward = (
+  forwarded: ForwardedBeat | null,
+  digest: string,
+  diskFree: HostDiskFree,
+  woken: boolean,
+): ForwardedBeat | null => {
+  if (woken || forwarded === null || forwarded.digest !== digest || freeDiskMoved(forwarded.diskFree, diskFree))
+    return { digest, diskFree, repeated: false };
+  if (!forwarded.repeated) return { digest, diskFree, repeated: true };
+  return null;
+};
+
+const reachedWakeDisk = (wakeDiskAvailableMib: number | undefined, diskFree: HostDiskFree): boolean =>
+  wakeDiskAvailableMib !== undefined &&
+  diskFree.state === "Reported" &&
+  diskFree.diskAvailableMib >= wakeDiskAvailableMib;
 
 export class HostChannel extends DurableObject<Env> {
   private tenantId: string | undefined;
   private inbound: Promise<void> = Promise.resolve();
+  private readonly db: DurableDb<typeof hostSchema>;
+  private readonly ledger: HostLedger;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    this.db = durableDb(ctx.storage, hostSchema);
+    this.ledger = new HostLedger(this.db);
     void ctx.blockConcurrencyWhile(async () => {
-      migrateDurableObject(ctx.storage.sql, HOST_MIGRATIONS);
+      await migrateDurableObject(ctx.storage, HOST_MIGRATIONS);
     });
   }
 
@@ -72,13 +147,33 @@ export class HostChannel extends DurableObject<Env> {
     );
   }
 
-  revoke(reason: string): void {
+  raiseWake(): void {
+    const { wake } = hostSchema;
+    this.db
+      .update(wake)
+      .set({ wakeGeneration: sql`${wake.wakeGeneration} + 1` })
+      .run();
+  }
+
+  private pendingWake(): number | null {
+    const { wake } = hostSchema;
+    const pending = this.db
+      .select({ wakeGeneration: wake.wakeGeneration })
+      .from(wake)
+      .where(gt(wake.wakeGeneration, wake.forwardedGeneration))
+      .get();
+    return pending?.wakeGeneration ?? null;
+  }
+
+  async revoke(reason: string): Promise<void> {
     const host = this.host();
     if (host === null) throw new Error("revoke reached a host object that was never registered");
     this.ctx.storage.sql.exec("UPDATE host SET revoked = 1");
     for (const socket of this.ctx.getWebSockets()) {
-      control.revoke(this.context(socket, { ...host, revoked: 1 }, this.attachment(socket)), reason);
+      control.revoke(this.context(socket, { ...host, revoked: 1 }, null), reason);
     }
+    await this.ctx.storage.deleteAlarm();
+    await this.inbound;
   }
 
   releasePublished(releaseVersion: string): void {
@@ -86,27 +181,83 @@ export class HostChannel extends DurableObject<Env> {
       if (socket.readyState !== WebSocket.READY_STATE_OPEN) continue;
       const attachment = this.attachment(socket);
       if (attachment.connection.phase !== "Open") continue;
-      this.port(socket, attachment).send({ type: "ReleasePublished", releaseVersion });
+      this.port(socket).send({ type: "ReleasePublished", releaseVersion });
       socket.serializeAttachment(attachment);
     }
   }
 
-  async send(message: StoredControlMessage): Promise<void> {
+  async send(message: StoredControlMessage): Promise<OfferSent> {
     const host = this.host();
     if (host === null) throw new Error(`a ${message.type} reached a host object that was never registered`);
-    const open = this.ctx
-      .getWebSockets()
-      .find(
-        (socket) =>
-          socket.readyState === WebSocket.READY_STATE_OPEN && this.attachment(socket).connection.phase === "Open",
-      );
-    if (open === undefined) {
+    if (host.revoked === 1) return "Offline";
+    const needed = control.CONTROL_MESSAGE_VERSIONS[message.type];
+    const onlyOpen = message.type === "TurnOffer" || needed > ChannelProtocol.Oldest;
+    if (onlyOpen && this.openSocket() === undefined) return "Offline";
+    if (this.openSocket() === undefined) {
       await control.send({ phase: "Closed" }, message, this.context(null, host, null));
-      return;
+      return this.revokedMark() ? "Offline" : "Sent";
+    }
+    const spoken = await control.prepare(message, this.context(null, host, null));
+    const read = this.openSocket();
+    const guest =
+      read !== undefined &&
+      this.attachment(read).connection.phase === "Open" &&
+      (spoken?.type === "TurnOffer" || spoken?.type === "ClaudeSetupBoxOffer") &&
+      spoken.harness === "Antigravity" &&
+      (await supportsAntigravityGuest(this.env.DB, host.host_id));
+    const open = this.openSocket();
+    if (onlyOpen && open === undefined) return "Offline";
+    if (open === undefined) {
+      await control.send({ phase: "Closed" }, message, this.context(null, host, null), spoken);
+      return this.revokedMark() ? "Offline" : "Sent";
     }
     const attachment = this.attachment(open);
-    await control.send(attachment.connection, message, this.context(open, host, attachment));
+    if ("protocolVersion" in attachment.connection && attachment.connection.protocolVersion < needed) return "Offline";
+    if (
+      guest &&
+      open === read &&
+      attachment.connection.phase === "Open" &&
+      attachment.connection.protocolVersion >= ANTIGRAVITY_CHANNEL_PROTOCOL
+    )
+      attachment.connection = { ...attachment.connection, antigravity: true };
+    const sent = control.send(attachment.connection, message, this.context(open, host, attachment), spoken);
     open.serializeAttachment(attachment);
+    await sent;
+    if (this.revokedMark()) return "Offline";
+    if (message.type === "TurnOffer" && message.harness === "Antigravity") {
+      const current = this.attachment(open).connection;
+      if (current.phase !== "Open" || current.antigravity !== true || spoken?.type === "TurnWithdrawn")
+        return "Incompatible";
+    }
+    return "Sent";
+  }
+
+  private revokedMark(): boolean {
+    return this.host()?.revoked === 1;
+  }
+
+  private closeRevoked(socket: WebSocket): void {
+    const host = this.host();
+    if (host === null) throw new Error("a revoked host object lost its host row");
+    if (socket.readyState === WebSocket.READY_STATE_OPEN)
+      control.revoke(this.context(socket, host, null), "the tenant revoked this host");
+  }
+
+  async welcome(holds: BoxHold[], orders: BoxOrder[]): Promise<void> {
+    const host = this.host();
+    const welcoming = this.ctx
+      .getWebSockets()
+      .filter((socket) => this.attachment(socket).connection.phase === "Welcoming");
+    const [socket] = welcoming;
+    if (host === null || socket === undefined || welcoming.length > 1)
+      throw new Error(`holds reached a host object with ${welcoming.length} connections waiting for Welcome, not one`);
+    await control.welcome(holds, this.context(socket, host, this.attachment(socket)), orders);
+  }
+
+  private openSocket(): WebSocket | undefined {
+    return this.ctx
+      .getWebSockets()
+      .find((socket) => !["Closed", "AwaitingHello"].includes(this.attachment(socket).connection.phase));
   }
 
   override async fetch(request: Request): Promise<Response> {
@@ -127,23 +278,82 @@ export class HostChannel extends DurableObject<Env> {
         fix: "Connect with tumpel-supervisor run",
       });
     }
+    if (host.revoked === 1) return this.refuseUpgrade();
+    const limits = await hostLimitsOf(this.env.DB, limitsOf(this.env), host.host_id);
+    if (this.revokedMark()) return this.refuseUpgrade();
+    if (limits === null)
+      throw new Error(`host ${host.host_id} has a channel but no row in the hosts table; enrol it again`);
     const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
     this.ctx.acceptWebSocket(server);
-    const now = Date.now();
-    const attachment: Attachment = { connection: { phase: "Closed" }, lastReceivedAt: now, lastSentAt: now };
-    attachment.connection = control.challenge(this.port(server, attachment));
+    const attachment: Attachment = {
+      connection: { phase: "Closed" },
+      boxCapacity: null,
+      frames: openWindow(limits.hostFramesPerMinute),
+      forwarded: null,
+    };
+    attachment.connection = control.challenge(this.port(server));
     server.serializeAttachment(attachment);
-    await this.ctx.storage.setAlarm(now + this.deadlineMs());
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  private refuseUpgrade(): Response {
+    const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
+    server.accept();
+    this.closeRevoked(server);
     return new Response(null, { status: 101, webSocket: client });
   }
 
   override webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    const handled = this.inbound.then(() => this.handle(socket, message));
-    this.inbound = handled.then(
+    return this.inOrder(
+      () => this.handle(socket, message),
+      () => this.closeRevoked(socket),
+    );
+  }
+
+  override alarm(): Promise<void> {
+    return this.inOrder(
+      () => this.gone(),
+      () => undefined,
+    );
+  }
+
+  private inOrder(run: () => Promise<void>, revoked: () => void): Promise<void> {
+    const ran = this.inbound.then(() => (this.revokedMark() ? revoked() : run()));
+    this.inbound = ran.then(
       () => undefined,
       () => undefined,
     );
-    return handled;
+    return ran;
+  }
+
+  private async gone(): Promise<void> {
+    if ((await this.ctx.storage.getAlarm()) !== null) return;
+    const host = this.host();
+    if (host === null) throw new Error("a host channel alarm fired on a host object that was never registered");
+    const tenantId = await this.tenantOf(host.host_id);
+    await tenantApi(this.env.TENANT, tenantId).call("hostGone", {
+      tenantId,
+      hostId: host.host_id,
+      heardAt: new Date(await this.heardAt()).toISOString(),
+    });
+    for (const socket of this.ctx.getWebSockets()) {
+      const attachment = this.attachment(socket);
+      attachment.forwarded = null;
+      socket.serializeAttachment(attachment);
+    }
+  }
+
+  private async heardAt(): Promise<number> {
+    const heardAt = await this.ctx.storage.get<number>(HEARD_AT_KEY);
+    if (heardAt === undefined)
+      throw new Error("a host channel alarm fired before the channel heard a Hello or Heartbeat");
+    return heardAt;
+  }
+
+  private async armDeadline(now: number): Promise<void> {
+    const heard = this.ctx.storage.put(HEARD_AT_KEY, now);
+    const armed = this.ctx.storage.setAlarm(now + presenceGraceMs(settingsOf(this.env)));
+    await Promise.all([heard, armed]);
   }
 
   private async handle(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
@@ -153,148 +363,161 @@ export class HostChannel extends DurableObject<Env> {
     const context = this.context(socket, host, attachment);
     if (typeof message !== "string") {
       control.close(context.port, CloseCode.ProtocolError, "channel messages are JSON text, not binary");
-      return this.refreshPresence(socket);
+      return;
     }
     const now = Date.now();
-    attachment.lastReceivedAt = now;
     const { connection, event } = await control.receive(attachment.connection, message, context);
     attachment.connection = connection;
-    this.keep(socket, attachment);
-    if (event.kind === "Message") await this.deliver(host.host_id, event.frame, attachment, context);
+    if (event.kind === "Welcomed") attachment.boxCapacity = event.boxCapacity;
+    socket.serializeAttachment(attachment);
+    if (event.kind === "Welcomed") {
+      for (const other of this.ctx.getWebSockets()) {
+        if (other === socket) continue;
+        other.serializeAttachment({ ...this.attachment(other), connection: { phase: "Closed" } });
+        other.close(CloseCode.Replaced, "a newer connection from this host replaced this one");
+      }
+    }
     if (event.kind === "FrameRefused") {
       console.error(`FrameRefused: host ${host.host_id} frame ${event.seq}: ${event.reason}`);
     }
-    if (event.kind === "Closed") return this.refreshPresence(socket);
-    if (event.kind === "FirstHeartbeat") await this.reconcileHeldBoxes(host.host_id, event.heldSessionIds, now);
-    if (event.kind === "Heartbeat" || event.kind === "FirstHeartbeat") {
-      await this.report(host.host_id, event.usage, now);
-      await this.sendDeferredOffers(host.host_id, attachment, context);
-    }
-    if (event.kind === "Welcomed") await this.hello(host.host_id, event, now);
-    if (
-      connection.phase === "Open" &&
-      now - attachment.lastSentAt >= (settingsOf(this.env).heartbeatIntervalSeconds * 1000) / 2
-    )
-      control.beat(context);
-    this.keep(socket, attachment);
-    await this.ctx.storage.setAlarm(attachment.lastReceivedAt + this.deadlineMs());
+    if (event.kind === "Message") return this.take(socket, host.host_id, event.frame, attachment, context);
+    if (event.kind === "Heartbeat") return this.heartbeat(socket, host.host_id, event, now, attachment, context);
     if (event.kind !== "Welcomed") return;
-    for (const other of this.ctx.getWebSockets()) {
-      if (other !== socket) other.close(CloseCode.Replaced, "a newer connection from this host replaced this one");
-    }
-    await this.presence("Online");
-    await this.sendDeferredOffers(host.host_id, attachment, context);
-    this.keep(socket, attachment);
+    const welcomed = event.channelProtocol < control.HOLDS_CHANNEL_PROTOCOL ? control.welcome(null, context) : null;
+    const [, wakeDiskAvailableMib] = await Promise.all([welcomed, this.hello(host.host_id, event, now)]);
+    socket.serializeAttachment({ ...this.attachment(socket), wakeDiskAvailableMib });
   }
 
-  private async deliver(
+  private async take(
+    socket: WebSocket,
     hostId: string,
     frame: Frame<HostMessage>,
     attachment: Attachment,
     context: control.ControlContext,
   ): Promise<void> {
-    const reply = await this.forward(hostId, frame.message).catch((error: unknown) =>
-      refusedOrResent(frame.message.type, error),
+    const handled = await this.forward(hostId, frame.message).then(
+      (reply): Handled => ({ kind: "Stored", reply }),
+      (error: unknown): Handled =>
+        resendable(error) ? { kind: "Unstored", error } : { kind: "Stored", reply: refusal(frame.message.type, error) },
     );
-    control.acknowledge(context, frame);
-    if (frame.message.type === "SupervisorUpdateFailed") return this.sendDeferredOffers(hostId, attachment, context);
+    if (handled.kind === "Unstored") {
+      const reason = `the control plane failed to store frame ${frame.seq} (${frame.message.type}): ${errorOf(handled.error).message}`;
+      console.error(`FrameUnstored: host ${hostId}: ${reason}`);
+      control.close(context.port, STORE_FAILED, reason);
+      return;
+    }
+    await this.answer(hostId, frame, handled.reply, attachment, context);
+    if (attachment.connection.phase !== "Open") return;
+    attachment.connection = control.acknowledge(attachment.connection, frame.seq, context);
+    socket.serializeAttachment(attachment);
+  }
+
+  private async heartbeat(
+    socket: WebSocket,
+    hostId: string,
+    beat: Heartbeat,
+    now: number,
+    attachment: Attachment,
+    context: control.ControlContext,
+  ): Promise<void> {
+    if (attachment.connection.phase !== "Open") return;
+    await this.armDeadline(now);
+    const tenantId = await this.tenantOf(hostId);
+    await this.telemetry(tenantId, hostId, beat.telemetry);
+    const heldTurnIds = [...beat.heldTurnIds];
+    const ledger = context.ledger.load();
+    for (const { message } of ledger.unacked) {
+      if (message.type === "TurnOffer") heldTurnIds.push(message.turnId);
+    }
+    const boxCapacity = boxCapacityOf(attachment);
+    const digest = await sha256Hex(JSON.stringify(tenantRelevant(beat, heldTurnIds, boxCapacity, ledger.sent)));
+    const woken = this.pendingWake();
+    const diskRose = reachedWakeDisk(attachment.wakeDiskAvailableMib, beat.diskFree);
+    const forward = nextForward(attachment.forwarded, digest, beat.diskFree, woken !== null || diskRose);
+    if (forward !== null) {
+      const { wakeDiskAvailableMib } = await tenantApi(this.env.TENANT, tenantId).call("hostHeartbeat", {
+        tenantId,
+        hostId,
+        boxCapacity,
+        usage: beat.usage,
+        diskFree: beat.diskFree,
+        reportedHealth: beat.reportedHealth,
+        now,
+        channelProtocol: attachment.connection.protocolVersion,
+        heldSessionIds: beat.heldSessionIds,
+        heldClaudeSetupIds: beat.heldClaudeSetupIds,
+        heldTurnIds,
+      });
+      if (woken !== null) this.db.update(hostSchema.wake).set({ forwardedGeneration: woken }).run();
+      attachment.forwarded = forward;
+      attachment.wakeDiskAvailableMib = wakeDiskAvailableMib;
+      socket.serializeAttachment(attachment);
+    }
+    if (socket.readyState === WebSocket.READY_STATE_OPEN) control.beat(context);
+  }
+
+  private async answer(
+    hostId: string,
+    frame: Frame<HostMessage>,
+    reply: HostReply | null,
+    attachment: Attachment,
+    context: control.ControlContext,
+  ): Promise<void> {
     if (reply === null) return;
     if (reply.type === "TurnHandoff")
-      return this.env.HOST.get(this.env.HOST.idFromName(reply.hostId)).send(reply.offer);
+      throw new Error(`the tenant answered host ${hostId} with a TurnHandoff, which it sends itself`);
     if (reply.type === "Refused") {
-      console.error(`FrameRefused: host ${hostId} frame ${frame.seq}: ${reply.reason}`);
+      console.error(`FrameRefused: host ${hostId} frame ${frame.seq} (${frame.message.type}): ${reply.reason}`);
       return control.refuseFrame(context.port, frame.seq, reply.reason);
     }
     return control.send(attachment.connection, reply, context);
   }
 
-  private async sendDeferredOffers(
-    hostId: string,
-    attachment: Attachment,
-    context: control.ControlContext,
-  ): Promise<void> {
-    const tenantId = await this.tenantOf(hostId);
-    const tenant = tenantApi(this.env.TENANT, tenantId);
-    for (const handoff of (await tenant.call("deferredOffers", { tenantId, hostId })).handoffs) {
-      if (handoff.hostId === hostId) await control.send(attachment.connection, handoff.offer, context);
-      else await this.env.HOST.get(this.env.HOST.idFromName(handoff.hostId)).send(handoff.offer);
-      await tenant.call("offerSent", { turnId: handoff.offer.turnId });
-    }
-  }
-
-  override async webSocketClose(socket: WebSocket): Promise<void> {
-    await this.refreshPresence(socket);
-  }
-
-  override async webSocketError(socket: WebSocket): Promise<void> {
-    await this.refreshPresence(socket);
-  }
-
-  override async alarm(): Promise<void> {
-    const now = Date.now();
-    const deadlineMs = this.deadlineMs();
-    const live: number[] = [];
-    for (const socket of this.ctx.getWebSockets()) {
-      const { lastReceivedAt } = this.attachment(socket);
-      if (now - lastReceivedAt < deadlineMs) {
-        live.push(lastReceivedAt);
-        continue;
-      }
-      socket.close(CloseCode.HeartbeatDeadline, `nothing arrived for ${deadlineMs / 1000} seconds; reconnect`);
-    }
-    await this.refreshPresence();
-    if (live.length > 0) await this.ctx.storage.setAlarm(Math.min(...live) + deadlineMs);
-  }
-
-  private keep(socket: WebSocket, attachment: Attachment): void {
-    attachment.lastReceivedAt = Math.max(attachment.lastReceivedAt, this.attachment(socket).lastReceivedAt);
-    socket.serializeAttachment(attachment);
-  }
-
-  private deadlineMs(): number {
-    return settingsOf(this.env).heartbeatDeadlineSeconds * 1000;
-  }
-
-  private async hello(hostId: string, welcomed: control.Welcomed, now: number): Promise<void> {
+  private async hello(hostId: string, welcomed: control.Welcomed, now: number): Promise<number | undefined> {
+    await this.armDeadline(now);
     const db = this.env.DB;
     const { channelProtocolOldest, guestProtocol } = welcomed;
     await db.batch([
       db
-        .prepare("UPDATE hosts SET supervisor_version = ?, updated_at = ? WHERE host_id = ?")
+        .prepare(
+          "UPDATE hosts SET supervisor_version = ?1, updated_at = MAX(?2, updated_at + 1) WHERE host_id = ?3 AND supervisor_version IS NOT ?1",
+        )
         .bind(welcomed.supervisorVersion, now, hostId),
       channelProtocolOldest === undefined
         ? db.prepare("DELETE FROM host_channel_protocols WHERE host_id = ?").bind(hostId)
         : db
             .prepare(
-              "INSERT OR REPLACE INTO host_channel_protocols (host_id, channel_protocol_oldest, channel_protocol_version) VALUES (?, ?, ?)",
+              `INSERT INTO host_channel_protocols (host_id, channel_protocol_oldest, channel_protocol_version) VALUES (?, ?, ?)
+              ON CONFLICT (host_id) DO UPDATE SET channel_protocol_oldest = excluded.channel_protocol_oldest,
+                channel_protocol_version = excluded.channel_protocol_version
+              WHERE host_channel_protocols.channel_protocol_oldest IS NOT excluded.channel_protocol_oldest
+                OR host_channel_protocols.channel_protocol_version IS NOT excluded.channel_protocol_version`,
             )
             .bind(hostId, channelProtocolOldest, welcomed.protocolVersion),
       guestProtocol === undefined
         ? db.prepare("DELETE FROM host_guest_protocols WHERE host_id = ?").bind(hostId)
         : db
             .prepare(
-              "INSERT OR REPLACE INTO host_guest_protocols (host_id, guest_protocol_oldest, guest_protocol_version) VALUES (?, ?, ?)",
+              `INSERT INTO host_guest_protocols (host_id, guest_protocol_oldest, guest_protocol_version) VALUES (?, ?, ?)
+              ON CONFLICT (host_id) DO UPDATE SET guest_protocol_oldest = excluded.guest_protocol_oldest,
+                guest_protocol_version = excluded.guest_protocol_version
+              WHERE host_guest_protocols.guest_protocol_oldest IS NOT excluded.guest_protocol_oldest
+                OR host_guest_protocols.guest_protocol_version IS NOT excluded.guest_protocol_version`,
             )
             .bind(hostId, guestProtocol.guestProtocolOldest, guestProtocol.guestProtocolVersion),
     ]);
     const tenantId = await this.tenantOf(hostId);
-    await tenantApi(this.env.TENANT, tenantId).call("hostHello", {
+    const { wakeDiskAvailableMib } = await tenantApi(this.env.TENANT, tenantId).call("hostHello", {
+      tenantId,
       hostId,
       boxCapacity: welcomed.boxCapacity,
       usage: welcomed.usage,
+      diskFree: welcomed.diskFree,
       now,
-      channelProtocol: welcomed.protocolVersion,
+      channelProtocol: welcomed.channelProtocol,
+      heldTurnIds: welcomed.heldTurnIds,
     });
-  }
-
-  private async report(hostId: string, usage: HostUsage, now: number): Promise<void> {
-    const tenantId = await this.tenantOf(hostId);
-    await tenantApi(this.env.TENANT, tenantId).call("hostUsage", { hostId, usage, now });
-  }
-
-  private async reconcileHeldBoxes(hostId: string, heldSessionIds: string[], now: number): Promise<void> {
-    const tenantId = await this.tenantOf(hostId);
-    await tenantApi(this.env.TENANT, tenantId).call("reconcileHeldBoxes", { tenantId, hostId, heldSessionIds, now });
+    return wakeDiskAvailableMib;
   }
 
   private async tenantOf(hostId: string): Promise<string> {
@@ -309,16 +532,16 @@ export class HostChannel extends DurableObject<Env> {
 
   private async forward(hostId: string, message: HostMessage): Promise<HostReply | null> {
     const tenantId = await this.tenantOf(hostId);
-    if (message.type === "TelemetryBatch") {
-      await this.telemetry(tenantId, hostId, message);
-      return null;
-    }
     const tenant = tenantApi(this.env.TENANT, tenantId);
+    if (message.type === "SnapshotUploadsRenew") {
+      return {
+        type: "Refused",
+        reason: `this control plane renews no snapshot upload URLs yet, so snapshot ${message.snapshotId} part ${message.part} keeps the URLs it has`,
+      };
+    }
     if (isSupervisorUpdate(message)) {
       if (message.type === "SupervisorUpdateStep" && message.phase === "WaitingForIdle") return null;
       await tenant.call("supervisorUpdate", { hostId, message });
-      if (message.type === "SupervisorUpdateStep" && message.phase === "Restarting") await this.presence("Offline");
-      else await this.refreshPresence();
       return null;
     }
     return (await tenant.call("hostMessage", { tenantId, hostId, message })).reply;
@@ -327,24 +550,48 @@ export class HostChannel extends DurableObject<Env> {
   private async telemetry(
     tenantId: string,
     hostId: string,
-    { instruments, samples, turns }: TelemetryBatch,
+    { instruments, samples, turns }: MetricBatch,
   ): Promise<void> {
+    if (instruments.length === 0 && samples.length === 0 && turns.length === 0) return;
     const signed = <Point extends { dimensions: Record<string, string> }>(point: Point): Point => ({
       ...point,
       dimensions: { ...point.dimensions, hostId },
     });
-    const turnIds = [...new Set(turns.map((point) => point.turnId))];
-    const offered =
-      turnIds.length === 0
-        ? {}
-        : (await tenantApi(this.env.TENANT, tenantId).call("turnMetricDimensions", { turnIds })).dimensions;
-    await this.env.TENANT_METRICS.getByName(tenantId)
-      .record({ instruments, samples: samples.map(signed), turns: stampTurnPoints(turns, offered, hostId) })
-      .catch((error: unknown) => {
+    const batch = { instruments, samples: samples.map(signed), turns: stampTurnPoints(turns, hostId) };
+    const known = await this.knownKinds(metricsOf(batch));
+    if (metricsOf(batch).every((metric) => known.has(metric)) && pointCount(batch) <= METRICS_LIMITS.pointsPerRecord) {
+      const refusal = kindRefusal(batch, (metric) => known.get(metric));
+      if (refusal !== null) {
+        console.error(`TelemetryRejected: host ${hostId} sent a telemetry batch the control plane refused: ${refusal}`);
+        return;
+      }
+      for (const point of dataPointsOf(tenantId, batch, METRICS_LIMITS)) this.env.METRICS.writeDataPoint(point);
+      return;
+    }
+    const metrics = this.env.TENANT_METRICS.getByName(tenantId);
+    for (const part of metricBatches(batch, METRICS_LIMITS)) {
+      const recorded: unknown = await metrics.record(part).catch((error: unknown) => {
         console.error(
           `TelemetryRejected: host ${hostId} sent a telemetry batch the metrics store refused: ${error instanceof Error ? error.message : String(error)}`,
         );
+        return [];
       });
+      const kinds = recorded === STORE_ON_PREVIOUS_CODE ? [] : RecordedKindsSchema.parse(recorded);
+      for (const fresh of chunksOf(kinds.filter(({ metric }) => !known.has(metric)))) {
+        await this.ctx.storage.put(
+          Object.fromEntries(fresh.map(({ metric, kind }) => [METRIC_KIND_PREFIX + metric, kind])),
+        );
+      }
+    }
+  }
+
+  private async knownKinds(metrics: string[]): Promise<Map<string, string>> {
+    const known = new Map<string, string>();
+    for (const chunk of chunksOf(metrics)) {
+      const stored = await this.ctx.storage.get<string>(chunk.map((metric) => METRIC_KIND_PREFIX + metric));
+      for (const [key, kind] of stored) known.set(key.slice(METRIC_KIND_PREFIX.length), kind);
+    }
+    return known;
   }
 
   private host(): HostRow | null {
@@ -357,11 +604,17 @@ export class HostChannel extends DurableObject<Env> {
   private attachment(socket: WebSocket): Attachment {
     const attachment: unknown = socket.deserializeAttachment();
     if (!isAttachment(attachment)) throw new Error("a host channel socket carries no connection state");
-    return attachment;
+    const { connection } = attachment;
+    return {
+      forwarded: null,
+      ...attachment,
+      connection:
+        connection.phase === "Open" ? { ...connection, replayedThrough: connection.replayedThrough ?? 0 } : connection,
+    };
   }
 
-  private port(socket: WebSocket | null, attachment: Attachment | null): control.ControlContext["port"] {
-    if (socket === null || attachment === null) {
+  private port(socket: WebSocket | null): control.ControlContext["port"] {
+    if (socket === null) {
       return {
         send: (envelope: ControlEnvelope) => {
           throw new Error(`a ${envelope.type} was sent to a host with no open connection`);
@@ -371,41 +624,30 @@ export class HostChannel extends DurableObject<Env> {
     }
     return {
       send: (envelope: ControlEnvelope) => {
-        socket.send(JSON.stringify(envelope));
-        attachment.lastSentAt = Date.now();
+        const data = JSON.stringify(envelope);
+        if (this.revokedMark()) return this.closeRevoked(socket);
+        try {
+          socket.send(data);
+        } catch {
+          return;
+        }
       },
       close: (code: number, reason: string) => socket.close(code, reason.slice(0, CLOSE_REASON_LIMIT)),
     };
   }
 
-  private ledger(): LedgerStore<StoredControlMessage> {
-    const sql = this.ctx.storage.sql;
-    return {
-      load: (): Ledger<StoredControlMessage> => {
-        const [row] = sql
-          .exec<{ received: number; sent: number; unacked: string }>(
-            "SELECT received, sent, unacked FROM ledger WHERE ledger_id = 1",
-          )
-          .toArray();
-        if (row === undefined) return emptyLedger();
-        return { received: row.received, sent: row.sent, unacked: JSON.parse(row.unacked) };
-      },
-      save: (ledger: Ledger<StoredControlMessage>): void => {
-        sql.exec(
-          "INSERT OR REPLACE INTO ledger (ledger_id, received, sent, unacked) VALUES (1, ?, ?, ?)",
-          ledger.received,
-          ledger.sent,
-          JSON.stringify(ledger.unacked),
-        );
-      },
-    };
-  }
-
   private context(socket: WebSocket | null, host: HostRow, attachment: Attachment | null): control.ControlContext {
     return {
-      port: this.port(socket, attachment),
+      port: this.port(socket),
       host: { hostId: host.host_id, publicKey: host.public_key, revoked: host.revoked === 1 },
-      ledger: this.ledger(),
+      ledger: this.ledger,
+      connection: {
+        load: () => (socket === null ? { phase: "Closed" } : this.attachment(socket).connection),
+        save: (connection) => {
+          if (socket === null) throw new Error("a connection was saved for a host with no socket");
+          socket.serializeAttachment({ ...this.attachment(socket), connection });
+        },
+      },
       prepareOffer: async (offer) => {
         const tenantId = await this.tenantOf(host.host_id);
         const { prepared } = await tenantApi(this.env.TENANT, tenantId).call("prepareOffer", {
@@ -427,38 +669,19 @@ export class HostChannel extends DurableObject<Env> {
         return prepared;
       },
       messageVersions: control.CONTROL_MESSAGE_VERSIONS,
+      admitFrame: () => {
+        if (attachment === null) throw new Error("a frame reached a host channel with no connection");
+        const { window, refused } = admit(attachment.frames, Date.now());
+        attachment.frames = window;
+        if (refused === null) return null;
+        const retryAfter = new Date(refused.retryAfter);
+        return {
+          reason: `${rateLimitDetail(host.host_id, refused.framesPerMinute)}, so the control plane recorded nothing of this frame; send no frames until ${retryAfter.toISOString()}`,
+          framesPerMinute: refused.framesPerMinute,
+          retryAfter,
+        };
+      },
       now: () => new Date(),
     };
-  }
-
-  private async refreshPresence(closing?: WebSocket): Promise<void> {
-    const open = this.ctx
-      .getWebSockets()
-      .some(
-        (socket) =>
-          socket !== closing &&
-          socket.readyState === WebSocket.READY_STATE_OPEN &&
-          this.attachment(socket).connection.phase === "Open",
-      );
-    await this.presence(open ? "Online" : "Offline");
-  }
-
-  private async presence(state: Presence): Promise<void> {
-    const host = this.host();
-    if (host === null) throw new Error("presence changed on a host object that was never registered");
-    const now = Date.now();
-    const changed = await this.env.DB.prepare(
-      "UPDATE hosts SET state = ?, updated_at = ? WHERE host_id = ? AND state NOT IN ('Revoked', ?)",
-    )
-      .bind(state, now, host.host_id, state)
-      .run();
-    if (changed.meta.changes === 0) return;
-    const tenantId = await this.tenantOf(host.host_id);
-    await tenantApi(this.env.TENANT, tenantId).call("hostPresence", {
-      tenantId,
-      hostId: host.host_id,
-      presence: state,
-      now,
-    });
   }
 }

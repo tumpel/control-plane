@@ -1,6 +1,7 @@
-import { type CredentialRefusal, checkModelCredential, credentialProblem } from "@tumpel/api/credentials";
+import { credentialProblem } from "@tumpel/api/credentials";
 import {
-  BoxMemoryLimit,
+  ExpiredCredentialRefusalSchema,
+  SessionBaseSchema,
   SessionListQuerySchema,
   SessionPathSchema,
   SessionStartFromIssueSchema,
@@ -8,19 +9,20 @@ import {
   SessionStopQuerySchema,
   SessionTagsPatchSchema,
   SessionTagsSchema,
+  StartRefusalSchema,
   SteerCreateSchema,
   type SteerSchema,
-  TranscriptPageSchema,
   TranscriptQuerySchema,
+  type TurnCredentialRefusedSchema,
   TurnPathSchema,
   TurnSendSchema,
-  TurnWaitQuerySchema,
 } from "@tumpel/schemas";
+import { validate as isUuid } from "uuid";
 import type { z } from "zod";
+import { boundedTo } from "./bounded-detail.ts";
 import { compactorOf } from "./compact.ts";
 import { DISCONNECTED_FIX, disconnectedDetail } from "./connector-rows.ts";
 import { deployInProgress } from "./deploy-drain.ts";
-import { waitOnChannel } from "./events.ts";
 import { githubRepository, notARepository, readIssue, repositoryUrl } from "./github.ts";
 import {
   GOAL_FOLDS,
@@ -29,17 +31,26 @@ import {
   type HarnessCatalogEntry,
   pinnedEntry,
 } from "./harness-catalog.ts";
-import { type HostRecord, hostOf, listHosts, type Outcome, type Refused } from "./hosts.ts";
-import { issues, json, noContent, parseBody, problem } from "./http.ts";
+import { type CredentialRefusal, harnessCredentialOf } from "./harness-credentials.ts";
+import { type HostRecord, hostOf, listHostRecords, type Outcome } from "./hosts.ts";
+import { issues, json, noContent, type Parsed, parseBody, problem, type Refused, refuse } from "./http.ts";
 import { type Caller, whoamiOf } from "./identity.ts";
 import type { Env } from "./index.ts";
-import type { StoredPersona } from "./persona-files.ts";
-import type { Unplaceable } from "./placement.ts";
-import { releaseUnreadable } from "./releases.ts";
-import { unreadableSecretSet } from "./secret-members.ts";
+import {
+  degradedOnly,
+  diskShortDetail,
+  fullUsages,
+  memoryAction,
+  type NeverPlaceableCause,
+  placementRefusals,
+  pressureOn,
+  reservationLimit,
+  type Unplaceable,
+} from "./placement.ts";
+import { imageNotReleased, releaseUnreadable } from "./releases.ts";
+import { type PersonaSecretRead, type SecretSetUnionRefused, unreadableSecretSet } from "./secret-members.ts";
 import { settingsOf } from "./settings.ts";
-import type { SecretSetRead } from "./tenant.ts";
-import { tenantApi } from "./tenant-api.ts";
+import { type TenantResult, tenantApi } from "./tenant-api.ts";
 import {
   type CredentialHandover,
   type NewSession,
@@ -52,44 +63,48 @@ import {
   type StartedSession,
   type StartedSessionFromIssue,
   type StopFailure,
-  type TranscriptCursor,
   type Turn,
   type TurnFailure,
   type TurnSend,
 } from "./tenant-sessions.ts";
 import { ticketBranch, ticketPrompt } from "./ticket-prompt.ts";
-import { DEFAULT_PAGE_BYTES, decodeLines, emptyPage, type Page, pageOf, type TranscriptLine } from "./transcript.ts";
+import {
+  chunksFrom,
+  chunksWithin,
+  DEFAULT_PAGE_BYTES,
+  decodeLines,
+  emptyPage,
+  pageOf,
+  type Range,
+  type StoredChunk,
+  type TranscriptCursor,
+  type TranscriptLine,
+  type TranscriptPage,
+  transcriptPage,
+  transcriptPrefix,
+} from "./transcript.ts";
+import { dropRoute } from "./trigger-routes.ts";
 
-export type TranscriptPage = z.infer<typeof TranscriptPageSchema>;
 export type TranscriptQuery = z.infer<typeof TranscriptQuerySchema>;
-export type SessionListQuery = z.infer<typeof SessionListQuerySchema>;
+const PAGE_LIMIT = SessionListQuerySchema.shape.limit;
+const unpagedList: z.core.$ZodErrorMap = (issue) =>
+  issue.input === undefined
+    ? "a session list reads one page: send limit (1 to 50), and after set to the last sessionId of a page to read the next"
+    : undefined;
+
+export const PagedSessionListQuerySchema = SessionListQuerySchema.extend({
+  limit: PAGE_LIMIT.clone({ ...PAGE_LIMIT.def, error: unpagedList }),
+});
+export type SessionListQuery = z.infer<typeof PagedSessionListQuerySchema>;
 type Steer = z.infer<typeof SteerSchema>;
 type SessionStopQuery = z.infer<typeof SessionStopQuerySchema>;
 export type SessionStartFromIssue = z.infer<typeof SessionStartFromIssueSchema>;
 
-export interface CompactTranscriptLine {
-  lineSeq: number;
-  text: string;
-  createdAt: number;
-  durationMs: number;
-}
+type Accepted<T> = Extract<Outcome<T>, { ok: true }>;
 
-export interface CompactTranscriptTurn {
-  turnId: string;
-  lines: CompactTranscriptLine[];
-  startedAt: number;
-  endedAt: number;
-}
+const ok = <T>(value: T): Accepted<T> => ({ ok: true, value });
 
-const refuse = (status: Refused["status"], refused: Refused["problem"]): Refused => ({
-  ok: false,
-  status,
-  problem: refused,
-});
-
-const ok = <T>(value: T): Outcome<T> => ({ ok: true, value });
-
-const sessionNotFound = (sessionId: string): Refused =>
+export const sessionNotFound = (sessionId: string): Refused =>
   refuse(404, {
     code: "NotFound",
     title: "No such session",
@@ -97,24 +112,47 @@ const sessionNotFound = (sessionId: string): Refused =>
     fix: "List your sessions and use one of their ids",
   });
 
+const SessionNameSchema = SessionBaseSchema.shape.name.unwrap();
+
+const SESSION_SEGMENT_MAX = 64 * 12;
+
+const decodedSegment = (segment: string): string | null => {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return null;
+  }
+};
+
+const malformedSessionReference = (detail: string): Refused =>
+  refuse(400, {
+    code: "InvalidRequest",
+    title: "Not a session id or name",
+    detail,
+    fix: "Name the session by its sessionId or by its name, such as wise owl",
+  });
+
 const sessionArchived = (sessionId: string, refused: string): Refused =>
   refuse(409, {
     code: "SessionArchived",
     title: "Session archived",
     detail: `session ${sessionId} is archived and takes no ${refused}`,
-    fix: "Start a new session; the archived session's transcript stays readable",
+    fix: "Start a new session",
   });
 
 const hostOffline = async (env: Env, caller: Caller, session: Session, retry: string): Promise<Refused | null> => {
+  if (session.state === "Queued") return null;
   const host = await hostOf(env.DB, caller.tenantId, session.hostId);
-  if (host?.state === "Online") return null;
+  if (host !== null && host.state !== "Revoked" && session.state !== "Unknown") return null;
   return refuse(409, {
     code: "HostOffline",
     title: "Host offline",
     detail:
       host === null
         ? "the session's host is no longer enrolled"
-        : `the session runs on host ${host.name}, which is ${host.state}`,
+        : host.state === "Revoked"
+          ? `the session runs on host ${host.name}, which is Revoked`
+          : `the session runs on host ${host.name}, which has not reported to the control plane within its heartbeat grace`,
     fix: `Start tumpel-supervisor run on that host, then ${retry}`,
   });
 };
@@ -127,12 +165,15 @@ const turnNotFound = (turnId: string): Refused =>
     fix: "List the session's turns and use one of their ids",
   });
 
-export const credentialRefused = (refusal: CredentialRefusal, owner: string, harness: string, retry: string): Refused =>
+const credentialRefused = (refusal: CredentialRefusal, owner: string, harness: string, retry: string): Refused =>
   refuse(422, credentialProblem(refusal, owner, harness, retry));
 
 export const why = (refused: Unplaceable): string => {
   const named = refused.host.name;
+  if (refused.reason === "NotOnline" && refused.host.state === "Offline")
+    return `${named} has not reported to the control plane within its heartbeat grace and counts as Degraded until it sends a heartbeat`;
   if (refused.reason === "NotOnline") return `${named} is ${refused.host.state}`;
+  if (refused.reason === "NotHealthy") return `${named} reports itself ${refused.host.reportedHealth}`;
   if (refused.reason === "NoImage") {
     const { harness, harnessVersion, architectures } = refused.image;
     const carried =
@@ -141,32 +182,39 @@ export const why = (refused: Unplaceable): string => {
         : `${harness} ${harnessVersion} guest images for ${architectures.join(", ")} only`;
     return `${named} is ${refused.host.architecture}, and the current release carries ${carried}`;
   }
-  if (refused.reason === "NoMemory") {
-    return `${named} has ${refused.usage.memoryAvailableMib} MiB of memory available, and the persona's boxes need ${refused.boxMemoryMib} MiB`;
-  }
   if (refused.reason === "NoConnectors") {
     return `${named} runs a supervisor too old to serve connectors`;
   }
-  if (refused.reason === "MemoryFull") {
-    return `${named} gives boxes ${refused.usage.memoryBudgetMib} MiB of memory and its boxes hold ${refused.usage.memoryHeldMib} MiB of it, and the persona's boxes need ${refused.boxMemoryMib} MiB`;
+  if (refused.reason === "UnderPressure") {
+    return `${named} reports ${pressureOn(refused.usage)}, so it takes no new box until a report shows it above the floor`;
   }
   if (refused.reason === "NoDisk") {
-    return `${named} gives box disks ${refused.usage.diskBudgetMib} MiB and its boxes hold ${refused.usage.diskHeldMib} MiB of it, and the persona's boxes need ${refused.boxDiskMib} MiB`;
+    return `${named} ${diskShortDetail(refused.usage, refused.host.diskOversubscriptionPercent, refused.boxDiskMib)}`;
   }
-  return `${named} runs a turn in all ${refused.usage.boxCapacity} of its box slots`;
+  return `${named} has ${reservationLimit(refused.usage, refused.host.memoryOversubscriptionPercent)}, its boxes reserve ${refused.usage.memoryHeldMib} MiB of it, and the persona's boxes need ${refused.boxMemoryMib} MiB`;
 };
 
-export const placeableFix = (hosts: Unplaceable[], retry: string): string => {
+const capitalized = (text: string): string => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
+
+const roomless = (hosts: readonly Unplaceable[]): boolean =>
+  hosts.some(({ reason }) => reason === "MemoryFull" || reason === "UnderPressure");
+
+const roomFix = (hosts: readonly Unplaceable[], box: "Session" | "Setup", retry: string): string => {
+  const full = fullUsages(hosts);
+  return full.length > 0
+    ? capitalized(memoryAction(full, box, retry))
+    : `Wait for the host's running boxes to free memory or disk, or enrol another host, then ${retry}`;
+};
+
+export const placeableFix = (hosts: Unplaceable[], box: "Session" | "Setup", retry: string): string => {
   const [lacking] = hosts.flatMap((each) => (each.reason === "NoImage" ? [each.image] : []));
-  if (lacking === undefined && hosts.some(({ reason }) => reason === "NoMemory")) {
-    return `Lower the persona's boxMemoryMib toward the ${BoxMemoryLimit.DefaultMib} MiB default, free memory on a host, or enrol a host with more memory, then ${retry}`;
-  }
   if (lacking === undefined && hosts.some(({ reason }) => reason === "NoConnectors")) {
     return `Let a host update its supervisor to the current release, or use a persona without connectors, then ${retry}`;
   }
   if (lacking === undefined && hosts.some(({ reason }) => reason === "NoDisk")) {
-    return `Lower the persona's boxDiskMib toward the 32768 MiB default, free disk on a host, or enrol a host with more disk, then ${retry}`;
+    return `Lower the persona's boxDiskMib toward the 131072 MiB default, free disk on a host, or enrol a host with more disk, then ${retry}`;
   }
+  if (lacking === undefined && roomless(hosts)) return roomFix(hosts, box, retry);
   if (lacking === undefined) {
     return `Start the supervisor on a host, or enrol a new host, then ${retry}`;
   }
@@ -177,41 +225,91 @@ export const placeableFix = (hosts: Unplaceable[], retry: string): string => {
   return `Start the supervisor on an ${architectures.join(" or ")} host, or enrol a new one, then ${retry}`;
 };
 
-const unplaced = (hosts: Unplaceable[], retry: string): Refused => {
-  if (hosts.length === 0) {
-    return refuse(409, {
-      code: "NoHostAvailable",
-      title: "No host online",
-      detail: "your tenant has no hosts",
-      fix: `Enrol a host and start the supervisor on it, then ${retry}`,
-    });
+type PlacementRefusalCode = "PoolExhausted" | "NoHostAvailable" | "HostDegraded" | "ImageNotReleased";
+
+export const startRefusal = (
+  code: z.infer<typeof StartRefusalSchema>["code"],
+  detail: string,
+): z.infer<typeof StartRefusalSchema> => ({
+  code,
+  detail: boundedTo(StartRefusalSchema.shape.detail.maxLength, detail),
+});
+
+export const unplaced = (
+  tenantRefusals: Parameters<typeof placementRefusals>[0],
+  retry: string,
+): Refused<PlacementRefusalCode> => {
+  const hosts = placementRefusals(tenantRefusals);
+  if (hosts.length === 0) return neverPlaceableProblem({ reason: "NoHost" }, retry);
+  const [first] = hosts;
+  if (
+    first?.reason === "NoImage" &&
+    first.image.architectures.length === 0 &&
+    hosts.every((host) => host.reason === "NoImage")
+  ) {
+    return neverPlaceableProblem({ reason: "NotReleased", image: first.image }, retry);
   }
   const detail = hosts.map(why).join(", ");
-  if (hosts.some(({ reason }) => reason === "MemoryFull")) {
+  if (degradedOnly(hosts)) {
     return refuse(409, {
-      code: "PoolExhausted",
-      title: "Every host's box memory is in use",
-      detail: `no host of your tenant has memory for another box: ${detail}`,
-      fix: `Wait for a running turn to finish, lower the persona's boxMemoryMib, or enrol another host, then ${retry}`,
+      code: "HostDegraded",
+      title: "No healthy host",
+      detail: `no host of your tenant is healthy: ${detail}`,
+      fix: `Check that tumpel-supervisor runs on a host and reaches the control plane, then ${retry}`,
     });
   }
-  if (hosts.some(({ reason }) => reason === "Full")) {
+  if (roomless(hosts)) {
     return refuse(409, {
       code: "PoolExhausted",
-      title: "Every box slot is running a turn",
-      detail: `no host of your tenant has a free box slot: ${detail}`,
-      fix: `Wait for a running turn to finish, raise boxCapacity in runtime.json and rerun tumpel-supervisor install, or enrol another host, then ${retry}`,
+      title: "No host has room for another box",
+      detail: `no host of your tenant has room for another box: ${detail}`,
+      fix: roomFix(hosts, "Session", retry),
     });
   }
   return refuse(409, {
     code: "NoHostAvailable",
     title: "No host can take the session",
     detail: `no host of your tenant can take a session: ${detail}`,
-    fix: placeableFix(hosts, retry),
+    fix: placeableFix(hosts, "Session", retry),
   });
 };
 
-const stranded = (session: Session, hosts: HostRecord[], missingTurnIds: string[]): Refused => {
+export const neverPlaceableProblem = (
+  cause: NeverPlaceableCause,
+  retry: string,
+): Refused<"NoHostAvailable" | "ImageNotReleased"> => {
+  switch (cause.reason) {
+    case "NoHost":
+      return refuse(409, {
+        code: "NoHostAvailable",
+        title: "No host online",
+        detail: "your tenant has no hosts",
+        fix: `Enrol a host and start the supervisor on it, then ${retry}`,
+      });
+    case "NotReleased":
+      return refuse(422, imageNotReleased(cause.image.harness, cause.image.harnessVersion, retry));
+    case "NoArchitecture":
+      return refuse(409, {
+        code: "NoHostAvailable",
+        title: "No host can take the session",
+        detail: `no host of your tenant is ${cause.image.architectures.join(" or ")}, the architectures the ${cause.image.harness} ${cause.image.harnessVersion} guest image is released for`,
+        fix: `Start the supervisor on an ${cause.image.architectures.join(" or ")} host, or enrol a new one, then ${retry}`,
+      });
+    case "OverBudget":
+      return refuse(409, {
+        code: "NoHostAvailable",
+        title: "No host can take the session",
+        detail: `the persona's boxes need ${cause.boxMemoryMib} MiB of memory and ${cause.boxDiskMib} MiB of disk, and the largest admission budget of any host is ${cause.memoryBudgetMib} MiB of memory and ${cause.diskBudgetMib} MiB of disk`,
+        fix: `Lower the persona's boxMemoryMib or boxDiskMib, raise a host's oversubscription percent, or enrol a larger host, then ${retry}`,
+      });
+  }
+};
+
+export const stranded = (
+  session: { sessionId: string; hostId: string },
+  hosts: HostRecord[],
+  missingTurnIds: string[],
+): Refused<"HostOffline"> => {
   const host = hosts.find((listed) => listed.hostId === session.hostId);
   if (host === undefined) {
     throw new Error(`session ${session.sessionId} runs on host ${session.hostId}, which its tenant does not list`);
@@ -239,40 +337,57 @@ const personaNotFound = (personaId: string): Refused =>
 
 export interface StartCheck {
   personaId: string;
-  persona: StoredPersona | null;
   pins: readonly { harness: string; harnessVersion: string }[];
-  secretSet: (persona: StoredPersona) => SecretSetRead;
+  union: PersonaSecretRead;
   model: string;
   operation: string;
   now: number;
 }
 
-export const checkStart = (check: StartCheck): Outcome<HarnessCatalogEntry> => {
-  const { persona } = check;
-  if (persona === null) return personaNotFound(check.personaId);
+type CheckFailure =
+  | (Refused & { kind: "PersonaNotFound" | "Catalog" | "SecretSetUnreadable" })
+  | (Refused & { kind: "CredentialRefused" })
+  | (Refused & { kind: "SecretSetUnionRefused" });
+
+type StartFailure =
+  | CheckFailure
+  | (Refused & { kind: "ConnectorDisconnected" | "TagsOverLimit" | "Draining" | "ReleaseUnreadable" })
+  | (Refused<PlacementRefusalCode> & { kind: "Unplaced" })
+  | (Refused<"NoHostAvailable" | "ImageNotReleased"> & { kind: "NeverPlaceable" });
+
+type StartReply<T> = Accepted<T> | StartFailure;
+
+export const checkStart = (check: StartCheck): Accepted<HarnessCatalogEntry> | CheckFailure => {
+  const { union, personaId } = check;
+  if (union.kind === "PersonaNotFound") return { ...personaNotFound(personaId), kind: union.kind };
+  if (union.kind === "SecretSetUnionRefused") return secretUnionConflict(union);
+  if (union.kind === "Unreadable") {
+    return { kind: "SecretSetUnreadable", ...refuse(409, unreadableSecretSet(check.operation, union)) };
+  }
+  const { persona } = union;
   const entry = pinnedEntry(check.pins, persona.harness);
   if (entry === undefined) {
-    return refuse(422, {
-      code: "HarnessNotInCatalog",
-      title: "Harness not in the catalog",
-      detail: `persona ${persona.name} runs ${persona.harness}, of which the catalog has no version your tenant can run; it holds ${HARNESS_CATALOG.map((listed) => `${listed.harness} ${listed.harnessVersion}`).join(", ")}`,
-      fix: "Pin a listed version of that harness, or point the persona at a harness the catalog lists",
-    });
+    return {
+      kind: "Catalog",
+      ...refuse(422, {
+        code: "HarnessNotInCatalog",
+        title: "Harness not in the catalog",
+        detail: `persona ${persona.name} runs ${persona.harness}, of which the catalog has no version your tenant can run; it holds ${HARNESS_CATALOG.map((listed) => `${listed.harness} ${listed.harnessVersion}`).join(", ")}`,
+        fix: "Pin a listed version of that harness, or point the persona at a harness the catalog lists",
+      }),
+    };
   }
-  const read = check.secretSet(persona);
-  if (read.kind === "NotFound") {
-    throw new Error(`persona ${persona.personaId} names secret set ${persona.secretSetId}, which does not exist`);
-  }
-  if (read.kind === "Unreadable") return refuse(409, unreadableSecretSet(check.operation, read));
-  const { secretSet } = read;
-  const credential = checkModelCredential(entry, secretSet.keys, check.model, check.now);
-  if (credential.kind !== "Usable") {
-    return credentialRefused(
-      credential,
-      `secret set ${secretSet.name} of persona ${persona.name}`,
-      persona.harness,
-      "start again",
-    );
+  const credential = harnessCredentialOf(entry, union.members, check.model, check.now);
+  if (credential?.kind === "Expired") {
+    return {
+      kind: "CredentialRefused",
+      ...credentialRefused(
+        credential,
+        `secret set${union.names.length === 1 ? "" : "s"} ${union.names.join(", ")} of persona ${persona.name}`,
+        persona.harness,
+        "start again",
+      ),
+    };
   }
   return ok(entry);
 };
@@ -284,13 +399,11 @@ export const startable = async (
   model: string,
   operation: string,
   now: number,
-): Promise<Outcome<HarnessCatalogEntry>> => {
+): Promise<Accepted<HarnessCatalogEntry> | CheckFailure> => {
   const tenant = tenantApi(env.TENANT, tenantId);
-  const { persona } = await tenant.call("getPersona", { tenantId, personaId });
-  if (persona === null) return personaNotFound(personaId);
+  const { read: union } = await tenant.call("readPersonaSecretKeys", { tenantId, personaId });
   const { pins } = await tenant.call("listPins", {});
-  const { read } = await tenant.call("getSecretSet", { tenantId, secretSetId: persona.secretSetId });
-  return checkStart({ personaId, persona, pins, secretSet: () => read, model, operation, now });
+  return checkStart({ personaId, pins, union, model, operation, now });
 };
 
 export const startTarget = (repository: string): Outcome<string> => {
@@ -303,23 +416,16 @@ const prepareStart = async (
   caller: Caller,
   start: SessionStart,
   endpoint: string,
-  now: number,
-): Promise<Outcome<NewSession>> => {
-  const repository = startTarget(start.repository);
-  if (!repository.ok) return repository;
-  const checked = await startable(env, caller.tenantId, start.personaId, start.model, "sessions.start", now);
-  if (!checked.ok) return checked;
-  const entry = checked.value;
-  return ok({
-    principalId: caller.principalId,
-    startedBy: caller.origin,
-    hosts: await listHosts(env.DB, caller.tenantId),
-    harness: entry.harness,
-    harnessVersion: entry.harnessVersion,
-    endpoint,
-    start: { ...start, repository: repository.value },
-  });
-};
+  checked: HarnessCatalogEntry,
+): Promise<NewSession> => ({
+  principalId: caller.principalId,
+  startedBy: caller.origin,
+  hosts: await listHostRecords(env, caller.tenantId),
+  harness: checked.harness,
+  harnessVersion: checked.harnessVersion,
+  endpoint,
+  start,
+});
 
 const connectorDisconnected = (names: string[]): Refused =>
   refuse(409, {
@@ -329,20 +435,138 @@ const connectorDisconnected = (names: string[]): Refused =>
     fix: DISCONNECTED_FIX,
   });
 
-export const placed = <T>(started: SessionStarted<T>): Outcome<T> => {
-  if (started.kind === "Unplaced") return unplaced(started.hosts, "start again");
-  if (started.kind === "ConnectorDisconnected") return connectorDisconnected(started.names);
+export const secretUnionConflict = (refusal: SecretSetUnionRefused): Refused & { kind: "SecretSetUnionRefused" } => ({
+  kind: refusal.kind,
+  ...refuse(409, {
+    code: "Conflict",
+    title: "Persona secret sets conflict",
+    detail: refusal.detail,
+    fix: "Update the persona's secret sets or their members, then try again",
+  }),
+});
+
+export const placed = <T>(
+  started:
+    | Exclude<SessionStarted<T>, { kind: "Unplaced" }>
+    | SecretSetUnionRefused
+    | { kind: "Unplaced"; hosts: Parameters<typeof placementRefusals>[0] }
+    | z.infer<typeof TurnCredentialRefusedSchema>,
+  harness: string,
+): StartReply<T> => {
+  if (started.kind === "SecretSetUnionRefused") return secretUnionConflict(started);
+  if (started.kind === "CredentialRefused") {
+    return {
+      kind: started.kind,
+      ...credentialRefused(
+        ExpiredCredentialRefusalSchema.parse(started.refusal),
+        `the secret set of persona ${started.personaId}`,
+        harness,
+        "start again",
+      ),
+    };
+  }
+  if (started.kind === "Unplaced") return { kind: started.kind, ...unplaced(started.hosts, "start again") };
+  if (started.kind === "NeverPlaceable")
+    return { kind: started.kind, ...neverPlaceableProblem(started.cause, "start again") };
+  if (started.kind === "ConnectorDisconnected") {
+    return { kind: started.kind, ...connectorDisconnected(started.names) };
+  }
   if (started.kind === "TagsOverLimit") {
-    return refuse(422, {
-      code: "InvalidRequest",
-      title: "Too many tags",
-      detail: `the session would carry ${started.tags.length} tags, its own and the crew tags it inherits from the session that starts it: ${started.tags.join(", ")}; a session carries at most ${SESSION_TAG_LIMIT}`,
-      fix: `Start the session with ${started.tags.length - SESSION_TAG_LIMIT} fewer tags of its own`,
+    return {
+      kind: started.kind,
+      ...refuse(422, {
+        code: "InvalidRequest",
+        title: "Too many tags",
+        detail: `The session would carry ${started.tagCount} tags, including inherited crew tags. A session carries at most ${SESSION_TAG_LIMIT} tags.`,
+        fix: `Reduce the total by ${started.tagCount - SESSION_TAG_LIMIT} tags and start the session again`,
+      }),
+    };
+  }
+  if (started.kind === "Draining") return { kind: started.kind, ...refuse(503, deployInProgress("start again")) };
+  if (started.kind === "ReleaseUnreadable") {
+    return { kind: started.kind, ...refuse(422, releaseUnreadable(started.detail, "start again")) };
+  }
+  return ok(started.started);
+};
+
+export type SendFailure =
+  | (Refused & {
+      kind:
+        | "NotFound"
+        | "Archived"
+        | "GoalRefused"
+        | "Stranded"
+        | "Draining"
+        | "ReleaseUnreadable"
+        | "Stopping"
+        | "Failed"
+        | "ConnectorDisconnected";
+    })
+  | (Refused<PlacementRefusalCode> & { kind: "Unplaced" })
+  | (Refused & { kind: "CredentialRefused" })
+  | (Refused & { kind: "SecretSetUnionRefused" });
+
+export const refusalCode = (reply: StartFailure | SendFailure): z.infer<typeof StartRefusalSchema>["code"] | null => {
+  switch (reply.kind) {
+    case "Catalog":
+      return "HarnessNotInCatalog";
+    case "CredentialRefused":
+      return "CredentialExpired";
+    case "Stranded":
+    case "Unplaced":
+    case "NeverPlaceable":
+    case "PersonaNotFound":
+    case "SecretSetUnreadable":
+    case "SecretSetUnionRefused":
+    case "ConnectorDisconnected":
+    case "TagsOverLimit":
+    case "Draining":
+    case "ReleaseUnreadable":
+    case "NotFound":
+    case "Archived":
+    case "GoalRefused":
+    case "Stopping":
+    case "Failed":
+      return null;
+  }
+};
+
+type Refusing =
+  | { operation: "Start"; start: Pick<SessionStart, "personaId" | "model" | "tags"> }
+  | { operation: "Send"; sessionId: string };
+
+const recordRefusal = async <T>(
+  env: Env,
+  caller: Caller,
+  refusing: Refusing,
+  reply: Accepted<T> | StartFailure | SendFailure,
+  now: number,
+): Promise<Outcome<T>> => {
+  if (reply.ok) return reply;
+  const code = refusalCode(reply);
+  if (code === null) return reply;
+  const refusal = startRefusal(code, reply.problem.detail);
+  const tenant = tenantOf(env, caller);
+  if (refusing.operation === "Start") {
+    await tenant.call("recordStartRefusal", {
+      tenantId: caller.tenantId,
+      refusal,
+      personaId: refusing.start.personaId,
+      model: refusing.start.model,
+      caller: caller.origin,
+      requestedTags: refusing.start.tags ?? [],
+      now,
+    });
+  } else {
+    await tenant.call("recordSendRefusal", {
+      tenantId: caller.tenantId,
+      refusal,
+      caller: caller.origin,
+      sessionId: refusing.sessionId,
+      now,
     });
   }
-  if (started.kind === "Draining") return refuse(503, deployInProgress("start again"));
-  if (started.kind === "ReleaseUnreadable") return refuse(422, releaseUnreadable(started.detail, "start again"));
-  return ok(started.started);
+  return reply;
 };
 
 export const startSession = async (
@@ -352,12 +576,13 @@ export const startSession = async (
   endpoint: string,
   now: number,
 ): Promise<Outcome<StartedSession>> => {
-  const prepared = await prepareStart(env, caller, start, endpoint, now);
-  if (!prepared.ok) return prepared;
-  return placed(
-    (await tenantOf(env, caller).call("startSession", { tenantId: caller.tenantId, input: prepared.value, now }))
-      .started,
-  );
+  const repository = startTarget(start.repository);
+  if (!repository.ok) return repository;
+  const checked = await startable(env, caller.tenantId, start.personaId, start.model, "sessions.start", now);
+  if (!checked.ok) return recordRefusal(env, caller, { operation: "Start", start }, checked, now);
+  const input = await prepareStart(env, caller, { ...start, repository: repository.value }, endpoint, checked.value);
+  const { started } = await tenantOf(env, caller).call("startSession", { tenantId: caller.tenantId, input, now });
+  return recordRefusal(env, caller, { operation: "Start", start }, placed(started, checked.value.harness), now);
 };
 
 export const startSessionFromIssue = async (
@@ -371,12 +596,9 @@ export const startSessionFromIssue = async (
   if (target === null) return refuse(422, notARepository(`${start.owner}/${start.name}`));
   const issueUrl = `${repositoryUrl(target)}/issues/${start.issueNumber}`;
   const tenant = tenantOf(env, caller);
-  const { persona } = await tenantApi(env.TENANT, caller.tenantId).call("getPersona", {
-    tenantId: caller.tenantId,
-    personaId: start.personaId,
-  });
-  if (persona === null) return personaNotFound(start.personaId);
-  const { read: token } = await tenantApi(env.TENANT, caller.tenantId).call("repositoryReadToken", {
+  const checked = await startable(env, caller.tenantId, start.personaId, start.model, "sessions.start", now);
+  if (!checked.ok) return recordRefusal(env, caller, { operation: "Start", start }, checked, now);
+  const { read: token } = await tenant.call("repositoryReadToken", {
     tenantId: caller.tenantId,
     personaId: start.personaId,
     repository: target,
@@ -430,24 +652,20 @@ export const startSessionFromIssue = async (
     issue: { number: issue.number, title: issue.title, body: issue.body ?? "", url: issue.html_url },
     branch,
   });
-  const prepared = await prepareStart(
+  const input = await prepareStart(
     env,
     caller,
     { personaId: start.personaId, repository: repositoryUrl(target), model: start.model, prompt, tags: start.tags },
     endpoint,
+    checked.value,
+  );
+  const { started } = await tenant.call("startSessionFromIssue", {
+    tenantId: caller.tenantId,
+    input,
+    issue: { issueNumber: issue.number, title: issue.title, htmlUrl: issue.html_url, branch },
     now,
-  );
-  if (!prepared.ok) return prepared;
-  return placed(
-    (
-      await tenant.call("startSessionFromIssue", {
-        tenantId: caller.tenantId,
-        input: prepared.value,
-        issue: { issueNumber: issue.number, title: issue.title, htmlUrl: issue.html_url, branch },
-        now,
-      })
-    ).started,
-  );
+  });
+  return recordRefusal(env, caller, { operation: "Start", start }, placed(started, checked.value.harness), now);
 };
 
 export const getSession = async (env: Env, caller: Caller, sessionId: string): Promise<Outcome<Session>> => {
@@ -456,13 +674,46 @@ export const getSession = async (env: Env, caller: Caller, sessionId: string): P
 };
 
 export const listSessions = async (env: Env, caller: Caller, query: SessionListQuery): Promise<Outcome<Session[]>> => {
-  const filter: SessionFilter = {};
+  const filter: SessionFilter = { limit: query.limit };
   if (query.state !== undefined) filter.state = query.state;
   if (query.hostId !== undefined) filter.hostId = query.hostId;
   if (query.lastTurnBefore !== undefined) filter.lastTurnBefore = Date.parse(query.lastTurnBefore);
   if (query.tag !== undefined) filter.tags = query.tag;
   if (query.triggerId !== undefined) filter.triggerId = query.triggerId;
-  return ok((await tenantOf(env, caller).call("listSessions", { tenantId: caller.tenantId, filter })).sessions);
+  if (query.after !== undefined) filter.after = query.after;
+  const { sessions } = await tenantOf(env, caller).call("listSessions", { tenantId: caller.tenantId, filter });
+  if (sessions !== null) return ok(sessions);
+  return refuse(400, {
+    code: "InvalidRequest",
+    title: "No such session to page after",
+    detail: `after names ${query.after}, which is no session of your tenant`,
+    fix: "Send after as the sessionId of the last session of the previous page, or leave it out for the first page",
+  });
+};
+
+const SESSION_PAGE = 50;
+
+export const everySession = async (env: Env, tenantId: string, operation: string): Promise<Parsed<Session[]>> => {
+  const tenant = tenantApi(env.TENANT, tenantId);
+  const sessions: Session[] = [];
+  for (;;) {
+    const after = sessions.at(-1)?.sessionId;
+    const filter: SessionFilter = after === undefined ? { limit: SESSION_PAGE } : { limit: SESSION_PAGE, after };
+    const { sessions: page } = await tenant.call("listSessions", { tenantId, filter });
+    if (page === null) {
+      return {
+        ok: false,
+        response: problem(409, {
+          code: "Conflict",
+          title: "Session deleted during the read",
+          detail: `${operation} read the sessions page by page, and session ${after} was deleted before the next page`,
+          fix: "Run it again",
+        }),
+      };
+    }
+    sessions.push(...page);
+    if (page.length < SESSION_PAGE) return { ok: true, value: sessions };
+  }
 };
 
 export const refusedGoal = (session: Session, send: TurnSend): Refused | null => {
@@ -492,40 +743,86 @@ export const sendTurn = async (
   sessionId: string,
   send: TurnSend,
   now: number,
-): Promise<Outcome<Turn>> => {
+): Promise<Outcome<Turn>> =>
+  recordRefusal(env, caller, { operation: "Send", sessionId }, await sentReply(env, caller, sessionId, send, now), now);
+
+const sentReply = async (
+  env: Env,
+  caller: Caller,
+  sessionId: string,
+  send: TurnSend,
+  now: number,
+): Promise<Accepted<Turn> | SendFailure> => {
   const tenant = tenantOf(env, caller);
   const { session } = await tenant.call("getSession", { tenantId: caller.tenantId, sessionId });
-  if (session === null) return sessionNotFound(sessionId);
-  if (session.state === "Archived") return sessionArchived(sessionId, "turns");
+  if (session === null) return { kind: "NotFound", ...sessionNotFound(sessionId) };
+  if (session.state === "Archived") return { kind: "Archived", ...sessionArchived(sessionId, "turns") };
   const goal = refusedGoal(session, send);
-  if (goal !== null) return goal;
-  const hosts = await listHosts(env.DB, caller.tenantId);
-  const { sent } = await tenant.call("sendTurn", { tenantId: caller.tenantId, sessionId, send, hosts, now });
+  if (goal !== null) return { kind: "GoalRefused", ...goal };
+  const hosts = await listHostRecords(env, caller.tenantId);
+  const { sent } = await tenant.call("sendTurn", {
+    tenantId: caller.tenantId,
+    sessionId,
+    send,
+    hosts,
+    now,
+    caller: caller.origin,
+  });
   if (sent.kind === "Sent") return ok(sent.turn);
-  if (sent.kind === "Stranded") return stranded(session, hosts, sent.missingTurnIds);
-  if (sent.kind === "Unplaced") return unplaced(sent.hosts, "send the turn again");
-  if (sent.kind === "Draining") return refuse(503, deployInProgress("send the turn again"));
-  if (sent.kind === "ReleaseUnreadable") return refuse(422, releaseUnreadable(sent.detail, "send the turn again"));
-  if (sent.kind === "NotFound") return sessionNotFound(sessionId);
-  if (sent.kind === "Archived") return sessionArchived(sessionId, "turns");
+  return sendFailure(sent, sessionId, session, hosts);
+};
+
+export const sendFailure = (
+  sent: Exclude<TenantResult<"sendTurn">["sent"], { kind: "Sent" }>,
+  sessionId: string,
+  session: Session,
+  hosts: HostRecord[],
+): SendFailure => {
+  if (sent.kind === "Stranded") {
+    if (session.state === "Queued")
+      throw new Error(`session ${sessionId} is queued on no host, and its send was stranded`);
+    return { kind: sent.kind, ...stranded(session, hosts, sent.missingTurnIds) };
+  }
+  if (sent.kind === "Unplaced") return { kind: sent.kind, ...unplaced(sent.hosts, "send the turn again") };
+  if (sent.kind === "Draining") return { kind: sent.kind, ...refuse(503, deployInProgress("send the turn again")) };
+  if (sent.kind === "ReleaseUnreadable") {
+    return { kind: sent.kind, ...refuse(422, releaseUnreadable(sent.detail, "send the turn again")) };
+  }
+  if (sent.kind === "NotFound") return { kind: sent.kind, ...sessionNotFound(sessionId) };
+  if (sent.kind === "Archived") return { kind: sent.kind, ...sessionArchived(sessionId, "turns") };
   if (sent.kind === "Stopping") {
-    return refuse(409, {
-      code: "SessionStopping",
-      title: "Session stopping",
-      detail: `session ${sessionId} is stopping: its host is snapshotting it and tearing its box down`,
-      fix: `Wait until session ${sessionId} reads Stopped or Idle, then send again`,
-    });
+    return {
+      kind: sent.kind,
+      ...refuse(409, {
+        code: "SessionStopping",
+        title: "Session stopping",
+        detail: `session ${sessionId} is stopping: its host is snapshotting it and tearing its box down`,
+        fix: `Wait until session ${sessionId} reads Stopped or Idle, then send again`,
+      }),
+    };
   }
   if (sent.kind === "Failed") {
-    return refuse(409, {
-      code: "SessionFailed",
-      title: "Session failed",
-      detail: `session ${sessionId} could not clone ${session.repository} and takes no more turns; turn ${session.lastTurnId} failed RepositoryCloneFailed`,
-      fix: `Read the failure of turn ${session.lastTurnId}, archive the session, and start a new session on a repository that exists, as https://github.com/owner/name`,
-    });
+    return {
+      kind: sent.kind,
+      ...refuse(409, {
+        code: "SessionFailed",
+        title: "Session failed",
+        detail: `session ${sessionId} could not clone ${session.repository} and takes no more turns; turn ${session.lastTurnId} failed RepositoryCloneFailed`,
+        fix: `Read the failure of turn ${session.lastTurnId}, archive the session, and start a new session on a repository that exists, as https://github.com/owner/name`,
+      }),
+    };
   }
-  if (sent.kind === "ConnectorDisconnected") return connectorDisconnected(sent.names);
-  return credentialRefused(sent.refusal, `the secret set of persona ${sent.personaId}`, session.harness, "send again");
+  if (sent.kind === "ConnectorDisconnected") return { kind: sent.kind, ...connectorDisconnected(sent.names) };
+  if (sent.kind === "SecretSetUnionRefused") return secretUnionConflict(sent);
+  return {
+    kind: sent.kind,
+    ...credentialRefused(
+      ExpiredCredentialRefusalSchema.parse(sent.refusal),
+      `the secret set of persona ${sent.personaId}`,
+      session.harness,
+      "send again",
+    ),
+  };
 };
 
 export const stopSession = async (
@@ -548,14 +845,6 @@ export const stopSession = async (
   if (stopped.kind === "Stopping") return ok(stopped.session);
   if (stopped.kind === "NotFound") return sessionNotFound(sessionId);
   if (stopped.kind === "Archived") return sessionArchived(sessionId, "stop");
-  if (stopped.kind === "CancelUnspoken") {
-    return refuse(409, {
-      code: "TurnInFlight",
-      title: "A turn is running",
-      detail: `session ${sessionId} is running turn ${stopped.turnId} on host ${stopped.host}, whose supervisor is too old to cancel a turn`,
-      fix: `Wait for turn ${stopped.turnId} to finish, then stop again; the host updates its supervisor on its own once no box runs`,
-    });
-  }
   return refuse(409, {
     code: "TurnInFlight",
     title: "A turn is running",
@@ -573,7 +862,7 @@ export const archiveSession = async (
   const tenant = tenantOf(env, caller);
   const { session } = await tenant.call("getSession", { tenantId: caller.tenantId, sessionId });
   if (session === null) return sessionNotFound(sessionId);
-  if (session.state === "Idle") {
+  if (session.state === "Idle" || session.state === "Unknown") {
     const offline = await hostOffline(env, caller, session, "archive the session again");
     if (offline !== null) return offline;
   }
@@ -620,26 +909,24 @@ export const patchSessionTags = async (
   return refuse(422, {
     code: "InvalidRequest",
     title: "Too many tags",
-    detail: `session ${sessionId} would carry ${tagged.tags.length} tags, and a session carries at most ${SESSION_TAG_LIMIT}`,
-    fix: `Add fewer tags or remove ${tagged.tags.length - SESSION_TAG_LIMIT} more in the same patch, then send it again`,
+    detail: `session ${sessionId} would carry ${tagged.tagCount} tags, and a session carries at most ${SESSION_TAG_LIMIT}`,
+    fix: `Add fewer tags or remove ${tagged.tagCount - SESSION_TAG_LIMIT} more in the same patch, then send it again`,
   });
 };
 
-export const deleteSession = async (
-  env: Env,
-  caller: Caller,
-  sessionId: string,
-  now: number,
-): Promise<Outcome<null>> => {
+export const deleteSession = async (env: Env, caller: Caller, sessionId: string): Promise<Outcome<null>> => {
   const tenant = tenantOf(env, caller);
   const { session } = await tenant.call("getSession", { tenantId: caller.tenantId, sessionId });
   if (session === null) return sessionNotFound(sessionId);
-  if (session.state === "Idle") {
+  if (session.state === "Idle" || session.state === "Unknown") {
     const offline = await hostOffline(env, caller, session, "delete the session again");
     if (offline !== null) return offline;
   }
   const { deleted } = await tenant.call("deleteSession", { tenantId: caller.tenantId, sessionId });
-  if (deleted.kind === "Deleted") return ok(null);
+  if (deleted.kind === "Deleted") {
+    for (const triggerId of deleted.triggerIds) await dropRoute(env.DB, caller.tenantId, triggerId);
+    return ok(null);
+  }
   if (deleted.kind === "NotFound") return sessionNotFound(sessionId);
   if (deleted.state === "Archived") {
     return refuse(409, {
@@ -721,41 +1008,6 @@ export const listSteers = async (env: Env, caller: Caller, turnId: string): Prom
   return steers === null ? turnNotFound(turnId) : ok(steers);
 };
 
-export const waitTurns = async (
-  env: Env,
-  caller: Caller,
-  turnIds: string[],
-  timeoutSeconds: number,
-): Promise<Outcome<Turn[]>> => {
-  const tenant = tenantOf(env, caller);
-  const { tenantId } = caller;
-  const { listed } = await tenant.call("listEvents", {
-    tenantId,
-    afterEventId: null,
-    triggerId: null,
-    events: [],
-    sessionId: null,
-    waitSeconds: 0,
-  });
-  if (listed.kind !== "Read") throw new Error(`tenant ${tenantId} refused a read from the end of its event log`);
-  const read = () => tenant.call("waitTurns", { tenantId, turnIds, timeoutSeconds: 0 });
-  const first = (await read()).waited;
-  if (first.kind === "NotFound") return turnNotFound(first.turnId);
-  if (timeoutSeconds === 0 || first.turns.some((turn) => !IN_FLIGHT_TURNS.includes(turn.state))) return ok(first.turns);
-  const subscription = {
-    tenantId,
-    cursor: listed.page.lastEventId,
-    events: ["TurnCompleted" as const, "TurnFailed" as const],
-    sessionId: null,
-    triggerId: null,
-  };
-  await waitOnChannel(env, subscription, timeoutSeconds, (event) => turnIds.includes(String(event.turnId)));
-  const next = (await read()).waited;
-  return next.kind === "Read" ? ok(next.turns) : turnNotFound(next.turnId);
-};
-
-const IN_FLIGHT_TURNS: readonly string[] = ["Offered", "Running"];
-
 export const getTurnFailure = async (env: Env, caller: Caller, turnId: string): Promise<Outcome<TurnFailure>> => {
   const tenant = tenantOf(env, caller);
   const { failure } = await tenant.call("getTurnFailure", { tenantId: caller.tenantId, turnId });
@@ -770,32 +1022,30 @@ export const getTurnFailure = async (env: Env, caller: Caller, turnId: string): 
   });
 };
 
-const linesOf = async (env: Env, cursor: TranscriptCursor): Promise<TranscriptLine[]> => {
-  if (cursor.kind === "Lines") return cursor.lines;
-  const object = await env.STORE.get(cursor.storageKey, { range: cursor.range });
-  if (object === null) throw new Error(`transcript chunk ${cursor.storageKey} is indexed but missing from the store`);
+const readChunk = async (env: Env, storageKey: string, range: Range): Promise<TranscriptLine[]> => {
+  const object = await env.STORE.get(storageKey, { range });
+  if (object === null) throw new Error(`transcript chunk ${storageKey} is indexed but missing from the store`);
   return decodeLines(await object.text());
 };
 
-export const byTurn = (lines: readonly TranscriptLine[]): CompactTranscriptTurn[] => {
-  const turns: CompactTranscriptTurn[] = [];
-  let previousAt: number | null = null;
-  for (const { turnId, lineSeq, text, createdAt } of lines) {
-    const last = turns.at(-1);
-    const durationMs = previousAt === null ? 0 : createdAt - previousAt;
-    const line: CompactTranscriptLine = { lineSeq, text, createdAt, durationMs };
-    if (last !== undefined && last.turnId === turnId) {
-      last.lines.push(line);
-      last.endedAt = createdAt;
-    } else {
-      turns.push({ turnId, lines: [line], startedAt: createdAt, endedAt: createdAt });
-    }
-    previousAt = createdAt;
-  }
-  return turns;
+const linesOf = async (env: Env, cursor: TranscriptCursor): Promise<TranscriptLine[]> =>
+  cursor.kind === "Lines" ? [] : readChunk(env, cursor.storageKey, cursor.range);
+
+const COMPACT_READ_RAW_BYTES_PER_PAGE_BYTE = 8;
+
+const compactChunks = async (
+  env: Env,
+  prefix: string,
+  cursor: TranscriptCursor,
+  turnId: string | null,
+  maxBytes: number,
+): Promise<StoredChunk[]> => {
+  if (cursor.kind === "Lines") return [];
+  const listed = await chunksFrom(env.STORE, prefix, cursor.storageKey, cursor.range.length);
+  const other = turnId === null ? -1 : listed.findIndex((chunk) => chunk.turnId !== turnId);
+  return chunksWithin(other === -1 ? listed : listed.slice(0, other), maxBytes * COMPACT_READ_RAW_BYTES_PER_PAGE_BYTE);
 };
 
-const COMPACT_READ_PASSES = 8;
 const COMPACT_HARNESSES = [
   ...new Set(HARNESS_CATALOG.filter((entry) => entry.compactTranscript).map((entry) => entry.harness)),
 ];
@@ -810,20 +1060,16 @@ export const readTranscript = async (
   const maxBytes = query.maxBytes ?? DEFAULT_PAGE_BYTES;
   const chunkLines = settingsOf(env).transcriptChunkLines;
   const limit = query.limit ?? (compact ? null : chunkLines);
-  const readAfter = async (page: Page) =>
-    (
-      await tenantOf(env, caller).call("transcriptCursor", {
-        tenantId: caller.tenantId,
-        sessionId,
-        after: page.cursor,
-        turnId: query.turnId ?? null,
-        limit: compact || limit === null ? chunkLines : limit - page.lines.length,
-        ...(compact ? {} : { maxBytes: Math.max(1, maxBytes - page.bytes) }),
-      })
-    ).cursor;
-  let page = emptyPage(query.after ?? 0);
-  const cursor = await readAfter(page);
+  const readAfter = (after: number): Promise<TenantResult<"transcriptCursor">> =>
+    tenantOf(env, caller).call("transcriptCursor", {
+      tenantId: caller.tenantId,
+      sessionId,
+      after,
+      turnId: query.turnId ?? null,
+    });
+  const { cursor } = await readAfter(query.after ?? 0);
   if (cursor === null) return sessionNotFound(sessionId);
+  let page = emptyPage(cursor.start);
   const compactor = compact ? compactorOf(cursor.harness) : null;
   if (compact && compactor === null) {
     return refuse(422, {
@@ -833,38 +1079,40 @@ export const readTranscript = async (
       fix: "Read the transcript without compact",
     });
   }
+  const unreadable = (lineSeq: number) =>
+    refuse(422, {
+      code: "TranscriptLineUnreadable",
+      title: "Transcript line is not JSON",
+      detail: `line ${lineSeq} of session ${sessionId} is not JSON, so the transcript has no compact form from there`,
+      fix: "Read the transcript without compact",
+    });
+  if (compactor !== null) {
+    const prefix = transcriptPrefix(caller.tenantId, sessionId);
+    for (const chunk of await compactChunks(env, prefix, cursor, query.turnId ?? null, maxBytes)) {
+      const read = await readChunk(env, chunk.storageKey, { offset: 0, length: chunk.size });
+      const paged = pageOf(
+        page,
+        read.filter((line) => line.lineSeq > page.cursor),
+        compactor,
+        limit,
+        maxBytes,
+      );
+      if (!paged.ok) return unreadable(paged.lineSeq);
+      page = paged.page;
+      if (page.full) break;
+    }
+    return ok(transcriptPage(page, true, cursor, sessionId));
+  }
   let read = cursor;
-  for (let pass = 1; ; pass += 1) {
-    const fetched = await linesOf(env, read);
-    const paged = pageOf(page, fetched, compactor, limit, maxBytes);
-    if (!paged.ok) {
-      return refuse(422, {
-        code: "TranscriptLineUnreadable",
-        title: "Transcript line is not JSON",
-        detail: `line ${paged.lineSeq} of session ${sessionId} is not JSON, so the transcript has no compact form from there`,
-        fix: "Read the transcript without compact",
-      });
-    }
+  for (;;) {
+    const fetched = (await linesOf(env, read)).filter((line) => line.lineSeq > page.cursor);
+    const paged = pageOf(page, fetched, null, limit, maxBytes);
+    if (!paged.ok) return unreadable(paged.lineSeq);
     page = paged.page;
-    const settled = page.full || fetched.length === 0 || page.cursor >= read.lastLineSeq;
-    if (settled || (compactor !== null && pass === COMPACT_READ_PASSES)) {
-      const { sessionState } = read;
-      const finished = !read.inFlight && page.cursor >= read.lastLineSeq;
-      if (compactor === null) {
-        return ok(
-          TranscriptPageSchema.parse({ form: "Raw", sessionState, lines: page.lines, cursor: page.cursor, finished }),
-        );
-      }
-      return ok({
-        form: "Compact" as const,
-        sessionId,
-        sessionState,
-        turns: byTurn(page.lines),
-        cursor: page.cursor,
-        finished,
-      });
+    if (page.full || fetched.length === 0 || page.cursor >= read.lastLineSeq) {
+      return ok(transcriptPage(page, false, read, sessionId));
     }
-    const next = await readAfter(page);
+    const { cursor: next } = await readAfter(page.cursor);
     if (next === null) return sessionNotFound(sessionId);
     read = next;
   }
@@ -937,7 +1185,6 @@ const SESSION_POSTS = ["/turns", "/stop", "/archive"];
 const SESSION_TAG_METHODS = ["PUT", "PATCH"];
 const FROM_ISSUE_PATH = "/v1/sessions/from-issue";
 const TURN_PATH = /^\/v1\/turns\/([^/]+)(\/failure|\/cancel|\/steers)?$/;
-const TURN_WAIT_PATH = "/v1/turns/wait";
 const SNAPSHOT_PATH = /^\/v1\/snapshots\/([^/]+)$/;
 
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
@@ -947,12 +1194,27 @@ const sessionRoute = async (
   url: URL,
   env: Env,
   caller: Caller,
-  raw: string,
+  segment: string,
   action: string | undefined,
 ): Promise<Response> => {
+  const tooLong = malformedSessionReference("the session reference in the path is longer than 64 characters");
+  if (segment.length > SESSION_SEGMENT_MAX) return answer(tooLong);
+  const raw = decodedSegment(segment);
+  if (raw === null)
+    return answer(malformedSessionReference("the session reference in the path is not valid percent-encoding"));
   const path = SessionPathSchema.safeParse({ sessionId: raw });
-  if (!path.success) return answer(sessionNotFound(raw));
-  const { sessionId } = path.data;
+  if (!path.success) return answer(tooLong);
+  const named = SessionNameSchema.safeParse(raw.toLowerCase());
+  if (!isUuid(raw) && !named.success) {
+    return answer(
+      malformedSessionReference(
+        "the session reference in the path is neither a session id nor a session name of two words of letters joined by one space",
+      ),
+    );
+  }
+  const read = named.success ? await getSession(env, caller, named.data) : null;
+  if (read !== null && (!read.ok || (action === undefined && request.method === "GET"))) return answer(read);
+  const sessionId = read === null ? path.data.sessionId : read.value.sessionId;
   if (action === "/turns" && request.method === "POST") {
     const body = await parseBody(request, TurnSendSchema, "sessions.sendTurn");
     if (!body.ok) return body.response;
@@ -975,7 +1237,7 @@ const sessionRoute = async (
     return answer(await patchSessionTags(env, caller, sessionId, body.value, Date.now()));
   }
   if (request.method === "DELETE") {
-    const deleted = await deleteSession(env, caller, sessionId, Date.now());
+    const deleted = await deleteSession(env, caller, sessionId);
     return deleted.ok ? noContent() : answer(deleted);
   }
   if (action === "/turns") return answer(await listTurns(env, caller, sessionId));
@@ -1026,20 +1288,15 @@ export const handleSessions = async (
   }
   if (pathname === "/v1/sessions") {
     const tag = url.searchParams.getAll("tag");
-    const query = SessionListQuerySchema.safeParse({ ...queryOf(url, []), ...(tag.length > 0 ? { tag } : {}) });
+    const query = PagedSessionListQuerySchema.safeParse({
+      ...queryOf(url, ["limit"]),
+      ...(tag.length > 0 ? { tag } : {}),
+    });
     if (!query.success) return invalidQuery("sessions.list", query.error);
     return answer(await listSessions(env, caller, query.data));
   }
   if (session?.[1] !== undefined) {
-    return sessionRoute(request, url, env, caller, decodeURIComponent(session[1]), session[2]);
-  }
-  if (pathname === TURN_WAIT_PATH) {
-    const query = TurnWaitQuerySchema.safeParse({
-      ...queryOf(url, ["timeoutSeconds"]),
-      turnId: url.searchParams.getAll("turnId"),
-    });
-    if (!query.success) return invalidQuery("turns.wait", query.error);
-    return answer(await waitTurns(env, caller, query.data.turnId, query.data.timeoutSeconds));
+    return sessionRoute(request, url, env, caller, session[1], session[2]);
   }
   if (turn?.[1] !== undefined) {
     const raw = decodeURIComponent(turn[1]);

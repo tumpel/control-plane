@@ -1,4 +1,3 @@
-import { BoxDiskLimit, BoxMemoryLimit } from "@tumpel/schemas";
 import type {
   BootImage,
   HostMessage,
@@ -6,8 +5,10 @@ import type {
   StoredClaudeSetupCode,
   StoredClaudeSetupOffer,
 } from "./channel/protocol.ts";
+import { SIZED_SETUP_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
 import {
   advance,
+  boxOf,
   type ClaudeSetup,
   type ClaudeSetupEvent,
   type ClaudeSetupFailureReason,
@@ -15,7 +16,9 @@ import {
   type ClaudeSetupRow,
   harnessOf,
   overdue,
+  SETUP_BOX,
   SETUP_CREDENTIALS,
+  setupBox,
   setupOffer,
   stateOf,
   TOKEN_LIFETIME_MS,
@@ -24,11 +27,20 @@ import {
 import { base64Url, sameSecret } from "./crypto";
 import { seal, unseal } from "./envelope.ts";
 import { type HostRecord, hostOf } from "./hosts";
+import { newId } from "./id.ts";
 import { keyStoreOf } from "./key-store.ts";
-import { placeSession, type Unplaceable } from "./placement";
+import {
+  type ImageAvailability,
+  memoryAction,
+  type Placement,
+  placeSession,
+  shortDetail,
+  shortOf,
+  type Unplaceable,
+} from "./placement";
 import { signerOf } from "./presign";
-import { bootArchitectures, bootFor, bootImage, readRelease } from "./releases";
-import type { ClaudeSetupDeadline } from "./session-timer";
+import { bootFor, bootImage, readRelease } from "./releases";
+import { why } from "./sessions.ts";
 import { settingsOf } from "./settings";
 import { TenantPrebuilds } from "./tenant-prebuilds";
 import { type HostReply, sealContext, type TenantHostMessage } from "./tenant-sessions";
@@ -37,7 +49,8 @@ type ClaudeSetupDiscard = Extract<HostReply, { type: "ClaudeSetupBoxDiscard" }>;
 
 const BOX_TOKEN_PURPOSE = "tumpel-claude-setup-box-token-v1";
 const CLAUDE_SETUP_SELECT = `SELECT claude_setup_id, principal_id, secret_set_id, host_id, box_id, harness, harness_version, endpoint, state,
-  phase_due_at, sign_in_url, user_code, reason, detail, expires_at, ended_at, created_at, updated_at FROM claude_setups`;
+  phase_due_at, sign_in_url, user_code, reason, detail, expires_at, ended_at, created_at, updated_at, box_memory_mib, box_disk_mib
+  FROM claude_setups`;
 
 export interface NewClaudeSetup {
   principalId: string;
@@ -79,7 +92,9 @@ const isClaudeSetupMessage = (message: HostMessage): message is ClaudeSetupHostM
 
 const codeContext = (claudeSetupId: string): string => `claude-setup/${claudeSetupId}/code`;
 
-export class TenantClaudeSetups extends TenantPrebuilds {
+type SetupPlacementInputs = { kind: "Read"; image: ImageAvailability; hosts: HostRecord[] };
+
+export abstract class TenantClaudeSetups extends TenantPrebuilds {
   private claudeSetupRow(claudeSetupId: string): ClaudeSetupRow | null {
     const [row] = this.ctx.storage.sql
       .exec<ClaudeSetupRow>(`${CLAUDE_SETUP_SELECT} WHERE claude_setup_id = ?`, claudeSetupId)
@@ -87,14 +102,10 @@ export class TenantClaudeSetups extends TenantPrebuilds {
     return row ?? null;
   }
 
-  private async currentClaudeSetupRow(
-    tenantId: string,
-    claudeSetupId: string,
-    now: number,
-  ): Promise<ClaudeSetupRow | null> {
+  private async currentClaudeSetupRow(claudeSetupId: string, now: number): Promise<ClaudeSetupRow | null> {
     const row = this.claudeSetupRow(claudeSetupId);
     if (row === null || !overdue(row, now)) return row;
-    await this.discardClaudeSetupBox(row, await this.stepClaudeSetup(tenantId, row, { kind: "Deadline" }, now));
+    await this.discardClaudeSetupBox(row, await this.stepClaudeSetup(row, { kind: "Deadline" }, now));
     return this.claudeSetupRow(claudeSetupId);
   }
 
@@ -102,12 +113,6 @@ export class TenantClaudeSetups extends TenantPrebuilds {
     const row = this.claudeSetupRow(claudeSetupId);
     if (row === null) throw new Error(`Claude setup ${claudeSetupId} vanished while it was read back`);
     return toClaudeSetup(tenantId, row);
-  }
-
-  private claudeSetupTimer(tenantId: string, claudeSetupId: string, at: number | null): Promise<void> {
-    return this.env.SESSION_TIMER.getByName(claudeSetupId).set(tenantId, {
-      ClaudeSetup: at === null ? null : { claudeSetupId, at },
-    });
   }
 
   private async boxToken(tenantId: string, claudeSetupId: string): Promise<string> {
@@ -135,23 +140,12 @@ export class TenantClaudeSetups extends TenantPrebuilds {
     if (set === undefined) return { kind: "NoSecretSet" };
     const other = this.otherCredential(input.secretSetId, input.harness);
     if (other !== null) return { kind: "OtherCredential", name: other };
-    const release = await readRelease(this.env.RELEASES, now);
-    if (release.kind === "Unreadable") return { kind: "ReleaseUnreadable", detail: release.detail };
-    const placement = placeSession(
-      input.hosts,
-      this.listHostUsage(tenantId),
-      {
-        harness: input.harness,
-        harnessVersion: input.harnessVersion,
-        architectures: bootArchitectures(release, input.harness, input.harnessVersion),
-      },
-      { boxMemoryMib: BoxMemoryLimit.DefaultMib, boxDiskMib: BoxDiskLimit.DefaultMib },
-      false,
-      this.heldBoxes(),
-    );
+    const inputs = await this.setupPlacementInputs(tenantId, input.harness, input.harnessVersion, now);
+    if (inputs.kind === "ReleaseUnreadable") return inputs;
+    const placement = this.placeSetupBox(tenantId, inputs, now);
     if (placement.kind === "Refused") return { kind: "Unplaced", hosts: placement.hosts };
     const settings = settingsOf(this.env);
-    const claudeSetupId = crypto.randomUUID();
+    const claudeSetupId = newId();
     const dueAt = now + settings.claudeSetupUrlBudgetSeconds * 1000;
     const running = this.runningClaudeSetupRow(input.secretSetId);
     const superseded =
@@ -163,33 +157,145 @@ export class TenantClaudeSetups extends TenantPrebuilds {
         now,
       );
     sql.exec(
-      `INSERT INTO claude_setups (claude_setup_id, principal_id, secret_set_id, host_id, box_id, harness, harness_version, endpoint, state, phase_due_at, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Starting', ?, ?, ?)`,
+      `INSERT INTO claude_setups (claude_setup_id, principal_id, secret_set_id, host_id, box_id, harness, harness_version, endpoint, state, phase_due_at, created_at, updated_at, box_memory_mib, box_disk_mib)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Starting', ?, ?, ?, ?, ?)`,
       claudeSetupId,
       input.principalId,
       input.secretSetId,
       placement.host.hostId,
-      crypto.randomUUID(),
+      newId(),
       input.harness,
       input.harnessVersion,
       input.endpoint,
       dueAt,
       now,
       now,
+      placement.box.boxMemoryMib,
+      placement.box.boxDiskMib,
     );
+    if (placement.evict.length > 0)
+      sql.exec("INSERT INTO claude_setup_waits (claude_setup_id) VALUES (?)", claudeSetupId);
     const row = this.claudeSetupRow(claudeSetupId);
     if (row === null) throw new Error(`Claude setup ${claudeSetupId} was created and then not found`);
     if (running !== null && superseded) {
-      await this.discardClaudeSetupBox(running, await this.endFailedClaudeSetup(tenantId, running, true));
+      await this.discardClaudeSetupBox(running, await this.endFailedClaudeSetup(running, true));
     }
-    await this.claudeSetupTimer(tenantId, claudeSetupId, dueAt);
-    const offer: StoredClaudeSetupOffer = { type: "ClaudeSetupBoxOffer", claudeSetupId, boxId: row.box_id };
-    await this.host(row.host_id).send(offer);
+    if (placement.evict.length > 0) await this.evictBoxes(tenantId, placement.evict, now);
+    else await this.offerSetupBox(row);
     return { kind: "Started", setup: toClaudeSetup(tenantId, row) };
   }
 
+  private async setupPlacementInputs(
+    tenantId: string,
+    harness: string,
+    harnessVersion: string,
+    now: number,
+  ): Promise<SetupPlacementInputs | { kind: "ReleaseUnreadable"; detail: string }> {
+    const image = await this.imageAvailability(harness, harnessVersion, now);
+    if (image.kind === "ReleaseUnreadable") return image;
+    return { kind: "Read", image: image.image, hosts: await this.hostRecords(tenantId, harness) };
+  }
+
+  private placeSetupBox(tenantId: string, { image, hosts }: SetupPlacementInputs, now: number): Placement {
+    return placeSession(hosts, this.listHostUsage(tenantId), image, setupBox, this.heldBoxes());
+  }
+
+  private claimsWait({ claude_setup_id, host_id, box_id }: ClaudeSetupRow): boolean {
+    const { rowsWritten } = this.ctx.storage.sql.exec(
+      `DELETE FROM claude_setup_waits WHERE claude_setup_id = ?1 AND claude_setup_id IN (
+        SELECT claude_setup_id FROM claude_setups WHERE host_id = ?2 AND box_id = ?3 AND state = 'Starting')`,
+      claude_setup_id,
+      host_id,
+      box_id,
+    );
+    return rowsWritten > 0;
+  }
+
+  private async offerSetupBox(row: ClaudeSetupRow): Promise<void> {
+    const offer: StoredClaudeSetupOffer = {
+      type: "ClaudeSetupBoxOffer",
+      claudeSetupId: row.claude_setup_id,
+      boxId: row.box_id,
+    };
+    await this.host(row.host_id).send(offer);
+  }
+
+  protected async offerRoomedSetup(tenantId: string, hostId: string, onShort: "Wait" | "Fail"): Promise<void> {
+    if (this.waitingSetup(hostId) === undefined) return;
+    const host = await this.hostEntry(tenantId, hostId);
+    const row = this.waitingSetup(hostId);
+    if (row === undefined) return;
+    const usage = this.listHostUsage(tenantId).find((each) => each.hostId === hostId);
+    if (usage === undefined) return;
+    const now = Date.now();
+    const box = boxOf(row);
+    const short = shortOf(usage, host, box);
+    if (short === null) {
+      if (this.claimsWait(row)) await this.offerSetupBox(row);
+      return;
+    }
+    if (onShort === "Wait" || this.stoppingOn(hostId)) return;
+    const inputs = await this.setupPlacementInputs(tenantId, row.harness, row.harness_version, now);
+    const placement = inputs.kind === "ReleaseUnreadable" ? inputs : this.placeSetupBox(tenantId, inputs, now);
+    if (!this.claimsWait(row)) return;
+    if (placement.kind === "Placed") {
+      const moved = {
+        ...row,
+        host_id: placement.host.hostId,
+        box_memory_mib: placement.box.boxMemoryMib,
+        box_disk_mib: placement.box.boxDiskMib,
+      };
+      this.ctx.storage.sql.exec(
+        "UPDATE claude_setups SET host_id = ?, box_memory_mib = ?, box_disk_mib = ?, updated_at = ? WHERE claude_setup_id = ?",
+        moved.host_id,
+        moved.box_memory_mib,
+        moved.box_disk_mib,
+        now,
+        moved.claude_setup_id,
+      );
+      if (placement.evict.length === 0) return this.offerSetupBox(moved);
+      this.ctx.storage.sql.exec("INSERT INTO claude_setup_waits (claude_setup_id) VALUES (?)", moved.claude_setup_id);
+      return this.evictBoxes(tenantId, placement.evict, now);
+    }
+    const unplaced =
+      placement.kind === "ReleaseUnreadable"
+        ? `the published release is unreadable: ${placement.detail}`
+        : `no host of your tenant can take it: ${placement.hosts.map(why).join(", ")}`;
+    const stillShort = shortDetail(host, usage, box, short, "the setup");
+    const retry = "start the setup again";
+    const action = short === "Memory" ? memoryAction([usage], "Setup", retry) : retry;
+    await this.failClaudeSetup(row, "NoHostOnline", `${stillShort}, and ${unplaced}; ${action}`, now, false);
+  }
+
+  protected async failUncarriedSetups(hostId: string, channelProtocol: number, now: number): Promise<void> {
+    if (channelProtocol >= SIZED_SETUP_CHANNEL_PROTOCOL) return;
+    const rows = this.ctx.storage.sql
+      .exec<ClaudeSetupRow>(
+        `${CLAUDE_SETUP_SELECT} WHERE host_id = ? AND state = 'Starting' AND (box_memory_mib != ? OR box_disk_mib != ?)`,
+        hostId,
+        SETUP_BOX.boxMemoryMib,
+        SETUP_BOX.boxDiskMib,
+      )
+      .toArray();
+    for (const row of rows) {
+      const detail = `host ${hostId} reconnected on channel ${channelProtocol}, which cannot carry the setup's box of ${row.box_memory_mib} MiB of memory and ${row.box_disk_mib} MiB of disk it was placed with; start the setup again`;
+      await this.discardClaudeSetupBox(row, await this.failClaudeSetup(row, "NoHostOnline", detail, now, true));
+    }
+  }
+
+  private waitingSetup(hostId: string): ClaudeSetupRow | undefined {
+    const [row] = this.ctx.storage.sql
+      .exec<ClaudeSetupRow>(
+        `${CLAUDE_SETUP_SELECT} WHERE host_id = ? AND state = 'Starting'
+          AND claude_setup_id IN (SELECT claude_setup_id FROM claude_setup_waits) ORDER BY created_at LIMIT 1`,
+        hostId,
+      )
+      .toArray();
+    return row;
+  }
+
   protected async getClaudeSetup(tenantId: string, claudeSetupId: string, now: number): Promise<ClaudeSetup | null> {
-    const row = await this.currentClaudeSetupRow(tenantId, claudeSetupId, now);
+    const row = await this.currentClaudeSetupRow(claudeSetupId, now);
     return row === null ? null : toClaudeSetup(tenantId, row);
   }
 
@@ -207,7 +313,7 @@ export class TenantClaudeSetups extends TenantPrebuilds {
     const running = this.runningClaudeSetupRow(secretSetId);
     if (running === null) return [];
     if (!overdue(running, now)) return [toClaudeSetup(tenantId, running)];
-    await this.discardClaudeSetupBox(running, await this.stepClaudeSetup(tenantId, running, { kind: "Deadline" }, now));
+    await this.discardClaudeSetupBox(running, await this.stepClaudeSetup(running, { kind: "Deadline" }, now));
     return [];
   }
 
@@ -217,7 +323,7 @@ export class TenantClaudeSetups extends TenantPrebuilds {
     code: string,
     now: number,
   ): Promise<ClaudeSetupCoded> {
-    const row = await this.currentClaudeSetupRow(tenantId, claudeSetupId, now);
+    const row = await this.currentClaudeSetupRow(claudeSetupId, now);
     if (row === null) return { kind: "NotFound" };
     const step = advance(claudeSetupId, harnessOf(row), stateOf(row), { kind: "Code" }, settingsOf(this.env));
     if (step.kind === "Refuse") return { kind: "NotWaiting", detail: step.detail };
@@ -233,7 +339,6 @@ export class TenantClaudeSetups extends TenantPrebuilds {
       claudeSetupId,
     ).rowsWritten;
     if (moved === 0) return { kind: "NotWaiting", detail: `Claude setup ${claudeSetupId} already took a code` };
-    await this.claudeSetupTimer(tenantId, claudeSetupId, dueAt);
     const stored: StoredClaudeSetupCode = { type: "ClaudeSetupBoxCode", claudeSetupId, boxId: row.box_id };
     await this.host(row.host_id).send(stored);
     return { kind: "Coded", setup: this.presentClaudeSetup(tenantId, claudeSetupId) };
@@ -249,7 +354,7 @@ export class TenantClaudeSetups extends TenantPrebuilds {
   ): Promise<ClaudeSetupStored> {
     if (this.claudeSetupRow(claudeSetupId) === null) return { kind: "NotFound" };
     if (!sameSecret(credential, await this.boxToken(tenantId, claudeSetupId))) return { kind: "Refused" };
-    const row = await this.currentClaudeSetupRow(tenantId, claudeSetupId, now);
+    const row = await this.currentClaudeSetupRow(claudeSetupId, now);
     if (row === null) return { kind: "NotFound" };
     const harness = harnessOf(row);
     const step = advance(claudeSetupId, harness, stateOf(row), { kind: "Stored" }, settingsOf(this.env));
@@ -264,7 +369,7 @@ export class TenantClaudeSetups extends TenantPrebuilds {
     const { member, provider, kind } = SETUP_CREDENTIALS[harness];
     if (harness === "Codex" && tokenExpiresAt === undefined) {
       const detail = `the box of Claude setup ${claudeSetupId} sent the Codex token without expiresAt; the token was discarded with the box. Update the host's supervisor, then start the Codex sign-in again`;
-      await this.failClaudeSetup(tenantId, row, "TokenNotStored", detail, now, false);
+      await this.failClaudeSetup(row, "TokenNotStored", detail, now, false);
       return { kind: "NotStored", detail };
     }
     const sealed = await seal(await this.dataKey(), token, sealContext(secretSetId, member));
@@ -309,15 +414,27 @@ export class TenantClaudeSetups extends TenantPrebuilds {
     if (written.kind === "NotWaiting") return written;
     if (written.kind === "NotStored") {
       const detail = `${written.detail}; the minted token was discarded with the box. Fix the secret set, then start the ${SETUP_CREDENTIALS[harness].name} setup again`;
-      await this.failClaudeSetup(tenantId, row, "TokenNotStored", detail, now, false);
+      await this.failClaudeSetup(row, "TokenNotStored", detail, now, false);
       return { kind: "NotStored", detail };
     }
-    await this.claudeSetupTimer(tenantId, claudeSetupId, null);
     return { kind: "Stored" };
   }
 
+  protected async failUnheldClaudeSetups(hostId: string, held: readonly string[], now: number): Promise<void> {
+    const rows = this.ctx.storage.sql
+      .exec<ClaudeSetupRow>(
+        `${CLAUDE_SETUP_SELECT} WHERE host_id = ? AND state IN ('AwaitingCode', 'Minting')
+          AND claude_setup_id NOT IN (SELECT value FROM json_each(?))`,
+        hostId,
+        JSON.stringify(held),
+      )
+      .toArray();
+    const detail = `host ${hostId} reported the boxes it holds and the setup's box was not among them; start the setup again`;
+    for (const row of rows)
+      await this.discardClaudeSetupBox(row, await this.failClaudeSetup(row, "NoHostOnline", detail, now, true));
+  }
+
   private async failClaudeSetup(
-    tenantId: string,
     row: ClaudeSetupRow,
     reason: ClaudeSetupFailureReason,
     detail: string,
@@ -325,7 +442,7 @@ export class TenantClaudeSetups extends TenantPrebuilds {
     discard: boolean,
   ): Promise<ClaudeSetupDiscard | null> {
     if (!this.markClaudeSetupFailed(row, reason, detail, now)) return null;
-    return this.endFailedClaudeSetup(tenantId, row, discard);
+    return this.endFailedClaudeSetup(row, discard);
   }
 
   private markClaudeSetupFailed(
@@ -334,25 +451,22 @@ export class TenantClaudeSetups extends TenantPrebuilds {
     detail: string,
     now: number,
   ): boolean {
-    return (
-      this.ctx.storage.sql.exec(
-        `UPDATE claude_setups SET state = 'Failed', reason = ?, detail = ?, sealed_code = NULL, ended_at = ?, updated_at = ?
+    const sql = this.ctx.storage.sql;
+    const failed = sql.exec(
+      `UPDATE claude_setups SET state = 'Failed', reason = ?, detail = ?, sealed_code = NULL, ended_at = ?, updated_at = ?
         WHERE claude_setup_id = ? AND state IN ('Starting', 'AwaitingCode', 'Minting')`,
-        reason,
-        detail,
-        now,
-        now,
-        row.claude_setup_id,
-      ).rowsWritten > 0
-    );
+      reason,
+      detail,
+      now,
+      now,
+      row.claude_setup_id,
+    ).rowsWritten;
+    if (failed === 0) return false;
+    sql.exec("DELETE FROM claude_setup_waits WHERE claude_setup_id = ?", row.claude_setup_id);
+    return true;
   }
 
-  private async endFailedClaudeSetup(
-    tenantId: string,
-    row: ClaudeSetupRow,
-    discard: boolean,
-  ): Promise<ClaudeSetupDiscard | null> {
-    await this.claudeSetupTimer(tenantId, row.claude_setup_id, null);
+  private async endFailedClaudeSetup(row: ClaudeSetupRow, discard: boolean): Promise<ClaudeSetupDiscard | null> {
     if (!discard) return null;
     return { type: "ClaudeSetupBoxDiscard", claudeSetupId: row.claude_setup_id, boxId: row.box_id };
   }
@@ -362,14 +476,14 @@ export class TenantClaudeSetups extends TenantPrebuilds {
   }
 
   private async stepClaudeSetup(
-    tenantId: string,
     row: ClaudeSetupRow,
-    event: ClaudeSetupEvent,
+    input: ClaudeSetupEvent,
     now: number,
   ): Promise<ClaudeSetupDiscard | null> {
+    const event: ClaudeSetupEvent = overdue(row, now) ? { kind: "Deadline" } : input;
     const step = advance(row.claude_setup_id, harnessOf(row), stateOf(row), event, settingsOf(this.env));
     if (step.kind === "Fail") {
-      return this.failClaudeSetup(tenantId, row, step.reason, step.detail, now, event.kind !== "BoxFailed");
+      return this.failClaudeSetup(row, step.reason, step.detail, now, event.kind !== "BoxFailed");
     }
     if (step.kind !== "Advance" || event.kind !== "Url") return null;
     const dueAt = now + step.dueInSeconds * 1000;
@@ -382,7 +496,6 @@ export class TenantClaudeSetups extends TenantPrebuilds {
       now,
       row.claude_setup_id,
     );
-    await this.claudeSetupTimer(tenantId, row.claude_setup_id, dueAt);
     return null;
   }
 
@@ -403,13 +516,7 @@ export class TenantClaudeSetups extends TenantPrebuilds {
       message.type === "ClaudeSetupBoxUrl"
         ? { kind: "Url", signInUrl: message.signInUrl, userCode: message.userCode ?? null }
         : { kind: "BoxFailed", reason: message.reason, detail: message.detail };
-    return this.stepClaudeSetup(tenantId, row, event, Date.now());
-  }
-
-  protected async claudeSetupDeadlineReached(tenantId: string, deadline: ClaudeSetupDeadline): Promise<void> {
-    const row = this.claudeSetupRow(deadline.claudeSetupId);
-    if (row === null || row.phase_due_at !== deadline.at) return;
-    await this.discardClaudeSetupBox(row, await this.stepClaudeSetup(tenantId, row, { kind: "Deadline" }, Date.now()));
+    return this.stepClaudeSetup(row, event, Date.now());
   }
 
   private async claudeSetupImage(
@@ -481,7 +588,7 @@ export class TenantClaudeSetups extends TenantPrebuilds {
     }
     const image = await this.claudeSetupImage(tenantId, row, hostId, now);
     if (typeof image === "string") {
-      await this.failClaudeSetup(tenantId, row, "SetupUrlMissing", image, now, false);
+      await this.failClaudeSetup(row, "SetupUrlMissing", image, now, false);
       return withdrawn;
     }
     const token = await this.boxToken(tenantId, row.claude_setup_id);

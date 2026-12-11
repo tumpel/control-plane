@@ -1,11 +1,12 @@
 import { type EventPageSchema, EventQuerySchema } from "@tumpel/schemas";
 import type { z } from "zod";
-import { channelUrl, eventCursorExpired, type Subscription } from "./event-channel.ts";
+import { channelUrl } from "./event-channel.ts";
+import { eventCursorExpired, type Subscription } from "./event-sockets.ts";
 import type { Authenticate } from "./github-handlers.ts";
 import { issues, json, problem } from "./http.ts";
 import type { Caller } from "./identity.ts";
 import type { Env } from "./index.ts";
-import { tenantApi } from "./tenant-api.ts";
+import { TenantSkew, tenantApi } from "./tenant-api.ts";
 
 export const EVENTS_PATH = "/v1/events";
 const BEARER_SUBPROTOCOL = "tumpel.bearer";
@@ -21,7 +22,6 @@ const read = async (env: Env, caller: Caller, query: EventQuery, afterEventId: n
     events: query.event ?? [],
     sessionId: query.sessionId ?? null,
     triggerId: query.triggerId ?? null,
-    waitSeconds: 0,
   });
   if (listed.kind === "Read") return { kind: "Read", page: listed.page };
   return {
@@ -36,48 +36,54 @@ const subscriptionOf = (caller: Caller, query: EventQuery, cursor: number): Subs
   events: query.event ?? [],
   sessionId: query.sessionId ?? null,
   triggerId: query.triggerId ?? null,
+  transcripts: query.transcripts ?? false,
 });
 
 const openChannel = (env: Env, subscription: Subscription): Promise<Response> =>
   env.EVENTS.getByName(subscription.tenantId).fetch(channelUrl(subscription), { headers: { upgrade: "websocket" } });
 
-export const waitOnChannel = async (
-  env: Env,
-  subscription: Subscription,
-  waitSeconds: number,
-  wanted: (event: Record<string, unknown>) => boolean,
-): Promise<void> => {
-  const { webSocket } = await openChannel(env, subscription);
-  if (webSocket === null) throw new Error(`the event channel of tenant ${subscription.tenantId} answered no WebSocket`);
-  webSocket.accept();
-  await new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, waitSeconds * 1000);
-    const done = (): void => {
-      clearTimeout(timer);
-      resolve();
-    };
-    webSocket.addEventListener("message", (message) => {
-      if (wanted(JSON.parse(String(message.data)) as Record<string, unknown>)) done();
-    });
-    webSocket.addEventListener("close", done);
-  });
-  webSocket.close(1000, "the long poll ended");
-};
-
 export const listEvents = async (env: Env, caller: Caller, query: EventQuery): Promise<Response> => {
   const first = await read(env, caller, query, query.afterEventId ?? null);
   if (first.kind === "Expired") return first.response;
-  if (first.page.events.length > 0 || query.waitSeconds === 0) return json(first.page);
-  await waitOnChannel(env, subscriptionOf(caller, query, first.page.lastEventId), query.waitSeconds, () => true);
-  const next = await read(env, caller, query, first.page.lastEventId);
-  return next.kind === "Read" ? json(next.page) : next.response;
+  return json(first.page);
 };
 
-const followEvents = async (env: Env, caller: Caller, query: EventQuery): Promise<Response> => {
+const followInEventChannel = async (env: Env, caller: Caller, query: EventQuery): Promise<Response> => {
   if (query.afterEventId !== undefined) return openChannel(env, subscriptionOf(caller, query, query.afterEventId));
   const start = await read(env, caller, query, query.afterEventId ?? null);
   if (start.kind === "Expired") return start.response;
   return openChannel(env, subscriptionOf(caller, query, start.page.lastEventId));
+};
+
+const followEvents = (env: Env, caller: Caller, query: EventQuery): Promise<Response> => {
+  const { tenantId } = caller;
+  const afterEventId = query.afterEventId ?? null;
+  return tenantApi(env.TENANT, tenantId)
+    .call("followEvents", {
+      tenantId,
+      afterEventId,
+      events: query.event ?? [],
+      sessionId: query.sessionId ?? null,
+      triggerId: query.triggerId ?? null,
+      transcripts: query.transcripts ?? false,
+    })
+    .then(
+      (followed) => {
+        if (followed.kind === "CursorExpired" && !query.transcripts) {
+          return eventCursorExpired(afterEventId ?? 0, followed.oldestEventId);
+        }
+        const cursor = followed.kind === "Followed" ? followed.lastEventId : afterEventId;
+        if (cursor === null)
+          throw new Error("the tenant reported an expired event cursor for a follow without a cursor");
+        return env.TENANT.getByName(tenantId).fetch(channelUrl(subscriptionOf(caller, query, cursor)), {
+          headers: { upgrade: "websocket" },
+        });
+      },
+      (error: unknown) => {
+        if (!(error instanceof TenantSkew)) throw error;
+        return followInEventChannel(env, caller, query);
+      },
+    );
 };
 
 const subprotocolBearer = (request: Request): string | null => {
@@ -116,20 +122,25 @@ export const handleEvents = async (
     const value = url.searchParams.get(name);
     return value === null ? undefined : /^\d+$/.test(value) ? Number(value) : value;
   };
+  const boolean = (name: string): boolean | string | undefined => {
+    const value = url.searchParams.get(name);
+    return value === "true" || value === "false" ? value === "true" : (value ?? undefined);
+  };
   const events = url.searchParams.getAll("event");
-  const query = EventQuerySchema.safeParse({
+  const query = EventQuerySchema.strict().safeParse({
+    ...Object.fromEntries(url.searchParams),
     afterEventId: number("afterEventId"),
     event: events.length > 0 ? events : undefined,
     sessionId: url.searchParams.get("sessionId") ?? undefined,
     triggerId: url.searchParams.get("triggerId") ?? undefined,
-    waitSeconds: number("waitSeconds"),
+    transcripts: boolean("transcripts"),
   });
   if (!query.success) {
     return problem(400, {
       code: "InvalidRequest",
       title: "Invalid query",
       detail: `events.list refused the query: ${issues(query.error)}`,
-      fix: "Send query parameters that match the operation's schema in typespec",
+      fix: "Send query parameters that match the operation's schema in typespec; if the tumpel CLI sent it, update the CLI",
     });
   }
   if (token !== null) return echoSubprotocol(await followEvents(env, caller, query.data));

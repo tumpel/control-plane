@@ -1,10 +1,6 @@
 import {
   ApiKeyMemberSchema,
   ApiKeyUpdateSchema,
-  CircleCIAuthorizationChooseSchema,
-  CircleCIConnectionStartSchema,
-  CircleCIProjectAddSchema,
-  CircleCIProjectPathSchema,
   ClaudeSetupListQuerySchema,
   ClaudeSetupPathSchema,
   ClaudeSetupStartSchema,
@@ -23,13 +19,13 @@ import {
   EnrolmentTokenMintSchema,
   EnrolmentTokenPathSchema,
   EventQuerySchema,
-  GitHubActionsConnectionStartSchema,
   GitHubInstallationPathSchema,
   GitHubRepositoryPathSchema,
   HarnessPathSchema,
   HarnessPinCreateSchema,
   HostLabelsPatchSchema,
   HostLabelsSchema,
+  HostPatchSchema,
   HostPathSchema,
   InvitationCreateSchema,
   InvitationPathSchema,
@@ -38,7 +34,6 @@ import {
   MetricSeriesQuerySchema,
   MetricTurnQuerySchema,
   MetricWindowSchema,
-  NamespaceConnectionStartSchema,
   OAuthConnectorCreateSchema,
   OAuthGrantPathSchema,
   OpenRouterAuthorizationPathSchema,
@@ -65,7 +60,6 @@ import {
   SecretSetPathSchema,
   SecretVariableMemberSchema,
   SecretVariableUpdateSchema,
-  SessionListQuerySchema,
   SessionPathSchema,
   SessionStartFromIssueSchema,
   SessionStartSchema,
@@ -84,18 +78,19 @@ import {
   SubscriptionTokenUpdateSchema,
   TenantConfigApplySchema,
   TenantConfigPlanRequestSchema,
+  TenantLimitsSetSchema,
   TranscriptQuerySchema,
   TriggerCreateSchema,
   TriggerPatchSchema,
   TriggerPathSchema,
   TurnPathSchema,
   TurnSendSchema,
-  TurnWaitQuerySchema,
 } from "@tumpel/schemas";
 import { z } from "zod";
 import manifest from "../package.json";
 import { issues, type Problem, readBoundedJson } from "./http";
 import { MCP_PATH } from "./oauth";
+import { PagedSessionListQuerySchema } from "./sessions";
 
 const MODERN_VERSION = "2026-07-28";
 const LATEST_LEGACY = "2025-11-25";
@@ -108,7 +103,7 @@ const BASE64_SENTINEL = /^=\?base64\?(.*)\?=$/;
 const SERVER_INFO = { name: "tumpel", version: manifest.version };
 
 const INSTRUCTIONS =
-  "tumpel runs coding harness sessions on machines your tenant owns. Start here:\n1. tumpel_whoami: check the endpoint and tenant you act in.\n2. tumpel_persona_list: pick the persona a session runs, its harness and secret set; tumpel_persona_create makes one, with a secretSetId from tumpel_secret_set_list.\n3. tumpel_session_start: start a session with a persona, a model, a first prompt and the repository as https://github.com/owner/name.\n4. tumpel_transcript_read with compact true: follow the turn, or tumpel_turn_wait to learn when the first of several turns ends; tumpel_turn_send sends the next prompt, tumpel_session_stop frees the box.\n5. For a long job, such as working through a list of issues, start a session, then give it a subscription with tumpel_subscription_create: the plan, the goal, the events to react to, the crew tags and an expiry. Each event of its crew, the sessions that carry those tags, then becomes a new turn of that session.\n6. To start a session whenever something happens on GitHub, such as a pull request leaving draft, a push, a commit status or a label on an issue, create a trigger with tumpel_trigger_create: the event type, conditions on the webhook payload, a persona, a model and a prompt with {{field}} placeholders. Check it first on a sample payload with tumpel_trigger_test. Tumpel only listens, so the prompt tells the session how to report back. Only an Owner creates, changes or deletes a trigger; an agent inside a tumpel box tells its person instead.\nA session with a subscription gives heavy work to crew sessions it starts with tumpel_session_start, which inherit its crew tags, then ends its turn: crew events wake it, so it never sleeps or polls inside a turn. It keeps each crew task small enough to finish well inside the turn limit, and when a crew turn ends TurnTimedOut it splits the work and resends it. It arms auto-merge on a crew pull request only after the review has passed, unless the repository ruleset requires the review check. It pauses with tumpel_subscription_pause and a short message when it needs a decision, and calls tumpel_subscription_complete once the goal holds. An agent inside a tumpel box never creates or resumes a subscription; it tells its person, who sets it up.\nIf a turn fails, tumpel_turn_failure says why and what to do. Secret values and sign-in codes never pass through MCP; the person enters them in the dashboard or on the CLI.";
+  "tumpel runs coding harness sessions on machines your tenant owns. Start here:\n1. tumpel_whoami: check the endpoint and tenant you act in.\n2. tumpel_persona_list: pick the persona a session runs, its harness and secret sets. tumpel_persona_create takes a secretSetId from tumpel_secret_set_list. Send secretSetIds to attach several sets.\n3. tumpel_session_start: start a session with a persona, a model, a first prompt and the repository as https://github.com/owner/name.\n4. tumpel_transcript_read with compact true follows the turn, and tumpel_turn_get reads its state; tumpel_turn_send sends the next prompt, tumpel_session_stop frees the box. Never wait for a turn inside your own turn: end your turn and let a subscription event wake you when it ends.\n5. For a long job, such as working through a list of issues, start a session, then give it a subscription with tumpel_subscription_create: the plan, the goal, the events to react to, the crew tags and an expiry. Each event of its crew, the sessions that carry those tags, then becomes a new turn of that session.\n6. To start a session whenever something happens on GitHub, such as a pull request leaving draft, a push, a commit status or a label on an issue, create a trigger with tumpel_trigger_create: the event type, conditions on the webhook payload, a persona, a model and a prompt with {{field}} placeholders. Check it first on a sample payload with tumpel_trigger_test. Tumpel only listens, so the prompt tells the session how to report back. Only an Owner creates a GitHub trigger that starts sessions. A session may create a trigger targeting itself with sessionId, which sends it one turn and then deletes itself.\nA session with a subscription gives heavy work to crew sessions it starts with tumpel_session_start, which inherit its crew tags, then ends its turn: crew events wake it, so it never sleeps or polls inside a turn. It keeps each crew task small enough to finish well inside the turn limit, and when a crew turn ends TurnTimedOut it splits the work and resends it. It arms auto-merge on a crew pull request only after the review has passed, unless the repository ruleset requires the review check. It pauses with tumpel_subscription_pause and a short message when it needs a decision, and calls tumpel_subscription_complete once the goal holds. An agent inside a tumpel box never creates or resumes a subscription; it tells its person, who sets it up.\nA Foreman waiting on a crew pull request creates targeted triggers after the pull request is pushed: one per thing it waits on, such as a status with context agent-review and state success, failure or error on the head sha, a check_suite completed by github-actions on the head sha or a pull_request_review submitted on the pull request, plus a pull_request trigger for synchronize and closed, so pushes, merge and close wake it too. Each trigger's prompt names the pull request and the {{field}} values the Foreman needs. It then reads the current state once with gh. It ends its turn and never polls. When it wakes, it reads the pull request before acting. On a push, it replaces its triggers for the old head with triggers for the new one. It creates a new trigger if it still waits, and deletes its other triggers for that pull request once it is done. A refused send leaves its trigger armed and is shown in tumpel_events_list, but nothing re-sends it. It gives each trigger a unique name, such as wake-<session>-pr-<n>-<event>.\nA turn that must run again later never waits inside its turn: it schedules a wake-up with tumpel_trigger_create, a Schedule trigger that sends its own session the prompt at the time, and ends its turn. A turn whose work outlives its box hands the work over instead: a handover starts a fresh session that reads the old transcript with tumpel_transcript_read. Leave what the next run must know in the prompt: it goes as written, and nothing reads the old transcript for you.\nAn Owner can give a wake-up call persona a Cron trigger to check which sessions can resume after a usage limit resets.\nIf a turn fails, tumpel_turn_failure says why and what to do. Secret values and sign-in codes never pass through MCP; the person enters them in the dashboard or on the CLI.\n\nIf a start or send is refused, use the problem code. For HarnessNotInCatalog, start a fresh session so it uses the current catalog version. For ImageNotReleased, tell the person. For CredentialExpired, ask the person to renew the credential. If no host can take the box now, the start returns a Queued session that runs once one can. If no host can ever take the box, the start is refused NoHostAvailable. Tell the person. For a send refused PoolExhausted, NoHostAvailable, HostDegraded or HostOffline, end the turn. A CapacityAvailable event wakes the session only if its active subscription lists CapacityAvailable. If the session has no such subscription, tell the person why the send was refused before ending the turn. Never retry the start or send in a loop.";
 
 const PARSE_ERROR = -32700;
 const INVALID_REQUEST = -32600;
@@ -130,9 +125,9 @@ type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 interface ToolDefinition {
   name: string;
   description: string;
-  input: z.ZodObject;
+  input: z.ZodType<Record<string, unknown>>;
   request: { method: Method; path: string; query?: string[] } | null;
-  answer: "rest" | "configSecretSet" | "memberCommand" | "circleCIStartCommand" | "connectorTokenCommand";
+  answer: "rest" | "configSecretSet" | "memberCommand" | "connectorTokenCommand";
 }
 
 const DONE: Record<string, string> = {
@@ -140,16 +135,13 @@ const DONE: Record<string, string> = {
   tumpel_member_remove: "Member removed",
   tumpel_invitation_revoke: "Invitation revoked",
   tumpel_host_revoke_token: "Enrolment token revoked",
+  tumpel_host_remove: "Host removed",
   tumpel_harness_unpin: "Pin removed",
   tumpel_persona_delete: "Persona deleted",
   tumpel_subscription_delete: "Subscription deleted",
   tumpel_trigger_delete: "Trigger deleted",
   tumpel_github_delete: "GitHub installation removed",
   tumpel_oauth_grant_revoke: "OAuth grant revoked",
-  tumpel_github_actions_delete: "GitHub Actions disconnected",
-  tumpel_namespace_delete: "Namespace disconnected",
-  tumpel_circleci_delete: "CircleCI disconnected",
-  tumpel_circleci_project_delete: "CircleCI project binding deleted",
   tumpel_secret_set_delete: "Secret set deleted",
   tumpel_connector_delete: "Connector deleted",
 };
@@ -215,13 +207,6 @@ const memberCommand = (args: z.infer<typeof MEMBER_WITHOUT_VALUE>): string => {
   return `Secret values never pass through MCP and this tool writes nothing. Pipe the value of ${member.name} into this command on your machine: tumpel secret-set set-member ${kind} ${args.secretSetId} ${flags.join(" ")} --stdin`;
 };
 
-const CIRCLECI_START_WITHOUT_TOKEN = CircleCIConnectionStartSchema.omit({ apiToken: true }).strict();
-
-const shellQuoted = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
-
-const circleCIStartCommand = (args: z.infer<typeof CIRCLECI_START_WITHOUT_TOKEN>): string =>
-  `CircleCI API tokens never pass through MCP and this tool writes nothing. Pipe a personal API token of a member of the organization into this command on your machine: tumpel circleci start --account-label ${shellQuoted(args.accountLabel)} --organization-id ${args.organizationId} --token-stdin. Or paste it in the dashboard's Connect CircleCI dialog.`;
-
 const NO_SECRET_VALUES = TenantConfigApplySchema.extend({
   secretValues: z
     .array(ConfigSecretValueSchema.pick({ env: true }).strict())
@@ -231,7 +216,13 @@ const NO_SECRET_VALUES = TenantConfigApplySchema.extend({
     ),
 });
 
-const rest = (name: string, method: Method, path: string, input: z.ZodObject, description: string): ToolDefinition => ({
+const rest = (
+  name: string,
+  method: Method,
+  path: string,
+  input: z.ZodType<Record<string, unknown>>,
+  description: string,
+): ToolDefinition => ({
   name,
   description,
   input,
@@ -325,7 +316,7 @@ export const TOOLS: ToolDefinition[] = [
     "GET",
     "/v1/hosts/usage",
     NO_ARGUMENTS,
-    "List the box slots and last reported usage of each host of the tenant that has connected since it enrolled and is not revoked. Returns hostId, boxCapacity, boxesRunning (the tenant's Offered and Running turns on the host), boxesWarm, loadAverage, memoryAvailableMib, the disk and memory budgets and what boxes hold of them when the host reports them, with the memory of boxes offered since its last report counted as held, and updatedAt, when the last Hello or Heartbeat arrived.",
+    "List the box slots and last reported usage of each host of the tenant that has connected since it enrolled and is not revoked. Returns hostId, boxCapacity, boxesRunning (the tenant's Offered and Running turns on the host), boxesWarm (its Idle and Stopping boxes), loadAverage, memoryAvailableMib, the disk and memory budgets and what boxes hold of them, with the memory of boxes offered since its last report counted as held, and updatedAt, when the last Hello or Heartbeat arrived.",
   ),
   rest(
     "tumpel_host_get",
@@ -335,11 +326,25 @@ export const TOOLS: ToolDefinition[] = [
     "Read one host with its presence, labels and the latest supervisor update phase and failure it reported.",
   ),
   rest(
+    "tumpel_host_patch",
+    "PATCH",
+    "/v1/hosts/{hostId}",
+    HostPathSchema.extend(HostPatchSchema.shape).strict(),
+    "Change a host's name, its memoryOversubscriptionPercent (0 to 100: how far past its memory budget later admissions may reserve), its diskOversubscriptionPercent (0 to 300: the same for its disk budget), or any of them; every other field stays.",
+  ),
+  rest(
     "tumpel_host_revoke",
     "POST",
     "/v1/hosts/{hostId}/revoke",
     HostPathSchema,
     "Revoke a host: its channel closes and it cannot connect again.",
+  ),
+  rest(
+    "tumpel_host_remove",
+    "DELETE",
+    "/v1/hosts/{hostId}",
+    HostPathSchema,
+    "Remove a host: revoke it, closing its channel, then delete it with its labels and usage so it leaves the host list. A host already revoked, also by an interrupted revoke, is revoked again first.",
   ),
   rest(
     "tumpel_host_set_labels",
@@ -360,7 +365,7 @@ export const TOOLS: ToolDefinition[] = [
     "GET",
     "/v1/harnesses",
     NO_ARGUMENTS,
-    "List the harness catalog: every harness and version a tenant can pin, and for each credential it accepts, its modelSupport: Listed with the models it runs with that credential, or ProviderChecked when it takes any model its provider serves.",
+    "List the harnesses and versions a tenant can pin, and the credentials they accept. Listed gives suggested models for a credential. ProviderChecked leaves model selection to the provider.",
   ),
   rest(
     "tumpel_harness_list_pins",
@@ -384,6 +389,20 @@ export const TOOLS: ToolDefinition[] = [
     "Remove the tenant's pin for a harness.",
   ),
   rest(
+    "tumpel_limits_get",
+    "GET",
+    "/v1/limits",
+    NO_ARGUMENTS,
+    "Read the limits the tenant runs under. Returns {source, profile}: source is Free or Configured for the preset of the tenant's tier, or Custom for a profile of its own; profile has writesPerMinute, hostFramesPerMinute and usage, its budgets of {measure, window, limit}; a request rate is a Requests per Minute budget.",
+  ),
+  rest(
+    "tumpel_limits_set",
+    "PUT",
+    "/v1/limits",
+    TenantLimitsSetSchema,
+    "Set the limits the tenant runs under, Owner only: pass {reset: true} to drop the tenant's own profile and run under the preset of its tier, or every field of a profile (writesPerMinute, hostFramesPerMinute, usage). Refused InvalidRequest past the deployment's ceiling. A Free tenant may set values at or below the Free preset only; anything higher is refused AboveFreeTier. This tool never changes the tier; only the operator of the deployment moves a tenant between tiers. A host takes a new frame limit when it next connects.",
+  ),
+  rest(
     "tumpel_release_current",
     "GET",
     "/v1/releases/current",
@@ -395,7 +414,7 @@ export const TOOLS: ToolDefinition[] = [
     "POST",
     "/v1/personas",
     PersonaCreateSchema,
-    "Create a persona: the harness its sessions run, the secretSetId of the secret set they run on, connectorIds, the connectors its sessions get ([] for none), the harness's own config files at paths the harness catalog accepts, each Inline (base64 content, up to 65536 bytes) or Stored (digest and sizeBytes of an uploaded file), optionally boxMemoryMib, the memory of each box its sessions boot, from 512 up to 65536, 2048 by default, optionally boxDiskMib, the disk of each box, from 32768 (the default) up to 262144, and optionally boxRetention, what happens to a session's box after each turn: Off tears it down once its snapshot is stored, Warm keeps it until the session is stopped or archived, and Auto, the default, keeps it until placement evicts it to make room.",
+    "Create a persona: the harness its sessions run, secretSetId from the sets its sessions use, and secretSetIds when attaching several sets, connectorIds, the connectors its sessions get ([] for none), the harness's own config files at paths the harness catalog accepts, each Inline (base64 content, up to 65536 bytes) or Stored (digest and sizeBytes of an uploaded file), optionally boxMemoryMib, the memory of each box its sessions boot, from 512 up to 65536, 2048 by default, optionally boxDiskMib, the disk of each box, from 32768 up to 262144, 131072 by default, and optionally boxRetention, what happens to a session's box after each turn: Off tears it down once its snapshot is stored, Warm keeps it until the session is stopped or archived, and Auto, the default, keeps it until placement evicts it to make room.",
   ),
   rest(
     "tumpel_persona_upload_file",
@@ -404,21 +423,33 @@ export const TOOLS: ToolDefinition[] = [
     PersonaFileUploadRequestSchema,
     "Presign the upload of one persona file larger than 65536 bytes, named by the sha256 digest and size of its bytes. Returns uploadUrl and uploadExpiresAt: PUT the bytes to uploadUrl before uploadExpiresAt, then name the file as Stored by digest in a persona write.",
   ),
-  rest("tumpel_persona_list", "GET", "/v1/personas", NO_ARGUMENTS, "List the tenant's personas."),
-  rest("tumpel_persona_get", "GET", "/v1/personas/{personaId}", PersonaPathSchema, "Read one persona."),
+  rest(
+    "tumpel_persona_list",
+    "GET",
+    "/v2/personas",
+    NO_ARGUMENTS,
+    "List the tenant's personas with file paths, digests, sizes and timestamps. Use tumpel_persona_get to read file content.",
+  ),
+  rest(
+    "tumpel_persona_get",
+    "GET",
+    "/v1/personas/{personaId}",
+    PersonaPathSchema,
+    "Read one persona. secretSetIds lists every set. secretSetId gives the first set by name.",
+  ),
   rest(
     "tumpel_persona_update",
     "PUT",
     "/v1/personas/{personaId}",
     PersonaPathSchema.extend(PersonaUpdateSchema.shape),
-    "Replace a persona's name, secret set, connectorIds (the whole list; [] for none), box memory, box disk and whole file set; sessions already started keep their connectors; its harness is fixed at create, a file left out is deleted, and a boxMemoryMib or boxDiskMib left out goes back to its default of 2048 or 32768 MiB, and a boxRetention left out goes back to Auto. Name an unchanged file as Stored by its digest and sizeBytes.",
+    "Replace a persona's name, connectors, box size and files. Send secretSetIds to replace its whole list of secret sets. Leave both secret set fields out to keep the list. Existing sessions keep their connectors. The harness stays fixed. Omitted files are deleted. Omitted boxMemoryMib and boxDiskMib default to 2048 and 131072 MiB, and boxRetention defaults to Auto. Name an unchanged file as Stored by its digest and sizeBytes.",
   ),
   rest(
     "tumpel_persona_patch",
     "PATCH",
     "/v1/personas/{personaId}",
     PersonaPathSchema.extend(PersonaPatchSchema.shape),
-    "Change only the persona fields you send: name, secretSetId, connectorIds (the whole list; [] for none), boxMemoryMib, boxDiskMib or boxRetention. Every field you leave out and every file stay as they are; its harness is fixed at create. tumpel_persona_patch_file changes one file.",
+    "Change only the persona fields you send: name, secretSetIds (the whole list), connectorIds (the whole list; [] for none), boxMemoryMib, boxDiskMib or boxRetention. Every field you leave out and every file stay as they are. For a persona with several sets, send secretSetIds when changing the list. Its harness is fixed at create. tumpel_persona_patch_file changes one file.",
   ),
   rest(
     "tumpel_persona_patch_file",
@@ -522,113 +553,14 @@ export const TOOLS: ToolDefinition[] = [
     "GET",
     "/v1/connections",
     NO_ARGUMENTS,
-    "List one row per connection kind: GitHub, GitHubActions, CircleCI, Namespace and OpenRouter, each NotConfigured, NotConnected or Connected with what it is connected as: GitHub logins, a build provider's account label, or the secret sets that hold an OpenRouter key.",
-  ),
-  rest(
-    "tumpel_github_actions_get",
-    "GET",
-    "/v1/github-actions-connection",
-    NO_ARGUMENTS,
-    "Read the tenant's GitHub Actions build provider connection.",
-  ),
-  rest(
-    "tumpel_github_actions_start",
-    "POST",
-    "/v1/github-actions-connection/start",
-    GitHubActionsConnectionStartSchema,
-    "Connect the tenant's own GitHub Actions account, replacing an earlier one. Takes {accountLabel, callerWorkflow}: callerWorkflow is the workflow file each repository holds, such as .github/workflows/tumpel-prebuild.yml, which calls Tumpel's reusable prebuild workflow.",
-  ),
-  rest(
-    "tumpel_github_actions_delete",
-    "DELETE",
-    "/v1/github-actions-connection",
-    NO_ARGUMENTS,
-    "Disconnect the tenant's GitHub Actions account.",
-  ),
-  rest(
-    "tumpel_namespace_get",
-    "GET",
-    "/v1/namespace-connection",
-    NO_ARGUMENTS,
-    "Read the tenant's Namespace build provider connection. Returns the issuer, subject pattern and audience to register at Namespace.",
-  ),
-  rest(
-    "tumpel_namespace_start",
-    "POST",
-    "/v1/namespace-connection/start",
-    NamespaceConnectionStartSchema,
-    "Connect the tenant's own Namespace workspace, replacing an earlier one. Takes {accountLabel, workspaceId}: workspaceId is the Namespace workspace id, such as tenant_123456789ab, that the builds run in; register the issuer, subject pattern and audience tumpel_namespace_get answers at Namespace first.",
-  ),
-  rest(
-    "tumpel_namespace_delete",
-    "DELETE",
-    "/v1/namespace-connection",
-    NO_ARGUMENTS,
-    "Disconnect the tenant's Namespace workspace.",
-  ),
-  rest(
-    "tumpel_circleci_get",
-    "GET",
-    "/v1/circleci-connection",
-    NO_ARGUMENTS,
-    "Read the tenant's CircleCI build provider connection. Returns the connection without its token, the orb and the config each repository commits.",
-  ),
-  {
-    name: "tumpel_circleci_start",
-    description:
-      "Draft the command that connects the tenant's CircleCI organization. Takes {accountLabel, organizationId}: organizationId is the organization id from CircleCI's Organization Settings. CircleCI API tokens never pass through MCP, so this tool writes nothing; it returns the tumpel circleci start command the user pipes a personal API token into.",
-    input: CIRCLECI_START_WITHOUT_TOKEN,
-    request: null,
-    answer: "circleCIStartCommand",
-  },
-  rest(
-    "tumpel_circleci_authorize",
-    "POST",
-    "/v1/circleci-connection/authorize",
-    NO_ARGUMENTS,
-    "Start connecting the tenant's CircleCI organization through CircleCI's OAuth consent page, the way that needs no token from the user. Returns the authorization, AwaitingRedirect with authorizeUrl and redirectDueAt. Give the person authorizeUrl; after they choose Allow the browser lands on a 127.0.0.1 address whose code never passes through MCP, so they run tumpel circleci authorize on their machine instead, which listens there, or paste that address into tumpel circleci complete --stdin. With several organizations the authorization turns ChoosingOrganization; pick one with tumpel_circleci_choose.",
-  ),
-  rest(
-    "tumpel_circleci_choose",
-    "POST",
-    "/v1/circleci-connection/choose",
-    CircleCIAuthorizationChooseSchema,
-    "Connect the organization a ChoosingOrganization CircleCI authorization lists. Takes {circleCIAuthorizationId, organizationId}. Returns the authorization, Completed with the organization and the token's expiresAt.",
-  ),
-  rest(
-    "tumpel_circleci_delete",
-    "DELETE",
-    "/v1/circleci-connection",
-    NO_ARGUMENTS,
-    "Disconnect the tenant's CircleCI organization and delete its project bindings.",
-  ),
-  rest(
-    "tumpel_circleci_project_list",
-    "GET",
-    "/v1/circleci-projects",
-    NO_ARGUMENTS,
-    "List the repositories bound to a CircleCI project.",
-  ),
-  rest(
-    "tumpel_circleci_project_add",
-    "POST",
-    "/v1/circleci-projects",
-    CircleCIProjectAddSchema,
-    "Bind a repository to its CircleCI project once. Takes {repository, projectSlug, pipelineDefinitionId}: projectSlug is gh/<owner>/<name> in a GitHub OAuth organization or circleci/<organization id>/<project id> in a GitHub App organization, and the pipeline definition must check out the repository.",
-  ),
-  rest(
-    "tumpel_circleci_project_delete",
-    "DELETE",
-    "/v1/circleci-projects/{circleCIProjectId}",
-    CircleCIProjectPathSchema,
-    "Delete a repository's CircleCI project binding.",
+    "List one row per connection kind: GitHub and OpenRouter, each NotConfigured, NotConnected or Connected with what it is connected as: GitHub logins or the secret sets that hold an OpenRouter key.",
   ),
   rest(
     "tumpel_prebuild_start",
     "POST",
     "/v1/prebuilds",
     PrebuildStartSchema.extend({ repository: PrebuildStartSchema.shape.repository.describe(REPOSITORY_FORMAT) }),
-    "Start a prebuild of a repository's default branch on one of the tenant's online Amd64 hosts that builds no other prebuild; provider is recorded on the prebuild. personaId names the persona whose secret set's GITHUB_TOKEN reads the repository when the GitHub App installation does not cover it, and whose harness version picks the guest image; the host clones with an installation token that reads the repository's contents. Returns the prebuild; a stored or running prebuild with the same key comes back unless rebuild is true. Refused DevcontainerMissing, naming the templates, when the repository holds no devcontainer.json; open a template pull request first. Refused NoHostAvailable when no such host is free.",
+    "Start a prebuild of a repository's default branch on one of the tenant's online Amd64 hosts that builds no other prebuild. personaId names the persona whose secret set's GITHUB_TOKEN reads the repository when the GitHub App installation does not cover it, and whose harness version picks the guest image; the host clones with an installation token that reads the repository's contents. Returns the prebuild; a stored or running prebuild with the same key comes back unless rebuild is true. Refused DevcontainerMissing, naming the templates, when the repository holds no devcontainer.json; open a template pull request first. Refused NoHostAvailable when no such host is free.",
   ),
   rest(
     "tumpel_prebuild_list",
@@ -649,7 +581,7 @@ export const TOOLS: ToolDefinition[] = [
     "POST",
     "/v1/claude-setups",
     ClaudeSetupStartSchema,
-    "Mint a Claude subscription token for a secret set without installing Claude Code: starts a short-lived box on an Online host that runs claude setup-token from the pinned Claude Code, with no secret set member and no GitHub token. Returns the setup in state Starting; poll tumpel_claude_setup_get until it is AwaitingCode, give the person its signInUrl, and have them paste the code the sign-in page shows into the dashboard or tumpel claude-setup submit-code --stdin, since the code never passes through MCP. With harness Codex the box runs codex login --device-auth instead: give the person the signInUrl and userCode of AwaitingCode, and the box stores its auth.json as the CredentialFile CODEX_AUTH_JSON once they sign in, with no code to submit. Refused NoHostOnline when no Online host can run the box. A start fails the set's running setup Superseded.",
+    "Mint a Claude subscription token for a secret set without installing Claude Code: starts a short-lived box on an Online host that runs claude setup-token from the pinned Claude Code, with no secret set member and no GitHub token. Returns the setup in state Starting; poll tumpel_claude_setup_get until it is AwaitingCode, give the person its signInUrl, and have them paste the code the sign-in page shows into the dashboard or tumpel claude-setup submit-code --stdin, since the code never passes through MCP. With harness Codex the box runs codex login --device-auth instead: give the person the signInUrl and userCode of AwaitingCode, and the box stores its auth.json as the CredentialFile CODEX_AUTH_JSON once they sign in, with no code to submit. With harness Antigravity the box runs agy acp --login: give the person the signInUrl of AwaitingCode and have them submit the code Google shows. The box saves the CLI credential file as ANTIGRAVITY_OAUTH_TOKEN. Refused NoHostOnline when no Online host can run the box. A start fails the set's running setup Superseded.",
   ),
   rest(
     "tumpel_claude_setup_list",
@@ -859,7 +791,7 @@ export const TOOLS: ToolDefinition[] = [
     "POST",
     "/v1/sessions",
     SessionStartSchema.extend({ repository: SessionStartSchema.shape.repository.describe(REPOSITORY_FORMAT) }),
-    "Start a session with its first prompt on the online host of the tenant least busy across box slots, load and memory; when no host has room, it first evicts the least recently used idle boxes kept by Auto sessions, and is refused PoolExhausted when no host has memory for the persona's box even then, or, on a host that reports no memory budget, when it runs or keeps a box in every slot; it runs its persona's harness at the pinned version, with the persona's files and secret set. A model that tumpel_harness_list does not list for the credential the turn uses is refused ModelUnsupported, before any box boots. boxRetention, Off, Warm or Auto, decides what happens to the session's box after each turn and defaults to the persona's. tags, up to 16, group the session for tumpel_session_list. Returns {session, turn}. The turn is Offered: accepted, not started or confirmed. Check back later with tumpel_turn_get for Running, Completed or Failed. For a long job that needs many sessions, give a session a goal and a subscription with tumpel_subscription_create.",
+    "Start a session with its first prompt. If no host can take the box now, the start returns a Queued session that runs once one can. If no host can ever take the box, the start is refused NoHostAvailable. The session runs its persona's harness at the pinned version with the persona's files and secret set. The harness list suggests models. The harness resolves the model and authenticates with the environment it receives. boxRetention, Off, Warm or Auto, decides what happens to the session's box after each turn and defaults to the persona's. tags, up to 16, group the session for tumpel_session_list. Returns {session, turn}. The turn is Offered: accepted, not started or confirmed. Check back later with tumpel_turn_get for Running, Completed or Failed. For a long job that needs many sessions, give a session a goal and a subscription with tumpel_subscription_create.",
   ),
   rest(
     "tumpel_session_start_from_issue",
@@ -872,8 +804,8 @@ export const TOOLS: ToolDefinition[] = [
     "tumpel_session_list",
     "GET",
     "/v1/sessions",
-    SessionListQuerySchema,
-    "List the tenant's sessions, optionally only those in one state, on one host, carrying every tag in tag, started by the trigger triggerId, or whose latest turn last changed state at or before lastTurnBefore (an ISO 8601 time with offset).",
+    PagedSessionListQuerySchema,
+    "List the tenant's sessions, optionally only those in one state, on one host, carrying every tag in tag, started by the trigger triggerId, or whose latest turn last changed state at or before lastTurnBefore (an ISO 8601 time with offset). Sessions come oldest first; with limit (1 to 50) it returns at most limit of them, and after set to the last sessionId of a page reads the next. A page shorter than limit is the last.",
   ),
   rest(
     "tumpel_session_get",
@@ -951,9 +883,15 @@ export const TOOLS: ToolDefinition[] = [
     "POST",
     "/v1/triggers",
     TriggerCreateSchema,
-    "Create a trigger that starts a fresh session whenever a GitHub event of one type arrives through the stage's GitHub App and every condition holds on its payload. source is {kind: GitHub, event, conditions}: event is pull_request, push, status or issues; each condition names a dotted field path into the webhook payload, such as pull_request.base.ref, label.name or sender.login, and the values it may equal, compared as JSON text, so true matches a boolean; a path through an array matches any element. The session runs on personaId with model, on the event's repository, with prompt as its first prompt, where each {{field}} placeholder is filled from the payload. Every session runs as you. Tumpel only listens: tell the session in the prompt how to report back, such as with a review or a commit status. Test it first with tumpel_trigger_test. Only an Owner, outside a tumpel box, creates one.",
+    "Create a trigger that starts a fresh session whenever a GitHub event of one type arrives through the stage's GitHub App and every condition holds on its payload. source is {kind: GitHub, event, conditions}: event is pull_request, pull_request_review, push, status, check_suite or issues; each condition names a dotted field path into the webhook payload, such as pull_request.base.ref, label.name or sender.login, and the values it may equal, compared as JSON text, so true matches a boolean; a path through an array matches any element. The session runs on personaId with model, on the event's repository, with prompt as its first prompt, where each {{field}} placeholder is filled from the payload. Every session runs as you. Tumpel only listens: tell the session in the prompt how to report back, such as with a review or a commit status. Test it first with tumpel_trigger_test. Only an Owner creates a trigger that starts sessions. With sessionId set, the trigger instead sends that existing session one turn with the filled prompt and then deletes itself; personaId and model must be the session's. A session may create such a trigger targeting itself, at most 10 per session and 50 per tenant. A Schedule trigger fires at a time instead of on an event: source is {kind: Schedule, when, repository}, where when is {kind: Cron, expression, timeZone}, a five-field cron expression read in an IANA time zone such as Europe/Amsterdam, or {kind: At, at}, one ISO 8601 time that fires once and then deletes the trigger. Its prompt is sent as written and takes no placeholders. Set source.repository to start a fresh session or hand over, and omit it when setting sessionId for a wake-up. With sessionId it sends that session, its own included, one turn at each time, and a Cron one stays armed for its next match. handover names the session the new one takes over from: the fresh session runs with the prompt followed by a line naming the old session, which it reads with tumpel_transcript_read, and carries the old session's tags. handover with sessionId is refused, and so is handover on a GitHub or Connector source. A turn may create a Schedule trigger only as a wake-up that targets its own session with sessionId, or as a handover whose handover.sessionId is its own session; every other Schedule trigger is its person's, and a Member is refused.",
   ),
-  rest("tumpel_trigger_list", "GET", "/v1/triggers", NO_ARGUMENTS, "List the tenant's triggers."),
+  rest(
+    "tumpel_trigger_list",
+    "GET",
+    "/v1/triggers",
+    NO_ARGUMENTS,
+    "List the tenant's triggers; a targeted one carries the sessionId it wakes.",
+  ),
   rest("tumpel_trigger_get", "GET", "/v1/triggers/{triggerId}", TriggerPathSchema, "Read one trigger."),
   rest(
     "tumpel_trigger_update",
@@ -967,7 +905,21 @@ export const TOOLS: ToolDefinition[] = [
     "DELETE",
     "/v1/triggers/{triggerId}",
     TriggerPathSchema,
-    "Delete a trigger; the sessions it started stay. Only an Owner, outside a tumpel box, deletes one.",
+    "Delete a trigger; the sessions it started stay. Only an Owner, outside a tumpel box, deletes one, except that a session may delete a trigger targeting itself or handing over from it.",
+  ),
+  rest(
+    "tumpel_trigger_pause",
+    "POST",
+    "/v1/triggers/{triggerId}/pause",
+    TriggerPathSchema,
+    "Pause a Schedule trigger: its due time is dropped, so it never fires while paused and holds no next run. Pausing a paused schedule answers it unchanged. A turn may pause a schedule only when it targets the turn's own session or hands over from it; every other schedule is its person's. Returns the trigger in its Paused state. Refused InvalidRequest when the trigger's source is not a schedule, NotFound for an unknown trigger, OwnerRequired for a Member, and Forbidden for a turn whose session is neither the target nor the handover source.",
+  ),
+  rest(
+    "tumpel_trigger_resume",
+    "POST",
+    "/v1/triggers/{triggerId}/resume",
+    TriggerPathSchema,
+    "Resume a paused schedule from now: a Cron schedule fires at its next matching minute, an At schedule at its time, or at once when that time is already past. Resuming an armed schedule answers it unchanged, keeping its next run. A turn may resume a schedule only when it targets the turn's own session or hands over from it; every other schedule is its person's. Returns the trigger in its Armed state with its next run. Refusals are those of pause.",
   ),
   rest(
     "tumpel_trigger_test",
@@ -1009,7 +961,7 @@ export const TOOLS: ToolDefinition[] = [
     "POST",
     "/v1/sessions/{sessionId}/turns",
     SessionPathSchema.extend(TurnSendSchema.shape),
-    "Send a session its next prompt. Pass goal to name when the work is done: the harness keeps working toward it until it holds. Only a harness that tumpel_harness_list shows with goals true takes a goal. Returns the turn, with its goal; the turn is Offered: accepted, not started or confirmed. Check back later with tumpel_turn_get for Running, Completed or Failed. A turn sent while another turn of the session is in flight waits Offered, and the waiting turns start in send order, each when the turn before it ends; its time budget starts when it starts.",
+    "Send a session its next prompt. Pass goal to name when the work is done: the harness keeps working toward it until it holds. Only a harness that tumpel_harness_list shows with goals true takes a goal. Returns the turn, with its goal; the turn is Offered: accepted, not started or confirmed. Check back later with tumpel_turn_get for Running, Completed or Failed. A turn sent while another turn of the session is in flight waits Offered. When the next waiting turn goes to a host, it carries the prompts waiting behind it, in send order and as many as fit in one turn's prompt, each under a header that names its source and turn id; the rest wait for the turn after. A folded turn ends Failed Cancelled at once, sends no event of its own and names the turn that runs its prompt: read that turn for the outcome. A turn's time budget starts when it starts. A turn sent to a session whose box was freed while no host has room for a new box also waits Offered, and starts when room frees.",
   ),
   rest(
     "tumpel_turn_list",
@@ -1026,25 +978,18 @@ export const TOOLS: ToolDefinition[] = [
     "Read one turn; state is Offered, Running, Completed or Failed.",
   ),
   rest(
-    "tumpel_turn_wait",
-    "GET",
-    "/v1/turns/wait",
-    TurnWaitQuerySchema,
-    "Wait on up to 50 turns of any of the tenant's sessions until the first one is Completed or Failed, or until timeoutSeconds (at most 50) pass; answers at once when one has already ended. Returns every turn in the order asked, with its state, and a Failed turn with its failure {reason, detail}. Call it again with the turns still Offered or Running to wait on. Refused NotFound, naming the turn, when a turnId names no turn of the tenant.",
-  ),
-  rest(
-    "tumpel_events_wait",
+    "tumpel_events_list",
     "GET",
     "/v1/events",
     EventQuerySchema,
-    "Wait up to waitSeconds (at most 50) for the tenant's next events after afterEventId, such as TurnCompleted, TurnFailed, SessionIdle, HostOffline or PrebuildDone; answers at once when one has already happened. Filter with event (repeatable) and sessionId. Returns {events, lastEventId}; pass lastEventId as afterEventId on the next call so no event is missed. Leave afterEventId out to wait for events from now on. Refused EventCursorExpired when afterEventId is older than the 7 days the log keeps.",
+    "Read the tenant's events after afterEventId, such as TurnCompleted, TurnFailed, SessionIdle or PrebuildDone, or follow GET /v1/events over a WebSocket. Reads from the end of the log when afterEventId is left out. Filter with event (repeatable) and sessionId. Returns {events, lastEventId}; pass lastEventId as afterEventId on the next call so no event is missed. Refused EventCursorExpired when afterEventId is older than the 7 days the log keeps.",
   ),
   rest(
     "tumpel_turn_cancel",
     "POST",
     "/v1/turns/{turnId}/cancel",
     TurnPathSchema,
-    "Cancel a turn that waits Offered behind another turn of its session and has not started: it fails Cancelled, naming you in its failure detail, and the turns behind it keep their order. Returns the turn. Refused TurnNotWaiting once the turn started or ended; tumpel_session_stop with cancelTurn true ends a running turn.",
+    "Cancel a turn that waits Offered behind another turn of its session and has not started: it fails Cancelled, naming you in its failure detail, and the turns behind it keep their order. Returns the turn. Refused TurnNotWaiting once the turn started or ended, which includes a turn whose prompt was folded into the turn that runs next; tumpel_session_stop with cancelTurn true ends a running turn.",
   ),
   rest(
     "tumpel_turn_steer",
@@ -1065,7 +1010,7 @@ export const TOOLS: ToolDefinition[] = [
     "GET",
     "/v1/turns/{turnId}/failure",
     TurnPathSchema,
-    "Read why a Failed turn failed. Returns {reason, detail}.",
+    "Read why a Failed turn failed. For PlanLimitReached with resendAt, Tumpel sends the turn again at that time. End your turn when a resend is pending.",
   ),
   {
     name: "tumpel_transcript_read",
@@ -1101,7 +1046,7 @@ export const TOOLS: ToolDefinition[] = [
     "GET",
     "/v1/metrics",
     MetricWindowSchema,
-    "List every metric with series seen between from and to (ISO 8601 with an offset), each with its unit, kind and its dimensions with their values and series counts. filter takes dimension:value entries; one dimension repeated is OR, different dimensions AND. Returns {metrics: [{metric, unit, kind, description, facets}]}.",
+    "List every metric with series seen between from and to (ISO 8601 with an offset), each with its unit, kind and its dimensions with their values and series counts. filter takes dimension:value entries; one dimension repeated is OR, different dimensions AND. Returns {metrics: [{metric, unit, kind, description, facets}], usage: {tier, counters: [{measure, window, used, limit, resetsAt}]}}, where usage is the tenant's use of each of its limits in the current windows.",
   ),
   rest(
     "tumpel_metrics_query",
@@ -1154,7 +1099,7 @@ const toolRequest = (
 const refusalText = async (answer: Response): Promise<string> => {
   const problem = ProblemSchema.safeParse(await answer.json().catch(() => null));
   if (!problem.success) return `the control plane answered ${answer.status} without a problem document`;
-  return `${problem.data.title}: ${problem.data.detail}. ${problem.data.fix}`;
+  return `${problem.data.code}: ${problem.data.title}: ${problem.data.detail}. ${problem.data.fix}`;
 };
 
 const runTool = async (
@@ -1175,9 +1120,6 @@ const runTool = async (
     return { ok: true, text: connectorTokenCommand(ConnectorPathSchema.parse(args)) };
   }
   if (tool.answer === "memberCommand") return { ok: true, text: memberCommand(MEMBER_WITHOUT_VALUE.parse(args)) };
-  if (tool.answer === "circleCIStartCommand") {
-    return { ok: true, text: circleCIStartCommand(CIRCLECI_START_WITHOUT_TOKEN.parse(args)) };
-  }
   const entry = Object.fromEntries(Object.entries(args).filter(([key]) => key !== "secretSetId"));
   return { ok: true, text: JSON.stringify(ConfigSecretSetSchema.parse(entry)) };
 };
@@ -1245,7 +1187,7 @@ const listResult = (): unknown => ({
   tools: TOOLS.map((tool) => ({
     name: tool.name,
     description: tool.description,
-    inputSchema: z.toJSONSchema(tool.input),
+    inputSchema: { type: "object", ...z.toJSONSchema(tool.input) },
   })),
 });
 

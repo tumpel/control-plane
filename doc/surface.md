@@ -1,9 +1,6 @@
 # Public surface
 
-Every tenant operation is one MCP tool and one CLI command, backed by the same REST handler, so an
-MCP session sets up and runs a whole tenant. `npm run surface` writes this file; `npm run surface:check`
-fails when an operation lacks a tool or a command and is not on the allowlist, when an allowlist entry
-names no operation or one that has a tool, or when this file is stale.
+Tenant operations have an MCP tool and a CLI command backed by the same REST handler, except for the CLI-only and MCP-only operations listed below. `npm run surface` writes this file; `npm run surface:check` checks client names and declared MCP REST routes against the contract and rejects stale output.
 
 Naming: an operation `Group_op` is the tool `tumpel_<noun>_<verb>` and the command
 `tumpel <noun> <verb>`, where the verb is `op` in kebab-case and the noun comes from the group:
@@ -16,6 +13,10 @@ the verbs `create-static` and `create-oauth`,
 principal reads it too. The CLI's `transcript read` takes a turnId and reads that turn's lines of its
 session; `session get` also prints the session's stop failures.
 
+`Sessions_start` and `tumpel_session_start` accept an optional `spineItem`. It must be an HTTPS URI with no user info and at most 2,048 bytes. The harness receives it as `RECALL_SPINE_ITEM` on every turn in the session.
+
+Persona reads list every bound set in `secretSetIds`. The legacy `secretSetId` gives the first set by name. A persona with several sets requires `secretSetIds` when changing the list. Tenant config accepts `secretSetNames` and accepts the legacy `secretSetName` for one-set personas.
+
 `tumpel_secret_set_create` and `_update` take key names and `valueFrom.env` names only and write
 nothing: the server cannot read your environment, so they return the config entry for
 `tumpel config apply`, which writes the values.
@@ -24,15 +25,6 @@ nothing: the server cannot read your environment, so they return the config entr
 
 | Operation                                | MCP tool                                     | CLI command                                  |
 | ---------------------------------------- | -------------------------------------------- | -------------------------------------------- |
-| `CircleCIConnections_authorize`          | `tumpel_circleci_authorize`                  | `tumpel circleci authorize`                  |
-| `CircleCIConnections_choose`             | `tumpel_circleci_choose`                     | `tumpel circleci choose`                     |
-| `CircleCIConnections_complete`           | `(none)`                                     | `tumpel circleci complete`                   |
-| `CircleCIConnections_delete`             | `tumpel_circleci_delete`                     | `tumpel circleci delete`                     |
-| `CircleCIConnections_get`                | `tumpel_circleci_get`                        | `tumpel circleci get`                        |
-| `CircleCIConnections_start`              | `tumpel_circleci_start`                      | `tumpel circleci start`                      |
-| `CircleCIProjects_add`                   | `tumpel_circleci_project_add`                | `tumpel circleci project add`                |
-| `CircleCIProjects_delete`                | `tumpel_circleci_project_delete`             | `tumpel circleci project delete`             |
-| `CircleCIProjects_list`                  | `tumpel_circleci_project_list`               | `tumpel circleci project list`               |
 | `ClaudeSetups_get`                       | `tumpel_claude_setup_get`                    | `tumpel claude-setup get`                    |
 | `ClaudeSetups_list`                      | `tumpel_claude_setup_list`                   | `tumpel claude-setup list`                   |
 | `ClaudeSetups_start`                     | `tumpel_claude_setup_start`                  | `tumpel claude-setup start`                  |
@@ -48,10 +40,7 @@ nothing: the server cannot read your environment, so they return the config entr
 | `EnrolmentTokens_list`                   | `tumpel_host_list_tokens`                    | `tumpel host list-tokens`                    |
 | `EnrolmentTokens_mint`                   | `tumpel_host_mint_token`                     | `tumpel host mint-token`                     |
 | `EnrolmentTokens_revoke`                 | `tumpel_host_revoke_token`                   | `tumpel host revoke-token`                   |
-| `Events_list`                            | `tumpel_events_wait`                         | `tumpel events wait`                         |
-| `GitHubActionsConnections_delete`        | `tumpel_github_actions_delete`               | `tumpel github-actions delete`               |
-| `GitHubActionsConnections_get`           | `tumpel_github_actions_get`                  | `tumpel github-actions get`                  |
-| `GitHubActionsConnections_start`         | `tumpel_github_actions_start`                | `tumpel github-actions start`                |
+| `Events_list`                            | `tumpel_events_list`                         | `tumpel events wait`                         |
 | `GitHubConnections_delete`               | `tumpel_github_delete`                       | `tumpel github delete`                       |
 | `GitHubConnections_get`                  | `tumpel_github_get`                          | `tumpel github get`                          |
 | `GitHubConnections_list`                 | `tumpel_github_list`                         | `tumpel github list`                         |
@@ -65,7 +54,9 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Hosts_get`                              | `tumpel_host_get`                            | `tumpel host get`                            |
 | `Hosts_list`                             | `tumpel_host_list`                           | `tumpel host list`                           |
 | `Hosts_listUsage`                        | `tumpel_host_list_usage`                     | `tumpel host list-usage`                     |
+| `Hosts_patch`                            | `tumpel_host_patch`                          | `(none)`                                     |
 | `Hosts_patchLabels`                      | `tumpel_host_patch_labels`                   | `tumpel host patch-labels`                   |
+| `Hosts_remove`                           | `tumpel_host_remove`                         | `(none)`                                     |
 | `Hosts_revoke`                           | `tumpel_host_revoke`                         | `tumpel host revoke`                         |
 | `Hosts_setLabels`                        | `tumpel_host_set_labels`                     | `tumpel host set-labels`                     |
 | `Identity_listTenants`                   | `tumpel_tenants`                             | `tumpel tenants`                             |
@@ -73,14 +64,13 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Invitations_create`                     | `tumpel_invitation_create`                   | `tumpel invitation create`                   |
 | `Invitations_list`                       | `tumpel_invitation_list`                     | `tumpel invitation list`                     |
 | `Invitations_revoke`                     | `tumpel_invitation_revoke`                   | `tumpel invitation revoke`                   |
+| `Limits_get`                             | `tumpel_limits_get`                          | `tumpel limits get`                          |
+| `Limits_set`                             | `tumpel_limits_set`                          | `tumpel limits set`                          |
 | `Members_list`                           | `tumpel_member_list`                         | `tumpel member list`                         |
 | `Members_remove`                         | `tumpel_member_remove`                       | `tumpel member remove`                       |
 | `Metrics_catalog`                        | `tumpel_metrics_catalog`                     | `tumpel metrics catalog`                     |
 | `Metrics_query`                          | `tumpel_metrics_query`                       | `tumpel metrics query`                       |
 | `Metrics_turns`                          | `tumpel_metrics_turns`                       | `tumpel metrics turns`                       |
-| `NamespaceConnections_delete`            | `tumpel_namespace_delete`                    | `tumpel namespace delete`                    |
-| `NamespaceConnections_get`               | `tumpel_namespace_get`                       | `tumpel namespace get`                       |
-| `NamespaceConnections_start`             | `tumpel_namespace_start`                     | `tumpel namespace start`                     |
 | `OAuthConnectors_authorize`              | `tumpel_connector_authorize`                 | `tumpel connector authorize`                 |
 | `OAuthConnectors_create`                 | `tumpel_connector_create_oauth`              | `tumpel connector create-oauth`              |
 | `OAuthGrants_list`                       | `tumpel_oauth_grant_list`                    | `tumpel oauth-grant list`                    |
@@ -90,7 +80,8 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Personas_create`                        | `tumpel_persona_create`                      | `tumpel persona create`                      |
 | `Personas_delete`                        | `tumpel_persona_delete`                      | `tumpel persona delete`                      |
 | `Personas_get`                           | `tumpel_persona_get`                         | `tumpel persona get`                         |
-| `Personas_list`                          | `tumpel_persona_list`                        | `tumpel persona list`                        |
+| `Personas_list`                          | `(none)`                                     | `tumpel persona list`                        |
+| `Personas_listMetadata`                  | `tumpel_persona_list`                        | `(none)`                                     |
 | `Personas_patch`                         | `tumpel_persona_patch`                       | `tumpel persona patch`                       |
 | `Personas_patchFile`                     | `tumpel_persona_patch_file`                  | `tumpel persona patch-file`                  |
 | `Personas_update`                        | `tumpel_persona_update`                      | `tumpel persona update`                      |
@@ -143,6 +134,8 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Triggers_delete`                        | `tumpel_trigger_delete`                      | `tumpel trigger delete`                      |
 | `Triggers_get`                           | `tumpel_trigger_get`                         | `tumpel trigger get`                         |
 | `Triggers_list`                          | `tumpel_trigger_list`                        | `tumpel trigger list`                        |
+| `Triggers_pause`                         | `tumpel_trigger_pause`                       | `(none)`                                     |
+| `Triggers_resume`                        | `tumpel_trigger_resume`                      | `(none)`                                     |
 | `Triggers_test`                          | `tumpel_trigger_test`                        | `tumpel trigger test`                        |
 | `Triggers_update`                        | `tumpel_trigger_update`                      | `tumpel trigger update`                      |
 | `Turns_cancel`                           | `tumpel_turn_cancel`                         | `tumpel turn cancel`                         |
@@ -152,12 +145,19 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Turns_listSteers`                       | `tumpel_turn_list_steers`                    | `tumpel turn list-steers`                    |
 | `Turns_send`                             | `tumpel_turn_send`                           | `tumpel turn send`                           |
 | `Turns_steer`                            | `tumpel_turn_steer`                          | `tumpel turn steer`                          |
-| `Turns_wait`                             | `tumpel_turn_wait`                           | `tumpel turn wait`                           |
 
 CLI only: tenant operations with a CLI command and no MCP tool:
 
+- `Personas_list`: the pinned CLI lists full personas through GET /v1/personas.
 - `ClaudeSetups_submitCode`: takes the one-time Claude sign-in code, a secret value, which never passes through MCP; the dashboard and tumpel claude-setup submit-code --stdin take it.
-- `CircleCIConnections_complete`: takes the redirect address that carries CircleCI's one-time authorization code, which never passes through MCP; the dashboard, tumpel circleci authorize and tumpel circleci complete --stdin take it.
+
+MCP only: tenant operations with an MCP tool and no CLI command:
+
+- `Hosts_remove`: the pinned CLI has no tumpel host remove yet; it leaves this list when the CLI ships the command.
+- `Hosts_patch`: the pinned CLI has no tumpel host patch yet; it leaves this list when the CLI ships the command.
+- `Personas_listMetadata`: MCP lists persona and file metadata through GET /v2/personas; the pinned CLI keeps the full v1 list.
+- `Triggers_pause`: the pinned CLI has no tumpel trigger pause yet; it leaves this list when the CLI ships the command.
+- `Triggers_resume`: the pinned CLI has no tumpel trigger resume yet; it leaves this list when the CLI ships the command.
 
 Allowlist: operations that are not tenant operations, with no tool or command:
 
@@ -183,12 +183,9 @@ Allowlist: operations that are not tenant operations, with no tool or command:
 - `Releases_supervisor`: release download the installer and the supervisor fetch without sign-in.
 - `Releases_install`: install script a person pipes to sh before the CLI exists.
 - `Releases_rollout`: stage-wide rollout the release workflow reads with the drainToken it wrote to the release bucket, never a principal.
-- `PrebuildUploads_start`: build job wire, signed by the provider's OIDC job token, never by a principal.
-- `PrebuildUploads_complete`: build job wire, signed by the provider's OIDC job token, never by a principal.
-- `PrebuildInputs_read`: build job wire, signed by the provider's OIDC job token, never by a principal.
-- `CircleCIEvents_receive`: provider webhook, signed with the project binding's secret, never by a principal.
 - `ClaudeSetupBoxes_writeToken`: setup box wire, signed by the box's single-use token, never by a principal.
 - `ConnectorTokens_fetch`: box wire of the guest forwarder, signed by the turn's connector token, never by a principal.
+- `ConnectorWebhookDeliveries_deliver`: webhook receiver of a connector, signed by the connector's HMAC secret, never by a principal.
 - `WebhookEndpoints_create`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
 - `WebhookEndpoints_delete`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
 - `WebhookEndpoints_get`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
@@ -198,3 +195,11 @@ Allowlist: operations that are not tenant operations, with no tool or command:
 - `PushSubscriptions_create`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
 - `PushSubscriptions_delete`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
 - `PushSubscriptions_list`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
+- `Tools_create`: tool management of #236: served from task 4, CLI in task 7.
+- `Tools_createVersion`: tool management of #236: served from task 4, CLI in task 7.
+- `Tools_get`: tool management of #236: served from task 4, CLI in task 7.
+- `Tools_list`: tool management of #236: served from task 4, CLI in task 7.
+- `Tools_listVersions`: tool management of #236: served from task 4, CLI in task 7.
+- `Tools_patch`: tool management of #236: served from task 4, CLI in task 7.
+- `MistralConnections_getSignIn`: Mistral sign-in of #213: served with MCP tools from task 5, CLI in task 8.
+- `MistralConnections_signIn`: Mistral sign-in of #213: served with MCP tools from task 5, CLI in task 8.

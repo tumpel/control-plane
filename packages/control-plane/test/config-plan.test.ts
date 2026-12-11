@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import {
+  BoxDiskLimit,
   EffectiveHarnessVersionSchema,
-  HostSchema,
+  HostRecordSchema,
   PersonaFileLimit,
   SecretSetSchema,
   SessionSchema,
@@ -52,9 +53,11 @@ const livePersona = (personaId: string, name: string, harness: string, secretSet
     name,
     harness,
     secretSetId,
+    secretSetIds: [secretSetId],
     connectorIds: [],
+    toolIds: [],
     boxMemoryMib: 2048,
-    boxDiskMib: 32768,
+    boxDiskMib: BoxDiskLimit.DefaultMib,
     boxRetention: "Auto",
     tumpelMcp: false,
     files,
@@ -73,17 +76,21 @@ const liveSecretSet = (secretSetId: string, name: string, keys: string[]) =>
   });
 
 const liveHost = (hostId: string, state: string, labels: string[]) =>
-  HostSchema.parse({
+  HostRecordSchema.parse({
     hostId,
     tenantId: "t1",
     name: hostId,
     state,
+    health: "Healthy",
+    reportedHealth: "Healthy",
     architecture: "Amd64",
     cpuCount: 4,
     memoryBytes: 1024,
     publicKey: "key",
     supervisorVersion: "0.1.0",
     labels,
+    memoryOversubscriptionPercent: 25,
+    diskOversubscriptionPercent: 100,
     supervisorUpdateStep: { state: "NotReported" },
     supervisorUpdateFailure: { state: "NotReported" },
     channelProtocol: { state: "NotReported" },
@@ -505,6 +512,76 @@ test("triggers plan by name: create, keep when only the condition rows reorder, 
     planOf(desired(config({ triggers: [{ ...review, personaName: "Reviewer" }] })), steady()),
     problems(
       'trigger "review" names persona "Reviewer", which the config does not hold; add it to personas or name one that is there',
+    ),
+  );
+});
+
+test("a targeted trigger stays out of the plan, and a config trigger of its name fails the plan", () => {
+  const armed = {
+    triggerId: "g2",
+    tenantId: "t1",
+    name: "wake-foreman",
+    source: { kind: "GitHub" as const, event: "status" as const, conditions: [{ field: "sha", values: ["abc"] }] },
+    personaId: "p1",
+    model: "claude-test",
+    prompt: "Checks on {{sha}}",
+    principalId: "u1",
+    createdAt: 1,
+    updatedAt: 1,
+    sessionId: "s1",
+  };
+  const named = {
+    name: "wake-foreman",
+    source: armed.source,
+    personaName: "Default",
+    model: "claude-test",
+    prompt: "Checks on {{sha}}",
+  };
+  assert.deepEqual(planOf(desired(config({ triggers: [] })), steady({ triggers: [armed] })), steps());
+  assert.deepEqual(
+    planOf(desired(config({ triggers: [named] })), steady({ triggers: [armed] })),
+    problems(
+      'trigger "wake-foreman" has the name of targeted trigger g2, which waits for session s1; give the config trigger another name',
+    ),
+  );
+});
+
+test("a handover stays out of config deletes and its name cannot become a config create", () => {
+  const handover = {
+    triggerId: "g3",
+    tenantId: "t1",
+    name: "hand-over",
+    source: {
+      kind: "Schedule" as const,
+      when: { kind: "At" as const, at: "2026-12-11T07:00:00Z" },
+      repository: "https://github.com/acme/app",
+      state: { kind: "Armed" as const, nextRunAt: "2026-12-11T07:00:00Z" },
+      lastRun: { kind: "Never" as const },
+    },
+    personaId: "p1",
+    model: "claude-test",
+    prompt: "Take over",
+    principalId: "u1",
+    createdAt: 1,
+    updatedAt: 1,
+    handover: { sessionId: "s1" },
+  };
+  const named = {
+    name: handover.name,
+    source: {
+      kind: "GitHub" as const,
+      event: "status" as const,
+      conditions: [],
+    },
+    personaName: "Default",
+    model: handover.model,
+    prompt: handover.prompt,
+  };
+  assert.deepEqual(planOf(desired(config({ triggers: [] })), steady({ triggers: [handover] })), steps());
+  assert.deepEqual(
+    planOf(desired(config({ triggers: [named] })), steady({ triggers: [handover] })),
+    problems(
+      'trigger "hand-over" has the name of targeted trigger g3, which waits for session s1; give the config trigger another name',
     ),
   );
 });

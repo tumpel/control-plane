@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHmac, generateKeyPairSync, type KeyObject, randomUUID, sign } from "node:crypto";
+import { createHmac, generateKeyPairSync, type KeyObject, sign } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
@@ -19,8 +19,9 @@ import {
 import { createTestHarness, type TestHarness } from "wrangler";
 import { generateDataKey, seal } from "../src/envelope.ts";
 import { linkInstallation } from "../src/github-store.ts";
+import { newId } from "../src/id.ts";
 import { workersSecretKeyStore } from "../src/key-store.ts";
-import { projectRoute } from "../src/trigger-routes.ts";
+import { dropRoute, projectRoute } from "../src/trigger-routes.ts";
 import { pollInterval, TEST_SETTINGS } from "./timing.ts";
 
 const ACCESS_AUD = "tumpel-github-installations-e2e";
@@ -160,7 +161,7 @@ const signedDelivery = async (event: string, payload: unknown) => {
     headers: {
       "content-type": "application/json",
       "x-github-event": event,
-      "x-github-delivery": randomUUID(),
+      "x-github-delivery": newId(),
       "x-hub-signature-256": signature,
     },
     body,
@@ -263,7 +264,7 @@ test("a trigger drops a delivery it does not match and records why a matched one
   await signedDelivery("status", status("success", { target_url: "https://github.com/acme/app/pull/1" }));
   await signedDelivery("status", status("pending"));
   await signedDelivery("status", status("pending", { target_url: "https://github.com/acme/app/pull/1" }));
-  const events = await send("GET", `/v1/events?triggerId=${triggerId}&afterEventId=0&waitSeconds=0`, undefined, bearer);
+  const events = await send("GET", `/v1/events?triggerId=${triggerId}&afterEventId=0`, undefined, bearer);
   assert.equal(events.status, 200, await events.clone().text());
   assert.deepEqual(
     EventPageSchema.parse(await events.json()).events.map((event) =>
@@ -294,12 +295,7 @@ test("a stale route starts nothing its trigger rejects and is repaired, and an o
     sha: "4f1c9e2",
     target_url: "https://github.com/acme/app/pull/1",
   });
-  const events = await send(
-    "GET",
-    `/v1/events?triggerId=${trigger.triggerId}&afterEventId=0&waitSeconds=0`,
-    undefined,
-    bearer,
-  );
+  const events = await send("GET", `/v1/events?triggerId=${trigger.triggerId}&afterEventId=0`, undefined, bearer);
   assert.equal(EventPageSchema.parse(await events.json()).events.length, 2);
   assert.deepEqual(await conditions(), { held: 2 });
   await projectRoute(env.DB, {
@@ -312,6 +308,17 @@ test("a stale route starts nothing its trigger rejects and is repaired, and an o
     { event: "status" },
   );
   assert.deepEqual(await conditions(), { held: 2 });
+  await dropRoute(env.DB, tenantId, trigger.triggerId, trigger.updatedAt - 1);
+  assert.deepEqual(
+    await env.DB.prepare("SELECT event FROM trigger_routes WHERE trigger_id = ?").bind(trigger.triggerId).first(),
+    { event: "status" },
+  );
+  await dropRoute(env.DB, tenantId, trigger.triggerId, trigger.updatedAt + 1);
+  assert.equal(
+    await env.DB.prepare("SELECT event FROM trigger_routes WHERE trigger_id = ?").bind(trigger.triggerId).first(),
+    null,
+  );
+  await projectRoute(env.DB, trigger);
 });
 
 test("two trigger writes in one millisecond get increasing versions, so the older projection never replaces the newer route", async () => {

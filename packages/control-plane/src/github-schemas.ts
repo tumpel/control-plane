@@ -211,20 +211,23 @@ export const GitHubCommitSchema = z.object({
   commit: z.object({ tree: z.object({ sha: z.string().regex(/^[0-9a-f]{40}$/) }) }),
 });
 
+export const GitHubReleaseCandidateSchema = z.object({
+  action: z.literal("completed"),
+  repository: z.object({ full_name: z.string() }),
+  workflow_run: z.object({
+    name: z.string(),
+    event: z.literal("push"),
+    conclusion: z.literal("success"),
+    head_branch: z.literal("main"),
+  }),
+});
+
+export const GitHubReleaseRunSchema = z.object({
+  installation: z.object({ id: GitHubIdSchema }),
+  workflow_run: z.object({ head_sha: z.string().regex(/^[0-9a-f]{40}$/) }),
+});
+
 export const GitHubTriggerDeliverySchema = z.object({
   installation: z.object({ id: GitHubIdSchema }),
   repository: z.object({ html_url: z.string().url() }),
-});
-
-export const GitHubWorkflowRunEventSchema = z.object({
-  action: z.string(),
-  installation: z.object({ id: GitHubIdSchema }),
-  repository: z.object({ full_name: z.string() }),
-  workflow_run: z.object({
-    id: GitHubIdSchema,
-    path: z.string(),
-    head_sha: z.string(),
-    html_url: z.string().url(),
-    conclusion: z.string().nullable(),
-  }),
 });

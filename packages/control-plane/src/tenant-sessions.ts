@@ -1,23 +1,20 @@
 import { DurableObject } from "cloudflare:workers";
 import { MCP_PATH } from "@tumpel/api/constants";
-import {
-  type CredentialRefusal,
-  checkModelCredential,
-  credentialProblem,
-  dispatchVariables,
-  type SecretMember,
-} from "@tumpel/api/credentials";
+import { credentialProblem, type SecretMember } from "@tumpel/api/credentials";
 import type { BoxRetentionSchema, ServeConnectorTokenResultSchema } from "@tumpel/schemas";
 import {
   CredentialHandoverSchema,
   HarnessSchema,
   type PatchSessionTagsResultSchema,
   type PrebuildFailurePhaseSchema,
+  RequestCallerSchema,
   type SessionFilterSchema,
   type SessionIssueSchema,
   SessionPrebuildLayerSchema,
   SessionSchema,
   type SessionStartSchema,
+  SessionStateSchema,
+  type SessionTagsOverLimitSchema,
   type SessionTagsPatchSchema,
   type SetSessionTagsResultSchema,
   SnapshotRootSchema,
@@ -27,36 +24,51 @@ import {
   type SteerSchema,
   StopFailureSchema,
   TranscriptLineSchema,
+  TurnFailedEventSchema,
   TurnFailureSchema,
   TurnImageSchema,
+  TurnOfferSchema,
   TurnSchema,
   type TurnSendSchema,
 } from "@tumpel/schemas";
+import { and, eq, inArray, ne, or, sql as query } from "drizzle-orm";
 import type { z } from "zod";
-import { CONNECTORS_VERSION, TURN_CANCEL_VERSION } from "./channel/control.ts";
+import { errorOf } from "./backoff.ts";
+import { boundedTo, turnFailureDetail } from "./bounded-detail.ts";
+import { HOLDS_CHANNEL_PROTOCOL } from "./channel/control.ts";
 import type {
   BootImage,
+  BoxHold,
+  BoxOrder,
   DispatchConnector,
+  HostDiskFree,
   HostMessage,
-  HostUsage,
+  HostReportedHealth,
   PersonaFileDownload,
   PreparedOffer,
+  ReportedUsage,
   SnapshotDownload,
   StoredControlMessage,
 } from "./channel/protocol.ts";
-import { successResultOf } from "./compact.ts";
+import { ANTIGRAVITY_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
+import { compactorOf, successResultOf } from "./compact.ts";
 import { TURN_TOKEN_PURPOSE, turnToken } from "./connector-oauth.ts";
 import {
   copyPersonaConnectors,
   DISCONNECTED_FIX,
   disconnectedDetail,
   personaConnectorUses,
+  RECALL_CONNECTOR_NAME,
   releaseConnectorCredentials,
   sessionConnectorUses,
 } from "./connector-rows.ts";
 import { accessTokenExpiry } from "./credential-file.ts";
+import { durableDb } from "./db/client.ts";
+import * as tenantSchema from "./db/tenant-schema.ts";
 import { deployDraining, type RunningTurns } from "./deploy-drain";
 import { generateDataKey, seal, unseal } from "./envelope.ts";
+import { EventAttachmentSchema, sendEvent } from "./event-sockets.ts";
+import { type FoldCandidate, foldPrompts } from "./fold-prompt.ts";
 import {
   AGENT_SCOPE,
   botLogin,
@@ -81,42 +93,102 @@ import {
 } from "./github.ts";
 import { appKey, installationOn, installationsOf, storeBotUserId, storedApp } from "./github-store.ts";
 import { catalogEntry, GOAL_FOLDS, GOAL_TURN_CAP } from "./harness-catalog";
-import { type HostRecord, hostOf, listHosts } from "./hosts";
+import { type CredentialRefusal, dispatchVariables, harnessCredentialOf } from "./harness-credentials.ts";
+import {
+  type HostEntry,
+  type HostRecord,
+  hostOf,
+  listHosts,
+  type OfferSent,
+  supportsAntigravityGuest,
+  withReportedHealth,
+} from "./hosts";
+import { newId } from "./id.ts";
 import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
-import { recordObjectCleanups } from "./object-cleanups.ts";
+import { PackCleanup } from "./pack-cleanup.ts";
 import { personaFileKey, sha256Hex } from "./persona-files";
 import {
   type BoxSize,
+  DISK_ALLOWANCE_MIB,
+  degradedOnly,
+  diskWakeMib,
   type HeldBox,
+  type HostHeadroom,
   type ImageAvailability,
+  type NeverPlaceableCause,
+  neverPlaceable,
+  type Placement,
+  placeOn,
   placeSession,
+  pressureOn,
   type ReportedHostUsage,
+  type ReportedPressure,
+  refusedAction,
+  roomFreed,
+  sessionFreesRoom,
+  shortOf,
   type Unplaceable,
-  waitForCapacity,
 } from "./placement";
 import { signerOf } from "./presign";
-import { bootArchitectures, bootFor, bootImage, type ReleaseRead, readRelease } from "./releases";
-import { type MemberRow, storedKeys, toMember } from "./secret-members.ts";
-import type { DeadlineChanges, SessionDueDeadline } from "./session-timer";
+import {
+  bootArchitectures,
+  bootFor,
+  bootImage,
+  type HostArchitecture,
+  type ReleaseRead,
+  readRelease,
+} from "./releases";
+import {
+  type HeldMember,
+  type MemberRow,
+  resolveSecretUnion,
+  type SecretSetBinding,
+  type SecretSetKeysRead,
+  type SecretSetUnionRefused,
+  type SecretUnion,
+  storedKeys,
+  toMember,
+  unreadableSecretSet,
+} from "./secret-members.ts";
+import type { SessionArchiveMessage } from "./session-archive.ts";
+import { drawSessionName } from "./session-names.ts";
 import { why } from "./sessions.ts";
-import { settingsOf, turnCredentialSeconds } from "./settings";
+import { presenceGraceMs, settingsOf, turnCredentialSeconds } from "./settings";
+import {
+  type DraftPart,
+  draftKey,
+  draftPartKey,
+  draftPartObjects,
+  draftPartOf,
+  draftParts,
+  draftPrefix,
+  heldPlacements,
+  indexKey,
+  MAX_CLOSED_PACKS,
+  MAX_INDEX_BYTES,
+  MAX_PACKS_PER_MANIFEST,
+  packKey,
+  packListKey,
+  STORE_DELETE_BATCH,
+} from "./snapshot-manifests.ts";
 import { STEER_CONNECTOR_ID, STEER_SETTINGS_PATH, steerSettings } from "./steer.ts";
-import {
-  clearSupersededFailure,
-  forgetSupervisorUpdates,
-  restartDeadline,
-  type SupervisorUpdateMessage,
-} from "./supervisor-updates";
+import { clearSupersededFailure, forgetSupervisorUpdates, type SupervisorUpdateMessage } from "./supervisor-updates";
+import { armTenantAlarm } from "./tenant-alarm.ts";
+import type { TenantInput } from "./tenant-api.ts";
 import { appendEvent, type NewTenantEvent } from "./tenant-events.ts";
-import { ChunkWriter, linesWithin, type Range, rangeAfter, type TranscriptLine } from "./transcript";
 import {
-  type Dimensions,
-  DimensionsSchema,
-  offeredDimensions,
-  type TimingMetric,
-  timingBatch,
-} from "./turn-metrics.ts";
+  chunkKey,
+  chunksAfter,
+  deleteTranscript,
+  encodeChunk,
+  firstChunkAfter,
+  type TranscriptCursor,
+  type TranscriptLine,
+  transcriptBatchFrame,
+  transcriptPrefix,
+} from "./transcript";
+import { cancelResend, pendingResend, scheduleResend } from "./turn-resend.ts";
 import { mintTurnToken, TUMPEL_CONNECTOR_ID, TURN_TOKEN_SIGNING_PURPOSE } from "./turn-token.ts";
 
 export type Session = z.infer<typeof SessionSchema>;
@@ -156,7 +228,6 @@ type SetTags = z.infer<typeof SetSessionTagsResultSchema>["tagged"];
 type PatchTags = z.infer<typeof PatchSessionTagsResultSchema>["tagged"];
 
 export const SESSION_TAG_LIMIT = 16;
-export const CAPACITY_WAIT_LIMIT = 32;
 
 export type ReleaseUnreadable = { kind: "ReleaseUnreadable"; detail: string };
 
@@ -172,10 +243,11 @@ export type Started<T> =
   | { kind: "Started"; started: T }
   | { kind: "Draining" }
   | { kind: "Unplaced"; hosts: Unplaceable[] }
+  | { kind: "NeverPlaceable"; cause: NeverPlaceableCause }
   | { kind: "ConnectorDisconnected"; names: string[] }
   | ReleaseUnreadable;
 
-export type SessionStarted<T> = Started<T> | { kind: "TagsOverLimit"; tags: string[] };
+export type SessionStarted<T> = Started<T> | z.infer<typeof SessionTagsOverLimitSchema>;
 
 type ImageLookup = { kind: "Read"; image: ImageAvailability } | ReleaseUnreadable;
 
@@ -190,7 +262,22 @@ export type Sent =
   | { kind: "Stopping" }
   | { kind: "Archived" }
   | { kind: "Failed" }
-  | { kind: "CredentialRefused"; personaId: string; refusal: CredentialRefusal };
+  | { kind: "CredentialRefused"; personaId: string; refusal: CredentialRefusal }
+  | SecretSetUnionRefused;
+
+type SendRefusal = Exclude<Sent, { kind: "Sent" }>;
+
+export type ReleaseCode = Extract<NewTenantEvent, { event: "CapacityAvailable" }>["code"];
+
+export type Launch = { box: BoxSize; architectures: HostArchitecture[] } | { hostId: string };
+
+export type SendRefusedBy = (
+  launch: Launch,
+  session: Pick<SessionRow, "session_id" | "persona_id" | "model">,
+  refused: Extract<Sent, { kind: "Unplaced" | "Stranded" }>,
+) => void;
+
+export type Claim = () => SendRefusal | null;
 
 type Steer = z.infer<typeof SteerSchema>;
 type SteerState = Steer["state"];
@@ -210,24 +297,25 @@ export type Stop =
   | { kind: "Stopping"; session: Session }
   | { kind: "NotFound" }
   | { kind: "InFlight"; turnId: string }
-  | { kind: "CancelUnspoken"; turnId: string; host: string }
   | { kind: "Archived" };
-
-export type WaitedTurns = { kind: "Read"; turns: Turn[] } | { kind: "NotFound"; turnId: string };
 
 export type Archive =
   | { kind: "Archived"; session: Session }
   | { kind: "NotFound" }
   | { kind: "NotStopped"; state: SessionState };
 
-export type SessionDeleted = { kind: "Deleted" } | Exclude<Archive, { kind: "Archived" }>;
+export type SessionDeleted = { kind: "Deleted"; triggerIds: string[] } | Exclude<Archive, { kind: "Archived" }>;
 
-export type TranscriptCursor = {
-  sessionState: SessionState;
-  harness: Session["harness"];
-  lastLineSeq: number;
-  inFlight: boolean;
-} & ({ kind: "Chunk"; storageKey: string; range: Range } | { kind: "Lines"; lines: TranscriptLine[] });
+type UnheldTurnRow = {
+  turn_id: string;
+  session_id: string;
+  host_id: string;
+  box_id: string;
+  state: string;
+  offer_sent: number;
+  unheld_heartbeats: number;
+  warm: number;
+};
 
 type SessionRow = {
   session_id: string;
@@ -250,6 +338,7 @@ type SessionRow = {
 };
 
 type SessionViewRow = SessionRow & {
+  name: string | null;
   last_turn_id: string;
   last_turn_host_id: string;
   last_turn_box_id: string;
@@ -257,6 +346,7 @@ type SessionViewRow = SessionRow & {
   last_turn_goal: string | null;
   last_turn_warning: string | null;
   last_turn_state: string;
+  last_turn_offer_sent: number;
   last_turn_line_count: number;
   last_turn_created_at: number;
   last_turn_at: number;
@@ -272,15 +362,24 @@ type SessionViewRow = SessionRow & {
   origin_turn_id: string | null;
   origin_trigger_id: string | null;
   origin_delivery_id: string | null;
+  image_kind: string | null;
+  image_digest: string;
+  image_harness_layer_digest: string | null;
+  layer_prebuild_id: string | null;
+  layer_digest: string | null;
+  layer_reason: string | null;
+  layer_detail: string | null;
 };
 
 type PersonaRow = {
-  secretSetId: string;
   boxMemoryMib: number;
   boxDiskMib: number;
   boxRetention: BoxRetention;
   tumpelMcp: boolean;
 };
+
+export type OfferedPrompt = { kind: "Composed"; prompt: string } | { kind: "Uncomposable"; cause: string };
+export type FragmentPrompt = { kind: "Composed"; prompt: string; commit?: () => void } | { kind: "Uncomposable" };
 
 export type TurnRow = {
   turn_id: string;
@@ -291,12 +390,22 @@ export type TurnRow = {
   goal: string | null;
   warning: string | null;
   state: string;
+  offer_sent: number;
   line_count: number;
   created_at: number;
   updated_at: number;
   reason: string | null;
   detail: string | null;
   failed_at: string | null;
+};
+
+type HoldRow = {
+  session_id: string;
+  box_id: string;
+  box_retention: SessionRow["box_retention"];
+  turn_id: string | null;
+  cancel_pending: number;
+  budget_start: number;
 };
 
 type FailureRow = {
@@ -336,11 +445,64 @@ type PendingRow = {
   created_at: number;
 };
 
-type ChunkRow = {
-  storage_key: string;
-  line_seqs: string;
-  offsets: string;
+type HostReportRow = {
+  host_id: string;
+  box_capacity: number;
+  channel_protocol: number;
+  memory_budget_mib: number;
+  memory_held_mib: number;
+  memory_available_mib: number;
+  disk_budget_mib: number;
+  disk_held_mib: number;
+  load_average: number;
+  reported_health: HostReportedHealth;
+  heard_at: number;
+  present: number;
+  created_at: number;
+  boxes_running: number;
+  boxes_warm: number;
+  boxes_memory_mib: number;
+  boxes_disk_mib: number;
+  boxes_disk_allowance_mib: number;
+  disk_available_mib: number | null;
+  disk_floor_mib: number | null;
 };
+
+const storedDiskFree = ({
+  disk_available_mib,
+  disk_floor_mib,
+}: Pick<HostReportRow, "disk_available_mib" | "disk_floor_mib">): HostDiskFree =>
+  disk_available_mib === null || disk_floor_mib === null
+    ? { state: "NotReported" }
+    : { state: "Reported", diskAvailableMib: disk_available_mib, diskFloorMib: disk_floor_mib };
+
+const SESSION_NAME_DRAWS = 10;
+
+type HeardReport = { heard_at: number; channel_protocol: number; present: number };
+
+export type HostReport = {
+  boxCapacity: number;
+  channelProtocol: number;
+  usage: ReportedUsage;
+  diskFree: HostDiskFree;
+  now: number;
+};
+
+type TurnSpan = { first: number; last: number };
+
+type RunningTail = { span: TurnSpan | null; last: number };
+
+type EndedTranscript = { lineCount: number; lastLineSeq: number };
+
+const withChunk = (tail: RunningTail, first: number, last: number): RunningTail => ({
+  span:
+    tail.span === null
+      ? { first, last }
+      : { first: Math.min(tail.span.first, first), last: Math.max(tail.span.last, last) },
+  last: Math.max(tail.last, last),
+});
+
+const linesIn = (tail: RunningTail): number => (tail.span === null ? 0 : tail.span.last - tail.span.first + 1);
 
 type SnapshotRow = {
   snapshot_id: string;
@@ -357,22 +519,6 @@ type SnapshotRow = {
   updated_at: number;
 };
 
-type HostUsageRow = {
-  host_id: string;
-  box_capacity: number;
-  boxes_warm: number;
-  load_average: number;
-  memory_available_mib: number;
-  channel_protocol: number;
-  disk_budget_mib: number | null;
-  disk_held_mib: number | null;
-  memory_budget_mib: number | null;
-  memory_held_mib: number | null;
-  unreported_mib: number;
-  created_at: number;
-  updated_at: number;
-};
-
 type HostPrebuildRow = {
   prebuild_id: string;
   head_sha: string;
@@ -380,13 +526,6 @@ type HostPrebuildRow = {
 };
 
 type StoredSnapshotRow = { snapshot_id: string; snapshot_seq: number; storage_key: string };
-
-type LayerRow = {
-  prebuild_id: string | null;
-  layer_digest: string | null;
-  reason: string | null;
-  detail: string | null;
-};
 
 type ImageRow = { kind: string; digest: string; harness_layer_digest: string | null };
 
@@ -408,51 +547,81 @@ type SnapshotRequestRow = {
 const SESSION_SELECT =
   "SELECT session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state, last_line_seq, endpoint, COALESCE((SELECT box_memory_mib FROM session_box_memory WHERE session_box_memory.session_id = sessions.session_id), box_memory_mib) AS box_memory_mib, box_disk_mib, COALESCE((SELECT box_retention FROM session_box_retention WHERE session_box_retention.session_id = sessions.session_id), 'Auto') AS box_retention, created_at, updated_at FROM sessions";
 const TURN_SELECT = `SELECT * FROM (
-  SELECT turn_id, turns.session_id, host_id, box_id, prompt, (SELECT goal FROM turn_goals WHERE turn_goals.turn_id = turns.turn_id) AS goal, (SELECT warning FROM turn_warnings WHERE turn_warnings.turn_id = turns.turn_id) AS warning, state, line_count, turns.created_at, updated_at, reason, detail, failed_at
+  SELECT turn_id, turns.session_id, host_id, box_id, prompt, (SELECT goal FROM turn_goals WHERE turn_goals.turn_id = turns.turn_id) AS goal, (SELECT warning FROM turn_warnings WHERE turn_warnings.turn_id = turns.turn_id) AS warning, state, offer_sent, line_count, turns.created_at, updated_at, reason, detail, failed_at
   FROM turns LEFT JOIN turn_failures USING (turn_id)
 )`;
-const SESSION_VIEW_SELECT = `SELECT s.session_id, s.principal_id, s.host_id, s.box_id, s.persona_id, s.repository, s.harness, s.harness_version, s.model, s.state, s.last_line_seq, s.endpoint, COALESCE(m.box_memory_mib, s.box_memory_mib) AS box_memory_mib, s.box_disk_mib, COALESCE(r.box_retention, 'Auto') AS box_retention, s.created_at, s.updated_at,
+const DISPATCHED = (alias: string): string =>
+  `(${alias}.state = 'Running' OR (${alias}.state = 'Offered' AND ${alias}.offer_sent = 1))`;
+const NOT_FOLDED = (alias: string): string => `${alias}.turn_id NOT IN (SELECT turn_id FROM turn_folds)`;
+const SESSION_VIEW_SELECT = `SELECT s.session_id, s.name, s.principal_id, s.host_id, s.box_id, s.persona_id, s.repository, s.harness, s.harness_version, s.model, s.state, s.last_line_seq, s.endpoint, COALESCE(m.box_memory_mib, s.box_memory_mib) AS box_memory_mib, s.box_disk_mib, COALESCE(r.box_retention, 'Auto') AS box_retention, s.created_at, s.updated_at,
   t.turn_id AS last_turn_id, t.host_id AS last_turn_host_id, t.box_id AS last_turn_box_id, t.prompt AS last_turn_prompt, t.goal AS last_turn_goal, t.warning AS last_turn_warning, t.state AS last_turn_state,
-  t.line_count AS last_turn_line_count, t.created_at AS last_turn_created_at, t.updated_at AS last_turn_at,
+  t.offer_sent AS last_turn_offer_sent, t.line_count AS last_turn_line_count, t.created_at AS last_turn_created_at, t.updated_at AS last_turn_at,
   t.reason AS last_turn_reason, t.detail AS last_turn_detail, t.failed_at AS last_turn_failed_at,
   i.issue_number, i.title AS issue_title, i.html_url AS issue_html_url, i.branch AS issue_branch,
   (SELECT json_group_array(tag) FROM session_tags WHERE session_tags.session_id = s.session_id) AS tags,
-  o.origin_session_id, o.origin_turn_id, g.trigger_id AS origin_trigger_id, g.delivery_id AS origin_delivery_id
+  o.origin_session_id, o.origin_turn_id, g.trigger_id AS origin_trigger_id, g.delivery_id AS origin_delivery_id,
+  CASE WHEN fi.turn_id IS NOT NULL THEN 'Full' WHEN li.turn_id IS NOT NULL THEN 'Layered' END AS image_kind,
+  COALESCE(fi.guest_image_digest, li.base_image_digest) AS image_digest, li.harness_layer_digest AS image_harness_layer_digest,
+  pl.prebuild_id AS layer_prebuild_id, pl.layer_digest, la.reason AS layer_reason, la.detail AS layer_detail
   FROM sessions AS s
-  JOIN (${TURN_SELECT}) AS t ON t.turn_id = (SELECT turn_id FROM turns WHERE session_id = s.session_id ORDER BY created_at DESC, turn_id DESC LIMIT 1)
+  JOIN (${TURN_SELECT}) AS t ON t.turn_id = (SELECT v.turn_id FROM turns AS v WHERE v.session_id = s.session_id AND ${NOT_FOLDED("v")} ORDER BY v.created_at DESC, v.turn_id DESC LIMIT 1)
   LEFT JOIN session_issues AS i ON i.session_id = s.session_id
   LEFT JOIN session_box_memory AS m ON m.session_id = s.session_id
   LEFT JOIN session_box_retention AS r ON r.session_id = s.session_id
   LEFT JOIN session_origins AS o ON o.session_id = s.session_id
-  LEFT JOIN session_trigger_origins AS g ON g.session_id = s.session_id`;
+  LEFT JOIN session_trigger_origins AS g ON g.session_id = s.session_id
+  LEFT JOIN turn_full_images AS fi ON fi.turn_id = t.turn_id
+  LEFT JOIN turn_layered_images AS li ON li.turn_id = t.turn_id
+  LEFT JOIN session_prebuild_layers AS sp ON sp.session_id = s.session_id
+  LEFT JOIN prebuild_layers AS pl ON pl.prebuild_id = sp.prebuild_id
+  LEFT JOIN session_layer_absences AS la ON la.session_id = s.session_id`;
 const SNAPSHOT_SELECT = `SELECT * FROM (
   SELECT snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key, size_bytes, NULL AS reason, NULL AS detail, NULL AS failed_at, created_at, updated_at FROM snapshots
   UNION ALL
   SELECT snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key, NULL, reason, detail, failed_at, created_at, created_at FROM snapshot_failures
 )`;
 
+const RECALL_TOKEN_VARIABLE = "CDE_CONNECTOR_RECALL";
+const RECALL_ENDPOINT_VARIABLE = "RECALL_ENDPOINT";
+const BOX_IDLE_SECONDS = 15 * 60;
 const IN_FLIGHT = ["Offered", "Running"];
+const BUDGET_START = (turn: string): string =>
+  `MAX(${turn}.created_at, COALESCE((SELECT MAX(e.updated_at) FROM turns e WHERE e.session_id = ${turn}.session_id
+    AND e.state NOT IN (${IN_FLIGHT.map((state) => `'${state}'`).join(", ")})
+    AND (e.created_at, e.turn_id) < (${turn}.created_at, ${turn}.turn_id)), 0))`;
 const PREBUILD_FIX = "Fix what the detail names, then start the prebuild again with rebuild set";
-const STORE_DELETE_BATCH = 1000;
-const IDLE_EVICTION_MS = 15 * 60 * 1000;
 
-export type TenantHostMessage = Exclude<HostMessage, SupervisorUpdateMessage | { type: "TelemetryBatch" }>;
+export type TenantHostMessage = Exclude<HostMessage, SupervisorUpdateMessage | { type: "SnapshotUploadsRenew" }>;
 export type SessionHostMessage = Exclude<TenantHostMessage, { type: "ClaudeSetupBoxUrl" | "ClaudeSetupBoxFailed" }>;
-type ChunkAsk = Extract<SessionHostMessage, { type: "SnapshotChunks" | "SnapshotPacks" | "RestoreChunks" }>;
+type ChunkAsk = Extract<
+  SessionHostMessage,
+  { type: "SnapshotChunks" | "SnapshotChunkCheck" | "SnapshotIndexAsk" | "SnapshotPacks" | "RestoreChunks" }
+>;
 type CloneFailed = Extract<SessionHostMessage, { type: "TurnRepositoryCloneFailed" }>;
 type TurnFailed = Extract<SessionHostMessage, { type: "TurnFailed" }>;
 type TurnClaim = Extract<SessionHostMessage, { type: "TurnClaim" }>;
-type HostEvent = Exclude<
+type TurnEvent = Extract<
   SessionHostMessage,
-  ChunkAsk | CloneFailed | TurnFailed | TurnClaim | { type: "SnapshotDone" | "SnapshotFailed" }
+  { type: "TurnImageFetching" | "TurnRepositoryReady" | "TurnLines" | "TurnComplete" }
 >;
-type TurnEvent = Exclude<HostEvent, { type: "BoxGone" | "BoxTeardownFailed" }>;
 type ChunkReply = Extract<
   StoredControlMessage,
-  { type: "SnapshotChunksHeld" | "SnapshotPackUploads" | "RestoreDownloads" }
+  {
+    type:
+      | "SnapshotChunksHeld"
+      | "SnapshotChunkCheckHeld"
+      | "SnapshotIndexUpload"
+      | "SnapshotPackUploads"
+      | "RestoreDownloads";
+  }
 >;
 type StoredTurnOffer = Extract<StoredControlMessage, { type: "TurnOffer" }>;
-export type TurnHandoff = { type: "TurnHandoff"; hostId: string; offer: StoredTurnOffer };
+type SnapshotNotStored = Extract<StoredControlMessage, { type: "SnapshotNotStored" }>;
+type Handoff = { hostId: string; offer: StoredTurnOffer };
+type TurnHandoff = Handoff & { type: "TurnHandoff" };
+type StaleHosts = ReadonlyMap<string, number>;
+const NONE_STALE: StaleHosts = new Map();
+const UNKNOWN_SESSION_STATES: readonly string[] = ["Starting", "Running", "Idle", "Stopping"];
 export type Refused = { type: "Refused"; reason: string };
 type OfferedTurn = { type: "Offered"; turn: TurnRow; session: SessionRow };
 export type HostReply =
@@ -464,8 +633,6 @@ export type HostReply =
 
 const refused = (reason: string): Refused => ({ type: "Refused", reason });
 
-const packKey = (tenantId: string, packDigest: string): string => `${tenantId}/packs/${packDigest}`;
-
 const startedByOf = (row: SessionViewRow): SessionStartedBy => {
   if (row.origin_trigger_id !== null && row.origin_delivery_id !== null) {
     return { kind: "Trigger", triggerId: row.origin_trigger_id, deliveryId: row.origin_delivery_id };
@@ -476,14 +643,56 @@ const startedByOf = (row: SessionViewRow): SessionStartedBy => {
   return { kind: "Person", principalId: row.principal_id };
 };
 
-const toSession = (
-  tenantId: string,
-  row: SessionViewRow,
-  lastTurnImage: TurnImage | null,
-  prebuildLayer: SessionPrebuildLayer | null,
-): Session =>
-  SessionSchema.parse({
+const toTurnImage = (row: ImageRow): TurnImage =>
+  TurnImageSchema.parse(
+    row.kind === "Full"
+      ? { kind: "Full", guestImageDigest: row.digest }
+      : { kind: "Layered", baseImageDigest: row.digest, harnessLayerDigest: row.harness_layer_digest },
+  );
+
+const toSession = (tenantId: string, row: SessionViewRow, stale: StaleHosts): Session => {
+  const lastTurnImage =
+    row.image_kind === null
+      ? null
+      : toTurnImage({
+          kind: row.image_kind,
+          digest: row.image_digest,
+          harness_layer_digest: row.image_harness_layer_digest,
+        });
+  const prebuildLayer =
+    row.layer_prebuild_id === null && row.layer_reason === null
+      ? null
+      : SessionPrebuildLayerSchema.parse(
+          row.layer_prebuild_id === null
+            ? { layer: "None", reason: row.layer_reason, detail: row.layer_detail }
+            : { layer: "Prebuild", prebuildId: row.layer_prebuild_id, layerDigest: row.layer_digest },
+        );
+  const lastTurn = toTurn(
+    tenantId,
+    {
+      turn_id: row.last_turn_id,
+      session_id: row.session_id,
+      host_id: row.last_turn_host_id,
+      box_id: row.last_turn_box_id,
+      prompt: row.last_turn_prompt,
+      goal: row.last_turn_goal,
+      warning: row.last_turn_warning,
+      state: row.last_turn_state,
+      offer_sent: row.last_turn_offer_sent,
+      line_count: row.last_turn_line_count,
+      created_at: row.last_turn_created_at,
+      updated_at: row.last_turn_at,
+      reason: row.last_turn_reason,
+      detail: row.last_turn_detail,
+      failed_at: row.last_turn_failed_at,
+    },
+    lastTurnImage,
+    stale,
+  );
+  const heardAt = UNKNOWN_SESSION_STATES.includes(row.state) ? stale.get(row.host_id) : undefined;
+  return SessionSchema.parse({
     sessionId: row.session_id,
+    ...(row.name === null || row.state === "Archived" ? {} : { name: row.name }),
     tenantId,
     principalId: row.principal_id,
     startedBy: startedByOf(row),
@@ -506,37 +715,37 @@ const toSession = (
     harnessVersion: row.harness_version,
     model: row.model,
     boxRetention: row.box_retention,
-    state: row.state,
+    ...(heardAt === undefined ? { state: row.state } : { state: "Unknown", heardAt: iso(heardAt) }),
     lastTurnId: row.last_turn_id,
-    lastTurnState: row.last_turn_state,
+    lastTurnState: lastTurn.state,
     lastTurnAt: new Date(row.last_turn_at).toISOString(),
-    lastTurn: toTurn(
-      tenantId,
-      {
-        turn_id: row.last_turn_id,
-        session_id: row.session_id,
-        host_id: row.last_turn_host_id,
-        box_id: row.last_turn_box_id,
-        prompt: row.last_turn_prompt,
-        goal: row.last_turn_goal,
-        warning: row.last_turn_warning,
-        state: row.last_turn_state,
-        line_count: row.last_turn_line_count,
-        created_at: row.last_turn_created_at,
-        updated_at: row.last_turn_at,
-        reason: row.last_turn_reason,
-        detail: row.last_turn_detail,
-        failed_at: row.last_turn_failed_at,
-      },
-      lastTurnImage,
-    ),
+    lastTurn,
     lastTurnImage: lastTurnImage ?? undefined,
     prebuildLayer: prebuildLayer ?? undefined,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   });
+};
 
-const toTurn = (tenantId: string, row: TurnRow, image: TurnImage | null = null): Turn =>
+const unknownTurnDetail = (hostId: string, heardAt: number): string =>
+  `host ${hostId} has not reported to the control plane since ${iso(heardAt)}, so the state of this turn is unknown until it reports again; check that its supervisor runs and reaches the control plane`;
+
+const turnState = (row: TurnRow, stale: StaleHosts): Record<string, unknown> => {
+  const heardAt = IN_FLIGHT.includes(row.state) ? stale.get(row.host_id) : undefined;
+  if (heardAt !== undefined)
+    return { state: "Unknown", heardAt: iso(heardAt), detail: unknownTurnDetail(row.host_id, heardAt) };
+  if (row.state === "Failed")
+    return {
+      state: row.state,
+      reason: row.reason,
+      detail: row.detail === null ? null : turnFailureDetail(row.detail),
+      failedAt: row.failed_at,
+    };
+  if (row.state === "Completed" && row.warning !== null) return { state: row.state, warning: row.warning };
+  return { state: row.state };
+};
+
+const toTurn = (tenantId: string, row: TurnRow, image: TurnImage | null, stale: StaleHosts): Turn =>
   TurnSchema.parse({
     turnId: row.turn_id,
     tenantId,
@@ -544,14 +753,95 @@ const toTurn = (tenantId: string, row: TurnRow, image: TurnImage | null = null):
     boxId: row.box_id,
     prompt: row.prompt,
     ...(row.goal === null ? {} : { goal: row.goal }),
-    state: row.state,
+    ...turnState(row, stale),
     lineCount: row.line_count,
-    ...(row.state === "Failed" ? { reason: row.reason, detail: row.detail, failedAt: row.failed_at } : {}),
-    ...(row.state === "Completed" && row.warning !== null ? { warning: row.warning } : {}),
     image: image ?? undefined,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   });
+
+type FleetHost = HostRecord & { antigravityGuest: boolean };
+
+type DrainReads = { hosts: FleetHost[]; usages: ReportedHostUsage[]; held: HeldBox[] };
+
+type AdmittedStart = {
+  input: Omit<NewSession, "hosts">;
+  tags: string[];
+  box: BoxSize;
+  boxRetention: BoxRetention;
+};
+
+type Admitted = {
+  kind: "Admitted";
+  image: ImageAvailability;
+  hosts: FleetHost[];
+  usages: ReportedHostUsage[];
+  placement: Placement;
+  start: AdmittedStart;
+};
+
+type StartNotAdmitted = Exclude<SessionStarted<never>, { kind: "Started" | "Unplaced" }>;
+
+type QueuedStart = AdmittedStart & { boxId: string; issue: IssueOfSession | null };
+
+type QueuedStartRow = { session_id: string; turn_id: string; input: string; created_at: number };
+
+type QueuedStartView = QueuedStartRow & {
+  failure_reason: string | null;
+  failure_detail: string | null;
+  failed_at: string | null;
+};
+
+type QueuedAttempt = { session: SessionRow; start: QueuedStart };
+
+type QueuedSendRow = { turn_id: string; send: string; caller: string; created_at: number };
+
+type QueuedRead = { session: Session; turns: Turn[] };
+
+const startRow = (sessionId: string, start: AdmittedStart, hostId: string, boxId: string, now: number): SessionRow => ({
+  session_id: sessionId,
+  principal_id: start.input.principalId,
+  host_id: hostId,
+  box_id: boxId,
+  persona_id: start.input.start.personaId,
+  repository: start.input.start.repository,
+  harness: start.input.harness,
+  harness_version: start.input.harnessVersion,
+  model: start.input.start.model,
+  state: "Starting",
+  last_line_seq: 0,
+  endpoint: start.input.endpoint,
+  box_memory_mib: start.box.boxMemoryMib,
+  box_disk_mib: start.box.boxDiskMib,
+  box_retention: start.boxRetention,
+  created_at: now,
+  updated_at: now,
+});
+
+type AttemptTarget = { kind: "Warm" } | { kind: "Placed"; host: HostRecord; boxId: string };
+
+type Drain = { reads: DrainReads | null; refused: Set<string> };
+
+const DISPATCH_ATTEMPTS = 2;
+
+const newDrain = (): Drain => ({ reads: null, refused: new Set() });
+
+const undelivered = (host: string, sent: Exclude<OfferSent, "Sent">): [TurnFailureReason, string] => {
+  if (sent === "Incompatible")
+    return [
+      "HostUpdating",
+      `host ${host} cannot run Antigravity on its current connection; update the supervisor and send the turn again`,
+    ];
+  if (sent === "Offline")
+    return [
+      "Undelivered",
+      `host ${host} is offline, so the turn never reached it; check that its supervisor runs, then send the turn again`,
+    ];
+  return [
+    "HostDegraded",
+    `host ${host} missed its heartbeat and counts as Degraded, so the turn never reached it; check that its supervisor runs and reaches the control plane, then send the turn again`,
+  ];
+};
 
 const offerPrompt = (harness: string, turn: TurnRow): string => {
   if (turn.goal === null) return turn.prompt;
@@ -624,10 +914,13 @@ export const sealContext = (secretSetId: string, name: string): string => `${sec
 
 export abstract class TenantSessions extends DurableObject<Env> {
   protected eventsAppended = false;
-  private readonly offering = new Set<string>();
+  protected readonly stoppedSessions: Omit<SessionArchiveMessage, "tenantId">[] = [];
+  private readonly runningTails = new Map<string, Promise<RunningTail>>();
+  private readonly dispatchingOffers = new Set<string>();
+
+  protected abstract storedConnectorToken(connectorId: string, now: number): Promise<string | null>;
 
   protected abstract failPrebuild(
-    tenantId: string,
     prebuildId: string,
     from: readonly string[],
     report: FailureReport,
@@ -651,12 +944,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return row ?? null;
   }
 
-  private async prebuildUnstored(tenantId: string, session: SessionRow, detail: string): Promise<void> {
+  private async prebuildUnstored(session: SessionRow, detail: string): Promise<void> {
     const prebuild = this.hostPrebuild(session.session_id);
     if (prebuild === null) return;
     const report = { phase: "Upload" as const, detail, fix: PREBUILD_FIX };
-    if (!(await this.failPrebuild(tenantId, prebuild.prebuild_id, ["Building"], report, prebuild.log_url, Date.now())))
-      return;
+    if (!(await this.failPrebuild(prebuild.prebuild_id, ["Building"], report, prebuild.log_url, Date.now()))) return;
     await this.host(session.host_id).send({ type: "BoxDiscard", sessionId: session.session_id, boxId: session.box_id });
   }
 
@@ -715,7 +1007,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     for (const { session_id } of superseded) await this.archiveSession(tenantId, session_id, now);
   }
 
-  private prebuildLayer(session: SessionRow, host: HostRecord, release: ReleaseRead): PrebuildLayer {
+  private prebuildLayer(session: SessionRow, host: HostEntry, release: ReleaseRead): PrebuildLayer {
     const none = (reason: LayerAbsence["reason"], detail: string): PrebuildLayer => ({
       record: { layer: "None", reason, detail },
       restored: [],
@@ -738,8 +1030,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const sql = this.ctx.storage.sql;
     const [layer] = sql
-      .exec<StoredSnapshotRow & { session_id: string; prebuild_id: string }>(
-        `SELECT snapshots.snapshot_id, snapshots.snapshot_seq, snapshots.storage_key, snapshots.session_id, prebuilds.prebuild_id FROM prebuilds
+      .exec<StoredSnapshotRow & { prebuild_id: string }>(
+        `SELECT snapshots.snapshot_id, snapshots.snapshot_seq, snapshots.storage_key, prebuilds.prebuild_id FROM prebuilds
         JOIN prebuild_sessions USING (prebuild_id) JOIN snapshots ON snapshots.session_id = prebuild_sessions.session_id
         JOIN sessions ON sessions.session_id = prebuild_sessions.session_id
         WHERE sessions.state != 'Archived' AND prebuilds.repository = ? AND prebuilds.guest_image_digest = ? AND prebuilds.state = 'Done'
@@ -763,56 +1055,70 @@ export abstract class TenantSessions extends DurableObject<Env> {
         `every stored prebuild of ${session.repository} is built on another base image than ${base.imageDigest}, the base of the current release; start a prebuild of it again so later sessions start from its layer`,
       );
     }
-    sql.exec(
-      "INSERT OR IGNORE INTO session_chunks (session_id, digest) SELECT ?, digest FROM session_chunks WHERE session_id = ?",
-      session.session_id,
-      layer.session_id,
-    );
     return { record: { layer: "Prebuild", prebuildId: layer.prebuild_id }, restored: [layer] };
   }
 
-  private readonly chunks = new ChunkWriter(
-    {
-      pending: (tenantId, sessionId, turnId) =>
-        this.ctx.storage.sql
-          .exec<PendingRow>(
-            "SELECT session_id, line_seq, turn_id, text, created_at FROM transcript_pending WHERE session_id = ? AND turn_id = ? ORDER BY line_seq",
-            sessionId,
-            turnId,
-          )
-          .toArray()
-          .map((row) => toLine(tenantId, row)),
-      record: (sessionId, turnId, storageKey, chunk) => {
-        const first = chunk.lineSeqs[0];
-        const last = chunk.lineSeqs.at(-1);
-        if (first === undefined || last === undefined) throw new Error(`transcript chunk ${storageKey} holds no lines`);
-        const sql = this.ctx.storage.sql;
-        this.ctx.storage.transactionSync(() => {
-          sql.exec(
-            "INSERT INTO transcript_chunks (session_id, first_line_seq, last_line_seq, turn_id, storage_key, line_seqs, offsets) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            sessionId,
-            first,
-            last,
-            turnId,
-            storageKey,
-            JSON.stringify(chunk.lineSeqs),
-            JSON.stringify(chunk.offsets),
-          );
-          sql.exec(
-            "DELETE FROM transcript_pending WHERE session_id = ? AND turn_id = ? AND line_seq <= ?",
-            sessionId,
-            turnId,
-            last,
-          );
-        });
-      },
-    },
-    this.env.STORE,
-  );
+  protected readonly cleanup = new PackCleanup();
+
+  protected async armAlarm(sendingTurnId?: string): Promise<void> {
+    const storage = this.ctx.storage;
+    await armTenantAlarm(storage, await this.cleanup.dueAt(storage), sendingTurnId);
+  }
 
   private sessionRow(sessionId: string): SessionRow | null {
     const [row] = this.ctx.storage.sql.exec<SessionRow>(`${SESSION_SELECT} WHERE session_id = ?`, sessionId).toArray();
     return row ?? null;
+  }
+
+  private rememberTail(turnId: string, tail: Promise<RunningTail>): Promise<RunningTail> {
+    this.runningTails.set(turnId, tail);
+    const forget = (): void => {
+      if (this.runningTails.get(turnId) === tail) this.runningTails.delete(turnId);
+    };
+    tail.then(undefined, forget);
+    return tail;
+  }
+
+  private runningTail(tenantId: string, turn: TurnRow): Promise<RunningTail> {
+    return this.runningTails.get(turn.turn_id) ?? this.rememberTail(turn.turn_id, this.listRunningTail(tenantId, turn));
+  }
+
+  private async listRunningTail(tenantId: string, turn: TurnRow): Promise<RunningTail> {
+    const session = this.sessionRow(turn.session_id);
+    if (session === null) throw new Error(`turn ${turn.turn_id} runs in session ${turn.session_id}, which is gone`);
+    const chunks = await chunksAfter(
+      this.env.STORE,
+      transcriptPrefix(tenantId, turn.session_id),
+      session.last_line_seq,
+    );
+    let tail: RunningTail = { span: null, last: session.last_line_seq };
+    for (const chunk of chunks) {
+      tail =
+        chunk.turnId === turn.turn_id
+          ? withChunk(tail, chunk.firstLineSeq, chunk.lastLineSeq)
+          : { span: tail.span, last: Math.max(tail.last, chunk.lastLineSeq) };
+    }
+    return tail;
+  }
+
+  private async lineCount(tenantId: string, turn: TurnRow): Promise<number> {
+    if (turn.state !== "Running") return turn.line_count;
+    return linesIn(await this.runningTail(tenantId, turn));
+  }
+
+  private async lastLineSeq(tenantId: string, session: SessionRow, turn: TurnRow): Promise<number> {
+    if (turn.state !== "Running") return session.last_line_seq;
+    return (await this.runningTail(tenantId, turn)).last;
+  }
+
+  private async endedTranscript(tenantId: string, turn: TurnRow): Promise<EndedTranscript> {
+    if (turn.state !== "Running") {
+      const session = this.sessionRow(turn.session_id);
+      if (session === null) throw new Error(`turn ${turn.turn_id} ends in session ${turn.session_id}, which is gone`);
+      return { lineCount: turn.line_count, lastLineSeq: session.last_line_seq };
+    }
+    const tail = await this.runningTail(tenantId, turn);
+    return { lineCount: linesIn(tail), lastLineSeq: tail.last };
   }
 
   private presentSession(tenantId: string, sessionId: string): Session {
@@ -826,25 +1132,26 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return row ?? null;
   }
 
-  private inFlightTurn(sessionId: string): string | null {
-    const [running] = this.ctx.storage.sql
-      .exec<{ turn_id: string }>(
-        `SELECT turn_id FROM turns WHERE session_id = ?1 AND state IN (${IN_FLIGHT.map((_, index) => `?${index + 2}`).join(", ")})
-        AND turn_id NOT IN (SELECT turn_id FROM turn_session_waits WHERE session_id = ?1)`,
+  private inFlightTurns(sessionId: string): { turn_id: string; state: string; offer_sent: number }[] {
+    return this.ctx.storage.sql
+      .exec<{ turn_id: string; state: string; offer_sent: number }>(
+        `SELECT turn_id, state, offer_sent FROM turns WHERE session_id = ? AND state IN (${IN_FLIGHT.map(() => "?").join(", ")})
+        ORDER BY created_at, rowid`,
         sessionId,
         ...IN_FLIGHT,
       )
       .toArray();
-    return running?.turn_id ?? null;
   }
 
   private latestTurn(sessionId: string, state: string | null): TurnRow | null {
     const [row] = this.ctx.storage.sql
       .exec<TurnRow>(
-        `${TURN_SELECT} WHERE session_id = ?1 AND (?2 IS NULL OR state = ?2)
-        AND turn_id NOT IN (SELECT turn_id FROM turn_release_waits WHERE session_id = ?1)
-        AND turn_id NOT IN (SELECT turn_id FROM turn_session_waits WHERE session_id = ?1)
-        ORDER BY created_at DESC, turn_id DESC LIMIT 1`,
+        `SELECT v.* FROM (${TURN_SELECT}) AS v JOIN turns AS q ON q.turn_id = v.turn_id
+        WHERE v.session_id = ?1 AND (?2 IS NULL OR v.state = ?2) AND ${NOT_FOLDED("v")}
+        AND NOT (v.state IN ('Offered', 'Running') AND EXISTS (
+          SELECT 1 FROM turns AS older WHERE older.session_id = v.session_id AND older.state IN ('Offered', 'Running')
+          AND (older.created_at, older.rowid) < (q.created_at, q.rowid)))
+        ORDER BY q.created_at DESC, q.rowid DESC LIMIT 1`,
         sessionId,
         state,
       )
@@ -867,8 +1174,98 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return appendEvent(this.ctx.storage.sql, event, now);
   }
 
-  protected offeredPrompt(harness: string, turn: TurnRow): string {
-    return offerPrompt(harness, turn);
+  protected offeredPrompt(harness: string, turn: TurnRow): OfferedPrompt {
+    return { kind: "Composed", prompt: offerPrompt(harness, turn) };
+  }
+
+  protected fragmentPrompt(turn: TurnRow): FragmentPrompt {
+    return { kind: "Composed", prompt: turn.prompt };
+  }
+
+  protected promptSource(_turnId: string): string {
+    return "a send";
+  }
+
+  private foldedPrompt(harness: string, head: TurnRow, next: () => FoldCandidate | null): OfferedPrompt {
+    const own = this.offeredPrompt(harness, { ...head, goal: null });
+    if (own.kind === "Uncomposable") return own;
+    const limit =
+      (head.goal === null ? undefined : GOAL_FOLDS.get(harness)?.limit) ?? TurnOfferSchema.shape.prompt.maxLength;
+    if (limit === null) throw new Error("the turn offer schema sets no prompt limit");
+    const prompt = foldPrompts(
+      { turnId: head.turn_id, source: this.promptSource(head.turn_id), prompt: own.prompt, goal: null },
+      next,
+      (merged) => offerPrompt(harness, { ...head, prompt: merged }),
+      limit,
+    );
+    return { kind: "Composed", prompt };
+  }
+
+  private fold(harness: string, head: TurnRow, waiting: boolean): OfferedPrompt {
+    const sql = this.ctx.storage.sql;
+    const now = Date.now();
+    const detail = `This prompt was folded into turn ${head.turn_id}, which runs it with the prompts queued beside it. Read turn ${head.turn_id} for the outcome.`;
+    const recorded = sql
+      .exec<{ turn_id: string }>(
+        `SELECT f.turn_id FROM turn_folds AS f JOIN turns AS t USING (turn_id)
+        WHERE f.head_turn_id = ? ORDER BY t.created_at, t.rowid`,
+        head.turn_id,
+      )
+      .toArray();
+    let at = 0;
+    let kept = 0;
+    let behind = head.turn_id;
+    const prompt = this.foldedPrompt(harness, head, () => {
+      const folded = recorded[at];
+      at += 1;
+      if (folded !== undefined) {
+        const turn = this.turnRow(folded.turn_id);
+        if (turn === null)
+          throw new Error(`turn ${folded.turn_id} was folded into turn ${head.turn_id} and has no row`);
+        return {
+          fragment: {
+            turnId: turn.turn_id,
+            source: this.promptSource(turn.turn_id),
+            prompt: turn.prompt,
+            goal: turn.goal,
+          },
+          accept: () => {
+            kept += 1;
+          },
+        };
+      }
+      if (!waiting) return null;
+      const [row] = sql
+        .exec<{ turn_id: string }>(
+          `SELECT turn_id FROM turns WHERE session_id = ?1 AND state = 'Offered' AND offer_sent = 0
+            AND (created_at, rowid) > (SELECT created_at, rowid FROM turns WHERE turn_id = ?2)
+          ORDER BY created_at, rowid LIMIT 1`,
+          head.session_id,
+          behind,
+        )
+        .toArray();
+      const turn = row === undefined ? null : this.turnRow(row.turn_id);
+      if (turn === null) return null;
+      behind = turn.turn_id;
+      const fragment = this.fragmentPrompt(turn);
+      if (fragment.kind === "Uncomposable") return null;
+      return {
+        fragment: {
+          turnId: turn.turn_id,
+          source: this.promptSource(turn.turn_id),
+          prompt: fragment.prompt,
+          goal: turn.goal,
+        },
+        accept: () => {
+          fragment.commit?.();
+          sql.exec("INSERT INTO turn_folds (turn_id, head_turn_id) VALUES (?, ?)", turn.turn_id, head.turn_id);
+          this.writeTurnFailure(turn.session_id, turn.turn_id, "Cancelled", detail, iso(now), 0, now);
+        },
+      };
+    });
+    if (prompt.kind === "Composed" && kept < recorded.length)
+      throw new Error(`turn ${head.turn_id} no longer fits the prompts folded into it`);
+    return prompt;
   }
 
   private sessionEntered(sessionId: string, state: SessionState, now: number): void {
@@ -877,28 +1274,37 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (latest === null)
         throw new Error(`session ${sessionId} went Idle with no turn, though a start always offers one`);
       this.appendEvent({ event: "SessionIdle", sessionId, turnId: latest.turn_id }, now);
-    }
-    if (state === "Stopped") this.appendEvent({ event: "SessionStopped", sessionId }, now);
-    if (state === "Failed") this.appendEvent({ event: "SessionFailed", sessionId }, now);
-    if (state === "Archived") this.appendEvent({ event: "SessionArchived", sessionId }, now);
+    } else if (state === "Stopped")
+      this.holdArchive(sessionId, this.appendEvent({ event: "SessionStopped", sessionId }, now));
+    else if (state === "Failed") this.appendEvent({ event: "SessionFailed", sessionId }, now);
+    else if (state === "Archived") this.appendEvent({ event: "SessionArchived", sessionId }, now);
+    else return;
+    const code = sessionFreesRoom(state, state === "Idle" ? this.heldBoxes(sessionId)[0] : undefined);
+    if (code === null) return;
+    const session = this.sessionRow(sessionId);
+    if (session === null) throw new Error(`session ${sessionId} vanished before its capacity signal`);
+    this.releaseRoom(session.host_id, code);
+  }
+
+  private holdArchive(sessionId: string, stoppedEventId: number): void {
+    const prebuilt = durableDb(this.ctx.storage, {}).get(
+      query`SELECT 1 FROM prebuild_sessions JOIN prebuilds USING (prebuild_id)
+        WHERE session_id = ${sessionId} AND prebuilds.state = 'Done'`,
+    );
+    if (prebuilt === undefined) this.stoppedSessions.push({ sessionId, stoppedEventId });
   }
 
   protected personaRow(personaId: string): PersonaRow | null {
     const [row] = this.ctx.storage.sql
       .exec<{
-        secret_set_id: string;
         box_memory_mib: number;
         box_disk_mib: number;
         box_retention: BoxRetention;
         tumpel_mcp: number;
-      }>(
-        "SELECT secret_set_id, box_memory_mib, box_disk_mib, box_retention, tumpel_mcp FROM personas WHERE persona_id = ?",
-        personaId,
-      )
+      }>("SELECT box_memory_mib, box_disk_mib, box_retention, tumpel_mcp FROM personas WHERE persona_id = ?", personaId)
       .toArray();
     if (row === undefined) return null;
     return {
-      secretSetId: row.secret_set_id,
       boxMemoryMib: row.box_memory_mib,
       boxDiskMib: row.box_disk_mib,
       boxRetention: row.box_retention,
@@ -935,53 +1341,71 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return { kind: "Served", token: { accessToken, expiresAt: iso(expiresAt) } };
   }
 
-  private usesConnectors(sessionId: string): boolean {
-    return sessionConnectorUses(this.ctx.storage.sql, sessionId).length > 0 || this.tumpelMcp(sessionId);
-  }
-
   private boxSize(personaId: string): PersonaRow {
     const persona = this.personaRow(personaId);
     if (persona === null) throw new Error(`persona ${personaId} is gone, so its box size is unknown`);
     return persona;
   }
 
-  private secretSetName(session: SessionRow): string {
-    const [row] = this.ctx.storage.sql
-      .exec<{ name: string }>(
-        "SELECT s.name FROM personas p JOIN secret_sets s ON s.secret_set_id = p.secret_set_id WHERE p.persona_id = ?",
-        session.persona_id,
-      )
-      .toArray();
-    if (row === undefined) {
-      throw new Error(`persona ${session.persona_id} of session ${session.session_id} runs on no secret set`);
-    }
-    return row.name;
+  protected personaSecretSets(personaId: string): SecretSetBinding[] {
+    const { personaSecretSets, secretSets } = tenantSchema;
+    return durableDb(this.ctx.storage, tenantSchema)
+      .select({ secretSetId: secretSets.secretSetId, name: secretSets.name })
+      .from(personaSecretSets)
+      .innerJoin(secretSets, eq(secretSets.secretSetId, personaSecretSets.secretSetId))
+      .where(eq(personaSecretSets.personaId, personaId))
+      .orderBy(secretSets.name)
+      .all();
+  }
+
+  protected secretUnion(sets: readonly SecretSetBinding[]): SecretUnion {
+    return resolveSecretUnion(sets, ({ secretSetId }) => memberRows(this.ctx.storage.sql, secretSetId));
   }
 
   private cloneFailureDetail(session: SessionRow, hostDetail: string): string {
-    return `${hostDetail}. Check that ${session.repository} exists and that the GitHub App installation or the GITHUB_TOKEN of secret set ${this.secretSetName(session)} can read it, then start a new session`;
+    const sets = this.personaSecretSets(session.persona_id);
+    const [set] = sets;
+    const token =
+      set !== undefined && sets.length === 1
+        ? `GITHUB_TOKEN of secret set ${set.name}`
+        : `GITHUB_TOKEN in the persona's secret sets (${sets.map(({ name }) => name).join(", ")})`;
+    return `${hostDetail}. Check that ${session.repository} exists and that the GitHub App installation or the ${token} can read it, then start a new session`;
   }
 
-  private refusedSetDetail(session: SessionRow, hostDetail: string): string {
-    const name = this.secretSetName(session);
-    return `${hostDetail}. The credential comes from secret set ${name}; replace its value, then send the turn again`;
+  private refusedSetDetail(session: SessionRow, turnId: string, hostId: string, hostDetail: string): string {
+    const held = this.handoverHolder(turnId, hostId);
+    const { secretSets } = tenantSchema;
+    const set =
+      held &&
+      durableDb(this.ctx.storage, tenantSchema)
+        .select({ name: secretSets.name })
+        .from(secretSets)
+        .where(eq(secretSets.secretSetId, held.secretSetId))
+        .get();
+    if (set !== undefined) {
+      return `${hostDetail}. The credential comes from secret set ${set.name}; replace its value, then send the turn again`;
+    }
+    const names = this.personaSecretSets(session.persona_id)
+      .map(({ name }) => name)
+      .join(", ");
+    return `${hostDetail}. Check the credential in the persona's secret sets (${names}), then send the turn again`;
   }
 
-  private refusedCredential(session: SessionRow, now: number): CredentialRefusal | null {
-    const entry = catalogEntry(session.harness, session.harness_version);
-    if (entry === undefined) throw new Error(`${session.harness} ${session.harness_version} left the harness catalog`);
-    const persona = this.personaRow(session.persona_id);
-    if (persona === null) {
-      throw new Error(`session ${session.session_id} runs on persona ${session.persona_id}, which is gone`);
+  protected secretUnionKeys(sets: readonly SecretSetBinding[]): Exclude<SecretSetKeysRead, { kind: "NotFound" }> {
+    const union = this.secretUnion(sets);
+    if (union.kind !== "Resolved") return union;
+    const members = [];
+    for (const { row, set } of union.members) {
+      const stored = storedKeys([row]);
+      if (stored.kind === "Unreadable")
+        return { ...set, kind: "Unreadable", member: stored.name, detail: stored.detail };
+      members.push(...stored.keys);
     }
-    const stored = storedKeys(memberRows(this.ctx.storage.sql, persona.secretSetId));
-    if (stored.kind === "Unreadable") {
-      throw new Error(
-        `member ${stored.name} of secret set ${persona.secretSetId} no longer matches its kind (${stored.detail}); write it again, then send the turn again`,
-      );
-    }
-    const checked = checkModelCredential(entry, stored.keys, session.model, now);
-    return checked.kind === "Usable" ? null : checked;
+    return {
+      kind: "Resolved",
+      members,
+      names: sets.map(({ name }) => name),
+    };
   }
 
   private wrappedDataKey(): string | null {
@@ -1006,6 +1430,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return keyStoreOf(this.env).unwrap(wrapped);
   }
 
+  protected secretSetRevision(secretSetId: string, now: number): number {
+    const { secretSets } = tenantSchema;
+    const set = durableDb(this.ctx.storage, tenantSchema)
+      .select({ updatedAt: secretSets.updatedAt })
+      .from(secretSets)
+      .where(eq(secretSets.secretSetId, secretSetId))
+      .get();
+    return set === undefined ? now : Math.max(now, set.updatedAt + 1);
+  }
+
   protected replaceCredentialMember(
     secretSetId: string,
     member: { kind: "SubscriptionToken" | "CredentialFile"; name: string; provider: string },
@@ -1014,6 +1448,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     now: number,
   ): void {
     const sql = this.ctx.storage.sql;
+    const revision = this.secretSetRevision(secretSetId, now);
     for (const table of ["secret_expiries", "secret_credentials", "secret_values"]) {
       sql.exec(`DELETE FROM ${table} WHERE secret_set_id = ? AND name = ?`, secretSetId, member.name);
     }
@@ -1023,7 +1458,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       member.name,
       member.kind,
       sealed,
-      now,
+      revision,
     );
     sql.exec(
       "INSERT INTO secret_credentials (secret_set_id, name, provider) VALUES (?, ?, ?)",
@@ -1037,36 +1472,88 @@ export abstract class TenantSessions extends DurableObject<Env> {
       member.name,
       expiresAt,
     );
-    sql.exec("UPDATE secret_sets SET updated_at = ? WHERE secret_set_id = ?", now, secretSetId);
+    sql.exec("UPDATE secret_sets SET updated_at = ? WHERE secret_set_id = ?", revision, secretSetId);
   }
 
-  private async storeCredentialFile(session: SessionRow, credentialFile: string): Promise<void> {
-    const persona = this.personaRow(session.persona_id);
-    if (persona === null) return;
-    const { secretSetId } = persona;
-    const [held] = this.ctx.storage.sql
-      .exec<{ name: string; provider: string; expires_at: string }>(
-        `SELECT secret_values.name, secret_credentials.provider, secret_expiries.expires_at FROM secret_values
-        JOIN secret_credentials USING (secret_set_id, name) JOIN secret_expiries USING (secret_set_id, name)
-        WHERE secret_values.secret_set_id = ? AND secret_values.kind = 'CredentialFile'`,
-        secretSetId,
-      )
-      .toArray();
+  private handoverHolder(
+    turnId: string,
+    hostId: string,
+  ):
+    | {
+        secretSetId: string;
+        memberName: string;
+        memberUpdatedAt: number;
+      }
+    | undefined {
+    const { credentialHandoverHolders: holder, credentialHandovers: handover } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const latest = db
+      .select({ id: handover.credentialHandoverId })
+      .from(handover)
+      .where(and(eq(handover.turnId, turnId), eq(handover.hostId, hostId)))
+      .orderBy(query`${handover.createdAt} DESC, ${handover}.${query.identifier("rowid")} DESC`)
+      .limit(1);
+    return db
+      .select({
+        secretSetId: holder.secretSetId,
+        memberName: holder.memberName,
+        memberUpdatedAt: holder.memberUpdatedAt,
+      })
+      .from(holder)
+      .where(eq(holder.credentialHandoverId, latest))
+      .get();
+  }
+
+  private async storeCredentialFile(
+    session: SessionRow,
+    turnId: string,
+    hostId: string,
+    credentialFile: string,
+  ): Promise<void> {
+    const held = this.handoverHolder(turnId, hostId);
     if (held === undefined) return;
-    const now = Date.now();
-    const sealed = await seal(await this.dataKey(), credentialFile, sealContext(secretSetId, held.name));
-    const member = { kind: "CredentialFile" as const, name: held.name, provider: held.provider };
-    const expiresAt = accessTokenExpiry(credentialFile) ?? held.expires_at;
-    this.ctx.storage.transactionSync(() => this.replaceCredentialMember(secretSetId, member, sealed, expiresAt, now));
+    const { secretValues: values, secretExpiries: expiries, personaSecretSets: bindings, secretSets } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const { secretSetId, memberName, memberUpdatedAt } = held;
+    const sealed = await seal(await this.dataKey(), credentialFile, sealContext(secretSetId, memberName));
+    const expiresAt = accessTokenExpiry(credentialFile);
+    this.ctx.storage.transactionSync(() => {
+      const now = this.secretSetRevision(secretSetId, Math.max(Date.now(), memberUpdatedAt + 1));
+      const currentBinding = db
+        .select({ secretSetId: bindings.secretSetId })
+        .from(bindings)
+        .where(and(eq(bindings.personaId, session.persona_id), eq(bindings.secretSetId, secretSetId)));
+      const written = db
+        .update(values)
+        .set({ sealed, updatedAt: now })
+        .where(
+          and(
+            eq(values.secretSetId, secretSetId),
+            eq(values.name, memberName),
+            eq(values.kind, "CredentialFile"),
+            eq(values.updatedAt, memberUpdatedAt),
+            inArray(values.secretSetId, currentBinding),
+          ),
+        )
+        .returning({ name: values.name })
+        .get();
+      if (written === undefined) return;
+      if (expiresAt !== null) {
+        db.update(expiries)
+          .set({ expiresAt })
+          .where(and(eq(expiries.secretSetId, secretSetId), eq(expiries.name, memberName)))
+          .run();
+      }
+      db.update(secretSets).set({ updatedAt: now }).where(eq(secretSets.secretSetId, secretSetId)).run();
+    });
   }
 
-  protected async members(secretSetId: string): Promise<SecretMember[]> {
-    const rows = memberRows(this.ctx.storage.sql, secretSetId);
+  protected async unsealMembers(rows: readonly HeldMember[]): Promise<SecretMember[]> {
     if (rows.length === 0) return [];
     const dataKey = await this.dataKey();
     const members: SecretMember[] = [];
-    for (const row of rows) {
-      const value = await unseal(dataKey, row.sealed, sealContext(secretSetId, row.name));
+    for (const { row, set } of rows) {
+      const value = await unseal(dataKey, row.sealed, sealContext(set.secretSetId, row.name));
       members.push(toMember(row, value));
     }
     return members;
@@ -1148,33 +1635,29 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private async commitIdentityOf(
     minted: Minted,
     source: RepositoryCredentialSource,
-    secretSetId: string,
-    secretSetName: string,
+    holder: SecretSetBinding | undefined,
+    secretSetNames: string,
   ): Promise<IdentityAnswer> {
     if (minted.kind === "Minted") return this.botIdentity(minted.token);
-    if (source === "None") {
+    if (source === "None" || holder === undefined) {
       return {
         kind: "Refused",
-        detail: `the turn has no GitHub credential to clone, commit and push with: no GitHub App installation of the tenant covers its repository and secret set ${secretSetName} holds no ${REPOSITORY_TOKEN}; connect GitHub, or add a Variable member ${REPOSITORY_TOKEN} to the secret set, then send the turn again`,
+        detail: `the turn has no GitHub credential to clone, commit and push with: no GitHub App installation of the tenant covers its repository and the persona's secret set list (${secretSetNames}) holds no ${REPOSITORY_TOKEN}; connect GitHub, or add a Variable member ${REPOSITORY_TOKEN} to the secret set, then send the turn again`,
       };
     }
     const [user] = this.ctx.storage.sql
       .exec<{ github_user_id: number; login: string }>(
         "SELECT github_user_id, login FROM secret_set_github_users WHERE secret_set_id = ?",
-        secretSetId,
+        holder.secretSetId,
       )
       .toArray();
     if (user === undefined) {
       return {
         kind: "Refused",
-        detail: `secret set ${secretSetName} holds a ${REPOSITORY_TOKEN} written before the control plane read its GitHub user; write it again, then send the turn again`,
+        detail: `secret set ${holder.name} holds a ${REPOSITORY_TOKEN} written before the control plane read its GitHub user; write it again, then send the turn again`,
       };
     }
     return { kind: "Identity", identity: commitIdentity({ githubUserId: user.github_user_id, login: user.login }) };
-  }
-
-  private timers(tenantId: string, sessionId: string, changes: DeadlineChanges): Promise<void> {
-    return this.env.SESSION_TIMER.getByName(sessionId).set(tenantId, changes);
   }
 
   protected host(hostId: string) {
@@ -1182,138 +1665,137 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private async offer(tenantId: string, session: SessionRow, turn: TurnRow): Promise<void> {
-    this.offering.add(turn.turn_id);
-    await this.armOffer(tenantId, session, turn)
-      .then((offer) => this.host(session.host_id).send(offer))
-      .then(() => this.offerSent(turn.turn_id))
-      .catch((error: unknown) => {
-        console.error(
-          `OfferQueued: turn ${turn.turn_id} did not reach host ${session.host_id} and waits for its next heartbeat: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      })
-      .finally(() => this.offering.delete(turn.turn_id));
+    await this.host(session.host_id).raiseWake();
+    const prompt = this.ctx.storage.transactionSync(() => {
+      const { rowsWritten } = this.ctx.storage.sql.exec(
+        "UPDATE turns SET offer_sent = 1, unheld_heartbeats = 0 WHERE turn_id = ? AND state = 'Offered' AND offer_sent = 0",
+        turn.turn_id,
+      );
+      return rowsWritten === 0 ? null : this.fold(session.harness, turn, true);
+    });
+    if (prompt === null) return;
+    await this.host(session.host_id).raiseWake();
+    const sent = await this.deliver(tenantId, session, turn, prompt);
+    if (sent === "Refused") {
+      this.requeue(turn.turn_id, session, this.boxUnborn(turn) ? "Stopped" : "Idle");
+      return;
+    }
+    if (sent !== null) await this.sendSettled(tenantId, turn.turn_id, session.host_id, sent);
+  }
+
+  private async deliver(
+    tenantId: string,
+    session: SessionRow,
+    turn: TurnRow,
+    prompt: OfferedPrompt,
+  ): Promise<OfferSent | "Refused" | null> {
+    const offer = await this.composeOffer(tenantId, session, turn, prompt);
+    if (offer === null) return null;
+    return this.reportRefusesOffer(session.host_id) ?? this.sendOffer(turn.turn_id, session.host_id, offer);
+  }
+
+  private async dispatchOffer(tenantId: string, turnId: string, hostId: string, offer: StoredTurnOffer): Promise<void> {
+    await this.sendSettled(tenantId, turnId, hostId, await this.sendOffer(turnId, hostId, offer));
+  }
+
+  private sendOffer(turnId: string, hostId: string, offer: StoredTurnOffer): Promise<OfferSent> {
+    this.dispatchingOffers.add(turnId);
+    return this.host(hostId)
+      .send(offer)
+      .finally(() => {
+        this.dispatchingOffers.delete(turnId);
+      });
+  }
+
+  private async dispatchAttempt(
+    tenantId: string,
+    session: SessionRow,
+    turn: TurnRow,
+    prompt: OfferedPrompt,
+    previous: "Idle" | "Stopped",
+    drain: Drain,
+  ): Promise<"Requeued" | null> {
+    const sent = await this.deliver(tenantId, session, turn, prompt);
+    if (sent === null || sent === "Sent") return null;
+    if (sent === "Incompatible") {
+      await this.sendSettled(tenantId, turn.turn_id, session.host_id, sent);
+      return null;
+    }
+    drain.refused.add(session.host_id);
+    if (!this.requeue(turn.turn_id, session, previous)) return null;
+    if (previous === "Stopped") await this.wakeDiskShort(tenantId, [session.box_disk_mib]);
+    this.drainCommitted(tenantId, drain);
+    return "Requeued";
+  }
+
+  private reportRefusesOffer(hostId: string): "Refused" | "Degraded" | null {
+    const [row] = this.ctx.storage.sql
+      .exec<{ reported_health: string; present: number }>(
+        "SELECT reported_health, present FROM host_reports WHERE host_id = ?",
+        hostId,
+      )
+      .toArray();
+    if (row === undefined) return null;
+    if (row.reported_health !== "Healthy") return "Refused";
+    return row.present === 0 ? "Degraded" : null;
   }
 
   private async offerAfter(tenantId: string, session: SessionRow, turn: TurnRow, victims: HeldBox[]): Promise<void> {
     if (victims.length === 0) return this.offer(tenantId, session, turn);
-    await this.armOffer(tenantId, session, turn);
-    const now = Date.now();
+    this.ctx.storage.sql.exec("UPDATE turns SET offer_sent = 0 WHERE turn_id = ?", turn.turn_id);
+    if ((await this.armOffer(tenantId, session, turn)) === null) return;
+    await this.evictBoxes(tenantId, victims, Date.now());
+  }
+
+  protected async evictBoxes(tenantId: string, victims: HeldBox[], now: number): Promise<void> {
     for (const victim of victims) {
       const evicted = this.sessionRow(victim.sessionId);
       if (evicted === null) throw new Error(`session ${victim.sessionId} was picked for eviction and then not found`);
-      await this.startBoxEviction(tenantId, evicted, turn.turn_id, now);
+      await this.startBoxEviction(tenantId, evicted, now);
     }
   }
 
-  private async startBoxEviction(
-    tenantId: string,
-    evicted: SessionRow,
-    waitingTurnId: string | null,
-    now: number,
-  ): Promise<void> {
-    const sql = this.ctx.storage.sql;
-    this.ctx.storage.transactionSync(() => {
-      sql.exec(
-        "INSERT INTO box_evictions (session_id, box_id, started_at) VALUES (?, ?, ?) ON CONFLICT (session_id) DO NOTHING",
-        evicted.session_id,
-        evicted.box_id,
-        now,
-      );
-      if (waitingTurnId === null) return;
-      sql.exec(
-        "INSERT INTO turn_eviction_waits (turn_id, session_id) VALUES (?, ?)",
-        waitingTurnId,
-        evicted.session_id,
-      );
-    });
+  private async startBoxEviction(tenantId: string, evicted: SessionRow, now: number): Promise<void> {
     if (evicted.state !== "Idle") return;
     const latest = this.latestTurn(evicted.session_id, null);
     if (latest === null) throw new Error(`session ${evicted.session_id} has no turn, though a start always offers one`);
     this.setSessionState(evicted.session_id, "Stopping", now);
-    await this.timers(tenantId, evicted.session_id, { Snapshot: null });
-    await this.snapshotOrTeardown(tenantId, { ...evicted, state: "Stopping" }, latest);
+    await this.stopBox(tenantId, { ...evicted, state: "Stopping" }, latest);
   }
 
-  private releasing(sessionId: string): boolean {
-    return (
-      this.ctx.storage.sql
-        .exec(
-          "SELECT 1 FROM after_turn_releases WHERE session_id = ?1 UNION ALL SELECT 1 FROM box_evictions WHERE session_id = ?1",
-          sessionId,
-        )
-        .toArray().length > 0
-    );
+  protected waitingTurns(sessionId: string): string[] {
+    const [head, ...rest] = this.inFlightTurns(sessionId);
+    if (head === undefined) return [];
+    const state = this.sessionRow(sessionId)?.state;
+    const held = head.state === "Offered" && head.offer_sent === 0 && (state === "Idle" || state === "Stopped");
+    return (held ? [head, ...rest] : rest).map((row) => row.turn_id);
   }
 
-  private async queueTurn(tenantId: string, session: SessionRow, send: TurnSend, now: number): Promise<Sent> {
-    if (this.sessionRow(session.session_id)?.state !== "Stopping" || !this.releasing(session.session_id)) {
-      return { kind: "Stopping" };
-    }
-    const turn = this.ctx.storage.transactionSync(() => {
-      const queued = this.insertTurn(session.session_id, session.host_id, crypto.randomUUID(), send, now);
-      this.ctx.storage.sql.exec(
-        "INSERT INTO turn_release_waits (turn_id, session_id) VALUES (?, ?)",
-        queued.turn_id,
-        session.session_id,
-      );
-      return queued;
-    });
-    await this.timers(tenantId, session.session_id, {
-      Total: { turnId: turn.turn_id, at: turn.created_at + settingsOf(this.env).turnTotalBudgetSeconds * 1000 },
-    });
-    return { kind: "Sent", turn: toTurn(tenantId, turn) };
-  }
-
-  private waitForSession(tenantId: string, session: SessionRow, send: TurnSend, now: number): Sent {
-    const turn = this.ctx.storage.transactionSync(() => {
-      const waiting = this.newTurn(session.session_id, session.host_id, session.box_id, send, now);
-      this.ctx.storage.sql.exec(
-        "INSERT INTO turn_session_waits (turn_id, session_id) VALUES (?, ?)",
-        waiting.turn_id,
-        session.session_id,
-      );
-      return waiting;
-    });
-    return { kind: "Sent", turn: toTurn(tenantId, turn) };
-  }
-
-  private waitingTurns(sessionId: string): string[] {
-    return this.ctx.storage.sql
-      .exec<{ turn_id: string }>(
-        "SELECT turn_id FROM turn_session_waits WHERE session_id = ? ORDER BY rowid",
-        sessionId,
-      )
-      .toArray()
-      .map((row) => row.turn_id);
+  private nextQueued(sessionId: string): string | null {
+    const [head] = this.inFlightTurns(sessionId);
+    if (head === undefined || head.state !== "Offered") return null;
+    if (head.offer_sent === 1) return null;
+    return head.turn_id;
   }
 
   protected takeNextWaiting(sessionId: string, now: number): string | null {
-    if (this.inFlightTurn(sessionId) !== null) return null;
-    const [next] = this.waitingTurns(sessionId);
-    if (next === undefined) return null;
+    const next = this.nextQueued(sessionId);
+    if (next === null) return null;
     const session = this.sessionRow(sessionId);
     if (session === null) throw new Error(`session ${sessionId} vanished while turn ${next} waited for it`);
     if (session.state === "Failed") {
       const detail =
         "the session could not clone its repository before the turn started, so it never ran; archive the session and start a new one on a repository that exists";
-      for (const turnId of this.waitingTurns(sessionId)) {
+      for (const { turn_id: turnId } of this.inFlightTurns(sessionId)) {
         this.cancelWaiting(sessionId, turnId, "RepositoryCloneFailed", detail, now);
       }
       return null;
     }
-    const sql = this.ctx.storage.sql;
-    sql.exec("DELETE FROM turn_session_waits WHERE turn_id = ?", next);
-    sql.exec("INSERT INTO turn_budget_starts (turn_id, started_at) VALUES (?, ?)", next, now);
-    this.holdOffer(next, session.host_id, now);
     return next;
   }
 
-  protected async startWaiting(tenantId: string, sessionId: string, turnId: string, now: number): Promise<void> {
+  protected async startWaiting(tenantId: string, sessionId: string, turnId: string): Promise<void> {
     if (this.sessionRow(sessionId)?.state !== "Stopping") return this.runQueued(tenantId, turnId);
-    this.ctx.storage.sql.exec("INSERT INTO turn_release_waits (turn_id, session_id) VALUES (?, ?)", turnId, sessionId);
-    await this.timers(tenantId, sessionId, {
-      Total: { turnId, at: now + settingsOf(this.env).turnTotalBudgetSeconds * 1000 },
-    });
   }
 
   protected cancelWaiting(
@@ -1323,21 +1805,69 @@ export abstract class TenantSessions extends DurableObject<Env> {
     detail: string,
     now: number,
   ): void {
-    this.ctx.storage.sql.exec("DELETE FROM turn_session_waits WHERE turn_id = ?", turnId);
-    this.recordTurnFailure(sessionId, turnId, reason, detail, iso(now), now);
+    this.recordTurnFailure(sessionId, turnId, reason, detail, iso(now), 0, now);
   }
 
   private recordTurnFailure(
     sessionId: string,
     turnId: string,
     reason: TurnFailureReason,
-    detail: string,
+    fullDetail: string,
     failedAt: string,
+    lineCount: number,
+    now: number,
+  ): void {
+    this.writeTurnFailure(sessionId, turnId, reason, fullDetail, failedAt, lineCount, now);
+    this.appendTurnFailed(sessionId, turnId, reason, fullDetail, now);
+  }
+
+  private appendTurnFailed(
+    sessionId: string,
+    turnId: string,
+    reason: TurnFailureReason,
+    fullDetail: string,
+    now: number,
+  ): void {
+    this.appendEvent({ event: "TurnFailed", turnId, sessionId, reason, detail: turnFailureDetail(fullDetail) }, now);
+  }
+
+  private failQueued(turnId: string, reason: TurnFailureReason, fullDetail: string, now: number): null {
+    this.ctx.storage.transactionSync(() => {
+      const [failed] = this.ctx.storage.sql
+        .exec<{ session_id: string }>(
+          `UPDATE queued_starts SET failure_reason = ?, failure_detail = ?, failed_at = ?
+          WHERE turn_id = ? AND failed_at IS NULL RETURNING session_id`,
+          reason,
+          turnFailureDetail(fullDetail),
+          iso(now),
+          turnId,
+        )
+        .toArray();
+      if (failed === undefined) return;
+      for (const failedId of [turnId, ...this.queuedSends(failed.session_id).map((send) => send.turn_id)]) {
+        this.appendTurnFailed(failed.session_id, failedId, reason, fullDetail, now);
+      }
+    });
+    return null;
+  }
+
+  private writeTurnFailure(
+    sessionId: string,
+    turnId: string,
+    reason: TurnFailureReason,
+    fullDetail: string,
+    failedAt: string,
+    lineCount: number,
     now: number,
   ): void {
     const sql = this.ctx.storage.sql;
-    sql.exec("UPDATE turns SET state = 'Failed', updated_at = ? WHERE turn_id = ?", now, turnId);
-    this.appendEvent({ event: "TurnFailed", turnId, sessionId, reason, detail }, now);
+    const detail = turnFailureDetail(fullDetail);
+    sql.exec(
+      "UPDATE turns SET state = 'Failed', line_count = ?, updated_at = ? WHERE turn_id = ?",
+      lineCount,
+      now,
+      turnId,
+    );
     sql.exec(
       "INSERT INTO turn_failures (turn_id, session_id, reason, detail, failed_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
       turnId,
@@ -1351,188 +1881,440 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private budgetStart(turn: TurnRow): number {
     const [started] = this.ctx.storage.sql
-      .exec<{ started_at: number }>("SELECT started_at FROM turn_budget_starts WHERE turn_id = ?", turn.turn_id)
+      .exec<{ at: number }>(`SELECT ${BUDGET_START("t")} AS at FROM turns t WHERE t.turn_id = ?`, turn.turn_id)
       .toArray();
-    return started?.started_at ?? turn.created_at;
+    if (started === undefined) throw new Error(`turn ${turn.turn_id} has no row to start its budget from`);
+    return started.at;
   }
 
-  private async runQueued(tenantId: string, turnId: string): Promise<void> {
-    const turn = this.turnRow(turnId);
-    const session = turn === null ? null : this.sessionRow(turn.session_id);
-    if (turn === null || session === null || turn.state !== "Offered") return;
+  private async runQueued(tenantId: string, turnId: string, drain: Drain = newDrain()): Promise<void> {
+    for (let attempt = 0; attempt < DISPATCH_ATTEMPTS; attempt++) {
+      if ((await this.attempt(tenantId, turnId, drain)) !== "Requeued") return;
+    }
+  }
+
+  private async drainReads(tenantId: string, drain: Drain): Promise<DrainReads> {
+    if (drain.reads !== null) return drain.reads;
+    const usages = this.listHostUsage(tenantId);
+    const held = this.heldBoxes();
+    drain.reads = { hosts: withReportedHealth(await listHosts(this.env, tenantId), usages), usages, held };
+    return drain.reads;
+  }
+
+  private drainCommitted(tenantId: string, drain: Drain): void {
+    if (drain.reads === null) return;
+    drain.reads = { ...drain.reads, usages: this.listHostUsage(tenantId), held: this.heldBoxes() };
+  }
+
+  private async attempt(tenantId: string, turnId: string, drain: Drain): Promise<"Requeued" | null> {
+    const queued = this.queuedAttempt(turnId);
+    const turn = queued === null ? this.turnRow(turnId) : null;
+    const session = queued?.session ?? (turn === null ? null : this.sessionRow(turn.session_id));
+    if (session === null || (queued === null && turn?.state !== "Offered")) return null;
     const now = Date.now();
-    const sql = this.ctx.storage.sql;
-    const move = (hostId: string, boxId: string) =>
-      this.ctx.storage.transactionSync(() => {
-        sql.exec(
-          "UPDATE sessions SET state = 'Running', host_id = ?, box_id = ?, updated_at = ? WHERE session_id = ?",
-          hostId,
-          boxId,
-          now,
-          session.session_id,
-        );
-        sql.exec(
-          "UPDATE turns SET host_id = ?, box_id = ?, updated_at = ? WHERE turn_id = ?",
-          hostId,
-          boxId,
-          now,
-          turnId,
-        );
-        sql.exec("DELETE FROM turn_capacity_waits WHERE turn_id = ?", turnId);
-        return { ...session, state: "Running", host_id: hostId, box_id: boxId };
-      });
-    const connectors = this.usesConnectors(session.session_id);
-    if (session.state === "Idle" && (!connectors || this.channelProtocol(session.host_id) >= CONNECTORS_VERSION)) {
-      return this.offer(tenantId, move(session.host_id, session.box_id), turn);
-    }
     if (session.state === "Idle") {
-      const handoff = await this.offerElsewhere(tenantId, move(session.host_id, session.box_id), turn);
-      if (handoff === null) return;
-      await this.host(handoff.hostId).send(handoff.offer);
-      return this.offerSent(turnId);
+      if (drain.refused.has(session.host_id)) return null;
+      if (session.harness === "Antigravity") {
+        const { hosts, usages } = await this.drainReads(tenantId, drain);
+        const eligible = this.harnessHosts(session.harness, hosts, usages);
+        if (!eligible.some(({ hostId }) => hostId === session.host_id)) {
+          await this.sendSettled(tenantId, turnId, session.host_id, "Incompatible");
+          return null;
+        }
+      }
+      return this.commitAttempt(tenantId, session, turnId, { kind: "Warm" }, drain, now);
     }
-    if (session.state !== "Stopped") return;
-    const hosts = await listHosts(this.env.DB, tenantId);
+    if (session.state !== "Stopped") return null;
     const image = await this.imageAvailability(session.harness, session.harness_version, now);
-    if (this.turnRow(turnId)?.state !== "Offered" || this.sessionRow(session.session_id)?.state !== "Stopped") return;
+    const { hosts: fleet, usages, held } = await this.drainReads(tenantId, drain);
+    const hosts = this.harnessHosts(session.harness, fleet, usages);
+    const waits =
+      queued === null
+        ? this.turnRow(turnId)?.state === "Offered" && this.sessionRow(session.session_id)?.state === "Stopped"
+        : this.queuedAttempt(turnId) !== null;
+    if (!waits) return null;
     if (image.kind === "ReleaseUnreadable") {
-      return this.failTurn(tenantId, turnId, "ImageNotReleased", image.detail, iso(now), "Stopped");
+      if (queued !== null) return this.failQueued(turnId, "ImageNotReleased", image.detail, now);
+      await this.failTurn(tenantId, turnId, "ImageNotReleased", image.detail, iso(now), "Stopped");
+      return null;
     }
     const place = (candidates: HostRecord[]) =>
       placeSession(
         candidates,
-        this.listHostUsage(tenantId),
+        usages,
         image.image,
-        boxSizeOf(session),
-        connectors,
-        this.heldBoxes(),
+        () => boxSizeOf(session),
+        held,
+        held.filter((each) => each.stopping),
       );
-    const stays = place(hosts.filter((host) => host.hostId === session.host_id && host.state === "Online"));
-    const placement = stays.kind === "Placed" && stays.evict.length === 0 ? stays : place(hosts);
+    const open = hosts.filter((host) => !drain.refused.has(host.hostId));
+    const stays = place(open.filter((host) => host.hostId === session.host_id && host.state === "Online"));
+    const placement = stays.kind === "Placed" && stays.evict.length === 0 ? stays : place(open);
+    if (this.holdsTurn(session, turnId, placement, hosts, usages, image.image, now)) return null;
     if (placement.kind === "Refused") {
-      if (!this.waitsForCapacity(turnId) && this.capacityWaitCount() >= CAPACITY_WAIT_LIMIT) {
-        const detail = `the session's box was released while the turn waited, no host has room for a new one, and ${CAPACITY_WAIT_LIMIT} turns already wait for room: ${placement.hosts.map(why).join(", ")}`;
-        return this.failTurn(tenantId, turnId, "PoolExhausted", detail, iso(now), "Stopped");
-      }
-      sql.exec(
-        "INSERT INTO turn_capacity_waits (turn_id, created_at) VALUES (?, ?) ON CONFLICT (turn_id) DO NOTHING",
-        turnId,
-        now,
-      );
-      return this.timers(tenantId, session.session_id, {
-        Total: { turnId, at: this.budgetStart(turn) + settingsOf(this.env).turnTotalBudgetSeconds * 1000 },
-      });
+      const detail = `no host of your tenant can ever take this box: ${placement.hosts.map(why).join(", ")}; ${refusedAction(placement.hosts, "send the turn again")}`;
+      if (queued !== null) return this.failQueued(turnId, "PoolExhausted", detail, now);
+      await this.failTurn(tenantId, turnId, "PoolExhausted", detail, iso(now), "Stopped");
+      return null;
     }
-    await this.offerAfter(tenantId, move(placement.host.hostId, crypto.randomUUID()), turn, placement.evict);
+    if (placement.evict.length > 0) {
+      await this.evictBoxes(tenantId, placement.evict, now);
+      this.drainCommitted(tenantId, drain);
+      return null;
+    }
+    const boxId = queued?.session.box_id ?? newId();
+    const target: AttemptTarget = { kind: "Placed", host: placement.host, boxId };
+    return this.commitAttempt(tenantId, session, turnId, target, drain, now, queued);
+  }
+
+  private queuedStartRow(key: "session_id" | "turn_id", id: string): QueuedAttempt | null {
+    const [row] = this.ctx.storage.sql
+      .exec<QueuedStartView>(
+        `SELECT session_id, turn_id, input, created_at, failure_reason, failure_detail, failed_at
+        FROM queued_starts WHERE ${key} = ?`,
+        id,
+      )
+      .toArray();
+    if (row === undefined) return null;
+    const start: QueuedStart = JSON.parse(row.input);
+    const state = row.failed_at === null ? "Stopped" : "Failed";
+    return { session: { ...startRow(row.session_id, start, "", start.boxId, row.created_at), state }, start };
+  }
+
+  private queuedAttempt(turnId: string): QueuedAttempt | null {
+    const queued = this.queuedStartRow("turn_id", turnId);
+    return queued?.session.state === "Stopped" ? queued : null;
+  }
+
+  private async commitAttempt(
+    tenantId: string,
+    session: SessionRow,
+    turnId: string,
+    target: AttemptTarget,
+    drain: Drain,
+    now: number,
+    queued: QueuedAttempt | null = null,
+  ): Promise<"Requeued" | null> {
+    const sql = this.ctx.storage.sql;
+    const hostId = target.kind === "Warm" ? session.host_id : target.host.hostId;
+    const boxId = target.kind === "Warm" ? session.box_id : target.boxId;
+    const previous = target.kind === "Warm" ? "Idle" : "Stopped";
+    const moved: SessionRow = { ...session, state: "Running", host_id: hostId, box_id: boxId };
+    await this.host(hostId).raiseWake();
+    const committed = this.ctx.storage.transactionSync(() => {
+      if (target.kind === "Placed") {
+        const [usage] = this.hostUsageWithout(tenantId, session.session_id, hostId);
+        if (!("evict" in placeOn(usage, target.host, boxSizeOf(session), []))) return null;
+      }
+      if (queued !== null) {
+        const sends = this.queuedSends(session.session_id);
+        const deleted = sql.exec("DELETE FROM queued_starts WHERE turn_id = ? AND failed_at IS NULL", turnId);
+        if (deleted.rowsWritten === 0) return null;
+        const inserted = this.insertStart({ ...moved, updated_at: now }, turnId, queued.start, () =>
+          this.recordIssue(moved.session_id, queued.start.issue),
+        );
+        sql.exec("UPDATE turns SET offer_sent = 1 WHERE turn_id = ?", turnId);
+        const prompt = this.fold(session.harness, inserted, true);
+        for (const send of sends) {
+          this.newTurn(
+            moved,
+            hostId,
+            boxId,
+            JSON.parse(send.send),
+            send.created_at,
+            JSON.parse(send.caller),
+            send.turn_id,
+          );
+        }
+        return { prompt, turn: { ...inserted, offer_sent: 1 } };
+      }
+      const turn = this.turnRow(turnId);
+      if (turn === null) return null;
+      const { rowsWritten } = sql.exec(
+        `UPDATE sessions SET state = 'Running', host_id = ?, box_id = ?, updated_at = ?
+        WHERE session_id = ? AND updated_at = ?
+          AND EXISTS (SELECT 1 FROM turns WHERE turn_id = ? AND state = 'Offered' AND offer_sent = 0)`,
+        hostId,
+        boxId,
+        now,
+        session.session_id,
+        session.updated_at,
+        turnId,
+      );
+      if (rowsWritten === 0) return null;
+      sql.exec(
+        "UPDATE turns SET host_id = ?, box_id = ?, offer_sent = 1, unheld_heartbeats = 0, updated_at = ? WHERE turn_id = ?",
+        hostId,
+        boxId,
+        now,
+        turnId,
+      );
+      return { prompt: this.fold(session.harness, turn, true), turn };
+    });
+    if (committed === null) return null;
+    await this.host(hostId).raiseWake();
+    this.drainCommitted(tenantId, drain);
+    return this.dispatchAttempt(tenantId, moved, committed.turn, committed.prompt, previous, drain);
+  }
+
+  private requeue(
+    turnId: string,
+    attempt: Pick<SessionRow, "session_id" | "host_id" | "box_id">,
+    previous: "Idle" | "Stopped",
+  ): boolean {
+    const now = Date.now();
+    const sql = this.ctx.storage.sql;
+    return this.ctx.storage.transactionSync(() => {
+      const { rowsWritten } = sql.exec(
+        "UPDATE turns SET offer_sent = 0, unheld_heartbeats = 0, updated_at = ? WHERE turn_id = ? AND host_id = ? AND box_id = ? AND state = 'Offered' AND offer_sent = 1",
+        now,
+        turnId,
+        attempt.host_id,
+        attempt.box_id,
+      );
+      if (rowsWritten === 0) return false;
+      sql.exec(
+        "UPDATE sessions SET state = ?, updated_at = ? WHERE session_id = ? AND host_id = ? AND box_id = ?",
+        previous,
+        now,
+        attempt.session_id,
+        attempt.host_id,
+        attempt.box_id,
+      );
+      return true;
+    });
   }
 
   private async evictionSettled(tenantId: string, sessionId: string): Promise<void> {
-    const sql = this.ctx.storage.sql;
-    if (this.sessionRow(sessionId)?.state === "Stopping") return;
-    const queued = this.ctx.storage.transactionSync(() => {
-      const turnIds = sql
-        .exec<{ turn_id: string }>("SELECT turn_id FROM turn_release_waits WHERE session_id = ?", sessionId)
-        .toArray()
-        .map((row) => row.turn_id);
-      sql.exec("DELETE FROM turn_release_waits WHERE session_id = ?", sessionId);
-      sql.exec("DELETE FROM after_turn_releases WHERE session_id = ?", sessionId);
-      return turnIds;
-    });
-    for (const turnId of queued) await this.runQueued(tenantId, turnId);
-    const waiting = this.ctx.storage.transactionSync(() => {
-      const turnIds = sql
-        .exec<{ turn_id: string }>("SELECT turn_id FROM turn_eviction_waits WHERE session_id = ?", sessionId)
-        .toArray()
-        .map((row) => row.turn_id);
-      sql.exec("DELETE FROM turn_eviction_waits WHERE session_id = ?", sessionId);
-      sql.exec("DELETE FROM box_evictions WHERE session_id = ?", sessionId);
-      return turnIds.filter(
-        (turnId) => sql.exec("SELECT 1 FROM turn_eviction_waits WHERE turn_id = ?", turnId).toArray().length === 0,
+    const settled = this.sessionRow(sessionId);
+    if (settled?.state === "Stopping") return;
+    const next = settled?.state === "Stopped" ? null : this.nextQueued(sessionId);
+    if (next !== null) await this.runQueued(tenantId, next);
+    if (settled === null) return;
+    await this.roomAvailable(tenantId, settled.host_id, settled.state === "Stopped");
+  }
+
+  protected async roomAvailable(tenantId: string, hostId: string, held: boolean): Promise<void> {
+    await this.offerRoomed(tenantId, hostId, "Wait");
+    await this.offerRoomedSetup(tenantId, hostId, "Wait");
+    if (held) await this.offerHeld(tenantId, null);
+  }
+
+  protected async offerHeld(tenantId: string, sessionIds: string[] | null, drain: Drain = newDrain()): Promise<void> {
+    const tried = new Set<string>();
+    for (;;) {
+      const tries = JSON.stringify([...tried]);
+      const only = JSON.stringify(sessionIds ?? []);
+      const head = durableDb(this.ctx.storage, {}).get<{ turn_id: string }>(query`
+        SELECT turn_id, queued FROM (
+          SELECT t.turn_id, 0 AS queued, t.created_at, t.rowid AS ord FROM turns t JOIN sessions s ON s.session_id = t.session_id
+          WHERE t.state = 'Offered' AND t.offer_sent = 0 AND s.state IN ('Idle', 'Stopped')
+            AND t.turn_id NOT IN (SELECT value FROM json_each(${tries}))
+            AND (${sessionIds === null ? 1 : 0} OR t.session_id IN (SELECT value FROM json_each(${only})))
+            AND NOT EXISTS (
+              SELECT 1 FROM turns e WHERE e.session_id = t.session_id AND e.state IN ('Offered', 'Running')
+                AND (e.created_at, e.rowid) < (t.created_at, t.rowid)
+            )
+          UNION ALL
+          SELECT q.turn_id, 1 AS queued, q.created_at, q.rowid AS ord FROM queued_starts q
+          WHERE q.failed_at IS NULL AND q.turn_id NOT IN (SELECT value FROM json_each(${tries}))
+            AND (${sessionIds === null ? 1 : 0} OR q.session_id IN (SELECT value FROM json_each(${only})))
+        ) ORDER BY created_at, queued, ord LIMIT 1`);
+      if (head === undefined) return;
+      tried.add(head.turn_id);
+      await this.runQueued(tenantId, head.turn_id, drain);
+    }
+  }
+
+  private holdsTurn(
+    session: SessionRow,
+    turnId: string,
+    placement: Placement,
+    hosts: HostRecord[],
+    usages: ReportedHostUsage[],
+    image: ImageAvailability,
+    now: number,
+  ): boolean {
+    if (placement.kind !== "Refused" || !this.fitsSomeHost(hosts, usages, image, boxSizeOf(session))) return false;
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        "UPDATE turns SET offer_sent = 0, unheld_heartbeats = 0 WHERE turn_id = ? AND offer_sent = 1",
+        turnId,
       );
+      if (session.state !== "Stopped") this.setSessionState(session.session_id, "Stopped", now);
     });
-    for (const turnId of waiting) {
-      const turn = this.turnRow(turnId);
+    return true;
+  }
+
+  private fitsSomeHost(
+    hosts: HostRecord[],
+    usages: ReportedHostUsage[],
+    image: ImageAvailability,
+    box: BoxSize,
+  ): boolean {
+    return neverPlaceable(hosts, usages, image, box) === null;
+  }
+
+  protected becamePresent(heard: { present: number } | undefined): boolean {
+    return heard === undefined || heard.present === 0;
+  }
+
+  private waitingTurn(hostId: string): { turn_id: string } | undefined {
+    const [waiting] = this.ctx.storage.sql
+      .exec<{ turn_id: string }>(
+        `SELECT t.turn_id FROM turns t JOIN sessions s ON s.session_id = t.session_id
+          WHERE t.host_id = ?1 AND t.state = 'Offered' AND t.offer_sent = 0
+            AND s.host_id = t.host_id AND s.box_id = t.box_id AND s.state IN ('Starting', 'Running')
+            AND NOT EXISTS (
+              SELECT 1 FROM turns e WHERE e.session_id = t.session_id AND e.state IN ('Offered', 'Running')
+                AND (e.created_at, e.rowid) < (t.created_at, t.rowid)
+            )
+          ORDER BY t.created_at, t.rowid LIMIT 1`,
+        hostId,
+      )
+      .toArray();
+    return waiting;
+  }
+
+  private async offerRoomed(tenantId: string, hostId: string, onShort: "Wait" | "Release"): Promise<void> {
+    for (;;) {
+      if (this.waitingTurn(hostId) === undefined) return;
+      const host = await this.hostEntry(tenantId, hostId);
+      const waiting = this.waitingTurn(hostId);
+      if (waiting === undefined) return;
+      const turn = this.turnRow(waiting.turn_id);
       const session = turn === null ? null : this.sessionRow(turn.session_id);
-      if (turn === null || session === null || turn.state !== "Offered") continue;
-      await this.offer(tenantId, session, turn);
+      if (turn === null || session === null)
+        throw new Error(`turn ${waiting.turn_id} vanished while it waited for room`);
+      const [usage] = this.hostUsageWithout(tenantId, session.session_id, hostId);
+      if (usage === undefined) return;
+      const box = boxSizeOf(session);
+      const short = shortOf(usage, host, box);
+      if (short === null) {
+        await this.offer(tenantId, session, turn);
+        continue;
+      }
+      if (onShort === "Wait" || this.stoppingOn(hostId)) return;
+      this.ctx.storage.sql.exec("UPDATE sessions SET state = 'Stopped' WHERE session_id = ?", session.session_id);
     }
   }
 
-  protected offerSent(turnId: string): void {
-    this.ctx.storage.sql.exec("DELETE FROM deferred_offers WHERE turn_id = ?", turnId);
-    this.ctx.storage.sql.exec("DELETE FROM turn_capacity_waits WHERE turn_id = ?", turnId);
-  }
-
-  private async armOffer(tenantId: string, session: SessionRow, turn: TurnRow): Promise<StoredTurnOffer> {
-    if (this.waitsForCapacity(turn.turn_id)) {
-      this.ctx.storage.transactionSync(() => {
-        this.ctx.storage.sql.exec("DELETE FROM turn_capacity_waits WHERE turn_id = ?", turn.turn_id);
-        this.deferOffer(session, turn, Date.now());
-      });
-    }
-    await this.timers(tenantId, session.session_id, {
-      FirstLine: null,
-      Total: { turnId: turn.turn_id, at: this.budgetStart(turn) + settingsOf(this.env).turnTotalBudgetSeconds * 1000 },
-      Snapshot: null,
-      Teardown: null,
-      HostOffline: null,
-    });
-    return this.offerMessage(session, turn);
-  }
-
-  private offerMessage(session: SessionRow, turn: TurnRow): StoredTurnOffer {
-    this.ctx.storage.sql.exec(
-      `INSERT INTO unreported_box_offers (box_id, host_id, box_memory_mib)
-      SELECT ?1, ?2, ?3 WHERE NOT EXISTS (SELECT 1 FROM turns WHERE session_id = ?4 AND box_id = ?1 AND turn_id != ?5)
-      ON CONFLICT (box_id) DO NOTHING`,
-      session.box_id,
-      session.host_id,
-      session.box_memory_mib,
-      session.session_id,
-      turn.turn_id,
+  private resumed(turn: Pick<TurnRow, "session_id" | "turn_id">): boolean {
+    return (
+      durableDb(this.ctx.storage, {}).get(
+        query`SELECT 1 FROM turns WHERE session_id = ${turn.session_id}
+          AND (created_at, rowid) < (SELECT created_at, rowid FROM turns WHERE turn_id = ${turn.turn_id}) LIMIT 1`,
+      ) !== undefined
     );
+  }
+
+  protected resendCaller(
+    turnId: string,
+    sessionId: string,
+    principalId: string,
+    storedCaller: string | null,
+  ): TenantInput<"sendTurn">["caller"] {
+    if (storedCaller !== null) return RequestCallerSchema.parse(JSON.parse(storedCaller));
+    const origins = tenantSchema.sessionOrigins;
+    const origin = durableDb(this.ctx.storage, {})
+      .select({ sessionId: origins.originSessionId, turnId: origins.originTurnId })
+      .from(origins)
+      .where(eq(origins.sessionId, sessionId))
+      .get();
+    if (origin !== undefined && !this.resumed({ session_id: sessionId, turn_id: turnId })) {
+      return { kind: "Turn", ...origin };
+    }
+    return { kind: "Person", principalId };
+  }
+
+  protected stoppingOn(hostId: string): boolean {
+    return (
+      this.ctx.storage.sql
+        .exec("SELECT 1 FROM sessions WHERE host_id = ? AND state = ? LIMIT 1", hostId, "Stopping")
+        .toArray().length > 0
+    );
+  }
+
+  private async sendSettled(tenantId: string, turnId: string, hostId: string, sent: OfferSent): Promise<void> {
+    if (sent === "Sent") return;
+    const host = (await hostOf(this.env.DB, tenantId, hostId))?.name ?? hostId;
+    const turn = this.turnRow(turnId);
+    if (turn === null || !IN_FLIGHT.includes(turn.state)) return;
+    const [reason, detail] = undelivered(host, sent);
+    await this.failTurn(tenantId, turnId, reason, detail, iso(Date.now()));
+  }
+
+  private async armOffer(tenantId: string, session: SessionRow, turn: TurnRow): Promise<StoredTurnOffer | null> {
+    const offer = await this.composeOffer(tenantId, session, turn);
+    if (offer === null) return null;
+    return offer;
+  }
+
+  private async composeOffer(
+    tenantId: string,
+    session: SessionRow,
+    turn: TurnRow,
+    prompt: OfferedPrompt = this.fold(session.harness, turn, false),
+  ): Promise<StoredTurnOffer | null> {
+    const composed = this.offerMessage(session, turn, prompt);
+    if (composed.kind === "Composed") return composed.offer;
+    const detail = `the turn's offer could not be composed, so it never reached a host; report this to the tumpel maintainers, then send the turn again: ${composed.cause}`;
+    await this.failTurn(
+      tenantId,
+      turn.turn_id,
+      "Undelivered",
+      boundedTo(TurnFailedEventSchema.shape.detail.maxLength, detail),
+      iso(Date.now()),
+    );
+    return null;
+  }
+
+  private offerMessage(
+    session: SessionRow,
+    turn: TurnRow,
+    prompt: OfferedPrompt,
+  ): { kind: "Composed"; offer: StoredTurnOffer } | { kind: "Uncomposable"; cause: string } {
+    if (prompt.kind === "Uncomposable") return prompt;
     const prebuild = this.hostPrebuild(session.session_id);
-    return {
+    const offer: StoredTurnOffer = {
       type: "TurnOffer",
       turnId: turn.turn_id,
       sessionId: session.session_id,
       boxId: session.box_id,
       repository: session.repository,
-      harness: SessionSchema.shape.harness.parse(session.harness),
+      harness: HarnessSchema.parse(session.harness),
       harnessVersion: session.harness_version,
       model: session.model,
-      prompt: this.offeredPrompt(session.harness, turn),
+      prompt: prompt.prompt,
       boxMemoryMib: session.box_memory_mib,
       boxDiskMib: session.box_disk_mib,
+      boxRetention: session.box_retention,
+      turnSeconds: settingsOf(this.env).turnTotalBudgetSeconds,
+      idleSeconds: BOX_IDLE_SECONDS,
       ...(prebuild === null ? {} : { prebuildCommitSha: prebuild.head_sha }),
     };
+    return { kind: "Composed", offer };
   }
 
-  private insertTurn(sessionId: string, hostId: string, boxId: string, send: TurnSend, now: number): TurnRow {
-    const turn = this.newTurn(sessionId, hostId, boxId, send, now);
-    this.holdOffer(turn.turn_id, hostId, now);
-    return turn;
-  }
-
-  private holdOffer(turnId: string, hostId: string, now: number): void {
-    this.ctx.storage.sql.exec(
-      "INSERT INTO deferred_offers (turn_id, host_id, created_at) VALUES (?, ?, ?)",
-      turnId,
-      hostId,
-      now,
-    );
-  }
-
-  protected newTurn(sessionId: string, hostId: string, boxId: string, send: TurnSend, now: number): TurnRow {
+  protected newTurn(
+    session: Pick<SessionRow, "session_id" | "principal_id">,
+    hostId: string,
+    boxId: string,
+    send: TurnSend,
+    now: number,
+    caller?: TenantInput<"sendTurn">["caller"],
+    turnId: string = newId(),
+  ): TurnRow {
     const turn: TurnRow = {
-      turn_id: crypto.randomUUID(),
-      session_id: sessionId,
+      turn_id: turnId,
+      session_id: session.session_id,
       host_id: hostId,
       box_id: boxId,
       prompt: send.prompt,
       goal: send.goal ?? null,
       warning: null,
       state: "Offered",
+      offer_sent: 0,
       line_count: 0,
       created_at: now,
       updated_at: now,
@@ -1560,131 +2342,405 @@ export abstract class TenantSessions extends DurableObject<Env> {
         now,
       );
     }
+    if (caller !== undefined && (caller.kind === "Turn" || caller.principalId !== session.principal_id)) {
+      durableDb(this.ctx.storage, {})
+        .insert(tenantSchema.turnCallers)
+        .values({ turnId: turn.turn_id, caller: JSON.stringify(caller) })
+        .run();
+    }
+    cancelResend(this.ctx.storage, session.session_id);
     return turn;
   }
 
-  protected hostHello(
+  protected abstract releaseRoom(hostId: string, code: ReleaseCode): void;
+
+  protected abstract offerRoomedSetup(tenantId: string, hostId: string, onShort: "Wait" | "Fail"): Promise<void>;
+
+  protected hostHeadroom(hostId: string): (HostHeadroom & HeardReport) | undefined {
+    const row = durableDb(this.ctx.storage, {}).get<
+      Omit<HostHeadroom, keyof ReportedPressure> &
+        HeardReport &
+        Pick<HostReportRow, "memory_available_mib" | "disk_available_mib" | "disk_floor_mib">
+    >(query`
+      SELECT r.reported_health, r.memory_held_mib, r.memory_budget_mib, r.disk_held_mib, r.disk_budget_mib, r.heard_at,
+        r.present, r.channel_protocol, r.memory_available_mib, d.disk_available_mib, d.disk_floor_mib
+      FROM host_reports r LEFT JOIN ${tenantSchema.hostDiskFree} d ON d.host_id = r.host_id
+      WHERE r.host_id = ${hostId}`);
+    return row === undefined
+      ? undefined
+      : { ...row, memoryAvailableMib: row.memory_available_mib, diskFree: storedDiskFree(row) };
+  }
+
+  private headroomChanged(hostId: string, before: HostHeadroom): void {
+    const after = this.hostHeadroom(hostId);
+    if (after === undefined) throw new Error(`host ${hostId} has no committed report`);
+    const code = roomFreed(before, after);
+    if (code !== null) this.releaseRoom(hostId, code);
+  }
+
+  private reportHost(hostId: string, report: HostReport): number {
+    return this.ctx.storage.sql.exec(
+      `INSERT INTO host_reports (host_id, box_capacity, channel_protocol, memory_budget_mib, memory_held_mib,
+        memory_available_mib, disk_budget_mib, disk_held_mib, load_average, heard_at, created_at, present)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, 1)
+      ON CONFLICT (host_id) DO UPDATE SET box_capacity = excluded.box_capacity,
+        channel_protocol = excluded.channel_protocol, memory_budget_mib = excluded.memory_budget_mib,
+        memory_held_mib = excluded.memory_held_mib, memory_available_mib = excluded.memory_available_mib,
+        disk_budget_mib = excluded.disk_budget_mib, disk_held_mib = excluded.disk_held_mib,
+        load_average = excluded.load_average, heard_at = excluded.heard_at, present = 1
+      WHERE host_reports.present = 0
+        OR host_reports.box_capacity != excluded.box_capacity
+        OR host_reports.channel_protocol != excluded.channel_protocol
+        OR host_reports.memory_budget_mib != excluded.memory_budget_mib
+        OR host_reports.memory_held_mib != excluded.memory_held_mib
+        OR host_reports.memory_available_mib != excluded.memory_available_mib
+        OR host_reports.disk_budget_mib != excluded.disk_budget_mib
+        OR host_reports.disk_held_mib != excluded.disk_held_mib
+        OR host_reports.load_average != excluded.load_average`,
+      hostId,
+      report.boxCapacity,
+      report.channelProtocol,
+      report.usage.memoryBudgetMib ?? null,
+      report.usage.memoryHeldMib ?? null,
+      report.usage.memoryAvailableMib,
+      report.usage.diskBudgetMib ?? null,
+      report.usage.diskHeldMib ?? null,
+      report.usage.loadAverage,
+      report.now,
+    ).rowsWritten;
+  }
+
+  private reportDiskFree(hostId: string, diskFree: HostDiskFree, reportWritten: boolean): number {
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const { hostDiskFree } = tenantSchema;
+    if (diskFree.state === "NotReported") {
+      return db
+        .delete(hostDiskFree)
+        .where(eq(hostDiskFree.hostId, hostId))
+        .returning({ hostId: hostDiskFree.hostId })
+        .all().length;
+    }
+    const { diskAvailableMib, diskFloorMib } = diskFree;
+    return db
+      .insert(hostDiskFree)
+      .values({ hostId, diskAvailableMib, diskFloorMib })
+      .onConflictDoUpdate({
+        target: hostDiskFree.hostId,
+        set: { diskAvailableMib, diskFloorMib },
+        setWhere: reportWritten
+          ? undefined
+          : or(ne(hostDiskFree.diskFloorMib, diskFloorMib), ne(hostDiskFree.diskAvailableMib, diskAvailableMib)),
+      })
+      .returning({ hostId: hostDiskFree.hostId })
+      .all().length;
+  }
+
+  private unheldTurns(hostId: string, heldTurnIds: string[]): UnheldTurnRow[] {
+    return this.ctx.storage.sql
+      .exec<UnheldTurnRow>(
+        `SELECT turn_id, session_id, host_id, box_id, state, offer_sent, unheld_heartbeats,
+          EXISTS (SELECT 1 FROM turns e WHERE e.session_id = turns.session_id AND e.box_id = turns.box_id
+            AND (e.created_at, e.rowid) < (turns.created_at, turns.rowid)) AS warm
+        FROM turns
+        WHERE host_id = ? AND state IN ('Offered', 'Running')
+          AND turn_id NOT IN (SELECT value FROM json_each(?))
+          AND turn_id NOT IN (SELECT turn_id FROM snapshot_requests)`,
+        hostId,
+        JSON.stringify(heldTurnIds),
+      )
+      .toArray();
+  }
+
+  private unheldRunningTurns(hostId: string, heldTurnIds: string[]): string[] {
+    return this.unheldTurns(hostId, heldTurnIds)
+      .filter((turn) => turn.state === "Running")
+      .map((turn) => turn.turn_id);
+  }
+
+  private judgeHeldTurns(
     hostId: string,
-    boxCapacity: number,
-    usage: HostUsage,
-    now: number,
-    channelProtocol: number,
-  ): void {
-    this.ctx.storage.sql.exec(
-      `INSERT INTO host_usage (host_id, box_capacity, boxes_warm, load_average, memory_available_mib, created_at, updated_at, channel_protocol)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT (host_id) DO UPDATE SET box_capacity = excluded.box_capacity, boxes_warm = excluded.boxes_warm,
-        load_average = excluded.load_average, memory_available_mib = excluded.memory_available_mib, updated_at = excluded.updated_at,
-        channel_protocol = excluded.channel_protocol`,
-      hostId,
-      boxCapacity,
-      usage.boxesWarm,
-      usage.loadAverage,
-      usage.memoryAvailableMib,
-      now,
-      now,
-      channelProtocol,
-    );
-    this.hostReported(hostId, usage, now);
-    clearSupersededFailure(this.ctx.storage.sql, hostId);
-  }
-
-  private hostReported(hostId: string, usage: HostUsage, now: number): void {
-    this.hostDiskUsage(hostId, usage, now);
-    this.hostMemoryUsage(hostId, usage, now);
-    this.ctx.storage.sql.exec("DELETE FROM unreported_box_offers WHERE host_id = ?", hostId);
-  }
-
-  private hostMemoryUsage(hostId: string, usage: HostUsage, now: number): void {
+    heldTurnIds: string[],
+    heldSessionIds: string[],
+  ): { dropped: string[]; waiting: number[] } {
     const sql = this.ctx.storage.sql;
-    if (usage.memoryBudgetMib === undefined || usage.memoryHeldMib === undefined) {
-      sql.exec("DELETE FROM host_memory_usage WHERE host_id = ?", hostId);
-      return;
-    }
     sql.exec(
-      `INSERT INTO host_memory_usage (host_id, memory_budget_mib, memory_held_mib, updated_at) VALUES (?, ?, ?, ?)
-      ON CONFLICT (host_id) DO UPDATE SET memory_budget_mib = excluded.memory_budget_mib,
-        memory_held_mib = excluded.memory_held_mib, updated_at = excluded.updated_at`,
+      `UPDATE turns SET unheld_heartbeats = 0 WHERE turn_id IN (SELECT value FROM json_each(?))
+        AND host_id = ? AND state IN ('Offered', 'Running') AND unheld_heartbeats = 1`,
+      JSON.stringify(heldTurnIds),
       hostId,
-      usage.memoryBudgetMib,
-      usage.memoryHeldMib,
-      now,
     );
-  }
-
-  private hostDiskUsage(hostId: string, usage: HostUsage, now: number): void {
-    const sql = this.ctx.storage.sql;
-    if (usage.diskBudgetMib === undefined || usage.diskHeldMib === undefined) {
-      sql.exec("DELETE FROM host_disk_usage WHERE host_id = ?", hostId);
-      return;
+    const dropped: string[] = [];
+    const waiting: number[] = [];
+    for (const turn of this.unheldTurns(hostId, heldTurnIds)) {
+      if (turn.state === "Running") dropped.push(turn.turn_id);
+      else if (turn.unheld_heartbeats === 1) {
+        const previous = turn.warm === 1 && heldSessionIds.includes(turn.session_id) ? "Idle" : "Stopped";
+        const requeued = this.requeue(turn.turn_id, turn, previous) && previous === "Stopped";
+        const session = requeued ? this.sessionRow(turn.session_id) : null;
+        if (session !== null) waiting.push(session.box_disk_mib);
+      } else if (turn.offer_sent === 1)
+        sql.exec("UPDATE turns SET unheld_heartbeats = 1 WHERE turn_id = ?", turn.turn_id);
     }
-    sql.exec(
-      `INSERT INTO host_disk_usage (host_id, disk_budget_mib, disk_held_mib, updated_at) VALUES (?, ?, ?, ?)
-      ON CONFLICT (host_id) DO UPDATE SET disk_budget_mib = excluded.disk_budget_mib, disk_held_mib = excluded.disk_held_mib,
-        updated_at = excluded.updated_at`,
-      hostId,
-      usage.diskBudgetMib,
-      usage.diskHeldMib,
-      now,
-    );
+    return { dropped, waiting };
   }
 
-  protected hostUsage(hostId: string, usage: HostUsage, now: number): void {
-    const updated = this.ctx.storage.sql.exec(
-      "UPDATE host_usage SET boxes_warm = ?, load_average = ?, memory_available_mib = ?, updated_at = ? WHERE host_id = ?",
-      usage.boxesWarm,
-      usage.loadAverage,
-      usage.memoryAvailableMib,
-      now,
-      hostId,
-    );
-    if (updated.rowsWritten === 0) {
-      throw new Error(`host ${hostId} sent a Heartbeat, but its tenant holds no usage from its Hello`);
+  private async dropTurns(tenantId: string, hostId: string, turnIds: string[], now: number): Promise<void> {
+    if (turnIds.length === 0) return;
+    const host = await this.hostName(tenantId, hostId);
+    for (const turnId of turnIds)
+      await this.failTurn(
+        tenantId,
+        turnId,
+        "HostDropped",
+        `host ${host} reported the turns it holds and this turn was not among them, so its work since the last snapshot is gone; send the turn again`,
+        iso(now),
+      );
+  }
+
+  protected async hostHello(
+    tenantId: string,
+    hostId: string,
+    report: HostReport,
+    heldTurnIds: string[],
+  ): Promise<void> {
+    const welcoming = report.channelProtocol >= HOLDS_CHANNEL_PROTOCOL;
+    const { dropped, holds } = this.ctx.storage.transactionSync(() => {
+      const heard = this.hostHeadroom(hostId);
+      const becamePresent = this.becamePresent(heard);
+      if (becamePresent) this.appendEvent({ event: "HostOnline", hostId }, report.now);
+      const before = becamePresent ? undefined : heard;
+      this.reportDiskFree(hostId, report.diskFree, this.reportHost(hostId, report) > 0);
+      if (before !== undefined) this.headroomChanged(hostId, before);
+      if (becamePresent) this.releaseRoom(hostId, "NoHostAvailable");
+      clearSupersededFailure(this.ctx.storage.sql, hostId);
+      this.ctx.storage.sql.exec(
+        welcoming
+          ? "INSERT OR IGNORE INTO host_welcomes (host_id) VALUES (?)"
+          : "DELETE FROM host_welcomes WHERE host_id = ?",
+        hostId,
+      );
+      return {
+        dropped: welcoming ? [] : this.unheldRunningTurns(hostId, heldTurnIds),
+        holds: welcoming ? this.holdsOn(hostId) : null,
+      };
+    });
+    if (holds !== null) await this.host(hostId).welcome(holds, await this.welcomeOrders(hostId, holds));
+    const sent = this.ctx.storage.sql
+      .exec<{ turn_id: string }>(
+        `SELECT t.turn_id FROM turns t JOIN sessions s ON s.session_id = t.session_id
+        WHERE t.host_id = ? AND t.state = 'Offered' AND t.offer_sent = 1 AND s.harness = 'Antigravity'`,
+        hostId,
+      )
+      .toArray();
+    if (sent.length > 0 && !(await this.antigravityHost(hostId))) {
+      const detail = `host ${hostId} cannot run Antigravity on its current connection; update the supervisor and send the turn again`;
+      for (const { turn_id } of sent) {
+        const turn = this.turnRow(turn_id);
+        if (turn?.state === "Offered" && turn.host_id === hostId && turn.offer_sent === 1)
+          await this.failTurn(tenantId, turn_id, "HostUpdating", detail, iso(report.now));
+      }
     }
-    this.hostReported(hostId, usage, now);
+    await this.dropTurns(tenantId, hostId, dropped, report.now);
+    await this.offerHeld(tenantId, null);
   }
 
-  protected async reconcileHeldBoxes(
+  private boxlessRunningTurns(turnIds: string[], heldSessionIds: string[]): Set<string> {
+    const rows = this.ctx.storage.sql
+      .exec<{ turn_id: string }>(
+        `SELECT turn_id FROM turns WHERE turn_id IN (SELECT value FROM json_each(?)) AND state = 'Running'
+          AND session_id NOT IN (SELECT value FROM json_each(?))`,
+        JSON.stringify(turnIds),
+        JSON.stringify(heldSessionIds),
+      )
+      .toArray();
+    return new Set(rows.map((row) => row.turn_id));
+  }
+
+  private holdsOn(hostId: string): BoxHold[] {
+    const budgetMs = settingsOf(this.env).turnTotalBudgetSeconds * 1000;
+    const rows = this.ctx.storage.sql
+      .exec<HoldRow>(
+        `SELECT s.session_id, s.box_id, t.turn_id,
+          COALESCE((SELECT r.box_retention FROM session_box_retention r WHERE r.session_id = s.session_id), 'Auto') AS box_retention, c.turn_id IS NOT NULL AS cancel_pending,
+          ${BUDGET_START("t")} AS budget_start
+        FROM sessions s
+        LEFT JOIN turns t ON t.turn_id = (SELECT x.turn_id FROM turns x WHERE x.session_id = s.session_id AND x.box_id = s.box_id
+          AND (x.state = 'Running' OR x.turn_id IN (SELECT turn_id FROM turn_cancels))
+          ORDER BY x.created_at DESC, x.turn_id DESC LIMIT 1)
+        LEFT JOIN turn_cancels c ON c.turn_id = t.turn_id
+        WHERE s.host_id = ? AND s.state IN ('Starting', 'Running', 'Idle', 'Stopping')
+        ORDER BY s.session_id`,
+        hostId,
+      )
+      .toArray();
+    return rows.map((row) => {
+      const latest = this.latestTurn(row.session_id, null);
+      const hold: BoxHold = {
+        sessionId: row.session_id,
+        boxId: row.box_id,
+        boxRetention: row.box_retention,
+        idleSeconds: BOX_IDLE_SECONDS,
+        snapshotCurrent: latest === null || this.snapshotHeld(row.session_id, latest.turn_id),
+      };
+      if (row.turn_id === null) return hold;
+      const deadline = iso(row.budget_start + budgetMs);
+      return { ...hold, turn: { turnId: row.turn_id, deadline, cancelPending: row.cancel_pending === 1 } };
+    });
+  }
+
+  private welcomeBeat(hostId: string): boolean {
+    return this.ctx.storage.sql.exec("DELETE FROM host_welcomes WHERE host_id = ?", hostId).rowsWritten > 0;
+  }
+
+  private welcomeOrders(hostId: string, holds: BoxHold[]): Promise<BoxOrder[]> {
+    const orders: (BoxOrder | Promise<BoxOrder>)[] = [];
+    for (const { sessionId, boxId } of holds) {
+      const requests = this.boxSnapshotRequests(sessionId, boxId);
+      for (const request of requests) orders.push(this.snapshotOrder(request, request.created_at));
+      const cancels = this.ctx.storage.sql
+        .exec<{ turn_id: string }>(
+          `SELECT t.turn_id FROM turn_cancels c JOIN turns t ON t.turn_id = c.turn_id
+           WHERE t.session_id = ? AND t.box_id = ? AND t.host_id = ? ORDER BY t.created_at, t.turn_id`,
+          sessionId,
+          boxId,
+          hostId,
+        )
+        .toArray();
+      for (const { turn_id } of cancels) orders.push({ type: "TurnCancel", turnId: turn_id });
+
+      if (this.sessionRow(sessionId)?.state !== "Stopping") continue;
+      const latest = this.latestTurn(sessionId, null);
+      if (latest !== null) {
+        const order = this.snapshotOrTeardown(sessionId, boxId, latest.turn_id);
+        if (order !== null && order !== "Snapshot") orders.push(order);
+      }
+    }
+    return Promise.all(orders);
+  }
+
+  private async loseBoxes(tenantId: string, hostId: string, turnIds: string[], now: number): Promise<void> {
+    if (turnIds.length === 0) return;
+    const host = await this.hostName(tenantId, hostId);
+    for (const turnId of turnIds)
+      await this.failTurn(
+        tenantId,
+        turnId,
+        "BoxLost",
+        `host ${host} reconnected without the box of this turn, so the box and its work since the last snapshot are gone; send the turn again`,
+        iso(now),
+        "Stopped",
+      );
+  }
+
+  protected wakeDisk(tenantId: string, hostId: string): number | undefined {
+    const waiting = this.ctx.storage.sql
+      .exec<{ box_disk_mib: number | null }>(
+        `SELECT MIN(box_disk_mib) AS box_disk_mib FROM (
+          SELECT s.box_disk_mib FROM turns t JOIN sessions s ON s.session_id = t.session_id
+          WHERE t.state = 'Offered' AND t.offer_sent = 0 AND s.state = 'Stopped'
+          UNION ALL
+          SELECT box_disk_mib FROM queued_starts WHERE failed_at IS NULL
+        )`,
+      )
+      .one();
+    if (waiting.box_disk_mib === null) return undefined;
+    const [usage] = this.hostUsageWithout(tenantId, null, hostId);
+    if (usage === undefined) return undefined;
+    return diskWakeMib(usage, waiting.box_disk_mib);
+  }
+
+  private async wakeDiskShort(tenantId: string, boxDiskMib: number[]): Promise<void> {
+    if (boxDiskMib.length === 0) return;
+    const short = this.listHostUsage(tenantId).filter((usage) =>
+      boxDiskMib.some((box) => diskWakeMib(usage, box) !== undefined),
+    );
+    await Promise.all(short.map((usage) => this.host(usage.hostId).raiseWake()));
+  }
+
+  protected async hostHeartbeat(
+    tenantId: string,
+    hostId: string,
+    report: HostReport,
+    reportedHealth: HostReportedHealth,
+    held: { heldTurnIds: string[]; heldSessionIds: string[]; heldClaudeSetupIds: string[] },
+  ): Promise<void> {
+    const { heldTurnIds, heldSessionIds } = held;
+    const { dropped, lost, waiting } = this.ctx.storage.transactionSync(() => {
+      const before = this.hostHeadroom(hostId);
+      const { rowsWritten } = this.ctx.storage.sql.exec(
+        `UPDATE host_reports SET memory_budget_mib = ?2, memory_held_mib = ?3, memory_available_mib = ?4,
+          disk_budget_mib = ?5, disk_held_mib = ?6, load_average = ?7, reported_health = ?8, heard_at = ?9, present = 1
+        WHERE host_id = ?1 AND (present = 0 OR memory_budget_mib != ?2 OR memory_held_mib != ?3 OR memory_available_mib != ?4
+          OR disk_budget_mib != ?5 OR disk_held_mib != ?6 OR load_average != ?7 OR reported_health != ?8)`,
+        hostId,
+        report.usage.memoryBudgetMib ?? null,
+        report.usage.memoryHeldMib ?? null,
+        report.usage.memoryAvailableMib,
+        report.usage.diskBudgetMib ?? null,
+        report.usage.diskHeldMib ?? null,
+        report.usage.loadAverage,
+        reportedHealth,
+        report.now,
+      );
+      const diskWritten =
+        before?.channel_protocol === report.channelProtocol
+          ? this.reportDiskFree(hostId, report.diskFree, rowsWritten > 0)
+          : 0;
+      const written = rowsWritten + diskWritten > 0;
+      if (before !== undefined && written) this.headroomChanged(hostId, before);
+      const judged = this.judgeHeldTurns(hostId, [...heldTurnIds, ...this.dispatchingOffers], heldSessionIds);
+      const boxless = this.welcomeBeat(hostId)
+        ? this.boxlessRunningTurns(judged.dropped, heldSessionIds)
+        : new Set<string>();
+      return {
+        dropped: judged.dropped.filter((turnId) => !boxless.has(turnId)),
+        lost: [...boxless],
+        waiting: judged.waiting,
+      };
+    });
+    await this.wakeDiskShort(tenantId, waiting);
+    await this.loseBoxes(tenantId, hostId, lost, report.now);
+    await this.dropTurns(tenantId, hostId, dropped, report.now);
+    await this.reconcileHeldSessions(tenantId, hostId, heldSessionIds, report.now);
+    await this.offerHeld(tenantId, null);
+  }
+
+  private async reconcileHeldSessions(
     tenantId: string,
     hostId: string,
     heldSessionIds: string[],
     now: number,
   ): Promise<void> {
     await this.releaseUnneededBoxes(tenantId, hostId, heldSessionIds, now);
+    const held = JSON.stringify(heldSessionIds);
     const gone = this.ctx.storage.sql
       .exec<{ session_id: string }>(
-        "UPDATE sessions SET state = 'Stopped', updated_at = ? WHERE host_id = ? AND state = 'Idle' AND session_id NOT IN (SELECT value FROM json_each(?)) RETURNING session_id",
+        `UPDATE sessions SET state = 'Stopped', updated_at = ? WHERE host_id = ? AND state IN ('Idle', 'Stopping')
+          AND session_id NOT IN (SELECT value FROM json_each(?))
+          AND (state = 'Idle' OR NOT EXISTS (SELECT 1 FROM snapshot_requests r WHERE r.session_id = sessions.session_id))
+        RETURNING session_id`,
         now,
         hostId,
-        JSON.stringify(heldSessionIds),
+        held,
       )
       .toArray();
     for (const { session_id } of gone) this.sessionEntered(session_id, "Stopped", now);
-    for (const { session_id } of gone) {
-      await this.timers(tenantId, session_id, { Snapshot: null });
-      await this.evictionSettled(tenantId, session_id);
-    }
-    for (const sessionId of heldSessionIds) {
-      if (this.sessionRow(sessionId)?.host_id === hostId) await this.armIdleEviction(tenantId, sessionId);
-    }
-    const lost = this.ctx.storage.sql
-      .exec<{ turn_id: string }>(
-        "SELECT turn_id FROM turns WHERE host_id = ? AND state = 'Running' AND session_id NOT IN (SELECT value FROM json_each(?))",
+    const requests = this.ctx.storage.sql
+      .exec<SnapshotRequestRow>(
+        `SELECT r.snapshot_id, r.session_id, r.box_id, r.turn_id, r.snapshot_seq, r.storage_key
+        FROM snapshot_requests r CROSS JOIN sessions s ON s.session_id = r.session_id
+        WHERE s.host_id = ? AND r.session_id NOT IN (SELECT value FROM json_each(?))`,
         hostId,
-        JSON.stringify(heldSessionIds),
+        held,
       )
       .toArray();
-    if (lost.length === 0) return;
-    const host = await this.hostName(tenantId, hostId);
-    for (const { turn_id } of lost) {
-      await this.failTurn(
-        tenantId,
-        turn_id,
-        "BoxLost",
-        `host ${host} reconnected without the box that ran the turn, so the turn's work since the last snapshot is gone; send the turn again`,
-        iso(now),
-      );
+    if (requests.length > 0) {
+      const host = await this.hostName(tenantId, hostId);
+      const detail = `host ${host} reported the boxes it holds and the box of this snapshot was not among them, so the snapshot is gone`;
+      await this.snapshotsGone(tenantId, requests, detail, "Idle", now);
     }
+    await this.offerRoomed(tenantId, hostId, "Release");
+    await this.offerRoomedSetup(tenantId, hostId, "Fail");
   }
 
   private async releaseUnneededBoxes(
@@ -1709,44 +2765,109 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const latest = this.latestTurn(session.session_id, null);
       if (latest === null)
         throw new Error(`session ${session.session_id} has no turn, though a start always offers one`);
-      this.startAfterTurnRelease(session, now);
-      await this.timers(tenantId, session.session_id, { Snapshot: null });
-      await this.snapshotOrTeardown(tenantId, { ...session, state: "Stopping" }, latest);
+      this.setSessionState(session.session_id, "Stopping", now);
+      await this.stopBox(tenantId, { ...session, state: "Stopping" }, latest);
     }
   }
 
-  private startAfterTurnRelease(session: SessionRow, now: number): void {
-    this.ctx.storage.transactionSync(() => {
-      this.setSessionState(session.session_id, "Stopping", now);
-      this.ctx.storage.sql.exec(
-        "INSERT INTO after_turn_releases (session_id, box_id, started_at) VALUES (?, ?, ?) ON CONFLICT (session_id) DO NOTHING",
-        session.session_id,
-        session.box_id,
-        now,
-      );
-    });
+  protected hostGone(hostId: string, heardAt: number): void {
+    const { hostReports } = tenantSchema;
+    durableDb(this.ctx.storage, tenantSchema)
+      .update(hostReports)
+      .set({ present: 0, heardAt: query`MAX(${hostReports.heardAt}, ${heardAt})` })
+      .where(and(eq(hostReports.hostId, hostId), eq(hostReports.present, 1)))
+      .run();
   }
 
-  protected forgetHostUsage(hostId: string): void {
-    this.ctx.storage.sql.exec("DELETE FROM host_usage WHERE host_id = ?", hostId);
-    this.ctx.storage.sql.exec("DELETE FROM deferred_offers WHERE host_id = ?", hostId);
-    this.ctx.storage.sql.exec("DELETE FROM unreported_box_offers WHERE host_id = ?", hostId);
-    forgetSupervisorUpdates(this.ctx.storage.sql, hostId);
+  protected async forgetHostUsage(hostId: string, host: string, now: number): Promise<void> {
+    const tenantId = this.ctx.id.name;
+    if (tenantId === undefined) throw new Error(`the tenant Durable Object revoking host ${hostId} has no name`);
+    const turnDetail = `host ${host} was revoked during the turn; send the turn again on another host`;
+    const snapshotDetail = `host ${host} was revoked before it answered the snapshot`;
+    const sql = this.ctx.storage.sql;
+    const { requests, inFlight, stopped, waiting } = this.ctx.storage.transactionSync(() => {
+      sql.exec("DELETE FROM host_reports WHERE host_id = ?", hostId);
+      forgetSupervisorUpdates(sql, hostId);
+      const requests = sql
+        .exec<SnapshotRequestRow>(
+          `SELECT r.snapshot_id, r.session_id, r.box_id, r.turn_id, r.snapshot_seq, r.storage_key
+          FROM snapshot_requests r JOIN sessions s ON s.session_id = r.session_id WHERE s.host_id = ?`,
+          hostId,
+        )
+        .toArray();
+      for (const request of requests) this.writeSnapshotFailure(request, "NotAnswered", snapshotDetail, iso(now));
+      const waiting = sql
+        .exec<{ box_disk_mib: number }>(
+          `SELECT s.box_disk_mib FROM turns t JOIN sessions s ON s.session_id = t.session_id
+            WHERE s.host_id = ? AND t.state = 'Offered' AND t.offer_sent = 1`,
+          hostId,
+        )
+        .toArray()
+        .map((row) => row.box_disk_mib);
+      sql.exec(
+        `UPDATE turns SET offer_sent = 0, unheld_heartbeats = 0, updated_at = ?1 WHERE state = 'Offered' AND offer_sent = 1
+          AND session_id IN (SELECT session_id FROM sessions WHERE host_id = ?2)`,
+        now,
+        hostId,
+      );
+      const inFlight = sql
+        .exec<{ turn_id: string }>(
+          `SELECT t.turn_id FROM turns t JOIN sessions s ON s.session_id = t.session_id
+          WHERE s.host_id = ? AND ${DISPATCHED("t")} ORDER BY t.created_at, t.rowid`,
+          hostId,
+        )
+        .toArray();
+      const stopped = sql
+        .exec<{ session_id: string }>(
+          `UPDATE sessions SET state = 'Stopped', updated_at = ? WHERE host_id = ?
+            AND state IN ('Starting', 'Running', 'Idle', 'Stopping')
+            AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.session_id = sessions.session_id AND ${DISPATCHED("t")})
+          RETURNING session_id`,
+          now,
+          hostId,
+        )
+        .toArray();
+      return { requests, inFlight, stopped, waiting };
+    });
+    await this.wakeDiskShort(tenantId, waiting);
+    for (const { session_id } of stopped) this.sessionEntered(session_id, "Stopped", now);
+    for (const { turn_id } of inFlight) {
+      const [unanswered] = sql
+        .exec<{ detail: string }>(
+          "SELECT detail FROM snapshot_failures WHERE turn_id = ? AND reason = 'NotAnswered' LIMIT 1",
+          turn_id,
+        )
+        .toArray();
+      if (unanswered === undefined)
+        await this.failTurn(tenantId, turn_id, "HostRevoked", turnDetail, iso(now), "Stopped");
+      else
+        await this.failTurn(
+          tenantId,
+          turn_id,
+          "SnapshotNotStored",
+          `${unanswered.detail}; send the turn again`,
+          iso(now),
+          "Stopped",
+        );
+    }
+    for (const request of requests) {
+      const session = this.sessionRow(request.session_id);
+      if (session !== null) await this.prebuildUnstored(session, snapshotDetail);
+    }
+    await this.offerHeld(tenantId, null);
   }
 
   protected runningTurnsByHost(): RunningTurns[] {
     return this.ctx.storage.sql
       .exec<{ host_id: string; running: number }>(
         `SELECT t.host_id, COUNT(DISTINCT t.session_id) AS running FROM turns t JOIN sessions s ON s.session_id = t.session_id
-        WHERE t.state IN (${IN_FLIGHT.map(() => "?").join(", ")}) AND s.state != 'Stopped'
-        AND t.turn_id NOT IN (SELECT turn_id FROM turn_capacity_waits) GROUP BY t.host_id`,
-        ...IN_FLIGHT,
+        WHERE t.state IN ('Offered', 'Running') AND s.state != 'Stopped' GROUP BY t.host_id`,
       )
       .toArray()
       .map((row) => ({ hostId: row.host_id, runningTurns: row.running }));
   }
 
-  protected heldBoxes(): HeldBox[] {
+  protected heldBoxes(sessionId: string | null = null): HeldBox[] {
     return this.ctx.storage.sql
       .exec<{
         session_id: string;
@@ -1754,26 +2875,23 @@ export abstract class TenantSessions extends DurableObject<Env> {
         box_memory_mib: number;
         box_disk_mib: number;
         evictable: number;
+        stopping: number;
         last_turn_ended_at: number;
       }>(
         `SELECT s.session_id, s.host_id, COALESCE(m.box_memory_mib, s.box_memory_mib) AS box_memory_mib, s.box_disk_mib,
           (COALESCE(r.box_retention, 'Auto') = 'Auto' AND s.state = 'Idle'
             AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.session_id = s.session_id AND t.state IN ('Offered', 'Running'))
-            AND NOT EXISTS (SELECT 1 FROM after_turn_releases a WHERE a.session_id = s.session_id)
-            AND NOT EXISTS (SELECT 1 FROM box_evictions e WHERE e.session_id = s.session_id)
-            AND NOT EXISTS (SELECT 1 FROM box_eviction_blocks b WHERE b.session_id = s.session_id)
             AND NOT EXISTS (
-              SELECT 1 FROM snapshot_failures f WHERE f.session_id = s.session_id AND f.snapshot_seq > COALESCE((
-                SELECT MAX(seq) FROM (
-                  SELECT snapshot_seq AS seq FROM snapshots WHERE session_id = s.session_id
-                  UNION ALL SELECT snapshot_seq FROM snapshot_requests WHERE session_id = s.session_id
-                )
-              ), -1)
+              SELECT 1 FROM stop_failures x WHERE x.session_id = s.session_id
+                AND x.created_at >= COALESCE((SELECT MAX(t.updated_at) FROM turns t WHERE t.session_id = s.session_id), 0)
+                AND NOT EXISTS (SELECT 1 FROM snapshots p WHERE p.session_id = s.session_id AND p.updated_at > x.created_at)
             )) AS evictable,
+          s.state = 'Stopping' AS stopping,
           COALESCE((SELECT MAX(t.updated_at) FROM turns t WHERE t.session_id = s.session_id), s.updated_at) AS last_turn_ended_at
         FROM sessions s LEFT JOIN session_box_memory m ON m.session_id = s.session_id
           LEFT JOIN session_box_retention r ON r.session_id = s.session_id
-        WHERE s.state IN ('Idle', 'Stopping')`,
+        WHERE s.state IN ('Idle', 'Stopping') AND (?1 IS NULL OR s.session_id = ?1)`,
+        sessionId,
       )
       .toArray()
       .map((row) => ({
@@ -1782,41 +2900,91 @@ export abstract class TenantSessions extends DurableObject<Env> {
         boxMemoryMib: row.box_memory_mib,
         boxDiskMib: row.box_disk_mib,
         evictable: row.evictable === 1,
+        stopping: row.stopping === 1,
         lastTurnEndedAt: row.last_turn_ended_at,
       }));
   }
 
+  protected async hostRecords(tenantId: string, harness?: string): Promise<HostRecord[]> {
+    const reports = this.listHostUsage(tenantId);
+    const hosts = withReportedHealth(await listHosts(this.env, tenantId), reports);
+    return this.harnessHosts(harness, hosts, reports);
+  }
+
+  private harnessHosts(harness: string | undefined, hosts: FleetHost[], reports: ReportedHostUsage[]): FleetHost[] {
+    if (harness !== "Antigravity") return hosts;
+    const channels = new Set(
+      reports
+        .filter(({ channelProtocol }) => channelProtocol >= ANTIGRAVITY_CHANNEL_PROTOCOL)
+        .map(({ hostId }) => hostId),
+    );
+    return hosts.filter(({ hostId, antigravityGuest }) => antigravityGuest && channels.has(hostId));
+  }
+
+  protected async antigravityHost(hostId: string): Promise<boolean> {
+    return (
+      (this.hostHeadroom(hostId)?.channel_protocol ?? 0) >= ANTIGRAVITY_CHANNEL_PROTOCOL &&
+      supportsAntigravityGuest(this.env.DB, hostId)
+    );
+  }
+
   protected listHostUsage(tenantId: string): ReportedHostUsage[] {
-    const sql = this.ctx.storage.sql;
-    const running = new Map(this.runningTurnsByHost().map((each) => [each.hostId, each.runningTurns]));
-    return sql
-      .exec<HostUsageRow>(
-        `SELECT u.host_id, u.box_capacity, u.boxes_warm, u.load_average, u.memory_available_mib, u.channel_protocol,
-          d.disk_budget_mib, d.disk_held_mib, m.memory_budget_mib, m.memory_held_mib,
-          (SELECT COALESCE(SUM(o.box_memory_mib), 0) FROM unreported_box_offers o WHERE o.host_id = u.host_id) AS unreported_mib,
-          u.created_at, u.updated_at
-        FROM host_usage u LEFT JOIN host_disk_usage d ON d.host_id = u.host_id
-          LEFT JOIN host_memory_usage m ON m.host_id = u.host_id
-        ORDER BY u.created_at, u.host_id`,
-      )
-      .toArray()
+    return this.hostUsageWithout(tenantId, null, null);
+  }
+
+  protected underPressure(hostId: string): boolean {
+    const heard = this.hostHeadroom(hostId);
+    return heard !== undefined && pressureOn(heard) !== null;
+  }
+
+  private hostUsageWithout(tenantId: string, sessionId: string | null, hostId: string | null): ReportedHostUsage[] {
+    const now = Date.now();
+    const absentBefore = now - presenceGraceMs(settingsOf(this.env)) - 1;
+    return durableDb(this.ctx.storage, tenantSchema)
+      .all<HostReportRow>(query`
+        SELECT r.host_id, r.box_capacity, r.channel_protocol, r.memory_budget_mib, r.memory_held_mib,
+          r.memory_available_mib, r.disk_budget_mib, r.disk_held_mib, r.load_average, r.reported_health, r.heard_at,
+          r.present, r.created_at, d.disk_available_mib, d.disk_floor_mib, COALESCE(b.running, 0) AS boxes_running,
+          COALESCE(b.warm, 0) AS boxes_warm, COALESCE(b.memory_mib, 0) AS boxes_memory_mib,
+          COALESCE(b.disk_mib, 0) AS boxes_disk_mib,
+          COALESCE(b.disk_allowance_mib, 0) AS boxes_disk_allowance_mib
+        FROM host_reports r LEFT JOIN (
+          SELECT host_id, SUM(running) AS running, SUM(warm) AS warm, SUM(memory_mib) AS memory_mib, SUM(disk_mib) AS disk_mib,
+            SUM(MIN(disk_mib, ${DISK_ALLOWANCE_MIB})) AS disk_allowance_mib
+          FROM (
+            SELECT s.host_id, s.state IN ('Starting', 'Running') AS running, s.state IN ('Idle', 'Stopping') AS warm,
+              COALESCE(m.box_memory_mib, s.box_memory_mib) AS memory_mib, s.box_disk_mib AS disk_mib
+            FROM sessions s LEFT JOIN session_box_memory m ON m.session_id = s.session_id
+            WHERE s.state IN ('Starting', 'Running', 'Idle', 'Stopping') AND s.session_id IS NOT ${sessionId}
+              AND (${hostId} IS NULL OR s.host_id = ${hostId})
+            UNION ALL
+            SELECT c.host_id, 0, 0, c.box_memory_mib, c.box_disk_mib FROM claude_setups c
+            WHERE c.state IN ('Starting', 'AwaitingCode', 'Minting') AND (${hostId} IS NULL OR c.host_id = ${hostId})
+              AND NOT EXISTS (SELECT 1 FROM claude_setup_waits w WHERE w.claude_setup_id = c.claude_setup_id)
+          ) GROUP BY host_id
+        ) b ON b.host_id = r.host_id
+        LEFT JOIN ${tenantSchema.hostDiskFree} d ON d.host_id = r.host_id
+        WHERE ${hostId} IS NULL OR r.host_id = ${hostId}
+        ORDER BY r.created_at, r.host_id`)
       .map((row) => ({
         hostId: row.host_id,
         tenantId,
         boxCapacity: row.box_capacity,
-        boxesRunning: running.get(row.host_id) ?? 0,
+        boxesRunning: row.boxes_running,
         boxesWarm: row.boxes_warm,
         loadAverage: row.load_average,
         memoryAvailableMib: row.memory_available_mib,
-        ...(row.disk_budget_mib === null || row.disk_held_mib === null
-          ? {}
-          : { diskBudgetMib: row.disk_budget_mib, diskHeldMib: row.disk_held_mib }),
-        ...(row.memory_budget_mib === null || row.memory_held_mib === null
-          ? {}
-          : { memoryBudgetMib: row.memory_budget_mib, memoryHeldMib: row.memory_held_mib + row.unreported_mib }),
+        diskBudgetMib: row.disk_budget_mib,
+        diskHeldMib: Math.max(row.disk_held_mib, row.boxes_disk_mib),
+        diskAllowanceHeldMib: row.boxes_disk_allowance_mib,
+        memoryBudgetMib: row.memory_budget_mib,
+        memoryHeldMib: Math.max(row.memory_held_mib, row.boxes_memory_mib),
+        diskFree: storedDiskFree(row),
+        reportedHealth: row.reported_health,
         channelProtocol: row.channel_protocol,
         createdAt: row.created_at,
-        updatedAt: row.updated_at,
+        present: row.present === 1,
+        updatedAt: row.present === 1 ? now : Math.min(row.heard_at, absentBefore),
       }));
   }
 
@@ -1847,14 +3015,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.recordSnapshotFailure(
         request,
         "NotAnswered",
-        `host ${from} went offline before it answered a snapshot, and the session moved to host ${to}`,
+        `${from} had not answered a snapshot when the session moved to host ${to}`,
         failedAt,
       );
-      this.dropPlacements(request.snapshot_id);
     }
   }
 
-  private async imageAvailability(harness: string, harnessVersion: string, now: number): Promise<ImageLookup> {
+  protected async imageAvailability(harness: string, harnessVersion: string, now: number): Promise<ImageLookup> {
     const release = await readRelease(this.env.RELEASES, now);
     if (release.kind === "Unreadable") return { kind: "ReleaseUnreadable", detail: release.detail };
     return {
@@ -1871,7 +3038,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     fetchSeconds: number,
     now: number,
   ): Promise<
-    | { kind: "Released"; image: BootImage; host: HostRecord; release: ReleaseRead }
+    | { kind: "Released"; image: BootImage; host: HostEntry; release: ReleaseRead }
     | { kind: "NotReleased"; detail: string }
   > {
     const host = await hostOf(this.env.DB, tenantId, hostId);
@@ -1908,7 +3075,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected startSession(tenantId: string, input: NewSession, now: number): Promise<SessionStarted<StartedSession>> {
-    return this.begin(tenantId, input, now, () => undefined);
+    return this.queueStart(tenantId, input, null, now);
   }
 
   protected async startSessionFromIssue(
@@ -1917,16 +3084,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     issue: IssueOfSession,
     now: number,
   ): Promise<SessionStarted<StartedSessionFromIssue>> {
-    const begun = await this.begin(tenantId, input, now, (sessionId) => {
-      this.ctx.storage.sql.exec(
-        "INSERT INTO session_issues (session_id, issue_number, title, html_url, branch) VALUES (?, ?, ?, ?, ?)",
-        sessionId,
-        issue.issueNumber,
-        issue.title,
-        issue.htmlUrl,
-        issue.branch,
-      );
-    });
+    const begun = await this.queueStart(tenantId, input, issue, now);
     if (begun.kind !== "Started") return begun;
     return {
       kind: "Started",
@@ -1934,13 +3092,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  protected async begin(
-    tenantId: string,
-    input: NewSession,
-    now: number,
-    record: (sessionId: string) => void,
-  ): Promise<SessionStarted<StartedSession>> {
+  private async admitStart(tenantId: string, input: NewSession, now: number): Promise<Admitted | StartNotAdmitted> {
     const { start } = input;
+    const tags = this.startTags(input.startedBy, start.tags ?? []);
+    if (tags.length > SESSION_TAG_LIMIT) return { kind: "TagsOverLimit", tagCount: tags.length };
     const image = await this.imageAvailability(input.harness, input.harnessVersion, now);
     if (image.kind === "ReleaseUnreadable") return image;
     if (await deployDraining(this.env.RELEASES)) return { kind: "Draining" };
@@ -1948,209 +3103,491 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const unusable = uses.filter((use) => !use.usable).map((use) => use.name);
     if (unusable.length > 0) return { kind: "ConnectorDisconnected", names: unusable };
     const persona = this.boxSize(start.personaId);
-    const { boxMemoryMib, boxDiskMib } = persona;
-    const placed = placeSession(
-      input.hosts,
-      this.listHostUsage(tenantId),
-      image.image,
-      { boxMemoryMib, boxDiskMib },
-      uses.length > 0 || persona.tumpelMcp,
-      this.heldBoxes(),
-    );
-    const placement = input.startedBy.kind === "Trigger" ? waitForCapacity(placed) : placed;
-    if (placement.kind === "Refused") return { kind: "Unplaced", hosts: placement.hosts };
-    if (placement.kind === "Waiting" && placed.kind === "Refused" && this.capacityWaitCount() >= CAPACITY_WAIT_LIMIT) {
-      return { kind: "Unplaced", hosts: placed.hosts };
-    }
-    const tags = this.startTags(input.startedBy, start.tags ?? []);
-    if (tags.length > SESSION_TAG_LIMIT) return { kind: "TagsOverLimit", tags };
-    const session: SessionRow = {
-      session_id: crypto.randomUUID(),
-      principal_id: input.principalId,
-      host_id: placement.host.hostId,
-      box_id: crypto.randomUUID(),
-      persona_id: start.personaId,
-      repository: start.repository,
-      harness: input.harness,
-      harness_version: input.harnessVersion,
-      model: start.model,
-      state: "Starting",
-      last_line_seq: 0,
-      endpoint: input.endpoint,
-      box_memory_mib: boxMemoryMib,
-      box_disk_mib: boxDiskMib,
-      box_retention: start.boxRetention ?? persona.boxRetention,
-      created_at: now,
-      updated_at: now,
+    const box = { boxMemoryMib: persona.boxMemoryMib, boxDiskMib: persona.boxDiskMib };
+    const usages = this.listHostUsage(tenantId);
+    const fleet = withReportedHealth(await listHosts(this.env, tenantId), usages);
+    const hosts = this.harnessHosts(input.harness, fleet, usages);
+    const placement = placeSession(hosts, usages, image.image, () => box, this.heldBoxes());
+    const cause = placement.kind === "Refused" ? neverPlaceable(hosts, usages, image.image, box) : null;
+    if (cause !== null) return { kind: "NeverPlaceable", cause };
+    const { hosts: _hosts, ...rest } = input;
+    return {
+      kind: "Admitted",
+      image: image.image,
+      hosts: fleet,
+      usages,
+      placement,
+      start: { input: rest, tags, box, boxRetention: start.boxRetention ?? persona.boxRetention },
     };
+  }
+
+  protected begin(
+    tenantId: string,
+    input: NewSession,
+    now: number,
+    record: (sessionId: string) => void,
+  ): Promise<SessionStarted<StartedSession>>;
+  protected begin(
+    tenantId: string,
+    input: NewSession,
+    now: number,
+    record: (sessionId: string) => void,
+    claim: () => boolean,
+  ): Promise<SessionStarted<StartedSession> | { kind: "NotFound" }>;
+  protected async begin(
+    tenantId: string,
+    input: NewSession,
+    now: number,
+    record: (sessionId: string) => void,
+    claim?: () => boolean,
+  ): Promise<SessionStarted<StartedSession> | { kind: "NotFound" }> {
+    const admitted = await this.admitStart(tenantId, input, now);
+    if (admitted.kind !== "Admitted") return admitted;
+    const { start, placement } = admitted;
+    if (placement.kind === "Refused") return { kind: "Unplaced", hosts: placement.hosts };
+    const session = startRow(newId(), start, placement.host.hostId, newId(), now);
     const turn = this.ctx.storage.transactionSync(() => {
-      this.ctx.storage.sql.exec(
-        `INSERT INTO sessions (session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state, last_line_seq, endpoint, box_disk_mib, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        session.session_id,
-        session.principal_id,
-        session.host_id,
-        session.box_id,
-        session.persona_id,
-        session.repository,
-        session.harness,
-        session.harness_version,
-        session.model,
-        session.state,
-        session.last_line_seq,
-        session.endpoint,
-        session.box_disk_mib,
-        session.created_at,
-        session.updated_at,
-      );
-      copyPersonaConnectors(this.ctx.storage.sql, session.session_id, session.persona_id);
-      this.ctx.storage.sql.exec(
-        "INSERT INTO session_box_memory (session_id, box_memory_mib) VALUES (?, ?)",
-        session.session_id,
-        session.box_memory_mib,
-      );
-      this.ctx.storage.sql.exec(
-        "INSERT INTO session_box_retention (session_id, box_retention) VALUES (?, ?)",
-        session.session_id,
-        session.box_retention,
-      );
-      this.writeTags(session.session_id, tags);
-      if (input.startedBy.kind === "Turn") {
-        this.ctx.storage.sql.exec(
-          "INSERT INTO session_origins (session_id, origin_session_id, origin_turn_id) VALUES (?, ?, ?)",
-          session.session_id,
-          input.startedBy.sessionId,
-          input.startedBy.turnId,
-        );
-      }
-      record(session.session_id);
-      const first = this.insertTurn(session.session_id, session.host_id, session.box_id, { prompt: start.prompt }, now);
-      if (placement.kind === "Waiting") {
-        this.ctx.storage.sql.exec("DELETE FROM deferred_offers WHERE turn_id = ?", first.turn_id);
-        this.ctx.storage.sql.exec(
-          "INSERT INTO turn_capacity_waits (turn_id, created_at) VALUES (?, ?)",
-          first.turn_id,
-          now,
-        );
-      }
-      return first;
+      if (claim !== undefined && !claim()) return null;
+      return this.insertStart(session, newId(), start, () => record(session.session_id));
     });
-    if (placement.kind === "Placed") await this.offerAfter(tenantId, session, turn, placement.evict);
-    if (placement.kind === "Waiting") {
-      await this.timers(tenantId, session.session_id, {
-        Total: { turnId: turn.turn_id, at: now + settingsOf(this.env).turnTotalBudgetSeconds * 1000 },
-      });
-    }
+    if (turn === null) return { kind: "NotFound" };
+    await this.offerAfter(tenantId, session, turn, placement.evict);
     return {
       kind: "Started",
-      started: { session: this.presentSession(tenantId, session.session_id), turn: toTurn(tenantId, turn) },
+      started: {
+        session: this.presentSession(tenantId, session.session_id),
+        turn: toTurn(tenantId, turn, null, NONE_STALE),
+      },
     };
+  }
+
+  private async queueStart(
+    tenantId: string,
+    input: NewSession,
+    issue: IssueOfSession | null,
+    now: number,
+  ): Promise<SessionStarted<StartedSession>> {
+    const admitted = await this.admitStart(tenantId, input, now);
+    if (admitted.kind !== "Admitted") return admitted;
+    const queued: QueuedStart = { ...admitted.start, boxId: newId(), issue };
+    const sessionId = newId();
+    const turnId = newId();
+    this.ctx.storage.sql.exec(
+      "INSERT INTO queued_starts (session_id, turn_id, input, box_disk_mib, created_at) VALUES (?, ?, ?, ?, ?)",
+      sessionId,
+      turnId,
+      JSON.stringify(queued),
+      queued.box.boxDiskMib,
+      now,
+    );
+    const { hosts, usages } = admitted;
+    await this.offerHeld(tenantId, null, { reads: { hosts, usages, held: this.heldBoxes() }, refused: new Set() });
+    const placed = this.turnRow(turnId);
+    if (placed !== null) {
+      return {
+        kind: "Started",
+        started: {
+          session: this.presentSession(tenantId, sessionId),
+          turn: toTurn(tenantId, placed, null, NONE_STALE),
+        },
+      };
+    }
+    await this.wakeDiskShort(tenantId, [queued.box.boxDiskMib]);
+    const session = this.presentSession(tenantId, sessionId);
+    return { kind: "Started", started: { session, turn: session.lastTurn } };
+  }
+
+  private recordIssue(sessionId: string, issue: IssueOfSession | null): void {
+    if (issue === null) return;
+    this.ctx.storage.sql.exec(
+      "INSERT INTO session_issues (session_id, issue_number, title, html_url, branch) VALUES (?, ?, ?, ?, ?)",
+      sessionId,
+      issue.issueNumber,
+      issue.title,
+      issue.htmlUrl,
+      issue.branch,
+    );
+  }
+
+  private insertStart(session: SessionRow, turnId: string, start: AdmittedStart, record: () => void): TurnRow {
+    const { input, tags } = start;
+    this.insertNamedSession(session);
+    if (input.start.spineItem !== undefined) {
+      durableDb(this.ctx.storage, tenantSchema)
+        .insert(tenantSchema.sessionSpineItems)
+        .values({ sessionId: session.session_id, spineItem: input.start.spineItem })
+        .run();
+    }
+    copyPersonaConnectors(this.ctx.storage.sql, session.session_id, session.persona_id);
+    this.ctx.storage.sql.exec(
+      "INSERT INTO session_box_memory (session_id, box_memory_mib) VALUES (?, ?)",
+      session.session_id,
+      session.box_memory_mib,
+    );
+    this.ctx.storage.sql.exec(
+      "INSERT INTO session_box_retention (session_id, box_retention) VALUES (?, ?)",
+      session.session_id,
+      session.box_retention,
+    );
+    this.writeTags(session.session_id, tags);
+    if (input.startedBy.kind === "Turn") {
+      this.recordProgress(input.startedBy.sessionId);
+      this.ctx.storage.sql.exec(
+        "INSERT INTO session_origins (session_id, origin_session_id, origin_turn_id) VALUES (?, ?, ?)",
+        session.session_id,
+        input.startedBy.sessionId,
+        input.startedBy.turnId,
+      );
+    }
+    record();
+    return this.newTurn(
+      session,
+      session.host_id,
+      session.box_id,
+      { prompt: input.start.prompt },
+      session.created_at,
+      undefined,
+      turnId,
+    );
+  }
+
+  private dropQueuedStart<K extends "Stopping" | "Archived">(
+    tenantId: string,
+    sessionId: string,
+    kind: K,
+    now: number,
+  ): { kind: K; session: Session } | { kind: "NotFound" } {
+    const queued = this.queuedRead(tenantId, sessionId);
+    if (queued === null) return { kind: "NotFound" };
+    const verb = kind === "Stopping" ? "stopped" : "archived";
+    const detail = `the session was ${verb} while the turn waited for a box, so the turn never ran`;
+    this.ctx.storage.transactionSync(() => {
+      for (const turn of queued.turns) {
+        if (turn.state === "Offered") this.appendTurnFailed(sessionId, turn.turnId, "Cancelled", detail, now);
+      }
+      this.appendEvent({ event: kind === "Stopping" ? "SessionStopped" : "SessionArchived", sessionId }, now);
+      this.ctx.storage.sql.exec("DELETE FROM queued_starts WHERE session_id = ?", sessionId);
+    });
+    return { kind, session: queued.session };
+  }
+
+  private queuedSends(sessionId: string): QueuedSendRow[] {
+    return this.ctx.storage.sql
+      .exec<QueuedSendRow>(
+        "SELECT turn_id, send, caller, created_at FROM queued_start_sends WHERE session_id = ? ORDER BY created_at, rowid",
+        sessionId,
+      )
+      .toArray();
+  }
+
+  private queuedTurn(tenantId: string, turnId: string): Turn | null {
+    const [owner] = this.ctx.storage.sql
+      .exec<{ session_id: string }>(
+        "SELECT session_id FROM queued_starts WHERE turn_id = ?1 UNION ALL SELECT session_id FROM queued_start_sends WHERE turn_id = ?1",
+        turnId,
+      )
+      .toArray();
+    if (owner === undefined) return null;
+    return this.queuedRead(tenantId, owner.session_id)?.turns.find((turn) => turn.turnId === turnId) ?? null;
+  }
+
+  private queuedRead(tenantId: string, sessionId: string): QueuedRead | null {
+    const [row] = this.ctx.storage.sql
+      .exec<QueuedStartView>(
+        `SELECT session_id, turn_id, input, created_at, failure_reason, failure_detail, failed_at
+        FROM queued_starts WHERE session_id = ?`,
+        sessionId,
+      )
+      .toArray();
+    if (row === undefined) return null;
+    const { input, tags, boxRetention, boxId, issue }: QueuedStart = JSON.parse(row.input);
+    const queuedTurn = (turnId: string, { prompt, goal }: TurnSend, createdAt: number): Turn =>
+      TurnSchema.parse({
+        turnId,
+        tenantId,
+        sessionId,
+        boxId,
+        prompt,
+        ...(goal === undefined ? {} : { goal }),
+        lineCount: 0,
+        createdAt,
+        updatedAt: createdAt,
+        ...(row.failed_at === null
+          ? { state: "Offered" }
+          : { state: "Failed", reason: row.failure_reason, detail: row.failure_detail, failedAt: row.failed_at }),
+      });
+    const first = queuedTurn(row.turn_id, { prompt: input.start.prompt }, row.created_at);
+    const sends = this.queuedSends(sessionId).map((send) =>
+      queuedTurn(send.turn_id, JSON.parse(send.send), send.created_at),
+    );
+    const lastTurn = sends.at(-1) ?? first;
+    const session = SessionSchema.parse({
+      sessionId,
+      tenantId,
+      principalId: input.principalId,
+      startedBy: input.startedBy,
+      tags: [...tags].sort(),
+      personaId: input.start.personaId,
+      repository: input.start.repository,
+      origin: issue === null ? { kind: "Prompt" } : { kind: "Issue", ...issue },
+      harness: input.harness,
+      harnessVersion: input.harnessVersion,
+      model: input.start.model,
+      boxRetention,
+      state: "Queued",
+      lastTurnId: lastTurn.turnId,
+      lastTurnState: lastTurn.state,
+      lastTurnAt: iso(lastTurn.createdAt),
+      lastTurn,
+      createdAt: row.created_at,
+      updatedAt: lastTurn.createdAt,
+    });
+    return { session, turns: [first, ...sends] };
+  }
+
+  private insertNamedSession(session: SessionRow): void {
+    for (let draw = 0; draw < SESSION_NAME_DRAWS; draw++) {
+      if (this.insertSession(session, drawSessionName()) > 0) return;
+    }
+    this.insertSession(session, null);
+  }
+
+  private insertSession(session: SessionRow, name: string | null): number {
+    return this.ctx.storage.sql.exec(
+      `INSERT INTO sessions (session_id, name, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state, last_line_seq, endpoint, box_disk_mib, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (name) WHERE state != 'Archived' DO NOTHING`,
+      session.session_id,
+      name,
+      session.principal_id,
+      session.host_id,
+      session.box_id,
+      session.persona_id,
+      session.repository,
+      session.harness,
+      session.harness_version,
+      session.model,
+      session.state,
+      session.last_line_seq,
+      session.endpoint,
+      session.box_disk_mib,
+      session.created_at,
+      session.updated_at,
+    ).rowsWritten;
+  }
+
+  private recordProgress(sessionId: string): void {
+    durableDb(this.ctx.storage, {}).run(query`UPDATE subscriptions SET start_refusals_in_a_row = 0
+      WHERE session_id = ${sessionId} AND start_refusals_in_a_row > 0`);
+  }
+
+  private claimed(sessionId: string, claim: Claim | null): SendRefusal | null {
+    if (claim === null) return null;
+    const state = this.sessionRow(sessionId)?.state;
+    if (state === "Archived" || state === "Failed" || state === "Stopping") return { kind: state };
+    return claim();
+  }
+
+  private committed(
+    sessionId: string,
+    claim: Claim | null,
+    commit: () => TurnRow | SendRefusal,
+  ): TurnRow | SendRefusal {
+    return this.ctx.storage.transactionSync(() => this.claimed(sessionId, claim) ?? commit());
+  }
+
+  private sendWaiting(
+    tenantId: string,
+    session: SessionRow,
+    send: TurnSend,
+    caller: TenantInput<"sendTurn">["caller"],
+    now: number,
+    claim: Claim | null,
+  ): Sent {
+    const turn = this.committed(session.session_id, claim, () => {
+      if (caller.kind === "Turn") this.recordProgress(caller.sessionId);
+      return this.newTurn(session, session.host_id, session.box_id, send, now, caller);
+    });
+    if ("kind" in turn) return turn;
+    return { kind: "Sent", turn: toTurn(tenantId, turn, null, NONE_STALE) };
+  }
+
+  private sendQueued(
+    tenantId: string,
+    sessionId: string,
+    send: TurnSend,
+    caller: TenantInput<"sendTurn">["caller"],
+    now: number,
+    claim: Claim | null,
+  ): Sent {
+    const turnId = newId();
+    const refused = this.ctx.storage.transactionSync(() => {
+      const refusal = this.claimed(sessionId, claim);
+      if (refusal !== null) return refusal;
+      if (caller.kind === "Turn") this.recordProgress(caller.sessionId);
+      this.ctx.storage.sql.exec(
+        "INSERT INTO queued_start_sends (turn_id, session_id, send, caller, created_at) VALUES (?, ?, ?, ?, ?)",
+        turnId,
+        sessionId,
+        JSON.stringify(send),
+        JSON.stringify(caller),
+        now,
+      );
+      return null;
+    });
+    if (refused !== null) return refused;
+    const turn = this.queuedTurn(tenantId, turnId);
+    if (turn === null) throw new Error(`turn ${turnId} vanished while it was sent to queued start ${sessionId}`);
+    return { kind: "Sent", turn };
   }
 
   protected async sendTurn(
     tenantId: string,
     sessionId: string,
     send: TurnSend,
+    caller: TenantInput<"sendTurn">["caller"],
     hosts: HostRecord[],
     now: number,
+    claim: Claim | null = null,
+    onRefused: SendRefusedBy = () => undefined,
   ): Promise<Sent> {
-    const session = this.sessionRow(sessionId);
+    const draining = await deployDraining(this.env.RELEASES);
+    const placed = this.sessionRow(sessionId);
+    const session = placed ?? this.queuedStartRow("session_id", sessionId)?.session ?? null;
     if (session === null) return { kind: "NotFound" };
     if (session.state === "Archived") return { kind: "Archived" };
-    if (session.state === "Stopping" && !this.releasing(sessionId)) return { kind: "Stopping" };
+    if (session.state === "Stopping") return { kind: "Stopping" };
     if (session.state === "Failed") return { kind: "Failed" };
-    const refusal = this.refusedCredential(session, now);
-    if (refusal !== null) return { kind: "CredentialRefused", personaId: session.persona_id, refusal };
-    const uses = sessionConnectorUses(this.ctx.storage.sql, sessionId);
+    const union = this.secretUnionKeys(this.personaSecretSets(session.persona_id));
+    if (union.kind === "SecretSetUnionRefused") return union;
+    if (union.kind === "Unreadable") throw new Error(unreadableSecretSet("turns.send", union).detail);
+    const entry = catalogEntry(session.harness, session.harness_version);
+    if (entry === undefined) throw new Error(`${session.harness} ${session.harness_version} left the harness catalog`);
+    const credential = harnessCredentialOf(entry, union.members, session.model, now);
+    if (credential?.kind === "Expired") {
+      return {
+        kind: "CredentialRefused",
+        personaId: session.persona_id,
+        refusal: credential,
+      };
+    }
+    const uses =
+      placed === null
+        ? personaConnectorUses(this.ctx.storage.sql, session.persona_id)
+        : sessionConnectorUses(this.ctx.storage.sql, sessionId);
     const unusable = uses.filter((use) => !use.usable).map((use) => use.name);
     if (unusable.length > 0) return { kind: "ConnectorDisconnected", names: unusable };
-    if (await deployDraining(this.env.RELEASES)) return { kind: "Draining" };
-    if (this.inFlightTurn(sessionId) !== null) return this.waitForSession(tenantId, session, send, now);
-    if (session.state === "Stopping") return this.queueTurn(tenantId, session, send, now);
-    const connectors = uses.length > 0 || this.tumpelMcp(sessionId);
-    const speaks = !connectors || this.channelProtocol(session.host_id) >= CONNECTORS_VERSION;
-    const online = speaks && hosts.some((host) => host.hostId === session.host_id && host.state === "Online");
-    const backBy = hosts.some((host) => host.hostId === session.host_id && host.state === "Offline")
-      ? restartDeadline(this.ctx.storage.sql, session.host_id, settingsOf(this.env).heartbeatDeadlineSeconds * 1000)
-      : null;
-    if ((online && session.state !== "Stopped") || (!online && backBy !== null && backBy > now)) {
-      const boxId = session.state === "Stopped" ? crypto.randomUUID() : session.box_id;
-      const turn = this.runTurn(session, session.host_id, boxId, send, now);
+    if (draining) return { kind: "Draining" };
+    if (placed === null) return this.sendQueued(tenantId, sessionId, send, caller, now, claim);
+    if (this.inFlightTurns(sessionId).length > 0) return this.sendWaiting(tenantId, session, send, caller, now, claim);
+    const home = hosts.find((host) => host.hostId === session.host_id && host.state !== "Revoked");
+    const online = home !== undefined && !this.becamePresent(this.hostHeadroom(session.host_id));
+    if (online && session.state !== "Stopped") {
+      if (this.underPressure(session.host_id)) {
+        const [usage] = this.hostUsageWithout(tenantId, null, session.host_id);
+        if (usage === undefined) throw new Error(`host ${session.host_id} is under pressure with no report`);
+        const pressed: Extract<Sent, { kind: "Unplaced" }> = {
+          kind: "Unplaced",
+          hosts: [{ kind: "Unplaceable", host: home, reason: "UnderPressure", usage }],
+        };
+        onRefused({ hostId: session.host_id }, session, pressed);
+        return pressed;
+      }
+      const boxId = session.state === "Stopped" ? newId() : session.box_id;
+      const turn = this.runTurn(session, session.host_id, boxId, send, caller, now, claim);
+      if ("kind" in turn) return turn;
       await this.offer(tenantId, { ...session, box_id: boxId }, turn);
-      return { kind: "Sent", turn: toTurn(tenantId, turn) };
+      return { kind: "Sent", turn: toTurn(tenantId, turn, null, NONE_STALE) };
     }
     const missingTurnIds = session.state === "Stopped" ? [] : this.unsnapshottedTurns(sessionId);
-    if (missingTurnIds.length > 0) return { kind: "Stranded", missingTurnIds };
+    if (missingTurnIds.length > 0) {
+      const stranded: Extract<Sent, { kind: "Stranded" }> = { kind: "Stranded", missingTurnIds };
+      onRefused({ hostId: session.host_id }, session, stranded);
+      return stranded;
+    }
     const image = await this.imageAvailability(session.harness, session.harness_version, now);
     if (image.kind === "ReleaseUnreadable") return image;
-    const from = await this.hostName(tenantId, session.host_id);
+    const former = await hostOf(this.env.DB, tenantId, session.host_id);
+    const from = former === null ? "a removed host" : `host ${former.name}`;
+    const admitted = await this.hostRecords(tenantId, session.harness);
+    const usages = this.listHostUsage(tenantId);
     const place = (candidates: HostRecord[]) =>
-      placeSession(
-        candidates,
-        this.listHostUsage(tenantId),
-        image.image,
-        boxSizeOf(session),
-        connectors,
-        this.heldBoxes(),
-      );
-    const stays = online ? place(hosts.filter((host) => host.hostId === session.host_id)) : null;
-    const placement = stays?.kind === "Placed" && stays.evict.length === 0 ? stays : place(hosts);
-    if (placement.kind === "Refused") return { kind: "Unplaced", hosts: placement.hosts };
-    if (this.inFlightTurn(sessionId) !== null) return this.waitForSession(tenantId, session, send, now);
+      placeSession(candidates, usages, image.image, () => boxSizeOf(session), this.heldBoxes());
+    const stayable = admitted.filter((host) => host.hostId === session.host_id && host.state === "Online");
+    const stays = !this.staleHosts().has(session.host_id) && stayable.length > 0 ? place(stayable) : null;
+    const placement = stays?.kind === "Placed" && stays.evict.length === 0 ? stays : place(admitted);
+    const held =
+      placement.kind === "Refused" &&
+      session.state === "Stopped" &&
+      !placement.hosts.some(({ reason }) => reason === "UnderPressure") &&
+      this.fitsSomeHost(admitted, usages, image.image, boxSizeOf(session));
+    if (placement.kind === "Refused" && !held) {
+      const unplaced: Extract<Sent, { kind: "Unplaced" }> = { kind: "Unplaced", hosts: placement.hosts };
+      onRefused({ box: boxSizeOf(session), architectures: image.image.architectures }, session, unplaced);
+      return unplaced;
+    }
+    if (placement.kind === "Refused") {
+      const waiting = this.sendWaiting(tenantId, session, send, caller, now, claim);
+      if (waiting.kind === "Sent") await this.wakeDiskShort(tenantId, [session.box_disk_mib]);
+      return waiting;
+    }
+    if (this.inFlightTurns(sessionId).length > 0) return this.sendWaiting(tenantId, session, send, caller, now, claim);
     const hostId = placement.host.hostId;
-    const boxId = crypto.randomUUID();
-    this.settleSnapshotRequests(session, from, placement.host.name, iso(now));
-    const turn = this.runTurn(session, hostId, boxId, send, now);
+    const boxId = newId();
+    const turn = this.committed(sessionId, claim, () => {
+      this.settleSnapshotRequests(session, from, placement.host.name, iso(now));
+      return this.runTurn(session, hostId, boxId, send, caller, now, null);
+    });
+    if ("kind" in turn) return turn;
     await this.offerAfter(tenantId, { ...session, host_id: hostId, box_id: boxId }, turn, placement.evict);
-    await this.timers(tenantId, sessionId, { SnapshotAnswer: null });
     if (session.state !== "Stopped") {
       await this.host(session.host_id).send({ type: "BoxDiscard", sessionId, boxId: session.box_id });
     }
-    return { kind: "Sent", turn: toTurn(tenantId, turn) };
+    return { kind: "Sent", turn: toTurn(tenantId, turn, null, NONE_STALE) };
   }
 
-  private async offerElsewhere(tenantId: string, session: SessionRow, turn: TurnRow): Promise<TurnHandoff | null> {
-    return this.placeOffered(tenantId, session, turn, false, await listHosts(this.env.DB, tenantId));
+  private async offerElsewhere(tenantId: string, session: SessionRow, turn: TurnRow): Promise<void> {
+    const handoff = await this.placeElsewhere(tenantId, session, turn);
+    if (handoff === null) return;
+    await this.dispatchOffer(tenantId, turn.turn_id, handoff.hostId, handoff.offer);
   }
 
-  private async placeOffered(
-    tenantId: string,
-    session: SessionRow,
-    turn: TurnRow,
-    staying: boolean,
-    listed: readonly HostRecord[],
-  ): Promise<TurnHandoff | null> {
+  private async placeElsewhere(tenantId: string, session: SessionRow, turn: TurnRow): Promise<Handoff | null> {
     const now = Date.now();
-    const waiting = this.waitsForCapacity(turn.turn_id);
-    const stay = (): null => (waiting ? null : this.deferOffer(session, turn, now));
     const movable = this.unsnapshottedTurns(session.session_id).length === 0;
     const prebuild = this.hostPrebuild(session.session_id) !== null;
-    const hosts = listed.filter(
-      (host) =>
-        (host.hostId === session.host_id ? staying : movable) &&
-        (!prebuild || host.architecture === PREBUILD_ARCHITECTURE),
-    );
     const image = await this.imageAvailability(session.harness, session.harness_version, now);
-    if (image.kind === "ReleaseUnreadable") return stay();
-    const usages = this.listHostUsage(tenantId).map((usage) =>
-      !waiting && usage.hostId === session.host_id ? { ...usage, boxesRunning: usage.boxesRunning - 1 } : usage,
+    if (image.kind === "ReleaseUnreadable") {
+      await this.failTurn(tenantId, turn.turn_id, "ImageNotReleased", image.detail, iso(now));
+      return null;
+    }
+    const from = `host ${await this.hostName(tenantId, session.host_id)}`;
+    const hosts = (await this.hostRecords(tenantId, session.harness)).filter(
+      (host) =>
+        host.hostId !== session.host_id && movable && (!prebuild || host.architecture === PREBUILD_ARCHITECTURE),
     );
+    const usages = this.listHostUsage(tenantId);
     const placement = placeSession(
       hosts,
       usages,
       image.image,
-      boxSizeOf(session),
-      this.usesConnectors(session.session_id),
+      () => boxSizeOf(session),
       this.heldBoxes().filter((each) => each.sessionId !== session.session_id),
     );
-    if (placement.kind === "Refused") return stay();
-    if (placement.host.hostId === session.host_id) {
-      if (placement.evict.length > 0) return this.evictFirst(tenantId, session, turn, placement.evict);
-      return { type: "TurnHandoff", hostId: session.host_id, offer: await this.armOffer(tenantId, session, turn) };
+    if (this.holdsTurn(session, turn.turn_id, placement, hosts, usages, image.image, now)) {
+      await this.wakeDiskShort(tenantId, [session.box_disk_mib]);
+      return null;
     }
-    const from = await this.hostName(tenantId, session.host_id);
+    if (placement.kind === "Refused") {
+      const healthy = !degradedOnly(placement.hosts);
+      const reasons = placement.hosts.map(why).join(", ");
+      const detail = healthy
+        ? `no host of your tenant has room for the turn: ${reasons}; ${refusedAction(placement.hosts, "send the turn again")}`
+        : `no host of your tenant is healthy enough to take the turn: ${reasons}`;
+      await this.failTurn(tenantId, turn.turn_id, healthy ? "PoolExhausted" : "HostDegraded", detail, iso(now));
+      return null;
+    }
     const hostId = placement.host.hostId;
-    const boxId = crypto.randomUUID();
+    const boxId = newId();
     this.settleSnapshotRequests(session, from, placement.host.name, iso(now));
     const sql = this.ctx.storage.sql;
     this.ctx.storage.transactionSync(() => {
@@ -2169,89 +3606,29 @@ export abstract class TenantSessions extends DurableObject<Env> {
         turn.turn_id,
       );
     });
-    await this.timers(tenantId, session.session_id, { SnapshotAnswer: null });
     const moved = { ...session, host_id: hostId, box_id: boxId };
     if (placement.evict.length > 0) return this.evictFirst(tenantId, moved, turn, placement.evict);
     const offer = await this.armOffer(tenantId, moved, turn);
-    return { type: "TurnHandoff", hostId, offer };
+    if (offer === null) return null;
+    return { hostId, offer };
   }
 
   private async evictFirst(tenantId: string, session: SessionRow, turn: TurnRow, victims: HeldBox[]): Promise<null> {
-    this.offerSent(turn.turn_id);
     await this.offerAfter(tenantId, session, turn, victims);
     return null;
   }
 
-  private waitsForCapacity(turnId: string): boolean {
-    return (
-      this.ctx.storage.sql.exec("SELECT 1 FROM turn_capacity_waits WHERE turn_id = ?", turnId).toArray().length > 0
-    );
-  }
-
-  private capacityWaitCount(): number {
-    return this.ctx.storage.sql.exec<{ waits: number }>("SELECT COUNT(*) AS waits FROM turn_capacity_waits").one()
-      .waits;
-  }
-
-  private deferOffer(session: SessionRow, turn: TurnRow, now: number): null {
-    this.ctx.storage.sql.exec(
-      "INSERT INTO deferred_offers (turn_id, host_id, created_at) VALUES (?, ?, ?) ON CONFLICT (turn_id) DO UPDATE SET host_id = excluded.host_id",
-      turn.turn_id,
-      session.host_id,
-      now,
-    );
-    return null;
-  }
-
-  protected async deferredOffers(tenantId: string, hostId: string): Promise<TurnHandoff[]> {
-    const sql = this.ctx.storage.sql;
-    const pending = (query: string, ...bindings: string[]): string[] =>
-      sql
-        .exec<{ turn_id: string }>(query, ...bindings)
-        .toArray()
-        .map((row) => row.turn_id);
-    const deferred = pending("SELECT turn_id FROM deferred_offers WHERE host_id = ? ORDER BY created_at", hostId);
-    const waits = pending("SELECT turn_id FROM turn_capacity_waits ORDER BY created_at");
-    if (deferred.length === 0 && waits.length === 0) return [];
-    const hosts = await listHosts(this.env.DB, tenantId);
-    const handoffs: TurnHandoff[] = [];
-    for (const turnId of deferred) {
-      const handoff = await this.offerDeferred(tenantId, turnId, hosts);
-      if (handoff !== null) handoffs.push(handoff);
-    }
-    for (const turnId of waits) {
-      const handoff = await this.offerDeferred(tenantId, turnId, hosts);
-      if (handoff !== null) handoffs.push(handoff);
-      if (handoff === null && this.waitsForCapacity(turnId)) break;
-    }
-    return handoffs;
-  }
-
-  private async offerDeferred(
-    tenantId: string,
-    turnId: string,
-    hosts: readonly HostRecord[],
-  ): Promise<TurnHandoff | null> {
-    if (this.offering.has(turnId)) return null;
-    const turn = this.turnRow(turnId);
-    const session = turn === null ? null : this.sessionRow(turn.session_id);
-    if (turn === null || session === null || turn.state !== "Offered") {
-      this.offerSent(turnId);
-      return null;
-    }
-    this.offering.add(turnId);
-    try {
-      if (session.state !== "Stopped") return await this.placeOffered(tenantId, session, turn, true, hosts);
-      await this.runQueued(tenantId, turnId);
-      return null;
-    } finally {
-      this.offering.delete(turnId);
-    }
-  }
-
-  private runTurn(session: SessionRow, hostId: string, boxId: string, send: TurnSend, now: number): TurnRow {
-    return this.ctx.storage.transactionSync(() => {
-      this.ctx.storage.sql.exec("DELETE FROM box_eviction_blocks WHERE session_id = ?", session.session_id);
+  private runTurn(
+    session: SessionRow,
+    hostId: string,
+    boxId: string,
+    send: TurnSend,
+    caller: TenantInput<"sendTurn">["caller"],
+    now: number,
+    claim: Claim | null,
+  ): TurnRow | SendRefusal {
+    return this.committed(session.session_id, claim, () => {
+      if (caller.kind === "Turn") this.recordProgress(caller.sessionId);
       this.ctx.storage.sql.exec(
         "UPDATE sessions SET state = 'Running', host_id = ?, box_id = ?, updated_at = ? WHERE session_id = ?",
         hostId,
@@ -2259,7 +3636,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         now,
         session.session_id,
       );
-      return this.insertTurn(session.session_id, hostId, boxId, send, now);
+      return this.newTurn(session, hostId, boxId, send, now, caller);
     });
   }
 
@@ -2268,8 +3645,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const ended = turn !== null && turn.state !== "Running" && turn.state !== "Offered";
     return this.ctx.storage.sql
       .exec<{ steer_id: string; prompt: string; created_at: number; delivered: number }>(
-        `SELECT s.steer_id, s.prompt, s.created_at, d.steer_id IS NOT NULL AS delivered FROM steers AS s
-        LEFT JOIN steer_deliveries AS d ON d.steer_id = s.steer_id WHERE s.turn_id = ? ORDER BY s.created_at, s.steer_id`,
+        "SELECT steer_id, prompt, created_at, delivered FROM steers WHERE turn_id = ? ORDER BY created_at, steer_id",
         turnId,
       )
       .toArray()
@@ -2279,16 +3655,29 @@ export abstract class TenantSessions extends DurableObject<Env> {
       });
   }
 
-  protected steerTurn(tenantId: string, turnId: string, prompt: string, now: number): SteerSent {
+  protected async steerTurn(tenantId: string, turnId: string, prompt: string, now: number): Promise<SteerSent> {
     const turn = this.getTurn(tenantId, turnId);
     if (turn === null) return { kind: "NotFound" };
     if (turn.state !== "Running") return { kind: "NotRunning", state: turn.state };
     const sql = this.ctx.storage.sql;
-    const [inbox] = sql.exec("SELECT 1 FROM turn_steer_inboxes WHERE turn_id = ?", turnId).toArray();
-    if (inbox === undefined) return { kind: "Unsupported" };
-    const steerId = crypto.randomUUID();
+    const session = this.sessionRow(turn.sessionId);
+    if (session === null) throw new Error(`turn ${turnId} has no session ${turn.sessionId}`);
+    if (session.harness !== "ClaudeCode") return { kind: "Unsupported" };
+    if (this.hostPrebuild(session.session_id) !== null) return { kind: "Unsupported" };
+    const [held] = sql
+      .exec<{ digest: string }>(
+        "SELECT digest FROM persona_files WHERE persona_id = ? AND path = ?",
+        session.persona_id,
+        STEER_SETTINGS_PATH,
+      )
+      .toArray();
+    if ((await this.mergedSteerSettings(tenantId, session, held?.digest ?? null)) === null) {
+      return { kind: "Unsupported" };
+    }
+    if (this.turnRow(turnId)?.state !== "Running") return { kind: "NotRunning", state: turn.state };
+    const steerId = newId();
     sql.exec(
-      "INSERT INTO steers (steer_id, turn_id, prompt, created_at) VALUES (?, ?, ?, ?)",
+      "INSERT INTO steers (steer_id, turn_id, prompt, created_at, delivered) VALUES (?, ?, ?, ?, 0)",
       steerId,
       turnId,
       prompt,
@@ -2301,48 +3690,46 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return this.getTurn(tenantId, turnId) === null ? null : this.steerRows(turnId);
   }
 
-  protected takeSteers(turnId: string, now: number): SteersTaken {
+  protected takeSteers(turnId: string): SteersTaken {
     return this.ctx.storage.transactionSync(() => {
       if (this.turnRow(turnId)?.state !== "Running") return { kind: "Closed" };
       const pending = this.steerRows(turnId).filter((steer) => steer.state === "Pending");
       for (const steer of pending) {
-        this.ctx.storage.sql.exec(
-          "INSERT INTO steer_deliveries (steer_id, delivered_at) VALUES (?, ?)",
-          steer.steerId,
-          now,
-        );
+        this.ctx.storage.sql.exec("UPDATE steers SET delivered = 1 WHERE steer_id = ?", steer.steerId);
       }
       return { kind: "Taken", prompts: pending.map((steer) => steer.prompt) };
     });
+  }
+
+  private async mergedSteerSettings(
+    tenantId: string,
+    session: SessionRow,
+    digest: string | null,
+  ): Promise<string | null> {
+    const blob = digest === null ? null : await this.env.STORE.get(personaFileKey(tenantId, digest));
+    if (digest !== null && blob === null) {
+      throw new Error(
+        `persona file ${STEER_SETTINGS_PATH} of session ${session.session_id} is gone from object storage`,
+      );
+    }
+    return steerSettings(blob === null ? null : await blob.text());
   }
 
   private async steerInbox(
     tenantId: string,
     session: SessionRow,
     turnId: string,
-    hostId: string,
     personaFiles: PersonaFileDownload[],
     turnKey: CryptoKey,
     seconds: number,
     now: number,
   ): Promise<{ connector: DispatchConnector; personaFiles: PersonaFileDownload[] } | null> {
-    if (session.harness !== "ClaudeCode" || this.channelProtocol(hostId) < CONNECTORS_VERSION) return null;
+    if (session.harness !== "ClaudeCode") return null;
     const held = personaFiles.find((file) => file.path === STEER_SETTINGS_PATH);
-    const blob = held === undefined ? null : await this.env.STORE.get(personaFileKey(tenantId, held.digest));
-    if (held !== undefined && blob === null) {
-      throw new Error(
-        `persona file ${STEER_SETTINGS_PATH} of session ${session.session_id} is gone from object storage`,
-      );
-    }
-    const merged = steerSettings(blob === null ? null : await blob.text());
+    const merged = await this.mergedSteerSettings(tenantId, session, held?.digest ?? null);
     if (merged === null) return null;
     const bytes = new Uint8Array(new TextEncoder().encode(merged));
     const digest = await sha256Hex(bytes);
-    this.ctx.storage.sql.exec(
-      "INSERT OR IGNORE INTO turn_steer_inboxes (turn_id, created_at) VALUES (?, ?)",
-      turnId,
-      now,
-    );
     await this.env.STORE.put(personaFileKey(tenantId, digest), bytes);
     const signer = signerOf(
       this.env,
@@ -2372,13 +3759,28 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected cancelTurn(tenantId: string, turnId: string, cancelledBy: string, now: number): CancelTurn {
     return this.ctx.storage.transactionSync(() => {
       const turn = this.getTurn(tenantId, turnId);
-      if (turn === null) return { kind: "NotFound" };
+      if (turn === null) return this.cancelQueued(tenantId, turnId, cancelledBy, now);
       if (!this.waitingTurns(turn.sessionId).includes(turnId)) return { kind: "NotWaiting", state: turn.state };
       this.cancelWaiting(turn.sessionId, turnId, "Cancelled", `${cancelledBy} cancelled the turn while it waited`, now);
       const cancelled = this.getTurn(tenantId, turnId);
       if (cancelled === null) throw new Error(`turn ${turnId} vanished while it was cancelled`);
       return { kind: "Cancelled", turn: cancelled };
     });
+  }
+
+  private cancelQueued(tenantId: string, turnId: string, cancelledBy: string, now: number): CancelTurn {
+    const turn = this.queuedTurn(tenantId, turnId);
+    if (turn === null) return { kind: "NotFound" };
+    if (turn.state !== "Offered") return { kind: "NotWaiting", state: turn.state };
+    const detail = `${cancelledBy} cancelled the turn while it waited`;
+    const queued = this.queuedRead(tenantId, turn.sessionId);
+    if (queued === null) throw new Error(`queued start ${turn.sessionId} vanished while turn ${turnId} was cancelled`);
+    const ended = queued.turns[0]?.turnId === turnId ? queued.turns : [turn];
+    for (const each of ended) this.appendTurnFailed(each.sessionId, each.turnId, "Cancelled", detail, now);
+    this.ctx.storage.sql.exec("DELETE FROM queued_starts WHERE turn_id = ?", turnId);
+    this.ctx.storage.sql.exec("DELETE FROM queued_start_sends WHERE turn_id = ?", turnId);
+    const cancelled = { ...turn, state: "Failed", reason: "Cancelled", detail, failedAt: iso(now), updatedAt: now };
+    return { kind: "Cancelled", turn: TurnSchema.parse(cancelled) };
   }
 
   protected async stopSession(
@@ -2388,19 +3790,41 @@ export abstract class TenantSessions extends DurableObject<Env> {
     now: number,
   ): Promise<Stop> {
     const session = this.sessionRow(sessionId);
-    if (session === null) return { kind: "NotFound" };
+    if (session === null) return this.dropQueuedStart(tenantId, sessionId, "Stopping", now);
     if (session.state === "Archived") return { kind: "Archived" };
-    if (session.state === "Stopping" || session.state === "Stopped" || session.state === "Failed") {
+    if (session.state === "Stopping") {
+      cancelResend(this.ctx.storage, sessionId);
+      const latest = this.latestTurn(sessionId, null);
+      if (latest === null) throw new Error(`session ${sessionId} has no turn, though a start always offers one`);
+      const pending = this.ctx.storage.sql
+        .exec<SnapshotRequestRow & { created_at: number }>(
+          "SELECT snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key, created_at FROM snapshot_requests WHERE session_id = ?",
+          sessionId,
+        )
+        .toArray();
+      const expired = pending.filter((request) => this.uploadSecondsLeft(request.created_at, now) < 1);
+      for (const { created_at: _, ...request } of expired) {
+        const detail = `the host had not answered snapshot ${request.snapshot_id} when its upload URLs expired, so stopping the session again gave it up`;
+        this.recordSnapshotFailure(request, "NotAnswered", detail, iso(now));
+      }
+      await this.stopBox(tenantId, session, latest);
       return { kind: "Stopping", session: this.presentSession(tenantId, sessionId) };
     }
-    const running = this.inFlightTurn(sessionId);
+    if (session.state === "Stopped" || session.state === "Failed") {
+      const held = session.state === "Stopped" ? this.waitingTurns(sessionId) : [];
+      if (held[0] !== undefined && cancelledBy === null) return { kind: "InFlight", turnId: held[0] };
+      cancelResend(this.ctx.storage, sessionId);
+      const detail = `${cancelledBy} stopped the session and cancelled the turn while it waited for a box`;
+      this.ctx.storage.transactionSync(() => {
+        for (const turnId of held) this.cancelWaiting(sessionId, turnId, "Cancelled", detail, now);
+      });
+      return { kind: "Stopping", session: this.presentSession(tenantId, sessionId) };
+    }
+    const running = this.inFlightTurns(sessionId)[0]?.turn_id ?? null;
     if (running !== null) {
       if (cancelledBy === null) return { kind: "InFlight", turnId: running };
       const turn = this.turnRow(running);
       if (turn === null) throw new Error(`turn ${running} is in flight but has no row`);
-      if (turn.state === "Running" && this.channelProtocol(session.host_id) < TURN_CANCEL_VERSION) {
-        return { kind: "CancelUnspoken", turnId: running, host: await this.hostName(tenantId, session.host_id) };
-      }
       const waited = `${cancelledBy} stopped the session and cancelled the turn while it waited for turn ${running}`;
       this.ctx.storage.transactionSync(() => {
         for (const turnId of this.waitingTurns(sessionId))
@@ -2408,83 +3832,80 @@ export abstract class TenantSessions extends DurableObject<Env> {
       });
       const detail = `${cancelledBy} stopped the session and cancelled the turn while it was ${turn.state}`;
       await this.failTurn(tenantId, running, "Cancelled", detail, iso(now), "Stopping");
-      if (turn.state === "Running") await this.host(session.host_id).send({ type: "TurnCancel", turnId: running });
+      if (turn.state === "Running") {
+        await this.host(session.host_id).send({ type: "TurnCancel", turnId: running });
+      }
     }
     const latest = this.latestTurn(sessionId, null);
     if (latest === null) throw new Error(`session ${sessionId} has no turn, though a start always offers one`);
     this.setSessionState(sessionId, "Stopping", now);
-    await this.timers(tenantId, sessionId, { Snapshot: null });
+    cancelResend(this.ctx.storage, sessionId);
     const stopping = { ...session, state: "Stopping", updated_at: now };
-    await this.snapshotOrTeardown(tenantId, stopping, latest);
+    await this.stopBox(tenantId, stopping, latest);
     return { kind: "Stopping", session: this.presentSession(tenantId, sessionId) };
-  }
-
-  private channelProtocol(hostId: string): number {
-    const [row] = this.ctx.storage.sql
-      .exec<{ channel_protocol: number }>("SELECT channel_protocol FROM host_usage WHERE host_id = ?", hostId)
-      .toArray();
-    if (row === undefined) throw new Error(`host ${hostId} runs a turn but never said hello`);
-    return row.channel_protocol;
   }
 
   protected async archiveSession(tenantId: string, sessionId: string, now: number): Promise<Archive> {
     const session = this.sessionRow(sessionId);
-    if (session === null) return { kind: "NotFound" };
+    if (session === null) return this.dropQueuedStart(tenantId, sessionId, "Archived", now);
     if (!["Idle", "Stopped", "Failed", "Archived"].includes(session.state)) {
-      return { kind: "NotStopped", state: SessionSchema.shape.state.parse(session.state) };
+      return { kind: "NotStopped", state: SessionStateSchema.parse(session.state) };
     }
     const sql = this.ctx.storage.sql;
+    const detail = "the session was archived while the turn waited for a box, so the turn never ran";
+    for (const turnId of this.waitingTurns(sessionId)) this.cancelWaiting(sessionId, turnId, "Cancelled", detail, now);
     if (session.state !== "Archived") this.setSessionState(sessionId, "Archived", now);
-    await this.timers(tenantId, sessionId, {
-      FirstLine: null,
-      Total: null,
-      Snapshot: null,
-      SnapshotAnswer: null,
-      Teardown: null,
-      TeardownAnswer: null,
-      HostOffline: null,
-    });
+    cancelResend(this.ctx.storage, sessionId);
     if (session.state === "Idle") {
       await this.host(session.host_id).send({ type: "BoxDiscard", sessionId, boxId: session.box_id });
     }
     const [restoring] = sql
       .exec(
         `SELECT 1 FROM prebuild_sessions JOIN session_prebuild_layers AS consumer USING (prebuild_id)
-        JOIN turns ON turns.session_id = consumer.session_id
-        WHERE prebuild_sessions.session_id = ? AND turns.state IN (SELECT value FROM json_each(?))
-          AND NOT EXISTS (SELECT 1 FROM snapshots WHERE snapshots.session_id = consumer.session_id) LIMIT 1`,
+        JOIN sessions ON sessions.session_id = consumer.session_id
+        WHERE prebuild_sessions.session_id = ?
+          AND NOT EXISTS (SELECT 1 FROM snapshots WHERE snapshots.session_id = consumer.session_id)
+          AND (sessions.state = 'Idle'
+            OR EXISTS (SELECT 1 FROM snapshot_requests WHERE snapshot_requests.session_id = consumer.session_id)
+            OR EXISTS (SELECT 1 FROM turns WHERE turns.session_id = consumer.session_id
+              AND turns.state IN (SELECT value FROM json_each(?)))) LIMIT 1`,
         sessionId,
         JSON.stringify(IN_FLIGHT),
       )
       .toArray();
     if (restoring !== undefined) return { kind: "Archived", session: this.presentSession(tenantId, sessionId) };
-    const keys = sql
+    const unstored = sql
       .exec<{ storage_key: string }>(
-        "SELECT storage_key FROM snapshots WHERE session_id = ?1 UNION SELECT storage_key FROM snapshot_requests WHERE session_id = ?1 UNION SELECT storage_key FROM snapshot_failures WHERE session_id = ?1 AND storage_key != ''",
+        "SELECT storage_key FROM snapshot_requests WHERE session_id = ?1 UNION SELECT storage_key FROM snapshot_failures WHERE session_id = ?1 AND storage_key != ''",
         sessionId,
       )
-      .toArray()
-      .map((row) => row.storage_key);
+      .toArray();
+    const stored = this.storedSnapshots("WHERE session_id = ?", sessionId);
+    await this.deleteObjects([...(await this.objectKeys(unstored)), ...(await this.objectKeys(stored))]);
     this.ctx.storage.transactionSync(() => {
-      for (const pending of ["snapshot_packs", "snapshot_chunks"]) {
-        sql.exec(
-          `DELETE FROM ${pending} WHERE snapshot_id IN (SELECT snapshot_id FROM snapshot_requests WHERE session_id = ?1 UNION SELECT snapshot_id FROM snapshot_failures WHERE session_id = ?1)`,
-          sessionId,
-        );
-      }
-      sql.exec(
-        "DELETE FROM snapshot_manifest_chunks WHERE snapshot_id IN (SELECT snapshot_id FROM snapshots WHERE session_id = ?)",
-        sessionId,
-      );
-      sql.exec("DELETE FROM snapshots WHERE session_id = ?", sessionId);
+      this.releaseSnapshots(stored);
       sql.exec("DELETE FROM snapshot_failures WHERE session_id = ?", sessionId);
       sql.exec("DELETE FROM snapshot_requests WHERE session_id = ?", sessionId);
     });
-    for (let start = 0; start < keys.length; start += STORE_DELETE_BATCH) {
-      await this.env.STORE.delete(keys.slice(start, start + STORE_DELETE_BATCH));
-    }
-    sql.exec("DELETE FROM session_chunks WHERE session_id = ?", sessionId);
+    await this.cleanup.request(this.ctx.storage, now);
     return { kind: "Archived", session: this.presentSession(tenantId, sessionId) };
+  }
+
+  protected async archiveStoppedSession(
+    { tenantId, sessionId, stoppedEventId }: SessionArchiveMessage,
+    now: number,
+  ): Promise<void> {
+    const unused = durableDb(this.ctx.storage, {}).get(
+      query`SELECT 1 FROM sessions WHERE session_id = ${sessionId} AND state IN ('Stopped', 'Archived')
+        AND NOT EXISTS (SELECT 1 FROM event_sessions JOIN events USING (event_id)
+          WHERE event_sessions.session_id = ${sessionId} AND event_sessions.event_id > ${stoppedEventId}
+            AND json_extract(events.payload, '$.event') = 'SessionStopped')
+        AND NOT EXISTS (SELECT 1 FROM turns WHERE session_id = ${sessionId} AND state IN ('Offered', 'Running'))
+        AND NOT EXISTS (SELECT 1 FROM turn_resends WHERE session_id = ${sessionId})`,
+    );
+    if (unused === undefined) return;
+    await this.archiveSession(tenantId, sessionId, now);
+    await deleteTranscript(this.env.STORE, transcriptPrefix(tenantId, sessionId));
   }
 
   protected async deleteSession(tenantId: string, sessionId: string, now: number): Promise<SessionDeleted> {
@@ -2493,121 +3914,133 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const sql = this.ctx.storage.sql;
     const [held] = sql.exec("SELECT 1 FROM snapshots WHERE session_id = ? LIMIT 1", sessionId).toArray();
     if (held !== undefined) return { kind: "NotStopped", state: "Archived" };
-    this.ctx.storage.transactionSync(() => {
-      recordObjectCleanups(
-        sql,
-        sql
-          .exec<{ storage_key: string }>("SELECT storage_key FROM transcript_chunks WHERE session_id = ?", sessionId)
-          .toArray()
-          .map((row) => row.storage_key),
-      );
+    await deleteTranscript(this.env.STORE, transcriptPrefix(tenantId, sessionId));
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const deleted = this.ctx.storage.transactionSync(() => {
+      const gone = db
+        .delete(tenantSchema.triggers)
+        .where(
+          or(
+            inArray(
+              tenantSchema.triggers.triggerId,
+              db
+                .select({ triggerId: tenantSchema.triggerSessionTargets.triggerId })
+                .from(tenantSchema.triggerSessionTargets)
+                .where(eq(tenantSchema.triggerSessionTargets.sessionId, sessionId)),
+            ),
+            inArray(
+              tenantSchema.triggers.triggerId,
+              db
+                .select({ triggerId: tenantSchema.triggerHandovers.triggerId })
+                .from(tenantSchema.triggerHandovers)
+                .where(eq(tenantSchema.triggerHandovers.sessionId, sessionId)),
+            ),
+          ),
+        )
+        .returning({ triggerId: tenantSchema.triggers.triggerId, source: tenantSchema.triggers.source })
+        .all();
       sql.exec("DELETE FROM sessions WHERE session_id = ?", sessionId);
+      return gone;
     });
-    return { kind: "Deleted" };
+    if (deleted.length > 0) await this.armAlarm();
+    const triggerIds = deleted.filter((gone) => gone.source !== "Schedule").map((gone) => gone.triggerId);
+    return { kind: "Deleted", triggerIds };
   }
 
   private async collectSnapshots(tenantId: string, stored: SnapshotRequestRow, now: number): Promise<void> {
     const sql = this.ctx.storage.sql;
-    const older = sql
-      .exec<{ snapshot_id: string; storage_key: string }>(
-        `SELECT snapshot_id, storage_key FROM snapshots WHERE session_id = ?1 AND snapshot_seq < ?2
-        UNION ALL SELECT snapshot_id, storage_key FROM snapshot_failures WHERE session_id = ?1 AND snapshot_seq < ?2 AND storage_key != ''`,
+    const [open] = sql
+      .exec("SELECT 1 FROM snapshot_requests WHERE session_id = ? LIMIT 1", stored.session_id)
+      .toArray();
+    if (open !== undefined) return this.archiveSupersededPrebuilds(tenantId, now);
+    const failed = sql
+      .exec<{ storage_key: string }>(
+        "SELECT storage_key FROM snapshot_failures WHERE session_id = ? AND snapshot_seq < ? AND storage_key != ''",
         stored.session_id,
         stored.snapshot_seq,
       )
       .toArray();
-    this.ctx.storage.transactionSync(() => {
-      for (const { snapshot_id } of older) {
-        this.dropPlacements(snapshot_id);
-        sql.exec("DELETE FROM snapshot_manifest_chunks WHERE snapshot_id = ?", snapshot_id);
-        sql.exec("DELETE FROM snapshots WHERE snapshot_id = ?", snapshot_id);
-      }
-    });
-    const keys = older.map((row) => row.storage_key);
-    for (let start = 0; start < keys.length; start += STORE_DELETE_BATCH) {
-      await this.env.STORE.delete(keys.slice(start, start + STORE_DELETE_BATCH));
-    }
+    const older = this.storedSnapshots(
+      "WHERE session_id = ? AND snapshot_seq < ?",
+      stored.session_id,
+      stored.snapshot_seq,
+    );
+    await this.deleteObjects([...(await this.objectKeys(older)), ...(await this.objectKeys(failed))]);
+    this.ctx.storage.transactionSync(() => this.releaseSnapshots(older));
+    if (older.length + failed.length > 0) await this.cleanup.request(this.ctx.storage, now);
     await this.archiveSupersededPrebuilds(tenantId, now);
   }
 
-  private async snapshotOrTeardown(tenantId: string, session: SessionRow, latest: TurnRow): Promise<void> {
+  private releaseSnapshots(snapshots: { snapshot_id: string; storage_key: string }[]): void {
+    for (const snapshot of snapshots) {
+      this.ctx.storage.sql.exec("DELETE FROM snapshots WHERE snapshot_id = ?", snapshot.snapshot_id);
+    }
+  }
+
+  private async objectKeys(snapshots: { storage_key: string }[]): Promise<string[]> {
+    const keys = [];
+    for (const snapshot of snapshots) {
+      const parts = await draftPartObjects(this.env.STORE, snapshot.storage_key);
+      keys.push(
+        snapshot.storage_key,
+        packListKey(snapshot.storage_key),
+        draftKey(snapshot.storage_key),
+        ...parts.map(({ key }) => key),
+        indexKey(snapshot.storage_key),
+      );
+    }
+    return keys;
+  }
+
+  private async deleteObjects(keys: string[]): Promise<void> {
+    for (let start = 0; start < keys.length; start += STORE_DELETE_BATCH) {
+      await this.env.STORE.delete(keys.slice(start, start + STORE_DELETE_BATCH));
+    }
+  }
+
+  private storedSnapshots(
+    select: string,
+    ...params: SqlStorageValue[]
+  ): { snapshot_id: string; storage_key: string }[] {
+    return this.ctx.storage.sql
+      .exec<{ snapshot_id: string; storage_key: string }>(
+        `SELECT snapshot_id, storage_key FROM snapshots ${select}`,
+        ...params,
+      )
+      .toArray();
+  }
+
+  private snapshotOrTeardown(
+    sessionId: string,
+    boxId: string,
+    turnId: string,
+  ): Extract<BoxOrder, { type: "BoxTeardown" }> | "Snapshot" | null {
     const [pending] = this.ctx.storage.sql
       .exec<{ snapshot_id: string }>(
         "SELECT snapshot_id FROM snapshot_requests WHERE session_id = ? LIMIT 1",
-        session.session_id,
+        sessionId,
       )
       .toArray();
-    if (pending !== undefined) return;
-    const now = Date.now();
+    if (pending !== undefined) return null;
+    return this.snapshotHeld(sessionId, turnId) ? { type: "BoxTeardown", sessionId, boxId } : "Snapshot";
+  }
+
+  private snapshotHeld(sessionId: string, turnId: string): boolean {
     const [held] = this.ctx.storage.sql
       .exec<{ snapshot_id: string }>(
         "SELECT snapshot_id FROM snapshots WHERE session_id = ? AND turn_id = ? LIMIT 1",
-        session.session_id,
-        latest.turn_id,
-      )
-      .toArray();
-    if (held !== undefined) {
-      return this.timers(tenantId, session.session_id, { Teardown: { turnId: latest.turn_id, at: now } });
-    }
-    return this.timers(tenantId, session.session_id, { Snapshot: { turnId: latest.turn_id, at: now } });
-  }
-
-  private async armIdleEviction(tenantId: string, sessionId: string): Promise<void> {
-    const session = this.sessionRow(sessionId);
-    if (session?.state !== "Idle" || session.box_retention !== "Auto" || this.inFlightTurn(sessionId) !== null) return;
-    const latest = this.latestTurn(sessionId, null);
-    if (latest === null) throw new Error(`session ${sessionId} has no turn, though a start always offers one`);
-    const sql = this.ctx.storage.sql;
-    const [pending] = sql.exec("SELECT 1 FROM snapshot_requests WHERE session_id = ? LIMIT 1", sessionId).toArray();
-    if (pending !== undefined) return;
-    const [stored] = sql
-      .exec<{ created_at: number }>(
-        "SELECT created_at FROM snapshots WHERE session_id = ? AND turn_id = ? ORDER BY created_at DESC LIMIT 1",
         sessionId,
-        latest.turn_id,
+        turnId,
       )
       .toArray();
-    if (stored !== undefined) {
-      return this.timers(tenantId, sessionId, {
-        Teardown: { turnId: latest.turn_id, at: stored.created_at + IDLE_EVICTION_MS },
-      });
-    }
-    const [failed] = sql
-      .exec("SELECT 1 FROM snapshot_failures WHERE session_id = ? AND turn_id = ? LIMIT 1", sessionId, latest.turn_id)
-      .toArray();
-    if (failed !== undefined) return;
-    await this.timers(tenantId, sessionId, {
-      Snapshot: { turnId: latest.turn_id, at: latest.updated_at + settingsOf(this.env).snapshotDelaySeconds * 1000 },
-    });
+    return held !== undefined;
   }
 
-  private snapshotHolds(sessionId: string, turnId: string): boolean {
-    const sql = this.ctx.storage.sql;
-    const [pending] = sql.exec("SELECT 1 FROM snapshot_requests WHERE session_id = ? LIMIT 1", sessionId).toArray();
-    const [stored] = sql
-      .exec("SELECT 1 FROM snapshots WHERE session_id = ? AND turn_id = ? LIMIT 1", sessionId, turnId)
-      .toArray();
-    return pending === undefined && stored !== undefined;
-  }
-
-  private async evictIdle(tenantId: string, session: SessionRow, turn: TurnRow): Promise<void> {
-    if (await this.hostOffline(session.host_id)) return;
-    if (this.latestTurn(session.session_id, null)?.turn_id !== turn.turn_id) return;
-    if (this.heldBoxes().find((held) => held.sessionId === session.session_id)?.evictable !== true) return;
-    if (!this.snapshotHolds(session.session_id, turn.turn_id)) return;
-    await this.startBoxEviction(tenantId, session, null, Date.now());
-  }
-
-  private async teardown(tenantId: string, session: SessionRow, turnId: string): Promise<void> {
-    const seconds = settingsOf(this.env).snapshotDeadlineSeconds;
-    await this.timers(tenantId, session.session_id, {
-      TeardownAnswer: { turnId, at: Date.now() + seconds * 1000 },
-    });
-    await this.host(session.host_id).send({
-      type: "BoxTeardown",
-      sessionId: session.session_id,
-      boxId: session.box_id,
-    });
+  private async stopBox(tenantId: string, session: SessionRow, latest: TurnRow): Promise<void> {
+    const order = this.snapshotOrTeardown(session.session_id, session.box_id, latest.turn_id);
+    if (order === null) return;
+    if (order === "Snapshot") return this.requestSnapshot(tenantId, session, latest);
+    await this.host(session.host_id).send(order);
   }
 
   private async teardownAnswer(
@@ -2624,17 +4057,86 @@ export abstract class TenantSessions extends DurableObject<Env> {
         `host ${hostId} answered the teardown of box ${message.boxId} of session ${message.sessionId} of tenant ${tenantId}, which it was not asked for`,
       );
     }
-    if (session.box_id !== message.boxId || session.state !== "Stopping") return null;
-    await this.timers(tenantId, session.session_id, { TeardownAnswer: null });
+    if (message.type === "BoxGone")
+      this.ctx.storage.sql.exec(
+        "DELETE FROM turn_cancels WHERE turn_id IN (SELECT turn_id FROM turns WHERE session_id = ? AND box_id = ?)",
+        session.session_id,
+        message.boxId,
+      );
+    if (session.box_id !== message.boxId) return null;
     if (message.type === "BoxGone") {
-      this.setSessionState(session.session_id, "Stopped", Date.now());
-      await this.evictionSettled(tenantId, session.session_id);
+      if (["Starting", "Running", "Idle", "Stopping"].includes(session.state))
+        await this.boxGone(tenantId, hostId, session);
       return null;
     }
+    if (session.state !== "Stopping") return null;
     this.recordStopFailure(session.session_id, message.reason, message.detail, message.failedAt);
     await this.returnToIdle(tenantId, session.session_id);
-    await this.rearmSnapshot(tenantId, session.session_id);
     return null;
+  }
+
+  private boxSnapshotRequests(sessionId: string, boxId: string): (SnapshotRequestRow & { created_at: number })[] {
+    return this.ctx.storage.sql
+      .exec<SnapshotRequestRow & { created_at: number }>(
+        "SELECT snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key, created_at FROM snapshot_requests WHERE session_id = ? AND box_id = ?",
+        sessionId,
+        boxId,
+      )
+      .toArray();
+  }
+
+  private async boxGone(tenantId: string, hostId: string, session: SessionRow): Promise<void> {
+    const offered = this.latestTurn(session.session_id, "Offered");
+    if (offered?.box_id === session.box_id && offered.offer_sent === 1 && this.boxUnborn(offered)) return;
+    const requests = this.boxSnapshotRequests(session.session_id, session.box_id);
+    const unasked = this.ctx.storage.sql
+      .exec<{ turn_id: string }>(
+        `SELECT turn_id FROM turns WHERE session_id = ? AND box_id = ? AND state = 'Running'
+          AND turn_id NOT IN (SELECT turn_id FROM snapshot_requests)`,
+        session.session_id,
+        session.box_id,
+      )
+      .toArray();
+    const now = Date.now();
+    if (requests.length > 0 || unasked.length > 0) {
+      const host = await this.hostName(tenantId, hostId);
+      const detail = `host ${host} answered BoxGone for box ${session.box_id} while the session was ${session.state}, so the box and the work it held since the last snapshot are gone`;
+      await this.snapshotsGone(tenantId, requests, detail, "Stopped", now);
+      for (const { turn_id } of unasked)
+        await this.failTurn(tenantId, turn_id, "BoxLost", `${detail}; send the turn again`, iso(now), "Stopped");
+    }
+    const current = this.sessionRow(session.session_id);
+    if (current?.box_id !== session.box_id || current.host_id !== hostId || current.state === "Archived") return;
+    const requeued = this.ctx.storage.transactionSync(() => {
+      const { rowsWritten } = this.ctx.storage.sql.exec(
+        "UPDATE turns SET offer_sent = 0, unheld_heartbeats = 0 WHERE session_id = ? AND host_id = ? AND box_id = ? AND state = 'Offered' AND offer_sent = 1",
+        session.session_id,
+        hostId,
+        session.box_id,
+      );
+      if (current.state !== "Stopped") this.setSessionState(session.session_id, "Stopped", now);
+      return rowsWritten > 0;
+    });
+    if (requeued) await this.wakeDiskShort(tenantId, [current.box_disk_mib]);
+    await this.evictionSettled(tenantId, session.session_id);
+  }
+
+  private async snapshotsGone(
+    tenantId: string,
+    requests: SnapshotRequestRow[],
+    detail: string,
+    sessionState: "Idle" | "Stopped",
+    now: number,
+  ): Promise<void> {
+    for (const request of requests) {
+      if (!this.recordSnapshotFailure(request, "BoxNotFound", detail, iso(now))) continue;
+      await this.snapshotNotStored(tenantId, request, detail, sessionState);
+      const session = this.sessionRow(request.session_id);
+      if (session === null) continue;
+      if (session.state === "Stopping" && sessionState === "Idle")
+        await this.returnToIdle(tenantId, session.session_id);
+      await this.prebuildUnstored(session, detail);
+    }
   }
 
   private ranBox(session: SessionRow, boxId: string, hostId: string): boolean {
@@ -2654,14 +4156,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     this.ctx.storage.transactionSync(() => {
       sql.exec(
         "INSERT INTO stop_failures (stop_failure_id, session_id, reason, detail, failed_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-        crypto.randomUUID(),
+        newId(),
         sessionId,
         reason,
         detail,
         failedAt,
         Date.now(),
       );
-      sql.exec("INSERT OR IGNORE INTO box_eviction_blocks (session_id) VALUES (?)", sessionId);
     });
   }
 
@@ -2670,26 +4171,37 @@ export abstract class TenantSessions extends DurableObject<Env> {
     await this.evictionSettled(tenantId, sessionId);
   }
 
-  private async rearmSnapshot(tenantId: string, sessionId: string): Promise<void> {
-    const now = Date.now();
-    const turn = this.latestTurn(sessionId, null);
-    if (turn === null) throw new Error(`session ${sessionId} has no turn, though a start always offers one`);
-    await this.timers(tenantId, sessionId, {
-      Snapshot: { turnId: turn.turn_id, at: now + settingsOf(this.env).snapshotDelaySeconds * 1000 },
-    });
+  protected async readSession(tenantId: string, sessionId: string): Promise<Session | null> {
+    return this.getSession(tenantId, sessionId, this.staleHosts());
   }
 
-  protected getSession(tenantId: string, sessionId: string): Session | null {
+  private getSession(tenantId: string, sessionId: string, stale: StaleHosts = NONE_STALE): Session | null {
     const [row] = this.ctx.storage.sql
-      .exec<SessionViewRow>(`${SESSION_VIEW_SELECT} WHERE s.session_id = ?`, sessionId)
+      .exec<SessionViewRow>(
+        `${SESSION_VIEW_SELECT} WHERE s.session_id = (SELECT session_id FROM sessions
+          WHERE session_id = ?1 OR (name = ?1 AND state != 'Archived') LIMIT 1)`,
+        sessionId,
+      )
       .toArray();
     return row === undefined
-      ? null
-      : toSession(tenantId, row, this.turnImage(row.last_turn_id), this.sessionLayer(row.session_id));
+      ? (this.queuedRead(tenantId, sessionId)?.session ?? null)
+      : toSession(tenantId, row, stale);
   }
 
-  protected listSessions(tenantId: string, filter: SessionFilter): Session[] {
-    return this.ctx.storage.sql
+  protected async listSessions(tenantId: string, filter: SessionFilter): Promise<Session[] | null> {
+    let keyset: [number, string] | [] = [];
+    if (filter.after !== undefined) {
+      const [after] = this.ctx.storage.sql
+        .exec<{ created_at: number }>(
+          "SELECT created_at FROM sessions WHERE session_id = ?1 UNION ALL SELECT created_at FROM queued_starts WHERE session_id = ?1",
+          filter.after,
+        )
+        .toArray();
+      if (after === undefined) return null;
+      keyset = [after.created_at, filter.after];
+    }
+    const stale = this.staleHosts();
+    const placed = this.ctx.storage.sql
       .exec<SessionViewRow>(
         `${SESSION_VIEW_SELECT} WHERE (?1 IS NULL OR s.state = ?1) AND (?2 IS NULL OR s.host_id = ?2)
         AND (?3 IS NULL OR t.updated_at <= ?3)
@@ -2697,15 +4209,46 @@ export abstract class TenantSessions extends DurableObject<Env> {
           WHERE wanted.value NOT IN (SELECT tag FROM session_tags WHERE session_tags.session_id = s.session_id))
         AND NOT EXISTS (SELECT 1 FROM prebuild_sessions WHERE prebuild_sessions.session_id = s.session_id)
         AND (?5 IS NULL OR g.trigger_id = ?5)
-        ORDER BY s.created_at, s.session_id`,
+        ${keyset.length === 0 ? "" : "AND (s.created_at, s.session_id) > (?7, ?8)"}
+        ORDER BY s.created_at, s.session_id LIMIT ?6`,
         filter.state ?? null,
         filter.hostId ?? null,
         filter.lastTurnBefore ?? null,
         JSON.stringify(filter.tags ?? []),
         filter.triggerId ?? null,
+        filter.limit ?? -1,
+        ...keyset,
       )
       .toArray()
-      .map((row) => toSession(tenantId, row, this.turnImage(row.last_turn_id), this.sessionLayer(row.session_id)));
+      .map((row) => toSession(tenantId, row, stale));
+    return [...placed, ...this.listQueued(tenantId, filter, keyset)]
+      .sort((a, b) => a.createdAt - b.createdAt || (a.sessionId < b.sessionId ? -1 : 1))
+      .slice(0, filter.limit);
+  }
+
+  private listQueued(tenantId: string, filter: SessionFilter, keyset: [number, string] | []): Session[] {
+    if (filter.hostId !== undefined || filter.triggerId !== undefined) return [];
+    if (filter.state !== undefined && filter.state !== "Queued") return [];
+    return this.ctx.storage.sql
+      .exec<{ session_id: string }>(
+        `SELECT q.session_id FROM queued_starts q
+        WHERE (?1 IS NULL OR COALESCE(
+            (SELECT MAX(created_at) FROM queued_start_sends WHERE session_id = q.session_id), q.created_at) <= ?1)
+        AND NOT EXISTS (SELECT 1 FROM json_each(?2) AS wanted
+          WHERE wanted.value NOT IN (SELECT value FROM json_each(q.input, '$.tags')))
+        ${keyset.length === 0 ? "" : "AND (q.created_at, q.session_id) > (?4, ?5)"}
+        ORDER BY q.created_at, q.session_id LIMIT ?3`,
+        filter.lastTurnBefore ?? null,
+        JSON.stringify(filter.tags ?? []),
+        filter.limit,
+        ...keyset,
+      )
+      .toArray()
+      .map(({ session_id }) => {
+        const queued = this.queuedRead(tenantId, session_id);
+        if (queued === null) throw new Error(`queued start ${session_id} vanished while it was listed`);
+        return queued.session;
+      });
   }
 
   protected startTags(_startedBy: SessionStartedBy, tags: string[]): string[] {
@@ -2743,21 +4286,42 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .map((row) => row.tag)
       .filter((tag) => !removed.has(tag));
     const tags = [...new Set([...kept, ...(patch.add ?? [])])].sort();
-    if (tags.length > SESSION_TAG_LIMIT) return { kind: "TagsOverLimit", tags };
+    if (tags.length > SESSION_TAG_LIMIT) return { kind: "TagsOverLimit", tagCount: tags.length };
     return { kind: "Tagged", session: this.tagSession(tenantId, sessionId, tags, now) };
   }
 
-  protected listTurns(tenantId: string, sessionId: string): Turn[] | null {
-    if (this.sessionRow(sessionId) === null) return null;
-    return this.ctx.storage.sql
-      .exec<TurnRow>(`${TURN_SELECT} WHERE session_id = ? ORDER BY created_at, turn_id`, sessionId)
-      .toArray()
-      .map((row) => toTurn(tenantId, row, this.turnImage(row.turn_id)));
+  protected async listTurns(tenantId: string, sessionId: string): Promise<Turn[] | null> {
+    if (this.sessionRow(sessionId) === null) return this.queuedRead(tenantId, sessionId)?.turns ?? null;
+    const rows = await Promise.all(
+      this.turnRows(sessionId).map(async (row) => ({ ...row, line_count: await this.lineCount(tenantId, row) })),
+    );
+    const stale = this.staleHosts();
+    return rows.map((row) => toTurn(tenantId, row, this.turnImage(row.turn_id), stale));
   }
 
-  protected getTurn(tenantId: string, turnId: string): Turn | null {
+  private turnRows(sessionId: string): TurnRow[] {
+    return this.ctx.storage.sql
+      .exec<TurnRow>(`${TURN_SELECT} WHERE session_id = ? ORDER BY created_at, turn_id`, sessionId)
+      .toArray();
+  }
+
+  protected async readTurn(tenantId: string, turnId: string): Promise<Turn | null> {
     const row = this.turnRow(turnId);
-    return row === null ? null : toTurn(tenantId, row, this.turnImage(turnId));
+    if (row === null) return this.queuedTurn(tenantId, turnId);
+    const read = { ...row, line_count: await this.lineCount(tenantId, row) };
+    return toTurn(tenantId, read, this.turnImage(turnId), this.staleHosts());
+  }
+
+  private getTurn(tenantId: string, turnId: string, stale: StaleHosts = NONE_STALE): Turn | null {
+    const row = this.turnRow(turnId);
+    return row === null ? null : toTurn(tenantId, row, this.turnImage(turnId), stale);
+  }
+
+  private staleHosts(): StaleHosts {
+    const rows = this.ctx.storage.sql
+      .exec<{ host_id: string; heard_at: number }>("SELECT host_id, heard_at FROM host_reports WHERE present = 0")
+      .toArray();
+    return new Map(rows.map((row) => [row.host_id, row.heard_at]));
   }
 
   private turnImage(turnId: string): TurnImage | null {
@@ -2768,29 +4332,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         turnId,
       )
       .toArray();
-    if (row === undefined) return null;
-    return TurnImageSchema.parse(
-      row.kind === "Full"
-        ? { kind: "Full", guestImageDigest: row.digest }
-        : { kind: "Layered", baseImageDigest: row.digest, harnessLayerDigest: row.harness_layer_digest },
-    );
-  }
-
-  private sessionLayer(sessionId: string): SessionPrebuildLayer | null {
-    const [row] = this.ctx.storage.sql
-      .exec<LayerRow>(
-        `SELECT p.prebuild_id, l.layer_digest, NULL AS reason, NULL AS detail FROM session_prebuild_layers AS p
-        JOIN prebuild_layers AS l ON l.prebuild_id = p.prebuild_id WHERE p.session_id = ?1
-        UNION ALL SELECT NULL, NULL, reason, detail FROM session_layer_absences WHERE session_id = ?1`,
-        sessionId,
-      )
-      .toArray();
-    if (row === undefined) return null;
-    return SessionPrebuildLayerSchema.parse(
-      row.prebuild_id === null
-        ? { layer: "None", reason: row.reason, detail: row.detail }
-        : { layer: "Prebuild", prebuildId: row.prebuild_id, layerDigest: row.layer_digest },
-    );
+    return row === undefined ? null : toTurnImage(row);
   }
 
   private recordImage(turnId: string, image: BootImage, now: number): void {
@@ -2841,18 +4383,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     });
   }
 
-  protected readTurns(tenantId: string, turnIds: string[]): WaitedTurns {
-    const missing = turnIds.find((turnId) => this.turnRow(turnId) === null);
-    if (missing !== undefined) return { kind: "NotFound", turnId: missing };
-    const turns = turnIds.map((turnId) => {
-      const turn = this.getTurn(tenantId, turnId);
-      if (turn === null) throw new Error(`turn ${turnId} vanished while the read collected it`);
-      return turn;
-    });
-    return { kind: "Read", turns };
-  }
-
-  protected getTurnFailure(tenantId: string, turnId: string): TurnFailure | null {
+  protected async getTurnFailure(tenantId: string, turnId: string): Promise<TurnFailure | null> {
     const [row] = this.ctx.storage.sql
       .exec<FailureRow>(
         "SELECT turn_id, session_id, reason, detail, failed_at, created_at FROM turn_failures WHERE turn_id = ?",
@@ -2860,14 +4391,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
       )
       .toArray();
     if (row === undefined) return null;
+    const resendAt = pendingResend(this.ctx.storage, turnId);
     return TurnFailureSchema.parse({
       turnId: row.turn_id,
       tenantId,
       sessionId: row.session_id,
       reason: row.reason,
-      detail: row.detail,
+      detail: turnFailureDetail(row.detail),
       failedAt: row.failed_at,
       createdAt: row.created_at,
+      ...(resendAt === undefined ? {} : { resendAt }),
     });
   }
 
@@ -2922,84 +4455,45 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return row === undefined ? null : toSnapshot(tenantId, row);
   }
 
-  protected transcriptCursor(
+  protected async transcriptCursor(
     tenantId: string,
     sessionId: string,
     after: number,
     turnId: string | null,
-    limit: number,
-    maxBytes: number | null,
-  ): TranscriptCursor | null {
+  ): Promise<TranscriptCursor | null> {
     const session = this.sessionRow(sessionId);
     if (session === null) return null;
-    const sql = this.ctx.storage.sql;
-    const [tail] = sql
-      .exec<{ last_line_seq: number; in_flight: number }>(
-        `SELECT MAX(
-          COALESCE((SELECT MAX(last_line_seq) FROM transcript_chunks WHERE session_id = ?1 AND (?2 IS NULL OR turn_id = ?2)), 0),
-          COALESCE((SELECT MAX(line_seq) FROM transcript_pending WHERE session_id = ?1 AND (?2 IS NULL OR turn_id = ?2)), 0)
-        ) AS last_line_seq,
-        EXISTS (SELECT 1 FROM turns WHERE session_id = ?1 AND (?2 IS NULL OR turn_id = ?2) AND state IN (${IN_FLIGHT.map((_, index) => `?${index + 3}`).join(", ")})) AS in_flight`,
-        sessionId,
-        turnId,
-        ...IN_FLIGHT,
-      )
-      .toArray();
+    const turns = this.turnRows(sessionId);
+    const index = turnId === null ? -1 : turns.findIndex((turn) => turn.turn_id === turnId);
+    const read = turnId === null ? turns : turns.slice(index, index + 1);
+    const running = read.find((turn) => turn.state === "Running");
+    const tail = running === undefined ? null : await this.runningTail(tenantId, running);
+    const before = turns.slice(0, Math.max(index, 0)).reduce((lines, turn) => lines + turn.line_count, 0);
+    const ended = turnId === null ? session.last_line_seq : before + (read[0]?.line_count ?? 0);
+    const start = Math.max(after, before);
     const known = {
-      sessionState: SessionSchema.shape.state.parse(session.state),
-      harness: SessionSchema.shape.harness.parse(session.harness),
-      lastLineSeq: tail?.last_line_seq ?? 0,
-      inFlight: tail?.in_flight === 1,
+      sessionState: SessionStateSchema.parse(session.state),
+      harness: HarnessSchema.parse(session.harness),
+      start,
+      lastLineSeq: tail?.last ?? ended,
+      inFlight: read.some((turn) => IN_FLIGHT.includes(turn.state)),
     };
-    const [chunk] = sql
-      .exec<ChunkRow>(
-        `SELECT storage_key, line_seqs, offsets FROM transcript_chunks
-        WHERE session_id = ?1 AND last_line_seq > ?2 AND (?3 IS NULL OR turn_id = ?3)
-        ORDER BY last_line_seq LIMIT 1`,
-        sessionId,
-        after,
-        turnId,
-      )
-      .toArray();
-    if (chunk !== undefined) {
-      const range = rangeAfter(JSON.parse(chunk.line_seqs), JSON.parse(chunk.offsets), after, limit, maxBytes);
-      if (range === null) throw new Error(`transcript chunk ${chunk.storage_key} holds no line after ${after}`);
-      return { ...known, kind: "Chunk", storageKey: chunk.storage_key, range };
-    }
-    const lines = sql
-      .exec<PendingRow>(
-        `SELECT session_id, line_seq, turn_id, text, created_at FROM transcript_pending
-        WHERE session_id = ?1 AND line_seq > ?2 AND (?3 IS NULL OR turn_id = ?3)
-        ORDER BY line_seq LIMIT ?4`,
-        sessionId,
-        after,
-        turnId,
-        limit,
-      )
-      .toArray()
-      .map((row) => toLine(tenantId, row));
-    return { ...known, kind: "Lines", lines: linesWithin(lines, maxBytes) };
-  }
-
-  protected turnMetricDimensions(turnIds: readonly string[]): Record<string, Dimensions> {
-    return Object.fromEntries(
-      this.ctx.storage.sql
-        .exec<{ turn_id: string; dimensions: string }>(
-          "SELECT turn_id, dimensions FROM turn_metric_dimensions WHERE turn_id IN (SELECT value FROM json_each(?))",
-          JSON.stringify(turnIds),
-        )
-        .toArray()
-        .map((row) => [row.turn_id, DimensionsSchema.parse(JSON.parse(row.dimensions))]),
-    );
+    const chunk =
+      read.length === 0 || start >= known.lastLineSeq
+        ? null
+        : await firstChunkAfter(this.env.STORE, transcriptPrefix(tenantId, sessionId), start);
+    if (chunk !== null && (turnId === null || chunk.turnId === turnId))
+      return { ...known, kind: "Chunk", storageKey: chunk.storageKey, range: { offset: 0, length: chunk.size } };
+    return { ...known, kind: "Lines" };
   }
 
   protected async prepareOffer(tenantId: string, turnId: string, hostId: string, now: number): Promise<PreparedOffer> {
     const turn = this.turnRow(turnId);
-    const session = turn === null ? null : this.sessionRow(turn.session_id);
-    if (turn === null || session === null) {
-      throw new Error(`host ${hostId} has an offer for turn ${turnId}, which tenant ${tenantId} does not hold`);
-    }
-    if (turn.state !== "Offered") return { kind: "Withdrawn" };
+    if (turn === null || turn.state !== "Offered" || turn.host_id !== hostId || turn.offer_sent !== 1)
+      return { kind: "Withdrawn" };
+    const session = this.sessionRow(turn.session_id);
+    if (session === null) return { kind: "Withdrawn" };
+    if (session.harness === "Antigravity" && !(await this.antigravityHost(hostId))) return { kind: "Withdrawn" };
     const entry = catalogEntry(session.harness, session.harness_version);
     if (entry === undefined) {
       const detail = `the session runs ${session.harness} ${session.harness_version}, which left the harness catalog, so no image runs the turn; start a new session on a listed version`;
@@ -3024,6 +4518,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
       );
       return { kind: "Withdrawn" };
     }
+    const prebuild = this.hostPrebuild(session.session_id);
+    const recall =
+      session.harness === "ClaudeCode" && prebuild === null
+        ? uses.find((use) => use.name === RECALL_CONNECTOR_NAME)
+        : undefined;
+    const recallToken = recall === undefined ? null : await this.storedConnectorToken(recall.connector_id, now);
+    const recallVariables =
+      recall === undefined || recallToken === null
+        ? []
+        : [
+            { name: RECALL_TOKEN_VARIABLE, value: recallToken },
+            { name: RECALL_ENDPOINT_VARIABLE, value: new URL(recall.url).origin },
+          ];
     const turnKey = await keyStoreOf(this.env).signingKey(TURN_TOKEN_PURPOSE);
     const builtIn = this.tumpelMcp(session.session_id)
       ? [{ connector_id: TUMPEL_CONNECTOR_ID, name: TUMPEL_CONNECTOR_ID, url: `${session.endpoint}${MCP_PATH}` }]
@@ -3037,37 +4544,33 @@ export abstract class TenantSessions extends DurableObject<Env> {
         tokenCredential: await turnToken(turnKey, tenantId, turnId, use.connector_id),
       })),
     );
-    const { secretSetId } = persona;
-    const prebuild = this.hostPrebuild(session.session_id);
-    const members = prebuild === null ? await this.members(secretSetId) : [];
-    const dispatch =
-      prebuild === null
-        ? dispatchVariables(entry, members, session.model, now)
-        : { kind: "Ready" as const, variables: [], arguments: [] };
-    if (dispatch.kind !== "Ready") {
+    const sets = prebuild === null ? this.personaSecretSets(session.persona_id) : [];
+    const union = this.secretUnion(sets);
+    if (union.kind !== "Resolved") {
+      await this.failTurn(
+        tenantId,
+        turnId,
+        "CredentialRefused",
+        `${union.detail} Update the persona's secret sets, then send the turn again`,
+        iso(now),
+      );
+      return { kind: "Withdrawn" };
+    }
+    const members = await this.unsealMembers(union.members);
+    const dispatch = dispatchVariables(entry, members, session.model, now);
+    const memberName = dispatch.kind === "Expired" ? dispatch.name : dispatch.memberName;
+    const harnessHolder = union.members.find(({ row }) => row.name === memberName);
+    if (dispatch.kind === "Expired") {
+      if (harnessHolder === undefined) throw new Error(`the secret set for member ${dispatch.name} vanished`);
       const refused = credentialProblem(
         dispatch,
-        `secret set ${this.secretSetName(session)}`,
+        `secret set ${harnessHolder.set.name}`,
         session.harness,
         "send the turn again",
       );
-      const reason = dispatch.kind === "Expired" ? "CredentialExpired" : "CredentialRefused";
-      await this.failTurn(tenantId, turnId, reason, `${refused.detail}; ${refused.fix}`, iso(now));
+      await this.failTurn(tenantId, turnId, "CredentialExpired", `${refused.detail}; ${refused.fix}`, iso(now));
       return { kind: "Withdrawn" };
     }
-    this.ctx.storage.sql.exec(
-      `INSERT INTO turn_metric_dimensions (turn_id, dimensions, created_at) VALUES (?, ?, ?)
-      ON CONFLICT (turn_id) DO UPDATE SET dimensions = excluded.dimensions`,
-      turnId,
-      JSON.stringify(
-        offeredDimensions(
-          session.persona_id,
-          secretSetId,
-          prebuild === null ? checkModelCredential(entry, members, session.model, now) : null,
-        ),
-      ),
-      now,
-    );
     const settings = settingsOf(this.env);
     const guest = await this.guestImage(
       tenantId,
@@ -3117,31 +4620,55 @@ export abstract class TenantSessions extends DurableObject<Env> {
       );
       return { kind: "Withdrawn" };
     }
-    const variables =
+    const repositoryVariables =
       owners === null || target === null
         ? credential.variables
         : withOwnerTokens(credential.variables, owners.value, target);
-    const identity = await this.commitIdentityOf(minted, source, secretSetId, this.secretSetName(session));
+    const variables = [...repositoryVariables, ...recallVariables];
+    const spine = durableDb(this.ctx.storage, tenantSchema)
+      .select({ spineItem: tenantSchema.sessionSpineItems.spineItem })
+      .from(tenantSchema.sessionSpineItems)
+      .where(eq(tenantSchema.sessionSpineItems.sessionId, session.session_id))
+      .get();
+    if (spine !== undefined) variables.push({ name: "RECALL_SPINE_ITEM", value: spine.spineItem });
+    variables.push({ name: "RECALL_PROVIDER_SESSION_ID", value: session.session_id });
+    const repositoryHolder = union.members.find(({ row }) => row.name === REPOSITORY_TOKEN && row.kind === "Variable");
+    const identity = await this.commitIdentityOf(
+      minted,
+      source,
+      repositoryHolder?.set,
+      sets.map(({ name }) => name).join(", "),
+    );
     if (identity.kind === "Refused") {
       await this.failTurn(tenantId, turnId, "RepositoryTokenRefused", identity.detail, iso(now));
       return { kind: "Withdrawn" };
     }
     const handover = {
-      credentialHandoverId: crypto.randomUUID(),
+      credentialHandoverId: newId(),
       turnId,
       hostId,
       variableNames: variables.map((variable) => variable.name),
       createdAt: now,
     };
-    this.ctx.storage.sql.exec(
-      "INSERT INTO credential_handovers (credential_handover_id, turn_id, host_id, variable_names, repository_credential_source, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-      handover.credentialHandoverId,
-      handover.turnId,
-      handover.hostId,
-      JSON.stringify(handover.variableNames),
-      source,
-      handover.createdAt,
-    );
+    this.ctx.storage.transactionSync(() => {
+      const db = durableDb(this.ctx.storage, tenantSchema);
+      db.insert(tenantSchema.credentialHandovers)
+        .values({
+          ...handover,
+          variableNames: JSON.stringify(handover.variableNames),
+          repositoryCredentialSource: source,
+        })
+        .run();
+      if (harnessHolder === undefined) return;
+      db.insert(tenantSchema.credentialHandoverHolders)
+        .values({
+          credentialHandoverId: handover.credentialHandoverId,
+          secretSetId: harnessHolder.set.secretSetId,
+          memberName: harnessHolder.row.name,
+          memberUpdatedAt: harnessHolder.row.updated_at,
+        })
+        .run();
+    });
     const stored = this.ctx.storage.sql
       .exec<StoredSnapshotRow>(
         "SELECT snapshot_id, snapshot_seq, storage_key FROM snapshots WHERE session_id = ? ORDER BY snapshot_seq DESC LIMIT 1",
@@ -3157,7 +4684,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       prebuild === null ? await this.personaFiles(tenantId, session.persona_id, credentialSeconds, now) : [];
     const inbox =
       prebuild === null
-        ? await this.steerInbox(tenantId, session, turnId, hostId, files, turnKey, credentialSeconds, now)
+        ? await this.steerInbox(tenantId, session, turnId, files, turnKey, credentialSeconds, now)
         : null;
     const personaFiles = inbox === null ? files : inbox.personaFiles;
     if (inbox !== null) connectors.push(inbox.connector);
@@ -3165,6 +4692,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       kind: "Ready",
       credential: {
         credentialHandoverId: handover.credentialHandoverId,
+        ...(harnessHolder === undefined ? {} : { secretSetId: harnessHolder.set.secretSetId }),
         expiresAt: iso(now + credentialSeconds * 1000),
         variables,
         arguments: dispatch.arguments,
@@ -3174,6 +4702,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       lastLineSeq: session.last_line_seq,
       snapshots,
       personaFiles,
+      tools: [],
       image: guest.image,
       ...identity.identity,
     };
@@ -3182,7 +4711,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private firstBox(
     session: SessionRow,
     buildsPrebuild: boolean,
-    host: HostRecord,
+    host: HostEntry,
     release: ReleaseRead,
     now: number,
   ): StoredSnapshotRow[] {
@@ -3253,38 +4782,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return snapshots;
   }
 
-  protected async hostPresence(
-    tenantId: string,
-    hostId: string,
-    presence: "Online" | "Offline",
-    now: number,
-  ): Promise<void> {
-    this.appendEvent({ event: presence === "Online" ? "HostOnline" : "HostOffline", hostId }, now);
-    const inFlight = this.ctx.storage.sql
-      .exec<{ session_id: string; turn_id: string }>(
-        "SELECT session_id, turn_id FROM turns WHERE host_id = ? AND state = 'Running'",
-        hostId,
-      )
-      .toArray();
-    const heartbeatDeadlineMs = settingsOf(this.env).heartbeatDeadlineSeconds * 1000;
-    for (const { session_id, turn_id } of inFlight) {
-      await this.timers(tenantId, session_id, {
-        HostOffline: presence === "Offline" ? { turnId: turn_id, at: now + heartbeatDeadlineMs } : null,
-      });
-    }
-  }
-
-  private async hostName(tenantId: string, hostId: string): Promise<string> {
+  protected async hostEntry(tenantId: string, hostId: string): Promise<HostEntry> {
     const host = await hostOf(this.env.DB, tenantId, hostId);
     if (host === null) throw new Error(`host ${hostId} runs a session of tenant ${tenantId}, which does not list it`);
-    return host.name;
+    return host;
   }
 
-  private async hostOffline(hostId: string): Promise<boolean> {
-    const row = await this.env.DB.prepare("SELECT state FROM hosts WHERE host_id = ?")
-      .bind(hostId)
-      .first<{ state: string }>();
-    return row?.state === "Offline";
+  protected async hostName(tenantId: string, hostId: string): Promise<string> {
+    return (await this.hostEntry(tenantId, hostId)).name;
   }
 
   protected async hostMessage(
@@ -3293,27 +4798,34 @@ export abstract class TenantSessions extends DurableObject<Env> {
     message: SessionHostMessage,
   ): Promise<HostReply | null> {
     if (message.type === "SnapshotChunks") return this.snapshotChunks(tenantId, hostId, message);
+    if (message.type === "SnapshotChunkCheck") return this.snapshotChunkCheck(tenantId, hostId, message);
+    if (message.type === "SnapshotIndexAsk") return this.snapshotIndexAsk(tenantId, hostId, message);
     if (message.type === "SnapshotPacks") return this.snapshotPacks(tenantId, hostId, message);
-    if (message.type === "RestoreChunks") return this.restoreChunks(tenantId, hostId, message);
+    if (message.type === "RestoreChunks") return this.restoreChunks(tenantId, message);
     if ((message.type === "TurnComplete" || message.type === "TurnFailed") && message.credentialFile !== undefined) {
       const offered = this.offeredTurn(hostId, message);
       if (offered.type === "Refused") return offered;
-      await this.storeCredentialFile(offered.session, message.credentialFile);
+      await this.storeCredentialFile(offered.session, message.turnId, hostId, message.credentialFile);
     }
     if (message.type === "TurnRepositoryCloneFailed") return this.cloneFailed(tenantId, hostId, message);
-    if (message.type === "TurnFailed")
-      return this.endingImageFetch(tenantId, hostId, message, () => this.turnFailed(tenantId, hostId, message));
-    if (message.type === "TurnClaim")
-      return this.endingImageFetch(tenantId, hostId, message, () => this.turnClaim(tenantId, hostId, message));
+    if (message.type === "TurnFailed") return this.turnFailed(tenantId, hostId, message);
+    if (message.type === "TurnClaim") return this.turnClaim(hostId, message);
     if (message.type === "SnapshotDone" || message.type === "SnapshotFailed") {
       return this.snapshotAnswer(tenantId, hostId, message);
     }
     if (message.type === "BoxGone" || message.type === "BoxTeardownFailed") {
       return this.teardownAnswer(tenantId, hostId, message);
     }
+    if (message.type === "BoxSuspended" || message.type === "SuspendedDiskEvicted") {
+      return refused(
+        `host ${hostId} sent ${message.type}, which this control plane does not handle; use channel protocol 50 or below`,
+      );
+    }
     const offered = this.offeredTurn(hostId, message);
     if (offered.type === "Refused") return offered;
-    await this.endingImageFetch(tenantId, hostId, message, () => this.turnEvent(tenantId, offered, message));
+    if (message.type === "TurnComplete")
+      this.ctx.storage.sql.exec("DELETE FROM turn_cancels WHERE turn_id = ?", message.turnId);
+    await this.turnEvent(tenantId, offered, message);
     return null;
   }
 
@@ -3321,69 +4833,109 @@ export abstract class TenantSessions extends DurableObject<Env> {
     tenantId: string,
     hostId: string,
     snapshotId: string,
-  ): { request: SnapshotRequestRow; now: number; expiresAt: number; seconds: number } | Refused | null {
+  ): { request: SnapshotRequestRow; now: number; expiresAt: number; seconds: number } | Refused {
     const [request] = this.ctx.storage.sql
       .exec<SnapshotRequestRow & { created_at: number }>(
         "SELECT snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key, created_at FROM snapshot_requests WHERE snapshot_id = ?",
         snapshotId,
       )
       .toArray();
-    if (request === undefined) return null;
+    if (request === undefined) return refused(`snapshot ${snapshotId} has no pending upload request`);
     if (this.sessionRow(request.session_id)?.host_id !== hostId) {
       return refused(
         `host ${hostId} sent chunks of snapshot ${snapshotId} of tenant ${tenantId}, which it was not asked for`,
       );
     }
     const now = Date.now();
-    const expiresAt = request.created_at + settingsOf(this.env).snapshotDeadlineSeconds * 1000;
-    const seconds = Math.floor((expiresAt - now) / 1000);
-    if (seconds < 1) return null;
-    return { request, now, expiresAt, seconds };
+    const seconds = this.uploadSecondsLeft(request.created_at, now);
+    if (seconds < 1) return refused(`the upload window for snapshot ${snapshotId} has expired`);
+    return { request, now, expiresAt: this.uploadExpiresAt(request.created_at), seconds };
+  }
+
+  private uploadExpiresAt(createdAt: number): number {
+    return createdAt + settingsOf(this.env).snapshotDeadlineSeconds * 1000;
+  }
+
+  private uploadSecondsLeft(createdAt: number, now: number): number {
+    return Math.floor((this.uploadExpiresAt(createdAt) - now) / 1000);
   }
 
   private snapshotChunks(
     tenantId: string,
     hostId: string,
     message: Extract<ChunkAsk, { type: "SnapshotChunks" }>,
-  ): ChunkReply | Refused | null {
+  ): ChunkReply | Refused {
     const window = this.snapshotUploadWindow(tenantId, hostId, message.snapshotId);
-    if (window === null || "type" in window) return window;
-    const sql = this.ctx.storage.sql;
-    const digests = JSON.stringify(message.digests);
-    const held = this.ctx.storage.transactionSync(() => {
-      sql.exec(
-        "INSERT OR IGNORE INTO session_chunks (session_id, digest) SELECT ?1, value FROM json_each(?2)",
-        window.request.session_id,
-        digests,
+    if ("type" in window) return window;
+    return { type: "SnapshotChunksHeld", snapshotId: message.snapshotId, part: message.part, held: [] };
+  }
+
+  private previousSnapshot(sessionId: string): { storage_key: string } | undefined {
+    const [previous] = this.ctx.storage.sql
+      .exec<{ storage_key: string }>(
+        `SELECT storage_key FROM (
+          SELECT 0 AS source, snapshot_seq, storage_key FROM snapshots WHERE session_id = ?1
+          UNION ALL SELECT 1, snapshots.snapshot_seq, snapshots.storage_key FROM session_prebuild_layers
+          JOIN prebuild_sessions USING (prebuild_id) JOIN snapshots ON snapshots.session_id = prebuild_sessions.session_id
+          WHERE session_prebuild_layers.session_id = ?1
+        ) ORDER BY source, snapshot_seq DESC LIMIT 1`,
+        sessionId,
+      )
+      .toArray();
+    return previous;
+  }
+
+  private async snapshotChunkCheck(
+    tenantId: string,
+    hostId: string,
+    message: Extract<ChunkAsk, { type: "SnapshotChunkCheck" }>,
+  ): Promise<ChunkReply | Refused> {
+    const window = this.snapshotUploadWindow(tenantId, hostId, message.snapshotId);
+    if ("type" in window) return window;
+    const noIndex = refused("the session's previous snapshot has no chunk index, so this snapshot uploads its chunks");
+    const previous = this.previousSnapshot(window.request.session_id);
+    if (previous === undefined) return noIndex;
+    const held = await heldPlacements(this.env.STORE, previous.storage_key, message.digests);
+    if (held.kind === "NoIndex") return noIndex;
+    if (held.kind === "BadHeader") {
+      console.error(`ChunkIndexUnreadable: ${held.detail}`);
+      return noIndex;
+    }
+    if (held.kind !== "Read") {
+      return refused(`host ${hostId} checked chunks of snapshot ${message.snapshotId}, but ${held.detail}`);
+    }
+    return { type: "SnapshotChunkCheckHeld", snapshotId: message.snapshotId, check: message.check, held: held.value };
+  }
+
+  private async snapshotIndexAsk(
+    tenantId: string,
+    hostId: string,
+    message: Extract<ChunkAsk, { type: "SnapshotIndexAsk" }>,
+  ): Promise<ChunkReply | Refused> {
+    if (message.sizeBytes > MAX_INDEX_BYTES) {
+      return refused(
+        `host ${hostId} asked to upload a ${message.sizeBytes}-byte index of snapshot ${message.snapshotId}, above the ${MAX_INDEX_BYTES} of the largest snapshot's index`,
       );
-      const held = sql
-        .exec<{ digest: string; pack_digest: string; byte_offset: number; byte_length: number }>(
-          "SELECT digest, MIN(pack_digest) AS pack_digest, byte_offset, byte_length FROM chunks WHERE digest IN (SELECT value FROM json_each(?1)) GROUP BY digest ORDER BY digest",
-          digests,
-        )
-        .toArray();
-      for (const row of held) {
-        sql.exec(
-          "INSERT OR IGNORE INTO snapshot_chunks (snapshot_id, digest, pack_digest, byte_offset, byte_length) VALUES (?, ?, ?, ?, ?)",
-          window.request.snapshot_id,
-          row.digest,
-          row.pack_digest,
-          row.byte_offset,
-          row.byte_length,
-        );
-      }
-      return held;
-    });
+    }
+    const window = this.snapshotUploadWindow(tenantId, hostId, message.snapshotId);
+    if ("type" in window) return window;
+    const url = await signerOf(
+      this.env,
+      this.env.R2_BUCKET_NAME,
+      this.env.R2_ACCESS_KEY_ID,
+      this.env.R2_SECRET_ACCESS_KEY,
+    ).presignChecked(
+      indexKey(window.request.storage_key),
+      message.digest,
+      message.sizeBytes,
+      window.seconds,
+      new Date(window.now),
+    );
     return {
-      type: "SnapshotChunksHeld",
+      type: "SnapshotIndexUpload",
       snapshotId: message.snapshotId,
-      part: message.part,
-      held: held.map((row) => ({
-        digest: row.digest,
-        packDigest: row.pack_digest,
-        offset: row.byte_offset,
-        length: row.byte_length,
-      })),
+      url,
+      uploadExpiresAt: iso(window.expiresAt),
     };
   }
 
@@ -3391,9 +4943,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     tenantId: string,
     hostId: string,
     message: Extract<ChunkAsk, { type: "SnapshotPacks" }>,
-  ): Promise<ChunkReply | Refused | null> {
+  ): Promise<ChunkReply | Refused> {
     const window = this.snapshotUploadWindow(tenantId, hostId, message.snapshotId);
-    if (window === null || "type" in window) return window;
+    if ("type" in window) return window;
     const listed = new Set(message.packs.map((pack) => pack.packDigest));
     const unlisted = message.chunks.find((chunk) => !listed.has(chunk.packDigest));
     if (unlisted !== undefined) {
@@ -3401,43 +4953,38 @@ export abstract class TenantSessions extends DurableObject<Env> {
         `host ${hostId} placed chunk ${unlisted.digest} of snapshot ${message.snapshotId} in pack ${unlisted.packDigest}, which part ${message.part} does not list`,
       );
     }
-    const sql = this.ctx.storage.sql;
-    const { request } = window;
-    const missing = this.ctx.storage.transactionSync(() => {
-      for (const pack of message.packs) {
-        sql.exec(
-          "INSERT OR IGNORE INTO snapshot_packs (snapshot_id, pack_digest, size_bytes) VALUES (?, ?, ?)",
-          request.snapshot_id,
-          pack.packDigest,
-          pack.sizeBytes,
-        );
-      }
-      for (const chunk of message.chunks) {
-        sql.exec(
-          "INSERT OR IGNORE INTO snapshot_chunks (snapshot_id, digest, pack_digest, byte_offset, byte_length) VALUES (?, ?, ?, ?, ?)",
-          request.snapshot_id,
-          chunk.digest,
-          chunk.packDigest,
-          chunk.offset,
-          chunk.length,
-        );
-        sql.exec(
-          "INSERT OR IGNORE INTO session_chunks (session_id, digest) VALUES (?, ?)",
-          request.session_id,
-          chunk.digest,
-        );
-      }
-      const stored = new Set(
-        sql
-          .exec<{ pack_digest: string }>(
-            "SELECT pack_digest FROM packs WHERE pack_digest IN (SELECT value FROM json_each(?1))",
-            JSON.stringify([...listed]),
-          )
-          .toArray()
-          .map((row) => row.pack_digest),
+    const twice = message.reusedPackDigests.find((packDigest) => listed.has(packDigest));
+    if (twice !== undefined) {
+      return refused(
+        `host ${hostId} listed pack ${twice} of snapshot ${message.snapshotId} in part ${message.part} as both written and reused`,
       );
-      return message.packs.filter((pack) => !stored.has(pack.packDigest));
-    });
+    }
+    if (message.part === 1) {
+      const earlier = await draftPartObjects(this.env.STORE, window.request.storage_key);
+      await this.deleteObjects(earlier.map(({ key }) => key));
+    } else {
+      const near = await this.env.STORE.list({
+        prefix: draftPrefix(window.request.storage_key),
+        startAfter: draftPartKey(window.request.storage_key, message.part - 2),
+        limit: 3,
+      });
+      const highest = Math.max(0, ...near.objects.map(({ key }) => draftPartOf(key)));
+      if (message.part !== highest && message.part !== highest + 1) {
+        return refused(
+          `host ${hostId} sent SnapshotPacks part ${message.part} of snapshot ${message.snapshotId}, but the control plane ${highest === 0 ? `holds no part ${message.part - 1}` : `already holds part ${highest}, above part ${message.part}`}, so the snapshot cannot name its packs`,
+        );
+      }
+    }
+    const key = draftPartKey(window.request.storage_key, message.part);
+    const packs = [...new Set([...listed, ...message.reusedPackDigests])];
+    await this.env.STORE.put(key, JSON.stringify({ packs, unproven: packs } satisfies DraftPart));
+    const found = await Promise.all(
+      message.reusedPackDigests.map((packDigest) => this.env.STORE.head(packKey(tenantId, packDigest))),
+    );
+    const lost = message.reusedPackDigests.filter((_, at) => found[at] === null);
+    if (lost.length < message.reusedPackDigests.length) {
+      await this.env.STORE.put(key, JSON.stringify({ packs, unproven: [...listed, ...lost] } satisfies DraftPart));
+    }
     const signer = signerOf(
       this.env,
       this.env.R2_BUCKET_NAME,
@@ -3445,7 +4992,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.env.R2_SECRET_ACCESS_KEY,
     );
     const uploads = [];
-    for (const pack of missing) {
+    for (const pack of message.packs) {
       uploads.push({
         packDigest: pack.packDigest,
         sizeBytes: pack.sizeBytes,
@@ -3469,48 +5016,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async restoreChunks(
     tenantId: string,
-    hostId: string,
     message: Extract<ChunkAsk, { type: "RestoreChunks" }>,
-  ): Promise<ChunkReply | Refused | null> {
-    const turn = this.turnRow(message.turnId);
-    const session = turn === null ? null : this.sessionRow(turn.session_id);
-    if (turn === null || session === null || turn.host_id !== hostId) {
-      return refused(`host ${hostId} asked for the chunks of turn ${message.turnId}, which is not offered to it`);
-    }
-    if (!IN_FLIGHT.includes(turn.state)) return null;
-    const sql = this.ctx.storage.sql;
-    const [offered] = sql
-      .exec<{ offered_at: number | null }>(
-        "SELECT MAX(created_at) AS offered_at FROM credential_handovers WHERE turn_id = ?",
-        message.turnId,
-      )
-      .toArray();
-    if (offered?.offered_at === null || offered?.offered_at === undefined) {
-      return refused(`host ${hostId} asked for the chunks of turn ${message.turnId}, which was never sent to it`);
-    }
+  ): Promise<ChunkReply | Refused> {
     const now = Date.now();
-    const expiresAt = offered.offered_at + turnCredentialSeconds(settingsOf(this.env)) * 1000;
-    const seconds = Math.floor((expiresAt - now) / 1000);
-    if (seconds < 1) return null;
-    const packs = sql
-      .exec<{ pack_digest: string; size_bytes: number; held: number }>(
-        `WITH asked AS (
-          SELECT json_extract(value, '$.digest') AS digest, json_extract(value, '$.packDigest') AS pack_digest,
-            json_extract(value, '$.offset') AS byte_offset, json_extract(value, '$.length') AS byte_length
-          FROM json_each(?1)
-        )
-        SELECT asked.pack_digest, packs.size_bytes, MIN(
-          EXISTS (SELECT 1 FROM chunks WHERE chunks.digest = asked.digest AND chunks.pack_digest = asked.pack_digest
-            AND chunks.byte_offset = asked.byte_offset AND chunks.byte_length = asked.byte_length)
-          AND EXISTS (SELECT 1 FROM session_chunks WHERE session_chunks.session_id = ?2 AND session_chunks.digest = asked.digest)
-        ) AS held
-        FROM asked JOIN packs ON packs.pack_digest = asked.pack_digest
-        GROUP BY asked.pack_digest ORDER BY asked.pack_digest`,
-        JSON.stringify(message.chunks),
-        session.session_id,
-      )
-      .toArray()
-      .filter((row) => row.held === 1);
+    const seconds = turnCredentialSeconds(settingsOf(this.env));
+    const held = [...new Set(message.chunks.map((chunk) => chunk.packDigest))].sort();
+    const heads = await Promise.all(held.map((packDigest) => this.env.STORE.head(packKey(tenantId, packDigest))));
+    const packs = held.flatMap((packDigest, at) => {
+      const head = heads[at];
+      return head === null || head === undefined ? [] : [{ pack_digest: packDigest, size_bytes: head.size }];
+    });
     const signer = signerOf(
       this.env,
       this.env.R2_BUCKET_NAME,
@@ -3530,7 +5045,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       turnId: message.turnId,
       part: message.part,
       packs: downloads,
-      downloadExpiresAt: iso(expiresAt),
+      downloadExpiresAt: iso(now + seconds * 1000),
     };
   }
 
@@ -3538,58 +5053,50 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const offered = this.offeredTurn(hostId, message);
     if (offered.type === "Refused") return offered;
     const { turn, session } = offered;
+    const discard: HostReply = { type: "BoxDiscard", sessionId: session.session_id, boxId: turn.box_id };
+    if (turn.state === "Failed" && turn.reason === "RepositoryCloneFailed") return discard;
     if (!IN_FLIGHT.includes(turn.state)) return null;
     const detail = this.cloneFailureDetail(session, message.detail);
     await this.failTurn(tenantId, turn.turn_id, "RepositoryCloneFailed", detail, message.failedAt, "Failed");
-    return { type: "BoxDiscard", sessionId: session.session_id, boxId: session.box_id };
+    return discard;
   }
 
   private async turnFailed(tenantId: string, hostId: string, message: TurnFailed): Promise<HostReply | null> {
     const offered = this.offeredTurn(hostId, message);
     if (offered.type === "Refused") return offered;
     const { turn, session } = offered;
+    this.ctx.storage.sql.exec("DELETE FROM turn_cancels WHERE turn_id = ?", turn.turn_id);
     const now = Date.now();
-    if (message.reason === "PoolExhausted" && turn.state === "Offered") {
-      this.ctx.storage.sql.exec("DELETE FROM unreported_box_offers WHERE box_id = ?", turn.box_id);
-      this.ctx.storage.sql.exec(
-        `INSERT INTO turn_refusals (turn_id, host_id, detail, refused_at) VALUES (?, ?, ?, ?)
-        ON CONFLICT (turn_id) DO UPDATE SET host_id = excluded.host_id, detail = excluded.detail, refused_at = excluded.refused_at`,
-        turn.turn_id,
-        hostId,
-        message.detail,
-        now,
-      );
-      return this.deferOffer(session, turn, now);
+    if (message.reason === "HostUpdating" && turn.state === "Offered") {
+      await this.offerElsewhere(tenantId, session, turn);
+      return null;
     }
-    if (message.reason === "HostUpdating" && turn.state === "Offered")
-      return this.offerElsewhere(tenantId, session, turn);
-    const handedOver = message.reason === "HostUpdating" && turn.state === "Running" && turn.line_count === 0;
+    if (message.reason === "HostDegraded" && turn.state === "Offered") {
+      this.requeue(turn.turn_id, session, this.boxUnborn(turn) ? "Stopped" : "Idle");
+      return null;
+    }
+    const handedOver =
+      message.reason === "HostUpdating" && turn.state === "Running" && (await this.lineCount(tenantId, turn)) === 0;
     if (handedOver || (message.reason === "NotClaimed" && IN_FLIGHT.includes(turn.state))) {
       this.ctx.storage.sql.exec(
-        "UPDATE turns SET state = 'Offered', updated_at = ? WHERE turn_id = ?",
+        "UPDATE turns SET state = 'Offered', offer_sent = 1, unheld_heartbeats = 0, updated_at = ? WHERE turn_id = ?",
         now,
         turn.turn_id,
       );
       const offeredAgain = { ...turn, state: "Offered" as const };
-      if (handedOver) return this.deferOffer(session, offeredAgain, now);
-      return this.offerMessage(session, offeredAgain);
+      if (!handedOver) return this.composeOffer(tenantId, session, offeredAgain);
+      await this.offerElsewhere(tenantId, session, offeredAgain);
+      return null;
     }
-    const creditExhausted =
-      message.reason === "HarnessReportedError" && /credit balance is too low/i.test(message.detail);
-    const reason = creditExhausted ? "CreditExhausted" : message.reason;
-    const detail = creditExhausted
-      ? "The provider's credit balance is too low. Add credits to the provider account, then send the turn again."
-      : reason === "CredentialRefused"
-        ? this.refusedSetDetail(session, message.detail)
+    const detail =
+      message.reason === "CredentialRefused"
+        ? this.refusedSetDetail(session, turn.turn_id, hostId, message.detail)
         : message.detail;
-    await this.failTurn(tenantId, turn.turn_id, reason, detail, message.failedAt);
+    await this.failTurn(tenantId, turn.turn_id, message.reason, detail, message.failedAt, "Idle", message.resetsAt);
     return null;
   }
 
-  private offeredTurn(
-    hostId: string,
-    message: TurnEvent | CloneFailed | TurnFailed | TurnClaim,
-  ): OfferedTurn | Refused {
+  private offeredTurn(hostId: string, message: TurnEvent | CloneFailed | TurnFailed): OfferedTurn | Refused {
     const turn = this.turnRow(message.turnId);
     const session = turn === null ? null : this.sessionRow(turn.session_id);
     if (turn === null || session === null || turn.host_id !== hostId) {
@@ -3598,13 +5105,17 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return { type: "Offered", turn, session };
   }
 
-  private async turnClaim(tenantId: string, hostId: string, message: TurnClaim): Promise<HostReply> {
-    const offered = this.offeredTurn(hostId, message);
-    if (offered.type === "Refused") return offered;
-    const { turn, session } = offered;
-    if (turn.state !== "Offered") {
-      if (session.state === "Stopped" && session.box_id === turn.box_id) {
-        await this.host(hostId).send({ type: "BoxDiscard", sessionId: session.session_id, boxId: turn.box_id });
+  private async turnClaim(hostId: string, message: TurnClaim): Promise<HostReply> {
+    const turn = this.turnRow(message.turnId);
+    if (turn === null) {
+      return refused(`host ${hostId} sent ${message.type} for turn ${message.turnId}, which is not offered to it`);
+    }
+    const matches = turn.host_id === hostId && turn.box_id === message.boxId;
+    if (matches && turn.state === "Running") return { type: "TurnClaimed", turnId: turn.turn_id };
+    if (!matches || turn.state !== "Offered" || turn.offer_sent !== 1) {
+      const session = this.sessionRow(turn.session_id);
+      if (session?.box_id !== message.boxId || session.state === "Stopped") {
+        await this.host(hostId).send({ type: "BoxDiscard", sessionId: turn.session_id, boxId: message.boxId });
       }
       return { type: "TurnWithdrawn", turnId: turn.turn_id };
     }
@@ -3612,102 +5123,26 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const sql = this.ctx.storage.sql;
     this.ctx.storage.transactionSync(() => {
       sql.exec("UPDATE turns SET state = 'Running', updated_at = ? WHERE turn_id = ?", now, turn.turn_id);
-      sql.exec(
-        "INSERT INTO turn_claims (turn_id, claimed_at) VALUES (?, ?) ON CONFLICT (turn_id) DO UPDATE SET claimed_at = excluded.claimed_at",
-        turn.turn_id,
-        now,
-      );
-      sql.exec("UPDATE sessions SET state = 'Running', updated_at = ? WHERE session_id = ?", now, session.session_id);
-      this.appendEvent({ event: "TurnStarted", turnId: turn.turn_id, sessionId: session.session_id }, now);
+      sql.exec("UPDATE sessions SET state = 'Running', updated_at = ? WHERE session_id = ?", now, turn.session_id);
+      this.appendEvent({ event: "TurnStarted", turnId: turn.turn_id, sessionId: turn.session_id }, now);
       sql.exec(
         `UPDATE prebuilds SET state = 'Building', updated_at = ?1 WHERE state = 'Dispatched'
         AND prebuild_id IN (SELECT prebuild_id FROM prebuild_sessions WHERE session_id = ?2)`,
         now,
-        session.session_id,
+        turn.session_id,
       );
     });
-    await this.timers(tenantId, session.session_id, {
-      Total: { turnId: turn.turn_id, at: now + settingsOf(this.env).turnTotalBudgetSeconds * 1000 },
-    });
     return { type: "TurnClaimed", turnId: turn.turn_id };
-  }
-
-  private async endingImageFetch<Reply>(
-    tenantId: string,
-    hostId: string,
-    message: TurnEvent | TurnFailed | TurnClaim,
-    handle: () => Promise<Reply>,
-  ): Promise<Reply> {
-    const now = Date.now();
-    const offered = this.offeredTurn(hostId, message);
-    if (offered.type === "Refused" || message.type === "TurnImageFetching") return handle();
-    const [fetch] = this.ctx.storage.sql
-      .exec<{ started_at: number }>(
-        "DELETE FROM turn_image_fetches WHERE turn_id = ? RETURNING started_at",
-        offered.turn.turn_id,
-      )
-      .toArray();
-    const reply = await handle();
-    if (fetch === undefined) return reply;
-    const { turn, session } = offered;
-    await this.recordTiming(tenantId, "turn.image_fetch.duration", turn, session, fetch.started_at, now);
-    return reply;
-  }
-
-  private async recordTiming(
-    tenantId: string,
-    metric: TimingMetric,
-    turn: TurnRow,
-    session: SessionRow,
-    startedAt: number,
-    endedAt: number,
-  ): Promise<void> {
-    const dimensions = { hostId: turn.host_id, harness: session.harness };
-    await this.env.TENANT_METRICS.getByName(tenantId)
-      .record(
-        timingBatch(metric, { turnId: turn.turn_id, sessionId: session.session_id, dimensions }, startedAt, endedAt),
-      )
-      .catch((error: unknown) => {
-        console.error(
-          `TurnTimingRejected: the metrics store refused ${metric} for turn ${turn.turn_id}: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      });
   }
 
   private async turnEvent(tenantId: string, { turn, session }: OfferedTurn, message: TurnEvent): Promise<void> {
     const now = Date.now();
     const sql = this.ctx.storage.sql;
-    if (message.type === "TurnImageFetching") {
-      sql.exec(
-        "INSERT INTO turn_image_fetches (turn_id, started_at) VALUES (?, ?) ON CONFLICT (turn_id) DO UPDATE SET started_at = excluded.started_at",
-        turn.turn_id,
-        now,
-      );
-      return;
-    }
-    if (message.type === "TurnRepositoryReady") {
-      if (turn.state !== "Running" || turn.line_count > 0) return;
-      const settings = settingsOf(this.env);
-      return this.timers(tenantId, session.session_id, {
-        FirstLine: { turnId: turn.turn_id, at: now + settings.turnFirstLineBudgetSeconds * 1000 },
-      });
-    }
+    if (message.type === "TurnImageFetching" || message.type === "TurnRepositoryReady") return;
     if (turn.state !== "Running") return;
-    if (message.type === "TurnLine") {
-      const [claim] =
-        turn.line_count === 0
-          ? sql
-              .exec<{ claimed_at: number }>(
-                "DELETE FROM turn_claims WHERE turn_id = ? RETURNING claimed_at",
-                turn.turn_id,
-              )
-              .toArray()
-          : [];
-      await this.appendLine(tenantId, session, turn, message.lineSeq, message.text, now);
-      if (claim === undefined) return;
-      return this.recordTiming(tenantId, "turn.first_output.duration", turn, session, claim.claimed_at, now);
-    }
-    const held = this.sessionRow(session.session_id)?.last_line_seq ?? 0;
+    if (message.type === "TurnLines")
+      return this.appendLines(tenantId, session, turn, message.firstLineSeq, message.lines, now);
+    const held = await this.lastLineSeq(tenantId, session, turn);
     if (message.lastLineSeq !== held) {
       return this.failTurn(
         tenantId,
@@ -3732,7 +5167,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       );
     }
     if (this.snapshotAsked(turn.turn_id)) return;
-    await this.chunks.write(tenantId, session.session_id, turn.turn_id, 1);
     if (message.warning !== undefined)
       sql.exec(
         "INSERT INTO turn_warnings (turn_id, warning, created_at) VALUES (?, ?, ?)",
@@ -3741,7 +5175,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
         now,
       );
     await this.requestSnapshot(tenantId, session, turn);
-    await this.timers(tenantId, session.session_id, { FirstLine: null, Total: null, HostOffline: null });
   }
 
   private snapshotAsked(turnId: string): boolean {
@@ -3751,211 +5184,147 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return row !== undefined;
   }
 
-  private async snapshotNotStored(tenantId: string, request: SnapshotRequestRow, detail: string): Promise<void> {
+  private async snapshotNotStored(
+    tenantId: string,
+    request: SnapshotRequestRow,
+    detail: string,
+    sessionState: "Idle" | "Stopped" = "Idle",
+  ): Promise<void> {
     await this.failTurn(
       tenantId,
       request.turn_id,
       "SnapshotNotStored",
       `${detail}; send the turn again`,
       iso(Date.now()),
+      sessionState,
     );
   }
 
   private printedResult(turnId: string): boolean {
     const [row] = this.ctx.storage.sql
-      .exec<{ turn_id: string }>("SELECT turn_id FROM turn_results WHERE turn_id = ?", turnId)
+      .exec<{ result_printed: number }>("SELECT result_printed FROM turns WHERE turn_id = ?", turnId)
       .toArray();
-    return row !== undefined;
+    return row?.result_printed === 1;
   }
 
-  private async endTurn(tenantId: string, turn: TurnRow, now: number, record: () => void): Promise<void> {
-    await this.chunks.write(tenantId, turn.session_id, turn.turn_id, 1);
-    const next = this.ctx.storage.transactionSync(() => {
-      record();
-      this.ctx.storage.sql.exec("DELETE FROM turn_image_fetches WHERE turn_id = ?", turn.turn_id);
-      this.ctx.storage.sql.exec("DELETE FROM turn_claims WHERE turn_id = ?", turn.turn_id);
-      this.ctx.storage.sql.exec("DELETE FROM turn_capacity_waits WHERE turn_id = ?", turn.turn_id);
+  private async endTurn(
+    tenantId: string,
+    turn: TurnRow,
+    now: number,
+    record: (ended: EndedTranscript) => string | undefined,
+  ): Promise<void> {
+    const ended = await this.endedTranscript(tenantId, turn);
+    const advanced = this.ctx.storage.transactionSync(() => {
+      const current = this.turnRow(turn.turn_id);
+      if (current === null || !IN_FLIGHT.includes(current.state) || current.host_id !== turn.host_id) return null;
+      const resetsAt = record(ended);
       releaseConnectorCredentials(this.ctx.storage.sql);
-      return this.takeNextWaiting(turn.session_id, now);
+      const next = this.takeNextWaiting(turn.session_id, now);
+      const reset = resetsAt === undefined ? null : Date.parse(resetsAt);
+      const resendScheduled = reset !== null && reset > Date.now() && next === null;
+      if (resendScheduled) scheduleResend(this.ctx.storage, turn.turn_id, turn.session_id, iso(reset));
+      return { next, resendScheduled };
     });
+    if (advanced === null) return;
+    const { next, resendScheduled } = advanced;
+    if (resendScheduled) await this.armAlarm();
+    this.runningTails.delete(turn.turn_id);
     const session = this.sessionRow(turn.session_id);
     const release = session?.state === "Idle" && session.box_retention === "Off";
-    if (release) this.startAfterTurnRelease(session, now);
-    const delay =
-      this.hostPrebuild(turn.session_id) === null && !release ? settingsOf(this.env).snapshotDelaySeconds * 1000 : 0;
-    await this.timers(tenantId, turn.session_id, {
-      FirstLine: null,
-      Total: null,
-      HostOffline: null,
-      Snapshot: { turnId: turn.turn_id, at: now + delay },
-    });
-    if (next !== null) await this.startWaiting(tenantId, turn.session_id, next, now);
+    if (release) this.setSessionState(session.session_id, "Stopping", now);
+    if (next !== null) return this.startWaiting(tenantId, turn.session_id, next);
+    const settled = this.sessionRow(turn.session_id);
+    if (settled?.state !== "Idle" && settled?.state !== "Stopping") return;
+    await this.requestSnapshot(tenantId, settled, turn);
   }
 
-  protected async deadlineReached(tenantId: string, due: SessionDueDeadline): Promise<void> {
-    const { turnId } = due.deadline;
-    const { name } = due;
-    const turn = this.turnRow(turnId);
-    if (turn === null) return;
-    const sessionId = turn.session_id;
-    const session = this.sessionRow(sessionId);
-    if (session === null) return;
-    const settings = settingsOf(this.env);
-    const failedAt = iso(Date.now());
-    if (name === "Snapshot") {
-      if (session.state !== "Idle" && session.state !== "Stopping") return;
-      return this.requestSnapshot(tenantId, session, turn);
-    }
-    const host = await this.hostName(tenantId, session.host_id);
-    if (name === "SnapshotAnswer") {
-      await this.snapshotUnanswered(tenantId, session, turn, host, failedAt);
-      await this.evictionSettled(tenantId, sessionId);
-      return this.prebuildUnstored(
-        tenantId,
-        session,
-        `host ${host} did not answer the snapshot within ${settings.snapshotDeadlineSeconds} seconds`,
-      );
-    }
-    if (name === "Teardown" && session.state === "Idle") return this.evictIdle(tenantId, session, turn);
-    if (name === "Teardown" && session.state === "Stopping") return this.teardown(tenantId, session, turnId);
-    if (name === "TeardownAnswer" && session.state === "Stopping") {
-      this.recordStopFailure(
-        sessionId,
-        "NotAnswered",
-        `host ${host} did not answer the teardown of the session's box within ${settings.snapshotDeadlineSeconds} seconds; check that its supervisor runs, then stop the session again`,
-        failedAt,
-      );
-      return this.returnToIdle(tenantId, sessionId);
-    }
-    if (name === "HostOffline" && turn.state === "Running" && (await this.hostOffline(session.host_id))) {
-      return this.failTurn(
-        tenantId,
-        turnId,
-        "HostOffline",
-        `host ${host} went offline during the turn and did not reconnect within ${settings.heartbeatDeadlineSeconds} seconds; check that its supervisor runs, then send the turn again`,
-        failedAt,
-      );
-    }
-    if (name === "FirstLine" && turn.state === "Running" && turn.line_count === 0) {
-      return this.failTurn(
-        tenantId,
-        turnId,
-        "NoFirstOutput",
-        `the harness wrote no line for the turn within ${settings.turnFirstLineBudgetSeconds} seconds of its repository being ready; check the box on host ${host}, then send the turn again`,
-        failedAt,
-      );
-    }
-    if (name === "Total" && turn.state === "Offered" && session.state === "Stopped") {
-      return this.failTurn(
-        tenantId,
-        turnId,
-        "Undelivered",
-        `no host of your tenant had room for the session's new box within ${settings.turnTotalBudgetSeconds} seconds of the turn's start, so it never ran; wait for running turns to finish, raise boxCapacity in runtime.json or enrol another host, then send the turn again`,
-        failedAt,
-        "Stopped",
-      );
-    }
-    if (name === "Total" && turn.state === "Offered" && this.waitsForCapacity(turnId)) {
-      return this.failTurn(
-        tenantId,
-        turnId,
-        "Undelivered",
-        `no host of your tenant had room for the turn within ${settings.turnTotalBudgetSeconds} seconds of its start, so it never ran; wait for running turns to finish, raise boxCapacity in runtime.json or enrol another host, then send the turn again`,
-        failedAt,
-      );
-    }
-    if (name === "Total" && turn.state === "Offered") {
-      const [refusal] = this.ctx.storage.sql
-        .exec<{ host_id: string; detail: string }>(
-          "SELECT host_id, detail FROM turn_refusals WHERE turn_id = ?",
-          turnId,
-        )
-        .toArray();
-      if (refusal !== undefined) {
-        return this.failTurn(
-          tenantId,
-          turnId,
-          "Undelivered",
-          `no host took the turn within ${settings.turnTotalBudgetSeconds} seconds of its first offer, so it never ran; host ${await this.hostName(tenantId, refusal.host_id)} last refused it: ${refusal.detail}`,
-          failedAt,
-        );
-      }
-      const presence = (await this.hostOffline(session.host_id)) ? "is offline" : "is online but never claimed it";
-      return this.failTurn(
-        tenantId,
-        turnId,
-        "Undelivered",
-        `no host took the turn within ${settings.turnTotalBudgetSeconds} seconds of its first offer, so it never ran; host ${host} ${presence}. Check that its supervisor runs and reads Online, then send the turn again`,
-        failedAt,
-      );
-    }
-    if (name === "Total" && turn.state === "Running") {
-      return this.failTurn(
-        tenantId,
-        turnId,
-        "TurnTimedOut",
-        `the turn did not finish within ${settings.turnTotalBudgetSeconds} seconds; send a smaller prompt or raise turnTotalBudgetSeconds`,
-        failedAt,
-      );
-    }
-  }
-
-  private async appendLine(
+  private async appendLines(
     tenantId: string,
     session: SessionRow,
     turn: TurnRow,
-    lineSeq: number,
-    text: string,
+    firstLineSeq: number,
+    texts: string[],
     now: number,
   ): Promise<void> {
-    const sql = this.ctx.storage.sql;
-    const held = this.sessionRow(session.session_id)?.last_line_seq ?? 0;
-    if (lineSeq > held + 1) {
+    const last = await this.lastLineSeq(tenantId, session, turn);
+    const lastLineSeq = firstLineSeq + texts.length - 1;
+    if (lastLineSeq <= last) return;
+    if (firstLineSeq > last + 1) {
       return this.failTurn(
         tenantId,
         turn.turn_id,
         "TranscriptGap",
-        `the turn sent lineSeq ${lineSeq}, but the control plane holds lines up to ${held}; the lines in between were lost on the channel, so send the turn again`,
+        `the turn sent lines from lineSeq ${firstLineSeq}, but the control plane holds lines up to ${last}; the lines in between were lost on the channel, so send the turn again`,
         iso(now),
       );
     }
-    const succeeded = successResultOf(HarnessSchema.parse(session.harness))?.(parseJson(text)) === true;
-    const pending = this.ctx.storage.transactionSync(() => {
-      const [current] = sql
-        .exec<{ last_line_seq: number }>("SELECT last_line_seq FROM sessions WHERE session_id = ?", session.session_id)
-        .toArray();
-      if (current === undefined || lineSeq <= current.last_line_seq) return null;
-      sql.exec(
-        "INSERT INTO transcript_pending (session_id, line_seq, turn_id, text, created_at) VALUES (?, ?, ?, ?, ?)",
-        session.session_id,
-        lineSeq,
-        turn.turn_id,
+    const fresh = texts.slice(last + 1 - firstLineSeq);
+    const lines = fresh.map((text, at) =>
+      toLine(tenantId, {
+        session_id: session.session_id,
+        line_seq: last + 1 + at,
+        turn_id: turn.turn_id,
         text,
-        now,
+        created_at: now,
+      }),
+    );
+    const harness = HarnessSchema.parse(session.harness);
+    const succeeded = successResultOf(harness);
+    if (succeeded !== null && fresh.some((text) => succeeded(parseJson(text)) === true))
+      this.ctx.storage.sql.exec(
+        "UPDATE turns SET result_printed = 1 WHERE turn_id = ? AND result_printed = 0",
+        turn.turn_id,
       );
-      sql.exec("UPDATE turns SET line_count = line_count + 1, updated_at = ? WHERE turn_id = ?", now, turn.turn_id);
-      if (succeeded) {
-        sql.exec("INSERT OR IGNORE INTO turn_results (turn_id, created_at) VALUES (?, ?)", turn.turn_id, now);
+    const storageKey = chunkKey(tenantId, session.session_id, turn.turn_id, last + 1, lastLineSeq);
+    const refused = await this.env.STORE.put(storageKey, encodeChunk(lines).body).then(
+      () => null,
+      (error: unknown) => errorOf(error).message,
+    );
+    if (refused !== null) {
+      console.error(`TranscriptNotStored: the transcript store refused lines of turn ${turn.turn_id}: ${refused}`);
+      return this.failTurn(
+        tenantId,
+        turn.turn_id,
+        "TranscriptGap",
+        `TranscriptNotStored: the transcript store refused the lines of this turn, so the control plane dropped them; send the turn again: ${refused}`,
+        iso(now),
+      );
+    }
+    this.rememberTail(
+      turn.turn_id,
+      this.runningTail(tenantId, turn).then((tail) => withChunk(tail, last + 1, lastLineSeq)),
+    );
+
+    const sockets = this.ctx.getWebSockets();
+    if (sockets.length === 0) return;
+    const raw = new Set<WebSocket>();
+    const compact = new Set<WebSocket>();
+    for (const socket of sockets) {
+      if (socket.readyState !== WebSocket.READY_STATE_OPEN) continue;
+      const { transcripts, follows } = EventAttachmentSchema.parse(socket.deserializeAttachment());
+      if (!transcripts) continue;
+      for (const follow of follows) {
+        if (follow.sessionId === session.session_id) (follow.compact ? compact : raw).add(socket);
       }
-      sql.exec(
-        "UPDATE sessions SET last_line_seq = ?, updated_at = ? WHERE session_id = ?",
-        lineSeq,
-        now,
-        session.session_id,
-      );
-      const [count] = sql
-        .exec<{ count: number }>(
-          "SELECT COUNT(*) AS count FROM transcript_pending WHERE session_id = ? AND turn_id = ?",
-          session.session_id,
-          turn.turn_id,
-        )
-        .toArray();
-      return count?.count ?? 0;
-    });
-    if (pending === null) return;
-    if (turn.line_count === 0) await this.timers(tenantId, session.session_id, { FirstLine: null });
-    if (pending >= settingsOf(this.env).transcriptChunkLines)
-      await this.chunks.write(tenantId, session.session_id, turn.turn_id, settingsOf(this.env).transcriptChunkLines);
+    }
+    if (raw.size === 0 && compact.size === 0) return;
+    const batch = {
+      sessionId: session.session_id,
+      turnId: turn.turn_id,
+      after: last,
+      sessionState: SessionStateSchema.parse(session.state),
+      lastLineSeq,
+    };
+    const compactor = compact.size === 0 ? null : compactorOf(harness);
+    for (const [isCompact, followers] of [
+      [false, raw],
+      [true, compact],
+    ] as const) {
+      if (followers.size === 0 || (isCompact && compactor === null)) continue;
+      const frame = transcriptBatchFrame(lines, isCompact ? compactor : null, batch);
+      const data = JSON.stringify(frame);
+      for (const socket of followers) sendEvent(socket, data);
+    }
   }
 
   private async failTurn(
@@ -3965,9 +5334,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     detail: string,
     failedAt: string,
     sessionState: "Idle" | "Failed" | "Stopping" | "Stopped" = "Idle",
+    resetsAt?: string,
   ): Promise<void> {
     const turn = this.turnRow(turnId);
     if (turn === null || !IN_FLIGHT.includes(turn.state)) return;
+    if (this.sessionRow(turn.session_id)?.host_id !== turn.host_id)
+      return this.recordTurnFailure(turn.session_id, turnId, reason, detail, failedAt, turn.line_count, Date.now());
     const unstored = reason === "SnapshotNotStored" || this.snapshotAsked(turnId);
     const failure = unstored
       ? {
@@ -3977,13 +5349,21 @@ export abstract class TenantSessions extends DurableObject<Env> {
       : { reason, detail };
     const now = Date.now();
     const sql = this.ctx.storage.sql;
-    await this.endTurn(tenantId, turn, now, () => {
-      this.recordTurnFailure(turn.session_id, turnId, failure.reason, failure.detail, failedAt, now);
+    await this.endTurn(tenantId, turn, now, (ended) => {
+      this.recordTurnFailure(turn.session_id, turnId, failure.reason, failure.detail, failedAt, ended.lineCount, now);
+      if (reason === "Cancelled" && turn.state === "Running")
+        sql.exec("INSERT INTO turn_cancels (turn_id) VALUES (?)", turnId);
       const unborn = sessionState === "Idle" && turn.state === "Offered" && this.boxUnborn(turn);
       const entered = unborn ? "Stopped" : sessionState;
-      if (unborn) sql.exec("DELETE FROM unreported_box_offers WHERE box_id = ?", turn.box_id);
-      sql.exec("UPDATE sessions SET state = ?, updated_at = ? WHERE session_id = ?", entered, now, turn.session_id);
+      sql.exec(
+        "UPDATE sessions SET state = ?, last_line_seq = ?, updated_at = ? WHERE session_id = ?",
+        entered,
+        ended.lastLineSeq,
+        now,
+        turn.session_id,
+      );
       this.sessionEntered(turn.session_id, entered, now);
+      return failure.reason === "PlanLimitReached" && entered === "Idle" ? resetsAt : undefined;
     });
     const prebuild = this.hostPrebuild(turn.session_id);
     if (prebuild === null) return;
@@ -3993,7 +5373,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       detail: `turn ${turnId} failed ${failure.reason}: ${failure.detail}`,
       fix: PREBUILD_FIX,
     } as const;
-    await this.failPrebuild(tenantId, prebuild.prebuild_id, ["Dispatched", "Building"], report, prebuild.log_url, now);
+    await this.failPrebuild(prebuild.prebuild_id, ["Dispatched", "Building"], report, prebuild.log_url, now);
   }
 
   private boxUnborn(turn: TurnRow): boolean {
@@ -4001,7 +5381,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.ctx.storage.sql
         .exec(
           `SELECT 1 FROM sessions WHERE session_id = ?1 AND box_id = ?2
-          AND NOT EXISTS (SELECT 1 FROM turns WHERE session_id = ?1 AND box_id = ?2 AND turn_id != ?3 AND state != 'Offered')`,
+          AND NOT EXISTS (SELECT 1 FROM turns AS b WHERE b.session_id = ?1 AND b.box_id = ?2 AND b.turn_id != ?3 AND b.state != 'Offered'
+            AND ${NOT_FOLDED("b")})`,
           turn.session_id,
           turn.box_id,
           turn.turn_id,
@@ -4019,7 +5400,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       )
       .toArray();
     const now = Date.now();
-    const snapshotId = crypto.randomUUID();
+    const snapshotId = newId();
     const snapshotSeq = (latest?.seq ?? 0) + 1;
     const storageKey = `${tenantId}/${session.session_id}/snapshots/${String(snapshotSeq).padStart(8, "0")}-${snapshotId}`;
     sql.exec(
@@ -4032,105 +5413,173 @@ export abstract class TenantSessions extends DurableObject<Env> {
       storageKey,
       now,
     );
+    await this.host(session.host_id).send(
+      await this.snapshotOrder(
+        {
+          snapshot_id: snapshotId,
+          session_id: session.session_id,
+          box_id: session.box_id,
+          turn_id: turn.turn_id,
+          snapshot_seq: snapshotSeq,
+          storage_key: storageKey,
+        },
+        now,
+      ),
+    );
+  }
+
+  private async snapshotOrder(
+    request: SnapshotRequestRow,
+    createdAt: number,
+  ): Promise<Extract<BoxOrder, { type: "SnapshotRequest" }>> {
     const deadlineSeconds = settingsOf(this.env).snapshotDeadlineSeconds;
     const uploadUrl = await signerOf(
       this.env,
       this.env.R2_BUCKET_NAME,
       this.env.R2_ACCESS_KEY_ID,
       this.env.R2_SECRET_ACCESS_KEY,
-    ).presign("PUT", storageKey, deadlineSeconds, new Date(now));
-    await this.timers(tenantId, session.session_id, {
-      SnapshotAnswer: { turnId: turn.turn_id, at: now + deadlineSeconds * 1000 },
-    });
-    await this.host(session.host_id).send({
+    ).presign("PUT", request.storage_key, deadlineSeconds, new Date(createdAt));
+    return {
       type: "SnapshotRequest",
-      snapshotId,
-      sessionId: session.session_id,
-      boxId: session.box_id,
-      turnId: turn.turn_id,
-      snapshotSeq,
-      storageKey,
+      snapshotId: request.snapshot_id,
+      sessionId: request.session_id,
+      boxId: request.box_id,
+      turnId: request.turn_id,
+      snapshotSeq: request.snapshot_seq,
+      storageKey: request.storage_key,
       uploadUrl,
-      uploadExpiresAt: iso(now + deadlineSeconds * 1000),
-    });
+      uploadExpiresAt: iso(this.uploadExpiresAt(createdAt)),
+    };
   }
 
-  private async snapshotUnanswered(
+  private async snapshotChecked(
     tenantId: string,
-    session: SessionRow,
-    turn: TurnRow,
-    host: string,
-    failedAt: string,
-  ): Promise<void> {
-    const sql = this.ctx.storage.sql;
-    const requests = sql
-      .exec<SnapshotRequestRow>(
-        "SELECT snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key FROM snapshot_requests WHERE session_id = ? AND turn_id = ?",
-        session.session_id,
-        turn.turn_id,
-      )
-      .toArray();
-    const seconds = settingsOf(this.env).snapshotDeadlineSeconds;
-    for (const request of requests) {
-      const detail = `host ${host} did not answer a snapshot within ${seconds} seconds, and its upload URL has expired; check that its supervisor runs`;
-      this.recordSnapshotFailure(request, "NotAnswered", detail, failedAt);
-      await this.snapshotNotStored(tenantId, request, detail);
-    }
-    if (requests.length > 0 && session.state === "Stopping")
-      this.setSessionState(session.session_id, "Idle", Date.now());
-  }
-
-  private dropPlacements(snapshotId: string): void {
-    const sql = this.ctx.storage.sql;
-    sql.exec("DELETE FROM snapshot_packs WHERE snapshot_id = ?", snapshotId);
-    sql.exec("DELETE FROM snapshot_chunks WHERE snapshot_id = ?", snapshotId);
-  }
-
-  private promotePlacements(snapshotId: string, now: number): void {
-    const sql = this.ctx.storage.sql;
-    sql.exec(
-      "INSERT OR IGNORE INTO packs (pack_digest, size_bytes, created_at) SELECT pack_digest, size_bytes, ?1 FROM snapshot_packs WHERE snapshot_id = ?2",
-      now,
-      snapshotId,
-    );
-    sql.exec(
-      "INSERT OR IGNORE INTO chunks (digest, pack_digest, byte_offset, byte_length) SELECT digest, pack_digest, byte_offset, byte_length FROM snapshot_chunks WHERE snapshot_id = ?",
-      snapshotId,
-    );
-    this.dropPlacements(snapshotId);
-  }
-
-  private async lateSnapshotDone(hostId: string, snapshotId: string): Promise<void> {
-    const [failure] = this.ctx.storage.sql
-      .exec<{ session_id: string; storage_key: string }>(
-        "SELECT session_id, storage_key FROM snapshot_failures WHERE snapshot_id = ? AND reason = 'NotAnswered'",
-        snapshotId,
-      )
-      .toArray();
-    if (failure === undefined || this.sessionRow(failure.session_id)?.host_id !== hostId) return;
-    if ((await this.env.STORE.head(failure.storage_key)) === null) return;
-    this.ctx.storage.transactionSync(() => this.promotePlacements(snapshotId, Date.now()));
-  }
-
-  private recordSnapshotFailure(request: SnapshotRequestRow, reason: string, detail: string, failedAt: string): void {
-    const sql = this.ctx.storage.sql;
-    this.ctx.storage.transactionSync(() => {
-      sql.exec("DELETE FROM snapshot_requests WHERE snapshot_id = ?", request.snapshot_id);
-      if (reason !== "NotAnswered") this.dropPlacements(request.snapshot_id);
-      sql.exec(
-        "INSERT INTO snapshot_failures (snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key, reason, detail, failed_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        request.snapshot_id,
-        request.session_id,
-        request.box_id,
-        request.turn_id,
-        request.snapshot_seq,
-        request.storage_key,
-        reason,
-        detail,
-        failedAt,
-        Date.now(),
-      );
+    hostId: string,
+    request: SnapshotRequestRow,
+  ): Promise<{ kind: "Rejected"; detail: string } | { kind: "Checked"; packs: string[]; unproven: string[] }> {
+    const rejected = async (detail: string) => ({
+      kind: "Rejected" as const,
+      detail: `host ${await this.hostName(tenantId, hostId)} ${detail}`,
     });
+    const root = await this.env.STORE.get(request.storage_key);
+    if (root === null) {
+      return rejected(
+        `answered SnapshotDone, but object storage holds no root under ${request.storage_key}; check the host's uploads to object storage`,
+      );
+    }
+    const parsed = SnapshotRootSchema.safeParse(await root.json());
+    if (!parsed.success) {
+      return rejected(
+        `stored snapshot root ${request.storage_key}, which is no snapshot root: ${parsed.error.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`).join("; ")}`,
+      );
+    }
+    const parts = await draftParts(this.env.STORE, request.storage_key);
+    if (parts.length === 0) {
+      return rejected(
+        `answered SnapshotDone, but the control plane holds no SnapshotPacks draft for snapshot ${request.snapshot_id}, so it cannot name its packs and the session keeps its previous snapshot`,
+      );
+    }
+    const packs = new Set<string>();
+    const unproven = new Set<string>();
+    for (const part of parts) {
+      for (const packDigest of part.packs) packs.add(packDigest);
+      for (const packDigest of part.unproven) unproven.add(packDigest);
+    }
+    if (packs.size > MAX_PACKS_PER_MANIFEST) {
+      return rejected(
+        `named ${packs.size} packs in the SnapshotPacks parts of snapshot ${request.snapshot_id}, above the ${MAX_PACKS_PER_MANIFEST} the control plane indexes, so the session keeps its previous snapshot`,
+      );
+    }
+    const writable = MAX_CLOSED_PACKS + parts.length + 1;
+    if (unproven.size > writable) {
+      return rejected(
+        `named ${unproven.size} unproven packs in ${parts.length} SnapshotPacks parts of snapshot ${request.snapshot_id}, more than the ${writable} a host can write, so the session keeps its previous snapshot`,
+      );
+    }
+    const unnamed = parsed.data.manifest.find((placement) => !packs.has(placement.packDigest));
+    if (unnamed !== undefined) {
+      return rejected(
+        `stored snapshot ${request.snapshot_id} whose root places its manifest in pack ${unnamed.packDigest}, which no SnapshotPacks part named, so the control plane cannot keep it and the session keeps its previous snapshot; update the supervisor`,
+      );
+    }
+    return { kind: "Checked", packs: [...packs], unproven: [...unproven] };
+  }
+
+  private async unheldPack(tenantId: string, unproven: string[]): Promise<string | undefined> {
+    const found = await Promise.all(unproven.map((packDigest) => this.env.STORE.head(packKey(tenantId, packDigest))));
+    return unproven.find((_, at) => found[at] === null);
+  }
+
+  private async snapshotOutcome(
+    tenantId: string,
+    hostId: string,
+    request: SnapshotRequestRow,
+    message: Extract<HostMessage, { type: "SnapshotDone" }>,
+  ): Promise<
+    | { kind: "Rejected"; reason: "Rejected" | "PackMissing"; detail: string }
+    | { kind: "Answered" }
+    | { kind: "Stored"; now: number; completes: boolean; next: string | null }
+  > {
+    const storageFailed = (error: unknown): string =>
+      `object storage failed while the control plane checked snapshot ${request.snapshot_id}, so the session keeps its previous snapshot: ${errorOf(error).message}`;
+    const checked = await this.snapshotChecked(tenantId, hostId, request).catch(
+      (error: unknown): { kind: "Rejected"; detail: string } => ({
+        kind: "Rejected",
+        detail: storageFailed(error),
+      }),
+    );
+    if (checked.kind === "Rejected") return { ...checked, reason: "Rejected" };
+    const missing = await this.unheldPack(tenantId, checked.unproven).catch((error: unknown) => ({
+      failed: storageFailed(error),
+    }));
+    if (typeof missing === "object") return { kind: "Rejected", reason: "Rejected", detail: missing.failed };
+    if (missing !== undefined) {
+      return {
+        kind: "Rejected",
+        reason: "PackMissing",
+        detail: `snapshot ${request.snapshot_id} names pack ${missing}, which object storage does not hold, so the session keeps its previous snapshot`,
+      };
+    }
+    const turn = this.turnRow(request.turn_id);
+    const ended = turn === null ? null : await this.endedTranscript(tenantId, turn);
+    return this.ctx.blockConcurrencyWhile(async () => {
+      const [stillPending] = this.ctx.storage.sql
+        .exec("SELECT 1 FROM snapshot_requests WHERE snapshot_id = ?", request.snapshot_id)
+        .toArray();
+      if (stillPending === undefined) return { kind: "Answered" };
+      await this.env.STORE.put(packListKey(request.storage_key), JSON.stringify(checked.packs));
+      return { kind: "Stored", ...this.storeSnapshot(request, message.uploadedBytes, ended) };
+    });
+  }
+
+  private recordSnapshotFailure(
+    request: SnapshotRequestRow,
+    reason: string,
+    detail: string,
+    failedAt: string,
+  ): boolean {
+    return this.ctx.storage.transactionSync(() => this.writeSnapshotFailure(request, reason, detail, failedAt));
+  }
+
+  private writeSnapshotFailure(request: SnapshotRequestRow, reason: string, detail: string, failedAt: string): boolean {
+    const sql = this.ctx.storage.sql;
+    const ended =
+      sql.exec("DELETE FROM snapshot_requests WHERE snapshot_id = ?", request.snapshot_id).rowsWritten === 0;
+    if (ended) return false;
+    sql.exec(
+      "INSERT INTO snapshot_failures (snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key, reason, detail, failed_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      request.snapshot_id,
+      request.session_id,
+      request.box_id,
+      request.turn_id,
+      request.snapshot_seq,
+      request.storage_key,
+      reason,
+      detail,
+      failedAt,
+      Date.now(),
+    );
+    return true;
   }
 
   private async snapshotAnswer(
@@ -4138,7 +5587,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
     hostId: string,
     message: Extract<HostMessage, { type: "SnapshotDone" | "SnapshotFailed" }>,
   ): Promise<Refused | null> {
+    const notStored = async (reason: SnapshotNotStored["reason"]): Promise<null> => {
+      await this.host(hostId).send({ type: "SnapshotNotStored", snapshotId: message.snapshotId, reason });
+      return null;
+    };
     const sql = this.ctx.storage.sql;
+    const answered = (): Promise<null> | null => {
+      const [stored] = sql.exec("SELECT 1 FROM snapshots WHERE snapshot_id = ?", message.snapshotId).toArray();
+      return stored === undefined ? notStored("RequestNotPending") : null;
+    };
     const [request] = sql
       .exec<SnapshotRequestRow>(
         "SELECT snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key FROM snapshot_requests WHERE snapshot_id = ?",
@@ -4146,8 +5603,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       )
       .toArray();
     if (request === undefined) {
-      if (message.type === "SnapshotDone") await this.lateSnapshotDone(hostId, message.snapshotId);
-      return null;
+      if (message.type === "SnapshotFailed") return null;
+      return answered();
     }
     const session = this.sessionRow(request.session_id);
     if (session?.host_id !== hostId) {
@@ -4156,42 +5613,56 @@ export abstract class TenantSessions extends DurableObject<Env> {
       );
     }
     if (message.type === "SnapshotFailed") {
-      await this.timers(tenantId, request.session_id, { SnapshotAnswer: null });
       this.recordSnapshotFailure(request, message.reason, message.detail, message.failedAt);
       const detail = `snapshot ${request.snapshot_id} failed ${message.reason}: ${message.detail}`;
-      await this.prebuildUnstored(tenantId, session, detail);
-      await this.snapshotNotStored(tenantId, request, detail);
-      if (session.state === "Stopping" && message.reason === "BoxNotFound") {
-        await this.timers(tenantId, session.session_id, { Teardown: { turnId: request.turn_id, at: Date.now() } });
+      await this.prebuildUnstored(session, detail);
+      const boxless = session.state === "Stopping" && message.reason === "BoxNotFound";
+      await this.snapshotNotStored(tenantId, request, detail, boxless ? "Stopped" : "Idle");
+      if (boxless) {
+        if (this.sessionRow(session.session_id)?.state === "Stopping")
+          this.setSessionState(session.session_id, "Stopped", Date.now());
+        await this.evictionSettled(tenantId, session.session_id);
       }
       if (session.state === "Stopping" && message.reason !== "BoxNotFound")
         await this.returnToIdle(tenantId, session.session_id);
       return null;
     }
-    if ((await this.env.STORE.head(request.storage_key)) === null) {
-      await this.timers(tenantId, request.session_id, { SnapshotAnswer: null });
-      const detail = `host ${await this.hostName(tenantId, hostId)} answered SnapshotDone, but object storage holds no root under ${request.storage_key}; check the host's uploads to object storage`;
-      this.recordSnapshotFailure(request, "UploadRejected", detail, iso(Date.now()));
-      await this.prebuildUnstored(tenantId, session, detail);
-      await this.snapshotNotStored(tenantId, request, detail);
+    const outcome = await this.snapshotOutcome(tenantId, hostId, request, message);
+    if (outcome.kind === "Answered") return answered();
+    if (outcome.kind === "Rejected") {
+      if (!this.recordSnapshotFailure(request, "UploadRejected", outcome.detail, iso(Date.now()))) return answered();
+      await this.prebuildUnstored(session, outcome.detail);
+      await this.snapshotNotStored(tenantId, request, outcome.detail);
       if (session.state === "Stopping") await this.returnToIdle(tenantId, session.session_id);
-      return null;
+      return notStored(outcome.reason);
     }
-    const root = await this.env.STORE.get(request.storage_key);
-    if (root === null) throw new Error(`snapshot root ${request.storage_key} was stored a moment ago and is gone`);
-    const parsed = SnapshotRootSchema.safeParse(await root.json());
-    if (!parsed.success) {
-      throw new Error(
-        `snapshot root ${request.storage_key} is no snapshot root: ${parsed.error.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`).join("; ")}`,
-      );
+    const { now, completes, next } = outcome;
+    await this.prebuildStored(tenantId, request, message.uploadedBytes, now);
+    const completed = this.sessionRow(session.session_id);
+    if (completes && completed?.state === "Idle" && completed.box_retention === "Off")
+      this.setSessionState(completed.session_id, "Stopping", now);
+    if (next !== null) await this.startWaiting(tenantId, request.session_id, next);
+    if (this.sessionRow(session.session_id)?.state === "Stopping") {
+      const latest = this.latestTurn(session.session_id, null);
+      if (latest === null)
+        throw new Error(`session ${session.session_id} has no turn, though a start always offers one`);
+      await this.stopBox(tenantId, session, latest);
     }
+    await this.collectSnapshots(tenantId, request, now);
+    return null;
+  }
+
+  private storeSnapshot(
+    request: SnapshotRequestRow,
+    uploadedBytes: number,
+    ended: EndedTranscript | null,
+  ): { now: number; completes: boolean; next: string | null } {
+    const sql = this.ctx.storage.sql;
     const now = Date.now();
     const completes = this.turnRow(request.turn_id)?.state === "Running";
     const state = this.hostPrebuild(request.session_id) === null ? "Idle" : "Stopping";
     const next = this.ctx.storage.transactionSync(() => {
       sql.exec("DELETE FROM snapshot_requests WHERE snapshot_id = ?", request.snapshot_id);
-      sql.exec("DELETE FROM box_eviction_blocks WHERE session_id = ?", request.session_id);
-      this.promotePlacements(request.snapshot_id, now);
       sql.exec(
         "INSERT INTO snapshots (snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key, size_bytes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         request.snapshot_id,
@@ -4200,34 +5671,30 @@ export abstract class TenantSessions extends DurableObject<Env> {
         request.turn_id,
         request.snapshot_seq,
         request.storage_key,
-        message.uploadedBytes,
+        uploadedBytes,
         now,
         now,
       );
-      if (!completes) return null;
-      sql.exec("UPDATE turns SET state = 'Completed', updated_at = ? WHERE turn_id = ?", now, request.turn_id);
-      sql.exec("UPDATE sessions SET state = ?, updated_at = ? WHERE session_id = ?", state, now, request.session_id);
+      if (!completes || ended === null) return null;
+      sql.exec(
+        "UPDATE turns SET state = 'Completed', line_count = ?, updated_at = ? WHERE turn_id = ?",
+        ended.lineCount,
+        now,
+        request.turn_id,
+      );
+      sql.exec(
+        "UPDATE sessions SET state = ?, last_line_seq = ?, updated_at = ? WHERE session_id = ?",
+        state,
+        ended.lastLineSeq,
+        now,
+        request.session_id,
+      );
       this.appendEvent({ event: "TurnCompleted", turnId: request.turn_id, sessionId: request.session_id }, now);
       this.sessionEntered(request.session_id, state, now);
-      sql.exec("DELETE FROM turn_image_fetches WHERE turn_id = ?", request.turn_id);
-      sql.exec("DELETE FROM turn_claims WHERE turn_id = ?", request.turn_id);
       releaseConnectorCredentials(sql);
       return this.takeNextWaiting(request.session_id, now);
     });
-    await this.timers(tenantId, request.session_id, { SnapshotAnswer: null });
-    await this.prebuildStored(tenantId, request, message.uploadedBytes, now);
-    const completed = this.sessionRow(session.session_id);
-    if (completes && completed?.state === "Idle" && completed.box_retention === "Off")
-      this.startAfterTurnRelease(completed, now);
-    if (next !== null) await this.startWaiting(tenantId, request.session_id, next, now);
-    await this.armIdleEviction(tenantId, request.session_id);
-    if (this.sessionRow(session.session_id)?.state === "Stopping") {
-      const latest = this.latestTurn(session.session_id, null);
-      if (latest === null)
-        throw new Error(`session ${session.session_id} has no turn, though a start always offers one`);
-      await this.snapshotOrTeardown(tenantId, session, latest);
-    }
-    await this.collectSnapshots(tenantId, request, now);
-    return null;
+    if (completes) this.runningTails.delete(request.turn_id);
+    return { now, completes, next };
   }
 }

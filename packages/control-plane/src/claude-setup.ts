@@ -1,4 +1,5 @@
 import {
+  BoxMemoryLimit,
   type ClaudeSetupFailureReasonSchema,
   ClaudeSetupHarnessSchema,
   ClaudeSetupMemberSchema,
@@ -6,8 +7,16 @@ import {
   ClaudeSetupStateSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
-import type { BootImage, ClaudeSetupBoxOffer } from "./channel/protocol.ts";
+import { type BootImage, type ClaudeSetupBoxOffer, SIZED_SETUP_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
+import type { BoxSize } from "./placement.ts";
 import type { Settings } from "./settings.ts";
+
+const LARGEST_HOST_DEFAULT_BOX_MIB = 4096;
+const SETUP_DISK_MIB = 32_768;
+export const SETUP_BOX: BoxSize = { boxMemoryMib: LARGEST_HOST_DEFAULT_BOX_MIB, boxDiskMib: SETUP_DISK_MIB };
+const SIZED_SETUP_BOX: BoxSize = { boxMemoryMib: BoxMemoryLimit.DefaultMib, boxDiskMib: SETUP_DISK_MIB };
+export const setupBox = (channelProtocol: number): BoxSize =>
+  channelProtocol >= SIZED_SETUP_CHANNEL_PROTOCOL ? SIZED_SETUP_BOX : SETUP_BOX;
 
 export type ClaudeSetup = z.infer<typeof ClaudeSetupSchema>;
 export type ClaudeSetupFailureReason = z.infer<typeof ClaudeSetupFailureReasonSchema>;
@@ -18,7 +27,7 @@ export type ClaudeSetupMember = z.infer<typeof ClaudeSetupMemberSchema>;
 export interface SetupCredential {
   member: ClaudeSetupMember;
   kind: "SubscriptionToken" | "CredentialFile";
-  provider: "Anthropic" | "OpenAi";
+  provider: "Anthropic" | "OpenAi" | "Google";
   name: string;
 }
 
@@ -35,7 +44,26 @@ export const SETUP_CREDENTIALS: Record<ClaudeSetupHarness, SetupCredential> = {
     provider: "OpenAi",
     name: "Codex",
   },
+  Antigravity: {
+    member: ClaudeSetupMemberSchema.enum.ANTIGRAVITY_OAUTH_TOKEN,
+    kind: "CredentialFile",
+    provider: "Google",
+    name: "Antigravity",
+  },
+  Gemini: {
+    member: ClaudeSetupMemberSchema.enum.GEMINI_OAUTH_CREDS_JSON,
+    kind: "CredentialFile",
+    provider: "Google",
+    name: "Gemini",
+  },
 };
+
+const GOOGLE_CODE_SECONDS = 300;
+
+const codeSeconds = (harness: ClaudeSetupHarness, budgets: ClaudeSetupBudgets): number =>
+  harness === "Gemini" || harness === "Antigravity"
+    ? Math.min(budgets.claudeSetupCodeBudgetSeconds, GOOGLE_CODE_SECONDS)
+    : budgets.claudeSetupCodeBudgetSeconds;
 
 export const TOKEN_LIFETIME_MS = 365 * 24 * 60 * 60 * 1000;
 
@@ -97,7 +125,7 @@ const timedOut = (
     return {
       kind: "Fail",
       reason: "SetupTimedOut",
-      detail: `no code reached Claude setup ${claudeSetupId} within claudeSetupCodeBudgetSeconds ${budgets.claudeSetupCodeBudgetSeconds} of its sign-in URL; ${START_AGAIN}, sign in at the new URL and submit the code the page shows`,
+      detail: `no code reached Claude setup ${claudeSetupId} within ${codeSeconds(harness, budgets)} seconds of its sign-in URL; ${START_AGAIN}, sign in at the new URL and submit the code the page shows`,
     };
   }
   return { kind: "Fail", reason: "SetupTimedOut", detail: mintTimedOut(claudeSetupId, budgets) };
@@ -119,7 +147,7 @@ export const advance = (
   if (event.kind === "BoxFailed") return { kind: "Fail", reason: event.reason, detail: event.detail };
   if (event.kind === "Url") {
     return state === "Starting"
-      ? { kind: "Advance", state: "AwaitingCode", dueInSeconds: budgets.claudeSetupCodeBudgetSeconds }
+      ? { kind: "Advance", state: "AwaitingCode", dueInSeconds: codeSeconds(harness, budgets) }
       : { kind: "Ignore" };
   }
   if (event.kind === "Code" && harness === "Codex") {
@@ -167,7 +195,17 @@ export type ClaudeSetupRow = {
   ended_at: number | null;
   created_at: number;
   updated_at: number;
+  box_memory_mib: number;
+  box_disk_mib: number;
 };
+
+export const boxOf = (row: ClaudeSetupRow): BoxSize => ({
+  boxMemoryMib: row.box_memory_mib,
+  boxDiskMib: row.box_disk_mib,
+});
+
+const offeredSize = (box: BoxSize): Partial<BoxSize> =>
+  box.boxMemoryMib === SETUP_BOX.boxMemoryMib && box.boxDiskMib === SETUP_BOX.boxDiskMib ? {} : box;
 
 export const stateOf = (row: ClaudeSetupRow): ClaudeSetupState => ClaudeSetupStateSchema.parse(row.state);
 
@@ -254,4 +292,7 @@ export const setupOffer = (
   tokenUrl: tokenUrl(row.endpoint, row.claude_setup_id),
   tokenCredential,
   expiresAt: iso(boxEndsAt(row.created_at, budgets)),
+  urlSeconds: budgets.claudeSetupUrlBudgetSeconds,
+  codeSeconds: codeSeconds(harnessOf(row), budgets),
+  ...offeredSize(boxOf(row)),
 });

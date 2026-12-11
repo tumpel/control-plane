@@ -83,7 +83,50 @@ import tenant0082 from "../migrations/tenant/0082_box_eviction_blocks.sql";
 import tenant0083 from "../migrations/tenant/0083_turn_capacity_waits.sql";
 import tenant0084 from "../migrations/tenant/0084_push_subscriptions.sql";
 import tenant0085 from "../migrations/tenant/0085_push_delivery.sql";
-import tenant0086 from "../migrations/tenant/0086_subscription_credit_exhausted_pauses.sql";
+import tenant0087 from "../migrations/tenant/0087_retries.sql";
+import tenant0088_1 from "../migrations/tenant/0088_1_drop_chunk_releases.sql";
+import tenant0088_2 from "../migrations/tenant/0088_2_drop_snapshot_packs.sql";
+import tenant0088_3 from "../migrations/tenant/0088_3_drop_session_chunks.sql";
+import tenant0088_4 from "../migrations/tenant/0088_4_drop_chunks.sql";
+import tenant0088_5 from "../migrations/tenant/0088_5_drop_packs.sql";
+import tenant0088_6 from "../migrations/tenant/0088_6_drop_snapshot_manifest_chunks.sql";
+import tenant0088_7 from "../migrations/tenant/0088_7_drop_snapshot_chunks.sql";
+import tenant0088 from "../migrations/tenant/0088_chunk_lists_in_object_storage.sql";
+import tenant0089 from "../migrations/tenant/0089_drop_alarm_bookkeeping.sql";
+import tenant0090 from "../migrations/tenant/0090_drop_bookkeeping.sql";
+import tenant0091 from "../migrations/tenant/0091_drop_transcript_tables.sql";
+import tenant0092 from "../migrations/tenant/0092_drop_ci_prebuilds.sql";
+import tenant0093 from "../migrations/tenant/0093_drop_build_providers.sql";
+import tenant0094 from "../migrations/tenant/0094_turns_offered.sql";
+import tenant0095 from "../migrations/tenant/0095_turns_in_flight.sql";
+import tenant0096 from "../migrations/tenant/0096_host_reports.sql";
+import tenant0097 from "../migrations/tenant/0097_reconcile_holdings.sql";
+import tenant0098 from "../migrations/tenant/0098_subscription_failures.sql";
+import tenant0099 from "../migrations/tenant/0099_sessions_host_state.sql";
+import tenant0100 from "../migrations/tenant/0100_start_signals.sql";
+import tenant0101 from "../migrations/tenant/0101_trigger_session_targets.sql";
+import tenant0102 from "../migrations/tenant/0102_claude_setup_waits.sql";
+import tenant0103 from "../migrations/tenant/0103_room_signals_outlive_waits.sql";
+import tenant0104 from "../migrations/tenant/0104_turn_folds.sql";
+import tenant0105 from "../migrations/tenant/0105_room_wait_box_size.sql";
+import tenant0106 from "../migrations/tenant/0106_host_disk_free.sql";
+import tenant0107 from "../migrations/tenant/0107_room_signal_rollback.sql";
+import tenant0108 from "../migrations/tenant/0108_host_reports_present.sql";
+import tenant0109 from "../migrations/tenant/0109_session_names.sql";
+import tenant0110 from "../migrations/tenant/0110_session_spine_items.sql";
+import tenant0111 from "../migrations/tenant/0111_welcome_holds.sql";
+import tenant0112 from "../migrations/tenant/0112_claude_setup_box_size.sql";
+import tenant0113 from "../migrations/tenant/0113_turn_resends.sql";
+import tenant0114 from "../migrations/tenant/0114_persona_secret_sets.sql";
+import tenant0115 from "../migrations/tenant/0115_credential_handover_holders.sql";
+import tenant0116 from "../migrations/tenant/0116_persona_tools.sql";
+import tenant0117 from "../migrations/tenant/0117_queued_starts.sql";
+import tenant0118 from "../migrations/tenant/0118_queued_start_sends.sql";
+import tenant0119 from "../migrations/tenant/0119_deteriorated_host_health.sql";
+import tenant0120 from "../migrations/tenant/0120_recall_webhooks.sql";
+import tenant0121 from "../migrations/tenant/0121_recall_wakes.sql";
+import tenant0122 from "../migrations/tenant/0122_trigger_schedule_tables.sql";
+import tenant0123 from "../migrations/tenant/0123_subscription_credit_exhausted_pauses.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -172,5 +215,48 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0083_turn_capacity_waits", sql: tenant0083 },
   { name: "0084_push_subscriptions", sql: tenant0084 },
   { name: "0085_push_delivery", sql: tenant0085 },
-  { name: "0086_subscription_credit_exhausted_pauses", sql: tenant0086 },
+  { name: "0087_retries", sql: tenant0087 },
+  { name: "0088_chunk_lists_in_object_storage", sql: tenant0088 },
+  { name: "0088_1_drop_chunk_releases", sql: tenant0088_1 },
+  { name: "0088_2_drop_snapshot_packs", sql: tenant0088_2 },
+  { name: "0088_3_drop_session_chunks", sql: tenant0088_3 },
+  { name: "0088_4_drop_chunks", sql: tenant0088_4 },
+  { name: "0088_5_drop_packs", sql: tenant0088_5 },
+  { name: "0088_6_drop_snapshot_manifest_chunks", sql: tenant0088_6 },
+  { name: "0088_7_drop_snapshot_chunks", sql: tenant0088_7 },
+  { name: "0089_drop_alarm_bookkeeping", sql: tenant0089 },
+  { name: "0090_drop_bookkeeping", sql: tenant0090 },
+  { name: "0091_drop_transcript_tables", sql: tenant0091 },
+  { name: "0092_drop_ci_prebuilds", sql: tenant0092 },
+  { name: "0093_drop_build_providers", sql: tenant0093 },
+  { name: "0094_turns_offered", sql: tenant0094 },
+  { name: "0095_turns_in_flight", sql: tenant0095 },
+  { name: "0096_host_reports", sql: tenant0096 },
+  { name: "0097_reconcile_holdings", sql: tenant0097 },
+  { name: "0098_subscription_failures", sql: tenant0098 },
+  { name: "0099_sessions_host_state", sql: tenant0099 },
+  { name: "0100_start_signals", sql: tenant0100 },
+  { name: "0101_trigger_session_targets", sql: tenant0101 },
+  { name: "0102_claude_setup_waits", sql: tenant0102 },
+  { name: "0103_room_signals_outlive_waits", sql: tenant0103 },
+  { name: "0104_turn_folds", sql: tenant0104 },
+  { name: "0105_room_wait_box_size", sql: tenant0105 },
+  { name: "0106_host_disk_free", sql: tenant0106 },
+  { name: "0107_room_signal_rollback", sql: tenant0107 },
+  { name: "0108_host_reports_present", sql: tenant0108 },
+  { name: "0109_session_names", sql: tenant0109 },
+  { name: "0110_session_spine_items", sql: tenant0110 },
+  { name: "0111_welcome_holds", sql: tenant0111 },
+  { name: "0112_claude_setup_box_size", sql: tenant0112 },
+  { name: "0113_turn_resends", sql: tenant0113 },
+  { name: "0114_persona_secret_sets", sql: tenant0114 },
+  { name: "0115_credential_handover_holders", sql: tenant0115 },
+  { name: "0116_persona_tools", sql: tenant0116 },
+  { name: "0117_queued_starts", sql: tenant0117 },
+  { name: "0118_queued_start_sends", sql: tenant0118 },
+  { name: "0119_deteriorated_host_health", sql: tenant0119 },
+  { name: "0120_recall_webhooks", sql: tenant0120 },
+  { name: "0121_recall_wakes", sql: tenant0121 },
+  { name: "0122_trigger_schedule_tables", sql: tenant0122 },
+  { name: "0123_subscription_credit_exhausted_pauses", sql: tenant0123 },
 ];

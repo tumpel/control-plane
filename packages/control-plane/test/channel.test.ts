@@ -3,11 +3,11 @@ import { generateKeyPairSync, type KeyObject, sign } from "node:crypto";
 import { test } from "node:test";
 import { ChannelProtocol, CloseCode } from "@tumpel/schemas";
 import * as control from "../src/channel/control.ts";
-import { refusedOrResent } from "../src/channel/failure.ts";
+import { refusal, resendable } from "../src/channel/failure.ts";
 import {
+  CHANNEL_PROTOCOL_NEWEST,
   type ControlEnvelope,
   emptyLedger,
-  HELD_SESSIONS_VERSION,
   type HostEnvelope,
   type HostMessage,
   helloBytes,
@@ -17,8 +17,17 @@ import {
   type StoredControlMessage,
 } from "../src/channel/protocol.ts";
 
+const NO_TELEMETRY = { instruments: [], samples: [], turns: [] };
+
 const HOST_ID = "host-1";
-const USAGE = { boxesWarm: 1, loadAverage: 0.5, memoryAvailableMib: 4096 };
+const USAGE = {
+  loadAverage: 0.5,
+  memoryAvailableMib: 4096,
+  memoryBudgetMib: 4096,
+  memoryHeldMib: 0,
+  diskBudgetMib: 100000,
+  diskHeldMib: 0,
+};
 
 const keyPair = (): { publicKey: string; privateKey: KeyObject } => {
   const pair = generateKeyPairSync("ed25519");
@@ -64,9 +73,17 @@ const turnOffer: StoredControlMessage = {
   harnessVersion: "1.0.0",
   model: "claude-test",
   prompt: "hello",
+  boxRetention: "Auto",
+  turnSeconds: 3600,
+  idleSeconds: 900,
 };
 
-const snapshotDone = (snapshotId: string): HostMessage => ({ type: "SnapshotDone", snapshotId, uploadedBytes: 10 });
+const snapshotDone = (snapshotId: string): HostMessage => ({
+  type: "SnapshotDone",
+  snapshotId,
+  uploadedBytes: 10,
+  chunkCount: 1,
+});
 
 const frame = (seq: number, ack: number, message: HostMessage): HostEnvelope => ({ type: "Frame", seq, ack, message });
 
@@ -91,6 +108,7 @@ const setup = (revoked = false, newer: Partial<control.MessageVersions> = {}) =>
       lastLineSeq: 0,
       snapshots: [],
       personaFiles: [],
+      tools: [],
       image: {
         kind: "Full",
         imageDigest: "b".repeat(64),
@@ -125,21 +143,34 @@ const setup = (revoked = false, newer: Partial<control.MessageVersions> = {}) =>
         },
         host: peer,
         ledger,
+        connection: {
+          load: (): control.ControlConnection => link.connection,
+          save: (connection: control.ControlConnection) => {
+            link.connection = connection;
+          },
+        },
         prepareOffer,
         prepareClaudeSetup: async (stored) => ({
           kind: "Withdrawn",
           message: { type: "ClaudeSetupBoxDiscard", claudeSetupId: stored.claudeSetupId, boxId: stored.boxId },
         }),
         messageVersions,
+        admitFrame: () => null,
         now: () => new Date("2026-11-14T10:00:00+00:00"),
       } satisfies control.ControlContext,
       deliver: async (envelope: HostEnvelope) => {
         const received = await control.receive(link.connection, JSON.stringify(envelope), link.context);
         link.connection = received.connection;
-        if (received.event.kind === "Message") control.acknowledge(link.context, received.event.frame);
+        if (received.event.kind === "Welcomed") await control.welcome(null, link.context);
+        if (received.event.kind === "Message" && link.connection.phase === "Open")
+          link.connection = control.acknowledge(link.connection, received.event.frame.seq, link.context);
         if (received.event.kind !== "None") link.events.push(received.event);
       },
-      hello: async (privateKey: KeyObject = keys.privateKey, protocolVersion: number = ChannelProtocol.Version) => {
+      hello: async (
+        privateKey: KeyObject = keys.privateKey,
+        protocolVersion: number = ChannelProtocol.Oldest,
+        resendFrom = 1,
+      ) => {
         const [challenge] = sent;
         assert.equal(challenge?.type, "Challenge");
         await link.deliver({
@@ -150,7 +181,9 @@ const setup = (revoked = false, newer: Partial<control.MessageVersions> = {}) =>
           signature: sign(null, helloBytes(challenge.nonce, HOST_ID), privateKey).toString("base64"),
           boxCapacity: 8,
           usage: USAGE,
-        });
+          heldTurnIds: [],
+          resendFrom,
+        } as HostEnvelope);
       },
       oldHello: async () => {
         const [challenge] = sent;
@@ -169,12 +202,14 @@ const setup = (revoked = false, newer: Partial<control.MessageVersions> = {}) =>
     link.connection = control.challenge(link.context.port);
     return link;
   };
-  return { connect, ledger, peer, turn };
+  return { connect, ledger, peer, turn, keys };
 };
 
 const closure = (link: { closed: Closed | null }): Closed | null => link.closed;
 
 const frames = (sent: ControlEnvelope[]) => sent.filter((envelope) => envelope.type === "Frame");
+
+const acks = (sent: ControlEnvelope[]) => sent.flatMap((envelope) => (envelope.type === "Ack" ? [envelope.seq] : []));
 
 test("the handshake verifies the signed nonce, welcomes the host and carries frames both ways", async () => {
   const channel = setup();
@@ -186,10 +221,13 @@ test("the handshake verifies the signed nonce, welcomes the host and carries fra
       kind: "Welcomed",
       boxCapacity: 8,
       usage: USAGE,
+      diskFree: { state: "NotReported" },
       supervisorVersion: "0.1.0",
-      protocolVersion: ChannelProtocol.Version,
+      protocolVersion: ChannelProtocol.Oldest,
+      channelProtocol: ChannelProtocol.Oldest,
       channelProtocolOldest: undefined,
       guestProtocol: undefined,
+      heldTurnIds: [],
     },
   ]);
   assert.deepEqual(
@@ -201,45 +239,37 @@ test("the handshake verifies the signed nonce, welcomes the host and carries fra
   assert.deepEqual(frames(link.sent), [{ type: "Frame", seq: 1, ack: 0, message: snapshotRequest("snap-1") }]);
   await link.deliver(frame(1, 1, snapshotDone("snap-1")));
   assert.deepEqual(link.events.at(-1), { kind: "Message", frame: frame(1, 1, snapshotDone("snap-1")) });
-  assert.deepEqual(channel.ledger.current, { received: 1, sent: 1, unacked: [] });
+  assert.deepEqual(acks(link.sent), [1]);
   assert.equal(link.closed, null);
 });
 
-test("a Hello on ChannelProtocol.Oldest is welcomed on that version", async () => {
-  const link = setup().connect();
-  await link.hello(undefined, ChannelProtocol.Oldest);
-  assert.equal(link.connection.phase, "Open");
-  assert.deepEqual(link.sent.at(-1), { type: "Welcome", hostId: HOST_ID, protocolVersion: ChannelProtocol.Oldest });
-  assert.deepEqual(link.events.at(-1), {
-    kind: "Welcomed",
-    boxCapacity: 8,
-    usage: USAGE,
-    supervisorVersion: "0.1.0",
-    protocolVersion: ChannelProtocol.Oldest,
-    channelProtocolOldest: undefined,
-    guestProtocol: undefined,
+for (const version of [ChannelProtocol.Oldest - 2, ChannelProtocol.Oldest - 1]) {
+  test(`a Hello on ${version}, below the snapshot packs of 39, is refused and the supervisor told to update`, async () => {
+    const link = setup().connect();
+    await link.hello(undefined, version);
+    assert.deepEqual(link.closed, {
+      code: CloseCode.UnsupportedVersion,
+      reason: `protocol version ${version} is not supported; this control plane speaks ${ChannelProtocol.Oldest} to ${CHANNEL_PROTOCOL_NEWEST}, update the supervisor`,
+    });
+    assert.equal(link.connection.phase, "Closed");
   });
-});
+}
 
-test("a Hello on ChannelProtocol.Version is welcomed on that version", async () => {
+test("a Hello above the newest channel version this control plane speaks that names no older version it speaks is refused as an unsupported version", async () => {
   const link = setup().connect();
-  await link.hello(undefined, ChannelProtocol.Version);
-  assert.equal(link.connection.phase, "Open");
-  assert.deepEqual(link.sent.at(-1), { type: "Welcome", hostId: HOST_ID, protocolVersion: ChannelProtocol.Version });
-});
-
-test("a Hello one below ChannelProtocol.Oldest is refused as an unsupported version", async () => {
-  const link = setup().connect();
-  await link.hello(undefined, ChannelProtocol.Oldest - 1);
+  await link.hello(undefined, CHANNEL_PROTOCOL_NEWEST + 1);
   assert.equal(link.closed?.code, CloseCode.UnsupportedVersion);
   assert.equal(link.connection.phase, "Closed");
 });
 
-test("a Hello one above ChannelProtocol.Version is refused as an unsupported version", async () => {
-  const link = setup().connect();
-  await link.hello(undefined, ChannelProtocol.Version + 1);
-  assert.equal(link.closed?.code, CloseCode.UnsupportedVersion);
-  assert.equal(link.connection.phase, "Closed");
+test("a Hello on 43 opens without the free disk fields that a Hello on 44 must carry", async () => {
+  const before = setup().connect();
+  await before.hello(undefined, 43);
+  assert.equal(before.connection.phase, "Open");
+  const after = setup().connect();
+  await after.hello(undefined, 44);
+  assert.equal(after.closed?.code, CloseCode.ProtocolError);
+  assert.match(after.closed?.reason ?? "", /diskAvailableMib/);
 });
 
 test("a Hello signed by another key is closed as a bad signature", async () => {
@@ -255,7 +285,7 @@ test("a Hello on protocol version 1, without the fields later versions added, is
   assert.equal(link.closed?.code, CloseCode.UnsupportedVersion);
   assert.equal(
     link.closed?.reason,
-    `protocol version 1 is not supported; this control plane speaks ${ChannelProtocol.Oldest} to ${ChannelProtocol.Version}, update the supervisor`,
+    `protocol version 1 is not supported; this control plane speaks ${ChannelProtocol.Oldest} to ${CHANNEL_PROTOCOL_NEWEST}, update the supervisor`,
   );
   assert.equal(link.connection.phase, "Closed");
 });
@@ -322,14 +352,15 @@ test("a frame whose handling fails retryably stays unrecorded for the host to re
   const handle = async (envelope: HostEnvelope, error: unknown) => {
     const received = await control.receive(link.connection, JSON.stringify(envelope), link.context);
     link.connection = received.connection;
-    if (received.event.kind !== "Message") return received.event.kind;
-    const reply = refusedOrResent(received.event.frame.message.type, error);
-    control.acknowledge(link.context, received.event.frame);
+    if (received.event.kind !== "Message" || link.connection.phase !== "Open") return received.event.kind;
+    if (resendable(error)) return "Unstored";
+    const reply = refusal(received.event.frame.message.type, error);
     control.refuseFrame(link.context.port, received.event.frame.seq, reply.reason);
+    link.connection = control.acknowledge(link.connection, received.event.frame.seq, link.context);
     return reply.reason;
   };
   const retryable = Object.assign(new Error("Network connection lost."), { retryable: true });
-  await assert.rejects(handle(frame(1, 0, snapshotDone("snap-1")), retryable), /Network connection lost/);
+  assert.equal(await handle(frame(1, 0, snapshotDone("snap-1")), retryable), "Unstored");
   const deterministic = new Error("string or blob too big: SQLITE_TOOBIG");
   assert.match(
     String(await handle(frame(1, 0, snapshotDone("snap-1")), deterministic)),
@@ -345,10 +376,10 @@ test("a frame over the host frame bound is refused before it is read, and the ne
   const link = setup().connect();
   await link.hello();
   const line: HostMessage = {
-    type: "TurnLine",
+    type: "TurnLines",
     turnId: "turn-1",
-    lineSeq: 1,
-    text: "x".repeat(control.MAX_HOST_FRAME_BYTES),
+    firstLineSeq: 1,
+    lines: ["x".repeat(control.MAX_HOST_FRAME_BYTES)],
   };
   const received = await control.receive(link.connection, JSON.stringify(frame(1, 0, line)), link.context);
   link.connection = received.connection;
@@ -375,46 +406,7 @@ test("a frame and message carrying fields this control plane does not know are r
   await link.deliver(extended);
   assert.equal(link.closed, null);
   assert.deepEqual(link.events.at(-1), { kind: "Message", frame: frame(1, 0, snapshotDone("snap-1")) });
-  assert.equal(channel.ledger.current.received, 1);
-});
-
-const telemetryBatch: HostMessage = {
-  type: "TelemetryBatch",
-  instruments: [{ metric: "host.load.1m", unit: "1", kind: "Sample", description: "one-minute load average" }],
-  samples: [{ metric: "host.load.1m", at: "2026-11-17T10:00:00+01:00", value: 0.5, dimensions: {} }],
-  turns: [],
-};
-
-test("a TelemetryBatch on a connection below its version is refused and acked, and the next frame follows it", async () => {
-  const channel = setup();
-  const link = channel.connect();
-  await link.hello(undefined, control.TELEMETRY_BATCH_VERSION - 1);
-  await link.deliver(frame(1, 0, telemetryBatch));
-  await link.deliver(frame(2, 0, snapshotDone("snap-2")));
-  assert.equal(link.closed, null);
-  assert.deepEqual(
-    link.sent.filter((envelope) => envelope.type === "FrameRefused"),
-    [
-      {
-        type: "FrameRefused",
-        seq: 1,
-        reason: `frame 1 carries TelemetryBatch, which needs protocol version ${control.TELEMETRY_BATCH_VERSION}; this connection speaks ${control.TELEMETRY_BATCH_VERSION - 1}, update the supervisor`,
-      },
-    ],
-  );
-  assert.deepEqual(
-    link.events.slice(1).map((event) => event.kind),
-    ["FrameRefused", "Message"],
-  );
-  assert.equal(channel.ledger.current.received, 2);
-});
-
-test("a TelemetryBatch on a connection that speaks its version is accepted as a message", async () => {
-  const link = setup().connect();
-  await link.hello(undefined, control.TELEMETRY_BATCH_VERSION);
-  await link.deliver(frame(1, 0, telemetryBatch));
-  assert.equal(link.closed, null);
-  assert.deepEqual(link.events.at(-1), { kind: "Message", frame: frame(1, 0, telemetryBatch) });
+  assert.deepEqual(acks(link.sent), [1]);
 });
 
 test("after a reconnect the control plane resends unacked frames, each turn offer with a freshly minted grant", async () => {
@@ -432,7 +424,7 @@ test("after a reconnect the control plane resends unacked frames, each turn offe
   assert.equal(JSON.stringify(channel.ledger.current).includes("secret-"), false);
 
   const second = channel.connect();
-  await second.hello();
+  await second.hello(undefined, ChannelProtocol.Oldest, 2);
   const resent = frames(second.sent);
   assert.deepEqual(
     resent.map((envelope) => envelope.type === "Frame" && [envelope.seq, envelope.ack, envelope.message.type]),
@@ -448,7 +440,6 @@ test("after a reconnect the control plane resends unacked frames, each turn offe
   assert.equal(again.message.credential.credentialHandoverId, "grant-2");
   assert.deepEqual({ ...again.message, credential: offered.message.credential }, offered.message);
 
-  await second.deliver(frame(1, 0, snapshotDone("snap-1")));
   await second.deliver(frame(2, 2, snapshotDone("snap-2")));
   assert.deepEqual(
     [...first.events, ...second.events].filter((event) => event.kind === "Message"),
@@ -457,8 +448,21 @@ test("after a reconnect the control plane resends unacked frames, each turn offe
       { kind: "Message", frame: frame(2, 2, snapshotDone("snap-2")) },
     ],
   );
-  assert.deepEqual(channel.ledger.current, { received: 2, sent: 2, unacked: [] });
   assert.equal(second.closed, null);
+});
+
+test("an older channel receives an Antigravity withdrawal on both send and replay", async () => {
+  const channel = setup();
+  const first = channel.connect();
+  await first.hello();
+  await control.send(first.connection, { ...turnOffer, harness: "Antigravity" }, first.context);
+
+  const reconnected = channel.connect();
+  await reconnected.hello();
+  for (const link of [first, reconnected]) {
+    const [frame] = frames(link.sent);
+    assert.deepEqual(frame?.message, { type: "TurnWithdrawn", turnId: turnOffer.turnId });
+  }
 });
 
 test("a frame whose handling failed stays unacknowledged, so its resend is handled again and the next frame waits for it", async () => {
@@ -471,7 +475,7 @@ test("a frame whose handling failed stays unacknowledged, so its resend is handl
     link.context,
   );
   assert.deepEqual(failed.event, { kind: "Message", frame: frame(1, 0, snapshotDone("snap-1")) });
-  assert.equal(channel.ledger.current.received, 0);
+  assert.deepEqual(acks(link.sent), []);
 
   const resent = await control.receive(
     failed.connection,
@@ -479,33 +483,47 @@ test("a frame whose handling failed stays unacknowledged, so its resend is handl
     link.context,
   );
   assert.deepEqual(resent.event, { kind: "Message", frame: frame(1, 0, snapshotDone("snap-1")) });
-  assert.ok(resent.event.kind === "Message");
-  control.acknowledge(link.context, resent.event.frame);
-  assert.equal(channel.ledger.current.received, 1);
+  assert.ok(resent.event.kind === "Message" && resent.connection.phase === "Open");
+  control.acknowledge(resent.connection, resent.event.frame.seq, link.context);
+  assert.deepEqual(acks(link.sent), [1]);
   assert.equal(link.closed, null);
 });
 
-test("two sends never take the same seq, and a frame sent while an offer is prepared goes out ahead of it in seq order", async () => {
+test("a frame is stored before its offer is prepared, and a frame sent while an offer is prepared goes out after it in seq order", async () => {
   const channel = setup();
   const link = channel.connect();
   await link.hello();
   let release = (): void => undefined;
+  let started = (): void => undefined;
+  const preparing = new Promise<void>((resolve) => {
+    started = resolve;
+  });
   const prepared = link.context.prepareOffer;
   link.context.prepareOffer = async () => {
     await new Promise<void>((resolve) => {
       release = resolve;
+      started();
     });
     return prepared();
   };
   const offering = control.send(link.connection, turnOffer, link.context);
-  await control.send(link.connection, { type: "TurnClaimed", turnId: "turn-0" }, link.context);
+  await preparing;
+  const claimed = control.send(link.connection, { type: "TurnClaimed", turnId: "turn-0" }, link.context);
+  assert.deepEqual(
+    channel.ledger.current.unacked.map((unacked) => [unacked.seq, unacked.message.type]),
+    [
+      [1, "TurnOffer"],
+      [2, "TurnClaimed"],
+    ],
+  );
+  assert.deepEqual(frames(link.sent), []);
   release();
-  await offering;
+  await Promise.all([offering, claimed]);
   assert.deepEqual(
     frames(link.sent).map((envelope) => envelope.type === "Frame" && [envelope.seq, envelope.message.type]),
     [
-      [1, "TurnClaimed"],
-      [2, "TurnOffer"],
+      [1, "TurnOffer"],
+      [2, "TurnClaimed"],
     ],
   );
 });
@@ -520,7 +538,7 @@ test("a Hello below an unacked frame's version is closed as an unsupported versi
   await link.hello();
   assert.deepEqual(link.closed, {
     code: CloseCode.UnsupportedVersion,
-    reason: `frame 2 carries TurnWithdrawn, which needs protocol version ${ChannelProtocol.Version + 1}; this connection speaks ${ChannelProtocol.Version}, update the supervisor`,
+    reason: `frame 2 carries TurnWithdrawn, which needs protocol version ${ChannelProtocol.Version + 1}; this connection speaks ${ChannelProtocol.Oldest}, update the supervisor`,
   });
   assert.equal(link.connection.phase, "Closed");
   assert.deepEqual(frames(link.sent), []);
@@ -581,34 +599,115 @@ test("revoke closes a live connection, and a revoked host's next Hello is closed
   assert.deepEqual(channel.ledger.current, before);
 });
 
-test("only the first heartbeat after Welcome reports the held sessions, once per connection", async () => {
+test("every heartbeat reports what the host holds", async () => {
   const channel = setup();
-  const first = channel.connect();
-  await first.hello();
-  const beat = (heldSessionIds: string[]): HostEnvelope => ({
-    type: "Heartbeat",
-    sentAt: "2026-11-18T10:00:00+01:00",
+  const current = channel.connect();
+  await current.hello();
+  const beat = (heldTurnIds: string[]) =>
+    ({
+      type: "Heartbeat",
+      sentAt: "2026-11-18T10:00:00+01:00",
+      usage: USAGE,
+      heldSessionIds: ["session-1"],
+      heldClaudeSetupIds: [],
+      heldTurnIds,
+      ack: 0,
+      telemetry: NO_TELEMETRY,
+    }) as HostEnvelope;
+  await current.deliver(beat(["turn-1"]));
+  await current.deliver(beat([]));
+  const reported = (heldTurnIds: string[]) => ({
+    kind: "Heartbeat",
     usage: USAGE,
-    heldSessionIds,
+    diskFree: { state: "NotReported" },
+    reportedHealth: "Healthy",
+    heldTurnIds,
+    heldSessionIds: ["session-1"],
+    heldClaudeSetupIds: [],
+    telemetry: NO_TELEMETRY,
   });
-  await first.deliver(beat(["session-1"]));
-  await first.deliver(beat([]));
-  assert.deepEqual(first.events.slice(1), [
-    { kind: "FirstHeartbeat", usage: USAGE, heldSessionIds: ["session-1"] },
-    { kind: "Heartbeat", usage: USAGE },
-  ]);
-
-  const second = channel.connect();
-  await second.hello();
-  await second.deliver(beat([]));
-  assert.deepEqual(second.events.at(-1), { kind: "FirstHeartbeat", usage: USAGE, heldSessionIds: [] });
+  assert.deepEqual(current.events.slice(1), [reported(["turn-1"]), reported([])]);
 });
 
-test("a heartbeat from a host before the held sessions version reports nothing", async () => {
-  const link = setup().connect();
-  await link.hello(undefined, HELD_SESSIONS_VERSION - 1);
-  const heartbeat = { type: "Heartbeat", sentAt: "2026-11-18T10:00:00+01:00", usage: USAGE };
-  const received = await control.receive(link.connection, JSON.stringify(heartbeat), link.context);
-  assert.deepEqual(received.event, { kind: "Heartbeat", usage: USAGE });
-  assert.equal(link.closed, null);
+test("a Hello offering 37 to 39 is welcomed on 39 with no ack and its resendFrom as the cursor", async () => {
+  const channel = setup();
+  const link = channel.connect();
+  const [challenge] = link.sent;
+  assert.equal(challenge?.type, "Challenge");
+  await link.deliver({
+    type: "Hello",
+    hostId: HOST_ID,
+    protocolVersion: 39,
+    channelProtocolOldest: 37,
+    supervisorVersion: "0.1.0",
+    signature: sign(null, helloBytes(challenge.nonce, HOST_ID), channel.keys.privateKey).toString("base64"),
+    boxCapacity: 8,
+    usage: USAGE,
+    heldTurnIds: [],
+    resendFrom: 4,
+  } as HostEnvelope);
+  assert.deepEqual(link.connection, { phase: "Open", protocolVersion: 39, cursor: 3, replayedThrough: 0 });
+  assert.deepEqual(link.sent.at(-1), {
+    type: "Welcome",
+    hostId: HOST_ID,
+    protocolVersion: 39,
+  });
+});
+
+const stored39 = async () => {
+  const channel = setup();
+  const link = channel.connect();
+  await link.hello(undefined, ChannelProtocol.Oldest, 3);
+  return { channel, link };
+};
+
+test("on 39 a frame below resendFrom is a duplicate acked again, the next is acked once its effect is stored and its ack drops stored outbound frames", async () => {
+  const { channel, link } = await stored39();
+  await link.deliver(frame(2, 0, snapshotDone("snap-2")));
+  await link.deliver(frame(3, 0, snapshotDone("snap-3")));
+  await link.deliver(frame(3, 0, snapshotDone("snap-3")));
+  assert.deepEqual(
+    link.events.filter((event) => event.kind === "Message"),
+    [{ kind: "Message", frame: frame(3, 0, snapshotDone("snap-3")) }],
+  );
+  assert.deepEqual(acks(link.sent), [2, 3, 3]);
+  await control.send(link.connection, snapshotRequest("snap-4"), link.context);
+  assert.deepEqual(frames(link.sent).at(-1), { type: "Frame", seq: 1, ack: 3, message: snapshotRequest("snap-4") });
+  await link.deliver(frame(4, 1, snapshotDone("snap-4")));
+  assert.deepEqual(channel.ledger.current.unacked, []);
+});
+
+test("on 39 a Heartbeat ack drops the stored outbound frames up to it and carries its telemetry", async () => {
+  const { channel, link } = await stored39();
+  await control.send(link.connection, snapshotRequest("snap-1"), link.context);
+  await control.send(link.connection, snapshotRequest("snap-2"), link.context);
+  const telemetry = {
+    instruments: [],
+    samples: [{ metric: "host.load.1m", at: "2026-11-23T10:00:00+01:00", value: 0.5, dimensions: {} }],
+    turns: [],
+  };
+  await link.deliver({
+    type: "Heartbeat",
+    sentAt: "2026-11-23T10:00:00+01:00",
+    usage: USAGE,
+    heldSessionIds: [],
+    heldClaudeSetupIds: [],
+    heldTurnIds: [],
+    ack: 1,
+    telemetry,
+  } as HostEnvelope);
+  assert.deepEqual(
+    channel.ledger.current.unacked.map((unacked) => unacked.seq),
+    [2],
+  );
+  assert.deepEqual(link.events.at(-1), {
+    kind: "Heartbeat",
+    usage: USAGE,
+    diskFree: { state: "NotReported" },
+    reportedHealth: "Healthy",
+    heldTurnIds: [],
+    heldSessionIds: [],
+    heldClaudeSetupIds: [],
+    telemetry,
+  });
 });

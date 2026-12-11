@@ -7,12 +7,13 @@ import {
 } from "@tumpel/schemas";
 import { SETUP_CREDENTIALS } from "./claude-setup";
 import { pinnedEntry } from "./harness-catalog";
-import { listHosts } from "./hosts";
+import { listHostRecords } from "./hosts";
 import { issues, json, parseBody, problem } from "./http";
 import type { Caller } from "./identity";
 import type { Env } from "./index";
+import { degradedOnly, placementRefusals } from "./placement";
 import { releaseUnreadable } from "./releases";
-import { placeableFix, why } from "./sessions";
+import { placeableFix, why } from "./sessions.ts";
 import { tenantApi } from "./tenant-api.ts";
 
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
@@ -64,7 +65,7 @@ const start = async (request: Request, url: URL, env: Env, caller: Caller): Prom
     });
   }
   const now = Date.now();
-  const hosts = await listHosts(env.DB, caller.tenantId);
+  const hosts = await listHostRecords(env, caller.tenantId);
   const { started } = await tenant.call("startClaudeSetup", {
     tenantId: caller.tenantId,
     input: {
@@ -95,14 +96,28 @@ const start = async (request: Request, url: URL, env: Env, caller: Caller): Prom
       fix: `Remove ${started.name} from the set, or set up ${name} for another set, then ${START_AGAIN}`,
     });
   }
+  const refused = placementRefusals(started.hosts);
+  if (degradedOnly(refused)) {
+    return problem(409, {
+      code: "HostDegraded",
+      title: "No healthy host",
+      detail: `no host of your tenant is healthy: ${refused.map(why).join(", ")}`,
+      fix: `Check that tumpel-supervisor runs on a host and reaches the control plane, then ${START_AGAIN}`,
+    });
+  }
   return problem(409, {
     code: "NoHostOnline",
     title: "No host online",
     detail:
-      started.hosts.length === 0
-        ? "your tenant has no hosts"
-        : `no host of your tenant can run the setup box: ${started.hosts.map(why).join(", ")}`,
-    fix: placeableFix(started.hosts, START_AGAIN),
+      refused.length === 0
+        ? harness === "Antigravity"
+          ? "no host of your tenant supports Antigravity"
+          : "your tenant has no hosts"
+        : `no host of your tenant can run the setup box: ${refused.map(why).join(", ")}`,
+    fix:
+      refused.length === 0 && harness === "Antigravity"
+        ? "Update the supervisor on a host, then start the Antigravity sign-in again"
+        : placeableFix(refused, "Setup", START_AGAIN),
   });
 };
 

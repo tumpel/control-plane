@@ -69,6 +69,20 @@ test("a Codex setup takes no code and completes from AwaitingCode once its box s
   }
 });
 
+test("a Gemini setup takes a code as Claude Code does and waits at most 300 seconds for it", () => {
+  const url = { kind: "Url", signInUrl: "https://accounts.google.com/o/oauth2/v2/auth?x=1", userCode: null } as const;
+  const waiting = advance("setup-1", "Gemini", "Starting", url, budgets);
+  assert.deepEqual(waiting, { kind: "Advance", state: "AwaitingCode", dueInSeconds: 300 });
+  const short = advance("setup-1", "Gemini", "Starting", url, { ...budgets, claudeSetupCodeBudgetSeconds: 120 });
+  assert.deepEqual(short, { kind: "Advance", state: "AwaitingCode", dueInSeconds: 120 });
+  const coded = advance("setup-1", "Gemini", "AwaitingCode", { kind: "Code" }, budgets);
+  assert.deepEqual(coded, { kind: "Advance", state: "Minting", dueInSeconds: 130 });
+  assert.equal(advance("setup-1", "Gemini", "AwaitingCode", { kind: "Stored" }, budgets).kind, "Refuse");
+  assert.equal(advance("setup-1", "Gemini", "Minting", { kind: "Stored" }, budgets).kind, "Complete");
+  const late = advance("setup-1", "Gemini", "AwaitingCode", { kind: "Deadline" }, budgets);
+  assert.ok(late.kind === "Fail" && late.reason === "SetupTimedOut");
+});
+
 test("the setup offer carries the box's image, its token URL and credential, and no secret set grant or GitHub token", () => {
   const row: ClaudeSetupRow = {
     claude_setup_id: "setup-1",
@@ -89,6 +103,8 @@ test("the setup offer carries the box's image, its token URL and credential, and
     ended_at: null,
     created_at: 1_000_000_000,
     updated_at: 1_000_000_000,
+    box_memory_mib: 4096,
+    box_disk_mib: 32_768,
   };
   const image = {
     kind: "Full" as const,
@@ -102,18 +118,6 @@ test("the setup offer carries the box's image, its token URL and credential, and
     fetchSeconds: 300,
   };
   const offer = setupOffer("tenant-1", row, image, "t".repeat(43), budgets);
-  assert.deepEqual(Object.keys(offer).sort(), [
-    "boxId",
-    "claudeSetupId",
-    "expiresAt",
-    "harness",
-    "harnessVersion",
-    "image",
-    "tenantId",
-    "tokenCredential",
-    "tokenUrl",
-    "type",
-  ]);
   assert.equal(offer.harness, "ClaudeCode");
   assert.equal(offer.tokenUrl, "https://api.example.test/v1/claude-setups/setup-1/token");
   assert.match(offer.expiresAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/);

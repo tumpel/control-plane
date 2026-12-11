@@ -1,10 +1,22 @@
-import { BoxMemoryLimit, type ReportedHostUsageSchema } from "@tumpel/schemas";
+import type { NeverPlaceableCauseSchema, ReportedHostUsageSchema, UnplaceableSchema } from "@tumpel/schemas";
 import type { z } from "zod";
-import { CONNECTORS_VERSION } from "./channel/control.ts";
+import { DISK_FREE_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
 import type { HostRecord as Host } from "./host-record.ts";
 import type { HostArchitecture } from "./releases.ts";
 
-export type ReportedHostUsage = z.infer<typeof ReportedHostUsageSchema>;
+type HostUsage = z.infer<typeof ReportedHostUsageSchema>;
+
+export type ReportedHostUsage = HostUsage &
+  Required<Pick<HostUsage, "memoryBudgetMib" | "memoryHeldMib" | "diskBudgetMib" | "diskHeldMib">> & {
+    boxesWarm: number;
+    diskAllowanceHeldMib: number;
+  };
+
+export type AdmissionPolicy = Pick<Host, "memoryOversubscriptionPercent" | "diskOversubscriptionPercent">;
+
+export const DISK_ALLOWANCE_MIB = 8192;
+
+type TenantUnplaceable = z.infer<typeof UnplaceableSchema>;
 
 export interface ImageAvailability {
   harness: string;
@@ -14,11 +26,11 @@ export interface ImageAvailability {
 
 export type Unplaceable =
   | { kind: "Unplaceable"; host: Host; reason: "NotOnline" }
+  | { kind: "Unplaceable"; host: Host; reason: "NotHealthy" }
   | { kind: "Unplaceable"; host: Host; reason: "NoImage"; image: ImageAvailability }
-  | { kind: "Unplaceable"; host: Host; reason: "Full"; usage: ReportedHostUsage }
   | { kind: "Unplaceable"; host: Host; reason: "MemoryFull"; usage: ReportedHostUsage; boxMemoryMib: number }
-  | { kind: "Unplaceable"; host: Host; reason: "NoMemory"; usage: ReportedHostUsage; boxMemoryMib: number }
   | { kind: "Unplaceable"; host: Host; reason: "NoDisk"; usage: ReportedHostUsage; boxDiskMib: number }
+  | { kind: "Unplaceable"; host: Host; reason: "UnderPressure"; usage: ReportedHostUsage }
   | { kind: "Unplaceable"; host: Host; reason: "NoConnectors"; usage: ReportedHostUsage };
 
 export interface BoxSize {
@@ -26,31 +38,101 @@ export interface BoxSize {
   boxDiskMib: number;
 }
 
+export type SizeOn = (channelProtocol: number) => BoxSize;
+
 export interface HeldBox extends BoxSize {
   sessionId: string;
   hostId: string;
   evictable: boolean;
+  stopping: boolean;
   lastTurnEndedAt: number;
 }
 
 type Candidate = { kind: "Candidate"; host: Host; usage: ReportedHostUsage };
 
-export type Placement = { kind: "Placed"; host: Host; evict: HeldBox[] } | { kind: "Refused"; hosts: Unplaceable[] };
-
-export type StartPlacement = Placement | { kind: "Waiting"; host: Host };
+export type Placement =
+  | { kind: "Placed"; host: Host; evict: HeldBox[]; box: BoxSize }
+  | { kind: "Refused"; hosts: Unplaceable[] };
 
 const MIB = 1024 ** 2;
 
+export const HOST_PRESSURE_FLOOR_MIB = 4096;
+
+export type ReportedPressure = Pick<ReportedHostUsage, "memoryAvailableMib" | "diskFree">;
+
+export const pressureOn = ({ memoryAvailableMib, diskFree }: ReportedPressure): string | null => {
+  if (memoryAvailableMib < HOST_PRESSURE_FLOOR_MIB)
+    return `${memoryAvailableMib} MiB of free memory, under the ${HOST_PRESSURE_FLOOR_MIB} MiB floor`;
+  if (diskFree.state === "Reported" && diskFree.diskAvailableMib < diskFree.diskFloorMib)
+    return `${diskFree.diskAvailableMib} MiB of free disk, under its ${diskFree.diskFloorMib} MiB floor`;
+  return null;
+};
+
 const freeSlots = (usage: ReportedHostUsage): number => usage.boxCapacity - usage.boxesRunning - usage.boxesWarm;
 
-const freeMemoryMib = ({ memoryBudgetMib, memoryHeldMib }: ReportedHostUsage): number | undefined =>
-  memoryBudgetMib === undefined || memoryHeldMib === undefined ? undefined : memoryBudgetMib - memoryHeldMib;
+export const oversubscribes = (channelProtocol: number): boolean => channelProtocol >= 43;
 
-const freeShare = (usage: ReportedHostUsage): number => {
-  const free = freeMemoryMib(usage);
-  if (free === undefined) return freeSlots(usage) / usage.boxCapacity;
-  return free / Math.max(usage.memoryBudgetMib ?? 0, 1);
+export const admissionBudgetMib = ({ memoryBudgetMib, channelProtocol }: ReportedHostUsage, percent: number): number =>
+  oversubscribes(channelProtocol) ? Math.floor((memoryBudgetMib * (100 + percent)) / 100) : memoryBudgetMib;
+
+export const memoryAction = (usages: readonly ReportedHostUsage[], box: "Session" | "Setup", retry: string): string =>
+  `wait for a box to end, ${usages.some(({ channelProtocol }) => oversubscribes(channelProtocol)) ? "raise the host's memoryOversubscriptionPercent, " : ""}${box === "Session" ? "lower the persona's boxMemoryMib, " : ""}or enrol another host, then ${retry}`;
+
+export const fullUsages = (hosts: readonly Unplaceable[]): ReportedHostUsage[] =>
+  hosts.flatMap((each) => (each.reason === "MemoryFull" ? [each.usage] : []));
+
+export const refusedAction = (hosts: readonly Unplaceable[], retry: string): string => {
+  const full = fullUsages(hosts);
+  return full.length > 0 ? memoryAction(full, "Session", retry) : retry;
 };
+
+export const reservationLimit = (usage: ReportedHostUsage, percent: number): string => {
+  const limit = admissionBudgetMib(usage, percent);
+  return limit === usage.memoryBudgetMib
+    ? `a box memory reservation limit of ${limit} MiB, its reported memory budget`
+    : `a box memory reservation limit of ${limit} MiB, its reported memory budget of ${usage.memoryBudgetMib} MiB plus ${percent}%`;
+};
+
+const freeMemoryMib = (usage: ReportedHostUsage, percent: number): number =>
+  admissionBudgetMib(usage, percent) - usage.memoryHeldMib;
+
+const diskAdmissionBudgetMib = ({ diskBudgetMib, channelProtocol }: ReportedHostUsage, percent: number): number =>
+  channelProtocol >= DISK_FREE_CHANNEL_PROTOCOL ? Math.floor((diskBudgetMib * (100 + percent)) / 100) : diskBudgetMib;
+
+const diskAllowanceMib = (boxDiskMib: number): number => Math.min(boxDiskMib, DISK_ALLOWANCE_MIB);
+
+const overDiskBudget = (usage: ReportedHostUsage, percent: number, boxDiskMib: number): boolean =>
+  (usage.diskHeldMib > 0 || usage.channelProtocol >= DISK_FREE_CHANNEL_PROTOCOL) &&
+  usage.diskHeldMib + boxDiskMib > diskAdmissionBudgetMib(usage, percent);
+
+const underDiskFloor = (
+  { channelProtocol, diskFree, diskAllowanceHeldMib }: ReportedHostUsage,
+  boxDiskMib: number,
+): boolean =>
+  channelProtocol >= DISK_FREE_CHANNEL_PROTOCOL &&
+  diskFree.state === "Reported" &&
+  diskFree.diskAvailableMib - diskAllowanceHeldMib - diskAllowanceMib(boxDiskMib) < diskFree.diskFloorMib;
+
+export const diskWakeMib = (usage: ReportedHostUsage, boxDiskMib: number): number | undefined =>
+  usage.diskFree.state === "Reported" && underDiskFloor(usage, boxDiskMib)
+    ? usage.diskFree.diskFloorMib + usage.diskAllowanceHeldMib + diskAllowanceMib(boxDiskMib)
+    : undefined;
+
+export const diskShortDetail = (usage: ReportedHostUsage, percent: number, boxDiskMib: number): string => {
+  const { diskFree } = usage;
+  if (overDiskBudget(usage, percent, boxDiskMib) || diskFree.state !== "Reported") {
+    const limit = diskAdmissionBudgetMib(usage, percent);
+    const budget =
+      limit === usage.diskBudgetMib
+        ? `a box disk limit of ${limit} MiB`
+        : `a box disk limit of ${limit} MiB, its disk budget of ${usage.diskBudgetMib} MiB plus ${percent}%`;
+    return `has ${budget}, and its boxes hold ${usage.diskHeldMib} MiB of it, so a box disk of ${boxDiskMib} MiB does not fit`;
+  }
+  return `has ${diskFree.diskAvailableMib} MiB of free disk and keeps ${diskFree.diskFloorMib} MiB of it free, so it has no room for the growth of its boxes plus ${diskAllowanceMib(boxDiskMib)} MiB of growth for a new box`;
+};
+
+const freeShare = (usage: ReportedHostUsage, percent: number): number =>
+  freeMemoryMib(usage, percent) / Math.max(admissionBudgetMib(usage, percent), 1);
 
 const withHeld = (usage: ReportedHostUsage, held: readonly HeldBox[]): ReportedHostUsage => ({
   ...usage,
@@ -60,112 +142,197 @@ const withHeld = (usage: ReportedHostUsage, held: readonly HeldBox[]): ReportedH
 const freeing = (usage: ReportedHostUsage, victims: readonly HeldBox[]): ReportedHostUsage => ({
   ...usage,
   boxesWarm: usage.boxesWarm - victims.length,
-  ...(usage.memoryHeldMib === undefined
-    ? {}
-    : { memoryHeldMib: usage.memoryHeldMib - victims.reduce((sum, each) => sum + each.boxMemoryMib, 0) }),
-  ...(usage.diskHeldMib === undefined
-    ? {}
-    : { diskHeldMib: usage.diskHeldMib - victims.reduce((sum, each) => sum + each.boxDiskMib, 0) }),
+  memoryHeldMib: usage.memoryHeldMib - victims.reduce((sum, each) => sum + each.boxMemoryMib, 0),
+  diskHeldMib: usage.diskHeldMib - victims.reduce((sum, each) => sum + each.boxDiskMib, 0),
+  diskAllowanceHeldMib:
+    usage.diskAllowanceHeldMib - victims.reduce((sum, each) => sum + diskAllowanceMib(each.boxDiskMib), 0),
 });
 
 const diskHeld = ({ diskBudgetMib, diskHeldMib }: ReportedHostUsage): number =>
-  diskBudgetMib === undefined || diskHeldMib === undefined || diskHeldMib === 0
-    ? 0
-    : Math.min(diskHeldMib / Math.max(diskBudgetMib, 1), 1);
+  diskHeldMib === 0 ? 0 : Math.min(diskHeldMib / Math.max(diskBudgetMib, 1), 1);
 
 const busyness = ({ host, usage }: Candidate): number =>
   usage.loadAverage / host.cpuCount -
-  freeShare(usage) -
+  freeShare(usage, host.memoryOversubscriptionPercent) -
   (usage.memoryAvailableMib * MIB) / host.memoryBytes +
   diskHeld(usage);
 
-const lacksDisk = ({ diskBudgetMib, diskHeldMib }: ReportedHostUsage, boxDiskMib: number): boolean =>
-  diskBudgetMib !== undefined &&
-  diskHeldMib !== undefined &&
-  diskHeldMib > 0 &&
-  diskHeldMib + boxDiskMib > diskBudgetMib;
+export const shortOf = (
+  usage: ReportedHostUsage,
+  policy: AdmissionPolicy,
+  { boxMemoryMib, boxDiskMib }: BoxSize,
+): "Memory" | "Disk" | null => {
+  if (boxMemoryMib > freeMemoryMib(usage, policy.memoryOversubscriptionPercent)) return "Memory";
+  if (overDiskBudget(usage, policy.diskOversubscriptionPercent, boxDiskMib)) return "Disk";
+  if (underDiskFloor(usage, boxDiskMib)) return "Disk";
+  return null;
+};
+
+export const shortDetail = (
+  host: Pick<Host, "name"> & AdmissionPolicy,
+  usage: ReportedHostUsage,
+  box: BoxSize,
+  short: "Memory" | "Disk",
+  subject: string,
+): string => {
+  const held =
+    short === "Memory"
+      ? `it has ${reservationLimit(usage, host.memoryOversubscriptionPercent)}, and its other boxes reserve ${usage.memoryHeldMib} MiB of it, so ${subject}'s box of ${box.boxMemoryMib} MiB does not fit`
+      : `it ${diskShortDetail(usage, host.diskOversubscriptionPercent, box.boxDiskMib)}`;
+  return `the idle boxes were asked to make room for ${subject}, and host ${host.name} is still short of ${short.toLowerCase()}: ${held}`;
+};
+
+export const placeOn = (
+  usage: ReportedHostUsage | undefined,
+  policy: AdmissionPolicy,
+  box: BoxSize,
+  victims: readonly HeldBox[],
+): { evict: HeldBox[] } | { reason: "NotOnline" | "NotHealthy" | "UnderPressure" | "MemoryFull" | "NoDisk" } => {
+  if (usage === undefined || !usage.present) return { reason: "NotOnline" };
+  if (usage.reportedHealth !== "Healthy") return { reason: "NotHealthy" };
+  if (pressureOn(usage) !== null) return { reason: "UnderPressure" };
+  for (let count = 0; count <= victims.length; count++) {
+    const evict = victims.slice(0, count);
+    if (shortOf(freeing(usage, evict), policy, box) === null) return { evict };
+  }
+  return { reason: shortOf(usage, policy, box) === "Disk" ? "NoDisk" : "MemoryFull" };
+};
 
 const assess = (
   host: Host,
   usages: ReadonlyMap<string, ReportedHostUsage>,
   image: ImageAvailability,
-  { boxMemoryMib, boxDiskMib }: BoxSize,
-  connectors: boolean,
+  sizeOn: SizeOn,
 ): Candidate | Unplaceable => {
-  if (host.state !== "Online") return { kind: "Unplaceable", host, reason: "NotOnline" };
-  if (!image.architectures.includes(host.architecture)) return { kind: "Unplaceable", host, reason: "NoImage", image };
   const usage = usages.get(host.hostId);
-  if (usage === undefined) {
-    throw new Error(
-      `host ${host.name} (${host.hostId}) is Online but its tenant holds no usage from its Hello; restart tumpel-supervisor run on that host so its Hello carries its usage`,
-    );
-  }
-  if (connectors && usage.channelProtocol < CONNECTORS_VERSION) {
-    return { kind: "Unplaceable", host, reason: "NoConnectors", usage };
-  }
-  const freeMemory = freeMemoryMib(usage);
-  if (freeMemory !== undefined && boxMemoryMib > freeMemory)
+  if (host.state === "Revoked" || usage === undefined) return { kind: "Unplaceable", host, reason: "NotOnline" };
+  const box = sizeOn(usage.channelProtocol);
+  const { boxMemoryMib, boxDiskMib } = box;
+  const placed = placeOn(usage, host, box, []);
+  if ("reason" in placed && placed.reason === "NotOnline") return { kind: "Unplaceable", host, reason: "NotOnline" };
+  if ("reason" in placed && placed.reason === "NotHealthy")
+    return { kind: "Unplaceable", host: { ...host, reportedHealth: usage.reportedHealth }, reason: "NotHealthy" };
+  if (!image.architectures.includes(host.architecture)) return { kind: "Unplaceable", host, reason: "NoImage", image };
+  if ("reason" in placed && placed.reason === "UnderPressure")
+    return { kind: "Unplaceable", host, reason: "UnderPressure", usage };
+  if ("reason" in placed && placed.reason === "MemoryFull")
     return { kind: "Unplaceable", host, reason: "MemoryFull", usage, boxMemoryMib };
-  if (freeMemory === undefined && usage.boxesRunning + usage.boxesWarm >= usage.boxCapacity)
-    return { kind: "Unplaceable", host, reason: "Full", usage };
-  if (freeMemory === undefined && boxMemoryMib > BoxMemoryLimit.DefaultMib && usage.memoryAvailableMib < boxMemoryMib)
-    return { kind: "Unplaceable", host, reason: "NoMemory", usage, boxMemoryMib };
-  if (lacksDisk(usage, boxDiskMib)) return { kind: "Unplaceable", host, reason: "NoDisk", usage, boxDiskMib };
+  if ("reason" in placed) return { kind: "Unplaceable", host, reason: "NoDisk", usage, boxDiskMib };
   return { kind: "Candidate", host, usage };
 };
 
-const evicting = (
-  host: Host,
-  usage: ReportedHostUsage,
+const isPlacementRefusal = (refused: TenantUnplaceable): refused is Unplaceable =>
+  refused.reason !== "Full" &&
+  refused.reason !== "NoMemory" &&
+  (!("usage" in refused) ||
+    (refused.usage.memoryBudgetMib !== undefined &&
+      refused.usage.memoryHeldMib !== undefined &&
+      refused.usage.diskBudgetMib !== undefined &&
+      refused.usage.diskHeldMib !== undefined));
+
+export const placementRefusals = (hosts: readonly TenantUnplaceable[]): Unplaceable[] =>
+  hosts.map((refused) => {
+    if (!isPlacementRefusal(refused))
+      throw new Error(
+        `the tenant refused host ${refused.host.hostId} as ${refused.reason}, which placement never answers`,
+      );
+    return refused;
+  });
+
+export type HostHeadroom = ReportedPressure & {
+  reported_health: Host["reportedHealth"];
+  memory_held_mib: number | null;
+  memory_budget_mib: number | null;
+  disk_held_mib: number | null;
+  disk_budget_mib: number | null;
+};
+
+const rose = (before: number | null, after: number | null): boolean =>
+  before !== null && after !== null && after > before;
+
+export const sessionFreesRoom = (
+  state: "Idle" | "Stopped" | "Failed" | "Archived",
+  box: HeldBox | undefined,
+): "PoolExhausted" | null => (state !== "Idle" || box?.evictable ? "PoolExhausted" : null);
+
+export const roomFreed = (before: HostHeadroom, after: HostHeadroom): "PoolExhausted" | "HostDegraded" | null => {
+  if (before.reported_health !== "Healthy" && after.reported_health === "Healthy") return "HostDegraded";
+  return (pressureOn(before) !== null && pressureOn(after) === null) ||
+    rose(after.memory_held_mib, before.memory_held_mib) ||
+    rose(after.disk_held_mib, before.disk_held_mib) ||
+    rose(before.memory_budget_mib, after.memory_budget_mib) ||
+    rose(before.disk_budget_mib, after.disk_budget_mib)
+    ? "PoolExhausted"
+    : null;
+};
+
+export const carries = (host: Host, image: Pick<ImageAvailability, "architectures">): boolean =>
+  host.state !== "Revoked" && image.architectures.includes(host.architecture);
+
+export type NeverPlaceableCause = z.infer<typeof NeverPlaceableCauseSchema>;
+
+export const neverPlaceable = (
+  hosts: readonly Host[],
+  usages: readonly ReportedHostUsage[],
   image: ImageAvailability,
   box: BoxSize,
-  connectors: boolean,
-  victims: readonly HeldBox[],
-): HeldBox[] | null => {
-  for (let count = 1; count <= victims.length; count++) {
-    const evict = victims.slice(0, count);
-    const freed = assess(host, new Map([[host.hostId, freeing(usage, evict)]]), image, box, connectors);
-    if (freed.kind === "Candidate") return evict;
+): NeverPlaceableCause | null => {
+  if (hosts.every(({ state }) => state === "Revoked")) return { reason: "NoHost" };
+  if (image.architectures.length === 0) return { reason: "NotReleased", image };
+  const carrying = hosts.filter((host) => carries(host, image));
+  if (carrying.length === 0) return { reason: "NoArchitecture", image };
+  const budgets = [];
+  for (const host of carrying) {
+    const usage = usages.find(({ hostId }) => hostId === host.hostId);
+    if (usage === undefined) return null;
+    const memory = admissionBudgetMib(usage, host.memoryOversubscriptionPercent);
+    const disk = diskAdmissionBudgetMib(usage, host.diskOversubscriptionPercent);
+    if (box.boxMemoryMib <= memory && box.boxDiskMib <= disk) return null;
+    budgets.push({ memory, disk });
   }
-  return null;
+  return {
+    reason: "OverBudget",
+    ...box,
+    memoryBudgetMib: Math.max(...budgets.map(({ memory }) => memory)),
+    diskBudgetMib: Math.max(...budgets.map(({ disk }) => disk)),
+  };
 };
 
-const SHORT_OF_ROOM: readonly Unplaceable["reason"][] = ["Full", "MemoryFull", "NoMemory", "NoDisk"];
-
-const capacityHost = (hosts: readonly Unplaceable[]): Host | undefined =>
-  hosts.find(({ reason }) => SHORT_OF_ROOM.includes(reason))?.host ??
-  hosts.find(({ reason, host }) => reason === "NotOnline" && host.state === "Offline")?.host;
-
-export const waitForCapacity = (placement: Placement): StartPlacement => {
-  if (placement.kind !== "Refused") return placement;
-  const host = capacityHost(placement.hosts);
-  return host === undefined ? placement : { kind: "Waiting", host };
-};
+export const degradedOnly = (hosts: readonly Unplaceable[]): boolean =>
+  hosts.some(({ reason, host }) => reason === "NotOnline" && host.state === "Offline") &&
+  hosts.every(({ reason }) => reason === "NotOnline" || reason === "NotHealthy");
 
 export const placeSession = (
   hosts: readonly Host[],
   usages: readonly ReportedHostUsage[],
   image: ImageAvailability,
-  box: BoxSize,
-  connectors: boolean,
+  sizeOn: SizeOn,
   held: readonly HeldBox[],
+  coming: readonly HeldBox[] = [],
 ): Placement => {
   const byHost = new Map(usages.map((usage) => [usage.hostId, withHeld(usage, held)]));
-  const assessed = hosts.map((host) => assess(host, byHost, image, box, connectors));
+  const assessed = hosts.map((host) => assess(host, byHost, image, sizeOn));
   const [best] = assessed
     .filter((each): each is Candidate => each.kind === "Candidate")
     .sort((a, b) => busyness(a) - busyness(b) || freeSlots(b.usage) - freeSlots(a.usage));
-  if (best !== undefined) return { kind: "Placed", host: best.host, evict: [] };
+  if (best !== undefined)
+    return { kind: "Placed", host: best.host, evict: [], box: sizeOn(best.usage.channelProtocol) };
   const evictable = held
     .filter((each) => each.evictable)
     .sort((a, b) => a.lastTurnEndedAt - b.lastTurnEndedAt || a.sessionId.localeCompare(b.sessionId));
-  for (const hostId of new Set(evictable.map((each) => each.hostId))) {
-    const host = hosts.find((each) => each.hostId === hostId);
-    const usage = byHost.get(hostId);
-    if (host === undefined || usage === undefined) continue;
-    const victims = evictable.filter((each) => each.hostId === hostId);
-    const evict = evicting(host, usage, image, box, connectors, victims);
-    if (evict !== null) return { kind: "Placed", host, evict };
+  const incoming = [...coming, ...evictable];
+  for (const hostId of new Set(incoming.map((each) => each.hostId))) {
+    const short = assessed.find((each) => each.host.hostId === hostId);
+    if (short?.kind !== "Unplaceable" || (short.reason !== "MemoryFull" && short.reason !== "NoDisk")) continue;
+    const box = sizeOn(short.usage.channelProtocol);
+    const placed = placeOn(
+      short.usage,
+      short.host,
+      box,
+      incoming.filter((each) => each.hostId === hostId),
+    );
+    if ("evict" in placed)
+      return { kind: "Placed", host: short.host, evict: placed.evict.filter((each) => each.evictable), box };
   }
   return { kind: "Refused", hosts: assessed.filter((each): each is Unplaceable => each.kind === "Unplaceable") };
 };

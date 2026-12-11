@@ -8,10 +8,30 @@ import {
   type SubscriptionPauseReasonSchema,
   SubscriptionSchema,
 } from "@tumpel/schemas";
+import { sql as query } from "drizzle-orm";
 import type { z } from "zod";
-import { DELIVERY_BATCH, type DeliveryEvent, deliveryPrompt, subscriptionPrompt } from "./delivery-prompt.ts";
+import { durableDb } from "./db/client.ts";
+import {
+  DELIVERY_BATCH,
+  type DeliveryBatch,
+  type DeliveryEvent,
+  deliveryPrompt,
+  subscriptionPrompt,
+} from "./delivery-prompt.ts";
+import type { HostRecord } from "./hosts";
+import { newId } from "./id.ts";
+import { carries, oversubscribes, placeOn, pressureOn } from "./placement.ts";
+import type { HostArchitecture } from "./releases.ts";
 import { endOfLog, type NewTenantEvent, oldestKept } from "./tenant-events.ts";
-import { type Session, TenantSessions, type TurnRow } from "./tenant-sessions.ts";
+import {
+  type FragmentPrompt,
+  type Launch,
+  type OfferedPrompt,
+  type ReleaseCode,
+  type Session,
+  TenantSessions,
+  type TurnRow,
+} from "./tenant-sessions.ts";
 
 export type Subscription = z.infer<typeof SubscriptionSchema>;
 type SubscriptionCreate = z.infer<typeof CreateSubscriptionInputSchema>["subscription"];
@@ -23,8 +43,13 @@ type Paused = z.infer<typeof PauseSubscriptionResultSchema>["paused"];
 type Resumed = z.infer<typeof ResumeSubscriptionResultSchema>["resumed"];
 type Completed = z.infer<typeof CompleteSubscriptionResultSchema>["completed"];
 
-export const DELIVERY_FAILURE_LIMIT = 3;
-export const CREW_FAILURE_LIMIT = 10;
+const DELIVERY_FAILURE_LIMIT = 3;
+const CARRIER = "COALESCE((SELECT f.head_turn_id FROM turn_folds AS f WHERE f.turn_id = st.turn_id), st.turn_id)";
+type SavedBatch = { kind: "Saved"; prompt: string; lastEventId: number; failedTurnId: string | null };
+const FAILURE_CATEGORIES = {
+  CrewFailing: { column: "crew_failures_in_a_row", limit: 10 },
+  StartsRefused: { column: "start_refusals_in_a_row", limit: 10 },
+} as const;
 
 type SubscriptionRow = {
   subscription_id: string;
@@ -43,9 +68,8 @@ type SubscriptionRow = {
   crew_tags: string;
 };
 
-const SUBSCRIPTION_STATES = `WITH states (subscription_id, state, variant) AS (
-  SELECT subscription_id, 'Active', json_object('state', 'Active') FROM subscription_actives
-  UNION ALL SELECT subscription_id, 'Paused', json_object('state', 'Paused',
+const SUBSCRIPTION_STATES = `WITH paused (subscription_id, state, variant) AS (
+  SELECT subscription_id, 'Paused', json_object('state', 'Paused',
     'reason', json_object('kind', 'ByRequest', 'message', message), 'pausedAt', paused_at) FROM subscription_requested_pauses
   UNION ALL SELECT subscription_id, 'Paused', json_object('state', 'Paused',
     'reason', json_object('kind', 'DeliveryFailed', 'turnId', turn_id), 'pausedAt', paused_at) FROM subscription_delivery_failed_pauses
@@ -53,8 +77,20 @@ const SUBSCRIPTION_STATES = `WITH states (subscription_id, state, variant) AS (
     'reason', json_object('kind', 'CrewFailing'), 'pausedAt', paused_at) FROM subscription_crew_failing_pauses
   UNION ALL SELECT subscription_id, 'Paused', json_object('state', 'Paused',
     'reason', json_object('kind', 'CreditExhausted', 'turnId', turn_id), 'pausedAt', paused_at) FROM subscription_credit_exhausted_pauses
+  UNION ALL SELECT subscription_id, 'Paused', json_object('state', 'Paused',
+    'reason', json_object('kind', 'StartsRefused'), 'pausedAt', paused_at) FROM subscription_starts_refused_pauses
+), states (subscription_id, state, variant) AS (
+  SELECT subscription_id, 'Active', json_object('state', 'Active') FROM subscription_actives
+  UNION ALL SELECT subscription_id, state, variant FROM paused
   UNION ALL SELECT subscription_id, 'Ended', json_object('state', 'Ended', 'reason', reason, 'endedAt', ended_at) FROM subscription_ends
 )`;
+
+const crewMatch = (subscription: string, session: string, tags: string): string =>
+  `${session} != (SELECT session_id FROM subscriptions WHERE subscription_id = ${subscription})
+  AND NOT EXISTS (SELECT 1 FROM subscriptions AS own JOIN subscription_actives AS oa ON oa.subscription_id = own.subscription_id
+    WHERE own.session_id = ${session})
+  AND NOT EXISTS (SELECT 1 FROM subscription_crew_tags AS c WHERE c.subscription_id = ${subscription}
+    AND c.tag NOT IN (SELECT value FROM json_each(${tags})))`;
 
 const SUBSCRIPTION_SELECT = `${SUBSCRIPTION_STATES} SELECT s.subscription_id, s.session_id, s.prompt, s.goal, s.expires_at, s.cursor_event_id,
   s.crew_failures_in_a_row, s.delivery_failures_in_a_row, st.state, st.variant, s.created_at, s.updated_at,
@@ -68,7 +104,10 @@ const STATE_TABLES = [
   "subscription_delivery_failed_pauses",
   "subscription_crew_failing_pauses",
   "subscription_credit_exhausted_pauses",
+  "subscription_starts_refused_pauses",
 ];
+
+const LIVE_SUBSCRIPTIONS = STATE_TABLES.map((table) => `SELECT subscription_id FROM ${table}`).join(" UNION ALL ");
 
 const toSubscription = (tenantId: string, row: SubscriptionRow): Subscription => {
   const base = {
@@ -89,9 +128,32 @@ const toSubscription = (tenantId: string, row: SubscriptionRow): Subscription =>
   return SubscriptionSchema.parse({ ...base, ...JSON.parse(row.variant) });
 };
 
+const refusalMatch = (subscription: string, event: string): string =>
+  `(json_extract(${event}.payload, '$.caller.sessionId') = (SELECT session_id FROM subscriptions WHERE subscription_id = ${subscription})
+  OR (NOT EXISTS (SELECT 1 FROM subscriptions AS own JOIN subscription_actives AS oa ON oa.subscription_id = own.subscription_id
+      WHERE own.session_id = json_extract(${event}.payload, '$.caller.sessionId'))
+    AND NOT EXISTS (SELECT 1 FROM subscription_crew_tags AS c WHERE c.subscription_id = ${subscription}
+      AND c.tag NOT IN (SELECT value FROM json_each(${event}.payload, '$.crewTags')))))`;
+
+const eventMatch = (subscription: string, crew: string): string =>
+  `CASE json_extract(e.payload, '$.event')
+    WHEN 'StartRefused' THEN ${refusalMatch(subscription, "e")}
+    WHEN 'CapacityAvailable' THEN EXISTS (SELECT 1 FROM subscription_room_signals AS s
+      WHERE s.subscription_id = ${subscription} AND s.signal_event_id = e.event_id)
+    ELSE ${crew} END`;
+
+const MATCHED_EVENTS = `SELECT e.event_id, e.payload, e.created_at FROM events AS e
+  LEFT JOIN event_sessions AS es ON es.event_id = e.event_id
+  WHERE e.event_id > ?2
+    AND json_extract(e.payload, '$.event') IN (SELECT event FROM subscription_events WHERE subscription_id = ?1)
+    AND ${eventMatch("?1", `es.event_id IS NOT NULL AND (${crewMatch("?1", "es.session_id", "es.tags")})`)}`;
+
 const iso = (epochMs: number): string => new Date(epochMs).toISOString();
 
 export abstract class TenantSubscriptions extends TenantSessions {
+  private due: Set<string> | null = null;
+  private released = new Map<string, ReleaseCode>();
+
   protected getSubscription(tenantId: string, subscriptionId: string): Subscription | null {
     const row = this.subscriptionRow(subscriptionId);
     return row === null ? null : toSubscription(tenantId, row);
@@ -111,24 +173,29 @@ export abstract class TenantSubscriptions extends TenantSessions {
 
   protected createSubscription(tenantId: string, create: SubscriptionCreate, now: number): Created {
     const sql = this.ctx.storage.sql;
-    const [session] = sql
-      .exec<{ state: string }>("SELECT state FROM sessions WHERE session_id = ?", create.sessionId)
-      .toArray();
+    const session = durableDb(this.ctx.storage, {}).get<{ state: string }>(
+      query`SELECT state FROM sessions WHERE session_id = ${create.sessionId}`,
+    );
     if (session === undefined) return { kind: "NotFound" };
     if (session.state === "Archived") return { kind: "Archived" };
     if (session.state === "Failed") return { kind: "Failed" };
-    const subscriptionId = crypto.randomUUID();
+    if (create.crewTags.length > 0) {
+      const persona = this.subscriptionSession(create.sessionId);
+      if (persona === undefined) throw new Error(`session ${create.sessionId} has no persona`);
+      if (persona.tumpelMcp !== 1) {
+        return { kind: "PersonaLacksTumpelMcp", personaId: persona.personaId, personaName: persona.personaName };
+      }
+    }
+    const subscriptionId = newId();
     this.ctx.storage.transactionSync(() => {
       sql.exec(
-        `INSERT INTO subscriptions (subscription_id, session_id, prompt, goal, expires_at, expires_at_ms, cursor_event_id,
-          crew_failures_in_a_row, delivery_failures_in_a_row, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`,
+        `INSERT INTO subscriptions (subscription_id, session_id, prompt, goal, expires_at, cursor_event_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         subscriptionId,
         create.sessionId,
         create.prompt,
         create.goal,
         create.expiresAt,
-        Date.parse(create.expiresAt),
         endOfLog(sql),
         now,
         now,
@@ -160,6 +227,13 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (row.state === "Ended") return { kind: "Ended", subscription: toSubscription(tenantId, row) };
     const sql = this.ctx.storage.sql;
     if (row.state === "Paused") {
+      if (JSON.parse(row.crew_tags).length > 0) {
+        const session = this.subscriptionSession(row.session_id);
+        if (session === undefined) throw new Error(`subscription ${subscriptionId} has no session ${row.session_id}`);
+        if (session.tumpelMcp !== 1) {
+          return { kind: "PersonaLacksTumpelMcp", personaId: session.personaId, personaName: session.personaName };
+        }
+      }
       const oldest = oldestKept(sql, endOfLog(sql));
       if (row.cursor_event_id < oldest - 1) {
         return { kind: "CursorExpired", cursorEventId: row.cursor_event_id, oldestEventId: oldest };
@@ -168,15 +242,25 @@ export abstract class TenantSubscriptions extends TenantSessions {
         this.clearState(subscriptionId);
         sql.exec("INSERT INTO subscription_actives (subscription_id) VALUES (?)", subscriptionId);
         sql.exec(
-          `UPDATE subscriptions SET crew_failures_in_a_row = 0, delivery_failures_in_a_row = 0, updated_at = ?
-          WHERE subscription_id = ?`,
+          "UPDATE subscriptions SET crew_failures_in_a_row = 0, delivery_failures_in_a_row = 0, start_refusals_in_a_row = 0, updated_at = ? WHERE subscription_id = ?",
           now,
           subscriptionId,
         );
-        if (this.undelivered(subscriptionId)) this.ensureDelivery(subscriptionId, now);
+        this.deliverIfDue(subscriptionId, now);
       });
     }
     return { kind: "Changed", subscription: this.presentSubscription(tenantId, subscriptionId) };
+  }
+
+  private subscriptionSession(
+    sessionId: string,
+  ): { personaId: string; personaName: string; tumpelMcp: number } | undefined {
+    return durableDb(this.ctx.storage, {}).get<{
+      personaId: string;
+      personaName: string;
+      tumpelMcp: number;
+    }>(query`SELECT p.persona_id AS personaId, p.name AS personaName, p.tumpel_mcp AS tumpelMcp
+      FROM sessions AS s JOIN personas AS p ON p.persona_id = s.persona_id WHERE s.session_id = ${sessionId}`);
   }
 
   protected completeSubscription(tenantId: string, subscriptionId: string, now: number): Completed {
@@ -199,9 +283,18 @@ export abstract class TenantSubscriptions extends TenantSessions {
 
   protected expireSubscriptions(now: number): void {
     const due = this.ctx.storage.sql
-      .exec<SubscriptionRow>(`${SUBSCRIPTION_SELECT} WHERE st.state != 'Ended' AND s.expires_at_ms <= ?`, now)
+      .exec<{ subscription_id: string }>(
+        `SELECT s.subscription_id FROM (${LIVE_SUBSCRIPTIONS}) AS live
+        CROSS JOIN subscriptions AS s ON s.subscription_id = live.subscription_id
+        WHERE CAST(strftime('%s', s.expires_at) AS INTEGER) * 1000 <= ?`,
+        now,
+      )
       .toArray();
-    for (const row of due) this.ctx.storage.transactionSync(() => this.end(row, "Expired", now));
+    for (const { subscription_id: subscriptionId } of due) {
+      const row = this.subscriptionRow(subscriptionId);
+      if (row === null) throw new Error(`subscription ${subscriptionId} vanished while it expired`);
+      this.ctx.storage.transactionSync(() => this.end(row, "Expired", now));
+    }
   }
 
   protected crewTagsOf(sessionId: string): string[] {
@@ -229,7 +322,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
   }
 
   protected override startTags(startedBy: Session["startedBy"], tags: string[]): string[] {
-    if (startedBy.kind !== "Turn") return tags;
+    if (startedBy.kind !== "Turn") return [...new Set(tags)].sort();
     return [...new Set([...this.crewTagsOf(startedBy.sessionId), ...tags])].sort();
   }
 
@@ -237,18 +330,11 @@ export abstract class TenantSubscriptions extends TenantSessions {
     return super.tumpelMcp(sessionId) || this.subscribed(sessionId);
   }
 
-  protected async startDeliveries(tenantId: string): Promise<void> {
-    const sessions = this.ctx.storage.sql
-      .exec<{ session_id: string }>(
-        `SELECT DISTINCT w.session_id FROM turn_session_waits AS w
-        JOIN subscription_turns AS st ON st.turn_id = w.turn_id ORDER BY w.session_id`,
-      )
-      .toArray();
-    for (const { session_id: sessionId } of sessions) {
-      const now = Date.now();
-      const next = this.ctx.storage.transactionSync(() => this.takeNextWaiting(sessionId, now));
-      if (next !== null) await this.startWaiting(tenantId, sessionId, next, now);
-    }
+  protected async offerDue(tenantId: string): Promise<void> {
+    await this.releaseRooms(tenantId);
+    const due = this.due;
+    this.due = new Set();
+    if (due === null || due.size > 0) await this.offerHeld(tenantId, due === null ? null : [...due]);
   }
 
   protected override appendEvent(event: NewTenantEvent, now: number): number {
@@ -259,49 +345,238 @@ export abstract class TenantSubscriptions extends TenantSessions {
       const ended = event.event;
       for (const row of this.openSubscriptions(event.sessionId)) this.end(row, ended, now);
     }
-    this.matchCrew(event, eventId, now);
+    this.matchCrew(event, now);
     return eventId;
   }
 
-  protected override offeredPrompt(harness: string, turn: TurnRow): string {
-    const [delivery] = this.ctx.storage.sql
-      .exec<{ subscription_id: string; last_event_id: number | null }>(
-        `SELECT st.subscription_id, b.last_event_id FROM subscription_turns AS st
-        LEFT JOIN subscription_turn_batches AS b ON b.turn_id = st.turn_id WHERE st.turn_id = ?`,
-        turn.turn_id,
-      )
-      .toArray();
-    if (delivery === undefined) return super.offeredPrompt(harness, turn);
-    if (delivery.last_event_id !== null) return turn.prompt;
-    const row = this.subscriptionRow(delivery.subscription_id);
-    if (row === null) throw new Error(`delivery turn ${turn.turn_id} lost its subscription`);
-    return this.compose(row, turn);
+  protected override releaseRoom(hostId: string, code: ReleaseCode): void {
+    if (!this.released.has(hostId)) this.released.set(hostId, code);
   }
 
-  private compose(row: SubscriptionRow, turn: TurnRow): string {
-    const sql = this.ctx.storage.sql;
-    const subscriptionId = row.subscription_id;
-    const events = sql
-      .exec<DeliveryEvent>(
-        `SELECT e.event_id, e.payload, e.created_at FROM subscription_matches AS m JOIN events AS e ON e.event_id = m.event_id
-        WHERE m.subscription_id = ? AND m.event_id > ? ORDER BY m.event_id LIMIT ?`,
-        subscriptionId,
-        row.cursor_event_id,
-        DELIVERY_BATCH,
+  protected async hostAdmissionRaised(tenantId: string, hostId: string): Promise<void> {
+    const report = this.listHostUsage(tenantId).find((usage) => usage.hostId === hostId);
+    if (report === undefined || !oversubscribes(report.channelProtocol)) return;
+    this.releaseRoom(hostId, "PoolExhausted");
+    await this.releaseRooms(tenantId);
+    await this.roomAvailable(tenantId, hostId, false);
+  }
+
+  private async releaseRooms(tenantId: string): Promise<void> {
+    const released = this.released;
+    this.released = new Map();
+    if (released.size === 0) return;
+    const db = durableDb(this.ctx.storage, {});
+    const sized = db.get<{ sized: number | null }>(
+      query`SELECT MAX(sized) AS sized FROM subscription_room_waits`,
+    )?.sized;
+    if (sized === null || sized === undefined) return;
+    const hosts = sized === 1 ? await this.hostRecords(tenantId) : [];
+    const now = Date.now();
+    this.ctx.storage.transactionSync(() => {
+      for (const [hostId, code] of released) this.releaseHost(tenantId, hosts, hostId, code, now);
+    });
+  }
+
+  private releaseHost(tenantId: string, hosts: HostRecord[], hostId: string, code: ReleaseCode, now: number): void {
+    const db = durableDb(this.ctx.storage, {});
+    const waits = db.all<{ subscription_id: string; session_id: string; sized: number }>(
+      query`SELECT w.subscription_id, s.session_id, w.sized
+        FROM subscription_room_waits AS w JOIN subscriptions AS s ON s.subscription_id = w.subscription_id`,
+    );
+    const fitting = new Set(waits.filter((wait) => wait.sized === 0).map((wait) => wait.subscription_id));
+    const host = hosts.find((each) => each.hostId === hostId);
+    const sized = waits.some((wait) => wait.sized === 1);
+    const heard = this.hostHeadroom(hostId);
+    if (sized && heard !== undefined && !this.becamePresent(heard) && pressureOn(heard) === null) {
+      for (const { subscription_id } of db.all<{ subscription_id: string }>(
+        query`SELECT subscription_id FROM subscription_room_wait_hosts WHERE host_id = ${hostId}`,
+      ))
+        fitting.add(subscription_id);
+    }
+    if (sized && host !== undefined) {
+      const sizes = db.all<{
+        subscription_id: string;
+        architecture: HostArchitecture;
+        box_memory_mib: number;
+        box_disk_mib: number;
+      }>(query`SELECT subscription_id, architecture, box_memory_mib, box_disk_mib FROM subscription_room_wait_sizes`);
+      const usage = this.listHostUsage(tenantId).find((each) => each.hostId === hostId);
+      const victims = this.heldBoxes().filter((box) => box.evictable && box.hostId === hostId);
+      for (const wait of waits) {
+        const fits = sizes.some(
+          (size) =>
+            size.subscription_id === wait.subscription_id &&
+            carries(host, { architectures: [size.architecture] }) &&
+            "evict" in
+              placeOn(
+                usage,
+                host,
+                { boxMemoryMib: size.box_memory_mib, boxDiskMib: size.box_disk_mib },
+                victims.filter((box) => box.sessionId !== wait.session_id),
+              ),
+        );
+        if (fits) fitting.add(wait.subscription_id);
+      }
+    }
+    if (fitting.size === 0) return;
+    const eventId = this.appendEvent({ event: "CapacityAvailable", hostId, code }, now);
+    const ids = JSON.stringify([...fitting]);
+    db.run(query`INSERT INTO subscription_room_signals (subscription_id, signal_event_id)
+      SELECT value, ${eventId} FROM json_each(${ids}) WHERE true
+      ON CONFLICT (subscription_id) DO UPDATE SET signal_event_id = excluded.signal_event_id`);
+    db.run(query`DELETE FROM subscription_room_waits WHERE subscription_id IN (SELECT value FROM json_each(${ids}))`);
+    for (const subscriptionId of fitting) this.deliverIfDue(subscriptionId, now);
+  }
+
+  protected recordRefused(
+    event: Extract<NewTenantEvent, { event: "StartRefused" }>,
+    launch: Launch | null,
+    now: number,
+  ): void {
+    this.ctx.storage.transactionSync(() => this.routeRefusal(this.appendEvent(event, now), event, launch, now));
+  }
+
+  private routeRefusal(
+    eventId: number,
+    { operation, refusal: { code } }: Extract<NewTenantEvent, { event: "StartRefused" }>,
+    launch: Launch | null,
+    now: number,
+  ): void {
+    const room =
+      operation === "Send" &&
+      (code === "PoolExhausted" || code === "NoHostAvailable" || code === "HostDegraded" || code === "HostOffline");
+    if (room && launch === null) throw new Error(`a ${code} refusal reached routing without the launch it refused`);
+    const db = durableDb(this.ctx.storage, {});
+    const recipients = db.all<{ subscription_id: string; active: number; listed: number; wait: number }>(
+      query`WITH recipients AS (SELECT live.subscription_id,
+        EXISTS (SELECT 1 FROM subscription_actives AS a WHERE a.subscription_id = live.subscription_id) AS active,
+        EXISTS (SELECT 1 FROM subscription_events AS se
+          WHERE se.subscription_id = live.subscription_id AND se.event = 'StartRefused') AS listed,
+        (${Number(room)} AND EXISTS (SELECT 1 FROM subscription_events AS se
+          WHERE se.subscription_id = live.subscription_id AND se.event = 'CapacityAvailable')) AS wait
+        FROM (${query.raw(LIVE_SUBSCRIPTIONS)}) AS live CROSS JOIN events AS e
+        WHERE e.event_id = ${eventId} AND ${query.raw(refusalMatch("live.subscription_id", "e"))})
+        SELECT subscription_id, active, listed, wait FROM recipients WHERE active = 1 OR wait = 1 ORDER BY subscription_id`,
+    );
+    for (const { subscription_id: subscriptionId, active, listed, wait } of recipients) {
+      if (wait === 1 && launch !== null) {
+        db.run(query`INSERT INTO subscription_room_waits (subscription_id, sized)
+          VALUES (${subscriptionId}, 1) ON CONFLICT (subscription_id) DO NOTHING`);
+        if ("hostId" in launch)
+          db.run(query`INSERT INTO subscription_room_wait_hosts (subscription_id, host_id)
+            VALUES (${subscriptionId}, ${launch.hostId}) ON CONFLICT DO NOTHING`);
+        else
+          db.run(query`INSERT INTO subscription_room_wait_sizes (subscription_id, architecture, box_memory_mib, box_disk_mib)
+            SELECT ${subscriptionId}, value, ${launch.box.boxMemoryMib}, ${launch.box.boxDiskMib}
+            FROM json_each(${JSON.stringify(launch.architectures)}) WHERE true ON CONFLICT DO NOTHING`);
+      }
+      if (active === 1 && !this.countFailure(subscriptionId, "StartsRefused", now) && listed === 1) {
+        this.deliverIfDue(subscriptionId, now);
+      }
+    }
+  }
+
+  private acknowledgeDelivery(subscriptionId: string, lastEventId: number): void {
+    const db = durableDb(this.ctx.storage, {});
+    db.run(query`
+      UPDATE subscriptions SET cursor_event_id = ${lastEventId}
+      WHERE subscription_id = ${subscriptionId} AND cursor_event_id < ${lastEventId}`);
+    db.run(query`DELETE FROM subscription_room_signals
+      WHERE subscription_id = ${subscriptionId} AND signal_event_id <= ${lastEventId}`);
+  }
+
+  protected override promptSource(turnId: string): string {
+    const [delivery] = this.ctx.storage.sql
+      .exec<{ subscription_id: string }>("SELECT subscription_id FROM subscription_turns WHERE turn_id = ?", turnId)
+      .toArray();
+    if (delivery === undefined) return super.promptSource(turnId);
+    return `the events of subscription ${delivery.subscription_id}`;
+  }
+
+  private delivery(turnId: string): { subscription: SubscriptionRow; composed: number; prompt: string } | null {
+    const [delivery] = this.ctx.storage.sql
+      .exec<{ subscription_id: string; composed: number; prompt: string }>(
+        `SELECT st.subscription_id, st.composed, t.prompt FROM subscription_turns AS st JOIN turns AS t USING (turn_id)
+        WHERE st.turn_id = ?`,
+        turnId,
       )
       .toArray();
+    if (delivery === undefined) return null;
+    const subscription = this.subscriptionRow(delivery.subscription_id);
+    if (subscription === null) throw new Error(`delivery turn ${turnId} lost its subscription`);
+    return { subscription, composed: delivery.composed, prompt: delivery.prompt };
+  }
+
+  protected override offeredPrompt(harness: string, turn: TurnRow): OfferedPrompt {
+    const delivery = this.delivery(turn.turn_id);
+    if (delivery === null) return super.offeredPrompt(harness, turn);
+    if (delivery.composed === 1) return { kind: "Composed", prompt: delivery.prompt };
+    const row = delivery.subscription;
+    const batch = this.batch(row);
+    if (batch.kind === "Malformed") {
+      if (row.state === "Active") this.pause(row, { kind: "DeliveryFailed", turnId: turn.turn_id }, Date.now());
+      return { kind: "Uncomposable", cause: batch.cause };
+    }
+    this.commitBatch(turn.turn_id, batch);
+    return { kind: "Composed", prompt: batch.prompt };
+  }
+
+  protected override fragmentPrompt(turn: TurnRow): FragmentPrompt {
+    const delivery = this.delivery(turn.turn_id);
+    if (delivery === null) return super.fragmentPrompt(turn);
+    if (delivery.composed === 1) return { kind: "Composed", prompt: delivery.prompt };
+    const batch = this.batch(delivery.subscription);
+    if (batch.kind === "Malformed") return { kind: "Uncomposable" };
+    return { kind: "Composed", prompt: batch.prompt, commit: () => this.commitBatch(turn.turn_id, batch) };
+  }
+
+  private batch(row: SubscriptionRow): SavedBatch | { kind: "Malformed"; cause: string } {
+    const sql = this.ctx.storage.sql;
+    const subscriptionId = row.subscription_id;
     const tenantId = this.ctx.id.name;
     if (tenantId === undefined) throw new Error("the tenant Durable Object composes a delivery turn but has no name");
     const plan = subscriptionPrompt(row.prompt, row.goal);
-    const batch = deliveryPrompt(plan, tenantId, events);
-    const prompt = batch?.prompt ?? plan;
-    const lastEventId = batch?.lastEventId ?? row.cursor_event_id;
-    sql.exec("UPDATE turns SET prompt = ? WHERE turn_id = ?", prompt, turn.turn_id);
-    sql.exec("INSERT INTO subscription_turn_batches (turn_id, last_event_id) VALUES (?, ?)", turn.turn_id, lastEventId);
-    if (row.state === "Active" && this.undeliveredAfter(subscriptionId, lastEventId)) {
-      this.ensureDelivery(subscriptionId, Date.now());
-    }
-    return prompt;
+    const [failed] = sql
+      .exec<{ turn_id: string; prompt: string; last_event_id: number }>(
+        `SELECT st.turn_id, t.prompt, st.last_event_id FROM subscription_turns AS st JOIN turns AS t ON t.turn_id = st.turn_id
+        JOIN turns AS carrier ON carrier.turn_id = ${CARRIER}
+        WHERE st.subscription_id = ? AND st.composed = 1 AND carrier.state = 'Failed'`,
+        subscriptionId,
+      )
+      .toArray();
+    const batch: DeliveryBatch | null =
+      failed === undefined
+        ? deliveryPrompt(
+            plan,
+            tenantId,
+            sql
+              .exec<DeliveryEvent>(
+                `${MATCHED_EVENTS} ORDER BY e.event_id LIMIT ?3`,
+                subscriptionId,
+                row.cursor_event_id,
+                DELIVERY_BATCH,
+              )
+              .toArray(),
+          )
+        : { kind: "Batch", prompt: failed.prompt, lastEventId: failed.last_event_id };
+    if (batch?.kind === "Malformed") return batch;
+    return {
+      kind: "Saved",
+      prompt: batch?.prompt ?? plan,
+      lastEventId: batch?.lastEventId ?? row.cursor_event_id,
+      failedTurnId: failed?.turn_id ?? null,
+    };
+  }
+
+  private commitBatch(turnId: string, batch: SavedBatch): void {
+    const sql = this.ctx.storage.sql;
+    if (batch.failedTurnId !== null) sql.exec("DELETE FROM subscription_turns WHERE turn_id = ?", batch.failedTurnId);
+    sql.exec("UPDATE turns SET prompt = ? WHERE turn_id = ?", batch.prompt, turnId);
+    sql.exec(
+      "UPDATE subscription_turns SET composed = 1, last_event_id = ? WHERE turn_id = ?",
+      batch.lastEventId,
+      turnId,
+    );
   }
 
   private subscriptionRow(subscriptionId: string): SubscriptionRow | null {
@@ -323,60 +598,50 @@ export abstract class TenantSubscriptions extends TenantSessions {
       .toArray();
   }
 
-  private undelivered(subscriptionId: string): boolean {
-    const row = this.subscriptionRow(subscriptionId);
-    return row !== null && this.undeliveredAfter(subscriptionId, row.cursor_event_id);
-  }
-
-  private undeliveredAfter(subscriptionId: string, eventId: number): boolean {
-    return (
-      this.ctx.storage.sql
-        .exec(
-          "SELECT 1 FROM subscription_matches WHERE subscription_id = ? AND event_id > ? LIMIT 1",
-          subscriptionId,
-          eventId,
-        )
-        .toArray().length > 0
-    );
-  }
-
-  private waitingDelivery(subscriptionId: string): string | null {
-    const [row] = this.ctx.storage.sql
-      .exec<{ turn_id: string }>(
-        `SELECT st.turn_id FROM subscription_turns AS st JOIN turns AS t ON t.turn_id = st.turn_id
-        WHERE st.subscription_id = ? AND t.state = 'Offered'
-          AND st.turn_id NOT IN (SELECT turn_id FROM subscription_turn_batches)`,
-        subscriptionId,
-      )
-      .toArray();
-    return row?.turn_id ?? null;
-  }
-
-  private ensureDelivery(subscriptionId: string, now: number): void {
-    if (this.waitingDelivery(subscriptionId) !== null) return;
+  private deliverIfDue(subscriptionId: string, now: number): void {
     const sql = this.ctx.storage.sql;
     const [row] = sql
-      .exec<{ session_id: string; host_id: string; box_id: string; prompt: string }>(
-        `SELECT s.session_id, x.host_id, x.box_id, s.prompt FROM subscriptions AS s
-        JOIN sessions AS x ON x.session_id = s.session_id WHERE s.subscription_id = ?`,
+      .exec<{
+        session_id: string;
+        host_id: string | null;
+        box_id: string;
+        principal_id: string;
+        prompt: string;
+        cursor_event_id: number;
+        saved: number;
+      }>(
+        `SELECT s.session_id, x.host_id, x.box_id, x.principal_id, s.prompt, s.cursor_event_id,
+          EXISTS (SELECT 1 FROM subscription_turns AS st WHERE st.subscription_id = s.subscription_id AND st.composed = 1) AS saved
+        FROM subscriptions AS s JOIN subscription_actives AS a ON a.subscription_id = s.subscription_id
+        LEFT JOIN sessions AS x ON x.session_id = s.session_id
+        WHERE s.subscription_id = ? AND NOT EXISTS (SELECT 1 FROM subscription_turns AS st JOIN turns AS t ON t.turn_id = ${CARRIER}
+          WHERE st.subscription_id = s.subscription_id AND t.state IN ('Offered', 'Running'))`,
         subscriptionId,
       )
       .toArray();
-    if (row === undefined) throw new Error(`subscription ${subscriptionId} lost its session while it queued a turn`);
-    const turn = this.newTurn(row.session_id, row.host_id, row.box_id, { prompt: row.prompt }, now);
-    sql.exec("INSERT INTO turn_session_waits (turn_id, session_id) VALUES (?, ?)", turn.turn_id, row.session_id);
+    if (row === undefined) return;
+    if (
+      row.saved === 0 &&
+      sql.exec(`${MATCHED_EVENTS} LIMIT 1`, subscriptionId, row.cursor_event_id).toArray().length === 0
+    ) {
+      return;
+    }
+    if (row.host_id === null) throw new Error(`subscription ${subscriptionId} lost its session while it queued a turn`);
+    const turn = this.newTurn(row, row.host_id, row.box_id, { prompt: row.prompt }, now);
     sql.exec("INSERT INTO subscription_turns (turn_id, subscription_id) VALUES (?, ?)", turn.turn_id, subscriptionId);
+    this.due?.add(row.session_id);
   }
 
   private cancelDelivery(row: SubscriptionRow, now: number): void {
     const sql = this.ctx.storage.sql;
+    const waitingIds = new Set(this.waitingTurns(row.session_id));
     const waiting = sql
       .exec<{ turn_id: string }>(
-        `SELECT st.turn_id FROM subscription_turns AS st JOIN turn_session_waits AS w ON w.turn_id = st.turn_id
-        WHERE st.subscription_id = ?`,
+        "SELECT turn_id FROM subscription_turns WHERE subscription_id = ?",
         row.subscription_id,
       )
-      .toArray();
+      .toArray()
+      .filter(({ turn_id }) => waitingIds.has(turn_id));
     for (const { turn_id } of waiting) {
       sql.exec("DELETE FROM subscription_turns WHERE turn_id = ?", turn_id);
       this.cancelWaiting(
@@ -425,6 +690,13 @@ export abstract class TenantSubscriptions extends TenantSessions {
         iso(now),
       );
     }
+    if (reason.kind === "StartsRefused") {
+      sql.exec(
+        "INSERT INTO subscription_starts_refused_pauses (subscription_id, paused_at) VALUES (?, ?)",
+        row.subscription_id,
+        iso(now),
+      );
+    }
     this.appendEvent(
       { event: "SubscriptionPaused", subscriptionId: row.subscription_id, sessionId: row.session_id, reason },
       now,
@@ -441,6 +713,9 @@ export abstract class TenantSubscriptions extends TenantSessions {
     const sql = this.ctx.storage.sql;
     this.cancelDelivery(row, now);
     this.clearState(row.subscription_id);
+    const db = durableDb(this.ctx.storage, {});
+    db.run(query`DELETE FROM subscription_room_waits WHERE subscription_id = ${row.subscription_id}`);
+    db.run(query`DELETE FROM subscription_room_signals WHERE subscription_id = ${row.subscription_id}`);
     sql.exec("UPDATE subscriptions SET updated_at = ? WHERE subscription_id = ?", now, row.subscription_id);
     sql.exec(
       "INSERT INTO subscription_ends (subscription_id, reason, ended_at) VALUES (?, ?, ?)",
@@ -456,31 +731,35 @@ export abstract class TenantSubscriptions extends TenantSessions {
 
   private deliveryEnded(event: Extract<NewTenantEvent, { event: "TurnCompleted" | "TurnFailed" }>, now: number): void {
     const sql = this.ctx.storage.sql;
-    const [delivery] = sql
-      .exec<{ subscription_id: string; last_event_id: number | null }>(
-        `SELECT st.subscription_id, b.last_event_id FROM subscription_turns AS st
-        LEFT JOIN subscription_turn_batches AS b ON b.turn_id = st.turn_id WHERE st.turn_id = ?`,
+    const carried = sql
+      .exec<{ turn_id: string; subscription_id: string; composed: number; last_event_id: number }>(
+        `SELECT st.turn_id, st.subscription_id, st.composed, st.last_event_id FROM subscription_turns AS st
+        WHERE st.turn_id = ?1 OR st.turn_id IN (SELECT turn_id FROM turn_folds WHERE head_turn_id = ?1) ORDER BY st.turn_id`,
         event.turnId,
       )
       .toArray();
-    if (delivery === undefined) return;
-    sql.exec("DELETE FROM subscription_turns WHERE turn_id = ?", event.turnId);
+    for (const delivery of carried) this.deliverySettled(event, delivery, now);
+  }
+
+  private deliverySettled(
+    event: Extract<NewTenantEvent, { event: "TurnCompleted" | "TurnFailed" }>,
+    delivery: { turn_id: string; subscription_id: string; composed: number; last_event_id: number },
+    now: number,
+  ): void {
+    const sql = this.ctx.storage.sql;
     const { subscription_id: subscriptionId } = delivery;
-    if (event.event === "TurnCompleted") {
-      sql.exec(
-        `UPDATE subscriptions SET cursor_event_id = MAX(cursor_event_id, ?), delivery_failures_in_a_row = 0, updated_at = ?
-        WHERE subscription_id = ?`,
-        delivery.last_event_id ?? 0,
-        now,
-        subscriptionId,
-      );
-    } else {
-      sql.exec(
-        "UPDATE subscriptions SET delivery_failures_in_a_row = delivery_failures_in_a_row + 1, updated_at = ? WHERE subscription_id = ?",
-        now,
-        subscriptionId,
-      );
+    if (event.event === "TurnCompleted") this.acknowledgeDelivery(subscriptionId, delivery.last_event_id);
+    if (event.event === "TurnCompleted" || delivery.composed === 0) {
+      sql.exec("DELETE FROM subscription_turns WHERE turn_id = ?", delivery.turn_id);
     }
+    if (event.event === "TurnFailed" && event.reason === "Cancelled") return;
+    sql.exec(
+      `UPDATE subscriptions SET delivery_failures_in_a_row = CASE WHEN ?1 THEN delivery_failures_in_a_row + 1 ELSE 0 END,
+        updated_at = ?2 WHERE subscription_id = ?3`,
+      event.event === "TurnFailed" ? 1 : 0,
+      now,
+      subscriptionId,
+    );
     const row = this.subscriptionRow(subscriptionId);
     if (row === null || row.state !== "Active") return;
     if (event.event === "TurnFailed" && event.reason === "CreditExhausted") {
@@ -491,10 +770,10 @@ export abstract class TenantSubscriptions extends TenantSessions {
       this.pause(row, { kind: "DeliveryFailed", turnId: event.turnId }, now);
       return;
     }
-    if (this.undelivered(subscriptionId)) this.ensureDelivery(subscriptionId, now);
+    this.deliverIfDue(subscriptionId, now);
   }
 
-  private matchCrew(event: NewTenantEvent & { sessionId: string }, eventId: number, now: number): void {
+  private matchCrew(event: NewTenantEvent & { sessionId: string }, now: number): void {
     const sql = this.ctx.storage.sql;
     const crewOf = sql
       .exec<{ subscription_id: string; active: number; listed: number }>(
@@ -514,9 +793,6 @@ export abstract class TenantSubscriptions extends TenantSessions {
       .toArray();
     for (const crew of crewOf) {
       const subscriptionId = crew.subscription_id;
-      if (crew.listed === 1) {
-        sql.exec("INSERT INTO subscription_matches (subscription_id, event_id) VALUES (?, ?)", subscriptionId, eventId);
-      }
       if (crew.active === 0) continue;
       if (event.event === "TurnFailed" && event.reason === "CreditExhausted") {
         const row = this.subscriptionRow(subscriptionId);
@@ -530,19 +806,30 @@ export abstract class TenantSubscriptions extends TenantSessions {
           subscriptionId,
         );
       }
-      if (event.event === "TurnFailed" || event.event === "SessionFailed") {
-        sql.exec(
-          "UPDATE subscriptions SET crew_failures_in_a_row = crew_failures_in_a_row + 1, updated_at = ? WHERE subscription_id = ?",
-          now,
-          subscriptionId,
-        );
-        const row = this.subscriptionRow(subscriptionId);
-        if (row !== null && row.crew_failures_in_a_row >= CREW_FAILURE_LIMIT) {
-          this.pause(row, { kind: "CrewFailing" }, now);
-          continue;
-        }
+      if (
+        (event.event === "TurnFailed" || event.event === "SessionFailed") &&
+        this.countFailure(subscriptionId, "CrewFailing", now)
+      ) {
+        continue;
       }
-      if (crew.listed === 1) this.ensureDelivery(subscriptionId, now);
+      if (crew.listed === 1) this.deliverIfDue(subscriptionId, now);
     }
+  }
+
+  private countFailure(subscriptionId: string, category: keyof typeof FAILURE_CATEGORIES, now: number): boolean {
+    const { column, limit } = FAILURE_CATEGORIES[category];
+    const [counted] = this.ctx.storage.sql
+      .exec<{ count: number }>(
+        `UPDATE subscriptions SET ${column} = ${column} + 1, updated_at = ? WHERE subscription_id = ? RETURNING ${column} AS count`,
+        now,
+        subscriptionId,
+      )
+      .toArray();
+    if (counted === undefined) throw new Error(`subscription ${subscriptionId} vanished while it counted a failure`);
+    if (counted.count < limit) return false;
+    const row = this.subscriptionRow(subscriptionId);
+    if (row === null) throw new Error(`subscription ${subscriptionId} vanished before its ${category} pause`);
+    this.pause(row, { kind: category }, now);
+    return true;
   }
 }
