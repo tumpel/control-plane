@@ -51,7 +51,7 @@ import { steerSettings } from "../../src/steer.ts";
 import { CLAUDE_CODE_AMD64_RELEASE } from "../release-fixture.ts";
 import { TEST_SETTINGS } from "../timing.ts";
 import { GITHUB_TOKEN_PREFIX, installApp, PREBUILT_HEAD, storeApp } from "./harness/github.ts";
-import { openSocket, type RequestInit } from "./harness/server.ts";
+import { openSocket, type RequestInit, ScenarioServer } from "./harness/server.ts";
 import type { Carried, ControlMessage, HostMessage, HostUsage, Supervisor } from "./harness/supervisor.ts";
 import { LIMITS, World } from "./harness/world.ts";
 
@@ -908,11 +908,26 @@ suite("sessions", () => {
     assert.equal(new URL(next.snapshots[0]?.downloadUrl ?? "").searchParams.get("X-Tumpel-Method"), "GET");
   });
 
-  test("turn offers for recall carry the host name and the stored session name", async () => {
+  test("turn offers for recall carry the host name and the stored session name", async (t) => {
+    const secret = `whsec_${Buffer.from("scenario signing key").toString("base64")}`;
+    const provider = await ScenarioServer.listen(async (incoming) => {
+      const url = new URL(incoming.url);
+      if (url.pathname === "/v2/me") return Response.json({ accountId: "account-one" });
+      return Response.json({ id: "whk_one", secret }, { status: 201 });
+    });
+    t.after(() => provider.close());
+    const origin = "https://recall.example.com";
+    const outbound = globalThis.fetch.bind(globalThis);
+    t.mock.method(globalThis, "fetch", (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      return url.origin === origin
+        ? outbound(new URL(url.pathname + url.search, provider.origin), init)
+        : outbound(input, init);
+    });
     const { bearer, getJson, host, hostId, tenantId, tool, sessionStart } = await tenant();
     const recall = await tool(
       "tumpel_connector_create_static",
-      { name: "recall", url: "https://recall.example.com/mcp" },
+      { name: "recall", url: `${origin}/mcp` },
       ConnectorSchema,
     );
     const connected = await call(`/v1/static-connectors/${recall.connectorId}/token?updatedAt=${recall.updatedAt}`, {
