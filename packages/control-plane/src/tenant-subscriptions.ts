@@ -796,7 +796,8 @@ export abstract class TenantSubscriptions extends TenantSessions {
       if (crew.active === 0) continue;
       if (event.event === "TurnFailed" && event.reason === "CreditExhausted") {
         const row = this.subscriptionRow(subscriptionId);
-        if (row !== null) this.pause(row, { kind: "CreditExhausted", turnId: event.turnId }, now);
+        if (row === null) throw new Error(`subscription ${subscriptionId} vanished before its CreditExhausted pause`);
+        this.pause(row, { kind: "CreditExhausted", turnId: event.turnId }, now);
         continue;
       }
       if (event.event === "TurnCompleted") {

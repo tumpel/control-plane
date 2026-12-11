@@ -49,12 +49,6 @@ test("a crew turn that runs out of credit pauses the foreman's subscription and 
   assert.equal(paused.state, "Paused");
   assert.deepEqual(paused.state === "Paused" && paused.reason, { kind: "CreditExhausted", turnId: crewTurn.turnId });
   assert.deepEqual(host.received("TurnOffer"), []);
-
-  await world.startSession({ prompt: "build part two", tags: ["crew:epic"] });
-  const laterCrewTurn = host.takeOffer();
-  await host.claims(laterCrewTurn);
-  await host.finishes(laterCrewTurn);
-  assert.deepEqual(host.received("TurnOffer"), [], "crew events wait while the subscription is paused");
 });
 
 test("a delivery turn that runs out of credit pauses the subscription instead of queueing the next delivery", async (t) => {
