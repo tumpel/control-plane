@@ -923,6 +923,16 @@ export const supervisorUpdateLatestSteps = sqliteTable("supervisor_update_latest
   at: text("at").notNull(),
 });
 
+export const suspendedDisks = sqliteTable("suspended_disks", {
+  sessionId: text("session_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
+  boxId: text("box_id").notNull(),
+  diskBytes: integer("disk_bytes").notNull(),
+  retainedAt: integer("retained_at").notNull(),
+  lastUsedAt: integer("last_used_at").notNull(),
+});
+
 export const triggerAtSchedules = sqliteTable("trigger_at_schedules", {
   triggerId: text("trigger_id")
     .primaryKey()

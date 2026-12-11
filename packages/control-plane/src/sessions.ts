@@ -872,8 +872,8 @@ export const archiveSession = async (
   return refuse(409, {
     code: "SessionNotStopped",
     title: "Session not stopped",
-    detail: `session ${sessionId} is ${archived.state}, and only an Idle, Stopped or Failed session can be archived`,
-    fix: `Wait until session ${sessionId} reads Idle or Stopped, then archive again`,
+    detail: `session ${sessionId} is ${archived.state}, and only an Idle, Suspended, Stopped or Failed session can be archived`,
+    fix: `Wait until session ${sessionId} reads Idle, Suspended or Stopped, then archive again`,
   });
 };
 

@@ -63,7 +63,7 @@ import {
   storedKeys,
   type UnreadableSecretSet,
 } from "./secret-members.ts";
-import { type SessionArchiveMessage, sendArchives } from "./session-archive.ts";
+import type { SnapshotDeletionMessage } from "./session-archive.ts";
 import { checkStart, refusalCode, sendFailure, startRefusal, stranded, unplaced } from "./sessions.ts";
 import {
   recordSupervisorUpdate,
@@ -540,10 +540,9 @@ export class Tenant extends TenantRecallWebhooks {
     return response;
   }
 
-  async archiveStopped(message: SessionArchiveMessage): Promise<void> {
+  async deleteSnapshot({ storageKey }: SnapshotDeletionMessage): Promise<void> {
     await this.opened;
-    await this.archiveStoppedSession(message, Date.now());
-    await this.finish();
+    await this.deleteSnapshotObjects(storageKey);
   }
 
   private async finish(): Promise<void> {
@@ -552,8 +551,6 @@ export class Tenant extends TenantRecallWebhooks {
     this.wakeEvents();
     this.wakeWebhooks();
     this.ctx.waitUntil(this.deliverPushes(tenantId));
-    const stopped = this.stoppedSessions.splice(0).map((session) => ({ tenantId, ...session }));
-    await sendArchives(this.env.SESSION_ARCHIVE, stopped);
   }
 
   private tenantName(): string {

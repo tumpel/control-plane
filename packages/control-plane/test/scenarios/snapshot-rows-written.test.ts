@@ -131,6 +131,7 @@ const rowsOfStoredSnapshot = (chunks: Placement[]): Promise<number> =>
     const written = world.tenantRowsWritten() - before;
 
     await world.call("archiveSession", { tenantId: TENANT_ID, sessionId: session.sessionId, now: Date.now() });
+    await world.tick(0);
     assert.equal(await world.store.get(storageKey), null, "the archive frees the root");
     return written;
   });
