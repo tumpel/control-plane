@@ -131,7 +131,7 @@ test("SuspendedDiskEvicted archives and acks before queued snapshot deletion", a
     ["SessionArchived"],
   );
   assert.equal(world.deletionSends.length, 1);
-  assert.deepEqual(world.deletionDeliveries, []);
+  assert.equal(world.deletionDeliveries.length, 0);
   assert.notEqual(await world.store.head(storageKey), null, "the frame ack preceded object storage deletion");
 
   await world.tick(0);
@@ -163,7 +163,7 @@ test("explicit archive of a suspended session queues deletion instead of waiting
     [],
   );
   assert.equal(world.deletionSends.length, 1);
-  assert.deepEqual(world.deletionDeliveries, []);
+  assert.equal(world.deletionDeliveries.length, 0);
   assert.notEqual(await world.store.head(storageKey), null, "the API response preceded object storage deletion");
 
   await world.tick(0);
