@@ -196,7 +196,7 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
     return { kind: "Read", image: image.image, hosts: await this.hostRecords(tenantId) };
   }
 
-  private placeSetupBox(tenantId: string, { image, hosts }: SetupPlacementInputs, now: number): Placement {
+  private placeSetupBox(tenantId: string, { image, hosts }: SetupPlacementInputs, _now: number): Placement {
     return placeSession(hosts, this.listHostUsage(tenantId), image, setupBox, this.heldBoxes());
   }
 

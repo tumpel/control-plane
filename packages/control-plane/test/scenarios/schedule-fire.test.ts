@@ -140,11 +140,17 @@ test("an alarm fires Cron, At and handover once each within the rows-written bou
     assert.equal(gone, null);
   }
 
+  await world.tick(1_000);
   const replayWritten = world.tenantRowsWritten();
   world.tenantStorage(TENANT_ID).alarmAt = Date.now();
   assert.equal(await world.alarmStep(), true);
   assert.equal(world.tenantRowsWritten() - replayWritten, 0);
   assert.equal(host.holds("TurnOffer"), false);
+  const { trigger: cronReplayed } = GetTriggerResultSchema.parse(
+    await world.call("getTrigger", { tenantId: TENANT_ID, triggerId: cron.trigger.triggerId }),
+  );
+  assert.ok(cronReplayed);
+  assert.deepEqual(ScheduleTriggerSourceSchema.parse(cronReplayed.source), cronSource);
 });
 
 test("a scheduled start queues on a full host and runs under its origin when capacity frees", async (t) => {
@@ -269,7 +275,7 @@ test("a refused At schedule wakes its live event subscriber without another tena
   assert.equal(world.tenantStorage(TENANT_ID).alarmAt, null);
 });
 
-test("a Cron edit across a minute cannot pin its delivered due, and a stale due consumes itself", async (t) => {
+test("a Cron edit cannot pin its delivered due, and an older replay preserves the newer last run", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -323,6 +329,18 @@ test("a Cron edit across a minute cannot pin its delivered due, and a stale due 
   assert.deepEqual(editedSource.state, { kind: "Armed", nextRunAt: nextDueAt });
   assert.deepEqual(editedSource.lastRun, { kind: "Ran", dueAt, firedAt: dueAt });
 
+  await world.tick(MINUTE);
+  assert.equal(await world.alarmStep(), true);
+  assert.equal(host.takeOffer().prompt, "run after the edit");
+  const { trigger: secondRun } = GetTriggerResultSchema.parse(
+    await world.call("getTrigger", { tenantId: TENANT_ID, triggerId: created.trigger.triggerId }),
+  );
+  assert.ok(secondRun);
+  const secondSource = ScheduleTriggerSourceSchema.parse(secondRun.source);
+  const followingDueAt = new Date(Date.parse(nextDueAt) + MINUTE).toISOString();
+  assert.deepEqual(secondSource.state, { kind: "Armed", nextRunAt: followingDueAt });
+  assert.deepEqual(secondSource.lastRun, { kind: "Ran", dueAt: nextDueAt, firedAt: nextDueAt });
+
   await world.tick(1_000);
   const sql = world.tenantSql();
   sql.exec("DELETE FROM trigger_schedule_dues WHERE trigger_id = ?", created.trigger.triggerId);
@@ -335,11 +353,65 @@ test("a Cron edit across a minute cannot pin its delivered due, and a stale due 
   );
   assert.ok(trigger);
   const replayedSource = ScheduleTriggerSourceSchema.parse(trigger.source);
-  assert.deepEqual(replayedSource.state, {
-    kind: "Armed",
-    nextRunAt: nextDueAt,
-  });
-  assert.deepEqual(replayedSource.lastRun, editedSource.lastRun);
+  assert.deepEqual(replayedSource.state, { kind: "Armed", nextRunAt: followingDueAt });
+  assert.deepEqual(replayedSource.lastRun, secondSource.lastRun);
+});
+
+test("an older targeted Cron replay sends nothing and preserves the newer last run", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const personaId = await mcpPersona(world);
+  const { session: target } = await startBox(world, host, personaId, "hold the targeted work", "Warm");
+  const now = Date.now();
+  const dueAt = new Date(now + MINUTE).toISOString();
+  const { created } = CreateTriggerResultSchema.parse(
+    await world.call("createTrigger", {
+      tenantId: TENANT_ID,
+      trigger: {
+        name: "targeted-cron",
+        source: { kind: "Schedule", when: { kind: "Cron", expression: "* * * * *", timeZone: "UTC" } },
+        personaId,
+        model: "opus",
+        prompt: "send the scheduled turn",
+        sessionId: target.sessionId,
+      },
+      principalId: PRINCIPAL_ID,
+      now,
+    }),
+  );
+  assert.equal(created.kind, "Created");
+  if (created.kind !== "Created") throw new Error("the schedule did not arm");
+
+  await world.tick(MINUTE);
+  assert.equal(await world.alarmStep(), true);
+  const first = await world.session(target.sessionId);
+  await world.tick(MINUTE);
+  assert.equal(await world.alarmStep(), true);
+  const second = await world.session(target.sessionId);
+  assert.notEqual(second.lastTurnId, first.lastTurnId);
+  const secondDueAt = new Date(Date.parse(dueAt) + MINUTE).toISOString();
+  const nextDueAt = new Date(Date.parse(secondDueAt) + MINUTE).toISOString();
+  const { trigger: secondRun } = GetTriggerResultSchema.parse(
+    await world.call("getTrigger", { tenantId: TENANT_ID, triggerId: created.trigger.triggerId }),
+  );
+  assert.ok(secondRun);
+  const secondSource = ScheduleTriggerSourceSchema.parse(secondRun.source);
+  assert.deepEqual(secondSource.state, { kind: "Armed", nextRunAt: nextDueAt });
+  assert.deepEqual(secondSource.lastRun, { kind: "Ran", dueAt: secondDueAt, firedAt: secondDueAt });
+
+  await world.tick(1_000);
+  const sql = world.tenantSql();
+  sql.exec("DELETE FROM trigger_schedule_dues WHERE trigger_id = ?", created.trigger.triggerId);
+  sql.exec("INSERT INTO trigger_schedule_dues (trigger_id, due_at) VALUES (?, ?)", created.trigger.triggerId, dueAt);
+  world.tenantStorage(TENANT_ID).alarmAt = Date.now();
+  assert.equal(await world.alarmStep(), true);
+  assert.equal((await world.session(target.sessionId)).lastTurnId, second.lastTurnId);
+  const { trigger: replayed } = GetTriggerResultSchema.parse(
+    await world.call("getTrigger", { tenantId: TENANT_ID, triggerId: created.trigger.triggerId }),
+  );
+  assert.ok(replayed);
+  assert.deepEqual(ScheduleTriggerSourceSchema.parse(replayed.source), secondSource);
 });
 
 test("a trigger that changes source during an earlier fire does not abort the alarm", async (t) => {

@@ -412,9 +412,9 @@ export abstract class TenantTriggers extends TenantWebhooks {
     }
     return this.ctx.storage.transactionSync<Fired | null>(() => {
       const sessionId = this.startedFor(trigger.triggerId, deliveryId);
-      const delivered = source.lastRun.kind === "Ran" && source.lastRun.dueAt === deliveryId;
+      const delivered = source.lastRun.kind === "Ran" && Date.parse(source.lastRun.dueAt) >= Date.parse(deliveryId);
       if (sessionId === null && !delivered) return null;
-      this.scheduleClaim(trigger, deliveryId, now, false, false)();
+      this.consumeScheduleDue(trigger.triggerId, source, deliveryId, now, false);
       return sessionId === null ? { kind: "NotFound" } : { kind: "Repeated", sessionId };
     });
   }
@@ -551,41 +551,48 @@ export abstract class TenantTriggers extends TenantWebhooks {
     return remove ? { kind: "Gone", refusal } : { kind: "Refused", refusal };
   }
 
-  private scheduleClaim(
-    trigger: Trigger,
-    deliveryId: string,
-    now: number,
-    remove = false,
-    writeLastRun = true,
-  ): Claim {
+  private scheduleClaim(trigger: Trigger, deliveryId: string, now: number, remove = false): Claim {
     const source = trigger.source.kind === "Schedule" ? trigger.source : null;
     if (source === null) throw new Error(`trigger ${trigger.triggerId} is not a schedule`);
     return () => {
-      const claimed = this.ctx.storage.sql.exec(
-        "DELETE FROM trigger_schedule_dues WHERE trigger_id = ? AND due_at = ?",
-        trigger.triggerId,
-        deliveryId,
-      ).rowsWritten;
-      if (claimed === 0) return { kind: "NotFound" } as const;
-      if (remove || source.when.kind === "At") {
-        this.deleteTrigger(trigger.triggerId);
-        return null;
+      if (!this.consumeScheduleDue(trigger.triggerId, source, deliveryId, now, remove)) {
+        return { kind: "NotFound" } as const;
       }
-      const db = this.db();
-      if (writeLastRun) {
-        db.insert(triggerScheduleLastRuns)
-          .values({ triggerId: trigger.triggerId, dueAt: deliveryId, firedAt: now })
-          .onConflictDoUpdate({
-            target: triggerScheduleLastRuns.triggerId,
-            set: { dueAt: deliveryId, firedAt: now },
-          })
-          .run();
-      }
-      db.insert(triggerScheduleDues)
-        .values({ triggerId: trigger.triggerId, dueAt: nextScheduleDue(source.when, now) })
+      if (remove || source.when.kind === "At") return null;
+      this.db()
+        .insert(triggerScheduleLastRuns)
+        .values({ triggerId: trigger.triggerId, dueAt: deliveryId, firedAt: now })
+        .onConflictDoUpdate({
+          target: triggerScheduleLastRuns.triggerId,
+          set: { dueAt: deliveryId, firedAt: now },
+        })
         .run();
       return null;
     };
+  }
+
+  private consumeScheduleDue(
+    triggerId: string,
+    source: StoredSchedule,
+    deliveryId: string,
+    now: number,
+    remove: boolean,
+  ): boolean {
+    const claimed = this.ctx.storage.sql.exec(
+      "DELETE FROM trigger_schedule_dues WHERE trigger_id = ? AND due_at = ?",
+      triggerId,
+      deliveryId,
+    ).rowsWritten;
+    if (claimed === 0) return false;
+    if (remove || source.when.kind === "At") {
+      this.deleteTrigger(triggerId);
+      return true;
+    }
+    this.db()
+      .insert(triggerScheduleDues)
+      .values({ triggerId, dueAt: nextScheduleDue(source.when, now) })
+      .run();
+    return true;
   }
 
   private startedFor(triggerId: string, deliveryId: string): string | null {
