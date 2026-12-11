@@ -58,8 +58,12 @@ export const projectRoute = async (db: D1Database, trigger: Trigger): Promise<vo
   ]);
 };
 
+type RouteDropDb = {
+  prepare(query: string): { bind(...values: unknown[]): { run(): Promise<unknown> } };
+};
+
 export const dropRoute = async (
-  db: D1Database,
+  db: RouteDropDb,
   tenantId: string,
   triggerId: string,
   updatedAt?: number,

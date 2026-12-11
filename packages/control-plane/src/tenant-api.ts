@@ -323,7 +323,7 @@ export const ApplyConfigWithRoutesResultSchema = z.object({
   applied: z.union([
     ConfigAppliedSchema.extend({
       projectedTriggers: z.array(TriggerSchema).max(1000),
-      droppedRoutes: z.array(DroppedTriggerRouteSchema).max(1000),
+      droppedRoutes: z.array(DroppedTriggerRouteSchema).max(5000),
     }),
     ConfigConflictSchema,
     ConfigResourceDeletedSchema,

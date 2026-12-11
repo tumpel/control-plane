@@ -396,6 +396,21 @@ export const applyConfig = async (body: ApplyRequest, env: Env, caller: Caller):
   if (result.kind === "Applied") {
     for (const trigger of result.projectedTriggers) await projectRoute(env.DB, trigger);
     for (const route of result.droppedRoutes) await dropRoute(env.DB, tenantId, route.triggerId, route.updatedAt);
+    if (body.config.triggers !== undefined && !touchesTriggers) {
+      const declaredGitHub = new Set(
+        body.config.triggers.filter((trigger) => trigger.source.kind === "GitHub").map((trigger) => trigger.name),
+      );
+      for (const trigger of live.value.triggers) {
+        if (
+          trigger.sessionId === undefined &&
+          trigger.handover === undefined &&
+          trigger.source.kind === "GitHub" &&
+          declaredGitHub.has(trigger.name)
+        ) {
+          await projectRoute(env.DB, trigger);
+        }
+      }
+    }
   }
   const applied = planned.steps.filter((step) => step.kind !== "LabelHost").map(changeOf);
   for (const step of planned.steps) {

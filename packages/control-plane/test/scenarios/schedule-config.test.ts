@@ -281,6 +281,12 @@ test("config apply projects only written webhook routes and drops converted rout
   );
   assert.equal(world.tenantStorage(tenantId).alarmAt, Date.parse("2026-11-22T07:00:00.000Z"));
 
+  assert.deepEqual(await apply(switched), []);
+  assert.notEqual(
+    await world.db.prepare("SELECT 1 FROM trigger_routes WHERE trigger_id = ?").bind(unchanged.triggerId).first(),
+    null,
+  );
+
   const backToGitHub = await world.request(`/v1/triggers/${morning.triggerId}`, {
     method: "PATCH",
     headers: { "content-type": "application/json", ...bearer },
@@ -323,6 +329,6 @@ test("config apply projects only written webhook routes and drops converted rout
   const keptRoute = await world.db
     .prepare("SELECT event, updated_at FROM trigger_routes WHERE trigger_id = ?")
     .bind(morning.triggerId)
-    .first<{ event: string; updated_at: number }>();
+    .first();
   assert.deepEqual(keptRoute, { event: "push", updated_at: liveGitHub.updatedAt });
 });
