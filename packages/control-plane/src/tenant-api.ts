@@ -282,10 +282,7 @@ const ReadSecretSetKeysResultSchema = z.object({
 });
 
 const ConfigScheduleSourceSchema = ScheduleTriggerSourceSchema.omit({ state: true, lastRun: true });
-const ConfigTriggerSourceSchema = z.discriminatedUnion("kind", [
-  GitHubTriggerSourceSchema,
-  ConfigScheduleSourceSchema,
-]);
+const ConfigTriggerSourceSchema = z.discriminatedUnion("kind", [GitHubTriggerSourceSchema, ConfigScheduleSourceSchema]);
 export const ConfigTriggerWithScheduleSchema = ConfigTriggerSchema.extend({
   source: ConfigTriggerSourceSchema,
 });
