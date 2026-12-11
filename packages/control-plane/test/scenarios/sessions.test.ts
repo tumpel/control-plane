@@ -1629,7 +1629,7 @@ suite("sessions", () => {
     assert.equal(persona.status, 200, await persona.clone().text());
     const { personaId } = PersonaSchema.parse(await persona.json());
     const legacy = await enrol("older-channel");
-    const legacyHost = await connect(legacy.id, legacy.key);
+    const legacyHost = await connect(legacy.id, legacy.key, undefined, undefined, undefined, undefined, 16, 50);
     await hostState(legacy.id, "Online");
     await host.reports({ memoryAvailableMib: 4095 });
     const queued = await tool(
