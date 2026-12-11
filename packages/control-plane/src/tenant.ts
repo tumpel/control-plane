@@ -554,6 +554,7 @@ export class Tenant extends TenantRecallWebhooks {
     this.wakeWebhooks();
     this.ctx.waitUntil(this.deliverPushes(tenantId));
     const stopped = this.stoppedSessions.splice(0).map((session) => ({ tenantId, ...session }));
+    if (stopped.length === 0) return;
     await sendArchives(this.env.SESSION_ARCHIVE, stopped, settingsOf(this.env).sessionArchiveDelaySeconds);
   }
 
