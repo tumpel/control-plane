@@ -10,7 +10,7 @@ import {
   TriggerStartRefusalSchema,
 } from "@tumpel/schemas";
 import { z } from "zod";
-import { openSocket } from "./harness/server.ts";
+import { openSocket, request } from "./harness/server.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
@@ -304,11 +304,10 @@ test("a Cron edit cannot pin its delivered due, and an older replay preserves th
   if (created.kind !== "Created") throw new Error("the schedule did not arm");
 
   const held = world.holdTenantCall("readPersonaSecretKeys");
-  const editing = world.fetch(
-    world.owner,
-    "PATCH",
-    `/v1/triggers/${created.trigger.triggerId}`,
-    JSON.stringify({
+  const editing = request(`${world.origin}/v1/triggers/${created.trigger.triggerId}`, {
+    method: "PATCH",
+    headers: { authorization: `Bearer ${world.owner.token}`, "content-type": "application/json" },
+    body: JSON.stringify({
       source: {
         kind: "Schedule",
         when: { kind: "Cron", expression: "* * * * *", timeZone: "UTC" },
@@ -316,7 +315,7 @@ test("a Cron edit cannot pin its delivered due, and an older replay preserves th
       },
       prompt: "run after the edit",
     }),
-  );
+  });
   try {
     await Promise.race([
       held.reached,
