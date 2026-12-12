@@ -711,6 +711,12 @@ export const sessions = sqliteTable(
   ],
 );
 
+export const snapshotDeletions = sqliteTable("snapshot_deletions", {
+  storageKey: text("storage_key").primaryKey(),
+  attempts: integer("attempts").notNull(),
+  retryAt: integer("retry_at").notNull(),
+});
+
 export const snapshotFailures = sqliteTable(
   "snapshot_failures",
   {
@@ -963,6 +969,16 @@ export const supervisorUpdateLatestSteps = sqliteTable("supervisor_update_latest
   boxesRunning: integer("boxes_running").notNull(),
   phase: text("phase").notNull(),
   at: text("at").notNull(),
+});
+
+export const suspendedDisks = sqliteTable("suspended_disks", {
+  sessionId: text("session_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
+  boxId: text("box_id").notNull(),
+  diskBytes: integer("disk_bytes").notNull(),
+  retainedAt: integer("retained_at").notNull(),
+  lastUsedAt: integer("last_used_at").notNull(),
 });
 
 export const triggerAtSchedules = sqliteTable("trigger_at_schedules", {

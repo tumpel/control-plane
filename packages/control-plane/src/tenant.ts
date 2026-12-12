@@ -63,9 +63,8 @@ import {
   storedKeys,
   type UnreadableSecretSet,
 } from "./secret-members.ts";
-import { type SessionArchiveMessage, sendArchives } from "./session-archive.ts";
+import type { SnapshotDeletionMessage } from "./session-archive.ts";
 import { checkStart, refusalCode, sendFailure, startRefusal, stranded, unplaced } from "./sessions.ts";
-import { settingsOf } from "./settings.ts";
 import {
   recordSupervisorUpdate,
   type SupervisorUpdateMessage,
@@ -268,6 +267,7 @@ export class Tenant extends TenantRecallWebhooks {
       await this.holdDataKey();
       await this.sealPlaintext();
       await this.openMeter();
+      await this.armAlarm();
     });
   }
 
@@ -292,8 +292,8 @@ export class Tenant extends TenantRecallWebhooks {
       await armTenantAlarm(storage, null);
       await this.cleanup.step(this.ctx, this.env.STORE, tenantId, now);
     }
-    await this.armAlarm();
     if (resent) await this.finish();
+    if (!(await this.flushSnapshotDeletions(tenantId, now))) await this.armAlarm();
   }
 
   private async resendDue(tenantId: string, now: number): Promise<boolean> {
@@ -541,10 +541,9 @@ export class Tenant extends TenantRecallWebhooks {
     return response;
   }
 
-  async archiveStopped(message: SessionArchiveMessage): Promise<void> {
+  async deleteSnapshot({ storageKey }: SnapshotDeletionMessage): Promise<void> {
     await this.opened;
-    await this.archiveStoppedSession(message, Date.now());
-    await this.finish();
+    await this.deleteSnapshotObjects(storageKey);
   }
 
   private async finish(): Promise<void> {
@@ -553,9 +552,6 @@ export class Tenant extends TenantRecallWebhooks {
     this.wakeEvents();
     this.wakeWebhooks();
     this.ctx.waitUntil(this.deliverPushes(tenantId));
-    const stopped = this.stoppedSessions.splice(0).map((session) => ({ tenantId, ...session }));
-    if (stopped.length === 0) return;
-    await sendArchives(this.env.SESSION_ARCHIVE, stopped, settingsOf(this.env).sessionArchiveDelaySeconds);
   }
 
   private tenantName(): string {

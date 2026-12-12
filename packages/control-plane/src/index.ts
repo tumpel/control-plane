@@ -226,7 +226,7 @@ import {
   type UnreadableSecretSet,
   unreadableSecretSet,
 } from "./secret-members.ts";
-import { archiveStopped, type SessionArchiveMessage } from "./session-archive.ts";
+import { deleteSnapshots, type SnapshotDeletionMessage } from "./session-archive.ts";
 import { handleSessions, secretUnionConflict } from "./sessions";
 import { settingsOf } from "./settings";
 import { handleSubscriptions } from "./subscriptions.ts";
@@ -264,7 +264,7 @@ export interface Env extends SignerEnv {
   METRICS_READ_TOKEN?: string;
   STORE: R2Bucket;
   RELEASES: R2Bucket;
-  SESSION_ARCHIVE: Queue<SessionArchiveMessage>;
+  SESSION_ARCHIVE: Queue<SnapshotDeletionMessage>;
   SESSION_ARCHIVE_QUEUE: string;
   TUMPEL_SETTINGS: unknown;
   TUMPEL_LIMITS: unknown;
@@ -2168,7 +2168,7 @@ export default {
     return withHeaders(response, cors);
   },
   async queue(batch, env): Promise<void> {
-    if (batch.queue === env.SESSION_ARCHIVE_QUEUE) return archiveStopped(batch, env);
+    if (batch.queue === env.SESSION_ARCHIVE_QUEUE) return deleteSnapshots(batch, env);
     await noticeRelease(
       env,
       batch.messages.map((message) => message.body),
