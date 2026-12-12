@@ -92,6 +92,7 @@ type HostRecord = { hostId: string };
 type HostChannel = {
   send(message: StoredControlMessage): Promise<unknown>;
   releasePublished(releaseVersion: string): void;
+  raiseWake(): void;
 };
 type Worker = {
   fetch(request: Request, env: unknown): Promise<Response>;
