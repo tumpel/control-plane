@@ -112,6 +112,7 @@ import {
   type BoxSize,
   DISK_ALLOWANCE_MIB,
   degradedOnly,
+  diskHeadroomMib,
   diskWakeMib,
   type HeldBox,
   type HostHeadroom,
@@ -545,7 +546,7 @@ type SnapshotRequestRow = {
 };
 
 const SESSION_SELECT =
-  "SELECT session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state, last_line_seq, endpoint, COALESCE((SELECT box_memory_mib FROM session_box_memory WHERE session_box_memory.session_id = sessions.session_id), box_memory_mib) AS box_memory_mib, box_disk_mib, COALESCE((SELECT box_retention FROM session_box_retention WHERE session_box_retention.session_id = sessions.session_id), 'Auto') AS box_retention, created_at, updated_at FROM sessions";
+  "SELECT session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state, last_line_seq, endpoint, COALESCE((SELECT box_memory_mib FROM session_box_memory WHERE session_box_memory.session_id = sessions.session_id), box_memory_mib) AS box_memory_mib, COALESCE((SELECT box_disk_mib FROM session_box_disk WHERE session_box_disk.session_id = sessions.session_id), box_disk_mib) AS box_disk_mib, COALESCE((SELECT box_retention FROM session_box_retention WHERE session_box_retention.session_id = sessions.session_id), 'Auto') AS box_retention, created_at, updated_at FROM sessions";
 const TURN_SELECT = `SELECT * FROM (
   SELECT turn_id, turns.session_id, host_id, box_id, prompt, (SELECT goal FROM turn_goals WHERE turn_goals.turn_id = turns.turn_id) AS goal, (SELECT warning FROM turn_warnings WHERE turn_warnings.turn_id = turns.turn_id) AS warning, state, offer_sent, line_count, turns.created_at, updated_at, reason, detail, failed_at
   FROM turns LEFT JOIN turn_failures USING (turn_id)
@@ -553,7 +554,13 @@ const TURN_SELECT = `SELECT * FROM (
 const DISPATCHED = (alias: string): string =>
   `(${alias}.state = 'Running' OR (${alias}.state = 'Offered' AND ${alias}.offer_sent = 1))`;
 const NOT_FOLDED = (alias: string): string => `${alias}.turn_id NOT IN (SELECT turn_id FROM turn_folds)`;
-const SESSION_VIEW_SELECT = `SELECT s.session_id, s.name, s.principal_id, s.host_id, s.box_id, s.persona_id, s.repository, s.harness, s.harness_version, s.model, s.state, s.last_line_seq, s.endpoint, COALESCE(m.box_memory_mib, s.box_memory_mib) AS box_memory_mib, s.box_disk_mib, COALESCE(r.box_retention, 'Auto') AS box_retention, s.created_at, s.updated_at,
+const WAITING_ALLOWANCES = `SELECT MIN(COALESCE(d.box_disk_mib, s.box_disk_mib), ${DISK_ALLOWANCE_MIB}) AS allowance_mib
+  FROM turns t JOIN sessions s ON s.session_id = t.session_id
+  LEFT JOIN session_box_disk d ON d.session_id = s.session_id
+  WHERE t.state = 'Offered' AND t.offer_sent = 0 AND s.state = 'Stopped'
+  UNION ALL
+  SELECT MIN(box_disk_mib, ${DISK_ALLOWANCE_MIB}) FROM queued_starts WHERE failed_at IS NULL`;
+const SESSION_VIEW_SELECT = `SELECT s.session_id, s.name, s.principal_id, s.host_id, s.box_id, s.persona_id, s.repository, s.harness, s.harness_version, s.model, s.state, s.last_line_seq, s.endpoint, COALESCE(m.box_memory_mib, s.box_memory_mib) AS box_memory_mib, COALESCE(d.box_disk_mib, s.box_disk_mib) AS box_disk_mib, COALESCE(r.box_retention, 'Auto') AS box_retention, s.created_at, s.updated_at,
   t.turn_id AS last_turn_id, t.host_id AS last_turn_host_id, t.box_id AS last_turn_box_id, t.prompt AS last_turn_prompt, t.goal AS last_turn_goal, t.warning AS last_turn_warning, t.state AS last_turn_state,
   t.offer_sent AS last_turn_offer_sent, t.line_count AS last_turn_line_count, t.created_at AS last_turn_created_at, t.updated_at AS last_turn_at,
   t.reason AS last_turn_reason, t.detail AS last_turn_detail, t.failed_at AS last_turn_failed_at,
@@ -567,6 +574,7 @@ const SESSION_VIEW_SELECT = `SELECT s.session_id, s.name, s.principal_id, s.host
   JOIN (${TURN_SELECT}) AS t ON t.turn_id = (SELECT v.turn_id FROM turns AS v WHERE v.session_id = s.session_id AND ${NOT_FOLDED("v")} ORDER BY v.created_at DESC, v.turn_id DESC LIMIT 1)
   LEFT JOIN session_issues AS i ON i.session_id = s.session_id
   LEFT JOIN session_box_memory AS m ON m.session_id = s.session_id
+  LEFT JOIN session_box_disk AS d ON d.session_id = s.session_id
   LEFT JOIN session_box_retention AS r ON r.session_id = s.session_id
   LEFT JOIN session_origins AS o ON o.session_id = s.session_id
   LEFT JOIN session_trigger_origins AS g ON g.session_id = s.session_id
@@ -2633,20 +2641,21 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected wakeDisk(tenantId: string, hostId: string): number | undefined {
-    const waiting = this.ctx.storage.sql
-      .exec<{ box_disk_mib: number | null }>(
-        `SELECT MIN(box_disk_mib) AS box_disk_mib FROM (
-          SELECT s.box_disk_mib FROM turns t JOIN sessions s ON s.session_id = t.session_id
-          WHERE t.state = 'Offered' AND t.offer_sent = 0 AND s.state = 'Stopped'
-          UNION ALL
-          SELECT box_disk_mib FROM queued_starts WHERE failed_at IS NULL
-        )`,
-      )
-      .one();
-    if (waiting.box_disk_mib === null) return undefined;
+    const sql = this.ctx.storage.sql;
+    const [waits] = sql.exec(`SELECT 1 FROM (${WAITING_ALLOWANCES}) LIMIT 1`).toArray();
+    if (waits === undefined) return undefined;
     const [usage] = this.hostUsageWithout(tenantId, null, hostId);
     if (usage === undefined) return undefined;
-    return diskWakeMib(usage, waiting.box_disk_mib);
+    const headroom = diskHeadroomMib(usage);
+    if (headroom === undefined) return undefined;
+    const waiting = sql
+      .exec<{ allowance_mib: number | null }>(
+        `SELECT MIN(allowance_mib) AS allowance_mib FROM (${WAITING_ALLOWANCES}) WHERE allowance_mib > ?`,
+        headroom,
+      )
+      .one();
+    if (waiting.allowance_mib === null) return undefined;
+    return diskWakeMib(usage, waiting.allowance_mib);
   }
 
   private async wakeDiskShort(tenantId: string, boxDiskMib: number[]): Promise<void> {
@@ -2798,7 +2807,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       for (const request of requests) this.writeSnapshotFailure(request, "NotAnswered", snapshotDetail, iso(now));
       const waiting = sql
         .exec<{ box_disk_mib: number }>(
-          `SELECT s.box_disk_mib FROM turns t JOIN sessions s ON s.session_id = t.session_id
+          `SELECT COALESCE(d.box_disk_mib, s.box_disk_mib) AS box_disk_mib FROM turns t JOIN sessions s ON s.session_id = t.session_id
+            LEFT JOIN session_box_disk d ON d.session_id = s.session_id
             WHERE s.host_id = ? AND t.state = 'Offered' AND t.offer_sent = 1`,
           hostId,
         )
@@ -2878,7 +2888,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         stopping: number;
         last_turn_ended_at: number;
       }>(
-        `SELECT s.session_id, s.host_id, COALESCE(m.box_memory_mib, s.box_memory_mib) AS box_memory_mib, s.box_disk_mib,
+        `SELECT s.session_id, s.host_id, COALESCE(m.box_memory_mib, s.box_memory_mib) AS box_memory_mib, COALESCE(d.box_disk_mib, s.box_disk_mib) AS box_disk_mib,
           (COALESCE(r.box_retention, 'Auto') = 'Auto' AND s.state = 'Idle'
             AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.session_id = s.session_id AND t.state IN ('Offered', 'Running'))
             AND NOT EXISTS (
@@ -2889,6 +2899,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
           s.state = 'Stopping' AS stopping,
           COALESCE((SELECT MAX(t.updated_at) FROM turns t WHERE t.session_id = s.session_id), s.updated_at) AS last_turn_ended_at
         FROM sessions s LEFT JOIN session_box_memory m ON m.session_id = s.session_id
+          LEFT JOIN session_box_disk d ON d.session_id = s.session_id
           LEFT JOIN session_box_retention r ON r.session_id = s.session_id
         WHERE s.state IN ('Idle', 'Stopping') AND (?1 IS NULL OR s.session_id = ?1)`,
         sessionId,
@@ -2953,8 +2964,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
             SUM(MIN(disk_mib, ${DISK_ALLOWANCE_MIB})) AS disk_allowance_mib
           FROM (
             SELECT s.host_id, s.state IN ('Starting', 'Running') AS running, s.state IN ('Idle', 'Stopping') AS warm,
-              COALESCE(m.box_memory_mib, s.box_memory_mib) AS memory_mib, s.box_disk_mib AS disk_mib
+              COALESCE(m.box_memory_mib, s.box_memory_mib) AS memory_mib, COALESCE(d.box_disk_mib, s.box_disk_mib) AS disk_mib
             FROM sessions s LEFT JOIN session_box_memory m ON m.session_id = s.session_id
+              LEFT JOIN session_box_disk d ON d.session_id = s.session_id
             WHERE s.state IN ('Starting', 'Running', 'Idle', 'Stopping') AND s.session_id IS NOT ${sessionId}
               AND (${hostId} IS NULL OR s.host_id = ${hostId})
             UNION ALL
@@ -3225,6 +3237,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
       session.box_memory_mib,
     );
     this.ctx.storage.sql.exec(
+      "INSERT INTO session_box_disk (session_id, box_disk_mib) VALUES (?, ?)",
+      session.session_id,
+      session.box_disk_mib,
+    );
+    this.ctx.storage.sql.exec(
       "INSERT INTO session_box_retention (session_id, box_retention) VALUES (?, ?)",
       session.session_id,
       session.box_retention,
@@ -3354,8 +3371,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private insertSession(session: SessionRow, name: string | null): number {
     return this.ctx.storage.sql.exec(
-      `INSERT INTO sessions (session_id, name, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state, last_line_seq, endpoint, box_disk_mib, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (name) WHERE state != 'Archived' DO NOTHING`,
+      `INSERT INTO sessions (session_id, name, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state, last_line_seq, endpoint, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (name) WHERE state != 'Archived' DO NOTHING`,
       session.session_id,
       name,
       session.principal_id,
@@ -3369,7 +3386,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       session.state,
       session.last_line_seq,
       session.endpoint,
-      session.box_disk_mib,
       session.created_at,
       session.updated_at,
     ).rowsWritten;
