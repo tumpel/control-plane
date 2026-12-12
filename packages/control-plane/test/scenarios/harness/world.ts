@@ -105,8 +105,8 @@ type QueueMessage = {
   ack(): void;
   retry(options?: { delaySeconds?: number }): void;
 };
-export type ArchiveSend = { body: unknown; delaySeconds: number; sentAt: number };
-export type ArchiveDelivery = { body: unknown; outcome: "Acked" | { retryDelaySeconds: number | undefined } };
+export type DeletionSend = { body: unknown; sentAt: number };
+export type DeletionDelivery = { body: unknown; outcome: "Acked" | { retryDelaySeconds: number | undefined } };
 const SESSION_ARCHIVE_QUEUE = "tumpel-session-archive-scenario";
 type Tier = "Free" | "Configured";
 type Limit = { measure: string; window: string; limit: number };
@@ -193,9 +193,10 @@ export class World {
   private readonly seedDirectories: string[] = [];
   private readonly dispatcher = new Agent();
   readonly dataPoints: { blobs?: string[]; doubles?: number[]; indexes?: string[] }[] = [];
-  readonly archiveSends: ArchiveSend[] = [];
-  readonly archiveDeliveries: ArchiveDelivery[] = [];
+  readonly deletionSends: DeletionSend[] = [];
+  readonly deletionDeliveries: DeletionDelivery[] = [];
   private delivered = 0;
+  private deletionSendFailures = 0;
   private api!: TenantApi;
   private tenants!: Namespace<object>;
   private hostChannels!: Namespace<HostChannel>;
@@ -255,9 +256,12 @@ export class World {
       STORE: this.store,
       RELEASES: this.releases,
       SESSION_ARCHIVE: {
-        sendBatch: async (messages: { body: unknown }[], options: { delaySeconds: number }) => {
-          for (const { body } of messages)
-            this.archiveSends.push({ body, delaySeconds: options.delaySeconds, sentAt: Date.now() });
+        sendBatch: async (messages: { body: unknown }[]) => {
+          if (this.deletionSendFailures > 0) {
+            this.deletionSendFailures -= 1;
+            throw new Error("the snapshot deletion queue is unavailable");
+          }
+          for (const { body } of messages) this.deletionSends.push({ body, sentAt: Date.now() });
         },
       },
       SESSION_ARCHIVE_QUEUE,
@@ -417,6 +421,10 @@ export class World {
     await settle(this.runtime);
   }
 
+  failNextDeletionSend(): void {
+    this.deletionSendFailures += 1;
+  }
+
   async tick(ms: number): Promise<void> {
     mock.timers.tick(ms);
     await this.settle();
@@ -428,18 +436,16 @@ export class World {
       await (object as unknown as { alarm(): Promise<void> }).alarm();
       await this.settle();
     }
-    await this.deliverArchives();
+    await this.deliverDeletions();
   }
 
-  private async deliverArchives(): Promise<void> {
-    const due = this.archiveSends
-      .slice(this.delivered)
-      .filter((send) => send.sentAt + send.delaySeconds * 1000 <= Date.now());
+  private async deliverDeletions(): Promise<void> {
+    const due = this.deletionSends.slice(this.delivered);
     if (due.length === 0) return;
     this.delivered += due.length;
     const messages = due.map(({ body }): QueueMessage => {
-      const deliver = (outcome: ArchiveDelivery["outcome"]): void => {
-        this.archiveDeliveries.push({ body, outcome });
+      const deliver = (outcome: DeletionDelivery["outcome"]): void => {
+        this.deletionDeliveries.push({ body, outcome });
       };
       return {
         id: newId(),

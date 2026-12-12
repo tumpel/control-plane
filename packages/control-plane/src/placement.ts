@@ -251,7 +251,7 @@ const rose = (before: number | null, after: number | null): boolean =>
   before !== null && after !== null && after > before;
 
 export const sessionFreesRoom = (
-  state: "Idle" | "Stopped" | "Failed" | "Archived",
+  state: "Idle" | "Suspended" | "Stopped" | "Failed" | "Archived",
   box: HeldBox | undefined,
 ): "PoolExhausted" | null => (state !== "Idle" || box?.evictable ? "PoolExhausted" : null);
 

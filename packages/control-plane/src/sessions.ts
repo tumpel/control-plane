@@ -836,7 +836,7 @@ export const stopSession = async (
   const { session } = await tenant.call("getSession", { tenantId: caller.tenantId, sessionId });
   if (session === null) return sessionNotFound(sessionId);
   if (session.state === "Archived") return sessionArchived(sessionId, "stop");
-  if (session.state !== "Stopped" && session.state !== "Stopping" && session.state !== "Failed") {
+  if (!["Suspended", "Stopped", "Stopping", "Failed"].includes(session.state)) {
     const offline = await hostOffline(env, caller, session, "stop the session again");
     if (offline !== null) return offline;
   }
@@ -872,8 +872,8 @@ export const archiveSession = async (
   return refuse(409, {
     code: "SessionNotStopped",
     title: "Session not stopped",
-    detail: `session ${sessionId} is ${archived.state}, and only an Idle, Stopped or Failed session can be archived`,
-    fix: `Wait until session ${sessionId} reads Idle or Stopped, then archive again`,
+    detail: `session ${sessionId} is ${archived.state}, and only an Idle, Suspended, Stopped or Failed session can be archived`,
+    fix: `Wait until session ${sessionId} reads Idle, Suspended or Stopped, then archive again`,
   });
 };
 
