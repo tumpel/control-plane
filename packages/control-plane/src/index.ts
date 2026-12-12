@@ -162,6 +162,7 @@ import { bodyBoundOf, freeProfile, limitsOf, pastBound, type TenantLimitsProfile
 import { type Dispatch, mcpEndpoint, mcpRefusal } from "./mcp";
 import { handleMembers, ownerRequired } from "./members";
 import { handleMetrics } from "./metrics";
+import { handleMistralSignIns } from "./mistral-connections.ts";
 import {
   AUTHORIZATION_SERVER_PATH,
   AUTHORIZE_PATH,
@@ -281,6 +282,7 @@ export interface Env extends SignerEnv {
   GITHUB_API_ORIGIN: string;
   GITHUB_WEB_ORIGIN: string;
   OPENROUTER_ORIGIN: string;
+  MISTRAL_CONSOLE_ORIGIN: string;
   VAPID_PUBLIC_KEY: string;
   VAPID_PRIVATE_KEY: string;
   VAPID_SUBJECT: string;
@@ -394,7 +396,8 @@ const TURN_WRITES: readonly (readonly [string, RegExp])[] = [
   ["POST", /^\/v1\/prebuilds\/preview$/],
 ];
 
-const PERSON_READS = /^\/v1\/(?:claude-setups(?:\/[^/]+)?|openrouter-connection\/authorizations\/[^/]+)$/;
+const PERSON_READS =
+  /^\/v1\/(?:claude-setups(?:\/[^/]+)?|openrouter-connection\/authorizations\/[^/]+|mistral-connection\/sign-ins\/[^/]+)$/;
 
 const personOnly = (operation: string, reason: string): Response =>
   problem(403, {
@@ -2109,7 +2112,8 @@ const routeRequest = async (request: Request, url: URL, env: Env): Promise<Respo
     (await handleConnectors(request, url, env, deviceCaller)) ??
     (await handleConnections(request, url, env, deviceCaller)) ??
     (await handleOpenRouterAuthorizations(request, url, env, deviceCaller)) ??
-    (await handleOpenRouterCallback(request, url, env));
+    (await handleOpenRouterCallback(request, url, env)) ??
+    (await handleMistralSignIns(request, url, env, deviceCaller));
   if (connections) return connections;
   const members = await handleMembers(request, url, env, {
     authenticate: deviceCaller,
