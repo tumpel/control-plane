@@ -357,10 +357,10 @@ export const personas = sqliteTable(
     harness: text("harness").notNull(),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
-    boxDiskMib: integer("box_disk_mib").notNull().default(sql`32768`),
     boxMemoryMib: integer("box_memory_mib").notNull().default(sql`2048`),
     boxRetention: text("box_retention").notNull().default(sql`'Auto'`),
     tumpelMcp: integer("tumpel_mcp").notNull().default(sql`0`),
+    boxDiskMib: integer("box_disk_mib").notNull().default(sql`131072`),
   },
   (table) => [uniqueIndex("personas_name").on(table.name)],
 );
@@ -580,6 +580,13 @@ export const secretValuesPlaintext = sqliteTable("secret_values_plaintext", {
   provider: text("provider"),
   value: text("value"),
   updatedAt: integer("updated_at"),
+});
+
+export const sessionBoxDisk = sqliteTable("session_box_disk", {
+  sessionId: text("session_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
+  boxDiskMib: integer("box_disk_mib").notNull(),
 });
 
 export const sessionBoxMemory = sqliteTable("session_box_memory", {
