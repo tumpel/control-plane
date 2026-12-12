@@ -3482,7 +3482,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const { state, name } = row;
     const free = (candidate: string): boolean =>
       sql
-        .exec("SELECT 1 FROM sessions WHERE name = ? AND state != 'Archived' AND session_id != ? LIMIT 1", candidate, sessionId)
+        .exec(
+          "SELECT 1 FROM sessions WHERE name = ? AND state != 'Archived' AND session_id != ? LIMIT 1",
+          candidate,
+          sessionId,
+        )
         .toArray().length === 0;
     if (state !== "Archived" || name === null || free(name)) return name;
     return drawName(free);
