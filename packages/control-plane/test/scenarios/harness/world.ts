@@ -703,12 +703,17 @@ export class World {
     return () => (object as unknown as { alarm(): Promise<void> }).alarm();
   }
 
-  async alarmStep(tenantId: string = TENANT_ID): Promise<boolean> {
+  async alarmFire(tenantId: string = TENANT_ID): Promise<boolean> {
     const alarm = await this.dueAlarm(tenantId);
     if (alarm === null) return false;
     await alarm();
-    await this.runtime.settle();
     return true;
+  }
+
+  async alarmStep(tenantId: string = TENANT_ID): Promise<boolean> {
+    const fired = await this.alarmFire(tenantId);
+    if (fired) await this.runtime.settle();
+    return fired;
   }
 
   async alarmStepMs(tenantId: string = TENANT_ID): Promise<number | null> {
