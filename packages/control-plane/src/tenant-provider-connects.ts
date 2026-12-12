@@ -6,7 +6,7 @@ import { TenantClaudeSetups } from "./tenant-claude-setups";
 import { sealContext } from "./tenant-sessions";
 
 export type ConnectLane = {
-  name: "openrouter_authorization";
+  name: "openrouter_authorization" | "mistral_sign_in";
   label: string;
   provider: string;
   member: string;

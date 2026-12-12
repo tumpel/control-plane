@@ -4,7 +4,7 @@ Tenant operations have an MCP tool and a CLI command backed by the same REST han
 
 Naming: an operation `Group_op` is the tool `tumpel_<noun>_<verb>` and the command
 `tumpel <noun> <verb>`, where the verb is `op` in kebab-case and the noun comes from the group:
-Identity `(none)`, Devices `devices`, Members `member`, Invitations `invitation`, EnrolmentTokens `host`, Hosts `host`, HarnessCatalog `harness`, Releases `release`, Personas `persona`, SecretSets `secret-set`, GitHubConnections `github`, Sessions `session`, Turns `turn`, Transcripts `transcript`, Snapshots `snapshot`, Prebuilds `prebuild`, PrebuildTemplates `prebuild-template`, Connections `connection`, GitHubActionsConnections `github-actions`, CircleCIConnections `circleci`, CircleCIProjects `circleci project`, NamespaceConnections `namespace`, TenantConfigs `config`, OAuthGrants `oauth-grant`, ClaudeSetups `claude-setup`, OpenRouterConnections `openrouter`, Connectors `connector`, Events `events`, StaticConnectors `connector`, OAuthConnectors `connector`, Subscriptions `subscription`, Triggers `trigger`.
+Identity `(none)`, Devices `devices`, Members `member`, Invitations `invitation`, EnrolmentTokens `host`, Hosts `host`, HarnessCatalog `harness`, Releases `release`, Personas `persona`, SecretSets `secret-set`, GitHubConnections `github`, Sessions `session`, Turns `turn`, Transcripts `transcript`, Snapshots `snapshot`, Prebuilds `prebuild`, PrebuildTemplates `prebuild-template`, Connections `connection`, GitHubActionsConnections `github-actions`, CircleCIConnections `circleci`, CircleCIProjects `circleci project`, NamespaceConnections `namespace`, TenantConfigs `config`, OAuthGrants `oauth-grant`, ClaudeSetups `claude-setup`, OpenRouterConnections `openrouter`, MistralConnections `mistral`, Connectors `connector`, Events `events`, StaticConnectors `connector`, OAuthConnectors `connector`, Subscriptions `subscription`, Triggers `trigger`.
 `EnrolmentTokens_mint`, `_list` and `_revoke` take the verbs `mint-token`, `list-tokens` and `revoke-token`,
 `Turns_getFailure` and `Prebuilds_getFailure` the verb `failure`, `StaticConnectors_create` and `OAuthConnectors_create`
 the verbs `create-static` and `create-oauth`,
@@ -71,6 +71,8 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Metrics_catalog`                        | `tumpel_metrics_catalog`                     | `tumpel metrics catalog`                     |
 | `Metrics_query`                          | `tumpel_metrics_query`                       | `tumpel metrics query`                       |
 | `Metrics_turns`                          | `tumpel_metrics_turns`                       | `tumpel metrics turns`                       |
+| `MistralConnections_getSignIn`           | `tumpel_mistral_get_sign_in`                 | `(none)`                                     |
+| `MistralConnections_signIn`              | `tumpel_mistral_sign_in`                     | `(none)`                                     |
 | `OAuthConnectors_authorize`              | `tumpel_connector_authorize`                 | `tumpel connector authorize`                 |
 | `OAuthConnectors_create`                 | `tumpel_connector_create_oauth`              | `tumpel connector create-oauth`              |
 | `OAuthGrants_list`                       | `tumpel_oauth_grant_list`                    | `tumpel oauth-grant list`                    |
@@ -158,6 +160,8 @@ MCP only: tenant operations with an MCP tool and no CLI command:
 - `Personas_listMetadata`: MCP lists persona and file metadata through GET /v2/personas; the pinned CLI keeps the full v1 list.
 - `Triggers_pause`: the pinned CLI has no tumpel trigger pause yet; it leaves this list when the CLI ships the command.
 - `Triggers_resume`: the pinned CLI has no tumpel trigger resume yet; it leaves this list when the CLI ships the command.
+- `MistralConnections_signIn`: the pinned CLI has no tumpel mistral sign-in yet; it leaves this list when the CLI ships the command.
+- `MistralConnections_getSignIn`: the pinned CLI has no tumpel mistral get-sign-in yet; it leaves this list when the CLI ships the command.
 
 Allowlist: operations that are not tenant operations, with no tool or command:
 
@@ -201,5 +205,3 @@ Allowlist: operations that are not tenant operations, with no tool or command:
 - `Tools_list`: tool management of #236: served from task 4, CLI in task 7.
 - `Tools_listVersions`: tool management of #236: served from task 4, CLI in task 7.
 - `Tools_patch`: tool management of #236: served from task 4, CLI in task 7.
-- `MistralConnections_getSignIn`: Mistral sign-in of #213: served with MCP tools from task 5, CLI in task 8.
-- `MistralConnections_signIn`: Mistral sign-in of #213: served with MCP tools from task 5, CLI in task 8.

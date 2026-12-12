@@ -126,6 +126,7 @@ import tenant0119 from "../migrations/tenant/0119_deteriorated_host_health.sql";
 import tenant0120 from "../migrations/tenant/0120_recall_webhooks.sql";
 import tenant0121 from "../migrations/tenant/0121_recall_wakes.sql";
 import tenant0122 from "../migrations/tenant/0122_trigger_schedule_tables.sql";
+import tenant0123 from "../migrations/tenant/0123_mistral_sign_ins.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -257,4 +258,5 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0120_recall_webhooks", sql: tenant0120 },
   { name: "0121_recall_wakes", sql: tenant0121 },
   { name: "0122_trigger_schedule_tables", sql: tenant0122 },
+  { name: "0123_mistral_sign_ins", sql: tenant0123 },
 ];

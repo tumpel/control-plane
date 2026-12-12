@@ -678,6 +678,12 @@ export class Tenant extends TenantRecallWebhooks {
       settled: await this.openRouterCallback(openRouterAuthorizationId, callback, now),
     }),
     openRouterSecretSets: () => ({ names: this.openRouterSecretSets() }),
+    startMistralSignIn: async ({ tenantId, principalId, input, now }) => ({
+      started: await this.startMistralSignIn(tenantId, principalId, input, now),
+    }),
+    getMistralSignIn: async ({ tenantId, principalId, mistralSignInId, now }) => ({
+      read: await this.getMistralSignIn(tenantId, principalId, mistralSignInId, now),
+    }),
     startClaudeSetup: async ({ tenantId, input, now }) => ({
       started: await this.startClaudeSetup(tenantId, input, now),
     }),
