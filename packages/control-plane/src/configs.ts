@@ -8,6 +8,7 @@ import {
   type SecretSetSchema,
   type SecretValueSchema,
   type SessionSchema,
+  type TenantConfigPlanRequestSchema,
   type TriggerSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
@@ -15,11 +16,11 @@ import type { HostRecord } from "./host-record.ts";
 import { problem } from "./http.ts";
 import type { StoredPersona } from "./persona-files.ts";
 import { legacySetsDetail } from "./secret-members.ts";
-import type { TenantConfigPlanRequestWithScheduleSchema, TenantInput } from "./tenant-api.ts";
+import type { TenantInput } from "./tenant-api.ts";
 import { scheduleIssue } from "./tenant-schedules.ts";
 import { conditionRows } from "./trigger-match.ts";
 
-export type PlanRequest = z.infer<typeof TenantConfigPlanRequestWithScheduleSchema>;
+export type PlanRequest = z.infer<typeof TenantConfigPlanRequestSchema>;
 export type TenantConfig = PlanRequest["config"];
 export type ConfigPersona = TenantConfig["personas"][number];
 type ConfigSecretSet = z.infer<typeof ConfigSecretSetSchema>;

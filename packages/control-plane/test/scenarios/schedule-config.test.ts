@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  ApplyConfigResultSchema,
   ArmedScheduleSchema,
   ConfigPlanSchema,
   PausedScheduleSchema,
@@ -8,7 +9,6 @@ import {
   ScheduleTriggerSourceSchema,
   TriggerSchema,
 } from "@tumpel/schemas";
-import { ApplyConfigWithRoutesResultSchema } from "../../src/tenant-api.ts";
 import { dropRoute } from "../../src/trigger-routes.ts";
 import { World } from "./harness/world.ts";
 
@@ -218,8 +218,10 @@ test("config plan and apply create, change while preserving pause and last run, 
     { config: invalid, files: [], secretValues: [], expiryValues: [] },
     bearer,
   );
-  assert.equal(refused.status, 422);
-  assert.match(ProblemSchema.parse(await refused.json()).detail, /needs a repository/);
+  assert.equal(refused.status, 400);
+  const refusal = ProblemSchema.parse(await refused.json());
+  assert.equal(refusal.code, "InvalidRequest");
+  assert.match(refusal.detail, /repository/);
   assert.deepEqual(await listTriggers(), [reArmed]);
 
   const removed = baseConfig([]);
@@ -235,7 +237,7 @@ test("config plan and apply create, change while preserving pause and last run, 
   assert.equal(world.tenantStorage(tenantId).alarmAt, null);
 });
 
-test("config apply projects only written webhook routes and drops converted routes at the committed revision", async (t) => {
+test("config apply re-projects declared webhook routes and drops converted routes at the committed revision", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const { tenantId, bearer } = await world.signUp("Switch Trigger", "switch-trigger@example.test");
@@ -275,13 +277,7 @@ test("config apply projects only written webhook routes and drops converted rout
     await world.db.prepare("SELECT 1 FROM trigger_routes WHERE trigger_id = ?").bind(morning.triggerId).first(),
     null,
   );
-  assert.equal(
-    await world.db.prepare("SELECT 1 FROM trigger_routes WHERE trigger_id = ?").bind(unchanged.triggerId).first(),
-    null,
-  );
   assert.equal(world.tenantStorage(tenantId).alarmAt, Date.parse("2026-11-22T07:00:00.000Z"));
-
-  assert.deepEqual(await apply(switched), []);
   assert.notEqual(
     await world.db.prepare("SELECT 1 FROM trigger_routes WHERE trigger_id = ?").bind(unchanged.triggerId).first(),
     null,
@@ -294,7 +290,7 @@ test("config apply projects only written webhook routes and drops converted rout
   });
   assert.equal(backToGitHub.status, 200, await backToGitHub.clone().text());
 
-  const { applied } = ApplyConfigWithRoutesResultSchema.parse(
+  const { applied } = ApplyConfigResultSchema.parse(
     await world.callTenant(tenantId, "applyConfig", {
       tenantId,
       writes: [

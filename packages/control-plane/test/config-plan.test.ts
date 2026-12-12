@@ -8,13 +8,13 @@ import {
   PersonaFileLimit,
   SecretSetSchema,
   SessionSchema,
+  TenantConfigSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
 import { type Desired, type Live, type Planned, planOf, type SentFile, type Step } from "../src/configs.ts";
 import { StoredPersonaSchema } from "../src/persona-files.ts";
-import { TenantConfigWithScheduleSchema } from "../src/tenant-api.ts";
 
-type TenantConfig = z.infer<typeof TenantConfigWithScheduleSchema>;
+type TenantConfig = z.infer<typeof TenantConfigSchema>;
 type ConfigPersona = TenantConfig["personas"][number];
 type ConfigSecretSet = TenantConfig["secretSets"][number];
 
@@ -25,19 +25,19 @@ const persona = (
   files: unknown[] = [],
   connectorNames: string[] = [],
 ): ConfigPersona =>
-  TenantConfigWithScheduleSchema.shape.personas.element.parse({ name, harness, secretSetName, files, connectorNames });
+  TenantConfigSchema.shape.personas.element.parse({ name, harness, secretSetName, files, connectorNames });
 
 const member = (key: string): Record<string, string> =>
   key === "ANTHROPIC_API_KEY" ? { kind: "ApiKey", name: key, provider: "Anthropic" } : { kind: "Variable", name: key };
 
 const secretSet = (name: string, keys: string[]): ConfigSecretSet =>
-  TenantConfigWithScheduleSchema.shape.secretSets.element.parse({
+  TenantConfigSchema.shape.secretSets.element.parse({
     name,
     secrets: keys.map((key) => ({ ...member(key), valueFrom: { env: key } })),
   });
 
 const config = (parts: Partial<Omit<TenantConfig, "$schema">> = {}): TenantConfig =>
-  TenantConfigWithScheduleSchema.parse({
+  TenantConfigSchema.parse({
     $schema: "https://example.test/TenantConfig.json",
     personas: [persona("Default", "ClaudeCode", "prod")],
     secretSets: [secretSet("prod", ["ANTHROPIC_API_KEY"])],
@@ -190,7 +190,7 @@ const differs = config({
 
 const subscription = config({
   secretSets: [
-    TenantConfigWithScheduleSchema.shape.secretSets.element.parse({
+    TenantConfigSchema.shape.secretSets.element.parse({
       name: "prod",
       secrets: [
         {

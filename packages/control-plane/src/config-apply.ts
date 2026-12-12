@@ -6,6 +6,7 @@ import {
   ProblemResponseSchema,
   ProblemSchema,
   SecretValueSchema,
+  type TenantConfigApplySchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
 import { decodeBase64 } from "./channel/protocol.ts";
@@ -39,12 +40,12 @@ import { type PersonaFileWrite, type StoredFile, sha256Hex } from "./persona-fil
 import { keyPrefixMismatch, unreadableSecretSet } from "./secret-members.ts";
 import { everySession } from "./sessions.ts";
 import type { ConfigApplied } from "./tenant.ts";
-import { type TenantConfigApplyWithScheduleSchema, tenantApi } from "./tenant-api.ts";
+import { tenantApi } from "./tenant-api.ts";
 import { dropRoute, projectRoute } from "./trigger-routes.ts";
 import { turnRefused } from "./triggers.ts";
 import { personaFiles, pinRefusal, repositoryTokenUser } from "./write-checks.ts";
 
-type ApplyRequest = z.infer<typeof TenantConfigApplyWithScheduleSchema>;
+type ApplyRequest = z.infer<typeof TenantConfigApplySchema>;
 type ConfigChange = ReturnType<typeof changeOf>;
 type ConfigFileDigest = z.infer<typeof ConfigFileDigestSchema>;
 type Outcome<T> = { ok: true; value: T } | { ok: false; response: Response };
@@ -396,12 +397,14 @@ export const applyConfig = async (body: ApplyRequest, env: Env, caller: Caller):
   if (result.kind === "Applied") {
     for (const trigger of result.projectedTriggers) await projectRoute(env.DB, trigger);
     for (const route of result.droppedRoutes) await dropRoute(env.DB, tenantId, route.triggerId, route.updatedAt);
-    if (body.config.triggers !== undefined && !touchesTriggers) {
+    if (body.config.triggers !== undefined) {
       const declaredGitHub = new Set(
         body.config.triggers.filter((trigger) => trigger.source.kind === "GitHub").map((trigger) => trigger.name),
       );
+      const projected = new Set(result.projectedTriggers.map((trigger) => trigger.triggerId));
       for (const trigger of live.value.triggers) {
         if (
+          !projected.has(trigger.triggerId) &&
           trigger.sessionId === undefined &&
           trigger.handover === undefined &&
           trigger.source.kind === "GitHub" &&
