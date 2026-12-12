@@ -479,7 +479,6 @@ export abstract class TenantTriggers extends TenantWebhooks {
         origin.triggerId,
         origin.deliveryId,
       );
-      // At triggers are deleted when claimed, so their turns have no schedule streak to settle.
       if (trigger.source.kind !== "Schedule" || trigger.source.when.kind !== "Cron") return;
       this.db()
         .insert(tenantSchema.turnTriggerOrigins)
