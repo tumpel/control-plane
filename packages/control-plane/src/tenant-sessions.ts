@@ -470,6 +470,7 @@ type HostReportRow = {
   memory_available_mib: number;
   disk_budget_mib: number;
   disk_held_mib: number;
+  suspended_disk_mib: number;
   load_average: number;
   reported_health: HostReportedHealth;
   heard_at: number;
@@ -495,8 +496,6 @@ const storedDiskFree = ({
 const SESSION_NAME_DRAWS = 10;
 
 type HeardReport = { heard_at: number; channel_protocol: number; present: number };
-
-const heldDiskMib = ({ diskHeldMib, suspendedDiskMib }: ReportedUsage): number => diskHeldMib + (suspendedDiskMib ?? 0);
 
 export type HostReport = {
   boxCapacity: number;
@@ -2401,7 +2400,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
         HeardReport &
         Pick<HostReportRow, "memory_available_mib" | "disk_available_mib" | "disk_floor_mib">
     >(query`
-      SELECT r.reported_health, r.memory_held_mib, r.memory_budget_mib, r.disk_held_mib, r.disk_budget_mib, r.heard_at,
+      SELECT r.reported_health, r.memory_held_mib, r.memory_budget_mib, r.disk_held_mib + r.suspended_disk_mib AS disk_held_mib,
+        r.disk_budget_mib, r.heard_at,
         r.present, r.channel_protocol, r.memory_available_mib, d.disk_available_mib, d.disk_floor_mib
       FROM host_reports r LEFT JOIN ${tenantSchema.hostDiskFree} d ON d.host_id = r.host_id
       WHERE r.host_id = ${hostId}`);
@@ -2420,13 +2420,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private reportHost(hostId: string, report: HostReport): number {
     return this.ctx.storage.sql.exec(
       `INSERT INTO host_reports (host_id, box_capacity, channel_protocol, memory_budget_mib, memory_held_mib,
-        memory_available_mib, disk_budget_mib, disk_held_mib, load_average, heard_at, created_at, present)
-      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, 1)
+        memory_available_mib, disk_budget_mib, disk_held_mib, load_average, heard_at, created_at, present, suspended_disk_mib)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, 1, ?11)
       ON CONFLICT (host_id) DO UPDATE SET box_capacity = excluded.box_capacity,
         channel_protocol = excluded.channel_protocol, memory_budget_mib = excluded.memory_budget_mib,
         memory_held_mib = excluded.memory_held_mib, memory_available_mib = excluded.memory_available_mib,
         disk_budget_mib = excluded.disk_budget_mib, disk_held_mib = excluded.disk_held_mib,
-        load_average = excluded.load_average, heard_at = excluded.heard_at, present = 1
+        load_average = excluded.load_average, heard_at = excluded.heard_at, present = 1,
+        suspended_disk_mib = excluded.suspended_disk_mib
       WHERE host_reports.present = 0
         OR host_reports.box_capacity != excluded.box_capacity
         OR host_reports.channel_protocol != excluded.channel_protocol
@@ -2435,7 +2436,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
         OR host_reports.memory_available_mib != excluded.memory_available_mib
         OR host_reports.disk_budget_mib != excluded.disk_budget_mib
         OR host_reports.disk_held_mib != excluded.disk_held_mib
-        OR host_reports.load_average != excluded.load_average`,
+        OR host_reports.load_average != excluded.load_average
+        OR host_reports.suspended_disk_mib != excluded.suspended_disk_mib`,
       hostId,
       report.boxCapacity,
       report.channelProtocol,
@@ -2443,9 +2445,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       report.usage.memoryHeldMib ?? null,
       report.usage.memoryAvailableMib,
       report.usage.diskBudgetMib ?? null,
-      heldDiskMib(report.usage),
+      report.usage.diskHeldMib,
       report.usage.loadAverage,
       report.now,
+      report.usage.suspendedDiskMib ?? 0,
     ).rowsWritten;
   }
 
@@ -2709,18 +2712,21 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const before = this.hostHeadroom(hostId);
       const { rowsWritten } = this.ctx.storage.sql.exec(
         `UPDATE host_reports SET memory_budget_mib = ?2, memory_held_mib = ?3, memory_available_mib = ?4,
-          disk_budget_mib = ?5, disk_held_mib = ?6, load_average = ?7, reported_health = ?8, heard_at = ?9, present = 1
+          disk_budget_mib = ?5, disk_held_mib = ?6, load_average = ?7, reported_health = ?8, heard_at = ?9, present = 1,
+          suspended_disk_mib = ?10
         WHERE host_id = ?1 AND (present = 0 OR memory_budget_mib != ?2 OR memory_held_mib != ?3 OR memory_available_mib != ?4
-          OR disk_budget_mib != ?5 OR disk_held_mib != ?6 OR load_average != ?7 OR reported_health != ?8)`,
+          OR disk_budget_mib != ?5 OR disk_held_mib != ?6 OR load_average != ?7 OR reported_health != ?8
+          OR suspended_disk_mib != ?10)`,
         hostId,
         report.usage.memoryBudgetMib ?? null,
         report.usage.memoryHeldMib ?? null,
         report.usage.memoryAvailableMib,
         report.usage.diskBudgetMib ?? null,
-        heldDiskMib(report.usage),
+        report.usage.diskHeldMib,
         report.usage.loadAverage,
         reportedHealth,
         report.now,
+        report.usage.suspendedDiskMib ?? 0,
       );
       const diskWritten =
         before?.channel_protocol === report.channelProtocol
@@ -2997,7 +3003,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return durableDb(this.ctx.storage, tenantSchema)
       .all<HostReportRow>(query`
         SELECT r.host_id, r.box_capacity, r.channel_protocol, r.memory_budget_mib, r.memory_held_mib,
-          r.memory_available_mib, r.disk_budget_mib, r.disk_held_mib, r.load_average, r.reported_health, r.heard_at,
+          r.memory_available_mib, r.disk_budget_mib, r.disk_held_mib, r.suspended_disk_mib, r.load_average, r.reported_health, r.heard_at,
           r.present, r.created_at, d.disk_available_mib, d.disk_floor_mib, COALESCE(b.running, 0) AS boxes_running,
           COALESCE(b.warm, 0) AS boxes_warm, COALESCE(b.memory_mib, 0) AS boxes_memory_mib,
           COALESCE(b.disk_mib, 0) AS boxes_disk_mib,
@@ -3030,7 +3036,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         loadAverage: row.load_average,
         memoryAvailableMib: row.memory_available_mib,
         diskBudgetMib: row.disk_budget_mib,
-        diskHeldMib: Math.max(row.disk_held_mib, row.boxes_disk_mib),
+        diskHeldMib: Math.max(row.disk_held_mib, row.boxes_disk_mib) + row.suspended_disk_mib,
         diskAllowanceHeldMib: row.boxes_disk_allowance_mib,
         memoryBudgetMib: row.memory_budget_mib,
         memoryHeldMib: Math.max(row.memory_held_mib, row.boxes_memory_mib),

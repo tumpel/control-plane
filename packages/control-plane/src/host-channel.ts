@@ -96,6 +96,7 @@ const tenantRelevant = (beat: Heartbeat, heldTurnIds: string[], boxCapacity: num
   beat.usage.memoryHeldMib ?? null,
   beat.usage.diskBudgetMib ?? null,
   beat.usage.diskHeldMib ?? null,
+  beat.usage.suspendedDiskMib ?? null,
   beat.usage.memoryAvailableMib < HOST_PRESSURE_FLOOR_MIB,
   beat.diskFree.state === "Reported"
     ? [beat.diskFree.diskFloorMib, beat.diskFree.diskAvailableMib < beat.diskFree.diskFloorMib]
