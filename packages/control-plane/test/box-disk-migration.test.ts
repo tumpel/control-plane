@@ -9,7 +9,7 @@ const migration = (name: string): string => readFileSync(new URL(name, MIGRATION
 test("box disk keeps stored personas at their size, leaves the sessions table as it is, holds new sizes between 1024 and 262144 MiB, and goes with its session", () => {
   const db = new DatabaseSync(":memory:", { enableForeignKeyConstraints: true });
   for (const name of readdirSync(MIGRATIONS).sort()) {
-    if (name >= "0123") break;
+    if (name >= "0124") break;
     db.exec(migration(name));
   }
   db.exec(
@@ -28,7 +28,7 @@ test("box disk keeps stored personas at their size, leaves the sessions table as
   const sessionsTable = (): unknown => db.prepare("SELECT sql FROM sqlite_master WHERE name = 'sessions'").get()?.sql;
   const before = sessionsTable();
 
-  db.exec(migration("0123_box_disk_min_1024.sql"));
+  db.exec(migration("0124_box_disk_min_1024.sql"));
 
   assert.equal(sessionsTable(), before);
   persona.run("prs_small", "small", 1024);
