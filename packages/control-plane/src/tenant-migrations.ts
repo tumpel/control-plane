@@ -128,6 +128,7 @@ import tenant0121 from "../migrations/tenant/0121_recall_wakes.sql";
 import tenant0122 from "../migrations/tenant/0122_trigger_schedule_tables.sql";
 import tenant0123 from "../migrations/tenant/0123_mistral_sign_ins.sql";
 import tenant0124 from "../migrations/tenant/0124_suspended_disks.sql";
+import tenant0125 from "../migrations/tenant/0125_box_disk_min_1024.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -261,4 +262,5 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0122_trigger_schedule_tables", sql: tenant0122 },
   { name: "0123_mistral_sign_ins", sql: tenant0123 },
   { name: "0124_suspended_disks", sql: tenant0124 },
+  { name: "0125_box_disk_min_1024", sql: tenant0125 },
 ];
