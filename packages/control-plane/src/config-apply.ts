@@ -6,7 +6,6 @@ import {
   ProblemResponseSchema,
   ProblemSchema,
   SecretValueSchema,
-  type TenantConfigApplySchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
 import { decodeBase64 } from "./channel/protocol.ts";
@@ -40,12 +39,12 @@ import { type PersonaFileWrite, type StoredFile, sha256Hex } from "./persona-fil
 import { keyPrefixMismatch, unreadableSecretSet } from "./secret-members.ts";
 import { everySession } from "./sessions.ts";
 import type { ConfigApplied } from "./tenant.ts";
-import { tenantApi } from "./tenant-api.ts";
+import { type TenantConfigApplyWithScheduleSchema, tenantApi } from "./tenant-api.ts";
 import { dropRoute, projectRoute } from "./trigger-routes.ts";
 import { turnRefused } from "./triggers.ts";
 import { personaFiles, pinRefusal, repositoryTokenUser } from "./write-checks.ts";
 
-type ApplyRequest = z.infer<typeof TenantConfigApplySchema>;
+type ApplyRequest = z.infer<typeof TenantConfigApplyWithScheduleSchema>;
 type ConfigChange = ReturnType<typeof changeOf>;
 type ConfigFileDigest = z.infer<typeof ConfigFileDigestSchema>;
 type Outcome<T> = { ok: true; value: T } | { ok: false; response: Response };
@@ -365,12 +364,6 @@ const committed = (applied: ConfigApplied): Response | null => {
   });
 };
 
-const projectRoutes = async (env: Env, tenantId: string, steps: Step[]): Promise<void> => {
-  const { triggers } = await tenantApi(env.TENANT, tenantId).call("listTriggers", { tenantId });
-  for (const trigger of triggers) await projectRoute(env.DB, trigger);
-  for (const step of steps) if (step.kind === "DeleteTrigger") await dropRoute(env.DB, tenantId, step.triggerId);
-};
-
 export const applyConfig = async (body: ApplyRequest, env: Env, caller: Caller): Promise<Response> => {
   const { tenantId } = caller;
   const problems: string[] = [];
@@ -378,10 +371,12 @@ export const applyConfig = async (body: ApplyRequest, env: Env, caller: Caller):
   if (problems.length > 0) return stopped(problems);
   const live = await readLive(env, tenantId, OPERATION);
   if (!live.ok) return live.response;
+  const now = Date.now();
   const values = new Map(body.secretValues.map((each) => [each.env, each.value]));
   const planned = planOf(
     { config: body.config, files, expiryValues: body.expiryValues, secretEnvs: new Set(values.keys()) },
     live.value,
+    now,
   );
   if (!planned.ok) return refusedPlan(planned, "Apply");
   const missing = missingValues(planned.steps, values);
@@ -391,12 +386,32 @@ export const applyConfig = async (body: ApplyRequest, env: Env, caller: Caller):
   if (forbidden !== null) return forbidden;
   const writes = await prepared(planned.steps, live.value, body.config, values, env, caller);
   if (!writes.ok) return writes.response;
-  const refused = committed(
-    (await tenantApi(env.TENANT, tenantId).call("applyConfig", { tenantId, writes: writes.value, now: Date.now() }))
-      .applied,
-  );
+  const { applied: result } = await tenantApi(env.TENANT, tenantId).call("applyConfig", {
+    tenantId,
+    writes: writes.value,
+    now,
+  });
+  const refused = committed(result);
   if (refused !== null) return refused;
-  if (body.config.triggers !== undefined) await projectRoutes(env, tenantId, planned.steps);
+  if (result.kind === "Applied") {
+    for (const trigger of result.projectedTriggers) await projectRoute(env.DB, trigger);
+    for (const route of result.droppedRoutes) await dropRoute(env.DB, tenantId, route.triggerId, route.updatedAt);
+    if (body.config.triggers !== undefined && !touchesTriggers) {
+      const declaredGitHub = new Set(
+        body.config.triggers.filter((trigger) => trigger.source.kind === "GitHub").map((trigger) => trigger.name),
+      );
+      for (const trigger of live.value.triggers) {
+        if (
+          trigger.sessionId === undefined &&
+          trigger.handover === undefined &&
+          trigger.source.kind === "GitHub" &&
+          declaredGitHub.has(trigger.name)
+        ) {
+          await projectRoute(env.DB, trigger);
+        }
+      }
+    }
+  }
   const applied = planned.steps.filter((step) => step.kind !== "LabelHost").map(changeOf);
   for (const step of planned.steps) {
     if (step.kind !== "LabelHost") continue;

@@ -1,6 +1,5 @@
 import {
   ApplyConfigInputSchema,
-  ApplyConfigResultSchema,
   ArchiveSessionInputSchema,
   ArchiveSessionResultSchema,
   CancelTurnInputSchema,
@@ -9,36 +8,47 @@ import {
   ClearConnectorCredentialResultSchema,
   CompleteSubscriptionInputSchema,
   CompleteSubscriptionResultSchema,
+  ConfigAppliedSchema,
+  ConfigConflictSchema,
+  ConfigPersonaRefusedSchema,
+  ConfigResourceDeletedSchema,
+  ConfigTriggerSchema,
   ConnectorCallbackInputSchema,
   ConnectorCallbackResultSchema,
   CreateConnectorInputSchema,
   CreateConnectorResultSchema,
   CreatePersonaInputSchema,
   CreatePersonaResultSchema,
+  CreatePersonaWriteSchema,
   CreatePushSubscriptionInputSchema,
   CreatePushSubscriptionResultSchema,
   CreateSecretSetInputSchema,
   CreateSecretSetResultSchema,
+  CreateSecretSetWriteSchema,
   CreateSubscriptionInputSchema,
   CreateSubscriptionResultSchema,
   CreateTriggerInputSchema,
   CreateTriggerResultSchema,
+  CreateTriggerWriteSchema,
   CreateWebhookEndpointInputSchema,
   CreateWebhookEndpointResultSchema,
   DeleteConnectorInputSchema,
   DeleteConnectorResultSchema,
   DeletePersonaInputSchema,
   DeletePersonaResultSchema,
+  DeletePersonaWriteSchema,
   DeletePushSubscriptionInputSchema,
   DeletePushSubscriptionResultSchema,
   DeleteSecretSetInputSchema,
   DeleteSecretSetResultSchema,
+  DeleteSecretSetWriteSchema,
   DeleteSessionInputSchema,
   DeleteSessionResultSchema,
   DeleteSubscriptionInputSchema,
   DeleteSubscriptionResultSchema,
   DeleteTriggerInputSchema,
   DeleteTriggerResultSchema,
+  DeleteTriggerWriteSchema,
   DeleteWebhookEndpointInputSchema,
   DeleteWebhookEndpointResultSchema,
   FollowEventsInputSchema,
@@ -75,6 +85,7 @@ import {
   GetTurnResultSchema,
   GetWebhookEndpointInputSchema,
   GetWebhookEndpointResultSchema,
+  GitHubTriggerSourceSchema,
   HeldPrebuildInputSchema,
   HeldPrebuildResultSchema,
   HostAdmissionRaisedInputSchema,
@@ -144,6 +155,7 @@ import {
   PersonaSecretLimit,
   PinInputSchema,
   PinResultSchema,
+  PinWriteSchema,
   PrepareClaudeSetupInputSchema,
   PrepareClaudeSetupResultSchema,
   PrepareOfferInputSchema,
@@ -166,8 +178,10 @@ import {
   RepositoryReadTokenResultSchema,
   ResumeSubscriptionInputSchema,
   ResumeSubscriptionResultSchema,
+  RewriteSecretSetWriteSchema,
   RunningTurnsByHostInputSchema,
   RunningTurnsByHostResultSchema,
+  ScheduleTriggerSourceSchema,
   SecretKeySchema,
   SecretSetSchema,
   SecretSetUnionRefusedSchema,
@@ -214,21 +228,28 @@ import {
   TakeSteersInputSchema,
   TakeSteersResultSchema,
   TenantApiProtocol,
+  TenantConfigApplySchema,
+  TenantConfigPlanRequestSchema,
+  TenantConfigSchema,
   TenantRefusalSchema,
   TranscriptCursorInputSchema,
   TranscriptCursorResultSchema,
   TriggerFiredInputSchema,
   TriggerFiredResultSchema,
+  TriggerSchema,
   UnknownConnectorsInputSchema,
   UnknownConnectorsResultSchema,
   UnpinInputSchema,
   UnpinResultSchema,
+  UnpinWriteSchema,
   UpdatePersonaInputSchema,
   UpdatePersonaResultSchema,
+  UpdatePersonaWriteSchema,
   UpdateSecretSetInputSchema,
   UpdateSecretSetResultSchema,
   UpdateTriggerInputSchema,
   UpdateTriggerResultSchema,
+  UpdateTriggerWriteSchema,
   WriteClaudeSetupTokenInputSchema,
   WriteClaudeSetupTokenResultSchema,
 } from "@tumpel/schemas";
@@ -268,6 +289,52 @@ const ReadSecretSetKeysResultSchema = z.object({
   ]),
 });
 
+const ConfigScheduleSourceSchema = ScheduleTriggerSourceSchema.omit({ state: true, lastRun: true });
+const ConfigTriggerSourceSchema = z.discriminatedUnion("kind", [GitHubTriggerSourceSchema, ConfigScheduleSourceSchema]);
+export const ConfigTriggerWithScheduleSchema = ConfigTriggerSchema.extend({
+  source: ConfigTriggerSourceSchema,
+});
+export const TenantConfigWithScheduleSchema = TenantConfigSchema.extend({
+  triggers: z.optional(z.array(ConfigTriggerWithScheduleSchema).max(1000)),
+});
+export const TenantConfigPlanRequestWithScheduleSchema = TenantConfigPlanRequestSchema.extend({
+  config: TenantConfigWithScheduleSchema,
+});
+export const TenantConfigApplyWithScheduleSchema = TenantConfigApplySchema.extend({
+  config: TenantConfigWithScheduleSchema,
+});
+const ConfigWriteWithScheduleSchema = z.discriminatedUnion("kind", [
+  CreateSecretSetWriteSchema,
+  RewriteSecretSetWriteSchema,
+  DeleteSecretSetWriteSchema,
+  CreatePersonaWriteSchema,
+  UpdatePersonaWriteSchema,
+  DeletePersonaWriteSchema,
+  PinWriteSchema,
+  UnpinWriteSchema,
+  CreateTriggerWriteSchema.extend({ trigger: ConfigTriggerWithScheduleSchema }),
+  UpdateTriggerWriteSchema.extend({ trigger: ConfigTriggerWithScheduleSchema }),
+  DeleteTriggerWriteSchema,
+]);
+const ApplyConfigWithScheduleInputSchema = ApplyConfigInputSchema.extend({
+  writes: z.array(ConfigWriteWithScheduleSchema).max(5000),
+});
+const DroppedTriggerRouteSchema = z.object({
+  triggerId: TriggerSchema.shape.triggerId,
+  updatedAt: z.optional(z.int()),
+});
+export const ApplyConfigWithRoutesResultSchema = z.object({
+  applied: z.union([
+    ConfigAppliedSchema.extend({
+      projectedTriggers: z.array(TriggerSchema).max(1000),
+      droppedRoutes: z.array(DroppedTriggerRouteSchema).max(5000),
+    }),
+    ConfigConflictSchema,
+    ConfigResourceDeletedSchema,
+    ConfigPersonaRefusedSchema,
+  ]),
+});
+
 export const TENANT_OPERATIONS = {
   listPersonas: { input: ListPersonasInputSchema, result: ListPersonasResultSchema },
   getPersona: { input: GetPersonaInputSchema, result: GetPersonaResultSchema },
@@ -295,7 +362,7 @@ export const TENANT_OPERATIONS = {
   setSecretMember: { input: SetSecretMemberInputSchema, result: SetSecretMemberResultSchema },
   removeSecretMember: { input: RemoveSecretMemberInputSchema, result: RemoveSecretMemberResultSchema },
   deleteSecretSet: { input: DeleteSecretSetInputSchema, result: DeleteSecretSetResultSchema },
-  applyConfig: { input: ApplyConfigInputSchema, result: ApplyConfigResultSchema },
+  applyConfig: { input: ApplyConfigWithScheduleInputSchema, result: ApplyConfigWithRoutesResultSchema },
   listPins: { input: ListPinsInputSchema, result: ListPinsResultSchema },
   pin: { input: PinInputSchema, result: PinResultSchema },
   unpin: { input: UnpinInputSchema, result: UnpinResultSchema },

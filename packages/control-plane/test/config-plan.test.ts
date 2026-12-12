@@ -8,13 +8,13 @@ import {
   PersonaFileLimit,
   SecretSetSchema,
   SessionSchema,
-  TenantConfigSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
 import { type Desired, type Live, type Planned, planOf, type SentFile, type Step } from "../src/configs.ts";
 import { StoredPersonaSchema } from "../src/persona-files.ts";
+import { TenantConfigWithScheduleSchema } from "../src/tenant-api.ts";
 
-type TenantConfig = z.infer<typeof TenantConfigSchema>;
+type TenantConfig = z.infer<typeof TenantConfigWithScheduleSchema>;
 type ConfigPersona = TenantConfig["personas"][number];
 type ConfigSecretSet = TenantConfig["secretSets"][number];
 
@@ -25,19 +25,19 @@ const persona = (
   files: unknown[] = [],
   connectorNames: string[] = [],
 ): ConfigPersona =>
-  TenantConfigSchema.shape.personas.element.parse({ name, harness, secretSetName, files, connectorNames });
+  TenantConfigWithScheduleSchema.shape.personas.element.parse({ name, harness, secretSetName, files, connectorNames });
 
 const member = (key: string): Record<string, string> =>
   key === "ANTHROPIC_API_KEY" ? { kind: "ApiKey", name: key, provider: "Anthropic" } : { kind: "Variable", name: key };
 
 const secretSet = (name: string, keys: string[]): ConfigSecretSet =>
-  TenantConfigSchema.shape.secretSets.element.parse({
+  TenantConfigWithScheduleSchema.shape.secretSets.element.parse({
     name,
     secrets: keys.map((key) => ({ ...member(key), valueFrom: { env: key } })),
   });
 
 const config = (parts: Partial<Omit<TenantConfig, "$schema">> = {}): TenantConfig =>
-  TenantConfigSchema.parse({
+  TenantConfigWithScheduleSchema.parse({
     $schema: "https://example.test/TenantConfig.json",
     personas: [persona("Default", "ClaudeCode", "prod")],
     secretSets: [secretSet("prod", ["ANTHROPIC_API_KEY"])],
@@ -190,7 +190,7 @@ const differs = config({
 
 const subscription = config({
   secretSets: [
-    TenantConfigSchema.shape.secretSets.element.parse({
+    TenantConfigWithScheduleSchema.shape.secretSets.element.parse({
       name: "prod",
       secrets: [
         {
@@ -582,6 +582,42 @@ test("a handover stays out of config deletes and its name cannot become a config
     planOf(desired(config({ triggers: [named] })), steady({ triggers: [handover] })),
     problems(
       'trigger "hand-over" has the name of targeted trigger g3, which waits for session s1; give the config trigger another name',
+    ),
+  );
+});
+
+test("invalid schedule triggers stop the config plan", () => {
+  const schedule = (overrides: { expression?: string; timeZone?: string; prompt?: string }) => ({
+    name: "bad-schedule",
+    source: {
+      kind: "Schedule" as const,
+      when: {
+        kind: "Cron" as const,
+        expression: overrides.expression ?? "0 7 * * *",
+        timeZone: overrides.timeZone ?? "UTC",
+      },
+      repository: "https://github.com/acme/app",
+    },
+    personaName: "Default",
+    model: "claude-test",
+    prompt: overrides.prompt ?? "Plan the day",
+  });
+  assert.deepEqual(
+    planOf(desired(config({ triggers: [schedule({ prompt: "Review {{sha}}" })] })), steady()),
+    problems(
+      'trigger "bad-schedule": a Schedule has no event payload, so its prompt cannot fill sha; Write the prompt as it must be sent, without {{field}} placeholders',
+    ),
+  );
+  assert.deepEqual(
+    planOf(desired(config({ triggers: [schedule({ expression: "* * * *" })] })), steady()),
+    problems(
+      'trigger "bad-schedule": cron * * * * must have five fields: minute, hour, day of month, month and day of week; Give five cron fields, such as 0 7 * * 1-5',
+    ),
+  );
+  assert.deepEqual(
+    planOf(desired(config({ triggers: [schedule({ timeZone: "Mars/Olympus" })] })), steady()),
+    problems(
+      'trigger "bad-schedule": the Schedule names time zone Mars/Olympus, which this control plane does not know; Use an IANA time zone name, such as Europe/Amsterdam or UTC',
     ),
   );
 });

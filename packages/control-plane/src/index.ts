@@ -63,8 +63,6 @@ import {
   SecretSetUpdateSchema,
   SecretValueSchema,
   SignUpSchema,
-  TenantConfigApplySchema,
-  TenantConfigPlanRequestSchema,
   TenantLimitsSchema,
   TenantLimitsSetSchema,
   TenantTierSchema,
@@ -231,7 +229,12 @@ import { handleSessions, secretUnionConflict } from "./sessions";
 import { settingsOf } from "./settings";
 import { handleSubscriptions } from "./subscriptions.ts";
 import type { PersonaPatch, PersonaWrite, Tenant } from "./tenant";
-import { type TenantResult, tenantApi } from "./tenant-api.ts";
+import {
+  TenantConfigApplyWithScheduleSchema,
+  TenantConfigPlanRequestWithScheduleSchema,
+  type TenantResult,
+  tenantApi,
+} from "./tenant-api.ts";
 import type { TenantMetrics } from "./tenant-metrics";
 import { handleTriggers } from "./triggers.ts";
 import { TURN_TOKEN_SIGNING_PURPOSE } from "./turn-token.ts";
@@ -487,7 +490,12 @@ const handleListTenants = async (request: Request, env: Env): Promise<Response> 
 const handleConfigPlan = async (request: Request, _url: URL, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
-  const body = await parseBody(request, TenantConfigPlanRequestSchema, "tenantConfigs.plan", MAX_CONFIG_BODY_BYTES);
+  const body = await parseBody(
+    request,
+    TenantConfigPlanRequestWithScheduleSchema,
+    "tenantConfigs.plan",
+    MAX_CONFIG_BODY_BYTES,
+  );
   if (!body.ok) return body.response;
   return planConfig(body.value, env, caller);
 };
@@ -495,7 +503,12 @@ const handleConfigPlan = async (request: Request, _url: URL, env: Env): Promise<
 const handleConfigApply = async (request: Request, _url: URL, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
-  const body = await parseBody(request, TenantConfigApplySchema, "tenantConfigs.apply", MAX_CONFIG_BODY_BYTES);
+  const body = await parseBody(
+    request,
+    TenantConfigApplyWithScheduleSchema,
+    "tenantConfigs.apply",
+    MAX_CONFIG_BODY_BYTES,
+  );
   if (!body.ok) return body.response;
   return applyConfig(body.value, env, caller);
 };

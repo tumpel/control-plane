@@ -8,7 +8,6 @@ import {
   type SecretSetSchema,
   type SecretValueSchema,
   type SessionSchema,
-  type TenantConfigPlanRequestSchema,
   type TriggerSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
@@ -16,16 +15,17 @@ import type { HostRecord } from "./host-record.ts";
 import { problem } from "./http.ts";
 import type { StoredPersona } from "./persona-files.ts";
 import { legacySetsDetail } from "./secret-members.ts";
-import type { TenantInput } from "./tenant-api.ts";
+import type { TenantConfigPlanRequestWithScheduleSchema, TenantInput } from "./tenant-api.ts";
+import { scheduleIssue } from "./tenant-schedules.ts";
 import { conditionRows } from "./trigger-match.ts";
 
-export type PlanRequest = z.infer<typeof TenantConfigPlanRequestSchema>;
+export type PlanRequest = z.infer<typeof TenantConfigPlanRequestWithScheduleSchema>;
 export type TenantConfig = PlanRequest["config"];
 export type ConfigPersona = TenantConfig["personas"][number];
 type ConfigSecretSet = z.infer<typeof ConfigSecretSetSchema>;
 type ConfigSecret = ConfigSecretSet["secrets"][number];
 type ConfigHost = TenantConfig["hosts"][number];
-type ConfigTrigger = NonNullable<TenantConfig["triggers"]>[number];
+export type ConfigTrigger = NonNullable<TenantConfig["triggers"]>[number];
 type Trigger = z.infer<typeof TriggerSchema>;
 export type HarnessPinCreate = TenantConfig["harnessPins"][number];
 type ConfigChange = z.infer<typeof ConfigChangeSchema>;
@@ -140,6 +140,12 @@ const fileList = (files: PlannedFile[], removed: string[]): string => {
   return changed.length === 0 ? "" : `; files: ${changed.join(", ")}`;
 };
 
+const describeTriggerSource = (source: ConfigTrigger["source"]): string => {
+  if (source.kind === "GitHub") return `${source.kind} ${source.event}`;
+  if (source.when.kind === "Cron") return `Schedule cron ${source.when.expression} (${source.when.timeZone})`;
+  return `Schedule at ${source.when.at}`;
+};
+
 export const changeOf = (step: Step): ConfigChange => {
   switch (step.kind) {
     case "CreatePersona":
@@ -224,14 +230,14 @@ export const changeOf = (step: Step): ConfigChange => {
         action: "Create",
         resource: "Trigger",
         name: step.trigger.name,
-        description: `create trigger ${step.trigger.name} on ${step.trigger.source.kind} ${step.trigger.source.event} starting persona ${step.trigger.personaName}`,
+        description: `create trigger ${step.trigger.name} on ${describeTriggerSource(step.trigger.source)} starting persona ${step.trigger.personaName}`,
       };
     case "UpdateTrigger":
       return {
         action: "Update",
         resource: "Trigger",
         name: step.trigger.name,
-        description: `update trigger ${step.trigger.name} (${step.triggerId}) on ${step.trigger.source.kind} ${step.trigger.source.event} starting persona ${step.trigger.personaName}`,
+        description: `update trigger ${step.trigger.name} (${step.triggerId}) on ${describeTriggerSource(step.trigger.source)} starting persona ${step.trigger.personaName}`,
       };
     case "DeleteTrigger":
       return {
@@ -431,21 +437,41 @@ const planHosts = (desired: ConfigHost[], live: HostRecord[], steps: Step[], pro
   }
 };
 
-const triggerShape = (trigger: Pick<Trigger, "source" | "model" | "prompt"> & { personaName: string }): string => {
-  if (trigger.source.kind !== "GitHub") return trigger.source.kind;
-  return JSON.stringify([
-    trigger.source.kind,
-    trigger.source.event,
-    trigger.personaName,
-    trigger.model,
-    trigger.prompt,
-    conditionRows(trigger.source.conditions).sort(
-      (left, right) => left.position - right.position || left.value.localeCompare(right.value),
-    ),
-  ]);
+type ShapeTrigger = {
+  source: Trigger["source"] | ConfigTrigger["source"];
+  personaName: string;
+  model: string;
+  prompt: string;
 };
 
-const planTriggers = (config: TenantConfig, live: Live, steps: Step[], problems: string[]): void => {
+const triggerShape = (trigger: ShapeTrigger): string => {
+  if (trigger.source.kind === "GitHub") {
+    return JSON.stringify([
+      trigger.source.kind,
+      trigger.source.event,
+      trigger.personaName,
+      trigger.model,
+      trigger.prompt,
+      conditionRows(trigger.source.conditions).sort(
+        (left, right) => left.position - right.position || left.value.localeCompare(right.value),
+      ),
+    ]);
+  }
+  if (trigger.source.kind === "Schedule") {
+    const { when, repository } = trigger.source;
+    return JSON.stringify([
+      trigger.source.kind,
+      when.kind === "Cron" ? [when.kind, when.expression, when.timeZone] : [when.kind, Date.parse(when.at)],
+      repository ?? null,
+      trigger.personaName,
+      trigger.model,
+      trigger.prompt,
+    ]);
+  }
+  return trigger.source.kind;
+};
+
+const planTriggers = (config: TenantConfig, live: Live, steps: Step[], problems: string[], now: number): void => {
   if (config.triggers === undefined) return;
   const personas = new Set(config.personas.map((persona) => persona.name));
   const personaNames = new Map(live.personas.map((persona) => [persona.personaId, persona.name]));
@@ -472,6 +498,13 @@ const planTriggers = (config: TenantConfig, live: Live, steps: Step[], problems:
       );
       continue;
     }
+    if (trigger.source.kind === "Schedule") {
+      const issue = scheduleIssue(trigger.source, trigger.prompt, undefined, now);
+      if (issue !== null) {
+        problems.push(`trigger ${JSON.stringify(trigger.name)}: ${issue.detail}; ${issue.fix}`);
+        continue;
+      }
+    }
     const current = byName.get(trigger.name);
     if (current === undefined) {
       steps.push({ kind: "CreateTrigger", trigger });
@@ -497,7 +530,7 @@ export interface Desired {
 
 export type Planned = { ok: true; steps: Step[] } | { ok: false; problems: string[] } | { ok: false; detail: string };
 
-export const planOf = (desired: Desired, live: Live): Planned => {
+export const planOf = (desired: Desired, live: Live, now: number = Date.now()): Planned => {
   const { config } = desired;
   for (const persona of config.personas) {
     if ("secretSetNames" in persona) continue;
@@ -600,7 +633,7 @@ export const planOf = (desired: Desired, live: Live): Planned => {
   planSecretSetDeletes(sets, live.secretSets, steps);
   planPins(config.harnessPins, live.pins, steps);
   planHosts(config.hosts, live.hosts, steps, problems);
-  planTriggers(config, live, steps, problems);
+  planTriggers(config, live, steps, problems, now);
   if (problems.length > 0) return { ok: false, problems };
   return { ok: true, steps };
 };
