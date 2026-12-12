@@ -37,8 +37,8 @@ const open = async (t: TestContext): Promise<{ world: World; mistral: MistralStu
   return { world, mistral };
 };
 
-const createSet = async (world: World, secrets: unknown[]): Promise<string> => {
-  const created = await world.fetch(world.owner, "POST", "/v1/secret-sets", JSON.stringify({ name: "vibe", secrets }));
+const createSet = async (world: World, secrets: unknown[], name = "vibe"): Promise<string> => {
+  const created = await world.fetch(world.owner, "POST", "/v1/secret-sets", JSON.stringify({ name, secrets }));
   assert.equal(created.status, 200, await created.clone().text());
   return SecretSetSchema.parse(await created.json()).secretSetId;
 };
@@ -300,7 +300,7 @@ test("a set deleted, given another Mistral credential or holding another MISTRAL
   assert.ok(deleted.state === "Failed");
   assert.deepEqual([deleted.reason, deleted.detail], ["KeyNotStored", KEY_NOT_STORED]);
 
-  const takenSet = await createSet(world, []);
+  const takenSet = await createSet(world, [], "vibe-taken");
   const onTaken = await signIn(await startSignIn(world, takenSet));
   const other = { kind: "ApiKey", name: "MISTRAL_OTHER_KEY", provider: "Mistral", value: "other-mistral-key" };
   const put = await world.fetch(world.owner, "PUT", `/v1/secret-sets/${takenSet}/members`, JSON.stringify(other));
@@ -312,7 +312,11 @@ test("a set deleted, given another Mistral credential or holding another MISTRAL
     { name: "MISTRAL_OTHER_KEY", kind: "ApiKey", provider: "Mistral", expires: 0 },
   ]);
 
-  const variableSet = await createSet(world, [{ kind: "Variable", name: "MISTRAL_API_KEY", value: "a-variable" }]);
+  const variableSet = await createSet(
+    world,
+    [{ kind: "Variable", name: "MISTRAL_API_KEY", value: "a-variable" }],
+    "vibe-variable",
+  );
   const onVariable = await signIn(await startSignIn(world, variableSet));
   const variable = (await signIn(await readSignIn(world, onVariable.mistralSignInId))).status;
   assert.ok(variable.state === "Failed");
