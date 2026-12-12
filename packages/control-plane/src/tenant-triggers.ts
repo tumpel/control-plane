@@ -708,19 +708,13 @@ export abstract class TenantTriggers extends TenantWebhooks {
     const targeted = db
       .select({ triggerId: tenantSchema.turnTriggerOrigins.triggerId })
       .from(tenantSchema.turnTriggerOrigins)
-      .innerJoin(
-        tenantSchema.triggers,
-        eq(tenantSchema.triggers.triggerId, tenantSchema.turnTriggerOrigins.triggerId),
-      )
+      .innerJoin(tenantSchema.triggers, eq(tenantSchema.triggers.triggerId, tenantSchema.turnTriggerOrigins.triggerId))
       .innerJoin(
         tenantSchema.triggerScheduleDues,
         eq(tenantSchema.triggerScheduleDues.triggerId, tenantSchema.triggers.triggerId),
       )
       .where(
-        and(
-          eq(tenantSchema.turnTriggerOrigins.turnId, event.turnId),
-          eq(tenantSchema.triggers.source, "Schedule"),
-        ),
+        and(eq(tenantSchema.turnTriggerOrigins.turnId, event.turnId), eq(tenantSchema.triggers.source, "Schedule")),
       )
       .all();
     const triggerIds = targeted.map(({ triggerId }) => triggerId);

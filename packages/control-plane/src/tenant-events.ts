@@ -11,11 +11,7 @@ import { storedEvent } from "./bounded-detail.ts";
 type TenantEvent = z.infer<typeof TenantEventSchema>;
 
 type Envelope = "eventId" | "tenantId" | "createdAt";
-type NewTenantEventBase = TenantEvent extends infer E
-  ? E extends TenantEvent
-    ? Omit<E, Envelope>
-    : never
-  : never;
+type NewTenantEventBase = TenantEvent extends infer E ? (E extends TenantEvent ? Omit<E, Envelope> : never) : never;
 export type NewTenantEvent = NewTenantEventBase extends infer E
   ? E extends { event: "TurnFailed" }
     ? E & { nonTransient?: boolean }
