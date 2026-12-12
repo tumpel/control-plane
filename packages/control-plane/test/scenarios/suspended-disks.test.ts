@@ -275,7 +275,7 @@ test("a deletion backlog over 100 keys drains in bounded batches within the SQL 
   assert.equal(maxParams, 100);
 });
 
-test("archiving an Idle session wakes a concurrent turn on a fresh box while awaiting BoxDiscard", async (t) => {
+test("archiving an Idle session holds a concurrent turn until BoxDiscard, then wakes it on a fresh box", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await currentHost(world);
@@ -310,14 +310,16 @@ test("archiving an Idle session wakes a concurrent turn on a fresh box while awa
   });
   assert.equal(sent.status, 200, await sent.clone().text());
   const woken = TurnSchema.parse(await sent.json());
-  assert.notEqual(woken.boxId, boxId);
+  assert.equal(host.holds("TurnOffer"), false);
 
   release.resolve();
   const archived = await archiving;
   await world.settle();
   assert.equal(archived.status, 200, await archived.clone().text());
   assert.deepEqual(host.take("BoxDiscard"), { type: "BoxDiscard", sessionId, boxId });
-  assert.equal(host.takeOffer().boxId, woken.boxId);
+  const offer = host.takeOffer();
+  assert.equal(offer.turnId, woken.turnId);
+  assert.notEqual(offer.boxId, boxId);
   assert.equal(host.holds("TurnOffer"), false);
 
   await assert.rejects(
@@ -332,6 +334,45 @@ test("archiving an Idle session wakes a concurrent turn on a fresh box while awa
 
   await world.tick(0);
   assert.equal(await world.store.head(storageKey), null);
+});
+
+test("archiving a Suspended session wakes a concurrent turn on another host while the old host discards its disk", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const holding = await currentHost(world);
+  const { sessionId, boxId } = await idle(world, holding, "archive while suspended");
+  await holding.says({ type: "BoxSuspended", sessionId, boxId, diskBytes: 4_294_967_296 });
+  const other = await world.online(world.owner, "host-2", { protocolVersion: ChannelProtocol.Version });
+  const channel = world.hostChannel(holding.hostId);
+  const send = channel.send.bind(channel);
+  const reached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  t.mock.method(channel, "send", async (message: Parameters<typeof send>[0]) => {
+    if (message.type === "BoxDiscard" && message.sessionId === sessionId) {
+      reached.resolve();
+      await release.promise;
+    }
+    return send(message);
+  });
+
+  const headers = { authorization: `Bearer ${world.owner.token}`, "content-type": "application/json" };
+  const archiving = request(`${world.origin}/v1/sessions/${sessionId}/archive`, { method: "POST", headers });
+  await reached.promise;
+  const sent = await request(`${world.origin}/v1/sessions/${sessionId}/turns`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ prompt: "turn racing a suspended archive" }),
+  });
+  assert.equal(sent.status, 200, await sent.clone().text());
+  const woken = TurnSchema.parse(await sent.json());
+  assert.notEqual(woken.boxId, boxId);
+
+  release.resolve();
+  assert.equal((await archiving).status, 200);
+  await world.settle();
+  assert.deepEqual(holding.take("BoxDiscard"), { type: "BoxDiscard", sessionId, boxId });
+  assert.equal(holding.holds("TurnOffer"), false);
+  assert.deepEqual(other.takeOffer().boxId, woken.boxId);
 });
 
 test("revoking a host stops its suspended sessions and clears their retained disks", async (t) => {
