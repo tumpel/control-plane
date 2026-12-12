@@ -25,7 +25,7 @@ const HOST: Host = {
 
 const AMD64_IMAGES: ImageAvailability = { harness: "ClaudeCode", harnessVersion: "2.0.0", architectures: ["Amd64"] };
 
-const BOX = { boxMemoryMib: BoxMemoryLimit.DefaultMib, boxDiskMib: BoxDiskLimit.DefaultMib };
+const BOX = { boxMemoryMib: BoxMemoryLimit.DefaultMib, boxDiskMib: 32_768 };
 
 const EMPTY = {
   tenantId: "tenant-placement",

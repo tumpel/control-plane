@@ -7,6 +7,7 @@ import { HOLDS_CHANNEL_PROTOCOL } from "../../../src/channel/control.ts";
 import {
   ControlEnvelopeSchema,
   DISK_FREE_CHANNEL_PROTOCOL,
+  type Hello,
   helloBytes,
   type MetricBatch,
   type ReportedUsage,
@@ -54,7 +55,7 @@ export const DEFAULT_USAGE: HostUsage = {
   memoryAvailableMib: 30000,
   memoryBudgetMib: 30000,
   memoryHeldMib: 0,
-  diskBudgetMib: 1_000_000,
+  diskBudgetMib: 10_000_000,
   diskHeldMib: 0,
 };
 
@@ -96,6 +97,7 @@ export type SupervisorOptions = {
   store: { put(key: string, body: string): Promise<unknown> };
   afterHello?: () => void;
   helloReceived?: number | null;
+  guestProtocol?: NonNullable<Hello["guestProtocol"]>;
 };
 
 const RESULT = '{"type":"result","subtype":"success","is_error":false}';
@@ -304,6 +306,7 @@ export class Supervisor {
         protocolVersion: this.options.protocolVersion,
         channelProtocolOldest: this.options.channelProtocolOldest,
         supervisorVersion: this.options.supervisorVersion,
+        ...(this.options.guestProtocol === undefined ? {} : { guestProtocol: this.options.guestProtocol }),
         signature: sign(null, helloBytes(envelope.nonce, this.hostId), this.key).toString("base64"),
         boxCapacity: this.options.boxCapacity,
         usage: this.usage,

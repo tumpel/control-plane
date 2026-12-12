@@ -193,7 +193,7 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
   ): Promise<SetupPlacementInputs | { kind: "ReleaseUnreadable"; detail: string }> {
     const image = await this.imageAvailability(harness, harnessVersion, now);
     if (image.kind === "ReleaseUnreadable") return image;
-    return { kind: "Read", image: image.image, hosts: await this.hostRecords(tenantId) };
+    return { kind: "Read", image: image.image, hosts: await this.hostRecords(tenantId, harness) };
   }
 
   private placeSetupBox(tenantId: string, { image, hosts }: SetupPlacementInputs, _now: number): Placement {

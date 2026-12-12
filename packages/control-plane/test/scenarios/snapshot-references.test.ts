@@ -808,5 +808,6 @@ test("a prebuild goes once its only consumer without a snapshot has lost its box
   await world.restartTenant();
 
   await world.call("archiveSession", { tenantId: TENANT_ID, sessionId: prebuildSessionId(world), now: Date.now() });
+  await world.tick(0);
   assert.equal(await world.store.head(layer.storageKey), null, "the layer goes with no box left to restore into");
 });

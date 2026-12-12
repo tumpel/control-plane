@@ -17,12 +17,13 @@ import type {
   MetricBatch,
   StoredControlMessage,
 } from "./channel/protocol.ts";
+import { ANTIGRAVITY_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
 import { sha256Hex } from "./crypto.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
 import * as hostSchema from "./db/host-schema.ts";
 import { migrateDurableObject } from "./durable-migrate";
 import { HOST_MIGRATIONS } from "./host-migrations.ts";
-import type { OfferSent } from "./hosts";
+import { type OfferSent, supportsAntigravityGuest } from "./hosts";
 import { problem } from "./http";
 import type { Env } from "./index";
 import { hostLimitsOf, limitsOf } from "./limits.ts";
@@ -197,6 +198,13 @@ export class HostChannel extends DurableObject<Env> {
       return this.revokedMark() ? "Offline" : "Sent";
     }
     const spoken = await control.prepare(message, this.context(null, host, null));
+    const read = this.openSocket();
+    const guest =
+      read !== undefined &&
+      this.attachment(read).connection.phase === "Open" &&
+      (spoken?.type === "TurnOffer" || spoken?.type === "ClaudeSetupBoxOffer") &&
+      spoken.harness === "Antigravity" &&
+      (await supportsAntigravityGuest(this.env.DB, host.host_id));
     const open = this.openSocket();
     if (onlyOpen && open === undefined) return "Offline";
     if (open === undefined) {
@@ -205,10 +213,23 @@ export class HostChannel extends DurableObject<Env> {
     }
     const attachment = this.attachment(open);
     if ("protocolVersion" in attachment.connection && attachment.connection.protocolVersion < needed) return "Offline";
+    if (
+      guest &&
+      open === read &&
+      attachment.connection.phase === "Open" &&
+      attachment.connection.protocolVersion >= ANTIGRAVITY_CHANNEL_PROTOCOL
+    )
+      attachment.connection = { ...attachment.connection, antigravity: true };
     const sent = control.send(attachment.connection, message, this.context(open, host, attachment), spoken);
     open.serializeAttachment(attachment);
     await sent;
-    return this.revokedMark() ? "Offline" : "Sent";
+    if (this.revokedMark()) return "Offline";
+    if (message.type === "TurnOffer" && message.harness === "Antigravity") {
+      const current = this.attachment(open).connection;
+      if (current.phase !== "Open" || current.antigravity !== true || spoken?.type === "TurnWithdrawn")
+        return "Incompatible";
+    }
+    return "Sent";
   }
 
   private revokedMark(): boolean {

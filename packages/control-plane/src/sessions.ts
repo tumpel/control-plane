@@ -137,7 +137,7 @@ const sessionArchived = (sessionId: string, refused: string): Refused =>
     code: "SessionArchived",
     title: "Session archived",
     detail: `session ${sessionId} is archived and takes no ${refused}`,
-    fix: "Start a new session",
+    fix: "Start a new session; the archived session's transcript stays readable",
   });
 
 const hostOffline = async (env: Env, caller: Caller, session: Session, retry: string): Promise<Refused | null> => {
@@ -212,7 +212,7 @@ export const placeableFix = (hosts: Unplaceable[], box: "Session" | "Setup", ret
     return `Let a host update its supervisor to the current release, or use a persona without connectors, then ${retry}`;
   }
   if (lacking === undefined && hosts.some(({ reason }) => reason === "NoDisk")) {
-    return `Lower the persona's boxDiskMib toward the 32768 MiB default, free disk on a host, or enrol a host with more disk, then ${retry}`;
+    return `Lower the persona's boxDiskMib toward the 131072 MiB default, free disk on a host, or enrol a host with more disk, then ${retry}`;
   }
   if (lacking === undefined && roomless(hosts)) return roomFix(hosts, box, retry);
   if (lacking === undefined) {
@@ -836,7 +836,7 @@ export const stopSession = async (
   const { session } = await tenant.call("getSession", { tenantId: caller.tenantId, sessionId });
   if (session === null) return sessionNotFound(sessionId);
   if (session.state === "Archived") return sessionArchived(sessionId, "stop");
-  if (session.state !== "Stopped" && session.state !== "Stopping" && session.state !== "Failed") {
+  if (!["Suspended", "Stopped", "Stopping", "Failed"].includes(session.state)) {
     const offline = await hostOffline(env, caller, session, "stop the session again");
     if (offline !== null) return offline;
   }
@@ -872,8 +872,8 @@ export const archiveSession = async (
   return refuse(409, {
     code: "SessionNotStopped",
     title: "Session not stopped",
-    detail: `session ${sessionId} is ${archived.state}, and only an Idle, Stopped or Failed session can be archived`,
-    fix: `Wait until session ${sessionId} reads Idle or Stopped, then archive again`,
+    detail: `session ${sessionId} is ${archived.state}, and only an Idle, Suspended, Stopped or Failed session can be archived`,
+    fix: `Wait until session ${sessionId} reads Idle, Suspended or Stopped, then archive again`,
   });
 };
 

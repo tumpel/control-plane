@@ -286,7 +286,7 @@ test("a held head cancelled while the capacity wake places it exposes the next h
   const raw = statement.raw;
   let gated = false;
   t.mock.method(statement, "raw", function (this: { query: string }) {
-    if (gated || !this.query.includes('from "hosts" where')) return raw.call(this);
+    if (gated || !this.query.includes('from "hosts" left join "host_guest_protocols"')) return raw.call(this);
     gated = true;
     const headers = { authorization: `Bearer ${world.owner.token}` };
     request(`${world.origin}/v1/turns/${cancelled.turnId}/cancel`, { method: "POST", headers }).then(answered);
@@ -411,7 +411,7 @@ test("while a turn is held, a forwarded unchanged heartbeat reads the hosts once
   const prepare = world.db.prepare.bind(world.db);
   let placements = 0;
   t.mock.method(world.db, "prepare", (query: string) => {
-    if (query.includes('from "hosts" where')) placements += 1;
+    if (query.includes('from "hosts" left join "host_guest_protocols"')) placements += 1;
     return prepare(query);
   });
   const exec = t.mock.method(world.tenantSql(), "exec");

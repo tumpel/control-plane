@@ -65,7 +65,7 @@ import {
   storedKeys,
   type UnreadableSecretSet,
 } from "./secret-members.ts";
-import { type SessionArchiveMessage, sendArchives } from "./session-archive.ts";
+import type { SnapshotDeletionMessage } from "./session-archive.ts";
 import { checkStart, refusalCode, sendFailure, startRefusal, stranded, unplaced } from "./sessions.ts";
 import {
   recordSupervisorUpdate,
@@ -270,6 +270,7 @@ export class Tenant extends TenantRecallWebhooks {
       await this.holdDataKey();
       await this.sealPlaintext();
       await this.openMeter();
+      await this.armAlarm();
     });
   }
 
@@ -285,8 +286,8 @@ export class Tenant extends TenantRecallWebhooks {
       await armTenantAlarm(storage, null);
       await this.cleanup.step(this.ctx, this.env.STORE, tenantId, now);
     }
-    await this.armAlarm();
     await this.finish();
+    if (!(await this.flushSnapshotDeletions(tenantId, now))) await this.armAlarm();
   }
 
   private checkTriggerStart(tenantId: string, trigger: Trigger, now: number): Outcome<HarnessCatalogEntry> {
@@ -544,10 +545,9 @@ export class Tenant extends TenantRecallWebhooks {
     return response;
   }
 
-  async archiveStopped(message: SessionArchiveMessage): Promise<void> {
+  async deleteSnapshot({ storageKey }: SnapshotDeletionMessage): Promise<void> {
     await this.opened;
-    await this.archiveStoppedSession(message, Date.now());
-    await this.finish();
+    await this.deleteSnapshotObjects(storageKey);
   }
 
   private async finish(): Promise<void> {
@@ -556,8 +556,6 @@ export class Tenant extends TenantRecallWebhooks {
     this.wakeEvents();
     this.wakeWebhooks();
     this.ctx.waitUntil(this.deliverPushes(tenantId));
-    const stopped = this.stoppedSessions.splice(0).map((session) => ({ tenantId, ...session }));
-    await sendArchives(this.env.SESSION_ARCHIVE, stopped);
   }
 
   private tenantName(): string {
@@ -680,6 +678,12 @@ export class Tenant extends TenantRecallWebhooks {
       settled: await this.openRouterCallback(openRouterAuthorizationId, callback, now),
     }),
     openRouterSecretSets: () => ({ names: this.openRouterSecretSets() }),
+    startMistralSignIn: async ({ tenantId, principalId, input, now }) => ({
+      started: await this.startMistralSignIn(tenantId, principalId, input, now),
+    }),
+    getMistralSignIn: async ({ tenantId, principalId, mistralSignInId, now }) => ({
+      read: await this.getMistralSignIn(tenantId, principalId, mistralSignInId, now),
+    }),
     startClaudeSetup: async ({ tenantId, input, now }) => ({
       started: await this.startClaudeSetup(tenantId, input, now),
     }),
