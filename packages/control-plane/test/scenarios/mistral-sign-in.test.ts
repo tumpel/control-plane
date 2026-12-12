@@ -102,7 +102,7 @@ test("a sign-in reaches Completed and replaces a pasted MISTRAL_API_KEY with Mis
 
   const beforeStart = world.tenantRowsWritten();
   const started = await signedIn(world, bodies, secretSetId);
-  assert.equal(world.tenantRowsWritten() - beforeStart, 2);
+  assert.equal(world.tenantRowsWritten() - beforeStart, 4);
   assert.deepEqual(started.status, {
     state: "AwaitingSignIn",
     signInUrl: `${mistral.origin}/codestral/cli/authenticate?process_id=${PROCESS_ID}&complete_token=complete-token-scenario-1`,
