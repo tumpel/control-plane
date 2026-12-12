@@ -11,7 +11,7 @@ import {
   TriggerStartRefusalSchema,
   type UpdateTriggerResultSchema,
 } from "@tumpel/schemas";
-import { and, count, eq, lte, ne, type SQL, sql } from "drizzle-orm";
+import { and, count, eq, inArray, lte, ne, or, type SQL, sql } from "drizzle-orm";
 import type { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
@@ -23,9 +23,10 @@ import { newId } from "./id.ts";
 import { placed, sendFailure, sessionNotFound } from "./sessions.ts";
 import { apiOriginOf } from "./settings.ts";
 import { nextScheduleDue, type ScheduleWhen } from "./tenant-schedules.ts";
-import type { Claim, NewSession } from "./tenant-sessions.ts";
+import type { Claim, NewSession, TurnSettled } from "./tenant-sessions.ts";
 import { TenantWebhooks } from "./tenant-webhooks.ts";
 import { conditionRows, conditionsOf } from "./trigger-match.ts";
+import { REPEATED_NON_TRANSIENT_FAILURE_LIMIT, triggerFailureRefusal } from "./turn-failures.ts";
 
 export type Trigger = z.infer<typeof TriggerSchema>;
 type TriggerCreate = z.infer<typeof TriggerCreateSchema>;
@@ -162,6 +163,19 @@ export const TARGETS_PER_SESSION = 10;
 export const TARGETS_PER_TENANT = 50;
 
 export abstract class TenantTriggers extends TenantWebhooks {
+  private scheduleAlarmDirty = false;
+
+  protected takeScheduleAlarmDirty(): boolean {
+    const dirty = this.scheduleAlarmDirty;
+    this.scheduleAlarmDirty = false;
+    return dirty;
+  }
+
+  protected override turnSettled(settled: TurnSettled, now: number): void {
+    super.turnSettled(settled, now);
+    this.scheduleTurnSettled(settled, now);
+  }
+
   protected listTriggers(tenantId: string): Trigger[] {
     const targets = new Map(
       this.db()
@@ -206,6 +220,9 @@ export abstract class TenantTriggers extends TenantWebhooks {
     const db = this.db();
     const dueAt = pause ? null : nextScheduleDue(source.when, now);
     this.ctx.storage.transactionSync(() => {
+      db.delete(tenantSchema.triggerScheduleFailures)
+        .where(eq(tenantSchema.triggerScheduleFailures.triggerId, triggerId))
+        .run();
       if (pause) {
         db.delete(tenantSchema.triggerScheduleDues)
           .where(eq(tenantSchema.triggerScheduleDues.triggerId, triggerId))
@@ -356,13 +373,14 @@ export abstract class TenantTriggers extends TenantWebhooks {
     tenantId: string,
     now: number,
     check: (trigger: Trigger) => Outcome<HarnessCatalogEntry>,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const due = this.db()
       .select({ triggerId: tenantSchema.triggerScheduleDues.triggerId, dueAt: tenantSchema.triggerScheduleDues.dueAt })
       .from(tenantSchema.triggerScheduleDues)
       .where(lte(tenantSchema.triggerScheduleDues.dueAt, new Date(now).toISOString()))
       .orderBy(tenantSchema.triggerScheduleDues.dueAt, tenantSchema.triggerScheduleDues.triggerId)
       .all();
+    let fired = false;
     for (const { triggerId, dueAt } of due) {
       const trigger = this.getTrigger(tenantId, triggerId);
       if (trigger === null || trigger.source.kind !== "Schedule") continue;
@@ -371,6 +389,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       const origin = { kind: "Trigger" as const, triggerId, deliveryId: dueAt };
       const repeated = this.startedFor(triggerId, dueAt);
       if (repeated !== null) continue;
+      fired = true;
       if (trigger.sessionId !== undefined) {
         await this.sendTargeted(tenantId, trigger, trigger.sessionId, origin, trigger.prompt, now, dueAt);
         continue;
@@ -388,6 +407,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
         dueAt,
       );
     }
+    return fired;
   }
 
   protected async triggerFired(
@@ -509,7 +529,14 @@ export abstract class TenantTriggers extends TenantWebhooks {
     };
     const caller = { kind: "Person" as const, principalId: trigger.principalId };
     const hosts = await this.hostRecords(tenantId);
-    const sent = await this.sendTurn(tenantId, sessionId, { prompt }, caller, hosts, now, claim);
+    const record = (turnId: string): void => {
+      if (trigger.source.kind !== "Schedule" || trigger.source.when.kind !== "Cron") return;
+      this.db()
+        .insert(tenantSchema.turnTriggerOrigins)
+        .values({ turnId, triggerId: origin.triggerId, deliveryId: origin.deliveryId })
+        .run();
+    };
+    const sent = await this.sendTurn(tenantId, sessionId, { prompt }, caller, hosts, now, claim, undefined, record);
     if (sent.kind === "Sent") return { kind: "Sent", sessionId, turnId: sent.turn.turnId };
     if (taken) return { kind: "NotFound" };
     const session = await this.readSession(tenantId, sessionId);
@@ -662,8 +689,107 @@ export abstract class TenantTriggers extends TenantWebhooks {
     this.writeScheduleRows(triggerId, source, now);
   }
 
+  private scheduleTurnSettled(settled: TurnSettled, now: number): void {
+    const db = this.db();
+    const folded = db
+      .select({ turnId: tenantSchema.turnFolds.turnId })
+      .from(tenantSchema.turnFolds)
+      .where(eq(tenantSchema.turnFolds.headTurnId, settled.turnId));
+    const turnOrigins = db
+      .select({ triggerId: tenantSchema.turnTriggerOrigins.triggerId })
+      .from(tenantSchema.turnTriggerOrigins)
+      .where(
+        or(
+          eq(tenantSchema.turnTriggerOrigins.turnId, settled.turnId),
+          inArray(tenantSchema.turnTriggerOrigins.turnId, folded),
+        ),
+      );
+    const firstTurn = db
+      .select({ turnId: tenantSchema.turns.turnId })
+      .from(tenantSchema.turns)
+      .where(eq(tenantSchema.turns.sessionId, settled.sessionId))
+      .orderBy(tenantSchema.turns.createdAt, sql`rowid`)
+      .limit(1);
+    const sessionOrigins = db
+      .select({ triggerId: tenantSchema.sessionTriggerOrigins.triggerId })
+      .from(tenantSchema.sessionTriggerOrigins)
+      .where(
+        and(eq(tenantSchema.sessionTriggerOrigins.sessionId, settled.sessionId), eq(sql`${settled.turnId}`, firstTurn)),
+      );
+    const triggerIds = db
+      .selectDistinct({ triggerId: tenantSchema.triggers.triggerId })
+      .from(tenantSchema.triggers)
+      .innerJoin(
+        tenantSchema.triggerScheduleDues,
+        eq(tenantSchema.triggerScheduleDues.triggerId, tenantSchema.triggers.triggerId),
+      )
+      .where(
+        and(
+          eq(tenantSchema.triggers.source, "Schedule"),
+          or(
+            inArray(tenantSchema.triggers.triggerId, turnOrigins),
+            inArray(tenantSchema.triggers.triggerId, sessionOrigins),
+          ),
+        ),
+      )
+      .all()
+      .map(({ triggerId }) => triggerId);
+    if (triggerIds.length === 0) return;
+    if (settled.kind === "Completed" || !settled.advancesStreak) {
+      db.delete(tenantSchema.triggerScheduleFailures)
+        .where(inArray(tenantSchema.triggerScheduleFailures.triggerId, triggerIds))
+        .run();
+      return;
+    }
+    for (const triggerId of triggerIds) {
+      const previous = db
+        .select({
+          reason: tenantSchema.triggerScheduleFailures.reason,
+          failureCount: tenantSchema.triggerScheduleFailures.failureCount,
+        })
+        .from(tenantSchema.triggerScheduleFailures)
+        .where(eq(tenantSchema.triggerScheduleFailures.triggerId, triggerId))
+        .get();
+      const failureCount = previous?.reason === settled.reason ? previous.failureCount + 1 : 1;
+      if (failureCount >= REPEATED_NON_TRANSIENT_FAILURE_LIMIT) {
+        db.delete(tenantSchema.triggerScheduleFailures)
+          .where(eq(tenantSchema.triggerScheduleFailures.triggerId, triggerId))
+          .run();
+        db.delete(tenantSchema.triggerScheduleDues)
+          .where(eq(tenantSchema.triggerScheduleDues.triggerId, triggerId))
+          .run();
+        db.insert(tenantSchema.triggerSchedulePauses).values({ triggerId, pausedAt: now }).onConflictDoNothing().run();
+        db.update(tenantSchema.triggers)
+          .set({ updatedAt: sql`MAX(${now}, ${tenantSchema.triggers.updatedAt} + 1)` })
+          .where(eq(tenantSchema.triggers.triggerId, triggerId))
+          .run();
+        this.scheduleAlarmDirty = true;
+        this.appendEvent(
+          {
+            event: "TriggerStartRefused",
+            triggerId,
+            deliveryId: settled.turnId,
+            refusal: triggerFailureRefusal(settled.reason, settled.turnId, settled.detail),
+          },
+          now,
+        );
+        continue;
+      }
+      db.insert(tenantSchema.triggerScheduleFailures)
+        .values({ triggerId, reason: settled.reason, failureCount, updatedAt: now })
+        .onConflictDoUpdate({
+          target: tenantSchema.triggerScheduleFailures.triggerId,
+          set: { reason: settled.reason, failureCount, updatedAt: now },
+        })
+        .run();
+    }
+  }
+
   private clearScheduleRows(triggerId: string, previous: StoredSchedule): void {
     const db = this.db();
+    db.delete(tenantSchema.triggerScheduleFailures)
+      .where(eq(tenantSchema.triggerScheduleFailures.triggerId, triggerId))
+      .run();
     if (previous.when.kind === "Cron") {
       db.delete(tenantSchema.triggerCronSchedules)
         .where(eq(tenantSchema.triggerCronSchedules.triggerId, triggerId))

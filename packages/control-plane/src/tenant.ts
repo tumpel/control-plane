@@ -276,7 +276,7 @@ export class Tenant extends TenantRecallWebhooks {
     const tenantId = this.tenantName();
     const now = Date.now();
     const resent = await this.resendDue(tenantId, now);
-    await this.fireSchedules(tenantId, now, (trigger) =>
+    const scheduled = await this.fireSchedules(tenantId, now, (trigger) =>
       checkStart({
         personaId: trigger.personaId,
         pins: this.listPins(),
@@ -292,8 +292,9 @@ export class Tenant extends TenantRecallWebhooks {
       await armTenantAlarm(storage, null);
       await this.cleanup.step(this.ctx, this.env.STORE, tenantId, now);
     }
+    this.takeScheduleAlarmDirty();
     await this.armAlarm();
-    if (resent) await this.finish();
+    if (resent || scheduled) await this.finish();
   }
 
   private async resendDue(tenantId: string, now: number): Promise<boolean> {
@@ -550,6 +551,7 @@ export class Tenant extends TenantRecallWebhooks {
   private async finish(): Promise<void> {
     const tenantId = this.tenantName();
     await this.offerDue(tenantId);
+    if (this.takeScheduleAlarmDirty()) await this.armAlarm();
     this.wakeEvents();
     this.wakeWebhooks();
     this.ctx.waitUntil(this.deliverPushes(tenantId));

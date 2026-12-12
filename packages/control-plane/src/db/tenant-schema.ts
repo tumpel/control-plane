@@ -903,6 +903,15 @@ export const subscriptionRoomWaits = sqliteTable("subscription_room_waits", {
   sized: integer("sized").notNull().default(sql`0`),
 });
 
+export const subscriptionSessionFailures = sqliteTable("subscription_session_failures", {
+  subscriptionId: text("subscription_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => subscriptions.subscriptionId, { onDelete: "cascade" }),
+  reason: text("reason").notNull(),
+  failureCount: integer("failure_count").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
 export const subscriptionStartsRefusedPauses = sqliteTable("subscription_starts_refused_pauses", {
   subscriptionId: text("subscription_id")
     .primaryKey()
@@ -1023,6 +1032,15 @@ export const triggerScheduleDues = sqliteTable(
   },
   (table) => [index("trigger_schedule_dues_due").on(table.dueAt)],
 );
+
+export const triggerScheduleFailures = sqliteTable("trigger_schedule_failures", {
+  triggerId: text("trigger_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => triggers.triggerId, { onDelete: "cascade" }),
+  reason: text("reason").notNull(),
+  failureCount: integer("failure_count").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
 
 export const triggerScheduleLastRuns = sqliteTable("trigger_schedule_last_runs", {
   triggerId: text("trigger_id")
@@ -1153,6 +1171,18 @@ export const turnResends = sqliteTable(
     resendAt: text("resend_at").notNull(),
   },
   (table) => [index("turn_resends_due").on(table.resendAt), uniqueIndex("turn_resends_session").on(table.sessionId)],
+);
+
+export const turnTriggerOrigins = sqliteTable(
+  "turn_trigger_origins",
+  {
+    turnId: text("turn_id")
+      .primaryKey()
+      .references((): AnySQLiteColumn => turns.turnId, { onDelete: "cascade" }),
+    triggerId: text("trigger_id").notNull(),
+    deliveryId: text("delivery_id").notNull(),
+  },
+  (table) => [unique().on(table.triggerId, table.deliveryId)],
 );
 
 export const turnWarnings = sqliteTable("turn_warnings", {

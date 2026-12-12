@@ -188,6 +188,7 @@ import {
   transcriptBatchFrame,
   transcriptPrefix,
 } from "./transcript";
+import { advancesStreak as reasonAdvancesStreak } from "./turn-failures.ts";
 import { cancelResend, pendingResend, scheduleResend } from "./turn-resend.ts";
 import { mintTurnToken, TUMPEL_CONNECTOR_ID, TURN_TOKEN_SIGNING_PURPOSE } from "./turn-token.ts";
 
@@ -209,7 +210,19 @@ export type IssueOfSession = Omit<SessionIssue, "sessionId">;
 type TurnFailureReason = TurnFailure["reason"];
 type SessionState = Session["state"];
 export type StopFailure = z.infer<typeof StopFailureSchema>;
-type IdentityAnswer = { kind: "Identity"; identity: CommitIdentity } | { kind: "Refused"; detail: string };
+export type TurnSettled =
+  | { kind: "Completed"; sessionId: string; turnId: string }
+  | {
+      kind: "Failed";
+      sessionId: string;
+      turnId: string;
+      reason: TurnFailureReason;
+      detail: string;
+      advancesStreak: boolean;
+    };
+type IdentityAnswer =
+  | { kind: "Identity"; identity: CommitIdentity }
+  | { kind: "Refused"; detail: string; nonTransient: boolean };
 
 export interface NewSession {
   principalId: string;
@@ -1613,6 +1626,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (app === null) {
       return {
         kind: "Refused",
+        nonTransient: true,
         detail:
           "the stage's GitHub App was removed after it minted the repository token; create it again, connect GitHub, then send the turn again",
       };
@@ -1625,6 +1639,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (!read.ok) {
       return {
         kind: "Refused",
+        nonTransient: false,
         detail: `${read.detail}; the box commits as ${login}, whose GitHub user id the control plane reads once from GitHub, so send the turn again`,
       };
     }
@@ -1642,6 +1657,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (source === "None" || holder === undefined) {
       return {
         kind: "Refused",
+        nonTransient: true,
         detail: `the turn has no GitHub credential to clone, commit and push with: no GitHub App installation of the tenant covers its repository and the persona's secret set list (${secretSetNames}) holds no ${REPOSITORY_TOKEN}; connect GitHub, or add a Variable member ${REPOSITORY_TOKEN} to the secret set, then send the turn again`,
       };
     }
@@ -1654,6 +1670,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (user === undefined) {
       return {
         kind: "Refused",
+        nonTransient: true,
         detail: `secret set ${holder.name} holds a ${REPOSITORY_TOKEN} written before the control plane read its GitHub user; write it again, then send the turn again`,
       };
     }
@@ -1805,7 +1822,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     detail: string,
     now: number,
   ): void {
-    this.recordTurnFailure(sessionId, turnId, reason, detail, iso(now), 0, now);
+    this.recordTurnFailure(sessionId, turnId, reason, detail, iso(now), 0, now, reasonAdvancesStreak(reason));
   }
 
   private recordTurnFailure(
@@ -1816,9 +1833,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     failedAt: string,
     lineCount: number,
     now: number,
+    advancesStreak: boolean,
   ): void {
     this.writeTurnFailure(sessionId, turnId, reason, fullDetail, failedAt, lineCount, now);
-    this.appendTurnFailed(sessionId, turnId, reason, fullDetail, now);
+    this.appendTurnFailed(sessionId, turnId, reason, fullDetail, now, advancesStreak);
   }
 
   private appendTurnFailed(
@@ -1827,8 +1845,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
     reason: TurnFailureReason,
     fullDetail: string,
     now: number,
+    advancesStreak: boolean,
   ): void {
-    this.appendEvent({ event: "TurnFailed", turnId, sessionId, reason, detail: turnFailureDetail(fullDetail) }, now);
+    const detail = turnFailureDetail(fullDetail);
+    this.appendEvent({ event: "TurnFailed", turnId, sessionId, reason, detail }, now);
+    this.turnSettled({ kind: "Failed", sessionId, turnId, reason, detail, advancesStreak }, now);
+  }
+
+  protected turnSettled(_settled: TurnSettled, _now: number): void {
+    return;
   }
 
   private failQueued(turnId: string, reason: TurnFailureReason, fullDetail: string, now: number): null {
@@ -1845,7 +1870,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .toArray();
       if (failed === undefined) return;
       for (const failedId of [turnId, ...this.queuedSends(failed.session_id).map((send) => send.turn_id)]) {
-        this.appendTurnFailed(failed.session_id, failedId, reason, fullDetail, now);
+        this.appendTurnFailed(failed.session_id, failedId, reason, fullDetail, now, reasonAdvancesStreak(reason));
       }
     });
     return null;
@@ -3263,7 +3288,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const detail = `the session was ${verb} while the turn waited for a box, so the turn never ran`;
     this.ctx.storage.transactionSync(() => {
       for (const turn of queued.turns) {
-        if (turn.state === "Offered") this.appendTurnFailed(sessionId, turn.turnId, "Cancelled", detail, now);
+        if (turn.state === "Offered") this.appendTurnFailed(sessionId, turn.turnId, "Cancelled", detail, now, false);
       }
       this.appendEvent({ event: kind === "Stopping" ? "SessionStopped" : "SessionArchived", sessionId }, now);
       this.ctx.storage.sql.exec("DELETE FROM queued_starts WHERE session_id = ?", sessionId);
@@ -3402,10 +3427,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     caller: TenantInput<"sendTurn">["caller"],
     now: number,
     claim: Claim | null,
+    onCreated: (turnId: string) => void,
   ): Sent {
     const turn = this.committed(session.session_id, claim, () => {
       if (caller.kind === "Turn") this.recordProgress(caller.sessionId);
-      return this.newTurn(session, session.host_id, session.box_id, send, now, caller);
+      const created = this.newTurn(session, session.host_id, session.box_id, send, now, caller);
+      onCreated(created.turn_id);
+      return created;
     });
     if ("kind" in turn) return turn;
     return { kind: "Sent", turn: toTurn(tenantId, turn, null, NONE_STALE) };
@@ -3449,6 +3477,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     now: number,
     claim: Claim | null = null,
     onRefused: SendRefusedBy = () => undefined,
+    onCreated: (turnId: string) => void = () => undefined,
   ): Promise<Sent> {
     const draining = await deployDraining(this.env.RELEASES);
     const placed = this.sessionRow(sessionId);
@@ -3478,7 +3507,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (unusable.length > 0) return { kind: "ConnectorDisconnected", names: unusable };
     if (draining) return { kind: "Draining" };
     if (placed === null) return this.sendQueued(tenantId, sessionId, send, caller, now, claim);
-    if (this.inFlightTurns(sessionId).length > 0) return this.sendWaiting(tenantId, session, send, caller, now, claim);
+    if (this.inFlightTurns(sessionId).length > 0)
+      return this.sendWaiting(tenantId, session, send, caller, now, claim, onCreated);
     const home = hosts.find((host) => host.hostId === session.host_id && host.state !== "Revoked");
     const online = home !== undefined && !this.becamePresent(this.hostHeadroom(session.host_id));
     if (online && session.state !== "Stopped") {
@@ -3493,7 +3523,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         return pressed;
       }
       const boxId = session.state === "Stopped" ? newId() : session.box_id;
-      const turn = this.runTurn(session, session.host_id, boxId, send, caller, now, claim);
+      const turn = this.runTurn(session, session.host_id, boxId, send, caller, now, claim, onCreated);
       if ("kind" in turn) return turn;
       await this.offer(tenantId, { ...session, box_id: boxId }, turn);
       return { kind: "Sent", turn: toTurn(tenantId, turn, null, NONE_STALE) };
@@ -3526,16 +3556,17 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return unplaced;
     }
     if (placement.kind === "Refused") {
-      const waiting = this.sendWaiting(tenantId, session, send, caller, now, claim);
+      const waiting = this.sendWaiting(tenantId, session, send, caller, now, claim, onCreated);
       if (waiting.kind === "Sent") await this.wakeDiskShort(tenantId, [session.box_disk_mib]);
       return waiting;
     }
-    if (this.inFlightTurns(sessionId).length > 0) return this.sendWaiting(tenantId, session, send, caller, now, claim);
+    if (this.inFlightTurns(sessionId).length > 0)
+      return this.sendWaiting(tenantId, session, send, caller, now, claim, onCreated);
     const hostId = placement.host.hostId;
     const boxId = newId();
     const turn = this.committed(sessionId, claim, () => {
       this.settleSnapshotRequests(session, from, placement.host.name, iso(now));
-      return this.runTurn(session, hostId, boxId, send, caller, now, null);
+      return this.runTurn(session, hostId, boxId, send, caller, now, null, onCreated);
     });
     if ("kind" in turn) return turn;
     await this.offerAfter(tenantId, { ...session, host_id: hostId, box_id: boxId }, turn, placement.evict);
@@ -3626,6 +3657,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     caller: TenantInput<"sendTurn">["caller"],
     now: number,
     claim: Claim | null,
+    onCreated: (turnId: string) => void,
   ): TurnRow | SendRefusal {
     return this.committed(session.session_id, claim, () => {
       if (caller.kind === "Turn") this.recordProgress(caller.sessionId);
@@ -3636,7 +3668,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
         now,
         session.session_id,
       );
-      return this.newTurn(session, hostId, boxId, send, now, caller);
+      const created = this.newTurn(session, hostId, boxId, send, now, caller);
+      onCreated(created.turn_id);
+      return created;
     });
   }
 
@@ -3776,7 +3810,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const queued = this.queuedRead(tenantId, turn.sessionId);
     if (queued === null) throw new Error(`queued start ${turn.sessionId} vanished while turn ${turnId} was cancelled`);
     const ended = queued.turns[0]?.turnId === turnId ? queued.turns : [turn];
-    for (const each of ended) this.appendTurnFailed(each.sessionId, each.turnId, "Cancelled", detail, now);
+    for (const each of ended) this.appendTurnFailed(each.sessionId, each.turnId, "Cancelled", detail, now, false);
     this.ctx.storage.sql.exec("DELETE FROM queued_starts WHERE turn_id = ?", turnId);
     this.ctx.storage.sql.exec("DELETE FROM queued_start_sends WHERE turn_id = ?", turnId);
     const cancelled = { ...turn, state: "Failed", reason: "Cancelled", detail, failedAt: iso(now), updatedAt: now };
@@ -4596,12 +4630,24 @@ export abstract class TenantSessions extends DurableObject<Env> {
         "RepositoryTokenRefused",
         `a prebuild clones ${session.repository} with an installation token of the stage's GitHub App that reads its contents, and none was minted: ${reason}; connect GitHub for the repository's owner, then start the prebuild again`,
         iso(now),
+        "Idle",
+        undefined,
+        minted.kind !== "Refused",
       );
       return { kind: "Withdrawn" };
     }
     const credential = repositoryCredential(dispatch.variables, minted);
     if (credential.kind === "Refused") {
-      await this.failTurn(tenantId, turnId, "RepositoryTokenRefused", credential.detail, iso(now));
+      await this.failTurn(
+        tenantId,
+        turnId,
+        "RepositoryTokenRefused",
+        credential.detail,
+        iso(now),
+        "Idle",
+        undefined,
+        credential.nonTransient,
+      );
       return { kind: "Withdrawn" };
     }
     const { source } = credential;
@@ -4616,6 +4662,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
         "RepositoryTokenRefused",
         `${owners.detail}; send the turn again once GitHub answers, and check https://www.githubstatus.com if it keeps failing`,
         iso(now),
+        "Idle",
+        undefined,
+        false,
       );
       return { kind: "Withdrawn" };
     }
@@ -4639,7 +4688,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
       sets.map(({ name }) => name).join(", "),
     );
     if (identity.kind === "Refused") {
-      await this.failTurn(tenantId, turnId, "RepositoryTokenRefused", identity.detail, iso(now));
+      await this.failTurn(
+        tenantId,
+        turnId,
+        "RepositoryTokenRefused",
+        identity.detail,
+        iso(now),
+        "Idle",
+        undefined,
+        identity.nonTransient,
+      );
       return { kind: "Withdrawn" };
     }
     const handover = {
@@ -5334,22 +5392,44 @@ export abstract class TenantSessions extends DurableObject<Env> {
     failedAt: string,
     sessionState: "Idle" | "Failed" | "Stopping" | "Stopped" = "Idle",
     resetsAt?: string,
+    advancesStreak?: boolean,
   ): Promise<void> {
     const turn = this.turnRow(turnId);
     if (turn === null || !IN_FLIGHT.includes(turn.state)) return;
-    if (this.sessionRow(turn.session_id)?.host_id !== turn.host_id)
-      return this.recordTurnFailure(turn.session_id, turnId, reason, detail, failedAt, turn.line_count, Date.now());
+    const streak = advancesStreak ?? reasonAdvancesStreak(reason);
+    if (this.sessionRow(turn.session_id)?.host_id !== turn.host_id) {
+      return this.recordTurnFailure(
+        turn.session_id,
+        turnId,
+        reason,
+        detail,
+        failedAt,
+        turn.line_count,
+        Date.now(),
+        streak,
+      );
+    }
     const unstored = reason === "SnapshotNotStored" || this.snapshotAsked(turnId);
     const failure = unstored
       ? {
           reason: "SnapshotNotStored" as const,
           detail: `the harness finished the turn, but the snapshot of its work was not stored, so the turn did not complete: ${detail}`,
+          advancesStreak: false,
         }
-      : { reason, detail };
+      : { reason, detail, advancesStreak: streak };
     const now = Date.now();
     const sql = this.ctx.storage.sql;
     await this.endTurn(tenantId, turn, now, (ended) => {
-      this.recordTurnFailure(turn.session_id, turnId, failure.reason, failure.detail, failedAt, ended.lineCount, now);
+      this.recordTurnFailure(
+        turn.session_id,
+        turnId,
+        failure.reason,
+        failure.detail,
+        failedAt,
+        ended.lineCount,
+        now,
+        failure.advancesStreak,
+      );
       if (reason === "Cancelled" && turn.state === "Running")
         sql.exec("INSERT INTO turn_cancels (turn_id) VALUES (?)", turnId);
       const unborn = sessionState === "Idle" && turn.state === "Offered" && this.boxUnborn(turn);
@@ -5689,6 +5769,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         request.session_id,
       );
       this.appendEvent({ event: "TurnCompleted", turnId: request.turn_id, sessionId: request.session_id }, now);
+      this.turnSettled({ kind: "Completed", sessionId: request.session_id, turnId: request.turn_id }, now);
       this.sessionEntered(request.session_id, state, now);
       releaseConnectorCredentials(sql);
       return this.takeNextWaiting(request.session_id, now);
