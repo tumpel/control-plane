@@ -421,7 +421,7 @@ test("while a turn is held, a forwarded unchanged heartbeat reads the hosts once
   assert.equal(placements, 1);
   assert.equal(
     exec.mock.calls.reduce((sum, call) => sum + (call.result?.toArray().length ?? 0), 0),
-    11,
+    10,
   );
   assert.equal(host.holds("TurnOffer"), false);
 });

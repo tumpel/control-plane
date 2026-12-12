@@ -17,6 +17,11 @@ test("a persona takes a box disk from 1024 to 262144 MiB through create, PUT and
       "/v1/personas",
       JSON.stringify({ name, harness: "ClaudeCode", secretSetId: existing.secretSetId, connectorIds: [], boxDiskMib }),
     );
+  const large = await create("large", 262144);
+  assert.equal(large.status, 200, await large.clone().text());
+  const { personaId: largeId } = PersonaSchema.parse(await large.json());
+  const readLarge = await world.fetch(world.owner, "GET", `/v1/personas/${largeId}`);
+  assert.equal(PersonaSchema.parse(await readLarge.json()).boxDiskMib, 262144);
   const created = await create("small", 1024);
   assert.equal(created.status, 200, await created.clone().text());
   const { personaId } = PersonaSchema.parse(await created.json());

@@ -112,6 +112,7 @@ import {
   type BoxSize,
   DISK_ALLOWANCE_MIB,
   degradedOnly,
+  diskHeadroomMib,
   diskWakeMib,
   type HeldBox,
   type HostHeadroom,
@@ -2634,25 +2635,32 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected wakeDisk(tenantId: string, hostId: string): number | undefined {
-    const waiting = this.ctx.storage.sql
-      .exec<{ box_disk_mib: number }>(
-        `SELECT COALESCE(d.box_disk_mib, s.box_disk_mib) AS box_disk_mib FROM turns t JOIN sessions s ON s.session_id = t.session_id
-          LEFT JOIN session_box_disk d ON d.session_id = s.session_id
-          WHERE t.state = 'Offered' AND t.offer_sent = 0 AND s.state = 'Stopped'
-        UNION
-        SELECT box_disk_mib FROM queued_starts WHERE failed_at IS NULL`,
-      )
-      .toArray()
-      .map((row) => row.box_disk_mib);
-    if (waiting.length === 0) return undefined;
     const [usage] = this.hostUsageWithout(tenantId, null, hostId);
     if (usage === undefined) return undefined;
-    return diskWakeMib(usage, waiting);
+    const headroom = diskHeadroomMib(usage);
+    if (headroom === undefined) return undefined;
+    const waiting = this.ctx.storage.sql
+      .exec<{ allowance_mib: number | null }>(
+        `SELECT MIN(allowance_mib) AS allowance_mib FROM (
+          SELECT MIN(COALESCE(d.box_disk_mib, s.box_disk_mib), ${DISK_ALLOWANCE_MIB}) AS allowance_mib
+          FROM turns t JOIN sessions s ON s.session_id = t.session_id
+          LEFT JOIN session_box_disk d ON d.session_id = s.session_id
+          WHERE t.state = 'Offered' AND t.offer_sent = 0 AND s.state = 'Stopped'
+          UNION ALL
+          SELECT MIN(box_disk_mib, ${DISK_ALLOWANCE_MIB}) FROM queued_starts WHERE failed_at IS NULL
+        ) WHERE allowance_mib > ?`,
+        headroom,
+      )
+      .one();
+    if (waiting.allowance_mib === null) return undefined;
+    return diskWakeMib(usage, waiting.allowance_mib);
   }
 
   private async wakeDiskShort(tenantId: string, boxDiskMib: number[]): Promise<void> {
     if (boxDiskMib.length === 0) return;
-    const short = this.listHostUsage(tenantId).filter((usage) => diskWakeMib(usage, boxDiskMib) !== undefined);
+    const short = this.listHostUsage(tenantId).filter((usage) =>
+      boxDiskMib.some((box) => diskWakeMib(usage, box) !== undefined),
+    );
     await Promise.all(short.map((usage) => this.host(usage.hostId).raiseWake()));
   }
 

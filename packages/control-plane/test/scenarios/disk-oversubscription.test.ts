@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ReportedHostUsageSchema, StartedSessionSchema, TenantEventSchema, TurnSchema } from "@tumpel/schemas";
+import {
+  PersonaSchema,
+  ReportedHostUsageSchema,
+  StartedSessionSchema,
+  TenantEventSchema,
+  TurnSchema,
+} from "@tumpel/schemas";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
@@ -147,7 +153,7 @@ test("raising a v44 host's disk percentage with one allowance above the floor ap
   assert.equal(host.takeOffer().turnId, held.turnId);
 });
 
-test("free disk rising by half an allowance to a waiting box's fit threshold offers its held turn", async (t) => {
+test("free disk rising past a small queued box that waits on memory, then by 7168 MiB to a larger held turn's fit threshold, offers the held turn", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const diskRoom = { diskAvailableMib: 47_628 + 8192 + 4096, diskFloorMib: 47_628 };
@@ -159,7 +165,8 @@ test("free disk rising by half an allowance to a waiting box's fit threshold off
   await host.dropsIdleBox(first);
   await world.startSession({ prompt: "keep a box running", tags: [] });
   await host.claims(host.takeOffer());
-  for (let beat = 0; beat < 3; beat++) await host.reports({}, { diskAvailableMib: 60_000, diskFloorMib: 47_628 });
+  const short = { diskAvailableMib: 52_000, diskFloorMib: 47_628 };
+  for (let beat = 0; beat < 3; beat++) await host.reports({ memoryHeldMib: 30_000 }, short);
   const sent = await world.fetch(
     world.owner,
     "POST",
@@ -168,11 +175,46 @@ test("free disk rising by half an allowance to a waiting box's fit threshold off
   );
   assert.equal(sent.status, 200, await sent.clone().text());
   const held = TurnSchema.parse(await sent.json());
+  const listed = await world.fetch(world.owner, "GET", "/v1/personas");
+  const [persona] = PersonaSchema.array().parse(await listed.json());
+  assert.ok(persona);
+  const created = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/personas",
+    JSON.stringify({
+      name: "small disk, large memory",
+      harness: "ClaudeCode",
+      secretSetId: persona.secretSetId,
+      connectorIds: [],
+      boxMemoryMib: 16_384,
+      boxDiskMib: 1024,
+    }),
+  );
+  assert.equal(created.status, 200, await created.clone().text());
+  const started = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/sessions",
+    JSON.stringify({
+      personaId: PersonaSchema.parse(await created.json()).personaId,
+      repository: "https://github.com/acme/app",
+      model: "opus",
+      prompt: "small job",
+    }),
+  );
+  assert.equal(started.status, 200, await started.clone().text());
+  assert.equal(StartedSessionSchema.parse(await started.json()).session.state, "Queued");
   for (let beat = 0; beat < 2; beat++) await host.reports({});
+  assert.equal(host.holds("TurnOffer"), false);
+
+  for (let beat = 0; beat < 3; beat++)
+    await host.reports({}, { diskAvailableMib: 47_628 + 8192 + 1024, diskFloorMib: 47_628 });
   assert.equal(host.holds("TurnOffer"), false);
 
   await host.reports({}, { diskAvailableMib: 47_628 + 8192 + 8192, diskFloorMib: 47_628 });
   assert.equal(host.takeOffer().turnId, held.turnId);
+  assert.equal(host.holds("TurnOffer"), false);
 });
 
 test("a turn requeued off a revoked host onto a host short of disk is offered once that host's free disk rises by half an allowance to its threshold", async (t) => {
