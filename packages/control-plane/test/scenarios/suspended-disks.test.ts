@@ -317,10 +317,8 @@ test("archiving an Idle session wakes a concurrent turn on a fresh box while awa
   await world.settle();
   assert.equal(archived.status, 200, await archived.clone().text());
   assert.deepEqual(host.take("BoxDiscard"), { type: "BoxDiscard", sessionId, boxId });
-  assert.deepEqual(
-    host.received("TurnOffer").map((offer) => offer.boxId),
-    [woken.boxId],
-  );
+  assert.equal(host.takeOffer().boxId, woken.boxId);
+  assert.equal(host.holds("TurnOffer"), false);
 
   await assert.rejects(
     host.says({ type: "BoxSuspended", sessionId, boxId, diskBytes: 4_294_967_296 }),
