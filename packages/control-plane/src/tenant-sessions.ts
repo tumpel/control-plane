@@ -221,6 +221,8 @@ export interface NewSession {
   start: SessionStart;
 }
 
+export type StartInput = Omit<NewSession, "hosts">;
+
 export type SessionFilter = z.infer<typeof SessionFilterSchema>;
 type SessionStartedBy = Session["startedBy"];
 type SessionTagsPatch = z.infer<typeof SessionTagsPatchSchema>;
@@ -765,7 +767,7 @@ type FleetHost = HostRecord & { antigravityGuest: boolean };
 type DrainReads = { hosts: FleetHost[]; usages: ReportedHostUsage[]; held: HeldBox[] };
 
 type AdmittedStart = {
-  input: Omit<NewSession, "hosts">;
+  input: StartInput;
   tags: string[];
   box: BoxSize;
   boxRetention: BoxRetention;
@@ -3088,7 +3090,20 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  protected startSession(tenantId: string, input: NewSession, now: number): Promise<SessionStarted<StartedSession>> {
+  protected startSession(tenantId: string, input: NewSession, now: number): Promise<SessionStarted<StartedSession>>;
+  protected startSession(
+    tenantId: string,
+    input: StartInput,
+    now: number,
+    claim: Claim,
+  ): Promise<SessionStarted<StartedSession> | { kind: "NotFound" }>;
+  protected async startSession(
+    tenantId: string,
+    input: StartInput,
+    now: number,
+    claim: Claim | null = null,
+  ): Promise<SessionStarted<StartedSession> | { kind: "NotFound" }> {
+    if (claim !== null) return this.queueStart(tenantId, input, null, now, claim);
     return this.queueStart(tenantId, input, null, now);
   }
 
@@ -3106,7 +3121,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  private async admitStart(tenantId: string, input: NewSession, now: number): Promise<Admitted | StartNotAdmitted> {
+  private async admitStart(
+    tenantId: string,
+    input: StartInput & { hosts?: HostRecord[] },
+    now: number,
+  ): Promise<Admitted | StartNotAdmitted> {
     const { start } = input;
     const tags = this.startTags(input.startedBy, start.tags ?? []);
     if (tags.length > SESSION_TAG_LIMIT) return { kind: "TagsOverLimit", tagCount: tags.length };
@@ -3135,36 +3154,18 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  protected begin(
-    tenantId: string,
-    input: NewSession,
-    now: number,
-    record: (sessionId: string) => void,
-  ): Promise<SessionStarted<StartedSession>>;
-  protected begin(
-    tenantId: string,
-    input: NewSession,
-    now: number,
-    record: (sessionId: string) => void,
-    claim: () => boolean,
-  ): Promise<SessionStarted<StartedSession> | { kind: "NotFound" }>;
   protected async begin(
     tenantId: string,
     input: NewSession,
     now: number,
-    record: (sessionId: string) => void,
-    claim?: () => boolean,
-  ): Promise<SessionStarted<StartedSession> | { kind: "NotFound" }> {
+    record?: (sessionId: string) => void,
+  ): Promise<SessionStarted<StartedSession>> {
     const admitted = await this.admitStart(tenantId, input, now);
     if (admitted.kind !== "Admitted") return admitted;
     const { start, placement } = admitted;
     if (placement.kind === "Refused") return { kind: "Unplaced", hosts: placement.hosts };
     const session = startRow(newId(), start, placement.host.hostId, newId(), now);
-    const turn = this.ctx.storage.transactionSync(() => {
-      if (claim !== undefined && !claim()) return null;
-      return this.insertStart(session, newId(), start, () => record(session.session_id));
-    });
-    if (turn === null) return { kind: "NotFound" };
+    const turn = this.ctx.storage.transactionSync(() => this.insertStart(session, newId(), start, record));
     await this.offerAfter(tenantId, session, turn, placement.evict);
     return {
       kind: "Started",
@@ -3175,25 +3176,44 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  private async queueStart(
+  private queueStart(
     tenantId: string,
-    input: NewSession,
+    input: StartInput,
     issue: IssueOfSession | null,
     now: number,
-  ): Promise<SessionStarted<StartedSession>> {
+  ): Promise<SessionStarted<StartedSession>>;
+  private queueStart(
+    tenantId: string,
+    input: StartInput,
+    issue: IssueOfSession | null,
+    now: number,
+    claim: Claim,
+  ): Promise<SessionStarted<StartedSession> | { kind: "NotFound" }>;
+  private async queueStart(
+    tenantId: string,
+    input: StartInput,
+    issue: IssueOfSession | null,
+    now: number,
+    claim: Claim | null = null,
+  ): Promise<SessionStarted<StartedSession> | { kind: "NotFound" }> {
     const admitted = await this.admitStart(tenantId, input, now);
     if (admitted.kind !== "Admitted") return admitted;
     const queued: QueuedStart = { ...admitted.start, boxId: newId(), issue };
     const sessionId = newId();
     const turnId = newId();
-    this.ctx.storage.sql.exec(
-      "INSERT INTO queued_starts (session_id, turn_id, input, box_disk_mib, created_at) VALUES (?, ?, ?, ?, ?)",
-      sessionId,
-      turnId,
-      JSON.stringify(queued),
-      queued.box.boxDiskMib,
-      now,
-    );
+    const inserted = this.ctx.storage.transactionSync(() => {
+      if (claim !== null && claim() !== null) return false;
+      this.ctx.storage.sql.exec(
+        "INSERT INTO queued_starts (session_id, turn_id, input, box_disk_mib, created_at) VALUES (?, ?, ?, ?, ?)",
+        sessionId,
+        turnId,
+        JSON.stringify(queued),
+        queued.box.boxDiskMib,
+        now,
+      );
+      return true;
+    });
+    if (!inserted) return { kind: "NotFound" };
     const { hosts, usages } = admitted;
     await this.offerHeld(tenantId, null, { reads: { hosts, usages, held: this.heldBoxes() }, refused: new Set() });
     const placed = this.turnRow(turnId);
@@ -3223,7 +3243,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     );
   }
 
-  private insertStart(session: SessionRow, turnId: string, start: AdmittedStart, record: () => void): TurnRow {
+  private insertStart(
+    session: SessionRow,
+    turnId: string,
+    start: AdmittedStart,
+    record?: (sessionId: string) => void,
+  ): TurnRow {
     const { input, tags } = start;
     this.insertNamedSession(session);
     if (input.start.spineItem !== undefined) {
@@ -3253,7 +3278,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
         input.startedBy.turnId,
       );
     }
-    record();
+    if (input.startedBy.kind === "Trigger") {
+      this.ctx.storage.sql.exec(
+        "INSERT INTO session_trigger_origins (session_id, trigger_id, delivery_id) VALUES (?, ?, ?)",
+        session.session_id,
+        input.startedBy.triggerId,
+        input.startedBy.deliveryId,
+      );
+    }
+    record?.(session.session_id);
     return this.newTurn(
       session,
       session.host_id,
@@ -4322,7 +4355,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private listQueued(tenantId: string, filter: SessionFilter, keyset: [number, string] | []): Session[] {
-    if (filter.hostId !== undefined || filter.triggerId !== undefined) return [];
+    if (filter.hostId !== undefined) return [];
     if (filter.state !== undefined && filter.state !== "Queued") return [];
     return this.ctx.storage.sql
       .exec<{ session_id: string }>(
@@ -4331,10 +4364,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
             (SELECT MAX(created_at) FROM queued_start_sends WHERE session_id = q.session_id), q.created_at) <= ?1)
         AND NOT EXISTS (SELECT 1 FROM json_each(?2) AS wanted
           WHERE wanted.value NOT IN (SELECT value FROM json_each(q.input, '$.tags')))
-        ${keyset.length === 0 ? "" : "AND (q.created_at, q.session_id) > (?4, ?5)"}
-        ORDER BY q.created_at, q.session_id LIMIT ?3`,
+        AND (?3 IS NULL OR json_extract(q.input, '$.input.startedBy.triggerId') = ?3)
+        ${keyset.length === 0 ? "" : "AND (q.created_at, q.session_id) > (?5, ?6)"}
+        ORDER BY q.created_at, q.session_id LIMIT ?4`,
         filter.lastTurnBefore ?? null,
         JSON.stringify(filter.tags ?? []),
+        filter.triggerId ?? null,
         filter.limit,
         ...keyset,
       )
