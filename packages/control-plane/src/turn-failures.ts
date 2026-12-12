@@ -25,8 +25,7 @@ const NON_TRANSIENT_FAILURE_CODES: Partial<Record<TurnFailureReason, ProblemCode
   GuestFrameTooLarge: "InvalidRequest",
 };
 
-export const isNonTransientTurnFailure = (reason: TurnFailureReason, nonTransient?: boolean): boolean =>
-  nonTransient ?? NON_TRANSIENT_FAILURE_CODES[reason] !== undefined;
+export const advancesStreak = (reason: TurnFailureReason): boolean => NON_TRANSIENT_FAILURE_CODES[reason] !== undefined;
 
 export const nonTransientPauseMessage = (reason: TurnFailureReason, turnId: string, detail: string): string =>
   boundedTo(

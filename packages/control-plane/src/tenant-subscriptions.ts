@@ -32,12 +32,9 @@ import {
   type Session,
   TenantSessions,
   type TurnRow,
+  type TurnSettled,
 } from "./tenant-sessions.ts";
-import {
-  isNonTransientTurnFailure,
-  nonTransientPauseMessage,
-  REPEATED_NON_TRANSIENT_FAILURE_LIMIT,
-} from "./turn-failures.ts";
+import { nonTransientPauseMessage, REPEATED_NON_TRANSIENT_FAILURE_LIMIT } from "./turn-failures.ts";
 
 export type Subscription = z.infer<typeof SubscriptionSchema>;
 type SubscriptionCreate = z.infer<typeof CreateSubscriptionInputSchema>["subscription"];
@@ -347,10 +344,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
   protected override appendEvent(event: NewTenantEvent, now: number): number {
     const eventId = super.appendEvent(event, now);
     if (!("sessionId" in event)) return eventId;
-    if (event.event === "TurnCompleted" || event.event === "TurnFailed") {
-      this.sessionTurnSettled(event, now);
-      this.deliveryEnded(event, now);
-    }
+    if (event.event === "TurnCompleted" || event.event === "TurnFailed") this.deliveryEnded(event, now);
     if (event.event === "SessionArchived" || event.event === "SessionFailed") {
       const ended = event.event;
       for (const row of this.openSubscriptions(event.sessionId)) this.end(row, ended, now);
@@ -738,10 +732,12 @@ export abstract class TenantSubscriptions extends TenantSessions {
     );
   }
 
-  private sessionTurnSettled(
-    event: Extract<NewTenantEvent, { event: "TurnCompleted" | "TurnFailed" }>,
-    now: number,
-  ): void {
+  protected override turnSettled(settled: TurnSettled, now: number): void {
+    super.turnSettled(settled, now);
+    this.sessionTurnSettled(settled, now);
+  }
+
+  private sessionTurnSettled(settled: TurnSettled, now: number): void {
     const db = durableDb(this.ctx.storage, tenantSchema);
     const active = db
       .select({ subscriptionId: tenantSchema.subscriptions.subscriptionId })
@@ -750,11 +746,11 @@ export abstract class TenantSubscriptions extends TenantSessions {
         tenantSchema.subscriptionActives,
         eq(tenantSchema.subscriptionActives.subscriptionId, tenantSchema.subscriptions.subscriptionId),
       )
-      .where(eq(tenantSchema.subscriptions.sessionId, event.sessionId))
+      .where(eq(tenantSchema.subscriptions.sessionId, settled.sessionId))
       .all();
     if (active.length === 0) return;
     const subscriptionIds = active.map(({ subscriptionId }) => subscriptionId);
-    if (event.event === "TurnCompleted" || !isNonTransientTurnFailure(event.reason, event.nonTransient)) {
+    if (settled.kind === "Completed" || !settled.advancesStreak) {
       db.delete(tenantSchema.subscriptionSessionFailures)
         .where(inArray(tenantSchema.subscriptionSessionFailures.subscriptionId, subscriptionIds))
         .run();
@@ -769,7 +765,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
         .from(tenantSchema.subscriptionSessionFailures)
         .where(eq(tenantSchema.subscriptionSessionFailures.subscriptionId, subscriptionId))
         .get();
-      const failureCount = previous?.reason === event.reason ? previous.failureCount + 1 : 1;
+      const failureCount = previous?.reason === settled.reason ? previous.failureCount + 1 : 1;
       if (failureCount >= REPEATED_NON_TRANSIENT_FAILURE_LIMIT) {
         db.delete(tenantSchema.subscriptionSessionFailures)
           .where(eq(tenantSchema.subscriptionSessionFailures.subscriptionId, subscriptionId))
@@ -778,17 +774,17 @@ export abstract class TenantSubscriptions extends TenantSessions {
         if (row !== null && row.state === "Active") {
           this.pause(
             row,
-            { kind: "ByRequest", message: nonTransientPauseMessage(event.reason, event.turnId, event.detail) },
+            { kind: "ByRequest", message: nonTransientPauseMessage(settled.reason, settled.turnId, settled.detail) },
             now,
           );
         }
         continue;
       }
       db.insert(tenantSchema.subscriptionSessionFailures)
-        .values({ subscriptionId, reason: event.reason, failureCount, updatedAt: now })
+        .values({ subscriptionId, reason: settled.reason, failureCount, updatedAt: now })
         .onConflictDoUpdate({
           target: tenantSchema.subscriptionSessionFailures.subscriptionId,
-          set: { reason: event.reason, failureCount, updatedAt: now },
+          set: { reason: settled.reason, failureCount, updatedAt: now },
         })
         .run();
     }

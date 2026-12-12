@@ -991,16 +991,6 @@ export const triggerScheduleDues = sqliteTable(
   (table) => [index("trigger_schedule_dues_due").on(table.dueAt)],
 );
 
-export const triggerScheduleFailurePauses = sqliteTable("trigger_schedule_failure_pauses", {
-  triggerId: text("trigger_id")
-    .primaryKey()
-    .references((): AnySQLiteColumn => triggerSchedulePauses.triggerId, { onDelete: "cascade" }),
-  reason: text("reason").notNull(),
-  turnId: text("turn_id")
-    .notNull()
-    .references((): AnySQLiteColumn => turns.turnId, { onDelete: "cascade" }),
-});
-
 export const triggerScheduleFailures = sqliteTable("trigger_schedule_failures", {
   triggerId: text("trigger_id")
     .primaryKey()

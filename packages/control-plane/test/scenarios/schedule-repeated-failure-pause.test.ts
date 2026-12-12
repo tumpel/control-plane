@@ -55,6 +55,11 @@ const appOnlyPersona = async (world: World, name: string): Promise<string> => {
   return PersonaSchema.parse(await personaResponse.json()).personaId;
 };
 
+const scheduleState = async (world: World, triggerId: string): Promise<string> => {
+  const read = TriggerSchema.parse(await (await world.fetch(world.owner, "GET", `/v1/triggers/${triggerId}`)).json());
+  return ScheduleTriggerSourceSchema.parse(read.source).state.kind;
+};
+
 const createSchedule = async (world: World, body: Record<string, unknown>): Promise<Trigger> => {
   const response = await world.fetch(world.owner, "POST", "/v1/triggers", JSON.stringify(body));
   assert.equal(response.status, 200, await response.clone().text());
@@ -189,18 +194,6 @@ test("repeated RepositoryTokenRefused on scheduled turns pauses the subscription
   PausedScheduleSchema.parse(ScheduleTriggerSourceSchema.parse(pausedTrigger.source).state);
   assert.equal(world.tenantStorage(TENANT_ID).alarmAt, null);
 
-  const pauseRows = world
-    .tenantSql()
-    .exec<{ reason: string; turn_id: string }>(
-      "SELECT reason, turn_id FROM trigger_schedule_failure_pauses WHERE trigger_id = ?",
-      trigger.triggerId,
-    )
-    .toArray();
-  assert.deepEqual(
-    pauseRows.map((row) => ({ reason: row.reason, turn_id: row.turn_id })),
-    [{ reason: "RepositoryTokenRefused", turn_id: afterSecondSession.lastTurnId }],
-  );
-
   const pausedEvents = EventPageSchema.parse(
     await (
       await world.fetch(
@@ -250,13 +243,6 @@ test("repeated RepositoryTokenRefused on scheduled turns pauses the subscription
   assert.equal(resumedTriggerResponse.status, 200, await resumedTriggerResponse.clone().text());
   const resumedTrigger = TriggerSchema.parse(await resumedTriggerResponse.json());
   const nextDue = ArmedScheduleSchema.parse(ScheduleTriggerSourceSchema.parse(resumedTrigger.source).state).nextRunAt;
-  assert.deepEqual(
-    world
-      .tenantSql()
-      .exec("SELECT trigger_id FROM trigger_schedule_failure_pauses WHERE trigger_id = ?", trigger.triggerId)
-      .toArray(),
-    [],
-  );
 
   await world.tick(Date.parse(nextDue) - Date.now());
   await host.beats();
@@ -321,14 +307,6 @@ test("targeted schedule failures advance only their own trigger streak", async (
     await world.tick(Date.parse(nextRunAt) - Date.now());
     assert.equal(await world.alarmStep(TENANT_ID), true);
   };
-  const failureCount = (triggerId: string): number =>
-    world
-      .tenantSql()
-      .exec<{ failure_count: number }>(
-        "SELECT failure_count FROM trigger_schedule_failures WHERE trigger_id = ?",
-        triggerId,
-      )
-      .toArray()[0]?.failure_count ?? 0;
 
   world.github.answerInstallationToken = () => ({ status: 422, body: { message: ACCESS_DENIED_422 } });
   const manual = await world.sendTurn(session.sessionId, "manual check");
@@ -336,30 +314,83 @@ test("targeted schedule failures advance only their own trigger streak", async (
   const manualTurn = await world.turn(manual.turnId);
   assert.equal(manualTurn.state, "Failed");
   assert.equal(manualTurn.state === "Failed" ? manualTurn.reason : null, "RepositoryTokenRefused");
-  assert.equal(failureCount(first.triggerId), 0);
-  assert.equal(failureCount(second.triggerId), 0);
 
   await fireNext(first);
-  assert.equal(failureCount(first.triggerId), 1);
-  assert.equal(failureCount(second.triggerId), 0);
+  assert.equal(await scheduleState(world, first.triggerId), "Armed");
+  assert.equal(await scheduleState(world, second.triggerId), "Armed");
 
   await fireNext(first);
-  const paused = TriggerSchema.parse(
-    await (await world.fetch(world.owner, "GET", `/v1/triggers/${first.triggerId}`)).json(),
-  );
-  PausedScheduleSchema.parse(ScheduleTriggerSourceSchema.parse(paused.source).state);
-  const stillArmed = TriggerSchema.parse(
-    await (await world.fetch(world.owner, "GET", `/v1/triggers/${second.triggerId}`)).json(),
-  );
-  ArmedScheduleSchema.parse(ScheduleTriggerSourceSchema.parse(stillArmed.source).state);
-  assert.equal(failureCount(second.triggerId), 0);
+  assert.equal(await scheduleState(world, first.triggerId), "Paused");
+  assert.equal(await scheduleState(world, second.triggerId), "Armed");
 
   await fireNext(second);
-  assert.equal(failureCount(second.triggerId), 1);
-  const afterOwnFailure = TriggerSchema.parse(
-    await (await world.fetch(world.owner, "GET", `/v1/triggers/${second.triggerId}`)).json(),
+  assert.equal(await scheduleState(world, second.triggerId), "Armed");
+});
+
+test("a scheduled prompt folded under a failing manual head advances its schedule streak", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  await installApp(world.db, TENANT_ID, "acme");
+  const host = await world.hostOnline("host-1");
+  const personaId = await appOnlyPersona(world, "folding-supervisor");
+
+  const startedResponse = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/sessions",
+    JSON.stringify({
+      personaId,
+      repository: "https://github.com/acme/app",
+      model: "opus",
+      prompt: "start supervision",
+      boxRetention: "Warm",
+    }),
   );
-  ArmedScheduleSchema.parse(ScheduleTriggerSourceSchema.parse(afterOwnFailure.source).state);
+  assert.equal(startedResponse.status, 200, await startedResponse.clone().text());
+  const { session } = StartedSessionSchema.parse(await startedResponse.json());
+  const initialOffer = host.takeOffer();
+  await host.claims(initialOffer);
+  await host.finishes(initialOffer);
+
+  const trigger = await createSchedule(world, {
+    name: "folded-heartbeat",
+    source: { kind: "Schedule", when: { kind: "Cron", expression: "*/15 * * * *", timeZone: "UTC" } },
+    personaId,
+    model: "opus",
+    prompt: "scheduled check",
+    sessionId: session.sessionId,
+  });
+
+  const foldedFailure = async (): Promise<void> => {
+    world.github.answerInstallationToken = null;
+    await world.sendTurn(session.sessionId, "hold the session");
+    const running = await host.next("TurnOffer");
+    await host.claims(running);
+    world.github.answerInstallationToken = () => ({ status: 422, body: { message: ACCESS_DENIED_422 } });
+    const manual = await world.sendTurn(session.sessionId, "manual check");
+    const current = TriggerSchema.parse(
+      await (await world.fetch(world.owner, "GET", `/v1/triggers/${trigger.triggerId}`)).json(),
+    );
+    const nextRunAt = ArmedScheduleSchema.parse(ScheduleTriggerSourceSchema.parse(current.source).state).nextRunAt;
+    await world.tick(Date.parse(nextRunAt) - Date.now());
+    await host.beats();
+    while (host.holds("SnapshotRequest")) host.take("SnapshotRequest");
+    assert.equal(await world.alarmStep(TENANT_ID), true);
+    const scheduledTurnId = (await world.session(session.sessionId)).lastTurnId;
+    assert.notEqual(scheduledTurnId, manual.turnId);
+    await host.finishes(running);
+    await world.settle();
+    const head = await world.turn(manual.turnId);
+    assert.equal(head.state === "Failed" ? head.reason : null, "RepositoryTokenRefused");
+    const folded = await world.turn(scheduledTurnId);
+    assert.match(folded.state === "Failed" ? folded.detail : "", new RegExp(`folded into turn ${manual.turnId}`));
+  };
+
+  await foldedFailure();
+  assert.equal(await scheduleState(world, trigger.triggerId), "Armed");
+
+  await foldedFailure();
+  assert.equal(await scheduleState(world, trigger.triggerId), "Paused");
 });
 
 test("repeated RepositoryTokenRefused on an untargeted Cron schedule pauses the trigger with that reason", async (t) => {
@@ -484,12 +515,11 @@ test("transient failures, cancellation and success reset consecutive failure str
 
   world.github.answerInstallationToken = () => ({ status: 503, body: { message: "Service Unavailable" } });
   await fireNext();
-  assert.equal((await world.subscription(subscription.subscriptionId)).state, "Active");
-  assert.deepEqual(world.tenantSql().exec("SELECT trigger_id FROM trigger_schedule_failures").toArray(), []);
-  assert.deepEqual(world.tenantSql().exec("SELECT subscription_id FROM subscription_session_failures").toArray(), []);
 
   world.github.answerInstallationToken = () => ({ status: 422, body: { message: ACCESS_DENIED_422 } });
   await fireNext();
+  assert.equal((await world.subscription(subscription.subscriptionId)).state, "Active");
+  assert.equal(await scheduleState(world, trigger.triggerId), "Armed");
   world.github.answerInstallationToken = null;
   await world.sendTurn(session.sessionId, "hold the session");
   const runningOffer = await host.next("TurnOffer");
@@ -499,8 +529,6 @@ test("transient failures, cancellation and success reset consecutive failure str
   const cancelledResponse = await world.fetch(world.owner, "POST", `/v1/turns/${waiting.lastTurnId}/cancel`);
   assert.equal(cancelledResponse.status, 200, await cancelledResponse.clone().text());
   assert.equal(TurnSchema.parse(await cancelledResponse.json()).state, "Failed");
-  assert.deepEqual(world.tenantSql().exec("SELECT trigger_id FROM trigger_schedule_failures").toArray(), []);
-  assert.deepEqual(world.tenantSql().exec("SELECT subscription_id FROM subscription_session_failures").toArray(), []);
   await host.finishes(runningOffer);
 
   world.github.answerInstallationToken = () => ({ status: 422, body: { message: ACCESS_DENIED_422 } });

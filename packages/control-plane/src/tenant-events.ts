@@ -11,12 +11,7 @@ import { storedEvent } from "./bounded-detail.ts";
 type TenantEvent = z.infer<typeof TenantEventSchema>;
 
 type Envelope = "eventId" | "tenantId" | "createdAt";
-type NewTenantEventBase = TenantEvent extends infer E ? (E extends TenantEvent ? Omit<E, Envelope> : never) : never;
-export type NewTenantEvent = NewTenantEventBase extends infer E
-  ? E extends { event: "TurnFailed" }
-    ? E & { nonTransient?: boolean }
-    : E
-  : never;
+export type NewTenantEvent = TenantEvent extends infer E ? (E extends TenantEvent ? Omit<E, Envelope> : never) : never;
 export type ListEventsInput = z.infer<typeof ListEventsInputSchema>;
 export type Listed = z.infer<typeof ListEventsResultSchema>["listed"];
 type EventCursor = z.infer<typeof FollowEventsResultSchema>;
@@ -25,15 +20,10 @@ export const EVENT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 export const PAGE_SIZE = 100;
 
 export const appendEvent = (sql: SqlStorage, event: NewTenantEvent, now: number): number => {
-  let payload = event;
-  if (payload.event === "TurnFailed") {
-    const { nonTransient: _, ...publicEvent } = payload;
-    payload = publicEvent;
-  }
   const [row] = sql
     .exec<{ event_id: number }>(
       "INSERT INTO events (payload, created_at) VALUES (?, ?) RETURNING event_id",
-      JSON.stringify(payload),
+      JSON.stringify(event),
       now,
     )
     .toArray();
