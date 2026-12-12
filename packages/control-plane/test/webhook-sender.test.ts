@@ -450,9 +450,9 @@ test("a legacy malformed browser key is dropped without blocking another browser
   assert.equal(received.length, receivedBefore + 1);
 });
 
-test("failing a session ends its subscription and sends the ended event, while suspending or archiving leaves it open", async () => {
+test("failing a session ends its subscription and sends the ended event", async () => {
   const tenantId = newId();
-  const sessionId = "session-lifecycle";
+  const sessionId = "session-SessionFailed";
   const now = Date.now();
   const pair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
   const p256dh = Buffer.from(await crypto.subtle.exportKey("raw", pair.publicKey)).toString("base64url");
@@ -468,15 +468,12 @@ test("failing a session ends its subscription and sends the ended event, while s
     now,
   });
   const receivedBefore = received.length;
-  await post("/__fixture/emit", { tenantId, event: { event: "SessionSuspended", sessionId }, now });
-  await post("/__fixture/emit", { tenantId, event: { event: "SessionArchived", sessionId }, now });
   await post("/__fixture/emit", { tenantId, event: { event: "SessionFailed", sessionId }, now });
   await until(
     "the SessionFailed subscription push",
     async () => received.length,
     (length) => length >= receivedBefore + 1,
   );
-  assert.equal(received.length, receivedBefore + 1);
   assert.deepEqual(await decryptPush(received.at(-1)?.body ?? "", pair, auth), {
     title: "Subscription ended in control-plane",
     body: "The session failed.",

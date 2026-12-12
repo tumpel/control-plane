@@ -44,6 +44,7 @@
     "GITHUB_API_ORIGIN": "https://api.github.com",
     "GITHUB_WEB_ORIGIN": "https://github.com",
     "OPENROUTER_ORIGIN": "https://openrouter.ai",
+    "MISTRAL_CONSOLE_ORIGIN": "https://console.mistral.ai",
     "TUMPEL_LIMITS": {
       "defaultTier": "Configured",
       "freeTenantsPerAccount": 1,
@@ -146,6 +147,7 @@
         "GITHUB_API_ORIGIN": "https://api.github.com",
         "GITHUB_WEB_ORIGIN": "https://github.com",
         "OPENROUTER_ORIGIN": "https://openrouter.ai",
+        "MISTRAL_CONSOLE_ORIGIN": "https://console.mistral.ai",
         "TUMPEL_LIMITS": {
           "defaultTier": "Configured",
           "freeTenantsPerAccount": 1,
