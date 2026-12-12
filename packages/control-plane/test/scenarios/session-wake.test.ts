@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { SessionSchema, TriggerSchema, TurnSchema } from "@tumpel/schemas";
 import { newId } from "../../src/id.ts";
 import { INSTALLATION_ID, installApp } from "./harness/github.ts";
-import { SETTINGS, TENANT_ID, World } from "./harness/world.ts";
+import { type Host, SETTINGS, TENANT_ID, World } from "./harness/world.ts";
 import { mcpPersona } from "./signal-fixtures.ts";
 import { statusTrigger } from "./trigger-fixtures.ts";
 
@@ -33,10 +33,8 @@ const deliverStatus = (world: World, state: string, deliveryId = newId()): Promi
   });
 };
 
-const suspendSession = (world: World, sessionId: string): void => {
-  world
-    .tenantSql()
-    .exec("UPDATE sessions SET state = 'Suspended', updated_at = ? WHERE session_id = ?", Date.now(), sessionId);
+const suspendSession = async (host: Host, offer: { sessionId: string; boxId: string }): Promise<void> => {
+  await host.says({ type: "BoxSuspended", sessionId: offer.sessionId, boxId: offer.boxId, diskBytes: 4_294_967_296 });
 };
 
 test("Turns_send wakes a Suspended session on the host holding its retained disk without touching object storage", async (t) => {
@@ -50,7 +48,7 @@ test("Turns_send wakes a Suspended session on the host holding its retained disk
   assert.equal((await world.session(session.sessionId)).state, "Idle");
 
   const host2 = await world.hostOnline("host-2");
-  suspendSession(world, session.sessionId);
+  await suspendSession(host1, first);
   const suspended = await world.fetch(world.owner, "GET", `/v1/sessions/${session.sessionId}`);
   assert.equal(suspended.status, 200);
   assert.equal(SessionSchema.parse(await suspended.json()).state, "Suspended");
@@ -192,7 +190,7 @@ test("a subscription wakes a Suspended session on the host holding its retained 
   assert.equal(crewOffer.sessionId, crew.sessionId);
   await crewHost.claims(crewOffer);
 
-  suspendSession(world, foreman.sessionId);
+  await suspendSession(host1, first);
   assert.equal((await world.session(foreman.sessionId)).state, "Suspended");
   assert.equal((await world.subscription(subscription.subscriptionId)).state, "Active");
 
@@ -321,7 +319,7 @@ test("a targeted trigger wakes a Suspended session on the host holding its retai
   const trigger = TriggerSchema.parse(await created.json());
 
   const host2 = await world.hostOnline("host-2");
-  suspendSession(world, foreman.sessionId);
+  await suspendSession(host1, first);
   assert.equal((await world.session(foreman.sessionId)).state, "Suspended");
 
   assert.equal((await deliverStatus(world, "success")).status, 204);
