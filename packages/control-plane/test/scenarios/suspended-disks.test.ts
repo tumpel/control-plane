@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ChannelProtocol, ProblemSchema, SessionSchema } from "@tumpel/schemas";
+import { ChannelProtocol, SessionSchema, TurnSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { request } from "./harness/server.ts";
 import { type Host, TENANT_ID, World } from "./harness/world.ts";
@@ -275,7 +275,7 @@ test("a deletion backlog over 100 keys drains in bounded batches within the SQL 
   assert.equal(maxParams, 100);
 });
 
-test("archiving an Idle session refuses a concurrent turn sent while awaiting BoxDiscard", async (t) => {
+test("archiving an Idle session wakes a concurrent turn on a fresh box while awaiting BoxDiscard", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await currentHost(world);
@@ -308,19 +308,25 @@ test("archiving an Idle session refuses a concurrent turn sent while awaiting Bo
     headers,
     body: JSON.stringify({ prompt: "turn racing archive" }),
   });
-  assert.equal(sent.status, 409, await sent.clone().text());
-  assert.equal(ProblemSchema.parse(await sent.json()).code, "SessionArchived");
+  assert.equal(sent.status, 200, await sent.clone().text());
+  const woken = TurnSchema.parse(await sent.json());
+  assert.notEqual(woken.boxId, boxId);
 
   release.resolve();
   const archived = await archiving;
   await world.settle();
   assert.equal(archived.status, 200, await archived.clone().text());
-  assert.equal(SessionSchema.parse(await archived.json()).state, "Archived");
   assert.deepEqual(host.take("BoxDiscard"), { type: "BoxDiscard", sessionId, boxId });
-  assert.equal(host.received("TurnOffer").length, 0);
+  assert.deepEqual(
+    host.received("TurnOffer").map((offer) => offer.boxId),
+    [woken.boxId],
+  );
 
-  await host.says({ type: "BoxSuspended", sessionId, boxId, diskBytes: 4_294_967_296 });
-  assert.equal((await readSession(world, sessionId)).state, "Archived");
+  await assert.rejects(
+    host.says({ type: "BoxSuspended", sessionId, boxId, diskBytes: 4_294_967_296 }),
+    /not its current box on that host/,
+  );
+  assert.notEqual((await readSession(world, sessionId)).state, "Suspended");
   assert.deepEqual(
     world.tenantSql().exec("SELECT * FROM suspended_disks WHERE session_id = ?", sessionId).toArray(),
     [],
