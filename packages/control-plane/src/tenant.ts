@@ -33,6 +33,8 @@ import {
   sendReady,
 } from "./event-sockets.ts";
 import { type GitHubUser, parseJson, REPOSITORY_TOKEN } from "./github.ts";
+import type { HarnessCatalogEntry } from "./harness-catalog.ts";
+import type { Outcome } from "./hosts.ts";
 import { newId } from "./id.ts";
 import type { Env } from "./index";
 import { type LegacyMember, legacyMembers, type PlaintextRow } from "./legacy-secrets.ts";
@@ -63,7 +65,7 @@ import {
   storedKeys,
   type UnreadableSecretSet,
 } from "./secret-members.ts";
-import { type SessionArchiveMessage, sendArchives } from "./session-archive.ts";
+import type { SnapshotDeletionMessage } from "./session-archive.ts";
 import { checkStart, refusalCode, sendFailure, startRefusal, stranded, unplaced } from "./sessions.ts";
 import {
   recordSupervisorUpdate,
@@ -268,6 +270,7 @@ export class Tenant extends TenantRecallWebhooks {
       await this.holdDataKey();
       await this.sealPlaintext();
       await this.openMeter();
+      await this.armAlarm();
     });
   }
 
@@ -275,31 +278,33 @@ export class Tenant extends TenantRecallWebhooks {
     await this.opened;
     const tenantId = this.tenantName();
     const now = Date.now();
-    const resent = await this.resendDue(tenantId, now);
-    await this.fireSchedules(tenantId, now, (trigger) =>
-      checkStart({
-        personaId: trigger.personaId,
-        pins: this.listPins(),
-        union: this.#readPersonaSecretKeys({ tenantId, personaId: trigger.personaId }),
-        model: trigger.model,
-        operation: "triggers.fire",
-        now,
-      }),
-    );
+    await this.resendDue(tenantId, now);
     const storage = this.ctx.storage;
+    await this.fireDueSchedules(tenantId, now, (trigger) => this.checkTriggerStart(tenantId, trigger, now));
     const cleanupAt = await this.cleanup.dueAt(storage);
     if (cleanupAt !== null && cleanupAt <= now) {
       await armTenantAlarm(storage, null);
       await this.cleanup.step(this.ctx, this.env.STORE, tenantId, now);
     }
-    await this.armAlarm();
-    if (resent) await this.finish();
+    await this.finish();
+    if (!(await this.flushSnapshotDeletions(tenantId, now))) await this.armAlarm();
   }
 
-  private async resendDue(tenantId: string, now: number): Promise<boolean> {
+  private checkTriggerStart(tenantId: string, trigger: Trigger, now: number): Outcome<HarnessCatalogEntry> {
+    return checkStart({
+      personaId: trigger.personaId,
+      pins: this.listPins(),
+      union: this.#readPersonaSecretKeys({ tenantId, personaId: trigger.personaId }),
+      model: trigger.model,
+      operation: "triggers.fire",
+      now,
+    });
+  }
+
+  private async resendDue(tenantId: string, now: number): Promise<void> {
     const storage = this.ctx.storage;
     const due = dueResends(storage, new Date(now).toISOString());
-    if (due.length === 0) return false;
+    if (due.length === 0) return;
     let hosts: Promise<TenantInput<"sendTurn">["hosts"]> | undefined;
     for (const resend of due) {
       if (pendingResend(storage, resend.turnId) === undefined) continue;
@@ -309,7 +314,6 @@ export class Tenant extends TenantRecallWebhooks {
         .then((records) => this.resend(tenantId, resend, records, now))
         .finally(() => takeResend(storage, resend.turnId));
     }
-    return true;
   }
 
   private async resend(
@@ -541,10 +545,9 @@ export class Tenant extends TenantRecallWebhooks {
     return response;
   }
 
-  async archiveStopped(message: SessionArchiveMessage): Promise<void> {
+  async deleteSnapshot({ storageKey }: SnapshotDeletionMessage): Promise<void> {
     await this.opened;
-    await this.archiveStoppedSession(message, Date.now());
-    await this.finish();
+    await this.deleteSnapshotObjects(storageKey);
   }
 
   private async finish(): Promise<void> {
@@ -553,8 +556,6 @@ export class Tenant extends TenantRecallWebhooks {
     this.wakeEvents();
     this.wakeWebhooks();
     this.ctx.waitUntil(this.deliverPushes(tenantId));
-    const stopped = this.stoppedSessions.splice(0).map((session) => ({ tenantId, ...session }));
-    await sendArchives(this.env.SESSION_ARCHIVE, stopped);
   }
 
   private tenantName(): string {
@@ -677,6 +678,12 @@ export class Tenant extends TenantRecallWebhooks {
       settled: await this.openRouterCallback(openRouterAuthorizationId, callback, now),
     }),
     openRouterSecretSets: () => ({ names: this.openRouterSecretSets() }),
+    startMistralSignIn: async ({ tenantId, principalId, input, now }) => ({
+      started: await this.startMistralSignIn(tenantId, principalId, input, now),
+    }),
+    getMistralSignIn: async ({ tenantId, principalId, mistralSignInId, now }) => ({
+      read: await this.getMistralSignIn(tenantId, principalId, mistralSignInId, now),
+    }),
     startClaudeSetup: async ({ tenantId, input, now }) => ({
       started: await this.startClaudeSetup(tenantId, input, now),
     }),
@@ -780,16 +787,7 @@ export class Tenant extends TenantRecallWebhooks {
       return { deleted };
     },
     triggerFired: async (input) => ({
-      fired: await this.triggerFired(input, (trigger) =>
-        checkStart({
-          personaId: trigger.personaId,
-          pins: this.listPins(),
-          union: this.#readPersonaSecretKeys({ tenantId: input.tenantId, personaId: trigger.personaId }),
-          model: trigger.model,
-          operation: "triggers.fire",
-          now: input.now,
-        }),
-      ),
+      fired: await this.triggerFired(input, (trigger) => this.checkTriggerStart(input.tenantId, trigger, input.now)),
     }),
     recallDelivered: async (input) => ({ accepted: await this.recallDelivered(input) }),
     completeSubscription: ({ tenantId, subscriptionId, now }) => ({

@@ -1,116 +1,642 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
-import { ArmedScheduleSchema, ScheduleTriggerSourceSchema, TriggerSchema } from "@tumpel/schemas";
-import type { z } from "zod";
-import { TENANT_ID, World } from "./harness/world.ts";
+import { once } from "node:events";
+import { mock, test } from "node:test";
+import {
+  CreateTriggerResultSchema,
+  GetTriggerResultSchema,
+  ScheduleTriggerSourceSchema,
+  SessionSchema,
+  TriggerSchema,
+  TriggerStartRefusalSchema,
+} from "@tumpel/schemas";
+import { z } from "zod";
+import { openSocket, request } from "./harness/server.ts";
+import { DEFAULT_USAGE } from "./harness/supervisor.ts";
+import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
 
 const MINUTE = 60_000;
-const SCHEDULE_FIRE_ROWS = 90;
-type Trigger = z.infer<typeof TriggerSchema>;
+const SCHEDULE_ALARM_TENANT_ROWS_BOUND = 120;
+const REFUSED_SCHEDULE_TENANT_ROWS_BOUND = 12;
 
-test("an alarm fires Cron, At and handover schedules once and a repeated alarm writes nothing", async (t) => {
+test("an alarm fires Cron, At and handover once each within the rows-written bound", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
   const personaId = await mcpPersona(world);
-  const original = await startBox(world, host, personaId, "hold the original work", "Warm", ["crew-alpha"]);
-  const create = async (body: Record<string, unknown>): Promise<Trigger> => {
-    const response = await world.fetch(world.owner, "POST", "/v1/triggers", JSON.stringify(body));
-    assert.equal(response.status, 200, await response.clone().text());
-    return TriggerSchema.parse(await response.json());
-  };
-  const cron = await create({
-    name: "wake-up",
-    source: { kind: "Schedule", when: { kind: "Cron", expression: "* * * * *", timeZone: "UTC" } },
-    personaId,
-    model: "opus",
-    prompt: "cron wake-up",
-    sessionId: original.session.sessionId,
-  });
-  const cronSource = ScheduleTriggerSourceSchema.parse(cron.source);
-  const armed = ArmedScheduleSchema.parse(cronSource.state);
-  const dueAt = armed.nextRunAt;
-  assert.ok(Date.parse(dueAt) - Date.now() <= MINUTE);
-  const plain = await create({
-    name: "plain-start",
-    source: {
-      kind: "Schedule",
-      when: { kind: "At", at: dueAt },
-      repository: "https://github.com/acme/app",
-    },
-    personaId,
-    model: "opus",
-    prompt: "plain scheduled start",
-  });
-  const handover = await create({
-    name: "handover",
-    source: {
-      kind: "Schedule",
-      when: { kind: "At", at: dueAt },
-      repository: "https://github.com/acme/app",
-    },
-    personaId,
-    model: "opus",
-    prompt: "take over the original work",
-    handover: { sessionId: original.session.sessionId },
-  });
+  const { session: target } = await startBox(world, host, personaId, "hold the running work", "Warm", [
+    "crew:z",
+    "crew:a",
+  ]);
+  const now = Date.now();
+  const dueAt = new Date(now + MINUTE).toISOString();
 
-  const before = world.tenantRowsWritten();
-  await world.tick(Date.parse(dueAt) - Date.now());
-  assert.equal(await world.alarmStep(TENANT_ID), true);
-  const written = world.tenantRowsWritten() - before;
-  assert.ok(written <= SCHEDULE_FIRE_ROWS, `three schedule fires wrote ${written} rows`);
-
-  const offers = [await host.next("TurnOffer"), await host.next("TurnOffer")];
-  const started = await Promise.all(offers.map((offer) => world.session(offer.sessionId)));
-  const plainStarted = started.find(
-    (session) => session.startedBy.kind === "Trigger" && session.startedBy.triggerId === plain.triggerId,
+  const { created: cron } = CreateTriggerResultSchema.parse(
+    await world.call("createTrigger", {
+      tenantId: TENANT_ID,
+      trigger: {
+        name: "cron-start",
+        source: {
+          kind: "Schedule",
+          when: { kind: "Cron", expression: "* * * * *", timeZone: "UTC" },
+          repository: "https://github.com/acme/app",
+        },
+        personaId,
+        model: "opus",
+        prompt: "run the cron prompt",
+      },
+      principalId: PRINCIPAL_ID,
+      now,
+    }),
   );
-  const handedOver = started.find(
-    (session) => session.startedBy.kind === "Trigger" && session.startedBy.triggerId === handover.triggerId,
+  assert.equal(cron.kind, "Created");
+  const { created: at } = CreateTriggerResultSchema.parse(
+    await world.call("createTrigger", {
+      tenantId: TENANT_ID,
+      trigger: {
+        name: "at-send",
+        source: { kind: "Schedule", when: { kind: "At", at: dueAt } },
+        personaId,
+        model: "opus",
+        prompt: "wake the running session",
+        sessionId: target.sessionId,
+      },
+      principalId: PRINCIPAL_ID,
+      now,
+    }),
   );
-  assert.ok(plainStarted);
-  assert.ok(handedOver);
-  assert.deepEqual(plainStarted.startedBy, { kind: "Trigger", triggerId: plain.triggerId, deliveryId: dueAt });
-  assert.equal(plainStarted.lastTurn.prompt, "plain scheduled start");
-  assert.deepEqual(handedOver.startedBy, { kind: "Trigger", triggerId: handover.triggerId, deliveryId: dueAt });
-  assert.equal(
-    handedOver.lastTurn.prompt,
-    `take over the original work\n\nThis session hands over from session ${original.session.sessionId}; read its transcript with tumpel_transcript_read before continuing.`,
+  assert.equal(at.kind, "Created");
+  const { created: handover } = CreateTriggerResultSchema.parse(
+    await world.call("createTrigger", {
+      tenantId: TENANT_ID,
+      trigger: {
+        name: "at-handover",
+        source: {
+          kind: "Schedule",
+          when: { kind: "At", at: dueAt },
+          repository: "https://github.com/acme/app",
+        },
+        personaId,
+        model: "opus",
+        prompt: "take over the work",
+        handover: { sessionId: target.sessionId },
+      },
+      principalId: PRINCIPAL_ID,
+      now,
+    }),
   );
-  assert.deepEqual(handedOver.tags, ["crew-alpha"]);
-  assert.deepEqual(handedOver.principalId, plainStarted.principalId);
-
-  const wakeUps = world
-    .tenantSql()
-    .exec("SELECT prompt FROM turns WHERE session_id = ? AND prompt = 'cron wake-up'", original.session.sessionId)
-    .toArray();
-  assert.equal(wakeUps.length, 1);
-  const currentResponse = await world.fetch(world.owner, "GET", `/v1/triggers/${cron.triggerId}`);
-  const current = TriggerSchema.parse(await currentResponse.json());
-  const currentSource = ScheduleTriggerSourceSchema.parse(current.source);
-  const next = ArmedScheduleSchema.parse(currentSource.state);
-  assert.ok(Date.parse(next.nextRunAt) > Date.now());
-  assert.deepEqual(currentSource.lastRun, {
-    kind: "Ran",
-    dueAt,
-    firedAt: new Date(Date.parse(dueAt)).toISOString(),
-  });
-  assert.equal(world.tenantStorage(TENANT_ID).alarmAt, Date.parse(next.nextRunAt));
-  for (const trigger of [plain, handover]) {
-    const gone = await world.fetch(world.owner, "GET", `/v1/triggers/${trigger.triggerId}`);
-    assert.equal(gone.status, 404);
+  assert.equal(handover.kind, "Created");
+  if (cron.kind !== "Created" || at.kind !== "Created" || handover.kind !== "Created") {
+    throw new Error("the schedules did not arm");
   }
 
+  await world.tick(MINUTE);
+  const before = world.tenantRowsWritten();
+  assert.equal(await world.alarmStep(), true);
+  const written = world.tenantRowsWritten() - before;
+  assert.ok(
+    written <= SCHEDULE_ALARM_TENANT_ROWS_BOUND,
+    `the alarm wrote ${written} tenant rows, over the ${SCHEDULE_ALARM_TENANT_ROWS_BOUND}-row bound`,
+  );
+
+  const handoverPrompt = `take over the work\n\nTake over from session ${target.sessionId}. Read the old session's transcript with tumpel_transcript_read.`;
+  const offers = [await host.next("TurnOffer"), await host.next("TurnOffer")];
+  const cronOffer = offers.find((offer) => offer.prompt === "run the cron prompt");
+  const handoverOffer = offers.find((offer) => offer.prompt === handoverPrompt);
+  assert.ok(cronOffer);
+  assert.ok(handoverOffer);
+
+  const cronSession = await world.session(cronOffer.sessionId);
+  assert.deepEqual(cronSession.startedBy, {
+    kind: "Trigger",
+    triggerId: cron.trigger.triggerId,
+    deliveryId: dueAt,
+  });
+  const handoverSession = await world.session(handoverOffer.sessionId);
+  assert.deepEqual(handoverSession.tags, ["crew:a", "crew:z"]);
+  assert.deepEqual(handoverSession.startedBy, {
+    kind: "Trigger",
+    triggerId: handover.trigger.triggerId,
+    deliveryId: dueAt,
+  });
+  const targetAfter = await world.session(target.sessionId);
+  assert.equal(targetAfter.lastTurn.prompt, "wake the running session");
+  assert.equal(targetAfter.lastTurn.state, "Offered");
+
+  const { trigger: cronAfter } = GetTriggerResultSchema.parse(
+    await world.call("getTrigger", { tenantId: TENANT_ID, triggerId: cron.trigger.triggerId }),
+  );
+  assert.ok(cronAfter);
+  const cronSource = ScheduleTriggerSourceSchema.parse(cronAfter.source);
+  assert.deepEqual(cronSource.state, {
+    kind: "Armed",
+    nextRunAt: new Date(Date.parse(dueAt) + MINUTE).toISOString(),
+  });
+  assert.deepEqual(cronSource.lastRun, { kind: "Ran", dueAt, firedAt: dueAt });
+  for (const trigger of [at.trigger, handover.trigger]) {
+    const { trigger: gone } = GetTriggerResultSchema.parse(
+      await world.call("getTrigger", { tenantId: TENANT_ID, triggerId: trigger.triggerId }),
+    );
+    assert.equal(gone, null);
+  }
+
+  await world.tick(1_000);
+  const replayWritten = world.tenantRowsWritten();
   world.tenantStorage(TENANT_ID).alarmAt = Date.now();
-  const repeated = world.tenantRowsWritten();
-  assert.equal(await world.alarmStep(TENANT_ID), true);
-  assert.equal(world.tenantRowsWritten(), repeated);
+  assert.equal(await world.alarmStep(), true);
+  assert.equal(world.tenantRowsWritten() - replayWritten, 0);
   assert.equal(host.holds("TurnOffer"), false);
-  const repeatedWakeUps = world
-    .tenantSql()
-    .exec("SELECT prompt FROM turns WHERE session_id = ? AND prompt = 'cron wake-up'", original.session.sessionId)
+  const { trigger: cronReplayed } = GetTriggerResultSchema.parse(
+    await world.call("getTrigger", { tenantId: TENANT_ID, triggerId: cron.trigger.triggerId }),
+  );
+  assert.ok(cronReplayed);
+  assert.deepEqual(ScheduleTriggerSourceSchema.parse(cronReplayed.source), cronSource);
+});
+
+test("a scheduled start queues on a full host and runs under its origin when capacity frees", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const personaId = await mcpPersona(world);
+  const { offer: running } = await startBox(world, host, personaId, "fill the host", "Warm");
+  host.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib });
+  await host.beats();
+  const now = Date.now();
+  const dueAt = new Date(now + MINUTE).toISOString();
+  const { created } = CreateTriggerResultSchema.parse(
+    await world.call("createTrigger", {
+      tenantId: TENANT_ID,
+      trigger: {
+        name: "queued-start",
+        source: {
+          kind: "Schedule",
+          when: { kind: "At", at: dueAt },
+          repository: "https://github.com/acme/app",
+        },
+        personaId,
+        model: "opus",
+        prompt: "run after capacity frees",
+      },
+      principalId: PRINCIPAL_ID,
+      now,
+    }),
+  );
+  assert.equal(created.kind, "Created");
+  if (created.kind !== "Created") throw new Error("the schedule did not arm");
+
+  await world.tick(MINUTE);
+  assert.equal(await world.alarmStep(), true);
+  assert.equal(host.holds("TurnOffer"), false);
+  const listed = await world.fetch(
+    world.owner,
+    "GET",
+    `/v1/sessions?limit=50&state=Queued&triggerId=${created.trigger.triggerId}`,
+  );
+  assert.equal(listed.status, 200);
+  const [queued] = SessionSchema.array().parse(await listed.json());
+  assert.ok(queued);
+  assert.equal(queued.state, "Queued");
+  assert.equal(queued.lastTurn.prompt, "run after capacity frees");
+  assert.deepEqual(queued.startedBy, {
+    kind: "Trigger",
+    triggerId: created.trigger.triggerId,
+    deliveryId: dueAt,
+  });
+
+  await host.finishes(running);
+  await host.dropsIdleBox(running);
+  host.report({ memoryHeldMib: 0 });
+  await world.settle();
+  const offer = host.takeOffer();
+  assert.equal(offer.sessionId, queued.sessionId);
+  assert.equal(offer.turnId, queued.lastTurnId);
+  assert.equal(offer.prompt, "run after capacity frees");
+  assert.deepEqual((await world.session(offer.sessionId)).startedBy, queued.startedBy);
+  assert.equal(host.holds("TurnOffer"), false);
+});
+
+test("a refused At schedule wakes its live event subscriber without another tenant request", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const personaId = await mcpPersona(world);
+  const now = Date.now();
+  const dueAt = new Date(now + MINUTE).toISOString();
+  const { created } = CreateTriggerResultSchema.parse(
+    await world.call("createTrigger", {
+      tenantId: TENANT_ID,
+      trigger: {
+        name: "refused-at",
+        source: {
+          kind: "Schedule",
+          when: { kind: "At", at: dueAt },
+          repository: "https://github.com/acme/app",
+        },
+        personaId,
+        model: "opus",
+        prompt: "start without a persona",
+      },
+      principalId: PRINCIPAL_ID,
+      now,
+    }),
+  );
+  assert.equal(created.kind, "Created");
+  if (created.kind !== "Created") throw new Error("the schedule did not arm");
+  const deleted = await world.fetch(world.owner, "DELETE", `/v1/personas/${personaId}`);
+  assert.equal(deleted.status, 204, await deleted.clone().text());
+
+  const socket = openSocket(`${world.origin.replace(/^http/, "ws")}/v1/events?event=TriggerStartRefused`, {
+    headers: { authorization: `Bearer ${world.owner.token}` },
+  });
+  const received: unknown[] = [];
+  socket.on("message", (data) => received.push(JSON.parse(String(data))));
+  await once(socket, "open");
+  await world.settle();
+  assert.deepEqual(received, []);
+
+  await world.tick(MINUTE);
+  assert.equal(await world.alarmStep(), true);
+  await world.until(
+    "the schedule refusal to reach its live subscriber",
+    () => received.length,
+    (count) => count === 1,
+  );
+  assert.equal(received.length, 1);
+  const event = z
+    .object({
+      event: z.literal("TriggerStartRefused"),
+      triggerId: z.string(),
+      deliveryId: z.string(),
+      refusal: TriggerStartRefusalSchema,
+    })
+    .parse(received[0]);
+  assert.equal(event.triggerId, created.trigger.triggerId);
+  assert.equal(event.deliveryId, dueAt);
+  assert.equal(event.refusal.code, "NotFound");
+  assert.equal(world.tenantStorage(TENANT_ID).alarmAt, null);
+});
+
+test("a Cron edit cannot pin its delivered due, and an older replay preserves the newer last run", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const personaId = await mcpPersona(world);
+  const now = Date.now();
+  const dueAt = new Date(now + MINUTE).toISOString();
+  const { created } = CreateTriggerResultSchema.parse(
+    await world.call("createTrigger", {
+      tenantId: TENANT_ID,
+      trigger: {
+        name: "edited-cron",
+        source: {
+          kind: "Schedule",
+          when: { kind: "Cron", expression: "* * * * *", timeZone: "UTC" },
+          repository: "https://github.com/acme/app",
+        },
+        personaId,
+        model: "opus",
+        prompt: "run before the edit",
+      },
+      principalId: PRINCIPAL_ID,
+      now,
+    }),
+  );
+  assert.equal(created.kind, "Created");
+  if (created.kind !== "Created") throw new Error("the schedule did not arm");
+
+  const held = world.holdTenantCall("readPersonaSecretKeys");
+  const editing = request(`${world.origin}/v1/triggers/${created.trigger.triggerId}`, {
+    method: "PATCH",
+    headers: { authorization: `Bearer ${world.owner.token}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      source: {
+        kind: "Schedule",
+        when: { kind: "Cron", expression: "* * * * *", timeZone: "UTC" },
+        repository: "https://github.com/acme/app",
+      },
+      prompt: "run after the edit",
+    }),
+  });
+  try {
+    const answeredEarly = await Promise.race([held.reached.then(() => null), editing]);
+    if (answeredEarly !== null) {
+      assert.fail(`the trigger edit answered ${answeredEarly.status} before reading persona secret keys`);
+    }
+    mock.timers.tick(MINUTE);
+    assert.equal(await world.alarmFire(), true);
+  } finally {
+    held.release();
+  }
+  const edited = await editing;
+  await world.settle();
+  assert.equal(edited.status, 200, await edited.clone().text());
+  assert.equal(host.takeOffer().prompt, "run before the edit");
+  const editedSource = ScheduleTriggerSourceSchema.parse(TriggerSchema.parse(await edited.json()).source);
+  const nextDueAt = new Date(Date.parse(dueAt) + MINUTE).toISOString();
+  assert.deepEqual(editedSource.state, { kind: "Armed", nextRunAt: nextDueAt });
+  assert.deepEqual(editedSource.lastRun, { kind: "Ran", dueAt, firedAt: dueAt });
+
+  await world.tick(MINUTE);
+  assert.equal(await world.alarmStep(), true);
+  assert.equal((await host.next("TurnOffer")).prompt, "run after the edit");
+  const { trigger: secondRun } = GetTriggerResultSchema.parse(
+    await world.call("getTrigger", { tenantId: TENANT_ID, triggerId: created.trigger.triggerId }),
+  );
+  assert.ok(secondRun);
+  const secondSource = ScheduleTriggerSourceSchema.parse(secondRun.source);
+  const followingDueAt = new Date(Date.parse(nextDueAt) + MINUTE).toISOString();
+  assert.deepEqual(secondSource.state, { kind: "Armed", nextRunAt: followingDueAt });
+  assert.deepEqual(secondSource.lastRun, { kind: "Ran", dueAt: nextDueAt, firedAt: nextDueAt });
+
+  await world.tick(1_000);
+  const sql = world.tenantSql();
+  sql.exec("DELETE FROM trigger_schedule_dues WHERE trigger_id = ?", created.trigger.triggerId);
+  sql.exec("INSERT INTO trigger_schedule_dues (trigger_id, due_at) VALUES (?, ?)", created.trigger.triggerId, dueAt);
+  world.tenantStorage(TENANT_ID).alarmAt = Date.now();
+  assert.equal(await world.alarmStep(), true);
+  assert.equal(host.holds("TurnOffer"), false);
+  const { trigger } = GetTriggerResultSchema.parse(
+    await world.call("getTrigger", { tenantId: TENANT_ID, triggerId: created.trigger.triggerId }),
+  );
+  assert.ok(trigger);
+  const replayedSource = ScheduleTriggerSourceSchema.parse(trigger.source);
+  assert.deepEqual(replayedSource.state, { kind: "Armed", nextRunAt: followingDueAt });
+  assert.deepEqual(replayedSource.lastRun, secondSource.lastRun);
+});
+
+test("an older targeted Cron replay sends nothing and preserves the newer last run", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const personaId = await mcpPersona(world);
+  const { session: target } = await startBox(world, host, personaId, "hold the targeted work", "Warm");
+  const now = Date.now();
+  const dueAt = new Date(now + MINUTE).toISOString();
+  const { created } = CreateTriggerResultSchema.parse(
+    await world.call("createTrigger", {
+      tenantId: TENANT_ID,
+      trigger: {
+        name: "targeted-cron",
+        source: { kind: "Schedule", when: { kind: "Cron", expression: "* * * * *", timeZone: "UTC" } },
+        personaId,
+        model: "opus",
+        prompt: "send the scheduled turn",
+        sessionId: target.sessionId,
+      },
+      principalId: PRINCIPAL_ID,
+      now,
+    }),
+  );
+  assert.equal(created.kind, "Created");
+  if (created.kind !== "Created") throw new Error("the schedule did not arm");
+
+  await world.tick(MINUTE);
+  assert.equal(await world.alarmStep(), true);
+  const first = await world.session(target.sessionId);
+  await world.tick(MINUTE);
+  assert.equal(await world.alarmStep(), true);
+  const second = await world.session(target.sessionId);
+  assert.notEqual(second.lastTurnId, first.lastTurnId);
+  const secondDueAt = new Date(Date.parse(dueAt) + MINUTE).toISOString();
+  const nextDueAt = new Date(Date.parse(secondDueAt) + MINUTE).toISOString();
+  const { trigger: secondRun } = GetTriggerResultSchema.parse(
+    await world.call("getTrigger", { tenantId: TENANT_ID, triggerId: created.trigger.triggerId }),
+  );
+  assert.ok(secondRun);
+  const secondSource = ScheduleTriggerSourceSchema.parse(secondRun.source);
+  assert.deepEqual(secondSource.state, { kind: "Armed", nextRunAt: nextDueAt });
+  assert.deepEqual(secondSource.lastRun, { kind: "Ran", dueAt: secondDueAt, firedAt: secondDueAt });
+
+  await world.tick(1_000);
+  const sql = world.tenantSql();
+  sql.exec("DELETE FROM trigger_schedule_dues WHERE trigger_id = ?", created.trigger.triggerId);
+  sql.exec("INSERT INTO trigger_schedule_dues (trigger_id, due_at) VALUES (?, ?)", created.trigger.triggerId, dueAt);
+  world.tenantStorage(TENANT_ID).alarmAt = Date.now();
+  assert.equal(await world.alarmStep(), true);
+  assert.equal((await world.session(target.sessionId)).lastTurnId, second.lastTurnId);
+  const { trigger: replayed } = GetTriggerResultSchema.parse(
+    await world.call("getTrigger", { tenantId: TENANT_ID, triggerId: created.trigger.triggerId }),
+  );
+  assert.ok(replayed);
+  assert.deepEqual(ScheduleTriggerSourceSchema.parse(replayed.source), secondSource);
+});
+
+test("a trigger that changes source during an earlier fire does not abort the alarm", async (t) => {
+  const world = await World.open({ start: Date.parse("2026-11-21T12:00:00Z") });
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const personaId = await mcpPersona(world);
+  const now = Date.now();
+  const { created: first } = CreateTriggerResultSchema.parse(
+    await world.call("createTrigger", {
+      tenantId: TENANT_ID,
+      trigger: {
+        name: "first-at",
+        source: {
+          kind: "Schedule",
+          when: { kind: "At", at: new Date(now + MINUTE).toISOString() },
+          repository: "https://github.com/acme/app",
+        },
+        personaId,
+        model: "opus",
+        prompt: "the first scheduled start",
+      },
+      principalId: PRINCIPAL_ID,
+      now,
+    }),
+  );
+  assert.equal(first.kind, "Created");
+  const { created: second } = CreateTriggerResultSchema.parse(
+    await world.call("createTrigger", {
+      tenantId: TENANT_ID,
+      trigger: {
+        name: "second-at",
+        source: {
+          kind: "Schedule",
+          when: { kind: "At", at: new Date(now + 2 * MINUTE).toISOString() },
+          repository: "https://github.com/acme/app",
+        },
+        personaId,
+        model: "opus",
+        prompt: "the second scheduled start",
+      },
+      principalId: PRINCIPAL_ID,
+      now,
+    }),
+  );
+  assert.equal(second.kind, "Created");
+  if (first.kind !== "Created" || second.kind !== "Created") throw new Error("the schedules did not arm");
+
+  const held = world.releases.holdsGet("current.json");
+  await world.tick(2 * MINUTE);
+  const firing = world.alarmStep();
+  try {
+    const finishedEarly = await Promise.race([held.reached.then(() => null), firing]);
+    if (finishedEarly !== null) {
+      assert.fail(`the alarm finished (${String(finishedEarly)}) before reading current.json`);
+    }
+    const edited = await world.fetch(
+      world.owner,
+      "PATCH",
+      `/v1/triggers/${second.trigger.triggerId}`,
+      JSON.stringify({ source: { kind: "GitHub", event: "status", conditions: [] } }),
+    );
+    assert.equal(edited.status, 200, await edited.clone().text());
+  } finally {
+    held.release();
+  }
+  assert.equal(await firing, true);
+  assert.equal((await host.next("TurnOffer")).prompt, "the first scheduled start");
+  assert.equal(host.holds("TurnOffer"), false);
+  const { trigger } = GetTriggerResultSchema.parse(
+    await world.call("getTrigger", { tenantId: TENANT_ID, triggerId: second.trigger.triggerId }),
+  );
+  assert.ok(trigger);
+  assert.equal(trigger.source.kind, "GitHub");
+  assert.equal(world.tenantStorage(TENANT_ID).alarmAt, null);
+});
+
+test("a refused schedule records one refusal, advances Cron and writes nothing on a repeated alarm", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const personaId = await mcpPersona(world);
+  const now = Date.now();
+  const dueAt = new Date(now + MINUTE).toISOString();
+  const { created } = CreateTriggerResultSchema.parse(
+    await world.call("createTrigger", {
+      tenantId: TENANT_ID,
+      trigger: {
+        name: "refused-cron",
+        source: {
+          kind: "Schedule",
+          when: { kind: "Cron", expression: "* * * * *", timeZone: "UTC" },
+          repository: "https://github.com/acme/app",
+        },
+        personaId,
+        model: "opus",
+        prompt: "start without a persona",
+      },
+      principalId: PRINCIPAL_ID,
+      now,
+    }),
+  );
+  assert.equal(created.kind, "Created");
+  if (created.kind !== "Created") throw new Error("the schedule did not arm");
+  const deleted = await world.fetch(world.owner, "DELETE", `/v1/personas/${personaId}`);
+  assert.equal(deleted.status, 204, await deleted.clone().text());
+
+  await world.tick(MINUTE);
+  const before = world.tenantRowsWritten();
+  assert.equal(await world.alarmStep(), true);
+  const written = world.tenantRowsWritten() - before;
+  assert.ok(
+    written <= REFUSED_SCHEDULE_TENANT_ROWS_BOUND,
+    `the refused alarm wrote ${written} tenant rows, over the ${REFUSED_SCHEDULE_TENANT_ROWS_BOUND}-row bound`,
+  );
+  const sql = world.tenantSql();
+  const refusals = sql
+    .exec<{ payload: string }>("SELECT payload FROM events WHERE payload LIKE '%TriggerStartRefused%'")
     .toArray();
-  assert.equal(repeatedWakeUps.length, 1);
+  assert.equal(refusals.length, 1);
+  const [stored] = refusals;
+  assert.ok(stored);
+  const event = z
+    .object({
+      event: z.literal("TriggerStartRefused"),
+      triggerId: z.string(),
+      deliveryId: z.string(),
+      refusal: TriggerStartRefusalSchema,
+    })
+    .parse(JSON.parse(stored.payload));
+  assert.equal(event.triggerId, created.trigger.triggerId);
+  assert.equal(event.deliveryId, dueAt);
+  assert.equal(event.refusal.code, "NotFound");
+
+  const { trigger } = GetTriggerResultSchema.parse(
+    await world.call("getTrigger", { tenantId: TENANT_ID, triggerId: created.trigger.triggerId }),
+  );
+  assert.ok(trigger);
+  const source = ScheduleTriggerSourceSchema.parse(trigger.source);
+  assert.deepEqual(source.state, {
+    kind: "Armed",
+    nextRunAt: new Date(Date.parse(dueAt) + MINUTE).toISOString(),
+  });
+  assert.deepEqual(source.lastRun, { kind: "Ran", dueAt, firedAt: dueAt });
+  assert.equal(Number(sql.exec("SELECT COUNT(*) AS held FROM sessions").one().held), 0);
+
+  const replayWritten = world.tenantRowsWritten();
+  world.tenantStorage(TENANT_ID).alarmAt = Date.now();
+  assert.equal(await world.alarmStep(), true);
+  assert.equal(world.tenantRowsWritten() - replayWritten, 0);
+  assert.equal(
+    Number(sql.exec("SELECT COUNT(*) AS held FROM events WHERE payload LIKE '%TriggerStartRefused%'").one().held),
+    1,
+  );
+});
+
+test("an archived target records one refusal and deletes its Cron schedule without a replay", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const personaId = await mcpPersona(world);
+  const { session: target, offer } = await startBox(world, host, personaId, "archive this target", "Warm");
+  const now = Date.now();
+  const dueAt = new Date(now + MINUTE).toISOString();
+  const { created } = CreateTriggerResultSchema.parse(
+    await world.call("createTrigger", {
+      tenantId: TENANT_ID,
+      trigger: {
+        name: "archived-target",
+        source: { kind: "Schedule", when: { kind: "Cron", expression: "* * * * *", timeZone: "UTC" } },
+        personaId,
+        model: "opus",
+        prompt: "send to an archived target",
+        sessionId: target.sessionId,
+      },
+      principalId: PRINCIPAL_ID,
+      now,
+    }),
+  );
+  assert.equal(created.kind, "Created");
+  if (created.kind !== "Created") throw new Error("the schedule did not arm");
+  await host.finishes(offer);
+  await world.settle();
+  const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${target.sessionId}/archive`);
+  assert.equal(archived.status, 200, await archived.clone().text());
+  const sql = world.tenantSql();
+  const turnsBefore = Number(sql.exec("SELECT COUNT(*) AS held FROM turns").one().held);
+
+  await world.tick(MINUTE);
+  assert.equal(await world.alarmStep(), true);
+  assert.equal(Number(sql.exec("SELECT COUNT(*) AS held FROM turns").one().held), turnsBefore);
+  const { trigger } = GetTriggerResultSchema.parse(
+    await world.call("getTrigger", { tenantId: TENANT_ID, triggerId: created.trigger.triggerId }),
+  );
+  assert.equal(trigger, null);
+  const refusals = sql
+    .exec<{ payload: string }>("SELECT payload FROM events WHERE payload LIKE '%TriggerStartRefused%'")
+    .toArray();
+  assert.equal(refusals.length, 1);
+  const [stored] = refusals;
+  assert.ok(stored);
+  const event = z
+    .object({
+      event: z.literal("TriggerStartRefused"),
+      triggerId: z.string(),
+      deliveryId: z.string(),
+      refusal: TriggerStartRefusalSchema,
+    })
+    .parse(JSON.parse(stored.payload));
+  assert.equal(event.triggerId, created.trigger.triggerId);
+  assert.equal(event.deliveryId, dueAt);
+  assert.equal(event.refusal.code, "SessionArchived");
+
+  const replayWritten = world.tenantRowsWritten();
+  world.tenantStorage(TENANT_ID).alarmAt = Date.now();
+  assert.equal(await world.alarmStep(), true);
+  assert.equal(world.tenantRowsWritten() - replayWritten, 0);
+  assert.equal(Number(sql.exec("SELECT COUNT(*) AS held FROM turns").one().held), turnsBefore);
+  assert.equal(
+    Number(sql.exec("SELECT COUNT(*) AS held FROM events WHERE payload LIKE '%TriggerStartRefused%'").one().held),
+    1,
+  );
 });

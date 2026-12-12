@@ -105,13 +105,19 @@ const overDiskBudget = (usage: ReportedHostUsage, percent: number, boxDiskMib: n
   (usage.diskHeldMib > 0 || usage.channelProtocol >= DISK_FREE_CHANNEL_PROTOCOL) &&
   usage.diskHeldMib + boxDiskMib > diskAdmissionBudgetMib(usage, percent);
 
-const underDiskFloor = (
-  { channelProtocol, diskFree, diskAllowanceHeldMib }: ReportedHostUsage,
-  boxDiskMib: number,
-): boolean =>
-  channelProtocol >= DISK_FREE_CHANNEL_PROTOCOL &&
-  diskFree.state === "Reported" &&
-  diskFree.diskAvailableMib - diskAllowanceHeldMib - diskAllowanceMib(boxDiskMib) < diskFree.diskFloorMib;
+export const diskHeadroomMib = ({
+  channelProtocol,
+  diskFree,
+  diskAllowanceHeldMib,
+}: ReportedHostUsage): number | undefined =>
+  channelProtocol >= DISK_FREE_CHANNEL_PROTOCOL && diskFree.state === "Reported"
+    ? diskFree.diskAvailableMib - diskAllowanceHeldMib - diskFree.diskFloorMib
+    : undefined;
+
+const underDiskFloor = (usage: ReportedHostUsage, boxDiskMib: number): boolean => {
+  const headroom = diskHeadroomMib(usage);
+  return headroom !== undefined && diskAllowanceMib(boxDiskMib) > headroom;
+};
 
 export const diskWakeMib = (usage: ReportedHostUsage, boxDiskMib: number): number | undefined =>
   usage.diskFree.state === "Reported" && underDiskFloor(usage, boxDiskMib)
@@ -251,7 +257,7 @@ const rose = (before: number | null, after: number | null): boolean =>
   before !== null && after !== null && after > before;
 
 export const sessionFreesRoom = (
-  state: "Idle" | "Stopped" | "Failed" | "Archived",
+  state: "Idle" | "Suspended" | "Stopped" | "Failed" | "Archived",
   box: HeldBox | undefined,
 ): "PoolExhausted" | null => (state !== "Idle" || box?.evictable ? "PoolExhausted" : null);
 

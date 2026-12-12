@@ -186,6 +186,48 @@ export const hostWelcomes = sqliteTable("host_welcomes", {
   hostId: text("host_id").notNull().primaryKey(),
 });
 
+export const mistralSignInCompletions = sqliteTable("mistral_sign_in_completions", {
+  mistralSignInId: text("mistral_sign_in_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => mistralSignIns.mistralSignInId, { onDelete: "cascade" }),
+  completedAt: integer("completed_at").notNull(),
+});
+
+export const mistralSignInExchanges = sqliteTable("mistral_sign_in_exchanges", {
+  mistralSignInId: text("mistral_sign_in_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => mistralSignIns.mistralSignInId, { onDelete: "cascade" }),
+  exchangeDueAt: integer("exchange_due_at").notNull(),
+});
+
+export const mistralSignInFailures = sqliteTable("mistral_sign_in_failures", {
+  mistralSignInId: text("mistral_sign_in_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => mistralSignIns.mistralSignInId, { onDelete: "cascade" }),
+  reason: text("reason").notNull(),
+  detail: text("detail").notNull(),
+  failedAt: integer("failed_at").notNull(),
+});
+
+export const mistralSignInWaits = sqliteTable("mistral_sign_in_waits", {
+  mistralSignInId: text("mistral_sign_in_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => mistralSignIns.mistralSignInId, { onDelete: "cascade" }),
+  signInUrl: text("sign_in_url").notNull(),
+  pollUrl: text("poll_url").notNull(),
+  verifierSealed: text("verifier_sealed").notNull(),
+  expiresAt: integer("expires_at").notNull(),
+});
+
+export const mistralSignIns = sqliteTable("mistral_sign_ins", {
+  mistralSignInId: text("mistral_sign_in_id").primaryKey(),
+  principalId: text("principal_id").notNull(),
+  secretSetId: text("secret_set_id").notNull(),
+  processId: text("process_id").notNull(),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
 export const oauthConnectorGrants = sqliteTable("oauth_connector_grants", {
   connectorId: text("connector_id")
     .primaryKey()
@@ -315,10 +357,10 @@ export const personas = sqliteTable(
     harness: text("harness").notNull(),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
-    boxDiskMib: integer("box_disk_mib").notNull().default(sql`32768`),
     boxMemoryMib: integer("box_memory_mib").notNull().default(sql`2048`),
     boxRetention: text("box_retention").notNull().default(sql`'Auto'`),
     tumpelMcp: integer("tumpel_mcp").notNull().default(sql`0`),
+    boxDiskMib: integer("box_disk_mib").notNull().default(sql`131072`),
   },
   (table) => [uniqueIndex("personas_name").on(table.name)],
 );
@@ -540,6 +582,13 @@ export const secretValuesPlaintext = sqliteTable("secret_values_plaintext", {
   updatedAt: integer("updated_at"),
 });
 
+export const sessionBoxDisk = sqliteTable("session_box_disk", {
+  sessionId: text("session_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
+  boxDiskMib: integer("box_disk_mib").notNull(),
+});
+
 export const sessionBoxMemory = sqliteTable("session_box_memory", {
   sessionId: text("session_id")
     .primaryKey()
@@ -668,6 +717,12 @@ export const sessions = sqliteTable(
     index("sessions_created").on(table.createdAt),
   ],
 );
+
+export const snapshotDeletions = sqliteTable("snapshot_deletions", {
+  storageKey: text("storage_key").primaryKey(),
+  attempts: integer("attempts").notNull(),
+  retryAt: integer("retry_at").notNull(),
+});
 
 export const snapshotFailures = sqliteTable(
   "snapshot_failures",
@@ -921,6 +976,16 @@ export const supervisorUpdateLatestSteps = sqliteTable("supervisor_update_latest
   boxesRunning: integer("boxes_running").notNull(),
   phase: text("phase").notNull(),
   at: text("at").notNull(),
+});
+
+export const suspendedDisks = sqliteTable("suspended_disks", {
+  sessionId: text("session_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
+  boxId: text("box_id").notNull(),
+  diskBytes: integer("disk_bytes").notNull(),
+  retainedAt: integer("retained_at").notNull(),
+  lastUsedAt: integer("last_used_at").notNull(),
 });
 
 export const triggerAtSchedules = sqliteTable("trigger_at_schedules", {

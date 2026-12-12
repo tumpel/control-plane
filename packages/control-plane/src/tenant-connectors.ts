@@ -32,7 +32,7 @@ import { type Fetch, signState } from "./github.ts";
 import { newId } from "./id.ts";
 import { keyStoreOf } from "./key-store.ts";
 import { pkcePair } from "./provider-connect.ts";
-import { TenantOpenRouterAuthorizations } from "./tenant-openrouter-authorizations";
+import { TenantMistralSignIns } from "./tenant-mistral-sign-ins";
 import { TUMPEL_CONNECTOR_ID } from "./turn-token.ts";
 
 export type Connector = z.infer<typeof ConnectorSchema>;
@@ -110,7 +110,7 @@ export type RecallAccount = { origin: string; accountId: string };
 
 const fetcher: Fetch = (url, init) => fetch(url, init);
 
-export abstract class TenantConnectors extends TenantOpenRouterAuthorizations {
+export abstract class TenantConnectors extends TenantMistralSignIns {
   private readonly refreshes = new Map<string, Promise<ConnectorTokenServed>>();
 
   protected connectorRow(connectorId: string): NameRow | null {
