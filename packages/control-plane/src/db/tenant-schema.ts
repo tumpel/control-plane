@@ -1141,6 +1141,18 @@ export const turnResends = sqliteTable(
   (table) => [index("turn_resends_due").on(table.resendAt), uniqueIndex("turn_resends_session").on(table.sessionId)],
 );
 
+export const turnTriggerOrigins = sqliteTable(
+  "turn_trigger_origins",
+  {
+    turnId: text("turn_id")
+      .primaryKey()
+      .references((): AnySQLiteColumn => turns.turnId, { onDelete: "cascade" }),
+    triggerId: text("trigger_id").notNull(),
+    deliveryId: text("delivery_id").notNull(),
+  },
+  (table) => [unique().on(table.triggerId, table.deliveryId)],
+);
+
 export const turnWarnings = sqliteTable("turn_warnings", {
   turnId: text("turn_id")
     .primaryKey()

@@ -14,7 +14,6 @@ type TriggerStartRefusal = z.infer<typeof TriggerStartRefusalSchema>;
 export const REPEATED_NON_TRANSIENT_FAILURE_LIMIT = 2;
 
 const NON_TRANSIENT_FAILURE_CODES: Partial<Record<TurnFailureReason, ProblemCode>> = {
-  RepositoryTokenRefused: "GitHubRefused",
   RepositoryCloneFailed: "RepositoryUnreadable",
   CredentialRefused: "NoCredential",
   CredentialExpired: "CredentialExpired",
@@ -26,8 +25,8 @@ const NON_TRANSIENT_FAILURE_CODES: Partial<Record<TurnFailureReason, ProblemCode
   GuestFrameTooLarge: "InvalidRequest",
 };
 
-export const isNonTransientTurnFailure = (reason: TurnFailureReason): boolean =>
-  NON_TRANSIENT_FAILURE_CODES[reason] !== undefined;
+export const isNonTransientTurnFailure = (reason: TurnFailureReason, nonTransient?: boolean): boolean =>
+  nonTransient ?? NON_TRANSIENT_FAILURE_CODES[reason] !== undefined;
 
 export const nonTransientPauseMessage = (reason: TurnFailureReason, turnId: string, detail: string): string =>
   boundedTo(
@@ -40,7 +39,8 @@ export const triggerFailureRefusal = (
   turnId: string,
   detail: string,
 ): TriggerStartRefusal => ({
-  code: NON_TRANSIENT_FAILURE_CODES[reason] ?? "InvalidRequest",
+  code:
+    reason === "RepositoryTokenRefused" ? "GitHubRefused" : (NON_TRANSIENT_FAILURE_CODES[reason] ?? "InvalidRequest"),
   detail: boundedTo(
     TriggerStartRefusalSchema.shape.detail.maxLength,
     `Schedule paused after repeated ${reason} turn failures on turn ${turnId}: ${detail}`,

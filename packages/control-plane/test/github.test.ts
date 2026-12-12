@@ -393,10 +393,15 @@ test("a repository outside the installation uses the secret set's GITHUB_TOKEN, 
     variables: [provider, fromSet],
     source: "SecretSet",
   });
-  assert.deepEqual(repositoryCredential([provider], outside), { kind: "Refused", detail: outside.detail });
+  assert.deepEqual(repositoryCredential([provider], outside), {
+    kind: "Refused",
+    detail: outside.detail,
+    nonTransient: true,
+  });
   assert.deepEqual(repositoryCredential([provider, fromSet], { kind: "Refused", detail: "GitHub is down" }), {
     kind: "Refused",
     detail: "GitHub is down",
+    nonTransient: false,
   });
 });
 

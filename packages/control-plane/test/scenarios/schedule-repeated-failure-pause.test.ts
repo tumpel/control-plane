@@ -13,6 +13,7 @@ import {
   StartedSessionSchema,
   SubscriptionSchema,
   TriggerSchema,
+  TurnSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
 import { installApp } from "./harness/github.ts";
@@ -270,6 +271,97 @@ test("repeated RepositoryTokenRefused on scheduled turns pauses the subscription
   assert.equal(recoveredSession.lastTurnState, "Completed");
 });
 
+test("targeted schedule failures advance only their own trigger streak", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  await installApp(world.db, TENANT_ID, "acme");
+  const host = await world.hostOnline("host-1");
+  const personaId = await appOnlyPersona(world, "isolated-supervisor");
+
+  const startedResponse = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/sessions",
+    JSON.stringify({
+      personaId,
+      repository: "https://github.com/acme/app",
+      model: "opus",
+      prompt: "start supervision",
+      boxRetention: "Warm",
+    }),
+  );
+  assert.equal(startedResponse.status, 200, await startedResponse.clone().text());
+  const { session } = StartedSessionSchema.parse(await startedResponse.json());
+  const initialOffer = host.takeOffer();
+  await host.claims(initialOffer);
+  await host.finishes(initialOffer);
+
+  const first = await createSchedule(world, {
+    name: "first-heartbeat",
+    source: { kind: "Schedule", when: { kind: "Cron", expression: "*/15 * * * *", timeZone: "UTC" } },
+    personaId,
+    model: "opus",
+    prompt: "first check",
+    sessionId: session.sessionId,
+  });
+  const second = await createSchedule(world, {
+    name: "second-heartbeat",
+    source: { kind: "Schedule", when: { kind: "Cron", expression: "0 * * * *", timeZone: "UTC" } },
+    personaId,
+    model: "opus",
+    prompt: "second check",
+    sessionId: session.sessionId,
+  });
+
+  const fireNext = async (trigger: Trigger): Promise<void> => {
+    const current = TriggerSchema.parse(
+      await (await world.fetch(world.owner, "GET", `/v1/triggers/${trigger.triggerId}`)).json(),
+    );
+    const nextRunAt = ArmedScheduleSchema.parse(ScheduleTriggerSourceSchema.parse(current.source).state).nextRunAt;
+    await world.tick(Date.parse(nextRunAt) - Date.now());
+    assert.equal(await world.alarmStep(TENANT_ID), true);
+  };
+  const failureCount = (triggerId: string): number =>
+    world
+      .tenantSql()
+      .exec<{ failure_count: number }>(
+        "SELECT failure_count FROM trigger_schedule_failures WHERE trigger_id = ?",
+        triggerId,
+      )
+      .toArray()[0]?.failure_count ?? 0;
+
+  world.github.answerInstallationToken = () => ({ status: 422, body: { message: ACCESS_DENIED_422 } });
+  const manual = await world.sendTurn(session.sessionId, "manual check");
+  await world.settle();
+  const manualTurn = await world.turn(manual.turnId);
+  assert.equal(manualTurn.state, "Failed");
+  assert.equal(manualTurn.state === "Failed" ? manualTurn.reason : null, "RepositoryTokenRefused");
+  assert.equal(failureCount(first.triggerId), 0);
+  assert.equal(failureCount(second.triggerId), 0);
+
+  await fireNext(first);
+  assert.equal(failureCount(first.triggerId), 1);
+  assert.equal(failureCount(second.triggerId), 0);
+
+  await fireNext(first);
+  const paused = TriggerSchema.parse(
+    await (await world.fetch(world.owner, "GET", `/v1/triggers/${first.triggerId}`)).json(),
+  );
+  PausedScheduleSchema.parse(ScheduleTriggerSourceSchema.parse(paused.source).state);
+  const stillArmed = TriggerSchema.parse(
+    await (await world.fetch(world.owner, "GET", `/v1/triggers/${second.triggerId}`)).json(),
+  );
+  ArmedScheduleSchema.parse(ScheduleTriggerSourceSchema.parse(stillArmed.source).state);
+  assert.equal(failureCount(second.triggerId), 0);
+
+  await fireNext(second);
+  assert.equal(failureCount(second.triggerId), 1);
+  const afterOwnFailure = TriggerSchema.parse(
+    await (await world.fetch(world.owner, "GET", `/v1/triggers/${second.triggerId}`)).json(),
+  );
+  ArmedScheduleSchema.parse(ScheduleTriggerSourceSchema.parse(afterOwnFailure.source).state);
+});
+
 test("repeated RepositoryTokenRefused on an untargeted Cron schedule pauses the trigger with that reason", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
@@ -336,7 +428,7 @@ test("repeated RepositoryTokenRefused on an untargeted Cron schedule pauses the 
   assert.match(triggerRefused.refusal.detail, /RepositoryTokenRefused/);
 });
 
-test("transient failures and a non-transient failure followed by a success leave the subscription Active and schedule Armed", async (t) => {
+test("transient failures, cancellation and success reset consecutive failure streaks", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   await installApp(world.db, TENANT_ID, "acme");
@@ -389,6 +481,35 @@ test("transient failures and a non-transient failure followed by a success leave
 
   world.github.answerInstallationToken = () => ({ status: 422, body: { message: ACCESS_DENIED_422 } });
   await fireNext();
+
+  world.github.answerInstallationToken = () => ({ status: 503, body: { message: "Service Unavailable" } });
+  await fireNext();
+  assert.equal((await world.subscription(subscription.subscriptionId)).state, "Active");
+  assert.deepEqual(world.tenantSql().exec("SELECT trigger_id FROM trigger_schedule_failures").toArray(), []);
+  assert.deepEqual(world.tenantSql().exec("SELECT subscription_id FROM subscription_session_failures").toArray(), []);
+
+  world.github.answerInstallationToken = () => ({ status: 422, body: { message: ACCESS_DENIED_422 } });
+  await fireNext();
+  world.github.answerInstallationToken = null;
+  await world.sendTurn(session.sessionId, "hold the session");
+  const runningOffer = await host.next("TurnOffer");
+  await host.claims(runningOffer);
+  await fireNext();
+  const waiting = await world.session(session.sessionId);
+  const cancelledResponse = await world.fetch(world.owner, "POST", `/v1/turns/${waiting.lastTurnId}/cancel`);
+  assert.equal(cancelledResponse.status, 200, await cancelledResponse.clone().text());
+  assert.equal(TurnSchema.parse(await cancelledResponse.json()).state, "Failed");
+  assert.deepEqual(world.tenantSql().exec("SELECT trigger_id FROM trigger_schedule_failures").toArray(), []);
+  assert.deepEqual(world.tenantSql().exec("SELECT subscription_id FROM subscription_session_failures").toArray(), []);
+  await host.finishes(runningOffer);
+
+  world.github.answerInstallationToken = () => ({ status: 422, body: { message: ACCESS_DENIED_422 } });
+  await fireNext();
+  assert.equal((await world.subscription(subscription.subscriptionId)).state, "Active");
+  const afterCancellation = TriggerSchema.parse(
+    await (await world.fetch(world.owner, "GET", `/v1/triggers/${trigger.triggerId}`)).json(),
+  );
+  ArmedScheduleSchema.parse(ScheduleTriggerSourceSchema.parse(afterCancellation.source).state);
 
   world.github.answerInstallationToken = null;
   await fireNext();

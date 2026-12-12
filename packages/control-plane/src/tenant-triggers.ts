@@ -472,13 +472,18 @@ export abstract class TenantTriggers extends TenantWebhooks {
         tags,
       },
     };
-    const record = (sessionId: string): void => {
+    const record = (sessionId: string, turnId: string): void => {
       this.ctx.storage.sql.exec(
         "INSERT INTO session_trigger_origins (session_id, trigger_id, delivery_id) VALUES (?, ?, ?)",
         sessionId,
         origin.triggerId,
         origin.deliveryId,
       );
+      if (trigger.source.kind !== "Schedule") return;
+      this.db()
+        .insert(tenantSchema.turnTriggerOrigins)
+        .values({ turnId, triggerId: origin.triggerId, deliveryId: origin.deliveryId })
+        .run();
     };
     const begun =
       dueAt === undefined
@@ -535,7 +540,14 @@ export abstract class TenantTriggers extends TenantWebhooks {
     };
     const caller = { kind: "Person" as const, principalId: trigger.principalId };
     const hosts = await this.hostRecords(tenantId);
-    const sent = await this.sendTurn(tenantId, sessionId, { prompt }, caller, hosts, now, claim);
+    const record = (turnId: string): void => {
+      if (trigger.source.kind !== "Schedule") return;
+      this.db()
+        .insert(tenantSchema.turnTriggerOrigins)
+        .values({ turnId, triggerId: origin.triggerId, deliveryId: origin.deliveryId })
+        .run();
+    };
+    const sent = await this.sendTurn(tenantId, sessionId, { prompt }, caller, hosts, now, claim, undefined, record);
     if (sent.kind === "Sent") return { kind: "Sent", sessionId, turnId: sent.turn.turnId };
     if (taken) return { kind: "NotFound" };
     const session = await this.readSession(tenantId, sessionId);
@@ -692,14 +704,13 @@ export abstract class TenantTriggers extends TenantWebhooks {
     event: Extract<NewTenantEvent, { event: "TurnCompleted" | "TurnFailed" }>,
     now: number,
   ): void {
-    if (event.event === "TurnFailed" && event.reason === "Cancelled") return;
     const db = this.db();
     const targeted = db
-      .select({ triggerId: tenantSchema.triggers.triggerId })
-      .from(tenantSchema.triggerSessionTargets)
+      .select({ triggerId: tenantSchema.turnTriggerOrigins.triggerId })
+      .from(tenantSchema.turnTriggerOrigins)
       .innerJoin(
         tenantSchema.triggers,
-        eq(tenantSchema.triggers.triggerId, tenantSchema.triggerSessionTargets.triggerId),
+        eq(tenantSchema.triggers.triggerId, tenantSchema.turnTriggerOrigins.triggerId),
       )
       .innerJoin(
         tenantSchema.triggerScheduleDues,
@@ -707,32 +718,14 @@ export abstract class TenantTriggers extends TenantWebhooks {
       )
       .where(
         and(
-          eq(tenantSchema.triggerSessionTargets.sessionId, event.sessionId),
+          eq(tenantSchema.turnTriggerOrigins.turnId, event.turnId),
           eq(tenantSchema.triggers.source, "Schedule"),
         ),
       )
       .all();
-    const originated = db
-      .select({ triggerId: tenantSchema.triggers.triggerId })
-      .from(tenantSchema.sessionTriggerOrigins)
-      .innerJoin(
-        tenantSchema.triggers,
-        eq(tenantSchema.triggers.triggerId, tenantSchema.sessionTriggerOrigins.triggerId),
-      )
-      .innerJoin(
-        tenantSchema.triggerScheduleDues,
-        eq(tenantSchema.triggerScheduleDues.triggerId, tenantSchema.triggers.triggerId),
-      )
-      .where(
-        and(
-          eq(tenantSchema.sessionTriggerOrigins.sessionId, event.sessionId),
-          eq(tenantSchema.triggers.source, "Schedule"),
-        ),
-      )
-      .all();
-    const triggerIds = [...new Set([...targeted, ...originated].map(({ triggerId }) => triggerId))];
+    const triggerIds = targeted.map(({ triggerId }) => triggerId);
     if (triggerIds.length === 0) return;
-    if (event.event === "TurnCompleted" || !isNonTransientTurnFailure(event.reason)) {
+    if (event.event === "TurnCompleted" || !isNonTransientTurnFailure(event.reason, event.nonTransient)) {
       db.delete(tenantSchema.triggerScheduleFailures)
         .where(inArray(tenantSchema.triggerScheduleFailures.triggerId, triggerIds))
         .run();

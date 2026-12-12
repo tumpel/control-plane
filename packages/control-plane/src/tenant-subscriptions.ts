@@ -753,9 +753,8 @@ export abstract class TenantSubscriptions extends TenantSessions {
       .where(eq(tenantSchema.subscriptions.sessionId, event.sessionId))
       .all();
     if (active.length === 0) return;
-    if (event.event === "TurnFailed" && event.reason === "Cancelled") return;
     const subscriptionIds = active.map(({ subscriptionId }) => subscriptionId);
-    if (event.event === "TurnCompleted" || !isNonTransientTurnFailure(event.reason)) {
+    if (event.event === "TurnCompleted" || !isNonTransientTurnFailure(event.reason, event.nonTransient)) {
       db.delete(tenantSchema.subscriptionSessionFailures)
         .where(inArray(tenantSchema.subscriptionSessionFailures.subscriptionId, subscriptionIds))
         .run();
