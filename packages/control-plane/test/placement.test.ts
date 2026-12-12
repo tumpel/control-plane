@@ -2,13 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BoxDiskLimit, BoxMemoryLimit } from "@tumpel/schemas";
 import type { HostRecord as Host } from "../src/host-record.ts";
-import {
-  diskWakeMib,
-  type ImageAvailability,
-  type Placement,
-  placeSession,
-  type ReportedHostUsage,
-} from "../src/placement.ts";
+import { type ImageAvailability, type Placement, placeSession, type ReportedHostUsage } from "../src/placement.ts";
 
 const HOST: Host = {
   hostId: "host-base",
@@ -315,16 +309,4 @@ test("a stopping box makes room only when it is passed as coming, and is never e
   assert.equal(placeSession(hosts, usages, AMD64_IMAGES, () => BOX, [stopping]).kind, "Refused");
   const placement = placeSession(hosts, usages, AMD64_IMAGES, () => BOX, [stopping], [stopping]);
   assert.deepEqual(placement.kind === "Placed" && [placement.host.name, placement.evict], ["full", []]);
-});
-
-test("the disk wake waits for the smallest waiting box still short of disk, so a small box that already fits leaves the larger box's threshold", () => {
-  const short = (diskAvailableMib: number) =>
-    usageOf("host", {
-      channelProtocol: 44,
-      diskAllowanceHeldMib: 8192,
-      diskFree: { state: "Reported", diskAvailableMib, diskFloorMib: 16_384 },
-    });
-  assert.equal(diskWakeMib(short(16_384 + 8192), [32_768, 1024]), 16_384 + 8192 + 1024);
-  assert.equal(diskWakeMib(short(16_384 + 8192 + 1024), [32_768, 1024]), 16_384 + 8192 + 8192);
-  assert.equal(diskWakeMib(short(16_384 + 8192 + 8192), [32_768, 1024]), undefined);
 });

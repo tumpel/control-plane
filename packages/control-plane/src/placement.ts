@@ -105,19 +105,24 @@ const overDiskBudget = (usage: ReportedHostUsage, percent: number, boxDiskMib: n
   (usage.diskHeldMib > 0 || usage.channelProtocol >= DISK_FREE_CHANNEL_PROTOCOL) &&
   usage.diskHeldMib + boxDiskMib > diskAdmissionBudgetMib(usage, percent);
 
-const underDiskFloor = (
-  { channelProtocol, diskFree, diskAllowanceHeldMib }: ReportedHostUsage,
-  boxDiskMib: number,
-): boolean =>
-  channelProtocol >= DISK_FREE_CHANNEL_PROTOCOL &&
-  diskFree.state === "Reported" &&
-  diskFree.diskAvailableMib - diskAllowanceHeldMib - diskAllowanceMib(boxDiskMib) < diskFree.diskFloorMib;
+export const diskHeadroomMib = ({
+  channelProtocol,
+  diskFree,
+  diskAllowanceHeldMib,
+}: ReportedHostUsage): number | undefined =>
+  channelProtocol >= DISK_FREE_CHANNEL_PROTOCOL && diskFree.state === "Reported"
+    ? diskFree.diskAvailableMib - diskAllowanceHeldMib - diskFree.diskFloorMib
+    : undefined;
 
-export const diskWakeMib = (usage: ReportedHostUsage, boxDiskMibs: readonly number[]): number | undefined => {
-  const short = boxDiskMibs.filter((boxDiskMib) => underDiskFloor(usage, boxDiskMib));
-  if (usage.diskFree.state !== "Reported" || short.length === 0) return undefined;
-  return usage.diskFree.diskFloorMib + usage.diskAllowanceHeldMib + diskAllowanceMib(Math.min(...short));
+const underDiskFloor = (usage: ReportedHostUsage, boxDiskMib: number): boolean => {
+  const headroom = diskHeadroomMib(usage);
+  return headroom !== undefined && diskAllowanceMib(boxDiskMib) > headroom;
 };
+
+export const diskWakeMib = (usage: ReportedHostUsage, boxDiskMib: number): number | undefined =>
+  usage.diskFree.state === "Reported" && underDiskFloor(usage, boxDiskMib)
+    ? usage.diskFree.diskFloorMib + usage.diskAllowanceHeldMib + diskAllowanceMib(boxDiskMib)
+    : undefined;
 
 export const diskShortDetail = (usage: ReportedHostUsage, percent: number, boxDiskMib: number): string => {
   const { diskFree } = usage;
