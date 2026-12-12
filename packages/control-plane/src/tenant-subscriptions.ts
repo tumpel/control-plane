@@ -344,7 +344,6 @@ export abstract class TenantSubscriptions extends TenantSessions {
   protected override appendEvent(event: NewTenantEvent, now: number): number {
     const eventId = super.appendEvent(event, now);
     if (!("sessionId" in event)) return eventId;
-    if (event.event === "TurnCompleted" || event.event === "TurnFailed") this.deliveryEnded(event, now);
     if (event.event === "SessionFailed") {
       for (const row of this.openSubscriptions(event.sessionId)) this.end(row, event.event, now);
     }
@@ -733,10 +732,6 @@ export abstract class TenantSubscriptions extends TenantSessions {
 
   protected override turnSettled(settled: TurnSettled, now: number): void {
     super.turnSettled(settled, now);
-    this.sessionTurnSettled(settled, now);
-  }
-
-  private sessionTurnSettled(settled: TurnSettled, now: number): void {
     const db = durableDb(this.ctx.storage, tenantSchema);
     const active = db
       .select({ subscriptionId: tenantSchema.subscriptions.subscriptionId })
@@ -747,83 +742,85 @@ export abstract class TenantSubscriptions extends TenantSessions {
       )
       .where(eq(tenantSchema.subscriptions.sessionId, settled.sessionId))
       .all();
-    if (active.length === 0) return;
     const subscriptionIds = active.map(({ subscriptionId }) => subscriptionId);
     if (settled.kind === "Completed" || !settled.advancesStreak) {
-      db.delete(tenantSchema.subscriptionSessionFailures)
-        .where(inArray(tenantSchema.subscriptionSessionFailures.subscriptionId, subscriptionIds))
-        .run();
-      return;
-    }
-    for (const subscriptionId of subscriptionIds) {
-      const previous = db
-        .select({
-          reason: tenantSchema.subscriptionSessionFailures.reason,
-          failureCount: tenantSchema.subscriptionSessionFailures.failureCount,
-        })
-        .from(tenantSchema.subscriptionSessionFailures)
-        .where(eq(tenantSchema.subscriptionSessionFailures.subscriptionId, subscriptionId))
-        .get();
-      const failureCount = previous?.reason === settled.reason ? previous.failureCount + 1 : 1;
-      if (failureCount >= REPEATED_NON_TRANSIENT_FAILURE_LIMIT) {
+      if (subscriptionIds.length > 0) {
         db.delete(tenantSchema.subscriptionSessionFailures)
-          .where(eq(tenantSchema.subscriptionSessionFailures.subscriptionId, subscriptionId))
+          .where(inArray(tenantSchema.subscriptionSessionFailures.subscriptionId, subscriptionIds))
           .run();
-        const row = this.subscriptionRow(subscriptionId);
-        if (row !== null && row.state === "Active") {
-          this.pause(
-            row,
-            { kind: "ByRequest", message: nonTransientPauseMessage(settled.reason, settled.turnId, settled.detail) },
-            now,
-          );
-        }
-        continue;
       }
-      db.insert(tenantSchema.subscriptionSessionFailures)
-        .values({ subscriptionId, reason: settled.reason, failureCount, updatedAt: now })
-        .onConflictDoUpdate({
-          target: tenantSchema.subscriptionSessionFailures.subscriptionId,
-          set: { reason: settled.reason, failureCount, updatedAt: now },
-        })
-        .run();
+    } else {
+      for (const subscriptionId of subscriptionIds) {
+        const previous = db
+          .select({
+            reason: tenantSchema.subscriptionSessionFailures.reason,
+            failureCount: tenantSchema.subscriptionSessionFailures.failureCount,
+          })
+          .from(tenantSchema.subscriptionSessionFailures)
+          .where(eq(tenantSchema.subscriptionSessionFailures.subscriptionId, subscriptionId))
+          .get();
+        const failureCount = previous?.reason === settled.reason ? previous.failureCount + 1 : 1;
+        if (failureCount >= REPEATED_NON_TRANSIENT_FAILURE_LIMIT) {
+          db.delete(tenantSchema.subscriptionSessionFailures)
+            .where(eq(tenantSchema.subscriptionSessionFailures.subscriptionId, subscriptionId))
+            .run();
+          const row = this.subscriptionRow(subscriptionId);
+          if (row !== null && row.state === "Active") {
+            this.pause(
+              row,
+              { kind: "ByRequest", message: nonTransientPauseMessage(settled.reason, settled.turnId, settled.detail) },
+              now,
+            );
+          }
+          continue;
+        }
+        db.insert(tenantSchema.subscriptionSessionFailures)
+          .values({ subscriptionId, reason: settled.reason, failureCount, updatedAt: now })
+          .onConflictDoUpdate({
+            target: tenantSchema.subscriptionSessionFailures.subscriptionId,
+            set: { reason: settled.reason, failureCount, updatedAt: now },
+          })
+          .run();
+      }
     }
+    this.deliveryEnded(settled, now);
   }
 
-  private deliveryEnded(event: Extract<NewTenantEvent, { event: "TurnCompleted" | "TurnFailed" }>, now: number): void {
+  private deliveryEnded(settled: TurnSettled, now: number): void {
     const sql = this.ctx.storage.sql;
     const carried = sql
       .exec<{ turn_id: string; subscription_id: string; composed: number; last_event_id: number }>(
         `SELECT st.turn_id, st.subscription_id, st.composed, st.last_event_id FROM subscription_turns AS st
         WHERE st.turn_id = ?1 OR st.turn_id IN (SELECT turn_id FROM turn_folds WHERE head_turn_id = ?1) ORDER BY st.turn_id`,
-        event.turnId,
+        settled.turnId,
       )
       .toArray();
-    for (const delivery of carried) this.deliverySettled(event, delivery, now);
+    for (const delivery of carried) this.deliverySettled(settled, delivery, now);
   }
 
   private deliverySettled(
-    event: Extract<NewTenantEvent, { event: "TurnCompleted" | "TurnFailed" }>,
+    settled: TurnSettled,
     delivery: { turn_id: string; subscription_id: string; composed: number; last_event_id: number },
     now: number,
   ): void {
     const sql = this.ctx.storage.sql;
     const { subscription_id: subscriptionId } = delivery;
-    if (event.event === "TurnCompleted") this.acknowledgeDelivery(subscriptionId, delivery.last_event_id);
-    if (event.event === "TurnCompleted" || delivery.composed === 0) {
+    if (settled.kind === "Completed") this.acknowledgeDelivery(subscriptionId, delivery.last_event_id);
+    if (settled.kind === "Completed" || delivery.composed === 0) {
       sql.exec("DELETE FROM subscription_turns WHERE turn_id = ?", delivery.turn_id);
     }
-    if (event.event === "TurnFailed" && event.reason === "Cancelled") return;
+    if (settled.kind === "Failed" && settled.reason === "Cancelled") return;
     sql.exec(
       `UPDATE subscriptions SET delivery_failures_in_a_row = CASE WHEN ?1 THEN delivery_failures_in_a_row + 1 ELSE 0 END,
         updated_at = ?2 WHERE subscription_id = ?3`,
-      event.event === "TurnFailed" ? 1 : 0,
+      settled.kind === "Failed" ? 1 : 0,
       now,
       subscriptionId,
     );
     const row = this.subscriptionRow(subscriptionId);
     if (row === null || row.state !== "Active") return;
     if (row.delivery_failures_in_a_row >= DELIVERY_FAILURE_LIMIT) {
-      this.pause(row, { kind: "DeliveryFailed", turnId: event.turnId }, now);
+      this.pause(row, { kind: "DeliveryFailed", turnId: settled.turnId }, now);
       return;
     }
     this.deliverIfDue(subscriptionId, now);

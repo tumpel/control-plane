@@ -18,6 +18,7 @@ import {
 import type { z } from "zod";
 import { installApp } from "./harness/github.ts";
 import { openSocket } from "./harness/server.ts";
+import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 
 const MINUTE = 60_000;
@@ -255,6 +256,66 @@ test("repeated RepositoryTokenRefused on scheduled turns pauses the subscription
 
   const recoveredSession = await world.session(session.sessionId);
   assert.equal(recoveredSession.lastTurnState, "Completed");
+});
+
+test("a transient delivery failure before two denied repository tokens pauses the subscription with the refusal", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  await installApp(world.db, TENANT_ID, "acme");
+  const host = await world.hostOnline("host-1");
+  const personaId = await appOnlyPersona(world, "delivered-foreman");
+
+  const startedResponse = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/sessions",
+    JSON.stringify({
+      personaId,
+      repository: "https://github.com/acme/app",
+      model: "opus",
+      prompt: "plan the epic",
+      boxRetention: "Warm",
+    }),
+  );
+  assert.equal(startedResponse.status, 200, await startedResponse.clone().text());
+  const { session } = StartedSessionSchema.parse(await startedResponse.json());
+  const foremanTurn = host.takeOffer();
+  await host.claims(foremanTurn);
+  await host.finishes(foremanTurn);
+  const subscription = await world.subscribe(session, {
+    prompt: "hand out the next step of the epic",
+    goal: "the epic is merged",
+    events: ["TurnCompleted"],
+    crewTags: ["crew:epic"],
+  });
+
+  const crew = await world.startSession({ prompt: "build part one", tags: ["crew:epic"] });
+  const crewTurn = host.takeOffer();
+  assert.equal(crewTurn.sessionId, crew.sessionId);
+  await host.claims(crewTurn);
+  await host.finishes(crewTurn);
+
+  const delivery = host.takeOffer();
+  assert.equal(delivery.sessionId, session.sessionId);
+  await host.claims(delivery);
+  world.github.answerInstallationToken = () => ({ status: 422, body: { message: ACCESS_DENIED_422 } });
+  await host.says({
+    type: "TurnFailed",
+    turnId: delivery.turnId,
+    reason: "HarnessReportedError",
+    detail: "workspace routing discovery timed out",
+    failedAt: new Date(Date.now()).toISOString(),
+  });
+  await world.settle();
+
+  const paused = await world.subscription(subscription.subscriptionId);
+  assert.equal(paused.state, "Paused");
+  assert.equal(paused.state === "Paused" && paused.reason.kind, "ByRequest");
+  assert.match(
+    paused.state === "Paused" && paused.reason.kind === "ByRequest" ? paused.reason.message : "",
+    /RepositoryTokenRefused/,
+  );
+  assert.equal(paused.deliveryFailuresInARow, 3);
 });
 
 test("targeted schedule failures advance only their own trigger streak", async (t) => {
@@ -521,15 +582,15 @@ test("transient failures, cancellation and success reset consecutive failure str
   assert.equal((await world.subscription(subscription.subscriptionId)).state, "Active");
   assert.equal(await scheduleState(world, trigger.triggerId), "Armed");
   world.github.answerInstallationToken = null;
-  await world.sendTurn(session.sessionId, "hold the session");
-  const runningOffer = await host.next("TurnOffer");
-  await host.claims(runningOffer);
+  await host.dropsIdleBox(initialOffer);
+  host.report({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib });
   await fireNext();
-  const waiting = await world.session(session.sessionId);
-  const cancelledResponse = await world.fetch(world.owner, "POST", `/v1/turns/${waiting.lastTurnId}/cancel`);
+  const held = await world.session(session.sessionId);
+  const cancelledResponse = await world.fetch(world.owner, "POST", `/v1/turns/${held.lastTurnId}/cancel`);
   assert.equal(cancelledResponse.status, 200, await cancelledResponse.clone().text());
   assert.equal(TurnSchema.parse(await cancelledResponse.json()).state, "Failed");
-  await host.finishes(runningOffer);
+  host.report({ memoryHeldMib: 0 });
+  await world.settle();
 
   world.github.answerInstallationToken = () => ({ status: 422, body: { message: ACCESS_DENIED_422 } });
   await fireNext();
