@@ -6,7 +6,7 @@ import { TENANT_ID, World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
 
 const MINUTE = 60_000;
-const SCHEDULE_FIRE_ROWS = 90;
+const SCHEDULE_FIRE_ROWS = 91;
 type Trigger = z.infer<typeof TriggerSchema>;
 
 test("an alarm fires Cron, At and handover schedules once and a repeated alarm writes nothing", async (t) => {

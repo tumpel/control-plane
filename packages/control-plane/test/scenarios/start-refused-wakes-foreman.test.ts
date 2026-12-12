@@ -272,7 +272,7 @@ test("a Foreman wakes after HarnessNotInCatalog, resets on a successful retry an
   );
   assert.equal(retry.status, 200, await retry.clone().text());
   const { session: crew } = StartedSessionSchema.parse(await retry.json());
-  assert.equal(world.tenantRowsWritten() - retryBefore, 36, "30 for the start and 6 for its queued row");
+  assert.equal(world.tenantRowsWritten() - retryBefore, 38, "32 for the start and 6 for its queued row");
   assert.equal(count("CapacityAvailable"), 0);
   assert.equal(counter(), 0);
   const crewOffer = host.takeOffer();

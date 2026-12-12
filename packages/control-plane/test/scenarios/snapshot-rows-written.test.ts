@@ -20,7 +20,7 @@ import type { Host, World } from "./harness/world.ts";
 
 const LARGE = 100_000;
 const ROWS_PER_STORED_SNAPSHOT = 20;
-const ROWS_PER_FORK = 30;
+const ROWS_PER_FORK = 32;
 const CONCURRENT_SESSIONS = 4;
 const CONCURRENT_CHUNKS = 20_000;
 
