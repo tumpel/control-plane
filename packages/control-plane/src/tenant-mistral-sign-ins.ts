@@ -37,7 +37,6 @@ type FailureRow = typeof mistralSignInFailures.$inferSelect;
 
 const LANE: ConnectLane = {
   name: "mistral_sign_in",
-  label: "Mistral sign-in",
   provider: MISTRAL_PROVIDER,
   member: MISTRAL_MEMBER,
 };
@@ -218,8 +217,7 @@ export abstract class TenantMistralSignIns extends TenantOpenRouterAuthorization
       this.failMistralSignIn(id, "waits", polled.reason, polled.detail, Date.now());
       return;
     }
-    const exchangeDueAt = this.beginConnectExchange(LANE, id, Date.now());
-    if (exchangeDueAt === null) return;
+    if (this.beginConnectExchange(LANE, id, Date.now()) === null) return;
     const verifier = await unseal(await this.dataKey(), phase.wait.verifierSealed, verifierContext(id), START_AGAIN);
     const exchanged = await exchangeSignIn(fetcher, this.env.MISTRAL_CONSOLE_ORIGIN, {
       processId: row.processId,
@@ -230,13 +228,11 @@ export abstract class TenantMistralSignIns extends TenantOpenRouterAuthorization
       this.failMistralSignIn(id, "exchanges", "Failed", exchanged.detail, Date.now());
       return;
     }
-    const exchangedAt = Date.now();
-    if (exchangedAt >= exchangeDueAt) {
-      this.expireConnectExchange(LANE, id, "Failed", NO_KEY_DETAIL, exchangedAt);
-      return;
-    }
-    const stored = await this.storeConnectKey(LANE, id, row.secretSetId, exchanged.key, KEY_NOT_STORED_DETAIL);
-    if (stored.kind !== "Stored") {
+    const stored = await this.storeConnectKey(LANE, id, row.secretSetId, exchanged.key, {
+      reason: "Failed",
+      detail: NO_KEY_DETAIL,
+    });
+    if (stored.kind !== "Stored" && stored.kind !== "Ended") {
       this.failMistralSignIn(id, "exchanges", "KeyNotStored", KEY_NOT_STORED_DETAIL, Date.now());
     }
   }

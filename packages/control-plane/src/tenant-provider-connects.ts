@@ -7,14 +7,20 @@ import { sealContext } from "./tenant-sessions";
 
 export type ConnectLane = {
   name: "openrouter_authorization" | "mistral_sign_in";
-  label: string;
   provider: string;
   member: string;
 };
 
 export type LivePhase = "waits" | "exchanges";
 
-export type ConnectKeyStored = { kind: "Stored" } | { kind: "NoSecretSet" } | { kind: "OtherCredential"; name: string };
+export type ConnectKeyStored =
+  | { kind: "Stored" }
+  | { kind: "Ended" }
+  | { kind: "NoSecretSet" }
+  | { kind: "OtherCredential"; name: string }
+  | { kind: "MemberTaken" };
+
+export type ConnectFailure = { reason: string; detail: string };
 
 const table = (lane: ConnectLane, suffix: string) => query.identifier(`${lane.name}${suffix}`);
 
@@ -39,14 +45,22 @@ export abstract class TenantProviderConnects extends TenantClaudeSetups {
     detail: string,
     now: number,
   ): boolean {
-    return this.ctx.storage.transactionSync(() => {
-      if (!this.endConnectPhase(lane, id, from, now)) return false;
-      durableDb(this.ctx.storage, {}).run(
-        query`INSERT INTO ${table(lane, "_failures")} (${idColumn(lane)}, reason, detail, failed_at)
-          VALUES (${id}, ${reason}, ${detail}, ${now})`,
-      );
-      return true;
-    });
+    return this.ctx.storage.transactionSync(() => this.recordConnectFailure(lane, id, from, { reason, detail }, now));
+  }
+
+  private recordConnectFailure(
+    lane: ConnectLane,
+    id: string,
+    from: LivePhase,
+    failure: ConnectFailure,
+    now: number,
+  ): boolean {
+    if (!this.endConnectPhase(lane, id, from, now)) return false;
+    durableDb(this.ctx.storage, {}).run(
+      query`INSERT INTO ${table(lane, "_failures")} (${idColumn(lane)}, reason, detail, failed_at)
+        VALUES (${id}, ${failure.reason}, ${failure.detail}, ${now})`,
+    );
+    return true;
   }
 
   protected beginConnectExchange(lane: ConnectLane, id: string, now: number): number | null {
@@ -82,21 +96,33 @@ export abstract class TenantProviderConnects extends TenantClaudeSetups {
     id: string,
     secretSetId: string,
     key: string,
-    discarded: string,
+    expired: ConnectFailure,
   ): Promise<ConnectKeyStored> {
     const sealed = await seal(await this.dataKey(), key, sealContext(secretSetId, lane.member));
     const db = durableDb(this.ctx.storage, {});
     const now = Date.now();
-    return this.ctx.storage.transactionSync(() => {
-      const set = db.get(query`SELECT 1 FROM secret_sets WHERE secret_set_id = ${secretSetId}`);
-      if (set === undefined) return { kind: "NoSecretSet" } as const;
-      const other = this.otherConnectCredential(lane, secretSetId);
-      if (other !== null) return { kind: "OtherCredential", name: other } as const;
-      if (!this.endConnectPhase(lane, id, "exchanges", now)) {
-        throw new Error(
-          `${lane.label} ${id} ran past its ${EXCHANGE_BUDGET_SECONDS} s exchange limit and failed before it stored the key. ${discarded}`,
-        );
+    return this.ctx.storage.transactionSync((): ConnectKeyStored => {
+      const exchange = db.get<{ exchange_due_at: number }>(
+        query`SELECT exchange_due_at FROM ${table(lane, "_exchanges")} WHERE ${idColumn(lane)} = ${id}`,
+      );
+      if (exchange === undefined) return { kind: "Ended" };
+      if (exchange.exchange_due_at <= now) {
+        this.recordConnectFailure(lane, id, "exchanges", expired, now);
+        return { kind: "Ended" };
       }
+      const set = db.get(query`SELECT 1 FROM secret_sets WHERE secret_set_id = ${secretSetId}`);
+      if (set === undefined) return { kind: "NoSecretSet" };
+      const other = this.otherConnectCredential(lane, secretSetId);
+      if (other !== null) return { kind: "OtherCredential", name: other };
+      const member = db.get<{ kind: string; provider: string | null }>(
+        query`SELECT secret_values.kind, secret_credentials.provider
+          FROM secret_values LEFT JOIN secret_credentials USING (secret_set_id, name)
+          WHERE secret_values.secret_set_id = ${secretSetId} AND secret_values.name = ${lane.member}`,
+      );
+      if (member !== undefined && (member.kind !== "ApiKey" || member.provider !== lane.provider)) {
+        return { kind: "MemberTaken" };
+      }
+      this.endConnectPhase(lane, id, "exchanges", now);
       db.run(
         query`INSERT INTO ${table(lane, "_completions")} (${idColumn(lane)}, completed_at) VALUES (${id}, ${now})`,
       );
@@ -110,7 +136,7 @@ export abstract class TenantProviderConnects extends TenantClaudeSetups {
           VALUES (${secretSetId}, ${lane.member}, ${lane.provider})`,
       );
       db.run(query`UPDATE secret_sets SET updated_at = ${now} WHERE secret_set_id = ${secretSetId}`);
-      return { kind: "Stored" } as const;
+      return { kind: "Stored" };
     });
   }
 }

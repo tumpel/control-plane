@@ -18,7 +18,7 @@ const GEMINI_BUNDLE = {
   siblingBinaryPaths: [],
 };
 
-export const MISTRAL_VIBE_VERSION = "3.2.0";
+const MISTRAL_VIBE_VERSION = "3.2.0";
 const MISTRAL_VIBE_PYTHON = "3.14";
 
 export const ANTIGRAVITY_VERSION = "1.5.28";

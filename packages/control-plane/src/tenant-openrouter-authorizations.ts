@@ -39,7 +39,6 @@ type FailureRow = { reason: string; detail: string; failed_at: number };
 
 const LANE: ConnectLane = {
   name: "openrouter_authorization",
-  label: "OpenRouter authorization",
   provider: OPENROUTER_PROVIDER,
   member: OPENROUTER_MEMBER,
 };
@@ -250,16 +249,10 @@ export abstract class TenantOpenRouterAuthorizations extends TenantProviderConne
       return fail("waits", "AuthorizationTimedOut", timedOutDetail(openRouterAuthorizationId));
     }
     if (callback.kind === "NoCode") return fail("waits", "NotConnected", notConnectedDetail());
-    const exchangeDueAt = this.beginConnectExchange(LANE, openRouterAuthorizationId, now);
-    if (exchangeDueAt === null) return returned;
+    if (this.beginConnectExchange(LANE, openRouterAuthorizationId, now) === null) return returned;
     const exchanged = await this.spendOpenRouterCode(row, phase.wait.verifier_sealed, callback.code);
     if (exchanged.kind === "Refused") return fail("exchanges", "CodeRefused", exchanged.detail);
     if (exchanged.kind === "Failed") return fail("exchanges", "ExchangeFailed", exchanged.detail);
-    const exchangedAt = Date.now();
-    if (exchangedAt >= exchangeDueAt) {
-      this.expireOpenRouterAuthorization(row, exchangedAt);
-      return returned;
-    }
     const stored = await this.storeOpenRouterKey(row, exchanged.key);
     if (stored.kind === "NotStored") return fail("exchanges", "KeyNotStored", stored.detail);
     return returned;
@@ -278,11 +271,14 @@ export abstract class TenantOpenRouterAuthorizations extends TenantProviderConne
   private async storeOpenRouterKey(
     row: AuthorizationRow,
     key: string,
-  ): Promise<{ kind: "Stored" } | { kind: "NotStored"; detail: string }> {
+  ): Promise<{ kind: "Stored" } | { kind: "Ended" } | { kind: "NotStored"; detail: string }> {
     const id = row.openrouter_authorization_id;
     const secretSetId = row.secret_set_id;
     const discarded = `OpenRouter minted the key labelled ${row.key_label} and it was discarded; delete it at https://openrouter.ai/settings/keys`;
-    const stored = await this.storeConnectKey(LANE, id, secretSetId, key, `${discarded}, then ${CONNECT_AGAIN}`);
+    const stored = await this.storeConnectKey(LANE, id, secretSetId, key, {
+      reason: "ExchangeFailed",
+      detail: exchangeStoppedDetail(id, row.key_label),
+    });
     if (stored.kind === "NoSecretSet") {
       return {
         kind: "NotStored",
@@ -293,6 +289,12 @@ export abstract class TenantOpenRouterAuthorizations extends TenantProviderConne
       return {
         kind: "NotStored",
         detail: `secret set ${secretSetId} took the OpenRouter credential ${stored.name} while OpenRouter authorization ${id} ran. ${discarded}, then remove ${stored.name} and ${CONNECT_AGAIN}`,
+      };
+    }
+    if (stored.kind === "MemberTaken") {
+      return {
+        kind: "NotStored",
+        detail: `secret set ${secretSetId} holds a member ${OPENROUTER_MEMBER} that is not an OpenRouter API key, and OpenRouter authorization ${id} kept it. ${discarded}, then rename or remove that member and ${CONNECT_AGAIN}`,
       };
     }
     return stored;

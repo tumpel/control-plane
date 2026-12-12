@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 
-export type MistralReply = { status: number; body: unknown };
+export type MistralReply = { status: number; body: unknown; location?: string; cut?: boolean };
 export type MistralRequest = { method: string; path: string; body: unknown };
 
 export const SIGN_IN_LIFETIME_MS = 600_000;
@@ -14,8 +14,17 @@ const POLL_PATH = "/api/vibe/sign-in/poll/";
 export const mistralExpiry = (epochMs: number): string => new Date(epochMs).toISOString().replace("Z", "715+00:00");
 
 const answer = (response: ServerResponse, reply: MistralReply): void => {
-  response.writeHead(reply.status, { "content-type": "application/json; charset=utf-8" });
-  response.end(typeof reply.body === "string" ? reply.body : JSON.stringify(reply.body));
+  const text = typeof reply.body === "string" ? reply.body : JSON.stringify(reply.body);
+  response.writeHead(reply.status, {
+    "content-type": "application/json; charset=utf-8",
+    ...(reply.location === undefined ? {} : { location: reply.location }),
+    ...(reply.cut === true ? { "content-length": String(text.length + 64) } : {}),
+  });
+  if (reply.cut !== true) {
+    response.end(text);
+    return;
+  }
+  response.write(text, () => response.socket?.destroy());
 };
 
 const bodyOf = async (request: IncomingMessage): Promise<unknown> => {
@@ -36,7 +45,7 @@ export class MistralStub {
       expires_at: mistralExpiry(Date.now() + SIGN_IN_LIFETIME_MS),
     },
   });
-  poll = (): MistralReply => ({ status: 200, body: { status: "pending" } });
+  poll = (): MistralReply | Promise<MistralReply> => ({ status: 200, body: { status: "pending" } });
   exchange = (): MistralReply => ({ status: 200, body: { api_key: MINTED_KEY } });
   private readonly server: Server;
 
@@ -67,7 +76,7 @@ export class MistralStub {
     const path = request.url ?? "";
     this.requests.push({ method, path, body: await bodyOf(request) });
     if (method === "POST" && path === "/api/vibe/sign-in") return answer(response, this.start());
-    if (method === "GET" && path.startsWith(POLL_PATH)) return answer(response, this.poll());
+    if (method === "GET" && path.startsWith(POLL_PATH)) return answer(response, await this.poll());
     if (method === "POST" && path === `/api/vibe/sign-in/${PROCESS_ID}/exchange`) {
       return answer(response, this.exchange());
     }

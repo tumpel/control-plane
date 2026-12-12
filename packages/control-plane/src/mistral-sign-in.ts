@@ -26,6 +26,20 @@ const HEADERS = { accept: "application/json", "content-type": "application/json"
 
 const failed = (error: unknown): Error => (error instanceof Error ? error : new Error(String(error)));
 
+type Reply = { status: number; ok: boolean; body: unknown };
+
+const call = async (fetcher: Fetch, url: string, init: RequestInit): Promise<Reply | null> => {
+  const response = await fetcher(url, {
+    ...init,
+    redirect: "manual",
+    signal: AbortSignal.timeout(EXCHANGE_TIMEOUT_MS),
+  }).catch(failed);
+  if (response instanceof Error || (response.status >= 300 && response.status < 400)) return null;
+  const text = await response.text().catch(failed);
+  if (text instanceof Error) return null;
+  return { status: response.status, ok: response.ok, body: parseJson(text) };
+};
+
 const ESCAPE = /^%[0-9A-Fa-f]{2}/;
 
 const percentDecoded = (path: string): string => {
@@ -53,7 +67,7 @@ export const isUnder = (value: string, base: string): boolean => {
   if (!URL.canParse(value)) return false;
   const url = new URL(value);
   const root = new URL(base);
-  if (url.origin !== root.origin) return false;
+  if (url.protocol !== root.protocol || url.origin !== root.origin) return false;
   const path = normalPath(url.pathname);
   const rootPath = normalPath(root.pathname);
   return rootPath === "/" || path === rootPath || path.startsWith(`${rootPath}/`);
@@ -73,14 +87,13 @@ export type SignInStarted =
   | { kind: "Unavailable" };
 
 export const startSignIn = async (fetcher: Fetch, consoleOrigin: string, challenge: string): Promise<SignInStarted> => {
-  const response = await fetcher(`${consoleOrigin}/api/vibe/sign-in`, {
+  const response = await call(fetcher, `${consoleOrigin}/api/vibe/sign-in`, {
     method: "POST",
     headers: HEADERS,
     body: JSON.stringify({ code_challenge: challenge, code_challenge_method: "S256" }),
-    signal: AbortSignal.timeout(EXCHANGE_TIMEOUT_MS),
-  }).catch(failed);
-  if (response instanceof Error || !response.ok) return { kind: "Unavailable" };
-  const reply = StartReplySchema.safeParse(parseJson(await response.text()));
+  });
+  if (response === null || !response.ok) return { kind: "Unavailable" };
+  const reply = StartReplySchema.safeParse(response.body);
   if (!reply.success) return { kind: "Unavailable" };
   const { process_id, sign_in_url, poll_url, expires_at } = reply.data;
   if (!isUnder(sign_in_url, consoleOrigin) || !isUnder(poll_url, `${consoleOrigin}/api`)) {
@@ -105,15 +118,14 @@ export type SignInPolled =
 const pollFailed = { kind: "Failed", reason: "Failed", detail: POLL_FAILED_DETAIL } as const;
 
 export const pollSignIn = async (fetcher: Fetch, pollUrl: string): Promise<SignInPolled> => {
-  const response = await fetcher(pollUrl, {
+  const response = await call(fetcher, pollUrl, {
     method: "GET",
     headers: { accept: "application/json", "user-agent": "tumpel" },
-    signal: AbortSignal.timeout(EXCHANGE_TIMEOUT_MS),
-  }).catch(failed);
-  if (response instanceof Error) return pollFailed;
+  });
+  if (response === null) return pollFailed;
   if (response.status === 410) return { kind: "Failed", reason: "Expired", detail: EXPIRED_DETAIL };
   if (!response.ok) return pollFailed;
-  const reply = PollReplySchema.safeParse(parseJson(await response.text()));
+  const reply = PollReplySchema.safeParse(response.body);
   if (!reply.success) return pollFailed;
   const { status, exchange_token } = reply.data;
   if (status === "pending") return { kind: "Pending" };
@@ -135,14 +147,17 @@ export const exchangeSignIn = async (
   consoleOrigin: string,
   grant: { processId: string; exchangeToken: string; verifier: string },
 ): Promise<KeyExchanged> => {
-  const response = await fetcher(`${consoleOrigin}/api/vibe/sign-in/${encodeURIComponent(grant.processId)}/exchange`, {
-    method: "POST",
-    headers: HEADERS,
-    body: JSON.stringify({ exchange_token: grant.exchangeToken, code_verifier: grant.verifier }),
-    signal: AbortSignal.timeout(EXCHANGE_TIMEOUT_MS),
-  }).catch(failed);
-  if (response instanceof Error) return { kind: "Failed", detail: NO_KEY_DETAIL };
-  const body = parseJson(await response.text());
+  const response = await call(
+    fetcher,
+    `${consoleOrigin}/api/vibe/sign-in/${encodeURIComponent(grant.processId)}/exchange`,
+    {
+      method: "POST",
+      headers: HEADERS,
+      body: JSON.stringify({ exchange_token: grant.exchangeToken, code_verifier: grant.verifier }),
+    },
+  );
+  if (response === null) return { kind: "Failed", detail: NO_KEY_DETAIL };
+  const { body } = response;
   if (response.status === 403 && RefusalSchema.safeParse(body).data?.error_code === WORKSPACE_NOT_ELIGIBLE) {
     return { kind: "Failed", detail: WORKSPACE_DETAIL };
   }
