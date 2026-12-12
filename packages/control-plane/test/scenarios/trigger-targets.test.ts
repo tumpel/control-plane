@@ -237,7 +237,7 @@ test("an Owner's config apply keeps the Foreman's armed trigger, and a config tr
   assert.deepEqual(await listed(), [armed]);
 });
 
-test("a targeted create is refused NotFound for an unknown session and SessionArchived for an archived one, writing 0", async (t) => {
+test("a targeted create is refused NotFound for an unknown session and SessionFailed for a failed one, writing 0, and accepts an archived session", async (t) => {
   const { world, host, personaId, rows, written, ownerCreate } = await foremanIdle(t);
   const quiet = rows();
   const unknown = await ownerCreate("wake-nobody", "ses-unknown");
@@ -247,16 +247,29 @@ test("a targeted create is refused NotFound for an unknown session and SessionAr
   assert.match(missing.detail, /no session ses-unknown to target/);
   assert.deepEqual(written(quiet), { tenant: 0, central: 0 });
 
+  const failed = await startBox(world, host, personaId, "fail to clone", "Warm");
+  await host.says({
+    type: "TurnRepositoryCloneFailed",
+    turnId: failed.offer.turnId,
+    cause: "Refused",
+    detail: "git reported: repository not found",
+    failedAt: new Date().toISOString(),
+  });
+  await world.settle();
+  const before = rows();
+  const refused = await ownerCreate("wake-failed", failed.session.sessionId);
+  assert.equal(refused.status, 409);
+  assert.equal(ProblemSchema.parse(await refused.json()).code, "SessionFailed");
+  assert.deepEqual(written(before), { tenant: 0, central: 0 });
+
   const crew = await startBox(world, host, personaId, "build the change", "Warm");
   await host.finishes(crew.offer);
   await world.settle();
   const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${crew.session.sessionId}/archive`);
   assert.equal(archived.status, 200, await archived.clone().text());
-  const before = rows();
-  const refused = await ownerCreate("wake-archived", crew.session.sessionId);
-  assert.equal(refused.status, 409);
-  assert.equal(ProblemSchema.parse(await refused.json()).code, "SessionArchived");
-  assert.deepEqual(written(before), { tenant: 0, central: 0 });
+  const armed = await ownerCreate("wake-archived", crew.session.sessionId);
+  assert.equal(armed.status, 200, await armed.clone().text());
+  assert.equal(TriggerSchema.parse(await armed.json()).sessionId, crew.session.sessionId);
 });
 
 test("a handover on a GitHub source and a draft schedule test are refused InvalidRequest, writing nothing", async (t) => {

@@ -352,6 +352,10 @@ export class Supervisor {
       this.held.add(envelope.message.sessionId);
       this.released.delete(envelope.message.sessionId);
       this.turns.add(envelope.message.turnId);
+      this.lineSeqs.set(
+        envelope.message.sessionId,
+        Math.max(this.lineSeqs.get(envelope.message.sessionId) ?? 0, envelope.message.lastLineSeq),
+      );
     }
     if (envelope.message.type === "BoxDiscard") this.released.add(envelope.message.sessionId);
     this.inbox.push(envelope.message);

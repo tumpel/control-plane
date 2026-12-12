@@ -756,7 +756,6 @@ const sentReply = async (
   const tenant = tenantOf(env, caller);
   const { session } = await tenant.call("getSession", { tenantId: caller.tenantId, sessionId });
   if (session === null) return { kind: "NotFound", ...sessionNotFound(sessionId) };
-  if (session.state === "Archived") return { kind: "Archived", ...sessionArchived(sessionId, "turns") };
   const goal = refusedGoal(session, send);
   if (goal !== null) return { kind: "GoalRefused", ...goal };
   const hosts = await listHostRecords(env, caller.tenantId);
