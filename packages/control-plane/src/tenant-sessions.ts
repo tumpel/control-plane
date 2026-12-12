@@ -3252,8 +3252,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         input.startedBy.turnId,
       );
     }
-    record();
-    return this.newTurn(
+    const turn = this.newTurn(
       session,
       session.host_id,
       session.box_id,
@@ -3262,6 +3261,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       undefined,
       turnId,
     );
+    record();
+    return turn;
   }
 
   private dropQueuedStart<K extends "Stopping" | "Archived">(
