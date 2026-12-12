@@ -554,6 +554,12 @@ const TURN_SELECT = `SELECT * FROM (
 const DISPATCHED = (alias: string): string =>
   `(${alias}.state = 'Running' OR (${alias}.state = 'Offered' AND ${alias}.offer_sent = 1))`;
 const NOT_FOLDED = (alias: string): string => `${alias}.turn_id NOT IN (SELECT turn_id FROM turn_folds)`;
+const WAITING_ALLOWANCES = `SELECT MIN(COALESCE(d.box_disk_mib, s.box_disk_mib), ${DISK_ALLOWANCE_MIB}) AS allowance_mib
+  FROM turns t JOIN sessions s ON s.session_id = t.session_id
+  LEFT JOIN session_box_disk d ON d.session_id = s.session_id
+  WHERE t.state = 'Offered' AND t.offer_sent = 0 AND s.state = 'Stopped'
+  UNION ALL
+  SELECT MIN(box_disk_mib, ${DISK_ALLOWANCE_MIB}) FROM queued_starts WHERE failed_at IS NULL`;
 const SESSION_VIEW_SELECT = `SELECT s.session_id, s.name, s.principal_id, s.host_id, s.box_id, s.persona_id, s.repository, s.harness, s.harness_version, s.model, s.state, s.last_line_seq, s.endpoint, COALESCE(m.box_memory_mib, s.box_memory_mib) AS box_memory_mib, COALESCE(d.box_disk_mib, s.box_disk_mib) AS box_disk_mib, COALESCE(r.box_retention, 'Auto') AS box_retention, s.created_at, s.updated_at,
   t.turn_id AS last_turn_id, t.host_id AS last_turn_host_id, t.box_id AS last_turn_box_id, t.prompt AS last_turn_prompt, t.goal AS last_turn_goal, t.warning AS last_turn_warning, t.state AS last_turn_state,
   t.offer_sent AS last_turn_offer_sent, t.line_count AS last_turn_line_count, t.created_at AS last_turn_created_at, t.updated_at AS last_turn_at,
@@ -2635,20 +2641,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected wakeDisk(tenantId: string, hostId: string): number | undefined {
+    const sql = this.ctx.storage.sql;
+    const [waits] = sql.exec(`SELECT 1 FROM (${WAITING_ALLOWANCES}) LIMIT 1`).toArray();
+    if (waits === undefined) return undefined;
     const [usage] = this.hostUsageWithout(tenantId, null, hostId);
     if (usage === undefined) return undefined;
     const headroom = diskHeadroomMib(usage);
     if (headroom === undefined) return undefined;
-    const waiting = this.ctx.storage.sql
+    const waiting = sql
       .exec<{ allowance_mib: number | null }>(
-        `SELECT MIN(allowance_mib) AS allowance_mib FROM (
-          SELECT MIN(COALESCE(d.box_disk_mib, s.box_disk_mib), ${DISK_ALLOWANCE_MIB}) AS allowance_mib
-          FROM turns t JOIN sessions s ON s.session_id = t.session_id
-          LEFT JOIN session_box_disk d ON d.session_id = s.session_id
-          WHERE t.state = 'Offered' AND t.offer_sent = 0 AND s.state = 'Stopped'
-          UNION ALL
-          SELECT MIN(box_disk_mib, ${DISK_ALLOWANCE_MIB}) FROM queued_starts WHERE failed_at IS NULL
-        ) WHERE allowance_mib > ?`,
+        `SELECT MIN(allowance_mib) AS allowance_mib FROM (${WAITING_ALLOWANCES}) WHERE allowance_mib > ?`,
         headroom,
       )
       .one();
