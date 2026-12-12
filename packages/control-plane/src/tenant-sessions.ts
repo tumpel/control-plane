@@ -3939,7 +3939,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     );
     if (unused === undefined) return;
     await this.archiveSession(tenantId, sessionId, now);
-    await deleteTranscript(this.env.STORE, transcriptPrefix(tenantId, sessionId));
   }
 
   protected async deleteSession(tenantId: string, sessionId: string, now: number): Promise<SessionDeleted> {
