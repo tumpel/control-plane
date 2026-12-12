@@ -479,7 +479,8 @@ export abstract class TenantTriggers extends TenantWebhooks {
         origin.triggerId,
         origin.deliveryId,
       );
-      if (trigger.source.kind !== "Schedule") return;
+      // At triggers are deleted when claimed, so their turns have no schedule streak to settle.
+      if (trigger.source.kind !== "Schedule" || trigger.source.when.kind !== "Cron") return;
       this.db()
         .insert(tenantSchema.turnTriggerOrigins)
         .values({ turnId, triggerId: origin.triggerId, deliveryId: origin.deliveryId })
@@ -541,7 +542,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     const caller = { kind: "Person" as const, principalId: trigger.principalId };
     const hosts = await this.hostRecords(tenantId);
     const record = (turnId: string): void => {
-      if (trigger.source.kind !== "Schedule") return;
+      if (trigger.source.kind !== "Schedule" || trigger.source.when.kind !== "Cron") return;
       this.db()
         .insert(tenantSchema.turnTriggerOrigins)
         .values({ turnId, triggerId: origin.triggerId, deliveryId: origin.deliveryId })
