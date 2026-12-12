@@ -496,6 +496,8 @@ const SESSION_NAME_DRAWS = 10;
 
 type HeardReport = { heard_at: number; channel_protocol: number; present: number };
 
+const heldDiskMib = ({ diskHeldMib, suspendedDiskMib }: ReportedUsage): number => diskHeldMib + (suspendedDiskMib ?? 0);
+
 export type HostReport = {
   boxCapacity: number;
   channelProtocol: number;
@@ -2441,7 +2443,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       report.usage.memoryHeldMib ?? null,
       report.usage.memoryAvailableMib,
       report.usage.diskBudgetMib ?? null,
-      report.usage.diskHeldMib ?? null,
+      heldDiskMib(report.usage),
       report.usage.loadAverage,
       report.now,
     ).rowsWritten;
@@ -2715,7 +2717,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         report.usage.memoryHeldMib ?? null,
         report.usage.memoryAvailableMib,
         report.usage.diskBudgetMib ?? null,
-        report.usage.diskHeldMib ?? null,
+        heldDiskMib(report.usage),
         report.usage.loadAverage,
         reportedHealth,
         report.now,
