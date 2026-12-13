@@ -7,6 +7,7 @@ import {
   ChannelProtocol,
   ClaudeSetupSchema,
   CompactTranscriptPageSchema,
+  ConnectorSchema,
   CredentialHandoverSchema,
   EventCursorExpiredProblemSchema,
   EventPageSchema,
@@ -914,6 +915,89 @@ suite("sessions", () => {
       [{ snapshotId: request.snapshotId, snapshotSeq: 1, storageKey: request.storageKey }],
     );
     assert.equal(new URL(next.snapshots[0]?.downloadUrl ?? "").searchParams.get("X-Tumpel-Method"), "GET");
+  });
+
+  test("turn offers for recall carry the host name and the stored session name", async (t) => {
+    const secret = `whsec_${Buffer.from("scenario signing key").toString("base64")}`;
+    const origin = "https://recall.example.com";
+    const outbound = globalThis.fetch.bind(globalThis);
+    t.mock.method(
+      globalThis,
+      "fetch",
+      async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        if (url.origin !== origin) return outbound(input, init);
+        if (url.pathname === "/v2/me") return Response.json({ accountId: "account-one" });
+        if (url.pathname === "/v2/webhooks/whk_one/events") return Response.json({ events: [] });
+        return Response.json({ id: "whk_one", secret }, { status: 201 });
+      },
+    );
+    const { bearer, getJson, host, hostId, tenantId, tool, sessionStart } = await tenant();
+    const recall = await tool(
+      "tumpel_connector_create_static",
+      { name: "recall", url: `${origin}/mcp` },
+      ConnectorSchema,
+    );
+    const connected = await call(`/v1/static-connectors/${recall.connectorId}/token?updatedAt=${recall.updatedAt}`, {
+      method: "PUT",
+      headers: { "content-type": "application/json", ...bearer },
+      body: JSON.stringify({ value: "recall-test-token" }),
+    });
+    assert.equal(connected.status, 200);
+    assert.equal(ConnectorSchema.parse(await connected.json()).status.state, "Connected");
+
+    const start = await sessionStart();
+    const { secretSetId } = await getJson(`/v1/personas/${start.personaId}`, PersonaSchema);
+    const persona = await tool(
+      "tumpel_persona_create",
+      { name: "Recall", harness: "ClaudeCode", secretSetId, connectorIds: [recall.connectorId], files: [] },
+      PersonaSchema,
+    );
+    const listed = await tool("tumpel_host_list", {}, HostSchema.array());
+    const listedHost = listed.find((entry) => entry.hostId === hostId);
+    assert.ok(listedHost);
+    const started = await tool(
+      "tumpel_session_start",
+      { ...start, personaId: persona.personaId, prompt: "name the box" },
+      StartedSessionSchema,
+    );
+    const { sessionId, name } = started.session;
+    assert.ok(name);
+    const offer = await host.next("TurnOffer");
+    const { variables } = offer.credential;
+    const hostVariable = { name: "RECALL_HOST", value: listedHost.name };
+    assert.deepEqual(
+      variables.find((variable) => variable.name === "RECALL_HOST"),
+      hostVariable,
+    );
+    assert.deepEqual(
+      variables.find((variable) => variable.name === "RECALL_SESSION_NAME"),
+      {
+        name: "RECALL_SESSION_NAME",
+        value: name,
+      },
+    );
+    const handovers = await tool("tumpel_session_handovers", { sessionId }, CredentialHandoverSchema.array());
+    assert.deepEqual(
+      handovers.map((handover) => handover.variableNames),
+      [["ANTHROPIC_API_KEY", "GITHUB_TOKEN", "RECALL_PROVIDER_SESSION_ID", "RECALL_HOST", "RECALL_SESSION_NAME"]],
+    );
+
+    await host.claims(offer);
+    await host.finishes(offer);
+    await tenantSql(tenantId, "UPDATE sessions SET name = NULL WHERE session_id = ?", sessionId);
+    const turn = await tool("tumpel_turn_send", { sessionId, prompt: "name the box again" }, TurnSchema);
+    const next = await host.next("TurnOffer");
+    assert.equal(next.turnId, turn.turnId);
+    const nextVariables = next.credential.variables;
+    assert.deepEqual(
+      nextVariables.find((variable) => variable.name === "RECALL_HOST"),
+      hostVariable,
+    );
+    assert.equal(
+      nextVariables.some((variable) => variable.name === "RECALL_SESSION_NAME"),
+      false,
+    );
   });
 
   test("a turn whose lines arrive up to its completion reads back whole in one page that reads finished", async () => {
