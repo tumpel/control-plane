@@ -96,6 +96,45 @@ test("a warm box whose replayed offer meets a storage failure is welcomed and it
   assert.deepEqual(back.take("TurnWithdrawn"), { type: "TurnWithdrawn", turnId: offer.turnId });
 });
 
+test("a replayed offer for the box BoxGone left is withdrawn, and the offer on the turn's new box stands", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1", { protocolVersion: 45 });
+  const session = await world.startSession({ prompt: "finish and stay warm", tags: [], boxRetention: "Warm" });
+  const first = host.takeOffer();
+  await host.claims(first);
+  await host.finishes(first);
+  await world.fetch(
+    world.owner,
+    "POST",
+    `/v1/sessions/${session.sessionId}/turns`,
+    JSON.stringify({ prompt: "requeued onto a new box" }),
+  );
+  const old = host.takeOffer();
+  const carried = host.carried();
+  const unheard = { ...carried, received: carried.received - 1, sent: carried.sent + 1 };
+  const boxGone = { type: "BoxGone", sessionId: old.sessionId, boxId: old.boxId };
+  host.raw({ type: "Frame", seq: unheard.sent, ack: unheard.received, message: boxGone });
+  const [requeued] = await world.until(
+    "the turn offered on a new box",
+    () => host.received("TurnOffer"),
+    (offers) => offers.length > 0,
+  );
+  assert.ok(requeued !== undefined && "boxId" in requeued && requeued.boxId !== old.boxId);
+  host.take("TurnOffer");
+
+  const back = await world.reconnect(host, { carried: unheard });
+
+  await world.until("the reconnected host is welcomed", () => back.isWelcomed(), Boolean);
+  await world.settle();
+  assert.deepEqual(back.received("TurnWithdrawn"), [{ type: "TurnWithdrawn", turnId: old.turnId }]);
+  assert.deepEqual(
+    back.received("TurnOffer").map((offer) => ("boxId" in offer ? offer.boxId : null)),
+    [requeued.boxId],
+  );
+  assert.equal((await world.turn(old.turnId)).state, "Offered");
+});
+
 test("tumpel_persona_get over MCP answers a tool error that starts with StorageFailed", async (t) => {
   const world = await World.open();
   t.after(() => world.close());

@@ -67,7 +67,6 @@ import {
 } from "./secret-members.ts";
 import type { SnapshotDeletionMessage } from "./session-archive.ts";
 import { checkStart, refusalCode, sendFailure, startRefusal, stranded, unplaced } from "./sessions.ts";
-import { storageFailed } from "./storage.ts";
 import {
   recordSupervisorUpdate,
   type SupervisorUpdateMessage,
@@ -879,15 +878,9 @@ export class Tenant extends TenantRecallWebhooks {
     readUsage: () => ({ usage: this.usageMeter().usage(Date.now()) }),
     readLimits: () => ({ limits: this.limits }),
     setLimits: async (input) => ({ limits: await this.setLimits(input) }),
-    prepareOffer: async ({ tenantId, turnId, hostId, now }) => {
-      const entered = this.turnRow(turnId);
-      return {
-        prepared: await this.prepareOffer(tenantId, turnId, hostId, now).catch((error: unknown) => {
-          if (entered === null || !storageFailed(error)) throw error;
-          return this.failUnpreparedOffer(tenantId, entered, error, now);
-        }),
-      };
-    },
+    prepareOffer: async ({ tenantId, turnId, hostId, boxId, now }) => ({
+      prepared: await this.prepareOffer(tenantId, turnId, hostId, boxId, now),
+    }),
     hostMessage: async ({ tenantId, hostId, message }) => ({
       reply: await this.hostMessage(tenantId, hostId, message),
     }),

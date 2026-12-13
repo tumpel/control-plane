@@ -146,8 +146,8 @@ import {
   PinResultSchema,
   PrepareClaudeSetupInputSchema,
   PrepareClaudeSetupResultSchema,
-  PrepareOfferInputSchema,
   PrepareOfferResultSchema,
+  PrepareOfferInputSchema as PrepareTurnOfferInputSchema,
   ReadLimitsInputSchema,
   ReadLimitsResultSchema,
   ReadUsageInputSchema,
@@ -205,6 +205,7 @@ import {
   StopSessionInputSchema,
   StopSessionResultSchema,
   StoredPersonaSchema,
+  StoredTurnOfferSchema,
   SubmitClaudeSetupCodeInputSchema,
   SubmitClaudeSetupCodeResultSchema,
   SupervisorUpdateInputSchema,
@@ -236,6 +237,7 @@ import { z } from "zod";
 import { problem } from "./http.ts";
 import { StorageFailed } from "./storage.ts";
 
+const PrepareOfferInputSchema = PrepareTurnOfferInputSchema.extend({ boxId: StoredTurnOfferSchema.shape.boxId });
 const ReadPersonaSecretKeysInputSchema = GetPersonaInputSchema.pick({ tenantId: true, personaId: true });
 const ReadSecretSetKeysInputSchema = ReadPersonaSecretKeysInputSchema.pick({ tenantId: true }).extend({
   secretSetIds: StoredPersonaSchema.shape.secretSetIds,
