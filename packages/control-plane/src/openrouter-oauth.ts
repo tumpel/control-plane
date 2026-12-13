@@ -83,7 +83,7 @@ const ErrorBodySchema = z.object({
   message: z.string().optional(),
 });
 
-const errorText = (text: string): string => {
+export const errorText = (text: string): string => {
   const body = ErrorBodySchema.safeParse(parseJson(text));
   if (!body.success) return "no error message";
   const { error, message } = body.data;
