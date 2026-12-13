@@ -179,6 +179,7 @@ const credentialRefused = (refusal: CredentialRefusal, owner: string, harness: s
 
 export const why = (refused: Unplaceable): string => {
   const named = refused.host.name;
+  if (refused.reason === "Paused") return `${named} is paused`;
   if (refused.reason === "NotOnline" && refused.host.state === "Offline")
     return `${named} has not reported to the control plane within its heartbeat grace and counts as Degraded until it sends a heartbeat`;
   if (refused.reason === "NotOnline") return `${named} is ${refused.host.state}`;
@@ -206,7 +207,12 @@ export const why = (refused: Unplaceable): string => {
 const capitalized = (text: string): string => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
 
 const roomless = (hosts: readonly Unplaceable[]): boolean =>
-  hosts.some(({ reason }) => reason === "MemoryFull" || reason === "UnderPressure");
+  hosts.some(({ reason }) => reason === "MemoryFull" || reason === "UnderPressure" || reason === "Paused");
+
+const resumable = (hosts: readonly Unplaceable[], fix: string): string =>
+  hosts.some(({ reason }) => reason === "Paused")
+    ? `Resume a paused host, or ${fix.charAt(0).toLowerCase()}${fix.slice(1)}`
+    : fix;
 
 const roomFix = (hosts: readonly Unplaceable[], box: "Session" | "Setup", retry: string): string => {
   const full = fullUsages(hosts);
@@ -215,7 +221,10 @@ const roomFix = (hosts: readonly Unplaceable[], box: "Session" | "Setup", retry:
     : `Wait for the host's running boxes to free memory or disk, or enrol another host, then ${retry}`;
 };
 
-export const placeableFix = (hosts: Unplaceable[], box: "Session" | "Setup", retry: string): string => {
+export const placeableFix = (hosts: Unplaceable[], box: "Session" | "Setup", retry: string): string =>
+  resumable(hosts, unpausedFix(hosts, box, retry));
+
+const unpausedFix = (hosts: Unplaceable[], box: "Session" | "Setup", retry: string): string => {
   const [lacking] = hosts.flatMap((each) => (each.reason === "NoImage" ? [each.image] : []));
   if (lacking === undefined && hosts.some(({ reason }) => reason === "NoConnectors")) {
     return `Let a host update its supervisor to the current release, or use a persona without connectors, then ${retry}`;
@@ -272,7 +281,7 @@ export const unplaced = (
       code: "PoolExhausted",
       title: "No host has room for another box",
       detail: `no host of your tenant has room for another box: ${detail}`,
-      fix: roomFix(hosts, "Session", retry),
+      fix: resumable(hosts, roomFix(hosts, "Session", retry)),
     });
   }
   return refuse(409, {

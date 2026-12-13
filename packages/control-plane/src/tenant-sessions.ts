@@ -117,6 +117,7 @@ import {
   type HeldBox,
   type HostHeadroom,
   type ImageAvailability,
+  keepsPausedWait,
   type NeverPlaceableCause,
   neverPlaceable,
   type Placement,
@@ -2273,7 +2274,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         await this.offer(tenantId, session, turn);
         continue;
       }
-      if (onShort === "Wait" || this.stoppingOn(hostId)) return;
+      if (onShort === "Wait" || this.stoppingOn(hostId) || keepsPausedWait(host, usage, box)) return;
       this.ctx.storage.sql.exec("UPDATE sessions SET state = 'Stopped' WHERE session_id = ?", session.session_id);
     }
   }
@@ -3695,7 +3696,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const held =
       placement.kind === "Refused" &&
       isCold(current.state) &&
-      !placement.hosts.some(({ reason }) => reason === "UnderPressure") &&
+      (this.fitsSomeHost(
+        placement.hosts.flatMap(({ reason, host }) =>
+          reason === "Paused" && usages.some(({ hostId }) => hostId === host.hostId) ? [host] : [],
+        ),
+        usages,
+        image.image,
+        boxSizeOf(current),
+      ) ||
+        !placement.hosts.some(({ reason }) => reason === "UnderPressure")) &&
       this.fitsSomeHost(admitted, usages, image.image, boxSizeOf(current));
     if (placement.kind === "Refused" && !held) {
       const unplaced: Extract<Sent, { kind: "Unplaced" }> = { kind: "Unplaced", hosts: placement.hosts };

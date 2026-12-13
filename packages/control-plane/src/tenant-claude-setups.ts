@@ -31,6 +31,7 @@ import { newId } from "./id.ts";
 import { keyStoreOf } from "./key-store.ts";
 import {
   type ImageAvailability,
+  keepsPausedWait,
   memoryAction,
   type Placement,
   placeSession,
@@ -234,7 +235,7 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
       if (this.claimsWait(row)) await this.offerSetupBox(row);
       return;
     }
-    if (onShort === "Wait" || this.stoppingOn(hostId)) return;
+    if (onShort === "Wait" || this.stoppingOn(hostId) || keepsPausedWait(host, usage, box)) return;
     const inputs = await this.setupPlacementInputs(tenantId, row.harness, row.harness_version, now);
     const placement = inputs.kind === "ReleaseUnreadable" ? inputs : this.placeSetupBox(tenantId, inputs, now);
     if (!this.claimsWait(row)) return;
