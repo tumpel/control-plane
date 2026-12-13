@@ -86,7 +86,7 @@ export const hostKey = (): { privateKey: KeyObject; publicKey: string } => {
 export type SupervisorOptions = {
   boxCapacity: number;
   protocolVersion: number;
-  channelProtocolOldest: number;
+  channelProtocolOldest: number | undefined;
   carried: Carried;
   resend: HostMessage[];
   usage: HostUsage;

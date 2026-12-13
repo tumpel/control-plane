@@ -448,16 +448,17 @@ export const patchHost = async (
   const raised =
     updated.memoryOversubscriptionPercent > host.memoryOversubscriptionPercent ||
     updated.diskOversubscriptionPercent > host.diskOversubscriptionPercent;
-  if (patch.placement === "Open" || (raised && (await oversubscribing(env.DB, hostId)))) {
+  if (patch.placement === "Open" || (raised && (await oversubscribing(env, tenantId, hostId)))) {
     await env.HOST.get(env.HOST.idFromName(hostId)).raiseWake();
     await tenantApi(env.TENANT, tenantId).call("hostAdmissionRaised", { tenantId, hostId, now });
   }
   return { ok: true, value: toHost(updated) };
 };
 
-const oversubscribing = async (db: D1Database, hostId: string): Promise<boolean> => {
-  const { channelProtocol } = (await protocolsOf(db, [hostId]))[hostId] ?? NO_PROTOCOLS;
-  return channelProtocol.state === "Reported" && oversubscribes(channelProtocol.channelProtocolVersion);
+const oversubscribing = async (env: Pick<Env, "TENANT">, tenantId: string, hostId: string): Promise<boolean> => {
+  const { usage } = await tenantApi(env.TENANT, tenantId).call("listHostUsage", { tenantId });
+  const report = usage.find((each) => each.hostId === hostId);
+  return report !== undefined && oversubscribes(report.channelProtocol);
 };
 
 const refusedPatch = (hostId: string, current: HostEntry): Refused => {
