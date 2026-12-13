@@ -44,6 +44,8 @@ const NOUNS = {
   OAuthConnectors: "connector",
   Subscriptions: "subscription",
   Triggers: "trigger",
+  Arbiters: "arbiter",
+  Rulings: "ruling",
 };
 const VERBS = {
   Identity_listTenants: "tenants",
@@ -93,6 +95,8 @@ const DEVICE_WIRE = "device-code wire the CLI signs in with before it holds a to
 const RELEASE_DOWNLOAD = "release download the installer and the supervisor fetch without sign-in";
 const DELIVERY_CHANNEL = "delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19";
 const TOOLS_LATER = "tool management of #236: served from task 4, CLI in task 7";
+const ARBITERS_LATER = "arbiters of tumpel/protocol#208: served from tasks 3, 5 and 6, CLI in task 8";
+const CREWS_LATER = "crews of tumpel/protocol#209: served and given a CLI by its later tasks";
 
 const ALLOWLIST = {
   DeviceFlow_approve: BROWSER_ONLY,
@@ -137,6 +141,20 @@ const ALLOWLIST = {
   Tools_list: TOOLS_LATER,
   Tools_listVersions: TOOLS_LATER,
   Tools_patch: TOOLS_LATER,
+  Arbiters_create: ARBITERS_LATER,
+  Arbiters_delete: ARBITERS_LATER,
+  Arbiters_get: ARBITERS_LATER,
+  Arbiters_list: ARBITERS_LATER,
+  Arbiters_rule: ARBITERS_LATER,
+  Arbiters_update: ARBITERS_LATER,
+  Rulings_get: ARBITERS_LATER,
+  Rulings_list: ARBITERS_LATER,
+  Rulings_recordOutcome: ARBITERS_LATER,
+  Crews_create: CREWS_LATER,
+  Crews_delete: CREWS_LATER,
+  Crews_get: CREWS_LATER,
+  Crews_list: CREWS_LATER,
+  Crews_update: CREWS_LATER,
 };
 
 const CLI_ONLY = {
