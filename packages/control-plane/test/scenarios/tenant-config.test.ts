@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { after, before, test } from "node:test";
 import {
+  ArbiterSchema,
   ConfigPlanSchema,
   EffectiveHarnessVersionSchema,
   EnrolledHostSchema,
@@ -574,4 +575,36 @@ test("config apply writes a persona's maxIdleSeconds, writes 0 when the config d
   await apply(unlimited, local, SECRET);
   assert.deepEqual(await plan(unlimited, local), []);
   assert.equal(await read(), 0);
+});
+
+test("config apply creates an arbiter on a set the same apply creates, then deletes both in one apply", async () => {
+  const local = { "reviewer/CLAUDE.md": REVIEWER_MEMORY, "reviewer/settings.json": REVIEWER_SETTINGS };
+  const [fixture] = FIXTURE.personas;
+  assert.ok(fixture);
+  const { secretSetName, ...reviewer } = fixture;
+  const kept = { ...FIXTURE, personas: [{ ...reviewer, secretSetNames: [secretSetName] }] };
+  const judged = {
+    ...kept,
+    secretSets: [...kept.secretSets, { name: "judges", secrets: [] }],
+    arbiters: [{ name: "judge", provider: "OpenRouter", model: "typesafe/jev-1.14", secretSetName: "judges" }],
+  };
+  await apply(kept, local, SECRET);
+  const changed = async (config: unknown) =>
+    (await apply(config, local, SECRET))
+      .filter((change) => change.action !== "Rewrite")
+      .map((change) => [change.action, change.resource, change.name]);
+  assert.deepEqual(await changed(judged), [
+    ["Create", "SecretSet", "judges"],
+    ["Create", "Arbiter", "judge"],
+  ]);
+  assert.deepEqual(await plan(judged, local), []);
+  const sets = SecretSetSchema.array().parse(await getJson("/v1/secret-sets"));
+  const [arbiter] = ArbiterSchema.array().parse(await getJson("/v1/arbiters"));
+  assert.equal(arbiter?.secretSetId, sets.find((set) => set.name === "judges")?.secretSetId);
+
+  assert.deepEqual(await changed({ ...kept, arbiters: [] }), [
+    ["Delete", "Arbiter", "judge"],
+    ["Delete", "SecretSet", "judges"],
+  ]);
+  assert.deepEqual(await getJson("/v1/arbiters"), []);
 });
