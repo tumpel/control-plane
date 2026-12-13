@@ -27,6 +27,9 @@ const NON_TRANSIENT_FAILURE_CODES: Partial<Record<TurnFailureReason, ProblemCode
 
 export const advancesStreak = (reason: TurnFailureReason): boolean => NON_TRANSIENT_FAILURE_CODES[reason] !== undefined;
 
+export const capacityFailure = (reason: TurnFailureReason): boolean =>
+  reason === "PlanLimitReached" || reason === "PoolExhausted";
+
 export const nonTransientPauseMessage = (reason: TurnFailureReason, turnId: string, detail: string): string =>
   boundedTo(
     SubscriptionPausedByRequestSchema.shape.message.maxLength,

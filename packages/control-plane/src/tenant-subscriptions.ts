@@ -34,7 +34,7 @@ import {
   type TurnRow,
   type TurnSettled,
 } from "./tenant-sessions.ts";
-import { nonTransientPauseMessage, REPEATED_NON_TRANSIENT_FAILURE_LIMIT } from "./turn-failures.ts";
+import { capacityFailure, nonTransientPauseMessage, REPEATED_NON_TRANSIENT_FAILURE_LIMIT } from "./turn-failures.ts";
 
 export type Subscription = z.infer<typeof SubscriptionSchema>;
 type SubscriptionCreate = z.infer<typeof CreateSubscriptionInputSchema>["subscription"];
@@ -808,7 +808,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (settled.kind === "Completed" || delivery.composed === 0) {
       sql.exec("DELETE FROM subscription_turns WHERE turn_id = ?", delivery.turn_id);
     }
-    if (settled.kind === "Failed" && settled.reason === "Cancelled") return;
+    if (settled.kind === "Failed" && (settled.reason === "Cancelled" || capacityFailure(settled.reason))) return;
     sql.exec(
       `UPDATE subscriptions SET delivery_failures_in_a_row = CASE WHEN ?1 THEN delivery_failures_in_a_row + 1 ELSE 0 END,
         updated_at = ?2 WHERE subscription_id = ?3`,
@@ -854,7 +854,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
         );
       }
       if (
-        (event.event === "TurnFailed" || event.event === "SessionFailed") &&
+        ((event.event === "TurnFailed" && !capacityFailure(event.reason)) || event.event === "SessionFailed") &&
         this.countFailure(subscriptionId, "CrewFailing", now)
       ) {
         continue;
