@@ -3998,12 +3998,38 @@ export abstract class TenantSessions extends DurableObject<Env> {
           sessionId,
         )
         .toArray();
-      const expired = pending.filter((request) => this.uploadSecondsLeft(request.created_at, now) < 1);
-      for (const { created_at: _, ...request } of expired) {
-        const detail = `the host had not answered snapshot ${request.snapshot_id} when its upload URLs expired, so stopping the session again gave it up`;
-        this.recordSnapshotFailure(request, "NotAnswered", detail, iso(now));
+      const live: typeof pending = [];
+      for (const request of pending) {
+        if (this.uploadSecondsLeft(request.created_at, now) >= 1) {
+          live.push(request);
+          continue;
+        }
+        const { created_at: _, ...expired } = request;
+        const detail = `the host had not answered snapshot ${expired.snapshot_id} when its upload URLs expired, so stopping the session again gave it up`;
+        this.recordSnapshotFailure(expired, "NotAnswered", detail, iso(now));
       }
-      await this.stopBox(tenantId, session, latest);
+      if (live.length === 0) {
+        await this.stopBox(tenantId, session, latest);
+        return { kind: "Stopping", session: this.presentSession(tenantId, sessionId) };
+      }
+      const stoppingOnBox = (): SessionRow | null => {
+        const current = this.sessionRow(sessionId);
+        return current?.state === "Stopping" && current.box_id === session.box_id && current.host_id === session.host_id
+          ? current
+          : null;
+      };
+      for (const request of live) {
+        const order = await this.snapshotOrder(request, request.created_at);
+        const current = stoppingOnBox();
+        if (current === null) return { kind: "Stopping", session: this.presentSession(tenantId, sessionId) };
+        const stillPending = durableDb(this.ctx.storage, tenantSchema)
+          .select({ snapshotId: tenantSchema.snapshotRequests.snapshotId })
+          .from(tenantSchema.snapshotRequests)
+          .where(eq(tenantSchema.snapshotRequests.snapshotId, request.snapshot_id))
+          .get();
+        if (stillPending === undefined) continue;
+        await this.host(current.host_id).send(order);
+      }
       return { kind: "Stopping", session: this.presentSession(tenantId, sessionId) };
     }
     if (session.state === "Suspended" || session.state === "Stopped" || session.state === "Failed") {
