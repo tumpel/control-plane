@@ -110,10 +110,12 @@ import { PackCleanup } from "./pack-cleanup.ts";
 import { personaFileKey, sha256Hex } from "./persona-files";
 import {
   type BoxSize,
+  carries,
   DISK_ALLOWANCE_MIB,
   degradedOnly,
   diskHeadroomMib,
   diskWakeMib,
+  fitsHost,
   type HeldBox,
   type HostHeadroom,
   type ImageAvailability,
@@ -2266,7 +2268,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const session = turn === null ? null : this.sessionRow(turn.session_id);
       if (turn === null || session === null)
         throw new Error(`turn ${waiting.turn_id} vanished while it waited for room`);
-      const [usage] = this.hostUsageWithout(tenantId, session.session_id, hostId);
+      const [usage] = this.hostUsageWithout(tenantId, session.session_id, hostId, "Free");
       if (usage === undefined) return;
       const box = boxSizeOf(session);
       const short = shortOf(usage, host, box);
@@ -3039,7 +3041,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return heard !== undefined && pressureOn(heard) !== null;
   }
 
-  private hostUsageWithout(tenantId: string, sessionId: string | null, hostId: string | null): ReportedHostUsage[] {
+  private hostUsageWithout(
+    tenantId: string,
+    sessionId: string | null,
+    hostId: string | null,
+    unsent: "Held" | "Free" = "Held",
+  ): ReportedHostUsage[] {
     const now = Date.now();
     const absentBefore = now - presenceGraceMs(settingsOf(this.env)) - 1;
     return durableDb(this.ctx.storage, tenantSchema)
@@ -3060,6 +3067,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
               LEFT JOIN session_box_disk d ON d.session_id = s.session_id
             WHERE s.state IN ('Starting', 'Running', 'Idle', 'Stopping') AND s.session_id IS NOT ${sessionId}
               AND (${hostId} IS NULL OR s.host_id = ${hostId})
+              AND NOT (${unsent === "Free" ? 1 : 0}
+                AND EXISTS (SELECT 1 FROM turns t WHERE t.session_id = s.session_id AND t.host_id = s.host_id
+                  AND t.box_id = s.box_id AND t.state = 'Offered' AND t.offer_sent = 0)
+                AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.session_id = s.session_id
+                  AND t.state IN ('Offered', 'Running') AND t.offer_sent = 1))
             UNION ALL
             SELECT c.host_id, 0, 0, c.box_memory_mib, c.box_disk_mib FROM claude_setups c
             WHERE c.state IN ('Starting', 'AwaitingCode', 'Minting') AND (${hostId} IS NULL OR c.host_id = ${hostId})
@@ -3696,11 +3708,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const held =
       placement.kind === "Refused" &&
       isCold(current.state) &&
-      (this.fitsSomeHost(
-        placement.hosts.flatMap((each) => (each.reason === "Paused" ? [each.host] : [])),
-        usages,
-        image.image,
-        boxSizeOf(current),
+      (placement.hosts.some(
+        (each) =>
+          each.reason === "Paused" &&
+          carries(each.host, image.image) &&
+          usages.some((usage) => usage.hostId === each.host.hostId && fitsHost(usage, each.host, boxSizeOf(current))),
       ) ||
         !placement.hosts.some(({ reason }) => reason === "UnderPressure")) &&
       this.fitsSomeHost(admitted, usages, image.image, boxSizeOf(current));
