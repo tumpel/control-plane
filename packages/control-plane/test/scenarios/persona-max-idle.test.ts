@@ -47,9 +47,19 @@ test("a persona stores maxIdleSeconds only when sent, keeps it through an update
   const renamed = await world.fetch(world.owner, "PATCH", path, JSON.stringify({ name: "lead" }));
   assert.equal(renamed.status, 200, await renamed.clone().text());
   assert.equal((await read(personaId)).maxIdleSeconds, 600);
+  const raised = await world.fetch(
+    world.owner,
+    "PUT",
+    path,
+    JSON.stringify({ name: "lead", connectorIds: [], files: [], boxRetention: "Warm", maxIdleSeconds: 1800 }),
+  );
+  assert.equal(raised.status, 200, await raised.clone().text());
+  assert.equal((await read(personaId)).maxIdleSeconds, 1800);
 
+  const written = world.rowsWritten(world.owner);
   const cleared = await world.fetch(world.owner, "PATCH", path, JSON.stringify({ maxIdleSeconds: 0 }));
   assert.equal(cleared.status, 200, await cleared.clone().text());
+  assert.equal(world.rowsWritten(world.owner) - written, 4);
   assert.equal((await read(personaId)).maxIdleSeconds, 0);
   assert.deepEqual(rows(personaId), [0]);
 

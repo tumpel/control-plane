@@ -14,7 +14,7 @@ import {
   TranscriptFollowingSchema,
   TranscriptFollowSchema,
 } from "@tumpel/schemas";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, getTableColumns, inArray, type SQL } from "drizzle-orm";
 import type { z } from "zod";
 import type { ConfigWrite } from "./configs.ts";
 import { tenantLimits, tenants } from "./db/central-schema.ts";
@@ -158,18 +158,7 @@ const uniquely = <T>(write: () => T): Written<T> => {
 const DEFAULT_PERSONA = { name: "Default", harness: "ClaudeCode" } as const;
 const DEFAULT_SECRET_SET = "Default";
 
-type PersonaRow = {
-  persona_id: string;
-  tenant_id: string;
-  name: string;
-  harness: string;
-  box_memory_mib: number;
-  box_disk_mib: number;
-  box_retention: string;
-  tumpel_mcp: number;
-  created_at: number;
-  updated_at: number;
-};
+type PersonaRow = typeof tenantSchema.personas.$inferSelect & { maxIdleSeconds: number | null };
 
 type PersonaFileRow = {
   path: string;
@@ -178,9 +167,6 @@ type PersonaFileRow = {
   created_at: number;
   updated_at: number;
 };
-
-const PERSONA_SELECT =
-  "SELECT persona_id, tenant_id, name, harness, box_memory_mib, box_disk_mib, box_retention, tumpel_mcp, created_at, updated_at FROM personas";
 
 export const personaFileRows = (sql: SqlStorage, personaId: string): PersonaFileRow[] =>
   sql
@@ -199,22 +185,21 @@ const toPersona = (
   connectorIds: string[],
   secretSetIds: string[],
   toolIds: string[],
-  maxIdleSeconds: number | undefined,
 ): StoredPersona =>
   StoredPersonaSchema.parse({
     connectorIds,
     toolIds,
-    maxIdleSeconds,
-    personaId: row.persona_id,
-    tenantId: row.tenant_id,
+    maxIdleSeconds: row.maxIdleSeconds ?? undefined,
+    personaId: row.personaId,
+    tenantId: row.tenantId,
     name: row.name,
     harness: row.harness,
     secretSetId: secretSetIds[0],
     secretSetIds,
-    boxMemoryMib: row.box_memory_mib,
-    boxDiskMib: row.box_disk_mib,
-    boxRetention: row.box_retention,
-    tumpelMcp: row.tumpel_mcp === 1,
+    boxMemoryMib: row.boxMemoryMib,
+    boxDiskMib: row.boxDiskMib,
+    boxRetention: row.boxRetention,
+    tumpelMcp: row.tumpelMcp === 1,
     files: files.map((file) => ({
       path: file.path,
       digest: file.digest,
@@ -222,8 +207,8 @@ const toPersona = (
       createdAt: file.created_at,
       updatedAt: file.updated_at,
     })),
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
   });
 
 type SecretSetRow = { secret_set_id: string; name: string; created_at: number; updated_at: number };
@@ -980,45 +965,39 @@ export class Tenant extends TenantRecallWebhooks {
     const connectorIds = sql
       .exec<{ connector_id: string }>(
         "SELECT connector_id FROM persona_connectors WHERE persona_id = ? ORDER BY rowid",
-        row.persona_id,
+        row.personaId,
       )
       .toArray()
       .map((each) => each.connector_id);
-    const secretSetIds = this.personaSecretSets(row.persona_id).map(({ secretSetId }) => secretSetId);
+    const secretSetIds = this.personaSecretSets(row.personaId).map(({ secretSetId }) => secretSetId);
     const toolIds = sql
       .exec<{ tool_id: string }>(
         "SELECT tool_id FROM persona_tools WHERE persona_id = ? ORDER BY position",
-        row.persona_id,
+        row.personaId,
       )
       .toArray()
       .map((each) => each.tool_id);
-    const [maxIdle] = sql
-      .exec<{ max_idle_seconds: number }>(
-        "SELECT max_idle_seconds FROM persona_max_idle WHERE persona_id = ?",
-        row.persona_id,
-      )
-      .toArray();
-    return toPersona(
-      row,
-      personaFileRows(sql, row.persona_id),
-      connectorIds,
-      secretSetIds,
-      toolIds,
-      maxIdle?.max_idle_seconds,
-    );
+    return toPersona(row, personaFileRows(sql, row.personaId), connectorIds, secretSetIds, toolIds);
+  }
+
+  private personaRows(where: SQL | undefined): PersonaRow[] {
+    const { personas, personaMaxIdle } = tenantSchema;
+    return durableDb(this.ctx.storage, tenantSchema)
+      .select({ ...getTableColumns(personas), maxIdleSeconds: personaMaxIdle.maxIdleSeconds })
+      .from(personas)
+      .leftJoin(personaMaxIdle, eq(personaMaxIdle.personaId, personas.personaId))
+      .where(where)
+      .orderBy(personas.createdAt, personas.personaId)
+      .all();
   }
 
   protected listPersonas(tenantId: string): StoredPersona[] {
-    return this.ctx.storage.sql
-      .exec<PersonaRow>(`${PERSONA_SELECT} WHERE tenant_id = ? ORDER BY created_at, persona_id`, tenantId)
-      .toArray()
-      .map((row) => this.persona(row));
+    return this.personaRows(eq(tenantSchema.personas.tenantId, tenantId)).map((row) => this.persona(row));
   }
 
   protected getPersona(tenantId: string, personaId: string): StoredPersona | null {
-    const [row] = this.ctx.storage.sql
-      .exec<PersonaRow>(`${PERSONA_SELECT} WHERE tenant_id = ? AND persona_id = ?`, tenantId, personaId)
-      .toArray();
+    const { personas } = tenantSchema;
+    const [row] = this.personaRows(and(eq(personas.tenantId, tenantId), eq(personas.personaId, personaId)));
     return row === undefined ? null : this.persona(row);
   }
 
@@ -1065,12 +1044,12 @@ export class Tenant extends TenantRecallWebhooks {
   }
 
   private writeMaxIdle(personaId: string, maxIdleSeconds: number): void {
-    this.ctx.storage.sql.exec(
-      `INSERT INTO persona_max_idle (persona_id, max_idle_seconds) VALUES (?, ?)
-      ON CONFLICT (persona_id) DO UPDATE SET max_idle_seconds = excluded.max_idle_seconds`,
-      personaId,
-      maxIdleSeconds,
-    );
+    const { personaMaxIdle } = tenantSchema;
+    durableDb(this.ctx.storage, tenantSchema)
+      .insert(personaMaxIdle)
+      .values({ personaId, maxIdleSeconds })
+      .onConflictDoUpdate({ target: personaMaxIdle.personaId, set: { maxIdleSeconds } })
+      .run();
   }
 
   private writeSecretSets(personaId: string, ids: readonly string[]): void {
