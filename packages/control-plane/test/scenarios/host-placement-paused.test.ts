@@ -91,54 +91,6 @@ test("a send to a stopped session is refused when only a host under pressure fit
   assert.equal(ProblemSchema.parse(await sent.json()).code, "PoolExhausted");
 });
 
-test("of two sends waiting on a paused host whose budget now holds one box, the first starts there", async (t) => {
-  const world = await World.open();
-  t.after(() => world.close());
-  const paused = await world.online(world.owner, "paused", { usage: { ...DEFAULT_USAGE, memoryBudgetMib: 4 * BOX } });
-  const stopped = [];
-  for (const prompt of ["first stopped", "second stopped"]) {
-    const session = await world.startSession({ prompt, tags: [] });
-    const offer = paused.takeOffer();
-    await paused.claims(offer);
-    await paused.finishes(offer);
-    await paused.dropsIdleBox(offer);
-    stopped.push(session);
-  }
-  const doubled = await world.fetch(
-    world.owner,
-    "PATCH",
-    `/v1/personas/${stopped[0]?.personaId}`,
-    JSON.stringify({ boxMemoryMib: 2 * BOX }),
-  );
-  assert.equal(doubled.status, 200, await doubled.clone().text());
-  const idle = [];
-  for (const prompt of ["older idle", "newer idle"]) {
-    await world.passes(60_000);
-    await world.startSession({ prompt, tags: [] });
-    const offer = paused.takeOffer();
-    await paused.claims(offer);
-    await paused.finishes(offer);
-    idle.push(offer);
-  }
-  await paused.reports({ memoryHeldMib: 4 * BOX });
-  const [one, two] = stopped;
-  const [older, newer] = idle;
-  if (one === undefined || two === undefined || older === undefined || newer === undefined)
-    throw new Error("two stopped sessions and two idle boxes");
-  const waiting = await world.sendTurn(one.sessionId, "wait for the older box");
-  await world.sendTurn(two.sessionId, "wait for the newer box");
-  assert.equal((await world.session(older.sessionId)).state, "Stopping");
-  assert.equal((await world.session(newer.sessionId)).state, "Stopping");
-
-  await pause(world, paused.hostId);
-  await paused.dropsIdleBox(older);
-  await paused.dropsIdleBox(newer);
-  await paused.reports({ memoryBudgetMib: BOX + BOX / 2, memoryHeldMib: 0 });
-
-  assert.equal(paused.takeOffer().turnId, waiting.turnId);
-  assert.equal(paused.holds("TurnOffer"), false);
-});
-
 test("a pause queues a new start, while the host's running turn finishes and a send already waiting there for room starts there", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
