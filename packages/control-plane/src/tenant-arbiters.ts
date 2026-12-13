@@ -38,7 +38,7 @@ export abstract class TenantArbiters extends TenantRecallWebhooks {
     return row === undefined ? null : ArbiterSchema.parse(row);
   }
 
-  private secretSetRefusal(caller: RequestCaller, secretSetId: string, kept: string | null): SecretSetRefusal | null {
+  private secretSetRefusal(caller: RequestCaller, secretSetId: string): SecretSetRefusal | null {
     const db = durableDb(this.ctx.storage, tenantSchema);
     const set = db
       .select({ secretSetId: secretSets.secretSetId })
@@ -46,7 +46,7 @@ export abstract class TenantArbiters extends TenantRecallWebhooks {
       .where(eq(secretSets.secretSetId, secretSetId))
       .get();
     if (set === undefined) return { kind: "SecretSetNotFound" };
-    if (caller.kind !== "Turn" || secretSetId === kept) return null;
+    if (caller.kind !== "Turn") return null;
     const owned = db
       .select({ secretSetId: personaSecretSets.secretSetId })
       .from(sessions)
@@ -66,7 +66,7 @@ export abstract class TenantArbiters extends TenantRecallWebhooks {
     const arbiterId = newId();
     const written = uniquely(() =>
       this.ctx.storage.transactionSync(() => {
-        const refused = this.secretSetRefusal(caller, arbiter.secretSetId, null);
+        const refused = this.secretSetRefusal(caller, arbiter.secretSetId);
         if (refused !== null) return refused;
         durableDb(this.ctx.storage, tenantSchema)
           .insert(arbiters)
@@ -89,7 +89,7 @@ export abstract class TenantArbiters extends TenantRecallWebhooks {
       this.ctx.storage.transactionSync(() => {
         const current = this.getArbiter(tenantId, arbiterId);
         if (current === null) return { kind: "NotFound" as const };
-        const refused = this.secretSetRefusal(caller, arbiter.secretSetId, current.secretSetId);
+        const refused = this.secretSetRefusal(caller, arbiter.secretSetId);
         if (refused !== null) return refused;
         durableDb(this.ctx.storage, tenantSchema)
           .update(arbiters)

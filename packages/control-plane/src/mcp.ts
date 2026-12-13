@@ -491,7 +491,7 @@ export const TOOLS: ToolDefinition[] = [
     "PUT",
     "/v1/arbiters/{arbiterId}",
     ArbiterPathSchema.extend(ArbiterUpdateSchema.shape),
-    "Replace an arbiter's name, provider, model and secretSetId. A turn may keep the arbiter's secret set or name a set of its session's persona; any other is refused Forbidden.",
+    "Replace an arbiter's name, provider, model and secretSetId. A turn may name only a secret set of its session's persona; any other is refused Forbidden.",
   ),
   rest("tumpel_arbiter_delete", "DELETE", "/v1/arbiters/{arbiterId}", ArbiterPathSchema, "Delete an arbiter."),
   {

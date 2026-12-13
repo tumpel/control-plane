@@ -65,7 +65,7 @@ test("a person creates, reads, lists, replaces and deletes an arbiter, a taken n
   assert.equal((await send("DELETE", `/v1/secret-sets/${typesafeSet}`)).status, 204);
 });
 
-test("a turn names only a secret set of its session's persona, or keeps the one an arbiter already names, and is refused Forbidden for any other", async (t) => {
+test("a turn names only a secret set of its session's persona on create and update, and is refused Forbidden for any other, even the one an arbiter already names", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -102,12 +102,16 @@ test("a turn names only a secret set of its session's persona, or keeps the one 
   const byPerson = await world.fetch(world.owner, "POST", "/v1/arbiters", JSON.stringify(judge("person", otherSet)));
   assert.equal(byPerson.status, 200, await byPerson.clone().text());
   const { arbiterId: personId } = ArbiterSchema.parse(await byPerson.json());
-  const renamed = await tool(world, token, "tumpel_arbiter_update", {
-    arbiterId: personId,
-    ...judge("renamed", otherSet),
-  });
-  assert.equal(renamed.ok, true, renamed.text);
-  assert.equal(ArbiterSchema.parse(JSON.parse(renamed.text)).name, "renamed");
+  const renamed = await world.fetch(
+    token,
+    "PUT",
+    `/v1/arbiters/${personId}`,
+    JSON.stringify({ ...judge("renamed", otherSet), model: "typesafe/jev-1.15" }),
+  );
+  assert.equal(renamed.status, 403, await renamed.clone().text());
+  assert.equal(ProblemSchema.parse(await renamed.json()).code, "Forbidden");
+  const kept = ArbiterSchema.parse(await (await world.fetch(token, "GET", `/v1/arbiters/${personId}`)).json());
+  assert.deepEqual([kept.name, kept.model], ["person", "typesafe/jev-1.14"]);
 
   const deleted = await tool(world, token, "tumpel_arbiter_delete", { arbiterId: ownId });
   assert.equal(deleted.ok, true, deleted.text);
@@ -116,6 +120,51 @@ test("a turn names only a secret set of its session's persona, or keeps the one 
     ArbiterSchema.array()
       .parse(JSON.parse(listed.text))
       .map(({ name }) => name),
-    ["renamed"],
+    ["person"],
+  );
+});
+
+test("a config apply that would delete a secret set an arbiter names is refused Conflict naming the arbiter and changes nothing", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const [persona] = PersonaSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/personas")).json());
+  assert.ok(persona);
+  const created = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/arbiters",
+    JSON.stringify({
+      name: "judge",
+      provider: "OpenRouter",
+      model: "typesafe/jev-1.14",
+      secretSetId: persona.secretSetId,
+    }),
+  );
+  assert.equal(created.status, 200, await created.clone().text());
+
+  const applied = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/tenant-config/apply",
+    JSON.stringify({
+      config: { personas: [], secretSets: [], harnessPins: [], hosts: [] },
+      files: [],
+      secretValues: [],
+      expiryValues: [],
+    }),
+  );
+  assert.equal(applied.status, 409, await applied.clone().text());
+  const refusal = ProblemSchema.parse(await applied.json());
+  assert.equal(refusal.code, "Conflict");
+  assert.match(refusal.detail, new RegExp(`secret set ${persona.secretSetId}, which arbiter judge names`));
+  const personas = PersonaSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/personas")).json());
+  assert.deepEqual(
+    personas.map(({ personaId }) => personaId),
+    [persona.personaId],
+  );
+  const sets = SecretSetSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/secret-sets")).json());
+  assert.deepEqual(
+    sets.map(({ secretSetId }) => secretSetId),
+    [persona.secretSetId],
   );
 });

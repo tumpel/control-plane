@@ -1666,6 +1666,11 @@ export class Tenant extends TenantArbiters {
     }
     const deleted = this.deletedDuringApply(tenantId, writes);
     if (deleted !== null) return { kind: "Deleted", resource: deleted };
+    for (const write of writes) {
+      if (write.kind !== "DeleteSecretSet") continue;
+      const arbiters = this.arbitersNaming(write.secretSetId);
+      if (arbiters.length > 0) return { kind: "ArbiterInUse", secretSetId: write.secretSetId, arbiters };
+    }
     const refused = this.configBindingRefusal(tenantId, writes);
     if (refused !== null) return refused;
     const projectedTriggers: Trigger[] = [];

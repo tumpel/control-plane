@@ -278,6 +278,16 @@ const DeleteSecretSetOrArbiterInUseResultSchema = z.object({
     z.object({ kind: z.literal("ArbiterInUse"), arbiters: ArbiterSchema.shape.name.array().min(1) }),
   ]),
 });
+const ApplyConfigOrArbiterInUseResultSchema = z.object({
+  applied: z.union([
+    ...ApplyConfigResultSchema.shape.applied.options,
+    z.object({
+      kind: z.literal("ArbiterInUse"),
+      secretSetId: ArbiterSchema.shape.secretSetId,
+      arbiters: ArbiterSchema.shape.name.array().min(1),
+    }),
+  ]),
+});
 const ListArbitersInputSchema = ArbiterSchema.pick({ tenantId: true });
 const GetArbiterInputSchema = ArbiterSchema.pick({ tenantId: true, arbiterId: true });
 const CreateArbiterInputSchema = ListArbitersInputSchema.extend({
@@ -325,7 +335,7 @@ export const TENANT_OPERATIONS = {
   setSecretMember: { input: SetSecretMemberInputSchema, result: SetSecretMemberResultSchema },
   removeSecretMember: { input: RemoveSecretMemberInputSchema, result: RemoveSecretMemberResultSchema },
   deleteSecretSet: { input: DeleteSecretSetInputSchema, result: DeleteSecretSetOrArbiterInUseResultSchema },
-  applyConfig: { input: ApplyConfigInputSchema, result: ApplyConfigResultSchema },
+  applyConfig: { input: ApplyConfigInputSchema, result: ApplyConfigOrArbiterInUseResultSchema },
   listPins: { input: ListPinsInputSchema, result: ListPinsResultSchema },
   pin: { input: PinInputSchema, result: PinResultSchema },
   unpin: { input: UnpinInputSchema, result: UnpinResultSchema },
