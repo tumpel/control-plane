@@ -77,6 +77,8 @@ const SUBSCRIPTION_STATES = `WITH paused (subscription_id, state, variant) AS (
   UNION ALL SELECT subscription_id, 'Paused', json_object('state', 'Paused',
     'reason', json_object('kind', 'DeliveryFailed', 'turnId', turn_id), 'pausedAt', paused_at) FROM subscription_delivery_failed_pauses
   UNION ALL SELECT subscription_id, 'Paused', json_object('state', 'Paused',
+    'reason', json_object('kind', 'CreditExhausted', 'turnId', turn_id), 'pausedAt', paused_at) FROM subscription_credit_exhausted_pauses
+  UNION ALL SELECT subscription_id, 'Paused', json_object('state', 'Paused',
     'reason', json_object('kind', 'CrewFailing'), 'pausedAt', paused_at) FROM subscription_crew_failing_pauses
   UNION ALL SELECT subscription_id, 'Paused', json_object('state', 'Paused',
     'reason', json_object('kind', 'StartsRefused'), 'pausedAt', paused_at) FROM subscription_starts_refused_pauses
@@ -103,11 +105,13 @@ const STATE_TABLES = [
   "subscription_actives",
   "subscription_requested_pauses",
   "subscription_delivery_failed_pauses",
+  "subscription_credit_exhausted_pauses",
   "subscription_crew_failing_pauses",
   "subscription_starts_refused_pauses",
 ];
 
-const LIVE_SUBSCRIPTIONS = STATE_TABLES.map((table) => `SELECT subscription_id FROM ${table}`).join(" UNION ALL ");
+const LIVE_SUBSCRIPTIONS = `SELECT subscription_id FROM subscriptions AS s
+  WHERE NOT EXISTS (SELECT 1 FROM subscription_ends AS e WHERE e.subscription_id = s.subscription_id)`;
 
 const toSubscription = (tenantId: string, row: SubscriptionRow): Subscription => {
   const base = {
@@ -639,14 +643,13 @@ export abstract class TenantSubscriptions extends TenantSessions {
 
   private cancelDelivery(row: SubscriptionRow, now: number): void {
     const sql = this.ctx.storage.sql;
-    const waitingIds = new Set(this.waitingTurns(row.session_id));
     const waiting = sql
       .exec<{ turn_id: string }>(
-        "SELECT turn_id FROM subscription_turns WHERE subscription_id = ?",
+        `SELECT st.turn_id FROM subscription_turns AS st JOIN turns AS t ON t.turn_id = st.turn_id
+        WHERE st.subscription_id = ? AND t.state = 'Offered' AND t.offer_sent = 0`,
         row.subscription_id,
       )
-      .toArray()
-      .filter(({ turn_id }) => waitingIds.has(turn_id));
+      .toArray();
     for (const { turn_id } of waiting) {
       sql.exec("DELETE FROM subscription_turns WHERE turn_id = ?", turn_id);
       this.cancelWaiting(
@@ -679,6 +682,14 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (reason.kind === "DeliveryFailed") {
       sql.exec(
         "INSERT INTO subscription_delivery_failed_pauses (subscription_id, turn_id, paused_at) VALUES (?, ?, ?)",
+        row.subscription_id,
+        reason.turnId,
+        iso(now),
+      );
+    }
+    if (reason.kind === "CreditExhausted") {
+      sql.exec(
+        "INSERT INTO subscription_credit_exhausted_pauses (subscription_id, turn_id, paused_at) VALUES (?, ?, ?)",
         row.subscription_id,
         reason.turnId,
         iso(now),
@@ -746,7 +757,9 @@ export abstract class TenantSubscriptions extends TenantSessions {
       .where(eq(tenantSchema.subscriptions.sessionId, settled.sessionId))
       .all();
     const subscriptionIds = active.map(({ subscriptionId }) => subscriptionId);
-    if (settled.kind === "Completed" || !settled.advancesStreak) {
+    if (settled.kind === "Failed" && settled.reason === "CreditExhausted") {
+      for (const subscriptionId of subscriptionIds) this.pauseCreditExhausted(subscriptionId, settled.turnId, now);
+    } else if (settled.kind === "Completed" || !settled.advancesStreak) {
       if (subscriptionIds.length > 0) {
         db.delete(tenantSchema.subscriptionSessionFailures)
           .where(inArray(tenantSchema.subscriptionSessionFailures.subscriptionId, subscriptionIds))
@@ -812,7 +825,12 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (settled.kind === "Completed" || delivery.composed === 0) {
       sql.exec("DELETE FROM subscription_turns WHERE turn_id = ?", delivery.turn_id);
     }
-    if (settled.kind === "Failed" && (settled.reason === "Cancelled" || capacityFailure(settled.reason))) return;
+    if (
+      settled.kind === "Failed" &&
+      (settled.reason === "Cancelled" || settled.reason === "CreditExhausted" || capacityFailure(settled.reason))
+    ) {
+      return;
+    }
     sql.exec(
       `UPDATE subscriptions SET delivery_failures_in_a_row = CASE WHEN ?1 THEN delivery_failures_in_a_row + 1 ELSE 0 END,
         updated_at = ?2 WHERE subscription_id = ?3`,
@@ -857,6 +875,10 @@ export abstract class TenantSubscriptions extends TenantSessions {
           subscriptionId,
         );
       }
+      if (event.event === "TurnFailed" && event.reason === "CreditExhausted") {
+        this.pauseCreditExhausted(subscriptionId, event.turnId, now);
+        continue;
+      }
       if (
         ((event.event === "TurnFailed" && !capacityFailure(event.reason)) || event.event === "SessionFailed") &&
         this.countFailure(subscriptionId, "CrewFailing", now)
@@ -865,6 +887,12 @@ export abstract class TenantSubscriptions extends TenantSessions {
       }
       if (crew.listed === 1) this.deliverIfDue(subscriptionId, now);
     }
+  }
+
+  private pauseCreditExhausted(subscriptionId: string, turnId: string, now: number): void {
+    const row = this.subscriptionRow(subscriptionId);
+    if (row === null) throw new Error(`subscription ${subscriptionId} vanished before its CreditExhausted pause`);
+    this.pause(row, { kind: "CreditExhausted", turnId }, now);
   }
 
   private countFailure(subscriptionId: string, category: keyof typeof FAILURE_CATEGORIES, now: number): boolean {
