@@ -142,6 +142,7 @@ const steady = (parts: Partial<Live> = {}): Live => ({
   hosts: [liveHost("h1", "Online", ["gpu"])],
   sessions: [],
   triggers: [],
+  arbiters: [],
   ...parts,
 });
 
@@ -636,4 +637,44 @@ test("a persona's maxIdleSeconds plans an update only when it differs, where a c
   assert.deepEqual(updates(config(), live(600)), [undefined]);
   assert.deepEqual(updates(limited, live()), [600]);
   assert.deepEqual(updates(limited, live(600)), []);
+});
+
+test("arbiters plan by name: create, keep, update, delete, stay when left out, and fail naming a missing secret set", () => {
+  const judge = { name: "judge", provider: "OpenRouter" as const, model: "typesafe/jev-1.14", secretSetName: "prod" };
+  const held = {
+    arbiterId: "a1",
+    tenantId: "t1",
+    name: "judge",
+    provider: "OpenRouter" as const,
+    model: "typesafe/jev-1.14",
+    secretSetId: "s1",
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  assert.deepEqual(
+    planOf(desired(config({ arbiters: [judge] })), steady()),
+    steps({ kind: "CreateArbiter", arbiter: judge }),
+  );
+  assert.deepEqual(planOf(desired(config({ arbiters: [judge] })), steady({ arbiters: [held] })), steps());
+  const changed = { ...judge, model: "typesafe/jev-1.15" };
+  assert.deepEqual(
+    planOf(desired(config({ arbiters: [changed] })), steady({ arbiters: [held] })),
+    steps({ kind: "UpdateArbiter", arbiterId: "a1", arbiter: changed }),
+  );
+  const ci = { ...judge, secretSetName: "ci" };
+  const repointed = planOf(desired({ ...moved, arbiters: [ci] }), steady({ arbiters: [held] }));
+  assert.deepEqual(repointed.ok && repointed.steps.filter((step) => step.kind === "UpdateArbiter"), [
+    { kind: "UpdateArbiter", arbiterId: "a1", arbiter: ci },
+  ]);
+  assert.deepEqual(
+    planOf(desired(config({ arbiters: [] })), steady({ arbiters: [held] })),
+    steps({ kind: "DeleteArbiter", arbiterId: "a1", name: "judge" }),
+  );
+  assert.deepEqual(planOf(desired(config()), steady({ arbiters: [held] })), steps());
+  assert.deepEqual(
+    planOf(desired(config({ arbiters: [{ ...judge, secretSetName: "typesafe" }] })), steady()),
+    problems(
+      'arbiter "judge" names secret set "typesafe", which the config does not hold; add it to secretSets or name one that is there',
+    ),
+  );
 });

@@ -236,6 +236,15 @@ const writeOf = async (step: Step, prepare: Prepare): Promise<Outcome<ConfigWrit
       };
     case "DeleteTrigger":
       return { ok: true, value: { kind: "DeleteTrigger", triggerId: step.triggerId } };
+    case "CreateArbiter":
+    case "UpdateArbiter": {
+      const { name, provider, model, secretSetName } = step.arbiter;
+      const arbiter = { name, provider, model, secretSetId: setIdOf(prepare, secretSetName) };
+      if (step.kind === "CreateArbiter") return { ok: true, value: { kind: "CreateArbiter", arbiter } };
+      return { ok: true, value: { kind: "UpdateArbiter", arbiterId: step.arbiterId, arbiter } };
+    }
+    case "DeleteArbiter":
+      return { ok: true, value: { kind: "DeleteArbiter", arbiterId: step.arbiterId } };
   }
 };
 
@@ -291,6 +300,7 @@ const readLive = async (env: Env, tenantId: string, operation: string): Promise<
       hosts: await listHostRecords(env, tenantId),
       sessions: sessions.value,
       triggers: (await api.call("listTriggers", { tenantId })).triggers,
+      arbiters: (await api.call("listArbiters", { tenantId })).arbiters,
     },
   };
 };

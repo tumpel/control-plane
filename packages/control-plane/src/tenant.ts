@@ -1596,6 +1596,15 @@ export class Tenant extends TenantArbiters {
         return this.writeConfigTrigger(tenantId, write.triggerId, write.trigger, write.principalId, now);
       case "DeleteTrigger":
         return this.deleteConfigTrigger(write.triggerId);
+      case "CreateArbiter":
+        this.insertArbiter(tenantId, newId(), write.arbiter, now);
+        return null;
+      case "UpdateArbiter":
+        this.editArbiter(tenantId, write.arbiterId, write.arbiter, now);
+        return null;
+      case "DeleteArbiter":
+        this.deleteArbiter(tenantId, write.arbiterId);
+        return null;
     }
   }
 
@@ -1619,6 +1628,13 @@ export class Tenant extends TenantArbiters {
       }
       if (write.kind === "UpdateTrigger" && this.getTrigger(tenantId, write.triggerId) === null) {
         return `trigger ${write.triggerId}`;
+      }
+      if (write.kind === "CreateArbiter" || write.kind === "UpdateArbiter") {
+        const { secretSetId } = write.arbiter;
+        if (!created.has(secretSetId) && !this.hasSecretSet(secretSetId)) return `secret set ${secretSetId}`;
+      }
+      if (write.kind === "UpdateArbiter" && this.getArbiter(tenantId, write.arbiterId) === null) {
+        return `arbiter ${write.arbiterId}`;
       }
     }
     return null;
@@ -1678,9 +1694,14 @@ export class Tenant extends TenantArbiters {
     }
     const deleted = this.deletedDuringApply(tenantId, writes);
     if (deleted !== null) return { kind: "Deleted", resource: deleted };
+    const moved = new Set(
+      writes.flatMap((write) =>
+        write.kind === "UpdateArbiter" || write.kind === "DeleteArbiter" ? [write.arbiterId] : [],
+      ),
+    );
     for (const write of writes) {
       if (write.kind !== "DeleteSecretSet") continue;
-      const arbiters = this.arbitersNaming(write.secretSetId);
+      const arbiters = this.arbitersNaming(write.secretSetId, moved);
       if (arbiters.length > 0) return { kind: "ArbiterInUse", secretSetId: write.secretSetId, arbiters };
     }
     const refused = this.configBindingRefusal(tenantId, writes);
