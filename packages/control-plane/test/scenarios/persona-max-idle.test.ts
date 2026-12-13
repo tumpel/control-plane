@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PersonaSchema, ProblemSchema } from "@tumpel/schemas";
+import { PersonaSchema, ProblemSchema, StartedSessionSchema } from "@tumpel/schemas";
 import { TENANT_ID, World } from "./harness/world.ts";
 
 test("a persona stores maxIdleSeconds only when sent, keeps it through an update and a patch without it, reads 0 after a patch to 0, refuses -1 and drops the row on delete", async (t) => {
@@ -81,4 +81,78 @@ test("a persona stores maxIdleSeconds only when sent, keeps it through an update
   const deleted = await world.fetch(world.owner, "DELETE", path);
   assert.equal(deleted.status, 204, await deleted.clone().text());
   assert.deepEqual(rows(personaId), []);
+});
+
+test("a turn offer carries the persona's maxIdleSeconds above zero from each next turn, none for 0 or a persona without it, and a Warm session stays Warm through Suspended and Stopped", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const [existing] = PersonaSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/personas")).json());
+  assert.ok(existing);
+  const created = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/personas",
+    JSON.stringify({ name: "foreman", harness: "ClaudeCode", secretSetId: existing.secretSetId, connectorIds: [] }),
+  );
+  assert.equal(created.status, 200, await created.clone().text());
+  const { personaId } = PersonaSchema.parse(await created.json());
+  const started = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/sessions",
+    JSON.stringify({
+      personaId,
+      repository: "https://github.com/acme/app",
+      model: "opus",
+      prompt: "plan",
+      boxRetention: "Warm",
+      tags: [],
+    }),
+  );
+  assert.equal(started.status, 200, await started.clone().text());
+  const { sessionId } = StartedSessionSchema.parse(await started.json()).session;
+  const turn = async (prompt: string) => {
+    const sent = await world.fetch(world.owner, "POST", `/v1/sessions/${sessionId}/turns`, JSON.stringify({ prompt }));
+    assert.equal(sent.status, 200, await sent.clone().text());
+    const offer = await host.next("TurnOffer");
+    await host.claims(offer);
+    await host.finishes(offer);
+    return offer;
+  };
+  const patch = async (maxIdleSeconds: number) => {
+    const patched = await world.fetch(
+      world.owner,
+      "PATCH",
+      `/v1/personas/${personaId}`,
+      JSON.stringify({ maxIdleSeconds }),
+    );
+    assert.equal(patched.status, 200, await patched.clone().text());
+  };
+
+  const first = await host.next("TurnOffer");
+  assert.equal(first.boxRetention, "Warm");
+  assert.equal("maxIdleSeconds" in first, false);
+  await host.claims(first);
+  await host.finishes(first);
+
+  await patch(600);
+  const limited = await turn("limited");
+  assert.equal(limited.boxRetention, "Warm");
+  assert.equal(limited.maxIdleSeconds, 600);
+  assert.equal(limited.idleSeconds, 900);
+
+  await host.says({ type: "BoxSuspended", sessionId, boxId: limited.boxId, diskBytes: 4_294_967_296 });
+  assert.equal((await world.session(sessionId)).state, "Suspended");
+  const woken = await turn("wake");
+  assert.equal(woken.boxRetention, "Warm");
+  assert.equal(woken.maxIdleSeconds, 600);
+  assert.equal((await world.session(sessionId)).state, "Idle");
+
+  await host.says({ type: "BoxGone", sessionId, boxId: woken.boxId });
+  assert.equal((await world.session(sessionId)).state, "Stopped");
+  await patch(0);
+  const rebooted = await turn("reboot");
+  assert.equal(rebooted.boxRetention, "Warm");
+  assert.equal("maxIdleSeconds" in rebooted, false);
 });
