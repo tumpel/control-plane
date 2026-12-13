@@ -20,6 +20,7 @@ const NOUNS = {
   HarnessCatalog: "harness",
   Releases: "release",
   Personas: "persona",
+  Crews: "crew",
   SecretSets: "secret-set",
   GitHubConnections: "github",
   Sessions: "session",
@@ -146,6 +147,26 @@ const CLI_ONLY = {
 };
 
 const MCP_ONLY = {
+  Crews_create: {
+    tool: "tumpel_crew_create",
+    reason: "the pinned CLI has no tumpel crew create yet; it leaves this list when the CLI ships the command",
+  },
+  Crews_list: {
+    tool: "tumpel_crew_list",
+    reason: "the pinned CLI has no tumpel crew list yet; it leaves this list when the CLI ships the command",
+  },
+  Crews_get: {
+    tool: "tumpel_crew_get",
+    reason: "the pinned CLI has no tumpel crew get yet; it leaves this list when the CLI ships the command",
+  },
+  Crews_update: {
+    tool: "tumpel_crew_update",
+    reason: "the pinned CLI has no tumpel crew update yet; it leaves this list when the CLI ships the command",
+  },
+  Crews_delete: {
+    tool: "tumpel_crew_delete",
+    reason: "the pinned CLI has no tumpel crew delete yet; it leaves this list when the CLI ships the command",
+  },
   Hosts_remove: {
     tool: "tumpel_host_remove",
     reason: "the pinned CLI has no tumpel host remove yet; it leaves this list when the CLI ships the command",

@@ -37,8 +37,8 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.0",
-    "@tumpel/openapi": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.6/tumpel-openapi-2.0.0-rc.6.tgz",
-    "@tumpel/schemas": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.6/tumpel-schemas-2.0.0-rc.6.tgz",
+    "@tumpel/openapi": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.7/tumpel-openapi-2.0.0-rc.7.tgz",
+    "@tumpel/schemas": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.7/tumpel-schemas-2.0.0-rc.7.tgz",
     "esbuild": "^0.28.2",
     "typescript": "^5.9.0"
   },
