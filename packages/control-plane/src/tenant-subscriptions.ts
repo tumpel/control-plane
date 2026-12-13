@@ -110,7 +110,8 @@ const STATE_TABLES = [
   "subscription_starts_refused_pauses",
 ];
 
-const LIVE_SUBSCRIPTIONS = STATE_TABLES.map((table) => `SELECT subscription_id FROM ${table}`).join(" UNION ALL ");
+const LIVE_SUBSCRIPTIONS = `SELECT subscription_id FROM subscriptions AS s
+  WHERE NOT EXISTS (SELECT 1 FROM subscription_ends AS e WHERE e.subscription_id = s.subscription_id)`;
 
 const toSubscription = (tenantId: string, row: SubscriptionRow): Subscription => {
   const base = {
