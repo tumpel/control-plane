@@ -74,14 +74,14 @@ test("a stop reissues an acknowledged snapshot request that has no answer", asyn
     detail: "ECONNRESET: The socket connection was closed unexpectedly",
     failedAt: new Date(Date.now()).toISOString(),
   });
-  const request = SnapshotRequestSchema.parse(host.take("SnapshotRequest"));
+  const request = await host.next("SnapshotRequest");
   await host.beats();
   assert.equal((await world.session(sessionId)).state, "Stopping");
 
   await world.call("stopSession", { tenantId: TENANT_ID, sessionId, cancelledBy: null, now: Date.now() });
   await world.settle();
 
-  assert.deepEqual(SnapshotRequestSchema.parse(host.take("SnapshotRequest")), request);
+  assert.deepEqual(await host.next("SnapshotRequest"), request);
   await host.says({
     type: "SnapshotFailed",
     snapshotId: request.snapshotId,
@@ -90,6 +90,70 @@ test("a stop reissues an acknowledged snapshot request that has no answer", asyn
     failedAt: new Date(Date.now()).toISOString(),
   });
   assert.equal((await world.session(sessionId)).state, "Stopped");
+});
+
+test("a snapshot answer during a replay leaves no fresh request for a stopped box", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const { sessionId } = await world.startSession({
+    prompt: "release the box after this turn",
+    tags: [],
+    boxRetention: "Off",
+  });
+  const offer = host.takeOffer();
+  await host.claims(offer);
+  await host.says({
+    type: "TurnFailed",
+    turnId: offer.turnId,
+    reason: "HarnessReportedError",
+    detail: "ECONNRESET: The socket connection was closed unexpectedly",
+    failedAt: new Date(Date.now()).toISOString(),
+  });
+  const request = await host.next("SnapshotRequest");
+  await host.beats();
+  assert.equal((await world.session(sessionId)).state, "Stopping");
+
+  const channel = world.hostChannel(host.hostId);
+  const send = channel.send;
+  const reached = Promise.withResolvers<void>();
+  const released = Promise.withResolvers<void>();
+  let gated = true;
+  channel.send = async (message) => {
+    if (gated && message.type === "SnapshotRequest") {
+      gated = false;
+      reached.resolve();
+      await released.promise;
+    }
+    return send.call(channel, message);
+  };
+  const stopping = world.call("stopSession", {
+    tenantId: TENANT_ID,
+    sessionId,
+    cancelledBy: null,
+    now: Date.now(),
+  });
+  try {
+    await reached.promise;
+    host.send({
+      type: "SnapshotFailed",
+      snapshotId: request.snapshotId,
+      reason: "BoxNotFound",
+      detail: "this host runs no box of the session",
+      failedAt: new Date(Date.now()).toISOString(),
+    });
+    await Promise.all(world.hostChannelSockets(host.hostId).map((socket) => socket.inFlight()));
+  } finally {
+    released.resolve();
+    channel.send = send;
+  }
+  await stopping;
+
+  assert.equal((await world.session(sessionId)).state, "Stopped");
+  assert.deepEqual(
+    world.tenantSql().exec("SELECT snapshot_id FROM snapshot_requests WHERE session_id = ?", sessionId).toArray(),
+    [],
+  );
 });
 
 test("a stop held by a snapshot still inside its upload window leaves it alone when stopped again, and the host storing it completes the stop", async (t) => {
