@@ -324,6 +324,7 @@ export class Tenant extends TenantRecallWebhooks {
     now: number,
   ): Promise<void> {
     const storage = this.ctx.storage;
+    if (this.redeliver(turnId, now)) return;
     const caller = this.resendCaller(turnId, sessionId, principalId, storedCaller);
     const send = { prompt, ...(goal === null ? {} : { goal }) };
     const record = this.sendRefused(caller, hosts, now);

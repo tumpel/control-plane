@@ -34,7 +34,12 @@ import {
   type TurnRow,
   type TurnSettled,
 } from "./tenant-sessions.ts";
-import { capacityFailure, nonTransientPauseMessage, REPEATED_NON_TRANSIENT_FAILURE_LIMIT } from "./turn-failures.ts";
+import {
+  capacityFailure,
+  nonTransientPauseMessage,
+  REPEATED_CAPACITY_FAILURE_LIMIT,
+  REPEATED_NON_TRANSIENT_FAILURE_LIMIT,
+} from "./turn-failures.ts";
 
 export type Subscription = z.infer<typeof SubscriptionSchema>;
 type SubscriptionCreate = z.infer<typeof CreateSubscriptionInputSchema>["subscription"];
@@ -599,6 +604,15 @@ export abstract class TenantSubscriptions extends TenantSessions {
       .toArray();
   }
 
+  protected redeliver(turnId: string, now: number): boolean {
+    const [delivery] = this.ctx.storage.sql
+      .exec<{ subscription_id: string }>("SELECT subscription_id FROM subscription_turns WHERE turn_id = ?", turnId)
+      .toArray();
+    if (delivery === undefined) return false;
+    this.deliverIfDue(delivery.subscription_id, now);
+    return true;
+  }
+
   private deliverIfDue(subscriptionId: string, now: number): void {
     const sql = this.ctx.storage.sql;
     const [row] = sql
@@ -742,7 +756,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
       .where(eq(tenantSchema.subscriptions.sessionId, settled.sessionId))
       .all();
     const subscriptionIds = active.map(({ subscriptionId }) => subscriptionId);
-    if (settled.kind === "Completed" || !settled.advancesStreak) {
+    if (settled.kind === "Completed" || (!settled.advancesStreak && !capacityFailure(settled.reason))) {
       if (subscriptionIds.length > 0) {
         db.delete(tenantSchema.subscriptionSessionFailures)
           .where(inArray(tenantSchema.subscriptionSessionFailures.subscriptionId, subscriptionIds))
@@ -759,7 +773,10 @@ export abstract class TenantSubscriptions extends TenantSessions {
           .where(eq(tenantSchema.subscriptionSessionFailures.subscriptionId, subscriptionId))
           .get();
         const failureCount = previous?.reason === settled.reason ? previous.failureCount + 1 : 1;
-        if (failureCount >= REPEATED_NON_TRANSIENT_FAILURE_LIMIT) {
+        const limit = capacityFailure(settled.reason)
+          ? REPEATED_CAPACITY_FAILURE_LIMIT
+          : REPEATED_NON_TRANSIENT_FAILURE_LIMIT;
+        if (failureCount >= limit) {
           db.delete(tenantSchema.subscriptionSessionFailures)
             .where(eq(tenantSchema.subscriptionSessionFailures.subscriptionId, subscriptionId))
             .run();
@@ -808,7 +825,15 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (settled.kind === "Completed" || delivery.composed === 0) {
       sql.exec("DELETE FROM subscription_turns WHERE turn_id = ?", delivery.turn_id);
     }
-    if (settled.kind === "Failed" && (settled.reason === "Cancelled" || capacityFailure(settled.reason))) return;
+    if (settled.kind === "Failed" && settled.reason === "Cancelled") return;
+    if (settled.kind === "Failed" && settled.reason === "PlanLimitReached") return;
+    if (settled.kind === "Failed" && settled.reason === "PoolExhausted") {
+      sql.exec(
+        "INSERT INTO subscription_room_waits (subscription_id, sized) VALUES (?, 0) ON CONFLICT (subscription_id) DO NOTHING",
+        subscriptionId,
+      );
+      return;
+    }
     sql.exec(
       `UPDATE subscriptions SET delivery_failures_in_a_row = CASE WHEN ?1 THEN delivery_failures_in_a_row + 1 ELSE 0 END,
         updated_at = ?2 WHERE subscription_id = ?3`,
