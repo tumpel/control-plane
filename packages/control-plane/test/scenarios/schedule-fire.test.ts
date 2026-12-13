@@ -573,23 +573,23 @@ test("a refused schedule records one refusal, advances Cron and writes nothing o
   );
 });
 
-test("an archived target records one refusal and deletes its Cron schedule without a replay", async (t) => {
+test("a failed target records one refusal and deletes its Cron schedule without a replay", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
   const personaId = await mcpPersona(world);
-  const { session: target, offer } = await startBox(world, host, personaId, "archive this target", "Warm");
+  const { session: target, offer } = await startBox(world, host, personaId, "fail this target", "Warm");
   const now = Date.now();
   const dueAt = new Date(now + MINUTE).toISOString();
   const { created } = CreateTriggerResultSchema.parse(
     await world.call("createTrigger", {
       tenantId: TENANT_ID,
       trigger: {
-        name: "archived-target",
+        name: "failed-target",
         source: { kind: "Schedule", when: { kind: "Cron", expression: "* * * * *", timeZone: "UTC" } },
         personaId,
         model: "opus",
-        prompt: "send to an archived target",
+        prompt: "send to a failed target",
         sessionId: target.sessionId,
       },
       principalId: PRINCIPAL_ID,
@@ -598,10 +598,15 @@ test("an archived target records one refusal and deletes its Cron schedule witho
   );
   assert.equal(created.kind, "Created");
   if (created.kind !== "Created") throw new Error("the schedule did not arm");
-  await host.finishes(offer);
+  await host.says({
+    type: "TurnRepositoryCloneFailed",
+    turnId: offer.turnId,
+    cause: "Refused",
+    detail: "git reported: repository not found",
+    failedAt: new Date().toISOString(),
+  });
   await world.settle();
-  const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${target.sessionId}/archive`);
-  assert.equal(archived.status, 200, await archived.clone().text());
+  assert.equal((await world.session(target.sessionId)).state, "Failed");
   const sql = world.tenantSql();
   const turnsBefore = Number(sql.exec("SELECT COUNT(*) AS held FROM turns").one().held);
 
@@ -628,7 +633,7 @@ test("an archived target records one refusal and deletes its Cron schedule witho
     .parse(JSON.parse(stored.payload));
   assert.equal(event.triggerId, created.trigger.triggerId);
   assert.equal(event.deliveryId, dueAt);
-  assert.equal(event.refusal.code, "SessionArchived");
+  assert.equal(event.refusal.code, "SessionFailed");
 
   const replayWritten = world.tenantRowsWritten();
   world.tenantStorage(TENANT_ID).alarmAt = Date.now();
