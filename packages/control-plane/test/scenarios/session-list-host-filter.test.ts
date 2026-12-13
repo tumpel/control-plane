@@ -4,9 +4,16 @@ import { SessionSchema } from "@tumpel/schemas";
 import { World } from "./harness/world.ts";
 import { tool } from "./trigger-fixtures.ts";
 
-test("session list filters live sessions by the host that session get reports", async (t) => {
+test("session list rejects a malformed host id and filters live sessions by host", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
+  const malformed = await tool(world, world.owner, "tumpel_session_list", {
+    hostId: "07db0f71-049a-4985-af8b-117cb62f3b510",
+    limit: 50,
+  });
+  assert.equal(malformed.ok, false);
+  assert.match(malformed.text, /hostId: must be a UUID; copy the ID from the host list or a host read/);
+
   const first = await world.online(world.owner, "host-1", { boxCapacity: 1 });
   const second = await world.online(world.owner, "host-2", { boxCapacity: 1 });
   await Promise.all([
