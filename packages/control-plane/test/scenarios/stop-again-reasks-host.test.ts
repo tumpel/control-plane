@@ -56,6 +56,36 @@ test("a stop held by snapshots whose upload URLs expired unanswered asks the hos
   assert.equal(host.received("BoxTeardown").length, 0);
 });
 
+test("a stop reissues an acknowledged snapshot request that has no answer", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const { sessionId } = await world.startSession({
+    prompt: "release the box after this turn",
+    tags: [],
+    boxRetention: "Off",
+  });
+  const offer = host.takeOffer();
+  await host.claims(offer);
+  await host.completes(offer);
+  const request = SnapshotRequestSchema.parse(host.take("SnapshotRequest"));
+  await host.beats();
+  assert.equal((await world.session(sessionId)).state, "Stopping");
+
+  await world.call("stopSession", { tenantId: TENANT_ID, sessionId, cancelledBy: null, now: Date.now() });
+  await world.settle();
+
+  assert.deepEqual(SnapshotRequestSchema.parse(host.take("SnapshotRequest")), request);
+  await host.says({
+    type: "SnapshotFailed",
+    snapshotId: request.snapshotId,
+    reason: "BoxNotFound",
+    detail: "this host runs no box of the session",
+    failedAt: new Date(Date.now()).toISOString(),
+  });
+  assert.equal((await world.session(sessionId)).state, "Stopped");
+});
+
 test("a stop held by a snapshot still inside its upload window leaves it alone when stopped again, and the host storing it completes the stop", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
