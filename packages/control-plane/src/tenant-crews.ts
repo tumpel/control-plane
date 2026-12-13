@@ -5,6 +5,7 @@ import { durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { newId } from "./id.ts";
 import { TenantRecallWebhooks } from "./recall-webhooks.ts";
+import type { ConfigCrew } from "./configs.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { uniquely } from "./unique-write.ts";
 
@@ -98,34 +99,90 @@ export abstract class TenantCrews extends TenantRecallWebhooks {
         ) {
           return { kind: "ArbiterNotFound", arbiterId: picker.arbiterId };
         }
-        const id = crewId ?? newId();
-        const fields = { name: crew.name, foremanPersonaId: crew.foremanPersonaId, updatedAt: now };
-        if (crewId === null) {
-          db.insert(crews)
-            .values({ crewId: id, tenantId, createdAt: now, ...fields })
-            .run();
-        } else {
-          const updated = db
-            .update(crews)
-            .set(fields)
-            .where(and(eq(crews.tenantId, tenantId), eq(crews.crewId, id)))
-            .returning({ crewId: crews.crewId })
-            .get();
-          if (updated === undefined) return { kind: "NotFound" };
-          db.delete(crewMembers).where(eq(crewMembers.crewId, id)).run();
-          db.delete(crewArbiters).where(eq(crewArbiters.crewId, id)).run();
-        }
-        if (picker.kind === "Arbiter")
-          db.insert(crewArbiters).values({ crewId: id, arbiterId: picker.arbiterId }).run();
-        crew.members.forEach(({ personaId, model, description }, position) => {
-          db.insert(crewMembers).values({ crewId: id, personaId, model, description, position }).run();
-        });
+        const id = this.storeCrew(tenantId, crewId, crew, now);
+        if (id === null) return { kind: "NotFound" };
         const read = this.getCrew(tenantId, id);
         if (read === null) throw new Error(`crew ${id} was written and then not found`);
         return { kind: "Written", crew: read };
       }),
     );
     return written.ok ? written.value : { kind: "Conflict", constraint: written.constraint };
+  }
+
+  private storeCrew(tenantId: string, crewId: string | null, crew: CrewWrite, now: number): string | null {
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const { picker } = crew;
+    const id = crewId ?? newId();
+    const fields = { name: crew.name, foremanPersonaId: crew.foremanPersonaId, updatedAt: now };
+    if (crewId === null) {
+      db.insert(crews)
+        .values({ crewId: id, tenantId, createdAt: now, ...fields })
+        .run();
+    } else {
+      const updated = db
+        .update(crews)
+        .set(fields)
+        .where(and(eq(crews.tenantId, tenantId), eq(crews.crewId, id)))
+        .returning({ crewId: crews.crewId })
+        .get();
+      if (updated === undefined) return null;
+      db.delete(crewMembers).where(eq(crewMembers.crewId, id)).run();
+      db.delete(crewArbiters).where(eq(crewArbiters.crewId, id)).run();
+    }
+    if (picker.kind === "Arbiter") db.insert(crewArbiters).values({ crewId: id, arbiterId: picker.arbiterId }).run();
+    crew.members.forEach(({ personaId, model, description }, position) => {
+      db.insert(crewMembers).values({ crewId: id, personaId, model, description, position }).run();
+    });
+    return id;
+  }
+
+  protected writeConfigCrew(tenantId: string, crewId: string | null, crew: ConfigCrew, now: number): void {
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const personaId = (name: string): string => {
+      const row = db
+        .select({ personaId: personas.personaId })
+        .from(personas)
+        .where(and(eq(personas.tenantId, tenantId), eq(personas.name, name)))
+        .get();
+      if (row === undefined) throw new Error(`crew ${crew.name} names persona ${name}, which the apply did not hold`);
+      return row.personaId;
+    };
+    const missing = (name: string): never => {
+      throw new Error(`crew ${crew.name} names arbiter ${name}, which the apply did not hold`);
+    };
+    const { picker } = crew;
+    const stored = this.storeCrew(
+      tenantId,
+      crewId,
+      {
+        name: crew.name,
+        foremanPersonaId: personaId(crew.foremanPersonaName),
+        members: crew.members.map(({ personaName, model, description }) => ({
+          personaId: personaId(personaName),
+          model,
+          description,
+        })),
+        picker:
+          picker.kind === "Arbiter"
+            ? {
+                kind: "Arbiter",
+                arbiterId: this.arbiterNamed(tenantId, picker.arbiterName) ?? missing(picker.arbiterName),
+              }
+            : { kind: "Foreman" },
+      },
+      now,
+    );
+    if (stored === null) throw new Error(`crew ${crew.name} vanished during the apply`);
+  }
+
+  protected arbiterNamed(tenantId: string, name: string): string | null {
+    return (
+      durableDb(this.ctx.storage, tenantSchema)
+        .select({ arbiterId: arbiters.arbiterId })
+        .from(arbiters)
+        .where(and(eq(arbiters.tenantId, tenantId), eq(arbiters.name, name)))
+        .get()?.arbiterId ?? null
+    );
   }
 
   protected deleteCrew(tenantId: string, crewId: string): boolean {

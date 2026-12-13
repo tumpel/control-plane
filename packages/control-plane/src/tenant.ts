@@ -1596,6 +1596,15 @@ export class Tenant extends TenantArbiters {
         return this.writeConfigTrigger(tenantId, write.triggerId, write.trigger, write.principalId, now);
       case "DeleteTrigger":
         return this.deleteConfigTrigger(write.triggerId);
+      case "CreateCrew":
+        this.writeConfigCrew(tenantId, null, write.crew, now);
+        return null;
+      case "UpdateCrew":
+        this.writeConfigCrew(tenantId, write.crewId, write.crew, now);
+        return null;
+      case "DeleteCrew":
+        this.deleteCrew(tenantId, write.crewId);
+        return null;
     }
   }
 
@@ -1619,6 +1628,15 @@ export class Tenant extends TenantArbiters {
       }
       if (write.kind === "UpdateTrigger" && this.getTrigger(tenantId, write.triggerId) === null) {
         return `trigger ${write.triggerId}`;
+      }
+      if (write.kind === "UpdateCrew" && this.getCrew(tenantId, write.crewId) === null) {
+        return `crew ${write.crewId}`;
+      }
+      if (write.kind === "CreateCrew" || write.kind === "UpdateCrew") {
+        const { picker } = write.crew;
+        if (picker.kind === "Arbiter" && this.arbiterNamed(tenantId, picker.arbiterName) === null) {
+          return `arbiter ${picker.arbiterName}`;
+        }
       }
     }
     return null;

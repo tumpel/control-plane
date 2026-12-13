@@ -11,6 +11,7 @@ import {
   ClearConnectorCredentialResultSchema,
   CompleteSubscriptionInputSchema,
   CompleteSubscriptionResultSchema,
+  ConfigCrewSchema,
   ConnectorCallbackInputSchema,
   ConnectorCallbackResultSchema,
   CreateConnectorInputSchema,
@@ -307,6 +308,19 @@ const ApplyConfigOrArbiterInUseResultSchema = z.object({
     }),
   ]),
 });
+const ApplyConfigWithCrewsInputSchema = ApplyConfigInputSchema.extend({
+  writes: z
+    .union([
+      ApplyConfigInputSchema.shape.writes.element,
+      z.discriminatedUnion("kind", [
+        z.object({ kind: z.literal("CreateCrew"), crew: ConfigCrewSchema }),
+        z.object({ kind: z.literal("UpdateCrew"), crewId: CrewSchema.shape.crewId, crew: ConfigCrewSchema }),
+        z.object({ kind: z.literal("DeleteCrew"), crewId: CrewSchema.shape.crewId }),
+      ]),
+    ])
+    .array()
+    .max(5000),
+});
 const ListArbitersInputSchema = ArbiterSchema.pick({ tenantId: true });
 const GetArbiterInputSchema = ArbiterSchema.pick({ tenantId: true, arbiterId: true });
 const CreateArbiterInputSchema = ListArbitersInputSchema.extend({
@@ -374,7 +388,7 @@ export const TENANT_OPERATIONS = {
   setSecretMember: { input: SetSecretMemberInputSchema, result: SetSecretMemberResultSchema },
   removeSecretMember: { input: RemoveSecretMemberInputSchema, result: RemoveSecretMemberResultSchema },
   deleteSecretSet: { input: DeleteSecretSetInputSchema, result: DeleteSecretSetOrArbiterInUseResultSchema },
-  applyConfig: { input: ApplyConfigInputSchema, result: ApplyConfigOrArbiterInUseResultSchema },
+  applyConfig: { input: ApplyConfigWithCrewsInputSchema, result: ApplyConfigOrArbiterInUseResultSchema },
   listPins: { input: ListPinsInputSchema, result: ListPinsResultSchema },
   pin: { input: PinInputSchema, result: PinResultSchema },
   unpin: { input: UnpinInputSchema, result: UnpinResultSchema },
