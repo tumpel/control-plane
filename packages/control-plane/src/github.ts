@@ -888,7 +888,7 @@ export const withRepositoryToken = (
 
 export type RepositoryCredential =
   | { kind: "Ready"; variables: DispatchVariable[]; source: RepositoryCredentialSource }
-  | { kind: "Refused"; detail: string };
+  | { kind: "Refused"; detail: string; nonTransient: boolean };
 
 export const OWNER_TOKENS = "TUMPEL_GITHUB_TOKENS";
 
@@ -936,9 +936,11 @@ export const withOwnerTokens = (
 };
 
 export const repositoryCredential = (variables: DispatchVariable[], minted: Minted): RepositoryCredential => {
-  if (minted.kind === "Refused") return { kind: "Refused", detail: minted.detail };
+  if (minted.kind === "Refused") return { kind: "Refused", detail: minted.detail, nonTransient: false };
   if (minted.kind === "Minted") return { kind: "Ready", ...withRepositoryToken(variables, minted.token) };
   const holdsToken = variables.some((variable) => variable.name === REPOSITORY_TOKEN);
-  if (minted.kind === "Outside" && !holdsToken) return { kind: "Refused", detail: minted.detail };
+  if (minted.kind === "Outside" && !holdsToken) {
+    return { kind: "Refused", detail: minted.detail, nonTransient: true };
+  }
   return { kind: "Ready", ...withRepositoryToken(variables, null) };
 };

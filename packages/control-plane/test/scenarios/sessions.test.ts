@@ -1810,7 +1810,7 @@ suite("sessions", () => {
     assert.equal(ProblemSchema.parse(await late.json()).code, "ClaudeSetupNotWaiting");
   });
 
-  test("a stop frees an idle session's box once a snapshot holds its last turn, and an archive deletes its snapshots, keeps its transcript and refuses later sends, and frees its persona for delete", async () => {
+  test("a stop frees an idle session's box once a snapshot holds its last turn, and an archive deletes its snapshots, keeps its transcript and refuses stops, and frees its persona for delete", async () => {
     const { github, host, refused, tool, readAll, sessionStart, createPersona, deletePersona } = await tenant();
     await createPersona("Archivable", [
       { kind: "ApiKey", name: "ANTHROPIC", provider: "Anthropic", value: PROVIDER_KEY },
@@ -1891,17 +1891,15 @@ suite("sessions", () => {
     assert.equal((await deletePersona(start.personaId ?? "")).status, 204);
     assert.equal((await tool("tumpel_session_get", { sessionId }, SessionSchema)).personaId, start.personaId);
     assert.equal((await tool("tumpel_session_archive", { sessionId }, SessionSchema)).state, "Archived");
+    await world.tick(0);
     assert.equal(await store.text(request.storageKey), null);
     assert.deepEqual(await tool("tumpel_snapshot_list", { sessionId }, SnapshotSchema.array()), []);
     assert.deepEqual(await readAll(sessionId, turnId, 10), [
       { lineSeq: 1, text: '{"type":"result","subtype":"success","is_error":false}' },
     ]);
-    const archivedSend = await refused(`/v1/sessions/${sessionId}/turns`, {
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ prompt: "one more" }),
-    });
-    assert.equal(archivedSend.code, "SessionArchived");
-    assert.match(archivedSend.detail, new RegExp(`session ${sessionId} is archived`));
+    const archivedStop = await refused(`/v1/sessions/${sessionId}/stop`);
+    assert.equal(archivedStop.code, "SessionArchived");
+    assert.match(archivedStop.detail, new RegExp(`session ${sessionId} is archived`));
   });
 
   test("an archive discards an idle session's box without a snapshot and deletes its snapshots, and the list keeps sessions with no turn since a time", async () => {
@@ -1942,6 +1940,7 @@ suite("sessions", () => {
     const archived = await tool("tumpel_session_archive", { sessionId }, SessionSchema);
     assert.equal(archived.state, "Archived");
     assert.deepEqual(await host.next("BoxDiscard"), { type: "BoxDiscard", sessionId, boxId: offer.boxId });
+    await world.tick(0);
     assert.equal(await store.text(warm.storageKey), null);
     assert.deepEqual(await tool("tumpel_snapshot_list", { sessionId }, SnapshotSchema.array()), []);
   });
@@ -2015,7 +2014,7 @@ suite("sessions", () => {
     const hostAfter = await hostRows();
 
     const spent = { tenantWritten: tenantAfter - tenantBefore, hostWritten: hostAfter - hostBefore };
-    assert.ok(spent.tenantWritten <= 64, `the turn wrote ${spent.tenantWritten} tenant rows`);
+    assert.ok(spent.tenantWritten <= 66, `the turn wrote ${spent.tenantWritten} tenant rows`);
     assert.ok(spent.hostWritten <= 13, `the turn wrote ${spent.hostWritten} host rows`);
   });
 

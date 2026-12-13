@@ -49,6 +49,8 @@ import {
   GetClaudeSetupResultSchema,
   GetConnectorInputSchema,
   GetConnectorResultSchema,
+  GetMistralSignInInputSchema,
+  GetMistralSignInResultSchema,
   GetOpenRouterAuthorizationInputSchema,
   GetOpenRouterAuthorizationResultSchema,
   GetPersonaInputSchema,
@@ -144,8 +146,8 @@ import {
   PinResultSchema,
   PrepareClaudeSetupInputSchema,
   PrepareClaudeSetupResultSchema,
-  PrepareOfferInputSchema,
   PrepareOfferResultSchema,
+  PrepareOfferInputSchema as PrepareTurnOfferInputSchema,
   ReadLimitsInputSchema,
   ReadLimitsResultSchema,
   ReadUsageInputSchema,
@@ -190,6 +192,8 @@ import {
   StartConnectorAuthorizationResultSchema,
   StartHostPrebuildInputSchema,
   StartHostPrebuildResultSchema,
+  StartMistralSignInInputSchema,
+  StartMistralSignInResultSchema,
   StartOpenRouterAuthorizationInputSchema,
   StartOpenRouterAuthorizationResultSchema,
   StartSessionFromIssueInputSchema,
@@ -201,6 +205,7 @@ import {
   StopSessionInputSchema,
   StopSessionResultSchema,
   StoredPersonaSchema,
+  StoredTurnOfferSchema,
   SubmitClaudeSetupCodeInputSchema,
   SubmitClaudeSetupCodeResultSchema,
   SupervisorUpdateInputSchema,
@@ -230,8 +235,8 @@ import {
 } from "@tumpel/schemas";
 import { z } from "zod";
 import { problem } from "./http.ts";
-import { StorageFailed } from "./storage.ts";
 
+const PrepareOfferInputSchema = PrepareTurnOfferInputSchema.extend({ boxId: StoredTurnOfferSchema.shape.boxId });
 const ReadPersonaSecretKeysInputSchema = GetPersonaInputSchema.pick({ tenantId: true, personaId: true });
 const ReadSecretSetKeysInputSchema = ReadPersonaSecretKeysInputSchema.pick({ tenantId: true }).extend({
   secretSetIds: StoredPersonaSchema.shape.secretSetIds,
@@ -322,6 +327,8 @@ export const TENANT_OPERATIONS = {
   },
   openRouterCallback: { input: OpenRouterCallbackInputSchema, result: OpenRouterCallbackResultSchema },
   openRouterSecretSets: { input: OpenRouterSecretSetsInputSchema, result: OpenRouterSecretSetsResultSchema },
+  startMistralSignIn: { input: StartMistralSignInInputSchema, result: StartMistralSignInResultSchema },
+  getMistralSignIn: { input: GetMistralSignInInputSchema, result: GetMistralSignInResultSchema },
   startClaudeSetup: { input: StartClaudeSetupInputSchema, result: StartClaudeSetupResultSchema },
   getClaudeSetup: { input: GetClaudeSetupInputSchema, result: GetClaudeSetupResultSchema },
   listClaudeSetups: { input: ListClaudeSetupsInputSchema, result: ListClaudeSetupsResultSchema },
@@ -459,8 +466,6 @@ const refused = (tenantId: string, operation: string, refusal: TenantRefusal): E
     return new TenantSkew(`tenant ${tenantId} refused ${operation} as invalid: ${refusal.issues.join("; ")}`);
   if (refusal.refusal === "TenantOperationUnknown")
     return new TenantSkew(`tenant ${tenantId} runs older code that does not know ${operation}`);
-  if (refusal.refusal === "TenantStorageFailed")
-    return new StorageFailed(`tenant ${tenantId} could not serve ${refusal.operation}: ${refusal.detail}`);
   return new TenantSkew(
     `tenant ${tenantId} serves Tenant API ${refusal.oldestTenantApiVersion} to ${refusal.tenantApiVersion} and this Worker sends ${TenantApiProtocol.Version}`,
   );

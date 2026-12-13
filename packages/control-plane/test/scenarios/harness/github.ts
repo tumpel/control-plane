@@ -94,6 +94,7 @@ export class GitHubStub {
   readonly tokenRequests: unknown[] = [];
   readonly dispatches: unknown[] = [];
   answerDispatch = (response: ServerResponse): void => void response.writeHead(204).end();
+  answerInstallationToken: ((body: unknown) => { status: number; body: unknown } | null) | null = null;
   beforeInstallationToken = (): Promise<void> => Promise.resolve();
   private readonly userReads = new Map<string, number>();
   private readonly server: Server;
@@ -126,8 +127,13 @@ export class GitHubStub {
     }
     const known = repository(request.method ?? "", path, Date.now());
     if (known !== null) {
-      if (body !== "") this.tokenRequests.push(JSON.parse(body));
-      if (path === `/app/installations/${INSTALLATION_ID}/access_tokens`) await this.beforeInstallationToken();
+      const parsed = body === "" ? null : JSON.parse(body);
+      if (parsed !== null) this.tokenRequests.push(parsed);
+      if (path === `/app/installations/${INSTALLATION_ID}/access_tokens`) {
+        await this.beforeInstallationToken();
+        const custom = this.answerInstallationToken?.(parsed) ?? null;
+        if (custom !== null) return answer(response, custom.status, custom.body);
+      }
       return answer(response, known.status, known.body);
     }
     const token = (request.headers.authorization ?? "").replace(/^Bearer /, "");

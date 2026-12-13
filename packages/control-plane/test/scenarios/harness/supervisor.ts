@@ -86,7 +86,7 @@ export const hostKey = (): { privateKey: KeyObject; publicKey: string } => {
 export type SupervisorOptions = {
   boxCapacity: number;
   protocolVersion: number;
-  channelProtocolOldest: number;
+  channelProtocolOldest: number | undefined;
   carried: Carried;
   resend: HostMessage[];
   usage: HostUsage;
@@ -205,7 +205,7 @@ export class Supervisor {
     this.heartbeatWith(this.holding());
   }
 
-  private heartbeatWith(holding: Holding): void {
+  private heartbeatWith(holding: Holding, health?: string): void {
     const telemetry = this.telemetry;
     this.telemetry = { instruments: [], samples: [], turns: [] };
     this.beatsSent += 1;
@@ -219,7 +219,13 @@ export class Supervisor {
       heldTurnIds: holding.heldTurnIds,
       ack: this.heard,
       telemetry,
+      ...(health === undefined ? {} : { health }),
     });
+  }
+
+  async reportsHealth(health: string): Promise<void> {
+    this.heartbeatWith(this.holding(), health);
+    await this.heartbeatAnswered();
   }
 
   measures(batch: MetricBatch): void {
@@ -263,6 +269,10 @@ export class Supervisor {
 
   async reports(usage: Partial<HostUsage>, diskRoom: DiskRoom = this.diskRoom): Promise<void> {
     this.report(usage, diskRoom);
+    await this.heartbeatAnswered();
+  }
+
+  private async heartbeatAnswered(): Promise<void> {
     const beat = this.beatsSent;
     if (this.beatsAnswered >= beat) return;
     await new Promise<void>((answered) => this.answerWaits.push({ beat, answered }));
@@ -352,6 +362,10 @@ export class Supervisor {
       this.held.add(envelope.message.sessionId);
       this.released.delete(envelope.message.sessionId);
       this.turns.add(envelope.message.turnId);
+      this.lineSeqs.set(
+        envelope.message.sessionId,
+        Math.max(this.lineSeqs.get(envelope.message.sessionId) ?? 0, envelope.message.lastLineSeq),
+      );
     }
     if (envelope.message.type === "BoxDiscard") this.released.add(envelope.message.sessionId);
     this.inbox.push(envelope.message);

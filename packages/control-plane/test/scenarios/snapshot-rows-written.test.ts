@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
+import { CloseCode } from "@tumpel/schemas";
 import { z } from "zod";
 import type { R2Bucket } from "./harness/runtime.ts";
 import {
@@ -20,7 +21,7 @@ import type { Host, World } from "./harness/world.ts";
 
 const LARGE = 100_000;
 const ROWS_PER_STORED_SNAPSHOT = 20;
-const ROWS_PER_FORK = 30;
+const ROWS_PER_FORK = 32;
 const CONCURRENT_SESSIONS = 4;
 const CONCURRENT_CHUNKS = 20_000;
 
@@ -131,6 +132,7 @@ const rowsOfStoredSnapshot = (chunks: Placement[]): Promise<number> =>
     const written = world.tenantRowsWritten() - before;
 
     await world.call("archiveSession", { tenantId: TENANT_ID, sessionId: session.sessionId, now: Date.now() });
+    await world.tick(0);
     assert.equal(await world.store.get(storageKey), null, "the archive frees the root");
     return written;
   });
@@ -218,9 +220,9 @@ test("sessions that snapshot at once read no object storage for their chunk asks
   });
 });
 
-test("an object storage failure while SnapshotDone reads the root fails only that snapshot, and the next one is stored", async () => {
+test("a failed root get or new pack head closes with StoreFailed, and the same SnapshotDone stores after reconnect", async () => {
   await inWorld(async (world, host) => {
-    const chunks = tree(DIGESTS_PER_PART, "flaky storage");
+    const chunks = tree(1);
     const session = await world.startSession({ prompt: "build while storage fails", tags: [] });
     const offer = host.takeOffer();
     await host.claims(offer);
@@ -228,34 +230,93 @@ test("an object storage failure while SnapshotDone reads the root fails only tha
     const request = snapshotAsked(host, session.sessionId);
     await uploadsChunks(world, host, request.snapshotId, chunks);
     await storesRoot(world, host, request, chunks, parts(chunks).length + 1);
-    world.store.failure = {
-      operation: "get",
-      prefix: request.storageKey,
-    };
-    await host.says({
+    world.store.failure = { operation: "get", prefix: request.storageKey };
+
+    const seq = host.send({
       type: "SnapshotDone",
       snapshotId: request.snapshotId,
       uploadedBytes: chunks.length * CHUNK_BYTES,
       chunkCount: chunks.length,
     });
-    world.store.failure = null;
+    await world.settle();
+    assert.equal(host.closure()?.code, CloseCode.StoreFailed);
+    assert.deepEqual(host.unackedSeqs(), [seq]);
 
-    const failed = SnapshotsSchema.parse(
+    const packDigest = chunks[0]?.packDigest ?? "";
+    world.store.failure = { operation: "head", prefix: `${TENANT_ID}/packs/${packDigest}` };
+    const back = await world.reconnect(host);
+    await world.settle();
+    assert.equal(back.closure()?.code, CloseCode.StoreFailed);
+    assert.deepEqual(back.unackedSeqs(), [seq]);
+
+    world.store.failure = null;
+    const stored = await world.reconnect(back);
+    await world.until(
+      "the twice-resent SnapshotDone acked",
+      () => stored.unackedSeqs(),
+      (seqs) => seqs.length === 0,
+    );
+
+    const { snapshots } = SnapshotsSchema.parse(
       await world.call("listSnapshots", { tenantId: TENANT_ID, sessionId: session.sessionId }),
     );
-    assert.equal(failed.snapshots.length, 1);
-    assert.equal(failed.snapshots[0]?.outcome.reason, "UploadRejected");
-    assert.match(failed.snapshots[0]?.outcome.detail ?? "", /\(10001\)/);
+    assert.deepEqual(
+      snapshots.map((snapshot) => snapshot.outcome.state),
+      ["Stored"],
+    );
+  });
+});
 
-    const other = await world.startSession({ prompt: "build after the failure", tags: [] });
+test("a failed pack head closes the channel with StoreFailed, and the resent SnapshotPacks lets the snapshot store", async () => {
+  await inWorld(async (world, host) => {
+    const chunks = tree(1);
+    const packDigest = chunks[0]?.packDigest ?? "";
+    await world.holdsAgentCredentials();
+    const session = await world.startSession({ prompt: "build the tree", tags: [] });
+    const offer = host.takeOffer();
+    await host.claims(offer);
+    await host.completes(offer);
+    await storesSnapshot(world, host, session.sessionId, chunks);
+
+    await world.sendTurn(session.sessionId, "reuse the tree");
     const next = host.takeOffer();
     await host.claims(next);
     await host.completes(next);
-    await storesSnapshot(world, host, other.sessionId, chunks);
-    const stored = SnapshotsSchema.parse(
-      await world.call("listSnapshots", { tenantId: TENANT_ID, sessionId: other.sessionId }),
+    const request = snapshotAsked(host, session.sessionId);
+    world.store.failure = { operation: "head", prefix: `${TENANT_ID}/packs/${packDigest}` };
+
+    const seq = host.send({
+      type: "SnapshotPacks",
+      snapshotId: request.snapshotId,
+      part: 1,
+      packs: [],
+      chunks: [],
+      reusedPackDigests: [packDigest],
+    });
+    await world.settle();
+    assert.equal(host.closure()?.code, CloseCode.StoreFailed);
+    assert.deepEqual(host.unackedSeqs(), [seq]);
+
+    world.store.failure = null;
+    const back = await world.reconnect(host);
+    const reply = await back.next("SnapshotPackUploads");
+    assert.equal(reply.snapshotId, request.snapshotId);
+    assert.equal(reply.part, 1);
+    await storesRoot(world, back, request, chunks, 2);
+    await back.says({
+      type: "SnapshotDone",
+      snapshotId: request.snapshotId,
+      uploadedBytes: 0,
+      chunkCount: chunks.length,
+    });
+
+    const { snapshots } = SnapshotsSchema.parse(
+      await world.call("listSnapshots", { tenantId: TENANT_ID, sessionId: session.sessionId }),
     );
-    assert.ok(stored.snapshots.some((snapshot) => snapshot.outcome.state === "Stored"));
+    assert.deepEqual(
+      snapshots.map((snapshot) => snapshot.outcome.state),
+      ["Stored"],
+    );
   });
 });
 
@@ -361,7 +422,7 @@ test("a snapshot whose root places its manifest in a pack no part named is not s
   });
 });
 
-test("a snapshot of 3 new packs and 2 reused ones lists all 5 and its manifest pack in its pack list without reading its manifest", async () => {
+test("SnapshotDone stores a snapshot and lists its 5 data packs and manifest pack without getting any pack", async () => {
   await inWorld(async (world, host) => {
     const base = tree(2 * DIGESTS_PER_PART, "base");
     const fresh = tree(3 * DIGESTS_PER_PART, "fresh");

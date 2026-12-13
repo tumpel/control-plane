@@ -25,6 +25,7 @@ export interface ImageAvailability {
 }
 
 export type Unplaceable =
+  | { kind: "Unplaceable"; host: Host; reason: "Paused" }
   | { kind: "Unplaceable"; host: Host; reason: "NotOnline" }
   | { kind: "Unplaceable"; host: Host; reason: "NotHealthy" }
   | { kind: "Unplaceable"; host: Host; reason: "NoImage"; image: ImageAvailability }
@@ -105,13 +106,19 @@ const overDiskBudget = (usage: ReportedHostUsage, percent: number, boxDiskMib: n
   (usage.diskHeldMib > 0 || usage.channelProtocol >= DISK_FREE_CHANNEL_PROTOCOL) &&
   usage.diskHeldMib + boxDiskMib > diskAdmissionBudgetMib(usage, percent);
 
-const underDiskFloor = (
-  { channelProtocol, diskFree, diskAllowanceHeldMib }: ReportedHostUsage,
-  boxDiskMib: number,
-): boolean =>
-  channelProtocol >= DISK_FREE_CHANNEL_PROTOCOL &&
-  diskFree.state === "Reported" &&
-  diskFree.diskAvailableMib - diskAllowanceHeldMib - diskAllowanceMib(boxDiskMib) < diskFree.diskFloorMib;
+export const diskHeadroomMib = ({
+  channelProtocol,
+  diskFree,
+  diskAllowanceHeldMib,
+}: ReportedHostUsage): number | undefined =>
+  channelProtocol >= DISK_FREE_CHANNEL_PROTOCOL && diskFree.state === "Reported"
+    ? diskFree.diskAvailableMib - diskAllowanceHeldMib - diskFree.diskFloorMib
+    : undefined;
+
+const underDiskFloor = (usage: ReportedHostUsage, boxDiskMib: number): boolean => {
+  const headroom = diskHeadroomMib(usage);
+  return headroom !== undefined && diskAllowanceMib(boxDiskMib) > headroom;
+};
 
 export const diskWakeMib = (usage: ReportedHostUsage, boxDiskMib: number): number | undefined =>
   usage.diskFree.state === "Reported" && underDiskFloor(usage, boxDiskMib)
@@ -204,6 +211,7 @@ const assess = (
   image: ImageAvailability,
   sizeOn: SizeOn,
 ): Candidate | Unplaceable => {
+  if (host.placement === "Paused") return { kind: "Unplaceable", host, reason: "Paused" };
   const usage = usages.get(host.hostId);
   if (host.state === "Revoked" || usage === undefined) return { kind: "Unplaceable", host, reason: "NotOnline" };
   const box = sizeOn(usage.channelProtocol);
@@ -251,7 +259,7 @@ const rose = (before: number | null, after: number | null): boolean =>
   before !== null && after !== null && after > before;
 
 export const sessionFreesRoom = (
-  state: "Idle" | "Stopped" | "Failed" | "Archived",
+  state: "Idle" | "Suspended" | "Stopped" | "Failed" | "Archived",
   box: HeldBox | undefined,
 ): "PoolExhausted" | null => (state !== "Idle" || box?.evictable ? "PoolExhausted" : null);
 
@@ -271,6 +279,16 @@ export const carries = (host: Host, image: Pick<ImageAvailability, "architecture
 
 export type NeverPlaceableCause = z.infer<typeof NeverPlaceableCauseSchema>;
 
+export const fitsHost = (usage: ReportedHostUsage, policy: AdmissionPolicy, box: BoxSize): boolean =>
+  box.boxMemoryMib <= admissionBudgetMib(usage, policy.memoryOversubscriptionPercent) &&
+  box.boxDiskMib <= diskAdmissionBudgetMib(usage, policy.diskOversubscriptionPercent);
+
+export const keepsPausedWait = (
+  host: Pick<Host, "placement"> & AdmissionPolicy,
+  usage: ReportedHostUsage,
+  box: BoxSize,
+): boolean => host.placement === "Paused" && fitsHost(usage, host, box);
+
 export const neverPlaceable = (
   hosts: readonly Host[],
   usages: readonly ReportedHostUsage[],
@@ -284,11 +302,11 @@ export const neverPlaceable = (
   const budgets = [];
   for (const host of carrying) {
     const usage = usages.find(({ hostId }) => hostId === host.hostId);
-    if (usage === undefined) return null;
-    const memory = admissionBudgetMib(usage, host.memoryOversubscriptionPercent);
-    const disk = diskAdmissionBudgetMib(usage, host.diskOversubscriptionPercent);
-    if (box.boxMemoryMib <= memory && box.boxDiskMib <= disk) return null;
-    budgets.push({ memory, disk });
+    if (usage === undefined || fitsHost(usage, host, box)) return null;
+    budgets.push({
+      memory: admissionBudgetMib(usage, host.memoryOversubscriptionPercent),
+      disk: diskAdmissionBudgetMib(usage, host.diskOversubscriptionPercent),
+    });
   }
   return {
     reason: "OverBudget",
