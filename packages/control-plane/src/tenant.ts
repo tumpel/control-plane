@@ -324,7 +324,6 @@ export class Tenant extends TenantRecallWebhooks {
     now: number,
   ): Promise<void> {
     const storage = this.ctx.storage;
-    if (this.redeliver(turnId, now)) return;
     const caller = this.resendCaller(turnId, sessionId, principalId, storedCaller);
     const send = { prompt, ...(goal === null ? {} : { goal }) };
     const record = this.sendRefused(caller, hosts, now);
@@ -340,11 +339,7 @@ export class Tenant extends TenantRecallWebhooks {
         if (takeResend(storage, turnId)) record(launch, session, refusal);
       },
     );
-    if (sent.kind === "Sent") {
-      this.deliverCarried(turnId, now);
-      return;
-    }
-    if (!takeResend(storage, turnId)) return;
+    if (sent.kind === "Sent" || !takeResend(storage, turnId)) return;
     const session = await this.readSession(tenantId, sessionId);
     if (session === null) return;
     const failure = sendFailure(sent, sessionId, session, hosts);

@@ -2,15 +2,17 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { World } from "./harness/world.ts";
 
-const MINUTE = 60_000;
-const HOUR = 60 * MINUTE;
+const HOUR = 60 * 60_000;
 
 test("a foreman pauses CrewFailing only after the limit of crew failures in a row, and a crew success resets the count", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
 
-  const foreman = await world.startSession({ prompt: "plan the epic", tags: ["role:foreman"] });
+  const foreman = await world.startSession({
+    prompt: "plan the epic",
+    tags: ["role:foreman"],
+  });
   const enabled = await world.fetch(
     world.owner,
     "PATCH",
@@ -28,7 +30,10 @@ test("a foreman pauses CrewFailing only after the limit of crew failures in a ro
   await host.claims(foremanTurn);
   await host.finishes(foremanTurn);
 
-  const crew = await world.startSession({ prompt: "build part one", tags: ["crew:epic"] });
+  const crew = await world.startSession({
+    prompt: "build part one",
+    tags: ["crew:epic"],
+  });
   let crewTurn = host.takeOffer();
   assert.equal(crewTurn.sessionId, crew.sessionId);
   const fails = async (
@@ -68,7 +73,9 @@ test("a foreman pauses CrewFailing only after the limit of crew failures in a ro
   await fails();
   const paused = await world.subscription(subscription.subscriptionId);
   assert.equal(paused.state, "Paused");
-  assert.deepEqual(paused.state === "Paused" && paused.reason, { kind: "CrewFailing" });
+  assert.deepEqual(paused.state === "Paused" && paused.reason, {
+    kind: "CrewFailing",
+  });
   assert.equal(paused.crewFailuresInARow, 10);
 });
 
@@ -77,7 +84,10 @@ test("a foreman pauses DeliveryFailed only after the limit of delivery failures 
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
 
-  const foreman = await world.startSession({ prompt: "plan the epic", tags: ["role:foreman"], boxRetention: "Warm" });
+  const foreman = await world.startSession({
+    prompt: "plan the epic",
+    tags: ["role:foreman"],
+  });
   const enabled = await world.fetch(
     world.owner,
     "PATCH",
@@ -95,7 +105,10 @@ test("a foreman pauses DeliveryFailed only after the limit of delivery failures 
   await host.claims(foremanTurn);
   await host.finishes(foremanTurn);
 
-  const crew = await world.startSession({ prompt: "build part one", tags: ["crew:epic"] });
+  const crew = await world.startSession({
+    prompt: "build part one",
+    tags: ["crew:epic"],
+  });
   const crewCompletes = async (prompt: string | null): Promise<void> => {
     if (prompt !== null) await world.sendTurn(crew.sessionId, prompt);
     const crewTurn = host.takeOffer();
@@ -125,15 +138,17 @@ test("a foreman pauses DeliveryFailed only after the limit of delivery failures 
   assert.equal(delivery.sessionId, foreman.sessionId);
   await host.claims(delivery);
   await host.finishes(delivery);
-  const spare = await world.startSession({ prompt: "idle beside the epic", tags: [], boxRetention: "Warm" });
-  const spareTurn = host.takeOffer();
-  await host.claims(spareTurn);
-  await host.finishes(spareTurn);
-
   await crewCompletes("build part two");
   for (let failure = 1; failure <= 2; failure++) await deliveryFails();
   assert.deepEqual(await read(), ["Active", 2]);
 
+  const cursor = (): number =>
+    Number(
+      world
+        .tenantSql()
+        .exec("SELECT cursor_event_id FROM subscriptions WHERE subscription_id = ?", subscription.subscriptionId)
+        .one().cursor_event_id,
+    );
   const full = host.takeOffer();
   assert.equal(full.sessionId, foreman.sessionId);
   await host.claims(full);
@@ -146,55 +161,39 @@ test("a foreman pauses DeliveryFailed only after the limit of delivery failures 
   });
   await host.answersSnapshot(foreman.sessionId);
   assert.deepEqual(await read(), ["Active", 2]);
-
   assert.equal(host.received("TurnOffer").length, 0);
-  const stopped = await world.fetch(world.owner, "POST", `/v1/sessions/${spare.sessionId}/stop`);
-  assert.equal(stopped.status, 200, await stopped.clone().text());
-  await host.dropsIdleBox(spareTurn);
-  const roomy = host.takeOffer();
-  assert.equal(roomy.sessionId, foreman.sessionId);
-  assert.equal(roomy.prompt, full.prompt);
-  await host.claims(roomy);
-  const planLimit = async (turnId: string, reset: number): Promise<void> => {
-    await host.says({
-      type: "TurnFailed",
-      turnId,
-      reason: "PlanLimitReached",
-      detail: "You have hit your 5-hour limit",
-      failedAt: new Date(Date.now()).toISOString(),
-      resetsAt: new Date(reset).toISOString(),
-    });
-    await host.answersSnapshot(foreman.sessionId);
-  };
-  const resendAt = (): number =>
-    Date.parse(String(world.tenantSql().exec("SELECT resend_at FROM turn_resends").one().resend_at));
-  const cursor = (): number =>
-    Number(
-      world
-        .tenantSql()
-        .exec("SELECT cursor_event_id FROM subscriptions WHERE subscription_id = ?", subscription.subscriptionId)
-        .one().cursor_event_id,
-    );
-  const resendFires = async (): Promise<void> => {
-    await world.tick(resendAt() - Date.now());
-    await host.beats();
-    assert.ok(await world.alarmStep());
-  };
 
-  host.quiet();
-  const reset = Date.now() + HOUR;
-  await planLimit(roomy.turnId, reset);
+  await crewCompletes("build part three");
+  const limited = host.takeOffer();
+  assert.equal(limited.sessionId, foreman.sessionId);
+  assert.equal(limited.prompt, full.prompt);
+  await host.claims(limited);
+  await host.says({
+    type: "TurnFailed",
+    turnId: limited.turnId,
+    reason: "PlanLimitReached",
+    detail: "You have hit your 5-hour limit",
+    failedAt: new Date(Date.now()).toISOString(),
+    resetsAt: new Date(Date.now() + HOUR).toISOString(),
+  });
+  await host.answersSnapshot(foreman.sessionId);
   assert.deepEqual(await read(), ["Active", 2]);
-  assert.equal(resendAt(), reset + 7 * MINUTE);
+  assert.equal(world.tenantSql().exec("SELECT turn_id FROM turn_resends").toArray().length, 0);
+  assert.equal(host.received("TurnOffer").length, 0);
   const unread = cursor();
-  await resendFires();
-  const resent = await host.next("TurnOffer");
-  assert.equal(resent.sessionId, foreman.sessionId);
-  assert.equal(resent.prompt, full.prompt);
-  await host.claims(resent);
-  await host.finishes(resent);
+
+  await crewCompletes("build part four");
+  const delivered = host.takeOffer();
+  assert.equal(delivered.sessionId, foreman.sessionId);
+  assert.equal(delivered.prompt, full.prompt);
+  await host.claims(delivered);
+  await host.finishes(delivered);
   assert.deepEqual(await read(), ["Active", 0]);
   assert.ok(cursor() > unread);
+  const backlog = host.takeOffer();
+  assert.equal(backlog.sessionId, foreman.sessionId);
+  await host.claims(backlog);
+  await host.finishes(backlog);
 
   await crewCompletes("fix part one");
   for (let failure = 1; failure <= 2; failure++) await deliveryFails();
@@ -204,27 +203,4 @@ test("a foreman pauses DeliveryFailed only after the limit of delivery failures 
   assert.equal(paused.state, "Paused");
   assert.equal(paused.state === "Paused" && paused.reason.kind, "DeliveryFailed");
   assert.equal(paused.deliveryFailuresInARow, 3);
-
-  await host.answersSnapshot(foreman.sessionId);
-  const resumed = await world.fetch(world.owner, "POST", `/v1/subscriptions/${subscription.subscriptionId}/resume`);
-  assert.equal(resumed.status, 200, await resumed.clone().text());
-  let retry = host.takeOffer();
-  const batch = retry.prompt;
-  for (let attempt = 1; attempt <= 8; attempt++) {
-    assert.equal(retry.sessionId, foreman.sessionId);
-    assert.equal(retry.prompt, batch);
-    await host.claims(retry);
-    const next = Date.now() + HOUR;
-    await planLimit(retry.turnId, next);
-    assert.equal(resendAt(), next + MINUTE * (2 ** attempt - 1));
-    await resendFires();
-    retry = await host.next("TurnOffer");
-  }
-  await host.claims(retry);
-  await planLimit(retry.turnId, Date.now() + HOUR);
-  const spent = await world.subscription(subscription.subscriptionId);
-  assert.equal(spent.state === "Paused" && spent.reason.kind, "DeliveryFailed");
-  await resendFires();
-  await world.settle();
-  assert.equal(host.received("TurnOffer").length, 0);
 });

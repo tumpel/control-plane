@@ -35,7 +35,6 @@ import {
   type TurnSettled,
 } from "./tenant-sessions.ts";
 import { capacityFailure, nonTransientPauseMessage, REPEATED_NON_TRANSIENT_FAILURE_LIMIT } from "./turn-failures.ts";
-import { pendingResend, takeResend } from "./turn-resend.ts";
 
 export type Subscription = z.infer<typeof SubscriptionSchema>;
 type SubscriptionCreate = z.infer<typeof CreateSubscriptionInputSchema>["subscription"];
@@ -48,10 +47,8 @@ type Resumed = z.infer<typeof ResumeSubscriptionResultSchema>["resumed"];
 type Completed = z.infer<typeof CompleteSubscriptionResultSchema>["completed"];
 
 const DELIVERY_FAILURE_LIMIT = 3;
-const DELIVERY_ATTEMPT_LIMIT = 10;
-const RESEND_BACKOFF_MS = 60_000;
 const CARRIER = "COALESCE((SELECT f.head_turn_id FROM turn_folds AS f WHERE f.turn_id = st.turn_id), st.turn_id)";
-type SavedBatch = { kind: "Saved"; prompt: string; lastEventId: number; failedTurnId: string | null; attempts: number };
+type SavedBatch = { kind: "Saved"; prompt: string; lastEventId: number; failedTurnId: string | null };
 const FAILURE_CATEGORIES = {
   CrewFailing: { column: "crew_failures_in_a_row", limit: 10 },
   StartsRefused: { column: "start_refusals_in_a_row", limit: 10 },
@@ -156,7 +153,6 @@ const iso = (epochMs: number): string => new Date(epochMs).toISOString();
 export abstract class TenantSubscriptions extends TenantSessions {
   private due: Set<string> | null = null;
   private released = new Map<string, ReleaseCode>();
-  private roomless = new Set<string>();
 
   protected getSubscription(tenantId: string, subscriptionId: string): Subscription | null {
     const row = this.subscriptionRow(subscriptionId);
@@ -248,7 +244,6 @@ export abstract class TenantSubscriptions extends TenantSessions {
           .where(eq(tenantSchema.subscriptionSessionFailures.subscriptionId, subscriptionId))
           .run();
         sql.exec("INSERT INTO subscription_actives (subscription_id) VALUES (?)", subscriptionId);
-        sql.exec("UPDATE subscription_turns SET attempts = 0 WHERE subscription_id = ?", subscriptionId);
         sql.exec(
           "UPDATE subscriptions SET crew_failures_in_a_row = 0, delivery_failures_in_a_row = 0, start_refusals_in_a_row = 0, updated_at = ? WHERE subscription_id = ?",
           now,
@@ -340,8 +335,6 @@ export abstract class TenantSubscriptions extends TenantSessions {
 
   protected async offerDue(tenantId: string): Promise<void> {
     await this.releaseRooms(tenantId);
-    for (const subscriptionId of this.roomless) this.waitForRoom(subscriptionId);
-    this.roomless.clear();
     const due = this.due;
     this.due = new Set();
     if (due === null || due.size > 0) await this.offerHeld(tenantId, due === null ? null : [...due]);
@@ -501,6 +494,12 @@ export abstract class TenantSubscriptions extends TenantSessions {
     return `the events of subscription ${delivery.subscription_id}`;
   }
 
+  protected override resends(turnId: string): boolean {
+    return (
+      this.ctx.storage.sql.exec("SELECT 1 FROM subscription_turns WHERE turn_id = ?", turnId).toArray().length === 0
+    );
+  }
+
   private delivery(turnId: string): { subscription: SubscriptionRow; composed: number; prompt: string } | null {
     const [delivery] = this.ctx.storage.sql
       .exec<{ subscription_id: string; composed: number; prompt: string }>(
@@ -545,8 +544,8 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (tenantId === undefined) throw new Error("the tenant Durable Object composes a delivery turn but has no name");
     const plan = subscriptionPrompt(row.prompt, row.goal);
     const [failed] = sql
-      .exec<{ turn_id: string; prompt: string; last_event_id: number; attempts: number }>(
-        `SELECT st.turn_id, t.prompt, st.last_event_id, st.attempts FROM subscription_turns AS st JOIN turns AS t ON t.turn_id = st.turn_id
+      .exec<{ turn_id: string; prompt: string; last_event_id: number }>(
+        `SELECT st.turn_id, t.prompt, st.last_event_id FROM subscription_turns AS st JOIN turns AS t ON t.turn_id = st.turn_id
         JOIN turns AS carrier ON carrier.turn_id = ${CARRIER}
         WHERE st.subscription_id = ? AND st.composed = 1 AND carrier.state = 'Failed'`,
         subscriptionId,
@@ -573,7 +572,6 @@ export abstract class TenantSubscriptions extends TenantSessions {
       prompt: batch?.prompt ?? plan,
       lastEventId: batch?.lastEventId ?? row.cursor_event_id,
       failedTurnId: failed?.turn_id ?? null,
-      attempts: failed === undefined ? 0 : failed.attempts + 1,
     };
   }
 
@@ -582,9 +580,8 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (batch.failedTurnId !== null) sql.exec("DELETE FROM subscription_turns WHERE turn_id = ?", batch.failedTurnId);
     sql.exec("UPDATE turns SET prompt = ? WHERE turn_id = ?", batch.prompt, turnId);
     sql.exec(
-      "UPDATE subscription_turns SET composed = 1, last_event_id = ?, attempts = ? WHERE turn_id = ?",
+      "UPDATE subscription_turns SET composed = 1, last_event_id = ? WHERE turn_id = ?",
       batch.lastEventId,
-      batch.attempts,
       turnId,
     );
   }
@@ -606,46 +603,6 @@ export abstract class TenantSubscriptions extends TenantSessions {
     return this.ctx.storage.sql
       .exec<SubscriptionRow>(`${SUBSCRIPTION_SELECT} WHERE s.session_id = ? AND st.state != 'Ended'`, sessionId)
       .toArray();
-  }
-
-  protected redeliver(turnId: string, now: number): boolean {
-    return this.ctx.storage.transactionSync(() => {
-      if (pendingResend(this.ctx.storage, turnId) === undefined) return true;
-      if (!this.carriedDeliveries(turnId).some((delivery) => delivery.turn_id === turnId)) return false;
-      takeResend(this.ctx.storage, turnId);
-      this.deliverCarried(turnId, now);
-      return true;
-    });
-  }
-
-  protected deliverCarried(turnId: string, now: number): void {
-    for (const { subscription_id } of this.carriedDeliveries(turnId)) this.deliverIfDue(subscription_id, now);
-  }
-
-  protected override resendAt(turnId: string, reset: number): number {
-    const attempts = Math.max(-1, ...this.carriedDeliveries(turnId).map((delivery) => delivery.attempts));
-    return attempts < 0 ? reset : reset + RESEND_BACKOFF_MS * (2 ** attempts - 1);
-  }
-
-  private carriedDeliveries(turnId: string): { turn_id: string; subscription_id: string; attempts: number }[] {
-    return this.ctx.storage.sql
-      .exec<{ turn_id: string; subscription_id: string; attempts: number }>(
-        `SELECT turn_id, subscription_id, attempts FROM subscription_turns
-        WHERE turn_id = ?1 OR turn_id IN (SELECT turn_id FROM turn_folds WHERE head_turn_id = ?1) ORDER BY turn_id`,
-        turnId,
-      )
-      .toArray();
-  }
-
-  private waitForRoom(subscriptionId: string): void {
-    const db = durableDb(this.ctx.storage, {});
-    db.run(query`INSERT INTO subscription_room_waits (subscription_id, sized)
-      SELECT subscription_id, 1 FROM subscription_actives WHERE subscription_id = ${subscriptionId}
-      ON CONFLICT (subscription_id) DO NOTHING`);
-    db.run(query`INSERT INTO subscription_room_wait_hosts (subscription_id, host_id)
-      SELECT s.subscription_id, x.host_id FROM subscriptions AS s JOIN sessions AS x ON x.session_id = s.session_id
-      JOIN subscription_room_waits AS w ON w.subscription_id = s.subscription_id
-      WHERE s.subscription_id = ${subscriptionId} AND x.host_id IS NOT NULL ON CONFLICT DO NOTHING`);
   }
 
   private deliverIfDue(subscriptionId: string, now: number): void {
@@ -837,8 +794,8 @@ export abstract class TenantSubscriptions extends TenantSessions {
   private deliveryEnded(settled: TurnSettled, now: number): void {
     const sql = this.ctx.storage.sql;
     const carried = sql
-      .exec<{ turn_id: string; subscription_id: string; composed: number; last_event_id: number; attempts: number }>(
-        `SELECT st.turn_id, st.subscription_id, st.composed, st.last_event_id, st.attempts FROM subscription_turns AS st
+      .exec<{ turn_id: string; subscription_id: string; composed: number; last_event_id: number }>(
+        `SELECT st.turn_id, st.subscription_id, st.composed, st.last_event_id FROM subscription_turns AS st
         WHERE st.turn_id = ?1 OR st.turn_id IN (SELECT turn_id FROM turn_folds WHERE head_turn_id = ?1) ORDER BY st.turn_id`,
         settled.turnId,
       )
@@ -848,7 +805,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
 
   private deliverySettled(
     settled: TurnSettled,
-    delivery: { turn_id: string; subscription_id: string; composed: number; last_event_id: number; attempts: number },
+    delivery: { turn_id: string; subscription_id: string; composed: number; last_event_id: number },
     now: number,
   ): void {
     const sql = this.ctx.storage.sql;
@@ -857,17 +814,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (settled.kind === "Completed" || delivery.composed === 0) {
       sql.exec("DELETE FROM subscription_turns WHERE turn_id = ?", delivery.turn_id);
     }
-    if (settled.kind === "Failed" && settled.reason === "Cancelled") return;
-    if (settled.kind === "Failed" && capacityFailure(settled.reason)) {
-      const row = this.subscriptionRow(subscriptionId);
-      if (row === null || row.state !== "Active") return;
-      if (delivery.attempts + 1 >= DELIVERY_ATTEMPT_LIMIT) {
-        this.pause(row, { kind: "DeliveryFailed", turnId: settled.turnId }, now);
-        return;
-      }
-      if (settled.reason === "PoolExhausted") this.roomless.add(subscriptionId);
-      return;
-    }
+    if (settled.kind === "Failed" && (settled.reason === "Cancelled" || capacityFailure(settled.reason))) return;
     sql.exec(
       `UPDATE subscriptions SET delivery_failures_in_a_row = CASE WHEN ?1 THEN delivery_failures_in_a_row + 1 ELSE 0 END,
         updated_at = ?2 WHERE subscription_id = ?3`,

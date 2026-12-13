@@ -1888,8 +1888,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     this.turnSettled({ kind: "Failed", sessionId, turnId, reason, detail, advancesStreak }, now);
   }
 
-  protected resendAt(_turnId: string, reset: number): number {
-    return reset;
+  protected resends(_turnId: string): boolean {
+    return true;
   }
 
   protected turnSettled(_settled: TurnSettled, _now: number): void {
@@ -5493,9 +5493,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       releaseConnectorCredentials(this.ctx.storage.sql);
       const next = this.takeNextWaiting(turn.session_id, now);
       const reset = resetsAt === undefined ? null : Date.parse(resetsAt);
-      const resendScheduled = reset !== null && reset > Date.now() && next === null;
-      if (resendScheduled)
-        scheduleResend(this.ctx.storage, turn.turn_id, turn.session_id, iso(this.resendAt(turn.turn_id, reset)));
+      const resendScheduled = reset !== null && reset > Date.now() && next === null && this.resends(turn.turn_id);
+      if (resendScheduled) scheduleResend(this.ctx.storage, turn.turn_id, turn.session_id, iso(reset));
       return { next, resendScheduled };
     });
     if (advanced === null) return;

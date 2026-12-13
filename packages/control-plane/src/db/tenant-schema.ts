@@ -944,7 +944,6 @@ export const subscriptionTurns = sqliteTable(
       .references((): AnySQLiteColumn => subscriptions.subscriptionId, { onDelete: "cascade" }),
     composed: integer("composed").notNull().default(sql`0`),
     lastEventId: integer("last_event_id").notNull().default(sql`0`),
-    attempts: integer("attempts").notNull().default(sql`0`),
   },
   (table) => [index("subscription_turns_subscription").on(table.subscriptionId)],
 );
