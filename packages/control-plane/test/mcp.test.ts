@@ -216,9 +216,14 @@ after(async () => {
 });
 
 test("every MCP tool answers what its REST operation answers, and no secret value crosses MCP", async () => {
-  const listed = (await mcp("tools/list", {})) as { tools: { name: string; inputSchema: unknown }[] };
+  const listed = (await mcp("tools/list", {})) as {
+    tools: { name: string; description: string; inputSchema: { properties: Record<string, unknown> } }[];
+  };
   const schemas = JSON.stringify(listed.tools);
   assert.ok(!schemas.includes('"value"'), "a tool takes a secret value");
+  const hostPatch = listed.tools.find((each) => each.name === "tumpel_host_patch");
+  assert.deepEqual(hostPatch?.inputSchema.properties.placement, { type: "string", enum: ["Open", "Paused"] });
+  assert.match(hostPatch?.description ?? "", /its placement \(Paused: .*; Open: /);
 
   const hostId = await enrolHost();
   await (await server.getWorker<{ RELEASES: Bucket }>().getEnv()).RELEASES.put(
