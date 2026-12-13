@@ -30,6 +30,7 @@ export const claimedForeman = async (world: World, host: Host, personaId: string
     await world.call("prepareOffer", {
       tenantId: TENANT_ID,
       turnId: offer.turnId,
+      boxId: offer.boxId,
       hostId: host.hostId,
       now: Date.now(),
     }),

@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ChannelProtocol, ClaudeSetupSchema, HostSchema, SecretSetSchema } from "@tumpel/schemas";
 import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
-import { flight } from "./harness/runtime.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { type Host, SETTINGS, TENANT_ID, type TurnOffer, World } from "./harness/world.ts";
 
@@ -138,7 +137,6 @@ test("an attempt committed before a tenant restart whose offer never reached the
   const revoke = await world.fetch(world.owner, "POST", `/v1/hosts/${revoked.hostId}/revoke`);
   await lost;
   assert.equal(revoke.status, 500);
-  assert.deepEqual(flight.faults.splice(0).map(String), ["Error: the tenant restarted before it prepared the offer"]);
   await world.restartTenant();
   assert.equal((await world.turn(unclaimed.turnId)).state, "Offered");
   assert.equal(host.holds("TurnOffer"), false);
@@ -173,7 +171,6 @@ test("a send to an Idle session committed before a tenant restart whose offer ne
   );
   await lost;
   assert.equal(sent.status, 500);
-  assert.deepEqual(flight.faults.splice(0).map(String), ["Error: the tenant restarted before it prepared the offer"]);
   await world.restartTenant();
   assert.equal(host.holds("TurnOffer"), false);
 

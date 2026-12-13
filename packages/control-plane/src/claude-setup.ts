@@ -44,6 +44,12 @@ export const SETUP_CREDENTIALS: Record<ClaudeSetupHarness, SetupCredential> = {
     provider: "OpenAi",
     name: "Codex",
   },
+  Antigravity: {
+    member: ClaudeSetupMemberSchema.enum.ANTIGRAVITY_OAUTH_TOKEN,
+    kind: "CredentialFile",
+    provider: "Google",
+    name: "Antigravity",
+  },
   Gemini: {
     member: ClaudeSetupMemberSchema.enum.GEMINI_OAUTH_CREDS_JSON,
     kind: "CredentialFile",
@@ -52,11 +58,11 @@ export const SETUP_CREDENTIALS: Record<ClaudeSetupHarness, SetupCredential> = {
   },
 };
 
-const GEMINI_CODE_SECONDS = 300;
+const GOOGLE_CODE_SECONDS = 300;
 
 const codeSeconds = (harness: ClaudeSetupHarness, budgets: ClaudeSetupBudgets): number =>
-  harness === "Gemini"
-    ? Math.min(budgets.claudeSetupCodeBudgetSeconds, GEMINI_CODE_SECONDS)
+  harness === "Gemini" || harness === "Antigravity"
+    ? Math.min(budgets.claudeSetupCodeBudgetSeconds, GOOGLE_CODE_SECONDS)
     : budgets.claudeSetupCodeBudgetSeconds;
 
 export const TOKEN_LIFETIME_MS = 365 * 24 * 60 * 60 * 1000;

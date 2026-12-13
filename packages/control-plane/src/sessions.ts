@@ -87,12 +87,21 @@ import { dropRoute } from "./trigger-routes.ts";
 
 export type TranscriptQuery = z.infer<typeof TranscriptQuerySchema>;
 const PAGE_LIMIT = SessionListQuerySchema.shape.limit;
+const HOST_ID = SessionListQuerySchema.shape.hostId.unwrap();
+const malformedHostId: z.core.$ZodErrorMap = (issue) =>
+  issue.code === "invalid_format" && issue.format === "uuid"
+    ? "must be a UUID; copy the ID from the host list or a host read"
+    : undefined;
 const unpagedList: z.core.$ZodErrorMap = (issue) =>
   issue.input === undefined
     ? "a session list reads one page: send limit (1 to 50), and after set to the last sessionId of a page to read the next"
     : undefined;
 
 export const PagedSessionListQuerySchema = SessionListQuerySchema.extend({
+  hostId: HOST_ID.clone({
+    ...HOST_ID.def,
+    error: malformedHostId,
+  }).optional(),
   limit: PAGE_LIMIT.clone({ ...PAGE_LIMIT.def, error: unpagedList }),
 });
 export type SessionListQuery = z.infer<typeof PagedSessionListQuerySchema>;
@@ -137,7 +146,7 @@ const sessionArchived = (sessionId: string, refused: string): Refused =>
     code: "SessionArchived",
     title: "Session archived",
     detail: `session ${sessionId} is archived and takes no ${refused}`,
-    fix: "Start a new session",
+    fix: "Start a new session; the archived session's transcript stays readable",
   });
 
 const hostOffline = async (env: Env, caller: Caller, session: Session, retry: string): Promise<Refused | null> => {
@@ -170,6 +179,7 @@ const credentialRefused = (refusal: CredentialRefusal, owner: string, harness: s
 
 export const why = (refused: Unplaceable): string => {
   const named = refused.host.name;
+  if (refused.reason === "Paused") return `${named} is paused`;
   if (refused.reason === "NotOnline" && refused.host.state === "Offline")
     return `${named} has not reported to the control plane within its heartbeat grace and counts as Degraded until it sends a heartbeat`;
   if (refused.reason === "NotOnline") return `${named} is ${refused.host.state}`;
@@ -197,7 +207,12 @@ export const why = (refused: Unplaceable): string => {
 const capitalized = (text: string): string => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
 
 const roomless = (hosts: readonly Unplaceable[]): boolean =>
-  hosts.some(({ reason }) => reason === "MemoryFull" || reason === "UnderPressure");
+  hosts.some(({ reason }) => reason === "MemoryFull" || reason === "UnderPressure" || reason === "Paused");
+
+const resumable = (hosts: readonly Unplaceable[], fix: string): string =>
+  hosts.some(({ reason }) => reason === "Paused")
+    ? `Resume a paused host, or ${fix.charAt(0).toLowerCase()}${fix.slice(1)}`
+    : fix;
 
 const roomFix = (hosts: readonly Unplaceable[], box: "Session" | "Setup", retry: string): string => {
   const full = fullUsages(hosts);
@@ -206,7 +221,10 @@ const roomFix = (hosts: readonly Unplaceable[], box: "Session" | "Setup", retry:
     : `Wait for the host's running boxes to free memory or disk, or enrol another host, then ${retry}`;
 };
 
-export const placeableFix = (hosts: Unplaceable[], box: "Session" | "Setup", retry: string): string => {
+export const placeableFix = (hosts: Unplaceable[], box: "Session" | "Setup", retry: string): string =>
+  resumable(hosts, unpausedFix(hosts, box, retry));
+
+const unpausedFix = (hosts: Unplaceable[], box: "Session" | "Setup", retry: string): string => {
   const [lacking] = hosts.flatMap((each) => (each.reason === "NoImage" ? [each.image] : []));
   if (lacking === undefined && hosts.some(({ reason }) => reason === "NoConnectors")) {
     return `Let a host update its supervisor to the current release, or use a persona without connectors, then ${retry}`;
@@ -265,7 +283,7 @@ export const unplaced = (
       code: "PoolExhausted",
       title: "No host has room for another box",
       detail: `no host of your tenant has room for another box: ${detail}`,
-      fix: roomFix(hosts, "Session", retry),
+      fix: resumable(hosts, roomFix(hosts, "Session", retry)),
     });
   }
   return refuse(409, {
@@ -758,7 +776,6 @@ const sentReply = async (
   const tenant = tenantOf(env, caller);
   const { session } = await tenant.call("getSession", { tenantId: caller.tenantId, sessionId });
   if (session === null) return { kind: "NotFound", ...sessionNotFound(sessionId) };
-  if (session.state === "Archived") return { kind: "Archived", ...sessionArchived(sessionId, "turns") };
   const goal = refusedGoal(session, send);
   if (goal !== null) return { kind: "GoalRefused", ...goal };
   const hosts = await listHostRecords(env, caller.tenantId);
@@ -838,7 +855,7 @@ export const stopSession = async (
   const { session } = await tenant.call("getSession", { tenantId: caller.tenantId, sessionId });
   if (session === null) return sessionNotFound(sessionId);
   if (session.state === "Archived") return sessionArchived(sessionId, "stop");
-  if (session.state !== "Stopped" && session.state !== "Stopping" && session.state !== "Failed") {
+  if (!["Suspended", "Stopped", "Stopping", "Failed"].includes(session.state)) {
     const offline = await hostOffline(env, caller, session, "stop the session again");
     if (offline !== null) return offline;
   }
@@ -874,8 +891,8 @@ export const archiveSession = async (
   return refuse(409, {
     code: "SessionNotStopped",
     title: "Session not stopped",
-    detail: `session ${sessionId} is ${archived.state}, and only an Idle, Stopped or Failed session can be archived`,
-    fix: `Wait until session ${sessionId} reads Idle or Stopped, then archive again`,
+    detail: `session ${sessionId} is ${archived.state}, and only an Idle, Suspended, Stopped or Failed session can be archived`,
+    fix: `Wait until session ${sessionId} reads Idle, Suspended or Stopped, then archive again`,
   });
 };
 

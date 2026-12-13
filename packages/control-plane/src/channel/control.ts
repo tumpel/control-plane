@@ -1,5 +1,7 @@
 import { ChannelProtocol, CloseCode, StoredHostFrameSchema } from "@tumpel/schemas";
 import {
+  ANTIGRAVITY_CHANNEL_PROTOCOL,
+  ANTIGRAVITY_GUEST_PROTOCOL,
   acked,
   arrival,
   type BoxHold,
@@ -42,8 +44,8 @@ import {
 
 export type ControlConnection =
   | { phase: "AwaitingHello"; nonce: string }
-  | { phase: "Welcoming"; protocolVersion: number; cursor: number }
-  | { phase: "Open"; protocolVersion: number; cursor: number; replayedThrough: number }
+  | { phase: "Welcoming"; protocolVersion: number; cursor: number; antigravity?: boolean }
+  | { phase: "Open"; protocolVersion: number; cursor: number; replayedThrough: number; antigravity?: boolean }
   | { phase: "Closed" };
 
 export type OpenConnection = Extract<ControlConnection, { phase: "Open" }>;
@@ -176,7 +178,17 @@ export const prepare = async (stored: StoredControlMessage, context: ControlCont
   };
 };
 
-const spokenAt = (message: ControlMessage, protocolVersion: number): SpokenMessage => {
+const spokenAt = (
+  message: ControlMessage,
+  connection: OpenConnection | Extract<ControlConnection, { phase: "Welcoming" }>,
+): SpokenMessage => {
+  const { protocolVersion } = connection;
+  if (connection.antigravity !== true) {
+    if (message.type === "TurnOffer" && message.harness === "Antigravity")
+      return { type: "TurnWithdrawn", turnId: message.turnId };
+    if (message.type === "ClaudeSetupBoxOffer" && message.harness === "Antigravity")
+      return { type: "ClaudeSetupBoxDiscard", claudeSetupId: message.claudeSetupId, boxId: message.boxId };
+  }
   if (message.type === "TurnOffer" && protocolVersion < TOOLS_CHANNEL_PROTOCOL) {
     const { tools: _unspoken, ...offer } = message;
     return offer;
@@ -269,7 +281,7 @@ export const send = async (
     const spoken = prepared ?? (await prepare(message, context));
     const current = context.connection.load();
     if (current.phase === "Open" && frame.seq > current.replayedThrough)
-      context.port.send({ ...frame, message: spokenAt(spoken, current.protocolVersion) });
+      context.port.send({ ...frame, message: spokenAt(spoken, current) });
   });
 };
 
@@ -321,8 +333,19 @@ const hello = async (
     const refused = unspoken(channelProtocol, frame.message.type, frame.seq, context);
     if (refused !== null) return refused;
   }
+  const guest = envelope.guestProtocol;
+  const antigravity =
+    channelProtocol >= ANTIGRAVITY_CHANNEL_PROTOCOL &&
+    guest !== undefined &&
+    guest.guestProtocolOldest <= ANTIGRAVITY_GUEST_PROTOCOL &&
+    guest.guestProtocolVersion >= ANTIGRAVITY_GUEST_PROTOCOL;
   return {
-    connection: { phase: "Welcoming", protocolVersion: channelProtocol, cursor: envelope.resendFrom - 1 },
+    connection: {
+      phase: "Welcoming",
+      protocolVersion: channelProtocol,
+      cursor: envelope.resendFrom - 1,
+      ...(antigravity ? { antigravity } : {}),
+    },
     event: {
       kind: "Welcomed",
       boxCapacity: envelope.boxCapacity,
@@ -350,13 +373,11 @@ export const welcome = (holds: BoxHold[] | null, context: ControlContext, orders
       if (sequenced !== null) ledger = sequenced.ledger;
     }
     if (ledger !== stored) context.ledger.save(ledger);
-    const resent = await resend(ledger, cursor, async (stored) =>
-      spokenAt(await prepare(stored, context), protocolVersion),
-    );
+    const resent = await resend(ledger, cursor, async (stored) => spokenAt(await prepare(stored, context), connection));
     const welcomed = { type: "Welcome" as const, hostId: context.host.hostId, protocolVersion };
     context.port.send(holds === null ? welcomed : { ...welcomed, holds });
     for (const frame of resent) context.port.send(frame);
-    context.connection.save({ phase: "Open", protocolVersion, cursor, replayedThrough: ledger.sent });
+    context.connection.save({ ...connection, phase: "Open", replayedThrough: ledger.sent });
   });
 
 const helloVersion = (connection: ControlConnection, text: string, context: ControlContext): number | Received => {

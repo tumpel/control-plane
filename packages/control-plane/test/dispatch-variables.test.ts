@@ -156,6 +156,42 @@ test("a login file reaches the box as a file at its catalog path, never as a var
     arguments: ["-c", 'cli_auth_credentials_store="file"'],
     credentialFile: { path: ".codex/auth.json", value: '{"tokens":{}}' },
   });
+  assert.deepEqual(
+    dispatchVariables(signedIn, [{ kind: "Variable", name: file.name, value: file.value }], MODEL, NOW),
+    {
+      kind: "Ready",
+      memberName: file.name,
+      variables: [],
+      arguments: ["-c", 'cli_auth_credentials_store="file"'],
+      credentialFile: { path: ".codex/auth.json", value: file.value },
+    },
+  );
+  assert.deepEqual(
+    dispatchVariables(
+      signedIn,
+      [{ kind: "Variable", name: "GEMINI_OAUTH_CREDS_JSON", value: "old-gemini-login" }, openAi],
+      MODEL,
+      NOW,
+    ),
+    {
+      kind: "Ready",
+      memberName: openAi.name,
+      variables: [{ name: "OPENAI_API_KEY", value: openAi.value }],
+      arguments: [],
+    },
+  );
+  const otherFile = { ...file, name: "OTHER_LOGIN" };
+  assert.deepEqual(dispatchVariables(signedIn, [otherFile, github], MODEL, NOW), {
+    kind: "Ready",
+    variables: [{ name: "GITHUB_TOKEN", value: "ghp" }],
+    arguments: [],
+  });
+  assert.deepEqual(dispatchVariables(signedIn, [otherFile, openAi], MODEL, NOW), {
+    kind: "Ready",
+    memberName: openAi.name,
+    variables: [{ name: "OPENAI_API_KEY", value: openAi.value }],
+    arguments: [],
+  });
 });
 
 test("an expired selected subscription token refuses dispatch", () => {

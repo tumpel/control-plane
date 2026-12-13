@@ -1,7 +1,7 @@
 import { problem } from "./http";
 import { limitsOf, WEBHOOK_DELIVERIES_PER_MINUTE, writes } from "./limits.ts";
 import { storageFailed } from "./storage.ts";
-import { TenantLimited, type TenantRequest, type TenantResponse, tenantSkewed } from "./tenant-api.ts";
+import { TenantLimited, type TenantRequest, type TenantResponse, TenantSkew, tenantSkewed } from "./tenant-api.ts";
 
 export type RateLimit = { limit(options: { key: string }): Promise<{ success: boolean }> };
 
@@ -131,5 +131,13 @@ export const limitRefused = (error: unknown): Response => {
       { "retry-after": "30" },
     );
   }
-  return tenantSkewed(error);
+  if (error instanceof TenantSkew) return tenantSkewed(error);
+  console.error("UnexpectedFault", error);
+  const name = error instanceof Error ? error.name : typeof error;
+  return problem(500, {
+    code: "UnexpectedFault",
+    title: "Unexpected fault",
+    detail: `the control plane met an unexpected ${name} while it served this request; the operator's logs hold the error`,
+    fix: "Read the resource before you send a write again, and report the time of this request to the operator if it repeats",
+  });
 };
