@@ -25,6 +25,9 @@ import {
   CreateTriggerResultSchema,
   CreateWebhookEndpointInputSchema,
   CreateWebhookEndpointResultSchema,
+  CrewCreateSchema,
+  CrewPathSchema,
+  CrewSchema,
   DeleteConnectorInputSchema,
   DeleteConnectorResultSchema,
   DeletePersonaInputSchema,
@@ -49,6 +52,8 @@ import {
   GetClaudeSetupResultSchema,
   GetConnectorInputSchema,
   GetConnectorResultSchema,
+  GetMistralSignInInputSchema,
+  GetMistralSignInResultSchema,
   GetOpenRouterAuthorizationInputSchema,
   GetOpenRouterAuthorizationResultSchema,
   GetPersonaInputSchema,
@@ -144,8 +149,8 @@ import {
   PinResultSchema,
   PrepareClaudeSetupInputSchema,
   PrepareClaudeSetupResultSchema,
-  PrepareOfferInputSchema,
   PrepareOfferResultSchema,
+  PrepareOfferInputSchema as PrepareTurnOfferInputSchema,
   ReadLimitsInputSchema,
   ReadLimitsResultSchema,
   ReadUsageInputSchema,
@@ -190,6 +195,8 @@ import {
   StartConnectorAuthorizationResultSchema,
   StartHostPrebuildInputSchema,
   StartHostPrebuildResultSchema,
+  StartMistralSignInInputSchema,
+  StartMistralSignInResultSchema,
   StartOpenRouterAuthorizationInputSchema,
   StartOpenRouterAuthorizationResultSchema,
   StartSessionFromIssueInputSchema,
@@ -201,6 +208,7 @@ import {
   StopSessionInputSchema,
   StopSessionResultSchema,
   StoredPersonaSchema,
+  StoredTurnOfferSchema,
   SubmitClaudeSetupCodeInputSchema,
   SubmitClaudeSetupCodeResultSchema,
   SupervisorUpdateInputSchema,
@@ -230,8 +238,8 @@ import {
 } from "@tumpel/schemas";
 import { z } from "zod";
 import { problem } from "./http.ts";
-import { StorageFailed } from "./storage.ts";
 
+const PrepareOfferInputSchema = PrepareTurnOfferInputSchema.extend({ boxId: StoredTurnOfferSchema.shape.boxId });
 const ReadPersonaSecretKeysInputSchema = GetPersonaInputSchema.pick({ tenantId: true, personaId: true });
 const ReadSecretSetKeysInputSchema = ReadPersonaSecretKeysInputSchema.pick({ tenantId: true }).extend({
   secretSetIds: StoredPersonaSchema.shape.secretSetIds,
@@ -253,6 +261,22 @@ const ReadPersonaSecretKeysResultSchema = z.object({
     PersonaMissingSchema,
     SecretSetUnreadableSchema,
     SecretSetUnionRefusedSchema,
+  ]),
+});
+const TenantOnlySchema = GetPersonaInputSchema.pick({ tenantId: true });
+const CrewWriteSchema = CrewCreateSchema.omit({ picker: true });
+const CrewWrittenSchema = z.object({
+  written: z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("Written"), crew: CrewSchema }),
+    z.object({ kind: z.literal("NotFound") }),
+    z.object({ kind: z.literal("PersonaNotFound"), personaId: CrewSchema.shape.foremanPersonaId }),
+    z.object({ kind: z.literal("Conflict"), constraint: z.string() }),
+  ]),
+});
+const DeletePersonaInCrewResultSchema = z.object({
+  deleted: z.union([
+    ...DeletePersonaResultSchema.shape.deleted.options,
+    z.object({ kind: z.literal("InCrew"), crews: CrewSchema.shape.name.array().min(1) }),
   ]),
 });
 const ReadSecretSetKeysResultSchema = z.object({
@@ -279,7 +303,18 @@ export const TENANT_OPERATIONS = {
   updatePersona: { input: UpdatePersonaInputSchema, result: UpdatePersonaResultSchema },
   patchPersona: { input: PatchPersonaInputSchema, result: PatchPersonaResultSchema },
   patchPersonaFiles: { input: PatchPersonaFilesInputSchema, result: PatchPersonaFilesResultSchema },
-  deletePersona: { input: DeletePersonaInputSchema, result: DeletePersonaResultSchema },
+  deletePersona: { input: DeletePersonaInputSchema, result: DeletePersonaInCrewResultSchema },
+  listCrews: { input: TenantOnlySchema, result: z.object({ crews: CrewSchema.array() }) },
+  getCrew: { input: TenantOnlySchema.extend(CrewPathSchema.shape), result: z.object({ crew: CrewSchema.nullable() }) },
+  createCrew: {
+    input: TenantOnlySchema.extend({ crew: CrewWriteSchema, now: z.int() }),
+    result: CrewWrittenSchema,
+  },
+  updateCrew: {
+    input: TenantOnlySchema.extend({ ...CrewPathSchema.shape, crew: CrewWriteSchema, now: z.int() }),
+    result: CrewWrittenSchema,
+  },
+  deleteCrew: { input: TenantOnlySchema.extend(CrewPathSchema.shape), result: z.object({ deleted: z.boolean() }) },
   open: { input: OpenInputSchema, result: OpenResultSchema },
   supervisorUpdate: { input: SupervisorUpdateInputSchema, result: SupervisorUpdateResultSchema },
   supervisorUpdates: { input: SupervisorUpdatesInputSchema, result: SupervisorUpdatesResultSchema },
@@ -322,6 +357,8 @@ export const TENANT_OPERATIONS = {
   },
   openRouterCallback: { input: OpenRouterCallbackInputSchema, result: OpenRouterCallbackResultSchema },
   openRouterSecretSets: { input: OpenRouterSecretSetsInputSchema, result: OpenRouterSecretSetsResultSchema },
+  startMistralSignIn: { input: StartMistralSignInInputSchema, result: StartMistralSignInResultSchema },
+  getMistralSignIn: { input: GetMistralSignInInputSchema, result: GetMistralSignInResultSchema },
   startClaudeSetup: { input: StartClaudeSetupInputSchema, result: StartClaudeSetupResultSchema },
   getClaudeSetup: { input: GetClaudeSetupInputSchema, result: GetClaudeSetupResultSchema },
   listClaudeSetups: { input: ListClaudeSetupsInputSchema, result: ListClaudeSetupsResultSchema },
@@ -459,8 +496,6 @@ const refused = (tenantId: string, operation: string, refusal: TenantRefusal): E
     return new TenantSkew(`tenant ${tenantId} refused ${operation} as invalid: ${refusal.issues.join("; ")}`);
   if (refusal.refusal === "TenantOperationUnknown")
     return new TenantSkew(`tenant ${tenantId} runs older code that does not know ${operation}`);
-  if (refusal.refusal === "TenantStorageFailed")
-    return new StorageFailed(`tenant ${tenantId} could not serve ${refusal.operation}: ${refusal.detail}`);
   return new TenantSkew(
     `tenant ${tenantId} serves Tenant API ${refusal.oldestTenantApiVersion} to ${refusal.tenantApiVersion} and this Worker sends ${TenantApiProtocol.Version}`,
   );

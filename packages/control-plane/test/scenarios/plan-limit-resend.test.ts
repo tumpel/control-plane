@@ -168,7 +168,8 @@ for (const [action, boxRetention] of [
     assert.equal(await world.alarmStep(), false);
     assert.equal(host.received("TurnOffer").length, 0);
     if (action === "stop" && boxRetention === "Off") {
-      await world.tick(12 * HOUR);
+      const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${sessionId}/archive`);
+      assert.ok(archived.ok);
       await world.tick(10 * MINUTE);
       for (let steps = 0; await world.alarmStep(); steps += 1) assert.ok(steps < 10);
       assert.equal(await world.store.head(orphan), null);

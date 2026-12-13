@@ -555,7 +555,10 @@ export class Namespace<T extends object> {
             property === "fetch" && !(given[0] instanceof Request)
               ? [new Request(String(given[0]), given[1] as RequestInit | undefined)]
               : given;
-          const operation = property === "handle" ? (args[0] as { operation?: string }).operation : undefined;
+          const operation =
+            property === "handle" || property === "handleForTenant"
+              ? (args[0] as { operation?: string }).operation
+              : undefined;
           const held = operation === undefined ? undefined : holds.get(operation);
           if (operation !== undefined && held !== undefined) {
             holds.delete(operation);

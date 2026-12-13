@@ -126,6 +126,15 @@ import tenant0119 from "../migrations/tenant/0119_deteriorated_host_health.sql";
 import tenant0120 from "../migrations/tenant/0120_recall_webhooks.sql";
 import tenant0121 from "../migrations/tenant/0121_recall_wakes.sql";
 import tenant0122 from "../migrations/tenant/0122_trigger_schedule_tables.sql";
+import tenant0123 from "../migrations/tenant/0123_mistral_sign_ins.sql";
+import tenant0124 from "../migrations/tenant/0124_suspended_disks.sql";
+import tenant0125 from "../migrations/tenant/0125_box_disk_min_1024.sql";
+import tenant0126 from "../migrations/tenant/0126_non_transient_failure_pauses.sql";
+import tenant0127 from "../migrations/tenant/0127_host_reports_suspended_disk.sql";
+import tenant0128 from "../migrations/tenant/0128_pending_discards.sql";
+import tenant0129 from "../migrations/tenant/0129_persona_max_idle.sql";
+import tenant0130 from "../migrations/tenant/0130_credit_exhausted_pauses.sql";
+import tenant0131 from "../migrations/tenant/0131_crews.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -257,4 +266,13 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0120_recall_webhooks", sql: tenant0120 },
   { name: "0121_recall_wakes", sql: tenant0121 },
   { name: "0122_trigger_schedule_tables", sql: tenant0122 },
+  { name: "0123_mistral_sign_ins", sql: tenant0123 },
+  { name: "0124_suspended_disks", sql: tenant0124 },
+  { name: "0125_box_disk_min_1024", sql: tenant0125 },
+  { name: "0126_non_transient_failure_pauses", sql: tenant0126 },
+  { name: "0127_host_reports_suspended_disk", sql: tenant0127 },
+  { name: "0128_pending_discards", sql: tenant0128 },
+  { name: "0129_persona_max_idle", sql: tenant0129 },
+  { name: "0130_credit_exhausted_pauses", sql: tenant0130 },
+  { name: "0131_crews", sql: tenant0131 },
 ];

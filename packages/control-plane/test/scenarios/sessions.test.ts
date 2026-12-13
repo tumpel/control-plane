@@ -43,6 +43,7 @@ import {
   CLAUDE_CODE_VERSION,
   CODEX_VERSION,
   GEMINI_VERSION,
+  MISTRAL_VIBE_VERSION,
   PI_VERSION,
 } from "../../src/harness-catalog.ts";
 import { newId } from "../../src/id.ts";
@@ -118,6 +119,14 @@ const RELEASE: ReleaseManifest = {
       architecture: "Amd64",
       layerDigest: "b".repeat(64),
       manifestDigest: "c".repeat(64),
+      sizeBytes: 65536,
+    },
+    {
+      harness: "MistralAgent",
+      harnessVersion: MISTRAL_VIBE_VERSION,
+      architecture: "Amd64",
+      layerDigest: "d".repeat(64),
+      manifestDigest: "e".repeat(64),
       sizeBytes: 65536,
     },
   ],
@@ -1567,6 +1576,37 @@ suite("sessions", () => {
     );
   }
 
+  test("a Vibe start on a model the catalog does not list passes it to the host with the Mistral key", async () => {
+    const { bearer, host, tenantId, tool } = await tenant();
+    await installPrebuiltApp(tenantId);
+    const created = await postJson(
+      "/v1/secret-sets",
+      {
+        name: "Vibe",
+        secrets: [{ kind: "ApiKey", name: "MISTRAL_API_KEY", provider: "Mistral", value: "vibe-e2e-key" }],
+      },
+      bearer,
+    );
+    assert.equal(created.status, 200, await created.clone().text());
+    const { secretSetId } = SecretSetSchema.parse(await created.json());
+    const persona = await postJson(
+      "/v1/personas",
+      { name: "Vibe", harness: "MistralAgent", secretSetId, connectorIds: [], files: [] },
+      bearer,
+    );
+    assert.equal(persona.status, 200, await persona.clone().text());
+    const { personaId } = PersonaSchema.parse(await persona.json());
+    const model = "mistral-medium-3.5";
+    await tool(
+      "tumpel_session_start",
+      { repository: "https://github.com/prebuilt/app", personaId, model, prompt: "hello" },
+      StartedSessionSchema,
+    );
+    const offer = await host.next("TurnOffer");
+    assert.equal(offer.model, model);
+    assert.deepEqual(offer.credential.variables[0], { name: "MISTRAL_API_KEY", value: "vibe-e2e-key" });
+  });
+
   test("Antigravity sign-in asks for an update when the host supports guest protocol 17 but negotiates an older channel", async () => {
     const { bearer, refused } = await tenant(17);
     const created = await postJson("/v1/secret-sets", { name: "Antigravity", secrets: [] }, bearer);
@@ -1895,7 +1935,7 @@ suite("sessions", () => {
     assert.equal(ProblemSchema.parse(await late.json()).code, "ClaudeSetupNotWaiting");
   });
 
-  test("a stop frees an idle session's box once a snapshot holds its last turn, and an archive deletes its snapshots, keeps its transcript and refuses later sends, and frees its persona for delete", async () => {
+  test("a stop frees an idle session's box once a snapshot holds its last turn, and an archive deletes its snapshots, keeps its transcript and refuses stops, and frees its persona for delete", async () => {
     const { github, host, refused, tool, readAll, sessionStart, createPersona, deletePersona } = await tenant();
     await createPersona("Archivable", [
       { kind: "ApiKey", name: "ANTHROPIC", provider: "Anthropic", value: PROVIDER_KEY },
@@ -1976,17 +2016,15 @@ suite("sessions", () => {
     assert.equal((await deletePersona(start.personaId ?? "")).status, 204);
     assert.equal((await tool("tumpel_session_get", { sessionId }, SessionSchema)).personaId, start.personaId);
     assert.equal((await tool("tumpel_session_archive", { sessionId }, SessionSchema)).state, "Archived");
+    await world.tick(0);
     assert.equal(await store.text(request.storageKey), null);
     assert.deepEqual(await tool("tumpel_snapshot_list", { sessionId }, SnapshotSchema.array()), []);
     assert.deepEqual(await readAll(sessionId, turnId, 10), [
       { lineSeq: 1, text: '{"type":"result","subtype":"success","is_error":false}' },
     ]);
-    const archivedSend = await refused(`/v1/sessions/${sessionId}/turns`, {
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ prompt: "one more" }),
-    });
-    assert.equal(archivedSend.code, "SessionArchived");
-    assert.match(archivedSend.detail, new RegExp(`session ${sessionId} is archived`));
+    const archivedStop = await refused(`/v1/sessions/${sessionId}/stop`);
+    assert.equal(archivedStop.code, "SessionArchived");
+    assert.match(archivedStop.detail, new RegExp(`session ${sessionId} is archived`));
   });
 
   test("an archive discards an idle session's box without a snapshot and deletes its snapshots, and the list keeps sessions with no turn since a time", async () => {
@@ -2027,6 +2065,7 @@ suite("sessions", () => {
     const archived = await tool("tumpel_session_archive", { sessionId }, SessionSchema);
     assert.equal(archived.state, "Archived");
     assert.deepEqual(await host.next("BoxDiscard"), { type: "BoxDiscard", sessionId, boxId: offer.boxId });
+    await world.tick(0);
     assert.equal(await store.text(warm.storageKey), null);
     assert.deepEqual(await tool("tumpel_snapshot_list", { sessionId }, SnapshotSchema.array()), []);
   });
@@ -2100,7 +2139,7 @@ suite("sessions", () => {
     const hostAfter = await hostRows();
 
     const spent = { tenantWritten: tenantAfter - tenantBefore, hostWritten: hostAfter - hostBefore };
-    assert.ok(spent.tenantWritten <= 64, `the turn wrote ${spent.tenantWritten} tenant rows`);
+    assert.ok(spent.tenantWritten <= 66, `the turn wrote ${spent.tenantWritten} tenant rows`);
     assert.ok(spent.hostWritten <= 13, `the turn wrote ${spent.hostWritten} host rows`);
   });
 

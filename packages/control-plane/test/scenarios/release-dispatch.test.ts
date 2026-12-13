@@ -41,6 +41,22 @@ test("a successful checks run on main dispatches component-released to the deplo
   ]);
 });
 
+test("a successful checks run on dashboard main dispatches component-released to the deploy repository", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  await storeApp(world.db, "tumpel");
+  const response = await deliver(world, {
+    action: "completed",
+    installation: { id: INSTALLATION_ID },
+    repository: { full_name: "tumpel/dashboard" },
+    workflow_run: { name: "checks", event: "push", conclusion: "success", head_branch: "main", head_sha: SHA },
+  });
+  assert.equal(response.status, 204, await response.clone().text());
+  assert.deepEqual(world.github.dispatches, [
+    { event_type: "component-released", client_payload: { repo: "tumpel/dashboard", sha: SHA } },
+  ]);
+});
+
 test("a checks run for a pull request dispatches nothing", async (t) => {
   const world = await World.open();
   t.after(() => world.close());

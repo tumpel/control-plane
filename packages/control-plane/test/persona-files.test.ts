@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { PersonaFileLimit } from "@tumpel/schemas";
-import { CLAUDE_CODE_VERSION, catalogEntry } from "../src/harness-catalog.ts";
+import { ANTIGRAVITY_VERSION, CLAUDE_CODE_VERSION, catalogEntry } from "../src/harness-catalog.ts";
 import {
   type BlobStore,
   checkFiles,
@@ -15,6 +15,9 @@ import {
 
 const claudeCode = catalogEntry("ClaudeCode", CLAUDE_CODE_VERSION);
 if (claudeCode === undefined) throw new Error(`the catalog lists no ClaudeCode ${CLAUDE_CODE_VERSION}`);
+
+const antigravity = catalogEntry("Antigravity", ANTIGRAVITY_VERSION);
+if (antigravity === undefined) throw new Error(`the catalog lists no Antigravity ${ANTIGRAVITY_VERSION}`);
 
 const inline = (path: string, bytes: number): PersonaFileWrite => ({
   source: "Inline",
@@ -86,6 +89,19 @@ test("a file at a path the harness does not read is refused with the paths it ac
   const repeated = await checkFiles(claudeCode, [inline(".claude.json", 2), inline(".claude.json", 2)], "test");
   assert.ok(!repeated.ok);
   assert.equal(repeated.problem.title, "Repeated persona file");
+});
+
+test("Antigravity accepts global agent instruction files alongside its settings and MCP config", async () => {
+  const accepted = await checkFiles(
+    antigravity,
+    [inline(".gemini/AGENTS.md", 4), inline(".gemini/GEMINI.md", 4)],
+    "personas.create",
+  );
+  assert.ok(accepted.ok);
+  assert.deepEqual(
+    accepted.files.map((file) => file.path),
+    [".gemini/AGENTS.md", ".gemini/GEMINI.md"],
+  );
 });
 
 class MemoryBlobs implements BlobStore {

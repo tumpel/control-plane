@@ -79,6 +79,7 @@ import { handleClaudeSetups } from "./claude-setups";
 import { applyConfig, planConfig } from "./config-apply.ts";
 import { handleConnections } from "./connections.ts";
 import { handleConnectors } from "./connectors.ts";
+import { handleCrews } from "./crews.ts";
 import { randomToken, sameSecret } from "./crypto";
 import { tenantLimits, tenants } from "./db/central-schema.ts";
 import { centralDb } from "./db/client.ts";
@@ -162,6 +163,7 @@ import { bodyBoundOf, freeProfile, limitsOf, pastBound, type TenantLimitsProfile
 import { type Dispatch, mcpEndpoint, mcpRefusal } from "./mcp";
 import { handleMembers, ownerRequired } from "./members";
 import { handleMetrics } from "./metrics";
+import { handleMistralSignIns } from "./mistral-connections.ts";
 import {
   AUTHORIZATION_SERVER_PATH,
   AUTHORIZE_PATH,
@@ -225,7 +227,7 @@ import {
   type UnreadableSecretSet,
   unreadableSecretSet,
 } from "./secret-members.ts";
-import { archiveStopped, type SessionArchiveMessage } from "./session-archive.ts";
+import { deleteSnapshots, type SnapshotDeletionMessage } from "./session-archive.ts";
 import { handleSessions, secretUnionConflict } from "./sessions";
 import { settingsOf } from "./settings";
 import { handleSubscriptions } from "./subscriptions.ts";
@@ -263,7 +265,7 @@ export interface Env extends SignerEnv {
   METRICS_READ_TOKEN?: string;
   STORE: R2Bucket;
   RELEASES: R2Bucket;
-  SESSION_ARCHIVE: Queue<SessionArchiveMessage>;
+  SESSION_ARCHIVE: Queue<SnapshotDeletionMessage>;
   SESSION_ARCHIVE_QUEUE: string;
   TUMPEL_SETTINGS: unknown;
   TUMPEL_LIMITS: unknown;
@@ -281,6 +283,7 @@ export interface Env extends SignerEnv {
   GITHUB_API_ORIGIN: string;
   GITHUB_WEB_ORIGIN: string;
   OPENROUTER_ORIGIN: string;
+  MISTRAL_CONSOLE_ORIGIN: string;
   VAPID_PUBLIC_KEY: string;
   VAPID_PRIVATE_KEY: string;
   VAPID_SUBJECT: string;
@@ -394,7 +397,8 @@ const TURN_WRITES: readonly (readonly [string, RegExp])[] = [
   ["POST", /^\/v1\/prebuilds\/preview$/],
 ];
 
-const PERSON_READS = /^\/v1\/(?:claude-setups(?:\/[^/]+)?|openrouter-connection\/authorizations\/[^/]+)$/;
+const PERSON_READS =
+  /^\/v1\/(?:claude-setups(?:\/[^/]+)?|openrouter-connection\/authorizations\/[^/]+|mistral-connection\/sign-ins\/[^/]+)$/;
 
 const personOnly = (operation: string, reason: string): Response =>
   problem(403, {
@@ -757,6 +761,7 @@ const personaWrite = async (
       boxDiskMib: body.boxDiskMib ?? BoxDiskLimit.DefaultMib,
       boxRetention: body.boxRetention ?? "Auto",
       tumpelMcp: body.tumpelMcp ?? false,
+      maxIdleSeconds: body.maxIdleSeconds,
       files: stored.value,
     },
   };
@@ -827,6 +832,14 @@ const handlePersona = async (request: Request, url: URL, env: Env): Promise<Resp
     const { deleted } = await tenant.call("deletePersona", { tenantId: caller.tenantId, personaId });
     if (deleted.kind === "Deleted") return noContent();
     if (deleted.kind === "NotFound") return personaNotFound(personaId);
+    if (deleted.kind === "InCrew") {
+      return problem(409, {
+        code: "Conflict",
+        title: "Persona in use",
+        detail: `persona ${personaId} is still named by crew ${deleted.crews.join(", ")}`,
+        fix: "Take the persona out of those crews or delete them, then delete the persona again",
+      });
+    }
     return problem(409, {
       code: "Conflict",
       title: "Persona in use",
@@ -2095,6 +2108,7 @@ const routeRequest = async (request: Request, url: URL, env: Env): Promise<Respo
     (await handlePushSubscriptions(request, url, env, deviceCaller)) ??
     (await handleTriggers(request, url, env, deviceCaller)) ??
     (await handleWebhooks(request, url, env, deviceCaller)) ??
+    (await handleCrews(request, url, env, deviceCaller)) ??
     (await handleEvents(request, url, env, deviceCaller));
   if (sessions) return sessions;
   const prebuilds =
@@ -2109,7 +2123,8 @@ const routeRequest = async (request: Request, url: URL, env: Env): Promise<Respo
     (await handleConnectors(request, url, env, deviceCaller)) ??
     (await handleConnections(request, url, env, deviceCaller)) ??
     (await handleOpenRouterAuthorizations(request, url, env, deviceCaller)) ??
-    (await handleOpenRouterCallback(request, url, env));
+    (await handleOpenRouterCallback(request, url, env)) ??
+    (await handleMistralSignIns(request, url, env, deviceCaller));
   if (connections) return connections;
   const members = await handleMembers(request, url, env, {
     authenticate: deviceCaller,
@@ -2150,6 +2165,12 @@ const signedWebhook = (pathname: string): "GitHub" | "Recall" | undefined => {
   return undefined;
 };
 
+const answer = async (request: Request, url: URL, env: Env): Promise<Response> => {
+  const bounded = await withinBodyBound(request, bodyBoundOf(request.method, url.pathname));
+  if (bounded instanceof Response) return bounded;
+  return routeRequest(bounded, url, rateLimited(env, signedWebhook(url.pathname)));
+};
+
 export default {
   async fetch(request, env): Promise<Response> {
     const url = new URL(request.url);
@@ -2158,13 +2179,10 @@ export default {
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: { ...cors, "cache-control": "no-store" } });
     }
-    const bounded = await withinBodyBound(request, bodyBoundOf(request.method, url.pathname));
-    if (bounded instanceof Response) return withHeaders(bounded, cors);
-    const response = await dispatch(bounded, url, rateLimited(env, signedWebhook(url.pathname)));
-    return withHeaders(response, cors);
+    return withHeaders(await answer(request, url, env).catch(limitRefused), cors);
   },
   async queue(batch, env): Promise<void> {
-    if (batch.queue === env.SESSION_ARCHIVE_QUEUE) return archiveStopped(batch, env);
+    if (batch.queue === env.SESSION_ARCHIVE_QUEUE) return deleteSnapshots(batch, env);
     await noticeRelease(
       env,
       batch.messages.map((message) => message.body),
