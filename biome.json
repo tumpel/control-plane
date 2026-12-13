@@ -80,7 +80,6 @@
               "options": {
                 "entries": [
                   {
-                    "object": "crypto",
                     "property": "randomUUID",
                     "message": "Mint ids with newId from the shared id module instead of randomUUID."
                   }
@@ -93,6 +92,10 @@
               "level": "error",
               "options": {
                 "paths": {
+                  "crypto": {
+                    "importNames": ["randomUUID"],
+                    "message": "Mint ids with newId from the shared id module instead of randomUUID."
+                  },
                   "node:crypto": {
                     "importNames": ["randomUUID"],
                     "message": "Mint ids with newId from the shared id module instead of randomUUID."
