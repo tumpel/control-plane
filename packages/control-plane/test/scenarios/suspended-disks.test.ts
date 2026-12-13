@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ChannelProtocol, SessionSchema, TurnSchema } from "@tumpel/schemas";
+import { BoxMemoryLimit, ChannelProtocol, SessionSchema, TurnSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { request } from "./harness/server.ts";
+import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { type Host, TENANT_ID, World } from "./harness/world.ts";
 
 type Session = z.infer<typeof SessionSchema>;
@@ -426,6 +427,37 @@ test("a refused Suspended wake keeps the retained box, so a later BoxGone still 
     world.tenantSql().exec("SELECT * FROM suspended_disks WHERE session_id = ?", sessionId).toArray(),
     [],
   );
+});
+
+test("a Suspended wake that must evict an idle box keeps its retained placement until the offer commits", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1", {
+    protocolVersion: ChannelProtocol.Version,
+    usage: { ...DEFAULT_USAGE, memoryBudgetMib: BoxMemoryLimit.DefaultMib },
+  });
+  const suspended = await idle(world, host, "suspend first");
+  await host.says({ type: "BoxSuspended", ...suspended, diskBytes: 4_294_967_296 });
+  const busy = await idle(world, host, "keep the room");
+  await host.reports({ memoryHeldMib: BoxMemoryLimit.DefaultMib });
+
+  const sent = await world.fetch(
+    world.owner,
+    "POST",
+    `/v1/sessions/${suspended.sessionId}/turns`,
+    JSON.stringify({ prompt: "wake past an idle box" }),
+  );
+  assert.equal(sent.status, 200, await sent.clone().text());
+  assert.equal(host.holds("TurnOffer"), false);
+  const { state, host_id, box_id } = world
+    .tenantSql()
+    .exec<{ state: string; host_id: string; box_id: string }>(
+      "SELECT state, host_id, box_id FROM sessions WHERE session_id = ?",
+      suspended.sessionId,
+    )
+    .one();
+  assert.deepEqual([state, host_id, box_id], ["Suspended", host.hostId, suspended.boxId]);
+  assert.notEqual((await readSession(world, busy.sessionId)).state, "Idle");
 });
 
 test("revoking a host stops its suspended sessions and clears their retained disks", async (t) => {
