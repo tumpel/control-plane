@@ -132,6 +132,32 @@ export const declareInstruments = (
   }
 };
 
+const BUILT_IN_PREFIX = "arbiter.";
+
+export const isBuiltIn = (metric: string): boolean => metric.startsWith(BUILT_IN_PREFIX);
+
+export const builtInRefusal = (batch: MetricBatch): string | null => {
+  const reserved = metricsOf(batch).find(isBuiltIn);
+  return reserved === undefined
+    ? null
+    : `metric ${reserved} is reserved for the control plane's own ${BUILT_IN_PREFIX}* points; give the host's metric another name`;
+};
+
+export const reserveInstruments = (sql: MetricsSql, instruments: MetricBatch["instruments"], now: number): void => {
+  for (const { metric, unit, kind, description } of instruments) {
+    if (!isBuiltIn(metric)) throw new Error(`metric ${metric} is not a built-in ${BUILT_IN_PREFIX}* metric`);
+    sql.exec(
+      "INSERT INTO metric (metric, unit, kind, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (metric) DO UPDATE SET unit = excluded.unit, kind = excluded.kind, description = excluded.description, updated_at = excluded.updated_at WHERE metric.unit <> excluded.unit OR metric.kind <> excluded.kind OR metric.description <> excluded.description",
+      metric,
+      unit,
+      kind,
+      description,
+      now,
+      now,
+    );
+  }
+};
+
 export const kindRefusal = (batch: MetricBatch, kindOf: (metric: string) => string | undefined): string | null => {
   const wanted = new Map<string, string>();
   for (const { metric } of batch.samples) wanted.set(metric, "Sample");

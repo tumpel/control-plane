@@ -25,13 +25,16 @@ import {
   turnPage,
 } from "./metrics-query.ts";
 import {
+  builtInRefusal,
   dataPointsOf,
   declaredKinds,
   declareInstruments,
+  isBuiltIn,
   kindRefusal,
   METRICS_LIMITS,
   metricsOf,
   pointCount,
+  reserveInstruments,
 } from "./metrics-store.ts";
 
 const METRICS_MIGRATIONS = [
@@ -59,6 +62,8 @@ export class TenantMetrics extends DurableObject<Env> {
         `the metric batch holds ${pointCount(parsed.data)} points, more than the ${METRICS_LIMITS.pointsPerRecord} one call may write; split it with metricBatches`,
       );
     }
+    const reserved = builtInRefusal(parsed.data);
+    if (reserved !== null) throw new Error(reserved);
     const sql = this.ctx.storage.sql;
     const kinds = this.ctx.storage.transactionSync(() => {
       declareInstruments(sql, parsed.data.instruments, Date.now(), METRICS_LIMITS);
@@ -71,6 +76,17 @@ export class TenantMetrics extends DurableObject<Env> {
       this.env.METRICS.writeDataPoint(point);
     }
     return kinds;
+  }
+
+  recordBuiltIn(batch: unknown): void {
+    const parsed = MetricBatchSchema.parse(batch);
+    const foreign = metricsOf(parsed).find((metric) => !isBuiltIn(metric));
+    if (foreign !== undefined) throw new Error(`recordBuiltIn takes only built-in metrics, and got ${foreign}`);
+    if (parsed.turns.length > 0) throw new Error("built-in metrics are Sample points, and the batch holds turn points");
+    reserveInstruments(this.ctx.storage.sql, parsed.instruments, Date.now());
+    for (const point of dataPointsOf(this.table().tenantId, parsed, METRICS_LIMITS)) {
+      this.env.METRICS.writeDataPoint(point);
+    }
   }
 
   async catalog(query: MetricWindow): Promise<Outcome<MetricCatalog>> {

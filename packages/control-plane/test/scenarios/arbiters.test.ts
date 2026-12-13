@@ -334,7 +334,7 @@ test("a turn asks a ruling over MCP and the ruling records the turn as its calle
   stubProvider(t, () =>
     Response.json({
       model: "typesafe/jev-1.14.0",
-      answers: { ruling: { type: "choice", choice: "fail", confidence: 0.7 } },
+      answers: { ruling: { type: "choice", choice: "fail", confidence: 0.7, probabilities: { pass: 0.3, fail: 0.7 } } },
       usage: { input_tokens: 64, output_tokens: 1 },
     }),
   );
@@ -356,4 +356,114 @@ test("a turn asks a ruling over MCP and the ruling records the turn as its calle
     [{ session_id: session.sessionId, turn_id: offer.turnId }],
   );
   assert.deepEqual(world.tenantSql().exec("SELECT ruling_id FROM ruling_costs").toArray(), []);
+});
+
+const keyedArbiter = async (world: World): Promise<string> => {
+  const madeSet = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/secret-sets",
+    JSON.stringify({
+      name: "openrouter",
+      secrets: [{ kind: "ApiKey", name: "OPENROUTER_API_KEY", provider: "OpenRouter", value: "sk-or-v1-scenario" }],
+    }),
+  );
+  const { secretSetId } = SecretSetSchema.parse(await madeSet.json());
+  const created = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/arbiters",
+    JSON.stringify({ name: "judge", provider: "OpenRouter", model: "typesafe/jev-1.14", secretSetId }),
+  );
+  return ArbiterSchema.parse(await created.json()).arbiterId;
+};
+
+const RULED = {
+  model: "typesafe/jev-1.14.0",
+  answers: { ruling: { type: "choice", choice: "pass", confidence: 0.9, probabilities: { pass: 0.9, fail: 0.1 } } },
+  usage: { input_tokens: 64, output_tokens: 1 },
+};
+
+test("ruling metrics are reserved: a host cannot declare them, and a full or mis-declared metrics store still takes a ruling's points", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const arbiterId = await keyedArbiter(world);
+  const metrics = world.tenantMetrics();
+  const { ctx } = metrics as unknown as {
+    ctx: { unblocked(): Promise<void>; storage: { sql: ReturnType<World["tenantSql"]> } };
+  };
+  await ctx.unblocked();
+  metrics.record({
+    instruments: Array.from({ length: 1000 }, (_, index) => ({
+      metric: `host.fill_${index}`,
+      unit: "1",
+      kind: "Sample",
+      description: "Fills the tenant's instrument cap",
+    })),
+    samples: [],
+    turns: [],
+  });
+  const metricsSql = ctx.storage.sql;
+  metricsSql.exec(
+    "INSERT INTO metric (metric, unit, kind, description, created_at, updated_at) VALUES ('arbiter.ruling.latency', 's', 'Turn', 'declared by a host', 0, 0)",
+  );
+  assert.throws(
+    () =>
+      metrics.record({
+        instruments: [{ metric: "arbiter.ruling.confidence", unit: "1", kind: "Turn", description: "a host's" }],
+        samples: [],
+        turns: [],
+      }),
+    /metric arbiter\.ruling\.confidence is reserved for the control plane/,
+  );
+  stubProvider(t, () => Response.json(RULED));
+
+  const ruled = await world.fetch(world.owner, "POST", `/v1/arbiters/${arbiterId}/rulings`, JSON.stringify(QUESTION));
+
+  assert.equal(ruled.status, 200, await ruled.clone().text());
+  assert.deepEqual(
+    pointsOf(world).map(({ metric }) => metric),
+    ["arbiter.ruling.latency", "arbiter.ruling.confidence", "arbiter.ruling.tokens", "arbiter.ruling.tokens"],
+  );
+  assert.deepEqual(
+    metricsSql
+      .exec("SELECT metric, kind FROM metric WHERE metric LIKE 'arbiter.%' ORDER BY metric")
+      .toArray()
+      .map((row) => ({ ...row })),
+    [
+      { metric: "arbiter.ruling.confidence", kind: "Sample" },
+      { metric: "arbiter.ruling.cost", kind: "Sample" },
+      { metric: "arbiter.ruling.failed", kind: "Sample" },
+      { metric: "arbiter.ruling.latency", kind: "Sample" },
+      { metric: "arbiter.ruling.tokens", kind: "Sample" },
+    ],
+  );
+});
+
+test("a metrics store that refuses the points replaces neither the ruling nor the failure the caller gets", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const arbiterId = await keyedArbiter(world);
+  t.mock.method(world.tenantMetrics() as unknown as { recordBuiltIn(): void }, "recordBuiltIn", () =>
+    Promise.reject(new Error("the metrics store is unavailable")),
+  );
+  const replies = [Response.json(RULED), Response.json({ error: { message: "upstream overloaded" } }, { status: 503 })];
+  stubProvider(t, () => replies.shift() ?? Response.error());
+
+  const ruled = await world.fetch(world.owner, "POST", `/v1/arbiters/${arbiterId}/rulings`, JSON.stringify(QUESTION));
+  const failed = await world.fetch(world.owner, "POST", `/v1/arbiters/${arbiterId}/rulings`, JSON.stringify(QUESTION));
+
+  assert.equal(ruled.status, 200, await ruled.clone().text());
+  const { rulingId } = RulingSchema.parse(await ruled.json());
+  assert.deepEqual(
+    world
+      .tenantSql()
+      .exec("SELECT ruling_id FROM rulings")
+      .toArray()
+      .map((row) => ({ ...row })),
+    [{ ruling_id: rulingId }],
+  );
+  assert.equal(failed.status, 502, await failed.clone().text());
+  assert.equal(ProblemSchema.parse(await failed.json()).code, "ArbiterProviderFailed");
+  assert.deepEqual(pointsOf(world), []);
 });

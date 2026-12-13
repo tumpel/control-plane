@@ -109,7 +109,13 @@ const update = async (request: Request, env: Env, caller: Caller, arbiterId: str
 };
 
 const recordPoints = async (env: Env, tenantId: string, samples: SamplePoint[]): Promise<void> => {
-  await env.TENANT_METRICS.getByName(tenantId).record({ instruments: RULING_INSTRUMENTS, samples, turns: [] });
+  await env.TENANT_METRICS.getByName(tenantId)
+    .recordBuiltIn({ instruments: RULING_INSTRUMENTS, samples, turns: [] })
+    .catch((error: unknown) => {
+      console.error(
+        `RulingMetricsFailed: the metrics store refused ${samples.map(({ metric }) => metric).join(", ")} for tenant ${tenantId}, and the ruling's answer stands: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    });
 };
 
 const rulingFailed = async (
