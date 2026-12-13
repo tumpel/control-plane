@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
-import { ArbiterSchema, PersonaSchema, ProblemSchema, SecretSetSchema } from "@tumpel/schemas";
+import { type TestContext, test } from "node:test";
+import { ArbiterSchema, PersonaSchema, ProblemSchema, RulingSchema, SecretSetSchema } from "@tumpel/schemas";
 import { World } from "./harness/world.ts";
 import { mcpPersona } from "./signal-fixtures.ts";
 import { claimedForeman, tool } from "./trigger-fixtures.ts";
@@ -167,4 +167,193 @@ test("a config apply that would delete a secret set an arbiter names is refused 
     sets.map(({ secretSetId }) => secretSetId),
     [persona.secretSetId],
   );
+});
+
+const SYSTEM_ONE_URL = "https://openrouter.ai/api/v1/systemone";
+
+const stubProvider = (t: TestContext, reply: () => Response): string[] => {
+  const asked: string[] = [];
+  const outbound = globalThis.fetch.bind(globalThis);
+  t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url !== SYSTEM_ONE_URL) return outbound(input, init);
+    asked.push(String(init?.body));
+    return Promise.resolve(reply());
+  });
+  return asked;
+};
+
+const pointsOf = (world: World): { metric: string | undefined; dimensions: string[]; value: number | undefined }[] =>
+  world.dataPoints.map(({ blobs = [], doubles = [] }) => ({
+    metric: blobs[0],
+    dimensions: blobs.slice(4).filter((slot) => slot !== ""),
+    value: doubles[0],
+  }));
+
+const QUESTION = {
+  question: "Does this review pass?",
+  state: "The review found one typo in a comment.",
+  choices: [
+    { key: "pass", description: "The change can merge." },
+    { key: "fail", description: "The change needs another round." },
+  ],
+};
+
+test("a ruling calls the provider once, records the ruling, its cost and its document, and writes its points", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const send = (method: string, path: string, body?: unknown) =>
+    world.fetch(world.owner, method, path, body === undefined ? undefined : JSON.stringify(body));
+  const madeSet = await send("POST", "/v1/secret-sets", {
+    name: "openrouter",
+    secrets: [{ kind: "ApiKey", name: "OPENROUTER_API_KEY", provider: "OpenRouter", value: "sk-or-v1-scenario" }],
+  });
+  assert.equal(madeSet.status, 200, await madeSet.clone().text());
+  const { secretSetId } = SecretSetSchema.parse(await madeSet.json());
+  const created = await send("POST", "/v1/arbiters", {
+    name: "judge",
+    provider: "OpenRouter",
+    model: "typesafe/jev-1.14",
+    secretSetId,
+  });
+  const { arbiterId } = ArbiterSchema.parse(await created.json());
+  const answer = {
+    model: "typesafe/jev-1.14.0",
+    answers: { ruling: { type: "choice", choice: "pass", confidence: 0.9, probabilities: { pass: 0.9, fail: 0.1 } } },
+    usage: { input_tokens: 64, output_tokens: 1, cost: 0.00002 },
+  };
+  const asked = stubProvider(t, () => Response.json(answer));
+
+  const before = world.rowsWritten(world.owner);
+  const ruled = await send("POST", `/v1/arbiters/${arbiterId}/rulings`, QUESTION);
+
+  assert.equal(ruled.status, 200, await ruled.clone().text());
+  assert.equal(asked.length, 1);
+  const ruling = RulingSchema.parse(await ruled.json());
+  assert.deepEqual(
+    [ruling.model, ruling.caller.kind, ruling.pick, ruling.confidence, ruling.cost, ruling.outcome],
+    ["typesafe/jev-1.14.0", "Person", "pass", 0.9, { costBasis: "Billed", costMicroUsd: 20 }, { kind: "Pending" }],
+  );
+  assert.equal(world.rowsWritten(world.owner) - before, 5);
+  const [row] = world
+    .tenantSql()
+    .exec<{ document_key: string; cost_micro_usd: number }>(
+      "SELECT document_key, cost_micro_usd FROM rulings JOIN ruling_costs USING (ruling_id) WHERE ruling_id = ?",
+      ruling.rulingId,
+    )
+    .toArray();
+  assert.equal(row?.cost_micro_usd, 20);
+  const document = await world.store.get(row?.document_key ?? "");
+  assert.deepEqual(JSON.parse((await document?.text()) ?? "null"), {
+    state: QUESTION.state,
+    choices: QUESTION.choices,
+    probabilities: [
+      { key: "pass", probability: 0.9 },
+      { key: "fail", probability: 0.1 },
+    ],
+    answer,
+  });
+  const dimensions = [`arbiterId=${arbiterId}`, "callerKind=Person", "model=typesafe/jev-1.14", "provider=OpenRouter"];
+  assert.deepEqual(pointsOf(world), [
+    {
+      metric: "arbiter.ruling.latency",
+      dimensions: [...dimensions, "pick=pass"].sort(),
+      value: ruling.latencyMilliseconds / 1000,
+    },
+    { metric: "arbiter.ruling.confidence", dimensions: [...dimensions, "pick=pass"].sort(), value: 0.9 },
+    { metric: "arbiter.ruling.cost", dimensions, value: 20 },
+    { metric: "arbiter.ruling.tokens", dimensions: [...dimensions, "tokenKind=Input"].sort(), value: 64 },
+    { metric: "arbiter.ruling.tokens", dimensions: [...dimensions, "tokenKind=Output"].sort(), value: 1 },
+  ]);
+});
+
+test("a missing key is refused before any call, a failed call records no ruling, and each writes only arbiter.ruling.failed", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const send = (method: string, path: string, body?: unknown) =>
+    world.fetch(world.owner, method, path, body === undefined ? undefined : JSON.stringify(body));
+  const madeSet = await send("POST", "/v1/secret-sets", { name: "empty", secrets: [] });
+  const { secretSetId } = SecretSetSchema.parse(await madeSet.json());
+  const created = await send("POST", "/v1/arbiters", {
+    name: "judge",
+    provider: "OpenRouter",
+    model: "typesafe/jev-1.14",
+    secretSetId,
+  });
+  const { arbiterId } = ArbiterSchema.parse(await created.json());
+  const asked = stubProvider(t, () => Response.json({ error: { message: "upstream overloaded" } }, { status: 503 }));
+
+  const missing = await send("POST", `/v1/arbiters/${arbiterId}/rulings`, QUESTION);
+  assert.equal(missing.status, 409, await missing.clone().text());
+  assert.equal(ProblemSchema.parse(await missing.json()).code, "ArbiterCredentialMissing");
+  assert.equal(asked.length, 0);
+
+  const keyed = await send("PUT", `/v1/secret-sets/${secretSetId}`, {
+    name: "empty",
+    secrets: [{ kind: "ApiKey", name: "OPENROUTER_API_KEY", provider: "OpenRouter", value: "sk-or-v1-scenario" }],
+  });
+  assert.equal(keyed.status, 200, await keyed.clone().text());
+  const failed = await send("POST", `/v1/arbiters/${arbiterId}/rulings`, QUESTION);
+  assert.equal(failed.status, 502, await failed.clone().text());
+  const problem = ProblemSchema.parse(await failed.json());
+  assert.equal(problem.code, "ArbiterProviderFailed");
+  assert.match(problem.detail, /503: upstream overloaded/);
+  assert.equal(asked.length, 1);
+
+  assert.deepEqual(world.tenantSql().exec("SELECT ruling_id FROM rulings").toArray(), []);
+  const dimensions = [`arbiterId=${arbiterId}`, "callerKind=Person", "model=typesafe/jev-1.14", "provider=OpenRouter"];
+  assert.deepEqual(pointsOf(world), [
+    { metric: "arbiter.ruling.failed", dimensions: [...dimensions, "reason=CredentialMissing"].sort(), value: 1 },
+    { metric: "arbiter.ruling.failed", dimensions: [...dimensions, "reason=ProviderFailed"].sort(), value: 1 },
+  ]);
+});
+
+test("a turn asks a ruling over MCP and the ruling records the turn as its caller", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const personaId = await mcpPersona(world);
+  const { session, offer, token } = await claimedForeman(world, host, personaId);
+  const madeSet = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/secret-sets",
+    JSON.stringify({
+      name: "openrouter",
+      secrets: [{ kind: "ApiKey", name: "OPENROUTER_API_KEY", provider: "OpenRouter", value: "sk-or-v1-scenario" }],
+    }),
+  );
+  const { secretSetId } = SecretSetSchema.parse(await madeSet.json());
+  const created = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/arbiters",
+    JSON.stringify({ name: "judge", provider: "OpenRouter", model: "typesafe/jev-1.14", secretSetId }),
+  );
+  const { arbiterId } = ArbiterSchema.parse(await created.json());
+  stubProvider(t, () =>
+    Response.json({
+      model: "typesafe/jev-1.14.0",
+      answers: { ruling: { type: "choice", choice: "fail", confidence: 0.7 } },
+      usage: { input_tokens: 64, output_tokens: 1 },
+    }),
+  );
+
+  const ruled = await tool(world, token, "tumpel_arbiter_rule", { arbiterId, ...QUESTION });
+
+  assert.equal(ruled.ok, true, ruled.text);
+  const ruling = RulingSchema.parse(JSON.parse(ruled.text));
+  assert.deepEqual(
+    [ruling.caller, ruling.pick, ruling.cost],
+    [{ kind: "Turn", sessionId: session.sessionId, turnId: offer.turnId }, "fail", { costBasis: "NotReported" }],
+  );
+  assert.deepEqual(
+    world
+      .tenantSql()
+      .exec("SELECT session_id, turn_id FROM ruling_turn_callers")
+      .toArray()
+      .map((row) => ({ ...row })),
+    [{ session_id: session.sessionId, turn_id: offer.turnId }],
+  );
+  assert.deepEqual(world.tenantSql().exec("SELECT ruling_id FROM ruling_costs").toArray(), []);
 });
