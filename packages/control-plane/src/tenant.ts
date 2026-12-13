@@ -18,7 +18,7 @@ import { and, eq, getTableColumns, inArray, type SQL } from "drizzle-orm";
 import type { z } from "zod";
 import type { ConfigWrite } from "./configs.ts";
 import { tenantLimits, tenants } from "./db/central-schema.ts";
-import { centralDb, durableDb } from "./db/client.ts";
+import { centralDb, durableDb, uniquely, type Written } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { migrateDurableObject } from "./durable-migrate";
 import { seal, unseal } from "./envelope.ts";
@@ -50,7 +50,6 @@ import {
 import { meteredState } from "./metered-state.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
 import type { WriteRateRefusal } from "./rate-limit.ts";
-import { TenantRecallWebhooks } from "./recall-webhooks.ts";
 import {
   legacySetsDetail,
   type MemberUpdate,
@@ -82,6 +81,7 @@ import {
   type TenantResponse,
   type TenantResult,
 } from "./tenant-api.ts";
+import { TenantArbiters } from "./tenant-arbiters.ts";
 import { appendEvent, eventCursor, type ListEventsInput, type Listed, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, sealContext } from "./tenant-sessions";
@@ -101,8 +101,6 @@ export type SecretSetPatch = z.infer<typeof SecretSetPatchSchema>;
 export type HarnessPin = z.infer<typeof HarnessPinSchema>;
 export type HarnessPinWrite = z.infer<typeof HarnessPinCreateSchema>;
 
-export type Written<T> = { ok: true; value: T } | { ok: false; constraint: string };
-
 export type ConfigApplied = TenantResult<"applyConfig">["applied"];
 
 const sealedOf = (sealed: Map<string, SealedMember[]>, secretSetId: string): SealedMember[] => {
@@ -111,7 +109,7 @@ const sealedOf = (sealed: Map<string, SealedMember[]>, secretSetId: string): Sea
   return members;
 };
 
-export type SecretSetDeleted = { kind: "Deleted" } | { kind: "NotFound" } | { kind: "InUse"; personas: string[] };
+export type SecretSetDeleted = TenantResult<"deleteSecretSet">["deleted"];
 
 export type SecretSetsRead = { kind: "Read"; secretSets: SecretSet[] } | UnreadableSecretSet;
 
@@ -141,19 +139,6 @@ export type PersonaDeleted = { kind: "Deleted" } | { kind: "NotFound" } | { kind
 type SecretMember = SecretSetWrite["secrets"][number];
 
 type SealedMember = { member: MemberUpdate; sealed: string; updatedAt?: number };
-
-const UNIQUE_FAILED = "UNIQUE constraint failed: ";
-
-const uniquely = <T>(write: () => T): Written<T> => {
-  try {
-    return { ok: true, value: write() };
-  } catch (error) {
-    if (!(error instanceof Error)) throw error;
-    const at = error.message.indexOf(UNIQUE_FAILED);
-    if (at === -1) throw error;
-    return { ok: false, constraint: error.message.slice(at + UNIQUE_FAILED.length).split(":")[0] ?? "" };
-  }
-};
 
 const DEFAULT_PERSONA = { name: "Default", harness: "ClaudeCode" } as const;
 const DEFAULT_SECRET_SET = "Default";
@@ -236,7 +221,7 @@ type WriteWindow = { start: number; writes: number };
 
 const UNMETERED = new Set(["readUsage", "readLimits", "setLimits"]);
 
-export class Tenant extends TenantRecallWebhooks {
+export class Tenant extends TenantArbiters {
   private readonly cursors: { readonly rowsRead: number; readonly rowsWritten: number }[];
   private meter: UsageMeter | undefined;
   private tier: TenantTier;
@@ -572,6 +557,15 @@ export class Tenant extends TenantRecallWebhooks {
   }
 
   private readonly operations: TenantHandlers = {
+    listArbiters: ({ tenantId }) => ({ arbiters: this.listArbiters(tenantId) }),
+    getArbiter: ({ tenantId, arbiterId }) => ({ arbiter: this.getArbiter(tenantId, arbiterId) }),
+    createArbiter: ({ tenantId, caller, arbiter, now }) => ({
+      written: this.createArbiter(tenantId, caller, arbiter, now),
+    }),
+    updateArbiter: ({ tenantId, arbiterId, caller, arbiter, now }) => ({
+      written: this.updateArbiter(tenantId, arbiterId, caller, arbiter, now),
+    }),
+    deleteArbiter: ({ tenantId, arbiterId }) => ({ deleted: this.deleteArbiter(tenantId, arbiterId) }),
     listPersonas: ({ tenantId }) => ({ personas: this.listPersonas(tenantId) }),
     getPersona: ({ tenantId, personaId }) => ({ persona: this.getPersona(tenantId, personaId) }),
     readPersonaSecretKeys: (input) => ({ read: this.#readPersonaSecretKeys(input) }),
@@ -1518,6 +1512,8 @@ export class Tenant extends TenantRecallWebhooks {
       .all()
       .map(({ name }) => name);
     if (personas.length > 0) return { kind: "InUse", personas };
+    const arbiters = this.arbitersNaming(secretSetId);
+    if (arbiters.length > 0) return { kind: "ArbiterInUse", arbiters };
     const deleted = sql.exec("DELETE FROM secret_sets WHERE secret_set_id = ?", secretSetId).rowsWritten > 0;
     return deleted ? { kind: "Deleted" } : { kind: "NotFound" };
   }

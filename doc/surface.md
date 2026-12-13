@@ -4,7 +4,7 @@ Tenant operations have an MCP tool and a CLI command backed by the same REST han
 
 Naming: an operation `Group_op` is the tool `tumpel_<noun>_<verb>` and the command
 `tumpel <noun> <verb>`, where the verb is `op` in kebab-case and the noun comes from the group:
-Identity `(none)`, Devices `devices`, Members `member`, Invitations `invitation`, EnrolmentTokens `host`, Hosts `host`, HarnessCatalog `harness`, Releases `release`, Personas `persona`, SecretSets `secret-set`, GitHubConnections `github`, Sessions `session`, Turns `turn`, Transcripts `transcript`, Snapshots `snapshot`, Prebuilds `prebuild`, PrebuildTemplates `prebuild-template`, Connections `connection`, GitHubActionsConnections `github-actions`, CircleCIConnections `circleci`, CircleCIProjects `circleci project`, NamespaceConnections `namespace`, TenantConfigs `config`, OAuthGrants `oauth-grant`, ClaudeSetups `claude-setup`, OpenRouterConnections `openrouter`, MistralConnections `mistral`, Connectors `connector`, Events `events`, StaticConnectors `connector`, OAuthConnectors `connector`, Subscriptions `subscription`, Triggers `trigger`.
+Identity `(none)`, Devices `devices`, Members `member`, Invitations `invitation`, EnrolmentTokens `host`, Hosts `host`, HarnessCatalog `harness`, Releases `release`, Personas `persona`, SecretSets `secret-set`, GitHubConnections `github`, Sessions `session`, Turns `turn`, Transcripts `transcript`, Snapshots `snapshot`, Prebuilds `prebuild`, PrebuildTemplates `prebuild-template`, Connections `connection`, GitHubActionsConnections `github-actions`, CircleCIConnections `circleci`, CircleCIProjects `circleci project`, NamespaceConnections `namespace`, TenantConfigs `config`, OAuthGrants `oauth-grant`, ClaudeSetups `claude-setup`, OpenRouterConnections `openrouter`, MistralConnections `mistral`, Connectors `connector`, Events `events`, StaticConnectors `connector`, OAuthConnectors `connector`, Subscriptions `subscription`, Triggers `trigger`, Arbiters `arbiter`, Rulings `ruling`, Crews `crew`.
 `EnrolmentTokens_mint`, `_list` and `_revoke` take the verbs `mint-token`, `list-tokens` and `revoke-token`,
 `Turns_getFailure` and `Prebuilds_getFailure` the verb `failure`, `StaticConnectors_create` and `OAuthConnectors_create`
 the verbs `create-static` and `create-oauth`,
@@ -25,6 +25,11 @@ nothing: the server cannot read your environment, so they return the config entr
 
 | Operation                                | MCP tool                                     | CLI command                                  |
 | ---------------------------------------- | -------------------------------------------- | -------------------------------------------- |
+| `Arbiters_create`                        | `tumpel_arbiter_create`                      | `(none)`                                     |
+| `Arbiters_delete`                        | `tumpel_arbiter_delete`                      | `(none)`                                     |
+| `Arbiters_get`                           | `tumpel_arbiter_get`                         | `(none)`                                     |
+| `Arbiters_list`                          | `tumpel_arbiter_list`                        | `(none)`                                     |
+| `Arbiters_update`                        | `tumpel_arbiter_update`                      | `(none)`                                     |
 | `ClaudeSetups_get`                       | `tumpel_claude_setup_get`                    | `tumpel claude-setup get`                    |
 | `ClaudeSetups_list`                      | `tumpel_claude_setup_list`                   | `tumpel claude-setup list`                   |
 | `ClaudeSetups_start`                     | `tumpel_claude_setup_start`                  | `tumpel claude-setup start`                  |
@@ -161,6 +166,11 @@ MCP only: tenant operations with an MCP tool and no CLI command:
 - `Triggers_pause`: the pinned CLI has no tumpel trigger pause yet; it leaves this list when the CLI ships the command.
 - `Triggers_resume`: the pinned CLI has no tumpel trigger resume yet; it leaves this list when the CLI ships the command.
 - `MistralConnections_signIn`: the pinned CLI has no tumpel mistral sign-in yet; it leaves this list when the CLI ships the command.
+- `Arbiters_create`: the pinned CLI has no tumpel arbiter create yet; it leaves this list when the CLI ships the command.
+- `Arbiters_list`: the pinned CLI has no tumpel arbiter list yet; it leaves this list when the CLI ships the command.
+- `Arbiters_get`: the pinned CLI has no tumpel arbiter get yet; it leaves this list when the CLI ships the command.
+- `Arbiters_update`: the pinned CLI has no tumpel arbiter update yet; it leaves this list when the CLI ships the command.
+- `Arbiters_delete`: the pinned CLI has no tumpel arbiter delete yet; it leaves this list when the CLI ships the command.
 - `MistralConnections_getSignIn`: the pinned CLI has no tumpel mistral get-sign-in yet; it leaves this list when the CLI ships the command.
 
 Allowlist: operations that are not tenant operations, with no tool or command:
@@ -205,3 +215,12 @@ Allowlist: operations that are not tenant operations, with no tool or command:
 - `Tools_list`: tool management of #236: served from task 4, CLI in task 7.
 - `Tools_listVersions`: tool management of #236: served from task 4, CLI in task 7.
 - `Tools_patch`: tool management of #236: served from task 4, CLI in task 7.
+- `Arbiters_rule`: rulings of protocol#208: served from task 5.
+- `Rulings_get`: rulings of protocol#208: served from task 6.
+- `Rulings_list`: rulings of protocol#208: served from task 6.
+- `Rulings_recordOutcome`: rulings of protocol#208: served from task 6.
+- `Crews_create`: crews of protocol#209: not served yet.
+- `Crews_delete`: crews of protocol#209: not served yet.
+- `Crews_get`: crews of protocol#209: not served yet.
+- `Crews_list`: crews of protocol#209: not served yet.
+- `Crews_update`: crews of protocol#209: not served yet.

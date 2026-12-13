@@ -12,6 +12,23 @@ import {
   uniqueIndex,
 } from "drizzle-orm/sqlite-core";
 
+export const arbiters = sqliteTable(
+  "arbiters",
+  {
+    arbiterId: text("arbiter_id").primaryKey(),
+    tenantId: text("tenant_id").notNull(),
+    name: text("name").notNull(),
+    provider: text("provider").notNull(),
+    model: text("model").notNull(),
+    secretSetId: text("secret_set_id")
+      .notNull()
+      .references((): AnySQLiteColumn => secretSets.secretSetId),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [unique().on(table.name)],
+);
+
 export const claudeSetupWaits = sqliteTable("claude_setup_waits", {
   claudeSetupId: text("claude_setup_id")
     .primaryKey()
