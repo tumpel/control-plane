@@ -20,6 +20,7 @@ const NOUNS = {
   HarnessCatalog: "harness",
   Releases: "release",
   Personas: "persona",
+  Crews: "crew",
   SecretSets: "secret-set",
   GitHubConnections: "github",
   Sessions: "session",
@@ -96,7 +97,6 @@ const RELEASE_DOWNLOAD = "release download the installer and the supervisor fetc
 const DELIVERY_CHANNEL = "delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19";
 const TOOLS_LATER = "tool management of #236: served from task 4, CLI in task 7";
 const ARBITERS_LATER = "arbiters of tumpel/protocol#208: served from tasks 3, 5 and 6, CLI in task 8";
-const CREWS_LATER = "crews of tumpel/protocol#209: served and given a CLI by its later tasks";
 
 const ALLOWLIST = {
   DeviceFlow_approve: BROWSER_ONLY,
@@ -150,11 +150,6 @@ const ALLOWLIST = {
   Rulings_get: ARBITERS_LATER,
   Rulings_list: ARBITERS_LATER,
   Rulings_recordOutcome: ARBITERS_LATER,
-  Crews_create: CREWS_LATER,
-  Crews_delete: CREWS_LATER,
-  Crews_get: CREWS_LATER,
-  Crews_list: CREWS_LATER,
-  Crews_update: CREWS_LATER,
 };
 
 const CLI_ONLY = {
@@ -164,6 +159,26 @@ const CLI_ONLY = {
 };
 
 const MCP_ONLY = {
+  Crews_create: {
+    tool: "tumpel_crew_create",
+    reason: "the pinned CLI has no tumpel crew create yet; it leaves this list when the CLI ships the command",
+  },
+  Crews_list: {
+    tool: "tumpel_crew_list",
+    reason: "the pinned CLI has no tumpel crew list yet; it leaves this list when the CLI ships the command",
+  },
+  Crews_get: {
+    tool: "tumpel_crew_get",
+    reason: "the pinned CLI has no tumpel crew get yet; it leaves this list when the CLI ships the command",
+  },
+  Crews_update: {
+    tool: "tumpel_crew_update",
+    reason: "the pinned CLI has no tumpel crew update yet; it leaves this list when the CLI ships the command",
+  },
+  Crews_delete: {
+    tool: "tumpel_crew_delete",
+    reason: "the pinned CLI has no tumpel crew delete yet; it leaves this list when the CLI ships the command",
+  },
   Hosts_remove: {
     tool: "tumpel_host_remove",
     reason: "the pinned CLI has no tumpel host remove yet; it leaves this list when the CLI ships the command",

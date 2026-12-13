@@ -124,6 +124,41 @@ export const credentialHandovers = sqliteTable(
   (table) => [index("credential_handovers_turn").on(table.turnId, table.createdAt)],
 );
 
+export const crewMembers = sqliteTable(
+  "crew_members",
+  {
+    crewId: text("crew_id")
+      .notNull()
+      .references((): AnySQLiteColumn => crews.crewId, { onDelete: "cascade" }),
+    personaId: text("persona_id")
+      .notNull()
+      .references((): AnySQLiteColumn => personas.personaId),
+    model: text("model").notNull(),
+    description: text("description").notNull(),
+    position: integer("position").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.crewId, table.personaId, table.model] }),
+    index("crew_members_by_persona").on(table.personaId, table.crewId),
+    unique().on(table.crewId, table.position),
+  ],
+);
+
+export const crews = sqliteTable(
+  "crews",
+  {
+    crewId: text("crew_id").primaryKey(),
+    tenantId: text("tenant_id").notNull(),
+    name: text("name").notNull(),
+    foremanPersonaId: text("foreman_persona_id")
+      .notNull()
+      .references((): AnySQLiteColumn => personas.personaId),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [unique().on(table.name)],
+);
+
 export const dataKeys = sqliteTable("data_keys", {
   dataKeyId: integer("data_key_id").primaryKey(),
   wrapped: text("wrapped").notNull(),

@@ -25,6 +25,9 @@ import {
   CreateTriggerResultSchema,
   CreateWebhookEndpointInputSchema,
   CreateWebhookEndpointResultSchema,
+  CrewCreateSchema,
+  CrewPathSchema,
+  CrewSchema,
   DeleteConnectorInputSchema,
   DeleteConnectorResultSchema,
   DeletePersonaInputSchema,
@@ -260,6 +263,22 @@ const ReadPersonaSecretKeysResultSchema = z.object({
     SecretSetUnionRefusedSchema,
   ]),
 });
+const TenantOnlySchema = GetPersonaInputSchema.pick({ tenantId: true });
+const CrewWriteSchema = CrewCreateSchema.omit({ picker: true });
+const CrewWrittenSchema = z.object({
+  written: z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("Written"), crew: CrewSchema }),
+    z.object({ kind: z.literal("NotFound") }),
+    z.object({ kind: z.literal("PersonaNotFound"), personaId: CrewSchema.shape.foremanPersonaId }),
+    z.object({ kind: z.literal("Conflict"), constraint: z.string() }),
+  ]),
+});
+const DeletePersonaInCrewResultSchema = z.object({
+  deleted: z.union([
+    ...DeletePersonaResultSchema.shape.deleted.options,
+    z.object({ kind: z.literal("InCrew"), crews: CrewSchema.shape.name.array().min(1) }),
+  ]),
+});
 const ReadSecretSetKeysResultSchema = z.object({
   read: z.discriminatedUnion("kind", [
     SecretSetKeysSchema,
@@ -284,7 +303,18 @@ export const TENANT_OPERATIONS = {
   updatePersona: { input: UpdatePersonaInputSchema, result: UpdatePersonaResultSchema },
   patchPersona: { input: PatchPersonaInputSchema, result: PatchPersonaResultSchema },
   patchPersonaFiles: { input: PatchPersonaFilesInputSchema, result: PatchPersonaFilesResultSchema },
-  deletePersona: { input: DeletePersonaInputSchema, result: DeletePersonaResultSchema },
+  deletePersona: { input: DeletePersonaInputSchema, result: DeletePersonaInCrewResultSchema },
+  listCrews: { input: TenantOnlySchema, result: z.object({ crews: CrewSchema.array() }) },
+  getCrew: { input: TenantOnlySchema.extend(CrewPathSchema.shape), result: z.object({ crew: CrewSchema.nullable() }) },
+  createCrew: {
+    input: TenantOnlySchema.extend({ crew: CrewWriteSchema, now: z.int() }),
+    result: CrewWrittenSchema,
+  },
+  updateCrew: {
+    input: TenantOnlySchema.extend({ ...CrewPathSchema.shape, crew: CrewWriteSchema, now: z.int() }),
+    result: CrewWrittenSchema,
+  },
+  deleteCrew: { input: TenantOnlySchema.extend(CrewPathSchema.shape), result: z.object({ deleted: z.boolean() }) },
   open: { input: OpenInputSchema, result: OpenResultSchema },
   supervisorUpdate: { input: SupervisorUpdateInputSchema, result: SupervisorUpdateResultSchema },
   supervisorUpdates: { input: SupervisorUpdatesInputSchema, result: SupervisorUpdatesResultSchema },
