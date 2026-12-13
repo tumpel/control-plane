@@ -3,8 +3,8 @@ import {
   BoxDiskLimit,
   BoxMemoryLimit,
   type ConfigChangeSchema,
-  type CrewSchema,
   type ConfigSecretSetSchema,
+  type CrewSchema,
   type EffectiveHarnessVersionSchema,
   PersonaFileLimit,
   type SecretSetSchema,
@@ -820,7 +820,6 @@ export const planOf = (desired: Desired, live: Live, now: number = Date.now()): 
   const steps: Step[] = [];
   planSecretSets(sets, live.secretSets, rewrite, steps);
   planPersonas(config.personas, bundles, live, steps, problems);
-  // Crew writes sit after persona creates and before persona deletes, so a crew can name a new persona and let go of a dropped one.
   planCrews(config, live, steps, problems);
   planPersonaDeletes(config.personas, live, steps, problems);
   planArbiters(config, live, steps, problems);
