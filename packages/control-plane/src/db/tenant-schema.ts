@@ -180,6 +180,7 @@ export const hostReports = sqliteTable("host_reports", {
   createdAt: integer("created_at").notNull(),
   present: integer("present").notNull().default(sql`0`),
   reportedHealth: text("reported_health").notNull().default(sql`'Healthy'`),
+  suspendedDiskMib: integer("suspended_disk_mib").notNull().default(sql`0`),
 });
 
 export const hostWelcomes = sqliteTable("host_welcomes", {
