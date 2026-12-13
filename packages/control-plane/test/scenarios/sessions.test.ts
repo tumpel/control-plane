@@ -42,6 +42,7 @@ import {
   CLAUDE_CODE_VERSION,
   CODEX_VERSION,
   GEMINI_VERSION,
+  MISTRAL_VIBE_VERSION,
   PI_VERSION,
 } from "../../src/harness-catalog.ts";
 import { newId } from "../../src/id.ts";
@@ -117,6 +118,14 @@ const RELEASE: ReleaseManifest = {
       architecture: "Amd64",
       layerDigest: "b".repeat(64),
       manifestDigest: "c".repeat(64),
+      sizeBytes: 65536,
+    },
+    {
+      harness: "MistralAgent",
+      harnessVersion: MISTRAL_VIBE_VERSION,
+      architecture: "Amd64",
+      layerDigest: "d".repeat(64),
+      manifestDigest: "e".repeat(64),
       sizeBytes: 65536,
     },
   ],
@@ -1481,6 +1490,37 @@ suite("sessions", () => {
       },
     );
   }
+
+  test("a Vibe start on a model the catalog does not list passes it to the host with the Mistral key", async () => {
+    const { bearer, host, tenantId, tool } = await tenant();
+    await installPrebuiltApp(tenantId);
+    const created = await postJson(
+      "/v1/secret-sets",
+      {
+        name: "Vibe",
+        secrets: [{ kind: "ApiKey", name: "MISTRAL_API_KEY", provider: "Mistral", value: "vibe-e2e-key" }],
+      },
+      bearer,
+    );
+    assert.equal(created.status, 200, await created.clone().text());
+    const { secretSetId } = SecretSetSchema.parse(await created.json());
+    const persona = await postJson(
+      "/v1/personas",
+      { name: "Vibe", harness: "MistralAgent", secretSetId, connectorIds: [], files: [] },
+      bearer,
+    );
+    assert.equal(persona.status, 200, await persona.clone().text());
+    const { personaId } = PersonaSchema.parse(await persona.json());
+    const model = "mistral-medium-3.5";
+    await tool(
+      "tumpel_session_start",
+      { repository: "https://github.com/prebuilt/app", personaId, model, prompt: "hello" },
+      StartedSessionSchema,
+    );
+    const offer = await host.next("TurnOffer");
+    assert.equal(offer.model, model);
+    assert.deepEqual(offer.credential.variables[0], { name: "MISTRAL_API_KEY", value: "vibe-e2e-key" });
+  });
 
   test("Antigravity sign-in asks for an update when the host supports guest protocol 17 but negotiates an older channel", async () => {
     const { bearer, refused } = await tenant(17);

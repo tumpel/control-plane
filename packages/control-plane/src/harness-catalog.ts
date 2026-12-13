@@ -18,7 +18,7 @@ const GEMINI_BUNDLE = {
   siblingBinaryPaths: [],
 };
 
-const MISTRAL_VIBE_VERSION = "3.2.0";
+export const MISTRAL_VIBE_VERSION = "3.2.0";
 const MISTRAL_VIBE_PYTHON = "3.14";
 
 export const ANTIGRAVITY_VERSION = "1.5.28";
@@ -49,7 +49,7 @@ const ANTHROPIC_MODELS = [
 const CLAUDE_CODE_MODELS = ["opus", "sonnet", "haiku", ...ANTHROPIC_MODELS];
 const ANTHROPIC_PROVIDER_MODELS = ANTHROPIC_MODELS.map((model) => `anthropic/${model}`);
 const GEMINI_MODELS = ["auto", "pro", "flash", "flash-lite"];
-const MISTRAL_VIBE_MODELS = ["mistral-large-4-0", "mistral-medium-3.5"];
+const MISTRAL_VIBE_MODELS = ["mistral-large-4-0"];
 const CODEX_CHATGPT_MODELS = [
   "gpt-6.2-sol",
   "gpt-6.2-astra",
