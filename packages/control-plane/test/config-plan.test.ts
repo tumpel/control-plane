@@ -621,3 +621,19 @@ test("invalid schedule triggers stop the config plan", () => {
     ),
   );
 });
+
+test("a persona's maxIdleSeconds plans an update only when it differs, where a config without it equals a live 0 or none", () => {
+  const live = (maxIdleSeconds?: number) =>
+    steady({ personas: [{ ...livePersona("p1", "Default", "ClaudeCode", "s1"), maxIdleSeconds }] });
+  const updates = (tenantConfig: TenantConfig, held: Live) => {
+    const planned = planOf(desired(tenantConfig), held);
+    assert.ok(planned.ok);
+    return planned.steps.flatMap((step) => (step.kind === "UpdatePersona" ? [step.persona.maxIdleSeconds] : []));
+  };
+  const limited = config({ personas: [{ ...persona("Default", "ClaudeCode", "prod"), maxIdleSeconds: 600 }] });
+  assert.deepEqual(updates(config(), live()), []);
+  assert.deepEqual(updates(config(), live(0)), []);
+  assert.deepEqual(updates(config(), live(600)), [undefined]);
+  assert.deepEqual(updates(limited, live()), [600]);
+  assert.deepEqual(updates(limited, live(600)), []);
+});

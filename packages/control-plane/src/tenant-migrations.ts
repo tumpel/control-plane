@@ -132,6 +132,7 @@ import tenant0125 from "../migrations/tenant/0125_box_disk_min_1024.sql";
 import tenant0126 from "../migrations/tenant/0126_non_transient_failure_pauses.sql";
 import tenant0127 from "../migrations/tenant/0127_host_reports_suspended_disk.sql";
 import tenant0128 from "../migrations/tenant/0128_pending_discards.sql";
+import tenant0129 from "../migrations/tenant/0129_persona_max_idle.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -269,4 +270,5 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0126_non_transient_failure_pauses", sql: tenant0126 },
   { name: "0127_host_reports_suspended_disk", sql: tenant0127 },
   { name: "0128_pending_discards", sql: tenant0128 },
+  { name: "0129_persona_max_idle", sql: tenant0129 },
 ];

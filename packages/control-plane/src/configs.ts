@@ -364,6 +364,7 @@ const planPersonas = (
       (persona.boxDiskMib ?? BoxDiskLimit.DefaultMib) === current.boxDiskMib &&
       (persona.boxRetention ?? "Auto") === current.boxRetention &&
       tumpelMcp === current.tumpelMcp &&
+      (persona.maxIdleSeconds ?? 0) === (current.maxIdleSeconds ?? 0) &&
       removed.length === 0 &&
       files.every((file) => file.held);
     if (!unchanged) {

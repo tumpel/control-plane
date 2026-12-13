@@ -559,3 +559,19 @@ test("config applies several sets and a legacy file cannot collapse the list", a
   assert.ok(ProblemSchema.parse(await planned.json()).detail.includes(problem.detail));
   assert.deepEqual(PersonaSchema.array().parse(await getJson("/v1/personas"))[0]?.secretSetIds, stored.secretSetIds);
 });
+
+test("config apply writes a persona's maxIdleSeconds, writes 0 when the config drops it, and each fresh plan is empty", async () => {
+  const local = { "reviewer/CLAUDE.md": REVIEWER_MEMORY, "reviewer/settings.json": REVIEWER_SETTINGS };
+  const [fixture] = FIXTURE.personas;
+  assert.ok(fixture);
+  const { secretSetName, ...reviewer } = fixture;
+  const unlimited = { ...FIXTURE, personas: [{ ...reviewer, secretSetNames: [secretSetName] }] };
+  const limited = { ...FIXTURE, personas: [{ ...reviewer, secretSetNames: [secretSetName], maxIdleSeconds: 600 }] };
+  await apply(limited, local, SECRET);
+  assert.deepEqual(await plan(limited, local), []);
+  const read = async () => PersonaSchema.array().parse(await getJson("/v1/personas"))[0]?.maxIdleSeconds;
+  assert.equal(await read(), 600);
+  await apply(unlimited, local, SECRET);
+  assert.deepEqual(await plan(unlimited, local), []);
+  assert.equal(await read(), 0);
+});
