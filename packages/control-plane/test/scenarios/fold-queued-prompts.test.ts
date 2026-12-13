@@ -212,7 +212,7 @@ test("a goal head near the limit folds the short send before an oversized delive
   );
   assert.equal(enabled.status, 200);
   await world.subscribe(foreman, {
-    prompt: "hand out the next step",
+    prompt: `${"p".repeat(96_000)}\nhand out the next step`,
     goal: "the epic is merged",
     events: ["TurnCompleted"],
     crewTags: ["crew:epic"],
@@ -245,12 +245,14 @@ test("a goal head near the limit folds the short send before an oversized delive
   const eventIds = (prompt: string): number[] =>
     [...prompt.matchAll(/"eventId":(\d+)/g)].map((match) => Number(match[1]));
   const firstBatch = host.takeOffer();
-  assert.match(firstBatch.prompt, new RegExp(`Prompt from a send, turn ${after.turnId}:\\nshort after$`));
+  assert.doesNotMatch(firstBatch.prompt, /short after/);
   const first = eventIds(firstBatch.prompt);
   assert.equal(new Set(first).size, first.length, "no event twice in one turn");
   await host.claims(firstBatch);
   await host.finishes(firstBatch);
   const secondBatch = host.takeOffer();
+  assert.equal(secondBatch.turnId, after.turnId);
+  assert.match(secondBatch.prompt, new RegExp(`Prompt from a send, turn ${after.turnId}:\\nshort after\\n`));
   const second = eventIds(secondBatch.prompt);
   assert.ok(second.length > 0);
   assert.ok(Math.min(...second) > Math.max(...first), "the second batch starts after the first");
