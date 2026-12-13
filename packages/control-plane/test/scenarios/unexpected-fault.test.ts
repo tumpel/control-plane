@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ProblemSchema } from "@tumpel/schemas";
-import { World } from "./harness/world.ts";
+import { LIMITS, World } from "./harness/world.ts";
 
 const DASHBOARD = "https://app.scenario.test";
 
@@ -32,4 +32,22 @@ test("a dashboard write the database rejects answers 500 UnexpectedFault with CO
   );
   const fault = logged.mock.calls.find((call) => call.arguments[0] === "UnexpectedFault")?.arguments[1];
   assert.match(String(fault), /secret set insert refused/);
+});
+
+test("a dashboard request under limits the deployed config rejects answers 500 UnexpectedFault with CORS", async (t) => {
+  const limits = { ...LIMITS, ceiling: { ...LIMITS.ceiling } };
+  const world = await World.open({ limits });
+  t.after(() => world.close());
+  limits.ceiling.writesPerMinute = LIMITS.writesPerMinute + 1;
+  const logged = t.mock.method(console, "error");
+
+  const response = await world.request("/v1/personas", {
+    headers: { authorization: `Bearer ${world.owner.token}`, origin: DASHBOARD },
+  });
+
+  assert.equal(response.status, 500);
+  assert.equal(response.headers.get("access-control-allow-origin"), DASHBOARD);
+  assert.equal(ProblemSchema.parse(await response.json()).code, "UnexpectedFault");
+  const fault = logged.mock.calls.find((call) => call.arguments[0] === "UnexpectedFault")?.arguments[1];
+  assert.match(String(fault), /TUMPEL_LIMITS has a ceiling the edge rate limiters never let a tenant reach/);
 });
