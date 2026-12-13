@@ -67,13 +67,13 @@ import {
 } from "./secret-members.ts";
 import type { SnapshotDeletionMessage } from "./session-archive.ts";
 import { checkStart, refusalCode, sendFailure, startRefusal, stranded, unplaced } from "./sessions.ts";
+import { storageFailed } from "./storage.ts";
 import {
   recordSupervisorUpdate,
   type SupervisorUpdateMessage,
   type SupervisorUpdates,
   supervisorUpdatesByHost,
 } from "./supervisor-updates";
-import { storageFailed } from "./storage.ts";
 import { armTenantAlarm } from "./tenant-alarm.ts";
 import {
   serveTenantRequest,
@@ -735,7 +735,16 @@ export class Tenant extends TenantRecallWebhooks {
       return { started: { ...started, started: { ...started.started, turn } } };
     },
     sendTurn: async ({ tenantId, sessionId, send, caller, hosts, now }) => {
-      const sent = await this.sendTurn(tenantId, sessionId, send, caller, hosts, now, null, this.sendRefused(caller, hosts, now));
+      const sent = await this.sendTurn(
+        tenantId,
+        sessionId,
+        send,
+        caller,
+        hosts,
+        now,
+        null,
+        this.sendRefused(caller, hosts, now),
+      );
       if (sent.kind !== "Sent") return { sent };
       return { sent: { ...sent, turn: await this.answeredTurn(tenantId, sent.turn.turnId) } };
     },
