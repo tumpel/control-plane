@@ -845,9 +845,7 @@ export const subscriptionCreditExhaustedPauses = sqliteTable("subscription_credi
   subscriptionId: text("subscription_id")
     .primaryKey()
     .references((): AnySQLiteColumn => subscriptions.subscriptionId, { onDelete: "cascade" }),
-  turnId: text("turn_id")
-    .notNull()
-    .references((): AnySQLiteColumn => turns.turnId, { onDelete: "cascade" }),
+  turnId: text("turn_id").notNull(),
   pausedAt: text("paused_at").notNull(),
 });
 

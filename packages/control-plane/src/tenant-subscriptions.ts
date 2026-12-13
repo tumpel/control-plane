@@ -643,14 +643,13 @@ export abstract class TenantSubscriptions extends TenantSessions {
 
   private cancelDelivery(row: SubscriptionRow, now: number): void {
     const sql = this.ctx.storage.sql;
-    const waitingIds = new Set(this.waitingTurns(row.session_id));
     const waiting = sql
       .exec<{ turn_id: string }>(
-        "SELECT turn_id FROM subscription_turns WHERE subscription_id = ?",
+        `SELECT st.turn_id FROM subscription_turns AS st JOIN turns AS t ON t.turn_id = st.turn_id
+        WHERE st.subscription_id = ? AND t.state = 'Offered' AND t.offer_sent = 0`,
         row.subscription_id,
       )
-      .toArray()
-      .filter(({ turn_id }) => waitingIds.has(turn_id));
+      .toArray();
     for (const { turn_id } of waiting) {
       sql.exec("DELETE FROM subscription_turns WHERE turn_id = ?", turn_id);
       this.cancelWaiting(
@@ -826,7 +825,12 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (settled.kind === "Completed" || delivery.composed === 0) {
       sql.exec("DELETE FROM subscription_turns WHERE turn_id = ?", delivery.turn_id);
     }
-    if (settled.kind === "Failed" && (settled.reason === "Cancelled" || capacityFailure(settled.reason))) return;
+    if (
+      settled.kind === "Failed" &&
+      (settled.reason === "Cancelled" || settled.reason === "CreditExhausted" || capacityFailure(settled.reason))
+    ) {
+      return;
+    }
     sql.exec(
       `UPDATE subscriptions SET delivery_failures_in_a_row = CASE WHEN ?1 THEN delivery_failures_in_a_row + 1 ELSE 0 END,
         updated_at = ?2 WHERE subscription_id = ?3`,
