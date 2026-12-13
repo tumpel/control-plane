@@ -405,14 +405,23 @@ test("a cold send paused at its host lookup while a delete finishes is refused w
   await host.finishes(first);
   await host.dropsIdleBox(first);
   assert.equal((await world.session(session.sessionId)).state, "Stopped");
-  const tenant = world.tenantRpc() as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
-  const hostRecords = tenant.hostRecords as (...args: unknown[]) => Promise<unknown>;
+  host.quiet();
+  const prepare = world.db.prepare.bind(world.db);
   const reached = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
-  t.mock.method(tenant, "hostRecords", async function (this: unknown, ...args: unknown[]) {
-    reached.resolve();
-    await release.promise;
-    return hostRecords.apply(this, args);
+  let lookups = 0;
+  t.mock.method(world.db, "prepare", (query: string) => {
+    const statement = prepare(query);
+    const listsHosts = query.includes('from "hosts" left join "host_guest_protocols"');
+    if (listsHosts) lookups += 1;
+    if (!listsHosts || lookups !== 2) return statement;
+    const run = statement.run.bind(statement);
+    t.mock.method(statement, "run", async () => {
+      reached.resolve();
+      await release.promise;
+      return run();
+    });
+    return statement;
   });
 
   const headers = { authorization: `Bearer ${world.owner.token}`, "content-type": "application/json" };

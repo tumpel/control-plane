@@ -2832,6 +2832,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     heldSessionIds: string[],
     now: number,
   ): Promise<void> {
+    const { pendingDiscards } = tenantSchema;
+    const pending = durableDb(this.ctx.storage, tenantSchema)
+      .select({ sessionId: pendingDiscards.sessionId, boxId: pendingDiscards.boxId })
+      .from(pendingDiscards)
+      .where(eq(pendingDiscards.hostId, hostId))
+      .all();
+    for (const { sessionId, boxId } of pending) await this.host(hostId).send({ type: "BoxDiscard", sessionId, boxId });
     const unneeded = this.ctx.storage.sql
       .exec<SessionRow>(
         `${SESSION_SELECT} WHERE host_id = ? AND session_id IN (SELECT value FROM json_each(?))
@@ -3669,6 +3676,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const admitted = await this.hostRecords(tenantId, session.harness);
     const current = this.sessionRow(sessionId);
     if (current === null) return { kind: "NotFound" };
+    if (current.state === "Stopping") return { kind: "Stopping" };
+    if (current.state === "Failed") return { kind: "Failed" };
+    const stranded = isCold(current.state) ? [] : this.unsnapshottedTurns(sessionId);
+    if (stranded.length > 0) {
+      const refusal: Extract<Sent, { kind: "Stranded" }> = { kind: "Stranded", missingTurnIds: stranded };
+      onRefused({ hostId: current.host_id }, current, refusal);
+      return refusal;
+    }
     const usages = this.listHostUsage(tenantId);
     const place = (candidates: HostRecord[]) =>
       placeSession(candidates, usages, image.image, () => boxSizeOf(current), this.heldBoxes());
@@ -4033,12 +4048,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const discards = session.state === "Idle" || (session.state === "Suspended" && !diskGone);
     const { restoring, storageKeys } = this.ctx.storage.transactionSync(() => {
       if (discards) {
-        sql.exec(
-          "INSERT INTO pending_discards (session_id, host_id, box_id) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-          sessionId,
-          session.host_id,
-          session.box_id,
-        );
+        durableDb(this.ctx.storage, tenantSchema)
+          .insert(tenantSchema.pendingDiscards)
+          .values({ sessionId, hostId: session.host_id, boxId: session.box_id })
+          .onConflictDoNothing()
+          .run();
       }
       const [restoring] = sql
         .exec(
@@ -4096,10 +4110,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private discardingHosts(sessionId: string): Set<string> {
-    const rows = this.ctx.storage.sql
-      .exec<{ host_id: string }>("SELECT host_id FROM pending_discards WHERE session_id = ?", sessionId)
-      .toArray();
-    return new Set(rows.map((row) => row.host_id));
+    const { pendingDiscards } = tenantSchema;
+    const rows = durableDb(this.ctx.storage, tenantSchema)
+      .select({ hostId: pendingDiscards.hostId })
+      .from(pendingDiscards)
+      .where(eq(pendingDiscards.sessionId, sessionId))
+      .all();
+    return new Set(rows.map((row) => row.hostId));
   }
 
   protected async deleteSession(tenantId: string, sessionId: string, now: number): Promise<SessionDeleted> {
@@ -4318,14 +4335,20 @@ export abstract class TenantSessions extends DurableObject<Env> {
     hostId: string,
     message: Extract<HostMessage, { type: "BoxGone" | "BoxTeardownFailed" }>,
   ): Promise<Refused | null> {
+    const { pendingDiscards } = tenantSchema;
     const discarded =
       message.type === "BoxGone" &&
-      this.ctx.storage.sql.exec(
-        "DELETE FROM pending_discards WHERE session_id = ? AND host_id = ? AND box_id = ?",
-        message.sessionId,
-        hostId,
-        message.boxId,
-      ).rowsWritten > 0;
+      durableDb(this.ctx.storage, tenantSchema)
+        .delete(pendingDiscards)
+        .where(
+          and(
+            eq(pendingDiscards.sessionId, message.sessionId),
+            eq(pendingDiscards.hostId, hostId),
+            eq(pendingDiscards.boxId, message.boxId),
+          ),
+        )
+        .returning({ sessionId: pendingDiscards.sessionId })
+        .all().length > 0;
     if (discarded) await this.offerHeld(tenantId, [message.sessionId]);
     const session = this.sessionRow(message.sessionId);
     const asked =

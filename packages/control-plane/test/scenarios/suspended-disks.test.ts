@@ -389,9 +389,13 @@ test("a refused Suspended wake keeps the retained box, so a later BoxGone still 
   const raiseWake = channel.raiseWake.bind(channel);
   const reached = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
+  let paused = false;
   t.mock.method(channel, "raiseWake", async () => {
-    reached.resolve();
-    await release.promise;
+    if (!paused) {
+      paused = true;
+      reached.resolve();
+      await release.promise;
+    }
     return raiseWake();
   });
 
@@ -402,14 +406,7 @@ test("a refused Suspended wake keeps the retained box, so a later BoxGone still 
     body: JSON.stringify({ prompt: "wake into a refusal" }),
   });
   await reached.promise;
-  host.reportsHealth("Deteriorated");
-  const health = (): unknown =>
-    world.tenantSql().exec("SELECT reported_health FROM host_reports WHERE host_id = ?", host.hostId).one()
-      .reported_health;
-  for (let turn = 0; turn < 1000 && health() !== "Deteriorated"; turn++) {
-    await new Promise((resolve) => setImmediate(resolve));
-  }
-  assert.equal(health(), "Deteriorated");
+  await host.reportsHealth("Deteriorated");
   release.resolve();
   const sent = await sending;
   assert.equal(sent.status, 200, await sent.clone().text());
@@ -468,22 +465,35 @@ test("a Suspended send that resumes after an archive places as Archived, so a re
   await holding.says({ type: "BoxSuspended", sessionId, boxId, diskBytes: 4_294_967_296 });
   const other = await world.online(world.owner, "host-2", { protocolVersion: ChannelProtocol.Version });
   other.quiet();
-  const tenant = world.tenantRpc() as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
-  const hostRecords = tenant.hostRecords as (...args: unknown[]) => Promise<unknown>;
+  holding.quiet();
+  const prepare = world.db.prepare.bind(world.db);
   const looked = Promise.withResolvers<void>();
   const lookup = Promise.withResolvers<void>();
-  t.mock.method(tenant, "hostRecords", async function (this: unknown, ...args: unknown[]) {
-    looked.resolve();
-    await lookup.promise;
-    return hostRecords.apply(this, args);
+  let lookups = 0;
+  t.mock.method(world.db, "prepare", (query: string) => {
+    const statement = prepare(query);
+    const listsHosts = query.includes('from "hosts" left join "host_guest_protocols"');
+    if (listsHosts) lookups += 1;
+    if (!listsHosts || lookups !== 2) return statement;
+    const run = statement.run.bind(statement);
+    t.mock.method(statement, "run", async () => {
+      looked.resolve();
+      await lookup.promise;
+      return run();
+    });
+    return statement;
   });
   const channel = world.hostChannel(other.hostId);
   const raiseWake = channel.raiseWake.bind(channel);
   const offering = Promise.withResolvers<void>();
   const offer = Promise.withResolvers<void>();
+  let paused = false;
   t.mock.method(channel, "raiseWake", async () => {
-    offering.resolve();
-    await offer.promise;
+    if (!paused) {
+      paused = true;
+      offering.resolve();
+      await offer.promise;
+    }
     return raiseWake();
   });
 
@@ -498,14 +508,7 @@ test("a Suspended send that resumes after an archive places as Archived, so a re
   assert.equal(archived.status, 200, await archived.clone().text());
   lookup.resolve();
   await offering.promise;
-  other.reportsHealth("Deteriorated");
-  const health = (): unknown =>
-    world.tenantSql().exec("SELECT reported_health FROM host_reports WHERE host_id = ?", other.hostId).one()
-      .reported_health;
-  for (let turn = 0; turn < 1000 && health() !== "Deteriorated"; turn++) {
-    await new Promise((resolve) => setImmediate(resolve));
-  }
-  assert.equal(health(), "Deteriorated");
+  await other.reportsHealth("Deteriorated");
   offer.resolve();
   assert.equal((await sending).status, 200);
   await world.settle();
@@ -542,6 +545,53 @@ test("a pending discard survives a tenant restart and holds the wake until BoxGo
   const offer = host.takeOffer();
   assert.equal(offer.turnId, TurnSchema.parse(await sent.json()).turnId);
   assert.notEqual(offer.boxId, boxId);
+});
+
+test("a restart before the host stores BoxDiscard resends it on the old host's next heartbeat after a wake elsewhere", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const holding = await currentHost(world);
+  const { sessionId, boxId } = await idle(world, holding, "suspend, then archive into a restart");
+  await holding.says({ type: "BoxSuspended", sessionId, boxId, diskBytes: 4_294_967_296 });
+  const other = await world.online(world.owner, "host-2", { protocolVersion: ChannelProtocol.Version });
+  holding.quiet();
+  const channel = world.hostChannel(holding.hostId);
+  const send = channel.send.bind(channel);
+  const reached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let cut = false;
+  t.mock.method(channel, "send", async (message: Parameters<typeof send>[0]) => {
+    if (cut || message.type !== "BoxDiscard") return send(message);
+    cut = true;
+    reached.resolve();
+    await release.promise;
+  });
+
+  const headers = { authorization: `Bearer ${world.owner.token}`, "content-type": "application/json" };
+  const archiving = request(`${world.origin}/v1/sessions/${sessionId}/archive`, { method: "POST", headers });
+  await reached.promise;
+  await world.restartTenant();
+  release.resolve();
+  await archiving;
+  assert.equal((await readSession(world, sessionId)).state, "Archived");
+  assert.equal(holding.holds("BoxDiscard"), false);
+
+  const sent = await world.fetch(
+    world.owner,
+    "POST",
+    `/v1/sessions/${sessionId}/turns`,
+    JSON.stringify({ prompt: "wake elsewhere after the cut discard" }),
+  );
+  assert.equal(sent.status, 200, await sent.clone().text());
+  assert.equal(other.takeOffer().turnId, TurnSchema.parse(await sent.json()).turnId);
+
+  await holding.beats();
+  assert.deepEqual(holding.take("BoxDiscard"), { type: "BoxDiscard", sessionId, boxId });
+  await holding.says({ type: "BoxGone", sessionId, boxId });
+  assert.deepEqual(
+    world.tenantSql().exec("SELECT * FROM pending_discards WHERE session_id = ?", sessionId).toArray(),
+    [],
+  );
 });
 
 test("revoking a host stops its suspended sessions and clears their retained disks", async (t) => {

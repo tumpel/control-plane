@@ -223,8 +223,12 @@ export class Supervisor {
     });
   }
 
-  reportsHealth(health: string): void {
+  async reportsHealth(health: string): Promise<void> {
     this.heartbeatWith(this.holding(), health);
+    const beat = this.beatsSent;
+    if (this.beatsAnswered >= beat) return;
+    await new Promise<void>((answered) => this.answerWaits.push({ beat, answered }));
+    this.assertOpen("after the control plane answered a Heartbeat");
   }
 
   measures(batch: MetricBatch): void {
