@@ -67,7 +67,13 @@ test("a stop reissues an acknowledged snapshot request that has no answer", asyn
   });
   const offer = host.takeOffer();
   await host.claims(offer);
-  await host.completes(offer);
+  await host.says({
+    type: "TurnFailed",
+    turnId: offer.turnId,
+    reason: "HarnessReportedError",
+    detail: "ECONNRESET: The socket connection was closed unexpectedly",
+    failedAt: new Date(Date.now()).toISOString(),
+  });
   const request = SnapshotRequestSchema.parse(host.take("SnapshotRequest"));
   await host.beats();
   assert.equal((await world.session(sessionId)).state, "Stopping");

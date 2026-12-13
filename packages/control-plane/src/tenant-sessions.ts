@@ -2696,7 +2696,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const latest = this.latestTurn(sessionId, null);
       if (latest !== null) {
         const order = this.snapshotOrTeardown(sessionId, boxId, latest.turn_id);
-        if (order !== "Snapshot" && "type" in order) orders.push(order);
+        if (order !== null && order !== "Snapshot") orders.push(order);
       }
     }
     return Promise.all(orders);
@@ -3998,10 +3998,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
           sessionId,
         )
         .toArray();
+      const live = pending.filter((request) => this.uploadSecondsLeft(request.created_at, now) >= 1);
       const expired = pending.filter((request) => this.uploadSecondsLeft(request.created_at, now) < 1);
       for (const { created_at: _, ...request } of expired) {
         const detail = `the host had not answered snapshot ${request.snapshot_id} when its upload URLs expired, so stopping the session again gave it up`;
         this.recordSnapshotFailure(request, "NotAnswered", detail, iso(now));
+      }
+      for (const request of live) {
+        await this.host(session.host_id).send(await this.snapshotOrder(request, request.created_at));
       }
       await this.stopBox(tenantId, session, latest);
       return { kind: "Stopping", session: this.presentSession(tenantId, sessionId) };
@@ -4239,14 +4243,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     sessionId: string,
     boxId: string,
     turnId: string,
-  ): Extract<BoxOrder, { type: "BoxTeardown" }> | (SnapshotRequestRow & { created_at: number }) | "Snapshot" {
+  ): Extract<BoxOrder, { type: "BoxTeardown" }> | "Snapshot" | null {
     const [pending] = this.ctx.storage.sql
-      .exec<SnapshotRequestRow & { created_at: number }>(
-        "SELECT snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key, created_at FROM snapshot_requests WHERE session_id = ? LIMIT 1",
+      .exec<{ snapshot_id: string }>(
+        "SELECT snapshot_id FROM snapshot_requests WHERE session_id = ? LIMIT 1",
         sessionId,
       )
       .toArray();
-    if (pending !== undefined) return pending;
+    if (pending !== undefined) return null;
     return this.snapshotHeld(sessionId, turnId) ? { type: "BoxTeardown", sessionId, boxId } : "Snapshot";
   }
 
@@ -4263,12 +4267,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async stopBox(tenantId: string, session: SessionRow, latest: TurnRow): Promise<void> {
     const order = this.snapshotOrTeardown(session.session_id, session.box_id, latest.turn_id);
+    if (order === null) return;
     if (order === "Snapshot") return this.requestSnapshot(tenantId, session, latest);
-    if ("type" in order) {
-      await this.host(session.host_id).send(order);
-      return;
-    }
-    await this.host(session.host_id).send(await this.snapshotOrder(order, order.created_at));
+    await this.host(session.host_id).send(order);
   }
 
   private async boxSuspended(
