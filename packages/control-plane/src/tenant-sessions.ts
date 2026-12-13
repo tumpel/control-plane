@@ -2356,6 +2356,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
   ): { kind: "Composed"; offer: StoredTurnOffer } | { kind: "Uncomposable"; cause: string } {
     if (prompt.kind === "Uncomposable") return prompt;
     const prebuild = this.hostPrebuild(session.session_id);
+    const [maxIdle] = this.ctx.storage.sql
+      .exec<{ max_idle_seconds: number }>(
+        "SELECT max_idle_seconds FROM persona_max_idle WHERE persona_id = ? AND max_idle_seconds > 0",
+        session.persona_id,
+      )
+      .toArray();
     const offer: StoredTurnOffer = {
       type: "TurnOffer",
       turnId: turn.turn_id,
@@ -2371,6 +2377,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       boxRetention: session.box_retention,
       turnSeconds: settingsOf(this.env).turnTotalBudgetSeconds,
       idleSeconds: BOX_IDLE_SECONDS,
+      ...(maxIdle === undefined ? {} : { maxIdleSeconds: maxIdle.max_idle_seconds }),
       ...(prebuild === null ? {} : { prebuildCommitSha: prebuild.head_sha }),
     };
     return { kind: "Composed", offer };
