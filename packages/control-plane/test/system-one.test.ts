@@ -170,7 +170,10 @@ test("a choice without a confidence fails", async () => {
 });
 
 test("a provider that does not answer within arbiterCallSeconds fails", async () => {
-  const silent = createServer(() => {});
+  let received = 0;
+  const silent = createServer(() => {
+    received += 1;
+  });
   await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", resolve));
   const { port } = silent.address() as AddressInfo;
   const urls: string[] = [];
@@ -184,6 +187,7 @@ test("a provider that does not answer within arbiterCallSeconds fails", async ()
   silent.close();
 
   assert.deepEqual(urls, ["https://api.typesafe.ai/v1/systemone"]);
+  assert.equal(received, 1);
   assert.equal(result.kind, "ProviderFailed");
   assert.match(
     result.kind === "ProviderFailed" ? result.detail : "",
