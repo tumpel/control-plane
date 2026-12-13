@@ -392,7 +392,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
       ))
         fitting.add(subscription_id);
     }
-    if (sized && host !== undefined) {
+    if (sized && host !== undefined && host.placement !== "Paused") {
       const sizes = db.all<{
         subscription_id: string;
         architecture: HostArchitecture;
