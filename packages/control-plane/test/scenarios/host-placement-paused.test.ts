@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   BoxMemoryLimit,
   ClaudeSetupSchema,
+  HostSchema,
   ProblemSchema,
   SecretSetSchema,
   StartSessionResultSchema,
@@ -221,9 +222,13 @@ test("a resume whose wake fails after the write is retried, and the retry offers
   const failed = wake.reached.then(() => wake.fail(new Error("the tenant restarted before it woke the host's work")));
   const resume = () => world.fetch(world.owner, "PATCH", `/v1/hosts/${host.hostId}`, '{"placement":"Open"}');
   const first = await resume();
-  await failed;
   assert.equal(first.status, 500);
+  await failed;
   assert.deepEqual(flight.faults.splice(0).map(String), ["Error: the tenant restarted before it woke the host's work"]);
+  assert.equal(
+    HostSchema.parse(await (await world.fetch(world.owner, "GET", `/v1/hosts/${host.hostId}`)).json()).placement,
+    "Open",
+  );
   assert.equal(host.holds("TurnOffer"), false);
 
   assert.equal((await resume()).status, 200);
@@ -231,4 +236,18 @@ test("a resume whose wake fails after the write is retried, and the retry offers
     [host.takeOffer().turnId, host.takeOffer().turnId].sort(),
     [start?.turn.turnId, heldTurn.turnId].sort(),
   );
+});
+
+test("a percentage raise on a v42 host leaves the tenant unwoken, and a resume of the same host wakes it", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "only", { protocolVersion: 42 });
+  await pause(world, host.hostId);
+  const wakes = t.mock.method(world.tenantOperations(), "hostAdmissionRaised");
+  const patch = (body: object) => world.fetch(world.owner, "PATCH", `/v1/hosts/${host.hostId}`, JSON.stringify(body));
+
+  assert.equal((await patch({ memoryOversubscriptionPercent: 60, diskOversubscriptionPercent: 200 })).status, 200);
+  assert.equal(wakes.mock.callCount(), 0);
+  assert.equal((await patch({ placement: "Open" })).status, 200);
+  assert.equal(wakes.mock.callCount(), 1);
 });

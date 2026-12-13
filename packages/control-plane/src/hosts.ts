@@ -17,6 +17,7 @@ import { type Refused, refuse } from "./http";
 import { newId } from "./id.ts";
 import type { Caller } from "./identity";
 import type { Env } from "./index";
+import { oversubscribes } from "./placement.ts";
 import { NO_SUPERVISOR_UPDATES } from "./supervisor-updates";
 import { tenantApi } from "./tenant-api.ts";
 
@@ -444,15 +445,19 @@ export const patchHost = async (
     if (current === null) return hostNotFound(hostId);
     return refusedPatch(hostId, current);
   }
-  if (
-    patch.placement === "Open" ||
+  const raised =
     updated.memoryOversubscriptionPercent > host.memoryOversubscriptionPercent ||
-    updated.diskOversubscriptionPercent > host.diskOversubscriptionPercent
-  ) {
+    updated.diskOversubscriptionPercent > host.diskOversubscriptionPercent;
+  if (patch.placement === "Open" || (raised && (await oversubscribing(env.DB, hostId)))) {
     await env.HOST.get(env.HOST.idFromName(hostId)).raiseWake();
     await tenantApi(env.TENANT, tenantId).call("hostAdmissionRaised", { tenantId, hostId, now });
   }
   return { ok: true, value: toHost(updated) };
+};
+
+const oversubscribing = async (db: D1Database, hostId: string): Promise<boolean> => {
+  const { channelProtocol } = (await protocolsOf(db, [hostId]))[hostId] ?? NO_PROTOCOLS;
+  return channelProtocol.state === "Reported" && oversubscribes(channelProtocol.channelProtocolVersion);
 };
 
 const refusedPatch = (hostId: string, current: HostEntry): Refused => {
