@@ -1,4 +1,10 @@
-import type { NeverPlaceableCauseSchema, ReportedHostUsageSchema, UnplaceableSchema } from "@tumpel/schemas";
+import {
+  BoxDiskLimit,
+  BoxMemoryLimit,
+  type NeverPlaceableCauseSchema,
+  type ReportedHostUsageSchema,
+  type UnplaceableSchema,
+} from "@tumpel/schemas";
 import type { z } from "zod";
 import { DISK_FREE_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
 import type { HostRecord as Host } from "./host-record.ts";
@@ -69,8 +75,6 @@ export const pressureOn = ({ memoryAvailableMib, diskFree }: ReportedPressure): 
   return null;
 };
 
-const freeSlots = (usage: ReportedHostUsage): number => usage.boxCapacity - usage.boxesRunning - usage.boxesWarm;
-
 export const oversubscribes = (channelProtocol: number): boolean => channelProtocol >= 43;
 
 export const admissionBudgetMib = ({ memoryBudgetMib, channelProtocol }: ReportedHostUsage, percent: number): number =>
@@ -99,6 +103,19 @@ const freeMemoryMib = (usage: ReportedHostUsage, percent: number): number =>
 
 const diskAdmissionBudgetMib = ({ diskBudgetMib, channelProtocol }: ReportedHostUsage, percent: number): number =>
   channelProtocol >= DISK_FREE_CHANNEL_PROTOCOL ? Math.floor((diskBudgetMib * (100 + percent)) / 100) : diskBudgetMib;
+
+export const freeSlots = (usage: ReportedHostUsage, policy: AdmissionPolicy): number =>
+  Math.max(
+    0,
+    Math.min(
+      usage.boxCapacity - usage.boxesRunning - usage.boxesWarm,
+      Math.floor(freeMemoryMib(usage, policy.memoryOversubscriptionPercent) / BoxMemoryLimit.DefaultMib),
+      Math.floor(
+        (diskAdmissionBudgetMib(usage, policy.diskOversubscriptionPercent) - usage.diskHeldMib) /
+          BoxDiskLimit.DefaultMib,
+      ),
+    ),
+  );
 
 const diskAllowanceMib = (boxDiskMib: number): number => Math.min(boxDiskMib, DISK_ALLOWANCE_MIB);
 
@@ -332,7 +349,7 @@ export const placeSession = (
   const assessed = hosts.map((host) => assess(host, byHost, image, sizeOn));
   const [best] = assessed
     .filter((each): each is Candidate => each.kind === "Candidate")
-    .sort((a, b) => busyness(a) - busyness(b) || freeSlots(b.usage) - freeSlots(a.usage));
+    .sort((a, b) => busyness(a) - busyness(b) || freeSlots(b.usage, b.host) - freeSlots(a.usage, a.host));
   if (best !== undefined)
     return { kind: "Placed", host: best.host, evict: [], box: sizeOn(best.usage.channelProtocol) };
   const evictable = held
