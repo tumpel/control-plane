@@ -230,7 +230,9 @@ const unpausedFix = (hosts: Unplaceable[], box: "Session" | "Setup", retry: stri
     return `Let a host update its supervisor to the current release, or use a persona without connectors, then ${retry}`;
   }
   if (lacking === undefined && hosts.some(({ reason }) => reason === "NoDisk")) {
-    return `Lower the persona's boxDiskMib toward the 131072 MiB default, free disk on a host, or enrol a host with more disk, then ${retry}`;
+    return box === "Setup"
+      ? `Free disk on a host or enrol a host with more disk, then ${retry}`
+      : `Lower the persona's boxDiskMib, free disk on a host, or enrol a host with more disk, then ${retry}`;
   }
   if (lacking === undefined && roomless(hosts)) return roomFix(hosts, box, retry);
   if (lacking === undefined) {
