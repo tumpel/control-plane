@@ -1,7 +1,7 @@
 import { problem } from "./http";
 import { limitsOf, WEBHOOK_DELIVERIES_PER_MINUTE, writes } from "./limits.ts";
 import { storageFailed } from "./storage.ts";
-import { TenantLimited, type TenantRequest, type TenantResponse, tenantSkewed } from "./tenant-api.ts";
+import { TenantLimited, type TenantRequest, type TenantResponse, TenantSkew, tenantSkewed } from "./tenant-api.ts";
 
 export type RateLimit = { limit(options: { key: string }): Promise<{ success: boolean }> };
 
@@ -131,5 +131,12 @@ export const limitRefused = (error: unknown): Response => {
       { "retry-after": "30" },
     );
   }
-  return tenantSkewed(error);
+  if (error instanceof TenantSkew) return tenantSkewed(error);
+  console.error("UnexpectedFault", error);
+  return problem(503, {
+    code: "StorageFailed",
+    title: "Unexpected fault",
+    detail: `the control plane failed on this request: ${String(error)}`,
+    fix: "Report this message to the operator; read the resource before you send a write again",
+  });
 };
