@@ -678,3 +678,44 @@ test("arbiters plan by name: create, keep, update, delete, stay when left out, a
     ),
   );
 });
+
+test("arbiter changes count with every other change against the 5000 changes one apply can make", () => {
+  const names = (prefix: string) => Array.from({ length: 1000 }, (_, index) => `${prefix}-${index}`);
+  const replacing = (arbiters: number): Planned =>
+    planOf(
+      desired(
+        config({
+          personas: names("new").map((name) => persona(name, "ClaudeCode", name)),
+          secretSets: names("new").map((name) => secretSet(name, [])),
+          arbiters: Array.from({ length: arbiters }, (_, index) => ({
+            name: `new-judge-${index}`,
+            provider: "OpenRouter" as const,
+            model: "typesafe/jev-1.14",
+            secretSetName: "new-0",
+          })),
+        }),
+      ),
+      steady({
+        personas: names("old").map((name) => livePersona(name, name, "ClaudeCode", name)),
+        secretSets: names("old").map((name) => liveSecretSet(name, name, [])),
+        arbiters: Array.from({ length: arbiters }, (_, index) => ({
+          arbiterId: `old-judge-${index}`,
+          tenantId: "t1",
+          name: `old-judge-${index}`,
+          provider: "OpenRouter" as const,
+          model: "typesafe/jev-1.14",
+          secretSetId: "old-0",
+          createdAt: 1,
+          updatedAt: 1,
+        })),
+      }),
+    );
+  const fits = replacing(500);
+  assert.equal(fits.ok && fits.steps.length, 5000);
+  assert.deepEqual(
+    replacing(501),
+    problems(
+      "the config makes 5002 changes, over the 5000 one apply can make; split it into several applies of at most 5000 changes each, such as one that leaves the arbiters list out and a later one that adds it back",
+    ),
+  );
+});

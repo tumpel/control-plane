@@ -17,7 +17,7 @@ import type { HostRecord } from "./host-record.ts";
 import { problem } from "./http.ts";
 import type { StoredPersona } from "./persona-files.ts";
 import { legacySetsDetail } from "./secret-members.ts";
-import type { TenantInput } from "./tenant-api.ts";
+import { MAX_CONFIG_CHANGES, type TenantInput } from "./tenant-api.ts";
 import { scheduleIssue } from "./tenant-schedules.ts";
 import { conditionRows } from "./trigger-match.ts";
 
@@ -703,6 +703,11 @@ export const planOf = (desired: Desired, live: Live, now: number = Date.now()): 
   planPins(config.harnessPins, live.pins, steps);
   planHosts(config.hosts, live.hosts, steps, problems);
   planTriggers(config, live, steps, problems, now);
+  if (steps.length > MAX_CONFIG_CHANGES) {
+    problems.push(
+      `the config makes ${steps.length} changes, over the ${MAX_CONFIG_CHANGES} one apply can make; split it into several applies of at most ${MAX_CONFIG_CHANGES} changes each, such as one that leaves the arbiters list out and a later one that adds it back`,
+    );
+  }
   if (problems.length > 0) return { ok: false, problems };
   return { ok: true, steps };
 };

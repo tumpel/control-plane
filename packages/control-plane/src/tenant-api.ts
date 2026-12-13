@@ -308,6 +308,8 @@ const ApplyConfigOrArbiterInUseResultSchema = z.object({
     }),
   ]),
 });
+export const MAX_CONFIG_CHANGES = 5000;
+
 const ApplyConfigWithArbitersInputSchema = ApplyConfigInputSchema.extend({
   writes: z
     .discriminatedUnion("kind", [
@@ -321,7 +323,7 @@ const ApplyConfigWithArbitersInputSchema = ApplyConfigInputSchema.extend({
       z.object({ kind: z.literal("DeleteArbiter"), arbiterId: ArbiterSchema.shape.arbiterId }),
     ])
     .array()
-    .max(5000),
+    .max(MAX_CONFIG_CHANGES),
 });
 const ListArbitersInputSchema = ArbiterSchema.pick({ tenantId: true });
 const GetArbiterInputSchema = ArbiterSchema.pick({ tenantId: true, arbiterId: true });
