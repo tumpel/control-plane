@@ -2155,6 +2155,12 @@ const signedWebhook = (pathname: string): "GitHub" | "Recall" | undefined => {
   return undefined;
 };
 
+const answer = async (request: Request, url: URL, env: Env): Promise<Response> => {
+  const bounded = await withinBodyBound(request, bodyBoundOf(request.method, url.pathname));
+  if (bounded instanceof Response) return bounded;
+  return routeRequest(bounded, url, rateLimited(env, signedWebhook(url.pathname)));
+};
+
 export default {
   async fetch(request, env): Promise<Response> {
     const url = new URL(request.url);
@@ -2163,10 +2169,7 @@ export default {
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: { ...cors, "cache-control": "no-store" } });
     }
-    const bounded = await withinBodyBound(request, bodyBoundOf(request.method, url.pathname));
-    if (bounded instanceof Response) return withHeaders(bounded, cors);
-    const response = await dispatch(bounded, url, rateLimited(env, signedWebhook(url.pathname)));
-    return withHeaders(response, cors);
+    return withHeaders(await answer(request, url, env).catch(limitRefused), cors);
   },
   async queue(batch, env): Promise<void> {
     if (batch.queue === env.SESSION_ARCHIVE_QUEUE) return deleteSnapshots(batch, env);

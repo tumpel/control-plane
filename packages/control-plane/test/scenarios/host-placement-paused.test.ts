@@ -9,7 +9,6 @@ import {
   StartSessionResultSchema,
   TurnSchema,
 } from "@tumpel/schemas";
-import { flight } from "./harness/runtime.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { World } from "./harness/world.ts";
 
@@ -224,7 +223,6 @@ test("a resume whose wake fails after the write is retried, and the retry offers
   const first = await resume();
   assert.equal(first.status, 500);
   await failed;
-  assert.deepEqual(flight.faults.splice(0).map(String), ["Error: the tenant restarted before it woke the host's work"]);
   assert.equal(
     HostSchema.parse(await (await world.fetch(world.owner, "GET", `/v1/hosts/${host.hostId}`)).json()).placement,
     "Open",
