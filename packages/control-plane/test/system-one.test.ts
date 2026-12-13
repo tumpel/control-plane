@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 import type { Fetch } from "../src/github.ts";
 import { askSystemOne, type SystemOneCall } from "../src/system-one.ts";
@@ -168,14 +170,23 @@ test("a choice without a confidence fails", async () => {
 });
 
 test("a provider that does not answer within arbiterCallSeconds fails", async () => {
-  const fetcher: Fetch = (_url, init) =>
-    new Promise((_resolve, reject) => init.signal?.addEventListener("abort", () => reject(init.signal?.reason)));
+  const silent = createServer(() => {});
+  await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", resolve));
+  const { port } = silent.address() as AddressInfo;
+  const urls: string[] = [];
+  const fetcher: Fetch = (url, init) => {
+    urls.push(url);
+    return fetch(`http://127.0.0.1:${port}/v1/systemone`, init);
+  };
 
   const result = await askSystemOne(fetcher, departmentCall("TypeSafe", "jev-latest"), 1);
+  silent.closeAllConnections();
+  silent.close();
 
+  assert.deepEqual(urls, ["https://api.typesafe.ai/v1/systemone"]);
   assert.equal(result.kind, "ProviderFailed");
   assert.match(
     result.kind === "ProviderFailed" ? result.detail : "",
-    /^TypeSafe model jev-latest did not answer POST https:\/\/api\.typesafe\.ai\/v1\/systemone within 1 s/,
+    /^TypeSafe model jev-latest did not answer POST https:\/\/api\.typesafe\.ai\/v1\/systemone within 1 s: The operation was aborted due to timeout/,
   );
 });
