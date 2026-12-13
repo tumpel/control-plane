@@ -4239,10 +4239,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     sessionId: string,
     boxId: string,
     turnId: string,
-  ):
-    | Extract<BoxOrder, { type: "BoxTeardown" }>
-    | (SnapshotRequestRow & { created_at: number })
-    | "Snapshot" {
+  ): Extract<BoxOrder, { type: "BoxTeardown" }> | (SnapshotRequestRow & { created_at: number }) | "Snapshot" {
     const [pending] = this.ctx.storage.sql
       .exec<SnapshotRequestRow & { created_at: number }>(
         "SELECT snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key, created_at FROM snapshot_requests WHERE session_id = ? LIMIT 1",
