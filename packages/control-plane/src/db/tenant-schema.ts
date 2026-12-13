@@ -290,6 +290,18 @@ export const openrouterAuthorizations = sqliteTable("openrouter_authorizations",
   updatedAt: integer("updated_at").notNull(),
 });
 
+export const pendingDiscards = sqliteTable(
+  "pending_discards",
+  {
+    sessionId: text("session_id")
+      .notNull()
+      .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
+    hostId: text("host_id").notNull(),
+    boxId: text("box_id").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.sessionId, table.hostId, table.boxId] })],
+);
+
 export const personaConnectors = sqliteTable(
   "persona_connectors",
   {

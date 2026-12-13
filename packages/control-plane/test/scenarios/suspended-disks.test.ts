@@ -460,6 +460,90 @@ test("a Suspended wake that must evict an idle box keeps its retained placement 
   assert.notEqual((await readSession(world, busy.sessionId)).state, "Idle");
 });
 
+test("a Suspended send that resumes after an archive places as Archived, so a refused offer leaves it Archived", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const holding = await currentHost(world);
+  const { sessionId, boxId } = await idle(world, holding, "suspend, then race an archive");
+  await holding.says({ type: "BoxSuspended", sessionId, boxId, diskBytes: 4_294_967_296 });
+  const other = await world.online(world.owner, "host-2", { protocolVersion: ChannelProtocol.Version });
+  other.quiet();
+  const tenant = world.tenantRpc() as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+  const hostRecords = tenant.hostRecords as (...args: unknown[]) => Promise<unknown>;
+  const looked = Promise.withResolvers<void>();
+  const lookup = Promise.withResolvers<void>();
+  t.mock.method(tenant, "hostRecords", async function (this: unknown, ...args: unknown[]) {
+    looked.resolve();
+    await lookup.promise;
+    return hostRecords.apply(this, args);
+  });
+  const channel = world.hostChannel(other.hostId);
+  const raiseWake = channel.raiseWake.bind(channel);
+  const offering = Promise.withResolvers<void>();
+  const offer = Promise.withResolvers<void>();
+  t.mock.method(channel, "raiseWake", async () => {
+    offering.resolve();
+    await offer.promise;
+    return raiseWake();
+  });
+
+  const headers = { authorization: `Bearer ${world.owner.token}`, "content-type": "application/json" };
+  const sending = request(`${world.origin}/v1/sessions/${sessionId}/turns`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ prompt: "wake racing an archive" }),
+  });
+  await looked.promise;
+  const archived = await request(`${world.origin}/v1/sessions/${sessionId}/archive`, { method: "POST", headers });
+  assert.equal(archived.status, 200, await archived.clone().text());
+  lookup.resolve();
+  await offering.promise;
+  other.reportsHealth("Deteriorated");
+  const health = (): unknown =>
+    world.tenantSql().exec("SELECT reported_health FROM host_reports WHERE host_id = ?", other.hostId).one()
+      .reported_health;
+  for (let turn = 0; turn < 1000 && health() !== "Deteriorated"; turn++) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.equal(health(), "Deteriorated");
+  offer.resolve();
+  assert.equal((await sending).status, 200);
+  await world.settle();
+
+  assert.equal(holding.holds("TurnOffer"), false);
+  assert.equal(other.holds("TurnOffer"), false);
+  assert.equal((await readSession(world, sessionId)).state, "Archived");
+  assert.deepEqual(
+    world.tenantSql().exec("SELECT * FROM suspended_disks WHERE session_id = ?", sessionId).toArray(),
+    [],
+  );
+});
+
+test("a pending discard survives a tenant restart and holds the wake until BoxGone", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await currentHost(world);
+  const { sessionId, boxId } = await idle(world, host, "archive, then restart the tenant");
+  const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${sessionId}/archive`);
+  assert.equal(archived.status, 200, await archived.clone().text());
+  assert.deepEqual(host.take("BoxDiscard"), { type: "BoxDiscard", sessionId, boxId });
+  await world.restartTenant();
+
+  const sent = await world.fetch(
+    world.owner,
+    "POST",
+    `/v1/sessions/${sessionId}/turns`,
+    JSON.stringify({ prompt: "wake after the restart" }),
+  );
+  assert.equal(sent.status, 200, await sent.clone().text());
+  assert.equal(host.holds("TurnOffer"), false);
+
+  await host.says({ type: "BoxGone", sessionId, boxId });
+  const offer = host.takeOffer();
+  assert.equal(offer.turnId, TurnSchema.parse(await sent.json()).turnId);
+  assert.notEqual(offer.boxId, boxId);
+});
+
 test("revoking a host stops its suspended sessions and clears their retained disks", async (t) => {
   const world = await World.open();
   t.after(() => world.close());

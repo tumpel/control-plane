@@ -394,3 +394,41 @@ test("a send while a delete removes the transcript is refused, and an overlappin
   assert.equal(host.holds("TurnOffer"), false);
   assert.equal((await world.fetch(world.owner, "GET", `/v1/sessions/${session.sessionId}`)).status, 404);
 });
+
+test("a cold send paused at its host lookup while a delete finishes is refused with NotFound", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const session = await world.startSession({ prompt: "work before a cold delete", tags: [] });
+  const first = await host.next("TurnOffer");
+  await host.claims(first);
+  await host.finishes(first);
+  await host.dropsIdleBox(first);
+  assert.equal((await world.session(session.sessionId)).state, "Stopped");
+  const tenant = world.tenantRpc() as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+  const hostRecords = tenant.hostRecords as (...args: unknown[]) => Promise<unknown>;
+  const reached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  t.mock.method(tenant, "hostRecords", async function (this: unknown, ...args: unknown[]) {
+    reached.resolve();
+    await release.promise;
+    return hostRecords.apply(this, args);
+  });
+
+  const headers = { authorization: `Bearer ${world.owner.token}`, "content-type": "application/json" };
+  const sending = request(`${world.origin}/v1/sessions/${session.sessionId}/turns`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ prompt: "send racing a delete" }),
+  });
+  await reached.promise;
+  const deleted = await request(`${world.origin}/v1/sessions/${session.sessionId}`, { method: "DELETE", headers });
+  assert.equal(deleted.status, 204, await deleted.clone().text());
+
+  release.resolve();
+  const sent = await sending;
+  assert.equal(sent.status, 404, await sent.clone().text());
+  assert.equal(ProblemSchema.parse(await sent.json()).code, "NotFound");
+  await world.settle();
+  assert.equal(host.holds("TurnOffer"), false);
+});

@@ -1094,7 +1094,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   protected readonly cleanup = new PackCleanup();
   private readonly deleting = new Map<string, Promise<SessionDeleted>>();
-  private readonly discarding = new Map<string, { hostId: string; boxId: string }>();
 
   protected async armAlarm(sendingTurnId?: string): Promise<void> {
     const storage = this.ctx.storage;
@@ -2011,8 +2010,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
         held,
         held.filter((each) => each.stopping),
       );
-    const discarding = this.discarding.get(session.session_id)?.hostId;
-    const open = hosts.filter((host) => !drain.refused.has(host.hostId) && host.hostId !== discarding);
+    const discarding = this.discardingHosts(session.session_id);
+    const open = hosts.filter((host) => !drain.refused.has(host.hostId) && !discarding.has(host.hostId));
     const stays =
       session.state === "Archived"
         ? null
@@ -3668,49 +3667,51 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const former = await hostOf(this.env.DB, tenantId, session.host_id);
     const from = former === null ? "a removed host" : `host ${former.name}`;
     const admitted = await this.hostRecords(tenantId, session.harness);
+    const current = this.sessionRow(sessionId);
+    if (current === null) return { kind: "NotFound" };
     const usages = this.listHostUsage(tenantId);
     const place = (candidates: HostRecord[]) =>
-      placeSession(candidates, usages, image.image, () => boxSizeOf(session), this.heldBoxes());
-    const discarding = this.discarding.get(sessionId)?.hostId;
-    const open = admitted.filter((host) => host.hostId !== discarding);
-    const stayable = open.filter((host) => host.hostId === session.host_id && host.state === "Online");
+      placeSession(candidates, usages, image.image, () => boxSizeOf(current), this.heldBoxes());
+    const discarding = this.discardingHosts(sessionId);
+    const open = admitted.filter((host) => !discarding.has(host.hostId));
+    const stayable = open.filter((host) => host.hostId === current.host_id && host.state === "Online");
     const stays =
-      this.sessionRow(sessionId)?.state !== "Archived" && !this.staleHosts().has(session.host_id) && stayable.length > 0
+      current.state !== "Archived" && !this.staleHosts().has(current.host_id) && stayable.length > 0
         ? place(stayable)
         : null;
     const placement = stays?.kind === "Placed" && stays.evict.length === 0 ? stays : place(open);
     const held =
       placement.kind === "Refused" &&
-      isCold(session.state) &&
+      isCold(current.state) &&
       !placement.hosts.some(({ reason }) => reason === "UnderPressure") &&
-      this.fitsSomeHost(admitted, usages, image.image, boxSizeOf(session));
+      this.fitsSomeHost(admitted, usages, image.image, boxSizeOf(current));
     if (placement.kind === "Refused" && !held) {
       const unplaced: Extract<Sent, { kind: "Unplaced" }> = { kind: "Unplaced", hosts: placement.hosts };
-      onRefused({ box: boxSizeOf(session), architectures: image.image.architectures }, session, unplaced);
+      onRefused({ box: boxSizeOf(current), architectures: image.image.architectures }, current, unplaced);
       return unplaced;
     }
     if (placement.kind === "Refused") {
-      const waiting = this.sendWaiting(tenantId, session, send, caller, now, claim, onCreated);
-      if (waiting.kind === "Sent") await this.wakeDiskShort(tenantId, [session.box_disk_mib]);
+      const waiting = this.sendWaiting(tenantId, current, send, caller, now, claim, onCreated);
+      if (waiting.kind === "Sent") await this.wakeDiskShort(tenantId, [current.box_disk_mib]);
       return waiting;
     }
-    if (session.state === "Suspended" && placement.evict.length > 0) {
-      const waiting = this.sendWaiting(tenantId, session, send, caller, now, claim, onCreated);
+    if (current.state === "Suspended" && placement.evict.length > 0) {
+      const waiting = this.sendWaiting(tenantId, current, send, caller, now, claim, onCreated);
       if (waiting.kind === "Sent") await this.evictBoxes(tenantId, placement.evict, now);
       return waiting;
     }
     if (this.inFlightTurns(sessionId).length > 0)
-      return this.sendWaiting(tenantId, session, send, caller, now, claim, onCreated);
+      return this.sendWaiting(tenantId, current, send, caller, now, claim, onCreated);
     const hostId = placement.host.hostId;
     const boxId = newId();
     const turn = this.committed(sessionId, claim, () => {
-      this.settleSnapshotRequests(session, from, placement.host.name, iso(now));
-      return this.runTurn(session, hostId, boxId, send, caller, now, null, onCreated);
+      this.settleSnapshotRequests(current, from, placement.host.name, iso(now));
+      return this.runTurn(current, hostId, boxId, send, caller, now, null, onCreated);
     });
     if ("kind" in turn) return turn;
-    await this.offerAfter(tenantId, { ...session, host_id: hostId, box_id: boxId }, turn, placement.evict, session);
-    if (!isCold(session.state)) {
-      await this.host(session.host_id).send({ type: "BoxDiscard", sessionId, boxId: session.box_id });
+    await this.offerAfter(tenantId, { ...current, host_id: hostId, box_id: boxId }, turn, placement.evict, current);
+    if (!isCold(current.state)) {
+      await this.host(current.host_id).send({ type: "BoxDiscard", sessionId, boxId: current.box_id });
     }
     return { kind: "Sent", turn: toTurn(tenantId, turn, null, NONE_STALE) };
   }
@@ -4029,7 +4030,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const detail = "the session was archived while the turn waited for a box, so the turn never ran";
     for (const turnId of this.waitingTurns(sessionId)) this.cancelWaiting(sessionId, turnId, "Cancelled", detail, now);
     cancelResend(this.ctx.storage, sessionId);
+    const discards = session.state === "Idle" || (session.state === "Suspended" && !diskGone);
     const { restoring, storageKeys } = this.ctx.storage.transactionSync(() => {
+      if (discards) {
+        sql.exec(
+          "INSERT INTO pending_discards (session_id, host_id, box_id) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+          sessionId,
+          session.host_id,
+          session.box_id,
+        );
+      }
       const [restoring] = sql
         .exec(
           `SELECT 1 FROM prebuild_sessions JOIN session_prebuild_layers AS consumer USING (prebuild_id)
@@ -4073,8 +4083,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       sql.exec("DELETE FROM snapshot_requests WHERE session_id = ?", sessionId);
       return { restoring, storageKeys };
     });
-    const discards = session.state === "Idle" || (session.state === "Suspended" && !diskGone);
-    if (discards) this.discarding.set(sessionId, { hostId: session.host_id, boxId: session.box_id });
     if (restoring === undefined && storageKeys.length > 0) await this.armAlarm();
     if (discards) await this.host(session.host_id).send({ type: "BoxDiscard", sessionId, boxId: session.box_id });
     if (restoring !== undefined) return { kind: "Archived", session: this.presentSession(tenantId, sessionId) };
@@ -4085,6 +4093,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   protected async deleteSnapshotObjects(storageKey: string): Promise<void> {
     await this.deleteObjects(await this.objectKeys([{ storage_key: storageKey }]));
+  }
+
+  private discardingHosts(sessionId: string): Set<string> {
+    const rows = this.ctx.storage.sql
+      .exec<{ host_id: string }>("SELECT host_id FROM pending_discards WHERE session_id = ?", sessionId)
+      .toArray();
+    return new Set(rows.map((row) => row.host_id));
   }
 
   protected async deleteSession(tenantId: string, sessionId: string, now: number): Promise<SessionDeleted> {
@@ -4303,11 +4318,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
     hostId: string,
     message: Extract<HostMessage, { type: "BoxGone" | "BoxTeardownFailed" }>,
   ): Promise<Refused | null> {
-    const discard = this.discarding.get(message.sessionId);
-    if (message.type === "BoxGone" && discard?.hostId === hostId && discard.boxId === message.boxId) {
-      this.discarding.delete(message.sessionId);
-      await this.offerHeld(tenantId, [message.sessionId]);
-    }
+    const discarded =
+      message.type === "BoxGone" &&
+      this.ctx.storage.sql.exec(
+        "DELETE FROM pending_discards WHERE session_id = ? AND host_id = ? AND box_id = ?",
+        message.sessionId,
+        hostId,
+        message.boxId,
+      ).rowsWritten > 0;
+    if (discarded) await this.offerHeld(tenantId, [message.sessionId]);
     const session = this.sessionRow(message.sessionId);
     const asked =
       session !== null &&
