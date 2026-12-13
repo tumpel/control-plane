@@ -27,7 +27,7 @@ test("the harness list carries Mistral Vibe 3.2.0 on a Mistral API key and the a
           fixed: [],
           arguments: [],
           costBasis: "NotReported",
-          modelSupport: { kind: "Listed", models: ["mistral-large-4-0", "mistral-medium-3.5"] },
+          modelSupport: { kind: "Listed", models: ["mistral-large-4-0"] },
         },
       ],
       personaFilePaths: [".vibe/config.toml", ".vibe/AGENTS.md"],
