@@ -16,7 +16,7 @@ import type { Env } from "./index.ts";
 import { settingsOf } from "./settings.ts";
 import { askSystemOne } from "./system-one.ts";
 import { tenantApi } from "./tenant-api.ts";
-import type { Arbiter, ArbiterWritten } from "./tenant-arbiters.ts";
+import type { ArbiterWritten } from "./tenant-arbiters.ts";
 
 type Ruling = z.infer<typeof RulingSchema>;
 type SamplePoint = z.infer<typeof MetricBatchSchema>["samples"][number];
@@ -147,7 +147,7 @@ const rule = async (request: Request, env: Env, caller: Caller, arbiterId: strin
   const tenant = tenantApi(env.TENANT, tenantId);
   const { found } = await tenant.call("arbiterKey", { tenantId, arbiterId });
   if (found.kind === "NotFound") return notFound(arbiterId);
-  const arbiter: Arbiter = found.arbiter;
+  const { arbiter } = found;
   const dimensions = { arbiterId, provider: arbiter.provider, model: arbiter.model, callerKind: origin.kind };
   if (found.kind === "CredentialMissing") {
     await rulingFailed(env, tenantId, dimensions, "CredentialMissing");
@@ -186,30 +186,25 @@ const rule = async (request: Request, env: Env, caller: Caller, arbiterId: strin
   const document = JSON.stringify({ state, choices, probabilities: answer.probabilities, answer: answer.answer });
   const documentKey = rulingDocumentKey(tenantId, rulingId);
   await env.STORE.put(documentKey, document);
-  const ruling: Ruling = {
+  const metadata = {
     rulingId,
-    tenantId,
     arbiterId,
     provider: arbiter.provider,
     model: answer.model,
     caller: origin,
     question,
-    state,
-    choices,
     pick: answer.pick,
     confidence: answer.confidence,
-    probabilities: answer.probabilities,
     inputTokens: answer.inputTokens,
     outputTokens: answer.outputTokens,
     cost: answer.cost,
     latencyMilliseconds: now - started,
-    outcome: { kind: "Pending" },
     createdAt: now,
   };
   const { recorded } = await tenant.call("recordRuling", {
     tenantId,
     ruling: {
-      ...ruling,
+      ...metadata,
       principalId,
       document: {
         key: documentKey,
@@ -219,6 +214,14 @@ const rule = async (request: Request, env: Env, caller: Caller, arbiterId: strin
     },
   });
   if (!recorded) return notFound(arbiterId);
+  const ruling: Ruling = {
+    ...metadata,
+    tenantId,
+    state,
+    choices,
+    probabilities: answer.probabilities,
+    outcome: { kind: "Pending" },
+  };
   const at = new Date(now).toISOString();
   const picked = { ...dimensions, pick: ruling.pick };
   await recordPoints(env, tenantId, [
