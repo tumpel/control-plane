@@ -93,10 +93,6 @@ const unpagedList: z.core.$ZodErrorMap = (issue) =>
     : undefined;
 
 export const PagedSessionListQuerySchema = SessionListQuerySchema.extend({
-  hostId: SessionListQuerySchema.shape.hostId
-    .unwrap()
-    .refine(isUuid, "must be a UUID; copy the ID from the host list or a host read")
-    .optional(),
   limit: PAGE_LIMIT.clone({ ...PAGE_LIMIT.def, error: unpagedList }),
 });
 export type SessionListQuery = z.infer<typeof PagedSessionListQuerySchema>;
