@@ -258,6 +258,7 @@ test("a subscription survives SessionArchived and delivers to the archived sessi
   const archivedAgain = await world.fetch(world.owner, "POST", `/v1/sessions/${foreman.sessionId}/archive`);
   assert.equal(archivedAgain.status, 200, await archivedAgain.clone().text());
   assert.equal(SessionSchema.parse(await archivedAgain.json()).state, "Archived");
+  await host2.says({ type: "BoxGone", sessionId: foreman.sessionId, boxId: delivery.boxId });
 
   const created = await world.fetch(
     world.owner,
@@ -351,7 +352,7 @@ test("a targeted trigger wakes a Suspended session on the host holding its retai
   );
 });
 
-test("a send while a delete removes the transcript is refused and the delete removes the session", async (t) => {
+test("a send while a delete removes the transcript is refused, and an overlapping delete shares the first", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -374,6 +375,7 @@ test("a send while a delete removes the transcript is refused and the delete rem
   const headers = { authorization: `Bearer ${world.owner.token}`, "content-type": "application/json" };
   const deleting = request(`${world.origin}/v1/sessions/${session.sessionId}`, { method: "DELETE", headers });
   await reached.promise;
+  const again = request(`${world.origin}/v1/sessions/${session.sessionId}`, { method: "DELETE", headers });
   const sent = await request(`${world.origin}/v1/sessions/${session.sessionId}/turns`, {
     method: "POST",
     headers,
@@ -383,6 +385,7 @@ test("a send while a delete removes the transcript is refused and the delete rem
 
   release.resolve();
   assert.equal((await deleting).status, 204);
+  assert.equal((await again).status, 204);
   await world.settle();
   assert.equal(host.holds("TurnOffer"), false);
   assert.equal((await world.fetch(world.owner, "GET", `/v1/sessions/${session.sessionId}`)).status, 404);
