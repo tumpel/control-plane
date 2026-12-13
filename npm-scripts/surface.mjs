@@ -20,6 +20,7 @@ const NOUNS = {
   HarnessCatalog: "harness",
   Releases: "release",
   Personas: "persona",
+  Crews: "crew",
   SecretSets: "secret-set",
   GitHubConnections: "github",
   Sessions: "session",
@@ -46,7 +47,6 @@ const NOUNS = {
   Triggers: "trigger",
   Arbiters: "arbiter",
   Rulings: "ruling",
-  Crews: "crew",
 };
 const VERBS = {
   Identity_listTenants: "tenants",
@@ -98,7 +98,6 @@ const DELIVERY_CHANNEL = "delivery channels, not tenant config; no MCP/CLI by ru
 const TOOLS_LATER = "tool management of #236: served from task 4, CLI in task 7";
 const RULE_LATER = "rulings of protocol#208: served from task 5";
 const RULINGS_LATER = "rulings of protocol#208: served from task 6";
-const CREWS_LATER = "crews of protocol#209: not served yet";
 
 const ALLOWLIST = {
   DeviceFlow_approve: BROWSER_ONLY,
@@ -147,11 +146,6 @@ const ALLOWLIST = {
   Rulings_get: RULINGS_LATER,
   Rulings_list: RULINGS_LATER,
   Rulings_recordOutcome: RULINGS_LATER,
-  Crews_create: CREWS_LATER,
-  Crews_delete: CREWS_LATER,
-  Crews_get: CREWS_LATER,
-  Crews_list: CREWS_LATER,
-  Crews_update: CREWS_LATER,
 };
 
 const CLI_ONLY = {
@@ -161,6 +155,26 @@ const CLI_ONLY = {
 };
 
 const MCP_ONLY = {
+  Crews_create: {
+    tool: "tumpel_crew_create",
+    reason: "the pinned CLI has no tumpel crew create yet; it leaves this list when the CLI ships the command",
+  },
+  Crews_list: {
+    tool: "tumpel_crew_list",
+    reason: "the pinned CLI has no tumpel crew list yet; it leaves this list when the CLI ships the command",
+  },
+  Crews_get: {
+    tool: "tumpel_crew_get",
+    reason: "the pinned CLI has no tumpel crew get yet; it leaves this list when the CLI ships the command",
+  },
+  Crews_update: {
+    tool: "tumpel_crew_update",
+    reason: "the pinned CLI has no tumpel crew update yet; it leaves this list when the CLI ships the command",
+  },
+  Crews_delete: {
+    tool: "tumpel_crew_delete",
+    reason: "the pinned CLI has no tumpel crew delete yet; it leaves this list when the CLI ships the command",
+  },
   Hosts_remove: {
     tool: "tumpel_host_remove",
     reason: "the pinned CLI has no tumpel host remove yet; it leaves this list when the CLI ships the command",

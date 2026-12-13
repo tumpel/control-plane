@@ -187,7 +187,7 @@ test("a setup refused beside a paused host and a host short of disk tells the pe
   assert.equal(started.status, 409, await started.clone().text());
   assert.match(
     ProblemSchema.parse(await started.json()).fix ?? "",
-    /^Resume a paused host, or lower the persona's boxDiskMib/,
+    /^Resume a paused host, or free disk on a host or enrol a host with more disk/,
   );
 });
 

@@ -80,6 +80,7 @@ import { handleClaudeSetups } from "./claude-setups";
 import { applyConfig, planConfig } from "./config-apply.ts";
 import { handleConnections } from "./connections.ts";
 import { handleConnectors } from "./connectors.ts";
+import { handleCrews } from "./crews.ts";
 import { randomToken, sameSecret } from "./crypto";
 import { tenantLimits, tenants } from "./db/central-schema.ts";
 import { centralDb } from "./db/client.ts";
@@ -835,6 +836,14 @@ const handlePersona = async (request: Request, url: URL, env: Env): Promise<Resp
     const { deleted } = await tenant.call("deletePersona", { tenantId: caller.tenantId, personaId });
     if (deleted.kind === "Deleted") return noContent();
     if (deleted.kind === "NotFound") return personaNotFound(personaId);
+    if (deleted.kind === "InCrew") {
+      return problem(409, {
+        code: "Conflict",
+        title: "Persona in use",
+        detail: `persona ${personaId} is still named by crew ${deleted.crews.join(", ")}`,
+        fix: "Take the persona out of those crews or delete them, then delete the persona again",
+      });
+    }
     return problem(409, {
       code: "Conflict",
       title: "Persona in use",
@@ -2112,6 +2121,7 @@ const routeRequest = async (request: Request, url: URL, env: Env): Promise<Respo
     (await handleArbiters(request, url, env, deviceCaller)) ??
     (await handleTriggers(request, url, env, deviceCaller)) ??
     (await handleWebhooks(request, url, env, deviceCaller)) ??
+    (await handleCrews(request, url, env, deviceCaller)) ??
     (await handleEvents(request, url, env, deviceCaller));
   if (sessions) return sessions;
   const prebuilds =

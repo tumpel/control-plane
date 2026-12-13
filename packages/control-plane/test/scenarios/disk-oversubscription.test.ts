@@ -33,7 +33,11 @@ for (const { protocolVersion, diskOversubscriptionPercent, placed } of CASES) {
       JSON.stringify({ diskOversubscriptionPercent }),
     );
     assert.equal(patched.status, 200, await patched.clone().text());
-    const personaId = await mcpPersona(world);
+    const listed = await world.fetch(world.owner, "GET", "/v1/personas");
+    assert.equal(listed.status, 200);
+    const [persona] = PersonaSchema.array().parse(await listed.json());
+    assert.ok(persona);
+    const { personaId } = persona;
     const sized = await world.fetch(
       world.owner,
       "PATCH",

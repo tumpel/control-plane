@@ -1,10 +1,11 @@
 import { type ArbiterCreateSchema, ArbiterSchema, type RequestCallerSchema } from "@tumpel/schemas";
 import { and, eq } from "drizzle-orm";
 import type { z } from "zod";
-import { durableDb, uniquely } from "./db/client.ts";
+import { durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { newId } from "./id.ts";
-import { TenantRecallWebhooks } from "./recall-webhooks.ts";
+import { TenantCrews } from "./tenant-crews.ts";
+import { uniquely } from "./unique-write.ts";
 
 export type Arbiter = z.infer<typeof ArbiterSchema>;
 type ArbiterWrite = z.infer<typeof ArbiterCreateSchema>;
@@ -18,7 +19,7 @@ export type ArbiterWritten =
 
 const { arbiters, personaSecretSets, secretSets, sessions } = tenantSchema;
 
-export abstract class TenantArbiters extends TenantRecallWebhooks {
+export abstract class TenantArbiters extends TenantCrews {
   protected listArbiters(tenantId: string): Arbiter[] {
     return durableDb(this.ctx.storage, tenantSchema)
       .select()

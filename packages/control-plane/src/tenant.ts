@@ -18,7 +18,7 @@ import { and, eq, getTableColumns, inArray, type SQL } from "drizzle-orm";
 import type { z } from "zod";
 import type { ConfigWrite } from "./configs.ts";
 import { tenantLimits, tenants } from "./db/central-schema.ts";
-import { centralDb, durableDb, uniquely, type Written } from "./db/client.ts";
+import { centralDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { migrateDurableObject } from "./durable-migrate";
 import { seal, unseal } from "./envelope.ts";
@@ -87,6 +87,7 @@ import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, sealContext } from "./tenant-sessions";
 import type { Trigger, TriggerRouteDelta } from "./tenant-triggers.ts";
 import { type DueResend, dueResends, pendingResend, takeResend } from "./turn-resend.ts";
+import { uniquely, type Written } from "./unique-write.ts";
 import { type SavedCounter, UsageMeter } from "./usage-meter.ts";
 import { webhookSenderName } from "./webhook-sender.ts";
 
@@ -134,7 +135,11 @@ export type SecretMemberRemoved =
   | { kind: "MemberNotFound" }
   | UnreadableSecretSet;
 
-export type PersonaDeleted = { kind: "Deleted" } | { kind: "NotFound" } | { kind: "InUse"; sessions: string[] };
+export type PersonaDeleted =
+  | { kind: "Deleted" }
+  | { kind: "NotFound" }
+  | { kind: "InUse"; sessions: string[] }
+  | { kind: "InCrew"; crews: string[] };
 
 type SecretMember = SecretSetWrite["secrets"][number];
 
@@ -581,6 +586,11 @@ export class Tenant extends TenantArbiters {
       written: this.patchPersonaFiles(tenantId, personaId, expectedFiles, files, now),
     }),
     deletePersona: async ({ tenantId, personaId }) => ({ deleted: await this.deletePersona(tenantId, personaId) }),
+    listCrews: ({ tenantId }) => ({ crews: this.listCrews(tenantId) }),
+    getCrew: ({ tenantId, crewId }) => ({ crew: this.getCrew(tenantId, crewId) }),
+    createCrew: ({ tenantId, crew, now }) => ({ written: this.writeCrew(tenantId, null, crew, now) }),
+    updateCrew: ({ tenantId, crewId, crew, now }) => ({ written: this.writeCrew(tenantId, crewId, crew, now) }),
+    deleteCrew: ({ tenantId, crewId }) => ({ deleted: this.deleteCrew(tenantId, crewId) }),
     open: ({ tenantId, now }) => {
       this.open(tenantId, now);
       return {};
@@ -1212,6 +1222,8 @@ export class Tenant extends TenantArbiters {
       .toArray()
       .map((row) => row.session_id);
     if (sessions.length > 0) return { kind: "InUse", sessions };
+    const crews = this.crewsHolding(personaId);
+    if (crews.length > 0) return { kind: "InCrew", crews };
     const deleted =
       sql.exec("DELETE FROM personas WHERE tenant_id = ? AND persona_id = ?", tenantId, personaId).rowsWritten > 0;
     if (!deleted) return { kind: "NotFound" };
