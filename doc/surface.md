@@ -4,7 +4,7 @@ Tenant operations have an MCP tool and a CLI command backed by the same REST han
 
 Naming: an operation `Group_op` is the tool `tumpel_<noun>_<verb>` and the command
 `tumpel <noun> <verb>`, where the verb is `op` in kebab-case and the noun comes from the group:
-Identity `(none)`, Devices `devices`, Members `member`, Invitations `invitation`, EnrolmentTokens `host`, Hosts `host`, HarnessCatalog `harness`, Releases `release`, Personas `persona`, Crews `crew`, SecretSets `secret-set`, GitHubConnections `github`, Sessions `session`, Turns `turn`, Transcripts `transcript`, Snapshots `snapshot`, Prebuilds `prebuild`, PrebuildTemplates `prebuild-template`, Connections `connection`, GitHubActionsConnections `github-actions`, CircleCIConnections `circleci`, CircleCIProjects `circleci project`, NamespaceConnections `namespace`, TenantConfigs `config`, OAuthGrants `oauth-grant`, ClaudeSetups `claude-setup`, OpenRouterConnections `openrouter`, MistralConnections `mistral`, Connectors `connector`, Events `events`, StaticConnectors `connector`, OAuthConnectors `connector`, Subscriptions `subscription`, Triggers `trigger`.
+Identity `(none)`, Devices `devices`, Members `member`, Invitations `invitation`, EnrolmentTokens `host`, Hosts `host`, HarnessCatalog `harness`, Releases `release`, Personas `persona`, Crews `crew`, SecretSets `secret-set`, GitHubConnections `github`, Sessions `session`, Turns `turn`, Transcripts `transcript`, Snapshots `snapshot`, Prebuilds `prebuild`, PrebuildTemplates `prebuild-template`, Connections `connection`, GitHubActionsConnections `github-actions`, CircleCIConnections `circleci`, CircleCIProjects `circleci project`, NamespaceConnections `namespace`, TenantConfigs `config`, OAuthGrants `oauth-grant`, ClaudeSetups `claude-setup`, OpenRouterConnections `openrouter`, MistralConnections `mistral`, Connectors `connector`, Events `events`, StaticConnectors `connector`, OAuthConnectors `connector`, Subscriptions `subscription`, Triggers `trigger`, Arbiters `arbiter`, Rulings `ruling`.
 `EnrolmentTokens_mint`, `_list` and `_revoke` take the verbs `mint-token`, `list-tokens` and `revoke-token`,
 `Turns_getFailure` and `Prebuilds_getFailure` the verb `failure`, `StaticConnectors_create` and `OAuthConnectors_create`
 the verbs `create-static` and `create-oauth`,
@@ -215,3 +215,12 @@ Allowlist: operations that are not tenant operations, with no tool or command:
 - `Tools_list`: tool management of #236: served from task 4, CLI in task 7.
 - `Tools_listVersions`: tool management of #236: served from task 4, CLI in task 7.
 - `Tools_patch`: tool management of #236: served from task 4, CLI in task 7.
+- `Arbiters_create`: arbiters of tumpel/protocol#208: served from tasks 3, 5 and 6, CLI in task 8.
+- `Arbiters_delete`: arbiters of tumpel/protocol#208: served from tasks 3, 5 and 6, CLI in task 8.
+- `Arbiters_get`: arbiters of tumpel/protocol#208: served from tasks 3, 5 and 6, CLI in task 8.
+- `Arbiters_list`: arbiters of tumpel/protocol#208: served from tasks 3, 5 and 6, CLI in task 8.
+- `Arbiters_rule`: arbiters of tumpel/protocol#208: served from tasks 3, 5 and 6, CLI in task 8.
+- `Arbiters_update`: arbiters of tumpel/protocol#208: served from tasks 3, 5 and 6, CLI in task 8.
+- `Rulings_get`: arbiters of tumpel/protocol#208: served from tasks 3, 5 and 6, CLI in task 8.
+- `Rulings_list`: arbiters of tumpel/protocol#208: served from tasks 3, 5 and 6, CLI in task 8.
+- `Rulings_recordOutcome`: arbiters of tumpel/protocol#208: served from tasks 3, 5 and 6, CLI in task 8.

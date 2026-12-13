@@ -1,0 +1,174 @@
+import type {
+  ArbiterChoiceSchema,
+  ArbiterProviderSchema,
+  ChoiceProbabilitySchema,
+  RulingCostSchema,
+} from "@tumpel/schemas";
+import { z } from "zod";
+import { type Fetch, parseJson } from "./github.ts";
+import { errorText } from "./openrouter-oauth.ts";
+
+export type ArbiterProvider = z.infer<typeof ArbiterProviderSchema>;
+type ArbiterChoice = z.infer<typeof ArbiterChoiceSchema>;
+type ChoiceProbability = z.infer<typeof ChoiceProbabilitySchema>;
+type RulingCost = z.infer<typeof RulingCostSchema>;
+
+export const SYSTEM_ONE_BASE: Record<ArbiterProvider, string> = {
+  TypeSafe: "https://api.typesafe.ai",
+  OpenRouter: "https://openrouter.ai/api",
+};
+
+const QUESTION = "ruling";
+const MICRO_USD_PER_CREDIT = 1_000_000;
+
+const ProbabilitySchema = z.number().min(0).max(1);
+
+const AnswerSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("choice"),
+    choice: z.string().min(1),
+    confidence: ProbabilitySchema,
+    probabilities: z.record(z.string(), ProbabilitySchema).optional(),
+  }),
+  z.object({ type: z.literal("refusal") }),
+]);
+
+const SystemOneResponseSchema = z.object({
+  id: z.string().optional(),
+  model: z.string().min(1),
+  provider: z.string().optional(),
+  answers: z.object({ [QUESTION]: AnswerSchema }),
+  annotations: z
+    .array(z.object({ type: z.literal("url_citation"), url_citation: z.object({ url: z.string() }) }))
+    .optional(),
+  usage: z.object({
+    input_tokens: z.int().min(0),
+    output_tokens: z.int().min(0),
+    cost: z.number().min(0).optional(),
+  }),
+});
+
+export type SystemOneCall = {
+  provider: ArbiterProvider;
+  model: string;
+  key: string;
+  question: string;
+  state: string;
+  choices: ArbiterChoice[];
+};
+
+export type SystemOneRuling = {
+  model: string;
+  pick: string;
+  confidence: number;
+  probabilities: ChoiceProbability[];
+  inputTokens: number;
+  outputTokens: number;
+  cost: RulingCost;
+  answer: unknown;
+};
+
+export type SystemOneResult =
+  | { kind: "Ruled"; ruling: SystemOneRuling }
+  | { kind: "Declined"; detail: string; fix: string }
+  | { kind: "ProviderFailed"; detail: string; fix: string };
+
+const failed = (error: unknown): Error => (error instanceof Error ? error : new Error(String(error)));
+
+export const askSystemOne = async (
+  fetcher: Fetch,
+  call: SystemOneCall,
+  timeoutSeconds: number,
+): Promise<SystemOneResult> => {
+  const url = `${SYSTEM_ONE_BASE[call.provider]}/v1/systemone`;
+  const asked = `${call.provider} model ${call.model}`;
+  const response = await fetcher(url, {
+    method: "POST",
+    headers: { authorization: `Bearer ${call.key}`, "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify({
+      model: call.model,
+      state: call.state,
+      questions: {
+        [QUESTION]: {
+          type: "choice",
+          instructions: call.question,
+          criteria: Object.fromEntries(call.choices.map((choice) => [choice.key, choice.description])),
+        },
+      },
+    }),
+    signal: AbortSignal.timeout(timeoutSeconds * 1000),
+  }).catch(failed);
+  if (response instanceof Error) {
+    return {
+      kind: "ProviderFailed",
+      detail: `${asked} did not answer POST ${url} within ${timeoutSeconds} s: ${response.message}`,
+      fix: `ask again once ${call.provider} answers; arbiterCallSeconds in TUMPEL_SETTINGS bounds the call`,
+    };
+  }
+  const text = await response.text().catch(failed);
+  if (text instanceof Error) {
+    return {
+      kind: "ProviderFailed",
+      detail: `${asked} answered POST ${url} with ${response.status} but its body did not arrive within ${timeoutSeconds} s: ${text.message}`,
+      fix: `ask again once ${call.provider} answers; arbiterCallSeconds in TUMPEL_SETTINGS bounds the call`,
+    };
+  }
+  if (response.status === 402) {
+    return {
+      kind: "ProviderFailed",
+      detail: `${asked} answered 402: ${errorText(text)}`,
+      fix: `add credits to the ${call.provider} account that owns the arbiter's key, then ask again`,
+    };
+  }
+  if (!response.ok) {
+    return {
+      kind: "ProviderFailed",
+      detail: `${asked} answered ${response.status}: ${errorText(text)}`,
+      fix: `fix what ${call.provider}'s message names, such as the arbiter's model, its key or the choices, then ask again`,
+    };
+  }
+  const json = parseJson(text);
+  const parsed = SystemOneResponseSchema.safeParse(json);
+  if (!parsed.success) {
+    return {
+      kind: "ProviderFailed",
+      detail: `${asked} answered with no valid System One choice answer: ${parsed.error.issues.map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`).join("; ")}`,
+      fix: `check that ${call.model} is a System One decision model at ${call.provider}, then ask again`,
+    };
+  }
+  const { model, answers, usage } = parsed.data;
+  const answer = answers[QUESTION];
+  if (answer.type === "refusal") {
+    return {
+      kind: "Declined",
+      detail: `${call.provider} model ${model} declined to answer the question`,
+      fix: "reword the question or the state, or decide without the arbiter",
+    };
+  }
+  const keys = new Set(call.choices.map((choice) => choice.key));
+  const probabilities = Object.entries(answer.probabilities ?? {}).map(([key, probability]) => ({ key, probability }));
+  const outside = [answer.choice, ...probabilities.map((entry) => entry.key)].filter((key) => !keys.has(key));
+  if (outside.length > 0) {
+    return {
+      kind: "ProviderFailed",
+      detail: `${call.provider} model ${model} answered with ${outside.map((key) => JSON.stringify(key)).join(", ")}, outside the keys sent: ${[...keys].join(", ")}`,
+      fix: `ask again, or pick another model for the arbiter if ${model} keeps answering outside the choices`,
+    };
+  }
+  return {
+    kind: "Ruled",
+    ruling: {
+      model,
+      pick: answer.choice,
+      confidence: answer.confidence,
+      probabilities,
+      inputTokens: usage.input_tokens,
+      outputTokens: usage.output_tokens,
+      cost:
+        usage.cost === undefined
+          ? { costBasis: "NotReported" }
+          : { costBasis: "Billed", costMicroUsd: Math.round(usage.cost * MICRO_USD_PER_CREDIT) },
+      answer: json,
+    },
+  };
+};
