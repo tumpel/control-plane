@@ -20,6 +20,7 @@ const NOUNS = {
   HarnessCatalog: "harness",
   Releases: "release",
   Personas: "persona",
+  Crews: "crew",
   SecretSets: "secret-set",
   GitHubConnections: "github",
   Sessions: "session",
@@ -37,12 +38,15 @@ const NOUNS = {
   OAuthGrants: "oauth-grant",
   ClaudeSetups: "claude-setup",
   OpenRouterConnections: "openrouter",
+  MistralConnections: "mistral",
   Connectors: "connector",
   Events: "events",
   StaticConnectors: "connector",
   OAuthConnectors: "connector",
   Subscriptions: "subscription",
   Triggers: "trigger",
+  Arbiters: "arbiter",
+  Rulings: "ruling",
 };
 const VERBS = {
   Identity_listTenants: "tenants",
@@ -92,7 +96,8 @@ const DEVICE_WIRE = "device-code wire the CLI signs in with before it holds a to
 const RELEASE_DOWNLOAD = "release download the installer and the supervisor fetch without sign-in";
 const DELIVERY_CHANNEL = "delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19";
 const TOOLS_LATER = "tool management of #236: served from task 4, CLI in task 7";
-const MISTRAL_LATER = "Mistral sign-in of #213: served with MCP tools from task 5, CLI in task 8";
+const RULE_LATER = "rulings of protocol#208: served from task 5";
+const RULINGS_LATER = "rulings of protocol#208: served from task 6";
 
 const ALLOWLIST = {
   DeviceFlow_approve: BROWSER_ONLY,
@@ -137,8 +142,10 @@ const ALLOWLIST = {
   Tools_list: TOOLS_LATER,
   Tools_listVersions: TOOLS_LATER,
   Tools_patch: TOOLS_LATER,
-  MistralConnections_getSignIn: MISTRAL_LATER,
-  MistralConnections_signIn: MISTRAL_LATER,
+  Arbiters_rule: RULE_LATER,
+  Rulings_get: RULINGS_LATER,
+  Rulings_list: RULINGS_LATER,
+  Rulings_recordOutcome: RULINGS_LATER,
 };
 
 const CLI_ONLY = {
@@ -148,6 +155,26 @@ const CLI_ONLY = {
 };
 
 const MCP_ONLY = {
+  Crews_create: {
+    tool: "tumpel_crew_create",
+    reason: "the pinned CLI has no tumpel crew create yet; it leaves this list when the CLI ships the command",
+  },
+  Crews_list: {
+    tool: "tumpel_crew_list",
+    reason: "the pinned CLI has no tumpel crew list yet; it leaves this list when the CLI ships the command",
+  },
+  Crews_get: {
+    tool: "tumpel_crew_get",
+    reason: "the pinned CLI has no tumpel crew get yet; it leaves this list when the CLI ships the command",
+  },
+  Crews_update: {
+    tool: "tumpel_crew_update",
+    reason: "the pinned CLI has no tumpel crew update yet; it leaves this list when the CLI ships the command",
+  },
+  Crews_delete: {
+    tool: "tumpel_crew_delete",
+    reason: "the pinned CLI has no tumpel crew delete yet; it leaves this list when the CLI ships the command",
+  },
   Hosts_remove: {
     tool: "tumpel_host_remove",
     reason: "the pinned CLI has no tumpel host remove yet; it leaves this list when the CLI ships the command",
@@ -159,6 +186,42 @@ const MCP_ONLY = {
   Personas_listMetadata: {
     tool: "tumpel_persona_list",
     reason: "MCP lists persona and file metadata through GET /v2/personas; the pinned CLI keeps the full v1 list",
+  },
+  Triggers_pause: {
+    tool: "tumpel_trigger_pause",
+    reason: "the pinned CLI has no tumpel trigger pause yet; it leaves this list when the CLI ships the command",
+  },
+  Triggers_resume: {
+    tool: "tumpel_trigger_resume",
+    reason: "the pinned CLI has no tumpel trigger resume yet; it leaves this list when the CLI ships the command",
+  },
+  MistralConnections_signIn: {
+    tool: "tumpel_mistral_sign_in",
+    reason: "the pinned CLI has no tumpel mistral sign-in yet; it leaves this list when the CLI ships the command",
+  },
+  Arbiters_create: {
+    tool: "tumpel_arbiter_create",
+    reason: "the pinned CLI has no tumpel arbiter create yet; it leaves this list when the CLI ships the command",
+  },
+  Arbiters_list: {
+    tool: "tumpel_arbiter_list",
+    reason: "the pinned CLI has no tumpel arbiter list yet; it leaves this list when the CLI ships the command",
+  },
+  Arbiters_get: {
+    tool: "tumpel_arbiter_get",
+    reason: "the pinned CLI has no tumpel arbiter get yet; it leaves this list when the CLI ships the command",
+  },
+  Arbiters_update: {
+    tool: "tumpel_arbiter_update",
+    reason: "the pinned CLI has no tumpel arbiter update yet; it leaves this list when the CLI ships the command",
+  },
+  Arbiters_delete: {
+    tool: "tumpel_arbiter_delete",
+    reason: "the pinned CLI has no tumpel arbiter delete yet; it leaves this list when the CLI ships the command",
+  },
+  MistralConnections_getSignIn: {
+    tool: "tumpel_mistral_get_sign_in",
+    reason: "the pinned CLI has no tumpel mistral get-sign-in yet; it leaves this list when the CLI ships the command",
   },
 };
 

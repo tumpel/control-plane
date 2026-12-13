@@ -1,0 +1,134 @@
+import { CrewSchema } from "@tumpel/schemas";
+import { and, asc, eq, or } from "drizzle-orm";
+import type { z } from "zod";
+import { durableDb } from "./db/client.ts";
+import * as tenantSchema from "./db/tenant-schema.ts";
+import { newId } from "./id.ts";
+import { TenantRecallWebhooks } from "./recall-webhooks.ts";
+import type { TenantInput, TenantResult } from "./tenant-api.ts";
+import { uniquely } from "./unique-write.ts";
+
+type Crew = z.infer<typeof CrewSchema>;
+type CrewWrite = TenantInput<"createCrew">["crew"];
+type CrewWritten = TenantResult<"createCrew">["written"];
+type CrewRow = typeof tenantSchema.crews.$inferSelect;
+type CrewMemberRow = typeof tenantSchema.crewMembers.$inferSelect;
+
+const { crews, crewMembers, personas } = tenantSchema;
+
+const toCrew = (row: CrewRow, members: CrewMemberRow[]): Crew =>
+  CrewSchema.parse({
+    crewId: row.crewId,
+    tenantId: row.tenantId,
+    name: row.name,
+    foremanPersonaId: row.foremanPersonaId,
+    members: members.map(({ personaId, model, description }) => ({ personaId, model, description })),
+    picker: { kind: "Foreman" },
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  });
+
+export abstract class TenantCrews extends TenantRecallWebhooks {
+  protected listCrews(tenantId: string): Crew[] {
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const members = db
+      .select({ member: crewMembers })
+      .from(crewMembers)
+      .innerJoin(crews, eq(crews.crewId, crewMembers.crewId))
+      .where(eq(crews.tenantId, tenantId))
+      .orderBy(asc(crewMembers.position))
+      .all()
+      .map(({ member }) => member);
+    return db
+      .select()
+      .from(crews)
+      .where(eq(crews.tenantId, tenantId))
+      .orderBy(asc(crews.createdAt), asc(crews.crewId))
+      .all()
+      .map((row) =>
+        toCrew(
+          row,
+          members.filter(({ crewId }) => crewId === row.crewId),
+        ),
+      );
+  }
+
+  protected getCrew(tenantId: string, crewId: string): Crew | null {
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const row = db
+      .select()
+      .from(crews)
+      .where(and(eq(crews.tenantId, tenantId), eq(crews.crewId, crewId)))
+      .get();
+    if (row === undefined) return null;
+    const members = db
+      .select()
+      .from(crewMembers)
+      .where(eq(crewMembers.crewId, crewId))
+      .orderBy(asc(crewMembers.position))
+      .all();
+    return toCrew(row, members);
+  }
+
+  protected writeCrew(tenantId: string, crewId: string | null, crew: CrewWrite, now: number): CrewWritten {
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const written = uniquely(() =>
+      this.ctx.storage.transactionSync((): CrewWritten => {
+        const named = new Set([crew.foremanPersonaId, ...crew.members.map(({ personaId }) => personaId)]);
+        const missing = [...named].find(
+          (personaId) =>
+            db
+              .select({ personaId: personas.personaId })
+              .from(personas)
+              .where(and(eq(personas.tenantId, tenantId), eq(personas.personaId, personaId)))
+              .get() === undefined,
+        );
+        if (missing !== undefined) return { kind: "PersonaNotFound", personaId: missing };
+        const id = crewId ?? newId();
+        const fields = { name: crew.name, foremanPersonaId: crew.foremanPersonaId, updatedAt: now };
+        if (crewId === null) {
+          db.insert(crews)
+            .values({ crewId: id, tenantId, createdAt: now, ...fields })
+            .run();
+        } else {
+          const updated = db
+            .update(crews)
+            .set(fields)
+            .where(and(eq(crews.tenantId, tenantId), eq(crews.crewId, id)))
+            .returning({ crewId: crews.crewId })
+            .get();
+          if (updated === undefined) return { kind: "NotFound" };
+          db.delete(crewMembers).where(eq(crewMembers.crewId, id)).run();
+        }
+        crew.members.forEach(({ personaId, model, description }, position) => {
+          db.insert(crewMembers).values({ crewId: id, personaId, model, description, position }).run();
+        });
+        const read = this.getCrew(tenantId, id);
+        if (read === null) throw new Error(`crew ${id} was written and then not found`);
+        return { kind: "Written", crew: read };
+      }),
+    );
+    return written.ok ? written.value : { kind: "Conflict", constraint: written.constraint };
+  }
+
+  protected deleteCrew(tenantId: string, crewId: string): boolean {
+    return (
+      durableDb(this.ctx.storage, tenantSchema)
+        .delete(crews)
+        .where(and(eq(crews.tenantId, tenantId), eq(crews.crewId, crewId)))
+        .returning({ crewId: crews.crewId })
+        .get() !== undefined
+    );
+  }
+
+  protected crewsHolding(personaId: string): string[] {
+    return durableDb(this.ctx.storage, tenantSchema)
+      .selectDistinct({ name: crews.name })
+      .from(crews)
+      .leftJoin(crewMembers, eq(crewMembers.crewId, crews.crewId))
+      .where(or(eq(crews.foremanPersonaId, personaId), eq(crewMembers.personaId, personaId)))
+      .orderBy(asc(crews.name))
+      .all()
+      .map(({ name }) => name);
+  }
+}

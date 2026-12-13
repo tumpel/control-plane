@@ -174,8 +174,15 @@ export class Storage {
   private readonly values: Map<string, unknown>;
   alarmAt: number | null;
 
-  constructor(copy?: StorageCopy) {
-    this.sql = new SqlStorage(copy === undefined ? new DatabaseSync(":memory:") : copiedDatabase(copy.sql));
+  constructor(seed?: StorageCopy | DatabaseSync) {
+    const copy = seed instanceof DatabaseSync ? undefined : seed;
+    this.sql = new SqlStorage(
+      seed instanceof DatabaseSync
+        ? seed
+        : copy === undefined
+          ? new DatabaseSync(":memory:")
+          : copiedDatabase(copy.sql),
+    );
     this.values = new Map(copy?.values);
     this.alarmAt = copy?.alarmAt ?? null;
   }
@@ -548,7 +555,10 @@ export class Namespace<T extends object> {
             property === "fetch" && !(given[0] instanceof Request)
               ? [new Request(String(given[0]), given[1] as RequestInit | undefined)]
               : given;
-          const operation = property === "handle" ? (args[0] as { operation?: string }).operation : undefined;
+          const operation =
+            property === "handle" || property === "handleForTenant"
+              ? (args[0] as { operation?: string }).operation
+              : undefined;
           const held = operation === undefined ? undefined : holds.get(operation);
           if (operation !== undefined && held !== undefined) {
             holds.delete(operation);

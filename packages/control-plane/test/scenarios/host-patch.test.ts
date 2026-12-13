@@ -4,7 +4,7 @@ import { HostSchema, ProblemSchema } from "@tumpel/schemas";
 import { newId } from "../../src/id.ts";
 import { UNMETERED, World } from "./harness/world.ts";
 
-test("a host patch changes name and both percentages, keeps an explicit 0 and refuses null, out of range, unknown keys, gone, revoked and raced hosts", async (t) => {
+test("a host patch changes name, both percentages and placement, keeps an explicit 0 and refuses null, out of range, unknown keys, gone, revoked and raced hosts", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
   const { hostId } = await world.enrol(world.owner, "before");
@@ -30,6 +30,18 @@ test("a host patch changes name and both percentages, keeps an explicit 0 and re
   assert.equal((await patch(hostId, { memoryOversubscriptionPercent: 0 })).status, 200);
   assert.deepEqual(await read(), ["after", 0, 300]);
   assert.equal((await patch(hostId, { diskOversubscriptionPercent: 0 })).status, 200);
+  assert.deepEqual(await read(), ["after", 0, 0]);
+
+  const placement = async () =>
+    HostSchema.parse(await (await world.fetch(world.owner, "GET", `/v1/hosts/${hostId}`)).json()).placement;
+  assert.equal(await placement(), "Open");
+  const paused = await patch(hostId, { placement: "Paused" });
+  assert.equal(paused.status, 200);
+  assert.equal(HostSchema.parse(await paused.json()).placement, "Paused");
+  assert.equal(await placement(), "Paused");
+  assert.equal((await patch(hostId, { placement: "Draining" })).status, 400);
+  assert.equal((await patch(hostId, { placement: "Open" })).status, 200);
+  assert.equal(await placement(), "Open");
   assert.deepEqual(await read(), ["after", 0, 0]);
 
   assert.equal((await patch(hostId, { name: null })).status, 400);

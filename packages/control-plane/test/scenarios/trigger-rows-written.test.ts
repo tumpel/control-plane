@@ -5,7 +5,7 @@ import { World } from "./harness/world.ts";
 
 const CONDITION_VALUES = 4;
 
-test("an Owner's untargeted trigger reads back without a target, its create writes 3 + 2v rows in each store, and its reads write none", async (t) => {
+test("an Owner's untargeted trigger reads back without a target, its create writes 5 + 2v rows in the tenant and 3 + 2v centrally, and its reads write none", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
@@ -38,7 +38,7 @@ test("an Owner's untargeted trigger reads back without a target, its create writ
   );
   assert.equal(created.status, 200, await created.clone().text());
   const trigger = TriggerSchema.parse(await created.json());
-  assert.equal(world.tenantRowsWritten() - tenantBefore, 3 + 2 * CONDITION_VALUES);
+  assert.equal(world.tenantRowsWritten() - tenantBefore, 5 + 2 * CONDITION_VALUES);
   assert.equal(world.db.sql.rowsWritten - centralBefore, 3 + 2 * CONDITION_VALUES);
   assert.equal(trigger.sessionId, undefined);
 

@@ -44,6 +44,7 @@
     "GITHUB_API_ORIGIN": "https://api.github.com",
     "GITHUB_WEB_ORIGIN": "https://github.com",
     "OPENROUTER_ORIGIN": "https://openrouter.ai",
+    "MISTRAL_CONSOLE_ORIGIN": "https://console.mistral.ai",
     "TUMPEL_LIMITS": {
       "defaultTier": "Configured",
       "freeTenantsPerAccount": 1,
@@ -66,6 +67,8 @@
     "TUMPEL_SETTINGS": {
       "dispatchGrantTtlSeconds": 300,
       "snapshotDeadlineSeconds": 900,
+      "sessionArchiveDelaySeconds": 43200,
+      "arbiterCallSeconds": 30,
       "turnOfferTtlSeconds": 60,
       "turnImageFetchBudgetSeconds": 900,
       "turnTotalBudgetSeconds": 14400,
@@ -145,6 +148,7 @@
         "GITHUB_API_ORIGIN": "https://api.github.com",
         "GITHUB_WEB_ORIGIN": "https://github.com",
         "OPENROUTER_ORIGIN": "https://openrouter.ai",
+        "MISTRAL_CONSOLE_ORIGIN": "https://console.mistral.ai",
         "TUMPEL_LIMITS": {
           "defaultTier": "Configured",
           "freeTenantsPerAccount": 1,
@@ -167,6 +171,8 @@
         "TUMPEL_SETTINGS": {
           "dispatchGrantTtlSeconds": 300,
           "snapshotDeadlineSeconds": 900,
+          "sessionArchiveDelaySeconds": 43200,
+          "arbiterCallSeconds": 30,
           "turnOfferTtlSeconds": 60,
           "turnImageFetchBudgetSeconds": 900,
           "turnTotalBudgetSeconds": 14400,

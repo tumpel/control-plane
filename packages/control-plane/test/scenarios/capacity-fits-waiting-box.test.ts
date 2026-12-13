@@ -11,10 +11,19 @@ test("after the floor clears, capacity fires only when a waiting box size fits, 
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
-  const personaId = await mcpPersona(world);
-  const { secretSetId } = PersonaSchema.parse(
-    await (await world.fetch(world.owner, "GET", `/v1/personas/${personaId}`)).json(),
+  const listed = await world.fetch(world.owner, "GET", "/v1/personas");
+  assert.equal(listed.status, 200);
+  const [defaultPersona] = PersonaSchema.array().parse(await listed.json());
+  assert.ok(defaultPersona);
+  const { personaId } = defaultPersona;
+  const sized = await world.fetch(
+    world.owner,
+    "PATCH",
+    `/v1/personas/${personaId}`,
+    JSON.stringify({ tumpelMcp: true, boxDiskMib: 32_768 }),
   );
+  assert.equal(sized.status, 200, await sized.clone().text());
+  const { secretSetId } = PersonaSchema.parse(await sized.json());
   const persona = async (name: string, boxMemoryMib: number, boxDiskMib: number): Promise<string> => {
     const created = await world.fetch(
       world.owner,
@@ -238,4 +247,58 @@ test("a stranded send's wait is released when its host returns full with the box
   const offer = back.takeOffer();
   assert.equal(offer.sessionId, crew.session.sessionId);
   assert.equal(offer.boxId, crew.offer.boxId);
+});
+
+test("room on a paused host wakes the wait for a warm box on it and leaves the wait for a new box in place", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const personaId = await mcpPersona(world);
+  const cold = await startBox(world, host, personaId, "wait for a new box", "Auto", ["crew:new"]);
+  await host.finishes(cold.offer);
+  await host.dropsIdleBox(cold.offer);
+  const warm = await startBox(world, host, personaId, "keep a warm box", "Warm", ["crew:warm"]);
+  await host.finishes(warm.offer);
+  const subscribed = async (crew: string) => {
+    const foreman = await startBox(world, host, personaId, `plan ${crew}`, "Warm");
+    await host.finishes(foreman.offer);
+    const subscription = await world.subscribe(foreman.session, {
+      prompt: "Continue the work",
+      goal: "Land the work",
+      events: ["CapacityAvailable"],
+      crewTags: [crew],
+    });
+    return { foreman, subscription };
+  };
+  const forNew = await subscribed("crew:new");
+  const forWarm = await subscribed("crew:warm");
+  host.report({ memoryAvailableMib: UNDER_FLOOR });
+  await world.settle();
+  for (const sessionId of [cold.session.sessionId, warm.session.sessionId]) {
+    const refused = await world.fetch(
+      world.owner,
+      "POST",
+      `/v1/sessions/${sessionId}/turns`,
+      JSON.stringify({ prompt: "build more work" }),
+    );
+    assert.equal(refused.status, 409, await refused.clone().text());
+  }
+  const paused = await world.fetch(world.owner, "PATCH", `/v1/hosts/${host.hostId}`, '{"placement":"Paused"}');
+  assert.equal(paused.status, 200, await paused.clone().text());
+  const sql = world.tenantSql();
+  const waits = () =>
+    sql
+      .exec<{ subscription_id: string }>("SELECT subscription_id FROM subscription_room_waits ORDER BY subscription_id")
+      .toArray()
+      .map((row) => row.subscription_id);
+  assert.deepEqual(waits(), [forNew.subscription.subscriptionId, forWarm.subscription.subscriptionId].sort());
+
+  host.report({ memoryAvailableMib: DEFAULT_USAGE.memoryAvailableMib });
+  await world.settle();
+
+  assert.deepEqual(waits(), [forNew.subscription.subscriptionId]);
+  const capacity = host.takeOffer();
+  assert.equal(capacity.sessionId, forWarm.foreman.session.sessionId);
+  assert.match(capacity.prompt, /"event":"CapacityAvailable"/);
+  assert.equal(host.holds("TurnOffer"), false);
 });

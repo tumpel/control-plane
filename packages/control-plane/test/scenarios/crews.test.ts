@@ -1,0 +1,158 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { CrewSchema, PersonaSchema, ProblemSchema } from "@tumpel/schemas";
+import { TENANT_ID, World } from "./harness/world.ts";
+
+test("a crew is created, read, listed, replaced and deleted with its members in order, and refuses a repeated pair, an unknown persona, an arbiter and a taken name without writing", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const [foreman] = PersonaSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/personas")).json());
+  assert.ok(foreman);
+  const made = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/personas",
+    JSON.stringify({ name: "builder", harness: "ClaudeCode", secretSetId: foreman.secretSetId, connectorIds: [] }),
+  );
+  assert.equal(made.status, 200, await made.clone().text());
+  const builder = PersonaSchema.parse(await made.json()).personaId;
+  const opus = { personaId: builder, model: "claude-opus-5-5", description: "First builds of a feature" };
+  const sonnet = { personaId: builder, model: "claude-sonnet-5-5", description: "Small follow-up fixes" };
+  const sql = world.tenantStorage(TENANT_ID).sql;
+  const memberRows = () => Number(sql.exec("SELECT count(*) AS n FROM crew_members").one().n);
+
+  const written = world.rowsWritten(world.owner);
+  const created = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/crews",
+    JSON.stringify({
+      name: "web",
+      foremanPersonaId: foreman.personaId,
+      members: [opus, sonnet],
+      picker: { kind: "Foreman" },
+    }),
+  );
+  assert.equal(created.status, 200, await created.clone().text());
+  assert.equal(world.rowsWritten(world.owner) - written, 11);
+  const crew = CrewSchema.parse(await created.json());
+  assert.deepEqual(crew.members, [opus, sonnet]);
+  assert.deepEqual(crew.picker, { kind: "Foreman" });
+  const path = `/v1/crews/${crew.crewId}`;
+  assert.deepEqual(CrewSchema.parse(await (await world.fetch(world.owner, "GET", path)).json()), crew);
+  assert.deepEqual(CrewSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/crews")).json()), [crew]);
+
+  const replaced = await world.fetch(
+    world.owner,
+    "PUT",
+    path,
+    JSON.stringify({ name: "frontend", foremanPersonaId: builder, members: [sonnet], picker: { kind: "Foreman" } }),
+  );
+  assert.equal(replaced.status, 200, await replaced.clone().text());
+  const read = CrewSchema.parse(await (await world.fetch(world.owner, "GET", path)).json());
+  assert.equal(read.name, "frontend");
+  assert.equal(read.foremanPersonaId, builder);
+  assert.deepEqual(read.members, [sonnet]);
+
+  const refusals: [string, string, object, number, string, string][] = [
+    ["POST", "/v1/crews", { name: "twice", members: [opus, sonnet, opus] }, 400, "InvalidRequest", "claude-opus-5-5"],
+    ["PUT", path, { name: "frontend", members: [sonnet, sonnet] }, 400, "InvalidRequest", "claude-sonnet-5-5"],
+    [
+      "POST",
+      "/v1/crews",
+      { name: "ghost", members: [{ ...opus, personaId: "prs-missing" }] },
+      404,
+      "NotFound",
+      "prs-missing",
+    ],
+    ["POST", "/v1/crews", { name: "frontend", members: [opus] }, 409, "Conflict", "frontend"],
+    ["PUT", "/v1/crews/crw-missing", { name: "frontend", members: [opus] }, 404, "NotFound", "crw-missing"],
+  ];
+  for (const [method, target, body, status, code, named] of refusals) {
+    const refused = await world.fetch(
+      world.owner,
+      method,
+      target,
+      JSON.stringify({ foremanPersonaId: foreman.personaId, picker: { kind: "Foreman" }, ...body }),
+    );
+    assert.equal(refused.status, status, await refused.clone().text());
+    const problem = ProblemSchema.parse(await refused.json());
+    assert.equal(problem.code, code);
+    assert.match(problem.detail, new RegExp(named));
+  }
+  const arbiter = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/crews",
+    JSON.stringify({
+      name: "ruled",
+      foremanPersonaId: builder,
+      members: [opus],
+      picker: { kind: "Arbiter", arbiterId: "arb-1" },
+    }),
+  );
+  assert.equal(arbiter.status, 404, await arbiter.clone().text());
+  assert.match(ProblemSchema.parse(await arbiter.json()).detail, /arb-1/);
+  assert.equal(memberRows(), 1);
+  assert.deepEqual(CrewSchema.parse(await (await world.fetch(world.owner, "GET", path)).json()), read);
+
+  const deleted = await world.fetch(world.owner, "DELETE", path);
+  assert.equal(deleted.status, 204, await deleted.clone().text());
+  assert.equal((await world.fetch(world.owner, "GET", path)).status, 404);
+  assert.equal(memberRows(), 0);
+});
+
+test("deleting a persona a crew names as member or foreman is refused Conflict naming the crews, and succeeds once the crews are gone", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const [existing] = PersonaSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/personas")).json());
+  assert.ok(existing);
+  const persona = async (name: string) => {
+    const made = await world.fetch(
+      world.owner,
+      "POST",
+      "/v1/personas",
+      JSON.stringify({ name, harness: "ClaudeCode", secretSetId: existing.secretSetId, connectorIds: [] }),
+    );
+    assert.equal(made.status, 200, await made.clone().text());
+    return PersonaSchema.parse(await made.json()).personaId;
+  };
+  const tester = await persona("tester");
+  const lead = await persona("lead");
+  const crew = async (name: string, foremanPersonaId: string) => {
+    const created = await world.fetch(
+      world.owner,
+      "POST",
+      "/v1/crews",
+      JSON.stringify({
+        name,
+        foremanPersonaId,
+        members: [{ personaId: tester, model: "claude-haiku-5-5", description: "One-shot test runs" }],
+        picker: { kind: "Foreman" },
+      }),
+    );
+    assert.equal(created.status, 200, await created.clone().text());
+    return CrewSchema.parse(await created.json()).crewId;
+  };
+  const web = await crew("web", lead);
+  const api = await crew("api", existing.personaId);
+
+  for (const [personaId, named] of [
+    [tester, "crew api, web"],
+    [lead, "crew web"],
+  ] as const) {
+    const refused = await world.fetch(world.owner, "DELETE", `/v1/personas/${personaId}`);
+    assert.equal(refused.status, 409, await refused.clone().text());
+    const problem = ProblemSchema.parse(await refused.json());
+    assert.equal(problem.code, "Conflict");
+    assert.match(problem.detail, new RegExp(named));
+  }
+
+  for (const crewId of [web, api]) {
+    assert.equal((await world.fetch(world.owner, "DELETE", `/v1/crews/${crewId}`)).status, 204);
+  }
+  for (const personaId of [tester, lead]) {
+    const deleted = await world.fetch(world.owner, "DELETE", `/v1/personas/${personaId}`);
+    assert.equal(deleted.status, 204, await deleted.clone().text());
+  }
+});

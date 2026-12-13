@@ -110,9 +110,14 @@ const start = async (request: Request, url: URL, env: Env, caller: Caller): Prom
     title: "No host online",
     detail:
       refused.length === 0
-        ? "your tenant has no hosts"
+        ? harness === "Antigravity"
+          ? "no host of your tenant supports Antigravity"
+          : "your tenant has no hosts"
         : `no host of your tenant can run the setup box: ${refused.map(why).join(", ")}`,
-    fix: placeableFix(refused, "Setup", START_AGAIN),
+    fix:
+      refused.length === 0 && harness === "Antigravity"
+        ? "Update the supervisor on a host, then start the Antigravity sign-in again"
+        : placeableFix(refused, "Setup", START_AGAIN),
   });
 };
 

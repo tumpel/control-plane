@@ -2,7 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BoxDiskLimit, BoxMemoryLimit } from "@tumpel/schemas";
 import type { HostRecord as Host } from "../src/host-record.ts";
-import { type ImageAvailability, type Placement, placeSession, type ReportedHostUsage } from "../src/placement.ts";
+import {
+  type ImageAvailability,
+  neverPlaceable,
+  type Placement,
+  placeSession,
+  type ReportedHostUsage,
+} from "../src/placement.ts";
 
 const HOST: Host = {
   hostId: "host-base",
@@ -25,7 +31,7 @@ const HOST: Host = {
 
 const AMD64_IMAGES: ImageAvailability = { harness: "ClaudeCode", harnessVersion: "2.0.0", architectures: ["Amd64"] };
 
-const BOX = { boxMemoryMib: BoxMemoryLimit.DefaultMib, boxDiskMib: BoxDiskLimit.DefaultMib };
+const BOX = { boxMemoryMib: BoxMemoryLimit.DefaultMib, boxDiskMib: 32_768 };
 
 const EMPTY = {
   tenantId: "tenant-placement",
@@ -241,6 +247,27 @@ test("free box memory on any host wins over evicting an Auto box", () => {
   ];
   const placement = placeSession(hosts, usages, AMD64_IMAGES, () => BOX, [heldBox("old", "held", true, 1)]);
   assert.deepEqual(placement.kind === "Placed" && [placement.host.name, placement.evict], ["spare", []]);
+});
+
+test("a paused host is never a candidate, not even to evict its own Auto box, yet it still counts as a host the box fits", () => {
+  const paused: Host = { ...HOST, hostId: "paused", name: "paused", placement: "Paused" };
+  const busy: Host = { ...HOST, hostId: "busy", name: "busy", placement: "Open" };
+  const idle = usageOf("paused");
+  const loaded = usageOf("busy", { loadAverage: 3.9, memoryHeldMib: 8192 });
+  assert.equal(placed(placeSession([paused, busy], [idle, loaded], AMD64_IMAGES, () => BOX, [])), "busy");
+
+  assert.deepEqual(reasons(placeSession([paused], [idle], AMD64_IMAGES, () => BOX, [])), [["paused", "Paused"]]);
+  const full = usageOf("paused", { memoryBudgetMib: ONE_BOX, memoryHeldMib: ONE_BOX });
+  const evictable = [heldBox("old", "paused", true, 1)];
+  assert.deepEqual(reasons(placeSession([paused], [full], AMD64_IMAGES, () => BOX, evictable)), [["paused", "Paused"]]);
+  assert.deepEqual(
+    reasons(
+      placeSession([{ ...paused, state: "Offline" }], [{ ...idle, present: false }], AMD64_IMAGES, () => BOX, []),
+    ),
+    [["paused", "Paused"]],
+  );
+
+  assert.equal(neverPlaceable([paused], [idle], AMD64_IMAGES, BOX), null);
 });
 
 test("with no free box memory the least recently used Auto box across hosts goes first", () => {

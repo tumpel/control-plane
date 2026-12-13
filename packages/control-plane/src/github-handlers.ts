@@ -865,6 +865,7 @@ const handleTriggerEvent = async (
 const RELEASE_WORKFLOWS: ReadonlyMap<string, string> = new Map([
   ["tumpel/control-plane", "checks"],
   ["tumpel/infra", "checks"],
+  ["tumpel/dashboard", "checks"],
   ["tumpel/supervisor", "release"],
   ["tumpel/cli", "release"],
 ]);

@@ -1,4 +1,4 @@
-import { eq, lte, ne } from "drizzle-orm";
+import { eq, lte } from "drizzle-orm";
 import { durableDb } from "./db/client.ts";
 import { sessions, turnCallers, turnGoals, turnResends, turns } from "./db/tenant-schema.ts";
 
@@ -56,22 +56,3 @@ export const takeResend = (storage: DurableObjectStorage, turnId: string): boole
     .where(eq(turnResends.turnId, turnId))
     .returning({ turnId: turnResends.turnId })
     .get() !== undefined;
-
-export const armAfterResendChange = async (
-  storage: DurableObjectStorage,
-  cleanupAt: number | null,
-  sendingTurnId?: string,
-): Promise<void> => {
-  const armed = await storage.getAlarm();
-  const next = durableDb(storage, {})
-    .select({ resendAt: turnResends.resendAt })
-    .from(turnResends)
-    .where(sendingTurnId === undefined ? undefined : ne(turnResends.turnId, sendingTurnId))
-    .orderBy(turnResends.resendAt)
-    .limit(1)
-    .get();
-  const at = next === undefined ? cleanupAt : Math.min(Date.parse(next.resendAt), cleanupAt ?? Infinity);
-  if (at === armed) return;
-  if (at === null) return storage.deleteAlarm();
-  await storage.setAlarm(at);
-};

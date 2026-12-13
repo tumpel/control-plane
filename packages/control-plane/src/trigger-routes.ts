@@ -34,6 +34,7 @@ export const matchedTriggers = async (
 };
 
 export const projectRoute = async (db: D1Database, trigger: Trigger): Promise<void> => {
+  if (trigger.source.kind === "Schedule") return;
   const { triggerId, tenantId, updatedAt } = trigger;
   await db.batch([
     db
@@ -57,6 +58,20 @@ export const projectRoute = async (db: D1Database, trigger: Trigger): Promise<vo
   ]);
 };
 
-export const dropRoute = async (db: D1Database, tenantId: string, triggerId: string): Promise<void> => {
-  await db.prepare("DELETE FROM trigger_routes WHERE trigger_id = ? AND tenant_id = ?").bind(triggerId, tenantId).run();
+type RouteDropDb = {
+  prepare(query: string): { bind(...values: unknown[]): { run(): Promise<unknown> } };
+};
+
+export const dropRoute = async (
+  db: RouteDropDb,
+  tenantId: string,
+  triggerId: string,
+  updatedAt?: number,
+): Promise<void> => {
+  await db
+    .prepare(
+      `DELETE FROM trigger_routes WHERE trigger_id = ? AND tenant_id = ?${updatedAt === undefined ? "" : " AND updated_at <= ?"}`,
+    )
+    .bind(...(updatedAt === undefined ? [triggerId, tenantId] : [triggerId, tenantId, updatedAt]))
+    .run();
 };

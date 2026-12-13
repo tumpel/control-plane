@@ -14,7 +14,7 @@ import {
   TranscriptFollowingSchema,
   TranscriptFollowSchema,
 } from "@tumpel/schemas";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, getTableColumns, inArray, type SQL } from "drizzle-orm";
 import type { z } from "zod";
 import type { ConfigWrite } from "./configs.ts";
 import { tenantLimits, tenants } from "./db/central-schema.ts";
@@ -33,6 +33,8 @@ import {
   sendReady,
 } from "./event-sockets.ts";
 import { type GitHubUser, parseJson, REPOSITORY_TOKEN } from "./github.ts";
+import type { HarnessCatalogEntry } from "./harness-catalog.ts";
+import type { Outcome } from "./hosts.ts";
 import { newId } from "./id.ts";
 import type { Env } from "./index";
 import { type LegacyMember, legacyMembers, type PlaintextRow } from "./legacy-secrets.ts";
@@ -48,7 +50,6 @@ import {
 import { meteredState } from "./metered-state.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
 import type { WriteRateRefusal } from "./rate-limit.ts";
-import { TenantRecallWebhooks } from "./recall-webhooks.ts";
 import {
   legacySetsDetail,
   type MemberUpdate,
@@ -63,7 +64,7 @@ import {
   storedKeys,
   type UnreadableSecretSet,
 } from "./secret-members.ts";
-import { type SessionArchiveMessage, sendArchives } from "./session-archive.ts";
+import type { SnapshotDeletionMessage } from "./session-archive.ts";
 import { checkStart, refusalCode, sendFailure, startRefusal, stranded, unplaced } from "./sessions.ts";
 import {
   recordSupervisorUpdate,
@@ -71,6 +72,7 @@ import {
   type SupervisorUpdates,
   supervisorUpdatesByHost,
 } from "./supervisor-updates";
+import { armTenantAlarm } from "./tenant-alarm.ts";
 import {
   serveTenantRequest,
   type TenantHandlers,
@@ -79,10 +81,13 @@ import {
   type TenantResponse,
   type TenantResult,
 } from "./tenant-api.ts";
+import { TenantArbiters } from "./tenant-arbiters.ts";
 import { appendEvent, eventCursor, type ListEventsInput, type Listed, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, sealContext } from "./tenant-sessions";
-import { armAfterResendChange, type DueResend, dueResends, pendingResend, takeResend } from "./turn-resend.ts";
+import type { Trigger, TriggerRouteDelta } from "./tenant-triggers.ts";
+import { type DueResend, dueResends, pendingResend, takeResend } from "./turn-resend.ts";
+import { uniquely, type Written } from "./unique-write.ts";
 import { type SavedCounter, UsageMeter } from "./usage-meter.ts";
 import { webhookSenderName } from "./webhook-sender.ts";
 
@@ -97,8 +102,6 @@ export type SecretSetPatch = z.infer<typeof SecretSetPatchSchema>;
 export type HarnessPin = z.infer<typeof HarnessPinSchema>;
 export type HarnessPinWrite = z.infer<typeof HarnessPinCreateSchema>;
 
-export type Written<T> = { ok: true; value: T } | { ok: false; constraint: string };
-
 export type ConfigApplied = TenantResult<"applyConfig">["applied"];
 
 const sealedOf = (sealed: Map<string, SealedMember[]>, secretSetId: string): SealedMember[] => {
@@ -107,7 +110,7 @@ const sealedOf = (sealed: Map<string, SealedMember[]>, secretSetId: string): Sea
   return members;
 };
 
-export type SecretSetDeleted = { kind: "Deleted" } | { kind: "NotFound" } | { kind: "InUse"; personas: string[] };
+export type SecretSetDeleted = TenantResult<"deleteSecretSet">["deleted"];
 
 export type SecretSetsRead = { kind: "Read"; secretSets: SecretSet[] } | UnreadableSecretSet;
 
@@ -132,40 +135,20 @@ export type SecretMemberRemoved =
   | { kind: "MemberNotFound" }
   | UnreadableSecretSet;
 
-export type PersonaDeleted = { kind: "Deleted" } | { kind: "NotFound" } | { kind: "InUse"; sessions: string[] };
+export type PersonaDeleted =
+  | { kind: "Deleted" }
+  | { kind: "NotFound" }
+  | { kind: "InUse"; sessions: string[] }
+  | { kind: "InCrew"; crews: string[] };
 
 type SecretMember = SecretSetWrite["secrets"][number];
 
 type SealedMember = { member: MemberUpdate; sealed: string; updatedAt?: number };
 
-const UNIQUE_FAILED = "UNIQUE constraint failed: ";
-
-const uniquely = <T>(write: () => T): Written<T> => {
-  try {
-    return { ok: true, value: write() };
-  } catch (error) {
-    if (!(error instanceof Error)) throw error;
-    const at = error.message.indexOf(UNIQUE_FAILED);
-    if (at === -1) throw error;
-    return { ok: false, constraint: error.message.slice(at + UNIQUE_FAILED.length).split(":")[0] ?? "" };
-  }
-};
-
 const DEFAULT_PERSONA = { name: "Default", harness: "ClaudeCode" } as const;
 const DEFAULT_SECRET_SET = "Default";
 
-type PersonaRow = {
-  persona_id: string;
-  tenant_id: string;
-  name: string;
-  harness: string;
-  box_memory_mib: number;
-  box_disk_mib: number;
-  box_retention: string;
-  tumpel_mcp: number;
-  created_at: number;
-  updated_at: number;
-};
+type PersonaRow = typeof tenantSchema.personas.$inferSelect & { maxIdleSeconds: number | null };
 
 type PersonaFileRow = {
   path: string;
@@ -174,9 +157,6 @@ type PersonaFileRow = {
   created_at: number;
   updated_at: number;
 };
-
-const PERSONA_SELECT =
-  "SELECT persona_id, tenant_id, name, harness, box_memory_mib, box_disk_mib, box_retention, tumpel_mcp, created_at, updated_at FROM personas";
 
 export const personaFileRows = (sql: SqlStorage, personaId: string): PersonaFileRow[] =>
   sql
@@ -199,16 +179,17 @@ const toPersona = (
   StoredPersonaSchema.parse({
     connectorIds,
     toolIds,
-    personaId: row.persona_id,
-    tenantId: row.tenant_id,
+    maxIdleSeconds: row.maxIdleSeconds ?? undefined,
+    personaId: row.personaId,
+    tenantId: row.tenantId,
     name: row.name,
     harness: row.harness,
     secretSetId: secretSetIds[0],
     secretSetIds,
-    boxMemoryMib: row.box_memory_mib,
-    boxDiskMib: row.box_disk_mib,
-    boxRetention: row.box_retention,
-    tumpelMcp: row.tumpel_mcp === 1,
+    boxMemoryMib: row.boxMemoryMib,
+    boxDiskMib: row.boxDiskMib,
+    boxRetention: row.boxRetention,
+    tumpelMcp: row.tumpelMcp === 1,
     files: files.map((file) => ({
       path: file.path,
       digest: file.digest,
@@ -216,8 +197,8 @@ const toPersona = (
       createdAt: file.created_at,
       updatedAt: file.updated_at,
     })),
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
   });
 
 type SecretSetRow = { secret_set_id: string; name: string; created_at: number; updated_at: number };
@@ -245,7 +226,7 @@ type WriteWindow = { start: number; writes: number };
 
 const UNMETERED = new Set(["readUsage", "readLimits", "setLimits"]);
 
-export class Tenant extends TenantRecallWebhooks {
+export class Tenant extends TenantArbiters {
   private readonly cursors: { readonly rowsRead: number; readonly rowsWritten: number }[];
   private meter: UsageMeter | undefined;
   private tier: TenantTier;
@@ -266,38 +247,51 @@ export class Tenant extends TenantRecallWebhooks {
       await this.holdDataKey();
       await this.sealPlaintext();
       await this.openMeter();
+      await this.armAlarm();
     });
   }
 
   async alarm(): Promise<void> {
     await this.opened;
     const tenantId = this.tenantName();
-    const resent = await this.resendDue(tenantId, Date.now());
-    const storage = this.ctx.storage;
     const now = Date.now();
+    await this.resendDue(tenantId, now);
+    const storage = this.ctx.storage;
+    await this.fireDueSchedules(tenantId, now, (trigger) => this.checkTriggerStart(tenantId, trigger, now));
     const cleanupAt = await this.cleanup.dueAt(storage);
     if (cleanupAt !== null && cleanupAt <= now) {
-      await armAfterResendChange(storage, null);
+      await armTenantAlarm(storage, null);
       await this.cleanup.step(this.ctx, this.env.STORE, tenantId, now);
     }
-    await this.armResendAlarm();
-    if (resent) await this.finish();
+    this.takeScheduleAlarmDirty();
+    await this.finish();
+    if (!(await this.flushSnapshotDeletions(tenantId, now))) await this.armAlarm();
   }
 
-  private async resendDue(tenantId: string, now: number): Promise<boolean> {
+  private checkTriggerStart(tenantId: string, trigger: Trigger, now: number): Outcome<HarnessCatalogEntry> {
+    return checkStart({
+      personaId: trigger.personaId,
+      pins: this.listPins(),
+      union: this.#readPersonaSecretKeys({ tenantId, personaId: trigger.personaId }),
+      model: trigger.model,
+      operation: "triggers.fire",
+      now,
+    });
+  }
+
+  private async resendDue(tenantId: string, now: number): Promise<void> {
     const storage = this.ctx.storage;
     const due = dueResends(storage, new Date(now).toISOString());
-    if (due.length === 0) return false;
+    if (due.length === 0) return;
     let hosts: Promise<TenantInput<"sendTurn">["hosts"]> | undefined;
     for (const resend of due) {
       if (pendingResend(storage, resend.turnId) === undefined) continue;
-      await this.armResendAlarm(resend.turnId);
+      await this.armAlarm(resend.turnId);
       hosts ??= this.hostRecords(tenantId);
       await hosts
         .then((records) => this.resend(tenantId, resend, records, now))
         .finally(() => takeResend(storage, resend.turnId));
     }
-    return true;
   }
 
   private async resend(
@@ -529,20 +523,18 @@ export class Tenant extends TenantRecallWebhooks {
     return response;
   }
 
-  async archiveStopped(message: SessionArchiveMessage): Promise<void> {
+  async deleteSnapshot({ storageKey }: SnapshotDeletionMessage): Promise<void> {
     await this.opened;
-    await this.archiveStoppedSession(message, Date.now());
-    await this.finish();
+    await this.deleteSnapshotObjects(storageKey);
   }
 
   private async finish(): Promise<void> {
     const tenantId = this.tenantName();
     await this.offerDue(tenantId);
+    if (this.takeScheduleAlarmDirty()) await this.armAlarm();
     this.wakeEvents();
     this.wakeWebhooks();
     this.ctx.waitUntil(this.deliverPushes(tenantId));
-    const stopped = this.stoppedSessions.splice(0).map((session) => ({ tenantId, ...session }));
-    await sendArchives(this.env.SESSION_ARCHIVE, stopped);
   }
 
   private tenantName(): string {
@@ -570,6 +562,15 @@ export class Tenant extends TenantRecallWebhooks {
   }
 
   private readonly operations: TenantHandlers = {
+    listArbiters: ({ tenantId }) => ({ arbiters: this.listArbiters(tenantId) }),
+    getArbiter: ({ tenantId, arbiterId }) => ({ arbiter: this.getArbiter(tenantId, arbiterId) }),
+    createArbiter: ({ tenantId, caller, arbiter, now }) => ({
+      written: this.createArbiter(tenantId, caller, arbiter, now),
+    }),
+    updateArbiter: ({ tenantId, arbiterId, caller, arbiter, now }) => ({
+      written: this.updateArbiter(tenantId, arbiterId, caller, arbiter, now),
+    }),
+    deleteArbiter: ({ tenantId, arbiterId }) => ({ deleted: this.deleteArbiter(tenantId, arbiterId) }),
     listPersonas: ({ tenantId }) => ({ personas: this.listPersonas(tenantId) }),
     getPersona: ({ tenantId, personaId }) => ({ persona: this.getPersona(tenantId, personaId) }),
     readPersonaSecretKeys: (input) => ({ read: this.#readPersonaSecretKeys(input) }),
@@ -585,6 +586,11 @@ export class Tenant extends TenantRecallWebhooks {
       written: this.patchPersonaFiles(tenantId, personaId, expectedFiles, files, now),
     }),
     deletePersona: async ({ tenantId, personaId }) => ({ deleted: await this.deletePersona(tenantId, personaId) }),
+    listCrews: ({ tenantId }) => ({ crews: this.listCrews(tenantId) }),
+    getCrew: ({ tenantId, crewId }) => ({ crew: this.getCrew(tenantId, crewId) }),
+    createCrew: ({ tenantId, crew, now }) => ({ written: this.writeCrew(tenantId, null, crew, now) }),
+    updateCrew: ({ tenantId, crewId, crew, now }) => ({ written: this.writeCrew(tenantId, crewId, crew, now) }),
+    deleteCrew: ({ tenantId, crewId }) => ({ deleted: this.deleteCrew(tenantId, crewId) }),
     open: ({ tenantId, now }) => {
       this.open(tenantId, now);
       return {};
@@ -665,6 +671,12 @@ export class Tenant extends TenantRecallWebhooks {
       settled: await this.openRouterCallback(openRouterAuthorizationId, callback, now),
     }),
     openRouterSecretSets: () => ({ names: this.openRouterSecretSets() }),
+    startMistralSignIn: async ({ tenantId, principalId, input, now }) => ({
+      started: await this.startMistralSignIn(tenantId, principalId, input, now),
+    }),
+    getMistralSignIn: async ({ tenantId, principalId, mistralSignInId, now }) => ({
+      read: await this.getMistralSignIn(tenantId, principalId, mistralSignInId, now),
+    }),
     startClaudeSetup: async ({ tenantId, input, now }) => ({
       started: await this.startClaudeSetup(tenantId, input, now),
     }),
@@ -740,26 +752,35 @@ export class Tenant extends TenantRecallWebhooks {
       resumed: this.resumeSubscription(tenantId, subscriptionId, now),
     }),
     deleteSubscription: ({ subscriptionId, now }) => ({ deleted: this.deleteSubscription(subscriptionId, now) }),
-    createTrigger: ({ tenantId, trigger, principalId, now }) => ({
-      created: this.createTrigger(tenantId, trigger, principalId, now),
-    }),
+    createTrigger: async ({ tenantId, trigger, principalId, now }) => {
+      const created = this.createTrigger(tenantId, trigger, principalId, now);
+      if (created.kind === "Created") await this.armAlarm();
+      return { created };
+    },
     listTriggers: ({ tenantId }) => ({ triggers: this.listTriggers(tenantId) }),
     getTrigger: ({ tenantId, triggerId }) => ({ trigger: this.getTrigger(tenantId, triggerId) }),
-    updateTrigger: ({ tenantId, triggerId, patch, principalId, now }) => ({
-      updated: this.updateTrigger(tenantId, triggerId, patch, principalId, now),
-    }),
-    deleteTrigger: ({ triggerId }) => ({ deleted: this.deleteTrigger(triggerId) }),
+    pauseTrigger: async ({ tenantId, triggerId, now }) => {
+      const trigger = this.pauseTrigger(tenantId, triggerId, now);
+      if (trigger?.source.kind === "Schedule") await this.armAlarm();
+      return { trigger };
+    },
+    resumeTrigger: async ({ tenantId, triggerId, now }) => {
+      const trigger = this.resumeTrigger(tenantId, triggerId, now);
+      if (trigger?.source.kind === "Schedule") await this.armAlarm();
+      return { trigger };
+    },
+    updateTrigger: async ({ tenantId, triggerId, patch, principalId, now }) => {
+      const updated = this.updateTrigger(tenantId, triggerId, patch, principalId, now);
+      if (updated.kind === "Updated") await this.armAlarm();
+      return { updated };
+    },
+    deleteTrigger: async ({ triggerId }) => {
+      const deleted = this.deleteTrigger(triggerId);
+      if (deleted) await this.armAlarm();
+      return { deleted };
+    },
     triggerFired: async (input) => ({
-      fired: await this.triggerFired(input, (trigger) =>
-        checkStart({
-          personaId: trigger.personaId,
-          pins: this.listPins(),
-          union: this.#readPersonaSecretKeys({ tenantId: input.tenantId, personaId: trigger.personaId }),
-          model: trigger.model,
-          operation: "triggers.fire",
-          now: input.now,
-        }),
-      ),
+      fired: await this.triggerFired(input, (trigger) => this.checkTriggerStart(input.tenantId, trigger, input.now)),
     }),
     recallDelivered: async (input) => ({ accepted: await this.recallDelivered(input) }),
     completeSubscription: ({ tenantId, subscriptionId, now }) => ({
@@ -848,8 +869,8 @@ export class Tenant extends TenantRecallWebhooks {
     readUsage: () => ({ usage: this.usageMeter().usage(Date.now()) }),
     readLimits: () => ({ limits: this.limits }),
     setLimits: async (input) => ({ limits: await this.setLimits(input) }),
-    prepareOffer: async ({ tenantId, turnId, hostId, now }) => ({
-      prepared: await this.prepareOffer(tenantId, turnId, hostId, now),
+    prepareOffer: async ({ tenantId, turnId, hostId, boxId, now }) => ({
+      prepared: await this.prepareOffer(tenantId, turnId, hostId, boxId, now),
     }),
     hostMessage: async ({ tenantId, hostId, message }) => ({
       reply: await this.hostMessage(tenantId, hostId, message),
@@ -948,32 +969,39 @@ export class Tenant extends TenantRecallWebhooks {
     const connectorIds = sql
       .exec<{ connector_id: string }>(
         "SELECT connector_id FROM persona_connectors WHERE persona_id = ? ORDER BY rowid",
-        row.persona_id,
+        row.personaId,
       )
       .toArray()
       .map((each) => each.connector_id);
-    const secretSetIds = this.personaSecretSets(row.persona_id).map(({ secretSetId }) => secretSetId);
+    const secretSetIds = this.personaSecretSets(row.personaId).map(({ secretSetId }) => secretSetId);
     const toolIds = sql
       .exec<{ tool_id: string }>(
         "SELECT tool_id FROM persona_tools WHERE persona_id = ? ORDER BY position",
-        row.persona_id,
+        row.personaId,
       )
       .toArray()
       .map((each) => each.tool_id);
-    return toPersona(row, personaFileRows(sql, row.persona_id), connectorIds, secretSetIds, toolIds);
+    return toPersona(row, personaFileRows(sql, row.personaId), connectorIds, secretSetIds, toolIds);
+  }
+
+  private personaRows(where: SQL | undefined): PersonaRow[] {
+    const { personas, personaMaxIdle } = tenantSchema;
+    return durableDb(this.ctx.storage, tenantSchema)
+      .select({ ...getTableColumns(personas), maxIdleSeconds: personaMaxIdle.maxIdleSeconds })
+      .from(personas)
+      .leftJoin(personaMaxIdle, eq(personaMaxIdle.personaId, personas.personaId))
+      .where(where)
+      .orderBy(personas.createdAt, personas.personaId)
+      .all();
   }
 
   protected listPersonas(tenantId: string): StoredPersona[] {
-    return this.ctx.storage.sql
-      .exec<PersonaRow>(`${PERSONA_SELECT} WHERE tenant_id = ? ORDER BY created_at, persona_id`, tenantId)
-      .toArray()
-      .map((row) => this.persona(row));
+    return this.personaRows(eq(tenantSchema.personas.tenantId, tenantId)).map((row) => this.persona(row));
   }
 
   protected getPersona(tenantId: string, personaId: string): StoredPersona | null {
-    const [row] = this.ctx.storage.sql
-      .exec<PersonaRow>(`${PERSONA_SELECT} WHERE tenant_id = ? AND persona_id = ?`, tenantId, personaId)
-      .toArray();
+    const { personas } = tenantSchema;
+    const [row] = this.personaRows(and(eq(personas.tenantId, tenantId), eq(personas.personaId, personaId)));
     return row === undefined ? null : this.persona(row);
   }
 
@@ -1017,6 +1045,15 @@ export class Tenant extends TenantRecallWebhooks {
         toolId,
       );
     });
+  }
+
+  private writeMaxIdle(personaId: string, maxIdleSeconds: number): void {
+    const { personaMaxIdle } = tenantSchema;
+    durableDb(this.ctx.storage, tenantSchema)
+      .insert(personaMaxIdle)
+      .values({ personaId, maxIdleSeconds })
+      .onConflictDoUpdate({ target: personaMaxIdle.personaId, set: { maxIdleSeconds } })
+      .run();
   }
 
   private writeSecretSets(personaId: string, ids: readonly string[]): void {
@@ -1086,6 +1123,7 @@ export class Tenant extends TenantRecallWebhooks {
     this.writeFiles(personaId, persona.files, now);
     this.writeConnectors(personaId, persona.connectorIds);
     this.writeTools(personaId, persona.toolIds ?? []);
+    if (persona.maxIdleSeconds !== undefined) this.writeMaxIdle(personaId, persona.maxIdleSeconds);
   }
 
   private editPersona(current: StoredPersona, patch: PersonaPatch, ids: readonly string[], now: number): void {
@@ -1108,6 +1146,7 @@ export class Tenant extends TenantRecallWebhooks {
     if (patch.connectorIds !== undefined) this.writeConnectors(personaId, patch.connectorIds);
     if (patch.toolIds !== undefined) this.writeTools(personaId, patch.toolIds);
     if (patch.files !== undefined) this.writeFiles(personaId, patch.files, now);
+    if (patch.maxIdleSeconds !== undefined) this.writeMaxIdle(personaId, patch.maxIdleSeconds);
   }
 
   protected createPersona(
@@ -1183,6 +1222,8 @@ export class Tenant extends TenantRecallWebhooks {
       .toArray()
       .map((row) => row.session_id);
     if (sessions.length > 0) return { kind: "InUse", sessions };
+    const crews = this.crewsHolding(personaId);
+    if (crews.length > 0) return { kind: "InCrew", crews };
     const deleted =
       sql.exec("DELETE FROM personas WHERE tenant_id = ? AND persona_id = ?", tenantId, personaId).rowsWritten > 0;
     if (!deleted) return { kind: "NotFound" };
@@ -1483,6 +1524,8 @@ export class Tenant extends TenantRecallWebhooks {
       .all()
       .map(({ name }) => name);
     if (personas.length > 0) return { kind: "InUse", personas };
+    const arbiters = this.arbitersNaming(secretSetId);
+    if (arbiters.length > 0) return { kind: "ArbiterInUse", arbiters };
     const deleted = sql.exec("DELETE FROM secret_sets WHERE secret_set_id = ?", secretSetId).rowsWritten > 0;
     return deleted ? { kind: "Deleted" } : { kind: "NotFound" };
   }
@@ -1495,7 +1538,12 @@ export class Tenant extends TenantRecallWebhooks {
     );
   }
 
-  private writeConfig(tenantId: string, write: ConfigWrite, sealed: Map<string, SealedMember[]>, now: number): void {
+  private writeConfig(
+    tenantId: string,
+    write: ConfigWrite,
+    sealed: Map<string, SealedMember[]>,
+    now: number,
+  ): TriggerRouteDelta {
     const sql = this.ctx.storage.sql;
     switch (write.kind) {
       case "CreateSecretSet":
@@ -1507,7 +1555,7 @@ export class Tenant extends TenantRecallWebhooks {
           now,
         );
         this.writeSecrets(write.secretSetId, sealedOf(sealed, write.secretSetId), write.githubUser, now);
-        return;
+        return null;
       case "RewriteSecretSet": {
         const revision = this.secretSetRevision(write.secretSetId, now);
         sql.exec(
@@ -1517,40 +1565,37 @@ export class Tenant extends TenantRecallWebhooks {
           write.secretSetId,
         );
         this.writeSecrets(write.secretSetId, sealedOf(sealed, write.secretSetId), write.githubUser, revision);
-        return;
+        return null;
       }
       case "DeleteSecretSet":
         sql.exec("DELETE FROM secret_sets WHERE secret_set_id = ?", write.secretSetId);
-        return;
+        return null;
       case "CreatePersona":
         this.insertPersona(tenantId, newId(), write.persona, now);
-        return;
+        return null;
       case "UpdatePersona": {
         const current = this.getPersona(tenantId, write.personaId);
         if (current === null) throw new Error(`persona ${write.personaId} vanished during apply`);
         const ids = secretSetIdsOf(current.secretSetIds, write.persona);
         if (ids === "SecretSetIdsRequired") throw new Error(this.legacySetRefusal(current).detail);
         this.editPersona(current, write.persona, ids, now);
-        return;
+        return null;
       }
       case "DeletePersona":
         sql.exec("DELETE FROM personas WHERE tenant_id = ? AND persona_id = ?", tenantId, write.personaId);
-        return;
+        return null;
       case "Pin":
         this.pin(write.pin, now);
-        return;
+        return null;
       case "Unpin":
         this.unpin(write.harness);
-        return;
+        return null;
       case "CreateTrigger":
-        this.writeConfigTrigger(null, write.trigger, write.principalId, now);
-        return;
+        return this.writeConfigTrigger(tenantId, null, write.trigger, write.principalId, now);
       case "UpdateTrigger":
-        this.writeConfigTrigger(write.triggerId, write.trigger, write.principalId, now);
-        return;
+        return this.writeConfigTrigger(tenantId, write.triggerId, write.trigger, write.principalId, now);
       case "DeleteTrigger":
-        this.deleteTrigger(write.triggerId);
-        return;
+        return this.deleteConfigTrigger(write.triggerId);
     }
   }
 
@@ -1571,6 +1616,9 @@ export class Tenant extends TenantRecallWebhooks {
       }
       if (write.kind === "UpdatePersona" && this.getPersona(tenantId, write.personaId) === null) {
         return `persona ${write.personaId}`;
+      }
+      if (write.kind === "UpdateTrigger" && this.getTrigger(tenantId, write.triggerId) === null) {
+        return `trigger ${write.triggerId}`;
       }
     }
     return null;
@@ -1630,15 +1678,39 @@ export class Tenant extends TenantRecallWebhooks {
     }
     const deleted = this.deletedDuringApply(tenantId, writes);
     if (deleted !== null) return { kind: "Deleted", resource: deleted };
+    for (const write of writes) {
+      if (write.kind !== "DeleteSecretSet") continue;
+      const arbiters = this.arbitersNaming(write.secretSetId);
+      if (arbiters.length > 0) return { kind: "ArbiterInUse", secretSetId: write.secretSetId, arbiters };
+    }
     const refused = this.configBindingRefusal(tenantId, writes);
     if (refused !== null) return refused;
+    const projectedTriggers: Trigger[] = [];
+    const droppedRoutes: { triggerId: string; updatedAt?: number }[] = [];
     const written = uniquely(() =>
       this.ctx.storage.transactionSync(() => {
-        for (const write of writes) this.writeConfig(tenantId, write, sealed, now);
+        for (const write of writes) {
+          const delta = this.writeConfig(tenantId, write, sealed, now);
+          if (delta?.kind === "Project") projectedTriggers.push(delta.trigger);
+          else if (delta?.kind === "Drop") {
+            droppedRoutes.push(
+              delta.updatedAt === undefined
+                ? { triggerId: delta.triggerId }
+                : { triggerId: delta.triggerId, updatedAt: delta.updatedAt },
+            );
+          }
+        }
       }),
     );
     if (!written.ok) return { kind: "Conflict", constraint: written.constraint };
-    return { kind: "Applied" };
+    if (
+      writes.some(
+        (write) => write.kind === "CreateTrigger" || write.kind === "UpdateTrigger" || write.kind === "DeleteTrigger",
+      )
+    ) {
+      await this.armAlarm();
+    }
+    return { kind: "Applied", projectedTriggers, droppedRoutes };
   }
 
   protected listPins(): HarnessPin[] {
