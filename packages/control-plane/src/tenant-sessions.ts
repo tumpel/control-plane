@@ -2842,7 +2842,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const unneeded = this.ctx.storage.sql
       .exec<SessionRow>(
         `${SESSION_SELECT} WHERE host_id = ? AND session_id IN (SELECT value FROM json_each(?))
-          AND (state IN ('Stopped', 'Archived') OR (state = 'Idle' AND box_retention = 'Off'))`,
+          AND (state IN ('Stopped', 'Archived') OR (state = 'Idle' AND box_retention = 'Off'))
+          AND NOT EXISTS (SELECT 1 FROM pending_discards p
+            WHERE p.session_id = sessions.session_id AND p.host_id = sessions.host_id AND p.box_id = sessions.box_id)`,
         hostId,
         JSON.stringify(heldSessionIds),
       )
