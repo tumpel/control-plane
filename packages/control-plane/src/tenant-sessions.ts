@@ -3695,7 +3695,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const held =
       placement.kind === "Refused" &&
       isCold(current.state) &&
-      !placement.hosts.some(({ reason }) => reason === "UnderPressure") &&
+      (placement.hosts.some(({ reason }) => reason === "Paused") ||
+        !placement.hosts.some(({ reason }) => reason === "UnderPressure")) &&
       this.fitsSomeHost(admitted, usages, image.image, boxSizeOf(current));
     if (placement.kind === "Refused" && !held) {
       const unplaced: Extract<Sent, { kind: "Unplaced" }> = { kind: "Unplaced", hosts: placement.hosts };

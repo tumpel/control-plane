@@ -25,6 +25,7 @@ export interface ImageAvailability {
 }
 
 export type Unplaceable =
+  | { kind: "Unplaceable"; host: Host; reason: "Paused" }
   | { kind: "Unplaceable"; host: Host; reason: "NotOnline" }
   | { kind: "Unplaceable"; host: Host; reason: "NotHealthy" }
   | { kind: "Unplaceable"; host: Host; reason: "NoImage"; image: ImageAvailability }
@@ -210,6 +211,7 @@ const assess = (
   image: ImageAvailability,
   sizeOn: SizeOn,
 ): Candidate | Unplaceable => {
+  if (host.placement === "Paused") return { kind: "Unplaceable", host, reason: "Paused" };
   const usage = usages.get(host.hostId);
   if (host.state === "Revoked" || usage === undefined) return { kind: "Unplaceable", host, reason: "NotOnline" };
   const box = sizeOn(usage.channelProtocol);

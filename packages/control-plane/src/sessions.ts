@@ -179,6 +179,7 @@ const credentialRefused = (refusal: CredentialRefusal, owner: string, harness: s
 
 export const why = (refused: Unplaceable): string => {
   const named = refused.host.name;
+  if (refused.reason === "Paused") return `${named} is paused`;
   if (refused.reason === "NotOnline" && refused.host.state === "Offline")
     return `${named} has not reported to the control plane within its heartbeat grace and counts as Degraded until it sends a heartbeat`;
   if (refused.reason === "NotOnline") return `${named} is ${refused.host.state}`;
@@ -206,13 +207,15 @@ export const why = (refused: Unplaceable): string => {
 const capitalized = (text: string): string => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
 
 const roomless = (hosts: readonly Unplaceable[]): boolean =>
-  hosts.some(({ reason }) => reason === "MemoryFull" || reason === "UnderPressure");
+  hosts.some(({ reason }) => reason === "MemoryFull" || reason === "UnderPressure" || reason === "Paused");
 
 const roomFix = (hosts: readonly Unplaceable[], box: "Session" | "Setup", retry: string): string => {
   const full = fullUsages(hosts);
-  return full.length > 0
-    ? capitalized(memoryAction(full, box, retry))
-    : `Wait for the host's running boxes to free memory or disk, or enrol another host, then ${retry}`;
+  const action =
+    full.length > 0
+      ? memoryAction(full, box, retry)
+      : `wait for the host's running boxes to free memory or disk, or enrol another host, then ${retry}`;
+  return capitalized(hosts.some(({ reason }) => reason === "Paused") ? `resume a paused host, or ${action}` : action);
 };
 
 export const placeableFix = (hosts: Unplaceable[], box: "Session" | "Setup", retry: string): string => {
