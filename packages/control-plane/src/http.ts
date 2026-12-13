@@ -34,8 +34,11 @@ export const noContent = (): Response => new Response(null, { status: 204, heade
 export const json = (body: unknown, status = 200, headers: Record<string, string> = {}): Response =>
   Response.json(body, { status, headers: { ...NO_STORE, ...headers } });
 
-export const problem = (status: ProblemStatus | 502, body: Problem, headers: Record<string, string> = {}): Response =>
-  json(ProblemSchema.parse(body), status, headers);
+export const problem = (
+  status: ProblemStatus | 500 | 502,
+  body: Problem,
+  headers: Record<string, string> = {},
+): Response => json(ProblemSchema.parse(body), status, headers);
 
 export const signedOut = (detail: string, fix: string): Response =>
   problem(401, { code: "SignedOut", title: "Not signed in", detail, fix }, { "www-authenticate": "Bearer" });

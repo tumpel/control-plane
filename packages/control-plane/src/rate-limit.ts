@@ -133,7 +133,7 @@ export const limitRefused = (error: unknown): Response => {
   }
   if (error instanceof TenantSkew) return tenantSkewed(error);
   console.error("UnexpectedFault", error);
-  return problem(503, {
+  return problem(500, {
     code: "StorageFailed",
     title: "Unexpected fault",
     detail: `the control plane failed on this request: ${String(error)}`,

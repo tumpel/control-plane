@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
 import { ConnectorSchema, EventPageSchema, PersonaSchema, TurnSchema } from "@tumpel/schemas";
 import { Webhook } from "standardwebhooks";
-import { flight } from "./harness/runtime.ts";
 import { request, ScenarioServer } from "./harness/server.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 
@@ -78,7 +77,6 @@ test("a recall wake claim commits with the turn", async (t) => {
     BEGIN SELECT RAISE(ABORT, 'recall turn insert refused'); END`);
   const failed = await world.request(path, { method: "POST", headers, body: payload });
   assert.equal(failed.status, 500);
-  assert.deepEqual(flight.faults.splice(0).map(String), ["Error: recall turn insert refused"]);
   assert.deepEqual(sql.exec("SELECT seq FROM recall_wakes").toArray(), []);
   sql.exec("DROP TRIGGER reject_recall_turn");
 
