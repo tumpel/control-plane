@@ -1093,6 +1093,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected readonly cleanup = new PackCleanup();
+  private readonly deleting = new Map<string, Promise<SessionDeleted>>();
+  private readonly discarding = new Map<string, { hostId: string; boxId: string }>();
 
   protected async armAlarm(sendingTurnId?: string): Promise<void> {
     const storage = this.ctx.storage;
@@ -2009,7 +2011,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
         held,
         held.filter((each) => each.stopping),
       );
-    const open = hosts.filter((host) => !drain.refused.has(host.hostId));
+    const discarding = this.discarding.get(session.session_id)?.hostId;
+    const open = hosts.filter((host) => !drain.refused.has(host.hostId) && host.hostId !== discarding);
     const stays =
       session.state === "Archived"
         ? null
@@ -2096,6 +2099,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       }
       const turn = this.turnRow(turnId);
       if (turn === null) return null;
+      if (this.deleting.has(session.session_id)) return null;
       const { rowsWritten } = sql.exec(
         `UPDATE sessions SET state = 'Running', name = ?, host_id = ?, box_id = ?, updated_at = ?
         WHERE session_id = ? AND updated_at = ?
@@ -3538,7 +3542,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     claim: Claim | null,
     commit: () => TurnRow | SendRefusal,
   ): TurnRow | SendRefusal {
-    return this.ctx.storage.transactionSync(() => this.claimed(sessionId, claim) ?? commit());
+    return this.ctx.storage.transactionSync(() =>
+      this.deleting.has(sessionId) ||
+      (this.sessionRow(sessionId) === null && this.queuedStartRow("session_id", sessionId) === null)
+        ? { kind: "NotFound" }
+        : (this.claimed(sessionId, claim) ?? commit()),
+    );
   }
 
   private sendWaiting(
@@ -3603,7 +3612,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const draining = await deployDraining(this.env.RELEASES);
     const placed = this.sessionRow(sessionId);
     const session = placed ?? this.queuedStartRow("session_id", sessionId)?.session ?? null;
-    if (session === null) return { kind: "NotFound" };
+    if (session === null || this.deleting.has(sessionId)) return { kind: "NotFound" };
     if (session.state === "Stopping") return { kind: "Stopping" };
     if (session.state === "Failed") return { kind: "Failed" };
     const union = this.secretUnionKeys(this.personaSecretSets(session.persona_id));
@@ -3662,12 +3671,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const usages = this.listHostUsage(tenantId);
     const place = (candidates: HostRecord[]) =>
       placeSession(candidates, usages, image.image, () => boxSizeOf(session), this.heldBoxes());
-    const stayable = admitted.filter((host) => host.hostId === session.host_id && host.state === "Online");
+    const discarding = this.discarding.get(sessionId)?.hostId;
+    const open = admitted.filter((host) => host.hostId !== discarding);
+    const stayable = open.filter((host) => host.hostId === session.host_id && host.state === "Online");
     const stays =
-      session.state !== "Archived" && !this.staleHosts().has(session.host_id) && stayable.length > 0
+      this.sessionRow(sessionId)?.state !== "Archived" && !this.staleHosts().has(session.host_id) && stayable.length > 0
         ? place(stayable)
         : null;
-    const placement = stays?.kind === "Placed" && stays.evict.length === 0 ? stays : place(admitted);
+    const placement = stays?.kind === "Placed" && stays.evict.length === 0 ? stays : place(open);
     const held =
       placement.kind === "Refused" &&
       isCold(session.state) &&
@@ -4062,10 +4073,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       sql.exec("DELETE FROM snapshot_requests WHERE session_id = ?", sessionId);
       return { restoring, storageKeys };
     });
+    const discards = session.state === "Idle" || (session.state === "Suspended" && !diskGone);
+    if (discards) this.discarding.set(sessionId, { hostId: session.host_id, boxId: session.box_id });
     if (restoring === undefined && storageKeys.length > 0) await this.armAlarm();
-    if (session.state === "Idle" || (session.state === "Suspended" && !diskGone)) {
-      await this.host(session.host_id).send({ type: "BoxDiscard", sessionId, boxId: session.box_id });
-    }
+    if (discards) await this.host(session.host_id).send({ type: "BoxDiscard", sessionId, boxId: session.box_id });
     if (restoring !== undefined) return { kind: "Archived", session: this.presentSession(tenantId, sessionId) };
     if (storageKeys.length > 0) await this.flushSnapshotDeletions(tenantId, now);
     await this.cleanup.request(this.ctx.storage, now);
@@ -4077,6 +4088,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected async deleteSession(tenantId: string, sessionId: string, now: number): Promise<SessionDeleted> {
+    const owner = this.deleting.get(sessionId);
+    if (owner !== undefined) return owner;
+    const deleted = this.deleteArchived(tenantId, sessionId, now).finally(() => this.deleting.delete(sessionId));
+    this.deleting.set(sessionId, deleted);
+    return deleted;
+  }
+
+  private async deleteArchived(tenantId: string, sessionId: string, now: number): Promise<SessionDeleted> {
     const archived = await this.archiveSession(tenantId, sessionId, now);
     if (archived.kind !== "Archived") return archived;
     const sql = this.ctx.storage.sql;
@@ -4284,6 +4303,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     hostId: string,
     message: Extract<HostMessage, { type: "BoxGone" | "BoxTeardownFailed" }>,
   ): Promise<Refused | null> {
+    const discard = this.discarding.get(message.sessionId);
+    if (message.type === "BoxGone" && discard?.hostId === hostId && discard.boxId === message.boxId) {
+      this.discarding.delete(message.sessionId);
+      await this.offerHeld(tenantId, [message.sessionId]);
+    }
     const session = this.sessionRow(message.sessionId);
     const asked =
       session !== null &&

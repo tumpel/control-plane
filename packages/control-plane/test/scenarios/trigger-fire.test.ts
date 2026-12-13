@@ -290,6 +290,9 @@ for (const path of ["idle", "stopped"] as const) {
     archivedWhileSending(world, foreman.session.sessionId);
     assert.equal((await deliver(world, "status", status("success"))).status, 204);
     await world.settle();
+    if (path === "idle") {
+      await host.says({ type: "BoxGone", sessionId: foreman.session.sessionId, boxId: foreman.offer.boxId });
+    }
     const woken = await host.next("TurnOffer");
     assert.equal(woken.sessionId, foreman.session.sessionId);
     assert.notEqual(woken.boxId, foreman.offer.boxId);
