@@ -33,7 +33,6 @@ import {
 } from "@tumpel/schemas";
 import { and, eq, inArray, ne, or, sql as query } from "drizzle-orm";
 import type { z } from "zod";
-import { errorOf } from "./backoff.ts";
 import { boundedTo, turnFailureDetail } from "./bounded-detail.ts";
 import { HOLDS_CHANNEL_PROTOCOL } from "./channel/control.ts";
 import type {
@@ -5898,19 +5897,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     | { kind: "Answered" }
     | { kind: "Stored"; now: number; completes: boolean; next: string | null }
   > {
-    const storageFailed = (error: unknown): string =>
-      `object storage failed while the control plane checked snapshot ${request.snapshot_id}, so the session keeps its previous snapshot: ${errorOf(error).message}`;
-    const checked = await this.snapshotChecked(tenantId, hostId, request).catch(
-      (error: unknown): { kind: "Rejected"; detail: string } => ({
-        kind: "Rejected",
-        detail: storageFailed(error),
-      }),
-    );
+    const checked = await this.snapshotChecked(tenantId, hostId, request);
     if (checked.kind === "Rejected") return { ...checked, reason: "Rejected" };
-    const missing = await this.unheldPack(tenantId, checked.unproven).catch((error: unknown) => ({
-      failed: storageFailed(error),
-    }));
-    if (typeof missing === "object") return { kind: "Rejected", reason: "Rejected", detail: missing.failed };
+    const missing = await this.unheldPack(tenantId, checked.unproven);
     if (missing !== undefined) {
       return {
         kind: "Rejected",
