@@ -1,4 +1,5 @@
 import { problem } from "./http";
+import type { Caller } from "./identity.ts";
 import { limitsOf, WEBHOOK_DELIVERIES_PER_MINUTE, writes } from "./limits.ts";
 import { storageFailed } from "./storage.ts";
 import { TenantLimited, type TenantRequest, type TenantResponse, TenantSkew, tenantSkewed } from "./tenant-api.ts";
@@ -10,6 +11,7 @@ export type WriteRateRefusal = { writeRateLimited: string };
 type TenantStub = {
   handle(request: TenantRequest): Promise<TenantResponse>;
   handleForTenant(request: TenantRequest, writes: number): Promise<TenantResponse | WriteRateRefusal>;
+  wakeAfterRateLimit(sessionId: string, operation: string): Promise<void>;
 };
 type TenantNamespace = { getByName(name: string): TenantStub };
 
@@ -27,7 +29,7 @@ export class RateLimited extends Error {}
 
 type Charge = { rate: RateLimit; perMinute: number; what: string };
 
-const meters = new WeakMap<object, (tenantId: string, charge: "Request" | "Write") => Promise<void>>();
+const meters = new WeakMap<object, (caller: Caller) => Promise<void>>();
 
 export const rateLimited = <N extends TenantNamespace, E extends RateLimitedEnv<N>>(
   env: E,
@@ -47,33 +49,42 @@ export const rateLimited = <N extends TenantNamespace, E extends RateLimitedEnv<
         Request: { rate: env.TENANT_READ_RATE, perMinute: limits.readsPerMinute, what: "requests" },
         Write: { rate: env.TENANT_WRITE_RATE, perMinute: limits.writesPerMinute, what: "writing requests" },
       };
-  const charged = new Map<string, Promise<void>>();
-  const charge = (tenantId: string, kind: "Request" | "Write"): Promise<void> => {
+  const charged = new Map<string, Promise<string | null>>();
+  const charge = (tenantId: string, kind: "Request" | "Write"): Promise<string | null> => {
     const { rate, perMinute, what } = charges[kind];
     const bucket = webhook === undefined ? tenantId : `${webhook} ${tenantId}`;
     const key = webhook === undefined ? `${kind} ${tenantId}` : bucket;
     const held = charged.get(key);
     if (held !== undefined) return held;
-    const charging = rate.limit({ key: bucket }).then(({ success }) => {
-      if (success) return;
-      throw new RateLimited(`tenant ${tenantId} sent more than ${perMinute} ${what} in a minute`);
-    });
+    const charging = rate
+      .limit({ key: bucket })
+      .then(({ success }) => (success ? null : `tenant ${tenantId} sent more than ${perMinute} ${what} in a minute`));
     charged.set(key, charging);
     return charging;
   };
+  const admit = async (tenantId: string): Promise<void> => {
+    const refusal = await charge(tenantId, "Request");
+    if (refusal !== null) throw new RateLimited(refusal);
+  };
+  let admitted: Caller | null = null;
   const wrote = new Set<string>();
   const stubOf = (tenantId: string, stub: TenantStub): TenantStub =>
     new Proxy(stub, {
       get: (target, property) => {
         if (property !== "handle") return Reflect.get(target, property);
         return async (request: TenantRequest): Promise<TenantResponse> => {
-          await charge(tenantId, "Request");
-          if (writes(request.operation)) await charge(tenantId, "Write");
-          const counted = writes(request.operation) && webhook === undefined && !wrote.has(tenantId);
+          await admit(tenantId);
+          const refusal = writes(request.operation) ? await charge(tenantId, "Write") : null;
+          const counted =
+            refusal === null && writes(request.operation) && webhook === undefined && !wrote.has(tenantId);
           if (counted) wrote.add(tenantId);
-          const response = await target.handleForTenant(request, counted ? 1 : 0);
-          if ("writeRateLimited" in response) throw new RateLimited(response.writeRateLimited);
-          return response;
+          const response =
+            refusal === null ? await target.handleForTenant(request, counted ? 1 : 0) : { writeRateLimited: refusal };
+          if (!("writeRateLimited" in response)) return response;
+          if (admitted?.tenantId === tenantId && admitted.origin.kind === "Turn") {
+            await target.wakeAfterRateLimit(admitted.origin.sessionId, request.operation);
+          }
+          throw new RateLimited(response.writeRateLimited);
         };
       },
     });
@@ -84,12 +95,15 @@ export const rateLimited = <N extends TenantNamespace, E extends RateLimitedEnv<
     },
   });
   const limited = { ...env, TENANT: tenants };
-  meters.set(limited, charge);
+  meters.set(limited, (caller) => {
+    admitted = caller;
+    return admit(caller.tenantId);
+  });
   return limited;
 };
 
-export const admitCaller = async (env: object, tenantId: string): Promise<void> => {
-  await meters.get(env)?.(tenantId, "Request");
+export const admitCaller = async (env: object, caller: Caller): Promise<void> => {
+  await meters.get(env)?.(caller);
 };
 
 const secondsUntil = (at: string): number => Math.max(1, Math.ceil((Date.parse(at) - Date.now()) / 1000));

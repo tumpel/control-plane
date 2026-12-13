@@ -565,6 +565,19 @@ export const queuedStarts = sqliteTable(
   (table) => [unique().on(table.turnId)],
 );
 
+export const rateLimitWakes = sqliteTable(
+  "rate_limit_wakes",
+  {
+    sessionId: text("session_id")
+      .primaryKey()
+      .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
+    operation: text("operation").notNull(),
+    refusedAt: text("refused_at").notNull(),
+    wakeAt: text("wake_at").notNull(),
+  },
+  (table) => [index("rate_limit_wakes_due").on(table.wakeAt)],
+);
+
 export const recallWakes = sqliteTable(
   "recall_wakes",
   {

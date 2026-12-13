@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import type { TestContext } from "node:test";
 import { PrepareOfferResultSchema, StartedSessionSchema } from "@tumpel/schemas";
 import { z } from "zod";
-import { type Host, type Member, TENANT_ID, World } from "./harness/world.ts";
+import { type Host, type Member, TENANT_ID, type TurnOffer, World } from "./harness/world.ts";
 import { mcpPersona } from "./signal-fixtures.ts";
 
 const McpReplySchema = z.object({
@@ -26,6 +26,10 @@ export const claimedForeman = async (world: World, host: Host, personaId: string
   const { session } = StartedSessionSchema.parse(await started.json());
   const offer = host.takeOffer();
   assert.equal(offer.sessionId, session.sessionId);
+  return { session, offer, token: await turnToken(world, host, offer) };
+};
+
+export const turnToken = async (world: World, host: Host, offer: TurnOffer): Promise<Member> => {
   const { prepared } = PrepareOfferResultSchema.parse(
     await world.call("prepareOffer", {
       tenantId: TENANT_ID,
@@ -45,8 +49,7 @@ export const claimedForeman = async (world: World, host: Host, personaId: string
   });
   assert.equal(response.status, 200);
   const { accessToken } = z.object({ accessToken: z.string() }).parse(await response.json());
-  const token: Member = { ...world.owner, token: accessToken };
-  return { session, offer, token };
+  return { ...world.owner, token: accessToken };
 };
 
 let mcpId = 0;

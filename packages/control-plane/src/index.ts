@@ -472,7 +472,7 @@ const deviceCaller = async (request: Request, env: Env): Promise<Caller | Respon
   }
   const refused = turnRefusal(caller, request);
   if (refused !== null) return refused;
-  await admitCaller(env, caller.tenantId);
+  await admitCaller(env, caller);
   return caller;
 };
 
