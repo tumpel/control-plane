@@ -286,6 +286,7 @@ export class Tenant extends TenantRecallWebhooks {
       await armTenantAlarm(storage, null);
       await this.cleanup.step(this.ctx, this.env.STORE, tenantId, now);
     }
+    this.takeScheduleAlarmDirty();
     await this.finish();
     if (!(await this.flushSnapshotDeletions(tenantId, now))) await this.armAlarm();
   }
@@ -553,6 +554,7 @@ export class Tenant extends TenantRecallWebhooks {
   private async finish(): Promise<void> {
     const tenantId = this.tenantName();
     await this.offerDue(tenantId);
+    if (this.takeScheduleAlarmDirty()) await this.armAlarm();
     this.wakeEvents();
     this.wakeWebhooks();
     this.ctx.waitUntil(this.deliverPushes(tenantId));
