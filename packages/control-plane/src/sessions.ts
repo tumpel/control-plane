@@ -87,12 +87,17 @@ import { dropRoute } from "./trigger-routes.ts";
 
 export type TranscriptQuery = z.infer<typeof TranscriptQuerySchema>;
 const PAGE_LIMIT = SessionListQuerySchema.shape.limit;
+const HOST_ID = SessionListQuerySchema.shape.hostId.unwrap();
 const unpagedList: z.core.$ZodErrorMap = (issue) =>
   issue.input === undefined
     ? "a session list reads one page: send limit (1 to 50), and after set to the last sessionId of a page to read the next"
     : undefined;
 
 export const PagedSessionListQuerySchema = SessionListQuerySchema.extend({
+  hostId: HOST_ID.clone({
+    ...HOST_ID.def,
+    error: "must be a UUID; copy the ID from the host list or a host read",
+  }).optional(),
   limit: PAGE_LIMIT.clone({ ...PAGE_LIMIT.def, error: unpagedList }),
 });
 export type SessionListQuery = z.infer<typeof PagedSessionListQuerySchema>;

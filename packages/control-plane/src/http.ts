@@ -84,15 +84,7 @@ export const readParams = async (request: Request): Promise<Record<string, unkno
 };
 
 export const issues = (error: z.ZodError): string =>
-  error.issues
-    .map((issue) => {
-      const message =
-        issue.code === "invalid_format" && issue.format === "uuid" && issue.path.at(-1) === "hostId"
-          ? "must be a UUID; copy the ID from the host list or a host read"
-          : issue.message;
-      return `${issue.path.join(".") || "body"}: ${message}`;
-    })
-    .join("; ");
+  error.issues.map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`).join("; ");
 
 export type Parsed<T> = { ok: true; value: T } | { ok: false; response: Response };
 
