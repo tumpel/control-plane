@@ -77,6 +77,8 @@ const SUBSCRIPTION_STATES = `WITH paused (subscription_id, state, variant) AS (
   UNION ALL SELECT subscription_id, 'Paused', json_object('state', 'Paused',
     'reason', json_object('kind', 'DeliveryFailed', 'turnId', turn_id), 'pausedAt', paused_at) FROM subscription_delivery_failed_pauses
   UNION ALL SELECT subscription_id, 'Paused', json_object('state', 'Paused',
+    'reason', json_object('kind', 'CreditExhausted', 'turnId', turn_id), 'pausedAt', paused_at) FROM subscription_credit_exhausted_pauses
+  UNION ALL SELECT subscription_id, 'Paused', json_object('state', 'Paused',
     'reason', json_object('kind', 'CrewFailing'), 'pausedAt', paused_at) FROM subscription_crew_failing_pauses
   UNION ALL SELECT subscription_id, 'Paused', json_object('state', 'Paused',
     'reason', json_object('kind', 'StartsRefused'), 'pausedAt', paused_at) FROM subscription_starts_refused_pauses
@@ -103,6 +105,7 @@ const STATE_TABLES = [
   "subscription_actives",
   "subscription_requested_pauses",
   "subscription_delivery_failed_pauses",
+  "subscription_credit_exhausted_pauses",
   "subscription_crew_failing_pauses",
   "subscription_starts_refused_pauses",
 ];
@@ -684,6 +687,14 @@ export abstract class TenantSubscriptions extends TenantSessions {
         iso(now),
       );
     }
+    if (reason.kind === "CreditExhausted") {
+      sql.exec(
+        "INSERT INTO subscription_credit_exhausted_pauses (subscription_id, turn_id, paused_at) VALUES (?, ?, ?)",
+        row.subscription_id,
+        reason.turnId,
+        iso(now),
+      );
+    }
     if (reason.kind === "CrewFailing") {
       sql.exec(
         "INSERT INTO subscription_crew_failing_pauses (subscription_id, paused_at) VALUES (?, ?)",
@@ -746,7 +757,9 @@ export abstract class TenantSubscriptions extends TenantSessions {
       .where(eq(tenantSchema.subscriptions.sessionId, settled.sessionId))
       .all();
     const subscriptionIds = active.map(({ subscriptionId }) => subscriptionId);
-    if (settled.kind === "Completed" || !settled.advancesStreak) {
+    if (settled.kind === "Failed" && settled.reason === "CreditExhausted") {
+      for (const subscriptionId of subscriptionIds) this.pauseCreditExhausted(subscriptionId, settled.turnId, now);
+    } else if (settled.kind === "Completed" || !settled.advancesStreak) {
       if (subscriptionIds.length > 0) {
         db.delete(tenantSchema.subscriptionSessionFailures)
           .where(inArray(tenantSchema.subscriptionSessionFailures.subscriptionId, subscriptionIds))
@@ -857,6 +870,10 @@ export abstract class TenantSubscriptions extends TenantSessions {
           subscriptionId,
         );
       }
+      if (event.event === "TurnFailed" && event.reason === "CreditExhausted") {
+        this.pauseCreditExhausted(subscriptionId, event.turnId, now);
+        continue;
+      }
       if (
         ((event.event === "TurnFailed" && !capacityFailure(event.reason)) || event.event === "SessionFailed") &&
         this.countFailure(subscriptionId, "CrewFailing", now)
@@ -865,6 +882,12 @@ export abstract class TenantSubscriptions extends TenantSessions {
       }
       if (crew.listed === 1) this.deliverIfDue(subscriptionId, now);
     }
+  }
+
+  private pauseCreditExhausted(subscriptionId: string, turnId: string, now: number): void {
+    const row = this.subscriptionRow(subscriptionId);
+    if (row === null) throw new Error(`subscription ${subscriptionId} vanished before its CreditExhausted pause`);
+    this.pause(row, { kind: "CreditExhausted", turnId }, now);
   }
 
   private countFailure(subscriptionId: string, category: keyof typeof FAILURE_CATEGORIES, now: number): boolean {
