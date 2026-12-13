@@ -135,14 +135,14 @@ test("a snapshot answer during a replay leaves no fresh request for a stopped bo
   });
   try {
     await reached.promise;
-    host.send({
+    const failed = host.send({
       type: "SnapshotFailed",
       snapshotId: request.snapshotId,
       reason: "BoxNotFound",
       detail: "this host runs no box of the session",
       failedAt: new Date(Date.now()).toISOString(),
     });
-    await Promise.all(world.hostChannelSockets(host.hostId).map((socket) => socket.inFlight()));
+    await host.acks(failed);
   } finally {
     released.resolve();
     channel.send = send;

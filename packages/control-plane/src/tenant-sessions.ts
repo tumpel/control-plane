@@ -4008,6 +4008,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
         const detail = `the host had not answered snapshot ${expired.snapshot_id} when its upload URLs expired, so stopping the session again gave it up`;
         this.recordSnapshotFailure(expired, "NotAnswered", detail, iso(now));
       }
+      if (live.length === 0) {
+        await this.stopBox(tenantId, session, latest);
+        return { kind: "Stopping", session: this.presentSession(tenantId, sessionId) };
+      }
       const stoppingOnBox = (): SessionRow | null => {
         const current = this.sessionRow(sessionId);
         return current?.state === "Stopping" && current.box_id === session.box_id && current.host_id === session.host_id
@@ -4018,15 +4022,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
         const order = await this.snapshotOrder(request, request.created_at);
         const current = stoppingOnBox();
         if (current === null) return { kind: "Stopping", session: this.presentSession(tenantId, sessionId) };
-        const [stillPending] = this.ctx.storage.sql
-          .exec("SELECT 1 FROM snapshot_requests WHERE snapshot_id = ?", request.snapshot_id)
-          .toArray();
+        const stillPending = durableDb(this.ctx.storage, tenantSchema)
+          .select({ snapshotId: tenantSchema.snapshotRequests.snapshotId })
+          .from(tenantSchema.snapshotRequests)
+          .where(eq(tenantSchema.snapshotRequests.snapshotId, request.snapshot_id))
+          .get();
         if (stillPending === undefined) continue;
         await this.host(current.host_id).send(order);
       }
-      const current = stoppingOnBox();
-      if (current === null) return { kind: "Stopping", session: this.presentSession(tenantId, sessionId) };
-      await this.stopBox(tenantId, current, latest);
       return { kind: "Stopping", session: this.presentSession(tenantId, sessionId) };
     }
     if (session.state === "Suspended" || session.state === "Stopped" || session.state === "Failed") {
