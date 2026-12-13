@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ChannelProtocol, ProblemSchema, SessionSchema } from "@tumpel/schemas";
+import { BoxMemoryLimit, ChannelProtocol, SessionSchema, TurnSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { request } from "./harness/server.ts";
+import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { type Host, TENANT_ID, World } from "./harness/world.ts";
 
 type Session = z.infer<typeof SessionSchema>;
@@ -275,7 +276,7 @@ test("a deletion backlog over 100 keys drains in bounded batches within the SQL 
   assert.equal(maxParams, 100);
 });
 
-test("archiving an Idle session refuses a concurrent turn sent while awaiting BoxDiscard", async (t) => {
+test("archiving an Idle session wakes a concurrent turn on a fresh box while awaiting BoxDiscard", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await currentHost(world);
@@ -308,19 +309,23 @@ test("archiving an Idle session refuses a concurrent turn sent while awaiting Bo
     headers,
     body: JSON.stringify({ prompt: "turn racing archive" }),
   });
-  assert.equal(sent.status, 409, await sent.clone().text());
-  assert.equal(ProblemSchema.parse(await sent.json()).code, "SessionArchived");
+  assert.equal(sent.status, 200, await sent.clone().text());
+  const woken = TurnSchema.parse(await sent.json());
+  assert.notEqual(woken.boxId, boxId);
 
   release.resolve();
   const archived = await archiving;
   await world.settle();
   assert.equal(archived.status, 200, await archived.clone().text());
-  assert.equal(SessionSchema.parse(await archived.json()).state, "Archived");
   assert.deepEqual(host.take("BoxDiscard"), { type: "BoxDiscard", sessionId, boxId });
-  assert.equal(host.received("TurnOffer").length, 0);
+  assert.equal(host.takeOffer().boxId, woken.boxId);
+  assert.equal(host.holds("TurnOffer"), false);
 
-  await host.says({ type: "BoxSuspended", sessionId, boxId, diskBytes: 4_294_967_296 });
-  assert.equal((await readSession(world, sessionId)).state, "Archived");
+  await assert.rejects(
+    host.says({ type: "BoxSuspended", sessionId, boxId, diskBytes: 4_294_967_296 }),
+    /not its current box on that host/,
+  );
+  assert.notEqual((await readSession(world, sessionId)).state, "Suspended");
   assert.deepEqual(
     world.tenantSql().exec("SELECT * FROM suspended_disks WHERE session_id = ?", sessionId).toArray(),
     [],
@@ -328,6 +333,88 @@ test("archiving an Idle session refuses a concurrent turn sent while awaiting Bo
 
   await world.tick(0);
   assert.equal(await world.store.head(storageKey), null);
+});
+
+test("a refused Suspended wake keeps the retained box, so a later BoxGone still stops the session", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await currentHost(world);
+  const { sessionId, boxId } = await idle(world, host, "suspend, then refuse the wake");
+  await host.says({ type: "BoxSuspended", sessionId, boxId, diskBytes: 4_294_967_296 });
+  host.quiet();
+  const channel = world.hostChannel(host.hostId);
+  const raiseWake = channel.raiseWake.bind(channel);
+  const reached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  t.mock.method(channel, "raiseWake", async () => {
+    reached.resolve();
+    await release.promise;
+    return raiseWake();
+  });
+
+  const headers = { authorization: `Bearer ${world.owner.token}`, "content-type": "application/json" };
+  const sending = request(`${world.origin}/v1/sessions/${sessionId}/turns`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ prompt: "wake into a refusal" }),
+  });
+  await reached.promise;
+  host.reportsHealth("Deteriorated");
+  const health = (): unknown =>
+    world.tenantSql().exec("SELECT reported_health FROM host_reports WHERE host_id = ?", host.hostId).one()
+      .reported_health;
+  for (let turn = 0; turn < 1000 && health() !== "Deteriorated"; turn++) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.equal(health(), "Deteriorated");
+  release.resolve();
+  const sent = await sending;
+  assert.equal(sent.status, 200, await sent.clone().text());
+  await world.settle();
+  assert.equal(host.holds("TurnOffer"), false);
+  const { state, box_id } = world
+    .tenantSql()
+    .exec<{ state: string; box_id: string }>("SELECT state, box_id FROM sessions WHERE session_id = ?", sessionId)
+    .one();
+  assert.deepEqual([state, box_id], ["Suspended", boxId]);
+
+  await host.says({ type: "BoxGone", sessionId, boxId });
+  assert.equal((await readSession(world, sessionId)).state, "Stopped");
+  assert.deepEqual(
+    world.tenantSql().exec("SELECT * FROM suspended_disks WHERE session_id = ?", sessionId).toArray(),
+    [],
+  );
+});
+
+test("a Suspended wake that must evict an idle box keeps its retained placement until the offer commits", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1", {
+    protocolVersion: ChannelProtocol.Version,
+    usage: { ...DEFAULT_USAGE, memoryBudgetMib: BoxMemoryLimit.DefaultMib },
+  });
+  const suspended = await idle(world, host, "suspend first");
+  await host.says({ type: "BoxSuspended", ...suspended, diskBytes: 4_294_967_296 });
+  const busy = await idle(world, host, "keep the room");
+  await host.reports({ memoryHeldMib: BoxMemoryLimit.DefaultMib });
+
+  const sent = await world.fetch(
+    world.owner,
+    "POST",
+    `/v1/sessions/${suspended.sessionId}/turns`,
+    JSON.stringify({ prompt: "wake past an idle box" }),
+  );
+  assert.equal(sent.status, 200, await sent.clone().text());
+  assert.equal(host.holds("TurnOffer"), false);
+  const { state, host_id, box_id } = world
+    .tenantSql()
+    .exec<{ state: string; host_id: string; box_id: string }>(
+      "SELECT state, host_id, box_id FROM sessions WHERE session_id = ?",
+      suspended.sessionId,
+    )
+    .one();
+  assert.deepEqual([state, host_id, box_id], ["Suspended", host.hostId, suspended.boxId]);
+  assert.notEqual((await readSession(world, busy.sessionId)).state, "Idle");
 });
 
 test("revoking a host stops its suspended sessions and clears their retained disks", async (t) => {

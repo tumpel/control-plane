@@ -205,7 +205,7 @@ export class Supervisor {
     this.heartbeatWith(this.holding());
   }
 
-  private heartbeatWith(holding: Holding): void {
+  private heartbeatWith(holding: Holding, health?: string): void {
     const telemetry = this.telemetry;
     this.telemetry = { instruments: [], samples: [], turns: [] };
     this.beatsSent += 1;
@@ -219,7 +219,12 @@ export class Supervisor {
       heldTurnIds: holding.heldTurnIds,
       ack: this.heard,
       telemetry,
+      ...(health === undefined ? {} : { health }),
     });
+  }
+
+  reportsHealth(health: string): void {
+    this.heartbeatWith(this.holding(), health);
   }
 
   measures(batch: MetricBatch): void {
@@ -352,6 +357,10 @@ export class Supervisor {
       this.held.add(envelope.message.sessionId);
       this.released.delete(envelope.message.sessionId);
       this.turns.add(envelope.message.turnId);
+      this.lineSeqs.set(
+        envelope.message.sessionId,
+        Math.max(this.lineSeqs.get(envelope.message.sessionId) ?? 0, envelope.message.lastLineSeq),
+      );
     }
     if (envelope.message.type === "BoxDiscard") this.released.add(envelope.message.sessionId);
     this.inbox.push(envelope.message);

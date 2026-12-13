@@ -177,7 +177,6 @@ export abstract class TenantSubscriptions extends TenantSessions {
       query`SELECT state FROM sessions WHERE session_id = ${create.sessionId}`,
     );
     if (session === undefined) return { kind: "NotFound" };
-    if (session.state === "Archived") return { kind: "Archived" };
     if (session.state === "Failed") return { kind: "Failed" };
     if (create.crewTags.length > 0) {
       const persona = this.subscriptionSession(create.sessionId);

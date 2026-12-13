@@ -235,13 +235,21 @@ test("a delivery during a drain is refused and keeps the trigger, and the next d
   assert.equal(await routed(closed.triggerId), false);
 });
 
-test("a delivery for an archived Foreman records the refusal and deletes the trigger and its route", async (t) => {
-  const { world, host, foreman, arm, held, routed, refusals, rows, written } = await armed(t);
-  const trigger = await arm("wake-gone");
-  await host.finishes(foreman.offer);
+test("a delivery for a failed Foreman records the refusal and deletes the trigger and its route", async (t) => {
+  const { world, host, personaId, ownerCreate, held, routed, refusals, rows, written } = await armed(t);
+  const failed = await startBox(world, host, personaId, "fail the clone", "Warm");
+  const created = await ownerCreate("wake-gone", failed.session.sessionId);
+  assert.equal(created.status, 200, await created.clone().text());
+  const trigger = TriggerSchema.parse(await created.json());
+  await host.says({
+    type: "TurnRepositoryCloneFailed",
+    turnId: failed.offer.turnId,
+    cause: "Refused",
+    detail: "git reported: repository not found",
+    failedAt: new Date().toISOString(),
+  });
   await world.settle();
-  const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${foreman.session.sessionId}/archive`);
-  assert.equal(archived.status, 200, await archived.clone().text());
+  assert.equal((await world.session(failed.session.sessionId)).state, "Failed");
   const before = rows();
   assert.equal((await deliver(world, "status", status("success"))).status, 204);
   await world.settle();
@@ -272,7 +280,7 @@ const archivedWhileSending = (world: World, sessionId: string): void => {
 };
 
 for (const path of ["idle", "stopped"] as const) {
-  test(`an archive that lands while the send to a ${path} Foreman awaits commits no turn and deletes the trigger`, async (t) => {
+  test(`an archive that lands while the send to a ${path} Foreman awaits wakes the Foreman on a fresh box and deletes the trigger`, async (t) => {
     const { world, host, foreman, arm, prompts, held, routed, refusals } = await armed(t);
     const trigger = await arm(`wake-${path}-archived`);
     await host.finishes(foreman.offer);
@@ -282,9 +290,12 @@ for (const path of ["idle", "stopped"] as const) {
     archivedWhileSending(world, foreman.session.sessionId);
     assert.equal((await deliver(world, "status", status("success"))).status, 204);
     await world.settle();
-    assert.equal((await world.session(foreman.session.sessionId)).state, "Archived");
-    assert.deepEqual(prompts(), []);
-    assert.equal(refusals(), 1);
+    const woken = await host.next("TurnOffer");
+    assert.equal(woken.sessionId, foreman.session.sessionId);
+    assert.notEqual(woken.boxId, foreman.offer.boxId);
+    assert.deepEqual(woken.snapshots, []);
+    assert.deepEqual(prompts(), [FILLED]);
+    assert.equal(refusals(), 0);
     assert.equal(held(trigger.triggerId), 0);
     assert.equal(await routed(trigger.triggerId), false);
   });

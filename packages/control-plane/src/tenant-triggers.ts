@@ -280,7 +280,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       .where(eq(sessions.sessionId, sessionId))
       .get();
     if (session === undefined) return { kind: "NotFound" };
-    if (session.state === "Archived" || session.state === "Failed") return { kind: session.state };
+    if (session.state === "Failed") return { kind: "Failed" };
     if (session.personaId !== create.personaId || session.model !== create.model) {
       return { kind: "SessionMismatch", personaId: session.personaId, model: session.model };
     }
@@ -545,7 +545,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     const refusal = refusalOf(
       session === null ? sessionNotFound(sessionId) : sendFailure(sent, sessionId, session, hosts),
     );
-    if (sent.kind !== "NotFound" && sent.kind !== "Archived" && sent.kind !== "Failed") {
+    if (sent.kind !== "NotFound" && sent.kind !== "Failed") {
       return this.refuseFire(trigger, origin, refusal, now);
     }
     if (scheduleClaim !== null) return this.refuseFire(trigger, origin, refusal, now, true);

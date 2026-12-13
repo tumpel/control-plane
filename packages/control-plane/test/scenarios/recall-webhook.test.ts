@@ -111,7 +111,7 @@ test("a recall wake claim commits with the turn", async (t) => {
   );
 });
 
-test("overlapping and replayed recall deliveries send one turn and record one archived refusal", async (t) => {
+test("overlapping and replayed recall deliveries send one turn and record one failed refusal", async (t) => {
   const cursors: number[] = [];
   const events: { seq: number; providerSessionId: string }[] = [];
   const { world, connectorId, path, headers, payload } = await recallConnector(t, (after) => {
@@ -139,17 +139,22 @@ test("overlapping and replayed recall deliveries send one turn and record one ar
   assert.equal(attached.status, 200, await attached.clone().text());
 
   const host = await world.hostOnline("recall-host");
-  const archived = await world.startSession({ prompt: "archive this session", tags: [] });
-  const archivedOffer = host.takeOffer();
-  await host.claims(archivedOffer);
-  await host.finishes(archivedOffer);
-  const archive = await world.fetch(world.owner, "POST", `/v1/sessions/${archived.sessionId}/archive`);
-  assert.equal(archive.status, 200, await archive.clone().text());
+  const failed = await world.startSession({ prompt: "fail this session", tags: [] });
+  const failedOffer = host.takeOffer();
+  await host.claims(failedOffer);
+  await host.says({
+    type: "TurnRepositoryCloneFailed",
+    turnId: failedOffer.turnId,
+    cause: "Refused",
+    detail: "git reported: repository not found",
+    failedAt: new Date().toISOString(),
+  });
+  await world.settle();
   const active = await world.startSession({ prompt: "keep this session", tags: [], boxRetention: "Warm" });
   const initialOffer = host.takeOffer();
   await host.claims(initialOffer);
   await host.finishes(initialOffer);
-  events.push({ seq: 1, providerSessionId: active.sessionId }, { seq: 2, providerSessionId: archived.sessionId });
+  events.push({ seq: 1, providerSessionId: active.sessionId }, { seq: 2, providerSessionId: failed.sessionId });
 
   const invalid = await world.request(path, { method: "POST", headers, body: payload.replace('"seq":1', '"seq":2') });
   assert.equal(invalid.status, 401);
@@ -192,12 +197,12 @@ test("overlapping and replayed recall deliveries send one turn and record one ar
       .sort(),
     [initialOffer.turnId, wakeOffer.turnId].sort(),
   );
-  const archivedTurns = await world.fetch(world.owner, "GET", `/v1/sessions/${archived.sessionId}/turns`);
+  const failedTurns = await world.fetch(world.owner, "GET", `/v1/sessions/${failed.sessionId}/turns`);
   assert.deepEqual(
     TurnSchema.array()
-      .parse(await archivedTurns.json())
+      .parse(await failedTurns.json())
       .map(({ turnId }) => turnId),
-    [archivedOffer.turnId],
+    [failedOffer.turnId],
   );
   const refused = await world.fetch(world.owner, "GET", "/v1/events?afterEventId=0&event=RecallWakeRefused");
   const { events: refusals } = EventPageSchema.parse(await refused.json());
@@ -206,7 +211,7 @@ test("overlapping and replayed recall deliveries send one turn and record one ar
       assert.equal(event.event, "RecallWakeRefused");
       return [event.sessionId, event.seq, event.type, event.refusal.code];
     }),
-    [[archived.sessionId, 2, "item.noted", "SessionArchived"]],
+    [[failed.sessionId, 2, "item.noted", "SessionFailed"]],
   );
   const cursor = world.tenantSql().exec("SELECT cursor FROM recall_webhooks WHERE connector_id = ?", connectorId).one();
   assert.equal(cursor.cursor, 2);
