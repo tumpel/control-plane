@@ -12,7 +12,6 @@ type ProblemCode = z.infer<typeof ProblemCodeSchema>;
 type TriggerStartRefusal = z.infer<typeof TriggerStartRefusalSchema>;
 
 export const REPEATED_NON_TRANSIENT_FAILURE_LIMIT = 2;
-export const REPEATED_CAPACITY_FAILURE_LIMIT = 10;
 
 const NON_TRANSIENT_FAILURE_CODES: Partial<Record<TurnFailureReason, ProblemCode>> = {
   RepositoryCloneFailed: "RepositoryUnreadable",
