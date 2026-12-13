@@ -653,6 +653,7 @@ export class HostChannel extends DurableObject<Env> {
         const { prepared } = await tenantApi(this.env.TENANT, tenantId).call("prepareOffer", {
           tenantId,
           turnId: offer.turnId,
+          boxId: offer.boxId,
           hostId: host.host_id,
           now: Date.now(),
         });

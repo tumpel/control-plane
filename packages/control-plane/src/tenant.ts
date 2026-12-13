@@ -878,8 +878,8 @@ export class Tenant extends TenantRecallWebhooks {
     readUsage: () => ({ usage: this.usageMeter().usage(Date.now()) }),
     readLimits: () => ({ limits: this.limits }),
     setLimits: async (input) => ({ limits: await this.setLimits(input) }),
-    prepareOffer: async ({ tenantId, turnId, hostId, now }) => ({
-      prepared: await this.prepareOffer(tenantId, turnId, hostId, now),
+    prepareOffer: async ({ tenantId, turnId, hostId, boxId, now }) => ({
+      prepared: await this.prepareOffer(tenantId, turnId, hostId, boxId, now),
     }),
     hostMessage: async ({ tenantId, hostId, message }) => ({
       reply: await this.hostMessage(tenantId, hostId, message),

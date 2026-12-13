@@ -174,6 +174,7 @@ import {
   STORE_DELETE_BATCH,
 } from "./snapshot-manifests.ts";
 import { STEER_CONNECTOR_ID, STEER_SETTINGS_PATH, steerSettings } from "./steer.ts";
+import { storageFailed } from "./storage.ts";
 import { clearSupersededFailure, forgetSupervisorUpdates, type SupervisorUpdateMessage } from "./supervisor-updates";
 import { armTenantAlarm } from "./tenant-alarm.ts";
 import type { TenantInput } from "./tenant-api.ts";
@@ -3302,16 +3303,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (!inserted) return { kind: "NotFound" };
     const { hosts, usages } = admitted;
     await this.offerHeld(tenantId, null, { reads: { hosts, usages, held: this.heldBoxes() }, refused: new Set() });
-    const placed = this.turnRow(turnId);
-    if (placed !== null) {
-      return {
-        kind: "Started",
-        started: {
-          session: this.presentSession(tenantId, sessionId),
-          turn: toTurn(tenantId, placed, null, NONE_STALE),
-        },
-      };
-    }
+    const placed = this.getTurn(tenantId, turnId);
+    if (placed !== null)
+      return { kind: "Started", started: { session: this.presentSession(tenantId, sessionId), turn: placed } };
     await this.wakeDiskShort(tenantId, [queued.box.boxDiskMib]);
     const session = this.presentSession(tenantId, sessionId);
     return { kind: "Started", started: { session, turn: session.lastTurn } };
@@ -3658,7 +3652,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const turn = this.runTurn(session, session.host_id, boxId, send, caller, now, claim, onCreated);
       if ("kind" in turn) return turn;
       await this.offer(tenantId, { ...session, box_id: boxId }, turn);
-      return { kind: "Sent", turn: toTurn(tenantId, turn, null, NONE_STALE) };
+      return { kind: "Sent", turn: this.presentTurn(tenantId, turn.turn_id) };
     }
     const missingTurnIds = isCold(session.state) ? [] : this.unsnapshottedTurns(sessionId);
     if (missingTurnIds.length > 0) {
@@ -3733,7 +3727,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (!isCold(current.state)) {
       await this.host(current.host_id).send({ type: "BoxDiscard", sessionId, boxId: current.box_id });
     }
-    return { kind: "Sent", turn: toTurn(tenantId, turn, null, NONE_STALE) };
+    return { kind: "Sent", turn: this.presentTurn(tenantId, turn.turn_id) };
   }
 
   private async offerElsewhere(tenantId: string, session: SessionRow, turn: TurnRow): Promise<void> {
@@ -4656,6 +4650,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return toTurn(tenantId, read, this.turnImage(turnId), this.staleHosts());
   }
 
+  private presentTurn(tenantId: string, turnId: string): Turn {
+    const turn = this.getTurn(tenantId, turnId);
+    if (turn === null) throw new Error(`turn ${turnId} vanished while it was read back`);
+    return turn;
+  }
+
   private getTurn(tenantId: string, turnId: string, stale: StaleHosts = NONE_STALE): Turn | null {
     const row = this.turnRow(turnId);
     return row === null ? null : toTurn(tenantId, row, this.turnImage(turnId), stale);
@@ -4831,10 +4831,29 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return { ...known, kind: "Lines" };
   }
 
-  protected async prepareOffer(tenantId: string, turnId: string, hostId: string, now: number): Promise<PreparedOffer> {
+  protected async prepareOffer(
+    tenantId: string,
+    turnId: string,
+    hostId: string,
+    boxId: string,
+    now: number,
+  ): Promise<PreparedOffer> {
+    const pending = (turn: TurnRow | null): turn is TurnRow =>
+      turn?.state === "Offered" && turn.host_id === hostId && turn.box_id === boxId && turn.offer_sent === 1;
     const turn = this.turnRow(turnId);
-    if (turn === null || turn.state !== "Offered" || turn.host_id !== hostId || turn.offer_sent !== 1)
+    if (!pending(turn)) return { kind: "Withdrawn" };
+    return this.preparePending(tenantId, turn, hostId, now).catch((error: unknown) => {
+      if (!storageFailed(error)) throw error;
+      if (pending(this.turnRow(turnId))) {
+        const detail = `object storage failed while the control plane prepared the turn's offer: ${error.message}; send the turn again`;
+        this.ctx.waitUntil(this.failTurn(tenantId, turnId, "StorageFailed", detail, iso(now)));
+      }
       return { kind: "Withdrawn" };
+    });
+  }
+
+  private async preparePending(tenantId: string, turn: TurnRow, hostId: string, now: number): Promise<PreparedOffer> {
+    const turnId = turn.turn_id;
     const session = this.sessionRow(turn.session_id);
     if (session === null) return { kind: "Withdrawn" };
     if (session.harness === "Antigravity" && !(await this.antigravityHost(hostId))) return { kind: "Withdrawn" };
