@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
-import { ChannelProtocol } from "@tumpel/schemas";
+import { ChannelProtocol, CloseCode } from "@tumpel/schemas";
 import { z } from "zod";
 import { MAX_PACKS_PER_MANIFEST } from "../../src/snapshot-manifests.ts";
 import {
@@ -564,14 +564,17 @@ test("a pack shared with another session survives a reset between a store and it
   const collected = snapshotAsked(host, session.sessionId);
   world.store.failure = { operation: "delete", prefix: session.storageKey };
   await answers(world, host, collected, [sha256("second pack")], []).catch(() => undefined);
+  assert.equal((await host.closed()).code, CloseCode.StoreFailed);
   world.store.failure = null;
   await world.restartTenant();
+  const back = await world.reconnect(host);
+  await world.settle();
 
   await world.sendTurn(session.sessionId, "change another file");
-  const third = host.takeOffer();
-  await host.claims(third);
-  await host.completes(third);
-  await answers(world, host, snapshotAsked(host, session.sessionId), [sha256("third pack")], []);
+  const third = back.takeOffer();
+  await back.claims(third);
+  await back.completes(third);
+  await answers(world, back, snapshotAsked(back, session.sessionId), [sha256("third pack")], []);
   await world.tick(61 * MINUTE_MS);
   await world.tick(10 * MINUTE_MS);
   assert.ok((await cleanupSteps(world)) > 0, "the collection starts a cleanup run");
