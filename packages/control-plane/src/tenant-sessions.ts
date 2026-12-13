@@ -1172,7 +1172,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return session;
   }
 
-  private turnRow(turnId: string): TurnRow | null {
+  protected turnRow(turnId: string): TurnRow | null {
     const [row] = this.ctx.storage.sql.exec<TurnRow>(`${TURN_SELECT} WHERE turn_id = ?`, turnId).toArray();
     return row ?? null;
   }
@@ -3658,7 +3658,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const turn = this.runTurn(session, session.host_id, boxId, send, caller, now, claim, onCreated);
       if ("kind" in turn) return turn;
       await this.offer(tenantId, { ...session, box_id: boxId }, turn);
-      return { kind: "Sent", turn: toTurn(tenantId, turn, null, NONE_STALE) };
+      return { kind: "Sent", turn: this.presentTurn(tenantId, turn.turn_id) };
     }
     const missingTurnIds = isCold(session.state) ? [] : this.unsnapshottedTurns(sessionId);
     if (missingTurnIds.length > 0) {
@@ -3733,7 +3733,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (!isCold(current.state)) {
       await this.host(current.host_id).send({ type: "BoxDiscard", sessionId, boxId: current.box_id });
     }
-    return { kind: "Sent", turn: toTurn(tenantId, turn, null, NONE_STALE) };
+    return { kind: "Sent", turn: this.presentTurn(tenantId, turn.turn_id) };
   }
 
   private async offerElsewhere(tenantId: string, session: SessionRow, turn: TurnRow): Promise<void> {
@@ -4656,6 +4656,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return toTurn(tenantId, read, this.turnImage(turnId), this.staleHosts());
   }
 
+  private presentTurn(tenantId: string, turnId: string): Turn {
+    const turn = this.getTurn(tenantId, turnId);
+    if (turn === null) throw new Error(`turn ${turnId} vanished while it was read back`);
+    return turn;
+  }
+
   private getTurn(tenantId: string, turnId: string, stale: StaleHosts = NONE_STALE): Turn | null {
     const row = this.turnRow(turnId);
     return row === null ? null : toTurn(tenantId, row, this.turnImage(turnId), stale);
@@ -4829,6 +4835,20 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (chunk !== null && (turnId === null || chunk.turnId === turnId))
       return { ...known, kind: "Chunk", storageKey: chunk.storageKey, range: { offset: 0, length: chunk.size } };
     return { ...known, kind: "Lines" };
+  }
+
+  protected failUnpreparedOffer(tenantId: string, entered: TurnRow, error: Error, now: number): PreparedOffer {
+    const turn = this.turnRow(entered.turn_id);
+    if (
+      turn?.state === "Offered" &&
+      turn.offer_sent === 1 &&
+      turn.host_id === entered.host_id &&
+      turn.box_id === entered.box_id
+    ) {
+      const detail = `object storage failed while the control plane prepared the turn's offer: ${error.message}; send the turn again`;
+      this.ctx.waitUntil(this.failTurn(tenantId, turn.turn_id, "StorageFailed", detail, iso(now)));
+    }
+    return { kind: "Withdrawn" };
   }
 
   protected async prepareOffer(tenantId: string, turnId: string, hostId: string, now: number): Promise<PreparedOffer> {
@@ -5679,7 +5699,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
   }
 
-  protected async failTurn(
+  private async failTurn(
     tenantId: string,
     turnId: string,
     reason: TurnFailureReason,

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { FailedTurnSchema, PersonaMetadataListSchema, ProblemSchema } from "@tumpel/schemas";
+import { ChannelProtocol, FailedTurnSchema, PersonaMetadataListSchema, ProblemSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { World } from "./harness/world.ts";
 
@@ -64,6 +64,36 @@ test("a turn whose offer settings put fails answers Failed StorageFailed and is 
   await host.beats();
   await host.beats();
   assert.equal(host.holds("TurnOffer"), false);
+});
+
+test("a warm box whose replayed offer meets a storage failure is welcomed and its turn fails StorageFailed", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
+  const session = await world.startSession({ prompt: "finish and stay warm", tags: [], boxRetention: "Warm" });
+  const first = host.takeOffer();
+  await host.claims(first);
+  await host.finishes(first);
+  await world.fetch(
+    world.owner,
+    "POST",
+    `/v1/sessions/${session.sessionId}/turns`,
+    JSON.stringify({ prompt: "replayed after a reconnect" }),
+  );
+  const offer = host.takeOffer();
+  world.store.failure = { operation: "put", prefix: `${world.owner.tenantId}/persona-files/` };
+  const carried = host.carried();
+
+  const back = await world.reconnect(host, { carried: { ...carried, received: carried.received - 1 } });
+
+  await world.until("the reconnected host is welcomed", () => back.isWelcomed(), Boolean);
+  const failed = await world.until(
+    `turn ${offer.turnId} failing`,
+    () => world.turn(offer.turnId),
+    (turn) => turn.state === "Failed",
+  );
+  assert.equal(FailedTurnSchema.parse(failed).reason, "StorageFailed");
+  assert.deepEqual(back.take("TurnWithdrawn"), { type: "TurnWithdrawn", turnId: offer.turnId });
 });
 
 test("tumpel_persona_get over MCP answers a tool error that starts with StorageFailed", async (t) => {
