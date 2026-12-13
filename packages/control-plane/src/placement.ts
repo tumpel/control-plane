@@ -279,6 +279,16 @@ export const carries = (host: Host, image: Pick<ImageAvailability, "architecture
 
 export type NeverPlaceableCause = z.infer<typeof NeverPlaceableCauseSchema>;
 
+export const fitsHost = (usage: ReportedHostUsage, policy: AdmissionPolicy, box: BoxSize): boolean =>
+  box.boxMemoryMib <= admissionBudgetMib(usage, policy.memoryOversubscriptionPercent) &&
+  box.boxDiskMib <= diskAdmissionBudgetMib(usage, policy.diskOversubscriptionPercent);
+
+export const keepsPausedWait = (
+  host: Pick<Host, "placement"> & AdmissionPolicy,
+  usage: ReportedHostUsage,
+  box: BoxSize,
+): boolean => host.placement === "Paused" && fitsHost(usage, host, box);
+
 export const neverPlaceable = (
   hosts: readonly Host[],
   usages: readonly ReportedHostUsage[],
@@ -292,11 +302,11 @@ export const neverPlaceable = (
   const budgets = [];
   for (const host of carrying) {
     const usage = usages.find(({ hostId }) => hostId === host.hostId);
-    if (usage === undefined) return null;
-    const memory = admissionBudgetMib(usage, host.memoryOversubscriptionPercent);
-    const disk = diskAdmissionBudgetMib(usage, host.diskOversubscriptionPercent);
-    if (box.boxMemoryMib <= memory && box.boxDiskMib <= disk) return null;
-    budgets.push({ memory, disk });
+    if (usage === undefined || fitsHost(usage, host, box)) return null;
+    budgets.push({
+      memory: admissionBudgetMib(usage, host.memoryOversubscriptionPercent),
+      disk: diskAdmissionBudgetMib(usage, host.diskOversubscriptionPercent),
+    });
   }
   return {
     reason: "OverBudget",

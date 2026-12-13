@@ -209,16 +209,22 @@ const capitalized = (text: string): string => `${text.charAt(0).toUpperCase()}${
 const roomless = (hosts: readonly Unplaceable[]): boolean =>
   hosts.some(({ reason }) => reason === "MemoryFull" || reason === "UnderPressure" || reason === "Paused");
 
+const resumable = (hosts: readonly Unplaceable[], fix: string): string =>
+  hosts.some(({ reason }) => reason === "Paused")
+    ? `Resume a paused host, or ${fix.charAt(0).toLowerCase()}${fix.slice(1)}`
+    : fix;
+
 const roomFix = (hosts: readonly Unplaceable[], box: "Session" | "Setup", retry: string): string => {
   const full = fullUsages(hosts);
-  const action =
-    full.length > 0
-      ? memoryAction(full, box, retry)
-      : `wait for the host's running boxes to free memory or disk, or enrol another host, then ${retry}`;
-  return capitalized(hosts.some(({ reason }) => reason === "Paused") ? `resume a paused host, or ${action}` : action);
+  return full.length > 0
+    ? capitalized(memoryAction(full, box, retry))
+    : `Wait for the host's running boxes to free memory or disk, or enrol another host, then ${retry}`;
 };
 
-export const placeableFix = (hosts: Unplaceable[], box: "Session" | "Setup", retry: string): string => {
+export const placeableFix = (hosts: Unplaceable[], box: "Session" | "Setup", retry: string): string =>
+  resumable(hosts, unpausedFix(hosts, box, retry));
+
+const unpausedFix = (hosts: Unplaceable[], box: "Session" | "Setup", retry: string): string => {
   const [lacking] = hosts.flatMap((each) => (each.reason === "NoImage" ? [each.image] : []));
   if (lacking === undefined && hosts.some(({ reason }) => reason === "NoConnectors")) {
     return `Let a host update its supervisor to the current release, or use a persona without connectors, then ${retry}`;
@@ -275,7 +281,7 @@ export const unplaced = (
       code: "PoolExhausted",
       title: "No host has room for another box",
       detail: `no host of your tenant has room for another box: ${detail}`,
-      fix: roomFix(hosts, "Session", retry),
+      fix: resumable(hosts, roomFix(hosts, "Session", retry)),
     });
   }
   return refuse(409, {
