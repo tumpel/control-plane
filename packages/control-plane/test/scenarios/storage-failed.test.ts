@@ -63,11 +63,7 @@ test("a turn whose offer settings put fails answers Failed StorageFailed and is 
   await host.beats();
   await host.beats();
   await host.beats();
-  assert.equal(host.received("TurnOffer").length, 1);
-  assert.equal(
-    host.received("TurnOffer").some((offer) => "turnId" in offer && offer.turnId === turn.turnId),
-    false,
-  );
+  assert.equal(host.holds("TurnOffer"), false);
 });
 
 test("tumpel_persona_get over MCP answers a tool error that starts with StorageFailed", async (t) => {
