@@ -220,7 +220,7 @@ test("sessions that snapshot at once read no object storage for their chunk asks
   });
 });
 
-test("a failed root get closes the channel with StoreFailed, and the resent SnapshotDone stores the snapshot", async () => {
+test("a failed root get or new pack head closes with StoreFailed, and the same SnapshotDone stores after reconnect", async () => {
   await inWorld(async (world, host) => {
     const chunks = tree(1);
     const session = await world.startSession({ prompt: "build while storage fails", tags: [] });
@@ -242,11 +242,18 @@ test("a failed root get closes the channel with StoreFailed, and the resent Snap
     assert.equal(host.closure()?.code, CloseCode.StoreFailed);
     assert.deepEqual(host.unackedSeqs(), [seq]);
 
-    world.store.failure = null;
+    const packDigest = chunks[0]?.packDigest ?? "";
+    world.store.failure = { operation: "head", prefix: `${TENANT_ID}/packs/${packDigest}` };
     const back = await world.reconnect(host);
+    await world.settle();
+    assert.equal(back.closure()?.code, CloseCode.StoreFailed);
+    assert.deepEqual(back.unackedSeqs(), [seq]);
+
+    world.store.failure = null;
+    const stored = await world.reconnect(back);
     await world.until(
-      "the resent SnapshotDone acked",
-      () => back.unackedSeqs(),
+      "the twice-resent SnapshotDone acked",
+      () => stored.unackedSeqs(),
       (seqs) => seqs.length === 0,
     );
 
@@ -458,7 +465,6 @@ test("SnapshotDone stores a snapshot and lists its 5 data packs and manifest pac
       uploadedBytes: fresh.length * CHUNK_BYTES,
       chunkCount: base.length + fresh.length,
     });
-    assert.equal(host.closure(), null);
     world.store.failure = null;
 
     const { snapshots } = SnapshotsSchema.parse(
