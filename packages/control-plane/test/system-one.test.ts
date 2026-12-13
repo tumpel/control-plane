@@ -194,3 +194,72 @@ test("a provider that does not answer within arbiterCallSeconds fails", async ()
     /^TypeSafe model jev-latest did not answer POST https:\/\/api\.typesafe\.ai\/v1\/systemone within 1 s: The operation was aborted due to timeout/,
   );
 });
+
+test("a provider error that echoes the key reaches the caller with the key redacted", async () => {
+  const { fetcher } = answering(401, { error: { message: "Invalid key: Bearer sk-test was not found" } });
+
+  const result = await askSystemOne(fetcher, departmentCall("OpenRouter", "typesafe/jev-1.14"), 30);
+
+  assert.deepEqual(
+    result.kind === "ProviderFailed" && result.detail,
+    "OpenRouter model typesafe/jev-1.14 answered 401: Invalid key: Bearer [the arbiter's key] was not found",
+  );
+});
+
+test("a redirect is not followed and fails naming its target", async () => {
+  const calls: Call[] = [];
+  const fetcher: Fetch = async (url, init) => {
+    calls.push({ url, init });
+    return new Response(null, { status: 307, headers: { location: "https://elsewhere.example/v1/systemone" } });
+  };
+
+  const result = await askSystemOne(fetcher, departmentCall("OpenRouter", "typesafe/jev-1.14"), 30);
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.init.redirect, "manual");
+  assert.equal(result.kind, "ProviderFailed");
+  assert.match(result.kind === "ProviderFailed" ? result.detail : "", /redirect 307 to https:\/\/elsewhere\.example/);
+});
+
+test("a choice without probabilities, or missing one choice's probability, fails", async () => {
+  const bare = answering(200, {
+    model: "typesafe/jev-1.14",
+    answers: { ruling: { type: "choice", choice: "billing", confidence: 0.9 } },
+    usage: { input_tokens: 1, output_tokens: 1 },
+  });
+  const partial = answering(200, {
+    model: "typesafe/jev-1.14",
+    answers: {
+      ruling: { type: "choice", choice: "billing", confidence: 0.9, probabilities: { billing: 0.9, sales: 0.1 } },
+    },
+    usage: { input_tokens: 1, output_tokens: 1 },
+  });
+
+  const withoutAny = await askSystemOne(bare.fetcher, departmentCall("OpenRouter", "typesafe/jev-1.14"), 30);
+  const withoutOne = await askSystemOne(partial.fetcher, departmentCall("OpenRouter", "typesafe/jev-1.14"), 30);
+
+  assert.match(withoutAny.kind === "ProviderFailed" ? withoutAny.detail : "", /answers\.ruling\.probabilities/);
+  assert.match(withoutOne.kind === "ProviderFailed" ? withoutOne.detail : "", /no probability for "technical_support"/);
+});
+
+test("a model name longer than the protocol allows fails", async () => {
+  const { fetcher } = answering(200, {
+    model: "m".repeat(201),
+    answers: {
+      ruling: {
+        type: "choice",
+        choice: "billing",
+        confidence: 1,
+        probabilities: { billing: 1, technical_support: 0, sales: 0 },
+      },
+    },
+    usage: { input_tokens: 1, output_tokens: 1 },
+  });
+
+  const result = await askSystemOne(fetcher, departmentCall("OpenRouter", "typesafe/jev-1.14"), 30);
+
+  assert.match(
+    result.kind === "ProviderFailed" ? result.detail : "",
+    /^OpenRouter model typesafe\/jev-1\.14 answered with no valid System One choice answer: model:/,
+  );
+});
