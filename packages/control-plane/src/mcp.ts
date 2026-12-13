@@ -63,6 +63,7 @@ import {
   ProblemSchema,
   PutPersonaFilePatchSchema,
   RemovePersonaFilePatchSchema,
+  RulingRequestSchema,
   SecretMemberPathSchema,
   SecretSetPatchSchema,
   SecretSetPathSchema,
@@ -527,6 +528,13 @@ export const TOOLS: ToolDefinition[] = [
     "Replace an arbiter's name, provider, model and secretSetId. A turn may name only a secret set of its session's persona; any other is refused Forbidden.",
   ),
   rest("tumpel_arbiter_delete", "DELETE", "/v1/arbiters/{arbiterId}", ArbiterPathSchema, "Delete an arbiter."),
+  rest(
+    "tumpel_arbiter_rule",
+    "POST",
+    "/v1/arbiters/{arbiterId}/rulings",
+    ArbiterPathSchema.extend(RulingRequestSchema.shape),
+    "Ask an arbiter one question and get a ruling: the question, the state it is about as you write it, and at least two choices, each a key unique among them and a description of when it applies. Answers the picked key, its confidence and the probability of every choice. One call to the provider, never retried; asking again makes a new ruling the provider bills again. Refused ArbiterCredentialMissing when the arbiter's secret set holds no ApiKey for its provider, ArbiterDeclined when the model refuses the question, and ArbiterProviderFailed on a provider error, timeout or invalid answer, naming the provider's answer.",
+  ),
   {
     name: "tumpel_secret_set_create",
     description: `Draft a new secret set of variables and provider credentials, by member name. ${KEY_NAMES_RULE}`,

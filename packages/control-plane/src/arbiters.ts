@@ -1,13 +1,42 @@
-import { ArbiterCreateSchema, ArbiterPathSchema, ArbiterUpdateSchema } from "@tumpel/schemas";
+import {
+  ArbiterCreateSchema,
+  ArbiterPathSchema,
+  ArbiterUpdateSchema,
+  type MetricBatchSchema,
+  RulingRequestSchema,
+  type RulingSchema,
+} from "@tumpel/schemas";
+import type { z } from "zod";
+import { sha256Hex } from "./crypto.ts";
 import type { Authenticate } from "./github-handlers.ts";
 import { json, noContent, parseBody, problem } from "./http.ts";
+import { newId } from "./id.ts";
 import type { Caller } from "./identity.ts";
 import type { Env } from "./index.ts";
+import { settingsOf } from "./settings.ts";
+import { askSystemOne } from "./system-one.ts";
 import { tenantApi } from "./tenant-api.ts";
-import type { ArbiterWritten } from "./tenant-arbiters.ts";
+import type { Arbiter, ArbiterWritten } from "./tenant-arbiters.ts";
+
+type Ruling = z.infer<typeof RulingSchema>;
+type SamplePoint = z.infer<typeof MetricBatchSchema>["samples"][number];
 
 const ARBITERS_PATH = "/v1/arbiters";
 const ARBITER_PATH = /^\/v1\/arbiters\/([^/]+)$/;
+const RULINGS_PATH = /^\/v1\/arbiters\/([^/]+)\/rulings$/;
+
+const RULING_INSTRUMENTS: z.infer<typeof MetricBatchSchema>["instruments"] = [
+  { metric: "arbiter.ruling.latency", unit: "s", kind: "Sample", description: "How long the provider took to rule" },
+  {
+    metric: "arbiter.ruling.confidence",
+    unit: "1",
+    kind: "Sample",
+    description: "The confidence of the ruling's pick",
+  },
+  { metric: "arbiter.ruling.cost", unit: "uUSD", kind: "Sample", description: "What the provider billed for a ruling" },
+  { metric: "arbiter.ruling.tokens", unit: "{token}", kind: "Sample", description: "The tokens a ruling used" },
+  { metric: "arbiter.ruling.failed", unit: "1", kind: "Sample", description: "A ruling that failed, by reason" },
+];
 
 const notFound = (arbiterId: string): Response =>
   problem(404, {
@@ -79,6 +108,141 @@ const update = async (request: Request, env: Env, caller: Caller, arbiterId: str
   return refused(written, "arbiters.update", arbiterId, body.value);
 };
 
+const recordPoints = async (env: Env, tenantId: string, samples: SamplePoint[]): Promise<void> => {
+  await env.TENANT_METRICS.getByName(tenantId).record({ instruments: RULING_INSTRUMENTS, samples, turns: [] });
+};
+
+const rulingFailed = async (
+  env: Env,
+  tenantId: string,
+  dimensions: Record<string, string>,
+  reason: "CredentialMissing" | "Declined" | "ProviderFailed",
+): Promise<void> =>
+  recordPoints(env, tenantId, [
+    {
+      metric: "arbiter.ruling.failed",
+      at: new Date().toISOString(),
+      value: 1,
+      dimensions: { ...dimensions, reason },
+    },
+  ]);
+
+const rulingDocumentKey = (tenantId: string, rulingId: string): string => `${tenantId}/rulings/${rulingId}.json`;
+
+const rule = async (request: Request, env: Env, caller: Caller, arbiterId: string): Promise<Response> => {
+  const body = await parseBody(request, RulingRequestSchema, "arbiters.rule");
+  if (!body.ok) return body.response;
+  const { question, state, choices } = body.value;
+  const keys = choices.map(({ key }) => key);
+  const repeated = keys.find((key, index) => keys.indexOf(key) !== index);
+  if (repeated !== undefined) {
+    return problem(400, {
+      code: "InvalidRequest",
+      title: "Choice key repeated",
+      detail: `arbiters.rule offers the choice key ${JSON.stringify(repeated)} more than once`,
+      fix: "Give each choice its own key",
+    });
+  }
+  const { tenantId, principalId, origin } = caller;
+  const tenant = tenantApi(env.TENANT, tenantId);
+  const { found } = await tenant.call("arbiterKey", { tenantId, arbiterId });
+  if (found.kind === "NotFound") return notFound(arbiterId);
+  const arbiter: Arbiter = found.arbiter;
+  const dimensions = { arbiterId, provider: arbiter.provider, model: arbiter.model, callerKind: origin.kind };
+  if (found.kind === "CredentialMissing") {
+    await rulingFailed(env, tenantId, dimensions, "CredentialMissing");
+    return problem(409, {
+      code: "ArbiterCredentialMissing",
+      title: "Arbiter has no key",
+      detail: `arbiter ${arbiter.name} reads secret set ${found.secretSetName} (${arbiter.secretSetId}), which holds no ApiKey for ${arbiter.provider}`,
+      fix: `Write an ApiKey for ${arbiter.provider} into secret set ${found.secretSetName} from the dashboard or the CLI's --stdin${arbiter.provider === "OpenRouter" ? ", or sign in to OpenRouter with that set" : ""}, then ask again`,
+    });
+  }
+  const started = Date.now();
+  const answered = await askSystemOne(
+    (url, init) => fetch(url, init),
+    { provider: arbiter.provider, model: arbiter.model, key: found.key, question, state, choices },
+    settingsOf(env).arbiterCallSeconds,
+  );
+  const now = Date.now();
+  if (answered.kind !== "Ruled") {
+    await rulingFailed(env, tenantId, dimensions, answered.kind);
+    return answered.kind === "Declined"
+      ? problem(422, {
+          code: "ArbiterDeclined",
+          title: "Arbiter declined",
+          detail: answered.detail,
+          fix: answered.fix,
+        })
+      : problem(502, {
+          code: "ArbiterProviderFailed",
+          title: "Arbiter's provider failed",
+          detail: answered.detail,
+          fix: answered.fix,
+        });
+  }
+  const { ruling: answer } = answered;
+  const rulingId = newId();
+  const document = JSON.stringify({ state, choices, probabilities: answer.probabilities, answer: answer.answer });
+  const documentKey = rulingDocumentKey(tenantId, rulingId);
+  await env.STORE.put(documentKey, document);
+  const ruling: Ruling = {
+    rulingId,
+    tenantId,
+    arbiterId,
+    provider: arbiter.provider,
+    model: answer.model,
+    caller: origin,
+    question,
+    state,
+    choices,
+    pick: answer.pick,
+    confidence: answer.confidence,
+    probabilities: answer.probabilities,
+    inputTokens: answer.inputTokens,
+    outputTokens: answer.outputTokens,
+    cost: answer.cost,
+    latencyMilliseconds: now - started,
+    outcome: { kind: "Pending" },
+    createdAt: now,
+  };
+  const { recorded } = await tenant.call("recordRuling", {
+    tenantId,
+    ruling: {
+      ...ruling,
+      principalId,
+      document: {
+        key: documentKey,
+        digest: await sha256Hex(document),
+        size: new TextEncoder().encode(document).byteLength,
+      },
+    },
+  });
+  if (!recorded) return notFound(arbiterId);
+  const at = new Date(now).toISOString();
+  const picked = { ...dimensions, pick: ruling.pick };
+  await recordPoints(env, tenantId, [
+    { metric: "arbiter.ruling.latency", at, value: ruling.latencyMilliseconds / 1000, dimensions: picked },
+    { metric: "arbiter.ruling.confidence", at, value: ruling.confidence, dimensions: picked },
+    ...(ruling.cost.costBasis === "Billed"
+      ? [{ metric: "arbiter.ruling.cost", at, value: ruling.cost.costMicroUsd, dimensions }]
+      : []),
+    {
+      metric: "arbiter.ruling.tokens",
+      at,
+      value: ruling.inputTokens,
+      dimensions: { ...dimensions, tokenKind: "Input" },
+    },
+    {
+      metric: "arbiter.ruling.tokens",
+      at,
+      value: ruling.outputTokens,
+      dimensions: { ...dimensions, tokenKind: "Output" },
+    },
+  ]);
+  return json(ruling);
+};
+
 export const handleArbiters = async (
   request: Request,
   url: URL,
@@ -89,17 +253,19 @@ export const handleArbiters = async (
   const listing = url.pathname === ARBITERS_PATH && (method === "GET" || method === "POST");
   const matched = ARBITER_PATH.exec(url.pathname)?.[1];
   const single = matched !== undefined && ["GET", "PUT", "DELETE"].includes(method);
-  if (!listing && !single) return null;
+  const ruled = method === "POST" ? RULINGS_PATH.exec(url.pathname)?.[1] : undefined;
+  if (!listing && !single && ruled === undefined) return null;
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
   const { tenantId } = caller;
   const tenant = tenantApi(env.TENANT, tenantId);
   if (listing && method === "POST") return create(request, env, caller);
   if (listing) return json((await tenant.call("listArbiters", { tenantId })).arbiters);
-  const raw = decodeURIComponent(matched ?? "");
+  const raw = decodeURIComponent(matched ?? ruled ?? "");
   const path = ArbiterPathSchema.safeParse({ arbiterId: raw });
   if (!path.success) return notFound(raw);
   const { arbiterId } = path.data;
+  if (ruled !== undefined) return rule(request, env, caller, arbiterId);
   if (method === "PUT") return update(request, env, caller, arbiterId);
   if (method === "DELETE") {
     const { deleted } = await tenant.call("deleteArbiter", { tenantId, arbiterId });
