@@ -31,7 +31,7 @@ import {
   TurnSchema,
   type TurnSendSchema,
 } from "@tumpel/schemas";
-import { and, eq, inArray, ne, or, sql as query } from "drizzle-orm";
+import { and, eq, gt, inArray, ne, or, sql as query } from "drizzle-orm";
 import type { z } from "zod";
 import { boundedTo, turnFailureDetail } from "./bounded-detail.ts";
 import { HOLDS_CHANNEL_PROTOCOL } from "./channel/control.ts";
@@ -2356,12 +2356,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
   ): { kind: "Composed"; offer: StoredTurnOffer } | { kind: "Uncomposable"; cause: string } {
     if (prompt.kind === "Uncomposable") return prompt;
     const prebuild = this.hostPrebuild(session.session_id);
-    const [maxIdle] = this.ctx.storage.sql
-      .exec<{ max_idle_seconds: number }>(
-        "SELECT max_idle_seconds FROM persona_max_idle WHERE persona_id = ? AND max_idle_seconds > 0",
-        session.persona_id,
-      )
-      .toArray();
+    const { personaMaxIdle } = tenantSchema;
+    const maxIdle = durableDb(this.ctx.storage, tenantSchema)
+      .select({ maxIdleSeconds: personaMaxIdle.maxIdleSeconds })
+      .from(personaMaxIdle)
+      .where(and(eq(personaMaxIdle.personaId, session.persona_id), gt(personaMaxIdle.maxIdleSeconds, 0)))
+      .get();
     const offer: StoredTurnOffer = {
       type: "TurnOffer",
       turnId: turn.turn_id,
@@ -2377,7 +2377,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       boxRetention: session.box_retention,
       turnSeconds: settingsOf(this.env).turnTotalBudgetSeconds,
       idleSeconds: BOX_IDLE_SECONDS,
-      ...(maxIdle === undefined ? {} : { maxIdleSeconds: maxIdle.max_idle_seconds }),
+      ...(maxIdle === undefined ? {} : { maxIdleSeconds: maxIdle.maxIdleSeconds }),
       ...(prebuild === null ? {} : { prebuildCommitSha: prebuild.head_sha }),
     };
     return { kind: "Composed", offer };

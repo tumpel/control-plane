@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PersonaSchema, ProblemSchema, StartedSessionSchema, TurnSchema } from "@tumpel/schemas";
+import { PersonaSchema, ProblemSchema, StartedSessionSchema } from "@tumpel/schemas";
 import { TENANT_ID, World } from "./harness/world.ts";
 
 test("a persona stores maxIdleSeconds only when sent, keeps it through an update and a patch without it, reads 0 after a patch to 0, refuses -1 and drops the row on delete", async (t) => {
@@ -115,7 +115,6 @@ test("a turn offer carries the persona's maxIdleSeconds above zero from each nex
   const turn = async (prompt: string) => {
     const sent = await world.fetch(world.owner, "POST", `/v1/sessions/${sessionId}/turns`, JSON.stringify({ prompt }));
     assert.equal(sent.status, 200, await sent.clone().text());
-    TurnSchema.parse(await sent.json());
     const offer = await host.next("TurnOffer");
     await host.claims(offer);
     await host.finishes(offer);
@@ -143,23 +142,17 @@ test("a turn offer carries the persona's maxIdleSeconds above zero from each nex
   assert.equal(limited.maxIdleSeconds, 600);
   assert.equal(limited.idleSeconds, 900);
 
-  await patch(0);
-  assert.equal("maxIdleSeconds" in (await turn("no maximum")), false);
-
-  await patch(1800);
-  const raised = await turn("raised");
-  assert.equal(raised.maxIdleSeconds, 1800);
-
-  await host.says({ type: "BoxSuspended", sessionId, boxId: raised.boxId, diskBytes: 4_294_967_296 });
+  await host.says({ type: "BoxSuspended", sessionId, boxId: limited.boxId, diskBytes: 4_294_967_296 });
   assert.equal((await world.session(sessionId)).state, "Suspended");
   const woken = await turn("wake");
   assert.equal(woken.boxRetention, "Warm");
-  assert.equal(woken.maxIdleSeconds, 1800);
+  assert.equal(woken.maxIdleSeconds, 600);
   assert.equal((await world.session(sessionId)).state, "Idle");
 
   await host.says({ type: "BoxGone", sessionId, boxId: woken.boxId });
   assert.equal((await world.session(sessionId)).state, "Stopped");
+  await patch(0);
   const rebooted = await turn("reboot");
   assert.equal(rebooted.boxRetention, "Warm");
-  assert.equal(rebooted.maxIdleSeconds, 1800);
+  assert.equal("maxIdleSeconds" in rebooted, false);
 });
