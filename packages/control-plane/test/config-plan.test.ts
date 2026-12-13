@@ -143,6 +143,7 @@ const steady = (parts: Partial<Live> = {}): Live => ({
   sessions: [],
   triggers: [],
   arbiters: [],
+  crews: [],
   ...parts,
 });
 
@@ -679,6 +680,64 @@ test("arbiters plan by name: create, keep, update, delete, stay when left out, a
   );
 });
 
+test("crews plan by name: create, keep, update, delete, and stay when left out, resolving persona and arbiter names", () => {
+  const personas = [persona("Default", "ClaudeCode", "prod"), persona("Fixer", "ClaudeCode", "prod")];
+  const crew = {
+    name: "web",
+    foremanPersonaName: "Default",
+    members: [{ personaName: "Fixer", model: "claude-test", description: "Small UI fixes" }],
+    picker: { kind: "Arbiter" as const, arbiterName: "judge" },
+  };
+  const held = {
+    crewId: "c1",
+    tenantId: "t1",
+    name: "web",
+    foremanPersonaId: "p1",
+    members: [{ personaId: "p2", model: "claude-test", description: "Small UI fixes" }],
+    picker: { kind: "Arbiter" as const, arbiterId: "a1" },
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const live = (crews: Live["crews"]) =>
+    steady({
+      personas: [livePersona("p1", "Default", "ClaudeCode", "s1"), livePersona("p2", "Fixer", "ClaudeCode", "s1")],
+      arbiters: [
+        {
+          arbiterId: "a1",
+          tenantId: "t1",
+          name: "judge",
+          provider: "OpenRouter",
+          model: "typesafe/jev-1.14",
+          secretSetId: "s1",
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      crews,
+    });
+  assert.deepEqual(planOf(desired(config({ personas, crews: [crew] })), live([])), steps({ kind: "CreateCrew", crew }));
+  assert.deepEqual(planOf(desired(config({ personas, crews: [crew] })), live([held])), steps());
+  const foreman = { ...crew, picker: { kind: "Foreman" as const } };
+  assert.deepEqual(
+    planOf(desired(config({ personas, crews: [foreman] })), live([held])),
+    steps({ kind: "UpdateCrew", crewId: "c1", crew: foreman }),
+  );
+  assert.deepEqual(
+    planOf(desired(config({ personas, crews: [] })), live([held])),
+    steps({ kind: "DeleteCrew", crewId: "c1", name: "web" }),
+  );
+  assert.deepEqual(planOf(desired(config({ personas })), live([held])), steps());
+  assert.deepEqual(
+    planOf(
+      desired(config({ personas, crews: [{ ...crew, picker: { kind: "Arbiter", arbiterName: "jev" } }] })),
+      live([]),
+    ),
+    problems(
+      'crew "web" names arbiter "jev", which your tenant does not have; create it first, or pick with the Foreman',
+    ),
+  );
+});
+
 test("arbiter changes count with every other change against the 5000 changes one apply can make", () => {
   const names = (prefix: string) => Array.from({ length: 1000 }, (_, index) => `${prefix}-${index}`);
   const replacing = (arbiters: number): Planned =>
@@ -716,6 +775,49 @@ test("arbiter changes count with every other change against the 5000 changes one
     replacing(501),
     problems(
       "the config makes 5002 changes, over the 5000 one apply can make; split it into several applies of at most 5000 changes each, such as one that leaves the arbiters list out and a later one that adds it back",
+    ),
+  );
+});
+
+test("a crew orders its writes around the personas it names, and dropping a persona a crew names fails the plan naming the crew", () => {
+  const crew = {
+    name: "web",
+    foremanPersonaName: "Default",
+    members: [{ personaName: "Fixer", model: "claude-test", description: "Small UI fixes" }],
+    picker: { kind: "Foreman" as const },
+  };
+  const held = {
+    crewId: "c1",
+    tenantId: "t1",
+    name: "web",
+    foremanPersonaId: "p1",
+    members: [{ personaId: "p2", model: "claude-test", description: "Small UI fixes" }],
+    picker: { kind: "Foreman" as const },
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const fixer = persona("Fixer", "ClaudeCode", "prod");
+  const created = planOf(
+    desired(config({ personas: [persona("Default", "ClaudeCode", "prod"), fixer], crews: [crew] })),
+    steady(),
+  );
+  assert.deepEqual(created.ok && created.steps.map((step) => step.kind), ["CreatePersona", "CreateCrew"]);
+  const live = steady({
+    personas: [livePersona("p1", "Default", "ClaudeCode", "s1"), livePersona("p2", "Fixer", "ClaudeCode", "s1")],
+    crews: [held],
+  });
+  const both = planOf(desired(config({ crews: [] })), live);
+  assert.deepEqual(both.ok && both.steps.map((step) => step.kind), ["DeleteCrew", "DeletePersona"]);
+  assert.deepEqual(
+    planOf(desired(config()), live),
+    problems(
+      'crew "web" names persona "Fixer", which the config drops; keep the persona in the config, or list crews in the config without it',
+    ),
+  );
+  assert.deepEqual(
+    planOf(desired(config({ crews: [crew] })), live),
+    problems(
+      'crew "web" names persona "Fixer", which the config does not hold; add it to personas or name one that is there',
     ),
   );
 });
