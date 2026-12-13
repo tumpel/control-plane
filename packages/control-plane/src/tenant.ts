@@ -73,6 +73,7 @@ import {
   type SupervisorUpdates,
   supervisorUpdatesByHost,
 } from "./supervisor-updates";
+import { storageFailed } from "./storage.ts";
 import { armTenantAlarm } from "./tenant-alarm.ts";
 import {
   serveTenantRequest,
@@ -84,7 +85,7 @@ import {
 } from "./tenant-api.ts";
 import { appendEvent, eventCursor, type ListEventsInput, type Listed, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
-import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, sealContext } from "./tenant-sessions";
+import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, sealContext, type Turn } from "./tenant-sessions";
 import type { Trigger, TriggerRouteDelta } from "./tenant-triggers.ts";
 import { type DueResend, dueResends, pendingResend, takeResend } from "./turn-resend.ts";
 import { type SavedCounter, UsageMeter } from "./usage-meter.ts";
@@ -584,6 +585,12 @@ export class Tenant extends TenantRecallWebhooks {
     }
   }
 
+  private async answeredTurn(tenantId: string, turnId: string): Promise<Turn> {
+    const turn = await this.readTurn(tenantId, turnId);
+    if (turn === null) throw new Error(`turn ${turnId} vanished after its offer was answered`);
+    return turn;
+  }
+
   private readonly operations: TenantHandlers = {
     listPersonas: ({ tenantId }) => ({ personas: this.listPersonas(tenantId) }),
     getPersona: ({ tenantId, personaId }) => ({ persona: this.getPersona(tenantId, personaId) }),
@@ -715,24 +722,23 @@ export class Tenant extends TenantRecallWebhooks {
     repositoryReadToken: async ({ tenantId, personaId, repository, now, permissions }) => ({
       read: await this.repositoryReadToken(tenantId, personaId, repository, now, permissions),
     }),
-    startSession: async ({ tenantId, input, now }) => ({
-      started: await this.startSession(tenantId, input, now),
-    }),
-    startSessionFromIssue: async ({ tenantId, input, issue, now }) => ({
-      started: await this.startSessionFromIssue(tenantId, input, issue, now),
-    }),
-    sendTurn: async ({ tenantId, sessionId, send, caller, hosts, now }) => ({
-      sent: await this.sendTurn(
-        tenantId,
-        sessionId,
-        send,
-        caller,
-        hosts,
-        now,
-        null,
-        this.sendRefused(caller, hosts, now),
-      ),
-    }),
+    startSession: async ({ tenantId, input, now }) => {
+      const started = await this.startSession(tenantId, input, now);
+      if (started.kind !== "Started") return { started };
+      const turn = await this.answeredTurn(tenantId, started.started.turn.turnId);
+      return { started: { ...started, started: { ...started.started, turn } } };
+    },
+    startSessionFromIssue: async ({ tenantId, input, issue, now }) => {
+      const started = await this.startSessionFromIssue(tenantId, input, issue, now);
+      if (started.kind !== "Started") return { started };
+      const turn = await this.answeredTurn(tenantId, started.started.turn.turnId);
+      return { started: { ...started, started: { ...started.started, turn } } };
+    },
+    sendTurn: async ({ tenantId, sessionId, send, caller, hosts, now }) => {
+      const sent = await this.sendTurn(tenantId, sessionId, send, caller, hosts, now, null, this.sendRefused(caller, hosts, now));
+      if (sent.kind !== "Sent") return { sent };
+      return { sent: { ...sent, turn: await this.answeredTurn(tenantId, sent.turn.turnId) } };
+    },
     stopSession: async ({ tenantId, sessionId, cancelledBy, now }) => ({
       stopped: await this.stopSession(tenantId, sessionId, cancelledBy, now),
     }),
@@ -879,7 +885,17 @@ export class Tenant extends TenantRecallWebhooks {
     readLimits: () => ({ limits: this.limits }),
     setLimits: async (input) => ({ limits: await this.setLimits(input) }),
     prepareOffer: async ({ tenantId, turnId, hostId, now }) => ({
-      prepared: await this.prepareOffer(tenantId, turnId, hostId, now),
+      prepared: await this.prepareOffer(tenantId, turnId, hostId, now).catch(async (error: unknown) => {
+        if (!storageFailed(error)) throw error;
+        await this.failTurn(
+          tenantId,
+          turnId,
+          "StorageFailed",
+          `object storage failed while the control plane prepared the turn's offer: ${error.message}; send the turn again`,
+          new Date(now).toISOString(),
+        );
+        return { kind: "Withdrawn" };
+      }),
     }),
     hostMessage: async ({ tenantId, hostId, message }) => ({
       reply: await this.hostMessage(tenantId, hostId, message),

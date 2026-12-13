@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PersonaMetadataListSchema, ProblemSchema } from "@tumpel/schemas";
+import { FailedTurnSchema, PersonaMetadataListSchema, ProblemSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { World } from "./harness/world.ts";
 
@@ -37,6 +37,34 @@ test("a persona list whose file get fails answers 503 StorageFailed with CORS", 
   assert.equal(response.headers.get("access-control-allow-origin"), DASHBOARD);
   assert.equal(response.headers.get("retry-after"), "30");
   assert.equal(ProblemSchema.parse(await response.json()).code, "StorageFailed");
+});
+
+test("a turn whose offer settings put fails answers Failed StorageFailed and is never offered", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const session = await world.startSession({ prompt: "complete the first turn", tags: [] });
+  const first = host.takeOffer();
+  await host.claims(first);
+  await host.finishes(first);
+  world.store.failure = { operation: "put", prefix: `${world.owner.tenantId}/persona-files/` };
+
+  const response = await world.fetch(
+    world.owner,
+    "POST",
+    `/v1/sessions/${session.sessionId}/turns`,
+    JSON.stringify({ prompt: "this offer cannot be prepared" }),
+  );
+
+  assert.equal(response.status, 200, await response.clone().text());
+  const turn = FailedTurnSchema.parse(await response.json());
+  assert.equal(turn.reason, "StorageFailed");
+  world.store.failure = null;
+  await host.beats();
+  await host.beats();
+  await host.beats();
+  assert.equal(host.received("TurnOffer").length, 1);
+  assert.equal(host.received("TurnOffer").some((offer) => "turnId" in offer && offer.turnId === turn.turnId), false);
 });
 
 test("tumpel_persona_get over MCP answers a tool error that starts with StorageFailed", async (t) => {

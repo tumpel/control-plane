@@ -5679,7 +5679,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
   }
 
-  private async failTurn(
+  protected async failTurn(
     tenantId: string,
     turnId: string,
     reason: TurnFailureReason,
