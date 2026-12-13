@@ -50,7 +50,6 @@ import {
 import { meteredState } from "./metered-state.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
 import type { WriteRateRefusal } from "./rate-limit.ts";
-import { TenantRecallWebhooks } from "./recall-webhooks.ts";
 import {
   legacySetsDetail,
   type MemberUpdate,
@@ -82,11 +81,13 @@ import {
   type TenantResponse,
   type TenantResult,
 } from "./tenant-api.ts";
+import { TenantCrews } from "./tenant-crews.ts";
 import { appendEvent, eventCursor, type ListEventsInput, type Listed, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, sealContext } from "./tenant-sessions";
 import type { Trigger, TriggerRouteDelta } from "./tenant-triggers.ts";
 import { type DueResend, dueResends, pendingResend, takeResend } from "./turn-resend.ts";
+import { uniquely, type Written } from "./unique-write.ts";
 import { type SavedCounter, UsageMeter } from "./usage-meter.ts";
 import { webhookSenderName } from "./webhook-sender.ts";
 
@@ -100,8 +101,6 @@ export type PersonaPatch = z.infer<typeof PersonaPatchChangeSchema>;
 export type SecretSetPatch = z.infer<typeof SecretSetPatchSchema>;
 export type HarnessPin = z.infer<typeof HarnessPinSchema>;
 export type HarnessPinWrite = z.infer<typeof HarnessPinCreateSchema>;
-
-export type Written<T> = { ok: true; value: T } | { ok: false; constraint: string };
 
 export type ConfigApplied = TenantResult<"applyConfig">["applied"];
 
@@ -136,24 +135,15 @@ export type SecretMemberRemoved =
   | { kind: "MemberNotFound" }
   | UnreadableSecretSet;
 
-export type PersonaDeleted = { kind: "Deleted" } | { kind: "NotFound" } | { kind: "InUse"; sessions: string[] };
+export type PersonaDeleted =
+  | { kind: "Deleted" }
+  | { kind: "NotFound" }
+  | { kind: "InUse"; sessions: string[] }
+  | { kind: "InCrew"; crews: string[] };
 
 type SecretMember = SecretSetWrite["secrets"][number];
 
 type SealedMember = { member: MemberUpdate; sealed: string; updatedAt?: number };
-
-const UNIQUE_FAILED = "UNIQUE constraint failed: ";
-
-const uniquely = <T>(write: () => T): Written<T> => {
-  try {
-    return { ok: true, value: write() };
-  } catch (error) {
-    if (!(error instanceof Error)) throw error;
-    const at = error.message.indexOf(UNIQUE_FAILED);
-    if (at === -1) throw error;
-    return { ok: false, constraint: error.message.slice(at + UNIQUE_FAILED.length).split(":")[0] ?? "" };
-  }
-};
 
 const DEFAULT_PERSONA = { name: "Default", harness: "ClaudeCode" } as const;
 const DEFAULT_SECRET_SET = "Default";
@@ -236,7 +226,7 @@ type WriteWindow = { start: number; writes: number };
 
 const UNMETERED = new Set(["readUsage", "readLimits", "setLimits"]);
 
-export class Tenant extends TenantRecallWebhooks {
+export class Tenant extends TenantCrews {
   private readonly cursors: { readonly rowsRead: number; readonly rowsWritten: number }[];
   private meter: UsageMeter | undefined;
   private tier: TenantTier;
@@ -587,6 +577,11 @@ export class Tenant extends TenantRecallWebhooks {
       written: this.patchPersonaFiles(tenantId, personaId, expectedFiles, files, now),
     }),
     deletePersona: async ({ tenantId, personaId }) => ({ deleted: await this.deletePersona(tenantId, personaId) }),
+    listCrews: ({ tenantId }) => ({ crews: this.listCrews(tenantId) }),
+    getCrew: ({ tenantId, crewId }) => ({ crew: this.getCrew(tenantId, crewId) }),
+    createCrew: ({ tenantId, crew, now }) => ({ written: this.writeCrew(tenantId, null, crew, now) }),
+    updateCrew: ({ tenantId, crewId, crew, now }) => ({ written: this.writeCrew(tenantId, crewId, crew, now) }),
+    deleteCrew: ({ tenantId, crewId }) => ({ deleted: this.deleteCrew(tenantId, crewId) }),
     open: ({ tenantId, now }) => {
       this.open(tenantId, now);
       return {};
@@ -1218,6 +1213,8 @@ export class Tenant extends TenantRecallWebhooks {
       .toArray()
       .map((row) => row.session_id);
     if (sessions.length > 0) return { kind: "InUse", sessions };
+    const crews = this.crewsHolding(personaId);
+    if (crews.length > 0) return { kind: "InCrew", crews };
     const deleted =
       sql.exec("DELETE FROM personas WHERE tenant_id = ? AND persona_id = ?", tenantId, personaId).rowsWritten > 0;
     if (!deleted) return { kind: "NotFound" };
