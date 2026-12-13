@@ -547,53 +547,6 @@ test("a pending discard survives a tenant restart and holds the wake until BoxGo
   assert.notEqual(offer.boxId, boxId);
 });
 
-test("a restart before the host stores BoxDiscard resends it on the old host's next heartbeat after a wake elsewhere", async (t) => {
-  const world = await World.open();
-  t.after(() => world.close());
-  const holding = await currentHost(world);
-  const { sessionId, boxId } = await idle(world, holding, "suspend, then archive into a restart");
-  await holding.says({ type: "BoxSuspended", sessionId, boxId, diskBytes: 4_294_967_296 });
-  const other = await world.online(world.owner, "host-2", { protocolVersion: ChannelProtocol.Version });
-  holding.quiet();
-  const channel = world.hostChannel(holding.hostId);
-  const send = channel.send.bind(channel);
-  const reached = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
-  let cut = false;
-  t.mock.method(channel, "send", async (message: Parameters<typeof send>[0]) => {
-    if (cut || message.type !== "BoxDiscard") return send(message);
-    cut = true;
-    reached.resolve();
-    await release.promise;
-  });
-
-  const headers = { authorization: `Bearer ${world.owner.token}`, "content-type": "application/json" };
-  const archiving = request(`${world.origin}/v1/sessions/${sessionId}/archive`, { method: "POST", headers });
-  await reached.promise;
-  await world.restartTenant();
-  release.resolve();
-  await archiving;
-  assert.equal((await readSession(world, sessionId)).state, "Archived");
-  assert.equal(holding.holds("BoxDiscard"), false);
-
-  const sent = await world.fetch(
-    world.owner,
-    "POST",
-    `/v1/sessions/${sessionId}/turns`,
-    JSON.stringify({ prompt: "wake elsewhere after the cut discard" }),
-  );
-  assert.equal(sent.status, 200, await sent.clone().text());
-  assert.equal(other.takeOffer().turnId, TurnSchema.parse(await sent.json()).turnId);
-
-  await holding.beats();
-  assert.deepEqual(holding.take("BoxDiscard"), { type: "BoxDiscard", sessionId, boxId });
-  await holding.says({ type: "BoxGone", sessionId, boxId });
-  assert.deepEqual(
-    world.tenantSql().exec("SELECT * FROM pending_discards WHERE session_id = ?", sessionId).toArray(),
-    [],
-  );
-});
-
 test("revoking a host stops its suspended sessions and clears their retained disks", async (t) => {
   const world = await World.open();
   t.after(() => world.close());

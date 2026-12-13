@@ -225,10 +225,7 @@ export class Supervisor {
 
   async reportsHealth(health: string): Promise<void> {
     this.heartbeatWith(this.holding(), health);
-    const beat = this.beatsSent;
-    if (this.beatsAnswered >= beat) return;
-    await new Promise<void>((answered) => this.answerWaits.push({ beat, answered }));
-    this.assertOpen("after the control plane answered a Heartbeat");
+    await this.heartbeatAnswered();
   }
 
   measures(batch: MetricBatch): void {
@@ -272,6 +269,10 @@ export class Supervisor {
 
   async reports(usage: Partial<HostUsage>, diskRoom: DiskRoom = this.diskRoom): Promise<void> {
     this.report(usage, diskRoom);
+    await this.heartbeatAnswered();
+  }
+
+  private async heartbeatAnswered(): Promise<void> {
     const beat = this.beatsSent;
     if (this.beatsAnswered >= beat) return;
     await new Promise<void>((answered) => this.answerWaits.push({ beat, answered }));
