@@ -103,7 +103,14 @@ export const handleArbiters = async (
   if (method === "PUT") return update(request, env, caller, arbiterId);
   if (method === "DELETE") {
     const { deleted } = await tenant.call("deleteArbiter", { tenantId, arbiterId });
-    return deleted ? noContent() : notFound(arbiterId);
+    if (deleted.kind === "Deleted") return noContent();
+    if (deleted.kind === "NotFound") return notFound(arbiterId);
+    return problem(409, {
+      code: "Conflict",
+      title: "Arbiter in use",
+      detail: `arbiter ${arbiterId} is still named by crew ${deleted.crews.join(", ")}`,
+      fix: "Give those crews another picker or delete them, then delete the arbiter again",
+    });
   }
   const { arbiter } = await tenant.call("getArbiter", { tenantId, arbiterId });
   return arbiter === null ? notFound(arbiterId) : json(arbiter);

@@ -19,16 +19,6 @@ const notFound = (crewId: string): Response =>
     fix: "List your crews and use one of their ids",
   });
 
-const arbiterNotFound = ({ picker }: CrewBody, operation: string): Response | null => {
-  if (picker.kind !== "Arbiter") return null;
-  return problem(404, {
-    code: "NotFound",
-    title: "No such arbiter",
-    detail: `${operation} names arbiter ${picker.arbiterId}, and your tenant owns no arbiter by that id`,
-    fix: "Send the picker as Foreman, or name an arbiter your tenant owns",
-  });
-};
-
 const repeatedMember = ({ members }: CrewBody): string => {
   const repeated = members.find(
     (member, at) =>
@@ -53,6 +43,14 @@ const answer = (
       title: "No such persona",
       detail: `${operation} names persona ${written.personaId}, and your tenant owns no persona by that id`,
       fix: "List your personas and use one of their ids",
+    });
+  }
+  if (written.kind === "ArbiterNotFound") {
+    return problem(404, {
+      code: "NotFound",
+      title: "No such arbiter",
+      detail: `${operation} names arbiter ${written.arbiterId}, and your tenant owns no arbiter by that id`,
+      fix: "List your arbiters and use one of their ids, or send the picker as Foreman",
     });
   }
   if (written.constraint.startsWith("crew_members.")) {
@@ -92,10 +90,7 @@ export const handleCrews = async (
   if (url.pathname === CREWS_PATH) {
     const body = await parseBody(request, CrewCreateSchema, "crews.create");
     if (!body.ok) return body.response;
-    const refused = arbiterNotFound(body.value, "crews.create");
-    if (refused !== null) return refused;
-    const { picker: _foreman, ...crew } = body.value;
-    const { written } = await tenant.call("createCrew", { tenantId, crew, now: Date.now() });
+    const { written } = await tenant.call("createCrew", { tenantId, crew: body.value, now: Date.now() });
     return answer(written, body.value, "crews.create", "");
   }
   const raw = decodeURIComponent(crewMatch?.[1] ?? "");
@@ -112,9 +107,6 @@ export const handleCrews = async (
   }
   const body = await parseBody(request, CrewUpdateSchema, "crews.update");
   if (!body.ok) return body.response;
-  const refused = arbiterNotFound(body.value, "crews.update");
-  if (refused !== null) return refused;
-  const { picker: _foreman, ...crew } = body.value;
-  const { written } = await tenant.call("updateCrew", { tenantId, crewId, crew, now: Date.now() });
+  const { written } = await tenant.call("updateCrew", { tenantId, crewId, crew: body.value, now: Date.now() });
   return answer(written, body.value, "crews.update", crewId);
 };

@@ -141,6 +141,19 @@ export const credentialHandovers = sqliteTable(
   (table) => [index("credential_handovers_turn").on(table.turnId, table.createdAt)],
 );
 
+export const crewArbiters = sqliteTable(
+  "crew_arbiters",
+  {
+    crewId: text("crew_id")
+      .primaryKey()
+      .references((): AnySQLiteColumn => crews.crewId, { onDelete: "cascade" }),
+    arbiterId: text("arbiter_id")
+      .notNull()
+      .references((): AnySQLiteColumn => arbiters.arbiterId),
+  },
+  (table) => [index("crew_arbiters_by_arbiter").on(table.arbiterId, table.crewId)],
+);
+
 export const crewMembers = sqliteTable(
   "crew_members",
   {
