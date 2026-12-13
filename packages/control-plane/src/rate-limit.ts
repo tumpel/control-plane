@@ -133,10 +133,11 @@ export const limitRefused = (error: unknown): Response => {
   }
   if (error instanceof TenantSkew) return tenantSkewed(error);
   console.error("UnexpectedFault", error);
+  const name = error instanceof Error ? error.name : typeof error;
   return problem(500, {
-    code: "StorageFailed",
+    code: "UnexpectedFault",
     title: "Unexpected fault",
-    detail: `the control plane failed on this request: ${String(error)}`,
-    fix: "Report this message to the operator; read the resource before you send a write again",
+    detail: `the control plane met an unexpected ${name} while it served this request; the operator's logs hold the error`,
+    fix: "Read the resource before you send a write again, and report the time of this request to the operator if it repeats",
   });
 };

@@ -5,24 +5,31 @@ import { World } from "./harness/world.ts";
 
 const DASHBOARD = "https://app.scenario.test";
 
-test("a dashboard request that meets an unexpected fault answers a problem naming it with CORS", async (t) => {
+test("a dashboard write the database rejects answers 500 UnexpectedFault with CORS and logs the error", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const fault = new Error("D1_ERROR: database is locked");
-  t.mock.method(world.db, "prepare", () => {
-    throw fault;
-  });
-  const logged = t.mock.method(console, "error", () => undefined);
+  world.tenantSql().exec(`CREATE TRIGGER reject_secret_set BEFORE INSERT ON secret_sets
+    BEGIN SELECT RAISE(ABORT, 'secret set insert refused'); END`);
+  const logged = t.mock.method(console, "error");
 
-  const response = await world.request("/v1/personas", {
-    headers: { authorization: `Bearer ${world.owner.token}`, origin: DASHBOARD },
+  const response = await world.request("/v1/secret-sets", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${world.owner.token}`,
+      origin: DASHBOARD,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ name: "rejected", secrets: [] }),
   });
 
   assert.equal(response.status, 500);
   assert.equal(response.headers.get("access-control-allow-origin"), DASHBOARD);
-  assert.equal(response.headers.get("retry-after"), null);
   const body = ProblemSchema.parse(await response.json());
-  assert.equal(body.title, "Unexpected fault");
-  assert.match(body.detail, /Error: D1_ERROR: database is locked/);
-  assert.deepEqual(logged.mock.calls.at(-1)?.arguments, ["UnexpectedFault", fault]);
+  assert.equal(body.code, "UnexpectedFault");
+  assert.equal(
+    body.detail,
+    "the control plane met an unexpected Error while it served this request; the operator's logs hold the error",
+  );
+  const fault = logged.mock.calls.find((call) => call.arguments[0] === "UnexpectedFault")?.arguments[1];
+  assert.match(String(fault), /secret set insert refused/);
 });
