@@ -105,17 +105,19 @@ test("delivery keeps the latest refusal by code and capacity signal within the l
 });
 
 test("a long refusal reference includes its code", () => {
-  const batch = deliveryPrompt("Plan.", "t1", [refusal(41, "PoolExhausted", "x".repeat(5_000))]);
+  const plan = "p".repeat(90_000);
+  const batch = deliveryPrompt(plan, "t1", [refusal(41, "PoolExhausted", "x".repeat(16_384))]);
   assert.deepEqual(batch, {
     kind: "Batch",
     prompt:
-      'Plan.\n\n{"eventId":41,"event":"StartRefused","code":"PoolExhausted","tooLongToInline":"read it in full with GET /v1/events?afterEventId=40&event=StartRefused (tumpel_events_list); it is the first event of the page"}',
+      plan +
+      '\n\n{"eventId":41,"event":"StartRefused","code":"PoolExhausted","tooLongToInline":"read it in full with GET /v1/events?afterEventId=40&event=StartRefused (tumpel_events_list); it is the first event of the page"}',
     lastEventId: 41,
   });
 });
 
 test("a refusal after the fitting crew-event prefix stays pending", () => {
-  const batch = deliveryPrompt("Plan.", "t1", [idle(8), refusal(9, "ModelUnsupported", "x".repeat(5_000))]);
+  const batch = deliveryPrompt("p".repeat(90_000), "t1", [idle(8), refusal(9, "ModelUnsupported", "x".repeat(16_384))]);
   assert.ok(batch?.kind === "Batch");
   assert.equal(batch.lastEventId, 8);
   assert.doesNotMatch(batch.prompt, /StartRefused/);
