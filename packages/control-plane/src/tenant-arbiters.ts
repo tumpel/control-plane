@@ -16,6 +16,7 @@ export type ArbiterWritten =
   | { kind: "NotFound" }
   | { kind: "NameTaken" }
   | SecretSetRefusal;
+export type ArbiterDeleted = { kind: "Deleted" } | { kind: "NotFound" } | { kind: "InCrew"; crews: string[] };
 
 const { arbiters, personaSecretSets, secretSets, sessions } = tenantSchema;
 
@@ -103,13 +104,15 @@ export abstract class TenantArbiters extends TenantCrews {
     return written.ok ? written.value : { kind: "NameTaken" };
   }
 
-  protected deleteArbiter(tenantId: string, arbiterId: string): boolean {
+  protected deleteArbiter(tenantId: string, arbiterId: string): ArbiterDeleted {
+    const crews = this.crewsNaming(arbiterId);
+    if (crews.length > 0) return { kind: "InCrew", crews };
     const deleted = durableDb(this.ctx.storage, tenantSchema)
       .delete(arbiters)
       .where(and(eq(arbiters.tenantId, tenantId), eq(arbiters.arbiterId, arbiterId)))
       .returning({ arbiterId: arbiters.arbiterId })
       .all();
-    return deleted.length > 0;
+    return deleted.length > 0 ? { kind: "Deleted" } : { kind: "NotFound" };
   }
 
   protected arbitersNaming(secretSetId: string): string[] {

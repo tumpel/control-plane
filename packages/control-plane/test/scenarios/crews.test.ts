@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CrewSchema, PersonaSchema, ProblemSchema } from "@tumpel/schemas";
+import { ArbiterSchema, CrewSchema, PersonaSchema, ProblemSchema } from "@tumpel/schemas";
 import { TENANT_ID, World } from "./harness/world.ts";
 
-test("a crew is created, read, listed, replaced and deleted with its members in order, and refuses a repeated pair, an unknown persona, an arbiter and a taken name without writing", async (t) => {
+test("a crew is created, read, listed, replaced and deleted with its members in order, and refuses a repeated pair, an unknown persona, an unknown arbiter and a taken name without writing", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const [foreman] = PersonaSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/personas")).json());
@@ -155,4 +155,63 @@ test("deleting a persona a crew names as member or foreman is refused Conflict n
     const deleted = await world.fetch(world.owner, "DELETE", `/v1/personas/${personaId}`);
     assert.equal(deleted.status, 204, await deleted.clone().text());
   }
+});
+
+test("a crew round-trips the Arbiter picker and back to Foreman, a missing arbiter writes nothing, and deleting a named arbiter is refused Conflict naming the crews", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const [foreman] = PersonaSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/personas")).json());
+  assert.ok(foreman);
+  const send = (method: string, target: string, body?: object) =>
+    world.fetch(world.owner, method, target, body === undefined ? undefined : JSON.stringify(body));
+  const made = await send("POST", "/v1/arbiters", {
+    name: "judge",
+    provider: "OpenRouter",
+    model: "typesafe/jev-1.14",
+    secretSetId: foreman.secretSetId,
+  });
+  assert.equal(made.status, 200, await made.clone().text());
+  const { arbiterId } = ArbiterSchema.parse(await made.json());
+  const ruled = { kind: "Arbiter", arbiterId };
+  const crew = (name: string, picker: object) => ({
+    name,
+    foremanPersonaId: foreman.personaId,
+    members: [{ personaId: foreman.personaId, model: "claude-sonnet-5-5", description: "Small follow-up fixes" }],
+    picker,
+  });
+  const sql = world.tenantStorage(TENANT_ID).sql;
+  const arbiterRows = () => Number(sql.exec("SELECT count(*) AS n FROM crew_arbiters").one().n);
+
+  const created = await send("POST", "/v1/crews", crew("web", ruled));
+  assert.equal(created.status, 200, await created.clone().text());
+  const web = CrewSchema.parse(await created.json());
+  assert.deepEqual(web.picker, ruled);
+  const path = `/v1/crews/${web.crewId}`;
+  assert.deepEqual(CrewSchema.parse(await (await send("GET", path)).json()), web);
+  const api = CrewSchema.parse(await (await send("POST", "/v1/crews", crew("api", ruled))).json());
+
+  const refused = await send("DELETE", `/v1/arbiters/${arbiterId}`);
+  assert.equal(refused.status, 409, await refused.clone().text());
+  const problem = ProblemSchema.parse(await refused.json());
+  assert.equal(problem.code, "Conflict");
+  assert.match(problem.detail, /crew api, web/);
+
+  const missing = await send("PUT", path, crew("web", { kind: "Arbiter", arbiterId: "arb-missing" }));
+  assert.equal(missing.status, 404, await missing.clone().text());
+  assert.match(ProblemSchema.parse(await missing.json()).detail, /arb-missing/);
+  assert.deepEqual(CrewSchema.parse(await (await send("GET", path)).json()), web);
+
+  for (const { crewId, name } of [web, api]) {
+    const replaced = await send("PUT", `/v1/crews/${crewId}`, crew(name, { kind: "Foreman" }));
+    assert.equal(replaced.status, 200, await replaced.clone().text());
+    assert.deepEqual(CrewSchema.parse(await replaced.json()).picker, { kind: "Foreman" });
+  }
+  assert.deepEqual(
+    CrewSchema.array()
+      .parse(await (await send("GET", "/v1/crews")).json())
+      .map(({ picker }) => picker),
+    [{ kind: "Foreman" }, { kind: "Foreman" }],
+  );
+  assert.equal(arbiterRows(), 0);
+  assert.equal((await send("DELETE", `/v1/arbiters/${arbiterId}`)).status, 204);
 });
