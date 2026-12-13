@@ -21,7 +21,7 @@ import {
 } from "./delivery-prompt.ts";
 import type { HostRecord } from "./hosts";
 import { newId } from "./id.ts";
-import { carries, oversubscribes, placeOn, pressureOn } from "./placement.ts";
+import { carries, placeOn, pressureOn } from "./placement.ts";
 import type { HostArchitecture } from "./releases.ts";
 import { endOfLog, type NewTenantEvent, oldestKept } from "./tenant-events.ts";
 import {
@@ -355,11 +355,9 @@ export abstract class TenantSubscriptions extends TenantSessions {
   }
 
   protected async hostAdmissionRaised(tenantId: string, hostId: string): Promise<void> {
-    const report = this.listHostUsage(tenantId).find((usage) => usage.hostId === hostId);
-    if (report === undefined || !oversubscribes(report.channelProtocol)) return;
     this.releaseRoom(hostId, "PoolExhausted");
     await this.releaseRooms(tenantId);
-    await this.roomAvailable(tenantId, hostId, false);
+    await this.roomAvailable(tenantId, hostId, true);
   }
 
   private async releaseRooms(tenantId: string): Promise<void> {

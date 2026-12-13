@@ -8,6 +8,7 @@ import {
   StartSessionResultSchema,
   TurnSchema,
 } from "@tumpel/schemas";
+import { flight } from "./harness/runtime.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { World } from "./harness/world.ts";
 
@@ -187,5 +188,47 @@ test("a setup refused beside a paused host and a host short of disk tells the pe
   assert.match(
     ProblemSchema.parse(await started.json()).fix ?? "",
     /^Resume a paused host, or lower the persona's boxDiskMib/,
+  );
+});
+
+test("a resume whose wake fails after the write is retried, and the retry offers the queued start and the held turn on a v42 host with no heartbeat", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "only", { protocolVersion: 42 });
+  const cold = await world.startSession({ prompt: "leave a stopped session", tags: [] });
+  const coldOffer = host.takeOffer();
+  await host.claims(coldOffer);
+  await host.finishes(coldOffer);
+  await host.dropsIdleBox(coldOffer);
+  await pause(world, host.hostId);
+  const queued = StartSessionResultSchema.parse(
+    await world.tryStartSession({ prompt: "start while paused", tags: [] }),
+  );
+  assert.equal(queued.started.kind, "Started", JSON.stringify(queued));
+  const start = queued.started.kind === "Started" ? queued.started.started : undefined;
+  assert.equal(start?.session.state, "Queued");
+  const sent = await world.fetch(
+    world.owner,
+    "POST",
+    `/v1/sessions/${cold.sessionId}/turns`,
+    JSON.stringify({ prompt: "send while paused" }),
+  );
+  assert.equal(sent.status, 200, await sent.clone().text());
+  const heldTurn = TurnSchema.parse(await sent.json());
+  assert.equal(heldTurn.state, "Offered");
+
+  const wake = world.holdTenantCall("hostAdmissionRaised");
+  const failed = wake.reached.then(() => wake.fail(new Error("the tenant restarted before it woke the host's work")));
+  const resume = () => world.fetch(world.owner, "PATCH", `/v1/hosts/${host.hostId}`, '{"placement":"Open"}');
+  const first = await resume();
+  await failed;
+  assert.equal(first.status, 500);
+  assert.deepEqual(flight.faults.splice(0).map(String), ["Error: the tenant restarted before it woke the host's work"]);
+  assert.equal(host.holds("TurnOffer"), false);
+
+  assert.equal((await resume()).status, 200);
+  assert.deepEqual(
+    [host.takeOffer().turnId, host.takeOffer().turnId].sort(),
+    [start?.turn.turnId, heldTurn.turnId].sort(),
   );
 });

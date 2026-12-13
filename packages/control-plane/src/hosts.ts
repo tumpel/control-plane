@@ -445,6 +445,7 @@ export const patchHost = async (
     return refusedPatch(hostId, current);
   }
   if (
+    patch.placement === "Open" ||
     updated.memoryOversubscriptionPercent > host.memoryOversubscriptionPercent ||
     updated.diskOversubscriptionPercent > host.diskOversubscriptionPercent
   ) {
