@@ -426,6 +426,7 @@ export const patchHost = async (
       name: patch.name,
       memoryOversubscriptionPercent: patch.memoryOversubscriptionPercent,
       diskOversubscriptionPercent: patch.diskOversubscriptionPercent,
+      placement: patch.placement,
       updatedAt: sql`MAX(${now}, ${hostsTable.updatedAt} + 1)`,
     })
     .where(
