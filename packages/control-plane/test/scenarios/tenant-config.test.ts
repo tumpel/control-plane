@@ -350,29 +350,28 @@ test("a taken name, a repeated member, two credentials for one provider and dele
   assert.match(ProblemSchema.parse(await inUse.json()).detail, /Twin/);
 });
 
-test("a persona accepts any safe relative file path, refuses traversal segments, requires stored files in the store, and returns every file's bytes", async () => {
+test("a persona file at a path its harness does not read is refused, a stored file must be in the store, and a read returns every file's bytes", async () => {
   const [set] = SecretSetSchema.array().parse(await getJson("/v1/secret-sets"));
   assert.ok(set);
   const content = Buffer.from("{}").toString("base64");
   const base = { name: "Files", harness: "ClaudeCode", secretSetId: set.secretSetId, connectorIds: [] };
-  const traversal = await world.postJson(
+  const misplaced = await world.postJson(
     "/v1/personas",
-    { ...base, files: [{ source: "Inline", path: "../.bashrc", content }] },
+    { ...base, files: [{ source: "Inline", path: ".bashrc", content }] },
     bearer,
   );
-  assert.equal(traversal.status, 422);
-  assert.equal(ProblemSchema.parse(await traversal.json()).title, "Invalid persona file path");
+  assert.equal(misplaced.status, 422);
+  assert.match(ProblemSchema.parse(await misplaced.json()).detail, /\.bashrc.*accepts \.claude\/settings\.json/);
 
   const created = await world.postJson(
     "/v1/personas",
-    { ...base, files: [{ source: "Inline", path: ".bashrc", content }] },
+    { ...base, files: [{ source: "Inline", path: ".claude/settings.json", content }] },
     bearer,
   );
   assert.equal(created.status, 200);
   const persona = PersonaSchema.parse(await created.json());
   const [held] = persona.files;
   assert.ok(held);
-  assert.equal(held.path, ".bashrc");
   assert.equal(held.digest, sha256("{}"));
   const put = (files: unknown[]) => send("PUT", `/v1/personas/${persona.personaId}`, { ...base, files });
   const kept = await put([
