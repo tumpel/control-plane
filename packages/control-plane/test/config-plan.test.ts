@@ -585,3 +585,39 @@ test("a handover stays out of config deletes and its name cannot become a config
     ),
   );
 });
+
+test("invalid schedule triggers stop the config plan", () => {
+  const schedule = (overrides: { expression?: string; timeZone?: string; prompt?: string }) => ({
+    name: "bad-schedule",
+    source: {
+      kind: "Schedule" as const,
+      when: {
+        kind: "Cron" as const,
+        expression: overrides.expression ?? "0 7 * * *",
+        timeZone: overrides.timeZone ?? "UTC",
+      },
+      repository: "https://github.com/acme/app",
+    },
+    personaName: "Default",
+    model: "claude-test",
+    prompt: overrides.prompt ?? "Plan the day",
+  });
+  assert.deepEqual(
+    planOf(desired(config({ triggers: [schedule({ prompt: "Review {{sha}}" })] })), steady()),
+    problems(
+      'trigger "bad-schedule": a Schedule has no event payload, so its prompt cannot fill sha; Write the prompt as it must be sent, without {{field}} placeholders',
+    ),
+  );
+  assert.deepEqual(
+    planOf(desired(config({ triggers: [schedule({ expression: "* * * *" })] })), steady()),
+    problems(
+      'trigger "bad-schedule": cron * * * * must have five fields: minute, hour, day of month, month and day of week; Give five cron fields, such as 0 7 * * 1-5',
+    ),
+  );
+  assert.deepEqual(
+    planOf(desired(config({ triggers: [schedule({ timeZone: "Mars/Olympus" })] })), steady()),
+    problems(
+      'trigger "bad-schedule": the Schedule names time zone Mars/Olympus, which this control plane does not know; Use an IANA time zone name, such as Europe/Amsterdam or UTC',
+    ),
+  );
+});
