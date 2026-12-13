@@ -199,10 +199,12 @@ const toPersona = (
   connectorIds: string[],
   secretSetIds: string[],
   toolIds: string[],
+  maxIdleSeconds: number | undefined,
 ): StoredPersona =>
   StoredPersonaSchema.parse({
     connectorIds,
     toolIds,
+    maxIdleSeconds,
     personaId: row.persona_id,
     tenantId: row.tenant_id,
     name: row.name,
@@ -990,7 +992,20 @@ export class Tenant extends TenantRecallWebhooks {
       )
       .toArray()
       .map((each) => each.tool_id);
-    return toPersona(row, personaFileRows(sql, row.persona_id), connectorIds, secretSetIds, toolIds);
+    const [maxIdle] = sql
+      .exec<{ max_idle_seconds: number }>(
+        "SELECT max_idle_seconds FROM persona_max_idle WHERE persona_id = ?",
+        row.persona_id,
+      )
+      .toArray();
+    return toPersona(
+      row,
+      personaFileRows(sql, row.persona_id),
+      connectorIds,
+      secretSetIds,
+      toolIds,
+      maxIdle?.max_idle_seconds,
+    );
   }
 
   protected listPersonas(tenantId: string): StoredPersona[] {
@@ -1047,6 +1062,15 @@ export class Tenant extends TenantRecallWebhooks {
         toolId,
       );
     });
+  }
+
+  private writeMaxIdle(personaId: string, maxIdleSeconds: number): void {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO persona_max_idle (persona_id, max_idle_seconds) VALUES (?, ?)
+      ON CONFLICT (persona_id) DO UPDATE SET max_idle_seconds = excluded.max_idle_seconds`,
+      personaId,
+      maxIdleSeconds,
+    );
   }
 
   private writeSecretSets(personaId: string, ids: readonly string[]): void {
@@ -1116,6 +1140,7 @@ export class Tenant extends TenantRecallWebhooks {
     this.writeFiles(personaId, persona.files, now);
     this.writeConnectors(personaId, persona.connectorIds);
     this.writeTools(personaId, persona.toolIds ?? []);
+    if (persona.maxIdleSeconds !== undefined) this.writeMaxIdle(personaId, persona.maxIdleSeconds);
   }
 
   private editPersona(current: StoredPersona, patch: PersonaPatch, ids: readonly string[], now: number): void {
@@ -1138,6 +1163,7 @@ export class Tenant extends TenantRecallWebhooks {
     if (patch.connectorIds !== undefined) this.writeConnectors(personaId, patch.connectorIds);
     if (patch.toolIds !== undefined) this.writeTools(personaId, patch.toolIds);
     if (patch.files !== undefined) this.writeFiles(personaId, patch.files, now);
+    if (patch.maxIdleSeconds !== undefined) this.writeMaxIdle(personaId, patch.maxIdleSeconds);
   }
 
   protected createPersona(

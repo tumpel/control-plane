@@ -333,6 +333,13 @@ export const personaFiles = sqliteTable(
   (table) => [primaryKey({ columns: [table.personaId, table.path] })],
 );
 
+export const personaMaxIdle = sqliteTable("persona_max_idle", {
+  personaId: text("persona_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => personas.personaId, { onDelete: "cascade" }),
+  maxIdleSeconds: integer("max_idle_seconds").notNull(),
+});
+
 export const personaSecretSets = sqliteTable(
   "persona_secret_sets",
   {
