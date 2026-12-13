@@ -129,10 +129,16 @@ const patchRequest = (world: World, hostId: string, memoryOversubscriptionPercen
     body: JSON.stringify({ memoryOversubscriptionPercent }),
   });
 
-const heldOnFullHost = async (t: TestContext, percent: number, memoryHeldMib: number, crew = false) => {
+const heldOnFullHost = async (
+  t: TestContext,
+  percent: number,
+  memoryHeldMib: number,
+  crew = false,
+  hello: { channelProtocolOldest?: undefined } = {},
+) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: 43 });
+  const host = await world.online(world.owner, "host-1", { protocolVersion: 43, ...hello });
   const patched = await world.fetch(
     world.owner,
     "PATCH",
@@ -176,7 +182,7 @@ test("a v42 host queues a 4096 MiB box with 34816 of 36130 MiB held against its 
   assert.equal(host.holds("TurnOffer"), false);
 });
 
-test("a disk percentage raise appends nothing, and only a raise of a v43 host's memory percentage appends CapacityAvailable and offers the held turn at the next unchanged heartbeat", async (t) => {
+test("a disk percentage raise appends nothing, and only a raise of a v43 host's memory percentage appends CapacityAvailable and offers the held turn at once", async (t) => {
   const { world, host, held, worker, cold } = await heldOnFullHost(t, 10, 33000, true);
   assert.ok(cold);
   await world.subscribe(worker.session, {
@@ -224,8 +230,18 @@ test("a disk percentage raise appends nothing, and only a raise of a v43 host's 
 
   assert.equal((await patch(25)).status, 200);
   assert.deepEqual(await signals(), [{ hostId: host.hostId, code: "PoolExhausted" }]);
-  assert.equal(host.holds("TurnOffer"), false);
-  await host.beats();
+  assert.equal(host.takeOffer().turnId, held.turnId);
+});
+
+test("a memory percentage raise on a v43 host whose Hello left out its oldest channel protocol offers the held turn at once", async (t) => {
+  const { world, host, held } = await heldOnFullHost(t, 10, 33000, false, { channelProtocolOldest: undefined });
+  const raised = await world.fetch(
+    world.owner,
+    "PATCH",
+    `/v1/hosts/${host.hostId}`,
+    JSON.stringify({ memoryOversubscriptionPercent: 25 }),
+  );
+  assert.equal(raised.status, 200, await raised.clone().text());
   assert.equal(host.takeOffer().turnId, held.turnId);
 });
 
