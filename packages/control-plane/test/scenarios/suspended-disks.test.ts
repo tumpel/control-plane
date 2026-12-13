@@ -317,6 +317,8 @@ test("archiving an Idle session holds a concurrent turn until BoxDiscard, then w
   await world.settle();
   assert.equal(archived.status, 200, await archived.clone().text());
   assert.deepEqual(host.take("BoxDiscard"), { type: "BoxDiscard", sessionId, boxId });
+  assert.equal(host.holds("TurnOffer"), false);
+  await host.says({ type: "BoxGone", sessionId, boxId });
   const offer = host.takeOffer();
   assert.equal(offer.turnId, woken.turnId);
   assert.notEqual(offer.boxId, boxId);
@@ -381,20 +383,36 @@ test("a refused Suspended wake keeps the retained box, so a later BoxGone still 
   const host = await currentHost(world);
   const { sessionId, boxId } = await idle(world, host, "suspend, then refuse the wake");
   await host.says({ type: "BoxSuspended", sessionId, boxId, diskBytes: 4_294_967_296 });
+  host.quiet();
   const channel = world.hostChannel(host.hostId);
   const raiseWake = channel.raiseWake.bind(channel);
-  t.mock.method(channel, "raiseWake", () => {
-    world.tenantSql().exec("UPDATE host_reports SET reported_health = 'Deteriorated' WHERE host_id = ?", host.hostId);
+  const reached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  t.mock.method(channel, "raiseWake", async () => {
+    reached.resolve();
+    await release.promise;
     return raiseWake();
   });
 
-  const sent = await world.fetch(
-    world.owner,
-    "POST",
-    `/v1/sessions/${sessionId}/turns`,
-    JSON.stringify({ prompt: "wake into a refusal" }),
-  );
+  const headers = { authorization: `Bearer ${world.owner.token}`, "content-type": "application/json" };
+  const sending = request(`${world.origin}/v1/sessions/${sessionId}/turns`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ prompt: "wake into a refusal" }),
+  });
+  await reached.promise;
+  host.reportsHealth("Deteriorated");
+  const health = (): unknown =>
+    world.tenantSql().exec("SELECT reported_health FROM host_reports WHERE host_id = ?", host.hostId).one()
+      .reported_health;
+  for (let turn = 0; turn < 1000 && health() !== "Deteriorated"; turn++) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.equal(health(), "Deteriorated");
+  release.resolve();
+  const sent = await sending;
   assert.equal(sent.status, 200, await sent.clone().text());
+  await world.settle();
   assert.equal(host.holds("TurnOffer"), false);
   const { state, box_id } = world
     .tenantSql()
