@@ -760,6 +760,7 @@ const personaWrite = async (
       boxDiskMib: body.boxDiskMib ?? BoxDiskLimit.DefaultMib,
       boxRetention: body.boxRetention ?? "Auto",
       tumpelMcp: body.tumpelMcp ?? false,
+      maxIdleSeconds: body.maxIdleSeconds,
       files: stored.value,
     },
   };
