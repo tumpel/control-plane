@@ -740,6 +740,7 @@ suite("sessions", () => {
       harnessLayerDigest: image.layer.layer.layerDigest,
     });
     assert.equal(booted.prebuildLayer?.layer === "None" && booted.prebuildLayer.reason, "NoPrebuild");
+    assert.deepEqual(started.turn.image, booted.lastTurnImage);
     assert.deepEqual(
       [image.base.imageDigest, image.base.kernelDigest, image.base.manifestDigest, image.layer.layer.layerDigest],
       [BASE_DIGEST, KERNEL_DIGEST, BASE_MANIFEST_DIGEST, "1".repeat(64)],
