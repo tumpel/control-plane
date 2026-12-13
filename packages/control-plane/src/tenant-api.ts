@@ -25,6 +25,9 @@ import {
   CreateTriggerResultSchema,
   CreateWebhookEndpointInputSchema,
   CreateWebhookEndpointResultSchema,
+  CrewCreateSchema,
+  CrewPathSchema,
+  CrewSchema,
   DeleteConnectorInputSchema,
   DeleteConnectorResultSchema,
   DeletePersonaInputSchema,
@@ -41,12 +44,16 @@ import {
   DeleteTriggerResultSchema,
   DeleteWebhookEndpointInputSchema,
   DeleteWebhookEndpointResultSchema,
+  FollowEventsInputSchema,
+  FollowEventsResultSchema,
   ForgetHostUsageInputSchema,
   ForgetHostUsageResultSchema,
   GetClaudeSetupInputSchema,
   GetClaudeSetupResultSchema,
   GetConnectorInputSchema,
   GetConnectorResultSchema,
+  GetMistralSignInInputSchema,
+  GetMistralSignInResultSchema,
   GetOpenRouterAuthorizationInputSchema,
   GetOpenRouterAuthorizationResultSchema,
   GetPersonaInputSchema,
@@ -73,6 +80,10 @@ import {
   GetWebhookEndpointResultSchema,
   HeldPrebuildInputSchema,
   HeldPrebuildResultSchema,
+  HostAdmissionRaisedInputSchema,
+  HostAdmissionRaisedResultSchema,
+  HostGoneInputSchema,
+  HostGoneResultSchema,
   HostHeartbeatInputSchema,
   HostHeartbeatResultSchema,
   HostHelloInputSchema,
@@ -123,6 +134,8 @@ import {
   OpenRouterCallbackResultSchema,
   OpenRouterSecretSetsInputSchema,
   OpenRouterSecretSetsResultSchema,
+  PatchPersonaFilesInputSchema,
+  PatchPersonaFilesResultSchema,
   PatchPersonaInputSchema,
   PatchPersonaResultSchema,
   PatchSecretSetInputSchema,
@@ -131,16 +144,23 @@ import {
   PatchSessionTagsResultSchema,
   PauseSubscriptionInputSchema,
   PauseSubscriptionResultSchema,
+  PersonaSecretLimit,
   PinInputSchema,
   PinResultSchema,
   PrepareClaudeSetupInputSchema,
   PrepareClaudeSetupResultSchema,
-  PrepareOfferInputSchema,
   PrepareOfferResultSchema,
+  PrepareOfferInputSchema as PrepareTurnOfferInputSchema,
   ReadLimitsInputSchema,
   ReadLimitsResultSchema,
   ReadUsageInputSchema,
   ReadUsageResultSchema,
+  RecallDeliveredInputSchema,
+  RecallDeliveredResultSchema,
+  RecordSendRefusalInputSchema,
+  RecordSendRefusalResultSchema,
+  RecordStartRefusalInputSchema,
+  RecordStartRefusalResultSchema,
   RemoveSecretMemberInputSchema,
   RemoveSecretMemberResultSchema,
   RenameConnectorInputSchema,
@@ -151,6 +171,10 @@ import {
   ResumeSubscriptionResultSchema,
   RunningTurnsByHostInputSchema,
   RunningTurnsByHostResultSchema,
+  SecretKeySchema,
+  SecretSetSchema,
+  SecretSetUnionRefusedSchema,
+  SecretSetUnreadableSchema,
   SendTurnInputSchema,
   SendTurnResultSchema,
   ServeConnectorTokenInputSchema,
@@ -171,6 +195,8 @@ import {
   StartConnectorAuthorizationResultSchema,
   StartHostPrebuildInputSchema,
   StartHostPrebuildResultSchema,
+  StartMistralSignInInputSchema,
+  StartMistralSignInResultSchema,
   StartOpenRouterAuthorizationInputSchema,
   StartOpenRouterAuthorizationResultSchema,
   StartSessionFromIssueInputSchema,
@@ -181,6 +207,8 @@ import {
   SteerTurnResultSchema,
   StopSessionInputSchema,
   StopSessionResultSchema,
+  StoredPersonaSchema,
+  StoredTurnOfferSchema,
   SubmitClaudeSetupCodeInputSchema,
   SubmitClaudeSetupCodeResultSchema,
   SupervisorUpdateInputSchema,
@@ -211,13 +239,82 @@ import {
 import { z } from "zod";
 import { problem } from "./http.ts";
 
+const PrepareOfferInputSchema = PrepareTurnOfferInputSchema.extend({ boxId: StoredTurnOfferSchema.shape.boxId });
+const ReadPersonaSecretKeysInputSchema = GetPersonaInputSchema.pick({ tenantId: true, personaId: true });
+const ReadSecretSetKeysInputSchema = ReadPersonaSecretKeysInputSchema.pick({ tenantId: true }).extend({
+  secretSetIds: StoredPersonaSchema.shape.secretSetIds,
+});
+const SecretSetKeysSchema = z.object({
+  kind: z.literal("Resolved"),
+  members: SecretKeySchema.array().max(PersonaSecretLimit.UnionMembers),
+  names: SecretSetSchema.shape.name.array().min(1).max(100),
+});
+const PersonaSecretKeysSchema = SecretSetKeysSchema.extend({ persona: StoredPersonaSchema });
+const PersonaMissingSchema = z.object({ kind: z.literal("PersonaNotFound") });
+const SecretSetIdNotFoundSchema = z.object({
+  kind: z.literal("NotFound"),
+  secretSetId: SecretSetSchema.shape.secretSetId,
+});
+const ReadPersonaSecretKeysResultSchema = z.object({
+  read: z.discriminatedUnion("kind", [
+    PersonaSecretKeysSchema,
+    PersonaMissingSchema,
+    SecretSetUnreadableSchema,
+    SecretSetUnionRefusedSchema,
+  ]),
+});
+const TenantOnlySchema = GetPersonaInputSchema.pick({ tenantId: true });
+const CrewWriteSchema = CrewCreateSchema.omit({ picker: true });
+const CrewWrittenSchema = z.object({
+  written: z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("Written"), crew: CrewSchema }),
+    z.object({ kind: z.literal("NotFound") }),
+    z.object({ kind: z.literal("PersonaNotFound"), personaId: CrewSchema.shape.foremanPersonaId }),
+    z.object({ kind: z.literal("Conflict"), constraint: z.string() }),
+  ]),
+});
+const DeletePersonaInCrewResultSchema = z.object({
+  deleted: z.union([
+    ...DeletePersonaResultSchema.shape.deleted.options,
+    z.object({ kind: z.literal("InCrew"), crews: CrewSchema.shape.name.array().min(1) }),
+  ]),
+});
+const ReadSecretSetKeysResultSchema = z.object({
+  read: z.discriminatedUnion("kind", [
+    SecretSetKeysSchema,
+    SecretSetIdNotFoundSchema,
+    SecretSetUnreadableSchema,
+    SecretSetUnionRefusedSchema,
+  ]),
+});
+
 export const TENANT_OPERATIONS = {
   listPersonas: { input: ListPersonasInputSchema, result: ListPersonasResultSchema },
   getPersona: { input: GetPersonaInputSchema, result: GetPersonaResultSchema },
+  readPersonaSecretKeys: {
+    input: ReadPersonaSecretKeysInputSchema,
+    result: ReadPersonaSecretKeysResultSchema,
+  },
+  readSecretSetKeys: {
+    input: ReadSecretSetKeysInputSchema,
+    result: ReadSecretSetKeysResultSchema,
+  },
   createPersona: { input: CreatePersonaInputSchema, result: CreatePersonaResultSchema },
   updatePersona: { input: UpdatePersonaInputSchema, result: UpdatePersonaResultSchema },
   patchPersona: { input: PatchPersonaInputSchema, result: PatchPersonaResultSchema },
-  deletePersona: { input: DeletePersonaInputSchema, result: DeletePersonaResultSchema },
+  patchPersonaFiles: { input: PatchPersonaFilesInputSchema, result: PatchPersonaFilesResultSchema },
+  deletePersona: { input: DeletePersonaInputSchema, result: DeletePersonaInCrewResultSchema },
+  listCrews: { input: TenantOnlySchema, result: z.object({ crews: CrewSchema.array() }) },
+  getCrew: { input: TenantOnlySchema.extend(CrewPathSchema.shape), result: z.object({ crew: CrewSchema.nullable() }) },
+  createCrew: {
+    input: TenantOnlySchema.extend({ crew: CrewWriteSchema, now: z.int() }),
+    result: CrewWrittenSchema,
+  },
+  updateCrew: {
+    input: TenantOnlySchema.extend({ ...CrewPathSchema.shape, crew: CrewWriteSchema, now: z.int() }),
+    result: CrewWrittenSchema,
+  },
+  deleteCrew: { input: TenantOnlySchema.extend(CrewPathSchema.shape), result: z.object({ deleted: z.boolean() }) },
   open: { input: OpenInputSchema, result: OpenResultSchema },
   supervisorUpdate: { input: SupervisorUpdateInputSchema, result: SupervisorUpdateResultSchema },
   supervisorUpdates: { input: SupervisorUpdatesInputSchema, result: SupervisorUpdatesResultSchema },
@@ -260,6 +357,8 @@ export const TENANT_OPERATIONS = {
   },
   openRouterCallback: { input: OpenRouterCallbackInputSchema, result: OpenRouterCallbackResultSchema },
   openRouterSecretSets: { input: OpenRouterSecretSetsInputSchema, result: OpenRouterSecretSetsResultSchema },
+  startMistralSignIn: { input: StartMistralSignInInputSchema, result: StartMistralSignInResultSchema },
+  getMistralSignIn: { input: GetMistralSignInInputSchema, result: GetMistralSignInResultSchema },
   startClaudeSetup: { input: StartClaudeSetupInputSchema, result: StartClaudeSetupResultSchema },
   getClaudeSetup: { input: GetClaudeSetupInputSchema, result: GetClaudeSetupResultSchema },
   listClaudeSetups: { input: ListClaudeSetupsInputSchema, result: ListClaudeSetupsResultSchema },
@@ -292,9 +391,12 @@ export const TENANT_OPERATIONS = {
   createTrigger: { input: CreateTriggerInputSchema, result: CreateTriggerResultSchema },
   listTriggers: { input: ListTriggersInputSchema, result: ListTriggersResultSchema },
   getTrigger: { input: GetTriggerInputSchema, result: GetTriggerResultSchema },
+  pauseTrigger: { input: DeleteTriggerInputSchema, result: GetTriggerResultSchema },
+  resumeTrigger: { input: DeleteTriggerInputSchema, result: GetTriggerResultSchema },
   updateTrigger: { input: UpdateTriggerInputSchema, result: UpdateTriggerResultSchema },
   deleteTrigger: { input: DeleteTriggerInputSchema, result: DeleteTriggerResultSchema },
   triggerFired: { input: TriggerFiredInputSchema, result: TriggerFiredResultSchema },
+  recallDelivered: { input: RecallDeliveredInputSchema, result: RecallDeliveredResultSchema },
   setSessionTags: { input: SetSessionTagsInputSchema, result: SetSessionTagsResultSchema },
   patchSessionTags: { input: PatchSessionTagsInputSchema, result: PatchSessionTagsResultSchema },
   deleteSession: { input: DeleteSessionInputSchema, result: DeleteSessionResultSchema },
@@ -303,6 +405,9 @@ export const TENANT_OPERATIONS = {
   listTurns: { input: ListTurnsInputSchema, result: ListTurnsResultSchema },
   getTurn: { input: GetTurnInputSchema, result: GetTurnResultSchema },
   listEvents: { input: ListEventsInputSchema, result: ListEventsResultSchema },
+  followEvents: { input: FollowEventsInputSchema, result: FollowEventsResultSchema },
+  recordStartRefusal: { input: RecordStartRefusalInputSchema, result: RecordStartRefusalResultSchema },
+  recordSendRefusal: { input: RecordSendRefusalInputSchema, result: RecordSendRefusalResultSchema },
   listPushSubscriptions: { input: ListPushSubscriptionsInputSchema, result: ListPushSubscriptionsResultSchema },
   createPushSubscription: { input: CreatePushSubscriptionInputSchema, result: CreatePushSubscriptionResultSchema },
   deletePushSubscription: { input: DeletePushSubscriptionInputSchema, result: DeletePushSubscriptionResultSchema },
@@ -322,6 +427,8 @@ export const TENANT_OPERATIONS = {
   transcriptCursor: { input: TranscriptCursorInputSchema, result: TranscriptCursorResultSchema },
   hostHello: { input: HostHelloInputSchema, result: HostHelloResultSchema },
   hostHeartbeat: { input: HostHeartbeatInputSchema, result: HostHeartbeatResultSchema },
+  hostGone: { input: HostGoneInputSchema, result: HostGoneResultSchema },
+  hostAdmissionRaised: { input: HostAdmissionRaisedInputSchema, result: HostAdmissionRaisedResultSchema },
   forgetHostUsage: { input: ForgetHostUsageInputSchema, result: ForgetHostUsageResultSchema },
   runningTurnsByHost: { input: RunningTurnsByHostInputSchema, result: RunningTurnsByHostResultSchema },
   listHostUsage: { input: ListHostUsageInputSchema, result: ListHostUsageResultSchema },

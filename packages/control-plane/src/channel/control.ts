@@ -1,18 +1,28 @@
 import { ChannelProtocol, CloseCode, StoredHostFrameSchema } from "@tumpel/schemas";
 import {
+  ANTIGRAVITY_CHANNEL_PROTOCOL,
+  ANTIGRAVITY_GUEST_PROTOCOL,
   acked,
   arrival,
+  type BoxHold,
+  type BoxOrder,
+  CHANNEL_PROTOCOL_NEWEST,
   type ControlEnvelope,
   type ControlMessage,
+  DISK_FREE_CHANNEL_PROTOCOL,
   decodeBase64,
+  diskFreeOf,
   type Frame,
   type Hello,
   HelloVersionSchema,
+  type HostDiskFree,
+  HostEnvelopeBeforeDiskFreeSchema,
   HostEnvelopeSchema,
   type HostMessage,
   type HostReportedHealth,
   heartbeat,
   helloBytes,
+  type Ledger,
   type LedgerStore,
   type MetricBatch,
   type Port,
@@ -22,19 +32,25 @@ import {
   type ReportedUsage,
   randomNonce,
   resend,
+  SIZED_SETUP_CHANNEL_PROTOCOL,
+  type SpokenMessage,
   type StoredClaudeSetupCode,
   type StoredClaudeSetupOffer,
   type StoredControlMessage,
   type StoredOffer,
   sequence,
+  TOOLS_CHANNEL_PROTOCOL,
 } from "./protocol.ts";
 
 export type ControlConnection =
   | { phase: "AwaitingHello"; nonce: string }
-  | { phase: "Open"; protocolVersion: number; cursor: number }
+  | { phase: "Welcoming"; protocolVersion: number; cursor: number; antigravity?: boolean }
+  | { phase: "Open"; protocolVersion: number; cursor: number; replayedThrough: number; antigravity?: boolean }
   | { phase: "Closed" };
 
 export type OpenConnection = Extract<ControlConnection, { phase: "Open" }>;
+
+export const HOLDS_CHANNEL_PROTOCOL = 47;
 
 export const MAX_HOST_FRAME_BYTES = 4_000_000;
 
@@ -47,10 +63,14 @@ export const CONTROL_MESSAGE_VERSIONS: MessageVersions = {
   TurnCancel: ChannelProtocol.Oldest,
   SnapshotRequest: ChannelProtocol.Oldest,
   SnapshotChunksHeld: ChannelProtocol.Oldest,
+  SnapshotChunkCheckHeld: 40,
+  SnapshotIndexUpload: 40,
+  SnapshotNotStored: 42,
   SnapshotPackUploads: ChannelProtocol.Oldest,
   RestoreDownloads: ChannelProtocol.Oldest,
   BoxTeardown: ChannelProtocol.Oldest,
   BoxDiscard: ChannelProtocol.Oldest,
+  BoxSuspend: 52,
   ClaudeSetupBoxOffer: ChannelProtocol.Oldest,
   ClaudeSetupBoxCode: ChannelProtocol.Oldest,
   ClaudeSetupBoxDiscard: ChannelProtocol.Oldest,
@@ -66,6 +86,7 @@ export interface ControlContext {
   port: Port<ControlEnvelope>;
   host: ControlHost;
   ledger: LedgerStore<StoredControlMessage>;
+  connection: { load(): ControlConnection; save(connection: ControlConnection): void };
   prepareOffer(offer: StoredOffer): Promise<PreparedOffer>;
   prepareClaudeSetup(stored: StoredClaudeSetupOffer | StoredClaudeSetupCode): Promise<PreparedClaudeSetup>;
   messageVersions: MessageVersions;
@@ -85,6 +106,7 @@ export type ControlEvent =
       kind: "Welcomed";
       boxCapacity: number;
       usage: ReportedUsage;
+      diskFree: HostDiskFree;
       supervisorVersion: string;
       protocolVersion: number;
       channelProtocol: number;
@@ -95,6 +117,7 @@ export type ControlEvent =
   | {
       kind: "Heartbeat";
       usage: ReportedUsage;
+      diskFree: HostDiskFree;
       reportedHealth: HostReportedHealth;
       heldTurnIds: string[];
       heldSessionIds: string[];
@@ -141,17 +164,40 @@ export const prepare = async (stored: StoredControlMessage, context: ControlCont
   if (stored.type !== "TurnOffer") return stored;
   const prepared = await context.prepareOffer(stored);
   if (prepared.kind === "Withdrawn") return { type: "TurnWithdrawn", turnId: stored.turnId };
-  const { credential, lastLineSeq, snapshots, personaFiles, image, gitAuthorName, gitAuthorEmail } = prepared;
+  const { credential, lastLineSeq, snapshots, personaFiles, tools, image, gitAuthorName, gitAuthorEmail } = prepared;
   return {
     ...stored,
     credential,
     lastLineSeq,
     snapshots,
     personaFiles,
+    tools,
     image,
     gitAuthorName,
     gitAuthorEmail,
   };
+};
+
+const spokenAt = (
+  message: ControlMessage,
+  connection: OpenConnection | Extract<ControlConnection, { phase: "Welcoming" }>,
+): SpokenMessage => {
+  const { protocolVersion } = connection;
+  if (connection.antigravity !== true) {
+    if (message.type === "TurnOffer" && message.harness === "Antigravity")
+      return { type: "TurnWithdrawn", turnId: message.turnId };
+    if (message.type === "ClaudeSetupBoxOffer" && message.harness === "Antigravity")
+      return { type: "ClaudeSetupBoxDiscard", claudeSetupId: message.claudeSetupId, boxId: message.boxId };
+  }
+  if (message.type === "TurnOffer" && protocolVersion < TOOLS_CHANNEL_PROTOCOL) {
+    const { tools: _unspoken, ...offer } = message;
+    return offer;
+  }
+  return message.type === "ClaudeSetupBoxOffer" &&
+    message.boxMemoryMib !== undefined &&
+    protocolVersion < SIZED_SETUP_CHANNEL_PROTOCOL
+    ? { type: "ClaudeSetupBoxDiscard", claudeSetupId: message.claudeSetupId, boxId: message.boxId }
+    : message;
 };
 
 const unspoken = (
@@ -169,24 +215,42 @@ const unspoken = (
   );
 };
 
+const boxOrderKey = (message: StoredControlMessage): string | null => {
+  if (message.type === "SnapshotRequest") return `${message.type}:${message.snapshotId}`;
+  if (message.type === "TurnCancel") return `${message.type}:${message.turnId}`;
+  if (message.type === "BoxTeardown") return `${message.type}:${message.boxId}`;
+  return null;
+};
+
+const sequenceMessage = (
+  ledger: Ledger<StoredControlMessage>,
+  message: StoredControlMessage,
+  cursor: number,
+): { ledger: Ledger<StoredControlMessage>; frame: Frame<StoredControlMessage> } | null => {
+  const key = boxOrderKey(message);
+  if (key !== null && ledger.unacked.some((frame) => boxOrderKey(frame.message) === key)) return null;
+  return sequence(ledger, message, cursor);
+};
+
 const store = (
   message: StoredControlMessage,
   connection: ControlConnection,
   context: ControlContext,
-): Frame<StoredControlMessage> => {
-  const { ledger, frame } = sequence(
-    context.ledger.load(),
-    message,
-    connection.phase === "Open" ? connection.cursor : 0,
-  );
-  context.ledger.save(ledger);
-  return frame;
+): Frame<StoredControlMessage> | null => {
+  const sequenced = sequenceMessage(context.ledger.load(), message, "cursor" in connection ? connection.cursor : 0);
+  if (sequenced === null) return null;
+  context.ledger.save(sequenced.ledger);
+  return sequenced.frame;
 };
 
-const dropAcked = (context: ControlContext, ack: number): void => {
-  const ledger = context.ledger.load();
+const dropAcked = (
+  context: ControlContext,
+  ack: number,
+  ledger = context.ledger.load(),
+): Ledger<StoredControlMessage> => {
   const kept = acked(ledger, ack);
   if (kept.unacked.length !== ledger.unacked.length) context.ledger.save(kept);
+  return kept;
 };
 
 const sending = new WeakMap<LedgerStore<StoredControlMessage>, Promise<void>>();
@@ -210,11 +274,14 @@ export const send = async (
   prepared?: ControlMessage,
 ): Promise<void> => {
   const frame = store(message, connection, context);
-  if (connection.phase !== "Open") return;
+  if (frame === null) return;
+  if (connection.phase !== "Open" && connection.phase !== "Welcoming") return;
   if (unspoken(connection.protocolVersion, message.type, frame.seq, context) !== null) return;
   return inSeqOrder(context, async () => {
     const spoken = prepared ?? (await prepare(message, context));
-    context.port.send({ ...frame, message: spoken });
+    const current = context.connection.load();
+    if (current.phase === "Open" && frame.seq > current.replayedThrough)
+      context.port.send({ ...frame, message: spokenAt(spoken, current) });
   });
 };
 
@@ -250,21 +317,40 @@ const hello = async (
     );
   }
   if (context.host.revoked) return revoke(context, "the tenant revoked this host");
-  const ledger = context.ledger.load();
+  let ledger = context.ledger.load();
+  if (channelProtocol >= HOLDS_CHANNEL_PROTOCOL) {
+    const { received } = envelope;
+    const lastAck = ledger.unacked[0] === undefined ? ledger.sent : ledger.unacked[0].seq - 1;
+    if (received === undefined || received < lastAck || received > ledger.sent)
+      return close(
+        context.port,
+        CloseCode.ProtocolError,
+        `Hello must report received between ${lastAck} and ${ledger.sent}; reconnect with the saved channel cursor`,
+      );
+    ledger = dropAcked(context, received, ledger);
+  }
   for (const frame of ledger.unacked) {
     const refused = unspoken(channelProtocol, frame.message.type, frame.seq, context);
     if (refused !== null) return refused;
   }
-  const cursor = envelope.resendFrom - 1;
-  const resent = await resend(ledger, cursor, (stored) => prepare(stored, context));
-  context.port.send({ type: "Welcome", hostId: context.host.hostId, protocolVersion: channelProtocol });
-  for (const frame of resent) context.port.send(frame);
+  const guest = envelope.guestProtocol;
+  const antigravity =
+    channelProtocol >= ANTIGRAVITY_CHANNEL_PROTOCOL &&
+    guest !== undefined &&
+    guest.guestProtocolOldest <= ANTIGRAVITY_GUEST_PROTOCOL &&
+    guest.guestProtocolVersion >= ANTIGRAVITY_GUEST_PROTOCOL;
   return {
-    connection: { phase: "Open", protocolVersion: channelProtocol, cursor },
+    connection: {
+      phase: "Welcoming",
+      protocolVersion: channelProtocol,
+      cursor: envelope.resendFrom - 1,
+      ...(antigravity ? { antigravity } : {}),
+    },
     event: {
       kind: "Welcomed",
       boxCapacity: envelope.boxCapacity,
       usage: envelope.usage,
+      diskFree: diskFreeOf(envelope),
       supervisorVersion: envelope.supervisorVersion,
       protocolVersion: envelope.protocolVersion,
       channelProtocol,
@@ -275,18 +361,37 @@ const hello = async (
   };
 };
 
+export const welcome = (holds: BoxHold[] | null, context: ControlContext, orders: BoxOrder[] = []): Promise<void> =>
+  inSeqOrder(context, async () => {
+    const connection = context.connection.load();
+    if (connection.phase !== "Welcoming") throw new Error(`Welcome reached a connection in phase ${connection.phase}`);
+    const stored = context.ledger.load();
+    const { protocolVersion, cursor } = connection;
+    let ledger = stored;
+    for (const order of orders) {
+      const sequenced = sequenceMessage(ledger, order, cursor);
+      if (sequenced !== null) ledger = sequenced.ledger;
+    }
+    if (ledger !== stored) context.ledger.save(ledger);
+    const resent = await resend(ledger, cursor, async (stored) => spokenAt(await prepare(stored, context), connection));
+    const welcomed = { type: "Welcome" as const, hostId: context.host.hostId, protocolVersion };
+    context.port.send(holds === null ? welcomed : { ...welcomed, holds });
+    for (const frame of resent) context.port.send(frame);
+    context.connection.save({ ...connection, phase: "Open", replayedThrough: ledger.sent });
+  });
+
 const helloVersion = (connection: ControlConnection, text: string, context: ControlContext): number | Received => {
   if (connection.phase === "Open") return connection.protocolVersion;
   const greeting = parseEnvelope(HelloVersionSchema, text);
-  if (!greeting.ok) return ChannelProtocol.Version;
+  if (!greeting.ok) return CHANNEL_PROTOCOL_NEWEST;
   const { protocolVersion, channelProtocolOldest } = greeting.value;
   const oldest = channelProtocolOldest ?? protocolVersion;
-  const negotiated = Math.min(protocolVersion, ChannelProtocol.Version);
+  const negotiated = Math.min(protocolVersion, CHANNEL_PROTOCOL_NEWEST);
   if (negotiated >= Math.max(oldest, ChannelProtocol.Oldest)) return negotiated;
   return close(
     context.port,
     CloseCode.UnsupportedVersion,
-    `${oldest === protocolVersion ? `protocol version ${protocolVersion} is` : `protocol versions ${oldest} to ${protocolVersion} are`} not supported; this control plane speaks ${ChannelProtocol.Oldest} to ${ChannelProtocol.Version}, update the supervisor`,
+    `${oldest === protocolVersion ? `protocol version ${protocolVersion} is` : `protocol versions ${oldest} to ${protocolVersion} are`} not supported; this control plane speaks ${ChannelProtocol.Oldest} to ${CHANNEL_PROTOCOL_NEWEST}, update the supervisor`,
   );
 };
 
@@ -315,6 +420,9 @@ export const receive = async (
   context: ControlContext,
 ): Promise<Received> => {
   if (connection.phase === "Closed") return { connection, event: { kind: "None" } };
+  if (connection.phase === "Welcoming") {
+    return close(context.port, CloseCode.ProtocolError, "the host sent a message before the control plane's Welcome");
+  }
   const bytes = new TextEncoder().encode(text).byteLength;
   if (bytes > MAX_HOST_FRAME_BYTES) {
     const reason = `a host frame of ${bytes} bytes is over the ${MAX_HOST_FRAME_BYTES}-byte bound the control plane stores; split the message or shorten its text`;
@@ -323,7 +431,10 @@ export const receive = async (
   }
   const version = helloVersion(connection, text, context);
   if (typeof version !== "number") return version;
-  const parsed = parseEnvelope(HostEnvelopeSchema, text);
+  const parsed = parseEnvelope(
+    version < DISK_FREE_CHANNEL_PROTOCOL ? HostEnvelopeBeforeDiskFreeSchema : HostEnvelopeSchema,
+    text,
+  );
   if (!parsed.ok && connection.phase === "Open") return refuse(connection, text, parsed.reason, context);
   if (!parsed.ok) return close(context.port, CloseCode.ProtocolError, parsed.reason);
   const envelope = parsed.value;
@@ -343,6 +454,7 @@ export const receive = async (
       event: {
         kind: "Heartbeat",
         usage: envelope.usage,
+        diskFree: diskFreeOf(envelope),
         reportedHealth: envelope.health ?? "Healthy",
         heldTurnIds: envelope.heldTurnIds,
         heldSessionIds: envelope.heldSessionIds,
@@ -360,6 +472,7 @@ export const receive = async (
     return { connection, event: { kind: "FrameRateLimited", seq: envelope.seq, reason: overRate.reason } };
   }
   if (arrived.kind === "Gap") return gap(context, arrived.expected, arrived.got);
+  dropAcked(context, envelope.ack);
   return {
     connection,
     event: {

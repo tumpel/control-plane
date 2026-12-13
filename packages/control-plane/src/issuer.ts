@@ -5,6 +5,7 @@ import type { z } from "zod";
 import { issuerKeys } from "./db/central-schema.ts";
 import { centralDb } from "./db/client.ts";
 import { fromBase64, generateDataKey, seal, toBase64, unseal } from "./envelope.ts";
+import { newId } from "./id.ts";
 import { type KeyStore, keyStoreOf } from "./key-store.ts";
 
 export type IssuerJwk = z.infer<typeof IssuerJwkSchema>;
@@ -146,7 +147,7 @@ export const d1Issuer = (d1: D1Database, keyStore: KeyStore, issuer: string, now
         iat: issuedAt,
         nbf: issuedAt,
         exp: expiresAt,
-        jti: crypto.randomUUID(),
+        jti: newId(),
       })}`;
       const signature = await crypto.subtle.sign(RS256, key, encoder.encode(signed));
       return {
@@ -174,7 +175,7 @@ export interface IssuerEnv {
 export const issuerOf = (env: IssuerEnv): ReturnType<typeof d1Issuer> => {
   if (!env.ISSUER_HOSTNAME) {
     throw new Error(
-      "ISSUER_HOSTNAME is not set; npm run deploy sets it from the issuer_hostname output of packages/control-plane/infra",
+      "ISSUER_HOSTNAME is not set; set it from the issuer_hostname output of the tumpel/infra repository",
     );
   }
   return d1Issuer(env.DB, keyStoreOf(env), `https://${env.ISSUER_HOSTNAME}`, Date.now);

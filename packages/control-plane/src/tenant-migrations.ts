@@ -103,6 +103,38 @@ import tenant0096 from "../migrations/tenant/0096_host_reports.sql";
 import tenant0097 from "../migrations/tenant/0097_reconcile_holdings.sql";
 import tenant0098 from "../migrations/tenant/0098_subscription_failures.sql";
 import tenant0099 from "../migrations/tenant/0099_sessions_host_state.sql";
+import tenant0100 from "../migrations/tenant/0100_start_signals.sql";
+import tenant0101 from "../migrations/tenant/0101_trigger_session_targets.sql";
+import tenant0102 from "../migrations/tenant/0102_claude_setup_waits.sql";
+import tenant0103 from "../migrations/tenant/0103_room_signals_outlive_waits.sql";
+import tenant0104 from "../migrations/tenant/0104_turn_folds.sql";
+import tenant0105 from "../migrations/tenant/0105_room_wait_box_size.sql";
+import tenant0106 from "../migrations/tenant/0106_host_disk_free.sql";
+import tenant0107 from "../migrations/tenant/0107_room_signal_rollback.sql";
+import tenant0108 from "../migrations/tenant/0108_host_reports_present.sql";
+import tenant0109 from "../migrations/tenant/0109_session_names.sql";
+import tenant0110 from "../migrations/tenant/0110_session_spine_items.sql";
+import tenant0111 from "../migrations/tenant/0111_welcome_holds.sql";
+import tenant0112 from "../migrations/tenant/0112_claude_setup_box_size.sql";
+import tenant0113 from "../migrations/tenant/0113_turn_resends.sql";
+import tenant0114 from "../migrations/tenant/0114_persona_secret_sets.sql";
+import tenant0115 from "../migrations/tenant/0115_credential_handover_holders.sql";
+import tenant0116 from "../migrations/tenant/0116_persona_tools.sql";
+import tenant0117 from "../migrations/tenant/0117_queued_starts.sql";
+import tenant0118 from "../migrations/tenant/0118_queued_start_sends.sql";
+import tenant0119 from "../migrations/tenant/0119_deteriorated_host_health.sql";
+import tenant0120 from "../migrations/tenant/0120_recall_webhooks.sql";
+import tenant0121 from "../migrations/tenant/0121_recall_wakes.sql";
+import tenant0122 from "../migrations/tenant/0122_trigger_schedule_tables.sql";
+import tenant0123 from "../migrations/tenant/0123_mistral_sign_ins.sql";
+import tenant0124 from "../migrations/tenant/0124_suspended_disks.sql";
+import tenant0125 from "../migrations/tenant/0125_box_disk_min_1024.sql";
+import tenant0126 from "../migrations/tenant/0126_non_transient_failure_pauses.sql";
+import tenant0127 from "../migrations/tenant/0127_host_reports_suspended_disk.sql";
+import tenant0128 from "../migrations/tenant/0128_pending_discards.sql";
+import tenant0129 from "../migrations/tenant/0129_persona_max_idle.sql";
+import tenant0130 from "../migrations/tenant/0130_credit_exhausted_pauses.sql";
+import tenant0131 from "../migrations/tenant/0131_crews.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -211,4 +243,36 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0097_reconcile_holdings", sql: tenant0097 },
   { name: "0098_subscription_failures", sql: tenant0098 },
   { name: "0099_sessions_host_state", sql: tenant0099 },
+  { name: "0100_start_signals", sql: tenant0100 },
+  { name: "0101_trigger_session_targets", sql: tenant0101 },
+  { name: "0102_claude_setup_waits", sql: tenant0102 },
+  { name: "0103_room_signals_outlive_waits", sql: tenant0103 },
+  { name: "0104_turn_folds", sql: tenant0104 },
+  { name: "0105_room_wait_box_size", sql: tenant0105 },
+  { name: "0106_host_disk_free", sql: tenant0106 },
+  { name: "0107_room_signal_rollback", sql: tenant0107 },
+  { name: "0108_host_reports_present", sql: tenant0108 },
+  { name: "0109_session_names", sql: tenant0109 },
+  { name: "0110_session_spine_items", sql: tenant0110 },
+  { name: "0111_welcome_holds", sql: tenant0111 },
+  { name: "0112_claude_setup_box_size", sql: tenant0112 },
+  { name: "0113_turn_resends", sql: tenant0113 },
+  { name: "0114_persona_secret_sets", sql: tenant0114 },
+  { name: "0115_credential_handover_holders", sql: tenant0115 },
+  { name: "0116_persona_tools", sql: tenant0116 },
+  { name: "0117_queued_starts", sql: tenant0117 },
+  { name: "0118_queued_start_sends", sql: tenant0118 },
+  { name: "0119_deteriorated_host_health", sql: tenant0119 },
+  { name: "0120_recall_webhooks", sql: tenant0120 },
+  { name: "0121_recall_wakes", sql: tenant0121 },
+  { name: "0122_trigger_schedule_tables", sql: tenant0122 },
+  { name: "0123_mistral_sign_ins", sql: tenant0123 },
+  { name: "0124_suspended_disks", sql: tenant0124 },
+  { name: "0125_box_disk_min_1024", sql: tenant0125 },
+  { name: "0126_non_transient_failure_pauses", sql: tenant0126 },
+  { name: "0127_host_reports_suspended_disk", sql: tenant0127 },
+  { name: "0128_pending_discards", sql: tenant0128 },
+  { name: "0129_persona_max_idle", sql: tenant0129 },
+  { name: "0130_credit_exhausted_pauses", sql: tenant0130 },
+  { name: "0131_crews", sql: tenant0131 },
 ];

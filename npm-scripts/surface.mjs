@@ -20,6 +20,7 @@ const NOUNS = {
   HarnessCatalog: "harness",
   Releases: "release",
   Personas: "persona",
+  Crews: "crew",
   SecretSets: "secret-set",
   GitHubConnections: "github",
   Sessions: "session",
@@ -37,12 +38,15 @@ const NOUNS = {
   OAuthGrants: "oauth-grant",
   ClaudeSetups: "claude-setup",
   OpenRouterConnections: "openrouter",
+  MistralConnections: "mistral",
   Connectors: "connector",
   Events: "events",
   StaticConnectors: "connector",
   OAuthConnectors: "connector",
   Subscriptions: "subscription",
   Triggers: "trigger",
+  Arbiters: "arbiter",
+  Rulings: "ruling",
 };
 const VERBS = {
   Identity_listTenants: "tenants",
@@ -91,6 +95,8 @@ const DISCOVERY = "OAuth and OpenID discovery document a client reads before it 
 const DEVICE_WIRE = "device-code wire the CLI signs in with before it holds a token";
 const RELEASE_DOWNLOAD = "release download the installer and the supervisor fetch without sign-in";
 const DELIVERY_CHANNEL = "delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19";
+const TOOLS_LATER = "tool management of #236: served from task 4, CLI in task 7";
+const ARBITERS_LATER = "arbiters of tumpel/protocol#208: served from tasks 3, 5 and 6, CLI in task 8";
 
 const ALLOWLIST = {
   DeviceFlow_approve: BROWSER_ONLY,
@@ -118,6 +124,8 @@ const ALLOWLIST = {
     "stage-wide rollout the release workflow reads with the drainToken it wrote to the release bucket, never a principal",
   ClaudeSetupBoxes_writeToken: "setup box wire, signed by the box's single-use token, never by a principal",
   ConnectorTokens_fetch: "box wire of the guest forwarder, signed by the turn's connector token, never by a principal",
+  ConnectorWebhookDeliveries_deliver:
+    "webhook receiver of a connector, signed by the connector's HMAC secret, never by a principal",
   WebhookEndpoints_create: DELIVERY_CHANNEL,
   WebhookEndpoints_delete: DELIVERY_CHANNEL,
   WebhookEndpoints_get: DELIVERY_CHANNEL,
@@ -127,6 +135,21 @@ const ALLOWLIST = {
   PushSubscriptions_create: DELIVERY_CHANNEL,
   PushSubscriptions_delete: DELIVERY_CHANNEL,
   PushSubscriptions_list: DELIVERY_CHANNEL,
+  Tools_create: TOOLS_LATER,
+  Tools_createVersion: TOOLS_LATER,
+  Tools_get: TOOLS_LATER,
+  Tools_list: TOOLS_LATER,
+  Tools_listVersions: TOOLS_LATER,
+  Tools_patch: TOOLS_LATER,
+  Arbiters_create: ARBITERS_LATER,
+  Arbiters_delete: ARBITERS_LATER,
+  Arbiters_get: ARBITERS_LATER,
+  Arbiters_list: ARBITERS_LATER,
+  Arbiters_rule: ARBITERS_LATER,
+  Arbiters_update: ARBITERS_LATER,
+  Rulings_get: ARBITERS_LATER,
+  Rulings_list: ARBITERS_LATER,
+  Rulings_recordOutcome: ARBITERS_LATER,
 };
 
 const CLI_ONLY = {
@@ -136,9 +159,53 @@ const CLI_ONLY = {
 };
 
 const MCP_ONLY = {
+  Crews_create: {
+    tool: "tumpel_crew_create",
+    reason: "the pinned CLI has no tumpel crew create yet; it leaves this list when the CLI ships the command",
+  },
+  Crews_list: {
+    tool: "tumpel_crew_list",
+    reason: "the pinned CLI has no tumpel crew list yet; it leaves this list when the CLI ships the command",
+  },
+  Crews_get: {
+    tool: "tumpel_crew_get",
+    reason: "the pinned CLI has no tumpel crew get yet; it leaves this list when the CLI ships the command",
+  },
+  Crews_update: {
+    tool: "tumpel_crew_update",
+    reason: "the pinned CLI has no tumpel crew update yet; it leaves this list when the CLI ships the command",
+  },
+  Crews_delete: {
+    tool: "tumpel_crew_delete",
+    reason: "the pinned CLI has no tumpel crew delete yet; it leaves this list when the CLI ships the command",
+  },
+  Hosts_remove: {
+    tool: "tumpel_host_remove",
+    reason: "the pinned CLI has no tumpel host remove yet; it leaves this list when the CLI ships the command",
+  },
+  Hosts_patch: {
+    tool: "tumpel_host_patch",
+    reason: "the pinned CLI has no tumpel host patch yet; it leaves this list when the CLI ships the command",
+  },
   Personas_listMetadata: {
     tool: "tumpel_persona_list",
     reason: "MCP lists persona and file metadata through GET /v2/personas; the pinned CLI keeps the full v1 list",
+  },
+  Triggers_pause: {
+    tool: "tumpel_trigger_pause",
+    reason: "the pinned CLI has no tumpel trigger pause yet; it leaves this list when the CLI ships the command",
+  },
+  Triggers_resume: {
+    tool: "tumpel_trigger_resume",
+    reason: "the pinned CLI has no tumpel trigger resume yet; it leaves this list when the CLI ships the command",
+  },
+  MistralConnections_signIn: {
+    tool: "tumpel_mistral_sign_in",
+    reason: "the pinned CLI has no tumpel mistral sign-in yet; it leaves this list when the CLI ships the command",
+  },
+  MistralConnections_getSignIn: {
+    tool: "tumpel_mistral_get_sign_in",
+    reason: "the pinned CLI has no tumpel mistral get-sign-in yet; it leaves this list when the CLI ships the command",
   },
 };
 
@@ -198,6 +265,10 @@ const render = (rows) =>
     "`stop-failures`. `Releases_current` needs no sign-in over REST and is listed because a signed-in",
     "principal reads it too. The CLI's `transcript read` takes a turnId and reads that turn's lines of its",
     "session; `session get` also prints the session's stop failures.",
+    "",
+    "`Sessions_start` and `tumpel_session_start` accept an optional `spineItem`. It must be an HTTPS URI with no user info and at most 2,048 bytes. The harness receives it as `RECALL_SPINE_ITEM` on every turn in the session.",
+    "",
+    "Persona reads list every bound set in `secretSetIds`. The legacy `secretSetId` gives the first set by name. A persona with several sets requires `secretSetIds` when changing the list. Tenant config accepts `secretSetNames` and accepts the legacy `secretSetName` for one-set personas.",
     "",
     "`tumpel_secret_set_create` and `_update` take key names and `valueFrom.env` names only and write",
     "nothing: the server cannot read your environment, so they return the config entry for",

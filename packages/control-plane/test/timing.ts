@@ -8,6 +8,8 @@ export type Settings = z.infer<typeof ControlPlaneSettingsSchema>;
 export const TEST_SETTINGS: Settings = {
   dispatchGrantTtlSeconds: 300,
   snapshotDeadlineSeconds: 900,
+  sessionArchiveDelaySeconds: 43200,
+  arbiterCallSeconds: 30,
   turnOfferTtlSeconds: 60,
   turnImageFetchBudgetSeconds: 900,
   turnTotalBudgetSeconds: 3600,

@@ -4,7 +4,6 @@ import { sameSecret } from "./crypto";
 import { issues, json, type Problem, problem } from "./http";
 import { bearerOf } from "./identity";
 import type { Env } from "./index";
-import { presenceGraceMs, settingsOf } from "./settings";
 import { tenantApi } from "./tenant-api.ts";
 
 export type ReleaseRollout = z.infer<typeof ReleaseRolloutSchema>;
@@ -68,7 +67,6 @@ export const handleReleaseRollout = async (request: Request, _url: URL, env: Env
   }
   if (!sameSecret(bearerOf(request), drainToken(await object.text()))) return tokenRefused();
   const { results } = await env.DB.prepare("SELECT DISTINCT tenant_id FROM hosts").all<{ tenant_id: string }>();
-  const heardSince = Date.now() - presenceGraceMs(settingsOf(env));
   const tenants = await Promise.all(
     results.map(async ({ tenant_id }) => {
       const tenant = tenantApi(env.TENANT, tenant_id);
@@ -76,7 +74,7 @@ export const handleReleaseRollout = async (request: Request, _url: URL, env: Env
         tenant.call("runningTurnsByHost", {}),
         tenant.call("listHostUsage", { tenantId: tenant_id }),
       ]);
-      const heard = usage.filter((report) => report.updatedAt >= heardSince);
+      const heard = usage.filter((report) => report.present);
       const heardIds = new Set(heard.map((report) => report.hostId));
       return {
         running: running.filter((each) => heardIds.has(each.hostId)).map((each) => ({ ...each, tenantId: tenant_id })),

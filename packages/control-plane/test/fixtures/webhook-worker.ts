@@ -5,15 +5,19 @@ import { webhookSenderName } from "../../src/webhook-sender.ts";
 
 export { EventChannel, HostChannel, TenantMetrics } from "../../src/index.ts";
 
+const fixtureName = (sessionId: string): string =>
+  `fixture ${[...sessionId.replaceAll("-", "")].map((digit) => "abcdefghijklmnop"[Number.parseInt(digit, 16)]).join("")}`;
+
 export class Tenant extends BaseTenant {
   createFixtureSubscription(sessionId: string, now: number): void {
     this.ctx.storage.sql.exec(
       `INSERT INTO sessions
-        (session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version,
+        (session_id, name, principal_id, host_id, box_id, persona_id, repository, harness, harness_version,
           model, state, last_line_seq, endpoint, created_at, updated_at)
-      VALUES (?, 'principal', 'host', 'box', 'persona', 'https://github.com/tumpel/control-plane.git',
+      VALUES (?, ?, 'principal', 'host', 'box', 'persona', 'https://github.com/tumpel/control-plane.git',
         'codex', '1', 'model', 'Idle', 0, '', ?, ?)`,
       sessionId,
+      fixtureName(sessionId),
       now,
       now,
     );
@@ -36,11 +40,12 @@ export class Tenant extends BaseTenant {
     if ("sessionId" in event) {
       this.ctx.storage.sql.exec(
         `INSERT OR IGNORE INTO sessions
-          (session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version,
+          (session_id, name, principal_id, host_id, box_id, persona_id, repository, harness, harness_version,
             model, state, last_line_seq, endpoint, created_at, updated_at)
-          VALUES (?, 'principal', 'host', 'box', 'persona', 'https://github.com/tumpel/control-plane.git',
+          VALUES (?, ?, 'principal', 'host', 'box', 'persona', 'https://github.com/tumpel/control-plane.git',
             'codex', '1', 'model', 'Idle', 0, '', ?, ?)`,
         event.sessionId,
+        fixtureName(event.sessionId),
         now,
         now,
       );

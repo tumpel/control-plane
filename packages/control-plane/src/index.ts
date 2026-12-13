@@ -27,6 +27,7 @@ import {
   DeviceTokenRequestSchema,
   DeviceTokenSchema,
   EffectiveHarnessVersionSchema,
+  EnrolledHostSchema,
   EnrolmentTokenMintSchema,
   HarnessCatalogEntrySchema,
   HarnessPathSchema,
@@ -36,6 +37,8 @@ import {
   HostEnrolSchema,
   HostLabelsPatchSchema,
   HostLabelsSchema,
+  HostPatchSchema,
+  HostPathSchema,
   IssuerJwksSchema,
   OAuthAuthorizationCodeRequestSchema,
   OAuthClientRegistrationSchema,
@@ -76,6 +79,7 @@ import { handleClaudeSetups } from "./claude-setups";
 import { applyConfig, planConfig } from "./config-apply.ts";
 import { handleConnections } from "./connections.ts";
 import { handleConnectors } from "./connectors.ts";
+import { handleCrews } from "./crews.ts";
 import { randomToken, sameSecret } from "./crypto";
 import { tenantLimits, tenants } from "./db/central-schema.ts";
 import { centralDb } from "./db/client.ts";
@@ -109,8 +113,9 @@ import {
   listEnrolmentTokens,
   listHosts,
   mintEnrolmentToken,
+  patchHost,
   patchHostLabels,
-  type Refused,
+  removeHost,
   revokeEnrolmentToken,
   revokeHost,
   setHostLabels,
@@ -124,6 +129,7 @@ import {
   type Parsed,
   parseBody,
   problem,
+  type Refused,
   readJson,
   readParams,
   seeOther,
@@ -157,6 +163,7 @@ import { bodyBoundOf, freeProfile, limitsOf, pastBound, type TenantLimitsProfile
 import { type Dispatch, mcpEndpoint, mcpRefusal } from "./mcp";
 import { handleMembers, ownerRequired } from "./members";
 import { handleMetrics } from "./metrics";
+import { handleMistralSignIns } from "./mistral-connections.ts";
 import {
   AUTHORIZATION_SERVER_PATH,
   AUTHORIZE_PATH,
@@ -209,20 +216,29 @@ import { handlePrebuilds } from "./prebuilds";
 import { type SignerEnv, signerOf } from "./presign";
 import { handlePushSubscriptions } from "./push-subscriptions.ts";
 import { admitCaller, limitRefused, type RateLimit, rateLimited } from "./rate-limit.ts";
+import { handleRecallWebhook, isRecallWebhook } from "./recall-webhooks.ts";
 import { noticeRelease } from "./release-notices.ts";
 import { readRelease } from "./releases";
-import { keyPrefixMismatch, type UnreadableSecretSet, unreadableSecretSet } from "./secret-members.ts";
-import { handleSessions } from "./sessions";
+import {
+  keyPrefixMismatch,
+  type PersonaSecretFields,
+  type SecretSetKeysRead,
+  secretSetIdsOf,
+  type UnreadableSecretSet,
+  unreadableSecretSet,
+} from "./secret-members.ts";
+import { deleteSnapshots, type SnapshotDeletionMessage } from "./session-archive.ts";
+import { handleSessions, secretUnionConflict } from "./sessions";
 import { settingsOf } from "./settings";
 import { handleSubscriptions } from "./subscriptions.ts";
-import type { PersonaWrite, Tenant } from "./tenant";
-import { tenantApi } from "./tenant-api.ts";
+import type { PersonaPatch, PersonaWrite, Tenant } from "./tenant";
+import { type TenantResult, tenantApi } from "./tenant-api.ts";
 import type { TenantMetrics } from "./tenant-metrics";
 import { handleTriggers } from "./triggers.ts";
 import { TURN_TOKEN_SIGNING_PURPOSE } from "./turn-token.ts";
 import type { WebhookSender } from "./webhook-sender.ts";
 import { handleWebhooks } from "./webhooks.ts";
-import { harnessCredential, noRelease, personaFiles, pinRefusal, repositoryTokenUser } from "./write-checks.ts";
+import { noRelease, personaFiles, pinRefusal, repositoryTokenUser } from "./write-checks.ts";
 
 export { EventChannel } from "./event-channel.ts";
 export { HostChannel } from "./host-channel";
@@ -249,6 +265,8 @@ export interface Env extends SignerEnv {
   METRICS_READ_TOKEN?: string;
   STORE: R2Bucket;
   RELEASES: R2Bucket;
+  SESSION_ARCHIVE: Queue<SnapshotDeletionMessage>;
+  SESSION_ARCHIVE_QUEUE: string;
   TUMPEL_SETTINGS: unknown;
   TUMPEL_LIMITS: unknown;
   TENANT_READ_RATE: RateLimit;
@@ -265,6 +283,7 @@ export interface Env extends SignerEnv {
   GITHUB_API_ORIGIN: string;
   GITHUB_WEB_ORIGIN: string;
   OPENROUTER_ORIGIN: string;
+  MISTRAL_CONSOLE_ORIGIN: string;
   VAPID_PUBLIC_KEY: string;
   VAPID_PRIVATE_KEY: string;
   VAPID_SUBJECT: string;
@@ -344,7 +363,7 @@ const handleSignUp = async (request: Request, url: URL, env: Env): Promise<Respo
   return json(WhoamiSchema.parse(whoami));
 };
 
-const connectorCallers = new WeakMap<Request, Caller>();
+const connectorTokens = new WeakMap<Request, string>();
 
 const turnCaller = async (env: Env, token: string, now: number): Promise<Caller | null> =>
   callerForTurnToken(
@@ -355,13 +374,87 @@ const turnCaller = async (env: Env, token: string, now: number): Promise<Caller 
     async (tenantId, turnId) => (await tenantApi(env.TENANT, tenantId).call("getTurn", { tenantId, turnId })).turn,
   );
 
-const deviceCaller = async (request: Request, env: Env): Promise<Caller | Response> => {
-  const connector = connectorCallers.get(request);
-  if (connector !== undefined) {
-    await admitCaller(env, connector.tenantId);
-    return connector;
+const PERSONA_ROUTE = /^\/v1\/personas\/[^/]+$/;
+
+const TURN_WRITES: readonly (readonly [string, RegExp])[] = [
+  ["POST", /^\/v1\/sessions(?:\/from-issue)?$/],
+  ["POST", /^\/v1\/sessions\/[^/]+\/(?:turns|stop|archive)$/],
+  ["PUT", /^\/v1\/sessions\/[^/]+\/tags$/],
+  ["PATCH", /^\/v1\/sessions\/[^/]+\/tags$/],
+  ["POST", /^\/v1\/turns\/[^/]+\/(?:cancel|steers)$/],
+  ["POST", /^\/v1\/subscriptions$/],
+  ["DELETE", /^\/v1\/subscriptions\/[^/]+$/],
+  ["POST", /^\/v1\/subscriptions\/[^/]+\/(?:pause|resume|complete)$/],
+  ["POST", /^\/v1\/triggers(?:\/test)?$/],
+  ["POST", /^\/v1\/triggers\/[^/]+\/(?:pause|resume)$/],
+  ["PATCH", /^\/v1\/triggers\/[^/]+$/],
+  ["DELETE", /^\/v1\/triggers\/[^/]+$/],
+  ["PUT", PERSONA_ROUTE],
+  ["PATCH", PERSONA_ROUTE],
+  ["DELETE", PERSONA_ROUTE],
+  ["POST", /^\/v1\/personas\/[^/]+\/file-patches$/],
+  ["POST", /^\/v1\/tenant-config\/plan$/],
+  ["POST", /^\/v1\/prebuilds\/preview$/],
+];
+
+const PERSON_READS =
+  /^\/v1\/(?:claude-setups(?:\/[^/]+)?|openrouter-connection\/authorizations\/[^/]+|mistral-connection\/sign-ins\/[^/]+)$/;
+
+const personOnly = (operation: string, reason: string): Response =>
+  problem(403, {
+    code: "Forbidden",
+    title: "Only a person can do this",
+    detail: `${operation} refuses calls from inside a tumpel session; ${reason}`,
+    fix: "Tell your person what it must do, and let them do it",
+  });
+
+const turnAllowed = (request: Request, pathname: string): boolean =>
+  request.method === "GET"
+    ? !PERSON_READS.test(pathname) && request.headers.get("upgrade")?.toLowerCase() !== "websocket"
+    : TURN_WRITES.some(([method, route]) => method === request.method && route.test(pathname));
+
+const turnRefusal = (caller: Caller, request: Request): Response | null => {
+  if (caller.origin.kind !== "Turn") return null;
+  const { pathname } = new URL(request.url);
+  if (turnAllowed(request, pathname)) return null;
+  return personOnly(
+    `${request.method} ${pathname}`,
+    "only a person administers the tenant, its hosts, members, connections, sign-ins and secrets, and deletes a session",
+  );
+};
+
+type Bindings = { secretSetId?: string; secretSetIds?: string[]; connectorIds?: string[] };
+
+const sameSet = (left: readonly string[], right: readonly string[]): boolean =>
+  [...left].sort().join("\n") === [...right].sort().join("\n");
+
+const turnBindings = <T extends Bindings>(
+  current: StoredPersona,
+  body: T,
+  operation: string,
+):
+  | { ok: true; change: Omit<T, keyof Bindings> & Pick<Bindings, "secretSetId"> }
+  | { ok: false; response: Response } => {
+  const { secretSetId, secretSetIds, connectorIds, ...change } = body;
+  const kept =
+    (secretSetId === undefined || current.secretSetIds.includes(secretSetId)) &&
+    (secretSetIds === undefined || sameSet(secretSetIds, current.secretSetIds)) &&
+    (connectorIds === undefined || sameSet(connectorIds, current.connectorIds));
+  if (kept) {
+    const legacy = secretSetIdsOf(current.secretSetIds, body) === "SecretSetIdsRequired";
+    return { ok: true, change: legacy ? { ...change, secretSetId } : change };
   }
-  const token = bearerOf(request);
+  return {
+    ok: false,
+    response: personOnly(
+      `${operation} that changes the persona's secret set or connectors`,
+      "only a person chooses which secrets and connectors a persona's sessions receive",
+    ),
+  };
+};
+
+const deviceCaller = async (request: Request, env: Env): Promise<Caller | Response> => {
+  const token = connectorTokens.get(request) ?? bearerOf(request);
   const now = Date.now();
   const caller =
     (await callerForDeviceToken(env.DB, token, now)) ??
@@ -373,6 +466,8 @@ const deviceCaller = async (request: Request, env: Env): Promise<Caller | Respon
       "Run tumpel login, or sign the dashboard in again",
     );
   }
+  const refused = turnRefusal(caller, request);
+  if (refused !== null) return refused;
   await admitCaller(env, caller.tenantId);
   return caller;
 };
@@ -381,7 +476,7 @@ const handleWhoami = async (request: Request, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
   const endpoint = new URL(request.url).origin;
-  return json(WhoamiWithEndpointSchema.parse({ ...(await whoamiOf(env.DB, caller)), endpoint }));
+  return json(WhoamiWithEndpointSchema.parse({ ...(await whoamiOf(env.DB, caller)), endpoint, caller: caller.origin }));
 };
 
 const handleListTenants = async (request: Request, env: Env): Promise<Response> => {
@@ -494,6 +589,14 @@ const conflict = (operation: string, name: string, constraint: string): Response
 const unreadable = (operation: string, read: UnreadableSecretSet): Response =>
   problem(409, unreadableSecretSet(operation, read));
 
+const secretMemberForbidden = (detail: string): Response =>
+  problem(403, {
+    code: "Forbidden",
+    title: "Secret member write forbidden",
+    detail,
+    fix: "Ask a person with access to the secret set to change its members",
+  });
+
 const unknownSecretSet = (secretSetId: string): Response =>
   problem(422, {
     code: "NotFound",
@@ -549,31 +652,100 @@ const connectorRefusal = async (
   });
 };
 
+const invalidPersonaSets = ({ secretSetId, secretSetIds }: PersonaSecretFields): Response | null => {
+  if (secretSetIds === undefined) return null;
+  const repeated = new Set(secretSetIds).size !== secretSetIds.length;
+  if (!repeated && (secretSetId === undefined || secretSetIds.includes(secretSetId))) return null;
+  return problem(422, {
+    code: "InvalidRequest",
+    title: "Invalid persona secret sets",
+    detail: repeated
+      ? "The persona lists a secret set more than once."
+      : "secretSetIds omits the supplied secretSetId.",
+    fix: "List each set once in secretSetIds and include secretSetId when you send it",
+  });
+};
+
+const toolRefusal = (caller: Caller, toolIds: string[] | undefined, operation: string): Response | null => {
+  if (toolIds === undefined) return null;
+  if (new Set(toolIds).size !== toolIds.length) {
+    return problem(422, {
+      code: "InvalidRequest",
+      title: "Invalid persona tools",
+      detail: "The persona lists a tool more than once.",
+      fix: "List each tool once in toolIds",
+    });
+  }
+  if (caller.role !== "Owner" || toolIds.length === 0) return null;
+  return problem(404, {
+    code: "NotFound",
+    title: "No such tool",
+    detail: `your tenant has no tool ${toolIds.join(", ")}`,
+    fix: `Send ${operation} without those tools`,
+  });
+};
+
+const personaWriteRefused = (
+  written: Extract<TenantResult<"patchPersona">["written"], { ok: false }>,
+  operation: string,
+  name: string,
+): Response => {
+  if ("constraint" in written) return conflict(operation, name, written.constraint);
+  if (written.reason === "ToolsOwnerRequired") {
+    return problem(403, {
+      code: "OwnerRequired",
+      title: "Owner only",
+      detail: `${operation} would change the tools of persona ${name}, and only an Owner of the tenant changes them`,
+      fix: "Leave toolIds out or send the persona's current list, or ask an Owner of the tenant to change it",
+    });
+  }
+  return problem(written.reason === "Forbidden" ? 403 : 409, {
+    code: written.reason === "Forbidden" ? "Forbidden" : "Conflict",
+    title: "Persona secret sets refused",
+    detail: written.detail,
+    fix:
+      written.reason === "SecretSetIdsRequired"
+        ? "Send secretSetIds with the persona's whole list"
+        : "Update the persona's secret sets or their members, then try again",
+  });
+};
+
+const readPersonaKeys = async (
+  env: Env,
+  caller: Caller,
+  operation: string,
+  secretSetIds: string[],
+): Promise<Parsed<Extract<SecretSetKeysRead, { kind: "Resolved" }>>> => {
+  const { tenantId } = caller;
+  const { read: union } = await tenantApi(env.TENANT, tenantId).call("readSecretSetKeys", { tenantId, secretSetIds });
+  if (union.kind === "Resolved") return { ok: true, value: union };
+  if (union.kind === "NotFound") return { ok: false, response: unknownSecretSet(union.secretSetId) };
+  if (union.kind === "Unreadable") return { ok: false, response: unreadable(operation, union) };
+  const refused = secretUnionConflict(union);
+  return { ok: false, response: problem(refused.status, refused.problem) };
+};
+
 const personaWrite = async (
   env: Env,
   caller: Caller,
-  body: PersonaBody,
+  body: Omit<PersonaBody, "secretSetId" | "secretSetIds"> & PersonaSecretFields,
   operation: string,
-  newSecretSet: boolean,
+  current?: StoredPersona,
 ): Promise<PersonaWritten> => {
   const refused = await connectorRefusal(env, caller, body.connectorIds, operation);
   if (refused !== null) return { ok: false, response: refused };
-  const { read } = await tenantApi(env.TENANT, caller.tenantId).call("getSecretSet", {
-    tenantId: caller.tenantId,
-    secretSetId: body.secretSetId,
-  });
-  if (read.kind === "NotFound") return { ok: false, response: unknownSecretSet(body.secretSetId) };
-  if (read.kind === "Unreadable") return { ok: false, response: unreadable(operation, read) };
+  const held = current?.secretSetIds ?? [];
+  const requested = secretSetIdsOf(held, body);
+  const secretSetIds = requested === "SecretSetIdsRequired" ? held : requested;
+  const union = await readPersonaKeys(env, caller, operation, secretSetIds);
+  if (!union.ok) return union;
   const stored = await personaFiles(
     env,
     caller.tenantId,
     {
       harness: body.harness,
       files: body.files ?? [],
-      secretSetName: read.secretSet.name,
-      members: read.secretSet.keys,
       pins: (await tenantApi(env.TENANT, caller.tenantId).call("listPins", {})).pins,
-      newSecretSet,
     },
     operation,
   );
@@ -583,12 +755,13 @@ const personaWrite = async (
     value: {
       name: body.name,
       harness: body.harness,
-      secretSetId: body.secretSetId,
+      secretSetIds,
       connectorIds: body.connectorIds,
       boxMemoryMib: body.boxMemoryMib ?? BoxMemoryLimit.DefaultMib,
       boxDiskMib: body.boxDiskMib ?? BoxDiskLimit.DefaultMib,
       boxRetention: body.boxRetention ?? "Auto",
       tumpelMcp: body.tumpelMcp ?? false,
+      maxIdleSeconds: body.maxIdleSeconds,
       files: stored.value,
     },
   };
@@ -599,14 +772,22 @@ const handlePersonaCreate = async (request: Request, _url: URL, env: Env): Promi
   if (caller instanceof Response) return caller;
   const body = await personaBody(request, PersonaCreateSchema, "personas.create");
   if (!body.ok) return body.response;
-  const write = await personaWrite(env, caller, body.value, "personas.create", true);
+  const invalid = invalidPersonaSets(body.value);
+  if (invalid !== null) return invalid;
+  const { toolIds } = body.value;
+  const ownerOnly =
+    toolIds === undefined || toolIds.length === 0 ? null : ownerRequired(caller, "personas.create with tools");
+  const tools = ownerOnly ?? toolRefusal(caller, toolIds, "personas.create");
+  if (tools !== null) return tools;
+  const write = await personaWrite(env, caller, body.value, "personas.create");
   if (!write.ok) return write.response;
   const { written } = await tenantApi(env.TENANT, caller.tenantId).call("createPersona", {
     tenantId: caller.tenantId,
-    persona: write.value,
+    caller: caller.origin,
+    persona: { ...write.value, toolIds },
     now: Date.now(),
   });
-  if (!written.ok) return conflict("personas.create", body.value.name, written.constraint);
+  if (!written.ok) return personaWriteRefused(written, "personas.create", body.value.name);
   return json(await readPersona(env, written.value, Date.now()));
 };
 
@@ -620,22 +801,18 @@ const updatePersona = async (
   operation: string,
 ): Promise<Response> => {
   const { personaId } = current;
-  const write = await personaWrite(
-    env,
-    caller,
-    { ...body, harness: current.harness },
-    operation,
-    body.secretSetId !== current.secretSetId,
-  );
+  const write = await personaWrite(env, caller, { ...body, harness: current.harness }, operation, current);
   if (!write.ok) return write.response;
-  const { harness: _fixed, ...change } = write.value;
+  const { harness: _fixed, secretSetIds: _sets, ...change } = write.value;
   const { written } = await tenantApi(env.TENANT, caller.tenantId).call("updatePersona", {
     tenantId: caller.tenantId,
     personaId,
-    persona: change,
+    caller: caller.origin,
+    persona: { ...change, secretSetId: body.secretSetId, secretSetIds: body.secretSetIds, toolIds: body.toolIds },
+    role: caller.role,
     now: Date.now(),
   });
-  if (!written.ok) return conflict(operation, body.name, written.constraint);
+  if (!written.ok) return personaWriteRefused(written, operation, body.name);
   return written.value === null ? personaNotFound(personaId) : json(await readPersona(env, written.value, Date.now()));
 };
 
@@ -655,6 +832,14 @@ const handlePersona = async (request: Request, url: URL, env: Env): Promise<Resp
     const { deleted } = await tenant.call("deletePersona", { tenantId: caller.tenantId, personaId });
     if (deleted.kind === "Deleted") return noContent();
     if (deleted.kind === "NotFound") return personaNotFound(personaId);
+    if (deleted.kind === "InCrew") {
+      return problem(409, {
+        code: "Conflict",
+        title: "Persona in use",
+        detail: `persona ${personaId} is still named by crew ${deleted.crews.join(", ")}`,
+        fix: "Take the persona out of those crews or delete them, then delete the persona again",
+      });
+    }
     return problem(409, {
       code: "Conflict",
       title: "Persona in use",
@@ -669,16 +854,55 @@ const handlePersona = async (request: Request, url: URL, env: Env): Promise<Resp
     if (current === null) return personaNotFound(personaId);
     const patched = await patchFiles(env.STORE, caller.tenantId, current.files, body.value, "personas.patchFile");
     if (!patched.ok) return problem(patched.status, patched.problem);
-    const { name, secretSetId, connectorIds, boxMemoryMib, boxDiskMib, boxRetention } = current;
-    const change = { name, secretSetId, connectorIds, boxMemoryMib, boxDiskMib, boxRetention, files: patched.files };
-    return updatePersona(env, caller, current, change, "personas.patchFile");
+    const write = await personaWrite(env, caller, { ...current, files: patched.files }, "personas.patchFile", current);
+    if (!write.ok) return write.response;
+    const { written } = await tenant.call("patchPersonaFiles", {
+      tenantId: caller.tenantId,
+      personaId,
+      expectedFiles: current.files,
+      files: write.value.files,
+      now: Date.now(),
+    });
+    if (!written.ok) {
+      return problem(409, {
+        code: "Conflict",
+        title: "Persona files changed",
+        detail: `personas.patchFile read the files of persona ${personaId}, and another write changed them before this patch was stored`,
+        fix: "Send the file patch again",
+      });
+    }
+    return written.value === null
+      ? personaNotFound(personaId)
+      : json(await readPersona(env, written.value, Date.now()));
   }
   if (request.method === "PUT") {
     const body = await personaBody(request, PersonaUpdateSchema, "personas.update");
     if (!body.ok) return body.response;
+    const invalid = invalidPersonaSets(body.value) ?? toolRefusal(caller, body.value.toolIds, "personas.update");
+    if (invalid !== null) return invalid;
     const current = await read();
     if (current === null) return personaNotFound(personaId);
-    return updatePersona(env, caller, current, body.value, "personas.update");
+    if (caller.origin.kind !== "Turn") return updatePersona(env, caller, current, body.value, "personas.update");
+    const kept = turnBindings(current, body.value, "personas.update");
+    if (!kept.ok) return kept.response;
+    const write = await personaWrite(
+      env,
+      caller,
+      {
+        ...kept.change,
+        harness: current.harness,
+        connectorIds: current.connectorIds,
+      },
+      "personas.update",
+      current,
+    );
+    if (!write.ok) return write.response;
+    const { harness: _fixed, secretSetIds: _sets, connectorIds: _connectors, ...change } = write.value;
+    return patchPersona(env, caller, current, "personas.update", {
+      ...change,
+      secretSetId: kept.change.secretSetId,
+      toolIds: kept.change.toolIds,
+    });
   }
   const persona = await read();
   return persona === null ? personaNotFound(personaId) : json(await readPersona(env, persona, Date.now()));
@@ -688,24 +912,33 @@ const secretSetRefusal = async (
   env: Env,
   caller: Caller,
   current: StoredPersona,
-  secretSetId: string,
+  fields: PersonaSecretFields,
   operation: string,
 ): Promise<Response | null> => {
-  const tenant = tenantApi(env.TENANT, caller.tenantId);
-  const { read } = await tenant.call("getSecretSet", { tenantId: caller.tenantId, secretSetId });
-  if (read.kind === "NotFound") return unknownSecretSet(secretSetId);
-  if (read.kind === "Unreadable") return unreadable(operation, read);
-  const checked = harnessCredential(
-    {
-      harness: current.harness,
-      secretSetName: read.secretSet.name,
-      members: read.secretSet.keys,
-      pins: (await tenant.call("listPins", {})).pins,
-      newSecretSet: true,
-    },
-    operation,
-  );
-  return checked.ok ? null : checked.response;
+  const ids = secretSetIdsOf(current.secretSetIds, fields);
+  if (ids === "SecretSetIdsRequired" || sameSet(ids, current.secretSetIds)) return null;
+  const union = await readPersonaKeys(env, caller, operation, ids);
+  return union.ok ? null : union.response;
+};
+
+const patchPersona = async (
+  env: Env,
+  caller: Caller,
+  current: StoredPersona,
+  operation: string,
+  patch: PersonaPatch,
+): Promise<Response> => {
+  const { personaId } = current;
+  const { written } = await tenantApi(env.TENANT, caller.tenantId).call("patchPersona", {
+    tenantId: caller.tenantId,
+    personaId,
+    caller: caller.origin,
+    patch,
+    role: caller.role,
+    now: Date.now(),
+  });
+  if (!written.ok) return personaWriteRefused(written, operation, patch.name ?? current.name);
+  return written.value === null ? personaNotFound(personaId) : json(await readPersona(env, written.value, Date.now()));
 };
 
 const handlePersonaPatch = async (request: Request, url: URL, env: Env): Promise<Response | null> => {
@@ -720,25 +953,21 @@ const handlePersonaPatch = async (request: Request, url: URL, env: Env): Promise
   const body = await parseBody(request, PersonaPatchSchema, "personas.patch");
   if (!body.ok) return body.response;
   const patch = body.value;
+  const invalid = invalidPersonaSets(patch) ?? toolRefusal(caller, patch.toolIds, "personas.patch");
+  if (invalid !== null) return invalid;
   const tenant = tenantApi(env.TENANT, caller.tenantId);
   const { persona: current } = await tenant.call("getPersona", { tenantId: caller.tenantId, personaId });
   if (current === null) return personaNotFound(personaId);
+  if (caller.origin.kind === "Turn") {
+    const kept = turnBindings(current, patch, "personas.patch");
+    return kept.ok ? patchPersona(env, caller, current, "personas.patch", kept.change) : kept.response;
+  }
   if (patch.connectorIds !== undefined) {
     const refused = await connectorRefusal(env, caller, patch.connectorIds, "personas.patch");
     if (refused !== null) return refused;
   }
-  if (patch.secretSetId !== undefined && patch.secretSetId !== current.secretSetId) {
-    const refused = await secretSetRefusal(env, caller, current, patch.secretSetId, "personas.patch");
-    if (refused !== null) return refused;
-  }
-  const { written } = await tenant.call("patchPersona", {
-    tenantId: caller.tenantId,
-    personaId,
-    patch,
-    now: Date.now(),
-  });
-  if (!written.ok) return conflict("personas.patch", patch.name ?? current.name, written.constraint);
-  return written.value === null ? personaNotFound(personaId) : json(await readPersona(env, written.value, Date.now()));
+  const refused = await secretSetRefusal(env, caller, current, patch, "personas.patch");
+  return refused ?? patchPersona(env, caller, current, "personas.patch", patch);
 };
 
 const handlePersonaFileUpload = async (request: Request, _url: URL, env: Env): Promise<Response> => {
@@ -781,6 +1010,7 @@ const handleSecretSetCreate = async (request: Request, _url: URL, env: Env): Pro
   if (!githubUser.ok) return githubUser.response;
   const { written: created } = await tenantApi(env.TENANT, caller.tenantId).call("createSecretSet", {
     tenantId: caller.tenantId,
+    caller: caller.origin,
     secretSet: body.value,
     githubUser: githubUser.user,
     now: Date.now(),
@@ -808,7 +1038,7 @@ const handleSecretSet = async (request: Request, url: URL, env: Env): Promise<Re
     return problem(409, {
       code: "Conflict",
       title: "Secret set in use",
-      detail: `secret set ${secretSetId} is the secret set of persona ${deleted.personas.join(", ")}`,
+      detail: `secret set ${secretSetId} is listed by persona ${deleted.personas.join(", ")}`,
       fix: "Point each of those personas at another secret set, or delete them, then delete the secret set",
     });
   }
@@ -918,6 +1148,7 @@ const handleSecretMember = async (request: Request, url: URL, env: Env): Promise
     const { set: written } = await tenant.call("setSecretMember", {
       tenantId: caller.tenantId,
       secretSetId,
+      caller: caller.origin,
       member: body.value,
       githubUser: githubUser.user,
       now: Date.now(),
@@ -925,6 +1156,7 @@ const handleSecretMember = async (request: Request, url: URL, env: Env): Promise
     if (written.kind === "Conflict") return conflict("secretSets.setMember", secretSetId, written.constraint);
     if (written.kind === "SetNotFound") return secretSetNotFound(secretSetId);
     if (written.kind === "Unreadable") return unreadable("secretSets.setMember", written);
+    if (written.kind === "Forbidden") return secretMemberForbidden(written.detail);
     return json(SecretSetSchema.parse(written.secretSet));
   }
   const name = decodeURIComponent(rawName ?? "");
@@ -934,6 +1166,7 @@ const handleSecretMember = async (request: Request, url: URL, env: Env): Promise
         await tenant.call("removeSecretMember", {
           tenantId: caller.tenantId,
           secretSetId,
+          caller: caller.origin,
           name: memberPath.data.name,
           now: Date.now(),
         })
@@ -942,6 +1175,7 @@ const handleSecretMember = async (request: Request, url: URL, env: Env): Promise
   if (removed.kind === "Removed") return json(SecretSetSchema.parse(removed.secretSet));
   if (removed.kind === "SetNotFound") return secretSetNotFound(secretSetId);
   if (removed.kind === "Unreadable") return unreadable("secretSets.removeMember", removed);
+  if (removed.kind === "Forbidden") return secretMemberForbidden(removed.detail);
   return problem(404, {
     code: "NotFound",
     title: "No such member",
@@ -1134,13 +1368,14 @@ const handleEnrol = async (request: Request, _url: URL, env: Env): Promise<Respo
   const body = await parseBody(request, HostEnrolSchema, "enrol");
   if (!body.ok) return body.response;
   const enrolled = await enrolHost(env, body.value, Date.now());
-  return enrolled.ok ? json(enrolled.value) : refusal(enrolled);
+  return enrolled.ok ? json(EnrolledHostSchema.parse(enrolled.value)) : refusal(enrolled);
 };
 
 const handleListHosts = async (request: Request, _url: URL, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
-  return json(await hostReads(env, caller.tenantId, await listHosts(env, caller.tenantId)));
+  const hosts = (await listHosts(env, caller.tenantId)).map(({ antigravityGuest: _, ...host }) => host);
+  return json(await hostReads(env, caller.tenantId, hosts));
 };
 
 const handleListHostUsage = async (request: Request, _url: URL, env: Env): Promise<Response> => {
@@ -1246,19 +1481,51 @@ const handleReleaseDownload = async (request: Request, url: URL, env: Env): Prom
 
 const HOST_PATH = /^\/v1\/hosts\/([^/]+)(\/revoke|\/labels)?$/;
 
+const hostPathOf = (segment: string): Parsed<z.infer<typeof HostPathSchema>> => {
+  let hostId: string;
+  try {
+    hostId = decodeURIComponent(segment);
+  } catch {
+    hostId = "";
+  }
+  const parsed = HostPathSchema.safeParse({ hostId });
+  if (parsed.success) return { ok: true, value: parsed.data };
+  return {
+    ok: false,
+    response: problem(400, {
+      code: "InvalidRequest",
+      title: "Invalid host id",
+      detail: "the host id is not a valid host id",
+      fix: "Use a host id from the host list",
+    }),
+  };
+};
+
 const handleHost = async (request: Request, url: URL, env: Env): Promise<Response | null> => {
   const channel = CHANNEL_PATH.exec(url.pathname);
   if (request.method === "GET" && channel?.[1]) {
     return env.HOST.get(env.HOST.idFromName(decodeURIComponent(channel[1]))).fetch(request);
   }
   const matched = HOST_PATH.exec(url.pathname);
-  const hostId = matched?.[1] === undefined ? "" : decodeURIComponent(matched[1]);
   const action = matched?.[2];
   const revoking = action === "/revoke";
   const method = { "/revoke": "POST", "/labels": "PUT" }[action ?? ""] ?? "GET";
-  if (hostId === "" || request.method !== method) return null;
+  const patching = action === undefined && request.method === "PATCH";
+  const removing = action === undefined && request.method === "DELETE";
+  if (matched?.[1] === undefined || (request.method !== method && !patching && !removing)) return null;
+  const hostPath = hostPathOf(matched[1]);
+  if (!hostPath.ok) return hostPath.response;
+  const { hostId } = hostPath.value;
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
+  if (patching) {
+    const body = await parseBody(request, HostPatchSchema, "hosts.patch");
+    if (!body.ok) return body.response;
+    const patched = await patchHost(env, caller.tenantId, hostId, body.value, Date.now());
+    if (!patched.ok) return refusal(patched);
+    const [host] = await hostReads(env, caller.tenantId, [patched.value]);
+    return json(host);
+  }
   if (action === "/labels") {
     const body = await parseBody(request, HostLabelsSchema, "hosts.setLabels");
     if (!body.ok) return body.response;
@@ -1266,6 +1533,10 @@ const handleHost = async (request: Request, url: URL, env: Env): Promise<Respons
     if (!labelled.ok) return refusal(labelled);
     const [host] = await hostReads(env, caller.tenantId, [labelled.value]);
     return json(host);
+  }
+  if (removing) {
+    const removed = await removeHost(env, caller.tenantId, hostId, Date.now());
+    return removed.ok ? noContent() : refusal(removed);
   }
   if (revoking) {
     const revoked = await revokeHost(env, caller.tenantId, hostId, Date.now());
@@ -1478,7 +1749,7 @@ const corsHeaders = (request: Request, env: Env): Record<string, string> => {
   if (origin === null || !allowed.includes(origin)) return {};
   return {
     "access-control-allow-origin": origin,
-    "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
+    "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
     "access-control-allow-headers": "authorization, content-type, accept, mcp-protocol-version, mcp-method, mcp-name",
     "access-control-expose-headers": "www-authenticate",
     "access-control-max-age": "86400",
@@ -1539,16 +1810,16 @@ const mcpCaller = async (request: Request, env: Env): Promise<Caller | Response>
 };
 
 const asConnector =
-  (env: Env, caller: Caller): Dispatch =>
+  (env: Env, token: string): Dispatch =>
   async (request) => {
-    connectorCallers.set(request, caller);
+    connectorTokens.set(request, token);
     return dispatch(request, new URL(request.url), env);
   };
 
 const handleMcp = (request: Request, env: Env): Promise<Response> =>
   mcpEndpoint(request, async () => {
     const caller = await mcpCaller(request, env);
-    return caller instanceof Response ? caller : asConnector(env, caller);
+    return caller instanceof Response ? caller : asConnector(env, bearerOf(request));
   });
 
 const handleRegister = async (request: Request, env: Env): Promise<Response> => {
@@ -1794,7 +2065,7 @@ const ROUTES: Record<string, Route> = {
   [`POST ${REVOKE_PATH}`]: (request, _url, env) => handleRevoke(request, env),
 };
 
-const dispatch = async (request: Request, url: URL, env: Env): Promise<Response> => {
+const routeRequest = async (request: Request, url: URL, env: Env): Promise<Response> => {
   if (request.method === "GET" && url.pathname === "/healthz") return json(HealthSchema.parse({ status: "Ok" }));
   const document = wellKnown(url.pathname);
   if (request.method === "GET" && document !== null) {
@@ -1837,6 +2108,7 @@ const dispatch = async (request: Request, url: URL, env: Env): Promise<Response>
     (await handlePushSubscriptions(request, url, env, deviceCaller)) ??
     (await handleTriggers(request, url, env, deviceCaller)) ??
     (await handleWebhooks(request, url, env, deviceCaller)) ??
+    (await handleCrews(request, url, env, deviceCaller)) ??
     (await handleEvents(request, url, env, deviceCaller));
   if (sessions) return sessions;
   const prebuilds =
@@ -1851,7 +2123,8 @@ const dispatch = async (request: Request, url: URL, env: Env): Promise<Response>
     (await handleConnectors(request, url, env, deviceCaller)) ??
     (await handleConnections(request, url, env, deviceCaller)) ??
     (await handleOpenRouterAuthorizations(request, url, env, deviceCaller)) ??
-    (await handleOpenRouterCallback(request, url, env));
+    (await handleOpenRouterCallback(request, url, env)) ??
+    (await handleMistralSignIns(request, url, env, deviceCaller));
   if (connections) return connections;
   const members = await handleMembers(request, url, env, {
     authenticate: deviceCaller,
@@ -1860,11 +2133,12 @@ const dispatch = async (request: Request, url: URL, env: Env): Promise<Response>
     signedOut: browserSignedOut,
   });
   if (members) return members;
-  const github =
+  const webhook =
     (await handleGitHubConnection(request, url, env, deviceCaller)) ??
     (await handleGitHubPage(request, url, env, assertedEmail)) ??
-    (await handleGitHubWebhook(request, url, env));
-  if (github) return github;
+    (await handleGitHubWebhook(request, url, env)) ??
+    (await handleRecallWebhook(request, url, env));
+  if (webhook) return webhook;
   const host = (await handleHostLabelsPatch(request, url, env)) ?? (await handleHost(request, url, env));
   if (host) return host;
   if (request.method === "GET") {
@@ -1882,7 +2156,20 @@ const dispatch = async (request: Request, url: URL, env: Env): Promise<Response>
   });
 };
 
-const signedWebhook = (pathname: string): boolean => pathname === GITHUB_WEBHOOK_PATH;
+const dispatch = (request: Request, url: URL, env: Env): Promise<Response> =>
+  routeRequest(request, url, env).catch(limitRefused);
+
+const signedWebhook = (pathname: string): "GitHub" | "Recall" | undefined => {
+  if (pathname === GITHUB_WEBHOOK_PATH) return "GitHub";
+  if (isRecallWebhook(pathname)) return "Recall";
+  return undefined;
+};
+
+const answer = async (request: Request, url: URL, env: Env): Promise<Response> => {
+  const bounded = await withinBodyBound(request, bodyBoundOf(request.method, url.pathname));
+  if (bounded instanceof Response) return bounded;
+  return routeRequest(bounded, url, rateLimited(env, signedWebhook(url.pathname)));
+};
 
 export default {
   async fetch(request, env): Promise<Response> {
@@ -1892,12 +2179,10 @@ export default {
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: { ...cors, "cache-control": "no-store" } });
     }
-    const bounded = await withinBodyBound(request, bodyBoundOf(request.method, url.pathname));
-    if (bounded instanceof Response) return withHeaders(bounded, cors);
-    const response = await dispatch(bounded, url, rateLimited(env, signedWebhook(url.pathname))).catch(limitRefused);
-    return withHeaders(response, cors);
+    return withHeaders(await answer(request, url, env).catch(limitRefused), cors);
   },
   async queue(batch, env): Promise<void> {
+    if (batch.queue === env.SESSION_ARCHIVE_QUEUE) return deleteSnapshots(batch, env);
     await noticeRelease(
       env,
       batch.messages.map((message) => message.body),

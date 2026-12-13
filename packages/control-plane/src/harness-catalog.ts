@@ -9,7 +9,20 @@ export const CLAUDE_CODE_VERSION = "2.1.325";
 export const CODEX_VERSION = "0.169.1";
 const CODEX_SIBLING_BINARY_PATHS = ["codex-code-mode-host", "codex-exec-server"];
 const OPENCODE_VERSION = "1.19.5";
-const PI_VERSION = "1.5.2";
+export const PI_VERSION = "1.5.2";
+export const GEMINI_VERSION = "0.71.1";
+const GEMINI_BUNDLE = {
+  url: `https://github.com/google-gemini/gemini-cli/releases/download/v${GEMINI_VERSION}/gemini-cli-bundle.zip`,
+  sha256: "2761ebcdf6a0e5610e80a6541596ba9c71cdcf13ce837f3a7cba8c3763ff7f62",
+  binaryPath: "gemini.js",
+  siblingBinaryPaths: [],
+};
+
+export const MISTRAL_VIBE_VERSION = "3.2.0";
+const MISTRAL_VIBE_PYTHON = "3.14";
+
+export const ANTIGRAVITY_VERSION = "1.5.28";
+const ANTIGRAVITY_RELEASE = `https://storage.googleapis.com/antigravity-public/antigravity-cli/${ANTIGRAVITY_VERSION}-5974023193100288`;
 
 export const GOAL_TURN_CAP = 20;
 
@@ -35,6 +48,8 @@ const ANTHROPIC_MODELS = [
 ];
 const CLAUDE_CODE_MODELS = ["opus", "sonnet", "haiku", ...ANTHROPIC_MODELS];
 const ANTHROPIC_PROVIDER_MODELS = ANTHROPIC_MODELS.map((model) => `anthropic/${model}`);
+const GEMINI_MODELS = ["auto", "pro", "flash", "flash-lite"];
+const MISTRAL_VIBE_MODELS = ["mistral-large-4-0"];
 const CODEX_CHATGPT_MODELS = [
   "gpt-6.2-sol",
   "gpt-6.2-astra",
@@ -289,6 +304,132 @@ export const HARNESS_CATALOG: readonly HarnessCatalogEntry[] = HarnessCatalogEnt
         },
       ],
       stripComponents: 1,
+    },
+  },
+  {
+    harness: "Gemini",
+    compactTranscript: compactorOf("Gemini") !== null,
+    goals: GOAL_FOLDS.has("Gemini"),
+    harnessVersion: GEMINI_VERSION,
+    credentialChoice: "CatalogOrder",
+    credentials: [
+      {
+        provider: "Google",
+        kind: "CredentialFile",
+        variable: "GEMINI_OAUTH_CREDS_JSON",
+        path: ".gemini/oauth_creds.json",
+        fixed: [
+          { name: "GOOGLE_GENAI_USE_GCA", value: "true" },
+          { name: "NO_BROWSER", value: "true" },
+        ],
+        arguments: [],
+        costBasis: "NotBilled",
+        modelSupport: { kind: "Listed", models: GEMINI_MODELS },
+      },
+      {
+        provider: "Google",
+        kind: "ApiKey",
+        variable: "GEMINI_API_KEY",
+        fixed: [],
+        arguments: [],
+        costBasis: "Billed",
+        modelSupport: { kind: "Listed", models: GEMINI_MODELS },
+      },
+    ],
+    personaFilePaths: [".gemini/settings.json", ".gemini/GEMINI.md"],
+    installRecipe: {
+      kind: "Zip",
+      archives: [
+        { architecture: "Amd64", ...GEMINI_BUNDLE },
+        { architecture: "Arm64", ...GEMINI_BUNDLE },
+      ],
+      stripComponents: 0,
+    },
+  },
+  {
+    harness: "MistralAgent",
+    compactTranscript: compactorOf("MistralAgent") !== null,
+    goals: GOAL_FOLDS.has("MistralAgent"),
+    harnessVersion: MISTRAL_VIBE_VERSION,
+    credentialChoice: "CatalogOrder",
+    credentials: [
+      {
+        provider: "Mistral",
+        kind: "ApiKey",
+        variable: "MISTRAL_API_KEY",
+        fixed: [],
+        arguments: [],
+        costBasis: "NotReported",
+        modelSupport: { kind: "Listed", models: MISTRAL_VIBE_MODELS },
+      },
+    ],
+    personaFilePaths: [".vibe/config.toml", ".vibe/AGENTS.md"],
+    installRecipe: {
+      kind: "UvTool",
+      package: "mistral-vibe",
+      packageVersion: MISTRAL_VIBE_VERSION,
+      python: MISTRAL_VIBE_PYTHON,
+      wheels: [
+        {
+          architecture: "Amd64",
+          url: `https://files.pythonhosted.org/packages/39/79/9707f4ccb7326655f37d166024284024ea6ff187cc59c3b488b623a158c0/mistral_vibe-${MISTRAL_VIBE_VERSION}-cp312-abi3-manylinux_2_28_x86_64.whl`,
+          sha256: "9dcc7cce94405869af50c3f8ea2f7026ef71425000314379f9d01119ba6f1bb8",
+        },
+      ],
+    },
+  },
+  {
+    harness: "Antigravity",
+    compactTranscript: compactorOf("Antigravity") !== null,
+    goals: GOAL_FOLDS.has("Antigravity"),
+    harnessVersion: ANTIGRAVITY_VERSION,
+    credentialChoice: "CatalogOrder",
+    credentials: [
+      {
+        provider: "Google",
+        kind: "CredentialFile",
+        variable: "ANTIGRAVITY_OAUTH_TOKEN",
+        path: ".gemini/antigravity-cli/antigravity-oauth-token",
+        fixed: [],
+        arguments: [],
+        costBasis: "NotBilled",
+        modelSupport: { kind: "ProviderChecked" },
+      },
+      {
+        provider: "Google",
+        kind: "ApiKey",
+        variable: "GEMINI_API_KEY",
+        fixed: [],
+        arguments: ["--settings", '{"modelProvider":"gemini"}'],
+        costBasis: "Billed",
+        modelSupport: { kind: "ProviderChecked" },
+      },
+    ],
+    personaFilePaths: [
+      ".gemini/antigravity-cli/settings.json",
+      ".gemini/config/mcp_config.json",
+      ".gemini/AGENTS.md",
+      ".gemini/GEMINI.md",
+    ],
+    installRecipe: {
+      kind: "Archive",
+      archives: [
+        {
+          architecture: "Amd64",
+          url: `${ANTIGRAVITY_RELEASE}/linux-x64/cli_linux_x64.tar.gz`,
+          sha256: "b648a39bbab6d15c9b8516395cc59a14e39ae6c3ead23dc7f9d98cfe37371613",
+          binaryPath: "antigravity",
+          siblingBinaryPaths: [],
+        },
+        {
+          architecture: "Arm64",
+          url: `${ANTIGRAVITY_RELEASE}/linux-arm/cli_linux_arm64.tar.gz`,
+          sha256: "5080e164544c0fd2f94bb2734e8a510d93793f0d7f0a58e62e5b9542540d7479",
+          binaryPath: "antigravity",
+          siblingBinaryPaths: [],
+        },
+      ],
+      stripComponents: 0,
     },
   },
 ]);

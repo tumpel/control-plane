@@ -18,7 +18,7 @@ or {
       register_diagnostic(span=$text, message="User-facing text names a requirement id. Rewrite it without internal ids; say what the user can do now.")
     },
     and {
-      $text <: r"(?s).*(?-s:\b(?:EDD|ADR|RFC)-?\s?\d+|\bRFC-).*",
+      $text <: r"(?s).*(?-s:\b(?:ADR|RFC)-?\s?\d+|\bRFC-).*",
       register_diagnostic(span=$text, message="User-facing text names a design document id. Rewrite it without internal ids; say what the user can do now.")
     },
     and {

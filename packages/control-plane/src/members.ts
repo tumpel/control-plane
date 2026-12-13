@@ -19,6 +19,7 @@ import type { z } from "zod";
 import { randomToken, sha256Hex, TOKEN_PATTERN } from "./crypto";
 import type { PersonCheck } from "./github-handlers.ts";
 import { json, parseBody, problem } from "./http";
+import { newId } from "./id.ts";
 import { type Caller, personCaller, type Role, type Whoami, whoamiOf } from "./identity";
 import type { Env } from "./index";
 import { htmlPage, INVITATION_ACCEPT_PATH } from "./pages";
@@ -148,7 +149,7 @@ export const createInvitation = async (
     )
     .bind(
       await sha256Hex(token),
-      crypto.randomUUID(),
+      newId(),
       caller.tenantId,
       caller.principalId,
       invited,
@@ -223,7 +224,7 @@ export const acceptInvitation = async (
         `INSERT INTO principals (principal_id, email, created_at, updated_at)
         SELECT ?, i.email, ?, ? FROM invitations i WHERE ${open} ON CONFLICT (email) DO NOTHING`,
       )
-      .bind(crypto.randomUUID(), now, now, tokenHash, email, now),
+      .bind(newId(), now, now, tokenHash, email, now),
     db
       .prepare(
         `INSERT INTO memberships (tenant_id, principal_id, role, created_at)

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import {
+  BoxDiskLimit,
   EffectiveHarnessVersionSchema,
   HostRecordSchema,
   PersonaFileLimit,
@@ -52,9 +53,11 @@ const livePersona = (personaId: string, name: string, harness: string, secretSet
     name,
     harness,
     secretSetId,
+    secretSetIds: [secretSetId],
     connectorIds: [],
+    toolIds: [],
     boxMemoryMib: 2048,
-    boxDiskMib: 32768,
+    boxDiskMib: BoxDiskLimit.DefaultMib,
     boxRetention: "Auto",
     tumpelMcp: false,
     files,
@@ -86,6 +89,8 @@ const liveHost = (hostId: string, state: string, labels: string[]) =>
     publicKey: "key",
     supervisorVersion: "0.1.0",
     labels,
+    memoryOversubscriptionPercent: 25,
+    diskOversubscriptionPercent: 100,
     supervisorUpdateStep: { state: "NotReported" },
     supervisorUpdateFailure: { state: "NotReported" },
     channelProtocol: { state: "NotReported" },
@@ -509,4 +514,126 @@ test("triggers plan by name: create, keep when only the condition rows reorder, 
       'trigger "review" names persona "Reviewer", which the config does not hold; add it to personas or name one that is there',
     ),
   );
+});
+
+test("a targeted trigger stays out of the plan, and a config trigger of its name fails the plan", () => {
+  const armed = {
+    triggerId: "g2",
+    tenantId: "t1",
+    name: "wake-foreman",
+    source: { kind: "GitHub" as const, event: "status" as const, conditions: [{ field: "sha", values: ["abc"] }] },
+    personaId: "p1",
+    model: "claude-test",
+    prompt: "Checks on {{sha}}",
+    principalId: "u1",
+    createdAt: 1,
+    updatedAt: 1,
+    sessionId: "s1",
+  };
+  const named = {
+    name: "wake-foreman",
+    source: armed.source,
+    personaName: "Default",
+    model: "claude-test",
+    prompt: "Checks on {{sha}}",
+  };
+  assert.deepEqual(planOf(desired(config({ triggers: [] })), steady({ triggers: [armed] })), steps());
+  assert.deepEqual(
+    planOf(desired(config({ triggers: [named] })), steady({ triggers: [armed] })),
+    problems(
+      'trigger "wake-foreman" has the name of targeted trigger g2, which waits for session s1; give the config trigger another name',
+    ),
+  );
+});
+
+test("a handover stays out of config deletes and its name cannot become a config create", () => {
+  const handover = {
+    triggerId: "g3",
+    tenantId: "t1",
+    name: "hand-over",
+    source: {
+      kind: "Schedule" as const,
+      when: { kind: "At" as const, at: "2026-12-11T07:00:00Z" },
+      repository: "https://github.com/acme/app",
+      state: { kind: "Armed" as const, nextRunAt: "2026-12-11T07:00:00Z" },
+      lastRun: { kind: "Never" as const },
+    },
+    personaId: "p1",
+    model: "claude-test",
+    prompt: "Take over",
+    principalId: "u1",
+    createdAt: 1,
+    updatedAt: 1,
+    handover: { sessionId: "s1" },
+  };
+  const named = {
+    name: handover.name,
+    source: {
+      kind: "GitHub" as const,
+      event: "status" as const,
+      conditions: [],
+    },
+    personaName: "Default",
+    model: handover.model,
+    prompt: handover.prompt,
+  };
+  assert.deepEqual(planOf(desired(config({ triggers: [] })), steady({ triggers: [handover] })), steps());
+  assert.deepEqual(
+    planOf(desired(config({ triggers: [named] })), steady({ triggers: [handover] })),
+    problems(
+      'trigger "hand-over" has the name of targeted trigger g3, which waits for session s1; give the config trigger another name',
+    ),
+  );
+});
+
+test("invalid schedule triggers stop the config plan", () => {
+  const schedule = (overrides: { expression?: string; timeZone?: string; prompt?: string }) => ({
+    name: "bad-schedule",
+    source: {
+      kind: "Schedule" as const,
+      when: {
+        kind: "Cron" as const,
+        expression: overrides.expression ?? "0 7 * * *",
+        timeZone: overrides.timeZone ?? "UTC",
+      },
+      repository: "https://github.com/acme/app",
+    },
+    personaName: "Default",
+    model: "claude-test",
+    prompt: overrides.prompt ?? "Plan the day",
+  });
+  assert.deepEqual(
+    planOf(desired(config({ triggers: [schedule({ prompt: "Review {{sha}}" })] })), steady()),
+    problems(
+      'trigger "bad-schedule": a Schedule has no event payload, so its prompt cannot fill sha; Write the prompt as it must be sent, without {{field}} placeholders',
+    ),
+  );
+  assert.deepEqual(
+    planOf(desired(config({ triggers: [schedule({ expression: "* * * *" })] })), steady()),
+    problems(
+      'trigger "bad-schedule": cron * * * * must have five fields: minute, hour, day of month, month and day of week; Give five cron fields, such as 0 7 * * 1-5',
+    ),
+  );
+  assert.deepEqual(
+    planOf(desired(config({ triggers: [schedule({ timeZone: "Mars/Olympus" })] })), steady()),
+    problems(
+      'trigger "bad-schedule": the Schedule names time zone Mars/Olympus, which this control plane does not know; Use an IANA time zone name, such as Europe/Amsterdam or UTC',
+    ),
+  );
+});
+
+test("a persona's maxIdleSeconds plans an update only when it differs, where a config without it equals a live 0 or none", () => {
+  const live = (maxIdleSeconds?: number) =>
+    steady({ personas: [{ ...livePersona("p1", "Default", "ClaudeCode", "s1"), maxIdleSeconds }] });
+  const updates = (tenantConfig: TenantConfig, held: Live) => {
+    const planned = planOf(desired(tenantConfig), held);
+    assert.ok(planned.ok);
+    return planned.steps.flatMap((step) => (step.kind === "UpdatePersona" ? [step.persona.maxIdleSeconds] : []));
+  };
+  const limited = config({ personas: [{ ...persona("Default", "ClaudeCode", "prod"), maxIdleSeconds: 600 }] });
+  assert.deepEqual(updates(config(), live()), []);
+  assert.deepEqual(updates(config(), live(0)), []);
+  assert.deepEqual(updates(config(), live(600)), [undefined]);
+  assert.deepEqual(updates(limited, live()), [600]);
+  assert.deepEqual(updates(limited, live(600)), []);
 });

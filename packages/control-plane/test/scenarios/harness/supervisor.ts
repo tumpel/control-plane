@@ -3,16 +3,22 @@ import { createHash, generateKeyPairSync, type KeyObject, sign } from "node:cryp
 import { ChannelProtocol, StoredTurnOfferSchema } from "@tumpel/schemas";
 import type { WebSocket } from "ws";
 import { z } from "zod";
+import { HOLDS_CHANNEL_PROTOCOL } from "../../../src/channel/control.ts";
 import {
   ControlEnvelopeSchema,
+  DISK_FREE_CHANNEL_PROTOCOL,
+  type Hello,
   helloBytes,
   type MetricBatch,
   type ReportedUsage,
+  TOOLS_CHANNEL_PROTOCOL,
 } from "../../../src/channel/protocol.ts";
 import { openSocket } from "./server.ts";
 
 const REPLIES = new Set([
   "SnapshotChunksHeld",
+  "SnapshotChunkCheckHeld",
+  "SnapshotIndexUpload",
   "SnapshotPackUploads",
   "RestoreDownloads",
   "TurnClaimed",
@@ -40,12 +46,16 @@ export type Holding = { heldTurnIds: string[]; heldSessionIds: string[]; heldCla
 type SentFrame = { type: "Frame"; seq: number; ack: number; message: HostMessage };
 export type Closed = { code: number; reason: string; wasClean: boolean };
 
+export type DiskRoom = { diskAvailableMib: number; diskFloorMib: number };
+const diskFreeOn = (version: number | null, room: DiskRoom) =>
+  (version ?? 0) >= DISK_FREE_CHANNEL_PROTOCOL ? room : {};
+
 export const DEFAULT_USAGE: HostUsage = {
   loadAverage: 0,
   memoryAvailableMib: 30000,
   memoryBudgetMib: 30000,
   memoryHeldMib: 0,
-  diskBudgetMib: 1_000_000,
+  diskBudgetMib: 10_000_000,
   diskHeldMib: 0,
 };
 
@@ -76,14 +86,18 @@ export const hostKey = (): { privateKey: KeyObject; publicKey: string } => {
 export type SupervisorOptions = {
   boxCapacity: number;
   protocolVersion: number;
-  channelProtocolOldest: number;
+  channelProtocolOldest: number | undefined;
   carried: Carried;
   resend: HostMessage[];
   usage: HostUsage;
+  diskRoom: DiskRoom;
   heartbeatMs: number;
   supervisorVersion: string;
   unacked: SentFrame[];
   store: { put(key: string, body: string): Promise<unknown> };
+  afterHello?: () => void;
+  helloReceived?: number | null;
+  guestProtocol?: NonNullable<Hello["guestProtocol"]>;
 };
 
 const RESULT = '{"type":"result","subtype":"success","is_error":false}';
@@ -97,15 +111,20 @@ export class Supervisor {
   private heard: number;
   private sent: number;
   private acked = 0;
+  private readonly ackWaits: { seq: number; acked: () => void }[] = [];
   private readonly held: Set<string>;
   private readonly turns: Set<string>;
   private readonly released = new Set<string>();
   private unacked: SentFrame[];
   private usage: HostUsage;
+  private diskRoom: DiskRoom;
   private welcomed = false;
+  readonly envelopes: ControlEnvelope[] = [];
   private welcomedOn: number | null = null;
-  private challenged = false;
+  private welcomedHolds: Extract<ControlEnvelope, { type: "Welcome" }>["holds"];
+  private readonly answered = Promise.withResolvers<void>();
   private readonly inbox: ControlMessage[] = [];
+  private readonly arrivals: (() => void)[] = [];
   private readonly refusals: { seq: number; reason: string }[] = [];
   private readonly limited: number[] = [];
   private readonly retryAfters: string[] = [];
@@ -114,6 +133,9 @@ export class Supervisor {
   private closedWith: Closed | null = null;
   private broken: Error | null = null;
   private heartbeat: ReturnType<typeof setInterval> | null = null;
+  private beatsSent = 0;
+  private beatsAnswered = 0;
+  private readonly answerWaits: { beat: number; answered: () => void }[] = [];
   private readonly socket: WebSocket;
 
   private constructor(clock: Clock, origin: string, hostId: string, key: KeyObject, options: SupervisorOptions) {
@@ -123,6 +145,7 @@ export class Supervisor {
     this.key = key;
     this.options = options;
     this.usage = options.usage;
+    this.diskRoom = options.diskRoom;
     this.heard = options.carried.received;
     this.sent = options.carried.sent;
     this.held = new Set(options.carried.held);
@@ -134,6 +157,7 @@ export class Supervisor {
     this.socket.on("close", (code, reason) => {
       this.closedWith = { code, reason: reason.toString(), wasClean: code !== 1006 };
       this.quiet();
+      this.answered.resolve();
     });
     this.heartbeat = setInterval(() => this.beat(), options.heartbeatMs);
   }
@@ -152,16 +176,12 @@ export class Supervisor {
       carried: { received: 0, sent: 0, held: [], turns: [] },
       resend: [],
       usage: DEFAULT_USAGE,
+      diskRoom: { diskAvailableMib: 500_000, diskFloorMib: 16_384 },
       supervisorVersion: "0.1.0",
       unacked: [],
       ...options,
     });
-    await until(
-      clock,
-      `the Challenge of host ${hostId}`,
-      () => side.challenged || side.closedWith !== null,
-      (done) => done,
-    );
+    await side.answered.promise;
     return side;
   }
 
@@ -170,6 +190,7 @@ export class Supervisor {
     const side = await Supervisor.connect(this.clock, this.origin, this.hostId, this.key, {
       ...this.options,
       usage: this.usage,
+      diskRoom: this.diskRoom,
       carried: this.carried(),
       unacked: this.unacked,
       resend: [],
@@ -184,19 +205,27 @@ export class Supervisor {
     this.heartbeatWith(this.holding());
   }
 
-  private heartbeatWith(holding: Holding): void {
+  private heartbeatWith(holding: Holding, health?: string): void {
     const telemetry = this.telemetry;
     this.telemetry = { instruments: [], samples: [], turns: [] };
+    this.beatsSent += 1;
     this.raw({
       type: "Heartbeat",
       sentAt: new Date().toISOString(),
       usage: this.usage,
+      ...diskFreeOn(this.welcomedOn, this.diskRoom),
       heldSessionIds: holding.heldSessionIds,
       heldClaudeSetupIds: holding.heldClaudeSetupIds,
       heldTurnIds: holding.heldTurnIds,
       ack: this.heard,
       telemetry,
+      ...(health === undefined ? {} : { health }),
     });
+  }
+
+  async reportsHealth(health: string): Promise<void> {
+    this.heartbeatWith(this.holding(), health);
+    await this.heartbeatAnswered();
   }
 
   measures(batch: MetricBatch): void {
@@ -232,9 +261,22 @@ export class Supervisor {
     this.beat();
   }
 
-  report(usage: Partial<HostUsage>): void {
+  report(usage: Partial<HostUsage>, diskRoom: DiskRoom = this.diskRoom): void {
     this.usage = { ...this.usage, ...usage };
+    this.diskRoom = diskRoom;
     this.beat();
+  }
+
+  async reports(usage: Partial<HostUsage>, diskRoom: DiskRoom = this.diskRoom): Promise<void> {
+    this.report(usage, diskRoom);
+    await this.heartbeatAnswered();
+  }
+
+  private async heartbeatAnswered(): Promise<void> {
+    const beat = this.beatsSent;
+    if (this.beatsAnswered >= beat) return;
+    await new Promise<void>((answered) => this.answerWaits.push({ beat, answered }));
+    this.assertOpen("after the control plane answered a Heartbeat");
   }
 
   raw(envelope: unknown): void {
@@ -243,10 +285,21 @@ export class Supervisor {
 
   private receive(text: string): void {
     try {
-      this.accept(ControlEnvelopeSchema.parse(JSON.parse(text)));
+      const envelope = ControlEnvelopeSchema.parse(this.readAsBeforeTools(JSON.parse(text)));
+      this.envelopes.push(envelope);
+      this.accept(envelope);
     } catch (error) {
       this.broken ??= error instanceof Error ? error : new Error(String(error));
     }
+  }
+
+  private readAsBeforeTools(raw: { type: string; message?: { type: string } }): unknown {
+    if (raw.type !== "Frame" || raw.message?.type !== "TurnOffer") return raw;
+    if (this.welcomedOn === null || this.welcomedOn >= TOOLS_CHANNEL_PROTOCOL) return raw;
+    if (Object.hasOwn(raw.message, "tools")) {
+      throw new Error(`a TurnOffer on channel ${this.welcomedOn} carries tools, which channel 49 added`);
+    }
+    return { ...raw, message: { ...raw.message, tools: [] } };
   }
 
   private accept(envelope: ControlEnvelope): void {
@@ -256,26 +309,41 @@ export class Supervisor {
     }
     if (envelope.type === "Frame") this.acknowledged(envelope.ack);
     if (envelope.type === "Challenge") {
-      this.challenged = true;
+      this.answered.resolve();
       this.raw({
         type: "Hello",
         hostId: this.hostId,
         protocolVersion: this.options.protocolVersion,
         channelProtocolOldest: this.options.channelProtocolOldest,
         supervisorVersion: this.options.supervisorVersion,
+        ...(this.options.guestProtocol === undefined ? {} : { guestProtocol: this.options.guestProtocol }),
         signature: sign(null, helloBytes(envelope.nonce, this.hostId), this.key).toString("base64"),
         boxCapacity: this.options.boxCapacity,
         usage: this.usage,
+        ...diskFreeOn(this.options.protocolVersion, this.diskRoom),
         heldTurnIds: [...this.turns],
         resendFrom: this.unacked[0]?.seq ?? this.sent + 1,
+        ...(this.options.protocolVersion >= HOLDS_CHANNEL_PROTOCOL && this.options.helloReceived !== null
+          ? { received: this.options.helloReceived ?? this.heard }
+          : {}),
       });
+      this.options.afterHello?.();
       return;
     }
     if (envelope.type === "Welcome") {
       this.welcomed = true;
       this.welcomedOn = envelope.protocolVersion;
+      this.welcomedHolds = envelope.holds;
       for (const frame of this.unacked) this.raw({ ...frame, ack: this.heard });
       for (const message of this.options.resend) this.send(message);
+      return;
+    }
+    if (envelope.type === "Heartbeat") {
+      this.beatsAnswered += 1;
+      for (const wait of this.answerWaits.filter(({ beat }) => beat <= this.beatsAnswered)) {
+        this.answerWaits.splice(this.answerWaits.indexOf(wait), 1);
+        wait.answered();
+      }
       return;
     }
     if (envelope.type === "FrameRateLimited") {
@@ -294,14 +362,36 @@ export class Supervisor {
       this.held.add(envelope.message.sessionId);
       this.released.delete(envelope.message.sessionId);
       this.turns.add(envelope.message.turnId);
+      this.lineSeqs.set(
+        envelope.message.sessionId,
+        Math.max(this.lineSeqs.get(envelope.message.sessionId) ?? 0, envelope.message.lastLineSeq),
+      );
     }
     if (envelope.message.type === "BoxDiscard") this.released.add(envelope.message.sessionId);
     this.inbox.push(envelope.message);
+    for (const arrived of this.arrivals.splice(0)) arrived();
+  }
+
+  async arrives(type: ControlMessage["type"]): Promise<void> {
+    while (!this.holds(type)) {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      this.arrivals.push(resolve);
+      await promise;
+    }
   }
 
   private acknowledged(ack: number): void {
     this.acked = Math.max(this.acked, ack);
     this.unacked = this.unacked.filter((frame) => frame.seq > this.acked);
+    for (const wait of this.ackWaits.filter(({ seq }) => seq <= this.acked)) {
+      this.ackWaits.splice(this.ackWaits.indexOf(wait), 1);
+      wait.acked();
+    }
+  }
+
+  acks(seq: number): Promise<void> {
+    if (this.acked >= seq) return Promise.resolve();
+    return new Promise((acked) => this.ackWaits.push({ seq, acked }));
   }
 
   send(message: HostMessage): number {
@@ -377,6 +467,10 @@ export class Supervisor {
 
   isWelcomed(): boolean {
     return this.welcomed;
+  }
+
+  holdsWelcomed(): Extract<ControlEnvelope, { type: "Welcome" }>["holds"] {
+    return this.welcomedHolds;
   }
 
   welcomedVersion(): number | null {
@@ -474,10 +568,10 @@ export class Supervisor {
     return seqs;
   }
 
-  async completes(offer: TurnOffer): Promise<void> {
+  async completes(offer: TurnOffer, result = RESULT): Promise<void> {
     const lineSeq = (this.lineSeqs.get(offer.sessionId) ?? 0) + 1;
     this.lineSeqs.set(offer.sessionId, lineSeq);
-    await this.writes(offer.turnId, lineSeq, [RESULT]);
+    await this.writes(offer.turnId, lineSeq, [result]);
     await this.says({
       type: "TurnComplete",
       turnId: offer.turnId,
@@ -500,13 +594,19 @@ export class Supervisor {
       part: 1,
       packs: [{ packDigest: digest, sizeBytes: manifest.length }],
       chunks: [{ digest, packDigest: digest, offset: 0, length: manifest.length }],
+      reusedPackDigests: [],
     });
     await store.put(`${request.storageKey.split("/")[0]}/packs/${digest}`, manifest);
     await store.put(
       request.storageKey,
       JSON.stringify({ manifest: [{ digest, packDigest: digest, offset: 0, length: manifest.length }] }),
     );
-    await this.says({ type: "SnapshotDone", snapshotId: request.snapshotId, uploadedBytes: manifest.length });
+    await this.says({
+      type: "SnapshotDone",
+      snapshotId: request.snapshotId,
+      uploadedBytes: manifest.length,
+      chunkCount: 0,
+    });
   }
 
   async dropsIdleBox(offer: TurnOffer): Promise<void> {

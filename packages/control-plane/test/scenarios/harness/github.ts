@@ -59,6 +59,20 @@ const repository = (method: string, path: string, now: number): { status: number
   if (path === "/repos/prebuilt/bare/commits/main") {
     return { status: 200, body: { sha: PREBUILT_HEAD, commit: { tree: { sha: BARE_TREE } } } };
   }
+  if (method === "POST" && path === "/repos/prebuilt/bare/git/trees")
+    return { status: 201, body: { sha: "b".repeat(40) } };
+  if (method === "POST" && path === "/repos/prebuilt/bare/git/commits")
+    return { status: 201, body: { sha: "c".repeat(40) } };
+  if (method === "POST" && path === "/repos/prebuilt/bare/git/refs") {
+    return { status: 201, body: { object: { sha: "c".repeat(40) } } };
+  }
+  if (method === "GET" && path.startsWith("/repos/prebuilt/bare/pulls?")) return { status: 200, body: [] };
+  if (method === "POST" && path === "/repos/prebuilt/bare/pulls") {
+    return {
+      status: 201,
+      body: { number: 3, html_url: "https://github.com/prebuilt/bare/pull/3", state: "open", merged_at: null },
+    };
+  }
   if (path === `/repos/prebuilt/bare/git/trees/${BARE_TREE}`) {
     return { status: 200, body: { tree: [{ path: "package-lock.json", type: "blob", sha: "7".repeat(40) }] } };
   }
@@ -78,6 +92,10 @@ const bodyOf = async (request: IncomingMessage): Promise<string> => {
 
 export class GitHubStub {
   readonly tokenRequests: unknown[] = [];
+  readonly dispatches: unknown[] = [];
+  answerDispatch = (response: ServerResponse): void => void response.writeHead(204).end();
+  answerInstallationToken: ((body: unknown) => { status: number; body: unknown } | null) | null = null;
+  beforeInstallationToken = (): Promise<void> => Promise.resolve();
   private readonly userReads = new Map<string, number>();
   private readonly server: Server;
   origin = "";
@@ -103,9 +121,19 @@ export class GitHubStub {
   private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const path = (request.url ?? "").toLowerCase();
     const body = await bodyOf(request);
+    if (request.method === "POST" && path === "/repos/tumpel/deploy/dispatches") {
+      this.dispatches.push(JSON.parse(body));
+      return this.answerDispatch(response);
+    }
     const known = repository(request.method ?? "", path, Date.now());
     if (known !== null) {
-      if (body !== "") this.tokenRequests.push(JSON.parse(body));
+      const parsed = body === "" ? null : JSON.parse(body);
+      if (parsed !== null) this.tokenRequests.push(parsed);
+      if (path === `/app/installations/${INSTALLATION_ID}/access_tokens`) {
+        await this.beforeInstallationToken();
+        const custom = this.answerInstallationToken?.(parsed) ?? null;
+        if (custom !== null) return answer(response, custom.status, custom.body);
+      }
       return answer(response, known.status, known.body);
     }
     const token = (request.headers.authorization ?? "").replace(/^Bearer /, "");
@@ -115,7 +143,8 @@ export class GitHubStub {
       return answer(response, 200, GITHUB_USER);
     }
     const issue = ISSUES[path];
-    if (issue === undefined || !recognised) return answer(response, 404, { message: "Not Found" });
+    if (issue === undefined || (!recognised && token !== "installation-token"))
+      return answer(response, 404, { message: "Not Found" });
     return answer(response, 200, {
       ...issue,
       number: Number(path.split("/").at(-1)),

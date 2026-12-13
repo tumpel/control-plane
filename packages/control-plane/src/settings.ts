@@ -14,7 +14,7 @@ export const settingsOf = (env: { TUMPEL_SETTINGS: unknown }): Settings => {
 export const apiOriginOf = (env: { API_ORIGIN: string }): string => {
   if (env.API_ORIGIN) return env.API_ORIGIN;
   throw new Error(
-    "API_ORIGIN is not set; deploy with npm run deploy, which sets it to https:// plus the tofu output hostname, or pass --var API_ORIGIN:https://<api hostname> to wrangler",
+    "API_ORIGIN is not set; set it to https:// plus the hostname output of the tumpel/infra repository, or pass --var API_ORIGIN:https://<api hostname> to wrangler",
   );
 };
 

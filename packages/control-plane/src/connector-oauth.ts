@@ -334,12 +334,6 @@ export const refreshBundle = (
 export const needsRefresh = (bundle: Bundle, now: number): boolean =>
   bundle.kind === "Refreshable" && bundle.expiresAt !== null && bundle.expiresAt - now < REFRESH_MARGIN_MS;
 
-export const pkcePair = async (): Promise<{ verifier: string; challenge: string }> => {
-  const verifier = base64Url(crypto.getRandomValues(new Uint8Array(48)));
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
-  return { verifier, challenge: base64Url(digest) };
-};
-
 const encoder = new TextEncoder();
 
 const turnTokenMac = async (key: CryptoKey, tenantId: string, turnId: string, connectorId: string): Promise<string> =>

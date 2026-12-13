@@ -2,7 +2,7 @@
 
 Status: accepted
 
-These tenets bind every decision in `doc/adr`, `doc/RFC` and `doc/EDD`, next to the tenets of [RFC: Tumpel](../RFC/RFC-TUM-Tumpel.md#tenets).
+These tenets bind every decision in `doc/adr` and every spec in a GitHub issue body.
 
 1. Fail fast. A failed operation fails once, loudly, with a reason that names what failed. Clients may retry a retryable status code (429, or 503 with `Retry-After`). The backend never retries a failing downstream resource unless a written plan says how that failure is handled, and such a plan is rare. Lint enforces this tenet.
 2. No logic in the supervisor. The supervisor and the guest pass input through, and the control plane owns harness-specific behaviour. They run on hosts Tumpel does not own and update on their own schedule, so a feature that appears to need a supervisor change looks for a control-plane design first.

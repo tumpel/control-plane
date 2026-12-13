@@ -7,4 +7,4 @@
 5. Every tenant operation is one REST handler, one MCP tool and one CLI command. `npm run surface` updates `doc/surface.md`, and `npm run surface:check` fails on a gap.
 6. Secret values never travel over MCP. They arrive through the dashboard, an OAuth connection or the CLI's `--stdin`. A CLI command never takes a secret as a flag value.
 7. CLI commands are plain and explicit: every value comes from a flag or a file. The CLI never auto-detects local state.
-8. A host channel change follows `doc/EDD/009-protocol-compatibility.md`. A breaking change stays compatible with every protocol version still in use.
+8. A host channel change follows the spec in its GitHub issue body. A breaking change stays compatible with every protocol version still in use.

@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { test } from "node:test";
-import { ChannelProtocol } from "@tumpel/schemas";
 import * as control from "../../src/channel/control.ts";
 import { admit, openWindow, rateLimitDetail } from "../../src/channel/frame-rate.ts";
 import {
+  CHANNEL_PROTOCOL_NEWEST,
   type ControlEnvelope,
   emptyLedger,
   type HostMessage,
@@ -37,6 +37,12 @@ const openChannel = async () => {
       },
     },
     host: { hostId: HOST_ID, publicKey, revoked: false },
+    connection: {
+      load: () => channel.connection,
+      save: (connection) => {
+        channel.connection = connection;
+      },
+    },
     ledger: {
       load: () => structuredClone(ledger),
       save: (next) => {
@@ -76,12 +82,13 @@ const openChannel = async () => {
   await receive({
     type: "Hello",
     hostId: HOST_ID,
-    protocolVersion: ChannelProtocol.Version,
+    protocolVersion: CHANNEL_PROTOCOL_NEWEST,
     supervisorVersion: "0.1.0",
     signature: sign(null, helloBytes(challenge.nonce, HOST_ID), pair.privateKey).toString("base64"),
     boxCapacity: 8,
     heldTurnIds: [],
     resendFrom: 1,
+    received: 0,
     usage: {
       boxesWarm: 0,
       loadAverage: 0,
@@ -91,7 +98,11 @@ const openChannel = async () => {
       diskBudgetMib: 100000,
       diskHeldMib: 0,
     },
+    diskAvailableMib: 100000,
+    diskFloorMib: 16384,
   });
+  if (channel.connection.phase !== "Welcoming") assert.fail(`the Hello left the channel ${channel.connection.phase}`);
+  await control.welcome([], context);
   const frame = (seq: number, message: HostMessage) => receive({ type: "Frame", seq, ack: 0, message });
   const refusals = () =>
     channel.sent.flatMap((envelope) =>
@@ -102,7 +113,12 @@ const openChannel = async () => {
   return { channel, clock, frame, refusals, rateLimited };
 };
 
-const snapshotDone = (snapshotId: string): HostMessage => ({ type: "SnapshotDone", snapshotId, uploadedBytes: 10 });
+const snapshotDone = (snapshotId: string): HostMessage => ({
+  type: "SnapshotDone",
+  snapshotId,
+  uploadedBytes: 10,
+  chunkCount: 1,
+});
 
 test("a host frame over the 4 MB bound is refused and the channel stays open for the next frame", async () => {
   const { channel, frame, refusals } = await openChannel();

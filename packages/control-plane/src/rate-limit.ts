@@ -1,6 +1,7 @@
 import { problem } from "./http";
 import { limitsOf, WEBHOOK_DELIVERIES_PER_MINUTE, writes } from "./limits.ts";
-import { TenantLimited, type TenantRequest, type TenantResponse, tenantSkewed } from "./tenant-api.ts";
+import { storageFailed } from "./storage.ts";
+import { TenantLimited, type TenantRequest, type TenantResponse, TenantSkew, tenantSkewed } from "./tenant-api.ts";
 
 export type RateLimit = { limit(options: { key: string }): Promise<{ success: boolean }> };
 
@@ -28,9 +29,12 @@ type Charge = { rate: RateLimit; perMinute: number; what: string };
 
 const meters = new WeakMap<object, (tenantId: string, charge: "Request" | "Write") => Promise<void>>();
 
-export const rateLimited = <N extends TenantNamespace, E extends RateLimitedEnv<N>>(env: E, signed: boolean): E => {
+export const rateLimited = <N extends TenantNamespace, E extends RateLimitedEnv<N>>(
+  env: E,
+  webhook: "GitHub" | "Recall" | undefined,
+): E => {
   const limits = limitsOf(env);
-  const charges: Record<"Request" | "Write", Charge> = signed
+  const charges: Record<"Request" | "Write", Charge> = webhook
     ? {
         Request: {
           rate: env.WEBHOOK_RATE,
@@ -46,10 +50,11 @@ export const rateLimited = <N extends TenantNamespace, E extends RateLimitedEnv<
   const charged = new Map<string, Promise<void>>();
   const charge = (tenantId: string, kind: "Request" | "Write"): Promise<void> => {
     const { rate, perMinute, what } = charges[kind];
-    const key = signed ? tenantId : `${kind} ${tenantId}`;
+    const bucket = webhook === undefined ? tenantId : `${webhook} ${tenantId}`;
+    const key = webhook === undefined ? `${kind} ${tenantId}` : bucket;
     const held = charged.get(key);
     if (held !== undefined) return held;
-    const charging = rate.limit({ key: tenantId }).then(({ success }) => {
+    const charging = rate.limit({ key: bucket }).then(({ success }) => {
       if (success) return;
       throw new RateLimited(`tenant ${tenantId} sent more than ${perMinute} ${what} in a minute`);
     });
@@ -64,7 +69,7 @@ export const rateLimited = <N extends TenantNamespace, E extends RateLimitedEnv<
         return async (request: TenantRequest): Promise<TenantResponse> => {
           await charge(tenantId, "Request");
           if (writes(request.operation)) await charge(tenantId, "Write");
-          const counted = writes(request.operation) && !signed && !wrote.has(tenantId);
+          const counted = writes(request.operation) && webhook === undefined && !wrote.has(tenantId);
           if (counted) wrote.add(tenantId);
           const response = await target.handleForTenant(request, counted ? 1 : 0);
           if ("writeRateLimited" in response) throw new RateLimited(response.writeRateLimited);
@@ -114,5 +119,25 @@ export const limitRefused = (error: unknown): Response => {
       { "retry-after": String(secondsUntil(error.refusal.resetsAt)) },
     );
   }
-  return tenantSkewed(error);
+  if (storageFailed(error)) {
+    return problem(
+      503,
+      {
+        code: "StorageFailed",
+        title: "Object storage failed",
+        detail: `object storage failed: ${error.message}`,
+        fix: "Try again in a minute; read the resource before you send a create again",
+      },
+      { "retry-after": "30" },
+    );
+  }
+  if (error instanceof TenantSkew) return tenantSkewed(error);
+  console.error("UnexpectedFault", error);
+  const name = error instanceof Error ? error.name : typeof error;
+  return problem(500, {
+    code: "UnexpectedFault",
+    title: "Unexpected fault",
+    detail: `the control plane met an unexpected ${name} while it served this request; the operator's logs hold the error`,
+    fix: "Read the resource before you send a write again, and report the time of this request to the operator if it repeats",
+  });
 };

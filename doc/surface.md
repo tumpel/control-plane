@@ -4,7 +4,7 @@ Tenant operations have an MCP tool and a CLI command backed by the same REST han
 
 Naming: an operation `Group_op` is the tool `tumpel_<noun>_<verb>` and the command
 `tumpel <noun> <verb>`, where the verb is `op` in kebab-case and the noun comes from the group:
-Identity `(none)`, Devices `devices`, Members `member`, Invitations `invitation`, EnrolmentTokens `host`, Hosts `host`, HarnessCatalog `harness`, Releases `release`, Personas `persona`, SecretSets `secret-set`, GitHubConnections `github`, Sessions `session`, Turns `turn`, Transcripts `transcript`, Snapshots `snapshot`, Prebuilds `prebuild`, PrebuildTemplates `prebuild-template`, Connections `connection`, GitHubActionsConnections `github-actions`, CircleCIConnections `circleci`, CircleCIProjects `circleci project`, NamespaceConnections `namespace`, TenantConfigs `config`, OAuthGrants `oauth-grant`, ClaudeSetups `claude-setup`, OpenRouterConnections `openrouter`, Connectors `connector`, Events `events`, StaticConnectors `connector`, OAuthConnectors `connector`, Subscriptions `subscription`, Triggers `trigger`.
+Identity `(none)`, Devices `devices`, Members `member`, Invitations `invitation`, EnrolmentTokens `host`, Hosts `host`, HarnessCatalog `harness`, Releases `release`, Personas `persona`, Crews `crew`, SecretSets `secret-set`, GitHubConnections `github`, Sessions `session`, Turns `turn`, Transcripts `transcript`, Snapshots `snapshot`, Prebuilds `prebuild`, PrebuildTemplates `prebuild-template`, Connections `connection`, GitHubActionsConnections `github-actions`, CircleCIConnections `circleci`, CircleCIProjects `circleci project`, NamespaceConnections `namespace`, TenantConfigs `config`, OAuthGrants `oauth-grant`, ClaudeSetups `claude-setup`, OpenRouterConnections `openrouter`, MistralConnections `mistral`, Connectors `connector`, Events `events`, StaticConnectors `connector`, OAuthConnectors `connector`, Subscriptions `subscription`, Triggers `trigger`, Arbiters `arbiter`, Rulings `ruling`.
 `EnrolmentTokens_mint`, `_list` and `_revoke` take the verbs `mint-token`, `list-tokens` and `revoke-token`,
 `Turns_getFailure` and `Prebuilds_getFailure` the verb `failure`, `StaticConnectors_create` and `OAuthConnectors_create`
 the verbs `create-static` and `create-oauth`,
@@ -12,6 +12,10 @@ the verbs `create-static` and `create-oauth`,
 `stop-failures`. `Releases_current` needs no sign-in over REST and is listed because a signed-in
 principal reads it too. The CLI's `transcript read` takes a turnId and reads that turn's lines of its
 session; `session get` also prints the session's stop failures.
+
+`Sessions_start` and `tumpel_session_start` accept an optional `spineItem`. It must be an HTTPS URI with no user info and at most 2,048 bytes. The harness receives it as `RECALL_SPINE_ITEM` on every turn in the session.
+
+Persona reads list every bound set in `secretSetIds`. The legacy `secretSetId` gives the first set by name. A persona with several sets requires `secretSetIds` when changing the list. Tenant config accepts `secretSetNames` and accepts the legacy `secretSetName` for one-set personas.
 
 `tumpel_secret_set_create` and `_update` take key names and `valueFrom.env` names only and write
 nothing: the server cannot read your environment, so they return the config entry for
@@ -31,6 +35,11 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Connectors_get`                         | `tumpel_connector_get`                       | `tumpel connector get`                       |
 | `Connectors_list`                        | `tumpel_connector_list`                      | `tumpel connector list`                      |
 | `Connectors_update`                      | `tumpel_connector_update`                    | `tumpel connector update`                    |
+| `Crews_create`                           | `tumpel_crew_create`                         | `(none)`                                     |
+| `Crews_delete`                           | `tumpel_crew_delete`                         | `(none)`                                     |
+| `Crews_get`                              | `tumpel_crew_get`                            | `(none)`                                     |
+| `Crews_list`                             | `tumpel_crew_list`                           | `(none)`                                     |
+| `Crews_update`                           | `tumpel_crew_update`                         | `(none)`                                     |
 | `Devices_list`                           | `tumpel_devices_list`                        | `tumpel devices list`                        |
 | `Devices_revoke`                         | `tumpel_devices_revoke`                      | `tumpel devices revoke`                      |
 | `EnrolmentTokens_list`                   | `tumpel_host_list_tokens`                    | `tumpel host list-tokens`                    |
@@ -50,7 +59,9 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Hosts_get`                              | `tumpel_host_get`                            | `tumpel host get`                            |
 | `Hosts_list`                             | `tumpel_host_list`                           | `tumpel host list`                           |
 | `Hosts_listUsage`                        | `tumpel_host_list_usage`                     | `tumpel host list-usage`                     |
+| `Hosts_patch`                            | `tumpel_host_patch`                          | `(none)`                                     |
 | `Hosts_patchLabels`                      | `tumpel_host_patch_labels`                   | `tumpel host patch-labels`                   |
+| `Hosts_remove`                           | `tumpel_host_remove`                         | `(none)`                                     |
 | `Hosts_revoke`                           | `tumpel_host_revoke`                         | `tumpel host revoke`                         |
 | `Hosts_setLabels`                        | `tumpel_host_set_labels`                     | `tumpel host set-labels`                     |
 | `Identity_listTenants`                   | `tumpel_tenants`                             | `tumpel tenants`                             |
@@ -65,6 +76,8 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Metrics_catalog`                        | `tumpel_metrics_catalog`                     | `tumpel metrics catalog`                     |
 | `Metrics_query`                          | `tumpel_metrics_query`                       | `tumpel metrics query`                       |
 | `Metrics_turns`                          | `tumpel_metrics_turns`                       | `tumpel metrics turns`                       |
+| `MistralConnections_getSignIn`           | `tumpel_mistral_get_sign_in`                 | `(none)`                                     |
+| `MistralConnections_signIn`              | `tumpel_mistral_sign_in`                     | `(none)`                                     |
 | `OAuthConnectors_authorize`              | `tumpel_connector_authorize`                 | `tumpel connector authorize`                 |
 | `OAuthConnectors_create`                 | `tumpel_connector_create_oauth`              | `tumpel connector create-oauth`              |
 | `OAuthGrants_list`                       | `tumpel_oauth_grant_list`                    | `tumpel oauth-grant list`                    |
@@ -128,6 +141,8 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Triggers_delete`                        | `tumpel_trigger_delete`                      | `tumpel trigger delete`                      |
 | `Triggers_get`                           | `tumpel_trigger_get`                         | `tumpel trigger get`                         |
 | `Triggers_list`                          | `tumpel_trigger_list`                        | `tumpel trigger list`                        |
+| `Triggers_pause`                         | `tumpel_trigger_pause`                       | `(none)`                                     |
+| `Triggers_resume`                        | `tumpel_trigger_resume`                      | `(none)`                                     |
 | `Triggers_test`                          | `tumpel_trigger_test`                        | `tumpel trigger test`                        |
 | `Triggers_update`                        | `tumpel_trigger_update`                      | `tumpel trigger update`                      |
 | `Turns_cancel`                           | `tumpel_turn_cancel`                         | `tumpel turn cancel`                         |
@@ -145,7 +160,18 @@ CLI only: tenant operations with a CLI command and no MCP tool:
 
 MCP only: tenant operations with an MCP tool and no CLI command:
 
+- `Crews_create`: the pinned CLI has no tumpel crew create yet; it leaves this list when the CLI ships the command.
+- `Crews_list`: the pinned CLI has no tumpel crew list yet; it leaves this list when the CLI ships the command.
+- `Crews_get`: the pinned CLI has no tumpel crew get yet; it leaves this list when the CLI ships the command.
+- `Crews_update`: the pinned CLI has no tumpel crew update yet; it leaves this list when the CLI ships the command.
+- `Crews_delete`: the pinned CLI has no tumpel crew delete yet; it leaves this list when the CLI ships the command.
+- `Hosts_remove`: the pinned CLI has no tumpel host remove yet; it leaves this list when the CLI ships the command.
+- `Hosts_patch`: the pinned CLI has no tumpel host patch yet; it leaves this list when the CLI ships the command.
 - `Personas_listMetadata`: MCP lists persona and file metadata through GET /v2/personas; the pinned CLI keeps the full v1 list.
+- `Triggers_pause`: the pinned CLI has no tumpel trigger pause yet; it leaves this list when the CLI ships the command.
+- `Triggers_resume`: the pinned CLI has no tumpel trigger resume yet; it leaves this list when the CLI ships the command.
+- `MistralConnections_signIn`: the pinned CLI has no tumpel mistral sign-in yet; it leaves this list when the CLI ships the command.
+- `MistralConnections_getSignIn`: the pinned CLI has no tumpel mistral get-sign-in yet; it leaves this list when the CLI ships the command.
 
 Allowlist: operations that are not tenant operations, with no tool or command:
 
@@ -173,6 +199,7 @@ Allowlist: operations that are not tenant operations, with no tool or command:
 - `Releases_rollout`: stage-wide rollout the release workflow reads with the drainToken it wrote to the release bucket, never a principal.
 - `ClaudeSetupBoxes_writeToken`: setup box wire, signed by the box's single-use token, never by a principal.
 - `ConnectorTokens_fetch`: box wire of the guest forwarder, signed by the turn's connector token, never by a principal.
+- `ConnectorWebhookDeliveries_deliver`: webhook receiver of a connector, signed by the connector's HMAC secret, never by a principal.
 - `WebhookEndpoints_create`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
 - `WebhookEndpoints_delete`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
 - `WebhookEndpoints_get`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
@@ -182,3 +209,18 @@ Allowlist: operations that are not tenant operations, with no tool or command:
 - `PushSubscriptions_create`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
 - `PushSubscriptions_delete`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
 - `PushSubscriptions_list`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
+- `Tools_create`: tool management of #236: served from task 4, CLI in task 7.
+- `Tools_createVersion`: tool management of #236: served from task 4, CLI in task 7.
+- `Tools_get`: tool management of #236: served from task 4, CLI in task 7.
+- `Tools_list`: tool management of #236: served from task 4, CLI in task 7.
+- `Tools_listVersions`: tool management of #236: served from task 4, CLI in task 7.
+- `Tools_patch`: tool management of #236: served from task 4, CLI in task 7.
+- `Arbiters_create`: arbiters of tumpel/protocol#208: served from tasks 3, 5 and 6, CLI in task 8.
+- `Arbiters_delete`: arbiters of tumpel/protocol#208: served from tasks 3, 5 and 6, CLI in task 8.
+- `Arbiters_get`: arbiters of tumpel/protocol#208: served from tasks 3, 5 and 6, CLI in task 8.
+- `Arbiters_list`: arbiters of tumpel/protocol#208: served from tasks 3, 5 and 6, CLI in task 8.
+- `Arbiters_rule`: arbiters of tumpel/protocol#208: served from tasks 3, 5 and 6, CLI in task 8.
+- `Arbiters_update`: arbiters of tumpel/protocol#208: served from tasks 3, 5 and 6, CLI in task 8.
+- `Rulings_get`: arbiters of tumpel/protocol#208: served from tasks 3, 5 and 6, CLI in task 8.
+- `Rulings_list`: arbiters of tumpel/protocol#208: served from tasks 3, 5 and 6, CLI in task 8.
+- `Rulings_recordOutcome`: arbiters of tumpel/protocol#208: served from tasks 3, 5 and 6, CLI in task 8.

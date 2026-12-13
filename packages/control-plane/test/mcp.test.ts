@@ -11,9 +11,9 @@ import {
   DeviceSchema,
   DeviceTokenSchema,
   EffectiveHarnessVersionSchema,
+  EnrolledHostSchema,
   HarnessCatalogEntrySchema,
   HarnessPinSchema,
-  HostRecordSchema,
   HostSchema,
   MintedEnrolmentTokenSchema,
   OAuthClientSchema,
@@ -176,7 +176,7 @@ const enrolHost = async (): Promise<string> => {
     supervisorVersion: "0.1.0",
   });
   assert.equal(enrolled.status, 200);
-  return HostRecordSchema.parse(await enrolled.json()).hostId;
+  return EnrolledHostSchema.parse(await enrolled.json()).hostId;
 };
 
 before(async () => {
@@ -216,9 +216,14 @@ after(async () => {
 });
 
 test("every MCP tool answers what its REST operation answers, and no secret value crosses MCP", async () => {
-  const listed = (await mcp("tools/list", {})) as { tools: { name: string; inputSchema: unknown }[] };
+  const listed = (await mcp("tools/list", {})) as {
+    tools: { name: string; description: string; inputSchema: { properties: Record<string, unknown> } }[];
+  };
   const schemas = JSON.stringify(listed.tools);
   assert.ok(!schemas.includes('"value"'), "a tool takes a secret value");
+  const hostPatch = listed.tools.find((each) => each.name === "tumpel_host_patch");
+  assert.deepEqual(hostPatch?.inputSchema.properties.placement, { type: "string", enum: ["Open", "Paused"] });
+  assert.match(hostPatch?.description ?? "", /its placement \(Paused: .*; Open: /);
 
   const hostId = await enrolHost();
   await (await server.getWorker<{ RELEASES: Bucket }>().getEnv()).RELEASES.put(
@@ -240,6 +245,10 @@ test("every MCP tool answers what its REST operation answers, and no secret valu
   assert.deepEqual(relabelled.labels, ["gpu", "arm"]);
   const unlabelled = await toolJson(HostSchema, "tumpel_host_patch_labels", { hostId, remove: ["gpu"] });
   assert.deepEqual(unlabelled.labels, ["arm"]);
+  const hostRenamed = await toolJson(HostSchema, "tumpel_host_patch", { hostId, name: "renamed" });
+  assert.equal(hostRenamed.name, "renamed");
+  assert.ok((await tool("tumpel_host_patch", { hostId, name: "smuggled", labels: [] })).isError);
+  assert.equal((await rest(HostSchema, "GET", `/v1/hosts/${hostId}`)).name, "renamed");
 
   assert.deepEqual(
     await toolJson(HarnessCatalogEntrySchema.array(), "tumpel_harness_list"),
@@ -268,6 +277,9 @@ test("every MCP tool answers what its REST operation answers, and no secret valu
     { harness: "Codex", harnessVersion: "0.169.1", pinned: false },
     { harness: "OpenCode", harnessVersion: "1.19.5", pinned: false },
     { harness: "PiDev", harnessVersion: "1.5.2", pinned: false },
+    { harness: "Gemini", harnessVersion: "0.71.1", pinned: false },
+    { harness: "MistralAgent", harnessVersion: "3.2.0", pinned: false },
+    { harness: "Antigravity", harnessVersion: "1.5.28", pinned: false },
   ]);
 
   const window = { from: "2026-11-16T00:00:00+02:00", to: "2026-11-17T00:00:00+02:00" };
@@ -324,16 +336,16 @@ test("every MCP tool answers what its REST operation answers, and no secret valu
     { secretSetId: defaultSet.secretSetId },
     bearer,
   );
-  assert.equal(keylessPatch.status, 422);
-  assert.equal(ProblemSchema.parse(await keylessPatch.json()).code, "NoCredential");
+  assert.equal(keylessPatch.status, 200);
+  assert.equal(PersonaSchema.parse(await keylessPatch.json()).secretSetId, defaultSet.secretSetId);
   const keyless = await send(
     "PUT",
     `/v1/personas/${persona.personaId}`,
     { name: "Reviewer", secretSetId: defaultSet.secretSetId, connectorIds: [], files: [] },
     bearer,
   );
-  assert.equal(keyless.status, 422);
-  assert.equal(ProblemSchema.parse(await keyless.json()).code, "NoCredential");
+  assert.equal(keyless.status, 200);
+  assert.equal(PersonaSchema.parse(await keyless.json()).secretSetId, defaultSet.secretSetId);
   const unlisted = await send(
     "PUT",
     `/v1/personas/${persona.personaId}`,

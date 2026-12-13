@@ -36,12 +36,14 @@ const getPersona = (tenantApiVersion: number, input: unknown = { tenantId: "t1",
   input,
 });
 
-test("the tenant durable object serves an operation of its version", async () => {
-  assert.deepEqual(await serve(getPersona(TenantApiProtocol.Version)), {
-    response: { result: { persona } },
-    resets: 0,
+for (const version of [51, 52, TenantApiProtocol.Version]) {
+  test(`the tenant durable object serves an operation on version ${version}`, async () => {
+    assert.deepEqual(await serve(getPersona(version)), {
+      response: { result: { persona } },
+      resets: 0,
+    });
   });
-});
+}
 
 test("a newer version is refused and resets the stale instance", async () => {
   assert.deepEqual(await serve(getPersona(TenantApiProtocol.Version + 1)), {

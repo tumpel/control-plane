@@ -16,7 +16,16 @@
     },
     {
       "path": "./npm-scripts/biome-plugins/no-alarm.grit",
-      "includes": ["packages/control-plane/**/*.ts"]
+      "includes": [
+        "packages/control-plane/**/*.ts",
+        "!packages/control-plane/src/host-channel.ts",
+        "!packages/control-plane/src/tenant-alarm.ts",
+        "!packages/control-plane/test/scenarios/harness/runtime.ts"
+      ]
+    },
+    {
+      "path": "./npm-scripts/biome-plugins/no-random-uuid.grit",
+      "includes": ["packages/control-plane/**/*.ts", "!packages/control-plane/src/id.ts"]
     },
     {
       "path": "./npm-scripts/biome-plugins/no-sql-exec.grit",

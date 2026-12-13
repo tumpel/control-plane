@@ -1,7 +1,7 @@
-import { randomUUID } from "node:crypto";
 import { createServer, request as httpRequest, type IncomingMessage, type Server, STATUS_CODES } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import { WebSocket, WebSocketServer } from "ws";
+import { newId } from "../../../src/id.ts";
 import { ClientEnd, flight, type Link, type Runtime } from "./runtime.ts";
 
 const LINK_HEADER = "x-scenario-link";
@@ -187,7 +187,7 @@ export const openSocket = (
   url: string,
   options: { protocols?: string[]; headers?: Record<string, string> } = {},
 ): WebSocket => {
-  const id = randomUUID();
+  const id = newId();
   let link: Link | null = null;
   linkFor.set(id, (given) => {
     link = given;
@@ -220,9 +220,9 @@ export const openSocket = (
     }),
   );
   const send = socket.send.bind(socket);
-  socket.send = ((data: string) => {
+  socket.send = ((data: string, sent?: (error?: Error) => void) => {
     link?.toServer.sent();
-    send(data);
+    send(data, sent);
   }) as typeof socket.send;
   const close = socket.close.bind(socket);
   socket.close = ((code?: number, reason?: string) => {

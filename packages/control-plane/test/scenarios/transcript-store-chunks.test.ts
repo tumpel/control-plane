@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { RawTranscriptPageSchema } from "@tumpel/schemas";
 import { BUDGETS, type Host, SETTINGS, World } from "./harness/world.ts";
 
 const RESULT = '{"type":"result","subtype":"success","is_error":false}';
@@ -67,7 +68,60 @@ test("a tenant that restarts after storing a chunk goes on from the stored lines
   await completes(host, session.sessionId, second.turnId, stored + 12);
 
   assert.equal((await world.turn(second.turnId)).lineCount, 4);
+  const capped = await world.fetch(
+    world.owner,
+    "GET",
+    `/v1/sessions/${session.sessionId}/transcript?turnId=${second.turnId}&limit=1`,
+  );
+  assert.equal(capped.status, 200);
+  const page = RawTranscriptPageSchema.parse(await capped.json());
+  assert.deepEqual(
+    page.lines.map(({ lineSeq }) => lineSeq),
+    [stored + 9],
+  );
+  assert.equal(page.cursor, stored + 9);
+  assert.equal(page.finished, false);
   assert.deepEqual(await readAll(world, session.sessionId), range(1, stored + 12));
   assert.deepEqual(await readAll(world, session.sessionId, first.turnId), range(1, stored + 8));
   assert.deepEqual(await readAll(world, session.sessionId, second.turnId), range(stored + 9, stored + 12));
+});
+
+test("a later turn that fails without lines finishes its transcript at the turn baseline", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  await world.holdsAgentCredentials();
+  const host = await world.hostOnline("host-1");
+  const { sessionId } = await world.startSession({ prompt: "write an answer", tags: [] });
+  const first = host.takeOffer();
+  await host.claims(first);
+  await line(host, first.turnId, 1);
+  await completes(host, sessionId, first.turnId, 2);
+
+  await world.passes(1_000);
+  await world.sendTurn(sessionId, "write another answer");
+  const second = host.takeOffer();
+  await host.says({
+    type: "TurnFailed",
+    turnId: second.turnId,
+    reason: "BoxBootFailed",
+    detail: "the box did not boot",
+    failedAt: new Date().toISOString(),
+  });
+  assert.equal((await world.turn(second.turnId)).state, "Failed");
+
+  const path = `/v1/sessions/${sessionId}/transcript?turnId=${second.turnId}`;
+  const raw = await world.fetch(world.owner, "GET", path);
+  assert.equal(raw.status, 200);
+  assert.deepEqual(await raw.json(), { form: "Raw", sessionState: "Idle", lines: [], cursor: 2, finished: true });
+
+  const compact = await world.fetch(world.owner, "GET", `${path}&compact=true`);
+  assert.equal(compact.status, 200);
+  assert.deepEqual(await compact.json(), {
+    form: "Compact",
+    sessionId,
+    sessionState: "Idle",
+    turns: [],
+    cursor: 2,
+    finished: true,
+  });
 });

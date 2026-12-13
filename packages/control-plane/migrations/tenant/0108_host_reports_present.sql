@@ -1,0 +1,1 @@
+ALTER TABLE host_reports ADD COLUMN present INTEGER NOT NULL DEFAULT 0 CHECK (present IN (0, 1));

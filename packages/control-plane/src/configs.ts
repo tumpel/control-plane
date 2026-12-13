@@ -4,9 +4,7 @@ import {
   type ConfigChangeSchema,
   type ConfigSecretSetSchema,
   type EffectiveHarnessVersionSchema,
-  type HarnessPinCreateSchema,
   PersonaFileLimit,
-  type SecretSetCreateSchema,
   type SecretSetSchema,
   type SecretValueSchema,
   type SessionSchema,
@@ -14,10 +12,12 @@ import {
   type TriggerSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
-import type { GitHubUser } from "./github.ts";
 import type { HostRecord } from "./host-record.ts";
 import { problem } from "./http.ts";
-import type { StoredFile, StoredPersona } from "./persona-files.ts";
+import type { StoredPersona } from "./persona-files.ts";
+import { legacySetsDetail } from "./secret-members.ts";
+import type { TenantInput } from "./tenant-api.ts";
+import { scheduleIssue } from "./tenant-schedules.ts";
 import { conditionRows } from "./trigger-match.ts";
 
 export type PlanRequest = z.infer<typeof TenantConfigPlanRequestSchema>;
@@ -26,7 +26,7 @@ export type ConfigPersona = TenantConfig["personas"][number];
 type ConfigSecretSet = z.infer<typeof ConfigSecretSetSchema>;
 type ConfigSecret = ConfigSecretSet["secrets"][number];
 type ConfigHost = TenantConfig["hosts"][number];
-type ConfigTrigger = NonNullable<TenantConfig["triggers"]>[number];
+export type ConfigTrigger = NonNullable<TenantConfig["triggers"]>[number];
 type Trigger = z.infer<typeof TriggerSchema>;
 export type HarnessPinCreate = TenantConfig["harnessPins"][number];
 type ConfigChange = z.infer<typeof ConfigChangeSchema>;
@@ -36,29 +36,10 @@ export type SecretMember = z.infer<typeof SecretValueSchema>;
 export type Member = SecretKey | SecretMember;
 type Pin = z.infer<typeof EffectiveHarnessVersionSchema>;
 type Session = z.infer<typeof SessionSchema>;
-type SecretSetWrite = z.infer<typeof SecretSetCreateSchema>;
-type HarnessPinWrite = z.infer<typeof HarnessPinCreateSchema>;
-type PersonaWrite = Pick<
-  StoredPersona,
-  "name" | "harness" | "secretSetId" | "connectorIds" | "boxRetention" | "tumpelMcp"
-> & {
-  boxMemoryMib: number;
-  boxDiskMib: number;
-  files: StoredFile[];
-};
+export type ConfigWrite = TenantInput<"applyConfig">["writes"][number];
 
-export type ConfigWrite =
-  | { kind: "CreateSecretSet"; secretSetId: string; secretSet: SecretSetWrite; githubUser: GitHubUser | null }
-  | { kind: "RewriteSecretSet"; secretSetId: string; secretSet: SecretSetWrite; githubUser: GitHubUser | null }
-  | { kind: "DeleteSecretSet"; secretSetId: string }
-  | { kind: "CreatePersona"; persona: PersonaWrite }
-  | { kind: "UpdatePersona"; personaId: string; persona: Omit<PersonaWrite, "harness"> }
-  | { kind: "DeletePersona"; personaId: string }
-  | { kind: "Pin"; pin: HarnessPinWrite }
-  | { kind: "Unpin"; harness: string }
-  | { kind: "CreateTrigger"; trigger: ConfigTrigger; principalId: string }
-  | { kind: "UpdateTrigger"; triggerId: string; trigger: ConfigTrigger; principalId: string }
-  | { kind: "DeleteTrigger"; triggerId: string };
+export const configSetNames = (persona: ConfigPersona): string[] =>
+  "secretSetNames" in persona ? persona.secretSetNames : [persona.secretSetName];
 
 export interface Live {
   personas: StoredPersona[];
@@ -160,6 +141,12 @@ const fileList = (files: PlannedFile[], removed: string[]): string => {
   return changed.length === 0 ? "" : `; files: ${changed.join(", ")}`;
 };
 
+const describeTriggerSource = (source: ConfigTrigger["source"]): string => {
+  if (source.kind === "GitHub") return `${source.kind} ${source.event}`;
+  if (source.when.kind === "Cron") return `Schedule cron ${source.when.expression} (${source.when.timeZone})`;
+  return `Schedule at ${source.when.at}`;
+};
+
 export const changeOf = (step: Step): ConfigChange => {
   switch (step.kind) {
     case "CreatePersona":
@@ -167,14 +154,14 @@ export const changeOf = (step: Step): ConfigChange => {
         action: "Create",
         resource: "Persona",
         name: step.persona.name,
-        description: `create persona ${step.persona.name} running ${step.persona.harness} on secret set ${step.persona.secretSetName}${fileList(step.files, [])}`,
+        description: `create persona ${step.persona.name} running ${step.persona.harness} on secret set ${configSetNames(step.persona).join(", ")}${fileList(step.files, [])}`,
       };
     case "UpdatePersona":
       return {
         action: "Update",
         resource: "Persona",
         name: step.persona.name,
-        description: `update persona ${step.persona.name} (${step.personaId}) running ${step.persona.harness} on secret set ${step.persona.secretSetName}${fileList(step.files, step.removed)}`,
+        description: `update persona ${step.persona.name} (${step.personaId}) running ${step.persona.harness} on secret set ${configSetNames(step.persona).join(", ")}${fileList(step.files, step.removed)}`,
       };
     case "DeletePersona":
       return {
@@ -244,14 +231,14 @@ export const changeOf = (step: Step): ConfigChange => {
         action: "Create",
         resource: "Trigger",
         name: step.trigger.name,
-        description: `create trigger ${step.trigger.name} on ${step.trigger.source.kind} ${step.trigger.source.event} starting persona ${step.trigger.personaName}`,
+        description: `create trigger ${step.trigger.name} on ${describeTriggerSource(step.trigger.source)} starting persona ${step.trigger.personaName}`,
       };
     case "UpdateTrigger":
       return {
         action: "Update",
         resource: "Trigger",
         name: step.trigger.name,
-        description: `update trigger ${step.trigger.name} (${step.triggerId}) on ${step.trigger.source.kind} ${step.trigger.source.event} starting persona ${step.trigger.personaName}`,
+        description: `update trigger ${step.trigger.name} (${step.triggerId}) on ${describeTriggerSource(step.trigger.source)} starting persona ${step.trigger.personaName}`,
       };
     case "DeleteTrigger":
       return {
@@ -368,12 +355,16 @@ const planPersonas = (
     const removed = [...held.keys()].filter((path) => !wanted.has(path)).sort();
     const tumpelMcp = persona.tumpelMcp ?? false;
     const unchanged =
-      setIds.get(persona.secretSetName) === current.secretSetId &&
+      configSetNames(persona)
+        .map((name) => setIds.get(name))
+        .sort()
+        .join() === [...current.secretSetIds].sort().join() &&
       persona.connectorNames.map((name) => connectorIds.get(name)).join() === current.connectorIds.join() &&
       (persona.boxMemoryMib ?? BoxMemoryLimit.DefaultMib) === current.boxMemoryMib &&
       (persona.boxDiskMib ?? BoxDiskLimit.DefaultMib) === current.boxDiskMib &&
       (persona.boxRetention ?? "Auto") === current.boxRetention &&
       tumpelMcp === current.tumpelMcp &&
+      (persona.maxIdleSeconds ?? 0) === (current.maxIdleSeconds ?? 0) &&
       removed.length === 0 &&
       files.every((file) => file.held);
     if (!unchanged) {
@@ -448,29 +439,73 @@ const planHosts = (desired: ConfigHost[], live: HostRecord[], steps: Step[], pro
   }
 };
 
-const triggerShape = (trigger: ConfigTrigger): string =>
-  JSON.stringify([
-    trigger.source.kind,
-    trigger.source.event,
-    trigger.personaName,
-    trigger.model,
-    trigger.prompt,
-    conditionRows(trigger.source.conditions).sort(
-      (left, right) => left.position - right.position || left.value.localeCompare(right.value),
-    ),
-  ]);
+type ShapeTrigger = {
+  source: Trigger["source"] | ConfigTrigger["source"];
+  personaName: string;
+  model: string;
+  prompt: string;
+};
 
-const planTriggers = (config: TenantConfig, live: Live, steps: Step[], problems: string[]): void => {
+const triggerShape = (trigger: ShapeTrigger): string => {
+  if (trigger.source.kind === "GitHub") {
+    return JSON.stringify([
+      trigger.source.kind,
+      trigger.source.event,
+      trigger.personaName,
+      trigger.model,
+      trigger.prompt,
+      conditionRows(trigger.source.conditions).sort(
+        (left, right) => left.position - right.position || left.value.localeCompare(right.value),
+      ),
+    ]);
+  }
+  if (trigger.source.kind === "Schedule") {
+    const { when, repository } = trigger.source;
+    return JSON.stringify([
+      trigger.source.kind,
+      when.kind === "Cron" ? [when.kind, when.expression, when.timeZone] : [when.kind, Date.parse(when.at)],
+      repository ?? null,
+      trigger.personaName,
+      trigger.model,
+      trigger.prompt,
+    ]);
+  }
+  return trigger.source.kind;
+};
+
+const planTriggers = (config: TenantConfig, live: Live, steps: Step[], problems: string[], now: number): void => {
   if (config.triggers === undefined) return;
   const personas = new Set(config.personas.map((persona) => persona.name));
   const personaNames = new Map(live.personas.map((persona) => [persona.personaId, persona.name]));
-  const byName = new Map(live.triggers.map((trigger) => [trigger.name, trigger]));
+  const untargeted = live.triggers.filter(
+    (trigger) => trigger.sessionId === undefined && trigger.handover === undefined,
+  );
+  const targeted = new Map(
+    live.triggers.flatMap((each) =>
+      each.sessionId === undefined && each.handover === undefined ? [] : [[each.name, each]],
+    ),
+  );
+  const byName = new Map(untargeted.map((trigger) => [trigger.name, trigger]));
   for (const trigger of config.triggers) {
+    const armed = targeted.get(trigger.name);
+    if (armed !== undefined) {
+      problems.push(
+        `trigger ${JSON.stringify(trigger.name)} has the name of targeted trigger ${armed.triggerId}, which waits for session ${armed.sessionId ?? armed.handover?.sessionId}; give the config trigger another name`,
+      );
+      continue;
+    }
     if (!personas.has(trigger.personaName)) {
       problems.push(
         `trigger ${JSON.stringify(trigger.name)} names persona ${JSON.stringify(trigger.personaName)}, which the config does not hold; add it to personas or name one that is there`,
       );
       continue;
+    }
+    if (trigger.source.kind === "Schedule") {
+      const issue = scheduleIssue(trigger.source, trigger.prompt, undefined, now);
+      if (issue !== null) {
+        problems.push(`trigger ${JSON.stringify(trigger.name)}: ${issue.detail}; ${issue.fix}`);
+        continue;
+      }
     }
     const current = byName.get(trigger.name);
     if (current === undefined) {
@@ -483,7 +518,7 @@ const planTriggers = (config: TenantConfig, live: Live, steps: Step[], problems:
     }
   }
   const wanted = new Set(config.triggers.map((trigger) => trigger.name));
-  for (const trigger of live.triggers.filter((each) => !wanted.has(each.name))) {
+  for (const trigger of untargeted.filter((each) => !wanted.has(each.name))) {
     steps.push({ kind: "DeleteTrigger", triggerId: trigger.triggerId, name: trigger.name });
   }
 };
@@ -495,10 +530,24 @@ export interface Desired {
   secretEnvs: Set<string>;
 }
 
-export type Planned = { ok: true; steps: Step[] } | { ok: false; problems: string[] };
+export type Planned = { ok: true; steps: Step[] } | { ok: false; problems: string[] } | { ok: false; detail: string };
 
-export const planOf = (desired: Desired, live: Live): Planned => {
+export const planOf = (desired: Desired, live: Live, now: number = Date.now()): Planned => {
   const { config } = desired;
+  for (const persona of config.personas) {
+    if ("secretSetNames" in persona) continue;
+    const current = live.personas.find(({ name }) => name === persona.name);
+    if (current !== undefined && current.secretSetIds.length > 1) {
+      const names = live.secretSets.filter(({ secretSetId }) => current.secretSetIds.includes(secretSetId));
+      return {
+        ok: false,
+        detail: legacySetsDetail(
+          current.name,
+          names.map(({ name }) => name),
+        ),
+      };
+    }
+  }
   const problems: string[] = [];
   const rename = "give each one its own name";
   checkUnique(
@@ -554,10 +603,19 @@ export const planOf = (desired: Desired, live: Live): Planned => {
     "list each host once",
   );
   const fileSets = new Set(config.secretSets.map((set) => set.name));
-  for (const persona of config.personas.filter((each) => !fileSets.has(each.secretSetName))) {
-    problems.push(
-      `persona ${JSON.stringify(persona.name)} names secret set ${JSON.stringify(persona.secretSetName)}, which the config does not hold; add it to secretSets or name one that is there`,
+  for (const persona of config.personas) {
+    const names = configSetNames(persona);
+    checkUnique(
+      problems,
+      `in persona ${JSON.stringify(persona.name)} the secret set`,
+      names,
+      "list each secret set once",
     );
+    for (const name of names.filter((name) => !fileSets.has(name))) {
+      problems.push(
+        `persona ${JSON.stringify(persona.name)} names secret set ${JSON.stringify(name)}, which the config does not hold; add it to secretSets or name one that is there`,
+      );
+    }
   }
   const envs = [...new Set(config.secretSets.flatMap((set) => set.secrets.map((secret) => secret.valueFrom.env)))];
   const rewrite = desired.secretEnvs.size > 0;
@@ -577,7 +635,7 @@ export const planOf = (desired: Desired, live: Live): Planned => {
   planSecretSetDeletes(sets, live.secretSets, steps);
   planPins(config.harnessPins, live.pins, steps);
   planHosts(config.hosts, live.hosts, steps, problems);
-  planTriggers(config, live, steps, problems);
+  planTriggers(config, live, steps, problems, now);
   if (problems.length > 0) return { ok: false, problems };
   return { ok: true, steps };
 };

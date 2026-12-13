@@ -7,6 +7,7 @@ import {
 } from "@tumpel/schemas";
 import type { z } from "zod";
 import { sha256Hex, TOKEN_PATTERN } from "./crypto";
+import { newId } from "./id.ts";
 import type { TenantTier } from "./limits.ts";
 import { verifyTurnToken } from "./turn-token.ts";
 
@@ -110,13 +111,13 @@ export const signUp = async (
   tier: TenantTier,
   now: number,
 ): Promise<{ whoami: Whoami; created: boolean }> => {
-  const tenantId = crypto.randomUUID();
+  const tenantId = newId();
   const [, tenant] = await db.batch([
     db
       .prepare(
         "INSERT INTO principals (principal_id, email, created_at, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (email) DO NOTHING",
       )
-      .bind(crypto.randomUUID(), email, now, now),
+      .bind(newId(), email, now, now),
     db
       .prepare(
         `INSERT INTO tenants (tenant_id, name, tier, created_at, updated_at)

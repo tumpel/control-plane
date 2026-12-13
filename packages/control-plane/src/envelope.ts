@@ -30,7 +30,7 @@ const keyBytes = (base64: string | undefined): Uint8Array<ArrayBuffer> => {
   const bytes = base64 === undefined || base64 === "" ? new Uint8Array() : fromBase64(base64);
   if (bytes.byteLength !== KEY_BYTES) {
     throw new Error(
-      "SECRETS_KEK is not 32 bytes of base64; the Worker secret comes from the worker_secrets output of packages/control-plane/infra, which npm run deploy sets",
+      "SECRETS_KEK is not 32 bytes of base64; the Worker secret comes from the worker_secrets output of the tumpel/infra repository",
     );
   }
   return bytes;

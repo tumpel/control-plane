@@ -1,5 +1,7 @@
 export type ConnectorUse = { connector_id: string; name: string; url: string; usable: number };
 
+export const RECALL_CONNECTOR_NAME = "recall";
+
 const USE_SELECT = `SELECT n.connector_id, n.name, COALESCE(s.url, o.url) AS url,
   (d.connector_id IS NULL AND (t.connector_id IS NOT NULL OR g.connector_id IS NOT NULL)) AS usable
   FROM connector_names n

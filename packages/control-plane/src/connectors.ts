@@ -78,6 +78,14 @@ const answered = (written: ConnectorWritten, connectorId: string, name: string):
   if (written.kind === "Written") return json(written.connector);
   if (written.kind === "NameTaken") return nameTaken(name);
   if (written.kind === "Changed") return changed(connectorId);
+  if (written.kind === "RecallAccountConflict") {
+    return problem(409, {
+      code: "RecallAccountConflict",
+      title: "Recall account conflict",
+      detail: "This connector belongs to another recall account",
+      fix: "Add a new connector",
+    });
+  }
   return notFound(connectorId);
 };
 

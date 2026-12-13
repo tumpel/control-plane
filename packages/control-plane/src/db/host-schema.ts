@@ -12,3 +12,9 @@ export const ledger = sqliteTable("ledger", {
   sent: integer("sent").notNull(),
   unacked: text("unacked").notNull(),
 });
+
+export const wake = sqliteTable("wake", {
+  wakeId: integer("wake_id").primaryKey(),
+  wakeGeneration: integer("wake_generation").notNull(),
+  forwardedGeneration: integer("forwarded_generation").notNull(),
+});

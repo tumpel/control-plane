@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
+import { CloseCode } from "@tumpel/schemas";
 import { z } from "zod";
 import type { R2Bucket } from "./harness/runtime.ts";
 import {
@@ -11,37 +12,18 @@ import {
   PackUploadsSchema,
   type Placement,
   parts,
-  type SnapshotRequestSchema,
-  sha256,
   snapshotAsked,
   TENANT_ID,
   tree,
   uploadsChunks,
 } from "./harness/snapshot-chunks.ts";
-import { type Host, UNMETERED, World } from "./harness/world.ts";
+import type { Host, World } from "./harness/world.ts";
 
 const LARGE = 100_000;
 const ROWS_PER_STORED_SNAPSHOT = 20;
-const ROWS_PER_FORK = 21;
+const ROWS_PER_FORK = 32;
 const CONCURRENT_SESSIONS = 4;
 const CONCURRENT_CHUNKS = 20_000;
-const GETS_PER_MANIFEST = 2;
-const LARGEST_RESTORABLE = 500_000;
-const OVER_CAP_ROOT_PLACEMENTS = 700_000;
-
-type ManifestsModule = {
-  MAX_INDEX_BYTES: number;
-  SnapshotManifests: new () => {
-    index(
-      store: R2Bucket,
-      tenantId: string,
-      storageKey: string,
-    ): Promise<
-      | { kind: "Read"; value: { bytes: number; find(digest: string): Placement | undefined } }
-      | { kind: "Gone" | "Unreadable"; detail: string }
-    >;
-  };
-};
 
 const RestoreDownloadsSchema = z.object({
   reply: z.object({ type: z.literal("RestoreDownloads"), packs: z.array(z.object({ packDigest: z.string() })) }),
@@ -61,23 +43,33 @@ const OfferedSnapshotsSchema = z.object({
   snapshots: z.array(z.object({ storageKey: z.string() })),
 });
 
-const storesRoot = (
+const storesRoot = async (
   world: World,
-  storageKey: string,
+  host: Host,
+  request: { snapshotId: string; storageKey: string },
   chunks: Placement[],
-  unknownEntries: object[] = [],
-): Promise<Placement> => putsRoot(world.store, storageKey, chunks, unknownEntries, 0);
+  part: number,
+): Promise<Placement> => {
+  const root = await putsRoot(world.store, request.storageKey, chunks, 0);
+  await host.says({
+    type: "SnapshotPacks",
+    snapshotId: request.snapshotId,
+    part,
+    packs: [{ packDigest: root.packDigest, sizeBytes: root.length }],
+    chunks: [root],
+    reusedPackDigests: [],
+  });
+  return root;
+};
 
 const putsRoot = async (
   store: R2Bucket,
   storageKey: string,
   chunks: Placement[],
-  unknownEntries: object[],
   padding: number,
 ): Promise<Placement> => {
   const json = JSON.stringify({
     entries: [
-      ...unknownEntries,
       {
         kind: "File",
         path: "tree",
@@ -100,27 +92,6 @@ const putsRoot = async (
   return root;
 };
 
-const insertsSnapshot = (
-  world: World,
-  snapshotId: string,
-  request: z.infer<typeof SnapshotRequestSchema>,
-  storageKey: string,
-  sessionId = request.sessionId,
-): void => {
-  world
-    .tenantSql()
-    .exec(
-      "INSERT INTO snapshots (snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key, size_bytes, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, 0, ?, ?)",
-      snapshotId,
-      sessionId,
-      request.boxId,
-      request.turnId,
-      storageKey,
-      Date.now(),
-      Date.now(),
-    );
-};
-
 const storesSnapshot = async (
   world: World,
   host: Host,
@@ -129,9 +100,25 @@ const storesSnapshot = async (
 ): Promise<{ storageKey: string; root: Placement }> => {
   const request = snapshotAsked(host, sessionId);
   await uploadsChunks(world, host, request.snapshotId, chunks);
-  const root = await storesRoot(world, request.storageKey, chunks);
-  await host.says({ type: "SnapshotDone", snapshotId: request.snapshotId, uploadedBytes: chunks.length * CHUNK_BYTES });
+  const root = await storesRoot(world, host, request, chunks, parts(chunks).length + 1);
+  await host.says({
+    type: "SnapshotDone",
+    snapshotId: request.snapshotId,
+    uploadedBytes: chunks.length * CHUNK_BYTES,
+    chunkCount: chunks.length,
+  });
   return { storageKey: request.storageKey, root };
+};
+
+const reusesPacks = async (host: Host, snapshotId: string, chunks: Placement[]): Promise<void> => {
+  await host.says({
+    type: "SnapshotPacks",
+    snapshotId,
+    part: 1,
+    packs: [],
+    chunks: [],
+    reusedPackDigests: [...new Set(chunks.map((chunk) => chunk.packDigest))],
+  });
 };
 
 const rowsOfStoredSnapshot = (chunks: Placement[]): Promise<number> =>
@@ -145,11 +132,8 @@ const rowsOfStoredSnapshot = (chunks: Placement[]): Promise<number> =>
     const written = world.tenantRowsWritten() - before;
 
     await world.call("archiveSession", { tenantId: TENANT_ID, sessionId: session.sessionId, now: Date.now() });
+    await world.tick(0);
     assert.equal(await world.store.get(storageKey), null, "the archive frees the root");
-    const packs = new Set(chunks.map((chunk) => chunk.packDigest));
-    for (const packDigest of packs) {
-      assert.equal(await world.store.get(`${TENANT_ID}/packs/${packDigest}`), null, "no snapshot holds the pack");
-    }
     return written;
   });
 
@@ -182,7 +166,7 @@ const rowsOfFork = (chunks: Placement[]): Promise<number> =>
     return world.tenantRowsWritten() - before;
   });
 
-test("a stored snapshot of 100000 chunks writes the rows of a one-chunk snapshot, and its archive frees every pack", async () => {
+test("a stored snapshot of 100000 chunks writes the rows of a one-chunk snapshot, and its archive frees its root", async () => {
   const large = await rowsOfStoredSnapshot(tree(LARGE));
   const small = await rowsOfStoredSnapshot(tree(1));
   assert.equal(large, small);
@@ -196,7 +180,7 @@ test("a session forked from a prebuild of 100000 chunks writes the rows of a for
   assert.ok(small <= ROWS_PER_FORK, `a fork wrote ${small} rows`);
 });
 
-test("sessions that snapshot at once read each manifest once, however many parts they send", async () => {
+test("sessions that snapshot at once read no object storage for their chunk asks, however many parts they send", async () => {
   await inWorld(async (world, host) => {
     await world.holdsAgentCredentials();
     const sessions: { sessionId: string; chunks: Placement[]; snapshotId: string }[] = [];
@@ -224,145 +208,115 @@ test("sessions that snapshot at once read each manifest once, however many parts
         const answer = ChunksHeldSchema.parse(
           await host.says({ type: "SnapshotChunks", snapshotId: session.snapshotId, part: part + 1, digests }),
         );
-        assert.equal(answer.reply.held.length, digests.length);
+        assert.deepEqual(answer.reply.held, []);
       }
     }
     const gets = world.store.gets - before;
-    assert.ok(
-      gets <= CONCURRENT_SESSIONS * GETS_PER_MANIFEST,
+    assert.equal(
+      gets,
+      0,
       `${CONCURRENT_SESSIONS} sessions sending ${count} parts each read object storage ${gets} times`,
     );
   });
 });
 
-test("a manifest the control plane cannot read is rejected at SnapshotDone, and one stored before keeps every pack it names", async () => {
+test("a failed root get or new pack head closes with StoreFailed, and the same SnapshotDone stores after reconnect", async () => {
   await inWorld(async (world, host) => {
-    const chunks = tree(2_000, "newer host");
-    const unknownEntry = {
-      kind: "Socket",
-      path: "run/agent.sock",
-      mode: 420,
-      uid: 0,
-      gid: 0,
-      mtimeSeconds: 0,
-      mtimeNanos: 0,
-    };
-    const session = await world.startSession({ prompt: "build with a newer host", tags: [] });
-    const offer = host.takeOffer();
-    await host.claims(offer);
-    await host.completes(offer);
-    const request = snapshotAsked(host, session.sessionId);
-    const storedBefore = `${TENANT_ID}/${session.sessionId}/snapshots/stored-before`;
-    const manifestPack = (await storesRoot(world, storedBefore, chunks, [unknownEntry])).packDigest;
-    for (const packDigest of new Set(chunks.map((chunk) => chunk.packDigest))) {
-      await world.store.put(`${TENANT_ID}/packs/${packDigest}`, "pack");
-    }
-    insertsSnapshot(world, "stored-before", request, storedBefore);
-    await uploadsChunks(world, host, request.snapshotId, chunks);
-
-    await storesRoot(world, request.storageKey, chunks, [unknownEntry]);
-    await host.says({
-      type: "SnapshotDone",
-      snapshotId: request.snapshotId,
-      uploadedBytes: chunks.length * CHUNK_BYTES,
-    });
-
-    const { snapshots } = SnapshotsSchema.parse(
-      await world.call("listSnapshots", { tenantId: TENANT_ID, sessionId: session.sessionId }),
-    );
-    const rejected = snapshots.find((snapshot) => snapshot.outcome.state === "Failed");
-    assert.equal(rejected?.outcome.reason, "UploadRejected");
-    assert.match(rejected?.outcome.detail ?? "", /cannot read/);
-    for (const packDigest of new Set([manifestPack, ...chunks.map((chunk) => chunk.packDigest)])) {
-      assert.notEqual(await world.store.get(`${TENANT_ID}/packs/${packDigest}`), null, `pack ${packDigest} is kept`);
-    }
-  });
-});
-
-test("an object storage failure while SnapshotDone reads the root fails only that snapshot, and the next one is stored", async () => {
-  await inWorld(async (world, host) => {
-    const chunks = tree(DIGESTS_PER_PART, "flaky storage");
+    const chunks = tree(1);
     const session = await world.startSession({ prompt: "build while storage fails", tags: [] });
     const offer = host.takeOffer();
     await host.claims(offer);
     await host.completes(offer);
     const request = snapshotAsked(host, session.sessionId);
     await uploadsChunks(world, host, request.snapshotId, chunks);
-    await storesRoot(world, request.storageKey, chunks);
-    world.store.failure = {
-      operation: "get",
-      prefix: request.storageKey,
-      error: new Error("object storage timed out"),
-    };
-    await host.says({
+    await storesRoot(world, host, request, chunks, parts(chunks).length + 1);
+    world.store.failure = { operation: "get", prefix: request.storageKey };
+
+    const seq = host.send({
       type: "SnapshotDone",
       snapshotId: request.snapshotId,
       uploadedBytes: chunks.length * CHUNK_BYTES,
+      chunkCount: chunks.length,
     });
-    world.store.failure = null;
+    await world.settle();
+    assert.equal(host.closure()?.code, CloseCode.StoreFailed);
+    assert.deepEqual(host.unackedSeqs(), [seq]);
 
-    const failed = SnapshotsSchema.parse(
+    const packDigest = chunks[0]?.packDigest ?? "";
+    world.store.failure = { operation: "head", prefix: `${TENANT_ID}/packs/${packDigest}` };
+    const back = await world.reconnect(host);
+    await world.settle();
+    assert.equal(back.closure()?.code, CloseCode.StoreFailed);
+    assert.deepEqual(back.unackedSeqs(), [seq]);
+
+    world.store.failure = null;
+    const stored = await world.reconnect(back);
+    await world.until(
+      "the twice-resent SnapshotDone acked",
+      () => stored.unackedSeqs(),
+      (seqs) => seqs.length === 0,
+    );
+
+    const { snapshots } = SnapshotsSchema.parse(
       await world.call("listSnapshots", { tenantId: TENANT_ID, sessionId: session.sessionId }),
     );
-    assert.equal(failed.snapshots.length, 1);
-    assert.equal(failed.snapshots[0]?.outcome.reason, "UploadRejected");
-    assert.match(failed.snapshots[0]?.outcome.detail ?? "", /object storage timed out/);
-
-    const other = await world.startSession({ prompt: "build after the failure", tags: [] });
-    const next = host.takeOffer();
-    await host.claims(next);
-    await host.completes(next);
-    await storesSnapshot(world, host, other.sessionId, chunks);
-    const stored = SnapshotsSchema.parse(
-      await world.call("listSnapshots", { tenantId: TENANT_ID, sessionId: other.sessionId }),
+    assert.deepEqual(
+      snapshots.map((snapshot) => snapshot.outcome.state),
+      ["Stored"],
     );
-    assert.ok(stored.snapshots.some((snapshot) => snapshot.outcome.state === "Stored"));
   });
 });
 
-test("a snapshot that reuses a pack another session's archive frees while it is in flight is rejected, naming the pack", async () => {
+test("a failed pack head closes the channel with StoreFailed, and the resent SnapshotPacks lets the snapshot store", async () => {
   await inWorld(async (world, host) => {
-    const shared = tree(DIGESTS_PER_PART, "shared");
-    const sharedPack = shared[0]?.packDigest ?? "";
-    const first = await world.startSession({ prompt: "build the shared tree", tags: [] });
-    const firstOffer = host.takeOffer();
-    await host.claims(firstOffer);
-    await host.completes(firstOffer);
-    await storesSnapshot(world, host, first.sessionId, shared);
-    await world.passes(2 * 60_000);
+    const chunks = tree(1);
+    const packDigest = chunks[0]?.packDigest ?? "";
+    await world.holdsAgentCredentials();
+    const session = await world.startSession({ prompt: "build the tree", tags: [] });
+    const offer = host.takeOffer();
+    await host.claims(offer);
+    await host.completes(offer);
+    await storesSnapshot(world, host, session.sessionId, chunks);
 
-    const second = await world.startSession({ prompt: "build on the shared tree", tags: [] });
-    const secondOffer = host.takeOffer();
-    await host.claims(secondOffer);
-    await host.completes(secondOffer);
-    const request = snapshotAsked(host, second.sessionId);
-    const reused = PackUploadsSchema.parse(
-      await host.says({
-        type: "SnapshotPacks",
-        snapshotId: request.snapshotId,
-        part: 1,
-        packs: [{ packDigest: sharedPack, sizeBytes: shared.length * CHUNK_BYTES }],
-        chunks: shared,
-      }),
-    );
-    assert.deepEqual(reused.reply.uploads, [], "the first session's live snapshot names the pack");
+    await world.sendTurn(session.sessionId, "reuse the tree");
+    const next = host.takeOffer();
+    await host.claims(next);
+    await host.completes(next);
+    const request = snapshotAsked(host, session.sessionId);
+    world.store.failure = { operation: "head", prefix: `${TENANT_ID}/packs/${packDigest}` };
 
-    await world.call("archiveSession", { tenantId: TENANT_ID, sessionId: first.sessionId, now: Date.now() });
-    assert.equal(await world.store.get(`${TENANT_ID}/packs/${sharedPack}`), null, "the archive freed the pack");
-    await storesRoot(world, request.storageKey, shared);
-    await host.says({
+    const seq = host.send({
+      type: "SnapshotPacks",
+      snapshotId: request.snapshotId,
+      part: 1,
+      packs: [],
+      chunks: [],
+      reusedPackDigests: [packDigest],
+    });
+    await world.settle();
+    assert.equal(host.closure()?.code, CloseCode.StoreFailed);
+    assert.deepEqual(host.unackedSeqs(), [seq]);
+
+    world.store.failure = null;
+    const back = await world.reconnect(host);
+    const reply = await back.next("SnapshotPackUploads");
+    assert.equal(reply.snapshotId, request.snapshotId);
+    assert.equal(reply.part, 1);
+    await storesRoot(world, back, request, chunks, 2);
+    await back.says({
       type: "SnapshotDone",
       snapshotId: request.snapshotId,
-      uploadedBytes: shared.length * CHUNK_BYTES,
+      uploadedBytes: 0,
+      chunkCount: chunks.length,
     });
 
     const { snapshots } = SnapshotsSchema.parse(
-      await world.call("listSnapshots", { tenantId: TENANT_ID, sessionId: second.sessionId }),
+      await world.call("listSnapshots", { tenantId: TENANT_ID, sessionId: session.sessionId }),
     );
-    assert.equal(snapshots.length, 1);
-    assert.equal(snapshots[0]?.outcome.state, "Failed");
-    assert.equal(snapshots[0]?.outcome.reason, "UploadRejected");
-    assert.match(snapshots[0]?.outcome.detail ?? "", new RegExp(sharedPack));
+    assert.deepEqual(
+      snapshots.map((snapshot) => snapshot.outcome.state),
+      ["Stored"],
+    );
   });
 });
 
@@ -383,8 +337,14 @@ test("a snapshot that reuses packs an unstored snapshot of the session uploaded 
     await host.claims(next);
     await host.completes(next);
     const request = snapshotAsked(host, session.sessionId);
-    await storesRoot(world, request.storageKey, chunks);
-    await host.says({ type: "SnapshotDone", snapshotId: request.snapshotId, uploadedBytes: 0 });
+    await reusesPacks(host, request.snapshotId, chunks);
+    await storesRoot(world, host, request, chunks, 2);
+    await host.says({
+      type: "SnapshotDone",
+      snapshotId: request.snapshotId,
+      uploadedBytes: 0,
+      chunkCount: chunks.length,
+    });
 
     const { snapshots } = SnapshotsSchema.parse(
       await world.call("listSnapshots", { tenantId: TENANT_ID, sessionId: session.sessionId }),
@@ -416,57 +376,118 @@ test("a snapshot that reuses a pack an unstored snapshot was granted but never p
     await host.claims(next);
     await host.completes(next);
     const request = snapshotAsked(host, session.sessionId);
-    await storesRoot(world, request.storageKey, chunks);
-    await host.says({ type: "SnapshotDone", snapshotId: request.snapshotId, uploadedBytes: 0 });
+    await reusesPacks(host, request.snapshotId, chunks);
+    await storesRoot(world, host, request, chunks, 2);
+    await host.says({
+      type: "SnapshotDone",
+      snapshotId: request.snapshotId,
+      uploadedBytes: 0,
+      chunkCount: chunks.length,
+    });
 
     const { snapshots } = SnapshotsSchema.parse(
       await world.call("listSnapshots", { tenantId: TENANT_ID, sessionId: session.sessionId }),
     );
-    assert.match(JSON.stringify(snapshots.at(-1)?.outcome), new RegExp(`reuses pack ${packDigest}`));
+    assert.match(JSON.stringify(snapshots.at(-1)?.outcome), new RegExp(`names pack ${packDigest}`));
   });
 });
 
-test("a manifest of 500000 chunks loads into an index within the memory the control plane holds", async () => {
-  const world = await World.open({ limits: UNMETERED });
-  try {
-    const chunks = tree(LARGEST_RESTORABLE, "largest");
-    const storageKey = `${TENANT_ID}/session/snapshots/largest`;
-    await putsRoot(world.store, storageKey, chunks, [], 0);
-    const { MAX_INDEX_BYTES, SnapshotManifests }: ManifestsModule = await import(
-      new URL("../../src/snapshot-manifests.ts", import.meta.url).href
-    );
-    const read = await new SnapshotManifests().index(world.store, TENANT_ID, storageKey);
-    assert.equal(read.kind, "Read", read.kind === "Read" ? "" : read.detail);
-    if (read.kind !== "Read") return;
-    assert.ok(read.value.bytes <= MAX_INDEX_BYTES, `the index takes ${read.value.bytes} bytes`);
-    const last = chunks.at(-1);
-    assert.deepEqual(last === undefined ? undefined : { ...read.value.find(last.digest) }, last);
-  } finally {
-    await world.close();
-  }
-});
-
-test("a snapshot root whose own placements would pass the index cap is rejected at SnapshotDone", async () => {
+test("a snapshot whose root places its manifest in a pack no part named is not stored, naming the pack", async () => {
   await inWorld(async (world, host) => {
-    const session = await world.startSession({ prompt: "build a root of one-byte chunks", tags: [] });
+    const chunks = tree(DIGESTS_PER_PART, "unnamed manifest");
+    const session = await world.startSession({ prompt: "build without naming the manifest pack", tags: [] });
     const offer = host.takeOffer();
     await host.claims(offer);
     await host.completes(offer);
     const request = snapshotAsked(host, session.sessionId);
-    const packDigest = sha256("one-byte pack");
-    const manifest = Array.from({ length: OVER_CAP_ROOT_PLACEMENTS }, (_, at) => ({
-      digest: sha256("one-byte chunk"),
-      packDigest,
-      offset: at,
-      length: 1,
-    }));
-    await world.store.put(request.storageKey, JSON.stringify({ manifest }));
-    await host.says({ type: "SnapshotDone", snapshotId: request.snapshotId, uploadedBytes: OVER_CAP_ROOT_PLACEMENTS });
+    await uploadsChunks(world, host, request.snapshotId, chunks);
+    const root = await putsRoot(world.store, request.storageKey, chunks, 0);
+    await host.says({
+      type: "SnapshotDone",
+      snapshotId: request.snapshotId,
+      uploadedBytes: chunks.length * CHUNK_BYTES,
+      chunkCount: chunks.length,
+    });
 
     const { snapshots } = SnapshotsSchema.parse(
       await world.call("listSnapshots", { tenantId: TENANT_ID, sessionId: session.sessionId }),
     );
     assert.equal(snapshots[0]?.outcome.state, "Failed");
-    assert.match(snapshots[0]?.outcome.detail ?? "", /chunk index would take/);
+    assert.equal(snapshots[0]?.outcome.reason, "UploadRejected");
+    assert.match(
+      snapshots[0]?.outcome.detail ?? "",
+      new RegExp(`places its manifest in pack ${root.packDigest}, which no SnapshotPacks part named`),
+    );
+    assert.equal(await world.store.get(`${request.storageKey}.packs`), null);
+  });
+});
+
+test("SnapshotDone stores a snapshot and lists its 5 data packs and manifest pack without getting any pack", async () => {
+  await inWorld(async (world, host) => {
+    const base = tree(2 * DIGESTS_PER_PART, "base");
+    const fresh = tree(3 * DIGESTS_PER_PART, "fresh");
+    const reused = [...new Set(base.map((chunk) => chunk.packDigest))];
+    const written = [...new Set(fresh.map((chunk) => chunk.packDigest))];
+    await world.holdsAgentCredentials();
+    const session = await world.startSession({ prompt: "build the base", tags: [] });
+    const offer = host.takeOffer();
+    await host.claims(offer);
+    await host.completes(offer);
+    await storesSnapshot(world, host, session.sessionId, base);
+
+    await world.sendTurn(session.sessionId, "add to the base");
+    const next = host.takeOffer();
+    await host.claims(next);
+    await host.completes(next);
+    const request = snapshotAsked(host, session.sessionId);
+    for (const [at, part] of parts(fresh).entries()) {
+      const answer = PackUploadsSchema.parse(
+        await host.says({
+          type: "SnapshotPacks",
+          snapshotId: request.snapshotId,
+          part: at + 1,
+          packs: [{ packDigest: part[0]?.packDigest ?? "", sizeBytes: part.length * CHUNK_BYTES }],
+          chunks: part,
+          reusedPackDigests: at === 0 ? reused : [],
+        }),
+      );
+      for (const upload of answer.reply.uploads)
+        await world.store.put(`${TENANT_ID}/packs/${upload.packDigest}`, "pack");
+    }
+    const root = await storesRoot(world, host, request, [...base, ...fresh], parts(fresh).length + 1);
+    world.store.failure = {
+      operation: "get",
+      prefix: `${TENANT_ID}/packs/`,
+    };
+    await host.says({
+      type: "SnapshotDone",
+      snapshotId: request.snapshotId,
+      uploadedBytes: fresh.length * CHUNK_BYTES,
+      chunkCount: base.length + fresh.length,
+    });
+    world.store.failure = null;
+
+    const { snapshots } = SnapshotsSchema.parse(
+      await world.call("listSnapshots", { tenantId: TENANT_ID, sessionId: session.sessionId }),
+    );
+    assert.deepEqual(
+      snapshots.map((snapshot) => snapshot.outcome.state),
+      ["Stored"],
+    );
+    const listed = await world.store.get(`${request.storageKey}.packs`);
+    assert.deepEqual(
+      z
+        .array(z.string())
+        .parse(JSON.parse((await listed?.text()) ?? "[]"))
+        .sort(),
+      [...reused, ...written, root.packDigest].sort(),
+    );
+    for (const packDigest of reused) {
+      assert.notEqual(
+        await world.store.get(`${TENANT_ID}/packs/${packDigest}`),
+        null,
+        `reused pack ${packDigest} is kept`,
+      );
+    }
   });
 });

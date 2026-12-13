@@ -1,12 +1,21 @@
 import assert from "node:assert/strict";
-import { createHash, generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { register } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { mock } from "node:test";
+import { fileURLToPath } from "node:url";
+import { serialize, setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import {
+  type BoxRetentionSchema,
   DeviceAuthorizationSchema,
   DeviceTokenSchema,
-  HostRecordSchema,
+  EnrolledHostSchema,
   MintedEnrolmentTokenSchema,
+  type RecordStartRefusalInputSchema,
   SessionSchema,
   StartedSessionSchema,
   SubscriptionSchema,
@@ -17,37 +26,89 @@ import {
 } from "@tumpel/schemas";
 import { Agent, setGlobalDispatcher } from "undici";
 import { z } from "zod";
+import type { StoredControlMessage } from "../../../src/channel/protocol.ts";
 import { CLAUDE_CODE_VERSION } from "../../../src/harness-catalog.ts";
+import { newId } from "../../../src/id.ts";
+import type { TenantRequest } from "../../../src/tenant-api.ts";
 import { CLAUDE_CODE_AMD64_RELEASE } from "../../release-fixture.ts";
 import { TEST_SETTINGS } from "../../timing.ts";
+
+type BoxRetention = z.infer<typeof BoxRetentionSchema>;
+
 import { ACCESS_AUDIENCE, AccessStub } from "./access.ts";
 import { GitHubStub, installApp } from "./github.ts";
 import {
   D1Database,
   flight,
-  ioClock,
   migratedDatabase,
   type Namespace,
   R2Bucket,
   RateLimiter,
   Runtime,
-  type SqlStorage,
+  type ServerSocket,
   type Storage,
+  type StorageCopy,
 } from "./runtime.ts";
 import { type RequestInit, request, ScenarioServer, settle } from "./server.ts";
 import { hostKey, Supervisor, type SupervisorOptions, until } from "./supervisor.ts";
+
+type SqlStorage = import("@cloudflare/workers-types/index.ts").SqlStorage;
 
 export type { TurnOffer } from "./supervisor.ts";
 
 register("./hooks.mjs", import.meta.url);
 
 const SOURCE = new URL("../../../src/", import.meta.url);
+const BUDGET_CHILD = fileURLToPath(new URL("./budget-child.ts", import.meta.url));
+const WORST_CI_CHILD_MS = 40.7;
+export const COLD_CHILD_BUDGET_MS = Math.ceil((WORST_CI_CHILD_MS * 1.25) / 5) * 5;
+
+setFlagsFromString("--expose-gc");
+const gc = runInNewContext("gc") as (options: { type: "minor" }) => void;
+const collectYoungGarbage = (): void => gc({ type: "minor" });
+
+const cpuMs = (): number => {
+  const { user, system } = process.cpuUsage();
+  return (user + system) / 1000;
+};
+
+export type BudgetCase =
+  | { kind: "Operation"; operation: string; input: unknown }
+  | { kind: "CleanupStep"; step: number };
+
+export type Seeded = {
+  now: number;
+  tenantId: string;
+  tenant: StorageCopy;
+  store: ReturnType<R2Bucket["copy"]>;
+  db: string;
+  vars: Record<string, unknown>;
+};
 const MIGRATIONS = new URL("../../../migrations/", import.meta.url);
 
 type DurableObjectClass = new (ctx: never, env: never) => object;
 type TenantApi = { call(operation: string, input: unknown): Promise<unknown> };
 type HostRecord = { hostId: string };
-type Worker = { fetch(request: Request, env: unknown): Promise<Response> };
+type HostChannel = {
+  send(message: StoredControlMessage): Promise<unknown>;
+  releasePublished(releaseVersion: string): void;
+  raiseWake(): void;
+};
+type Worker = {
+  fetch(request: Request, env: unknown): Promise<Response>;
+  queue(batch: { queue: string; messages: QueueMessage[] }, env: unknown): Promise<void>;
+};
+type QueueMessage = {
+  id: string;
+  timestamp: Date;
+  body: unknown;
+  attempts: number;
+  ack(): void;
+  retry(options?: { delaySeconds?: number }): void;
+};
+export type DeletionSend = { body: unknown; sentAt: number };
+export type DeletionDelivery = { body: unknown; outcome: "Acked" | { retryDelaySeconds: number | undefined } };
+const SESSION_ARCHIVE_QUEUE = "tumpel-session-archive-scenario";
 type Tier = "Free" | "Configured";
 type Limit = { measure: string; window: string; limit: number };
 export type ScenarioLimits = {
@@ -91,11 +152,13 @@ const VAPID_PUBLIC_KEY = Buffer.concat([
   Buffer.from(VAPID_JWK.y ?? "", "base64url"),
 ]).toString("base64url");
 
-type TenantOperations = Record<string, (input: never) => unknown>;
+type TenantOperations = Record<string, (input: never) => unknown> & {
+  recordStartRefusal(input: z.infer<typeof RecordStartRefusalInputSchema>): unknown;
+};
 const REPOSITORY = "https://github.com/acme/app";
 
 export const SETTINGS = TEST_SETTINGS;
-export const BUDGETS = { memoryBudgetMib: 30000, memoryHeldMib: 0, diskBudgetMib: 1_000_000, diskHeldMib: 0 };
+export const BUDGETS = { memoryBudgetMib: 30000, memoryHeldMib: 0, diskBudgetMib: 10_000_000, diskHeldMib: 0 };
 
 export const LIMITS: ScenarioLimits = {
   defaultTier: "Configured",
@@ -128,11 +191,16 @@ export class World {
   readonly releases = new R2Bucket();
   readonly db = new D1Database(migratedDatabase(MIGRATIONS));
   private readonly hosts = new Map<string, Supervisor>();
+  private readonly seedDirectories: string[] = [];
   private readonly dispatcher = new Agent();
   readonly dataPoints: { blobs?: string[]; doubles?: number[]; indexes?: string[] }[] = [];
+  readonly deletionSends: DeletionSend[] = [];
+  readonly deletionDeliveries: DeletionDelivery[] = [];
+  private delivered = 0;
+  private deletionSendFailures = 0;
   private api!: TenantApi;
   private tenants!: Namespace<object>;
-  private hostChannels!: Namespace<object>;
+  private hostChannels!: Namespace<HostChannel>;
   private server!: ScenarioServer;
   github!: GitHubStub;
   access!: AccessStub;
@@ -188,13 +256,23 @@ export class World {
       DB: this.db,
       STORE: this.store,
       RELEASES: this.releases,
+      SESSION_ARCHIVE: {
+        sendBatch: async (messages: { body: unknown }[]) => {
+          if (this.deletionSendFailures > 0) {
+            this.deletionSendFailures -= 1;
+            throw new Error("the snapshot deletion queue is unavailable");
+          }
+          for (const { body } of messages) this.deletionSends.push({ body, sentAt: Date.now() });
+        },
+      },
+      SESSION_ARCHIVE_QUEUE,
       HOST: this.runtime.namespace(HostChannel, () => env),
       EVENTS: this.runtime.namespace(EventChannel, () => env),
-      WEBHOOKS:
-        options.webhookSenders === "Running" ? this.runtime.namespace(WebhookSender, () => env, true) : unreachable(),
+      WEBHOOKS: options.webhookSenders === "Running" ? this.runtime.namespace(WebhookSender, () => env) : unreachable(),
       TENANT_METRICS: this.runtime.namespace(TenantMetrics, () => env),
       METRICS: { writeDataPoint: (point: World["dataPoints"][number]) => this.dataPoints.push(point) },
       METRICS_DATASET: "tumpel_metrics_scenario",
+      OPENROUTER_ORIGIN: "https://openrouter.scenario.test",
       TUMPEL_SETTINGS: SETTINGS,
       SECRETS_KEK: Buffer.alloc(32, 7).toString("base64"),
       R2_BUCKET_NAME: "store",
@@ -222,7 +300,7 @@ export class World {
       ...options.vars,
     };
     this.tenants = this.runtime.namespace(Tenant, () => env);
-    this.hostChannels = env.HOST as Namespace<object>;
+    this.hostChannels = env.HOST as Namespace<HostChannel>;
     env.TENANT = this.tenants;
     this.env = env;
     this.server = await ScenarioServer.listen((incoming) => this.worker.fetch(incoming, this.env));
@@ -260,7 +338,7 @@ export class World {
     );
     this.db.sql.exec(
       "INSERT INTO devices (device_id, token_sha256, tenant_id, principal_id, name, created_at, last_used_at) VALUES (?, ?, ?, ?, 'scenario', ?, ?)",
-      randomUUID(),
+      newId(),
       createHash("sha256").update(token).digest("hex"),
       tenantId,
       principalId,
@@ -344,8 +422,42 @@ export class World {
     await settle(this.runtime);
   }
 
+  failNextDeletionSend(): void {
+    this.deletionSendFailures += 1;
+  }
+
   async tick(ms: number): Promise<void> {
     mock.timers.tick(ms);
+    await this.settle();
+    for (const { object, ctx } of this.hostChannels.instances.values()) {
+      const at = ctx.storage.alarmAt;
+      if (at === null || at > Date.now()) continue;
+      ctx.storage.alarmAt = null;
+      await ctx.unblocked();
+      await (object as unknown as { alarm(): Promise<void> }).alarm();
+      await this.settle();
+    }
+    await this.deliverDeletions();
+  }
+
+  private async deliverDeletions(): Promise<void> {
+    const due = this.deletionSends.slice(this.delivered);
+    if (due.length === 0) return;
+    this.delivered += due.length;
+    const messages = due.map(({ body }): QueueMessage => {
+      const deliver = (outcome: DeletionDelivery["outcome"]): void => {
+        this.deletionDeliveries.push({ body, outcome });
+      };
+      return {
+        id: newId(),
+        timestamp: new Date(),
+        body,
+        attempts: 1,
+        ack: () => deliver("Acked"),
+        retry: (options) => deliver({ retryDelaySeconds: options?.delaySeconds }),
+      };
+    });
+    await this.worker.queue({ queue: SESSION_ARCHIVE_QUEUE, messages }, this.env);
     await this.settle();
   }
 
@@ -355,6 +467,10 @@ export class World {
 
   private storageOf(member: Member): Storage {
     return this.tenantStorage(member.tenantId);
+  }
+
+  holdTenantCall(operation: string): ReturnType<Namespace<object>["hold"]> {
+    return this.tenants.hold(operation);
   }
 
   tenantStorage(tenantId: string): Storage {
@@ -371,6 +487,46 @@ export class World {
 
   hostRows(hostId: string): number {
     return this.hostStorage(hostId).sql.rowsWritten;
+  }
+
+  hostChannel(hostId: string): HostChannel {
+    const held = this.hostChannels.instances.get(hostId);
+    if (held === undefined) throw new Error(`host ${hostId} has no channel Durable Object yet`);
+    return held.object;
+  }
+
+  hostChannelSockets(hostId: string): ServerSocket[] {
+    const held = this.hostChannels.instances.get(hostId);
+    if (held === undefined) throw new Error(`host ${hostId} has no channel Durable Object yet`);
+    return held.ctx.getWebSockets();
+  }
+
+  restartHostChannel(hostId: string): Promise<unknown> {
+    return this.hostChannels.restart(hostId);
+  }
+
+  eventChannelSockets(): ServerSocket[] {
+    const channel = this.eventChannels().instances.get(this.owner.tenantId);
+    return channel?.ctx.getWebSockets() ?? [];
+  }
+
+  eventChannels(): Namespace<object> {
+    return this.env.EVENTS as Namespace<object>;
+  }
+
+  tenantSockets(): ServerSocket[] {
+    return this.tenants.instance(this.owner.tenantId).ctx.getWebSockets();
+  }
+
+  hibernateTenant(): void {
+    this.tenants.hibernate(this.owner.tenantId);
+  }
+
+  tenantRpc(): {
+    handle(request: TenantRequest): Promise<unknown>;
+    handleForTenant(request: TenantRequest, writes: number): Promise<unknown>;
+  } {
+    return this.tenants.instance(this.owner.tenantId).object as ReturnType<World["tenantRpc"]>;
   }
 
   hibernateHostChannel(hostId: string): void {
@@ -411,6 +567,7 @@ export class World {
     member: Member,
     name: string,
     key = hostKey(),
+    architecture: "Amd64" | "Arm64" = "Amd64",
   ): Promise<{ hostId: string; key: ReturnType<typeof hostKey> }> {
     const minted = await this.fetch(member, "POST", "/v1/enrolment-tokens", JSON.stringify({ expiresInSeconds: 600 }));
     if (minted.status !== 200)
@@ -422,7 +579,7 @@ export class World {
       body: JSON.stringify({
         enrolmentToken: token,
         name,
-        architecture: "Amd64",
+        architecture,
         cpuCount: 8,
         memoryBytes: 32 * 1024 ** 3,
         publicKey: key.publicKey,
@@ -430,7 +587,7 @@ export class World {
       }),
     });
     if (enrolled.status !== 200) throw new Error(`enrolling answered ${enrolled.status}: ${await enrolled.text()}`);
-    return { hostId: HostRecordSchema.parse(await enrolled.json()).hostId, key };
+    return { hostId: EnrolledHostSchema.parse(await enrolled.json()).hostId, key };
   }
 
   async connect(
@@ -458,8 +615,9 @@ export class World {
     member: Member,
     name: string,
     options: Partial<Omit<SupervisorOptions, "store">> = {},
+    architecture: "Amd64" | "Arm64" = "Amd64",
   ): Promise<Supervisor> {
-    const { hostId, key } = await this.enrol(member, name);
+    const { hostId, key } = await this.enrol(member, name, hostKey(), architecture);
     const supervisor = await this.connect(hostId, key, options);
     await this.until(
       `host ${hostId} reporting to its tenant`,
@@ -473,23 +631,111 @@ export class World {
     return supervisor;
   }
 
-  async computeMs(operation: string, input: unknown): Promise<number> {
-    const spent = ioClock.spentMs;
-    const started = performance.now();
-    await this.api.call(operation, input).catch((error: unknown) => {
-      if (error instanceof Error && /as invalid:/.test(error.message)) throw error;
-    });
-    const elapsed = performance.now() - started - (ioClock.spentMs - spent);
+  private async coldMs<T>(step: () => Promise<T>): Promise<{ result: T; ms: number }> {
+    collectYoungGarbage();
+    const started = cpuMs();
+    const result = await step();
+    const ms = cpuMs() - started;
     await this.runtime.settle();
-    return elapsed;
+    return { result, ms };
+  }
+
+  computeMs(operation: string, input: unknown): Promise<{ result: unknown; ms: number }> {
+    return this.coldMs(() => this.api.call(operation, input));
+  }
+
+  async seeded(): Promise<string> {
+    await this.runtime.settle();
+    const vars = Object.fromEntries(
+      Object.entries(this.env).filter(
+        ([name, value]) => typeof value === "string" || name === "TUMPEL_SETTINGS" || name === "TUMPEL_LIMITS",
+      ),
+    );
+    const directory = mkdtempSync(join(tmpdir(), "budget-"));
+    this.seedDirectories.push(directory);
+    const db = join(directory, "central.sqlite");
+    this.db.sql.db.exec(`VACUUM INTO '${db}'`);
+    const seeded: Seeded = {
+      now: Date.now(),
+      tenantId: TENANT_ID,
+      tenant: this.tenantStorage(TENANT_ID).copy(join(directory, "tenant.sqlite")),
+      store: this.store.copy(),
+      db,
+      vars,
+    };
+    const path = join(directory, "seeded.bin");
+    writeFileSync(path, serialize(seeded));
+    return path;
+  }
+
+  childRun(seeded: string, budgetCase: BudgetCase): { ms: number | null; result?: unknown } {
+    const output = execFileSync(
+      process.execPath,
+      ["--single-threaded", BUDGET_CHILD, seeded, JSON.stringify(budgetCase)],
+      {
+        encoding: "utf8",
+        maxBuffer: 64 * 1024 * 1024,
+      },
+    );
+    return z
+      .object({ ms: z.number().nullable(), result: z.unknown().optional() })
+      .parse(JSON.parse(output.trim().split("\n").at(-1) ?? ""));
+  }
+
+  childCleanupStepMs(seeded: string, step: number): number | null {
+    return this.childRun(seeded, { kind: "CleanupStep", step }).ms;
+  }
+
+  childCleanupSteps(seeded: string): number[] {
+    const steps: number[] = [];
+    for (let ms = this.childCleanupStepMs(seeded, 1); ms !== null; ) {
+      steps.push(ms);
+      ms = this.childCleanupStepMs(seeded, steps.length + 1);
+    }
+    return steps;
+  }
+
+  private async dueAlarm(tenantId: string): Promise<(() => Promise<void>) | null> {
+    const { object, ctx } = this.tenants.instance(tenantId);
+    const at = ctx.storage.alarmAt;
+    if (at === null || at > Date.now()) return null;
+    ctx.storage.alarmAt = null;
+    await ctx.unblocked();
+    return () => (object as unknown as { alarm(): Promise<void> }).alarm();
+  }
+
+  async alarmFire(tenantId: string = TENANT_ID): Promise<boolean> {
+    const alarm = await this.dueAlarm(tenantId);
+    if (alarm === null) return false;
+    await alarm();
+    return true;
+  }
+
+  async alarmStep(tenantId: string = TENANT_ID): Promise<boolean> {
+    const fired = await this.alarmFire(tenantId);
+    if (fired) await this.runtime.settle();
+    return fired;
+  }
+
+  async alarmStepMs(tenantId: string = TENANT_ID): Promise<number | null> {
+    const alarm = await this.dueAlarm(tenantId);
+    return alarm === null ? null : (await this.coldMs(alarm)).ms;
   }
 
   hostOnline(name: string): Promise<Host> {
     return this.online(this.owner, name);
   }
 
+  async hostRecords(): Promise<HostRecord[]> {
+    const listHostRecords = await imported<(env: unknown, tenantId: string) => Promise<HostRecord[]>>(
+      "hosts.ts",
+      "listHostRecords",
+    );
+    return listHostRecords(this.env, TENANT_ID);
+  }
+
   async restartTenant(tenantId: string = TENANT_ID): Promise<void> {
-    this.tenants.restart(tenantId);
+    void this.tenants.restart(tenantId);
     await this.runtime.settle();
   }
 
@@ -519,6 +765,7 @@ export class World {
     for (const member of members) {
       await this.call("setSecretMember", {
         tenantId: TENANT_ID,
+        caller: { kind: "Person", principalId: PRINCIPAL_ID },
         secretSetId: persona.secretSetId,
         member,
         githubUser: member.kind === "Variable" ? { githubUserId: 1, login: "scenario" } : null,
@@ -534,7 +781,7 @@ export class World {
     );
     await installApp(this.db, TENANT_ID, "acme");
     const personaId = await this.defaultPersona();
-    const prebuildId = randomUUID();
+    const prebuildId = newId();
     const [base] = CLAUDE_CODE_AMD64_RELEASE.bases;
     if (base === undefined) throw new Error("the release fixture carries no base image");
     await this.call("startHostPrebuild", {
@@ -567,14 +814,14 @@ export class World {
     });
   }
 
-  async startSession(start: { prompt: string; tags: string[] }): Promise<Session> {
+  async startSession(start: { prompt: string; tags: string[]; boxRetention?: BoxRetention }): Promise<Session> {
     const answer = z
       .object({ started: z.object({ kind: z.literal("Started"), started: StartedSessionSchema }) })
       .parse(await this.tryStartSession(start));
     return answer.started.started.session;
   }
 
-  async tryStartSession(start: { prompt: string; tags: string[] }): Promise<unknown> {
+  async tryStartSession(start: { prompt: string; tags: string[]; boxRetention?: BoxRetention }): Promise<unknown> {
     const listHosts = await imported<(env: unknown, tenantId: string) => Promise<HostRecord[]>>(
       "hosts.ts",
       "listHostRecords",
@@ -595,14 +842,14 @@ export class World {
           repository: REPOSITORY,
           model: "opus",
           prompt: start.prompt,
-          boxRetention: "Auto",
+          boxRetention: start.boxRetention ?? "Auto",
           tags: start.tags,
         },
       },
     });
   }
 
-  async sendTurn(sessionId: string, prompt: string): Promise<{ turnId: string }> {
+  async sendTurn(sessionId: string, prompt: string, goal?: string): Promise<{ turnId: string }> {
     const listHosts = await imported<(env: unknown, tenantId: string) => Promise<HostRecord[]>>(
       "hosts.ts",
       "listHostRecords",
@@ -611,7 +858,8 @@ export class World {
       await this.call("sendTurn", {
         tenantId: TENANT_ID,
         sessionId,
-        send: { prompt },
+        send: goal === undefined ? { prompt } : { prompt, goal },
+        caller: { kind: "Person", principalId: PRINCIPAL_ID },
         hosts: await listHosts(this.env, TENANT_ID),
         now: Date.now(),
       }),
@@ -661,8 +909,12 @@ export class World {
     return this.tenants.instance(TENANT_ID).object as TenantSteps;
   }
 
+  tenantMetrics(): { record(batch: unknown): void } {
+    return (this.env.TENANT_METRICS as Namespace<{ record(batch: unknown): void }>).instance(TENANT_ID).object;
+  }
+
   tenantSql(): SqlStorage {
-    return this.tenants.instance(TENANT_ID).ctx.storage.sql;
+    return this.tenants.instance(TENANT_ID).ctx.storage.sql as unknown as SqlStorage;
   }
 
   async transcript(
@@ -705,6 +957,7 @@ export class World {
     const faults = flight.faults;
     flight.reset();
     this.runtime.close();
+    for (const directory of this.seedDirectories) rmSync(directory, { recursive: true });
     assert.deepEqual(faults, [], "a Durable Object or the Worker threw during the scenario");
   }
 }

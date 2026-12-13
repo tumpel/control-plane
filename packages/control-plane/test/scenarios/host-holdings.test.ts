@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ChannelProtocol, ClaudeSetupSchema, HostSchema, SecretSetSchema } from "@tumpel/schemas";
+import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
+import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { type Host, SETTINGS, TENANT_ID, type TurnOffer, World } from "./harness/world.ts";
 
 const GRACE_MS = SETTINGS.heartbeatDeadlineSeconds * 1000;
@@ -55,18 +57,161 @@ test("a heartbeat that leaves out a finished turn whose snapshot is still in fli
   assert.equal((await world.turn(offer.turnId)).state, "Completed");
 });
 
-test("an offered turn survives one heartbeat that does not name it and fails HostDropped on the second", async (t) => {
+test("an offered turn survives one heartbeat that does not name it and is requeued and placed on a new box after the second", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await quietHost(world);
   await world.startSession({ prompt: "wait for the claim", tags: [] });
+  const lost = host.takeOffer();
+  await host.beats();
+
+  await host.beats({ heldTurnIds: [], heldSessionIds: [] });
+  assert.equal((await world.turn(lost.turnId)).state, "Offered");
+  assert.equal(host.holds("TurnOffer"), false);
+
+  await host.beats({ heldTurnIds: [], heldSessionIds: [] });
+  const again = host.takeOffer();
+  assert.deepEqual([again.sessionId, again.turnId], [lost.sessionId, lost.turnId]);
+  assert.notEqual(again.boxId, lost.boxId);
+  await host.claims(again);
+  assert.equal((await world.turn(lost.turnId)).state, "Running");
+});
+
+test("a follow-up to an Idle session that two heartbeats leave out is offered again on the same warm box and runs", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await quietHost(world);
+  const session = await world.startSession({ prompt: "start work", tags: [] });
+  const first = host.takeOffer();
+  await host.claims(first);
+  await host.finishes(first);
+  assert.equal((await world.session(session.sessionId)).state, "Idle");
+  await world.sendTurn(session.sessionId, "continue on the warm box");
+  const lost = host.takeOffer();
+  assert.equal(lost.boxId, first.boxId);
+
+  await host.beats({ heldTurnIds: [], heldSessionIds: [session.sessionId] });
+  await host.beats({ heldTurnIds: [], heldSessionIds: [session.sessionId] });
+  assert.equal(host.holds("BoxDiscard"), false);
+  const again = host.takeOffer();
+  assert.deepEqual([again.turnId, again.boxId], [lost.turnId, first.boxId]);
+  await host.claims(again);
+  assert.equal((await world.turn(lost.turnId)).state, "Running");
+});
+
+test("a turn placed on a new box that two heartbeats leave out goes back to Stopped though the host still names its session", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await quietHost(world);
+  const session = await world.startSession({ prompt: "start work", tags: [] });
+  const first = host.takeOffer();
+  await host.claims(first);
+  await host.finishes(first);
+  await host.dropsIdleBox(first);
+  assert.equal((await world.session(session.sessionId)).state, "Stopped");
+  await world.sendTurn(session.sessionId, "resume on a new box");
+  const lost = host.takeOffer();
+  assert.notEqual(lost.boxId, first.boxId);
+
+  await host.beats({ heldTurnIds: [], heldSessionIds: [session.sessionId] });
+  await host.beats({ heldTurnIds: [], heldSessionIds: [session.sessionId] });
+  const again = host.takeOffer();
+  assert.equal(again.turnId, lost.turnId);
+  assert.notEqual(again.boxId, lost.boxId);
+});
+
+test("an attempt committed before a tenant restart whose offer never reached the host is placed after only unchanged idle heartbeats", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  await world.holdsAgentCredentials();
+  const revoked = await world.online(world.owner, "host-1");
+  revoked.quiet();
+  await world.startSession({ prompt: "wait for the claim", tags: [] });
+  const unclaimed = revoked.takeOffer();
+  const host = await world.online(world.owner, "host-2");
+  host.quiet();
+  await host.beats();
+  await host.beats();
+  const held = world.holdTenantCall("prepareOffer");
+  const lost = held.reached.then(() => held.fail(new Error("the tenant restarted before it prepared the offer")));
+  const revoke = await world.fetch(world.owner, "POST", `/v1/hosts/${revoked.hostId}/revoke`);
+  await lost;
+  assert.equal(revoke.status, 500);
+  await world.restartTenant();
+  assert.equal((await world.turn(unclaimed.turnId)).state, "Offered");
+  assert.equal(host.holds("TurnOffer"), false);
+
+  await host.beats();
+  await host.beats();
+  const again = host.takeOffer();
+  assert.equal(again.turnId, unclaimed.turnId);
+  await host.claims(again);
+  assert.equal((await world.turn(unclaimed.turnId)).state, "Running");
+});
+
+test("a send to an Idle session committed before a tenant restart whose offer never reached the host runs on its warm box after only unchanged idle heartbeats", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await quietHost(world);
+  const session = await world.startSession({ prompt: "start work", tags: [] });
+  const first = host.takeOffer();
+  await host.claims(first);
+  await host.finishes(first);
+  assert.equal((await world.session(session.sessionId)).state, "Idle");
+  const idle = { heldTurnIds: [], heldSessionIds: [session.sessionId] };
+  await host.beats(idle);
+  await host.beats(idle);
+  const held = world.holdTenantCall("prepareOffer");
+  const lost = held.reached.then(() => held.fail(new Error("the tenant restarted before it prepared the offer")));
+  const sent = await world.fetch(
+    world.owner,
+    "POST",
+    `/v1/sessions/${session.sessionId}/turns`,
+    JSON.stringify({ prompt: "continue on the warm box" }),
+  );
+  await lost;
+  assert.equal(sent.status, 500);
+  await world.restartTenant();
+  assert.equal(host.holds("TurnOffer"), false);
+
+  await host.beats(idle);
+  await host.beats(idle);
+  const again = host.takeOffer();
+  assert.equal(again.sessionId, session.sessionId);
+  assert.equal(again.boxId, first.boxId);
+  await host.claims(again);
+  assert.equal((await world.turn(again.turnId)).state, "Running");
+});
+
+test("an unacknowledged offer stays Offered until two heartbeats leave it out after acknowledgment, then is offered again", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await quietHost(world);
+  const ack = host.carried().received;
+  await world.startSession({ prompt: "wait for the claim", tags: [] });
   const { turnId } = host.takeOffer();
+
+  for (let beat = 1; beat <= 3; beat++) {
+    host.raw({
+      type: "Heartbeat",
+      sentAt: new Date().toISOString(),
+      usage: DEFAULT_USAGE,
+      heldTurnIds: [],
+      heldSessionIds: host.holding().heldSessionIds,
+      heldClaudeSetupIds: [],
+      ack,
+      telemetry: { instruments: [], samples: [], turns: [] },
+    });
+    await world.settle();
+    assert.equal((await world.turn(turnId)).state, "Offered", `heartbeat ${beat} before acknowledgment`);
+  }
 
   await host.beats({ heldTurnIds: [] });
   assert.equal((await world.turn(turnId)).state, "Offered");
+  assert.equal(host.holds("TurnOffer"), false);
 
   await host.beats({ heldTurnIds: [] });
-  assert.equal(reasonOf(await world.turn(turnId)), "HostDropped");
+  assert.equal(host.takeOffer().turnId, turnId);
 });
 
 test("a heartbeat that names an offered turn again resets its grace", async (t) => {
@@ -153,6 +298,7 @@ test("a Hello that does not name a running turn fails it HostDropped", async (t)
   const offer = await running(world, host);
 
   const back = await world.reconnect(host, { carried: { ...host.carried(), turns: [] } });
+  await world.settle();
   back.quiet();
 
   assert.equal(reasonOf(await world.turn(offer.turnId)), "HostDropped");
@@ -190,12 +336,12 @@ test(`a channel ${ChannelProtocol.Oldest} host connects and its heartbeats judge
   assert.equal(reasonOf(await world.turn(offer.turnId)), "HostDropped");
 });
 
-test(`a channel ${ChannelProtocol.Version} Hello is welcomed on ${ChannelProtocol.Version}, the newest this control plane speaks`, async (t) => {
+test(`a channel ${CHANNEL_PROTOCOL_NEWEST} Hello is welcomed on ${CHANNEL_PROTOCOL_NEWEST}, the newest this control plane speaks`, async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await quietHost(world, { protocolVersion: ChannelProtocol.Version });
+  const host = await quietHost(world, { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
 
-  assert.equal(host.welcomedVersion(), ChannelProtocol.Version);
+  assert.equal(host.welcomedVersion(), CHANNEL_PROTOCOL_NEWEST);
   await host.beats();
   assert.equal(host.closure(), null);
 });
@@ -220,7 +366,7 @@ test("a host reads Online within the grace of its last report, Degraded after, a
   assert.equal(await presence(world, host.hostId), "Offline");
 });
 
-test("a session and its running turn on a Degraded host read Unknown with no row written, and read Running again once it reports", async (t) => {
+test("the tenant reports Unknown for a running session and turn until their Degraded host reports again", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await quietHost(world);
@@ -234,7 +380,7 @@ test("a session and its running turn on a Degraded host read Unknown with no row
   assert.equal(session.state, "Unknown");
   assert.equal(session.lastTurn.state, "Unknown");
   assert.equal((await world.turn(offer.turnId)).state, "Unknown");
-  assert.equal(world.tenantRowsWritten(), rows);
+  assert.equal(world.tenantRowsWritten(), rows + 1);
 
   await host.beats({ heldTurnIds: [offer.turnId] });
   assert.equal((await world.session(offer.sessionId)).state, "Running");
@@ -251,7 +397,7 @@ test("an idle heartbeat reads sessions and turns only through their indexes, how
     await world.call("archiveSession", { tenantId: TENANT_ID, sessionId: offer.sessionId, now: Date.now() });
   }
   await host.beats({ heldTurnIds: [], heldSessionIds: [] });
-  const sql = world.tenantSql();
+  const sql = world.tenantStorage(TENANT_ID).sql;
   const exec = sql.exec.bind(sql);
   const ran: { query: string; params: unknown[] }[] = [];
   sql.exec = (query: string, ...params: unknown[]) => {

@@ -18,6 +18,13 @@ test("a subscription resumes over a backlog that holds a TurnFailed event stored
   const host = await world.hostOnline("host-1");
 
   const foreman = await world.startSession({ prompt: "plan the epic", tags: ["role:foreman"] });
+  const enabled = await world.fetch(
+    world.owner,
+    "PATCH",
+    `/v1/personas/${foreman.personaId}`,
+    JSON.stringify({ tumpelMcp: true }),
+  );
+  assert.equal(enabled.status, 200);
   const subscription = await world.subscribe(foreman, {
     prompt: "p".repeat(90000),
     goal: "the epic is merged",
@@ -54,6 +61,7 @@ test("a subscription resumes over a backlog that holds a TurnFailed event stored
     heldTurnIds: host.holding().heldTurnIds,
     boxCapacity: 8,
     usage: { boxesWarm: 0, loadAverage: 0, memoryAvailableMib: 30000, ...BUDGETS },
+    diskFree: { state: "NotReported" },
     now: Date.now(),
     channelProtocol: ChannelProtocol.Oldest,
   });

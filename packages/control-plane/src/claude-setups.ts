@@ -13,7 +13,7 @@ import type { Caller } from "./identity";
 import type { Env } from "./index";
 import { degradedOnly, placementRefusals } from "./placement";
 import { releaseUnreadable } from "./releases";
-import { placeableFix, why } from "./sessions";
+import { placeableFix, why } from "./sessions.ts";
 import { tenantApi } from "./tenant-api.ts";
 
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
@@ -110,9 +110,14 @@ const start = async (request: Request, url: URL, env: Env, caller: Caller): Prom
     title: "No host online",
     detail:
       refused.length === 0
-        ? "your tenant has no hosts"
+        ? harness === "Antigravity"
+          ? "no host of your tenant supports Antigravity"
+          : "your tenant has no hosts"
         : `no host of your tenant can run the setup box: ${refused.map(why).join(", ")}`,
-    fix: placeableFix(refused, START_AGAIN),
+    fix:
+      refused.length === 0 && harness === "Antigravity"
+        ? "Update the supervisor on a host, then start the Antigravity sign-in again"
+        : placeableFix(refused, "Setup", START_AGAIN),
   });
 };
 

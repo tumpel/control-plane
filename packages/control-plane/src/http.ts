@@ -6,6 +6,21 @@ export { MAX_BODY_BYTES, MAX_CONFIG_BODY_BYTES } from "./limits.ts";
 
 export type Problem = z.infer<typeof ProblemSchema>;
 export type ProblemStatus = z.infer<typeof ProblemResponseSchema>["statusCode"];
+export type Refused<Code extends string = string> = {
+  ok: false;
+  status: ProblemStatus;
+  problem: Problem & { code: Code };
+};
+
+export const refuse = <Code extends string>(
+  status: ProblemStatus,
+  refused: Refused<Code>["problem"],
+): Refused<Code> => ({
+  ok: false,
+  status,
+  problem: refused,
+});
+
 export type OAuthError = z.infer<typeof OAuthErrorSchema>;
 export type OAuthErrorCode = OAuthError["error"];
 
@@ -19,7 +34,7 @@ export const noContent = (): Response => new Response(null, { status: 204, heade
 export const json = (body: unknown, status = 200, headers: Record<string, string> = {}): Response =>
   Response.json(body, { status, headers: { ...NO_STORE, ...headers } });
 
-export const problem = (status: ProblemStatus, body: Problem, headers: Record<string, string> = {}): Response =>
+export const problem = (status: ProblemStatus | 502, body: Problem, headers: Record<string, string> = {}): Response =>
   json(ProblemSchema.parse(body), status, headers);
 
 export const signedOut = (detail: string, fix: string): Response =>

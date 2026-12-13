@@ -1,4 +1,4 @@
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { mock } from "node:test";
@@ -15,30 +15,6 @@ Object.defineProperty(crypto.subtle, "timingSafeEqual", {
     ),
   configurable: true,
 });
-
-export const ioClock = { spentMs: 0, depth: 0 };
-
-const spendingOnIo = <T>(work: () => T): T => {
-  const started = performance.now();
-  ioClock.depth += 1;
-  try {
-    return work();
-  } finally {
-    ioClock.depth -= 1;
-    if (ioClock.depth === 0) ioClock.spentMs += performance.now() - started;
-  }
-};
-
-const awaitingIo = async <T>(work: () => Promise<T>): Promise<T> => {
-  const started = performance.now();
-  ioClock.depth += 1;
-  try {
-    return await work();
-  } finally {
-    ioClock.depth -= 1;
-    if (ioClock.depth === 0) ioClock.spentMs += performance.now() - started;
-  }
-};
 
 class Cursor {
   private readonly rows: Row[];
@@ -177,9 +153,56 @@ export class SqlStorage {
   }
 }
 
+export type StorageCopy = { sql: string; values: [string, unknown][]; alarmAt: number | null };
+
+export const copiedDatabase = (path: string): DatabaseSync => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(`ATTACH '${path}' AS seeded`);
+  const schema = db
+    .prepare("SELECT type, name, sql FROM seeded.sqlite_schema WHERE sql IS NOT NULL ORDER BY type = 'table' DESC")
+    .all() as { type: string; name: string; sql: string }[];
+  for (const { type, name, sql } of schema) {
+    if (name !== "sqlite_sequence") db.exec(sql);
+    if (type === "table") db.exec(`INSERT INTO main."${name}" SELECT * FROM seeded."${name}"`);
+  }
+  db.exec("DETACH seeded");
+  return db;
+};
+
 export class Storage {
-  readonly sql = new SqlStorage(new DatabaseSync(":memory:"));
-  private readonly values = new Map<string, unknown>();
+  readonly sql: SqlStorage;
+  private readonly values: Map<string, unknown>;
+  alarmAt: number | null;
+
+  constructor(seed?: StorageCopy | DatabaseSync) {
+    const copy = seed instanceof DatabaseSync ? undefined : seed;
+    this.sql = new SqlStorage(
+      seed instanceof DatabaseSync
+        ? seed
+        : copy === undefined
+          ? new DatabaseSync(":memory:")
+          : copiedDatabase(copy.sql),
+    );
+    this.values = new Map(copy?.values);
+    this.alarmAt = copy?.alarmAt ?? null;
+  }
+
+  copy(path: string): StorageCopy {
+    this.sql.db.exec(`VACUUM INTO '${path}'`);
+    return { sql: path, values: [...this.values], alarmAt: this.alarmAt };
+  }
+
+  async getAlarm(): Promise<number | null> {
+    return this.alarmAt;
+  }
+
+  async setAlarm(at: number | Date): Promise<void> {
+    this.alarmAt = typeof at === "number" ? at : at.getTime();
+  }
+
+  async deleteAlarm(): Promise<void> {
+    this.alarmAt = null;
+  }
 
   transactionSync<T>(run: () => T): T {
     return this.sql.inTransaction(run);
@@ -193,8 +216,18 @@ export class Storage {
     return run(this);
   }
 
-  async get<T>(key: string): Promise<T | undefined> {
-    const value = this.values.get(key);
+  async get<T>(key: string): Promise<T | undefined>;
+  async get<T>(keys: string[]): Promise<Map<string, T>>;
+  async get<T>(keys: string | string[]): Promise<T | undefined | Map<string, T>> {
+    if (typeof keys !== "string") {
+      return new Map(
+        keys.flatMap((key): [string, T][] => {
+          const value = this.values.get(key);
+          return value === undefined ? [] : [[key, structuredClone(value) as T]];
+        }),
+      );
+    }
+    const value = this.values.get(keys);
     return value === undefined ? undefined : (structuredClone(value) as T);
   }
 
@@ -281,6 +314,11 @@ export class ServerSocket {
   private wire: Wire | null = null;
   private severed = false;
   private readonly queued: ((wire: Wire) => void)[] = [];
+  private readonly receiving = new Set<Promise<void>>();
+
+  accept(): void {
+    this.ctx = null;
+  }
 
   serializeAttachment(value: unknown): void {
     this.attachment = structuredClone(value);
@@ -291,6 +329,7 @@ export class ServerSocket {
   }
 
   send(data: string | ArrayBuffer): void {
+    if (this.severed) return;
     if (this.readyState !== 1) throw new TypeError("Can't call WebSocket send() after close().");
     this.link.toClient.sent();
     const bytes = typeof data === "string" ? data : Buffer.from(data);
@@ -320,7 +359,17 @@ export class ServerSocket {
     this.wire?.terminate();
   }
 
-  async receive(message: string | ArrayBuffer): Promise<void> {
+  receive(message: string | ArrayBuffer): Promise<void> {
+    const received = this.received(message);
+    this.receiving.add(received);
+    return received.finally(() => this.receiving.delete(received));
+  }
+
+  inFlight(): Promise<unknown> {
+    return Promise.all(this.receiving);
+  }
+
+  private async received(message: string | ArrayBuffer): Promise<void> {
     try {
       const ctx = this.ctx;
       if (ctx === null || this.readyState === 3) return;
@@ -345,6 +394,7 @@ export class ServerSocket {
       fault(error);
     } finally {
       this.readyState = 3;
+      await this.inFlight();
       this.link.toServer.drop();
       release();
     }
@@ -449,8 +499,10 @@ export class DurableObjectState {
     return this.object as SocketHandler;
   }
 
-  sever(): void {
-    for (const socket of this.sockets.splice(0)) socket.sever();
+  sever(): Promise<unknown> {
+    const severed = this.sockets.splice(0);
+    for (const socket of severed) socket.sever();
+    return Promise.all(severed.map((socket) => socket.inFlight()));
   }
 
   idle(): boolean {
@@ -468,16 +520,30 @@ export class Namespace<T extends object> {
   readonly instances = new Map<string, { object: T; ctx: DurableObjectState }>();
   private readonly runtime: Runtime;
   private readonly create: (ctx: DurableObjectState) => T;
-  private readonly io: boolean;
+  private readonly holds = new Map<string, { gate: Promise<void>; arrived: () => void }>();
 
-  constructor(runtime: Runtime, create: (ctx: DurableObjectState) => T, io = false) {
+  constructor(runtime: Runtime, create: (ctx: DurableObjectState) => T) {
     this.runtime = runtime;
     this.create = create;
-    this.io = io;
+  }
+
+  hold(operation: string): { reached: Promise<void>; release(): void; fail(error: Error): void } {
+    let release = (): void => undefined;
+    let fail: (error: Error) => void = () => undefined;
+    const gate = new Promise<void>((resolve, reject) => {
+      release = resolve;
+      fail = reject;
+    });
+    let arrived = (): void => undefined;
+    const reached = new Promise<void>((resolve) => {
+      arrived = resolve;
+    });
+    this.holds.set(operation, { gate, arrived });
+    return { reached, release, fail };
   }
 
   getByName(name: string): T {
-    const io = this.io;
+    const holds = this.holds;
     const live = (): { object: T; ctx: DurableObjectState } => this.instance(name);
     return new Proxy(live().object, {
       get(_target, property) {
@@ -489,9 +555,19 @@ export class Namespace<T extends object> {
             property === "fetch" && !(given[0] instanceof Request)
               ? [new Request(String(given[0]), given[1] as RequestInit | undefined)]
               : given;
+          const operation =
+            property === "handle" || property === "handleForTenant"
+              ? (args[0] as { operation?: string }).operation
+              : undefined;
+          const held = operation === undefined ? undefined : holds.get(operation);
+          if (operation !== undefined && held !== undefined) {
+            holds.delete(operation);
+            const done = flight.hold();
+            held.arrived();
+            await held.gate.finally(done);
+          }
           await ctx.unblocked();
-          if (!io) return value.apply(object, args);
-          return awaitingIo(async () => value.apply(object, args));
+          return value.apply(object, args);
         };
       },
     });
@@ -505,10 +581,11 @@ export class Namespace<T extends object> {
     return this.getByName(id);
   }
 
-  restart(name: string): void {
+  restart(name: string): Promise<unknown> {
     const held = this.instance(name);
-    held.ctx.sever();
+    const inFlight = held.ctx.sever();
     this.born(name, new DurableObjectState(name, held.ctx.storage));
+    return inFlight;
   }
 
   hibernate(name: string): void {
@@ -517,6 +594,10 @@ export class Namespace<T extends object> {
 
   instance(name: string): { object: T; ctx: DurableObjectState } {
     return this.instances.get(name) ?? this.born(name, new DurableObjectState(name));
+  }
+
+  open(name: string, storage: Storage): { object: T; ctx: DurableObjectState } {
+    return this.born(name, new DurableObjectState(name, storage));
   }
 
   private born(name: string, ctx: DurableObjectState): { object: T; ctx: DurableObjectState } {
@@ -535,12 +616,12 @@ export class Runtime {
     mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: start });
   }
 
-  namespace<T extends object>(Class: DurableObjectClass<T>, env: () => unknown, io = false): Namespace<T> {
-    return new Namespace(this, (ctx) => new Class(ctx as never, env() as never), io);
+  namespace<T extends object>(Class: DurableObjectClass<T>, env: () => unknown): Namespace<T> {
+    return new Namespace(this, (ctx) => new Class(ctx as never, env() as never));
   }
 
   stubs<T extends object>(create: (name: string) => T): Namespace<T> {
-    return new Namespace(this, (ctx) => create(ctx.id.name), true);
+    return new Namespace(this, (ctx) => create(ctx.id.name));
   }
 
   track(held: { object: object; ctx: DurableObjectState }): void {
@@ -570,10 +651,10 @@ export class Runtime {
   }
 }
 
-export const migratedDatabase = (directory: URL): DatabaseSync => {
+export const migratedDatabase = (directory: URL, before?: string): DatabaseSync => {
   const db = new DatabaseSync(":memory:", { enableForeignKeyConstraints: false });
   for (const name of readdirSync(directory)
-    .filter((file) => file.endsWith(".sql"))
+    .filter((file) => file.endsWith(".sql") && (before === undefined || file < before))
     .sort()) {
     db.exec(readFileSync(new URL(name, directory), "utf8"));
   }
@@ -598,17 +679,13 @@ class D1Statement {
     return this;
   }
 
-  run(): Promise<{ results: Row[]; success: true; meta: D1Meta }> {
-    return Promise.resolve(
-      spendingOnIo(() => {
-        const cursor = this.sql.exec(this.query, ...this.params);
-        return {
-          results: cursor.toArray(),
-          success: true as const,
-          meta: { changes: cursor.changed, rows_written: cursor.rowsWritten },
-        };
-      }),
-    );
+  async run(): Promise<{ results: Row[]; success: true; meta: D1Meta }> {
+    const cursor = this.sql.exec(this.query, ...this.params);
+    return {
+      results: cursor.toArray(),
+      success: true as const,
+      meta: { changes: cursor.changed, rows_written: cursor.rowsWritten },
+    };
   }
 
   all(): Promise<{ results: Row[]; success: true; meta: D1Meta }> {
@@ -638,7 +715,7 @@ export class D1Database {
   }
 
   batch(statements: D1Statement[]): Promise<unknown[]> {
-    return awaitingIo(() => this.sql.inTransaction(() => Promise.all(statements.map((statement) => statement.run()))));
+    return this.sql.inTransaction(() => Promise.all(statements.map((statement) => statement.run())));
   }
 }
 
@@ -660,19 +737,29 @@ export class RateLimiter {
   }
 }
 
+type Stored = { body: Uint8Array; uploaded: Date; etag: string };
+type StoreOperation = "get" | "head" | "delete" | "put" | "list";
+
 class R2Object {
   readonly key: string;
   readonly uploaded: Date;
+  readonly size: number;
+  readonly etag: string;
+
+  constructor(key: string, stored: Stored) {
+    this.key = key;
+    this.uploaded = stored.uploaded;
+    this.size = stored.body.byteLength;
+    this.etag = stored.etag;
+  }
+}
+
+class R2ObjectBody extends R2Object {
   private readonly bytes: Uint8Array;
 
-  constructor(key: string, bytes: Uint8Array, uploaded: Date) {
-    this.key = key;
+  constructor(key: string, stored: Stored, bytes: Uint8Array) {
+    super(key, stored);
     this.bytes = bytes;
-    this.uploaded = uploaded;
-  }
-
-  get size(): number {
-    return this.bytes.byteLength;
   }
 
   get body(): ReadableStream<Uint8Array> {
@@ -702,62 +789,112 @@ class R2Object {
   }
 }
 
+const firstAtOrAbove = (sorted: string[], key: string): number => {
+  let low = 0;
+  let high = sorted.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if ((sorted[middle] ?? "") < key) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+};
+
 export class R2Bucket {
-  private readonly objects = new Map<string, { body: Uint8Array; uploaded: Date }>();
+  private readonly objects: Map<string, Stored>;
+  private keys: string[];
+
+  constructor(copy: [string, Stored][] = []) {
+    this.objects = new Map(copy);
+    this.keys = [...this.objects.keys()].sort();
+  }
+
+  copy(): [string, Stored][] {
+    return [...this.objects];
+  }
+
   gets = 0;
-  failure: { operation: "get" | "head" | "delete"; prefix: string; error: Error } | null = null;
+  private hold: { key: string; reached: () => void; released: Promise<void> } | null = null;
+  failure: { operation: StoreOperation; prefix: string } | null = null;
 
-  put(key: string, value: string | ArrayBuffer | Uint8Array): Promise<R2Object> {
-    return awaitingIo(() => this.store(key, value));
-  }
-
-  private async store(key: string, value: string | ArrayBuffer | Uint8Array): Promise<R2Object> {
+  async put(key: string, value: string | ArrayBuffer | Uint8Array): Promise<R2Object> {
+    this.fails("put", key);
     const body = typeof value === "string" ? new TextEncoder().encode(value) : new Uint8Array(value);
-    const uploaded = new Date(Date.now());
-    this.objects.set(key, { body, uploaded });
-    return new R2Object(key, body, uploaded);
+    const stored = { body, uploaded: new Date(Date.now()), etag: createHash("md5").update(body).digest("hex") };
+    if (!this.objects.has(key)) this.keys.splice(firstAtOrAbove(this.keys, key), 0, key);
+    this.objects.set(key, stored);
+    return new R2Object(key, stored);
   }
 
-  get(key: string, options?: { range?: { offset: number; length: number } }): Promise<R2Object | null> {
-    return awaitingIo(async () => {
-      this.gets += 1;
-      this.fails("get", key);
-      return this.read(key, options?.range);
+  get(
+    key: string,
+    options: { range?: { offset: number; length: number }; onlyIf: { etagDoesNotMatch?: string } },
+  ): Promise<R2ObjectBody | R2Object | null>;
+  get(key: string, options?: { range?: { offset: number; length: number } }): Promise<R2ObjectBody | null>;
+  async get(
+    key: string,
+    options?: { range?: { offset: number; length: number }; onlyIf?: { etagDoesNotMatch?: string } },
+  ): Promise<R2ObjectBody | R2Object | null> {
+    const hold = this.hold;
+    if (hold?.key === key) {
+      this.hold = null;
+      hold.reached();
+      await hold.released;
+    }
+    this.gets += 1;
+    this.fails("get", key);
+    const stored = this.objects.get(key);
+    if (stored !== undefined && stored.etag === options?.onlyIf?.etagDoesNotMatch) return new R2Object(key, stored);
+    return this.read(key, options?.range);
+  }
+
+  async head(key: string): Promise<R2ObjectBody | null> {
+    this.fails("head", key);
+    return this.read(key, undefined);
+  }
+
+  holdsGet(key: string): { reached: Promise<void>; release: () => void } {
+    let reached = (): void => undefined;
+    let release = (): void => undefined;
+    const arrived = new Promise<void>((resolve) => {
+      reached = resolve;
     });
-  }
-
-  head(key: string): Promise<R2Object | null> {
-    return awaitingIo(async () => {
-      this.fails("head", key);
-      return this.read(key, undefined);
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
     });
+    this.hold = { key, reached, released };
+    return { reached: arrived, release };
   }
 
-  private read(key: string, range: { offset: number; length: number } | undefined): R2Object | null {
+  private read(key: string, range: { offset: number; length: number } | undefined): R2ObjectBody | null {
     const object = this.objects.get(key);
     if (object === undefined) return null;
-    if (range === undefined) return new R2Object(key, object.body, object.uploaded);
-    return new R2Object(key, object.body.subarray(range.offset, range.offset + range.length), object.uploaded);
+    if (range === undefined) return new R2ObjectBody(key, object, object.body);
+    return new R2ObjectBody(key, object, object.body.subarray(range.offset, range.offset + range.length));
   }
 
-  private fails(operation: "get" | "head" | "delete", key: string): void {
-    if (this.failure?.operation === operation && key.startsWith(this.failure.prefix)) throw this.failure.error;
+  private fails(operation: StoreOperation, key: string): void {
+    if (this.failure?.operation !== operation || !key.startsWith(this.failure.prefix)) return;
+    throw new Error(`${operation}: We encountered an internal error. Please try again. (10001)`);
   }
 
-  delete(keys: string | string[]): Promise<void> {
-    return awaitingIo(async () => {
-      for (const key of Array.isArray(keys) ? keys : [keys]) this.fails("delete", key);
-      for (const key of Array.isArray(keys) ? keys : [keys]) this.objects.delete(key);
-    });
+  async delete(keys: string | string[]): Promise<void> {
+    for (const key of Array.isArray(keys) ? keys : [keys]) this.fails("delete", key);
+    const gone = new Set(Array.isArray(keys) ? keys : [keys]);
+    for (const key of gone) this.objects.delete(key);
+    this.keys = this.keys.filter((key) => !gone.has(key));
   }
 
-  list(options?: {
+  async list(options?: {
     prefix?: string;
     cursor?: string;
     startAfter?: string;
     limit?: number;
-  }): Promise<{ objects: R2Object[]; truncated: true; cursor: string } | { objects: R2Object[]; truncated: false }> {
-    return awaitingIo(async () => this.listed(options));
+  }): Promise<
+    { objects: R2ObjectBody[]; truncated: true; cursor: string } | { objects: R2ObjectBody[]; truncated: false }
+  > {
+    this.fails("list", options?.prefix ?? "");
+    return this.listed(options);
   }
 
   private listed(options?: {
@@ -765,14 +902,21 @@ export class R2Bucket {
     cursor?: string;
     startAfter?: string;
     limit?: number;
-  }): { objects: R2Object[]; truncated: true; cursor: string } | { objects: R2Object[]; truncated: false } {
+  }): { objects: R2ObjectBody[]; truncated: true; cursor: string } | { objects: R2ObjectBody[]; truncated: false } {
     const prefix = options?.prefix ?? "";
     const after = options?.cursor ?? options?.startAfter ?? "";
-    const keys = [...this.objects.keys()].filter((key) => key.startsWith(prefix) && key > after).sort();
-    const page = keys.slice(0, options?.limit ?? 1000);
-    const objects = page.flatMap((key) => this.read(key, undefined) ?? []);
-    const last = page.at(-1);
-    if (page.length < keys.length && last !== undefined) return { objects, truncated: true, cursor: last };
+    const limit = options?.limit ?? 1000;
+    const page: string[] = [];
+    let at = after < prefix ? firstAtOrAbove(this.keys, prefix) : firstAtOrAbove(this.keys, `${after}\0`);
+    for (; at < this.keys.length && page.length <= limit; at++) {
+      const key = this.keys[at] ?? "";
+      if (!key.startsWith(prefix)) break;
+      page.push(key);
+    }
+    const listed = page.slice(0, limit);
+    const objects = listed.flatMap((key) => this.read(key, undefined) ?? []);
+    const last = listed.at(-1);
+    if (page.length > limit && last !== undefined) return { objects, truncated: true, cursor: last };
     return { objects, truncated: false };
   }
 }
