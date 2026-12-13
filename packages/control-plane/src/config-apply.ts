@@ -355,6 +355,14 @@ const refusedPlan = (planned: Extract<Planned, { ok: false }>, action: "Plan" | 
 const committed = (applied: ConfigApplied): Response | null => {
   if (applied.kind === "Applied") return null;
   if (applied.kind === "PersonaRefused") return configPersonaConflict(applied.detail, applied.reason);
+  if (applied.kind === "ArbiterInUse") {
+    return problem(409, {
+      code: "Conflict",
+      title: "Secret set in use",
+      detail: `${OPERATION} would delete secret set ${applied.secretSetId}, which arbiter ${applied.arbiters.join(", ")} names; nothing was changed`,
+      fix: "Keep the secret set in the config file, or point each of those arbiters at another secret set or delete them, then apply again",
+    });
+  }
   const broke =
     applied.kind === "Conflict"
       ? `broke the constraint ${applied.constraint}, which a change made while it ran now holds`

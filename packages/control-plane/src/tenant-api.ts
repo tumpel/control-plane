@@ -1,6 +1,8 @@
 import {
   ApplyConfigInputSchema,
   ApplyConfigResultSchema,
+  ArbiterCreateSchema,
+  ArbiterSchema,
   ArchiveSessionInputSchema,
   ArchiveSessionResultSchema,
   CancelTurnInputSchema,
@@ -167,6 +169,7 @@ import {
   RenameConnectorResultSchema,
   RepositoryReadTokenInputSchema,
   RepositoryReadTokenResultSchema,
+  RequestCallerSchema,
   ResumeSubscriptionInputSchema,
   ResumeSubscriptionResultSchema,
   RunningTurnsByHostInputSchema,
@@ -288,7 +291,43 @@ const ReadSecretSetKeysResultSchema = z.object({
   ]),
 });
 
+const DeleteSecretSetOrArbiterInUseResultSchema = z.object({
+  deleted: z.union([
+    ...DeleteSecretSetResultSchema.shape.deleted.options,
+    z.object({ kind: z.literal("ArbiterInUse"), arbiters: ArbiterSchema.shape.name.array().min(1) }),
+  ]),
+});
+const ApplyConfigOrArbiterInUseResultSchema = z.object({
+  applied: z.union([
+    ...ApplyConfigResultSchema.shape.applied.options,
+    z.object({
+      kind: z.literal("ArbiterInUse"),
+      secretSetId: ArbiterSchema.shape.secretSetId,
+      arbiters: ArbiterSchema.shape.name.array().min(1),
+    }),
+  ]),
+});
+const ListArbitersInputSchema = ArbiterSchema.pick({ tenantId: true });
+const GetArbiterInputSchema = ArbiterSchema.pick({ tenantId: true, arbiterId: true });
+const CreateArbiterInputSchema = ListArbitersInputSchema.extend({
+  caller: RequestCallerSchema,
+  arbiter: ArbiterCreateSchema,
+  now: z.int(),
+});
+const UpdateArbiterInputSchema = CreateArbiterInputSchema.extend({ arbiterId: ArbiterSchema.shape.arbiterId });
+const ArbiterWrittenSchema = z.object({
+  written: z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("Written"), arbiter: ArbiterSchema }),
+    z.object({ kind: z.enum(["NotFound", "NameTaken", "SecretSetNotFound", "SecretSetNotOwned"]) }),
+  ]),
+});
+
 export const TENANT_OPERATIONS = {
+  listArbiters: { input: ListArbitersInputSchema, result: z.object({ arbiters: ArbiterSchema.array() }) },
+  getArbiter: { input: GetArbiterInputSchema, result: z.object({ arbiter: ArbiterSchema.nullable() }) },
+  createArbiter: { input: CreateArbiterInputSchema, result: ArbiterWrittenSchema },
+  updateArbiter: { input: UpdateArbiterInputSchema, result: ArbiterWrittenSchema },
+  deleteArbiter: { input: GetArbiterInputSchema, result: z.object({ deleted: z.boolean() }) },
   listPersonas: { input: ListPersonasInputSchema, result: ListPersonasResultSchema },
   getPersona: { input: GetPersonaInputSchema, result: GetPersonaResultSchema },
   readPersonaSecretKeys: {
@@ -325,8 +364,8 @@ export const TENANT_OPERATIONS = {
   patchSecretSet: { input: PatchSecretSetInputSchema, result: PatchSecretSetResultSchema },
   setSecretMember: { input: SetSecretMemberInputSchema, result: SetSecretMemberResultSchema },
   removeSecretMember: { input: RemoveSecretMemberInputSchema, result: RemoveSecretMemberResultSchema },
-  deleteSecretSet: { input: DeleteSecretSetInputSchema, result: DeleteSecretSetResultSchema },
-  applyConfig: { input: ApplyConfigInputSchema, result: ApplyConfigResultSchema },
+  deleteSecretSet: { input: DeleteSecretSetInputSchema, result: DeleteSecretSetOrArbiterInUseResultSchema },
+  applyConfig: { input: ApplyConfigInputSchema, result: ApplyConfigOrArbiterInUseResultSchema },
   listPins: { input: ListPinsInputSchema, result: ListPinsResultSchema },
   pin: { input: PinInputSchema, result: PinResultSchema },
   unpin: { input: UnpinInputSchema, result: UnpinResultSchema },

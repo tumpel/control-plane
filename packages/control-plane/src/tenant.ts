@@ -81,7 +81,7 @@ import {
   type TenantResponse,
   type TenantResult,
 } from "./tenant-api.ts";
-import { TenantCrews } from "./tenant-crews.ts";
+import { TenantArbiters } from "./tenant-arbiters.ts";
 import { appendEvent, eventCursor, type ListEventsInput, type Listed, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, sealContext } from "./tenant-sessions";
@@ -110,7 +110,7 @@ const sealedOf = (sealed: Map<string, SealedMember[]>, secretSetId: string): Sea
   return members;
 };
 
-export type SecretSetDeleted = { kind: "Deleted" } | { kind: "NotFound" } | { kind: "InUse"; personas: string[] };
+export type SecretSetDeleted = TenantResult<"deleteSecretSet">["deleted"];
 
 export type SecretSetsRead = { kind: "Read"; secretSets: SecretSet[] } | UnreadableSecretSet;
 
@@ -226,7 +226,7 @@ type WriteWindow = { start: number; writes: number };
 
 const UNMETERED = new Set(["readUsage", "readLimits", "setLimits"]);
 
-export class Tenant extends TenantCrews {
+export class Tenant extends TenantArbiters {
   private readonly cursors: { readonly rowsRead: number; readonly rowsWritten: number }[];
   private meter: UsageMeter | undefined;
   private tier: TenantTier;
@@ -562,6 +562,15 @@ export class Tenant extends TenantCrews {
   }
 
   private readonly operations: TenantHandlers = {
+    listArbiters: ({ tenantId }) => ({ arbiters: this.listArbiters(tenantId) }),
+    getArbiter: ({ tenantId, arbiterId }) => ({ arbiter: this.getArbiter(tenantId, arbiterId) }),
+    createArbiter: ({ tenantId, caller, arbiter, now }) => ({
+      written: this.createArbiter(tenantId, caller, arbiter, now),
+    }),
+    updateArbiter: ({ tenantId, arbiterId, caller, arbiter, now }) => ({
+      written: this.updateArbiter(tenantId, arbiterId, caller, arbiter, now),
+    }),
+    deleteArbiter: ({ tenantId, arbiterId }) => ({ deleted: this.deleteArbiter(tenantId, arbiterId) }),
     listPersonas: ({ tenantId }) => ({ personas: this.listPersonas(tenantId) }),
     getPersona: ({ tenantId, personaId }) => ({ persona: this.getPersona(tenantId, personaId) }),
     readPersonaSecretKeys: (input) => ({ read: this.#readPersonaSecretKeys(input) }),
@@ -1515,6 +1524,8 @@ export class Tenant extends TenantCrews {
       .all()
       .map(({ name }) => name);
     if (personas.length > 0) return { kind: "InUse", personas };
+    const arbiters = this.arbitersNaming(secretSetId);
+    if (arbiters.length > 0) return { kind: "ArbiterInUse", arbiters };
     const deleted = sql.exec("DELETE FROM secret_sets WHERE secret_set_id = ?", secretSetId).rowsWritten > 0;
     return deleted ? { kind: "Deleted" } : { kind: "NotFound" };
   }
@@ -1667,6 +1678,11 @@ export class Tenant extends TenantCrews {
     }
     const deleted = this.deletedDuringApply(tenantId, writes);
     if (deleted !== null) return { kind: "Deleted", resource: deleted };
+    for (const write of writes) {
+      if (write.kind !== "DeleteSecretSet") continue;
+      const arbiters = this.arbitersNaming(write.secretSetId);
+      if (arbiters.length > 0) return { kind: "ArbiterInUse", secretSetId: write.secretSetId, arbiters };
+    }
     const refused = this.configBindingRefusal(tenantId, writes);
     if (refused !== null) return refused;
     const projectedTriggers: Trigger[] = [];

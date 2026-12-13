@@ -74,6 +74,7 @@ import {
 import { and, eq, sql } from "drizzle-orm";
 import type { z } from "zod";
 import { accessVerifier, type Verification, type Verify } from "./access";
+import { handleArbiters } from "./arbiters.ts";
 import { CHANNEL_PATH } from "./channel/protocol.ts";
 import { handleClaudeSetups } from "./claude-setups";
 import { applyConfig, planConfig } from "./config-apply.ts";
@@ -393,6 +394,9 @@ const TURN_WRITES: readonly (readonly [string, RegExp])[] = [
   ["PATCH", PERSONA_ROUTE],
   ["DELETE", PERSONA_ROUTE],
   ["POST", /^\/v1\/personas\/[^/]+\/file-patches$/],
+  ["POST", /^\/v1\/arbiters$/],
+  ["PUT", /^\/v1\/arbiters\/[^/]+$/],
+  ["DELETE", /^\/v1\/arbiters\/[^/]+$/],
   ["POST", /^\/v1\/tenant-config\/plan$/],
   ["POST", /^\/v1\/prebuilds\/preview$/],
 ];
@@ -1035,6 +1039,14 @@ const handleSecretSet = async (request: Request, url: URL, env: Env): Promise<Re
     const { deleted } = await tenant.call("deleteSecretSet", { secretSetId });
     if (deleted.kind === "Deleted") return noContent();
     if (deleted.kind === "NotFound") return secretSetNotFound(secretSetId);
+    if (deleted.kind === "ArbiterInUse") {
+      return problem(409, {
+        code: "Conflict",
+        title: "Secret set in use",
+        detail: `secret set ${secretSetId} is named by arbiter ${deleted.arbiters.join(", ")}`,
+        fix: "Point each of those arbiters at another secret set, or delete them, then delete the secret set",
+      });
+    }
     return problem(409, {
       code: "Conflict",
       title: "Secret set in use",
@@ -2106,6 +2118,7 @@ const routeRequest = async (request: Request, url: URL, env: Env): Promise<Respo
     (await handleSessions(request, url, env, deviceCaller)) ??
     (await handleSubscriptions(request, url, env, deviceCaller)) ??
     (await handlePushSubscriptions(request, url, env, deviceCaller)) ??
+    (await handleArbiters(request, url, env, deviceCaller)) ??
     (await handleTriggers(request, url, env, deviceCaller)) ??
     (await handleWebhooks(request, url, env, deviceCaller)) ??
     (await handleCrews(request, url, env, deviceCaller)) ??
