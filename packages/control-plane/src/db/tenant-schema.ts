@@ -562,7 +562,7 @@ export const queuedStarts = sqliteTable(
     failureDetail: text("failure_detail"),
     failedAt: text("failed_at"),
   },
-  (table) => [unique().on(table.turnId)],
+  (table) => [index("queued_starts_created").on(table.createdAt, table.sessionId), unique().on(table.turnId)],
 );
 
 export const recallWakes = sqliteTable(

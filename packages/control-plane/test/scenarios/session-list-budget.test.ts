@@ -5,12 +5,9 @@ import { z } from "zod";
 import { loadedTenant } from "./harness/loaded-tenant.ts";
 import { BUDGETS, queryPlan, TENANT_ID, tracksWork } from "./harness/world.ts";
 
-const QUEUED_STARTS_SCAN = [
-  "SCAN q in SELECT q.session_id FROM queued_starts q",
-  "USE TEMP B-TREE FOR ORDER BY in SELECT q.session_id FROM queued_starts q",
-];
+const FIRST_PAGE_SEEKS = ["SCAN s USING INDEX sessions_created", "SCAN q USING INDEX queued_starts_created"];
 
-test("a session list page returns one row a session and reads no stored object as the tenant grows, scans and sorts only the queued starts, and an unpaged list is refused", {
+test("a session list page returns one row a session and reads no stored object as the tenant grows, reads the sessions and the queued starts through their created indexes, and an unpaged list is refused", {
   timeout: 900_000,
 }, async (t) => {
   const { world, host, sessions } = await loadedTenant(t);
@@ -45,20 +42,24 @@ test("a session list page returns one row a session and reads no stored object a
     const ids = SessionSchema.array()
       .parse(await listed.json())
       .map(({ sessionId }) => sessionId);
-    const scans = queryPlan(world, work.statements)
+    const plan = queryPlan(world, work.statements);
+    const seeks = plan
+      .map(({ detail }) => detail)
+      .filter((detail) => /^(SCAN|SEARCH) (s|q) USING INDEX (sessions_created|queued_starts_created)\b/.test(detail));
+    const scans = plan
       .filter(
         ({ detail }) =>
           (/^SCAN (sessions|turns|queued_starts|s|t|q)\b/.test(detail) && !detail.includes(" USING ")) ||
           detail === "USE TEMP B-TREE FOR ORDER BY",
       )
       .map(({ detail, query }) => `${detail} in ${query.trim().split("\n")[0]}`);
-    return { ids, work: { calls, rowsReturned, scans } };
+    return { ids, work: { calls, rowsReturned, scans, seeks } };
   };
   const ordered = [...sessions.toSorted(), ...added.toSorted()];
 
   const first = await pageRead("/v1/sessions?limit=50");
   assert.deepEqual(first.ids, ordered.slice(0, 50));
-  assert.deepEqual(first.work, { calls: {}, rowsReturned: 50, scans: QUEUED_STARTS_SCAN });
+  assert.deepEqual(first.work, { calls: {}, rowsReturned: 50, scans: [], seeks: FIRST_PAGE_SEEKS });
 
   await world.tick(1);
   for (let at = 60; at < 90; at++) {
@@ -70,7 +71,19 @@ test("a session list page returns one row a session and reads no stored object a
   assert.deepEqual(grown.work, first.work);
   const next = await pageRead(`/v1/sessions?limit=50&after=${grown.ids.at(-1)}`);
   assert.deepEqual(next.ids, [...ordered, ...added.slice(60).toSorted()].slice(50, 100));
-  assert.deepEqual(next.work, { calls: {}, rowsReturned: 51, scans: QUEUED_STARTS_SCAN }, "the cursor costs one row");
+  assert.deepEqual(
+    next.work,
+    {
+      calls: {},
+      rowsReturned: 51,
+      scans: [],
+      seeks: [
+        "SEARCH s USING INDEX sessions_created (created_at>?)",
+        "SEARCH q USING INDEX queued_starts_created ((created_at,session_id)>(?,?))",
+      ],
+    },
+    "the cursor costs one row and both tables seek past it",
+  );
 
   const unpagedHttp = await world.fetch(world.owner, "GET", "/v1/sessions");
   assert.equal(unpagedHttp.status, 400);
@@ -153,7 +166,7 @@ test("a session list page returns one row a session and reads no stored object a
   assert.deepEqual(queuedPage.ids, paged.toSpliced(49, 1).slice(0, 50));
   assert.deepEqual(
     queuedPage.work,
-    { calls: {}, rowsReturned: 110, scans: QUEUED_STARTS_SCAN },
-    "the page reads all 30 queued starts and each one's start, though none of them is on it",
+    { calls: {}, rowsReturned: 110, scans: [], seeks: FIRST_PAGE_SEEKS },
+    "the queued starts cost at most a page: up to 50 queued rows and one start read each",
   );
 });
