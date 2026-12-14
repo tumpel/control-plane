@@ -23,7 +23,8 @@
     "test": "npm test --workspaces --if-present && npm run test:scripts",
     "test:scripts": "node --test --test-timeout=30000 npm-scripts/*.test.mjs",
     "release:update-dashboard": "node npm-scripts/update-dashboard.mjs",
-    "db:schema": "node npm-scripts/db-schema.mjs"
+    "db:schema": "node npm-scripts/db-schema.mjs",
+    "dashboard:protocol": "node npm-scripts/dashboard-protocol.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.0",
