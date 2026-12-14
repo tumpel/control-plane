@@ -365,7 +365,7 @@ export interface StartCheck {
 }
 
 type CheckFailure =
-  | (Refused & { kind: "PersonaNotFound" | "Catalog" | "SecretSetUnreadable" })
+  | (Refused & { kind: "PersonaNotFound" | "Catalog" | "ModelUnsupported" | "SecretSetUnreadable" })
   | (Refused & { kind: "CredentialRefused" })
   | (Refused & { kind: "SecretSetUnionRefused" });
 
@@ -412,7 +412,7 @@ export const checkStart = (check: StartCheck): Accepted<HarnessCatalogEntry> | C
   const support = credential?.credential.modelSupport;
   if (credential !== undefined && support?.kind === "Listed" && !support.models.includes(check.model)) {
     return {
-      kind: "Catalog",
+      kind: "ModelUnsupported",
       ...refuse(422, {
         code: "InvalidRequest",
         title: "Model not listed for the credential",
@@ -542,6 +542,8 @@ export const refusalCode = (reply: StartFailure | SendFailure): z.infer<typeof S
   switch (reply.kind) {
     case "Catalog":
       return "HarnessNotInCatalog";
+    case "ModelUnsupported":
+      return "ModelUnsupported";
     case "CredentialRefused":
       return "CredentialExpired";
     case "Stranded":

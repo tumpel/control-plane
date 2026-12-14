@@ -1538,7 +1538,7 @@ suite("sessions", () => {
   });
 
   test("a start refuses a model outside a Listed credential's models and leaves a ProviderChecked one unchecked", async () => {
-    const { bearer, host, tenantId } = await tenant();
+    const { bearer, host, tenantId, getJson } = await tenant();
     await installPrebuiltApp(tenantId);
     const personaOf = async (secrets: unknown[]): Promise<string> => {
       const created = await postJson("/v1/secret-sets", { name: `Codex ${newId()}`, secrets }, bearer);
@@ -1553,6 +1553,18 @@ suite("sessions", () => {
       return PersonaSchema.parse(await persona.json()).personaId;
     };
     const start = { repository: "https://github.com/prebuilt/app", model: "gpt-5.3-codex", prompt: "hello" };
+    const listed = [
+      "gpt-6.2-sol",
+      "gpt-6.2-astra",
+      "gpt-6.1-sol",
+      "gpt-6.1-terra",
+      "gpt-6-astra",
+      "gpt-6-sol",
+      "gpt-6-luna",
+      "gpt-5.6-sol",
+      "gpt-5.6-terra",
+      "gpt-5.6-luna",
+    ];
 
     const chatgpt = await personaOf([
       {
@@ -1567,10 +1579,13 @@ suite("sessions", () => {
     assert.equal(refused.status, 422);
     const problem = ProblemSchema.parse(await refused.json());
     assert.equal(problem.code, "InvalidRequest");
-    assert.match(
-      problem.detail,
-      /CODEX_AUTH_JSON, which takes only gpt-6\.2-sol, .*, gpt-5\.6-luna; gpt-5\.3-codex is not one of them$/,
-    );
+    assert.ok(problem.detail.includes(start.model), problem.detail);
+    assert.ok(problem.detail.includes(listed.join(", ")), problem.detail);
+    const events = await getJson("/v1/events?afterEventId=0&event=StartRefused", EventPageSchema);
+    assert.equal(events.events.length, 1);
+    const [event] = events.events;
+    assert.ok(event?.event === "StartRefused");
+    assert.equal(event.refusal.code, "ModelUnsupported");
 
     const apiKey = await personaOf([{ kind: "Variable", name: "OPENAI_API_KEY", value: "sk-test" }]);
     const started = await postJson("/v1/sessions", { ...start, personaId: apiKey }, bearer);
@@ -1627,7 +1642,7 @@ suite("sessions", () => {
     );
   }
 
-  test("a Vibe start on a model the catalog does not list passes it to the host with the Mistral key", async () => {
+  test("a Vibe start passes its listed model to the host with the Mistral key", async () => {
     const { bearer, host, tenantId, tool } = await tenant();
     await installPrebuiltApp(tenantId);
     const created = await postJson(
@@ -1647,7 +1662,7 @@ suite("sessions", () => {
     );
     assert.equal(persona.status, 200, await persona.clone().text());
     const { personaId } = PersonaSchema.parse(await persona.json());
-    const model = "mistral-medium-3.5";
+    const model = "mistral-large-4-0";
     await tool(
       "tumpel_session_start",
       { repository: "https://github.com/prebuilt/app", personaId, model, prompt: "hello" },
@@ -1727,7 +1742,7 @@ suite("sessions", () => {
     assert.equal(persona.status, 200, await persona.clone().text());
     const { personaId } = PersonaSchema.parse(await persona.json());
     const start = { repository: "https://github.com/acme/app.git", personaId, prompt: "hello" };
-    const model = "pro";
+    const model = "gemini-2.5-pro";
     await tool("tumpel_session_start", { ...start, model }, StartedSessionSchema);
     const turn = await host.next("TurnOffer");
     assert.equal(turn.model, model);
