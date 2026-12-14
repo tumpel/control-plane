@@ -29,13 +29,56 @@ test("an operation that answers a new schema without a required field is a break
   served.paths["/v1/invitations"].post.responses["200"].content["application/json"].schema = {
     $ref: "#/components/schemas/InvitationSent",
   };
-  assert.deepEqual(protocolBreaks(pinned, served), ["POST /v1/invitations 200: acceptUrl no longer required"]);
+  assert.deepEqual(protocolBreaks(pinned, served), ["POST /v1/invitations 200: acceptUrl removed"]);
 });
 
 test("a pinned operation the served protocol drops is a break", () => {
   const served = spec("@tumpel/openapi");
   delete served.paths["/v1/invitations"].post;
   assert.deepEqual(protocolBreaks(pinned, served), ["POST /v1/invitations: operation removed"]);
+});
+
+test("a session response that switches to a schema without the state discriminator is a break", () => {
+  const served = spec("@tumpel/openapi");
+  served.paths["/v1/sessions/{sessionId}"].get.responses["200"].content["application/json"].schema = {
+    $ref: "#/components/schemas/SessionBase",
+  };
+  assert.deepEqual(protocolBreaks(pinned, served), [
+    "GET /v1/sessions/{sessionId} 200: the body lost its discriminator state",
+  ]);
+});
+
+test("a success response or its JSON body the served protocol drops is a break", () => {
+  const noContent = spec("@tumpel/openapi");
+  const responses = noContent.paths["/v1/invitations"].post.responses;
+  responses["204"] = { description: "The invitation was sent." };
+  delete responses["200"];
+  assert.deepEqual(protocolBreaks(pinned, noContent), ["POST /v1/invitations 200: response removed"]);
+
+  const noBody = spec("@tumpel/openapi");
+  delete noBody.paths["/v1/invitations"].post.responses["200"].content;
+  assert.deepEqual(protocolBreaks(pinned, noBody), ["POST /v1/invitations 200: application/json body removed"]);
+});
+
+test("a map whose values change type is a break", () => {
+  const served = spec("@tumpel/openapi");
+  served.components.schemas.PrebuildPreview.properties.containerEnv.additionalProperties = { type: "integer" };
+  assert.deepEqual(protocolBreaks(pinned, served), [
+    "POST /v1/prebuilds/preview 200: containerEnv.* changed type from string to integer",
+  ]);
+});
+
+test("an optional field the served protocol removes is a break on every response that reads it", () => {
+  const served = spec("@tumpel/openapi");
+  delete served.components.schemas.Persona.properties.boxDiskMib;
+  assert.deepEqual(protocolBreaks(pinned, served), [
+    "POST /v1/personas 200: boxDiskMib removed",
+    "GET /v1/personas 200: [].boxDiskMib removed",
+    "GET /v1/personas/{personaId} 200: boxDiskMib removed",
+    "PUT /v1/personas/{personaId} 200: boxDiskMib removed",
+    "PATCH /v1/personas/{personaId} 200: boxDiskMib removed",
+    "POST /v1/personas/{personaId}/file-patches 200: boxDiskMib removed",
+  ]);
 });
 
 test("an alias that differs from the dashboard's manifest names both URLs", () => {

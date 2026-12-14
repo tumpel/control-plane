@@ -28,6 +28,9 @@ const schemaBreaks = (pinned, served, pinnedSchema, servedSchema, at, seen) => {
   if (variants !== undefined) {
     const servedVariants = after.node.oneOf ?? after.node.anyOf ?? [];
     const mapping = before.node.discriminator?.mapping;
+    const tag = before.node.discriminator?.propertyName;
+    if (mapping !== undefined && after.node.discriminator?.propertyName !== tag)
+      return [`${where} lost its discriminator ${tag}`];
     if (mapping !== undefined)
       return Object.entries(mapping)
         .filter(([key]) => after.node.discriminator?.mapping?.[key] !== undefined)
@@ -51,13 +54,27 @@ const schemaBreaks = (pinned, served, pinnedSchema, servedSchema, at, seen) => {
     return schemaBreaks(pinned, served, before.node.items, after.node.items, `${at}[]`, seen);
   const required = after.node.required ?? [];
   const properties = after.node.properties ?? {};
+  const values = before.node.additionalProperties;
   return [
+    ...Object.keys(before.node.properties ?? {})
+      .filter((name) => properties[name] === undefined)
+      .map((name) => `${field(name)} removed`),
     ...(before.node.required ?? [])
-      .filter((name) => !required.includes(name))
+      .filter((name) => properties[name] !== undefined && !required.includes(name))
       .map((name) => `${field(name)} no longer required`),
     ...Object.entries(before.node.properties ?? {})
       .filter(([name]) => properties[name] !== undefined)
       .flatMap(([name, schema]) => schemaBreaks(pinned, served, schema, properties[name], field(name), seen)),
+    ...(typeof values === "object"
+      ? schemaBreaks(
+          pinned,
+          served,
+          values,
+          typeof after.node.additionalProperties === "object" ? after.node.additionalProperties : {},
+          field("*"),
+          seen,
+        )
+      : []),
   ];
 };
 
@@ -67,16 +84,18 @@ export const protocolBreaks = (pinned, served) =>
       const name = `${method.toUpperCase()} ${path}`;
       const counterpart = served.paths[path]?.[method];
       if (counterpart === undefined) return [`${name}: operation removed`];
-      return Object.entries(operation.responses)
-        .filter(([status]) => counterpart.responses[status] !== undefined)
-        .flatMap(([status, response]) =>
-          Object.entries(response.content ?? {})
-            .filter(([type]) => counterpart.responses[status].content?.[type] !== undefined)
-            .flatMap(([type, { schema }]) =>
-              schemaBreaks(pinned, served, schema, counterpart.responses[status].content[type].schema, "", new Map()),
-            )
-            .map((change) => `${name} ${status}: ${change}`),
-        );
+      return Object.entries(operation.responses).flatMap(([status, response]) => {
+        const answer = counterpart.responses[status];
+        const success = status.startsWith("2");
+        if (answer === undefined) return success ? [`${name} ${status}: response removed`] : [];
+        return Object.entries(response.content ?? {})
+          .flatMap(([type, { schema }]) => {
+            const body = answer.content?.[type];
+            if (body === undefined) return success ? [`${type} body removed`] : [];
+            return schemaBreaks(pinned, served, schema, body.schema, "", new Map());
+          })
+          .map((change) => `${name} ${status}: ${change}`);
+      });
     }),
   );
 
