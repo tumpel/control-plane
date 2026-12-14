@@ -23,9 +23,9 @@
   },
   "dependencies": {
     "@block65/webcrypto-web-push": "^2.0.0",
-    "@tumpel/api": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.11/tumpel-api-2.0.0-rc.11.tgz",
+    "@tumpel/api": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.12/tumpel-api-2.0.0-rc.12.tgz",
     "@tumpel/pages": "https://github.com/tumpel/dashboard/releases/download/v0.20.0/pages-0.20.0.tgz",
-    "@tumpel/schemas": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.11/tumpel-schemas-2.0.0-rc.11.tgz",
+    "@tumpel/schemas": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.12/tumpel-schemas-2.0.0-rc.12.tgz",
     "cron-parser": "^5.10.7",
     "drizzle-orm": "^0.45.4",
     "standardwebhooks": "^1.4.2",
