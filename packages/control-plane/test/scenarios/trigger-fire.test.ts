@@ -456,14 +456,14 @@ test("one status for fifty targets commits fifty turns and drops fifty-five rout
     return prepare(query);
   };
   const tenant = world.tenantSteps() as unknown as {
-    handleForTenant: (request: unknown, writes: number) => Promise<unknown>;
+    handleForTenant: (request: unknown, writes: number, waker: unknown) => Promise<unknown>;
   };
   const handleForTenant = tenant.handleForTenant.bind(tenant);
-  tenant.handleForTenant = async (request, writes) => {
+  tenant.handleForTenant = async (request, writes, waker) => {
     counted.tenantCalls += 1;
     inTenant += 1;
     try {
-      return await handleForTenant(request, writes);
+      return await handleForTenant(request, writes, waker);
     } finally {
       inTenant -= 1;
     }
