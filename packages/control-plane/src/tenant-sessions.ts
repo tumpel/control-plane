@@ -938,7 +938,7 @@ const boxSizeOf = (session: SessionRow): BoxSize => ({
 export const memberRows = (sql: SqlStorage, secretSetId: string): MemberRow[] =>
   sql
     .exec<MemberRow>(
-      `SELECT secret_values.name, secret_values.kind, secret_values.sealed, secret_values.updated_at,
+      `SELECT secret_values.name, secret_values.kind, secret_values.sealed, secret_values.updated_at, secret_values.revision,
         secret_credentials.provider, secret_expiries.expires_at
       FROM secret_values
       LEFT JOIN secret_credentials USING (secret_set_id, name)
@@ -1470,14 +1470,28 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return keyStoreOf(this.env).unwrap(wrapped);
   }
 
-  protected secretSetRevision(secretSetId: string, now: number): number {
-    const { secretSets } = tenantSchema;
-    const set = durableDb(this.ctx.storage, tenantSchema)
-      .select({ updatedAt: secretSets.updatedAt })
-      .from(secretSets)
-      .where(eq(secretSets.secretSetId, secretSetId))
-      .get();
-    return set === undefined ? now : Math.max(now, set.updatedAt + 1);
+  protected writtenRevision(secretSetId: string, name: string | null, now: number): number | undefined {
+    const [set] = this.ctx.storage.sql
+      .exec<{ revision: number }>(
+        "UPDATE secret_sets SET name = COALESCE(?, name), updated_at = ?, revision = revision + 1 WHERE secret_set_id = ? RETURNING revision",
+        name,
+        now,
+        secretSetId,
+      )
+      .toArray();
+    return set?.revision;
+  }
+
+  protected nextRevision(secretSetId: string, now: number): number {
+    const [set] = this.ctx.storage.sql
+      .exec<{ revision: number }>(
+        "UPDATE secret_sets SET updated_at = ?, revision = revision + 1 WHERE secret_set_id = ? RETURNING revision",
+        now,
+        secretSetId,
+      )
+      .toArray();
+    if (set === undefined) throw new Error(`secret set ${secretSetId} vanished during a write to its members`);
+    return set.revision;
   }
 
   protected replaceCredentialMember(
@@ -1488,16 +1502,17 @@ export abstract class TenantSessions extends DurableObject<Env> {
     now: number,
   ): void {
     const sql = this.ctx.storage.sql;
-    const revision = this.secretSetRevision(secretSetId, now);
+    const revision = this.nextRevision(secretSetId, now);
     for (const table of ["secret_expiries", "secret_credentials", "secret_values"]) {
       sql.exec(`DELETE FROM ${table} WHERE secret_set_id = ? AND name = ?`, secretSetId, member.name);
     }
     sql.exec(
-      "INSERT INTO secret_values (secret_set_id, name, kind, sealed, updated_at) VALUES (?, ?, ?, ?, ?)",
+      "INSERT INTO secret_values (secret_set_id, name, kind, sealed, updated_at, revision) VALUES (?, ?, ?, ?, ?, ?)",
       secretSetId,
       member.name,
       member.kind,
       sealed,
+      now,
       revision,
     );
     sql.exec(
@@ -1512,7 +1527,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       member.name,
       expiresAt,
     );
-    sql.exec("UPDATE secret_sets SET updated_at = ? WHERE secret_set_id = ?", revision, secretSetId);
   }
 
   private handoverHolder(
@@ -1522,7 +1536,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     | {
         secretSetId: string;
         memberName: string;
-        memberUpdatedAt: number;
+        memberRevision: number;
       }
     | undefined {
     const { credentialHandoverHolders: holder, credentialHandovers: handover } = tenantSchema;
@@ -1537,7 +1551,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .select({
         secretSetId: holder.secretSetId,
         memberName: holder.memberName,
-        memberUpdatedAt: holder.memberUpdatedAt,
+        memberRevision: holder.memberRevision,
       })
       .from(holder)
       .where(eq(holder.credentialHandoverId, latest))
@@ -1554,24 +1568,28 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (held === undefined) return;
     const { secretValues: values, secretExpiries: expiries, personaSecretSets: bindings, secretSets } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
-    const { secretSetId, memberName, memberUpdatedAt } = held;
+    const { secretSetId, memberName, memberRevision } = held;
     const sealed = await seal(await this.dataKey(), credentialFile, sealContext(secretSetId, memberName));
     const expiresAt = accessTokenExpiry(credentialFile);
     this.ctx.storage.transactionSync(() => {
-      const now = this.secretSetRevision(secretSetId, Math.max(Date.now(), memberUpdatedAt + 1));
+      const now = Date.now();
       const currentBinding = db
         .select({ secretSetId: bindings.secretSetId })
         .from(bindings)
         .where(and(eq(bindings.personaId, session.persona_id), eq(bindings.secretSetId, secretSetId)));
       const written = db
         .update(values)
-        .set({ sealed, updatedAt: now })
+        .set({
+          sealed,
+          updatedAt: now,
+          revision: query`(SELECT ${secretSets.revision} + 1 FROM ${secretSets} WHERE ${secretSets.secretSetId} = ${secretSetId})`,
+        })
         .where(
           and(
             eq(values.secretSetId, secretSetId),
             eq(values.name, memberName),
             eq(values.kind, "CredentialFile"),
-            eq(values.updatedAt, memberUpdatedAt),
+            eq(values.revision, memberRevision),
             inArray(values.secretSetId, currentBinding),
           ),
         )
@@ -1584,7 +1602,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
           .where(and(eq(expiries.secretSetId, secretSetId), eq(expiries.name, memberName)))
           .run();
       }
-      db.update(secretSets).set({ updatedAt: now }).where(eq(secretSets.secretSetId, secretSetId)).run();
+      db.update(secretSets)
+        .set({ updatedAt: now, revision: query`${secretSets.revision} + 1` })
+        .where(eq(secretSets.secretSetId, secretSetId))
+        .run();
     });
   }
 
@@ -5073,6 +5094,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
           secretSetId: harnessHolder.set.secretSetId,
           memberName: harnessHolder.row.name,
           memberUpdatedAt: harnessHolder.row.updated_at,
+          memberRevision: harnessHolder.row.revision,
         })
         .run();
     });

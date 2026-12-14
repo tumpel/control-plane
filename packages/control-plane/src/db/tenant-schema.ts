@@ -124,6 +124,7 @@ export const credentialHandoverHolders = sqliteTable("credential_handover_holder
   secretSetId: text("secret_set_id").notNull(),
   memberName: text("member_name").notNull(),
   memberUpdatedAt: integer("member_updated_at").notNull(),
+  memberRevision: integer("member_revision").notNull().default(sql`0`),
 });
 
 export const credentialHandovers = sqliteTable(
@@ -726,6 +727,7 @@ export const secretSets = sqliteTable(
     name: text("name").notNull(),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
+    revision: integer("revision").notNull().default(sql`0`),
   },
   (table) => [unique().on(table.name)],
 );
@@ -740,6 +742,7 @@ export const secretValues = sqliteTable(
     kind: text("kind").notNull(),
     sealed: text("sealed").notNull(),
     updatedAt: integer("updated_at").notNull(),
+    revision: integer("revision").notNull().default(sql`0`),
   },
   (table) => [primaryKey({ columns: [table.secretSetId, table.name] })],
 );

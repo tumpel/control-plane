@@ -5,6 +5,7 @@ import { keyPrefixMismatch, type MemberRow, planUpdate, storedKeys } from "../sr
 const row = (fields: Partial<MemberRow> & Pick<MemberRow, "name" | "kind">): MemberRow => ({
   sealed: "sealed",
   updated_at: 1794686269152,
+  revision: 0,
   provider: null,
   expires_at: null,
   ...fields,
