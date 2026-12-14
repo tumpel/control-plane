@@ -789,11 +789,6 @@ test("a concurrent apply cannot mix a new crew with an older persona read", asyn
       return inherited.call(this, request);
     }
     hold = false;
-    if (request.operation === "listConfigResources") {
-      reading = true;
-      await blocked;
-      return inherited.call(this, request);
-    }
     const response = await inherited.call(this, request);
     reading = true;
     await blocked;
@@ -817,7 +812,8 @@ test("a concurrent apply cannot mix a new crew with an older persona read", asyn
   await apply({ ...config, crews: [crew] }, local, SECRET);
   release();
   const applied = await applying;
-  assert.equal(applied.status, 200, await applied.clone().text());
+  assert.equal(applied.status, 409, await applied.clone().text());
+  assert.equal(ProblemSchema.parse(await applied.json()).code, "Conflict");
   assert.deepEqual(await plan(config, local), []);
   await apply({ ...FIXTURE, crews: [] }, local, SECRET);
 });
