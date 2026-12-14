@@ -114,12 +114,7 @@ test("crew subscriptions require persona MCP at creation and while Active or Pau
   });
   assert.equal(world.tenantRowsWritten() - disabledWritten, 0);
 
-  const pausedCrew = await world.fetch(
-    world.owner,
-    "POST",
-    `${activePath}/pause`,
-    JSON.stringify({ message: "hold" }),
-  );
+  const pausedCrew = await world.fetch(world.owner, "POST", `${activePath}/pause`, JSON.stringify({ message: "hold" }));
   assert.equal(pausedCrew.status, 200);
   const replacement = {
     name: persona.name,
