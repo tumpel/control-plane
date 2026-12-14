@@ -211,7 +211,7 @@ test("a subscription wakes a Suspended session on the host holding its retained 
   assert.ok((await world.subscription(subscription.subscriptionId)).cursorEventId > subscription.cursorEventId);
 });
 
-test("a subscription survives SessionArchived and delivers to the archived session, and a targeted trigger wakes an archived session once", async (t) => {
+test("SessionArchived ends Active and Paused subscriptions without a later delivery, and a targeted trigger still wakes it once", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host1 = await world.hostOnline("host-1");
@@ -219,12 +219,26 @@ test("a subscription survives SessionArchived and delivers to the archived sessi
   await installApp(world.db, TENANT_ID, "acme");
 
   const foreman = await world.startSession({ prompt: "lead across archive", tags: ["role:foreman"] });
-  const subscription = await world.subscribe(foreman, {
+  const active = await world.subscribe(foreman, {
     prompt: "react to crew completion",
     goal: "every task is merged",
     events: ["TurnCompleted"],
     crewTags: ["crew:archived"],
   });
+  const paused = await world.subscribe(foreman, {
+    prompt: "review paused crew completion",
+    goal: "every paused task is merged",
+    events: ["TurnCompleted"],
+    crewTags: ["crew:archived"],
+  });
+  const pause = await world.fetch(
+    world.owner,
+    "POST",
+    `/v1/subscriptions/${paused.subscriptionId}/pause`,
+    JSON.stringify({ message: "Hold this subscription before archive" }),
+  );
+  assert.equal(pause.status, 200, await pause.clone().text());
+  assert.equal((await world.subscription(paused.subscriptionId)).state, "Paused");
   const first = await host1.next("TurnOffer");
   await host1.claims(first);
   await host1.finishes(first);
@@ -232,8 +246,13 @@ test("a subscription survives SessionArchived and delivers to the archived sessi
 
   const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${foreman.sessionId}/archive`);
   assert.equal(archived.status, 200, await archived.clone().text());
-  assert.equal(SessionSchema.parse(await archived.json()).state, "Archived");
-  assert.equal((await world.subscription(subscription.subscriptionId)).state, "Active");
+  const archivedSession = SessionSchema.parse(await archived.json());
+  assert.equal(archivedSession.state, "Archived");
+  for (const { subscriptionId } of [active, paused]) {
+    const ended = await world.subscription(subscriptionId);
+    assert.equal(ended.state === "Ended" ? ended.reason : ended.state, "SessionArchived");
+    assert.equal(ended.updatedAt, archivedSession.updatedAt);
+  }
 
   const host2 = await world.hostOnline("host-2");
   await host1.closesSocket();
@@ -244,21 +263,23 @@ test("a subscription survives SessionArchived and delivers to the archived sessi
   assert.equal(crewOffer.sessionId, crew.sessionId);
   await host2.claims(crewOffer);
   await host2.finishes(crewOffer);
+  await world.tick(0);
 
-  const delivery = await host2.next("TurnOffer");
-  assert.equal(delivery.sessionId, foreman.sessionId);
-  assert.notEqual(delivery.boxId, first.boxId);
-  assert.deepEqual(delivery.snapshots, []);
-  assert.match(delivery.prompt, new RegExp(`"sessionId":"${crew.sessionId}"`));
-  await host2.claims(delivery);
-  await host2.finishes(delivery);
-  assert.equal((await world.session(foreman.sessionId)).state, "Idle");
-  assert.ok((await world.subscription(subscription.subscriptionId)).cursorEventId > subscription.cursorEventId);
-
-  const archivedAgain = await world.fetch(world.owner, "POST", `/v1/sessions/${foreman.sessionId}/archive`);
-  assert.equal(archivedAgain.status, 200, await archivedAgain.clone().text());
-  assert.equal(SessionSchema.parse(await archivedAgain.json()).state, "Archived");
-  await host2.says({ type: "BoxGone", sessionId: foreman.sessionId, boxId: delivery.boxId });
+  assert.equal(host2.holds("TurnOffer"), false);
+  assert.equal((await world.session(foreman.sessionId)).state, "Archived");
+  assert.equal((await world.subscription(active.subscriptionId)).cursorEventId, active.cursorEventId);
+  assert.equal((await world.subscription(paused.subscriptionId)).cursorEventId, paused.cursorEventId);
+  assert.equal(
+    Number(
+      world.tenantSql().exec("SELECT COUNT(*) AS count FROM turns WHERE session_id = ?", foreman.sessionId).one()
+        .count,
+    ),
+    1,
+  );
+  assert.deepEqual(
+    world.tenantSql().exec("SELECT turn_id FROM turn_resends WHERE session_id = ?", foreman.sessionId).toArray(),
+    [],
+  );
 
   const created = await world.fetch(
     world.owner,
@@ -275,7 +296,7 @@ test("a subscription survives SessionArchived and delivers to the archived sessi
 
   const woken = await host2.next("TurnOffer");
   assert.equal(woken.sessionId, foreman.sessionId);
-  assert.notEqual(woken.boxId, delivery.boxId);
+  assert.notEqual(woken.boxId, first.boxId);
   assert.deepEqual(woken.snapshots, []);
   assert.equal(woken.prompt, `agent-review on ${HEAD} reads success`);
   await host2.claims(woken);
@@ -297,6 +318,45 @@ test("a subscription survives SessionArchived and delivers to the archived sessi
   assert.equal((await deliverStatus(world, "success")).status, 204);
   await world.settle();
   assert.equal(host2.holds("TurnOffer"), false);
+});
+
+test("an archive rolls back when ending a subscription fails", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const session = await world.startSession({ prompt: "archive atomically", tags: [] });
+  const offer = await host.next("TurnOffer");
+  await host.claims(offer);
+  await host.finishes(offer);
+  const subscription = await world.subscribe(await world.session(session.sessionId), {
+    prompt: "react to completion",
+    goal: "the work is done",
+    events: ["TurnCompleted"],
+    crewTags: [],
+  });
+  world.tenantSql().exec(`CREATE TRIGGER reject_subscription_end BEFORE INSERT ON subscription_ends
+    BEGIN SELECT RAISE(ABORT, 'subscription end refused'); END`);
+  const logged = t.mock.method(console, "error");
+
+  const failed = await world.fetch(world.owner, "POST", `/v1/sessions/${session.sessionId}/archive`);
+
+  assert.equal(failed.status, 500, await failed.clone().text());
+  assert.equal(ProblemSchema.parse(await failed.json()).code, "UnexpectedFault");
+  const fault = logged.mock.calls.find((call) => call.arguments[0] === "UnexpectedFault")?.arguments[1];
+  assert.match(String(fault), /subscription end refused/);
+  assert.equal((await world.session(session.sessionId)).state, "Idle");
+  assert.equal((await world.subscription(subscription.subscriptionId)).state, "Active");
+  assert.deepEqual(
+    world.tenantSql().exec("SELECT * FROM pending_discards WHERE session_id = ?", session.sessionId).toArray(),
+    [],
+  );
+  assert.equal(host.holds("BoxDiscard"), false);
+
+  world.tenantSql().exec("DROP TRIGGER reject_subscription_end");
+  const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${session.sessionId}/archive`);
+  assert.equal(archived.status, 200, await archived.clone().text());
+  const ended = await world.subscription(subscription.subscriptionId);
+  assert.equal(ended.state === "Ended" ? ended.reason : ended.state, "SessionArchived");
 });
 
 test("a targeted trigger wakes a Suspended session on the host holding its retained disk and deletes itself once", async (t) => {

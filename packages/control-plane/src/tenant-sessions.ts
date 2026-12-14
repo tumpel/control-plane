@@ -4095,11 +4095,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const sql = this.ctx.storage.sql;
     const detail = "the session was archived while the turn waited for a box, so the turn never ran";
-    for (const turnId of this.waitingTurns(sessionId)) this.cancelWaiting(sessionId, turnId, "Cancelled", detail, now);
-    cancelResend(this.ctx.storage, sessionId);
-    cancelWakes(this.ctx.storage, sessionId);
     const discards = session.state === "Idle" || (session.state === "Suspended" && !diskGone);
     const { restoring, storageKeys } = this.ctx.storage.transactionSync(() => {
+      for (const turnId of this.waitingTurns(sessionId)) this.cancelWaiting(sessionId, turnId, "Cancelled", detail, now);
+      cancelResend(this.ctx.storage, sessionId);
+      cancelWakes(this.ctx.storage, sessionId);
       if (discards) {
         durableDb(this.ctx.storage, tenantSchema)
           .insert(tenantSchema.pendingDiscards)
