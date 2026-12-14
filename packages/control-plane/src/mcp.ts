@@ -487,7 +487,7 @@ export const TOOLS: ToolDefinition[] = [
     "POST",
     "/v1/crews",
     CrewCreateSchema,
-    "Create a crew: a name unique in the tenant, foremanPersonaId, the persona its foreman sessions run, members, each a personaId, the model its sessions run and a one-line description of the work it is for, in the order a ruling offers them, and picker {kind: Foreman}, the foreman picks the member. The same persona may appear on different models. Refused NotFound naming a persona the tenant lacks, InvalidRequest when a persona and model pair repeats, and Conflict when the name is taken. A crew never starts a session; start the picked member with tumpel_session_start.",
+    "Create a crew: a name unique in the tenant, foremanPersonaId, the persona its foreman sessions run, members, each a personaId, the model its sessions run and a one-line description of the work it is for, in the order a ruling offers them, and picker, {kind: Foreman} when the foreman picks the member or {kind: Arbiter, arbiterId} when that arbiter rules. The same persona may appear on different models. Refused NotFound naming a persona or arbiter the tenant lacks, InvalidRequest when a persona and model pair repeats, and Conflict when the name is taken. A crew never starts a session; start the picked member with tumpel_session_start.",
   ),
   rest("tumpel_crew_list", "GET", "/v1/crews", NO_ARGUMENTS, "List the tenant's crews with their members and picker."),
   rest(
@@ -527,7 +527,13 @@ export const TOOLS: ToolDefinition[] = [
     ArbiterPathSchema.extend(ArbiterUpdateSchema.shape),
     "Replace an arbiter's name, provider, model and secretSetId. A turn may name only a secret set of its session's persona; any other is refused Forbidden.",
   ),
-  rest("tumpel_arbiter_delete", "DELETE", "/v1/arbiters/{arbiterId}", ArbiterPathSchema, "Delete an arbiter."),
+  rest(
+    "tumpel_arbiter_delete",
+    "DELETE",
+    "/v1/arbiters/{arbiterId}",
+    ArbiterPathSchema,
+    "Delete an arbiter; refused while a crew names it.",
+  ),
   rest(
     "tumpel_arbiter_rule",
     "POST",

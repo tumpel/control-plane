@@ -14,16 +14,16 @@ type CrewWritten = TenantResult<"createCrew">["written"];
 type CrewRow = typeof tenantSchema.crews.$inferSelect;
 type CrewMemberRow = typeof tenantSchema.crewMembers.$inferSelect;
 
-const { crews, crewMembers, personas } = tenantSchema;
+const { arbiters, crewArbiters, crews, crewMembers, personas } = tenantSchema;
 
-const toCrew = (row: CrewRow, members: CrewMemberRow[]): Crew =>
+const toCrew = (row: CrewRow, members: CrewMemberRow[], arbiterId: string | null): Crew =>
   CrewSchema.parse({
     crewId: row.crewId,
     tenantId: row.tenantId,
     name: row.name,
     foremanPersonaId: row.foremanPersonaId,
     members: members.map(({ personaId, model, description }) => ({ personaId, model, description })),
-    picker: { kind: "Foreman" },
+    picker: arbiterId === null ? { kind: "Foreman" } : { kind: "Arbiter", arbiterId },
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   });
@@ -40,15 +40,17 @@ export abstract class TenantCrews extends TenantRecallWebhooks {
       .all()
       .map(({ member }) => member);
     return db
-      .select()
+      .select({ crew: crews, arbiterId: crewArbiters.arbiterId })
       .from(crews)
+      .leftJoin(crewArbiters, eq(crewArbiters.crewId, crews.crewId))
       .where(eq(crews.tenantId, tenantId))
       .orderBy(asc(crews.createdAt), asc(crews.crewId))
       .all()
-      .map((row) =>
+      .map(({ crew, arbiterId }) =>
         toCrew(
-          row,
-          members.filter(({ crewId }) => crewId === row.crewId),
+          crew,
+          members.filter(({ crewId }) => crewId === crew.crewId),
+          arbiterId,
         ),
       );
   }
@@ -56,8 +58,9 @@ export abstract class TenantCrews extends TenantRecallWebhooks {
   protected getCrew(tenantId: string, crewId: string): Crew | null {
     const db = durableDb(this.ctx.storage, tenantSchema);
     const row = db
-      .select()
+      .select({ crew: crews, arbiterId: crewArbiters.arbiterId })
       .from(crews)
+      .leftJoin(crewArbiters, eq(crewArbiters.crewId, crews.crewId))
       .where(and(eq(crews.tenantId, tenantId), eq(crews.crewId, crewId)))
       .get();
     if (row === undefined) return null;
@@ -67,7 +70,7 @@ export abstract class TenantCrews extends TenantRecallWebhooks {
       .where(eq(crewMembers.crewId, crewId))
       .orderBy(asc(crewMembers.position))
       .all();
-    return toCrew(row, members);
+    return toCrew(row.crew, members, row.arbiterId);
   }
 
   protected writeCrew(tenantId: string, crewId: string | null, crew: CrewWrite, now: number): CrewWritten {
@@ -84,6 +87,17 @@ export abstract class TenantCrews extends TenantRecallWebhooks {
               .get() === undefined,
         );
         if (missing !== undefined) return { kind: "PersonaNotFound", personaId: missing };
+        const { picker } = crew;
+        if (
+          picker.kind === "Arbiter" &&
+          db
+            .select({ arbiterId: arbiters.arbiterId })
+            .from(arbiters)
+            .where(and(eq(arbiters.tenantId, tenantId), eq(arbiters.arbiterId, picker.arbiterId)))
+            .get() === undefined
+        ) {
+          return { kind: "ArbiterNotFound", arbiterId: picker.arbiterId };
+        }
         const id = crewId ?? newId();
         const fields = { name: crew.name, foremanPersonaId: crew.foremanPersonaId, updatedAt: now };
         if (crewId === null) {
@@ -99,7 +113,10 @@ export abstract class TenantCrews extends TenantRecallWebhooks {
             .get();
           if (updated === undefined) return { kind: "NotFound" };
           db.delete(crewMembers).where(eq(crewMembers.crewId, id)).run();
+          db.delete(crewArbiters).where(eq(crewArbiters.crewId, id)).run();
         }
+        if (picker.kind === "Arbiter")
+          db.insert(crewArbiters).values({ crewId: id, arbiterId: picker.arbiterId }).run();
         crew.members.forEach(({ personaId, model, description }, position) => {
           db.insert(crewMembers).values({ crewId: id, personaId, model, description, position }).run();
         });
@@ -127,6 +144,17 @@ export abstract class TenantCrews extends TenantRecallWebhooks {
       .from(crews)
       .leftJoin(crewMembers, eq(crewMembers.crewId, crews.crewId))
       .where(or(eq(crews.foremanPersonaId, personaId), eq(crewMembers.personaId, personaId)))
+      .orderBy(asc(crews.name))
+      .all()
+      .map(({ name }) => name);
+  }
+
+  protected crewsNaming(arbiterId: string): string[] {
+    return durableDb(this.ctx.storage, tenantSchema)
+      .select({ name: crews.name })
+      .from(crewArbiters)
+      .innerJoin(crews, eq(crews.crewId, crewArbiters.crewId))
+      .where(eq(crewArbiters.arbiterId, arbiterId))
       .orderBy(asc(crews.name))
       .all()
       .map(({ name }) => name);

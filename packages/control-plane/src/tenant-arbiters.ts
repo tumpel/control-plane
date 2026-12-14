@@ -19,6 +19,7 @@ export type ArbiterWritten =
   | { kind: "NotFound" }
   | { kind: "NameTaken" }
   | SecretSetRefusal;
+export type ArbiterDeleted = { kind: "Deleted" } | { kind: "NotFound" } | { kind: "InCrew"; crews: string[] };
 export type ArbiterKey =
   | { kind: "Found"; arbiter: Arbiter; key: string }
   | { kind: "NotFound" }
@@ -81,16 +82,28 @@ export abstract class TenantArbiters extends TenantCrews {
     return { kind: "Written", arbiter };
   }
 
+  protected insertArbiter(tenantId: string, arbiterId: string, arbiter: ArbiterWrite, now: number): void {
+    durableDb(this.ctx.storage, tenantSchema)
+      .insert(arbiters)
+      .values({ ...arbiter, arbiterId, tenantId, createdAt: now, updatedAt: now })
+      .run();
+  }
+
+  protected editArbiter(tenantId: string, arbiterId: string, arbiter: ArbiterWrite, now: number): void {
+    durableDb(this.ctx.storage, tenantSchema)
+      .update(arbiters)
+      .set({ ...arbiter, updatedAt: now })
+      .where(and(eq(arbiters.tenantId, tenantId), eq(arbiters.arbiterId, arbiterId)))
+      .run();
+  }
+
   protected createArbiter(tenantId: string, caller: RequestCaller, arbiter: ArbiterWrite, now: number): ArbiterWritten {
     const arbiterId = newId();
     const written = uniquely(() =>
       this.ctx.storage.transactionSync(() => {
         const refused = this.secretSetRefusal(caller, arbiter.secretSetId);
         if (refused !== null) return refused;
-        durableDb(this.ctx.storage, tenantSchema)
-          .insert(arbiters)
-          .values({ ...arbiter, arbiterId, tenantId, createdAt: now, updatedAt: now })
-          .run();
+        this.insertArbiter(tenantId, arbiterId, arbiter, now);
         return this.arbiterWritten(tenantId, arbiterId);
       }),
     );
@@ -110,33 +123,32 @@ export abstract class TenantArbiters extends TenantCrews {
         if (current === null) return { kind: "NotFound" as const };
         const refused = this.secretSetRefusal(caller, arbiter.secretSetId);
         if (refused !== null) return refused;
-        durableDb(this.ctx.storage, tenantSchema)
-          .update(arbiters)
-          .set({ ...arbiter, updatedAt: now })
-          .where(and(eq(arbiters.tenantId, tenantId), eq(arbiters.arbiterId, arbiterId)))
-          .run();
+        this.editArbiter(tenantId, arbiterId, arbiter, now);
         return this.arbiterWritten(tenantId, arbiterId);
       }),
     );
     return written.ok ? written.value : { kind: "NameTaken" };
   }
 
-  protected deleteArbiter(tenantId: string, arbiterId: string): boolean {
+  protected deleteArbiter(tenantId: string, arbiterId: string): ArbiterDeleted {
+    const crews = this.crewsNaming(arbiterId);
+    if (crews.length > 0) return { kind: "InCrew", crews };
     const deleted = durableDb(this.ctx.storage, tenantSchema)
       .delete(arbiters)
       .where(and(eq(arbiters.tenantId, tenantId), eq(arbiters.arbiterId, arbiterId)))
       .returning({ arbiterId: arbiters.arbiterId })
       .all();
-    return deleted.length > 0;
+    return deleted.length > 0 ? { kind: "Deleted" } : { kind: "NotFound" };
   }
 
-  protected arbitersNaming(secretSetId: string): string[] {
+  protected arbitersNaming(secretSetId: string, moved: ReadonlySet<string> = new Set()): string[] {
     return durableDb(this.ctx.storage, tenantSchema)
-      .select({ name: arbiters.name })
+      .select({ arbiterId: arbiters.arbiterId, name: arbiters.name })
       .from(arbiters)
       .where(eq(arbiters.secretSetId, secretSetId))
       .orderBy(arbiters.name)
       .all()
+      .filter(({ arbiterId }) => !moved.has(arbiterId))
       .map(({ name }) => name);
   }
 
