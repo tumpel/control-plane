@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import { verifyDashboardLock } from "./dashboard-bot.mjs";
@@ -122,8 +122,8 @@ test("authentication and transport errors abort provenance verification", async 
   }
 });
 
-test("an empty dashboard update secret skips despite other token variables", () => {
-  const output = execFileSync("npm", ["run", "release:update-dashboard"], {
+test("an empty dashboard update secret fails despite other token variables", () => {
+  const result = spawnSync("npm", ["run", "release:update-dashboard"], {
     encoding: "utf8",
     env: {
       ...process.env,
@@ -133,7 +133,9 @@ test("an empty dashboard update secret skips despite other token variables", () 
       GITHUB_EVENT_PATH: "/does-not-exist",
     },
   });
-  assert.match(output, /::notice::CONTROL_PLANE_UPDATE_TOKEN is empty; skipping/);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /CONTROL_PLANE_UPDATE_TOKEN is empty; set the repository secret/);
+  assert.doesNotMatch(result.stderr, /does-not-exist/);
 });
 
 test("the lock must name both exact published URLs and verified tarball integrities", () => {
