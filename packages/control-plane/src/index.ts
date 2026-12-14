@@ -700,9 +700,12 @@ const personaWriteRefused = (
   name: string,
 ): Response => {
   if ("kind" in written) {
-    throw new Error(
-      `${operation} of persona ${name} was refused as ${written.kind}, which the tenant never answers yet`,
-    );
+    return problem(409, {
+      code: "PersonaHasCrewSubscriptions",
+      title: "Persona has crew subscriptions",
+      detail: `persona ${name} cannot disable tumpel MCP while crew subscriptions ${written.subscriptionIds.join(", ")} are Active or Paused`,
+      fix: "End or complete those subscriptions first, then edit the persona again",
+    });
   }
   if ("constraint" in written) return conflict(operation, name, written.constraint);
   if (written.reason === "ToolsOwnerRequired") {
