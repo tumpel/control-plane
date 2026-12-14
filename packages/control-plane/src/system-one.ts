@@ -1,8 +1,9 @@
-import type {
-  ArbiterChoiceSchema,
-  ArbiterProviderSchema,
-  ChoiceProbabilitySchema,
-  RulingCostSchema,
+import {
+  type ArbiterChoiceSchema,
+  type ArbiterProviderSchema,
+  type ChoiceProbabilitySchema,
+  type RulingCostSchema,
+  RulingSchema,
 } from "@tumpel/schemas";
 import { z } from "zod";
 import { type Fetch, parseJson } from "./github.ts";
@@ -28,14 +29,14 @@ const AnswerSchema = z.discriminatedUnion("type", [
     type: z.literal("choice"),
     choice: z.string().min(1),
     confidence: ProbabilitySchema,
-    probabilities: z.record(z.string(), ProbabilitySchema).optional(),
+    probabilities: z.record(z.string(), ProbabilitySchema),
   }),
   z.object({ type: z.literal("refusal") }),
 ]);
 
 const SystemOneResponseSchema = z.object({
   id: z.string().optional(),
-  model: z.string().min(1),
+  model: RulingSchema.shape.model,
   provider: z.string().optional(),
   answers: z.object({ [QUESTION]: AnswerSchema }),
   annotations: z
@@ -75,11 +76,20 @@ export type SystemOneResult =
 
 const failed = (error: unknown): Error => (error instanceof Error ? error : new Error(String(error)));
 
+const REDACTED = "[the arbiter's key]";
+
 export const askSystemOne = async (
   fetcher: Fetch,
   call: SystemOneCall,
   timeoutSeconds: number,
 ): Promise<SystemOneResult> => {
+  const result = await ask(fetcher, call, timeoutSeconds);
+  if (result.kind === "Ruled") return result;
+  const redact = (text: string): string => text.replaceAll(call.key, REDACTED);
+  return { ...result, detail: redact(result.detail), fix: redact(result.fix) };
+};
+
+const ask = async (fetcher: Fetch, call: SystemOneCall, timeoutSeconds: number): Promise<SystemOneResult> => {
   const url = `${SYSTEM_ONE_BASE[call.provider]}/v1/systemone`;
   const asked = `${call.provider} model ${call.model}`;
   const response = await fetcher(url, {
@@ -96,6 +106,7 @@ export const askSystemOne = async (
         },
       },
     }),
+    redirect: "manual",
     signal: AbortSignal.timeout(timeoutSeconds * 1000),
   }).catch(failed);
   if (response instanceof Error) {
@@ -111,6 +122,13 @@ export const askSystemOne = async (
       kind: "ProviderFailed",
       detail: `${asked} answered POST ${url} with ${response.status} but its body did not arrive within ${timeoutSeconds} s: ${text.message}`,
       fix: `ask again once ${call.provider} answers; arbiterCallSeconds in TUMPEL_SETTINGS bounds the call`,
+    };
+  }
+  if (response.status >= 300 && response.status < 400) {
+    return {
+      kind: "ProviderFailed",
+      detail: `${asked} answered POST ${url} with redirect ${response.status} to ${response.headers.get("location") ?? "no location"}, which the control plane does not follow`,
+      fix: `check that ${call.provider} still serves System One at ${url}, then ask again`,
     };
   }
   if (response.status === 402) {
@@ -146,13 +164,21 @@ export const askSystemOne = async (
     };
   }
   const keys = new Set(call.choices.map((choice) => choice.key));
-  const probabilities = Object.entries(answer.probabilities ?? {}).map(([key, probability]) => ({ key, probability }));
+  const probabilities = Object.entries(answer.probabilities).map(([key, probability]) => ({ key, probability }));
   const outside = [answer.choice, ...probabilities.map((entry) => entry.key)].filter((key) => !keys.has(key));
   if (outside.length > 0) {
     return {
       kind: "ProviderFailed",
       detail: `${call.provider} model ${model} answered with ${outside.map((key) => JSON.stringify(key)).join(", ")}, outside the keys sent: ${[...keys].join(", ")}`,
-      fix: `ask again, or pick another model for the arbiter if ${model} keeps answering outside the choices`,
+      fix: `ask again, or pick another model for the arbiter if ${call.model} keeps answering outside the choices`,
+    };
+  }
+  const unscored = [...keys].filter((key) => !Object.hasOwn(answer.probabilities, key));
+  if (unscored.length > 0) {
+    return {
+      kind: "ProviderFailed",
+      detail: `${call.provider} model ${model} answered with no probability for ${unscored.map((key) => JSON.stringify(key)).join(", ")}`,
+      fix: `ask again, or pick another model for the arbiter if ${call.model} keeps leaving choices unscored`,
     };
   }
   return {
