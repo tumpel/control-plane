@@ -4137,8 +4137,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
           : [];
       const stored = restoring === undefined ? this.storedSnapshots("WHERE session_id = ?", sessionId) : [];
       const storageKeys = [...unstored, ...stored].map(({ storage_key }) => storage_key);
-      if (session.state !== "Archived") this.setSessionState(sessionId, "Archived", now);
-      this.sessionArchived(sessionId, now);
+      if (session.state === "Archived") this.sessionArchived(sessionId, now);
+      else this.setSessionState(sessionId, "Archived", now);
       const db = durableDb(this.ctx.storage, {});
       db.delete(tenantSchema.suspendedDisks).where(eq(tenantSchema.suspendedDisks.sessionId, sessionId)).run();
       if (restoring !== undefined) return { restoring, storageKeys };

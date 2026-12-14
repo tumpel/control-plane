@@ -348,7 +348,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
   protected override appendEvent(event: NewTenantEvent, now: number): number {
     const eventId = super.appendEvent(event, now);
     if (!("sessionId" in event)) return eventId;
-    if (event.event === "SessionFailed") {
+    if (event.event === "SessionArchived" || event.event === "SessionFailed") {
       for (const row of this.openSubscriptions(event.sessionId)) this.end(row, event.event, now);
     }
     this.matchCrew(event, now);
