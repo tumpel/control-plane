@@ -287,22 +287,29 @@ export class Tenant extends TenantArbiters {
     const storage = this.ctx.storage;
     const due = dueResends(storage, new Date(now).toISOString());
     if (due.length === 0) return;
-    const hosts = await this.hostRecords(tenantId);
+    let hosts: Promise<TenantInput<"sendTurn">["hosts"]> | undefined;
     for (const resend of due) {
       if (pendingResend(storage, resend.turnId) === undefined) continue;
       await this.armAlarm(resend.turnId);
       try {
-        await this.resend(tenantId, resend, hosts, now).catch(async (error: unknown) => {
-          const caller = this.resendCaller(resend.turnId, resend.sessionId, resend.principalId, resend.caller);
-          await this.recordSendRefusal({
-            tenantId,
-            caller,
-            sessionId: resend.sessionId,
-            now,
-            refusal: startRefusal("ImageNotReleased", errorOf(error).message),
+        hosts ??= this.hostRecords(tenantId);
+        await hosts
+          .then((records) => this.resend(tenantId, resend, records, now))
+          .catch((error: unknown) => {
+            if (takeResend(storage, resend.turnId)) {
+              this.appendEvent(
+                {
+                  event: "TurnFailed",
+                  turnId: resend.turnId,
+                  sessionId: resend.sessionId,
+                  reason: "StorageFailed",
+                  detail: errorOf(error).message,
+                },
+                now,
+              );
+            }
+            throw error;
           });
-          throw error;
-        });
       } finally {
         takeResend(storage, resend.turnId);
       }

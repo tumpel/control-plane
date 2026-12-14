@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PersonaSchema, StartRefusedEventSchema, TurnFailureSchema } from "@tumpel/schemas";
+import { PersonaSchema, StartRefusedEventSchema, TurnFailedEventSchema, TurnFailureSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
 import { type Host, PRINCIPAL_ID, TENANT_ID, type TurnOffer, UNMETERED, World } from "./harness/world.ts";
@@ -254,7 +254,7 @@ test("a cleanup fault leaves the next resend armed", async (t) => {
   assert.equal((await host.next("TurnOffer")).sessionId, waiting.sessionId);
 });
 
-test("a throwing resend records its refusal and leaves the next resend and pack cleanup armed", async (t) => {
+test("a throwing resend records StorageFailed and leaves the next resend and pack cleanup armed", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
@@ -288,15 +288,18 @@ test("a throwing resend records its refusal and leaves the next resend and pack 
   await assert.rejects(world.alarmStep(), /release lookup failed/);
   head.mock.restore();
 
-  const listed = await world.fetch(world.owner, "GET", "/v1/events?afterEventId=0&event=StartRefused");
-  const { events } = z.object({ events: StartRefusedEventSchema.array() }).parse(await listed.json());
+  const listed = await world.fetch(world.owner, "GET", "/v1/events?afterEventId=0&event=TurnFailed");
+  const { events } = z.object({ events: TurnFailedEventSchema.array() }).parse(await listed.json());
   assert.deepEqual(
-    events.map((event) => ({ operation: event.operation, refusal: event.refusal, caller: event.caller })),
+    events
+      .filter((event) => event.reason === "StorageFailed")
+      .map((event) => ({ turnId: event.turnId, sessionId: event.sessionId, reason: event.reason, detail: event.detail })),
     [
       {
-        operation: "Send",
-        refusal: { code: "ImageNotReleased", detail: "release lookup failed" },
-        caller: { kind: "Person", principalId: PRINCIPAL_ID },
+        turnId: first.turnId,
+        sessionId: first.sessionId,
+        reason: "StorageFailed",
+        detail: "release lookup failed",
       },
     ],
   );
