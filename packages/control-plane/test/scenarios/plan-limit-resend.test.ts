@@ -98,18 +98,36 @@ test("a drained resend backs off for ten stored retries, then records its last r
 
   await world.tick(reset - Date.now());
   const initialWrites = world.tenantRowsWritten();
-  assert.ok(await world.alarmStep());
+  const rejected = t.mock.method(world.tenantStorage(), "setAlarm", async () => {
+    throw new Error("retry alarm refused");
+  });
+  await assert.rejects(world.alarmStep(), /retry alarm refused/);
+  rejected.mock.restore();
   assert.equal(world.tenantRowsWritten() - initialWrites, 2);
   assert.deepEqual(pending(), { attempts: 1, resend_at: new Date(reset + 30_000).toISOString() });
+  assert.equal((await failure(world, first.turnId)).detail, "The five-hour plan limit was reached");
+  await world.restartTenant();
 
   for (let attempt = 1; attempt <= 10; attempt++) {
     const stored = pending();
     const due = Date.parse(stored.resend_at);
     assert.equal(stored.attempts, attempt);
     if (attempt === 5) await world.restartTenant();
+    if (attempt === 10) {
+      world.tenantSql().exec(`CREATE TRIGGER refuse_start_refused BEFORE INSERT ON events
+        WHEN json_extract(NEW.payload, '$.event') = 'StartRefused'
+        BEGIN SELECT RAISE(ABORT, 'start refusal insert refused'); END`);
+    }
     await world.tick(due - Date.now() - 1);
     assert.equal(await world.alarmStep(), false);
     await world.tick(1);
+    if (attempt === 10) {
+      await assert.rejects(world.alarmStep(), /start refusal insert refused/);
+      assert.deepEqual(pending(), stored);
+      assert.equal((await failure(world, first.turnId)).detail, "The five-hour plan limit was reached");
+      world.tenantSql().exec("DROP TRIGGER refuse_start_refused");
+      await world.restartTenant();
+    }
     const writes = world.tenantRowsWritten();
     assert.ok(await world.alarmStep());
     const written = world.tenantRowsWritten() - writes;
@@ -168,6 +186,37 @@ test("a resend restores the session after retention Off tears down its box", asy
   assert.equal(resent.snapshots?.length, 1);
   assert.equal(resent.prompt, first.prompt);
   assert.equal((await world.turn(resent.turnId)).createdAt, reset);
+});
+
+test("a resend that cannot read its release records the refusal and consumes the row", async (t) => {
+  const world = await World.open({
+    limits: UNMETERED,
+    start: Date.parse("2027-01-01T00:00:00Z"),
+  });
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const { sessionId } = await world.startSession({ prompt: "restore with a release", tags: [], boxRetention: "Off" });
+  const first = host.takeOffer();
+  await host.claims(first);
+  const reset = Date.now() + MINUTE;
+  await planLimit(host, first, reset);
+  await host.answersSnapshot(sessionId);
+  assert.equal((await host.next("BoxTeardown")).boxId, first.boxId);
+  await host.dropsIdleBox(first);
+  assert.equal((await world.session(sessionId)).state, "Stopped");
+  await world.releases.put("current.json", "{");
+
+  await world.tick(reset - Date.now());
+  assert.ok(await world.alarmStep());
+  assert.equal(world.tenantSql().exec("SELECT 1 FROM turn_resends").toArray().length, 0);
+  assert.equal(host.received("TurnOffer").length, 0);
+  assert.equal((await failure(world, first.turnId)).resendAt, undefined);
+  const listed = await world.fetch(world.owner, "GET", "/v1/events?afterEventId=0&event=StartRefused");
+  const { events } = z.object({ events: StartRefusedEventSchema.array() }).parse(await listed.json());
+  assert.equal(events.length, 1);
+  assert.equal(events[0]?.operation, "Send");
+  assert.equal(events[0]?.refusal.code, "ImageNotReleased");
+  assert.match(events[0]?.refusal.detail ?? "", /^the published release is unreadable: current\.json/);
 });
 
 test("a plan limit with a reset at or before the failure has no pending resend", async (t) => {

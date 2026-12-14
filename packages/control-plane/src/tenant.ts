@@ -154,7 +154,12 @@ const DEFAULT_SECRET_SET = "Default";
 const DUE_SEND_RETRIES = 10;
 const DUE_SEND_RETRY_BASE_MS = 30_000;
 
-type DueSend = { attempts: number; take: () => boolean; retry: (at: string) => void };
+type DueSend = {
+  attempts: number;
+  take: () => boolean;
+  retry: (at: string) => void;
+  sendFailed?: (error: unknown) => void;
+};
 
 type PersonaRow = typeof tenantSchema.personas.$inferSelect & { maxIdleSeconds: number | null };
 
@@ -297,17 +302,23 @@ export class Tenant extends TenantArbiters {
       if (pendingResend(storage, resend.turnId) === undefined) continue;
       await this.armAlarm(resend.turnId);
       hosts ??= this.hostRecords(tenantId);
-      await hosts
-        .then((records) => this.resend(tenantId, resend, records, now))
-        .catch((error: unknown) => {
-          storage.transactionSync(() => {
-            if (!takeResend(storage, resend.turnId)) return;
-            const detail = turnFailureDetail(`the resend failed: ${errorOf(error).message}`);
-            storage.sql.exec("UPDATE turn_failures SET detail = ? WHERE turn_id = ?", detail, resend.turnId);
-          });
+      await hosts.then(
+        (records) => this.resend(tenantId, resend, records, now, (error) => this.resendFailed(resend, error)),
+        (error: unknown) => {
+          this.resendFailed(resend, error);
           throw error;
-        });
+        },
+      );
     }
+  }
+
+  private resendFailed({ turnId }: DueResend, error: unknown): void {
+    const storage = this.ctx.storage;
+    storage.transactionSync(() => {
+      if (!takeResend(storage, turnId)) return;
+      const detail = turnFailureDetail(`the resend failed: ${errorOf(error).message}`);
+      storage.sql.exec("UPDATE turn_failures SET detail = ? WHERE turn_id = ?", detail, turnId);
+    });
   }
 
   private async resend(
@@ -315,6 +326,7 @@ export class Tenant extends TenantArbiters {
     { turnId, sessionId, prompt, goal, caller: storedCaller, principalId, attempts }: DueResend,
     hosts: TenantInput<"sendTurn">["hosts"],
     now: number,
+    sendFailed: (error: unknown) => void,
   ): Promise<void> {
     const storage = this.ctx.storage;
     const caller = this.resendCaller(turnId, sessionId, principalId, storedCaller);
@@ -323,6 +335,7 @@ export class Tenant extends TenantArbiters {
       attempts,
       take: () => takeResend(storage, turnId),
       retry: (at) => retryResend(storage, turnId, attempts, at),
+      sendFailed,
     });
   }
 
@@ -352,7 +365,9 @@ export class Tenant extends TenantArbiters {
     due: DueSend,
   ): Promise<void> {
     const record = this.sendRefused(caller, hosts, now, due.take);
-    const sent = await this.sendTurn(
+    const sendFailed = due.sendFailed;
+    let recording = false;
+    const attempting = this.sendTurn(
       tenantId,
       sessionId,
       send,
@@ -360,8 +375,18 @@ export class Tenant extends TenantArbiters {
       hosts,
       now,
       () => (due.take() ? null : { kind: "NotFound" }),
-      record,
+      (launch, session, refusal) => {
+        recording = true;
+        record(launch, session, refusal);
+      },
     );
+    const sent =
+      sendFailed === undefined
+        ? await attempting
+        : await attempting.catch((error: unknown) => {
+            if (!recording) sendFailed(error);
+            throw error;
+          });
     if (sent.kind === "Sent" || sent.kind === "Stranded" || sent.kind === "Unplaced") return;
     const temporary = sent.kind === "Draining" || sent.kind === "ConnectorDisconnected";
     if (temporary && due.attempts < DUE_SEND_RETRIES) {
@@ -375,11 +400,7 @@ export class Tenant extends TenantArbiters {
       return;
     }
     const failure = sendFailure(sent, sessionId, session, hosts);
-    const code = temporary ? ("ImageNotReleased" as const) : refusalCode(failure);
-    if (code === null) {
-      due.take();
-      return;
-    }
+    const code = refusalCode(failure) ?? "ImageNotReleased";
     await this.recordSendRefusal(
       {
         tenantId,

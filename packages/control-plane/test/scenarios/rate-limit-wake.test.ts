@@ -77,6 +77,7 @@ test("a wake refused by a drain keeps its stored retry and sends when the drain 
   const start = JSON.stringify({ personaId, ...START });
   await limitWrites(world, 1);
   const reset = await spendWindow(world, "drained", 1);
+  const refusedAt = new Date().toISOString();
   assert.equal((await world.fetch(foreman.token, "POST", "/v1/sessions", start)).status, 429);
   await host.finishes(foreman.offer);
   await world.releases.put("deploy-drain.json", JSON.stringify({ drainToken: "drain" }));
@@ -90,7 +91,15 @@ test("a wake refused by a drain keeps its stored retry and sends when the drain 
       .exec("SELECT session_id, wake_at, attempts FROM rate_limit_wakes")
       .toArray()
       .map((row) => ({ ...row })),
-    [{ session_id: foreman.session.sessionId, wake_at: retryAt, attempts: 1 }],
+    [{ session_id: foreman.session.sessionId, wake_at: reset, attempts: 1 }],
+  );
+  assert.deepEqual(
+    world
+      .tenantSql()
+      .exec("SELECT session_id, wake_at, due_at FROM rate_limit_wake_retries")
+      .toArray()
+      .map((row) => ({ ...row })),
+    [{ session_id: foreman.session.sessionId, wake_at: reset, due_at: retryAt }],
   );
   assert.equal(host.received("TurnOffer").length, 0);
 
@@ -102,7 +111,10 @@ test("a wake refused by a drain keeps its stored retry and sends when the drain 
   assert.deepEqual(wakes(world), []);
   const woken = await host.next("TurnOffer");
   assert.equal(woken.sessionId, foreman.session.sessionId);
-  assert.match(woken.prompt, /^Tumpel refused your POST \/v1\/sessions at /);
+  assert.equal(
+    woken.prompt,
+    `Tumpel refused your POST /v1/sessions at ${refusedAt} because the tenant sent more writing requests in a minute than its limit allows, and nothing of it was written. The window reset at ${reset}, so send it again now.`,
+  );
   assert.equal((await world.turn(woken.turnId)).state, "Offered");
 });
 
@@ -123,8 +135,31 @@ test("wakes of two windows pending across a tenant restart each deliver their ow
   }
   await host.finishes(foreman.offer);
 
+  await world.releases.put("deploy-drain.json", JSON.stringify({ drainToken: "drain" }));
   await world.restartTenant();
   await world.tick(Date.parse(resets[1] ?? "") - Date.now());
+  assert.ok(await world.alarmStep());
+  const retryAt = new Date(Date.parse(resets[1] ?? "") + 30_000).toISOString();
+  assert.deepEqual(
+    world
+      .tenantSql()
+      .exec(
+        `SELECT w.session_id, w.wake_at, w.attempts, r.due_at FROM rate_limit_wakes w
+         JOIN rate_limit_wake_retries r USING (session_id, wake_at) ORDER BY w.wake_at`,
+      )
+      .toArray()
+      .map((row) => ({ ...row })),
+    [0, 1].map((window) => ({
+      session_id: foreman.session.sessionId,
+      wake_at: resets[window],
+      attempts: 1,
+      due_at: retryAt,
+    })),
+  );
+  assert.equal(host.received("TurnOffer").length, 0);
+
+  await world.releases.delete("deploy-drain.json");
+  await world.tick(30_000);
   assert.ok(await world.alarmStep());
   assert.deepEqual(wakes(world), []);
   const first = await host.next("TurnOffer");
