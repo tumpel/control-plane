@@ -84,14 +84,15 @@ test("a drained resend backs off for ten stored retries, then records its last r
   const reset = Date.now() + MINUTE;
   await planLimit(host, first, reset);
   await host.answersSnapshot(sessionId);
-  const pending = () =>
-    world
+  const pending = () => ({
+    ...world
       .tenantSql()
       .exec<{ attempts: number; resend_at: string }>(
         "SELECT attempts, resend_at FROM turn_resends WHERE turn_id = ?",
         first.turnId,
       )
-      .one();
+      .one(),
+  });
   assert.deepEqual(pending(), { attempts: 0, resend_at: new Date(reset).toISOString() });
   await world.releases.put("deploy-drain.json", JSON.stringify({ drainToken: "drain" }));
 

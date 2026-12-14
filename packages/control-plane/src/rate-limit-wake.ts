@@ -34,6 +34,7 @@ export const storeWake = (
           wakeAt: sql<string>`${wakeAt}`.as("wake_at"),
           action: sql<string>`${action}`.as("action"),
           refusedAt: sql<string>`${refusedAt}`.as("refused_at"),
+          attempts: sql<number>`0`.as("attempts"),
         })
         .from(sessions)
         .where(
