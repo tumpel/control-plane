@@ -18,6 +18,7 @@ export type MemberRow = {
   kind: string;
   sealed: string;
   updated_at: number;
+  revision: number;
   provider: string | null;
   expires_at: string | null;
 };

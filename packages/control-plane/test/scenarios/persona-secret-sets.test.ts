@@ -324,3 +324,24 @@ test("a replacement credential file survives a completion carrying the earlier r
   assert.equal(second.credential.secretSetId, held);
   assert.equal(second.credential.credentialFile?.value, '{"revision":"replacement"}');
 });
+
+test("two member writes in the same millisecond leave the set and its members updated at that time", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const held = await secretSet(world, "Same millisecond", [{ kind: "Variable", name: "FIRST", value: "one" }]);
+  const path = `/v1/secret-sets/${held}/members`;
+
+  await accepted(await request(world, "PUT", path, { kind: "Variable", name: "FIRST", value: "two" }));
+  const written = SecretSetSchema.parse(
+    await accepted(await request(world, "PUT", path, { kind: "Variable", name: "SECOND", value: "three" })),
+  );
+
+  assert.equal(written.updatedAt, Date.now());
+  assert.deepEqual(
+    written.keys.map(({ name, updatedAt }) => ({ name, updatedAt })),
+    [
+      { name: "FIRST", updatedAt: Date.now() },
+      { name: "SECOND", updatedAt: Date.now() },
+    ],
+  );
+});

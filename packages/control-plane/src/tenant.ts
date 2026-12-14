@@ -143,7 +143,7 @@ export type PersonaDeleted =
 
 type SecretMember = SecretSetWrite["secrets"][number];
 
-type SealedMember = { member: MemberUpdate; sealed: string; updatedAt?: number };
+type SealedMember = { member: MemberUpdate; sealed: string; kept?: { updatedAt: number; revision: number } };
 
 const DEFAULT_PERSONA = { name: "Default", harness: "ClaudeCode" } as const;
 const DEFAULT_SECRET_SET = "Default";
@@ -1312,15 +1312,21 @@ export class Tenant extends TenantArbiters {
     );
   }
 
-  private writeMember(secretSetId: string, { member, sealed, updatedAt }: SealedMember, revision: number): void {
+  private writeMember(
+    secretSetId: string,
+    { member, sealed, kept }: SealedMember,
+    now: number,
+    revision: number,
+  ): void {
     const sql = this.ctx.storage.sql;
     sql.exec(
-      "INSERT INTO secret_values (secret_set_id, name, kind, sealed, updated_at) VALUES (?, ?, ?, ?, ?)",
+      "INSERT INTO secret_values (secret_set_id, name, kind, sealed, updated_at, revision) VALUES (?, ?, ?, ?, ?, ?)",
       secretSetId,
       member.name,
       member.kind,
       sealed,
-      updatedAt ?? revision,
+      kept?.updatedAt ?? now,
+      kept?.revision ?? revision,
     );
     if (member.kind === "Variable") return;
     sql.exec(
@@ -1343,10 +1349,11 @@ export class Tenant extends TenantArbiters {
     secrets: readonly SealedMember[],
     githubUser: GitHubUser | null,
     now: number,
+    revision: number,
   ): void {
     this.ctx.storage.sql.exec("DELETE FROM secret_values WHERE secret_set_id = ?", secretSetId);
     this.writeGitHubUser(secretSetId, githubUser, now);
-    for (const member of secrets) this.writeMember(secretSetId, member, now);
+    for (const member of secrets) this.writeMember(secretSetId, member, now, revision);
   }
 
   protected async createSecretSet(
@@ -1366,7 +1373,7 @@ export class Tenant extends TenantArbiters {
           now,
           now,
         );
-        this.writeSecrets(secretSetId, sealed, githubUser, now);
+        this.writeSecrets(secretSetId, sealed, githubUser, now, 0);
       }),
     );
     if (!written.ok) return written;
@@ -1387,17 +1394,18 @@ export class Tenant extends TenantArbiters {
     const written = uniquely(() =>
       this.ctx.storage.transactionSync(() => {
         const sql = this.ctx.storage.sql;
-        const revision = this.secretSetRevision(secretSetId, now);
-        const updated = sql.exec(
-          "UPDATE secret_sets SET name = ?, updated_at = ? WHERE secret_set_id = ?",
-          change.name,
-          revision,
-          secretSetId,
-        );
-        if (updated.rowsWritten === 0) return false;
+        const [updated] = sql
+          .exec<{ revision: number }>(
+            "UPDATE secret_sets SET name = ?, updated_at = ?, revision = revision + 1 WHERE secret_set_id = ? RETURNING revision",
+            change.name,
+            now,
+            secretSetId,
+          )
+          .toArray();
+        if (updated === undefined) return false;
         sql.exec("DELETE FROM secret_values WHERE secret_set_id = ?", secretSetId);
         if (!plan.keepsGitHubUser) this.writeGitHubUser(secretSetId, githubUser, now);
-        for (const member of sealed) this.writeMember(secretSetId, member, revision);
+        for (const member of sealed) this.writeMember(secretSetId, member, now, updated.revision);
         return true;
       }),
     );
@@ -1423,21 +1431,22 @@ export class Tenant extends TenantArbiters {
     const written = uniquely(() =>
       this.ctx.storage.transactionSync(() => {
         const sql = this.ctx.storage.sql;
-        const revision = this.secretSetRevision(secretSetId, now);
-        const updated = sql.exec(
-          "UPDATE secret_sets SET name = COALESCE(?, name), updated_at = ? WHERE secret_set_id = ?",
-          patch.name ?? null,
-          revision,
-          secretSetId,
-        );
-        if (updated.rowsWritten === 0) return false;
+        const [updated] = sql
+          .exec<{ revision: number }>(
+            "UPDATE secret_sets SET name = COALESCE(?, name), updated_at = ?, revision = revision + 1 WHERE secret_set_id = ? RETURNING revision",
+            patch.name ?? null,
+            now,
+            secretSetId,
+          )
+          .toArray();
+        if (updated === undefined) return false;
         for (const name of sources) {
           sql.exec("DELETE FROM secret_values WHERE secret_set_id = ? AND name = ?", secretSetId, name);
         }
         if (token && !plan.keepsGitHubUser) {
           this.writeGitHubUser(secretSetId, githubUser, now);
         }
-        for (const member of sealed) this.writeMember(secretSetId, member, revision);
+        for (const member of sealed) this.writeMember(secretSetId, member, now, updated.revision);
         return true;
       }),
     );
@@ -1460,7 +1469,11 @@ export class Tenant extends TenantArbiters {
       }
       const { update, from } = planned;
       if (from.name === update.name) {
-        sealed.push({ member: update, sealed: from.sealed, updatedAt: from.updated_at });
+        sealed.push({
+          member: update,
+          sealed: from.sealed,
+          kept: { updatedAt: from.updated_at, revision: from.revision },
+        });
         continue;
       }
       const value = await unseal(dataKey, from.sealed, sealContext(secretSetId, from.name));
@@ -1486,10 +1499,9 @@ export class Tenant extends TenantArbiters {
       this.ctx.storage.transactionSync(() => {
         const sql = this.ctx.storage.sql;
         sql.exec("DELETE FROM secret_values WHERE secret_set_id = ? AND name = ?", secretSetId, member.name);
-        const revision = this.secretSetRevision(secretSetId, now);
-        for (const each of sealed) this.writeMember(secretSetId, each, revision);
+        const revision = this.nextRevision(secretSetId, now);
+        for (const each of sealed) this.writeMember(secretSetId, each, now, revision);
         if (member.name === REPOSITORY_TOKEN) this.writeGitHubUser(secretSetId, githubUser, now);
-        sql.exec("UPDATE secret_sets SET updated_at = ? WHERE secret_set_id = ?", revision, secretSetId);
       }),
     );
     if (!written.ok) return { kind: "Conflict", constraint: written.constraint };
@@ -1504,11 +1516,7 @@ export class Tenant extends TenantArbiters {
       const deleted = sql.exec("DELETE FROM secret_values WHERE secret_set_id = ? AND name = ?", secretSetId, name);
       if (deleted.rowsWritten === 0) return false;
       if (name === REPOSITORY_TOKEN) this.writeGitHubUser(secretSetId, null, now);
-      sql.exec(
-        "UPDATE secret_sets SET updated_at = ? WHERE secret_set_id = ?",
-        this.secretSetRevision(secretSetId, now),
-        secretSetId,
-      );
+      this.nextRevision(secretSetId, now);
       return true;
     });
     const read = this.getSecretSet(tenantId, secretSetId);
@@ -1559,17 +1567,12 @@ export class Tenant extends TenantArbiters {
           now,
           now,
         );
-        this.writeSecrets(write.secretSetId, sealedOf(sealed, write.secretSetId), write.githubUser, now);
+        this.writeSecrets(write.secretSetId, sealedOf(sealed, write.secretSetId), write.githubUser, now, 0);
         return null;
       case "RewriteSecretSet": {
-        const revision = this.secretSetRevision(write.secretSetId, now);
-        sql.exec(
-          "UPDATE secret_sets SET name = ?, updated_at = ? WHERE secret_set_id = ?",
-          write.secretSet.name,
-          revision,
-          write.secretSetId,
-        );
-        this.writeSecrets(write.secretSetId, sealedOf(sealed, write.secretSetId), write.githubUser, revision);
+        const revision = this.nextRevision(write.secretSetId, now);
+        sql.exec("UPDATE secret_sets SET name = ? WHERE secret_set_id = ?", write.secretSet.name, write.secretSetId);
+        this.writeSecrets(write.secretSetId, sealedOf(sealed, write.secretSetId), write.githubUser, now, revision);
         return null;
       }
       case "DeleteSecretSet":
