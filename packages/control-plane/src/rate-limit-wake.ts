@@ -1,4 +1,5 @@
-import { and, eq, lte } from "drizzle-orm";
+import type { DurableObjectStorage } from "@cloudflare/workers-types/index.ts";
+import { and, eq, lte, sql } from "drizzle-orm";
 import { durableDb } from "./db/client.ts";
 import { rateLimitWakes, sessions } from "./db/tenant-schema.ts";
 
@@ -12,15 +13,21 @@ export const storeWake = (
   refusedAt: string,
   wakeAt: string,
 ): void => {
-  storage.sql.exec(
-    `INSERT INTO rate_limit_wakes (session_id, wake_at, action, refused_at)
-    SELECT session_id, ?, ?, ? FROM sessions WHERE session_id = ?
-    ON CONFLICT DO NOTHING`,
-    wakeAt,
-    action,
-    refusedAt,
-    sessionId,
-  );
+  const db = durableDb(storage, {});
+  db.insert(rateLimitWakes)
+    .select(
+      db
+        .select({
+          sessionId: sessions.sessionId,
+          wakeAt: sql<string>`${wakeAt}`.as("wake_at"),
+          action: sql<string>`${action}`.as("action"),
+          refusedAt: sql<string>`${refusedAt}`.as("refused_at"),
+        })
+        .from(sessions)
+        .where(eq(sessions.sessionId, sessionId)),
+    )
+    .onConflictDoNothing()
+    .run();
 };
 
 export const dueWakes = (storage: DurableObjectStorage, now: string): DueWake[] =>
