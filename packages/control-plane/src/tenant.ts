@@ -1772,9 +1772,7 @@ export class Tenant extends TenantArbiters {
     const deleted = this.deletedDuringApply(tenantId, writes);
     if (deleted !== null) return { kind: "Deleted", resource: deleted };
     const changedCrews = new Set(
-      writes.flatMap((write) =>
-        write.kind === "UpdateCrew" || write.kind === "DeleteCrew" ? [write.crewId] : [],
-      ),
+      writes.flatMap((write) => (write.kind === "UpdateCrew" || write.kind === "DeleteCrew" ? [write.crewId] : [])),
     );
     for (const write of writes) {
       if (write.kind !== "DeleteArbiter") continue;

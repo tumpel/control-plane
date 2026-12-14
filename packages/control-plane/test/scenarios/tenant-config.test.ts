@@ -759,8 +759,17 @@ test("a crew created while an apply waits keeps its picker and aborts the arbite
   const problem = ProblemSchema.parse(await refused.json());
   assert.match(problem.detail, /crew review/);
   assert.match(problem.detail, /nothing was changed$/);
-  assert.ok(ArbiterSchema.array().parse(await getJson("/v1/arbiters")).some(({ name }) => name === "judge"));
-  assert.deepEqual(CrewSchema.array().parse(await getJson("/v1/crews")).map(({ name }) => name), ["review"]);
+  assert.ok(
+    ArbiterSchema.array()
+      .parse(await getJson("/v1/arbiters"))
+      .some(({ name }) => name === "judge"),
+  );
+  assert.deepEqual(
+    CrewSchema.array()
+      .parse(await getJson("/v1/crews"))
+      .map(({ name }) => name),
+    ["review"],
+  );
   await apply({ ...FIXTURE, arbiters: [], crews: [] }, local, SECRET);
 });
 
@@ -780,10 +789,7 @@ test("a concurrent apply cannot mix a new crew with an older persona read", asyn
   const inherited = Tenant.prototype.handle as (this: unknown, request: TenantRequest) => Promise<unknown>;
   let hold = true;
   let reading = false;
-  let release = (): void => {};
-  const blocked = new Promise<void>((resolve) => {
-    release = resolve;
-  });
+  const blocked = Promise.withResolvers<void>();
   Tenant.prototype.handle = async function (this: unknown, request: TenantRequest): Promise<unknown> {
     if (!hold || (request.operation !== "listPersonas" && request.operation !== "listConfigResources")) {
       return inherited.call(this, request);
@@ -791,11 +797,11 @@ test("a concurrent apply cannot mix a new crew with an older persona read", asyn
     hold = false;
     const response = await inherited.call(this, request);
     reading = true;
-    await blocked;
+    await blocked.promise;
     return response;
   };
   t.after(() => {
-    release();
+    blocked.resolve();
     Tenant.prototype.handle = inherited;
   });
   const applying = request(`${world.origin}/v1/tenant-config/apply`, {
@@ -810,7 +816,7 @@ test("a concurrent apply cannot mix a new crew with an older persona read", asyn
   });
   await turned(() => reading, "the first apply reading its tenant resources");
   await apply({ ...config, crews: [crew] }, local, SECRET);
-  release();
+  blocked.resolve();
   const applied = await applying;
   assert.equal(applied.status, 409, await applied.clone().text());
   assert.equal(ProblemSchema.parse(await applied.json()).code, "Conflict");

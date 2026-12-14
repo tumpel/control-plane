@@ -641,11 +641,7 @@ const named = <T>(names: Map<string, T>, id: string, what: string): T => {
   return name;
 };
 
-const configCrewOf = (
-  crew: Crew,
-  personaNames: Map<string, string>,
-  arbiterNames: Map<string, string>,
-): ConfigCrew => {
+const configCrewOf = (crew: Crew, personaNames: Map<string, string>, arbiterNames: Map<string, string>): ConfigCrew => {
   return {
     name: crew.name,
     foremanPersonaName: named(personaNames, crew.foremanPersonaId, "persona"),

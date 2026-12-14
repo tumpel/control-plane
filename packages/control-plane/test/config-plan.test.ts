@@ -785,10 +785,7 @@ test("crew pickers use post-apply arbiters, and crew writes precede arbiter dele
   );
   assert.deepEqual(
     planOf(desired(config({ arbiters: [], crews: [] })), live),
-    steps(
-      { kind: "DeleteCrew", crewId: "c1", name: "web" },
-      { kind: "DeleteArbiter", arbiterId: "a1", name: "judge" },
-    ),
+    steps({ kind: "DeleteCrew", crewId: "c1", name: "web" }, { kind: "DeleteArbiter", arbiterId: "a1", name: "judge" }),
   );
 });
 
