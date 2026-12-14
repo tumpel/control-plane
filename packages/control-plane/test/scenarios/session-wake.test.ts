@@ -319,43 +319,60 @@ test("SessionArchived ends Active and Paused subscriptions without a later deliv
   assert.equal(host2.holds("TurnOffer"), false);
 });
 
-test("an archive rolls back when ending a subscription fails", async (t) => {
+test("a repeat archive ends legacy live subscriptions and refuses new ones", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
-  const session = await world.startSession({ prompt: "archive atomically", tags: [] });
-  const offer = await host.next("TurnOffer");
-  await host.claims(offer);
-  await host.finishes(offer);
-  const subscription = await world.subscribe(await world.session(session.sessionId), {
+  const session = await world.startSession({ prompt: "archive an existing row", tags: [] });
+  const active = await world.subscribe(session, {
     prompt: "react to completion",
     goal: "the work is done",
     events: ["TurnCompleted"],
     crewTags: [],
   });
-  world.tenantSql().exec(`CREATE TRIGGER reject_subscription_end BEFORE INSERT ON subscription_ends
-    BEGIN SELECT RAISE(ABORT, 'subscription end refused'); END`);
-  const logged = t.mock.method(console, "error");
-
-  const failed = await world.fetch(world.owner, "POST", `/v1/sessions/${session.sessionId}/archive`);
-
-  assert.equal(failed.status, 500, await failed.clone().text());
-  assert.equal(ProblemSchema.parse(await failed.json()).code, "UnexpectedFault");
-  const fault = logged.mock.calls.find((call) => call.arguments[0] === "UnexpectedFault")?.arguments[1];
-  assert.match(String(fault), /subscription end refused/);
-  assert.equal((await world.session(session.sessionId)).state, "Idle");
-  assert.equal((await world.subscription(subscription.subscriptionId)).state, "Active");
-  assert.deepEqual(
-    world.tenantSql().exec("SELECT * FROM pending_discards WHERE session_id = ?", session.sessionId).toArray(),
-    [],
+  const paused = await world.subscribe(session, {
+    prompt: "review paused completion",
+    goal: "the paused work is done",
+    events: ["TurnCompleted"],
+    crewTags: [],
+  });
+  const pause = await world.fetch(
+    world.owner,
+    "POST",
+    `/v1/subscriptions/${paused.subscriptionId}/pause`,
+    JSON.stringify({ message: "Hold this legacy subscription" }),
   );
-  assert.equal(host.holds("BoxDiscard"), false);
+  assert.equal(pause.status, 200, await pause.clone().text());
+  const offer = await host.next("TurnOffer");
+  await host.claims(offer);
+  await host.finishes(offer);
+  world.tenantSql().exec("UPDATE sessions SET state = 'Archived' WHERE session_id = ?", session.sessionId);
 
-  world.tenantSql().exec("DROP TRIGGER reject_subscription_end");
   const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${session.sessionId}/archive`);
+
   assert.equal(archived.status, 200, await archived.clone().text());
-  const ended = await world.subscription(subscription.subscriptionId);
-  assert.equal(ended.state === "Ended" ? ended.reason : ended.state, "SessionArchived");
+  for (const { subscriptionId } of [active, paused]) {
+    const ended = await world.subscription(subscriptionId);
+    assert.equal(ended.state === "Ended" ? ended.reason : ended.state, "SessionArchived");
+  }
+
+  const written = world.tenantRowsWritten();
+  const refused = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/subscriptions",
+    JSON.stringify({
+      sessionId: session.sessionId,
+      prompt: "wake an archived session",
+      goal: "this subscription must not be created",
+      events: ["TurnCompleted"],
+      crewTags: [],
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    }),
+  );
+  assert.equal(refused.status, 409, await refused.clone().text());
+  assert.equal(ProblemSchema.parse(await refused.json()).code, "SessionArchived");
+  assert.equal(world.tenantRowsWritten() - written, 0);
 });
 
 test("a targeted trigger wakes a Suspended session on the host holding its retained disk and deletes itself once", async (t) => {

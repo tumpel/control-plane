@@ -1921,6 +1921,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return;
   }
 
+  protected sessionArchived(_sessionId: string, _now: number): void {
+    return;
+  }
+
   private failQueued(turnId: string, reason: TurnFailureReason, fullDetail: string, now: number): null {
     this.ctx.storage.transactionSync(() => {
       const [failed] = this.ctx.storage.sql
@@ -4134,6 +4138,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const stored = restoring === undefined ? this.storedSnapshots("WHERE session_id = ?", sessionId) : [];
       const storageKeys = [...unstored, ...stored].map(({ storage_key }) => storage_key);
       if (session.state !== "Archived") this.setSessionState(sessionId, "Archived", now);
+      this.sessionArchived(sessionId, now);
       const db = durableDb(this.ctx.storage, {});
       db.delete(tenantSchema.suspendedDisks).where(eq(tenantSchema.suspendedDisks.sessionId, sessionId)).run();
       if (restoring !== undefined) return { restoring, storageKeys };
