@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ReleaseManifestSchema, SupervisorReleaseSchema } from "@tumpel/schemas";
+import { ChannelProtocol, ReleaseManifestSchema, SupervisorReleaseSchema } from "@tumpel/schemas";
+import { CHANNEL_PROTOCOL_NEWEST } from "../packages/control-plane/src/channel/protocol.ts";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 export const PINS_PATH = join(ROOT, "release-pins.json");
@@ -109,20 +110,17 @@ export const supervisorRelease = async (version) => {
   return release;
 };
 
-const overlaps = (oldest, version, window) => oldest <= window.Version && version >= window.Oldest;
+export const CHANNEL_WINDOW = { Oldest: ChannelProtocol.Oldest, Version: CHANNEL_PROTOCOL_NEWEST };
 
-export const supervisorRefusal = (release, channel, guest, imageGuestProtocolVersion) => {
+const overlaps = (oldest, version, window) => Math.max(oldest, window.Oldest) <= Math.min(version, window.Version);
+
+export const supervisorRefusal = (release, channel, guest) => {
   const pinned = `supervisor ${release.supervisorVersion}`;
   const fix = `pin a supervisor release in ${PINS_PATH} whose window meets it`;
   if (!overlaps(release.channelProtocolOldest, release.channelProtocolVersion, channel))
     return `${pinned} speaks channel protocol ${release.channelProtocolOldest} to ${release.channelProtocolVersion}, and this commit accepts ${channel.Oldest} to ${channel.Version}; ${fix}`;
   if (!overlaps(release.guestProtocolOldest, release.guestProtocolVersion, guest))
     return `${pinned} speaks guest protocol ${release.guestProtocolOldest} to ${release.guestProtocolVersion}, and this commit speaks ${guest.Oldest} to ${guest.Version}; ${fix}`;
-  if (
-    imageGuestProtocolVersion < release.guestProtocolOldest ||
-    imageGuestProtocolVersion > release.guestProtocolVersion
-  )
-    return `${pinned} speaks guest protocol ${release.guestProtocolOldest} to ${release.guestProtocolVersion}, and the guests of the image release speak ${imageGuestProtocolVersion}; ${fix}, or push a tag images-vX.Y.Z to publish matching images`;
   return undefined;
 };
 
