@@ -1,9 +1,7 @@
-import { problem } from "./http";
 import type { Caller } from "./identity.ts";
 import { limitsOf, WEBHOOK_DELIVERIES_PER_MINUTE, writes } from "./limits.ts";
 import type { RateLimitWaker } from "./rate-limit-wake.ts";
-import { storageFailed } from "./storage.ts";
-import { TenantLimited, type TenantRequest, type TenantResponse, TenantSkew, tenantSkewed } from "./tenant-api.ts";
+import type { TenantRequest, TenantResponse } from "./tenant-api.ts";
 
 export type RateLimit = { limit(options: { key: string }): Promise<{ success: boolean }> };
 
@@ -124,52 +122,4 @@ export const admitCaller = async (env: object, caller: Caller, request: Request)
   await meters.get(env)?.(caller, request);
 };
 
-const secondsUntil = (at: string): number => Math.max(1, Math.ceil((Date.parse(at) - Date.now()) / 1000));
-
-export const limitRefused = (error: unknown): Response => {
-  if (error instanceof RateLimited) {
-    return problem(
-      429,
-      {
-        code: "RateLimited",
-        title: "Too many requests",
-        detail: `${error.message}; nothing of this request was written`,
-        fix: `Retry after ${error.retryAfterSeconds} seconds, and send fewer requests a minute`,
-      },
-      { "retry-after": String(error.retryAfterSeconds) },
-    );
-  }
-  if (error instanceof TenantLimited) {
-    return problem(
-      429,
-      {
-        code: "UsageLimitReached",
-        title: "Usage limit reached",
-        detail: `${error.message}; nothing of this request was written`,
-        fix: `Retry after ${error.refusal.resetsAt}, or move the tenant to a tier with higher limits`,
-      },
-      { "retry-after": String(secondsUntil(error.refusal.resetsAt)) },
-    );
-  }
-  if (storageFailed(error)) {
-    return problem(
-      503,
-      {
-        code: "StorageFailed",
-        title: "Object storage failed",
-        detail: `object storage failed: ${error.message}`,
-        fix: "Try again in a minute; read the resource before you send a create again",
-      },
-      { "retry-after": "30" },
-    );
-  }
-  if (error instanceof TenantSkew) return tenantSkewed(error);
-  console.error("UnexpectedFault", error);
-  const name = error instanceof Error ? error.name : typeof error;
-  return problem(500, {
-    code: "UnexpectedFault",
-    title: "Unexpected fault",
-    detail: `the control plane met an unexpected ${name} while it served this request; the operator's logs hold the error`,
-    fix: "Read the resource before you send a write again, and report the time of this request to the operator if it repeats",
-  });
-};
+export const secondsUntil = (at: string): number => Math.max(1, Math.ceil((Date.parse(at) - Date.now()) / 1000));
