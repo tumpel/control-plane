@@ -1,11 +1,18 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types/index.ts";
 import { and, eq, lte, notExists, notInArray, sql } from "drizzle-orm";
 import { durableDb } from "./db/client.ts";
-import { rateLimitWakes, sessions, turnFailures, turns } from "./db/tenant-schema.ts";
+import { rateLimitWakeRetries, rateLimitWakes, sessions, turnFailures, turns } from "./db/tenant-schema.ts";
 
 export type RateLimitWaker = { sessionId: string; turnId: string; action: string };
 
-export type DueWake = { sessionId: string; wakeAt: string; action: string; refusedAt: string; principalId: string };
+export type DueWake = {
+  sessionId: string;
+  wakeAt: string;
+  action: string;
+  refusedAt: string;
+  principalId: string;
+  attempts: number;
+};
 
 export const storeWake = (
   storage: DurableObjectStorage,
@@ -27,6 +34,7 @@ export const storeWake = (
           wakeAt: sql<string>`${wakeAt}`.as("wake_at"),
           action: sql<string>`${action}`.as("action"),
           refusedAt: sql<string>`${refusedAt}`.as("refused_at"),
+          attempts: sql<number>`0`.as("attempts"),
         })
         .from(sessions)
         .where(
@@ -41,20 +49,56 @@ export const storeWake = (
     .run();
 };
 
-export const dueWakes = (storage: DurableObjectStorage, now: string): DueWake[] =>
-  durableDb(storage, {})
+export const dueWakes = (storage: DurableObjectStorage, now: string): DueWake[] => {
+  const dueAt = sql<string>`coalesce(${rateLimitWakeRetries.dueAt}, ${rateLimitWakes.wakeAt})`;
+  return durableDb(storage, {})
     .select({
       sessionId: rateLimitWakes.sessionId,
       wakeAt: rateLimitWakes.wakeAt,
       action: rateLimitWakes.action,
       refusedAt: rateLimitWakes.refusedAt,
       principalId: sessions.principalId,
+      attempts: rateLimitWakes.attempts,
     })
     .from(rateLimitWakes)
     .innerJoin(sessions, eq(sessions.sessionId, rateLimitWakes.sessionId))
-    .where(lte(rateLimitWakes.wakeAt, now))
-    .orderBy(rateLimitWakes.wakeAt)
+    .leftJoin(
+      rateLimitWakeRetries,
+      and(
+        eq(rateLimitWakeRetries.sessionId, rateLimitWakes.sessionId),
+        eq(rateLimitWakeRetries.wakeAt, rateLimitWakes.wakeAt),
+      ),
+    )
+    .where(lte(dueAt, now))
+    .orderBy(dueAt, rateLimitWakes.wakeAt)
     .all();
+};
+
+export const retryWake = (storage: DurableObjectStorage, wake: DueWake, dueAt: string): void => {
+  const db = durableDb(storage, {});
+  storage.transactionSync(() => {
+    const retried = db
+      .update(rateLimitWakes)
+      .set({ attempts: wake.attempts + 1 })
+      .where(
+        and(
+          eq(rateLimitWakes.sessionId, wake.sessionId),
+          eq(rateLimitWakes.wakeAt, wake.wakeAt),
+          eq(rateLimitWakes.attempts, wake.attempts),
+        ),
+      )
+      .returning({ sessionId: rateLimitWakes.sessionId })
+      .get();
+    if (retried === undefined) return;
+    db.insert(rateLimitWakeRetries)
+      .values({ sessionId: wake.sessionId, wakeAt: wake.wakeAt, dueAt })
+      .onConflictDoUpdate({
+        target: [rateLimitWakeRetries.sessionId, rateLimitWakeRetries.wakeAt],
+        set: { dueAt },
+      })
+      .run();
+  });
+};
 
 export const takeWake = (storage: DurableObjectStorage, { sessionId, wakeAt }: DueWake): boolean =>
   durableDb(storage, {})

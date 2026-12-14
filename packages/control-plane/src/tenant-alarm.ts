@@ -1,7 +1,13 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types/index.ts";
-import { lt, ne } from "drizzle-orm";
+import { and, eq, lt, ne, sql } from "drizzle-orm";
 import { durableDb } from "./db/client.ts";
-import { rateLimitWakes, snapshotDeletions, triggerScheduleDues, turnResends } from "./db/tenant-schema.ts";
+import {
+  rateLimitWakeRetries,
+  rateLimitWakes,
+  snapshotDeletions,
+  triggerScheduleDues,
+  turnResends,
+} from "./db/tenant-schema.ts";
 
 export const MAX_DELETION_SEND_ATTEMPTS = 10;
 
@@ -27,10 +33,18 @@ export const armTenantAlarm = async (
     .orderBy(triggerScheduleDues.dueAt)
     .limit(1)
     .get();
+  const wakeAt = sql<string>`coalesce(${rateLimitWakeRetries.dueAt}, ${rateLimitWakes.wakeAt})`;
   const wake = db
-    .select({ wakeAt: rateLimitWakes.wakeAt })
+    .select({ wakeAt })
     .from(rateLimitWakes)
-    .orderBy(rateLimitWakes.wakeAt)
+    .leftJoin(
+      rateLimitWakeRetries,
+      and(
+        eq(rateLimitWakeRetries.sessionId, rateLimitWakes.sessionId),
+        eq(rateLimitWakeRetries.wakeAt, rateLimitWakes.wakeAt),
+      ),
+    )
+    .orderBy(wakeAt)
     .limit(1)
     .get();
   const deletion = db

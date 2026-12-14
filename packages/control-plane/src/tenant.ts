@@ -53,7 +53,7 @@ import {
 import { meteredState } from "./metered-state.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
 import type { WriteRateRefusal } from "./rate-limit.ts";
-import { dueWakes, type RateLimitWaker, storeWake, takeWake, wakePrompt } from "./rate-limit-wake.ts";
+import { dueWakes, type RateLimitWaker, retryWake, storeWake, takeWake, wakePrompt } from "./rate-limit-wake.ts";
 import {
   legacySetsDetail,
   type MemberUpdate,
@@ -90,7 +90,7 @@ import { appendEvent, eventCursor, type ListEventsInput, type Listed, listEvents
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, sealContext, type TurnSend } from "./tenant-sessions";
 import type { Trigger, TriggerRouteDelta } from "./tenant-triggers.ts";
-import { type DueResend, dueResends, pendingResend, takeResend } from "./turn-resend.ts";
+import { type DueResend, dueResends, pendingResend, retryResend, takeResend } from "./turn-resend.ts";
 import { uniquely, type Written } from "./unique-write.ts";
 import { type SavedCounter, UsageMeter } from "./usage-meter.ts";
 import { webhookSenderName } from "./webhook-sender.ts";
@@ -151,6 +151,15 @@ type SealedMember = { member: MemberUpdate; sealed: string; kept?: { updatedAt: 
 
 const DEFAULT_PERSONA = { name: "Default", harness: "ClaudeCode" } as const;
 const DEFAULT_SECRET_SET = "Default";
+const DUE_SEND_RETRIES = 10;
+const DUE_SEND_RETRY_BASE_MS = 30_000;
+
+type DueSend = {
+  attempts: number;
+  take: () => boolean;
+  retry: (at: string) => void;
+  sendFailed?: (error: unknown) => void;
+};
 
 type PersonaRow = typeof tenantSchema.personas.$inferSelect & { maxIdleSeconds: number | null };
 
@@ -293,28 +302,41 @@ export class Tenant extends TenantArbiters {
       if (pendingResend(storage, resend.turnId) === undefined) continue;
       await this.armAlarm(resend.turnId);
       hosts ??= this.hostRecords(tenantId);
-      await hosts
-        .then((records) => this.resend(tenantId, resend, records, now))
-        .catch((error: unknown) => {
-          storage.transactionSync(() => {
-            if (!takeResend(storage, resend.turnId)) return;
-            const detail = turnFailureDetail(`the resend failed: ${errorOf(error).message}`);
-            storage.sql.exec("UPDATE turn_failures SET detail = ? WHERE turn_id = ?", detail, resend.turnId);
-          });
+      await hosts.then(
+        (records) => this.resend(tenantId, resend, records, now, (error) => this.resendFailed(resend, error)),
+        (error: unknown) => {
+          this.resendFailed(resend, error);
           throw error;
-        });
+        },
+      );
     }
+  }
+
+  private resendFailed({ turnId }: DueResend, error: unknown): void {
+    const storage = this.ctx.storage;
+    storage.transactionSync(() => {
+      if (!takeResend(storage, turnId)) return;
+      const detail = turnFailureDetail(`the resend failed: ${errorOf(error).message}`);
+      storage.sql.exec("UPDATE turn_failures SET detail = ? WHERE turn_id = ?", detail, turnId);
+    });
   }
 
   private async resend(
     tenantId: string,
-    { turnId, sessionId, prompt, goal, caller: storedCaller, principalId }: DueResend,
+    { turnId, sessionId, prompt, goal, caller: storedCaller, principalId, attempts }: DueResend,
     hosts: TenantInput<"sendTurn">["hosts"],
     now: number,
+    sendFailed: (error: unknown) => void,
   ): Promise<void> {
+    const storage = this.ctx.storage;
     const caller = this.resendCaller(turnId, sessionId, principalId, storedCaller);
     const send = { prompt, ...(goal === null ? {} : { goal }) };
-    await this.sendDue(tenantId, sessionId, send, caller, hosts, now, () => takeResend(this.ctx.storage, turnId));
+    await this.sendDue(tenantId, sessionId, send, caller, hosts, now, {
+      attempts,
+      take: () => takeResend(storage, turnId),
+      retry: (at) => retryResend(storage, turnId, attempts, at),
+      sendFailed,
+    });
   }
 
   private async wakeDue(tenantId: string, now: number): Promise<void> {
@@ -325,7 +347,11 @@ export class Tenant extends TenantArbiters {
     for (const wake of due) {
       const caller = { kind: "Person" as const, principalId: wake.principalId };
       const send = { prompt: wakePrompt(wake) };
-      await this.sendDue(tenantId, wake.sessionId, send, caller, hosts, now, () => takeWake(storage, wake));
+      await this.sendDue(tenantId, wake.sessionId, send, caller, hosts, now, {
+        attempts: wake.attempts,
+        take: () => takeWake(storage, wake),
+        retry: (at) => retryWake(storage, wake, at),
+      });
     }
   }
 
@@ -336,35 +362,55 @@ export class Tenant extends TenantArbiters {
     caller: TenantInput<"sendTurn">["caller"],
     hosts: TenantInput<"sendTurn">["hosts"],
     now: number,
-    take: () => boolean,
+    due: DueSend,
   ): Promise<void> {
-    const record = this.sendRefused(caller, hosts, now);
-    const sent = await this.sendTurn(
+    const record = this.sendRefused(caller, hosts, now, due.take);
+    const sendFailed = due.sendFailed;
+    let recording = false;
+    const attempting = this.sendTurn(
       tenantId,
       sessionId,
       send,
       caller,
       hosts,
       now,
-      () => (take() ? null : { kind: "NotFound" }),
+      () => (due.take() ? null : { kind: "NotFound" }),
       (launch, session, refusal) => {
-        if (take()) record(launch, session, refusal);
+        recording = true;
+        record(launch, session, refusal);
       },
     );
-    if (sent.kind === "Sent" || !take()) return;
+    const sent =
+      sendFailed === undefined
+        ? await attempting
+        : await attempting.catch((error: unknown) => {
+            if (!recording) sendFailed(error);
+            throw error;
+          });
+    if (sent.kind === "Sent" || sent.kind === "Stranded" || sent.kind === "Unplaced") return;
+    const temporary = sent.kind === "Draining" || sent.kind === "ConnectorDisconnected";
+    if (temporary && due.attempts < DUE_SEND_RETRIES) {
+      due.retry(new Date(now + DUE_SEND_RETRY_BASE_MS * 2 ** due.attempts).toISOString());
+      await this.armAlarm();
+      return;
+    }
     const session = await this.readSession(tenantId, sessionId);
-    if (session === null) return;
+    if (session === null) {
+      due.take();
+      return;
+    }
     const failure = sendFailure(sent, sessionId, session, hosts);
-    const code = refusalCode(failure);
-    if (code !== null) {
-      await this.recordSendRefusal({
+    const code = refusalCode(failure) ?? "ImageNotReleased";
+    await this.recordSendRefusal(
+      {
         tenantId,
         caller,
         sessionId,
         now,
         refusal: startRefusal(code, failure.problem.detail),
-      });
-    }
+      },
+      due.take,
+    );
   }
 
   private async openMeter(): Promise<void> {
@@ -440,6 +486,7 @@ export class Tenant extends TenantArbiters {
     caller: TenantInput<"sendTurn">["caller"],
     hosts: TenantInput<"sendTurn">["hosts"],
     now: number,
+    take?: () => boolean,
   ): SendRefusedBy {
     return (launch, session, refused) => {
       const record = ({ code, detail }: { code: Parameters<typeof startRefusal>[0]; detail: string }): void => {
@@ -453,6 +500,7 @@ export class Tenant extends TenantArbiters {
           { event: "StartRefused", operation: "Send", refusal, personaId, model, caller, crewTags },
           launch,
           now,
+          take,
         );
       };
       if (refused.kind === "Unplaced") return record(unplaced(refused.hosts, "send the turn again").problem);
@@ -462,20 +510,21 @@ export class Tenant extends TenantArbiters {
     };
   }
 
-  private async recordSendRefusal({
-    tenantId,
-    refusal,
-    caller,
-    sessionId,
-    now,
-  }: TenantInput<"recordSendRefusal">): Promise<z.infer<typeof RecordSendRefusalResultSchema>> {
+  private async recordSendRefusal(
+    { tenantId, refusal, caller, sessionId, now }: TenantInput<"recordSendRefusal">,
+    take?: () => boolean,
+  ): Promise<z.infer<typeof RecordSendRefusalResultSchema>> {
     const session = await this.readSession(tenantId, sessionId);
-    if (session === null) return { kind: "NotFound" };
+    if (session === null) {
+      take?.();
+      return { kind: "NotFound" };
+    }
     const { personaId, model, tags: crewTags } = session;
     this.recordRefused(
       { event: "StartRefused", operation: "Send", refusal, personaId, model, caller, crewTags },
       null,
       now,
+      take,
     );
     return { kind: "Recorded" };
   }

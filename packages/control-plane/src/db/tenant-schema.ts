@@ -566,6 +566,23 @@ export const queuedStarts = sqliteTable(
   (table) => [index("queued_starts_created").on(table.createdAt, table.sessionId), unique().on(table.turnId)],
 );
 
+export const rateLimitWakeRetries = sqliteTable(
+  "rate_limit_wake_retries",
+  {
+    sessionId: text("session_id").notNull(),
+    wakeAt: text("wake_at").notNull(),
+    dueAt: text("due_at").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.sessionId, table.wakeAt] }),
+    foreignKey({
+      columns: [table.sessionId, table.wakeAt],
+      foreignColumns: [rateLimitWakes.sessionId, rateLimitWakes.wakeAt],
+    }).onDelete("cascade"),
+    index("rate_limit_wake_retries_due").on(table.dueAt),
+  ],
+);
+
 export const rateLimitWakes = sqliteTable(
   "rate_limit_wakes",
   {
@@ -575,6 +592,7 @@ export const rateLimitWakes = sqliteTable(
     wakeAt: text("wake_at").notNull(),
     action: text("action").notNull(),
     refusedAt: text("refused_at").notNull(),
+    attempts: integer("attempts").notNull().default(sql`0`),
   },
   (table) => [primaryKey({ columns: [table.sessionId, table.wakeAt] }), index("rate_limit_wakes_due").on(table.wakeAt)],
 );
@@ -1373,6 +1391,7 @@ export const turnResends = sqliteTable(
       .notNull()
       .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
     resendAt: text("resend_at").notNull(),
+    attempts: integer("attempts").notNull().default(sql`0`),
   },
   (table) => [index("turn_resends_due").on(table.resendAt), uniqueIndex("turn_resends_session").on(table.sessionId)],
 );
