@@ -12,6 +12,7 @@ import {
   CompleteSubscriptionInputSchema,
   CompleteSubscriptionResultSchema,
   ConfigCrewSchema,
+  ConfigWriteSchema,
   ConnectorCallbackInputSchema,
   ConnectorCallbackResultSchema,
   CreateConnectorInputSchema,
@@ -308,18 +309,25 @@ const ApplyConfigOrArbiterInUseResultSchema = z.object({
     }),
   ]),
 });
-const ApplyConfigWithCrewsInputSchema = ApplyConfigInputSchema.extend({
+export const MAX_CONFIG_CHANGES = 5000;
+
+const ApplyConfigWithConfigWritesInputSchema = ApplyConfigInputSchema.extend({
   writes: z
-    .union([
-      ApplyConfigInputSchema.shape.writes.element,
-      z.discriminatedUnion("kind", [
-        z.object({ kind: z.literal("CreateCrew"), crew: ConfigCrewSchema }),
-        z.object({ kind: z.literal("UpdateCrew"), crewId: CrewSchema.shape.crewId, crew: ConfigCrewSchema }),
-        z.object({ kind: z.literal("DeleteCrew"), crewId: CrewSchema.shape.crewId }),
-      ]),
+    .discriminatedUnion("kind", [
+      ...ConfigWriteSchema.options,
+      z.object({ kind: z.literal("CreateArbiter"), arbiter: ArbiterCreateSchema }),
+      z.object({
+        kind: z.literal("UpdateArbiter"),
+        arbiterId: ArbiterSchema.shape.arbiterId,
+        arbiter: ArbiterCreateSchema,
+      }),
+      z.object({ kind: z.literal("DeleteArbiter"), arbiterId: ArbiterSchema.shape.arbiterId }),
+      z.object({ kind: z.literal("CreateCrew"), crew: ConfigCrewSchema }),
+      z.object({ kind: z.literal("UpdateCrew"), crewId: CrewSchema.shape.crewId, crew: ConfigCrewSchema }),
+      z.object({ kind: z.literal("DeleteCrew"), crewId: CrewSchema.shape.crewId }),
     ])
     .array()
-    .max(5000),
+    .max(MAX_CONFIG_CHANGES),
 });
 const ListArbitersInputSchema = ArbiterSchema.pick({ tenantId: true });
 const GetArbiterInputSchema = ArbiterSchema.pick({ tenantId: true, arbiterId: true });
@@ -388,7 +396,7 @@ export const TENANT_OPERATIONS = {
   setSecretMember: { input: SetSecretMemberInputSchema, result: SetSecretMemberResultSchema },
   removeSecretMember: { input: RemoveSecretMemberInputSchema, result: RemoveSecretMemberResultSchema },
   deleteSecretSet: { input: DeleteSecretSetInputSchema, result: DeleteSecretSetOrArbiterInUseResultSchema },
-  applyConfig: { input: ApplyConfigWithCrewsInputSchema, result: ApplyConfigOrArbiterInUseResultSchema },
+  applyConfig: { input: ApplyConfigWithConfigWritesInputSchema, result: ApplyConfigOrArbiterInUseResultSchema },
   listPins: { input: ListPinsInputSchema, result: ListPinsResultSchema },
   pin: { input: PinInputSchema, result: PinResultSchema },
   unpin: { input: UnpinInputSchema, result: UnpinResultSchema },

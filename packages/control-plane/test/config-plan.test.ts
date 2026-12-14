@@ -640,6 +640,46 @@ test("a persona's maxIdleSeconds plans an update only when it differs, where a c
   assert.deepEqual(updates(limited, live(600)), []);
 });
 
+test("arbiters plan by name: create, keep, update, delete, stay when left out, and fail naming a missing secret set", () => {
+  const judge = { name: "judge", provider: "OpenRouter" as const, model: "typesafe/jev-1.14", secretSetName: "prod" };
+  const held = {
+    arbiterId: "a1",
+    tenantId: "t1",
+    name: "judge",
+    provider: "OpenRouter" as const,
+    model: "typesafe/jev-1.14",
+    secretSetId: "s1",
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  assert.deepEqual(
+    planOf(desired(config({ arbiters: [judge] })), steady()),
+    steps({ kind: "CreateArbiter", arbiter: judge }),
+  );
+  assert.deepEqual(planOf(desired(config({ arbiters: [judge] })), steady({ arbiters: [held] })), steps());
+  const changed = { ...judge, model: "typesafe/jev-1.15" };
+  assert.deepEqual(
+    planOf(desired(config({ arbiters: [changed] })), steady({ arbiters: [held] })),
+    steps({ kind: "UpdateArbiter", arbiterId: "a1", arbiter: changed }),
+  );
+  const ci = { ...judge, secretSetName: "ci" };
+  const repointed = planOf(desired({ ...moved, arbiters: [ci] }), steady({ arbiters: [held] }));
+  assert.deepEqual(repointed.ok && repointed.steps.filter((step) => step.kind === "UpdateArbiter"), [
+    { kind: "UpdateArbiter", arbiterId: "a1", arbiter: ci },
+  ]);
+  assert.deepEqual(
+    planOf(desired(config({ arbiters: [] })), steady({ arbiters: [held] })),
+    steps({ kind: "DeleteArbiter", arbiterId: "a1", name: "judge" }),
+  );
+  assert.deepEqual(planOf(desired(config()), steady({ arbiters: [held] })), steps());
+  assert.deepEqual(
+    planOf(desired(config({ arbiters: [{ ...judge, secretSetName: "typesafe" }] })), steady()),
+    problems(
+      'arbiter "judge" names secret set "typesafe", which the config does not hold; add it to secretSets or name one that is there',
+    ),
+  );
+});
+
 test("crews plan by name: create, keep, update, delete, and stay when left out, resolving persona and arbiter names", () => {
   const personas = [persona("Default", "ClaudeCode", "prod"), persona("Fixer", "ClaudeCode", "prod")];
   const crew = {
@@ -661,7 +701,18 @@ test("crews plan by name: create, keep, update, delete, and stay when left out, 
   const live = (crews: Live["crews"]) =>
     steady({
       personas: [livePersona("p1", "Default", "ClaudeCode", "s1"), livePersona("p2", "Fixer", "ClaudeCode", "s1")],
-      arbiters: [{ arbiterId: "a1", name: "judge" }],
+      arbiters: [
+        {
+          arbiterId: "a1",
+          tenantId: "t1",
+          name: "judge",
+          provider: "OpenRouter",
+          model: "typesafe/jev-1.14",
+          secretSetId: "s1",
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
       crews,
     });
   assert.deepEqual(planOf(desired(config({ personas, crews: [crew] })), live([])), steps({ kind: "CreateCrew", crew }));
@@ -683,6 +734,47 @@ test("crews plan by name: create, keep, update, delete, and stay when left out, 
     ),
     problems(
       'crew "web" names arbiter "jev", which your tenant does not have; create it first, or pick with the Foreman',
+    ),
+  );
+});
+
+test("arbiter changes count with every other change against the 5000 changes one apply can make", () => {
+  const names = (prefix: string) => Array.from({ length: 1000 }, (_, index) => `${prefix}-${index}`);
+  const replacing = (arbiters: number): Planned =>
+    planOf(
+      desired(
+        config({
+          personas: names("new").map((name) => persona(name, "ClaudeCode", name)),
+          secretSets: names("new").map((name) => secretSet(name, [])),
+          arbiters: Array.from({ length: arbiters }, (_, index) => ({
+            name: `new-judge-${index}`,
+            provider: "OpenRouter" as const,
+            model: "typesafe/jev-1.14",
+            secretSetName: "new-0",
+          })),
+        }),
+      ),
+      steady({
+        personas: names("old").map((name) => livePersona(name, name, "ClaudeCode", name)),
+        secretSets: names("old").map((name) => liveSecretSet(name, name, [])),
+        arbiters: Array.from({ length: arbiters }, (_, index) => ({
+          arbiterId: `old-judge-${index}`,
+          tenantId: "t1",
+          name: `old-judge-${index}`,
+          provider: "OpenRouter" as const,
+          model: "typesafe/jev-1.14",
+          secretSetId: "old-0",
+          createdAt: 1,
+          updatedAt: 1,
+        })),
+      }),
+    );
+  const fits = replacing(500);
+  assert.equal(fits.ok && fits.steps.length, 5000);
+  assert.deepEqual(
+    replacing(501),
+    problems(
+      "the config makes 5002 changes, over the 5000 one apply can make; split it into several applies of at most 5000 changes each, such as one that leaves the arbiters list out and a later one that adds it back",
     ),
   );
 });

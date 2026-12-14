@@ -18,7 +18,7 @@ import type { HostRecord } from "./host-record.ts";
 import { problem } from "./http.ts";
 import type { StoredPersona } from "./persona-files.ts";
 import { legacySetsDetail } from "./secret-members.ts";
-import type { TenantInput } from "./tenant-api.ts";
+import { MAX_CONFIG_CHANGES, type TenantInput } from "./tenant-api.ts";
 import { scheduleIssue } from "./tenant-schedules.ts";
 import { conditionRows } from "./trigger-match.ts";
 
@@ -30,6 +30,7 @@ type ConfigSecret = ConfigSecretSet["secrets"][number];
 type ConfigHost = TenantConfig["hosts"][number];
 export type ConfigTrigger = NonNullable<TenantConfig["triggers"]>[number];
 type Trigger = z.infer<typeof TriggerSchema>;
+type ConfigArbiter = NonNullable<TenantConfig["arbiters"]>[number];
 export type ConfigCrew = NonNullable<TenantConfig["crews"]>[number];
 type Crew = z.infer<typeof CrewSchema>;
 type Arbiter = z.infer<typeof ArbiterSchema>;
@@ -54,7 +55,7 @@ export interface Live {
   hosts: HostRecord[];
   sessions: Session[];
   triggers: Trigger[];
-  arbiters: Pick<Arbiter, "arbiterId" | "name">[];
+  arbiters: Arbiter[];
   crews: Crew[];
 }
 
@@ -104,6 +105,9 @@ export type Step =
   | { kind: "CreateTrigger"; trigger: ConfigTrigger }
   | { kind: "UpdateTrigger"; triggerId: string; trigger: ConfigTrigger }
   | { kind: "DeleteTrigger"; triggerId: string; name: string }
+  | { kind: "CreateArbiter"; arbiter: ConfigArbiter }
+  | { kind: "UpdateArbiter"; arbiterId: string; arbiter: ConfigArbiter }
+  | { kind: "DeleteArbiter"; arbiterId: string; name: string }
   | { kind: "CreateCrew"; crew: ConfigCrew }
   | { kind: "UpdateCrew"; crewId: string; crew: ConfigCrew }
   | { kind: "DeleteCrew"; crewId: string; name: string };
@@ -150,6 +154,9 @@ const fileList = (files: PlannedFile[], removed: string[]): string => {
   ];
   return changed.length === 0 ? "" : `; files: ${changed.join(", ")}`;
 };
+
+const describeArbiter = (arbiter: ConfigArbiter): string =>
+  `on ${arbiter.provider} ${arbiter.model} with secret set ${arbiter.secretSetName}`;
 
 const describeTriggerSource = (source: ConfigTrigger["source"]): string => {
   if (source.kind === "GitHub") return `${source.kind} ${source.event}`;
@@ -262,6 +269,27 @@ export const changeOf = (step: Step): ConfigChange => {
         resource: "Trigger",
         name: step.name,
         description: `delete trigger ${step.name} (${step.triggerId})`,
+      };
+    case "CreateArbiter":
+      return {
+        action: "Create",
+        resource: "Arbiter",
+        name: step.arbiter.name,
+        description: `create arbiter ${step.arbiter.name} ${describeArbiter(step.arbiter)}`,
+      };
+    case "UpdateArbiter":
+      return {
+        action: "Update",
+        resource: "Arbiter",
+        name: step.arbiter.name,
+        description: `update arbiter ${step.arbiter.name} (${step.arbiterId}) ${describeArbiter(step.arbiter)}`,
+      };
+    case "DeleteArbiter":
+      return {
+        action: "Delete",
+        resource: "Arbiter",
+        name: step.name,
+        description: `delete arbiter ${step.name} (${step.arbiterId})`,
       };
     case "CreateCrew":
       return {
@@ -560,6 +588,35 @@ const planTriggers = (config: TenantConfig, live: Live, steps: Step[], problems:
   }
 };
 
+const planArbiters = (config: TenantConfig, live: Live, steps: Step[], problems: string[]): void => {
+  if (config.arbiters === undefined) return;
+  const fileSets = new Set(config.secretSets.map((set) => set.name));
+  const setIds = new Map(live.secretSets.map((set) => [set.name, set.secretSetId]));
+  const byName = new Map(live.arbiters.map((arbiter) => [arbiter.name, arbiter]));
+  for (const arbiter of config.arbiters) {
+    if (!fileSets.has(arbiter.secretSetName)) {
+      problems.push(
+        `arbiter ${JSON.stringify(arbiter.name)} names secret set ${JSON.stringify(arbiter.secretSetName)}, which the config does not hold; add it to secretSets or name one that is there`,
+      );
+      continue;
+    }
+    const current = byName.get(arbiter.name);
+    if (current === undefined) {
+      steps.push({ kind: "CreateArbiter", arbiter });
+      continue;
+    }
+    const unchanged =
+      current.provider === arbiter.provider &&
+      current.model === arbiter.model &&
+      current.secretSetId === setIds.get(arbiter.secretSetName);
+    if (!unchanged) steps.push({ kind: "UpdateArbiter", arbiterId: current.arbiterId, arbiter });
+  }
+  const wanted = new Set(config.arbiters.map((arbiter) => arbiter.name));
+  for (const arbiter of live.arbiters.filter((each) => !wanted.has(each.name))) {
+    steps.push({ kind: "DeleteArbiter", arbiterId: arbiter.arbiterId, name: arbiter.name });
+  }
+};
+
 const crewPersonaNames = (crew: ConfigCrew): string[] => [
   ...new Set([crew.foremanPersonaName, ...crew.members.map((member) => member.personaName)]),
 ];
@@ -718,6 +775,12 @@ export const planOf = (desired: Desired, live: Live, now: number = Date.now()): 
   );
   checkUnique(
     problems,
+    "the arbiter",
+    (config.arbiters ?? []).map((arbiter) => arbiter.name),
+    rename,
+  );
+  checkUnique(
+    problems,
     "the crew",
     (config.crews ?? []).map((crew) => crew.name),
     rename,
@@ -759,10 +822,16 @@ export const planOf = (desired: Desired, live: Live, now: number = Date.now()): 
   planPersonas(config.personas, bundles, live, steps, problems);
   planCrews(config, live, steps, problems);
   planPersonaDeletes(config.personas, live, steps, problems);
+  planArbiters(config, live, steps, problems);
   planSecretSetDeletes(sets, live.secretSets, steps);
   planPins(config.harnessPins, live.pins, steps);
   planHosts(config.hosts, live.hosts, steps, problems);
   planTriggers(config, live, steps, problems, now);
+  if (steps.length > MAX_CONFIG_CHANGES) {
+    problems.push(
+      `the config makes ${steps.length} changes, over the ${MAX_CONFIG_CHANGES} one apply can make; split it into several applies of at most ${MAX_CONFIG_CHANGES} changes each, such as one that leaves the arbiters list out and a later one that adds it back`,
+    );
+  }
   if (problems.length > 0) return { ok: false, problems };
   return { ok: true, steps };
 };
