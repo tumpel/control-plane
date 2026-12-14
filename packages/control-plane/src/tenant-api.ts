@@ -174,6 +174,9 @@ import {
   RequestCallerSchema,
   ResumeSubscriptionInputSchema,
   ResumeSubscriptionResultSchema,
+  RulingListQuerySchema,
+  RulingMetadataSchema,
+  RulingOutcomeWriteSchema,
   RunningTurnsByHostInputSchema,
   RunningTurnsByHostResultSchema,
   SecretKeySchema,
@@ -349,6 +352,28 @@ const ArbiterWrittenSchema = z.object({
   ]),
 });
 
+const ArbiterKeyResultSchema = z.object({
+  found: z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("Found"), arbiter: ArbiterSchema, key: z.string().min(1) }),
+    z.object({ kind: z.literal("NotFound") }),
+    z.object({ kind: z.literal("CredentialMissing"), arbiter: ArbiterSchema, secretSetName: z.string().min(1) }),
+  ]),
+});
+const RecordRulingInputSchema = ListArbitersInputSchema.extend({
+  ruling: RulingMetadataSchema.omit({ tenantId: true, outcome: true }).extend({
+    principalId: z.string().min(1).max(64),
+    arbiterModel: ArbiterSchema.shape.model,
+    document: z.object({ key: z.string().min(1), digest: z.string().length(64), size: z.int().min(1) }),
+  }),
+});
+const GetRulingInputSchema = RulingMetadataSchema.pick({ tenantId: true, rulingId: true });
+const RecordRulingOutcomeInputSchema = GetRulingInputSchema.extend({
+  principalId: z.string().min(1).max(64),
+  caller: RequestCallerSchema,
+  outcome: RulingOutcomeWriteSchema,
+  now: z.int(),
+});
+
 export const TENANT_OPERATIONS = {
   listArbiters: { input: ListArbitersInputSchema, result: z.object({ arbiters: ArbiterSchema.array() }) },
   getArbiter: { input: GetArbiterInputSchema, result: z.object({ arbiter: ArbiterSchema.nullable() }) },
@@ -363,6 +388,28 @@ export const TENANT_OPERATIONS = {
         z.object({ kind: z.literal("InCrew"), crews: CrewSchema.shape.name.array().min(1) }),
       ]),
     }),
+  },
+  arbiterKey: { input: GetArbiterInputSchema, result: ArbiterKeyResultSchema },
+  recordRuling: { input: RecordRulingInputSchema, result: z.object({ recorded: z.boolean() }) },
+  listRulings: {
+    input: ListArbitersInputSchema.extend({ filter: RulingListQuerySchema }),
+    result: z.object({ rulings: RulingMetadataSchema.array().nullable() }),
+  },
+  getRuling: {
+    input: GetRulingInputSchema,
+    result: z.object({
+      found: z
+        .object({
+          ruling: RulingMetadataSchema,
+          arbiterModel: ArbiterSchema.shape.model,
+          documentKey: z.string().min(1),
+        })
+        .nullable(),
+    }),
+  },
+  recordRulingOutcome: {
+    input: RecordRulingOutcomeInputSchema,
+    result: z.object({ recorded: z.object({ ruling: RulingMetadataSchema, changed: z.boolean() }).nullable() }),
   },
   listPersonas: { input: ListPersonasInputSchema, result: ListPersonasResultSchema },
   listConfigResources: {

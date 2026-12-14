@@ -263,7 +263,7 @@ for (const example of ["name", "expired credential overlap", "limit"] as const) 
   });
 }
 
-test("a replacement credential file survives a completion carrying the earlier refresh", async (t) => {
+test("a replacement credential file survives a completion carrying the earlier refresh, before and across the revision upgrade", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   await world.releases.put(
@@ -323,4 +323,56 @@ test("a replacement credential file survives a completion carrying the earlier r
   const second = await host.next("TurnOffer");
   assert.equal(second.credential.secretSetId, held);
   assert.equal(second.credential.credentialFile?.value, '{"revision":"replacement"}');
+
+  let offer = second;
+  for (const upgrade of ["replaced", "unchanged"] as const) {
+    await host.claims(offer);
+    const refresh = `{"revision":"${upgrade} refresh"}`;
+    if (upgrade === "replaced") {
+      await world.tick(1);
+      await accepted(await request(world, "PUT", path, credential('{"revision":"replaced before the upgrade"}')));
+    }
+    const sql = world.tenantSql();
+    sql.exec("ALTER TABLE secret_sets DROP COLUMN revision");
+    sql.exec("ALTER TABLE secret_values DROP COLUMN revision");
+    sql.exec("ALTER TABLE credential_handover_holders DROP COLUMN member_revision");
+    sql.exec("DELETE FROM __migrations WHERE name = '0138_secret_set_revisions'");
+    await world.restartTenant();
+    await host.says({
+      type: "TurnComplete",
+      turnId: offer.turnId,
+      lastLineSeq: 0,
+      completedAt: new Date().toISOString(),
+      credentialFile: refresh,
+    });
+
+    await world.sendTurn(session.sessionId, `read the credential after the ${upgrade} upgrade`);
+    offer = await host.next("TurnOffer");
+    assert.equal(
+      offer.credential.credentialFile?.value,
+      upgrade === "replaced" ? '{"revision":"replaced before the upgrade"}' : refresh,
+      upgrade,
+    );
+  }
+});
+
+test("two member writes in the same millisecond leave the set and its members updated at that time", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const held = await secretSet(world, "Same millisecond", [{ kind: "Variable", name: "FIRST", value: "one" }]);
+  const path = `/v1/secret-sets/${held}/members`;
+
+  await accepted(await request(world, "PUT", path, { kind: "Variable", name: "FIRST", value: "two" }));
+  const written = SecretSetSchema.parse(
+    await accepted(await request(world, "PUT", path, { kind: "Variable", name: "SECOND", value: "three" })),
+  );
+
+  assert.equal(written.updatedAt, Date.now());
+  assert.deepEqual(
+    written.keys.map(({ name, updatedAt }) => ({ name, updatedAt })),
+    [
+      { name: "FIRST", updatedAt: Date.now() },
+      { name: "SECOND", updatedAt: Date.now() },
+    ],
+  );
 });

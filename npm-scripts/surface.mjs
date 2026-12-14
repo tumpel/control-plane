@@ -96,8 +96,6 @@ const DEVICE_WIRE = "device-code wire the CLI signs in with before it holds a to
 const RELEASE_DOWNLOAD = "release download the installer and the supervisor fetch without sign-in";
 const DELIVERY_CHANNEL = "delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19";
 const TOOLS_LATER = "tool management of #236: served from task 4, CLI in task 7";
-const RULE_LATER = "rulings of protocol#208: served from task 5";
-const RULINGS_LATER = "rulings of protocol#208: served from task 6";
 
 const ALLOWLIST = {
   DeviceFlow_approve: BROWSER_ONLY,
@@ -142,10 +140,6 @@ const ALLOWLIST = {
   Tools_list: TOOLS_LATER,
   Tools_listVersions: TOOLS_LATER,
   Tools_patch: TOOLS_LATER,
-  Arbiters_rule: RULE_LATER,
-  Rulings_get: RULINGS_LATER,
-  Rulings_list: RULINGS_LATER,
-  Rulings_recordOutcome: RULINGS_LATER,
 };
 
 const CLI_ONLY = {
@@ -218,6 +212,23 @@ const MCP_ONLY = {
   Arbiters_delete: {
     tool: "tumpel_arbiter_delete",
     reason: "the pinned CLI has no tumpel arbiter delete yet; it leaves this list when the CLI ships the command",
+  },
+  Arbiters_rule: {
+    tool: "tumpel_arbiter_rule",
+    reason: "the pinned CLI has no tumpel arbiter rule yet; it leaves this list when the CLI ships the command",
+  },
+  Rulings_list: {
+    tool: "tumpel_ruling_list",
+    reason: "the pinned CLI has no tumpel ruling list yet; it leaves this list when the CLI ships the command",
+  },
+  Rulings_get: {
+    tool: "tumpel_ruling_get",
+    reason: "the pinned CLI has no tumpel ruling get yet; it leaves this list when the CLI ships the command",
+  },
+  Rulings_recordOutcome: {
+    tool: "tumpel_ruling_record_outcome",
+    reason:
+      "the pinned CLI has no tumpel ruling record-outcome yet; it leaves this list when the CLI ships the command",
   },
   MistralConnections_getSignIn: {
     tool: "tumpel_mistral_get_sign_in",

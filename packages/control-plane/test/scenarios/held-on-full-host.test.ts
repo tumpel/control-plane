@@ -212,6 +212,59 @@ test("archiving a subscriber with a held delivery queues no replacement and coun
   assert.equal(host.holds("TurnOffer"), false);
 });
 
+test("an archive rolls back both subscription ends and held deliveries when the second end fails", async (t) => {
+  const { world, host, foreman, subscription: first, crew, turnsOf } = await subscriberOnFullHost(t);
+  const second = await world.subscribe(foreman.session, {
+    prompt: "review the same crew event",
+    goal: "all work is reviewed",
+    events: ["TurnCompleted"],
+    crewTags: ["crew:epic"],
+  });
+  await host.finishes(crew.offer);
+  const states = () => turnsOf(foreman.session.sessionId).map((turn) => turn.state);
+  const deliveries = () =>
+    world
+      .tenantSql()
+      .exec(
+        "SELECT turn_id FROM subscription_turns WHERE subscription_id IN (?, ?) ORDER BY turn_id",
+        first.subscriptionId,
+        second.subscriptionId,
+      )
+      .toArray();
+  assert.deepEqual(states(), ["Completed", "Offered", "Offered"]);
+  const pending = deliveries();
+  assert.equal(pending.length, 2);
+  world.tenantSql().exec(`CREATE TRIGGER reject_second_subscription_end BEFORE INSERT ON subscription_ends
+    WHEN (SELECT COUNT(*) FROM subscription_ends) = 1
+    BEGIN SELECT RAISE(ABORT, 'second subscription end refused'); END`);
+  const logged = t.mock.method(console, "error");
+
+  const failed = await world.fetch(world.owner, "POST", `/v1/sessions/${foreman.session.sessionId}/archive`);
+
+  assert.equal(failed.status, 500, await failed.clone().text());
+  assert.equal(ProblemSchema.parse(await failed.json()).code, "UnexpectedFault");
+  const fault = logged.mock.calls.find((call) => call.arguments[0] === "UnexpectedFault")?.arguments[1];
+  assert.match(String(fault), /second subscription end refused/);
+  assert.equal((await world.session(foreman.session.sessionId)).state, "Stopped");
+  assert.equal((await world.subscription(first.subscriptionId)).state, "Active");
+  assert.equal((await world.subscription(second.subscriptionId)).state, "Active");
+  assert.deepEqual(states(), ["Completed", "Offered", "Offered"]);
+  assert.deepEqual(deliveries(), pending);
+
+  world.tenantSql().exec("DROP TRIGGER reject_second_subscription_end");
+  const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${foreman.session.sessionId}/archive`);
+  assert.equal(archived.status, 200, await archived.clone().text());
+  for (const { subscriptionId } of [first, second]) {
+    const ended = await world.subscription(subscriptionId);
+    assert.equal(ended.state === "Ended" ? ended.reason : ended.state, "SessionArchived");
+  }
+  assert.deepEqual(states(), ["Completed", "Failed", "Failed"]);
+  assert.deepEqual(deliveries(), []);
+  host.report({ memoryHeldMib: 0 });
+  await world.settle();
+  assert.equal(host.holds("TurnOffer"), false);
+});
+
 test("a delivery held while its only host is stale is offered once when the host heartbeats again on the same socket", async (t) => {
   const { world, host, foreman, subscription, crew } = await subscriberOnFullHost(t);
   host.report({ memoryHeldMib: 0 });

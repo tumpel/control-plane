@@ -124,6 +124,7 @@ export const credentialHandoverHolders = sqliteTable("credential_handover_holder
   secretSetId: text("secret_set_id").notNull(),
   memberName: text("member_name").notNull(),
   memberUpdatedAt: integer("member_updated_at").notNull(),
+  memberRevision: integer("member_revision").notNull().default(sql`0`),
 });
 
 export const credentialHandovers = sqliteTable(
@@ -562,7 +563,20 @@ export const queuedStarts = sqliteTable(
     failureDetail: text("failure_detail"),
     failedAt: text("failed_at"),
   },
-  (table) => [unique().on(table.turnId)],
+  (table) => [index("queued_starts_created").on(table.createdAt, table.sessionId), unique().on(table.turnId)],
+);
+
+export const rateLimitWakes = sqliteTable(
+  "rate_limit_wakes",
+  {
+    sessionId: text("session_id")
+      .notNull()
+      .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
+    wakeAt: text("wake_at").notNull(),
+    action: text("action").notNull(),
+    refusedAt: text("refused_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.sessionId, table.wakeAt] }), index("rate_limit_wakes_due").on(table.wakeAt)],
 );
 
 export const recallWakes = sqliteTable(
@@ -591,6 +605,78 @@ export const recallWebhooks = sqliteTable("recall_webhooks", {
   secret: text("secret").notNull(),
   cursor: integer("cursor").notNull(),
 });
+
+export const rulingArbiterModels = sqliteTable("ruling_arbiter_models", {
+  rulingId: text("ruling_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => rulings.rulingId, { onDelete: "cascade" }),
+  model: text("model").notNull(),
+});
+
+export const rulingCosts = sqliteTable("ruling_costs", {
+  rulingId: text("ruling_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => rulings.rulingId, { onDelete: "cascade" }),
+  costMicroUsd: integer("cost_micro_usd").notNull(),
+});
+
+export const rulingOutcomeTurnCallers = sqliteTable("ruling_outcome_turn_callers", {
+  rulingId: text("ruling_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => rulingOutcomes.rulingId, { onDelete: "cascade" }),
+  sessionId: text("session_id").notNull(),
+  turnId: text("turn_id").notNull(),
+});
+
+export const rulingOutcomes = sqliteTable("ruling_outcomes", {
+  rulingId: text("ruling_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => rulings.rulingId, { onDelete: "cascade" }),
+  verdict: text("verdict").notNull(),
+  result: text("result").notNull(),
+  note: text("note").notNull(),
+  recordedByPrincipalId: text("recorded_by_principal_id").notNull(),
+  recordedAt: integer("recorded_at").notNull(),
+});
+
+export const rulingOverrules = sqliteTable("ruling_overrules", {
+  rulingId: text("ruling_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => rulingOutcomes.rulingId, { onDelete: "cascade" }),
+  chosenKey: text("chosen_key").notNull(),
+});
+
+export const rulingTurnCallers = sqliteTable("ruling_turn_callers", {
+  rulingId: text("ruling_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => rulings.rulingId, { onDelete: "cascade" }),
+  sessionId: text("session_id").notNull(),
+  turnId: text("turn_id").notNull(),
+});
+
+export const rulings = sqliteTable(
+  "rulings",
+  {
+    rulingId: text("ruling_id").primaryKey(),
+    arbiterId: text("arbiter_id")
+      .notNull()
+      .references((): AnySQLiteColumn => arbiters.arbiterId, { onDelete: "cascade" }),
+    provider: text("provider").notNull(),
+    model: text("model").notNull(),
+    principalId: text("principal_id").notNull(),
+    question: text("question").notNull(),
+    pick: text("pick").notNull(),
+    confidence: real("confidence").notNull(),
+    inputTokens: integer("input_tokens").notNull(),
+    outputTokens: integer("output_tokens").notNull(),
+    latencyMilliseconds: integer("latency_milliseconds").notNull(),
+    documentKey: text("document_key").notNull(),
+    documentDigest: text("document_digest").notNull(),
+    documentSize: integer("document_size").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [index("rulings_by_arbiter").on(table.arbiterId, table.createdAt)],
+);
 
 export const secretCredentials = sqliteTable(
   "secret_credentials",
@@ -641,6 +727,7 @@ export const secretSets = sqliteTable(
     name: text("name").notNull(),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
+    revision: integer("revision").notNull().default(sql`0`),
   },
   (table) => [unique().on(table.name)],
 );
@@ -655,6 +742,7 @@ export const secretValues = sqliteTable(
     kind: text("kind").notNull(),
     sealed: text("sealed").notNull(),
     updatedAt: integer("updated_at").notNull(),
+    revision: integer("revision").notNull().default(sql`0`),
   },
   (table) => [primaryKey({ columns: [table.secretSetId, table.name] })],
 );

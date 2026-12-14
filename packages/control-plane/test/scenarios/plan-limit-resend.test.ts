@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PersonaSchema, StartRefusedEventSchema, TurnFailureSchema } from "@tumpel/schemas";
+import { PersonaSchema, StartRefusedEventSchema, TurnFailedEventSchema, TurnFailureSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
 import { type Host, PRINCIPAL_ID, TENANT_ID, type TurnOffer, UNMETERED, World } from "./harness/world.ts";
@@ -254,7 +254,7 @@ test("a cleanup fault leaves the next resend armed", async (t) => {
   assert.equal((await host.next("TurnOffer")).sessionId, waiting.sessionId);
 });
 
-test("a resend fault leaves the next resend and pack cleanup armed", async (t) => {
+test("a throwing resend records its failure and leaves the next resend and pack cleanup armed", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
@@ -288,9 +288,21 @@ test("a resend fault leaves the next resend and pack cleanup armed", async (t) =
   await assert.rejects(world.alarmStep(), /release lookup failed/);
   head.mock.restore();
 
+  const listed = await world.fetch(world.owner, "GET", "/v1/events?afterEventId=0&event=TurnFailed");
+  const { events } = z.object({ events: TurnFailedEventSchema.array() }).parse(await listed.json());
+  assert.deepEqual(
+    events
+      .filter((event) => event.turnId === first.turnId)
+      .map((event) => ({ reason: event.reason, detail: event.detail })),
+    [{ reason: "PlanLimitReached", detail: "The five-hour plan limit was reached" }],
+  );
+  const failed = await failure(world, first.turnId);
+  assert.equal(failed.reason, "PlanLimitReached");
+  assert.equal(failed.detail, "the resend failed: release lookup failed");
+  assert.equal(failed.resendAt, undefined);
+
   assert.ok(await world.alarmStep());
   assert.equal((await host.next("TurnOffer")).sessionId, second.sessionId);
-  assert.equal((await failure(world, first.turnId)).resendAt, undefined);
   assert.notEqual(await world.store.head(orphan), null);
   await world.tick(9 * MINUTE);
   assert.ok(await world.alarmStep());

@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { BoxDiskLimit, BoxMemoryLimit } from "@tumpel/schemas";
 import type { HostRecord as Host } from "../src/host-record.ts";
 import {
+  freeSlots,
   type ImageAvailability,
   neverPlaceable,
   type Placement,
@@ -208,6 +209,32 @@ test("a placement refusal captures each host's name and reason: MemoryFull, NoDi
     ["arm-box", "NoImage"],
     ["offline-box", "NotOnline"],
   ]);
+});
+
+test("free slots use the smaller of box capacity and default box reservation headroom", () => {
+  const memoryFull = usageOf("memory-full", {
+    boxCapacity: 8,
+    boxesRunning: 2,
+    boxesWarm: 1,
+    memoryBudgetMib: BoxMemoryLimit.DefaultMib,
+    memoryHeldMib: BoxMemoryLimit.DefaultMib,
+  });
+  assert.equal(freeSlots(memoryFull, HOST), 0);
+
+  const diskFull = usageOf("disk-full", {
+    diskBudgetMib: BoxDiskLimit.DefaultMib,
+    diskHeldMib: BoxDiskLimit.DefaultMib,
+  });
+  assert.equal(freeSlots(diskFull, HOST), 0);
+
+  const twoByMemory = usageOf("two-by-memory", {
+    memoryBudgetMib: 2 * BoxMemoryLimit.DefaultMib,
+    diskBudgetMib: 8 * BoxDiskLimit.DefaultMib,
+  });
+  assert.equal(freeSlots(twoByMemory, HOST), 2);
+
+  const firstBox = usageOf("first-box", { diskBudgetMib: BoxDiskLimit.DefaultMib - 1 });
+  assert.equal(freeSlots(firstBox, HOST), 1);
 });
 
 test("a host is refused only when the box's memory does not fit its budget, whatever its box slots", () => {

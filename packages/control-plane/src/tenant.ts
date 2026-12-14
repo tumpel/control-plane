@@ -16,6 +16,8 @@ import {
 } from "@tumpel/schemas";
 import { and, eq, getTableColumns, inArray, type SQL } from "drizzle-orm";
 import type { z } from "zod";
+import { errorOf } from "./backoff.ts";
+import { turnFailureDetail } from "./bounded-detail.ts";
 import type { ConfigWrite } from "./configs.ts";
 import { tenantLimits, tenants } from "./db/central-schema.ts";
 import { centralDb, durableDb } from "./db/client.ts";
@@ -45,11 +47,13 @@ import {
   type TenantLimitsProfile,
   type TenantLimitsView,
   type TenantTier,
+  windowEnd,
   windowStart,
 } from "./limits.ts";
 import { meteredState } from "./metered-state.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
 import type { WriteRateRefusal } from "./rate-limit.ts";
+import { dueWakes, type RateLimitWaker, storeWake, takeWake, wakePrompt } from "./rate-limit-wake.ts";
 import {
   legacySetsDetail,
   type MemberUpdate,
@@ -84,7 +88,7 @@ import {
 import { TenantArbiters } from "./tenant-arbiters.ts";
 import { appendEvent, eventCursor, type ListEventsInput, type Listed, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
-import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, sealContext } from "./tenant-sessions";
+import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, sealContext, type TurnSend } from "./tenant-sessions";
 import type { Trigger, TriggerRouteDelta } from "./tenant-triggers.ts";
 import { type DueResend, dueResends, pendingResend, takeResend } from "./turn-resend.ts";
 import { uniquely, type Written } from "./unique-write.ts";
@@ -143,7 +147,7 @@ export type PersonaDeleted =
 
 type SecretMember = SecretSetWrite["secrets"][number];
 
-type SealedMember = { member: MemberUpdate; sealed: string; updatedAt?: number };
+type SealedMember = { member: MemberUpdate; sealed: string; kept?: { updatedAt: number; revision: number } };
 
 const DEFAULT_PERSONA = { name: "Default", harness: "ClaudeCode" } as const;
 const DEFAULT_SECRET_SET = "Default";
@@ -256,6 +260,7 @@ export class Tenant extends TenantArbiters {
     const tenantId = this.tenantName();
     const now = Date.now();
     await this.resendDue(tenantId, now);
+    await this.wakeDue(tenantId, now);
     const storage = this.ctx.storage;
     await this.fireDueSchedules(tenantId, now, (trigger) => this.checkTriggerStart(tenantId, trigger, now));
     const cleanupAt = await this.cleanup.dueAt(storage);
@@ -290,7 +295,14 @@ export class Tenant extends TenantArbiters {
       hosts ??= this.hostRecords(tenantId);
       await hosts
         .then((records) => this.resend(tenantId, resend, records, now))
-        .finally(() => takeResend(storage, resend.turnId));
+        .catch((error: unknown) => {
+          storage.transactionSync(() => {
+            if (!takeResend(storage, resend.turnId)) return;
+            const detail = turnFailureDetail(`the resend failed: ${errorOf(error).message}`);
+            storage.sql.exec("UPDATE turn_failures SET detail = ? WHERE turn_id = ?", detail, resend.turnId);
+          });
+          throw error;
+        });
     }
   }
 
@@ -300,9 +312,32 @@ export class Tenant extends TenantArbiters {
     hosts: TenantInput<"sendTurn">["hosts"],
     now: number,
   ): Promise<void> {
-    const storage = this.ctx.storage;
     const caller = this.resendCaller(turnId, sessionId, principalId, storedCaller);
     const send = { prompt, ...(goal === null ? {} : { goal }) };
+    await this.sendDue(tenantId, sessionId, send, caller, hosts, now, () => takeResend(this.ctx.storage, turnId));
+  }
+
+  private async wakeDue(tenantId: string, now: number): Promise<void> {
+    const storage = this.ctx.storage;
+    const due = dueWakes(storage, new Date(now).toISOString());
+    if (due.length === 0) return;
+    const hosts = await this.hostRecords(tenantId);
+    for (const wake of due) {
+      const caller = { kind: "Person" as const, principalId: wake.principalId };
+      const send = { prompt: wakePrompt(wake) };
+      await this.sendDue(tenantId, wake.sessionId, send, caller, hosts, now, () => takeWake(storage, wake));
+    }
+  }
+
+  private async sendDue(
+    tenantId: string,
+    sessionId: string,
+    send: TurnSend,
+    caller: TenantInput<"sendTurn">["caller"],
+    hosts: TenantInput<"sendTurn">["hosts"],
+    now: number,
+    take: () => boolean,
+  ): Promise<void> {
     const record = this.sendRefused(caller, hosts, now);
     const sent = await this.sendTurn(
       tenantId,
@@ -311,12 +346,12 @@ export class Tenant extends TenantArbiters {
       caller,
       hosts,
       now,
-      () => (takeResend(storage, turnId) ? null : { kind: "NotFound" }),
+      () => (take() ? null : { kind: "NotFound" }),
       (launch, session, refusal) => {
-        if (takeResend(storage, turnId)) record(launch, session, refusal);
+        if (take()) record(launch, session, refusal);
       },
     );
-    if (sent.kind === "Sent" || !takeResend(storage, turnId)) return;
+    if (sent.kind === "Sent" || !take()) return;
     const session = await this.readSession(tenantId, sessionId);
     if (session === null) return;
     const failure = sendFailure(sent, sessionId, session, hosts);
@@ -359,14 +394,24 @@ export class Tenant extends TenantArbiters {
     this.usageMeter().retier(stored.tier, this.limits.profile.usage, Date.now());
   }
 
-  private writeRateRefusal(writes: number, now: number): WriteRateRefusal | null {
+  private async writeRateRefusal(
+    writes: number,
+    now: number,
+    waker: RateLimitWaker | null,
+  ): Promise<WriteRateRefusal | null> {
     if (writes === 0) return null;
     const start = windowStart("Minute", now);
     if (this.writeWindow.start !== start) this.writeWindow = { start, writes: 0 };
     const { writesPerMinute } = this.limits.profile;
     if (this.writeWindow.writes + writes > writesPerMinute) {
+      const resetsAt = new Date(windowEnd("Minute", now)).toISOString();
+      if (waker !== null) {
+        storeWake(this.ctx.storage, waker, new Date(now).toISOString(), resetsAt);
+        await this.armAlarm();
+      }
       return {
         writeRateLimited: `tenant ${this.tenantName()} sent more than ${writesPerMinute} writing requests in a minute`,
+        resetsAt,
       };
     }
     this.writeWindow.writes += writes;
@@ -502,11 +547,15 @@ export class Tenant extends TenantArbiters {
     socket.close(code, reason);
   }
 
-  async handleForTenant(request: TenantRequest, writes: number): Promise<TenantResponse | WriteRateRefusal> {
+  async handleForTenant(
+    request: TenantRequest,
+    writes: number,
+    waker: RateLimitWaker | null = null,
+  ): Promise<TenantResponse | WriteRateRefusal> {
     await this.opened;
     const operation = typeof request.operation === "string" ? request.operation : "";
     await this.settleTier();
-    const refused = this.writeRateRefusal(writes, Date.now());
+    const refused = await this.writeRateRefusal(writes, Date.now(), waker);
     if (refused !== null) return refused;
     const spent = UNMETERED.has(operation) ? null : this.usageMeter().spent(operation, Date.now());
     if (spent !== null) return spent;
@@ -571,6 +620,11 @@ export class Tenant extends TenantArbiters {
       written: this.updateArbiter(tenantId, arbiterId, caller, arbiter, now),
     }),
     deleteArbiter: ({ tenantId, arbiterId }) => ({ deleted: this.deleteArbiter(tenantId, arbiterId) }),
+    arbiterKey: async ({ tenantId, arbiterId }) => ({ found: await this.arbiterKey(tenantId, arbiterId) }),
+    recordRuling: ({ tenantId, ruling }) => ({ recorded: this.recordRuling(tenantId, ruling) }),
+    listRulings: ({ tenantId, filter }) => ({ rulings: this.listRulings(tenantId, filter) }),
+    getRuling: ({ tenantId, rulingId }) => ({ found: this.getRuling(tenantId, rulingId) }),
+    recordRulingOutcome: (input) => ({ recorded: this.recordRulingOutcome(input) }),
     listPersonas: ({ tenantId }) => ({ personas: this.listPersonas(tenantId) }),
     listConfigResources: ({ tenantId }) => ({
       personas: this.listPersonas(tenantId),
@@ -1312,15 +1366,21 @@ export class Tenant extends TenantArbiters {
     );
   }
 
-  private writeMember(secretSetId: string, { member, sealed, updatedAt }: SealedMember, revision: number): void {
+  private writeMember(
+    secretSetId: string,
+    { member, sealed, kept }: SealedMember,
+    now: number,
+    revision: number,
+  ): void {
     const sql = this.ctx.storage.sql;
     sql.exec(
-      "INSERT INTO secret_values (secret_set_id, name, kind, sealed, updated_at) VALUES (?, ?, ?, ?, ?)",
+      "INSERT INTO secret_values (secret_set_id, name, kind, sealed, updated_at, revision) VALUES (?, ?, ?, ?, ?, ?)",
       secretSetId,
       member.name,
       member.kind,
       sealed,
-      updatedAt ?? revision,
+      kept?.updatedAt ?? now,
+      kept?.revision ?? revision,
     );
     if (member.kind === "Variable") return;
     sql.exec(
@@ -1343,10 +1403,11 @@ export class Tenant extends TenantArbiters {
     secrets: readonly SealedMember[],
     githubUser: GitHubUser | null,
     now: number,
+    revision: number,
   ): void {
     this.ctx.storage.sql.exec("DELETE FROM secret_values WHERE secret_set_id = ?", secretSetId);
     this.writeGitHubUser(secretSetId, githubUser, now);
-    for (const member of secrets) this.writeMember(secretSetId, member, now);
+    for (const member of secrets) this.writeMember(secretSetId, member, now, revision);
   }
 
   protected async createSecretSet(
@@ -1366,7 +1427,7 @@ export class Tenant extends TenantArbiters {
           now,
           now,
         );
-        this.writeSecrets(secretSetId, sealed, githubUser, now);
+        this.writeSecrets(secretSetId, sealed, githubUser, now, 0);
       }),
     );
     if (!written.ok) return written;
@@ -1387,17 +1448,11 @@ export class Tenant extends TenantArbiters {
     const written = uniquely(() =>
       this.ctx.storage.transactionSync(() => {
         const sql = this.ctx.storage.sql;
-        const revision = this.secretSetRevision(secretSetId, now);
-        const updated = sql.exec(
-          "UPDATE secret_sets SET name = ?, updated_at = ? WHERE secret_set_id = ?",
-          change.name,
-          revision,
-          secretSetId,
-        );
-        if (updated.rowsWritten === 0) return false;
+        const revision = this.writtenRevision(secretSetId, change.name, now);
+        if (revision === undefined) return false;
         sql.exec("DELETE FROM secret_values WHERE secret_set_id = ?", secretSetId);
         if (!plan.keepsGitHubUser) this.writeGitHubUser(secretSetId, githubUser, now);
-        for (const member of sealed) this.writeMember(secretSetId, member, revision);
+        for (const member of sealed) this.writeMember(secretSetId, member, now, revision);
         return true;
       }),
     );
@@ -1423,21 +1478,15 @@ export class Tenant extends TenantArbiters {
     const written = uniquely(() =>
       this.ctx.storage.transactionSync(() => {
         const sql = this.ctx.storage.sql;
-        const revision = this.secretSetRevision(secretSetId, now);
-        const updated = sql.exec(
-          "UPDATE secret_sets SET name = COALESCE(?, name), updated_at = ? WHERE secret_set_id = ?",
-          patch.name ?? null,
-          revision,
-          secretSetId,
-        );
-        if (updated.rowsWritten === 0) return false;
+        const revision = this.writtenRevision(secretSetId, patch.name ?? null, now);
+        if (revision === undefined) return false;
         for (const name of sources) {
           sql.exec("DELETE FROM secret_values WHERE secret_set_id = ? AND name = ?", secretSetId, name);
         }
         if (token && !plan.keepsGitHubUser) {
           this.writeGitHubUser(secretSetId, githubUser, now);
         }
-        for (const member of sealed) this.writeMember(secretSetId, member, revision);
+        for (const member of sealed) this.writeMember(secretSetId, member, now, revision);
         return true;
       }),
     );
@@ -1460,7 +1509,11 @@ export class Tenant extends TenantArbiters {
       }
       const { update, from } = planned;
       if (from.name === update.name) {
-        sealed.push({ member: update, sealed: from.sealed, updatedAt: from.updated_at });
+        sealed.push({
+          member: update,
+          sealed: from.sealed,
+          kept: { updatedAt: from.updated_at, revision: from.revision },
+        });
         continue;
       }
       const value = await unseal(dataKey, from.sealed, sealContext(secretSetId, from.name));
@@ -1486,10 +1539,9 @@ export class Tenant extends TenantArbiters {
       this.ctx.storage.transactionSync(() => {
         const sql = this.ctx.storage.sql;
         sql.exec("DELETE FROM secret_values WHERE secret_set_id = ? AND name = ?", secretSetId, member.name);
-        const revision = this.secretSetRevision(secretSetId, now);
-        for (const each of sealed) this.writeMember(secretSetId, each, revision);
+        const revision = this.nextRevision(secretSetId, now);
+        for (const each of sealed) this.writeMember(secretSetId, each, now, revision);
         if (member.name === REPOSITORY_TOKEN) this.writeGitHubUser(secretSetId, githubUser, now);
-        sql.exec("UPDATE secret_sets SET updated_at = ? WHERE secret_set_id = ?", revision, secretSetId);
       }),
     );
     if (!written.ok) return { kind: "Conflict", constraint: written.constraint };
@@ -1504,11 +1556,7 @@ export class Tenant extends TenantArbiters {
       const deleted = sql.exec("DELETE FROM secret_values WHERE secret_set_id = ? AND name = ?", secretSetId, name);
       if (deleted.rowsWritten === 0) return false;
       if (name === REPOSITORY_TOKEN) this.writeGitHubUser(secretSetId, null, now);
-      sql.exec(
-        "UPDATE secret_sets SET updated_at = ? WHERE secret_set_id = ?",
-        this.secretSetRevision(secretSetId, now),
-        secretSetId,
-      );
+      this.nextRevision(secretSetId, now);
       return true;
     });
     const read = this.getSecretSet(tenantId, secretSetId);
@@ -1559,17 +1607,12 @@ export class Tenant extends TenantArbiters {
           now,
           now,
         );
-        this.writeSecrets(write.secretSetId, sealedOf(sealed, write.secretSetId), write.githubUser, now);
+        this.writeSecrets(write.secretSetId, sealedOf(sealed, write.secretSetId), write.githubUser, now, 0);
         return null;
       case "RewriteSecretSet": {
-        const revision = this.secretSetRevision(write.secretSetId, now);
-        sql.exec(
-          "UPDATE secret_sets SET name = ?, updated_at = ? WHERE secret_set_id = ?",
-          write.secretSet.name,
-          revision,
-          write.secretSetId,
-        );
-        this.writeSecrets(write.secretSetId, sealedOf(sealed, write.secretSetId), write.githubUser, revision);
+        const revision = this.writtenRevision(write.secretSetId, write.secretSet.name, now);
+        if (revision === undefined) throw new Error(`secret set ${write.secretSetId} vanished during a config apply`);
+        this.writeSecrets(write.secretSetId, sealedOf(sealed, write.secretSetId), write.githubUser, now, revision);
         return null;
       }
       case "DeleteSecretSet":

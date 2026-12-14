@@ -137,6 +137,11 @@ import tenant0130 from "../migrations/tenant/0130_credit_exhausted_pauses.sql";
 import tenant0131 from "../migrations/tenant/0131_crews.sql";
 import tenant0132 from "../migrations/tenant/0132_arbiters.sql";
 import tenant0133 from "../migrations/tenant/0133_crew_arbiters.sql";
+import tenant0134 from "../migrations/tenant/0134_rulings.sql";
+import tenant0135 from "../migrations/tenant/0135_ruling_outcomes.sql";
+import tenant0136 from "../migrations/tenant/0136_queued_starts_created.sql";
+import tenant0137 from "../migrations/tenant/0137_rate_limit_wakes.sql";
+import tenant0138 from "../migrations/tenant/0138_secret_set_revisions.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -279,4 +284,9 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0131_crews", sql: tenant0131 },
   { name: "0132_arbiters", sql: tenant0132 },
   { name: "0133_crew_arbiters", sql: tenant0133 },
+  { name: "0134_rulings", sql: tenant0134 },
+  { name: "0135_ruling_outcomes", sql: tenant0135 },
+  { name: "0136_queued_starts_created", sql: tenant0136 },
+  { name: "0137_rate_limit_wakes", sql: tenant0137 },
+  { name: "0138_secret_set_revisions", sql: tenant0138 },
 ];

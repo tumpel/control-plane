@@ -153,43 +153,15 @@ export class SqlStorage {
   }
 }
 
-export type StorageCopy = { sql: string; values: [string, unknown][]; alarmAt: number | null };
-
-export const copiedDatabase = (path: string): DatabaseSync => {
-  const db = new DatabaseSync(":memory:");
-  db.exec(`ATTACH '${path}' AS seeded`);
-  const schema = db
-    .prepare("SELECT type, name, sql FROM seeded.sqlite_schema WHERE sql IS NOT NULL ORDER BY type = 'table' DESC")
-    .all() as { type: string; name: string; sql: string }[];
-  for (const { type, name, sql } of schema) {
-    if (name !== "sqlite_sequence") db.exec(sql);
-    if (type === "table") db.exec(`INSERT INTO main."${name}" SELECT * FROM seeded."${name}"`);
-  }
-  db.exec("DETACH seeded");
-  return db;
-};
-
 export class Storage {
   readonly sql: SqlStorage;
   private readonly values: Map<string, unknown>;
   alarmAt: number | null;
 
-  constructor(seed?: StorageCopy | DatabaseSync) {
-    const copy = seed instanceof DatabaseSync ? undefined : seed;
-    this.sql = new SqlStorage(
-      seed instanceof DatabaseSync
-        ? seed
-        : copy === undefined
-          ? new DatabaseSync(":memory:")
-          : copiedDatabase(copy.sql),
-    );
-    this.values = new Map(copy?.values);
-    this.alarmAt = copy?.alarmAt ?? null;
-  }
-
-  copy(path: string): StorageCopy {
-    this.sql.db.exec(`VACUUM INTO '${path}'`);
-    return { sql: path, values: [...this.values], alarmAt: this.alarmAt };
+  constructor(db: DatabaseSync = new DatabaseSync(":memory:")) {
+    this.sql = new SqlStorage(db);
+    this.values = new Map();
+    this.alarmAt = null;
   }
 
   async getAlarm(): Promise<number | null> {
@@ -596,10 +568,6 @@ export class Namespace<T extends object> {
     return this.instances.get(name) ?? this.born(name, new DurableObjectState(name));
   }
 
-  open(name: string, storage: Storage): { object: T; ctx: DurableObjectState } {
-    return this.born(name, new DurableObjectState(name, storage));
-  }
-
   private born(name: string, ctx: DurableObjectState): { object: T; ctx: DurableObjectState } {
     const created = { object: this.create(ctx), ctx };
     ctx.object = created.object;
@@ -801,13 +769,8 @@ const firstAtOrAbove = (sorted: string[], key: string): number => {
 };
 
 export class R2Bucket {
-  private readonly objects: Map<string, Stored>;
-  private keys: string[];
-
-  constructor(copy: [string, Stored][] = []) {
-    this.objects = new Map(copy);
-    this.keys = [...this.objects.keys()].sort();
-  }
+  private readonly objects = new Map<string, Stored>();
+  private keys: string[] = [];
 
   copy(): [string, Stored][] {
     return [...this.objects];

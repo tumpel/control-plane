@@ -105,6 +105,8 @@ export const metricBatches = (batch: MetricBatch, limits: MetricsLimits): Metric
   return chunks;
 };
 
+const BUILT_IN_PREFIX = "arbiter.";
+
 export const declareInstruments = (
   sql: MetricsSql,
   instruments: MetricBatch["instruments"],
@@ -114,7 +116,13 @@ export const declareInstruments = (
   for (const { metric, unit, kind, description } of instruments) {
     if (sql.exec<{ metric: string }>("SELECT metric FROM metric WHERE metric = ?", metric).toArray().length > 0)
       continue;
-    const [declared] = sql.exec<{ count: number }>("SELECT COUNT(*) AS count FROM metric").toArray();
+    const [declared] = sql
+      .exec<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM metric WHERE substr(metric, 1, ?) <> ?",
+        BUILT_IN_PREFIX.length,
+        BUILT_IN_PREFIX,
+      )
+      .toArray();
     if ((declared?.count ?? 0) >= limits.instrumentsPerTenant) {
       throw new Error(
         `metric ${metric} would pass the limit of ${limits.instrumentsPerTenant} metrics per tenant; send points only for the metrics the host already declared`,
@@ -122,6 +130,30 @@ export const declareInstruments = (
     }
     sql.exec(
       "INSERT INTO metric (metric, unit, kind, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (metric) DO NOTHING",
+      metric,
+      unit,
+      kind,
+      description,
+      now,
+      now,
+    );
+  }
+};
+
+export const isBuiltIn = (metric: string): boolean => metric.startsWith(BUILT_IN_PREFIX);
+
+export const builtInRefusal = (batch: MetricBatch): string | null => {
+  const reserved = metricsOf(batch).find(isBuiltIn);
+  return reserved === undefined
+    ? null
+    : `metric ${reserved} is reserved for the control plane's own ${BUILT_IN_PREFIX}* points; give the host's metric another name`;
+};
+
+export const reserveInstruments = (sql: MetricsSql, instruments: MetricBatch["instruments"], now: number): void => {
+  for (const { metric, unit, kind, description } of instruments) {
+    if (!isBuiltIn(metric)) throw new Error(`metric ${metric} is not a built-in ${BUILT_IN_PREFIX}* metric`);
+    sql.exec(
+      "INSERT INTO metric (metric, unit, kind, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (metric) DO UPDATE SET unit = excluded.unit, kind = excluded.kind, description = excluded.description, updated_at = excluded.updated_at WHERE metric.unit <> excluded.unit OR metric.kind <> excluded.kind OR metric.description <> excluded.description",
       metric,
       unit,
       kind,

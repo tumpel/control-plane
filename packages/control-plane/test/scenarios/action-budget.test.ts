@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
-import { test } from "node:test";
+import { type TestContext, test } from "node:test";
 import { HostFrameSchema, SecretSetSchema } from "@tumpel/schemas";
 import type { z } from "zod";
 import { TENANT_OPERATIONS } from "../../src/tenant-api.ts";
 import { type Known, loadedTenant } from "./harness/loaded-tenant.ts";
-import { COLD_CHILD_BUDGET_MS, TENANT_ID, type World } from "./harness/world.ts";
+import { TENANT_ID, tracksWork, type World } from "./harness/world.ts";
 
-const BUDGET_MS = 30;
-const CHILD_OPERATIONS = new Set(["listEvents"]);
+const ROW_BUDGET = 110;
+const STORE_CALL_BUDGET = 4;
 const MEASURED_ON_THEIR_OWN = new Set(["hostMessage", "listSessions"]);
 
 type Def = { type: string } & Record<string, unknown>;
@@ -102,39 +102,24 @@ const generate = (schema: unknown, known: Known, key: string): unknown => {
 
 const DESTRUCTIVE = /^(delete|archive|forget|revoke|remove|stop|cancel|clear|purge|disconnect|restore)/;
 
-type Result = { label: string; ms: number; budget: number };
+type Result = { label: string; rowsReturned: number; calls: number };
 
-const timed = async (
+const counted = async (
+  t: TestContext,
   world: World,
   name: string,
-  build: () => unknown,
+  input: unknown,
   results: Result[],
-  broken: string[],
   label = name,
 ): Promise<void> => {
-  const failed = (error: unknown) => broken.push(`${label}: ${error instanceof Error ? error.message : String(error)}`);
-  let input: unknown;
-  try {
-    input = build();
-  } catch (error) {
-    failed(error);
-    return;
-  }
-  const inChild = async (): Promise<number> =>
-    world.childRun(await world.seeded(), { kind: "Operation", operation: name, input }).ms ?? Number.POSITIVE_INFINITY;
-  const afterRestart = async (): Promise<number> => {
-    await world.restartTenant();
-    return (await world.computeMs(name, input)).ms;
-  };
-  const child = CHILD_OPERATIONS.has(name);
-  const ms = await (child ? inChild() : afterRestart()).catch((error: unknown) => {
-    failed(error);
-    return null;
-  });
-  if (ms !== null) results.push({ label, ms, budget: child ? COLD_CHILD_BUDGET_MS : BUDGET_MS });
+  await world.restartTenant();
+  const work = tracksWork(t, world);
+  await world.call(name, input);
+  const { rowsReturned, calls } = work();
+  results.push({ label, rowsReturned, calls: Object.values(calls).reduce((sum, count) => sum + count, 0) });
 };
 
-test("every Tenant API operation and host frame computes within its budget once after a restart on a loaded tenant", {
+test("every Tenant API operation and host frame stays within its budget of rows returned and store calls once after a restart on a loaded tenant", {
   timeout: 900_000,
 }, async (t) => {
   const loaded = await loadedTenant(t);
@@ -167,12 +152,11 @@ test("every Tenant API operation and host frame computes within its budget once 
     boxId: offer.boxId,
   };
   const results: Result[] = [];
-  const broken: string[] = [];
   const operations = Object.entries(TENANT_OPERATIONS)
     .filter(([name]) => !MEASURED_ON_THEIR_OWN.has(name))
     .sort(([a], [b]) => Number(DESTRUCTIVE.test(a)) - Number(DESTRUCTIVE.test(b)));
   for (const [name, operation] of operations) {
-    await timed(world, name, () => generate(operation.input, known, name), results, broken);
+    await counted(t, world, name, generate(operation.input, known, name), results);
   }
   const members = (defOf(HostFrameSchema.shape.message).getter as () => unknown)();
   for (const option of defOf(members).options as unknown[]) {
@@ -180,24 +164,19 @@ test("every Tenant API operation and host frame computes within its budget once 
     if (["TelemetryBatch", "TurnLine", "SnapshotUploadsRenew"].includes(type)) continue;
     const operation =
       type === "SupervisorUpdateStep" || type === "SupervisorUpdateFailed" ? "supervisorUpdate" : "hostMessage";
-    await timed(
-      world,
-      operation,
-      () => {
-        const message = generate(option, known, "message");
-        if (operation === "supervisorUpdate") return { hostId: known.hostId, message };
-        return { tenantId: TENANT_ID, hostId: known.hostId, message };
-      },
-      results,
-      broken,
-      `frame ${type}`,
-    );
+    const message = generate(option, known, "message");
+    const input =
+      operation === "supervisorUpdate"
+        ? { hostId: known.hostId, message }
+        : { tenantId: TENANT_ID, hostId: known.hostId, message };
+    await counted(t, world, operation, input, results, `frame ${type}`);
   }
-  results.sort((a, b) => b.ms - a.ms);
-  for (const { label, ms } of results) console.log(`${ms.toFixed(2).padStart(8)} ms cold  ${label}`);
   const over = results
-    .filter(({ ms, budget }) => ms > budget)
-    .map(({ label, ms, budget }) => `${label}: ${ms.toFixed(2)} ms, over ${budget} ms`);
-  assert.deepEqual(over, [], "actions over their budget of compute");
-  assert.deepEqual(broken, [], `actions the test could not run:\n${broken.join("\n")}`);
+    .filter(({ rowsReturned, calls }) => rowsReturned > ROW_BUDGET || calls > STORE_CALL_BUDGET)
+    .map(({ label, rowsReturned, calls }) => `${label}: ${rowsReturned} rows returned, ${calls} store calls`);
+  assert.deepEqual(
+    over,
+    [],
+    `actions returning over ${ROW_BUDGET} rows or making over ${STORE_CALL_BUDGET} store calls`,
+  );
 });

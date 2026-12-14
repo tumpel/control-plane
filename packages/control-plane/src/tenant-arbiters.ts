@@ -1,10 +1,19 @@
-import { type ArbiterCreateSchema, ArbiterSchema, type RequestCallerSchema } from "@tumpel/schemas";
-import { and, eq } from "drizzle-orm";
+import {
+  type ArbiterCreateSchema,
+  ArbiterSchema,
+  type RequestCallerSchema,
+  type RulingListQuerySchema,
+  RulingMetadataSchema,
+} from "@tumpel/schemas";
+import { and, desc, eq, lt, or, type SQL, sql } from "drizzle-orm";
 import type { z } from "zod";
 import { durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
+import { unseal } from "./envelope.ts";
 import { newId } from "./id.ts";
+import type { TenantInput } from "./tenant-api.ts";
 import { TenantCrews } from "./tenant-crews.ts";
+import { sealContext } from "./tenant-sessions.ts";
 import { uniquely } from "./unique-write.ts";
 
 export type Arbiter = z.infer<typeof ArbiterSchema>;
@@ -17,8 +26,82 @@ export type ArbiterWritten =
   | { kind: "NameTaken" }
   | SecretSetRefusal;
 export type ArbiterDeleted = { kind: "Deleted" } | { kind: "NotFound" } | { kind: "InCrew"; crews: string[] };
+export type ArbiterKey =
+  | { kind: "Found"; arbiter: Arbiter; key: string }
+  | { kind: "NotFound" }
+  | { kind: "CredentialMissing"; arbiter: Arbiter; secretSetName: string };
+type RulingRecord = TenantInput<"recordRuling">["ruling"];
+type RulingMetadata = z.infer<typeof RulingMetadataSchema>;
+type RulingFilter = z.infer<typeof RulingListQuerySchema>;
+export type RulingFound = { ruling: RulingMetadata; arbiterModel: string; documentKey: string };
 
-const { arbiters, personaSecretSets, secretSets, sessions } = tenantSchema;
+const RULING_PAGE = 100;
+
+const callerOf = (principalId: string | null, sessionId: string | null, turnId: string | null): unknown =>
+  sessionId === null ? { kind: "Person", principalId } : { kind: "Turn", sessionId, turnId };
+
+type OutcomeWrite = TenantInput<"recordRulingOutcome">["outcome"];
+type RecordedOutcome = Extract<RulingMetadata["outcome"], { kind: "Recorded" }>;
+
+const callerKey = (caller: RequestCaller): string =>
+  caller.kind === "Turn" ? `Turn:${caller.sessionId}:${caller.turnId}` : `Person:${caller.principalId}`;
+const outcomeKey = ({ verdict, result, note }: OutcomeWrite): string =>
+  JSON.stringify([verdict.verdict, verdict.verdict === "Overruled" ? verdict.chosenKey : null, result, note]);
+const sameOutcome = (current: RecordedOutcome, caller: RequestCaller, outcome: OutcomeWrite): boolean =>
+  callerKey(current.recordedBy) === callerKey(caller) && outcomeKey(current) === outcomeKey(outcome);
+
+type RulingRow = ReturnType<TenantArbiters["selectRulings"]>[number];
+
+const toRulingMetadata = (tenantId: string, row: RulingRow): RulingMetadata =>
+  RulingMetadataSchema.parse({
+    rulingId: row.rulingId,
+    tenantId,
+    arbiterId: row.arbiterId,
+    provider: row.provider,
+    model: row.model,
+    caller: callerOf(row.principalId, row.sessionId, row.turnId),
+    question: row.question,
+    pick: row.pick,
+    confidence: row.confidence,
+    inputTokens: row.inputTokens,
+    outputTokens: row.outputTokens,
+    cost:
+      row.costMicroUsd === null
+        ? { costBasis: "NotReported" }
+        : { costBasis: "Billed", costMicroUsd: row.costMicroUsd },
+    latencyMilliseconds: row.latencyMilliseconds,
+    outcome:
+      row.verdict === null
+        ? { kind: "Pending" }
+        : {
+            kind: "Recorded",
+            verdict:
+              row.verdict === "Overruled"
+                ? { verdict: row.verdict, chosenKey: row.chosenKey }
+                : { verdict: row.verdict },
+            result: row.result,
+            note: row.note,
+            recordedBy: callerOf(row.recordedByPrincipalId, row.outcomeSessionId, row.outcomeTurnId),
+            recordedAt: row.recordedAt === null ? null : new Date(row.recordedAt).toISOString(),
+          },
+    createdAt: row.createdAt,
+  });
+
+const {
+  arbiters,
+  personaSecretSets,
+  rulingArbiterModels,
+  rulingCosts,
+  rulingOutcomes,
+  rulingOutcomeTurnCallers,
+  rulingOverrules,
+  rulingTurnCallers,
+  rulings,
+  secretCredentials,
+  secretSets,
+  secretValues,
+  sessions,
+} = tenantSchema;
 
 export abstract class TenantArbiters extends TenantCrews {
   protected listArbiters(tenantId: string): Arbiter[] {
@@ -132,5 +215,188 @@ export abstract class TenantArbiters extends TenantCrews {
       .all()
       .filter(({ arbiterId }) => !moved.has(arbiterId))
       .map(({ name }) => name);
+  }
+
+  protected async arbiterKey(tenantId: string, arbiterId: string): Promise<ArbiterKey> {
+    const arbiter = this.getArbiter(tenantId, arbiterId);
+    if (arbiter === null) return { kind: "NotFound" };
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const member = db
+      .select({ name: secretValues.name, sealed: secretValues.sealed })
+      .from(secretValues)
+      .innerJoin(
+        secretCredentials,
+        and(eq(secretCredentials.secretSetId, secretValues.secretSetId), eq(secretCredentials.name, secretValues.name)),
+      )
+      .where(
+        and(
+          eq(secretValues.secretSetId, arbiter.secretSetId),
+          eq(secretValues.kind, "ApiKey"),
+          eq(secretCredentials.provider, arbiter.provider),
+        ),
+      )
+      .get();
+    if (member === undefined) {
+      const set = db
+        .select({ name: secretSets.name })
+        .from(secretSets)
+        .where(eq(secretSets.secretSetId, arbiter.secretSetId))
+        .get();
+      if (set === undefined)
+        throw new Error(`arbiter ${arbiterId} names secret set ${arbiter.secretSetId}, which is gone`);
+      return { kind: "CredentialMissing", arbiter, secretSetName: set.name };
+    }
+    const key = await unseal(await this.dataKey(), member.sealed, sealContext(arbiter.secretSetId, member.name));
+    return { kind: "Found", arbiter, key };
+  }
+
+  protected recordRuling(tenantId: string, ruling: RulingRecord): boolean {
+    return this.ctx.storage.transactionSync(() => {
+      if (this.getArbiter(tenantId, ruling.arbiterId) === null) return false;
+      const db = durableDb(this.ctx.storage, tenantSchema);
+      const { rulingId, caller, cost, document } = ruling;
+      db.insert(rulings)
+        .values({
+          rulingId,
+          arbiterId: ruling.arbiterId,
+          provider: ruling.provider,
+          model: ruling.model,
+          principalId: ruling.principalId,
+          question: ruling.question,
+          pick: ruling.pick,
+          confidence: ruling.confidence,
+          inputTokens: ruling.inputTokens,
+          outputTokens: ruling.outputTokens,
+          latencyMilliseconds: ruling.latencyMilliseconds,
+          createdAt: ruling.createdAt,
+          documentKey: document.key,
+          documentDigest: document.digest,
+          documentSize: document.size,
+        })
+        .run();
+      if (caller.kind === "Turn") {
+        db.insert(rulingTurnCallers).values({ rulingId, sessionId: caller.sessionId, turnId: caller.turnId }).run();
+      }
+      db.insert(rulingArbiterModels).values({ rulingId, model: ruling.arbiterModel }).run();
+      if (cost.costBasis === "Billed") {
+        db.insert(rulingCosts).values({ rulingId, costMicroUsd: cost.costMicroUsd }).run();
+      }
+      return true;
+    });
+  }
+
+  private selectRulings(where: SQL | undefined, limit = 1) {
+    return durableDb(this.ctx.storage, tenantSchema)
+      .select({
+        rulingId: rulings.rulingId,
+        arbiterId: rulings.arbiterId,
+        provider: rulings.provider,
+        model: rulings.model,
+        principalId: rulings.principalId,
+        question: rulings.question,
+        pick: rulings.pick,
+        confidence: rulings.confidence,
+        inputTokens: rulings.inputTokens,
+        outputTokens: rulings.outputTokens,
+        latencyMilliseconds: rulings.latencyMilliseconds,
+        documentKey: rulings.documentKey,
+        createdAt: rulings.createdAt,
+        arbiterModel: sql<string>`${rulingArbiterModels.model}`.as("arbiter_model"),
+        sessionId: rulingTurnCallers.sessionId,
+        turnId: rulingTurnCallers.turnId,
+        costMicroUsd: rulingCosts.costMicroUsd,
+        verdict: rulingOutcomes.verdict,
+        result: rulingOutcomes.result,
+        note: rulingOutcomes.note,
+        recordedByPrincipalId: rulingOutcomes.recordedByPrincipalId,
+        recordedAt: rulingOutcomes.recordedAt,
+        chosenKey: rulingOverrules.chosenKey,
+        outcomeSessionId: sql<string | null>`${rulingOutcomeTurnCallers.sessionId}`.as("outcome_session_id"),
+        outcomeTurnId: sql<string | null>`${rulingOutcomeTurnCallers.turnId}`.as("outcome_turn_id"),
+      })
+      .from(rulings)
+      .innerJoin(arbiters, eq(arbiters.arbiterId, rulings.arbiterId))
+      .innerJoin(rulingArbiterModels, eq(rulingArbiterModels.rulingId, rulings.rulingId))
+      .leftJoin(rulingTurnCallers, eq(rulingTurnCallers.rulingId, rulings.rulingId))
+      .leftJoin(rulingCosts, eq(rulingCosts.rulingId, rulings.rulingId))
+      .leftJoin(rulingOutcomes, eq(rulingOutcomes.rulingId, rulings.rulingId))
+      .leftJoin(rulingOverrules, eq(rulingOverrules.rulingId, rulings.rulingId))
+      .leftJoin(rulingOutcomeTurnCallers, eq(rulingOutcomeTurnCallers.rulingId, rulings.rulingId))
+      .where(where)
+      .orderBy(desc(rulings.createdAt), desc(rulings.rulingId))
+      .limit(limit)
+      .all();
+  }
+
+  protected listRulings(tenantId: string, filter: RulingFilter): RulingMetadata[] | null {
+    let after: SQL | undefined;
+    if (filter.after !== undefined) {
+      const cursor = durableDb(this.ctx.storage, tenantSchema)
+        .select({ createdAt: rulings.createdAt })
+        .from(rulings)
+        .where(eq(rulings.rulingId, filter.after))
+        .get();
+      if (cursor === undefined) return null;
+      after = or(
+        lt(rulings.createdAt, cursor.createdAt),
+        and(eq(rulings.createdAt, cursor.createdAt), lt(rulings.rulingId, filter.after)),
+      );
+    }
+    return this.selectRulings(
+      and(
+        eq(arbiters.tenantId, tenantId),
+        filter.arbiterId === undefined ? undefined : eq(rulings.arbiterId, filter.arbiterId),
+        filter.sessionId === undefined ? undefined : eq(rulingTurnCallers.sessionId, filter.sessionId),
+        after,
+      ),
+      filter.limit ?? RULING_PAGE,
+    ).map((row) => toRulingMetadata(tenantId, row));
+  }
+
+  protected getRuling(tenantId: string, rulingId: string): RulingFound | null {
+    const [row] = this.selectRulings(and(eq(arbiters.tenantId, tenantId), eq(rulings.rulingId, rulingId)));
+    if (row === undefined) return null;
+    return { ruling: toRulingMetadata(tenantId, row), arbiterModel: row.arbiterModel, documentKey: row.documentKey };
+  }
+
+  protected recordRulingOutcome({
+    tenantId,
+    rulingId,
+    principalId,
+    caller,
+    outcome,
+    now,
+  }: TenantInput<"recordRulingOutcome">): { ruling: RulingMetadata; changed: boolean } | null {
+    return this.ctx.storage.transactionSync(() => {
+      const current = this.getRuling(tenantId, rulingId)?.ruling;
+      if (current === undefined) return null;
+      if (current.outcome.kind === "Recorded" && sameOutcome(current.outcome, caller, outcome)) {
+        return { ruling: current, changed: false };
+      }
+      const db = durableDb(this.ctx.storage, tenantSchema);
+      const { verdict } = outcome;
+      db.delete(rulingOutcomes).where(eq(rulingOutcomes.rulingId, rulingId)).run();
+      db.insert(rulingOutcomes)
+        .values({
+          rulingId,
+          verdict: verdict.verdict,
+          result: outcome.result,
+          note: outcome.note,
+          recordedByPrincipalId: principalId,
+          recordedAt: now,
+        })
+        .run();
+      if (verdict.verdict === "Overruled") {
+        db.insert(rulingOverrules).values({ rulingId, chosenKey: verdict.chosenKey }).run();
+      }
+      if (caller.kind === "Turn") {
+        db.insert(rulingOutcomeTurnCallers)
+          .values({ rulingId, sessionId: caller.sessionId, turnId: caller.turnId })
+          .run();
+      }
+      const ruling = this.getRuling(tenantId, rulingId)?.ruling;
+      if (ruling === undefined) throw new Error(`ruling ${rulingId} took an outcome and then was not found`);
+      return { ruling, changed: true };
+    });
   }
 }

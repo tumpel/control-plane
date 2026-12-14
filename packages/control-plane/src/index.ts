@@ -212,14 +212,17 @@ import {
   wantsHtml,
 } from "./pages";
 import { patchFiles, personaFileKey, readPersona, type StoredPersona, UPLOAD_TTL_SECONDS } from "./persona-files";
+import { freeSlots } from "./placement.ts";
 import { handlePrebuildTemplates } from "./prebuild-templates.ts";
 import { handlePrebuilds } from "./prebuilds";
 import { type SignerEnv, signerOf } from "./presign";
+import { requestFailed } from "./problems.ts";
 import { handlePushSubscriptions } from "./push-subscriptions.ts";
-import { admitCaller, limitRefused, type RateLimit, rateLimited } from "./rate-limit.ts";
+import { admitCaller, type RateLimit, rateLimited } from "./rate-limit.ts";
 import { handleRecallWebhook, isRecallWebhook } from "./recall-webhooks.ts";
 import { noticeRelease } from "./release-notices.ts";
 import { readRelease } from "./releases";
+import { handleRulings } from "./rulings.ts";
 import {
   keyPrefixMismatch,
   type PersonaSecretFields,
@@ -397,6 +400,8 @@ const TURN_WRITES: readonly (readonly [string, RegExp])[] = [
   ["POST", /^\/v1\/arbiters$/],
   ["PUT", /^\/v1\/arbiters\/[^/]+$/],
   ["DELETE", /^\/v1\/arbiters\/[^/]+$/],
+  ["POST", /^\/v1\/arbiters\/[^/]+\/rulings$/],
+  ["PUT", /^\/v1\/rulings\/[^/]+\/outcome$/],
   ["POST", /^\/v1\/tenant-config\/plan$/],
   ["POST", /^\/v1\/prebuilds\/preview$/],
 ];
@@ -472,7 +477,7 @@ const deviceCaller = async (request: Request, env: Env): Promise<Caller | Respon
   }
   const refused = turnRefusal(caller, request);
   if (refused !== null) return refused;
-  await admitCaller(env, caller.tenantId);
+  await admitCaller(env, caller, request);
   return caller;
 };
 
@@ -1393,8 +1398,16 @@ const handleListHosts = async (request: Request, _url: URL, env: Env): Promise<R
 const handleListHostUsage = async (request: Request, _url: URL, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
+  const [hosts, { usage }] = await Promise.all([
+    listHosts(env, caller.tenantId),
+    tenantApi(env.TENANT, caller.tenantId).call("listHostUsage", { tenantId: caller.tenantId }),
+  ]);
+  const byHost = new Map(hosts.map((host) => [host.hostId, host]));
   return json(
-    (await tenantApi(env.TENANT, caller.tenantId).call("listHostUsage", { tenantId: caller.tenantId })).usage,
+    usage.flatMap((row) => {
+      const host = byHost.get(row.hostId);
+      return host === undefined ? [] : [{ ...row, freeSlots: freeSlots(row, host) }];
+    }),
   );
 };
 
@@ -2119,6 +2132,7 @@ const routeRequest = async (request: Request, url: URL, env: Env): Promise<Respo
     (await handleSubscriptions(request, url, env, deviceCaller)) ??
     (await handlePushSubscriptions(request, url, env, deviceCaller)) ??
     (await handleArbiters(request, url, env, deviceCaller)) ??
+    (await handleRulings(request, url, env, deviceCaller)) ??
     (await handleTriggers(request, url, env, deviceCaller)) ??
     (await handleWebhooks(request, url, env, deviceCaller)) ??
     (await handleCrews(request, url, env, deviceCaller)) ??
@@ -2170,7 +2184,7 @@ const routeRequest = async (request: Request, url: URL, env: Env): Promise<Respo
 };
 
 const dispatch = (request: Request, url: URL, env: Env): Promise<Response> =>
-  routeRequest(request, url, env).catch(limitRefused);
+  routeRequest(request, url, env).catch(requestFailed);
 
 const signedWebhook = (pathname: string): "GitHub" | "Recall" | undefined => {
   if (pathname === GITHUB_WEBHOOK_PATH) return "GitHub";
@@ -2192,7 +2206,7 @@ export default {
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: { ...cors, "cache-control": "no-store" } });
     }
-    return withHeaders(await answer(request, url, env).catch(limitRefused), cors);
+    return withHeaders(await answer(request, url, env).catch(requestFailed), cors);
   },
   async queue(batch, env): Promise<void> {
     if (batch.queue === env.SESSION_ARCHIVE_QUEUE) return deleteSnapshots(batch, env);

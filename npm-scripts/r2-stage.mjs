@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { Miniflare } from "miniflare";
 import { startRemoteProxySession, unstable_readConfig } from "wrangler";
+import { storageFailed } from "../packages/control-plane/src/storage.ts";
 
 const RETRIES = 10;
 const FIRST_BACKOFF_MS = 250;
@@ -13,6 +14,7 @@ export const retrying = (store, wait) => {
       try {
         return await run();
       } catch (error) {
+        if (!storageFailed(error)) throw error;
         if (retry === RETRIES) {
           throw new Error(
             `R2 refused the ${operation} of ${key} ${RETRIES + 1} times (${error.message}); run the script again once R2 answers`,

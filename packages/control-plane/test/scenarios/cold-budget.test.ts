@@ -1,18 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { EventsReadSchema, SessionSchema } from "@tumpel/schemas";
+import { SessionSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { newId } from "../../src/id.ts";
 import { DIGESTS_PER_PART, sha256, storageKeyOf, storesTree, tree } from "./harness/snapshot-chunks.ts";
-import { COLD_CHILD_BUDGET_MS, TENANT_ID, UNMETERED, World } from "./harness/world.ts";
+import { cleanupSteps, TENANT_ID, tracksWork, UNMETERED, World } from "./harness/world.ts";
 
-const PAGE_CASE = {
-  kind: "Operation",
-  operation: "listSessions",
-  input: { tenantId: TENANT_ID, filter: { limit: 50 } },
-} as const;
-
-test("a cold session list page of 50 on a tenant of 1400 sessions stays inside the budget and returns each session's last turn image and prebuild layer", {
+test("a cold session list page of 50 on a tenant of 1400 sessions returns 50 rows and each session's last turn image and prebuild layer", {
   timeout: 900_000,
 }, async (t) => {
   const world = await World.open({ limits: UNMETERED });
@@ -87,10 +81,17 @@ test("a cold session list page of 50 on a tenant of 1400 sessions stays inside t
   ]);
   const ordered = [...expected.keys()];
 
-  const cold = world.childRun(await world.seeded(), PAGE_CASE);
-  const ms = cold.ms ?? Number.POSITIVE_INFINITY;
-  const page = z.object({ sessions: SessionSchema.array() }).parse(cold.result).sessions;
-  console.log(`a cold page of 50 of 1400 sessions took ${ms.toFixed(2)} ms`);
+  await world.restartTenant();
+  const work = tracksWork(t, world);
+  const listed = await world.fetch(world.owner, "GET", "/v1/sessions?limit=50");
+  const { rowsReturned, calls } = work();
+  assert.equal(listed.status, 200);
+  const page = SessionSchema.array().parse(await listed.json());
+  assert.deepEqual(
+    { rowsReturned, calls },
+    { rowsReturned: 50, calls: {} },
+    "the page returns one row a session and reads no stored object",
+  );
   assert.deepEqual(
     page.map(({ sessionId }) => sessionId),
     ordered.slice(0, 50),
@@ -106,13 +107,9 @@ test("a cold session list page of 50 on a tenant of 1400 sessions stays inside t
   );
   for (const session of page)
     assert.deepEqual(session, SessionSchema.parse(await read(`/v1/sessions/${session.sessionId}`)));
-  assert.ok(
-    ms <= COLD_CHILD_BUDGET_MS,
-    `a cold page of 50 of 1400 sessions took ${ms.toFixed(2)} ms, over ${COLD_CHILD_BUDGET_MS} ms`,
-  );
 });
 
-test("every cleanup step, the delete step too, stays within the budget beside 20 open uploads, one naming 16384 packs, on a restarted tenant", {
+test("a cleanup run beside 20 open uploads, one naming 16384 packs, reads each draft once and deletes in one call on a restarted tenant", {
   timeout: 300_000,
 }, async (t) => {
   const world = await World.open({ limits: UNMETERED });
@@ -150,32 +147,18 @@ test("every cleanup step, the delete step too, stays within the budget beside 20
   }
   await world.call("archiveSession", { tenantId: TENANT_ID, sessionId: archived, now: Date.now() });
   await world.tick(10 * 60_000);
-  const steps = world.childCleanupSteps(await world.seeded());
   await world.restartTenant();
-  let replayed = 0;
-  while (await world.alarmStep()) replayed += 1;
-  assert.equal(steps.length, replayed, "the child measures every step the parent replays");
-  console.log(`cleanup beside 20 open uploads: ${steps.map((ms) => ms.toFixed(2)).join(", ")} ms`);
-  assert.ok(
-    Math.max(...steps) <= COLD_CHILD_BUDGET_MS,
-    `every step stays within ${COLD_CHILD_BUDGET_MS} ms: ${steps.join(", ")}`,
+  const steps = await cleanupSteps(t, world);
+  assert.deepEqual(
+    steps,
+    [
+      { calls: {}, rowsReturned: 1 },
+      { calls: { get: 1 }, rowsReturned: 0 },
+      { calls: { get: 20, list: 20 }, rowsReturned: 20 },
+      { calls: { list: 21, delete: 1 }, rowsReturned: 21 },
+    ],
+    "the run reads each open upload's draft once and deletes the orphan in one call",
   );
   assert.equal(await world.store.head(orphan), null, "the old orphan goes");
   assert.notEqual(await world.store.head(`${TENANT_ID}/packs/${largest[0]}`), null, "an open upload's old pack stays");
-});
-
-test("a child times a small step under 10 ms while the parent holds a large heap", async (t) => {
-  const world = await World.open({ limits: UNMETERED });
-  t.after(() => world.close());
-  const seeded = await world.seeded();
-  const ballast = Array.from({ length: 3_000_000 }, (_, at) => ({ at, text: `ballast ${at}` }));
-
-  const input = { tenantId: TENANT_ID, afterEventId: null, events: [], sessionId: null, triggerId: null };
-  const { ms, result } = world.childRun(seeded, { kind: "Operation", operation: "listEvents", input });
-
-  const { listed } = z.object({ listed: EventsReadSchema }).parse(result);
-  assert.equal(listed.kind, "Read");
-  assert.deepEqual(listed.page.events, []);
-  console.log(`listEvents in a child beside ${ballast.length} parent objects: ${ms?.toFixed(2)} ms`);
-  assert.ok(ms !== null && ms < 10, `the child step took ${ms} ms`);
 });

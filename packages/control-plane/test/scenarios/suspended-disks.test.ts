@@ -116,8 +116,8 @@ test("SuspendedDiskEvicted archives and acks before queued snapshot deletion", a
   const { sessionId, boxId } = await idle(world, host, "evict my retained disk");
   await host.says({ type: "BoxSuspended", sessionId, boxId, diskBytes: 8_589_934_592 });
   const subscription = await world.subscribe(await world.session(sessionId), {
-    prompt: "keep delivering after archive",
-    goal: "the subscription survives",
+    prompt: "end on archive",
+    goal: "disk eviction ends the subscription",
     events: ["TurnCompleted"],
     crewTags: [],
   });
@@ -142,7 +142,8 @@ test("SuspendedDiskEvicted archives and acks before queued snapshot deletion", a
     events(world, sessionId).filter((event) => event === "SessionArchived"),
     ["SessionArchived"],
   );
-  assert.equal((await world.subscription(subscription.subscriptionId)).state, "Active");
+  const ended = await world.subscription(subscription.subscriptionId);
+  assert.equal(ended.state === "Ended" ? ended.reason : ended.state, "SessionArchived");
   assert.equal(world.deletionSends.length, 1);
   assert.equal(world.deletionDeliveries.length, 0);
   assert.notEqual(await world.store.head(storageKey), null, "the frame ack preceded object storage deletion");
