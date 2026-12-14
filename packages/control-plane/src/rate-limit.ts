@@ -7,7 +7,7 @@ import { TenantLimited, type TenantRequest, type TenantResponse, TenantSkew, ten
 
 export type RateLimit = { limit(options: { key: string }): Promise<{ success: boolean }> };
 
-export type WriteRateRefusal = { writeRateLimited: string; resetsAt: string };
+export type WriteRateRefusal = { writeRateLimited: string; resetsAt?: string };
 
 type TenantStub = {
   handle(request: TenantRequest): Promise<TenantResponse>;
@@ -91,7 +91,11 @@ export const rateLimited = <N extends TenantNamespace, E extends RateLimitedEnv<
             turn?.tenantId === tenantId ? turn.waker : null,
           );
           if ("writeRateLimited" in response) {
-            throw new RateLimited(response.writeRateLimited, secondsUntil(response.resetsAt));
+            const { writeRateLimited, resetsAt } = response;
+            throw new RateLimited(
+              writeRateLimited,
+              resetsAt === undefined ? RATE_WINDOW_SECONDS : secondsUntil(resetsAt),
+            );
           }
           return response;
         };

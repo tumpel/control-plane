@@ -28,9 +28,9 @@ export const armTenantAlarm = async (
     .limit(1)
     .get();
   const wake = db
-    .select({ dueAt: rateLimitWakes.dueAt })
+    .select({ wakeAt: rateLimitWakes.wakeAt })
     .from(rateLimitWakes)
-    .orderBy(rateLimitWakes.dueAt)
+    .orderBy(rateLimitWakes.wakeAt)
     .limit(1)
     .get();
   const deletion = db
@@ -43,7 +43,7 @@ export const armTenantAlarm = async (
   const at = Math.min(
     resend === undefined ? Number.POSITIVE_INFINITY : Date.parse(resend.resendAt),
     due === undefined ? Number.POSITIVE_INFINITY : Date.parse(due.dueAt),
-    wake === undefined ? Number.POSITIVE_INFINITY : Date.parse(wake.dueAt),
+    wake === undefined ? Number.POSITIVE_INFINITY : Date.parse(wake.wakeAt),
     deletion === undefined ? Number.POSITIVE_INFINITY : deletion.retryAt,
     cleanupAt ?? Number.POSITIVE_INFINITY,
   );

@@ -574,9 +574,8 @@ export const rateLimitWakes = sqliteTable(
     wakeAt: text("wake_at").notNull(),
     action: text("action").notNull(),
     refusedAt: text("refused_at").notNull(),
-    dueAt: text("due_at").notNull(),
   },
-  (table) => [primaryKey({ columns: [table.sessionId, table.wakeAt] }), index("rate_limit_wakes_due").on(table.dueAt)],
+  (table) => [primaryKey({ columns: [table.sessionId, table.wakeAt] }), index("rate_limit_wakes_due").on(table.wakeAt)],
 );
 
 export const recallWakes = sqliteTable(

@@ -29,7 +29,7 @@ const spendWindow = async (world: World, window: string, writes: number): Promis
 const wakes = (world: World) =>
   world
     .tenantSql()
-    .exec("SELECT session_id, wake_at, due_at FROM rate_limit_wakes ORDER BY wake_at")
+    .exec("SELECT session_id, wake_at FROM rate_limit_wakes ORDER BY wake_at")
     .toArray()
     .map((row) => ({ ...row }));
 
@@ -43,16 +43,17 @@ test("a turn's write refused by the tenant write rate wakes its session once at 
   await limitWrites(world, 5);
 
   const reset = await spendWindow(world, "first", 5);
+  await world.tick(20_000);
   const personRefused = await world.fetch(world.owner, "POST", "/v1/sessions", start);
   assert.equal(personRefused.status, 429);
   assert.deepEqual(wakes(world), []);
   for (let refused = 0; refused < 2; refused++) {
     const response = await world.fetch(foreman.token, "POST", "/v1/sessions", start);
     assert.equal(response.status, 429);
-    assert.equal(response.headers.get("retry-after"), String((Date.parse(reset) - Date.now()) / 1000));
+    assert.equal(response.headers.get("retry-after"), "40");
     assert.match(ProblemSchema.parse(await response.json()).detail, /more than 5 writing requests in a minute/);
   }
-  assert.deepEqual(wakes(world), [{ session_id: foreman.session.sessionId, wake_at: reset, due_at: reset }]);
+  assert.deepEqual(wakes(world), [{ session_id: foreman.session.sessionId, wake_at: reset }]);
   await host.finishes(foreman.offer);
 
   await world.tick(Date.parse(reset) - Date.now() - 1);
@@ -101,34 +102,6 @@ test("wakes of two windows pending across a tenant restart each deliver their ow
   );
 });
 
-test("a wake due during a deploy drain stays pending and is delivered after the drain", async (t) => {
-  const world = await World.open();
-  t.after(() => world.close());
-  const host = await world.hostOnline("host-1");
-  const personaId = await mcpPersona(world);
-  const foreman = await claimedForeman(world, host, personaId);
-  await limitWrites(world, 1);
-  const reset = await spendWindow(world, "first", 1);
-  assert.equal(
-    (await world.fetch(foreman.token, "POST", "/v1/sessions", JSON.stringify({ personaId, ...START }))).status,
-    429,
-  );
-  await host.finishes(foreman.offer);
-
-  await world.releases.put("deploy-drain.json", JSON.stringify({ drainToken: "drain" }));
-  await world.tick(Date.parse(reset) - Date.now());
-  assert.ok(await world.alarmStep());
-  const retryAt = new Date(Date.parse(reset) + 30_000).toISOString();
-  assert.deepEqual(wakes(world), [{ session_id: foreman.session.sessionId, wake_at: reset, due_at: retryAt }]);
-  assert.equal(host.received("TurnOffer").length, 0);
-
-  await world.releases.delete("deploy-drain.json");
-  await world.tick(30_000);
-  assert.ok(await world.alarmStep());
-  assert.deepEqual(wakes(world), []);
-  assert.match((await host.next("TurnOffer")).prompt, /^Tumpel refused your POST \/v1\/sessions at /);
-});
-
 test("a stop cancels a pending wake, a write admitted after the stop stores none, and the alarm offers no turn", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
@@ -152,6 +125,33 @@ test("a stop cancels a pending wake, a write admitted after the stop stores none
   const late = await world.tenantRpc().handleForTenant(request, 1, waker);
   assert.match(String((late as { writeRateLimited: string }).writeRateLimited), /more than 1 writing requests/);
   assert.deepEqual(wakes(world), []);
+  await world.tick(MINUTE);
+  await world.alarmStep();
+  assert.equal(host.received("TurnOffer").length, 0);
+});
+
+test("a write refused after its turn completed still wakes the session once", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const personaId = await mcpPersona(world);
+  const foreman = await claimedForeman(world, host, personaId);
+  await limitWrites(world, 1);
+  const reset = await spendWindow(world, "completed", 1);
+  await host.finishes(foreman.offer);
+
+  const waker = { sessionId: foreman.session.sessionId, turnId: foreman.offer.turnId, action: "POST /v1/sessions" };
+  const request = { tenantApiVersion: TenantApiProtocol.Version, operation: "startSession", input: {} };
+  const late = await world.tenantRpc().handleForTenant(request, 1, waker);
+  assert.match(String((late as { writeRateLimited: string }).writeRateLimited), /more than 1 writing requests/);
+  assert.deepEqual(wakes(world), [{ session_id: foreman.session.sessionId, wake_at: reset }]);
+
+  await world.tick(Date.parse(reset) - Date.now());
+  assert.ok(await world.alarmStep());
+  assert.deepEqual(wakes(world), []);
+  const woken = await host.next("TurnOffer");
+  assert.equal(woken.sessionId, foreman.session.sessionId);
+  assert.match(woken.prompt, /^Tumpel refused your POST \/v1\/sessions at /);
   await world.tick(MINUTE);
   await world.alarmStep();
   assert.equal(host.received("TurnOffer").length, 0);

@@ -16,7 +16,6 @@ import {
 } from "@tumpel/schemas";
 import { and, eq, getTableColumns, inArray, type SQL } from "drizzle-orm";
 import type { z } from "zod";
-import { retryableStatus } from "./backoff.ts";
 import type { ConfigWrite } from "./configs.ts";
 import { tenantLimits, tenants } from "./db/central-schema.ts";
 import { centralDb, durableDb } from "./db/client.ts";
@@ -52,7 +51,7 @@ import {
 import { meteredState } from "./metered-state.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
 import type { WriteRateRefusal } from "./rate-limit.ts";
-import { deferWake, dueWakes, type RateLimitWaker, storeWake, takeWake, wakePrompt } from "./rate-limit-wake.ts";
+import { dueWakes, type RateLimitWaker, storeWake, takeWake, wakePrompt } from "./rate-limit-wake.ts";
 import {
   legacySetsDetail,
   type MemberUpdate,
@@ -89,7 +88,7 @@ import { appendEvent, eventCursor, type ListEventsInput, type Listed, listEvents
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, sealContext, type TurnSend } from "./tenant-sessions";
 import type { Trigger, TriggerRouteDelta } from "./tenant-triggers.ts";
-import { type DueResend, deferResend, dueResends, pendingResend, takeResend } from "./turn-resend.ts";
+import { type DueResend, dueResends, pendingResend, takeResend } from "./turn-resend.ts";
 import { uniquely, type Written } from "./unique-write.ts";
 import { type SavedCounter, UsageMeter } from "./usage-meter.ts";
 import { webhookSenderName } from "./webhook-sender.ts";
@@ -211,7 +210,6 @@ const toPin = (row: HarnessPinRow): HarnessPin =>
   HarnessPinSchema.parse({ harness: row.harness, harnessVersion: row.harness_version, updatedAt: row.updated_at });
 
 const USAGE_KEY = "usage";
-const TRANSIENT_SEND_RETRY_MS = 30_000;
 
 type StoredLimits = { tier: TenantTier; custom: TenantLimitsProfile | null };
 
@@ -293,28 +291,21 @@ export class Tenant extends TenantArbiters {
       if (pendingResend(storage, resend.turnId) === undefined) continue;
       await this.armAlarm(resend.turnId);
       hosts ??= this.hostRecords(tenantId);
-      let kept = false;
       await hosts
-        .then(async (records) => {
-          kept = await this.resend(tenantId, resend, records, now);
-        })
-        .finally(() => kept || takeResend(storage, resend.turnId));
+        .then((records) => this.resend(tenantId, resend, records, now))
+        .finally(() => takeResend(storage, resend.turnId));
     }
   }
 
-  private resend(
+  private async resend(
     tenantId: string,
     { turnId, sessionId, prompt, goal, caller: storedCaller, principalId }: DueResend,
     hosts: TenantInput<"sendTurn">["hosts"],
     now: number,
-  ): Promise<boolean> {
-    const storage = this.ctx.storage;
+  ): Promise<void> {
     const caller = this.resendCaller(turnId, sessionId, principalId, storedCaller);
     const send = { prompt, ...(goal === null ? {} : { goal }) };
-    return this.sendDue(tenantId, sessionId, send, caller, hosts, now, {
-      take: () => takeResend(storage, turnId),
-      defer: (at) => deferResend(storage, turnId, at),
-    });
+    await this.sendDue(tenantId, sessionId, send, caller, hosts, now, () => takeResend(this.ctx.storage, turnId));
   }
 
   private async wakeDue(tenantId: string, now: number): Promise<void> {
@@ -324,10 +315,8 @@ export class Tenant extends TenantArbiters {
     const hosts = await this.hostRecords(tenantId);
     for (const wake of due) {
       const caller = { kind: "Person" as const, principalId: wake.principalId };
-      await this.sendDue(tenantId, wake.sessionId, { prompt: wakePrompt(wake) }, caller, hosts, now, {
-        take: () => takeWake(storage, wake),
-        defer: (at) => deferWake(storage, wake, at),
-      });
+      const send = { prompt: wakePrompt(wake) };
+      await this.sendDue(tenantId, wake.sessionId, send, caller, hosts, now, () => takeWake(storage, wake));
     }
   }
 
@@ -338,8 +327,8 @@ export class Tenant extends TenantArbiters {
     caller: TenantInput<"sendTurn">["caller"],
     hosts: TenantInput<"sendTurn">["hosts"],
     now: number,
-    due: { take: () => boolean; defer: (at: string) => void },
-  ): Promise<boolean> {
+    take: () => boolean,
+  ): Promise<void> {
     const record = this.sendRefused(caller, hosts, now);
     const sent = await this.sendTurn(
       tenantId,
@@ -348,20 +337,15 @@ export class Tenant extends TenantArbiters {
       caller,
       hosts,
       now,
-      () => (due.take() ? null : { kind: "NotFound" }),
+      () => (take() ? null : { kind: "NotFound" }),
       (launch, session, refusal) => {
-        if (due.take()) record(launch, session, refusal);
+        if (take()) record(launch, session, refusal);
       },
     );
-    if (sent.kind === "Sent") return false;
+    if (sent.kind === "Sent" || !take()) return;
     const session = await this.readSession(tenantId, sessionId);
-    if (session === null) return false;
+    if (session === null) return;
     const failure = sendFailure(sent, sessionId, session, hosts);
-    if (retryableStatus(failure.status)) {
-      due.defer(new Date(now + TRANSIENT_SEND_RETRY_MS).toISOString());
-      return true;
-    }
-    if (!due.take()) return false;
     const code = refusalCode(failure);
     if (code !== null) {
       await this.recordSendRefusal({
@@ -372,7 +356,6 @@ export class Tenant extends TenantArbiters {
         refusal: startRefusal(code, failure.problem.detail),
       });
     }
-    return false;
   }
 
   private async openMeter(): Promise<void> {
