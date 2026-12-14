@@ -5,7 +5,7 @@ import {
   type RulingListQuerySchema,
   RulingMetadataSchema,
 } from "@tumpel/schemas";
-import { and, eq } from "drizzle-orm";
+import { and, asc, eq, gt, or, type SQL, sql } from "drizzle-orm";
 import type { z } from "zod";
 import { durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
@@ -37,66 +37,29 @@ export type RulingFound = { ruling: RulingMetadata; arbiterModel: string; docume
 
 const RULING_PAGE = 100;
 
-type RulingRow = {
-  ruling_id: string;
-  arbiter_id: string;
-  provider: string;
-  model: string;
-  principal_id: string;
-  question: string;
-  pick: string;
-  confidence: number;
-  input_tokens: number;
-  output_tokens: number;
-  latency_milliseconds: number;
-  document_key: string;
-  created_at: number;
-  arbiter_model: string;
-  session_id: string | null;
-  turn_id: string | null;
-  cost_micro_usd: number | null;
-  verdict: string | null;
-  result: string | null;
-  note: string | null;
-  recorded_by_principal_id: string | null;
-  recorded_at: number | null;
-  chosen_key: string | null;
-  outcome_session_id: string | null;
-  outcome_turn_id: string | null;
-};
-
-const RULING_SELECT = `SELECT r.ruling_id, r.arbiter_id, r.provider, r.model, r.principal_id, r.question, r.pick, r.confidence,
-    r.input_tokens, r.output_tokens, r.latency_milliseconds, r.document_key, r.created_at, a.model AS arbiter_model,
-    tc.session_id, tc.turn_id, c.cost_micro_usd, o.verdict, o.result, o.note, o.recorded_by_principal_id, o.recorded_at,
-    ov.chosen_key, oc.session_id AS outcome_session_id, oc.turn_id AS outcome_turn_id
-  FROM rulings r JOIN arbiters a ON a.arbiter_id = r.arbiter_id
-  LEFT JOIN ruling_turn_callers tc ON tc.ruling_id = r.ruling_id
-  LEFT JOIN ruling_costs c ON c.ruling_id = r.ruling_id
-  LEFT JOIN ruling_outcomes o ON o.ruling_id = r.ruling_id
-  LEFT JOIN ruling_overrules ov ON ov.ruling_id = r.ruling_id
-  LEFT JOIN ruling_outcome_turn_callers oc ON oc.ruling_id = r.ruling_id`;
-
 const callerOf = (principalId: string | null, sessionId: string | null, turnId: string | null): unknown =>
   sessionId === null ? { kind: "Person", principalId } : { kind: "Turn", sessionId, turnId };
 
+type RulingRow = ReturnType<TenantArbiters["selectRulings"]>[number];
+
 const toRulingMetadata = (tenantId: string, row: RulingRow): RulingMetadata =>
   RulingMetadataSchema.parse({
-    rulingId: row.ruling_id,
+    rulingId: row.rulingId,
     tenantId,
-    arbiterId: row.arbiter_id,
+    arbiterId: row.arbiterId,
     provider: row.provider,
     model: row.model,
-    caller: callerOf(row.principal_id, row.session_id, row.turn_id),
+    caller: callerOf(row.principalId, row.sessionId, row.turnId),
     question: row.question,
     pick: row.pick,
     confidence: row.confidence,
-    inputTokens: row.input_tokens,
-    outputTokens: row.output_tokens,
+    inputTokens: row.inputTokens,
+    outputTokens: row.outputTokens,
     cost:
-      row.cost_micro_usd === null
+      row.costMicroUsd === null
         ? { costBasis: "NotReported" }
-        : { costBasis: "Billed", costMicroUsd: row.cost_micro_usd },
-    latencyMilliseconds: row.latency_milliseconds,
+        : { costBasis: "Billed", costMicroUsd: row.costMicroUsd },
+    latencyMilliseconds: row.latencyMilliseconds,
     outcome:
       row.verdict === null
         ? { kind: "Pending" }
@@ -104,14 +67,14 @@ const toRulingMetadata = (tenantId: string, row: RulingRow): RulingMetadata =>
             kind: "Recorded",
             verdict:
               row.verdict === "Overruled"
-                ? { verdict: row.verdict, chosenKey: row.chosen_key }
+                ? { verdict: row.verdict, chosenKey: row.chosenKey }
                 : { verdict: row.verdict },
             result: row.result,
             note: row.note,
-            recordedBy: callerOf(row.recorded_by_principal_id, row.outcome_session_id, row.outcome_turn_id),
-            recordedAt: row.recorded_at === null ? null : new Date(row.recorded_at).toISOString(),
+            recordedBy: callerOf(row.recordedByPrincipalId, row.outcomeSessionId, row.outcomeTurnId),
+            recordedAt: row.recordedAt === null ? null : new Date(row.recordedAt).toISOString(),
           },
-    createdAt: row.created_at,
+    createdAt: row.createdAt,
   });
 
 const {
@@ -310,36 +273,77 @@ export abstract class TenantArbiters extends TenantCrews {
     });
   }
 
+  private selectRulings(where: SQL | undefined, limit = 1) {
+    return durableDb(this.ctx.storage, tenantSchema)
+      .select({
+        rulingId: rulings.rulingId,
+        arbiterId: rulings.arbiterId,
+        provider: rulings.provider,
+        model: rulings.model,
+        principalId: rulings.principalId,
+        question: rulings.question,
+        pick: rulings.pick,
+        confidence: rulings.confidence,
+        inputTokens: rulings.inputTokens,
+        outputTokens: rulings.outputTokens,
+        latencyMilliseconds: rulings.latencyMilliseconds,
+        documentKey: rulings.documentKey,
+        createdAt: rulings.createdAt,
+        arbiterModel: sql<string>`${arbiters.model}`.as("arbiter_model"),
+        sessionId: rulingTurnCallers.sessionId,
+        turnId: rulingTurnCallers.turnId,
+        costMicroUsd: rulingCosts.costMicroUsd,
+        verdict: rulingOutcomes.verdict,
+        result: rulingOutcomes.result,
+        note: rulingOutcomes.note,
+        recordedByPrincipalId: rulingOutcomes.recordedByPrincipalId,
+        recordedAt: rulingOutcomes.recordedAt,
+        chosenKey: rulingOverrules.chosenKey,
+        outcomeSessionId: sql<string | null>`${rulingOutcomeTurnCallers.sessionId}`.as("outcome_session_id"),
+        outcomeTurnId: sql<string | null>`${rulingOutcomeTurnCallers.turnId}`.as("outcome_turn_id"),
+      })
+      .from(rulings)
+      .innerJoin(arbiters, eq(arbiters.arbiterId, rulings.arbiterId))
+      .leftJoin(rulingTurnCallers, eq(rulingTurnCallers.rulingId, rulings.rulingId))
+      .leftJoin(rulingCosts, eq(rulingCosts.rulingId, rulings.rulingId))
+      .leftJoin(rulingOutcomes, eq(rulingOutcomes.rulingId, rulings.rulingId))
+      .leftJoin(rulingOverrules, eq(rulingOverrules.rulingId, rulings.rulingId))
+      .leftJoin(rulingOutcomeTurnCallers, eq(rulingOutcomeTurnCallers.rulingId, rulings.rulingId))
+      .where(where)
+      .orderBy(asc(rulings.createdAt), asc(rulings.rulingId))
+      .limit(limit)
+      .all();
+  }
+
   protected listRulings(tenantId: string, filter: RulingFilter): RulingMetadata[] | null {
-    let keyset: [number, string] | [] = [];
+    let after: SQL | undefined;
     if (filter.after !== undefined) {
-      const [after] = this.ctx.storage.sql
-        .exec<{ created_at: number }>("SELECT created_at FROM rulings WHERE ruling_id = ?", filter.after)
-        .toArray();
-      if (after === undefined) return null;
-      keyset = [after.created_at, filter.after];
+      const cursor = durableDb(this.ctx.storage, tenantSchema)
+        .select({ createdAt: rulings.createdAt })
+        .from(rulings)
+        .where(eq(rulings.rulingId, filter.after))
+        .get();
+      if (cursor === undefined) return null;
+      after = or(
+        gt(rulings.createdAt, cursor.createdAt),
+        and(eq(rulings.createdAt, cursor.createdAt), gt(rulings.rulingId, filter.after)),
+      );
     }
-    return this.ctx.storage.sql
-      .exec<RulingRow>(
-        `${RULING_SELECT} WHERE a.tenant_id = ?1 AND (?2 IS NULL OR r.arbiter_id = ?2) AND (?3 IS NULL OR tc.session_id = ?3)
-        ${keyset.length === 0 ? "" : "AND (r.created_at, r.ruling_id) > (?5, ?6)"}
-        ORDER BY r.created_at, r.ruling_id LIMIT ?4`,
-        tenantId,
-        filter.arbiterId ?? null,
-        filter.sessionId ?? null,
-        filter.limit ?? RULING_PAGE,
-        ...keyset,
-      )
-      .toArray()
-      .map((row) => toRulingMetadata(tenantId, row));
+    return this.selectRulings(
+      and(
+        eq(arbiters.tenantId, tenantId),
+        filter.arbiterId === undefined ? undefined : eq(rulings.arbiterId, filter.arbiterId),
+        filter.sessionId === undefined ? undefined : eq(rulingTurnCallers.sessionId, filter.sessionId),
+        after,
+      ),
+      filter.limit ?? RULING_PAGE,
+    ).map((row) => toRulingMetadata(tenantId, row));
   }
 
   protected getRuling(tenantId: string, rulingId: string): RulingFound | null {
-    const [row] = this.ctx.storage.sql
-      .exec<RulingRow>(`${RULING_SELECT} WHERE a.tenant_id = ? AND r.ruling_id = ?`, tenantId, rulingId)
-      .toArray();
+    const [row] = this.selectRulings(and(eq(arbiters.tenantId, tenantId), eq(rulings.rulingId, rulingId)));
     if (row === undefined) return null;
-    return { ruling: toRulingMetadata(tenantId, row), arbiterModel: row.arbiter_model, documentKey: row.document_key };
+    return { ruling: toRulingMetadata(tenantId, row), arbiterModel: row.arbiterModel, documentKey: row.documentKey };
   }
 
   protected recordRulingOutcome({

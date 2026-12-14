@@ -599,6 +599,14 @@ export const rulingCosts = sqliteTable("ruling_costs", {
   costMicroUsd: integer("cost_micro_usd").notNull(),
 });
 
+export const rulingOutcomeTurnCallers = sqliteTable("ruling_outcome_turn_callers", {
+  rulingId: text("ruling_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => rulingOutcomes.rulingId, { onDelete: "cascade" }),
+  sessionId: text("session_id").notNull(),
+  turnId: text("turn_id").notNull(),
+});
+
 export const rulingOutcomes = sqliteTable("ruling_outcomes", {
   rulingId: text("ruling_id")
     .primaryKey()
@@ -608,14 +616,6 @@ export const rulingOutcomes = sqliteTable("ruling_outcomes", {
   note: text("note").notNull(),
   recordedByPrincipalId: text("recorded_by_principal_id").notNull(),
   recordedAt: integer("recorded_at").notNull(),
-});
-
-export const rulingOutcomeTurnCallers = sqliteTable("ruling_outcome_turn_callers", {
-  rulingId: text("ruling_id")
-    .primaryKey()
-    .references((): AnySQLiteColumn => rulingOutcomes.rulingId, { onDelete: "cascade" }),
-  sessionId: text("session_id").notNull(),
-  turnId: text("turn_id").notNull(),
 });
 
 export const rulingOverrules = sqliteTable("ruling_overrules", {
