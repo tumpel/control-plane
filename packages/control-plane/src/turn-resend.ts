@@ -46,6 +46,10 @@ export const dueResends = (storage: DurableObjectStorage, now: string): DueResen
     .orderBy(turnResends.resendAt)
     .all();
 
+export const deferResend = (storage: DurableObjectStorage, turnId: string, resendAt: string): void => {
+  durableDb(storage, {}).update(turnResends).set({ resendAt }).where(eq(turnResends.turnId, turnId)).run();
+};
+
 export const cancelResend = (storage: DurableObjectStorage, sessionId: string): void => {
   durableDb(storage, {}).delete(turnResends).where(eq(turnResends.sessionId, sessionId)).run();
 };

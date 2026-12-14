@@ -7,7 +7,7 @@ import { TenantLimited, type TenantRequest, type TenantResponse, TenantSkew, ten
 
 export type RateLimit = { limit(options: { key: string }): Promise<{ success: boolean }> };
 
-export type WriteRateRefusal = { writeRateLimited: string };
+export type WriteRateRefusal = { writeRateLimited: string; resetsAt: string };
 
 type TenantStub = {
   handle(request: TenantRequest): Promise<TenantResponse>;
@@ -29,7 +29,14 @@ export type RateLimitedEnv<N extends TenantNamespace> = {
 
 const RATE_WINDOW_SECONDS = 60;
 
-export class RateLimited extends Error {}
+export class RateLimited extends Error {
+  readonly retryAfterSeconds: number;
+
+  constructor(message: string, retryAfterSeconds: number) {
+    super(message);
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
 
 type Charge = { rate: RateLimit; perMinute: number; what: string };
 
@@ -62,7 +69,7 @@ export const rateLimited = <N extends TenantNamespace, E extends RateLimitedEnv<
     if (held !== undefined) return held;
     const charging = rate.limit({ key: bucket }).then(({ success }) => {
       if (success) return;
-      throw new RateLimited(`tenant ${tenantId} sent more than ${perMinute} ${what} in a minute`);
+      throw new RateLimited(`tenant ${tenantId} sent more than ${perMinute} ${what} in a minute`, RATE_WINDOW_SECONDS);
     });
     charged.set(key, charging);
     return charging;
@@ -83,7 +90,9 @@ export const rateLimited = <N extends TenantNamespace, E extends RateLimitedEnv<
             counted ? 1 : 0,
             turn?.tenantId === tenantId ? turn.waker : null,
           );
-          if ("writeRateLimited" in response) throw new RateLimited(response.writeRateLimited);
+          if ("writeRateLimited" in response) {
+            throw new RateLimited(response.writeRateLimited, secondsUntil(response.resetsAt));
+          }
           return response;
         };
       },
@@ -98,7 +107,10 @@ export const rateLimited = <N extends TenantNamespace, E extends RateLimitedEnv<
   meters.set(limited, (caller, request) => {
     const { origin, tenantId } = caller;
     const action = `${request.method} ${new URL(request.url).pathname}`;
-    turn = origin.kind === "Turn" ? { tenantId, waker: { sessionId: origin.sessionId, action } } : null;
+    turn =
+      origin.kind === "Turn"
+        ? { tenantId, waker: { sessionId: origin.sessionId, turnId: origin.turnId, action } }
+        : null;
     return charge(tenantId, "Request");
   });
   return limited;
@@ -118,9 +130,9 @@ export const limitRefused = (error: unknown): Response => {
         code: "RateLimited",
         title: "Too many requests",
         detail: `${error.message}; nothing of this request was written`,
-        fix: `Retry after ${RATE_WINDOW_SECONDS} seconds, and send fewer requests a minute`,
+        fix: `Retry after ${error.retryAfterSeconds} seconds, and send fewer requests a minute`,
       },
-      { "retry-after": String(RATE_WINDOW_SECONDS) },
+      { "retry-after": String(error.retryAfterSeconds) },
     );
   }
   if (error instanceof TenantLimited) {

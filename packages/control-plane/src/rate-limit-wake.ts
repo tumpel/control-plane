@@ -1,15 +1,15 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types/index.ts";
 import { and, eq, lte, sql } from "drizzle-orm";
 import { durableDb } from "./db/client.ts";
-import { rateLimitWakes, sessions } from "./db/tenant-schema.ts";
+import { rateLimitWakes, sessions, turns } from "./db/tenant-schema.ts";
 
-export type RateLimitWaker = { sessionId: string; action: string };
+export type RateLimitWaker = { sessionId: string; turnId: string; action: string };
 
 export type DueWake = { sessionId: string; wakeAt: string; action: string; refusedAt: string; principalId: string };
 
 export const storeWake = (
   storage: DurableObjectStorage,
-  { sessionId, action }: RateLimitWaker,
+  { sessionId, turnId, action }: RateLimitWaker,
   refusedAt: string,
   wakeAt: string,
 ): void => {
@@ -18,13 +18,14 @@ export const storeWake = (
     .select(
       db
         .select({
-          sessionId: sessions.sessionId,
+          sessionId: turns.sessionId,
           wakeAt: sql<string>`${wakeAt}`.as("wake_at"),
           action: sql<string>`${action}`.as("action"),
           refusedAt: sql<string>`${refusedAt}`.as("refused_at"),
+          dueAt: sql<string>`${wakeAt}`.as("due_at"),
         })
-        .from(sessions)
-        .where(eq(sessions.sessionId, sessionId)),
+        .from(turns)
+        .where(and(eq(turns.turnId, turnId), eq(turns.sessionId, sessionId), eq(turns.state, "Running"))),
     )
     .onConflictDoNothing()
     .run();
@@ -41,8 +42,8 @@ export const dueWakes = (storage: DurableObjectStorage, now: string): DueWake[] 
     })
     .from(rateLimitWakes)
     .innerJoin(sessions, eq(sessions.sessionId, rateLimitWakes.sessionId))
-    .where(lte(rateLimitWakes.wakeAt, now))
-    .orderBy(rateLimitWakes.wakeAt)
+    .where(lte(rateLimitWakes.dueAt, now))
+    .orderBy(rateLimitWakes.dueAt, rateLimitWakes.wakeAt)
     .all();
 
 export const takeWake = (storage: DurableObjectStorage, { sessionId, wakeAt }: DueWake): boolean =>
@@ -51,6 +52,14 @@ export const takeWake = (storage: DurableObjectStorage, { sessionId, wakeAt }: D
     .where(and(eq(rateLimitWakes.sessionId, sessionId), eq(rateLimitWakes.wakeAt, wakeAt)))
     .returning({ sessionId: rateLimitWakes.sessionId })
     .get() !== undefined;
+
+export const deferWake = (storage: DurableObjectStorage, { sessionId, wakeAt }: DueWake, dueAt: string): void => {
+  durableDb(storage, {})
+    .update(rateLimitWakes)
+    .set({ dueAt })
+    .where(and(eq(rateLimitWakes.sessionId, sessionId), eq(rateLimitWakes.wakeAt, wakeAt)))
+    .run();
+};
 
 export const cancelWakes = (storage: DurableObjectStorage, sessionId: string): void => {
   durableDb(storage, {}).delete(rateLimitWakes).where(eq(rateLimitWakes.sessionId, sessionId)).run();
