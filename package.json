@@ -33,7 +33,8 @@
     "release:publish": "node npm-scripts/release-publish.mjs",
     "release:update-dashboard": "node npm-scripts/update-dashboard.mjs",
     "release:secrets": "node npm-scripts/release-secrets.mjs",
-    "db:schema": "node npm-scripts/db-schema.mjs"
+    "db:schema": "node npm-scripts/db-schema.mjs",
+    "dashboard:protocol": "node npm-scripts/dashboard-protocol.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.0",
