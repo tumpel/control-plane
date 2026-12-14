@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { type TestContext, test } from "node:test";
+import { test } from "node:test";
 import { ChannelProtocol, CloseCode } from "@tumpel/schemas";
 import { z } from "zod";
 import { MAX_PACKS_PER_MANIFEST } from "../../src/snapshot-manifests.ts";
@@ -11,7 +11,7 @@ import {
   snapshotAsked,
   TENANT_ID,
 } from "./harness/snapshot-chunks.ts";
-import { type Host, UNMETERED, World } from "./harness/world.ts";
+import { type Host, tracksWork, UNMETERED, World } from "./harness/world.ts";
 
 const MINUTE_MS = 60_000;
 
@@ -96,23 +96,6 @@ const startsStored = async (
   const request = snapshotAsked(host, session.sessionId);
   await answers(world, host, request, written, reused);
   return { sessionId: session.sessionId, storageKey: request.storageKey };
-};
-
-const STORE_OPERATIONS = ["get", "head", "put", "delete", "list"] as const;
-
-const tracksWork = (t: TestContext, world: World): (() => { calls: Record<string, number>; rows: number }) => {
-  const store = STORE_OPERATIONS.map((operation) => [operation, t.mock.method(world.store, operation)] as const);
-  const exec = t.mock.method(world.tenantSql(), "exec");
-  return () => {
-    const work = {
-      calls: Object.fromEntries(
-        store.flatMap(([operation, spy]) => (spy.mock.callCount() === 0 ? [] : [[operation, spy.mock.callCount()]])),
-      ),
-      rows: exec.mock.calls.reduce((rows, call) => rows + (call.result?.toArray().length ?? 0), 0),
-    };
-    t.mock.restoreAll();
-    return work;
-  };
 };
 
 const states = async (world: World, sessionId: string): Promise<string[]> =>

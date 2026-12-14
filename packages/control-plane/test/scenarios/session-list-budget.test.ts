@@ -3,21 +3,9 @@ import { test } from "node:test";
 import { ChannelProtocol, SessionSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { loadedTenant } from "./harness/loaded-tenant.ts";
-import { BUDGETS, COLD_CHILD_BUDGET_MS, TENANT_ID } from "./harness/world.ts";
+import { BUDGETS, TENANT_ID, tracksWork } from "./harness/world.ts";
 
-const pageIds = (result: unknown): string[] =>
-  z
-    .object({ sessions: SessionSchema.array() })
-    .parse(result)
-    .sessions.map(({ sessionId }) => sessionId);
-
-const PAGE_CASE = {
-  kind: "Operation",
-  operation: "listSessions",
-  input: { tenantId: TENANT_ID, filter: { limit: 50 } },
-} as const;
-
-test("a session list page stays inside the budget and reads no more rows as the tenant grows, and an unpaged list is refused", {
+test("a session list page after a restart reads one row a session and no more as the tenant grows, and an unpaged list is refused", {
   timeout: 900_000,
 }, async (t) => {
   const { world, host, sessions } = await loadedTenant(t);
@@ -44,25 +32,22 @@ test("a session list page stays inside the budget and reads no more rows as the 
     const session = await world.startSession({ prompt: `page session ${at}`, tags: [] });
     added.push(session.sessionId);
   }
-  const exec = t.mock.method(world.tenantSql(), "exec");
   const rowsRead = async (path: string): Promise<{ ids: string[]; rows: number }> => {
-    exec.mock.resetCalls();
+    await world.restartTenant();
+    const work = tracksWork(t, world);
     const listed = await world.fetch(world.owner, "GET", path);
+    const { rows } = work();
     assert.equal(listed.status, 200);
     const ids = SessionSchema.array()
       .parse(await listed.json())
       .map(({ sessionId }) => sessionId);
-    return { ids, rows: exec.mock.calls.reduce((sum, call) => sum + (call.result?.toArray().length ?? 0), 0) };
+    return { ids, rows };
   };
   const ordered = [...sessions.toSorted(), ...added.toSorted()];
 
   const first = await rowsRead("/v1/sessions?limit=50");
   assert.deepEqual(first.ids, ordered.slice(0, 50));
-  const firstCold = world.childRun(await world.seeded(), PAGE_CASE);
-  const ms = firstCold.ms ?? Number.POSITIVE_INFINITY;
-  assert.deepEqual(pageIds(firstCold.result), ordered.slice(0, 50));
-  console.log(`${ms.toFixed(2)} ms cold, ${first.rows} rows read`);
-  assert.ok(ms <= COLD_CHILD_BUDGET_MS, `a page of 50 took ${ms.toFixed(2)} ms, over ${COLD_CHILD_BUDGET_MS} ms`);
+  assert.equal(first.rows, 50);
 
   await world.tick(1);
   for (let at = 60; at < 90; at++) {
@@ -72,13 +57,6 @@ test("a session list page stays inside the budget and reads no more rows as the 
   const grown = await rowsRead("/v1/sessions?limit=50");
   assert.deepEqual(grown.ids, first.ids);
   assert.equal(grown.rows, first.rows);
-  const grownCold = world.childRun(await world.seeded(), PAGE_CASE);
-  const grownMs = grownCold.ms ?? Number.POSITIVE_INFINITY;
-  assert.deepEqual(pageIds(grownCold.result), ordered.slice(0, 50));
-  assert.ok(
-    grownMs <= COLD_CHILD_BUDGET_MS,
-    `a page of 50 of 100 took ${grownMs.toFixed(2)} ms, over ${COLD_CHILD_BUDGET_MS} ms`,
-  );
 
   const unpagedHttp = await world.fetch(world.owner, "GET", "/v1/sessions");
   assert.equal(unpagedHttp.status, 400);

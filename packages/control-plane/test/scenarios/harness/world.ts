@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { register } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { mock } from "node:test";
+import { mock, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { serialize, setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
@@ -156,6 +156,23 @@ type TenantOperations = Record<string, (input: never) => unknown> & {
   recordStartRefusal(input: z.infer<typeof RecordStartRefusalInputSchema>): unknown;
 };
 const REPOSITORY = "https://github.com/acme/app";
+
+const STORE_OPERATIONS = ["get", "head", "put", "delete", "list"] as const;
+
+export const tracksWork = (t: TestContext, world: World): (() => { calls: Record<string, number>; rows: number }) => {
+  const store = STORE_OPERATIONS.map((operation) => [operation, t.mock.method(world.store, operation)] as const);
+  const exec = t.mock.method(world.tenantSql(), "exec");
+  return () => {
+    const work = {
+      calls: Object.fromEntries(
+        store.flatMap(([operation, spy]) => (spy.mock.callCount() === 0 ? [] : [[operation, spy.mock.callCount()]])),
+      ),
+      rows: exec.mock.calls.reduce((rows, call) => rows + (call.result?.toArray().length ?? 0), 0),
+    };
+    t.mock.restoreAll();
+    return work;
+  };
+};
 
 export const SETTINGS = TEST_SETTINGS;
 export const BUDGETS = { memoryBudgetMib: 30000, memoryHeldMib: 0, diskBudgetMib: 10_000_000, diskHeldMib: 0 };
