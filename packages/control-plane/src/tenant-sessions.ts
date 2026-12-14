@@ -1536,7 +1536,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     | {
         secretSetId: string;
         memberName: string;
-        memberUpdatedAt: number;
         memberRevision: number;
       }
     | undefined {
@@ -1552,7 +1551,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .select({
         secretSetId: holder.secretSetId,
         memberName: holder.memberName,
-        memberUpdatedAt: holder.memberUpdatedAt,
         memberRevision: holder.memberRevision,
       })
       .from(holder)
@@ -1570,7 +1568,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (held === undefined) return;
     const { secretValues: values, secretExpiries: expiries, personaSecretSets: bindings, secretSets } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
-    const { secretSetId, memberName, memberUpdatedAt, memberRevision } = held;
+    const { secretSetId, memberName, memberRevision } = held;
     const sealed = await seal(await this.dataKey(), credentialFile, sealContext(secretSetId, memberName));
     const expiresAt = accessTokenExpiry(credentialFile);
     this.ctx.storage.transactionSync(() => {
@@ -1591,7 +1589,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
             eq(values.secretSetId, secretSetId),
             eq(values.name, memberName),
             eq(values.kind, "CredentialFile"),
-            eq(values.updatedAt, memberUpdatedAt),
             eq(values.revision, memberRevision),
             inArray(values.secretSetId, currentBinding),
           ),
