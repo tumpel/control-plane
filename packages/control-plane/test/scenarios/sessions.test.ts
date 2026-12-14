@@ -30,6 +30,7 @@ import {
   SnapshotSchema,
   StartedSessionFromIssueSchema,
   StartedSessionSchema,
+  StopFailureSchema,
   SubscriptionSchema,
   TenantEventSchema,
   TenantUsageSchema,
@@ -3516,14 +3517,22 @@ suite("sessions", () => {
       type: "BoxTeardownFailed",
       sessionId: off.session.sessionId,
       boxId: off.offer.boxId,
-      reason: "BoxDirty",
-      detail: "the box is busy",
+      reason: "BoxNotStopped",
+      detail: "the box could not stop",
       failedAt: new Date().toISOString(),
     });
     await until(
       "the Off session reading Idle after its failed teardown",
       () => getJson(`/v1/sessions/${off.session.sessionId}`, SessionSchema),
       (session) => session.state === "Idle",
+    );
+    const stopFailures = await getJson(
+      `/v1/sessions/${off.session.sessionId}/stop-failures`,
+      StopFailureSchema.array(),
+    );
+    assert.deepEqual(
+      stopFailures.map(({ reason, detail }) => ({ reason, detail })),
+      [{ reason: "BoxNotStopped", detail: "the box could not stop" }],
     );
     assert.equal(first.holds("SnapshotRequest"), false);
 

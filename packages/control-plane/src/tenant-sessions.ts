@@ -213,7 +213,6 @@ export type IssueOfSession = Omit<SessionIssue, "sessionId">;
 type TurnFailureReason = TurnFailure["reason"];
 type SessionState = Session["state"];
 export type StopFailure = z.infer<typeof StopFailureSchema>;
-type RecordedStopFailureReason = StopFailure["reason"] | Extract<HostMessage, { type: "BoxTeardownFailed" }>["reason"];
 export type TurnSettled =
   | { kind: "Completed"; sessionId: string; turnId: string }
   | {
@@ -4516,12 +4515,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return ran !== undefined;
   }
 
-  private recordStopFailure(
-    sessionId: string,
-    reason: RecordedStopFailureReason,
-    detail: string,
-    failedAt: string,
-  ): void {
+  private recordStopFailure(sessionId: string, reason: StopFailure["reason"], detail: string, failedAt: string): void {
     const sql = this.ctx.storage.sql;
     this.ctx.storage.transactionSync(() => {
       sql.exec(
