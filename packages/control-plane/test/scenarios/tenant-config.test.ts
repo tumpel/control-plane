@@ -15,6 +15,7 @@ import {
   SecretSetSchema,
 } from "@tumpel/schemas";
 import { CLAUDE_CODE_VERSION } from "../../src/harness-catalog.ts";
+import type { TenantRequest } from "../../src/tenant-api.ts";
 import { CLAUDE_CODE_AMD64_RELEASE } from "../release-fixture.ts";
 import { request } from "./harness/server.ts";
 import { World } from "./harness/world.ts";
@@ -669,4 +670,154 @@ test("config apply creates a crew with the persona it names in one apply, and de
     ],
   );
   assert.deepEqual(await getJson("/v1/crews"), []);
+});
+
+test("config apply creates an arbiter and the crew it picks in one apply, and refuses to drop an arbiter a crew still picks", async () => {
+  const local = { "reviewer/CLAUDE.md": REVIEWER_MEMORY, "reviewer/settings.json": REVIEWER_SETTINGS };
+  const crew = {
+    name: "review",
+    foremanPersonaName: "Reviewer",
+    members: [{ personaName: "Reviewer", model: "claude-test", description: "Reviews" }],
+    picker: { kind: "Arbiter", arbiterName: "referee" },
+  };
+  const arbiter = { name: "referee", provider: "OpenRouter", model: "typesafe/jev-1.14", secretSetName: "prod" };
+  const config = { ...FIXTURE, arbiters: [arbiter], crews: [crew] };
+  const created = (await apply(config, local, SECRET)).map(
+    (change) => `${change.action} ${change.resource} ${change.name}`,
+  );
+  assert.ok(created.includes("Create Arbiter referee"), created.join("; "));
+  assert.ok(created.indexOf("Create Arbiter referee") < created.indexOf("Create Crew review"), created.join("; "));
+  assert.deepEqual(await plan(config, local), []);
+
+  for (const dropped of [
+    { ...FIXTURE, arbiters: [] },
+    { ...FIXTURE, arbiters: [], crews: [crew] },
+  ]) {
+    const body = { config: dropped, secretValues: [], expiryValues: [] };
+    const planned = await world.postJson("/v1/tenant-config/plan", { ...body, files: files(local).digests }, bearer);
+    assert.equal(planned.status, 422);
+    assert.match(ProblemSchema.parse(await planned.json()).detail, /crew "review" names arbiter "referee"/);
+    const refused = await world.postJson("/v1/tenant-config/apply", { ...body, files: files(local).inline }, bearer);
+    assert.equal(refused.status, 422);
+    assert.match(ProblemSchema.parse(await refused.json()).detail, /crew "review" names arbiter "referee"/);
+  }
+  const arbiters = ArbiterSchema.array().parse(await getJson("/v1/arbiters"));
+  assert.ok(arbiters.some(({ name }) => name === "referee"));
+
+  assert.deepEqual(
+    (await apply({ ...FIXTURE, arbiters: [], crews: [] }, local, SECRET))
+      .filter((change) => change.resource === "Crew" || change.name === "referee")
+      .map((change) => [change.action, change.resource, change.name]),
+    [
+      ["Delete", "Crew", "review"],
+      ["Delete", "Arbiter", "referee"],
+    ],
+  );
+});
+
+test("a crew created while an apply waits keeps its picker and aborts the arbiter delete", async (t) => {
+  const local = { "reviewer/CLAUDE.md": REVIEWER_MEMORY, "reviewer/settings.json": REVIEWER_SETTINGS };
+  const arbiter = { name: "judge", provider: "OpenRouter", model: "typesafe/jev-1.14", secretSetName: "prod" };
+  const crew = {
+    name: "review",
+    foremanPersonaName: "Reviewer",
+    members: [{ personaName: "Reviewer", model: "claude-test", description: "Reviews" }],
+    picker: { kind: "Arbiter", arbiterName: "judge" },
+  };
+  await apply({ ...FIXTURE, arbiters: [arbiter], crews: [] }, local, SECRET);
+  const { Tenant } = (await import(new URL("../../src/tenant.ts", import.meta.url).href)) as {
+    Tenant: { prototype: Record<string, unknown> };
+  };
+  const inherited = Tenant.prototype.applyConfig as (...args: unknown[]) => Promise<unknown>;
+  let delay = true;
+  let applyWaiting = false;
+  Tenant.prototype.applyConfig = async function (this: unknown, ...args: unknown[]) {
+    if (!delay) return inherited.apply(this, args);
+    delay = false;
+    applyWaiting = true;
+    await new Promise((resolve) => setTimeout(resolve, SLOW_APPLY_MS));
+    return inherited.apply(this, args);
+  };
+  t.after(() => {
+    Tenant.prototype.applyConfig = inherited;
+  });
+  const applying = request(`${world.origin}/v1/tenant-config/apply`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...bearer },
+    body: JSON.stringify({
+      config: { ...FIXTURE, arbiters: [] },
+      files: files(local).inline,
+      secretValues: [],
+      expiryValues: [],
+    }),
+  });
+  await turned(() => applyWaiting, "the arbiter delete reaching the tenant");
+  await apply({ ...FIXTURE, arbiters: [arbiter], crews: [crew] }, local, SECRET);
+  await world.tick(SLOW_APPLY_MS);
+  const refused = await applying;
+  assert.equal(refused.status, 409, await refused.clone().text());
+  const problem = ProblemSchema.parse(await refused.json());
+  assert.match(problem.detail, /crew review/);
+  assert.match(problem.detail, /nothing was changed$/);
+  assert.ok(ArbiterSchema.array().parse(await getJson("/v1/arbiters")).some(({ name }) => name === "judge"));
+  assert.deepEqual(CrewSchema.array().parse(await getJson("/v1/crews")).map(({ name }) => name), ["review"]);
+  await apply({ ...FIXTURE, arbiters: [], crews: [] }, local, SECRET);
+});
+
+test("a concurrent apply cannot mix a new crew with an older persona read", async (t) => {
+  const local = { "reviewer/CLAUDE.md": REVIEWER_MEMORY, "reviewer/settings.json": REVIEWER_SETTINGS };
+  const raced = { name: "Raced", harness: "ClaudeCode", secretSetName: "prod", connectorNames: [], files: [] };
+  const crew = {
+    name: "raced",
+    foremanPersonaName: "Reviewer",
+    members: [{ personaName: "Raced", model: "claude-test", description: "Concurrent work" }],
+    picker: { kind: "Foreman" },
+  };
+  const config = { ...FIXTURE, personas: [...FIXTURE.personas, raced] };
+  const { Tenant } = (await import(new URL("../../src/tenant.ts", import.meta.url).href)) as {
+    Tenant: { prototype: Record<string, unknown> };
+  };
+  const inherited = Tenant.prototype.handle as (this: unknown, request: TenantRequest) => Promise<unknown>;
+  let hold = true;
+  let reading = false;
+  let release = (): void => {};
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  Tenant.prototype.handle = async function (this: unknown, request: TenantRequest): Promise<unknown> {
+    if (!hold || (request.operation !== "listPersonas" && request.operation !== "listConfigResources")) {
+      return inherited.call(this, request);
+    }
+    hold = false;
+    if (request.operation === "listConfigResources") {
+      reading = true;
+      await blocked;
+      return inherited.call(this, request);
+    }
+    const response = await inherited.call(this, request);
+    reading = true;
+    await blocked;
+    return response;
+  };
+  t.after(() => {
+    release();
+    Tenant.prototype.handle = inherited;
+  });
+  const applying = request(`${world.origin}/v1/tenant-config/apply`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...bearer },
+    body: JSON.stringify({
+      config,
+      files: files(local).inline,
+      secretValues: [],
+      expiryValues: [],
+    }),
+  });
+  await turned(() => reading, "the first apply reading its tenant resources");
+  await apply({ ...config, crews: [crew] }, local, SECRET);
+  release();
+  const applied = await applying;
+  assert.equal(applied.status, 200, await applied.clone().text());
+  assert.deepEqual(await plan(config, local), []);
+  await apply({ ...FIXTURE, crews: [] }, local, SECRET);
 });

@@ -307,6 +307,11 @@ const ApplyConfigOrArbiterInUseResultSchema = z.object({
       secretSetId: ArbiterSchema.shape.secretSetId,
       arbiters: ArbiterSchema.shape.name.array().min(1),
     }),
+    z.object({
+      kind: z.literal("InCrew"),
+      arbiterId: ArbiterSchema.shape.arbiterId,
+      crews: CrewSchema.shape.name.array().min(1),
+    }),
   ]),
 });
 export const MAX_CONFIG_CHANGES = 5000;
@@ -360,6 +365,14 @@ export const TENANT_OPERATIONS = {
     }),
   },
   listPersonas: { input: ListPersonasInputSchema, result: ListPersonasResultSchema },
+  listConfigResources: {
+    input: TenantOnlySchema,
+    result: z.object({
+      personas: StoredPersonaSchema.array(),
+      arbiters: ArbiterSchema.array(),
+      crews: CrewSchema.array(),
+    }),
+  },
   getPersona: { input: GetPersonaInputSchema, result: GetPersonaResultSchema },
   readPersonaSecretKeys: {
     input: ReadPersonaSecretKeysInputSchema,
