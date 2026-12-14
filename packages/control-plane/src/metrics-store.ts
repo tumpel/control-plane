@@ -105,6 +105,8 @@ export const metricBatches = (batch: MetricBatch, limits: MetricsLimits): Metric
   return chunks;
 };
 
+const BUILT_IN_PREFIX = "arbiter.";
+
 export const declareInstruments = (
   sql: MetricsSql,
   instruments: MetricBatch["instruments"],
@@ -114,7 +116,13 @@ export const declareInstruments = (
   for (const { metric, unit, kind, description } of instruments) {
     if (sql.exec<{ metric: string }>("SELECT metric FROM metric WHERE metric = ?", metric).toArray().length > 0)
       continue;
-    const [declared] = sql.exec<{ count: number }>("SELECT COUNT(*) AS count FROM metric").toArray();
+    const [declared] = sql
+      .exec<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM metric WHERE substr(metric, 1, ?) <> ?",
+        BUILT_IN_PREFIX.length,
+        BUILT_IN_PREFIX,
+      )
+      .toArray();
     if ((declared?.count ?? 0) >= limits.instrumentsPerTenant) {
       throw new Error(
         `metric ${metric} would pass the limit of ${limits.instrumentsPerTenant} metrics per tenant; send points only for the metrics the host already declared`,
@@ -131,8 +139,6 @@ export const declareInstruments = (
     );
   }
 };
-
-const BUILT_IN_PREFIX = "arbiter.";
 
 export const isBuiltIn = (metric: string): boolean => metric.startsWith(BUILT_IN_PREFIX);
 

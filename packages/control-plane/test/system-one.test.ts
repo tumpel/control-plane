@@ -263,3 +263,35 @@ test("a model name longer than the protocol allows fails", async () => {
     /^OpenRouter model typesafe\/jev-1\.14 answered with no valid System One choice answer: model:/,
   );
 });
+
+test("a choice key an object inherits, such as toString, still needs its own probability", async () => {
+  const call: SystemOneCall = {
+    ...departmentCall("OpenRouter", "typesafe/jev-1.14"),
+    choices: [
+      { key: "billing", description: "Payment issues." },
+      { key: "toString", description: "A key named like an inherited method." },
+    ],
+  };
+  const { fetcher } = answering(200, {
+    model: "typesafe/jev-1.14",
+    answers: { ruling: { type: "choice", choice: "billing", confidence: 0.9, probabilities: { billing: 0.9 } } },
+    usage: { input_tokens: 1, output_tokens: 1 },
+  });
+
+  const result = await askSystemOne(fetcher, call, 30);
+
+  assert.match(result.kind === "ProviderFailed" ? result.detail : "", /no probability for "toString"/);
+});
+
+test("a key the provider echoes as its model is redacted from the detail and the fix", async () => {
+  const { fetcher } = answering(200, {
+    model: "sk-test",
+    answers: { ruling: { type: "choice", choice: "billing", confidence: 0.9, probabilities: { billing: 0.9 } } },
+    usage: { input_tokens: 1, output_tokens: 1 },
+  });
+
+  const result = await askSystemOne(fetcher, departmentCall("OpenRouter", "typesafe/jev-1.14"), 30);
+
+  assert.equal(result.kind, "ProviderFailed");
+  assert.doesNotMatch(JSON.stringify(result), /sk-test/);
+});

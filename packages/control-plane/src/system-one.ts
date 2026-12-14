@@ -84,7 +84,9 @@ export const askSystemOne = async (
   timeoutSeconds: number,
 ): Promise<SystemOneResult> => {
   const result = await ask(fetcher, call, timeoutSeconds);
-  return result.kind === "Ruled" ? result : { ...result, detail: result.detail.replaceAll(call.key, REDACTED) };
+  if (result.kind === "Ruled") return result;
+  const redact = (text: string): string => text.replaceAll(call.key, REDACTED);
+  return { ...result, detail: redact(result.detail), fix: redact(result.fix) };
 };
 
 const ask = async (fetcher: Fetch, call: SystemOneCall, timeoutSeconds: number): Promise<SystemOneResult> => {
@@ -168,15 +170,15 @@ const ask = async (fetcher: Fetch, call: SystemOneCall, timeoutSeconds: number):
     return {
       kind: "ProviderFailed",
       detail: `${call.provider} model ${model} answered with ${outside.map((key) => JSON.stringify(key)).join(", ")}, outside the keys sent: ${[...keys].join(", ")}`,
-      fix: `ask again, or pick another model for the arbiter if ${model} keeps answering outside the choices`,
+      fix: `ask again, or pick another model for the arbiter if ${call.model} keeps answering outside the choices`,
     };
   }
-  const unscored = [...keys].filter((key) => answer.probabilities[key] === undefined);
+  const unscored = [...keys].filter((key) => !Object.hasOwn(answer.probabilities, key));
   if (unscored.length > 0) {
     return {
       kind: "ProviderFailed",
       detail: `${call.provider} model ${model} answered with no probability for ${unscored.map((key) => JSON.stringify(key)).join(", ")}`,
-      fix: `ask again, or pick another model for the arbiter if ${model} keeps leaving choices unscored`,
+      fix: `ask again, or pick another model for the arbiter if ${call.model} keeps leaving choices unscored`,
     };
   }
   return {
