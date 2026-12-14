@@ -29,6 +29,7 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Arbiters_delete`                        | `tumpel_arbiter_delete`                      | `(none)`                                     |
 | `Arbiters_get`                           | `tumpel_arbiter_get`                         | `(none)`                                     |
 | `Arbiters_list`                          | `tumpel_arbiter_list`                        | `(none)`                                     |
+| `Arbiters_rule`                          | `tumpel_arbiter_rule`                        | `(none)`                                     |
 | `Arbiters_update`                        | `tumpel_arbiter_update`                      | `(none)`                                     |
 | `ClaudeSetups_get`                       | `tumpel_claude_setup_get`                    | `tumpel claude-setup get`                    |
 | `ClaudeSetups_list`                      | `tumpel_claude_setup_list`                   | `tumpel claude-setup list`                   |
@@ -181,6 +182,7 @@ MCP only: tenant operations with an MCP tool and no CLI command:
 - `Arbiters_get`: the pinned CLI has no tumpel arbiter get yet; it leaves this list when the CLI ships the command.
 - `Arbiters_update`: the pinned CLI has no tumpel arbiter update yet; it leaves this list when the CLI ships the command.
 - `Arbiters_delete`: the pinned CLI has no tumpel arbiter delete yet; it leaves this list when the CLI ships the command.
+- `Arbiters_rule`: the pinned CLI has no tumpel arbiter rule yet; it leaves this list when the CLI ships the command.
 - `MistralConnections_getSignIn`: the pinned CLI has no tumpel mistral get-sign-in yet; it leaves this list when the CLI ships the command.
 
 Allowlist: operations that are not tenant operations, with no tool or command:
@@ -225,7 +227,6 @@ Allowlist: operations that are not tenant operations, with no tool or command:
 - `Tools_list`: tool management of #236: served from task 4, CLI in task 7.
 - `Tools_listVersions`: tool management of #236: served from task 4, CLI in task 7.
 - `Tools_patch`: tool management of #236: served from task 4, CLI in task 7.
-- `Arbiters_rule`: rulings of protocol#208: served from task 5.
 - `Rulings_get`: rulings of protocol#208: served from task 6.
 - `Rulings_list`: rulings of protocol#208: served from task 6.
 - `Rulings_recordOutcome`: rulings of protocol#208: served from task 6.

@@ -27,7 +27,15 @@ import { type OfferSent, supportsAntigravityGuest } from "./hosts";
 import { problem } from "./http";
 import type { Env } from "./index";
 import { hostLimitsOf, limitsOf } from "./limits.ts";
-import { dataPointsOf, kindRefusal, METRICS_LIMITS, metricBatches, metricsOf, pointCount } from "./metrics-store.ts";
+import {
+  builtInRefusal,
+  dataPointsOf,
+  kindRefusal,
+  METRICS_LIMITS,
+  metricBatches,
+  metricsOf,
+  pointCount,
+} from "./metrics-store.ts";
 import { DISK_ALLOWANCE_MIB, HOST_PRESSURE_FLOOR_MIB } from "./placement.ts";
 import { presenceGraceMs, settingsOf } from "./settings.ts";
 import { isSupervisorUpdate } from "./supervisor-updates";
@@ -558,6 +566,11 @@ export class HostChannel extends DurableObject<Env> {
       dimensions: { ...point.dimensions, hostId },
     });
     const batch = { instruments, samples: samples.map(signed), turns: stampTurnPoints(turns, hostId) };
+    const reserved = builtInRefusal(batch);
+    if (reserved !== null) {
+      console.error(`TelemetryRejected: host ${hostId} sent a telemetry batch the control plane refused: ${reserved}`);
+      return;
+    }
     const known = await this.knownKinds(metricsOf(batch));
     if (metricsOf(batch).every((metric) => known.has(metric)) && pointCount(batch) <= METRICS_LIMITS.pointsPerRecord) {
       const refusal = kindRefusal(batch, (metric) => known.get(metric));

@@ -63,6 +63,7 @@ import {
   ProblemSchema,
   PutPersonaFilePatchSchema,
   RemovePersonaFilePatchSchema,
+  RulingRequestSchema,
   SecretMemberPathSchema,
   SecretSetPatchSchema,
   SecretSetPathSchema,
@@ -326,7 +327,7 @@ export const TOOLS: ToolDefinition[] = [
     "GET",
     "/v1/hosts/usage",
     NO_ARGUMENTS,
-    "List the box slots and last reported usage of each host of the tenant that has connected since it enrolled and is not revoked. Returns hostId, boxCapacity, boxesRunning (the tenant's Offered and Running turns on the host), boxesWarm (its Idle and Stopping boxes), loadAverage, memoryAvailableMib, the disk and memory budgets and what boxes hold of them, with the memory of boxes offered since its last report counted as held, and updatedAt, when the last Hello or Heartbeat arrived.",
+    "List the box slots and last reported usage of each host of the tenant that has connected since it enrolled and is not revoked. Returns hostId, boxCapacity, boxesRunning (the tenant's Offered and Running turns on the host), boxesWarm (its Idle and Stopping boxes), freeSlots (the smaller of its unused box slots and the default-size boxes that still fit its memory and disk reservation limits), loadAverage, memoryAvailableMib, the disk and memory budgets and what boxes hold of them, with the memory of boxes offered since its last report counted as held, and updatedAt, when the last Hello or Heartbeat arrived.",
   ),
   rest(
     "tumpel_host_get",
@@ -532,6 +533,13 @@ export const TOOLS: ToolDefinition[] = [
     "/v1/arbiters/{arbiterId}",
     ArbiterPathSchema,
     "Delete an arbiter; refused while a crew names it.",
+  ),
+  rest(
+    "tumpel_arbiter_rule",
+    "POST",
+    "/v1/arbiters/{arbiterId}/rulings",
+    ArbiterPathSchema.extend(RulingRequestSchema.shape),
+    "Ask an arbiter one question and get a ruling: the question, the state it is about as you write it, and at least two choices, each a key unique among them and a description of when it applies. Answers the picked key, its confidence and the probability of every choice. One call to the provider, never retried; asking again makes a new ruling the provider bills again. Refused ArbiterCredentialMissing when the arbiter's secret set holds no ApiKey for its provider, ArbiterDeclined when the model refuses the question, and ArbiterProviderFailed on a provider error, timeout or invalid answer, naming the provider's answer.",
   ),
   {
     name: "tumpel_secret_set_create",

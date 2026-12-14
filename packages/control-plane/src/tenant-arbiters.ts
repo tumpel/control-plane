@@ -3,8 +3,11 @@ import { and, eq } from "drizzle-orm";
 import type { z } from "zod";
 import { durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
+import { unseal } from "./envelope.ts";
 import { newId } from "./id.ts";
+import type { TenantInput } from "./tenant-api.ts";
 import { TenantCrews } from "./tenant-crews.ts";
+import { sealContext } from "./tenant-sessions.ts";
 import { uniquely } from "./unique-write.ts";
 
 export type Arbiter = z.infer<typeof ArbiterSchema>;
@@ -17,8 +20,23 @@ export type ArbiterWritten =
   | { kind: "NameTaken" }
   | SecretSetRefusal;
 export type ArbiterDeleted = { kind: "Deleted" } | { kind: "NotFound" } | { kind: "InCrew"; crews: string[] };
+export type ArbiterKey =
+  | { kind: "Found"; arbiter: Arbiter; key: string }
+  | { kind: "NotFound" }
+  | { kind: "CredentialMissing"; arbiter: Arbiter; secretSetName: string };
+type RulingRecord = TenantInput<"recordRuling">["ruling"];
 
-const { arbiters, personaSecretSets, secretSets, sessions } = tenantSchema;
+const {
+  arbiters,
+  personaSecretSets,
+  rulingCosts,
+  rulingTurnCallers,
+  rulings,
+  secretCredentials,
+  secretSets,
+  secretValues,
+  sessions,
+} = tenantSchema;
 
 export abstract class TenantArbiters extends TenantCrews {
   protected listArbiters(tenantId: string): Arbiter[] {
@@ -132,5 +150,72 @@ export abstract class TenantArbiters extends TenantCrews {
       .all()
       .filter(({ arbiterId }) => !moved.has(arbiterId))
       .map(({ name }) => name);
+  }
+
+  protected async arbiterKey(tenantId: string, arbiterId: string): Promise<ArbiterKey> {
+    const arbiter = this.getArbiter(tenantId, arbiterId);
+    if (arbiter === null) return { kind: "NotFound" };
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const member = db
+      .select({ name: secretValues.name, sealed: secretValues.sealed })
+      .from(secretValues)
+      .innerJoin(
+        secretCredentials,
+        and(eq(secretCredentials.secretSetId, secretValues.secretSetId), eq(secretCredentials.name, secretValues.name)),
+      )
+      .where(
+        and(
+          eq(secretValues.secretSetId, arbiter.secretSetId),
+          eq(secretValues.kind, "ApiKey"),
+          eq(secretCredentials.provider, arbiter.provider),
+        ),
+      )
+      .get();
+    if (member === undefined) {
+      const set = db
+        .select({ name: secretSets.name })
+        .from(secretSets)
+        .where(eq(secretSets.secretSetId, arbiter.secretSetId))
+        .get();
+      if (set === undefined)
+        throw new Error(`arbiter ${arbiterId} names secret set ${arbiter.secretSetId}, which is gone`);
+      return { kind: "CredentialMissing", arbiter, secretSetName: set.name };
+    }
+    const key = await unseal(await this.dataKey(), member.sealed, sealContext(arbiter.secretSetId, member.name));
+    return { kind: "Found", arbiter, key };
+  }
+
+  protected recordRuling(tenantId: string, ruling: RulingRecord): boolean {
+    return this.ctx.storage.transactionSync(() => {
+      if (this.getArbiter(tenantId, ruling.arbiterId) === null) return false;
+      const db = durableDb(this.ctx.storage, tenantSchema);
+      const { rulingId, caller, cost, document } = ruling;
+      db.insert(rulings)
+        .values({
+          rulingId,
+          arbiterId: ruling.arbiterId,
+          provider: ruling.provider,
+          model: ruling.model,
+          principalId: ruling.principalId,
+          question: ruling.question,
+          pick: ruling.pick,
+          confidence: ruling.confidence,
+          inputTokens: ruling.inputTokens,
+          outputTokens: ruling.outputTokens,
+          latencyMilliseconds: ruling.latencyMilliseconds,
+          createdAt: ruling.createdAt,
+          documentKey: document.key,
+          documentDigest: document.digest,
+          documentSize: document.size,
+        })
+        .run();
+      if (caller.kind === "Turn") {
+        db.insert(rulingTurnCallers).values({ rulingId, sessionId: caller.sessionId, turnId: caller.turnId }).run();
+      }
+      if (cost.costBasis === "Billed") {
+        db.insert(rulingCosts).values({ rulingId, costMicroUsd: cost.costMicroUsd }).run();
+      }
+      return true;
+    });
   }
 }
