@@ -1401,11 +1401,9 @@ const handleListHostUsage = async (request: Request, _url: URL, env: Env): Promi
   ]);
   const byHost = new Map(hosts.map((host) => [host.hostId, host]));
   return json(
-    usage.map((each) => {
-      const host = byHost.get(each.hostId);
-      if (host === undefined) throw new Error(`host ${each.hostId} has usage but no host record`);
-      const { boxesWarm: _warm, diskAllowanceHeldMib: _allowance, ...reported } = each;
-      return { ...reported, boxesRunning: each.boxCapacity - freeSlots(each, host) };
+    usage.flatMap((row) => {
+      const host = byHost.get(row.hostId);
+      return host === undefined ? [] : [{ ...row, freeSlots: freeSlots(row, host) }];
     }),
   );
 };

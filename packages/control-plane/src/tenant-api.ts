@@ -168,7 +168,6 @@ import {
   RemoveSecretMemberResultSchema,
   RenameConnectorInputSchema,
   RenameConnectorResultSchema,
-  ReportedHostUsageSchema,
   RepositoryReadTokenInputSchema,
   RepositoryReadTokenResultSchema,
   RequestCallerSchema,
@@ -515,14 +514,7 @@ export const TENANT_OPERATIONS = {
   hostAdmissionRaised: { input: HostAdmissionRaisedInputSchema, result: HostAdmissionRaisedResultSchema },
   forgetHostUsage: { input: ForgetHostUsageInputSchema, result: ForgetHostUsageResultSchema },
   runningTurnsByHost: { input: RunningTurnsByHostInputSchema, result: RunningTurnsByHostResultSchema },
-  listHostUsage: {
-    input: ListHostUsageInputSchema,
-    result: ListHostUsageResultSchema.extend({
-      usage: ReportedHostUsageSchema.extend({ boxesWarm: z.int().min(0), diskAllowanceHeldMib: z.int().min(0) })
-        .array()
-        .max(10_000),
-    }),
-  },
+  listHostUsage: { input: ListHostUsageInputSchema, result: ListHostUsageResultSchema },
   readUsage: { input: ReadUsageInputSchema, result: ReadUsageResultSchema },
   readLimits: { input: ReadLimitsInputSchema, result: ReadLimitsResultSchema },
   setLimits: { input: SetLimitsInputSchema, result: SetLimitsResultSchema },

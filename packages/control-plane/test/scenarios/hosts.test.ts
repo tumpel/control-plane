@@ -6,6 +6,7 @@ import {
   EnrolledHostSchema,
   EnrolmentTokenSchema,
   HostSchema,
+  HostUsageReadSchema,
   MintedEnrolmentTokenSchema,
   ProblemSchema,
   ReportedHostUsageSchema,
@@ -129,12 +130,12 @@ test("host usage reports no free slots when the memory reservation is full", asy
     memoryBudgetMib: BoxMemoryLimit.DefaultMib,
     memoryHeldMib: BoxMemoryLimit.DefaultMib,
   });
-  const usage = ReportedHostUsageSchema.array()
+  const usage = HostUsageReadSchema.array()
     .parse(await getJson("/v1/hosts/usage"))
     .find((row) => row.hostId === supervisor.hostId);
   assert.ok(usage);
-  assert.equal(usage.boxCapacity, 8);
-  assert.equal(usage.boxCapacity - usage.boxesRunning, 0);
+  assert.equal(usage.freeSlots, 0);
+  assert.equal(usage.boxesRunning, 0);
   await supervisor.closesSocket();
 });
 
