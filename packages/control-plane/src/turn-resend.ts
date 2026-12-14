@@ -1,4 +1,4 @@
-import { eq, lte } from "drizzle-orm";
+import { and, eq, lte } from "drizzle-orm";
 import { durableDb } from "./db/client.ts";
 import { sessions, turnCallers, turnGoals, turnResends, turns } from "./db/tenant-schema.ts";
 
@@ -9,6 +9,7 @@ export type DueResend = {
   goal: string | null;
   caller: string | null;
   principalId: string;
+  attempts: number;
 };
 
 export const scheduleResend = (
@@ -36,6 +37,7 @@ export const dueResends = (storage: DurableObjectStorage, now: string): DueResen
       goal: turnGoals.goal,
       caller: turnCallers.caller,
       principalId: sessions.principalId,
+      attempts: turnResends.attempts,
     })
     .from(turnResends)
     .innerJoin(turns, eq(turns.turnId, turnResends.turnId))
@@ -45,6 +47,19 @@ export const dueResends = (storage: DurableObjectStorage, now: string): DueResen
     .where(lte(turnResends.resendAt, now))
     .orderBy(turnResends.resendAt)
     .all();
+
+export const retryResend = (
+  storage: DurableObjectStorage,
+  turnId: string,
+  attempts: number,
+  resendAt: string,
+): void => {
+  durableDb(storage, {})
+    .update(turnResends)
+    .set({ attempts: attempts + 1, resendAt })
+    .where(and(eq(turnResends.turnId, turnId), eq(turnResends.attempts, attempts)))
+    .run();
+};
 
 export const cancelResend = (storage: DurableObjectStorage, sessionId: string): void => {
   durableDb(storage, {}).delete(turnResends).where(eq(turnResends.sessionId, sessionId)).run();

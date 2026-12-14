@@ -68,6 +68,44 @@ test("a turn's write refused by the tenant write rate wakes its session once at 
   assert.equal(retried.status, 200, await retried.clone().text());
 });
 
+test("a wake refused by a drain keeps its stored retry and sends when the drain clears", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const personaId = await mcpPersona(world);
+  const foreman = await claimedForeman(world, host, personaId);
+  const start = JSON.stringify({ personaId, ...START });
+  await limitWrites(world, 1);
+  const reset = await spendWindow(world, "drained", 1);
+  assert.equal((await world.fetch(foreman.token, "POST", "/v1/sessions", start)).status, 429);
+  await host.finishes(foreman.offer);
+  await world.releases.put("deploy-drain.json", JSON.stringify({ drainToken: "drain" }));
+
+  await world.tick(Date.parse(reset) - Date.now());
+  assert.ok(await world.alarmStep());
+  const retryAt = new Date(Date.parse(reset) + 30_000).toISOString();
+  assert.deepEqual(
+    world
+      .tenantSql()
+      .exec("SELECT session_id, wake_at, attempts FROM rate_limit_wakes")
+      .toArray()
+      .map((row) => ({ ...row })),
+    [{ session_id: foreman.session.sessionId, wake_at: retryAt, attempts: 1 }],
+  );
+  assert.equal(host.received("TurnOffer").length, 0);
+
+  await world.releases.delete("deploy-drain.json");
+  await world.tick(30_000 - 1);
+  assert.equal(await world.alarmStep(), false);
+  await world.tick(1);
+  assert.ok(await world.alarmStep());
+  assert.deepEqual(wakes(world), []);
+  const woken = await host.next("TurnOffer");
+  assert.equal(woken.sessionId, foreman.session.sessionId);
+  assert.match(woken.prompt, /^Tumpel refused your POST \/v1\/sessions at /);
+  assert.equal((await world.turn(woken.turnId)).state, "Offered");
+});
+
 test("wakes of two windows pending across a tenant restart each deliver their own prompt", async (t) => {
   const world = await World.open();
   t.after(() => world.close());

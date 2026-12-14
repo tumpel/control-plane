@@ -440,8 +440,12 @@ export abstract class TenantSubscriptions extends TenantSessions {
     event: Extract<NewTenantEvent, { event: "StartRefused" }>,
     launch: Launch | null,
     now: number,
+    take?: () => boolean,
   ): void {
-    this.ctx.storage.transactionSync(() => this.routeRefusal(this.appendEvent(event, now), event, launch, now));
+    this.ctx.storage.transactionSync(() => {
+      if (take !== undefined && !take()) return;
+      this.routeRefusal(this.appendEvent(event, now), event, launch, now);
+    });
   }
 
   private routeRefusal(

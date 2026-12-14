@@ -5,7 +5,14 @@ import { rateLimitWakes, sessions, turnFailures, turns } from "./db/tenant-schem
 
 export type RateLimitWaker = { sessionId: string; turnId: string; action: string };
 
-export type DueWake = { sessionId: string; wakeAt: string; action: string; refusedAt: string; principalId: string };
+export type DueWake = {
+  sessionId: string;
+  wakeAt: string;
+  action: string;
+  refusedAt: string;
+  principalId: string;
+  attempts: number;
+};
 
 export const storeWake = (
   storage: DurableObjectStorage,
@@ -49,12 +56,27 @@ export const dueWakes = (storage: DurableObjectStorage, now: string): DueWake[] 
       action: rateLimitWakes.action,
       refusedAt: rateLimitWakes.refusedAt,
       principalId: sessions.principalId,
+      attempts: rateLimitWakes.attempts,
     })
     .from(rateLimitWakes)
     .innerJoin(sessions, eq(sessions.sessionId, rateLimitWakes.sessionId))
     .where(lte(rateLimitWakes.wakeAt, now))
     .orderBy(rateLimitWakes.wakeAt)
     .all();
+
+export const retryWake = (storage: DurableObjectStorage, wake: DueWake, wakeAt: string): void => {
+  durableDb(storage, {})
+    .update(rateLimitWakes)
+    .set({ attempts: wake.attempts + 1, wakeAt })
+    .where(
+      and(
+        eq(rateLimitWakes.sessionId, wake.sessionId),
+        eq(rateLimitWakes.wakeAt, wake.wakeAt),
+        eq(rateLimitWakes.attempts, wake.attempts),
+      ),
+    )
+    .run();
+};
 
 export const takeWake = (storage: DurableObjectStorage, { sessionId, wakeAt }: DueWake): boolean =>
   durableDb(storage, {})
