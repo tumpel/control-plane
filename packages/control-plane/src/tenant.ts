@@ -1394,18 +1394,11 @@ export class Tenant extends TenantArbiters {
     const written = uniquely(() =>
       this.ctx.storage.transactionSync(() => {
         const sql = this.ctx.storage.sql;
-        const [updated] = sql
-          .exec<{ revision: number }>(
-            "UPDATE secret_sets SET name = ?, updated_at = ?, revision = revision + 1 WHERE secret_set_id = ? RETURNING revision",
-            change.name,
-            now,
-            secretSetId,
-          )
-          .toArray();
-        if (updated === undefined) return false;
+        const revision = this.writtenRevision(secretSetId, change.name, now);
+        if (revision === undefined) return false;
         sql.exec("DELETE FROM secret_values WHERE secret_set_id = ?", secretSetId);
         if (!plan.keepsGitHubUser) this.writeGitHubUser(secretSetId, githubUser, now);
-        for (const member of sealed) this.writeMember(secretSetId, member, now, updated.revision);
+        for (const member of sealed) this.writeMember(secretSetId, member, now, revision);
         return true;
       }),
     );
@@ -1431,22 +1424,15 @@ export class Tenant extends TenantArbiters {
     const written = uniquely(() =>
       this.ctx.storage.transactionSync(() => {
         const sql = this.ctx.storage.sql;
-        const [updated] = sql
-          .exec<{ revision: number }>(
-            "UPDATE secret_sets SET name = COALESCE(?, name), updated_at = ?, revision = revision + 1 WHERE secret_set_id = ? RETURNING revision",
-            patch.name ?? null,
-            now,
-            secretSetId,
-          )
-          .toArray();
-        if (updated === undefined) return false;
+        const revision = this.writtenRevision(secretSetId, patch.name ?? null, now);
+        if (revision === undefined) return false;
         for (const name of sources) {
           sql.exec("DELETE FROM secret_values WHERE secret_set_id = ? AND name = ?", secretSetId, name);
         }
         if (token && !plan.keepsGitHubUser) {
           this.writeGitHubUser(secretSetId, githubUser, now);
         }
-        for (const member of sealed) this.writeMember(secretSetId, member, now, updated.revision);
+        for (const member of sealed) this.writeMember(secretSetId, member, now, revision);
         return true;
       }),
     );
@@ -1570,8 +1556,8 @@ export class Tenant extends TenantArbiters {
         this.writeSecrets(write.secretSetId, sealedOf(sealed, write.secretSetId), write.githubUser, now, 0);
         return null;
       case "RewriteSecretSet": {
-        const revision = this.nextRevision(write.secretSetId, now);
-        sql.exec("UPDATE secret_sets SET name = ? WHERE secret_set_id = ?", write.secretSet.name, write.secretSetId);
+        const revision = this.writtenRevision(write.secretSetId, write.secretSet.name, now);
+        if (revision === undefined) throw new Error(`secret set ${write.secretSetId} vanished during a config apply`);
         this.writeSecrets(write.secretSetId, sealedOf(sealed, write.secretSetId), write.githubUser, now, revision);
         return null;
       }

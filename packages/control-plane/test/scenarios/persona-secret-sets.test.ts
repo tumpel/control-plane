@@ -263,67 +263,77 @@ for (const example of ["name", "expired credential overlap", "limit"] as const) 
   });
 }
 
-test("a replacement credential file survives a completion carrying the earlier refresh", async (t) => {
-  const world = await World.open();
-  t.after(() => world.close());
-  await world.releases.put(
-    "current.json",
-    JSON.stringify({
-      ...CLAUDE_CODE_AMD64_RELEASE,
-      harnessLayers: [
-        ...CLAUDE_CODE_AMD64_RELEASE.harnessLayers,
-        {
-          harness: "Codex",
-          harnessVersion: CODEX_VERSION,
-          architecture: "Amd64",
-          layerDigest: "7".repeat(64),
-          manifestDigest: "8".repeat(64),
-          sizeBytes: 65536,
-        },
-      ],
-    }),
-  );
-  await world.tick(RELEASE_CACHE_MS + 1);
-  const host = await world.online(world.owner, "host-1");
-  const defaults = await defaultPersona(world);
-  const credential = (value: string): Secret => ({
-    kind: "CredentialFile",
-    name: "CODEX_AUTH_JSON",
-    provider: "OpenAi",
-    expiresAt: "2027-01-01T00:00:00.000Z",
-    value,
-  });
-  const held = await secretSet(world, "Codex", [credential('{"revision":"before"}')]);
-  const created = await request(world, "POST", "/v1/personas", {
-    name: "Codex",
-    harness: "Codex",
-    secretSetId: held,
-    secretSetIds: [held, defaults.secretSetId],
-    connectorIds: [],
-  });
-  const { personaId } = PersonaSchema.parse(await accepted(created));
-  const started = await request(world, "POST", "/v1/sessions", start(personaId, "gpt-5.6-sol"));
-  const { session } = StartedSessionSchema.parse(await accepted(started));
-  const first = await host.next("TurnOffer");
-  await host.claims(first);
-  assert.equal(first.credential.credentialFile?.value, '{"revision":"before"}');
+for (const writer of ["this Worker", "an older Worker"]) {
+  test(`a replacement credential file written by ${writer} survives a completion carrying the earlier refresh`, async (t) => {
+    const world = await World.open();
+    t.after(() => world.close());
+    await world.releases.put(
+      "current.json",
+      JSON.stringify({
+        ...CLAUDE_CODE_AMD64_RELEASE,
+        harnessLayers: [
+          ...CLAUDE_CODE_AMD64_RELEASE.harnessLayers,
+          {
+            harness: "Codex",
+            harnessVersion: CODEX_VERSION,
+            architecture: "Amd64",
+            layerDigest: "7".repeat(64),
+            manifestDigest: "8".repeat(64),
+            sizeBytes: 65536,
+          },
+        ],
+      }),
+    );
+    await world.tick(RELEASE_CACHE_MS + 1);
+    const host = await world.online(world.owner, "host-1");
+    const defaults = await defaultPersona(world);
+    const credential = (value: string): Secret => ({
+      kind: "CredentialFile",
+      name: "CODEX_AUTH_JSON",
+      provider: "OpenAi",
+      expiresAt: "2027-01-01T00:00:00.000Z",
+      value,
+    });
+    const held = await secretSet(world, "Codex", [credential('{"revision":"before"}')]);
+    const created = await request(world, "POST", "/v1/personas", {
+      name: "Codex",
+      harness: "Codex",
+      secretSetId: held,
+      secretSetIds: [held, defaults.secretSetId],
+      connectorIds: [],
+    });
+    const { personaId } = PersonaSchema.parse(await accepted(created));
+    const started = await request(world, "POST", "/v1/sessions", start(personaId, "gpt-5.6-sol"));
+    const { session } = StartedSessionSchema.parse(await accepted(started));
+    const first = await host.next("TurnOffer");
+    await host.claims(first);
+    assert.equal(first.credential.credentialFile?.value, '{"revision":"before"}');
 
-  const path = `/v1/secret-sets/${held}/members`;
-  const changed = await request(world, "PUT", path, credential('{"revision":"replacement"}'));
-  await accepted(changed);
-  await host.says({
-    type: "TurnComplete",
-    turnId: first.turnId,
-    lastLineSeq: 0,
-    completedAt: new Date().toISOString(),
-    credentialFile: '{"revision":"stale refresh"}',
-  });
+    const path = `/v1/secret-sets/${held}/members`;
+    const changed = await request(world, "PUT", path, credential('{"revision":"replacement"}'));
+    await accepted(changed);
+    if (writer === "an older Worker") {
+      world.tenantSql().exec(
+        `UPDATE secret_values SET
+          revision = (SELECT member_revision FROM credential_handover_holders),
+          updated_at = (SELECT member_updated_at + 1 FROM credential_handover_holders)
+        WHERE name = 'CODEX_AUTH_JSON'`,
+      );
+    }
+    await host.says({
+      type: "TurnComplete",
+      turnId: first.turnId,
+      lastLineSeq: 0,
+      completedAt: new Date().toISOString(),
+      credentialFile: '{"revision":"stale refresh"}',
+    });
 
-  await world.sendTurn(session.sessionId, "read the held credential again");
-  const second = await host.next("TurnOffer");
-  assert.equal(second.credential.secretSetId, held);
-  assert.equal(second.credential.credentialFile?.value, '{"revision":"replacement"}');
-});
+    await world.sendTurn(session.sessionId, "read the held credential again");
+    const second = await host.next("TurnOffer");
+    assert.equal(second.credential.secretSetId, held);
+    assert.equal(second.credential.credentialFile?.value, '{"revision":"replacement"}');
+  });
+}
 
 test("two member writes in the same millisecond leave the set and its members updated at that time", async (t) => {
   const world = await World.open();
