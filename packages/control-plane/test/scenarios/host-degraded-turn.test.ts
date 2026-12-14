@@ -127,3 +127,44 @@ test("a Deteriorated host gets no offer and its warm turn waits until the Health
   assert.equal(offer.turnId, waiting.turnId);
   assert.equal(offer.boxId, first.boxId);
 });
+
+test("heartbeats from a Deteriorated host never commit its warm turn, and the Healthy heartbeat places it", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1");
+  host.quiet();
+  const { sessionId } = await world.startSession({ prompt: "start the box", tags: [], boxRetention: "Warm" });
+  const first = host.takeOffer();
+  await host.claims(first);
+  await host.finishes(first);
+  const heartbeat = (health: string) => ({
+    type: "Heartbeat",
+    sentAt: new Date(Date.now()).toISOString(),
+    usage: DEFAULT_USAGE,
+    ...host.holding(),
+    ack: host.carried().received,
+    telemetry: { instruments: [], samples: [], turns: [] },
+    health,
+  });
+  host.raw(heartbeat("Deteriorated"));
+  await world.settle();
+  const waiting = await world.sendTurn(sessionId, "use the warm box");
+  const before = await world.session(sessionId);
+
+  for (let beat = 0; beat < 3; beat++) {
+    await world.tick(1_000);
+    host.raw(heartbeat("Deteriorated"));
+    await world.settle();
+  }
+
+  const after = await world.session(sessionId);
+  assert.equal(after.state, "Idle");
+  assert.equal(after.updatedAt, before.updatedAt);
+  assert.equal(host.received("TurnOffer").length, 0);
+  host.raw(heartbeat("Healthy"));
+  await world.settle();
+  const offer = host.takeOffer();
+  assert.equal(offer.turnId, waiting.turnId);
+  await host.claims(offer);
+  assert.equal((await world.turn(waiting.turnId)).state, "Running");
+});
