@@ -15,7 +15,6 @@ import {
   SecretSetSchema,
 } from "@tumpel/schemas";
 import { CLAUDE_CODE_VERSION } from "../../src/harness-catalog.ts";
-import type { TenantRequest } from "../../src/tenant-api.ts";
 import { CLAUDE_CODE_AMD64_RELEASE } from "../release-fixture.ts";
 import { request } from "./harness/server.ts";
 import { World } from "./harness/world.ts";
@@ -725,22 +724,8 @@ test("a crew created while an apply waits keeps its picker and aborts the arbite
     picker: { kind: "Arbiter", arbiterName: "judge" },
   };
   await apply({ ...FIXTURE, arbiters: [arbiter], crews: [] }, local, SECRET);
-  const { Tenant } = (await import(new URL("../../src/tenant.ts", import.meta.url).href)) as {
-    Tenant: { prototype: Record<string, unknown> };
-  };
-  const inherited = Tenant.prototype.applyConfig as (...args: unknown[]) => Promise<unknown>;
-  let delay = true;
-  let applyWaiting = false;
-  Tenant.prototype.applyConfig = async function (this: unknown, ...args: unknown[]) {
-    if (!delay) return inherited.apply(this, args);
-    delay = false;
-    applyWaiting = true;
-    await new Promise((resolve) => setTimeout(resolve, SLOW_APPLY_MS));
-    return inherited.apply(this, args);
-  };
-  t.after(() => {
-    Tenant.prototype.applyConfig = inherited;
-  });
+  const held = world.holdTenantCall("applyConfig");
+  t.after(() => held.release());
   const applying = request(`${world.origin}/v1/tenant-config/apply`, {
     method: "POST",
     headers: { "content-type": "application/json", ...bearer },
@@ -751,9 +736,19 @@ test("a crew created while an apply waits keeps its picker and aborts the arbite
       expiryValues: [],
     }),
   });
-  await turned(() => applyWaiting, "the arbiter delete reaching the tenant");
-  await apply({ ...FIXTURE, arbiters: [arbiter], crews: [crew] }, local, SECRET);
-  await world.tick(SLOW_APPLY_MS);
+  await held.reached;
+  const created = await request(`${world.origin}/v1/tenant-config/apply`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...bearer },
+    body: JSON.stringify({
+      config: { ...FIXTURE, arbiters: [arbiter], crews: [crew] },
+      files: files(local).inline,
+      secretValues: [{ env: "TUMPEL_E2E_ANTHROPIC_KEY", value: SECRET }],
+      expiryValues: [],
+    }),
+  });
+  assert.equal(created.status, 200, await created.text());
+  held.release();
   const refused = await applying;
   assert.equal(refused.status, 409, await refused.clone().text());
   const problem = ProblemSchema.parse(await refused.json());
@@ -783,27 +778,8 @@ test("a concurrent apply cannot mix a new crew with an older persona read", asyn
     picker: { kind: "Foreman" },
   };
   const config = { ...FIXTURE, personas: [...FIXTURE.personas, raced] };
-  const { Tenant } = (await import(new URL("../../src/tenant.ts", import.meta.url).href)) as {
-    Tenant: { prototype: Record<string, unknown> };
-  };
-  const inherited = Tenant.prototype.handle as (this: unknown, request: TenantRequest) => Promise<unknown>;
-  let hold = true;
-  let reading = false;
-  const blocked = Promise.withResolvers<void>();
-  Tenant.prototype.handle = async function (this: unknown, request: TenantRequest): Promise<unknown> {
-    if (!hold || (request.operation !== "listPersonas" && request.operation !== "listConfigResources")) {
-      return inherited.call(this, request);
-    }
-    hold = false;
-    const response = await inherited.call(this, request);
-    reading = true;
-    await blocked.promise;
-    return response;
-  };
-  t.after(() => {
-    blocked.resolve();
-    Tenant.prototype.handle = inherited;
-  });
+  const held = world.holdTenantCall("listConnectors");
+  t.after(() => held.release());
   const applying = request(`${world.origin}/v1/tenant-config/apply`, {
     method: "POST",
     headers: { "content-type": "application/json", ...bearer },
@@ -814,9 +790,19 @@ test("a concurrent apply cannot mix a new crew with an older persona read", asyn
       expiryValues: [],
     }),
   });
-  await turned(() => reading, "the first apply reading its tenant resources");
-  await apply({ ...config, crews: [crew] }, local, SECRET);
-  blocked.resolve();
+  await held.reached;
+  const created = await request(`${world.origin}/v1/tenant-config/apply`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...bearer },
+    body: JSON.stringify({
+      config: { ...config, crews: [crew] },
+      files: files(local).inline,
+      secretValues: [{ env: "TUMPEL_E2E_ANTHROPIC_KEY", value: SECRET }],
+      expiryValues: [],
+    }),
+  });
+  assert.equal(created.status, 200, await created.text());
+  held.release();
   const applied = await applying;
   assert.equal(applied.status, 409, await applied.clone().text());
   assert.equal(ProblemSchema.parse(await applied.json()).code, "Conflict");
