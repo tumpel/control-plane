@@ -36,6 +36,12 @@ const RULING_INSTRUMENTS: z.infer<typeof MetricBatchSchema>["instruments"] = [
   { metric: "arbiter.ruling.cost", unit: "uUSD", kind: "Sample", description: "What the provider billed for a ruling" },
   { metric: "arbiter.ruling.tokens", unit: "{token}", kind: "Sample", description: "The tokens a ruling used" },
   { metric: "arbiter.ruling.failed", unit: "1", kind: "Sample", description: "A ruling that failed, by reason" },
+  {
+    metric: "arbiter.ruling.outcome",
+    unit: "1",
+    kind: "Sample",
+    description: "An outcome recorded on a ruling, by verdict and result",
+  },
 ];
 
 const notFound = (arbiterId: string): Response =>
@@ -108,7 +114,7 @@ const update = async (request: Request, env: Env, caller: Caller, arbiterId: str
   return refused(written, "arbiters.update", arbiterId, body.value);
 };
 
-const recordPoints = async (env: Env, tenantId: string, samples: SamplePoint[]): Promise<void> => {
+export const recordPoints = async (env: Env, tenantId: string, samples: SamplePoint[]): Promise<void> => {
   await env.TENANT_METRICS.getByName(tenantId)
     .recordBuiltIn({ instruments: RULING_INSTRUMENTS, samples, turns: [] })
     .catch((error: unknown) => {
@@ -212,6 +218,7 @@ const rule = async (request: Request, env: Env, caller: Caller, arbiterId: strin
     ruling: {
       ...metadata,
       principalId,
+      arbiterModel: arbiter.model,
       document: {
         key: documentKey,
         digest: await sha256Hex(document),

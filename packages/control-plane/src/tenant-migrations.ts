@@ -138,6 +138,7 @@ import tenant0131 from "../migrations/tenant/0131_crews.sql";
 import tenant0132 from "../migrations/tenant/0132_arbiters.sql";
 import tenant0133 from "../migrations/tenant/0133_crew_arbiters.sql";
 import tenant0134 from "../migrations/tenant/0134_rulings.sql";
+import tenant0135 from "../migrations/tenant/0135_ruling_outcomes.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -281,4 +282,5 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0132_arbiters", sql: tenant0132 },
   { name: "0133_crew_arbiters", sql: tenant0133 },
   { name: "0134_rulings", sql: tenant0134 },
+  { name: "0135_ruling_outcomes", sql: tenant0135 },
 ];

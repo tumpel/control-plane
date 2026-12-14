@@ -592,11 +592,44 @@ export const recallWebhooks = sqliteTable("recall_webhooks", {
   cursor: integer("cursor").notNull(),
 });
 
+export const rulingArbiterModels = sqliteTable("ruling_arbiter_models", {
+  rulingId: text("ruling_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => rulings.rulingId, { onDelete: "cascade" }),
+  model: text("model").notNull(),
+});
+
 export const rulingCosts = sqliteTable("ruling_costs", {
   rulingId: text("ruling_id")
     .primaryKey()
     .references((): AnySQLiteColumn => rulings.rulingId, { onDelete: "cascade" }),
   costMicroUsd: integer("cost_micro_usd").notNull(),
+});
+
+export const rulingOutcomeTurnCallers = sqliteTable("ruling_outcome_turn_callers", {
+  rulingId: text("ruling_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => rulingOutcomes.rulingId, { onDelete: "cascade" }),
+  sessionId: text("session_id").notNull(),
+  turnId: text("turn_id").notNull(),
+});
+
+export const rulingOutcomes = sqliteTable("ruling_outcomes", {
+  rulingId: text("ruling_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => rulings.rulingId, { onDelete: "cascade" }),
+  verdict: text("verdict").notNull(),
+  result: text("result").notNull(),
+  note: text("note").notNull(),
+  recordedByPrincipalId: text("recorded_by_principal_id").notNull(),
+  recordedAt: integer("recorded_at").notNull(),
+});
+
+export const rulingOverrules = sqliteTable("ruling_overrules", {
+  rulingId: text("ruling_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => rulingOutcomes.rulingId, { onDelete: "cascade" }),
+  chosenKey: text("chosen_key").notNull(),
 });
 
 export const rulingTurnCallers = sqliteTable("ruling_turn_callers", {
