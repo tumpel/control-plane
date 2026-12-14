@@ -216,6 +216,13 @@ after(async () => {
 });
 
 test("every MCP tool answers what its REST operation answers, and no secret value crosses MCP", async () => {
+  const { instructions } = (await mcp("initialize", {})) as { instructions: string };
+  assert.ok(
+    instructions.includes(
+      "The turn token cannot create gists: publish reports as committed repository files or as issue or pull request comments.",
+    ),
+  );
+
   const listed = (await mcp("tools/list", {})) as {
     tools: { name: string; description: string; inputSchema: { properties: Record<string, unknown> } }[];
   };
