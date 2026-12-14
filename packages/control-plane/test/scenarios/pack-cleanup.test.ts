@@ -16,9 +16,8 @@ import {
   tree,
   uploadsChunks,
 } from "./harness/snapshot-chunks.ts";
-import { COLD_CHILD_BUDGET_MS, type Host, UNMETERED, World } from "./harness/world.ts";
+import { cleanupStepsWork, type Host, UNMETERED, World } from "./harness/world.ts";
 
-const BUDGET_MS = 30;
 const MINUTE_MS = 60_000;
 
 const RestoreDownloadsSchema = z.object({
@@ -81,12 +80,6 @@ const cleanupSteps = async (world: World): Promise<number> => {
   return steps;
 };
 
-const timedCleanupSteps = async (world: World): Promise<number[]> => {
-  const steps: number[] = [];
-  for (let ms = await world.alarmStepMs(); ms !== null; ms = await world.alarmStepMs()) steps.push(ms);
-  return steps;
-};
-
 test("a cleanup run after a release deletes an orphan pack older than an hour, keeps a younger one and every live pack, and survives a restart between steps", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
@@ -107,10 +100,17 @@ test("a cleanup run after a release deletes an orphan pack older than an hour, k
   await world.tick(10 * MINUTE_MS);
   assert.ok(await world.alarmStep(), "the release starts a run after 10 minutes");
   await world.restartTenant();
-  const steps = await timedCleanupSteps(world);
+  const steps = await cleanupStepsWork(t, world);
 
-  assert.ok(steps.length > 0, "the restarted tenant runs a fresh run to its end");
-  assert.ok(Math.max(...steps) <= BUDGET_MS, `every step stays within ${BUDGET_MS} ms: ${steps.join(", ")}`);
+  assert.deepEqual(
+    steps,
+    [
+      { calls: {}, rows: 1 },
+      { calls: { get: 1 }, rows: 0 },
+      { calls: { list: 1, delete: 1 }, rows: 1 },
+    ],
+    "the restarted tenant runs a fresh run to its end",
+  );
   assert.equal(await world.store.head(old), null, "the orphan older than an hour goes");
   assert.notEqual(await world.store.head(young), null, "the orphan 30 minutes old stays");
   for (const packDigest of new Set(liveChunks.map((chunk) => chunk.packDigest))) {
@@ -616,7 +616,7 @@ for (const action of ["rewrite", "reuse"]) {
 }
 
 for (const packsPerList of [30, 1]) {
-  test(`1400 archives in 10 minutes start one run over 1400 live snapshots of ${packsPerList} packs each, each step within the budget on a restarted tenant`, {
+  test(`1400 archives in 10 minutes start one run over 1400 live snapshots of ${packsPerList} packs each, no step over a row per live snapshot or 100 GETs on a restarted tenant`, {
     timeout: 600_000,
   }, async (t) => {
     const world = await World.open({ limits: UNMETERED });
@@ -650,54 +650,26 @@ for (const packsPerList of [30, 1]) {
     await world.tick(firstAt + 10 * MINUTE_MS - Date.now());
     await world.store.put(`${TENANT_ID}/live-packs.json`, "{}");
     await world.restartTenant();
-    const seeded = await world.seeded();
     const get = world.store.get.bind(world.store);
     const read: string[] = [];
     t.mock.method(world.store, "get", (key: string, options?: Parameters<typeof get>[1]) => {
       read.push(key);
       return get(key, options);
     });
-    const list = world.store.list.bind(world.store);
-    const sweeps: number[] = [];
-    let steps = 0;
-    t.mock.method(world.store, "list", (options?: Parameters<typeof list>[0]) => {
-      sweeps.push(steps + 1);
-      return list(options);
-    });
-    while (await world.alarmStep()) steps += 1;
+    const steps = await cleanupStepsWork(t, world);
     assert.ok(!read.includes(`${TENANT_ID}/live-packs.json`), "no cleanup step reads the live pack names");
-    assert.ok(steps > 1, "one run of several steps");
-
-    const [firstSweep] = sweeps;
-    assert.ok(firstSweep !== undefined, "the run reaches its sweep");
-    const timed = {
-      start: 1,
-      firstMark: 2,
-      lastMark: firstSweep - 1,
-      firstSweep,
-      latePage: steps - 5,
-      lastPage: steps,
-    };
-    for (const [name, step] of Object.entries(timed)) {
-      assert.ok(
-        Number.isInteger(step) && step >= 1 && step <= steps,
-        `the ${name}, step ${step}, is a step of the run`,
-      );
-    }
-    const measured = new Map(
-      [...new Set(Object.values(timed))].map((step) => [step, world.childCleanupStepMs(seeded, step)]),
+    assert.ok(steps.length > 1, "one run of several steps");
+    const most = Object.fromEntries(
+      ["get", "head", "put", "delete", "list"].map((operation) => [
+        operation,
+        Math.max(...steps.map(({ calls }) => calls[operation] ?? 0)),
+      ]),
     );
-    const cold = Object.entries(timed).map(([name, step]) => ({ name, step, ms: measured.get(step) ?? null }));
-    console.log(
-      `${packsPerList} packs a list: ${steps} steps, cold ${cold.map(({ name, step, ms }) => `${name} ${step}: ${ms?.toFixed(2)} ms`).join(", ")}`,
+    assert.deepEqual(
+      { rows: Math.max(...steps.map(({ rows }) => rows)), ...most },
+      { rows: 1401, get: 100, head: 0, put: 0, delete: 1, list: 1 },
+      "no step reads more than a row per live snapshot, 100 GETs, one LIST and one DELETE",
     );
-    for (const { name, step, ms } of cold) {
-      assert.ok(ms !== null, `the child measured step ${step}, the ${name}`);
-      assert.ok(
-        ms <= COLD_CHILD_BUDGET_MS,
-        `step ${step}, the ${name}, took ${ms.toFixed(2)} ms cold, over ${COLD_CHILD_BUDGET_MS} ms`,
-      );
-    }
     assert.equal(await world.tenantStorage(TENANT_ID).getAlarm(), null, "the archives fold into that one run");
     for (const key of orphans) assert.equal(await world.store.head(key), null, "every old orphan goes");
     assert.notEqual(

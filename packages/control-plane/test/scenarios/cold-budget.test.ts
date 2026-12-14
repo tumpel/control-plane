@@ -4,7 +4,7 @@ import { SessionSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { newId } from "../../src/id.ts";
 import { DIGESTS_PER_PART, sha256, storageKeyOf, storesTree, tree } from "./harness/snapshot-chunks.ts";
-import { TENANT_ID, tracksWork, UNMETERED, World } from "./harness/world.ts";
+import { cleanupStepsWork, TENANT_ID, tracksWork, UNMETERED, World } from "./harness/world.ts";
 
 test("a cold session list page of 50 on a tenant of 1400 sessions reads 50 rows and returns each session's last turn image and prebuild layer", {
   timeout: 900_000,
@@ -144,14 +144,7 @@ test("a cleanup run beside 20 open uploads, one naming 16384 packs, reads each d
   await world.call("archiveSession", { tenantId: TENANT_ID, sessionId: archived, now: Date.now() });
   await world.tick(10 * 60_000);
   await world.restartTenant();
-  const steps: { calls: Record<string, number>; rows: number }[] = [];
-  for (;;) {
-    const work = tracksWork(t, world);
-    const fired = await world.alarmStep();
-    const step = work();
-    if (!fired) break;
-    steps.push(step);
-  }
+  const steps = await cleanupStepsWork(t, world);
   assert.deepEqual(
     steps,
     [

@@ -14,9 +14,8 @@ import {
   storesTree,
   tree,
 } from "./harness/snapshot-chunks.ts";
-import { TENANT_ID, UNMETERED, World } from "./harness/world.ts";
+import { TENANT_ID, tracksWork, UNMETERED, World } from "./harness/world.ts";
 
-const BUDGET_MS = 30;
 const RESTORED_CHUNKS = 200_000;
 
 const RestoreReplySchema = z.object({
@@ -26,7 +25,7 @@ const RestoreReplySchema = z.object({
   }),
 });
 
-test("a host of the tenant gets the restore URLs of a 200000-chunk snapshot with no offered turn or open window, each part within the budget on a restarted tenant", {
+test("a host of the tenant gets the restore URLs of a 200000-chunk snapshot with no offered turn or open window, each part with one HEAD and no row read on a restarted tenant", {
   timeout: 900_000,
 }, async (t) => {
   const world = await World.open({ limits: UNMETERED });
@@ -45,15 +44,16 @@ test("a host of the tenant gets the restore URLs of a 200000-chunk snapshot with
   await world.restartTenant();
 
   const asked = [[root], ...parts(chunks)];
-  const spent: number[] = [];
+  const spent: { calls: Record<string, number>; rows: number }[] = [];
   for (const [at, part] of asked.entries()) {
     const input = {
       tenantId: TENANT_ID,
       hostId: host.hostId,
       message: { type: "RestoreChunks", turnId: offer.turnId, part: at + 1, chunks: part },
     };
-    const { result, ms } = await world.computeMs("hostMessage", input);
-    spent.push(ms);
+    const work = tracksWork(t, world);
+    const result = await world.call("hostMessage", input);
+    spent.push(work());
     const { reply } = RestoreReplySchema.parse(result);
     const packs = [...new Set(part.map((chunk) => chunk.packDigest))].filter((packDigest) => packDigest !== lost);
     assert.deepEqual(
@@ -63,12 +63,14 @@ test("a host of the tenant gets the restore URLs of a 200000-chunk snapshot with
     );
     for (const pack of reply.packs) assert.match(pack.url, new RegExp(`/packs/${pack.packDigest}`));
   }
-  console.log(`first part ${spent[0]?.toFixed(2)} ms, slowest ${Math.max(...spent).toFixed(2)} ms`);
-  const over = spent.flatMap((ms, at) => (ms > BUDGET_MS ? [`part ${at + 1}: ${ms.toFixed(2)} ms`] : []));
-  assert.deepEqual(over, [], `RestoreChunks parts over ${BUDGET_MS} ms of compute`);
+  assert.deepEqual(
+    spent,
+    asked.map(() => ({ calls: { head: 1 }, rows: 0 })),
+    "every part makes one HEAD and reads no row",
+  );
 });
 
-test("a chunk ask after a restart stays inside the budget, whatever the size of the previous snapshot", {
+test("a chunk ask after a restart reads two rows and no stored object, whatever the size of the previous snapshot", {
   timeout: 900_000,
 }, async (t) => {
   const world = await World.open({ limits: UNMETERED });
@@ -89,7 +91,8 @@ test("a chunk ask after a restart stays inside the budget, whatever the size of 
   const request = z.object({ snapshotId: z.string() }).parse(host.received("SnapshotRequest").at(-1));
 
   await world.restartTenant();
-  const { result, ms } = await world.computeMs("hostMessage", {
+  const work = tracksWork(t, world);
+  const result = await world.call("hostMessage", {
     tenantId: TENANT_ID,
     hostId: host.hostId,
     message: {
@@ -99,14 +102,13 @@ test("a chunk ask after a restart stays inside the budget, whatever the size of 
       digests: chunks.slice(0, DIGESTS_PER_PART).map((chunk) => chunk.digest),
     },
   });
-  console.log(`${ms.toFixed(2)} ms for the first chunk ask after a restart`);
+  assert.deepEqual(work(), { calls: {}, rows: 2 }, "the ask reads two rows and no stored object");
   assert.deepEqual(z.object({ reply: z.unknown() }).parse(result).reply, {
     type: "SnapshotChunksHeld",
     snapshotId: request.snapshotId,
     part: 1,
     held: [],
   });
-  assert.ok(ms <= BUDGET_MS, `the first chunk ask after a restart took ${ms.toFixed(2)} ms`);
 });
 
 const MIB = 1_048_576;
@@ -131,7 +133,7 @@ const streamChunks = (count: number): Placement[] =>
   }));
 
 for (const entries of [2_098, 32_768, 65_536]) {
-  test(`a chunk check of 100 digests over a ${entries}-entry .idx gets its 60 held placements from one GET within the budget on a restarted tenant`, {
+  test(`a chunk check of 100 digests over a ${entries}-entry .idx gets its 60 held placements from one GET and three rows on a restarted tenant`, {
     timeout: 900_000,
   }, async (t) => {
     const world = await World.open({ limits: UNMETERED });
@@ -166,11 +168,9 @@ for (const entries of [2_098, 32_768, 65_536]) {
         digests: asked.map((chunk) => chunk.digest),
       },
     };
-    const gets = world.store.gets;
-    const { result, ms: cpu } = await world.computeMs("hostMessage", input);
-    assert.equal(world.store.gets - gets, 1, "one GET of the whole .idx");
-    console.log(`${entries} entries: ${cpu.toFixed(2)} ms CPU, cold`);
-    assert.ok(cpu <= BUDGET_MS, `the first chunk check after a restart took ${cpu.toFixed(2)} ms`);
+    const work = tracksWork(t, world);
+    const result = await world.call("hostMessage", input);
+    assert.deepEqual(work(), { calls: { get: 1 }, rows: 3 }, "one GET of the whole .idx and three rows");
     const { reply } = ChunkCheckReplySchema.parse(result);
     assert.deepEqual(reply, { type: "SnapshotChunkCheckHeld", snapshotId: request.snapshotId, check: 1, held });
   });
