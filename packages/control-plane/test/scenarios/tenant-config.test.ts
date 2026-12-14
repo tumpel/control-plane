@@ -713,3 +713,99 @@ test("config apply creates an arbiter and the crew it picks in one apply, and re
     ],
   );
 });
+
+test("a crew created while an apply waits keeps its picker and aborts the arbiter delete", async (t) => {
+  const local = { "reviewer/CLAUDE.md": REVIEWER_MEMORY, "reviewer/settings.json": REVIEWER_SETTINGS };
+  const arbiter = { name: "judge", provider: "OpenRouter", model: "typesafe/jev-1.14", secretSetName: "prod" };
+  const crew = {
+    name: "review",
+    foremanPersonaName: "Reviewer",
+    members: [{ personaName: "Reviewer", model: "claude-test", description: "Reviews" }],
+    picker: { kind: "Arbiter", arbiterName: "judge" },
+  };
+  await apply({ ...FIXTURE, arbiters: [arbiter], crews: [] }, local, SECRET);
+  const held = world.holdTenantCall("applyConfig");
+  t.after(() => held.release());
+  const applying = request(`${world.origin}/v1/tenant-config/apply`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...bearer },
+    body: JSON.stringify({
+      config: { ...FIXTURE, arbiters: [] },
+      files: files(local).inline,
+      secretValues: [],
+      expiryValues: [],
+    }),
+  });
+  await held.reached;
+  const created = await request(`${world.origin}/v1/tenant-config/apply`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...bearer },
+    body: JSON.stringify({
+      config: { ...FIXTURE, arbiters: [arbiter], crews: [crew] },
+      files: files(local).inline,
+      secretValues: [{ env: "TUMPEL_E2E_ANTHROPIC_KEY", value: SECRET }],
+      expiryValues: [],
+    }),
+  });
+  assert.equal(created.status, 200, await created.text());
+  held.release();
+  const refused = await applying;
+  assert.equal(refused.status, 409, await refused.clone().text());
+  const problem = ProblemSchema.parse(await refused.json());
+  assert.match(problem.detail, /crew review/);
+  assert.match(problem.detail, /nothing was changed$/);
+  assert.ok(
+    ArbiterSchema.array()
+      .parse(await getJson("/v1/arbiters"))
+      .some(({ name }) => name === "judge"),
+  );
+  assert.deepEqual(
+    CrewSchema.array()
+      .parse(await getJson("/v1/crews"))
+      .map(({ name }) => name),
+    ["review"],
+  );
+  await apply({ ...FIXTURE, arbiters: [], crews: [] }, local, SECRET);
+});
+
+test("a concurrent apply cannot mix a new crew with an older persona read", async (t) => {
+  const local = { "reviewer/CLAUDE.md": REVIEWER_MEMORY, "reviewer/settings.json": REVIEWER_SETTINGS };
+  const raced = { name: "Raced", harness: "ClaudeCode", secretSetName: "prod", connectorNames: [], files: [] };
+  const crew = {
+    name: "raced",
+    foremanPersonaName: "Reviewer",
+    members: [{ personaName: "Raced", model: "claude-test", description: "Concurrent work" }],
+    picker: { kind: "Foreman" },
+  };
+  const config = { ...FIXTURE, personas: [...FIXTURE.personas, raced] };
+  const held = world.holdTenantCall("listConnectors");
+  t.after(() => held.release());
+  const applying = request(`${world.origin}/v1/tenant-config/apply`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...bearer },
+    body: JSON.stringify({
+      config,
+      files: files(local).inline,
+      secretValues: [],
+      expiryValues: [],
+    }),
+  });
+  await held.reached;
+  const created = await request(`${world.origin}/v1/tenant-config/apply`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...bearer },
+    body: JSON.stringify({
+      config: { ...config, crews: [crew] },
+      files: files(local).inline,
+      secretValues: [{ env: "TUMPEL_E2E_ANTHROPIC_KEY", value: SECRET }],
+      expiryValues: [],
+    }),
+  });
+  assert.equal(created.status, 200, await created.text());
+  held.release();
+  const applied = await applying;
+  assert.equal(applied.status, 409, await applied.clone().text());
+  assert.equal(ProblemSchema.parse(await applied.json()).code, "Conflict");
+  assert.deepEqual(await plan(config, local), []);
+  await apply({ ...FIXTURE, crews: [] }, local, SECRET);
+});

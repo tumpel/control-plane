@@ -285,6 +285,7 @@ const prepared = async (
 };
 const readLive = async (env: Env, tenantId: string, operation: string): Promise<Outcome<Live>> => {
   const api = tenantApi(env.TENANT, tenantId);
+  const resources = await api.call("listConfigResources", { tenantId });
   const { read: secretSets } = await api.call("listSecretSets", { tenantId });
   if (secretSets.kind === "Unreadable") {
     return { ok: false, response: problem(409, unreadableSecretSet(operation, secretSets)) };
@@ -294,7 +295,7 @@ const readLive = async (env: Env, tenantId: string, operation: string): Promise<
   return {
     ok: true,
     value: {
-      personas: (await api.call("listPersonas", { tenantId })).personas,
+      personas: resources.personas,
       connectors: (await api.call("listConnectors", { tenantId, now: Date.now() })).connectors.map(
         ({ connectorId, name }) => ({
           connectorId,
@@ -306,8 +307,8 @@ const readLive = async (env: Env, tenantId: string, operation: string): Promise<
       hosts: await listHostRecords(env, tenantId),
       sessions: sessions.value,
       triggers: (await api.call("listTriggers", { tenantId })).triggers,
-      arbiters: (await api.call("listArbiters", { tenantId })).arbiters,
-      crews: (await api.call("listCrews", { tenantId })).crews,
+      arbiters: resources.arbiters,
+      crews: resources.crews,
     },
   };
 };
@@ -372,6 +373,14 @@ const refusedPlan = (planned: Extract<Planned, { ok: false }>, action: "Plan" | 
 const committed = (applied: ConfigApplied): Response | null => {
   if (applied.kind === "Applied") return null;
   if (applied.kind === "PersonaRefused") return configPersonaConflict(applied.detail, applied.reason);
+  if (applied.kind === "InCrew") {
+    return problem(409, {
+      code: "Conflict",
+      title: "Arbiter in use",
+      detail: `${OPERATION} would delete arbiter ${applied.arbiterId}, which crew ${applied.crews.join(", ")} picks; nothing was changed`,
+      fix: "Give those crews another picker or delete them, then apply again",
+    });
+  }
   if (applied.kind === "ArbiterInUse") {
     return problem(409, {
       code: "Conflict",

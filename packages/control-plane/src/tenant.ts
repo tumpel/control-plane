@@ -626,6 +626,11 @@ export class Tenant extends TenantArbiters {
     getRuling: ({ tenantId, rulingId }) => ({ found: this.getRuling(tenantId, rulingId) }),
     recordRulingOutcome: (input) => ({ recorded: this.recordRulingOutcome(input) }),
     listPersonas: ({ tenantId }) => ({ personas: this.listPersonas(tenantId) }),
+    listConfigResources: ({ tenantId }) => ({
+      personas: this.listPersonas(tenantId),
+      arbiters: this.listArbiters(tenantId),
+      crews: this.listCrews(tenantId),
+    }),
     getPersona: ({ tenantId, personaId }) => ({ persona: this.getPersona(tenantId, personaId) }),
     readPersonaSecretKeys: (input) => ({ read: this.#readPersonaSecretKeys(input) }),
     readSecretSetKeys: ({ secretSetIds }) => ({ read: this.#readSecretSetKeys(secretSetIds) }),
@@ -1766,6 +1771,14 @@ export class Tenant extends TenantArbiters {
     }
     const deleted = this.deletedDuringApply(tenantId, writes);
     if (deleted !== null) return { kind: "Deleted", resource: deleted };
+    const changedCrews = new Set(
+      writes.flatMap((write) => (write.kind === "UpdateCrew" || write.kind === "DeleteCrew" ? [write.crewId] : [])),
+    );
+    for (const write of writes) {
+      if (write.kind !== "DeleteArbiter") continue;
+      const crews = this.crewsNaming(write.arbiterId, changedCrews);
+      if (crews.length > 0) return { kind: "InCrew", arbiterId: write.arbiterId, crews };
+    }
     const moved = new Set(
       writes.flatMap((write) =>
         write.kind === "UpdateArbiter" || write.kind === "DeleteArbiter" ? [write.arbiterId] : [],

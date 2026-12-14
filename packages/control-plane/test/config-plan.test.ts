@@ -738,6 +738,57 @@ test("crews plan by name: create, keep, update, delete, and stay when left out, 
   );
 });
 
+test("crew pickers use post-apply arbiters, and crew writes precede arbiter deletes", () => {
+  const judge = { name: "judge", provider: "OpenRouter" as const, model: "typesafe/jev-1.14", secretSetName: "prod" };
+  const crew = {
+    name: "web",
+    foremanPersonaName: "Default",
+    members: [{ personaName: "Default", model: "claude-test", description: "Small UI fixes" }],
+    picker: { kind: "Arbiter" as const, arbiterName: "judge" },
+  };
+  const heldArbiter = {
+    arbiterId: "a1",
+    tenantId: "t1",
+    name: "judge",
+    provider: "OpenRouter" as const,
+    model: "typesafe/jev-1.14",
+    secretSetId: "s1",
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const heldCrew = {
+    crewId: "c1",
+    tenantId: "t1",
+    name: "web",
+    foremanPersonaId: "p1",
+    members: [{ personaId: "p1", model: "claude-test", description: "Small UI fixes" }],
+    picker: { kind: "Arbiter" as const, arbiterId: "a1" },
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  assert.deepEqual(
+    planOf(desired(config({ arbiters: [judge], crews: [crew] })), steady()),
+    steps({ kind: "CreateArbiter", arbiter: judge }, { kind: "CreateCrew", crew }),
+  );
+  const live = steady({ arbiters: [heldArbiter], crews: [heldCrew] });
+  assert.deepEqual(
+    planOf(desired(config({ arbiters: [] })), live),
+    problems(
+      'crew "web" names arbiter "judge", which the config drops; keep the arbiter in the config, or list crews in the config without it',
+    ),
+  );
+  assert.deepEqual(
+    planOf(desired(config({ arbiters: [], crews: [crew] })), live),
+    problems(
+      'crew "web" names arbiter "judge", which your tenant will not hold after this apply; add it to arbiters, or pick with the Foreman',
+    ),
+  );
+  assert.deepEqual(
+    planOf(desired(config({ arbiters: [], crews: [] })), live),
+    steps({ kind: "DeleteCrew", crewId: "c1", name: "web" }, { kind: "DeleteArbiter", arbiterId: "a1", name: "judge" }),
+  );
+});
+
 test("arbiter changes count with every other change against the 5000 changes one apply can make", () => {
   const names = (prefix: string) => Array.from({ length: 1000 }, (_, index) => `${prefix}-${index}`);
   const replacing = (arbiters: number): Planned =>

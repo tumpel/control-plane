@@ -641,9 +641,7 @@ const named = <T>(names: Map<string, T>, id: string, what: string): T => {
   return name;
 };
 
-const configCrewOf = (crew: Crew, live: Live): ConfigCrew => {
-  const personaNames = new Map(live.personas.map((persona) => [persona.personaId, persona.name]));
-  const arbiterNames = new Map(live.arbiters.map((arbiter) => [arbiter.arbiterId, arbiter.name]));
+const configCrewOf = (crew: Crew, personaNames: Map<string, string>, arbiterNames: Map<string, string>): ConfigCrew => {
   return {
     name: crew.name,
     foremanPersonaName: named(personaNames, crew.foremanPersonaId, "persona"),
@@ -662,7 +660,12 @@ const configCrewOf = (crew: Crew, live: Live): ConfigCrew => {
 const planCrews = (config: TenantConfig, live: Live, steps: Step[], problems: string[]): void => {
   const personas = new Set(config.personas.map((persona) => persona.name));
   const arbiters = arbitersAfter(config, live);
-  const held = live.crews.map((crew) => ({ crewId: crew.crewId, crew: configCrewOf(crew, live) }));
+  const personaNames = new Map(live.personas.map((persona) => [persona.personaId, persona.name]));
+  const arbiterNames = new Map(live.arbiters.map((arbiter) => [arbiter.arbiterId, arbiter.name]));
+  const held = live.crews.map((crew) => ({
+    crewId: crew.crewId,
+    crew: configCrewOf(crew, personaNames, arbiterNames),
+  }));
   if (config.crews === undefined) {
     for (const { crew } of held) {
       for (const name of crewPersonaNames(crew).filter((name) => !personas.has(name))) {

@@ -206,14 +206,15 @@ export abstract class TenantCrews extends TenantRecallWebhooks {
       .map(({ name }) => name);
   }
 
-  protected crewsNaming(arbiterId: string): string[] {
+  protected crewsNaming(arbiterId: string, changed: ReadonlySet<string> = new Set()): string[] {
     return durableDb(this.ctx.storage, tenantSchema)
-      .select({ name: crews.name })
+      .select({ crewId: crews.crewId, name: crews.name })
       .from(crewArbiters)
       .innerJoin(crews, eq(crews.crewId, crewArbiters.crewId))
       .where(eq(crewArbiters.arbiterId, arbiterId))
       .orderBy(asc(crews.name))
       .all()
+      .filter(({ crewId }) => !changed.has(crewId))
       .map(({ name }) => name);
   }
 }
