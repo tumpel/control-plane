@@ -245,6 +245,12 @@ const writeOf = async (step: Step, prepare: Prepare): Promise<Outcome<ConfigWrit
     }
     case "DeleteArbiter":
       return { ok: true, value: { kind: "DeleteArbiter", arbiterId: step.arbiterId } };
+    case "CreateCrew":
+      return { ok: true, value: { kind: "CreateCrew", crew: step.crew } };
+    case "UpdateCrew":
+      return { ok: true, value: { kind: "UpdateCrew", crewId: step.crewId, crew: step.crew } };
+    case "DeleteCrew":
+      return { ok: true, value: { kind: "DeleteCrew", crewId: step.crewId } };
   }
 };
 
@@ -301,6 +307,7 @@ const readLive = async (env: Env, tenantId: string, operation: string): Promise<
       sessions: sessions.value,
       triggers: (await api.call("listTriggers", { tenantId })).triggers,
       arbiters: (await api.call("listArbiters", { tenantId })).arbiters,
+      crews: (await api.call("listCrews", { tenantId })).crews,
     },
   };
 };

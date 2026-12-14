@@ -4,6 +4,7 @@ import {
   BoxMemoryLimit,
   type ConfigChangeSchema,
   type ConfigSecretSetSchema,
+  type CrewSchema,
   type EffectiveHarnessVersionSchema,
   PersonaFileLimit,
   type SecretSetSchema,
@@ -30,6 +31,8 @@ type ConfigHost = TenantConfig["hosts"][number];
 export type ConfigTrigger = NonNullable<TenantConfig["triggers"]>[number];
 type Trigger = z.infer<typeof TriggerSchema>;
 type ConfigArbiter = NonNullable<TenantConfig["arbiters"]>[number];
+export type ConfigCrew = NonNullable<TenantConfig["crews"]>[number];
+type Crew = z.infer<typeof CrewSchema>;
 type Arbiter = z.infer<typeof ArbiterSchema>;
 export type HarnessPinCreate = TenantConfig["harnessPins"][number];
 type ConfigChange = z.infer<typeof ConfigChangeSchema>;
@@ -53,6 +56,7 @@ export interface Live {
   sessions: Session[];
   triggers: Trigger[];
   arbiters: Arbiter[];
+  crews: Crew[];
 }
 
 export interface LocalFile {
@@ -103,7 +107,10 @@ export type Step =
   | { kind: "DeleteTrigger"; triggerId: string; name: string }
   | { kind: "CreateArbiter"; arbiter: ConfigArbiter }
   | { kind: "UpdateArbiter"; arbiterId: string; arbiter: ConfigArbiter }
-  | { kind: "DeleteArbiter"; arbiterId: string; name: string };
+  | { kind: "DeleteArbiter"; arbiterId: string; name: string }
+  | { kind: "CreateCrew"; crew: ConfigCrew }
+  | { kind: "UpdateCrew"; crewId: string; crew: ConfigCrew }
+  | { kind: "DeleteCrew"; crewId: string; name: string };
 
 export const TRIGGER_STEPS: readonly Step["kind"][] = ["CreateTrigger", "UpdateTrigger", "DeleteTrigger"];
 
@@ -155,6 +162,12 @@ const describeTriggerSource = (source: ConfigTrigger["source"]): string => {
   if (source.kind === "GitHub") return `${source.kind} ${source.event}`;
   if (source.when.kind === "Cron") return `Schedule cron ${source.when.expression} (${source.when.timeZone})`;
   return `Schedule at ${source.when.at}`;
+};
+
+const describeCrew = (crew: ConfigCrew): string => {
+  const members = crew.members.map((member) => `${member.personaName} on ${member.model}`).join(", ");
+  const picker = crew.picker.kind === "Arbiter" ? `arbiter ${crew.picker.arbiterName}` : "the foreman";
+  return `with foreman ${crew.foremanPersonaName} and members ${members}, picked by ${picker}`;
 };
 
 export const changeOf = (step: Step): ConfigChange => {
@@ -277,6 +290,27 @@ export const changeOf = (step: Step): ConfigChange => {
         resource: "Arbiter",
         name: step.name,
         description: `delete arbiter ${step.name} (${step.arbiterId})`,
+      };
+    case "CreateCrew":
+      return {
+        action: "Create",
+        resource: "Crew",
+        name: step.crew.name,
+        description: `create crew ${step.crew.name} ${describeCrew(step.crew)}`,
+      };
+    case "UpdateCrew":
+      return {
+        action: "Update",
+        resource: "Crew",
+        name: step.crew.name,
+        description: `update crew ${step.crew.name} (${step.crewId}) ${describeCrew(step.crew)}`,
+      };
+    case "DeleteCrew":
+      return {
+        action: "Delete",
+        resource: "Crew",
+        name: step.name,
+        description: `delete crew ${step.name} (${step.crewId})`,
       };
   }
 };
@@ -577,9 +611,105 @@ const planArbiters = (config: TenantConfig, live: Live, steps: Step[], problems:
       current.secretSetId === setIds.get(arbiter.secretSetName);
     if (!unchanged) steps.push({ kind: "UpdateArbiter", arbiterId: current.arbiterId, arbiter });
   }
-  const wanted = new Set(config.arbiters.map((arbiter) => arbiter.name));
+};
+
+const arbitersAfter = (config: TenantConfig, live: Live): Set<string> =>
+  new Set((config.arbiters ?? live.arbiters).map((arbiter) => arbiter.name));
+
+const planArbiterDeletes = (config: TenantConfig, live: Live, steps: Step[]): void => {
+  if (config.arbiters === undefined) return;
+  const wanted = arbitersAfter(config, live);
   for (const arbiter of live.arbiters.filter((each) => !wanted.has(each.name))) {
     steps.push({ kind: "DeleteArbiter", arbiterId: arbiter.arbiterId, name: arbiter.name });
+  }
+};
+
+const crewPersonaNames = (crew: ConfigCrew): string[] => [
+  ...new Set([crew.foremanPersonaName, ...crew.members.map((member) => member.personaName)]),
+];
+
+const crewShape = (crew: ConfigCrew): string =>
+  JSON.stringify([
+    crew.foremanPersonaName,
+    crew.members.map((member) => [member.personaName, member.model, member.description]),
+    crew.picker.kind === "Arbiter" ? [crew.picker.kind, crew.picker.arbiterName] : [crew.picker.kind],
+  ]);
+
+const named = <T>(names: Map<string, T>, id: string, what: string): T => {
+  const name = names.get(id);
+  if (name === undefined) throw new Error(`a stored crew names ${what} ${id}, which the tenant does not hold`);
+  return name;
+};
+
+const configCrewOf = (crew: Crew, live: Live): ConfigCrew => {
+  const personaNames = new Map(live.personas.map((persona) => [persona.personaId, persona.name]));
+  const arbiterNames = new Map(live.arbiters.map((arbiter) => [arbiter.arbiterId, arbiter.name]));
+  return {
+    name: crew.name,
+    foremanPersonaName: named(personaNames, crew.foremanPersonaId, "persona"),
+    members: crew.members.map(({ personaId, model, description }) => ({
+      personaName: named(personaNames, personaId, "persona"),
+      model,
+      description,
+    })),
+    picker:
+      crew.picker.kind === "Arbiter"
+        ? { kind: "Arbiter", arbiterName: named(arbiterNames, crew.picker.arbiterId, "arbiter") }
+        : { kind: "Foreman" },
+  };
+};
+
+const planCrews = (config: TenantConfig, live: Live, steps: Step[], problems: string[]): void => {
+  const personas = new Set(config.personas.map((persona) => persona.name));
+  const arbiters = arbitersAfter(config, live);
+  const held = live.crews.map((crew) => ({ crewId: crew.crewId, crew: configCrewOf(crew, live) }));
+  if (config.crews === undefined) {
+    for (const { crew } of held) {
+      for (const name of crewPersonaNames(crew).filter((name) => !personas.has(name))) {
+        problems.push(
+          `crew ${JSON.stringify(crew.name)} names persona ${JSON.stringify(name)}, which the config drops; keep the persona in the config, or list crews in the config without it`,
+        );
+      }
+      const { picker } = crew;
+      if (picker.kind === "Arbiter" && !arbiters.has(picker.arbiterName)) {
+        problems.push(
+          `crew ${JSON.stringify(crew.name)} names arbiter ${JSON.stringify(picker.arbiterName)}, which the config drops; keep the arbiter in the config, or list crews in the config without it`,
+        );
+      }
+    }
+    return;
+  }
+  const byName = new Map(held.map((each) => [each.crew.name, each]));
+  for (const crew of config.crews) {
+    const missing = crewPersonaNames(crew).filter((name) => !personas.has(name));
+    for (const name of missing) {
+      problems.push(
+        `crew ${JSON.stringify(crew.name)} names persona ${JSON.stringify(name)}, which the config does not hold; add it to personas or name one that is there`,
+      );
+    }
+    const { picker } = crew;
+    const unknownArbiter = picker.kind === "Arbiter" && !arbiters.has(picker.arbiterName);
+    if (unknownArbiter) {
+      problems.push(
+        `crew ${JSON.stringify(crew.name)} names arbiter ${JSON.stringify(picker.arbiterName)}, which your tenant will not hold after this apply; add it to arbiters, or pick with the Foreman`,
+      );
+    }
+    checkUnique(
+      problems,
+      `in crew ${JSON.stringify(crew.name)} the member`,
+      crew.members.map((member) => `${member.personaName} on ${member.model}`),
+      "list each persona and model pair once",
+    );
+    if (missing.length > 0 || unknownArbiter) continue;
+    const current = byName.get(crew.name);
+    if (current === undefined) steps.push({ kind: "CreateCrew", crew });
+    else if (crewShape(current.crew) !== crewShape(crew)) {
+      steps.push({ kind: "UpdateCrew", crewId: current.crewId, crew });
+    }
+  }
+  const wanted = new Set(config.crews.map((crew) => crew.name));
+  for (const { crewId, crew } of held.filter((each) => !wanted.has(each.crew.name))) {
+    steps.push({ kind: "DeleteCrew", crewId, name: crew.name });
   }
 };
 
@@ -664,6 +794,12 @@ export const planOf = (desired: Desired, live: Live, now: number = Date.now()): 
   );
   checkUnique(
     problems,
+    "the crew",
+    (config.crews ?? []).map((crew) => crew.name),
+    rename,
+  );
+  checkUnique(
+    problems,
     "the host",
     config.hosts.map((host) => host.hostId),
     "list each host once",
@@ -697,8 +833,10 @@ export const planOf = (desired: Desired, live: Live, now: number = Date.now()): 
   const steps: Step[] = [];
   planSecretSets(sets, live.secretSets, rewrite, steps);
   planPersonas(config.personas, bundles, live, steps, problems);
-  planPersonaDeletes(config.personas, live, steps, problems);
   planArbiters(config, live, steps, problems);
+  planCrews(config, live, steps, problems);
+  planPersonaDeletes(config.personas, live, steps, problems);
+  planArbiterDeletes(config, live, steps);
   planSecretSetDeletes(sets, live.secretSets, steps);
   planPins(config.harnessPins, live.pins, steps);
   planHosts(config.hosts, live.hosts, steps, problems);
