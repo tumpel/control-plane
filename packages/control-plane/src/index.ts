@@ -220,6 +220,7 @@ import { admitCaller, limitRefused, type RateLimit, rateLimited } from "./rate-l
 import { handleRecallWebhook, isRecallWebhook } from "./recall-webhooks.ts";
 import { noticeRelease } from "./release-notices.ts";
 import { readRelease } from "./releases";
+import { handleRulings } from "./rulings.ts";
 import {
   keyPrefixMismatch,
   type PersonaSecretFields,
@@ -398,6 +399,7 @@ const TURN_WRITES: readonly (readonly [string, RegExp])[] = [
   ["PUT", /^\/v1\/arbiters\/[^/]+$/],
   ["DELETE", /^\/v1\/arbiters\/[^/]+$/],
   ["POST", /^\/v1\/arbiters\/[^/]+\/rulings$/],
+  ["PUT", /^\/v1\/rulings\/[^/]+\/outcome$/],
   ["POST", /^\/v1\/tenant-config\/plan$/],
   ["POST", /^\/v1\/prebuilds\/preview$/],
 ];
@@ -2120,6 +2122,7 @@ const routeRequest = async (request: Request, url: URL, env: Env): Promise<Respo
     (await handleSubscriptions(request, url, env, deviceCaller)) ??
     (await handlePushSubscriptions(request, url, env, deviceCaller)) ??
     (await handleArbiters(request, url, env, deviceCaller)) ??
+    (await handleRulings(request, url, env, deviceCaller)) ??
     (await handleTriggers(request, url, env, deviceCaller)) ??
     (await handleWebhooks(request, url, env, deviceCaller)) ??
     (await handleCrews(request, url, env, deviceCaller)) ??

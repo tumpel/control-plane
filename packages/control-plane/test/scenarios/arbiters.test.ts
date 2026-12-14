@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
-import { ArbiterSchema, PersonaSchema, ProblemSchema, RulingSchema, SecretSetSchema } from "@tumpel/schemas";
+import {
+  ArbiterSchema,
+  PersonaSchema,
+  ProblemSchema,
+  RulingMetadataSchema,
+  RulingSchema,
+  SecretSetSchema,
+} from "@tumpel/schemas";
 import { World } from "./harness/world.ts";
 import { mcpPersona } from "./signal-fixtures.ts";
 import { claimedForeman, tool } from "./trigger-fixtures.ts";
@@ -435,6 +442,7 @@ test("ruling metrics are reserved: a host cannot declare them, and a full or mis
       { metric: "arbiter.ruling.cost", kind: "Sample" },
       { metric: "arbiter.ruling.failed", kind: "Sample" },
       { metric: "arbiter.ruling.latency", kind: "Sample" },
+      { metric: "arbiter.ruling.outcome", kind: "Sample" },
       { metric: "arbiter.ruling.tokens", kind: "Sample" },
     ],
   );
@@ -466,4 +474,81 @@ test("a metrics store that refuses the points replaces neither the ruling nor th
   assert.equal(failed.status, 502, await failed.clone().text());
   assert.equal(ProblemSchema.parse(await failed.json()).code, "ArbiterProviderFailed");
   assert.deepEqual(pointsOf(world), []);
+});
+
+test("a turn records Overruled with a chosen key and reads it back, a key outside the choices is refused InvalidRequest, and Followed replaces it", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const personaId = await mcpPersona(world);
+  const { session, offer, token } = await claimedForeman(world, host, personaId);
+  const arbiterId = await keyedArbiter(world);
+  stubProvider(t, () => Response.json(RULED));
+  const ruled = await tool(world, token, "tumpel_arbiter_rule", { arbiterId, ...QUESTION });
+  const { rulingId } = RulingSchema.parse(JSON.parse(ruled.text));
+
+  const overruled = await tool(world, token, "tumpel_ruling_record_outcome", {
+    rulingId,
+    verdict: { verdict: "Overruled", chosenKey: "fail" },
+    result: "Succeeded",
+    note: "The typo hid a broken link.",
+  });
+
+  assert.equal(overruled.ok, true, overruled.text);
+  const read = await tool(world, token, "tumpel_ruling_get", { rulingId });
+  const ruling = RulingSchema.parse(JSON.parse(read.text));
+  assert.deepEqual(RulingSchema.parse(JSON.parse(overruled.text)), ruling);
+  assert.deepEqual([ruling.state, ruling.choices, ruling.pick], [QUESTION.state, QUESTION.choices, "pass"]);
+  assert.deepEqual(ruling.outcome, {
+    kind: "Recorded",
+    verdict: { verdict: "Overruled", chosenKey: "fail" },
+    result: "Succeeded",
+    note: "The typo hid a broken link.",
+    recordedBy: { kind: "Turn", sessionId: session.sessionId, turnId: offer.turnId },
+    recordedAt: ruling.outcome.kind === "Recorded" ? ruling.outcome.recordedAt : "",
+  });
+
+  const outside = await world.fetch(
+    world.owner,
+    "PUT",
+    `/v1/rulings/${rulingId}/outcome`,
+    JSON.stringify({ verdict: { verdict: "Overruled", chosenKey: "merge" }, result: "Failed", note: "" }),
+  );
+  assert.equal(outside.status, 400, await outside.clone().text());
+  assert.equal(ProblemSchema.parse(await outside.json()).code, "InvalidRequest");
+
+  const followed = await world.fetch(
+    world.owner,
+    "PUT",
+    `/v1/rulings/${rulingId}/outcome`,
+    JSON.stringify({ verdict: { verdict: "Followed" }, result: "Abandoned", note: "" }),
+  );
+  assert.equal(followed.status, 200, await followed.clone().text());
+  const listed = RulingMetadataSchema.array().parse(
+    JSON.parse((await tool(world, token, "tumpel_ruling_list", { sessionId: session.sessionId })).text),
+  );
+  assert.deepEqual(
+    listed.map(({ rulingId: id, outcome }) =>
+      outcome.kind === "Recorded" ? [id, outcome.verdict, outcome.recordedBy.kind] : [id, outcome.kind],
+    ),
+    [[rulingId, { verdict: "Followed" }, "Person"]],
+  );
+  assert.deepEqual(world.tenantSql().exec("SELECT ruling_id FROM ruling_overrules").toArray(), []);
+  assert.deepEqual(world.tenantSql().exec("SELECT ruling_id FROM ruling_outcome_turn_callers").toArray(), []);
+  const dimensions = [`arbiterId=${arbiterId}`, "callerKind=Turn", "model=typesafe/jev-1.14", "provider=OpenRouter"];
+  assert.deepEqual(
+    pointsOf(world).filter(({ metric }) => metric === "arbiter.ruling.outcome"),
+    [
+      {
+        metric: "arbiter.ruling.outcome",
+        dimensions: [...dimensions, "result=Succeeded", "verdict=Overruled"].sort(),
+        value: 1,
+      },
+      {
+        metric: "arbiter.ruling.outcome",
+        dimensions: [...dimensions, "result=Abandoned", "verdict=Followed"].sort(),
+        value: 1,
+      },
+    ],
+  );
 });
