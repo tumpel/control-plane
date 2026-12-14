@@ -55,7 +55,7 @@ test("an unacked offer is resent with the secret set used to build each grant", 
       now: Date.now(),
     }),
   );
-  assert.ok(patched.written.ok);
+  assert.ok("ok" in patched.written && patched.written.ok);
 
   const back = await world.reconnect(host, { carried: { ...carried, received: carried.received - 1 } });
   back.quiet();
