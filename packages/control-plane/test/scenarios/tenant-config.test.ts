@@ -4,6 +4,7 @@ import { after, before, test } from "node:test";
 import {
   ArbiterSchema,
   ConfigPlanSchema,
+  CrewSchema,
   EffectiveHarnessVersionSchema,
   EnrolledHostSchema,
   HostSchema,
@@ -607,4 +608,108 @@ test("config apply creates an arbiter on a set the same apply creates, then dele
     ["Delete", "SecretSet", "judges"],
   ]);
   assert.deepEqual(await getJson("/v1/arbiters"), []);
+});
+
+test("config apply creates a crew with the persona it names in one apply, and deletes both together", async () => {
+  const local = { "reviewer/CLAUDE.md": REVIEWER_MEMORY, "reviewer/settings.json": REVIEWER_SETTINGS };
+  const [prod] = SecretSetSchema.array().parse(await getJson("/v1/secret-sets"));
+  assert.ok(prod);
+  const made = await send("POST", "/v1/arbiters", {
+    name: "judge",
+    provider: "OpenRouter",
+    model: "typesafe/jev-1.14",
+    secretSetId: prod.secretSetId,
+  });
+  assert.equal(made.status, 200, await made.clone().text());
+  const { arbiterId } = ArbiterSchema.parse(await made.json());
+  const [reviewer] = FIXTURE.personas;
+  assert.ok(reviewer);
+  const fixer = { ...reviewer, name: "Fixer", files: [] };
+  const crew = {
+    name: "web",
+    foremanPersonaName: "Reviewer",
+    members: [{ personaName: "Fixer", model: "claude-test", description: "Small UI fixes" }],
+    picker: { kind: "Arbiter", arbiterName: "judge" },
+  };
+  const config = { ...FIXTURE, personas: [reviewer, fixer], crews: [crew] };
+  const created = await apply(config, local, SECRET);
+  assert.deepEqual(
+    created
+      .filter((change) => change.resource !== "SecretSet")
+      .map((change) => [change.action, change.resource, change.name]),
+    [
+      ["Create", "Persona", "Fixer"],
+      ["Create", "Crew", "web"],
+    ],
+  );
+  assert.deepEqual(await plan(config, local), []);
+  const personas = PersonaSchema.array().parse(await getJson("/v1/personas"));
+  const id = (name: string) => personas.find((persona) => persona.name === name)?.personaId;
+  assert.deepEqual(
+    CrewSchema.array()
+      .parse(await getJson("/v1/crews"))
+      .map(({ name, foremanPersonaId, members, picker }) => [name, foremanPersonaId, members, picker]),
+    [
+      [
+        "web",
+        id("Reviewer"),
+        [{ personaId: id("Fixer"), model: "claude-test", description: "Small UI fixes" }],
+        { kind: "Arbiter", arbiterId },
+      ],
+    ],
+  );
+  const dropped = await apply({ ...FIXTURE, crews: [] }, local, SECRET);
+  assert.deepEqual(
+    dropped
+      .filter((change) => change.resource !== "SecretSet")
+      .map((change) => [change.action, change.resource, change.name]),
+    [
+      ["Delete", "Crew", "web"],
+      ["Delete", "Persona", "Fixer"],
+    ],
+  );
+  assert.deepEqual(await getJson("/v1/crews"), []);
+});
+
+test("config apply creates an arbiter and the crew it picks in one apply, and refuses to drop an arbiter a crew still picks", async () => {
+  const local = { "reviewer/CLAUDE.md": REVIEWER_MEMORY, "reviewer/settings.json": REVIEWER_SETTINGS };
+  const crew = {
+    name: "review",
+    foremanPersonaName: "Reviewer",
+    members: [{ personaName: "Reviewer", model: "claude-test", description: "Reviews" }],
+    picker: { kind: "Arbiter", arbiterName: "referee" },
+  };
+  const arbiter = { name: "referee", provider: "OpenRouter", model: "typesafe/jev-1.14", secretSetName: "prod" };
+  const config = { ...FIXTURE, arbiters: [arbiter], crews: [crew] };
+  const created = (await apply(config, local, SECRET)).map(
+    (change) => `${change.action} ${change.resource} ${change.name}`,
+  );
+  assert.ok(created.includes("Create Arbiter referee"), created.join("; "));
+  assert.ok(created.indexOf("Create Arbiter referee") < created.indexOf("Create Crew review"), created.join("; "));
+  assert.deepEqual(await plan(config, local), []);
+
+  for (const dropped of [
+    { ...FIXTURE, arbiters: [] },
+    { ...FIXTURE, arbiters: [], crews: [crew] },
+  ]) {
+    const body = { config: dropped, secretValues: [], expiryValues: [] };
+    const planned = await world.postJson("/v1/tenant-config/plan", { ...body, files: files(local).digests }, bearer);
+    assert.equal(planned.status, 422);
+    assert.match(ProblemSchema.parse(await planned.json()).detail, /crew "review" names arbiter "referee"/);
+    const refused = await world.postJson("/v1/tenant-config/apply", { ...body, files: files(local).inline }, bearer);
+    assert.equal(refused.status, 422);
+    assert.match(ProblemSchema.parse(await refused.json()).detail, /crew "review" names arbiter "referee"/);
+  }
+  const arbiters = ArbiterSchema.array().parse(await getJson("/v1/arbiters"));
+  assert.ok(arbiters.some(({ name }) => name === "referee"));
+
+  assert.deepEqual(
+    (await apply({ ...FIXTURE, arbiters: [], crews: [] }, local, SECRET))
+      .filter((change) => change.resource === "Crew" || change.name === "referee")
+      .map((change) => [change.action, change.resource, change.name]),
+    [
+      ["Delete", "Crew", "review"],
+      ["Delete", "Arbiter", "referee"],
+    ],
+  );
 });
