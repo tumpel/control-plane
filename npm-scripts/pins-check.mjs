@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-import { ChannelProtocol, GuestProtocol } from "@tumpel/schemas";
-import { releasePins, supervisorRefusal, supervisorRelease } from "./release-download.mjs";
+import { GuestProtocol } from "@tumpel/schemas";
+import { CHANNEL_WINDOW, releasePins, supervisorRefusal, supervisorRelease } from "./release-download.mjs";
 
 const release = await supervisorRelease(releasePins().supervisor);
-const refusal = supervisorRefusal(release, ChannelProtocol, GuestProtocol);
+const refusal = supervisorRefusal(release, CHANNEL_WINDOW, GuestProtocol);
 if (refusal) {
   console.error(`pins check failed: ${refusal}`);
   process.exit(1);

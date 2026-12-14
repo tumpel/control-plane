@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ReleaseManifestSchema, SupervisorReleaseSchema } from "@tumpel/schemas";
+import { ChannelProtocol, ReleaseManifestSchema, SupervisorReleaseSchema } from "@tumpel/schemas";
+import { CHANNEL_PROTOCOL_NEWEST } from "../packages/control-plane/src/channel/protocol.ts";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 export const PINS_PATH = join(ROOT, "release-pins.json");
@@ -109,7 +110,9 @@ export const supervisorRelease = async (version) => {
   return release;
 };
 
-const overlaps = (oldest, version, window) => oldest <= window.Version && version >= window.Oldest;
+export const CHANNEL_WINDOW = { Oldest: ChannelProtocol.Oldest, Version: CHANNEL_PROTOCOL_NEWEST };
+
+const overlaps = (oldest, version, window) => Math.max(oldest, window.Oldest) <= Math.min(version, window.Version);
 
 export const supervisorRefusal = (release, channel, guest) => {
   const pinned = `supervisor ${release.supervisorVersion}`;
