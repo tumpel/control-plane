@@ -366,6 +366,7 @@ export class Tenant extends TenantArbiters {
     const temporary = sent.kind === "Draining" || sent.kind === "ConnectorDisconnected";
     if (temporary && due.attempts < DUE_SEND_RETRIES) {
       due.retry(new Date(now + DUE_SEND_RETRY_BASE_MS * 2 ** due.attempts).toISOString());
+      await this.armAlarm();
       return;
     }
     const session = await this.readSession(tenantId, sessionId);
