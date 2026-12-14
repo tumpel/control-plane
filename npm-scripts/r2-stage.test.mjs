@@ -1,39 +1,28 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { Miniflare } from "miniflare";
 import { retrying } from "./r2-stage.mjs";
 
-test("retrying throws an invalid object name at once and retries an R2 internal error", async () => {
-  let invalidCalls = 0;
+test("retrying throws an invalid object name at once and retries an R2 internal error", async (t) => {
+  const miniflare = new Miniflare({ modules: true, script: "export default {}", r2Buckets: ["STORE"] });
+  t.after(() => miniflare.dispose());
+  const bucket = await miniflare.getR2Bucket("STORE");
+  const get = t.mock.method(bucket, "get");
   const waits = [];
-  const invalid = retrying(
-    {
-      get: async () => {
-        invalidCalls += 1;
-        throw new Error("get: The specified object name is not valid. (10020)");
-      },
-    },
-    async (ms) => waits.push(ms),
-  );
+  const store = retrying(bucket, async (ms) => waits.push(ms));
 
-  await assert.rejects(invalid.get("bad key"), /10020/);
-  assert.equal(invalidCalls, 1);
+  await assert.rejects(store.get("x".repeat(1025)), /10020/);
+  assert.equal(get.mock.callCount(), 1);
   assert.deepEqual(waits, []);
 
-  let transientCalls = 0;
-  const transient = retrying(
-    {
-      get: async () => {
-        transientCalls += 1;
-        if (transientCalls === 1) {
-          throw new Error("get: We encountered an internal error. Please try again. (10001)");
-        }
-        return "stored";
-      },
-    },
-    async (ms) => waits.push(ms),
-  );
+  await bucket.put("key", "stored");
+  get.mock.resetCalls();
+  get.mock.mockImplementationOnce(async () => {
+    throw new Error("get: We encountered an internal error. Please try again. (10001)");
+  });
 
-  assert.equal(await transient.get("key"), "stored");
-  assert.equal(transientCalls, 2);
+  const stored = await store.get("key");
+  assert.equal(await stored.text(), "stored");
+  assert.equal(get.mock.callCount(), 2);
   assert.deepEqual(waits, [250]);
 });
