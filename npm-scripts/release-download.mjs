@@ -111,18 +111,13 @@ export const supervisorRelease = async (version) => {
 
 const overlaps = (oldest, version, window) => oldest <= window.Version && version >= window.Oldest;
 
-export const supervisorRefusal = (release, channel, guest, imageGuestProtocolVersion) => {
+export const supervisorRefusal = (release, channel, guest) => {
   const pinned = `supervisor ${release.supervisorVersion}`;
   const fix = `pin a supervisor release in ${PINS_PATH} whose window meets it`;
   if (!overlaps(release.channelProtocolOldest, release.channelProtocolVersion, channel))
     return `${pinned} speaks channel protocol ${release.channelProtocolOldest} to ${release.channelProtocolVersion}, and this commit accepts ${channel.Oldest} to ${channel.Version}; ${fix}`;
   if (!overlaps(release.guestProtocolOldest, release.guestProtocolVersion, guest))
     return `${pinned} speaks guest protocol ${release.guestProtocolOldest} to ${release.guestProtocolVersion}, and this commit speaks ${guest.Oldest} to ${guest.Version}; ${fix}`;
-  if (
-    imageGuestProtocolVersion < release.guestProtocolOldest ||
-    imageGuestProtocolVersion > release.guestProtocolVersion
-  )
-    return `${pinned} speaks guest protocol ${release.guestProtocolOldest} to ${release.guestProtocolVersion}, and the guests of the image release speak ${imageGuestProtocolVersion}; ${fix}, or push a tag images-vX.Y.Z to publish matching images`;
   return undefined;
 };
 
