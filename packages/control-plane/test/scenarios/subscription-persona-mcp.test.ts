@@ -7,6 +7,7 @@ import {
   ResumeSubscriptionResultSchema,
   SubscriptionSchema,
 } from "@tumpel/schemas";
+import { newId } from "../../src/id.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 
 test("crew subscriptions require persona MCP at creation and while Active or Paused", async (t) => {
@@ -149,6 +150,84 @@ test("crew subscriptions require persona MCP at creation and while Active or Pau
   );
   assert.equal(afterEnd.status, 200);
   assert.equal(PersonaSchema.parse(await afterEnd.json()).tumpelMcp, false);
+});
+
+test("crew subscription refusal bounds its detail and counts omitted subscriptions", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const foreman = await world.startSession({ prompt: "lead the crew", tags: [] });
+  const turn = host.takeOffer();
+  await host.claims(turn);
+  await host.finishes(turn);
+  const response = await world.fetch(world.owner, "GET", `/v1/personas/${foreman.personaId}`);
+  assert.equal(response.status, 200);
+  const persona = PersonaSchema.parse(await response.json());
+  const patched = await world.fetch(
+    world.owner,
+    "PATCH",
+    `/v1/personas/${persona.personaId}`,
+    JSON.stringify({ tumpelMcp: true }),
+  );
+  assert.equal(patched.status, 200);
+  const subscription = await world.subscribe(foreman, {
+    prompt: "start a crew session per open issue",
+    goal: "every open issue has a merged pull request",
+    events: ["TurnCompleted"],
+    crewTags: ["crew:issues"],
+  });
+  const sql = world.tenantSql();
+  const [source] = sql
+    .exec<{
+      session_id: string;
+      prompt: string;
+      goal: string;
+      expires_at: string;
+      cursor_event_id: number;
+      created_at: number;
+    }>(
+      "SELECT session_id, prompt, goal, expires_at, cursor_event_id, created_at FROM subscriptions WHERE subscription_id = ?",
+      subscription.subscriptionId,
+    )
+    .toArray();
+  assert.ok(source);
+  const extraIds = Array.from({ length: 450 }, () => newId());
+  for (const [index, subscriptionId] of extraIds.entries()) {
+    const createdAt = source.created_at + index + 1;
+    sql.exec(
+      "INSERT INTO subscriptions (subscription_id, session_id, prompt, goal, expires_at, cursor_event_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      subscriptionId,
+      source.session_id,
+      source.prompt,
+      source.goal,
+      source.expires_at,
+      source.cursor_event_id,
+      createdAt,
+      createdAt,
+    );
+    sql.exec("INSERT INTO subscription_actives (subscription_id) VALUES (?)", subscriptionId);
+    sql.exec("INSERT INTO subscription_crew_tags (subscription_id, tag) VALUES (?, ?)", subscriptionId, "crew:issues");
+    sql.exec("INSERT INTO subscription_events (subscription_id, event) VALUES (?, ?)", subscriptionId, "TurnCompleted");
+  }
+  const subscriptionIds = [subscription.subscriptionId, ...extraIds];
+  const written = world.tenantRowsWritten();
+
+  const refused = await world.fetch(
+    world.owner,
+    "PATCH",
+    `/v1/personas/${persona.personaId}`,
+    JSON.stringify({ tumpelMcp: false }),
+  );
+
+  assert.equal(refused.status, 409);
+  assert.equal(world.tenantRowsWritten() - written, 0);
+  const { detail } = ProblemSchema.parse(await refused.json());
+  const limit = ProblemSchema.shape.detail.maxLength;
+  assert.ok(limit !== null && detail.length <= limit);
+  const listed = subscriptionIds.filter((subscriptionId) => detail.includes(subscriptionId)).length;
+  const omitted = subscriptionIds.length - listed;
+  assert.ok(omitted > 0);
+  assert.ok(detail.endsWith(`; ${omitted} matching subscriptions omitted`));
 });
 
 test("resuming a legacy crew subscription refuses a persona without tumpelMcp without writing rows", async (t) => {
