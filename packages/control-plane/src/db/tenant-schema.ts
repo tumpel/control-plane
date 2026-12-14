@@ -605,6 +605,45 @@ export const recallWebhooks = sqliteTable("recall_webhooks", {
   cursor: integer("cursor").notNull(),
 });
 
+export const rulingCosts = sqliteTable("ruling_costs", {
+  rulingId: text("ruling_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => rulings.rulingId, { onDelete: "cascade" }),
+  costMicroUsd: integer("cost_micro_usd").notNull(),
+});
+
+export const rulingTurnCallers = sqliteTable("ruling_turn_callers", {
+  rulingId: text("ruling_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => rulings.rulingId, { onDelete: "cascade" }),
+  sessionId: text("session_id").notNull(),
+  turnId: text("turn_id").notNull(),
+});
+
+export const rulings = sqliteTable(
+  "rulings",
+  {
+    rulingId: text("ruling_id").primaryKey(),
+    arbiterId: text("arbiter_id")
+      .notNull()
+      .references((): AnySQLiteColumn => arbiters.arbiterId, { onDelete: "cascade" }),
+    provider: text("provider").notNull(),
+    model: text("model").notNull(),
+    principalId: text("principal_id").notNull(),
+    question: text("question").notNull(),
+    pick: text("pick").notNull(),
+    confidence: real("confidence").notNull(),
+    inputTokens: integer("input_tokens").notNull(),
+    outputTokens: integer("output_tokens").notNull(),
+    latencyMilliseconds: integer("latency_milliseconds").notNull(),
+    documentKey: text("document_key").notNull(),
+    documentDigest: text("document_digest").notNull(),
+    documentSize: integer("document_size").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [index("rulings_by_arbiter").on(table.arbiterId, table.createdAt)],
+);
+
 export const secretCredentials = sqliteTable(
   "secret_credentials",
   {

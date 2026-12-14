@@ -611,6 +611,8 @@ export class Tenant extends TenantArbiters {
       written: this.updateArbiter(tenantId, arbiterId, caller, arbiter, now),
     }),
     deleteArbiter: ({ tenantId, arbiterId }) => ({ deleted: this.deleteArbiter(tenantId, arbiterId) }),
+    arbiterKey: async ({ tenantId, arbiterId }) => ({ found: await this.arbiterKey(tenantId, arbiterId) }),
+    recordRuling: ({ tenantId, ruling }) => ({ recorded: this.recordRuling(tenantId, ruling) }),
     listPersonas: ({ tenantId }) => ({ personas: this.listPersonas(tenantId) }),
     getPersona: ({ tenantId, personaId }) => ({ persona: this.getPersona(tenantId, personaId) }),
     readPersonaSecretKeys: (input) => ({ read: this.#readPersonaSecretKeys(input) }),
