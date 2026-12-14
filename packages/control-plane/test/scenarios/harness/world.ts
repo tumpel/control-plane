@@ -127,11 +127,14 @@ const REPOSITORY = "https://github.com/acme/app";
 const STORE_OPERATIONS = ["get", "head", "put", "delete", "list"] as const;
 
 export type Work = { calls: Record<string, number>; rowsReturned: number };
+type Statement = { query: string; params: unknown[] };
 
-export const tracksWork = (t: TestContext, world: World): (() => Work) => {
+export const tracksWork = (t: TestContext, world: World): (() => Work) & { statements: Statement[] } => {
   const store = STORE_OPERATIONS.map((operation) => [operation, t.mock.method(world.store, operation)] as const);
   const exec = t.mock.method(world.tenantSql(), "exec");
-  return () => {
+  const statements: Statement[] = [];
+  const read = () => {
+    statements.push(...exec.mock.calls.map(({ arguments: [query, ...params] }) => ({ query, params })));
     const work = {
       calls: Object.fromEntries(
         store.flatMap(([operation, spy]) => (spy.mock.callCount() === 0 ? [] : [[operation, spy.mock.callCount()]])),
@@ -142,7 +145,17 @@ export const tracksWork = (t: TestContext, world: World): (() => Work) => {
     exec.mock.restore();
     return work;
   };
+  return Object.assign(read, { statements });
 };
+
+export const queryPlan = (world: World, statements: Statement[]): { detail: string; query: string }[] =>
+  statements.flatMap(({ query, params }) =>
+    world
+      .tenantStorage(TENANT_ID)
+      .sql.db.prepare(`EXPLAIN QUERY PLAN ${query}`)
+      .all(...(params as (string | number | null)[]))
+      .map((row) => ({ detail: String(row.detail), query })),
+  );
 
 export const cleanupSteps = async (t: TestContext, world: World): Promise<Work[]> => {
   const steps: Work[] = [];

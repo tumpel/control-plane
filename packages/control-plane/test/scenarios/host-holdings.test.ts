@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { ChannelProtocol, ClaudeSetupSchema, HostSchema, SecretSetSchema } from "@tumpel/schemas";
 import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
-import { type Host, SETTINGS, TENANT_ID, type TurnOffer, World } from "./harness/world.ts";
+import { type Host, queryPlan, SETTINGS, TENANT_ID, type TurnOffer, tracksWork, World } from "./harness/world.ts";
 
 const GRACE_MS = SETTINGS.heartbeatDeadlineSeconds * 1000;
 
@@ -397,27 +397,13 @@ test("an idle heartbeat reads sessions and turns only through their indexes, how
     await world.call("archiveSession", { tenantId: TENANT_ID, sessionId: offer.sessionId, now: Date.now() });
   }
   await host.beats({ heldTurnIds: [], heldSessionIds: [] });
-  const sql = world.tenantStorage(TENANT_ID).sql;
-  const exec = sql.exec.bind(sql);
-  const ran: { query: string; params: unknown[] }[] = [];
-  sql.exec = (query: string, ...params: unknown[]) => {
-    ran.push({ query, params });
-    return exec(query, ...params);
-  };
-  t.after(() => {
-    sql.exec = exec;
-  });
-
+  const work = tracksWork(t, world);
   await host.beats({ heldTurnIds: [], heldSessionIds: [] });
+  work();
 
-  const scans = ran.flatMap(({ query, params }) =>
-    sql.db
-      .prepare(`EXPLAIN QUERY PLAN ${query}`)
-      .all(...(params as (string | number | null)[]))
-      .map((row) => String(row.detail))
-      .filter((detail) => /^SCAN (sessions|turns|s|t)\b/.test(detail) && !detail.includes(" USING "))
-      .map((detail) => `${detail} in ${query}`),
-  );
-  assert.ok(ran.length > 0, "the heartbeat ran no tenant statement");
+  const scans = queryPlan(world, work.statements)
+    .filter(({ detail }) => /^SCAN (sessions|turns|s|t)\b/.test(detail) && !detail.includes(" USING "))
+    .map(({ detail, query }) => `${detail} in ${query}`);
+  assert.ok(work.statements.length > 0, "the heartbeat ran no tenant statement");
   assert.deepEqual(scans, []);
 });

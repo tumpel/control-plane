@@ -3,9 +3,14 @@ import { test } from "node:test";
 import { ChannelProtocol, SessionSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { loadedTenant } from "./harness/loaded-tenant.ts";
-import { BUDGETS, TENANT_ID, tracksWork } from "./harness/world.ts";
+import { BUDGETS, queryPlan, TENANT_ID, tracksWork } from "./harness/world.ts";
 
-test("a session list page after a restart returns one row a session, scans no table and reads no stored object as the tenant grows, and an unpaged list is refused", {
+const QUEUED_STARTS_SCAN = [
+  "SCAN q in SELECT q.session_id FROM queued_starts q",
+  "USE TEMP B-TREE FOR ORDER BY in SELECT q.session_id FROM queued_starts q",
+];
+
+test("a session list page returns one row a session and reads no stored object as the tenant grows, scans and sorts only the queued starts, and an unpaged list is refused", {
   timeout: 900_000,
 }, async (t) => {
   const { world, host, sessions } = await loadedTenant(t);
@@ -32,34 +37,28 @@ test("a session list page after a restart returns one row a session, scans no ta
     const session = await world.startSession({ prompt: `page session ${at}`, tags: [] });
     added.push(session.sessionId);
   }
-  const sql = world.tenantStorage(TENANT_ID).sql;
   const pageRead = async (path: string) => {
-    await world.restartTenant();
     const work = tracksWork(t, world);
-    const exec = t.mock.method(sql, "exec");
     const listed = await world.fetch(world.owner, "GET", path);
-    const statements = exec.mock.calls.map(({ arguments: [query, ...params] }) => ({ query, params }));
-    exec.mock.restore();
     const { calls, rowsReturned } = work();
     assert.equal(listed.status, 200);
     const ids = SessionSchema.array()
       .parse(await listed.json())
       .map(({ sessionId }) => sessionId);
-    const scans = statements.flatMap(({ query, params }) =>
-      sql.db
-        .prepare(`EXPLAIN QUERY PLAN ${query}`)
-        .all(...(params as (string | number | null)[]))
-        .map((row) => String(row.detail))
-        .filter((detail) => /^SCAN (sessions|turns|s|t)\b/.test(detail) && !detail.includes(" USING "))
-        .map((detail) => `${detail} in ${query}`),
-    );
+    const scans = queryPlan(world, work.statements)
+      .filter(
+        ({ detail }) =>
+          (/^SCAN (sessions|turns|queued_starts|s|t|q)\b/.test(detail) && !detail.includes(" USING ")) ||
+          detail === "USE TEMP B-TREE FOR ORDER BY",
+      )
+      .map(({ detail, query }) => `${detail} in ${query.trim().split("\n")[0]}`);
     return { ids, work: { calls, rowsReturned, scans } };
   };
   const ordered = [...sessions.toSorted(), ...added.toSorted()];
 
   const first = await pageRead("/v1/sessions?limit=50");
   assert.deepEqual(first.ids, ordered.slice(0, 50));
-  assert.deepEqual(first.work, { calls: {}, rowsReturned: 50, scans: [] });
+  assert.deepEqual(first.work, { calls: {}, rowsReturned: 50, scans: QUEUED_STARTS_SCAN });
 
   await world.tick(1);
   for (let at = 60; at < 90; at++) {
@@ -69,6 +68,9 @@ test("a session list page after a restart returns one row a session, scans no ta
   const grown = await pageRead("/v1/sessions?limit=50");
   assert.deepEqual(grown.ids, first.ids);
   assert.deepEqual(grown.work, first.work);
+  const next = await pageRead(`/v1/sessions?limit=50&after=${grown.ids.at(-1)}`);
+  assert.deepEqual(next.ids, [...ordered, ...added.slice(60).toSorted()].slice(50, 100));
+  assert.deepEqual(next.work, { calls: {}, rowsReturned: 51, scans: QUEUED_STARTS_SCAN }, "the cursor costs one row");
 
   const unpagedHttp = await world.fetch(world.owner, "GET", "/v1/sessions");
   assert.equal(unpagedHttp.status, 400);
@@ -138,4 +140,20 @@ test("a session list page after a restart returns one row a session, scans no ta
   const unknown = await world.fetch(world.owner, "GET", "/v1/sessions?limit=50&after=no-such-session");
   assert.equal(unknown.status, 400);
   assert.match(z.object({ detail: z.string() }).parse(await unknown.json()).detail, /^after names no-such-session/);
+
+  host.report({ memoryHeldMib: 1_000_000 });
+  await host.beats();
+  for (let at = 0; at < 30; at++) {
+    const queued = z
+      .object({ started: z.object({ started: z.object({ session: SessionSchema }) }) })
+      .parse(await world.tryStartSession({ prompt: `queued session ${at}`, tags: [] }));
+    assert.equal(queued.started.started.session.state, "Queued");
+  }
+  const queuedPage = await pageRead("/v1/sessions?limit=50");
+  assert.deepEqual(queuedPage.ids, paged.toSpliced(49, 1).slice(0, 50));
+  assert.deepEqual(
+    queuedPage.work,
+    { calls: {}, rowsReturned: 110, scans: QUEUED_STARTS_SCAN },
+    "the page reads all 30 queued starts and each one's start, though none of them is on it",
+  );
 });
