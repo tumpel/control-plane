@@ -9,9 +9,10 @@ test("retrying throws an invalid object name at once and retries an R2 internal 
   );
   t.after(() => miniflare.dispose());
   const bucket = await miniflare.getR2Bucket("STORE");
-  const get = t.mock.method(bucket, "get");
+  const reader = { get: bucket.get.bind(bucket) };
+  const get = t.mock.method(reader, "get");
   const waits = [];
-  const store = retrying(bucket, async (ms) => waits.push(ms));
+  const store = retrying(reader, async (ms) => waits.push(ms));
 
   await assert.rejects(store.get("x".repeat(1025)), /10020/);
   assert.equal(get.mock.callCount(), 1);
