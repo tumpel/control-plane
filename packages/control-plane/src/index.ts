@@ -53,6 +53,7 @@ import {
   PersonaPatchSchema,
   PersonaPathSchema,
   PersonaUpdateSchema,
+  ProblemSchema,
   ReleaseCliPathSchema,
   ReleaseSupervisorPathSchema,
   SecretMemberPathSchema,
@@ -694,6 +695,24 @@ const toolRefusal = (caller: Caller, toolIds: string[] | undefined, operation: s
   });
 };
 
+const personaCrewSubscriptionsDetail = (name: string, subscriptionIds: string[]): string => {
+  const limit = ProblemSchema.shape.detail.maxLength;
+  const detail = (listed: string[], omitted: number): string => {
+    const omission =
+      omitted === 0 ? "" : `; ${omitted} matching subscription${omitted === 1 ? "" : "s"} omitted`;
+    return `persona ${name} cannot disable tumpel MCP while crew subscriptions ${listed.join(", ")} are Active or Paused${omission}`;
+  };
+  const full = detail(subscriptionIds, 0);
+  if (limit === null || full.length <= limit) return full;
+  const listed: string[] = [];
+  for (const subscriptionId of subscriptionIds) {
+    const next = [...listed, subscriptionId];
+    if (detail(next, subscriptionIds.length - next.length).length > limit) break;
+    listed.push(subscriptionId);
+  }
+  return detail(listed, subscriptionIds.length - listed.length);
+};
+
 const personaWriteRefused = (
   written: Exclude<TenantResult<"patchPersona">["written"], { ok: true }>,
   operation: string,
@@ -703,7 +722,7 @@ const personaWriteRefused = (
     return problem(409, {
       code: "PersonaHasCrewSubscriptions",
       title: "Persona has crew subscriptions",
-      detail: `persona ${name} cannot disable tumpel MCP while crew subscriptions ${written.subscriptionIds.join(", ")} are Active or Paused`,
+      detail: personaCrewSubscriptionsDetail(name, written.subscriptionIds),
       fix: "End or complete those subscriptions first, then edit the persona again",
     });
   }

@@ -1296,18 +1296,7 @@ export class Tenant extends TenantArbiters {
         const union = this.secretUnion(this.namedSets(ids));
         if (union.kind !== "Resolved") return { ok: false as const, reason: union.reason, detail: union.detail };
         if (patch.tumpelMcp === false) {
-          const subscriptionIds = this.ctx.storage.sql
-            .exec<{ subscription_id: string }>(
-              `SELECT s.subscription_id FROM subscriptions AS s
-                JOIN sessions ON sessions.session_id = s.session_id
-                WHERE sessions.persona_id = ?
-                  AND EXISTS (SELECT 1 FROM subscription_crew_tags AS c WHERE c.subscription_id = s.subscription_id)
-                  AND NOT EXISTS (SELECT 1 FROM subscription_ends AS e WHERE e.subscription_id = s.subscription_id)
-                ORDER BY s.created_at, s.subscription_id`,
-              personaId,
-            )
-            .toArray()
-            .map((row) => row.subscription_id);
+          const subscriptionIds = this.personaCrewSubscriptionIds(personaId);
           if (subscriptionIds.length > 0) {
             return { kind: "PersonaHasCrewSubscriptions" as const, personaId, subscriptionIds };
           }
