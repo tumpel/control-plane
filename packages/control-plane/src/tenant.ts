@@ -16,6 +16,8 @@ import {
 } from "@tumpel/schemas";
 import { and, eq, getTableColumns, inArray, type SQL } from "drizzle-orm";
 import type { z } from "zod";
+import { errorOf } from "./backoff.ts";
+import { turnFailureDetail } from "./bounded-detail.ts";
 import type { ConfigWrite } from "./configs.ts";
 import { tenantLimits, tenants } from "./db/central-schema.ts";
 import { centralDb, durableDb } from "./db/client.ts";
@@ -293,7 +295,14 @@ export class Tenant extends TenantArbiters {
       hosts ??= this.hostRecords(tenantId);
       await hosts
         .then((records) => this.resend(tenantId, resend, records, now))
-        .finally(() => takeResend(storage, resend.turnId));
+        .catch((error: unknown) => {
+          storage.transactionSync(() => {
+            if (!takeResend(storage, resend.turnId)) return;
+            const detail = turnFailureDetail(`the resend failed: ${errorOf(error).message}`);
+            storage.sql.exec("UPDATE turn_failures SET detail = ? WHERE turn_id = ?", detail, resend.turnId);
+          });
+          throw error;
+        });
     }
   }
 
