@@ -9,7 +9,7 @@ import {
 } from "@tumpel/schemas";
 import { TENANT_ID, World } from "./harness/world.ts";
 
-test("crew subscriptions require persona MCP at creation and keep active resume idempotent", async (t) => {
+test("crew subscriptions require persona MCP at creation and while Active or Paused", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -90,19 +90,70 @@ test("crew subscriptions require persona MCP at creation and keep active resume 
   assert.equal(active.state, "Active");
   assert.equal(world.tenantRowsWritten() - withCrewWritten, 9);
 
+  const activePath = `/v1/subscriptions/${active.subscriptionId}`;
+  const activeResumeWritten = world.tenantRowsWritten();
+  const activeResume = await world.fetch(world.owner, "POST", `${activePath}/resume`);
+  assert.equal(activeResume.status, 200);
+  assert.deepEqual(SubscriptionSchema.parse(await activeResume.json()), active);
+  assert.equal(world.tenantRowsWritten() - activeResumeWritten, 0);
+
+  const disabledWritten = world.tenantRowsWritten();
   const disabled = await world.fetch(
     world.owner,
     "PATCH",
     `/v1/personas/${persona.personaId}`,
     JSON.stringify({ tumpelMcp: false }),
   );
-  assert.equal(disabled.status, 200);
-  assert.equal(PersonaSchema.parse(await disabled.json()).tumpelMcp, false);
-  const activeResumeWritten = world.tenantRowsWritten();
-  const activeResume = await world.fetch(world.owner, "POST", `/v1/subscriptions/${active.subscriptionId}/resume`);
-  assert.equal(activeResume.status, 200);
-  assert.deepEqual(SubscriptionSchema.parse(await activeResume.json()), active);
-  assert.equal(world.tenantRowsWritten() - activeResumeWritten, 0);
+  assert.equal(disabled.status, 409);
+  const editProblem = ProblemSchema.parse(await disabled.json());
+  assert.deepEqual(editProblem, {
+    code: "PersonaHasCrewSubscriptions",
+    title: "Persona has crew subscriptions",
+    detail: `persona ${persona.name} cannot disable tumpel MCP while crew subscriptions ${active.subscriptionId} are Active or Paused`,
+    fix: "End or complete those subscriptions first, then edit the persona again",
+  });
+  assert.equal(world.tenantRowsWritten() - disabledWritten, 0);
+
+  const pausedCrew = await world.fetch(
+    world.owner,
+    "POST",
+    `${activePath}/pause`,
+    JSON.stringify({ message: "hold" }),
+  );
+  assert.equal(pausedCrew.status, 200);
+  const replacement = {
+    name: persona.name,
+    secretSetIds: persona.secretSetIds,
+    connectorIds: persona.connectorIds,
+    files: persona.files.map(({ path, digest, sizeBytes }) => ({ source: "Stored", path, digest, sizeBytes })),
+    tumpelMcp: false,
+  };
+  const replaceWritten = world.tenantRowsWritten();
+  const replaced = await world.fetch(
+    world.owner,
+    "PUT",
+    `/v1/personas/${persona.personaId}`,
+    JSON.stringify(replacement),
+  );
+  assert.equal(replaced.status, 409);
+  assert.deepEqual(ProblemSchema.parse(await replaced.json()), editProblem);
+  assert.equal(world.tenantRowsWritten() - replaceWritten, 0);
+  const unchanged = PersonaSchema.parse(
+    await (await world.fetch(world.owner, "GET", `/v1/personas/${persona.personaId}`)).json(),
+  );
+  assert.equal(unchanged.tumpelMcp, true);
+
+  const completed = await world.fetch(world.owner, "POST", `${activePath}/complete`);
+  assert.equal(completed.status, 200);
+  assert.equal(SubscriptionSchema.parse(await completed.json()).state, "Ended");
+  const afterEnd = await world.fetch(
+    world.owner,
+    "PUT",
+    `/v1/personas/${persona.personaId}`,
+    JSON.stringify(replacement),
+  );
+  assert.equal(afterEnd.status, 200);
+  assert.equal(PersonaSchema.parse(await afterEnd.json()).tumpelMcp, false);
 });
 
 test("resuming a legacy crew subscription refuses a persona without tumpelMcp without writing rows", async (t) => {
