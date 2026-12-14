@@ -219,7 +219,6 @@ test("free slots use the smaller of box capacity and default box reservation hea
     memoryBudgetMib: BoxMemoryLimit.DefaultMib,
     memoryHeldMib: BoxMemoryLimit.DefaultMib,
   });
-  assert.equal(memoryFull.boxCapacity - memoryFull.boxesRunning - memoryFull.boxesWarm, 5);
   assert.equal(freeSlots(memoryFull, HOST), 0);
 
   const diskFull = usageOf("disk-full", {
@@ -233,6 +232,9 @@ test("free slots use the smaller of box capacity and default box reservation hea
     diskBudgetMib: 8 * BoxDiskLimit.DefaultMib,
   });
   assert.equal(freeSlots(twoByMemory, HOST), 2);
+
+  const firstBox = usageOf("first-box", { diskBudgetMib: BoxDiskLimit.DefaultMib - 1 });
+  assert.equal(freeSlots(firstBox, HOST), 1);
 });
 
 test("a host is refused only when the box's memory does not fit its budget, whatever its box slots", () => {

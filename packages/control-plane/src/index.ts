@@ -212,6 +212,7 @@ import {
   wantsHtml,
 } from "./pages";
 import { patchFiles, personaFileKey, readPersona, type StoredPersona, UPLOAD_TTL_SECONDS } from "./persona-files";
+import { freeSlots } from "./placement.ts";
 import { handlePrebuildTemplates } from "./prebuild-templates.ts";
 import { handlePrebuilds } from "./prebuilds";
 import { type SignerEnv, signerOf } from "./presign";
@@ -1393,8 +1394,18 @@ const handleListHosts = async (request: Request, _url: URL, env: Env): Promise<R
 const handleListHostUsage = async (request: Request, _url: URL, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
+  const [hosts, { usage }] = await Promise.all([
+    listHosts(env, caller.tenantId),
+    tenantApi(env.TENANT, caller.tenantId).call("listHostUsage", { tenantId: caller.tenantId }),
+  ]);
+  const byHost = new Map(hosts.map((host) => [host.hostId, host]));
   return json(
-    (await tenantApi(env.TENANT, caller.tenantId).call("listHostUsage", { tenantId: caller.tenantId })).usage,
+    usage.map((each) => {
+      const host = byHost.get(each.hostId);
+      if (host === undefined) throw new Error(`host ${each.hostId} has usage but no host record`);
+      const { boxesWarm: _warm, diskAllowanceHeldMib: _allowance, ...reported } = each;
+      return { ...reported, boxesRunning: each.boxCapacity - freeSlots(each, host) };
+    }),
   );
 };
 

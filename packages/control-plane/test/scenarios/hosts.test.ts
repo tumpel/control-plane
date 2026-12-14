@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import {
+  BoxMemoryLimit,
   CloseCode,
   EnrolledHostSchema,
   EnrolmentTokenSchema,
@@ -120,6 +121,21 @@ test("a host enrols with a one-time token, holds its channel, reads Degraded whe
 
   const again = await world.connect(host.hostId, key);
   assert.equal((await again.closed()).code, CloseCode.Revoked);
+});
+
+test("host usage reports no free slots when the memory reservation is full", async () => {
+  const supervisor = await world.online(member, "reservation-full", { boxCapacity: 8 });
+  await supervisor.reports({
+    memoryBudgetMib: BoxMemoryLimit.DefaultMib,
+    memoryHeldMib: BoxMemoryLimit.DefaultMib,
+  });
+  const usage = ReportedHostUsageSchema.array()
+    .parse(await getJson("/v1/hosts/usage"))
+    .find((row) => row.hostId === supervisor.hostId);
+  assert.ok(usage);
+  assert.equal(usage.boxCapacity, 8);
+  assert.equal(usage.boxCapacity - usage.boxesRunning, 0);
+  await supervisor.closesSocket();
 });
 
 test("a connected host's samples land in its tenant's metrics store under its signed host id", async () => {

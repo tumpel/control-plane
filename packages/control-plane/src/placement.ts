@@ -75,6 +75,8 @@ export const pressureOn = ({ memoryAvailableMib, diskFree }: ReportedPressure): 
   return null;
 };
 
+const boxSlots = (usage: ReportedHostUsage): number => usage.boxCapacity - usage.boxesRunning - usage.boxesWarm;
+
 export const oversubscribes = (channelProtocol: number): boolean => channelProtocol >= 43;
 
 export const admissionBudgetMib = ({ memoryBudgetMib, channelProtocol }: ReportedHostUsage, percent: number): number =>
@@ -104,24 +106,26 @@ const freeMemoryMib = (usage: ReportedHostUsage, percent: number): number =>
 const diskAdmissionBudgetMib = ({ diskBudgetMib, channelProtocol }: ReportedHostUsage, percent: number): number =>
   channelProtocol >= DISK_FREE_CHANNEL_PROTOCOL ? Math.floor((diskBudgetMib * (100 + percent)) / 100) : diskBudgetMib;
 
+const diskBoxesThatFit = (usage: ReportedHostUsage, percent: number, boxDiskMib: number): number =>
+  Math.max(
+    usage.diskHeldMib === 0 && usage.channelProtocol < DISK_FREE_CHANNEL_PROTOCOL ? 1 : 0,
+    Math.floor((diskAdmissionBudgetMib(usage, percent) - usage.diskHeldMib) / boxDiskMib),
+  );
+
 export const freeSlots = (usage: ReportedHostUsage, policy: AdmissionPolicy): number =>
   Math.max(
     0,
     Math.min(
-      usage.boxCapacity - usage.boxesRunning - usage.boxesWarm,
+      boxSlots(usage),
       Math.floor(freeMemoryMib(usage, policy.memoryOversubscriptionPercent) / BoxMemoryLimit.DefaultMib),
-      Math.floor(
-        (diskAdmissionBudgetMib(usage, policy.diskOversubscriptionPercent) - usage.diskHeldMib) /
-          BoxDiskLimit.DefaultMib,
-      ),
+      diskBoxesThatFit(usage, policy.diskOversubscriptionPercent, BoxDiskLimit.DefaultMib),
     ),
   );
 
 const diskAllowanceMib = (boxDiskMib: number): number => Math.min(boxDiskMib, DISK_ALLOWANCE_MIB);
 
 const overDiskBudget = (usage: ReportedHostUsage, percent: number, boxDiskMib: number): boolean =>
-  (usage.diskHeldMib > 0 || usage.channelProtocol >= DISK_FREE_CHANNEL_PROTOCOL) &&
-  usage.diskHeldMib + boxDiskMib > diskAdmissionBudgetMib(usage, percent);
+  diskBoxesThatFit(usage, percent, boxDiskMib) === 0;
 
 export const diskHeadroomMib = ({
   channelProtocol,
@@ -349,7 +353,7 @@ export const placeSession = (
   const assessed = hosts.map((host) => assess(host, byHost, image, sizeOn));
   const [best] = assessed
     .filter((each): each is Candidate => each.kind === "Candidate")
-    .sort((a, b) => busyness(a) - busyness(b) || freeSlots(b.usage, b.host) - freeSlots(a.usage, a.host));
+    .sort((a, b) => busyness(a) - busyness(b) || boxSlots(b.usage) - boxSlots(a.usage));
   if (best !== undefined)
     return { kind: "Placed", host: best.host, evict: [], box: sizeOn(best.usage.channelProtocol) };
   const evictable = held
