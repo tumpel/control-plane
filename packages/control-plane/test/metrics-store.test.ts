@@ -166,7 +166,7 @@ test("the built-in arbiter metrics take none of a tenant's slots for host metric
 
   assert.deepEqual(
     storage
-      .exec<{ metric: string }>("SELECT metric FROM metric ORDER BY metric")
+      .exec("SELECT metric FROM metric ORDER BY metric")
       .toArray()
       .map(({ metric }) => metric),
     ["arbiter.ruling.failed", "arbiter.ruling.latency", ...INSTRUMENTS.map(({ metric }) => metric).sort()],
