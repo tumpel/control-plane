@@ -17,6 +17,7 @@ import {
 import { and, eq, getTableColumns, inArray, type SQL } from "drizzle-orm";
 import type { z } from "zod";
 import { errorOf } from "./backoff.ts";
+import { turnFailureDetail } from "./bounded-detail.ts";
 import type { ConfigWrite } from "./configs.ts";
 import { tenantLimits, tenants } from "./db/central-schema.ts";
 import { centralDb, durableDb } from "./db/client.ts";
@@ -291,28 +292,17 @@ export class Tenant extends TenantArbiters {
     for (const resend of due) {
       if (pendingResend(storage, resend.turnId) === undefined) continue;
       await this.armAlarm(resend.turnId);
-      try {
-        hosts ??= this.hostRecords(tenantId);
-        await hosts
-          .then((records) => this.resend(tenantId, resend, records, now))
-          .catch((error: unknown) => {
-            if (takeResend(storage, resend.turnId)) {
-              this.appendEvent(
-                {
-                  event: "TurnFailed",
-                  turnId: resend.turnId,
-                  sessionId: resend.sessionId,
-                  reason: "StorageFailed",
-                  detail: errorOf(error).message,
-                },
-                now,
-              );
-            }
-            throw error;
+      hosts ??= this.hostRecords(tenantId);
+      await hosts
+        .then((records) => this.resend(tenantId, resend, records, now))
+        .catch((error: unknown) => {
+          storage.transactionSync(() => {
+            if (!takeResend(storage, resend.turnId)) return;
+            const detail = turnFailureDetail(`the resend failed: ${errorOf(error).message}`);
+            storage.sql.exec("UPDATE turn_failures SET detail = ? WHERE turn_id = ?", detail, resend.turnId);
           });
-      } finally {
-        takeResend(storage, resend.turnId);
-      }
+          throw error;
+        });
     }
   }
 

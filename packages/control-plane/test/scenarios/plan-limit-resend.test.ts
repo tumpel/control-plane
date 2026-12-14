@@ -254,7 +254,7 @@ test("a cleanup fault leaves the next resend armed", async (t) => {
   assert.equal((await host.next("TurnOffer")).sessionId, waiting.sessionId);
 });
 
-test("a throwing resend records StorageFailed and leaves the next resend and pack cleanup armed", async (t) => {
+test("a throwing resend records its failure and leaves the next resend and pack cleanup armed", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
@@ -292,26 +292,17 @@ test("a throwing resend records StorageFailed and leaves the next resend and pac
   const { events } = z.object({ events: TurnFailedEventSchema.array() }).parse(await listed.json());
   assert.deepEqual(
     events
-      .filter((event) => event.reason === "StorageFailed")
-      .map((event) => ({
-        turnId: event.turnId,
-        sessionId: event.sessionId,
-        reason: event.reason,
-        detail: event.detail,
-      })),
-    [
-      {
-        turnId: first.turnId,
-        sessionId: first.sessionId,
-        reason: "StorageFailed",
-        detail: "release lookup failed",
-      },
-    ],
+      .filter((event) => event.turnId === first.turnId)
+      .map((event) => ({ reason: event.reason, detail: event.detail })),
+    [{ reason: "PlanLimitReached", detail: "The five-hour plan limit was reached" }],
   );
+  const failed = await failure(world, first.turnId);
+  assert.equal(failed.reason, "PlanLimitReached");
+  assert.equal(failed.detail, "the resend failed: release lookup failed");
+  assert.equal(failed.resendAt, undefined);
 
   assert.ok(await world.alarmStep());
   assert.equal((await host.next("TurnOffer")).sessionId, second.sessionId);
-  assert.equal((await failure(world, first.turnId)).resendAt, undefined);
   assert.notEqual(await world.store.head(orphan), null);
   await world.tick(9 * MINUTE);
   assert.ok(await world.alarmStep());
