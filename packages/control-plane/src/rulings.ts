@@ -68,7 +68,7 @@ const recordOutcome = async (request: Request, env: Env, caller: Caller, found: 
     });
   }
   const now = Date.now();
-  const { ruling } = await tenantApi(env.TENANT, tenantId).call("recordRulingOutcome", {
+  const { recorded } = await tenantApi(env.TENANT, tenantId).call("recordRulingOutcome", {
     tenantId,
     rulingId,
     principalId,
@@ -76,22 +76,25 @@ const recordOutcome = async (request: Request, env: Env, caller: Caller, found: 
     outcome: body.value,
     now,
   });
-  if (ruling === null) return notFound(rulingId);
-  await recordPoints(env, tenantId, [
-    {
-      metric: "arbiter.ruling.outcome",
-      at: new Date(now).toISOString(),
-      value: 1,
-      dimensions: {
-        arbiterId,
-        provider,
-        model: found.arbiterModel,
-        callerKind: rulingCaller.kind,
-        verdict: verdict.verdict,
-        result,
+  if (recorded === null) return notFound(rulingId);
+  const { ruling, changed } = recorded;
+  if (changed) {
+    await recordPoints(env, tenantId, [
+      {
+        metric: "arbiter.ruling.outcome",
+        at: new Date(now).toISOString(),
+        value: 1,
+        dimensions: {
+          arbiterId,
+          provider,
+          model: found.arbiterModel,
+          callerKind: rulingCaller.kind,
+          verdict: verdict.verdict,
+          result,
+        },
       },
-    },
-  ]);
+    ]);
+  }
   return json({ ...ruling, ...document });
 };
 

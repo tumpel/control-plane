@@ -20,3 +20,11 @@ CREATE TABLE ruling_outcome_turn_callers (
   session_id TEXT NOT NULL,
   turn_id TEXT NOT NULL
 );
+
+-- bulk-data-reviewed: one model name per ruling.
+CREATE TABLE ruling_arbiter_models (
+  ruling_id TEXT PRIMARY KEY REFERENCES rulings (ruling_id) ON DELETE CASCADE,
+  model TEXT NOT NULL
+);
+INSERT INTO ruling_arbiter_models (ruling_id, model)
+  SELECT rulings.ruling_id, arbiters.model FROM rulings JOIN arbiters ON arbiters.arbiter_id = rulings.arbiter_id;

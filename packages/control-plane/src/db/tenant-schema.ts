@@ -592,6 +592,13 @@ export const recallWebhooks = sqliteTable("recall_webhooks", {
   cursor: integer("cursor").notNull(),
 });
 
+export const rulingArbiterModels = sqliteTable("ruling_arbiter_models", {
+  rulingId: text("ruling_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => rulings.rulingId, { onDelete: "cascade" }),
+  model: text("model").notNull(),
+});
+
 export const rulingCosts = sqliteTable("ruling_costs", {
   rulingId: text("ruling_id")
     .primaryKey()

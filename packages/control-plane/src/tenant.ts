@@ -575,7 +575,7 @@ export class Tenant extends TenantArbiters {
     recordRuling: ({ tenantId, ruling }) => ({ recorded: this.recordRuling(tenantId, ruling) }),
     listRulings: ({ tenantId, filter }) => ({ rulings: this.listRulings(tenantId, filter) }),
     getRuling: ({ tenantId, rulingId }) => ({ found: this.getRuling(tenantId, rulingId) }),
-    recordRulingOutcome: (input) => ({ ruling: this.recordRulingOutcome(input) }),
+    recordRulingOutcome: (input) => ({ recorded: this.recordRulingOutcome(input) }),
     listPersonas: ({ tenantId }) => ({ personas: this.listPersonas(tenantId) }),
     getPersona: ({ tenantId, personaId }) => ({ persona: this.getPersona(tenantId, personaId) }),
     readPersonaSecretKeys: (input) => ({ read: this.#readPersonaSecretKeys(input) }),

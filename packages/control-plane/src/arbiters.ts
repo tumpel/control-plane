@@ -218,6 +218,7 @@ const rule = async (request: Request, env: Env, caller: Caller, arbiterId: strin
     ruling: {
       ...metadata,
       principalId,
+      arbiterModel: arbiter.model,
       document: {
         key: documentKey,
         digest: await sha256Hex(document),

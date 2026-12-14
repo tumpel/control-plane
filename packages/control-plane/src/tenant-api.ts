@@ -353,6 +353,7 @@ const ArbiterKeyResultSchema = z.object({
 const RecordRulingInputSchema = ListArbitersInputSchema.extend({
   ruling: RulingMetadataSchema.omit({ tenantId: true, outcome: true }).extend({
     principalId: z.string().min(1).max(64),
+    arbiterModel: ArbiterSchema.shape.model,
     document: z.object({ key: z.string().min(1), digest: z.string().length(64), size: z.int().min(1) }),
   }),
 });
@@ -399,7 +400,7 @@ export const TENANT_OPERATIONS = {
   },
   recordRulingOutcome: {
     input: RecordRulingOutcomeInputSchema,
-    result: z.object({ ruling: RulingMetadataSchema.nullable() }),
+    result: z.object({ recorded: z.object({ ruling: RulingMetadataSchema, changed: z.boolean() }).nullable() }),
   },
   listPersonas: { input: ListPersonasInputSchema, result: ListPersonasResultSchema },
   getPersona: { input: GetPersonaInputSchema, result: GetPersonaResultSchema },

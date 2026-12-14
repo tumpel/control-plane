@@ -549,7 +549,7 @@ export const TOOLS: ToolDefinition[] = [
     "GET",
     "/v1/rulings",
     RulingListQuerySchema,
-    "List rulings oldest first, without their state, choices and probabilities: filter by arbiterId, or by sessionId to keep the rulings a turn of that session asked for. Reads up to limit (1 to 100, default 100); send after as the last rulingId of a page to read the next.",
+    "List rulings newest first, without their state, choices and probabilities: filter by arbiterId, or by sessionId to keep the rulings a turn of that session asked for. Reads up to limit (1 to 100, default 100); send after as the last rulingId of a page to read the next, older page.",
   ),
   rest(
     "tumpel_ruling_get",
@@ -563,7 +563,7 @@ export const TOOLS: ToolDefinition[] = [
     "PUT",
     "/v1/rulings/{rulingId}/outcome",
     RulingPathSchema.extend(RulingOutcomeWriteSchema.shape),
-    "Record, or replace, what you did with a ruling and how the work turned out: verdict {verdict: Followed} or {verdict: Overruled, chosenKey} naming the choice you took instead, result Succeeded, Failed or Abandoned, and a one-line note. Refused InvalidRequest when chosenKey names no choice of the ruling. Answers the ruling with its outcome.",
+    "Record, or replace, what you did with a ruling and how the work turned out; sending the same outcome again changes nothing: verdict {verdict: Followed} or {verdict: Overruled, chosenKey} naming the choice you took instead, result Succeeded, Failed or Abandoned, and a one-line note. Refused InvalidRequest when chosenKey names no choice of the ruling. Answers the ruling with its outcome.",
   ),
   {
     name: "tumpel_secret_set_create",
