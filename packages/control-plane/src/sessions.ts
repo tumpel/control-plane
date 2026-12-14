@@ -409,6 +409,18 @@ export const checkStart = (check: StartCheck): Accepted<HarnessCatalogEntry> | C
       ),
     };
   }
+  const support = credential?.credential.modelSupport;
+  if (credential !== undefined && support?.kind === "Listed" && !support.models.includes(check.model)) {
+    return {
+      kind: "Catalog",
+      ...refuse(422, {
+        code: "InvalidRequest",
+        title: "Model not listed for the credential",
+        detail: `persona ${persona.name} runs ${persona.harness} with ${credential.member.name}, which takes only ${support.models.join(", ")}; ${check.model} is not one of them`,
+        fix: "Start again with one of the listed models",
+      }),
+    };
+  }
   return ok(entry);
 };
 
