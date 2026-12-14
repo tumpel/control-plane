@@ -154,16 +154,6 @@ export abstract class TenantOpenRouterAuthorizations extends TenantProviderConne
     });
   }
 
-  private failOpenRouterAuthorization(
-    openRouterAuthorizationId: string,
-    from: LivePhase,
-    reason: OpenRouterAuthorizationFailureReason,
-    detail: string,
-    now: number,
-  ): boolean {
-    return this.failConnect(LANE, openRouterAuthorizationId, from, reason, detail, now);
-  }
-
   protected async startOpenRouterAuthorization(
     tenantId: string,
     principalId: string,
@@ -242,14 +232,16 @@ export abstract class TenantOpenRouterAuthorizations extends TenantProviderConne
     const phase = this.openRouterPhase(openRouterAuthorizationId);
     if (phase.state !== "AwaitingCallback") return returned;
     const fail = (from: LivePhase, reason: OpenRouterAuthorizationFailureReason, detail: string) => {
-      this.failOpenRouterAuthorization(openRouterAuthorizationId, from, reason, detail, Date.now());
+      this.failConnect(LANE, openRouterAuthorizationId, from, reason, detail, Date.now());
       return returned;
     };
     if (now >= phase.wait.callback_due_at) {
       return fail("waits", "AuthorizationTimedOut", timedOutDetail(openRouterAuthorizationId));
     }
     if (callback.kind === "NoCode") return fail("waits", "NotConnected", notConnectedDetail());
-    if (this.beginConnectExchange(LANE, openRouterAuthorizationId, now) === null) return returned;
+    if (this.beginConnectExchange(LANE, openRouterAuthorizationId, now) === null) {
+      throw new Error(`OpenRouter authorization ${openRouterAuthorizationId} lost its wait before its exchange began`);
+    }
     const exchanged = await this.spendOpenRouterCode(row, phase.wait.verifier_sealed, callback.code);
     if (exchanged.kind === "Refused") return fail("exchanges", "CodeRefused", exchanged.detail);
     if (exchanged.kind === "Failed") return fail("exchanges", "ExchangeFailed", exchanged.detail);
@@ -304,7 +296,7 @@ export abstract class TenantOpenRouterAuthorizations extends TenantProviderConne
     const id = row.openrouter_authorization_id;
     const phase = this.openRouterPhase(id);
     if (phase.state === "AwaitingCallback" && phase.wait.callback_due_at <= now) {
-      this.failOpenRouterAuthorization(id, "waits", "AuthorizationTimedOut", timedOutDetail(id), now);
+      this.failConnect(LANE, id, "waits", "AuthorizationTimedOut", timedOutDetail(id), now);
     }
     this.expireConnectExchange(LANE, id, "ExchangeFailed", exchangeStoppedDetail(id, row.key_label), now);
   }

@@ -2062,7 +2062,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return this.commitAttempt(tenantId, session, turnId, target, drain, now, queued);
   }
 
-  private queuedStartRow(key: "session_id" | "turn_id", id: string): QueuedAttempt | null {
+  private queuedStartRow(key: "session_id" | "turn_id", id: string): (QueuedStartView & QueuedAttempt) | null {
     const [row] = this.ctx.storage.sql
       .exec<QueuedStartView>(
         `SELECT session_id, turn_id, input, created_at, failure_reason, failure_detail, failed_at
@@ -2073,7 +2073,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (row === undefined) return null;
     const start: QueuedStart = JSON.parse(row.input);
     const state = row.failed_at === null ? "Stopped" : "Failed";
-    return { session: { ...startRow(row.session_id, start, "", start.boxId, row.created_at), state }, start };
+    return { ...row, session: { ...startRow(row.session_id, start, "", start.boxId, row.created_at), state }, start };
   }
 
   private queuedAttempt(turnId: string): QueuedAttempt | null {
@@ -3454,15 +3454,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private queuedRead(tenantId: string, sessionId: string): QueuedRead | null {
-    const [row] = this.ctx.storage.sql
-      .exec<QueuedStartView>(
-        `SELECT session_id, turn_id, input, created_at, failure_reason, failure_detail, failed_at
-        FROM queued_starts WHERE session_id = ?`,
-        sessionId,
-      )
-      .toArray();
-    if (row === undefined) return null;
-    const { input, tags, boxRetention, boxId, issue }: QueuedStart = JSON.parse(row.input);
+    const row = this.queuedStartRow("session_id", sessionId);
+    if (row === null) return null;
+    const { input, tags, boxRetention, boxId, issue } = row.start;
     const queuedTurn = (turnId: string, { prompt, goal }: TurnSend, createdAt: number): Turn =>
       TurnSchema.parse({
         turnId,
