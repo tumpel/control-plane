@@ -1,15 +1,21 @@
 import { problem } from "./http";
+import type { Caller } from "./identity.ts";
 import { limitsOf, WEBHOOK_DELIVERIES_PER_MINUTE, writes } from "./limits.ts";
+import type { RateLimitWaker } from "./rate-limit-wake.ts";
 import { storageFailed } from "./storage.ts";
 import { TenantLimited, type TenantRequest, type TenantResponse, TenantSkew, tenantSkewed } from "./tenant-api.ts";
 
 export type RateLimit = { limit(options: { key: string }): Promise<{ success: boolean }> };
 
-export type WriteRateRefusal = { writeRateLimited: string };
+export type WriteRateRefusal = { writeRateLimited: string; resetsAt?: string };
 
 type TenantStub = {
   handle(request: TenantRequest): Promise<TenantResponse>;
-  handleForTenant(request: TenantRequest, writes: number): Promise<TenantResponse | WriteRateRefusal>;
+  handleForTenant(
+    request: TenantRequest,
+    writes: number,
+    waker: RateLimitWaker | null,
+  ): Promise<TenantResponse | WriteRateRefusal>;
 };
 type TenantNamespace = { getByName(name: string): TenantStub };
 
@@ -23,11 +29,18 @@ export type RateLimitedEnv<N extends TenantNamespace> = {
 
 const RATE_WINDOW_SECONDS = 60;
 
-export class RateLimited extends Error {}
+export class RateLimited extends Error {
+  readonly retryAfterSeconds: number;
+
+  constructor(message: string, retryAfterSeconds: number) {
+    super(message);
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
 
 type Charge = { rate: RateLimit; perMinute: number; what: string };
 
-const meters = new WeakMap<object, (tenantId: string, charge: "Request" | "Write") => Promise<void>>();
+const meters = new WeakMap<object, (caller: Caller, request: Request) => Promise<void>>();
 
 export const rateLimited = <N extends TenantNamespace, E extends RateLimitedEnv<N>>(
   env: E,
@@ -56,11 +69,12 @@ export const rateLimited = <N extends TenantNamespace, E extends RateLimitedEnv<
     if (held !== undefined) return held;
     const charging = rate.limit({ key: bucket }).then(({ success }) => {
       if (success) return;
-      throw new RateLimited(`tenant ${tenantId} sent more than ${perMinute} ${what} in a minute`);
+      throw new RateLimited(`tenant ${tenantId} sent more than ${perMinute} ${what} in a minute`, RATE_WINDOW_SECONDS);
     });
     charged.set(key, charging);
     return charging;
   };
+  let turn: { tenantId: string; waker: RateLimitWaker } | null = null;
   const wrote = new Set<string>();
   const stubOf = (tenantId: string, stub: TenantStub): TenantStub =>
     new Proxy(stub, {
@@ -71,8 +85,18 @@ export const rateLimited = <N extends TenantNamespace, E extends RateLimitedEnv<
           if (writes(request.operation)) await charge(tenantId, "Write");
           const counted = writes(request.operation) && webhook === undefined && !wrote.has(tenantId);
           if (counted) wrote.add(tenantId);
-          const response = await target.handleForTenant(request, counted ? 1 : 0);
-          if ("writeRateLimited" in response) throw new RateLimited(response.writeRateLimited);
+          const response = await target.handleForTenant(
+            request,
+            counted ? 1 : 0,
+            turn?.tenantId === tenantId ? turn.waker : null,
+          );
+          if ("writeRateLimited" in response) {
+            const { writeRateLimited, resetsAt } = response;
+            throw new RateLimited(
+              writeRateLimited,
+              resetsAt === undefined ? RATE_WINDOW_SECONDS : secondsUntil(resetsAt),
+            );
+          }
           return response;
         };
       },
@@ -84,12 +108,20 @@ export const rateLimited = <N extends TenantNamespace, E extends RateLimitedEnv<
     },
   });
   const limited = { ...env, TENANT: tenants };
-  meters.set(limited, charge);
+  meters.set(limited, (caller, request) => {
+    const { origin, tenantId } = caller;
+    const action = `${request.method} ${new URL(request.url).pathname}`;
+    turn =
+      origin.kind === "Turn"
+        ? { tenantId, waker: { sessionId: origin.sessionId, turnId: origin.turnId, action } }
+        : null;
+    return charge(tenantId, "Request");
+  });
   return limited;
 };
 
-export const admitCaller = async (env: object, tenantId: string): Promise<void> => {
-  await meters.get(env)?.(tenantId, "Request");
+export const admitCaller = async (env: object, caller: Caller, request: Request): Promise<void> => {
+  await meters.get(env)?.(caller, request);
 };
 
 const secondsUntil = (at: string): number => Math.max(1, Math.ceil((Date.parse(at) - Date.now()) / 1000));
@@ -102,9 +134,9 @@ export const limitRefused = (error: unknown): Response => {
         code: "RateLimited",
         title: "Too many requests",
         detail: `${error.message}; nothing of this request was written`,
-        fix: `Retry after ${RATE_WINDOW_SECONDS} seconds, and send fewer requests a minute`,
+        fix: `Retry after ${error.retryAfterSeconds} seconds, and send fewer requests a minute`,
       },
-      { "retry-after": String(RATE_WINDOW_SECONDS) },
+      { "retry-after": String(error.retryAfterSeconds) },
     );
   }
   if (error instanceof TenantLimited) {

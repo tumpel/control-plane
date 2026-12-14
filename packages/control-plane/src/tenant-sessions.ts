@@ -132,6 +132,7 @@ import {
   type Unplaceable,
 } from "./placement";
 import { signerOf } from "./presign";
+import { cancelWakes } from "./rate-limit-wake.ts";
 import {
   bootArchitectures,
   bootFor,
@@ -3991,6 +3992,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (session.state === "Archived") return { kind: "Archived" };
     if (session.state === "Stopping") {
       cancelResend(this.ctx.storage, sessionId);
+      cancelWakes(this.ctx.storage, sessionId);
       const latest = this.latestTurn(sessionId, null);
       if (latest === null) throw new Error(`session ${sessionId} has no turn, though a start always offers one`);
       const pending = this.ctx.storage.sql
@@ -4037,6 +4039,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const held = session.state === "Stopped" ? this.waitingTurns(sessionId) : [];
       if (held[0] !== undefined && cancelledBy === null) return { kind: "InFlight", turnId: held[0] };
       cancelResend(this.ctx.storage, sessionId);
+      cancelWakes(this.ctx.storage, sessionId);
       const detail = `${cancelledBy} stopped the session and cancelled the turn while it waited for a box`;
       this.ctx.storage.transactionSync(() => {
         for (const turnId of held) this.cancelWaiting(sessionId, turnId, "Cancelled", detail, now);
@@ -4063,6 +4066,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (latest === null) throw new Error(`session ${sessionId} has no turn, though a start always offers one`);
     this.setSessionState(sessionId, "Stopping", now);
     cancelResend(this.ctx.storage, sessionId);
+    cancelWakes(this.ctx.storage, sessionId);
     const stopping = { ...session, state: "Stopping", updated_at: now };
     await this.stopBox(tenantId, stopping, latest);
     return { kind: "Stopping", session: this.presentSession(tenantId, sessionId) };
@@ -4078,6 +4082,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const detail = "the session was archived while the turn waited for a box, so the turn never ran";
     for (const turnId of this.waitingTurns(sessionId)) this.cancelWaiting(sessionId, turnId, "Cancelled", detail, now);
     cancelResend(this.ctx.storage, sessionId);
+    cancelWakes(this.ctx.storage, sessionId);
     const discards = session.state === "Idle" || (session.state === "Suspended" && !diskGone);
     const { restoring, storageKeys } = this.ctx.storage.transactionSync(() => {
       if (discards) {
