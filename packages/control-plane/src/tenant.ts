@@ -1602,9 +1602,13 @@ export class Tenant extends TenantArbiters {
       case "UpdateArbiter":
         this.editArbiter(tenantId, write.arbiterId, write.arbiter, now);
         return null;
-      case "DeleteArbiter":
-        this.deleteArbiter(tenantId, write.arbiterId);
+      case "DeleteArbiter": {
+        const deleted = this.deleteArbiter(tenantId, write.arbiterId);
+        if (deleted.kind === "InCrew") {
+          throw new Error(`arbiter ${write.arbiterId} is still picked by crews ${deleted.crews.join(", ")}`);
+        }
         return null;
+      }
       case "CreateCrew":
         this.writeConfigCrew(tenantId, null, write.crew, now);
         return null;
@@ -1619,6 +1623,9 @@ export class Tenant extends TenantArbiters {
 
   private deletedDuringApply(tenantId: string, writes: ConfigWrite[]): string | null {
     const created = new Set(writes.flatMap((write) => (write.kind === "CreateSecretSet" ? [write.secretSetId] : [])));
+    const createdArbiters = new Set(
+      writes.flatMap((write) => (write.kind === "CreateArbiter" ? [write.arbiter.name] : [])),
+    );
     for (const write of writes) {
       if (write.kind === "CreatePersona" || write.kind === "UpdatePersona") {
         const ids =
@@ -1650,7 +1657,11 @@ export class Tenant extends TenantArbiters {
       }
       if (write.kind === "CreateCrew" || write.kind === "UpdateCrew") {
         const { picker } = write.crew;
-        if (picker.kind === "Arbiter" && this.arbiterNamed(tenantId, picker.arbiterName) === null) {
+        if (
+          picker.kind === "Arbiter" &&
+          !createdArbiters.has(picker.arbiterName) &&
+          this.arbiterNamed(tenantId, picker.arbiterName) === null
+        ) {
           return `arbiter ${picker.arbiterName}`;
         }
       }

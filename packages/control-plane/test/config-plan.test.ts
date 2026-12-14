@@ -733,7 +733,7 @@ test("crews plan by name: create, keep, update, delete, and stay when left out, 
       live([]),
     ),
     problems(
-      'crew "web" names arbiter "jev", which your tenant does not have; create it first, or pick with the Foreman',
+      'crew "web" names arbiter "jev", which your tenant will not hold after this apply; add it to arbiters, or pick with the Foreman',
     ),
   );
 });

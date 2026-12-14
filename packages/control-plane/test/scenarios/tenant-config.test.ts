@@ -670,3 +670,46 @@ test("config apply creates a crew with the persona it names in one apply, and de
   );
   assert.deepEqual(await getJson("/v1/crews"), []);
 });
+
+test("config apply creates an arbiter and the crew it picks in one apply, and refuses to drop an arbiter a crew still picks", async () => {
+  const local = { "reviewer/CLAUDE.md": REVIEWER_MEMORY, "reviewer/settings.json": REVIEWER_SETTINGS };
+  const crew = {
+    name: "review",
+    foremanPersonaName: "Reviewer",
+    members: [{ personaName: "Reviewer", model: "claude-test", description: "Reviews" }],
+    picker: { kind: "Arbiter", arbiterName: "referee" },
+  };
+  const arbiter = { name: "referee", provider: "OpenRouter", model: "typesafe/jev-1.14", secretSetName: "prod" };
+  const config = { ...FIXTURE, arbiters: [arbiter], crews: [crew] };
+  const created = (await apply(config, local, SECRET)).map(
+    (change) => `${change.action} ${change.resource} ${change.name}`,
+  );
+  assert.ok(created.includes("Create Arbiter referee"), created.join("; "));
+  assert.ok(created.indexOf("Create Arbiter referee") < created.indexOf("Create Crew review"), created.join("; "));
+  assert.deepEqual(await plan(config, local), []);
+
+  for (const dropped of [
+    { ...FIXTURE, arbiters: [] },
+    { ...FIXTURE, arbiters: [], crews: [crew] },
+  ]) {
+    const body = { config: dropped, secretValues: [], expiryValues: [] };
+    const planned = await world.postJson("/v1/tenant-config/plan", { ...body, files: files(local).digests }, bearer);
+    assert.equal(planned.status, 422);
+    assert.match(ProblemSchema.parse(await planned.json()).detail, /crew "review" names arbiter "referee"/);
+    const refused = await world.postJson("/v1/tenant-config/apply", { ...body, files: files(local).inline }, bearer);
+    assert.equal(refused.status, 422);
+    assert.match(ProblemSchema.parse(await refused.json()).detail, /crew "review" names arbiter "referee"/);
+  }
+  const arbiters = ArbiterSchema.array().parse(await getJson("/v1/arbiters"));
+  assert.ok(arbiters.some(({ name }) => name === "referee"));
+
+  assert.deepEqual(
+    (await apply({ ...FIXTURE, arbiters: [], crews: [] }, local, SECRET))
+      .filter((change) => change.resource === "Crew" || change.name === "referee")
+      .map((change) => [change.action, change.resource, change.name]),
+    [
+      ["Delete", "Crew", "review"],
+      ["Delete", "Arbiter", "referee"],
+    ],
+  );
+});
