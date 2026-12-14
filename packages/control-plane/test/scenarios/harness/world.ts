@@ -29,6 +29,7 @@ import { z } from "zod";
 import type { StoredControlMessage } from "../../../src/channel/protocol.ts";
 import { CLAUDE_CODE_VERSION } from "../../../src/harness-catalog.ts";
 import { newId } from "../../../src/id.ts";
+import type { RateLimitWaker } from "../../../src/rate-limit-wake.ts";
 import type { TenantRequest } from "../../../src/tenant-api.ts";
 import { CLAUDE_CODE_AMD64_RELEASE } from "../../release-fixture.ts";
 import { TEST_SETTINGS } from "../../timing.ts";
@@ -524,7 +525,7 @@ export class World {
 
   tenantRpc(): {
     handle(request: TenantRequest): Promise<unknown>;
-    handleForTenant(request: TenantRequest, writes: number): Promise<unknown>;
+    handleForTenant(request: TenantRequest, writes: number, waker: RateLimitWaker | null): Promise<unknown>;
   } {
     return this.tenants.instance(this.owner.tenantId).object as ReturnType<World["tenantRpc"]>;
   }

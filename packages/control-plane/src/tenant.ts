@@ -51,7 +51,7 @@ import {
 import { meteredState } from "./metered-state.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
 import type { WriteRateRefusal } from "./rate-limit.ts";
-import { dueWakes, storeWake, takeWake, wakePrompt } from "./rate-limit-wake.ts";
+import { dueWakes, type RateLimitWaker, storeWake, takeWake, wakePrompt } from "./rate-limit-wake.ts";
 import {
   legacySetsDetail,
   type MemberUpdate,
@@ -86,7 +86,7 @@ import {
 import { TenantArbiters } from "./tenant-arbiters.ts";
 import { appendEvent, eventCursor, type ListEventsInput, type Listed, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
-import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, type Sent, sealContext } from "./tenant-sessions";
+import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, sealContext, type TurnSend } from "./tenant-sessions";
 import type { Trigger, TriggerRouteDelta } from "./tenant-triggers.ts";
 import { type DueResend, dueResends, pendingResend, takeResend } from "./turn-resend.ts";
 import { uniquely, type Written } from "./unique-write.ts";
@@ -303,9 +303,31 @@ export class Tenant extends TenantArbiters {
     hosts: TenantInput<"sendTurn">["hosts"],
     now: number,
   ): Promise<void> {
-    const storage = this.ctx.storage;
     const caller = this.resendCaller(turnId, sessionId, principalId, storedCaller);
     const send = { prompt, ...(goal === null ? {} : { goal }) };
+    await this.sendDue(tenantId, sessionId, send, caller, hosts, now, () => takeResend(this.ctx.storage, turnId));
+  }
+
+  private async wakeDue(tenantId: string, now: number): Promise<void> {
+    const due = dueWakes(this.ctx.storage, new Date(now).toISOString());
+    if (due.length === 0) return;
+    const hosts = await this.hostRecords(tenantId);
+    for (const wake of due) {
+      const caller = { kind: "Person" as const, principalId: wake.principalId };
+      const send = { prompt: wakePrompt(wake) };
+      await this.sendDue(tenantId, wake.sessionId, send, caller, hosts, now, () => takeWake(this.ctx.storage, wake));
+    }
+  }
+
+  private async sendDue(
+    tenantId: string,
+    sessionId: string,
+    send: TurnSend,
+    caller: TenantInput<"sendTurn">["caller"],
+    hosts: TenantInput<"sendTurn">["hosts"],
+    now: number,
+    take: () => boolean,
+  ): Promise<void> {
     const record = this.sendRefused(caller, hosts, now);
     const sent = await this.sendTurn(
       tenantId,
@@ -314,49 +336,12 @@ export class Tenant extends TenantArbiters {
       caller,
       hosts,
       now,
-      () => (takeResend(storage, turnId) ? null : { kind: "NotFound" }),
+      () => (take() ? null : { kind: "NotFound" }),
       (launch, session, refusal) => {
-        if (takeResend(storage, turnId)) record(launch, session, refusal);
+        if (take()) record(launch, session, refusal);
       },
     );
-    if (sent.kind === "Sent" || !takeResend(storage, turnId)) return;
-    await this.recordFailedSend(tenantId, caller, sessionId, sent, hosts, now);
-  }
-
-  private async wakeDue(tenantId: string, now: number): Promise<void> {
-    const storage = this.ctx.storage;
-    const due = dueWakes(storage, new Date(now).toISOString());
-    if (due.length === 0) return;
-    const hosts = await this.hostRecords(tenantId);
-    for (const wake of due) {
-      const { sessionId, principalId } = wake;
-      const caller = { kind: "Person" as const, principalId };
-      const record = this.sendRefused(caller, hosts, now);
-      const sent = await this.sendTurn(
-        tenantId,
-        sessionId,
-        { prompt: wakePrompt(wake) },
-        caller,
-        hosts,
-        now,
-        () => (takeWake(storage, sessionId) ? null : { kind: "NotFound" }),
-        (launch, session, refusal) => {
-          if (takeWake(storage, sessionId)) record(launch, session, refusal);
-        },
-      );
-      if (sent.kind === "Sent" || !takeWake(storage, sessionId)) continue;
-      await this.recordFailedSend(tenantId, caller, sessionId, sent, hosts, now);
-    }
-  }
-
-  private async recordFailedSend(
-    tenantId: string,
-    caller: TenantInput<"sendTurn">["caller"],
-    sessionId: string,
-    sent: Exclude<Sent, { kind: "Sent" }>,
-    hosts: TenantInput<"sendTurn">["hosts"],
-    now: number,
-  ): Promise<void> {
+    if (sent.kind === "Sent" || !take()) return;
     const session = await this.readSession(tenantId, sessionId);
     if (session === null) return;
     const failure = sendFailure(sent, sessionId, session, hosts);
@@ -399,12 +384,21 @@ export class Tenant extends TenantArbiters {
     this.usageMeter().retier(stored.tier, this.limits.profile.usage, Date.now());
   }
 
-  private writeRateRefusal(writes: number, now: number): WriteRateRefusal | null {
+  private async writeRateRefusal(
+    writes: number,
+    now: number,
+    waker: RateLimitWaker | null,
+  ): Promise<WriteRateRefusal | null> {
     if (writes === 0) return null;
     const start = windowStart("Minute", now);
     if (this.writeWindow.start !== start) this.writeWindow = { start, writes: 0 };
     const { writesPerMinute } = this.limits.profile;
     if (this.writeWindow.writes + writes > writesPerMinute) {
+      if (waker !== null) {
+        const iso = (at: number): string => new Date(at).toISOString();
+        storeWake(this.ctx.storage, waker, iso(now), iso(windowEnd("Minute", now)));
+        await this.armAlarm();
+      }
       return {
         writeRateLimited: `tenant ${this.tenantName()} sent more than ${writesPerMinute} writing requests in a minute`,
       };
@@ -542,11 +536,15 @@ export class Tenant extends TenantArbiters {
     socket.close(code, reason);
   }
 
-  async handleForTenant(request: TenantRequest, writes: number): Promise<TenantResponse | WriteRateRefusal> {
+  async handleForTenant(
+    request: TenantRequest,
+    writes: number,
+    waker: RateLimitWaker | null,
+  ): Promise<TenantResponse | WriteRateRefusal> {
     await this.opened;
     const operation = typeof request.operation === "string" ? request.operation : "";
     await this.settleTier();
-    const refused = this.writeRateRefusal(writes, Date.now());
+    const refused = await this.writeRateRefusal(writes, Date.now(), waker);
     if (refused !== null) return refused;
     const spent = UNMETERED.has(operation) ? null : this.usageMeter().spent(operation, Date.now());
     if (spent !== null) return spent;
@@ -561,14 +559,6 @@ export class Tenant extends TenantArbiters {
     await this.meterUsage(operation);
     await this.finish();
     return response;
-  }
-
-  async wakeAfterRateLimit(sessionId: string, operation: string): Promise<void> {
-    await this.opened;
-    const now = Date.now();
-    const iso = (at: number): string => new Date(at).toISOString();
-    storeWake(this.ctx.storage, sessionId, operation, iso(now), iso(windowEnd("Minute", now)));
-    await this.armAlarm();
   }
 
   async deleteSnapshot({ storageKey }: SnapshotDeletionMessage): Promise<void> {
