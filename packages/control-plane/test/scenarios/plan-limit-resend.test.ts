@@ -254,7 +254,7 @@ test("a cleanup fault leaves the next resend armed", async (t) => {
   assert.equal((await host.next("TurnOffer")).sessionId, waiting.sessionId);
 });
 
-test("a resend fault leaves the next resend and pack cleanup armed", async (t) => {
+test("a throwing resend records its refusal and leaves the next resend and pack cleanup armed", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
@@ -287,6 +287,19 @@ test("a resend fault leaves the next resend and pack cleanup armed", async (t) =
   await world.tick(reset - Date.now());
   await assert.rejects(world.alarmStep(), /release lookup failed/);
   head.mock.restore();
+
+  const listed = await world.fetch(world.owner, "GET", "/v1/events?afterEventId=0&event=StartRefused");
+  const { events } = z.object({ events: StartRefusedEventSchema.array() }).parse(await listed.json());
+  assert.deepEqual(
+    events.map((event) => ({ operation: event.operation, refusal: event.refusal, caller: event.caller })),
+    [
+      {
+        operation: "Send",
+        refusal: { code: "NoHostAvailable", detail: "release lookup failed" },
+        caller: { kind: "Person", principalId: PRINCIPAL_ID },
+      },
+    ],
+  );
 
   assert.ok(await world.alarmStep());
   assert.equal((await host.next("TurnOffer")).sessionId, second.sessionId);

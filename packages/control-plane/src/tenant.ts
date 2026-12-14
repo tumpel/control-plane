@@ -16,6 +16,7 @@ import {
 } from "@tumpel/schemas";
 import { and, eq, getTableColumns, inArray, type SQL } from "drizzle-orm";
 import type { z } from "zod";
+import { errorOf } from "./backoff.ts";
 import type { ConfigWrite } from "./configs.ts";
 import { tenantLimits, tenants } from "./db/central-schema.ts";
 import { centralDb, durableDb } from "./db/client.ts";
@@ -286,14 +287,30 @@ export class Tenant extends TenantArbiters {
     const storage = this.ctx.storage;
     const due = dueResends(storage, new Date(now).toISOString());
     if (due.length === 0) return;
-    let hosts: Promise<TenantInput<"sendTurn">["hosts"]> | undefined;
+    const hosts = await this.hostRecords(tenantId);
     for (const resend of due) {
       if (pendingResend(storage, resend.turnId) === undefined) continue;
       await this.armAlarm(resend.turnId);
-      hosts ??= this.hostRecords(tenantId);
-      await hosts
-        .then((records) => this.resend(tenantId, resend, records, now))
-        .finally(() => takeResend(storage, resend.turnId));
+      try {
+        await this.resend(tenantId, resend, hosts, now).catch(async (error: unknown) => {
+          const caller = this.resendCaller(
+            resend.turnId,
+            resend.sessionId,
+            resend.principalId,
+            resend.caller,
+          );
+          await this.recordSendRefusal({
+            tenantId,
+            caller,
+            sessionId: resend.sessionId,
+            now,
+            refusal: startRefusal("NoHostAvailable", errorOf(error).message),
+          });
+          throw error;
+        });
+      } finally {
+        takeResend(storage, resend.turnId);
+      }
     }
   }
 
