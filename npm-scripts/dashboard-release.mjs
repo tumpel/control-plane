@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { exactChecks } from "./release-github.mjs";
 
@@ -77,6 +78,16 @@ export const dashboardIntegrity = (url, bytes, checksum) => {
   return `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
 };
 
+export const dashboardOpenapi = (bytes) => {
+  const manifest = JSON.parse(
+    execFileSync("tar", ["-xzO", "package/package.json"], { input: bytes, encoding: "utf8" }),
+  );
+  const url = manifest.devDependencies?.["@tumpel/openapi"];
+  if (typeof url !== "string")
+    throw new Error("Dashboard manifest names no @tumpel/openapi; publish a dashboard built on a protocol release.");
+  return url;
+};
+
 export const verifyDashboardRelease = async ({ event, github, download }) => {
   const release = dashboardReleaseEvent(event);
   const commit = await github(`/repos/${REPOSITORY}/commits/${event.tag}`);
@@ -85,12 +96,14 @@ export const verifyDashboardRelease = async ({ event, github, download }) => {
   verifyDashboardProvenance(release, { commit, ancestry, published });
   await exactChecks(github, REPOSITORY, release.sha);
   const integrity = {};
+  let openapi;
   for (const [name, url] of Object.entries(release.urls)) {
     const bytes = await download(url);
     const checksum = (await download(`${url}.sha256`)).toString("utf8");
     integrity[name] = dashboardIntegrity(url, bytes, checksum);
+    if (name === "dashboard") openapi = dashboardOpenapi(bytes);
   }
-  return { ...release, integrity };
+  return { ...release, integrity, openapi };
 };
 
 export const releaseNeedsUpdate = (release, versions) =>

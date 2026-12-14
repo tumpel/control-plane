@@ -13,7 +13,7 @@ const DEPENDENCIES = [
 export const upsertDashboardPull = async (github, release, existing) => {
   const body = {
     title: `fix(dashboard): update dashboard and pages to ${release.version}`,
-    body: `### What?\nUpdate dashboard and pages to ${release.version}.\n\n### Why?\nShip the published dashboard after its exact source checks pass.\n\n### How?\nVerify source ${release.sha} and both published checksums, then update both dependency URLs and their lock. Required checks and review govern squash auto-merge.\n\nRefs tumpel/deploy#37\nRefs tumpel/deploy#40\n`,
+    body: `### What?\nUpdate dashboard and pages to ${release.version}.\n\n### Why?\nShip the published dashboard after its exact source checks pass.\n\n### How?\nVerify source ${release.sha} and both published checksums, then update both dependency URLs, the dashboard-openapi alias the dashboard was built on, and their lock. Required checks and review govern squash auto-merge.\n\nRefs tumpel/deploy#37\nRefs tumpel/deploy#40\n`,
   };
   const pull = existing
     ? await github(`/repos/${REPOSITORY}/pulls/${existing.number}`, { method: "PATCH", body })
@@ -37,6 +37,7 @@ export const writeDashboardDependencies = (root, release) => {
   for (const [path, dependency, name] of DEPENDENCIES) {
     const manifest = JSON.parse(readFileSync(join(root, path), "utf8"));
     manifest.dependencies[dependency] = release.urls[name];
+    if (name === "dashboard") manifest.devDependencies["dashboard-openapi"] = release.openapi;
     writeFileSync(join(root, path), `${JSON.stringify(manifest, null, 2)}\n`);
   }
 };

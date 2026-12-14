@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { updateDashboard } from "./dashboard-bot.mjs";
-import { dashboardAssets } from "./dashboard-release.mjs";
+import { dashboardAssets, dashboardOpenapi } from "./dashboard-release.mjs";
 import { githubApi } from "./release-github.mjs";
 
 test("an orphaned bot branch gets a replacement PR whose failed auto-merge setup succeeds on retry", async (t) => {
@@ -31,6 +31,8 @@ test("an orphaned bot branch gets a replacement PR whose failed auto-merge setup
   const lockSeed = { name: "release-test", lockfileVersion: 3, packages: {} };
   const release = { version: "0.10.0-rc.2", sha: "a".repeat(40), urls: dashboardAssets("0.10.0-rc.2"), integrity: {} };
   const cache = join(directory, "cache");
+  const openapi = (version) =>
+    `https://github.com/tumpel/protocol/releases/download/v${version}/tumpel-openapi-${version}.tgz`;
   writeFileSync(join(root, ".npmrc"), `cache=${cache}\noffline=true\n`);
   for (const [workspace, name, dependency] of [
     ["dashboard-site", "dashboard", "@tumpel/dashboard"],
@@ -40,11 +42,22 @@ test("an orphaned bot branch gets a replacement PR whose failed auto-merge setup
     mkdirSync(workspacePath, { recursive: true });
     writeFileSync(
       join(workspacePath, "package.json"),
-      JSON.stringify({ name: workspace, dependencies: { [dependency]: dashboardAssets("0.9.0")[name] } }),
+      JSON.stringify({
+        name: workspace,
+        dependencies: { [dependency]: dashboardAssets("0.9.0")[name] },
+        devDependencies: name === "dashboard" ? { "dashboard-openapi": openapi("1.0.0") } : {},
+      }),
     );
     const packed = join(directory, name, "package");
     mkdirSync(packed, { recursive: true });
-    writeFileSync(join(packed, "package.json"), JSON.stringify({ name: dependency, version: release.version }));
+    writeFileSync(
+      join(packed, "package.json"),
+      JSON.stringify({
+        name: dependency,
+        version: release.version,
+        devDependencies: { "@tumpel/openapi": openapi("1.1.0") },
+      }),
+    );
     const tarball = join(directory, `${name}.tgz`);
     execFileSync("tar", ["-czf", tarball, "-C", join(directory, name), "package"]);
     release.integrity[name] = `sha512-${createHash("sha512").update(readFileSync(tarball)).digest("base64")}`;
@@ -55,6 +68,19 @@ test("an orphaned bot branch gets a replacement PR whose failed auto-merge setup
       integrity: release.integrity[name],
     };
   }
+  release.openapi = dashboardOpenapi(readFileSync(join(directory, "dashboard.tgz")));
+  const spec = join(directory, "openapi", "package");
+  mkdirSync(spec, { recursive: true });
+  writeFileSync(join(spec, "package.json"), JSON.stringify({ name: "@tumpel/openapi", version: "1.1.0" }));
+  const specTarball = join(directory, "openapi.tgz");
+  execFileSync("tar", ["-czf", specTarball, "-C", join(directory, "openapi"), "package"]);
+  execFileSync("npm", ["cache", "add", specTarball, "--cache", cache], { cwd: root });
+  lockSeed.packages["node_modules/dashboard-openapi"] = {
+    name: "@tumpel/openapi",
+    version: "1.1.0",
+    resolved: release.openapi,
+    integrity: `sha512-${createHash("sha512").update(readFileSync(specTarball)).digest("base64")}`,
+  };
   writeFileSync(join(root, "package-lock.json"), JSON.stringify(lockSeed));
   git("add", ".");
   git("commit", "-m", "chore: seed main");
@@ -105,6 +131,12 @@ test("an orphaned bot branch gets a replacement PR whose failed auto-merge setup
     assert.equal(lock.packages[`node_modules/@tumpel/${name}`].resolved, release.urls[name]);
     assert.equal(lock.packages[`node_modules/@tumpel/${name}`].integrity, release.integrity[name]);
   }
+  assert.equal(release.openapi, openapi("1.1.0"));
+  assert.equal(
+    JSON.parse(git("show", `${updated}:packages/dashboard-site/package.json`)).devDependencies["dashboard-openapi"],
+    release.openapi,
+  );
+  assert.equal(lock.packages["node_modules/dashboard-openapi"].resolved, release.openapi);
   assert.deepEqual(await updateDashboard({ root, token: "test-update", github, release }), { status: "pending" });
   assert.equal(git("ls-remote", "origin", "refs/heads/bot/update-dashboard").split(/\s/)[0], updated);
   assert.deepEqual(
