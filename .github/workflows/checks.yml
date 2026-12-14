@@ -23,5 +23,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run check
+      - name: Demo only, never merge - serve a protocol without Persona.harness
+        run: node -e 'const f="node_modules/@tumpel/openapi/openapi.json";const fs=require("fs");const s=JSON.parse(fs.readFileSync(f));const p=s.components.schemas.Persona;delete p.properties.harness;p.required=p.required.filter(n=>n!=="harness");fs.writeFileSync(f,JSON.stringify(s))'
       - run: npm run dashboard:protocol
       - run: npm test
