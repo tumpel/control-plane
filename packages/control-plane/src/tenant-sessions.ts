@@ -4097,7 +4097,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const detail = "the session was archived while the turn waited for a box, so the turn never ran";
     const discards = session.state === "Idle" || (session.state === "Suspended" && !diskGone);
     const { restoring, storageKeys } = this.ctx.storage.transactionSync(() => {
-      for (const turnId of this.waitingTurns(sessionId)) this.cancelWaiting(sessionId, turnId, "Cancelled", detail, now);
+      for (const turnId of this.waitingTurns(sessionId))
+        this.cancelWaiting(sessionId, turnId, "Cancelled", detail, now);
       cancelResend(this.ctx.storage, sessionId);
       cancelWakes(this.ctx.storage, sessionId);
       if (discards) {

@@ -271,8 +271,7 @@ test("SessionArchived ends Active and Paused subscriptions without a later deliv
   assert.equal((await world.subscription(paused.subscriptionId)).cursorEventId, paused.cursorEventId);
   assert.equal(
     Number(
-      world.tenantSql().exec("SELECT COUNT(*) AS count FROM turns WHERE session_id = ?", foreman.sessionId).one()
-        .count,
+      world.tenantSql().exec("SELECT COUNT(*) AS count FROM turns WHERE session_id = ?", foreman.sessionId).one().count,
     ),
     1,
   );
