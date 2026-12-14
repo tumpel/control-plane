@@ -1395,7 +1395,7 @@ suite("sessions", () => {
     await until("the secret set holding the rewritten file", keys, (read) => read[0]?.expiresAt === refreshedAt);
   });
 
-  test("a Gemini sign-in stores oauth_creds.json, and a turn with an unlisted model gets it as a file", async () => {
+  test("a Gemini sign-in stores oauth_creds.json, and a turn gets it as a file", async () => {
     const { bearer, host, hostId, tenantId, getJson, github, tool } = await tenant();
     const rows = () => world.rowsWritten({ tenantId, token: "" }) + world.db.sql.rowsWritten + world.hostRows(hostId);
     const credsFile = (bytes: number) =>
@@ -1451,7 +1451,7 @@ suite("sessions", () => {
     assert.equal(persona.status, 200, await persona.clone().text());
     const { personaId } = PersonaSchema.parse(await persona.json());
     const start = { repository: "https://github.com/acme/app.git", personaId, prompt: "hello" };
-    const model = "gemini-2.5-pro";
+    const model = "pro";
     await tool("tumpel_session_start", { ...start, model }, StartedSessionSchema);
     const turn = await host.next("TurnOffer");
     assert.equal(turn.model, model);
@@ -1537,6 +1537,63 @@ suite("sessions", () => {
     assert.equal(offer.credential.credentialFile, undefined);
   });
 
+  test("a start refuses a model outside a Listed credential's models and leaves a ProviderChecked one unchecked", async () => {
+    const { bearer, host, tenantId, getJson } = await tenant();
+    await installPrebuiltApp(tenantId);
+    const personaOf = async (secrets: unknown[]): Promise<string> => {
+      const created = await postJson("/v1/secret-sets", { name: `Codex ${newId()}`, secrets }, bearer);
+      assert.equal(created.status, 200, await created.clone().text());
+      const { secretSetId } = SecretSetSchema.parse(await created.json());
+      const persona = await postJson(
+        "/v1/personas",
+        { name: `Codex ${newId()}`, harness: "Codex", secretSetId, connectorIds: [], files: [] },
+        bearer,
+      );
+      assert.equal(persona.status, 200, await persona.clone().text());
+      return PersonaSchema.parse(await persona.json()).personaId;
+    };
+    const start = { repository: "https://github.com/prebuilt/app", model: "gpt-5.3-codex", prompt: "hello" };
+    const listed = [
+      "gpt-6.2-sol",
+      "gpt-6.2-astra",
+      "gpt-6.1-sol",
+      "gpt-6.1-terra",
+      "gpt-6-astra",
+      "gpt-6-sol",
+      "gpt-6-luna",
+      "gpt-5.6-sol",
+      "gpt-5.6-terra",
+      "gpt-5.6-luna",
+    ];
+
+    const chatgpt = await personaOf([
+      {
+        kind: "CredentialFile",
+        name: "CODEX_AUTH_JSON",
+        provider: "OpenAi",
+        expiresAt: "2099-01-01T00:00:00Z",
+        value: "{}",
+      },
+    ]);
+    const refused = await postJson("/v1/sessions", { ...start, personaId: chatgpt }, bearer);
+    assert.equal(refused.status, 422);
+    const problem = ProblemSchema.parse(await refused.json());
+    assert.equal(problem.code, "InvalidRequest");
+    assert.ok(problem.detail.includes(start.model), problem.detail);
+    assert.ok(problem.detail.includes(listed.join(", ")), problem.detail);
+    const events = await getJson("/v1/events?afterEventId=0&event=StartRefused", EventPageSchema);
+    assert.equal(events.events.length, 1);
+    const [event] = events.events;
+    assert.ok(event?.event === "StartRefused");
+    assert.equal(event.refusal.code, "ModelUnsupported");
+
+    const apiKey = await personaOf([{ kind: "Variable", name: "OPENAI_API_KEY", value: "sk-test" }]);
+    const started = await postJson("/v1/sessions", { ...start, personaId: apiKey }, bearer);
+    assert.equal(started.status, 200, await started.clone().text());
+    const { turn } = StartedSessionSchema.parse(await started.json());
+    assert.equal((await host.next("TurnOffer")).turnId, turn.turnId);
+  });
+
   for (const secrets of [
     [{ kind: "Variable", name: "MISTRAL_API_KEY", value: "pi-e2e-key" }],
     [
@@ -1585,7 +1642,7 @@ suite("sessions", () => {
     );
   }
 
-  test("a Vibe start on a model the catalog does not list passes it to the host with the Mistral key", async () => {
+  test("a Vibe start passes its listed model to the host with the Mistral key", async () => {
     const { bearer, host, tenantId, tool } = await tenant();
     await installPrebuiltApp(tenantId);
     const created = await postJson(
@@ -1605,7 +1662,7 @@ suite("sessions", () => {
     );
     assert.equal(persona.status, 200, await persona.clone().text());
     const { personaId } = PersonaSchema.parse(await persona.json());
-    const model = "mistral-medium-3.5";
+    const model = "mistral-large-4-0";
     await tool(
       "tumpel_session_start",
       { repository: "https://github.com/prebuilt/app", personaId, model, prompt: "hello" },
