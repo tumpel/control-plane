@@ -1,46 +1,48 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { decode, ProblemCodeSchema } from "@tumpel/schemas";
-import { protocolBreaks } from "./dashboard-protocol.mjs";
+import { aliasMismatch, protocolBreaks } from "./dashboard-protocol.mjs";
 
-const spec = (schemaMap) => ({
-  paths: {
-    "/v1/prebuilds/{id}": {
-      get: {
-        responses: { 200: { content: { "application/json": { schema: { $ref: "#/components/schemas/Prebuild" } } } } },
-      },
-    },
-  },
-  components: { schemas: schemaMap },
+const spec = (name) =>
+  JSON.parse(readFileSync(new URL(`../node_modules/${name}/openapi.json`, import.meta.url), "utf8"));
+const pinned = spec("dashboard-openapi");
+
+test("the served protocol keeps every response the pinned dashboard reads", () => {
+  assert.deepEqual(protocolBreaks(pinned, spec("@tumpel/openapi")), []);
 });
 
-const closedClient = (_key, value) => ProblemCodeSchema.safeParse(value);
-
-test("a required response field the served protocol drops is a break", () => {
-  const pinned = spec({
-    Prebuild: { type: "object", required: ["id", "provider"], properties: { id: {}, provider: {} } },
-  });
-  const served = spec({ Prebuild: { type: "object", required: ["id"], properties: { id: {} } } });
-  assert.deepEqual(protocolBreaks(pinned, served, decode), ["removed required Prebuild.provider"]);
+test("a required field dropped from a response a pinned operation reads is a break", () => {
+  const served = spec("@tumpel/openapi");
+  const created = served.components.schemas.InvitationCreated;
+  created.required = created.required.filter((field) => field !== "acceptUrl");
+  assert.deepEqual(protocolBreaks(pinned, served), ["POST /v1/invitations 200: acceptUrl no longer required"]);
 });
 
-test("a new enum value breaks a client that parses closed and passes one that decodes it as unrecognised", () => {
-  const prebuild = {
+test("an operation that answers a new schema without a required field is a break while the old schema stays", () => {
+  const served = spec("@tumpel/openapi");
+  const { acceptUrl, ...properties } = served.components.schemas.InvitationCreated.properties;
+  served.components.schemas.InvitationSent = {
     type: "object",
-    required: ["code"],
-    properties: { code: { $ref: "#/components/schemas/ProblemCode" } },
+    required: ["invitation"],
+    properties,
   };
-  const pinned = spec({ Prebuild: prebuild, ProblemCode: { type: "string", enum: ["NotFound"] } });
-  const served = spec({ Prebuild: prebuild, ProblemCode: { type: "string", enum: ["NotFound", "Teapot"] } });
-  assert.deepEqual(protocolBreaks(pinned, served, closedClient), ["new ProblemCode.Teapot"]);
-  assert.deepEqual(protocolBreaks(pinned, served, decode), []);
+  served.paths["/v1/invitations"].post.responses["200"].content["application/json"].schema = {
+    $ref: "#/components/schemas/InvitationSent",
+  };
+  assert.deepEqual(protocolBreaks(pinned, served), ["POST /v1/invitations 200: acceptUrl no longer required"]);
 });
 
-test("a change to a schema no response reaches is not a break", () => {
-  const pinned = spec({
-    Prebuild: { type: "object", required: ["id"], properties: { id: {} } },
-    PrebuildStart: { type: "object", required: ["template"], properties: { template: {} } },
-  });
-  const served = spec({ Prebuild: { type: "object", required: ["id"], properties: { id: {} } } });
-  assert.deepEqual(protocolBreaks(pinned, served, decode), []);
+test("a pinned operation the served protocol drops is a break", () => {
+  const served = spec("@tumpel/openapi");
+  delete served.paths["/v1/invitations"].post;
+  assert.deepEqual(protocolBreaks(pinned, served), ["POST /v1/invitations: operation removed"]);
+});
+
+test("an alias that differs from the dashboard's manifest names both URLs", () => {
+  const built = "https://github.com/tumpel/protocol/releases/download/v1.1.0-rc.1/tumpel-openapi-1.1.0-rc.1.tgz";
+  const alias = "https://github.com/tumpel/protocol/releases/download/v1.0.0-rc.123/tumpel-openapi-1.0.0-rc.123.tgz";
+  assert.equal(
+    aliasMismatch({ version: "0.20.0", devDependencies: { "@tumpel/openapi": built } }, alias),
+    `::error::Dashboard 0.20.0 was built on ${built}, but packages/dashboard-site pins dashboard-openapi to ${alias}. Set dashboard-openapi to ${built} and run npm install.`,
+  );
 });
