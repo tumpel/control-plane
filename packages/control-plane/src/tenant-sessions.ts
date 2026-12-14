@@ -1981,7 +1981,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (session === null || (queued === null && turn?.state !== "Offered")) return null;
     const now = Date.now();
     if (session.state === "Idle") {
-      if (drain.refused.has(session.host_id)) return null;
+      if (drain.refused.has(session.host_id) || this.reportRefusesOffer(session.host_id) === "Refused") return null;
       if (session.harness === "Antigravity") {
         const { hosts, usages } = await this.drainReads(tenantId, drain);
         const eligible = this.harnessHosts(session.harness, hosts, usages);
