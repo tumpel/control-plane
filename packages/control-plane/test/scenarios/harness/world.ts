@@ -1,14 +1,7 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { register } from "node:module";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { mock } from "node:test";
-import { fileURLToPath } from "node:url";
-import { serialize, setFlagsFromString } from "node:v8";
-import { runInNewContext } from "node:vm";
+import { mock, type TestContext } from "node:test";
 import {
   type BoxRetentionSchema,
   DeviceAuthorizationSchema,
@@ -48,7 +41,6 @@ import {
   Runtime,
   type ServerSocket,
   type Storage,
-  type StorageCopy,
 } from "./runtime.ts";
 import { type RequestInit, request, ScenarioServer, settle } from "./server.ts";
 import { hostKey, Supervisor, type SupervisorOptions, until } from "./supervisor.ts";
@@ -60,31 +52,6 @@ export type { TurnOffer } from "./supervisor.ts";
 register("./hooks.mjs", import.meta.url);
 
 const SOURCE = new URL("../../../src/", import.meta.url);
-const BUDGET_CHILD = fileURLToPath(new URL("./budget-child.ts", import.meta.url));
-const WORST_CI_CHILD_MS = 40.7;
-export const COLD_CHILD_BUDGET_MS = Math.ceil((WORST_CI_CHILD_MS * 1.25) / 5) * 5;
-
-setFlagsFromString("--expose-gc");
-const gc = runInNewContext("gc") as (options: { type: "minor" }) => void;
-const collectYoungGarbage = (): void => gc({ type: "minor" });
-
-const cpuMs = (): number => {
-  const { user, system } = process.cpuUsage();
-  return (user + system) / 1000;
-};
-
-export type BudgetCase =
-  | { kind: "Operation"; operation: string; input: unknown }
-  | { kind: "CleanupStep"; step: number };
-
-export type Seeded = {
-  now: number;
-  tenantId: string;
-  tenant: StorageCopy;
-  store: ReturnType<R2Bucket["copy"]>;
-  db: string;
-  vars: Record<string, unknown>;
-};
 const MIGRATIONS = new URL("../../../migrations/", import.meta.url);
 
 type DurableObjectClass = new (ctx: never, env: never) => object;
@@ -158,6 +125,50 @@ type TenantOperations = Record<string, (input: never) => unknown> & {
 };
 const REPOSITORY = "https://github.com/acme/app";
 
+const STORE_OPERATIONS = ["get", "head", "put", "delete", "list"] as const;
+
+export type Work = { calls: Record<string, number>; rowsReturned: number };
+type Statement = { query: string; params: unknown[] };
+
+export const tracksWork = (t: TestContext, world: World): (() => Work) & { statements: Statement[] } => {
+  const store = STORE_OPERATIONS.map((operation) => [operation, t.mock.method(world.store, operation)] as const);
+  const exec = t.mock.method(world.tenantSql(), "exec");
+  const statements: Statement[] = [];
+  const read = () => {
+    statements.push(...exec.mock.calls.map(({ arguments: [query, ...params] }) => ({ query, params })));
+    const work = {
+      calls: Object.fromEntries(
+        store.flatMap(([operation, spy]) => (spy.mock.callCount() === 0 ? [] : [[operation, spy.mock.callCount()]])),
+      ),
+      rowsReturned: exec.mock.calls.reduce((rows, call) => rows + (call.result?.toArray().length ?? 0), 0),
+    };
+    for (const [, spy] of store) spy.mock.restore();
+    exec.mock.restore();
+    return work;
+  };
+  return Object.assign(read, { statements });
+};
+
+export const queryPlan = (world: World, statements: Statement[]): { detail: string; query: string }[] =>
+  statements.flatMap(({ query, params }) =>
+    world
+      .tenantStorage(TENANT_ID)
+      .sql.db.prepare(`EXPLAIN QUERY PLAN ${query}`)
+      .all(...(params as (string | number | null)[]))
+      .map((row) => ({ detail: String(row.detail), query })),
+  );
+
+export const cleanupSteps = async (t: TestContext, world: World): Promise<Work[]> => {
+  const steps: Work[] = [];
+  for (;;) {
+    const work = tracksWork(t, world);
+    const fired = await world.alarmStep();
+    const step = work();
+    if (!fired) return steps;
+    steps.push(step);
+  }
+};
+
 export const SETTINGS = TEST_SETTINGS;
 export const BUDGETS = { memoryBudgetMib: 30000, memoryHeldMib: 0, diskBudgetMib: 10_000_000, diskHeldMib: 0 };
 
@@ -192,7 +203,6 @@ export class World {
   readonly releases = new R2Bucket();
   readonly db = new D1Database(migratedDatabase(MIGRATIONS));
   private readonly hosts = new Map<string, Supervisor>();
-  private readonly seedDirectories: string[] = [];
   private readonly dispatcher = new Agent();
   readonly dataPoints: { blobs?: string[]; doubles?: number[]; indexes?: string[] }[] = [];
   readonly deletionSends: DeletionSend[] = [];
@@ -632,70 +642,6 @@ export class World {
     return supervisor;
   }
 
-  private async coldMs<T>(step: () => Promise<T>): Promise<{ result: T; ms: number }> {
-    collectYoungGarbage();
-    const started = cpuMs();
-    const result = await step();
-    const ms = cpuMs() - started;
-    await this.runtime.settle();
-    return { result, ms };
-  }
-
-  computeMs(operation: string, input: unknown): Promise<{ result: unknown; ms: number }> {
-    return this.coldMs(() => this.api.call(operation, input));
-  }
-
-  async seeded(): Promise<string> {
-    await this.runtime.settle();
-    const vars = Object.fromEntries(
-      Object.entries(this.env).filter(
-        ([name, value]) => typeof value === "string" || name === "TUMPEL_SETTINGS" || name === "TUMPEL_LIMITS",
-      ),
-    );
-    const directory = mkdtempSync(join(tmpdir(), "budget-"));
-    this.seedDirectories.push(directory);
-    const db = join(directory, "central.sqlite");
-    this.db.sql.db.exec(`VACUUM INTO '${db}'`);
-    const seeded: Seeded = {
-      now: Date.now(),
-      tenantId: TENANT_ID,
-      tenant: this.tenantStorage(TENANT_ID).copy(join(directory, "tenant.sqlite")),
-      store: this.store.copy(),
-      db,
-      vars,
-    };
-    const path = join(directory, "seeded.bin");
-    writeFileSync(path, serialize(seeded));
-    return path;
-  }
-
-  childRun(seeded: string, budgetCase: BudgetCase): { ms: number | null; result?: unknown } {
-    const output = execFileSync(
-      process.execPath,
-      ["--single-threaded", BUDGET_CHILD, seeded, JSON.stringify(budgetCase)],
-      {
-        encoding: "utf8",
-        maxBuffer: 64 * 1024 * 1024,
-      },
-    );
-    return z
-      .object({ ms: z.number().nullable(), result: z.unknown().optional() })
-      .parse(JSON.parse(output.trim().split("\n").at(-1) ?? ""));
-  }
-
-  childCleanupStepMs(seeded: string, step: number): number | null {
-    return this.childRun(seeded, { kind: "CleanupStep", step }).ms;
-  }
-
-  childCleanupSteps(seeded: string): number[] {
-    const steps: number[] = [];
-    for (let ms = this.childCleanupStepMs(seeded, 1); ms !== null; ) {
-      steps.push(ms);
-      ms = this.childCleanupStepMs(seeded, steps.length + 1);
-    }
-    return steps;
-  }
-
   private async dueAlarm(tenantId: string): Promise<(() => Promise<void>) | null> {
     const { object, ctx } = this.tenants.instance(tenantId);
     const at = ctx.storage.alarmAt;
@@ -716,11 +662,6 @@ export class World {
     const fired = await this.alarmFire(tenantId);
     if (fired) await this.runtime.settle();
     return fired;
-  }
-
-  async alarmStepMs(tenantId: string = TENANT_ID): Promise<number | null> {
-    const alarm = await this.dueAlarm(tenantId);
-    return alarm === null ? null : (await this.coldMs(alarm)).ms;
   }
 
   hostOnline(name: string): Promise<Host> {
@@ -958,7 +899,6 @@ export class World {
     const faults = flight.faults;
     flight.reset();
     this.runtime.close();
-    for (const directory of this.seedDirectories) rmSync(directory, { recursive: true });
     assert.deepEqual(faults, [], "a Durable Object or the Worker threw during the scenario");
   }
 }

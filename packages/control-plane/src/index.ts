@@ -212,6 +212,7 @@ import {
   wantsHtml,
 } from "./pages";
 import { patchFiles, personaFileKey, readPersona, type StoredPersona, UPLOAD_TTL_SECONDS } from "./persona-files";
+import { freeSlots } from "./placement.ts";
 import { handlePrebuildTemplates } from "./prebuild-templates.ts";
 import { handlePrebuilds } from "./prebuilds";
 import { type SignerEnv, signerOf } from "./presign";
@@ -220,6 +221,7 @@ import { admitCaller, limitRefused, type RateLimit, rateLimited } from "./rate-l
 import { handleRecallWebhook, isRecallWebhook } from "./recall-webhooks.ts";
 import { noticeRelease } from "./release-notices.ts";
 import { readRelease } from "./releases";
+import { handleRulings } from "./rulings.ts";
 import {
   keyPrefixMismatch,
   type PersonaSecretFields,
@@ -398,6 +400,7 @@ const TURN_WRITES: readonly (readonly [string, RegExp])[] = [
   ["PUT", /^\/v1\/arbiters\/[^/]+$/],
   ["DELETE", /^\/v1\/arbiters\/[^/]+$/],
   ["POST", /^\/v1\/arbiters\/[^/]+\/rulings$/],
+  ["PUT", /^\/v1\/rulings\/[^/]+\/outcome$/],
   ["POST", /^\/v1\/tenant-config\/plan$/],
   ["POST", /^\/v1\/prebuilds\/preview$/],
 ];
@@ -1394,8 +1397,16 @@ const handleListHosts = async (request: Request, _url: URL, env: Env): Promise<R
 const handleListHostUsage = async (request: Request, _url: URL, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
+  const [hosts, { usage }] = await Promise.all([
+    listHosts(env, caller.tenantId),
+    tenantApi(env.TENANT, caller.tenantId).call("listHostUsage", { tenantId: caller.tenantId }),
+  ]);
+  const byHost = new Map(hosts.map((host) => [host.hostId, host]));
   return json(
-    (await tenantApi(env.TENANT, caller.tenantId).call("listHostUsage", { tenantId: caller.tenantId })).usage,
+    usage.flatMap((row) => {
+      const host = byHost.get(row.hostId);
+      return host === undefined ? [] : [{ ...row, freeSlots: freeSlots(row, host) }];
+    }),
   );
 };
 
@@ -2120,6 +2131,7 @@ const routeRequest = async (request: Request, url: URL, env: Env): Promise<Respo
     (await handleSubscriptions(request, url, env, deviceCaller)) ??
     (await handlePushSubscriptions(request, url, env, deviceCaller)) ??
     (await handleArbiters(request, url, env, deviceCaller)) ??
+    (await handleRulings(request, url, env, deviceCaller)) ??
     (await handleTriggers(request, url, env, deviceCaller)) ??
     (await handleWebhooks(request, url, env, deviceCaller)) ??
     (await handleCrews(request, url, env, deviceCaller)) ??

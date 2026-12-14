@@ -1982,7 +1982,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (session === null || (queued === null && turn?.state !== "Offered")) return null;
     const now = Date.now();
     if (session.state === "Idle") {
-      if (drain.refused.has(session.host_id)) return null;
+      if (drain.refused.has(session.host_id) || this.reportRefusesOffer(session.host_id) === "Refused") return null;
       if (session.harness === "Antigravity") {
         const { hosts, usages } = await this.drainReads(tenantId, drain);
         const eligible = this.harnessHosts(session.harness, hosts, usages);
@@ -5023,6 +5023,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .get();
     if (spine !== undefined) variables.push({ name: "RECALL_SPINE_ITEM", value: spine.spineItem });
     variables.push({ name: "RECALL_PROVIDER_SESSION_ID", value: session.session_id });
+    variables.push({ name: "TUMPEL_SESSION_ID", value: session.session_id });
     if (recall !== undefined) {
       const hostName = guest.host.name.trim();
       const sessionName = session.name?.trim();

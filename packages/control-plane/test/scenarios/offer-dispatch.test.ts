@@ -24,6 +24,11 @@ test("an unacked offer is resent with the secret set used to build each grant", 
     original.credential.variables.some(({ name, value }) => name === keyName && value === "sk-ant-scenario"),
     "the original grant carries the default set's key",
   );
+  const sessionVariable = { name: "TUMPEL_SESSION_ID", value: original.sessionId };
+  assert.deepEqual(
+    original.credential.variables.find(({ name }) => name === sessionVariable.name),
+    sessionVariable,
+  );
 
   const replacementKey = "sk-ant-second";
   const { written } = CreateSecretSetResultSchema.parse(
@@ -61,6 +66,10 @@ test("an unacked offer is resent with the secret set used to build each grant", 
   assert.ok(
     resent.credential.variables.some(({ name, value }) => name === keyName && value === replacementKey),
     "the resent grant carries the replacement set's key",
+  );
+  assert.deepEqual(
+    resent.credential.variables.find(({ name }) => name === sessionVariable.name),
+    sessionVariable,
   );
 });
 
