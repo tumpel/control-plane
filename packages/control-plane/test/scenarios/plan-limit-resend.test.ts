@@ -293,7 +293,12 @@ test("a throwing resend records StorageFailed and leaves the next resend and pac
   assert.deepEqual(
     events
       .filter((event) => event.reason === "StorageFailed")
-      .map((event) => ({ turnId: event.turnId, sessionId: event.sessionId, reason: event.reason, detail: event.detail })),
+      .map((event) => ({
+        turnId: event.turnId,
+        sessionId: event.sessionId,
+        reason: event.reason,
+        detail: event.detail,
+      })),
     [
       {
         turnId: first.turnId,
