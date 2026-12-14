@@ -295,7 +295,7 @@ test("a throwing resend records its refusal and leaves the next resend and pack 
     [
       {
         operation: "Send",
-        refusal: { code: "NoHostAvailable", detail: "release lookup failed" },
+        refusal: { code: "ImageNotReleased", detail: "release lookup failed" },
         caller: { kind: "Person", principalId: PRINCIPAL_ID },
       },
     ],

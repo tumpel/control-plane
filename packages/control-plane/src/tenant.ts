@@ -299,7 +299,7 @@ export class Tenant extends TenantArbiters {
             caller,
             sessionId: resend.sessionId,
             now,
-            refusal: startRefusal("NoHostAvailable", errorOf(error).message),
+            refusal: startRefusal("ImageNotReleased", errorOf(error).message),
           });
           throw error;
         });
