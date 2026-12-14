@@ -698,8 +698,7 @@ const toolRefusal = (caller: Caller, toolIds: string[] | undefined, operation: s
 const personaCrewSubscriptionsDetail = (name: string, subscriptionIds: string[]): string => {
   const limit = ProblemSchema.shape.detail.maxLength;
   const detail = (listed: string[], omitted: number): string => {
-    const omission =
-      omitted === 0 ? "" : `; ${omitted} matching subscription${omitted === 1 ? "" : "s"} omitted`;
+    const omission = omitted === 0 ? "" : `; ${omitted} matching subscription${omitted === 1 ? "" : "s"} omitted`;
     return `persona ${name} cannot disable tumpel MCP while crew subscriptions ${listed.join(", ")} are Active or Paused${omission}`;
   };
   const full = detail(subscriptionIds, 0);
