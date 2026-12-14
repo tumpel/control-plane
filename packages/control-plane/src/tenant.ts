@@ -293,12 +293,7 @@ export class Tenant extends TenantArbiters {
       await this.armAlarm(resend.turnId);
       try {
         await this.resend(tenantId, resend, hosts, now).catch(async (error: unknown) => {
-          const caller = this.resendCaller(
-            resend.turnId,
-            resend.sessionId,
-            resend.principalId,
-            resend.caller,
-          );
+          const caller = this.resendCaller(resend.turnId, resend.sessionId, resend.principalId, resend.caller);
           await this.recordSendRefusal({
             tenantId,
             caller,
