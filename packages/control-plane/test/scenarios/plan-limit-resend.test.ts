@@ -98,7 +98,7 @@ test("a drained resend backs off for ten stored retries, then records its last r
 
   await world.tick(reset - Date.now());
   const initialWrites = world.tenantRowsWritten();
-  const rejected = t.mock.method(world.tenantStorage(), "setAlarm", async () => {
+  const rejected = t.mock.method(world.tenantStorage(), "setAlarm", async (_at: number | Date) => {
     throw new Error("retry alarm refused");
   });
   await assert.rejects(world.alarmStep(), /retry alarm refused/);
