@@ -36,7 +36,11 @@ test("a start on a full host waits Queued in queued_starts alone and runs under 
   assert.equal(session.state, "Queued");
   assert.equal(turn.state, "Offered");
   assert.equal(session.lastTurnId, turn.turnId);
-  assert.equal(world.tenantRowsWritten() - before, 3, "one queued_starts row and its two unique keys");
+  assert.equal(
+    world.tenantRowsWritten() - before,
+    4,
+    "one queued_starts row, its two unique keys and its created index entry",
+  );
   assert.deepEqual(
     sql
       .exec<{ session_id: string; turn_id: string }>("SELECT session_id, turn_id FROM queued_starts")
