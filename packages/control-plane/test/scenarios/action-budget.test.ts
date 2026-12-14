@@ -102,31 +102,24 @@ const generate = (schema: unknown, known: Known, key: string): unknown => {
 
 const DESTRUCTIVE = /^(delete|archive|forget|revoke|remove|stop|cancel|clear|purge|disconnect|restore)/;
 
-type Result = { label: string; rows: number; calls: number };
+type Result = { label: string; rowsReturned: number; calls: number };
 
 const counted = async (
   t: TestContext,
   world: World,
   name: string,
-  build: () => unknown,
+  input: unknown,
   results: Result[],
-  broken: string[],
   label = name,
 ): Promise<void> => {
-  try {
-    const input = build();
-    await world.restartTenant();
-    const work = tracksWork(t, world);
-    await world.call(name, input).finally(() => {
-      const { rows, calls } = work();
-      results.push({ label, rows, calls: Object.values(calls).reduce((sum, count) => sum + count, 0) });
-    });
-  } catch (error) {
-    broken.push(`${label}: ${error instanceof Error ? error.message : String(error)}`);
-  }
+  await world.restartTenant();
+  const work = tracksWork(t, world);
+  await world.call(name, input);
+  const { rowsReturned, calls } = work();
+  results.push({ label, rowsReturned, calls: Object.values(calls).reduce((sum, count) => sum + count, 0) });
 };
 
-test("every Tenant API operation and host frame reads within its budget of rows and store calls once after a restart on a loaded tenant", {
+test("every Tenant API operation and host frame stays within its budget of rows returned and store calls once after a restart on a loaded tenant", {
   timeout: 900_000,
 }, async (t) => {
   const loaded = await loadedTenant(t);
@@ -159,12 +152,11 @@ test("every Tenant API operation and host frame reads within its budget of rows 
     boxId: offer.boxId,
   };
   const results: Result[] = [];
-  const broken: string[] = [];
   const operations = Object.entries(TENANT_OPERATIONS)
     .filter(([name]) => !MEASURED_ON_THEIR_OWN.has(name))
     .sort(([a], [b]) => Number(DESTRUCTIVE.test(a)) - Number(DESTRUCTIVE.test(b)));
   for (const [name, operation] of operations) {
-    await counted(t, world, name, () => generate(operation.input, known, name), results, broken);
+    await counted(t, world, name, generate(operation.input, known, name), results);
   }
   const members = (defOf(HostFrameSchema.shape.message).getter as () => unknown)();
   for (const option of defOf(members).options as unknown[]) {
@@ -172,23 +164,19 @@ test("every Tenant API operation and host frame reads within its budget of rows 
     if (["TelemetryBatch", "TurnLine", "SnapshotUploadsRenew"].includes(type)) continue;
     const operation =
       type === "SupervisorUpdateStep" || type === "SupervisorUpdateFailed" ? "supervisorUpdate" : "hostMessage";
-    await counted(
-      t,
-      world,
-      operation,
-      () => {
-        const message = generate(option, known, "message");
-        if (operation === "supervisorUpdate") return { hostId: known.hostId, message };
-        return { tenantId: TENANT_ID, hostId: known.hostId, message };
-      },
-      results,
-      broken,
-      `frame ${type}`,
-    );
+    const message = generate(option, known, "message");
+    const input =
+      operation === "supervisorUpdate"
+        ? { hostId: known.hostId, message }
+        : { tenantId: TENANT_ID, hostId: known.hostId, message };
+    await counted(t, world, operation, input, results, `frame ${type}`);
   }
   const over = results
-    .filter(({ rows, calls }) => rows > ROW_BUDGET || calls > STORE_CALL_BUDGET)
-    .map(({ label, rows, calls }) => `${label}: ${rows} rows, ${calls} store calls`);
-  assert.deepEqual(over, [], `actions over ${ROW_BUDGET} rows or ${STORE_CALL_BUDGET} store calls`);
-  assert.deepEqual(broken, [], `actions the test could not run:\n${broken.join("\n")}`);
+    .filter(({ rowsReturned, calls }) => rowsReturned > ROW_BUDGET || calls > STORE_CALL_BUDGET)
+    .map(({ label, rowsReturned, calls }) => `${label}: ${rowsReturned} rows returned, ${calls} store calls`);
+  assert.deepEqual(
+    over,
+    [],
+    `actions returning over ${ROW_BUDGET} rows or making over ${STORE_CALL_BUDGET} store calls`,
+  );
 });

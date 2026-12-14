@@ -4,9 +4,9 @@ import { SessionSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { newId } from "../../src/id.ts";
 import { DIGESTS_PER_PART, sha256, storageKeyOf, storesTree, tree } from "./harness/snapshot-chunks.ts";
-import { cleanupStepsWork, TENANT_ID, tracksWork, UNMETERED, World } from "./harness/world.ts";
+import { cleanupSteps, TENANT_ID, tracksWork, UNMETERED, World } from "./harness/world.ts";
 
-test("a cold session list page of 50 on a tenant of 1400 sessions reads 50 rows and returns each session's last turn image and prebuild layer", {
+test("a cold session list page of 50 on a tenant of 1400 sessions returns 50 rows and each session's last turn image and prebuild layer", {
   timeout: 900_000,
 }, async (t) => {
   const world = await World.open({ limits: UNMETERED });
@@ -84,10 +84,14 @@ test("a cold session list page of 50 on a tenant of 1400 sessions reads 50 rows 
   await world.restartTenant();
   const work = tracksWork(t, world);
   const listed = await world.fetch(world.owner, "GET", "/v1/sessions?limit=50");
-  const { rows, calls } = work();
+  const { rowsReturned, calls } = work();
   assert.equal(listed.status, 200);
   const page = SessionSchema.array().parse(await listed.json());
-  assert.deepEqual({ rows, calls }, { rows: 50, calls: {} }, "the page reads one row a session and no stored object");
+  assert.deepEqual(
+    { rowsReturned, calls },
+    { rowsReturned: 50, calls: {} },
+    "the page returns one row a session and reads no stored object",
+  );
   assert.deepEqual(
     page.map(({ sessionId }) => sessionId),
     ordered.slice(0, 50),
@@ -144,14 +148,14 @@ test("a cleanup run beside 20 open uploads, one naming 16384 packs, reads each d
   await world.call("archiveSession", { tenantId: TENANT_ID, sessionId: archived, now: Date.now() });
   await world.tick(10 * 60_000);
   await world.restartTenant();
-  const steps = await cleanupStepsWork(t, world);
+  const steps = await cleanupSteps(t, world);
   assert.deepEqual(
     steps,
     [
-      { calls: {}, rows: 1 },
-      { calls: { get: 1 }, rows: 0 },
-      { calls: { get: 20, list: 20 }, rows: 20 },
-      { calls: { list: 21, delete: 1 }, rows: 21 },
+      { calls: {}, rowsReturned: 1 },
+      { calls: { get: 1 }, rowsReturned: 0 },
+      { calls: { get: 20, list: 20 }, rowsReturned: 20 },
+      { calls: { list: 21, delete: 1 }, rowsReturned: 21 },
     ],
     "the run reads each open upload's draft once and deletes the orphan in one call",
   );

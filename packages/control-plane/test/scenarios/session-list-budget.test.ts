@@ -5,7 +5,7 @@ import { z } from "zod";
 import { loadedTenant } from "./harness/loaded-tenant.ts";
 import { BUDGETS, TENANT_ID, tracksWork } from "./harness/world.ts";
 
-test("a session list page after a restart reads one row a session and no more as the tenant grows, and an unpaged list is refused", {
+test("a session list page after a restart returns one row a session, scans no table and reads no stored object as the tenant grows, and an unpaged list is refused", {
   timeout: 900_000,
 }, async (t) => {
   const { world, host, sessions } = await loadedTenant(t);
@@ -32,31 +32,43 @@ test("a session list page after a restart reads one row a session and no more as
     const session = await world.startSession({ prompt: `page session ${at}`, tags: [] });
     added.push(session.sessionId);
   }
-  const rowsRead = async (path: string): Promise<{ ids: string[]; rows: number }> => {
+  const sql = world.tenantStorage(TENANT_ID).sql;
+  const pageRead = async (path: string) => {
     await world.restartTenant();
     const work = tracksWork(t, world);
+    const exec = t.mock.method(sql, "exec");
     const listed = await world.fetch(world.owner, "GET", path);
-    const { rows } = work();
+    const statements = exec.mock.calls.map(({ arguments: [query, ...params] }) => ({ query, params }));
+    exec.mock.restore();
+    const { calls, rowsReturned } = work();
     assert.equal(listed.status, 200);
     const ids = SessionSchema.array()
       .parse(await listed.json())
       .map(({ sessionId }) => sessionId);
-    return { ids, rows };
+    const scans = statements.flatMap(({ query, params }) =>
+      sql.db
+        .prepare(`EXPLAIN QUERY PLAN ${query}`)
+        .all(...(params as (string | number | null)[]))
+        .map((row) => String(row.detail))
+        .filter((detail) => /^SCAN (sessions|turns|s|t)\b/.test(detail) && !detail.includes(" USING "))
+        .map((detail) => `${detail} in ${query}`),
+    );
+    return { ids, work: { calls, rowsReturned, scans } };
   };
   const ordered = [...sessions.toSorted(), ...added.toSorted()];
 
-  const first = await rowsRead("/v1/sessions?limit=50");
+  const first = await pageRead("/v1/sessions?limit=50");
   assert.deepEqual(first.ids, ordered.slice(0, 50));
-  assert.equal(first.rows, 50);
+  assert.deepEqual(first.work, { calls: {}, rowsReturned: 50, scans: [] });
 
   await world.tick(1);
   for (let at = 60; at < 90; at++) {
     const session = await world.startSession({ prompt: `page session ${at}`, tags: [] });
     added.push(session.sessionId);
   }
-  const grown = await rowsRead("/v1/sessions?limit=50");
+  const grown = await pageRead("/v1/sessions?limit=50");
   assert.deepEqual(grown.ids, first.ids);
-  assert.equal(grown.rows, first.rows);
+  assert.deepEqual(grown.work, first.work);
 
   const unpagedHttp = await world.fetch(world.owner, "GET", "/v1/sessions");
   assert.equal(unpagedHttp.status, 400);
@@ -85,7 +97,7 @@ test("a session list page after a restart reads one row a session and no more as
   let page = grown.ids;
   while (page.length === 50) {
     paged.push(...page);
-    page = (await rowsRead(`/v1/sessions?limit=50&after=${page.at(-1)}`)).ids;
+    page = (await pageRead(`/v1/sessions?limit=50&after=${page.at(-1)}`)).ids;
   }
   paged.push(...page);
   assert.equal(paged.length, 100);

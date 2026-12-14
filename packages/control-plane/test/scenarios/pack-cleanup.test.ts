@@ -16,7 +16,7 @@ import {
   tree,
   uploadsChunks,
 } from "./harness/snapshot-chunks.ts";
-import { cleanupStepsWork, type Host, UNMETERED, World } from "./harness/world.ts";
+import { cleanupSteps, type Host, UNMETERED, World } from "./harness/world.ts";
 
 const MINUTE_MS = 60_000;
 
@@ -74,12 +74,6 @@ const startsStored = async (
 const archives = (world: World, sessionId: string): Promise<unknown> =>
   world.call("archiveSession", { tenantId: TENANT_ID, sessionId, now: Date.now() });
 
-const cleanupSteps = async (world: World): Promise<number> => {
-  let steps = 0;
-  while (await world.alarmStep()) steps += 1;
-  return steps;
-};
-
 test("a cleanup run after a release deletes an orphan pack older than an hour, keeps a younger one and every live pack, and survives a restart between steps", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
@@ -100,14 +94,14 @@ test("a cleanup run after a release deletes an orphan pack older than an hour, k
   await world.tick(10 * MINUTE_MS);
   assert.ok(await world.alarmStep(), "the release starts a run after 10 minutes");
   await world.restartTenant();
-  const steps = await cleanupStepsWork(t, world);
+  const steps = await cleanupSteps(t, world);
 
   assert.deepEqual(
     steps,
     [
-      { calls: {}, rows: 1 },
-      { calls: { get: 1 }, rows: 0 },
-      { calls: { list: 1, delete: 1 }, rows: 1 },
+      { calls: {}, rowsReturned: 1 },
+      { calls: { get: 1 }, rowsReturned: 0 },
+      { calls: { list: 1, delete: 1 }, rowsReturned: 1 },
     ],
     "the restarted tenant runs a fresh run to its end",
   );
@@ -144,7 +138,7 @@ test("cleanup keeps packs from a stored snapshot's surviving index and drafts so
   await archives(world, archived.sessionId);
   await world.restartTenant();
   await world.tick(10 * MINUTE_MS);
-  await cleanupSteps(world);
+  await cleanupSteps(t, world);
 
   assert.equal(reported.mock.callCount(), 1);
   assert.match(String(reported.mock.calls[0]?.arguments[0]), /SnapshotManifestMissing/);
@@ -209,7 +203,7 @@ test("cleanup reports a damaged index and deletes orphan packs when the snapshot
 
   await archives(world, archived.sessionId);
   await world.tick(10 * MINUTE_MS);
-  await cleanupSteps(world);
+  await cleanupSteps(t, world);
 
   assert.equal(await world.store.head(orphan), null);
   assert.equal(await world.store.head(packKey(indexedChunk.packDigest)), null);
@@ -251,9 +245,9 @@ test("a snapshot stored during a run keeps the old pack it reuses from the snaps
   });
   await host.says({ type: "SnapshotDone", snapshotId: request.snapshotId, uploadedBytes: 0, chunkCount: 500 });
   assert.equal(await world.store.head(`${kept.storageKey}.packs`), null, "the newer snapshot released the older");
-  const steps = await cleanupSteps(world);
+  const steps = await cleanupSteps(t, world);
 
-  assert.ok(steps > 0, "the run finishes past the released input");
+  assert.ok(steps.length > 0, "the run finishes past the released input");
   assert.notEqual(await world.store.head(packKey(reused)), null, "the reused old pack stays");
 });
 
@@ -282,8 +276,8 @@ test("a pack only a failed upload names stays through a cleanup run, and another
   await world.tick(61 * MINUTE_MS);
   await archives(world, other.sessionId);
   await world.tick(10 * MINUTE_MS);
-  const steps = await cleanupSteps(world);
-  assert.ok(steps > 0, "the archive runs a cleanup");
+  const steps = await cleanupSteps(t, world);
+  assert.ok(steps.length > 0, "the archive runs a cleanup");
   assert.notEqual(await world.store.head(packKey(held)), null, "the failed upload's pack list keeps its pack");
 
   const second = await world.startSession({ prompt: "build on the held tree", tags: [] });
@@ -342,8 +336,8 @@ test("a refused snapshot's packs survive a cleanup run, so the box's next snapsh
   await world.tick(61 * MINUTE_MS);
   await archives(world, other.sessionId);
   await world.tick(10 * MINUTE_MS);
-  const steps = await cleanupSteps(world);
-  assert.ok(steps > 0, "the archive runs a cleanup");
+  const steps = await cleanupSteps(t, world);
+  assert.ok(steps.length > 0, "the archive runs a cleanup");
 
   const { turnId } = await world.sendTurn(session.sessionId, "change one file");
   const next = host.takeOffer();
@@ -407,9 +401,9 @@ test("a failure recorded before this change, with a draft and no pack list, has 
   await world.tick(61 * MINUTE_MS);
   await archives(world, other.sessionId);
   await world.tick(10 * MINUTE_MS);
-  const steps = await cleanupSteps(world);
+  const steps = await cleanupSteps(t, world);
 
-  assert.ok(steps > 0, "the archive runs a cleanup");
+  assert.ok(steps.length > 0, "the archive runs a cleanup");
   assert.notEqual(await world.store.head(packKey(held)), null, "the failure's draft keeps its pack");
 });
 
@@ -446,9 +440,9 @@ test("a refused snapshot released while a cleanup run lists its draft parts does
     }
     return listed;
   });
-  const steps = await cleanupSteps(world);
+  const steps = await cleanupSteps(t, world);
 
-  assert.ok(steps > 0, "the archive runs a cleanup");
+  assert.ok(steps.length > 0, "the archive runs a cleanup");
   assert.deepEqual(released, [`${refused.storageKey}.draft/00001`], "the run lists the part that goes");
   assert.equal(await world.tenantStorage(TENANT_ID).getAlarm(), null, "the run completes");
 });
@@ -481,9 +475,9 @@ test("an idle session whose last snapshot was refused does not stop cleanup: a r
   await world.tick(61 * MINUTE_MS);
   await archives(world, other.sessionId);
   await world.tick(10 * MINUTE_MS);
-  const steps = await cleanupSteps(world);
+  const steps = await cleanupSteps(t, world);
 
-  assert.ok(steps > 0, "the archive runs a cleanup");
+  assert.ok(steps.length > 0, "the archive runs a cleanup");
   assert.equal(await world.store.head(orphan), null, "the unrelated old orphan goes");
   assert.notEqual(await world.store.head(packKey(base)), null, "the refused snapshot's pack stays");
 });
@@ -524,9 +518,9 @@ test("a written pack object storage already holds is presigned again and survive
   await world.store.put(request.storageKey, JSON.stringify({ manifest: [root] }));
   await archives(world, other.sessionId);
   await world.tick(10 * MINUTE_MS);
-  const steps = await cleanupSteps(world);
+  const steps = await cleanupSteps(t, world);
 
-  assert.ok(steps > 0, "the archive runs a cleanup");
+  assert.ok(steps.length > 0, "the archive runs a cleanup");
   assert.notEqual(await world.store.head(packKey(written)), null, "the written pack stays");
 });
 
@@ -586,7 +580,7 @@ for (const action of ["rewrite", "reuse"]) {
       if (action === "rewrite") await world.store.put(packKey(raced), "pack");
       return listed;
     });
-    await cleanupSteps(world);
+    await cleanupSteps(t, world);
     t.mock.restoreAll();
     assert.ok(listedOldPack, "the snapshot first names the pack after the sweep lists it");
     assert.deepEqual(presigned, action === "rewrite" ? [raced] : []);
@@ -616,7 +610,7 @@ for (const action of ["rewrite", "reuse"]) {
 }
 
 for (const packsPerList of [30, 1]) {
-  test(`1400 archives in 10 minutes start one run over 1400 live snapshots of ${packsPerList} packs each, no step over a row per live snapshot or 100 GETs on a restarted tenant`, {
+  test(`1400 archives in 10 minutes start one run over 1400 live snapshots of ${packsPerList} packs each, no step returning over a row per live snapshot or making over 100 GETs on a restarted tenant`, {
     timeout: 600_000,
   }, async (t) => {
     const world = await World.open({ limits: UNMETERED });
@@ -656,7 +650,7 @@ for (const packsPerList of [30, 1]) {
       read.push(key);
       return get(key, options);
     });
-    const steps = await cleanupStepsWork(t, world);
+    const steps = await cleanupSteps(t, world);
     assert.ok(!read.includes(`${TENANT_ID}/live-packs.json`), "no cleanup step reads the live pack names");
     assert.ok(steps.length > 1, "one run of several steps");
     const most = Object.fromEntries(
@@ -666,9 +660,9 @@ for (const packsPerList of [30, 1]) {
       ]),
     );
     assert.deepEqual(
-      { rows: Math.max(...steps.map(({ rows }) => rows)), ...most },
-      { rows: 1401, get: 100, head: 0, put: 0, delete: 1, list: 1 },
-      "no step reads more than a row per live snapshot, 100 GETs, one LIST and one DELETE",
+      { rowsReturned: Math.max(...steps.map(({ rowsReturned }) => rowsReturned)), ...most },
+      { rowsReturned: 1401, get: 100, head: 0, put: 0, delete: 1, list: 1 },
+      "no step returns more than a row per live snapshot, 100 GETs, one LIST and one DELETE",
     );
     assert.equal(await world.tenantStorage(TENANT_ID).getAlarm(), null, "the archives fold into that one run");
     for (const key of orphans) assert.equal(await world.store.head(key), null, "every old orphan goes");
@@ -721,7 +715,7 @@ test("a draft that grows past 256 KiB between the sweep's draft mark and its del
   while (lists === 0) assert.ok(await world.alarmStep(), "the run reaches its first delete step");
 
   assert.notEqual(await world.store.head(orphan), null, "the step that saw the grown draft deletes nothing");
-  await cleanupSteps(world);
+  await cleanupSteps(t, world);
   assert.ok(lists > 1, "a later delete step lists again");
   assert.equal(await world.store.head(orphan), null, "the old orphan goes");
   assert.notEqual(await world.store.head(packKey(grown[0] ?? "")), null, "the grown draft's old pack stays");

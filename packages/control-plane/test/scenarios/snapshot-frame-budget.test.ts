@@ -14,7 +14,7 @@ import {
   storesTree,
   tree,
 } from "./harness/snapshot-chunks.ts";
-import { TENANT_ID, tracksWork, UNMETERED, World } from "./harness/world.ts";
+import { TENANT_ID, tracksWork, UNMETERED, type Work, World } from "./harness/world.ts";
 
 const RESTORED_CHUNKS = 200_000;
 
@@ -25,7 +25,7 @@ const RestoreReplySchema = z.object({
   }),
 });
 
-test("a host of the tenant gets the restore URLs of a 200000-chunk snapshot with no offered turn or open window, each part with one HEAD and no row read on a restarted tenant", {
+test("a host of the tenant gets the restore URLs of a 200000-chunk snapshot with no offered turn or open window, each part with one HEAD and no row returned on a restarted tenant", {
   timeout: 900_000,
 }, async (t) => {
   const world = await World.open({ limits: UNMETERED });
@@ -44,7 +44,7 @@ test("a host of the tenant gets the restore URLs of a 200000-chunk snapshot with
   await world.restartTenant();
 
   const asked = [[root], ...parts(chunks)];
-  const spent: { calls: Record<string, number>; rows: number }[] = [];
+  const spent: Work[] = [];
   for (const [at, part] of asked.entries()) {
     const input = {
       tenantId: TENANT_ID,
@@ -65,12 +65,12 @@ test("a host of the tenant gets the restore URLs of a 200000-chunk snapshot with
   }
   assert.deepEqual(
     spent,
-    asked.map(() => ({ calls: { head: 1 }, rows: 0 })),
-    "every part makes one HEAD and reads no row",
+    asked.map(() => ({ calls: { head: 1 }, rowsReturned: 0 })),
+    "every part makes one HEAD and returns no row",
   );
 });
 
-test("a chunk ask after a restart reads two rows and no stored object, whatever the size of the previous snapshot", {
+test("a chunk ask after a restart returns two rows and no stored object, whatever the size of the previous snapshot", {
   timeout: 900_000,
 }, async (t) => {
   const world = await World.open({ limits: UNMETERED });
@@ -102,7 +102,7 @@ test("a chunk ask after a restart reads two rows and no stored object, whatever 
       digests: chunks.slice(0, DIGESTS_PER_PART).map((chunk) => chunk.digest),
     },
   });
-  assert.deepEqual(work(), { calls: {}, rows: 2 }, "the ask reads two rows and no stored object");
+  assert.deepEqual(work(), { calls: {}, rowsReturned: 2 }, "the ask returns two rows and reads no stored object");
   assert.deepEqual(z.object({ reply: z.unknown() }).parse(result).reply, {
     type: "SnapshotChunksHeld",
     snapshotId: request.snapshotId,
@@ -170,7 +170,11 @@ for (const entries of [2_098, 32_768, 65_536]) {
     };
     const work = tracksWork(t, world);
     const result = await world.call("hostMessage", input);
-    assert.deepEqual(work(), { calls: { get: 1 }, rows: 3 }, "one GET of the whole .idx and three rows");
+    assert.deepEqual(
+      work(),
+      { calls: { get: 1 }, rowsReturned: 3 },
+      "one GET of the whole .idx and three rows returned",
+    );
     const { reply } = ChunkCheckReplySchema.parse(result);
     assert.deepEqual(reply, { type: "SnapshotChunkCheckHeld", snapshotId: request.snapshotId, check: 1, held });
   });

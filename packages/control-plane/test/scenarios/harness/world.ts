@@ -126,7 +126,9 @@ const REPOSITORY = "https://github.com/acme/app";
 
 const STORE_OPERATIONS = ["get", "head", "put", "delete", "list"] as const;
 
-export const tracksWork = (t: TestContext, world: World): (() => { calls: Record<string, number>; rows: number }) => {
+export type Work = { calls: Record<string, number>; rowsReturned: number };
+
+export const tracksWork = (t: TestContext, world: World): (() => Work) => {
   const store = STORE_OPERATIONS.map((operation) => [operation, t.mock.method(world.store, operation)] as const);
   const exec = t.mock.method(world.tenantSql(), "exec");
   return () => {
@@ -134,7 +136,7 @@ export const tracksWork = (t: TestContext, world: World): (() => { calls: Record
       calls: Object.fromEntries(
         store.flatMap(([operation, spy]) => (spy.mock.callCount() === 0 ? [] : [[operation, spy.mock.callCount()]])),
       ),
-      rows: exec.mock.calls.reduce((rows, call) => rows + (call.result?.toArray().length ?? 0), 0),
+      rowsReturned: exec.mock.calls.reduce((rows, call) => rows + (call.result?.toArray().length ?? 0), 0),
     };
     for (const [, spy] of store) spy.mock.restore();
     exec.mock.restore();
@@ -142,11 +144,8 @@ export const tracksWork = (t: TestContext, world: World): (() => { calls: Record
   };
 };
 
-export const cleanupStepsWork = async (
-  t: TestContext,
-  world: World,
-): Promise<{ calls: Record<string, number>; rows: number }[]> => {
-  const steps: { calls: Record<string, number>; rows: number }[] = [];
+export const cleanupSteps = async (t: TestContext, world: World): Promise<Work[]> => {
+  const steps: Work[] = [];
   for (;;) {
     const work = tracksWork(t, world);
     const fired = await world.alarmStep();

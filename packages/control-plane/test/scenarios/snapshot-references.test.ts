@@ -11,7 +11,7 @@ import {
   snapshotAsked,
   TENANT_ID,
 } from "./harness/snapshot-chunks.ts";
-import { type Host, tracksWork, UNMETERED, World } from "./harness/world.ts";
+import { cleanupSteps, type Host, tracksWork, UNMETERED, World } from "./harness/world.ts";
 
 const MINUTE_MS = 60_000;
 
@@ -103,12 +103,6 @@ const states = async (world: World, sessionId: string): Promise<string[]> =>
     (snapshot) => snapshot.outcome.state,
   );
 
-const cleanupSteps = async (world: World): Promise<number> => {
-  let steps = 0;
-  while (await world.alarmStep()) steps += 1;
-  return steps;
-};
-
 const releasesBoxes = async (host: Host): Promise<void> => {
   while (host.received("BoxTeardown").length > 0) {
     const teardown = z.object({ sessionId: z.string(), boxId: z.string() }).parse(host.take("BoxTeardown"));
@@ -194,7 +188,11 @@ test("a SnapshotPacks part and a SnapshotDone each make store calls for their ow
     { get: 2, list: 2, head: 32, put: 1 },
     "the commit reads the root and its draft part, and HEADs the 30 written packs, the root and the reused pack the part did not find",
   );
-  assert.deepEqual([packs.rows, done.rows], [2, 14], "the part and the commit each read their own rows alone");
+  assert.deepEqual(
+    [packs.rowsReturned, done.rowsReturned],
+    [2, 14],
+    "the part and the commit each return their own rows alone",
+  );
 });
 
 test("a SnapshotDone naming 3000 reused packs and 30 written ones HEADs only the written packs and the root, on a restarted tenant", {
@@ -472,10 +470,14 @@ test("part 400 reads none of the 399 earlier parts and the commit reads each par
 
   assert.deepEqual(doneResult, { reply: null }, "the SnapshotDone is stored");
   assert.deepEqual(await states(world, request.sessionId), ["Stored"]);
-  assert.deepEqual(part, { calls: { list: 1, put: 1 }, rows: 2 }, "part 400 lists its neighbours and writes its draft");
+  assert.deepEqual(
+    part,
+    { calls: { list: 1, put: 1 }, rowsReturned: 2 },
+    "part 400 lists its neighbours and writes its draft",
+  );
   assert.deepEqual(
     done,
-    { calls: { get: 401, list: 2, head: 1, put: 1 }, rows: 14 },
+    { calls: { get: 401, list: 2, head: 1, put: 1 }, rowsReturned: 14 },
     "the commit reads the root and each of the 400 parts once, and HEADs only the root",
   );
 });
@@ -560,7 +562,7 @@ test("a pack shared with another session survives a reset between a store and it
   await answers(world, back, snapshotAsked(back, session.sessionId), [sha256("third pack")], []);
   await world.tick(61 * MINUTE_MS);
   await world.tick(10 * MINUTE_MS);
-  assert.ok((await cleanupSteps(world)) > 0, "the collection starts a cleanup run");
+  assert.ok((await cleanupSteps(t, world)).length > 0, "the collection starts a cleanup run");
 
   assert.equal(await world.store.head(session.storageKey), null, "the third store collects the first snapshot");
   assert.notEqual(await world.store.head(packKey(shared)), null, "the other session's pack stays");
@@ -585,7 +587,7 @@ test("a part stored as packs and reused keeps its packs through a cleanup run, a
   await world.tick(61 * MINUTE_MS);
   await world.call("archiveSession", { tenantId: TENANT_ID, sessionId: archived.sessionId, now: Date.now() });
   await world.tick(10 * MINUTE_MS);
-  assert.ok((await cleanupSteps(world)) > 0, "the archive starts a cleanup run");
+  assert.ok((await cleanupSteps(t, world)).length > 0, "the archive starts a cleanup run");
 
   assert.equal(await world.store.head(packKey(archivedPack)), null, "the archived session's pack goes");
   for (const packDigest of [...reused, root.packDigest]) {
@@ -687,7 +689,7 @@ test("with two open requests, the first store keeps the previous snapshot until 
   await answers(world, host, first, [sha256("first pack")], []);
   await world.call("archiveSession", { tenantId: TENANT_ID, sessionId: other.sessionId, now: Date.now() });
   await world.tick(10 * MINUTE_MS);
-  assert.ok((await cleanupSteps(world)) > 0, "the archive starts a cleanup run");
+  assert.ok((await cleanupSteps(t, world)).length > 0, "the archive starts a cleanup run");
   assert.notEqual(await world.store.head(packKey(kept)), null, "the previous snapshot's pack stays");
   await answers(world, host, second, [], [kept]);
 
