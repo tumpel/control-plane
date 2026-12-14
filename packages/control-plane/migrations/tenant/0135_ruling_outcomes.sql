@@ -26,5 +26,6 @@ CREATE TABLE ruling_arbiter_models (
   ruling_id TEXT PRIMARY KEY REFERENCES rulings (ruling_id) ON DELETE CASCADE,
   model TEXT NOT NULL
 );
-INSERT INTO ruling_arbiter_models (ruling_id, model)
-  SELECT rulings.ruling_id, arbiters.model FROM rulings JOIN arbiters ON arbiters.arbiter_id = rulings.arbiter_id;
+-- A ruling from before this migration never captured its arbiter's model; the model the provider says answered is the
+-- closest record of what ran, while the arbiter's current model may have moved on since.
+INSERT INTO ruling_arbiter_models (ruling_id, model) SELECT ruling_id, model FROM rulings;
