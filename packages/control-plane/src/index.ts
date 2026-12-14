@@ -216,8 +216,9 @@ import { freeSlots } from "./placement.ts";
 import { handlePrebuildTemplates } from "./prebuild-templates.ts";
 import { handlePrebuilds } from "./prebuilds";
 import { type SignerEnv, signerOf } from "./presign";
+import { requestFailed } from "./problems.ts";
 import { handlePushSubscriptions } from "./push-subscriptions.ts";
-import { admitCaller, limitRefused, type RateLimit, rateLimited } from "./rate-limit.ts";
+import { admitCaller, type RateLimit, rateLimited } from "./rate-limit.ts";
 import { handleRecallWebhook, isRecallWebhook } from "./recall-webhooks.ts";
 import { noticeRelease } from "./release-notices.ts";
 import { readRelease } from "./releases";
@@ -2183,7 +2184,7 @@ const routeRequest = async (request: Request, url: URL, env: Env): Promise<Respo
 };
 
 const dispatch = (request: Request, url: URL, env: Env): Promise<Response> =>
-  routeRequest(request, url, env).catch(limitRefused);
+  routeRequest(request, url, env).catch(requestFailed);
 
 const signedWebhook = (pathname: string): "GitHub" | "Recall" | undefined => {
   if (pathname === GITHUB_WEBHOOK_PATH) return "GitHub";
@@ -2205,7 +2206,7 @@ export default {
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: { ...cors, "cache-control": "no-store" } });
     }
-    return withHeaders(await answer(request, url, env).catch(limitRefused), cors);
+    return withHeaders(await answer(request, url, env).catch(requestFailed), cors);
   },
   async queue(batch, env): Promise<void> {
     if (batch.queue === env.SESSION_ARCHIVE_QUEUE) return deleteSnapshots(batch, env);
