@@ -1,3 +1,4 @@
+-- bulk-data-reviewed: one retry timestamp and two ids per temporarily refused wake
 ALTER TABLE turn_resends ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE rate_limit_wakes ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
 
