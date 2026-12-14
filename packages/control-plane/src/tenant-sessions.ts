@@ -1921,6 +1921,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return;
   }
 
+  protected sessionArchived(_sessionId: string, _now: number): void {
+    return;
+  }
+
   private failQueued(turnId: string, reason: TurnFailureReason, fullDetail: string, now: number): null {
     this.ctx.storage.transactionSync(() => {
       const [failed] = this.ctx.storage.sql
@@ -4095,11 +4099,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const sql = this.ctx.storage.sql;
     const detail = "the session was archived while the turn waited for a box, so the turn never ran";
-    for (const turnId of this.waitingTurns(sessionId)) this.cancelWaiting(sessionId, turnId, "Cancelled", detail, now);
-    cancelResend(this.ctx.storage, sessionId);
-    cancelWakes(this.ctx.storage, sessionId);
     const discards = session.state === "Idle" || (session.state === "Suspended" && !diskGone);
     const { restoring, storageKeys } = this.ctx.storage.transactionSync(() => {
+      for (const turnId of this.waitingTurns(sessionId))
+        this.cancelWaiting(sessionId, turnId, "Cancelled", detail, now);
+      cancelResend(this.ctx.storage, sessionId);
+      cancelWakes(this.ctx.storage, sessionId);
       if (discards) {
         durableDb(this.ctx.storage, tenantSchema)
           .insert(tenantSchema.pendingDiscards)
@@ -4132,7 +4137,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
           : [];
       const stored = restoring === undefined ? this.storedSnapshots("WHERE session_id = ?", sessionId) : [];
       const storageKeys = [...unstored, ...stored].map(({ storage_key }) => storage_key);
-      if (session.state !== "Archived") this.setSessionState(sessionId, "Archived", now);
+      if (session.state === "Archived") this.sessionArchived(sessionId, now);
+      else this.setSessionState(sessionId, "Archived", now);
       const db = durableDb(this.ctx.storage, {});
       db.delete(tenantSchema.suspendedDisks).where(eq(tenantSchema.suspendedDisks.sessionId, sessionId)).run();
       if (restoring !== undefined) return { restoring, storageKeys };
