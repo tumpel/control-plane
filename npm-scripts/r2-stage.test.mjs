@@ -4,7 +4,9 @@ import { Miniflare } from "miniflare";
 import { retrying } from "./r2-stage.mjs";
 
 test("retrying throws an invalid object name at once and retries an R2 internal error", async (t) => {
-  const miniflare = new Miniflare({ modules: true, script: "export default {}", r2Buckets: ["STORE"] });
+  const miniflare = new Miniflare({
+    workers: [{ modules: true, script: "export default {}", r2Buckets: ["STORE"] }],
+  });
   t.after(() => miniflare.dispose());
   const bucket = await miniflare.getR2Bucket("STORE");
   const get = t.mock.method(bucket, "get");
