@@ -3356,11 +3356,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const { changeMerges, personas, sessionIssues, sessions } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const merge = and(eq(changeMerges.repository, input.repository), eq(changeMerges.pullNumber, input.pullNumber));
-    const recorded = db
-      .select({ pullNumber: changeMerges.pullNumber })
-      .from(changeMerges)
-      .where(merge)
-      .get();
+    const recorded = db.select({ pullNumber: changeMerges.pullNumber }).from(changeMerges).where(merge).get();
     if (recorded !== undefined) return { kind: "Recorded" };
     const rows = db
       .select({

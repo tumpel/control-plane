@@ -172,7 +172,10 @@ test("two deliveries of one merge that overlap record one event and one point", 
     pullRequest(world, { branch: issue.branch }),
   ]);
 
-  assert.deepEqual(answers.map(({ status }) => status), [204, 204]);
+  assert.deepEqual(
+    answers.map(({ status }) => status),
+    [204, 204],
+  );
   const listed = await world.fetch(
     world.owner,
     "GET",
