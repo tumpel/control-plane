@@ -5,7 +5,8 @@ import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
 test("a failed pause push backs off for ten durable retries and records its terminal failure", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  await world.hostOnline("host-1");
+  const host = await world.hostOnline("host-1");
+  host.quiet();
   const session = await world.startSession({ prompt: "watch the release", tags: ["role:foreman"] });
   const subscription = await world.subscribe(session, {
     prompt: "handle release events",
@@ -62,7 +63,8 @@ test("a failed pause push backs off for ten durable retries and records its term
     const writes = world.tenantRowsWritten();
     assert.ok(await world.alarmStep());
     assert.equal(posts.length, retry + 1);
-    assert.ok(world.tenantRowsWritten() - writes <= (retry === 10 ? 4 : 2));
+    const written = world.tenantRowsWritten() - writes;
+    assert.ok(written <= (retry === 10 ? 4 : 2), `push retry ${retry} wrote ${written} rows and indexes`);
     if (retry < 10) {
       assert.deepEqual(pending(), [{ attempts: retry + 1, due_at: (posts[retry] ?? 0) + 30_000 * 2 ** retry }]);
     }
