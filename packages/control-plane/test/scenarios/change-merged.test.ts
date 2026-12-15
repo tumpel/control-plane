@@ -246,7 +246,9 @@ test("a delivery that failed after its sample was written leaves one event, and 
 
 test("a host that already declared change.merged differently does not stop a merge or share its points", async (t) => {
   const { world, persona, tail, mergedPoints } = await opened(t);
-  world.tenantMetrics().record({
+  const metrics = world.tenantMetrics();
+  await (metrics as unknown as { ctx: { unblocked(): Promise<void> } }).ctx.unblocked();
+  metrics.record({
     instruments: [{ metric: "change.merged", unit: "1", kind: "Turn", description: "A host's own" }],
     samples: [],
     turns: [],
