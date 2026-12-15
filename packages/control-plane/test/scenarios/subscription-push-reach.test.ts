@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PushSubscriptionSchema, SubscriptionSchema } from "@tumpel/schemas";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { CreateTriggerResultSchema, PushSubscriptionSchema, SubscriptionSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { PushService } from "./harness/push.ts";
 import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
@@ -114,10 +115,20 @@ test("pause and end events reach every owner device without manual event selecti
   }
 });
 
-test("one alarm sends a bounded push batch and leaves the rest armed", async (t) => {
-  const pushes = await PushService.listen();
+test("one alarm advances schedules and sends a bounded push batch", async (t) => {
+  let releaseLast = (): void => undefined;
+  const lastResponse = new Promise<void>((resolve) => {
+    releaseLast = resolve;
+  });
+  let sends = 0;
+  const pushes = await PushService.listen(async () => {
+    sends++;
+    if (sends === 17) await lastResponse;
+    return 201;
+  });
   const world = await World.open();
   t.after(async () => {
+    releaseLast();
     await world.close();
     await pushes.close();
   });
@@ -140,6 +151,25 @@ test("one alarm sends a bounded push batch and leaves the rest armed", async (t)
     });
   }
 
+  const runAt = Date.now() + 60_000;
+  const { created } = CreateTriggerResultSchema.parse(
+    await world.call("createTrigger", {
+      tenantId: TENANT_ID,
+      principalId: PRINCIPAL_ID,
+      now: Date.now(),
+      trigger: {
+        name: "due while pushes wait",
+        source: { kind: "Schedule", when: { kind: "At", at: new Date(runAt).toISOString() } },
+        personaId: session.personaId,
+        model: "opus",
+        prompt: "run while pushes wait",
+        sessionId: session.sessionId,
+      },
+    }),
+  );
+  assert.ok(created.kind === "Created");
+  const triggerId = created.trigger.triggerId;
+
   await world.call("pauseSubscription", {
     tenantId: TENANT_ID,
     subscriptionId: subscription.subscriptionId,
@@ -148,7 +178,16 @@ test("one alarm sends a bounded push batch and leaves the rest armed", async (t)
   });
   assert.equal(pushes.received.length, 16);
   assert.equal(world.tenantSql().exec("SELECT event_id FROM push_deliveries").toArray().length, 1);
-  assert.equal(await world.alarmStep(), true);
+  await world.tick(runAt - Date.now());
+  const alarming = world.alarmStep();
+  for (let turns = 0; pushes.received.length < 17 && turns < 1_000; turns++) await nextTurn();
+  assert.equal(pushes.received.length, 17);
+  assert.deepEqual(
+    world.tenantSql().exec("SELECT trigger_id FROM trigger_schedule_dues WHERE trigger_id = ?", triggerId).toArray(),
+    [],
+  );
+  releaseLast();
+  assert.equal(await alarming, true);
   assert.equal(pushes.received.length, 17);
   assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_deliveries").toArray(), []);
 });
