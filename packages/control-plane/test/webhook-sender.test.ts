@@ -309,7 +309,7 @@ test("the sender signs ordered events, sends a failed event once and stops on de
   assert.equal(received.length, 3);
 });
 
-test("push delivery drops subscriptions the push service no longer knows", async () => {
+test("push delivery retains an endpoint failure the push service reports as gone", async () => {
   const pair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
   const p256dh = Buffer.from(await crypto.subtle.exportKey("raw", pair.publicKey)).toString("base64url");
   const auth = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64url");
@@ -357,8 +357,10 @@ test("push delivery drops subscriptions the push service no longer knows", async
     await until(
       `the push service's HTTP ${status} response`,
       async () => ({ received: received.length, subscriptions: await list() }),
-      (state) => state.received >= receivedBefore + 1 && state.subscriptions === 0,
+      (state) => state.received >= receivedBefore + 1 && state.subscriptions === 1,
     );
+    await wait(100);
+    assert.equal(received.length, receivedBefore + 1);
     const delivery = received.at(-1);
     assert.equal(delivery?.contentEncoding, "aes128gcm");
     assert.match(delivery?.authorization ?? "", /^vapid t=.+, k=.+$/);
@@ -406,7 +408,7 @@ test("a failed push does not block another browser", async () => {
   );
 });
 
-test("a legacy malformed browser key is dropped without blocking another browser", async () => {
+test("a failed browser key stays registered without blocking another browser", async () => {
   const tenantId = newId();
   const now = Date.now();
   const pair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
@@ -444,9 +446,9 @@ test("a legacy malformed browser key is dropped without blocking another browser
         .parse(await (await post("/__fixture/push/list", { tenantId })).json());
       return listed.result.subscriptions.length;
     },
-    (value) => received.length >= receivedBefore + 1 && value === 1,
+    (value) => received.length >= receivedBefore + 1 && value === 2,
   );
-  assert.equal(state, 1);
+  assert.equal(state, 2);
   assert.equal(received.length, receivedBefore + 1);
 });
 
