@@ -106,6 +106,7 @@ export const metricBatches = (batch: MetricBatch, limits: MetricsLimits): Metric
 };
 
 const BUILT_IN_PREFIX = "arbiter.";
+export const CHANGE_MERGED_METRIC = "change.merged";
 
 export const declareInstruments = (
   sql: MetricsSql,
@@ -118,9 +119,10 @@ export const declareInstruments = (
       continue;
     const [declared] = sql
       .exec<{ count: number }>(
-        "SELECT COUNT(*) AS count FROM metric WHERE substr(metric, 1, ?) <> ?",
+        "SELECT COUNT(*) AS count FROM metric WHERE substr(metric, 1, ?) <> ? AND metric <> ?",
         BUILT_IN_PREFIX.length,
         BUILT_IN_PREFIX,
+        CHANGE_MERGED_METRIC,
       )
       .toArray();
     if ((declared?.count ?? 0) >= limits.instrumentsPerTenant) {
@@ -140,18 +142,19 @@ export const declareInstruments = (
   }
 };
 
-export const isBuiltIn = (metric: string): boolean => metric.startsWith(BUILT_IN_PREFIX);
+export const isBuiltIn = (metric: string): boolean =>
+  metric.startsWith(BUILT_IN_PREFIX) || metric === CHANGE_MERGED_METRIC;
 
 export const builtInRefusal = (batch: MetricBatch): string | null => {
   const reserved = metricsOf(batch).find(isBuiltIn);
   return reserved === undefined
     ? null
-    : `metric ${reserved} is reserved for the control plane's own ${BUILT_IN_PREFIX}* points; give the host's metric another name`;
+    : `metric ${reserved} is reserved for the control plane's own ${BUILT_IN_PREFIX}* and ${CHANGE_MERGED_METRIC} points; give the host's metric another name`;
 };
 
 export const reserveInstruments = (sql: MetricsSql, instruments: MetricBatch["instruments"], now: number): void => {
   for (const { metric, unit, kind, description } of instruments) {
-    if (!isBuiltIn(metric)) throw new Error(`metric ${metric} is not a built-in ${BUILT_IN_PREFIX}* metric`);
+    if (!isBuiltIn(metric)) throw new Error(`metric ${metric} is not a built-in metric`);
     sql.exec(
       "INSERT INTO metric (metric, unit, kind, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (metric) DO UPDATE SET unit = excluded.unit, kind = excluded.kind, description = excluded.description, updated_at = excluded.updated_at WHERE metric.unit <> excluded.unit OR metric.kind <> excluded.kind OR metric.description <> excluded.description",
       metric,

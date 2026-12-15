@@ -194,6 +194,8 @@ export const UNMETERED: ScenarioLimits = {
 
 export type Host = Supervisor;
 
+type TenantMetricsStore = { record(batch: unknown): void; recordBuiltIn(batch: unknown): void };
+
 type TenantSteps = {
   expireSubscriptions(now: number): void;
 };
@@ -851,8 +853,8 @@ export class World {
     return this.tenants.instance(TENANT_ID).object as TenantSteps;
   }
 
-  tenantMetrics(): { record(batch: unknown): void } {
-    return (this.env.TENANT_METRICS as Namespace<{ record(batch: unknown): void }>).instance(TENANT_ID).object;
+  tenantMetrics(): TenantMetricsStore {
+    return (this.env.TENANT_METRICS as Namespace<TenantMetricsStore>).instance(TENANT_ID).object;
   }
 
   tenantSql(): SqlStorage {

@@ -25,10 +25,11 @@ import {
   GitHubIssueSchema,
   GitHubRepositorySchema,
   GitHubTriggerEventSchema,
+  ProblemSchema,
   type WhoamiSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
-import { recordChangeMerged } from "./change-merged.ts";
+import { boundedTo } from "./bounded-detail.ts";
 import {
   APP_CREATED_PATH,
   APP_INSTALLED_PATH,
@@ -107,6 +108,7 @@ import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
 import { ownerRequired } from "./members";
 import { htmlPage } from "./pages";
+import { tenantApi } from "./tenant-api.ts";
 import { fireTriggers } from "./triggers.ts";
 
 export type PersonCheck = { ok: true; email: string } | { ok: false; reason: string };
@@ -873,8 +875,25 @@ const handleTriggerEvent = async (
     });
   }
   const { head, base } = merged.data.pull_request;
-  await recordChangeMerged(env, tenantId, { repository, branch: head.ref, baseSha: base.sha, headSha: head.sha });
-  return noContent;
+  const target = repository.toLowerCase();
+  if (head.repo?.html_url.toLowerCase() !== target) return noContent;
+  const { merged: recorded } = await tenantApi(env.TENANT, tenantId).call("changeMerged", {
+    tenantId,
+    repository: target,
+    branch: head.ref,
+    commitRange: `${base.sha}..${head.sha}`,
+    now: Date.now(),
+  });
+  if (recorded.kind !== "Ambiguous") return noContent;
+  return problem(409, {
+    code: "Conflict",
+    title: "Merged branch belongs to several sessions",
+    detail: boundedTo(
+      ProblemSchema.shape.detail.maxLength,
+      `pull request branch ${head.ref} merged into ${target}, and sessions ${recorded.sessionIds.join(", ")} all started from its issue, so no single session's work is known to have merged`,
+    ),
+    fix: "Start one session per issue branch, or archive the sessions that did not open the pull request, before the next merge",
+  });
 };
 
 const RELEASE_WORKFLOWS: ReadonlyMap<string, string> = new Map([

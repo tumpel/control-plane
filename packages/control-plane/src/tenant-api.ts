@@ -529,18 +529,19 @@ export const TENANT_OPERATIONS = {
   triggerFired: { input: TriggerFiredInputSchema, result: TriggerFiredResultSchema },
   recallDelivered: { input: RecallDeliveredInputSchema, result: RecallDeliveredResultSchema },
   changeMerged: {
-    input: ChangeMergedEventSchema.pick({ repository: true, commitRange: true }).extend({
+    input: ChangeMergedEventSchema.pick({ tenantId: true, repository: true, commitRange: true }).extend({
       branch: z.string().min(1),
       now: z.int(),
     }),
     result: z.object({
-      merged: z
-        .object({
-          sessionId: ChangeMergedEventSchema.shape.sessionId,
-          personaId: z.string().min(1),
-          personaName: z.string().min(1),
-        })
-        .nullable(),
+      merged: z.discriminatedUnion("kind", [
+        z.object({ kind: z.literal("Unmatched") }),
+        z.object({ kind: z.literal("Recorded") }),
+        z.object({
+          kind: z.literal("Ambiguous"),
+          sessionIds: ChangeMergedEventSchema.shape.sessionId.array().min(2),
+        }),
+      ]),
     }),
   },
   setSessionTags: { input: SetSessionTagsInputSchema, result: SetSessionTagsResultSchema },

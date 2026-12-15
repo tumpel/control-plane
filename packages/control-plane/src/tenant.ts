@@ -891,7 +891,7 @@ export class Tenant extends TenantArbiters {
       fired: await this.triggerFired(input, (trigger) => this.checkTriggerStart(input.tenantId, trigger, input.now)),
     }),
     recallDelivered: async (input) => ({ accepted: await this.recallDelivered(input) }),
-    changeMerged: (input) => ({ merged: this.changeMerged(input) }),
+    changeMerged: async (input) => ({ merged: await this.changeMerged(input) }),
     completeSubscription: ({ tenantId, subscriptionId, now }) => ({
       completed: this.completeSubscription(tenantId, subscriptionId, now),
     }),

@@ -34,6 +34,7 @@ import {
 import { and, eq, gt, inArray, ne, or, sql as query } from "drizzle-orm";
 import type { z } from "zod";
 import { boundedTo, turnFailureDetail } from "./bounded-detail.ts";
+import { changeMergedBatch } from "./change-merged.ts";
 import { HOLDS_CHANNEL_PROTOCOL } from "./channel/control.ts";
 import type {
   BootImage,
@@ -178,7 +179,7 @@ import { STEER_CONNECTOR_ID, STEER_SETTINGS_PATH, steerSettings } from "./steer.
 import { storageFailed } from "./storage.ts";
 import { clearSupersededFailure, forgetSupervisorUpdates, type SupervisorUpdateMessage } from "./supervisor-updates";
 import { armTenantAlarm } from "./tenant-alarm.ts";
-import type { TenantInput } from "./tenant-api.ts";
+import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { appendEvent, type NewTenantEvent } from "./tenant-events.ts";
 import {
   chunkKey,
@@ -3351,40 +3352,64 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return { kind: "Started", started: { session, turn: session.lastTurn } };
   }
 
-  changeMerged(input: {
-    repository: string;
-    branch: string;
-    commitRange: string;
-    now: number;
-  }): { sessionId: string; personaId: string; personaName: string } | null {
-    const [row] = this.ctx.storage.sql
+  async changeMerged(input: TenantInput<"changeMerged">): Promise<TenantResult<"changeMerged">["merged"]> {
+    const rows = this.ctx.storage.sql
       .exec<{ session_id: string; repository: string; persona_id: string; persona_name: string | null }>(
         `SELECT s.session_id, s.repository, s.persona_id, p.name AS persona_name
           FROM session_issues AS i
           JOIN sessions AS s ON s.session_id = i.session_id
           LEFT JOIN personas AS p ON p.persona_id = s.persona_id
           WHERE s.repository = ? AND i.branch = ?
-          ORDER BY s.created_at DESC, s.session_id DESC LIMIT 1`,
+          ORDER BY s.created_at, s.session_id`,
         input.repository,
         input.branch,
       )
       .toArray();
-    if (row === undefined) return null;
+    const [row, ...others] = rows;
+    if (row === undefined) return { kind: "Unmatched" };
+    if (others.length > 0) return { kind: "Ambiguous", sessionIds: rows.map(({ session_id }) => session_id) };
+    if (this.changeMergedKnown(row.session_id, input.commitRange)) return { kind: "Recorded" };
     if (row.persona_name === null) {
       throw new Error(
         `session ${row.session_id} merged ${input.commitRange} on ${row.repository}, but its persona ${row.persona_id} no longer exists, so the merge has no persona name to record`,
       );
     }
-    this.appendEvent(
-      {
-        event: "ChangeMerged",
-        repository: row.repository,
-        commitRange: input.commitRange,
-        sessionId: row.session_id,
-      },
-      input.now,
-    );
-    return { sessionId: row.session_id, personaId: row.persona_id, personaName: row.persona_name };
+    const merged = {
+      personaId: row.persona_id,
+      personaName: row.persona_name,
+      sessionId: row.session_id,
+      repository: row.repository,
+    };
+    const metrics = this.env.TENANT_METRICS.getByName(input.tenantId);
+    await metrics.recordBuiltIn(changeMergedBatch(merged, input.now));
+    if (!this.changeMergedKnown(row.session_id, input.commitRange)) {
+      this.appendEvent(
+        {
+          event: "ChangeMerged",
+          repository: row.repository,
+          commitRange: input.commitRange,
+          sessionId: row.session_id,
+        },
+        input.now,
+      );
+    }
+    return { kind: "Recorded" };
+  }
+
+  private changeMergedKnown(sessionId: string, commitRange: string): boolean {
+    const found = this.ctx.storage.sql
+      .exec(
+        `SELECT 1 FROM event_sessions
+          JOIN events ON events.event_id = event_sessions.event_id
+          WHERE event_sessions.session_id = ?
+            AND json_extract(events.payload, '$.event') = 'ChangeMerged'
+            AND json_extract(events.payload, '$.commitRange') = ?
+          LIMIT 1`,
+        sessionId,
+        commitRange,
+      )
+      .toArray();
+    return found.length > 0;
   }
 
   private recordIssue(sessionId: string, issue: IssueOfSession | null): void {
