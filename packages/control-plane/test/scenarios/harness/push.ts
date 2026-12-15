@@ -56,15 +56,12 @@ export class PushService {
   readonly received: ReceivedPush[] = [];
   private readonly browsers = new Map<string, Browser>();
   private readonly faults: unknown[] = [];
-  private readonly previousTlsSetting: string | undefined;
   private readonly server: Server;
   private readonly answer: Answer;
 
   private constructor(server: Server, answer: Answer) {
     this.server = server;
     this.answer = answer;
-    this.previousTlsSetting = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
-    process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
   }
 
   static async listen(answer: Answer = () => 201): Promise<PushService> {
@@ -105,8 +102,6 @@ export class PushService {
     await new Promise<void>((resolve, reject) =>
       this.server.close((error) => (error === undefined ? resolve() : reject(error))),
     );
-    if (this.previousTlsSetting === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
-    else process.env.NODE_TLS_REJECT_UNAUTHORIZED = this.previousTlsSetting;
     if (this.faults.length > 0) throw this.faults[0];
   }
 
