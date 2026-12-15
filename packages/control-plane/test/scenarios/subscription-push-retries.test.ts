@@ -37,7 +37,7 @@ test("a failed pause push backs off for ten durable retries and records its term
   const pending = () =>
     world
       .tenantSql()
-      .exec("SELECT attempts, due_at FROM push_deliveries")
+      .exec<{ attempts: number; due_at: number }>("SELECT attempts, due_at FROM push_deliveries")
       .toArray()
       .map((row) => ({ ...row }));
 
