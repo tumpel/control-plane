@@ -7,6 +7,7 @@ import {
   ArchiveSessionResultSchema,
   CancelTurnInputSchema,
   CancelTurnResultSchema,
+  ChangeMergedEventSchema,
   ClearConnectorCredentialInputSchema,
   ClearConnectorCredentialResultSchema,
   CompleteSubscriptionInputSchema,
@@ -527,6 +528,21 @@ export const TENANT_OPERATIONS = {
   deleteTrigger: { input: DeleteTriggerInputSchema, result: DeleteTriggerResultSchema },
   triggerFired: { input: TriggerFiredInputSchema, result: TriggerFiredResultSchema },
   recallDelivered: { input: RecallDeliveredInputSchema, result: RecallDeliveredResultSchema },
+  changeMerged: {
+    input: ChangeMergedEventSchema.pick({ repository: true, commitRange: true }).extend({
+      branch: z.string().min(1),
+      now: z.int(),
+    }),
+    result: z.object({
+      merged: z
+        .object({
+          sessionId: ChangeMergedEventSchema.shape.sessionId,
+          personaId: z.string().min(1),
+          personaName: z.string().min(1),
+        })
+        .nullable(),
+    }),
+  },
   setSessionTags: { input: SetSessionTagsInputSchema, result: SetSessionTagsResultSchema },
   patchSessionTags: { input: PatchSessionTagsInputSchema, result: PatchSessionTagsResultSchema },
   deleteSession: { input: DeleteSessionInputSchema, result: DeleteSessionResultSchema },

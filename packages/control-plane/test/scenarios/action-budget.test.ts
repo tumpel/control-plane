@@ -147,6 +147,7 @@ test("every Tenant API operation and host frame stays within its budget of rows 
     ]).toString("base64url"),
     auth: randomBytes(16).toString("base64url"),
     hosts: await world.hostRecords(),
+    commitRange: `${"a".repeat(40)}..${"b".repeat(40)}`,
     hostId: host.hostId,
     claudeSetupId: offer.claudeSetupId,
     boxId: offer.boxId,

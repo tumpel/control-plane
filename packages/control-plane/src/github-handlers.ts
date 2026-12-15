@@ -28,6 +28,7 @@ import {
   type WhoamiSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
+import { recordChangeMerged } from "./change-merged.ts";
 import {
   APP_CREATED_PATH,
   APP_INSTALLED_PATH,
@@ -74,6 +75,8 @@ import {
   GitHubInstallStateSchema,
   GitHubManifestCallbackSchema,
   GitHubManifestStateSchema,
+  GitHubMergedCandidateSchema,
+  GitHubMergedPullRequestSchema,
   GitHubReleaseCandidateSchema,
   GitHubReleaseRunSchema,
   GitHubSetupActionSchema,
@@ -859,6 +862,18 @@ const handleTriggerEvent = async (
   if (tenantId === null) return noContent;
   const repository = delivery.data.repository.html_url;
   await fireTriggers(env, { tenantId, event, deliveryId, repository, payload });
+  if (event !== "pull_request" || !GitHubMergedCandidateSchema.safeParse(payload).success) return noContent;
+  const merged = GitHubMergedPullRequestSchema.safeParse(payload);
+  if (!merged.success) {
+    return problem(400, {
+      code: "InvalidRequest",
+      title: "Not a merged pull request",
+      detail: `the merged pull_request delivery does not parse: ${issues(merged.error)}`,
+      fix: "Send pull_request events as GitHub does, with the head ref and the head and base SHAs",
+    });
+  }
+  const { head, base } = merged.data.pull_request;
+  await recordChangeMerged(env, tenantId, { repository, branch: head.ref, baseSha: base.sha, headSha: head.sha });
   return noContent;
 };
 

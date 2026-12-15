@@ -390,6 +390,7 @@ type SessionViewRow = SessionRow & {
 };
 
 type PersonaRow = {
+  name: string;
   boxMemoryMib: number;
   boxDiskMib: number;
   boxRetention: BoxRetention;
@@ -1337,14 +1338,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected personaRow(personaId: string): PersonaRow | null {
     const [row] = this.ctx.storage.sql
       .exec<{
+        name: string;
         box_memory_mib: number;
         box_disk_mib: number;
         box_retention: BoxRetention;
         tumpel_mcp: number;
-      }>("SELECT box_memory_mib, box_disk_mib, box_retention, tumpel_mcp FROM personas WHERE persona_id = ?", personaId)
+      }>(
+        "SELECT name, box_memory_mib, box_disk_mib, box_retention, tumpel_mcp FROM personas WHERE persona_id = ?",
+        personaId,
+      )
       .toArray();
     if (row === undefined) return null;
     return {
+      name: row.name,
       boxMemoryMib: row.box_memory_mib,
       boxDiskMib: row.box_disk_mib,
       boxRetention: row.box_retention,
@@ -3345,6 +3351,42 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return { kind: "Started", started: { session, turn: session.lastTurn } };
   }
 
+  changeMerged(input: {
+    repository: string;
+    branch: string;
+    commitRange: string;
+    now: number;
+  }): { sessionId: string; personaId: string; personaName: string } | null {
+    const [row] = this.ctx.storage.sql
+      .exec<{ session_id: string; repository: string; persona_id: string; persona_name: string | null }>(
+        `SELECT s.session_id, s.repository, s.persona_id, p.name AS persona_name
+          FROM session_issues AS i
+          JOIN sessions AS s ON s.session_id = i.session_id
+          LEFT JOIN personas AS p ON p.persona_id = s.persona_id
+          WHERE s.repository = ? AND i.branch = ?
+          ORDER BY s.created_at DESC, s.session_id DESC LIMIT 1`,
+        input.repository,
+        input.branch,
+      )
+      .toArray();
+    if (row === undefined) return null;
+    if (row.persona_name === null) {
+      throw new Error(
+        `session ${row.session_id} merged ${input.commitRange} on ${row.repository}, but its persona ${row.persona_id} no longer exists, so the merge has no persona name to record`,
+      );
+    }
+    this.appendEvent(
+      {
+        event: "ChangeMerged",
+        repository: row.repository,
+        commitRange: input.commitRange,
+        sessionId: row.session_id,
+      },
+      input.now,
+    );
+    return { sessionId: row.session_id, personaId: row.persona_id, personaName: row.persona_name };
+  }
+
   private recordIssue(sessionId: string, issue: IssueOfSession | null): void {
     if (issue === null) return;
     this.ctx.storage.sql.exec(
@@ -5133,6 +5175,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       personaFiles,
       tools: [],
       image: guest.image,
+      personaId: session.persona_id,
+      personaName: persona.name,
       ...identity.identity,
     };
   }

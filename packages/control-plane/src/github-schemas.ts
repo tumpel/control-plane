@@ -227,6 +227,20 @@ export const GitHubReleaseRunSchema = z.object({
   workflow_run: z.object({ head_sha: z.string().regex(/^[0-9a-f]{40}$/) }),
 });
 
+const GitHubShaSchema = z.string().regex(/^[0-9a-f]{40}$/);
+
+export const GitHubMergedCandidateSchema = z.object({
+  action: z.literal("closed"),
+  pull_request: z.object({ merged: z.literal(true) }),
+});
+
+export const GitHubMergedPullRequestSchema = z.object({
+  pull_request: z.object({
+    head: z.object({ ref: z.string().min(1), sha: GitHubShaSchema }),
+    base: z.object({ sha: GitHubShaSchema }),
+  }),
+});
+
 export const GitHubTriggerDeliverySchema = z.object({
   installation: z.object({ id: GitHubIdSchema }),
   repository: z.object({ html_url: z.string().url() }),
