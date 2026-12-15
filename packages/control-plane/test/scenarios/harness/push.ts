@@ -1,8 +1,9 @@
-import { createPrivateKey, hkdfSync } from "node:crypto";
+import { createPrivateKey } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer, type Server } from "node:https";
-import { PushNotificationSchema } from "@tumpel/schemas";
+import type { PushNotificationSchema } from "@tumpel/schemas";
 import type { z } from "zod";
+import { decryptPush } from "../../push.ts";
 
 const TLS_KEY = createPrivateKey({
   key: Buffer.from(
@@ -12,7 +13,7 @@ const TLS_KEY = createPrivateKey({
   format: "der",
   type: "pkcs8",
 }).export({ format: "pem", type: "pkcs8" });
-const TLS_CERT = `-----BEGIN CERTIFICATE-----
+export const PUSH_CERT = `-----BEGIN CERTIFICATE-----
 MIIBjzCCATSgAwIBAgIUfyIB1U7QagRkV1SL5Pxxb5ODdScwCgYIKoZIzj0EAwIw
 FDESMBAGA1UEAwwJMTI3LjAuMC4xMB4XDTI2MTEyMDIyMTU0OVoXDTM2MTExNzIy
 MTU0OVowFDESMBAGA1UEAwwJMTI3LjAuMC4xMFkwEwYHKoZIzj0CAQYIKoZIzj0D
@@ -28,30 +29,6 @@ type Browser = { pair: CryptoKeyPair; auth: string };
 export type ReceivedPush = { name: string; notification: z.infer<typeof PushNotificationSchema> };
 type Answer = (received: ReceivedPush) => number | Promise<number>;
 
-const decrypt = async (body: Buffer, { pair, auth }: Browser) => {
-  const salt = body.subarray(0, 16);
-  const serverPublicBytes = body.subarray(21, 86);
-  const serverPublic = await crypto.subtle.importKey(
-    "raw",
-    Uint8Array.from(serverPublicBytes),
-    { name: "ECDH", namedCurve: "P-256" },
-    false,
-    [],
-  );
-  const shared = await crypto.subtle.deriveBits({ name: "ECDH", public: serverPublic }, pair.privateKey, 256);
-  const clientPublic = Buffer.from(await crypto.subtle.exportKey("raw", pair.publicKey));
-  const keyInfo = Buffer.concat([Buffer.from("WebPush: info\0"), clientPublic, serverPublicBytes]);
-  const ikm = hkdfSync("sha256", Buffer.from(shared), Buffer.from(auth, "base64url"), keyInfo, 32);
-  const cek = hkdfSync("sha256", Buffer.from(ikm), salt, Buffer.from("Content-Encoding: aes128gcm\0"), 16);
-  const nonce = hkdfSync("sha256", Buffer.from(ikm), salt, Buffer.from("Content-Encoding: nonce\0"), 12);
-  const key = await crypto.subtle.importKey("raw", cek, { name: "AES-GCM" }, false, ["decrypt"]);
-  const encrypted = Uint8Array.from(body.subarray(86));
-  const padded = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: nonce }, key, encrypted));
-  const delimiter = padded.indexOf(2);
-  if (delimiter === -1) throw new Error("the decrypted push payload has no final-record delimiter");
-  return PushNotificationSchema.parse(JSON.parse(new TextDecoder().decode(padded.subarray(0, delimiter))));
-};
-
 export class PushService {
   readonly received: ReceivedPush[] = [];
   private readonly browsers = new Map<string, Browser>();
@@ -65,7 +42,7 @@ export class PushService {
   }
 
   static async listen(answer: Answer = () => 201): Promise<PushService> {
-    const server = createServer({ key: TLS_KEY, cert: TLS_CERT });
+    const server = createServer({ key: TLS_KEY, cert: PUSH_CERT });
     const service = new PushService(server, answer);
     server.on("request", (request, response) => {
       void service.accept(
@@ -122,7 +99,7 @@ export class PushService {
       }
       const chunks: Buffer[] = [];
       for await (const chunk of request) chunks.push(Buffer.from(chunk));
-      const received = { name, notification: await decrypt(Buffer.concat(chunks), browser) };
+      const received = { name, notification: await decryptPush(Buffer.concat(chunks), browser.pair, browser.auth) };
       this.received.push(received);
       response.writeHead(await this.answer(received));
       response.end();

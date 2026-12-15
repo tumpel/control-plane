@@ -336,6 +336,7 @@ test("a replacement credential file survives a completion carrying the earlier r
     sql.exec("ALTER TABLE secret_sets DROP COLUMN revision");
     sql.exec("ALTER TABLE secret_values DROP COLUMN revision");
     sql.exec("ALTER TABLE credential_handover_holders DROP COLUMN member_revision");
+    sql.exec("ALTER TABLE push_subscriptions DROP COLUMN disabled_at");
     sql.exec("DROP TABLE push_delivery_failures");
     sql.exec("DROP TABLE push_deliveries");
     sql.exec("DROP TABLE rate_limit_wake_retries");
