@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { type TestContext, test } from "node:test";
-import { TriggerSchema } from "@tumpel/schemas";
+import { TriggerSchema, WhoamiWithEndpointSchema } from "@tumpel/schemas";
+import { z } from "zod";
 import { newId } from "../../src/id.ts";
 import { INSTALLATION_ID, installApp } from "./harness/github.ts";
 import { TENANT_ID, type World } from "./harness/world.ts";
 import { startBox } from "./signal-fixtures.ts";
-import { foremanIdle, statusTrigger, tool } from "./trigger-fixtures.ts";
+import { foremanIdle, statusTrigger, tool, turnToken } from "./trigger-fixtures.ts";
 
 const WEBHOOK_SECRET = "sessions-webhook-secret";
 const CONDITION_VALUES = 4;
@@ -420,6 +421,161 @@ test("a check suite, a review and a close each wake the Foreman once through the
     assert.equal(held(trigger.triggerId), 0);
     assert.equal(await routed(trigger.triggerId), false);
   }
+});
+
+test("a fresh Foreman follows its pull request through checks, review, push and merge without a nudge", async (t) => {
+  const { world, host, personaId, foreman, token } = await foremanIdle(t);
+  await installApp(world.db, TENANT_ID, "acme");
+  const sessionId = foreman.session.sessionId;
+
+  const initialized = await world.fetch(
+    token,
+    "POST",
+    "/mcp",
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: "foreman-initialize",
+      method: "initialize",
+      params: { protocolVersion: "2025-06-18" },
+    }),
+  );
+  assert.equal(initialized.status, 200);
+  const { result: initializedResult } = z
+    .object({ result: z.object({ instructions: z.string() }) })
+    .parse(await initialized.json());
+  assert.ok(
+    initializedResult.instructions.includes(
+      "A Foreman waiting on a crew pull request creates targeted triggers after the pull request is pushed:",
+    ),
+  );
+  const discovered = await world.fetch(
+    token,
+    "POST",
+    "/mcp",
+    JSON.stringify({ jsonrpc: "2.0", id: "foreman-tools", method: "tools/list", params: {} }),
+  );
+  assert.equal(discovered.status, 200);
+  const { result: discoveredResult } = z
+    .object({
+      result: z.object({
+        tools: z.array(
+          z.object({
+            name: z.string(),
+            description: z.string(),
+            inputSchema: z.object({ properties: z.record(z.string(), z.unknown()).optional() }).loose(),
+          }),
+        ),
+      }),
+    })
+    .parse(await discovered.json());
+  const createTool = discoveredResult.tools.find(({ name }) => name === "tumpel_trigger_create");
+  assert.ok(createTool);
+  assert.ok(createTool.inputSchema.properties && "sessionId" in createTool.inputSchema.properties);
+  assert.match(createTool.description, /A session may create such a trigger targeting itself/);
+  const identity = WhoamiWithEndpointSchema.parse(JSON.parse((await tool(world, token, "tumpel_whoami", {})).text));
+  assert.deepEqual(identity.caller, { kind: "Turn", sessionId, turnId: foreman.offer.turnId });
+
+  let member = token;
+  const repository = { field: "repository.full_name", values: ["acme/app"] };
+  const arm = async (name: string, event: string, conditions: Record<string, unknown>[], prompt: string) => {
+    const created = await tool(world, member, "tumpel_trigger_create", {
+      name,
+      source: { kind: "GitHub", event, conditions: [repository, ...conditions] },
+      personaId,
+      model: "opus",
+      prompt,
+      sessionId,
+    });
+    assert.ok(created.ok, created.text);
+    const trigger = TriggerSchema.parse(JSON.parse(created.text));
+    assert.equal(trigger.sessionId, sessionId);
+    return trigger;
+  };
+  const wake = async (event: string, payload: Record<string, unknown>, prompt: string) => {
+    assert.equal((await deliver(world, event, payload)).status, 204);
+    await world.settle();
+    const offer = await host.next("TurnOffer");
+    assert.equal(offer.sessionId, sessionId);
+    assert.equal(offer.prompt, prompt);
+    member = await turnToken(world, host, offer);
+    return offer;
+  };
+  const end = async (offer: typeof foreman.offer) => {
+    await host.finishes(offer);
+    await world.settle();
+  };
+
+  await arm(
+    "wake-pr-7-checks",
+    "check_suite",
+    [
+      { field: "action", values: ["completed"] },
+      { field: "check_suite.app.slug", values: ["github-actions"] },
+      { field: "check_suite.head_sha", values: [HEAD] },
+    ],
+    "checks on {{check_suite.head_sha}} completed",
+  );
+  await end(foreman.offer);
+  const checks = await wake(
+    "check_suite",
+    { action: "completed", check_suite: { app: { slug: "github-actions" }, head_sha: HEAD } },
+    `checks on ${HEAD} completed`,
+  );
+
+  const reviewed = statusTrigger("wake-pr-7-agent-review", personaId, sessionId);
+  const statusCreated = await tool(world, member, "tumpel_trigger_create", {
+    ...reviewed,
+    source: {
+      ...reviewed.source,
+      conditions: [...reviewed.source.conditions, { field: "sha", values: [HEAD] }],
+    },
+  });
+  assert.ok(statusCreated.ok, statusCreated.text);
+  await end(checks);
+  const agentReview = await wake("status", status("success"), FILLED);
+
+  await arm(
+    "wake-pr-7-review",
+    "pull_request_review",
+    [
+      { field: "action", values: ["submitted"] },
+      { field: "pull_request.number", values: ["7"] },
+    ],
+    "review {{review.state}} on {{pull_request.number}}",
+  );
+  await end(agentReview);
+  const review = await wake(
+    "pull_request_review",
+    { action: "submitted", review: { state: "approved" }, pull_request: { number: 7 } },
+    "review approved on 7",
+  );
+
+  const pullRequestPrompt =
+    "pull request {{pull_request.number}} was {{action}} at {{pull_request.head.sha}} (merged {{pull_request.merged}})";
+  const pullRequestConditions = [
+    { field: "action", values: ["synchronize", "closed"] },
+    { field: "pull_request.number", values: ["7"] },
+  ];
+  await arm("wake-pr-7-push", "pull_request", pullRequestConditions, pullRequestPrompt);
+  await end(review);
+  const push = await wake(
+    "pull_request",
+    { action: "synchronize", pull_request: { number: 7, head: { sha: "9d0a7b3" }, merged: false } },
+    "pull request 7 was synchronize at 9d0a7b3 (merged false)",
+  );
+
+  await arm("wake-pr-7-merge", "pull_request", pullRequestConditions, pullRequestPrompt);
+  await end(push);
+  const merged = await wake(
+    "pull_request",
+    { action: "closed", pull_request: { number: 7, head: { sha: "9d0a7b3" }, merged: true } },
+    "pull request 7 was closed at 9d0a7b3 (merged true)",
+  );
+  const remaining = await tool(world, member, "tumpel_trigger_list", {});
+  assert.ok(remaining.ok, remaining.text);
+  assert.deepEqual(TriggerSchema.array().parse(JSON.parse(remaining.text)), []);
+  assert.deepEqual(host.received("TurnOffer"), []);
+  await end(merged);
 });
 
 test("one status for fifty targets commits fifty turns and drops fifty-five routes within the subrequest limit", async (t) => {
