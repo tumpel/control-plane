@@ -118,12 +118,13 @@ test("a merged pull request from a session's branch lists one ChangeMerged event
     `sessionId=${session.sessionId}`,
   ]);
   assert.equal(point.doubles[0], 1);
+  assert.equal(point.blobs[2], "control-plane");
 
   const original = globalThis.fetch;
   const analytics = mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : input);
     if (url.origin !== "https://api.cloudflare.com") return original(input, init);
-    assert.match(String(init?.body), /blob1 = 'change\.merged'/);
+    assert.match(String(init?.body), /blob1 = 'change\.merged' AND blob3 = 'control-plane'/);
     return Response.json({
       data: [
         {
@@ -208,7 +209,7 @@ test("a second pull request of the same commit range counts as its own merge", a
   assert.equal(mergedPoints().length, 2);
 });
 
-test("a delivery whose metric declaration failed leaves no event, and its replay records one event and one point", async (t) => {
+test("a delivery that failed after its sample was written leaves one event, and its replay adds no second sample", async (t) => {
   const { world, persona, tail, mergedPoints } = await opened(t);
   const started = await world.fetch(
     world.owner,
@@ -220,32 +221,55 @@ test("a delivery whose metric declaration failed leaves no event, and its replay
   const { issue } = StartedSessionFromIssueSchema.parse(await started.json());
   const deliveryId = newId();
   t.mock.method(
-    world.tenantMetrics(),
-    "recordBuiltIn",
-    () => {
-      throw new Error("the metrics store is unavailable");
+    world.analytics,
+    "writeDataPoint",
+    (point: World["dataPoints"][number]) => {
+      world.dataPoints.push(point);
+      throw new Error("the sample write failed after Analytics Engine took the point");
     },
     { times: 1 },
   );
 
   assert.equal((await pullRequest(world, { branch: issue.branch, deliveryId })).status, 500);
-  const before = await world.fetch(
-    world.owner,
-    "GET",
-    `/v1/events?afterEventId=${tail.lastEventId}&event=ChangeMerged`,
-  );
-  assert.equal(EventPageSchema.parse(await before.json()).events.length, 0);
-  assert.equal(mergedPoints().length, 0);
+  assert.equal(mergedPoints().length, 1);
 
   assert.equal((await pullRequest(world, { branch: issue.branch, deliveryId })).status, 204);
   assert.equal((await pullRequest(world, { branch: issue.branch, deliveryId })).status, 204);
-  const replayed = await world.fetch(
+  const listed = await world.fetch(
     world.owner,
     "GET",
     `/v1/events?afterEventId=${tail.lastEventId}&event=ChangeMerged`,
   );
-  assert.equal(EventPageSchema.parse(await replayed.json()).events.length, 1);
+  assert.equal(EventPageSchema.parse(await listed.json()).events.length, 1);
   assert.equal(mergedPoints().length, 1);
+});
+
+test("a host that already declared change.merged differently does not stop a merge or share its points", async (t) => {
+  const { world, persona, tail, mergedPoints } = await opened(t);
+  world.tenantMetrics().record({
+    instruments: [{ metric: "change.merged", unit: "1", kind: "Turn", description: "A host's own" }],
+    samples: [],
+    turns: [],
+  });
+  const started = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/sessions/from-issue",
+    JSON.stringify({ personaId: persona.personaId, owner: "acme", name: "app", issueNumber: 12, model: "opus" }),
+  );
+  assert.equal(started.status, 200, await started.clone().text());
+  const { issue } = StartedSessionFromIssueSchema.parse(await started.json());
+
+  assert.equal((await pullRequest(world, { branch: issue.branch })).status, 204);
+
+  const listed = await world.fetch(
+    world.owner,
+    "GET",
+    `/v1/events?afterEventId=${tail.lastEventId}&event=ChangeMerged`,
+  );
+  assert.equal(EventPageSchema.parse(await listed.json()).events.length, 1);
+  const [point] = mergedPoints();
+  assert.equal(point?.blobs?.[2], "control-plane");
 });
 
 test("a merged branch that two sessions started from one issue share is refused and records nothing", async (t) => {

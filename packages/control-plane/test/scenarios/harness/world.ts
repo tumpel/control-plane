@@ -207,6 +207,11 @@ export class World {
   private readonly hosts = new Map<string, Supervisor>();
   private readonly dispatcher = new Agent();
   readonly dataPoints: { blobs?: string[]; doubles?: number[]; indexes?: string[] }[] = [];
+  readonly analytics = {
+    writeDataPoint: (point: World["dataPoints"][number]): void => {
+      this.dataPoints.push(point);
+    },
+  };
   readonly deletionSends: DeletionSend[] = [];
   readonly deletionDeliveries: DeletionDelivery[] = [];
   private delivered = 0;
@@ -283,7 +288,7 @@ export class World {
       EVENTS: this.runtime.namespace(EventChannel, () => env),
       WEBHOOKS: options.webhookSenders === "Running" ? this.runtime.namespace(WebhookSender, () => env) : unreachable(),
       TENANT_METRICS: this.runtime.namespace(TenantMetrics, () => env),
-      METRICS: { writeDataPoint: (point: World["dataPoints"][number]) => this.dataPoints.push(point) },
+      METRICS: this.analytics,
       METRICS_DATASET: "tumpel_metrics_scenario",
       OPENROUTER_ORIGIN: "https://openrouter.scenario.test",
       TUMPEL_SETTINGS: SETTINGS,

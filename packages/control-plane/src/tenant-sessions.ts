@@ -105,7 +105,7 @@ import {
 import { newId } from "./id.ts";
 import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
-import { CHANGE_MERGED_METRIC, dataPointsOf, METRICS_LIMITS, type MetricBatch } from "./metrics-store.ts";
+import { CHANGE_MERGED_METRIC, changeMergedPointOf } from "./metrics-store.ts";
 import { PackCleanup } from "./pack-cleanup.ts";
 import { personaFileKey, sha256Hex } from "./persona-files";
 import {
@@ -3352,7 +3352,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return { kind: "Started", started: { session, turn: session.lastTurn } };
   }
 
-  async changeMerged(input: TenantInput<"changeMerged">): Promise<TenantResult<"changeMerged">["merged"]> {
+  changeMerged(input: TenantInput<"changeMerged">): TenantResult<"changeMerged">["merged"] {
     const { changeMerges, personas, sessionIssues, sessions } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const merge = and(eq(changeMerges.repository, input.repository), eq(changeMerges.pullNumber, input.pullNumber));
@@ -3380,22 +3380,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
         `session ${row.sessionId} merged pull request ${input.pullNumber} on ${row.repository}, but its persona ${row.personaId} no longer exists, so the merge has no persona name to record`,
       );
     }
-    const instrument: MetricBatch["instruments"][number] = {
-      metric: CHANGE_MERGED_METRIC,
-      unit: "{change}",
-      kind: "Sample",
-      description: "A change merged into a session's repository, recorded when a ChangeMerged event arrives",
-    };
-    const declaration: MetricBatch = { instruments: [instrument], samples: [], turns: [] };
-    await this.env.TENANT_METRICS.getByName(input.tenantId).recordBuiltIn(declaration);
-    this.ctx.storage.transactionSync(() => {
-      const claimed = db
+    const claimed = this.ctx.storage.transactionSync(() => {
+      const inserted = db
         .insert(changeMerges)
         .values({ repository: input.repository, pullNumber: input.pullNumber })
         .onConflictDoNothing()
         .returning({ pullNumber: changeMerges.pullNumber })
         .all();
-      if (claimed.length === 0) return;
+      if (inserted.length === 0) return false;
       this.appendEvent(
         {
           event: "ChangeMerged",
@@ -3405,20 +3397,21 @@ export abstract class TenantSessions extends DurableObject<Env> {
         },
         input.now,
       );
-      const sample = {
-        metric: CHANGE_MERGED_METRIC,
-        at: new Date(input.now).toISOString(),
-        value: 1,
-        dimensions: {
-          personaId: row.personaId,
-          personaName,
-          sessionId: row.sessionId,
-          repository: row.repository,
-        },
-      };
-      const batch: MetricBatch = { instruments: [instrument], samples: [sample], turns: [] };
-      for (const point of dataPointsOf(input.tenantId, batch, METRICS_LIMITS)) this.env.METRICS.writeDataPoint(point);
+      return true;
     });
+    if (!claimed) return { kind: "Recorded" };
+    const point = changeMergedPointOf(input.tenantId, {
+      metric: CHANGE_MERGED_METRIC,
+      at: new Date(input.now).toISOString(),
+      value: 1,
+      dimensions: {
+        personaId: row.personaId,
+        personaName,
+        sessionId: row.sessionId,
+        repository: row.repository,
+      },
+    });
+    this.env.METRICS.writeDataPoint(point);
     return { kind: "Recorded" };
   }
 

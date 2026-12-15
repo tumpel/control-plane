@@ -59,7 +59,7 @@ export interface MetricDataPoint {
   doubles: number[];
 }
 
-interface Point {
+export interface Point {
   metric: string;
   at: string;
   value: number;
@@ -90,6 +90,18 @@ export const dataPointsOf = (tenantId: string, batch: MetricBatch, limits: Metri
   ...batch.turns.map((point) => dataPointOf(tenantId, point, point, limits)),
 ];
 
+export const CHANGE_MERGED_METRIC = "change.merged";
+export const CHANGE_MERGED_ORIGIN = "control-plane";
+export const CHANGE_MERGED_INSTRUMENT = {
+  metric: CHANGE_MERGED_METRIC,
+  unit: "{change}",
+  kind: "Sample",
+  description: "A change merged into a session's repository, recorded when a ChangeMerged event arrives",
+} as const;
+
+export const changeMergedPointOf = (tenantId: string, point: Point): MetricDataPoint =>
+  dataPointOf(tenantId, point, { turnId: CHANGE_MERGED_ORIGIN, sessionId: "" }, METRICS_LIMITS);
+
 export const pointCount = (batch: MetricBatch): number => batch.samples.length + batch.turns.length;
 
 export const metricBatches = (batch: MetricBatch, limits: MetricsLimits): MetricBatch[] => {
@@ -106,7 +118,6 @@ export const metricBatches = (batch: MetricBatch, limits: MetricsLimits): Metric
 };
 
 const BUILT_IN_PREFIX = "arbiter.";
-export const CHANGE_MERGED_METRIC = "change.merged";
 
 export const declareInstruments = (
   sql: MetricsSql,
@@ -119,10 +130,9 @@ export const declareInstruments = (
       continue;
     const [declared] = sql
       .exec<{ count: number }>(
-        "SELECT COUNT(*) AS count FROM metric WHERE substr(metric, 1, ?) <> ? AND metric <> ?",
+        "SELECT COUNT(*) AS count FROM metric WHERE substr(metric, 1, ?) <> ?",
         BUILT_IN_PREFIX.length,
         BUILT_IN_PREFIX,
-        CHANGE_MERGED_METRIC,
       )
       .toArray();
     if ((declared?.count ?? 0) >= limits.instrumentsPerTenant) {
@@ -142,45 +152,18 @@ export const declareInstruments = (
   }
 };
 
-export const isBuiltIn = (metric: string): boolean =>
-  metric.startsWith(BUILT_IN_PREFIX) || metric === CHANGE_MERGED_METRIC;
+export const isBuiltIn = (metric: string): boolean => metric.startsWith(BUILT_IN_PREFIX);
 
 export const builtInRefusal = (batch: MetricBatch): string | null => {
   const reserved = metricsOf(batch).find(isBuiltIn);
   return reserved === undefined
     ? null
-    : `metric ${reserved} is reserved for the control plane's own ${BUILT_IN_PREFIX}* and ${CHANGE_MERGED_METRIC} points; give the host's metric another name`;
-};
-
-const keepOwnedInstrument = (sql: MetricsSql, instrument: MetricBatch["instruments"][number], now: number): void => {
-  const { metric, unit, kind, description } = instrument;
-  sql.exec(
-    "INSERT INTO metric (metric, unit, kind, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (metric) DO NOTHING",
-    metric,
-    unit,
-    kind,
-    description,
-    now,
-    now,
-  );
-  const [stored] = sql
-    .exec<{ unit: string; kind: string }>("SELECT unit, kind FROM metric WHERE metric = ?", metric)
-    .toArray();
-  if (stored === undefined) throw new Error(`metric ${metric} was reserved and then not found`);
-  if (stored.unit === unit && stored.kind === kind) return;
-  throw new Error(
-    `metric ${metric} is already a ${stored.kind} metric in ${stored.unit} that a host declared, so the control plane cannot record its own ${kind} points in ${unit} under that name; the control plane owns the name ${metric}, so stop the host sending it`,
-  );
+    : `metric ${reserved} is reserved for the control plane's own ${BUILT_IN_PREFIX}* points; give the host's metric another name`;
 };
 
 export const reserveInstruments = (sql: MetricsSql, instruments: MetricBatch["instruments"], now: number): void => {
-  for (const instrument of instruments) {
-    const { metric, unit, kind, description } = instrument;
-    if (!isBuiltIn(metric)) throw new Error(`metric ${metric} is not a built-in metric`);
-    if (metric === CHANGE_MERGED_METRIC) {
-      keepOwnedInstrument(sql, instrument, now);
-      continue;
-    }
+  for (const { metric, unit, kind, description } of instruments) {
+    if (!isBuiltIn(metric)) throw new Error(`metric ${metric} is not a built-in ${BUILT_IN_PREFIX}* metric`);
     sql.exec(
       "INSERT INTO metric (metric, unit, kind, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (metric) DO UPDATE SET unit = excluded.unit, kind = excluded.kind, description = excluded.description, updated_at = excluded.updated_at WHERE metric.unit <> excluded.unit OR metric.kind <> excluded.kind OR metric.description <> excluded.description",
       metric,

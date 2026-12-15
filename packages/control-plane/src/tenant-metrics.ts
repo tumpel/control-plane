@@ -26,6 +26,8 @@ import {
 } from "./metrics-query.ts";
 import {
   builtInRefusal,
+  CHANGE_MERGED_INSTRUMENT,
+  CHANGE_MERGED_METRIC,
   dataPointsOf,
   declaredKinds,
   declareInstruments,
@@ -99,7 +101,10 @@ export class TenantMetrics extends DurableObject<Env> {
   }
 
   async query(metric: string, query: MetricSeriesQuery): Promise<Outcome<MetricSeriesSet>> {
-    const instrument = instrumentOrRefusal(metric, instrumentOf(this.ctx.storage.sql, metric));
+    const instrument =
+      metric === CHANGE_MERGED_METRIC
+        ? { ok: true as const, value: CHANGE_MERGED_INSTRUMENT }
+        : instrumentOrRefusal(metric, instrumentOf(this.ctx.storage.sql, metric));
     if (!instrument.ok) return instrument;
     const planned = planSeriesQuery(this.table(), metric, query, Date.now(), METRICS_LIMITS);
     if (!planned.ok) return planned;
