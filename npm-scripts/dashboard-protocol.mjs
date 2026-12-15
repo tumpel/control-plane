@@ -105,56 +105,23 @@ export const aliasMismatch = (dashboard, alias) => {
   return `::error::Dashboard ${dashboard.version} was built on ${manifest}, but packages/dashboard-site pins dashboard-openapi to ${alias}. Set dashboard-openapi to ${manifest} and run npm install.`;
 };
 
-const read = (root, path) => JSON.parse(readFileSync(join(root, path), "utf8"));
-
-export const deployedProtocolBreaks = (controlPlaneRoot, dashboardRoot) => {
-  const manifest = read(dashboardRoot, "packages/dashboard/package.json");
-  const lock = read(dashboardRoot, "package-lock.json");
-  const packages = ["@tumpel/openapi", "@tumpel/schemas"].map((name) => {
-    const locked = lock.packages?.[`node_modules/${name}`];
-    if (
-      typeof locked?.resolved !== "string" ||
-      typeof locked.version !== "string" ||
-      typeof locked.integrity !== "string" ||
-      manifest.devDependencies?.[name] !== locked.resolved
-    )
-      throw new Error(`Dashboard does not lock ${name} consistently; pin the release and run npm install.`);
-    const installed = read(dashboardRoot, `node_modules/${name}/package.json`);
-    if (installed.version !== locked.version)
-      throw new Error(`Dashboard installed ${name} ${installed.version} instead of ${locked.version}; run npm ci.`);
-    return { name, version: locked.version };
-  });
-  if (packages[0].version !== packages[1].version)
-    throw new Error(
-      `Dashboard uses ${packages[0].name} ${packages[0].version} with ${packages[1].name} ${packages[1].version}; pin both to one protocol release.`,
-    );
-  const served = read(controlPlaneRoot, "node_modules/@tumpel/openapi/package.json");
-  return {
-    dashboard: packages[0].version,
-    served: served.version,
-    breaks: protocolBreaks(
-      read(dashboardRoot, "node_modules/@tumpel/openapi/openapi.json"),
-      read(controlPlaneRoot, "node_modules/@tumpel/openapi/openapi.json"),
-    ),
-  };
-};
-
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const root = fileURLToPath(new URL("..", import.meta.url));
-  const dashboard = read(root, "node_modules/@tumpel/dashboard/package.json");
+  const read = (path) => JSON.parse(readFileSync(join(root, path), "utf8"));
+  const dashboard = read("node_modules/@tumpel/dashboard/package.json");
   const mismatch = aliasMismatch(
     dashboard,
-    read(root, "packages/dashboard-site/package.json").devDependencies["dashboard-openapi"],
+    read("packages/dashboard-site/package.json").devDependencies["dashboard-openapi"],
   );
   if (mismatch !== undefined) {
     console.log(mismatch);
     process.exit(1);
   }
-  const pinned = read(root, "node_modules/dashboard-openapi/package.json").version;
-  const served = read(root, "node_modules/@tumpel/openapi/package.json").version;
+  const pinned = read("node_modules/dashboard-openapi/package.json").version;
+  const served = read("node_modules/@tumpel/openapi/package.json").version;
   const breaks = protocolBreaks(
-    read(root, "node_modules/dashboard-openapi/openapi.json"),
-    read(root, "node_modules/@tumpel/openapi/openapi.json"),
+    read("node_modules/dashboard-openapi/openapi.json"),
+    read("node_modules/@tumpel/openapi/openapi.json"),
   );
   for (const change of breaks)
     console.log(
