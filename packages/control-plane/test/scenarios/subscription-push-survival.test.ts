@@ -17,6 +17,9 @@ test("session deletion and event pruning leave queued decisions deliverable", as
   const host = await world.hostOnline("host-1");
   host.quiet();
   const session = await world.startSession({ prompt: "watch the release", tags: ["role:foreman"] });
+  const offer = host.takeOffer();
+  await host.claims(offer);
+  await host.finishes(offer);
   const subscription = await world.subscribe(session, {
     prompt: "handle release events",
     goal: "the release is finished",
@@ -39,6 +42,20 @@ test("session deletion and event pruning leave queued decisions deliverable", as
   });
   assert.equal(pushes.received.length, 1);
   const pauseEventId = Number(world.tenantSql().exec("SELECT event_id FROM push_deliveries").one().event_id);
+  await world.call("completeSubscription", {
+    tenantId: TENANT_ID,
+    subscriptionId: subscription.subscriptionId,
+    now: Date.now(),
+  });
+  assert.equal(pushes.received.length, 2);
+  await world.call("stopSession", {
+    tenantId: TENANT_ID,
+    sessionId: session.sessionId,
+    cancelledBy: null,
+    now: Date.now(),
+  });
+  const teardown = z.object({ boxId: z.string() }).parse(host.take("BoxTeardown"));
+  await host.says({ type: "BoxGone", sessionId: session.sessionId, boxId: teardown.boxId });
   const deleted = DeleteSessionResultSchema.parse(
     await world.call("deleteSession", { tenantId: TENANT_ID, sessionId: session.sessionId }),
   ).deleted;
@@ -56,7 +73,12 @@ test("session deletion and event pruning leave queued decisions deliverable", as
   );
 
   await world.tick(EVENT_RETENTION_MS + 1_000);
+  const laterHost = await world.hostOnline("host-2");
+  laterHost.quiet();
   await world.startSession({ prompt: "a later session prunes the old log", tags: [] });
+  const laterOffer = laterHost.takeOffer();
+  await laterHost.claims(laterOffer);
+  await laterHost.finishes(laterOffer);
   assert.equal(
     world
       .tenantSql()
@@ -79,7 +101,7 @@ test("session deletion and event pruning leave queued decisions deliverable", as
   assert.equal(pushes.received.length, 4);
   assert.deepEqual(
     pushes.received.slice(-2).map(({ notification }) => notification.body),
-    ["Choose one:\n1. Ship now\n2. Wait for review", "The session was archived."],
+    ["Choose one:\n1. Ship now\n2. Wait for review", "The subscription reached its goal."],
   );
   assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_deliveries").toArray(), []);
 });

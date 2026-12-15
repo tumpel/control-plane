@@ -16,9 +16,8 @@ test("pause and end events reach every owner device without manual event selecti
   host.quiet();
   const session = await world.startSession({ prompt: "watch the release", tags: ["role:foreman"] });
   const expiresAt = Date.now() + 60_000;
-  const subscription = z
-    .object({ created: z.object({ kind: z.literal("Created"), subscription: SubscriptionSchema }) })
-    .parse(
+  const createSubscription = async () =>
+    z.object({ created: z.object({ kind: z.literal("Created"), subscription: SubscriptionSchema }) }).parse(
       await world.call("createSubscription", {
         tenantId: TENANT_ID,
         now: Date.now(),
@@ -32,6 +31,8 @@ test("pause and end events reach every owner device without manual event selecti
         },
       }),
     ).created.subscription;
+  const subscription = await createSubscription();
+  await createSubscription();
   const register = async (principalId: string, name: string, events: string[]) => {
     const device = await pushes.device(name);
     await world.call("createPushSubscription", {

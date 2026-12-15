@@ -236,6 +236,7 @@ export class World {
     this.limits = limits;
     this.tier = tier;
     setGlobalDispatcher(this.dispatcher);
+    Reflect.set(globalThis, Symbol.for("undici.globalDispatcher.1"), this.dispatcher);
   }
 
   static async open(
