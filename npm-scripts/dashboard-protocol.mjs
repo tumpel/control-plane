@@ -1,3 +1,5 @@
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -105,6 +107,57 @@ export const aliasMismatch = (dashboard, alias) => {
   return `::error::Dashboard ${dashboard.version} was built on ${manifest}, but packages/dashboard-site pins dashboard-openapi to ${alias}. Set dashboard-openapi to ${manifest} and run npm install.`;
 };
 
+const DEPLOY_PINS = "https://raw.githubusercontent.com/tumpel/deploy/main/release-pins.json";
+
+const download = async (url, transport) => {
+  const response = await transport(url, { signal: AbortSignal.timeout(30_000) });
+  if (!response.ok)
+    throw new Error(`GET ${url} answered ${response.status}; restore the pinned dashboard source before deploying.`);
+  return Buffer.from(await response.arrayBuffer());
+};
+
+const archiveJson = (bytes, path) =>
+  JSON.parse(
+    execFileSync("tar", ["-xzO", path], { input: bytes, encoding: "utf8", maxBuffer: 20 * 1024 * 1024 }),
+  );
+
+export const verifiedProtocolArchive = (bytes, locked) => {
+  const integrity = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
+  if (integrity !== locked.integrity)
+    throw new Error(
+      `Dashboard protocol ${locked.resolved} differs from the dashboard lock; publish matching bytes and update the pin.`,
+    );
+  const manifest = archiveJson(bytes, "package/package.json");
+  if (manifest.version !== locked.version)
+    throw new Error(
+      `Dashboard protocol ${locked.resolved} contains ${manifest.version}, but the dashboard lock names ${locked.version}; publish the locked release.`,
+    );
+  return archiveJson(bytes, "package/openapi.json");
+};
+
+export const deployedDashboard = async (transport = fetch) => {
+  const pins = JSON.parse((await download(DEPLOY_PINS, transport)).toString("utf8"));
+  const sha = pins.dashboard;
+  if (!/^[0-9a-f]{40}$/.test(sha))
+    throw new Error("tumpel/deploy release-pins.json has no dashboard commit; pin the deployed dashboard source.");
+  const archive = await download(`https://github.com/tumpel/dashboard/archive/${sha}.tar.gz`, transport);
+  const root = `dashboard-${sha}`;
+  const dashboard = archiveJson(archive, `${root}/packages/dashboard/package.json`);
+  const lock = archiveJson(archive, `${root}/package-lock.json`);
+  const locked = lock.packages?.["node_modules/@tumpel/openapi"];
+  if (
+    typeof locked?.resolved !== "string" ||
+    typeof locked.version !== "string" ||
+    typeof locked.integrity !== "string" ||
+    dashboard.devDependencies?.["@tumpel/openapi"] !== locked.resolved
+  )
+    throw new Error(
+      `Dashboard ${sha} does not lock the protocol its manifest names; publish a dashboard with a consistent lock.`,
+    );
+  const spec = verifiedProtocolArchive(await download(locked.resolved, transport), locked);
+  return { sha, version: locked.version, spec };
+};
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const root = fileURLToPath(new URL("..", import.meta.url));
   const read = (path) => JSON.parse(readFileSync(join(root, path), "utf8"));
@@ -119,14 +172,21 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   }
   const pinned = read("node_modules/dashboard-openapi/package.json").version;
   const served = read("node_modules/@tumpel/openapi/package.json").version;
-  const breaks = protocolBreaks(
-    read("node_modules/dashboard-openapi/openapi.json"),
-    read("node_modules/@tumpel/openapi/openapi.json"),
-  );
+  const servedSpec = read("node_modules/@tumpel/openapi/openapi.json");
+  const breaks = protocolBreaks(read("node_modules/dashboard-openapi/openapi.json"), servedSpec);
   for (const change of breaks)
     console.log(
       `::error::Dashboard ${dashboard.version} reads protocol ${pinned} and cannot read the served ${served}: ${change}. Ship a dashboard that reads it and pin it first.`,
     );
   if (breaks.length > 0) process.exit(1);
   console.log(`Dashboard ${dashboard.version} reads every response of protocol ${served}.`);
+
+  const deployed = await deployedDashboard();
+  const deployedBreaks = protocolBreaks(deployed.spec, servedSpec);
+  for (const change of deployedBreaks)
+    console.log(
+      `::error::Deployed dashboard ${deployed.sha} reads protocol ${deployed.version} and cannot read the served ${served}: ${change}. Ship a dashboard that reads it and pin it first.`,
+    );
+  if (deployedBreaks.length > 0) process.exit(1);
+  console.log(`Deployed dashboard ${deployed.sha} reads every response of protocol ${served}.`);
 }
