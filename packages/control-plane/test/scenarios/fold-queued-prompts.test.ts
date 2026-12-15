@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { EventPageSchema, ProblemSchema } from "@tumpel/schemas";
+import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { World } from "./harness/world.ts";
+import { mcpPersona, startBox } from "./signal-fixtures.ts";
 
 const foldedDetail = (head: string): string =>
   `This prompt was folded into turn ${head}, which runs it with the prompts queued beside it. Read turn ${head} for the outcome.`;
@@ -171,6 +173,64 @@ test("a folded head re-offered after NotClaimed and a handover carries the ident
   assert.equal((await world.turn(person.turnId)).state, "Running");
   assert.equal(updating.holds("TurnOffer"), false);
   assert.equal([...requeued.prompt.matchAll(/"event":"TurnCompleted"/g)].length, 1);
+});
+
+test("archive keeps a requeued person turn carrying a folded delivery, and room runs the original event once", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const personaId = await mcpPersona(world);
+  const foreman = await startBox(world, host, personaId, "plan the epic", "Auto");
+  const subscription = await world.subscribe(foreman.session, {
+    prompt: "hand out the next step",
+    goal: "the epic is merged",
+    events: ["TurnCompleted"],
+    crewTags: ["crew:epic"],
+  });
+  const person = await world.sendTurn(foreman.session.sessionId, "also bump the version");
+  await world.passes(1);
+  const crew = await startBox(world, host, personaId, "build part one", "Auto", ["crew:epic"]);
+  await host.finishes(crew.offer);
+  await host.finishes(foreman.offer);
+  const head = host.takeOffer();
+  assert.equal(head.turnId, person.turnId);
+  const delivery = new RegExp(
+    `Prompt from the events of subscription ${subscription.subscriptionId}, turn ([^:]+):`,
+  ).exec(head.prompt)?.[1];
+  if (delivery === undefined) throw new Error(`the offer folds the delivery: ${head.prompt}`);
+  assert.equal([...head.prompt.matchAll(new RegExp(`"turnId":"${crew.offer.turnId}"`, "g"))].length, 1);
+
+  const other = await world.hostOnline("host-2");
+  await other.reports({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib });
+  await host.reports({ memoryHeldMib: DEFAULT_USAGE.memoryBudgetMib });
+  await host.says({
+    type: "TurnFailed",
+    turnId: person.turnId,
+    reason: "HostUpdating",
+    detail: "the supervisor is updating",
+    failedAt: new Date().toISOString(),
+  });
+  assert.equal((await world.session(foreman.session.sessionId)).state, "Stopped");
+  assert.equal((await world.turn(person.turnId)).state, "Offered");
+  assert.equal(other.holds("TurnOffer"), false);
+
+  const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${foreman.session.sessionId}/archive`);
+  assert.equal(archived.status, 200, await archived.clone().text());
+  assert.equal((await world.session(foreman.session.sessionId)).state, "Archived");
+  assert.equal((await world.turn(person.turnId)).state, "Offered");
+  assert.equal((await world.subscription(subscription.subscriptionId)).state, "Active");
+
+  await other.reports({ memoryHeldMib: 0 });
+  const restored = other.takeOffer();
+  assert.equal(restored.turnId, person.turnId);
+  assert.equal(restored.prompt, head.prompt);
+  await other.claims(restored);
+  await other.finishes(restored);
+  assert.equal((await world.turn(person.turnId)).state, "Completed");
+  assert.ok((await world.subscription(subscription.subscriptionId)).cursorEventId > subscription.cursorEventId);
+  await other.beats();
+  assert.equal(other.holds("TurnOffer"), false);
+  assert.equal([...restored.prompt.matchAll(new RegExp(`"turnId":"${crew.offer.turnId}"`, "g"))].length, 1);
 });
 
 test("a waiting send is cancelled before the fold, and refused TurnNotWaiting after it", async (t) => {

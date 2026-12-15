@@ -90,8 +90,8 @@ const SUBSCRIPTION_STATES = `WITH paused (subscription_id, state, variant) AS (
 
 const crewMatch = (subscription: string, session: string, tags: string): string =>
   `${session} != (SELECT session_id FROM subscriptions WHERE subscription_id = ${subscription})
-  AND NOT EXISTS (SELECT 1 FROM subscriptions AS own JOIN subscription_actives AS oa ON oa.subscription_id = own.subscription_id
-    WHERE own.session_id = ${session})
+  AND (json_extract(e.payload, '$.event') = 'SessionArchived' OR NOT EXISTS (SELECT 1 FROM subscriptions AS own
+    JOIN subscription_actives AS oa ON oa.subscription_id = own.subscription_id WHERE own.session_id = ${session}))
   AND NOT EXISTS (SELECT 1 FROM subscription_crew_tags AS c WHERE c.subscription_id = ${subscription}
     AND c.tag NOT IN (SELECT value FROM json_each(${tags})))`;
 
@@ -348,15 +348,11 @@ export abstract class TenantSubscriptions extends TenantSessions {
   protected override appendEvent(event: NewTenantEvent, now: number): number {
     const eventId = super.appendEvent(event, now);
     if (!("sessionId" in event)) return eventId;
-    if (event.event === "SessionArchived" || event.event === "SessionFailed") {
+    if (event.event === "SessionFailed") {
       for (const row of this.openSubscriptions(event.sessionId)) this.end(row, event.event, now);
     }
     this.matchCrew(event, now);
     return eventId;
-  }
-
-  protected override sessionArchived(sessionId: string, now: number): void {
-    for (const row of this.openSubscriptions(sessionId)) this.end(row, "SessionArchived", now);
   }
 
   protected override releaseRoom(hostId: string, code: ReleaseCode): void {
@@ -508,6 +504,13 @@ export abstract class TenantSubscriptions extends TenantSessions {
   protected override resends(turnId: string): boolean {
     return (
       this.ctx.storage.sql.exec("SELECT 1 FROM subscription_turns WHERE turn_id = ?", turnId).toArray().length === 0
+    );
+  }
+
+  protected override survivesArchive(turnId: string): boolean {
+    return (
+      this.ctx.storage.sql.exec(`SELECT 1 FROM subscription_turns AS st WHERE ${CARRIER} = ?`, turnId).toArray()
+        .length > 0
     );
   }
 
@@ -866,8 +869,8 @@ export abstract class TenantSubscriptions extends TenantSessions {
         FROM subscriptions AS s
         WHERE s.session_id != ?1
           AND NOT EXISTS (SELECT 1 FROM subscription_ends AS e WHERE e.subscription_id = s.subscription_id)
-          AND NOT EXISTS (SELECT 1 FROM subscriptions AS own JOIN subscription_actives AS oa ON oa.subscription_id = own.subscription_id
-            WHERE own.session_id = ?1)
+          AND (?2 = 'SessionArchived' OR NOT EXISTS (SELECT 1 FROM subscriptions AS own
+            JOIN subscription_actives AS oa ON oa.subscription_id = own.subscription_id WHERE own.session_id = ?1))
           AND NOT EXISTS (SELECT 1 FROM subscription_crew_tags AS c WHERE c.subscription_id = s.subscription_id
             AND NOT EXISTS (SELECT 1 FROM session_tags AS t WHERE t.session_id = ?1 AND t.tag = c.tag))`,
         event.sessionId,

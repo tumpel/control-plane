@@ -151,7 +151,7 @@ test("a waiting Foreman's own idle Auto box does not wake it until room frees el
   assert.equal(capacity.sessionId, foreman.session.sessionId);
   assert.match(capacity.prompt, /"event":"CapacityAvailable"/);
 });
-test("a wait armed before sizes were stored survives a failed archive and gets one release from the retry", async (t) => {
+test("a wait armed before sizes were stored gets one release, even from a revoked host with no room", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -172,12 +172,6 @@ test("a wait armed before sizes were stored survives a failed archive and gets o
   assert.equal(stop.status, 200, await stop.clone().text());
   await other.dropsIdleBox(stopped.offer);
   assert.equal((await world.session(stopped.session.sessionId)).state, "Stopped");
-  const sourceSubscription = await world.subscribe(stopped.session, {
-    prompt: "source subscription",
-    goal: "the source work is done",
-    events: ["TurnCompleted"],
-    crewTags: [],
-  });
   const revoked = await world.fetch(world.owner, "POST", `/v1/hosts/${other.hostId}/revoke`);
   assert.equal(revoked.status, 200, await revoked.clone().text());
   const sql = world.tenantSql();
@@ -189,24 +183,8 @@ test("a wait armed before sizes were stored survives a failed archive and gets o
         .one().count,
     );
 
-  world.tenantSql().exec(`CREATE TRIGGER reject_archive_subscription_end BEFORE INSERT ON subscription_ends
-    BEGIN SELECT RAISE(ABORT, 'archive subscription end refused'); END`);
-  const logged = t.mock.method(console, "error");
-  const failed = await world.fetch(world.owner, "POST", `/v1/sessions/${stopped.session.sessionId}/archive`);
-  assert.equal(failed.status, 500, await failed.clone().text());
-  assert.equal(ProblemSchema.parse(await failed.json()).code, "UnexpectedFault");
-  const fault = logged.mock.calls.find((call) => call.arguments[0] === "UnexpectedFault")?.arguments[1];
-  assert.match(String(fault), /archive subscription end refused/);
-  assert.equal((await world.session(stopped.session.sessionId)).state, "Stopped");
-  assert.equal(signals(), 0);
-  assert.equal(host.holds("TurnOffer"), false);
-  assert.equal((await world.subscription(sourceSubscription.subscriptionId)).state, "Active");
-
-  world.tenantSql().exec("DROP TRIGGER reject_archive_subscription_end");
   const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${stopped.session.sessionId}/archive`);
   assert.equal(archived.status, 200, await archived.clone().text());
-  const ended = await world.subscription(sourceSubscription.subscriptionId);
-  assert.equal(ended.state === "Ended" ? ended.reason : ended.state, "SessionArchived");
   assert.equal(signals(), 1);
   const capacity = host.takeOffer();
   assert.equal(capacity.sessionId, foreman.session.sessionId);

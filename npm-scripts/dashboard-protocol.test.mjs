@@ -81,6 +81,12 @@ test("an optional field the served protocol removes is a break on every response
   ]);
 });
 
+test("a new enum value is left to the dashboard's open response decoder", () => {
+  const served = spec("@tumpel/openapi");
+  served.components.schemas.TurnFailureReason.enum.push("FutureReason");
+  assert.deepEqual(protocolBreaks(pinned, served), []);
+});
+
 test("an alias that differs from the dashboard's manifest names both URLs", () => {
   const built = "https://github.com/tumpel/protocol/releases/download/v1.1.0-rc.1/tumpel-openapi-1.1.0-rc.1.tgz";
   const alias = "https://github.com/tumpel/protocol/releases/download/v1.0.0-rc.123/tumpel-openapi-1.0.0-rc.123.tgz";

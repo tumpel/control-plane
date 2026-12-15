@@ -1924,11 +1924,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return true;
   }
 
-  protected turnSettled(_settled: TurnSettled, _now: number): void {
-    return;
+  protected survivesArchive(_turnId: string): boolean {
+    return false;
   }
 
-  protected sessionArchived(_sessionId: string, _now: number): void {
+  protected turnSettled(_settled: TurnSettled, _now: number): void {
     return;
   }
 
@@ -4171,8 +4171,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const detail = "the session was archived while the turn waited for a box, so the turn never ran";
     const discards = session.state === "Idle" || (session.state === "Suspended" && !diskGone);
     const { restoring, storageKeys } = this.ctx.storage.transactionSync(() => {
-      for (const turnId of this.waitingTurns(sessionId))
+      for (const turnId of this.waitingTurns(sessionId)) {
+        if (this.survivesArchive(turnId)) continue;
         this.cancelWaiting(sessionId, turnId, "Cancelled", detail, now);
+      }
       cancelResend(this.ctx.storage, sessionId);
       cancelWakes(this.ctx.storage, sessionId);
       if (discards) {
@@ -4207,8 +4209,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
           : [];
       const stored = restoring === undefined ? this.storedSnapshots("WHERE session_id = ?", sessionId) : [];
       const storageKeys = [...unstored, ...stored].map(({ storage_key }) => storage_key);
-      if (session.state === "Archived") this.sessionArchived(sessionId, now);
-      else this.setSessionState(sessionId, "Archived", now);
+      if (session.state !== "Archived") this.setSessionState(sessionId, "Archived", now);
       const db = durableDb(this.ctx.storage, {});
       db.delete(tenantSchema.suspendedDisks).where(eq(tenantSchema.suspendedDisks.sessionId, sessionId)).run();
       if (restoring !== undefined) return { restoring, storageKeys };
