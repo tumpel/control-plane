@@ -4,6 +4,8 @@ SELECT push_subscription_id, 'SubscriptionPaused' FROM push_subscriptions;
 INSERT OR IGNORE INTO push_subscription_events (push_subscription_id, event)
 SELECT push_subscription_id, 'SubscriptionEnded' FROM push_subscriptions;
 
+ALTER TABLE push_subscriptions ADD COLUMN disabled_at INTEGER;
+
 CREATE TABLE push_deliveries (
   event_id INTEGER NOT NULL,
   push_subscription_id TEXT NOT NULL REFERENCES push_subscriptions (push_subscription_id) ON DELETE CASCADE,
@@ -19,8 +21,9 @@ CREATE TABLE push_deliveries (
 CREATE INDEX push_deliveries_due ON push_deliveries (due_at);
 
 CREATE TABLE push_delivery_failures (
-  push_subscription_id TEXT PRIMARY KEY REFERENCES push_subscriptions (push_subscription_id) ON DELETE CASCADE,
+  push_subscription_id TEXT NOT NULL REFERENCES push_subscriptions (push_subscription_id) ON DELETE CASCADE,
   event_id INTEGER NOT NULL,
   detail TEXT NOT NULL,
-  failed_at INTEGER NOT NULL
+  failed_at INTEGER NOT NULL,
+  PRIMARY KEY (push_subscription_id, event_id)
 );

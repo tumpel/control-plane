@@ -1,22 +1,18 @@
 import assert from "node:assert/strict";
-import { createPrivateKey, hkdfSync } from "node:crypto";
+import { createPrivateKey } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { ServerResponse } from "node:http";
 import { createServer, type Server } from "node:https";
 import { after, before, test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import {
-  PushNotificationSchema,
-  PushSubscriptionSchema,
-  TenantEventSchema,
-  WebhookEndpointSchema,
-} from "@tumpel/schemas";
+import { PushSubscriptionSchema, TenantEventSchema, WebhookEndpointSchema } from "@tumpel/schemas";
 import { createTestHarness, type TestHarness } from "wrangler";
 import { z } from "zod";
 import { newId } from "../src/id.ts";
 import { workersSecretKeyStore } from "../src/key-store.ts";
 import { webhookPublicKey } from "../src/webhook-signing.ts";
+import { decryptPush } from "./push.ts";
 import { until } from "./timing.ts";
 
 type WorkerConfig = Extract<
@@ -84,30 +80,6 @@ const post = (path: string, body: unknown): ReturnType<TestHarness["fetch"]> =>
 const fromBase64Url = (text: string): Uint8Array<ArrayBuffer> => {
   const base64 = text.replaceAll("-", "+").replaceAll("_", "/");
   return Uint8Array.from(atob(base64 + "=".repeat((4 - (base64.length % 4)) % 4)), (char) => char.charCodeAt(0));
-};
-
-const decryptPush = async (body: string, pair: CryptoKeyPair, auth: string) => {
-  const encoded = Buffer.from(body, "base64");
-  const salt = encoded.subarray(0, 16);
-  const serverPublicBytes = encoded.subarray(21, 86);
-  const serverPublic = await crypto.subtle.importKey(
-    "raw",
-    serverPublicBytes,
-    { name: "ECDH", namedCurve: "P-256" },
-    false,
-    [],
-  );
-  const shared = await crypto.subtle.deriveBits({ name: "ECDH", public: serverPublic }, pair.privateKey, 256);
-  const clientPublic = Buffer.from(await crypto.subtle.exportKey("raw", pair.publicKey));
-  const keyInfo = Buffer.concat([Buffer.from("WebPush: info\0"), clientPublic, serverPublicBytes]);
-  const ikm = hkdfSync("sha256", Buffer.from(shared), Buffer.from(auth, "base64url"), keyInfo, 32);
-  const cek = hkdfSync("sha256", Buffer.from(ikm), salt, Buffer.from("Content-Encoding: aes128gcm\0"), 16);
-  const nonce = hkdfSync("sha256", Buffer.from(ikm), salt, Buffer.from("Content-Encoding: nonce\0"), 12);
-  const key = await crypto.subtle.importKey("raw", cek, { name: "AES-GCM" }, false, ["decrypt"]);
-  const padded = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: nonce }, key, encoded.subarray(86)));
-  const delimiter = padded.indexOf(2);
-  if (delimiter === -1) throw new Error("the decrypted push payload has no final-record delimiter");
-  return PushNotificationSchema.parse(JSON.parse(new TextDecoder().decode(padded.subarray(0, delimiter))));
 };
 
 const finishReceiver = (response: ServerResponse, status: number): void => {
@@ -364,7 +336,7 @@ test("push delivery retains an endpoint failure the push service reports as gone
     const delivery = received.at(-1);
     assert.equal(delivery?.contentEncoding, "aes128gcm");
     assert.match(delivery?.authorization ?? "", /^vapid t=.+, k=.+$/);
-    assert.deepEqual(await decryptPush(delivery?.body ?? "", pair, auth), {
+    assert.deepEqual(await decryptPush(Buffer.from(delivery?.body ?? "", "base64"), pair, auth), {
       title: `${status === 404 ? "Subscription paused" : "Subscription ended"} in control-plane`,
       body: status === 404 ? "Choose a release." : "The subscription reached its goal.",
       path: `/t/${TENANT_ID}/sessions/session-4`,
@@ -476,7 +448,7 @@ test("failing a session ends its subscription and sends the ended event", async 
     async () => received.length,
     (length) => length >= receivedBefore + 1,
   );
-  assert.deepEqual(await decryptPush(received.at(-1)?.body ?? "", pair, auth), {
+  assert.deepEqual(await decryptPush(Buffer.from(received.at(-1)?.body ?? "", "base64"), pair, auth), {
     title: "Subscription ended in control-plane",
     body: "The session failed.",
     path: `/t/${tenantId}/sessions/${sessionId}`,
@@ -516,7 +488,7 @@ test("a StartsRefused pause tells the browser that crew sessions could not start
     async () => received.length,
     (length) => length >= receivedBefore + 1,
   );
-  assert.deepEqual(await decryptPush(received.at(-1)?.body ?? "", pair, auth), {
+  assert.deepEqual(await decryptPush(Buffer.from(received.at(-1)?.body ?? "", "base64"), pair, auth), {
     title: "Subscription paused in control-plane",
     body: "Crew sessions repeatedly could not start or take a turn. Open the session to decide what to do next.",
     path: `/t/${tenantId}/sessions/${sessionId}`,

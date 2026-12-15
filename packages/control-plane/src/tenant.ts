@@ -280,7 +280,7 @@ export class Tenant extends TenantArbiters {
     }
     this.takeScheduleAlarmDirty();
     this.takePushDirty();
-    await this.deliverPushes(tenantId);
+    this.ctx.waitUntil(this.deliverPushes(tenantId));
     await this.finish();
     if (!(await this.flushSnapshotDeletions(tenantId, now))) await this.armAlarm();
   }

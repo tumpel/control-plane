@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { register } from "node:module";
 import { mock, type TestContext } from "node:test";
+import { rootCertificates } from "node:tls";
 import {
   type BoxRetentionSchema,
   DeviceAuthorizationSchema,
@@ -31,6 +32,7 @@ type BoxRetention = z.infer<typeof BoxRetentionSchema>;
 
 import { ACCESS_AUDIENCE, AccessStub } from "./access.ts";
 import { GitHubStub, installApp } from "./github.ts";
+import { PUSH_CERT } from "./push.ts";
 import {
   D1Database,
   flight,
@@ -211,7 +213,7 @@ export class World {
   readonly releases = new R2Bucket();
   readonly db = new D1Database(migratedDatabase(MIGRATIONS));
   private readonly hosts = new Map<string, Supervisor>();
-  private readonly dispatcher = new Agent({ connect: { rejectUnauthorized: false } });
+  private readonly dispatcher = new Agent({ connect: { ca: [...rootCertificates, PUSH_CERT] } });
   readonly dataPoints: { blobs?: string[]; doubles?: number[]; indexes?: string[] }[] = [];
   readonly analytics = {
     writeDataPoint: (point: World["dataPoints"][number]): void => {

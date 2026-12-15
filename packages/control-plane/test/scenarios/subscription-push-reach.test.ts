@@ -179,15 +179,17 @@ test("one alarm advances schedules and sends a bounded push batch", async (t) =>
   assert.equal(pushes.received.length, 16);
   assert.equal(world.tenantSql().exec("SELECT event_id FROM push_deliveries").toArray().length, 1);
   await world.tick(runAt - Date.now());
-  const alarming = world.alarmStep();
+  const alarming = world.alarmFire();
   for (let turns = 0; pushes.received.length < 17 && turns < 1_000; turns++) await nextTurn();
   assert.equal(pushes.received.length, 17);
+  assert.equal(await alarming, true);
   assert.deepEqual(
     world.tenantSql().exec("SELECT trigger_id FROM trigger_schedule_dues WHERE trigger_id = ?", triggerId).toArray(),
     [],
   );
+  assert.equal(world.tenantSql().exec("SELECT event_id FROM push_deliveries").toArray().length, 1);
   releaseLast();
-  assert.equal(await alarming, true);
+  await world.settle();
   assert.equal(pushes.received.length, 17);
   assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_deliveries").toArray(), []);
 });
