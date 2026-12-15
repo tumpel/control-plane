@@ -336,10 +336,14 @@ test("a replacement credential file survives a completion carrying the earlier r
     sql.exec("ALTER TABLE secret_sets DROP COLUMN revision");
     sql.exec("ALTER TABLE secret_values DROP COLUMN revision");
     sql.exec("ALTER TABLE credential_handover_holders DROP COLUMN member_revision");
+    sql.exec("DROP TABLE push_delivery_failures");
+    sql.exec("DROP TABLE push_deliveries");
     sql.exec("DROP TABLE rate_limit_wake_retries");
     sql.exec("ALTER TABLE turn_resends DROP COLUMN attempts");
     sql.exec("ALTER TABLE rate_limit_wakes DROP COLUMN attempts");
-    sql.exec("DELETE FROM __migrations WHERE name IN ('0138_secret_set_revisions', '0139_due_send_attempts')");
+    sql.exec(
+      "DELETE FROM __migrations WHERE name IN ('0138_secret_set_revisions', '0139_due_send_attempts', '0140_push_delivery_retries')",
+    );
     await world.restartTenant();
     await host.says({
       type: "TurnComplete",
