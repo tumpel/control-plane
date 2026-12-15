@@ -97,7 +97,7 @@ const unpagedList: z.core.$ZodErrorMap = (issue) =>
     ? "a session list reads one page: send limit (1 to 50), and after set to the last sessionId of a page to read the next"
     : undefined;
 
-export const PagedSessionListQuerySchema = SessionListQuerySchema.extend({
+export const PagedSessionListQuerySchema = SessionListQuerySchema.omit({ personaId: true }).extend({
   hostId: HOST_ID.clone({
     ...HOST_ID.def,
     error: malformedHostId,
@@ -1200,6 +1200,14 @@ const queryOf = (url: URL, numeric: string[], flags: string[] = []): Record<stri
     ]),
   );
 
+const personaFilterNotApplied = (): Response =>
+  problem(400, {
+    code: "InvalidRequest",
+    title: "The persona filter is not applied yet",
+    detail: "sessions.list refused personaId, because this control plane does not filter sessions by persona yet",
+    fix: "Leave personaId out and read the persona of each session from its personaId",
+  });
+
 const invalidQuery = (operation: string, error: z.ZodError): Response =>
   problem(400, {
     code: "InvalidRequest",
@@ -1320,6 +1328,7 @@ export const handleSessions = async (
     return answer(await startSession(env, caller, body.value, url.origin, Date.now()));
   }
   if (pathname === "/v1/sessions") {
+    if (url.searchParams.has("personaId")) return personaFilterNotApplied();
     const tag = url.searchParams.getAll("tag");
     const query = PagedSessionListQuerySchema.safeParse({
       ...queryOf(url, ["limit"]),
