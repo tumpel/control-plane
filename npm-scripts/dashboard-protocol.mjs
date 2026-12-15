@@ -117,9 +117,7 @@ const download = async (url, transport) => {
 };
 
 const archiveJson = (bytes, path) =>
-  JSON.parse(
-    execFileSync("tar", ["-xzO", path], { input: bytes, encoding: "utf8", maxBuffer: 20 * 1024 * 1024 }),
-  );
+  JSON.parse(execFileSync("tar", ["-xzO", path], { input: bytes, encoding: "utf8", maxBuffer: 20 * 1024 * 1024 }));
 
 export const verifiedProtocolArchive = (bytes, locked) => {
   const integrity = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
