@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   CreateSubscriptionResultSchema,
+  PatchPersonaResultSchema,
   PersonaSchema,
   ProblemSchema,
   ResumeSubscriptionResultSchema,
   SubscriptionSchema,
 } from "@tumpel/schemas";
-import { newId } from "../../src/id.ts";
-import { TENANT_ID, World } from "./harness/world.ts";
+import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
 
 test("crew subscriptions require persona MCP at creation and while Active or Paused", async (t) => {
   const world = await World.open();
@@ -114,6 +114,23 @@ test("crew subscriptions require persona MCP at creation and while Active or Pau
     fix: "End or complete those subscriptions first, then edit the persona again",
   });
   assert.equal(world.tenantRowsWritten() - disabledWritten, 0);
+  const directEditWritten = world.tenantRowsWritten();
+  const { written: directEdit } = PatchPersonaResultSchema.parse(
+    await world.call("patchPersona", {
+      tenantId: TENANT_ID,
+      caller: { kind: "Person", principalId: PRINCIPAL_ID },
+      personaId: persona.personaId,
+      patch: { tumpelMcp: false },
+      role: "Owner",
+      now: Date.now(),
+    }),
+  );
+  assert.deepEqual(directEdit, {
+    kind: "PersonaHasCrewSubscriptions",
+    personaId: persona.personaId,
+    subscriptionIds: [active.subscriptionId],
+  });
+  assert.equal(world.tenantRowsWritten() - directEditWritten, 0);
 
   const pausedCrew = await world.fetch(world.owner, "POST", `${activePath}/pause`, JSON.stringify({ message: "hold" }));
   assert.equal(pausedCrew.status, 200);
@@ -170,46 +187,17 @@ test("crew subscription refusal bounds its detail and counts omitted subscriptio
     JSON.stringify({ tumpelMcp: true }),
   );
   assert.equal(patched.status, 200);
-  const subscription = await world.subscribe(foreman, {
+  const input = {
     prompt: "start a crew session per open issue",
     goal: "every open issue has a merged pull request",
     events: ["TurnCompleted"],
     crewTags: ["crew:issues"],
-  });
-  const sql = world.tenantSql();
-  const [source] = sql
-    .exec<{
-      session_id: string;
-      prompt: string;
-      goal: string;
-      expires_at: string;
-      cursor_event_id: number;
-      created_at: number;
-    }>(
-      "SELECT session_id, prompt, goal, expires_at, cursor_event_id, created_at FROM subscriptions WHERE subscription_id = ?",
-      subscription.subscriptionId,
-    )
-    .toArray();
-  assert.ok(source);
-  const extraIds = Array.from({ length: 450 }, () => newId());
-  for (const [index, subscriptionId] of extraIds.entries()) {
-    const createdAt = source.created_at + index + 1;
-    sql.exec(
-      "INSERT INTO subscriptions (subscription_id, session_id, prompt, goal, expires_at, cursor_event_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-      subscriptionId,
-      source.session_id,
-      source.prompt,
-      source.goal,
-      source.expires_at,
-      source.cursor_event_id,
-      createdAt,
-      createdAt,
-    );
-    sql.exec("INSERT INTO subscription_actives (subscription_id) VALUES (?)", subscriptionId);
-    sql.exec("INSERT INTO subscription_crew_tags (subscription_id, tag) VALUES (?, ?)", subscriptionId, "crew:issues");
-    sql.exec("INSERT INTO subscription_events (subscription_id, event) VALUES (?, ?)", subscriptionId, "TurnCompleted");
+  };
+  const subscriptionIds: string[] = [];
+  for (let index = 0; index < 450; index += 1) {
+    const subscription = await world.subscribe(foreman, input);
+    subscriptionIds.push(subscription.subscriptionId);
   }
-  const subscriptionIds = [subscription.subscriptionId, ...extraIds];
   const written = world.tenantRowsWritten();
 
   const refused = await world.fetch(
