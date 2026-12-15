@@ -821,6 +821,8 @@ const updatePersona = async (
     role: caller.role,
     now: Date.now(),
   });
+  if ("kind" in written)
+    throw new Error(`${operation} was refused as ${written.kind}, which the tenant never answers yet`);
   if (!written.ok) return personaWriteRefused(written, operation, body.name);
   return written.value === null ? personaNotFound(personaId) : json(await readPersona(env, written.value, Date.now()));
 };
@@ -946,6 +948,8 @@ const patchPersona = async (
     role: caller.role,
     now: Date.now(),
   });
+  if ("kind" in written)
+    throw new Error(`${operation} was refused as ${written.kind}, which the tenant never answers yet`);
   if (!written.ok) return personaWriteRefused(written, operation, patch.name ?? current.name);
   return written.value === null ? personaNotFound(personaId) : json(await readPersona(env, written.value, Date.now()));
 };

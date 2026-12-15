@@ -101,7 +101,7 @@ test("a legacy persona keeps one set and a multi-set persona projects its first 
       now: Date.now(),
     }),
   );
-  assert.ok(!written.ok && "reason" in written);
+  assert.ok("reason" in written);
   assert.equal(written.reason, "SecretSetIdsRequired");
 
   const file = await request(world, "POST", `${path}/file-patches`, {

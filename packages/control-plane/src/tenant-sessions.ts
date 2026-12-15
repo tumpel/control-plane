@@ -390,6 +390,7 @@ type SessionViewRow = SessionRow & {
 };
 
 type PersonaRow = {
+  name: string;
   boxMemoryMib: number;
   boxDiskMib: number;
   boxRetention: BoxRetention;
@@ -1337,14 +1338,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected personaRow(personaId: string): PersonaRow | null {
     const [row] = this.ctx.storage.sql
       .exec<{
+        name: string;
         box_memory_mib: number;
         box_disk_mib: number;
         box_retention: BoxRetention;
         tumpel_mcp: number;
-      }>("SELECT box_memory_mib, box_disk_mib, box_retention, tumpel_mcp FROM personas WHERE persona_id = ?", personaId)
+      }>(
+        "SELECT name, box_memory_mib, box_disk_mib, box_retention, tumpel_mcp FROM personas WHERE persona_id = ?",
+        personaId,
+      )
       .toArray();
     if (row === undefined) return null;
     return {
+      name: row.name,
       boxMemoryMib: row.box_memory_mib,
       boxDiskMib: row.box_disk_mib,
       boxRetention: row.box_retention,
@@ -5133,6 +5139,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       personaFiles,
       tools: [],
       image: guest.image,
+      personaId: session.persona_id,
+      personaName: persona.name,
       ...identity.identity,
     };
   }
