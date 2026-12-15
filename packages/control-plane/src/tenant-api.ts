@@ -530,6 +530,7 @@ export const TENANT_OPERATIONS = {
   recallDelivered: { input: RecallDeliveredInputSchema, result: RecallDeliveredResultSchema },
   changeMerged: {
     input: ChangeMergedEventSchema.pick({ tenantId: true, repository: true, commitRange: true }).extend({
+      pullNumber: z.int().min(1),
       branch: z.string().min(1),
       now: z.int(),
     }),

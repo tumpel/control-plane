@@ -874,12 +874,13 @@ const handleTriggerEvent = async (
       fix: "Send pull_request events as GitHub does, with the head ref and the head and base SHAs",
     });
   }
-  const { head, base } = merged.data.pull_request;
+  const { number: pullNumber, head, base } = merged.data.pull_request;
   const target = repository.toLowerCase();
   if (head.repo?.html_url.toLowerCase() !== target) return noContent;
   const { merged: recorded } = await tenantApi(env.TENANT, tenantId).call("changeMerged", {
     tenantId,
     repository: target,
+    pullNumber,
     branch: head.ref,
     commitRange: `${base.sha}..${head.sha}`,
     now: Date.now(),
@@ -892,7 +893,7 @@ const handleTriggerEvent = async (
       ProblemSchema.shape.detail.maxLength,
       `pull request branch ${head.ref} merged into ${target}, and sessions ${recorded.sessionIds.join(", ")} all started from its issue, so no single session's work is known to have merged`,
     ),
-    fix: "Start one session per issue branch, or archive the sessions that did not open the pull request, before the next merge",
+    fix: "Start one session per issue branch, so the next merge names one session",
   });
 };
 

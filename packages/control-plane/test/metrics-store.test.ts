@@ -173,33 +173,52 @@ test("the built-in arbiter metrics take none of a tenant's slots for host metric
   );
 });
 
-test("the built-in change.merged metric replaces a host's Turn metric of that name and takes none of a tenant's slots", () => {
+test("the built-in change.merged metric takes none of a tenant's slots for host metrics", () => {
   const storage = new SqlStorage(migratedDatabase(new URL("../migrations/metrics/", import.meta.url)));
   const sql = storage as never;
   const limits = { ...METRICS_LIMITS, instrumentsPerTenant: 2 };
-  declareInstruments(
-    sql,
-    [{ metric: "change.merged", unit: "1", kind: "Turn", description: "A host's own" }],
-    T0,
-    METRICS_LIMITS,
-  );
+  declareInstruments(sql, INSTRUMENTS, T0, limits);
+
   reserveInstruments(
     sql,
     [{ metric: "change.merged", unit: "{change}", kind: "Sample", description: "Merged changes" }],
     T0,
   );
 
-  declareInstruments(sql, INSTRUMENTS, T0, limits);
+  assert.deepEqual(
+    storage
+      .exec("SELECT metric FROM metric ORDER BY metric")
+      .toArray()
+      .map(({ metric }) => metric),
+    ["change.merged", "host.cpu.busy", "turn.cost"],
+  );
+});
+
+test("the built-in change.merged metric refuses to take over a host's instrument of that name", () => {
+  const storage = new SqlStorage(migratedDatabase(new URL("../migrations/metrics/", import.meta.url)));
+  const sql = storage as never;
+  declareInstruments(
+    sql,
+    [{ metric: "change.merged", unit: "1", kind: "Turn", description: "A host's own" }],
+    T0,
+    METRICS_LIMITS,
+  );
+
+  assert.throws(
+    () =>
+      reserveInstruments(
+        sql,
+        [{ metric: "change.merged", unit: "{change}", kind: "Sample", description: "Merged changes" }],
+        T0,
+      ),
+    /metric change\.merged is already a Turn metric in 1 that a host declared/,
+  );
 
   assert.deepEqual(
     storage
-      .exec("SELECT metric, kind FROM metric ORDER BY metric")
+      .exec("SELECT metric, unit, kind FROM metric")
       .toArray()
-      .map(({ metric, kind }) => [metric, kind]),
-    [
-      ["change.merged", "Sample"],
-      ["host.cpu.busy", "Sample"],
-      ["turn.cost", "Turn"],
-    ],
+      .map(({ metric, unit, kind }) => [metric, unit, kind]),
+    [["change.merged", "1", "Turn"]],
   );
 });

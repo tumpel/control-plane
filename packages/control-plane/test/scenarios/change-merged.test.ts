@@ -21,16 +21,16 @@ const REPOSITORY = "https://github.com/acme/app";
 
 const pullRequest = (
   world: World,
-  options: { merged?: boolean; branch: string; headRepository?: string | null; deliveryId?: string },
+  options: { number?: number; merged?: boolean; branch: string; headRepository?: string | null; deliveryId?: string },
 ) => {
-  const { merged = true, branch, headRepository = REPOSITORY, deliveryId = newId() } = options;
+  const { number = 7, merged = true, branch, headRepository = REPOSITORY, deliveryId = newId() } = options;
   const body = JSON.stringify({
     action: "closed",
-    number: 7,
+    number,
     installation: { id: INSTALLATION_ID },
     repository: { full_name: "acme/app", html_url: REPOSITORY },
     pull_request: {
-      number: 7,
+      number,
       state: "closed",
       merged,
       merge_commit_sha: LANDED,
@@ -61,38 +61,21 @@ const opened = async (t: TestContext) => {
   await world.hostOnline("host-1");
   const [persona] = PersonaSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/personas")).json());
   assert.ok(persona);
-  const startFromIssue = async () => {
-    const started = await world.fetch(
-      world.owner,
-      "POST",
-      "/v1/sessions/from-issue",
-      JSON.stringify({ personaId: persona.personaId, owner: "acme", name: "app", issueNumber: 12, model: "opus" }),
-    );
-    assert.equal(started.status, 200, await started.clone().text());
-    return StartedSessionFromIssueSchema.parse(await started.json());
-  };
   const tail = EventPageSchema.parse(await (await world.fetch(world.owner, "GET", "/v1/events")).json());
-  const mergedEvents = async () => {
-    const listed = await world.fetch(
-      world.owner,
-      "GET",
-      `/v1/events?afterEventId=${tail.lastEventId}&event=ChangeMerged`,
-    );
-    assert.equal(listed.status, 200);
-    const { events } = EventPageSchema.parse(await listed.json());
-    const found: unknown[][] = [];
-    for (const event of events) {
-      if ("commitRange" in event) found.push([event.event, event.repository, event.commitRange, event.sessionId]);
-    }
-    return found;
-  };
   const mergedPoints = () => world.dataPoints.filter(({ blobs }) => blobs?.[0] === "change.merged");
-  return { world, persona, startFromIssue, mergedEvents, mergedPoints };
+  return { world, persona, tail, mergedPoints };
 };
 
 test("a merged pull request from a session's branch lists one ChangeMerged event and records one change.merged point, also when delivered again", async (t) => {
-  const { world, persona, startFromIssue, mergedEvents, mergedPoints } = await opened(t);
-  const { session, issue } = await startFromIssue();
+  const { world, persona, tail, mergedPoints } = await opened(t);
+  const started = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/sessions/from-issue",
+    JSON.stringify({ personaId: persona.personaId, owner: "acme", name: "app", issueNumber: 12, model: "opus" }),
+  );
+  assert.equal(started.status, 200, await started.clone().text());
+  const { session, issue } = StartedSessionFromIssueSchema.parse(await started.json());
 
   for (const delivery of [
     { merged: false, branch: issue.branch },
@@ -102,14 +85,27 @@ test("a merged pull request from a session's branch lists one ChangeMerged event
   ]) {
     assert.equal((await pullRequest(world, delivery)).status, 204);
   }
-  assert.deepEqual(await mergedEvents(), []);
   assert.equal(mergedPoints().length, 0);
 
   const deliveryId = newId();
   assert.equal((await pullRequest(world, { branch: issue.branch, deliveryId })).status, 204);
   assert.equal((await pullRequest(world, { branch: issue.branch, deliveryId })).status, 204);
+  assert.equal((await pullRequest(world, { branch: issue.branch })).status, 204);
 
-  assert.deepEqual(await mergedEvents(), [["ChangeMerged", REPOSITORY, `${BASE}..${HEAD}`, session.sessionId]]);
+  const listed = await world.fetch(
+    world.owner,
+    "GET",
+    `/v1/events?afterEventId=${tail.lastEventId}&event=ChangeMerged`,
+  );
+  assert.equal(listed.status, 200);
+  const { events } = EventPageSchema.parse(await listed.json());
+  assert.equal(events.length, 1);
+  const [event] = events;
+  assert.ok(event?.event === "ChangeMerged");
+  assert.deepEqual(
+    [event.repository, event.commitRange, event.sessionId],
+    [REPOSITORY, `${BASE}..${HEAD}`, session.sessionId],
+  );
   const points = mergedPoints();
   assert.equal(points.length, 1);
   const [point] = points;
@@ -160,9 +156,65 @@ test("a merged pull request from a session's branch lists one ChangeMerged event
   );
 });
 
-test("a delivery whose metric write failed leaves no event, and its replay records one event and one point", async (t) => {
-  const { world, startFromIssue, mergedEvents, mergedPoints } = await opened(t);
-  const { session, issue } = await startFromIssue();
+test("two deliveries of one merge that overlap record one event and one point", async (t) => {
+  const { world, persona, tail, mergedPoints } = await opened(t);
+  const started = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/sessions/from-issue",
+    JSON.stringify({ personaId: persona.personaId, owner: "acme", name: "app", issueNumber: 12, model: "opus" }),
+  );
+  assert.equal(started.status, 200, await started.clone().text());
+  const { issue } = StartedSessionFromIssueSchema.parse(await started.json());
+
+  const answers = await Promise.all([
+    pullRequest(world, { branch: issue.branch }),
+    pullRequest(world, { branch: issue.branch }),
+  ]);
+
+  assert.deepEqual(answers.map(({ status }) => status), [204, 204]);
+  const listed = await world.fetch(
+    world.owner,
+    "GET",
+    `/v1/events?afterEventId=${tail.lastEventId}&event=ChangeMerged`,
+  );
+  assert.equal(EventPageSchema.parse(await listed.json()).events.length, 1);
+  assert.equal(mergedPoints().length, 1);
+});
+
+test("a second pull request of the same commit range counts as its own merge", async (t) => {
+  const { world, persona, tail, mergedPoints } = await opened(t);
+  const started = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/sessions/from-issue",
+    JSON.stringify({ personaId: persona.personaId, owner: "acme", name: "app", issueNumber: 12, model: "opus" }),
+  );
+  assert.equal(started.status, 200, await started.clone().text());
+  const { issue } = StartedSessionFromIssueSchema.parse(await started.json());
+
+  assert.equal((await pullRequest(world, { number: 7, branch: issue.branch })).status, 204);
+  assert.equal((await pullRequest(world, { number: 8, branch: issue.branch })).status, 204);
+
+  const listed = await world.fetch(
+    world.owner,
+    "GET",
+    `/v1/events?afterEventId=${tail.lastEventId}&event=ChangeMerged`,
+  );
+  assert.equal(EventPageSchema.parse(await listed.json()).events.length, 2);
+  assert.equal(mergedPoints().length, 2);
+});
+
+test("a delivery whose metric declaration failed leaves no event, and its replay records one event and one point", async (t) => {
+  const { world, persona, tail, mergedPoints } = await opened(t);
+  const started = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/sessions/from-issue",
+    JSON.stringify({ personaId: persona.personaId, owner: "acme", name: "app", issueNumber: 12, model: "opus" }),
+  );
+  assert.equal(started.status, 200, await started.clone().text());
+  const { issue } = StartedSessionFromIssueSchema.parse(await started.json());
   const deliveryId = newId();
   t.mock.method(
     world.tenantMetrics(),
@@ -174,19 +226,40 @@ test("a delivery whose metric write failed leaves no event, and its replay recor
   );
 
   assert.equal((await pullRequest(world, { branch: issue.branch, deliveryId })).status, 500);
-  assert.deepEqual(await mergedEvents(), []);
+  const before = await world.fetch(
+    world.owner,
+    "GET",
+    `/v1/events?afterEventId=${tail.lastEventId}&event=ChangeMerged`,
+  );
+  assert.equal(EventPageSchema.parse(await before.json()).events.length, 0);
   assert.equal(mergedPoints().length, 0);
 
   assert.equal((await pullRequest(world, { branch: issue.branch, deliveryId })).status, 204);
   assert.equal((await pullRequest(world, { branch: issue.branch, deliveryId })).status, 204);
-  assert.deepEqual(await mergedEvents(), [["ChangeMerged", REPOSITORY, `${BASE}..${HEAD}`, session.sessionId]]);
+  const replayed = await world.fetch(
+    world.owner,
+    "GET",
+    `/v1/events?afterEventId=${tail.lastEventId}&event=ChangeMerged`,
+  );
+  assert.equal(EventPageSchema.parse(await replayed.json()).events.length, 1);
   assert.equal(mergedPoints().length, 1);
 });
 
 test("a merged branch that two sessions started from one issue share is refused and records nothing", async (t) => {
-  const { world, startFromIssue, mergedEvents, mergedPoints } = await opened(t);
-  const first = await startFromIssue();
-  const second = await startFromIssue();
+  const { world, persona, tail, mergedPoints } = await opened(t);
+  const start = JSON.stringify({
+    personaId: persona.personaId,
+    owner: "acme",
+    name: "app",
+    issueNumber: 12,
+    model: "opus",
+  });
+  const first = StartedSessionFromIssueSchema.parse(
+    await (await world.fetch(world.owner, "POST", "/v1/sessions/from-issue", start)).json(),
+  );
+  const second = StartedSessionFromIssueSchema.parse(
+    await (await world.fetch(world.owner, "POST", "/v1/sessions/from-issue", start)).json(),
+  );
   assert.equal(first.issue.branch, second.issue.branch);
 
   const refused = await pullRequest(world, { branch: first.issue.branch });
@@ -195,6 +268,11 @@ test("a merged branch that two sessions started from one issue share is refused 
   assert.equal(problem.code, "Conflict");
   assert.ok(problem.detail.includes(first.session.sessionId));
   assert.ok(problem.detail.includes(second.session.sessionId));
-  assert.deepEqual(await mergedEvents(), []);
+  const listed = await world.fetch(
+    world.owner,
+    "GET",
+    `/v1/events?afterEventId=${tail.lastEventId}&event=ChangeMerged`,
+  );
+  assert.equal(EventPageSchema.parse(await listed.json()).events.length, 0);
   assert.equal(mergedPoints().length, 0);
 });

@@ -152,9 +152,35 @@ export const builtInRefusal = (batch: MetricBatch): string | null => {
     : `metric ${reserved} is reserved for the control plane's own ${BUILT_IN_PREFIX}* and ${CHANGE_MERGED_METRIC} points; give the host's metric another name`;
 };
 
+const keepOwnedInstrument = (sql: MetricsSql, instrument: MetricBatch["instruments"][number], now: number): void => {
+  const { metric, unit, kind, description } = instrument;
+  sql.exec(
+    "INSERT INTO metric (metric, unit, kind, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (metric) DO NOTHING",
+    metric,
+    unit,
+    kind,
+    description,
+    now,
+    now,
+  );
+  const [stored] = sql
+    .exec<{ unit: string; kind: string }>("SELECT unit, kind FROM metric WHERE metric = ?", metric)
+    .toArray();
+  if (stored === undefined) throw new Error(`metric ${metric} was reserved and then not found`);
+  if (stored.unit === unit && stored.kind === kind) return;
+  throw new Error(
+    `metric ${metric} is already a ${stored.kind} metric in ${stored.unit} that a host declared, so the control plane cannot record its own ${kind} points in ${unit} under that name; the control plane owns the name ${metric}, so stop the host sending it`,
+  );
+};
+
 export const reserveInstruments = (sql: MetricsSql, instruments: MetricBatch["instruments"], now: number): void => {
-  for (const { metric, unit, kind, description } of instruments) {
+  for (const instrument of instruments) {
+    const { metric, unit, kind, description } = instrument;
     if (!isBuiltIn(metric)) throw new Error(`metric ${metric} is not a built-in metric`);
+    if (metric === CHANGE_MERGED_METRIC) {
+      keepOwnedInstrument(sql, instrument, now);
+      continue;
+    }
     sql.exec(
       "INSERT INTO metric (metric, unit, kind, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (metric) DO UPDATE SET unit = excluded.unit, kind = excluded.kind, description = excluded.description, updated_at = excluded.updated_at WHERE metric.unit <> excluded.unit OR metric.kind <> excluded.kind OR metric.description <> excluded.description",
       metric,

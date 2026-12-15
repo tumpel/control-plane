@@ -34,7 +34,6 @@ import {
 import { and, eq, gt, inArray, ne, or, sql as query } from "drizzle-orm";
 import type { z } from "zod";
 import { boundedTo, turnFailureDetail } from "./bounded-detail.ts";
-import { changeMergedBatch } from "./change-merged.ts";
 import { HOLDS_CHANNEL_PROTOCOL } from "./channel/control.ts";
 import type {
   BootImage,
@@ -106,6 +105,7 @@ import {
 import { newId } from "./id.ts";
 import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
+import { CHANGE_MERGED_METRIC, dataPointsOf, METRICS_LIMITS, type MetricBatch } from "./metrics-store.ts";
 import { PackCleanup } from "./pack-cleanup.ts";
 import { personaFileKey, sha256Hex } from "./persona-files";
 import {
@@ -3353,63 +3353,77 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   async changeMerged(input: TenantInput<"changeMerged">): Promise<TenantResult<"changeMerged">["merged"]> {
-    const rows = this.ctx.storage.sql
-      .exec<{ session_id: string; repository: string; persona_id: string; persona_name: string | null }>(
-        `SELECT s.session_id, s.repository, s.persona_id, p.name AS persona_name
-          FROM session_issues AS i
-          JOIN sessions AS s ON s.session_id = i.session_id
-          LEFT JOIN personas AS p ON p.persona_id = s.persona_id
-          WHERE s.repository = ? AND i.branch = ?
-          ORDER BY s.created_at, s.session_id`,
-        input.repository,
-        input.branch,
-      )
-      .toArray();
+    const { changeMerges, personas, sessionIssues, sessions } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const merge = and(eq(changeMerges.repository, input.repository), eq(changeMerges.pullNumber, input.pullNumber));
+    const recorded = db
+      .select({ pullNumber: changeMerges.pullNumber })
+      .from(changeMerges)
+      .where(merge)
+      .get();
+    if (recorded !== undefined) return { kind: "Recorded" };
+    const rows = db
+      .select({
+        sessionId: sessions.sessionId,
+        repository: sessions.repository,
+        personaId: sessions.personaId,
+        personaName: personas.name,
+      })
+      .from(sessionIssues)
+      .innerJoin(sessions, eq(sessions.sessionId, sessionIssues.sessionId))
+      .leftJoin(personas, eq(personas.personaId, sessions.personaId))
+      .where(and(eq(sessions.repository, input.repository), eq(sessionIssues.branch, input.branch)))
+      .orderBy(sessions.createdAt, sessions.sessionId)
+      .all();
     const [row, ...others] = rows;
     if (row === undefined) return { kind: "Unmatched" };
-    if (others.length > 0) return { kind: "Ambiguous", sessionIds: rows.map(({ session_id }) => session_id) };
-    if (this.changeMergedKnown(row.session_id, input.commitRange)) return { kind: "Recorded" };
-    if (row.persona_name === null) {
+    if (others.length > 0) return { kind: "Ambiguous", sessionIds: rows.map(({ sessionId }) => sessionId) };
+    const personaName = row.personaName;
+    if (personaName === null) {
       throw new Error(
-        `session ${row.session_id} merged ${input.commitRange} on ${row.repository}, but its persona ${row.persona_id} no longer exists, so the merge has no persona name to record`,
+        `session ${row.sessionId} merged pull request ${input.pullNumber} on ${row.repository}, but its persona ${row.personaId} no longer exists, so the merge has no persona name to record`,
       );
     }
-    const merged = {
-      personaId: row.persona_id,
-      personaName: row.persona_name,
-      sessionId: row.session_id,
-      repository: row.repository,
+    const instrument: MetricBatch["instruments"][number] = {
+      metric: CHANGE_MERGED_METRIC,
+      unit: "{change}",
+      kind: "Sample",
+      description: "A change merged into a session's repository, recorded when a ChangeMerged event arrives",
     };
-    const metrics = this.env.TENANT_METRICS.getByName(input.tenantId);
-    await metrics.recordBuiltIn(changeMergedBatch(merged, input.now));
-    if (!this.changeMergedKnown(row.session_id, input.commitRange)) {
+    const declaration: MetricBatch = { instruments: [instrument], samples: [], turns: [] };
+    await this.env.TENANT_METRICS.getByName(input.tenantId).recordBuiltIn(declaration);
+    this.ctx.storage.transactionSync(() => {
+      const claimed = db
+        .insert(changeMerges)
+        .values({ repository: input.repository, pullNumber: input.pullNumber })
+        .onConflictDoNothing()
+        .returning({ pullNumber: changeMerges.pullNumber })
+        .all();
+      if (claimed.length === 0) return;
       this.appendEvent(
         {
           event: "ChangeMerged",
           repository: row.repository,
           commitRange: input.commitRange,
-          sessionId: row.session_id,
+          sessionId: row.sessionId,
         },
         input.now,
       );
-    }
+      const sample = {
+        metric: CHANGE_MERGED_METRIC,
+        at: new Date(input.now).toISOString(),
+        value: 1,
+        dimensions: {
+          personaId: row.personaId,
+          personaName,
+          sessionId: row.sessionId,
+          repository: row.repository,
+        },
+      };
+      const batch: MetricBatch = { instruments: [instrument], samples: [sample], turns: [] };
+      for (const point of dataPointsOf(input.tenantId, batch, METRICS_LIMITS)) this.env.METRICS.writeDataPoint(point);
+    });
     return { kind: "Recorded" };
-  }
-
-  private changeMergedKnown(sessionId: string, commitRange: string): boolean {
-    const found = this.ctx.storage.sql
-      .exec(
-        `SELECT 1 FROM event_sessions
-          JOIN events ON events.event_id = event_sessions.event_id
-          WHERE event_sessions.session_id = ?
-            AND json_extract(events.payload, '$.event') = 'ChangeMerged'
-            AND json_extract(events.payload, '$.commitRange') = ?
-          LIMIT 1`,
-        sessionId,
-        commitRange,
-      )
-      .toArray();
-    return found.length > 0;
   }
 
   private recordIssue(sessionId: string, issue: IssueOfSession | null): void {

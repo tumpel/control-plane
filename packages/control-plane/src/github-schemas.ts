@@ -236,6 +236,7 @@ export const GitHubMergedCandidateSchema = z.object({
 
 export const GitHubMergedPullRequestSchema = z.object({
   pull_request: z.object({
+    number: z.int().min(1),
     head: z.object({
       ref: z.string().min(1),
       sha: GitHubShaSchema,
