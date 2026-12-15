@@ -157,6 +157,13 @@ const iso = (epochMs: number): string => new Date(epochMs).toISOString();
 export abstract class TenantSubscriptions extends TenantSessions {
   private due: Set<string> | null = null;
   private released = new Map<string, ReleaseCode>();
+  private subscriptionAlarmDirty = false;
+
+  protected takeSubscriptionAlarmDirty(): boolean {
+    const dirty = this.subscriptionAlarmDirty;
+    this.subscriptionAlarmDirty = false;
+    return dirty;
+  }
 
   protected getSubscription(tenantId: string, subscriptionId: string): Subscription | null {
     const row = this.subscriptionRow(subscriptionId);
@@ -212,6 +219,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
         sql.exec("INSERT INTO subscription_crew_tags (subscription_id, tag) VALUES (?, ?)", subscriptionId, tag);
       }
     });
+    this.subscriptionAlarmDirty = true;
     return { kind: "Created", subscription: this.presentSubscription(tenantId, subscriptionId) };
   }
 
@@ -286,6 +294,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
       this.cancelDelivery(row, now);
       this.ctx.storage.sql.exec("DELETE FROM subscriptions WHERE subscription_id = ?", subscriptionId);
     });
+    this.subscriptionAlarmDirty = true;
     return true;
   }
 
@@ -734,6 +743,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
   }
 
   private end(row: SubscriptionRow, reason: EndReason, now: number): void {
+    this.subscriptionAlarmDirty = true;
     const sql = this.ctx.storage.sql;
     this.cancelDelivery(row, now);
     this.clearState(row.subscription_id);

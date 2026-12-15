@@ -513,12 +513,14 @@ export const prebuilds = sqliteTable(
 export const pushDeliveries = sqliteTable(
   "push_deliveries",
   {
-    eventId: integer("event_id")
-      .notNull()
-      .references((): AnySQLiteColumn => eventSessions.eventId, { onDelete: "cascade" }),
+    eventId: integer("event_id").notNull(),
     pushSubscriptionId: text("push_subscription_id")
       .notNull()
       .references((): AnySQLiteColumn => pushSubscriptions.pushSubscriptionId, { onDelete: "cascade" }),
+    principalId: text("principal_id").notNull(),
+    repository: text("repository").notNull(),
+    payload: text("payload").notNull(),
+    eventCreatedAt: integer("event_created_at").notNull(),
     attempts: integer("attempts").notNull().default(sql`0`),
     dueAt: integer("due_at").notNull(),
   },

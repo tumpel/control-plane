@@ -1,10 +1,28 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mock, test } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { PushService } from "./harness/push.ts";
 import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
 
 test("a failed pause push backs off for ten durable retries and records its terminal failure", async (t) => {
+  let releaseFirst = (): void => undefined;
+  const firstResponse = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  let sends = 0;
+  const posts: number[] = [];
+  const pushes = await PushService.listen(async () => {
+    sends++;
+    if (sends === 1) await firstResponse;
+    posts.push(Date.now());
+    return 500;
+  });
   const world = await World.open();
-  t.after(() => world.close());
+  t.after(async () => {
+    releaseFirst();
+    await world.close();
+    await pushes.close();
+  });
   const host = await world.hostOnline("host-1");
   host.quiet();
   const session = await world.startSession({ prompt: "watch the release", tags: ["role:foreman"] });
@@ -14,26 +32,14 @@ test("a failed pause push backs off for ten durable retries and records its term
     events: ["TurnCompleted"],
     crewTags: [],
   });
-  const pair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+  const device = await pushes.device("always-fails");
   await world.call("createPushSubscription", {
     tenantId: TENANT_ID,
     principalId: PRINCIPAL_ID,
-    subscription: {
-      endpoint: "https://push.scenario.test/always-fails",
-      keys: {
-        p256dh: Buffer.from(await crypto.subtle.exportKey("raw", pair.publicKey)).toString("base64url"),
-        auth: Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64url"),
-      },
-      events: ["TurnCompleted"],
-    },
+    subscription: { ...device, events: ["TurnCompleted"] },
     now: Date.now(),
   });
-  const posts: number[] = [];
   const errors: string[] = [];
-  t.mock.method(globalThis, "fetch", async () => {
-    posts.push(Date.now());
-    return new Response(null, { status: 500 });
-  });
   t.mock.method(console, "error", (line: string) => errors.push(line));
   const pending = () =>
     world
@@ -42,15 +48,33 @@ test("a failed pause push backs off for ten durable retries and records its term
       .toArray()
       .map((row) => ({ ...row }));
 
-  await world.call("pauseSubscription", {
+  const pauseStarted = Date.now();
+  const pausing = world.call("pauseSubscription", {
     tenantId: TENANT_ID,
     subscriptionId: subscription.subscriptionId,
     message: "Choose one:\n1. Ship now\n2. Wait for review",
+    now: pauseStarted,
+  });
+  for (let turns = 0; pushes.received.length === 0 && turns < 1_000; turns++) await nextTurn();
+  assert.equal(pushes.received.length, 1);
+  assert.equal(world.tenantStorage(TENANT_ID).alarmAt, pauseStarted);
+  mock.timers.tick(5_000);
+  releaseFirst();
+  await pausing;
+  assert.equal(posts.length, 1);
+  assert.ok((posts[0] ?? 0) >= pauseStarted + 5_000);
+  const eventId = Number(world.tenantSql().exec("SELECT event_id FROM push_deliveries").one().event_id);
+  const firstRetry = { attempts: 1, due_at: (posts[0] ?? 0) + 30_000 };
+  assert.deepEqual(pending(), [firstRetry]);
+
+  await world.call("createPushSubscription", {
+    tenantId: TENANT_ID,
+    principalId: PRINCIPAL_ID,
+    subscription: { ...device, events: ["TurnCompleted"] },
     now: Date.now(),
   });
+  assert.deepEqual(pending(), [firstRetry]);
   assert.equal(posts.length, 1);
-  const eventId = Number(world.tenantSql().exec("SELECT event_id FROM push_deliveries").one().event_id);
-  assert.deepEqual(pending(), [{ attempts: 1, due_at: (posts[0] ?? 0) + 30_000 }]);
 
   for (let retry = 1; retry <= 10; retry++) {
     const [stored] = pending();

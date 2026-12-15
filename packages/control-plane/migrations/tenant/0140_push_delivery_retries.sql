@@ -1,12 +1,16 @@
--- bulk-data-reviewed: one device id, event id, bounded failure detail and timestamps per pending or failed push
+-- bulk-data-reviewed: bounded decision payloads and failure details, device and principal ids, repository metadata and timestamps
 INSERT OR IGNORE INTO push_subscription_events (push_subscription_id, event)
 SELECT push_subscription_id, 'SubscriptionPaused' FROM push_subscriptions;
 INSERT OR IGNORE INTO push_subscription_events (push_subscription_id, event)
 SELECT push_subscription_id, 'SubscriptionEnded' FROM push_subscriptions;
 
 CREATE TABLE push_deliveries (
-  event_id INTEGER NOT NULL REFERENCES event_sessions (event_id) ON DELETE CASCADE,
+  event_id INTEGER NOT NULL,
   push_subscription_id TEXT NOT NULL REFERENCES push_subscriptions (push_subscription_id) ON DELETE CASCADE,
+  principal_id TEXT NOT NULL,
+  repository TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  event_created_at INTEGER NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 10),
   due_at INTEGER NOT NULL,
   PRIMARY KEY (event_id, push_subscription_id)

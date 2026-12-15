@@ -1,44 +1,46 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PushSubscriptionSchema } from "@tumpel/schemas";
+import { PushSubscriptionSchema, SubscriptionSchema } from "@tumpel/schemas";
 import { z } from "zod";
+import { PushService } from "./harness/push.ts";
 import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
 
 test("pause and end events reach every owner device without manual event selection", async (t) => {
+  const pushes = await PushService.listen();
   const world = await World.open();
-  t.after(() => world.close());
-  await world.hostOnline("host-1");
+  t.after(async () => {
+    await world.close();
+    await pushes.close();
+  });
+  const host = await world.hostOnline("host-1");
+  host.quiet();
   const session = await world.startSession({ prompt: "watch the release", tags: ["role:foreman"] });
-  const subscription = await world.subscribe(session, {
-    prompt: "handle release events",
-    goal: "the release is finished",
-    events: ["TurnCompleted"],
-    crewTags: [],
-  });
-  await world.call("createSubscription", {
-    tenantId: TENANT_ID,
-    now: Date.now(),
-    subscription: {
-      sessionId: session.sessionId,
-      expiresAt: new Date(Date.now() + 60_000).toISOString(),
-      prompt: "handle release events",
-      goal: "the release is finished",
-      events: ["TurnCompleted"],
-      crewTags: [],
-    },
-  });
-  const pair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
-  const keys = {
-    p256dh: Buffer.from(await crypto.subtle.exportKey("raw", pair.publicKey)).toString("base64url"),
-    auth: Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64url"),
-  };
-  const register = (principalId: string, name: string, events: string[]) =>
-    world.call("createPushSubscription", {
+  const expiresAt = Date.now() + 60_000;
+  const subscription = z
+    .object({ created: z.object({ kind: z.literal("Created"), subscription: SubscriptionSchema }) })
+    .parse(
+      await world.call("createSubscription", {
+        tenantId: TENANT_ID,
+        now: Date.now(),
+        subscription: {
+          sessionId: session.sessionId,
+          expiresAt: new Date(expiresAt).toISOString(),
+          prompt: "handle release events",
+          goal: "the release is finished",
+          events: ["TurnCompleted"],
+          crewTags: [],
+        },
+      }),
+    ).created.subscription;
+  const register = async (principalId: string, name: string, events: string[]) => {
+    const device = await pushes.device(name);
+    await world.call("createPushSubscription", {
       tenantId: TENANT_ID,
       principalId,
-      subscription: { endpoint: `https://push.scenario.test/${name}`, keys, events },
+      subscription: { ...device, events },
       now: Date.now(),
     });
+  };
   await register(PRINCIPAL_ID, "owner-a", ["TurnCompleted"]);
   await register(PRINCIPAL_ID, "owner-b", ["TurnCompleted"]);
   await register("principal-other", "other", ["SubscriptionPaused", "SubscriptionEnded"]);
@@ -50,29 +52,102 @@ test("pause and end events reach every owner device without manual event selecti
     assert.deepEqual(each.events, ["SubscriptionEnded", "SubscriptionPaused", "TurnCompleted"]);
   }
 
-  const posts: string[] = [];
-  t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
-    posts.push(input instanceof Request ? input.url : String(input));
-    return new Response(null, { status: 201 });
-  });
+  const path = `/t/${TENANT_ID}/sessions/${session.sessionId}`;
   await world.call("pauseSubscription", {
     tenantId: TENANT_ID,
     subscriptionId: subscription.subscriptionId,
     message: "Choose one:\n1. Ship now\n2. Wait for review",
     now: Date.now(),
   });
-  assert.deepEqual(posts.sort(), ["https://push.scenario.test/owner-a", "https://push.scenario.test/owner-b"]);
+  assert.deepEqual(
+    pushes.received
+      .map(({ name, notification }) => ({ name, notification }))
+      .sort((a, b) => a.name.localeCompare(b.name)),
+    [
+      {
+        name: "owner-a",
+        notification: {
+          title: "Subscription paused in app",
+          body: "Choose one:\n1. Ship now\n2. Wait for review",
+          path,
+        },
+      },
+      {
+        name: "owner-b",
+        notification: {
+          title: "Subscription paused in app",
+          body: "Choose one:\n1. Ship now\n2. Wait for review",
+          path,
+        },
+      },
+    ],
+  );
 
-  posts.length = 0;
+  pushes.received.length = 0;
   await world.call("completeSubscription", {
     tenantId: TENANT_ID,
     subscriptionId: subscription.subscriptionId,
     now: Date.now(),
   });
-  assert.deepEqual(posts.sort(), ["https://push.scenario.test/owner-a", "https://push.scenario.test/owner-b"]);
+  assert.deepEqual(pushes.received.map(({ name }) => name).sort(), ["owner-a", "owner-b"]);
+  assert.equal(pushes.received.length, 2);
+  for (const { notification } of pushes.received) {
+    assert.deepEqual(notification, {
+      title: "Subscription ended in app",
+      body: "The subscription reached its goal.",
+      path,
+    });
+  }
 
-  posts.length = 0;
-  await world.tick(60_001);
-  await world.call("listSubscriptions", { tenantId: TENANT_ID, filter: {} });
-  assert.deepEqual(posts.sort(), ["https://push.scenario.test/owner-a", "https://push.scenario.test/owner-b"]);
+  pushes.received.length = 0;
+  await world.tick(expiresAt - Date.now() + 1);
+  assert.equal(await world.alarmStep(), true);
+  assert.deepEqual(pushes.received.map(({ name }) => name).sort(), ["owner-a", "owner-b"]);
+  assert.equal(pushes.received.length, 2);
+  for (const { notification } of pushes.received) {
+    assert.deepEqual(notification, {
+      title: "Subscription ended in app",
+      body: "The subscription expired.",
+      path,
+    });
+  }
+});
+
+test("one alarm sends a bounded push batch and leaves the rest armed", async (t) => {
+  const pushes = await PushService.listen();
+  const world = await World.open();
+  t.after(async () => {
+    await world.close();
+    await pushes.close();
+  });
+  const host = await world.hostOnline("host-1");
+  host.quiet();
+  const session = await world.startSession({ prompt: "watch the release", tags: ["role:foreman"] });
+  const subscription = await world.subscribe(session, {
+    prompt: "handle release events",
+    goal: "the release is finished",
+    events: ["TurnCompleted"],
+    crewTags: [],
+  });
+  for (let device = 0; device < 17; device++) {
+    const registration = await pushes.device(`owner-${device}`);
+    await world.call("createPushSubscription", {
+      tenantId: TENANT_ID,
+      principalId: PRINCIPAL_ID,
+      subscription: { ...registration, events: ["TurnCompleted"] },
+      now: Date.now(),
+    });
+  }
+
+  await world.call("pauseSubscription", {
+    tenantId: TENANT_ID,
+    subscriptionId: subscription.subscriptionId,
+    message: "Choose one:\n1. Ship now\n2. Wait for review",
+    now: Date.now(),
+  });
+  assert.equal(pushes.received.length, 16);
+  assert.equal(world.tenantSql().exec("SELECT event_id FROM push_deliveries").toArray().length, 1);
+  assert.equal(await world.alarmStep(), true);
+  assert.equal(pushes.received.length, 17);
+  assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_deliveries").toArray(), []);
 });
