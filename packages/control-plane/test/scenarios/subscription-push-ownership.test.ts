@@ -1,0 +1,149 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { PushSubscriptionSchema } from "@tumpel/schemas";
+import { z } from "zod";
+import { PushService } from "./harness/push.ts";
+import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
+
+test("an account change during an earlier send excludes the previous owner's next device", async (t) => {
+  let releaseFirst = (): void => undefined;
+  const firstResponse = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  let sends = 0;
+  const pushes = await PushService.listen(async () => {
+    sends++;
+    if (sends === 1) await firstResponse;
+    return 201;
+  });
+  const world = await World.open();
+  t.after(async () => {
+    releaseFirst();
+    await world.close();
+    await pushes.close();
+  });
+  const host = await world.hostOnline("host-1");
+  host.quiet();
+  const session = await world.startSession({ prompt: "watch the release", tags: ["role:foreman"] });
+  const subscription = await world.subscribe(session, {
+    prompt: "handle release events",
+    goal: "the release is finished",
+    events: ["TurnCompleted"],
+    crewTags: [],
+  });
+  const devices = new Map<string, { endpoint: string; keys: { p256dh: string; auth: string } }>();
+  for (const name of ["owner-a", "owner-b"]) {
+    const device = await pushes.device(name);
+    devices.set(name, device);
+    await world.call("createPushSubscription", {
+      tenantId: TENANT_ID,
+      principalId: PRINCIPAL_ID,
+      subscription: { ...device, events: ["TurnCompleted"] },
+      now: Date.now(),
+    });
+  }
+
+  const pausing = world.call("pauseSubscription", {
+    tenantId: TENANT_ID,
+    subscriptionId: subscription.subscriptionId,
+    message: "Choose one:\n1. Ship now\n2. Wait for review",
+    now: Date.now(),
+  });
+  for (let turns = 0; pushes.received.length === 0 && turns < 1_000; turns++) await nextTurn();
+  assert.equal(pushes.received.length, 1);
+  const firstName = pushes.received[0]?.name;
+  assert.ok(firstName);
+  const switchedName = firstName === "owner-a" ? "owner-b" : "owner-a";
+  const switched = devices.get(switchedName);
+  assert.ok(switched);
+  const switching = world.call("createPushSubscription", {
+    tenantId: TENANT_ID,
+    principalId: "principal-other",
+    subscription: { ...switched, events: ["TurnCompleted"] },
+    now: Date.now(),
+  });
+  const switchedId = Number(0);
+  void switchedId;
+  for (let turns = 0; turns < 1_000; turns++) {
+    const owner = world
+      .tenantSql()
+      .exec("SELECT principal_id FROM push_subscriptions WHERE endpoint = ?", switched.endpoint)
+      .one().principal_id;
+    if (owner === "principal-other") break;
+    await nextTurn();
+  }
+  assert.deepEqual(
+    world
+      .tenantSql()
+      .exec(
+        "SELECT event_id FROM push_deliveries WHERE push_subscription_id = (SELECT push_subscription_id FROM push_subscriptions WHERE endpoint = ?)",
+        switched.endpoint,
+      )
+      .toArray(),
+    [],
+  );
+  releaseFirst();
+  await Promise.all([pausing, switching]);
+  assert.deepEqual(
+    pushes.received.map(({ name }) => name),
+    [firstName],
+  );
+  const list = async (principalId: string) =>
+    z
+      .object({ subscriptions: PushSubscriptionSchema.array() })
+      .parse(await world.call("listPushSubscriptions", { tenantId: TENANT_ID, principalId }));
+  assert.equal((await list(PRINCIPAL_ID)).subscriptions.length, 1);
+  assert.equal((await list("principal-other")).subscriptions[0]?.endpoint, switched.endpoint);
+});
+
+test("an account change removes the old owner's retry and its stale alarm", async (t) => {
+  const posts: number[] = [];
+  const pushes = await PushService.listen(() => {
+    posts.push(Date.now());
+    return 500;
+  });
+  const world = await World.open();
+  t.after(async () => {
+    await world.close();
+    await pushes.close();
+  });
+  const host = await world.hostOnline("host-1");
+  host.quiet();
+  const session = await world.startSession({ prompt: "watch the release", tags: ["role:foreman"] });
+  const subscription = await world.subscribe(session, {
+    prompt: "handle release events",
+    goal: "the release is finished",
+    events: ["TurnCompleted"],
+    crewTags: [],
+  });
+  const device = await pushes.device("shared-browser");
+  await world.call("createPushSubscription", {
+    tenantId: TENANT_ID,
+    principalId: PRINCIPAL_ID,
+    subscription: { ...device, events: ["TurnCompleted"] },
+    now: Date.now(),
+  });
+  t.mock.method(console, "error", () => undefined);
+  await world.call("pauseSubscription", {
+    tenantId: TENANT_ID,
+    subscriptionId: subscription.subscriptionId,
+    message: "Choose one:\n1. Ship now\n2. Wait for review",
+    now: Date.now(),
+  });
+  assert.equal(posts.length, 1);
+  const retryAt = Number(world.tenantSql().exec("SELECT due_at FROM push_deliveries").one().due_at);
+
+  await world.call("createPushSubscription", {
+    tenantId: TENANT_ID,
+    principalId: "principal-other",
+    subscription: { ...device, events: ["TurnCompleted"] },
+    now: Date.now(),
+  });
+  assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_deliveries").toArray(), []);
+  assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_delivery_failures").toArray(), []);
+  assert.equal(world.tenantStorage(TENANT_ID).alarmAt, Date.parse(subscription.expiresAt));
+  await world.tick(retryAt - Date.now());
+  assert.equal(await world.alarmStep(), false);
+  assert.equal(posts.length, 1);
+});

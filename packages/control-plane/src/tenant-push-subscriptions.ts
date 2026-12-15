@@ -5,9 +5,13 @@ import {
   PushSubscriptionSchema,
   TenantEventSchema,
 } from "@tumpel/schemas";
+import { and, eq, lte } from "drizzle-orm";
 import { v5 as uuidV5 } from "uuid";
 import type { z } from "zod";
 import { errorOf, retryableStatus } from "./backoff.ts";
+import { boundedTo } from "./bounded-detail.ts";
+import { durableDb } from "./db/client.ts";
+import * as tenantSchema from "./db/tenant-schema.ts";
 import { fromBase64, seal, unseal } from "./envelope.ts";
 import { githubRepository } from "./github.ts";
 import type { NewTenantEvent } from "./tenant-events.ts";
@@ -22,28 +26,37 @@ type PushSubscriptionRow = {
   endpoint: string;
   created_at: number;
   events: string;
+  failure_event_id: number | null;
+  failure_detail: string | null;
+  failed_at: number | null;
 };
 
 type PushWakeRow = {
-  event_id: number;
-  push_subscription_id: string;
+  eventId: number;
+  pushSubscriptionId: string;
+  principalId: string;
   endpoint: string;
   p256dh: string;
-  auth_sealed: string;
+  authSealed: string;
   payload: string;
-  event_created_at: number;
+  eventCreatedAt: number;
   repository: string;
   attempts: number;
 };
 
 const PUSH_SUBSCRIPTION_SELECT = `SELECT p.push_subscription_id, p.principal_id, p.endpoint, p.created_at,
   (SELECT json_group_array(event) FROM (SELECT event FROM push_subscription_events
-    WHERE push_subscription_id = p.push_subscription_id ORDER BY event)) AS events
-  FROM push_subscriptions AS p`;
+    WHERE push_subscription_id = p.push_subscription_id ORDER BY event)) AS events,
+  f.event_id AS failure_event_id, f.detail AS failure_detail, f.failed_at
+  FROM push_subscriptions AS p
+  LEFT JOIN push_delivery_failures AS f ON f.push_subscription_id = p.push_subscription_id`;
 const PUSH_SUBSCRIPTION_NAMESPACE = uuidV5("tumpel:push-subscription", uuidV5.URL);
 const PUSH_TTL_SECONDS = 86_400;
 const PUSH_RETRIES = 10;
 const PUSH_RETRY_BASE_MS = 30_000;
+const PUSH_ALARM_BATCH = 16;
+const PUSH_SEND_TIMEOUT_MS = 10_000;
+const { pushDeliveries, pushDeliveryFailures, pushSubscriptionEvents, pushSubscriptions, sessions } = tenantSchema;
 
 const authContext = (pushSubscriptionId: string): string => `push-subscription/${pushSubscriptionId}/auth`;
 
@@ -80,15 +93,31 @@ const vapidPrivateKey = async (pem: string): Promise<string> => {
   return exported.d;
 };
 
-const toPushSubscription = (tenantId: string, row: PushSubscriptionRow): PushSubscription =>
-  PushSubscriptionSchema.parse({
+const toPushSubscription = (tenantId: string, row: PushSubscriptionRow): PushSubscription => {
+  const subscription = {
     pushSubscriptionId: row.push_subscription_id,
     tenantId,
     principalId: row.principal_id,
     endpoint: row.endpoint,
     events: JSON.parse(row.events),
     createdAt: row.created_at,
+  };
+  if (row.failure_event_id === null && row.failure_detail === null && row.failed_at === null) {
+    return PushSubscriptionSchema.parse({ ...subscription, status: { delivery: "Delivering" } });
+  }
+  if (row.failure_event_id === null || row.failure_detail === null || row.failed_at === null) {
+    throw new Error(`push subscription ${row.push_subscription_id} holds a partial delivery failure`);
+  }
+  return PushSubscriptionSchema.parse({
+    ...subscription,
+    status: {
+      delivery: "Failed",
+      eventId: row.failure_event_id,
+      detail: row.failure_detail,
+      failedAt: new Date(row.failed_at).toISOString(),
+    },
   });
+};
 
 export abstract class TenantPushSubscriptions extends TenantTriggers {
   private pushDirty = false;
@@ -112,7 +141,13 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
   ): Promise<PushSubscription> {
     await importP256dh(create.keys.p256dh);
     const sql = this.ctx.storage.sql;
+    const db = durableDb(this.ctx.storage, tenantSchema);
     const pushSubscriptionId = uuidV5(create.endpoint, PUSH_SUBSCRIPTION_NAMESPACE);
+    const previous = db
+      .select({ principalId: tenantSchema.pushSubscriptions.principalId })
+      .from(tenantSchema.pushSubscriptions)
+      .where(eq(tenantSchema.pushSubscriptions.pushSubscriptionId, pushSubscriptionId))
+      .get();
     const authSealed = await seal(await this.dataKey(), create.keys.auth, authContext(pushSubscriptionId));
     this.ctx.storage.transactionSync(() => {
       sql.exec(
@@ -128,14 +163,11 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
         authSealed,
         now,
       );
-      sql.exec(
-        `DELETE FROM push_deliveries WHERE push_subscription_id = ? AND EXISTS
-          (SELECT 1 FROM push_subscriptions WHERE push_subscription_id = ? AND principal_id != ?)`,
-        pushSubscriptionId,
-        pushSubscriptionId,
-        principalId,
-      );
-      sql.exec("DELETE FROM push_delivery_failures WHERE push_subscription_id = ?", pushSubscriptionId);
+      if (previous !== undefined && previous.principalId !== principalId) {
+        db.delete(pushDeliveries).where(eq(pushDeliveries.pushSubscriptionId, pushSubscriptionId)).run();
+        db.delete(pushDeliveryFailures).where(eq(pushDeliveryFailures.pushSubscriptionId, pushSubscriptionId)).run();
+        this.pushDirty = true;
+      }
       sql.exec("DELETE FROM push_subscription_events WHERE push_subscription_id = ?", pushSubscriptionId);
       for (const event of new Set([...create.events, "SubscriptionPaused", "SubscriptionEnded"])) {
         sql.exec(
@@ -144,29 +176,25 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
           event,
         );
       }
-      const rearmed = sql.exec(
-        "UPDATE push_deliveries SET attempts = 0, due_at = ? WHERE push_subscription_id = ?",
-        now,
-        pushSubscriptionId,
-      ).rowsWritten;
-      if (rearmed > 0) this.pushDirty = true;
     });
     return this.pushSubscription(tenantId, pushSubscriptionId);
   }
 
   protected deletePushSubscription(principalId: string, pushSubscriptionId: string): boolean {
-    return (
+    const deleted =
       this.ctx.storage.sql.exec(
         "DELETE FROM push_subscriptions WHERE principal_id = ? AND push_subscription_id = ?",
         principalId,
         pushSubscriptionId,
-      ).rowsWritten > 0
-    );
+      ).rowsWritten > 0;
+    if (deleted) this.pushDirty = true;
+    return deleted;
   }
 
-  protected deliverPushes(tenantId: string, now = Date.now()): Promise<void> {
+  protected deliverPushes(tenantId: string): Promise<void> {
     const deliver = async (): Promise<void> => {
-      await this.sendPushes(tenantId, now);
+      await this.armAlarm();
+      await this.sendPushes(tenantId, Date.now());
       await this.armAlarm();
     };
     this.pushing = this.pushing.then(deliver, deliver);
@@ -180,18 +208,26 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
   }
 
   private async sendPushes(tenantId: string, now: number): Promise<void> {
-    const rows = this.ctx.storage.sql
-      .exec<PushWakeRow>(
-        `SELECT w.event_id, w.attempts, p.push_subscription_id, p.endpoint, p.p256dh, p.auth_sealed,
-          e.payload, e.created_at AS event_created_at, s.repository FROM push_deliveries AS w
-          JOIN push_subscriptions AS p USING (push_subscription_id)
-          JOIN events AS e USING (event_id)
-          JOIN event_sessions AS es USING (event_id)
-          JOIN sessions AS s ON s.session_id = es.session_id AND s.principal_id = p.principal_id
-          WHERE w.due_at <= ? ORDER BY w.event_id, p.push_subscription_id`,
-        now,
-      )
-      .toArray();
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const rows = db
+      .select({
+        eventId: pushDeliveries.eventId,
+        pushSubscriptionId: pushDeliveries.pushSubscriptionId,
+        principalId: pushDeliveries.principalId,
+        endpoint: pushSubscriptions.endpoint,
+        p256dh: pushSubscriptions.p256dh,
+        authSealed: pushSubscriptions.authSealed,
+        payload: pushDeliveries.payload,
+        eventCreatedAt: pushDeliveries.eventCreatedAt,
+        repository: pushDeliveries.repository,
+        attempts: pushDeliveries.attempts,
+      })
+      .from(pushDeliveries)
+      .innerJoin(pushSubscriptions, eq(pushSubscriptions.pushSubscriptionId, pushDeliveries.pushSubscriptionId))
+      .where(lte(pushDeliveries.dueAt, now))
+      .orderBy(pushDeliveries.eventId, pushDeliveries.pushSubscriptionId)
+      .limit(PUSH_ALARM_BATCH)
+      .all();
     if (rows.length === 0) return;
     const keys = await Promise.all([this.dataKey(), vapidPrivateKey(this.env.VAPID_PRIVATE_KEY)]).then(
       ([dataKey, privateKey]) => ({ dataKey, privateKey }),
@@ -199,11 +235,11 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
     );
     for (const row of rows) {
       if (keys instanceof Error) {
-        this.failPush(row, keys.message, now);
+        this.failPush(row, keys.message, Date.now());
         continue;
       }
-      await this.deliverPush(tenantId, row, now, keys).catch((error: unknown) =>
-        this.failPush(row, errorOf(error).message, now),
+      await this.deliverPush(tenantId, row, keys).catch((error: unknown) =>
+        this.failPush(row, errorOf(error).message, Date.now()),
       );
     }
   }
@@ -211,17 +247,16 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
   private async deliverPush(
     tenantId: string,
     row: PushWakeRow,
-    now: number,
     { dataKey, privateKey }: { dataKey: CryptoKey; privateKey: string },
   ): Promise<void> {
     const event = TenantEventSchema.parse({
       ...JSON.parse(row.payload),
-      eventId: row.event_id,
+      eventId: row.eventId,
       tenantId,
-      createdAt: row.event_created_at,
+      createdAt: row.eventCreatedAt,
     });
     if (event.event !== "SubscriptionPaused" && event.event !== "SubscriptionEnded") {
-      throw new Error(`push delivery ${row.event_id} holds unsupported event ${event.event}`);
+      throw new Error(`push delivery ${row.eventId} holds unsupported event ${event.event}`);
     }
     const repository = githubRepository(row.repository);
     if (repository === null) throw new Error(`session repository ${row.repository} is not a GitHub repository`);
@@ -230,11 +265,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
       () => false,
     );
     if (!validKey) {
-      this.ctx.storage.sql.exec(
-        "DELETE FROM push_subscriptions WHERE push_subscription_id = ? AND p256dh = ?",
-        row.push_subscription_id,
-        row.p256dh,
-      );
+      this.failPush(row, "the browser returned an invalid P-256 key; register this device again", Date.now());
       return;
     }
     const path = `/t/${encodeURIComponent(event.tenantId)}/sessions/${encodeURIComponent(event.sessionId)}`;
@@ -274,8 +305,8 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
           p256dh: row.p256dh,
           auth: await unseal(
             dataKey,
-            row.auth_sealed,
-            authContext(row.push_subscription_id),
+            row.authSealed,
+            authContext(row.pushSubscriptionId),
             "turn notifications off and on again for this browser",
           ),
         },
@@ -286,16 +317,29 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
         subject: this.env.VAPID_SUBJECT,
       },
     );
-    const signal = AbortSignal.timeout(10_000);
+    const signal = AbortSignal.timeout(PUSH_SEND_TIMEOUT_MS);
+    const current = durableDb(this.ctx.storage, tenantSchema)
+      .select({ pushSubscriptionId: pushSubscriptions.pushSubscriptionId })
+      .from(pushSubscriptions)
+      .where(
+        and(
+          eq(pushSubscriptions.pushSubscriptionId, row.pushSubscriptionId),
+          eq(pushSubscriptions.principalId, row.principalId),
+          eq(pushSubscriptions.p256dh, row.p256dh),
+          eq(pushSubscriptions.authSealed, row.authSealed),
+        ),
+      )
+      .get();
+    if (current === undefined) return;
     const response = await fetch(row.endpoint, { ...payload, signal }).catch((error: unknown) =>
       signal.aborted ? "The push service did not answer within 10 seconds" : error,
     );
+    const failedAt = Date.now();
     if (response instanceof Response && (response.status === 404 || response.status === 410)) {
-      this.ctx.storage.sql.exec(
-        "DELETE FROM push_subscriptions WHERE push_subscription_id = ? AND p256dh = ? AND auth_sealed = ?",
-        row.push_subscription_id,
-        row.p256dh,
-        row.auth_sealed,
+      this.failPush(
+        row,
+        `the push service answered HTTP ${response.status}; this registration can no longer receive pushes`,
+        failedAt,
       );
       return;
     }
@@ -306,7 +350,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
     const detail = response instanceof Response ? `HTTP ${response.status}` : errorOf(response).message;
     const retryable = !(response instanceof Response) || retryableStatus(response.status);
     if (retryable && row.attempts < PUSH_RETRIES) {
-      this.retryPush(tenantId, row, detail, now);
+      this.retryPush(tenantId, row, detail, failedAt);
       return;
     }
     this.failPush(
@@ -314,98 +358,122 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
       retryable
         ? `the push service still failed after ${PUSH_RETRIES} retries: ${detail}`
         : `the push service answered ${detail}, which no retry changes`,
-      now,
+      failedAt,
     );
   }
 
-  private retryPush(tenantId: string, row: PushWakeRow, detail: string, now: number): void {
+  private retryPush(tenantId: string, row: PushWakeRow, detail: string, failedAt: number): void {
     const attempts = row.attempts + 1;
-    const updated = this.ctx.storage.sql.exec(
-      `UPDATE push_deliveries SET attempts = ?, due_at = ?
-        WHERE event_id = ? AND push_subscription_id = ? AND attempts = ? AND EXISTS
-          (SELECT 1 FROM push_subscriptions WHERE push_subscription_id = ? AND p256dh = ? AND auth_sealed = ?)`,
-      attempts,
-      now + PUSH_RETRY_BASE_MS * 2 ** row.attempts,
-      row.event_id,
-      row.push_subscription_id,
-      row.attempts,
-      row.push_subscription_id,
-      row.p256dh,
-      row.auth_sealed,
-    ).rowsWritten;
-    if (updated > 0) {
+    const bounded = boundedTo(PushNotificationSchema.shape.body.maxLength, detail);
+    const updated = durableDb(this.ctx.storage, tenantSchema)
+      .update(pushDeliveries)
+      .set({ attempts, dueAt: failedAt + PUSH_RETRY_BASE_MS * 2 ** row.attempts })
+      .where(
+        and(
+          eq(pushDeliveries.eventId, row.eventId),
+          eq(pushDeliveries.pushSubscriptionId, row.pushSubscriptionId),
+          eq(pushDeliveries.principalId, row.principalId),
+          eq(pushDeliveries.attempts, row.attempts),
+        ),
+      )
+      .returning({ eventId: pushDeliveries.eventId })
+      .all();
+    if (updated.length > 0) {
       console.error(
-        `PushDeliveryFailed: push subscription ${row.push_subscription_id} of tenant ${tenantId} did not take event ${row.event_id}: ${detail}; retry ${attempts} of ${PUSH_RETRIES} is stored`,
+        `PushDeliveryFailed: push subscription ${row.pushSubscriptionId} of tenant ${tenantId} did not take event ${row.eventId}: ${bounded}; retry ${attempts} of ${PUSH_RETRIES} is stored`,
       );
     }
   }
 
-  private failPush(row: PushWakeRow, detail: string, now: number): void {
+  private failPush(row: PushWakeRow, detail: string, failedAt: number): void {
+    const bounded = boundedTo(PushNotificationSchema.shape.body.maxLength, detail);
+    const db = durableDb(this.ctx.storage, tenantSchema);
     const failed = this.ctx.storage.transactionSync(() => {
-      const deleted = this.ctx.storage.sql.exec(
-        `DELETE FROM push_deliveries WHERE event_id = ? AND push_subscription_id = ? AND attempts = ? AND EXISTS
-          (SELECT 1 FROM push_subscriptions WHERE push_subscription_id = ? AND p256dh = ? AND auth_sealed = ?)`,
-        row.event_id,
-        row.push_subscription_id,
-        row.attempts,
-        row.push_subscription_id,
-        row.p256dh,
-        row.auth_sealed,
-      ).rowsWritten;
-      if (deleted === 0) return false;
-      this.ctx.storage.sql.exec(
-        `INSERT INTO push_delivery_failures (push_subscription_id, event_id, detail, failed_at) VALUES (?, ?, ?, ?)
-          ON CONFLICT (push_subscription_id) DO UPDATE SET
-            event_id = excluded.event_id, detail = excluded.detail, failed_at = excluded.failed_at`,
-        row.push_subscription_id,
-        row.event_id,
-        detail,
-        now,
-      );
+      const deleted = db
+        .delete(pushDeliveries)
+        .where(
+          and(
+            eq(pushDeliveries.eventId, row.eventId),
+            eq(pushDeliveries.pushSubscriptionId, row.pushSubscriptionId),
+            eq(pushDeliveries.principalId, row.principalId),
+            eq(pushDeliveries.attempts, row.attempts),
+          ),
+        )
+        .returning({ eventId: pushDeliveries.eventId })
+        .all();
+      if (deleted.length === 0) return false;
+      db.insert(pushDeliveryFailures)
+        .values({
+          pushSubscriptionId: row.pushSubscriptionId,
+          eventId: row.eventId,
+          detail: bounded,
+          failedAt,
+        })
+        .onConflictDoUpdate({
+          target: pushDeliveryFailures.pushSubscriptionId,
+          set: { eventId: row.eventId, detail: bounded, failedAt },
+        })
+        .run();
       return true;
     });
     if (failed) {
       console.error(
-        `PushDeliveryFailed: push subscription ${row.push_subscription_id} dropped event ${row.event_id}: ${detail}`,
+        `PushDeliveryFailed: push subscription ${row.pushSubscriptionId} dropped event ${row.eventId}: ${bounded}`,
       );
     }
   }
 
   private completePush(row: PushWakeRow): void {
-    this.ctx.storage.transactionSync(() => {
-      const deleted = this.ctx.storage.sql.exec(
-        `DELETE FROM push_deliveries WHERE event_id = ? AND push_subscription_id = ? AND attempts = ? AND EXISTS
-          (SELECT 1 FROM push_subscriptions WHERE push_subscription_id = ? AND p256dh = ? AND auth_sealed = ?)`,
-        row.event_id,
-        row.push_subscription_id,
-        row.attempts,
-        row.push_subscription_id,
-        row.p256dh,
-        row.auth_sealed,
-      ).rowsWritten;
-      if (deleted === 0) return;
-      this.ctx.storage.sql.exec(
-        "DELETE FROM push_delivery_failures WHERE push_subscription_id = ?",
-        row.push_subscription_id,
-      );
-    });
+    durableDb(this.ctx.storage, tenantSchema)
+      .delete(pushDeliveries)
+      .where(
+        and(
+          eq(pushDeliveries.eventId, row.eventId),
+          eq(pushDeliveries.pushSubscriptionId, row.pushSubscriptionId),
+          eq(pushDeliveries.principalId, row.principalId),
+          eq(pushDeliveries.attempts, row.attempts),
+        ),
+      )
+      .run();
   }
 
   protected override appendEvent(event: NewTenantEvent, now: number): number {
     const eventId = super.appendEvent(event, now);
     if (event.event !== "SubscriptionPaused" && event.event !== "SubscriptionEnded") return eventId;
-    const deliveries = this.ctx.storage.sql.exec(
-      `INSERT OR IGNORE INTO push_deliveries (event_id, push_subscription_id, attempts, due_at)
-        SELECT ?, p.push_subscription_id, 0, ? FROM push_subscriptions AS p
-        JOIN push_subscription_events AS pe ON pe.push_subscription_id = p.push_subscription_id
-        JOIN sessions AS s ON s.principal_id = p.principal_id
-        WHERE pe.event = ? AND s.session_id = ?`,
-      eventId,
-      now,
-      event.event,
-      event.sessionId,
-    ).rowsWritten;
-    if (deliveries > 0) this.pushDirty = true;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const targets = db
+      .select({
+        pushSubscriptionId: pushSubscriptions.pushSubscriptionId,
+        principalId: pushSubscriptions.principalId,
+        repository: sessions.repository,
+      })
+      .from(pushSubscriptions)
+      .innerJoin(
+        pushSubscriptionEvents,
+        eq(pushSubscriptionEvents.pushSubscriptionId, pushSubscriptions.pushSubscriptionId),
+      )
+      .innerJoin(
+        sessions,
+        and(eq(sessions.sessionId, event.sessionId), eq(sessions.principalId, pushSubscriptions.principalId)),
+      )
+      .where(eq(pushSubscriptionEvents.event, event.event))
+      .all();
+    for (const target of targets) {
+      db.insert(pushDeliveries)
+        .values({
+          eventId,
+          pushSubscriptionId: target.pushSubscriptionId,
+          principalId: target.principalId,
+          repository: target.repository,
+          payload: JSON.stringify(event),
+          eventCreatedAt: now,
+          attempts: 0,
+          dueAt: now,
+        })
+        .onConflictDoNothing()
+        .run();
+    }
+    if (targets.length > 0) this.pushDirty = true;
     return eventId;
   }
 
