@@ -203,7 +203,6 @@ export class World {
   readonly releases = new R2Bucket();
   readonly db = new D1Database(migratedDatabase(MIGRATIONS));
   private readonly hosts = new Map<string, Supervisor>();
-  // Scenario endpoints use a fresh local certificate; production fetch is unchanged.
   private readonly dispatcher = new Agent({ connect: { rejectUnauthorized: false } });
   readonly dataPoints: { blobs?: string[]; doubles?: number[]; indexes?: string[] }[] = [];
   readonly deletionSends: DeletionSend[] = [];
