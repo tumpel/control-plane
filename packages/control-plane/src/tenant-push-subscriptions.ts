@@ -125,7 +125,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
         now,
       );
       sql.exec("DELETE FROM push_subscription_events WHERE push_subscription_id = ?", pushSubscriptionId);
-      for (const event of new Set(create.events)) {
+      for (const event of new Set([...create.events, "SubscriptionPaused", "SubscriptionEnded"])) {
         sql.exec(
           "INSERT INTO push_subscription_events (push_subscription_id, event) VALUES (?, ?)",
           pushSubscriptionId,
@@ -156,7 +156,8 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
           JOIN event_sessions AS es USING (event_id)
           JOIN sessions AS s USING (session_id)
           JOIN push_subscription_events AS pe ON pe.event = json_extract(e.payload, '$.event')
-          JOIN push_subscriptions AS p USING (push_subscription_id)
+          JOIN push_subscriptions AS p ON p.push_subscription_id = pe.push_subscription_id
+            AND p.principal_id = s.principal_id
           WHERE e.event_id IN (SELECT value FROM json_each(?))
           ORDER BY e.event_id, p.push_subscription_id`,
         JSON.stringify(eventIds),
