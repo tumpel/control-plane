@@ -51,6 +51,12 @@ export type { TurnOffer } from "./supervisor.ts";
 
 register("./hooks.mjs", import.meta.url);
 
+const setLegacyGlobalDispatcher = (dispatcher: Agent): void => {
+  const key = Symbol.for("undici.globalDispatcher.1");
+  const current = Reflect.get(globalThis, key) as { constructor: new (dispatcher: Agent) => unknown } | undefined;
+  if (current !== undefined) Reflect.set(globalThis, key, new current.constructor(dispatcher));
+};
+
 const SOURCE = new URL("../../../src/", import.meta.url);
 const MIGRATIONS = new URL("../../../migrations/", import.meta.url);
 
@@ -236,7 +242,7 @@ export class World {
     this.limits = limits;
     this.tier = tier;
     setGlobalDispatcher(this.dispatcher);
-    Reflect.set(globalThis, Symbol.for("undici.globalDispatcher.1"), this.dispatcher);
+    setLegacyGlobalDispatcher(this.dispatcher);
   }
 
   static async open(

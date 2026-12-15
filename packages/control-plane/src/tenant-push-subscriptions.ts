@@ -340,7 +340,9 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
       )
       .get();
     if (current === undefined) return;
-    const response = await fetch(row.endpoint, { ...payload, signal }).catch((error: unknown) =>
+    const headers = new Headers(payload.headers);
+    headers.delete("content-length");
+    const response = await fetch(row.endpoint, { ...payload, headers, signal }).catch((error: unknown) =>
       signal.aborted ? "The push service did not answer within 10 seconds" : error,
     );
     const failedAt = Date.now();
