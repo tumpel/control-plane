@@ -913,7 +913,7 @@ export const TOOLS: ToolDefinition[] = [
     "GET",
     "/v1/sessions",
     PagedSessionListQuerySchema,
-    "List the tenant's sessions, optionally only those in one state, on one host, carrying every tag in tag, started by the trigger triggerId, or whose latest turn last changed state at or before lastTurnBefore (an ISO 8601 time with offset). Sessions come oldest first; with limit (1 to 50) it returns at most limit of them, and after set to the last sessionId of a page reads the next. A page shorter than limit is the last.",
+    "List the tenant's sessions, optionally only those in one state, on one host, carrying every tag in tag, started by the trigger triggerId, of the persona personaId, started at or after startedAfter or at or before startedBefore (ISO 8601 times with offset), whose latest turn last changed state at or before lastTurnBefore, or whose name or issue title contains title (case-insensitive). order is OldestFirst, the default, or NewestFirst; with limit (1 to 50) the list returns at most limit of them, and after set to the last sessionId of a page reads the next page in the same order. A page shorter than limit is the last.",
   ),
   rest(
     "tumpel_session_get",

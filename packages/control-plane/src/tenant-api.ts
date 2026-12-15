@@ -246,8 +246,10 @@ import {
 } from "@tumpel/schemas";
 import { z } from "zod";
 import { problem } from "./http.ts";
+import { SessionFilterInputSchema } from "./tenant-sessions.ts";
 
 const PrepareOfferInputSchema = PrepareTurnOfferInputSchema.extend({ boxId: StoredTurnOfferSchema.shape.boxId });
+const ListSessionsInput = ListSessionsInputSchema.extend({ filter: SessionFilterInputSchema });
 const ReadPersonaSecretKeysInputSchema = GetPersonaInputSchema.pick({ tenantId: true, personaId: true });
 const ReadSecretSetKeysInputSchema = ReadPersonaSecretKeysInputSchema.pick({ tenantId: true }).extend({
   secretSetIds: StoredPersonaSchema.shape.secretSetIds,
@@ -531,7 +533,7 @@ export const TENANT_OPERATIONS = {
   patchSessionTags: { input: PatchSessionTagsInputSchema, result: PatchSessionTagsResultSchema },
   deleteSession: { input: DeleteSessionInputSchema, result: DeleteSessionResultSchema },
   getSession: { input: GetSessionInputSchema, result: GetSessionResultSchema },
-  listSessions: { input: ListSessionsInputSchema, result: ListSessionsResultSchema },
+  listSessions: { input: ListSessionsInput, result: ListSessionsResultSchema },
   listTurns: { input: ListTurnsInputSchema, result: ListTurnsResultSchema },
   getTurn: { input: GetTurnInputSchema, result: GetTurnResultSchema },
   listEvents: { input: ListEventsInputSchema, result: ListEventsResultSchema },
