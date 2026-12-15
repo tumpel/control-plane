@@ -8,7 +8,7 @@ import {
   type PatchSessionTagsResultSchema,
   type PrebuildFailurePhaseSchema,
   RequestCallerSchema,
-  type SessionFilterSchema,
+  SessionFilterSchema,
   type SessionIssueSchema,
   SessionPrebuildLayerSchema,
   SessionSchema,
@@ -32,7 +32,7 @@ import {
   type TurnSendSchema,
 } from "@tumpel/schemas";
 import { and, eq, gt, inArray, ne, or, sql as query } from "drizzle-orm";
-import type { z } from "zod";
+import { z } from "zod";
 import { boundedTo, turnFailureDetail } from "./bounded-detail.ts";
 import { HOLDS_CHANNEL_PROTOCOL } from "./channel/control.ts";
 import type {
@@ -240,7 +240,14 @@ export interface NewSession {
 
 export type StartInput = Omit<NewSession, "hosts">;
 
-export type SessionFilter = z.infer<typeof SessionFilterSchema>;
+export const SessionFilterInputSchema = SessionFilterSchema.extend({
+  personaId: z.string().min(1).max(64).optional(),
+  order: z.enum(["OldestFirst", "NewestFirst"]).optional(),
+  startedAfter: z.int().optional(),
+  startedBefore: z.int().optional(),
+  title: z.string().min(1).max(128).optional(),
+});
+export type SessionFilter = z.infer<typeof SessionFilterInputSchema>;
 type SessionStartedBy = Session["startedBy"];
 type SessionTagsPatch = z.infer<typeof SessionTagsPatchSchema>;
 type SetTags = z.infer<typeof SetSessionTagsResultSchema>["tagged"];
@@ -4643,6 +4650,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
       keyset = [after.created_at, filter.after];
     }
     const stale = this.staleHosts();
+    const newestFirst = filter.order === "NewestFirst";
+    const direction = newestFirst ? "DESC" : "ASC";
+    const keysetPredicate = (alias: string) =>
+      keyset.length === 0
+        ? ""
+        : newestFirst
+          ? `AND (${alias}.created_at, ${alias}.session_id) < (?11, ?12)`
+          : `AND (${alias}.created_at, ${alias}.session_id) > (?11, ?12)`;
     const placed = this.ctx.storage.sql
       .exec<SessionViewRow>(
         `${SESSION_VIEW_SELECT} WHERE (?1 IS NULL OR s.state = ?1) AND (?2 IS NULL OR s.host_id = ?2)
@@ -4651,28 +4666,40 @@ export abstract class TenantSessions extends DurableObject<Env> {
           WHERE wanted.value NOT IN (SELECT tag FROM session_tags WHERE session_tags.session_id = s.session_id))
         AND NOT EXISTS (SELECT 1 FROM prebuild_sessions WHERE prebuild_sessions.session_id = s.session_id)
         AND (?5 IS NULL OR g.trigger_id = ?5)
-        AND (?7 IS NULL OR s.persona_id = ?7)
-        ${keyset.length === 0 ? "" : "AND (s.created_at, s.session_id) > (?8, ?9)"}
-        ORDER BY s.created_at, s.session_id LIMIT ?6`,
+        AND (?6 IS NULL OR s.persona_id = ?6)
+        AND (?7 IS NULL OR s.created_at >= ?7)
+        AND (?8 IS NULL OR s.created_at <= ?8)
+        AND (?9 IS NULL OR instr(lower(coalesce(s.name, '')), ?9) > 0 OR instr(lower(coalesce(i.title, '')), ?9) > 0)
+        ${keysetPredicate("s")}
+        ORDER BY s.created_at ${direction}, s.session_id ${direction} LIMIT ?10`,
         filter.state ?? null,
         filter.hostId ?? null,
         filter.lastTurnBefore ?? null,
         JSON.stringify(filter.tags ?? []),
         filter.triggerId ?? null,
-        filter.limit ?? -1,
         filter.personaId ?? null,
+        filter.startedAfter ?? null,
+        filter.startedBefore ?? null,
+        filter.title?.toLowerCase() ?? null,
+        filter.limit ?? -1,
         ...keyset,
       )
       .toArray()
       .map((row) => toSession(tenantId, row, stale));
     return [...placed, ...this.listQueued(tenantId, filter, keyset)]
-      .sort((a, b) => a.createdAt - b.createdAt || (a.sessionId < b.sessionId ? -1 : 1))
+      .sort((a, b) =>
+        newestFirst
+          ? b.createdAt - a.createdAt || (a.sessionId < b.sessionId ? 1 : -1)
+          : a.createdAt - b.createdAt || (a.sessionId < b.sessionId ? -1 : 1),
+      )
       .slice(0, filter.limit);
   }
 
   private listQueued(tenantId: string, filter: SessionFilter, keyset: [number, string] | []): Session[] {
     if (filter.hostId !== undefined) return [];
     if (filter.state !== undefined && filter.state !== "Queued") return [];
+    const newestFirst = filter.order === "NewestFirst";
+    const direction = newestFirst ? "DESC" : "ASC";
     return this.ctx.storage.sql
       .exec<{ session_id: string }>(
         `SELECT q.session_id FROM queued_starts q
@@ -4681,14 +4708,20 @@ export abstract class TenantSessions extends DurableObject<Env> {
         AND NOT EXISTS (SELECT 1 FROM json_each(?2) AS wanted
           WHERE wanted.value NOT IN (SELECT value FROM json_each(q.input, '$.tags')))
         AND (?3 IS NULL OR json_extract(q.input, '$.input.startedBy.triggerId') = ?3)
-        AND (?5 IS NULL OR json_extract(q.input, '$.input.start.personaId') = ?5)
-        ${keyset.length === 0 ? "" : "AND (q.created_at, q.session_id) > (?6, ?7)"}
-        ORDER BY q.created_at, q.session_id LIMIT ?4`,
+        AND (?4 IS NULL OR json_extract(q.input, '$.input.start.personaId') = ?4)
+        AND (?5 IS NULL OR q.created_at >= ?5)
+        AND (?6 IS NULL OR q.created_at <= ?6)
+        AND (?7 IS NULL OR instr(lower(coalesce(json_extract(q.input, '$.issue.title'), '')), ?7) > 0)
+        ${keyset.length === 0 ? "" : newestFirst ? "AND (q.created_at, q.session_id) < (?9, ?10)" : "AND (q.created_at, q.session_id) > (?9, ?10)"}
+        ORDER BY q.created_at ${direction}, q.session_id ${direction} LIMIT ?8`,
         filter.lastTurnBefore ?? null,
         JSON.stringify(filter.tags ?? []),
         filter.triggerId ?? null,
-        filter.limit,
         filter.personaId ?? null,
+        filter.startedAfter ?? null,
+        filter.startedBefore ?? null,
+        filter.title?.toLowerCase() ?? null,
+        filter.limit,
         ...keyset,
       )
       .toArray()

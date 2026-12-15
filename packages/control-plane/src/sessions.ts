@@ -18,7 +18,7 @@ import {
   TurnSendSchema,
 } from "@tumpel/schemas";
 import { validate as isUuid } from "uuid";
-import type { z } from "zod";
+import { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
 import { compactorOf } from "./compact.ts";
 import { DISCONNECTED_FIX, disconnectedDetail } from "./connector-rows.ts";
@@ -97,11 +97,27 @@ const unpagedList: z.core.$ZodErrorMap = (issue) =>
     ? "a session list reads one page: send limit (1 to 50), and after set to the last sessionId of a page to read the next"
     : undefined;
 
+const PERSONA_ID = z.string().uuid().min(1).max(64);
+const malformedPersonaId: z.core.$ZodErrorMap = (issue) =>
+  issue.code === "invalid_format" && issue.format === "uuid"
+    ? "must be a UUID; copy the ID from the persona list or a persona read"
+    : undefined;
+const ORDER = z.enum(["OldestFirst", "NewestFirst"]);
+const STARTED_RANGE = z.string().datetime({ offset: true });
+
 export const PagedSessionListQuerySchema = SessionListQuerySchema.extend({
   hostId: HOST_ID.clone({
     ...HOST_ID.def,
     error: malformedHostId,
   }).optional(),
+  personaId: PERSONA_ID.clone({
+    ...PERSONA_ID.def,
+    error: malformedPersonaId,
+  }).optional(),
+  order: ORDER.optional(),
+  startedAfter: STARTED_RANGE.optional(),
+  startedBefore: STARTED_RANGE.optional(),
+  title: z.string().min(1).max(128).optional(),
   limit: PAGE_LIMIT.clone({ ...PAGE_LIMIT.def, error: unpagedList }),
 });
 export type SessionListQuery = z.infer<typeof PagedSessionListQuerySchema>;
@@ -715,6 +731,10 @@ export const listSessions = async (env: Env, caller: Caller, query: SessionListQ
   if (query.tag !== undefined) filter.tags = query.tag;
   if (query.triggerId !== undefined) filter.triggerId = query.triggerId;
   if (query.personaId !== undefined) filter.personaId = query.personaId;
+  if (query.order !== undefined) filter.order = query.order;
+  if (query.startedAfter !== undefined) filter.startedAfter = Date.parse(query.startedAfter);
+  if (query.startedBefore !== undefined) filter.startedBefore = Date.parse(query.startedBefore);
+  if (query.title !== undefined) filter.title = query.title;
   if (query.after !== undefined) filter.after = query.after;
   const { sessions } = await tenantOf(env, caller).call("listSessions", { tenantId: caller.tenantId, filter });
   if (sessions !== null) return ok(sessions);
