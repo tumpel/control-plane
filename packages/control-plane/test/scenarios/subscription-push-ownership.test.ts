@@ -63,8 +63,6 @@ test("an account change during an earlier send excludes the previous owner's nex
     subscription: { ...switched, events: ["TurnCompleted"] },
     now: Date.now(),
   });
-  const switchedId = Number(0);
-  void switchedId;
   for (let turns = 0; turns < 1_000; turns++) {
     const owner = world
       .tenantSql()

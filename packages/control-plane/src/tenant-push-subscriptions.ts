@@ -143,13 +143,13 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
     const sql = this.ctx.storage.sql;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const pushSubscriptionId = uuidV5(create.endpoint, PUSH_SUBSCRIPTION_NAMESPACE);
-    const previous = db
-      .select({ principalId: tenantSchema.pushSubscriptions.principalId })
-      .from(tenantSchema.pushSubscriptions)
-      .where(eq(tenantSchema.pushSubscriptions.pushSubscriptionId, pushSubscriptionId))
-      .get();
     const authSealed = await seal(await this.dataKey(), create.keys.auth, authContext(pushSubscriptionId));
     this.ctx.storage.transactionSync(() => {
+      const previous = db
+        .select({ principalId: tenantSchema.pushSubscriptions.principalId })
+        .from(tenantSchema.pushSubscriptions)
+        .where(eq(tenantSchema.pushSubscriptions.pushSubscriptionId, pushSubscriptionId))
+        .get();
       sql.exec(
         `INSERT INTO push_subscriptions
           (push_subscription_id, principal_id, endpoint, p256dh, auth_sealed, created_at)
@@ -321,6 +321,15 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
     const current = durableDb(this.ctx.storage, tenantSchema)
       .select({ pushSubscriptionId: pushSubscriptions.pushSubscriptionId })
       .from(pushSubscriptions)
+      .innerJoin(
+        pushDeliveries,
+        and(
+          eq(pushDeliveries.pushSubscriptionId, row.pushSubscriptionId),
+          eq(pushDeliveries.eventId, row.eventId),
+          eq(pushDeliveries.principalId, row.principalId),
+          eq(pushDeliveries.attempts, row.attempts),
+        ),
+      )
       .where(
         and(
           eq(pushSubscriptions.pushSubscriptionId, row.pushSubscriptionId),
