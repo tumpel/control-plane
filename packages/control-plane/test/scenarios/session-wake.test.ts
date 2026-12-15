@@ -211,6 +211,45 @@ test("a subscription wakes a Suspended session on the host holding its retained 
   assert.ok((await world.subscription(subscription.subscriptionId)).cursorEventId > subscription.cursorEventId);
 });
 
+test("SessionArchived reaches a crew listener while the source session's subscription stays Active", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  await mcpPersona(world);
+  const listener = await world.startSession({ prompt: "listen for archives", tags: ["role:listener"] });
+  const listenerOffer = await host.next("TurnOffer");
+  await host.claims(listenerOffer);
+  await host.finishes(listenerOffer);
+  const source = await world.startSession({ prompt: "archive this source", tags: ["crew:archive-events"] });
+  const sourceOffer = await host.next("TurnOffer");
+  await host.claims(sourceOffer);
+  await host.finishes(sourceOffer);
+  await world.subscribe(listener, {
+    prompt: "react to the source archive",
+    goal: "the archive is handled",
+    events: ["SessionArchived"],
+    crewTags: ["crew:archive-events"],
+  });
+  const sourceSubscription = await world.subscribe(source, {
+    prompt: "source subscription",
+    goal: "the source work is done",
+    events: ["TurnCompleted"],
+    crewTags: [],
+  });
+
+  const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${source.sessionId}/archive`);
+
+  assert.equal(archived.status, 200, await archived.clone().text());
+  assert.equal((await world.subscription(sourceSubscription.subscriptionId)).state, "Active");
+  assert.equal(host.holds("TurnOffer"), true);
+  const delivery = host.takeOffer();
+  assert.equal(delivery.sessionId, listener.sessionId);
+  assert.match(delivery.prompt, /"event":"SessionArchived"/);
+  assert.match(delivery.prompt, new RegExp(`"sessionId":"${source.sessionId}"`));
+  await host.claims(delivery);
+  await host.finishes(delivery);
+});
+
 test("Active and Paused subscriptions survive SessionArchived, delivery wakes the session, and a targeted trigger wakes it once", async (t) => {
   const world = await World.open();
   t.after(() => world.close());

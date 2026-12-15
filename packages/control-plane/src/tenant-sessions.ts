@@ -1917,6 +1917,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return true;
   }
 
+  protected survivesArchive(_turnId: string): boolean {
+    return false;
+  }
+
   protected turnSettled(_settled: TurnSettled, _now: number): void {
     return;
   }
@@ -4097,8 +4101,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const detail = "the session was archived while the turn waited for a box, so the turn never ran";
     const discards = session.state === "Idle" || (session.state === "Suspended" && !diskGone);
     const { restoring, storageKeys } = this.ctx.storage.transactionSync(() => {
-      for (const turnId of this.waitingTurns(sessionId))
+      for (const turnId of this.waitingTurns(sessionId)) {
+        if (this.survivesArchive(turnId)) continue;
         this.cancelWaiting(sessionId, turnId, "Cancelled", detail, now);
+      }
       cancelResend(this.ctx.storage, sessionId);
       cancelWakes(this.ctx.storage, sessionId);
       if (discards) {
