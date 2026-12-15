@@ -7,7 +7,7 @@ import { transcriptPrefix } from "../../src/transcript.ts";
 import { INSTALLATION_ID, installApp } from "./harness/github.ts";
 import { request } from "./harness/server.ts";
 import { type Host, SETTINGS, TENANT_ID, World } from "./harness/world.ts";
-import { mcpPersona } from "./signal-fixtures.ts";
+import { mcpPersona, startBox } from "./signal-fixtures.ts";
 import { statusTrigger } from "./trigger-fixtures.ts";
 
 const WEBHOOK_SECRET = "sessions-webhook-secret";
@@ -211,47 +211,42 @@ test("a subscription wakes a Suspended session on the host holding its retained 
   assert.ok((await world.subscription(subscription.subscriptionId)).cursorEventId > subscription.cursorEventId);
 });
 
-test("SessionArchived reaches a crew listener after the source session's subscriptions end", async (t) => {
+test("SessionArchived reaches a crew listener while the source session's subscription stays Active", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
-  await mcpPersona(world);
-  const listener = await world.startSession({ prompt: "listen for archives", tags: ["role:listener"] });
-  const listenerOffer = await host.next("TurnOffer");
-  await host.claims(listenerOffer);
-  await host.finishes(listenerOffer);
-  const source = await world.startSession({ prompt: "archive this source", tags: ["crew:archive-events"] });
-  const sourceOffer = await host.next("TurnOffer");
-  await host.claims(sourceOffer);
-  await host.finishes(sourceOffer);
-  await world.subscribe(listener, {
+  const personaId = await mcpPersona(world);
+  const listener = await startBox(world, host, personaId, "listen for archives", "Auto", ["role:listener"]);
+  await host.finishes(listener.offer);
+  const source = await startBox(world, host, personaId, "archive this source", "Auto", ["crew:archive-events"]);
+  await host.finishes(source.offer);
+  await world.subscribe(listener.session, {
     prompt: "react to the source archive",
     goal: "the archive is handled",
     events: ["SessionArchived"],
     crewTags: ["crew:archive-events"],
   });
-  const sourceSubscription = await world.subscribe(source, {
+  const sourceSubscription = await world.subscribe(source.session, {
     prompt: "source subscription",
     goal: "the source work is done",
     events: ["TurnCompleted"],
     crewTags: [],
   });
 
-  const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${source.sessionId}/archive`);
+  const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${source.session.sessionId}/archive`);
 
   assert.equal(archived.status, 200, await archived.clone().text());
-  const ended = await world.subscription(sourceSubscription.subscriptionId);
-  assert.equal(ended.state === "Ended" ? ended.reason : ended.state, "SessionArchived");
+  assert.equal((await world.subscription(sourceSubscription.subscriptionId)).state, "Active");
   assert.equal(host.holds("TurnOffer"), true);
   const delivery = host.takeOffer();
-  assert.equal(delivery.sessionId, listener.sessionId);
+  assert.equal(delivery.sessionId, listener.session.sessionId);
   assert.match(delivery.prompt, /"event":"SessionArchived"/);
-  assert.match(delivery.prompt, new RegExp(`"sessionId":"${source.sessionId}"`));
+  assert.match(delivery.prompt, new RegExp(`"sessionId":"${source.session.sessionId}"`));
   await host.claims(delivery);
   await host.finishes(delivery);
 });
 
-test("SessionArchived ends Active and Paused subscriptions without a later delivery, and a targeted trigger still wakes it once", async (t) => {
+test("Active and Paused subscriptions survive SessionArchived, delivery wakes the session, and a targeted trigger wakes it once", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host1 = await world.hostOnline("host-1");
@@ -286,13 +281,9 @@ test("SessionArchived ends Active and Paused subscriptions without a later deliv
 
   const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${foreman.sessionId}/archive`);
   assert.equal(archived.status, 200, await archived.clone().text());
-  const archivedSession = SessionSchema.parse(await archived.json());
-  assert.equal(archivedSession.state, "Archived");
-  for (const { subscriptionId } of [active, paused]) {
-    const ended = await world.subscription(subscriptionId);
-    assert.equal(ended.state === "Ended" ? ended.reason : ended.state, "SessionArchived");
-    assert.equal(ended.updatedAt, archivedSession.updatedAt);
-  }
+  assert.equal(SessionSchema.parse(await archived.json()).state, "Archived");
+  assert.equal((await world.subscription(active.subscriptionId)).state, "Active");
+  assert.equal((await world.subscription(paused.subscriptionId)).state, "Paused");
 
   const host2 = await world.hostOnline("host-2");
   await host1.closesSocket();
@@ -303,22 +294,18 @@ test("SessionArchived ends Active and Paused subscriptions without a later deliv
   assert.equal(crewOffer.sessionId, crew.sessionId);
   await host2.claims(crewOffer);
   await host2.finishes(crewOffer);
-  await world.tick(0);
-
-  assert.equal(host2.holds("TurnOffer"), false);
-  assert.equal((await world.session(foreman.sessionId)).state, "Archived");
-  assert.equal((await world.subscription(active.subscriptionId)).cursorEventId, active.cursorEventId);
-  assert.equal((await world.subscription(paused.subscriptionId)).cursorEventId, paused.cursorEventId);
-  assert.equal(
-    Number(
-      world.tenantSql().exec("SELECT COUNT(*) AS count FROM turns WHERE session_id = ?", foreman.sessionId).one().count,
-    ),
-    1,
-  );
-  assert.deepEqual(
-    world.tenantSql().exec("SELECT turn_id FROM turn_resends WHERE session_id = ?", foreman.sessionId).toArray(),
-    [],
-  );
+  const delivery = await host2.next("TurnOffer");
+  assert.equal(delivery.sessionId, foreman.sessionId);
+  assert.notEqual(delivery.boxId, first.boxId);
+  assert.deepEqual(delivery.snapshots, []);
+  assert.match(delivery.prompt, new RegExp(`"sessionId":"${crew.sessionId}"`));
+  await host2.claims(delivery);
+  await host2.finishes(delivery);
+  assert.equal((await world.session(foreman.sessionId)).state, "Idle");
+  assert.ok((await world.subscription(active.subscriptionId)).cursorEventId > active.cursorEventId);
+  const pausedAfterDelivery = await world.subscription(paused.subscriptionId);
+  assert.equal(pausedAfterDelivery.state, "Paused");
+  assert.equal(pausedAfterDelivery.cursorEventId, paused.cursorEventId);
 
   const created = await world.fetch(
     world.owner,
@@ -330,12 +317,19 @@ test("SessionArchived ends Active and Paused subscriptions without a later deliv
   const trigger = TriggerSchema.parse(await created.json());
   assert.equal(trigger.sessionId, foreman.sessionId);
 
+  const archivedAgain = await world.fetch(world.owner, "POST", `/v1/sessions/${foreman.sessionId}/archive`);
+  assert.equal(archivedAgain.status, 200, await archivedAgain.clone().text());
+  assert.equal(SessionSchema.parse(await archivedAgain.json()).state, "Archived");
+  assert.equal((await world.subscription(active.subscriptionId)).state, "Active");
+  assert.equal((await world.subscription(paused.subscriptionId)).state, "Paused");
+  await host2.says({ type: "BoxGone", sessionId: foreman.sessionId, boxId: delivery.boxId });
+
   assert.equal((await deliverStatus(world, "success")).status, 204);
   await world.settle();
 
   const woken = await host2.next("TurnOffer");
   assert.equal(woken.sessionId, foreman.sessionId);
-  assert.notEqual(woken.boxId, first.boxId);
+  assert.notEqual(woken.boxId, delivery.boxId);
   assert.deepEqual(woken.snapshots, []);
   assert.equal(woken.prompt, `agent-review on ${HEAD} reads success`);
   await host2.claims(woken);
@@ -359,7 +353,7 @@ test("SessionArchived ends Active and Paused subscriptions without a later deliv
   assert.equal(host2.holds("TurnOffer"), false);
 });
 
-test("a repeat archive ends legacy live subscriptions and refuses new ones", async (t) => {
+test("a repeat archive preserves Active and Paused subscriptions and refuses new ones", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -386,15 +380,17 @@ test("a repeat archive ends legacy live subscriptions and refuses new ones", asy
   const offer = await host.next("TurnOffer");
   await host.claims(offer);
   await host.finishes(offer);
-  world.tenantSql().exec("UPDATE sessions SET state = 'Archived' WHERE session_id = ?", session.sessionId);
+  const firstArchive = await world.fetch(world.owner, "POST", `/v1/sessions/${session.sessionId}/archive`);
+  assert.equal(firstArchive.status, 200, await firstArchive.clone().text());
+  assert.equal(SessionSchema.parse(await firstArchive.json()).state, "Archived");
+  assert.equal((await world.subscription(active.subscriptionId)).state, "Active");
+  assert.equal((await world.subscription(paused.subscriptionId)).state, "Paused");
 
   const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${session.sessionId}/archive`);
 
   assert.equal(archived.status, 200, await archived.clone().text());
-  for (const { subscriptionId } of [active, paused]) {
-    const ended = await world.subscription(subscriptionId);
-    assert.equal(ended.state === "Ended" ? ended.reason : ended.state, "SessionArchived");
-  }
+  assert.equal((await world.subscription(active.subscriptionId)).state, "Active");
+  assert.equal((await world.subscription(paused.subscriptionId)).state, "Paused");
 
   const written = world.tenantRowsWritten();
   const refused = await world.fetch(
