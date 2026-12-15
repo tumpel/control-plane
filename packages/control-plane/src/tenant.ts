@@ -1295,12 +1295,6 @@ export class Tenant extends TenantArbiters {
         if (ids === "SecretSetIdsRequired") return this.legacySetRefusal(current);
         const union = this.secretUnion(this.namedSets(ids));
         if (union.kind !== "Resolved") return { ok: false as const, reason: union.reason, detail: union.detail };
-        if (patch.tumpelMcp === false) {
-          const subscriptionIds = this.personaCrewSubscriptionIds(personaId);
-          if (subscriptionIds.length > 0) {
-            return { kind: "PersonaHasCrewSubscriptions" as const, personaId, subscriptionIds };
-          }
-        }
         this.editPersona(current, patch, ids, now);
         return { ok: true as const, value: this.getPersona(tenantId, personaId) };
       }),

@@ -289,19 +289,6 @@ export abstract class TenantSubscriptions extends TenantSessions {
     return true;
   }
 
-  protected personaCrewSubscriptionIds(personaId: string): string[] {
-    return durableDb(this.ctx.storage, {})
-      .all<{ subscription_id: string }>(
-        query`SELECT live.subscription_id FROM (${query.raw(LIVE_SUBSCRIPTIONS)}) AS live
-          JOIN subscriptions AS s ON s.subscription_id = live.subscription_id
-          JOIN sessions ON sessions.session_id = s.session_id
-          WHERE sessions.persona_id = ${personaId}
-            AND EXISTS (SELECT 1 FROM subscription_crew_tags AS c WHERE c.subscription_id = live.subscription_id)
-          ORDER BY s.created_at, live.subscription_id`,
-      )
-      .map((row) => row.subscription_id);
-  }
-
   protected expireSubscriptions(now: number): void {
     const due = this.ctx.storage.sql
       .exec<{ subscription_id: string }>(
