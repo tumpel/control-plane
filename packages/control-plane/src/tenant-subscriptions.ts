@@ -504,7 +504,10 @@ export abstract class TenantSubscriptions extends TenantSessions {
   }
 
   protected override survivesArchive(turnId: string): boolean {
-    return this.ctx.storage.sql.exec("SELECT 1 FROM subscription_turns WHERE turn_id = ?", turnId).toArray().length > 0;
+    return (
+      this.ctx.storage.sql.exec(`SELECT 1 FROM subscription_turns AS st WHERE ${CARRIER} = ?`, turnId).toArray()
+        .length > 0
+    );
   }
 
   private delivery(turnId: string): { subscription: SubscriptionRow; composed: number; prompt: string } | null {
