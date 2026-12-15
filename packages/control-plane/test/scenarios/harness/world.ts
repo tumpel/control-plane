@@ -756,19 +756,29 @@ export class World {
     });
   }
 
-  async startSession(start: { prompt: string; tags: string[]; boxRetention?: BoxRetention }): Promise<Session> {
+  async startSession(start: {
+    prompt: string;
+    tags: string[];
+    boxRetention?: BoxRetention;
+    personaId?: string;
+  }): Promise<Session> {
     const answer = z
       .object({ started: z.object({ kind: z.literal("Started"), started: StartedSessionSchema }) })
       .parse(await this.tryStartSession(start));
     return answer.started.started.session;
   }
 
-  async tryStartSession(start: { prompt: string; tags: string[]; boxRetention?: BoxRetention }): Promise<unknown> {
+  async tryStartSession(start: {
+    prompt: string;
+    tags: string[];
+    boxRetention?: BoxRetention;
+    personaId?: string;
+  }): Promise<unknown> {
     const listHosts = await imported<(env: unknown, tenantId: string) => Promise<HostRecord[]>>(
       "hosts.ts",
       "listHostRecords",
     );
-    const personaId = await this.defaultPersona();
+    const personaId = start.personaId ?? (await this.defaultPersona());
     return this.call("startSession", {
       tenantId: TENANT_ID,
       now: Date.now(),
