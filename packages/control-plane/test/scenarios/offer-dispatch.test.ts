@@ -67,6 +67,18 @@ test("an unacked offer is resent with the secret set used to build each grant", 
     resent.credential.variables.some(({ name, value }) => name === keyName && value === replacementKey),
     "the resent grant carries the replacement set's key",
   );
+  const githubTokenNames = new Set(["GITHUB_TOKEN", "GH_TOKEN", "TUMPEL_GITHUB_TOKENS"]);
+  const githubTokens = [
+    { name: "GITHUB_TOKEN", value: "installation-token" },
+    { name: "GH_TOKEN", value: "installation-token" },
+    { name: "TUMPEL_GITHUB_TOKENS", value: "acme=installation-token" },
+  ];
+  for (const offer of [original, resent]) {
+    assert.deepEqual(
+      offer.credential.variables.filter(({ name }) => githubTokenNames.has(name)),
+      githubTokens,
+    );
+  }
   assert.deepEqual(
     resent.credential.variables.find(({ name }) => name === sessionVariable.name),
     sessionVariable,
