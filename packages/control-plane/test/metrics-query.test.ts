@@ -148,8 +148,9 @@ test("a turn point recorded again with persona dimensions reads back once, as th
 
 const LIVE_ACCOUNT_ID = process.env.METRICS_ACCOUNT_ID;
 const LIVE_READ_TOKEN = process.env.METRICS_READ_TOKEN;
-const LIVE_API_TOKEN = process.env.CLOUDFLARE_API_TOKEN;
-const LIVE_MISSING = ["METRICS_ACCOUNT_ID", "METRICS_READ_TOKEN", "CLOUDFLARE_API_TOKEN"].filter((name) => !process.env[name]);
+const LIVE_MISSING = ["METRICS_ACCOUNT_ID", "METRICS_READ_TOKEN", "CLOUDFLARE_API_TOKEN"].filter(
+  (name) => !process.env[name],
+);
 const LIVE_ENABLED = LIVE_MISSING.length === 0;
 const LIVE_TOKENS = { metric: "turn.tokens", unit: "tok", kind: "Turn", description: "A live run's tokens" } as const;
 
