@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, type KeyObject, sign } from "node:crypto";
-import { ChannelProtocol, ControlFrameSchema, StoredTurnOfferSchema, TurnOfferSchema } from "@tumpel/schemas";
+import { ChannelProtocol, StoredTurnOfferSchema } from "@tumpel/schemas";
 import type { WebSocket } from "ws";
 import { z } from "zod";
 import { HOLDS_CHANNEL_PROTOCOL } from "../../../src/channel/control.ts";
@@ -10,6 +10,7 @@ import {
   type Hello,
   helloBytes,
   type MetricBatch,
+  PERSONA_CHANNEL_PROTOCOL,
   type ReportedUsage,
   TOOLS_CHANNEL_PROTOCOL,
 } from "../../../src/channel/protocol.ts";
@@ -38,10 +39,6 @@ export type Clock = {
 export type HostUsage = ReportedUsage;
 
 type ControlEnvelope = z.infer<typeof ControlEnvelopeSchema>;
-const WIRE_PERSONA_CHANNEL = 55;
-const BEFORE_PERSONA_FRAME = ControlFrameSchema.extend({
-  message: TurnOfferSchema.omit({ personaId: true, personaName: true }).strict(),
-});
 export type ControlMessage = Extract<ControlEnvelope, { type: "Frame" }>["message"];
 export type HostMessage = { type: string } & Record<string, unknown>;
 export type TurnOffer = z.infer<typeof StoredTurnOfferSchema>;
@@ -289,7 +286,7 @@ export class Supervisor {
 
   private receive(text: string): void {
     try {
-      const envelope = this.parseEnvelope(JSON.parse(text));
+      const envelope = ControlEnvelopeSchema.parse(this.readAsOlderOffer(JSON.parse(text)));
       this.envelopes.push(envelope);
       this.accept(envelope);
     } catch (error) {
@@ -297,20 +294,23 @@ export class Supervisor {
     }
   }
 
-  private readAsBeforeTools(raw: { type: string; message?: { type: string } }): unknown {
-    if (raw.type !== "Frame" || raw.message?.type !== "TurnOffer") return raw;
-    if (this.welcomedOn === null || this.welcomedOn >= TOOLS_CHANNEL_PROTOCOL) return raw;
-    if (Object.hasOwn(raw.message, "tools")) {
-      throw new Error(`a TurnOffer on channel ${this.welcomedOn} carries tools, which channel 49 added`);
+  private readAsOlderOffer(raw: { type: string; message?: { type: string } }): unknown {
+    if (raw.type !== "Frame" || raw.message?.type !== "TurnOffer" || this.welcomedOn === null) return raw;
+    const message: Record<string, unknown> = { ...raw.message };
+    if (this.welcomedOn < TOOLS_CHANNEL_PROTOCOL) {
+      if (Object.hasOwn(message, "tools")) {
+        throw new Error(`a TurnOffer on channel ${this.welcomedOn} carries tools, which channel 49 added`);
+      }
+      message.tools = [];
     }
-    return { ...raw, message: { ...raw.message, tools: [] } };
-  }
-
-  private parseEnvelope(raw: { type: string; message?: { type: string } }): ControlEnvelope {
-    const frame = this.readAsBeforeTools(raw);
-    if (raw.type !== "Frame" || raw.message?.type !== "TurnOffer") return ControlEnvelopeSchema.parse(frame);
-    if (this.welcomedOn === null || this.welcomedOn >= WIRE_PERSONA_CHANNEL) return ControlEnvelopeSchema.parse(frame);
-    return BEFORE_PERSONA_FRAME.parse(frame) as ControlEnvelope;
+    if (this.welcomedOn < PERSONA_CHANNEL_PROTOCOL) {
+      if (Object.hasOwn(message, "personaId") || Object.hasOwn(message, "personaName")) {
+        throw new Error(`a TurnOffer on channel ${this.welcomedOn} carries a persona, which channel 55 added`);
+      }
+      message.personaId = "unspoken";
+      message.personaName = "unspoken";
+    }
+    return { ...raw, message };
   }
 
   private accept(envelope: ControlEnvelope): void {

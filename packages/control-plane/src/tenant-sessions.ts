@@ -3380,14 +3380,27 @@ export abstract class TenantSessions extends DurableObject<Env> {
         `session ${row.sessionId} merged pull request ${input.pullNumber} on ${row.repository}, but its persona ${row.personaId} no longer exists, so the merge has no persona name to record`,
       );
     }
-    const claimed = this.ctx.storage.transactionSync(() => {
+    const point = changeMergedPointOf(input.tenantId, {
+      metric: CHANGE_MERGED_METRIC,
+      at: new Date(input.mergedAt).toISOString(),
+      value: 1,
+      dimensions: {
+        personaId: row.personaId,
+        personaName,
+        sessionId: row.sessionId,
+        repository: row.repository,
+        pull: String(input.pullNumber),
+      },
+    });
+    this.env.METRICS.writeDataPoint(point);
+    this.ctx.storage.transactionSync(() => {
       const inserted = db
         .insert(changeMerges)
         .values({ repository: input.repository, pullNumber: input.pullNumber })
         .onConflictDoNothing()
         .returning({ pullNumber: changeMerges.pullNumber })
         .all();
-      if (inserted.length === 0) return false;
+      if (inserted.length === 0) return;
       this.appendEvent(
         {
           event: "ChangeMerged",
@@ -3397,21 +3410,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         },
         input.now,
       );
-      return true;
     });
-    if (!claimed) return { kind: "Recorded" };
-    const point = changeMergedPointOf(input.tenantId, {
-      metric: CHANGE_MERGED_METRIC,
-      at: new Date(input.now).toISOString(),
-      value: 1,
-      dimensions: {
-        personaId: row.personaId,
-        personaName,
-        sessionId: row.sessionId,
-        repository: row.repository,
-      },
-    });
-    this.env.METRICS.writeDataPoint(point);
     return { kind: "Recorded" };
   }
 

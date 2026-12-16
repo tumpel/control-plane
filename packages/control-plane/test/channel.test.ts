@@ -109,8 +109,6 @@ const setup = (revoked = false, newer: Partial<control.MessageVersions> = {}) =>
       snapshots: [],
       personaFiles: [],
       tools: [],
-      personaId: "persona-1",
-      personaName: "Builder",
       image: {
         kind: "Full",
         imageDigest: "b".repeat(64),
@@ -124,6 +122,8 @@ const setup = (revoked = false, newer: Partial<control.MessageVersions> = {}) =>
       },
       gitAuthorName: "Tumpel Agent",
       gitAuthorEmail: "agent@tumpel.invalid",
+      personaId: "persona-1",
+      personaName: "Builder",
     };
   };
 

@@ -194,7 +194,7 @@ export const UNMETERED: ScenarioLimits = {
 
 export type Host = Supervisor;
 
-type TenantMetricsStore = { record(batch: unknown): void; recordBuiltIn(batch: unknown): void };
+type TenantMetricsStore = { record(batch: unknown): void };
 
 type TenantSteps = {
   expireSubscriptions(now: number): void;
