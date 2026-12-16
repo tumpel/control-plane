@@ -143,8 +143,6 @@ const main = async () => {
     const to = Date.now();
     const from = to - METRICS_LIMITS.retentionMs;
     const window = { from: iso(from), to: iso(to) };
-    // a bucketed verification query can only start at a bucket boundary inside retention, so the job
-    // includes only merges whose historical timestamp a valid window can still cover
     const verifiableFrom = Math.ceil((from + HOUR_MS) / HOUR_MS) * HOUR_MS;
 
     const personas = (await call("listPersonas", { tenantId })).personas;
@@ -431,8 +429,6 @@ const main = async () => {
       };
       let stored = await storedSamples();
       if (stored === 0) {
-        // a merge claimed by an earlier writer stored its point without the pull dimension and at its
-        // append time; re-record it with the pull dimension and the merge time so it reads back once
         await record({
           instruments: [CHANGE_MERGED_INSTRUMENT],
           samples: [

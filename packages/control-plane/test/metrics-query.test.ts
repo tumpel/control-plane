@@ -83,7 +83,6 @@ const pointOf = (
   };
 };
 
-// runs generated planner SQL against the Workers Analytics Engine SQL endpoint, as the worker does
 const endpointRows = async (sql: string, rows: unknown[]) => {
   const calls: { url: string; body: string }[] = [];
   const fetchMock = mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -106,14 +105,10 @@ test("a turn point recorded again with persona dimensions reads back once, as th
     pointOf("turn.tokens", "turn-1", "session-1", T0, 5, base),
     pointOf("turn.tokens", "turn-1", "session-1", T0, 5, stamped),
   ];
-  // the persona-stamped copy stores repository in a later slot than the original
   const slotOf = (point: (typeof points)[number]) => point.blobs?.indexOf("repository=https://github.com/acme/app");
   assert.notEqual(slotOf(points[0]), slotOf(points[1]));
 
   const ungrouped = value(planSeriesQuery(TABLE, "turn.tokens", { ...window, bucket: "Hour" }, T0, METRICS_LIMITS));
-  // the dedup subquery aggregates _sample_interval for the persona-stamped observation, keys the
-  // identity on length-prefixed dimensions so slot position does not matter, and passes ordinary
-  // samples through ungrouped so their multiplicity stays
   assert.ok(ungrouped.sql.includes("argMax(_sample_interval"));
   assert.ok(ungrouped.sql.includes("UNION ALL"));
   assert.ok(ungrouped.sql.includes("format('{}:{}', length("));
