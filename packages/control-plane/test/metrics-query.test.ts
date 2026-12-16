@@ -56,8 +56,32 @@ test("a filter ORs the values of one dimension across every slot and ANDs differ
   const slots = Array.from({ length: 8 }, (_, slot) => `blob${5 + slot}`);
   assert.ok(sql.includes(`(${slots.map((blob) => `${blob} IN ('harness=Pi', 'harness=Codex')`).join(" OR ")})`));
   assert.ok(sql.includes(` AND (${slots.map((blob) => `${blob} IN ('model=a')`).join(" OR ")})`));
-  assert.match(sql, /^SELECT .* WHERE index1 = 'tenant-1' AND blob1 = 'turn\.cost' AND /);
+  assert.ok(sql.includes(`FROM tumpel_metrics WHERE index1 = 'tenant-1' AND blob1 = 'turn.cost' AND `));
   assert.match(sql, / LIMIT 10001$/);
+});
+
+test("a turn point recorded again with persona dimensions reads back once, as the persona-stamped copy", () => {
+  const window = { from: iso(T0), to: iso(T0 + HOUR) };
+  const series = value(
+    planSeriesQuery(TABLE, "turn.tokens", { ...window, bucket: "Hour", groupBy: ["personaId"] }, T0, METRICS_LIMITS),
+  );
+  assert.ok(series.sql.includes("row_number() OVER (PARTITION BY blob1, double2, blob3, blob4, double1, "));
+  assert.ok(
+    series.sql.includes(
+      "if(startsWith(blob5, 'personaId=') OR startsWith(blob5, 'personaName='), '', blob5), if(startsWith(blob6, 'personaId=') OR startsWith(blob6, 'personaName='), '', blob6)",
+    ),
+  );
+  assert.ok(
+    series.sql.includes(
+      "ORDER BY if(startsWith(blob5, 'personaId=') OR startsWith(blob6, 'personaId=')",
+    ),
+  );
+  assert.ok(series.sql.includes("DESC) AS dedup_rank FROM tumpel_metrics WHERE "));
+  assert.ok(series.sql.includes("WHERE (dedup_rank = 1 OR blob3 = '')"));
+
+  const turns = value(planTurnQuery(TABLE, "turn.tokens", window));
+  assert.ok(turns.sql.includes("WHERE (dedup_rank = 1 OR blob3 = '') AND blob3 != ''"));
+  assert.ok(turns.sql.endsWith("ORDER BY at, turnId LIMIT 201"));
 });
 
 test("a filter, group or session holding a quote or space is refused before it reaches a query", () => {
