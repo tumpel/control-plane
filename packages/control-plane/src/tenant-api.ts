@@ -532,6 +532,7 @@ export const TENANT_OPERATIONS = {
     input: ChangeMergedEventSchema.pick({ tenantId: true, repository: true, commitRange: true }).extend({
       pullNumber: z.int().min(1),
       branch: z.string().min(1),
+      mergedAt: z.int(),
       now: z.int(),
     }),
     result: z.object({

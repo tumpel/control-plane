@@ -17,6 +17,7 @@ import {
   turnPage,
 } from "../src/metrics-query.ts";
 import { METRICS_LIMITS } from "../src/metrics-store.ts";
+import { runAnalyticsSql } from "./scenarios/harness/analytics.ts";
 
 const T0 = Date.parse("2026-11-16T10:00:00+00:00");
 const HOUR = 3_600_000;
@@ -60,28 +61,67 @@ test("a filter ORs the values of one dimension across every slot and ANDs differ
   assert.match(sql, / LIMIT 10001$/);
 });
 
+const pointOf = (
+  metric: string,
+  turnId: string,
+  sessionId: string,
+  at: number,
+  pointValue: number,
+  dimensions: Record<string, string>,
+) => {
+  const entries = Object.entries(dimensions).sort(([left], [right]) => (left < right ? -1 : 1));
+  const canonical = `{${entries.map(([key, entryValue]) => `${JSON.stringify(key)}:${JSON.stringify(entryValue)}`).join(",")}}`;
+  const slots = Array.from({ length: 8 }, (_, slot) => {
+    const entry = entries[slot];
+    return entry === undefined ? "" : `${entry[0]}=${entry[1]}`;
+  });
+  const bin = binOf(pointValue);
+  return {
+    indexes: ["tenant-1"],
+    blobs: [metric, canonical, turnId, sessionId, ...slots],
+    doubles: [pointValue, at, bin.side, bin.index],
+  };
+};
+
 test("a turn point recorded again with persona dimensions reads back once, as the persona-stamped copy", () => {
   const window = { from: iso(T0), to: iso(T0 + HOUR) };
-  const series = value(
-    planSeriesQuery(TABLE, "turn.tokens", { ...window, bucket: "Hour", groupBy: ["personaId"] }, T0, METRICS_LIMITS),
-  );
-  assert.ok(series.sql.includes("row_number() OVER (PARTITION BY blob1, double2, blob3, blob4, double1, "));
-  assert.ok(
-    series.sql.includes(
-      "if(startsWith(blob5, 'personaId=') OR startsWith(blob5, 'personaName='), '', blob5), if(startsWith(blob6, 'personaId=') OR startsWith(blob6, 'personaName='), '', blob6)",
+  const base = { harness: "Pi", repository: "https://github.com/acme/app", tokenKind: "Input" };
+  const stamped = { ...base, personaId: "persona-1", personaName: "Wise Owl" };
+  const points = [
+    pointOf("turn.tokens", "turn-1", "session-1", T0, 5, base),
+    pointOf("turn.tokens", "turn-1", "session-1", T0, 5, stamped),
+  ];
+  assert.equal(points[0]?.blobs?.[5], "repository=https://github.com/acme/app");
+  assert.equal(points[1]?.blobs?.[7], "repository=https://github.com/acme/app");
+
+  const ungrouped = value(planSeriesQuery(TABLE, "turn.tokens", { ...window, bucket: "Hour" }, T0, METRICS_LIMITS));
+  const ungroupedSet = value(
+    seriesSet(
+      COST,
+      { ...window, bucket: "Hour" },
+      ungrouped,
+      runAnalyticsSql(ungrouped.sql, points),
+      METRICS_LIMITS,
     ),
   );
-  assert.ok(
-    series.sql.includes(
-      "ORDER BY if(startsWith(blob5, 'personaId=') OR startsWith(blob6, 'personaId=')",
-    ),
+  assert.equal(ungroupedSet.series.length, 1);
+  assert.equal(ungroupedSet.series[0]?.points[0]?.count, 1);
+  assert.equal(ungroupedSet.series[0]?.points[0]?.sum, 5);
+
+  const groupedQuery = { ...window, bucket: "Hour" as const, groupBy: ["personaId"] };
+  const grouped = value(planSeriesQuery(TABLE, "turn.tokens", groupedQuery, T0, METRICS_LIMITS));
+  const groupedSet = value(
+    seriesSet(COST, groupedQuery, grouped, runAnalyticsSql(grouped.sql, points), METRICS_LIMITS),
   );
-  assert.ok(series.sql.includes("DESC) AS dedup_rank FROM tumpel_metrics WHERE "));
-  assert.ok(series.sql.includes("WHERE (dedup_rank = 1 OR blob3 = '')"));
+  assert.deepEqual(
+    groupedSet.series.map(({ group, points: counted }) => [group, counted.map(({ count, sum }) => [count, sum])]),
+    [[{ personaId: "persona-1" }, [[1, 5]]]],
+  );
 
   const turns = value(planTurnQuery(TABLE, "turn.tokens", window));
-  assert.ok(turns.sql.includes("WHERE (dedup_rank = 1 OR blob3 = '') AND blob3 != ''"));
-  assert.ok(turns.sql.endsWith("ORDER BY at, turnId LIMIT 201"));
+  const page = turnPage(runAnalyticsSql(turns.sql, points), window, turns);
+  assert.equal(page.points.length, 1);
+  assert.deepEqual(page.points[0]?.dimensions, stamped);
 });
 
 test("a filter, group or session holding a quote or space is refused before it reaches a query", () => {

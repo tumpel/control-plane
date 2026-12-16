@@ -25,7 +25,7 @@ export const TOOLS_CHANNEL_PROTOCOL = 49;
 export const ANTIGRAVITY_CHANNEL_PROTOCOL = 50;
 export const PERSONA_CHANNEL_PROTOCOL = 55;
 export const ANTIGRAVITY_GUEST_PROTOCOL = 17;
-export const CHANNEL_PROTOCOL_NEWEST = 52;
+export const CHANNEL_PROTOCOL_NEWEST = PERSONA_CHANNEL_PROTOCOL;
 const DISK_FREE = { diskAvailableMib: true, diskFloorMib: true } as const;
 export const HostEnvelopeBeforeDiskFreeSchema = z.discriminatedUnion("type", [
   HelloSchema.omit(DISK_FREE),

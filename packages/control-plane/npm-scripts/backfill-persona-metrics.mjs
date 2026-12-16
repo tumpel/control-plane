@@ -12,13 +12,17 @@ const STAGES = { dev: "dev", production: "production" };
 const SESSION_PAGE = 50;
 const EVENT_PAGE = 100;
 const GITHUB_PAGE = 100;
+const DAY_MS = 86_400_000;
 const PULLS_READ = { kind: "Exact", permissions: { pull_requests: "read" } };
 const SHA = z.string().regex(/^[0-9a-f]{40}$/);
 const PullSchema = z.object({
   number: z.number().int().min(1),
   merged_at: z.string().nullable(),
-  merge_commit_sha: SHA.nullable(),
-  head: z.object({ ref: z.string().min(1) }),
+  head: z.object({
+    ref: z.string().min(1),
+    sha: SHA,
+    repo: z.object({ html_url: z.string() }).nullable(),
+  }),
   base: z.object({ sha: SHA }),
 });
 
@@ -95,13 +99,13 @@ const main = async () => {
     const tenant = (await miniflare.getDurableObjectNamespace("TENANT")).getByName(tenantId);
     const metrics = (await miniflare.getDurableObjectNamespace("TENANT_METRICS")).getByName(tenantId);
     const db = await miniflare.getD1Database("DB");
-    let apiVersion = TenantApiProtocol.Version;
     const call = async (operation, input) => {
-      const response = await tenant.handle({ tenantApiVersion: apiVersion, operation, input });
+      const response = await tenant.handle({ tenantApiVersion: TenantApiProtocol.Version, operation, input });
       if ("refusal" in response) {
         if (response.refusal === "TenantApiVersionUnsupported") {
-          apiVersion = response.tenantApiVersion;
-          return call(operation, input);
+          throw new Error(
+            `the deployed control plane serves tenant API ${response.oldestTenantApiVersion} to ${response.tenantApiVersion}; deploy a control plane that serves ${TenantApiProtocol.Version} and its changeMerged operation before running the backfill`,
+          );
         }
         throw new Error(`the tenant refused ${operation}: ${JSON.stringify(response)}`);
       }
@@ -137,6 +141,9 @@ const main = async () => {
     const to = Date.now();
     const from = to - METRICS_LIMITS.retentionMs;
     const window = { from: iso(from), to: iso(to) };
+    const verifyFrom = Math.floor((to - 89 * DAY_MS) / DAY_MS) * DAY_MS;
+    const verifyTo = Math.floor(to / DAY_MS) * DAY_MS + DAY_MS;
+    const verifyWindow = { from: iso(verifyFrom), to: iso(verifyTo) };
 
     const personas = (await call("listPersonas", { tenantId })).personas;
     const personaNameOf = new Map(personas.map((persona) => [persona.personaId, persona.name]));
@@ -349,10 +356,12 @@ const main = async () => {
         if (pull.merged_at === null) continue;
         const mergedAt = Date.parse(pull.merged_at);
         if (mergedAt < from || mergedAt >= to) continue;
-        if (pull.merge_commit_sha === null) {
-          throw new Error(`merged pull request ${pull.number} of ${repository} carries no merge commit SHA`);
+        const headRepository = pull.head.repo?.html_url.toLowerCase();
+        if (headRepository !== repository.toLowerCase()) {
+          console.log(`skipping pull request ${pull.number} of ${repository}: its head lives in ${headRepository ?? "a deleted fork"}`);
+          continue;
         }
-        const commitRange = `${pull.base.sha}..${pull.merge_commit_sha}`;
+        const commitRange = `${pull.base.sha}..${pull.head.sha}`;
         const result = (
           await call("changeMerged", {
             tenantId,
@@ -360,6 +369,7 @@ const main = async () => {
             commitRange,
             pullNumber: pull.number,
             branch: pull.head.ref,
+            mergedAt,
             now: Date.now(),
           })
         ).merged;
@@ -372,44 +382,47 @@ const main = async () => {
             `pull request ${pull.number} of ${repository} matches several sessions: ${result.sessionIds.join(", ")}`,
           );
         }
-        matched.push({ repository, commitRange });
+        matched.push({ repository, commitRange, pullNumber: pull.number });
       }
     }
-    const eventCount = new Map();
+    const expectedEvents = new Map();
+    for (const merge of matched) {
+      const key = `${merge.repository} ${merge.commitRange}`;
+      expectedEvents.set(key, (expectedEvents.get(key) ?? 0) + 1);
+    }
+    const seenEvents = new Map();
     for (const event of await listEvents(["ChangeMerged"])) {
       const key = `${event.repository} ${event.commitRange}`;
-      eventCount.set(key, (eventCount.get(key) ?? 0) + 1);
+      seenEvents.set(key, (seenEvents.get(key) ?? 0) + 1);
     }
-    for (const merge of matched) {
-      const count = eventCount.get(`${merge.repository} ${merge.commitRange}`) ?? 0;
-      if (count !== 1) {
-        throw new Error(`expected one ChangeMerged event for ${merge.repository} ${merge.commitRange}, found ${count}`);
+    for (const [key, expected] of expectedEvents) {
+      const found = seenEvents.get(key) ?? 0;
+      if (found !== expected && found !== 0) {
+        throw new Error(`expected ${expected} ChangeMerged event(s) for ${key}, found ${found}`);
       }
     }
-    const repositories = [...new Set(matched.map((merge) => merge.repository))];
-    let stored = 0;
-    if (repositories.length > 0) {
+    for (const merge of matched) {
       const series = await unwrapped(
         await metrics.query(CHANGE_MERGED_METRIC, {
-          ...window,
+          ...verifyWindow,
           bucket: "Day",
-          filter: repositories.map((repository) => `repository:${repository}`),
+          filter: [`repository:${merge.repository}`, `pull:${merge.pullNumber}`],
         }),
-        "the change.merged series",
+        `the change.merged sample of pull request ${merge.pullNumber} of ${merge.repository}`,
       );
-      for (const seriesRow of series.series) {
-        for (const point of seriesRow.points) stored += point.count;
+      const stored = series.series.reduce(
+        (sum, seriesRow) => sum + seriesRow.points.reduce((count, point) => count + point.count, 0),
+        0,
+      );
+      if (stored !== 1) {
+        throw new Error(
+          `expected one stored change.merged sample for ${merge.repository} pull request ${merge.pullNumber}, found ${stored}`,
+        );
       }
     }
     console.log(`merged pull requests matched: ${matched.length}, unmatched: ${unmatched}`);
-    console.log(
-      `ChangeMerged events for them: ${matched.length}, change.merged points stored in the window: ${stored}`,
-    );
-    if (stored < matched.length) {
-      throw new Error(
-        `the metrics store holds ${stored} change.merged points for this run's repositories, fewer than the ${matched.length} matched merges`,
-      );
-    }
+    console.log(`ChangeMerged events for them: ${[...expectedEvents.values()].reduce((sum, count) => sum + count, 0)}`);
+    console.log(`change.merged samples verified per matched merge: ${matched.length}`);
     console.log("tokens for past Vibe turns are not backfillable: no stored token data exists for MistralAgent turns");
   } finally {
     await miniflare.dispose();

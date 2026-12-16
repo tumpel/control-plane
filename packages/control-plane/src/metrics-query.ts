@@ -172,9 +172,7 @@ const whereOf = (
       ? [`(blob1 <> ${quoted(CHANGE_MERGED_METRIC)} OR blob3 <> ${quoted(CHANGE_MERGED_ORIGIN)})`]
       : [
           `blob1 = ${quoted(metric)}`,
-          ...(metric === CHANGE_MERGED_METRIC
-            ? [turns ? `blob3 <> ${quoted(CHANGE_MERGED_ORIGIN)}` : `blob3 = ${quoted(CHANGE_MERGED_ORIGIN)}`]
-            : []),
+          ...(metric === CHANGE_MERGED_METRIC && turns ? [`blob3 <> ${quoted(CHANGE_MERGED_ORIGIN)}`] : []),
         ]),
     `timestamp >= toDateTime(${Math.floor((from - WRITE_SKEW_MS) / 1000)})`,
     `double2 >= ${from}`,
@@ -198,20 +196,16 @@ const sqlName = (dataset: string): string => {
   return dataset;
 };
 
-const DATA_COLUMNS = [
-  "index1",
-  "timestamp",
-  ...Array.from({ length: 12 }, (_, index) => `blob${index + 1}`),
-  ...Array.from({ length: 4 }, (_, index) => `double${index + 1}`),
-  "_sample_interval",
-];
-
 const PERSONA_SLOT_PREFIXES = ["personaId=", "personaName="];
 
-const identitySlotOf = (blob: string): string =>
+const blankedSlotOf = (blob: string): string =>
   `if(${PERSONA_SLOT_PREFIXES.map((prefix) => `startsWith(${blob}, ${quoted(prefix)})`).join(" OR ")}, '', ${blob})`;
 
 const stampedOf = `if(${slotBlobs.map((blob) => `startsWith(${blob}, ${quoted("personaId=")})`).join(" OR ")}, 1, 0)`;
+
+const identityOf = `format('${slotBlobs.map(() => "{}").join("")}', ${slotBlobs.map(blankedSlotOf).join(", ")})`;
+
+const DEDUP_KEYS = ["blob1", "double2", "blob3", "blob4", "double1", "double3", "double4", identityOf];
 
 const dedupedFrom = (
   table: AnalyticsTable,
@@ -220,13 +214,14 @@ const dedupedFrom = (
   to: number,
   filter: DimensionFilter,
   turns: boolean = false,
-  extra: readonly string[] = [],
 ): string =>
-  `SELECT ${DATA_COLUMNS.join(", ")} FROM (SELECT ${DATA_COLUMNS.join(", ")}, row_number() OVER (PARTITION BY blob1, double2, blob3, blob4, double1, ${slotBlobs
-    .map(identitySlotOf)
-    .join(", ")} ORDER BY ${stampedOf} DESC) AS dedup_rank FROM ${sqlName(table.dataset)} WHERE ${whereOf(table, metric, from, to, filter, turns)}) WHERE (dedup_rank = 1 OR blob3 = '')${
-    extra.length === 0 ? "" : ` AND ${extra.join(" AND ")}`
-  }`;
+  `(${[
+    `SELECT blob1, double2, blob3, blob4, double1, double3, double4, _sample_interval, argMax(blob2, ${stampedOf}) AS blob2, ${slotBlobs
+      .map((blob) => `argMax(${blob}, ${stampedOf}) AS ${blob}`)
+      .join(", ")}`,
+    `FROM ${sqlName(table.dataset)} WHERE ${whereOf(table, metric, from, to, filter, turns)}`,
+    `GROUP BY ${DEDUP_KEYS.join(", ")}`,
+  ].join(" ")})`;
 
 export interface CatalogPlan {
   window: Window;
@@ -555,7 +550,7 @@ export const planTurnQuery = (
       ? []
       : [`(double2 > ${after.at} OR (double2 = ${after.at} AND blob3 > ${quoted(after.turnId)}))`]),
   ];
-  const sql = `SELECT double2 AS at, blob3 AS turnId, blob4 AS sessionId, double1 AS value, blob2 AS dimensions FROM ${dedupedFrom(table, metric, from, to, filter.value, true, conditions)} ORDER BY at, turnId LIMIT ${pageSize + 1}`;
+  const sql = `SELECT double2 AS at, blob3 AS turnId, blob4 AS sessionId, double1 AS value, blob2 AS dimensions FROM ${dedupedFrom(table, metric, from, to, filter.value, true)} WHERE ${conditions.join(" AND ")} ORDER BY at, turnId LIMIT ${pageSize + 1}`;
   return { ok: true, value: { offset, sql, pageSize } };
 };
 
