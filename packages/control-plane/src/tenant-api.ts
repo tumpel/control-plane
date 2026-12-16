@@ -187,6 +187,7 @@ import {
   SendTurnResultSchema,
   ServeConnectorTokenInputSchema,
   ServeConnectorTokenResultSchema,
+  SessionFilterSchema,
   SetLimitsInputSchema,
   SetLimitsResultSchema,
   SetSecretMemberInputSchema,
@@ -246,9 +247,15 @@ import {
 } from "@tumpel/schemas";
 import { z } from "zod";
 import { problem } from "./http.ts";
-import { SessionFilterInputSchema } from "./tenant-sessions.ts";
 
 const PrepareOfferInputSchema = PrepareTurnOfferInputSchema.extend({ boxId: StoredTurnOfferSchema.shape.boxId });
+export const SessionFilterInputSchema = SessionFilterSchema.extend({
+  personaId: z.string().min(1).max(64).optional(),
+  order: z.enum(["OldestFirst", "NewestFirst"]).optional(),
+  startedAfter: z.int().optional(),
+  startedBefore: z.int().optional(),
+  title: z.string().min(1).max(128).optional(),
+});
 const ListSessionsInput = ListSessionsInputSchema.extend({ filter: SessionFilterInputSchema });
 const ReadPersonaSecretKeysInputSchema = GetPersonaInputSchema.pick({ tenantId: true, personaId: true });
 const ReadSecretSetKeysInputSchema = ReadPersonaSecretKeysInputSchema.pick({ tenantId: true }).extend({
