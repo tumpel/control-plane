@@ -20,9 +20,23 @@ const REPOSITORY = "https://github.com/acme/app";
 
 const pullRequest = (
   world: World,
-  options: { number?: number; merged?: boolean; branch: string; headRepository?: string | null; deliveryId?: string },
+  options: {
+    number?: number;
+    merged?: boolean;
+    branch: string;
+    headRepository?: string | null;
+    deliveryId?: string;
+    mergedAt?: string;
+  },
 ) => {
-  const { number = 7, merged = true, branch, headRepository = REPOSITORY, deliveryId = newId() } = options;
+  const {
+    number = 7,
+    merged = true,
+    branch,
+    headRepository = REPOSITORY,
+    deliveryId = newId(),
+    mergedAt = new Date().toISOString(),
+  } = options;
   const body = JSON.stringify({
     action: "closed",
     number,
@@ -32,7 +46,7 @@ const pullRequest = (
       number,
       state: "closed",
       merged,
-      merged_at: new Date().toISOString(),
+      merged_at: mergedAt,
       merge_commit_sha: LANDED,
       head: {
         ref: branch,
@@ -88,9 +102,10 @@ test("a merged pull request from a session's branch lists one ChangeMerged event
   assert.equal(mergedPoints().length, 0);
 
   const deliveryId = newId();
-  assert.equal((await pullRequest(world, { branch: issue.branch, deliveryId })).status, 204);
-  assert.equal((await pullRequest(world, { branch: issue.branch, deliveryId })).status, 204);
-  assert.equal((await pullRequest(world, { branch: issue.branch })).status, 204);
+  const mergedAt = new Date().toISOString();
+  assert.equal((await pullRequest(world, { branch: issue.branch, deliveryId, mergedAt })).status, 204);
+  assert.equal((await pullRequest(world, { branch: issue.branch, deliveryId, mergedAt })).status, 204);
+  assert.equal((await pullRequest(world, { branch: issue.branch, mergedAt })).status, 204);
 
   const listed = await world.fetch(
     world.owner,
@@ -168,7 +183,12 @@ test("a merged pull request from a session's branch lists one ChangeMerged event
   assert.ok(seriesPoint);
   assert.equal(seriesPoint.count, 1);
   assert.equal(seriesPoint.sum, 1);
-  assert.equal(Date.parse(seriesPoint.bucketStart), Math.floor(at / day) * day);
+  const mergedBucketStart = Math.floor(Date.parse(mergedAt) / day) * day;
+  assert.equal(
+    Date.parse(seriesPoint.bucketStart),
+    mergedBucketStart,
+    "the series point sits in the fixed UTC day the merge fixture's merged_at implies",
+  );
   assert.equal(Date.parse(seriesPoint.bucketStart), firstBucket + bucket * day);
 });
 
