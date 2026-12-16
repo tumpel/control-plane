@@ -8,7 +8,6 @@ import {
   type PatchSessionTagsResultSchema,
   type PrebuildFailurePhaseSchema,
   RequestCallerSchema,
-  SessionFilterSchema,
   type SessionIssueSchema,
   SessionPrebuildLayerSchema,
   SessionSchema,
@@ -32,7 +31,7 @@ import {
   type TurnSendSchema,
 } from "@tumpel/schemas";
 import { and, eq, gt, inArray, ne, or, sql as query } from "drizzle-orm";
-import { z } from "zod";
+import type { z } from "zod";
 import { boundedTo, turnFailureDetail } from "./bounded-detail.ts";
 import { HOLDS_CHANNEL_PROTOCOL } from "./channel/control.ts";
 import type {
@@ -239,14 +238,7 @@ export interface NewSession {
 
 export type StartInput = Omit<NewSession, "hosts">;
 
-export const SessionFilterInputSchema = SessionFilterSchema.extend({
-  personaId: z.string().min(1).max(64).optional(),
-  order: z.enum(["OldestFirst", "NewestFirst"]).optional(),
-  startedAfter: z.int().optional(),
-  startedBefore: z.int().optional(),
-  title: z.string().min(1).max(128).optional(),
-});
-export type SessionFilter = z.infer<typeof SessionFilterInputSchema>;
+export type SessionFilter = TenantInput<"listSessions">["filter"];
 type SessionStartedBy = Session["startedBy"];
 type SessionTagsPatch = z.infer<typeof SessionTagsPatchSchema>;
 type SetTags = z.infer<typeof SetSessionTagsResultSchema>["tagged"];
