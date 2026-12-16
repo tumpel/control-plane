@@ -163,12 +163,14 @@ test("a live Workers Analytics Engine run reads a re-recorded turn point once in
     { TENANT_METRICS: { type: "durable_object_namespace", class_name: "TenantMetrics" } },
     { workerName: config.name },
   );
-  const miniflare = new Miniflare({
+  const remoteOptions = {
+    modules: true,
     script: "export default {}",
     durableObjects: {
       TENANT_METRICS: { className: "TenantMetrics", remoteProxyConnectionString: session.remoteProxyConnectionString },
     },
-  });
+  };
+  const miniflare = new Miniflare(remoteOptions as unknown as ConstructorParameters<typeof Miniflare>[0]);
   try {
     const tenantId = `live-${newId()}`;
     const metrics = (await miniflare.getDurableObjectNamespace("TENANT_METRICS")).getByName(tenantId) as unknown as {
