@@ -390,6 +390,7 @@ type SessionViewRow = SessionRow & {
 };
 
 type PersonaRow = {
+  name: string;
   boxMemoryMib: number;
   boxDiskMib: number;
   boxRetention: BoxRetention;
@@ -1337,14 +1338,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected personaRow(personaId: string): PersonaRow | null {
     const [row] = this.ctx.storage.sql
       .exec<{
+        name: string;
         box_memory_mib: number;
         box_disk_mib: number;
         box_retention: BoxRetention;
         tumpel_mcp: number;
-      }>("SELECT box_memory_mib, box_disk_mib, box_retention, tumpel_mcp FROM personas WHERE persona_id = ?", personaId)
+      }>(
+        "SELECT name, box_memory_mib, box_disk_mib, box_retention, tumpel_mcp FROM personas WHERE persona_id = ?",
+        personaId,
+      )
       .toArray();
     if (row === undefined) return null;
     return {
+      name: row.name,
       boxMemoryMib: row.box_memory_mib,
       boxDiskMib: row.box_disk_mib,
       boxRetention: row.box_retention,
@@ -4580,7 +4586,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
           WHERE wanted.value NOT IN (SELECT tag FROM session_tags WHERE session_tags.session_id = s.session_id))
         AND NOT EXISTS (SELECT 1 FROM prebuild_sessions WHERE prebuild_sessions.session_id = s.session_id)
         AND (?5 IS NULL OR g.trigger_id = ?5)
-        ${keyset.length === 0 ? "" : "AND (s.created_at, s.session_id) > (?7, ?8)"}
+        AND (?7 IS NULL OR s.persona_id = ?7)
+        ${keyset.length === 0 ? "" : "AND (s.created_at, s.session_id) > (?8, ?9)"}
         ORDER BY s.created_at, s.session_id LIMIT ?6`,
         filter.state ?? null,
         filter.hostId ?? null,
@@ -4588,6 +4595,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         JSON.stringify(filter.tags ?? []),
         filter.triggerId ?? null,
         filter.limit ?? -1,
+        filter.personaId ?? null,
         ...keyset,
       )
       .toArray()
@@ -4608,12 +4616,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
         AND NOT EXISTS (SELECT 1 FROM json_each(?2) AS wanted
           WHERE wanted.value NOT IN (SELECT value FROM json_each(q.input, '$.tags')))
         AND (?3 IS NULL OR json_extract(q.input, '$.input.startedBy.triggerId') = ?3)
-        ${keyset.length === 0 ? "" : "AND (q.created_at, q.session_id) > (?5, ?6)"}
+        AND (?5 IS NULL OR json_extract(q.input, '$.input.start.personaId') = ?5)
+        ${keyset.length === 0 ? "" : "AND (q.created_at, q.session_id) > (?6, ?7)"}
         ORDER BY q.created_at, q.session_id LIMIT ?4`,
         filter.lastTurnBefore ?? null,
         JSON.stringify(filter.tags ?? []),
         filter.triggerId ?? null,
         filter.limit,
+        filter.personaId ?? null,
         ...keyset,
       )
       .toArray()
@@ -5134,6 +5144,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       personaFiles,
       tools: [],
       image: guest.image,
+      personaId: session.persona_id,
+      personaName: persona.name,
       ...identity.identity,
     };
   }

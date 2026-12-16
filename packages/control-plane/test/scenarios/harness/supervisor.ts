@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, type KeyObject, sign } from "node:crypto";
-import { ChannelProtocol, StoredTurnOfferSchema } from "@tumpel/schemas";
+import { ChannelProtocol, ControlFrameSchema, StoredTurnOfferSchema, TurnOfferSchema } from "@tumpel/schemas";
 import type { WebSocket } from "ws";
 import { z } from "zod";
 import { HOLDS_CHANNEL_PROTOCOL } from "../../../src/channel/control.ts";
@@ -38,6 +38,10 @@ export type Clock = {
 export type HostUsage = ReportedUsage;
 
 type ControlEnvelope = z.infer<typeof ControlEnvelopeSchema>;
+const WIRE_PERSONA_CHANNEL = 55;
+const BEFORE_PERSONA_FRAME = ControlFrameSchema.extend({
+  message: TurnOfferSchema.omit({ personaId: true, personaName: true }).strict(),
+});
 export type ControlMessage = Extract<ControlEnvelope, { type: "Frame" }>["message"];
 export type HostMessage = { type: string } & Record<string, unknown>;
 export type TurnOffer = z.infer<typeof StoredTurnOfferSchema>;
@@ -285,7 +289,7 @@ export class Supervisor {
 
   private receive(text: string): void {
     try {
-      const envelope = ControlEnvelopeSchema.parse(this.readAsBeforeTools(JSON.parse(text)));
+      const envelope = this.parseEnvelope(JSON.parse(text));
       this.envelopes.push(envelope);
       this.accept(envelope);
     } catch (error) {
@@ -300,6 +304,13 @@ export class Supervisor {
       throw new Error(`a TurnOffer on channel ${this.welcomedOn} carries tools, which channel 49 added`);
     }
     return { ...raw, message: { ...raw.message, tools: [] } };
+  }
+
+  private parseEnvelope(raw: { type: string; message?: { type: string } }): ControlEnvelope {
+    const frame = this.readAsBeforeTools(raw);
+    if (raw.type !== "Frame" || raw.message?.type !== "TurnOffer") return ControlEnvelopeSchema.parse(frame);
+    if (this.welcomedOn === null || this.welcomedOn >= WIRE_PERSONA_CHANNEL) return ControlEnvelopeSchema.parse(frame);
+    return BEFORE_PERSONA_FRAME.parse(frame) as ControlEnvelope;
   }
 
   private accept(envelope: ControlEnvelope): void {

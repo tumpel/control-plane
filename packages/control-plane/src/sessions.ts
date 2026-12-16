@@ -714,6 +714,7 @@ export const listSessions = async (env: Env, caller: Caller, query: SessionListQ
   if (query.lastTurnBefore !== undefined) filter.lastTurnBefore = Date.parse(query.lastTurnBefore);
   if (query.tag !== undefined) filter.tags = query.tag;
   if (query.triggerId !== undefined) filter.triggerId = query.triggerId;
+  if (query.personaId !== undefined) filter.personaId = query.personaId;
   if (query.after !== undefined) filter.after = query.after;
   const { sessions } = await tenantOf(env, caller).call("listSessions", { tenantId: caller.tenantId, filter });
   if (sessions !== null) return ok(sessions);
