@@ -139,11 +139,25 @@ const refusalMatch = (subscription: string, event: string): string =>
     AND NOT EXISTS (SELECT 1 FROM subscription_crew_tags AS c WHERE c.subscription_id = ${subscription}
       AND c.tag NOT IN (SELECT value FROM json_each(${event}.payload, '$.crewTags')))))`;
 
+const nothingToWake = (subscription: string, session: string): string =>
+  `NOT EXISTS (SELECT 1 FROM turns AS t
+    WHERE t.state IN ('Offered', 'Running') AND t.session_id != ${session}
+      AND NOT EXISTS (SELECT 1 FROM subscription_crew_tags AS c WHERE c.subscription_id = ${subscription}
+        AND NOT EXISTS (SELECT 1 FROM session_tags AS st WHERE st.session_id = t.session_id AND st.tag = c.tag)))
+  AND NOT EXISTS (SELECT 1 FROM trigger_session_targets AS tt
+    JOIN triggers AS tr ON tr.trigger_id = tt.trigger_id
+    WHERE tt.session_id = ${session}
+      AND (tr.source != 'Schedule'
+        OR (EXISTS (SELECT 1 FROM trigger_schedule_dues AS d WHERE d.trigger_id = tr.trigger_id)
+          AND NOT EXISTS (SELECT 1 FROM trigger_schedule_pauses AS p WHERE p.trigger_id = tr.trigger_id))))`;
+
 const eventMatch = (subscription: string, crew: string): string =>
   `CASE json_extract(e.payload, '$.event')
     WHEN 'StartRefused' THEN ${refusalMatch(subscription, "e")}
     WHEN 'CapacityAvailable' THEN EXISTS (SELECT 1 FROM subscription_room_signals AS s
       WHERE s.subscription_id = ${subscription} AND s.signal_event_id = e.event_id)
+    WHEN 'SessionIdle' THEN (es.session_id = (SELECT session_id FROM subscriptions WHERE subscription_id = ${subscription})
+      AND ${nothingToWake(subscription, "es.session_id")}) OR ${crew}
     ELSE ${crew} END`;
 
 const MATCHED_EVENTS = `SELECT e.event_id, e.payload, e.created_at FROM events AS e
@@ -352,7 +366,21 @@ export abstract class TenantSubscriptions extends TenantSessions {
       for (const row of this.openSubscriptions(event.sessionId)) this.end(row, event.event, now);
     }
     this.matchCrew(event, now);
+    if (event.event === "SessionIdle") this.matchOwnIdle(event.sessionId, now);
     return eventId;
+  }
+
+  private matchOwnIdle(sessionId: string, now: number): void {
+    const due = this.ctx.storage.sql
+      .exec<{ subscription_id: string }>(
+        `SELECT s.subscription_id FROM subscriptions AS s
+        JOIN subscription_actives AS a ON a.subscription_id = s.subscription_id
+        JOIN subscription_events AS se ON se.subscription_id = s.subscription_id AND se.event = 'SessionIdle'
+        WHERE s.session_id = ?1 AND ${nothingToWake("s.subscription_id", "?1")}`,
+        sessionId,
+      )
+      .toArray();
+    for (const { subscription_id: subscriptionId } of due) this.deliverIfDue(subscriptionId, now);
   }
 
   protected override releaseRoom(hostId: string, code: ReleaseCode): void {
