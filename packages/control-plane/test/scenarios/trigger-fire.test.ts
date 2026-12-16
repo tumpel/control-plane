@@ -574,6 +574,7 @@ test("a fresh Foreman follows its pull request through checks, review, push and 
       pull_request: {
         number: 7,
         merged: true,
+        merged_at: new Date().toISOString(),
         head: { sha: landed, ref: "ticket/7-wake", repo: { html_url: "https://github.com/acme/app" } },
         base: { sha: "a".repeat(40) },
       },
