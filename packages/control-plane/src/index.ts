@@ -700,7 +700,9 @@ const personaWriteRefused = (
   name: string,
 ): Response => {
   if ("kind" in written) {
-    throw new Error(`persona ${name} write answered ${written.kind}, which this control plane does not produce yet`);
+    throw new Error(
+      `${operation} of persona ${name} was refused as ${written.kind}, which the tenant never answers yet`,
+    );
   }
   if ("constraint" in written) return conflict(operation, name, written.constraint);
   if (written.reason === "ToolsOwnerRequired") {
