@@ -4,9 +4,11 @@ import { mock, type TestContext, test } from "node:test";
 import {
   EventPageSchema,
   MetricSeriesSetSchema,
+  MetricTurnPageSchema,
   PersonaSchema,
   ProblemSchema,
   StartedSessionFromIssueSchema,
+  TenantMetricCatalogSchema,
 } from "@tumpel/schemas";
 import { newId } from "../../src/id.ts";
 import { INSTALLATION_ID, installApp } from "./harness/github.ts";
@@ -251,6 +253,89 @@ test("a host that already declared change.merged differently does not stop a mer
   metrics.record({
     instruments: [{ metric: "change.merged", unit: "1", kind: "Turn", description: "A host's own" }],
     samples: [],
+    turns: [
+      {
+        metric: "change.merged",
+        at: new Date().toISOString(),
+        value: 3,
+        dimensions: { team: "core" },
+        turnId: "host-turn-1",
+        sessionId: "session-1",
+      },
+    ],
+  });
+  const started = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/sessions/from-issue",
+    JSON.stringify({ personaId: persona.personaId, owner: "acme", name: "app", issueNumber: 12, model: "opus" }),
+  );
+  assert.equal(started.status, 200, await started.clone().text());
+  const { issue } = StartedSessionFromIssueSchema.parse(await started.json());
+
+  assert.equal((await pullRequest(world, { branch: issue.branch })).status, 204);
+
+  const listed = await world.fetch(
+    world.owner,
+    "GET",
+    `/v1/events?afterEventId=${tail.lastEventId}&event=ChangeMerged`,
+  );
+  assert.equal(EventPageSchema.parse(await listed.json()).events.length, 1);
+  const points = mergedPoints();
+  assert.equal(points.length, 2);
+  const builtIn = points.filter(({ blobs }) => blobs?.[2] === "control-plane");
+  assert.equal(builtIn.length, 1);
+  const hostPoints = points.filter(({ blobs }) => blobs?.[2] === "host-turn-1");
+  assert.equal(hostPoints.length, 1);
+
+  const original = globalThis.fetch;
+  const analytics = mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    if (url.origin !== "https://api.cloudflare.com") return original(input, init);
+    const body = String(init?.body);
+    if (body.includes("ORDER BY at, turnId")) {
+      assert.match(body, /blob1 = 'change\.merged'/);
+      assert.match(body, /blob3 <> 'control-plane'/);
+      assert.match(body, /blob3 != ''/);
+      return Response.json({
+        data: [
+          { at: Date.now(), turnId: "host-turn-1", sessionId: "session-1", value: 3, dimensions: '{"team":"core"}' },
+        ],
+      });
+    }
+    assert.match(body, /blob1 = 'change\.merged' AND blob3 = 'control-plane'/);
+    return Response.json({ data: [{ bucket: 0, side: 0, bin: 0, weight: 1, total: 1, low: 1, high: 1 }] });
+  });
+  t.after(() => analytics.mock.restore());
+  const from = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
+  const window = new URLSearchParams({
+    from: new Date(from).toISOString(),
+    to: new Date(from + HOUR_MS).toISOString(),
+  });
+
+  const series = await world.fetch(world.owner, "GET", `/v1/metrics/change.merged/series?${window}&bucket=Hour`);
+  assert.equal(series.status, 200, await series.clone().text());
+  const { series: groups, unit } = MetricSeriesSetSchema.parse(await series.json());
+  assert.equal(unit, "{change}");
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0]?.points[0]?.count, 1);
+
+  const turns = await world.fetch(world.owner, "GET", `/v1/metrics/change.merged/turns?${window}`);
+  assert.equal(turns.status, 200, await turns.clone().text());
+  const page = MetricTurnPageSchema.parse(await turns.json());
+  assert.deepEqual(
+    page.points.map(({ turnId, sessionId, value, dimensions }) => [turnId, sessionId, value, dimensions]),
+    [["host-turn-1", "session-1", 3, { team: "core" }]],
+  );
+});
+
+test("a host that declared change.merged as a Sample in {change} keeps its catalog facets when a merge adds the marked point", async (t) => {
+  const { world, persona, tail, mergedPoints } = await opened(t);
+  const metrics = world.tenantMetrics();
+  await (metrics as unknown as { ctx: { unblocked(): Promise<void> } }).ctx.unblocked();
+  metrics.record({
+    instruments: [{ metric: "change.merged", unit: "{change}", kind: "Sample", description: "The host's own merges" }],
+    samples: [{ metric: "change.merged", at: new Date().toISOString(), value: 4, dimensions: { team: "core" } }],
     turns: [],
   });
   const started = await world.fetch(
@@ -270,8 +355,38 @@ test("a host that already declared change.merged differently does not stop a mer
     `/v1/events?afterEventId=${tail.lastEventId}&event=ChangeMerged`,
   );
   assert.equal(EventPageSchema.parse(await listed.json()).events.length, 1);
-  const [point] = mergedPoints();
-  assert.equal(point?.blobs?.[2], "control-plane");
+  const points = mergedPoints();
+  assert.equal(points.length, 2);
+  assert.equal(points.filter(({ blobs }) => blobs?.[2] === "control-plane").length, 1);
+  assert.equal(points.filter(({ blobs }) => blobs?.[2] === "").length, 1);
+
+  const original = globalThis.fetch;
+  const analytics = mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    if (url.origin !== "https://api.cloudflare.com") return original(input, init);
+    assert.match(String(init?.body), /blob1 <> 'change\.merged' OR blob3 <> 'control-plane'/);
+    return Response.json({ data: [{ metric: "change.merged", dimensions: '{"team":"core"}' }] });
+  });
+  t.after(() => analytics.mock.restore());
+  const from = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
+  const window = new URLSearchParams({
+    from: new Date(from).toISOString(),
+    to: new Date(from + HOUR_MS).toISOString(),
+  });
+  const catalog = await world.fetch(world.owner, "GET", `/v1/metrics?${window}`);
+  assert.equal(catalog.status, 200, await catalog.clone().text());
+  const { metrics: entries } = TenantMetricCatalogSchema.parse(await catalog.json());
+  const [entry] = entries;
+  assert.ok(entry?.metric === "change.merged");
+  assert.deepEqual(
+    [entry.unit, entry.kind, entry.description, entry.facets],
+    [
+      "{change}",
+      "Sample",
+      "The host's own merges",
+      [{ dimension: "team", values: [{ value: "core", seriesCount: 1 }] }],
+    ],
+  );
 });
 
 test("a merged branch that two sessions started from one issue share is refused and records nothing", async (t) => {
