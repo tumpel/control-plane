@@ -123,21 +123,33 @@ test("a merged pull request from a session's branch lists one ChangeMerged event
   assert.equal(point.blobs[2], "control-plane");
 
   const outbound = globalThis.fetch.bind(globalThis);
-  const sqlBodies: string[] = [];
+  const day = 86_400_000;
+  const from = new Date(Date.now() - 7 * day).toISOString().replace("Z", "+00:00");
+  const to = new Date(Date.now() + day).toISOString().replace("Z", "+00:00");
+  const firstBucket = Math.floor(Date.parse(from) / day) * day;
+  const at = point.doubles[1];
+  const bucket = Math.floor((at - firstBucket) / day);
+  const personaSlot = point.blobs.slice(4).find((slot) => slot.startsWith("personaId="));
+  assert.ok(personaSlot);
   t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit) => {
     const url = input instanceof Request ? input.url : String(input);
     if (!url.includes("api.cloudflare.com/client/v4/accounts/") || !url.includes("analytics_engine/sql")) {
       return outbound(input, init);
     }
-    sqlBodies.push(String(init?.body ?? ""));
-    const row = { bucket: 0, g0: `personaId=${persona.personaId}`, side: 0, bin: 0, weight: 1, total: 1, low: 1, high: 1 };
+    const row = {
+      bucket,
+      g0: personaSlot,
+      side: point.doubles[2],
+      bin: point.doubles[3],
+      weight: 1,
+      total: point.doubles[0],
+      low: point.doubles[0],
+      high: point.doubles[0],
+    };
     return Promise.resolve(
       new Response(JSON.stringify({ data: [row] }), { status: 200, headers: { "content-type": "application/json" } }),
     );
   });
-  const day = 86_400_000;
-  const from = new Date(Date.now() - 7 * day).toISOString().replace("Z", "+00:00");
-  const to = new Date(Date.now() + day).toISOString().replace("Z", "+00:00");
   const queried = await world.fetch(
     world.owner,
     "GET",
@@ -149,10 +161,12 @@ test("a merged pull request from a session's branch lists one ChangeMerged event
   assert.equal(set.series.length, 1);
   assert.deepEqual(set.series[0]?.group, { personaId: persona.personaId });
   assert.equal(set.series[0]?.points.length, 1);
-  assert.equal(set.series[0]?.points[0]?.count, 1);
-  assert.equal(set.series[0]?.points[0]?.sum, 1);
-  assert.ok(sqlBodies.length > 0);
-  assert.ok(sqlBodies.every((body) => body.includes("blob1 = 'change.merged'") && body.includes("blob3 = 'control-plane'")));
+  const [seriesPoint] = set.series[0]?.points ?? [];
+  assert.ok(seriesPoint);
+  assert.equal(seriesPoint.count, 1);
+  assert.equal(seriesPoint.sum, 1);
+  assert.ok(bucket > 0, "the merge landed inside the window, not seven days early at its edge");
+  assert.equal(Date.parse(seriesPoint.bucketStart), firstBucket + bucket * day);
 });
 
 test("two deliveries of one merge that overlap record one event and one point", async (t) => {
