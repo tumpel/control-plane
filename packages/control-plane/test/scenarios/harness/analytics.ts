@@ -277,7 +277,7 @@ const seriesRows = (sql: string, points: readonly AnalyticsPoint[]): Row[] => {
     groups.set(groupKey, group);
   }
   return [...groups.values()]
-    .map(({ row, count, total, low, high }) => ({ ...row, weight: count, total, low, high }))
+    .map(({ row, count, total, low, high }): Row => ({ ...row, weight: count, total, low, high }))
     .sort((left, right) =>
       [left.bucket, ...dimensions.map((_, index) => left[`g${index}`]), left.side, left.bin]
         .join("|")
