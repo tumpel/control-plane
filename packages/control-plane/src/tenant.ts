@@ -55,6 +55,23 @@ import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./pers
 import type { WriteRateRefusal } from "./rate-limit.ts";
 import { dueWakes, type RateLimitWaker, retryWake, storeWake, takeWake, wakePrompt } from "./rate-limit-wake.ts";
 import {
+  type Digest,
+  digestStorage,
+  dropRehearsal,
+  type Preflight,
+  preflight,
+  type RecoveryFault,
+  type RunPhase,
+  readRuns,
+  recoveryBoot,
+  recoveryConfig,
+  recoveryEnabled,
+  rollForward,
+  type StartedRun,
+  seedRehearsal,
+  startRun,
+} from "./recovery.ts";
+import {
   legacySetsDetail,
   type MemberUpdate,
   memberWith,
@@ -256,6 +273,7 @@ export class Tenant extends TenantArbiters {
     this.tier = limitsOf(env).defaultTier;
     this.limits = effectiveLimits(limitsOf(env), this.tier, null);
     this.opened = this.ctx.blockConcurrencyWhile(async () => {
+      if (await this.recoveryHolds()) return;
       await migrateDurableObject(this.ctx.storage, TENANT_MIGRATIONS);
       await this.holdDataKey();
       await this.sealPlaintext();
@@ -553,6 +571,84 @@ export class Tenant extends TenantArbiters {
     }
     const saved = meter.saveDue(now);
     if (saved !== null) await this.ctx.storage.put(USAGE_KEY, saved);
+  }
+
+  private recoveryHeld = false;
+
+  private recoveryOn(): boolean {
+    const tenantId = this.ctx.id.name;
+    return tenantId !== undefined && recoveryEnabled(recoveryConfig(this.env.TUMPEL_RECOVERY), tenantId);
+  }
+
+  private async recoveryHolds(): Promise<boolean> {
+    if (!this.recoveryOn()) return false;
+    const boot = await recoveryBoot(this.ctx.storage, this.env.STORE, this.tenantName()).catch((error: unknown) =>
+      this.ctx.abort(`recovery boot failed, restarting into the scheduled bookmark: ${String(error)}`),
+    );
+    if (boot.kind === "RestartIntoSaved")
+      this.ctx.abort(`recovery ${boot.run.runId} exported; restarting into its saved bookmark`);
+    this.recoveryHeld = boot.kind === "HeldAtRestore";
+    return this.recoveryHeld;
+  }
+
+  private async recoveryRefused(): Promise<void> {
+    await this.opened;
+    if (!this.recoveryOn()) throw new Error(`recovery is not enabled for tenant ${this.tenantName()}`);
+  }
+
+  async recoveryPreflight(at: string): Promise<Preflight> {
+    await this.recoveryRefused();
+    return preflight(this.ctx.storage, this.env.STORE, this.tenantName(), at, new Date());
+  }
+
+  async recoveryStatus(): Promise<{ held: boolean; currentBookmark: string; digest: Digest; runs: RunPhase[] }> {
+    await this.recoveryRefused();
+    return {
+      held: this.recoveryHeld,
+      currentBookmark: await this.ctx.storage.getCurrentBookmark(),
+      digest: await digestStorage(this.ctx.storage),
+      runs: await readRuns(this.env.STORE, this.tenantName()),
+    };
+  }
+
+  async recoveryStart(at: string, fault: RecoveryFault): Promise<StartedRun> {
+    await this.recoveryRefused();
+    const started = await this.ctx.blockConcurrencyWhile(() =>
+      startRun(this.ctx.storage, this.env.STORE, this.tenantName(), at, fault, new Date()),
+    );
+    this.restartSoon(`recovery ${started.runId} restarting into ${started.at}`);
+    return started;
+  }
+
+  async recoveryRollForward(runId: string): Promise<StartedRun> {
+    await this.recoveryRefused();
+    const started = await rollForward(this.ctx.storage, this.env.STORE, this.tenantName(), runId);
+    this.restartSoon(`recovery ${runId} rolling forward to its saved bookmark`);
+    return started;
+  }
+
+  async recoveryRehearsalSeed(rows: number): Promise<Record<string, number>> {
+    await this.rehearsalOnly();
+    return seedRehearsal(this.ctx.storage, rows, Date.now());
+  }
+
+  async recoveryRehearsalDrop(): Promise<void> {
+    await this.rehearsalOnly();
+    dropRehearsal(this.ctx.storage);
+  }
+
+  private async rehearsalOnly(): Promise<void> {
+    await this.recoveryRefused();
+    if (!recoveryConfig(this.env.TUMPEL_RECOVERY).rehearsalTenants.includes(this.tenantName())) {
+      throw new Error(`tenant ${this.tenantName()} is not a recovery rehearsal tenant`);
+    }
+  }
+
+  private restartSoon(reason: string): void {
+    void this.ctx.blockConcurrencyWhile(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      this.ctx.abort(reason);
+    });
   }
 
   async handle(request: TenantRequest): Promise<TenantResponse> {

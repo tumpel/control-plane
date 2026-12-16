@@ -273,6 +273,7 @@ export interface Env extends SignerEnv {
   SESSION_ARCHIVE_QUEUE: string;
   TUMPEL_SETTINGS: unknown;
   TUMPEL_LIMITS: unknown;
+  TUMPEL_RECOVERY?: unknown;
   TENANT_READ_RATE: RateLimit;
   TENANT_WRITE_RATE: RateLimit;
   WEBHOOK_RATE: RateLimit;

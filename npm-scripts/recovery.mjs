@@ -1,0 +1,131 @@
+#!/usr/bin/env node
+import { readFileSync } from "node:fs";
+import { parseArgs } from "node:util";
+
+const USAGE = `usage: npm run recovery -- <preflight|run|status|roll-forward|rehearse> --endpoint <origin> --tenant <id> --token-file <path> [--at <iso>] [--run-id <id>] [--fault None|CrashAfterRollback|SkipRollForward] [--rows <n>]
+
+preflight     resolves the bookmark for --at, writes a new probe key under recovery/<tenant>/, reads every table digest; restores nothing
+run           saves the current bookmark to R2, restores --at, exports transcript_pending and transcript_chunks, rolls forward, then waits for the run to finish
+status        reads the tenant's recovery runs, its current bookmark and every table digest
+roll-forward  restores the saved bookmark of the unfinished run --run-id (the abort plan)
+rehearse      on a rehearsal tenant: writes --rows rows, drops the tables, then runs preflight and run with --fault`;
+
+const { positionals, values } = parseArgs({
+  allowPositionals: true,
+  options: {
+    endpoint: { type: "string" },
+    tenant: { type: "string" },
+    "token-file": { type: "string" },
+    at: { type: "string" },
+    "run-id": { type: "string" },
+    fault: { type: "string", default: "None" },
+    rows: { type: "string", default: "25" },
+  },
+});
+const [command] = positionals;
+if (!command || !values.endpoint || !values.tenant || !values["token-file"]) {
+  console.error(USAGE);
+  process.exit(2);
+}
+const token = readFileSync(values["token-file"], "utf8").trim();
+const tenantId = values.tenant;
+const WAIT_ATTEMPTS = 10;
+const WAIT_MS = 3000;
+const REHEARSAL_GAP_MS = 15000;
+
+const call = async (body) => {
+  const response = await fetch(`${values.endpoint}/ops/recovery`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ tenantId, ...body }),
+  });
+  const text = await response.text();
+  return { status: response.status, body: text.length === 0 ? null : JSON.parse(text) };
+};
+
+const show = (label, result) => console.log(JSON.stringify({ step: label, ...result }, null, 2));
+
+const required = (label, result) => {
+  show(label, result);
+  if (result.status !== 200) throw new Error(`${label} answered ${result.status}; read the problem above`);
+  return result.body;
+};
+
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const finished = async (runId) => {
+  for (let attempt = 1; attempt <= WAIT_ATTEMPTS; attempt += 1) {
+    await pause(WAIT_MS);
+    const result = await call({ mode: "Status" });
+    show(`status ${attempt}/${WAIT_ATTEMPTS}`, result);
+    const run =
+      result.status === 200 ? result.body.status.runs.find((each) => each.started.runId === runId) : undefined;
+    if (run?.phase === "Finished") return run;
+  }
+  throw new Error(
+    `run ${runId} did not finish after ${WAIT_ATTEMPTS} status reads; run: npm run recovery -- roll-forward --run-id ${runId} with the same flags`,
+  );
+};
+
+const at = () => {
+  if (!values.at) throw new Error("--at is required, for example --at 2026-11-21T23:50:00.000Z");
+  return new Date(values.at).toISOString();
+};
+
+const runOnce = async (atIso) => {
+  const { started } = required("run", await call({ mode: "Run", at: atIso, fault: values.fault }));
+  const run = await finished(started.runId);
+  console.log(
+    JSON.stringify(
+      {
+        runId: started.runId,
+        identical: run.finished.identical,
+        exported: run.finished.exported,
+        rows: run.exported?.rows ?? null,
+      },
+      null,
+      2,
+    ),
+  );
+  if (!run.finished.identical)
+    throw new Error(`run ${started.runId} ended with a digest that differs from before the run`);
+};
+
+switch (command) {
+  case "preflight":
+    required("preflight", await call({ mode: "Preflight", at: at() }));
+    break;
+  case "status":
+    required("status", await call({ mode: "Status" }));
+    break;
+  case "roll-forward":
+    required("roll-forward", await call({ mode: "RollForward", runId: values["run-id"] }));
+    await pause(WAIT_MS);
+    required("status", await call({ mode: "Status" }));
+    break;
+  case "run":
+    required("preflight", await call({ mode: "Preflight", at: at() }));
+    await runOnce(at());
+    break;
+  case "rehearse": {
+    required("seed", await call({ mode: "RehearsalSeed", rows: Number(values.rows) }));
+    await pause(REHEARSAL_GAP_MS);
+    const restorePoint = new Date().toISOString();
+    console.log(JSON.stringify({ step: "restore point", at: restorePoint }));
+    await pause(REHEARSAL_GAP_MS);
+    required("drop", await call({ mode: "RehearsalDrop" }));
+    required("preflight", await call({ mode: "Preflight", at: restorePoint }));
+    if (values.fault === "SkipRollForward") {
+      const { started } = required("run", await call({ mode: "Run", at: restorePoint, fault: values.fault }));
+      console.log(
+        `held at the restore point; the abort plan is: npm run recovery -- roll-forward --run-id ${started.runId}`,
+      );
+      break;
+    }
+    await runOnce(restorePoint);
+    break;
+  }
+  default:
+    console.error(USAGE);
+    process.exit(2);
+}
