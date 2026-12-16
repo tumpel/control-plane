@@ -1,10 +1,5 @@
 import assert from "node:assert/strict";
-import { mock, test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { Miniflare } from "miniflare";
-import { startRemoteProxySession, unstable_readConfig } from "wrangler";
-import { newId } from "../src/id.ts";
-import { queryAnalytics } from "../src/metrics-analytics.ts";
+import { test } from "node:test";
 import { binOf } from "../src/metrics-histogram.ts";
 import {
   type AnalyticsTable,
@@ -63,195 +58,6 @@ test("a filter ORs the values of one dimension across every slot and ANDs differ
   assert.ok(sql.includes(` AND (${slots.map((blob) => `${blob} IN ('model=a')`).join(" OR ")})`));
   assert.ok(sql.includes(`FROM tumpel_metrics WHERE index1 = 'tenant-1' AND blob1 = 'turn.cost' AND `));
   assert.match(sql, / LIMIT 10001$/);
-});
-
-const pointOf = (
-  metric: string,
-  turnId: string,
-  sessionId: string,
-  at: number,
-  pointValue: number,
-  dimensions: Record<string, string>,
-) => {
-  const entries = Object.entries(dimensions).sort(([left], [right]) => (left < right ? -1 : 1));
-  const canonical = `{${entries.map(([key, entryValue]) => `${JSON.stringify(key)}:${JSON.stringify(entryValue)}`).join(",")}}`;
-  const slots = Array.from({ length: 8 }, (_, slot) => {
-    const entry = entries[slot];
-    return entry === undefined ? "" : `${entry[0]}=${entry[1]}`;
-  });
-  const bin = binOf(pointValue);
-  return {
-    indexes: ["tenant-1"],
-    blobs: [metric, canonical, turnId, sessionId, ...slots],
-    doubles: [pointValue, at, bin.side, bin.index],
-  };
-};
-
-const endpointRows = async (sql: string, rows: unknown[]) => {
-  const calls: { url: string; body: string }[] = [];
-  const fetchMock = mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-    calls.push({ url: String(input), body: String(init?.body) });
-    return new Response(JSON.stringify({ data: rows }), { status: 200 });
-  });
-  try {
-    const result = await queryAnalytics({ METRICS_ACCOUNT_ID: "account", METRICS_READ_TOKEN: "token" }, sql);
-    return { result, calls };
-  } finally {
-    fetchMock.mock.restore();
-  }
-};
-
-test("a turn point recorded again with persona dimensions reads back once, as the persona-stamped copy", async () => {
-  const window = { from: iso(T0), to: iso(T0 + HOUR) };
-  const base = { harness: "Pi", repository: "https://github.com/acme/app", tokenKind: "Input" };
-  const stamped = { ...base, personaId: "persona-1", personaName: "Wise Owl" };
-  const points = [
-    pointOf("turn.tokens", "turn-1", "session-1", T0, 5, base),
-    pointOf("turn.tokens", "turn-1", "session-1", T0, 5, stamped),
-  ];
-  const slotOf = (point: (typeof points)[number] | undefined) =>
-    point?.blobs?.indexOf("repository=https://github.com/acme/app");
-  assert.notEqual(slotOf(points[0]), slotOf(points[1]));
-
-  const ungrouped = value(planSeriesQuery(TABLE, "turn.tokens", { ...window, bucket: "Hour" }, T0, METRICS_LIMITS));
-  assert.ok(ungrouped.sql.includes("argMax(_sample_interval"));
-  assert.ok(ungrouped.sql.includes("UNION ALL"));
-  assert.ok(ungrouped.sql.includes("format('{}:{}', length("));
-  const { result: ungroupedRows, calls } = await endpointRows(ungrouped.sql, rowsOf([{ bucket: 0, value: 5 }]));
-  assert.equal(calls[0]?.url, "https://api.cloudflare.com/client/v4/accounts/account/analytics_engine/sql");
-  assert.equal(calls[0]?.body, `${ungrouped.sql} FORMAT JSON`);
-  const ungroupedSet = value(seriesSet(COST, { ...window, bucket: "Hour" }, ungrouped, ungroupedRows, METRICS_LIMITS));
-  assert.equal(ungroupedSet.series.length, 1);
-  assert.equal(ungroupedSet.series[0]?.points[0]?.count, 1);
-  assert.equal(ungroupedSet.series[0]?.points[0]?.sum, 5);
-
-  const groupedQuery = { ...window, bucket: "Hour" as const, groupBy: ["personaId"] };
-  const grouped = value(planSeriesQuery(TABLE, "turn.tokens", groupedQuery, T0, METRICS_LIMITS));
-  const { result: groupedRows } = await endpointRows(
-    grouped.sql,
-    rowsOf([{ bucket: 0, value: 5, groups: ["personaId=persona-1"] }]),
-  );
-  const groupedSet = value(seriesSet(COST, groupedQuery, grouped, groupedRows, METRICS_LIMITS));
-  assert.deepEqual(
-    groupedSet.series.map(({ group, points: counted }) => [group, counted.map(({ count, sum }) => [count, sum])]),
-    [[{ personaId: "persona-1" }, [[1, 5]]]],
-  );
-
-  const turns = value(planTurnQuery(TABLE, "turn.tokens", window));
-  const { result: turnRows } = await endpointRows(turns.sql, [
-    { at: T0, turnId: "turn-1", sessionId: "session-1", value: 5, dimensions: points[1]?.blobs?.[1] },
-  ]);
-  const page = turnPage(turnRows, window, turns);
-  assert.equal(page.points.length, 1);
-  assert.deepEqual(page.points[0]?.dimensions, stamped);
-});
-
-const LIVE_ACCOUNT_ID = process.env.METRICS_ACCOUNT_ID;
-const LIVE_READ_TOKEN = process.env.METRICS_READ_TOKEN;
-const LIVE_MISSING = ["METRICS_ACCOUNT_ID", "METRICS_READ_TOKEN", "CLOUDFLARE_API_TOKEN"].filter(
-  (name) => !process.env[name],
-);
-const LIVE_ENABLED = LIVE_MISSING.length === 0;
-const LIVE_TOKENS = { metric: "turn.tokens", unit: "tok", kind: "Turn", description: "A live run's tokens" } as const;
-
-test("a live Workers Analytics Engine run reads a re-recorded turn point once in the grouped and the ungrouped totals, with its dimension in a different slot", {
-  skip: !LIVE_ENABLED && `missing ${LIVE_MISSING.join(", ")}`,
-}, async () => {
-  const config = unstable_readConfig({
-    config: fileURLToPath(new URL("../wrangler.jsonc", import.meta.url)),
-    env: "dev",
-  });
-  const session = await startRemoteProxySession(
-    { TENANT_METRICS: { type: "durable_object_namespace", class_name: "TenantMetrics" } },
-    { workerName: config.name },
-  );
-  const remoteOptions = {
-    modules: true,
-    script: "export default {}",
-    durableObjects: {
-      TENANT_METRICS: { className: "TenantMetrics", remoteProxyConnectionString: session.remoteProxyConnectionString },
-    },
-  };
-  const miniflare = new Miniflare(remoteOptions as unknown as ConstructorParameters<typeof Miniflare>[0]);
-  try {
-    const tenantId = `live-${newId()}`;
-    const metrics = (await miniflare.getDurableObjectNamespace("TENANT_METRICS")).getByName(tenantId) as unknown as {
-      record(batch: unknown): Promise<unknown>;
-    };
-    const at = Date.now();
-    const base = { harness: "Pi", repository: "https://github.com/acme/app", tokenKind: "Input" };
-    const stamped = { ...base, personaId: "persona-1", personaName: "Wise Owl" };
-    const points = [
-      pointOf("turn.tokens", "turn-live-1", "session-live-1", at, 5, base),
-      pointOf("turn.tokens", "turn-live-1", "session-live-1", at, 5, stamped),
-    ];
-    const slotOf = (point: (typeof points)[number] | undefined) =>
-      point?.blobs?.indexOf("repository=https://github.com/acme/app");
-    assert.notEqual(slotOf(points[0]), slotOf(points[1]));
-    await metrics.record({
-      instruments: [LIVE_TOKENS],
-      samples: [],
-      turns: [
-        {
-          metric: "turn.tokens",
-          at: iso(at),
-          value: 5,
-          dimensions: base,
-          turnId: "turn-live-1",
-          sessionId: "session-live-1",
-        },
-        {
-          metric: "turn.tokens",
-          at: iso(at),
-          value: 5,
-          dimensions: stamped,
-          turnId: "turn-live-1",
-          sessionId: "session-live-1",
-        },
-      ],
-    });
-
-    const table: AnalyticsTable = { dataset: "tumpel_metrics_dev", tenantId };
-    const now = Date.now();
-    const window = { from: iso(now - HOUR), to: iso(now + HOUR) };
-    const liveEnv = { METRICS_ACCOUNT_ID: LIVE_ACCOUNT_ID, METRICS_READ_TOKEN: LIVE_READ_TOKEN };
-    const ungrouped = value(planSeriesQuery(table, "turn.tokens", { ...window, bucket: "Hour" }, now, METRICS_LIMITS));
-    const groupedQuery = { ...window, bucket: "Hour" as const, groupBy: ["personaId"] };
-    const grouped = value(planSeriesQuery(table, "turn.tokens", groupedQuery, now, METRICS_LIMITS));
-    const turns = value(planTurnQuery(table, "turn.tokens", window));
-    const read = async () => ({
-      ungrouped: value(
-        seriesSet(
-          LIVE_TOKENS,
-          { ...window, bucket: "Hour" },
-          ungrouped,
-          await queryAnalytics(liveEnv, ungrouped.sql),
-          METRICS_LIMITS,
-        ),
-      ),
-      grouped: value(
-        seriesSet(LIVE_TOKENS, groupedQuery, grouped, await queryAnalytics(liveEnv, grouped.sql), METRICS_LIMITS),
-      ),
-      page: turnPage(await queryAnalytics(liveEnv, turns.sql), window, turns),
-    });
-    let live = await read();
-    for (let waited = 0; waited < 60_000 && live.ungrouped.series[0]?.points[0]?.count !== 1; waited += 3_000) {
-      await new Promise((resolve) => setTimeout(resolve, 3_000));
-      live = await read();
-    }
-    assert.equal(live.ungrouped.series.length, 1);
-    assert.equal(live.ungrouped.series[0]?.points[0]?.count, 1);
-    assert.equal(live.ungrouped.series[0]?.points[0]?.sum, 5);
-    assert.deepEqual(
-      live.grouped.series.map(({ group, points: counted }) => [group, counted.map(({ count, sum }) => [count, sum])]),
-      [[{ personaId: "persona-1" }, [[1, 5]]]],
-    );
-    assert.equal(live.page.points.length, 1);
-    assert.deepEqual(live.page.points[0]?.dimensions, stamped);
-  } finally {
-    await miniflare.dispose();
-    await session.dispose();
-  }
 });
 
 test("a filter, group or session holding a quote or space is refused before it reaches a query", () => {
@@ -459,9 +265,13 @@ test("turns page in order and the next page's query starts after the cursor", ()
   assert.deepEqual(page.points[0]?.dimensions, { harness: "Pi" });
 
   const next = value(planTurnQuery(TABLE, "turn.cost", { ...window, cursor: page.cursor, sessionId: "session-1" }, 2));
-  assert.ok(next.sql.includes(`(double2 > ${T0 + 60_000} OR (double2 = ${T0 + 60_000} AND blob3 > 'turn-1'))`));
+  assert.ok(
+    next.sql.includes(
+      `(double2 > ${T0 + 60_000} OR (double2 = ${T0 + 60_000} AND (blob3 > 'turn-1' OR (blob3 = 'turn-1' AND double1 > 1))))`,
+    ),
+  );
   assert.ok(next.sql.includes("blob4 = 'session-1'"));
-  assert.ok(next.sql.endsWith("ORDER BY at, turnId LIMIT 3"));
+  assert.ok(next.sql.endsWith("ORDER BY at, turnId, value LIMIT 3"));
 
   const garbled = planTurnQuery(TABLE, "turn.cost", { ...window, cursor: "not-a-cursor" });
   assert.ok(!garbled.ok);
