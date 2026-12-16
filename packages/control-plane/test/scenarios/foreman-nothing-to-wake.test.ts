@@ -1,22 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { TenantEventSchema, TurnFailureSchema } from "@tumpel/schemas";
-import { type Host, UNMETERED, World } from "./harness/world.ts";
+import { UNMETERED, World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
 import { foremanIdle, statusTrigger, tool } from "./trigger-fixtures.ts";
 
 const HOUR = 60 * 60_000;
-
-const planLimit = async (host: Host, offer: { turnId: string }, reset: number): Promise<void> => {
-  await host.says({
-    type: "TurnFailed",
-    turnId: offer.turnId,
-    reason: "PlanLimitReached",
-    detail: "The five-hour plan limit was reached",
-    failedAt: new Date().toISOString(),
-    resetsAt: new Date(reset).toISOString(),
-  });
-};
 
 test("a subscribed foreman that ends its turn with nothing to wake it gets its SessionIdle event at once", async (t) => {
   const { world, host, foreman } = await foremanIdle(t);
@@ -120,6 +109,36 @@ test("a crew session with its own active subscription does not suppress the wake
   assert.match(offer.prompt, /"event":"SessionIdle"/);
 });
 
+test("a crew session's SessionIdle wakes the subscribed foreman", async (t) => {
+  const { world, host, personaId, foreman } = await foremanIdle(t);
+  await world.subscribe(foreman.session, {
+    prompt: "Continue the work",
+    goal: "Land the work",
+    events: ["SessionIdle"],
+    crewTags: ["crew:x"],
+  });
+  const crew = await startBox(world, host, personaId, "build the change", "Warm", ["crew:x"]);
+  await host.finishes(foreman.offer);
+  await world.settle();
+  assert.equal(host.holds("TurnOffer"), false);
+  await host.finishes(crew.offer);
+  await world.settle();
+  const offer = host.takeOffer();
+  assert.equal(offer.sessionId, foreman.session.sessionId);
+  const events = offer.prompt
+    .split("\n")
+    .filter((line) => line.startsWith("{"))
+    .map((line) => TenantEventSchema.parse(JSON.parse(line)));
+  assert.deepEqual(
+    events.map((event) => event.event),
+    ["SessionIdle"],
+  );
+  const [idle] = events;
+  assert.ok(idle !== undefined && idle.event === "SessionIdle");
+  assert.equal(idle.sessionId, crew.session.sessionId);
+  assert.equal(idle.turnId, crew.offer.turnId);
+});
+
 test("a plan-limit failure of a subscribed foreman still resends the original prompt at the reset", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
@@ -134,7 +153,14 @@ test("a plan-limit failure of a subscribed foreman still resends the original pr
     crewTags: ["crew:x"],
   });
   const reset = Date.now() + HOUR;
-  await planLimit(host, foreman.offer, reset);
+  await host.says({
+    type: "TurnFailed",
+    turnId: foreman.offer.turnId,
+    reason: "PlanLimitReached",
+    detail: "The five-hour plan limit was reached",
+    failedAt: new Date().toISOString(),
+    resetsAt: new Date(reset).toISOString(),
+  });
   await host.answersSnapshot(foreman.session.sessionId);
   await world.settle();
   assert.equal(host.holds("TurnOffer"), false);

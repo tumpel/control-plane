@@ -160,7 +160,7 @@ const eventMatch = (subscription: string, crew: string): string =>
     WHEN 'CapacityAvailable' THEN EXISTS (SELECT 1 FROM subscription_room_signals AS s
       WHERE s.subscription_id = ${subscription} AND s.signal_event_id = e.event_id)
     WHEN 'SessionIdle' THEN EXISTS (SELECT 1 FROM subscription_idle_signals AS s
-      WHERE s.subscription_id = ${subscription} AND s.signal_event_id = e.event_id)
+      WHERE s.subscription_id = ${subscription} AND s.signal_event_id = e.event_id) OR ${crew}
     ELSE ${crew} END`;
 
 const MATCHED_EVENTS = `SELECT e.event_id, e.payload, e.created_at FROM events AS e
@@ -382,9 +382,11 @@ export abstract class TenantSubscriptions extends TenantSessions {
         JOIN subscription_actives AS a ON a.subscription_id = s.subscription_id
         JOIN subscription_events AS se ON se.subscription_id = s.subscription_id AND se.event = 'SessionIdle'
         WHERE s.session_id = ?1 AND ${nothingToWake("s.subscription_id", "?1")}
-          AND NOT EXISTS (SELECT 1 FROM subscription_idle_signals AS w
-            WHERE w.subscription_id = s.subscription_id AND w.wake_turn_id = ?2)
-          AND NOT EXISTS (SELECT 1 FROM turns AS ft WHERE ft.turn_id = ?2 AND ft.state = 'Failed')
+          AND NOT EXISTS (SELECT 1 FROM subscription_idle_wake_turns AS w
+            WHERE w.subscription_id = s.subscription_id AND w.turn_id = ?2)
+          AND NOT EXISTS (SELECT 1 FROM turns AS ft
+            JOIN turn_failures AS ff ON ff.turn_id = ft.turn_id
+            WHERE ft.turn_id = ?2 AND ft.state = 'Failed' AND ff.reason = 'PlanLimitReached')
           AND NOT EXISTS (SELECT 1 FROM turn_resends AS r WHERE r.session_id = ?1)`,
         event.sessionId,
         event.turnId,
@@ -392,14 +394,15 @@ export abstract class TenantSubscriptions extends TenantSessions {
       .toArray();
     for (const { subscription_id: subscriptionId } of waiting) {
       db.run(
-        query`INSERT INTO subscription_idle_signals (subscription_id, signal_event_id, wake_turn_id)
-          VALUES (${subscriptionId}, ${eventId}, NULL)
-          ON CONFLICT (subscription_id) DO UPDATE SET signal_event_id = excluded.signal_event_id, wake_turn_id = NULL`,
+        query`INSERT INTO subscription_idle_signals (subscription_id, signal_event_id)
+          VALUES (${subscriptionId}, ${eventId})
+          ON CONFLICT (subscription_id) DO UPDATE SET signal_event_id = excluded.signal_event_id`,
       );
       const wakeTurnId = this.deliverIfDue(subscriptionId, now);
       if (wakeTurnId !== null)
         db.run(
-          query`UPDATE subscription_idle_signals SET wake_turn_id = ${wakeTurnId} WHERE subscription_id = ${subscriptionId}`,
+          query`INSERT INTO subscription_idle_wake_turns (turn_id, subscription_id)
+            VALUES (${wakeTurnId}, ${subscriptionId}) ON CONFLICT (turn_id) DO NOTHING`,
         );
     }
   }
@@ -539,6 +542,8 @@ export abstract class TenantSubscriptions extends TenantSessions {
       UPDATE subscriptions SET cursor_event_id = ${lastEventId}
       WHERE subscription_id = ${subscriptionId} AND cursor_event_id < ${lastEventId}`);
     db.run(query`DELETE FROM subscription_room_signals
+      WHERE subscription_id = ${subscriptionId} AND signal_event_id <= ${lastEventId}`);
+    db.run(query`DELETE FROM subscription_idle_signals
       WHERE subscription_id = ${subscriptionId} AND signal_event_id <= ${lastEventId}`);
   }
 
@@ -794,6 +799,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     db.run(query`DELETE FROM subscription_room_waits WHERE subscription_id = ${row.subscription_id}`);
     db.run(query`DELETE FROM subscription_room_signals WHERE subscription_id = ${row.subscription_id}`);
     db.run(query`DELETE FROM subscription_idle_signals WHERE subscription_id = ${row.subscription_id}`);
+    db.run(query`DELETE FROM subscription_idle_wake_turns WHERE subscription_id = ${row.subscription_id}`);
     sql.exec("UPDATE subscriptions SET updated_at = ? WHERE subscription_id = ?", now, row.subscription_id);
     sql.exec(
       "INSERT INTO subscription_ends (subscription_id, reason, ended_at) VALUES (?, ?, ?)",

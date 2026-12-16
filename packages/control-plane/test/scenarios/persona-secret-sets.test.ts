@@ -340,6 +340,7 @@ test("a replacement credential file survives a completion carrying the earlier r
     sql.exec("ALTER TABLE turn_resends DROP COLUMN attempts");
     sql.exec("ALTER TABLE rate_limit_wakes DROP COLUMN attempts");
     sql.exec("DROP TABLE subscription_idle_signals");
+    sql.exec("DROP TABLE subscription_idle_wake_turns");
     sql.exec(
       "DELETE FROM __migrations WHERE name IN ('0138_secret_set_revisions', '0139_due_send_attempts', '0140_idle_signals')",
     );

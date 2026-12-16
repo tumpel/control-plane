@@ -1072,7 +1072,15 @@ export const subscriptionIdleSignals = sqliteTable("subscription_idle_signals", 
     .primaryKey()
     .references((): AnySQLiteColumn => subscriptions.subscriptionId, { onDelete: "cascade" }),
   signalEventId: integer("signal_event_id").notNull(),
-  wakeTurnId: text("wake_turn_id"),
+});
+
+export const subscriptionIdleWakeTurns = sqliteTable("subscription_idle_wake_turns", {
+  turnId: text("turn_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => turns.turnId, { onDelete: "cascade" }),
+  subscriptionId: text("subscription_id")
+    .notNull()
+    .references((): AnySQLiteColumn => subscriptions.subscriptionId, { onDelete: "cascade" }),
 });
 
 export const subscriptionRequestedPauses = sqliteTable("subscription_requested_pauses", {
