@@ -25,3 +25,7 @@ jobs:
       - run: npm run check
       - run: npm run dashboard:protocol
       - run: npm test
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          METRICS_ACCOUNT_ID: ${{ secrets.METRICS_ACCOUNT_ID }}
+          METRICS_READ_TOKEN: ${{ secrets.METRICS_READ_TOKEN }}

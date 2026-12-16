@@ -423,10 +423,14 @@ const main = async () => {
           merge.sessionId === event.sessionId,
       );
       if (candidates.length === 0) continue;
-      const merge = candidates.reduce((least, candidate) =>
-        (seenEvents.get(pullKey(candidate)) ?? 0) < (seenEvents.get(pullKey(least)) ?? 0) ? candidate : least,
-      );
-      const key = pullKey(merge);
+      if (candidates.length > 1) {
+        throw new Error(
+          `a ChangeMerged event for ${event.repository} ${event.commitRange} on session ${event.sessionId} matches several pull requests: ${candidates
+            .map((merge) => merge.pullNumber)
+            .join(", ")}`,
+        );
+      }
+      const key = pullKey(candidates[0]);
       seenEvents.set(key, (seenEvents.get(key) ?? 0) + 1);
     }
     for (const merge of matched) {

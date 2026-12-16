@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
 import { mock, test } from "node:test";
+import { Miniflare } from "miniflare";
+import { startRemoteProxySession, unstable_readConfig } from "wrangler";
+import { newId } from "../src/id.ts";
 import { queryAnalytics } from "../src/metrics-analytics.ts";
 import { binOf } from "../src/metrics-histogram.ts";
 import {
@@ -141,6 +145,115 @@ test("a turn point recorded again with persona dimensions reads back once, as th
   assert.equal(page.points.length, 1);
   assert.deepEqual(page.points[0]?.dimensions, stamped);
 });
+
+const LIVE_ACCOUNT_ID = process.env.METRICS_ACCOUNT_ID;
+const LIVE_READ_TOKEN = process.env.METRICS_READ_TOKEN;
+const LIVE_API_TOKEN = process.env.CLOUDFLARE_API_TOKEN;
+const LIVE_ENABLED = [LIVE_ACCOUNT_ID, LIVE_READ_TOKEN, LIVE_API_TOKEN].every((set) => set !== undefined);
+const LIVE_TOKENS = { metric: "turn.tokens", unit: "tok", kind: "Turn", description: "A live run's tokens" } as const;
+
+test(
+  "a live Workers Analytics Engine run reads a re-recorded turn point once in the grouped and the ungrouped totals, with its dimension in a different slot",
+  { skip: !LIVE_ENABLED && "set METRICS_ACCOUNT_ID, METRICS_READ_TOKEN and CLOUDFLARE_API_TOKEN" },
+  async () => {
+    const config = unstable_readConfig({
+      config: fileURLToPath(new URL("../wrangler.jsonc", import.meta.url)),
+      env: "dev",
+    });
+    const session = await startRemoteProxySession(
+      { TENANT_METRICS: { type: "durable_object_namespace", class_name: "TenantMetrics" } },
+      { workerName: config.name },
+    );
+    const miniflare = new Miniflare({
+      modules: true,
+      script: "export default {}",
+      durableObjects: {
+        TENANT_METRICS: { className: "TenantMetrics", remoteProxyConnectionString: session.remoteProxyConnectionString },
+      },
+    });
+    try {
+      const tenantId = `live-${newId()}`;
+      const metrics = (await miniflare.getDurableObjectNamespace("TENANT_METRICS")).getByName(tenantId) as unknown as {
+        record(batch: unknown): Promise<unknown>;
+      };
+      const at = Date.now();
+      const base = { harness: "Pi", repository: "https://github.com/acme/app", tokenKind: "Input" };
+      const stamped = { ...base, personaId: "persona-1", personaName: "Wise Owl" };
+      const points = [
+        pointOf("turn.tokens", "turn-live-1", "session-live-1", at, 5, base),
+        pointOf("turn.tokens", "turn-live-1", "session-live-1", at, 5, stamped),
+      ];
+      const slotOf = (point: (typeof points)[number] | undefined) =>
+        point?.blobs?.indexOf("repository=https://github.com/acme/app");
+      assert.notEqual(slotOf(points[0]), slotOf(points[1]));
+      await metrics.record({
+        instruments: [LIVE_TOKENS],
+        samples: [],
+        turns: [
+          {
+            metric: "turn.tokens",
+            at: iso(at),
+            value: 5,
+            dimensions: base,
+            turnId: "turn-live-1",
+            sessionId: "session-live-1",
+          },
+          {
+            metric: "turn.tokens",
+            at: iso(at),
+            value: 5,
+            dimensions: stamped,
+            turnId: "turn-live-1",
+            sessionId: "session-live-1",
+          },
+        ],
+      });
+
+      const table: AnalyticsTable = { dataset: "tumpel_metrics_dev", tenantId };
+      const now = Date.now();
+      const window = { from: iso(now - HOUR), to: iso(now + HOUR) };
+      const liveEnv = { METRICS_ACCOUNT_ID: LIVE_ACCOUNT_ID, METRICS_READ_TOKEN: LIVE_READ_TOKEN };
+      const ungrouped = value(
+        planSeriesQuery(table, "turn.tokens", { ...window, bucket: "Hour" }, now, METRICS_LIMITS),
+      );
+      const groupedQuery = { ...window, bucket: "Hour" as const, groupBy: ["personaId"] };
+      const grouped = value(planSeriesQuery(table, "turn.tokens", groupedQuery, now, METRICS_LIMITS));
+      const turns = value(planTurnQuery(table, "turn.tokens", window));
+      const read = async () => ({
+        ungrouped: value(
+          seriesSet(
+            LIVE_TOKENS,
+            { ...window, bucket: "Hour" },
+            ungrouped,
+            await queryAnalytics(liveEnv, ungrouped.sql),
+            METRICS_LIMITS,
+          ),
+        ),
+        grouped: value(
+          seriesSet(LIVE_TOKENS, groupedQuery, grouped, await queryAnalytics(liveEnv, grouped.sql), METRICS_LIMITS),
+        ),
+        page: turnPage(await queryAnalytics(liveEnv, turns.sql), window, turns),
+      });
+      let live = await read();
+      for (let waited = 0; waited < 60_000 && live.ungrouped.series[0]?.points[0]?.count !== 1; waited += 3_000) {
+        await new Promise((resolve) => setTimeout(resolve, 3_000));
+        live = await read();
+      }
+      assert.equal(live.ungrouped.series.length, 1);
+      assert.equal(live.ungrouped.series[0]?.points[0]?.count, 1);
+      assert.equal(live.ungrouped.series[0]?.points[0]?.sum, 5);
+      assert.deepEqual(
+        live.grouped.series.map(({ group, points: counted }) => [group, counted.map(({ count, sum }) => [count, sum])]),
+        [[{ personaId: "persona-1" }, [[1, 5]]]],
+      );
+      assert.equal(live.page.points.length, 1);
+      assert.deepEqual(live.page.points[0]?.dimensions, stamped);
+    } finally {
+      await miniflare.dispose();
+      await session.dispose();
+    }
+  },
+);
 
 test("a filter, group or session holding a quote or space is refused before it reaches a query", () => {
   const window = { from: iso(T0), to: iso(T0 + HOUR) };
