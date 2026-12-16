@@ -412,6 +412,8 @@ test("a merged branch that two sessions started from one issue share is refused 
   assert.equal(problem.code, "Conflict");
   assert.ok(problem.detail.includes(first.session.sessionId));
   assert.ok(problem.detail.includes(second.session.sessionId));
+  assert.ok(problem.fix.includes("one session per issue branch"));
+  assert.ok(!problem.fix.toLowerCase().includes("archive"));
   const listed = await world.fetch(
     world.owner,
     "GET",
