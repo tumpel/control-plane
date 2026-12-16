@@ -61,6 +61,8 @@ const quoted = (text: string): string => {
   return `'${text}'`;
 };
 
+const quotedCursorText = (text: string): string => `'${text.replaceAll("\\", "\\\\").replaceAll("'", "\\'")}'`;
+
 interface Offset {
   text: string;
   ms: number;
@@ -219,14 +221,14 @@ const dedupedFrom = (
 ): string => {
   const where = whereOf(table, metric, from, to, filter, turns);
   const dataset = sqlName(table.dataset);
-  const stampedColumns = `argMax(_sample_interval, ${stampedOf}) AS _sample_interval, argMax(blob2, ${stampedOf}) AS blob2, ${slotBlobs
+  const stampedColumns = `if(blob3 = '', sum(_sample_interval), argMax(_sample_interval, ${stampedOf})) AS _sample_interval, argMax(blob2, ${stampedOf}) AS blob2, ${slotBlobs
     .map((blob) => `argMax(${blob}, ${stampedOf}) AS ${blob}`)
     .join(", ")}`;
-  return [
+  return `(${[
     `SELECT blob1, double2, blob3, blob4, double1, double3, double4, ${stampedColumns}`,
     `FROM ${dataset} WHERE ${where}`,
     `GROUP BY ${DEDUP_KEYS.join(", ")}`,
-  ].join(" ");
+  ].join(" ")})`;
 };
 
 export interface CatalogPlan {
@@ -495,21 +497,23 @@ interface TurnCursor {
   at: number;
   turnId: string;
   value: number;
+  dimensions: string;
 }
 
-const encodeCursor = ({ at, turnId, value }: TurnCursor): string =>
-  btoa(JSON.stringify([at, turnId, value]))
+const encodeCursor = ({ at, turnId, value, dimensions }: TurnCursor): string =>
+  btoa(JSON.stringify([at, turnId, value, dimensions]))
     .replaceAll("+", "-")
     .replaceAll("/", "_")
     .replaceAll("=", "");
 
-const isCursorTuple = (value: unknown): value is [number, string, number] =>
+const isCursorTuple = (value: unknown): value is [number, string, number, string] =>
   Array.isArray(value) &&
-  value.length === 3 &&
+  value.length === 4 &&
   Number.isInteger(value[0]) &&
   typeof value[1] === "string" &&
   SAFE_TEXT.test(value[1]) &&
-  typeof value[2] === "number";
+  typeof value[2] === "number" &&
+  typeof value[3] === "string";
 
 const cursorJson = (cursor: string): unknown => {
   try {
@@ -522,8 +526,8 @@ const cursorJson = (cursor: string): unknown => {
 export const decodeCursor = (cursor: string): TurnCursor | undefined => {
   const decoded = cursorJson(cursor);
   if (!isCursorTuple(decoded)) return undefined;
-  const [at, turnId, value] = decoded;
-  return { at, turnId, value };
+  const [at, turnId, value, dimensions] = decoded;
+  return { at, turnId, value, dimensions };
 };
 
 export interface TurnQueryPlan {
@@ -557,10 +561,10 @@ export const planTurnQuery = (
     ...(after === undefined
       ? []
       : [
-          `(double2 > ${after.at} OR (double2 = ${after.at} AND (blob3 > ${quoted(after.turnId)} OR (blob3 = ${quoted(after.turnId)} AND double1 > ${after.value}))))`,
+          `(double2 > ${after.at} OR (double2 = ${after.at} AND (blob3 > ${quoted(after.turnId)} OR (blob3 = ${quoted(after.turnId)} AND (double1 > ${after.value} OR (double1 = ${after.value} AND blob2 > ${quotedCursorText(after.dimensions)}))))))`,
         ]),
   ];
-  const sql = `SELECT double2 AS at, blob3 AS turnId, blob4 AS sessionId, double1 AS value, blob2 AS dimensions FROM ${dedupedFrom(table, metric, from, to, filter.value, true)} WHERE ${conditions.join(" AND ")} ORDER BY at, turnId, value LIMIT ${pageSize + 1}`;
+  const sql = `SELECT double2 AS at, blob3 AS turnId, blob4 AS sessionId, double1 AS value, blob2 AS dimensions FROM ${dedupedFrom(table, metric, from, to, filter.value, true)} WHERE ${conditions.join(" AND ")} ORDER BY at, turnId, value, dimensions LIMIT ${pageSize + 1}`;
   return { ok: true, value: { offset, sql, pageSize } };
 };
 
@@ -583,7 +587,10 @@ export const turnPage = (rows: readonly unknown[], query: MetricTurnQuery, plan:
       value: turn.value,
       dimensions: dimensionsOf(turn.dimensions),
     })),
-    cursor: last === undefined ? (query.cursor ?? "") : encodeCursor({ at: last.at, turnId: last.turnId, value: last.value }),
+    cursor:
+      last === undefined
+        ? (query.cursor ?? "")
+        : encodeCursor({ at: last.at, turnId: last.turnId, value: last.value, dimensions: last.dimensions }),
     finished: rows.length <= plan.pageSize,
   };
 };
