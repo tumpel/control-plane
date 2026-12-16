@@ -245,13 +245,13 @@ test("the catalog lists declared metrics with each dimension's values and series
 test("turns page in order and the next page's query starts after the cursor", () => {
   const window = { from: "2026-11-16T11:00:00+01:00", to: iso(T0 + HOUR) };
   const first = value(planTurnQuery(TABLE, "turn.cost", window, 2));
-  const rows = [0, 1, 2].map((index) => ({
-    at: T0 + index * 60_000,
-    turnId: `turn-${index}`,
-    sessionId: "session-1",
-    value: index,
-    dimensions: '{"harness":"Pi"}',
-  }));
+  const input = '{"harness":"Pi","tokenKind":"Input"}';
+  const output = '{"harness":"Pi","tokenKind":"Output"}';
+  const rows = [
+    { at: T0, turnId: "turn-0", sessionId: "session-1", value: 0, dimensions: input },
+    { at: T0 + 60_000, turnId: "turn-1", sessionId: "session-1", value: 1, dimensions: input },
+    { at: T0 + 60_000, turnId: "turn-1", sessionId: "session-1", value: 1, dimensions: output },
+  ];
 
   const page = turnPage(rows, window, first);
   assert.deepEqual(
@@ -262,16 +262,20 @@ test("turns page in order and the next page's query starts after the cursor", ()
     ],
   );
   assert.equal(page.finished, false);
-  assert.deepEqual(page.points[0]?.dimensions, { harness: "Pi" });
+  assert.deepEqual(page.points[0]?.dimensions, { harness: "Pi", tokenKind: "Input" });
 
   const next = value(planTurnQuery(TABLE, "turn.cost", { ...window, cursor: page.cursor, sessionId: "session-1" }, 2));
   assert.ok(
     next.sql.includes(
-      `(double2 > ${T0 + 60_000} OR (double2 = ${T0 + 60_000} AND (blob3 > 'turn-1' OR (blob3 = 'turn-1' AND double1 > 1))))`,
+      `(double2 > ${T0 + 60_000} OR (double2 = ${T0 + 60_000} AND (blob3 > 'turn-1' OR (blob3 = 'turn-1' AND (double1 > 1 OR (double1 = 1 AND blob2 > '${input}'))))))`,
     ),
   );
   assert.ok(next.sql.includes("blob4 = 'session-1'"));
-  assert.ok(next.sql.endsWith("ORDER BY at, turnId, value LIMIT 3"));
+  assert.ok(next.sql.endsWith("ORDER BY at, turnId, value, dimensions LIMIT 3"));
+
+  const nextPage = turnPage([rows[2] ?? {}], { ...window, cursor: page.cursor, sessionId: "session-1" }, next);
+  assert.equal(nextPage.points.length, 1);
+  assert.deepEqual(nextPage.points[0]?.dimensions, { harness: "Pi", tokenKind: "Output" });
 
   const garbled = planTurnQuery(TABLE, "turn.cost", { ...window, cursor: "not-a-cursor" });
   assert.ok(!garbled.ok);

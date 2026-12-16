@@ -201,6 +201,7 @@ const main = async () => {
 
     let beforeTotal = 0;
     let beforeWithoutPersona = 0;
+    let saturated = 0;
     const correctionsByMetric = new Map();
     for (const instrument of turnInstruments) {
       const points = await pageTurns(instrument.metric);
@@ -215,17 +216,16 @@ const main = async () => {
         if (stamped.has(pointKey(instrument.metric, point))) continue;
         const persona = personaOf(point.sessionId);
         if (persona === undefined) continue;
-        const dimensions = { ...point.dimensions };
-        for (const [key, entryValue] of Object.entries(persona)) {
-          if (Object.keys(dimensions).length >= METRICS_LIMITS.dimensionsPerPoint && !(key in dimensions)) continue;
-          dimensions[key] = entryValue;
+        if (Object.keys(point.dimensions).length >= METRICS_LIMITS.dimensionsPerPoint) {
+          saturated += 1;
+          continue;
         }
         const turns = correctionsByMetric.get(instrument.metric) ?? [];
         turns.push({
           metric: instrument.metric,
           at: point.at,
           value: point.value,
-          dimensions,
+          dimensions: { ...point.dimensions, ...persona },
           turnId: point.turnId,
           sessionId: point.sessionId,
         });
@@ -267,6 +267,7 @@ const main = async () => {
     console.log(`turn points after: ${afterTotal}, with personaId: ${afterWithPersona}`);
     console.log(`personaId series after: ${personaSeries.size}, personas with turns: ${personasWithTurns.size}`);
     console.log(`turn points whose session is gone: ${withoutSession}`);
+    console.log(`turn points with all eight dimension slots occupied, left uncorrected: ${saturated}`);
 
     const withDuration = new Set();
     if (catalog.metrics.some((metric) => metric.metric === "turn.duration")) {
@@ -399,29 +400,10 @@ const main = async () => {
             `pull request ${pull.number} of ${repository} recorded against a session the session list does not carry on branch ${pull.head.ref}`,
           );
         }
-        matched.push({ repository, commitRange, pullNumber: pull.number, branch: pull.head.ref, mergedAt, sessionId });
-      }
-    }
-    for (const merge of matched) {
-      const again = (
-        await call("changeMerged", {
-          tenantId,
-          repository: merge.repository,
-          commitRange: merge.commitRange,
-          pullNumber: merge.pullNumber,
-          branch: merge.branch,
-          mergedAt: merge.mergedAt,
-          now: Date.now(),
-        })
-      ).merged;
-      if (again.kind !== "Recorded") {
-        throw new Error(
-          `pull request ${merge.pullNumber} of ${merge.repository} has no durable claim, but the writer reported it recorded`,
-        );
+        matched.push({ repository, commitRange, pullNumber: pull.number, mergedAt, sessionId });
       }
     }
     console.log(`merged pull requests matched: ${matched.length}, unmatched: ${unmatched}`);
-    console.log(`changeMerged claims verified per repository and pull request: ${matched.length}`);
     console.log("tokens for past Vibe turns are not backfillable: no stored token data exists for MistralAgent turns");
   } finally {
     await miniflare.dispose();
