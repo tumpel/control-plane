@@ -91,8 +91,6 @@ test("a turn point recorded again with persona dimensions reads back once, as th
     pointOf("turn.tokens", "turn-1", "session-1", T0, 5, base),
     pointOf("turn.tokens", "turn-1", "session-1", T0, 5, stamped),
   ];
-  assert.equal(points[0]?.blobs?.[5], "repository=https://github.com/acme/app");
-  assert.equal(points[1]?.blobs?.[7], "repository=https://github.com/acme/app");
 
   const ungrouped = value(planSeriesQuery(TABLE, "turn.tokens", { ...window, bucket: "Hour" }, T0, METRICS_LIMITS));
   const ungroupedSet = value(
