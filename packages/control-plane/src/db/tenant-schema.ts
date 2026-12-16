@@ -29,6 +29,15 @@ export const arbiters = sqliteTable(
   (table) => [unique().on(table.name)],
 );
 
+export const changeMerges = sqliteTable(
+  "change_merges",
+  {
+    repository: text("repository").notNull(),
+    pullNumber: integer("pull_number").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.repository, table.pullNumber] })],
+);
+
 export const claudeSetupWaits = sqliteTable("claude_setup_waits", {
   claudeSetupId: text("claude_setup_id")
     .primaryKey()

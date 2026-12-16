@@ -105,6 +105,7 @@ import {
 import { newId } from "./id.ts";
 import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
+import { CHANGE_MERGED_METRIC, changeMergedPointOf } from "./metrics-store.ts";
 import { PackCleanup } from "./pack-cleanup.ts";
 import { personaFileKey, sha256Hex } from "./persona-files";
 import {
@@ -178,7 +179,7 @@ import { STEER_CONNECTOR_ID, STEER_SETTINGS_PATH, steerSettings } from "./steer.
 import { storageFailed } from "./storage.ts";
 import { clearSupersededFailure, forgetSupervisorUpdates, type SupervisorUpdateMessage } from "./supervisor-updates";
 import { armTenantAlarm } from "./tenant-alarm.ts";
-import type { TenantInput } from "./tenant-api.ts";
+import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { appendEvent, type NewTenantEvent } from "./tenant-events.ts";
 import {
   chunkKey,
@@ -390,6 +391,7 @@ type SessionViewRow = SessionRow & {
 };
 
 type PersonaRow = {
+  name: string;
   boxMemoryMib: number;
   boxDiskMib: number;
   boxRetention: BoxRetention;
@@ -1337,14 +1339,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected personaRow(personaId: string): PersonaRow | null {
     const [row] = this.ctx.storage.sql
       .exec<{
+        name: string;
         box_memory_mib: number;
         box_disk_mib: number;
         box_retention: BoxRetention;
         tumpel_mcp: number;
-      }>("SELECT box_memory_mib, box_disk_mib, box_retention, tumpel_mcp FROM personas WHERE persona_id = ?", personaId)
+      }>(
+        "SELECT name, box_memory_mib, box_disk_mib, box_retention, tumpel_mcp FROM personas WHERE persona_id = ?",
+        personaId,
+      )
       .toArray();
     if (row === undefined) return null;
     return {
+      name: row.name,
       boxMemoryMib: row.box_memory_mib,
       boxDiskMib: row.box_disk_mib,
       boxRetention: row.box_retention,
@@ -3345,6 +3352,69 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return { kind: "Started", started: { session, turn: session.lastTurn } };
   }
 
+  changeMerged(input: TenantInput<"changeMerged">): TenantResult<"changeMerged">["merged"] {
+    const { changeMerges, personas, sessionIssues, sessions } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const merge = and(eq(changeMerges.repository, input.repository), eq(changeMerges.pullNumber, input.pullNumber));
+    const recorded = db.select({ pullNumber: changeMerges.pullNumber }).from(changeMerges).where(merge).get();
+    if (recorded !== undefined) return { kind: "Recorded" };
+    const rows = db
+      .select({
+        sessionId: sessions.sessionId,
+        repository: sessions.repository,
+        personaId: sessions.personaId,
+        personaName: personas.name,
+      })
+      .from(sessionIssues)
+      .innerJoin(sessions, eq(sessions.sessionId, sessionIssues.sessionId))
+      .leftJoin(personas, eq(personas.personaId, sessions.personaId))
+      .where(and(eq(sessions.repository, input.repository), eq(sessionIssues.branch, input.branch)))
+      .orderBy(sessions.createdAt, sessions.sessionId)
+      .all();
+    const [row, ...others] = rows;
+    if (row === undefined) return { kind: "Unmatched" };
+    if (others.length > 0) return { kind: "Ambiguous", sessionIds: rows.map(({ sessionId }) => sessionId) };
+    const personaName = row.personaName;
+    if (personaName === null) {
+      throw new Error(
+        `session ${row.sessionId} merged pull request ${input.pullNumber} on ${row.repository}, but its persona ${row.personaId} no longer exists, so the merge has no persona name to record`,
+      );
+    }
+    const claimed = this.ctx.storage.transactionSync(() => {
+      const inserted = db
+        .insert(changeMerges)
+        .values({ repository: input.repository, pullNumber: input.pullNumber })
+        .onConflictDoNothing()
+        .returning({ pullNumber: changeMerges.pullNumber })
+        .all();
+      if (inserted.length === 0) return false;
+      this.appendEvent(
+        {
+          event: "ChangeMerged",
+          repository: row.repository,
+          commitRange: input.commitRange,
+          sessionId: row.sessionId,
+        },
+        input.now,
+      );
+      return true;
+    });
+    if (!claimed) return { kind: "Recorded" };
+    const point = changeMergedPointOf(input.tenantId, {
+      metric: CHANGE_MERGED_METRIC,
+      at: new Date(input.now).toISOString(),
+      value: 1,
+      dimensions: {
+        personaId: row.personaId,
+        personaName,
+        sessionId: row.sessionId,
+        repository: row.repository,
+      },
+    });
+    this.env.METRICS.writeDataPoint(point);
+    return { kind: "Recorded" };
+  }
+
   private recordIssue(sessionId: string, issue: IssueOfSession | null): void {
     if (issue === null) return;
     this.ctx.storage.sql.exec(
@@ -5134,6 +5204,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       personaFiles,
       tools: [],
       image: guest.image,
+      personaId: session.persona_id,
+      personaName: persona.name,
       ...identity.identity,
     };
   }
