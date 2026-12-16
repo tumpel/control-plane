@@ -121,6 +121,45 @@ test("group-by keys each row by its slot value and folds groups past the cap int
   assert.equal(set.series.at(-1)?.points[0]?.count, 5);
 });
 
+test("a series query grouped by model returns one series per model for each persona metric", () => {
+  const query: MetricSeriesQuery = { from: iso(T0), to: iso(T0 + HOUR), bucket: "Hour", groupBy: ["model"] };
+  const instruments: Instrument[] = [
+    { metric: "turn.tokens", unit: "{token}", kind: "Turn", description: "Tokens of one turn, by tokenKind" },
+    { metric: "turn.duration", unit: "s", kind: "Turn", description: "Wall-clock run time of one turn" },
+    { metric: "change.lines", unit: "{line}", kind: "Turn", description: "Lines added in a turn's pushed commits" },
+    {
+      metric: "change.merged",
+      unit: "{change}",
+      kind: "Sample",
+      description: "A change merged into a session's repository",
+    },
+  ];
+  for (const instrument of instruments) {
+    const planned = value(planSeriesQuery(TABLE, instrument.metric, query, T0, METRICS_LIMITS));
+    if (instrument.metric === "change.merged") assert.ok(planned.sql.includes("blob3 = 'control-plane'"));
+    const set = value(
+      seriesSet(
+        instrument,
+        query,
+        planned,
+        rowsOf([
+          { bucket: 0, value: 10, groups: ["model=opus"] },
+          { bucket: 0, value: 20, groups: ["model=opus"] },
+          { bucket: 0, value: 5, groups: ["model=kimi"] },
+        ]),
+        METRICS_LIMITS,
+      ),
+    );
+    assert.deepEqual(
+      set.series.map(({ group, points }) => ({ group, count: points[0]?.count, sum: points[0]?.sum })),
+      [
+        { group: { model: "opus" }, count: 2, sum: 30 },
+        { group: { model: "kimi" }, count: 1, sum: 5 },
+      ],
+    );
+  }
+});
+
 test("Day buckets start at midnight in the offset of from", () => {
   const query: MetricSeriesQuery = {
     from: "2026-11-15T12:00:00+02:00",

@@ -106,6 +106,7 @@ test("a merged pull request from a session's branch lists one ChangeMerged event
   assert.ok(point?.blobs && point.doubles);
   const slots = point.blobs.slice(4).filter((slot) => slot !== "");
   assert.deepEqual(slots, [
+    "model=opus",
     `personaId=${persona.personaId}`,
     `personaName=${persona.name}`,
     `pull=7`,
