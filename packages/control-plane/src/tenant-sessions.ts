@@ -3364,6 +3364,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         repository: sessions.repository,
         personaId: sessions.personaId,
         personaName: personas.name,
+        model: sessions.model,
       })
       .from(sessionIssues)
       .innerJoin(sessions, eq(sessions.sessionId, sessionIssues.sessionId))
@@ -3390,6 +3391,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         sessionId: row.sessionId,
         repository: row.repository,
         pull: String(input.pullNumber),
+        model: row.model,
       },
     });
     this.env.METRICS.writeDataPoint(point);
