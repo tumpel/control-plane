@@ -249,8 +249,7 @@ test("a live Workers Analytics Engine run reads a re-recorded turn point once in
     await miniflare.dispose();
     await session.dispose();
   }
-},
-);
+});
 
 test("a filter, group or session holding a quote or space is refused before it reaches a query", () => {
   const window = { from: iso(T0), to: iso(T0 + HOUR) };
