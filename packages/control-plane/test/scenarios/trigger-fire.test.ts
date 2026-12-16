@@ -566,10 +566,19 @@ test("a fresh Foreman follows its pull request through checks, review, push and 
 
   await arm("wake-pr-7-merge", "pull_request", pullRequestConditions, pullRequestPrompt);
   await end(push);
+  const landed = "b".repeat(40);
   const merged = await wake(
     "pull_request",
-    { action: "closed", pull_request: { number: 7, head: { sha: "9d0a7b3" }, merged: true } },
-    "pull request 7 was closed at 9d0a7b3 (merged true)",
+    {
+      action: "closed",
+      pull_request: {
+        number: 7,
+        merged: true,
+        head: { sha: landed, ref: "ticket/7-wake", repo: { html_url: "https://github.com/acme/app" } },
+        base: { sha: "a".repeat(40) },
+      },
+    },
+    `pull request 7 was closed at ${landed} (merged true)`,
   );
   const remaining = await tool(world, member, "tumpel_trigger_list", {});
   assert.ok(remaining.ok, remaining.text);

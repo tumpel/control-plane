@@ -10,7 +10,14 @@ import type {
 import { z } from "zod";
 import type { Problem, ProblemStatus } from "./http.ts";
 import { type HistogramBin, histogramOfBins, histogramQuantile } from "./metrics-histogram.ts";
-import { DIMENSION_SLOTS, FIRST_SLOT_BLOB, type MetricsLimits, type MetricsSql } from "./metrics-store.ts";
+import {
+  CHANGE_MERGED_METRIC,
+  CHANGE_MERGED_ORIGIN,
+  DIMENSION_SLOTS,
+  FIRST_SLOT_BLOB,
+  type MetricsLimits,
+  type MetricsSql,
+} from "./metrics-store.ts";
 
 export type MetricWindow = z.infer<typeof MetricWindowSchema>;
 export type MetricSeriesQuery = z.infer<typeof MetricSeriesQuerySchema>;
@@ -157,10 +164,18 @@ const whereOf = (
   from: number,
   to: number,
   filter: DimensionFilter,
+  turns: boolean = false,
 ): string =>
   [
     `index1 = ${quoted(table.tenantId)}`,
-    ...(metric === undefined ? [] : [`blob1 = ${quoted(metric)}`]),
+    ...(metric === undefined
+      ? [`(blob1 <> ${quoted(CHANGE_MERGED_METRIC)} OR blob3 <> ${quoted(CHANGE_MERGED_ORIGIN)})`]
+      : [
+          `blob1 = ${quoted(metric)}`,
+          ...(metric === CHANGE_MERGED_METRIC
+            ? [turns ? `blob3 <> ${quoted(CHANGE_MERGED_ORIGIN)}` : `blob3 = ${quoted(CHANGE_MERGED_ORIGIN)}`]
+            : []),
+        ]),
     `timestamp >= toDateTime(${Math.floor((from - WRITE_SKEW_MS) / 1000)})`,
     `double2 >= ${from}`,
     `double2 < ${to}`,
@@ -504,7 +519,7 @@ export const planTurnQuery = (
   }
   const { from, to, offset } = window.value;
   const conditions = [
-    whereOf(table, metric, from, to, filter.value),
+    whereOf(table, metric, from, to, filter.value, true),
     "blob3 != ''",
     ...(query.sessionId === undefined ? [] : [`blob4 = ${quoted(query.sessionId)}`]),
     ...(after === undefined
