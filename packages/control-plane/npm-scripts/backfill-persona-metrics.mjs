@@ -6,15 +6,13 @@ import { z } from "zod";
 import { API_MEDIA_TYPE, callGitHub, githubRepository, mintInstallationToken } from "../src/github.ts";
 import { appKey, installationOn } from "../src/github-store.ts";
 import { keyStoreOf } from "../src/key-store.ts";
-import { CHANGE_MERGED_INSTRUMENT, CHANGE_MERGED_METRIC, METRICS_LIMITS, metricBatches } from "../src/metrics-store.ts";
+import { METRICS_LIMITS, metricBatches } from "../src/metrics-store.ts";
 
 const STAGES = { dev: "dev", production: "production" };
 const SESSION_PAGE = 50;
 const EVENT_PAGE = 100;
 const GITHUB_PAGE = 100;
-const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
-const EVENT_RETENTION_MS = 7 * DAY_MS;
 const PULLS_READ = { kind: "Exact", permissions: { pull_requests: "read" } };
 const SHA = z.string().regex(/^[0-9a-f]{40}$/);
 const PullSchema = z.object({
@@ -203,6 +201,7 @@ const main = async () => {
 
     let beforeTotal = 0;
     let beforeWithoutPersona = 0;
+    let saturated = 0;
     const correctionsByMetric = new Map();
     for (const instrument of turnInstruments) {
       const points = await pageTurns(instrument.metric);
@@ -217,12 +216,17 @@ const main = async () => {
         if (stamped.has(pointKey(instrument.metric, point))) continue;
         const persona = personaOf(point.sessionId);
         if (persona === undefined) continue;
+        const dimensions = { ...point.dimensions, ...persona };
+        if (Object.keys(dimensions).length > METRICS_LIMITS.dimensionsPerPoint) {
+          saturated += 1;
+          continue;
+        }
         const turns = correctionsByMetric.get(instrument.metric) ?? [];
         turns.push({
           metric: instrument.metric,
           at: point.at,
           value: point.value,
-          dimensions: { ...point.dimensions, ...persona },
+          dimensions,
           turnId: point.turnId,
           sessionId: point.sessionId,
         });
@@ -264,6 +268,7 @@ const main = async () => {
     console.log(`turn points after: ${afterTotal}, with personaId: ${afterWithPersona}`);
     console.log(`personaId series after: ${personaSeries.size}, personas with turns: ${personasWithTurns.size}`);
     console.log(`turn points whose session is gone: ${withoutSession}`);
+    console.log(`turn points with all eight dimension slots occupied, left uncorrected: ${saturated}`);
 
     const withDuration = new Set();
     if (catalog.metrics.some((metric) => metric.metric === "turn.duration")) {
@@ -323,7 +328,7 @@ const main = async () => {
     const app = await appKey(db, keyStoreOf({ SECRETS_KEK: kek }));
     if (app === null) throw new Error("the environment stores no GitHub App key");
     const api = config.vars.GITHUB_API_ORIGIN;
-    const matched = [];
+    let matched = 0;
     let unmatched = 0;
     for (const repository of [...new Set(sessions.map((sessionRow) => sessionRow.repository))]) {
       const target = githubRepository(repository);
@@ -396,91 +401,10 @@ const main = async () => {
             `pull request ${pull.number} of ${repository} recorded against a session the session list does not carry on branch ${pull.head.ref}`,
           );
         }
-        matched.push({ repository, commitRange, pullNumber: pull.number, mergedAt, sessionId });
+        matched += 1;
       }
     }
-    const claimedRows = (await db.prepare("SELECT repository, pull_number FROM change_merges").all()).results;
-    const claimed = new Set(claimedRows.map((row) => `${row.repository} ${row.pull_number}`));
-    for (const merge of matched) {
-      if (!claimed.has(`${merge.repository} ${merge.pullNumber}`)) {
-        throw new Error(
-          `pull request ${merge.pullNumber} of ${merge.repository} has no durable claim, but the writer reported it recorded`,
-        );
-      }
-    }
-    const pullKey = (merge) => `${merge.repository} ${merge.pullNumber}`;
-    const expectedByPull = new Map();
-    for (const merge of matched) {
-      const key = pullKey(merge);
-      expectedByPull.set(key, (expectedByPull.get(key) ?? 0) + 1);
-    }
-    const seenEvents = new Map();
-    for (const event of await listEvents(["ChangeMerged"])) {
-      const candidates = matched.filter(
-        (merge) =>
-          merge.repository === event.repository &&
-          merge.commitRange === event.commitRange &&
-          merge.sessionId === event.sessionId,
-      );
-      if (candidates.length === 0) continue;
-      if (candidates.length > 1) {
-        throw new Error(
-          `a ChangeMerged event for ${event.repository} ${event.commitRange} on session ${event.sessionId} matches several pull requests: ${candidates
-            .map((merge) => merge.pullNumber)
-            .join(", ")}`,
-        );
-      }
-      const key = pullKey(candidates[0]);
-      seenEvents.set(key, (seenEvents.get(key) ?? 0) + 1);
-    }
-    for (const merge of matched) {
-      const expected = expectedByPull.get(pullKey(merge)) ?? 0;
-      const found = seenEvents.get(pullKey(merge)) ?? 0;
-      const pruned = to - merge.mergedAt > EVENT_RETENTION_MS;
-      if (found > expected || (found < expected && !pruned)) {
-        throw new Error(
-          `expected ${expected} ChangeMerged event(s) for ${merge.repository} pull request ${merge.pullNumber}, found ${found}`,
-        );
-      }
-    }
-    for (const merge of matched) {
-      const verifyWindow = { from: iso(merge.mergedAt), to: iso(merge.mergedAt + HOUR_MS) };
-      const filter = [`repository:${merge.repository}`, `pull:${merge.pullNumber}`];
-      const storedSamples = async () => {
-        const series = await unwrapped(
-          await metrics.query(CHANGE_MERGED_METRIC, { ...verifyWindow, bucket: "Hour", filter }),
-          `the change.merged sample of pull request ${merge.pullNumber} of ${merge.repository}`,
-        );
-        return series.series.reduce(
-          (sum, seriesRow) => sum + seriesRow.points.reduce((count, point) => count + point.count, 0),
-          0,
-        );
-      };
-      let stored = await storedSamples();
-      if (stored === 0) {
-        await record({
-          instruments: [CHANGE_MERGED_INSTRUMENT],
-          samples: [
-            {
-              metric: CHANGE_MERGED_METRIC,
-              at: iso(merge.mergedAt),
-              value: 1,
-              dimensions: { repository: merge.repository, pull: String(merge.pullNumber) },
-            },
-          ],
-          turns: [],
-        });
-        stored = await storedSamples();
-      }
-      if (stored !== 1) {
-        throw new Error(
-          `expected one stored change.merged sample for ${merge.repository} pull request ${merge.pullNumber}, found ${stored}`,
-        );
-      }
-    }
-    console.log(`merged pull requests matched: ${matched.length}, unmatched: ${unmatched}`);
-    console.log(`ChangeMerged claims and events verified per repository and pull request: ${matched.length}`);
-    console.log(`change.merged samples verified per matched merge: ${matched.length}`);
+    console.log(`merged pull requests matched: ${matched}, unmatched: ${unmatched}`);
     console.log("tokens for past Vibe turns are not backfillable: no stored token data exists for MistralAgent turns");
   } finally {
     await miniflare.dispose();
