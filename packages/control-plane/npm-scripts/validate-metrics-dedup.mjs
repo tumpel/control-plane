@@ -16,7 +16,9 @@ const value = (outcome) => {
 };
 
 const main = async () => {
-  const missing = ["METRICS_ACCOUNT_ID", "METRICS_READ_TOKEN", "CLOUDFLARE_API_TOKEN"].filter((name) => !process.env[name]);
+  const missing = ["METRICS_ACCOUNT_ID", "METRICS_READ_TOKEN", "CLOUDFLARE_API_TOKEN"].filter(
+    (name) => !process.env[name],
+  );
   if (missing.length > 0) throw new Error(`set ${missing.join(", ")} to run the dev validation`);
   const config = unstable_readConfig({
     config: fileURLToPath(new URL("../wrangler.jsonc", import.meta.url)),
@@ -52,7 +54,10 @@ const main = async () => {
     const table = { dataset: "tumpel_metrics_dev", tenantId };
     const now = Date.now();
     const window = { from: iso(now - HOUR), to: iso(now + HOUR) };
-    const env = { METRICS_ACCOUNT_ID: process.env.METRICS_ACCOUNT_ID, METRICS_READ_TOKEN: process.env.METRICS_READ_TOKEN };
+    const env = {
+      METRICS_ACCOUNT_ID: process.env.METRICS_ACCOUNT_ID,
+      METRICS_READ_TOKEN: process.env.METRICS_READ_TOKEN,
+    };
     const ungrouped = value(planSeriesQuery(table, "turn.tokens", { ...window, bucket: "Hour" }, now, METRICS_LIMITS));
     const groupedQuery = { ...window, bucket: "Hour", groupBy: ["personaId"] };
     const grouped = value(planSeriesQuery(table, "turn.tokens", groupedQuery, now, METRICS_LIMITS));
@@ -60,9 +65,17 @@ const main = async () => {
     const catalog = value(planCatalog(table, window, METRICS_LIMITS));
     const read = async () => ({
       ungrouped: value(
-        seriesSet(instrument, { ...window, bucket: "Hour" }, ungrouped, await queryAnalytics(env, ungrouped.sql), METRICS_LIMITS),
+        seriesSet(
+          instrument,
+          { ...window, bucket: "Hour" },
+          ungrouped,
+          await queryAnalytics(env, ungrouped.sql),
+          METRICS_LIMITS,
+        ),
       ),
-      grouped: value(seriesSet(instrument, groupedQuery, grouped, await queryAnalytics(env, grouped.sql), METRICS_LIMITS)),
+      grouped: value(
+        seriesSet(instrument, groupedQuery, grouped, await queryAnalytics(env, grouped.sql), METRICS_LIMITS),
+      ),
       page: turnPage(await queryAnalytics(env, turns.sql), window, turns),
       catalog: value(readCatalog([instrument], await queryAnalytics(env, catalog.sql), window, METRICS_LIMITS)),
     });
@@ -92,15 +105,24 @@ const main = async () => {
     }
 
     await metrics.record({ instruments: [instrument], samples: [], turns: [pointOf(stamped)] });
-    ({ live, blobs } = await settle((current, seen) => countOf(current) === 1 && seen.has(baseBlob) && seen.has(stampedBlob)));
+    ({ live, blobs } = await settle(
+      (current, seen) => countOf(current) === 1 && seen.has(baseBlob) && seen.has(stampedBlob),
+    ));
     if (!blobs.has(baseBlob) || !blobs.has(stampedBlob)) {
-      throw new Error(`both stored points never became visible on a raw Analytics Engine read: ${JSON.stringify([...blobs])}`);
+      throw new Error(
+        `both stored points never became visible on a raw Analytics Engine read: ${JSON.stringify([...blobs])}`,
+      );
     }
     const [point] = live.ungrouped.series[0]?.points ?? [];
     if (live.ungrouped.series.length !== 1 || point?.count !== 1 || point?.sum !== 5) {
-      throw new Error(`the ungrouped totals did not read the re-recorded point once: ${JSON.stringify(live.ungrouped)}`);
+      throw new Error(
+        `the ungrouped totals did not read the re-recorded point once: ${JSON.stringify(live.ungrouped)}`,
+      );
     }
-    const groupedRows = live.grouped.series.map(({ group, points }) => [group, points.map(({ count, sum }) => [count, sum])]);
+    const groupedRows = live.grouped.series.map(({ group, points }) => [
+      group,
+      points.map(({ count, sum }) => [count, sum]),
+    ]);
     if (JSON.stringify(groupedRows) !== JSON.stringify([[{ personaId: "persona-1" }, [[1, 5]]]])) {
       throw new Error(`the persona-grouped series did not read the stamped copy once: ${JSON.stringify(live.grouped)}`);
     }
@@ -116,7 +138,12 @@ const main = async () => {
       throw new Error(`the catalog did not expose the persona-stamped point once: ${JSON.stringify(live.catalog)}`);
     }
 
-    const boundaryInstrument = { metric: "turn.cost", unit: "uUSD", kind: "Turn", description: "A validation run's cost" };
+    const boundaryInstrument = {
+      metric: "turn.cost",
+      unit: "uUSD",
+      kind: "Turn",
+      description: "A validation run's cost",
+    };
     const boundary = [
       pointOf({ harness: "Pi", tokenKind: "Input" }, "turn.cost", "turn-boundary"),
       pointOf({ harness: "Pi", tokenKind: "Output" }, "turn.cost", "turn-boundary"),
@@ -125,7 +152,9 @@ const main = async () => {
     const boundaryBlobs = boundary.map((point) => `${point.metric}|${canonicalOf(point.dimensions)}`);
     ({ blobs } = await settle((_, seen) => boundaryBlobs.every((blob) => seen.has(blob))));
     if (!boundaryBlobs.every((blob) => blobs.has(blob))) {
-      throw new Error(`the equal-value boundary points never became visible on a raw Analytics Engine read: ${JSON.stringify([...blobs])}`);
+      throw new Error(
+        `the equal-value boundary points never became visible on a raw Analytics Engine read: ${JSON.stringify([...blobs])}`,
+      );
     }
     let boundaryPlan = value(planTurnQuery(table, "turn.cost", window, 1));
     let boundaryPage = turnPage(await queryAnalytics(env, boundaryPlan.sql), window, boundaryPlan);
@@ -141,8 +170,14 @@ const main = async () => {
       JSON.stringify({ harness: "Pi", tokenKind: "Input" }),
       JSON.stringify({ harness: "Pi", tokenKind: "Output" }),
     ];
-    if (!boundaryPage.finished || boundaryPoints.length !== 2 || JSON.stringify(boundaryDimensions) !== JSON.stringify(expectedDimensions)) {
-      throw new Error(`the equal-value page boundary did not page both points through a real read: ${JSON.stringify(boundaryPoints)}`);
+    if (
+      !boundaryPage.finished ||
+      boundaryPoints.length !== 2 ||
+      JSON.stringify(boundaryDimensions) !== JSON.stringify(expectedDimensions)
+    ) {
+      throw new Error(
+        `the equal-value page boundary did not page both points through a real read: ${JSON.stringify(boundaryPoints)}`,
+      );
     }
     console.log(
       "the deployed dev Analytics Engine reads a re-recorded turn point once, as the persona-stamped copy, in the catalog, the ungrouped totals, the persona-grouped series and the turns page, and pages an equal-value boundary through a real cursor read",
