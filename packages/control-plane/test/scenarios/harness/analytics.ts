@@ -88,12 +88,12 @@ const filtersOf = (where: string): Filters => {
   for (const condition of splitTopLevel(where, " AND ")) {
     let match = /^index1 = '(.*)'$/.exec(condition);
     if (match) {
-      filters.tenant = unquote(match[1] ?? "");
+      filters.tenant = match[1] ?? "";
       continue;
     }
     match = /^blob1 = '(.*)'$/.exec(condition);
     if (match) {
-      filters.metric = unquote(match[1] ?? "");
+      filters.metric = match[1] ?? "";
       continue;
     }
     if (condition.startsWith("(blob1 <>")) {
@@ -102,12 +102,12 @@ const filtersOf = (where: string): Filters => {
     }
     match = /^blob3 = '(.*)'$/.exec(condition);
     if (match) {
-      filters.markerEquals = unquote(match[1] ?? "");
+      filters.markerEquals = match[1] ?? "";
       continue;
     }
     match = /^blob3 <> '(.*)'$/.exec(condition);
     if (match) {
-      filters.markerNotEquals = unquote(match[1] ?? "");
+      filters.markerNotEquals = match[1] ?? "";
       continue;
     }
     if (condition.startsWith("timestamp >=")) continue;
@@ -206,11 +206,11 @@ const turnRows = (sql: string, points: readonly AnalyticsPoint[]): Row[] => {
     for (const condition of conditions) {
       if (condition === "blob3 != ''" && row.blob3 === "") return false;
       const session = /^blob4 = '(.*)'$/.exec(condition);
-      if (session && row.blob4 !== unquote(session[1] ?? "")) return false;
+      if (session && row.blob4 !== (session[1] ?? "")) return false;
       const cursor = /^\(double2 > (-?\d+) OR \(double2 = \1 AND blob3 > '(.*)'\)\)$/.exec(condition);
       if (cursor) {
         const at = Number(cursor[1]);
-        const turnId = unquote(cursor[2] ?? "");
+        const turnId = cursor[2] ?? "";
         if (!(Number(row.double2) > at || (Number(row.double2) === at && String(row.blob3) > turnId))) return false;
       }
     }
