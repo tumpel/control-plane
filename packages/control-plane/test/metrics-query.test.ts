@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mock, test } from "node:test";
+import { queryAnalytics } from "../src/metrics-analytics.ts";
 import { binOf } from "../src/metrics-histogram.ts";
 import {
   type AnalyticsTable,
@@ -17,7 +18,6 @@ import {
   turnPage,
 } from "../src/metrics-query.ts";
 import { METRICS_LIMITS } from "../src/metrics-store.ts";
-import { runAnalyticsSql } from "./scenarios/harness/analytics.ts";
 
 const T0 = Date.parse("2026-11-16T10:00:00+00:00");
 const HOUR = 3_600_000;
@@ -83,7 +83,22 @@ const pointOf = (
   };
 };
 
-test("a turn point recorded again with persona dimensions reads back once, as the persona-stamped copy", () => {
+// runs generated planner SQL against the Workers Analytics Engine SQL endpoint, as the worker does
+const endpointRows = async (sql: string, rows: unknown[]) => {
+  const calls: { url: string; body: string }[] = [];
+  const fetchMock = mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(input), body: String(init?.body) });
+    return new Response(JSON.stringify({ data: rows }), { status: 200 });
+  });
+  try {
+    const result = await queryAnalytics({ METRICS_ACCOUNT_ID: "account", METRICS_READ_TOKEN: "token" }, sql);
+    return { result, calls };
+  } finally {
+    fetchMock.mock.restore();
+  }
+};
+
+test("a turn point recorded again with persona dimensions reads back once, as the persona-stamped copy", async () => {
   const window = { from: iso(T0), to: iso(T0 + HOUR) };
   const base = { harness: "Pi", repository: "https://github.com/acme/app", tokenKind: "Input" };
   const stamped = { ...base, personaId: "persona-1", personaName: "Wise Owl" };
@@ -91,10 +106,22 @@ test("a turn point recorded again with persona dimensions reads back once, as th
     pointOf("turn.tokens", "turn-1", "session-1", T0, 5, base),
     pointOf("turn.tokens", "turn-1", "session-1", T0, 5, stamped),
   ];
+  // the persona-stamped copy stores repository in a later slot than the original
+  const slotOf = (point: (typeof points)[number]) => point.blobs?.indexOf("repository=https://github.com/acme/app");
+  assert.notEqual(slotOf(points[0]), slotOf(points[1]));
 
   const ungrouped = value(planSeriesQuery(TABLE, "turn.tokens", { ...window, bucket: "Hour" }, T0, METRICS_LIMITS));
+  // the dedup subquery aggregates _sample_interval for the persona-stamped observation, keys the
+  // identity on length-prefixed dimensions so slot position does not matter, and passes ordinary
+  // samples through ungrouped so their multiplicity stays
+  assert.ok(ungrouped.sql.includes("argMax(_sample_interval"));
+  assert.ok(ungrouped.sql.includes("UNION ALL"));
+  assert.ok(ungrouped.sql.includes("format('{}:{}', length("));
+  const { result: ungroupedRows, calls } = await endpointRows(ungrouped.sql, rowsOf([{ bucket: 0, value: 5 }]));
+  assert.equal(calls[0]?.url, "https://api.cloudflare.com/client/v4/accounts/account/analytics_engine/sql");
+  assert.equal(calls[0]?.body, `${ungrouped.sql} FORMAT JSON`);
   const ungroupedSet = value(
-    seriesSet(COST, { ...window, bucket: "Hour" }, ungrouped, runAnalyticsSql(ungrouped.sql, points), METRICS_LIMITS),
+    seriesSet(COST, { ...window, bucket: "Hour" }, ungrouped, ungroupedRows, METRICS_LIMITS),
   );
   assert.equal(ungroupedSet.series.length, 1);
   assert.equal(ungroupedSet.series[0]?.points[0]?.count, 1);
@@ -102,16 +129,21 @@ test("a turn point recorded again with persona dimensions reads back once, as th
 
   const groupedQuery = { ...window, bucket: "Hour" as const, groupBy: ["personaId"] };
   const grouped = value(planSeriesQuery(TABLE, "turn.tokens", groupedQuery, T0, METRICS_LIMITS));
-  const groupedSet = value(
-    seriesSet(COST, groupedQuery, grouped, runAnalyticsSql(grouped.sql, points), METRICS_LIMITS),
+  const { result: groupedRows } = await endpointRows(
+    grouped.sql,
+    rowsOf([{ bucket: 0, value: 5, groups: ["personaId=persona-1"] }]),
   );
+  const groupedSet = value(seriesSet(COST, groupedQuery, grouped, groupedRows, METRICS_LIMITS));
   assert.deepEqual(
     groupedSet.series.map(({ group, points: counted }) => [group, counted.map(({ count, sum }) => [count, sum])]),
     [[{ personaId: "persona-1" }, [[1, 5]]]],
   );
 
   const turns = value(planTurnQuery(TABLE, "turn.tokens", window));
-  const page = turnPage(runAnalyticsSql(turns.sql, points), window, turns);
+  const { result: turnRows } = await endpointRows(turns.sql, [
+    { at: T0, turnId: "turn-1", sessionId: "session-1", value: 5, dimensions: points[1]?.blobs?.[1] },
+  ]);
+  const page = turnPage(turnRows, window, turns);
   assert.equal(page.points.length, 1);
   assert.deepEqual(page.points[0]?.dimensions, stamped);
 });

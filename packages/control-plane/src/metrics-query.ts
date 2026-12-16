@@ -198,12 +198,12 @@ const sqlName = (dataset: string): string => {
 
 const PERSONA_SLOT_PREFIXES = ["personaId=", "personaName="];
 
-const blankedSlotOf = (blob: string): string =>
-  `if(${PERSONA_SLOT_PREFIXES.map((prefix) => `startsWith(${blob}, ${quoted(prefix)})`).join(" OR ")}, '', ${blob})`;
+const retainedSlotOf = (blob: string): string =>
+  `if(${PERSONA_SLOT_PREFIXES.map((prefix) => `startsWith(${blob}, ${quoted(prefix)})`).join(" OR ")}, '', format('{}:{}', length(${blob}), ${blob}))`;
 
 const stampedOf = `if(${slotBlobs.map((blob) => `startsWith(${blob}, ${quoted("personaId=")})`).join(" OR ")}, 1, 0)`;
 
-const identityOf = `format('${slotBlobs.map(() => "{}").join("")}', ${slotBlobs.map(blankedSlotOf).join(", ")})`;
+const identityOf = `format('${slotBlobs.map(() => "{}").join("")}', ${slotBlobs.map(retainedSlotOf).join(", ")})`;
 
 const DEDUP_KEYS = ["blob1", "double2", "blob3", "blob4", "double1", "double3", "double4", identityOf];
 
@@ -214,14 +214,21 @@ const dedupedFrom = (
   to: number,
   filter: DimensionFilter,
   turns: boolean = false,
-): string =>
-  `(${[
-    `SELECT blob1, double2, blob3, blob4, double1, double3, double4, _sample_interval, argMax(blob2, ${stampedOf}) AS blob2, ${slotBlobs
-      .map((blob) => `argMax(${blob}, ${stampedOf}) AS ${blob}`)
-      .join(", ")}`,
-    `FROM ${sqlName(table.dataset)} WHERE ${whereOf(table, metric, from, to, filter, turns)}`,
+): string => {
+  const where = whereOf(table, metric, from, to, filter, turns);
+  const dataset = sqlName(table.dataset);
+  const origin = `(blob1 = ${quoted(CHANGE_MERGED_METRIC)} AND blob3 = ${quoted(CHANGE_MERGED_ORIGIN)})`;
+  const stampedColumns = `argMax(_sample_interval, ${stampedOf}) AS _sample_interval, argMax(blob2, ${stampedOf}) AS blob2, ${slotBlobs
+    .map((blob) => `argMax(${blob}, ${stampedOf}) AS ${blob}`)
+    .join(", ")}`;
+  const deduped = [
+    `SELECT blob1, double2, blob3, blob4, double1, double3, double4, ${stampedColumns}`,
+    `FROM ${dataset} WHERE ${where} AND (blob3 != '' OR ${origin})`,
     `GROUP BY ${DEDUP_KEYS.join(", ")}`,
-  ].join(" ")})`;
+  ].join(" ");
+  const plain = `SELECT blob1, double2, blob3, blob4, double1, double3, double4, _sample_interval, blob2, ${slotBlobs.join(", ")} FROM ${dataset} WHERE ${where} AND blob3 = '' AND NOT ${origin}`;
+  return `(${deduped} UNION ALL ${plain})`;
+};
 
 export interface CatalogPlan {
   window: Window;

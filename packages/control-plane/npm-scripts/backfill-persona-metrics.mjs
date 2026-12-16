@@ -6,13 +6,15 @@ import { z } from "zod";
 import { API_MEDIA_TYPE, callGitHub, githubRepository, mintInstallationToken } from "../src/github.ts";
 import { appKey, installationOn } from "../src/github-store.ts";
 import { keyStoreOf } from "../src/key-store.ts";
-import { CHANGE_MERGED_METRIC, METRICS_LIMITS, metricBatches } from "../src/metrics-store.ts";
+import { CHANGE_MERGED_INSTRUMENT, CHANGE_MERGED_METRIC, METRICS_LIMITS, metricBatches } from "../src/metrics-store.ts";
 
 const STAGES = { dev: "dev", production: "production" };
 const SESSION_PAGE = 50;
 const EVENT_PAGE = 100;
 const GITHUB_PAGE = 100;
 const DAY_MS = 86_400_000;
+const HOUR_MS = 3_600_000;
+const EVENT_RETENTION_MS = 7 * DAY_MS;
 const PULLS_READ = { kind: "Exact", permissions: { pull_requests: "read" } };
 const SHA = z.string().regex(/^[0-9a-f]{40}$/);
 const PullSchema = z.object({
@@ -141,9 +143,9 @@ const main = async () => {
     const to = Date.now();
     const from = to - METRICS_LIMITS.retentionMs;
     const window = { from: iso(from), to: iso(to) };
-    const verifyFrom = Math.floor((to - 89 * DAY_MS) / DAY_MS) * DAY_MS;
-    const verifyTo = Math.floor(to / DAY_MS) * DAY_MS + DAY_MS;
-    const verifyWindow = { from: iso(verifyFrom), to: iso(verifyTo) };
+    // a bucketed verification query can only start at a bucket boundary inside retention, so the job
+    // includes only merges whose historical timestamp a valid window can still cover
+    const verifiableFrom = Math.ceil((from + HOUR_MS) / HOUR_MS) * HOUR_MS;
 
     const personas = (await call("listPersonas", { tenantId })).personas;
     const personaNameOf = new Map(personas.map((persona) => [persona.personaId, persona.name]));
@@ -355,7 +357,7 @@ const main = async () => {
       for (const pull of merged) {
         if (pull.merged_at === null) continue;
         const mergedAt = Date.parse(pull.merged_at);
-        if (mergedAt < from || mergedAt >= to) continue;
+        if (mergedAt < verifiableFrom || mergedAt >= to) continue;
         const headRepository = pull.head.repo?.html_url.toLowerCase();
         if (headRepository !== repository.toLowerCase()) {
           console.log(
@@ -384,38 +386,67 @@ const main = async () => {
             `pull request ${pull.number} of ${repository} matches several sessions: ${result.sessionIds.join(", ")}`,
           );
         }
-        matched.push({ repository, commitRange, pullNumber: pull.number });
+        matched.push({ repository, commitRange, pullNumber: pull.number, mergedAt });
       }
     }
-    const expectedEvents = new Map();
+    const claimedRows = (await db.prepare("SELECT repository, pull_number FROM change_merges").all()).results;
+    const claimed = new Set(claimedRows.map((row) => `${row.repository} ${row.pull_number}`));
+    for (const merge of matched) {
+      if (!claimed.has(`${merge.repository} ${merge.pullNumber}`)) {
+        throw new Error(
+          `pull request ${merge.pullNumber} of ${merge.repository} has no durable claim, but the writer reported it recorded`,
+        );
+      }
+    }
+    const expectedByRange = new Map();
     for (const merge of matched) {
       const key = `${merge.repository} ${merge.commitRange}`;
-      expectedEvents.set(key, (expectedEvents.get(key) ?? 0) + 1);
+      expectedByRange.set(key, (expectedByRange.get(key) ?? 0) + 1);
     }
     const seenEvents = new Map();
     for (const event of await listEvents(["ChangeMerged"])) {
       const key = `${event.repository} ${event.commitRange}`;
       seenEvents.set(key, (seenEvents.get(key) ?? 0) + 1);
     }
-    for (const [key, expected] of expectedEvents) {
+    for (const [key, expected] of expectedByRange) {
       const found = seenEvents.get(key) ?? 0;
-      if (found !== expected && found !== 0) {
+      const merges = matched.filter((merge) => `${merge.repository} ${merge.commitRange}` === key);
+      const pruned = merges.every((merge) => to - merge.mergedAt > EVENT_RETENTION_MS);
+      if (found > expected || (found < expected && !pruned)) {
         throw new Error(`expected ${expected} ChangeMerged event(s) for ${key}, found ${found}`);
       }
     }
     for (const merge of matched) {
-      const series = await unwrapped(
-        await metrics.query(CHANGE_MERGED_METRIC, {
-          ...verifyWindow,
-          bucket: "Day",
-          filter: [`repository:${merge.repository}`, `pull:${merge.pullNumber}`],
-        }),
-        `the change.merged sample of pull request ${merge.pullNumber} of ${merge.repository}`,
-      );
-      const stored = series.series.reduce(
-        (sum, seriesRow) => sum + seriesRow.points.reduce((count, point) => count + point.count, 0),
-        0,
-      );
+      const verifyWindow = { from: iso(merge.mergedAt), to: iso(merge.mergedAt + HOUR_MS) };
+      const filter = [`repository:${merge.repository}`, `pull:${merge.pullNumber}`];
+      const storedSamples = async () => {
+        const series = await unwrapped(
+          await metrics.query(CHANGE_MERGED_METRIC, { ...verifyWindow, bucket: "Hour", filter }),
+          `the change.merged sample of pull request ${merge.pullNumber} of ${merge.repository}`,
+        );
+        return series.series.reduce(
+          (sum, seriesRow) => sum + seriesRow.points.reduce((count, point) => count + point.count, 0),
+          0,
+        );
+      };
+      let stored = await storedSamples();
+      if (stored === 0) {
+        // a merge claimed by an earlier writer stored its point without the pull dimension and at its
+        // append time; re-record it with the pull dimension and the merge time so it reads back once
+        await record({
+          instruments: [CHANGE_MERGED_INSTRUMENT],
+          samples: [
+            {
+              metric: CHANGE_MERGED_METRIC,
+              at: iso(merge.mergedAt),
+              value: 1,
+              dimensions: { repository: merge.repository, pull: String(merge.pullNumber) },
+            },
+          ],
+          turns: [],
+        });
+        stored = await storedSamples();
+      }
       if (stored !== 1) {
         throw new Error(
           `expected one stored change.merged sample for ${merge.repository} pull request ${merge.pullNumber}, found ${stored}`,
@@ -423,7 +454,7 @@ const main = async () => {
       }
     }
     console.log(`merged pull requests matched: ${matched.length}, unmatched: ${unmatched}`);
-    console.log(`ChangeMerged events for them: ${[...expectedEvents.values()].reduce((sum, count) => sum + count, 0)}`);
+    console.log(`ChangeMerged claims and events verified per repository and pull request: ${matched.length}`);
     console.log(`change.merged samples verified per matched merge: ${matched.length}`);
     console.log("tokens for past Vibe turns are not backfillable: no stored token data exists for MistralAgent turns");
   } finally {

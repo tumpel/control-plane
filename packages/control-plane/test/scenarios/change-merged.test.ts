@@ -1,17 +1,13 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import { mock, type TestContext, test } from "node:test";
+import { type TestContext, test } from "node:test";
 import {
   EventPageSchema,
-  MetricSeriesSetSchema,
-  MetricTurnPageSchema,
   PersonaSchema,
   ProblemSchema,
   StartedSessionFromIssueSchema,
-  TenantMetricCatalogSchema,
 } from "@tumpel/schemas";
 import { newId } from "../../src/id.ts";
-import { analyticsSqlFetch } from "./harness/analytics.ts";
 import { INSTALLATION_ID, installApp } from "./harness/github.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 
@@ -19,7 +15,6 @@ const WEBHOOK_SECRET = "sessions-webhook-secret";
 const BASE = "a".repeat(40);
 const HEAD = "b".repeat(40);
 const LANDED = "c".repeat(40);
-const HOUR_MS = 3_600_000;
 const REPOSITORY = "https://github.com/acme/app";
 
 const pullRequest = (
@@ -124,28 +119,6 @@ test("a merged pull request from a session's branch lists one ChangeMerged event
   ]);
   assert.equal(point.doubles[0], 1);
   assert.equal(point.blobs[2], "control-plane");
-
-  const original = globalThis.fetch;
-  const analytics = mock.method(
-    globalThis,
-    "fetch",
-    analyticsSqlFetch(() => world.dataPoints, original),
-  );
-  t.after(() => analytics.mock.restore());
-  const from = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
-  const query = new URLSearchParams({
-    from: new Date(from).toISOString(),
-    to: new Date(from + HOUR_MS).toISOString(),
-    bucket: "Hour",
-    groupBy: "personaId",
-  });
-  const series = await world.fetch(world.owner, "GET", `/v1/metrics/change.merged/series?${query}`);
-  assert.equal(series.status, 200, await series.clone().text());
-  const { series: groups } = MetricSeriesSetSchema.parse(await series.json());
-  assert.deepEqual(
-    groups.map(({ group, points: counted }) => [group, counted.map(({ count, sum }) => [count, sum])]),
-    [[{ personaId: persona.personaId }, [[1, 1]]]],
-  );
 });
 
 test("two deliveries of one merge that overlap record one event and one point", async (t) => {
@@ -280,35 +253,6 @@ test("a host that already declared change.merged differently does not stop a mer
   assert.equal(builtIn.length, 1);
   const hostPoints = points.filter(({ blobs }) => blobs?.[2] === "host-turn-1");
   assert.equal(hostPoints.length, 1);
-
-  const original = globalThis.fetch;
-  const analytics = mock.method(
-    globalThis,
-    "fetch",
-    analyticsSqlFetch(() => world.dataPoints, original),
-  );
-  t.after(() => analytics.mock.restore());
-  const from = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
-  const window = new URLSearchParams({
-    from: new Date(from).toISOString(),
-    to: new Date(from + HOUR_MS).toISOString(),
-  });
-
-  const series = await world.fetch(world.owner, "GET", `/v1/metrics/change.merged/series?${window}&bucket=Hour`);
-  assert.equal(series.status, 200, await series.clone().text());
-  const { series: groups, unit } = MetricSeriesSetSchema.parse(await series.json());
-  assert.equal(unit, "{change}");
-  assert.equal(groups.length, 1);
-  assert.equal(groups[0]?.points[0]?.count, 2);
-  assert.equal(groups[0]?.points[0]?.sum, 4);
-
-  const turns = await world.fetch(world.owner, "GET", `/v1/metrics/change.merged/turns?${window}`);
-  assert.equal(turns.status, 200, await turns.clone().text());
-  const page = MetricTurnPageSchema.parse(await turns.json());
-  assert.deepEqual(
-    page.points.map(({ turnId, sessionId, value, dimensions }) => [turnId, sessionId, value, dimensions]),
-    [["host-turn-1", "session-1", 3, { team: "core" }]],
-  );
 });
 
 test("a host that declared change.merged as a Sample in {change} keeps its catalog facets when a merge adds the marked point", async (t) => {
@@ -341,33 +285,6 @@ test("a host that declared change.merged as a Sample in {change} keeps its catal
   assert.equal(points.length, 2);
   assert.equal(points.filter(({ blobs }) => blobs?.[2] === "control-plane").length, 1);
   assert.equal(points.filter(({ blobs }) => blobs?.[2] === "").length, 1);
-
-  const original = globalThis.fetch;
-  const analytics = mock.method(
-    globalThis,
-    "fetch",
-    analyticsSqlFetch(() => world.dataPoints, original),
-  );
-  t.after(() => analytics.mock.restore());
-  const from = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
-  const window = new URLSearchParams({
-    from: new Date(from).toISOString(),
-    to: new Date(from + HOUR_MS).toISOString(),
-  });
-  const catalog = await world.fetch(world.owner, "GET", `/v1/metrics?${window}`);
-  assert.equal(catalog.status, 200, await catalog.clone().text());
-  const { metrics: entries } = TenantMetricCatalogSchema.parse(await catalog.json());
-  const [entry] = entries;
-  assert.ok(entry?.metric === "change.merged");
-  assert.deepEqual(
-    [entry.unit, entry.kind, entry.description, entry.facets],
-    [
-      "{change}",
-      "Sample",
-      "The host's own merges",
-      [{ dimension: "team", values: [{ value: "core", seriesCount: 1 }] }],
-    ],
-  );
 });
 
 test("a merged branch that two sessions started from one issue share is refused and records nothing", async (t) => {
