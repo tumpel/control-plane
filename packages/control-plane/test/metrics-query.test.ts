@@ -164,7 +164,6 @@ test("a live Workers Analytics Engine run reads a re-recorded turn point once in
     { workerName: config.name },
   );
   const miniflare = new Miniflare({
-    modules: true,
     script: "export default {}",
     durableObjects: {
       TENANT_METRICS: { className: "TenantMetrics", remoteProxyConnectionString: session.remoteProxyConnectionString },
