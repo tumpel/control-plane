@@ -120,9 +120,7 @@ test("a turn point recorded again with persona dimensions reads back once, as th
   const { result: ungroupedRows, calls } = await endpointRows(ungrouped.sql, rowsOf([{ bucket: 0, value: 5 }]));
   assert.equal(calls[0]?.url, "https://api.cloudflare.com/client/v4/accounts/account/analytics_engine/sql");
   assert.equal(calls[0]?.body, `${ungrouped.sql} FORMAT JSON`);
-  const ungroupedSet = value(
-    seriesSet(COST, { ...window, bucket: "Hour" }, ungrouped, ungroupedRows, METRICS_LIMITS),
-  );
+  const ungroupedSet = value(seriesSet(COST, { ...window, bucket: "Hour" }, ungrouped, ungroupedRows, METRICS_LIMITS));
   assert.equal(ungroupedSet.series.length, 1);
   assert.equal(ungroupedSet.series[0]?.points[0]?.count, 1);
   assert.equal(ungroupedSet.series[0]?.points[0]?.sum, 5);

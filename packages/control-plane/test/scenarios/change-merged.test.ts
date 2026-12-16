@@ -1,12 +1,7 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { type TestContext, test } from "node:test";
-import {
-  EventPageSchema,
-  PersonaSchema,
-  ProblemSchema,
-  StartedSessionFromIssueSchema,
-} from "@tumpel/schemas";
+import { EventPageSchema, PersonaSchema, ProblemSchema, StartedSessionFromIssueSchema } from "@tumpel/schemas";
 import { newId } from "../../src/id.ts";
 import { INSTALLATION_ID, installApp } from "./harness/github.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
