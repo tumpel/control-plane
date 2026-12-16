@@ -1067,6 +1067,14 @@ export const subscriptionEvents = sqliteTable(
   (table) => [primaryKey({ columns: [table.subscriptionId, table.event] })],
 );
 
+export const subscriptionIdleSignals = sqliteTable("subscription_idle_signals", {
+  subscriptionId: text("subscription_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => subscriptions.subscriptionId, { onDelete: "cascade" }),
+  signalEventId: integer("signal_event_id").notNull(),
+  wakeTurnId: text("wake_turn_id"),
+});
+
 export const subscriptionRequestedPauses = sqliteTable("subscription_requested_pauses", {
   subscriptionId: text("subscription_id")
     .primaryKey()

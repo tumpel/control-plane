@@ -143,7 +143,10 @@ const nothingToWake = (subscription: string, session: string): string =>
   `NOT EXISTS (SELECT 1 FROM turns AS t
     WHERE t.state IN ('Offered', 'Running') AND t.session_id != ${session}
       AND NOT EXISTS (SELECT 1 FROM subscription_crew_tags AS c WHERE c.subscription_id = ${subscription}
-        AND NOT EXISTS (SELECT 1 FROM session_tags AS st WHERE st.session_id = t.session_id AND st.tag = c.tag)))
+        AND NOT EXISTS (SELECT 1 FROM session_tags AS st WHERE st.session_id = t.session_id AND st.tag = c.tag))
+      AND NOT EXISTS (SELECT 1 FROM subscriptions AS own
+        JOIN subscription_actives AS oa ON oa.subscription_id = own.subscription_id
+        WHERE own.session_id = t.session_id))
   AND NOT EXISTS (SELECT 1 FROM trigger_session_targets AS tt
     JOIN triggers AS tr ON tr.trigger_id = tt.trigger_id
     WHERE tt.session_id = ${session}
@@ -156,8 +159,8 @@ const eventMatch = (subscription: string, crew: string): string =>
     WHEN 'StartRefused' THEN ${refusalMatch(subscription, "e")}
     WHEN 'CapacityAvailable' THEN EXISTS (SELECT 1 FROM subscription_room_signals AS s
       WHERE s.subscription_id = ${subscription} AND s.signal_event_id = e.event_id)
-    WHEN 'SessionIdle' THEN (es.session_id = (SELECT session_id FROM subscriptions WHERE subscription_id = ${subscription})
-      AND ${nothingToWake(subscription, "es.session_id")}) OR ${crew}
+    WHEN 'SessionIdle' THEN EXISTS (SELECT 1 FROM subscription_idle_signals AS s
+      WHERE s.subscription_id = ${subscription} AND s.signal_event_id = e.event_id)
     ELSE ${crew} END`;
 
 const MATCHED_EVENTS = `SELECT e.event_id, e.payload, e.created_at FROM events AS e
@@ -366,21 +369,39 @@ export abstract class TenantSubscriptions extends TenantSessions {
       for (const row of this.openSubscriptions(event.sessionId)) this.end(row, event.event, now);
     }
     this.matchCrew(event, now);
-    if (event.event === "SessionIdle") this.matchOwnIdle(event.sessionId, now);
+    if (event.event === "SessionIdle") this.matchOwnIdle(eventId, event, now);
     return eventId;
   }
 
-  private matchOwnIdle(sessionId: string, now: number): void {
-    const waiting = this.ctx.storage.sql
+  private matchOwnIdle(eventId: number, event: Extract<NewTenantEvent, { event: "SessionIdle" }>, now: number): void {
+    const sql = this.ctx.storage.sql;
+    const db = durableDb(this.ctx.storage, {});
+    const waiting = sql
       .exec<{ subscription_id: string }>(
         `SELECT s.subscription_id FROM subscriptions AS s
         JOIN subscription_actives AS a ON a.subscription_id = s.subscription_id
         JOIN subscription_events AS se ON se.subscription_id = s.subscription_id AND se.event = 'SessionIdle'
-        WHERE s.session_id = ?1 AND ${nothingToWake("s.subscription_id", "?1")}`,
-        sessionId,
+        WHERE s.session_id = ?1 AND ${nothingToWake("s.subscription_id", "?1")}
+          AND NOT EXISTS (SELECT 1 FROM subscription_idle_signals AS w
+            WHERE w.subscription_id = s.subscription_id AND w.wake_turn_id = ?2)
+          AND NOT EXISTS (SELECT 1 FROM turns AS ft WHERE ft.turn_id = ?2 AND ft.state = 'Failed')
+          AND NOT EXISTS (SELECT 1 FROM turn_resends AS r WHERE r.session_id = ?1)`,
+        event.sessionId,
+        event.turnId,
       )
       .toArray();
-    for (const { subscription_id: subscriptionId } of waiting) this.deliverIfDue(subscriptionId, now);
+    for (const { subscription_id: subscriptionId } of waiting) {
+      db.run(
+        query`INSERT INTO subscription_idle_signals (subscription_id, signal_event_id, wake_turn_id)
+          VALUES (${subscriptionId}, ${eventId}, NULL)
+          ON CONFLICT (subscription_id) DO UPDATE SET signal_event_id = excluded.signal_event_id, wake_turn_id = NULL`,
+      );
+      const wakeTurnId = this.deliverIfDue(subscriptionId, now);
+      if (wakeTurnId !== null)
+        db.run(
+          query`UPDATE subscription_idle_signals SET wake_turn_id = ${wakeTurnId} WHERE subscription_id = ${subscriptionId}`,
+        );
+    }
   }
 
   protected override releaseRoom(hostId: string, code: ReleaseCode): void {
@@ -647,7 +668,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
       .toArray();
   }
 
-  private deliverIfDue(subscriptionId: string, now: number): void {
+  private deliverIfDue(subscriptionId: string, now: number): string | null {
     const sql = this.ctx.storage.sql;
     const [row] = sql
       .exec<{
@@ -668,17 +689,18 @@ export abstract class TenantSubscriptions extends TenantSessions {
         subscriptionId,
       )
       .toArray();
-    if (row === undefined) return;
+    if (row === undefined) return null;
     if (
       row.saved === 0 &&
       sql.exec(`${MATCHED_EVENTS} LIMIT 1`, subscriptionId, row.cursor_event_id).toArray().length === 0
     ) {
-      return;
+      return null;
     }
     if (row.host_id === null) throw new Error(`subscription ${subscriptionId} lost its session while it queued a turn`);
     const turn = this.newTurn(row, row.host_id, row.box_id, { prompt: row.prompt }, now);
     sql.exec("INSERT INTO subscription_turns (turn_id, subscription_id) VALUES (?, ?)", turn.turn_id, subscriptionId);
     this.due?.add(row.session_id);
+    return turn.turn_id;
   }
 
   private cancelDelivery(row: SubscriptionRow, now: number): void {
@@ -771,6 +793,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
       .run();
     db.run(query`DELETE FROM subscription_room_waits WHERE subscription_id = ${row.subscription_id}`);
     db.run(query`DELETE FROM subscription_room_signals WHERE subscription_id = ${row.subscription_id}`);
+    db.run(query`DELETE FROM subscription_idle_signals WHERE subscription_id = ${row.subscription_id}`);
     sql.exec("UPDATE subscriptions SET updated_at = ? WHERE subscription_id = ?", now, row.subscription_id);
     sql.exec(
       "INSERT INTO subscription_ends (subscription_id, reason, ended_at) VALUES (?, ?, ?)",
