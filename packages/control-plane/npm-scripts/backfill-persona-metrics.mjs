@@ -216,7 +216,8 @@ const main = async () => {
         if (stamped.has(pointKey(instrument.metric, point))) continue;
         const persona = personaOf(point.sessionId);
         if (persona === undefined) continue;
-        if (Object.keys(point.dimensions).length >= METRICS_LIMITS.dimensionsPerPoint) {
+        const dimensions = { ...point.dimensions, ...persona };
+        if (Object.keys(dimensions).length > METRICS_LIMITS.dimensionsPerPoint) {
           saturated += 1;
           continue;
         }
@@ -225,7 +226,7 @@ const main = async () => {
           metric: instrument.metric,
           at: point.at,
           value: point.value,
-          dimensions: { ...point.dimensions, ...persona },
+          dimensions,
           turnId: point.turnId,
           sessionId: point.sessionId,
         });
@@ -327,7 +328,7 @@ const main = async () => {
     const app = await appKey(db, keyStoreOf({ SECRETS_KEK: kek }));
     if (app === null) throw new Error("the environment stores no GitHub App key");
     const api = config.vars.GITHUB_API_ORIGIN;
-    const matched = [];
+    let matched = 0;
     let unmatched = 0;
     for (const repository of [...new Set(sessions.map((sessionRow) => sessionRow.repository))]) {
       const target = githubRepository(repository);
@@ -400,10 +401,10 @@ const main = async () => {
             `pull request ${pull.number} of ${repository} recorded against a session the session list does not carry on branch ${pull.head.ref}`,
           );
         }
-        matched.push({ repository, commitRange, pullNumber: pull.number, mergedAt, sessionId });
+        matched += 1;
       }
     }
-    console.log(`merged pull requests matched: ${matched.length}, unmatched: ${unmatched}`);
+    console.log(`merged pull requests matched: ${matched}, unmatched: ${unmatched}`);
     console.log("tokens for past Vibe turns are not backfillable: no stored token data exists for MistralAgent turns");
   } finally {
     await miniflare.dispose();
