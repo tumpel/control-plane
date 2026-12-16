@@ -273,10 +273,6 @@ test("turns page in order and the next page's query starts after the cursor", ()
   assert.ok(next.sql.includes("blob4 = 'session-1'"));
   assert.ok(next.sql.endsWith("ORDER BY at, turnId, value, dimensions LIMIT 3"));
 
-  const nextPage = turnPage([rows[2] ?? {}], { ...window, cursor: page.cursor, sessionId: "session-1" }, next);
-  assert.equal(nextPage.points.length, 1);
-  assert.deepEqual(nextPage.points[0]?.dimensions, { harness: "Pi", tokenKind: "Output" });
-
   const garbled = planTurnQuery(TABLE, "turn.cost", { ...window, cursor: "not-a-cursor" });
   assert.ok(!garbled.ok);
   assert.equal(garbled.problem.code, "InvalidRequest");

@@ -500,11 +500,15 @@ interface TurnCursor {
   dimensions: string;
 }
 
-const encodeCursor = ({ at, turnId, value, dimensions }: TurnCursor): string =>
-  btoa(JSON.stringify([at, turnId, value, dimensions]))
+const encodeCursor = ({ at, turnId, value, dimensions }: TurnCursor): string => {
+  const bytes = new TextEncoder().encode(JSON.stringify([at, turnId, value, dimensions]));
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary)
     .replaceAll("+", "-")
     .replaceAll("/", "_")
     .replaceAll("=", "");
+};
 
 const isCursorTuple = (value: unknown): value is [number, string, number, string] =>
   Array.isArray(value) &&
@@ -517,7 +521,9 @@ const isCursorTuple = (value: unknown): value is [number, string, number, string
 
 const cursorJson = (cursor: string): unknown => {
   try {
-    return JSON.parse(atob(cursor.replaceAll("-", "+").replaceAll("_", "/")));
+    const binary = atob(cursor.replaceAll("-", "+").replaceAll("_", "/"));
+    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    return JSON.parse(new TextDecoder().decode(bytes));
   } catch {
     return undefined;
   }

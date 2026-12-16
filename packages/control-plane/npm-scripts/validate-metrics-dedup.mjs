@@ -77,6 +77,15 @@ const main = async () => {
       }
       return live;
     };
+    const waitRaw = async (sql, want, what) => {
+      let rows = await queryAnalytics(env, sql);
+      for (let waited = 0; waited < 60_000 && Number(rows[0]?.n) !== want; waited += 3_000) {
+        await new Promise((resolve) => setTimeout(resolve, 3_000));
+        rows = await queryAnalytics(env, sql);
+      }
+      if (Number(rows[0]?.n) !== want) throw new Error(`${what}: ${JSON.stringify(rows)}`);
+    };
+    const rawBlobs = `SELECT count(DISTINCT blob2) AS n FROM ${table.dataset} WHERE index1 = '${tenantId}' AND blob1 = 'turn.tokens' AND blob3 = 'turn-validate-1'`;
 
     await metrics.record({ instruments: [instrument], samples: [], turns: [pointOf(base)] });
     let live = await settle((current) => countOf(current) === 1);
@@ -85,9 +94,10 @@ const main = async () => {
     }
 
     await metrics.record({ instruments: [instrument], samples: [], turns: [pointOf(stamped)] });
-    live = await settle((current) => countOf(current) === 1 && seriesCountOf(current) === 2);
-    if (seriesCountOf(live) !== 2) {
-      throw new Error(`both stored points never became visible in the catalog: ${JSON.stringify(live.catalog)}`);
+    await waitRaw(rawBlobs, 2, "both stored points never became visible on the deployed dev Analytics Engine");
+    live = await read();
+    if (seriesCountOf(live) !== 1) {
+      throw new Error(`the catalog did not read the re-recorded point once: ${JSON.stringify(live.catalog)}`);
     }
     const [point] = live.ungrouped.series[0]?.points ?? [];
     if (live.ungrouped.series.length !== 1 || point?.count !== 1 || point?.sum !== 5) {
@@ -100,9 +110,45 @@ const main = async () => {
     if (live.page.points.length !== 1 || JSON.stringify(live.page.points[0]?.dimensions) !== JSON.stringify(stamped)) {
       throw new Error(`the turns page did not read the stamped copy once: ${JSON.stringify(live.page)}`);
     }
+
+    const boundaryModel = { harness: "Pi", model: "a", repository: "https://github.com/acme/app", tokenKind: "Input" };
+    const boundaryPointOf = (dimensions) => ({
+      metric: "turn.tokens",
+      at: iso(at),
+      value: 5,
+      dimensions,
+      turnId: "turn-validate-2",
+      sessionId: "session-validate-2",
+    });
+    await metrics.record({
+      instruments: [instrument],
+      samples: [],
+      turns: [boundaryPointOf(base), boundaryPointOf(boundaryModel)],
+    });
+    const rawBoundary = `SELECT count() AS n FROM ${table.dataset} WHERE index1 = '${tenantId}' AND blob1 = 'turn.tokens' AND blob3 = 'turn-validate-2'`;
+    await waitRaw(rawBoundary, 2, "both equal-value boundary points never became visible on the deployed dev Analytics Engine");
+    const boundaryQuery = { ...window, sessionId: "session-validate-2" };
+    const firstPlan = value(planTurnQuery(table, "turn.tokens", boundaryQuery, 1));
+    const firstPage = turnPage(await queryAnalytics(env, firstPlan.sql), boundaryQuery, firstPlan);
+    if (
+      firstPage.points.length !== 1 ||
+      firstPage.finished ||
+      JSON.stringify(firstPage.points[0]?.dimensions) !== JSON.stringify(boundaryModel)
+    ) {
+      throw new Error(`the first boundary page did not return exactly the smaller dimensions: ${JSON.stringify(firstPage)}`);
+    }
+    const secondQuery = { ...boundaryQuery, cursor: firstPage.cursor };
+    const secondPlan = value(planTurnQuery(table, "turn.tokens", secondQuery, 1));
+    const secondPage = turnPage(await queryAnalytics(env, secondPlan.sql), secondQuery, secondPlan);
+    if (secondPage.points.length !== 1 || JSON.stringify(secondPage.points[0]?.dimensions) !== JSON.stringify(base)) {
+      throw new Error(
+        `the cursor the first page returned did not lead to the other equal-value point: ${JSON.stringify(secondPage)}`,
+      );
+    }
     console.log(
       "the deployed dev Analytics Engine reads a re-recorded turn point once, as the persona-stamped copy, in the ungrouped totals, the persona-grouped series and the turns page",
     );
+    console.log("the equal-value page boundary pages through a real read with the cursor the first page returned");
   } finally {
     await miniflare.dispose();
     await session.dispose();
