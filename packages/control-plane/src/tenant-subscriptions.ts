@@ -371,7 +371,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
   }
 
   private matchOwnIdle(sessionId: string, now: number): void {
-    const due = this.ctx.storage.sql
+    const waiting = this.ctx.storage.sql
       .exec<{ subscription_id: string }>(
         `SELECT s.subscription_id FROM subscriptions AS s
         JOIN subscription_actives AS a ON a.subscription_id = s.subscription_id
@@ -380,7 +380,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
         sessionId,
       )
       .toArray();
-    for (const { subscription_id: subscriptionId } of due) this.deliverIfDue(subscriptionId, now);
+    for (const { subscription_id: subscriptionId } of waiting) this.deliverIfDue(subscriptionId, now);
   }
 
   protected override releaseRoom(hostId: string, code: ReleaseCode): void {
