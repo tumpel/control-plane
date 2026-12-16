@@ -96,13 +96,7 @@ test("a turn point recorded again with persona dimensions reads back once, as th
 
   const ungrouped = value(planSeriesQuery(TABLE, "turn.tokens", { ...window, bucket: "Hour" }, T0, METRICS_LIMITS));
   const ungroupedSet = value(
-    seriesSet(
-      COST,
-      { ...window, bucket: "Hour" },
-      ungrouped,
-      runAnalyticsSql(ungrouped.sql, points),
-      METRICS_LIMITS,
-    ),
+    seriesSet(COST, { ...window, bucket: "Hour" }, ungrouped, runAnalyticsSql(ungrouped.sql, points), METRICS_LIMITS),
   );
   assert.equal(ungroupedSet.series.length, 1);
   assert.equal(ungroupedSet.series[0]?.points[0]?.count, 1);

@@ -54,7 +54,8 @@ const identityOf = (row: Row): string =>
 
 const subqueryOf = (sql: string): { inner: string; outer: string } => {
   const start = sql.indexOf("FROM (SELECT ");
-  if (start < 0) throw new Error(`the harness analytics evaluator reads only planner queries, got: ${sql.slice(0, 120)}`);
+  if (start < 0)
+    throw new Error(`the harness analytics evaluator reads only planner queries, got: ${sql.slice(0, 120)}`);
   let depth = 0;
   let end = -1;
   for (let index = start + 5; index < sql.length; index += 1) {
@@ -162,7 +163,16 @@ const dedupedRows = (sql: string, points: readonly AnalyticsPoint[]): Row[] => {
   });
   const groups = new Map<string, Row[]>();
   for (const row of kept) {
-    const key = [row.blob1, row.double2, row.blob3, row.blob4, row.double1, row.double3, row.double4, identityOf(row)].join("|");
+    const key = [
+      row.blob1,
+      row.double2,
+      row.blob3,
+      row.blob4,
+      row.double1,
+      row.double3,
+      row.double4,
+      identityOf(row),
+    ].join("|");
     const group = groups.get(key) ?? [];
     group.push(row);
     groups.set(key, group);
@@ -183,9 +193,7 @@ const catalogRows = (sql: string, points: readonly AnalyticsPoint[]): Row[] => {
     if (!groups.has(key)) groups.set(key, { metric: String(row.blob1), dimensions: String(row.blob2) });
   }
   return [...groups.values()]
-    .sort((left, right) =>
-      `${left.metric}|${left.dimensions}`.localeCompare(`${right.metric}|${right.dimensions}`),
-    )
+    .sort((left, right) => `${left.metric}|${left.dimensions}`.localeCompare(`${right.metric}|${right.dimensions}`))
     .slice(0, limitOf(sql));
 };
 
@@ -216,7 +224,9 @@ const turnRows = (sql: string, points: readonly AnalyticsPoint[]): Row[] => {
       value: Number(row.double1),
       dimensions: String(row.blob2),
     }))
-    .sort((left, right) => Number(left.at) - Number(right.at) || String(left.turnId).localeCompare(String(right.turnId)))
+    .sort(
+      (left, right) => Number(left.at) - Number(right.at) || String(left.turnId).localeCompare(String(right.turnId)),
+    )
     .slice(0, limitOf(sql));
 };
 
@@ -242,9 +252,19 @@ const seriesRows = (sql: string, points: readonly AnalyticsPoint[]): Row[] => {
   const groups = new Map<string, { row: Row; count: number; total: number; low: number; high: number }>();
   for (const row of rows) {
     const bucketIndex = Math.floor((Number(row.double2) - first) / size);
-    const groupKey = [bucketIndex, ...dimensions.map((dimension) => groupValue(row, dimension)), row.double3, row.double4].join("|");
+    const groupKey = [
+      bucketIndex,
+      ...dimensions.map((dimension) => groupValue(row, dimension)),
+      row.double3,
+      row.double4,
+    ].join("|");
     const group = groups.get(groupKey) ?? {
-      row: { bucket: bucketIndex, ...Object.fromEntries(dimensions.map((dimension, index) => [`g${index}`, groupValue(row, dimension)])), side: Number(row.double3), bin: Number(row.double4) },
+      row: {
+        bucket: bucketIndex,
+        ...Object.fromEntries(dimensions.map((dimension, index) => [`g${index}`, groupValue(row, dimension)])),
+        side: Number(row.double3),
+        bin: Number(row.double4),
+      },
       count: 0,
       total: 0,
       low: Number.POSITIVE_INFINITY,
@@ -261,7 +281,9 @@ const seriesRows = (sql: string, points: readonly AnalyticsPoint[]): Row[] => {
     .sort((left, right) =>
       [left.bucket, ...dimensions.map((_, index) => left[`g${index}`]), left.side, left.bin]
         .join("|")
-        .localeCompare([right.bucket, ...dimensions.map((_, index) => right[`g${index}`]), right.side, right.bin].join("|")),
+        .localeCompare(
+          [right.bucket, ...dimensions.map((_, index) => right[`g${index}`]), right.side, right.bin].join("|"),
+        ),
     )
     .slice(0, limitOf(sql));
 };
@@ -273,10 +295,7 @@ export const runAnalyticsSql = (sql: string, points: readonly AnalyticsPoint[]):
   return seriesRows(query, points);
 };
 
-export const analyticsSqlFetch = (
-  points: () => readonly AnalyticsPoint[],
-  original: typeof fetch,
-): typeof fetch =>
+export const analyticsSqlFetch = (points: () => readonly AnalyticsPoint[], original: typeof fetch): typeof fetch =>
   (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
     if (url.origin !== "https://api.cloudflare.com") return original(input, init);

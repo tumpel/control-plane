@@ -126,7 +126,11 @@ test("a merged pull request from a session's branch lists one ChangeMerged event
   assert.equal(point.blobs[2], "control-plane");
 
   const original = globalThis.fetch;
-  const analytics = mock.method(globalThis, "fetch", analyticsSqlFetch(() => world.dataPoints, original));
+  const analytics = mock.method(
+    globalThis,
+    "fetch",
+    analyticsSqlFetch(() => world.dataPoints, original),
+  );
   t.after(() => analytics.mock.restore());
   const from = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
   const query = new URLSearchParams({
@@ -218,7 +222,11 @@ test("a delivery whose sample write fails before Analytics Engine accepts it is 
 
   assert.equal((await pullRequest(world, { branch: issue.branch, deliveryId })).status, 500);
   assert.equal(mergedPoints().length, 0);
-  const failed = await world.fetch(world.owner, "GET", `/v1/events?afterEventId=${tail.lastEventId}&event=ChangeMerged`);
+  const failed = await world.fetch(
+    world.owner,
+    "GET",
+    `/v1/events?afterEventId=${tail.lastEventId}&event=ChangeMerged`,
+  );
   assert.equal(EventPageSchema.parse(await failed.json()).events.length, 0);
 
   assert.equal((await pullRequest(world, { branch: issue.branch, deliveryId })).status, 204);
@@ -274,7 +282,11 @@ test("a host that already declared change.merged differently does not stop a mer
   assert.equal(hostPoints.length, 1);
 
   const original = globalThis.fetch;
-  const analytics = mock.method(globalThis, "fetch", analyticsSqlFetch(() => world.dataPoints, original));
+  const analytics = mock.method(
+    globalThis,
+    "fetch",
+    analyticsSqlFetch(() => world.dataPoints, original),
+  );
   t.after(() => analytics.mock.restore());
   const from = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
   const window = new URLSearchParams({
@@ -331,7 +343,11 @@ test("a host that declared change.merged as a Sample in {change} keeps its catal
   assert.equal(points.filter(({ blobs }) => blobs?.[2] === "").length, 1);
 
   const original = globalThis.fetch;
-  const analytics = mock.method(globalThis, "fetch", analyticsSqlFetch(() => world.dataPoints, original));
+  const analytics = mock.method(
+    globalThis,
+    "fetch",
+    analyticsSqlFetch(() => world.dataPoints, original),
+  );
   t.after(() => analytics.mock.restore());
   const from = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
   const window = new URLSearchParams({

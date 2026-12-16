@@ -358,7 +358,9 @@ const main = async () => {
         if (mergedAt < from || mergedAt >= to) continue;
         const headRepository = pull.head.repo?.html_url.toLowerCase();
         if (headRepository !== repository.toLowerCase()) {
-          console.log(`skipping pull request ${pull.number} of ${repository}: its head lives in ${headRepository ?? "a deleted fork"}`);
+          console.log(
+            `skipping pull request ${pull.number} of ${repository}: its head lives in ${headRepository ?? "a deleted fork"}`,
+          );
           continue;
         }
         const commitRange = `${pull.base.sha}..${pull.head.sha}`;

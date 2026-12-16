@@ -109,8 +109,6 @@ const setup = (revoked = false, newer: Partial<control.MessageVersions> = {}) =>
       snapshots: [],
       personaFiles: [],
       tools: [],
-      personaId: "persona-1",
-      personaName: "Builder",
       image: {
         kind: "Full",
         imageDigest: "b".repeat(64),
