@@ -203,13 +203,11 @@ const spokenAt = (
     if (message.type === "ClaudeSetupBoxOffer" && message.harness === "Antigravity")
       return { type: "ClaudeSetupBoxDiscard", claudeSetupId: message.claudeSetupId, boxId: message.boxId };
   }
-  if (message.type === "TurnOffer" && protocolVersion < TOOLS_CHANNEL_PROTOCOL) {
-    const { tools: _unspoken, personaId: _persona, personaName: _name, ...offer } = message;
-    return offer;
-  }
   if (message.type === "TurnOffer" && protocolVersion < PERSONA_CHANNEL_PROTOCOL) {
     const { personaId: _persona, personaName: _name, ...offer } = message;
-    return offer;
+    if (protocolVersion >= TOOLS_CHANNEL_PROTOCOL) return offer;
+    const { tools: _unspoken, ...beforeTools } = offer;
+    return beforeTools;
   }
   return message.type === "ClaudeSetupBoxOffer" &&
     message.boxMemoryMib !== undefined &&
