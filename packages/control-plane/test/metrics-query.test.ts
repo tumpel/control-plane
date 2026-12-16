@@ -105,7 +105,7 @@ test("a turn point recorded again with persona dimensions reads back once, as th
     pointOf("turn.tokens", "turn-1", "session-1", T0, 5, base),
     pointOf("turn.tokens", "turn-1", "session-1", T0, 5, stamped),
   ];
-  const slotOf = (point: (typeof points)[number]) => point.blobs?.indexOf("repository=https://github.com/acme/app");
+  const slotOf = (point: (typeof points)[number] | undefined) => point?.blobs?.indexOf("repository=https://github.com/acme/app");
   assert.notEqual(slotOf(points[0]), slotOf(points[1]));
 
   const ungrouped = value(planSeriesQuery(TABLE, "turn.tokens", { ...window, bucket: "Hour" }, T0, METRICS_LIMITS));
