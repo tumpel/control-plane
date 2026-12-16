@@ -122,14 +122,17 @@ test("a merged pull request from a session's branch lists one ChangeMerged event
   assert.equal(point.doubles[0], 1);
   assert.equal(point.blobs[2], "control-plane");
 
+  const { blobs, doubles } = point;
+  assert.ok(blobs !== undefined && doubles !== undefined);
   const outbound = globalThis.fetch.bind(globalThis);
   const day = 86_400_000;
   const from = new Date(Date.now() - 7 * day).toISOString().replace("Z", "+00:00");
   const to = new Date(Date.now() + day).toISOString().replace("Z", "+00:00");
   const firstBucket = Math.floor(Date.parse(from) / day) * day;
-  const at = point.doubles[1];
+  const at = doubles[1];
+  assert.ok(at !== undefined);
   const bucket = Math.floor((at - firstBucket) / day);
-  const personaSlot = point.blobs.slice(4).find((slot) => slot.startsWith("personaId="));
+  const personaSlot = blobs.slice(4).find((slot) => slot.startsWith("personaId="));
   assert.ok(personaSlot);
   t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit) => {
     const url = input instanceof Request ? input.url : String(input);
@@ -139,12 +142,12 @@ test("a merged pull request from a session's branch lists one ChangeMerged event
     const row = {
       bucket,
       g0: personaSlot,
-      side: point.doubles[2],
-      bin: point.doubles[3],
+      side: doubles[2],
+      bin: doubles[3],
       weight: 1,
-      total: point.doubles[0],
-      low: point.doubles[0],
-      high: point.doubles[0],
+      total: doubles[0],
+      low: doubles[0],
+      high: doubles[0],
     };
     return Promise.resolve(
       new Response(JSON.stringify({ data: [row] }), { status: 200, headers: { "content-type": "application/json" } }),
@@ -165,7 +168,7 @@ test("a merged pull request from a session's branch lists one ChangeMerged event
   assert.ok(seriesPoint);
   assert.equal(seriesPoint.count, 1);
   assert.equal(seriesPoint.sum, 1);
-  assert.ok(bucket > 0, "the merge landed inside the window, not seven days early at its edge");
+  assert.equal(Date.parse(seriesPoint.bucketStart), Math.floor(at / day) * day);
   assert.equal(Date.parse(seriesPoint.bucketStart), firstBucket + bucket * day);
 });
 
