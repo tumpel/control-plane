@@ -157,6 +157,12 @@ const main = async () => {
       after = page[page.length - 1].sessionId;
     }
     const sessionOf = new Map(sessions.map((sessionRow) => [sessionRow.sessionId, sessionRow]));
+    const sessionIdByBranch = new Map();
+    for (const sessionRow of sessions) {
+      if (sessionRow.origin.kind === "Issue") {
+        sessionIdByBranch.set(`${sessionRow.repository} ${sessionRow.origin.branch}`, sessionRow.sessionId);
+      }
+    }
     let withoutSession = 0;
     const personaOf = (sessionId) => {
       const sessionRow = sessionOf.get(sessionId);
@@ -384,7 +390,13 @@ const main = async () => {
             `pull request ${pull.number} of ${repository} matches several sessions: ${result.sessionIds.join(", ")}`,
           );
         }
-        matched.push({ repository, commitRange, pullNumber: pull.number, mergedAt });
+        const sessionId = sessionIdByBranch.get(`${repository} ${pull.head.ref}`);
+        if (sessionId === undefined) {
+          throw new Error(
+            `pull request ${pull.number} of ${repository} recorded against a session the session list does not carry on branch ${pull.head.ref}`,
+          );
+        }
+        matched.push({ repository, commitRange, pullNumber: pull.number, mergedAt, sessionId });
       }
     }
     const claimedRows = (await db.prepare("SELECT repository, pull_number FROM change_merges").all()).results;
@@ -396,22 +408,35 @@ const main = async () => {
         );
       }
     }
-    const expectedByRange = new Map();
+    const pullKey = (merge) => `${merge.repository} ${merge.pullNumber}`;
+    const expectedByPull = new Map();
     for (const merge of matched) {
-      const key = `${merge.repository} ${merge.commitRange}`;
-      expectedByRange.set(key, (expectedByRange.get(key) ?? 0) + 1);
+      const key = pullKey(merge);
+      expectedByPull.set(key, (expectedByPull.get(key) ?? 0) + 1);
     }
     const seenEvents = new Map();
     for (const event of await listEvents(["ChangeMerged"])) {
-      const key = `${event.repository} ${event.commitRange}`;
+      const candidates = matched.filter(
+        (merge) =>
+          merge.repository === event.repository &&
+          merge.commitRange === event.commitRange &&
+          merge.sessionId === event.sessionId,
+      );
+      if (candidates.length === 0) continue;
+      const merge = candidates.reduce((least, candidate) =>
+        (seenEvents.get(pullKey(candidate)) ?? 0) < (seenEvents.get(pullKey(least)) ?? 0) ? candidate : least,
+      );
+      const key = pullKey(merge);
       seenEvents.set(key, (seenEvents.get(key) ?? 0) + 1);
     }
-    for (const [key, expected] of expectedByRange) {
-      const found = seenEvents.get(key) ?? 0;
-      const merges = matched.filter((merge) => `${merge.repository} ${merge.commitRange}` === key);
-      const pruned = merges.every((merge) => to - merge.mergedAt > EVENT_RETENTION_MS);
+    for (const merge of matched) {
+      const expected = expectedByPull.get(pullKey(merge)) ?? 0;
+      const found = seenEvents.get(pullKey(merge)) ?? 0;
+      const pruned = to - merge.mergedAt > EVENT_RETENTION_MS;
       if (found > expected || (found < expected && !pruned)) {
-        throw new Error(`expected ${expected} ChangeMerged event(s) for ${key}, found ${found}`);
+        throw new Error(
+          `expected ${expected} ChangeMerged event(s) for ${merge.repository} pull request ${merge.pullNumber}, found ${found}`,
+        );
       }
     }
     for (const merge of matched) {
