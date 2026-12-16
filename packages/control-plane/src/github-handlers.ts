@@ -874,7 +874,7 @@ const handleTriggerEvent = async (
       fix: "Send pull_request events as GitHub does, with the head ref and the head and base SHAs",
     });
   }
-  const { number: pullNumber, head, base } = merged.data.pull_request;
+  const { number: pullNumber, head, base, merged_at } = merged.data.pull_request;
   const target = repository.toLowerCase();
   if (head.repo?.html_url.toLowerCase() !== target) return noContent;
   const { merged: recorded } = await tenantApi(env.TENANT, tenantId).call("changeMerged", {
@@ -883,6 +883,7 @@ const handleTriggerEvent = async (
     pullNumber,
     branch: head.ref,
     commitRange: `${base.sha}..${head.sha}`,
+    mergedAt: Date.parse(merged_at),
     now: Date.now(),
   });
   if (recorded.kind !== "Ambiguous") return noContent;

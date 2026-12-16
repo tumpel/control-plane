@@ -172,9 +172,7 @@ const whereOf = (
       ? [`(blob1 <> ${quoted(CHANGE_MERGED_METRIC)} OR blob3 <> ${quoted(CHANGE_MERGED_ORIGIN)})`]
       : [
           `blob1 = ${quoted(metric)}`,
-          ...(metric === CHANGE_MERGED_METRIC
-            ? [turns ? `blob3 <> ${quoted(CHANGE_MERGED_ORIGIN)}` : `blob3 = ${quoted(CHANGE_MERGED_ORIGIN)}`]
-            : []),
+          ...(metric === CHANGE_MERGED_METRIC && turns ? [`blob3 <> ${quoted(CHANGE_MERGED_ORIGIN)}`] : []),
         ]),
     `timestamp >= toDateTime(${Math.floor((from - WRITE_SKEW_MS) / 1000)})`,
     `double2 >= ${from}`,
@@ -198,6 +196,40 @@ const sqlName = (dataset: string): string => {
   return dataset;
 };
 
+const PERSONA_SLOT_PREFIXES = ["personaId=", "personaName="];
+
+const retainedSlotOf = (blob: string): string =>
+  `if(${PERSONA_SLOT_PREFIXES.map((prefix) => `startsWith(${blob}, ${quoted(prefix)})`).join(" OR ")}, '', format('{}:{}', length(${blob}), ${blob}))`;
+
+const stampedOf = `if(${slotBlobs.map((blob) => `startsWith(${blob}, ${quoted("personaId=")})`).join(" OR ")}, 1, 0)`;
+
+const identityOf = `format('${slotBlobs.map(() => "{}").join("")}', ${slotBlobs.map(retainedSlotOf).join(", ")})`;
+
+const DEDUP_KEYS = ["blob1", "double2", "blob3", "blob4", "double1", "double3", "double4", identityOf];
+
+const dedupedFrom = (
+  table: AnalyticsTable,
+  metric: string | undefined,
+  from: number,
+  to: number,
+  filter: DimensionFilter,
+  turns: boolean = false,
+): string => {
+  const where = whereOf(table, metric, from, to, filter, turns);
+  const dataset = sqlName(table.dataset);
+  const origin = `(blob1 = ${quoted(CHANGE_MERGED_METRIC)} AND blob3 = ${quoted(CHANGE_MERGED_ORIGIN)})`;
+  const stampedColumns = `argMax(_sample_interval, ${stampedOf}) AS _sample_interval, argMax(blob2, ${stampedOf}) AS blob2, ${slotBlobs
+    .map((blob) => `argMax(${blob}, ${stampedOf}) AS ${blob}`)
+    .join(", ")}`;
+  const deduped = [
+    `SELECT blob1, double2, blob3, blob4, double1, double3, double4, ${stampedColumns}`,
+    `FROM ${dataset} WHERE ${where} AND (blob3 != '' OR ${origin})`,
+    `GROUP BY ${DEDUP_KEYS.join(", ")}`,
+  ].join(" ");
+  const plain = `SELECT blob1, double2, blob3, blob4, double1, double3, double4, _sample_interval, blob2, ${slotBlobs.join(", ")} FROM ${dataset} WHERE ${where} AND blob3 = '' AND NOT ${origin}`;
+  return `(${deduped} UNION ALL ${plain})`;
+};
+
 export interface CatalogPlan {
   window: Window;
   filter: DimensionFilter;
@@ -214,7 +246,7 @@ export const planCatalog = (
   const filter = parseFilter(query.filter);
   if (!filter.ok) return filter;
   const { from, to } = window.value;
-  const sql = `SELECT blob1 AS metric, blob2 AS dimensions FROM ${sqlName(table.dataset)} WHERE ${whereOf(table, undefined, from, to, filter.value)} GROUP BY metric, dimensions ORDER BY metric, dimensions LIMIT ${limits.rowsPerQuery + 1}`;
+  const sql = `SELECT blob1 AS metric, blob2 AS dimensions FROM ${dedupedFrom(table, undefined, from, to, filter.value)} GROUP BY metric, dimensions ORDER BY metric, dimensions LIMIT ${limits.rowsPerQuery + 1}`;
   return { ok: true, value: { window: window.value, filter: filter.value, sql } };
 };
 
@@ -334,7 +366,7 @@ export const planSeriesQuery = (
     "min(double1) AS low",
     "max(double1) AS high",
   ].join(", ");
-  const sql = `SELECT ${columns} FROM ${sqlName(table.dataset)} WHERE ${whereOf(table, metric, first, to, filter.value)} GROUP BY ${keys} ORDER BY ${keys} LIMIT ${limits.rowsPerQuery + 1}`;
+  const sql = `SELECT ${columns} FROM ${dedupedFrom(table, metric, first, to, filter.value)} GROUP BY ${keys} ORDER BY ${keys} LIMIT ${limits.rowsPerQuery + 1}`;
   return { ok: true, value: { plan: plan.value, groupBy, sql } };
 };
 
@@ -519,14 +551,13 @@ export const planTurnQuery = (
   }
   const { from, to, offset } = window.value;
   const conditions = [
-    whereOf(table, metric, from, to, filter.value, true),
     "blob3 != ''",
     ...(query.sessionId === undefined ? [] : [`blob4 = ${quoted(query.sessionId)}`]),
     ...(after === undefined
       ? []
       : [`(double2 > ${after.at} OR (double2 = ${after.at} AND blob3 > ${quoted(after.turnId)}))`]),
   ];
-  const sql = `SELECT double2 AS at, blob3 AS turnId, blob4 AS sessionId, double1 AS value, blob2 AS dimensions FROM ${sqlName(table.dataset)} WHERE ${conditions.join(" AND ")} ORDER BY at, turnId LIMIT ${pageSize + 1}`;
+  const sql = `SELECT double2 AS at, blob3 AS turnId, blob4 AS sessionId, double1 AS value, blob2 AS dimensions FROM ${dedupedFrom(table, metric, from, to, filter.value, true)} WHERE ${conditions.join(" AND ")} ORDER BY at, turnId LIMIT ${pageSize + 1}`;
   return { ok: true, value: { offset, sql, pageSize } };
 };
 

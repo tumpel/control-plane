@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BoxMemoryLimit, ChannelProtocol, SessionSchema, TurnSchema } from "@tumpel/schemas";
 import { z } from "zod";
+import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
 import { request } from "./harness/server.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { type Host, TENANT_ID, World } from "./harness/world.ts";
@@ -44,7 +45,7 @@ test("BoxSuspended records the retained disk, BoxGone stops the session, and tim
   const world = await World.open();
   t.after(() => world.close());
   const host = await currentHost(world);
-  assert.equal(host.welcomedVersion(), 52);
+  assert.equal(host.welcomedVersion(), CHANNEL_PROTOCOL_NEWEST);
   const { sessionId, boxId } = await idle(world, host, "retain my disk");
   const before = Date.now();
 
