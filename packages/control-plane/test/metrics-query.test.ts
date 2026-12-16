@@ -149,11 +149,12 @@ test("a turn point recorded again with persona dimensions reads back once, as th
 const LIVE_ACCOUNT_ID = process.env.METRICS_ACCOUNT_ID;
 const LIVE_READ_TOKEN = process.env.METRICS_READ_TOKEN;
 const LIVE_API_TOKEN = process.env.CLOUDFLARE_API_TOKEN;
-const LIVE_ENABLED = [LIVE_ACCOUNT_ID, LIVE_READ_TOKEN, LIVE_API_TOKEN].every((set) => set !== undefined);
+const LIVE_MISSING = ["METRICS_ACCOUNT_ID", "METRICS_READ_TOKEN", "CLOUDFLARE_API_TOKEN"].filter((name) => !process.env[name]);
+const LIVE_ENABLED = LIVE_MISSING.length === 0;
 const LIVE_TOKENS = { metric: "turn.tokens", unit: "tok", kind: "Turn", description: "A live run's tokens" } as const;
 
 test("a live Workers Analytics Engine run reads a re-recorded turn point once in the grouped and the ungrouped totals, with its dimension in a different slot", {
-  skip: !LIVE_ENABLED && "set METRICS_ACCOUNT_ID, METRICS_READ_TOKEN and CLOUDFLARE_API_TOKEN",
+  skip: !LIVE_ENABLED && `missing ${LIVE_MISSING.join(", ")}`,
 }, async () => {
   const config = unstable_readConfig({
     config: fileURLToPath(new URL("../wrangler.jsonc", import.meta.url)),
