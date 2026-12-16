@@ -3364,6 +3364,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         repository: sessions.repository,
         personaId: sessions.personaId,
         personaName: personas.name,
+        model: sessions.model,
       })
       .from(sessionIssues)
       .innerJoin(sessions, eq(sessions.sessionId, sessionIssues.sessionId))
@@ -3385,6 +3386,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       at: new Date(input.mergedAt).toISOString(),
       value: 1,
       dimensions: {
+        model: row.model,
         personaId: row.personaId,
         personaName,
         sessionId: row.sessionId,

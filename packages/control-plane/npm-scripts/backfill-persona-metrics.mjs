@@ -162,7 +162,7 @@ const main = async () => {
       }
     }
     let withoutSession = 0;
-    const personaOf = (sessionId) => {
+    const sessionDimensionsOf = (sessionId) => {
       const sessionRow = sessionOf.get(sessionId);
       if (sessionRow === undefined) {
         withoutSession += 1;
@@ -170,7 +170,7 @@ const main = async () => {
       }
       const name = personaNameOf.get(sessionRow.personaId);
       if (name === undefined) throw new Error(`persona ${sessionRow.personaId} of session ${sessionId} has no name`);
-      return { personaId: sessionRow.personaId, personaName: name };
+      return { personaId: sessionRow.personaId, personaName: name, model: sessionRow.model };
     };
 
     const catalog = await unwrapped(await metrics.catalog(window), "the metrics catalog");
@@ -214,9 +214,9 @@ const main = async () => {
         if (point.dimensions.personaId !== undefined) continue;
         beforeWithoutPersona += 1;
         if (stamped.has(pointKey(instrument.metric, point))) continue;
-        const persona = personaOf(point.sessionId);
-        if (persona === undefined) continue;
-        const dimensions = { ...point.dimensions, ...persona };
+        const sessionDimensions = sessionDimensionsOf(point.sessionId);
+        if (sessionDimensions === undefined) continue;
+        const dimensions = { ...point.dimensions, ...sessionDimensions };
         if (Object.keys(dimensions).length > METRICS_LIMITS.dimensionsPerPoint) {
           saturated += 1;
           continue;
@@ -291,13 +291,13 @@ const main = async () => {
         skippedDuration += 1;
         continue;
       }
-      const persona = personaOf(start.sessionId);
-      if (persona === undefined) continue;
+      const sessionDimensions = sessionDimensionsOf(start.sessionId);
+      if (sessionDimensions === undefined) continue;
       durations.push({
         metric: "turn.duration",
         at: iso(end.createdAt),
         value: (end.createdAt - start.createdAt) / 1000,
-        dimensions: persona,
+        dimensions: sessionDimensions,
         turnId,
         sessionId: start.sessionId,
       });
