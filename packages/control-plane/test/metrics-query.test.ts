@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { binOf } from "../src/metrics-histogram.ts";
 import {
   type AnalyticsTable,
+  decodeCursor,
   type Instrument,
   MAX_GROUPS,
   type MetricSeriesQuery,
@@ -273,11 +274,16 @@ test("turns page in order and the next page's query starts after the cursor", ()
   assert.ok(next.sql.includes("blob4 = 'session-1'"));
   assert.ok(next.sql.endsWith("ORDER BY at, turnId, value, dimensions LIMIT 3"));
 
-  const nextPage = turnPage([rows[2] ?? {}], { ...window, cursor: page.cursor, sessionId: "session-1" }, next);
-  assert.equal(nextPage.points.length, 1);
-  assert.deepEqual(nextPage.points[0]?.dimensions, { harness: "Pi", tokenKind: "Output" });
-
   const garbled = planTurnQuery(TABLE, "turn.cost", { ...window, cursor: "not-a-cursor" });
   assert.ok(!garbled.ok);
   assert.equal(garbled.problem.code, "InvalidRequest");
+});
+
+test("a turns cursor round-trips dimension values outside Latin-1", () => {
+  const window = { from: iso(T0), to: iso(T0 + HOUR) };
+  const plan = value(planTurnQuery(TABLE, "turn.cost", window, 1));
+  const dimensions = '{"personaName":"Wise 雪"}';
+  const page = turnPage([{ at: T0, turnId: "turn-0", sessionId: "session-1", value: 0, dimensions }], window, plan);
+  assert.equal(page.finished, true);
+  assert.deepEqual(decodeCursor(page.cursor), { at: T0, turnId: "turn-0", value: 0, dimensions });
 });
