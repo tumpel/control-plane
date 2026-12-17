@@ -582,8 +582,9 @@ export class Tenant extends TenantArbiters {
 
   private async recoveryHolds(): Promise<boolean> {
     if (!this.recoveryOn()) return false;
-    const boot = await recoveryBoot(this.ctx.storage, this.env.STORE, this.tenantName()).catch((error: unknown) =>
-      this.ctx.abort(`recovery boot failed, restarting into the scheduled bookmark: ${String(error)}`) as never,
+    const boot = await recoveryBoot(this.ctx.storage, this.env.STORE, this.tenantName()).catch(
+      (error: unknown) =>
+        this.ctx.abort(`recovery boot failed, restarting into the scheduled bookmark: ${String(error)}`) as never,
     );
     if (boot.kind === "RestartIntoSaved")
       this.ctx.abort(`recovery ${boot.run.runId} exported; restarting into its saved bookmark`);
