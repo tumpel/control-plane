@@ -51,6 +51,8 @@ type PushOutcome =
   | { kind: "Failed"; detail: string; disable: boolean }
   | { kind: "Abandoned" };
 
+type PreparedPush = { kind: "Ready"; payload: Awaited<ReturnType<typeof buildPushPayload>> };
+
 const PUSH_SUBSCRIPTION_SELECT = `SELECT p.push_subscription_id, p.principal_id, p.endpoint, p.created_at,
   (SELECT json_group_array(event) FROM (SELECT event FROM push_subscription_events
     WHERE push_subscription_id = p.push_subscription_id ORDER BY event)) AS events,
@@ -311,20 +313,27 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
     row: PushWakeRow,
     keys: { dataKey: CryptoKey; privateKey: string },
   ): Promise<void> {
-    const current = durableDb(this.ctx.storage, tenantSchema)
-      .select({
-        pushSubscriptionId: pushSubscriptions.pushSubscriptionId,
-        disabledAt: pushSubscriptions.disabledAt,
-      })
-      .from(pushSubscriptions)
-      .innerJoin(pushDeliveries, deliveryMatches(row))
-      .where(registrationMatches(row))
-      .get();
-    let outcome: PushOutcome;
+    let prepared: PreparedPush | PushOutcome;
     try {
-      outcome = await this.attemptPush(tenantId, row, keys, current);
+      prepared = await this.preparePush(tenantId, row, keys);
     } catch (error: unknown) {
-      outcome = { kind: "Failed", detail: errorOf(error).message, disable: false };
+      this.failPush(row, errorOf(error).message, Date.now());
+      return;
+    }
+    let outcome: PushOutcome;
+    if (prepared.kind === "Ready") {
+      const current = durableDb(this.ctx.storage, tenantSchema)
+        .select({
+          pushSubscriptionId: pushSubscriptions.pushSubscriptionId,
+          disabledAt: pushSubscriptions.disabledAt,
+        })
+        .from(pushSubscriptions)
+        .innerJoin(pushDeliveries, deliveryMatches(row))
+        .where(registrationMatches(row))
+        .get();
+      outcome = await this.sendPush(row, prepared.payload, current);
+    } else {
+      outcome = prepared;
     }
     if (outcome.kind === "Delivered") this.completePush(row);
     else if (outcome.kind === "Retry") this.retryPush(tenantId, row, outcome.detail, Date.now());
@@ -340,12 +349,11 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
       .run();
   }
 
-  private async attemptPush(
+  private async preparePush(
     tenantId: string,
     row: PushWakeRow,
     { dataKey, privateKey }: { dataKey: CryptoKey; privateKey: string },
-    current: { pushSubscriptionId: string; disabledAt: number | null } | undefined,
-  ): Promise<PushOutcome> {
+  ): Promise<PreparedPush | PushOutcome> {
     if (row.disabledAt !== null) return { kind: "Failed", detail: PUSH_DISABLED_DETAIL, disable: false };
     const event = TenantEventSchema.parse({
       ...JSON.parse(row.payload),
@@ -418,6 +426,14 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
         subject: this.env.VAPID_SUBJECT,
       },
     );
+    return { kind: "Ready", payload };
+  }
+
+  private async sendPush(
+    row: PushWakeRow,
+    payload: PreparedPush["payload"],
+    current: { pushSubscriptionId: string; disabledAt: number | null } | undefined,
+  ): Promise<PushOutcome> {
     const signal = AbortSignal.timeout(PUSH_SEND_TIMEOUT_MS);
     if (current === undefined) return { kind: "Abandoned" };
     if (current.disabledAt !== null) return { kind: "Failed", detail: PUSH_DISABLED_DETAIL, disable: false };
