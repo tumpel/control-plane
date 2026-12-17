@@ -39,7 +39,7 @@ const mcpList = async (world: World, args: Record<string, unknown>): Promise<str
     .map((session) => session.sessionId);
 };
 
-test("sessions.list pages newest first with a cursor in that order, and the filters apply server side in both orders", async (t) => {
+test("sessions.list pages the most recently updated first by default with a cursor in that order, and the filters apply server side in both orders", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   await world.hostOnline("host-1");
@@ -51,17 +51,21 @@ test("sessions.list pages newest first with a cursor in that order, and the filt
   const third = await world.startSession({ prompt: "three", tags: ["alpha", "beta"] });
   const ids = [first.sessionId, second.sessionId, third.sessionId];
 
-  assert.deepEqual(await list(world, "limit=50"), ids, "the default order stays oldest first");
-  assert.deepEqual(await list(world, "limit=50&order=NewestFirst"), [...ids].reverse());
-  assert.deepEqual(await list(world, "limit=2"), ids.slice(0, 2));
-  assert.deepEqual(await list(world, `limit=2&after=${second.sessionId}`), [third.sessionId]);
-  assert.deepEqual(await list(world, "limit=2&order=NewestFirst"), [third.sessionId, second.sessionId]);
   assert.deepEqual(
-    await list(world, `limit=2&order=NewestFirst&after=${second.sessionId}`),
-    [first.sessionId],
-    "the after cursor pages newest first",
+    await list(world, "limit=50&order=CreatedAscending"),
+    ids,
+    "CreatedAscending lists the oldest started first",
   );
-  assert.deepEqual(await mcpList(world, { limit: 50, order: "NewestFirst" }), [...ids].reverse());
+  assert.deepEqual(await list(world, "limit=50"), [...ids].reverse());
+  assert.deepEqual(await list(world, "limit=2&order=CreatedAscending"), ids.slice(0, 2));
+  assert.deepEqual(await list(world, `limit=2&order=CreatedAscending&after=${second.sessionId}`), [third.sessionId]);
+  assert.deepEqual(await list(world, "limit=2"), [third.sessionId, second.sessionId]);
+  assert.deepEqual(
+    await list(world, `limit=2&after=${second.sessionId}`),
+    [first.sessionId],
+    "the after cursor pages the most recently updated first",
+  );
+  assert.deepEqual(await mcpList(world, { limit: 50 }), [...ids].reverse());
 
   const badOrder = await world.fetch(world.owner, "GET", "/v1/sessions?limit=50&order=Sideways");
   assert.equal(badOrder.status, 400);
@@ -102,25 +106,26 @@ test("sessions.list pages newest first with a cursor in that order, and the filt
   assert.equal(fourthResponse.status, 200, await fourthResponse.clone().text());
   const fourth = StartedSessionSchema.parse(await fourthResponse.json()).session;
 
-  assert.deepEqual(await list(world, `limit=50&personaId=${defaultPersona}`), ids);
-  assert.deepEqual(await list(world, `limit=50&personaId=${otherPersona.personaId}`), [fourth.sessionId]);
-  assert.deepEqual(await list(world, `limit=50&personaId=${newId()}`), []);
-  assert.deepEqual(await list(world, `limit=50&order=NewestFirst&personaId=${defaultPersona}`), [...ids].reverse());
-
-  const iso = (session: { createdAt: number }) => new Date(session.createdAt).toISOString();
-  assert.deepEqual(await list(world, `limit=50&startedAfter=${encodeURIComponent(iso(second))}`), [
-    second.sessionId,
-    third.sessionId,
+  assert.deepEqual(await list(world, `limit=50&order=CreatedAscending&personaId=${defaultPersona}`), ids);
+  assert.deepEqual(await list(world, `limit=50&order=CreatedAscending&personaId=${otherPersona.personaId}`), [
     fourth.sessionId,
   ]);
-  assert.deepEqual(await list(world, `limit=50&startedBefore=${encodeURIComponent(iso(second))}`), [
-    first.sessionId,
-    second.sessionId,
-  ]);
+  assert.deepEqual(await list(world, `limit=50&order=CreatedAscending&personaId=${newId()}`), []);
+  assert.deepEqual(await list(world, `limit=50&personaId=${defaultPersona}`), [...ids].reverse());
+
+  const iso = (session: { createdAt: number }) => new Date(session.createdAt).toISOString();
+  assert.deepEqual(
+    await list(world, `limit=50&order=CreatedAscending&startedAfter=${encodeURIComponent(iso(second))}`),
+    [second.sessionId, third.sessionId, fourth.sessionId],
+  );
+  assert.deepEqual(
+    await list(world, `limit=50&order=CreatedAscending&startedBefore=${encodeURIComponent(iso(second))}`),
+    [first.sessionId, second.sessionId],
+  );
   assert.deepEqual(
     await list(
       world,
-      `limit=50&startedAfter=${encodeURIComponent(iso(first))}&startedBefore=${encodeURIComponent(iso(second))}`,
+      `limit=50&order=CreatedAscending&startedAfter=${encodeURIComponent(iso(first))}&startedBefore=${encodeURIComponent(iso(second))}`,
     ),
     [first.sessionId, second.sessionId],
     "the started range is inclusive on both ends",
@@ -131,19 +136,14 @@ test("sessions.list pages newest first with a cursor in that order, and the filt
   const named = await world.session(third.sessionId);
   assert.ok(named.name);
   assert.deepEqual(
-    await list(world, `limit=50&title=${encodeURIComponent(named.name.toUpperCase())}`),
+    await list(world, `limit=50&order=CreatedAscending&title=${encodeURIComponent(named.name.toUpperCase())}`),
     [third.sessionId],
     "the title search is case-insensitive",
   );
-  assert.deepEqual(await list(world, `limit=50&order=NewestFirst&title=${encodeURIComponent(named.name)}`), [
-    third.sessionId,
-  ]);
-  assert.deepEqual(await list(world, "limit=50&title=no-such-title"), []);
+  assert.deepEqual(await list(world, `limit=50&title=${encodeURIComponent(named.name)}`), [third.sessionId]);
+  assert.deepEqual(await list(world, "limit=50&order=CreatedAscending&title=no-such-title"), []);
 
-  assert.deepEqual(await list(world, "limit=50&tag=alpha"), [first.sessionId, third.sessionId]);
-  assert.deepEqual(await list(world, "limit=50&order=NewestFirst&tag=alpha"), [third.sessionId, first.sessionId]);
-  assert.deepEqual(await mcpList(world, { limit: 50, order: "NewestFirst", tag: ["alpha"] }), [
-    third.sessionId,
-    first.sessionId,
-  ]);
+  assert.deepEqual(await list(world, "limit=50&order=CreatedAscending&tag=alpha"), [first.sessionId, third.sessionId]);
+  assert.deepEqual(await list(world, "limit=50&tag=alpha"), [third.sessionId, first.sessionId]);
+  assert.deepEqual(await mcpList(world, { limit: 50, tag: ["alpha"] }), [third.sessionId, first.sessionId]);
 });

@@ -83,7 +83,7 @@ test("a cold session list page of 50 on a tenant of 1400 sessions returns 50 row
 
   await world.restartTenant();
   const work = tracksWork(t, world);
-  const listed = await world.fetch(world.owner, "GET", "/v1/sessions?limit=50");
+  const listed = await world.fetch(world.owner, "GET", "/v1/sessions?limit=50&order=CreatedAscending");
   const { rowsReturned, calls } = work();
   assert.equal(listed.status, 200);
   const page = SessionSchema.array().parse(await listed.json());

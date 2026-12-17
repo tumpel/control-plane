@@ -130,6 +130,7 @@ const toPushSubscription = (tenantId: string, row: PushSubscriptionRow): PushSub
     principalId: row.principal_id,
     endpoint: row.endpoint,
     events: JSON.parse(row.events),
+    status: { delivery: "Delivering" },
     createdAt: row.created_at,
   };
   if (row.failure_event_id === null && row.failure_detail === null && row.failed_at === null) {

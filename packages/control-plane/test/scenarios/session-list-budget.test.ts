@@ -57,7 +57,7 @@ test("a session list page returns one row a session and reads no stored object a
   };
   const ordered = [...sessions.toSorted(), ...added.toSorted()];
 
-  const first = await pageRead("/v1/sessions?limit=50");
+  const first = await pageRead("/v1/sessions?limit=50&order=CreatedAscending");
   assert.deepEqual(first.ids, ordered.slice(0, 50));
   assert.deepEqual(first.work, { calls: {}, rowsReturned: 50, scans: [], seeks: FIRST_PAGE_SEEKS });
 
@@ -66,10 +66,10 @@ test("a session list page returns one row a session and reads no stored object a
     const session = await world.startSession({ prompt: `page session ${at}`, tags: [] });
     added.push(session.sessionId);
   }
-  const grown = await pageRead("/v1/sessions?limit=50");
+  const grown = await pageRead("/v1/sessions?limit=50&order=CreatedAscending");
   assert.deepEqual(grown.ids, first.ids);
   assert.deepEqual(grown.work, first.work);
-  const next = await pageRead(`/v1/sessions?limit=50&after=${grown.ids.at(-1)}`);
+  const next = await pageRead(`/v1/sessions?limit=50&order=CreatedAscending&after=${grown.ids.at(-1)}`);
   assert.deepEqual(next.ids, [...ordered, ...added.slice(60).toSorted()].slice(50, 100));
   assert.deepEqual(
     next.work,
@@ -112,7 +112,7 @@ test("a session list page returns one row a session and reads no stored object a
   let page = grown.ids;
   while (page.length === 50) {
     paged.push(...page);
-    page = (await pageRead(`/v1/sessions?limit=50&after=${page.at(-1)}`)).ids;
+    page = (await pageRead(`/v1/sessions?limit=50&order=CreatedAscending&after=${page.at(-1)}`)).ids;
   }
   paged.push(...page);
   assert.equal(paged.length, 100);
@@ -162,7 +162,7 @@ test("a session list page returns one row a session and reads no stored object a
       .parse(await world.tryStartSession({ prompt: `queued session ${at}`, tags: [] }));
     assert.equal(queued.started.started.session.state, "Queued");
   }
-  const queuedPage = await pageRead("/v1/sessions?limit=50");
+  const queuedPage = await pageRead("/v1/sessions?limit=50&order=CreatedAscending");
   assert.deepEqual(queuedPage.ids, paged.toSpliced(49, 1).slice(0, 50));
   assert.deepEqual(
     queuedPage.work,

@@ -584,6 +584,8 @@ const WAITING_ALLOWANCES = `SELECT MIN(COALESCE(d.box_disk_mib, s.box_disk_mib),
   WHERE t.state = 'Offered' AND t.offer_sent = 0 AND s.state = 'Stopped'
   UNION ALL
   SELECT MIN(box_disk_mib, ${DISK_ALLOWANCE_MIB}) FROM queued_starts WHERE failed_at IS NULL`;
+const QUEUED_UPDATED_AT =
+  "COALESCE((SELECT MAX(created_at) FROM queued_start_sends WHERE session_id = q.session_id), q.created_at)";
 const SESSION_VIEW_SELECT = `SELECT s.session_id, s.name, s.principal_id, s.host_id, s.box_id, s.persona_id, s.repository, s.harness, s.harness_version, s.model, s.state, s.last_line_seq, s.endpoint, COALESCE(m.box_memory_mib, s.box_memory_mib) AS box_memory_mib, COALESCE(d.box_disk_mib, s.box_disk_mib) AS box_disk_mib, COALESCE(r.box_retention, 'Auto') AS box_retention, s.created_at, s.updated_at,
   t.turn_id AS last_turn_id, t.host_id AS last_turn_host_id, t.box_id AS last_turn_box_id, t.prompt AS last_turn_prompt, t.goal AS last_turn_goal, t.warning AS last_turn_warning, t.state AS last_turn_state,
   t.offer_sent AS last_turn_offer_sent, t.line_count AS last_turn_line_count, t.created_at AS last_turn_created_at, t.updated_at AS last_turn_at,
@@ -4629,26 +4631,24 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected async listSessions(tenantId: string, filter: SessionFilter): Promise<Session[] | null> {
+    const byCreated = filter.order === "CreatedAscending";
     let keyset: [number, string] | [] = [];
     if (filter.after !== undefined) {
       const [after] = this.ctx.storage.sql
-        .exec<{ created_at: number }>(
-          "SELECT created_at FROM sessions WHERE session_id = ?1 UNION ALL SELECT created_at FROM queued_starts WHERE session_id = ?1",
+        .exec<{ at: number }>(
+          byCreated
+            ? "SELECT created_at AS at FROM sessions WHERE session_id = ?1 UNION ALL SELECT created_at AS at FROM queued_starts WHERE session_id = ?1"
+            : `SELECT updated_at AS at FROM sessions WHERE session_id = ?1
+              UNION ALL SELECT ${QUEUED_UPDATED_AT} AS at FROM queued_starts q WHERE q.session_id = ?1`,
           filter.after,
         )
         .toArray();
       if (after === undefined) return null;
-      keyset = [after.created_at, filter.after];
+      keyset = [after.at, filter.after];
     }
     const stale = this.staleHosts();
-    const newestFirst = filter.order === "NewestFirst";
-    const direction = newestFirst ? "DESC" : "ASC";
-    const keysetPredicate = (alias: string) =>
-      keyset.length === 0
-        ? ""
-        : newestFirst
-          ? `AND (${alias}.created_at, ${alias}.session_id) < (?11, ?12)`
-          : `AND (${alias}.created_at, ${alias}.session_id) > (?11, ?12)`;
+    const column = byCreated ? "s.created_at" : "s.updated_at";
+    const direction = byCreated ? "ASC" : "DESC";
     const placed = this.ctx.storage.sql
       .exec<SessionViewRow>(
         `${SESSION_VIEW_SELECT} WHERE (?1 IS NULL OR s.state = ?1) AND (?2 IS NULL OR s.host_id = ?2)
@@ -4661,8 +4661,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
         AND (?7 IS NULL OR s.created_at >= ?7)
         AND (?8 IS NULL OR s.created_at <= ?8)
         AND (?9 IS NULL OR instr(lower(coalesce(s.name, '')), ?9) > 0 OR instr(lower(coalesce(i.title, '')), ?9) > 0)
-        ${keysetPredicate("s")}
-        ORDER BY s.created_at ${direction}, s.session_id ${direction} LIMIT ?10`,
+        ${keyset.length === 0 ? "" : `AND (${column}, s.session_id) ${byCreated ? ">" : "<"} (?11, ?12)`}
+        ORDER BY ${column} ${direction}, s.session_id ${direction} LIMIT ?10`,
         filter.state ?? null,
         filter.hostId ?? null,
         filter.lastTurnBefore ?? null,
@@ -4677,11 +4677,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
       )
       .toArray()
       .map((row) => toSession(tenantId, row, stale));
+    const at = (session: Session) => (byCreated ? session.createdAt : session.updatedAt);
     return [...placed, ...this.listQueued(tenantId, filter, keyset)]
       .sort((a, b) =>
-        newestFirst
-          ? b.createdAt - a.createdAt || (a.sessionId < b.sessionId ? 1 : -1)
-          : a.createdAt - b.createdAt || (a.sessionId < b.sessionId ? -1 : 1),
+        byCreated
+          ? at(a) - at(b) || (a.sessionId < b.sessionId ? -1 : 1)
+          : at(b) - at(a) || (a.sessionId < b.sessionId ? 1 : -1),
       )
       .slice(0, filter.limit);
   }
@@ -4689,13 +4690,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private listQueued(tenantId: string, filter: SessionFilter, keyset: [number, string] | []): Session[] {
     if (filter.hostId !== undefined) return [];
     if (filter.state !== undefined && filter.state !== "Queued") return [];
-    const newestFirst = filter.order === "NewestFirst";
-    const direction = newestFirst ? "DESC" : "ASC";
+    const byCreated = filter.order === "CreatedAscending";
+    const column = byCreated ? "q.created_at" : QUEUED_UPDATED_AT;
+    const direction = byCreated ? "ASC" : "DESC";
     return this.ctx.storage.sql
       .exec<{ session_id: string }>(
         `SELECT q.session_id FROM queued_starts q
-        WHERE (?1 IS NULL OR COALESCE(
-            (SELECT MAX(created_at) FROM queued_start_sends WHERE session_id = q.session_id), q.created_at) <= ?1)
+        WHERE (?1 IS NULL OR ${QUEUED_UPDATED_AT} <= ?1)
         AND NOT EXISTS (SELECT 1 FROM json_each(?2) AS wanted
           WHERE wanted.value NOT IN (SELECT value FROM json_each(q.input, '$.tags')))
         AND (?3 IS NULL OR json_extract(q.input, '$.input.startedBy.triggerId') = ?3)
@@ -4703,8 +4704,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
         AND (?5 IS NULL OR q.created_at >= ?5)
         AND (?6 IS NULL OR q.created_at <= ?6)
         AND (?7 IS NULL OR instr(lower(coalesce(json_extract(q.input, '$.issue.title'), '')), ?7) > 0)
-        ${keyset.length === 0 ? "" : newestFirst ? "AND (q.created_at, q.session_id) < (?9, ?10)" : "AND (q.created_at, q.session_id) > (?9, ?10)"}
-        ORDER BY q.created_at ${direction}, q.session_id ${direction} LIMIT ?8`,
+        ${keyset.length === 0 ? "" : `AND (${column}, q.session_id) ${byCreated ? ">" : "<"} (?9, ?10)`}
+        ORDER BY ${column} ${direction}, q.session_id ${direction} LIMIT ?8`,
         filter.lastTurnBefore ?? null,
         JSON.stringify(filter.tags ?? []),
         filter.triggerId ?? null,
