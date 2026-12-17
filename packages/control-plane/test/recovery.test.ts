@@ -226,7 +226,10 @@ test("a run held at the restore point refuses ordinary traffic until the roll-fo
     await settleAborts(world);
 
     assert.equal((await status(world, owner)).held, true);
-    await assert.rejects(world.callTenant(TENANT, "listPersonas", { tenantId: TENANT }), /held at the recovery restore point/);
+    await assert.rejects(
+      world.callTenant(TENANT, "listPersonas", { tenantId: TENANT }),
+      /held at the recovery restore point/,
+    );
 
     const forward = await call(world, owner, "RollForward", { runId: started.runId });
     assert.equal(forward.status, 200, await forward.text());
