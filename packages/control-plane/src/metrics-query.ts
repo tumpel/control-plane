@@ -10,7 +10,14 @@ import type {
 import { z } from "zod";
 import type { Problem, ProblemStatus } from "./http.ts";
 import { type HistogramBin, histogramOfBins, histogramQuantile } from "./metrics-histogram.ts";
-import { DIMENSION_SLOTS, FIRST_SLOT_BLOB, type MetricsLimits, type MetricsSql } from "./metrics-store.ts";
+import {
+  CHANGE_MERGED_METRIC,
+  CHANGE_MERGED_ORIGIN,
+  DIMENSION_SLOTS,
+  FIRST_SLOT_BLOB,
+  type MetricsLimits,
+  type MetricsSql,
+} from "./metrics-store.ts";
 
 export type MetricWindow = z.infer<typeof MetricWindowSchema>;
 export type MetricSeriesQuery = z.infer<typeof MetricSeriesQuerySchema>;
@@ -53,6 +60,8 @@ const quoted = (text: string): string => {
   }
   return `'${text}'`;
 };
+
+const quotedCursorText = (text: string): string => `'${text.replaceAll("\\", "\\\\").replaceAll("'", "\\'")}'`;
 
 interface Offset {
   text: string;
@@ -157,10 +166,18 @@ const whereOf = (
   from: number,
   to: number,
   filter: DimensionFilter,
+  turns: boolean = false,
 ): string =>
   [
     `index1 = ${quoted(table.tenantId)}`,
-    ...(metric === undefined ? [] : [`blob1 = ${quoted(metric)}`]),
+    ...(metric === undefined
+      ? [`(blob1 <> ${quoted(CHANGE_MERGED_METRIC)} OR blob3 <> ${quoted(CHANGE_MERGED_ORIGIN)})`]
+      : [
+          `blob1 = ${quoted(metric)}`,
+          ...(metric === CHANGE_MERGED_METRIC
+            ? [turns ? `blob3 <> ${quoted(CHANGE_MERGED_ORIGIN)}` : `blob3 = ${quoted(CHANGE_MERGED_ORIGIN)}`]
+            : []),
+        ]),
     `timestamp >= toDateTime(${Math.floor((from - WRITE_SKEW_MS) / 1000)})`,
     `double2 >= ${from}`,
     `double2 < ${to}`,
@@ -183,6 +200,43 @@ const sqlName = (dataset: string): string => {
   return dataset;
 };
 
+const ENRICHED_SLOT_PREFIXES = ["personaId=", "personaName="];
+
+const retainedSlotOf = (blob: string): string =>
+  `if(${blob} = '' OR ${[
+    ...ENRICHED_SLOT_PREFIXES.map((prefix) => `startsWith(${blob}, ${quoted(prefix)})`),
+    `blob3 <> '' AND startsWith(${blob}, ${quoted("model=")})`,
+  ].join(" OR ")}, '', format('{}:{}', length(${blob}), ${blob}))`;
+
+const stampedOf = [
+  `if(${slotBlobs.map((blob) => `startsWith(${blob}, ${quoted("personaId=")})`).join(" OR ")}, 1, 0)`,
+  `if(${slotBlobs.map((blob) => `startsWith(${blob}, ${quoted("model=")})`).join(" OR ")}, 1, 0)`,
+].join(" + ");
+
+const identityOf = `format('${slotBlobs.map(() => "{}").join("")}', ${slotBlobs.map(retainedSlotOf).join(", ")})`;
+
+const DEDUP_KEYS = ["blob1", "double2", "blob3", "blob4", "double1", "double3", "double4", identityOf];
+
+const dedupedFrom = (
+  table: AnalyticsTable,
+  metric: string | undefined,
+  from: number,
+  to: number,
+  filter: DimensionFilter,
+  turns: boolean = false,
+): string => {
+  const where = whereOf(table, metric, from, to, filter, turns);
+  const dataset = sqlName(table.dataset);
+  const stampedColumns = `if(blob3 = '', sum(_sample_interval), argMax(_sample_interval, ${stampedOf})) AS _sample_interval, argMax(blob2, ${stampedOf}) AS blob2, ${slotBlobs
+    .map((blob) => `argMax(${blob}, ${stampedOf}) AS ${blob}`)
+    .join(", ")}`;
+  return `(${[
+    `SELECT blob1, double2, blob3, blob4, double1, double3, double4, ${stampedColumns}`,
+    `FROM ${dataset} WHERE ${where}`,
+    `GROUP BY ${DEDUP_KEYS.join(", ")}`,
+  ].join(" ")})`;
+};
+
 export interface CatalogPlan {
   window: Window;
   filter: DimensionFilter;
@@ -199,7 +253,7 @@ export const planCatalog = (
   const filter = parseFilter(query.filter);
   if (!filter.ok) return filter;
   const { from, to } = window.value;
-  const sql = `SELECT blob1 AS metric, blob2 AS dimensions FROM ${sqlName(table.dataset)} WHERE ${whereOf(table, undefined, from, to, filter.value)} GROUP BY metric, dimensions ORDER BY metric, dimensions LIMIT ${limits.rowsPerQuery + 1}`;
+  const sql = `SELECT blob1 AS metric, blob2 AS dimensions FROM ${dedupedFrom(table, undefined, from, to, filter.value)} GROUP BY metric, dimensions ORDER BY metric, dimensions LIMIT ${limits.rowsPerQuery + 1}`;
   return { ok: true, value: { window: window.value, filter: filter.value, sql } };
 };
 
@@ -319,7 +373,7 @@ export const planSeriesQuery = (
     "min(double1) AS low",
     "max(double1) AS high",
   ].join(", ");
-  const sql = `SELECT ${columns} FROM ${sqlName(table.dataset)} WHERE ${whereOf(table, metric, first, to, filter.value)} GROUP BY ${keys} ORDER BY ${keys} LIMIT ${limits.rowsPerQuery + 1}`;
+  const sql = `SELECT ${columns} FROM ${dedupedFrom(table, metric, first, to, filter.value)} GROUP BY ${keys} ORDER BY ${keys} LIMIT ${limits.rowsPerQuery + 1}`;
   return { ok: true, value: { plan: plan.value, groupBy, sql } };
 };
 
@@ -448,24 +502,31 @@ export const seriesSet = (
 interface TurnCursor {
   at: number;
   turnId: string;
+  value: number;
+  dimensions: string;
 }
 
-const encodeCursor = ({ at, turnId }: TurnCursor): string =>
-  btoa(JSON.stringify([at, turnId]))
-    .replaceAll("+", "-")
-    .replaceAll("/", "_")
-    .replaceAll("=", "");
+const encodeCursor = ({ at, turnId, value, dimensions }: TurnCursor): string => {
+  let binary = "";
+  for (const byte of new TextEncoder().encode(JSON.stringify([at, turnId, value, dimensions]))) {
+    binary += String.fromCharCode(byte);
+  }
+  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+};
 
-const isCursorTuple = (value: unknown): value is [number, string] =>
+const isCursorTuple = (value: unknown): value is [number, string, number, string] =>
   Array.isArray(value) &&
-  value.length === 2 &&
+  value.length === 4 &&
   Number.isInteger(value[0]) &&
   typeof value[1] === "string" &&
-  SAFE_TEXT.test(value[1]);
+  SAFE_TEXT.test(value[1]) &&
+  typeof value[2] === "number" &&
+  typeof value[3] === "string";
 
 const cursorJson = (cursor: string): unknown => {
   try {
-    return JSON.parse(atob(cursor.replaceAll("-", "+").replaceAll("_", "/")));
+    const bytes = Uint8Array.from(atob(cursor.replaceAll("-", "+").replaceAll("_", "/")), (char) => char.charCodeAt(0));
+    return JSON.parse(new TextDecoder().decode(bytes));
   } catch {
     return undefined;
   }
@@ -474,8 +535,8 @@ const cursorJson = (cursor: string): unknown => {
 export const decodeCursor = (cursor: string): TurnCursor | undefined => {
   const decoded = cursorJson(cursor);
   if (!isCursorTuple(decoded)) return undefined;
-  const [at, turnId] = decoded;
-  return { at, turnId };
+  const [at, turnId, value, dimensions] = decoded;
+  return { at, turnId, value, dimensions };
 };
 
 export interface TurnQueryPlan {
@@ -504,14 +565,15 @@ export const planTurnQuery = (
   }
   const { from, to, offset } = window.value;
   const conditions = [
-    whereOf(table, metric, from, to, filter.value),
     "blob3 != ''",
     ...(query.sessionId === undefined ? [] : [`blob4 = ${quoted(query.sessionId)}`]),
     ...(after === undefined
       ? []
-      : [`(double2 > ${after.at} OR (double2 = ${after.at} AND blob3 > ${quoted(after.turnId)}))`]),
+      : [
+          `(double2 > ${after.at} OR (double2 = ${after.at} AND (blob3 > ${quoted(after.turnId)} OR (blob3 = ${quoted(after.turnId)} AND (double1 > ${after.value} OR (double1 = ${after.value} AND blob2 > ${quotedCursorText(after.dimensions)}))))))`,
+        ]),
   ];
-  const sql = `SELECT double2 AS at, blob3 AS turnId, blob4 AS sessionId, double1 AS value, blob2 AS dimensions FROM ${sqlName(table.dataset)} WHERE ${conditions.join(" AND ")} ORDER BY at, turnId LIMIT ${pageSize + 1}`;
+  const sql = `SELECT double2 AS at, blob3 AS turnId, blob4 AS sessionId, double1 AS value, blob2 AS dimensions FROM ${dedupedFrom(table, metric, from, to, filter.value, true)} WHERE ${conditions.join(" AND ")} ORDER BY at, turnId, value, dimensions LIMIT ${pageSize + 1}`;
   return { ok: true, value: { offset, sql, pageSize } };
 };
 
@@ -534,7 +596,10 @@ export const turnPage = (rows: readonly unknown[], query: MetricTurnQuery, plan:
       value: turn.value,
       dimensions: dimensionsOf(turn.dimensions),
     })),
-    cursor: last === undefined ? (query.cursor ?? "") : encodeCursor({ at: last.at, turnId: last.turnId }),
+    cursor:
+      last === undefined
+        ? (query.cursor ?? "")
+        : encodeCursor({ at: last.at, turnId: last.turnId, value: last.value, dimensions: last.dimensions }),
     finished: rows.length <= plan.pageSize,
   };
 };

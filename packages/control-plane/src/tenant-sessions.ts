@@ -8,7 +8,6 @@ import {
   type PatchSessionTagsResultSchema,
   type PrebuildFailurePhaseSchema,
   RequestCallerSchema,
-  type SessionFilterSchema,
   type SessionIssueSchema,
   SessionPrebuildLayerSchema,
   SessionSchema,
@@ -54,9 +53,7 @@ import { compactorOf, successResultOf } from "./compact.ts";
 import { TURN_TOKEN_PURPOSE, turnToken } from "./connector-oauth.ts";
 import {
   copyPersonaConnectors,
-  DISCONNECTED_FIX,
-  disconnectedDetail,
-  personaConnectorUses,
+  downConnectorNotice,
   RECALL_CONNECTOR_NAME,
   releaseConnectorCredentials,
   sessionConnectorUses,
@@ -105,6 +102,7 @@ import {
 import { newId } from "./id.ts";
 import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
+import { CHANGE_MERGED_METRIC, changeMergedPointOf } from "./metrics-store.ts";
 import { PackCleanup } from "./pack-cleanup.ts";
 import { personaFileKey, sha256Hex } from "./persona-files";
 import {
@@ -178,7 +176,7 @@ import { STEER_CONNECTOR_ID, STEER_SETTINGS_PATH, steerSettings } from "./steer.
 import { storageFailed } from "./storage.ts";
 import { clearSupersededFailure, forgetSupervisorUpdates, type SupervisorUpdateMessage } from "./supervisor-updates";
 import { armTenantAlarm } from "./tenant-alarm.ts";
-import type { TenantInput } from "./tenant-api.ts";
+import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { appendEvent, type NewTenantEvent } from "./tenant-events.ts";
 import {
   chunkKey,
@@ -239,7 +237,7 @@ export interface NewSession {
 
 export type StartInput = Omit<NewSession, "hosts">;
 
-export type SessionFilter = z.infer<typeof SessionFilterSchema>;
+export type SessionFilter = TenantInput<"listSessions">["filter"];
 type SessionStartedBy = Session["startedBy"];
 type SessionTagsPatch = z.infer<typeof SessionTagsPatchSchema>;
 type SetTags = z.infer<typeof SetSessionTagsResultSchema>["tagged"];
@@ -390,6 +388,7 @@ type SessionViewRow = SessionRow & {
 };
 
 type PersonaRow = {
+  name: string;
   boxMemoryMib: number;
   boxDiskMib: number;
   boxRetention: BoxRetention;
@@ -1337,14 +1336,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected personaRow(personaId: string): PersonaRow | null {
     const [row] = this.ctx.storage.sql
       .exec<{
+        name: string;
         box_memory_mib: number;
         box_disk_mib: number;
         box_retention: BoxRetention;
         tumpel_mcp: number;
-      }>("SELECT box_memory_mib, box_disk_mib, box_retention, tumpel_mcp FROM personas WHERE persona_id = ?", personaId)
+      }>(
+        "SELECT name, box_memory_mib, box_disk_mib, box_retention, tumpel_mcp FROM personas WHERE persona_id = ?",
+        personaId,
+      )
       .toArray();
     if (row === undefined) return null;
     return {
+      name: row.name,
       boxMemoryMib: row.box_memory_mib,
       boxDiskMib: row.box_disk_mib,
       boxRetention: row.box_retention,
@@ -2419,14 +2423,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
     caller?: TenantInput<"sendTurn">["caller"],
     turnId: string = newId(),
   ): TurnRow {
+    const notice = downConnectorNotice(sessionConnectorUses(this.ctx.storage.sql, session.session_id));
+    const prompt = notice === null ? send.prompt : `${send.prompt}\n\n${notice}`;
     const turn: TurnRow = {
       turn_id: turnId,
       session_id: session.session_id,
       host_id: hostId,
       box_id: boxId,
-      prompt: send.prompt,
+      prompt,
       goal: send.goal ?? null,
-      warning: null,
+      warning: notice,
       state: "Offered",
       offer_sent: 0,
       line_count: 0,
@@ -2448,6 +2454,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
       turn.created_at,
       turn.updated_at,
     );
+    if (notice !== null) {
+      this.ctx.storage.sql.exec(
+        "INSERT INTO turn_warnings (turn_id, warning, created_at) VALUES (?, ?, ?)",
+        turn.turn_id,
+        notice,
+        now,
+      );
+    }
     if (turn.goal !== null) {
       this.ctx.storage.sql.exec(
         "INSERT INTO turn_goals (turn_id, goal, created_at) VALUES (?, ?, ?)",
@@ -3253,9 +3267,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const image = await this.imageAvailability(input.harness, input.harnessVersion, now);
     if (image.kind === "ReleaseUnreadable") return image;
     if (await deployDraining(this.env.RELEASES)) return { kind: "Draining" };
-    const uses = personaConnectorUses(this.ctx.storage.sql, start.personaId);
-    const unusable = uses.filter((use) => !use.usable).map((use) => use.name);
-    if (unusable.length > 0) return { kind: "ConnectorDisconnected", names: unusable };
     const persona = this.boxSize(start.personaId);
     const box = { boxMemoryMib: persona.boxMemoryMib, boxDiskMib: persona.boxDiskMib };
     const usages = this.listHostUsage(tenantId);
@@ -3343,6 +3354,70 @@ export abstract class TenantSessions extends DurableObject<Env> {
     await this.wakeDiskShort(tenantId, [queued.box.boxDiskMib]);
     const session = this.presentSession(tenantId, sessionId);
     return { kind: "Started", started: { session, turn: session.lastTurn } };
+  }
+
+  changeMerged(input: TenantInput<"changeMerged">): TenantResult<"changeMerged">["merged"] {
+    const { changeMerges, personas, sessionIssues, sessions } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const merge = and(eq(changeMerges.repository, input.repository), eq(changeMerges.pullNumber, input.pullNumber));
+    const recorded = db.select({ pullNumber: changeMerges.pullNumber }).from(changeMerges).where(merge).get();
+    if (recorded !== undefined) return { kind: "Recorded" };
+    const rows = db
+      .select({
+        sessionId: sessions.sessionId,
+        repository: sessions.repository,
+        personaId: sessions.personaId,
+        personaName: personas.name,
+        model: sessions.model,
+      })
+      .from(sessionIssues)
+      .innerJoin(sessions, eq(sessions.sessionId, sessionIssues.sessionId))
+      .leftJoin(personas, eq(personas.personaId, sessions.personaId))
+      .where(and(eq(sessions.repository, input.repository), eq(sessionIssues.branch, input.branch)))
+      .orderBy(sessions.createdAt, sessions.sessionId)
+      .all();
+    const [row, ...others] = rows;
+    if (row === undefined) return { kind: "Unmatched" };
+    if (others.length > 0) return { kind: "Ambiguous", sessionIds: rows.map(({ sessionId }) => sessionId) };
+    const personaName = row.personaName;
+    if (personaName === null) {
+      throw new Error(
+        `session ${row.sessionId} merged pull request ${input.pullNumber} on ${row.repository}, but its persona ${row.personaId} no longer exists, so the merge has no persona name to record`,
+      );
+    }
+    const point = changeMergedPointOf(input.tenantId, {
+      metric: CHANGE_MERGED_METRIC,
+      at: new Date(input.mergedAt).toISOString(),
+      value: 1,
+      dimensions: {
+        personaId: row.personaId,
+        personaName,
+        sessionId: row.sessionId,
+        repository: row.repository,
+        pull: String(input.pullNumber),
+        model: row.model,
+      },
+    });
+    this.env.METRICS.writeDataPoint(point);
+    this.ctx.storage.transactionSync(() => {
+      const inserted = db
+        .insert(changeMerges)
+        .values({ repository: input.repository, pullNumber: input.pullNumber })
+        .onConflictDoNothing()
+        .returning({ pullNumber: changeMerges.pullNumber })
+        .all();
+      if (inserted.length === 0) return;
+      this.appendEvent(
+        {
+          event: "ChangeMerged",
+          repository: row.repository,
+          commitRange: input.commitRange,
+          sessionId: row.sessionId,
+        },
+        input.now,
+      );
+    });
+    return { kind: "Recorded" };
   }
 
   private recordIssue(sessionId: string, issue: IssueOfSession | null): void {
@@ -3653,12 +3728,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
         refusal: credential,
       };
     }
-    const uses =
-      placed === null
-        ? personaConnectorUses(this.ctx.storage.sql, session.persona_id)
-        : sessionConnectorUses(this.ctx.storage.sql, sessionId);
-    const unusable = uses.filter((use) => !use.usable).map((use) => use.name);
-    if (unusable.length > 0) return { kind: "ConnectorDisconnected", names: unusable };
     if (draining) return { kind: "Draining" };
     if (placed === null) return this.sendQueued(tenantId, sessionId, send, caller, now, claim);
     if (this.inFlightTurns(sessionId).length > 0)
@@ -4572,6 +4641,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
       keyset = [after.created_at, filter.after];
     }
     const stale = this.staleHosts();
+    const newestFirst = filter.order === "NewestFirst";
+    const direction = newestFirst ? "DESC" : "ASC";
+    const keysetPredicate = (alias: string) =>
+      keyset.length === 0
+        ? ""
+        : newestFirst
+          ? `AND (${alias}.created_at, ${alias}.session_id) < (?11, ?12)`
+          : `AND (${alias}.created_at, ${alias}.session_id) > (?11, ?12)`;
     const placed = this.ctx.storage.sql
       .exec<SessionViewRow>(
         `${SESSION_VIEW_SELECT} WHERE (?1 IS NULL OR s.state = ?1) AND (?2 IS NULL OR s.host_id = ?2)
@@ -4580,26 +4657,40 @@ export abstract class TenantSessions extends DurableObject<Env> {
           WHERE wanted.value NOT IN (SELECT tag FROM session_tags WHERE session_tags.session_id = s.session_id))
         AND NOT EXISTS (SELECT 1 FROM prebuild_sessions WHERE prebuild_sessions.session_id = s.session_id)
         AND (?5 IS NULL OR g.trigger_id = ?5)
-        ${keyset.length === 0 ? "" : "AND (s.created_at, s.session_id) > (?7, ?8)"}
-        ORDER BY s.created_at, s.session_id LIMIT ?6`,
+        AND (?6 IS NULL OR s.persona_id = ?6)
+        AND (?7 IS NULL OR s.created_at >= ?7)
+        AND (?8 IS NULL OR s.created_at <= ?8)
+        AND (?9 IS NULL OR instr(lower(coalesce(s.name, '')), ?9) > 0 OR instr(lower(coalesce(i.title, '')), ?9) > 0)
+        ${keysetPredicate("s")}
+        ORDER BY s.created_at ${direction}, s.session_id ${direction} LIMIT ?10`,
         filter.state ?? null,
         filter.hostId ?? null,
         filter.lastTurnBefore ?? null,
         JSON.stringify(filter.tags ?? []),
         filter.triggerId ?? null,
+        filter.personaId ?? null,
+        filter.startedAfter ?? null,
+        filter.startedBefore ?? null,
+        filter.title?.toLowerCase() ?? null,
         filter.limit ?? -1,
         ...keyset,
       )
       .toArray()
       .map((row) => toSession(tenantId, row, stale));
     return [...placed, ...this.listQueued(tenantId, filter, keyset)]
-      .sort((a, b) => a.createdAt - b.createdAt || (a.sessionId < b.sessionId ? -1 : 1))
+      .sort((a, b) =>
+        newestFirst
+          ? b.createdAt - a.createdAt || (a.sessionId < b.sessionId ? 1 : -1)
+          : a.createdAt - b.createdAt || (a.sessionId < b.sessionId ? -1 : 1),
+      )
       .slice(0, filter.limit);
   }
 
   private listQueued(tenantId: string, filter: SessionFilter, keyset: [number, string] | []): Session[] {
     if (filter.hostId !== undefined) return [];
     if (filter.state !== undefined && filter.state !== "Queued") return [];
+    const newestFirst = filter.order === "NewestFirst";
+    const direction = newestFirst ? "DESC" : "ASC";
     return this.ctx.storage.sql
       .exec<{ session_id: string }>(
         `SELECT q.session_id FROM queued_starts q
@@ -4608,11 +4699,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
         AND NOT EXISTS (SELECT 1 FROM json_each(?2) AS wanted
           WHERE wanted.value NOT IN (SELECT value FROM json_each(q.input, '$.tags')))
         AND (?3 IS NULL OR json_extract(q.input, '$.input.startedBy.triggerId') = ?3)
-        ${keyset.length === 0 ? "" : "AND (q.created_at, q.session_id) > (?5, ?6)"}
-        ORDER BY q.created_at, q.session_id LIMIT ?4`,
+        AND (?4 IS NULL OR json_extract(q.input, '$.input.start.personaId') = ?4)
+        AND (?5 IS NULL OR q.created_at >= ?5)
+        AND (?6 IS NULL OR q.created_at <= ?6)
+        AND (?7 IS NULL OR instr(lower(coalesce(json_extract(q.input, '$.issue.title'), '')), ?7) > 0)
+        ${keyset.length === 0 ? "" : newestFirst ? "AND (q.created_at, q.session_id) < (?9, ?10)" : "AND (q.created_at, q.session_id) > (?9, ?10)"}
+        ORDER BY q.created_at ${direction}, q.session_id ${direction} LIMIT ?8`,
         filter.lastTurnBefore ?? null,
         JSON.stringify(filter.tags ?? []),
         filter.triggerId ?? null,
+        filter.personaId ?? null,
+        filter.startedAfter ?? null,
+        filter.startedBefore ?? null,
+        filter.title?.toLowerCase() ?? null,
         filter.limit,
         ...keyset,
       )
@@ -4904,18 +5003,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.failTurn(tenantId, turnId, "CredentialRefused", detail, iso(now));
       return { kind: "Withdrawn" };
     }
-    const uses = sessionConnectorUses(this.ctx.storage.sql, session.session_id);
-    const unusable = uses.filter((use) => !use.usable).map((use) => use.name);
-    if (unusable.length > 0) {
-      await this.failTurn(
-        tenantId,
-        turnId,
-        "ConnectorDisconnected",
-        `${disconnectedDetail(unusable)}; ${DISCONNECTED_FIX}`,
-        iso(now),
-      );
-      return { kind: "Withdrawn" };
-    }
+    const uses = sessionConnectorUses(this.ctx.storage.sql, session.session_id).filter((use) => use.usable);
     const prebuild = this.hostPrebuild(session.session_id);
     const recall =
       session.harness === "ClaudeCode" && prebuild === null
@@ -5134,6 +5222,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       personaFiles,
       tools: [],
       image: guest.image,
+      personaId: session.persona_id,
+      personaName: persona.name,
       ...identity.identity,
     };
   }

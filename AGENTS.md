@@ -14,6 +14,10 @@ Always follow `rules/errors.md`, `rules/coding-standards.md` and `rules/architec
 - When committing or opening a pull request, follow `rules/commits-and-prs.md`.
 - When writing text a user reads, docs, an issue or a PR body, follow `rules/writing.md`.
 
+## Connectors
+
+The control plane is generic. Code never branches on a connector, a provider or a third-party product by name or id, and no file or module is named after one. Behaviour that one provider needs becomes a generic capability that any connector declares in its configuration or in the protocol, the TypeSpec in tumpel/protocol. A reviewer rejects a pull request that adds a product name to `packages/control-plane/src`.
+
 ## Commands
 
 - `npm install` installs dependencies.

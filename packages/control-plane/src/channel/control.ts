@@ -25,6 +25,7 @@ import {
   type Ledger,
   type LedgerStore,
   type MetricBatch,
+  PERSONA_CHANNEL_PROTOCOL,
   type Port,
   type PreparedClaudeSetup,
   type PreparedOffer,
@@ -164,7 +165,18 @@ export const prepare = async (stored: StoredControlMessage, context: ControlCont
   if (stored.type !== "TurnOffer") return stored;
   const prepared = await context.prepareOffer(stored);
   if (prepared.kind === "Withdrawn") return { type: "TurnWithdrawn", turnId: stored.turnId };
-  const { credential, lastLineSeq, snapshots, personaFiles, tools, image, gitAuthorName, gitAuthorEmail } = prepared;
+  const {
+    credential,
+    lastLineSeq,
+    snapshots,
+    personaFiles,
+    tools,
+    image,
+    gitAuthorName,
+    gitAuthorEmail,
+    personaId,
+    personaName,
+  } = prepared;
   return {
     ...stored,
     credential,
@@ -175,6 +187,8 @@ export const prepare = async (stored: StoredControlMessage, context: ControlCont
     image,
     gitAuthorName,
     gitAuthorEmail,
+    personaId,
+    personaName,
   };
 };
 
@@ -189,9 +203,11 @@ const spokenAt = (
     if (message.type === "ClaudeSetupBoxOffer" && message.harness === "Antigravity")
       return { type: "ClaudeSetupBoxDiscard", claudeSetupId: message.claudeSetupId, boxId: message.boxId };
   }
-  if (message.type === "TurnOffer" && protocolVersion < TOOLS_CHANNEL_PROTOCOL) {
-    const { tools: _unspoken, ...offer } = message;
-    return offer;
+  if (message.type === "TurnOffer" && protocolVersion < PERSONA_CHANNEL_PROTOCOL) {
+    const { personaId: _persona, personaName: _name, ...offer } = message;
+    if (protocolVersion >= TOOLS_CHANNEL_PROTOCOL) return offer;
+    const { tools: _unspoken, ...beforeTools } = offer;
+    return beforeTools;
   }
   return message.type === "ClaudeSetupBoxOffer" &&
     message.boxMemoryMib !== undefined &&

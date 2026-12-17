@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { binOf } from "../src/metrics-histogram.ts";
 import {
   type AnalyticsTable,
+  decodeCursor,
   type Instrument,
   MAX_GROUPS,
   type MetricSeriesQuery,
@@ -56,7 +57,7 @@ test("a filter ORs the values of one dimension across every slot and ANDs differ
   const slots = Array.from({ length: 8 }, (_, slot) => `blob${5 + slot}`);
   assert.ok(sql.includes(`(${slots.map((blob) => `${blob} IN ('harness=Pi', 'harness=Codex')`).join(" OR ")})`));
   assert.ok(sql.includes(` AND (${slots.map((blob) => `${blob} IN ('model=a')`).join(" OR ")})`));
-  assert.match(sql, /^SELECT .* WHERE index1 = 'tenant-1' AND blob1 = 'turn\.cost' AND /);
+  assert.ok(sql.includes(`FROM tumpel_metrics WHERE index1 = 'tenant-1' AND blob1 = 'turn.cost' AND `));
   assert.match(sql, / LIMIT 10001$/);
 });
 
@@ -118,6 +119,45 @@ test("group-by keys each row by its slot value and folds groups past the cap int
   );
   assert.deepEqual(set.series.at(-1)?.group, { model: OTHER_GROUP });
   assert.equal(set.series.at(-1)?.points[0]?.count, 5);
+});
+
+test("a series query grouped by model returns one series per model for each persona metric", () => {
+  const query: MetricSeriesQuery = { from: iso(T0), to: iso(T0 + HOUR), bucket: "Hour", groupBy: ["model"] };
+  const instruments: Instrument[] = [
+    { metric: "turn.tokens", unit: "{token}", kind: "Turn", description: "Tokens of one turn, by tokenKind" },
+    { metric: "turn.duration", unit: "s", kind: "Turn", description: "Wall-clock run time of one turn" },
+    { metric: "change.lines", unit: "{line}", kind: "Turn", description: "Lines added in a turn's pushed commits" },
+    {
+      metric: "change.merged",
+      unit: "{change}",
+      kind: "Sample",
+      description: "A change merged into a session's repository",
+    },
+  ];
+  for (const instrument of instruments) {
+    const planned = value(planSeriesQuery(TABLE, instrument.metric, query, T0, METRICS_LIMITS));
+    if (instrument.metric === "change.merged") assert.ok(planned.sql.includes("blob3 = 'control-plane'"));
+    const set = value(
+      seriesSet(
+        instrument,
+        query,
+        planned,
+        rowsOf([
+          { bucket: 0, value: 10, groups: ["model=opus"] },
+          { bucket: 0, value: 20, groups: ["model=opus"] },
+          { bucket: 0, value: 5, groups: ["model=kimi"] },
+        ]),
+        METRICS_LIMITS,
+      ),
+    );
+    assert.deepEqual(
+      set.series.map(({ group, points }) => ({ group, count: points[0]?.count, sum: points[0]?.sum })),
+      [
+        { group: { model: "opus" }, count: 2, sum: 30 },
+        { group: { model: "kimi" }, count: 1, sum: 5 },
+      ],
+    );
+  }
 });
 
 test("Day buckets start at midnight in the offset of from", () => {
@@ -245,13 +285,13 @@ test("the catalog lists declared metrics with each dimension's values and series
 test("turns page in order and the next page's query starts after the cursor", () => {
   const window = { from: "2026-11-16T11:00:00+01:00", to: iso(T0 + HOUR) };
   const first = value(planTurnQuery(TABLE, "turn.cost", window, 2));
-  const rows = [0, 1, 2].map((index) => ({
-    at: T0 + index * 60_000,
-    turnId: `turn-${index}`,
-    sessionId: "session-1",
-    value: index,
-    dimensions: '{"harness":"Pi"}',
-  }));
+  const input = '{"harness":"Pi","tokenKind":"Input"}';
+  const output = '{"harness":"Pi","tokenKind":"Output"}';
+  const rows = [
+    { at: T0, turnId: "turn-0", sessionId: "session-1", value: 0, dimensions: input },
+    { at: T0 + 60_000, turnId: "turn-1", sessionId: "session-1", value: 1, dimensions: input },
+    { at: T0 + 60_000, turnId: "turn-1", sessionId: "session-1", value: 1, dimensions: output },
+  ];
 
   const page = turnPage(rows, window, first);
   assert.deepEqual(
@@ -262,14 +302,27 @@ test("turns page in order and the next page's query starts after the cursor", ()
     ],
   );
   assert.equal(page.finished, false);
-  assert.deepEqual(page.points[0]?.dimensions, { harness: "Pi" });
+  assert.deepEqual(page.points[0]?.dimensions, { harness: "Pi", tokenKind: "Input" });
 
   const next = value(planTurnQuery(TABLE, "turn.cost", { ...window, cursor: page.cursor, sessionId: "session-1" }, 2));
-  assert.ok(next.sql.includes(`(double2 > ${T0 + 60_000} OR (double2 = ${T0 + 60_000} AND blob3 > 'turn-1'))`));
+  assert.ok(
+    next.sql.includes(
+      `(double2 > ${T0 + 60_000} OR (double2 = ${T0 + 60_000} AND (blob3 > 'turn-1' OR (blob3 = 'turn-1' AND (double1 > 1 OR (double1 = 1 AND blob2 > '${input}'))))))`,
+    ),
+  );
   assert.ok(next.sql.includes("blob4 = 'session-1'"));
-  assert.ok(next.sql.endsWith("ORDER BY at, turnId LIMIT 3"));
+  assert.ok(next.sql.endsWith("ORDER BY at, turnId, value, dimensions LIMIT 3"));
 
   const garbled = planTurnQuery(TABLE, "turn.cost", { ...window, cursor: "not-a-cursor" });
   assert.ok(!garbled.ok);
   assert.equal(garbled.problem.code, "InvalidRequest");
+});
+
+test("a turns cursor round-trips dimension values outside Latin-1", () => {
+  const window = { from: iso(T0), to: iso(T0 + HOUR) };
+  const plan = value(planTurnQuery(TABLE, "turn.cost", window, 1));
+  const dimensions = '{"personaName":"Wise 雪"}';
+  const page = turnPage([{ at: T0, turnId: "turn-0", sessionId: "session-1", value: 0, dimensions }], window, plan);
+  assert.equal(page.finished, true);
+  assert.deepEqual(decodeCursor(page.cursor), { at: T0, turnId: "turn-0", value: 0, dimensions });
 });

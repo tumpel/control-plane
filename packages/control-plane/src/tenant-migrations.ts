@@ -144,6 +144,7 @@ import tenant0137 from "../migrations/tenant/0137_rate_limit_wakes.sql";
 import tenant0138 from "../migrations/tenant/0138_secret_set_revisions.sql";
 import tenant0139 from "../migrations/tenant/0139_due_send_attempts.sql";
 import tenant0140 from "../migrations/tenant/0140_idle_signals.sql";
+import tenant0141 from "../migrations/tenant/0141_change_merges.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -293,4 +294,5 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0138_secret_set_revisions", sql: tenant0138 },
   { name: "0139_due_send_attempts", sql: tenant0139 },
   { name: "0140_idle_signals", sql: tenant0140 },
+  { name: "0141_change_merges", sql: tenant0141 },
 ];

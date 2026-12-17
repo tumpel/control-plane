@@ -194,6 +194,8 @@ export const UNMETERED: ScenarioLimits = {
 
 export type Host = Supervisor;
 
+type TenantMetricsStore = { record(batch: unknown): void };
+
 type TenantSteps = {
   expireSubscriptions(now: number): void;
 };
@@ -205,6 +207,11 @@ export class World {
   private readonly hosts = new Map<string, Supervisor>();
   private readonly dispatcher = new Agent();
   readonly dataPoints: { blobs?: string[]; doubles?: number[]; indexes?: string[] }[] = [];
+  readonly analytics = {
+    writeDataPoint: (point: World["dataPoints"][number]): void => {
+      this.dataPoints.push(point);
+    },
+  };
   readonly deletionSends: DeletionSend[] = [];
   readonly deletionDeliveries: DeletionDelivery[] = [];
   private delivered = 0;
@@ -281,7 +288,7 @@ export class World {
       EVENTS: this.runtime.namespace(EventChannel, () => env),
       WEBHOOKS: options.webhookSenders === "Running" ? this.runtime.namespace(WebhookSender, () => env) : unreachable(),
       TENANT_METRICS: this.runtime.namespace(TenantMetrics, () => env),
-      METRICS: { writeDataPoint: (point: World["dataPoints"][number]) => this.dataPoints.push(point) },
+      METRICS: this.analytics,
       METRICS_DATASET: "tumpel_metrics_scenario",
       OPENROUTER_ORIGIN: "https://openrouter.scenario.test",
       TUMPEL_SETTINGS: SETTINGS,
@@ -851,8 +858,8 @@ export class World {
     return this.tenants.instance(TENANT_ID).object as TenantSteps;
   }
 
-  tenantMetrics(): { record(batch: unknown): void } {
-    return (this.env.TENANT_METRICS as Namespace<{ record(batch: unknown): void }>).instance(TENANT_ID).object;
+  tenantMetrics(): TenantMetricsStore {
+    return (this.env.TENANT_METRICS as Namespace<TenantMetricsStore>).instance(TENANT_ID).object;
   }
 
   tenantSql(): SqlStorage {
