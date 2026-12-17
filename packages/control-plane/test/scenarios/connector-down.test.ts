@@ -91,8 +91,9 @@ test("a disconnected connector is left out of a turn instead of refusing it", as
   assert.ok(names.includes("tumpel"), `the other connectors still run: ${names.join(", ")}`);
 
   const sql = world.tenantSql();
-  const warning = sql.exec<{ warning: string }>("SELECT warning FROM turn_warnings WHERE turn_id = ?", turnId).one()
-    .warning;
+  const warning = sql
+    .exec<{ warning: string }>("SELECT warning FROM turn_warnings WHERE turn_id = ?", turnId)
+    .one().warning;
   assert.match(warning, /the connector notes is not connected/);
 
   const listed = await world.fetch(world.owner, "GET", "/v1/connectors");
