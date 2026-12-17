@@ -61,14 +61,13 @@ export const armTenantAlarm = async (
     .orderBy(snapshotDeletions.retryAt)
     .limit(1)
     .get();
-  const pushDue =
-    pushRecoveryAt ??
-    (db
-      .select({ dueAt: pushDeliveries.dueAt })
-      .from(pushDeliveries)
-      .orderBy(pushDeliveries.dueAt)
-      .limit(1)
-      .get()?.dueAt ?? Number.POSITIVE_INFINITY);
+  const push = db
+    .select({ dueAt: pushDeliveries.dueAt })
+    .from(pushDeliveries)
+    .orderBy(pushDeliveries.dueAt)
+    .limit(1)
+    .get();
+  const pushDue = pushRecoveryAt ?? push?.dueAt ?? Number.POSITIVE_INFINITY;
   const expiryAt = sql<number>`${sql.raw(epochMillis(subscriptions.expiresAt.name))}`;
   const expiry = db
     .select({ expiryAt })
