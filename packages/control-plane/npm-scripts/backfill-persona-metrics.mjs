@@ -336,7 +336,9 @@ const main = async () => {
     console.log(`turn points after: ${afterTotal}, with personaId and model: ${afterEnriched}`);
     console.log(`personaId series after: ${personaSeries.size}, personas with turns: ${personasWithTurns.size}`);
     for (const [metric, coverage] of coverageByMetric) {
-      console.log(`${metric}: ${coverage.withModel}/${coverage.total} points carry model, ${coverage.modelCount} model series`);
+      console.log(
+        `${metric}: ${coverage.withModel}/${coverage.total} points carry model, ${coverage.modelCount} model series`,
+      );
     }
     console.log(`turn points whose session is gone: ${withoutSession}`);
     console.log(`turn points with all eight dimension slots occupied, left uncorrected: ${saturated}`);
