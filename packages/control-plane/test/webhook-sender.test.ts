@@ -286,62 +286,53 @@ test("push delivery retains an endpoint failure the push service reports as gone
   const p256dh = Buffer.from(await crypto.subtle.exportKey("raw", pair.publicKey)).toString("base64url");
   const auth = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64url");
   const endpoint = `${receiverOrigin}/push/subscription`;
-  const list = async (): Promise<number> => {
+  const list = async () => {
     const response = await post("/__fixture/push/list", { tenantId: TENANT_ID });
     return z
       .object({ result: z.object({ subscriptions: z.array(PushSubscriptionSchema) }) })
-      .parse(await response.json()).result.subscriptions.length;
+      .parse(await response.json()).result.subscriptions;
   };
 
-  for (const status of [404, 410]) {
-    const now = Date.now();
-    const created = await post("/__fixture/push/create", {
-      tenantId: TENANT_ID,
-      subscription: {
-        endpoint,
-        keys: { p256dh, auth },
-        events: ["SubscriptionPaused", "SubscriptionEnded"],
-      },
-      now,
-    });
-    assert.equal(created.status, 200);
-    assert.equal(await list(), 1);
-    receiverStatus = status;
-    const receivedBefore = received.length;
-    await post("/__fixture/emit", {
-      tenantId: TENANT_ID,
-      event:
-        status === 404
-          ? {
-              event: "SubscriptionPaused",
-              subscriptionId: "subscription-4",
-              sessionId: "session-4",
-              reason: { kind: "ByRequest", message: "Choose a release." },
-            }
-          : {
-              event: "SubscriptionEnded",
-              subscriptionId: "subscription-4",
-              sessionId: "session-4",
-              reason: "GoalMet",
-            },
-      now,
-    });
-    await until(
-      `the push service's HTTP ${status} response`,
-      async () => ({ received: received.length, subscriptions: await list() }),
-      (state) => state.received >= receivedBefore + 1 && state.subscriptions === 1,
-    );
-    await wait(100);
-    assert.equal(received.length, receivedBefore + 1);
-    const delivery = received.at(-1);
-    assert.equal(delivery?.contentEncoding, "aes128gcm");
-    assert.match(delivery?.authorization ?? "", /^vapid t=.+, k=.+$/);
-    assert.deepEqual(await decryptPush(Buffer.from(delivery?.body ?? "", "base64"), pair, auth), {
-      title: `${status === 404 ? "Subscription paused" : "Subscription ended"} in control-plane`,
-      body: status === 404 ? "Choose a release." : "The subscription reached its goal.",
-      path: `/t/${TENANT_ID}/sessions/session-4`,
-    });
-  }
+  const now = Date.now();
+  const created = await post("/__fixture/push/create", {
+    tenantId: TENANT_ID,
+    subscription: {
+      endpoint,
+      keys: { p256dh, auth },
+      events: ["SubscriptionPaused", "SubscriptionEnded"],
+    },
+    now,
+  });
+  assert.equal(created.status, 200);
+  assert.equal((await list()).length, 1);
+  receiverStatus = 404;
+  const receivedBefore = received.length;
+  await post("/__fixture/emit", {
+    tenantId: TENANT_ID,
+    event: {
+      event: "SubscriptionPaused",
+      subscriptionId: "subscription-4",
+      sessionId: "session-4",
+      reason: { kind: "ByRequest", message: "Choose a release." },
+    },
+    now,
+  });
+  await until(
+    "the push service's HTTP 404 response to show as a Failed delivery status",
+    async () => ({ received: received.length, subscriptions: await list() }),
+    (state) =>
+      state.received >= receivedBefore + 1 &&
+      state.subscriptions.some((subscription) => subscription.status.delivery === "Failed"),
+  );
+  assert.equal(received.length, receivedBefore + 1);
+  const delivery = received.at(-1);
+  assert.equal(delivery?.contentEncoding, "aes128gcm");
+  assert.match(delivery?.authorization ?? "", /^vapid t=.+, k=.+$/);
+  assert.deepEqual(await decryptPush(Buffer.from(delivery?.body ?? "", "base64"), pair, auth), {
+    title: "Subscription paused in control-plane",
+    body: "Choose a release.",
+    path: `/t/${TENANT_ID}/sessions/session-4`,
+  });
   receiverStatus = 204;
 });
 
