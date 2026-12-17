@@ -1,0 +1,121 @@
+.tp-page {
+  background: var(--fabric-wash);
+  background-attachment: fixed;
+  line-height: 1.7;
+  letter-spacing: 0.012em;
+}
+
+.tp-page a {
+  color: var(--fabric-accent);
+}
+
+.tp-header {
+  background: transparent;
+}
+
+.tp-page .tp-brand {
+  font-weight: 500;
+}
+
+.tp-main {
+  margin-top: 32px;
+  margin-bottom: 40px;
+  padding: 24px;
+  background: var(--card);
+  color: var(--card-foreground);
+  border-radius: 7px;
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--foreground) 10%, transparent),
+    var(--fabric-shadow-soft);
+  flex: none;
+}
+
+.tp-title {
+  align-items: center;
+  margin-bottom: 8px;
+  font-size: 20px;
+  line-height: 1.35;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+
+.tp-mark,
+.tp-mark svg {
+  width: 22px;
+  height: 22px;
+  margin-top: 0;
+}
+
+.tp-content {
+  color: var(--muted-foreground);
+  font-size: 14px;
+}
+
+.tp-fix {
+  color: var(--foreground);
+  font-weight: 500;
+}
+
+.tp-steps li,
+.tp-alert,
+.tp-result {
+  border-radius: 7px;
+}
+
+.tp-form label {
+  font-weight: 500;
+}
+
+.tp-form input,
+.tp-form select {
+  min-height: 36px;
+  background: color-mix(in srgb, var(--fabric-surface2) 40%, var(--fabric-surface));
+  border-color: var(--input);
+}
+
+.tp-page .tp-button {
+  min-height: 32px;
+  padding: 6px 12px;
+  background: var(--background);
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.tp-page .tp-button-primary {
+  background: var(--primary);
+  border-color: transparent;
+}
+
+.tp-next {
+  margin-top: 16px;
+  padding-top: 16px;
+}
+
+.tp-footer {
+  border-top: none;
+}
+
+.tp-footer nav {
+  padding-top: 0;
+}
+
+@media (max-width: 560px) {
+  .tp-main {
+    margin: 16px;
+    width: auto;
+    padding: 20px 16px;
+  }
+
+  .tp-title {
+    font-size: 19px;
+  }
+
+  .tp-page .tp-button {
+    min-height: 44px;
+  }
+
+  .tp-form input,
+  .tp-form select {
+    min-height: 44px;
+  }
+}

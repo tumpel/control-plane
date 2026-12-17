@@ -1,6 +1,7 @@
 import { linksFor, type Page, type PageContext, type ServerLinks, shellDocument } from "@tumpel/pages";
 import shell from "@tumpel/pages/shell.css";
-import tokens from "@tumpel/pages/tokens.css";
+import fabricShell from "./fabric-shell.css";
+import tokens from "./fabric-tokens.css";
 import { APP_SETUP_PATH, GITHUB_WEB } from "./github.ts";
 
 export const CONSENT_CSRF_COOKIE = "__Host-tumpel_connect";
@@ -61,7 +62,7 @@ export const htmlPage = (
 ): Response => {
   const links = linksOf(env, url);
   const context = { links, path: `${url.pathname}${url.search}`, at: new Date() };
-  return new Response(shellDocument(build(links, context), context, { tokens, shell }), {
+  return new Response(shellDocument(build(links, context), context, { tokens, shell: `${shell}${fabricShell}` }), {
     status,
     headers: {
       "content-type": "text/html; charset=utf-8",

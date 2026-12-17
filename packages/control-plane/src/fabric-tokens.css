@@ -1,0 +1,75 @@
+:root {
+  color-scheme: light dark;
+  --fabric-bg: #f5f6f8;
+  --fabric-surface: #fff;
+  --fabric-surface2: #edeff4;
+  --fabric-ink: #171a20;
+  --fabric-dim: #5a6373;
+  --fabric-line: #e2e5eb;
+  --fabric-line2: #d2d7e0;
+  --fabric-accent: #3451b2;
+  --fabric-on-accent: #fff;
+  --fabric-good: #157a42;
+  --fabric-warn: #96670a;
+  --fabric-bad: #b63e34;
+  --fabric-chart-1: #2866b1;
+  --fabric-chart-3: #087858;
+  --fabric-chart-7: #7047a8;
+  --fabric-primary: color-mix(in srgb, var(--fabric-accent) 78%, var(--fabric-ink));
+  --fabric-tint: 15%;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fabric-bg: #111318;
+    --fabric-surface: #1a1d24;
+    --fabric-surface2: #232733;
+    --fabric-ink: #e7eaf0;
+    --fabric-dim: #9aa3b2;
+    --fabric-line: #2a2f3a;
+    --fabric-line2: #394050;
+    --fabric-accent: #93aaff;
+    --fabric-on-accent: #121419;
+    --fabric-good: #56c988;
+    --fabric-warn: #d9a441;
+    --fabric-bad: #e4766c;
+    --fabric-chart-1: #80b5f5;
+    --fabric-chart-3: #65cda8;
+    --fabric-chart-7: #bea6ee;
+    --fabric-primary: color-mix(in srgb, var(--fabric-accent) 62%, var(--fabric-ink));
+    --fabric-tint: 24%;
+  }
+}
+
+:root {
+  --radius: 5px;
+  --background: var(--fabric-bg);
+  --foreground: var(--fabric-ink);
+  --card: var(--fabric-surface);
+  --card-foreground: var(--fabric-ink);
+  --primary: var(--fabric-primary);
+  --primary-foreground: var(--fabric-on-accent);
+  --secondary: var(--fabric-surface2);
+  --secondary-foreground: var(--fabric-ink);
+  --muted: var(--fabric-surface2);
+  --muted-foreground: var(--fabric-dim);
+  --accent: var(--fabric-surface2);
+  --accent-foreground: var(--fabric-ink);
+  --destructive: var(--fabric-bad);
+  --destructive-foreground: var(--fabric-on-accent);
+  --success: var(--fabric-good);
+  --success-foreground: var(--fabric-on-accent);
+  --warning: var(--fabric-warn);
+  --warning-foreground: var(--fabric-on-accent);
+  --border: color-mix(in srgb, var(--fabric-line) 55%, transparent);
+  --input: color-mix(in srgb, var(--fabric-line2) 80%, transparent);
+  --ring: var(--fabric-accent);
+  --fabric-wash:
+    radial-gradient(1100px 520px at 8% -8%, color-mix(in srgb, var(--fabric-chart-1) 20%, transparent), transparent 70%),
+    radial-gradient(900px 480px at 96% -4%, color-mix(in srgb, var(--fabric-chart-7) 13%, transparent), transparent 70%),
+    radial-gradient(800px 600px at 60% 110%, color-mix(in srgb, var(--fabric-chart-3) 8%, transparent), transparent 70%),
+    var(--fabric-bg);
+  --fabric-shadow-soft:
+    0 1px 2px color-mix(in srgb, var(--fabric-ink) 4%, transparent),
+    0 8px 28px color-mix(in srgb, var(--fabric-ink) 6%, transparent);
+}
