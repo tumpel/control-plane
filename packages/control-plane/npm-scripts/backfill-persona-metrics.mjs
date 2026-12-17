@@ -314,28 +314,29 @@ const main = async () => {
     let afterTotal = 0;
     let afterEnriched = 0;
     const personaSeries = new Set();
-    for (const instrument of afterInstruments) {
-      for (const point of await pageTurns(instrument.metric)) {
-        afterTotal += 1;
-        if (!enriched(point)) continue;
-        afterEnriched += 1;
-        personaSeries.add(point.dimensions.personaId);
-      }
-    }
-    console.log(`turn points before: ${beforeTotal}, without personaId or model: ${beforeUnenriched}`);
-    console.log(`turn points after: ${afterTotal}, with personaId and model: ${afterEnriched}`);
-    console.log(`personaId series after: ${personaSeries.size}, personas with turns: ${personasWithTurns.size}`);
+    const coverageByMetric = new Map();
     for (const instrument of afterInstruments) {
       let total = 0;
       let withModel = 0;
       const models = new Set();
       for (const point of await pageTurns(instrument.metric)) {
+        afterTotal += 1;
         total += 1;
-        if (point.dimensions.model === undefined) continue;
-        withModel += 1;
-        models.add(point.dimensions.model);
+        if (point.dimensions.model !== undefined) {
+          withModel += 1;
+          models.add(point.dimensions.model);
+        }
+        if (!enriched(point)) continue;
+        afterEnriched += 1;
+        personaSeries.add(point.dimensions.personaId);
       }
-      console.log(`${instrument.metric}: ${withModel}/${total} points carry model, ${models.size} model series`);
+      coverageByMetric.set(instrument.metric, { total, withModel, modelCount: models.size });
+    }
+    console.log(`turn points before: ${beforeTotal}, without personaId or model: ${beforeUnenriched}`);
+    console.log(`turn points after: ${afterTotal}, with personaId and model: ${afterEnriched}`);
+    console.log(`personaId series after: ${personaSeries.size}, personas with turns: ${personasWithTurns.size}`);
+    for (const [metric, coverage] of coverageByMetric) {
+      console.log(`${metric}: ${coverage.withModel}/${coverage.total} points carry model, ${coverage.modelCount} model series`);
     }
     console.log(`turn points whose session is gone: ${withoutSession}`);
     console.log(`turn points with all eight dimension slots occupied, left uncorrected: ${saturated}`);
