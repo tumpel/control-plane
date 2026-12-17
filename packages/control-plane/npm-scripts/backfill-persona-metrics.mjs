@@ -162,7 +162,7 @@ const main = async () => {
       }
     }
     let withoutSession = 0;
-    const personaOf = (sessionId) => {
+    const sessionDimensions = (sessionId) => {
       const sessionRow = sessionOf.get(sessionId);
       if (sessionRow === undefined) {
         withoutSession += 1;
@@ -170,7 +170,7 @@ const main = async () => {
       }
       const name = personaNameOf.get(sessionRow.personaId);
       if (name === undefined) throw new Error(`persona ${sessionRow.personaId} of session ${sessionId} has no name`);
-      return { personaId: sessionRow.personaId, personaName: name };
+      return { personaId: sessionRow.personaId, personaName: name, model: sessionRow.model };
     };
 
     const catalog = await unwrapped(await metrics.catalog(window), "the metrics catalog");
@@ -194,7 +194,7 @@ const main = async () => {
         point.value,
         JSON.stringify(
           Object.fromEntries(
-            Object.entries(point.dimensions).filter(([key]) => key !== "personaId" && key !== "personaName"),
+            Object.entries(point.dimensions).filter(([key]) => key !== "personaId" && key !== "personaName" && key !== "model"),
           ),
         ),
       ].join("|");
@@ -214,9 +214,9 @@ const main = async () => {
         if (point.dimensions.personaId !== undefined) continue;
         beforeWithoutPersona += 1;
         if (stamped.has(pointKey(instrument.metric, point))) continue;
-        const persona = personaOf(point.sessionId);
-        if (persona === undefined) continue;
-        const dimensions = { ...point.dimensions, ...persona };
+        const session = sessionDimensions(point.sessionId);
+        if (session === undefined) continue;
+        const dimensions = { ...point.dimensions, ...session };
         if (Object.keys(dimensions).length > METRICS_LIMITS.dimensionsPerPoint) {
           saturated += 1;
           continue;
@@ -253,12 +253,14 @@ const main = async () => {
     let afterTotal = 0;
     let afterWithPersona = 0;
     const personaSeries = new Set();
+    const modelSeries = new Set();
     for (const instrument of turnInstruments) {
       for (const point of await pageTurns(instrument.metric)) {
         afterTotal += 1;
         if (point.dimensions.personaId === undefined) continue;
         afterWithPersona += 1;
         personaSeries.add(point.dimensions.personaId);
+        if (point.dimensions.model !== undefined) modelSeries.add(point.dimensions.model);
       }
     }
     const personasWithTurns = new Set(
@@ -267,6 +269,7 @@ const main = async () => {
     console.log(`turn points before: ${beforeTotal}, without personaId: ${beforeWithoutPersona}`);
     console.log(`turn points after: ${afterTotal}, with personaId: ${afterWithPersona}`);
     console.log(`personaId series after: ${personaSeries.size}, personas with turns: ${personasWithTurns.size}`);
+    console.log(`model series after: ${modelSeries.size}`);
     console.log(`turn points whose session is gone: ${withoutSession}`);
     console.log(`turn points with all eight dimension slots occupied, left uncorrected: ${saturated}`);
 
@@ -291,13 +294,13 @@ const main = async () => {
         skippedDuration += 1;
         continue;
       }
-      const persona = personaOf(start.sessionId);
-      if (persona === undefined) continue;
+      const session = sessionDimensions(start.sessionId);
+      if (session === undefined) continue;
       durations.push({
         metric: "turn.duration",
         at: iso(end.createdAt),
         value: (end.createdAt - start.createdAt) / 1000,
-        dimensions: persona,
+        dimensions: session,
         turnId,
         sessionId: start.sessionId,
       });
