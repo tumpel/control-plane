@@ -68,8 +68,8 @@ import {
   recoveryConfig,
   recoveryEnabled,
   rollForward,
-  type StartOutcome,
   type StartedRun,
+  type StartOutcome,
   seedRehearsal,
   startRun,
 } from "./recovery.ts";

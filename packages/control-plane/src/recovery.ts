@@ -251,9 +251,7 @@ export const startRun = async (
   if (active !== null) {
     throw new Error(`recovery run ${active.started.runId} is unfinished; read it with mode Status`);
   }
-  const restoreBookmark = await storage
-    .getBookmarkForTime(new Date(atIso))
-    .catch(() => null);
+  const restoreBookmark = await storage.getBookmarkForTime(new Date(atIso)).catch(() => null);
   if (restoreBookmark === null) {
     return {
       ok: false,
