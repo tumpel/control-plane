@@ -349,7 +349,11 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
       () => false,
     );
     if (!validKey) {
-      return { kind: "Failed", detail: "the browser returned an invalid P-256 key; register this device again", disable: false };
+      return {
+        kind: "Failed",
+        detail: "the browser returned an invalid P-256 key; register this device again",
+        disable: false,
+      };
     }
     const path = `/t/${encodeURIComponent(event.tenantId)}/sessions/${encodeURIComponent(event.sessionId)}`;
     const data =
