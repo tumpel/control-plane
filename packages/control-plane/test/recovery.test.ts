@@ -2,31 +2,74 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { newId } from "../src/id.ts";
-import { TENANT_ID, World } from "./scenarios/harness/world.ts";
+import { World } from "./scenarios/harness/world.ts";
 
+const TENANT = "13648761-0cbe-413a-9edf-989c480ef4dd";
+const OTHER = "0e52f6d2-9c1a-4b7e-8f3d-2a1b4c5d6e7f";
 const AT = "2026-11-21T23:50:00.000Z";
-const RECOVERY_VARS = { TUMPEL_RECOVERY: { tenants: [TENANT_ID], rehearsalTenants: [TENANT_ID] } };
+const RECOVERY_VARS = { TUMPEL_RECOVERY: { tenants: [TENANT], rehearsalTenants: [TENANT] } };
+
+type Member = { tenantId: string; token: string };
 
 const open = (): Promise<World> => World.open({ vars: RECOVERY_VARS });
 
-const call = (world: World, mode: string, extra: Record<string, unknown> = {}): Promise<Response> =>
-  world.fetch(world.owner, "POST", "/ops/recovery", JSON.stringify({ mode, tenantId: TENANT_ID, ...extra }));
+const member = (world: World, tenantId: string, role: "Owner" | "Member" = "Owner"): Member => {
+  const principalId = `principal-${tenantId}`;
+  const token = newId();
+  const now = Date.now();
+  world.db.sql.exec(
+    "INSERT INTO tenants (tenant_id, name, tier, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+    tenantId,
+    tenantId,
+    "Configured",
+    now,
+    now,
+  );
+  world.db.sql.exec(
+    "INSERT INTO principals (principal_id, email, created_at, updated_at) VALUES (?, ?, ?, ?)",
+    principalId,
+    `${principalId}@scenario.test`,
+    now,
+    now,
+  );
+  world.db.sql.exec(
+    "INSERT INTO memberships (tenant_id, principal_id, role, created_at) VALUES (?, ?, ?, ?)",
+    tenantId,
+    principalId,
+    role,
+    now,
+  );
+  world.db.sql.exec(
+    "INSERT INTO devices (device_id, token_sha256, tenant_id, principal_id, name, created_at, last_used_at) VALUES (?, ?, ?, ?, 'scenario', ?, ?)",
+    newId(),
+    createHash("sha256").update(token).digest("hex"),
+    tenantId,
+    principalId,
+    now,
+    now,
+  );
+  return { tenantId, token };
+};
+
+const call = (world: World, owner: Member, mode: string, extra: Record<string, unknown> = {}): Promise<Response> =>
+  world.fetch(owner, "POST", "/ops/recovery", JSON.stringify({ mode, tenantId: owner.tenantId, ...extra }));
 
 const jsonOf = async (response: Response): Promise<Record<string, never>> =>
   (await response.json()) as Record<string, never>;
 
-const rehearsed = async (): Promise<World> => {
+const rehearsed = async (): Promise<{ world: World; owner: Member }> => {
   const world = await open();
-  const seeded = await call(world, "RehearsalSeed", { rows: 3 });
+  const owner = member(world, TENANT);
+  const seeded = await call(world, owner, "RehearsalSeed", { rows: 3 });
   assert.equal(seeded.status, 200, await seeded.text());
-  await world.tenantStorage(TENANT_ID).notePitrTime(AT);
-  const dropped = await call(world, "RehearsalDrop");
+  await world.tenantStorage(TENANT).notePitrTime(AT);
+  const dropped = await call(world, owner, "RehearsalDrop");
   assert.equal(dropped.status, 200, await dropped.text());
-  return world;
+  return { world, owner };
 };
 
 const exportLines = async (world: World, runId: string, table: string): Promise<string[]> => {
-  const prefix = `recovery/${TENANT_ID}/2026-11-21/${runId}/${table}-`;
+  const prefix = `recovery/${TENANT}/2026-11-21/${runId}/${table}-`;
   const keys = world.store
     .copy()
     .map(([name]) => name)
@@ -51,8 +94,8 @@ type RunPhase =
       finished: { identical: boolean; exported: boolean };
     };
 
-const status = async (world: World): Promise<{ held: boolean; runs: RunPhase[] }> => {
-  const response = await call(world, "Status");
+const status = async (world: World, owner: Member): Promise<{ held: boolean; runs: RunPhase[] }> => {
+  const response = await call(world, owner, "Status");
   assert.equal(response.status, 200, await response.text());
   const body = (await jsonOf(response)) as unknown as { status: { held: boolean; runs: RunPhase[] } };
   return body.status;
@@ -61,60 +104,28 @@ const status = async (world: World): Promise<{ held: boolean; runs: RunPhase[] }
 test("POST /ops/recovery requires a device token, the caller's own tenant and the Owner role", async () => {
   const world = await open();
   try {
-    const anonymous = await world.postJson("/ops/recovery", { mode: "Status", tenantId: TENANT_ID });
+    const owner = member(world, TENANT);
+
+    const anonymous = await world.postJson("/ops/recovery", { mode: "Status", tenantId: TENANT });
     assert.equal(anonymous.status, 401);
 
-    const other = await world.tenant("other", "Free");
+    const other = member(world, OTHER);
     const foreign = await world.fetch(
       other,
       "POST",
       "/ops/recovery",
-      JSON.stringify({ mode: "Status", tenantId: TENANT_ID }),
+      JSON.stringify({ mode: "Status", tenantId: TENANT }),
     );
     assert.equal(foreign.status, 403);
 
-    const disabled = await world.fetch(
-      other,
-      "POST",
-      "/ops/recovery",
-      JSON.stringify({ mode: "Status", tenantId: other.tenantId }),
-    );
+    const disabled = await call(world, other, "Status");
     assert.equal(disabled.status, 409);
 
-    const member = `principal-${TENANT_ID}-member`;
-    const token = newId();
-    const now = Date.now();
-    world.db.sql.exec(
-      "INSERT INTO principals (principal_id, email, created_at, updated_at) VALUES (?, ?, ?, ?)",
-      member,
-      `${member}@scenario.test`,
-      now,
-      now,
-    );
-    world.db.sql.exec(
-      "INSERT INTO memberships (tenant_id, principal_id, role, created_at) VALUES (?, ?, 'Member', ?)",
-      TENANT_ID,
-      member,
-      now,
-    );
-    world.db.sql.exec(
-      "INSERT INTO devices (device_id, token_sha256, tenant_id, principal_id, name, created_at, last_used_at) VALUES (?, ?, ?, ?, 'scenario', ?, ?)",
-      newId(),
-      createHash("sha256").update(token).digest("hex"),
-      TENANT_ID,
-      member,
-      now,
-      now,
-    );
-    const notOwner = await world.fetch(
-      { tenantId: TENANT_ID, token },
-      "POST",
-      "/ops/recovery",
-      JSON.stringify({ mode: "Status", tenantId: TENANT_ID }),
-    );
-    assert.equal(notOwner.status, 403);
+    const notOwner = member(world, TENANT, "Member");
+    const refused = await call(world, notOwner, "Status");
+    assert.equal(refused.status, 403);
 
-    const invalid = await call(world, "NoSuchMode");
+    const invalid = await call(world, owner, "NoSuchMode");
     assert.equal(invalid.status, 400);
   } finally {
     await world.close();
@@ -122,33 +133,33 @@ test("POST /ops/recovery requires a device token, the caller's own tenant and th
 });
 
 test("a run refused outside the PITR window changes nothing", async () => {
-  const world = await rehearsed();
+  const { world, owner } = await rehearsed();
   try {
-    const response = await call(world, "Run", { at: "2020-01-01T00:00:00.000Z", fault: "None" });
+    const response = await call(world, owner, "Run", { at: "2020-01-01T00:00:00.000Z", fault: "None" });
     assert.equal(response.status, 409);
     const body = await jsonOf(response);
     assert.match(String(body.detail), /no point-in-time bookmark/);
-    assert.deepEqual((await status(world)).runs, []);
+    assert.deepEqual((await status(world, owner)).runs, []);
   } finally {
     await world.close();
   }
 });
 
 test("a full run exports the dropped tables through the Worker route and the tenant boot", async () => {
-  const world = await rehearsed();
+  const { world, owner } = await rehearsed();
   try {
-    const preflight = await call(world, "Preflight", { at: AT });
+    const preflight = await call(world, owner, "Preflight", { at: AT });
     assert.equal(preflight.status, 200, await preflight.text());
 
-    const run = await call(world, "Run", { at: AT, fault: "None" });
+    const run = await call(world, owner, "Run", { at: AT, fault: "None" });
     assert.equal(run.status, 200, await run.text());
     const { started } = (await jsonOf(run)) as unknown as { started: { runId: string } };
 
     await world.passes(1);
-    await world.restartTenant();
-    await world.restartTenant();
+    await world.restartTenant(TENANT);
+    await world.restartTenant(TENANT);
 
-    const current = await status(world);
+    const current = await status(world, owner);
     assert.equal(current.held, false);
     assert.equal(current.runs.length, 1);
     const [phase] = current.runs;
@@ -165,16 +176,16 @@ test("a full run exports the dropped tables through the Worker route and the ten
 });
 
 test("a crash right after the rollback finishes without an export", async () => {
-  const world = await rehearsed();
+  const { world, owner } = await rehearsed();
   try {
-    const run = await call(world, "Run", { at: AT, fault: "CrashAfterRollback" });
+    const run = await call(world, owner, "Run", { at: AT, fault: "CrashAfterRollback" });
     assert.equal(run.status, 200, await run.text());
 
     await world.passes(1);
-    await world.restartTenant();
-    await world.restartTenant();
+    await world.restartTenant(TENANT);
+    await world.restartTenant(TENANT);
 
-    const [phase] = (await status(world)).runs;
+    const [phase] = (await status(world, owner)).runs;
     assert.ok(phase?.phase === "Finished");
     if (phase?.phase === "Finished") {
       assert.equal(phase.finished.identical, true);
@@ -186,30 +197,30 @@ test("a crash right after the rollback finishes without an export", async () => 
 });
 
 test("a run held at the restore point refuses ordinary traffic until the roll-forward", async () => {
-  const world = await rehearsed();
+  const { world, owner } = await rehearsed();
   try {
-    const run = await call(world, "Run", { at: AT, fault: "SkipRollForward" });
+    const run = await call(world, owner, "Run", { at: AT, fault: "SkipRollForward" });
     assert.equal(run.status, 200, await run.text());
     const { started } = (await jsonOf(run)) as unknown as { started: { runId: string } };
 
     await world.passes(1);
-    await world.restartTenant();
+    await world.restartTenant(TENANT);
 
-    assert.equal((await status(world)).held, true);
+    assert.equal((await status(world, owner)).held, true);
     await assert.rejects(
-      world.callTenant(TENANT_ID, "listPersonas", { tenantId: TENANT_ID }),
+      world.callTenant(TENANT, "listPersonas", { tenantId: TENANT }),
       /held at the recovery restore point/,
     );
 
-    const forward = await call(world, "RollForward", { runId: started.runId });
+    const forward = await call(world, owner, "RollForward", { runId: started.runId });
     assert.equal(forward.status, 200, await forward.text());
     await world.passes(1);
-    await world.restartTenant();
+    await world.restartTenant(TENANT);
 
-    assert.equal((await status(world)).held, false);
-    const personas = await world.callTenant(TENANT_ID, "listPersonas", { tenantId: TENANT_ID });
+    assert.equal((await status(world, owner)).held, false);
+    const personas = await world.callTenant(TENANT, "listPersonas", { tenantId: TENANT });
     assert.ok(personas);
-    const [phase] = (await status(world)).runs;
+    const [phase] = (await status(world, owner)).runs;
     assert.ok(phase?.phase === "Finished");
     if (phase?.phase === "Finished") assert.equal(phase.finished.identical, true);
   } finally {
