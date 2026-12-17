@@ -37,6 +37,7 @@ import {
 import { type GitHubUser, parseJson, REPOSITORY_TOKEN } from "./github.ts";
 import type { HarnessCatalogEntry } from "./harness-catalog.ts";
 import type { Outcome } from "./hosts.ts";
+import { problem } from "./http.ts";
 import { newId } from "./id.ts";
 import type { Env } from "./index";
 import { type LegacyMember, legacyMembers, type PlaintextRow } from "./legacy-secrets.ts";
@@ -54,6 +55,24 @@ import { meteredState } from "./metered-state.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
 import type { WriteRateRefusal } from "./rate-limit.ts";
 import { dueWakes, type RateLimitWaker, retryWake, storeWake, takeWake, wakePrompt } from "./rate-limit-wake.ts";
+import {
+  type Digest,
+  digestStorage,
+  dropRehearsal,
+  type Preflight,
+  preflight,
+  type RecoveryFault,
+  type RunPhase,
+  readRuns,
+  recoveryBoot,
+  recoveryConfig,
+  recoveryEnabled,
+  rollForward,
+  type StartedRun,
+  type StartOutcome,
+  seedRehearsal,
+  startRun,
+} from "./recovery.ts";
 import {
   legacySetsDetail,
   type MemberUpdate,
@@ -256,6 +275,7 @@ export class Tenant extends TenantArbiters {
     this.tier = limitsOf(env).defaultTier;
     this.limits = effectiveLimits(limitsOf(env), this.tier, null);
     this.opened = this.ctx.blockConcurrencyWhile(async () => {
+      if (await this.recoveryHolds()) return;
       await migrateDurableObject(this.ctx.storage, TENANT_MIGRATIONS);
       await this.holdDataKey();
       await this.sealPlaintext();
@@ -266,6 +286,7 @@ export class Tenant extends TenantArbiters {
 
   async alarm(): Promise<void> {
     await this.opened;
+    if (this.recoveryHeld) return;
     const tenantId = this.tenantName();
     const now = Date.now();
     await this.resendDue(tenantId, now);
@@ -555,8 +576,95 @@ export class Tenant extends TenantArbiters {
     if (saved !== null) await this.ctx.storage.put(USAGE_KEY, saved);
   }
 
+  private recoveryHeld = false;
+
+  private recoveryOn(): boolean {
+    const tenantId = this.ctx.id.name;
+    return tenantId !== undefined && recoveryEnabled(recoveryConfig(this.env.TUMPEL_RECOVERY), tenantId);
+  }
+
+  private async recoveryHolds(): Promise<boolean> {
+    if (!this.recoveryOn()) return false;
+    const boot = await recoveryBoot(this.ctx.storage, this.env.STORE, this.tenantName());
+    if (boot.kind === "RestartIntoSaved")
+      this.ctx.abort(`recovery ${boot.run.runId} exported; restarting into its saved bookmark`);
+    this.recoveryHeld = boot.kind === "HeldAtRestore";
+    return this.recoveryHeld;
+  }
+
+  private heldRefusal(): Error | null {
+    return this.recoveryHeld
+      ? new Error(
+          `tenant ${this.tenantName()} is held at the recovery restore point; only recovery operations run until the roll-forward finishes`,
+        )
+      : null;
+  }
+
+  private async recoveryRefused(): Promise<void> {
+    await this.opened;
+    if (!this.recoveryOn()) throw new Error(`recovery is not enabled for tenant ${this.tenantName()}`);
+  }
+
+  async recoveryPreflight(at: string): Promise<Preflight> {
+    await this.recoveryRefused();
+    return preflight(this.ctx.storage, this.env.STORE, this.tenantName(), at, new Date());
+  }
+
+  async recoveryStatus(): Promise<{ held: boolean; currentBookmark: string; digest: Digest; runs: RunPhase[] }> {
+    await this.recoveryRefused();
+    return {
+      held: this.recoveryHeld,
+      currentBookmark: await this.ctx.storage.getCurrentBookmark(),
+      digest: await digestStorage(this.ctx.storage),
+      runs: await readRuns(this.env.STORE, this.tenantName()),
+    };
+  }
+
+  async recoveryStart(at: string, fault: RecoveryFault): Promise<StartOutcome> {
+    await this.recoveryRefused();
+    if (fault !== "None") await this.rehearsalOnly();
+    const outcome = await this.ctx.blockConcurrencyWhile(() =>
+      startRun(this.ctx.storage, this.env.STORE, this.tenantName(), at, fault, new Date()),
+    );
+    if (outcome.ok) this.restartSoon(`recovery ${outcome.started.runId} restarting into ${outcome.started.at}`);
+    return outcome;
+  }
+
+  async recoveryRollForward(runId: string): Promise<StartedRun> {
+    await this.recoveryRefused();
+    const started = await rollForward(this.ctx.storage, this.env.STORE, this.tenantName(), runId);
+    this.restartSoon(`recovery ${runId} rolling forward to its saved bookmark`);
+    return started;
+  }
+
+  async recoveryRehearsalSeed(rows: number): Promise<Record<string, number>> {
+    await this.rehearsalOnly();
+    return seedRehearsal(this.ctx.storage, rows, Date.now());
+  }
+
+  async recoveryRehearsalDrop(): Promise<void> {
+    await this.rehearsalOnly();
+    dropRehearsal(this.ctx.storage);
+  }
+
+  private async rehearsalOnly(): Promise<void> {
+    await this.recoveryRefused();
+    if (!recoveryConfig(this.env.TUMPEL_RECOVERY).rehearsalTenants.includes(this.tenantName())) {
+      throw new Error(`tenant ${this.tenantName()} is not a recovery rehearsal tenant`);
+    }
+  }
+
+  private restartSoon(reason: string): void {
+    void this.ctx.blockConcurrencyWhile(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      this.ctx.abort(reason);
+    });
+  }
+
   async handle(request: TenantRequest): Promise<TenantResponse> {
     await this.opened;
+    const held = this.heldRefusal();
+    if (held !== null) throw held;
     await this.settleTier();
     return this.serve(request, null);
   }
@@ -564,6 +672,15 @@ export class Tenant extends TenantArbiters {
   override async fetch(request: Request): Promise<Response> {
     const subscription = readEventSubscription(request);
     await this.opened;
+    const held = this.heldRefusal();
+    if (held !== null) {
+      return problem(403, {
+        code: "Forbidden",
+        title: "Held at the recovery restore point",
+        detail: held.message,
+        fix: "Finish the recovery with the roll-forward operation, then retry",
+      });
+    }
     const accepted = readEventPages(acceptEventSocket(this.ctx, subscription), this.readEvents);
     if (accepted.kind === "CursorExpired") return eventCursorExpired(subscription.cursor, accepted.oldestEventId);
     if (!accepted.reset) {
@@ -602,6 +719,8 @@ export class Tenant extends TenantArbiters {
     waker: RateLimitWaker | null = null,
   ): Promise<TenantResponse | WriteRateRefusal> {
     await this.opened;
+    const held = this.heldRefusal();
+    if (held !== null) throw held;
     const operation = typeof request.operation === "string" ? request.operation : "";
     await this.settleTier();
     const refused = await this.writeRateRefusal(writes, Date.now(), waker);
@@ -623,6 +742,8 @@ export class Tenant extends TenantArbiters {
 
   async deleteSnapshot({ storageKey }: SnapshotDeletionMessage): Promise<void> {
     await this.opened;
+    const held = this.heldRefusal();
+    if (held !== null) throw held;
     await this.deleteSnapshotObjects(storageKey);
   }
 
