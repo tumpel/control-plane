@@ -136,9 +136,7 @@ const main = async () => {
       points.map(({ count, sum }) => [count, sum]),
     ]);
     if (JSON.stringify(modelRows) !== JSON.stringify([[{ model: "claude-test" }, [[1, 5]]]])) {
-      throw new Error(
-        `the model-grouped series did not read the enriched copy once: ${JSON.stringify(live.byModel)}`,
-      );
+      throw new Error(`the model-grouped series did not read the enriched copy once: ${JSON.stringify(live.byModel)}`);
     }
     if (live.page.points.length !== 1 || JSON.stringify(live.page.points[0]?.dimensions) !== JSON.stringify(stamped)) {
       throw new Error(`the turns page did not read the stamped copy once: ${JSON.stringify(live.page)}`);
