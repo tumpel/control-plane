@@ -14,6 +14,10 @@ import {
 
 export const MAX_DELETION_SEND_ATTEMPTS = 10;
 
+// Epoch milliseconds of an ISO timestamp column, shared by alarm scheduling and expiry checks.
+export const epochMillis = (column: string): string =>
+  `cast((julianday(${column}) - 2440587.5) * 86400000 + 0.5 as integer)`;
+
 type AlarmStorage = Pick<DurableObjectStorage, "sql" | "transactionSync" | "getAlarm" | "setAlarm" | "deleteAlarm">;
 
 export const armTenantAlarm = async (
@@ -63,7 +67,7 @@ export const armTenantAlarm = async (
     .orderBy(pushDeliveries.dueAt)
     .limit(1)
     .get();
-  const expiryAt = sql<number>`cast(strftime('%s', ${subscriptions.expiresAt}) as integer) * 1000`;
+  const expiryAt = sql<number>`${sql.raw(epochMillis(subscriptions.expiresAt.name))}`;
   const expiry = db
     .select({ expiryAt })
     .from(subscriptions)

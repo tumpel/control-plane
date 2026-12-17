@@ -23,6 +23,7 @@ import type { HostRecord } from "./hosts";
 import { newId } from "./id.ts";
 import { carries, placeOn, pressureOn } from "./placement.ts";
 import type { HostArchitecture } from "./releases.ts";
+import { epochMillis } from "./tenant-alarm.ts";
 import { endOfLog, type NewTenantEvent, oldestKept } from "./tenant-events.ts";
 import {
   type FragmentPrompt,
@@ -320,7 +321,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
       .exec<{ subscription_id: string }>(
         `SELECT s.subscription_id FROM (${LIVE_SUBSCRIPTIONS}) AS live
         CROSS JOIN subscriptions AS s ON s.subscription_id = live.subscription_id
-        WHERE CAST(strftime('%s', s.expires_at) AS INTEGER) * 1000 <= ?`,
+        WHERE ${epochMillis("s.expires_at")} <= ?`,
         now,
       )
       .toArray();
