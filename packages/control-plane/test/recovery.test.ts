@@ -69,7 +69,7 @@ const call = async (
   extra: Record<string, unknown> = {},
 ): Promise<Response> => {
   const response = await post(world, owner.token, { mode, tenantId: owner.tenantId, ...extra });
-  await world.passes(1);
+  await world.tick(1);
   return response;
 };
 
@@ -127,12 +127,12 @@ test("POST /ops/recovery requires a device token, the caller's own tenant and th
     const owner = member(world, TENANT);
 
     const anonymous = await post(world, null, { mode: "Status", tenantId: TENANT });
-    await world.passes(1);
+    await world.tick(1);
     assert.equal(anonymous.status, 401);
 
     const other = member(world, OTHER);
     const foreign = await post(world, other.token, { mode: "Status", tenantId: TENANT });
-    await world.passes(1);
+    await world.tick(1);
     assert.equal(foreign.status, 403);
 
     const disabled = await call(world, other, "Status");
@@ -173,7 +173,7 @@ test("a full run exports the dropped tables through the Worker route and the ten
     assert.equal(run.status, 200, runText);
     const { started } = JSON.parse(runText) as { started: { runId: string } };
 
-    await world.passes(1);
+    await world.tick(1);
     await world.restartTenant(TENANT);
     await world.restartTenant(TENANT);
 
@@ -199,7 +199,7 @@ test("a crash right after the rollback finishes without an export", async () => 
     const run = await call(world, owner, "Run", { at: AT, fault: "CrashAfterRollback" });
     assert.equal(run.status, 200, await run.text());
 
-    await world.passes(1);
+    await world.tick(1);
     await world.restartTenant(TENANT);
     await world.restartTenant(TENANT);
 
@@ -222,7 +222,7 @@ test("a run held at the restore point refuses ordinary traffic until the roll-fo
     assert.equal(run.status, 200, runText);
     const { started } = JSON.parse(runText) as { started: { runId: string } };
 
-    await world.passes(1);
+    await world.tick(1);
     await world.restartTenant(TENANT);
 
     assert.equal((await status(world, owner)).held, true);
@@ -233,7 +233,7 @@ test("a run held at the restore point refuses ordinary traffic until the roll-fo
 
     const forward = await call(world, owner, "RollForward", { runId: started.runId });
     assert.equal(forward.status, 200, await forward.text());
-    await world.passes(1);
+    await world.tick(1);
     await world.restartTenant(TENANT);
 
     assert.equal((await status(world, owner)).held, false);
