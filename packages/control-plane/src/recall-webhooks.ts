@@ -82,11 +82,8 @@ const RECALL_EVENTS = [
   "session.bound",
   "question.asked",
   "answer.posted",
-  "reply.posted",
   "item.decided",
   "thread.withdrawn",
-  "thread.archived",
-  "thread.deleted",
 ] as const;
 
 const RecallAccountSchema = z.object({ accountId: z.string() });
