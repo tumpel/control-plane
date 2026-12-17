@@ -62,10 +62,12 @@ test("a disconnected connector is left out of a turn instead of refusing it", as
   await host.finishes(first);
   await world.passes(1_000);
 
+  const reread = await world.fetch(world.owner, "GET", `/v1/connectors/${connectorId}`);
+  assert.equal(reread.status, 200);
   const cleared = await world.fetch(
     world.owner,
     "DELETE",
-    `/v1/connectors/${connectorId}/credential?updatedAt=${updatedAt}`,
+    `/v1/connectors/${connectorId}/credential?updatedAt=${ConnectorSchema.parse(await reread.json()).updatedAt}`,
   );
   assert.equal(cleared.status, 200, await cleared.clone().text());
 
