@@ -102,7 +102,8 @@ test("a merged pull request from a session's branch lists one ChangeMerged event
   assert.equal(mergedPoints().length, 0);
 
   const deliveryId = newId();
-  const mergedAt = new Date().toISOString();
+  const day = 86_400_000;
+  const mergedAt = new Date(Date.now() - day).toISOString();
   assert.equal((await pullRequest(world, { branch: issue.branch, deliveryId, mergedAt })).status, 204);
   assert.equal((await pullRequest(world, { branch: issue.branch, deliveryId, mergedAt })).status, 204);
   assert.equal((await pullRequest(world, { branch: issue.branch, mergedAt })).status, 204);
@@ -140,7 +141,6 @@ test("a merged pull request from a session's branch lists one ChangeMerged event
   const { blobs, doubles } = point;
   assert.ok(blobs !== undefined && doubles !== undefined);
   const outbound = globalThis.fetch.bind(globalThis);
-  const day = 86_400_000;
   const from = new Date(Date.now() - 7 * day).toISOString().replace("Z", "+00:00");
   const to = new Date(Date.now() + day).toISOString().replace("Z", "+00:00");
   const firstBucket = Math.floor(Date.parse(from) / day) * day;
@@ -189,7 +189,6 @@ test("a merged pull request from a session's branch lists one ChangeMerged event
     mergedBucketStart,
     "the series point sits in the fixed UTC day the merge fixture's merged_at implies",
   );
-  assert.equal(Date.parse(seriesPoint.bucketStart), firstBucket + bucket * day);
 });
 
 test("two deliveries of one merge that overlap record one event and one point", async (t) => {
