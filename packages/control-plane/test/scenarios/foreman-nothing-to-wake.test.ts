@@ -177,3 +177,64 @@ test("a plan-limit failure of a subscribed foreman still resends the original pr
   assert.equal(resent.sessionId, foreman.session.sessionId);
   assert.equal(resent.prompt, "plan the work");
 });
+
+test("a plan-limit failure whose reset already passed still wakes the subscribed foreman at once", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  host.quiet();
+  const personaId = await mcpPersona(world);
+  const foreman = await startBox(world, host, personaId, "plan the work", "Warm");
+  await world.subscribe(foreman.session, {
+    prompt: "Continue the work",
+    goal: "Land the work",
+    events: ["SessionIdle"],
+    crewTags: ["crew:x"],
+  });
+  await host.says({
+    type: "TurnFailed",
+    turnId: foreman.offer.turnId,
+    reason: "PlanLimitReached",
+    detail: "The five-hour plan limit was reached",
+    failedAt: new Date().toISOString(),
+    resetsAt: new Date(Date.now() - HOUR).toISOString(),
+  });
+  await host.answersSnapshot(foreman.session.sessionId);
+  await world.settle();
+  assert.equal(world.tenantSql().exec("SELECT COUNT(*) AS count FROM turn_resends").one().count, 0);
+  const wake = host.takeOffer();
+  assert.equal(wake.sessionId, foreman.session.sessionId);
+  assert.match(wake.prompt, /"event":"SessionIdle"/);
+});
+
+test("a failed idle wake replays its batch without leaving another self-wake pending", async (t) => {
+  const { world, host, foreman } = await foremanIdle(t);
+  await world.subscribe(foreman.session, {
+    prompt: "Continue the work",
+    goal: "Land the work",
+    events: ["SessionIdle"],
+    crewTags: ["crew:x"],
+  });
+  await host.finishes(foreman.offer);
+  await world.settle();
+  const wake = host.takeOffer();
+  assert.equal(wake.sessionId, foreman.session.sessionId);
+  await host.claims(wake);
+  await host.says({
+    type: "TurnFailed",
+    turnId: wake.turnId,
+    reason: "HarnessReportedError",
+    detail: "the harness stopped",
+    failedAt: new Date().toISOString(),
+  });
+  await host.answersSnapshot(foreman.session.sessionId);
+  await world.settle();
+  const retry = host.takeOffer();
+  assert.equal(retry.sessionId, foreman.session.sessionId);
+  assert.match(retry.prompt, /"event":"SessionIdle"/);
+  await host.claims(retry);
+  await host.finishes(retry);
+  await world.settle();
+  assert.equal(host.holds("TurnOffer"), false);
+  assert.equal((await world.session(foreman.session.sessionId)).state, "Idle");
+});

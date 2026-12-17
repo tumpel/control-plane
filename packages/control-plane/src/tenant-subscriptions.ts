@@ -386,6 +386,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
             WHERE w.subscription_id = s.subscription_id AND w.turn_id = ?2)
           AND NOT EXISTS (SELECT 1 FROM turns AS ft
             JOIN turn_failures AS ff ON ff.turn_id = ft.turn_id
+            JOIN subscription_turns AS st ON st.turn_id = ft.turn_id
             WHERE ft.turn_id = ?2 AND ft.state = 'Failed' AND ff.reason = 'PlanLimitReached')
           AND NOT EXISTS (SELECT 1 FROM turn_resends AS r WHERE r.session_id = ?1)`,
         event.sessionId,
@@ -913,7 +914,15 @@ export abstract class TenantSubscriptions extends TenantSessions {
       this.pause(row, { kind: "DeliveryFailed", turnId: settled.turnId }, now);
       return;
     }
-    this.deliverIfDue(subscriptionId, now);
+    const replayTurnId = this.deliverIfDue(subscriptionId, now);
+    if (replayTurnId !== null)
+      sql.exec(
+        `INSERT INTO subscription_idle_wake_turns (turn_id, subscription_id)
+          SELECT ?1, subscription_id FROM subscription_idle_wake_turns WHERE turn_id = ?2
+          ON CONFLICT (turn_id) DO NOTHING`,
+        replayTurnId,
+        delivery.turn_id,
+      );
   }
 
   private matchCrew(event: NewTenantEvent & { sessionId: string }, now: number): void {
