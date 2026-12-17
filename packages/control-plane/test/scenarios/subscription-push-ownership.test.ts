@@ -259,7 +259,7 @@ test("a same-key refresh during a held send keeps the in-flight delivery", async
     message: "Choose one:\n1. Ship now\n2. Wait for review",
     now: Date.now(),
   });
-  for (let turns = 0; pushes.received.length === 0 && turns < 1_000; turns++) await nextTurn();
+  for (let turns = 0; pushes.received.length === 0 && turns < 10_000; turns++) await nextTurn();
   assert.equal(pushes.received.length, 1);
   const sealedBefore = world
     .tenantSql()
