@@ -1,4 +1,4 @@
-import type { R2Bucket, SqlStorage } from "@cloudflare/workers-types/index.ts";
+import type { R2Bucket, R2Conditional, SqlStorage } from "@cloudflare/workers-types/index.ts";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { durableDb } from "./db/client.ts";
@@ -142,7 +142,7 @@ export const recoveryPrefix = (tenant: string): string => `recovery/${tenant}/`;
 const runPrefix = (started: Pick<StartedRun, "tenantId" | "at" | "runId">): string =>
   `${recoveryPrefix(started.tenantId)}${day(started.at)}/${started.runId}/`;
 
-const NEW_KEY_ONLY = (): Headers => new Headers({ "if-none-match": "*" });
+const NEW_KEY_ONLY = (): R2Conditional => ({ etagDoesNotMatch: "*" });
 
 const putNew = async (bucket: RecoveryBucket, key: string, body: string): Promise<void> => {
   const written = await bucket.put(key, body, { onlyIf: NEW_KEY_ONLY() });
