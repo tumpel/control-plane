@@ -1,172 +1,213 @@
 import assert from "node:assert/strict";
-import { copyFileSync, mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
-import {
-  digestStorage,
-  dropRehearsal,
-  type RecoveryFault,
-  type RecoveryStorage,
-  readRuns,
-  recoveryBoot,
-  rollForward,
-  seedRehearsal,
-  startRun,
-} from "../src/recovery.ts";
-import { migratedDatabase, R2Bucket, SqlStorage } from "./scenarios/harness/runtime.ts";
+import { newId } from "../src/id.ts";
+import { TENANT_ID, World } from "./scenarios/harness/world.ts";
 
-const TENANT = "13648761-0cbe-413a-9edf-989c480ef4dd";
 const AT = "2026-11-21T23:50:00.000Z";
+const RECOVERY_VARS = { TUMPEL_RECOVERY: { tenants: [TENANT_ID], rehearsalTenants: [TENANT_ID] } };
 
-class PitrStorage {
-  readonly sql: SqlStorage;
-  private readonly db: DatabaseSync;
-  private readonly directory: string;
-  private readonly times: Map<string, string>;
-  private restoring: string | null = null;
+const open = (): Promise<World> => World.open({ vars: RECOVERY_VARS });
 
-  constructor(db: DatabaseSync, directory: string, times: Map<string, string>) {
-    this.db = db;
-    this.sql = new SqlStorage(db);
-    this.directory = directory;
-    this.times = times;
-    db.exec("CREATE TABLE IF NOT EXISTS _cf_KV (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
-  }
+const call = (world: World, mode: string, extra: Record<string, unknown> = {}): Promise<Response> =>
+  world.fetch(world.owner, "POST", "/ops/recovery", JSON.stringify({ mode, tenantId: TENANT_ID, ...extra }));
 
-  transactionSync<T>(run: () => T): T {
-    return this.sql.inTransaction(run);
-  }
+const jsonOf = async (response: Response): Promise<Record<string, never>> =>
+  (await response.json()) as Record<string, never>;
 
-  async getCurrentBookmark(): Promise<string> {
-    const file = join(this.directory, `bookmark-${this.times.size}-${Math.random().toString(16).slice(2)}.db`);
-    this.db.exec(`VACUUM INTO '${file}'`);
-    return file;
-  }
-
-  async mark(at: string): Promise<void> {
-    this.times.set(at, await this.getCurrentBookmark());
-  }
-
-  async getBookmarkForTime(timestamp: Date): Promise<string> {
-    const bookmark = this.times.get(timestamp.toISOString());
-    if (bookmark === undefined) throw new Error(`no bookmark at ${timestamp.toISOString()}`);
-    return bookmark;
-  }
-
-  async onNextSessionRestoreBookmark(bookmark: string): Promise<string> {
-    this.restoring = bookmark;
-    return this.getCurrentBookmark();
-  }
-
-  restart(): PitrStorage {
-    if (this.restoring === null) return new PitrStorage(this.db, this.directory, this.times);
-    const file = join(this.directory, `session-${Math.random().toString(16).slice(2)}.db`);
-    copyFileSync(this.restoring, file);
-    return new PitrStorage(new DatabaseSync(file), this.directory, this.times);
-  }
-
-  async get<T>(key: string): Promise<T | undefined> {
-    const row = this.db.prepare("SELECT value FROM _cf_KV WHERE key = ?").get(key);
-    return row === undefined ? undefined : (JSON.parse(String(row.value)) as T);
-  }
-
-  async put<T>(key: string, value: T): Promise<void> {
-    this.db.prepare("INSERT OR REPLACE INTO _cf_KV (key, value) VALUES (?, ?)").run(key, JSON.stringify(value));
-  }
-
-  async delete(key: string): Promise<boolean> {
-    return this.db.prepare("DELETE FROM _cf_KV WHERE key = ?").run(key).changes > 0;
-  }
-
-  async list<T>(): Promise<Map<string, T>> {
-    const rows = this.db.prepare("SELECT key, value FROM _cf_KV ORDER BY key").all();
-    return new Map(rows.map((row) => [String(row.key), JSON.parse(String(row.value)) as T]));
-  }
-}
-
-const storageOf = (pitr: PitrStorage): RecoveryStorage => pitr as never;
-
-const rehearsed = async (): Promise<{ pitr: PitrStorage; bucket: R2Bucket }> => {
-  const pitr = new PitrStorage(
-    migratedDatabase(new URL("../migrations/tenant/", import.meta.url)),
-    mkdtempSync(join(tmpdir(), "recovery-")),
-    new Map(),
-  );
-  seedRehearsal(storageOf(pitr), 3, 1);
-  await pitr.mark(AT);
-  dropRehearsal(storageOf(pitr));
-  await pitr.put("usage", { rows: 7 });
-  return { pitr, bucket: new R2Bucket() };
+const rehearsed = async (): Promise<World> => {
+  const world = await open();
+  const seeded = await call(world, "RehearsalSeed", { rows: 3 });
+  assert.equal(seeded.status, 200, await seeded.text());
+  await world.tenantStorage(TENANT_ID).notePitrTime(AT);
+  const dropped = await call(world, "RehearsalDrop");
+  assert.equal(dropped.status, 200, await dropped.text());
+  return world;
 };
 
-const exportedLines = async (bucket: R2Bucket, table: string): Promise<string[]> => {
-  const [key] = bucket
+const exportLines = async (world: World, runId: string, table: string): Promise<string[]> => {
+  const prefix = `recovery/${TENANT_ID}/2026-11-21/${runId}/${table}-`;
+  const keys = world.store
     .copy()
     .map(([name]) => name)
-    .filter((name) => name.endsWith(`/${table}-0001.jsonl`));
-  assert.ok(key, `no export part for ${table}`);
-  const body = await bucket.get(key);
-  assert.ok(body);
-  return (await body.text()).split("\n").filter((line) => line !== "");
+    .filter((name) => name.startsWith(prefix) && name.endsWith(".jsonl"))
+    .sort();
+  const lines: string[] = [];
+  for (const key of keys) {
+    const body = await world.store.get(key);
+    assert.ok(body, `no export part ${key}`);
+    lines.push(...(await body.text()).split("\n").filter((line) => line !== ""));
+  }
+  return lines;
 };
 
-const run = async (fault: RecoveryFault) => {
-  const { pitr, bucket } = await rehearsed();
-  const before = await digestStorage(storageOf(pitr));
-  const started = await startRun(
-    storageOf(pitr),
-    bucket as never,
-    TENANT,
-    AT,
-    fault,
-    new Date(Date.UTC(2026, 11, 22, 1)),
-  );
-  const restored = pitr.restart();
-  return { before, bucket, started, restored };
+type RunPhase =
+  | { phase: "Started"; started: { runId: string } }
+  | { phase: "Exported"; started: { runId: string } }
+  | {
+      phase: "Finished";
+      started: { runId: string };
+      exported: { rows: Record<string, number> } | null;
+      finished: { identical: boolean; exported: boolean };
+    };
+
+const status = async (world: World): Promise<{ held: boolean; runs: RunPhase[] }> => {
+  const response = await call(world, "Status");
+  assert.equal(response.status, 200, await response.text());
+  const body = (await jsonOf(response)) as unknown as { status: { held: boolean; runs: RunPhase[] } };
+  return body.status;
 };
 
-test("a recovery run exports the dropped tables and ends at the saved bookmark", async () => {
-  const { before, bucket, started, restored } = await run("None");
+test("POST /ops/recovery requires a device token, the caller's own tenant and the Owner role", async () => {
+  const world = await open();
+  try {
+    const anonymous = await world.postJson("/ops/recovery", { mode: "Status", tenantId: TENANT_ID });
+    assert.equal(anonymous.status, 401);
 
-  const rolledBack = await recoveryBoot(storageOf(restored), bucket as never, TENANT);
-  assert.equal(rolledBack.kind, "RestartIntoSaved");
-  const forward = restored.restart();
-  const finished = await recoveryBoot(storageOf(forward), bucket as never, TENANT);
+    const other = await world.tenant("other", "Free");
+    const foreign = await world.fetch(other, "POST", "/ops/recovery", JSON.stringify({ mode: "Status", tenantId: TENANT_ID }));
+    assert.equal(foreign.status, 403);
 
-  assert.equal(finished.kind, "Finished");
-  assert.deepEqual(await digestStorage(storageOf(forward)), before);
-  assert.deepEqual(await forward.get("usage"), { rows: 7 });
-  assert.equal((await exportedLines(bucket, "transcript_pending")).length, 3);
-  assert.equal((await exportedLines(bucket, "transcript_chunks")).length, 3);
-  const [phase] = await readRuns(bucket as never, TENANT);
-  assert.equal(phase?.phase, "Finished");
-  assert.equal(phase?.phase === "Finished" && phase.finished.identical && phase.finished.exported, true);
-  assert.ok(started.savedBookmark !== started.restoreBookmark);
-  assert.equal((await recoveryBoot(storageOf(forward.restart()), bucket as never, TENANT)).kind, "NoRun");
+    const disabled = await world.fetch(
+      other,
+      "POST",
+      "/ops/recovery",
+      JSON.stringify({ mode: "Status", tenantId: other.tenantId }),
+    );
+    assert.equal(disabled.status, 409);
+
+    const member = `principal-${TENANT_ID}-member`;
+    const token = newId();
+    const now = Date.now();
+    world.db.sql.exec(
+      "INSERT INTO principals (principal_id, email, created_at, updated_at) VALUES (?, ?, ?, ?)",
+      member,
+      `${member}@scenario.test`,
+      now,
+      now,
+    );
+    world.db.sql.exec(
+      "INSERT INTO memberships (tenant_id, principal_id, role, created_at) VALUES (?, ?, 'Member', ?)",
+      TENANT_ID,
+      member,
+      now,
+    );
+    world.db.sql.exec(
+      "INSERT INTO devices (device_id, token_sha256, tenant_id, principal_id, name, created_at, last_used_at) VALUES (?, ?, ?, ?, 'scenario', ?, ?)",
+      newId(),
+      createHash("sha256").update(token).digest("hex"),
+      TENANT_ID,
+      member,
+      now,
+      now,
+    );
+    const notOwner = await world.fetch(
+      { tenantId: TENANT_ID, token },
+      "POST",
+      "/ops/recovery",
+      JSON.stringify({ mode: "Status", tenantId: TENANT_ID }),
+    );
+    assert.equal(notOwner.status, 403);
+
+    const invalid = await call(world, "NoSuchMode");
+    assert.equal(invalid.status, 400);
+  } finally {
+    await world.close();
+  }
 });
 
-test("a crash right after the rollback still ends at the saved bookmark", async () => {
-  const { before, bucket, restored } = await run("CrashAfterRollback");
-
-  assert.equal((await recoveryBoot(storageOf(restored), bucket as never, TENANT)).kind, "RestartIntoSaved");
-  const forward = restored.restart();
-  assert.equal((await recoveryBoot(storageOf(forward), bucket as never, TENANT)).kind, "Finished");
-
-  assert.deepEqual(await digestStorage(storageOf(forward)), before);
-  const [phase] = await readRuns(bucket as never, TENANT);
-  assert.equal(phase?.phase === "Finished" && phase.finished.identical && !phase.finished.exported, true);
+test("a run refused outside the PITR window changes nothing", async () => {
+  const world = await rehearsed();
+  try {
+    const response = await call(world, "Run", { at: "2020-01-01T00:00:00.000Z", fault: "None" });
+    assert.equal(response.status, 409);
+    const body = await jsonOf(response);
+    assert.match(String(body.detail), /no point-in-time bookmark/);
+    assert.deepEqual((await status(world)).runs, []);
+  } finally {
+    await world.close();
+  }
 });
 
-test("a run held at the restore point rolls forward on request", async () => {
-  const { before, bucket, started, restored } = await run("SkipRollForward");
+test("a full run exports the dropped tables through the Worker route and the tenant boot", async () => {
+  const world = await rehearsed();
+  try {
+    const preflight = await call(world, "Preflight", { at: AT });
+    assert.equal(preflight.status, 200, await preflight.text());
 
-  assert.equal((await recoveryBoot(storageOf(restored), bucket as never, TENANT)).kind, "HeldAtRestore");
-  assert.equal((await recoveryBoot(storageOf(restored.restart()), bucket as never, TENANT)).kind, "HeldAtRestore");
-  await rollForward(storageOf(restored), bucket as never, TENANT, started.runId);
-  const forward = restored.restart();
-  assert.equal((await recoveryBoot(storageOf(forward), bucket as never, TENANT)).kind, "Finished");
+    const run = await call(world, "Run", { at: AT, fault: "None" });
+    assert.equal(run.status, 200, await run.text());
+    const { started } = (await jsonOf(run)) as unknown as { started: { runId: string } };
 
-  assert.deepEqual(await digestStorage(storageOf(forward)), before);
+    await world.passes(1);
+    await world.restartTenant();
+    await world.restartTenant();
+
+    const current = await status(world);
+    assert.equal(current.held, false);
+    assert.equal(current.runs.length, 1);
+    const [phase] = current.runs;
+    assert.ok(phase?.phase === "Finished");
+    if (phase?.phase === "Finished") {
+      assert.equal(phase.finished.identical, true);
+      assert.equal(phase.finished.exported, true);
+    }
+    assert.equal((await exportLines(world, started.runId, "transcript_pending")).length, 3);
+    assert.equal((await exportLines(world, started.runId, "transcript_chunks")).length, 3);
+  } finally {
+    await world.close();
+  }
+});
+
+test("a crash right after the rollback finishes without an export", async () => {
+  const world = await rehearsed();
+  try {
+    const run = await call(world, "Run", { at: AT, fault: "CrashAfterRollback" });
+    assert.equal(run.status, 200, await run.text());
+
+    await world.passes(1);
+    await world.restartTenant();
+    await world.restartTenant();
+
+    const [phase] = (await status(world)).runs;
+    assert.ok(phase?.phase === "Finished");
+    if (phase?.phase === "Finished") {
+      assert.equal(phase.finished.identical, true);
+      assert.equal(phase.finished.exported, false);
+    }
+  } finally {
+    await world.close();
+  }
+});
+
+test("a run held at the restore point refuses ordinary traffic until the roll-forward", async () => {
+  const world = await rehearsed();
+  try {
+    const run = await call(world, "Run", { at: AT, fault: "SkipRollForward" });
+    assert.equal(run.status, 200, await run.text());
+    const { started } = (await jsonOf(run)) as unknown as { started: { runId: string } };
+
+    await world.passes(1);
+    await world.restartTenant();
+
+    assert.equal((await status(world)).held, true);
+    await assert.rejects(
+      world.callTenant(TENANT_ID, "listPersonas", { tenantId: TENANT_ID }),
+      /held at the recovery restore point/,
+    );
+
+    const forward = await call(world, "RollForward", { runId: started.runId });
+    assert.equal(forward.status, 200, await forward.text());
+    await world.passes(1);
+    await world.restartTenant();
+
+    assert.equal((await status(world)).held, false);
+    const personas = await world.callTenant(TENANT_ID, "listPersonas", { tenantId: TENANT_ID });
+    assert.ok(personas);
+    const [phase] = (await status(world)).runs;
+    assert.ok(phase?.phase === "Finished");
+    if (phase?.phase === "Finished") assert.equal(phase.finished.identical, true);
+  } finally {
+    await world.close();
+  }
 });

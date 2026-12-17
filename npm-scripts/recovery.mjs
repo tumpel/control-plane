@@ -5,7 +5,7 @@ import { parseArgs } from "node:util";
 const USAGE = `usage: npm run recovery -- <preflight|run|status|roll-forward|rehearse> --endpoint <origin> --tenant <id> --token-file <path> [--at <iso>] [--run-id <id>] [--fault None|CrashAfterRollback|SkipRollForward] [--rows <n>]
 
 preflight     resolves the bookmark for --at, writes a new probe key under recovery/<tenant>/, reads every table digest; restores nothing
-run           saves the current bookmark to R2, restores --at, exports transcript_pending and transcript_chunks, rolls forward, then waits for the run to finish
+run           saves the current bookmark to R2, restores --at, exports transcript_pending and transcript_chunks, rolls forward, then reads the run once and fails unless it finished with an identical digest and a completed export
 status        reads the tenant's recovery runs, its current bookmark and every table digest
 roll-forward  restores the saved bookmark of the unfinished run --run-id (the abort plan)
 rehearse      on a rehearsal tenant: writes --rows rows, drops the tables, then runs preflight and run with --fault`;
@@ -29,7 +29,6 @@ if (!command || !values.endpoint || !values.tenant || !values["token-file"]) {
 }
 const token = readFileSync(values["token-file"], "utf8").trim();
 const tenantId = values.tenant;
-const WAIT_ATTEMPTS = 10;
 const WAIT_MS = 3000;
 const REHEARSAL_GAP_MS = 15000;
 
@@ -53,18 +52,13 @@ const required = (label, result) => {
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const finished = async (runId) => {
-  for (let attempt = 1; attempt <= WAIT_ATTEMPTS; attempt += 1) {
-    await pause(WAIT_MS);
-    const result = await call({ mode: "Status" });
-    show(`status ${attempt}/${WAIT_ATTEMPTS}`, result);
-    const run =
-      result.status === 200 ? result.body.status.runs.find((each) => each.started.runId === runId) : undefined;
-    if (run?.phase === "Finished") return run;
+const statusRun = async (runId) => {
+  const result = required("status", await call({ mode: "Status" }));
+  const run = result.status.runs.find((each) => each.started.runId === runId);
+  if (run === undefined) {
+    throw new Error(`run ${runId} is not in the tenant's recovery runs; read them with the status command`);
   }
-  throw new Error(
-    `run ${runId} did not finish after ${WAIT_ATTEMPTS} status reads; run: npm run recovery -- roll-forward --run-id ${runId} with the same flags`,
-  );
+  return run;
 };
 
 const at = () => {
@@ -74,21 +68,27 @@ const at = () => {
 
 const runOnce = async (atIso) => {
   const { started } = required("run", await call({ mode: "Run", at: atIso, fault: values.fault }));
-  const run = await finished(started.runId);
-  console.log(
-    JSON.stringify(
-      {
-        runId: started.runId,
-        identical: run.finished.identical,
-        exported: run.finished.exported,
-        rows: run.exported?.rows ?? null,
-      },
-      null,
-      2,
-    ),
-  );
+  const run = await statusRun(started.runId);
+  const summary =
+    run.phase === "Finished"
+      ? {
+          runId: started.runId,
+          phase: run.phase,
+          identical: run.finished.identical,
+          exported: run.finished.exported,
+          rows: run.exported?.rows ?? null,
+        }
+      : { runId: started.runId, phase: run.phase };
+  console.log(JSON.stringify(summary, null, 2));
+  if (run.phase !== "Finished") {
+    throw new Error(
+      `run ${started.runId} is ${run.phase}, not finished; watch it with the status command and finish it with: npm run recovery -- roll-forward --run-id ${started.runId} with the same flags`,
+    );
+  }
   if (!run.finished.identical)
     throw new Error(`run ${started.runId} ended with a digest that differs from before the run`);
+  if (!run.finished.exported && values.fault !== "CrashAfterRollback")
+    throw new Error(`run ${started.runId} finished without a completed export; the recovered JSONL is missing`);
 };
 
 switch (command) {

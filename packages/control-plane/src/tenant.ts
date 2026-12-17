@@ -18,6 +18,7 @@ import { and, eq, getTableColumns, inArray, type SQL } from "drizzle-orm";
 import type { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import { turnFailureDetail } from "./bounded-detail.ts";
+import { problem } from "./http.ts";
 import type { ConfigWrite } from "./configs.ts";
 import { tenantLimits, tenants } from "./db/central-schema.ts";
 import { centralDb, durableDb } from "./db/client.ts";
@@ -67,6 +68,7 @@ import {
   recoveryConfig,
   recoveryEnabled,
   rollForward,
+  type StartOutcome,
   type StartedRun,
   seedRehearsal,
   startRun,
@@ -284,6 +286,7 @@ export class Tenant extends TenantArbiters {
 
   async alarm(): Promise<void> {
     await this.opened;
+    if (this.recoveryHeld) return;
     const tenantId = this.tenantName();
     const now = Date.now();
     await this.resendDue(tenantId, now);
@@ -582,14 +585,19 @@ export class Tenant extends TenantArbiters {
 
   private async recoveryHolds(): Promise<boolean> {
     if (!this.recoveryOn()) return false;
-    const boot = await recoveryBoot(this.ctx.storage, this.env.STORE, this.tenantName()).catch(
-      (error: unknown) =>
-        this.ctx.abort(`recovery boot failed, restarting into the scheduled bookmark: ${String(error)}`) as never,
-    );
+    const boot = await recoveryBoot(this.ctx.storage, this.env.STORE, this.tenantName());
     if (boot.kind === "RestartIntoSaved")
       this.ctx.abort(`recovery ${boot.run.runId} exported; restarting into its saved bookmark`);
     this.recoveryHeld = boot.kind === "HeldAtRestore";
     return this.recoveryHeld;
+  }
+
+  private heldRefusal(): Error | null {
+    return this.recoveryHeld
+      ? new Error(
+          `tenant ${this.tenantName()} is held at the recovery restore point; only recovery operations run until the roll-forward finishes`,
+        )
+      : null;
   }
 
   private async recoveryRefused(): Promise<void> {
@@ -612,13 +620,13 @@ export class Tenant extends TenantArbiters {
     };
   }
 
-  async recoveryStart(at: string, fault: RecoveryFault): Promise<StartedRun> {
+  async recoveryStart(at: string, fault: RecoveryFault): Promise<StartOutcome> {
     await this.recoveryRefused();
-    const started = await this.ctx.blockConcurrencyWhile(() =>
+    const outcome = await this.ctx.blockConcurrencyWhile(() =>
       startRun(this.ctx.storage, this.env.STORE, this.tenantName(), at, fault, new Date()),
     );
-    this.restartSoon(`recovery ${started.runId} restarting into ${started.at}`);
-    return started;
+    if (outcome.ok) this.restartSoon(`recovery ${outcome.started.runId} restarting into ${outcome.started.at}`);
+    return outcome;
   }
 
   async recoveryRollForward(runId: string): Promise<StartedRun> {
@@ -654,6 +662,8 @@ export class Tenant extends TenantArbiters {
 
   async handle(request: TenantRequest): Promise<TenantResponse> {
     await this.opened;
+    const held = this.heldRefusal();
+    if (held !== null) throw held;
     await this.settleTier();
     return this.serve(request, null);
   }
@@ -661,6 +671,15 @@ export class Tenant extends TenantArbiters {
   override async fetch(request: Request): Promise<Response> {
     const subscription = readEventSubscription(request);
     await this.opened;
+    const held = this.heldRefusal();
+    if (held !== null) {
+      return problem(403, {
+        code: "RecoveryHold",
+        title: "Held at the recovery restore point",
+        detail: held.message,
+        fix: "Finish the recovery with the roll-forward operation, then retry",
+      });
+    }
     const accepted = readEventPages(acceptEventSocket(this.ctx, subscription), this.readEvents);
     if (accepted.kind === "CursorExpired") return eventCursorExpired(subscription.cursor, accepted.oldestEventId);
     if (!accepted.reset) {
@@ -699,6 +718,8 @@ export class Tenant extends TenantArbiters {
     waker: RateLimitWaker | null = null,
   ): Promise<TenantResponse | WriteRateRefusal> {
     await this.opened;
+    const held = this.heldRefusal();
+    if (held !== null) throw held;
     const operation = typeof request.operation === "string" ? request.operation : "";
     await this.settleTier();
     const refused = await this.writeRateRefusal(writes, Date.now(), waker);
@@ -720,6 +741,8 @@ export class Tenant extends TenantArbiters {
 
   async deleteSnapshot({ storageKey }: SnapshotDeletionMessage): Promise<void> {
     await this.opened;
+    const held = this.heldRefusal();
+    if (held !== null) throw held;
     await this.deleteSnapshotObjects(storageKey);
   }
 
