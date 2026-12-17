@@ -45,6 +45,12 @@ type PushWakeRow = {
   disabledAt: number | null;
 };
 
+type PushOutcome =
+  | { kind: "Delivered" }
+  | { kind: "Retry"; detail: string }
+  | { kind: "Failed"; detail: string; disable: boolean }
+  | { kind: "Abandoned" };
+
 const PUSH_SUBSCRIPTION_SELECT = `SELECT p.push_subscription_id, p.principal_id, p.endpoint, p.created_at,
   (SELECT json_group_array(event) FROM (SELECT event FROM push_subscription_events
     WHERE push_subscription_id = p.push_subscription_id ORDER BY event)) AS events,
@@ -143,7 +149,7 @@ const toPushSubscription = (tenantId: string, row: PushSubscriptionRow): PushSub
 
 export abstract class TenantPushSubscriptions extends TenantTriggers {
   private pushDirty = false;
-  private pushing: Promise<void> = Promise.resolve();
+  private pushing: Promise<void> | null = null;
 
   protected listPushSubscriptions(tenantId: string, principalId: string): PushSubscription[] {
     return this.ctx.storage.sql
@@ -165,7 +171,24 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
     const sql = this.ctx.storage.sql;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const pushSubscriptionId = uuidV5(create.endpoint, PUSH_SUBSCRIPTION_NAMESPACE);
-    const authSealed = await seal(await this.dataKey(), create.keys.auth, authContext(pushSubscriptionId));
+    const dataKey = await this.dataKey();
+    const existing = db
+      .select({
+        principalId: tenantSchema.pushSubscriptions.principalId,
+        p256dh: tenantSchema.pushSubscriptions.p256dh,
+        authSealed: tenantSchema.pushSubscriptions.authSealed,
+      })
+      .from(tenantSchema.pushSubscriptions)
+      .where(eq(tenantSchema.pushSubscriptions.pushSubscriptionId, pushSubscriptionId))
+      .get();
+    const unchanged =
+      existing !== undefined &&
+      existing.principalId === principalId &&
+      existing.p256dh === create.keys.p256dh &&
+      (await unseal(dataKey, existing.authSealed, authContext(pushSubscriptionId))) === create.keys.auth;
+    const authSealed = unchanged
+      ? existing.authSealed
+      : await seal(dataKey, create.keys.auth, authContext(pushSubscriptionId));
     this.ctx.storage.transactionSync(() => {
       const previous = db
         .select({ principalId: tenantSchema.pushSubscriptions.principalId })
@@ -215,12 +238,16 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
   }
 
   protected deliverPushes(tenantId: string): Promise<void> {
+    if (this.pushing !== null) return this.pushing;
     const deliver = async (): Promise<void> => {
-      await this.armAlarm();
-      await this.sendPushes(tenantId, Date.now());
-      await this.armAlarm();
+      try {
+        await this.sendPushes(tenantId, Date.now());
+        await this.armAlarm();
+      } finally {
+        this.pushing = null;
+      }
     };
-    this.pushing = this.pushing.then(deliver, deliver);
+    this.pushing = deliver();
     return this.pushing;
   }
 
@@ -253,6 +280,15 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
       .limit(PUSH_ALARM_BATCH)
       .all();
     if (rows.length === 0) return;
+    this.ctx.storage.transactionSync(() => {
+      for (const row of rows) {
+        db.update(pushDeliveries)
+          .set({ dueAt: now + PUSH_SEND_TIMEOUT_MS })
+          .where(deliveryMatches(row))
+          .run();
+      }
+    });
+    await this.armAlarm();
     const keys = await Promise.all([this.dataKey(), vapidPrivateKey(this.env.VAPID_PRIVATE_KEY)]).then(
       ([dataKey, privateKey]) => ({ dataKey, privateKey }),
       errorOf,
@@ -262,21 +298,41 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
         this.failPush(row, row.disabledAt === null ? keys.message : PUSH_DISABLED_DETAIL, Date.now());
         continue;
       }
-      await this.deliverPush(tenantId, row, keys).catch((error: unknown) =>
-        this.failPush(row, errorOf(error).message, Date.now()),
-      );
+      await this.deliverPush(tenantId, row, keys);
     }
   }
 
   private async deliverPush(
     tenantId: string,
     row: PushWakeRow,
-    { dataKey, privateKey }: { dataKey: CryptoKey; privateKey: string },
+    keys: { dataKey: CryptoKey; privateKey: string },
   ): Promise<void> {
-    if (row.disabledAt !== null) {
-      this.failPush(row, PUSH_DISABLED_DETAIL, Date.now());
-      return;
+    let outcome: PushOutcome;
+    try {
+      outcome = await this.attemptPush(tenantId, row, keys);
+    } catch (error: unknown) {
+      outcome = { kind: "Failed", detail: errorOf(error).message, disable: false };
     }
+    if (outcome.kind === "Delivered") this.completePush(row);
+    else if (outcome.kind === "Retry") this.retryPush(tenantId, row, outcome.detail, Date.now());
+    else if (outcome.kind === "Failed") this.failPush(row, outcome.detail, Date.now(), outcome.disable);
+    else this.redeliver(row);
+  }
+
+  private redeliver(row: PushWakeRow): void {
+    durableDb(this.ctx.storage, tenantSchema)
+      .update(pushDeliveries)
+      .set({ dueAt: Date.now() })
+      .where(deliveryMatches(row))
+      .run();
+  }
+
+  private async attemptPush(
+    tenantId: string,
+    row: PushWakeRow,
+    { dataKey, privateKey }: { dataKey: CryptoKey; privateKey: string },
+  ): Promise<PushOutcome> {
+    if (row.disabledAt !== null) return { kind: "Failed", detail: PUSH_DISABLED_DETAIL, disable: false };
     const event = TenantEventSchema.parse({
       ...JSON.parse(row.payload),
       eventId: row.eventId,
@@ -293,8 +349,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
       () => false,
     );
     if (!validKey) {
-      this.failPush(row, "the browser returned an invalid P-256 key; register this device again", Date.now());
-      return;
+      return { kind: "Failed", detail: "the browser returned an invalid P-256 key; register this device again", disable: false };
     }
     const path = `/t/${encodeURIComponent(event.tenantId)}/sessions/${encodeURIComponent(event.sessionId)}`;
     const data =
@@ -355,43 +410,31 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
       .innerJoin(pushDeliveries, deliveryMatches(row))
       .where(registrationMatches(row))
       .get();
-    if (current === undefined) return;
-    if (current.disabledAt !== null) {
-      this.failPush(row, PUSH_DISABLED_DETAIL, Date.now());
-      return;
-    }
+    if (current === undefined) return { kind: "Abandoned" };
+    if (current.disabledAt !== null) return { kind: "Failed", detail: PUSH_DISABLED_DETAIL, disable: false };
     const headers = new Headers(payload.headers);
     headers.delete("content-length");
     const response = await fetch(row.endpoint, { ...payload, headers, signal }).catch((error: unknown) =>
       signal.aborted ? "The push service did not answer within 10 seconds" : error,
     );
-    const failedAt = Date.now();
     if (response instanceof Response && (response.status === 404 || response.status === 410)) {
-      this.failPush(
-        row,
-        `the push service answered HTTP ${response.status}; this registration can no longer receive pushes`,
-        failedAt,
-        true,
-      );
-      return;
+      return {
+        kind: "Failed",
+        detail: `the push service answered HTTP ${response.status}; this registration can no longer receive pushes`,
+        disable: true,
+      };
     }
-    if (response instanceof Response && response.ok) {
-      this.completePush(row);
-      return;
-    }
+    if (response instanceof Response && response.ok) return { kind: "Delivered" };
     const detail = response instanceof Response ? `HTTP ${response.status}` : errorOf(response).message;
     const retryable = !(response instanceof Response) || retryableStatus(response.status);
-    if (retryable && row.attempts < PUSH_RETRIES) {
-      this.retryPush(tenantId, row, detail, failedAt);
-      return;
-    }
-    this.failPush(
-      row,
-      retryable
+    if (retryable && row.attempts < PUSH_RETRIES) return { kind: "Retry", detail };
+    return {
+      kind: "Failed",
+      detail: retryable
         ? `the push service still failed after ${PUSH_RETRIES} retries: ${detail}`
         : `the push service answered ${detail}, which no retry changes`,
-      failedAt,
-    );
+      disable: false,
+    };
   }
 
   private retryPush(tenantId: string, row: PushWakeRow, detail: string, failedAt: number): void {
@@ -404,7 +447,10 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
         .from(pushSubscriptions)
         .where(registrationMatches(row))
         .get();
-      if (current === undefined) return [];
+      if (current === undefined) {
+        db.update(pushDeliveries).set({ dueAt: Date.now() }).where(deliveryMatches(row)).run();
+        return [];
+      }
       return db
         .update(pushDeliveries)
         .set({ attempts, dueAt: failedAt + PUSH_RETRY_BASE_MS * 2 ** row.attempts })
@@ -428,7 +474,10 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
         .from(pushSubscriptions)
         .where(registrationMatches(row))
         .get();
-      if (current === undefined) return false;
+      if (current === undefined) {
+        db.update(pushDeliveries).set({ dueAt: Date.now() }).where(deliveryMatches(row)).run();
+        return false;
+      }
       const deleted = db
         .delete(pushDeliveries)
         .where(deliveryMatches(row))
@@ -466,6 +515,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
         .where(registrationMatches(row))
         .get();
       if (current !== undefined) db.delete(pushDeliveries).where(deliveryMatches(row)).run();
+      else db.update(pushDeliveries).set({ dueAt: Date.now() }).where(deliveryMatches(row)).run();
     });
   }
 

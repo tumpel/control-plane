@@ -188,8 +188,57 @@ test("one alarm advances schedules and sends a bounded push batch", async (t) =>
     [],
   );
   assert.equal(world.tenantSql().exec("SELECT event_id FROM push_deliveries").toArray().length, 1);
+  assert.equal(await world.alarmFire(), false);
   releaseLast();
   await world.settle();
   assert.equal(pushes.received.length, 17);
   assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_deliveries").toArray(), []);
+});
+
+test("a subscription lives through the last millisecond before its expiry", async (t) => {
+  const pushes = await PushService.listen();
+  const world = await World.open();
+  t.after(async () => {
+    await world.close();
+    await pushes.close();
+  });
+  const host = await world.hostOnline("host-1");
+  host.quiet();
+  const session = await world.startSession({ prompt: "watch the release", tags: ["role:foreman"] });
+  const expiresAt = Math.floor(Date.now() / 1000) * 1000 + 60_900;
+  const subscription = z
+    .object({ created: z.object({ kind: z.literal("Created"), subscription: SubscriptionSchema }) })
+    .parse(
+      await world.call("createSubscription", {
+        tenantId: TENANT_ID,
+        now: Date.now(),
+        subscription: {
+          sessionId: session.sessionId,
+          expiresAt: new Date(expiresAt).toISOString(),
+          prompt: "handle release events",
+          goal: "the release is finished",
+          events: ["TurnCompleted"],
+          crewTags: [],
+        },
+      }),
+    ).created.subscription;
+  assert.equal(world.tenantStorage(TENANT_ID).alarmAt, expiresAt);
+  await world.tick(expiresAt - 1 - Date.now());
+  assert.equal(await world.alarmStep(), false);
+  assert.deepEqual(
+    world
+      .tenantSql()
+      .exec("SELECT reason FROM subscription_ends WHERE subscription_id = ?", subscription.subscriptionId)
+      .toArray(),
+    [],
+  );
+  await world.tick(1);
+  assert.equal(await world.alarmStep(), true);
+  assert.deepEqual(
+    world
+      .tenantSql()
+      .exec("SELECT reason FROM subscription_ends WHERE subscription_id = ?", subscription.subscriptionId)
+      .toArray(),
+    [{ reason: "Expired" }],
+  );
 });
