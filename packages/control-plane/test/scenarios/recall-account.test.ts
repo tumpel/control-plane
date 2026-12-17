@@ -105,6 +105,9 @@ test("overlapping recall credential writes leave the newer registration, then ca
     assert.equal(callback, `https://api.scenario.test/v1/recall/webhook/${TENANT_ID}/${connectorId}`);
     assert.ok(events.includes("item.noted"));
     assert.ok(events.includes("answer.posted"));
+    assert.ok(!events.includes("reply.posted"));
+    assert.ok(!events.includes("thread.archived"));
+    assert.ok(!events.includes("thread.deleted"));
     if (token === "Bearer previous-token") {
       active.add("whk_previous");
       return Response.json({ id: "whk_previous", secret }, { status: 201 });
