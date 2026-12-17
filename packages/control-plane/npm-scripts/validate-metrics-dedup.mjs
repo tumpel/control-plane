@@ -41,7 +41,7 @@ const main = async () => {
     const instrument = { metric: "turn.tokens", unit: "tok", kind: "Turn", description: "A validation run's tokens" };
     const at = Date.now();
     const base = { harness: "Pi", repository: "https://github.com/acme/app", tokenKind: "Input" };
-    const stamped = { ...base, personaId: "persona-1", personaName: "Wise Owl" };
+    const stamped = { ...base, personaId: "persona-1", personaName: "Wise Owl", model: "claude-test" };
     const pointOf = (dimensions, metric = "turn.tokens", turnId = "turn-validate-1") => ({
       metric,
       at: iso(at),
@@ -61,6 +61,8 @@ const main = async () => {
     const ungrouped = value(planSeriesQuery(table, "turn.tokens", { ...window, bucket: "Hour" }, now, METRICS_LIMITS));
     const groupedQuery = { ...window, bucket: "Hour", groupBy: ["personaId"] };
     const grouped = value(planSeriesQuery(table, "turn.tokens", groupedQuery, now, METRICS_LIMITS));
+    const modelQuery = { ...window, bucket: "Hour", groupBy: ["model"] };
+    const byModel = value(planSeriesQuery(table, "turn.tokens", modelQuery, now, METRICS_LIMITS));
     const turns = value(planTurnQuery(table, "turn.tokens", window));
     const catalog = value(planCatalog(table, window, METRICS_LIMITS));
     const read = async () => ({
@@ -75,6 +77,9 @@ const main = async () => {
       ),
       grouped: value(
         seriesSet(instrument, groupedQuery, grouped, await queryAnalytics(env, grouped.sql), METRICS_LIMITS),
+      ),
+      byModel: value(
+        seriesSet(instrument, modelQuery, byModel, await queryAnalytics(env, byModel.sql), METRICS_LIMITS),
       ),
       page: turnPage(await queryAnalytics(env, turns.sql), window, turns),
       catalog: value(readCatalog([instrument], await queryAnalytics(env, catalog.sql), window, METRICS_LIMITS)),
@@ -126,6 +131,13 @@ const main = async () => {
     if (JSON.stringify(groupedRows) !== JSON.stringify([[{ personaId: "persona-1" }, [[1, 5]]]])) {
       throw new Error(`the persona-grouped series did not read the stamped copy once: ${JSON.stringify(live.grouped)}`);
     }
+    const modelRows = live.byModel.series.map(({ group, points }) => [
+      group,
+      points.map(({ count, sum }) => [count, sum]),
+    ]);
+    if (JSON.stringify(modelRows) !== JSON.stringify([[{ model: "claude-test" }, [[1, 5]]]])) {
+      throw new Error(`the model-grouped series did not read the enriched copy once: ${JSON.stringify(live.byModel)}`);
+    }
     if (live.page.points.length !== 1 || JSON.stringify(live.page.points[0]?.dimensions) !== JSON.stringify(stamped)) {
       throw new Error(`the turns page did not read the stamped copy once: ${JSON.stringify(live.page)}`);
     }
@@ -136,6 +148,71 @@ const main = async () => {
       personaFacet.values[0]?.seriesCount !== 1
     ) {
       throw new Error(`the catalog did not expose the persona-stamped point once: ${JSON.stringify(live.catalog)}`);
+    }
+
+    const sampleInstrument = {
+      metric: "validation.sample",
+      unit: "{x}",
+      kind: "Sample",
+      description: "A validation run's sample",
+    };
+    const sampleOf = (model) => ({
+      metric: "validation.sample",
+      at: iso(at),
+      value: 5,
+      dimensions: { harness: "Pi", model },
+    });
+    await metrics.record({
+      instruments: [sampleInstrument],
+      samples: [sampleOf("model-a"), sampleOf("model-b")],
+      turns: [],
+    });
+    const sampleBlobs = ["model-a", "model-b"].map(
+      (model) => `validation.sample|${canonicalOf({ harness: "Pi", model })}`,
+    );
+    ({ blobs } = await settle((_, seen) => sampleBlobs.every((blob) => seen.has(blob))));
+    if (!sampleBlobs.every((blob) => blobs.has(blob))) {
+      throw new Error(
+        `the two model-differing samples never became visible on a raw Analytics Engine read: ${JSON.stringify([...blobs])}`,
+      );
+    }
+    const sampleUngrouped = value(
+      planSeriesQuery(table, "validation.sample", { ...window, bucket: "Hour" }, now, METRICS_LIMITS),
+    );
+    const sampleByModelQuery = { ...window, bucket: "Hour", groupBy: ["model"] };
+    const sampleByModel = value(planSeriesQuery(table, "validation.sample", sampleByModelQuery, now, METRICS_LIMITS));
+    const sampleTotals = value(
+      seriesSet(
+        sampleInstrument,
+        { ...window, bucket: "Hour" },
+        sampleUngrouped,
+        await queryAnalytics(env, sampleUngrouped.sql),
+        METRICS_LIMITS,
+      ),
+    );
+    const samplePoint = sampleTotals.series[0]?.points[0];
+    if (sampleTotals.series.length !== 1 || samplePoint?.count !== 2 || samplePoint?.sum !== 10) {
+      throw new Error(
+        `the ungrouped totals did not keep the two model-differing samples apart: ${JSON.stringify(sampleTotals)}`,
+      );
+    }
+    const sampleModelRows = value(
+      seriesSet(
+        sampleInstrument,
+        sampleByModelQuery,
+        sampleByModel,
+        await queryAnalytics(env, sampleByModel.sql),
+        METRICS_LIMITS,
+      ),
+    ).series.map(({ group, points }) => [group, points.map(({ count, sum }) => [count, sum])]);
+    if (
+      JSON.stringify(sampleModelRows) !==
+      JSON.stringify([
+        [{ model: "model-a" }, [[1, 5]]],
+        [{ model: "model-b" }, [[1, 5]]],
+      ])
+    ) {
+      throw new Error(`the model-grouped series did not keep the samples apart: ${JSON.stringify(sampleModelRows)}`);
     }
 
     const boundaryInstrument = {
@@ -180,7 +257,7 @@ const main = async () => {
       );
     }
     console.log(
-      "the deployed dev Analytics Engine reads a re-recorded turn point once, as the persona-stamped copy, in the catalog, the ungrouped totals, the persona-grouped series and the turns page, and pages an equal-value boundary through a real cursor read",
+      "the deployed dev Analytics Engine reads a re-recorded turn point once, as the enriched copy, in the catalog, the ungrouped totals, the persona-grouped series, the model-grouped series and the turns page, keeps two model-differing samples apart in ungrouped and model-grouped totals, and pages an equal-value boundary through a real cursor read",
     );
   } finally {
     await miniflare.dispose();

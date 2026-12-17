@@ -162,7 +162,7 @@ const main = async () => {
       }
     }
     let withoutSession = 0;
-    const personaOf = (sessionId) => {
+    const sessionDimensions = (sessionId) => {
       const sessionRow = sessionOf.get(sessionId);
       if (sessionRow === undefined) {
         withoutSession += 1;
@@ -170,7 +170,7 @@ const main = async () => {
       }
       const name = personaNameOf.get(sessionRow.personaId);
       if (name === undefined) throw new Error(`persona ${sessionRow.personaId} of session ${sessionId} has no name`);
-      return { personaId: sessionRow.personaId, personaName: name };
+      return { personaId: sessionRow.personaId, personaName: name, model: sessionRow.model };
     };
 
     const catalog = await unwrapped(await metrics.catalog(window), "the metrics catalog");
@@ -194,29 +194,33 @@ const main = async () => {
         point.value,
         JSON.stringify(
           Object.fromEntries(
-            Object.entries(point.dimensions).filter(([key]) => key !== "personaId" && key !== "personaName"),
+            Object.entries(point.dimensions).filter(
+              ([key]) => key !== "personaId" && key !== "personaName" && key !== "model",
+            ),
           ),
         ),
       ].join("|");
 
+    const enriched = (point) => point.dimensions.personaId !== undefined && point.dimensions.model !== undefined;
+
     let beforeTotal = 0;
-    let beforeWithoutPersona = 0;
+    let beforeUnenriched = 0;
     let saturated = 0;
     const correctionsByMetric = new Map();
     for (const instrument of turnInstruments) {
       const points = await pageTurns(instrument.metric);
       const stamped = new Set();
       for (const point of points) {
-        if (point.dimensions.personaId !== undefined) stamped.add(pointKey(instrument.metric, point));
+        if (enriched(point)) stamped.add(pointKey(instrument.metric, point));
       }
       for (const point of points) {
         beforeTotal += 1;
-        if (point.dimensions.personaId !== undefined) continue;
-        beforeWithoutPersona += 1;
+        if (enriched(point)) continue;
+        beforeUnenriched += 1;
         if (stamped.has(pointKey(instrument.metric, point))) continue;
-        const persona = personaOf(point.sessionId);
-        if (persona === undefined) continue;
-        const dimensions = { ...point.dimensions, ...persona };
+        const session = sessionDimensions(point.sessionId);
+        if (session === undefined) continue;
+        const dimensions = { ...point.dimensions, ...session };
         if (Object.keys(dimensions).length > METRICS_LIMITS.dimensionsPerPoint) {
           saturated += 1;
           continue;
@@ -250,25 +254,9 @@ const main = async () => {
       });
     }
 
-    let afterTotal = 0;
-    let afterWithPersona = 0;
-    const personaSeries = new Set();
-    for (const instrument of turnInstruments) {
-      for (const point of await pageTurns(instrument.metric)) {
-        afterTotal += 1;
-        if (point.dimensions.personaId === undefined) continue;
-        afterWithPersona += 1;
-        personaSeries.add(point.dimensions.personaId);
-      }
-    }
     const personasWithTurns = new Set(
       [...correctionsByMetric.values()].flat().map((point) => point.dimensions.personaId),
     );
-    console.log(`turn points before: ${beforeTotal}, without personaId: ${beforeWithoutPersona}`);
-    console.log(`turn points after: ${afterTotal}, with personaId: ${afterWithPersona}`);
-    console.log(`personaId series after: ${personaSeries.size}, personas with turns: ${personasWithTurns.size}`);
-    console.log(`turn points whose session is gone: ${withoutSession}`);
-    console.log(`turn points with all eight dimension slots occupied, left uncorrected: ${saturated}`);
 
     const withDuration = new Set();
     if (catalog.metrics.some((metric) => metric.metric === "turn.duration")) {
@@ -291,13 +279,13 @@ const main = async () => {
         skippedDuration += 1;
         continue;
       }
-      const persona = personaOf(start.sessionId);
-      if (persona === undefined) continue;
+      const session = sessionDimensions(start.sessionId);
+      if (session === undefined) continue;
       durations.push({
         metric: "turn.duration",
         at: iso(end.createdAt),
         value: (end.createdAt - start.createdAt) / 1000,
-        dimensions: persona,
+        dimensions: session,
         turnId,
         sessionId: start.sessionId,
       });
@@ -320,6 +308,40 @@ const main = async () => {
       `turns with a started and an ended event: ${bothEvents}, already carrying a duration: ${skippedDuration}, turn.duration points written: ${durations.length}`,
     );
     console.log("the event log keeps seven days, so durations are reconstructed only within that coverage");
+
+    const afterCatalog = await unwrapped(await metrics.catalog(window), "the metrics catalog after the writes");
+    const afterInstruments = afterCatalog.metrics.filter((metric) => metric.kind === "Turn");
+    let afterTotal = 0;
+    let afterEnriched = 0;
+    const personaSeries = new Set();
+    const coverageByMetric = new Map();
+    for (const instrument of afterInstruments) {
+      let total = 0;
+      let withModel = 0;
+      const models = new Set();
+      for (const point of await pageTurns(instrument.metric)) {
+        afterTotal += 1;
+        total += 1;
+        if (point.dimensions.model !== undefined) {
+          withModel += 1;
+          models.add(point.dimensions.model);
+        }
+        if (!enriched(point)) continue;
+        afterEnriched += 1;
+        personaSeries.add(point.dimensions.personaId);
+      }
+      coverageByMetric.set(instrument.metric, { total, withModel, modelCount: models.size });
+    }
+    console.log(`turn points before: ${beforeTotal}, without personaId or model: ${beforeUnenriched}`);
+    console.log(`turn points after: ${afterTotal}, with personaId and model: ${afterEnriched}`);
+    console.log(`personaId series after: ${personaSeries.size}, personas with turns: ${personasWithTurns.size}`);
+    for (const [metric, coverage] of coverageByMetric) {
+      console.log(
+        `${metric}: ${coverage.withModel}/${coverage.total} points carry model, ${coverage.modelCount} model series`,
+      );
+    }
+    console.log(`turn points whose session is gone: ${withoutSession}`);
+    console.log(`turn points with all eight dimension slots occupied, left uncorrected: ${saturated}`);
 
     const kek = process.env.SECRETS_KEK;
     if (kek === undefined) {

@@ -200,12 +200,18 @@ const sqlName = (dataset: string): string => {
   return dataset;
 };
 
-const PERSONA_SLOT_PREFIXES = ["personaId=", "personaName="];
+const ENRICHED_SLOT_PREFIXES = ["personaId=", "personaName="];
 
 const retainedSlotOf = (blob: string): string =>
-  `if(${blob} = '' OR ${PERSONA_SLOT_PREFIXES.map((prefix) => `startsWith(${blob}, ${quoted(prefix)})`).join(" OR ")}, '', format('{}:{}', length(${blob}), ${blob}))`;
+  `if(${blob} = '' OR ${[
+    ...ENRICHED_SLOT_PREFIXES.map((prefix) => `startsWith(${blob}, ${quoted(prefix)})`),
+    `blob3 <> '' AND startsWith(${blob}, ${quoted("model=")})`,
+  ].join(" OR ")}, '', format('{}:{}', length(${blob}), ${blob}))`;
 
-const stampedOf = `if(${slotBlobs.map((blob) => `startsWith(${blob}, ${quoted("personaId=")})`).join(" OR ")}, 1, 0)`;
+const stampedOf = [
+  `if(${slotBlobs.map((blob) => `startsWith(${blob}, ${quoted("personaId=")})`).join(" OR ")}, 1, 0)`,
+  `if(${slotBlobs.map((blob) => `startsWith(${blob}, ${quoted("model=")})`).join(" OR ")}, 1, 0)`,
+].join(" + ");
 
 const identityOf = `format('${slotBlobs.map(() => "{}").join("")}', ${slotBlobs.map(retainedSlotOf).join(", ")})`;
 
