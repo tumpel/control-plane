@@ -448,6 +448,7 @@ export class DurableObjectState {
   readonly storage: Storage;
   readonly id: { name: string; toString(): string };
   object: object | null = null;
+  onAbort: (() => void) | null = null;
   private readonly pending: Promise<unknown>[] = [];
   private readonly sockets: ServerSocket[] = [];
   private blocking: Promise<unknown> = Promise.resolve();
@@ -464,6 +465,9 @@ export class DurableObjectState {
       () => undefined,
       () => undefined,
     );
+    void running.catch((error: unknown) => {
+      if (error instanceof AbortError) this.onAbort?.();
+    });
     return running;
   }
 
@@ -600,6 +604,10 @@ export class Namespace<T extends object> {
   }
 
   private born(name: string, ctx: DurableObjectState): { object: T; ctx: DurableObjectState } {
+    ctx.onAbort = () => {
+      ctx.storage.applyScheduledRestore();
+      this.born(name, new DurableObjectState(name, ctx.storage));
+    };
     const created = { object: this.create(ctx), ctx };
     ctx.object = created.object;
     this.instances.set(name, created);

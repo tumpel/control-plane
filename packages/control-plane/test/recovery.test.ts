@@ -7,6 +7,7 @@ import { World } from "./scenarios/harness/world.ts";
 
 const TENANT = "13648761-0cbe-413a-9edf-989c480ef4dd";
 const OTHER = "0e52f6d2-9c1a-4b7e-8f3d-2a1b4c5d6e7f";
+const AT = "2026-11-21T23:50:00.000Z";
 const RECOVERY_VARS = { TUMPEL_RECOVERY: { tenants: [TENANT], rehearsalTenants: [TENANT] } };
 
 type Member = { tenantId: string; token: string };
@@ -80,9 +81,31 @@ const rehearsed = async (): Promise<{ world: World; owner: Member }> => {
   const owner = member(world, TENANT);
   const seeded = await call(world, owner, "RehearsalSeed", { rows: 3 });
   assert.equal(seeded.status, 200, await seeded.text());
+  await world.tenantStorage(TENANT).notePitrTime(AT);
   const dropped = await call(world, owner, "RehearsalDrop");
   assert.equal(dropped.status, 200, await dropped.text());
   return { world, owner };
+};
+
+const settleAborts = async (world: World): Promise<void> => {
+  await world.tick(1);
+  await world.settle();
+};
+
+const exportLines = async (world: World, runId: string, table: string): Promise<string[]> => {
+  const prefix = `recovery/${TENANT}/2026-11-21/${runId}/${table}-`;
+  const keys = world.store
+    .copy()
+    .map(([name]) => name)
+    .filter((name) => name.startsWith(prefix) && name.endsWith(".jsonl"))
+    .sort();
+  const lines: string[] = [];
+  for (const key of keys) {
+    const body = await world.store.get(key);
+    assert.ok(body, `no export part ${key}`);
+    lines.push(...(await body.text()).split("\n").filter((line) => line !== ""));
+  }
+  return lines;
 };
 
 type RunPhase =
@@ -139,6 +162,82 @@ test("a run refused outside the PITR window changes nothing", async () => {
     const body = await jsonOf(response);
     assert.match(String(body.detail), /outside the point-in-time recovery window/);
     assert.deepEqual((await status(world, owner)).runs, []);
+  } finally {
+    await world.close();
+  }
+});
+
+test("a full run exports the dropped tables, driven by the tenant's own scheduled aborts", async () => {
+  const { world, owner } = await rehearsed();
+  try {
+    const preflight = await call(world, owner, "Preflight", { at: AT });
+    assert.equal(preflight.status, 200, await preflight.text());
+
+    const run = await call(world, owner, "Run", { at: AT, fault: "None" });
+    const runText = await run.text();
+    assert.equal(run.status, 200, runText);
+    const { started } = JSON.parse(runText) as { started: { runId: string } };
+
+    await settleAborts(world);
+
+    const current = await status(world, owner);
+    assert.equal(current.held, false);
+    assert.equal(current.runs.length, 1);
+    const [phase] = current.runs;
+    assert.ok(phase?.phase === "Finished");
+    if (phase?.phase === "Finished") {
+      assert.equal(phase.finished.identical, true);
+      assert.equal(phase.finished.exported, true);
+    }
+    assert.equal((await exportLines(world, started.runId, "transcript_pending")).length, 3);
+    assert.equal((await exportLines(world, started.runId, "transcript_chunks")).length, 3);
+  } finally {
+    await world.close();
+  }
+});
+
+test("a crash right after the rollback finishes without an export", async () => {
+  const { world, owner } = await rehearsed();
+  try {
+    const run = await call(world, owner, "Run", { at: AT, fault: "CrashAfterRollback" });
+    assert.equal(run.status, 200, await run.text());
+
+    await settleAborts(world);
+
+    const [phase] = (await status(world, owner)).runs;
+    assert.ok(phase?.phase === "Finished");
+    if (phase?.phase === "Finished") {
+      assert.equal(phase.finished.identical, true);
+      assert.equal(phase.finished.exported, false);
+    }
+  } finally {
+    await world.close();
+  }
+});
+
+test("a run held at the restore point refuses ordinary traffic until the roll-forward", async () => {
+  const { world, owner } = await rehearsed();
+  try {
+    const run = await call(world, owner, "Run", { at: AT, fault: "SkipRollForward" });
+    const runText = await run.text();
+    assert.equal(run.status, 200, runText);
+    const { started } = JSON.parse(runText) as { started: { runId: string } };
+
+    await settleAborts(world);
+
+    assert.equal((await status(world, owner)).held, true);
+    await assert.rejects(world.callTenant(TENANT, "listPersonas", { tenantId: TENANT }), /held at the recovery restore point/);
+
+    const forward = await call(world, owner, "RollForward", { runId: started.runId });
+    assert.equal(forward.status, 200, await forward.text());
+    await settleAborts(world);
+
+    assert.equal((await status(world, owner)).held, false);
+    const personas = await world.callTenant(TENANT, "listPersonas", { tenantId: TENANT });
+    assert.ok(personas);
+    const [phase] = (await status(world, owner)).runs;
+    assert.ok(phase?.phase === "Finished");
+    if (phase?.phase === "Finished") assert.equal(phase.finished.identical, true);
   } finally {
     await world.close();
   }
