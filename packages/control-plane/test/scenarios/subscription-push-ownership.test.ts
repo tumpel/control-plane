@@ -218,3 +218,67 @@ test("a response for rotated browser keys cannot discard the queued decision", a
   );
   assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_deliveries").toArray(), []);
 });
+
+test("a same-key refresh during a held send keeps the in-flight delivery", async (t) => {
+  let releaseFirst = (): void => undefined;
+  const firstResponse = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  let sends = 0;
+  const pushes = await PushService.listen(async () => {
+    sends++;
+    if (sends === 1) await firstResponse;
+    return 201;
+  });
+  const world = await World.open();
+  t.after(async () => {
+    releaseFirst();
+    await world.close();
+    await pushes.close();
+  });
+  const host = await world.hostOnline("host-1");
+  host.quiet();
+  const session = await world.startSession({ prompt: "watch the release", tags: ["role:foreman"] });
+  const subscription = await world.subscribe(session, {
+    prompt: "handle release events",
+    goal: "the release is finished",
+    events: ["TurnCompleted"],
+    crewTags: [],
+  });
+  const device = await pushes.device("owner");
+  await world.call("createPushSubscription", {
+    tenantId: TENANT_ID,
+    principalId: PRINCIPAL_ID,
+    subscription: { ...device, events: ["TurnCompleted"] },
+    now: Date.now(),
+  });
+
+  const pausing = world.call("pauseSubscription", {
+    tenantId: TENANT_ID,
+    subscriptionId: subscription.subscriptionId,
+    message: "Choose one:\n1. Ship now\n2. Wait for review",
+    now: Date.now(),
+  });
+  for (let turns = 0; pushes.received.length === 0 && turns < 1_000; turns++) await nextTurn();
+  assert.equal(pushes.received.length, 1);
+  const sealedBefore = world
+    .tenantSql()
+    .exec("SELECT auth_sealed FROM push_subscriptions WHERE endpoint = ?", device.endpoint)
+    .one().auth_sealed;
+  await world.call("createPushSubscription", {
+    tenantId: TENANT_ID,
+    principalId: PRINCIPAL_ID,
+    subscription: { ...device, events: ["TurnCompleted"] },
+    now: Date.now(),
+  });
+  assert.equal(
+    world.tenantSql().exec("SELECT auth_sealed FROM push_subscriptions WHERE endpoint = ?", device.endpoint).one()
+      .auth_sealed,
+    sealedBefore,
+  );
+  releaseFirst();
+  await pausing;
+  assert.equal(pushes.received.length, 1);
+  assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_deliveries").toArray(), []);
+  assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_delivery_failures").toArray(), []);
+});
