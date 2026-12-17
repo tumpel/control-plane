@@ -156,13 +156,20 @@ const main = async () => {
       kind: "Sample",
       description: "A validation run's sample",
     };
-    const sampleOf = (model) => ({ metric: "validation.sample", at: iso(at), value: 5, dimensions: { harness: "Pi", model } });
+    const sampleOf = (model) => ({
+      metric: "validation.sample",
+      at: iso(at),
+      value: 5,
+      dimensions: { harness: "Pi", model },
+    });
     await metrics.record({
       instruments: [sampleInstrument],
       samples: [sampleOf("model-a"), sampleOf("model-b")],
       turns: [],
     });
-    const sampleBlobs = ["model-a", "model-b"].map((model) => `validation.sample|${canonicalOf({ harness: "Pi", model })}`);
+    const sampleBlobs = ["model-a", "model-b"].map(
+      (model) => `validation.sample|${canonicalOf({ harness: "Pi", model })}`,
+    );
     ({ blobs } = await settle((_, seen) => sampleBlobs.every((blob) => seen.has(blob))));
     if (!sampleBlobs.every((blob) => blobs.has(blob))) {
       throw new Error(
