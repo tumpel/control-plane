@@ -238,7 +238,8 @@ test("a subscription lives through the last millisecond before its expiry", asyn
     world
       .tenantSql()
       .exec("SELECT reason FROM subscription_ends WHERE subscription_id = ?", subscription.subscriptionId)
-      .toArray(),
+      .toArray()
+      .map((row) => ({ ...row })),
     [{ reason: "Expired" }],
   );
 });

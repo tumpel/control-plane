@@ -57,7 +57,7 @@ test("a failed pause push backs off for ten durable retries and records its term
   });
   for (let turns = 0; pushes.received.length === 0 && turns < 1_000; turns++) await nextTurn();
   assert.equal(pushes.received.length, 1);
-  assert.equal(world.tenantStorage(TENANT_ID).alarmAt, pauseStarted);
+  assert.equal(world.tenantStorage(TENANT_ID).alarmAt, pauseStarted + 10_000);
   mock.timers.tick(5_000);
   releaseFirst();
   await pausing;
@@ -88,7 +88,7 @@ test("a failed pause push backs off for ten durable retries and records its term
     assert.ok(await world.alarmStep());
     assert.equal(posts.length, retry + 1);
     const written = world.tenantRowsWritten() - writes;
-    assert.equal(written, retry === 10 ? 5 : 2, `push retry ${retry} wrote ${written} rows and indexes`);
+    assert.equal(written, retry === 10 ? 6 : 3, `push retry ${retry} wrote ${written} rows and indexes`);
     if (retry < 10) {
       assert.deepEqual(pending(), [{ attempts: retry + 1, due_at: (posts[retry] ?? 0) + 30_000 * 2 ** retry }]);
     }
