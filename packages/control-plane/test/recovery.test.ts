@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { newId } from "../src/id.ts";
 import { World } from "./scenarios/harness/world.ts";
@@ -15,7 +15,7 @@ const open = (): Promise<World> => World.open({ vars: RECOVERY_VARS });
 
 const member = (world: World, tenantId: string, role: "Owner" | "Member" = "Owner"): Member => {
   const principalId = `principal-${tenantId}`;
-  const token = newId();
+  const token = randomBytes(32).toString("base64url");
   const now = Date.now();
   world.db.sql.exec(
     "INSERT INTO tenants (tenant_id, name, tier, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
