@@ -151,6 +151,12 @@ test("a gone endpoint records later decisions without sending until it is regist
       "SELECT event_id, detail, failed_at FROM push_delivery_failures",
     )
     .one();
+  assert.deepEqual(failed.status, {
+    delivery: "Failed",
+    eventId: failure.event_id,
+    detail: "the push service answered HTTP 410; this registration can no longer receive pushes",
+    failedAt: new Date(failedAt).toISOString(),
+  });
   assert.deepEqual(
     { ...failure },
     {
