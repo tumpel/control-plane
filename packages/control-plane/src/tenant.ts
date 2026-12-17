@@ -18,7 +18,6 @@ import { and, eq, getTableColumns, inArray, type SQL } from "drizzle-orm";
 import type { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import { turnFailureDetail } from "./bounded-detail.ts";
-import { problem } from "./http.ts";
 import type { ConfigWrite } from "./configs.ts";
 import { tenantLimits, tenants } from "./db/central-schema.ts";
 import { centralDb, durableDb } from "./db/client.ts";
@@ -38,6 +37,7 @@ import {
 import { type GitHubUser, parseJson, REPOSITORY_TOKEN } from "./github.ts";
 import type { HarnessCatalogEntry } from "./harness-catalog.ts";
 import type { Outcome } from "./hosts.ts";
+import { problem } from "./http.ts";
 import { newId } from "./id.ts";
 import type { Env } from "./index";
 import { type LegacyMember, legacyMembers, type PlaintextRow } from "./legacy-secrets.ts";

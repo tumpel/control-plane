@@ -1,9 +1,10 @@
-import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { copyFileSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { mock } from "node:test";
+import { newId } from "../../../src/id.ts";
 
 type Row = Record<string, unknown>;
 
@@ -178,7 +179,7 @@ export class Storage {
   }
 
   async getCurrentBookmark(): Promise<string> {
-    const id = `bookmark-${randomUUID()}`;
+    const id = `bookmark-${newId()}`;
     const file = join(this.dir(), `${id}.db`);
     this.sql.db.exec(`VACUUM INTO '${file}'`);
     this.bookmarks.set(id, { file, kv: [...this.values.entries()] });
@@ -206,7 +207,7 @@ export class Storage {
     this.pendingRestore = null;
     const saved = this.bookmarks.get(pending);
     if (saved === undefined) throw new Error(`restore bookmark ${pending} is unknown`);
-    const file = join(this.dir(), `session-${randomUUID()}.db`);
+    const file = join(this.dir(), `session-${newId()}.db`);
     copyFileSync(saved.file, file);
     this.sql = new SqlStorage(new DatabaseSync(file));
     this.values = new Map(saved.kv.map(([key, value]) => [key, structuredClone(value)]));

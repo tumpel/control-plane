@@ -65,7 +65,12 @@ test("POST /ops/recovery requires a device token, the caller's own tenant and th
     assert.equal(anonymous.status, 401);
 
     const other = await world.tenant("other", "Free");
-    const foreign = await world.fetch(other, "POST", "/ops/recovery", JSON.stringify({ mode: "Status", tenantId: TENANT_ID }));
+    const foreign = await world.fetch(
+      other,
+      "POST",
+      "/ops/recovery",
+      JSON.stringify({ mode: "Status", tenantId: TENANT_ID }),
+    );
     assert.equal(foreign.status, 403);
 
     const disabled = await world.fetch(

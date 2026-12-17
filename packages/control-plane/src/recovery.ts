@@ -113,7 +113,7 @@ const tableDigest = async (db: Db, name: string): Promise<TableDigest> => {
     const batch = tableBatch(db, name, afterRowId, DIGEST_ROWS_PER_CHUNK);
     if (batch.length === 0) break;
     const lines = batch.map(({ row }) =>
-      JSON.stringify(Object.entries(row).map(([column, value]) => [column, encoded(value)]))),
+      JSON.stringify(Object.entries(row).map(([column, value]) => [column, encoded(value)])),
     );
     chunks.push(await sha256Hex(lines.join("\n")));
     rows += batch.length;
