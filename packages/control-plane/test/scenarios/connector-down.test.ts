@@ -1,11 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {
-  ConnectorSchema,
-  PersonaSchema,
-  PrepareOfferResultSchema,
-  StartedSessionSchema,
-} from "@tumpel/schemas";
+import { ConnectorSchema, PersonaSchema, PrepareOfferResultSchema, StartedSessionSchema } from "@tumpel/schemas";
 import { TENANT_ID, World } from "./harness/world.ts";
 import { mcpPersona } from "./signal-fixtures.ts";
 
@@ -29,7 +24,12 @@ const staticConnector = async (world: World, name: string): Promise<{ connectorI
 };
 
 const attach = async (world: World, personaId: string, connectorId: string): Promise<void> => {
-  const patched = await world.fetch(world.owner, "PATCH", `/v1/personas/${personaId}`, JSON.stringify({ connectorIds: [connectorId] }));
+  const patched = await world.fetch(
+    world.owner,
+    "PATCH",
+    `/v1/personas/${personaId}`,
+    JSON.stringify({ connectorIds: [connectorId] }),
+  );
   assert.equal(patched.status, 200, await patched.clone().text());
   assert.deepEqual(PersonaSchema.parse(await patched.json()).connectorIds, [connectorId]);
 };
@@ -49,7 +49,12 @@ test("a disconnected connector is left out of a turn instead of refusing it", as
   assert.equal(connected.status, 200, await connected.clone().text());
   await attach(world, personaId, connectorId);
 
-  const started = await world.fetch(world.owner, "POST", "/v1/sessions", JSON.stringify(start(personaId, "first turn")));
+  const started = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/sessions",
+    JSON.stringify(start(personaId, "first turn")),
+  );
   assert.equal(started.status, 200, await started.clone().text());
   const { session } = StartedSessionSchema.parse(await started.json());
   const first = host.takeOffer();
@@ -122,15 +127,22 @@ test("a connector whose authorization failed names its failure in the turn", asy
   assert.equal(created.status, 200, await created.clone().text());
   const { connectorId } = ConnectorSchema.parse(await created.json());
   await attach(world, personaId, connectorId);
-  world.tenantSql().exec(
-    "INSERT INTO connector_authorization_failures (connector_id, reason, detail, failed_at) VALUES (?, ?, ?, ?)",
-    connectorId,
-    "RefreshRefused",
-    "the provider refused the refresh token; an Owner authorizes the connector again with tumpel connector authorize",
-    Date.now(),
-  );
+  world
+    .tenantSql()
+    .exec(
+      "INSERT INTO connector_authorization_failures (connector_id, reason, detail, failed_at) VALUES (?, ?, ?, ?)",
+      connectorId,
+      "RefreshRefused",
+      "the provider refused the refresh token; an Owner authorizes the connector again with tumpel connector authorize",
+      Date.now(),
+    );
 
-  const started = await world.fetch(world.owner, "POST", "/v1/sessions", JSON.stringify(start(personaId, "first turn")));
+  const started = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/sessions",
+    JSON.stringify(start(personaId, "first turn")),
+  );
   assert.equal(started.status, 200, await started.clone().text());
   const offer = host.takeOffer();
   assert.match(offer.prompt, /the connector drive is not connected \(the provider refused the refresh token/);
@@ -145,5 +157,8 @@ test("a connector whose authorization failed names its failure in the turn", asy
   );
   assert.equal(prepared.kind, "Ready");
   if (prepared.kind !== "Ready") return;
-  assert.deepEqual(prepared.credential.connectors.map(({ name }) => name), ["tumpel"]);
+  assert.deepEqual(
+    prepared.credential.connectors.map(({ name }) => name),
+    ["tumpel"],
+  );
 });
