@@ -59,7 +59,7 @@ export interface MetricDataPoint {
   doubles: number[];
 }
 
-interface Point {
+export interface Point {
   metric: string;
   at: string;
   value: number;
@@ -89,6 +89,18 @@ export const dataPointsOf = (tenantId: string, batch: MetricBatch, limits: Metri
   ...batch.samples.map((point) => dataPointOf(tenantId, point, undefined, limits)),
   ...batch.turns.map((point) => dataPointOf(tenantId, point, point, limits)),
 ];
+
+export const CHANGE_MERGED_METRIC = "change.merged";
+export const CHANGE_MERGED_ORIGIN = "control-plane";
+export const CHANGE_MERGED_INSTRUMENT = {
+  metric: CHANGE_MERGED_METRIC,
+  unit: "{change}",
+  kind: "Sample",
+  description: "A change merged into a session's repository, recorded when a ChangeMerged event arrives",
+} as const;
+
+export const changeMergedPointOf = (tenantId: string, point: Point): MetricDataPoint =>
+  dataPointOf(tenantId, point, { turnId: CHANGE_MERGED_ORIGIN, sessionId: "" }, METRICS_LIMITS);
 
 export const pointCount = (batch: MetricBatch): number => batch.samples.length + batch.turns.length;
 

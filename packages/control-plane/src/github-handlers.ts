@@ -25,9 +25,11 @@ import {
   GitHubIssueSchema,
   GitHubRepositorySchema,
   GitHubTriggerEventSchema,
+  ProblemSchema,
   type WhoamiSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
+import { boundedTo } from "./bounded-detail.ts";
 import {
   APP_CREATED_PATH,
   APP_INSTALLED_PATH,
@@ -74,6 +76,8 @@ import {
   GitHubInstallStateSchema,
   GitHubManifestCallbackSchema,
   GitHubManifestStateSchema,
+  GitHubMergedCandidateSchema,
+  GitHubMergedPullRequestSchema,
   GitHubReleaseCandidateSchema,
   GitHubReleaseRunSchema,
   GitHubSetupActionSchema,
@@ -104,6 +108,7 @@ import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
 import { ownerRequired } from "./members";
 import { htmlPage } from "./pages";
+import { tenantApi } from "./tenant-api.ts";
 import { fireTriggers } from "./triggers.ts";
 
 export type PersonCheck = { ok: true; email: string } | { ok: false; reason: string };
@@ -859,7 +864,38 @@ const handleTriggerEvent = async (
   if (tenantId === null) return noContent;
   const repository = delivery.data.repository.html_url;
   await fireTriggers(env, { tenantId, event, deliveryId, repository, payload });
-  return noContent;
+  if (event !== "pull_request" || !GitHubMergedCandidateSchema.safeParse(payload).success) return noContent;
+  const merged = GitHubMergedPullRequestSchema.safeParse(payload);
+  if (!merged.success) {
+    return problem(400, {
+      code: "InvalidRequest",
+      title: "Not a merged pull request",
+      detail: `the merged pull_request delivery does not parse: ${issues(merged.error)}`,
+      fix: "Send pull_request events as GitHub does, with the head ref and the head and base SHAs",
+    });
+  }
+  const { number: pullNumber, head, base, merged_at } = merged.data.pull_request;
+  const target = repository.toLowerCase();
+  if (head.repo?.html_url.toLowerCase() !== target) return noContent;
+  const { merged: recorded } = await tenantApi(env.TENANT, tenantId).call("changeMerged", {
+    tenantId,
+    repository: target,
+    pullNumber,
+    branch: head.ref,
+    commitRange: `${base.sha}..${head.sha}`,
+    mergedAt: Date.parse(merged_at),
+    now: Date.now(),
+  });
+  if (recorded.kind !== "Ambiguous") return noContent;
+  return problem(409, {
+    code: "Conflict",
+    title: "Merged branch belongs to several sessions",
+    detail: boundedTo(
+      ProblemSchema.shape.detail.maxLength,
+      `pull request branch ${head.ref} merged into ${target}, and sessions ${recorded.sessionIds.join(", ")} all started from its issue, so no single session's work is known to have merged`,
+    ),
+    fix: "Start one session per issue branch, so the next merge names one session",
+  });
 };
 
 const RELEASE_WORKFLOWS: ReadonlyMap<string, string> = new Map([

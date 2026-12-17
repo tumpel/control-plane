@@ -695,10 +695,15 @@ const toolRefusal = (caller: Caller, toolIds: string[] | undefined, operation: s
 };
 
 const personaWriteRefused = (
-  written: Extract<TenantResult<"patchPersona">["written"], { ok: false }>,
+  written: Exclude<TenantResult<"patchPersona">["written"], { ok: true }>,
   operation: string,
   name: string,
 ): Response => {
+  if ("kind" in written) {
+    throw new Error(
+      `${operation} of persona ${name} was refused as ${written.kind}, which the tenant never answers yet`,
+    );
+  }
   if ("constraint" in written) return conflict(operation, name, written.constraint);
   if (written.reason === "ToolsOwnerRequired") {
     return problem(403, {
@@ -821,7 +826,7 @@ const updatePersona = async (
     role: caller.role,
     now: Date.now(),
   });
-  if (!written.ok) return personaWriteRefused(written, operation, body.name);
+  if ("kind" in written || !written.ok) return personaWriteRefused(written, operation, body.name);
   return written.value === null ? personaNotFound(personaId) : json(await readPersona(env, written.value, Date.now()));
 };
 
@@ -946,7 +951,7 @@ const patchPersona = async (
     role: caller.role,
     now: Date.now(),
   });
-  if (!written.ok) return personaWriteRefused(written, operation, patch.name ?? current.name);
+  if ("kind" in written || !written.ok) return personaWriteRefused(written, operation, patch.name ?? current.name);
   return written.value === null ? personaNotFound(personaId) : json(await readPersona(env, written.value, Date.now()));
 };
 
