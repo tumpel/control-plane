@@ -4674,7 +4674,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
         filter.startedBefore ?? null,
         filter.title?.toLowerCase() ?? null,
         filter.limit ?? -1,
-        filter.personaId ?? null,
         ...keyset,
       )
       .toArray()
@@ -4715,7 +4714,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
         filter.startedBefore ?? null,
         filter.title?.toLowerCase() ?? null,
         filter.limit,
-        filter.personaId ?? null,
         ...keyset,
       )
       .toArray()
