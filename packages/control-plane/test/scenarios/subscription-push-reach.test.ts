@@ -171,7 +171,7 @@ test("one alarm advances schedules and sends a bounded push batch", async (t) =>
   const triggerId = created.trigger.triggerId;
 
   const pausedAt = Date.now();
-  await world.call("pauseSubscription", {
+  const pausing = world.call("pauseSubscription", {
     tenantId: TENANT_ID,
     subscriptionId: subscription.subscriptionId,
     message: "Choose one:\n1. Ship now\n2. Wait for review",
@@ -192,6 +192,7 @@ test("one alarm advances schedules and sends a bounded push batch", async (t) =>
   assert.equal(await world.alarmFire(), false);
   assert.equal(pushes.received.length, 1);
   releaseFirst();
+  await pausing;
   await world.settle();
   assert.equal(pushes.received.length, 16);
   assert.equal(await world.alarmStep(), true);
