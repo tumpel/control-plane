@@ -150,6 +150,62 @@ const main = async () => {
       throw new Error(`the catalog did not expose the persona-stamped point once: ${JSON.stringify(live.catalog)}`);
     }
 
+    const sampleInstrument = {
+      metric: "validation.sample",
+      unit: "{x}",
+      kind: "Sample",
+      description: "A validation run's sample",
+    };
+    const sampleOf = (model) => ({ metric: "validation.sample", at: iso(at), value: 5, dimensions: { harness: "Pi", model } });
+    await metrics.record({
+      instruments: [sampleInstrument],
+      samples: [sampleOf("model-a"), sampleOf("model-b")],
+      turns: [],
+    });
+    const sampleBlobs = ["model-a", "model-b"].map((model) => `validation.sample|${canonicalOf({ harness: "Pi", model })}`);
+    ({ blobs } = await settle((_, seen) => sampleBlobs.every((blob) => seen.has(blob))));
+    if (!sampleBlobs.every((blob) => blobs.has(blob))) {
+      throw new Error(
+        `the two model-differing samples never became visible on a raw Analytics Engine read: ${JSON.stringify([...blobs])}`,
+      );
+    }
+    const sampleUngrouped = value(
+      planSeriesQuery(table, "validation.sample", { ...window, bucket: "Hour" }, now, METRICS_LIMITS),
+    );
+    const sampleByModelQuery = { ...window, bucket: "Hour", groupBy: ["model"] };
+    const sampleByModel = value(planSeriesQuery(table, "validation.sample", sampleByModelQuery, now, METRICS_LIMITS));
+    const sampleTotals = value(
+      seriesSet(
+        sampleInstrument,
+        { ...window, bucket: "Hour" },
+        sampleUngrouped,
+        await queryAnalytics(env, sampleUngrouped.sql),
+        METRICS_LIMITS,
+      ),
+    );
+    const samplePoint = sampleTotals.series[0]?.points[0];
+    if (sampleTotals.series.length !== 1 || samplePoint?.count !== 2 || samplePoint?.sum !== 10) {
+      throw new Error(`the ungrouped totals did not keep the two model-differing samples apart: ${JSON.stringify(sampleTotals)}`);
+    }
+    const sampleModelRows = value(
+      seriesSet(
+        sampleInstrument,
+        sampleByModelQuery,
+        sampleByModel,
+        await queryAnalytics(env, sampleByModel.sql),
+        METRICS_LIMITS,
+      ),
+    ).series.map(({ group, points }) => [group, points.map(({ count, sum }) => [count, sum])]);
+    if (
+      JSON.stringify(sampleModelRows) !==
+      JSON.stringify([
+        [{ model: "model-a" }, [[1, 5]]],
+        [{ model: "model-b" }, [[1, 5]]],
+      ])
+    ) {
+      throw new Error(`the model-grouped series did not keep the samples apart: ${JSON.stringify(sampleModelRows)}`);
+    }
+
     const boundaryInstrument = {
       metric: "turn.cost",
       unit: "uUSD",
@@ -192,7 +248,7 @@ const main = async () => {
       );
     }
     console.log(
-      "the deployed dev Analytics Engine reads a re-recorded turn point once, as the enriched copy, in the catalog, the ungrouped totals, the persona-grouped series, the model-grouped series and the turns page, and pages an equal-value boundary through a real cursor read",
+      "the deployed dev Analytics Engine reads a re-recorded turn point once, as the enriched copy, in the catalog, the ungrouped totals, the persona-grouped series, the model-grouped series and the turns page, keeps two model-differing samples apart in ungrouped and model-grouped totals, and pages an equal-value boundary through a real cursor read",
     );
   } finally {
     await miniflare.dispose();
