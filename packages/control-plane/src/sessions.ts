@@ -102,7 +102,6 @@ const malformedPersonaId: z.core.$ZodErrorMap = (issue) =>
   issue.code === "invalid_format" && issue.format === "uuid"
     ? "must be a UUID; copy the ID from the persona list or a persona read"
     : undefined;
-const ORDER = z.enum(["OldestFirst", "NewestFirst"]);
 const STARTED_RANGE = z.string().datetime({ offset: true });
 
 export const PagedSessionListQuerySchema = SessionListQuerySchema.extend({
@@ -114,7 +113,6 @@ export const PagedSessionListQuerySchema = SessionListQuerySchema.extend({
     ...PERSONA_ID.def,
     error: malformedPersonaId,
   }).optional(),
-  order: ORDER.optional(),
   startedAfter: STARTED_RANGE.optional(),
   startedBefore: STARTED_RANGE.optional(),
   title: z.string().min(1).max(128).optional(),
@@ -753,7 +751,10 @@ export const everySession = async (env: Env, tenantId: string, operation: string
   const sessions: Session[] = [];
   for (;;) {
     const after = sessions.at(-1)?.sessionId;
-    const filter: SessionFilter = after === undefined ? { limit: SESSION_PAGE } : { limit: SESSION_PAGE, after };
+    const filter: SessionFilter =
+      after === undefined
+        ? { limit: SESSION_PAGE, order: "CreatedAscending" }
+        : { limit: SESSION_PAGE, order: "CreatedAscending", after };
     const { sessions: page } = await tenant.call("listSessions", { tenantId, filter });
     if (page === null) {
       return {

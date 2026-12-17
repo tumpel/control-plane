@@ -252,7 +252,6 @@ import { problem } from "./http.ts";
 const PrepareOfferInputSchema = PrepareTurnOfferInputSchema.extend({ boxId: StoredTurnOfferSchema.shape.boxId });
 const SessionFilterInput = SessionFilterSchema.extend({
   personaId: z.string().min(1).max(64).optional(),
-  order: z.enum(["OldestFirst", "NewestFirst"]).optional(),
   startedAfter: z.int().optional(),
   startedBefore: z.int().optional(),
   title: z.string().min(1).max(128).optional(),

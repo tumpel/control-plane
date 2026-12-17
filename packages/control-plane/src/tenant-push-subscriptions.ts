@@ -84,6 +84,7 @@ const toPushSubscription = (tenantId: string, row: PushSubscriptionRow): PushSub
     principalId: row.principal_id,
     endpoint: row.endpoint,
     events: JSON.parse(row.events),
+    status: { delivery: "Delivering" },
     createdAt: row.created_at,
   });
 
