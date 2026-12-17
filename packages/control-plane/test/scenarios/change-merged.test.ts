@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { type TestContext, test } from "node:test";
-import { EventPageSchema, PersonaSchema, ProblemSchema, StartedSessionFromIssueSchema } from "@tumpel/schemas";
+import {
+  EventPageSchema,
+  MetricSeriesSetSchema,
+  PersonaSchema,
+  ProblemSchema,
+  StartedSessionFromIssueSchema,
+} from "@tumpel/schemas";
 import { newId } from "../../src/id.ts";
 import { INSTALLATION_ID, installApp } from "./harness/github.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
@@ -14,9 +20,23 @@ const REPOSITORY = "https://github.com/acme/app";
 
 const pullRequest = (
   world: World,
-  options: { number?: number; merged?: boolean; branch: string; headRepository?: string | null; deliveryId?: string },
+  options: {
+    number?: number;
+    merged?: boolean;
+    branch: string;
+    headRepository?: string | null;
+    deliveryId?: string;
+    mergedAt?: string;
+  },
 ) => {
-  const { number = 7, merged = true, branch, headRepository = REPOSITORY, deliveryId = newId() } = options;
+  const {
+    number = 7,
+    merged = true,
+    branch,
+    headRepository = REPOSITORY,
+    deliveryId = newId(),
+    mergedAt = new Date().toISOString(),
+  } = options;
   const body = JSON.stringify({
     action: "closed",
     number,
@@ -26,7 +46,7 @@ const pullRequest = (
       number,
       state: "closed",
       merged,
-      merged_at: new Date().toISOString(),
+      merged_at: mergedAt,
       merge_commit_sha: LANDED,
       head: {
         ref: branch,
@@ -82,9 +102,11 @@ test("a merged pull request from a session's branch lists one ChangeMerged event
   assert.equal(mergedPoints().length, 0);
 
   const deliveryId = newId();
-  assert.equal((await pullRequest(world, { branch: issue.branch, deliveryId })).status, 204);
-  assert.equal((await pullRequest(world, { branch: issue.branch, deliveryId })).status, 204);
-  assert.equal((await pullRequest(world, { branch: issue.branch })).status, 204);
+  const day = 86_400_000;
+  const mergedAt = new Date(Date.now() - day).toISOString();
+  assert.equal((await pullRequest(world, { branch: issue.branch, deliveryId, mergedAt })).status, 204);
+  assert.equal((await pullRequest(world, { branch: issue.branch, deliveryId, mergedAt })).status, 204);
+  assert.equal((await pullRequest(world, { branch: issue.branch, mergedAt })).status, 204);
 
   const listed = await world.fetch(
     world.owner,
@@ -115,6 +137,58 @@ test("a merged pull request from a session's branch lists one ChangeMerged event
   ]);
   assert.equal(point.doubles[0], 1);
   assert.equal(point.blobs[2], "control-plane");
+
+  const { blobs, doubles } = point;
+  assert.ok(blobs !== undefined && doubles !== undefined);
+  const outbound = globalThis.fetch.bind(globalThis);
+  const from = new Date(Date.now() - 7 * day).toISOString().replace("Z", "+00:00");
+  const to = new Date(Date.now() + day).toISOString().replace("Z", "+00:00");
+  const firstBucket = Math.floor(Date.parse(from) / day) * day;
+  const at = doubles[1];
+  assert.ok(at !== undefined);
+  const bucket = Math.floor((at - firstBucket) / day);
+  const personaSlot = blobs.slice(4).find((slot) => slot.startsWith("personaId="));
+  assert.ok(personaSlot);
+  t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (!url.includes("api.cloudflare.com/client/v4/accounts/") || !url.includes("analytics_engine/sql")) {
+      return outbound(input, init);
+    }
+    const row = {
+      bucket,
+      g0: personaSlot,
+      side: doubles[2],
+      bin: doubles[3],
+      weight: 1,
+      total: doubles[0],
+      low: doubles[0],
+      high: doubles[0],
+    };
+    return Promise.resolve(
+      new Response(JSON.stringify({ data: [row] }), { status: 200, headers: { "content-type": "application/json" } }),
+    );
+  });
+  const queried = await world.fetch(
+    world.owner,
+    "GET",
+    `/v1/metrics/change.merged/series?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&bucket=Day&groupBy=personaId`,
+  );
+  assert.equal(queried.status, 200, await queried.clone().text());
+  const set = MetricSeriesSetSchema.parse(await queried.json());
+  assert.equal(set.metric, "change.merged");
+  assert.equal(set.series.length, 1);
+  assert.deepEqual(set.series[0]?.group, { personaId: persona.personaId });
+  assert.equal(set.series[0]?.points.length, 1);
+  const [seriesPoint] = set.series[0]?.points ?? [];
+  assert.ok(seriesPoint);
+  assert.equal(seriesPoint.count, 1);
+  assert.equal(seriesPoint.sum, 1);
+  const mergedBucketStart = Math.floor(Date.parse(mergedAt) / day) * day;
+  assert.equal(
+    Date.parse(seriesPoint.bucketStart),
+    mergedBucketStart,
+    "the series point sits in the fixed UTC day the merge fixture's merged_at implies",
+  );
 });
 
 test("two deliveries of one merge that overlap record one event and one point", async (t) => {
