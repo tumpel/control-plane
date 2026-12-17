@@ -14,11 +14,11 @@ type Member = { tenantId: string; token: string };
 const open = (): Promise<World> => World.open({ vars: RECOVERY_VARS });
 
 const member = (world: World, tenantId: string, role: "Owner" | "Member" = "Owner"): Member => {
-  const principalId = `principal-${tenantId}`;
+  const principalId = `principal-${role.toLowerCase()}-${tenantId}`;
   const token = randomBytes(32).toString("base64url");
   const now = Date.now();
   world.db.sql.exec(
-    "INSERT INTO tenants (tenant_id, name, tier, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+    "INSERT OR IGNORE INTO tenants (tenant_id, name, tier, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
     tenantId,
     tenantId,
     "Configured",
@@ -26,7 +26,7 @@ const member = (world: World, tenantId: string, role: "Owner" | "Member" = "Owne
     now,
   );
   world.db.sql.exec(
-    "INSERT INTO principals (principal_id, email, created_at, updated_at) VALUES (?, ?, ?, ?)",
+    "INSERT OR IGNORE INTO principals (principal_id, email, created_at, updated_at) VALUES (?, ?, ?, ?)",
     principalId,
     `${principalId}@scenario.test`,
     now,
@@ -96,8 +96,9 @@ type RunPhase =
 
 const status = async (world: World, owner: Member): Promise<{ held: boolean; runs: RunPhase[] }> => {
   const response = await call(world, owner, "Status");
-  assert.equal(response.status, 200, await response.text());
-  const body = (await jsonOf(response)) as unknown as { status: { held: boolean; runs: RunPhase[] } };
+  const text = await response.text();
+  assert.equal(response.status, 200, text);
+  const body = JSON.parse(text) as { status: { held: boolean; runs: RunPhase[] } };
   return body.status;
 };
 
@@ -152,8 +153,9 @@ test("a full run exports the dropped tables through the Worker route and the ten
     assert.equal(preflight.status, 200, await preflight.text());
 
     const run = await call(world, owner, "Run", { at: AT, fault: "None" });
-    assert.equal(run.status, 200, await run.text());
-    const { started } = (await jsonOf(run)) as unknown as { started: { runId: string } };
+    const runText = await run.text();
+    assert.equal(run.status, 200, runText);
+    const { started } = JSON.parse(runText) as { started: { runId: string } };
 
     await world.passes(1);
     await world.restartTenant(TENANT);
@@ -200,8 +202,9 @@ test("a run held at the restore point refuses ordinary traffic until the roll-fo
   const { world, owner } = await rehearsed();
   try {
     const run = await call(world, owner, "Run", { at: AT, fault: "SkipRollForward" });
-    assert.equal(run.status, 200, await run.text());
-    const { started } = (await jsonOf(run)) as unknown as { started: { runId: string } };
+    const runText = await run.text();
+    assert.equal(run.status, 200, runText);
+    const { started } = JSON.parse(runText) as { started: { runId: string } };
 
     await world.passes(1);
     await world.restartTenant(TENANT);
