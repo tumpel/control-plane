@@ -7,7 +7,7 @@ import { World } from "./scenarios/harness/world.ts";
 
 const TENANT = "13648761-0cbe-413a-9edf-989c480ef4dd";
 const OTHER = "0e52f6d2-9c1a-4b7e-8f3d-2a1b4c5d6e7f";
-const AT = "2026-11-21T23:50:00.000Z";
+const AT = "2026-11-21T10:50:00.000Z";
 const RECOVERY_VARS = { TUMPEL_RECOVERY: { tenants: [TENANT], rehearsalTenants: [TENANT] } };
 
 type Member = { tenantId: string; token: string };
