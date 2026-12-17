@@ -194,7 +194,9 @@ const main = async () => {
         point.value,
         JSON.stringify(
           Object.fromEntries(
-            Object.entries(point.dimensions).filter(([key]) => key !== "personaId" && key !== "personaName" && key !== "model"),
+            Object.entries(point.dimensions).filter(
+              ([key]) => key !== "personaId" && key !== "personaName" && key !== "model",
+            ),
           ),
         ),
       ].join("|");
