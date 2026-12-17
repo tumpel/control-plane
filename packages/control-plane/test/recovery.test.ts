@@ -62,7 +62,12 @@ const post = (world: World, token: string | null, body: unknown): Promise<Respon
     body: JSON.stringify(body),
   });
 
-const call = async (world: World, owner: Member, mode: string, extra: Record<string, unknown> = {}): Promise<Response> => {
+const call = async (
+  world: World,
+  owner: Member,
+  mode: string,
+  extra: Record<string, unknown> = {},
+): Promise<Response> => {
   const response = await post(world, owner.token, { mode, tenantId: owner.tenantId, ...extra });
   await world.passes(1);
   return response;
