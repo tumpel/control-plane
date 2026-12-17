@@ -1,5 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { readdirSync, readFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { mock } from "node:test";
 import { newId } from "../../../src/id.ts";
@@ -160,7 +162,10 @@ export class Storage {
   sql: SqlStorage;
   private values: Map<string, unknown>;
   alarmAt: number | null;
+  private bookmarkDir: string | null = null;
+  private readonly bookmarks = new Map<string, { file: string; kv: [string, unknown][] }>();
   private readonly pitrTimes = new Map<string, string>();
+  private pendingRestore: string | null = null;
 
   constructor(db: DatabaseSync = new DatabaseSync(":memory:")) {
     this.sql = new SqlStorage(db);
@@ -168,8 +173,17 @@ export class Storage {
     this.alarmAt = null;
   }
 
+  private dir(): string {
+    this.bookmarkDir ??= mkdtempSync(join(tmpdir(), "do-storage-"));
+    return this.bookmarkDir;
+  }
+
   async getCurrentBookmark(): Promise<string> {
-    return `bookmark-${newId()}`;
+    const id = `bookmark-${newId()}`;
+    const file = join(this.dir(), `${id}.db`);
+    this.sql.db.exec(`VACUUM INTO '${file}'`);
+    this.bookmarks.set(id, { file, kv: [...this.values.entries()] });
+    return id;
   }
 
   async notePitrTime(at: string): Promise<void> {
@@ -182,8 +196,21 @@ export class Storage {
     return bookmark;
   }
 
-  async onNextSessionRestoreBookmark(_bookmark: string): Promise<string> {
+  async onNextSessionRestoreBookmark(bookmark: string): Promise<string> {
+    this.pendingRestore = bookmark;
     return this.getCurrentBookmark();
+  }
+
+  applyScheduledRestore(): void {
+    const pending = this.pendingRestore;
+    if (pending === null) return;
+    this.pendingRestore = null;
+    const saved = this.bookmarks.get(pending);
+    if (saved === undefined) throw new Error(`restore bookmark ${pending} is unknown`);
+    const file = join(this.dir(), `session-${newId()}.db`);
+    copyFileSync(saved.file, file);
+    this.sql = new SqlStorage(new DatabaseSync(file));
+    this.values = new Map(saved.kv.map(([key, value]) => [key, structuredClone(value)]));
   }
 
   async getAlarm(): Promise<number | null> {
