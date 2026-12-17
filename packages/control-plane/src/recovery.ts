@@ -1,3 +1,4 @@
+import type { R2Bucket, SqlStorage } from "@cloudflare/workers-types/index.ts";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { durableDb } from "./db/client.ts";
