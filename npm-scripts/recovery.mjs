@@ -134,7 +134,9 @@ switch (command) {
     }
     const current = required("status", await call({ mode: "Status" }));
     if (JSON.stringify(current.status.digest) !== JSON.stringify(preflighted.digest))
-      throw new Error(`the tenant digest after run ${started.runId} differs from its preflight digest; it was not restored`);
+      throw new Error(
+        `the tenant digest after run ${started.runId} differs from its preflight digest; it was not restored`,
+      );
     break;
   }
   default:
