@@ -111,7 +111,7 @@ type RecallRegistration = z.infer<typeof RecallRegistrationSchema>;
 const recallRequest = async (url: URL, accessToken: string, method: string, body?: string): Promise<Response> => {
   const headers = new Headers({ authorization: `Bearer ${accessToken}` });
   if (body !== undefined) headers.set("content-type", "application/json");
-  const response = await fetch(url, { method, headers, body, redirect: "error" });
+  const response = await fetch(url, { method, headers, body, redirect: "manual" });
   if (!response.ok) throw new Error(`recall ${method} ${url.href} returned HTTP ${response.status}`);
   return response;
 };

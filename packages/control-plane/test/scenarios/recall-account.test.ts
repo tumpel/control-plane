@@ -30,6 +30,7 @@ test("a different recall account cannot replace the connector credential", async
   const outbound = globalThis.fetch.bind(globalThis);
   t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : input);
+    if (url.origin === origin) assert.equal(init?.redirect, "manual");
     return url.origin === origin
       ? outbound(new URL(url.pathname + url.search, provider.origin), init)
       : outbound(input, init);
