@@ -66,6 +66,8 @@ const at = () => {
   return new Date(values.at).toISOString();
 };
 
+const RECOVERY_TABLES = ["transcript_pending", "transcript_chunks"];
+
 const runOnce = async (atIso) => {
   const { started } = required("run", await call({ mode: "Run", at: atIso, fault: values.fault }));
   const run = await statusRun(started.runId);
@@ -81,14 +83,13 @@ const runOnce = async (atIso) => {
       : { runId: started.runId, phase: run.phase };
   console.log(JSON.stringify(summary, null, 2));
   if (run.phase !== "Finished") {
-    throw new Error(
-      `run ${started.runId} is ${run.phase}, not finished; watch it with the status command and finish it with: npm run recovery -- roll-forward --run-id ${started.runId} with the same flags`,
-    );
+    throw new Error(`run ${started.runId} is ${run.phase}, not finished; watch it with the status command`);
   }
   if (!run.finished.identical)
     throw new Error(`run ${started.runId} ended with a digest that differs from before the run`);
   if (!run.finished.exported && values.fault !== "CrashAfterRollback")
     throw new Error(`run ${started.runId} finished without a completed export; the recovered JSONL is missing`);
+  return { started, run };
 };
 
 switch (command) {
@@ -114,7 +115,7 @@ switch (command) {
     console.log(JSON.stringify({ step: "restore point", at: restorePoint }));
     await pause(REHEARSAL_GAP_MS);
     required("drop", await call({ mode: "RehearsalDrop" }));
-    required("preflight", await call({ mode: "Preflight", at: restorePoint }));
+    const preflighted = required("preflight", await call({ mode: "Preflight", at: restorePoint }));
     if (values.fault === "SkipRollForward") {
       const { started } = required("run", await call({ mode: "Run", at: restorePoint, fault: values.fault }));
       console.log(
@@ -122,7 +123,18 @@ switch (command) {
       );
       break;
     }
-    await runOnce(restorePoint);
+    const { started, run } = await runOnce(restorePoint);
+    const rows = Number(values.rows);
+    if (run.phase === "Finished" && run.finished.exported) {
+      for (const table of RECOVERY_TABLES) {
+        const exported = run.exported?.rows?.[table] ?? 0;
+        if (exported !== rows)
+          throw new Error(`run ${started.runId} exported ${exported} ${table} rows, expected ${rows}`);
+      }
+    }
+    const current = required("status", await call({ mode: "Status" }));
+    if (JSON.stringify(current.status.digest) !== JSON.stringify(preflighted.digest))
+      throw new Error(`the tenant digest after run ${started.runId} differs from its preflight digest; it was not restored`);
     break;
   }
   default:

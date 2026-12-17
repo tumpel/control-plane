@@ -622,6 +622,7 @@ export class Tenant extends TenantArbiters {
 
   async recoveryStart(at: string, fault: RecoveryFault): Promise<StartOutcome> {
     await this.recoveryRefused();
+    if (fault !== "None") await this.rehearsalOnly();
     const outcome = await this.ctx.blockConcurrencyWhile(() =>
       startRun(this.ctx.storage, this.env.STORE, this.tenantName(), at, fault, new Date()),
     );

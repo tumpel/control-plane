@@ -320,6 +320,12 @@ export const recoveryBoot = async (storage: RecoveryStorage, bucket: RecoveryBuc
   if (active === null) return { kind: "NoRun" };
   const started = active.started;
   const marker = `${MARKER_PREFIX}${started.runId}`;
+  const finishedKey = `${runPrefix(started)}finished.json`;
+  if ((await readJson<FinishedRun>(bucket, finishedKey)) !== null) {
+    await storage.delete(marker);
+    await bucket.delete(ACTIVE_KEY(tenant));
+    return { kind: "Finished", run: started };
+  }
   if ((await storage.get<string>(marker)) !== undefined) {
     const after = await digestStorage(storage);
     const finished: FinishedRun = {
@@ -329,7 +335,7 @@ export const recoveryBoot = async (storage: RecoveryStorage, bucket: RecoveryBuc
       identical: sameDigest(started.before, after),
       exported: active.phase === "Exported",
     };
-    await putNew(bucket, `${runPrefix(started)}finished.json`, JSON.stringify(finished));
+    await putNew(bucket, finishedKey, JSON.stringify(finished));
     await storage.delete(marker);
     await bucket.delete(ACTIVE_KEY(tenant));
     return { kind: "Finished", run: started };
