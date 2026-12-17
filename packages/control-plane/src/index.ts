@@ -2055,7 +2055,7 @@ const handleRecovery = async (request: Request, _url: URL, env: Env): Promise<Re
   if (!parsed.ok) return parsed.response;
   if (parsed.value.tenantId !== caller.tenantId) {
     return problem(403, {
-      code: "NotYourTenant",
+      code: "Forbidden",
       title: "Not your tenant",
       detail: `ops.recovery runs on the caller's own tenant, and ${parsed.value.tenantId} is not it`,
       fix: "Call POST /ops/recovery with your own tenant id",
@@ -2072,7 +2072,7 @@ const handleRecovery = async (request: Request, _url: URL, env: Env): Promise<Re
         const outcome = await tenant.recoveryStart(parsed.value.at, parsed.value.fault);
         if (!outcome.ok) {
           return problem(409, {
-            code: "RecoveryRefused",
+            code: "Conflict",
             title: "The recovery run was refused",
             detail: outcome.refusal,
             fix: "Choose a time inside the tenant's point-in-time recovery window",
@@ -2092,7 +2092,7 @@ const handleRecovery = async (request: Request, _url: URL, env: Env): Promise<Re
     }
   } catch (error) {
     return problem(409, {
-      code: "RecoveryFailed",
+      code: "Conflict",
       title: "The recovery operation failed",
       detail: error instanceof Error ? error.message : String(error),
       fix: "Read the runs with mode Status; finish an unfinished run with mode RollForward",

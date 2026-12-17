@@ -674,7 +674,7 @@ export class Tenant extends TenantArbiters {
     const held = this.heldRefusal();
     if (held !== null) {
       return problem(403, {
-        code: "RecoveryHold",
+        code: "Forbidden",
         title: "Held at the recovery restore point",
         detail: held.message,
         fix: "Finish the recovery with the roll-forward operation, then retry",
