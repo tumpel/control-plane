@@ -10,7 +10,7 @@ import {
 } from "./harness/snapshot-chunks.ts";
 
 const LARGE = 100_000;
-const ROWS_PER_FAILED_SNAPSHOT = 25;
+const ROWS_PER_FAILED_SNAPSHOT = 26;
 
 const rowsOfFailedSnapshot = (chunks: Placement[], attempts: number): Promise<number> =>
   inWorld(async (world, host) => {
