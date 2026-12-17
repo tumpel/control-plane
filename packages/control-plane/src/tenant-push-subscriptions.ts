@@ -237,15 +237,19 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
     return deleted;
   }
 
+  protected override async armAlarm(sendingTurnId?: string): Promise<void> {
+    await super.armAlarm(sendingTurnId, this.pushing === null ? undefined : Date.now() + PUSH_SEND_TIMEOUT_MS);
+  }
+
   protected deliverPushes(tenantId: string): Promise<void> {
     if (this.pushing !== null) return this.pushing;
     const deliver = async (): Promise<void> => {
       try {
         await this.sendPushes(tenantId, Date.now());
-        await this.armAlarm();
       } finally {
         this.pushing = null;
       }
+      await this.armAlarm();
     };
     this.pushing = deliver();
     return this.pushing;
@@ -307,9 +311,18 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
     row: PushWakeRow,
     keys: { dataKey: CryptoKey; privateKey: string },
   ): Promise<void> {
+    const current = durableDb(this.ctx.storage, tenantSchema)
+      .select({
+        pushSubscriptionId: pushSubscriptions.pushSubscriptionId,
+        disabledAt: pushSubscriptions.disabledAt,
+      })
+      .from(pushSubscriptions)
+      .innerJoin(pushDeliveries, deliveryMatches(row))
+      .where(registrationMatches(row))
+      .get();
     let outcome: PushOutcome;
     try {
-      outcome = await this.attemptPush(tenantId, row, keys);
+      outcome = await this.attemptPush(tenantId, row, keys, current);
     } catch (error: unknown) {
       outcome = { kind: "Failed", detail: errorOf(error).message, disable: false };
     }
@@ -331,6 +344,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
     tenantId: string,
     row: PushWakeRow,
     { dataKey, privateKey }: { dataKey: CryptoKey; privateKey: string },
+    current: { pushSubscriptionId: string; disabledAt: number | null } | undefined,
   ): Promise<PushOutcome> {
     if (row.disabledAt !== null) return { kind: "Failed", detail: PUSH_DISABLED_DETAIL, disable: false };
     const event = TenantEventSchema.parse({
@@ -405,15 +419,6 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
       },
     );
     const signal = AbortSignal.timeout(PUSH_SEND_TIMEOUT_MS);
-    const current = durableDb(this.ctx.storage, tenantSchema)
-      .select({
-        pushSubscriptionId: pushSubscriptions.pushSubscriptionId,
-        disabledAt: pushSubscriptions.disabledAt,
-      })
-      .from(pushSubscriptions)
-      .innerJoin(pushDeliveries, deliveryMatches(row))
-      .where(registrationMatches(row))
-      .get();
     if (current === undefined) return { kind: "Abandoned" };
     if (current.disabledAt !== null) return { kind: "Failed", detail: PUSH_DISABLED_DETAIL, disable: false };
     const headers = new Headers(payload.headers);

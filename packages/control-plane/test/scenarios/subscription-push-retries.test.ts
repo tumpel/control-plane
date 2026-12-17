@@ -58,6 +58,7 @@ test("a failed pause push backs off for ten durable retries and records its term
   for (let turns = 0; pushes.received.length === 0 && turns < 1_000; turns++) await nextTurn();
   assert.equal(pushes.received.length, 1);
   assert.equal(world.tenantStorage(TENANT_ID).alarmAt, pauseStarted + 10_000);
+  assert.equal(await world.alarmStep(), false);
   mock.timers.tick(5_000);
   releaseFirst();
   await pausing;

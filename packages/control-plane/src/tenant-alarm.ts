@@ -23,6 +23,7 @@ export const armTenantAlarm = async (
   storage: AlarmStorage,
   cleanupAt: number | null,
   sendingTurnId?: string,
+  pushRecoveryAt?: number,
 ): Promise<void> => {
   const armed = await storage.getAlarm();
   const db = durableDb(storage, {});
@@ -60,12 +61,14 @@ export const armTenantAlarm = async (
     .orderBy(snapshotDeletions.retryAt)
     .limit(1)
     .get();
-  const push = db
-    .select({ dueAt: pushDeliveries.dueAt })
-    .from(pushDeliveries)
-    .orderBy(pushDeliveries.dueAt)
-    .limit(1)
-    .get();
+  const pushDue =
+    pushRecoveryAt ??
+    (db
+      .select({ dueAt: pushDeliveries.dueAt })
+      .from(pushDeliveries)
+      .orderBy(pushDeliveries.dueAt)
+      .limit(1)
+      .get()?.dueAt ?? Number.POSITIVE_INFINITY);
   const expiryAt = sql<number>`${sql.raw(epochMillis(subscriptions.expiresAt.name))}`;
   const expiry = db
     .select({ expiryAt })
@@ -80,7 +83,7 @@ export const armTenantAlarm = async (
     due === undefined ? Number.POSITIVE_INFINITY : Date.parse(due.dueAt),
     wake === undefined ? Number.POSITIVE_INFINITY : Date.parse(wake.wakeAt),
     deletion === undefined ? Number.POSITIVE_INFINITY : deletion.retryAt,
-    push === undefined ? Number.POSITIVE_INFINITY : push.dueAt,
+    pushDue,
     expiry === undefined ? Number.POSITIVE_INFINITY : expiry.expiryAt,
     cleanupAt ?? Number.POSITIVE_INFINITY,
   );

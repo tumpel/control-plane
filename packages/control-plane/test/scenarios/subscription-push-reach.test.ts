@@ -116,19 +116,19 @@ test("pause and end events reach every owner device without manual event selecti
 });
 
 test("one alarm advances schedules and sends a bounded push batch", async (t) => {
-  let releaseLast = (): void => undefined;
-  const lastResponse = new Promise<void>((resolve) => {
-    releaseLast = resolve;
+  let releaseFirst = (): void => undefined;
+  const firstResponse = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
   });
   let sends = 0;
   const pushes = await PushService.listen(async () => {
     sends++;
-    if (sends === 17) await lastResponse;
+    if (sends === 1) await firstResponse;
     return 201;
   });
   const world = await World.open();
   t.after(async () => {
-    releaseLast();
+    releaseFirst();
     await world.close();
     await pushes.close();
   });
@@ -170,26 +170,31 @@ test("one alarm advances schedules and sends a bounded push batch", async (t) =>
   assert.ok(created.kind === "Created");
   const triggerId = created.trigger.triggerId;
 
+  const pausedAt = Date.now();
   await world.call("pauseSubscription", {
     tenantId: TENANT_ID,
     subscriptionId: subscription.subscriptionId,
     message: "Choose one:\n1. Ship now\n2. Wait for review",
-    now: Date.now(),
+    now: pausedAt,
   });
-  assert.equal(pushes.received.length, 16);
-  assert.equal(world.tenantSql().exec("SELECT event_id FROM push_deliveries").toArray().length, 1);
+  for (let turns = 0; pushes.received.length === 0 && turns < 1_000; turns++) await nextTurn();
+  assert.equal(pushes.received.length, 1);
+  assert.equal(world.tenantStorage(TENANT_ID).alarmAt, pausedAt + 10_000);
+  assert.equal(await world.alarmStep(), false);
+  assert.equal(world.tenantSql().exec("SELECT event_id FROM push_deliveries").toArray().length, 17);
   await world.tick(runAt - Date.now());
   const alarming = world.alarmFire();
-  for (let turns = 0; pushes.received.length < 17 && turns < 1_000; turns++) await nextTurn();
-  assert.equal(pushes.received.length, 17);
   assert.equal(await alarming, true);
   assert.deepEqual(
     world.tenantSql().exec("SELECT trigger_id FROM trigger_schedule_dues WHERE trigger_id = ?", triggerId).toArray(),
     [],
   );
-  assert.equal(world.tenantSql().exec("SELECT event_id FROM push_deliveries").toArray().length, 1);
   assert.equal(await world.alarmFire(), false);
-  releaseLast();
+  assert.equal(pushes.received.length, 1);
+  releaseFirst();
+  await world.settle();
+  assert.equal(pushes.received.length, 16);
+  assert.equal(await world.alarmStep(), true);
   await world.settle();
   assert.equal(pushes.received.length, 17);
   assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_deliveries").toArray(), []);

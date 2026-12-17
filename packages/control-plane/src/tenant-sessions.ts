@@ -1100,9 +1100,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected readonly cleanup = new PackCleanup();
   private readonly deleting = new Map<string, Promise<SessionDeleted>>();
 
-  protected async armAlarm(sendingTurnId?: string): Promise<void> {
+  protected async armAlarm(sendingTurnId?: string, pushRecoveryAt?: number): Promise<void> {
     const storage = this.ctx.storage;
-    await armTenantAlarm(storage, await this.cleanup.dueAt(storage), sendingTurnId);
+    await armTenantAlarm(storage, await this.cleanup.dueAt(storage), sendingTurnId, pushRecoveryAt);
   }
 
   protected async flushSnapshotDeletions(tenantId: string, now: number): Promise<boolean> {
