@@ -21,6 +21,7 @@ import { validate as isUuid } from "uuid";
 import { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
 import { compactorOf } from "./compact.ts";
+import { DISCONNECTED_FIX, disconnectedDetail } from "./connector-rows.ts";
 import { deployInProgress } from "./deploy-drain.ts";
 import { githubRepository, notARepository, readIssue, repositoryUrl } from "./github.ts";
 import {
@@ -386,7 +387,7 @@ type CheckFailure =
 
 type StartFailure =
   | CheckFailure
-  | (Refused & { kind: "TagsOverLimit" | "Draining" | "ReleaseUnreadable" })
+  | (Refused & { kind: "ConnectorDisconnected" | "TagsOverLimit" | "Draining" | "ReleaseUnreadable" })
   | (Refused<PlacementRefusalCode> & { kind: "Unplaced" })
   | (Refused<"NoHostAvailable" | "ImageNotReleased"> & { kind: "NeverPlaceable" });
 
@@ -474,6 +475,14 @@ const prepareStart = async (
   start,
 });
 
+const connectorDisconnected = (names: string[]): Refused =>
+  refuse(409, {
+    code: "ConnectorDisconnected",
+    title: "Connector not connected",
+    detail: disconnectedDetail(names),
+    fix: DISCONNECTED_FIX,
+  });
+
 export const secretUnionConflict = (refusal: SecretSetUnionRefused): Refused & { kind: "SecretSetUnionRefused" } => ({
   kind: refusal.kind,
   ...refuse(409, {
@@ -507,6 +516,9 @@ export const placed = <T>(
   if (started.kind === "Unplaced") return { kind: started.kind, ...unplaced(started.hosts, "start again") };
   if (started.kind === "NeverPlaceable")
     return { kind: started.kind, ...neverPlaceableProblem(started.cause, "start again") };
+  if (started.kind === "ConnectorDisconnected") {
+    return { kind: started.kind, ...connectorDisconnected(started.names) };
+  }
   if (started.kind === "TagsOverLimit") {
     return {
       kind: started.kind,
@@ -535,7 +547,8 @@ export type SendFailure =
         | "Draining"
         | "ReleaseUnreadable"
         | "Stopping"
-        | "Failed";
+        | "Failed"
+        | "ConnectorDisconnected";
     })
   | (Refused<PlacementRefusalCode> & { kind: "Unplaced" })
   | (Refused & { kind: "CredentialRefused" })
@@ -555,6 +568,7 @@ export const refusalCode = (reply: StartFailure | SendFailure): z.infer<typeof S
     case "PersonaNotFound":
     case "SecretSetUnreadable":
     case "SecretSetUnionRefused":
+    case "ConnectorDisconnected":
     case "TagsOverLimit":
     case "Draining":
     case "ReleaseUnreadable":
@@ -852,6 +866,7 @@ export const sendFailure = (
       }),
     };
   }
+  if (sent.kind === "ConnectorDisconnected") return { kind: sent.kind, ...connectorDisconnected(sent.names) };
   if (sent.kind === "SecretSetUnionRefused") return secretUnionConflict(sent);
   return {
     kind: sent.kind,

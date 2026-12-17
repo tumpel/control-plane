@@ -388,7 +388,7 @@ export class Tenant extends TenantArbiters {
             throw error;
           });
     if (sent.kind === "Sent" || sent.kind === "Stranded" || sent.kind === "Unplaced") return;
-    const temporary = sent.kind === "Draining";
+    const temporary = sent.kind === "Draining" || sent.kind === "ConnectorDisconnected";
     if (temporary && due.attempts < DUE_SEND_RETRIES) {
       due.retry(new Date(now + DUE_SEND_RETRY_BASE_MS * 2 ** due.attempts).toISOString());
       await this.armAlarm();

@@ -260,6 +260,7 @@ export type Started<T> =
   | { kind: "Draining" }
   | { kind: "Unplaced"; hosts: Unplaceable[] }
   | { kind: "NeverPlaceable"; cause: NeverPlaceableCause }
+  | { kind: "ConnectorDisconnected"; names: string[] }
   | ReleaseUnreadable;
 
 export type SessionStarted<T> = Started<T> | z.infer<typeof SessionTagsOverLimitSchema>;
@@ -271,6 +272,7 @@ export type Sent =
   | { kind: "Draining" }
   | { kind: "Stranded"; missingTurnIds: string[] }
   | { kind: "Unplaced"; hosts: Unplaceable[] }
+  | { kind: "ConnectorDisconnected"; names: string[] }
   | ReleaseUnreadable
   | { kind: "NotFound" }
   | { kind: "Stopping" }

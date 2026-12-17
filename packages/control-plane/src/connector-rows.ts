@@ -44,6 +44,12 @@ export const releaseConnectorCredentials = (sql: SqlStorage): void => {
   sql.exec(`DELETE FROM oauth_connector_grants WHERE ${RELEASED}`);
 };
 
+export const disconnectedDetail = (names: readonly string[]): string =>
+  `the session uses the connector ${names.join(", ")}, which is not connected`;
+
+export const DISCONNECTED_FIX =
+  "An Owner connects it again, or the session's persona drops it; start a new session once the persona lists only connected connectors";
+
 const iso = (epochMs: number): string => new Date(epochMs).toISOString();
 
 const downConnectorWhy = (use: ConnectorUse): string => {
