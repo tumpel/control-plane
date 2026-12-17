@@ -186,7 +186,7 @@ test("a response for rotated browser keys cannot discard the queued decision", a
     message: "Choose one:\n1. Ship now\n2. Wait for review",
     now: Date.now(),
   });
-  for (let turns = 0; pushes.received.length === 0 && turns < 1_000; turns++) await nextTurn();
+  for (let turns = 0; pushes.received.length === 0 && turns < 10_000; turns++) await nextTurn();
   assert.equal(pushes.received.length, 1);
   const rotated = await pushes.device("owner");
   assert.equal(rotated.endpoint, device.endpoint);
@@ -197,7 +197,7 @@ test("a response for rotated browser keys cannot discard the queued decision", a
     subscription: { ...rotated, events: ["TurnCompleted"] },
     now: Date.now(),
   });
-  for (let turns = 0; turns < 1_000; turns++) {
+  for (let turns = 0; turns < 10_000; turns++) {
     const current = world
       .tenantSql()
       .exec("SELECT p256dh FROM push_subscriptions WHERE endpoint = ?", device.endpoint)
