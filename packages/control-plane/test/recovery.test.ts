@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { newId } from "../src/id.ts";
+import { request } from "./scenarios/harness/server.ts";
 import { World } from "./scenarios/harness/world.ts";
 
 const TENANT = "13648761-0cbe-413a-9edf-989c480ef4dd";
@@ -51,8 +52,21 @@ const member = (world: World, tenantId: string, role: "Owner" | "Member" = "Owne
   return { tenantId, token };
 };
 
-const call = (world: World, owner: Member, mode: string, extra: Record<string, unknown> = {}): Promise<Response> =>
-  world.fetch(owner, "POST", "/ops/recovery", JSON.stringify({ mode, tenantId: owner.tenantId, ...extra }));
+const post = (world: World, token: string | null, body: unknown): Promise<Response> =>
+  request(`${world.origin}/ops/recovery`, {
+    method: "POST",
+    headers: {
+      ...(token === null ? {} : { authorization: `Bearer ${token}` }),
+      "content-type": "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+
+const call = async (world: World, owner: Member, mode: string, extra: Record<string, unknown> = {}): Promise<Response> => {
+  const response = await post(world, owner.token, { mode, tenantId: owner.tenantId, ...extra });
+  await world.passes(1);
+  return response;
+};
 
 const jsonOf = async (response: Response): Promise<Record<string, never>> =>
   (await response.json()) as Record<string, never>;
@@ -107,16 +121,13 @@ test("POST /ops/recovery requires a device token, the caller's own tenant and th
   try {
     const owner = member(world, TENANT);
 
-    const anonymous = await world.postJson("/ops/recovery", { mode: "Status", tenantId: TENANT });
+    const anonymous = await post(world, null, { mode: "Status", tenantId: TENANT });
+    await world.passes(1);
     assert.equal(anonymous.status, 401);
 
     const other = member(world, OTHER);
-    const foreign = await world.fetch(
-      other,
-      "POST",
-      "/ops/recovery",
-      JSON.stringify({ mode: "Status", tenantId: TENANT }),
-    );
+    const foreign = await post(world, other.token, { mode: "Status", tenantId: TENANT });
+    await world.passes(1);
     assert.equal(foreign.status, 403);
 
     const disabled = await call(world, other, "Status");
