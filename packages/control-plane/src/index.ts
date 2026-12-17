@@ -2064,39 +2064,30 @@ const handleRecovery = async (request: Request, _url: URL, env: Env): Promise<Re
   const refused = ownerRequired(caller, "ops.recovery");
   if (refused !== null) return refused;
   const tenant = env.TENANT.getByName(parsed.value.tenantId);
-  try {
-    switch (parsed.value.mode) {
-      case "Preflight":
-        return json(await tenant.recoveryPreflight(parsed.value.at));
-      case "Run": {
-        const outcome = await tenant.recoveryStart(parsed.value.at, parsed.value.fault);
-        if (!outcome.ok) {
-          return problem(409, {
-            code: "Conflict",
-            title: "The recovery run was refused",
-            detail: outcome.refusal,
-            fix: "Choose a time inside the tenant's point-in-time recovery window",
-          });
-        }
-        return json({ started: outcome.started });
+  switch (parsed.value.mode) {
+    case "Preflight":
+      return json(await tenant.recoveryPreflight(parsed.value.at));
+    case "Run": {
+      const outcome = await tenant.recoveryStart(parsed.value.at, parsed.value.fault);
+      if (!outcome.ok) {
+        return problem(409, {
+          code: "Conflict",
+          title: "The recovery run was refused",
+          detail: outcome.refusal,
+          fix: "Choose a time inside the tenant's point-in-time recovery window",
+        });
       }
-      case "Status":
-        return json({ status: await tenant.recoveryStatus() });
-      case "RollForward":
-        return json({ started: await tenant.recoveryRollForward(parsed.value.runId) });
-      case "RehearsalSeed":
-        return json(await tenant.recoveryRehearsalSeed(parsed.value.rows));
-      case "RehearsalDrop":
-        await tenant.recoveryRehearsalDrop();
-        return json({ dropped: true });
+      return json({ started: outcome.started });
     }
-  } catch (error) {
-    return problem(409, {
-      code: "Conflict",
-      title: "The recovery operation failed",
-      detail: error instanceof Error ? error.message : String(error),
-      fix: "Read the runs with mode Status; finish an unfinished run with mode RollForward",
-    });
+    case "Status":
+      return json({ status: await tenant.recoveryStatus() });
+    case "RollForward":
+      return json({ started: await tenant.recoveryRollForward(parsed.value.runId) });
+    case "RehearsalSeed":
+      return json(await tenant.recoveryRehearsalSeed(parsed.value.rows));
+    case "RehearsalDrop":
+      await tenant.recoveryRehearsalDrop();
+      return json({ dropped: true });
   }
 };
 

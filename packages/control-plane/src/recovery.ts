@@ -26,6 +26,8 @@ export type RecoveryFault = z.infer<typeof RecoveryFaultSchema>;
 const tenantId = z.uuid();
 const at = z.iso.datetime();
 
+export const PITR_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+
 export const RecoveryRequestSchema = z.discriminatedUnion("mode", [
   z.object({ mode: z.literal("Preflight"), tenantId, at }).strict(),
   z.object({ mode: z.literal("Run"), tenantId, at, fault: RecoveryFaultSchema }).strict(),
@@ -251,13 +253,15 @@ export const startRun = async (
   if (active !== null) {
     throw new Error(`recovery run ${active.started.runId} is unfinished; read it with mode Status`);
   }
-  const restoreBookmark = await storage.getBookmarkForTime(new Date(atIso)).catch(() => null);
-  if (restoreBookmark === null) {
+  const at = new Date(atIso);
+  const atMs = at.getTime();
+  if (Number.isNaN(atMs) || atMs > now.getTime() || now.getTime() - atMs > PITR_WINDOW_MS) {
     return {
       ok: false,
-      refusal: `no point-in-time bookmark exists for ${atIso}; the PITR window for that time has expired or never covered it`,
+      refusal: `${atIso} is outside the point-in-time recovery window of the last 30 days`,
     };
   }
+  const restoreBookmark = await storage.getBookmarkForTime(at);
   const before = await digestStorage(storage);
   const runId = runIdAt(now);
   await storage.put(`${MARKER_PREFIX}${runId}`, runId);

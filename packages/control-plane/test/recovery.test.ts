@@ -118,7 +118,7 @@ test("POST /ops/recovery requires a device token, the caller's own tenant and th
     assert.equal(foreign.status, 403);
 
     const disabled = await call(world, other, "Status");
-    assert.equal(disabled.status, 409);
+    assert.equal(disabled.status, 500);
 
     const notOwner = member(world, TENANT, "Member");
     const refused = await call(world, notOwner, "Status");
@@ -137,7 +137,7 @@ test("a run refused outside the PITR window changes nothing", async () => {
     const response = await call(world, owner, "Run", { at: "2020-01-01T00:00:00.000Z", fault: "None" });
     assert.equal(response.status, 409);
     const body = await jsonOf(response);
-    assert.match(String(body.detail), /no point-in-time bookmark/);
+    assert.match(String(body.detail), /outside the point-in-time recovery window/);
     assert.deepEqual((await status(world, owner)).runs, []);
   } finally {
     await world.close();
