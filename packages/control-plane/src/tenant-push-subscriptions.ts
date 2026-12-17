@@ -237,8 +237,8 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
     return deleted;
   }
 
-  protected override async armAlarm(sendingTurnId?: string): Promise<void> {
-    await super.armAlarm(sendingTurnId, this.pushing === null ? undefined : Date.now() + PUSH_SEND_TIMEOUT_MS);
+  protected override async armAlarm(sendingTurnId?: string, pushRecoveryAt?: number): Promise<void> {
+    await super.armAlarm(sendingTurnId, this.pushing === null ? pushRecoveryAt : Date.now() + PUSH_SEND_TIMEOUT_MS);
   }
 
   protected deliverPushes(tenantId: string): Promise<void> {
@@ -292,7 +292,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
           .run();
       }
     });
-    await this.armAlarm();
+    await this.armAlarm(undefined, now + PUSH_SEND_TIMEOUT_MS);
     const keys = await Promise.all([this.dataKey(), vapidPrivateKey(this.env.VAPID_PRIVATE_KEY)]).then(
       ([dataKey, privateKey]) => ({ dataKey, privateKey }),
       errorOf,
