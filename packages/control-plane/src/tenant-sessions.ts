@@ -53,9 +53,7 @@ import { compactorOf, successResultOf } from "./compact.ts";
 import { TURN_TOKEN_PURPOSE, turnToken } from "./connector-oauth.ts";
 import {
   copyPersonaConnectors,
-  DISCONNECTED_FIX,
-  disconnectedDetail,
-  personaConnectorUses,
+  downConnectorNotice,
   RECALL_CONNECTOR_NAME,
   releaseConnectorCredentials,
   sessionConnectorUses,
@@ -262,7 +260,6 @@ export type Started<T> =
   | { kind: "Draining" }
   | { kind: "Unplaced"; hosts: Unplaceable[] }
   | { kind: "NeverPlaceable"; cause: NeverPlaceableCause }
-  | { kind: "ConnectorDisconnected"; names: string[] }
   | ReleaseUnreadable;
 
 export type SessionStarted<T> = Started<T> | z.infer<typeof SessionTagsOverLimitSchema>;
@@ -274,7 +271,6 @@ export type Sent =
   | { kind: "Draining" }
   | { kind: "Stranded"; missingTurnIds: string[] }
   | { kind: "Unplaced"; hosts: Unplaceable[] }
-  | { kind: "ConnectorDisconnected"; names: string[] }
   | ReleaseUnreadable
   | { kind: "NotFound" }
   | { kind: "Stopping" }
@@ -2425,14 +2421,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
     caller?: TenantInput<"sendTurn">["caller"],
     turnId: string = newId(),
   ): TurnRow {
+    const notice = downConnectorNotice(sessionConnectorUses(this.ctx.storage.sql, session.session_id));
+    const prompt = notice === null ? send.prompt : `${send.prompt}\n\n${notice}`;
     const turn: TurnRow = {
       turn_id: turnId,
       session_id: session.session_id,
       host_id: hostId,
       box_id: boxId,
-      prompt: send.prompt,
+      prompt,
       goal: send.goal ?? null,
-      warning: null,
+      warning: notice,
       state: "Offered",
       offer_sent: 0,
       line_count: 0,
@@ -2454,6 +2452,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
       turn.created_at,
       turn.updated_at,
     );
+    if (notice !== null) {
+      this.ctx.storage.sql.exec(
+        "INSERT INTO turn_warnings (turn_id, warning, created_at) VALUES (?, ?, ?)",
+        turn.turn_id,
+        notice,
+        now,
+      );
+    }
     if (turn.goal !== null) {
       this.ctx.storage.sql.exec(
         "INSERT INTO turn_goals (turn_id, goal, created_at) VALUES (?, ?, ?)",
@@ -3259,9 +3265,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const image = await this.imageAvailability(input.harness, input.harnessVersion, now);
     if (image.kind === "ReleaseUnreadable") return image;
     if (await deployDraining(this.env.RELEASES)) return { kind: "Draining" };
-    const uses = personaConnectorUses(this.ctx.storage.sql, start.personaId);
-    const unusable = uses.filter((use) => !use.usable).map((use) => use.name);
-    if (unusable.length > 0) return { kind: "ConnectorDisconnected", names: unusable };
     const persona = this.boxSize(start.personaId);
     const box = { boxMemoryMib: persona.boxMemoryMib, boxDiskMib: persona.boxDiskMib };
     const usages = this.listHostUsage(tenantId);
@@ -3723,12 +3726,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
         refusal: credential,
       };
     }
-    const uses =
-      placed === null
-        ? personaConnectorUses(this.ctx.storage.sql, session.persona_id)
-        : sessionConnectorUses(this.ctx.storage.sql, sessionId);
-    const unusable = uses.filter((use) => !use.usable).map((use) => use.name);
-    if (unusable.length > 0) return { kind: "ConnectorDisconnected", names: unusable };
     if (draining) return { kind: "Draining" };
     if (placed === null) return this.sendQueued(tenantId, sessionId, send, caller, now, claim);
     if (this.inFlightTurns(sessionId).length > 0)
@@ -5004,18 +5001,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.failTurn(tenantId, turnId, "CredentialRefused", detail, iso(now));
       return { kind: "Withdrawn" };
     }
-    const uses = sessionConnectorUses(this.ctx.storage.sql, session.session_id);
-    const unusable = uses.filter((use) => !use.usable).map((use) => use.name);
-    if (unusable.length > 0) {
-      await this.failTurn(
-        tenantId,
-        turnId,
-        "ConnectorDisconnected",
-        `${disconnectedDetail(unusable)}; ${DISCONNECTED_FIX}`,
-        iso(now),
-      );
-      return { kind: "Withdrawn" };
-    }
+    const uses = sessionConnectorUses(this.ctx.storage.sql, session.session_id).filter((use) => use.usable);
     const prebuild = this.hostPrebuild(session.session_id);
     const recall =
       session.harness === "ClaudeCode" && prebuild === null
