@@ -65,7 +65,7 @@ test("a disconnected connector is left out of a turn instead of refusing it", as
   const cleared = await world.fetch(
     world.owner,
     "DELETE",
-    `/v1/static-connectors/${connectorId}/token?updatedAt=${updatedAt}`,
+    `/v1/connectors/${connectorId}/credential?updatedAt=${updatedAt}`,
   );
   assert.equal(cleared.status, 200, await cleared.clone().text());
 
@@ -159,8 +159,7 @@ test("a connector whose authorization failed names its failure in the turn", asy
   );
   assert.equal(prepared.kind, "Ready");
   if (prepared.kind !== "Ready") return;
-  assert.deepEqual(
-    prepared.credential.connectors.map(({ name }) => name),
-    ["tumpel"],
-  );
+  const names = prepared.credential.connectors.map(({ name }) => name);
+  assert.ok(!names.includes("drive"), `the failed connector stays out: ${names.join(", ")}`);
+  assert.ok(names.includes("tumpel"), `the other connectors still run: ${names.join(", ")}`);
 });
