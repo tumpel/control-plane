@@ -185,7 +185,9 @@ const main = async () => {
     );
     const samplePoint = sampleTotals.series[0]?.points[0];
     if (sampleTotals.series.length !== 1 || samplePoint?.count !== 2 || samplePoint?.sum !== 10) {
-      throw new Error(`the ungrouped totals did not keep the two model-differing samples apart: ${JSON.stringify(sampleTotals)}`);
+      throw new Error(
+        `the ungrouped totals did not keep the two model-differing samples apart: ${JSON.stringify(sampleTotals)}`,
+      );
     }
     const sampleModelRows = value(
       seriesSet(
