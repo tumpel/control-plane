@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ChannelProtocol, SessionSchema } from "@tumpel/schemas";
+import { ChannelProtocol, SessionSchema, StoredTurnOfferSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { loadedTenant } from "./harness/loaded-tenant.ts";
 import { BUDGETS, queryPlan, TENANT_ID, tracksWork } from "./harness/world.ts";
@@ -178,10 +178,13 @@ test("a session list page returns one row a session and reads no stored object a
     "a config plan names every session past the first page",
   );
 
-  const victimOffer = host.takeOffer();
-  const victimId = victimOffer.sessionId;
   const pageOne = await pageRead("/v1/sessions?limit=50&order=CreatedAscending");
-  assert.ok(pageOne.ids.includes(victimId), "the session deleted between the two list requests was on the first page");
+  const offered = host
+    .received("TurnOffer")
+    .find((message) => message.type === "TurnOffer" && pageOne.ids.includes(message.sessionId));
+  assert.ok(offered, "the first page includes a session with an outstanding offer");
+  const victimOffer = StoredTurnOfferSchema.parse(offered);
+  const victimId = victimOffer.sessionId;
   await host.claims(victimOffer);
   await host.finishes(victimOffer);
   await world.settle();
