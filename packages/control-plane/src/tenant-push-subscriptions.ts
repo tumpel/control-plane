@@ -566,7 +566,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
         sessions,
         and(eq(sessions.sessionId, event.sessionId), eq(sessions.principalId, pushSubscriptions.principalId)),
       )
-      .where(eq(pushSubscriptionEvents.event, event.event))
+      .where(and(eq(pushSubscriptionEvents.event, event.event), isNull(pushSubscriptions.disabledAt)))
       .all();
     for (const target of targets) {
       db.insert(pushDeliveries)
