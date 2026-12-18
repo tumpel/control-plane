@@ -317,7 +317,7 @@ test("push delivery retains an endpoint failure the push service reports as gone
     },
     now,
   });
-  await until(
+  const failed = await until(
     "the push service's HTTP 404 response to show as a Failed delivery status",
     async () => ({ received: received.length, subscriptions: await list() }),
     (state) =>
@@ -333,6 +333,43 @@ test("push delivery retains an endpoint failure the push service reports as gone
     body: "Choose a release.",
     path: `/t/${TENANT_ID}/sessions/session-4`,
   });
+  await post("/__fixture/emit", {
+    tenantId: TENANT_ID,
+    event: {
+      event: "SubscriptionPaused",
+      subscriptionId: "subscription-4-later",
+      sessionId: "session-4",
+      reason: { kind: "ByRequest", message: "Choose again." },
+    },
+    now: Date.now(),
+  });
+  await wait(100);
+  assert.equal(
+    received.length,
+    receivedBefore + 1,
+    "a later event is not sent to a registration the push service retired",
+  );
+  assert.deepEqual(
+    (await list()).map(({ status }) => status),
+    failed.subscriptions.map(({ status }) => status),
+    "a later event leaves the original terminal failure as the visible status",
+  );
+  const replaced = await post("/__fixture/push/create", {
+    tenantId: TENANT_ID,
+    subscription: {
+      endpoint,
+      keys: { p256dh, auth },
+      events: ["SubscriptionPaused", "SubscriptionEnded"],
+    },
+    now: Date.now(),
+  });
+  assert.equal(replaced.status, 200);
+  const [subscription] = await list();
+  assert.equal(
+    subscription?.status.delivery,
+    "Delivering",
+    "a replacement registration at the same endpoint clears the terminal failure before the next event",
+  );
   receiverStatus = 204;
 });
 

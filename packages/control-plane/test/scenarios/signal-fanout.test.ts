@@ -35,9 +35,9 @@ const idleForemenOnPressedHost = async (t: TestContext, n: number) => {
 };
 
 for (const [n, refusalBudget] of [
-  [1, 29],
-  [10, 272],
-  [50, 1352],
+  [1, 30],
+  [10, 282],
+  [50, 1402],
 ] as const) {
   test(`a matched refusal offers a delivery to each of ${n} idle Foremen`, async (t) => {
     const { world, host, foremen, cold } = await idleForemenOnPressedHost(t, n);
@@ -68,7 +68,7 @@ for (const [n, refusalBudget] of [
       const stopBefore = world.tenantRowsWritten();
       host.report({ memoryAvailableMib: DEFAULT_USAGE.memoryAvailableMib });
       await world.settle();
-      assert.equal(world.tenantRowsWritten() - stopBefore, 1255);
+      assert.equal(world.tenantRowsWritten() - stopBefore, 1305);
       assert.equal(count(), stopEvents + 1);
       assert.equal(
         sql

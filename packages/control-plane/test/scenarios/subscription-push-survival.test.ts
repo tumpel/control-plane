@@ -189,13 +189,10 @@ test("a gone endpoint records later decisions without sending until it is regist
     )
     .toArray()
     .map((row) => ({ ...row }));
-  assert.equal(missed.length, 2);
-  assert.deepEqual(missed[0], { ...failure });
-  assert.ok(missed[1]);
-  assert.ok(missed[1].event_id > failure.event_id);
-  assert.equal(
-    missed[1].detail,
-    "the push service retired this registration after HTTP 404 or 410; this notification was not sent",
+  assert.deepEqual(
+    missed,
+    [{ ...failure }],
+    "later events are neither sent nor recorded as failures past the terminal 410",
   );
 
   status = 201;
@@ -219,11 +216,8 @@ test("a gone endpoint records later decisions without sending until it is regist
   });
   assert.equal(pushes.received.length, 2);
   assert.deepEqual(
-    world
-      .tenantSql()
-      .exec("SELECT event_id, detail, failed_at FROM push_delivery_failures ORDER BY event_id")
-      .toArray()
-      .map((row) => ({ ...row })),
-    missed,
+    world.tenantSql().exec("SELECT event_id FROM push_delivery_failures").toArray(),
+    [],
+    "re-registering the endpoint clears the stored terminal failure",
   );
 });

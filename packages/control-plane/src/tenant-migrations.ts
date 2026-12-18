@@ -146,6 +146,8 @@ import tenant0139 from "../migrations/tenant/0139_due_send_attempts.sql";
 import tenant0140 from "../migrations/tenant/0140_idle_signals.sql";
 import tenant0141 from "../migrations/tenant/0141_change_merges.sql";
 import tenant0142 from "../migrations/tenant/0142_push_delivery_retries.sql";
+import tenant0143 from "../migrations/tenant/0143_sessions_updated.sql";
+import tenant0144 from "../migrations/tenant/0144_queued_starts_updated.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -297,4 +299,6 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0140_idle_signals", sql: tenant0140 },
   { name: "0141_change_merges", sql: tenant0141 },
   { name: "0142_push_delivery_retries", sql: tenant0142 },
+  { name: "0143_sessions_updated", sql: tenant0143 },
+  { name: "0144_queued_starts_updated", sql: tenant0144 },
 ];

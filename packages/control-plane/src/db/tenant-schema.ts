@@ -605,8 +605,13 @@ export const queuedStarts = sqliteTable(
     failureReason: text("failure_reason"),
     failureDetail: text("failure_detail"),
     failedAt: text("failed_at"),
+    updatedAt: integer("updated_at").notNull().default(sql`0`),
   },
-  (table) => [index("queued_starts_created").on(table.createdAt, table.sessionId), unique().on(table.turnId)],
+  (table) => [
+    index("queued_starts_updated").on(table.updatedAt, table.sessionId),
+    index("queued_starts_created").on(table.createdAt, table.sessionId),
+    unique().on(table.turnId),
+  ],
 );
 
 export const rateLimitWakeRetries = sqliteTable(
@@ -946,6 +951,7 @@ export const sessions = sqliteTable(
     name: text("name"),
   },
   (table) => [
+    index("sessions_updated").on(table.updatedAt, table.sessionId),
     uniqueIndex("sessions_live_name").on(table.name).where(sql`state != 'Archived'`),
     index("sessions_host_state").on(table.hostId, table.state),
     index("sessions_created").on(table.createdAt),

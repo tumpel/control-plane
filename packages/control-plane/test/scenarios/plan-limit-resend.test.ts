@@ -44,7 +44,7 @@ test("a plan limit resends the same prompt and model at the reset after a Tenant
   const before = world.tenantRowsWritten();
   await planLimit(host, first, reset);
   const written = world.tenantRowsWritten() - before;
-  assert.ok(written <= 23, `one failure and one pending resend wrote ${written} rows`);
+  assert.ok(written <= 24, `one failure and one pending resend wrote ${written} rows`);
   await host.answersSnapshot(sessionId);
   assert.equal((await failure(world, first.turnId)).resendAt, new Date(reset).toISOString());
   await world.restartTenant();
