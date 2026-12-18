@@ -97,7 +97,8 @@ export class TenantMetrics extends DurableObject<Env> {
     const instruments = instrumentsOf(this.ctx.storage.sql);
     if (instruments.length === 0) return readCatalog(instruments, [], query, METRICS_LIMITS);
     const rows = await queryAnalytics(this.env, planned.value.sql);
-    return readCatalog(instruments, rows, query, METRICS_LIMITS);
+    if (!rows.ok) return rows;
+    return readCatalog(instruments, rows.value, query, METRICS_LIMITS);
   }
 
   async query(metric: string, query: MetricSeriesQuery): Promise<Outcome<MetricSeriesSet>> {
@@ -109,7 +110,8 @@ export class TenantMetrics extends DurableObject<Env> {
     const planned = planSeriesQuery(this.table(), metric, query, Date.now(), METRICS_LIMITS);
     if (!planned.ok) return planned;
     const rows = await queryAnalytics(this.env, planned.value.sql);
-    return seriesSet(instrument.value, query, planned.value, rows, METRICS_LIMITS);
+    if (!rows.ok) return rows;
+    return seriesSet(instrument.value, query, planned.value, rows.value, METRICS_LIMITS);
   }
 
   async turns(metric: string, query: MetricTurnQuery): Promise<Outcome<MetricTurnPage>> {
@@ -118,7 +120,8 @@ export class TenantMetrics extends DurableObject<Env> {
     const planned = planTurnQuery(this.table(), metric, query);
     if (!planned.ok) return planned;
     const rows = await queryAnalytics(this.env, planned.value.sql);
-    return { ok: true, value: turnPage(rows, query, planned.value) };
+    if (!rows.ok) return rows;
+    return { ok: true, value: turnPage(rows.value, query, planned.value) };
   }
 
   private table(): AnalyticsTable {

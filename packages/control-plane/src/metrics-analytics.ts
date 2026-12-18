@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { type Refused, refuse } from "./http.ts";
+import type { Outcome } from "./metrics-query.ts";
 
 export interface AnalyticsEnv {
   METRICS_ACCOUNT_ID?: string;
@@ -7,14 +9,22 @@ export interface AnalyticsEnv {
 
 const AnswerSchema = z.object({ data: z.array(z.record(z.string(), z.unknown())) });
 
-export const queryAnalytics = async (env: AnalyticsEnv, sql: string): Promise<Record<string, unknown>[]> => {
+const analyticsUnconfigured = (): Refused =>
+  refuse(503, {
+    code: "StorageFailed",
+    title: "Metrics storage is not configured",
+    detail:
+      "the control plane holds no METRICS_ACCOUNT_ID and METRICS_READ_TOKEN, so it cannot read the metrics dataset",
+    fix: "the operator sets both with wrangler secret put, the token with Account Analytics Read",
+  });
+
+export const queryAnalytics = async (
+  env: AnalyticsEnv,
+  sql: string,
+): Promise<Outcome<Record<string, unknown>[]>> => {
   const accountId = env.METRICS_ACCOUNT_ID;
   const token = env.METRICS_READ_TOKEN;
-  if (accountId === undefined || token === undefined) {
-    throw new Error(
-      "metrics reads need the METRICS_ACCOUNT_ID and METRICS_READ_TOKEN secrets; set them with wrangler secret put, the token with Account Analytics Read",
-    );
-  }
+  if (accountId === undefined || token === undefined) return analyticsUnconfigured();
   const response = await fetch(`https://api.cloudflare.com/client/v4/accounts/${accountId}/analytics_engine/sql`, {
     method: "POST",
     headers: { authorization: `Bearer ${token}` },
@@ -31,5 +41,5 @@ export const queryAnalytics = async (env: AnalyticsEnv, sql: string): Promise<Re
       `the Analytics Engine SQL API answered a metrics query without a data array: ${answer.error.message}`,
     );
   }
-  return answer.data.data;
+  return { ok: true, value: answer.data.data };
 };
