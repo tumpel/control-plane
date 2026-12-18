@@ -36,6 +36,15 @@ const namesRoot = async (
   await world.store.put(request.storageKey, JSON.stringify({ manifest: [root] }));
 };
 
+const harnessFails = (host: Host, turnId: string) =>
+  host.says({
+    type: "TurnFailed",
+    turnId,
+    reason: "HarnessReportedError",
+    detail: "the harness exited without a result",
+    failedAt: new Date().toISOString(),
+  });
+
 const done = (host: Host, snapshotId: string) =>
   host.says({ type: "SnapshotDone", snapshotId, uploadedBytes: 1, chunkCount: 1 });
 
@@ -106,4 +115,30 @@ test(`a host on channel ${ChannelProtocol.Oldest} gets no SnapshotNotStored for 
 
   assert.deepEqual(host.received("SnapshotNotStored"), []);
   host.assertOpen("after the rejected snapshot");
+});
+
+test("a late snapshot of an older turn keeps a stopping box until the newer turn's snapshot is stored", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
+  const session = await world.startSession({ prompt: "build the tree", tags: [] });
+  const first = host.takeOffer();
+  await host.claims(first);
+  await harnessFails(host, first.turnId);
+  const older = snapshotAsked(host, session.sessionId);
+  const newer = await world.sendTurn(session.sessionId, "build more of the tree");
+  const offer = host.takeOffer();
+  assert.equal(offer.turnId, newer.turnId);
+  await host.claims(offer);
+  await harnessFails(host, offer.turnId);
+  await failsSnapshot(host, snapshotAsked(host, session.sessionId).snapshotId);
+  const stopped = await world.fetch(world.owner, "POST", `/v1/sessions/${session.sessionId}/stop`);
+  assert.ok(stopped.ok, `the stop answered ${stopped.status}`);
+
+  await namesRoot(world, host, older, []);
+  await done(host, older.snapshotId);
+  await world.settle();
+
+  assert.equal(host.holds("BoxTeardown"), false);
+  assert.equal(snapshotAsked(host, session.sessionId).turnId, newer.turnId);
 });

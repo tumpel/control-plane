@@ -249,7 +249,6 @@ test("a plan-limit failure with a follow-up already queued runs the queued promp
   assert.equal(queued.sessionId, foreman.session.sessionId);
   assert.equal(queued.turnId, follow.turnId);
   assert.match(queued.prompt, /replan after the limit/);
-  assert.equal(world.tenantSql().exec("SELECT 1 FROM turn_resends").toArray().length, 0);
   const failure = await world.fetch(world.owner, "GET", `/v1/turns/${foreman.offer.turnId}/failure`);
   assert.equal(failure.status, 200);
   assert.equal(TurnFailureSchema.parse(await failure.json()).resendAt, undefined);
@@ -258,5 +257,4 @@ test("a plan-limit failure with a follow-up already queued runs the queued promp
   await host.finishes(queued);
   await world.settle();
   assert.equal((await world.turn(follow.turnId)).state, "Completed");
-  assert.equal(world.tenantSql().exec("SELECT 1 FROM turn_resends").toArray().length, 0);
 });

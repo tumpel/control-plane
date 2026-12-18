@@ -6166,10 +6166,17 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.setSessionState(completed.session_id, "Stopping", now);
     if (next !== null) await this.startWaiting(tenantId, request.session_id, next);
     if (this.sessionRow(session.session_id)?.state === "Stopping") {
-      const snapshotted = this.turnRow(request.turn_id);
-      if (snapshotted === null)
-        throw new Error(`turn ${request.turn_id} vanished while its snapshot ${request.snapshot_id} was answered`);
-      await this.stopBox(tenantId, session, snapshotted);
+      const [ran] = sql
+        .exec<TurnRow>(
+          `SELECT v.* FROM (${TURN_SELECT}) AS v JOIN turns AS q ON q.turn_id = v.turn_id
+          WHERE v.session_id = ? AND ${NOT_FOLDED("v")} AND NOT (v.state = 'Offered' AND v.offer_sent = 0)
+          ORDER BY q.created_at DESC, q.rowid DESC LIMIT 1`,
+          session.session_id,
+        )
+        .toArray();
+      if (ran === undefined)
+        throw new Error(`session ${session.session_id} answered snapshot ${request.snapshot_id} with no turn that ran`);
+      await this.stopBox(tenantId, session, ran);
     }
     await this.collectSnapshots(tenantId, request, now);
     return null;
