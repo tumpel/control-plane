@@ -5728,18 +5728,20 @@ export abstract class TenantSessions extends DurableObject<Env> {
     tenantId: string,
     turn: TurnRow,
     now: number,
-    record: (ended: EndedTranscript) => string | undefined,
+    record: (ended: EndedTranscript) => void,
+    resetsAt?: string,
   ): Promise<void> {
     const ended = await this.endedTranscript(tenantId, turn);
     const advanced = this.ctx.storage.transactionSync(() => {
       const current = this.turnRow(turn.turn_id);
       if (current === null || !IN_FLIGHT.includes(current.state) || current.host_id !== turn.host_id) return null;
-      const resetsAt = record(ended);
+      const reset = resetsAt === undefined ? null : Date.parse(resetsAt);
+      const resendScheduled =
+        reset !== null && reset > Date.now() && this.nextQueued(turn.session_id) === null && this.resends(turn.turn_id);
+      if (resendScheduled) scheduleResend(this.ctx.storage, turn.turn_id, turn.session_id, iso(reset));
+      record(ended);
       releaseConnectorCredentials(this.ctx.storage.sql);
       const next = this.takeNextWaiting(turn.session_id, now);
-      const reset = resetsAt === undefined ? null : Date.parse(resetsAt);
-      const resendScheduled = reset !== null && reset > Date.now() && next === null && this.resends(turn.turn_id);
-      if (resendScheduled) scheduleResend(this.ctx.storage, turn.turn_id, turn.session_id, iso(reset));
       return { next, resendScheduled };
     });
     if (advanced === null) return;
@@ -5866,34 +5868,40 @@ export abstract class TenantSessions extends DurableObject<Env> {
       : { reason, detail, advancesStreak: streak };
     const now = Date.now();
     const sql = this.ctx.storage.sql;
-    await this.endTurn(tenantId, turn, now, (ended) => {
-      this.recordTurnFailure(
-        turn.session_id,
-        turnId,
-        failure.reason,
-        failure.detail,
-        failedAt,
-        ended.lineCount,
-        now,
-        failure.advancesStreak,
-      );
-      if (reason === "Cancelled" && turn.state === "Running")
-        sql.exec("INSERT INTO turn_cancels (turn_id) VALUES (?)", turnId);
-      const before = this.sessionRow(turn.session_id)?.state;
-      const unborn = sessionState === "Idle" && turn.state === "Offered" && this.boxUnborn(turn);
-      const entered = unborn ? "Stopped" : sessionState;
-      sql.exec(
-        "UPDATE sessions SET state = ?, last_line_seq = ?, updated_at = ? WHERE session_id = ?",
-        entered,
-        ended.lastLineSeq,
-        now,
-        turn.session_id,
-      );
-      if (entered !== before || (entered !== "Archived" && entered !== "Suspended")) {
-        this.sessionEntered(turn.session_id, entered, now);
-      }
-      return failure.reason === "PlanLimitReached" && entered === "Idle" ? resetsAt : undefined;
-    });
+    const unborn = sessionState === "Idle" && turn.state === "Offered" && this.boxUnborn(turn);
+    const entered = unborn ? "Stopped" : sessionState;
+    const resetAt = failure.reason === "PlanLimitReached" && entered === "Idle" ? resetsAt : undefined;
+    await this.endTurn(
+      tenantId,
+      turn,
+      now,
+      (ended) => {
+        this.recordTurnFailure(
+          turn.session_id,
+          turnId,
+          failure.reason,
+          failure.detail,
+          failedAt,
+          ended.lineCount,
+          now,
+          failure.advancesStreak,
+        );
+        if (reason === "Cancelled" && turn.state === "Running")
+          sql.exec("INSERT INTO turn_cancels (turn_id) VALUES (?)", turnId);
+        const before = this.sessionRow(turn.session_id)?.state;
+        sql.exec(
+          "UPDATE sessions SET state = ?, last_line_seq = ?, updated_at = ? WHERE session_id = ?",
+          entered,
+          ended.lastLineSeq,
+          now,
+          turn.session_id,
+        );
+        if (entered !== before || (entered !== "Archived" && entered !== "Suspended")) {
+          this.sessionEntered(turn.session_id, entered, now);
+        }
+      },
+      resetAt,
+    );
     const prebuild = this.hostPrebuild(turn.session_id);
     if (prebuild === null) return;
     const phase = turn.state === "Offered" ? "Dispatch" : "Build";

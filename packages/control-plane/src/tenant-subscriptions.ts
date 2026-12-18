@@ -915,7 +915,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
       return;
     }
     const replayTurnId = this.deliverIfDue(subscriptionId, now);
-    if (replayTurnId !== null)
+    if (replayTurnId !== null && settled.kind === "Failed" && delivery.composed === 1)
       sql.exec(
         `INSERT INTO subscription_idle_wake_turns (turn_id, subscription_id)
           SELECT ?1, subscription_id FROM subscription_idle_wake_turns WHERE turn_id = ?2

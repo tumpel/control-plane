@@ -199,7 +199,6 @@ test("a plan-limit failure whose reset already passed still wakes the subscribed
     failedAt: new Date().toISOString(),
     resetsAt: new Date(Date.now() - HOUR).toISOString(),
   });
-  await host.answersSnapshot(foreman.session.sessionId);
   await world.settle();
   assert.equal(world.tenantSql().exec("SELECT COUNT(*) AS count FROM turn_resends").one().count, 0);
   const wake = host.takeOffer();
@@ -227,7 +226,6 @@ test("a failed idle wake replays its batch without leaving another self-wake pen
     detail: "the harness stopped",
     failedAt: new Date().toISOString(),
   });
-  await host.answersSnapshot(foreman.session.sessionId);
   await world.settle();
   const retry = host.takeOffer();
   assert.equal(retry.sessionId, foreman.session.sessionId);
