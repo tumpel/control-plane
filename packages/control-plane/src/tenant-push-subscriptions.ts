@@ -212,9 +212,9 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
         authSealed,
         now,
       );
+      db.delete(pushDeliveryFailures).where(eq(pushDeliveryFailures.pushSubscriptionId, pushSubscriptionId)).run();
       if (previous !== undefined && previous.principalId !== principalId) {
         db.delete(pushDeliveries).where(eq(pushDeliveries.pushSubscriptionId, pushSubscriptionId)).run();
-        db.delete(pushDeliveryFailures).where(eq(pushDeliveryFailures.pushSubscriptionId, pushSubscriptionId)).run();
         this.pushDirty = true;
       }
       sql.exec("DELETE FROM push_subscription_events WHERE push_subscription_id = ?", pushSubscriptionId);

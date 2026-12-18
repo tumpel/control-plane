@@ -70,7 +70,11 @@ test("sessions.list pages the most recently updated first by default with a curs
   );
   assert.deepEqual(await list(world, "limit=2"), [first.sessionId, third.sessionId]);
   assert.deepEqual(await list(world, "limit=2&order=CreatedAscending"), ids.slice(0, 2));
-  assert.deepEqual(await list(world, `limit=2&order=CreatedAscending&after=${second.sessionId}`), [third.sessionId]);
+  assert.deepEqual(
+    await list(world, `limit=2&order=CreatedAscending&after=${encodeURIComponent(`${second.createdAt}:${second.sessionId}`)}`),
+    [third.sessionId],
+    "the CreatedAscending cursor carries its sort key too",
+  );
 
   const boundary = await world.session(third.sessionId);
   const cursor = `${boundary.updatedAt}:${third.sessionId}`;

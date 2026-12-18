@@ -130,7 +130,17 @@ test("a cancel deletes a queued send and a stop deletes the queued start, each e
   const cancelled = await world.fetch(world.owner, "POST", `/v1/turns/${sent.turnId}/cancel`);
   assert.equal(cancelled.status, 200, await cancelled.clone().text());
   assert.equal((await world.fetch(world.owner, "GET", `/v1/turns/${sent.turnId}`)).status, 404);
-  assert.equal((await world.session(session.sessionId)).lastTurnId, turn.turnId);
+  const reread = await world.session(session.sessionId);
+  assert.equal(reread.lastTurnId, turn.turnId);
+  assert.equal(
+    world
+      .tenantSql()
+      .exec<{ updated_at: number }>("SELECT updated_at FROM queued_starts WHERE session_id = ?", session.sessionId)
+      .one().updated_at,
+    turn.createdAt,
+    "cancelling a queued send recomputes the indexed updated key to the last remaining turn",
+  );
+  assert.equal(reread.updatedAt, turn.createdAt, "the list read and the indexed key agree after the cancel");
   assert.deepEqual(turnFailedEvents(world, sent.turnId), ["Cancelled"]);
 
   const stopped = await world.fetch(world.owner, "POST", `/v1/sessions/${session.sessionId}/stop`);

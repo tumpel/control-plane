@@ -333,6 +333,22 @@ test("push delivery retains an endpoint failure the push service reports as gone
     body: "Choose a release.",
     path: `/t/${TENANT_ID}/sessions/session-4`,
   });
+  const replaced = await post("/__fixture/push/create", {
+    tenantId: TENANT_ID,
+    subscription: {
+      endpoint,
+      keys: { p256dh, auth },
+      events: ["SubscriptionPaused", "SubscriptionEnded"],
+    },
+    now: Date.now(),
+  });
+  assert.equal(replaced.status, 200);
+  const [subscription] = await list();
+  assert.equal(
+    subscription?.status.delivery,
+    "Delivering",
+    "a replacement registration at the same endpoint clears the terminal failure before the next event",
+  );
   receiverStatus = 204;
 });
 
