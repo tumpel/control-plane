@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { refuse } from "./http.ts";
+import type { Outcome } from "./metrics-query.ts";
 
 export interface AnalyticsEnv {
   METRICS_ACCOUNT_ID?: string;
@@ -7,13 +9,19 @@ export interface AnalyticsEnv {
 
 const AnswerSchema = z.object({ data: z.array(z.record(z.string(), z.unknown())) });
 
-export const queryAnalytics = async (env: AnalyticsEnv, sql: string): Promise<Record<string, unknown>[]> => {
+const CREDENTIALS = ["METRICS_ACCOUNT_ID", "METRICS_READ_TOKEN"] as const;
+
+export const queryAnalytics = async (env: AnalyticsEnv, sql: string): Promise<Outcome<Record<string, unknown>[]>> => {
   const accountId = env.METRICS_ACCOUNT_ID;
   const token = env.METRICS_READ_TOKEN;
   if (accountId === undefined || token === undefined) {
-    throw new Error(
-      "metrics reads need the METRICS_ACCOUNT_ID and METRICS_READ_TOKEN secrets; set them with wrangler secret put, the token with Account Analytics Read",
-    );
+    const missing = CREDENTIALS.filter((name) => env[name] === undefined).join(" and ");
+    return refuse(500, {
+      code: "UnexpectedFault",
+      title: "Metrics analytics is not configured",
+      detail: `this worker holds no ${missing}, so it cannot read the metrics dataset`,
+      fix: "Contact your operator; this worker's analytics secrets are provisioned through tumpel/infra",
+    });
   }
   const response = await fetch(`https://api.cloudflare.com/client/v4/accounts/${accountId}/analytics_engine/sql`, {
     method: "POST",
@@ -31,5 +39,5 @@ export const queryAnalytics = async (env: AnalyticsEnv, sql: string): Promise<Re
       `the Analytics Engine SQL API answered a metrics query without a data array: ${answer.error.message}`,
     );
   }
-  return answer.data.data;
+  return { ok: true, value: answer.data.data };
 };
