@@ -616,8 +616,11 @@ export type TenantResult<O extends TenantOperation> = z.infer<Operations[O]["res
 export type TenantRefusal = z.infer<typeof TenantRefusalSchema>;
 export type TenantRequest = { tenantApiVersion: number; operation: string; input: unknown };
 export type TenantResponse = { result: unknown } | TenantRefusal;
-export type TenantHandlers = {
-  [O in TenantOperation]: (input: TenantInput<O>, version: number) => TenantResult<O> | Promise<TenantResult<O>>;
+type Handlers<Operation extends TenantOperation> = {
+  [O in Operation]: (input: TenantInput<O>) => TenantResult<O> | Promise<TenantResult<O>>;
+};
+export type TenantHandlers = Handlers<Exclude<TenantOperation, "listSecretSets">> & {
+  listSecretSets: (input: TenantInput<"listSecretSets">, version: number) => TenantResult<"listSecretSets">;
 };
 
 const EnvelopeSchema = z.object({ tenantApiVersion: z.int(), operation: z.string(), input: z.unknown() });
@@ -636,14 +639,14 @@ const invalid = (operation: string, error: z.ZodError): TenantRefusal => ({
   issues: error.issues.map((issue) => `${issue.path.join(".") || "request"}: ${issue.message}`),
 });
 
-const run = <O extends TenantOperation>(handlers: TenantHandlers, operation: O, input: unknown, version: number) => {
+const run = <O extends Exclude<TenantOperation, "listSecretSets">>(
+  handlers: Handlers<O>,
+  operation: O,
+  input: unknown,
+) => {
   const parsed = TENANT_OPERATIONS[operation].input.safeParse(input);
   if (!parsed.success) return invalid(operation, parsed.error);
-  const handler = handlers[operation] as (
-    input: TenantInput<O>,
-    version: number,
-  ) => TenantResult<O> | Promise<TenantResult<O>>;
-  return Promise.resolve(handler(parsed.data as TenantInput<O>, version)).then((result) => ({ result }));
+  return Promise.resolve(handlers[operation](parsed.data as TenantInput<O>)).then((result) => ({ result }));
 };
 
 export const serveTenantRequest = async (
@@ -665,7 +668,12 @@ export const serveTenantRequest = async (
     };
   }
   if (!known(operation)) return { refusal: "TenantOperationUnknown", operation };
-  return run(handlers, operation, input, tenantApiVersion);
+  if (operation === "listSecretSets") {
+    const parsed = ListSecretSetsInput.safeParse(input);
+    if (!parsed.success) return invalid(operation, parsed.error);
+    return { result: handlers.listSecretSets(parsed.data, tenantApiVersion) };
+  }
+  return run(handlers, operation, input);
 };
 
 type TenantStub = { handle(request: TenantRequest): Promise<TenantResponse> };
