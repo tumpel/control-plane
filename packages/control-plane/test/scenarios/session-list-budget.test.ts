@@ -224,4 +224,24 @@ test("a session list page returns one row a session and reads no stored object a
     { calls: {}, rowsReturned: 110, scans: [], seeks: DEFAULT_FIRST_PAGE_SEEKS },
     "the default order with queued starts present seeks both updated indexes instead of sorting a correlated MAX",
   );
+  const queuedBoundary = queuedDefault.page.at(-1);
+  assert.ok(queuedBoundary);
+  const queuedNext = await pageRead(
+    `/v1/sessions?limit=50&after=${encodeURIComponent(`${queuedBoundary.updatedAt}:${queuedBoundary.sessionId}`)}`,
+  );
+  assert.equal(queuedNext.ids.length, 50);
+  assert.deepEqual(queuedNext.work.calls, {});
+  assert.deepEqual(queuedNext.work.scans, []);
+  assert.deepEqual(
+    queuedNext.work.seeks,
+    [
+      "SEARCH s USING INDEX sessions_updated ((updated_at,session_id)<(?,?))",
+      "SEARCH q USING INDEX queued_starts_updated ((updated_at,session_id)<(?,?))",
+    ],
+    "the default order with queued starts present seeks both updated indexes past the cursor",
+  );
+  assert.ok(
+    queuedNext.work.rowsReturned >= queuedNext.ids.length && queuedNext.work.rowsReturned <= 80,
+    "the cursor page reads at most one row per candidate: 50 placed and up to 30 queued",
+  );
 });

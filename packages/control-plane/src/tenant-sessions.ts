@@ -4642,7 +4642,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     let keyset: [number, string] | [] = [];
     if (filter.after !== undefined) {
       const carried = /^(\d+):(.+)$/.exec(filter.after);
-      if (carried === null) return null;
+      if (carried === null || carried[2] === undefined) return null;
       keyset = [Number(carried[1]), carried[2]];
     }
     const stale = this.staleHosts();
