@@ -49,6 +49,7 @@ test("sessions.list pages the most recently updated first by default with a curs
   const second = await world.startSession({ prompt: "two", tags: ["beta"] });
   await world.tick(1);
   const third = await world.startSession({ prompt: "three", tags: ["alpha", "beta"] });
+  await world.tick(1);
   const ids = [first.sessionId, second.sessionId, third.sessionId];
 
   const patchTags = async (sessionId: string, add: string[]): Promise<void> => {
