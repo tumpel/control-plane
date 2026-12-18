@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createECDH, randomBytes } from "node:crypto";
 import { type TestContext, test } from "node:test";
+import { SecretSetPageSchema } from "@tumpel/list-schemas";
 import {
   BoxDiskLimit,
   BoxMemoryLimit,
@@ -595,7 +596,9 @@ test("a turn token acts only in its own tenant, never on another session's subsc
   assert.equal(foreign.status, 200, await foreign.clone().text());
   const { secretSetId } = SecretSetSchema.parse(await foreign.json());
   assert.equal((await world.fetch(crew.token, "GET", `/v1/secret-sets/${secretSetId}`)).status, 404);
-  const listed = SecretSetSchema.array().parse(await (await world.fetch(crew.token, "GET", "/v1/secret-sets")).json());
+  const listed = SecretSetPageSchema.parse(
+    await (await world.fetch(crew.token, "GET", "/v1/secret-sets")).json(),
+  ).items;
   assert.deepEqual(
     listed.filter((set) => set.secretSetId === secretSetId),
     [],

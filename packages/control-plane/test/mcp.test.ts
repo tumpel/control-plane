@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { HostSchema } from "@tumpel/host-schemas";
+import { SecretSetPageSchema } from "@tumpel/list-schemas";
 import {
   ConfigSecretSetSchema,
   ConnectorSchema,
@@ -307,7 +308,9 @@ test("every MCP tool answers what its REST operation answers, and no secret valu
   assert.equal(ProblemSchema.parse(await unknownMetric.json()).code, "MetricNotFound");
   assert.ok((await tool("tumpel_metrics_query", { metric: "turn.nope", ...window, bucket: "Hour" })).isError);
 
-  const [defaultSet] = await rest(SecretSetSchema.array(), "GET", "/v1/secret-sets");
+  const {
+    items: [defaultSet],
+  } = await rest(SecretSetPageSchema, "GET", "/v1/secret-sets");
   assert.ok(defaultSet);
   const secretSet = await rest(SecretSetSchema, "POST", "/v1/secret-sets", {
     name: "prod",
@@ -458,8 +461,8 @@ test("every MCP tool answers what its REST operation answers, and no secret valu
   await toolDone("tumpel_persona_delete", { personaId: persona.personaId });
   assert.equal((await call(`/v1/personas/${persona.personaId}`, { headers: bearer })).status, 404);
 
-  const listedSets = await toolJson(SecretSetSchema.array(), "tumpel_secret_set_list");
-  assert.deepEqual(listedSets, await rest(SecretSetSchema.array(), "GET", "/v1/secret-sets"));
+  const listedSets = await toolJson(SecretSetPageSchema, "tumpel_secret_set_list", { search: "anthropic", limit: 1 });
+  assert.deepEqual(listedSets, { items: [secretSet], nextCursor: null });
   const fetchedSet = await toolJson(SecretSetSchema, "tumpel_secret_set_get", { secretSetId: secretSet.secretSetId });
   assert.deepEqual(fetchedSet, secretSet);
   assert.ok(!JSON.stringify([listedSets, fetchedSet]).includes(SECRET));
@@ -482,7 +485,10 @@ test("every MCP tool answers what its REST operation answers, and no secret valu
   });
   assert.ok(withValue.isError);
   assert.ok(!JSON.stringify(withValue).includes(SECRET));
-  assert.deepEqual(await rest(SecretSetSchema.array(), "GET", "/v1/secret-sets"), [defaultSet, secretSet]);
+  assert.deepEqual((await rest(SecretSetPageSchema, "GET", "/v1/secret-sets?order=CreatedAscending")).items, [
+    defaultSet,
+    secretSet,
+  ]);
   const drafted = await tool("tumpel_secret_set_set_member", {
     secretSetId: secretSet.secretSetId,
     member: { kind: "Variable", name: "GITHUB_TOKEN" },
@@ -531,7 +537,10 @@ test("every MCP tool answers what its REST operation answers, and no secret valu
   });
   assert.deepEqual(removed.keys, []);
   await toolDone("tumpel_secret_set_delete", { secretSetId: secretSet.secretSetId });
-  assert.deepEqual(await rest(SecretSetSchema.array(), "GET", "/v1/secret-sets"), [defaultSet]);
+  assert.deepEqual(await rest(SecretSetPageSchema, "GET", "/v1/secret-sets"), {
+    items: [defaultSet],
+    nextCursor: null,
+  });
 
   const devices = await toolJson(DeviceSchema.array(), "tumpel_devices_list");
   assert.deepEqual(devices, await rest(DeviceSchema.array(), "GET", "/v1/devices"));

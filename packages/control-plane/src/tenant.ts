@@ -1,3 +1,4 @@
+import { TenantApiProtocol as ListProtocol } from "@tumpel/list-schemas";
 import {
   BoxDiskLimit,
   BoxMemoryLimit,
@@ -14,7 +15,7 @@ import {
   TranscriptFollowingSchema,
   TranscriptFollowSchema,
 } from "@tumpel/schemas";
-import { and, eq, getTableColumns, inArray, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, exists, getTableColumns, gt, inArray, lt, or, type SQL, sql } from "drizzle-orm";
 import type { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import { turnFailureDetail } from "./bounded-detail.ts";
@@ -87,6 +88,7 @@ import {
   storedKeys,
   type UnreadableSecretSet,
 } from "./secret-members.ts";
+import { DEFAULT_SECRET_SET_ORDER, secretSetCursor } from "./secret-set-list.ts";
 import type { SnapshotDeletionMessage } from "./session-archive.ts";
 import { checkStart, refusalCode, sendFailure, startRefusal, stranded, unplaced } from "./sessions.ts";
 import {
@@ -134,8 +136,6 @@ const sealedOf = (sealed: Map<string, SealedMember[]>, secretSetId: string): Sea
 };
 
 export type SecretSetDeleted = TenantResult<"deleteSecretSet">["deleted"];
-
-export type SecretSetsRead = { kind: "Read"; secretSets: SecretSet[] } | UnreadableSecretSet;
 
 export type SecretSetRead = { kind: "Found"; secretSet: SecretSet } | { kind: "NotFound" } | UnreadableSecretSet;
 
@@ -233,7 +233,7 @@ const toPersona = (
     updatedAt: row.updatedAt,
   });
 
-type SecretSetRow = { secret_set_id: string; name: string; created_at: number; updated_at: number };
+type SecretSetRow = typeof tenantSchema.secretSets.$inferSelect;
 type HarnessPinRow = { harness: string; harness_version: string; updated_at: number };
 
 const toPin = (row: HarnessPinRow): HarnessPin =>
@@ -835,7 +835,7 @@ export class Tenant extends TenantArbiters {
       return {};
     },
     supervisorUpdates: ({ hostIds }) => ({ byHost: this.supervisorUpdates(hostIds) }),
-    listSecretSets: ({ tenantId }) => ({ read: this.listSecretSets(tenantId) }),
+    listSecretSets: (input, version) => ({ read: this.listSecretSets(input, version < ListProtocol.Version) }),
     getSecretSet: ({ tenantId, secretSetId }) => ({ read: this.getSecretSet(tenantId, secretSetId) }),
     createSecretSet: async ({ tenantId, secretSet, githubUser, now }) => ({
       written: await this.createSecretSet(tenantId, secretSet, githubUser, now),
@@ -1466,49 +1466,83 @@ export class Tenant extends TenantArbiters {
     return { kind: "Deleted" };
   }
 
-  private secretSetsWhere(tenantId: string, where: string, ...bindings: string[]): SecretSetsRead {
-    const sql = this.ctx.storage.sql;
-    const rows = sql
-      .exec<SecretSetRow>(
-        `SELECT secret_set_id, name, created_at, updated_at FROM secret_sets${where} ORDER BY created_at, secret_set_id`,
-        ...bindings,
-      )
-      .toArray();
-    const secretSets: SecretSet[] = [];
-    for (const row of rows) {
-      const stored = storedKeys(memberRows(sql, row.secret_set_id));
-      if (stored.kind === "Unreadable") {
-        return {
-          kind: "Unreadable",
-          secretSetId: row.secret_set_id,
-          name: row.name,
-          member: stored.name,
-          detail: stored.detail,
-        };
-      }
-      secretSets.push(
-        SecretSetSchema.parse({
-          secretSetId: row.secret_set_id,
-          tenantId,
-          name: row.name,
-          keys: stored.keys,
-          createdAt: row.created_at,
-          updatedAt: row.updated_at,
-        }),
-      );
+  private readSecretSet(tenantId: string, row: SecretSetRow): Extract<SecretSetRead, { kind: "Found" | "Unreadable" }> {
+    const { secretSetId, name, createdAt, updatedAt } = row;
+    const stored = storedKeys(memberRows(this.ctx.storage.sql, secretSetId));
+    if (stored.kind === "Unreadable") {
+      return { kind: "Unreadable", secretSetId, name, member: stored.name, detail: stored.detail };
     }
-    return { kind: "Read", secretSets };
+    return {
+      kind: "Found",
+      secretSet: SecretSetSchema.parse({ secretSetId, tenantId, name, keys: stored.keys, createdAt, updatedAt }),
+    };
   }
 
-  protected listSecretSets(tenantId: string): SecretSetsRead {
-    return this.secretSetsWhere(tenantId, "");
+  private listSecretSets(
+    { tenantId, search, order = DEFAULT_SECRET_SET_ORDER, limit = 100, after }: TenantInput<"listSecretSets">,
+    legacy: boolean,
+  ): TenantResult<"listSecretSets">["read"] {
+    const { secretSets: sets, secretValues: members } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    if (legacy) {
+      order = "CreatedAscending";
+      limit = 10_000;
+    }
+    const field = order.startsWith("Name") ? "name" : order.startsWith("Updated") ? "updatedAt" : "createdAt";
+    const key = field === "name" ? sql`${sets.name} COLLATE NOCASE` : sets[field];
+    const descending = order.endsWith("Descending");
+    const sort = descending ? desc : asc;
+    const compare = descending ? lt : gt;
+    const position = after === undefined ? null : secretSetCursor(after, order);
+    const cursor =
+      position === null
+        ? undefined
+        : compare(sql`(${key}, ${sets.secretSetId})`, sql`(${position.key}, ${position.secretSetId})`);
+    const matches =
+      search === undefined
+        ? undefined
+        : or(
+            sql`instr(lower(${sets.name}), lower(${search})) > 0`,
+            exists(
+              db
+                .select({ name: members.name })
+                .from(members)
+                .where(
+                  and(
+                    eq(members.secretSetId, sets.secretSetId),
+                    sql`instr(lower(${members.name}), lower(${search})) > 0`,
+                  ),
+                ),
+            ),
+          );
+    const rows = db
+      .select()
+      .from(sets)
+      .where(and(matches, cursor))
+      .orderBy(sort(key), sort(sets.secretSetId))
+      .limit(limit + 1)
+      .all();
+    const hasMore = rows.length > limit;
+    if (hasMore) rows.pop();
+    const secretSets: SecretSet[] = [];
+    for (const row of rows) {
+      const read = this.readSecretSet(tenantId, row);
+      if (read.kind === "Unreadable") return read;
+      secretSets.push(read.secretSet);
+    }
+    const last = rows.at(-1);
+    const nextCursor = hasMore && last !== undefined ? `${order}:${last.secretSetId}:${last[field]}` : null;
+    return { kind: "Read", secretSets, nextCursor };
   }
 
   protected getSecretSet(tenantId: string, secretSetId: string): SecretSetRead {
-    const read = this.secretSetsWhere(tenantId, " WHERE secret_set_id = ?", secretSetId);
-    if (read.kind === "Unreadable") return read;
-    const [secretSet] = read.secretSets;
-    return secretSet === undefined ? { kind: "NotFound" } : { kind: "Found", secretSet };
+    const { secretSets } = tenantSchema;
+    const row = durableDb(this.ctx.storage, tenantSchema)
+      .select()
+      .from(secretSets)
+      .where(eq(secretSets.secretSetId, secretSetId))
+      .get();
+    return row === undefined ? { kind: "NotFound" } : this.readSecretSet(tenantId, row);
   }
 
   private rewrittenSecretSet(tenantId: string, secretSetId: string): SecretSet {

@@ -40,7 +40,7 @@ import { type PersonaFileWrite, type StoredFile, sha256Hex } from "./persona-fil
 import { keyPrefixMismatch, unreadableSecretSet } from "./secret-members.ts";
 import { everySession } from "./sessions.ts";
 import type { ConfigApplied } from "./tenant.ts";
-import { tenantApi } from "./tenant-api.ts";
+import { type TenantResult, tenantApi } from "./tenant-api.ts";
 import { dropRoute, projectRoute } from "./trigger-routes.ts";
 import { turnRefused } from "./triggers.ts";
 import { personaFiles, pinRefusal, repositoryTokenUser } from "./write-checks.ts";
@@ -286,10 +286,20 @@ const prepared = async (
 const readLive = async (env: Env, tenantId: string, operation: string): Promise<Outcome<Live>> => {
   const api = tenantApi(env.TENANT, tenantId);
   const resources = await api.call("listConfigResources", { tenantId });
-  const { read: secretSets } = await api.call("listSecretSets", { tenantId });
-  if (secretSets.kind === "Unreadable") {
-    return { ok: false, response: problem(409, unreadableSecretSet(operation, secretSets)) };
-  }
+  const secretSets: Live["secretSets"] = [];
+  let after: string | null = null;
+  do {
+    const { read }: TenantResult<"listSecretSets"> = await api.call("listSecretSets", {
+      tenantId,
+      order: "CreatedAscending",
+      ...(after === null ? {} : { after }),
+    });
+    if (read.kind === "Unreadable") {
+      return { ok: false, response: problem(409, unreadableSecretSet(operation, read)) };
+    }
+    secretSets.push(...read.secretSets);
+    after = read.nextCursor;
+  } while (after !== null);
   const sessions = await everySession(env, tenantId, operation);
   if (!sessions.ok) return sessions;
   return {
@@ -302,7 +312,7 @@ const readLive = async (env: Env, tenantId: string, operation: string): Promise<
           name,
         }),
       ),
-      secretSets: secretSets.secretSets,
+      secretSets,
       pins: effectiveVersions((await api.call("listPins", {})).pins),
       hosts: await listHostRecords(env, tenantId),
       sessions: sessions.value,

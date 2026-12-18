@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
+import { SecretSetPageSchema } from "@tumpel/list-schemas";
 import {
   ArbiterSchema,
   PersonaSchema,
@@ -169,7 +170,7 @@ test("a config apply that would delete a secret set an arbiter names is refused 
     personas.map(({ personaId }) => personaId),
     [persona.personaId],
   );
-  const sets = SecretSetSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/secret-sets")).json());
+  const sets = SecretSetPageSchema.parse(await (await world.fetch(world.owner, "GET", "/v1/secret-sets")).json()).items;
   assert.deepEqual(
     sets.map(({ secretSetId }) => secretSetId),
     [persona.secretSetId],
