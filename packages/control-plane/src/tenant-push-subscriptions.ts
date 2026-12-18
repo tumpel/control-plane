@@ -282,7 +282,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
       })
       .from(pushDeliveries)
       .innerJoin(pushSubscriptions, eq(pushSubscriptions.pushSubscriptionId, pushDeliveries.pushSubscriptionId))
-      .where(and(lte(pushDeliveries.dueAt, now), isNull(pushSubscriptions.disabledAt)))
+      .where(lte(pushDeliveries.dueAt, now))
       .orderBy(pushDeliveries.eventId, pushDeliveries.pushSubscriptionId)
       .limit(PUSH_ALARM_BATCH)
       .all();
