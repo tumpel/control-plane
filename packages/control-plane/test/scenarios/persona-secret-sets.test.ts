@@ -343,8 +343,11 @@ test("a replacement credential file survives a completion carrying the earlier r
     sql.exec("DROP TABLE subscription_idle_signals");
     sql.exec("DROP TABLE subscription_idle_wake_turns");
     sql.exec("DROP INDEX sessions_updated");
+    sql.exec("DROP INDEX queued_starts_updated");
+    sql.exec("ALTER TABLE queued_starts DROP COLUMN updated_at");
+    sql.exec("DROP TABLE push_delivery_failures");
     sql.exec(
-      "DELETE FROM __migrations WHERE name IN ('0138_secret_set_revisions', '0139_due_send_attempts', '0140_idle_signals', '0141_change_merges', '0142_sessions_updated')",
+      "DELETE FROM __migrations WHERE name IN ('0138_secret_set_revisions', '0139_due_send_attempts', '0140_idle_signals', '0141_change_merges', '0142_sessions_updated', '0143_queued_starts_updated', '0144_push_delivery_failures')",
     );
     await world.restartTenant();
     await host.says({

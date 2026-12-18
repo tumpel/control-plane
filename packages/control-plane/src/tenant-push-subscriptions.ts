@@ -22,6 +22,9 @@ type PushSubscriptionRow = {
   endpoint: string;
   created_at: number;
   events: string;
+  failure_event_id: number | null;
+  failure_detail: string | null;
+  failure_failed_at: number | null;
 };
 
 type PushWakeRow = {
@@ -37,8 +40,10 @@ type PushWakeRow = {
 
 const PUSH_SUBSCRIPTION_SELECT = `SELECT p.push_subscription_id, p.principal_id, p.endpoint, p.created_at,
   (SELECT json_group_array(event) FROM (SELECT event FROM push_subscription_events
-    WHERE push_subscription_id = p.push_subscription_id ORDER BY event)) AS events
-  FROM push_subscriptions AS p`;
+    WHERE push_subscription_id = p.push_subscription_id ORDER BY event)) AS events,
+  f.event_id AS failure_event_id, f.detail AS failure_detail, f.failed_at AS failure_failed_at
+  FROM push_subscriptions AS p
+  LEFT JOIN push_delivery_failures AS f ON f.push_subscription_id = p.push_subscription_id`;
 const PUSH_SUBSCRIPTION_NAMESPACE = uuidV5("tumpel:push-subscription", uuidV5.URL);
 const PUSH_TTL_SECONDS = 86_400;
 
@@ -77,6 +82,8 @@ const vapidPrivateKey = async (pem: string): Promise<string> => {
   return exported.d;
 };
 
+const iso = (epochMs: number): string => new Date(epochMs).toISOString();
+
 const toPushSubscription = (tenantId: string, row: PushSubscriptionRow): PushSubscription =>
   PushSubscriptionSchema.parse({
     pushSubscriptionId: row.push_subscription_id,
@@ -84,7 +91,15 @@ const toPushSubscription = (tenantId: string, row: PushSubscriptionRow): PushSub
     principalId: row.principal_id,
     endpoint: row.endpoint,
     events: JSON.parse(row.events),
-    status: { delivery: "Delivering" },
+    status:
+      row.failure_event_id === null || row.failure_detail === null || row.failure_failed_at === null
+        ? { delivery: "Delivering" }
+        : {
+            delivery: "Failed",
+            eventId: row.failure_event_id,
+            detail: row.failure_detail,
+            failedAt: iso(row.failure_failed_at),
+          },
     createdAt: row.created_at,
   });
 
@@ -245,10 +260,11 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
       );
       if (response instanceof Response && (response.status === 404 || response.status === 410)) {
         this.ctx.storage.sql.exec(
-          "DELETE FROM push_subscriptions WHERE push_subscription_id = ? AND p256dh = ? AND auth_sealed = ?",
+          "INSERT OR REPLACE INTO push_delivery_failures (push_subscription_id, event_id, detail, failed_at) VALUES (?, ?, ?, ?)",
           row.push_subscription_id,
-          row.p256dh,
-          row.auth_sealed,
+          row.event_id,
+          `HTTP ${response.status}`,
+          Date.now(),
         );
         continue;
       }

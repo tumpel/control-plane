@@ -309,16 +309,16 @@ test("the sender signs ordered events, sends a failed event once and stops on de
   assert.equal(received.length, 3);
 });
 
-test("push delivery drops subscriptions the push service no longer knows", async () => {
+test("push delivery keeps subscriptions the push service no longer knows and reports the terminal failure", async () => {
   const pair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
   const p256dh = Buffer.from(await crypto.subtle.exportKey("raw", pair.publicKey)).toString("base64url");
   const auth = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64url");
   const endpoint = `${receiverOrigin}/push/subscription`;
-  const list = async (): Promise<number> => {
+  const list = async () => {
     const response = await post("/__fixture/push/list", { tenantId: TENANT_ID });
     return z
       .object({ result: z.object({ subscriptions: z.array(PushSubscriptionSchema) }) })
-      .parse(await response.json()).result.subscriptions.length;
+      .parse(await response.json()).result.subscriptions;
   };
 
   for (const status of [404, 410]) {
@@ -333,7 +333,7 @@ test("push delivery drops subscriptions the push service no longer knows", async
       now,
     });
     assert.equal(created.status, 200);
-    assert.equal(await list(), 1);
+    assert.equal((await list()).length, 1);
     receiverStatus = status;
     const receivedBefore = received.length;
     await post("/__fixture/emit", {
@@ -357,7 +357,15 @@ test("push delivery drops subscriptions the push service no longer knows", async
     await until(
       `the push service's HTTP ${status} response`,
       async () => ({ received: received.length, subscriptions: await list() }),
-      (state) => state.received >= receivedBefore + 1 && state.subscriptions === 0,
+      (state) => {
+        const [subscription] = state.subscriptions;
+        return (
+          state.received >= receivedBefore + 1 &&
+          subscription !== undefined &&
+          subscription.status.delivery === "Failed" &&
+          subscription.status.detail === `HTTP ${status}`
+        );
+      },
     );
     const delivery = received.at(-1);
     assert.equal(delivery?.contentEncoding, "aes128gcm");
@@ -367,6 +375,13 @@ test("push delivery drops subscriptions the push service no longer knows", async
       body: status === 404 ? "Choose a release." : "The subscription reached its goal.",
       path: `/t/${TENANT_ID}/sessions/session-4`,
     });
+    const [failed] = await list();
+    assert.ok(failed);
+    assert.equal(failed.status.delivery, "Failed");
+    if (failed.status.delivery === "Failed") {
+      assert.equal(failed.status.detail, `HTTP ${status}`);
+      assert.match(failed.status.failedAt, /^\d{4}-\d{2}-\d{2}T/);
+    }
   }
   receiverStatus = 204;
 });

@@ -22,7 +22,7 @@ import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 
 const MINUTE = 60_000;
-const FAILURE_PAUSE_ROWS = 65;
+const FAILURE_PAUSE_ROWS = 66;
 const ACCESS_DENIED_422 =
   "There is at least one repository that does not exist or is not accessible to the parent installation";
 type Trigger = z.infer<typeof TriggerSchema>;

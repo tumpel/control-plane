@@ -94,7 +94,7 @@ const malformedHostId: z.core.$ZodErrorMap = (issue) =>
     : undefined;
 const unpagedList: z.core.$ZodErrorMap = (issue) =>
   issue.input === undefined
-    ? "a session list reads one page: send limit (1 to 50), and after set to the last sessionId of a page to read the next"
+    ? "a session list reads one page: send limit (1 to 50), and after set to the last session of a page as its `<key>:<sessionId>` cursor to read the next"
     : undefined;
 
 const PERSONA_ID = z.string().uuid().min(1).max(64);
@@ -740,7 +740,7 @@ export const listSessions = async (env: Env, caller: Caller, query: SessionListQ
     code: "InvalidRequest",
     title: "No such session to page after",
     detail: `after names ${query.after}, which is no session of your tenant`,
-    fix: "Send after as the sessionId of the last session of the previous page, or leave it out for the first page",
+    fix: "Send after as the `<key>:<sessionId>` cursor of the last session of the previous page, or leave it out for the first page",
   });
 };
 
@@ -750,11 +750,11 @@ export const everySession = async (env: Env, tenantId: string, operation: string
   const tenant = tenantApi(env.TENANT, tenantId);
   const sessions: Session[] = [];
   for (;;) {
-    const after = sessions.at(-1)?.sessionId;
+    const last = sessions.at(-1);
     const filter: SessionFilter =
-      after === undefined
+      last === undefined
         ? { limit: SESSION_PAGE, order: "CreatedAscending" }
-        : { limit: SESSION_PAGE, order: "CreatedAscending", after };
+        : { limit: SESSION_PAGE, order: "CreatedAscending", after: `${last.createdAt}:${last.sessionId}` };
     const { sessions: page } = await tenant.call("listSessions", { tenantId, filter });
     if (page === null) {
       return {
@@ -762,7 +762,7 @@ export const everySession = async (env: Env, tenantId: string, operation: string
         response: problem(409, {
           code: "Conflict",
           title: "Session deleted during the read",
-          detail: `${operation} read the sessions page by page, and session ${after} was deleted before the next page`,
+          detail: `${operation} read the sessions page by page, and session ${last?.sessionId} was deleted before the next page`,
           fix: "Run it again",
         }),
       };

@@ -38,8 +38,8 @@ test("a start on a full host waits Queued in queued_starts alone and runs under 
   assert.equal(session.lastTurnId, turn.turnId);
   assert.equal(
     world.tenantRowsWritten() - before,
-    4,
-    "one queued_starts row, its two unique keys and its created index entry",
+    5,
+    "one queued_starts row, its two unique keys and its created and updated index entries",
   );
   assert.deepEqual(
     sql
