@@ -4,6 +4,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { HostSchema } from "@tumpel/host-schemas";
 import {
   ConfigSecretSetSchema,
   ConnectorSchema,
@@ -14,7 +15,6 @@ import {
   EnrolledHostSchema,
   HarnessCatalogEntrySchema,
   HarnessPinSchema,
-  HostSchema,
   MintedEnrolmentTokenSchema,
   OAuthClientSchema,
   OAuthTokenSchema,
@@ -252,10 +252,12 @@ test("every MCP tool answers what its REST operation answers, and no secret valu
   assert.deepEqual(relabelled.labels, ["gpu", "arm"]);
   const unlabelled = await toolJson(HostSchema, "tumpel_host_patch_labels", { hostId, remove: ["gpu"] });
   assert.deepEqual(unlabelled.labels, ["arm"]);
-  const hostRenamed = await toolJson(HostSchema, "tumpel_host_patch", { hostId, name: "renamed" });
+  const runtime = { boxCapacity: 20 };
+  const hostRenamed = await toolJson(HostSchema, "tumpel_host_patch", { hostId, name: "renamed", runtime });
   assert.equal(hostRenamed.name, "renamed");
+  assert.deepEqual(hostRenamed.runtime, runtime);
   assert.ok((await tool("tumpel_host_patch", { hostId, name: "smuggled", labels: [] })).isError);
-  assert.equal((await rest(HostSchema, "GET", `/v1/hosts/${hostId}`)).name, "renamed");
+  assert.deepEqual(await rest(HostSchema, "GET", `/v1/hosts/${hostId}`), hostRenamed);
 
   assert.deepEqual(
     await toolJson(HarnessCatalogEntrySchema.array(), "tumpel_harness_list"),

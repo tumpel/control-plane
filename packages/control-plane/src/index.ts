@@ -1,3 +1,4 @@
+import { HostPatchSchema } from "@tumpel/host-schemas";
 import {
   alreadyApprovedPage,
   type ConsentClient,
@@ -37,7 +38,6 @@ import {
   HostEnrolSchema,
   HostLabelsPatchSchema,
   HostLabelsSchema,
-  HostPatchSchema,
   HostPathSchema,
   IssuerJwksSchema,
   OAuthAuthorizationCodeRequestSchema,

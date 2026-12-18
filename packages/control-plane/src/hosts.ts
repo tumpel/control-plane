@@ -1,9 +1,8 @@
+import type { HostPatchSchema, HostSchema } from "@tumpel/host-schemas";
 import {
   EnrolmentTokenSchema,
   type HostEnrolSchema,
   type HostLabelsPatchSchema,
-  type HostPatchSchema,
-  type HostSchema,
   MintedEnrolmentTokenSchema,
 } from "@tumpel/schemas";
 import { and, eq, gte, lte, ne, sql } from "drizzle-orm";
@@ -33,7 +32,12 @@ const HOST_COLUMNS =
   "host_id, tenant_id, name, state, architecture, cpu_count, memory_bytes, public_key, supervisor_version, created_at, updated_at";
 
 const toHost = (row: typeof hostsTable.$inferSelect): HostEntry =>
-  HostEntrySchema.parse({ ...row, health: "Healthy", labels: JSON.parse(row.labels) });
+  HostEntrySchema.parse({
+    ...row,
+    health: "Healthy",
+    labels: JSON.parse(row.labels),
+    runtime: row.runtime === "{}" ? undefined : JSON.parse(row.runtime),
+  });
 
 type HostProtocols = Pick<Host, "channelProtocol" | "guestProtocol">;
 
@@ -428,6 +432,7 @@ export const patchHost = async (
       memoryOversubscriptionPercent: patch.memoryOversubscriptionPercent,
       diskOversubscriptionPercent: patch.diskOversubscriptionPercent,
       placement: patch.placement,
+      runtime: patch.runtime === undefined ? undefined : JSON.stringify({ ...host.runtime, ...patch.runtime }),
       updatedAt: sql`MAX(${now}, ${hostsTable.updatedAt} + 1)`,
     })
     .where(

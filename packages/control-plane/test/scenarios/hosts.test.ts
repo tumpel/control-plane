@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
+import { HostSchema } from "@tumpel/host-schemas";
 import {
   BoxMemoryLimit,
   CloseCode,
   EnrolledHostSchema,
   EnrolmentTokenSchema,
-  HostSchema,
   HostUsageReadSchema,
   MintedEnrolmentTokenSchema,
   ProblemSchema,
@@ -122,6 +122,54 @@ test("a host enrols with a one-time token, holds its channel, reads Degraded whe
 
   const again = await world.connect(host.hostId, key);
   assert.equal((await again.closed()).code, CloseCode.Revoked);
+});
+
+test("host runtime patches retain omitted overrides and read back for that host only", async () => {
+  const { hostId } = await world.enrol(member, "runtime");
+  const other = await world.enrol(member, "other-runtime");
+  const path = `/v1/hosts/${hostId}`;
+  assert.equal(Object.hasOwn(HostSchema.parse(await getJson(path)), "runtime"), false);
+
+  const runtime = {
+    firecrackerPath: "/usr/bin/firecracker",
+    imageCacheDir: "/var/cache/tumpel",
+    dataDir: "/var/lib/tumpel",
+    boxCapacity: 20,
+    vcpuCount: 2,
+    memoryMib: 2048,
+    overlayMib: 8192,
+    layerCacheMib: 4096,
+    budgets: { bootSeconds: 30, firstLineSeconds: 60, snapshotSeconds: 90 },
+    heartbeatIntervalSeconds: 5,
+    updateGraceSeconds: 300,
+    telemetryIntervalSeconds: 15,
+  };
+  const written = world.db.sql.rowsWritten;
+  const initial = await world.fetch(member, "PATCH", path, JSON.stringify({ runtime }));
+  assert.equal(initial.status, 200);
+  assert.deepEqual(HostSchema.parse(await initial.json()).runtime, runtime);
+  assert.equal(world.db.sql.rowsWritten - written, 1);
+
+  const next = await world.fetch(
+    member,
+    "PATCH",
+    path,
+    JSON.stringify({ name: "larger", runtime: { memoryMib: 3072, updateGraceSeconds: 0 } }),
+  );
+  const expected = { ...runtime, memoryMib: 3072, updateGraceSeconds: 0 };
+  assert.equal(next.status, 200);
+  assert.deepEqual(HostSchema.parse(await next.json()).runtime, expected);
+
+  for (const invalid of [{}, { boxCapacity: 0 }, { unknown: 1 }]) {
+    const response = await world.fetch(member, "PATCH", path, JSON.stringify({ runtime: invalid }));
+    assert.equal(response.status, 400);
+  }
+  const host = await readHost(hostId);
+  assert.equal(host.name, "larger");
+  assert.deepEqual(host.runtime, expected);
+  const listed = HostSchema.array().parse(await getJson("/v1/hosts"));
+  assert.deepEqual(listed.find((row) => row.hostId === hostId)?.runtime, expected);
+  assert.equal(listed.find((row) => row.hostId === other.hostId)?.runtime, undefined);
 });
 
 test("host usage reports no free slots when the memory reservation is full", async () => {
