@@ -71,25 +71,26 @@ const main = async () => {
           instrument,
           { ...window, bucket: "Hour" },
           ungrouped,
-          await queryAnalytics(env, ungrouped.sql),
+          value(await queryAnalytics(env, ungrouped.sql)),
           METRICS_LIMITS,
         ),
       ),
       grouped: value(
-        seriesSet(instrument, groupedQuery, grouped, await queryAnalytics(env, grouped.sql), METRICS_LIMITS),
+        seriesSet(instrument, groupedQuery, grouped, value(await queryAnalytics(env, grouped.sql)), METRICS_LIMITS),
       ),
       byModel: value(
-        seriesSet(instrument, modelQuery, byModel, await queryAnalytics(env, byModel.sql), METRICS_LIMITS),
+        seriesSet(instrument, modelQuery, byModel, value(await queryAnalytics(env, byModel.sql)), METRICS_LIMITS),
       ),
-      page: turnPage(await queryAnalytics(env, turns.sql), window, turns),
-      catalog: value(readCatalog([instrument], await queryAnalytics(env, catalog.sql), window, METRICS_LIMITS)),
+      page: turnPage(value(await queryAnalytics(env, turns.sql)), window, turns),
+      catalog: value(readCatalog([instrument], value(await queryAnalytics(env, catalog.sql)), window, METRICS_LIMITS)),
     });
     const countOf = (live) => live.ungrouped.series[0]?.points[0]?.count;
     const canonicalOf = (dimensions) => normaliseDimensions(dimensions, METRICS_LIMITS).canonical;
     const baseBlob = `turn.tokens|${canonicalOf(base)}`;
     const stampedBlob = `turn.tokens|${canonicalOf(stamped)}`;
     const rawSql = `SELECT blob1, blob2 FROM ${table.dataset} WHERE index1 = '${tenantId}' GROUP BY blob1, blob2`;
-    const rawBlobs = async () => new Set((await queryAnalytics(env, rawSql)).map((row) => `${row.blob1}|${row.blob2}`));
+    const rawBlobs = async () =>
+      new Set(value(await queryAnalytics(env, rawSql)).map((row) => `${row.blob1}|${row.blob2}`));
     const settle = async (ready) => {
       let live = await read();
       let blobs = await rawBlobs();
@@ -186,7 +187,7 @@ const main = async () => {
         sampleInstrument,
         { ...window, bucket: "Hour" },
         sampleUngrouped,
-        await queryAnalytics(env, sampleUngrouped.sql),
+        value(await queryAnalytics(env, sampleUngrouped.sql)),
         METRICS_LIMITS,
       ),
     );
@@ -201,7 +202,7 @@ const main = async () => {
         sampleInstrument,
         sampleByModelQuery,
         sampleByModel,
-        await queryAnalytics(env, sampleByModel.sql),
+        value(await queryAnalytics(env, sampleByModel.sql)),
         METRICS_LIMITS,
       ),
     ).series.map(({ group, points }) => [group, points.map(({ count, sum }) => [count, sum])]);
@@ -234,12 +235,12 @@ const main = async () => {
       );
     }
     let boundaryPlan = value(planTurnQuery(table, "turn.cost", window, 1));
-    let boundaryPage = turnPage(await queryAnalytics(env, boundaryPlan.sql), window, boundaryPlan);
+    let boundaryPage = turnPage(value(await queryAnalytics(env, boundaryPlan.sql)), window, boundaryPlan);
     const boundaryPoints = [...boundaryPage.points];
     for (let pages = 0; !boundaryPage.finished && pages < 10; pages += 1) {
       const query = { ...window, cursor: boundaryPage.cursor };
       boundaryPlan = value(planTurnQuery(table, "turn.cost", query, 1));
-      boundaryPage = turnPage(await queryAnalytics(env, boundaryPlan.sql), query, boundaryPlan);
+      boundaryPage = turnPage(value(await queryAnalytics(env, boundaryPlan.sql)), query, boundaryPlan);
       boundaryPoints.push(...boundaryPage.points);
     }
     const boundaryDimensions = boundaryPoints.map((point) => JSON.stringify(point.dimensions)).sort();
