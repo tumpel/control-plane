@@ -6,6 +6,7 @@ import { loadedTenant } from "./harness/loaded-tenant.ts";
 import { BUDGETS, queryPlan, TENANT_ID, tracksWork } from "./harness/world.ts";
 
 const FIRST_PAGE_SEEKS = ["SCAN s USING INDEX sessions_created", "SCAN q USING INDEX queued_starts_created"];
+const DEFAULT_FIRST_PAGE_SEEKS = ["SCAN s USING INDEX sessions_updated", "SCAN q USING INDEX queued_starts_updated"];
 
 test("a session list page returns one row a session and reads no stored object as the tenant grows, reads the sessions and the queued starts through their created indexes, and an unpaged list is refused", {
   timeout: 900_000,
@@ -39,13 +40,16 @@ test("a session list page returns one row a session and reads no stored object a
     const listed = await world.fetch(world.owner, "GET", path);
     const { calls, rowsReturned } = work();
     assert.equal(listed.status, 200);
-    const ids = SessionSchema.array()
-      .parse(await listed.json())
-      .map(({ sessionId }) => sessionId);
+    const page = SessionSchema.array().parse(await listed.json());
+    const ids = page.map(({ sessionId }) => sessionId);
     const plan = queryPlan(world, work.statements);
     const seeks = plan
       .map(({ detail }) => detail)
-      .filter((detail) => /^(SCAN|SEARCH) (s|q) USING INDEX (sessions_created|queued_starts_created)\b/.test(detail));
+      .filter((detail) =>
+        /^(SCAN|SEARCH) (s|q) USING INDEX (sessions_created|queued_starts_created|sessions_updated|queued_starts_updated)\b/.test(
+          detail,
+        ),
+      );
     const scans = plan
       .filter(
         ({ detail }) =>
@@ -53,9 +57,39 @@ test("a session list page returns one row a session and reads no stored object a
           detail === "USE TEMP B-TREE FOR ORDER BY",
       )
       .map(({ detail, query }) => `${detail} in ${query.trim().split("\n")[0]}`);
-    return { ids, work: { calls, rowsReturned, scans, seeks } };
+    return { ids, page, work: { calls, rowsReturned, scans, seeks } };
   };
   const ordered = [...sessions.toSorted(), ...added.toSorted()];
+
+  const firstDefault = await pageRead("/v1/sessions?limit=50");
+  assert.equal(firstDefault.ids.length, 50);
+  assert.deepEqual(
+    firstDefault.work,
+    { calls: {}, rowsReturned: 50, scans: [], seeks: DEFAULT_FIRST_PAGE_SEEKS },
+    "the default order reads both tables through the updated indexes",
+  );
+  const boundary = firstDefault.page.at(-1);
+  assert.ok(boundary);
+  const cursor = `${boundary.updatedAt}:${boundary.sessionId}`;
+  const secondDefault = await pageRead(`/v1/sessions?limit=50&after=${encodeURIComponent(cursor)}`);
+  assert.equal(
+    new Set([...firstDefault.ids, ...secondDefault.ids]).size,
+    firstDefault.ids.length + secondDefault.ids.length,
+    "the cursor page repeats no session",
+  );
+  assert.deepEqual(
+    secondDefault.work,
+    {
+      calls: {},
+      rowsReturned: secondDefault.ids.length + 1,
+      scans: [],
+      seeks: [
+        "SEARCH s USING INDEX sessions_updated ((updated_at,session_id)<(?,?))",
+        "SEARCH q USING INDEX queued_starts_updated ((updated_at,session_id)<(?,?))",
+      ],
+    },
+    "the default cursor costs one row and both tables seek past it",
+  );
 
   const first = await pageRead("/v1/sessions?limit=50&order=CreatedAscending");
   assert.deepEqual(first.ids, ordered.slice(0, 50));
@@ -139,7 +173,10 @@ test("a session list page returns one row a session and reads no stored object a
   };
   const listSessions = tenant.listSessions.bind(tenant);
   const deleting = t.mock.method(tenant, "listSessions", (tenantId: string, filter: { after?: string }) => {
-    if (filter.after !== undefined) world.tenantSql().exec("DELETE FROM sessions WHERE session_id = ?", filter.after);
+    if (filter.after !== undefined) {
+      const sessionId = filter.after.slice(filter.after.indexOf(":") + 1);
+      world.tenantSql().exec("DELETE FROM sessions WHERE session_id = ?", sessionId);
+    }
     return listSessions(tenantId, filter);
   });
   const gone = await world.fetch(world.owner, "POST", "/v1/tenant-config/plan", emptyPlan);
@@ -168,5 +205,11 @@ test("a session list page returns one row a session and reads no stored object a
     queuedPage.work,
     { calls: {}, rowsReturned: 110, scans: [], seeks: FIRST_PAGE_SEEKS },
     "the queued starts cost at most a page: up to 50 queued rows and one start read each",
+  );
+  const queuedDefault = await pageRead("/v1/sessions?limit=50");
+  assert.deepEqual(
+    queuedDefault.work,
+    { calls: {}, rowsReturned: 110, scans: [], seeks: DEFAULT_FIRST_PAGE_SEEKS },
+    "the default order with queued starts present seeks both updated indexes instead of sorting a correlated MAX",
   );
 });

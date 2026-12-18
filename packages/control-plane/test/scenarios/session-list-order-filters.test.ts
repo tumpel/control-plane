@@ -51,21 +51,37 @@ test("sessions.list pages the most recently updated first by default with a curs
   const third = await world.startSession({ prompt: "three", tags: ["alpha", "beta"] });
   const ids = [first.sessionId, second.sessionId, third.sessionId];
 
+  const patchTags = async (sessionId: string, add: string[]): Promise<void> => {
+    const response = await world.fetch(world.owner, "PATCH", `/v1/sessions/${sessionId}/tags`, JSON.stringify({ add }));
+    assert.equal(response.status, 200, await response.clone().text());
+  };
+  await patchTags(first.sessionId, ["gamma"]);
+  await world.tick(1);
+
   assert.deepEqual(
     await list(world, "limit=50&order=CreatedAscending"),
     ids,
     "CreatedAscending lists the oldest started first",
   );
-  assert.deepEqual(await list(world, "limit=50"), [...ids].reverse());
+  assert.deepEqual(
+    await list(world, "limit=50"),
+    [first.sessionId, third.sessionId, second.sessionId],
+    "the default lists the session updated most recently first, not the newest created",
+  );
+  assert.deepEqual(await list(world, "limit=2"), [first.sessionId, third.sessionId]);
   assert.deepEqual(await list(world, "limit=2&order=CreatedAscending"), ids.slice(0, 2));
   assert.deepEqual(await list(world, `limit=2&order=CreatedAscending&after=${second.sessionId}`), [third.sessionId]);
-  assert.deepEqual(await list(world, "limit=2"), [third.sessionId, second.sessionId]);
+
+  const boundary = await world.session(third.sessionId);
+  const cursor = `${boundary.updatedAt}:${third.sessionId}`;
+  await patchTags(third.sessionId, ["gamma"]);
+  await world.tick(1);
   assert.deepEqual(
-    await list(world, `limit=2&after=${second.sessionId}`),
-    [first.sessionId],
-    "the after cursor pages the most recently updated first",
+    await list(world, `limit=2&after=${encodeURIComponent(cursor)}`),
+    [second.sessionId],
+    "the cursor keeps the page boundary from the first response when the boundary session is updated before the next page",
   );
-  assert.deepEqual(await mcpList(world, { limit: 50 }), [...ids].reverse());
+  assert.deepEqual(await mcpList(world, { limit: 50 }), [third.sessionId, first.sessionId, second.sessionId]);
 
   const badOrder = await world.fetch(world.owner, "GET", "/v1/sessions?limit=50&order=Sideways");
   assert.equal(badOrder.status, 400);
@@ -111,7 +127,11 @@ test("sessions.list pages the most recently updated first by default with a curs
     fourth.sessionId,
   ]);
   assert.deepEqual(await list(world, `limit=50&order=CreatedAscending&personaId=${newId()}`), []);
-  assert.deepEqual(await list(world, `limit=50&personaId=${defaultPersona}`), [...ids].reverse());
+  assert.deepEqual(await list(world, `limit=50&personaId=${defaultPersona}`), [
+    third.sessionId,
+    first.sessionId,
+    second.sessionId,
+  ]);
 
   const iso = (session: { createdAt: number }) => new Date(session.createdAt).toISOString();
   assert.deepEqual(

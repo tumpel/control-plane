@@ -584,8 +584,6 @@ const WAITING_ALLOWANCES = `SELECT MIN(COALESCE(d.box_disk_mib, s.box_disk_mib),
   WHERE t.state = 'Offered' AND t.offer_sent = 0 AND s.state = 'Stopped'
   UNION ALL
   SELECT MIN(box_disk_mib, ${DISK_ALLOWANCE_MIB}) FROM queued_starts WHERE failed_at IS NULL`;
-const QUEUED_UPDATED_AT =
-  "COALESCE((SELECT MAX(created_at) FROM queued_start_sends WHERE session_id = q.session_id), q.created_at)";
 const SESSION_VIEW_SELECT = `SELECT s.session_id, s.name, s.principal_id, s.host_id, s.box_id, s.persona_id, s.repository, s.harness, s.harness_version, s.model, s.state, s.last_line_seq, s.endpoint, COALESCE(m.box_memory_mib, s.box_memory_mib) AS box_memory_mib, COALESCE(d.box_disk_mib, s.box_disk_mib) AS box_disk_mib, COALESCE(r.box_retention, 'Auto') AS box_retention, s.created_at, s.updated_at,
   t.turn_id AS last_turn_id, t.host_id AS last_turn_host_id, t.box_id AS last_turn_box_id, t.prompt AS last_turn_prompt, t.goal AS last_turn_goal, t.warning AS last_turn_warning, t.state AS last_turn_state,
   t.offer_sent AS last_turn_offer_sent, t.line_count AS last_turn_line_count, t.created_at AS last_turn_created_at, t.updated_at AS last_turn_at,
@@ -3338,11 +3336,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const inserted = this.ctx.storage.transactionSync(() => {
       if (claim !== null && claim() !== null) return false;
       this.ctx.storage.sql.exec(
-        "INSERT INTO queued_starts (session_id, turn_id, input, box_disk_mib, created_at) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO queued_starts (session_id, turn_id, input, box_disk_mib, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
         sessionId,
         turnId,
         JSON.stringify(queued),
         queued.box.boxDiskMib,
+        now,
         now,
       );
       return true;
@@ -3692,6 +3691,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         JSON.stringify(caller),
         now,
       );
+      this.ctx.storage.sql.exec("UPDATE queued_starts SET updated_at = ? WHERE session_id = ?", now, sessionId);
       return null;
     });
     if (refused !== null) return refused;
@@ -4634,17 +4634,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const byCreated = filter.order === "CreatedAscending";
     let keyset: [number, string] | [] = [];
     if (filter.after !== undefined) {
-      const [after] = this.ctx.storage.sql
+      const carried = /^(\d+):(.+)$/.exec(filter.after);
+      const sessionId = carried?.[2] ?? filter.after;
+      const [row] = this.ctx.storage.sql
         .exec<{ at: number }>(
           byCreated
             ? "SELECT created_at AS at FROM sessions WHERE session_id = ?1 UNION ALL SELECT created_at AS at FROM queued_starts WHERE session_id = ?1"
-            : `SELECT updated_at AS at FROM sessions WHERE session_id = ?1
-              UNION ALL SELECT ${QUEUED_UPDATED_AT} AS at FROM queued_starts q WHERE q.session_id = ?1`,
-          filter.after,
+            : "SELECT updated_at AS at FROM sessions WHERE session_id = ?1 UNION ALL SELECT q.updated_at AS at FROM queued_starts q WHERE q.session_id = ?1",
+          sessionId,
         )
         .toArray();
-      if (after === undefined) return null;
-      keyset = [after.at, filter.after];
+      if (row === undefined) return null;
+      const at = carried?.[1];
+      keyset = [at === undefined ? row.at : Number(at), sessionId];
     }
     const stale = this.staleHosts();
     const column = byCreated ? "s.created_at" : "s.updated_at";
@@ -4691,12 +4693,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (filter.hostId !== undefined) return [];
     if (filter.state !== undefined && filter.state !== "Queued") return [];
     const byCreated = filter.order === "CreatedAscending";
-    const column = byCreated ? "q.created_at" : QUEUED_UPDATED_AT;
+    const column = byCreated ? "q.created_at" : "q.updated_at";
     const direction = byCreated ? "ASC" : "DESC";
     return this.ctx.storage.sql
       .exec<{ session_id: string }>(
         `SELECT q.session_id FROM queued_starts q
-        WHERE (?1 IS NULL OR ${QUEUED_UPDATED_AT} <= ?1)
+        WHERE (?1 IS NULL OR q.updated_at <= ?1)
         AND NOT EXISTS (SELECT 1 FROM json_each(?2) AS wanted
           WHERE wanted.value NOT IN (SELECT value FROM json_each(q.input, '$.tags')))
         AND (?3 IS NULL OR json_extract(q.input, '$.input.startedBy.triggerId') = ?3)
