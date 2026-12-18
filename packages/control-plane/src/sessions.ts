@@ -33,7 +33,7 @@ import {
 } from "./harness-catalog.ts";
 import { type CredentialRefusal, harnessCredentialOf } from "./harness-credentials.ts";
 import { type HostRecord, hostOf, listHostRecords, type Outcome } from "./hosts.ts";
-import { issues, json, noContent, type Parsed, parseBody, problem, type Refused, refuse } from "./http.ts";
+import { issues, json, noContent, type Parsed, parseBody, problem, queryOf, type Refused, refuse } from "./http.ts";
 import { type Caller, whoamiOf } from "./identity.ts";
 import type { Env } from "./index.ts";
 import {
@@ -1209,18 +1209,6 @@ export const getSnapshot = async (env: Env, caller: Caller, snapshotId: string):
     fix: "List the session's snapshots and use one of their ids",
   });
 };
-
-const queryOf = (url: URL, numeric: string[], flags: string[] = []): Record<string, unknown> =>
-  Object.fromEntries(
-    [...url.searchParams].map(([name, value]) => [
-      name,
-      numeric.includes(name) && /^\d+$/.test(value)
-        ? Number(value)
-        : flags.includes(name) && (value === "true" || value === "false")
-          ? value === "true"
-          : value,
-    ]),
-  );
 
 const invalidQuery = (operation: string, error: z.ZodError): Response =>
   problem(400, {

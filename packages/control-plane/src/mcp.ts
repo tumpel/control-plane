@@ -52,7 +52,6 @@ import {
   PersonaPatchSchema,
   PersonaPathSchema,
   PersonaUpdateSchema,
-  PrebuildListQuerySchema,
   PrebuildPathSchema,
   PrebuildPreviewOfSuppliedSchema,
   PrebuildPreviewSourceSchema,
@@ -103,6 +102,7 @@ import manifest from "../package.json";
 import { issues, type Problem, readBoundedJson } from "./http";
 import { MCP_PATH } from "./oauth";
 import { PagedSessionListQuerySchema } from "./sessions";
+import { PagedPrebuildListQuerySchema } from "./tenant-api.ts";
 
 const MODERN_VERSION = "2026-07-28";
 const LATEST_LEGACY = "2025-11-25";
@@ -660,8 +660,8 @@ export const TOOLS: ToolDefinition[] = [
     "tumpel_prebuild_list",
     "GET",
     "/v1/prebuilds",
-    PrebuildListQuerySchema,
-    "List the prebuilds of one repository, or of the whole tenant when repository is left out, newest first.",
+    PagedPrebuildListQuerySchema,
+    "List prebuilds newest first by default. Filter by repository or personaId, or search for text in the repository. Returns items and nextCursor. Pass nextCursor as after for the next page.",
   ),
   rest(
     "tumpel_prebuild_list_latest",

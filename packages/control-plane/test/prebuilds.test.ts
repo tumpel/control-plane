@@ -4,13 +4,13 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { PrebuildPageSchema } from "@tumpel/prebuild-schemas";
 import {
   ConnectionSummarySchema,
   DeviceAuthorizationSchema,
   DeviceTokenSchema,
   OpenRouterAuthorizationSchema,
   PersonaSchema,
-  PrebuildSchema,
   ProblemSchema,
   SecretSetSchema,
   WhoamiSchema,
@@ -161,7 +161,7 @@ test("a prebuild start refuses before it stores anything: an unreadable reposito
 
   for (const repository of [REPOSITORY, "https://github.com/Acme/App"]) {
     const query = new URLSearchParams({ repository });
-    assert.deepEqual(await rest(PrebuildSchema.array(), "GET", `/v1/prebuilds?${query}`), []);
+    assert.deepEqual(await rest(PrebuildPageSchema, "GET", `/v1/prebuilds?${query}`), { items: [], nextCursor: null });
   }
   assert.equal((await refused("GET", "/v1/prebuilds/missing", undefined, 404)).code, "NotFound");
   assert.equal((await refused("GET", "/v1/prebuilds/missing/failure", undefined, 404)).code, "NotFound");

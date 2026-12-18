@@ -1,4 +1,10 @@
 import {
+  ListPrebuildsInputSchema,
+  ListPrebuildsResultSchema,
+  PrebuildListQuerySchema,
+  TenantApiProtocol as PrebuildTenantApiProtocol,
+} from "@tumpel/prebuild-schemas";
+import {
   ApplyConfigInputSchema,
   ApplyConfigResultSchema,
   ArbiterCreateSchema,
@@ -111,8 +117,6 @@ import {
   ListPersonasResultSchema,
   ListPinsInputSchema,
   ListPinsResultSchema,
-  ListPrebuildsInputSchema,
-  ListPrebuildsResultSchema,
   ListPushSubscriptionsInputSchema,
   ListPushSubscriptionsResultSchema,
   ListSecretSetsInputSchema,
@@ -257,6 +261,12 @@ const SessionFilterInput = SessionFilterSchema.extend({
   title: z.string().min(1).max(128).optional(),
 });
 const ListSessionsInput = ListSessionsInputSchema.extend({ filter: SessionFilterInput });
+const prebuildAfter = PrebuildListQuerySchema.shape.after
+  .unwrap()
+  .regex(/^\d{1,15}:[\s\S]{1,64}$/, "use the nextCursor from the previous page")
+  .optional();
+export const PagedPrebuildListQuerySchema = PrebuildListQuerySchema.extend({ after: prebuildAfter });
+const ListPrebuildsInput = ListPrebuildsInputSchema.extend({ after: prebuildAfter });
 const ReadPersonaSecretKeysInputSchema = GetPersonaInputSchema.pick({ tenantId: true, personaId: true });
 const ReadSecretSetKeysInputSchema = ReadPersonaSecretKeysInputSchema.pick({ tenantId: true }).extend({
   secretSetIds: StoredPersonaSchema.shape.secretSetIds,
@@ -504,7 +514,7 @@ export const TENANT_OPERATIONS = {
   submitClaudeSetupCode: { input: SubmitClaudeSetupCodeInputSchema, result: SubmitClaudeSetupCodeResultSchema },
   writeClaudeSetupToken: { input: WriteClaudeSetupTokenInputSchema, result: WriteClaudeSetupTokenResultSchema },
   prepareClaudeSetup: { input: PrepareClaudeSetupInputSchema, result: PrepareClaudeSetupResultSchema },
-  listPrebuilds: { input: ListPrebuildsInputSchema, result: ListPrebuildsResultSchema },
+  listPrebuilds: { input: ListPrebuildsInput, result: ListPrebuildsResultSchema },
   listLatestPrebuilds: { input: ListLatestPrebuildsInputSchema, result: ListLatestPrebuildsResultSchema },
   getPrebuild: { input: GetPrebuildInputSchema, result: GetPrebuildResultSchema },
   heldPrebuild: { input: HeldPrebuildInputSchema, result: HeldPrebuildResultSchema },
@@ -611,6 +621,9 @@ const EnvelopeSchema = z.object({ tenantApiVersion: z.int(), operation: z.string
 
 const known = (operation: string): operation is TenantOperation => Object.hasOwn(TENANT_OPERATIONS, operation);
 
+const protocolOf = (operation: string): { Oldest: number; Version: number } =>
+  operation === "listPrebuilds" ? PrebuildTenantApiProtocol : TenantApiProtocol;
+
 const invalid = (operation: string, error: z.ZodError): TenantRefusal => ({
   refusal: "TenantRequestInvalid",
   operation,
@@ -632,13 +645,14 @@ export const serveTenantRequest = async (
   const envelope = EnvelopeSchema.safeParse(request);
   if (!envelope.success) return invalid("unknown", envelope.error);
   const { tenantApiVersion, operation, input } = envelope.data;
-  const stale = tenantApiVersion > TenantApiProtocol.Version || !known(operation);
+  const protocol = protocolOf(operation);
+  const stale = tenantApiVersion > protocol.Version || !known(operation);
   if (stale) setTimeout(reset, 0);
-  if (tenantApiVersion < TenantApiProtocol.Oldest || tenantApiVersion > TenantApiProtocol.Version) {
+  if (tenantApiVersion < protocol.Oldest || tenantApiVersion > protocol.Version) {
     return {
       refusal: "TenantApiVersionUnsupported",
-      oldestTenantApiVersion: TenantApiProtocol.Oldest,
-      tenantApiVersion: TenantApiProtocol.Version,
+      oldestTenantApiVersion: protocol.Oldest,
+      tenantApiVersion: protocol.Version,
     };
   }
   if (!known(operation)) return { refusal: "TenantOperationUnknown", operation };
@@ -654,7 +668,7 @@ const refused = (tenantId: string, operation: string, refusal: TenantRefusal): E
   if (refusal.refusal === "TenantOperationUnknown")
     return new TenantSkew(`tenant ${tenantId} runs older code that does not know ${operation}`);
   return new TenantSkew(
-    `tenant ${tenantId} serves Tenant API ${refusal.oldestTenantApiVersion} to ${refusal.tenantApiVersion} and this Worker sends ${TenantApiProtocol.Version}`,
+    `tenant ${tenantId} serves Tenant API ${refusal.oldestTenantApiVersion} to ${refusal.tenantApiVersion} and this Worker sends ${protocolOf(operation).Version}`,
   );
 };
 
@@ -662,7 +676,7 @@ export const tenantApi = (namespace: { getByName(name: string): TenantStub }, te
   call: async <O extends TenantOperation>(operation: O, input: TenantInput<O>): Promise<TenantResult<O>> => {
     const response = await namespace
       .getByName(tenantId)
-      .handle({ tenantApiVersion: TenantApiProtocol.Version, operation, input });
+      .handle({ tenantApiVersion: protocolOf(operation).Version, operation, input });
     if ("refusal" in response) throw refused(tenantId, operation, TenantRefusalSchema.parse(response));
     const result = TENANT_OPERATIONS[operation].result.safeParse(response.result);
     if (!result.success) {

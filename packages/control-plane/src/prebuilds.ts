@@ -1,5 +1,5 @@
+import type { PrebuildPageSchema } from "@tumpel/prebuild-schemas";
 import {
-  PrebuildListQuerySchema,
   PrebuildPathSchema,
   type PrebuildPreviewRequestSchema,
   type PrebuildPreviewSchema,
@@ -12,7 +12,7 @@ import { type GitHubRepository, githubRepository, notARepository, repositoryUrl 
 import { GUEST_TOOLCHAINS } from "./guest-toolchains.ts";
 import { HARNESS_CATALOG, type HarnessCatalogEntry, pinnedEntry } from "./harness-catalog";
 import { listHostRecords, type Outcome } from "./hosts";
-import { issues, json, parseBody, problem, type Refused } from "./http";
+import { issues, json, parseBody, problem, queryOf, type Refused } from "./http";
 import { newId } from "./id.ts";
 import type { Caller } from "./identity";
 import type { Env } from "./index";
@@ -28,7 +28,7 @@ import { SHIPPED_TEMPLATES } from "./prebuild-templates.ts";
 import { type ReleaseBaseImage, readRelease, releaseUnreadable, rootfsKey } from "./releases";
 import { placed } from "./sessions";
 import { TEMPLATE_PATH } from "./template-pull-request.ts";
-import { tenantApi } from "./tenant-api.ts";
+import { PagedPrebuildListQuerySchema, tenantApi } from "./tenant-api.ts";
 import type { Prebuild, PrebuildFailure } from "./tenant-prebuilds";
 import { PREBUILD_ARCHITECTURE } from "./tenant-sessions";
 import { toolchainFindings } from "./toolchain-files.ts";
@@ -288,15 +288,16 @@ const repositoryUnreadable = (detail: string): Refused =>
 export const listPrebuilds = async (
   env: Env,
   caller: Caller,
-  repository: string | undefined,
-): Promise<Outcome<Prebuild[]>> => {
-  const list = async (url: string | null) =>
-    (await tenantApi(env.TENANT, caller.tenantId).call("listPrebuilds", { tenantId: caller.tenantId, repository: url }))
-      .prebuilds;
-  if (repository === undefined) return ok(await list(null));
-  const target = githubRepository(repository);
-  if (target === null) return notGitHub(repository);
-  return ok(await list(repositoryUrl(target)));
+  { repository, ...query }: z.infer<typeof PagedPrebuildListQuerySchema>,
+): Promise<Outcome<z.infer<typeof PrebuildPageSchema>>> => {
+  const target = repository === undefined ? null : githubRepository(repository);
+  if (repository !== undefined && target === null) return notGitHub(repository);
+  const { prebuilds, nextCursor } = await tenantApi(env.TENANT, caller.tenantId).call("listPrebuilds", {
+    ...query,
+    tenantId: caller.tenantId,
+    repository: target === null ? null : repositoryUrl(target),
+  });
+  return ok({ items: prebuilds, nextCursor });
 };
 
 export const listLatestPrebuilds = async (env: Env, caller: Caller): Promise<Prebuild[]> =>
@@ -357,16 +358,16 @@ export const handlePrebuilds = async (
     return answer(await startPrebuild(env, caller, body.value, url.origin, Date.now()));
   }
   if (collection) {
-    const query = PrebuildListQuerySchema.safeParse(Object.fromEntries(url.searchParams));
+    const query = PagedPrebuildListQuerySchema.safeParse(queryOf(url, ["limit"]));
     if (!query.success) {
       return problem(400, {
         code: "InvalidRequest",
         title: "Invalid query",
         detail: `prebuilds.list refused the query: ${issues(query.error)}`,
-        fix: "Name the repository, such as ?repository=https://github.com/acme/app.git",
+        fix: "Use a limit from 1 to 100 and pass the previous page's nextCursor as after, or leave after out",
       });
     }
-    return answer(await listPrebuilds(env, caller, query.data.repository));
+    return answer(await listPrebuilds(env, caller, query.data));
   }
   const raw = decodeURIComponent(one?.[1] ?? "");
   const path = PrebuildPathSchema.safeParse({ prebuildId: raw });

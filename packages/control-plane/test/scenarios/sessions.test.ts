@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, type KeyObject, randomBytes } from "node:crypto";
 import { after, before, suite, test } from "node:test";
+import { PrebuildPageSchema } from "@tumpel/prebuild-schemas";
 import {
   BoxDiskLimit,
   BoxMemoryLimit,
@@ -3979,7 +3980,10 @@ test("a preview reads a supplied config's commands in run order, refuses a repos
   assert.deepEqual(preview.containerEnv, { MODE: "prebuild" });
   assert.deepEqual(preview.findings, []);
   assert.match(preview.inputDigest, /^[0-9a-f]{64}$/);
-  assert.deepEqual(await getJson(`/v1/prebuilds?repository=${repository}`, PrebuildSchema.array()), []);
+  assert.deepEqual(await getJson(`/v1/prebuilds?repository=${repository}`, PrebuildPageSchema), {
+    items: [],
+    nextCursor: null,
+  });
 });
 
 test("templates list with their versions, an unknown one lists the valid ids, and a pull request on an owner without an installation names Connect GitHub", async () => {
@@ -4018,5 +4022,8 @@ test("a start on a repository without a devcontainer.json refuses and stores no 
   const response = await postJson("/v1/prebuilds", { repository, personaId, provider: "CircleCI" }, bearer);
   assert.equal(response.status, 409, await response.clone().text());
   assert.equal(ProblemSchema.parse(await response.json()).code, "DevcontainerMissing");
-  assert.deepEqual(await getJson(`/v1/prebuilds?repository=${repository}`, PrebuildSchema.array()), []);
+  assert.deepEqual(await getJson(`/v1/prebuilds?repository=${repository}`, PrebuildPageSchema), {
+    items: [],
+    nextCursor: null,
+  });
 });
