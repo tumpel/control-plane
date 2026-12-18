@@ -141,7 +141,8 @@ const refusalMatch = (subscription: string, event: string): string =>
       AND c.tag NOT IN (SELECT value FROM json_each(${event}.payload, '$.crewTags')))))`;
 
 const nothingToWake = (subscription: string, session: string): string =>
-  `NOT EXISTS (SELECT 1 FROM turns AS t
+  `NOT EXISTS (SELECT 1 FROM turns AS q WHERE q.session_id = ${session} AND q.state IN ('Offered', 'Running'))
+  AND NOT EXISTS (SELECT 1 FROM turns AS t
     WHERE t.state IN ('Offered', 'Running') AND t.session_id != ${session}
       AND NOT EXISTS (SELECT 1 FROM subscription_crew_tags AS c WHERE c.subscription_id = ${subscription}
         AND NOT EXISTS (SELECT 1 FROM session_tags AS st WHERE st.session_id = t.session_id AND st.tag = c.tag))
@@ -393,9 +394,11 @@ export abstract class TenantSubscriptions extends TenantSessions {
         JOIN subscription_events AS se ON se.subscription_id = s.subscription_id AND se.event = 'SessionIdle'
         WHERE s.session_id = ?1 AND ${nothingToWake("s.subscription_id", "?1")}
           AND NOT EXISTS (SELECT 1 FROM subscription_idle_wake_turns AS w
-            WHERE w.subscription_id = s.subscription_id AND w.turn_id = ?2)
+            WHERE w.subscription_id = s.subscription_id
+              AND (w.turn_id = ?2 OR w.turn_id IN (SELECT turn_id FROM turn_folds WHERE head_turn_id = ?2)))
           AND NOT EXISTS (SELECT 1 FROM turns AS ft
             JOIN turn_failures AS ff ON ff.turn_id = ft.turn_id
+            JOIN subscription_turns AS st ON st.turn_id = ft.turn_id
             WHERE ft.turn_id = ?2 AND ft.state = 'Failed' AND ff.reason = 'PlanLimitReached')
           AND NOT EXISTS (SELECT 1 FROM turn_resends AS r WHERE r.session_id = ?1)`,
         event.sessionId,
@@ -655,7 +658,16 @@ export abstract class TenantSubscriptions extends TenantSessions {
 
   private commitBatch(turnId: string, batch: SavedBatch): void {
     const sql = this.ctx.storage.sql;
-    if (batch.failedTurnId !== null) sql.exec("DELETE FROM subscription_turns WHERE turn_id = ?", batch.failedTurnId);
+    if (batch.failedTurnId !== null) {
+      sql.exec(
+        `INSERT INTO subscription_idle_wake_turns (turn_id, subscription_id)
+          SELECT ?1, subscription_id FROM subscription_idle_wake_turns WHERE turn_id = ?2
+          ON CONFLICT (turn_id) DO NOTHING`,
+        turnId,
+        batch.failedTurnId,
+      );
+      sql.exec("DELETE FROM subscription_turns WHERE turn_id = ?", batch.failedTurnId);
+    }
     sql.exec("UPDATE turns SET prompt = ? WHERE turn_id = ?", batch.prompt, turnId);
     sql.exec(
       "UPDATE subscription_turns SET composed = 1, last_event_id = ? WHERE turn_id = ?",

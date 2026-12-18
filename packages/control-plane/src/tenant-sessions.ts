@@ -1315,12 +1315,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return prompt;
   }
 
-  private sessionEntered(sessionId: string, state: SessionState, now: number): void {
+  private sessionEntered(sessionId: string, state: SessionState, now: number, turnId?: string): void {
     if (state === "Idle") {
-      const latest = this.latestTurn(sessionId, null);
-      if (latest === null)
+      const settled = turnId ?? this.latestTurn(sessionId, null)?.turn_id;
+      if (settled === undefined)
         throw new Error(`session ${sessionId} went Idle with no turn, though a start always offers one`);
-      this.appendEvent({ event: "SessionIdle", sessionId, turnId: latest.turn_id }, now);
+      this.appendEvent({ event: "SessionIdle", sessionId, turnId: settled }, now);
     } else if (state === "Suspended") this.appendEvent({ event: "SessionSuspended", sessionId }, now);
     else if (state === "Stopped") this.appendEvent({ event: "SessionStopped", sessionId }, now);
     else if (state === "Failed") this.appendEvent({ event: "SessionFailed", sessionId }, now);
@@ -5728,18 +5728,20 @@ export abstract class TenantSessions extends DurableObject<Env> {
     tenantId: string,
     turn: TurnRow,
     now: number,
-    record: (ended: EndedTranscript) => string | undefined,
+    record: (ended: EndedTranscript) => { entered: SessionState; emit: boolean; resetsAt: string | undefined },
   ): Promise<void> {
     const ended = await this.endedTranscript(tenantId, turn);
     const advanced = this.ctx.storage.transactionSync(() => {
       const current = this.turnRow(turn.turn_id);
       if (current === null || !IN_FLIGHT.includes(current.state) || current.host_id !== turn.host_id) return null;
-      const resetsAt = record(ended);
+      const { entered, emit, resetsAt } = record(ended);
+      const reset = resetsAt === undefined ? null : Date.parse(resetsAt);
+      const resendScheduled =
+        reset !== null && reset > Date.now() && this.nextQueued(turn.session_id) === null && this.resends(turn.turn_id);
+      if (resendScheduled) scheduleResend(this.ctx.storage, turn.turn_id, turn.session_id, iso(reset));
+      if (emit) this.sessionEntered(turn.session_id, entered, now, turn.turn_id);
       releaseConnectorCredentials(this.ctx.storage.sql);
       const next = this.takeNextWaiting(turn.session_id, now);
-      const reset = resetsAt === undefined ? null : Date.parse(resetsAt);
-      const resendScheduled = reset !== null && reset > Date.now() && next === null && this.resends(turn.turn_id);
-      if (resendScheduled) scheduleResend(this.ctx.storage, turn.turn_id, turn.session_id, iso(reset));
       return { next, resendScheduled };
     });
     if (advanced === null) return;
@@ -5749,10 +5751,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const session = this.sessionRow(turn.session_id);
     const release = session?.state === "Idle" && session.box_retention === "Off";
     if (release) this.setSessionState(session.session_id, "Stopping", now);
-    if (next !== null) return this.startWaiting(tenantId, turn.session_id, next);
+    if (next !== null && !release) return this.startWaiting(tenantId, turn.session_id, next);
     const settled = this.sessionRow(turn.session_id);
     if (settled?.state !== "Idle" && settled?.state !== "Stopping") return;
-    await this.requestSnapshot(tenantId, settled, turn);
+    if (release) await this.stopBox(tenantId, settled, turn);
+    else await this.requestSnapshot(tenantId, settled, turn);
   }
 
   private async appendLines(
@@ -5889,10 +5892,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
         now,
         turn.session_id,
       );
-      if (entered !== before || (entered !== "Archived" && entered !== "Suspended")) {
-        this.sessionEntered(turn.session_id, entered, now);
-      }
-      return failure.reason === "PlanLimitReached" && entered === "Idle" ? resetsAt : undefined;
+      return {
+        entered,
+        emit: entered !== before || (entered !== "Archived" && entered !== "Suspended"),
+        resetsAt: failure.reason === "PlanLimitReached" && entered === "Idle" ? resetsAt : undefined,
+      };
     });
     const prebuild = this.hostPrebuild(turn.session_id);
     if (prebuild === null) return;
@@ -6162,10 +6166,17 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.setSessionState(completed.session_id, "Stopping", now);
     if (next !== null) await this.startWaiting(tenantId, request.session_id, next);
     if (this.sessionRow(session.session_id)?.state === "Stopping") {
-      const latest = this.latestTurn(session.session_id, null);
-      if (latest === null)
-        throw new Error(`session ${session.session_id} has no turn, though a start always offers one`);
-      await this.stopBox(tenantId, session, latest);
+      const [ran] = sql
+        .exec<TurnRow>(
+          `SELECT v.* FROM (${TURN_SELECT}) AS v JOIN turns AS q ON q.turn_id = v.turn_id
+          WHERE v.session_id = ? AND ${NOT_FOLDED("v")} AND NOT (v.state = 'Offered' AND v.offer_sent = 0)
+          ORDER BY q.created_at DESC, q.rowid DESC LIMIT 1`,
+          session.session_id,
+        )
+        .toArray();
+      if (ran === undefined)
+        throw new Error(`session ${session.session_id} answered snapshot ${request.snapshot_id} with no turn that ran`);
+      await this.stopBox(tenantId, session, ran);
     }
     await this.collectSnapshots(tenantId, request, now);
     return null;
@@ -6210,7 +6221,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       );
       this.appendEvent({ event: "TurnCompleted", turnId: request.turn_id, sessionId: request.session_id }, now);
       this.turnSettled({ kind: "Completed", sessionId: request.session_id, turnId: request.turn_id }, now);
-      this.sessionEntered(request.session_id, state, now);
+      this.sessionEntered(request.session_id, state, now, request.turn_id);
       releaseConnectorCredentials(sql);
       return this.takeNextWaiting(request.session_id, now);
     });

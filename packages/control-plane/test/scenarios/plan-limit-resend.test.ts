@@ -237,6 +237,55 @@ test("a plan limit with a reset at or before the failure has no pending resend",
   assert.equal(host.received("TurnOffer").length, 0);
 });
 
+test("a queued follow-up runs after a plan-limit failure without scheduling a duplicate resend", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  host.quiet();
+  const { sessionId } = await world.startSession({ prompt: "finish the five-hour task", tags: [] });
+  const first = host.takeOffer();
+  await host.claims(first);
+  const follow = await world.sendTurn(sessionId, "continue past the limit");
+  const reset = Date.now() + HOUR;
+  await planLimit(host, first, reset);
+  const queued = host.takeOffer();
+  assert.equal(queued.sessionId, sessionId);
+  assert.equal(queued.turnId, follow.turnId);
+  assert.equal(world.tenantSql().exec("SELECT 1 FROM turn_resends").toArray().length, 0);
+  assert.equal((await failure(world, first.turnId)).resendAt, undefined);
+  await host.claims(queued);
+  await host.finishes(queued);
+  assert.equal((await world.turn(follow.turnId)).state, "Completed");
+
+  await world.tick(reset - Date.now() - 1);
+  await host.beats();
+  assert.equal(await world.alarmStep(), false);
+  await world.tick(1);
+  assert.equal(await world.alarmStep(), false);
+  assert.equal(host.holds("TurnOffer"), false);
+});
+
+test("a queued follow-up runs after retention Off tears the box down on an expired plan reset", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const { sessionId } = await world.startSession({ prompt: "finish after the reset", tags: [], boxRetention: "Off" });
+  const first = host.takeOffer();
+  await host.claims(first);
+  const follow = await world.sendTurn(sessionId, "continue after the limit");
+  await planLimit(host, first, Date.now());
+  await host.answersSnapshot(sessionId);
+  assert.equal((await host.next("BoxTeardown")).boxId, first.boxId);
+  await host.dropsIdleBox(first);
+  const queued = await host.next("TurnOffer");
+  assert.equal(queued.sessionId, sessionId);
+  assert.equal(queued.turnId, follow.turnId);
+  assert.notEqual(queued.boxId, first.boxId);
+  assert.equal(queued.snapshots?.length, 1);
+  assert.equal(world.tenantSql().exec("SELECT 1 FROM turn_resends").toArray().length, 0);
+  assert.equal((await failure(world, first.turnId)).resendAt, undefined);
+});
+
 for (const [action, boxRetention] of [
   ["stop", "Auto"],
   ["stop", "Off"],
