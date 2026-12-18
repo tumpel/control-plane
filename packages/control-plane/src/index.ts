@@ -399,6 +399,8 @@ const TURN_WRITES: readonly (readonly [string, RegExp])[] = [
   ["PATCH", PERSONA_ROUTE],
   ["DELETE", PERSONA_ROUTE],
   ["POST", /^\/v1\/personas\/[^/]+\/file-patches$/],
+  ["POST", /^\/v1\/crews$/],
+  ["DELETE", /^\/v1\/crews\/[^/]+$/],
   ["POST", /^\/v1\/arbiters$/],
   ["PUT", /^\/v1\/arbiters\/[^/]+$/],
   ["DELETE", /^\/v1\/arbiters\/[^/]+$/],
