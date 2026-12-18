@@ -337,17 +337,19 @@ test("a replacement credential file survives a completion carrying the earlier r
     sql.exec("ALTER TABLE secret_values DROP COLUMN revision");
     sql.exec("ALTER TABLE credential_handover_holders DROP COLUMN member_revision");
     sql.exec("DROP TABLE change_merges");
+    sql.exec("ALTER TABLE push_subscriptions DROP COLUMN disabled_at");
     sql.exec("DROP TABLE rate_limit_wake_retries");
     sql.exec("ALTER TABLE turn_resends DROP COLUMN attempts");
     sql.exec("ALTER TABLE rate_limit_wakes DROP COLUMN attempts");
     sql.exec("DROP TABLE subscription_idle_signals");
     sql.exec("DROP TABLE subscription_idle_wake_turns");
+    sql.exec("DROP TABLE push_delivery_failures");
+    sql.exec("DROP TABLE push_deliveries");
     sql.exec("DROP INDEX sessions_updated");
     sql.exec("DROP INDEX queued_starts_updated");
     sql.exec("ALTER TABLE queued_starts DROP COLUMN updated_at");
-    sql.exec("DROP TABLE push_delivery_failures");
     sql.exec(
-      "DELETE FROM __migrations WHERE name IN ('0138_secret_set_revisions', '0139_due_send_attempts', '0140_idle_signals', '0141_change_merges', '0142_sessions_updated', '0143_queued_starts_updated', '0144_push_delivery_failures')",
+      "DELETE FROM __migrations WHERE name IN ('0138_secret_set_revisions', '0139_due_send_attempts', '0140_idle_signals', '0141_change_merges', '0142_push_delivery_retries', '0143_sessions_updated', '0144_queued_starts_updated')",
     );
     await world.restartTenant();
     await host.says({

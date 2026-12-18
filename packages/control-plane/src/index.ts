@@ -220,6 +220,7 @@ import { requestFailed } from "./problems.ts";
 import { handlePushSubscriptions } from "./push-subscriptions.ts";
 import { admitCaller, type RateLimit, rateLimited } from "./rate-limit.ts";
 import { handleRecallWebhook, isRecallWebhook } from "./recall-webhooks.ts";
+import { RecoveryRequestSchema } from "./recovery.ts";
 import { noticeRelease } from "./release-notices.ts";
 import { readRelease } from "./releases";
 import { handleRulings } from "./rulings.ts";
@@ -273,6 +274,7 @@ export interface Env extends SignerEnv {
   SESSION_ARCHIVE_QUEUE: string;
   TUMPEL_SETTINGS: unknown;
   TUMPEL_LIMITS: unknown;
+  TUMPEL_RECOVERY?: unknown;
   TENANT_READ_RATE: RateLimit;
   TENANT_WRITE_RATE: RateLimit;
   WEBHOOK_RATE: RateLimit;
@@ -2051,9 +2053,53 @@ const wellKnown = (pathname: string): ((origin: string) => unknown) | null => {
   return null;
 };
 
+const handleRecovery = async (request: Request, _url: URL, env: Env): Promise<Response> => {
+  const caller = await deviceCaller(request, env);
+  if (caller instanceof Response) return caller;
+  const parsed = await parseBody(request, RecoveryRequestSchema, "ops.recovery");
+  if (!parsed.ok) return parsed.response;
+  if (parsed.value.tenantId !== caller.tenantId) {
+    return problem(403, {
+      code: "Forbidden",
+      title: "Not your tenant",
+      detail: `ops.recovery runs on the caller's own tenant, and ${parsed.value.tenantId} is not it`,
+      fix: "Call POST /ops/recovery with your own tenant id",
+    });
+  }
+  const refused = ownerRequired(caller, "ops.recovery");
+  if (refused !== null) return refused;
+  const tenant = env.TENANT.getByName(parsed.value.tenantId);
+  switch (parsed.value.mode) {
+    case "Preflight":
+      return json(await tenant.recoveryPreflight(parsed.value.at));
+    case "Run": {
+      const outcome = await tenant.recoveryStart(parsed.value.at, parsed.value.fault);
+      if (!outcome.ok) {
+        return problem(409, {
+          code: "Conflict",
+          title: "The recovery run was refused",
+          detail: outcome.refusal,
+          fix: "Choose a time inside the tenant's point-in-time recovery window",
+        });
+      }
+      return json({ started: outcome.started });
+    }
+    case "Status":
+      return json({ status: await tenant.recoveryStatus() });
+    case "RollForward":
+      return json({ started: await tenant.recoveryRollForward(parsed.value.runId) });
+    case "RehearsalSeed":
+      return json(await tenant.recoveryRehearsalSeed(parsed.value.rows));
+    case "RehearsalDrop":
+      await tenant.recoveryRehearsalDrop();
+      return json({ dropped: true });
+  }
+};
+
 type Route = (request: Request, url: URL, env: Env) => Promise<Response>;
 
 const ROUTES: Record<string, Route> = {
+  "POST /ops/recovery": handleRecovery,
   [`POST ${SIGN_UP_PATH}`]: handleSignUp,
   "GET /v1/whoami": (request, _url, env) => handleWhoami(request, env),
   "GET /v1/whoami/tenants": (request, _url, env) => handleListTenants(request, env),

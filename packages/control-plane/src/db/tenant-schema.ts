@@ -519,14 +519,38 @@ export const prebuilds = sqliteTable(
   ],
 );
 
-export const pushDeliveryFailures = sqliteTable("push_delivery_failures", {
-  pushSubscriptionId: text("push_subscription_id")
-    .primaryKey()
-    .references((): AnySQLiteColumn => pushSubscriptions.pushSubscriptionId, { onDelete: "cascade" }),
-  eventId: integer("event_id").notNull(),
-  detail: text("detail").notNull(),
-  failedAt: integer("failed_at").notNull(),
-});
+export const pushDeliveries = sqliteTable(
+  "push_deliveries",
+  {
+    eventId: integer("event_id").notNull(),
+    pushSubscriptionId: text("push_subscription_id")
+      .notNull()
+      .references((): AnySQLiteColumn => pushSubscriptions.pushSubscriptionId, { onDelete: "cascade" }),
+    principalId: text("principal_id").notNull(),
+    repository: text("repository").notNull(),
+    payload: text("payload").notNull(),
+    eventCreatedAt: integer("event_created_at").notNull(),
+    attempts: integer("attempts").notNull().default(sql`0`),
+    dueAt: integer("due_at").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.eventId, table.pushSubscriptionId] }),
+    index("push_deliveries_due").on(table.dueAt),
+  ],
+);
+
+export const pushDeliveryFailures = sqliteTable(
+  "push_delivery_failures",
+  {
+    pushSubscriptionId: text("push_subscription_id")
+      .notNull()
+      .references((): AnySQLiteColumn => pushSubscriptions.pushSubscriptionId, { onDelete: "cascade" }),
+    eventId: integer("event_id").notNull(),
+    detail: text("detail").notNull(),
+    failedAt: integer("failed_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.pushSubscriptionId, table.eventId] })],
+);
 
 export const pushSubscriptionEvents = sqliteTable(
   "push_subscription_events",
@@ -548,6 +572,7 @@ export const pushSubscriptions = sqliteTable(
     p256dh: text("p256dh").notNull(),
     authSealed: text("auth_sealed").notNull(),
     createdAt: integer("created_at").notNull(),
+    disabledAt: integer("disabled_at"),
   },
   (table) => [
     index("push_subscriptions_principal").on(table.principalId, table.createdAt, table.pushSubscriptionId),

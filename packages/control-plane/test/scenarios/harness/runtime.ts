@@ -1,7 +1,10 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { readdirSync, readFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { mock } from "node:test";
+import { newId } from "../../../src/id.ts";
 
 type Row = Record<string, unknown>;
 
@@ -153,15 +156,61 @@ export class SqlStorage {
   }
 }
 
+export class AbortError extends Error {}
+
 export class Storage {
-  readonly sql: SqlStorage;
-  private readonly values: Map<string, unknown>;
+  sql: SqlStorage;
+  private values: Map<string, unknown>;
   alarmAt: number | null;
+  private bookmarkDir: string | null = null;
+  private readonly bookmarks = new Map<string, { file: string; kv: [string, unknown][] }>();
+  private readonly pitrTimes = new Map<string, string>();
+  private pendingRestore: string | null = null;
 
   constructor(db: DatabaseSync = new DatabaseSync(":memory:")) {
     this.sql = new SqlStorage(db);
     this.values = new Map();
     this.alarmAt = null;
+  }
+
+  private dir(): string {
+    this.bookmarkDir ??= mkdtempSync(join(tmpdir(), "do-storage-"));
+    return this.bookmarkDir;
+  }
+
+  async getCurrentBookmark(): Promise<string> {
+    const id = `bookmark-${newId()}`;
+    const file = join(this.dir(), `${id}.db`);
+    this.sql.db.exec(`VACUUM INTO '${file}'`);
+    this.bookmarks.set(id, { file, kv: [...this.values.entries()] });
+    return id;
+  }
+
+  async notePitrTime(at: string): Promise<void> {
+    this.pitrTimes.set(new Date(at).toISOString(), await this.getCurrentBookmark());
+  }
+
+  async getBookmarkForTime(timestamp: Date): Promise<string> {
+    const bookmark = this.pitrTimes.get(timestamp.toISOString());
+    if (bookmark === undefined) throw new Error(`no bookmark at ${timestamp.toISOString()}`);
+    return bookmark;
+  }
+
+  async onNextSessionRestoreBookmark(bookmark: string): Promise<string> {
+    this.pendingRestore = bookmark;
+    return this.getCurrentBookmark();
+  }
+
+  applyScheduledRestore(): void {
+    const pending = this.pendingRestore;
+    if (pending === null) return;
+    this.pendingRestore = null;
+    const saved = this.bookmarks.get(pending);
+    if (saved === undefined) throw new Error(`restore bookmark ${pending} is unknown`);
+    const file = join(this.dir(), `session-${newId()}.db`);
+    copyFileSync(saved.file, file);
+    this.sql = new SqlStorage(new DatabaseSync(file));
+    this.values = new Map(saved.kv.map(([key, value]) => [key, structuredClone(value)]));
   }
 
   async getAlarm(): Promise<number | null> {
@@ -215,6 +264,10 @@ export class Storage {
 
   async deleteAll(): Promise<void> {
     this.values.clear();
+  }
+
+  async list<T>(): Promise<Map<string, T>> {
+    return new Map([...this.values.entries()].map(([key, value]) => [key, structuredClone(value) as T]));
   }
 }
 
@@ -422,6 +475,7 @@ export class DurableObjectState {
   readonly storage: Storage;
   readonly id: { name: string; toString(): string };
   object: object | null = null;
+  onAbort: (() => void) | null = null;
   private readonly pending: Promise<unknown>[] = [];
   private readonly sockets: ServerSocket[] = [];
   private blocking: Promise<unknown> = Promise.resolve();
@@ -438,6 +492,9 @@ export class DurableObjectState {
       () => undefined,
       () => undefined,
     );
+    void running.catch((error: unknown) => {
+      if (error instanceof AbortError) this.onAbort?.();
+    });
     return running;
   }
 
@@ -454,7 +511,7 @@ export class DurableObjectState {
   }
 
   abort(reason: string): never {
-    throw new Error(`the Durable Object ${this.id.name} aborted: ${reason}`);
+    throw new AbortError(`the Durable Object ${this.id.name} aborted: ${reason}`);
   }
 
   acceptWebSocket(socket: ServerSocket): void {
@@ -482,7 +539,12 @@ export class DurableObjectState {
   }
 
   async settle(): Promise<void> {
-    while (this.pending.length > 0) await this.pending.shift();
+    while (this.pending.length > 0) {
+      await this.pending.shift()?.catch((error: unknown) => {
+        if (error instanceof AbortError) return;
+        throw error;
+      });
+    }
   }
 }
 
@@ -569,6 +631,10 @@ export class Namespace<T extends object> {
   }
 
   private born(name: string, ctx: DurableObjectState): { object: T; ctx: DurableObjectState } {
+    ctx.onAbort = () => {
+      ctx.storage.applyScheduledRestore();
+      this.born(name, new DurableObjectState(name, ctx.storage));
+    };
     const created = { object: this.create(ctx), ctx };
     ctx.object = created.object;
     this.instances.set(name, created);
@@ -780,8 +846,13 @@ export class R2Bucket {
   private hold: { key: string; reached: () => void; released: Promise<void> } | null = null;
   failure: { operation: StoreOperation; prefix: string } | null = null;
 
-  async put(key: string, value: string | ArrayBuffer | Uint8Array): Promise<R2Object> {
+  async put(
+    key: string,
+    value: string | ArrayBuffer | Uint8Array,
+    options?: { onlyIf?: { etagDoesNotMatch?: string } },
+  ): Promise<R2Object | null> {
     this.fails("put", key);
+    if (options?.onlyIf?.etagDoesNotMatch === "*" && this.objects.has(key)) return null;
     const body = typeof value === "string" ? new TextEncoder().encode(value) : new Uint8Array(value);
     const stored = { body, uploaded: new Date(Date.now()), etag: createHash("md5").update(body).digest("hex") };
     if (!this.objects.has(key)) this.keys.splice(firstAtOrAbove(this.keys, key), 0, key);

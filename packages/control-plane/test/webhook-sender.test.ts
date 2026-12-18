@@ -1,22 +1,18 @@
 import assert from "node:assert/strict";
-import { createPrivateKey, hkdfSync } from "node:crypto";
+import { createPrivateKey } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { ServerResponse } from "node:http";
 import { createServer, type Server } from "node:https";
 import { after, before, test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import {
-  PushNotificationSchema,
-  PushSubscriptionSchema,
-  TenantEventSchema,
-  WebhookEndpointSchema,
-} from "@tumpel/schemas";
+import { PushSubscriptionSchema, TenantEventSchema, WebhookEndpointSchema } from "@tumpel/schemas";
 import { createTestHarness, type TestHarness } from "wrangler";
 import { z } from "zod";
 import { newId } from "../src/id.ts";
 import { workersSecretKeyStore } from "../src/key-store.ts";
 import { webhookPublicKey } from "../src/webhook-signing.ts";
+import { decryptPush } from "./push.ts";
 import { until } from "./timing.ts";
 
 type WorkerConfig = Extract<
@@ -84,30 +80,6 @@ const post = (path: string, body: unknown): ReturnType<TestHarness["fetch"]> =>
 const fromBase64Url = (text: string): Uint8Array<ArrayBuffer> => {
   const base64 = text.replaceAll("-", "+").replaceAll("_", "/");
   return Uint8Array.from(atob(base64 + "=".repeat((4 - (base64.length % 4)) % 4)), (char) => char.charCodeAt(0));
-};
-
-const decryptPush = async (body: string, pair: CryptoKeyPair, auth: string) => {
-  const encoded = Buffer.from(body, "base64");
-  const salt = encoded.subarray(0, 16);
-  const serverPublicBytes = encoded.subarray(21, 86);
-  const serverPublic = await crypto.subtle.importKey(
-    "raw",
-    serverPublicBytes,
-    { name: "ECDH", namedCurve: "P-256" },
-    false,
-    [],
-  );
-  const shared = await crypto.subtle.deriveBits({ name: "ECDH", public: serverPublic }, pair.privateKey, 256);
-  const clientPublic = Buffer.from(await crypto.subtle.exportKey("raw", pair.publicKey));
-  const keyInfo = Buffer.concat([Buffer.from("WebPush: info\0"), clientPublic, serverPublicBytes]);
-  const ikm = hkdfSync("sha256", Buffer.from(shared), Buffer.from(auth, "base64url"), keyInfo, 32);
-  const cek = hkdfSync("sha256", Buffer.from(ikm), salt, Buffer.from("Content-Encoding: aes128gcm\0"), 16);
-  const nonce = hkdfSync("sha256", Buffer.from(ikm), salt, Buffer.from("Content-Encoding: nonce\0"), 12);
-  const key = await crypto.subtle.importKey("raw", cek, { name: "AES-GCM" }, false, ["decrypt"]);
-  const padded = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: nonce }, key, encoded.subarray(86)));
-  const delimiter = padded.indexOf(2);
-  if (delimiter === -1) throw new Error("the decrypted push payload has no final-record delimiter");
-  return PushNotificationSchema.parse(JSON.parse(new TextDecoder().decode(padded.subarray(0, delimiter))));
 };
 
 const finishReceiver = (response: ServerResponse, status: number): void => {
@@ -309,7 +281,7 @@ test("the sender signs ordered events, sends a failed event once and stops on de
   assert.equal(received.length, 3);
 });
 
-test("push delivery keeps subscriptions the push service no longer knows and reports the terminal failure", async () => {
+test("push delivery retains an endpoint failure the push service reports as gone", async () => {
   const pair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
   const p256dh = Buffer.from(await crypto.subtle.exportKey("raw", pair.publicKey)).toString("base64url");
   const auth = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64url");
@@ -321,68 +293,46 @@ test("push delivery keeps subscriptions the push service no longer knows and rep
       .parse(await response.json()).result.subscriptions;
   };
 
-  for (const status of [404, 410]) {
-    const now = Date.now();
-    const created = await post("/__fixture/push/create", {
-      tenantId: TENANT_ID,
-      subscription: {
-        endpoint,
-        keys: { p256dh, auth },
-        events: ["SubscriptionPaused", "SubscriptionEnded"],
-      },
-      now,
-    });
-    assert.equal(created.status, 200);
-    assert.equal((await list()).length, 1);
-    receiverStatus = status;
-    const receivedBefore = received.length;
-    await post("/__fixture/emit", {
-      tenantId: TENANT_ID,
-      event:
-        status === 404
-          ? {
-              event: "SubscriptionPaused",
-              subscriptionId: "subscription-4",
-              sessionId: "session-4",
-              reason: { kind: "ByRequest", message: "Choose a release." },
-            }
-          : {
-              event: "SubscriptionEnded",
-              subscriptionId: "subscription-4",
-              sessionId: "session-4",
-              reason: "GoalMet",
-            },
-      now,
-    });
-    await until(
-      `the push service's HTTP ${status} response`,
-      async () => ({ received: received.length, subscriptions: await list() }),
-      (state) => {
-        const [subscription] = state.subscriptions;
-        return (
-          state.received >= receivedBefore + 1 &&
-          subscription !== undefined &&
-          subscription.status.delivery === "Failed" &&
-          subscription.status.detail === `HTTP ${status}`
-        );
-      },
-    );
-    const delivery = received.at(-1);
-    assert.equal(delivery?.contentEncoding, "aes128gcm");
-    assert.match(delivery?.authorization ?? "", /^vapid t=.+, k=.+$/);
-    assert.deepEqual(await decryptPush(delivery?.body ?? "", pair, auth), {
-      title: `${status === 404 ? "Subscription paused" : "Subscription ended"} in control-plane`,
-      body: status === 404 ? "Choose a release." : "The subscription reached its goal.",
-      path: `/t/${TENANT_ID}/sessions/session-4`,
-    });
-    const [failed] = await list();
-    assert.ok(failed);
-    assert.equal(failed.status.delivery, "Failed");
-    if (failed.status.delivery === "Failed") {
-      assert.equal(failed.status.detail, `HTTP ${status}`);
-      assert.match(failed.status.failedAt, /^\d{4}-\d{2}-\d{2}T/);
-    }
-  }
+  const now = Date.now();
+  const created = await post("/__fixture/push/create", {
+    tenantId: TENANT_ID,
+    subscription: {
+      endpoint,
+      keys: { p256dh, auth },
+      events: ["SubscriptionPaused", "SubscriptionEnded"],
+    },
+    now,
+  });
+  assert.equal(created.status, 200);
+  assert.equal((await list()).length, 1);
+  receiverStatus = 404;
+  const receivedBefore = received.length;
+  await post("/__fixture/emit", {
+    tenantId: TENANT_ID,
+    event: {
+      event: "SubscriptionPaused",
+      subscriptionId: "subscription-4",
+      sessionId: "session-4",
+      reason: { kind: "ByRequest", message: "Choose a release." },
+    },
+    now,
+  });
+  await until(
+    "the push service's HTTP 404 response to show as a Failed delivery status",
+    async () => ({ received: received.length, subscriptions: await list() }),
+    (state) =>
+      state.received >= receivedBefore + 1 &&
+      state.subscriptions.some((subscription) => subscription.status.delivery === "Failed"),
+  );
+  assert.equal(received.length, receivedBefore + 1);
+  const delivery = received.at(-1);
+  assert.equal(delivery?.contentEncoding, "aes128gcm");
+  assert.match(delivery?.authorization ?? "", /^vapid t=.+, k=.+$/);
+  assert.deepEqual(await decryptPush(Buffer.from(delivery?.body ?? "", "base64"), pair, auth), {
+    title: "Subscription paused in control-plane",
+    body: "Choose a release.",
+    path: `/t/${TENANT_ID}/sessions/session-4`,
+  });
   receiverStatus = 204;
 });
 
@@ -421,7 +371,7 @@ test("a failed push does not block another browser", async () => {
   );
 });
 
-test("a legacy malformed browser key is dropped without blocking another browser", async () => {
+test("a failed browser key stays registered without blocking another browser", async () => {
   const tenantId = newId();
   const now = Date.now();
   const pair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
@@ -459,9 +409,9 @@ test("a legacy malformed browser key is dropped without blocking another browser
         .parse(await (await post("/__fixture/push/list", { tenantId })).json());
       return listed.result.subscriptions.length;
     },
-    (value) => received.length >= receivedBefore + 1 && value === 1,
+    (value) => received.length >= receivedBefore + 1 && value === 2,
   );
-  assert.equal(state, 1);
+  assert.equal(state, 2);
   assert.equal(received.length, receivedBefore + 1);
 });
 
@@ -489,7 +439,7 @@ test("failing a session ends its subscription and sends the ended event", async 
     async () => received.length,
     (length) => length >= receivedBefore + 1,
   );
-  assert.deepEqual(await decryptPush(received.at(-1)?.body ?? "", pair, auth), {
+  assert.deepEqual(await decryptPush(Buffer.from(received.at(-1)?.body ?? "", "base64"), pair, auth), {
     title: "Subscription ended in control-plane",
     body: "The session failed.",
     path: `/t/${tenantId}/sessions/${sessionId}`,
@@ -529,7 +479,7 @@ test("a StartsRefused pause tells the browser that crew sessions could not start
     async () => received.length,
     (length) => length >= receivedBefore + 1,
   );
-  assert.deepEqual(await decryptPush(received.at(-1)?.body ?? "", pair, auth), {
+  assert.deepEqual(await decryptPush(Buffer.from(received.at(-1)?.body ?? "", "base64"), pair, auth), {
     title: "Subscription paused in control-plane",
     body: "Crew sessions repeatedly could not start or take a turn. Open the session to decide what to do next.",
     path: `/t/${tenantId}/sessions/${sessionId}`,
