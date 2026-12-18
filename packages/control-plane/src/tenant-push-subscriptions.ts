@@ -5,7 +5,7 @@ import {
   PushSubscriptionSchema,
   TenantEventSchema,
 } from "@tumpel/schemas";
-import { and, eq, lte } from "drizzle-orm";
+import { and, eq, isNull, lte } from "drizzle-orm";
 import { v5 as uuidV5 } from "uuid";
 import type { z } from "zod";
 import { errorOf, retryableStatus } from "./backoff.ts";
@@ -282,7 +282,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
       })
       .from(pushDeliveries)
       .innerJoin(pushSubscriptions, eq(pushSubscriptions.pushSubscriptionId, pushDeliveries.pushSubscriptionId))
-      .where(lte(pushDeliveries.dueAt, now))
+      .where(and(lte(pushDeliveries.dueAt, now), isNull(pushSubscriptions.disabledAt)))
       .orderBy(pushDeliveries.eventId, pushDeliveries.pushSubscriptionId)
       .limit(PUSH_ALARM_BATCH)
       .all();
@@ -496,7 +496,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
     const db = durableDb(this.ctx.storage, tenantSchema);
     const failed = this.ctx.storage.transactionSync(() => {
       const current = db
-        .select({ pushSubscriptionId: pushSubscriptions.pushSubscriptionId })
+        .select({ pushSubscriptionId: pushSubscriptions.pushSubscriptionId, disabledAt: pushSubscriptions.disabledAt })
         .from(pushSubscriptions)
         .where(registrationMatches(row))
         .get();
@@ -510,18 +510,20 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
         .returning({ eventId: pushDeliveries.eventId })
         .all();
       if (deleted.length === 0) return false;
-      db.insert(pushDeliveryFailures)
-        .values({
-          pushSubscriptionId: row.pushSubscriptionId,
-          eventId: row.eventId,
-          detail: bounded,
-          failedAt,
-        })
-        .onConflictDoUpdate({
-          target: [pushDeliveryFailures.pushSubscriptionId, pushDeliveryFailures.eventId],
-          set: { detail: bounded, failedAt },
-        })
-        .run();
+      if (current.disabledAt === null) {
+        db.insert(pushDeliveryFailures)
+          .values({
+            pushSubscriptionId: row.pushSubscriptionId,
+            eventId: row.eventId,
+            detail: bounded,
+            failedAt,
+          })
+          .onConflictDoUpdate({
+            target: [pushDeliveryFailures.pushSubscriptionId, pushDeliveryFailures.eventId],
+            set: { detail: bounded, failedAt },
+          })
+          .run();
+      }
       if (disable) db.update(pushSubscriptions).set({ disabledAt: failedAt }).where(registrationMatches(row)).run();
       return true;
     });
