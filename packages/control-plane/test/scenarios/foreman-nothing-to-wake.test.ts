@@ -87,6 +87,49 @@ test("the idle wake stops when its own turn ends idle", async (t) => {
   assert.equal((await world.session(foreman.session.sessionId)).state, "Idle");
 });
 
+test("an idle-wake retry folded into another turn does not wake the foreman again", async (t) => {
+  const { world, host, foreman } = await foremanIdle(t);
+  await world.subscribe(foreman.session, {
+    prompt: "Continue the work",
+    goal: "Land the work",
+    events: ["SessionIdle"],
+    crewTags: ["crew:x"],
+  });
+  await host.finishes(foreman.offer);
+  await world.settle();
+  const wake = host.takeOffer();
+  assert.equal(wake.sessionId, foreman.session.sessionId);
+  assert.match(wake.prompt, /"event":"SessionIdle"/);
+  const follow = await world.sendTurn(foreman.session.sessionId, "also review the plan");
+  await host.says({
+    type: "TurnFailed",
+    turnId: wake.turnId,
+    reason: "HarnessReportedError",
+    detail: "the harness exited without a result",
+    failedAt: new Date().toISOString(),
+  });
+  const head = host.takeOffer();
+  assert.equal(head.sessionId, foreman.session.sessionId);
+  assert.equal(head.turnId, follow.turnId);
+  const [retry] = world.tenantSql().exec<{ turn_id: string }>("SELECT turn_id FROM subscription_turns").toArray();
+  assert.ok(retry !== undefined);
+  const markers = world
+    .tenantSql()
+    .exec<{ turn_id: string }>("SELECT turn_id FROM subscription_idle_wake_turns")
+    .toArray()
+    .map((row) => row.turn_id);
+  assert.ok(markers.includes(retry.turn_id), `the retry ${retry.turn_id} carries the idle-wake marker`);
+  const folded = await world.turn(retry.turn_id);
+  assert.equal(folded.state, "Failed");
+  assert.equal(folded.reason, "Cancelled");
+
+  await host.claims(head);
+  await host.finishes(head);
+  await world.settle();
+  assert.equal(host.holds("TurnOffer"), false);
+  assert.equal((await world.session(foreman.session.sessionId)).state, "Idle");
+});
+
 test("a crew session with its own active subscription does not suppress the wake", async (t) => {
   const { world, host, personaId, foreman } = await foremanIdle(t);
   await world.subscribe(foreman.session, {

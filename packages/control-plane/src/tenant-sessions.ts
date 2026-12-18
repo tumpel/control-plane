@@ -5751,9 +5751,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const session = this.sessionRow(turn.session_id);
     const release = session?.state === "Idle" && session.box_retention === "Off";
     if (release) this.setSessionState(session.session_id, "Stopping", now);
-    if (next !== null) return this.startWaiting(tenantId, turn.session_id, next);
     const settled = this.sessionRow(turn.session_id);
     if (settled?.state !== "Idle" && settled?.state !== "Stopping") return;
+    if (next !== null && !release) return this.startWaiting(tenantId, turn.session_id, next);
     await this.requestSnapshot(tenantId, settled, turn);
   }
 
