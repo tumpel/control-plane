@@ -5728,6 +5728,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     tenantId: string,
     turn: TurnRow,
     now: number,
+    recordFailure: (ended: EndedTranscript) => void,
     record: (ended: EndedTranscript) => void,
     resetsAt?: string,
   ): Promise<void> {
@@ -5738,6 +5739,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const reset = resetsAt === undefined ? null : Date.parse(resetsAt);
       const resendScheduled =
         reset !== null && reset > Date.now() && this.nextQueued(turn.session_id) === null && this.resends(turn.turn_id);
+      recordFailure(ended);
       if (resendScheduled) scheduleResend(this.ctx.storage, turn.turn_id, turn.session_id, iso(reset));
       record(ended);
       releaseConnectorCredentials(this.ctx.storage.sql);
@@ -5886,6 +5888,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
           now,
           failure.advancesStreak,
         );
+      },
+      (ended) => {
         if (reason === "Cancelled" && turn.state === "Running")
           sql.exec("INSERT INTO turn_cancels (turn_id) VALUES (?)", turnId);
         const before = this.sessionRow(turn.session_id)?.state;
