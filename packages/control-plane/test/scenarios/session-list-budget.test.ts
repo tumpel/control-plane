@@ -201,7 +201,11 @@ test("a session list page returns one row a session and reads no stored object a
 
   const unknown = await world.fetch(world.owner, "GET", "/v1/sessions?limit=50&after=no-such-session");
   assert.equal(unknown.status, 400);
-  assert.match(z.object({ detail: z.string() }).parse(await unknown.json()).detail, /^after names no-such-session/);
+  assert.match(
+    z.object({ detail: z.string() }).parse(await unknown.json()).detail,
+    /^sessions\.list refused the query: after: .*must match pattern/,
+    "the pinned schema refuses a bare session ID instead of a <key>:<sessionId> cursor",
+  );
 
   host.report({ memoryHeldMib: 1_000_000 });
   await host.beats();
