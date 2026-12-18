@@ -738,8 +738,8 @@ export const listSessions = async (env: Env, caller: Caller, query: SessionListQ
   if (sessions !== null) return ok(sessions);
   return refuse(400, {
     code: "InvalidRequest",
-    title: "No such session to page after",
-    detail: `after names ${query.after}, which is no session of your tenant`,
+    title: "No such page cursor",
+    detail: `after names ${query.after}, which is not a \`<key>:<sessionId>\` cursor of a previous page`,
     fix: "Send after as the `<key>:<sessionId>` cursor of the last session of the previous page, or leave it out for the first page",
   });
 };

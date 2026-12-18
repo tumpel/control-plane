@@ -4067,6 +4067,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     for (const each of ended) this.appendTurnFailed(each.sessionId, each.turnId, "Cancelled", detail, now, false);
     this.ctx.storage.sql.exec("DELETE FROM queued_starts WHERE turn_id = ?", turnId);
     this.ctx.storage.sql.exec("DELETE FROM queued_start_sends WHERE turn_id = ?", turnId);
+    this.ctx.storage.sql.exec(
+      `UPDATE queued_starts SET updated_at = COALESCE(
+        (SELECT MAX(created_at) FROM queued_start_sends WHERE session_id = queued_starts.session_id),
+        created_at
+      ) WHERE session_id = ?`,
+      turn.sessionId,
+    );
     const cancelled = { ...turn, state: "Failed", reason: "Cancelled", detail, failedAt: iso(now), updatedAt: now };
     return { kind: "Cancelled", turn: TurnSchema.parse(cancelled) };
   }
@@ -4635,18 +4642,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     let keyset: [number, string] | [] = [];
     if (filter.after !== undefined) {
       const carried = /^(\d+):(.+)$/.exec(filter.after);
-      const sessionId = carried?.[2] ?? filter.after;
-      const [row] = this.ctx.storage.sql
-        .exec<{ at: number }>(
-          byCreated
-            ? "SELECT created_at AS at FROM sessions WHERE session_id = ?1 UNION ALL SELECT created_at AS at FROM queued_starts WHERE session_id = ?1"
-            : "SELECT updated_at AS at FROM sessions WHERE session_id = ?1 UNION ALL SELECT q.updated_at AS at FROM queued_starts q WHERE q.session_id = ?1",
-          sessionId,
-        )
-        .toArray();
-      if (row === undefined) return null;
-      const at = carried?.[1];
-      keyset = [at === undefined ? row.at : Number(at), sessionId];
+      if (carried === null) return null;
+      keyset = [Number(carried[1]), carried[2]];
     }
     const stale = this.staleHosts();
     const column = byCreated ? "s.created_at" : "s.updated_at";
