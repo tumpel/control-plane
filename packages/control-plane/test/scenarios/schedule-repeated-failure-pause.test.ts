@@ -193,7 +193,7 @@ test("repeated RepositoryTokenRefused on scheduled turns pauses the subscription
     await (await world.fetch(world.owner, "GET", `/v1/triggers/${trigger.triggerId}`)).json(),
   );
   PausedScheduleSchema.parse(ScheduleTriggerSourceSchema.parse(pausedTrigger.source).state);
-  assert.equal(world.tenantStorage(TENANT_ID).alarmAt, null);
+  assert.equal(world.tenantStorage(TENANT_ID).alarmAt, Date.parse(pausedSub.expiresAt));
 
   const pausedEvents = EventPageSchema.parse(
     await (

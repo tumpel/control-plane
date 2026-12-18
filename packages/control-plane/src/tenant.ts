@@ -291,6 +291,7 @@ export class Tenant extends TenantArbiters {
     const now = Date.now();
     await this.resendDue(tenantId, now);
     await this.wakeDue(tenantId, now);
+    this.expireSubscriptions(now);
     const storage = this.ctx.storage;
     await this.fireDueSchedules(tenantId, now, (trigger) => this.checkTriggerStart(tenantId, trigger, now));
     const cleanupAt = await this.cleanup.dueAt(storage);
@@ -299,6 +300,8 @@ export class Tenant extends TenantArbiters {
       await this.cleanup.step(this.ctx, this.env.STORE, tenantId, now);
     }
     this.takeScheduleAlarmDirty();
+    this.takePushDirty();
+    this.ctx.waitUntil(this.deliverPushes(tenantId));
     await this.finish();
     if (!(await this.flushSnapshotDeletions(tenantId, now))) await this.armAlarm();
   }
@@ -750,10 +753,13 @@ export class Tenant extends TenantArbiters {
   private async finish(): Promise<void> {
     const tenantId = this.tenantName();
     await this.offerDue(tenantId);
-    if (this.takeScheduleAlarmDirty()) await this.armAlarm();
+    const scheduleDirty = this.takeScheduleAlarmDirty();
+    const subscriptionDirty = this.takeSubscriptionAlarmDirty();
+    const pushDirty = this.takePushDirty();
+    if (scheduleDirty || subscriptionDirty || pushDirty) await this.armAlarm();
     this.wakeEvents();
     this.wakeWebhooks();
-    this.ctx.waitUntil(this.deliverPushes(tenantId));
+    if (pushDirty) this.ctx.waitUntil(this.deliverPushes(tenantId));
   }
 
   private tenantName(): string {

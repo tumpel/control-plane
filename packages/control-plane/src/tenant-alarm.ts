@@ -1,15 +1,21 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types/index.ts";
-import { and, eq, lt, ne, sql } from "drizzle-orm";
+import { and, eq, isNull, lt, ne, sql } from "drizzle-orm";
 import { durableDb } from "./db/client.ts";
 import {
+  pushDeliveries,
   rateLimitWakeRetries,
   rateLimitWakes,
   snapshotDeletions,
+  subscriptionEnds,
+  subscriptions,
   triggerScheduleDues,
   turnResends,
 } from "./db/tenant-schema.ts";
 
 export const MAX_DELETION_SEND_ATTEMPTS = 10;
+
+export const epochMillis = (column: string): string =>
+  `cast((julianday(${column}) - 2440587.5) * 86400000 + 0.5 as integer)`;
 
 type AlarmStorage = Pick<DurableObjectStorage, "sql" | "transactionSync" | "getAlarm" | "setAlarm" | "deleteAlarm">;
 
@@ -17,6 +23,7 @@ export const armTenantAlarm = async (
   storage: AlarmStorage,
   cleanupAt: number | null,
   sendingTurnId?: string,
+  pushRecoveryAt?: number,
 ): Promise<void> => {
   const armed = await storage.getAlarm();
   const db = durableDb(storage, {});
@@ -54,11 +61,29 @@ export const armTenantAlarm = async (
     .orderBy(snapshotDeletions.retryAt)
     .limit(1)
     .get();
+  const push = db
+    .select({ dueAt: pushDeliveries.dueAt })
+    .from(pushDeliveries)
+    .orderBy(pushDeliveries.dueAt)
+    .limit(1)
+    .get();
+  const pushDue = pushRecoveryAt ?? push?.dueAt ?? Number.POSITIVE_INFINITY;
+  const expiryAt = sql<number>`${sql.raw(epochMillis(subscriptions.expiresAt.name))}`;
+  const expiry = db
+    .select({ expiryAt })
+    .from(subscriptions)
+    .leftJoin(subscriptionEnds, eq(subscriptionEnds.subscriptionId, subscriptions.subscriptionId))
+    .where(isNull(subscriptionEnds.subscriptionId))
+    .orderBy(expiryAt)
+    .limit(1)
+    .get();
   const at = Math.min(
     resend === undefined ? Number.POSITIVE_INFINITY : Date.parse(resend.resendAt),
     due === undefined ? Number.POSITIVE_INFINITY : Date.parse(due.dueAt),
     wake === undefined ? Number.POSITIVE_INFINITY : Date.parse(wake.wakeAt),
     deletion === undefined ? Number.POSITIVE_INFINITY : deletion.retryAt,
+    pushDue,
+    expiry === undefined ? Number.POSITIVE_INFINITY : expiry.expiryAt,
     cleanupAt ?? Number.POSITIVE_INFINITY,
   );
   const target = Number.isFinite(at) ? at : null;
