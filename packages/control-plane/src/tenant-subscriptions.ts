@@ -395,7 +395,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
         WHERE s.session_id = ?1 AND ${nothingToWake("s.subscription_id", "?1")}
           AND NOT EXISTS (SELECT 1 FROM subscription_idle_wake_turns AS w
             WHERE w.subscription_id = s.subscription_id
-              AND COALESCE((SELECT f.head_turn_id FROM turn_folds AS f WHERE f.turn_id = w.turn_id), w.turn_id) = ?2)
+              AND (w.turn_id = ?2 OR w.turn_id IN (SELECT turn_id FROM turn_folds WHERE head_turn_id = ?2)))
           AND NOT EXISTS (SELECT 1 FROM turns AS ft
             JOIN turn_failures AS ff ON ff.turn_id = ft.turn_id
             JOIN subscription_turns AS st ON st.turn_id = ft.turn_id

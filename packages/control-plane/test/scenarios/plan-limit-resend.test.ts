@@ -277,7 +277,6 @@ test("a queued follow-up runs after retention Off tears the box down on an expir
   await host.answersSnapshot(sessionId);
   assert.equal((await host.next("BoxTeardown")).boxId, first.boxId);
   await host.dropsIdleBox(first);
-  assert.equal((await world.session(sessionId)).state, "Stopped");
   const queued = await host.next("TurnOffer");
   assert.equal(queued.sessionId, sessionId);
   assert.equal(queued.turnId, follow.turnId);

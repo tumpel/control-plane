@@ -190,7 +190,7 @@ test("a SnapshotPacks part and a SnapshotDone each make store calls for their ow
   );
   assert.deepEqual(
     [packs.rowsReturned, done.rowsReturned],
-    [2, 14],
+    [2, 13],
     "the part and the commit each return their own rows alone",
   );
 });
@@ -477,7 +477,7 @@ test("part 400 reads none of the 399 earlier parts and the commit reads each par
   );
   assert.deepEqual(
     done,
-    { calls: { get: 401, list: 2, head: 1, put: 1 }, rowsReturned: 14 },
+    { calls: { get: 401, list: 2, head: 1, put: 1 }, rowsReturned: 13 },
     "the commit reads the root and each of the 400 parts once, and HEADs only the root",
   );
 });

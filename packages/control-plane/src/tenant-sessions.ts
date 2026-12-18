@@ -5751,10 +5751,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const session = this.sessionRow(turn.session_id);
     const release = session?.state === "Idle" && session.box_retention === "Off";
     if (release) this.setSessionState(session.session_id, "Stopping", now);
+    if (next !== null && !release) return this.startWaiting(tenantId, turn.session_id, next);
     const settled = this.sessionRow(turn.session_id);
     if (settled?.state !== "Idle" && settled?.state !== "Stopping") return;
-    if (next !== null && !release) return this.startWaiting(tenantId, turn.session_id, next);
-    await this.requestSnapshot(tenantId, settled, turn);
+    if (release) await this.stopBox(tenantId, settled, turn);
+    else await this.requestSnapshot(tenantId, settled, turn);
   }
 
   private async appendLines(
@@ -6165,10 +6166,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.setSessionState(completed.session_id, "Stopping", now);
     if (next !== null) await this.startWaiting(tenantId, request.session_id, next);
     if (this.sessionRow(session.session_id)?.state === "Stopping") {
-      const latest = this.latestTurn(session.session_id, null);
-      if (latest === null)
-        throw new Error(`session ${session.session_id} has no turn, though a start always offers one`);
-      await this.stopBox(tenantId, session, latest);
+      const snapshotted = this.turnRow(request.turn_id);
+      if (snapshotted === null)
+        throw new Error(`turn ${request.turn_id} vanished while its snapshot ${request.snapshot_id} was answered`);
+      await this.stopBox(tenantId, session, snapshotted);
     }
     await this.collectSnapshots(tenantId, request, now);
     return null;

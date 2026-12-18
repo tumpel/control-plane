@@ -220,3 +220,43 @@ test("a plan-limit failure of a subscribed foreman still resends the original pr
   assert.equal(resent.sessionId, foreman.session.sessionId);
   assert.equal(resent.prompt, "plan the work");
 });
+
+test("a plan-limit failure with a follow-up already queued runs the queued prompt and schedules no resend", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  host.quiet();
+  const personaId = await mcpPersona(world);
+  const foreman = await startBox(world, host, personaId, "plan the work", "Warm");
+  await world.subscribe(foreman.session, {
+    prompt: "Continue the work",
+    goal: "Land the work",
+    events: ["SessionIdle"],
+    crewTags: ["crew:x"],
+  });
+  const follow = await world.sendTurn(foreman.session.sessionId, "replan after the limit");
+  const reset = Date.now() + HOUR;
+  await host.says({
+    type: "TurnFailed",
+    turnId: foreman.offer.turnId,
+    reason: "PlanLimitReached",
+    detail: "The five-hour plan limit was reached",
+    failedAt: new Date().toISOString(),
+    resetsAt: new Date(reset).toISOString(),
+  });
+  await world.settle();
+  const queued = host.takeOffer();
+  assert.equal(queued.sessionId, foreman.session.sessionId);
+  assert.equal(queued.turnId, follow.turnId);
+  assert.match(queued.prompt, /replan after the limit/);
+  assert.equal(world.tenantSql().exec("SELECT 1 FROM turn_resends").toArray().length, 0);
+  const failure = await world.fetch(world.owner, "GET", `/v1/turns/${foreman.offer.turnId}/failure`);
+  assert.equal(failure.status, 200);
+  assert.equal(TurnFailureSchema.parse(await failure.json()).resendAt, undefined);
+
+  await host.claims(queued);
+  await host.finishes(queued);
+  await world.settle();
+  assert.equal((await world.turn(follow.turnId)).state, "Completed");
+  assert.equal(world.tenantSql().exec("SELECT 1 FROM turn_resends").toArray().length, 0);
+});
