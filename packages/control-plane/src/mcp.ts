@@ -1,3 +1,4 @@
+import { HostPatchSchema } from "@tumpel/host-schemas";
 import {
   ApiKeyMemberSchema,
   ApiKeyUpdateSchema,
@@ -31,7 +32,6 @@ import {
   HarnessPinCreateSchema,
   HostLabelsPatchSchema,
   HostLabelsSchema,
-  HostPatchSchema,
   HostPathSchema,
   InvitationCreateSchema,
   InvitationPathSchema,
@@ -323,7 +323,7 @@ export const TOOLS: ToolDefinition[] = [
     "GET",
     "/v1/hosts",
     NO_ARGUMENTS,
-    "List the tenant's hosts with their presence; state is Enrolled, Online, Offline or Revoked.",
+    "List the tenant's hosts with their presence and configured runtime overrides. State is Enrolled, Online, Offline or Revoked.",
   ),
   rest(
     "tumpel_host_list_usage",
@@ -337,14 +337,14 @@ export const TOOLS: ToolDefinition[] = [
     "GET",
     "/v1/hosts/{hostId}",
     HostPathSchema,
-    "Read one host with its presence, labels and the latest supervisor update phase and failure it reported.",
+    "Read one host with its presence, labels, configured runtime overrides and the latest supervisor update it reported.",
   ),
   rest(
     "tumpel_host_patch",
     "PATCH",
     "/v1/hosts/{hostId}",
     HostPathSchema.extend(HostPatchSchema.shape).strict(),
-    "Change a host's name, its memoryOversubscriptionPercent (0 to 100: how far past its memory budget later admissions may reserve), its diskOversubscriptionPercent (0 to 300: the same for its disk budget), its placement (Paused: the host takes no new boxes while its running boxes finish; Open: it takes new boxes again and waiting work wakes), or any of them; every other field stays.",
+    "Change a host's name, its memoryOversubscriptionPercent (0 to 100: how far past its memory budget later admissions may reserve), its diskOversubscriptionPercent (0 to 300: the same for its disk budget), its placement (Paused: the host takes no new boxes while its running boxes finish; Open: it takes new boxes again and waiting work wakes), or the fields you name in its runtime overrides.",
   ),
   rest(
     "tumpel_host_revoke",
