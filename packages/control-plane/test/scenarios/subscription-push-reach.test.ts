@@ -154,6 +154,7 @@ test("one alarm advances schedules and sends a bounded push batch", async (t) =>
   const { created } = CreateTriggerResultSchema.parse(
     await world.call("createTrigger", {
       tenantId: TENANT_ID,
+      caller: { kind: "Person", principalId: PRINCIPAL_ID },
       principalId: PRINCIPAL_ID,
       now: Date.now(),
       trigger: {
