@@ -19,7 +19,6 @@ export const ARTIFACT_GRACE_MS = 24 * 60 * 60 * 1000;
 const RELEASE_HISTORY_PREFIX = "releases/";
 const IMAGE_RELEASE_KEY = "images.json";
 const ARTIFACT_PREFIXES = ["images/", "kernels/", "layers/", "oci/"];
-const ROLLBACK_READ_PREFIX = "oci/base/";
 const DELETE_BATCH = 1000;
 
 const OciManifestSchema = z.object({
@@ -102,9 +101,7 @@ export const recordRelease = async (bucket: PrunedBucket, version: string, store
 };
 
 export const pruneReleases = async (bucket: PrunedBucket, current: ReleaseManifest, now: number): Promise<string[]> => {
-  const artifacts = (await Promise.all(ARTIFACT_PREFIXES.map((prefix) => listAll(bucket, prefix))))
-    .flat()
-    .filter((object) => !object.key.startsWith(ROLLBACK_READ_PREFIX));
+  const artifacts = (await Promise.all(ARTIFACT_PREFIXES.map((prefix) => listAll(bucket, prefix)))).flat();
   const expired = artifacts.filter((object) => now - object.uploaded.getTime() > ARTIFACT_GRACE_MS);
   if (expired.length === 0) return [];
 
