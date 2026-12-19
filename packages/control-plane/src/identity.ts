@@ -1,12 +1,16 @@
 import {
   MembershipSchema,
   type PersonOriginSchema,
-  type PrincipalRoleSchema,
+  PrincipalRoleSchema,
   type TurnOriginSchema,
   WhoamiSchema,
 } from "@tumpel/schemas";
+import { and, eq, exists, notExists } from "drizzle-orm";
 import type { z } from "zod";
 import { sha256Hex, TOKEN_PATTERN } from "./crypto";
+import { devices, memberships, principals, tenants } from "./db/central-schema.ts";
+import { type CentralDb, centralDb } from "./db/client.ts";
+import { boundValue, singleRow } from "./db/values.ts";
 import { newId } from "./id.ts";
 import type { TenantTier } from "./limits.ts";
 import { verifyTurnToken } from "./turn-token.ts";
@@ -33,130 +37,160 @@ export const personCaller = (tenantId: string, principalId: string, role: Role):
 
 const LAST_USED_RESOLUTION_MS = 3_600_000;
 
-interface WhoamiRow {
-  tenant_id: string;
-  name: string;
-  tier: TenantTier;
-  tenant_created_at: number;
-  tenant_updated_at: number;
-  principal_id: string;
-  email: string;
-  role: string;
-  principal_created_at: number;
-  principal_updated_at: number;
-  joined_at: number;
-}
+const whoamiQuery = (db: CentralDb) =>
+  db
+    .select({
+      tenant: {
+        tenantId: tenants.tenantId,
+        name: tenants.name,
+        tier: tenants.tier,
+        createdAt: tenants.createdAt,
+        updatedAt: tenants.updatedAt,
+      },
+      principal: {
+        principalId: principals.principalId,
+        tenantId: memberships.tenantId,
+        email: principals.email,
+        role: memberships.role,
+        createdAt: principals.createdAt,
+        updatedAt: principals.updatedAt,
+      },
+      joinedAt: memberships.createdAt,
+    })
+    .from(memberships)
+    .innerJoin(principals, eq(principals.principalId, memberships.principalId))
+    .innerJoin(tenants, eq(tenants.tenantId, memberships.tenantId));
 
-const WHOAMI_SELECT = `SELECT t.tenant_id, t.name, t.tier, t.created_at AS tenant_created_at, t.updated_at AS tenant_updated_at,
-    p.principal_id, p.email, m.role, p.created_at AS principal_created_at, p.updated_at AS principal_updated_at,
-    m.created_at AS joined_at
-  FROM memberships m JOIN principals p ON p.principal_id = m.principal_id JOIN tenants t ON t.tenant_id = m.tenant_id`;
+const membershipOrder = [memberships.createdAt, memberships.tenantId] as const;
 
-const toWhoami = (row: WhoamiRow): Whoami =>
-  WhoamiSchema.parse({
-    tenant: {
-      tenantId: row.tenant_id,
-      name: row.name,
-      tier: row.tier,
-      createdAt: row.tenant_created_at,
-      updatedAt: row.tenant_updated_at,
-    },
-    principal: {
-      principalId: row.principal_id,
-      tenantId: row.tenant_id,
-      email: row.email,
-      role: row.role,
-      createdAt: row.principal_created_at,
-      updatedAt: row.principal_updated_at,
-    },
-  });
+export const membershipRole = (
+  db: CentralDb,
+  tenantId: string,
+  principalId: string,
+): Promise<{ role: string } | undefined> =>
+  db
+    .select({ role: memberships.role })
+    .from(memberships)
+    .where(and(eq(memberships.tenantId, tenantId), eq(memberships.principalId, principalId)))
+    .get();
 
 export const callerOf = (whoami: Whoami): Caller =>
   personCaller(whoami.tenant.tenantId, whoami.principal.principalId, whoami.principal.role);
 
 export const whoamiOf = async (db: D1Database, caller: Caller): Promise<Whoami> => {
-  const row = await db
-    .prepare(`${WHOAMI_SELECT} WHERE m.principal_id = ? AND m.tenant_id = ?`)
-    .bind(caller.principalId, caller.tenantId)
-    .first<WhoamiRow>();
-  if (row === null) throw new Error(`principal ${caller.principalId} is no member of tenant ${caller.tenantId}`);
-  return toWhoami(row);
+  const row = await whoamiQuery(centralDb(db))
+    .where(and(eq(memberships.principalId, caller.principalId), eq(memberships.tenantId, caller.tenantId)))
+    .get();
+  if (row === undefined) throw new Error(`principal ${caller.principalId} is no member of tenant ${caller.tenantId}`);
+  return WhoamiSchema.parse(row);
 };
 
 export const membershipsOfEmail = async (db: D1Database, email: string): Promise<Whoami[]> => {
-  const rows = await db
-    .prepare(`${WHOAMI_SELECT} WHERE p.email = ? ORDER BY m.created_at, m.tenant_id`)
-    .bind(email)
-    .all<WhoamiRow>();
-  return rows.results.map(toWhoami);
+  const rows = await whoamiQuery(centralDb(db))
+    .where(eq(principals.email, email))
+    .orderBy(...membershipOrder);
+  return rows.map((row) => WhoamiSchema.parse(row));
 };
 
 export const listTenants = async (db: D1Database, caller: Caller): Promise<Membership[]> => {
-  const rows = await db
-    .prepare(`${WHOAMI_SELECT} WHERE m.principal_id = ? ORDER BY m.created_at, m.tenant_id`)
-    .bind(caller.principalId)
-    .all<WhoamiRow>();
-  return rows.results.map((row) =>
-    MembershipSchema.parse({ tenant: toWhoami(row).tenant, role: row.role, createdAt: row.joined_at }),
+  const rows = await whoamiQuery(centralDb(db))
+    .where(eq(memberships.principalId, caller.principalId))
+    .orderBy(...membershipOrder);
+  return rows.map((row) =>
+    MembershipSchema.parse({
+      tenant: WhoamiSchema.parse(row).tenant,
+      role: row.principal.role,
+      createdAt: row.joinedAt,
+    }),
   );
 };
 
-const OWNED_BY_NAME = `SELECT 1 FROM memberships m JOIN principals p ON p.principal_id = m.principal_id
-  JOIN tenants t ON t.tenant_id = m.tenant_id WHERE p.email = ? AND m.role = 'Owner' AND t.name = ?`;
-
 export const signUp = async (
-  db: D1Database,
+  binding: D1Database,
   email: string,
   name: string,
   tier: TenantTier,
   now: number,
 ): Promise<{ whoami: Whoami; created: boolean }> => {
+  const db = centralDb(binding);
   const tenantId = newId();
+  const owned = and(eq(principals.email, email), eq(memberships.role, "Owner"), eq(tenants.name, name));
+  const ownedByName = db
+    .select({ tenantId: tenants.tenantId })
+    .from(memberships)
+    .innerJoin(principals, eq(principals.principalId, memberships.principalId))
+    .innerJoin(tenants, eq(tenants.tenantId, memberships.tenantId))
+    .where(owned);
   const [, tenant] = await db.batch([
     db
-      .prepare(
-        "INSERT INTO principals (principal_id, email, created_at, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (email) DO NOTHING",
-      )
-      .bind(newId(), email, now, now),
+      .insert(principals)
+      .values({ principalId: newId(), email, createdAt: now, updatedAt: now })
+      .onConflictDoNothing({ target: principals.email }),
     db
-      .prepare(
-        `INSERT INTO tenants (tenant_id, name, tier, created_at, updated_at)
-        SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (${OWNED_BY_NAME}) RETURNING tenant_id`,
+      .insert(tenants)
+      .select(
+        db
+          .select({
+            tenantId: boundValue("tenantId", tenantId),
+            name: boundValue("name", name),
+            createdAt: boundValue("createdAt", now),
+            updatedAt: boundValue("updatedAt", now),
+            tier: boundValue("tier", tier),
+          })
+          .from(singleRow)
+          .where(notExists(ownedByName)),
       )
-      .bind(tenantId, name, tier, now, now, email, name),
-    db
-      .prepare(
-        `INSERT INTO memberships (tenant_id, principal_id, role, created_at)
-        SELECT ?, principal_id, 'Owner', ? FROM principals
-        WHERE email = ? AND EXISTS (SELECT 1 FROM tenants WHERE tenant_id = ?) AND NOT EXISTS (${OWNED_BY_NAME})`,
-      )
-      .bind(tenantId, now, email, tenantId, email, name),
+      .returning({ tenantId: tenants.tenantId }),
+    db.insert(memberships).select(
+      db
+        .select({
+          tenantId: boundValue("tenantId", tenantId),
+          principalId: principals.principalId,
+          role: boundValue("role", "Owner"),
+          createdAt: boundValue("createdAt", now),
+        })
+        .from(principals)
+        .where(
+          and(
+            eq(principals.email, email),
+            exists(db.select({ tenantId: tenants.tenantId }).from(tenants).where(eq(tenants.tenantId, tenantId))),
+            notExists(ownedByName),
+          ),
+        ),
+    ),
   ]);
-  const row = await db
-    .prepare(
-      `${WHOAMI_SELECT} WHERE p.email = ? AND m.role = 'Owner' AND t.name = ? ORDER BY m.created_at, m.tenant_id LIMIT 1`,
-    )
-    .bind(email, name)
-    .first<WhoamiRow>();
-  if (row === null) throw new Error(`sign-up for ${email} left no tenant it owns named ${name}`);
-  return { whoami: toWhoami(row), created: tenant?.results.length === 1 };
+  const row = await whoamiQuery(db)
+    .where(owned)
+    .orderBy(...membershipOrder)
+    .limit(1)
+    .get();
+  if (row === undefined) throw new Error(`sign-up for ${email} left no tenant it owns named ${name}`);
+  return { whoami: WhoamiSchema.parse(row), created: tenant.length === 1 };
 };
 
-export const callerForDeviceToken = async (db: D1Database, token: string, now: number): Promise<Caller | null> => {
+export const callerForDeviceToken = async (binding: D1Database, token: string, now: number): Promise<Caller | null> => {
   if (!TOKEN_PATTERN.test(token)) return null;
+  const db = centralDb(binding);
   const row = await db
-    .prepare(
-      `SELECT d.device_id, d.tenant_id, d.principal_id, d.last_used_at, m.role FROM devices d
-      JOIN memberships m ON m.tenant_id = d.tenant_id AND m.principal_id = d.principal_id
-      WHERE d.token_sha256 = ?`,
+    .select({
+      deviceId: devices.deviceId,
+      tenantId: devices.tenantId,
+      principalId: devices.principalId,
+      lastUsedAt: devices.lastUsedAt,
+      role: memberships.role,
+    })
+    .from(devices)
+    .innerJoin(
+      memberships,
+      and(eq(memberships.tenantId, devices.tenantId), eq(memberships.principalId, devices.principalId)),
     )
-    .bind(await sha256Hex(token))
-    .first<{ device_id: string; tenant_id: string; principal_id: string; last_used_at: number; role: Role }>();
-  if (row === null) return null;
-  if (now - row.last_used_at >= LAST_USED_RESOLUTION_MS) {
-    await db.prepare("UPDATE devices SET last_used_at = ? WHERE device_id = ?").bind(now, row.device_id).run();
+    .where(eq(devices.tokenSha256, await sha256Hex(token)))
+    .get();
+  if (row === undefined) return null;
+  if (now - row.lastUsedAt >= LAST_USED_RESOLUTION_MS) {
+    await db.update(devices).set({ lastUsedAt: now }).where(eq(devices.deviceId, row.deviceId)).run();
   }
-  return personCaller(row.tenant_id, row.principal_id, row.role);
+  return personCaller(row.tenantId, row.principalId, PrincipalRoleSchema.parse(row.role));
 };
 
 export const callerForTurnToken = async (
@@ -170,15 +204,12 @@ export const callerForTurnToken = async (
   if (claims === null) return null;
   const turn = await readTurn(claims.tenantId, claims.turnId);
   if (turn?.state !== "Running" || turn.sessionId !== claims.sessionId) return null;
-  const membership = await db
-    .prepare("SELECT role FROM memberships WHERE tenant_id = ? AND principal_id = ?")
-    .bind(claims.tenantId, claims.principalId)
-    .first<{ role: Role }>();
-  if (membership === null) return null;
+  const membership = await membershipRole(centralDb(db), claims.tenantId, claims.principalId);
+  if (membership === undefined) return null;
   return {
     tenantId: claims.tenantId,
     principalId: claims.principalId,
-    role: membership.role,
+    role: PrincipalRoleSchema.parse(membership.role),
     origin: { kind: "Turn", sessionId: claims.sessionId, turnId: claims.turnId },
   };
 };
@@ -196,7 +227,7 @@ const derivedId = async (purpose: string, commonName: string): Promise<string> =
 };
 
 export const proofCaller = async (
-  db: D1Database,
+  binding: D1Database,
   commonName: string,
   hostname: string,
   tier: TenantTier,
@@ -205,32 +236,20 @@ export const proofCaller = async (
   const tenantId = await derivedId("tenant", commonName);
   const principalId = await derivedId("principal", commonName);
   const email = `proof+${principalId.slice(0, 8)}@${hostname}`;
+  const db = centralDb(binding);
   const [tenant] = await db.batch([
     db
-      .prepare(
-        `INSERT INTO tenants (tenant_id, name, tier, created_at, updated_at) VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT DO NOTHING RETURNING tenant_id`,
-      )
-      .bind(tenantId, PROOF_TENANT_NAME, tier, now, now),
-    db
-      .prepare(
-        "INSERT INTO principals (principal_id, email, created_at, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
-      )
-      .bind(principalId, email, now, now),
-    db
-      .prepare(
-        `INSERT INTO memberships (tenant_id, principal_id, role, created_at) VALUES (?, ?, 'Owner', ?)
-        ON CONFLICT DO NOTHING`,
-      )
-      .bind(tenantId, principalId, now),
+      .insert(tenants)
+      .values({ tenantId, name: PROOF_TENANT_NAME, tier, createdAt: now, updatedAt: now })
+      .onConflictDoNothing()
+      .returning({ tenantId: tenants.tenantId }),
+    db.insert(principals).values({ principalId, email, createdAt: now, updatedAt: now }).onConflictDoNothing(),
+    db.insert(memberships).values({ tenantId, principalId, role: "Owner", createdAt: now }).onConflictDoNothing(),
   ]);
-  const membership = await db
-    .prepare("SELECT role FROM memberships WHERE tenant_id = ? AND principal_id = ?")
-    .bind(tenantId, principalId)
-    .first<{ role: Role }>();
-  if (membership === null) throw new Error(`the proof principal ${principalId} has no membership of ${tenantId}`);
+  const membership = await membershipRole(db, tenantId, principalId);
+  if (membership === undefined) throw new Error(`the proof principal ${principalId} has no membership of ${tenantId}`);
   return {
-    caller: personCaller(tenantId, principalId, membership.role),
-    created: tenant?.results.length === 1,
+    caller: personCaller(tenantId, principalId, PrincipalRoleSchema.parse(membership.role)),
+    created: tenant.length === 1,
   };
 };

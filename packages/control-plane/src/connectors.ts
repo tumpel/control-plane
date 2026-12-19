@@ -18,9 +18,10 @@ import {
   turnTokenMatches,
 } from "./connector-oauth.ts";
 import { sha256Hex } from "./crypto.ts";
+import { centralDb } from "./db/client.ts";
 import { readSignedState } from "./github.ts";
 import { json, type Problem, parseBody, problem } from "./http";
-import type { Caller } from "./identity";
+import { type Caller, membershipRole } from "./identity";
 import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
 import { ownerRequired } from "./members";
@@ -402,9 +403,7 @@ const handleCallback = async (url: URL, env: Env): Promise<Response> => {
   const callback = callbackOf(url.searchParams);
   if (callback === null) return notConnected("the provider sent the browser back with neither a code nor an error");
   const { claims } = checked;
-  const membership = await env.DB.prepare("SELECT role FROM memberships WHERE tenant_id = ? AND principal_id = ?")
-    .bind(claims.tenantId, claims.principalId)
-    .first<{ role: string }>();
+  const membership = await membershipRole(centralDb(env.DB), claims.tenantId, claims.principalId);
   const { settled } = await tenantApi(env.TENANT, claims.tenantId).call("connectorCallback", {
     claims,
     stateHash: await sha256Hex(state),
