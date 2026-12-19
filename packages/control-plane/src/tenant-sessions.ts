@@ -669,6 +669,14 @@ type TurnHandoff = Handoff & { type: "TurnHandoff" };
 type StaleHosts = ReadonlyMap<string, number>;
 const NONE_STALE: StaleHosts = new Map();
 const UNKNOWN_SESSION_STATES: readonly string[] = ["Starting", "Running", "Idle", "Stopping"];
+const UNKNOWN_SESSION_STATES_SQL = UNKNOWN_SESSION_STATES.map((state) => `'${state}'`).join(", ");
+const STALE_HOST_SQL = "EXISTS (SELECT 1 FROM host_reports AS hr WHERE hr.host_id = s.host_id AND hr.present = 0)";
+const sessionStatePredicate = (state: SessionState | undefined): string => {
+  if (state === undefined) return "?1 IS NULL";
+  if (state === "Unknown") return `?1 = 'Unknown' AND s.state IN (${UNKNOWN_SESSION_STATES_SQL}) AND ${STALE_HOST_SQL}`;
+  if (UNKNOWN_SESSION_STATES.includes(state)) return `s.state = ?1 AND NOT ${STALE_HOST_SQL}`;
+  return "s.state = ?1";
+};
 type ColdSessionState = "Stopped" | "Suspended" | "Archived";
 type Placed = Pick<SessionRow, "host_id" | "box_id">;
 const isCold = (state: string): state is ColdSessionState =>
@@ -4855,7 +4863,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const direction = ascending ? "ASC" : "DESC";
     const placed = this.ctx.storage.sql
       .exec<SessionViewRow>(
-        `${SESSION_VIEW_SELECT} WHERE (?1 IS NULL OR s.state = ?1) AND (?2 IS NULL OR s.host_id = ?2)
+        `${SESSION_VIEW_SELECT} WHERE (${sessionStatePredicate(filter.state)}) AND (?2 IS NULL OR s.host_id = ?2)
         AND (?3 IS NULL OR t.updated_at <= ?3)
         AND NOT EXISTS (SELECT 1 FROM json_each(?4) AS wanted
           WHERE wanted.value NOT IN (SELECT tag FROM session_tags WHERE session_tags.session_id = s.session_id))
