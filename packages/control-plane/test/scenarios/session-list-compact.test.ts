@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { SessionSummarySchema } from "@tumpel/list-schemas";
 import { SessionSchema } from "@tumpel/schemas";
+import { SessionSummarySchema } from "@tumpel/session-list-schemas";
 import { World } from "./harness/world.ts";
 import { tool } from "./trigger-fixtures.ts";
 
-test("a compact session list drops the prompt and goal of each last turn, and the full list keeps them", async (t) => {
+test("REST and MCP list the last turn without its prompt or goal", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   await world.hostOnline("host-1");
@@ -15,22 +15,19 @@ test("a compact session list drops the prompt and goal of each last turn, and th
   const goal = "return the completed report";
   const { turnId } = await world.sendTurn(session.sessionId, prompt, goal);
 
-  const full = await world.fetch(world.owner, "GET", "/v1/sessions?limit=50");
-  assert.equal(full.status, 200, await full.clone().text());
-  const [fullRow] = SessionSchema.array().parse(await full.json());
-  assert.ok(fullRow);
-  assert.equal(fullRow.sessionId, session.sessionId);
-  assert.equal(fullRow.lastTurn.turnId, turnId);
-  assert.equal(fullRow.lastTurn.prompt, prompt);
-  assert.equal(fullRow.lastTurn.goal, goal);
+  const detail = await world.fetch(world.owner, "GET", `/v1/sessions/${session.sessionId}`);
+  assert.equal(detail.status, 200);
+  const full = SessionSchema.parse(await detail.json());
+  assert.equal(full.lastTurn.turnId, turnId);
+  assert.equal(full.lastTurn.prompt, prompt);
+  assert.equal(full.lastTurn.goal, goal);
+  const page = { items: [SessionSummarySchema.parse(full)], nextCursor: null };
 
-  const summary = SessionSummarySchema.parse(fullRow);
+  const rest = await world.fetch(world.owner, "GET", "/v1/sessions?limit=1");
+  assert.equal(rest.status, 200, await rest.clone().text());
+  assert.deepEqual(await rest.json(), page);
 
-  const compact = await world.fetch(world.owner, "GET", "/v1/sessions?limit=50&compact=true");
-  assert.equal(compact.status, 200, await compact.clone().text());
-  assert.deepEqual(await compact.json(), [summary]);
-
-  const byTool = await tool(world, world.owner, "tumpel_session_list", { limit: 50, compact: true });
+  const byTool = await tool(world, world.owner, "tumpel_session_list", { limit: 1 });
   assert.ok(byTool.ok, byTool.text);
-  assert.deepEqual(JSON.parse(byTool.text), [summary]);
+  assert.deepEqual(JSON.parse(byTool.text), page);
 });

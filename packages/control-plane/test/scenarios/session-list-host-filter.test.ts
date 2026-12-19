@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { SessionSchema } from "@tumpel/schemas";
+import { SessionPageSchema } from "@tumpel/session-list-schemas";
 import { World } from "./harness/world.ts";
 import { tool } from "./trigger-fixtures.ts";
 
@@ -39,7 +40,7 @@ test("session list rejects a malformed host id and filters live sessions by host
     assert.equal(read.state, host === first ? "Idle" : "Running");
     const list = await tool(world, world.owner, "tumpel_session_list", { hostId: host.hostId, limit: 50 });
     assert.ok(list.ok, list.text);
-    const listed = SessionSchema.array().parse(JSON.parse(list.text));
+    const listed = SessionPageSchema.parse(JSON.parse(list.text)).items;
     assert.deepEqual(
       listed.map(({ sessionId: listedId }) => listedId),
       [sessionId],
