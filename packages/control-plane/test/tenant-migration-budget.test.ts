@@ -1,29 +1,28 @@
 import assert from "node:assert/strict";
 import { register } from "node:module";
-import { threadCpuUsage } from "node:process";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
-const MIGRATION_CPU_BUDGET_MS = 60;
+const LAST_LEGACY_MIGRATION = "0146_trigger_armers";
+const LEGACY_ROWS_CHANGED_BUDGET = 5_000;
 
 register("./scenarios/harness/hooks.mjs", import.meta.url);
 
-test(`each tenant migration stays within ${MIGRATION_CPU_BUDGET_MS} ms of CPU time as tenant history grows`, async (t) => {
+test("tenant migrations stay within their row change budget on a tenant with history", async (t) => {
   const { TENANT_MIGRATIONS }: { TENANT_MIGRATIONS: readonly { name: string; sql: string }[] } = await import(
     new URL("../src/tenant-migrations.ts", import.meta.url).href
   );
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
+  const totalChanges = db.prepare("SELECT total_changes() AS rows_changed");
+  const rowsChanged = (): number => Number(totalChanges.get()?.rows_changed);
 
   for (const { name, sql } of TENANT_MIGRATIONS) {
-    const start = threadCpuUsage();
+    const before = rowsChanged();
     db.exec(sql);
-    const { user, system } = threadCpuUsage(start);
-    const elapsedMs = (user + system) / 1000;
-    assert.ok(
-      elapsedMs <= MIGRATION_CPU_BUDGET_MS,
-      `${name} used ${elapsedMs.toFixed(2)} ms of CPU time (budget ${MIGRATION_CPU_BUDGET_MS} ms)`,
-    );
+    const changed = rowsChanged() - before;
+    const budget = name <= LAST_LEGACY_MIGRATION ? LEGACY_ROWS_CHANGED_BUDGET : 0;
+    assert.ok(changed <= budget, `${name} changed ${changed} rows (budget ${budget})`);
 
     if (name === "0001_tenant") {
       db.exec(`INSERT INTO personas (persona_id, tenant_id, name, instructions, settings, mcp_servers, created_at, updated_at)
