@@ -90,6 +90,8 @@ test("pruning keeps artifacts until 24 hours after their release is replaced", a
     `${layerDir}/recipes/r8`,
     `${ociDir}/${"0".repeat(64)}`,
     `${ociDir}/${"6".repeat(64)}`,
+    `oci/base/amd64/${"5".repeat(64)}`,
+    `oci/base/amd64/${"9".repeat(64)}`,
   ]);
   assert.equal(await bucket.get(oldImage), null);
   assert.notEqual(await bucket.get(recentImage), null);
@@ -99,8 +101,7 @@ test("pruning keeps artifacts until 24 hours after their release is replaced", a
   assert.notEqual(await bucket.get(`images/base/amd64/${base.imageDigest}`), null);
   assert.notEqual(await bucket.get(`images/base/amd64/${"a".repeat(64)}`), null);
   assert.notEqual(await bucket.get("images.json"), null);
-  assert.notEqual(await bucket.get(`oci/base/amd64/${"5".repeat(64)}`), null);
-  assert.notEqual(await bucket.get(`oci/base/amd64/${"9".repeat(64)}`), null);
+  assert.equal(await bucket.get(`oci/base/amd64/${"9".repeat(64)}`), null);
 });
 
 test("three releases keep their artifacts when a three-day-old release is replaced twice within seconds", async (t) => {
