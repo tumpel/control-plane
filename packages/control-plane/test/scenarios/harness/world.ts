@@ -203,7 +203,7 @@ export const UNMETERED: ScenarioLimits = {
 
 export type Host = Supervisor;
 
-type TenantMetricsStore = Pick<import("../../../src/tenant-metrics.ts").TenantMetrics, "record">;
+type TenantMetricsStore = { record(batch: unknown): unknown };
 
 type TenantSteps = {
   expireSubscriptions(now: number): void;

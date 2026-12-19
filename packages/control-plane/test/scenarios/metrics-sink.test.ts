@@ -76,8 +76,7 @@ test("tenant catalog and series only see host points when an operational metric 
     samples: [{ metric, at: new Date(START).toISOString(), value: 12, dimensions: {} }],
     turns: [],
   });
-  host.heartbeatWith(host.holding());
-  await host.heartbeatAnswered();
+  await host.beats();
   const seq = host.send({ type: "TurnLines", turnId: "unknown-turn", firstLineSeq: 1, lines: ["line"] });
   await host.acks(seq);
   await world.settle();
