@@ -1498,6 +1498,7 @@ export const turns = sqliteTable(
     resultPrinted: integer("result_printed").notNull().default(sql`0`),
     offerSent: integer("offer_sent").notNull().default(sql`0`),
     unheldHeartbeats: integer("unheld_heartbeats").notNull().default(sql`0`),
+    stoppedAtToolCall: integer("stopped_at_tool_call").notNull().default(sql`0`),
   },
   (table) => [
     index("turns_in_flight").on(table.hostId, table.sessionId).where(sql`state IN ('Offered', 'Running')`),
