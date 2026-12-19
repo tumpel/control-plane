@@ -1,16 +1,6 @@
 import type { MetricBatchSchema } from "@tumpel/schemas";
 import type { z } from "zod";
-import {
-  DIMENSION_SLOTS,
-  dataPointOf,
-  FIRST_SLOT_BLOB,
-  type MetricDataPoint,
-  type MetricPoint,
-  type NormalisedDimensions,
-  normaliseDimensions,
-} from "./metrics-sink.ts";
-
-export { DIMENSION_SLOTS, FIRST_SLOT_BLOB, type MetricDataPoint, type NormalisedDimensions, normaliseDimensions };
+import type { MetricPoint } from "./metrics-sink.ts";
 
 export type MetricBatch = z.infer<typeof MetricBatchSchema>;
 
@@ -68,9 +58,6 @@ export const metricPointsOf = (index: string, batch: MetricBatch): MetricPoint[]
     }),
   ),
 ];
-
-export const dataPointsOf = (tenantId: string, batch: MetricBatch, limits: MetricsLimits): MetricDataPoint[] =>
-  metricPointsOf(tenantId, batch).map((point) => dataPointOf(point, limits));
 
 export const CHANGE_MERGED_METRIC = "change.merged";
 export const CHANGE_MERGED_ORIGIN = "control-plane";

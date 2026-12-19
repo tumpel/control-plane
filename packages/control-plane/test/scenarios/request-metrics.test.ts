@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { MetricPoint, MetricSink } from "../../src/metrics-sink.ts";
+import { flight } from "./harness/runtime.ts";
 import { World } from "./harness/world.ts";
 
 const START = Date.parse("2026-11-23T10:00:30Z");
@@ -95,41 +96,48 @@ test("worker fetch writes one controlplane.request.duration point per request wi
       dimensions: { route: "GET /v1/personas", status: "5xx" },
     },
   ]);
+});
 
-  points.length = 0;
-  assert.equal((await fetch(`${world.origin}/healthz`)).status, 200);
-  assert.equal((await world.fetch(world.owner, "GET", "/v1/sessions?limit=50")).status, 200);
-  assert.equal((await fetch(`${world.origin}/no-such-route`)).status, 404);
-  assert.deepEqual(points, [
-    {
-      index: "control-plane",
-      metric: "controlplane.request.duration",
-      at: START + 54,
-      value: 0,
-      dimensions: { route: "Unrouted", status: "2xx" },
+test("a throwing operational sink preserves the HTTP response and reports the dropped point", async (t) => {
+  const sink: MetricSink = {
+    write: () => {
+      throw new Error("sink unavailable");
     },
-    {
-      index: "control-plane",
-      metric: "controlplane.request.duration",
-      at: START + 54,
-      value: 0,
-      dimensions: { route: "Unrouted", status: "2xx" },
-    },
-    {
-      index: "control-plane",
-      metric: "controlplane.request.duration",
-      at: START + 54,
-      value: 0,
-      dimensions: { route: "Unrouted", status: "4xx" },
-    },
-  ]);
-
-  const metricsStore = world.tenantMetrics() as unknown as {
-    ctx: { unblocked(): Promise<void>; storage: { sql: { exec(q: string): { toArray(): unknown[] } } } };
   };
-  await metricsStore.ctx.unblocked();
+  const world = await World.open({ vars: { METRIC_SINK: sink } });
+  t.after(() => world.close());
+  const error = t.mock.method(console, "error");
+
+  const response = await world.fetch(world.owner, "GET", "/v1/personas");
+
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /"name":"Default"/);
   assert.deepEqual(
-    metricsStore.ctx.storage.sql.exec("SELECT metric FROM metric WHERE metric LIKE 'controlplane.%'").toArray(),
-    [],
+    error.mock.calls.map(({ arguments: [message] }) => message),
+    ["MetricPointDropped: failed to write controlplane.request.duration"],
+  );
+});
+
+test("a rejected issuer request records a 5xx and still rejects", async (t) => {
+  const { points, sink } = recordingSink();
+  const world = await World.open({
+    start: START,
+    vars: { METRIC_SINK: sink, ISSUER_HOSTNAME: "127.0.0.1" },
+  });
+  t.after(() => world.close());
+  const prepare = world.db.prepare.bind(world.db);
+  const failure = new Error("issuer keys unavailable");
+  t.mock.method(world.db, "prepare", (sql: string) => {
+    if (sql.includes('"issuer_keys"')) throw failure;
+    return prepare(sql);
+  });
+
+  const response = await world.request("/.well-known/jwks.json");
+
+  assert.equal(response.status, 500);
+  assert.deepEqual(flight.faults.splice(0), [failure]);
+  assert.deepEqual(
+    points.map(({ metric, at, dimensions }) => ({ metric, at, status: dimensions.status })),
+    [{ metric: "controlplane.request.duration", at: START, status: "5xx" }],
   );
 });

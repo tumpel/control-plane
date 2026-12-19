@@ -166,7 +166,7 @@ import { bodyBoundOf, freeProfile, limitsOf, pastBound, type TenantLimitsProfile
 import { type Dispatch, mcpEndpoint, mcpRefusal } from "./mcp";
 import { handleMembers, ownerRequired } from "./members";
 import { handleMetrics } from "./metrics";
-import { type MetricSinkEnv, metricSink } from "./metrics-sink.ts";
+import { CONTROL_PLANE_METRIC_INDEX, type MetricSinkEnv, writeOperationalMetric } from "./metrics-sink.ts";
 import { handleMistralSignIns } from "./mistral-connections.ts";
 import {
   AUTHORIZATION_SERVER_PATH,
@@ -2272,8 +2272,6 @@ const answer = async (request: Request, url: URL, env: Env): Promise<Response> =
   return routeRequest(bounded, url, rateLimited(env, signedWebhook(url.pathname)));
 };
 
-const CONTROL_PLANE_METRIC_INDEX = "control-plane";
-
 const statusClass = (status: number): "1xx" | "2xx" | "3xx" | "4xx" | "5xx" => {
   if (status < 200) return "1xx";
   if (status < 300) return "2xx";
@@ -2301,16 +2299,21 @@ export default {
   async fetch(request, env): Promise<Response> {
     const url = new URL(request.url);
     const started = Date.now();
-    const response = await serve(request, url, env);
-    const finished = Date.now();
-    metricSink(env).write({
-      index: CONTROL_PLANE_METRIC_INDEX,
-      metric: "controlplane.request.duration",
-      at: finished,
-      value: Math.max(0, finished - started),
-      dimensions: { route: routeOf(request, url, env), status: statusClass(response.status) },
-    });
-    return response;
+    let status: ReturnType<typeof statusClass> = "5xx";
+    try {
+      const response = await serve(request, url, env);
+      status = statusClass(response.status);
+      return response;
+    } finally {
+      const finished = Date.now();
+      writeOperationalMetric(env, {
+        index: CONTROL_PLANE_METRIC_INDEX,
+        metric: "controlplane.request.duration",
+        at: finished,
+        value: Math.max(0, finished - started),
+        dimensions: { route: routeOf(request, url, env), status },
+      });
+    }
   },
   async queue(batch, env): Promise<void> {
     if (batch.queue === env.SESSION_ARCHIVE_QUEUE) return deleteSnapshots(batch, env);

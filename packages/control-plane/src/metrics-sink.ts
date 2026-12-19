@@ -86,3 +86,16 @@ export const analyticsEngineSink = (
 });
 
 export const metricSink = (env: MetricSinkEnv): MetricSink => env.METRIC_SINK ?? analyticsEngineSink(env.METRICS);
+
+export const CONTROL_PLANE_METRIC_INDEX = "control-plane";
+
+export const operationalIndex = (tenantId: string | undefined): string =>
+  tenantId === undefined ? CONTROL_PLANE_METRIC_INDEX : `${CONTROL_PLANE_METRIC_INDEX}:${tenantId}`;
+
+export const writeOperationalMetric = (env: MetricSinkEnv, point: MetricPoint): void => {
+  try {
+    metricSink(env).write(point);
+  } catch (error) {
+    console.error(`MetricPointDropped: failed to write ${point.metric}`, error);
+  }
+};

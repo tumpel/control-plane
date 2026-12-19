@@ -10,14 +10,8 @@ import type {
 import { z } from "zod";
 import type { Problem, ProblemStatus } from "./http.ts";
 import { type HistogramBin, histogramOfBins, histogramQuantile } from "./metrics-histogram.ts";
-import {
-  CHANGE_MERGED_METRIC,
-  CHANGE_MERGED_ORIGIN,
-  DIMENSION_SLOTS,
-  FIRST_SLOT_BLOB,
-  type MetricsLimits,
-  type MetricsSql,
-} from "./metrics-store.ts";
+import { DIMENSION_SLOTS, FIRST_SLOT_BLOB } from "./metrics-sink.ts";
+import { CHANGE_MERGED_METRIC, CHANGE_MERGED_ORIGIN, type MetricsLimits, type MetricsSql } from "./metrics-store.ts";
 
 export type MetricWindow = z.infer<typeof MetricWindowSchema>;
 export type MetricSeriesQuery = z.infer<typeof MetricSeriesQuerySchema>;

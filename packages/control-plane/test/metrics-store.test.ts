@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { binOf, histogramOfBins, histogramQuantile } from "../src/metrics-histogram.ts";
+import { dataPointOf, normaliseDimensions } from "../src/metrics-sink.ts";
 import {
-  dataPointsOf,
   declareInstruments,
   METRICS_LIMITS,
   type MetricBatch,
   metricBatches,
-  normaliseDimensions,
+  metricPointsOf,
   pointCount,
   reserveInstruments,
 } from "../src/metrics-store.ts";
@@ -53,24 +53,20 @@ test("a batch past the per-call write limit splits into calls of at most that ma
 });
 
 test("a data point carries the tenant as its index, sorted dimension slots, and the time and bin of its value", () => {
-  const [sample, turn] = dataPointsOf(
-    "tenant-1",
-    {
-      instruments: INSTRUMENTS,
-      samples: [{ metric: "host.cpu.busy", at: new Date(T0).toISOString(), value: 0, dimensions: { hostId: "h1" } }],
-      turns: [
-        {
-          metric: "turn.cost",
-          at: new Date(T0 + 1).toISOString(),
-          value: 12,
-          dimensions: { model: "m", harness: "Pi" },
-          turnId: "turn-1",
-          sessionId: "session-1",
-        },
-      ],
-    },
-    METRICS_LIMITS,
-  );
+  const [sample, turn] = metricPointsOf("tenant-1", {
+    instruments: INSTRUMENTS,
+    samples: [{ metric: "host.cpu.busy", at: new Date(T0).toISOString(), value: 0, dimensions: { hostId: "h1" } }],
+    turns: [
+      {
+        metric: "turn.cost",
+        at: new Date(T0 + 1).toISOString(),
+        value: 12,
+        dimensions: { model: "m", harness: "Pi" },
+        turnId: "turn-1",
+        sessionId: "session-1",
+      },
+    ],
+  }).map((point) => dataPointOf(point));
   assert.deepEqual(sample, {
     indexes: ["tenant-1"],
     blobs: ["host.cpu.busy", '{"hostId":"h1"}', "", "", "hostId=h1", "", "", "", "", "", "", ""],
