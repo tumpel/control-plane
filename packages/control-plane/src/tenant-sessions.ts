@@ -2964,9 +2964,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
         set: { revokeAt: query`MIN(${hostDrains.revokeAt}, excluded.revoke_at)` },
       })
       .run();
+    await this.armAlarm();
     if (!gone) await this.moveDrained(tenantId, hostId, now);
     if (gone || this.drainDue(hostId, now)) return this.finishRevoke(tenantId, hostId, now);
-    await this.armAlarm();
   }
 
   private touchDrain(sessionId: string): void {

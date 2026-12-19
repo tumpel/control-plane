@@ -202,3 +202,39 @@ test("a final revoke whose transcript read fails keeps its drain, and the next a
   assert.equal((await world.session(session.sessionId)).state, "Failed");
   assert.deepEqual(world.tenantSql().exec("SELECT host_id FROM host_drains").toArray(), []);
 });
+
+test("a removal whose transcript read fails answers 500, keeps its drain armed, and the alarm settles the turn and the session", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  await world.holdsAgentCredentials();
+  const host = await world.online(world.owner, "box", { protocolVersion: 44 });
+  const session = await world.startSession({ prompt: "run while the host is removed", tags: [] });
+  const offer = host.takeOffer();
+  await host.claims(offer);
+  const list = world.store.list.bind(world.store);
+  let refusals = 1;
+  t.mock.method(world.store, "list", async (options?: Parameters<typeof list>[0]) => {
+    if (refusals > 0 && options?.prefix?.includes(session.sessionId)) {
+      refusals -= 1;
+      throw new Error("the transcript store is unreachable");
+    }
+    return list(options);
+  });
+
+  const removed = await world.fetch(world.owner, "DELETE", `/v1/hosts/${host.hostId}`);
+  assert.equal(removed.status, 500);
+  assert.deepEqual(
+    world
+      .tenantSql()
+      .exec("SELECT host_id FROM host_drains")
+      .toArray()
+      .map((row) => row.host_id),
+    [host.hostId],
+  );
+  assert.equal(await world.alarmStep(), true);
+
+  const failed = await world.turn(offer.turnId);
+  assert.equal(failed.state === "Failed" && failed.reason, "HostRevoked");
+  assert.equal((await world.session(session.sessionId)).state, "Failed");
+  assert.deepEqual(world.tenantSql().exec("SELECT host_id FROM host_drains").toArray(), []);
+});
