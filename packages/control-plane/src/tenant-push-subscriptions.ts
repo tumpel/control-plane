@@ -588,9 +588,12 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
         repository: sessions.repository,
       })
       .from(pushSubscriptions)
-      .innerJoin(
+      .leftJoin(
         pushSubscriptionEvents,
-        eq(pushSubscriptionEvents.pushSubscriptionId, pushSubscriptions.pushSubscriptionId),
+        and(
+          eq(pushSubscriptionEvents.pushSubscriptionId, pushSubscriptions.pushSubscriptionId),
+          eq(pushSubscriptionEvents.event, event.event),
+        ),
       )
       .innerJoin(
         sessions,
@@ -601,7 +604,12 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
             : eq(pushSubscriptions.principalId, principalId),
         ),
       )
-      .where(and(eq(pushSubscriptionEvents.event, event.event), isNull(pushSubscriptions.disabledAt)))
+      .where(
+        and(
+          principalId === undefined ? eq(pushSubscriptionEvents.event, event.event) : undefined,
+          isNull(pushSubscriptions.disabledAt),
+        ),
+      )
       .all();
     for (const target of targets) {
       db.insert(pushDeliveries)

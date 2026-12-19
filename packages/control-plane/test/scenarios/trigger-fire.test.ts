@@ -5,7 +5,8 @@ import { TriggerSchema, WhoamiWithEndpointSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { newId } from "../../src/id.ts";
 import { INSTALLATION_ID, installApp } from "./harness/github.ts";
-import { TENANT_ID, type World } from "./harness/world.ts";
+import { PushService } from "./harness/push.ts";
+import { PRINCIPAL_ID, TENANT_ID, type World } from "./harness/world.ts";
 import { startBox } from "./signal-fixtures.ts";
 import { foremanIdle, statusTrigger, tool, turnToken } from "./trigger-fixtures.ts";
 
@@ -189,6 +190,41 @@ test("a refused trigger send reaches the subscription of the Foreman that armed 
     )
     .toArray();
   assert.deepEqual(otherTurns, []);
+});
+
+test("a person who armed a refused trigger receives it on their registered device", async (t) => {
+  const { world, personaId, foreman } = await armed(t);
+  const pushes = await PushService.listen();
+  t.after(() => pushes.close());
+  for (const [principalId, device] of [
+    [PRINCIPAL_ID, "owner"],
+    ["principal-other", "other"],
+  ] as const) {
+    await world.call("createPushSubscription", {
+      tenantId: TENANT_ID,
+      principalId,
+      subscription: { ...(await pushes.device(device)), events: ["TurnCompleted"] },
+      now: Date.now(),
+    });
+  }
+  const response = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/triggers",
+    JSON.stringify({
+      ...statusTrigger("owner-wake", personaId, foreman.session.sessionId),
+      prompt: "use {{missing}}",
+    }),
+  );
+  assert.equal(response.status, 200, await response.clone().text());
+  const trigger = TriggerSchema.parse(await response.json());
+  assert.equal((await deliver(world, "status", status("success"))).status, 204);
+  await world.settle();
+  assert.deepEqual(pushes.received.map(({ name }) => name), ["owner"]);
+  const [delivery] = pushes.received;
+  assert.ok(delivery);
+  assert.match(delivery.notification.body, /lacks missing/);
+  assert.equal(delivery.notification.path, `/t/${TENANT_ID}/triggers/${trigger.triggerId}`);
 });
 
 test("a delivery that loses the claim to a concurrent one commits no turn, and a redelivery commits nothing", async (t) => {
