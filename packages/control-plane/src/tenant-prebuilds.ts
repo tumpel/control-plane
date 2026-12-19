@@ -1,7 +1,10 @@
 import { PrebuildFailureSchema, PrebuildSchema } from "@tumpel/schemas";
+import { sql } from "drizzle-orm";
 import type { z } from "zod";
+import { durableDb } from "./db/client.ts";
 import { type GitHubRepository, type Permissions, REPOSITORY_TOKEN, repositoryCredential } from "./github.ts";
 import type { ConfigSource } from "./prebuild-inputs.ts";
+import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { TenantPushSubscriptions } from "./tenant-push-subscriptions.ts";
 import { type FailureReport, type NewSession, PREBUILD_ARCHITECTURE, type Started } from "./tenant-sessions";
 
@@ -97,25 +100,53 @@ const toPrebuild = (tenantId: string, row: PrebuildRow): Prebuild =>
   });
 
 export abstract class TenantPrebuilds extends TenantPushSubscriptions {
-  protected listPrebuilds(tenantId: string, repository: string | null): Prebuild[] {
-    return this.ctx.storage.sql
-      .exec<PrebuildRow>(
-        `${PREBUILD_SELECT} WHERE ?1 IS NULL OR repository = ?1 ORDER BY prebuilds.created_at DESC, prebuilds.rowid DESC`,
-        repository,
-      )
-      .toArray()
-      .map((row) => toPrebuild(tenantId, row));
-  }
-
-  protected listLatestPrebuilds(tenantId: string): Prebuild[] {
-    return this.ctx.storage.sql
-      .exec<PrebuildRow>(
-        `${PREBUILD_SELECT} WHERE prebuilds.rowid IN (SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER
-        (PARTITION BY repository ORDER BY created_at DESC, rowid DESC) AS newness FROM prebuilds) WHERE newness = 1)
-        ORDER BY repository`,
-      )
-      .toArray()
-      .map((row) => toPrebuild(tenantId, row));
+  protected listPrebuilds(
+    {
+      tenantId,
+      repository,
+      personaId,
+      search,
+      order = "CreatedDescending",
+      limit = 100,
+      after,
+    }: TenantInput<"listPrebuilds">,
+    latest = false,
+  ): TenantResult<"listPrebuilds"> {
+    const key = order.startsWith("Created") ? "created_at" : "updated_at";
+    const column = sql.raw(`prebuilds.${key}`);
+    const ascending = order.endsWith("Ascending");
+    const direction = sql.raw(ascending ? "ASC" : "DESC");
+    const predicates = [];
+    if (latest) {
+      predicates.push(sql`prebuilds.rowid IN (
+        SELECT rowid FROM (
+          SELECT rowid, ROW_NUMBER() OVER (PARTITION BY repository ORDER BY created_at DESC, rowid DESC) AS newness
+          FROM prebuilds
+        ) WHERE newness = 1
+      )`);
+    }
+    if (repository !== null) predicates.push(sql`repository = ${repository}`);
+    if (personaId !== undefined) predicates.push(sql`persona_id = ${personaId}`);
+    if (search !== undefined) predicates.push(sql`instr(lower(repository), ${search.toLowerCase()}) > 0`);
+    if (after !== undefined) {
+      const separator = after.indexOf(":");
+      const comparison = sql.raw(ascending ? ">" : "<");
+      predicates.push(
+        sql`(${column}, prebuilds.prebuild_id) ${comparison}
+          (${Number(after.slice(0, separator))}, ${after.slice(separator + 1)})`,
+      );
+    }
+    const where = predicates.length === 0 ? sql.empty() : sql`WHERE ${sql.join(predicates, sql` AND `)}`;
+    const rows = durableDb(this.ctx.storage, {}).all<PrebuildRow>(sql`
+      ${sql.raw(PREBUILD_SELECT)} ${where}
+      ORDER BY ${column} ${direction}, prebuilds.prebuild_id ${direction}
+      LIMIT ${limit + 1}
+    `);
+    const last = rows.length > limit ? rows[limit - 1] : undefined;
+    return {
+      prebuilds: rows.slice(0, limit).map((row) => toPrebuild(tenantId, row)),
+      nextCursor: last === undefined ? null : `${last[key]}:${last.prebuild_id}`,
+    };
   }
 
   protected getPrebuild(tenantId: string, prebuildId: string): Prebuild | null {
