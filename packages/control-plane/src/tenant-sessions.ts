@@ -5242,7 +5242,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         ? []
         : [
             { name: RECALL_TOKEN_VARIABLE, value: recallToken },
-            { name: RECALL_ENDPOINT_VARIABLE, value: new URL(recall.url).origin },
+            { name: RECALL_ENDPOINT_VARIABLE, value: new URL(recall.url).origin, secret: false },
           ];
     const turnKey = await keyStoreOf(this.env).signingKey(TURN_TOKEN_PURPOSE);
     const tumpelMcp = this.tumpelMcp(session.session_id);
@@ -5359,14 +5359,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .from(tenantSchema.sessionSpineItems)
       .where(eq(tenantSchema.sessionSpineItems.sessionId, session.session_id))
       .get();
-    if (spine !== undefined) variables.push({ name: "RECALL_SPINE_ITEM", value: spine.spineItem });
-    variables.push({ name: "TUMPEL_SESSION_ID", value: session.session_id });
-    if (tumpelMcp) variables.push({ name: "TUMPEL_ENDPOINT", value: session.endpoint });
+    if (spine !== undefined) variables.push({ name: "RECALL_SPINE_ITEM", value: spine.spineItem, secret: false });
+    variables.push({ name: "TUMPEL_SESSION_ID", value: session.session_id, secret: false });
+    if (tumpelMcp) variables.push({ name: "TUMPEL_ENDPOINT", value: session.endpoint, secret: false });
     if (recall !== undefined) {
       const hostName = guest.host.name.trim();
       const sessionName = session.name?.trim();
-      if (hostName) variables.push({ name: "RECALL_HOST", value: hostName });
-      if (sessionName) variables.push({ name: "RECALL_SESSION_NAME", value: sessionName });
+      if (hostName) variables.push({ name: "RECALL_HOST", value: hostName, secret: false });
+      if (sessionName) variables.push({ name: "RECALL_SESSION_NAME", value: sessionName, secret: false });
     }
     const repositoryHolder = union.members.find(({ row }) => row.name === REPOSITORY_TOKEN && row.kind === "Variable");
     const identity = await this.commitIdentityOf(

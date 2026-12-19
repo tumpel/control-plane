@@ -51,6 +51,7 @@ import {
 import { newId } from "../../src/id.ts";
 import type { ReleaseManifest } from "../../src/releases.ts";
 import { steerSettings } from "../../src/steer.ts";
+import { PrepareOfferResultSchema } from "../../src/tenant-api.ts";
 import { CLAUDE_CODE_AMD64_RELEASE } from "../release-fixture.ts";
 import { TEST_SETTINGS } from "../timing.ts";
 import { GITHUB_TOKEN_PREFIX, installApp, PREBUILT_HEAD, storeApp } from "./harness/github.ts";
@@ -920,7 +921,7 @@ suite("sessions", () => {
     assert.equal(new URL(next.snapshots[0]?.downloadUrl ?? "").searchParams.get("X-Tumpel-Method"), "GET");
   });
 
-  test("turn offers for recall carry the host name and the stored session name", async (t) => {
+  test("turn offers for recall carry the host name and the stored session name, marked not secret", async (t) => {
     const secret = `whsec_${Buffer.from("scenario signing key").toString("base64")}`;
     const origin = "https://recall.example.com";
     const outbound = globalThis.fetch.bind(globalThis);
@@ -953,7 +954,14 @@ suite("sessions", () => {
     const { secretSetId } = await getJson(`/v1/personas/${start.personaId}`, PersonaSchema);
     const persona = await tool(
       "tumpel_persona_create",
-      { name: "Recall", harness: "ClaudeCode", secretSetId, connectorIds: [recall.connectorId], files: [] },
+      {
+        name: "Recall",
+        harness: "ClaudeCode",
+        secretSetId,
+        connectorIds: [recall.connectorId],
+        files: [],
+        tumpelMcp: true,
+      },
       PersonaSchema,
     );
     const listed = await tool("tumpel_host_list", {}, HostSchema.array());
@@ -961,7 +969,7 @@ suite("sessions", () => {
     assert.ok(listedHost);
     const started = await tool(
       "tumpel_session_start",
-      { ...start, personaId: persona.personaId, prompt: "name the box" },
+      { ...start, personaId: persona.personaId, prompt: "name the box", spineItem: `${origin}/items/spine` },
       StartedSessionSchema,
     );
     const { sessionId, name } = started.session;
@@ -983,7 +991,39 @@ suite("sessions", () => {
     const handovers = await tool("tumpel_session_handovers", { sessionId }, CredentialHandoverSchema.array());
     assert.deepEqual(
       handovers.map((handover) => handover.variableNames),
-      [["ANTHROPIC_API_KEY", "GITHUB_TOKEN", "TUMPEL_SESSION_ID", "RECALL_HOST", "RECALL_SESSION_NAME"]],
+      [
+        [
+          "ANTHROPIC_API_KEY",
+          "GITHUB_TOKEN",
+          "RECALL_SPINE_ITEM",
+          "TUMPEL_SESSION_ID",
+          "TUMPEL_ENDPOINT",
+          "RECALL_HOST",
+          "RECALL_SESSION_NAME",
+        ],
+      ],
+    );
+    const { prepared } = PrepareOfferResultSchema.parse(
+      await world.callTenant(tenantId, "prepareOffer", {
+        tenantId,
+        turnId: offer.turnId,
+        boxId: offer.boxId,
+        hostId,
+        now: Date.now(),
+      }),
+    );
+    assert.equal(prepared.kind, "Ready");
+    assert.deepEqual(
+      prepared.credential.variables.map(({ name, secret }) => [name, secret]),
+      [
+        ["ANTHROPIC_API_KEY", undefined],
+        ["GITHUB_TOKEN", undefined],
+        ["RECALL_SPINE_ITEM", false],
+        ["TUMPEL_SESSION_ID", false],
+        ["TUMPEL_ENDPOINT", false],
+        ["RECALL_HOST", false],
+        ["RECALL_SESSION_NAME", false],
+      ],
     );
 
     await host.claims(offer);
