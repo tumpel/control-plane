@@ -102,7 +102,7 @@ import manifest from "../package.json";
 import { issues, type Problem, readBoundedJson } from "./http";
 import { MCP_PATH } from "./oauth";
 import { PagedSessionListQuerySchema } from "./sessions";
-import { PagedPrebuildListQuerySchema } from "./tenant-api.ts";
+import { PagedPrebuildLatestListQuerySchema, PagedPrebuildListQuerySchema } from "./tenant-api.ts";
 
 const MODERN_VERSION = "2026-07-28";
 const LATEST_LEGACY = "2025-11-25";
@@ -667,8 +667,8 @@ export const TOOLS: ToolDefinition[] = [
     "tumpel_prebuild_list_latest",
     "GET",
     "/v1/prebuilds/latest",
-    NO_ARGUMENTS,
-    "List the newest prebuild of each repository the tenant has prebuilt, ordered by repository.",
+    PagedPrebuildLatestListQuerySchema,
+    "List the newest prebuild from each repository, ordered by creation time descending by default. Filter by personaId or search for text in the repository. Returns items and nextCursor. Pass nextCursor as after for the next page.",
   ),
   rest(
     "tumpel_claude_setup_start",

@@ -1,6 +1,9 @@
 import {
+  ListLatestPrebuildsInputSchema,
+  ListLatestPrebuildsResultSchema,
   ListPrebuildsInputSchema,
   ListPrebuildsResultSchema,
+  PrebuildLatestListQuerySchema,
   PrebuildListQuerySchema,
   TenantApiProtocol as PrebuildTenantApiProtocol,
 } from "@tumpel/prebuild-schemas";
@@ -111,8 +114,6 @@ import {
   ListEventsResultSchema,
   ListHostUsageInputSchema,
   ListHostUsageResultSchema,
-  ListLatestPrebuildsInputSchema,
-  ListLatestPrebuildsResultSchema,
   ListPersonasInputSchema,
   ListPersonasResultSchema,
   ListPinsInputSchema,
@@ -266,7 +267,9 @@ const prebuildAfter = PrebuildListQuerySchema.shape.after
   .regex(/^\d{1,15}:[\s\S]{1,64}$/, "use the nextCursor from the previous page")
   .optional();
 export const PagedPrebuildListQuerySchema = PrebuildListQuerySchema.extend({ after: prebuildAfter });
+export const PagedPrebuildLatestListQuerySchema = PrebuildLatestListQuerySchema.extend({ after: prebuildAfter });
 const ListPrebuildsInput = ListPrebuildsInputSchema.extend({ after: prebuildAfter });
+const ListLatestPrebuildsInput = ListLatestPrebuildsInputSchema.extend({ after: prebuildAfter });
 const ReadPersonaSecretKeysInputSchema = GetPersonaInputSchema.pick({ tenantId: true, personaId: true });
 const ReadSecretSetKeysInputSchema = ReadPersonaSecretKeysInputSchema.pick({ tenantId: true }).extend({
   secretSetIds: StoredPersonaSchema.shape.secretSetIds,
@@ -515,7 +518,7 @@ export const TENANT_OPERATIONS = {
   writeClaudeSetupToken: { input: WriteClaudeSetupTokenInputSchema, result: WriteClaudeSetupTokenResultSchema },
   prepareClaudeSetup: { input: PrepareClaudeSetupInputSchema, result: PrepareClaudeSetupResultSchema },
   listPrebuilds: { input: ListPrebuildsInput, result: ListPrebuildsResultSchema },
-  listLatestPrebuilds: { input: ListLatestPrebuildsInputSchema, result: ListLatestPrebuildsResultSchema },
+  listLatestPrebuilds: { input: ListLatestPrebuildsInput, result: ListLatestPrebuildsResultSchema },
   getPrebuild: { input: GetPrebuildInputSchema, result: GetPrebuildResultSchema },
   heldPrebuild: { input: HeldPrebuildInputSchema, result: HeldPrebuildResultSchema },
   startHostPrebuild: { input: StartHostPrebuildInputSchema, result: StartHostPrebuildResultSchema },
@@ -622,7 +625,7 @@ const EnvelopeSchema = z.object({ tenantApiVersion: z.int(), operation: z.string
 const known = (operation: string): operation is TenantOperation => Object.hasOwn(TENANT_OPERATIONS, operation);
 
 const protocolOf = (operation: string): { Oldest: number; Version: number } =>
-  operation === "listPrebuilds" ? PrebuildTenantApiProtocol : TenantApiProtocol;
+  operation === "listPrebuilds" || operation === "listLatestPrebuilds" ? PrebuildTenantApiProtocol : TenantApiProtocol;
 
 const invalid = (operation: string, error: z.ZodError): TenantRefusal => ({
   refusal: "TenantRequestInvalid",

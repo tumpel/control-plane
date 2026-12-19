@@ -100,20 +100,31 @@ const toPrebuild = (tenantId: string, row: PrebuildRow): Prebuild =>
   });
 
 export abstract class TenantPrebuilds extends TenantPushSubscriptions {
-  protected listPrebuilds({
-    tenantId,
-    repository,
-    personaId,
-    search,
-    order = "CreatedDescending",
-    limit = 100,
-    after,
-  }: TenantInput<"listPrebuilds">): TenantResult<"listPrebuilds"> {
+  protected listPrebuilds(
+    {
+      tenantId,
+      repository,
+      personaId,
+      search,
+      order = "CreatedDescending",
+      limit = 100,
+      after,
+    }: TenantInput<"listPrebuilds">,
+    latest = false,
+  ): TenantResult<"listPrebuilds"> {
     const key = order.startsWith("Created") ? "created_at" : "updated_at";
     const column = sql.raw(`prebuilds.${key}`);
     const ascending = order.endsWith("Ascending");
     const direction = sql.raw(ascending ? "ASC" : "DESC");
     const predicates = [];
+    if (latest) {
+      predicates.push(sql`prebuilds.rowid IN (
+        SELECT rowid FROM (
+          SELECT rowid, ROW_NUMBER() OVER (PARTITION BY repository ORDER BY created_at DESC, rowid DESC) AS newness
+          FROM prebuilds
+        ) WHERE newness = 1
+      )`);
+    }
     if (repository !== null) predicates.push(sql`repository = ${repository}`);
     if (personaId !== undefined) predicates.push(sql`persona_id = ${personaId}`);
     if (search !== undefined) predicates.push(sql`instr(lower(repository), ${search.toLowerCase()}) > 0`);
@@ -136,17 +147,6 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       prebuilds: rows.slice(0, limit).map((row) => toPrebuild(tenantId, row)),
       nextCursor: last === undefined ? null : `${last[key]}:${last.prebuild_id}`,
     };
-  }
-
-  protected listLatestPrebuilds(tenantId: string): Prebuild[] {
-    return this.ctx.storage.sql
-      .exec<PrebuildRow>(
-        `${PREBUILD_SELECT} WHERE prebuilds.rowid IN (SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER
-        (PARTITION BY repository ORDER BY created_at DESC, rowid DESC) AS newness FROM prebuilds) WHERE newness = 1)
-        ORDER BY repository`,
-      )
-      .toArray()
-      .map((row) => toPrebuild(tenantId, row));
   }
 
   protected getPrebuild(tenantId: string, prebuildId: string): Prebuild | null {

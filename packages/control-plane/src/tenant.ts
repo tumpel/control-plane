@@ -931,7 +931,7 @@ export class Tenant extends TenantArbiters {
       prepared: await this.prepareClaudeSetup(tenantId, stored, hostId, now),
     }),
     listPrebuilds: (input) => this.listPrebuilds(input),
-    listLatestPrebuilds: ({ tenantId }) => ({ prebuilds: this.listLatestPrebuilds(tenantId) }),
+    listLatestPrebuilds: (input) => this.listPrebuilds({ ...input, repository: null }, true),
     getPrebuild: ({ tenantId, prebuildId }) => ({ prebuild: this.getPrebuild(tenantId, prebuildId) }),
     heldPrebuild: ({ tenantId, key }) => ({ prebuild: this.heldPrebuild(tenantId, key) }),
     startHostPrebuild: async ({ tenantId, commit, input, apiOrigin, now }) => ({

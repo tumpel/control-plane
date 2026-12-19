@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { PrebuildPageSchema } from "@tumpel/prebuild-schemas";
-import { PrebuildSchema, ProblemSchema } from "@tumpel/schemas";
+import { ProblemSchema } from "@tumpel/schemas";
 import { World } from "./harness/world.ts";
 
 test("prebuilds page by timestamp and ID after applying repository and persona filters", async (t) => {
@@ -9,12 +9,15 @@ test("prebuilds page by timestamp and ID after applying repository and persona f
   t.after(() => world.close());
   const app = "https://github.com/acme/app";
   const docs = "https://github.com/acme/docs";
+  const tools = "https://github.com/acme/tools";
   for (const [id, personaId, repository, createdAt, updatedAt] of [
     ["a", "writer", app, 1, 6],
     ["b", "writer", app, 2, 4],
     ["c", "writer", app, 2, 3],
     ["d", "reader", app, 3, 5],
-    ["e", "writer", docs, 4, 4],
+    ["e", "reader", docs, 4, 4],
+    ["f", "reader", tools, 1, 1],
+    ["g", "writer", tools, 2, 2],
   ] as const) {
     world.tenantSql().exec(
       `INSERT INTO prebuilds (prebuild_id, persona_id, repository, default_branch, input_digest, guest_image_digest,
@@ -31,8 +34,8 @@ test("prebuilds page by timestamp and ID after applying repository and persona f
     );
   }
 
-  const list = async (query: Record<string, string>) => {
-    const response = await world.fetch(world.owner, "GET", `/v1/prebuilds?${new URLSearchParams(query)}`);
+  const list = async (query: Record<string, string>, path = "/v1/prebuilds") => {
+    const response = await world.fetch(world.owner, "GET", `${path}?${new URLSearchParams(query)}`);
     assert.equal(response.status, 200, await response.clone().text());
     const { items, nextCursor } = PrebuildPageSchema.parse(await response.json());
     return { ids: items.map((item) => item.prebuildId), nextCursor };
@@ -60,12 +63,13 @@ test("prebuilds page by timestamp and ID after applying repository and persona f
   assert.equal(invalid.status, 400);
   assert.match(ProblemSchema.parse(await invalid.json()).detail, /after/);
 
-  const latest = await world.fetch(world.owner, "GET", "/v1/prebuilds/latest");
-  assert.equal(latest.status, 200);
-  assert.deepEqual(
-    PrebuildSchema.array()
-      .parse(await latest.json())
-      .map((item) => item.prebuildId),
-    ["d", "e"],
-  );
+  const latestPath = "/v1/prebuilds/latest";
+  const latestQuery = { personaId: "reader", order: "UpdatedAscending", limit: "1" };
+  const latest = await list(latestQuery, latestPath);
+  assert.deepEqual(latest.ids, ["e"]);
+  assert.ok(latest.nextCursor);
+  assert.deepEqual(await list({ ...latestQuery, after: latest.nextCursor }, latestPath), {
+    ids: ["d"],
+    nextCursor: null,
+  });
 });

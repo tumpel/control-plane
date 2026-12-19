@@ -28,7 +28,7 @@ import { SHIPPED_TEMPLATES } from "./prebuild-templates.ts";
 import { type ReleaseBaseImage, readRelease, releaseUnreadable, rootfsKey } from "./releases";
 import { placed } from "./sessions";
 import { TEMPLATE_PATH } from "./template-pull-request.ts";
-import { PagedPrebuildListQuerySchema, tenantApi } from "./tenant-api.ts";
+import { PagedPrebuildLatestListQuerySchema, PagedPrebuildListQuerySchema, tenantApi } from "./tenant-api.ts";
 import type { Prebuild, PrebuildFailure } from "./tenant-prebuilds";
 import { PREBUILD_ARCHITECTURE } from "./tenant-sessions";
 import { toolchainFindings } from "./toolchain-files.ts";
@@ -300,8 +300,17 @@ export const listPrebuilds = async (
   return ok({ items: prebuilds, nextCursor });
 };
 
-export const listLatestPrebuilds = async (env: Env, caller: Caller): Promise<Prebuild[]> =>
-  (await tenantApi(env.TENANT, caller.tenantId).call("listLatestPrebuilds", { tenantId: caller.tenantId })).prebuilds;
+const listLatestPrebuilds = async (
+  env: Env,
+  caller: Caller,
+  query: z.infer<typeof PagedPrebuildLatestListQuerySchema>,
+): Promise<z.infer<typeof PrebuildPageSchema>> => {
+  const { prebuilds, nextCursor } = await tenantApi(env.TENANT, caller.tenantId).call("listLatestPrebuilds", {
+    ...query,
+    tenantId: caller.tenantId,
+  });
+  return { items: prebuilds, nextCursor };
+};
 
 export const getPrebuild = async (env: Env, caller: Caller, prebuildId: string): Promise<Outcome<Prebuild>> => {
   const { prebuild } = await tenantApi(env.TENANT, caller.tenantId).call("getPrebuild", {
@@ -346,7 +355,6 @@ export const handlePrebuilds = async (
   if (!latest && !preview && !collection && !(one !== null && request.method === "GET")) return null;
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
-  if (latest) return json(await listLatestPrebuilds(env, caller));
   if (preview) {
     const body = await parseBody(request, PreviewRequestSchema, "prebuilds.preview");
     if (!body.ok) return body.response;
@@ -357,16 +365,18 @@ export const handlePrebuilds = async (
     if (!body.ok) return body.response;
     return answer(await startPrebuild(env, caller, body.value, url.origin, Date.now()));
   }
-  if (collection) {
-    const query = PagedPrebuildListQuerySchema.safeParse(queryOf(url, ["limit"]));
+  if (latest || collection) {
+    const schema = latest ? PagedPrebuildLatestListQuerySchema : PagedPrebuildListQuerySchema;
+    const query = schema.safeParse(queryOf(url, ["limit"]));
     if (!query.success) {
       return problem(400, {
         code: "InvalidRequest",
         title: "Invalid query",
-        detail: `prebuilds.list refused the query: ${issues(query.error)}`,
-        fix: "Use a limit from 1 to 100 and pass the previous page's nextCursor as after, or leave after out",
+        detail: `prebuilds.${latest ? "listLatest" : "list"} refused the query: ${issues(query.error)}`,
+        fix: "Use CreatedDescending, CreatedAscending, UpdatedDescending or UpdatedAscending for order. Use 1 to 200 characters for search, 1 to 64 for personaId and 1 to 100 for limit. Pass the previous page's nextCursor as after.",
       });
     }
+    if (latest) return json(await listLatestPrebuilds(env, caller, query.data));
     return answer(await listPrebuilds(env, caller, query.data));
   }
   const raw = decodeURIComponent(one?.[1] ?? "");
