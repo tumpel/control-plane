@@ -286,7 +286,8 @@ test("a signed-in owner signs up, logs a device in, and is the same principal ov
     "It then reads the current state once with gh. It ends its turn and never polls.",
     "When it wakes, it reads the pull request before acting. On a push, it replaces its triggers for the old head with triggers for the new one.",
     "It creates a new trigger if it still waits, and deletes its other triggers for that pull request once it is done.",
-    "A refused send leaves its trigger armed and is shown in tumpel_events_list, but nothing re-sends it.",
+    "A refused trigger send reaches the subscription of the session that armed it.",
+    "Archiving the target or stopping it after its subscription ends deletes its triggers.",
     "It gives each trigger a unique name, such as wake-<session>-pr-<n>-<event>.",
   ]) {
     assert.ok(instructions.includes(sentence), sentence);
