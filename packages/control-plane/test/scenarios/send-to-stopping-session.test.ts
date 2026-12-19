@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { ChannelProtocol } from "@tumpel/schemas";
 import { SnapshotRequestSchema } from "./harness/snapshot-chunks.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 
@@ -74,4 +75,73 @@ test("stopping a stopping session again with cancelTurn cancels the send that wa
   assert.equal(cancelled.state, "Failed");
   assert.equal(cancelled.reason, "Cancelled");
   assert.equal(SnapshotRequestSchema.parse(host.take("SnapshotRequest")).turnId, offer.turnId);
+});
+
+test("a host that reconnects while a send waits for the stop is told to tear the box down with its snapshot current", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
+  const { sessionId } = await world.startSession({
+    prompt: "release the box after this turn",
+    tags: [],
+    boxRetention: "Off",
+  });
+  const offer = host.takeOffer();
+  await host.claims(offer);
+  await host.says({
+    type: "TurnFailed",
+    turnId: offer.turnId,
+    reason: "HarnessExited",
+    detail: "the harness was killed: out of memory",
+    failedAt: new Date(Date.now()).toISOString(),
+  });
+  const resent = await world.sendTurn(sessionId, "resend the work");
+  await host.answersSnapshot(sessionId);
+  const teardown = await host.next("BoxTeardown");
+  await host.beats();
+
+  const back = await world.reconnect(host);
+  back.quiet();
+  await world.settle();
+
+  assert.deepEqual(
+    back.holdsWelcomed()?.map((hold) => [hold.sessionId, hold.snapshotCurrent]),
+    [[sessionId, true]],
+  );
+  assert.deepEqual(back.received("BoxTeardown"), [teardown]);
+  await back.says({ type: "BoxGone", sessionId, boxId: teardown.boxId });
+  assert.equal((await back.next("TurnOffer")).turnId, resent.turnId);
+});
+
+test("a send cancelled while the stop snapshot is live leaves the snapshot reply to tear the box down", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const { sessionId } = await world.startSession({
+    prompt: "release the box after this turn",
+    tags: [],
+    boxRetention: "Off",
+  });
+  const offer = host.takeOffer();
+  await host.claims(offer);
+  await host.says({
+    type: "TurnFailed",
+    turnId: offer.turnId,
+    reason: "HarnessExited",
+    detail: "the harness was killed: out of memory",
+    failedAt: new Date(Date.now()).toISOString(),
+  });
+  const resent = await world.sendTurn(sessionId, "resend the work");
+  await world.call("cancelTurn", {
+    tenantId: TENANT_ID,
+    turnId: resent.turnId,
+    cancelledBy: "owner@scenario.test",
+    now: Date.now(),
+  });
+  assert.equal((await world.turn(resent.turnId)).reason, "Cancelled");
+
+  await host.answersSnapshot(sessionId);
+
+  assert.equal((await host.next("BoxTeardown")).sessionId, sessionId);
+  assert.equal(host.holds("SnapshotRequest"), false);
 });

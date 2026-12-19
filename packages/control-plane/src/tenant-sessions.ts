@@ -1209,7 +1209,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const [row] = this.ctx.storage.sql
       .exec<TurnRow>(
         `SELECT v.* FROM (${TURN_SELECT}) AS v JOIN turns AS q ON q.turn_id = v.turn_id
-        WHERE v.session_id = ? AND ${NOT_FOLDED("v")} AND NOT (v.state = 'Offered' AND v.offer_sent = 0)
+        WHERE v.session_id = ? AND ${NOT_FOLDED("v")} AND (v.offer_sent = 1 OR v.state IN ('Running', 'Completed'))
         ORDER BY q.created_at DESC, q.rowid DESC LIMIT 1`,
         sessionId,
       )
@@ -1849,10 +1849,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async startBoxEviction(tenantId: string, evicted: SessionRow, now: number): Promise<void> {
     if (evicted.state !== "Idle") return;
-    const latest = this.latestTurn(evicted.session_id, null);
-    if (latest === null) throw new Error(`session ${evicted.session_id} has no turn, though a start always offers one`);
     this.setSessionState(evicted.session_id, "Stopping", now);
-    await this.stopBox(tenantId, { ...evicted, state: "Stopping" }, latest);
+    await this.stopBox(tenantId, { ...evicted, state: "Stopping" });
   }
 
   protected waitingTurns(sessionId: string): string[] {
@@ -2719,7 +2717,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       )
       .toArray();
     return rows.map((row) => {
-      const latest = this.latestTurn(row.session_id, null);
+      const latest = this.lastRanTurn(row.session_id);
       const hold: BoxHold = {
         sessionId: row.session_id,
         boxId: row.box_id,
@@ -2754,7 +2752,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       for (const { turn_id } of cancels) orders.push({ type: "TurnCancel", turnId: turn_id });
 
       if (this.sessionRow(sessionId)?.state !== "Stopping") continue;
-      const latest = this.latestTurn(sessionId, null);
+      const latest = this.lastRanTurn(sessionId);
       if (latest !== null) {
         const order = this.snapshotOrTeardown(sessionId, boxId, latest.turn_id);
         if (order !== null && order !== "Snapshot") orders.push(order);
@@ -2911,11 +2909,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
         await this.host(hostId).send({ type: "BoxDiscard", sessionId: session.session_id, boxId: session.box_id });
         continue;
       }
-      const latest = this.latestTurn(session.session_id, null);
-      if (latest === null)
-        throw new Error(`session ${session.session_id} has no turn, though a start always offers one`);
       this.setSessionState(session.session_id, "Stopping", now);
-      await this.stopBox(tenantId, { ...session, state: "Stopping" }, latest);
+      await this.stopBox(tenantId, { ...session, state: "Stopping" });
     }
   }
 
@@ -4101,8 +4096,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (session.state === "Stopping") {
       cancelResend(this.ctx.storage, sessionId);
       cancelWakes(this.ctx.storage, sessionId);
-      const latest = this.lastRanTurn(sessionId);
-      if (latest === null) throw new Error(`session ${sessionId} has no turn that ran, though a start always runs one`);
       if (cancelledBy !== null) {
         const detail = `${cancelledBy} stopped the session and cancelled the turn while it waited for the session to stop`;
         this.ctx.storage.transactionSync(() => {
@@ -4127,7 +4120,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         this.recordSnapshotFailure(expired, "NotAnswered", detail, iso(now));
       }
       if (live.length === 0) {
-        await this.stopBox(tenantId, session, latest);
+        await this.stopBox(tenantId, session);
         return { kind: "Stopping", session: this.presentSession(tenantId, sessionId) };
       }
       const stoppingOnBox = (): SessionRow | null => {
@@ -4177,13 +4170,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
         await this.host(session.host_id).send({ type: "TurnCancel", turnId: running });
       }
     }
-    const latest = this.latestTurn(sessionId, null);
-    if (latest === null) throw new Error(`session ${sessionId} has no turn, though a start always offers one`);
     this.setSessionState(sessionId, "Stopping", now);
     cancelResend(this.ctx.storage, sessionId);
     cancelWakes(this.ctx.storage, sessionId);
     const stopping = { ...session, state: "Stopping", updated_at: now };
-    await this.stopBox(tenantId, stopping, latest);
+    await this.stopBox(tenantId, stopping);
     return { kind: "Stopping", session: this.presentSession(tenantId, sessionId) };
   }
 
@@ -4411,7 +4402,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return held !== undefined;
   }
 
-  private async stopBox(tenantId: string, session: SessionRow, latest: TurnRow): Promise<void> {
+  private async stopBox(tenantId: string, session: SessionRow): Promise<void> {
+    const latest = this.lastRanTurn(session.session_id);
+    if (latest === null)
+      throw new Error(`session ${session.session_id} has no turn that ran, though a start always runs one`);
     const order = this.snapshotOrTeardown(session.session_id, session.box_id, latest.turn_id);
     if (order === null) return;
     if (order === "Snapshot") return this.requestSnapshot(tenantId, session, latest);
@@ -5772,7 +5766,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (next !== null && !release) return this.startWaiting(tenantId, turn.session_id, next);
     const settled = this.sessionRow(turn.session_id);
     if (settled?.state !== "Idle" && settled?.state !== "Stopping") return;
-    if (release) await this.stopBox(tenantId, settled, turn);
+    if (release) await this.stopBox(tenantId, settled);
     else await this.requestSnapshot(tenantId, settled, turn);
   }
 
@@ -6184,10 +6178,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.setSessionState(completed.session_id, "Stopping", now);
     if (next !== null) await this.startWaiting(tenantId, request.session_id, next);
     if (this.sessionRow(session.session_id)?.state === "Stopping") {
-      const ran = this.lastRanTurn(session.session_id);
-      if (ran === null)
-        throw new Error(`session ${session.session_id} answered snapshot ${request.snapshot_id} with no turn that ran`);
-      await this.stopBox(tenantId, session, ran);
+      await this.stopBox(tenantId, session);
     }
     await this.collectSnapshots(tenantId, request, now);
     return null;
