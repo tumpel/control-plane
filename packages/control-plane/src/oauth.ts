@@ -4,13 +4,25 @@ import {
   OAuthClientSchema,
   OAuthGrantSchema,
   OAuthTokenSchema,
+  PrincipalRoleSchema,
   ProtectedResourceMetadataSchema,
 } from "@tumpel/schemas";
+import { and, desc, eq, exists, gt, lte, max, notExists } from "drizzle-orm";
 import { z } from "zod";
 import { base64Url, randomToken, sameSecret, sha256Hex } from "./crypto";
+import {
+  memberships,
+  oauthClients,
+  oauthCodes,
+  oauthRefreshRotations,
+  oauthRequests,
+  oauthTokens,
+} from "./db/central-schema.ts";
+import { type CentralDb, centralDb } from "./db/client.ts";
+import { boundValue } from "./db/values.ts";
 import { fromBase64 } from "./envelope";
 import type { OAuthErrorCode } from "./http";
-import { type Caller, personCaller, type Role } from "./identity";
+import { type Caller, personCaller } from "./identity";
 
 export { MCP_PATH };
 
@@ -108,24 +120,35 @@ export const clientName = (name: string | undefined): string =>
   name !== undefined && name.trim() !== "" ? name.trim().slice(0, CLIENT_NAME_LIMIT) : "an MCP client";
 
 export const registerClient = async (
-  db: D1Database,
+  binding: D1Database,
   name: string,
   redirectUris: string[],
   now: number,
 ): Promise<OAuthClient> => {
   const clientId = randomToken();
+  const db = centralDb(binding);
   await db.batch([
+    db.delete(oauthClients).where(
+      and(
+        lte(oauthClients.createdAt, now - CLIENT_TTL_MS),
+        eq(oauthClients.firstParty, 0),
+        notExists(
+          db
+            .select({ clientId: oauthTokens.clientId })
+            .from(oauthTokens)
+            .where(and(eq(oauthTokens.clientId, oauthClients.clientId), gt(oauthTokens.expiresAt, now))),
+        ),
+        notExists(
+          db
+            .select({ clientId: oauthRequests.clientId })
+            .from(oauthRequests)
+            .where(and(eq(oauthRequests.clientId, oauthClients.clientId), gt(oauthRequests.expiresAt, now))),
+        ),
+      ),
+    ),
     db
-      .prepare(
-        `DELETE FROM oauth_clients WHERE created_at <= ?
-          AND first_party = 0
-          AND NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.client_id = oauth_clients.client_id AND t.expires_at > ?)
-          AND NOT EXISTS (SELECT 1 FROM oauth_requests r WHERE r.client_id = oauth_clients.client_id AND r.expires_at > ?)`,
-      )
-      .bind(now - CLIENT_TTL_MS, now, now),
-    db
-      .prepare("INSERT INTO oauth_clients (client_id, client_name, redirect_uris, created_at) VALUES (?, ?, ?, ?)")
-      .bind(clientId, name, JSON.stringify(redirectUris), now),
+      .insert(oauthClients)
+      .values({ clientId, clientName: name, redirectUris: JSON.stringify(redirectUris), createdAt: now }),
   ]);
   return OAuthClientSchema.parse({
     client_id: clientId,
@@ -145,15 +168,20 @@ export interface RegisteredClient {
   redirectUris: string[];
 }
 
-export const clientFor = async (db: D1Database, clientId: string): Promise<RegisteredClient | null> => {
-  const row = await db
-    .prepare("SELECT client_id, client_name, redirect_uris FROM oauth_clients WHERE client_id = ?")
-    .bind(clientId)
-    .first<{ client_id: string; client_name: string; redirect_uris: string }>();
-  if (row === null) return null;
-  const parsed: unknown = JSON.parse(row.redirect_uris);
+export const clientFor = async (binding: D1Database, clientId: string): Promise<RegisteredClient | null> => {
+  const row = await centralDb(binding)
+    .select({
+      clientId: oauthClients.clientId,
+      clientName: oauthClients.clientName,
+      redirectUris: oauthClients.redirectUris,
+    })
+    .from(oauthClients)
+    .where(eq(oauthClients.clientId, clientId))
+    .get();
+  if (row === undefined) return null;
+  const parsed: unknown = JSON.parse(row.redirectUris);
   const redirectUris = Array.isArray(parsed) ? parsed.filter((uri): uri is string => typeof uri === "string") : [];
-  return { clientId: row.client_id, clientName: row.client_name, redirectUris };
+  return { clientId: row.clientId, clientName: row.clientName, redirectUris };
 };
 
 export interface AuthorizeAsk {
@@ -224,70 +252,63 @@ export const redirectBack = (
 };
 
 export const startAuthorization = async (
-  db: D1Database,
+  binding: D1Database,
   ask: AuthorizeAsk,
   redirectUri: string,
   now: number,
 ): Promise<string> => {
   const requestId = randomToken();
+  const db = centralDb(binding);
   await db.batch([
-    db.prepare("DELETE FROM oauth_requests WHERE expires_at <= ?").bind(now),
-    db
-      .prepare(
-        `INSERT INTO oauth_requests (request_id, client_id, redirect_uri, state, state_sent, code_challenge, created_at,
-          expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .bind(
-        requestId,
-        ask.clientId,
-        redirectUri,
-        ask.state ?? "",
-        ask.state === null ? 0 : 1,
-        ask.codeChallenge,
-        now,
-        now + REQUEST_TTL_MS,
-      ),
+    db.delete(oauthRequests).where(lte(oauthRequests.expiresAt, now)),
+    db.insert(oauthRequests).values({
+      requestId,
+      clientId: ask.clientId,
+      redirectUri,
+      state: ask.state ?? "",
+      stateSent: ask.state === null ? 0 : 1,
+      codeChallenge: ask.codeChallenge,
+      createdAt: now,
+      expiresAt: now + REQUEST_TTL_MS,
+    }),
   ]);
   return requestId;
 };
 
 export const pendingAuthorization = async (
-  db: D1Database,
+  binding: D1Database,
   requestId: string,
   now: number,
 ): Promise<AuthorizationRequest | null> => {
-  const row = await db
-    .prepare(
-      `SELECT r.request_id, r.client_id, c.client_name, c.first_party, r.redirect_uri, r.state, r.state_sent,
-        r.code_challenge
-      FROM oauth_requests r JOIN oauth_clients c ON c.client_id = r.client_id
-      WHERE r.request_id = ? AND r.expires_at > ? AND r.spent = 0`,
-    )
-    .bind(requestId, now)
-    .first<{
-      request_id: string;
-      client_id: string;
-      client_name: string;
-      first_party: number;
-      redirect_uri: string;
-      state: string;
-      state_sent: number;
-      code_challenge: string;
-    }>();
-  if (row === null) return null;
+  const row = await centralDb(binding)
+    .select({
+      requestId: oauthRequests.requestId,
+      clientId: oauthRequests.clientId,
+      clientName: oauthClients.clientName,
+      redirectUri: oauthRequests.redirectUri,
+      state: oauthRequests.state,
+      stateSent: oauthRequests.stateSent,
+      codeChallenge: oauthRequests.codeChallenge,
+      firstParty: oauthClients.firstParty,
+    })
+    .from(oauthRequests)
+    .innerJoin(oauthClients, eq(oauthClients.clientId, oauthRequests.clientId))
+    .where(and(eq(oauthRequests.requestId, requestId), gt(oauthRequests.expiresAt, now), eq(oauthRequests.spent, 0)))
+    .get();
+  if (row === undefined) return null;
   return {
-    requestId: row.request_id,
-    clientId: row.client_id,
-    clientName: row.client_name,
-    redirectUri: row.redirect_uri,
-    state: row.state_sent === 0 ? null : row.state,
-    codeChallenge: row.code_challenge,
-    firstParty: row.first_party === 1,
+    requestId: row.requestId,
+    clientId: row.clientId,
+    clientName: row.clientName,
+    redirectUri: row.redirectUri,
+    state: row.stateSent === 0 ? null : row.state,
+    codeChallenge: row.codeChallenge,
+    firstParty: row.firstParty === 1,
   };
 };
 
-export const forgetAuthorization = async (db: D1Database, requestId: string): Promise<void> => {
-  await db.prepare("DELETE FROM oauth_requests WHERE request_id = ?").bind(requestId).run();
+export const forgetAuthorization = async (binding: D1Database, requestId: string): Promise<void> => {
+  await centralDb(binding).delete(oauthRequests).where(eq(oauthRequests.requestId, requestId)).run();
 };
 
 export interface RequestClient {
@@ -296,53 +317,48 @@ export interface RequestClient {
   spent: boolean;
 }
 
-export const requestClient = async (db: D1Database, requestId: string): Promise<RequestClient | null> => {
-  const row = await db
-    .prepare(
-      `SELECT c.client_name, r.redirect_uri, r.spent
-       FROM oauth_requests r
-       JOIN oauth_clients c ON c.client_id = r.client_id
-       WHERE r.request_id = ?`,
-    )
-    .bind(requestId)
-    .first<{ client_name: string; redirect_uri: string; spent: number }>();
-  if (row === null) return null;
-  const redirectUri = parsedUrl(row.redirect_uri);
+export const requestClient = async (binding: D1Database, requestId: string): Promise<RequestClient | null> => {
+  const row = await centralDb(binding)
+    .select({ clientName: oauthClients.clientName, redirectUri: oauthRequests.redirectUri, spent: oauthRequests.spent })
+    .from(oauthRequests)
+    .innerJoin(oauthClients, eq(oauthClients.clientId, oauthRequests.clientId))
+    .where(eq(oauthRequests.requestId, requestId))
+    .get();
+  if (row === undefined) return null;
+  const redirectUri = parsedUrl(row.redirectUri);
   if (redirectUri === null) return null;
-  return { clientName: row.client_name, redirectUri: redirectUri.toString(), spent: row.spent === 1 };
+  return { clientName: row.clientName, redirectUri: redirectUri.toString(), spent: row.spent === 1 };
 };
 
 export const grantCode = async (
-  db: D1Database,
+  binding: D1Database,
   request: AuthorizationRequest,
   caller: Caller,
   now: number,
 ): Promise<string | null> => {
+  const db = centralDb(binding);
   const spent = await db
-    .prepare(
-      "UPDATE oauth_requests SET spent = 1 WHERE request_id = ? AND spent = 0 AND expires_at > ? RETURNING request_id",
+    .update(oauthRequests)
+    .set({ spent: 1 })
+    .where(
+      and(eq(oauthRequests.requestId, request.requestId), eq(oauthRequests.spent, 0), gt(oauthRequests.expiresAt, now)),
     )
-    .bind(request.requestId, now)
-    .first<{ request_id: string }>();
-  if (spent === null) return null;
+    .returning({ requestId: oauthRequests.requestId })
+    .get();
+  if (spent === undefined) return null;
   const code = randomToken();
   await db.batch([
-    db.prepare("DELETE FROM oauth_codes WHERE expires_at <= ?").bind(now),
-    db
-      .prepare(
-        `INSERT INTO oauth_codes (code_sha256, client_id, tenant_id, principal_id, redirect_uri, code_challenge,
-          created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .bind(
-        await sha256Hex(code),
-        request.clientId,
-        caller.tenantId,
-        caller.principalId,
-        request.redirectUri,
-        request.codeChallenge,
-        now,
-        now + CODE_TTL_MS,
-      ),
+    db.delete(oauthCodes).where(lte(oauthCodes.expiresAt, now)),
+    db.insert(oauthCodes).values({
+      codeSha256: await sha256Hex(code),
+      clientId: request.clientId,
+      tenantId: caller.tenantId,
+      principalId: caller.principalId,
+      redirectUri: request.redirectUri,
+      codeChallenge: request.codeChallenge,
+      createdAt: now,
+      expiresAt: now + CODE_TTL_MS,
+    }),
   ]);
   return code;
 };
@@ -368,36 +384,27 @@ const tokenAnswer = (accessToken: string, refreshToken: string): OAuthToken =>
     scope: SCOPE,
   });
 
-const INSERT_TOKEN =
-  "INSERT INTO oauth_tokens (token_sha256, grant_id, client_id, tenant_id, principal_id, kind, created_at, expires_at)";
-
-const issue = async (db: D1Database, grant: Grant, now: number): Promise<OAuthToken> => {
+const issue = async (db: CentralDb, grant: Grant, now: number): Promise<OAuthToken> => {
   const accessToken = randomToken();
   const refreshToken = randomToken();
-  const insert = `${INSERT_TOKEN} VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
-  const row = async (token: string, kind: string, ttl: number) =>
-    db
-      .prepare(insert)
-      .bind(
-        await sha256Hex(token),
-        grant.grantId,
-        grant.clientId,
-        grant.tenantId,
-        grant.principalId,
-        kind,
-        now,
-        now + ttl,
-      );
+  const row = (tokenSha256: string, kind: string, ttl: number) =>
+    db.insert(oauthTokens).values({
+      tokenSha256,
+      ...grant,
+      kind,
+      createdAt: now,
+      expiresAt: now + ttl,
+    });
   await db.batch([
-    db.prepare("DELETE FROM oauth_tokens WHERE expires_at <= ?").bind(now),
-    await row(accessToken, "access", ACCESS_TTL_MS),
-    await row(refreshToken, "refresh", REFRESH_TTL_MS),
+    db.delete(oauthTokens).where(lte(oauthTokens.expiresAt, now)),
+    row(await sha256Hex(accessToken), "access", ACCESS_TTL_MS),
+    row(await sha256Hex(refreshToken), "refresh", REFRESH_TTL_MS),
   ]);
   return tokenAnswer(accessToken, refreshToken);
 };
 
-const revokeGrant = async (db: D1Database, grantId: string): Promise<void> => {
-  await db.prepare("DELETE FROM oauth_tokens WHERE grant_id = ?").bind(grantId).run();
+const revokeGrant = async (db: CentralDb, grantId: string): Promise<void> => {
+  await db.delete(oauthTokens).where(eq(oauthTokens.grantId, grantId)).run();
 };
 
 const refuseGrant = (error: OAuthErrorCode, description: string): TokenOutcome => ({ ok: false, error, description });
@@ -411,7 +418,7 @@ export interface CodeRedemption {
 }
 
 export const redeemCode = async (
-  db: D1Database,
+  binding: D1Database,
   redemption: CodeRedemption,
   origin: string,
   now: number,
@@ -423,44 +430,45 @@ export const redeemCode = async (
     return refuseGrant("invalid_target", `resource must be ${resourceOf(origin)}`);
   }
   const codeHash = await sha256Hex(redemption.code);
+  const db = centralDb(binding);
   const spent = await db
-    .prepare(
-      "UPDATE oauth_codes SET spent = 1 WHERE code_sha256 = ? AND spent = 0 RETURNING client_id, tenant_id, principal_id, redirect_uri, code_challenge, expires_at",
-    )
-    .bind(codeHash)
-    .first<{
-      client_id: string;
-      tenant_id: string;
-      principal_id: string;
-      redirect_uri: string;
-      code_challenge: string;
-      expires_at: number;
-    }>();
-  if (spent === null) {
+    .update(oauthCodes)
+    .set({ spent: 1 })
+    .where(and(eq(oauthCodes.codeSha256, codeHash), eq(oauthCodes.spent, 0)))
+    .returning({
+      clientId: oauthCodes.clientId,
+      tenantId: oauthCodes.tenantId,
+      principalId: oauthCodes.principalId,
+      redirectUri: oauthCodes.redirectUri,
+      codeChallenge: oauthCodes.codeChallenge,
+      expiresAt: oauthCodes.expiresAt,
+    })
+    .get();
+  if (spent === undefined) {
     await revokeGrant(db, codeHash);
     return refuseGrant("invalid_grant", "the authorization code is unknown or already used");
   }
-  if (spent.expires_at <= now) return refuseGrant("invalid_grant", "the authorization code expired");
-  if (spent.client_id !== redemption.clientId) {
+  if (spent.expiresAt <= now) return refuseGrant("invalid_grant", "the authorization code expired");
+  if (spent.clientId !== redemption.clientId) {
     return refuseGrant("invalid_grant", "the authorization code was issued to another client");
   }
-  if (redemption.redirectUri !== spent.redirect_uri) {
+  if (redemption.redirectUri !== spent.redirectUri) {
     return refuseGrant("invalid_grant", "redirect_uri does not match the one the authorization carried");
   }
-  if (!(await pkceMatches(redemption.codeVerifier, spent.code_challenge))) {
+  if (!(await pkceMatches(redemption.codeVerifier, spent.codeChallenge))) {
     return refuseGrant("invalid_grant", "code_verifier does not match the code_challenge");
   }
   const grant = {
     grantId: codeHash,
-    clientId: spent.client_id,
-    tenantId: spent.tenant_id,
-    principalId: spent.principal_id,
+    clientId: spent.clientId,
+    tenantId: spent.tenantId,
+    principalId: spent.principalId,
   };
   return { ok: true, token: await issue(db, grant, now) };
 };
 
 export const refreshGrant = async (
-  db: D1Database,
+  binding: D1Database,
   refreshToken: string,
   clientId: string,
   origin: string,
@@ -471,24 +479,29 @@ export const refreshGrant = async (
     return refuseGrant("invalid_target", `resource must be ${resourceOf(origin)}`);
   }
   const refreshHash = await sha256Hex(refreshToken);
+  const db = centralDb(binding);
   const presented = await db
-    .prepare(
-      `SELECT t.grant_id, t.client_id, t.expires_at, t.spent, r.nonce FROM oauth_tokens t
-      LEFT JOIN oauth_refresh_rotations r ON r.parent_sha256 = t.token_sha256
-      WHERE t.token_sha256 = ? AND t.kind = 'refresh'`,
-    )
-    .bind(refreshHash)
-    .first<{ grant_id: string; client_id: string; expires_at: number; spent: number; nonce: string | null }>();
-  if (presented === null) return refuseGrant("invalid_grant", "the refresh token is unknown or revoked");
-  if (presented.client_id !== clientId) {
+    .select({
+      grantId: oauthTokens.grantId,
+      clientId: oauthTokens.clientId,
+      expiresAt: oauthTokens.expiresAt,
+      spent: oauthTokens.spent,
+      nonce: oauthRefreshRotations.nonce,
+    })
+    .from(oauthTokens)
+    .leftJoin(oauthRefreshRotations, eq(oauthRefreshRotations.parentSha256, oauthTokens.tokenSha256))
+    .where(and(eq(oauthTokens.tokenSha256, refreshHash), eq(oauthTokens.kind, "refresh")))
+    .get();
+  if (presented === undefined) return refuseGrant("invalid_grant", "the refresh token is unknown or revoked");
+  if (presented.clientId !== clientId) {
     return refuseGrant("invalid_grant", "the refresh token belongs to another client");
   }
   if (presented.spent === 1 && presented.nonce === null) {
-    await revokeGrant(db, presented.grant_id);
+    await revokeGrant(db, presented.grantId);
     return refuseGrant("invalid_grant", "the refresh token was already used");
   }
   if (presented.spent === 1 && presented.nonce !== null) return replayRotation(db, refreshToken, presented.nonce, now);
-  if (presented.expires_at <= now) return refuseGrant("invalid_grant", "the refresh token expired");
+  if (presented.expiresAt <= now) return refuseGrant("invalid_grant", "the refresh token expired");
   return rotate(db, refreshToken, refreshHash, clientId, now);
 };
 
@@ -498,8 +511,33 @@ const successorOf = async (nonce: string, parent: string): Promise<string> => {
   return base64Url(new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(parent))));
 };
 
+const insertGrantToken = (
+  db: CentralDb,
+  tokenSha256: string,
+  kind: string,
+  now: number,
+  expiresAt: number,
+  source: ReturnType<typeof and>,
+) =>
+  db.insert(oauthTokens).select(
+    db
+      .select({
+        tokenSha256: boundValue("tokenSha256", tokenSha256),
+        grantId: oauthTokens.grantId,
+        clientId: oauthTokens.clientId,
+        tenantId: oauthTokens.tenantId,
+        principalId: oauthTokens.principalId,
+        kind: boundValue("kind", kind),
+        createdAt: boundValue("createdAt", now),
+        expiresAt: boundValue("expiresAt", expiresAt),
+        spent: boundValue("spent", 0),
+      })
+      .from(oauthTokens)
+      .where(source),
+  );
+
 const rotate = async (
-  db: D1Database,
+  db: CentralDb,
   refreshToken: string,
   refreshHash: string,
   clientId: string,
@@ -508,37 +546,49 @@ const rotate = async (
   const nonce = randomToken();
   const successor = await successorOf(nonce, refreshToken);
   const accessToken = randomToken();
-  const rotated = "EXISTS (SELECT 1 FROM oauth_refresh_rotations WHERE parent_sha256 = ? AND nonce = ?)";
-  const insert = async (token: string, kind: string, ttl: number) =>
+  const byParent = eq(oauthRefreshRotations.parentSha256, refreshHash);
+  const rotated = exists(
     db
-      .prepare(
-        `${INSERT_TOKEN} SELECT ?, grant_id, client_id, tenant_id, principal_id, ?, ?, ? FROM oauth_tokens
-        WHERE token_sha256 = ? AND ${rotated}`,
-      )
-      .bind(await sha256Hex(token), kind, now, now + ttl, refreshHash, refreshHash, nonce);
-  const results = await db.batch<{ nonce: string }>([
+      .select({ nonce: oauthRefreshRotations.nonce })
+      .from(oauthRefreshRotations)
+      .where(and(byParent, eq(oauthRefreshRotations.nonce, nonce))),
+  );
+  const byHash = eq(oauthTokens.tokenSha256, refreshHash);
+  const parent = and(byHash, rotated);
+  const [, , , , , [rotation]] = await db.batch([
+    db.insert(oauthRefreshRotations).select(
+      db
+        .select({
+          parentSha256: boundValue("parentSha256", refreshHash),
+          nonce: boundValue("nonce", nonce),
+        })
+        .from(oauthTokens)
+        .where(
+          and(
+            byHash,
+            eq(oauthTokens.kind, "refresh"),
+            eq(oauthTokens.spent, 0),
+            eq(oauthTokens.clientId, clientId),
+            gt(oauthTokens.expiresAt, now),
+          ),
+        ),
+    ),
     db
-      .prepare(
-        `INSERT INTO oauth_refresh_rotations (parent_sha256, nonce) SELECT ?, ? FROM oauth_tokens
-        WHERE token_sha256 = ? AND kind = 'refresh' AND spent = 0 AND client_id = ? AND expires_at > ?`,
-      )
-      .bind(refreshHash, nonce, refreshHash, clientId, now),
-    db
-      .prepare(`UPDATE oauth_tokens SET spent = 1, expires_at = ? WHERE token_sha256 = ? AND ${rotated}`)
-      .bind(now + REFRESH_TTL_MS, refreshHash, refreshHash, nonce),
-    db.prepare(`DELETE FROM oauth_tokens WHERE expires_at <= ? AND ${rotated}`).bind(now, refreshHash, nonce),
-    await insert(accessToken, "access", ACCESS_TTL_MS),
-    await insert(successor, "refresh", REFRESH_TTL_MS),
-    db.prepare("SELECT nonce FROM oauth_refresh_rotations WHERE parent_sha256 = ?").bind(refreshHash),
+      .update(oauthTokens)
+      .set({ spent: 1, expiresAt: now + REFRESH_TTL_MS })
+      .where(parent),
+    db.delete(oauthTokens).where(and(lte(oauthTokens.expiresAt, now), rotated)),
+    insertGrantToken(db, await sha256Hex(accessToken), "access", now, now + ACCESS_TTL_MS, parent),
+    insertGrantToken(db, await sha256Hex(successor), "refresh", now, now + REFRESH_TTL_MS, parent),
+    db.select({ nonce: oauthRefreshRotations.nonce }).from(oauthRefreshRotations).where(byParent),
   ]);
-  const winner = results.at(-1)?.results[0]?.nonce;
-  if (winner === undefined) return refuseGrant("invalid_grant", "the refresh token expired or was revoked");
-  if (winner !== nonce) return replayRotation(db, refreshToken, winner, now);
+  if (rotation === undefined) return refuseGrant("invalid_grant", "the refresh token expired or was revoked");
+  if (rotation.nonce !== nonce) return replayRotation(db, refreshToken, rotation.nonce, now);
   return { ok: true, token: tokenAnswer(accessToken, successor) };
 };
 
 const replayRotation = async (
-  db: D1Database,
+  db: CentralDb,
   refreshToken: string,
   nonce: string,
   now: number,
@@ -546,79 +596,109 @@ const replayRotation = async (
   const successor = await successorOf(nonce, refreshToken);
   const successorHash = await sha256Hex(successor);
   const accessToken = randomToken();
+  const replacement = and(eq(oauthTokens.tokenSha256, successorHash), eq(oauthTokens.kind, "refresh"));
+  const spentGrant = db
+    .select({ grantId: oauthTokens.grantId })
+    .from(oauthTokens)
+    .where(and(replacement, eq(oauthTokens.spent, 1)));
   const [inserted, revoked] = await db.batch([
-    db
-      .prepare(
-        `${INSERT_TOKEN} SELECT ?, grant_id, client_id, tenant_id, principal_id, 'access', ?, ? FROM oauth_tokens
-        WHERE token_sha256 = ? AND kind = 'refresh' AND spent = 0 AND expires_at > ?`,
-      )
-      .bind(await sha256Hex(accessToken), now, now + ACCESS_TTL_MS, successorHash, now),
-    db
-      .prepare(
-        "DELETE FROM oauth_tokens WHERE grant_id = (SELECT grant_id FROM oauth_tokens WHERE token_sha256 = ? AND kind = 'refresh' AND spent = 1)",
-      )
-      .bind(successorHash),
+    insertGrantToken(
+      db,
+      await sha256Hex(accessToken),
+      "access",
+      now,
+      now + ACCESS_TTL_MS,
+      and(replacement, eq(oauthTokens.spent, 0), gt(oauthTokens.expiresAt, now)),
+    ),
+    db.delete(oauthTokens).where(eq(oauthTokens.grantId, spentGrant)),
   ]);
-  if (inserted?.meta.changes === 1) return { ok: true, token: tokenAnswer(accessToken, successor) };
-  if ((revoked?.meta.changes ?? 0) > 0) {
+  if (inserted.meta.changes === 1) return { ok: true, token: tokenAnswer(accessToken, successor) };
+  if (revoked.meta.changes > 0) {
     return refuseGrant("invalid_grant", "the refresh token was replaced and its replacement already used");
   }
   return refuseGrant("invalid_grant", "the refresh token expired or was revoked");
 };
 
-export const revokeToken = async (db: D1Database, token: string, clientId: string): Promise<Refusal | null> => {
+export const revokeToken = async (binding: D1Database, token: string, clientId: string): Promise<Refusal | null> => {
+  const db = centralDb(binding);
   const row = await db
-    .prepare("SELECT grant_id, client_id FROM oauth_tokens WHERE token_sha256 = ?")
-    .bind(await sha256Hex(token))
-    .first<{ grant_id: string; client_id: string }>();
-  if (row === null) return null;
-  if (row.client_id !== clientId) {
+    .select({ grantId: oauthTokens.grantId, clientId: oauthTokens.clientId })
+    .from(oauthTokens)
+    .where(eq(oauthTokens.tokenSha256, await sha256Hex(token)))
+    .get();
+  if (row === undefined) return null;
+  if (row.clientId !== clientId) {
     return { error: "invalid_client", description: "the token was issued to another client" };
   }
-  await revokeGrant(db, row.grant_id);
+  await revokeGrant(db, row.grantId);
   return null;
 };
 
-export const callerForAccessToken = async (db: D1Database, token: string, now: number): Promise<Caller | null> => {
-  const row = await db
-    .prepare(
-      `SELECT m.tenant_id, m.principal_id, m.role FROM oauth_tokens t
-      JOIN memberships m ON m.tenant_id = t.tenant_id AND m.principal_id = t.principal_id
-      WHERE t.token_sha256 = ? AND t.kind = 'access' AND t.expires_at > ?`,
+export const callerForAccessToken = async (binding: D1Database, token: string, now: number): Promise<Caller | null> => {
+  const row = await centralDb(binding)
+    .select({ tenantId: memberships.tenantId, principalId: memberships.principalId, role: memberships.role })
+    .from(oauthTokens)
+    .innerJoin(
+      memberships,
+      and(eq(memberships.tenantId, oauthTokens.tenantId), eq(memberships.principalId, oauthTokens.principalId)),
     )
-    .bind(await sha256Hex(token), now)
-    .first<{ tenant_id: string; principal_id: string; role: Role }>();
-  return row === null ? null : personCaller(row.tenant_id, row.principal_id, row.role);
+    .where(
+      and(
+        eq(oauthTokens.tokenSha256, await sha256Hex(token)),
+        eq(oauthTokens.kind, "access"),
+        gt(oauthTokens.expiresAt, now),
+      ),
+    )
+    .get();
+  return row === undefined ? null : personCaller(row.tenantId, row.principalId, PrincipalRoleSchema.parse(row.role));
 };
 
 const RegisteredRedirects = z.tuple([z.url()], z.url());
 
-export const listGrants = async (db: D1Database, caller: Caller, now: number): Promise<OAuthGrant[]> => {
-  const rows = await db
-    .prepare(
-      `SELECT t.grant_id, c.client_id, c.client_name, c.redirect_uris, MAX(t.created_at) AS last_issued_at
-      FROM oauth_tokens t JOIN oauth_clients c ON c.client_id = t.client_id
-      WHERE t.tenant_id = ? AND t.principal_id = ? AND t.spent = 0 AND t.expires_at > ?
-      GROUP BY t.grant_id, c.client_id ORDER BY last_issued_at DESC`,
+export const listGrants = async (binding: D1Database, caller: Caller, now: number): Promise<OAuthGrant[]> => {
+  const lastIssuedAt = max(oauthTokens.createdAt);
+  const rows = await centralDb(binding)
+    .select({
+      grantId: oauthTokens.grantId,
+      clientId: oauthClients.clientId,
+      clientName: oauthClients.clientName,
+      redirectUris: oauthClients.redirectUris,
+      lastIssuedAt,
+    })
+    .from(oauthTokens)
+    .innerJoin(oauthClients, eq(oauthClients.clientId, oauthTokens.clientId))
+    .where(
+      and(
+        eq(oauthTokens.tenantId, caller.tenantId),
+        eq(oauthTokens.principalId, caller.principalId),
+        eq(oauthTokens.spent, 0),
+        gt(oauthTokens.expiresAt, now),
+      ),
     )
-    .bind(caller.tenantId, caller.principalId, now)
-    .all<{ grant_id: string; client_id: string; client_name: string; redirect_uris: string; last_issued_at: number }>();
-  return rows.results.map((row) => {
-    const [first] = RegisteredRedirects.parse(JSON.parse(row.redirect_uris));
+    .groupBy(oauthTokens.grantId, oauthClients.clientId)
+    .orderBy(desc(lastIssuedAt));
+  return rows.map((row) => {
+    const [first] = RegisteredRedirects.parse(JSON.parse(row.redirectUris));
     return OAuthGrantSchema.parse({
-      grantId: row.grant_id,
-      clientId: row.client_id,
-      clientName: row.client_name,
+      grantId: row.grantId,
+      clientId: row.clientId,
+      clientName: row.clientName,
       redirectOrigin: new URL(first).origin,
-      lastIssuedAt: row.last_issued_at,
+      lastIssuedAt: row.lastIssuedAt,
     });
   });
 };
 
-export const revokeCallerGrant = async (db: D1Database, caller: Caller, grantId: string): Promise<boolean> => {
-  const revoked = await db
-    .prepare("DELETE FROM oauth_tokens WHERE grant_id = ? AND tenant_id = ? AND principal_id = ? RETURNING grant_id")
-    .bind(grantId, caller.tenantId, caller.principalId)
-    .all();
-  return revoked.results.length > 0;
+export const revokeCallerGrant = async (binding: D1Database, caller: Caller, grantId: string): Promise<boolean> => {
+  const revoked = await centralDb(binding)
+    .delete(oauthTokens)
+    .where(
+      and(
+        eq(oauthTokens.grantId, grantId),
+        eq(oauthTokens.tenantId, caller.tenantId),
+        eq(oauthTokens.principalId, caller.principalId),
+      ),
+    )
+    .returning({ grantId: oauthTokens.grantId });
+  return revoked.length > 0;
 };

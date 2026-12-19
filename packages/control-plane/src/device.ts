@@ -1,6 +1,10 @@
 import { DeviceSchema } from "@tumpel/schemas";
+import { and, count, eq, gt, lt, lte, notExists } from "drizzle-orm";
 import type { z } from "zod";
 import { randomToken, sha256Hex } from "./crypto";
+import { deviceApprovals, deviceCodes, devices } from "./db/central-schema.ts";
+import { type CentralDb, centralDb } from "./db/client.ts";
+import { boundValue, singleRow } from "./db/values.ts";
 import { newId } from "./id.ts";
 import type { Caller } from "./identity";
 
@@ -48,7 +52,7 @@ export const parseUserCode = (input: string): string | null => {
 };
 
 export const startDeviceCode = async (
-  db: D1Database,
+  binding: D1Database,
   deviceName: string,
   clientIp: string,
   limits: DeviceCodeLimits,
@@ -57,38 +61,48 @@ export const startDeviceCode = async (
 ): Promise<{ deviceCode: string; userCode: string } | null> => {
   const deviceCode = randomToken();
   const userCode = newUserCode();
-  const [, inserted] = await db.batch([
-    db.prepare("DELETE FROM device_codes WHERE expires_at <= ?").bind(now),
+  const db = centralDb(binding);
+  const live = gt(deviceCodes.expiresAt, now);
+  const total = db.select({ count: count() }).from(deviceCodes).where(live);
+  const forClient = db
+    .select({ count: count() })
+    .from(deviceCodes)
+    .where(and(eq(deviceCodes.clientIp, clientIp), live));
+  const [, [inserted]] = await db.batch([
+    db.delete(deviceCodes).where(lte(deviceCodes.expiresAt, now)),
     db
-      .prepare(
-        `INSERT INTO device_codes (device_code_sha256, user_code, device_name, client_ip, created_at, expires_at,
-          interval_s, last_polled_at)
-        SELECT ?, ?, ?, ?, ?, ?, ?, ?
-        WHERE (SELECT count(*) FROM device_codes WHERE expires_at > ?) < ?
-          AND (SELECT count(*) FROM device_codes WHERE client_ip = ? AND expires_at > ?) < ?
-        RETURNING user_code`,
+      .insert(deviceCodes)
+      .select(
+        db
+          .select({
+            deviceCodeSha256: boundValue("deviceCodeSha256", await sha256Hex(deviceCode)),
+            userCode: boundValue("userCode", userCode),
+            deviceName: boundValue("deviceName", deviceName),
+            clientIp: boundValue("clientIp", clientIp),
+            createdAt: boundValue("createdAt", now),
+            expiresAt: boundValue("expiresAt", now + DEVICE_CODE_TTL_MS),
+            intervalS: boundValue("intervalS", intervalSeconds),
+            lastPolledAt: boundValue("lastPolledAt", now),
+          })
+          .from(singleRow)
+          .where(and(lt(total, limits.total), lt(forClient, limits.perClient))),
       )
-      .bind(
-        await sha256Hex(deviceCode),
-        userCode,
-        deviceName,
-        clientIp,
-        now,
-        now + DEVICE_CODE_TTL_MS,
-        intervalSeconds,
-        now,
-        now,
-        limits.total,
-        clientIp,
-        now,
-        limits.perClient,
-      ),
+      .returning({ userCode: deviceCodes.userCode }),
   ]);
-  return inserted?.results.length === 1 ? { deviceCode, userCode } : null;
+  return inserted === undefined ? null : { deviceCode, userCode };
 };
 
-const UNDECIDED = `user_code = ? AND expires_at > ?
-  AND NOT EXISTS (SELECT 1 FROM device_approvals a WHERE a.device_code_sha256 = device_codes.device_code_sha256)`;
+const undecided = (db: CentralDb, userCode: string, now: number) =>
+  and(
+    eq(deviceCodes.userCode, userCode),
+    gt(deviceCodes.expiresAt, now),
+    notExists(
+      db
+        .select({ codeHash: deviceApprovals.deviceCodeSha256 })
+        .from(deviceApprovals)
+        .where(eq(deviceApprovals.deviceCodeSha256, deviceCodes.deviceCodeSha256)),
+    ),
+  );
 
 export interface PendingDeviceCode {
   userCode: string;
@@ -96,146 +110,154 @@ export interface PendingDeviceCode {
 }
 
 export const pendingDeviceCode = async (
-  db: D1Database,
+  binding: D1Database,
   userCode: string,
   now: number,
 ): Promise<PendingDeviceCode | null> => {
+  const db = centralDb(binding);
   const row = await db
-    .prepare(`SELECT user_code, device_name FROM device_codes WHERE ${UNDECIDED}`)
-    .bind(userCode, now)
-    .first<{ user_code: string; device_name: string }>();
-  return row === null ? null : { userCode: row.user_code, deviceName: row.device_name };
+    .select({ userCode: deviceCodes.userCode, deviceName: deviceCodes.deviceName })
+    .from(deviceCodes)
+    .where(undecided(db, userCode, now))
+    .get();
+  return row ?? null;
 };
 
-export const denyDeviceCode = async (db: D1Database, userCode: string, now: number): Promise<boolean> => {
+export const denyDeviceCode = async (binding: D1Database, userCode: string, now: number): Promise<boolean> => {
+  const db = centralDb(binding);
   const denied = await db
-    .prepare(`DELETE FROM device_codes WHERE ${UNDECIDED} RETURNING user_code`)
-    .bind(userCode, now)
-    .all();
-  return denied.results.length === 1;
+    .delete(deviceCodes)
+    .where(undecided(db, userCode, now))
+    .returning({ userCode: deviceCodes.userCode });
+  return denied.length === 1;
 };
 
 export const approveDeviceCode = async (
-  db: D1Database,
+  binding: D1Database,
   userCode: string,
   caller: Caller,
   now: number,
 ): Promise<Device | null> => {
+  const db = centralDb(binding);
   const pending = await db
-    .prepare(`SELECT device_code_sha256, device_name FROM device_codes WHERE ${UNDECIDED}`)
-    .bind(userCode, now)
-    .first<{ device_code_sha256: string; device_name: string }>();
-  if (pending === null) return null;
+    .select({ deviceCodeSha256: deviceCodes.deviceCodeSha256, deviceName: deviceCodes.deviceName })
+    .from(deviceCodes)
+    .where(undecided(db, userCode, now))
+    .get();
+  if (pending === undefined) return null;
   const deviceId = newId();
-  const approved = await db
-    .prepare(
-      `INSERT INTO device_approvals (device_code_sha256, device_id, tenant_id, principal_id, approved_at)
-      VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING device_id`,
-    )
-    .bind(pending.device_code_sha256, deviceId, caller.tenantId, caller.principalId, now)
-    .all();
-  if (approved.results.length !== 1) return null;
+  const [approved] = await db
+    .insert(deviceApprovals)
+    .values({
+      deviceCodeSha256: pending.deviceCodeSha256,
+      deviceId,
+      tenantId: caller.tenantId,
+      principalId: caller.principalId,
+      approvedAt: now,
+    })
+    .onConflictDoNothing()
+    .returning({ deviceId: deviceApprovals.deviceId });
+  if (approved === undefined) return null;
   return DeviceSchema.parse({
     deviceId,
     tenantId: caller.tenantId,
     principalId: caller.principalId,
-    name: pending.device_name,
+    name: pending.deviceName,
     createdAt: now,
     lastUsedAt: now,
   });
 };
 
-interface PollRow {
-  expires_at: number;
-  interval_s: number;
-  last_polled_at: number;
-  device_id: string | null;
-}
-
 export const pollDeviceCode = async (
-  db: D1Database,
+  binding: D1Database,
   deviceCode: string,
   slowDownStepSeconds: number,
   now: number,
 ): Promise<PollOutcome> => {
   const codeHash = await sha256Hex(deviceCode);
+  const db = centralDb(binding);
+  const byHash = eq(deviceCodes.deviceCodeSha256, codeHash);
+  const approval = eq(deviceApprovals.deviceCodeSha256, deviceCodes.deviceCodeSha256);
   const row = await db
-    .prepare(
-      `SELECT dc.expires_at, dc.interval_s, dc.last_polled_at, a.device_id
-      FROM device_codes dc LEFT JOIN device_approvals a ON a.device_code_sha256 = dc.device_code_sha256
-      WHERE dc.device_code_sha256 = ?`,
-    )
-    .bind(codeHash)
-    .first<PollRow>();
-  if (row === null) return { ok: false, error: "invalid_grant" };
-  if (now >= row.expires_at) {
-    await db.prepare("DELETE FROM device_codes WHERE device_code_sha256 = ?").bind(codeHash).run();
+    .select({
+      expiresAt: deviceCodes.expiresAt,
+      intervalS: deviceCodes.intervalS,
+      lastPolledAt: deviceCodes.lastPolledAt,
+      deviceId: deviceApprovals.deviceId,
+    })
+    .from(deviceCodes)
+    .leftJoin(deviceApprovals, approval)
+    .where(byHash)
+    .get();
+  if (row === undefined) return { ok: false, error: "invalid_grant" };
+  if (now >= row.expiresAt) {
+    await db.delete(deviceCodes).where(byHash).run();
     return { ok: false, error: "expired_token" };
   }
-  if (now - row.last_polled_at < row.interval_s * 1000) {
+  if (now - row.lastPolledAt < row.intervalS * 1000) {
     await db
-      .prepare("UPDATE device_codes SET interval_s = ?, last_polled_at = ? WHERE device_code_sha256 = ?")
-      .bind(row.interval_s + slowDownStepSeconds, now, codeHash)
+      .update(deviceCodes)
+      .set({ intervalS: row.intervalS + slowDownStepSeconds, lastPolledAt: now })
+      .where(byHash)
       .run();
     return { ok: false, error: "slow_down" };
   }
-  if (row.device_id === null) {
-    await db
-      .prepare("UPDATE device_codes SET last_polled_at = ? WHERE device_code_sha256 = ?")
-      .bind(now, codeHash)
-      .run();
+  if (row.deviceId === null) {
+    await db.update(deviceCodes).set({ lastPolledAt: now }).where(byHash).run();
     return { ok: false, error: "authorization_pending" };
   }
   const accessToken = randomToken();
-  const [issued] = await db.batch([
+  const [[issued]] = await db.batch([
     db
-      .prepare(
-        `INSERT INTO devices (device_id, token_sha256, tenant_id, principal_id, name, created_at, last_used_at)
-        SELECT a.device_id, ?, a.tenant_id, a.principal_id, dc.device_name, a.approved_at, a.approved_at
-        FROM device_codes dc JOIN device_approvals a ON a.device_code_sha256 = dc.device_code_sha256
-        WHERE dc.device_code_sha256 = ?
-        RETURNING device_id`,
+      .insert(devices)
+      .select(
+        db
+          .select({
+            deviceId: deviceApprovals.deviceId,
+            tokenSha256: boundValue("tokenSha256", await sha256Hex(accessToken)),
+            tenantId: deviceApprovals.tenantId,
+            principalId: deviceApprovals.principalId,
+            name: deviceCodes.deviceName,
+            createdAt: deviceApprovals.approvedAt,
+            lastUsedAt: deviceApprovals.approvedAt,
+          })
+          .from(deviceCodes)
+          .innerJoin(deviceApprovals, approval)
+          .where(byHash),
       )
-      .bind(await sha256Hex(accessToken), codeHash),
-    db.prepare("DELETE FROM device_codes WHERE device_code_sha256 = ?").bind(codeHash),
+      .returning({ deviceId: devices.deviceId }),
+    db.delete(deviceCodes).where(byHash),
   ]);
-  if (issued?.results.length !== 1) return { ok: false, error: "invalid_grant" };
+  if (issued === undefined) return { ok: false, error: "invalid_grant" };
   return { ok: true, accessToken };
 };
 
-interface DeviceRow {
-  device_id: string;
-  tenant_id: string;
-  principal_id: string;
-  name: string;
-  created_at: number;
-  last_used_at: number;
-}
-
-export const listDevices = async (db: D1Database, caller: Caller): Promise<Device[]> => {
-  const rows = await db
-    .prepare(
-      `SELECT device_id, tenant_id, principal_id, name, created_at, last_used_at FROM devices
-      WHERE tenant_id = ? AND principal_id = ? ORDER BY created_at, device_id`,
-    )
-    .bind(caller.tenantId, caller.principalId)
-    .all<DeviceRow>();
-  return rows.results.map((row) =>
-    DeviceSchema.parse({
-      deviceId: row.device_id,
-      tenantId: row.tenant_id,
-      principalId: row.principal_id,
-      name: row.name,
-      createdAt: row.created_at,
-      lastUsedAt: row.last_used_at,
-    }),
-  );
+export const listDevices = async (binding: D1Database, caller: Caller): Promise<Device[]> => {
+  const rows = await centralDb(binding)
+    .select({
+      deviceId: devices.deviceId,
+      tenantId: devices.tenantId,
+      principalId: devices.principalId,
+      name: devices.name,
+      createdAt: devices.createdAt,
+      lastUsedAt: devices.lastUsedAt,
+    })
+    .from(devices)
+    .where(and(eq(devices.tenantId, caller.tenantId), eq(devices.principalId, caller.principalId)))
+    .orderBy(devices.createdAt, devices.deviceId);
+  return rows.map((row) => DeviceSchema.parse(row));
 };
 
-export const revokeDevice = async (db: D1Database, caller: Caller, deviceId: string): Promise<boolean> => {
-  const revoked = await db
-    .prepare("DELETE FROM devices WHERE tenant_id = ? AND principal_id = ? AND device_id = ? RETURNING device_id")
-    .bind(caller.tenantId, caller.principalId, deviceId)
-    .all();
-  return revoked.results.length === 1;
+export const revokeDevice = async (binding: D1Database, caller: Caller, deviceId: string): Promise<boolean> => {
+  const revoked = await centralDb(binding)
+    .delete(devices)
+    .where(
+      and(
+        eq(devices.tenantId, caller.tenantId),
+        eq(devices.principalId, caller.principalId),
+        eq(devices.deviceId, deviceId),
+      ),
+    )
+    .returning({ deviceId: devices.deviceId });
+  return revoked.length === 1;
 };
