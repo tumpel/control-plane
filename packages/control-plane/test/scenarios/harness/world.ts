@@ -23,6 +23,7 @@ import { z } from "zod";
 import type { StoredControlMessage } from "../../../src/channel/protocol.ts";
 import { CLAUDE_CODE_VERSION } from "../../../src/harness-catalog.ts";
 import { newId } from "../../../src/id.ts";
+import type { MetricDataPoint } from "../../../src/metrics-sink.ts";
 import type { RateLimitWaker } from "../../../src/rate-limit-wake.ts";
 import type { TenantRequest } from "../../../src/tenant-api.ts";
 import { CLAUDE_CODE_AMD64_RELEASE } from "../../release-fixture.ts";
@@ -202,7 +203,7 @@ export const UNMETERED: ScenarioLimits = {
 
 export type Host = Supervisor;
 
-type TenantMetricsStore = { record(batch: unknown): void };
+type TenantMetricsStore = { record(batch: unknown): unknown };
 
 type TenantSteps = {
   expireSubscriptions(now: number): void;
@@ -214,7 +215,7 @@ export class World {
   readonly db = new D1Database(migratedDatabase(MIGRATIONS));
   private readonly hosts = new Map<string, Supervisor>();
   private readonly dispatcher = new Agent({ connect: { ca: [...rootCertificates, PUSH_CERT] } });
-  readonly dataPoints: { blobs?: string[]; doubles?: number[]; indexes?: string[] }[] = [];
+  readonly dataPoints: MetricDataPoint[] = [];
   readonly analytics = {
     writeDataPoint: (point: World["dataPoints"][number]): void => {
       this.dataPoints.push(point);

@@ -166,6 +166,7 @@ import { bodyBoundOf, freeProfile, limitsOf, pastBound, type TenantLimitsProfile
 import { type Dispatch, mcpEndpoint, mcpRefusal } from "./mcp";
 import { handleMembers, ownerRequired } from "./members";
 import { handleMetrics } from "./metrics";
+import { CONTROL_PLANE_METRIC_INDEX, type MetricSinkEnv, writeOperationalMetric } from "./metrics-sink.ts";
 import { handleMistralSignIns } from "./mistral-connections.ts";
 import {
   AUTHORIZATION_SERVER_PATH,
@@ -254,7 +255,7 @@ export { Tenant } from "./tenant";
 export { TenantMetrics } from "./tenant-metrics";
 export { WebhookSender } from "./webhook-sender.ts";
 
-export interface Env extends SignerEnv {
+export interface Env extends SignerEnv, MetricSinkEnv {
   R2_BUCKET_NAME: string;
   R2_ACCESS_KEY_ID?: string;
   R2_SECRET_ACCESS_KEY?: string;
@@ -2271,15 +2272,48 @@ const answer = async (request: Request, url: URL, env: Env): Promise<Response> =
   return routeRequest(bounded, url, rateLimited(env, signedWebhook(url.pathname)));
 };
 
+const statusClass = (status: number): "1xx" | "2xx" | "3xx" | "4xx" | "5xx" => {
+  if (status < 200) return "1xx";
+  if (status < 300) return "2xx";
+  if (status < 400) return "3xx";
+  if (status < 500) return "4xx";
+  return "5xx";
+};
+
+const routeOf = (request: Request, url: URL, env: Env): string => {
+  if (url.hostname === env.ISSUER_HOSTNAME) return "Unrouted";
+  const key = `${request.method} ${url.pathname}`;
+  return Object.hasOwn(ROUTES, key) ? key : "Unrouted";
+};
+
+const serve = async (request: Request, url: URL, env: Env): Promise<Response> => {
+  if (url.hostname === env.ISSUER_HOSTNAME) return handleIssuerHost(request, url, env);
+  const cors = corsHeaders(request, env);
+  if (request.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: { ...cors, "cache-control": "no-store" } });
+  }
+  return withHeaders(await answer(request, url, env).catch(requestFailed), cors);
+};
+
 export default {
   async fetch(request, env): Promise<Response> {
     const url = new URL(request.url);
-    if (url.hostname === env.ISSUER_HOSTNAME) return handleIssuerHost(request, url, env);
-    const cors = corsHeaders(request, env);
-    if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: { ...cors, "cache-control": "no-store" } });
+    const started = Date.now();
+    let status: ReturnType<typeof statusClass> = "5xx";
+    try {
+      const response = await serve(request, url, env);
+      status = statusClass(response.status);
+      return response;
+    } finally {
+      const finished = Date.now();
+      writeOperationalMetric(env, {
+        index: CONTROL_PLANE_METRIC_INDEX,
+        metric: "controlplane.request.duration",
+        at: finished,
+        value: Math.max(0, finished - started),
+        dimensions: { route: routeOf(request, url, env), status },
+      });
     }
-    return withHeaders(await answer(request, url, env).catch(requestFailed), cors);
   },
   async queue(batch, env): Promise<void> {
     if (batch.queue === env.SESSION_ARCHIVE_QUEUE) return deleteSnapshots(batch, env);

@@ -1,6 +1,6 @@
 import type { MetricBatchSchema } from "@tumpel/schemas";
 import type { z } from "zod";
-import { binOf } from "./metrics-histogram.ts";
+import type { MetricPoint } from "./metrics-sink.ts";
 
 export type MetricBatch = z.infer<typeof MetricBatchSchema>;
 
@@ -30,35 +30,6 @@ export const METRICS_LIMITS: MetricsLimits = {
   instrumentsPerTenant: 1_000,
 };
 
-export const DIMENSION_SLOTS = 8;
-export const FIRST_SLOT_BLOB = 5;
-
-export interface NormalisedDimensions {
-  entries: [string, string][];
-  canonical: string;
-}
-
-export const normaliseDimensions = (
-  dimensions: Readonly<Record<string, string>>,
-  limits: MetricsLimits,
-): NormalisedDimensions => {
-  const entries = Object.entries(dimensions)
-    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
-    .slice(0, Math.min(limits.dimensionsPerPoint, DIMENSION_SLOTS))
-    .map(([key, value]): [string, string] => [
-      key.slice(0, limits.dimensionLength),
-      value.slice(0, limits.dimensionLength),
-    ]);
-  const canonical = `{${entries.map(([key, value]) => `${JSON.stringify(key)}:${JSON.stringify(value)}`).join(",")}}`;
-  return { entries, canonical };
-};
-
-export interface MetricDataPoint {
-  indexes: string[];
-  blobs: string[];
-  doubles: number[];
-}
-
 export interface Point {
   metric: string;
   at: string;
@@ -66,28 +37,26 @@ export interface Point {
   dimensions: Record<string, string>;
 }
 
-const dataPointOf = (
-  tenantId: string,
-  { metric, at, value, dimensions }: Point,
-  turn: { turnId: string; sessionId: string } | undefined,
-  limits: MetricsLimits,
-): MetricDataPoint => {
-  const { entries, canonical } = normaliseDimensions(dimensions, limits);
-  const slots = Array.from({ length: DIMENSION_SLOTS }, (_, slot) => {
-    const entry = entries[slot];
-    return entry === undefined ? "" : `${entry[0]}=${entry[1]}`;
-  });
-  const { side, index } = binOf(value);
-  return {
-    indexes: [tenantId],
-    blobs: [metric, canonical, turn?.turnId ?? "", turn?.sessionId ?? "", ...slots],
-    doubles: [value, Date.parse(at), side, index],
-  };
-};
-
-export const dataPointsOf = (tenantId: string, batch: MetricBatch, limits: MetricsLimits): MetricDataPoint[] => [
-  ...batch.samples.map((point) => dataPointOf(tenantId, point, undefined, limits)),
-  ...batch.turns.map((point) => dataPointOf(tenantId, point, point, limits)),
+export const metricPointsOf = (index: string, batch: MetricBatch): MetricPoint[] => [
+  ...batch.samples.map(
+    (point): MetricPoint => ({
+      index,
+      metric: point.metric,
+      at: Date.parse(point.at),
+      value: point.value,
+      dimensions: point.dimensions,
+    }),
+  ),
+  ...batch.turns.map(
+    (point): MetricPoint => ({
+      index,
+      metric: point.metric,
+      at: Date.parse(point.at),
+      value: point.value,
+      dimensions: point.dimensions,
+      turn: { turnId: point.turnId, sessionId: point.sessionId },
+    }),
+  ),
 ];
 
 export const CHANGE_MERGED_METRIC = "change.merged";
@@ -99,8 +68,14 @@ export const CHANGE_MERGED_INSTRUMENT = {
   description: "A change merged into a session's repository, recorded when a ChangeMerged event arrives",
 } as const;
 
-export const changeMergedPointOf = (tenantId: string, point: Point): MetricDataPoint =>
-  dataPointOf(tenantId, point, { turnId: CHANGE_MERGED_ORIGIN, sessionId: "" }, METRICS_LIMITS);
+export const changeMergedPointOf = (tenantId: string, point: Point): MetricPoint => ({
+  index: tenantId,
+  metric: point.metric,
+  at: Date.parse(point.at),
+  value: point.value,
+  dimensions: point.dimensions,
+  turn: { turnId: CHANGE_MERGED_ORIGIN, sessionId: "" },
+});
 
 export const pointCount = (batch: MetricBatch): number => batch.samples.length + batch.turns.length;
 

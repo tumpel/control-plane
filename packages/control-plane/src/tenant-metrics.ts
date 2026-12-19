@@ -24,16 +24,17 @@ import {
   seriesSet,
   turnPage,
 } from "./metrics-query.ts";
+import { metricSink } from "./metrics-sink.ts";
 import {
   builtInRefusal,
   CHANGE_MERGED_INSTRUMENT,
   CHANGE_MERGED_METRIC,
-  dataPointsOf,
   declaredKinds,
   declareInstruments,
   isBuiltIn,
   kindRefusal,
   METRICS_LIMITS,
+  metricPointsOf,
   metricsOf,
   pointCount,
   reserveInstruments,
@@ -74,8 +75,9 @@ export class TenantMetrics extends DurableObject<Env> {
       if (refusal !== null) throw new Error(refusal);
       return declared;
     });
-    for (const point of dataPointsOf(this.table().tenantId, parsed.data, METRICS_LIMITS)) {
-      this.env.METRICS.writeDataPoint(point);
+    const sink = metricSink(this.env);
+    for (const point of metricPointsOf(this.table().tenantId, parsed.data)) {
+      sink.write(point);
     }
     return kinds;
   }
@@ -86,8 +88,9 @@ export class TenantMetrics extends DurableObject<Env> {
     if (foreign !== undefined) throw new Error(`recordBuiltIn takes only built-in metrics, and got ${foreign}`);
     if (parsed.turns.length > 0) throw new Error("built-in metrics are Sample points, and the batch holds turn points");
     reserveInstruments(this.ctx.storage.sql, parsed.instruments, Date.now());
-    for (const point of dataPointsOf(this.table().tenantId, parsed, METRICS_LIMITS)) {
-      this.env.METRICS.writeDataPoint(point);
+    const sink = metricSink(this.env);
+    for (const point of metricPointsOf(this.table().tenantId, parsed)) {
+      sink.write(point);
     }
   }
 

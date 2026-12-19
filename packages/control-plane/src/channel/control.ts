@@ -1,4 +1,4 @@
-import { ChannelProtocol, CloseCode, StoredHostFrameSchema } from "@tumpel/schemas";
+import { ChannelProtocol, CloseCode, HostMessageSchema, StoredHostFrameSchema } from "@tumpel/schemas";
 import {
   ANTIGRAVITY_CHANNEL_PROTOCOL,
   ANTIGRAVITY_GUEST_PROTOCOL,
@@ -101,6 +101,19 @@ export interface FrameRateRefusal {
   retryAfter: Date;
 }
 
+export type RefusedFrameType = HostMessage["type"] | "Unknown";
+
+const HOST_MESSAGE_TYPES: ReadonlyMap<string, HostMessage["type"]> = new Map(
+  HostMessageSchema.options.map((option) => [option.shape.type.value, option.shape.type.value]),
+);
+
+const refusedFrameType = (message: unknown): RefusedFrameType => {
+  if (typeof message !== "object" || message === null || !("type" in message) || typeof message.type !== "string") {
+    return "Unknown";
+  }
+  return HOST_MESSAGE_TYPES.get(message.type) ?? "Unknown";
+};
+
 export type ControlEvent =
   | { kind: "None" }
   | {
@@ -126,8 +139,8 @@ export type ControlEvent =
       telemetry: MetricBatch;
     }
   | { kind: "Message"; frame: Frame<HostMessage> }
-  | { kind: "FrameRefused"; seq: number; reason: string }
-  | { kind: "FrameRateLimited"; seq: number; reason: string }
+  | { kind: "FrameRefused"; seq: number; frameType: RefusedFrameType; reason: string }
+  | { kind: "FrameRateLimited"; seq: number; frameType: HostMessage["type"]; reason: string }
   | { kind: "Closed"; code: number; reason: string };
 
 export type Welcomed = Extract<ControlEvent, { kind: "Welcomed" }>;
@@ -422,12 +435,15 @@ const duplicate = (connection: OpenConnection, seq: number, context: ControlCont
 const refuse = (connection: OpenConnection, text: string, reason: string, context: ControlContext): Received => {
   const stored = parseEnvelope(StoredHostFrameSchema, text);
   if (!stored.ok) return close(context.port, CloseCode.ProtocolError, reason);
-  const { seq } = stored.value;
+  const { seq, message } = stored.value;
   const arrived = arrival(connection.cursor, seq);
   if (arrived.kind === "Duplicate") return duplicate(connection, seq, context);
   if (arrived.kind === "Gap") return gap(context, arrived.expected, arrived.got);
   refuseFrame(context.port, seq, reason);
-  return { connection: { ...connection, cursor: seq }, event: { kind: "FrameRefused", seq, reason } };
+  return {
+    connection: { ...connection, cursor: seq },
+    event: { kind: "FrameRefused", seq, frameType: refusedFrameType(message), reason },
+  };
 };
 
 export const receive = async (
@@ -485,7 +501,10 @@ export const receive = async (
   const overRate = context.admitFrame();
   if (overRate !== null) {
     refuseOverRate(context.port, envelope.seq, overRate);
-    return { connection, event: { kind: "FrameRateLimited", seq: envelope.seq, reason: overRate.reason } };
+    return {
+      connection,
+      event: { kind: "FrameRateLimited", seq: envelope.seq, frameType: message.type, reason: overRate.reason },
+    };
   }
   if (arrived.kind === "Gap") return gap(context, arrived.expected, arrived.got);
   dropAcked(context, envelope.ack);
