@@ -131,11 +131,11 @@ export const signUp = async (
       .select(
         db
           .select({
-            tenantId: boundValue(tenantId),
-            name: boundValue(name),
-            createdAt: boundValue(now),
-            updatedAt: boundValue(now),
-            tier: boundValue(tier),
+            tenantId: boundValue("tenantId", tenantId),
+            name: boundValue("name", name),
+            createdAt: boundValue("createdAt", now),
+            updatedAt: boundValue("updatedAt", now),
+            tier: boundValue("tier", tier),
           })
           .from(singleRow)
           .where(notExists(ownedByName)),
@@ -144,10 +144,10 @@ export const signUp = async (
     db.insert(memberships).select(
       db
         .select({
-          tenantId: boundValue(tenantId),
+          tenantId: boundValue("tenantId", tenantId),
           principalId: principals.principalId,
-          role: boundValue("Owner"),
-          createdAt: boundValue(now),
+          role: boundValue("role", "Owner"),
+          createdAt: boundValue("createdAt", now),
         })
         .from(principals)
         .where(

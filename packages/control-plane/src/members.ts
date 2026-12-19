@@ -143,14 +143,14 @@ export const createInvitation = async (
     .select(
       db
         .select({
-          invitationId: boundValue(newId()),
-          tokenSha256: boundValue(await sha256Hex(token)),
-          tenantId: boundValue(caller.tenantId),
-          principalId: boundValue(caller.principalId),
-          email: boundValue(invited),
-          role: boundValue(role),
-          createdAt: boundValue(now),
-          expiresAt: boundValue(now + INVITATION_TTL_MS),
+          invitationId: boundValue("invitationId", newId()),
+          tokenSha256: boundValue("tokenSha256", await sha256Hex(token)),
+          tenantId: boundValue("tenantId", caller.tenantId),
+          principalId: boundValue("principalId", caller.principalId),
+          email: boundValue("email", invited),
+          role: boundValue("role", role),
+          createdAt: boundValue("createdAt", now),
+          expiresAt: boundValue("expiresAt", now + INVITATION_TTL_MS),
         })
         .from(singleRow)
         .where(notExists(alreadyMember)),
@@ -221,10 +221,10 @@ export const acceptInvitation = async (
       .select(
         db
           .select({
-            principalId: boundValue(newId()),
+            principalId: boundValue("principalId", newId()),
             email: invitations.email,
-            createdAt: boundValue(now),
-            updatedAt: boundValue(now),
+            createdAt: boundValue("createdAt", now),
+            updatedAt: boundValue("updatedAt", now),
           })
           .from(invitations)
           .where(open),
@@ -238,7 +238,7 @@ export const acceptInvitation = async (
             tenantId: invitations.tenantId,
             principalId: principals.principalId,
             role: invitations.role,
-            createdAt: boundValue(now),
+            createdAt: boundValue("createdAt", now),
           })
           .from(invitations)
           .innerJoin(principals, eq(principals.email, invitations.email))
