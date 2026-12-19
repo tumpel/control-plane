@@ -394,6 +394,12 @@ type PersonaRow = {
   tumpelMcp: boolean;
 };
 
+type SessionPersona = {
+  personaId: string;
+  name: string;
+  tumpelMcp: boolean;
+};
+
 export type OfferedPrompt = { kind: "Composed"; prompt: string } | { kind: "Uncomposable"; cause: string };
 export type FragmentPrompt = { kind: "Composed"; prompt: string; commit?: () => void } | { kind: "Uncomposable" };
 
@@ -1377,14 +1383,24 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
+  protected sessionPersona(sessionId: string): SessionPersona | null {
+    const { personas, sessions } = tenantSchema;
+    const row = durableDb(this.ctx.storage, {})
+      .select({
+        personaId: personas.personaId,
+        name: personas.name,
+        tumpelMcp: personas.tumpelMcp,
+      })
+      .from(sessions)
+      .innerJoin(personas, eq(personas.personaId, sessions.personaId))
+      .where(eq(sessions.sessionId, sessionId))
+      .get();
+    if (row === undefined) return null;
+    return { personaId: row.personaId, name: row.name, tumpelMcp: row.tumpelMcp === 1 };
+  }
+
   protected tumpelMcp(sessionId: string): boolean {
-    const [row] = this.ctx.storage.sql
-      .exec<{ tumpel_mcp: number }>(
-        "SELECT p.tumpel_mcp FROM sessions s JOIN personas p ON p.persona_id = s.persona_id WHERE s.session_id = ?",
-        sessionId,
-      )
-      .toArray();
-    return row?.tumpel_mcp === 1;
+    return this.sessionPersona(sessionId)?.tumpelMcp ?? false;
   }
 
   protected async serveTurnToken(turnId: string): Promise<ConnectorTokenServed> {

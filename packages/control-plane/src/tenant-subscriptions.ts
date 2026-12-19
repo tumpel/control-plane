@@ -214,10 +214,10 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (session.state === "Archived") return { kind: "Archived" };
     if (session.state === "Failed") return { kind: "Failed" };
     if (create.crewTags.length > 0) {
-      const persona = this.subscriptionSession(create.sessionId);
-      if (persona === undefined) throw new Error(`session ${create.sessionId} has no persona`);
-      if (persona.tumpelMcp !== 1) {
-        return { kind: "PersonaLacksTumpelMcp", personaId: persona.personaId, personaName: persona.personaName };
+      const persona = this.sessionPersona(create.sessionId);
+      if (persona === null) throw new Error(`session ${create.sessionId} has no persona`);
+      if (!persona.tumpelMcp) {
+        return { kind: "PersonaLacksTumpelMcp", personaId: persona.personaId, personaName: persona.name };
       }
     }
     const subscriptionId = newId();
@@ -263,10 +263,10 @@ export abstract class TenantSubscriptions extends TenantSessions {
     const sql = this.ctx.storage.sql;
     if (row.state === "Paused") {
       if (JSON.parse(row.crew_tags).length > 0) {
-        const session = this.subscriptionSession(row.session_id);
-        if (session === undefined) throw new Error(`subscription ${subscriptionId} has no session ${row.session_id}`);
-        if (session.tumpelMcp !== 1) {
-          return { kind: "PersonaLacksTumpelMcp", personaId: session.personaId, personaName: session.personaName };
+        const persona = this.sessionPersona(row.session_id);
+        if (persona === null) throw new Error(`subscription ${subscriptionId} has no session ${row.session_id}`);
+        if (!persona.tumpelMcp) {
+          return { kind: "PersonaLacksTumpelMcp", personaId: persona.personaId, personaName: persona.name };
         }
       }
       const oldest = oldestKept(sql, endOfLog(sql));
@@ -289,17 +289,6 @@ export abstract class TenantSubscriptions extends TenantSessions {
       });
     }
     return { kind: "Changed", subscription: this.presentSubscription(tenantId, subscriptionId) };
-  }
-
-  private subscriptionSession(
-    sessionId: string,
-  ): { personaId: string; personaName: string; tumpelMcp: number } | undefined {
-    return durableDb(this.ctx.storage, {}).get<{
-      personaId: string;
-      personaName: string;
-      tumpelMcp: number;
-    }>(query`SELECT p.persona_id AS personaId, p.name AS personaName, p.tumpel_mcp AS tumpelMcp
-      FROM sessions AS s JOIN personas AS p ON p.persona_id = s.persona_id WHERE s.session_id = ${sessionId}`);
   }
 
   protected completeSubscription(tenantId: string, subscriptionId: string, now: number): Completed {
