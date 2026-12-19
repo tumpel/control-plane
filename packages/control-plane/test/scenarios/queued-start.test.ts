@@ -11,6 +11,7 @@ import {
   StartSessionResultSchema,
   TurnSchema,
 } from "@tumpel/schemas";
+import { SessionPageSchema, SessionSummarySchema } from "@tumpel/session-list-schemas";
 import { z } from "zod";
 import { CURRENT_RELEASE_KEY, RELEASE_CACHE_MS } from "../../src/releases.ts";
 import { flight } from "./harness/runtime.ts";
@@ -94,11 +95,11 @@ test("a send to a queued start answers an Offered turn that every read agrees on
     ],
   );
   const listed = async (query: string) =>
-    SessionSchema.array()
-      .parse(await (await world.fetch(world.owner, "GET", `/v1/sessions?limit=50${query}`)).json())
-      .filter((each) => each.sessionId === session.sessionId);
-  assert.deepEqual(await listed(""), [read]);
-  assert.deepEqual(await listed("&tags=crew&state=Queued"), [read]);
+    SessionPageSchema.parse(
+      await (await world.fetch(world.owner, "GET", `/v1/sessions?limit=50${query}`)).json(),
+    ).items.filter((each) => each.sessionId === session.sessionId);
+  assert.deepEqual(await listed(""), [SessionSummarySchema.parse(read)]);
+  assert.deepEqual(await listed("&tags=crew&state=Queued"), [SessionSummarySchema.parse(read)]);
   assert.deepEqual(await listed(`&hostId=${host.hostId}`), []);
 
   await host.finishes(running);
@@ -357,7 +358,7 @@ test("a queued start whose only host is revoked fails in place with PoolExhauste
   assert.deepEqual(turnFailedEvents(world, queuedSend.turnId), ["PoolExhausted"]);
   assert.equal((await world.turn(turn.turnId)).state, "Failed");
   const listed = await world.fetch(world.owner, "GET", "/v1/sessions?limit=50&state=Queued");
-  assert.deepEqual(SessionSchema.array().parse(await listed.json()), [failed]);
+  assert.deepEqual(SessionPageSchema.parse(await listed.json()).items, [SessionSummarySchema.parse(failed)]);
 
   const other = await world.hostOnline("host-2");
   await other.beats();

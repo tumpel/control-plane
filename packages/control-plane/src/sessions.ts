@@ -2,7 +2,6 @@ import { credentialProblem } from "@tumpel/api/credentials";
 import {
   ExpiredCredentialRefusalSchema,
   SessionBaseSchema,
-  SessionListQuerySchema,
   SessionPathSchema,
   SessionStartFromIssueSchema,
   SessionStartSchema,
@@ -17,6 +16,7 @@ import {
   TurnPathSchema,
   TurnSendSchema,
 } from "@tumpel/schemas";
+import { SessionListQuerySchema, SessionPageSchema, type SessionSummarySchema } from "@tumpel/session-list-schemas";
 import { validate as isUuid } from "uuid";
 import { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
@@ -97,14 +97,14 @@ const unpagedList: z.core.$ZodErrorMap = (issue) =>
     ? "a session list reads one page: send limit (1 to 50), and after set to the last session of a page as its `<key>:<sessionId>` cursor to read the next"
     : undefined;
 
-const PERSONA_ID = z.string().uuid().min(1).max(64);
+const PERSONA_ID = SessionListQuerySchema.shape.personaId.unwrap();
 const malformedPersonaId: z.core.$ZodErrorMap = (issue) =>
   issue.code === "invalid_format" && issue.format === "uuid"
     ? "must be a UUID; copy the ID from the persona list or a persona read"
     : undefined;
 const STARTED_RANGE = z.string().datetime({ offset: true });
 
-export const PagedSessionListQuerySchema = SessionListQuerySchema.extend({
+export const SessionListQueryWithLegacyFilters = SessionListQuerySchema.extend({
   hostId: HOST_ID.clone({
     ...HOST_ID.def,
     error: malformedHostId,
@@ -118,7 +118,9 @@ export const PagedSessionListQuerySchema = SessionListQuerySchema.extend({
   title: z.string().min(1).max(128).optional(),
   limit: PAGE_LIMIT.clone({ ...PAGE_LIMIT.def, error: unpagedList }),
 });
-export type SessionListQuery = z.infer<typeof PagedSessionListQuerySchema>;
+export type SessionListQuery = z.infer<typeof SessionListQueryWithLegacyFilters>;
+type SessionSummary = z.infer<typeof SessionSummarySchema>;
+type SessionPage = z.infer<typeof SessionPageSchema>;
 type Steer = z.infer<typeof SteerSchema>;
 type SessionStopQuery = z.infer<typeof SessionStopQuerySchema>;
 export type SessionStartFromIssue = z.infer<typeof SessionStartFromIssueSchema>;
@@ -719,7 +721,11 @@ export const getSession = async (env: Env, caller: Caller, sessionId: string): P
   return session === null ? sessionNotFound(sessionId) : ok(session);
 };
 
-export const listSessions = async (env: Env, caller: Caller, query: SessionListQuery): Promise<Outcome<Session[]>> => {
+export const listSessions = async (
+  env: Env,
+  caller: Caller,
+  query: SessionListQuery,
+): Promise<Outcome<SessionPage>> => {
   const filter: SessionFilter = { limit: query.limit };
   if (query.state !== undefined) filter.state = query.state;
   if (query.hostId !== undefined) filter.hostId = query.hostId;
@@ -732,8 +738,13 @@ export const listSessions = async (env: Env, caller: Caller, query: SessionListQ
   if (query.startedBefore !== undefined) filter.startedBefore = Date.parse(query.startedBefore);
   if (query.title !== undefined) filter.title = query.title;
   if (query.after !== undefined) filter.after = query.after;
-  const { sessions } = await tenantOf(env, caller).call("listSessions", { tenantId: caller.tenantId, filter });
-  if (sessions !== null) return ok(sessions);
+  if (query.search !== undefined) filter.search = query.search;
+  if (query.harness !== undefined) filter.harness = query.harness;
+  const { sessions, nextCursor } = await tenantOf(env, caller).call("listSessions", {
+    tenantId: caller.tenantId,
+    filter,
+  });
+  if (sessions !== null) return ok(SessionPageSchema.parse({ items: sessions, nextCursor }));
   return refuse(400, {
     code: "InvalidRequest",
     title: "No such page cursor",
@@ -744,30 +755,36 @@ export const listSessions = async (env: Env, caller: Caller, query: SessionListQ
 
 const SESSION_PAGE = 50;
 
-export const everySession = async (env: Env, tenantId: string, operation: string): Promise<Parsed<Session[]>> => {
+export const everySession = async (
+  env: Env,
+  tenantId: string,
+  operation: string,
+): Promise<Parsed<SessionSummary[]>> => {
   const tenant = tenantApi(env.TENANT, tenantId);
-  const sessions: Session[] = [];
-  for (;;) {
-    const last = sessions.at(-1);
-    const filter: SessionFilter =
-      last === undefined
-        ? { limit: SESSION_PAGE, order: "CreatedAscending" }
-        : { limit: SESSION_PAGE, order: "CreatedAscending", after: `${last.createdAt}:${last.sessionId}` };
-    const { sessions: page } = await tenant.call("listSessions", { tenantId, filter });
+  const sessions: SessionSummary[] = [];
+  let after: string | null = null;
+  do {
+    const filter: SessionFilter = {
+      limit: SESSION_PAGE,
+      order: "CreatedAscending",
+      ...(after === null ? {} : { after }),
+    };
+    const { sessions: page, nextCursor } = await tenant.call("listSessions", { tenantId, filter });
     if (page === null) {
       return {
         ok: false,
         response: problem(409, {
           code: "Conflict",
-          title: "Session deleted during the read",
-          detail: `${operation} read the sessions page by page, and session ${last?.sessionId} was deleted before the next page`,
+          title: "Invalid session page cursor",
+          detail: `${operation} read the sessions page by page, and the continuation cursor ${after} was invalid`,
           fix: "Run it again",
         }),
       };
     }
     sessions.push(...page);
-    if (page.length < SESSION_PAGE) return { ok: true, value: sessions };
-  }
+    after = nextCursor;
+  } while (after !== null);
+  return { ok: true, value: sessions };
 };
 
 export const refusedGoal = (session: Session, send: TurnSend): Refused | null => {
@@ -1319,7 +1336,7 @@ export const handleSessions = async (
   }
   if (pathname === "/v1/sessions") {
     const tag = url.searchParams.getAll("tag");
-    const query = PagedSessionListQuerySchema.safeParse({
+    const query = SessionListQueryWithLegacyFilters.safeParse({
       ...queryOf(url, ["limit"]),
       ...(tag.length > 0 ? { tag } : {}),
     });

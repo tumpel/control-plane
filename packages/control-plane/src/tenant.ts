@@ -1029,7 +1029,7 @@ export class Tenant extends TenantArbiters {
       deleted: await this.deleteSession(tenantId, sessionId, Date.now()),
     }),
     getSession: async ({ tenantId, sessionId }) => ({ session: await this.readSession(tenantId, sessionId) }),
-    listSessions: async ({ tenantId, filter }) => ({ sessions: await this.listSessions(tenantId, filter) }),
+    listSessions: ({ tenantId, filter }) => this.listSessions(tenantId, filter),
     listTurns: async ({ tenantId, sessionId }) => ({ turns: await this.listTurns(tenantId, sessionId) }),
     getTurn: async ({ tenantId, turnId }) => ({ turn: await this.readTurn(tenantId, turnId) }),
     listEvents: (input) => ({ listed: this.readEvents(input) }),
