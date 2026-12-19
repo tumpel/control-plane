@@ -1,5 +1,6 @@
 import { fileURLToPath } from "node:url";
 import { TenantApiProtocol } from "@tumpel/schemas";
+import { TenantApiProtocol as SessionListProtocol } from "@tumpel/session-list-schemas";
 import { Miniflare } from "miniflare";
 import { startRemoteProxySession, unstable_readConfig } from "wrangler";
 import { z } from "zod";
@@ -100,11 +101,12 @@ const main = async () => {
     const metrics = (await miniflare.getDurableObjectNamespace("TENANT_METRICS")).getByName(tenantId);
     const db = await miniflare.getD1Database("DB");
     const call = async (operation, input) => {
-      const response = await tenant.handle({ tenantApiVersion: TenantApiProtocol.Version, operation, input });
+      const { Version: tenantApiVersion } = operation === "listSessions" ? SessionListProtocol : TenantApiProtocol;
+      const response = await tenant.handle({ tenantApiVersion, operation, input });
       if ("refusal" in response) {
         if (response.refusal === "TenantApiVersionUnsupported") {
           throw new Error(
-            `the deployed control plane serves tenant API ${response.oldestTenantApiVersion} to ${response.tenantApiVersion}; deploy a control plane that serves ${TenantApiProtocol.Version} and its changeMerged operation before running the backfill`,
+            `the deployed control plane serves tenant API ${response.oldestTenantApiVersion} to ${response.tenantApiVersion}; deploy a control plane that serves ${operation} at version ${tenantApiVersion} before running the backfill`,
           );
         }
         throw new Error(`the tenant refused ${operation}: ${JSON.stringify(response)}`);
@@ -146,14 +148,14 @@ const main = async () => {
     const personas = (await call("listPersonas", { tenantId })).personas;
     const personaNameOf = new Map(personas.map((persona) => [persona.personaId, persona.name]));
     const sessions = [];
-    for (let after; ; ) {
-      const filter = after === undefined ? { limit: SESSION_PAGE } : { limit: SESSION_PAGE, after };
-      const page = (await call("listSessions", { tenantId, filter })).sessions;
-      if (page === null) throw new Error(`listSessions found no session ${after}`);
+    let after = null;
+    do {
+      const filter = after === null ? { limit: SESSION_PAGE } : { limit: SESSION_PAGE, after };
+      const { sessions: page, nextCursor } = await call("listSessions", { tenantId, filter });
+      if (page === null) throw new Error(`listSessions could not read cursor ${after}`);
       sessions.push(...page);
-      if (page.length < SESSION_PAGE) break;
-      after = page[page.length - 1].sessionId;
-    }
+      after = nextCursor;
+    } while (after !== null);
     const sessionOf = new Map(sessions.map((sessionRow) => [sessionRow.sessionId, sessionRow]));
     const sessionIdByBranch = new Map();
     for (const sessionRow of sessions) {

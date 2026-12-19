@@ -9,10 +9,10 @@ import {
   PersonaFileLimit,
   type SecretSetSchema,
   type SecretValueSchema,
-  type SessionSchema,
   type TenantConfigPlanRequestSchema,
   type TriggerSchema,
 } from "@tumpel/schemas";
+import type { SessionSummarySchema } from "@tumpel/session-list-schemas";
 import type { z } from "zod";
 import type { HostRecord } from "./host-record.ts";
 import { problem } from "./http.ts";
@@ -41,7 +41,7 @@ type SecretKey = SecretSet["keys"][number];
 export type SecretMember = z.infer<typeof SecretValueSchema>;
 export type Member = SecretKey | SecretMember;
 type Pin = z.infer<typeof EffectiveHarnessVersionSchema>;
-type Session = z.infer<typeof SessionSchema>;
+type SessionSummary = z.infer<typeof SessionSummarySchema>;
 export type ConfigWrite = TenantInput<"applyConfig">["writes"][number];
 
 export const configSetNames = (persona: ConfigPersona): string[] =>
@@ -53,7 +53,7 @@ export interface Live {
   secretSets: SecretSet[];
   pins: Pin[];
   hosts: HostRecord[];
-  sessions: Session[];
+  sessions: SessionSummary[];
   triggers: Trigger[];
   arbiters: Arbiter[];
   crews: Crew[];

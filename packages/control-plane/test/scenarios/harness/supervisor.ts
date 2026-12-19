@@ -133,8 +133,7 @@ export class Supervisor {
   private telemetry: MetricBatch = { instruments: [], samples: [], turns: [] };
   private closedWith: Closed | null = null;
   private broken: Error | null = null;
-  private heartbeat: ReturnType<typeof setTimeout> | null = null;
-  private beating = true;
+  private heartbeat: ReturnType<typeof setInterval> | null = null;
   private beatsSent = 0;
   private beatsAnswered = 0;
   private readonly answerWaits: { beat: number; answered: () => void }[] = [];
@@ -161,6 +160,7 @@ export class Supervisor {
       this.quiet();
       this.answered.resolve();
     });
+    this.heartbeat = setInterval(() => this.beat(), options.heartbeatMs);
   }
 
   static async connect(
@@ -251,23 +251,14 @@ export class Supervisor {
     this.assertOpen("after a Heartbeat");
   }
 
-  private scheduleBeat(): void {
-    if (!this.beating || !this.welcomed || this.closedWith !== null || this.heartbeat !== null) return;
-    this.heartbeat = setTimeout(() => {
-      this.heartbeat = null;
-      this.beat();
-    }, this.options.heartbeatMs);
-  }
-
   quiet(): void {
-    this.beating = false;
-    if (this.heartbeat !== null) clearTimeout(this.heartbeat);
+    if (this.heartbeat !== null) clearInterval(this.heartbeat);
     this.heartbeat = null;
   }
 
   resumes(): void {
     this.quiet();
-    this.beating = true;
+    this.heartbeat = setInterval(() => this.beat(), this.options.heartbeatMs);
     this.beat();
   }
 
@@ -354,7 +345,6 @@ export class Supervisor {
       this.welcomed = true;
       this.welcomedOn = envelope.protocolVersion;
       this.welcomedHolds = envelope.holds;
-      this.scheduleBeat();
       for (const frame of this.unacked) this.raw({ ...frame, ack: this.heard });
       for (const message of this.options.resend) this.send(message);
       return;
@@ -365,7 +355,6 @@ export class Supervisor {
         this.answerWaits.splice(this.answerWaits.indexOf(wait), 1);
         wait.answered();
       }
-      this.scheduleBeat();
       return;
     }
     if (envelope.type === "FrameRateLimited") {

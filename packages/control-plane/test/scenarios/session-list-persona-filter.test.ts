@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PersonaSchema, SessionSchema, StartedSessionSchema } from "@tumpel/schemas";
+import { PersonaSchema, StartedSessionSchema } from "@tumpel/schemas";
+import { SessionPageSchema } from "@tumpel/session-list-schemas";
 import { World } from "./harness/world.ts";
 import { tool } from "./trigger-fixtures.ts";
 
@@ -55,17 +56,13 @@ test("session list keeps only the sessions of one persona, placed and queued ali
     const byRest = await world.fetch(world.owner, "GET", `/v1/sessions?limit=50&personaId=${persona.personaId}`);
     assert.equal(byRest.status, 200, await byRest.clone().text());
     assert.deepEqual(
-      SessionSchema.array()
-        .parse(await byRest.json())
-        .map(({ sessionId }) => sessionId),
+      SessionPageSchema.parse(await byRest.json()).items.map(({ sessionId }) => sessionId),
       [expected.sessionId],
     );
     const byTool = await tool(world, world.owner, "tumpel_session_list", { limit: 50, personaId: persona.personaId });
     assert.ok(byTool.ok, byTool.text);
     assert.deepEqual(
-      SessionSchema.array()
-        .parse(JSON.parse(byTool.text))
-        .map(({ sessionId }) => sessionId),
+      SessionPageSchema.parse(JSON.parse(byTool.text)).items.map(({ sessionId }) => sessionId),
       [expected.sessionId],
     );
   }
