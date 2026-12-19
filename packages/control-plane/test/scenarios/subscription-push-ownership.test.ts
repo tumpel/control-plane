@@ -50,7 +50,7 @@ test("an account change during an earlier send excludes the previous owner's nex
     message: "Choose one:\n1. Ship now\n2. Wait for review",
     now: Date.now(),
   });
-  for (let turns = 0; pushes.received.length === 0 && turns < 1_000; turns++) await nextTurn();
+  await pushes.firstPush();
   assert.equal(pushes.received.length, 1);
   const firstName = pushes.received[0]?.name;
   assert.ok(firstName);
@@ -186,7 +186,7 @@ test("a response for rotated browser keys cannot discard the queued decision", a
     message: "Choose one:\n1. Ship now\n2. Wait for review",
     now: Date.now(),
   });
-  for (let turns = 0; pushes.received.length === 0 && turns < 10_000; turns++) await nextTurn();
+  await pushes.firstPush();
   assert.equal(pushes.received.length, 1);
   const rotated = await pushes.device("owner");
   assert.equal(rotated.endpoint, device.endpoint);
@@ -259,7 +259,7 @@ test("a same-key refresh during a held send keeps the in-flight delivery", async
     message: "Choose one:\n1. Ship now\n2. Wait for review",
     now: Date.now(),
   });
-  for (let turns = 0; pushes.received.length === 0 && turns < 10_000; turns++) await nextTurn();
+  await pushes.firstPush();
   assert.equal(pushes.received.length, 1);
   const sealedBefore = world
     .tenantSql()

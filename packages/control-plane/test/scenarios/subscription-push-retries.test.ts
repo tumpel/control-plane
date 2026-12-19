@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
-import { setImmediate as nextTurn } from "node:timers/promises";
 import { PushService } from "./harness/push.ts";
 import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
 
@@ -55,7 +54,7 @@ test("a failed pause push backs off for ten durable retries and records its term
     message: "Choose one:\n1. Ship now\n2. Wait for review",
     now: pauseStarted,
   });
-  for (let turns = 0; pushes.received.length === 0 && turns < 1_000; turns++) await nextTurn();
+  await pushes.firstPush();
   assert.equal(pushes.received.length, 1);
   assert.equal(world.tenantStorage(TENANT_ID).alarmAt, pauseStarted + 10_000);
   assert.equal(await world.alarmStep(), false);
