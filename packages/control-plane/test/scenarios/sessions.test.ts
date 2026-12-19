@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, type KeyObject, randomBytes } from "node:crypto";
 import { after, before, suite, test } from "node:test";
-import { PrebuildPageSchema } from "@tumpel/prebuild-schemas";
+import { PrebuildPageSchema } from "@tumpel/list-schemas";
 import {
   BoxDiskLimit,
   BoxMemoryLimit,

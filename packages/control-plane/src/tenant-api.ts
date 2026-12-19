@@ -1,9 +1,12 @@
-import { TenantApiProtocol as ListProtocol, ListSecretSetsResultSchema } from "@tumpel/list-schemas";
+import {
+  ListLatestPrebuildsResultSchema,
+  ListPrebuildsResultSchema,
+  TenantApiProtocol as ListProtocol,
+  ListSecretSetsResultSchema,
+} from "@tumpel/list-schemas";
 import {
   ListLatestPrebuildsInputSchema,
-  ListLatestPrebuildsResultSchema,
   ListPrebuildsInputSchema,
-  ListPrebuildsResultSchema,
   PrebuildLatestListQuerySchema,
   PrebuildListQuerySchema,
   TenantApiProtocol as PrebuildTenantApiProtocol,

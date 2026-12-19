@@ -1,4 +1,4 @@
-import type { PrebuildPageSchema } from "@tumpel/prebuild-schemas";
+import type { PrebuildPageSchema } from "@tumpel/list-schemas";
 import {
   PrebuildPathSchema,
   type PrebuildPreviewRequestSchema,
@@ -373,7 +373,7 @@ export const handlePrebuilds = async (
         code: "InvalidRequest",
         title: "Invalid query",
         detail: `prebuilds.${latest ? "listLatest" : "list"} refused the query: ${issues(query.error)}`,
-        fix: "Use CreatedDescending, CreatedAscending, UpdatedDescending or UpdatedAscending for order. Use 1 to 200 characters for search, 1 to 64 for personaId and 1 to 100 for limit. Pass the previous page's nextCursor as after.",
+        fix: `Use ${schema.shape.state.unwrap().options.join(", ")} for state. Use CreatedDescending, CreatedAscending, UpdatedDescending or UpdatedAscending for order. Use 1 to 200 characters for search, 1 to 64 for personaId and 1 to 100 for limit. Pass the previous page's nextCursor as after.`,
       });
     }
     if (latest) return json(await listLatestPrebuilds(env, caller, query.data));

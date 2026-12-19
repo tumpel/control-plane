@@ -662,14 +662,14 @@ export const TOOLS: ToolDefinition[] = [
     "GET",
     "/v1/prebuilds",
     PagedPrebuildListQuerySchema,
-    "List prebuilds newest first by default. Filter by repository or personaId, or search for text in the repository. Returns items and nextCursor. Pass nextCursor as after for the next page.",
+    "List prebuilds newest first by default. Filter by repository, personaId or state, or search for text in the repository. Set limit to 1 through 100. The page returns items and nextCursor. Pass nextCursor as after with the same filters and order. A null cursor marks the final page.",
   ),
   rest(
     "tumpel_prebuild_list_latest",
     "GET",
     "/v1/prebuilds/latest",
     PagedPrebuildLatestListQuerySchema,
-    "List the newest prebuild from each repository, ordered by creation time descending by default. Filter by personaId or search for text in the repository. Returns items and nextCursor. Pass nextCursor as after for the next page.",
+    "List one row per repository. The tool selects the newest prebuild in each repository, then applies the personaId, state and repository search filters. The default order is newest first. Set limit to 1 through 100. The page returns items and nextCursor. Pass nextCursor as after with the same filters and order. A null cursor marks the final page.",
   ),
   rest(
     "tumpel_claude_setup_start",

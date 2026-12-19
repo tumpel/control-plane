@@ -105,6 +105,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       tenantId,
       repository,
       personaId,
+      state,
       search,
       order = "CreatedDescending",
       limit = 100,
@@ -127,6 +128,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     }
     if (repository !== null) predicates.push(sql`repository = ${repository}`);
     if (personaId !== undefined) predicates.push(sql`persona_id = ${personaId}`);
+    if (state !== undefined) predicates.push(sql`prebuilds.state = ${state}`);
     if (search !== undefined) predicates.push(sql`instr(lower(repository), ${search.toLowerCase()}) > 0`);
     if (after !== undefined) {
       const separator = after.indexOf(":");
