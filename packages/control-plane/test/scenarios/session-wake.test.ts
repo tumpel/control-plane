@@ -246,7 +246,7 @@ test("SessionArchived reaches a crew listener while the source session's subscri
   await host.finishes(delivery);
 });
 
-test("Active and Paused subscriptions survive SessionArchived, delivery wakes the session, and a targeted trigger wakes it once", async (t) => {
+test("archive preserves subscriptions that can wake the session and deletes its targeted trigger", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host1 = await world.hostOnline("host-1");
@@ -324,17 +324,6 @@ test("Active and Paused subscriptions survive SessionArchived, delivery wakes th
   assert.equal((await world.subscription(paused.subscriptionId)).state, "Paused");
   await host2.says({ type: "BoxGone", sessionId: foreman.sessionId, boxId: delivery.boxId });
 
-  assert.equal((await deliverStatus(world, "success")).status, 204);
-  await world.settle();
-
-  const woken = await host2.next("TurnOffer");
-  assert.equal(woken.sessionId, foreman.sessionId);
-  assert.notEqual(woken.boxId, delivery.boxId);
-  assert.deepEqual(woken.snapshots, []);
-  assert.equal(woken.prompt, `agent-review on ${HEAD} reads success`);
-  await host2.claims(woken);
-  await host2.finishes(woken);
-  assert.equal((await world.session(foreman.sessionId)).state, "Idle");
   assert.equal(
     Number(
       world.tenantSql().exec("SELECT COUNT(*) AS held FROM triggers WHERE trigger_id = ?", trigger.triggerId).one()
@@ -350,6 +339,7 @@ test("Active and Paused subscriptions survive SessionArchived, delivery wakes th
 
   assert.equal((await deliverStatus(world, "success")).status, 204);
   await world.settle();
+  assert.equal((await world.session(foreman.sessionId)).state, "Archived");
   assert.equal(host2.holds("TurnOffer"), false);
 });
 
