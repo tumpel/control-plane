@@ -1,10 +1,8 @@
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, parse, resolve } from "node:path";
 import ts from "typescript";
-
-const main = "dist/worker.js";
 
 export function writeWorkerConfig(configPath, target) {
   const { config, error } = ts.parseConfigFileTextToJson(configPath, readFileSync(configPath, "utf8"));
@@ -18,11 +16,12 @@ export function writeWorkerConfig(configPath, target) {
     config.assets.directory = "assets";
   }
   delete config.$schema;
-  config.main = main;
+  config.main = `dist/${parse(config.main).name}.js`;
   config.base_dir = "dist";
   config.no_bundle = true;
   config.find_additional_modules = true;
   writeFileSync(join(target, "wrangler.jsonc"), JSON.stringify(config, null, 2));
+  return config.main;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
@@ -34,7 +33,7 @@ if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
       const configPath = join("packages", worker, "wrangler.jsonc");
       const target = join(staging, worker);
       mkdirSync(join(target, "dist"), { recursive: true });
-      writeWorkerConfig(configPath, target);
+      const main = writeWorkerConfig(configPath, target);
       execFileSync(
         "npm",
         [
@@ -46,11 +45,12 @@ if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
           configPath,
           "--env=",
           "--dry-run",
-          "--outfile",
-          join(target, main),
+          "--outdir",
+          join(target, "dist"),
         ],
         { stdio: "inherit" },
       );
+      accessSync(join(target, main));
     }
 
     cpSync("packages/control-plane/migrations", join(staging, "control-plane/migrations"), { recursive: true });
