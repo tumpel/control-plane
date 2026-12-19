@@ -1,4 +1,4 @@
-import { type Column, is, type SQL, sql } from "drizzle-orm";
+import { type Column, is, SQL, sql } from "drizzle-orm";
 
 export const singleRow: SQL = sql`(values (1))`;
 
