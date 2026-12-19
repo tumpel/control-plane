@@ -793,6 +793,15 @@ export const secretSetGithubUsers = sqliteTable("secret_set_github_users", {
   createdAt: integer("created_at").notNull(),
 });
 
+export const secretSetOrigins = sqliteTable("secret_set_origins", {
+  secretSetId: text("secret_set_id")
+    .notNull()
+    .primaryKey()
+    .references((): AnySQLiteColumn => secretSets.secretSetId, { onDelete: "cascade" }),
+  originSessionId: text("origin_session_id").notNull(),
+  originTurnId: text("origin_turn_id").notNull(),
+});
+
 export const secretSets = sqliteTable(
   "secret_sets",
   {

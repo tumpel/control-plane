@@ -33,7 +33,6 @@ import {
   CreatePushSubscriptionInputSchema,
   CreatePushSubscriptionResultSchema,
   CreateSecretSetInputSchema,
-  CreateSecretSetResultSchema,
   CreateSubscriptionInputSchema,
   CreateSubscriptionResultSchema,
   CreateTriggerInputSchema,
@@ -251,6 +250,7 @@ import {
   WriteClaudeSetupTokenInputSchema,
   WriteClaudeSetupTokenResultSchema,
 } from "@tumpel/schemas";
+import { CreateSecretSetResultSchema, TenantApiProtocol as SecretOwnershipProtocol } from "@tumpel/secret-schemas";
 import { z } from "zod";
 import { problem } from "./http.ts";
 import { ListSecretSetsInput } from "./secret-set-list.ts";
@@ -666,9 +666,21 @@ const EnvelopeSchema = z.object({ tenantApiVersion: z.int(), operation: z.string
 
 const known = (operation: string): operation is TenantOperation => Object.hasOwn(TENANT_OPERATIONS, operation);
 
+const CALLER_CHECKED: ReadonlySet<string> = new Set([
+  "createPersona",
+  "updatePersona",
+  "patchPersona",
+  "createSecretSet",
+  "setSecretMember",
+  "removeSecretMember",
+]);
+
 const protocolOf = (operation: string): { Oldest: number; Version: number } => {
   if (operation === "listPrebuilds" || operation === "listLatestPrebuilds") return PrebuildTenantApiProtocol;
   if (operation === "listSecretSets") return { Oldest: TenantApiProtocol.Oldest, Version: ListProtocol.Version };
+  if (CALLER_CHECKED.has(operation)) {
+    return { Oldest: SecretOwnershipProtocol.Version, Version: SecretOwnershipProtocol.Version };
+  }
   return TenantApiProtocol;
 };
 
