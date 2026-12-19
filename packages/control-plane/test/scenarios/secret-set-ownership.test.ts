@@ -295,12 +295,10 @@ test("a turn creates a secret set, its later turns manage members without leakin
     }),
   });
   try {
-    await Promise.race([
-      sealing.promise,
-      racedCreate.then(async (response) =>
-        assert.fail(`Create returned ${response.status} before sealing: ${await response.text()}`),
-      ),
-    ]);
+    const earlyResponse = await Promise.race([sealing.promise, racedCreate]);
+    if (earlyResponse !== undefined) {
+      assert.fail(`Create returned ${earlyResponse.status} before sealing: ${await earlyResponse.text()}`);
+    }
     await endTurn(world, host, secondOffer);
   } finally {
     release.resolve();
