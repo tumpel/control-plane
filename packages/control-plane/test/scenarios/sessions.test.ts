@@ -444,6 +444,7 @@ const tenant = async (guestProtocolVersion?: number, channelProtocolVersion?: nu
     [
       { kind: "ApiKey", name: "ANTHROPIC", provider: "Anthropic", value: PROVIDER_KEY },
       { kind: "Variable", name: "GITHUB_TOKEN", value: github },
+      { kind: "Variable", name: "TUMPEL_SESSION_ID", value: "another-session" },
     ],
     [{ source: "Inline", path: ".claude/settings.json", content: Buffer.from(SETTINGS_FILE).toString("base64") }],
   );
@@ -717,7 +718,6 @@ suite("sessions", () => {
     assert.deepEqual(offer.credential.variables, [
       { name: "ANTHROPIC_API_KEY", value: PROVIDER_KEY },
       { name: "GITHUB_TOKEN", value: github },
-      { name: "RECALL_PROVIDER_SESSION_ID", value: started.session.sessionId },
       { name: "TUMPEL_SESSION_ID", value: started.session.sessionId },
     ]);
     assert.ok(Date.parse(offer.credential.expiresAt) > Date.now());
@@ -792,7 +792,7 @@ suite("sessions", () => {
           turn: turnId,
           host: hostId,
           boxId: offer.boxId,
-          variableNames: ["ANTHROPIC_API_KEY", "GITHUB_TOKEN", "RECALL_PROVIDER_SESSION_ID", "TUMPEL_SESSION_ID"],
+          variableNames: ["ANTHROPIC_API_KEY", "GITHUB_TOKEN", "TUMPEL_SESSION_ID"],
           repositoryCredentialSource: "SecretSet",
         },
       ],
@@ -982,16 +982,7 @@ suite("sessions", () => {
     const handovers = await tool("tumpel_session_handovers", { sessionId }, CredentialHandoverSchema.array());
     assert.deepEqual(
       handovers.map((handover) => handover.variableNames),
-      [
-        [
-          "ANTHROPIC_API_KEY",
-          "GITHUB_TOKEN",
-          "RECALL_PROVIDER_SESSION_ID",
-          "TUMPEL_SESSION_ID",
-          "RECALL_HOST",
-          "RECALL_SESSION_NAME",
-        ],
-      ],
+      [["ANTHROPIC_API_KEY", "GITHUB_TOKEN", "TUMPEL_SESSION_ID", "RECALL_HOST", "RECALL_SESSION_NAME"]],
     );
 
     await host.claims(offer);
@@ -3708,7 +3699,6 @@ test("a prebuild runs as a turn on a free host, its snapshot is its layer, and t
   assert.deepEqual(offer.credential.variables, [
     { name: "GITHUB_TOKEN", value: "installation-token" },
     { name: "GH_TOKEN", value: "installation-token" },
-    { name: "RECALL_PROVIDER_SESSION_ID", value: offer.sessionId },
     { name: "TUMPEL_SESSION_ID", value: offer.sessionId },
   ]);
   assert.deepEqual({ files: offer.personaFiles, snapshots: offer.snapshots }, { files: [], snapshots: [] });

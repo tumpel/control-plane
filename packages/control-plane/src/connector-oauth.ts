@@ -34,6 +34,7 @@ export type Discovered = Endpoints & {
   authorizationEndpoint: string;
   registrationEndpoint: string;
   scopes: string[];
+  webhooksDocument?: unknown;
 };
 
 export type Failed<K extends string> = { kind: K; detail: string };
@@ -107,6 +108,7 @@ const ResourceMetadataSchema = z.object({
   resource: z.string(),
   authorization_servers: z.array(z.string()).min(1),
   scopes_supported: z.array(z.string()).optional(),
+  webhooks_document: z.unknown().optional(),
 });
 
 const ServerMetadataSchema = z.object({
@@ -202,6 +204,7 @@ export const discover = async (
       tokenEndpoint: metadata.token_endpoint,
       registrationEndpoint: metadata.registration_endpoint,
       scopes,
+      webhooksDocument: resource.value.webhooks_document,
     },
   };
 };

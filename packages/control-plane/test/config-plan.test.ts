@@ -548,6 +548,40 @@ test("a targeted trigger stays out of the plan, and a config trigger of its name
   );
 });
 
+test("an untargeted connector trigger stays out of config applies and keeps its name", () => {
+  const connector = {
+    triggerId: "g3",
+    tenantId: "t1",
+    name: "review",
+    source: {
+      kind: "Connector" as const,
+      connectorId: "c1",
+      event: "review.requested",
+      conditions: [],
+      repository: "https://github.com/acme/app.git",
+    },
+    personaId: "p1",
+    model: "claude-test",
+    prompt: "Review {{data.sha}}",
+    principalId: "u1",
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const named = {
+    name: "review",
+    source: { kind: "GitHub" as const, event: "status" as const, conditions: [] },
+    personaName: "Default",
+    model: "claude-test",
+    prompt: "Review {{sha}}",
+  };
+  const live = steady({ triggers: [connector] });
+  assert.deepEqual(planOf(desired(config({ triggers: [] })), live), steps());
+  assert.deepEqual(
+    planOf(desired(config({ triggers: [named] })), live),
+    problems('trigger "review" has the name of a connector trigger; give the config trigger another name'),
+  );
+});
+
 test("a handover stays out of config deletes and its name cannot become a config create", () => {
   const handover = {
     triggerId: "g3",

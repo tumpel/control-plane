@@ -543,12 +543,16 @@ const planTriggers = (config: TenantConfig, live: Live, steps: Step[], problems:
   const personas = new Set(config.personas.map((persona) => persona.name));
   const personaNames = new Map(live.personas.map((persona) => [persona.personaId, persona.name]));
   const untargeted = live.triggers.filter(
-    (trigger) => trigger.sessionId === undefined && trigger.handover === undefined,
+    (trigger) =>
+      trigger.source.kind !== "Connector" && trigger.sessionId === undefined && trigger.handover === undefined,
   );
   const targeted = new Map(
     live.triggers.flatMap((each) =>
       each.sessionId === undefined && each.handover === undefined ? [] : [[each.name, each]],
     ),
+  );
+  const connectorNames = new Set(
+    live.triggers.filter(({ source }) => source.kind === "Connector").map(({ name }) => name),
   );
   const byName = new Map(untargeted.map((trigger) => [trigger.name, trigger]));
   for (const trigger of config.triggers) {
@@ -556,6 +560,12 @@ const planTriggers = (config: TenantConfig, live: Live, steps: Step[], problems:
     if (armed !== undefined) {
       problems.push(
         `trigger ${JSON.stringify(trigger.name)} has the name of targeted trigger ${armed.triggerId}, which waits for session ${armed.sessionId ?? armed.handover?.sessionId}; give the config trigger another name`,
+      );
+      continue;
+    }
+    if (connectorNames.has(trigger.name)) {
+      problems.push(
+        `trigger ${JSON.stringify(trigger.name)} has the name of a connector trigger; give the config trigger another name`,
       );
       continue;
     }
