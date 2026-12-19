@@ -138,7 +138,9 @@ test("a send cancelled while the stop snapshot is live leaves the snapshot reply
     cancelledBy: "owner@scenario.test",
     now: Date.now(),
   });
-  assert.equal((await world.turn(resent.turnId)).reason, "Cancelled");
+  const cancelled = await world.turn(resent.turnId);
+  assert.equal(cancelled.state, "Failed");
+  assert.equal(cancelled.reason, "Cancelled");
 
   await host.answersSnapshot(sessionId);
 
