@@ -21,7 +21,7 @@ test("REST and MCP list the last turn without its prompt or goal", async (t) => 
   assert.equal(full.lastTurn.turnId, turnId);
   assert.equal(full.lastTurn.prompt, prompt);
   assert.equal(full.lastTurn.goal, goal);
-  const page = { items: [SessionSummarySchema.parse(full)], nextCursor: null };
+  const page = { items: [SessionSummarySchema.parse(full)], nextCursor: null, total: 1 };
 
   const rest = await world.fetch(world.owner, "GET", "/v1/sessions?limit=1");
   assert.equal(rest.status, 200, await rest.clone().text());
