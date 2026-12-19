@@ -37,19 +37,20 @@ test("GitHub install, uninstall and trigger route upserts preserve central rows 
   t.after(() => world.close());
   await world.holdsAgentCredentials();
   await storeApp(world.db, "acme");
+  const central = world.db as unknown as Parameters<typeof linkInstallation>[0];
 
   assert.equal(await written(world, () => installationEvent(world, "created")), 1, "installer recorded");
-  const linked = await linkInstallation(world.db, TENANT_ID, RECORD, Date.now());
+  const linked = await linkInstallation(central, TENANT_ID, RECORD, Date.now());
   assert.equal(linked.kind, "Linked");
   await world.tick(1_000);
   assert.equal(
-    await written(world, () => linkInstallation(world.db, TENANT_ID, RECORD, Date.now())),
+    await written(world, () => linkInstallation(central, TENANT_ID, RECORD, Date.now())),
     3,
     "link again refreshes the row",
   );
   assert.equal(
     await written(world, async () =>
-      assert.deepEqual(await linkInstallation(world.db, "tenant-other", RECORD, Date.now()), { kind: "OtherTenant" }),
+      assert.deepEqual(await linkInstallation(central, "tenant-other", RECORD, Date.now()), { kind: "OtherTenant" }),
     ),
     0,
     "another tenant links nothing",
@@ -68,7 +69,7 @@ test("GitHub install, uninstall and trigger route upserts preserve central rows 
   assert.equal(await written(world, () => installationEvent(world, "deleted")), 4, "uninstall");
 
   await installationEvent(world, "created");
-  await linkInstallation(world.db, TENANT_ID, RECORD, Date.now());
+  await linkInstallation(central, TENANT_ID, RECORD, Date.now());
   assert.equal(
     await written(world, async () => {
       const removed = await world.fetch(

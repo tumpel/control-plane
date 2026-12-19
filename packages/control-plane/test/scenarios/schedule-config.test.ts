@@ -321,7 +321,12 @@ test("config apply re-projects declared webhook routes and drops converted route
   const liveGitHub = TriggerSchema.parse(await concurrentGitHub.json());
   assert.ok(liveGitHub.updatedAt > (dropped.updatedAt ?? 0));
 
-  await dropRoute(world.db, tenantId, dropped.triggerId, dropped.updatedAt);
+  await dropRoute(
+    world.db as unknown as Parameters<typeof dropRoute>[0],
+    tenantId,
+    dropped.triggerId,
+    dropped.updatedAt,
+  );
   const keptRoute = await world.db
     .prepare("SELECT event, updated_at FROM trigger_routes WHERE trigger_id = ?")
     .bind(morning.triggerId)
