@@ -1,4 +1,5 @@
 import { credentialProblem } from "@tumpel/api/credentials";
+import { SessionSummarySchema } from "@tumpel/list-schemas";
 import {
   ExpiredCredentialRefusalSchema,
   SessionBaseSchema,
@@ -117,8 +118,10 @@ export const PagedSessionListQuerySchema = SessionListQuerySchema.extend({
   startedBefore: STARTED_RANGE.optional(),
   title: z.string().min(1).max(128).optional(),
   limit: PAGE_LIMIT.clone({ ...PAGE_LIMIT.def, error: unpagedList }),
+  compact: z.boolean().optional(),
 });
 export type SessionListQuery = z.infer<typeof PagedSessionListQuerySchema>;
+type SessionSummary = z.infer<typeof SessionSummarySchema>;
 type Steer = z.infer<typeof SteerSchema>;
 type SessionStopQuery = z.infer<typeof SessionStopQuerySchema>;
 export type SessionStartFromIssue = z.infer<typeof SessionStartFromIssueSchema>;
@@ -719,7 +722,11 @@ export const getSession = async (env: Env, caller: Caller, sessionId: string): P
   return session === null ? sessionNotFound(sessionId) : ok(session);
 };
 
-export const listSessions = async (env: Env, caller: Caller, query: SessionListQuery): Promise<Outcome<Session[]>> => {
+export const listSessions = async (
+  env: Env,
+  caller: Caller,
+  query: SessionListQuery,
+): Promise<Outcome<Session[] | SessionSummary[]>> => {
   const filter: SessionFilter = { limit: query.limit };
   if (query.state !== undefined) filter.state = query.state;
   if (query.hostId !== undefined) filter.hostId = query.hostId;
@@ -733,7 +740,7 @@ export const listSessions = async (env: Env, caller: Caller, query: SessionListQ
   if (query.title !== undefined) filter.title = query.title;
   if (query.after !== undefined) filter.after = query.after;
   const { sessions } = await tenantOf(env, caller).call("listSessions", { tenantId: caller.tenantId, filter });
-  if (sessions !== null) return ok(sessions);
+  if (sessions !== null) return ok(query.compact === true ? SessionSummarySchema.array().parse(sessions) : sessions);
   return refuse(400, {
     code: "InvalidRequest",
     title: "No such page cursor",
@@ -1320,7 +1327,7 @@ export const handleSessions = async (
   if (pathname === "/v1/sessions") {
     const tag = url.searchParams.getAll("tag");
     const query = PagedSessionListQuerySchema.safeParse({
-      ...queryOf(url, ["limit"]),
+      ...queryOf(url, ["limit"], ["compact"]),
       ...(tag.length > 0 ? { tag } : {}),
     });
     if (!query.success) return invalidQuery("sessions.list", query.error);
