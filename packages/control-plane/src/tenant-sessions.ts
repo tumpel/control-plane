@@ -277,7 +277,7 @@ export type Sent =
   | { kind: "NotFound" }
   | { kind: "Stopping" }
   | { kind: "Archived" }
-  | { kind: "Failed" }
+  | { kind: "Failed"; reason: TurnFailureReason; detail: string }
   | { kind: "CredentialRefused"; personaId: string; refusal: CredentialRefusal }
   | SecretSetUnionRefused;
 
@@ -582,6 +582,10 @@ const HOLDS_WORK = (alias: string, turn: string): string =>
   `(EXISTS (SELECT 1 FROM turns t WHERE t.session_id = ${alias}.session_id AND ${turn})
     OR EXISTS (SELECT 1 FROM snapshot_requests r WHERE r.session_id = ${alias}.session_id))`;
 const NOT_FOLDED = (alias: string): string => `${alias}.turn_id NOT IN (SELECT turn_id FROM turn_folds)`;
+const UNSTORED_WORK = (alias: string): string =>
+  `EXISTS (SELECT 1 FROM turns w WHERE w.session_id = ${alias}.session_id AND w.state != 'Offered' AND ${NOT_FOLDED("w")}
+    AND NOT EXISTS (SELECT 1 FROM snapshots sn JOIN turns st ON st.turn_id = sn.turn_id
+      WHERE sn.session_id = w.session_id AND (st.created_at, st.rowid) >= (w.created_at, w.rowid)))`;
 const WAITING_ALLOWANCES = `SELECT MIN(COALESCE(d.box_disk_mib, s.box_disk_mib), ${DISK_ALLOWANCE_MIB}) AS allowance_mib
   FROM turns t JOIN sessions s ON s.session_id = t.session_id
   LEFT JOIN session_box_disk d ON d.session_id = s.session_id
@@ -1099,6 +1103,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected readonly cleanup = new PackCleanup();
+  private readonly drainsTouched = new Set<string>();
   private readonly deleting = new Map<string, Promise<SessionDeleted>>();
 
   protected async armAlarm(sendingTurnId?: string, pushRecoveryAt?: number): Promise<void> {
@@ -1320,6 +1325,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private sessionEntered(sessionId: string, state: SessionState, now: number, turnId?: string): void {
+    this.touchDrain(sessionId);
     if (state === "Idle") {
       const settled = turnId ?? this.latestTurn(sessionId, null)?.turn_id;
       if (settled === undefined)
@@ -1872,15 +1878,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const session = this.sessionRow(sessionId);
     if (session === null) throw new Error(`session ${sessionId} vanished while turn ${next} waited for it`);
     if (session.state === "Failed") {
-      const [failure] = this.ctx.storage.sql
-        .exec<{ turn_id: string; reason: TurnFailureReason; detail: string }>(
-          "SELECT turn_id, reason, detail FROM turn_failures WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
-          sessionId,
-        )
-        .toArray();
-      if (failure === undefined)
-        throw new Error(`session ${sessionId} failed with no turn failure, while turn ${next} waited`);
-      const detail = `the session failed when turn ${failure.turn_id} failed ${failure.reason} before this turn started, so it never ran: ${failure.detail}`;
+      const failure = this.sessionFailure(sessionId);
+      const detail = `the session failed ${failure.reason} before this turn started, so it never ran: ${failure.detail}`;
       for (const { turn_id: turnId } of this.inFlightTurns(sessionId)) {
         this.cancelWaiting(sessionId, turnId, failure.reason, detail, now);
       }
@@ -2920,6 +2919,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected hostGone(hostId: string, heardAt: number): void {
+    this.drainsTouched.add(hostId);
     const { hostReports } = tenantSchema;
     durableDb(this.ctx.storage, tenantSchema)
       .update(hostReports)
@@ -2943,24 +2943,46 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .from(hostDrains)
       .where(eq(hostDrains.hostId, hostId))
       .get();
-    if (alreadyRevoked && draining === undefined) return this.finishRevoke(tenantId, hostId, host, "Failed", now);
+    const gone = alreadyRevoked && draining === undefined;
     db.insert(hostDrains)
-      .values({ hostId, hostName: host, revokeAt: drainUntil })
+      .values({
+        hostId,
+        hostName: host,
+        revokeAt: gone ? now : drainUntil,
+        settlesAs: gone ? "Failed" : "Stopped",
+      })
       .onConflictDoUpdate({
         target: hostDrains.hostId,
         set: { revokeAt: query`MIN(${hostDrains.revokeAt}, excluded.revoke_at)` },
       })
       .run();
-    if (this.drainDue(hostId, now)) return this.finishRevoke(tenantId, hostId, host, "Stopped", now);
-    await this.moveDrained(tenantId, hostId, now);
+    if (!gone) await this.moveDrained(tenantId, hostId, now);
+    if (gone || this.drainDue(hostId, now)) return this.finishRevoke(tenantId, hostId, now);
     await this.armAlarm();
   }
 
+  private touchDrain(sessionId: string): void {
+    const [row] = this.ctx.storage.sql
+      .exec<{ host_id: string }>(
+        "SELECT d.host_id FROM sessions s JOIN host_drains d ON d.host_id = s.host_id WHERE s.session_id = ?",
+        sessionId,
+      )
+      .toArray();
+    if (row !== undefined) this.drainsTouched.add(row.host_id);
+  }
+
   protected async advanceDrains(tenantId: string, now: number): Promise<void> {
+    if (this.drainsTouched.size === 0) return;
+    const touched = [...this.drainsTouched];
     const { hostDrains } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
+    const draining = db
+      .select({ hostId: hostDrains.hostId })
+      .from(hostDrains)
+      .where(inArray(hostDrains.hostId, touched))
+      .all();
     let due = false;
-    for (const { hostId } of db.select({ hostId: hostDrains.hostId }).from(hostDrains).all()) {
+    for (const { hostId } of draining) {
       await this.moveDrained(tenantId, hostId, now);
       if (!this.drainDue(hostId, now)) continue;
       db.update(hostDrains)
@@ -2969,17 +2991,18 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .run();
       due = true;
     }
+    for (const hostId of touched) this.drainsTouched.delete(hostId);
     if (due) await this.armAlarm();
   }
 
   protected async revokeDue(tenantId: string, now: number): Promise<void> {
     const { hostDrains } = tenantSchema;
     const due = durableDb(this.ctx.storage, tenantSchema)
-      .select()
+      .select({ hostId: hostDrains.hostId })
       .from(hostDrains)
       .where(lte(hostDrains.revokeAt, now))
       .all();
-    for (const drain of due) await this.finishRevoke(tenantId, drain.hostId, drain.hostName, "Stopped", now);
+    for (const { hostId } of due) await this.finishRevoke(tenantId, hostId, now);
   }
 
   private drainDue(hostId: string, now: number): boolean {
@@ -2998,40 +3021,74 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private async moveDrained(tenantId: string, hostId: string, now: number): Promise<void> {
-    const moved = this.ctx.storage.transactionSync(() => {
-      const moved = this.ctx.storage.sql
+    const sql = this.ctx.storage.sql;
+    if (sql.exec("SELECT 1 FROM host_reports WHERE host_id = ? AND present = 1", hostId).toArray().length === 0) return;
+    const { idle, suspended } = this.ctx.storage.transactionSync(() => {
+      const suspended = sql
         .exec<{ session_id: string }>(
-          `UPDATE sessions SET state = 'Stopped', updated_at = ? WHERE host_id = ? AND state IN ${ON_HOST}
-            AND state != 'Stopping' AND NOT ${HOLDS_WORK("sessions", DISPATCHED("t"))} RETURNING session_id`,
+          `UPDATE sessions SET state = 'Stopped', updated_at = ? WHERE host_id = ? AND state = 'Suspended'
+            AND NOT ${HOLDS_WORK("sessions", DISPATCHED("t"))} RETURNING session_id`,
           now,
           hostId,
         )
         .toArray()
         .map((row) => row.session_id);
       const { suspendedDisks } = tenantSchema;
-      durableDb(this.ctx.storage, {}).delete(suspendedDisks).where(inArray(suspendedDisks.sessionId, moved)).run();
-      return moved;
+      durableDb(this.ctx.storage, {}).delete(suspendedDisks).where(inArray(suspendedDisks.sessionId, suspended)).run();
+      const idle = sql
+        .exec<SessionRow>(
+          `${SESSION_SELECT} WHERE host_id = ? AND state = 'Idle' AND NOT ${HOLDS_WORK("sessions", DISPATCHED("t"))}`,
+          hostId,
+        )
+        .toArray();
+      for (const session of idle) this.setSessionState(session.session_id, "Stopping", now);
+      return { idle, suspended };
     });
-    if (moved.length === 0) return;
-    for (const sessionId of moved) this.sessionEntered(sessionId, "Stopped", now);
-    await this.offerHeld(tenantId, moved);
+    for (const sessionId of suspended) this.sessionEntered(sessionId, "Stopped", now);
+    for (const session of idle) {
+      const latest = this.latestTurn(session.session_id, null);
+      if (latest === null)
+        throw new Error(`session ${session.session_id} has no turn, though a start always offers one`);
+      await this.stopBox(tenantId, { ...session, state: "Stopping" }, latest);
+    }
+    if (suspended.length > 0) await this.offerHeld(tenantId, suspended);
   }
 
-  private async finishRevoke(
-    tenantId: string,
-    hostId: string,
-    host: string,
-    settled: "Stopped" | "Failed",
-    now: number,
-  ): Promise<void> {
+  private recordSessionFailure(sessionId: string, reason: TurnFailureReason, detail: string): void {
+    durableDb(this.ctx.storage, tenantSchema)
+      .insert(tenantSchema.sessionFailures)
+      .values({ sessionId, reason, detail })
+      .onConflictDoNothing()
+      .run();
+  }
+
+  private sessionFailure(sessionId: string): { reason: TurnFailureReason; detail: string } {
+    const [failure] = this.ctx.storage.sql
+      .exec<{ reason: TurnFailureReason; detail: string }>(
+        `SELECT reason, detail FROM session_failures WHERE session_id = ?1
+        UNION ALL SELECT failure_reason, failure_detail FROM queued_starts WHERE session_id = ?1 AND failed_at IS NOT NULL
+        LIMIT 1`,
+        sessionId,
+      )
+      .toArray();
+    if (failure === undefined) throw new Error(`session ${sessionId} reads Failed with no recorded failure`);
+    return failure;
+  }
+
+  private async finishRevoke(tenantId: string, hostId: string, now: number): Promise<void> {
+    const { hostDrains } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const drain = db.select().from(hostDrains).where(eq(hostDrains.hostId, hostId)).get();
+    if (drain === undefined) return;
     await this.host(hostId).revoke("the tenant revoked this host");
+    const host = drain.hostName;
     const turnDetail = `host ${host} was revoked before this turn finished, so the session failed; start a new session to go on`;
+    const sessionDetail = `host ${host} was revoked before the session moved off it with its work stored in a snapshot; start a new session to go on`;
     const heldDetail = `host ${host} was revoked before the session moved off it, so the session failed and this turn never ran; start a new session to go on`;
     const snapshotDetail = `host ${host} was revoked before it answered the snapshot`;
     const sql = this.ctx.storage.sql;
     const { requests, inFlight, ended, waiting } = this.ctx.storage.transactionSync(() => {
       sql.exec("DELETE FROM host_reports WHERE host_id = ?", hostId);
-      sql.exec("DELETE FROM host_drains WHERE host_id = ?", hostId);
       forgetSupervisorUpdates(sql, hostId);
       const waiting = sql
         .exec<{ box_disk_mib: number }>(
@@ -3051,12 +3108,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const ended = sql
         .exec<{ session_id: string; state: "Stopped" | "Failed" }>(
           `UPDATE sessions SET updated_at = ?1, state = CASE
-              WHEN EXISTS (SELECT 1 FROM snapshot_requests r WHERE r.session_id = sessions.session_id) THEN 'Failed' ELSE ?2 END
+              WHEN EXISTS (SELECT 1 FROM snapshot_requests r WHERE r.session_id = sessions.session_id)
+                OR ${UNSTORED_WORK("sessions")} THEN 'Failed' ELSE ?2 END
             WHERE host_id = ?3 AND state IN ${ON_HOST}
             AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.session_id = sessions.session_id AND ${DISPATCHED("t")})
           RETURNING session_id, state`,
           now,
-          settled,
+          drain.settlesAs,
           hostId,
         )
         .toArray();
@@ -3077,10 +3135,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .toArray();
       for (const { session_id, state } of ended) {
         if (state !== "Failed") continue;
+        this.recordSessionFailure(session_id, "HostRevoked", sessionDetail);
         for (const { turn_id } of this.inFlightTurns(session_id))
           this.cancelWaiting(session_id, turn_id, "HostRevoked", heldDetail, now);
       }
-      const db = durableDb(this.ctx.storage, {});
       db.delete(tenantSchema.suspendedDisks)
         .where(
           inArray(
@@ -3119,6 +3177,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const session = this.sessionRow(request.session_id);
       if (session !== null) await this.prebuildUnstored(session, snapshotDetail);
     }
+    db.delete(hostDrains).where(eq(hostDrains.hostId, hostId)).run();
     await this.offerHeld(tenantId, null);
   }
 
@@ -3750,7 +3809,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private claimed(sessionId: string, claim: Claim | null): SendRefusal | null {
     if (claim === null) return null;
     const state = this.sessionRow(sessionId)?.state;
-    if (state === "Failed" || state === "Stopping") return { kind: state };
+    if (state === "Failed") return { kind: state, ...this.sessionFailure(sessionId) };
+    if (state === "Stopping") return { kind: state };
     return claim();
   }
 
@@ -3832,7 +3892,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const session = placed ?? this.queuedStartRow("session_id", sessionId)?.session ?? null;
     if (session === null || this.deleting.has(sessionId)) return { kind: "NotFound" };
     if (session.state === "Stopping") return { kind: "Stopping" };
-    if (session.state === "Failed") return { kind: "Failed" };
+    if (session.state === "Failed") return { kind: "Failed", ...this.sessionFailure(sessionId) };
     const union = this.secretUnionKeys(this.personaSecretSets(session.persona_id));
     if (union.kind === "SecretSetUnionRefused") return union;
     if (union.kind === "Unreadable") throw new Error(unreadableSecretSet("turns.send", union).detail);
@@ -3883,7 +3943,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const current = this.sessionRow(sessionId);
     if (current === null) return { kind: "NotFound" };
     if (current.state === "Stopping") return { kind: "Stopping" };
-    if (current.state === "Failed") return { kind: "Failed" };
+    if (current.state === "Failed") return { kind: "Failed", ...this.sessionFailure(sessionId) };
     const stranded = isCold(current.state) ? [] : this.unsnapshottedTurns(sessionId);
     if (stranded.length > 0) {
       const refusal: Extract<Sent, { kind: "Stranded" }> = { kind: "Stranded", missingTurnIds: stranded };
@@ -6024,6 +6084,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         now,
         turn.session_id,
       );
+      if (entered === "Failed") this.recordSessionFailure(turn.session_id, failure.reason, failure.detail);
       return {
         entered,
         emit: entered !== before || (entered !== "Archived" && entered !== "Suspended"),
@@ -6221,6 +6282,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const ended =
       sql.exec("DELETE FROM snapshot_requests WHERE snapshot_id = ?", request.snapshot_id).rowsWritten === 0;
     if (ended) return false;
+    this.touchDrain(request.session_id);
     sql.exec(
       "INSERT INTO snapshot_failures (snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key, reason, detail, failed_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       request.snapshot_id,
@@ -6358,6 +6420,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return this.takeNextWaiting(request.session_id, now);
     });
     if (completes) this.runningTails.delete(request.turn_id);
+    this.touchDrain(request.session_id);
     return { now, completes, next };
   }
 }

@@ -245,6 +245,7 @@ export const hostDrains = sqliteTable("host_drains", {
   hostId: text("host_id").primaryKey(),
   hostName: text("host_name").notNull(),
   revokeAt: integer("revoke_at").notNull(),
+  settlesAs: text("settles_as").notNull(),
 });
 
 export const hostReports = sqliteTable("host_reports", {
@@ -863,6 +864,14 @@ export const sessionConnectors = sqliteTable(
     index("session_connectors_connector").on(table.connectorId),
   ],
 );
+
+export const sessionFailures = sqliteTable("session_failures", {
+  sessionId: text("session_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
+  reason: text("reason").notNull(),
+  detail: text("detail").notNull(),
+});
 
 export const sessionIssues = sqliteTable("session_issues", {
   sessionId: text("session_id")

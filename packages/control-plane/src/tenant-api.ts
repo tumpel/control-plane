@@ -237,6 +237,7 @@ import {
   TranscriptCursorResultSchema,
   TriggerFiredInputSchema,
   TriggerFiredResultSchema,
+  TurnFailureSchema,
   UnknownConnectorsInputSchema,
   UnknownConnectorsResultSchema,
   UnpinInputSchema,
@@ -291,6 +292,36 @@ const ReadPersonaSecretKeysResultSchema = z.object({
     PersonaMissingSchema,
     SecretSetUnreadableSchema,
     SecretSetUnionRefusedSchema,
+  ]),
+});
+const [
+  turnSent,
+  turnDraining,
+  turnStranded,
+  turnUnplaced,
+  turnDisconnected,
+  turnReleaseUnreadable,
+  turnSessionNotFound,
+  turnSessionStopping,
+  turnSessionArchived,
+  turnSessionFailed,
+  turnCredentialRefused,
+  turnSecretSetUnionRefused,
+] = SendTurnResultSchema.shape.sent.options;
+const SendTurnSentSchema = z.object({
+  sent: z.union([
+    turnSent,
+    turnDraining,
+    turnStranded,
+    turnUnplaced,
+    turnDisconnected,
+    turnReleaseUnreadable,
+    turnSessionNotFound,
+    turnSessionStopping,
+    turnSessionArchived,
+    turnSessionFailed.extend({ reason: TurnFailureSchema.shape.reason, detail: TurnFailureSchema.shape.detail }),
+    turnCredentialRefused,
+    turnSecretSetUnionRefused,
   ]),
 });
 const RevokeHostInputSchema = ForgetHostUsageInputSchema.extend({
@@ -531,7 +562,7 @@ export const TENANT_OPERATIONS = {
   repositoryReadToken: { input: RepositoryReadTokenInputSchema, result: RepositoryReadTokenResultSchema },
   startSession: { input: StartSessionInputSchema, result: StartSessionResultSchema },
   startSessionFromIssue: { input: StartSessionFromIssueInputSchema, result: StartSessionFromIssueResultSchema },
-  sendTurn: { input: SendTurnInputSchema, result: SendTurnResultSchema },
+  sendTurn: { input: SendTurnInputSchema, result: SendTurnSentSchema },
   stopSession: { input: StopSessionInputSchema, result: StopSessionResultSchema },
   cancelTurn: { input: CancelTurnInputSchema, result: CancelTurnResultSchema },
   steerTurn: { input: SteerTurnInputSchema, result: SteerTurnResultSchema },
