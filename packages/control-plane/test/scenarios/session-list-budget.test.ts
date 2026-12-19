@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ChannelProtocol, SessionSchema, StoredTurnOfferSchema } from "@tumpel/schemas";
+import { SessionPageSchema } from "@tumpel/session-list-schemas";
 import { z } from "zod";
 import { loadedTenant } from "./harness/loaded-tenant.ts";
 import { BUDGETS, queryPlan, TENANT_ID, tracksWork } from "./harness/world.ts";
@@ -40,7 +41,7 @@ test("a session list page returns one row a session and reads no stored object a
     const listed = await world.fetch(world.owner, "GET", path);
     const { calls, rowsReturned } = work();
     assert.equal(listed.status, 200);
-    const page = SessionSchema.array().parse(await listed.json());
+    const { items: page } = SessionPageSchema.parse(await listed.json());
     const ids = page.map(({ sessionId }) => sessionId);
     const plan = queryPlan(world, work.statements);
     const seeks = plan
@@ -65,7 +66,7 @@ test("a session list page returns one row a session and reads no stored object a
   assert.equal(firstDefault.ids.length, 50);
   assert.deepEqual(
     firstDefault.work,
-    { calls: {}, rowsReturned: 50, scans: [], seeks: DEFAULT_FIRST_PAGE_SEEKS },
+    { calls: {}, rowsReturned: 51, scans: [], seeks: DEFAULT_FIRST_PAGE_SEEKS },
     "the default order reads both tables through the updated indexes",
   );
   const boundary = firstDefault.page.at(-1);
@@ -93,7 +94,7 @@ test("a session list page returns one row a session and reads no stored object a
 
   const first = await pageRead("/v1/sessions?limit=50&order=CreatedAscending");
   assert.deepEqual(first.ids, ordered.slice(0, 50));
-  assert.deepEqual(first.work, { calls: {}, rowsReturned: 50, scans: [], seeks: FIRST_PAGE_SEEKS });
+  assert.deepEqual(first.work, { calls: {}, rowsReturned: 51, scans: [], seeks: FIRST_PAGE_SEEKS });
 
   await world.tick(1);
   for (let at = 60; at < 90; at++) {
@@ -222,13 +223,13 @@ test("a session list page returns one row a session and reads no stored object a
   assert.deepEqual(queuedPage.ids, paged.filter((id) => id !== victimId).slice(0, 50));
   assert.deepEqual(
     queuedPage.work,
-    { calls: {}, rowsReturned: 110, scans: [], seeks: FIRST_PAGE_SEEKS },
-    "the queued starts cost at most a page: up to 50 queued rows and one start read each",
+    { calls: {}, rowsReturned: 111, scans: [], seeks: FIRST_PAGE_SEEKS },
+    "the queued starts cost at most a page: up to 51 queued rows and one start read each",
   );
   const queuedDefault = await pageRead("/v1/sessions?limit=50");
   assert.deepEqual(
     queuedDefault.work,
-    { calls: {}, rowsReturned: 110, scans: [], seeks: DEFAULT_FIRST_PAGE_SEEKS },
+    { calls: {}, rowsReturned: 111, scans: [], seeks: DEFAULT_FIRST_PAGE_SEEKS },
     "the default order with queued starts present seeks both updated indexes instead of sorting a correlated MAX",
   );
   const queuedBoundary = queuedDefault.page.at(-1);
@@ -248,7 +249,7 @@ test("a session list page returns one row a session and reads no stored object a
     "the default order with queued starts present seeks both updated indexes past the cursor",
   );
   assert.ok(
-    queuedNext.work.rowsReturned >= queuedNext.ids.length && queuedNext.work.rowsReturned <= 80,
-    "the cursor page reads at most one row per candidate: 50 placed and up to 30 queued",
+    queuedNext.work.rowsReturned >= queuedNext.ids.length && queuedNext.work.rowsReturned <= 81,
+    "the cursor page reads at most one row per candidate: 51 placed and up to 30 queued",
   );
 });

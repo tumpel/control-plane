@@ -1,42 +1,27 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PersonaSchema, SecretSetSchema, SessionSchema, StartedSessionSchema } from "@tumpel/schemas";
-import { z } from "zod";
+import { PersonaSchema, SecretSetSchema, StartedSessionSchema } from "@tumpel/schemas";
+import { SessionPageSchema } from "@tumpel/session-list-schemas";
+import type { z } from "zod";
 import { newId } from "../../src/id.ts";
 import { World } from "./harness/world.ts";
+import { tool } from "./trigger-fixtures.ts";
 
 const START = { repository: "https://github.com/acme/app", model: "opus" };
 
-const list = async (world: World, query: string): Promise<string[]> => {
+const listPage = async (world: World, query: string): Promise<z.infer<typeof SessionPageSchema>> => {
   const response = await world.fetch(world.owner, "GET", `/v1/sessions?${query}`);
   assert.equal(response.status, 200, `${query}: ${await response.clone().text()}`);
-  return SessionSchema.array()
-    .parse(await response.json())
-    .map((session) => session.sessionId);
+  return SessionPageSchema.parse(await response.json());
 };
 
-const mcpList = async (world: World, args: Record<string, unknown>): Promise<string[]> => {
-  const response = await world.fetch(
-    world.owner,
-    "POST",
-    "/mcp",
-    JSON.stringify({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "tools/call",
-      params: { name: "tumpel_session_list", arguments: args },
-    }),
-  );
-  assert.equal(response.status, 200);
-  const body = z
-    .object({
-      result: z.object({ content: z.array(z.object({ text: z.string() })), isError: z.optional(z.boolean()) }),
-    })
-    .parse(await response.json());
-  assert.equal(body.result.isError, undefined, body.result.content[0]?.text);
-  return SessionSchema.array()
-    .parse(JSON.parse(body.result.content[0]?.text ?? "[]"))
-    .map((session) => session.sessionId);
+const list = async (world: World, query: string): Promise<string[]> =>
+  (await listPage(world, query)).items.map((session) => session.sessionId);
+
+const mcpPage = async (world: World, args: Record<string, unknown>): Promise<z.infer<typeof SessionPageSchema>> => {
+  const result = await tool(world, world.owner, "tumpel_session_list", args);
+  assert.ok(result.ok, result.text);
+  return SessionPageSchema.parse(JSON.parse(result.text));
 };
 
 test("sessions.list pages the most recently updated first by default with a cursor in that order, and the filters apply server side in both orders", async (t) => {
@@ -69,7 +54,12 @@ test("sessions.list pages the most recently updated first by default with a curs
     [first.sessionId, third.sessionId, second.sessionId],
     "the default lists the session updated most recently first, not the newest created",
   );
-  assert.deepEqual(await list(world, "limit=2"), [first.sessionId, third.sessionId]);
+  const firstPage = await listPage(world, "limit=2");
+  assert.deepEqual(
+    firstPage.items.map(({ sessionId }) => sessionId),
+    [first.sessionId, third.sessionId],
+  );
+  assert.deepEqual(await mcpPage(world, { limit: 2 }), firstPage);
   assert.deepEqual(await list(world, "limit=2&order=CreatedAscending"), ids.slice(0, 2));
   assert.deepEqual(
     await list(
@@ -81,7 +71,8 @@ test("sessions.list pages the most recently updated first by default with a curs
   );
 
   const boundary = await world.session(third.sessionId);
-  const cursor = `${boundary.updatedAt}:${third.sessionId}`;
+  const cursor = firstPage.nextCursor;
+  assert.equal(cursor, `${boundary.updatedAt}:${third.sessionId}`);
   await patchTags(third.sessionId, ["gamma"]);
   await world.tick(1);
   assert.deepEqual(
@@ -89,7 +80,13 @@ test("sessions.list pages the most recently updated first by default with a curs
     [second.sessionId],
     "the cursor keeps the page boundary from the first response when the boundary session is updated before the next page",
   );
-  assert.deepEqual(await mcpList(world, { limit: 50 }), [third.sessionId, first.sessionId, second.sessionId]);
+  assert.equal((await listPage(world, "limit=3")).nextCursor, null);
+  const following = await mcpPage(world, { limit: 2, after: cursor });
+  assert.deepEqual(
+    following.items.map(({ sessionId }) => sessionId),
+    [second.sessionId],
+  );
+  assert.equal(following.nextCursor, null);
 
   const badOrder = await world.fetch(world.owner, "GET", "/v1/sessions?limit=50&order=Sideways");
   assert.equal(badOrder.status, 400);
@@ -170,8 +167,26 @@ test("sessions.list pages the most recently updated first by default with a curs
   );
   assert.deepEqual(await list(world, `limit=50&title=${encodeURIComponent(named.name)}`), [third.sessionId]);
   assert.deepEqual(await list(world, "limit=50&order=CreatedAscending&title=no-such-title"), []);
+  assert.deepEqual(await list(world, `limit=50&search=${encodeURIComponent(named.name)}`), [third.sessionId]);
+  assert.deepEqual(await list(world, "limit=50&harness=Codex"), []);
+
+  const names = await Promise.all([...ids, fourth.sessionId].map((id) => world.session(id)));
+  const byName = names.toSorted((a, b) => (a.name ?? "").localeCompare(b.name ?? ""));
+  const namePage = await listPage(world, "limit=2&order=NameAscending");
+  assert.deepEqual(
+    namePage.items.map(({ sessionId }) => sessionId),
+    byName.slice(0, 2).map(({ sessionId }) => sessionId),
+  );
+  assert.ok(namePage.nextCursor);
+  assert.deepEqual(
+    await list(world, `limit=2&order=NameAscending&after=${encodeURIComponent(namePage.nextCursor)}`),
+    byName.slice(2).map(({ sessionId }) => sessionId),
+  );
 
   assert.deepEqual(await list(world, "limit=50&order=CreatedAscending&tag=alpha"), [first.sessionId, third.sessionId]);
   assert.deepEqual(await list(world, "limit=50&tag=alpha"), [third.sessionId, first.sessionId]);
-  assert.deepEqual(await mcpList(world, { limit: 50, tag: ["alpha"] }), [third.sessionId, first.sessionId]);
+  assert.deepEqual(
+    (await mcpPage(world, { limit: 50, tag: ["alpha"] })).items.map(({ sessionId }) => sessionId),
+    [third.sessionId, first.sessionId],
+  );
 });
