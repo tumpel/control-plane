@@ -540,7 +540,10 @@ export const TENANT_OPERATIONS = {
   resumeSubscription: { input: ResumeSubscriptionInputSchema, result: ResumeSubscriptionResultSchema },
   deleteSubscription: { input: DeleteSubscriptionInputSchema, result: DeleteSubscriptionResultSchema },
   completeSubscription: { input: CompleteSubscriptionInputSchema, result: CompleteSubscriptionResultSchema },
-  createTrigger: { input: CreateTriggerInputSchema, result: CreateTriggerResultSchema },
+  createTrigger: {
+    input: CreateTriggerInputSchema.extend({ caller: RequestCallerSchema }),
+    result: CreateTriggerResultSchema,
+  },
   listTriggers: { input: ListTriggersInputSchema, result: ListTriggersResultSchema },
   getTrigger: { input: GetTriggerInputSchema, result: GetTriggerResultSchema },
   pauseTrigger: { input: DeleteTriggerInputSchema, result: GetTriggerResultSchema },

@@ -987,8 +987,8 @@ export class Tenant extends TenantArbiters {
       resumed: this.resumeSubscription(tenantId, subscriptionId, now),
     }),
     deleteSubscription: ({ subscriptionId, now }) => ({ deleted: this.deleteSubscription(subscriptionId, now) }),
-    createTrigger: async ({ tenantId, trigger, principalId, now }) => {
-      const created = this.createTrigger(tenantId, trigger, principalId, now);
+    createTrigger: async ({ tenantId, trigger, principalId, now, caller }) => {
+      const created = this.createTrigger(tenantId, trigger, principalId, now, caller);
       if (created.kind === "Created") await this.armAlarm();
       return { created };
     },

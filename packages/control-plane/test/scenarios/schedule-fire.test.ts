@@ -34,6 +34,7 @@ test("an alarm fires Cron, At and handover once each within the rows-written bou
   const { created: cron } = CreateTriggerResultSchema.parse(
     await world.call("createTrigger", {
       tenantId: TENANT_ID,
+      caller: { kind: "Person", principalId: PRINCIPAL_ID },
       trigger: {
         name: "cron-start",
         source: {
@@ -53,6 +54,7 @@ test("an alarm fires Cron, At and handover once each within the rows-written bou
   const { created: at } = CreateTriggerResultSchema.parse(
     await world.call("createTrigger", {
       tenantId: TENANT_ID,
+      caller: { kind: "Person", principalId: PRINCIPAL_ID },
       trigger: {
         name: "at-send",
         source: { kind: "Schedule", when: { kind: "At", at: dueAt } },
@@ -69,6 +71,7 @@ test("an alarm fires Cron, At and handover once each within the rows-written bou
   const { created: handover } = CreateTriggerResultSchema.parse(
     await world.call("createTrigger", {
       tenantId: TENANT_ID,
+      caller: { kind: "Person", principalId: PRINCIPAL_ID },
       trigger: {
         name: "at-handover",
         source: {
@@ -166,6 +169,7 @@ test("a scheduled start queues on a full host and runs under its origin when cap
   const { created } = CreateTriggerResultSchema.parse(
     await world.call("createTrigger", {
       tenantId: TENANT_ID,
+      caller: { kind: "Person", principalId: PRINCIPAL_ID },
       trigger: {
         name: "queued-start",
         source: {
@@ -224,6 +228,7 @@ test("a refused At schedule wakes its live event subscriber without another tena
   const { created } = CreateTriggerResultSchema.parse(
     await world.call("createTrigger", {
       tenantId: TENANT_ID,
+      caller: { kind: "Person", principalId: PRINCIPAL_ID },
       trigger: {
         name: "refused-at",
         source: {
@@ -285,6 +290,7 @@ test("a Cron edit cannot pin its delivered due, and an older replay preserves th
   const { created } = CreateTriggerResultSchema.parse(
     await world.call("createTrigger", {
       tenantId: TENANT_ID,
+      caller: { kind: "Person", principalId: PRINCIPAL_ID },
       trigger: {
         name: "edited-cron",
         source: {
@@ -374,6 +380,7 @@ test("an older targeted Cron replay sends nothing and preserves the newer last r
   const { created } = CreateTriggerResultSchema.parse(
     await world.call("createTrigger", {
       tenantId: TENANT_ID,
+      caller: { kind: "Person", principalId: PRINCIPAL_ID },
       trigger: {
         name: "targeted-cron",
         source: { kind: "Schedule", when: { kind: "Cron", expression: "* * * * *", timeZone: "UTC" } },
@@ -429,6 +436,7 @@ test("a trigger that changes source during an earlier fire does not abort the al
   const { created: first } = CreateTriggerResultSchema.parse(
     await world.call("createTrigger", {
       tenantId: TENANT_ID,
+      caller: { kind: "Person", principalId: PRINCIPAL_ID },
       trigger: {
         name: "first-at",
         source: {
@@ -448,6 +456,7 @@ test("a trigger that changes source during an earlier fire does not abort the al
   const { created: second } = CreateTriggerResultSchema.parse(
     await world.call("createTrigger", {
       tenantId: TENANT_ID,
+      caller: { kind: "Person", principalId: PRINCIPAL_ID },
       trigger: {
         name: "second-at",
         source: {
@@ -504,6 +513,7 @@ test("a refused schedule records one refusal, advances Cron and writes nothing o
   const { created } = CreateTriggerResultSchema.parse(
     await world.call("createTrigger", {
       tenantId: TENANT_ID,
+      caller: { kind: "Person", principalId: PRINCIPAL_ID },
       trigger: {
         name: "refused-cron",
         source: {
@@ -584,6 +594,7 @@ test("a failed target records one refusal and deletes its Cron schedule without 
   const { created } = CreateTriggerResultSchema.parse(
     await world.call("createTrigger", {
       tenantId: TENANT_ID,
+      caller: { kind: "Person", principalId: PRINCIPAL_ID },
       trigger: {
         name: "failed-target",
         source: { kind: "Schedule", when: { kind: "Cron", expression: "* * * * *", timeZone: "UTC" } },

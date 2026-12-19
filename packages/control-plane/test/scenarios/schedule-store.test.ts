@@ -48,6 +48,7 @@ test("a Cron schedule stores its next run in its time zone, arms the alarm at it
   const { created } = CreateTriggerResultSchema.parse(
     await world.call("createTrigger", {
       tenantId: TENANT_ID,
+      caller: { kind: "Person", principalId: PRINCIPAL_ID },
       trigger: {
         name: "morning-briefing",
         source: {
@@ -119,6 +120,7 @@ test("a Cron schedule stores its next run in its time zone, arms the alarm at it
   const { created: overdue } = CreateTriggerResultSchema.parse(
     await world.call("createTrigger", {
       tenantId: TENANT_ID,
+      caller: { kind: "Person", principalId: PRINCIPAL_ID },
       trigger: {
         name: "catch-up",
         source: {
@@ -160,6 +162,7 @@ test("a session's wake-ups take no targeted cap in either direction and leave ro
     CreateTriggerResultSchema.parse(
       await world.call("createTrigger", {
         tenantId: TENANT_ID,
+        caller: { kind: "Person", principalId: PRINCIPAL_ID },
         trigger: { personaId, model: "opus", prompt: "wake up and plan", ...trigger },
         principalId: PRINCIPAL_ID,
         now: Date.now(),
@@ -237,6 +240,7 @@ test("an At handover arms at its time and a deleted session takes its handover t
   const { created } = CreateTriggerResultSchema.parse(
     await world.call("createTrigger", {
       tenantId: TENANT_ID,
+      caller: { kind: "Person", principalId: PRINCIPAL_ID },
       trigger: {
         name: "hand-the-work-over",
         source: { kind: "Schedule", when: { kind: "At", at }, repository: "https://github.com/acme/app" },

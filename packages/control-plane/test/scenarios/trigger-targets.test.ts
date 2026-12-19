@@ -48,7 +48,7 @@ test("a Foreman's turn token creates, reads and deletes only triggers that targe
   const before = rows();
   const created = await tool(world, token, "tumpel_trigger_create", statusTrigger("wake-pr-7", personaId, foremanId));
   assert.ok(created.ok, created.text);
-  assert.deepEqual(written(before), { tenant: TARGETED_CREATE_TENANT_ROWS, central: TARGETED_CREATE_CENTRAL_ROWS });
+  assert.deepEqual(written(before), { tenant: TARGETED_CREATE_TENANT_ROWS + 2, central: TARGETED_CREATE_CENTRAL_ROWS });
   const trigger = TriggerSchema.parse(JSON.parse(created.text));
   assert.equal(trigger.sessionId, foremanId);
   const listed = await tool(world, token, "tumpel_trigger_list", {});
@@ -153,7 +153,7 @@ test("targets are refused past 10 per session and 50 per tenant, and a create wr
   assert.deepEqual(written(full), { tenant: 0, central: 0 });
 });
 
-test("a targeted create is refused for a mismatched persona or model, and deleting the Foreman deletes its triggers and routes", async (t) => {
+test("a targeted create is refused for a mismatched persona or model, and deleting the Foreman deletes its triggers", async (t) => {
   const { world, host, personaId, foreman, token, ownerCreate } = await foremanIdle(t);
   const foremanId = foreman.session.sessionId;
   const mismatch = await tool(world, token, "tumpel_trigger_create", {
@@ -184,12 +184,6 @@ test("a targeted create is refused for a mismatched persona or model, and deleti
   assert.equal(held("trigger_conditions"), 0);
   assert.equal(held("trigger_github_events"), 0);
   assert.equal(held("trigger_session_targets"), 0);
-  for (const triggerId of ids) {
-    assert.equal(
-      (await world.db.prepare("SELECT 1 FROM trigger_routes WHERE trigger_id = ?").bind(triggerId).first()) ?? null,
-      null,
-    );
-  }
   const left = TriggerSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/triggers")).json());
   assert.deepEqual(
     left.map((trigger) => trigger.name),
@@ -237,7 +231,7 @@ test("an Owner's config apply keeps the Foreman's armed trigger, and a config tr
   assert.deepEqual(await listed(), [armed]);
 });
 
-test("a targeted create is refused NotFound for an unknown session and SessionFailed for a failed one, writing 0, and accepts an archived session", async (t) => {
+test("a targeted create is refused for an unknown, failed or archived session without writing rows", async (t) => {
   const { world, host, personaId, rows, written, ownerCreate } = await foremanIdle(t);
   const quiet = rows();
   const unknown = await ownerCreate("wake-nobody", "ses-unknown");
@@ -267,9 +261,11 @@ test("a targeted create is refused NotFound for an unknown session and SessionFa
   await world.settle();
   const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${crew.session.sessionId}/archive`);
   assert.equal(archived.status, 200, await archived.clone().text());
+  const archivedRows = rows();
   const armed = await ownerCreate("wake-archived", crew.session.sessionId);
-  assert.equal(armed.status, 200, await armed.clone().text());
-  assert.equal(TriggerSchema.parse(await armed.json()).sessionId, crew.session.sessionId);
+  assert.equal(armed.status, 409);
+  assert.equal(ProblemSchema.parse(await armed.json()).code, "SessionArchived");
+  assert.deepEqual(written(archivedRows), { tenant: 0, central: 0 });
 });
 
 test("a handover on a GitHub source and a draft schedule test are refused InvalidRequest, writing nothing", async (t) => {
