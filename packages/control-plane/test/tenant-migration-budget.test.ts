@@ -9,7 +9,9 @@ const MIGRATION_CPU_BUDGET_MS = 60;
 register("./scenarios/harness/hooks.mjs", import.meta.url);
 
 test(`each tenant migration stays within ${MIGRATION_CPU_BUDGET_MS} ms of CPU time as tenant history grows`, async (t) => {
-  const { TENANT_MIGRATIONS } = await import("../src/tenant-migrations.ts");
+  const { TENANT_MIGRATIONS }: { TENANT_MIGRATIONS: readonly { name: string; sql: string }[] } = await import(
+    new URL("../src/tenant-migrations.ts", import.meta.url).href
+  );
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
 
