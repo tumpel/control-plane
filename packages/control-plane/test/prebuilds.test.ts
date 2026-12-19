@@ -4,7 +4,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { PrebuildPageSchema } from "@tumpel/prebuild-schemas";
+import { PrebuildPageSchema } from "@tumpel/list-schemas";
 import {
   ConnectionSummarySchema,
   DeviceAuthorizationSchema,
