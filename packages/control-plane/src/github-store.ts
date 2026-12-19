@@ -152,7 +152,12 @@ export const installationOn = async (
   const row = await centralDb(db)
     .select(installationFields)
     .from(githubInstallations)
-    .where(and(eq(githubInstallations.tenantId, tenantId), equalsIgnoringCase(githubInstallations.accountLogin, accountLogin)))
+    .where(
+      and(
+        eq(githubInstallations.tenantId, tenantId),
+        equalsIgnoringCase(githubInstallations.accountLogin, accountLogin),
+      ),
+    )
     .get();
   return row === undefined ? null : StoredInstallationSchema.parse(row);
 };

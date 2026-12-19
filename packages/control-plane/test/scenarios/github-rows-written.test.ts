@@ -8,7 +8,6 @@ import { GITHUB_USER, INSTALLATION_ID, storeApp } from "./harness/github.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 
 const WEBHOOK_SECRET = "sessions-webhook-secret";
-const FIRST_LINK = 0;
 const RECORD = { id: INSTALLATION_ID, account: { id: 900, login: "acme", type: "Organization" as const } };
 
 const installationEvent = async (world: World, action: string): Promise<void> => {
@@ -44,7 +43,7 @@ test("GitHub install, uninstall and trigger route upserts preserve central rows 
     await written(world, async () =>
       assert.equal((await linkInstallation(central, TENANT_ID, RECORD, Date.now())).kind, "Linked"),
     ),
-    FIRST_LINK,
+    3,
     "link inserts the row",
   );
   await world.tick(1_000);
