@@ -275,7 +275,6 @@ export type Sent =
   | { kind: "ConnectorDisconnected"; names: string[] }
   | ReleaseUnreadable
   | { kind: "NotFound" }
-  | { kind: "Stopping" }
   | { kind: "Archived" }
   | { kind: "Failed" }
   | { kind: "CredentialRefused"; personaId: string; refusal: CredentialRefusal }
@@ -1206,6 +1205,18 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return row ?? null;
   }
 
+  private lastRanTurn(sessionId: string): TurnRow | null {
+    const [row] = this.ctx.storage.sql
+      .exec<TurnRow>(
+        `SELECT v.* FROM (${TURN_SELECT}) AS v JOIN turns AS q ON q.turn_id = v.turn_id
+        WHERE v.session_id = ? AND ${NOT_FOLDED("v")} AND (v.offer_sent = 1 OR v.state IN ('Running', 'Completed'))
+        ORDER BY q.created_at DESC, q.rowid DESC LIMIT 1`,
+        sessionId,
+      )
+      .toArray();
+    return row ?? null;
+  }
+
   private setSessionState(sessionId: string, state: SessionState, now: number): void {
     this.ctx.storage.sql.exec(
       "UPDATE sessions SET state = ?, updated_at = ? WHERE session_id = ?",
@@ -1838,10 +1849,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async startBoxEviction(tenantId: string, evicted: SessionRow, now: number): Promise<void> {
     if (evicted.state !== "Idle") return;
-    const latest = this.latestTurn(evicted.session_id, null);
-    if (latest === null) throw new Error(`session ${evicted.session_id} has no turn, though a start always offers one`);
     this.setSessionState(evicted.session_id, "Stopping", now);
-    await this.stopBox(tenantId, { ...evicted, state: "Stopping" }, latest);
+    await this.stopBox(tenantId, { ...evicted, state: "Stopping" });
   }
 
   protected waitingTurns(sessionId: string): string[] {
@@ -1849,7 +1858,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (head === undefined) return [];
     const state = this.sessionRow(sessionId)?.state;
     const held =
-      head.state === "Offered" && head.offer_sent === 0 && (state === "Idle" || (state !== undefined && isCold(state)));
+      head.state === "Offered" &&
+      head.offer_sent === 0 &&
+      (state === "Idle" || state === "Stopping" || (state !== undefined && isCold(state)));
     return (held ? [head, ...rest] : rest).map((row) => row.turn_id);
   }
 
@@ -2706,7 +2717,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       )
       .toArray();
     return rows.map((row) => {
-      const latest = this.latestTurn(row.session_id, null);
+      const latest = this.lastRanTurn(row.session_id);
       const hold: BoxHold = {
         sessionId: row.session_id,
         boxId: row.box_id,
@@ -2741,7 +2752,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       for (const { turn_id } of cancels) orders.push({ type: "TurnCancel", turnId: turn_id });
 
       if (this.sessionRow(sessionId)?.state !== "Stopping") continue;
-      const latest = this.latestTurn(sessionId, null);
+      const latest = this.lastRanTurn(sessionId);
       if (latest !== null) {
         const order = this.snapshotOrTeardown(sessionId, boxId, latest.turn_id);
         if (order !== null && order !== "Snapshot") orders.push(order);
@@ -2898,11 +2909,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
         await this.host(hostId).send({ type: "BoxDiscard", sessionId: session.session_id, boxId: session.box_id });
         continue;
       }
-      const latest = this.latestTurn(session.session_id, null);
-      if (latest === null)
-        throw new Error(`session ${session.session_id} has no turn, though a start always offers one`);
       this.setSessionState(session.session_id, "Stopping", now);
-      await this.stopBox(tenantId, { ...session, state: "Stopping" }, latest);
+      await this.stopBox(tenantId, { ...session, state: "Stopping" });
     }
   }
 
@@ -3633,8 +3641,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private claimed(sessionId: string, claim: Claim | null): SendRefusal | null {
     if (claim === null) return null;
-    const state = this.sessionRow(sessionId)?.state;
-    if (state === "Failed" || state === "Stopping") return { kind: state };
+    if (this.sessionRow(sessionId)?.state === "Failed") return { kind: "Failed" };
     return claim();
   }
 
@@ -3715,7 +3722,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const placed = this.sessionRow(sessionId);
     const session = placed ?? this.queuedStartRow("session_id", sessionId)?.session ?? null;
     if (session === null || this.deleting.has(sessionId)) return { kind: "NotFound" };
-    if (session.state === "Stopping") return { kind: "Stopping" };
     if (session.state === "Failed") return { kind: "Failed" };
     const union = this.secretUnionKeys(this.personaSecretSets(session.persona_id));
     if (union.kind === "SecretSetUnionRefused") return union;
@@ -3732,7 +3738,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     if (draining) return { kind: "Draining" };
     if (placed === null) return this.sendQueued(tenantId, sessionId, send, caller, now, claim);
-    if (this.inFlightTurns(sessionId).length > 0)
+    if (session.state === "Stopping" || this.inFlightTurns(sessionId).length > 0)
       return this.sendWaiting(tenantId, session, send, caller, now, claim, onCreated);
     const home = hosts.find((host) => host.hostId === session.host_id && host.state !== "Revoked");
     const online = home !== undefined && !this.becamePresent(this.hostHeadroom(session.host_id));
@@ -3766,8 +3772,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const admitted = await this.hostRecords(tenantId, session.harness);
     const current = this.sessionRow(sessionId);
     if (current === null) return { kind: "NotFound" };
-    if (current.state === "Stopping") return { kind: "Stopping" };
     if (current.state === "Failed") return { kind: "Failed" };
+    if (current.state === "Stopping") return this.sendWaiting(tenantId, current, send, caller, now, claim, onCreated);
     const stranded = isCold(current.state) ? [] : this.unsnapshottedTurns(sessionId);
     if (stranded.length > 0) {
       const refusal: Extract<Sent, { kind: "Stranded" }> = { kind: "Stranded", missingTurnIds: stranded };
@@ -4090,8 +4096,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (session.state === "Stopping") {
       cancelResend(this.ctx.storage, sessionId);
       cancelWakes(this.ctx.storage, sessionId);
-      const latest = this.latestTurn(sessionId, null);
-      if (latest === null) throw new Error(`session ${sessionId} has no turn, though a start always offers one`);
+      if (cancelledBy !== null) {
+        const detail = `${cancelledBy} stopped the session and cancelled the turn while it waited for the session to stop`;
+        this.ctx.storage.transactionSync(() => {
+          for (const turnId of this.waitingTurns(sessionId))
+            this.cancelWaiting(sessionId, turnId, "Cancelled", detail, now);
+        });
+      }
       const pending = this.ctx.storage.sql
         .exec<SnapshotRequestRow & { created_at: number }>(
           "SELECT snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key, created_at FROM snapshot_requests WHERE session_id = ?",
@@ -4109,7 +4120,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         this.recordSnapshotFailure(expired, "NotAnswered", detail, iso(now));
       }
       if (live.length === 0) {
-        await this.stopBox(tenantId, session, latest);
+        await this.stopBox(tenantId, session);
         return { kind: "Stopping", session: this.presentSession(tenantId, sessionId) };
       }
       const stoppingOnBox = (): SessionRow | null => {
@@ -4159,13 +4170,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
         await this.host(session.host_id).send({ type: "TurnCancel", turnId: running });
       }
     }
-    const latest = this.latestTurn(sessionId, null);
-    if (latest === null) throw new Error(`session ${sessionId} has no turn, though a start always offers one`);
     this.setSessionState(sessionId, "Stopping", now);
     cancelResend(this.ctx.storage, sessionId);
     cancelWakes(this.ctx.storage, sessionId);
     const stopping = { ...session, state: "Stopping", updated_at: now };
-    await this.stopBox(tenantId, stopping, latest);
+    await this.stopBox(tenantId, stopping);
     return { kind: "Stopping", session: this.presentSession(tenantId, sessionId) };
   }
 
@@ -4393,7 +4402,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return held !== undefined;
   }
 
-  private async stopBox(tenantId: string, session: SessionRow, latest: TurnRow): Promise<void> {
+  private async stopBox(tenantId: string, session: SessionRow): Promise<void> {
+    const latest = this.lastRanTurn(session.session_id);
+    if (latest === null) {
+      this.setSessionState(session.session_id, "Stopped", Date.now());
+      return this.evictionSettled(tenantId, session.session_id);
+    }
     const order = this.snapshotOrTeardown(session.session_id, session.box_id, latest.turn_id);
     if (order === null) return;
     if (order === "Snapshot") return this.requestSnapshot(tenantId, session, latest);
@@ -5755,7 +5769,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (next !== null && !release) return this.startWaiting(tenantId, turn.session_id, next);
     const settled = this.sessionRow(turn.session_id);
     if (settled?.state !== "Idle" && settled?.state !== "Stopping") return;
-    if (release) await this.stopBox(tenantId, settled, turn);
+    if (release) await this.stopBox(tenantId, settled);
     else await this.requestSnapshot(tenantId, settled, turn);
   }
 
@@ -6182,17 +6196,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.setSessionState(completed.session_id, "Stopping", now);
     if (next !== null) await this.startWaiting(tenantId, request.session_id, next);
     if (this.sessionRow(session.session_id)?.state === "Stopping") {
-      const [ran] = sql
-        .exec<TurnRow>(
-          `SELECT v.* FROM (${TURN_SELECT}) AS v JOIN turns AS q ON q.turn_id = v.turn_id
-          WHERE v.session_id = ? AND ${NOT_FOLDED("v")} AND NOT (v.state = 'Offered' AND v.offer_sent = 0)
-          ORDER BY q.created_at DESC, q.rowid DESC LIMIT 1`,
-          session.session_id,
-        )
-        .toArray();
-      if (ran === undefined)
-        throw new Error(`session ${session.session_id} answered snapshot ${request.snapshot_id} with no turn that ran`);
-      await this.stopBox(tenantId, session, ran);
+      await this.stopBox(tenantId, session);
     }
     await this.collectSnapshots(tenantId, request, now);
     return null;

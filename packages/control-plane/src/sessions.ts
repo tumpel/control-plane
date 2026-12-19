@@ -544,7 +544,6 @@ export type SendFailure =
         | "Stranded"
         | "Draining"
         | "ReleaseUnreadable"
-        | "Stopping"
         | "Failed"
         | "ConnectorDisconnected";
     })
@@ -573,7 +572,6 @@ export const refusalCode = (reply: StartFailure | SendFailure): z.infer<typeof S
     case "NotFound":
     case "Archived":
     case "GoalRefused":
-    case "Stopping":
     case "Failed":
       return null;
   }
@@ -845,17 +843,6 @@ export const sendFailure = (
   }
   if (sent.kind === "NotFound") return { kind: sent.kind, ...sessionNotFound(sessionId) };
   if (sent.kind === "Archived") return { kind: sent.kind, ...sessionArchived(sessionId, "turns") };
-  if (sent.kind === "Stopping") {
-    return {
-      kind: sent.kind,
-      ...refuse(409, {
-        code: "SessionStopping",
-        title: "Session stopping",
-        detail: `session ${sessionId} is stopping: its host is snapshotting it and tearing its box down`,
-        fix: `Wait until session ${sessionId} reads Stopped or Idle, then send again`,
-      }),
-    };
-  }
   if (sent.kind === "Failed") {
     return {
       kind: sent.kind,
@@ -869,6 +856,7 @@ export const sendFailure = (
   }
   if (sent.kind === "ConnectorDisconnected") return { kind: sent.kind, ...connectorDisconnected(sent.names) };
   if (sent.kind === "SecretSetUnionRefused") return secretUnionConflict(sent);
+  if (sent.kind === "Stopping") throw new Error(`session ${sessionId} refused a send as Stopping, which waits instead`);
   return {
     kind: sent.kind,
     ...credentialRefused(

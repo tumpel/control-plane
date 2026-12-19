@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { setImmediate as nextTurn } from "node:timers/promises";
 import { CreateTriggerResultSchema, PushSubscriptionSchema, SubscriptionSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { PushService } from "./harness/push.ts";
@@ -178,7 +177,7 @@ test("one alarm advances schedules and sends a bounded push batch", async (t) =>
     message: "Choose one:\n1. Ship now\n2. Wait for review",
     now: pausedAt,
   });
-  for (let turns = 0; pushes.received.length === 0 && turns < 1_000; turns++) await nextTurn();
+  await pushes.firstPush();
   assert.equal(pushes.received.length, 1);
   assert.equal(world.tenantStorage(TENANT_ID).alarmAt, pausedAt + 10_000);
   assert.equal(await world.alarmStep(), false);

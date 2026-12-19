@@ -33,6 +33,7 @@ export class PushService {
   readonly received: ReceivedPush[] = [];
   private readonly browsers = new Map<string, Browser>();
   private readonly faults: unknown[] = [];
+  private readonly first = Promise.withResolvers<void>();
   private readonly server: Server;
   private readonly answer: Answer;
 
@@ -75,6 +76,10 @@ export class PushService {
     };
   }
 
+  firstPush(): Promise<void> {
+    return this.first.promise;
+  }
+
   async close(): Promise<void> {
     await new Promise<void>((resolve, reject) =>
       this.server.close((error) => (error === undefined ? resolve() : reject(error))),
@@ -101,6 +106,7 @@ export class PushService {
       for await (const chunk of request) chunks.push(Buffer.from(chunk));
       const received = { name, notification: await decryptPush(Buffer.concat(chunks), browser.pair, browser.auth) };
       this.received.push(received);
+      this.first.resolve();
       response.writeHead(await this.answer(received));
       response.end();
     } catch (error: unknown) {
