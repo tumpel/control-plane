@@ -1,4 +1,4 @@
-import { TenantApiProtocol as ListProtocol } from "@tumpel/list-schemas";
+import { TenantApiProtocol as ListProtocol, SessionSummarySchema } from "@tumpel/list-schemas";
 import {
   BoxDiskLimit,
   BoxMemoryLimit,
@@ -1035,6 +1035,10 @@ export class Tenant extends TenantArbiters {
     }),
     getSession: async ({ tenantId, sessionId }) => ({ session: await this.readSession(tenantId, sessionId) }),
     listSessions: async ({ tenantId, filter }) => ({ sessions: await this.listSessions(tenantId, filter) }),
+    listSessionSummaries: async ({ tenantId, filter }) => {
+      const sessions = await this.listSessions(tenantId, filter);
+      return { sessions: sessions === null ? null : sessions.map((session) => SessionSummarySchema.parse(session)) };
+    },
     listTurns: async ({ tenantId, sessionId }) => ({ turns: await this.listTurns(tenantId, sessionId) }),
     getTurn: async ({ tenantId, turnId }) => ({ turn: await this.readTurn(tenantId, turnId) }),
     listEvents: (input) => ({ listed: this.readEvents(input) }),

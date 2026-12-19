@@ -1,4 +1,8 @@
-import { TenantApiProtocol as ListProtocol, ListSecretSetsResultSchema } from "@tumpel/list-schemas";
+import {
+  TenantApiProtocol as ListProtocol,
+  ListSecretSetsResultSchema,
+  ListSessionsResultSchema as PagedSessionSummariesResultSchema,
+} from "@tumpel/list-schemas";
 import {
   ListLatestPrebuildsInputSchema,
   ListLatestPrebuildsResultSchema,
@@ -611,6 +615,10 @@ export const TENANT_OPERATIONS = {
   deleteSession: { input: DeleteSessionInputSchema, result: DeleteSessionResultSchema },
   getSession: { input: GetSessionInputSchema, result: GetSessionResultSchema },
   listSessions: { input: ListSessionsInput, result: ListSessionsResultSchema },
+  listSessionSummaries: {
+    input: ListSessionsInput,
+    result: PagedSessionSummariesResultSchema.pick({ sessions: true }),
+  },
   listTurns: { input: ListTurnsInputSchema, result: ListTurnsResultSchema },
   getTurn: { input: GetTurnInputSchema, result: GetTurnResultSchema },
   listEvents: { input: ListEventsInputSchema, result: ListEventsResultSchema },
