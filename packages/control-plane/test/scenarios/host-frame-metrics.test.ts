@@ -36,11 +36,12 @@ test("forwarded host frames write one duration point with frameType and outcome,
 
   const metricsRecords = t.mock.method(world.tenantMetrics(), "record");
   const operations = world.tenantOperations();
-  const handleHostMessage = operations.hostMessage.bind(operations);
+  const handleHostMessage = operations.hostMessage;
+  if (handleHostMessage === undefined) throw new Error("tenant operations has no hostMessage");
   const tenantWrites: number[] = [];
-  t.mock.method(operations, "hostMessage", async (input: unknown) => {
+  t.mock.method(operations, "hostMessage", async (input: never) => {
     const before = points.length;
-    const result = await handleHostMessage(input);
+    const result = await handleHostMessage.call(operations, input);
     tenantWrites.push(points.length - before);
     return result;
   });

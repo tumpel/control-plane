@@ -166,7 +166,7 @@ import { bodyBoundOf, freeProfile, limitsOf, pastBound, type TenantLimitsProfile
 import { type Dispatch, mcpEndpoint, mcpRefusal } from "./mcp";
 import { handleMembers, ownerRequired } from "./members";
 import { handleMetrics } from "./metrics";
-import type { MetricSinkEnv } from "./metrics-sink.ts";
+import { type MetricSinkEnv, metricSink } from "./metrics-sink.ts";
 import { handleMistralSignIns } from "./mistral-connections.ts";
 import {
   AUTHORIZATION_SERVER_PATH,
@@ -268,6 +268,7 @@ export interface Env extends SignerEnv, MetricSinkEnv {
   WEBHOOKS: DurableObjectNamespace<WebhookSender>;
   HOST: DurableObjectNamespace<HostChannel>;
   TENANT_METRICS: DurableObjectNamespace<TenantMetrics>;
+  METRICS: AnalyticsEngineDataset;
   METRICS_DATASET: string;
   METRICS_ACCOUNT_ID?: string;
   METRICS_READ_TOKEN?: string;
@@ -2271,15 +2272,45 @@ const answer = async (request: Request, url: URL, env: Env): Promise<Response> =
   return routeRequest(bounded, url, rateLimited(env, signedWebhook(url.pathname)));
 };
 
+const CONTROL_PLANE_METRIC_INDEX = "control-plane";
+
+const statusClass = (status: number): "1xx" | "2xx" | "3xx" | "4xx" | "5xx" => {
+  if (status < 200) return "1xx";
+  if (status < 300) return "2xx";
+  if (status < 400) return "3xx";
+  if (status < 500) return "4xx";
+  return "5xx";
+};
+
+const routeOf = (request: Request, url: URL, env: Env): string => {
+  if (url.hostname === env.ISSUER_HOSTNAME) return "Unrouted";
+  const key = `${request.method} ${url.pathname}`;
+  return Object.hasOwn(ROUTES, key) ? key : "Unrouted";
+};
+
+const serve = async (request: Request, url: URL, env: Env): Promise<Response> => {
+  if (url.hostname === env.ISSUER_HOSTNAME) return handleIssuerHost(request, url, env);
+  const cors = corsHeaders(request, env);
+  if (request.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: { ...cors, "cache-control": "no-store" } });
+  }
+  return withHeaders(await answer(request, url, env).catch(requestFailed), cors);
+};
+
 export default {
   async fetch(request, env): Promise<Response> {
     const url = new URL(request.url);
-    if (url.hostname === env.ISSUER_HOSTNAME) return handleIssuerHost(request, url, env);
-    const cors = corsHeaders(request, env);
-    if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: { ...cors, "cache-control": "no-store" } });
-    }
-    return withHeaders(await answer(request, url, env).catch(requestFailed), cors);
+    const started = Date.now();
+    const response = await serve(request, url, env);
+    const finished = Date.now();
+    metricSink(env).write({
+      index: CONTROL_PLANE_METRIC_INDEX,
+      metric: "controlplane.request.duration",
+      at: finished,
+      value: Math.max(0, finished - started),
+      dimensions: { route: routeOf(request, url, env), status: statusClass(response.status) },
+    });
+    return response;
   },
   async queue(batch, env): Promise<void> {
     if (batch.queue === env.SESSION_ARCHIVE_QUEUE) return deleteSnapshots(batch, env);

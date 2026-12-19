@@ -46,8 +46,12 @@ export interface MetricSink {
   write(point: MetricPoint): void;
 }
 
+export interface AnalyticsEngineWriter {
+  writeDataPoint(point: MetricDataPoint): void;
+}
+
 export interface MetricSinkEnv {
-  METRICS: AnalyticsEngineDataset;
+  METRICS: AnalyticsEngineWriter;
   METRIC_SINK?: MetricSink;
 }
 
@@ -75,7 +79,7 @@ export const dataPointOf = (
 };
 
 export const analyticsEngineSink = (
-  dataset: AnalyticsEngineDataset,
+  dataset: AnalyticsEngineWriter,
   limits: DimensionLimits = DEFAULT_DIMENSION_LIMITS,
 ): MetricSink => ({
   write: (point) => dataset.writeDataPoint(dataPointOf(point, limits)),
