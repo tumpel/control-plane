@@ -227,7 +227,13 @@ const ClaudeCodeSuccessSchema = z.object({
   type: z.literal("result"),
   subtype: z.literal("success"),
   is_error: z.literal(false),
+  stop_reason: z.string().nullish(),
 });
+
+const claudeCodeSucceeded = (line: unknown): boolean => {
+  const parsed = ClaudeCodeSuccessSchema.safeParse(line);
+  return parsed.success && parsed.data.stop_reason !== "tool_use";
+};
 
 const CodexSuccessSchema = z.object({ type: z.literal("turn.completed") });
 
@@ -247,7 +253,7 @@ const piSucceeded = (line: unknown): boolean => {
 };
 
 const SUCCESS_RESULTS: Record<Harness, SuccessResult | null> = {
-  ClaudeCode: (line) => ClaudeCodeSuccessSchema.safeParse(line).success,
+  ClaudeCode: claudeCodeSucceeded,
   Codex: (line) => CodexSuccessSchema.safeParse(line).success,
   OpenCode: (line) => OpenCodeSuccessSchema.safeParse(line).success,
   PiDev: piSucceeded,

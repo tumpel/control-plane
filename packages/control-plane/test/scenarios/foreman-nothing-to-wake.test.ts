@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { TenantEventSchema, TurnFailureSchema } from "@tumpel/schemas";
+import { EventPageSchema, TenantEventSchema, TurnFailureSchema } from "@tumpel/schemas";
 import { UNMETERED, World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
 import { foremanIdle, statusTrigger, tool } from "./trigger-fixtures.ts";
@@ -85,6 +85,38 @@ test("the idle wake stops when its own turn ends idle", async (t) => {
   await world.settle();
   assert.equal(host.holds("TurnOffer"), false);
   assert.equal((await world.session(foreman.session.sessionId)).state, "Idle");
+});
+
+test("an idle wake is redelivered when the harness stops at a tool call", async (t) => {
+  const { world, host, foreman } = await foremanIdle(t);
+  await world.subscribe(foreman.session, {
+    prompt: "Continue the work",
+    goal: "Land the work",
+    events: ["SessionIdle"],
+    crewTags: ["crew:x"],
+  });
+  await host.finishes(foreman.offer);
+  const wake = host.takeOffer();
+  await host.claims(wake);
+  await host.writes(wake.turnId, 2, [
+    '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"tumpel_session_get","input":{}}]}}',
+    '{"type":"result","subtype":"success","is_error":false,"stop_reason":"tool_use","result":""}',
+  ]);
+  await host.says({ type: "TurnComplete", turnId: wake.turnId, lastLineSeq: 3, completedAt: new Date().toISOString() });
+
+  const failed = await world.turn(wake.turnId);
+  assert.equal(failed.state, "Failed");
+  assert.equal(failed.reason, "HarnessExitedWithoutResult");
+  const retry = host.takeOffer();
+  assert.notEqual(retry.turnId, wake.turnId);
+  assert.equal(retry.sessionId, wake.sessionId);
+  assert.match(retry.prompt, /"event":"SessionIdle"/);
+  assert.ok(retry.prompt.includes(foreman.offer.turnId));
+
+  const listed = await world.fetch(world.owner, "GET", "/v1/events?afterEventId=0&event=TurnFailed&event=TurnCompleted");
+  const { events } = EventPageSchema.parse(await listed.json());
+  const settled = events.filter((event) => "turnId" in event && event.turnId === wake.turnId);
+  assert.deepEqual(settled.map((event) => event.event), ["TurnFailed"]);
 });
 
 test("an idle-wake retry folded into another turn does not wake the foreman again", async (t) => {

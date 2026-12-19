@@ -242,13 +242,16 @@ test("a harness's successful result is the line that ends its run well, never an
     return lines.filter(success);
   };
   const claudeSuccess = { type: "result", subtype: "success", is_error: false, result: "done" };
+  const claudeEndTurn = { ...claudeSuccess, stop_reason: "end_turn" };
   assert.deepEqual(
     succeeded("ClaudeCode", [
       { type: "result", subtype: "error_during_execution", is_error: false },
       { type: "result", subtype: "success", is_error: true },
+      { ...claudeSuccess, stop_reason: "tool_use", result: "" },
       claudeSuccess,
+      claudeEndTurn,
     ]),
-    [claudeSuccess],
+    [claudeSuccess, claudeEndTurn],
   );
   assert.deepEqual(succeeded("Codex", CODEX_TURN), [
     { type: "turn.completed", usage: { input_tokens: 10, cached_input_tokens: 4, output_tokens: 3 } },
