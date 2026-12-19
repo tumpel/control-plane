@@ -31,7 +31,7 @@ test("subscription creation and delivery accept 100000 characters and refuse one
       event: "TurnFailed",
       sessionId: "x".repeat(64),
       turnId: "turn-1",
-      reason: "HarnessReportedError",
+      reason: "PlanLimitReached",
       detail: "x".repeat(16384),
     }),
     created_at: 1000,
