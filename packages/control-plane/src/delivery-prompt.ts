@@ -100,8 +100,8 @@ export const deliveryPrompt = (plan: string, tenantId: string, events: DeliveryE
       : first.event === "TurnFailed"
         ? { sessionId: first.sessionId, ...TURN_FAILURE_ROUTES[first.reason] }
         : "sessionId" in first
-        ? { sessionId: first.sessionId }
-        : {};
+          ? { sessionId: first.sessionId }
+          : {};
   const prompt = `${plan}\n\n${eventReference(first.eventId, first.event, context)}`;
   if (prompt.length > DELIVERY_PROMPT_LIMIT) {
     throw new Error(`event ${first.eventId} does not fit even by reference after a plan the create check admitted`);
