@@ -1439,7 +1439,7 @@ export class Tenant extends TenantArbiters {
       .select({ name: secretSets.name, originSessionId: secretSetOrigins.originSessionId })
       .from(secretSets)
       .leftJoin(secretSetOrigins, eq(secretSetOrigins.secretSetId, secretSets.secretSetId))
-      .where(inArray(secretSets.secretSetId, sql`SELECT value FROM json_each(${JSON.stringify(changedIds)})`))
+      .where(sql`${secretSets.secretSetId} IN (SELECT value FROM json_each(${JSON.stringify(changedIds)}))`)
       .orderBy(secretSets.name)
       .all();
     for (const set of changed) {
