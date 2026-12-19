@@ -221,7 +221,8 @@ const COMPACTORS: Record<Harness, Compactor | null> = {
 
 export const compactorOf = (harness: Harness): Compactor | null => COMPACTORS[harness];
 
-export type SuccessResult = (line: unknown) => boolean;
+type HarnessResult = "Success" | "StoppedAtToolCall";
+type ReadHarnessResult = (line: unknown) => HarnessResult | null;
 
 const ClaudeCodeSuccessSchema = z.object({
   type: z.literal("result"),
@@ -230,9 +231,10 @@ const ClaudeCodeSuccessSchema = z.object({
   stop_reason: z.string().nullish(),
 });
 
-const claudeCodeSucceeded = (line: unknown): boolean => {
+const claudeCodeResult: ReadHarnessResult = (line) => {
   const parsed = ClaudeCodeSuccessSchema.safeParse(line);
-  return parsed.success && parsed.data.stop_reason !== "tool_use";
+  if (!parsed.success) return null;
+  return parsed.data.stop_reason === "tool_use" ? "StoppedAtToolCall" : "Success";
 };
 
 const CodexSuccessSchema = z.object({ type: z.literal("turn.completed") });
@@ -247,19 +249,19 @@ const PiAgentEndSchema = z.object({
   messages: z.array(z.object({ stopReason: z.string().optional() })),
 });
 
-const piSucceeded = (line: unknown): boolean => {
+const piResult: ReadHarnessResult = (line) => {
   const parsed = PiAgentEndSchema.safeParse(line);
-  return parsed.success && parsed.data.messages.at(-1)?.stopReason === "stop";
+  return parsed.success && parsed.data.messages.at(-1)?.stopReason === "stop" ? "Success" : null;
 };
 
-const SUCCESS_RESULTS: Record<Harness, SuccessResult | null> = {
-  ClaudeCode: claudeCodeSucceeded,
-  Codex: (line) => CodexSuccessSchema.safeParse(line).success,
-  OpenCode: (line) => OpenCodeSuccessSchema.safeParse(line).success,
-  PiDev: piSucceeded,
+const HARNESS_RESULTS: Record<Harness, ReadHarnessResult | null> = {
+  ClaudeCode: claudeCodeResult,
+  Codex: (line) => (CodexSuccessSchema.safeParse(line).success ? "Success" : null),
+  OpenCode: (line) => (OpenCodeSuccessSchema.safeParse(line).success ? "Success" : null),
+  PiDev: piResult,
   MistralAgent: null,
   Gemini: null,
   Antigravity: null,
 };
 
-export const successResultOf = (harness: Harness): SuccessResult | null => SUCCESS_RESULTS[harness];
+export const harnessResultOf = (harness: Harness): ReadHarnessResult | null => HARNESS_RESULTS[harness];

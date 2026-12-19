@@ -98,15 +98,18 @@ test("an idle wake is redelivered when the harness stops at a tool call", async 
   await host.finishes(foreman.offer);
   const wake = host.takeOffer();
   await host.claims(wake);
+  const before = world.tenantRowsWritten();
   await host.writes(wake.turnId, 2, [
-    '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"tumpel_session_get","input":{}}]}}',
-    '{"type":"result","subtype":"success","is_error":false,"stop_reason":"tool_use","result":""}',
+    '{"type":"result","subtype":"success","is_error":false,"duration_ms":251016,"num_turns":28,"result":"","stop_reason":"tool_use","total_cost_usd":0.895}',
   ]);
-  await host.says({ type: "TurnComplete", turnId: wake.turnId, lastLineSeq: 3, completedAt: new Date().toISOString() });
+  assert.equal(world.tenantRowsWritten() - before, 1);
+  await world.restartTenant();
+  await host.says({ type: "TurnComplete", turnId: wake.turnId, lastLineSeq: 2, completedAt: new Date().toISOString() });
 
   const failed = await world.turn(wake.turnId);
   assert.equal(failed.state, "Failed");
   assert.equal(failed.reason, "HarnessExitedWithoutResult");
+  assert.match(failed.detail, /stopped with a tool call open/);
   const retry = host.takeOffer();
   assert.notEqual(retry.turnId, wake.turnId);
   assert.equal(retry.sessionId, wake.sessionId);
@@ -120,10 +123,10 @@ test("an idle wake is redelivered when the harness stops at a tool call", async 
   );
   const { events } = EventPageSchema.parse(await listed.json());
   const settled = events.filter((event) => "turnId" in event && event.turnId === wake.turnId);
-  assert.deepEqual(
-    settled.map((event) => event.event),
-    ["TurnFailed"],
-  );
+  const [failure] = settled;
+  assert.equal(settled.length, 1);
+  assert.ok(failure?.event === "TurnFailed");
+  assert.equal(failure.detail, failed.detail);
 });
 
 test("an idle-wake retry folded into another turn does not wake the foreman again", async (t) => {

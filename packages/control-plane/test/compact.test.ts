@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type Compactor, compactorOf, successResultOf } from "../src/compact.ts";
+import { type Compactor, compactorOf, harnessResultOf } from "../src/compact.ts";
 
 const compactorFor = (harness: "Codex" | "OpenCode" | "PiDev"): Compactor => {
   const compactor = compactorOf(harness);
@@ -237,9 +237,9 @@ test("a Codex turn keeps each tool call once when it starts, the agent's text, t
 
 test("a harness's successful result is the line that ends its run well, never an error or a mid-run step", () => {
   const succeeded = (harness: "ClaudeCode" | "Codex" | "OpenCode" | "PiDev", lines: unknown[]): unknown[] => {
-    const success = successResultOf(harness);
-    assert.ok(success);
-    return lines.filter(success);
+    const result = harnessResultOf(harness);
+    assert.ok(result);
+    return lines.filter((line) => result(line) === "Success");
   };
   const claudeSuccess = { type: "result", subtype: "success", is_error: false, result: "done" };
   const claudeEndTurn = { ...claudeSuccess, stop_reason: "end_turn" };
@@ -247,7 +247,6 @@ test("a harness's successful result is the line that ends its run well, never an
     succeeded("ClaudeCode", [
       { type: "result", subtype: "error_during_execution", is_error: false },
       { type: "result", subtype: "success", is_error: true },
-      { ...claudeSuccess, stop_reason: "tool_use", result: "" },
       claudeSuccess,
       claudeEndTurn,
     ]),
@@ -265,5 +264,5 @@ test("a harness's successful result is the line that ends its run well, never an
   );
   const openCodeStop = { type: "step_finish", part: { reason: "stop", cost: 0, tokens: openCodeTokens } };
   assert.deepEqual(succeeded("OpenCode", [...OPENCODE_TURN, openCodeStop]), [openCodeStop]);
-  assert.equal(successResultOf("MistralAgent"), null);
+  assert.equal(harnessResultOf("MistralAgent"), null);
 });
