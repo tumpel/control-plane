@@ -24,6 +24,7 @@
   "dependencies": {
     "@block65/webcrypto-web-push": "^2.0.0",
     "@tumpel/api": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.33/tumpel-api-2.0.0-rc.33.tgz",
+    "@tumpel/dispatch-schemas": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.32/tumpel-schemas-2.0.0-rc.32.tgz",
     "@tumpel/host-schemas": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.24/tumpel-schemas-2.0.0-rc.24.tgz",
     "@tumpel/list-schemas": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.25/tumpel-schemas-2.0.0-rc.25.tgz",
     "@tumpel/pages": "https://github.com/tumpel/dashboard/releases/download/v0.33.3/pages-0.33.3.tgz",
