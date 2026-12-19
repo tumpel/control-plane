@@ -1,5 +1,4 @@
 import { credentialProblem } from "@tumpel/api/credentials";
-import { SessionSummarySchema } from "@tumpel/list-schemas";
 import {
   ExpiredCredentialRefusalSchema,
   SessionBaseSchema,
@@ -121,7 +120,7 @@ export const PagedSessionListQuerySchema = SessionListQuerySchema.extend({
   compact: z.boolean().optional(),
 });
 export type SessionListQuery = z.infer<typeof PagedSessionListQuerySchema>;
-type SessionSummary = z.infer<typeof SessionSummarySchema>;
+type SessionSummary = NonNullable<TenantResult<"listSessionSummaries">["sessions"]>[number];
 type Steer = z.infer<typeof SteerSchema>;
 type SessionStopQuery = z.infer<typeof SessionStopQuerySchema>;
 export type SessionStartFromIssue = z.infer<typeof SessionStartFromIssueSchema>;
@@ -739,8 +738,14 @@ export const listSessions = async (
   if (query.startedBefore !== undefined) filter.startedBefore = Date.parse(query.startedBefore);
   if (query.title !== undefined) filter.title = query.title;
   if (query.after !== undefined) filter.after = query.after;
-  const { sessions } = await tenantOf(env, caller).call("listSessions", { tenantId: caller.tenantId, filter });
-  if (sessions !== null) return ok(query.compact === true ? SessionSummarySchema.array().parse(sessions) : sessions);
+  const { sessions } = await tenantOf(env, caller).call(
+    query.compact === true ? "listSessionSummaries" : "listSessions",
+    {
+      tenantId: caller.tenantId,
+      filter,
+    },
+  );
+  if (sessions !== null) return ok(sessions);
   return refuse(400, {
     code: "InvalidRequest",
     title: "No such page cursor",
