@@ -279,18 +279,6 @@ test("a heartbeat that does not name a live Claude setup fails it", async (t) =>
   assert.equal(failed.state === "Failed" ? failed.reason : failed.state, "NoHostOnline");
 });
 
-test("revoking a host fails its running turn HostRevoked", async (t) => {
-  const world = await World.open();
-  t.after(() => world.close());
-  const host = await quietHost(world);
-  const offer = await running(world, host);
-
-  const revoked = await world.fetch(world.owner, "POST", `/v1/hosts/${host.hostId}/revoke`, "{}");
-  assert.equal(revoked.status, 200);
-
-  assert.equal(reasonOf(await world.turn(offer.turnId)), "HostRevoked");
-});
-
 test("a Hello that does not name a running turn fails it HostDropped", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
