@@ -41,7 +41,7 @@ test("session deletion and event pruning leave queued decisions deliverable", as
     now: Date.now(),
   });
   assert.equal(pushes.received.length, 1);
-  const pauseEventId = Number(world.tenantSql().exec("SELECT event_id FROM push_deliveries").one().event_id);
+  const pauseEventId = Number(world.tenantSql().exec("SELECT event_id FROM push_event_deliveries").one().event_id);
   await world.call("completeSubscription", {
     tenantId: TENANT_ID,
     subscriptionId: subscription.subscriptionId,
@@ -62,7 +62,7 @@ test("session deletion and event pruning leave queued decisions deliverable", as
   assert.equal(deleted.kind, "Deleted");
   const queued = world
     .tenantSql()
-    .exec<{ event_id: number }>("SELECT event_id FROM push_deliveries ORDER BY event_id")
+    .exec<{ event_id: number }>("SELECT event_id FROM push_event_deliveries ORDER BY event_id")
     .toArray()
     .map(({ event_id }) => event_id);
   assert.equal(queued.length, 2);
@@ -90,7 +90,7 @@ test("session deletion and event pruning leave queued decisions deliverable", as
   assert.deepEqual(
     world
       .tenantSql()
-      .exec("SELECT event_id FROM push_deliveries ORDER BY event_id")
+      .exec("SELECT event_id FROM push_event_deliveries ORDER BY event_id")
       .toArray()
       .map(({ event_id }) => Number(event_id)),
     queued,
@@ -103,7 +103,7 @@ test("session deletion and event pruning leave queued decisions deliverable", as
     pushes.received.slice(-2).map(({ notification }) => notification.body),
     ["Choose one:\n1. Ship now\n2. Wait for review", "The subscription reached its goal."],
   );
-  assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_deliveries").toArray(), []);
+  assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_event_deliveries").toArray(), []);
 });
 
 test("a gone endpoint records later decisions without sending until it is registered again", async (t) => {
@@ -139,7 +139,7 @@ test("a gone endpoint records later decisions without sending until it is regist
     now: failedAt,
   });
   assert.equal(pushes.received.length, 1);
-  assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_deliveries").toArray(), []);
+  assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_event_deliveries").toArray(), []);
   const response = await world.fetch(world.owner, "GET", "/v1/push-subscriptions");
   assert.equal(response.status, 200);
   const [failed] = z.array(PushSubscriptionSchema).parse(await response.json());
@@ -166,7 +166,8 @@ test("a gone endpoint records later decisions without sending until it is regist
     },
   );
   assert.equal(
-    world.tenantSql().exec<{ disabled_at: number }>("SELECT disabled_at FROM push_subscriptions").one().disabled_at,
+    world.tenantSql().exec<{ retired_at: number }>("SELECT retired_at FROM push_subscription_retirements").one()
+      .retired_at,
     failedAt,
   );
 
@@ -181,7 +182,7 @@ test("a gone endpoint records later decisions without sending until it is regist
     now: Date.now(),
   });
   assert.equal(pushes.received.length, 1);
-  assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_deliveries").toArray(), []);
+  assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_event_deliveries").toArray(), []);
   const missed = world
     .tenantSql()
     .exec<{ event_id: number; detail: string; failed_at: number }>(
@@ -202,7 +203,7 @@ test("a gone endpoint records later decisions without sending until it is regist
     subscription: { ...device, events: ["TurnCompleted"] },
     now: Date.now(),
   });
-  assert.equal(world.tenantSql().exec("SELECT disabled_at FROM push_subscriptions").one().disabled_at, null);
+  assert.deepEqual(world.tenantSql().exec("SELECT retired_at FROM push_subscription_retirements").toArray(), []);
   const later = await world.subscribe(session, {
     prompt: "handle a later decision",
     goal: "the later decision is finished",

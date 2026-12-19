@@ -75,7 +75,7 @@ test("an account change during an earlier send excludes the previous owner's nex
     world
       .tenantSql()
       .exec(
-        "SELECT event_id FROM push_deliveries WHERE push_subscription_id = (SELECT push_subscription_id FROM push_subscriptions WHERE endpoint = ?)",
+        "SELECT event_id FROM push_event_deliveries WHERE push_subscription_id = (SELECT push_subscription_id FROM push_subscriptions WHERE endpoint = ?)",
         switched.endpoint,
       )
       .toArray(),
@@ -130,7 +130,7 @@ test("an account change removes the old owner's retry and its stale alarm", asyn
     now: Date.now(),
   });
   assert.equal(posts.length, 1);
-  const retryAt = Number(world.tenantSql().exec("SELECT due_at FROM push_deliveries").one().due_at);
+  const retryAt = Number(world.tenantSql().exec("SELECT due_at FROM push_event_deliveries").one().due_at);
 
   await world.call("createPushSubscription", {
     tenantId: TENANT_ID,
@@ -138,8 +138,9 @@ test("an account change removes the old owner's retry and its stale alarm", asyn
     subscription: { ...device, events: ["TurnCompleted"] },
     now: Date.now(),
   });
-  assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_deliveries").toArray(), []);
+  assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_event_deliveries").toArray(), []);
   assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_delivery_failures").toArray(), []);
+  assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_events").toArray(), []);
   assert.equal(world.tenantStorage(TENANT_ID).alarmAt, Date.parse(subscription.expiresAt));
   await world.tick(retryAt - Date.now());
   assert.equal(await world.alarmStep(), false);
@@ -207,7 +208,7 @@ test("a response for rotated browser keys cannot discard the queued decision", a
   }
   releaseFirst();
   await Promise.all([pausing, rotating]);
-  assert.equal(world.tenantSql().exec("SELECT event_id FROM push_deliveries").toArray().length, 1);
+  assert.equal(world.tenantSql().exec("SELECT event_id FROM push_event_deliveries").toArray().length, 1);
   assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_delivery_failures").toArray(), []);
 
   assert.equal(await world.alarmStep(), true);
@@ -216,7 +217,7 @@ test("a response for rotated browser keys cannot discard the queued decision", a
     pushes.received.map(({ name }) => name),
     ["owner", "owner"],
   );
-  assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_deliveries").toArray(), []);
+  assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_event_deliveries").toArray(), []);
 });
 
 test("a same-key refresh during a held send keeps the in-flight delivery", async (t) => {
@@ -279,6 +280,52 @@ test("a same-key refresh during a held send keeps the in-flight delivery", async
   releaseFirst();
   await pausing;
   assert.equal(pushes.received.length, 1);
-  assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_deliveries").toArray(), []);
+  assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_event_deliveries").toArray(), []);
   assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_delivery_failures").toArray(), []);
+});
+
+test("deleting a device with a queued retry drops the payload no other device waits for", async (t) => {
+  const pushes = await PushService.listen(() => 500);
+  const world = await World.open();
+  t.after(async () => {
+    await world.close();
+    await pushes.close();
+  });
+  const host = await world.hostOnline("host-1");
+  host.quiet();
+  const session = await world.startSession({ prompt: "watch the release", tags: ["role:foreman"] });
+  const subscription = await world.subscribe(session, {
+    prompt: "handle release events",
+    goal: "the release is finished",
+    events: ["TurnCompleted"],
+    crewTags: [],
+  });
+  const ids: string[] = [];
+  for (const name of ["kept", "deleted"]) {
+    const device = await pushes.device(name);
+    const { subscription: created } = z.object({ subscription: PushSubscriptionSchema }).parse(
+      await world.call("createPushSubscription", {
+        tenantId: TENANT_ID,
+        principalId: PRINCIPAL_ID,
+        subscription: { ...device, events: ["TurnCompleted"] },
+        now: Date.now(),
+      }),
+    );
+    ids.push(created.pushSubscriptionId);
+  }
+  t.mock.method(console, "error", () => undefined);
+  await world.call("pauseSubscription", {
+    tenantId: TENANT_ID,
+    subscriptionId: subscription.subscriptionId,
+    message: "Choose one:\n1. Ship now\n2. Wait for review",
+    now: Date.now(),
+  });
+  const events = () => world.tenantSql().exec("SELECT event_id FROM push_events").toArray().length;
+  assert.equal(world.tenantSql().exec("SELECT event_id FROM push_event_deliveries").toArray().length, 2);
+  assert.equal(events(), 1);
+
+  for (const [index, pushSubscriptionId] of ids.entries()) {
+    await world.call("deletePushSubscription", { tenantId: TENANT_ID, principalId: PRINCIPAL_ID, pushSubscriptionId });
+    assert.equal(events(), index === 0 ? 1 : 0, `after deleting device ${index + 1} of 2`);
+  }
 });
