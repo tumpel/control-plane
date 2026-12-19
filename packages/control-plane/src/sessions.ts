@@ -740,11 +740,14 @@ export const listSessions = async (
   if (query.after !== undefined) filter.after = query.after;
   if (query.search !== undefined) filter.search = query.search;
   if (query.harness !== undefined) filter.harness = query.harness;
-  const { sessions, nextCursor } = await tenantOf(env, caller).call("listSessions", {
+  const { sessions, nextCursor, total } = await tenantOf(env, caller).call("listSessions", {
     tenantId: caller.tenantId,
     filter,
   });
-  if (sessions !== null) return ok(SessionPageSchema.parse({ items: sessions, nextCursor }));
+  if (sessions !== null) {
+    if (total === null) throw new Error("session list returned no count for a valid cursor");
+    return ok(SessionPageSchema.parse({ items: sessions, nextCursor, total }));
+  }
   return refuse(400, {
     code: "InvalidRequest",
     title: "No such page cursor",

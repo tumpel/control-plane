@@ -46,6 +46,7 @@ test("session list keeps only the sessions of one persona, placed and queued ali
   };
   const placed = await start(builder.personaId, "built");
   assert.equal(host.takeOffer().sessionId, placed.sessionId);
+  await world.tick(1);
   const queued = await start(reviewer.personaId, "reviewed");
   assert.equal(queued.state, "Queued");
 
@@ -55,15 +56,37 @@ test("session list keeps only the sessions of one persona, placed and queued ali
   ] as const) {
     const byRest = await world.fetch(world.owner, "GET", `/v1/sessions?limit=50&personaId=${persona.personaId}`);
     assert.equal(byRest.status, 200, await byRest.clone().text());
+    const page = SessionPageSchema.parse(await byRest.json());
     assert.deepEqual(
-      SessionPageSchema.parse(await byRest.json()).items.map(({ sessionId }) => sessionId),
+      page.items.map(({ sessionId }) => sessionId),
       [expected.sessionId],
     );
+    assert.equal(page.total, 1);
     const byTool = await tool(world, world.owner, "tumpel_session_list", { limit: 50, personaId: persona.personaId });
     assert.ok(byTool.ok, byTool.text);
-    assert.deepEqual(
-      SessionPageSchema.parse(JSON.parse(byTool.text)).items.map(({ sessionId }) => sessionId),
-      [expected.sessionId],
-    );
+    assert.deepEqual(SessionPageSchema.parse(JSON.parse(byTool.text)), page);
   }
+
+  const first = await world.fetch(world.owner, "GET", "/v1/sessions?limit=1&order=CreatedAscending");
+  assert.equal(first.status, 200);
+  const firstPage = SessionPageSchema.parse(await first.json());
+  assert.deepEqual(
+    firstPage.items.map(({ sessionId }) => sessionId),
+    [placed.sessionId],
+  );
+  assert.equal(firstPage.total, 2);
+  assert.ok(firstPage.nextCursor);
+  const last = await tool(world, world.owner, "tumpel_session_list", {
+    limit: 1,
+    order: "CreatedAscending",
+    after: firstPage.nextCursor,
+  });
+  assert.ok(last.ok, last.text);
+  const lastPage = SessionPageSchema.parse(JSON.parse(last.text));
+  assert.deepEqual(
+    lastPage.items.map(({ sessionId }) => sessionId),
+    [queued.sessionId],
+  );
+  assert.equal(lastPage.total, 2);
+  assert.equal(lastPage.nextCursor, null);
 });
