@@ -51,6 +51,7 @@ test("a turn still running when the drain limit passes fails HostRevoked, and it
 
   const revoked = await world.fetch(world.owner, "POST", `/v1/hosts/${host.hostId}/revoke`, "{}");
   assert.equal(revoked.status, 200, await revoked.clone().text());
+  host.quiet();
   await world.tick(HOST_DRAIN_MS);
   await world.alarmStep();
 
@@ -143,6 +144,7 @@ test("an idle session whose last snapshot failed asks its box for a snapshot on 
   assert.equal((await world.session(session.sessionId)).state, "Stopping");
   assert.equal(host.take("SnapshotRequest").type, "SnapshotRequest");
   host.assertOpen("while the box is asked for its work");
+  host.quiet();
   await world.tick(HOST_DRAIN_MS);
   await world.alarmStep();
 
@@ -182,6 +184,7 @@ test("a final revoke whose transcript read fails keeps its drain, and the next a
     }
     return list(options);
   });
+  host.quiet();
   await world.tick(HOST_DRAIN_MS);
 
   await assert.rejects(world.alarmStep(), /the transcript store is unreachable/);
