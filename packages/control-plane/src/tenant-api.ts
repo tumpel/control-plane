@@ -1,3 +1,4 @@
+import { DispatchGrantSchema } from "@tumpel/dispatch-schemas";
 import {
   ListLatestPrebuildsResultSchema,
   ListPrebuildsResultSchema,
@@ -137,6 +138,8 @@ import {
   ListTurnsResultSchema,
   ListWebhookEndpointsInputSchema,
   ListWebhookEndpointsResultSchema,
+  OfferReadySchema,
+  OfferWithdrawnSchema,
   OpenInputSchema,
   OpenResultSchema,
   OpenRouterCallbackInputSchema,
@@ -158,7 +161,6 @@ import {
   PinResultSchema,
   PrepareClaudeSetupInputSchema,
   PrepareClaudeSetupResultSchema,
-  PrepareOfferResultSchema,
   PrepareOfferInputSchema as PrepareTurnOfferInputSchema,
   ReadLimitsInputSchema,
   ReadLimitsResultSchema,
@@ -262,6 +264,9 @@ import { problem } from "./http.ts";
 import { ListSecretSetsInput } from "./secret-set-list.ts";
 
 const PrepareOfferInputSchema = PrepareTurnOfferInputSchema.extend({ boxId: StoredTurnOfferSchema.shape.boxId });
+export const PrepareOfferResultSchema = z.object({
+  prepared: z.union([OfferReadySchema.extend({ credential: DispatchGrantSchema }), OfferWithdrawnSchema]),
+});
 const SessionFilterInput = SessionFilterSchema.extend({
   startedAfter: z.int().optional(),
   startedBefore: z.int().optional(),

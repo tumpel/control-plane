@@ -75,7 +75,8 @@ export const dispatchVariables = (
   const others = environment
     .filter((each) => each !== member && !taken.has(each.name))
     .map(({ name, value }) => ({ name, value }));
-  const variables = [...credential.fixed, ...others];
+  const fixed = credential.fixed.map(({ name, value }) => ({ name, value, secret: false }));
+  const variables = [...fixed, ...others];
   if (credential.kind === "CredentialFile") {
     if (credential.path === undefined)
       throw new Error(`the catalog maps the CredentialFile ${credential.variable} to no path`);

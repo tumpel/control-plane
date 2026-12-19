@@ -238,7 +238,7 @@ test("a variable named for the first catalog credential takes precedence", () =>
   });
 });
 
-test("the selected credential supplies its fixed environment", () => {
+test("the selected credential supplies its fixed environment, not secret, and every member stays secret", () => {
   const openRouter: SecretMember = { kind: "Variable", name: "ANTHROPIC_AUTH_TOKEN", value: "sk-or" };
   const baseUrl: SecretMember = { kind: "Variable", name: "ANTHROPIC_BASE_URL", value: "https://elsewhere.example" };
   assert.deepEqual(dispatchVariables(claudeCode, [baseUrl, openRouter, github], MODEL, NOW), {
@@ -246,7 +246,7 @@ test("the selected credential supplies its fixed environment", () => {
     memberName: openRouter.name,
     variables: [
       { name: "ANTHROPIC_AUTH_TOKEN", value: "sk-or" },
-      { name: "ANTHROPIC_BASE_URL", value: "https://openrouter.ai/api" },
+      { name: "ANTHROPIC_BASE_URL", value: "https://openrouter.ai/api", secret: false },
       { name: "GITHUB_TOKEN", value: "ghp" },
     ],
     arguments: [],
