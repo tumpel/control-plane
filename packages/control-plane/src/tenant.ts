@@ -1436,13 +1436,19 @@ export class Tenant extends TenantArbiters {
     if (changedIds.length === 0) return null;
     const { secretSets, secretSetOrigins } = tenantSchema;
     const changed = durableDb(this.ctx.storage, tenantSchema)
-      .select({ name: secretSets.name, originSessionId: secretSetOrigins.originSessionId })
+      .select({
+        secretSetId: secretSets.secretSetId,
+        name: secretSets.name,
+        originSessionId: secretSetOrigins.originSessionId,
+      })
       .from(secretSets)
       .leftJoin(secretSetOrigins, eq(secretSetOrigins.secretSetId, secretSets.secretSetId))
       .where(sql`${secretSets.secretSetId} IN (SELECT value FROM json_each(${JSON.stringify(changedIds)}))`)
-      .orderBy(secretSets.name)
       .all();
-    for (const set of changed) {
+    const changedById = new Map(changed.map((set) => [set.secretSetId, set]));
+    for (const id of changedIds) {
+      const set = changedById.get(id);
+      if (set === undefined) continue;
       const detail = this.secretSetOwnerRefusal(caller, set.name, set.originSessionId);
       if (detail !== null) return { ok: false, reason: "Forbidden", detail };
     }
