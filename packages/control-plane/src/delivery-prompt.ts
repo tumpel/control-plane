@@ -1,6 +1,7 @@
 import { StartRefusalCodeSchema, TenantEventSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { storedEvent } from "./bounded-detail.ts";
+import { TURN_FAILURE_ROUTES, type TurnFailureRoute } from "./turn-failures.ts";
 
 export const DELIVERY_BATCH = 100;
 export const DELIVERY_PROMPT_LIMIT = 100000;
@@ -10,7 +11,11 @@ export type DeliveryEvent = { event_id: number; payload: string; created_at: num
 
 type TenantEvent = z.infer<typeof TenantEventSchema>;
 type StartRefusalCode = z.infer<typeof StartRefusalCodeSchema>;
-type EventReference = { sessionId: string } | { code: StartRefusalCode } | Record<string, never>;
+type EventReference =
+  | { sessionId: string }
+  | ({ sessionId: string } & TurnFailureRoute)
+  | { code: StartRefusalCode }
+  | Record<string, never>;
 
 export type DeliveryBatch =
   | { kind: "Batch"; prompt: string; lastEventId: number }
@@ -28,6 +33,10 @@ const longestCode = StartRefusalCodeSchema.options.reduce((longest, code) =>
   code.length > longest.length ? code : longest,
 );
 
+const longestRoute = Object.values(TURN_FAILURE_ROUTES).reduce((longest, route) =>
+  JSON.stringify(route).length > JSON.stringify(longest).length ? route : longest,
+);
+
 export const widestReference = (events: string[]): string =>
   [...events, "TriggerStartRefused"]
     .map((event) =>
@@ -38,7 +47,9 @@ export const widestReference = (events: string[]): string =>
           ? { code: longestCode }
           : event === "CapacityAvailable" || event === "TriggerStartRefused"
             ? {}
-            : { sessionId: "x".repeat(SESSION_ID_MAX) },
+            : event === "TurnFailed"
+              ? { sessionId: "x".repeat(SESSION_ID_MAX), ...longestRoute }
+              : { sessionId: "x".repeat(SESSION_ID_MAX) },
       ),
     )
     .reduce((widest, reference) => (reference.length > widest.length ? reference : widest), "");
@@ -73,7 +84,10 @@ export const deliveryPrompt = (plan: string, tenantId: string, events: DeliveryE
           ? event.event
           : event.eventId;
     prefix.delete(key);
-    prefix.set(key, JSON.stringify(event));
+    prefix.set(
+      key,
+      JSON.stringify(event.event === "TurnFailed" ? { ...event, ...TURN_FAILURE_ROUTES[event.reason] } : event),
+    );
     const prompt = `${plan}\n\n${[...prefix.values()].join("\n")}`;
     if (prompt.length <= DELIVERY_PROMPT_LIMIT) batch = { kind: "Batch", prompt, lastEventId: event.eventId };
   }
@@ -83,7 +97,9 @@ export const deliveryPrompt = (plan: string, tenantId: string, events: DeliveryE
   const context: EventReference =
     first.event === "StartRefused"
       ? { code: first.refusal.code }
-      : "sessionId" in first
+      : first.event === "TurnFailed"
+        ? { sessionId: first.sessionId, ...TURN_FAILURE_ROUTES[first.reason] }
+        : "sessionId" in first
         ? { sessionId: first.sessionId }
         : {};
   const prompt = `${plan}\n\n${eventReference(first.eventId, first.event, context)}`;

@@ -9,15 +9,9 @@ const idle = (eventId: number) => ({
   created_at: 1_000,
 });
 
-const failed = (eventId: number, detail: string) => ({
+const failed = (eventId: number, detail: string, reason = "HarnessReportedError") => ({
   event_id: eventId,
-  payload: JSON.stringify({
-    event: "TurnFailed",
-    sessionId: "crew-1",
-    turnId: "turn-1",
-    reason: "HarnessReportedError",
-    detail,
-  }),
+  payload: JSON.stringify({ event: "TurnFailed", sessionId: "crew-1", turnId: "turn-1", reason, detail }),
   created_at: 1_000,
 });
 
@@ -32,6 +26,24 @@ test("a delivery prompt holds the plan, then one JSON line per event in order", 
       '{"event":"SessionIdle","eventId":7,"tenantId":"t1","createdAt":1000,"sessionId":"crew-1","turnId":"turn-7"}',
     ].join("\n"),
     lastEventId: 7,
+  });
+});
+
+test("a delivery prompt gives each failed turn its class and direction", () => {
+  const batch = deliveryPrompt("Plan.", "t1", [failed(5, "the kernel killed node", "HarnessOutOfMemory")]);
+  assert.ok(batch?.kind === "Batch");
+  assert.deepEqual(JSON.parse(batch.prompt.split("\n")[2] ?? ""), {
+    event: "TurnFailed",
+    eventId: 5,
+    tenantId: "t1",
+    createdAt: 1000,
+    turnId: "turn-1",
+    sessionId: "crew-1",
+    reason: "HarnessOutOfMemory",
+    detail: "the kernel killed node",
+    class: "RuntimeInstability",
+    direction:
+      "Send the turn again in smaller steps, or raise the persona's box size; if it keeps failing, move the crew member to another listed model.",
   });
 });
 
@@ -56,6 +68,9 @@ test("a delivery prompt delivers by reference an event too long to fit on its ow
       eventId: 41,
       event: "TurnFailed",
       sessionId: "crew-1",
+      class: "HarnessError",
+      direction:
+        "Read the detail; if the model or provider failed, move the crew member to another listed model, otherwise send the turn again.",
       tooLongToInline:
         "read it in full with GET /v1/events?afterEventId=40&event=TurnFailed&sessionId=crew-1 (tumpel_events_list); it is the first event of the page",
     })}`,
