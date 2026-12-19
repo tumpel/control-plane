@@ -4,7 +4,7 @@ import { gt, sql } from "drizzle-orm";
 import { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import * as control from "./channel/control.ts";
-import { refusal, resendable } from "./channel/failure.ts";
+import { durableObjectReset, refusal, resendable } from "./channel/failure.ts";
 import { admit, type FrameWindow, openWindow, rateLimitDetail } from "./channel/frame-rate.ts";
 import { HostLedger } from "./channel/ledger.ts";
 import type {
@@ -71,6 +71,10 @@ type AttachmentBeforePresence = Omit<Attachment, "forwarded">;
 type Heartbeat = Extract<control.ControlEvent, { kind: "Heartbeat" }>;
 
 type Handled = { kind: "Stored"; reply: HostReply | null } | { kind: "Unstored"; error: unknown };
+
+type FrameOutcome = "Stored" | "Refused" | "Unstored" | "Reset";
+
+type FrameRefusalReason = "RateLimited" | "Protocol" | "Tenant";
 
 const boxCapacityOf = (attachment: Attachment): number => {
   if (attachment.boxCapacity === null) throw new Error("a host channel took a Heartbeat on a connection with no Hello");
@@ -388,6 +392,12 @@ export class HostChannel extends DurableObject<Env> {
     }
     if (event.kind === "FrameRefused") {
       console.error(`FrameRefused: host ${host.host_id} frame ${event.seq}: ${event.reason}`);
+      this.recordRefused(await this.tenantOf(host.host_id), event.frameType, "Protocol", now);
+      return;
+    }
+    if (event.kind === "FrameRateLimited") {
+      this.recordRefused(await this.tenantOf(host.host_id), event.frameType, "RateLimited", now);
+      return;
     }
     if (event.kind === "Message") return this.take(socket, host.host_id, event.frame, attachment, context);
     if (event.kind === "Heartbeat") return this.heartbeat(socket, host.host_id, event, now, attachment, context);
@@ -404,18 +414,39 @@ export class HostChannel extends DurableObject<Env> {
     attachment: Attachment,
     context: control.ControlContext,
   ): Promise<void> {
-    const handled = await this.forward(hostId, frame.message).then(
-      (reply): Handled => ({ kind: "Stored", reply }),
-      (error: unknown): Handled =>
-        resendable(error) ? { kind: "Unstored", error } : { kind: "Stored", reply: refusal(frame.message.type, error) },
+    const tenantId = await this.tenantOf(hostId);
+    const started = Date.now();
+    const { handled, outcome } = await this.forward(tenantId, hostId, frame.message).then(
+      (reply): { handled: Handled; outcome: FrameOutcome } => ({
+        handled: { kind: "Stored", reply },
+        outcome: reply?.type === "Refused" ? "Refused" : "Stored",
+      }),
+      (error: unknown): { handled: Handled; outcome: FrameOutcome } => {
+        const unstored = resendable(error);
+        const outcome: FrameOutcome = durableObjectReset(error) ? "Reset" : unstored ? "Unstored" : "Refused";
+        return {
+          handled: unstored
+            ? { kind: "Unstored", error }
+            : { kind: "Stored", reply: refusal(frame.message.type, error) },
+          outcome,
+        };
+      },
     );
+    const finished = Date.now();
+    metricSink(this.env).write({
+      index: tenantId,
+      metric: "controlplane.frame.duration",
+      at: finished,
+      value: Math.max(0, finished - started),
+      dimensions: { frameType: frame.message.type, outcome },
+    });
     if (handled.kind === "Unstored") {
       const reason = `the control plane failed to store frame ${frame.seq} (${frame.message.type}): ${errorOf(handled.error).message}`;
       console.error(`FrameUnstored: host ${hostId}: ${reason}`);
       control.close(context.port, CloseCode.StoreFailed, reason);
       return;
     }
-    await this.answer(hostId, frame, handled.reply, attachment, context);
+    await this.answer(tenantId, hostId, frame, handled.reply, finished, attachment, context);
     if (attachment.connection.phase !== "Open") return;
     attachment.connection = control.acknowledge(attachment.connection, frame.seq, context);
     socket.serializeAttachment(attachment);
@@ -466,9 +497,11 @@ export class HostChannel extends DurableObject<Env> {
   }
 
   private async answer(
+    tenantId: string,
     hostId: string,
     frame: Frame<HostMessage>,
     reply: HostReply | null,
+    at: number,
     attachment: Attachment,
     context: control.ControlContext,
   ): Promise<void> {
@@ -477,9 +510,25 @@ export class HostChannel extends DurableObject<Env> {
       throw new Error(`the tenant answered host ${hostId} with a TurnHandoff, which it sends itself`);
     if (reply.type === "Refused") {
       console.error(`FrameRefused: host ${hostId} frame ${frame.seq} (${frame.message.type}): ${reply.reason}`);
+      this.recordRefused(tenantId, frame.message.type, "Tenant", at);
       return control.refuseFrame(context.port, frame.seq, reply.reason);
     }
     return control.send(attachment.connection, reply, context);
+  }
+
+  private recordRefused(
+    tenantId: string,
+    frameType: control.RefusedFrameType,
+    reason: FrameRefusalReason,
+    at: number,
+  ): void {
+    metricSink(this.env).write({
+      index: tenantId,
+      metric: "controlplane.frame.refused",
+      at,
+      value: 1,
+      dimensions: { frameType, reason },
+    });
   }
 
   private async hello(hostId: string, welcomed: control.Welcomed, now: number): Promise<number | undefined> {
@@ -539,8 +588,7 @@ export class HostChannel extends DurableObject<Env> {
     return row.tenant_id;
   }
 
-  private async forward(hostId: string, message: HostMessage): Promise<HostReply | null> {
-    const tenantId = await this.tenantOf(hostId);
+  private async forward(tenantId: string, hostId: string, message: HostMessage): Promise<HostReply | null> {
     const tenant = tenantApi(this.env.TENANT, tenantId);
     if (message.type === "SnapshotUploadsRenew") {
       return {
