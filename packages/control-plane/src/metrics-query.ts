@@ -154,8 +154,6 @@ export interface AnalyticsTable {
 
 const slotBlobs = Array.from({ length: DIMENSION_SLOTS }, (_, slot) => `blob${FIRST_SLOT_BLOB + slot}`);
 
-// The deduplicating subquery names its aggregates apart from the columns they read: Analytics Engine runs on
-// ClickHouse, which substitutes an alias for every same-named column at its level and refuses the expanded query.
 const stamped = (column: string): string => `stamped_${column}`;
 const STAMPED_INTERVAL = "stamped_interval";
 
@@ -188,8 +186,7 @@ const whereOf = (
 
 const groupExpression = (dimension: string): string =>
   slotBlobs.reduceRight(
-    (otherwise, blob) =>
-      `if(startsWith(${stamped(blob)}, ${quoted(`${dimension}=`)}), ${stamped(blob)}, ${otherwise})`,
+    (otherwise, blob) => `if(startsWith(${stamped(blob)}, ${quoted(`${dimension}=`)}), ${stamped(blob)}, ${otherwise})`,
     "''",
   );
 

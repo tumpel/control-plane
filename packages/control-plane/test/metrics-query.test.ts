@@ -328,13 +328,12 @@ test("a turns cursor round-trips dimension values outside Latin-1", () => {
 });
 
 test("no metrics query aliases an expression under a dataset column's name", () => {
-  // Analytics Engine runs on ClickHouse, which puts such an alias in place of every read of that column at its
-  // level; the deduplicating subquery then nests its argMax in itself and the SQL API refuses the query (#541).
   const window = { from: iso(T0), to: iso(T0 + HOUR) };
   const queries = [
     value(planCatalog(TABLE, window, METRICS_LIMITS)).sql,
-    value(planSeriesQuery(TABLE, "turn.cost", { ...window, bucket: "Hour", groupBy: ["personaId"] }, T0, METRICS_LIMITS))
-      .sql,
+    value(
+      planSeriesQuery(TABLE, "turn.cost", { ...window, bucket: "Hour", groupBy: ["personaId"] }, T0, METRICS_LIMITS),
+    ).sql,
     value(planTurnQuery(TABLE, "turn.cost", window)).sql,
   ];
   for (const sql of queries) {
