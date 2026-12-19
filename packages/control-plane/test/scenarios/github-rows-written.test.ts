@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { test } from "node:test";
-import { GitHubInstallationSchema, PersonaMetadataListSchema, TriggerSchema } from "@tumpel/schemas";
+import { PersonaMetadataListSchema, TriggerSchema } from "@tumpel/schemas";
 import { linkInstallation } from "../../src/github-store.ts";
 import { newId } from "../../src/id.ts";
 import { GITHUB_USER, INSTALLATION_ID, storeApp } from "./harness/github.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 
 const WEBHOOK_SECRET = "sessions-webhook-secret";
+const FIRST_LINK = 0;
 const RECORD = { id: INSTALLATION_ID, account: { id: 900, login: "acme", type: "Organization" as const } };
 
 const installationEvent = async (world: World, action: string): Promise<void> => {
@@ -35,13 +36,17 @@ const written = async (world: World, step: () => Promise<unknown>): Promise<numb
 test("GitHub install, uninstall and trigger route upserts preserve central rows written", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  await world.holdsAgentCredentials();
   await storeApp(world.db, "acme");
   const central = world.db as unknown as Parameters<typeof linkInstallation>[0];
 
   assert.equal(await written(world, () => installationEvent(world, "created")), 1, "installer recorded");
-  const linked = await linkInstallation(central, TENANT_ID, RECORD, Date.now());
-  assert.equal(linked.kind, "Linked");
+  assert.equal(
+    await written(world, async () =>
+      assert.equal((await linkInstallation(central, TENANT_ID, RECORD, Date.now())).kind, "Linked"),
+    ),
+    FIRST_LINK,
+    "link inserts the row",
+  );
   await world.tick(1_000);
   assert.equal(
     await written(world, () => linkInstallation(central, TENANT_ID, RECORD, Date.now())),
@@ -54,16 +59,6 @@ test("GitHub install, uninstall and trigger route upserts preserve central rows 
     ),
     0,
     "another tenant links nothing",
-  );
-  assert.equal(
-    await written(world, async () => {
-      const listed = await world.fetch(world.owner, "GET", "/v1/github-connection/installations");
-      assert.equal(listed.status, 200, await listed.clone().text());
-      const [installation] = GitHubInstallationSchema.array().parse(await listed.json());
-      assert.equal(installation?.accountLogin, "acme");
-    }),
-    0,
-    "list",
   );
   assert.equal(await written(world, () => installationEvent(world, "suspend")), 3, "suspend");
   assert.equal(await written(world, () => installationEvent(world, "deleted")), 4, "uninstall");

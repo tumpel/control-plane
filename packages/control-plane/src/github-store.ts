@@ -1,9 +1,10 @@
 import type { D1Database } from "@cloudflare/workers-types/index.ts";
 import { GitHubInstallationSchema } from "@tumpel/schemas";
-import { and, eq, type SQL, sql } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { z } from "zod";
 import { githubApps, githubInstallations, githubInstallers } from "./db/central-schema.ts";
 import { centralDb } from "./db/client.ts";
+import { equalsIgnoringCase } from "./db/values.ts";
 import { generateDataKey, seal, unseal } from "./envelope.ts";
 import {
   type AppKey,
@@ -134,9 +135,6 @@ const installationFields = {
   updatedAt: githubInstallations.updatedAt,
 };
 
-const sameLogin = (accountLogin: string): SQL =>
-  sql`${githubInstallations.accountLogin} = ${accountLogin} COLLATE NOCASE`;
-
 export const installationsOf = async (db: D1Database, tenantId: string): Promise<StoredInstallation[]> => {
   const rows = await centralDb(db)
     .select(installationFields)
@@ -154,7 +152,7 @@ export const installationOn = async (
   const row = await centralDb(db)
     .select(installationFields)
     .from(githubInstallations)
-    .where(and(eq(githubInstallations.tenantId, tenantId), sameLogin(accountLogin)))
+    .where(and(eq(githubInstallations.tenantId, tenantId), equalsIgnoringCase(githubInstallations.accountLogin, accountLogin)))
     .get();
   return row === undefined ? null : StoredInstallationSchema.parse(row);
 };
@@ -181,12 +179,8 @@ export const linkInstallation = async (
     })
     .onConflictDoUpdate({
       target: githubInstallations.installationId,
-      set: {
-        accountLogin: sql`excluded.account_login`,
-        accountType: sql`excluded.account_type`,
-        updatedAt: sql`excluded.updated_at`,
-      },
-      setWhere: sql`${githubInstallations.tenantId} = excluded.tenant_id`,
+      set: { accountLogin: record.account.login, accountType: record.account.type, updatedAt: now },
+      setWhere: eq(githubInstallations.tenantId, tenantId),
     })
     .run();
   const row = await central
@@ -225,7 +219,7 @@ export const recordInstaller = async (db: D1Database, installationId: number, gi
     .values({ installationId, installerGithubUserId: githubUserId })
     .onConflictDoUpdate({
       target: githubInstallers.installationId,
-      set: { installerGithubUserId: sql`excluded.installer_github_user_id` },
+      set: { installerGithubUserId: githubUserId },
     })
     .run();
 };
@@ -277,7 +271,7 @@ export const tenantOfAccount = async (db: D1Database, accountLogin: string): Pro
   const row = await centralDb(db)
     .select({ tenantId: githubInstallations.tenantId })
     .from(githubInstallations)
-    .where(sameLogin(accountLogin))
+    .where(equalsIgnoringCase(githubInstallations.accountLogin, accountLogin))
     .get();
   return row?.tenantId ?? null;
 };

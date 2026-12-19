@@ -1,6 +1,6 @@
 import type { D1Database } from "@cloudflare/workers-types/index.ts";
 import type { TriggerSchema } from "@tumpel/schemas";
-import { and, eq, exists, lte, sql } from "drizzle-orm";
+import { and, eq, exists, lte } from "drizzle-orm";
 import type { z } from "zod";
 import { triggerRouteConditions, triggerRoutes } from "./db/central-schema.ts";
 import { type CentralDb, centralDb } from "./db/client.ts";
@@ -60,8 +60,8 @@ export const projectRoute = async (binding: D1Database, trigger: Trigger): Promi
       .values({ triggerId, tenantId, source: trigger.source.kind, event: trigger.source.event, updatedAt })
       .onConflictDoUpdate({
         target: triggerRoutes.triggerId,
-        set: { source: sql`excluded.source`, event: sql`excluded.event`, updatedAt: sql`excluded.updated_at` },
-        setWhere: sql`excluded.updated_at >= ${triggerRoutes.updatedAt} AND ${triggerRoutes.tenantId} = excluded.tenant_id`,
+        set: { source: trigger.source.kind, event: trigger.source.event, updatedAt },
+        setWhere: and(lte(triggerRoutes.updatedAt, updatedAt), eq(triggerRoutes.tenantId, tenantId)),
       }),
     db
       .delete(triggerRouteConditions)
