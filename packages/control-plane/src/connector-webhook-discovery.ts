@@ -1,8 +1,7 @@
 import { ConnectorWebhookRegisteredSchema } from "@tumpel/schemas";
 import { z } from "zod";
-import { PHASE_TIMEOUT_MS, refusedAddress } from "./connector-oauth.ts";
-import { type Fetch, parseJson } from "./github.ts";
-import { readStreamWithin } from "./http.ts";
+import { outbound } from "./connector-oauth.ts";
+import type { Fetch } from "./github.ts";
 
 const MAX_DOCUMENT_BYTES = 256 * 1024;
 const RecordSchema = z.record(z.string(), z.unknown());
@@ -67,23 +66,15 @@ export const discoverConnectorWebhook = async (
 ): Promise<Discovery> => {
   const origin = new URL(resource).origin;
   const url = typeof advertised === "string" && advertised !== "" ? URL.parse(advertised, origin) : null;
-  if (url === null || url.origin !== origin || refusedAddress(url.href) !== null || url.hash !== "") {
+  if (url === null || url.origin !== origin || url.hash !== "") {
     return { kind: "Failed", detail: "The webhook document address must be on the connector's resource origin" };
   }
-  const response = await fetcher(url.href, {
-    method: "GET",
-    headers: { accept: "application/json", "user-agent": "tumpel" },
-    redirect: "manual",
-    signal: AbortSignal.timeout(PHASE_TIMEOUT_MS),
-  }).catch(() => null);
-  if (response === null) return { kind: "Failed", detail: "The webhook document request failed" };
-  if (response.status !== 200 || response.body === null) {
-    return { kind: "Failed", detail: `The webhook document request returned HTTP ${response.status}` };
+  const answer = await outbound(fetcher, url.href, { method: "GET" }, MAX_DOCUMENT_BYTES);
+  if (!answer.ok) return { kind: "Failed", detail: answer.detail };
+  if (answer.status !== 200) {
+    return { kind: "Failed", detail: `The webhook document request returned HTTP ${answer.status}` };
   }
-  const bytes = await readStreamWithin(response.body, MAX_DOCUMENT_BYTES).catch(() => undefined);
-  if (bytes === undefined) return { kind: "Failed", detail: "The webhook document could not be read" };
-  if (bytes === null) return { kind: "Failed", detail: "The webhook document exceeds 256 KiB" };
-  const document = DocumentSchema.safeParse(parseJson(new TextDecoder().decode(bytes)));
+  const document = DocumentSchema.safeParse(answer.body);
   if (!document.success)
     return {
       kind: "Failed",

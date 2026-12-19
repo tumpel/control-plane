@@ -96,7 +96,10 @@ test("webhook discovery refuses a foreign document, a redirect and a foreign sub
     resource,
     "/openapi.json",
   );
-  assert.deepEqual(redirected, { kind: "Failed", detail: "The webhook document request returned HTTP 302" });
+  assert.deepEqual(redirected, {
+    kind: "Failed",
+    detail: "https://mcp.example.com/openapi.json answered a redirect, and the control plane follows none",
+  });
 
   const paths = {
     ...WEBHOOK_DOCUMENT.paths,
@@ -123,8 +126,45 @@ test("webhook discovery stops reading beyond the document bound", async () => {
     "https://mcp.example.com/mcp",
     "/openapi.json",
   );
-  assert.deepEqual(found, { kind: "Failed", detail: "The webhook document exceeds 256 KiB" });
+  assert.deepEqual(found, {
+    kind: "Failed",
+    detail: "https://mcp.example.com/openapi.json response exceeds 262144 bytes",
+  });
   assert.equal(cancelled, true);
+});
+
+test("webhook discovery reports the cause of failed requests and body reads", async () => {
+  const resource = "https://mcp.example.com/mcp";
+  const request = await discoverConnectorWebhook(
+    async () => Promise.reject(new Error("DNS lookup failed")),
+    resource,
+    "/openapi.json",
+  );
+  assert.deepEqual(request, {
+    kind: "Failed",
+    detail: "https://mcp.example.com/openapi.json did not answer within 10 s: DNS lookup failed",
+  });
+
+  const stream = new ReadableStream<Uint8Array>({
+    start: (controller) => controller.error(new Error("connection closed")),
+  });
+  const body = await discoverConnectorWebhook(async () => new Response(stream), resource, "/openapi.json");
+  assert.deepEqual(body, {
+    kind: "Failed",
+    detail: "https://mcp.example.com/openapi.json response could not be read: connection closed",
+  });
+});
+
+test("webhook discovery treats an empty successful response as an invalid document", async () => {
+  const found = await discoverConnectorWebhook(
+    async () => new Response(null),
+    "https://mcp.example.com/mcp",
+    "/openapi.json",
+  );
+  assert.deepEqual(found, {
+    kind: "Failed",
+    detail: "The webhook document must use OpenAPI 3.1 and name both subscription operations",
+  });
 });
 
 test("discover refuses a server without dynamic client registration", async () => {
