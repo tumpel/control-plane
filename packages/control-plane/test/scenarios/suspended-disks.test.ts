@@ -476,11 +476,11 @@ test("a Suspended send that resumes after an archive places as Archived, so a re
     const listsHosts = query.includes('from "hosts" left join "host_guest_protocols"');
     if (listsHosts) lookups += 1;
     if (!listsHosts || lookups !== 2) return statement;
-    const run = statement.run.bind(statement);
-    t.mock.method(statement, "run", async () => {
+    const raw = statement.raw.bind(statement);
+    t.mock.method(statement, "raw", async () => {
       looked.resolve();
       await lookup.promise;
-      return run();
+      return raw();
     });
     return statement;
   });
