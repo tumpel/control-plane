@@ -1,4 +1,7 @@
+import { ne } from "drizzle-orm";
 import { z } from "zod";
+import { hosts } from "./db/central-schema.ts";
+import { centralDb } from "./db/client.ts";
 import type { Env } from "./index";
 import { pruneReleases, recordRelease } from "./release-prune";
 import { CURRENT_RELEASE_KEY, readPublishedRelease } from "./releases";
@@ -16,8 +19,8 @@ const keyOf = (body: unknown): string => {
 };
 
 const enrolledHosts = async (db: D1Database): Promise<string[]> => {
-  const { results } = await db.prepare("SELECT host_id FROM hosts WHERE state != 'Revoked'").all<{ host_id: string }>();
-  return results.map((row) => row.host_id);
+  const rows = await centralDb(db).select({ hostId: hosts.hostId }).from(hosts).where(ne(hosts.state, "Revoked"));
+  return rows.map((row) => row.hostId);
 };
 
 export const noticeRelease = async (env: Env, bodies: unknown[], now: number): Promise<void> => {

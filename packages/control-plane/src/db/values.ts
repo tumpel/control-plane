@@ -1,4 +1,4 @@
-import { type Column, type SQL, sql } from "drizzle-orm";
+import { type Column, is, SQL, sql } from "drizzle-orm";
 
 export const singleRow: SQL = sql`(values (1))`;
 
@@ -6,3 +6,8 @@ export const boundValue = <Value extends string | number>(alias: string, value: 
   sql<Value>`${value}`.as(alias);
 
 export const equalsIgnoringCase = (column: Column, value: string): SQL => sql`${column} = ${value} COLLATE NOCASE`;
+
+export const columnDefault = (alias: string, column: Column): SQL.Aliased => {
+  if (!is(column.default, SQL)) throw new Error(`column ${column.name} has no SQL default`);
+  return column.default.as(alias);
+};
