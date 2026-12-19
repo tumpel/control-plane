@@ -666,9 +666,19 @@ const EnvelopeSchema = z.object({ tenantApiVersion: z.int(), operation: z.string
 
 const known = (operation: string): operation is TenantOperation => Object.hasOwn(TENANT_OPERATIONS, operation);
 
+const CALLER_CHECKED: ReadonlySet<string> = new Set([
+  "createPersona",
+  "updatePersona",
+  "patchPersona",
+  "createSecretSet",
+  "setSecretMember",
+  "removeSecretMember",
+]);
+
 const protocolOf = (operation: string): { Oldest: number; Version: number } => {
   if (operation === "listPrebuilds" || operation === "listLatestPrebuilds") return PrebuildTenantApiProtocol;
   if (operation === "listSecretSets") return { Oldest: TenantApiProtocol.Oldest, Version: ListProtocol.Version };
+  if (CALLER_CHECKED.has(operation)) return { Oldest: TenantApiProtocol.Version, Version: TenantApiProtocol.Version };
   return TenantApiProtocol;
 };
 

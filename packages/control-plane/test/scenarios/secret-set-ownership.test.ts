@@ -1,0 +1,468 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { SecretSetPageSchema } from "@tumpel/list-schemas";
+import {
+  PersonaSchema,
+  PrepareOfferResultSchema,
+  ProblemSchema,
+  RemoveSecretMemberResultSchema,
+  SecretSetSchema,
+  SetSecretMemberResultSchema,
+  StartedSessionSchema,
+  TenantApiProtocol,
+  WhoamiWithEndpointSchema,
+} from "@tumpel/schemas";
+import { type Host, PRINCIPAL_ID, TENANT_ID, type TurnOffer, World } from "./harness/world.ts";
+import { mcpPersona } from "./signal-fixtures.ts";
+import { claimedForeman, tool, turnToken } from "./trigger-fixtures.ts";
+
+const SECRET_A = "cf-secret-value-first-never-shown";
+const SECRET_B = "cf-secret-value-second-never-shown";
+
+const jsonBody = (value: unknown): string => JSON.stringify(value);
+
+const offerVariables = async (world: World, host: Host, offer: TurnOffer) => {
+  const { prepared } = PrepareOfferResultSchema.parse(
+    await world.call("prepareOffer", {
+      tenantId: TENANT_ID,
+      turnId: offer.turnId,
+      boxId: offer.boxId,
+      hostId: host.hostId,
+      now: Date.now(),
+    }),
+  );
+  assert.equal(prepared.kind, "Ready");
+  return prepared.credential.variables;
+};
+
+test("whoami returns the caller origin and tumpelMcp turns receive TUMPEL_ENDPOINT", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+
+  const personWhoami = WhoamiWithEndpointSchema.parse(
+    await (await world.fetch(world.owner, "GET", "/v1/whoami")).json(),
+  );
+  assert.deepEqual(personWhoami.caller, { kind: "Person", principalId: PRINCIPAL_ID });
+
+  await world.startSession({ prompt: "no mcp", tags: [] });
+  const plainOffer = host.takeOffer();
+  const plainVars = await offerVariables(world, host, plainOffer);
+  assert.equal(
+    plainVars.some(({ name }) => name === "TUMPEL_ENDPOINT"),
+    false,
+  );
+  await host.claims(plainOffer);
+  await host.finishes(plainOffer);
+
+  const personaId = await mcpPersona(world);
+  const { session, offer, token } = await claimedForeman(world, host, personaId);
+
+  const restWhoami = WhoamiWithEndpointSchema.parse(await (await world.fetch(token, "GET", "/v1/whoami")).json());
+  assert.deepEqual(restWhoami.caller, { kind: "Turn", sessionId: session.sessionId, turnId: offer.turnId });
+  const mcpWhoami = await tool(world, token, "tumpel_whoami", {});
+  assert.equal(mcpWhoami.ok, true, mcpWhoami.text);
+  assert.deepEqual(WhoamiWithEndpointSchema.parse(JSON.parse(mcpWhoami.text)).caller, {
+    kind: "Turn",
+    sessionId: session.sessionId,
+    turnId: offer.turnId,
+  });
+
+  await host.finishes(offer);
+  await world.sendTurn(session.sessionId, "second turn");
+  const secondOffer = host.takeOffer();
+  const secondVars = await offerVariables(world, host, secondOffer);
+  assert.deepEqual(
+    secondVars.find(({ name }) => name === "TUMPEL_ENDPOINT"),
+    { name: "TUMPEL_ENDPOINT", value: world.origin },
+  );
+  await host.claims(secondOffer);
+  await host.finishes(secondOffer);
+  await world.sendTurn(session.sessionId, "third turn");
+  const thirdOffer = host.takeOffer();
+  const thirdVars = await offerVariables(world, host, thirdOffer);
+  assert.deepEqual(
+    thirdVars.find(({ name }) => name === "TUMPEL_ENDPOINT"),
+    { name: "TUMPEL_ENDPOINT", value: world.origin },
+  );
+});
+
+test("a turn creates a secret set, its later turns manage members without leaking values, and other callers are refused", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const personaId = await mcpPersona(world);
+  const first = await claimedForeman(world, host, personaId);
+  const other = await claimedForeman(world, host, personaId);
+
+  const createdResponse = await world.fetch(
+    first.token,
+    "POST",
+    "/v1/secret-sets",
+    jsonBody({
+      name: "cloudflare-readonly",
+      secrets: [{ kind: "Variable", name: "CF_TOKEN", value: SECRET_A }],
+    }),
+  );
+  assert.equal(createdResponse.status, 200, await createdResponse.clone().text());
+  const createdText = await createdResponse.text();
+  assert.equal(createdText.includes(SECRET_A), false);
+  const ownedSet = SecretSetSchema.parse(JSON.parse(createdText));
+  assert.deepEqual(
+    ownedSet.keys.map(({ name, kind }) => ({ name, kind })),
+    [{ name: "CF_TOKEN", kind: "Variable" }],
+  );
+  const originRow = world
+    .tenantSql()
+    .exec("SELECT secret_set_id, origin_session_id, origin_turn_id FROM secret_set_origins")
+    .one();
+  assert.deepEqual(
+    { ...originRow },
+    {
+      secret_set_id: ownedSet.secretSetId,
+      origin_session_id: first.session.sessionId,
+      origin_turn_id: first.offer.turnId,
+    },
+  );
+
+  await host.finishes(first.offer);
+  await world.sendTurn(first.session.sessionId, "write and remove a member in a later turn");
+  const secondOffer = host.takeOffer();
+  const secondToken = await turnToken(world, host, secondOffer);
+
+  const setMemberResponse = await world.fetch(
+    secondToken,
+    "PUT",
+    `/v1/secret-sets/${ownedSet.secretSetId}/members`,
+    jsonBody({ kind: "Variable", name: "CF_EXTRA", value: SECRET_B }),
+  );
+  assert.equal(setMemberResponse.status, 200, await setMemberResponse.clone().text());
+  const setMemberText = await setMemberResponse.text();
+  assert.equal(setMemberText.includes(SECRET_A), false);
+  assert.equal(setMemberText.includes(SECRET_B), false);
+  assert.deepEqual(
+    SecretSetSchema.parse(JSON.parse(setMemberText))
+      .keys.map(({ name }) => name)
+      .sort(),
+    ["CF_EXTRA", "CF_TOKEN"],
+  );
+
+  const restGet = await (await world.fetch(secondToken, "GET", `/v1/secret-sets/${ownedSet.secretSetId}`)).text();
+  const restList = await (await world.fetch(secondToken, "GET", "/v1/secret-sets")).text();
+  const mcpGet = await tool(world, secondToken, "tumpel_secret_set_get", { secretSetId: ownedSet.secretSetId });
+  const mcpList = await tool(world, secondToken, "tumpel_secret_set_list", {});
+  const mcpDraft = await tool(world, secondToken, "tumpel_secret_set_set_member", {
+    secretSetId: ownedSet.secretSetId,
+    member: { kind: "Variable", name: "CF_TOKEN" },
+  });
+  assert.equal(mcpGet.ok, true, mcpGet.text);
+  assert.equal(mcpList.ok, true, mcpList.text);
+  assert.equal(mcpDraft.ok, true, mcpDraft.text);
+  assert.match(mcpDraft.text, /from a turn of the session that owns the set/);
+  for (const text of [restGet, restList, mcpGet.text, mcpList.text, mcpDraft.text]) {
+    assert.equal(text.includes(SECRET_A), false);
+    assert.equal(text.includes(SECRET_B), false);
+  }
+  assert.ok(
+    SecretSetPageSchema.parse(JSON.parse(mcpList.text)).items.some((s) => s.secretSetId === ownedSet.secretSetId),
+  );
+
+  const removedRest = await world.fetch(
+    secondToken,
+    "DELETE",
+    `/v1/secret-sets/${ownedSet.secretSetId}/members/CF_EXTRA`,
+  );
+  assert.equal(removedRest.status, 200, await removedRest.clone().text());
+  const removedRestText = await removedRest.text();
+  assert.equal(removedRestText.includes(SECRET_A), false);
+  assert.equal(removedRestText.includes(SECRET_B), false);
+  assert.deepEqual(
+    SecretSetSchema.parse(JSON.parse(removedRestText)).keys.map(({ name }) => name),
+    ["CF_TOKEN"],
+  );
+
+  const removedMcp = await tool(world, secondToken, "tumpel_secret_set_remove_member", {
+    secretSetId: ownedSet.secretSetId,
+    name: "CF_TOKEN",
+  });
+  assert.equal(removedMcp.ok, true, removedMcp.text);
+  assert.equal(removedMcp.text.includes(SECRET_A), false);
+  assert.deepEqual(SecretSetSchema.parse(JSON.parse(removedMcp.text)).keys, []);
+
+  const unrelatedSet = await world.fetch(
+    other.token,
+    "PUT",
+    `/v1/secret-sets/${ownedSet.secretSetId}/members`,
+    jsonBody({ kind: "Variable", name: "NOPE", value: "x" }),
+  );
+  assert.equal(unrelatedSet.status, 403);
+  assert.match(
+    ProblemSchema.parse(await unrelatedSet.json()).detail,
+    new RegExp(`Secret set "cloudflare-readonly" is owned by session ${first.session.sessionId}\\.`),
+  );
+
+  const unrelatedRemove = await world.fetch(
+    other.token,
+    "DELETE",
+    `/v1/secret-sets/${ownedSet.secretSetId}/members/CF_TOKEN`,
+  );
+  assert.equal(unrelatedRemove.status, 403);
+  assert.match(
+    ProblemSchema.parse(await unrelatedRemove.json()).detail,
+    new RegExp(`Secret set "cloudflare-readonly" is owned by session ${first.session.sessionId}\\.`),
+  );
+
+  const personSet = SecretSetSchema.parse(
+    await (
+      await world.fetch(
+        world.owner,
+        "POST",
+        "/v1/secret-sets",
+        jsonBody({ name: "person-owned", secrets: [{ kind: "Variable", name: "KEEP", value: "v" }] }),
+      )
+    ).json(),
+  );
+  for (const response of [
+    await world.fetch(
+      secondToken,
+      "PUT",
+      `/v1/secret-sets/${personSet.secretSetId}/members`,
+      jsonBody({ kind: "Variable", name: "EXTRA", value: "v" }),
+    ),
+    await world.fetch(secondToken, "DELETE", `/v1/secret-sets/${personSet.secretSetId}/members/KEEP`),
+  ]) {
+    assert.equal(response.status, 403);
+    assert.match(ProblemSchema.parse(await response.json()).detail, /Secret set "person-owned" is owned by a person\./);
+  }
+
+  const outsider = await world.tenant("outsider", "Free");
+  const foreignSet = SecretSetSchema.parse(
+    await (await world.fetch(outsider, "POST", "/v1/secret-sets", jsonBody({ name: "foreign", secrets: [] }))).json(),
+  );
+  assert.equal(
+    (
+      await world.fetch(
+        secondToken,
+        "PUT",
+        `/v1/secret-sets/${foreignSet.secretSetId}/members`,
+        jsonBody({ kind: "Variable", name: "X", value: "y" }),
+      )
+    ).status,
+    404,
+  );
+  assert.equal(
+    (await world.fetch(secondToken, "DELETE", `/v1/secret-sets/${foreignSet.secretSetId}/members/X`)).status,
+    404,
+  );
+
+  for (const [method, path, body] of [
+    ["PUT", `/v1/secret-sets/${ownedSet.secretSetId}`, { name: "renamed", secrets: [] }],
+    ["PATCH", `/v1/secret-sets/${ownedSet.secretSetId}`, { name: "renamed" }],
+    ["DELETE", `/v1/secret-sets/${ownedSet.secretSetId}`, undefined],
+    [
+      "POST",
+      "/v1/tenant-config/apply",
+      {
+        config: { personas: [], secretSets: [], harnessPins: [], hosts: [], triggers: [] },
+        files: [],
+        secretValues: [],
+        expiryValues: [],
+      },
+    ],
+  ] as const) {
+    const refused = await world.fetch(secondToken, method, path, body === undefined ? undefined : jsonBody(body));
+    assert.equal(refused.status, 403, `${method} ${path}`);
+    assert.equal(ProblemSchema.parse(await refused.json()).code, "Forbidden");
+  }
+
+  const endedSet = SetSecretMemberResultSchema.parse(
+    await world.call("setSecretMember", {
+      tenantId: TENANT_ID,
+      caller: { kind: "Turn", sessionId: first.session.sessionId, turnId: first.offer.turnId },
+      secretSetId: ownedSet.secretSetId,
+      member: { kind: "Variable", name: "LATE", value: "v" },
+      githubUser: null,
+      now: Date.now(),
+    }),
+  );
+  assert.equal(endedSet.set.kind, "Forbidden");
+  assert.match(endedSet.set.detail, /no longer running/);
+
+  const endedRemove = RemoveSecretMemberResultSchema.parse(
+    await world.call("removeSecretMember", {
+      tenantId: TENANT_ID,
+      caller: { kind: "Turn", sessionId: first.session.sessionId, turnId: first.offer.turnId },
+      secretSetId: ownedSet.secretSetId,
+      name: "CF_TOKEN",
+      now: Date.now(),
+    }),
+  );
+  assert.equal(endedRemove.removed.kind, "Forbidden");
+  assert.match(endedRemove.removed.detail, /no longer running/);
+});
+
+test("a turn attaches its own secret set to personas, is refused a person's or another session's set, and older Tenant API writes are refused", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const personaId = await mcpPersona(world);
+  const currentPersona = PersonaSchema.parse(
+    await (await world.fetch(world.owner, "GET", `/v1/personas/${personaId}`)).json(),
+  );
+  const first = await claimedForeman(world, host, personaId);
+  const other = await claimedForeman(world, host, personaId);
+
+  const ownSet = SecretSetSchema.parse(
+    await (
+      await world.fetch(
+        first.token,
+        "POST",
+        "/v1/secret-sets",
+        jsonBody({
+          name: "crew-cf",
+          secrets: [{ kind: "Variable", name: "CF_TOKEN", value: SECRET_A }],
+        }),
+      )
+    ).json(),
+  );
+  const otherSessionSet = SecretSetSchema.parse(
+    await (
+      await world.fetch(other.token, "POST", "/v1/secret-sets", jsonBody({ name: "other-crew", secrets: [] }))
+    ).json(),
+  );
+  const personOverlapSet = SecretSetSchema.parse(
+    await (
+      await world.fetch(
+        world.owner,
+        "POST",
+        "/v1/secret-sets",
+        jsonBody({
+          name: "person-overlap",
+          secrets: [{ kind: "ApiKey", name: "ANTHROPIC_API_KEY", provider: "Anthropic", value: "sk-ant-overlap" }],
+        }),
+      )
+    ).json(),
+  );
+
+  const createdPersona = await world.fetch(
+    first.token,
+    "POST",
+    "/v1/personas",
+    jsonBody({
+      name: "Crew Own",
+      harness: "ClaudeCode",
+      secretSetId: ownSet.secretSetId,
+      connectorIds: [],
+    }),
+  );
+  assert.equal(createdPersona.status, 200, await createdPersona.clone().text());
+  assert.deepEqual(PersonaSchema.parse(await createdPersona.json()).secretSetIds, [ownSet.secretSetId]);
+
+  const patchedPersona = await world.fetch(
+    first.token,
+    "PATCH",
+    `/v1/personas/${personaId}`,
+    jsonBody({ secretSetIds: [currentPersona.secretSetId, ownSet.secretSetId] }),
+  );
+  assert.equal(patchedPersona.status, 200, await patchedPersona.clone().text());
+  const attached = PersonaSchema.parse(await patchedPersona.json());
+  assert.deepEqual(attached.secretSetIds, [currentPersona.secretSetId, ownSet.secretSetId]);
+
+  const updatedPersona = await world.fetch(
+    first.token,
+    "PUT",
+    `/v1/personas/${personaId}`,
+    jsonBody({
+      name: attached.name,
+      secretSetIds: [currentPersona.secretSetId, ownSet.secretSetId],
+      connectorIds: [],
+      files: [],
+      tumpelMcp: true,
+    }),
+  );
+  assert.equal(updatedPersona.status, 200, await updatedPersona.clone().text());
+
+  const started = StartedSessionSchema.parse(
+    await (
+      await world.fetch(
+        first.token,
+        "POST",
+        "/v1/sessions",
+        jsonBody({
+          personaId,
+          repository: "https://github.com/acme/app",
+          model: "opus",
+          prompt: "use both sets",
+        }),
+      )
+    ).json(),
+  );
+  const offer = host.takeOffer();
+  assert.equal(offer.sessionId, started.session.sessionId);
+  const attachedVars = await offerVariables(world, host, offer);
+  assert.deepEqual(
+    attachedVars.find(({ name }) => name === "CF_TOKEN"),
+    { name: "CF_TOKEN", value: SECRET_A },
+  );
+
+  const personCreateRefused = await world.fetch(
+    first.token,
+    "POST",
+    "/v1/personas",
+    jsonBody({
+      name: "Forbidden Person Set",
+      harness: "ClaudeCode",
+      secretSetId: personOverlapSet.secretSetId,
+      connectorIds: [],
+    }),
+  );
+  assert.equal(personCreateRefused.status, 403);
+  assert.match(
+    ProblemSchema.parse(await personCreateRefused.json()).detail,
+    /Secret set "person-overlap" is owned by a person\./,
+  );
+
+  const personOverlapPatchRefused = await world.fetch(
+    first.token,
+    "PATCH",
+    `/v1/personas/${personaId}`,
+    jsonBody({ secretSetIds: [currentPersona.secretSetId, personOverlapSet.secretSetId] }),
+  );
+  assert.equal(personOverlapPatchRefused.status, 403);
+  assert.match(
+    ProblemSchema.parse(await personOverlapPatchRefused.json()).detail,
+    /Secret set "person-overlap" is owned by a person\./,
+  );
+
+  const otherSessionAttachRefused = await world.fetch(
+    first.token,
+    "PATCH",
+    `/v1/personas/${personaId}`,
+    jsonBody({ secretSetIds: [currentPersona.secretSetId, otherSessionSet.secretSetId] }),
+  );
+  assert.equal(otherSessionAttachRefused.status, 403);
+  assert.match(
+    ProblemSchema.parse(await otherSessionAttachRefused.json()).detail,
+    new RegExp(`Secret set "other-crew" is owned by session ${other.session.sessionId}\\.`),
+  );
+
+  for (const operation of [
+    "createPersona",
+    "updatePersona",
+    "patchPersona",
+    "createSecretSet",
+    "setSecretMember",
+    "removeSecretMember",
+  ]) {
+    const refused = await world.tenantRpc().handle({
+      tenantApiVersion: TenantApiProtocol.Version - 1,
+      operation,
+      input: {},
+    });
+    assert.deepEqual(refused, {
+      refusal: "TenantApiVersionUnsupported",
+      oldestTenantApiVersion: TenantApiProtocol.Version,
+      tenantApiVersion: TenantApiProtocol.Version,
+    });
+  }
+});

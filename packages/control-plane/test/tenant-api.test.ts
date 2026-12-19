@@ -62,6 +62,26 @@ test("a version below the window is refused and keeps the instance", async () =>
   assert.equal(resets, 0);
 });
 
+for (const operation of [
+  "createPersona",
+  "updatePersona",
+  "patchPersona",
+  "createSecretSet",
+  "setSecretMember",
+  "removeSecretMember",
+]) {
+  test(`the tenant durable object refuses ${operation} at the older Tenant API version`, async () => {
+    assert.deepEqual(await serve({ tenantApiVersion: TenantApiProtocol.Version - 1, operation, input: {} }), {
+      response: {
+        refusal: "TenantApiVersionUnsupported",
+        oldestTenantApiVersion: TenantApiProtocol.Version,
+        tenantApiVersion: TenantApiProtocol.Version,
+      },
+      resets: 0,
+    });
+  });
+}
+
 test("an unknown operation is refused and resets the stale instance", async () => {
   assert.deepEqual(await serve({ tenantApiVersion: TenantApiProtocol.Version, operation: "listGadgets", input: {} }), {
     response: { refusal: "TenantOperationUnknown", operation: "listGadgets" },

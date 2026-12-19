@@ -94,7 +94,7 @@ const inlineFile = (text: string) => ({
   content: Buffer.from(text).toString("base64"),
 });
 
-type Row = { method: string; path: string | (() => Promise<string>); body?: unknown; person: number };
+type Row = { method: string; path: string | (() => Promise<string>); body?: unknown; person: number; detail?: RegExp };
 
 test("a turn token is refused 403 on every person-only operation over REST, and the same valid request from a person succeeds", async (t) => {
   const world = await World.open();
@@ -296,14 +296,19 @@ test("a turn token is refused 403 on every person-only operation over REST, and 
     { method: "DELETE", path: "/v1/oauth-grants/grant-1", person: 204 },
     { method: "GET", path: `/v1/openrouter-connection/authorizations/${authorization}`, person: 200 },
     { method: "POST", path: "/v1/openrouter-connection/authorize", body: { secretSetId: set }, person: 200 },
-    { method: "POST", path: "/v1/secret-sets", body: { name: "more", secrets: [] }, person: 200 },
     {
       method: "PUT",
       path: `/v1/secret-sets/${set}/members`,
       body: { kind: "Variable", name: "TOKEN", value: "v" },
       person: 200,
+      detail: /Secret set "crew" is owned by a person\./,
     },
-    { method: "DELETE", path: `/v1/secret-sets/${set}/members/TOKEN`, person: 200 },
+    {
+      method: "DELETE",
+      path: `/v1/secret-sets/${set}/members/TOKEN`,
+      person: 200,
+      detail: /Secret set "crew" is owned by a person\./,
+    },
     { method: "PATCH", path: `/v1/secret-sets/${set}`, body: { name: "crew-2" }, person: 200 },
     { method: "PUT", path: `/v1/secret-sets/${set}`, body: { name: "crew-3", secrets: [] }, person: 200 },
     {
@@ -311,8 +316,15 @@ test("a turn token is refused 403 on every person-only operation over REST, and 
       path: "/v1/personas",
       body: { name: "Crew", harness: "ClaudeCode", secretSetId: keyed, connectorIds: [] },
       person: 200,
+      detail: /Secret set "keyed" is owned by a person\./,
     },
-    { method: "PATCH", path: `/v1/personas/${personaId}`, body: { secretSetId: keyed }, person: 200 },
+    {
+      method: "PATCH",
+      path: `/v1/personas/${personaId}`,
+      body: { secretSetId: keyed },
+      person: 200,
+      detail: /Secret set "keyed" is owned by a person\./,
+    },
     {
       method: "POST",
       path: "/v1/personas/file-uploads",
@@ -345,7 +357,7 @@ test("a turn token is refused 403 on every person-only operation over REST, and 
     assert.equal(refused.status, 403, `${row.method} ${path} answered a turn ${refused.status}`);
     const problem = ProblemSchema.parse(await refused.json());
     assert.equal(problem.code, "Forbidden");
-    assert.match(problem.detail, REFUSED, `${row.method} ${path}`);
+    assert.match(problem.detail, row.detail ?? REFUSED, `${row.method} ${path}`);
     const person = await world.fetch(world.owner, row.method, path, body);
     assert.equal(person.status, row.person, `${row.method} ${path} answered a person ${await person.text()}`);
   }
@@ -462,14 +474,14 @@ test("a turn can replace persona files and gets 403 if it changes the secret set
   assert.ok(stored?.source === "Inline");
   assert.deepEqual([stored.path, stored.content], [file.path, file.content]);
 
-  for (const [answered, body] of [
-    [await patch({ secretSetId: otherSet }), "PATCH secretSetId"],
-    [await patch({ connectorIds: [connectorId] }), "PATCH connectorIds"],
-    [await put({ secretSetId: otherSet }), "PUT secretSetId"],
-    [await put({ connectorIds: [connectorId] }), "PUT connectorIds"],
+  for (const [answered, detail, body] of [
+    [await patch({ secretSetId: otherSet }), /Secret set "other" is owned by a person\./, "PATCH secretSetId"],
+    [await patch({ connectorIds: [connectorId] }), /only a person chooses which connectors/, "PATCH connectorIds"],
+    [await put({ secretSetId: otherSet }), /Secret set "other" is owned by a person\./, "PUT secretSetId"],
+    [await put({ connectorIds: [connectorId] }), /only a person chooses which connectors/, "PUT connectorIds"],
   ] as const) {
     assert.equal(answered.status, 403, body);
-    assert.match(ProblemSchema.parse(await answered.json()).detail, /only a person chooses which secrets/, body);
+    assert.match(ProblemSchema.parse(await answered.json()).detail, detail, body);
   }
   const cleared = await put({ files: [] });
   assert.equal(cleared.status, 200, await cleared.clone().text());

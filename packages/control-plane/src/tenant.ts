@@ -119,6 +119,7 @@ import { webhookSenderName } from "./webhook-sender.ts";
 export type PersonaWrite = TenantInput<"createPersona">["persona"];
 export type PersonaChange = TenantInput<"updatePersona">["persona"];
 type PersonaWriteRefusal = Extract<NonNullable<TenantResult<"createPersona">["written"]>, { reason: string }>;
+type RequestCaller = TenantInput<"createSecretSet">["caller"];
 export type SecretSet = z.infer<typeof SecretSetSchema>;
 export type SecretSetWrite = z.infer<typeof SecretSetCreateSchema>;
 export type SecretSetChange = z.infer<typeof SecretSetUpdateSchema>;
@@ -146,17 +147,9 @@ export type SecretSetUpdated =
   | { kind: "NoStoredValue"; name: string; source: string }
   | { kind: "UncheckedToken"; source: string };
 
-export type SecretMemberSet =
-  | { kind: "Set"; secretSet: SecretSet }
-  | { kind: "SetNotFound" }
-  | { kind: "Conflict"; constraint: string }
-  | UnreadableSecretSet;
+export type SecretMemberSet = TenantResult<"setSecretMember">["set"];
 
-export type SecretMemberRemoved =
-  | { kind: "Removed"; secretSet: SecretSet }
-  | { kind: "SetNotFound" }
-  | { kind: "MemberNotFound" }
-  | UnreadableSecretSet;
+export type SecretMemberRemoved = TenantResult<"removeSecretMember">["removed"];
 
 export type PersonaDeleted =
   | { kind: "Deleted" }
@@ -812,12 +805,14 @@ export class Tenant extends TenantArbiters {
     getPersona: ({ tenantId, personaId }) => ({ persona: this.getPersona(tenantId, personaId) }),
     readPersonaSecretKeys: (input) => ({ read: this.#readPersonaSecretKeys(input) }),
     readSecretSetKeys: ({ secretSetIds }) => ({ read: this.#readSecretSetKeys(secretSetIds) }),
-    createPersona: ({ tenantId, persona, now }) => ({ written: this.createPersona(tenantId, persona, now) }),
-    updatePersona: ({ tenantId, personaId, persona, role, now }) => ({
-      written: this.patchPersona(tenantId, personaId, persona, role, now),
+    createPersona: ({ tenantId, caller, persona, now }) => ({
+      written: this.createPersona(tenantId, caller, persona, now),
     }),
-    patchPersona: ({ tenantId, personaId, patch, role, now }) => ({
-      written: this.patchPersona(tenantId, personaId, patch, role, now),
+    updatePersona: ({ tenantId, caller, personaId, persona, role, now }) => ({
+      written: this.patchPersona(tenantId, caller, personaId, persona, role, now),
+    }),
+    patchPersona: ({ tenantId, caller, personaId, patch, role, now }) => ({
+      written: this.patchPersona(tenantId, caller, personaId, patch, role, now),
     }),
     patchPersonaFiles: ({ tenantId, personaId, expectedFiles, files, now }) => ({
       written: this.patchPersonaFiles(tenantId, personaId, expectedFiles, files, now),
@@ -839,8 +834,8 @@ export class Tenant extends TenantArbiters {
     supervisorUpdates: ({ hostIds }) => ({ byHost: this.supervisorUpdates(hostIds) }),
     listSecretSets: (input, version) => ({ read: this.listSecretSets(input, version < ListProtocol.Version) }),
     getSecretSet: ({ tenantId, secretSetId }) => ({ read: this.getSecretSet(tenantId, secretSetId) }),
-    createSecretSet: async ({ tenantId, secretSet, githubUser, now }) => ({
-      written: await this.createSecretSet(tenantId, secretSet, githubUser, now),
+    createSecretSet: async ({ tenantId, caller, secretSet, githubUser, now }) => ({
+      written: await this.createSecretSet(tenantId, caller, secretSet, githubUser, now),
     }),
     updateSecretSet: async ({ tenantId, secretSetId, change, githubUser, now }) => ({
       updated: await this.updateSecretSet(tenantId, secretSetId, change, githubUser, now),
@@ -848,11 +843,11 @@ export class Tenant extends TenantArbiters {
     patchSecretSet: async ({ tenantId, secretSetId, patch, githubUser, now }) => ({
       patched: await this.patchSecretSet(tenantId, secretSetId, patch, githubUser, now),
     }),
-    setSecretMember: async ({ tenantId, secretSetId, member, githubUser, now }) => ({
-      set: await this.setSecretMember(tenantId, secretSetId, member, githubUser, now),
+    setSecretMember: async ({ tenantId, caller, secretSetId, member, githubUser, now }) => ({
+      set: await this.setSecretMember(tenantId, caller, secretSetId, member, githubUser, now),
     }),
-    removeSecretMember: ({ tenantId, secretSetId, name, now }) => ({
-      removed: this.removeSecretMember(tenantId, secretSetId, name, now),
+    removeSecretMember: ({ tenantId, caller, secretSetId, name, now }) => ({
+      removed: this.removeSecretMember(tenantId, caller, secretSetId, name, now),
     }),
     deleteSecretSet: ({ secretSetId }) => ({ deleted: this.deleteSecretSet(secretSetId) }),
     applyConfig: async ({ tenantId, writes, now }) => ({ applied: await this.applyConfig(tenantId, writes, now) }),
@@ -1387,14 +1382,81 @@ export class Tenant extends TenantArbiters {
     if (patch.maxIdleSeconds !== undefined) this.writeMaxIdle(personaId, patch.maxIdleSeconds);
   }
 
+  private turnNotRunningRefusal(caller: Extract<RequestCaller, { kind: "Turn" }>): string | null {
+    const { turns } = tenantSchema;
+    const turn = durableDb(this.ctx.storage, tenantSchema)
+      .select({ sessionId: turns.sessionId, state: turns.state })
+      .from(turns)
+      .where(eq(turns.turnId, caller.turnId))
+      .get();
+    if (turn?.state === "Running" && turn.sessionId === caller.sessionId) return null;
+    return `Turn ${caller.turnId} is no longer running.`;
+  }
+
+  private secretSetOwnerRefusal(
+    caller: Extract<RequestCaller, { kind: "Turn" }>,
+    secretSetId: string,
+    name: string,
+  ): string | null {
+    const { secretSetOrigins } = tenantSchema;
+    const origin = durableDb(this.ctx.storage, tenantSchema)
+      .select({ originSessionId: secretSetOrigins.originSessionId })
+      .from(secretSetOrigins)
+      .where(eq(secretSetOrigins.secretSetId, secretSetId))
+      .get();
+    if (origin === undefined) return `Secret set "${name}" is owned by a person.`;
+    if (origin.originSessionId !== caller.sessionId) {
+      return `Secret set "${name}" is owned by session ${origin.originSessionId}.`;
+    }
+    return null;
+  }
+
+  private secretSetWriteRefusal(
+    caller: RequestCaller,
+    secretSetId: string,
+  ): { kind: "SetNotFound" } | { kind: "Forbidden"; detail: string } | null {
+    if (caller.kind === "Turn") {
+      const ended = this.turnNotRunningRefusal(caller);
+      if (ended !== null) return { kind: "Forbidden", detail: ended };
+    }
+    const { secretSets } = tenantSchema;
+    const set = durableDb(this.ctx.storage, tenantSchema)
+      .select({ name: secretSets.name })
+      .from(secretSets)
+      .where(eq(secretSets.secretSetId, secretSetId))
+      .get();
+    if (set === undefined) return { kind: "SetNotFound" };
+    if (caller.kind !== "Turn") return null;
+    const detail = this.secretSetOwnerRefusal(caller, secretSetId, set.name);
+    return detail === null ? null : { kind: "Forbidden", detail };
+  }
+
+  private attachRefusal(
+    caller: RequestCaller,
+    addedIds: readonly string[],
+  ): (PersonaWriteRefusal & { reason: "Forbidden" }) | null {
+    if (caller.kind !== "Turn") return null;
+    const ended = this.turnNotRunningRefusal(caller);
+    if (ended !== null) return { ok: false, reason: "Forbidden", detail: ended };
+    if (addedIds.length === 0) return null;
+    for (const set of this.namedSets(addedIds)) {
+      const detail = this.secretSetOwnerRefusal(caller, set.secretSetId, set.name);
+      if (detail !== null) return { ok: false, reason: "Forbidden", detail };
+    }
+    return null;
+  }
+
   protected createPersona(
     tenantId: string,
+    caller: RequestCaller,
     persona: PersonaWrite,
     now: number,
   ): TenantResult<"createPersona">["written"] {
     const personaId = newId();
     const written = uniquely(() =>
       this.ctx.storage.transactionSync(() => {
+        const forbidden = this.attachRefusal(caller, persona.secretSetIds);
+        if (forbidden !== null) return forbidden;
         const union = this.secretUnion(this.namedSets(persona.secretSetIds));
         if (union.kind !== "Resolved") return { ok: false as const, reason: union.reason, detail: union.detail };
         this.insertPersona(tenantId, personaId, persona, now);
@@ -1408,6 +1470,7 @@ export class Tenant extends TenantArbiters {
 
   protected patchPersona(
     tenantId: string,
+    caller: RequestCaller,
     personaId: string,
     patch: PersonaPatch,
     role: TenantInput<"patchPersona">["role"],
@@ -1423,6 +1486,9 @@ export class Tenant extends TenantArbiters {
         }
         const ids = secretSetIdsOf(current.secretSetIds, patch);
         if (ids === "SecretSetIdsRequired") return this.legacySetRefusal(current);
+        const added = ids.filter((id) => !current.secretSetIds.includes(id));
+        const forbidden = this.attachRefusal(caller, added);
+        if (forbidden !== null) return forbidden;
         const union = this.secretUnion(this.namedSets(ids));
         if (union.kind !== "Resolved") return { ok: false as const, reason: union.reason, detail: union.detail };
         this.editPersona(current, patch, ids, now);
@@ -1625,6 +1691,7 @@ export class Tenant extends TenantArbiters {
 
   protected async createSecretSet(
     tenantId: string,
+    caller: RequestCaller,
     secretSet: SecretSetWrite,
     githubUser: GitHubUser | null,
     now: number,
@@ -1640,6 +1707,12 @@ export class Tenant extends TenantArbiters {
           now,
           now,
         );
+        if (caller.kind === "Turn") {
+          durableDb(this.ctx.storage, tenantSchema)
+            .insert(tenantSchema.secretSetOrigins)
+            .values({ secretSetId, originSessionId: caller.sessionId, originTurnId: caller.turnId })
+            .run();
+        }
         this.writeSecrets(secretSetId, sealed, githubUser, now, 0);
       }),
     );
@@ -1741,41 +1814,56 @@ export class Tenant extends TenantArbiters {
 
   protected async setSecretMember(
     tenantId: string,
+    caller: RequestCaller,
     secretSetId: string,
     member: SecretMember,
     githubUser: GitHubUser | null,
     now: number,
   ): Promise<SecretMemberSet> {
-    if (!this.hasSecretSet(secretSetId)) return { kind: "SetNotFound" };
+    const precheck = this.secretSetWriteRefusal(caller, secretSetId);
+    if (precheck !== null) return precheck;
     const sealed = await this.sealMembers(secretSetId, [member]);
     const written = uniquely(() =>
       this.ctx.storage.transactionSync(() => {
+        const refused = this.secretSetWriteRefusal(caller, secretSetId);
+        if (refused !== null) return refused;
         const sql = this.ctx.storage.sql;
         sql.exec("DELETE FROM secret_values WHERE secret_set_id = ? AND name = ?", secretSetId, member.name);
         const revision = this.nextRevision(secretSetId, now);
         for (const each of sealed) this.writeMember(secretSetId, each, now, revision);
         if (member.name === REPOSITORY_TOKEN) this.writeGitHubUser(secretSetId, githubUser, now);
+        return null;
       }),
     );
     if (!written.ok) return { kind: "Conflict", constraint: written.constraint };
+    if (written.value !== null) return written.value;
     const read = this.getSecretSet(tenantId, secretSetId);
     if (read.kind === "Found") return { kind: "Set", secretSet: read.secretSet };
     return read.kind === "NotFound" ? { kind: "SetNotFound" } : read;
   }
 
-  protected removeSecretMember(tenantId: string, secretSetId: string, name: string, now: number): SecretMemberRemoved {
+  protected removeSecretMember(
+    tenantId: string,
+    caller: RequestCaller,
+    secretSetId: string,
+    name: string,
+    now: number,
+  ): SecretMemberRemoved {
     const sql = this.ctx.storage.sql;
-    const removed = this.ctx.storage.transactionSync(() => {
+    const outcome = this.ctx.storage.transactionSync(() => {
+      const refused = this.secretSetWriteRefusal(caller, secretSetId);
+      if (refused !== null) return refused;
       const deleted = sql.exec("DELETE FROM secret_values WHERE secret_set_id = ? AND name = ?", secretSetId, name);
-      if (deleted.rowsWritten === 0) return false;
+      if (deleted.rowsWritten === 0) return { kind: "Done" as const, removed: false };
       if (name === REPOSITORY_TOKEN) this.writeGitHubUser(secretSetId, null, now);
       this.nextRevision(secretSetId, now);
-      return true;
+      return { kind: "Done" as const, removed: true };
     });
+    if (outcome.kind !== "Done") return outcome;
     const read = this.getSecretSet(tenantId, secretSetId);
     if (read.kind === "NotFound") return { kind: "SetNotFound" };
     if (read.kind === "Unreadable") return read;
-    return removed ? { kind: "Removed", secretSet: read.secretSet } : { kind: "MemberNotFound" };
+    return outcome.removed ? { kind: "Removed", secretSet: read.secretSet } : { kind: "MemberNotFound" };
   }
 
   protected deleteSecretSet(secretSetId: string): SecretSetDeleted {
