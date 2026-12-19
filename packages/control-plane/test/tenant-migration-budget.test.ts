@@ -1,0 +1,50 @@
+import assert from "node:assert/strict";
+import { register } from "node:module";
+import { threadCpuUsage } from "node:process";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+
+const MIGRATION_CPU_BUDGET_MS = 60;
+
+register("./scenarios/harness/hooks.mjs", import.meta.url);
+
+test(`each tenant migration stays within ${MIGRATION_CPU_BUDGET_MS} ms of CPU time as tenant history grows`, async (t) => {
+  const { TENANT_MIGRATIONS } = await import("../src/tenant-migrations.ts");
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+
+  for (const { name, sql } of TENANT_MIGRATIONS) {
+    const start = threadCpuUsage();
+    db.exec(sql);
+    const { user, system } = threadCpuUsage(start);
+    const elapsedMs = (user + system) / 1000;
+    assert.ok(
+      elapsedMs <= MIGRATION_CPU_BUDGET_MS,
+      `${name} used ${elapsedMs.toFixed(2)} ms of CPU time (budget ${MIGRATION_CPU_BUDGET_MS} ms)`,
+    );
+
+    if (name === "0001_tenant") {
+      db.exec(`INSERT INTO personas (persona_id, tenant_id, name, instructions, settings, mcp_servers, created_at, updated_at)
+        VALUES ('persona', 'tenant', 'Builder', 'Build the change', '{}', '{}', 1, 1)`);
+    }
+    if (name === "0004_sessions") {
+      db.exec(`WITH RECURSIVE history(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM history WHERE n < 1000)
+        INSERT INTO sessions (session_id, principal_id, host_id, box_id, secret_set_id, persona_id, repository, harness, harness_version, model, state, last_line_seq, endpoint, created_at, updated_at)
+        SELECT 'session-' || n, 'principal', 'host', 'box-' || n, 'secret-set', 'persona', 'https://example.test/team/app',
+          'ClaudeCode', '2.1.4', 'model', CASE WHEN n <= 100 THEN 'Idle' ELSE 'Archived' END, 10, '', n, n
+        FROM history;
+
+        WITH RECURSIVE history(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM history WHERE n < 5)
+        INSERT INTO turns (turn_id, session_id, box_id, prompt, state, line_count, created_at, updated_at)
+        SELECT session_id || '-turn-' || n, session_id, box_id, 'Build the change', 'Completed', 2, created_at, updated_at
+        FROM sessions CROSS JOIN history;`);
+    }
+    if (name === "0069_events") {
+      db.exec(`INSERT INTO events (payload, created_at)
+        SELECT json_object('event', 'TurnCompleted', 'turnId', turn_id, 'sessionId', session_id), updated_at FROM turns;
+
+        INSERT INTO event_sessions (event_id, session_id)
+        SELECT event_id, json_extract(payload, '$.sessionId') FROM events;`);
+    }
+  }
+});
