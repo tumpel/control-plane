@@ -4,6 +4,7 @@ import { durableDb } from "./db/client.ts";
 import {
   hostDrains,
   pushDeliveries,
+  pushEventDeliveries,
   rateLimitWakeRetries,
   rateLimitWakes,
   snapshotDeletions,
@@ -63,12 +64,19 @@ export const armTenantAlarm = async (
     .limit(1)
     .get();
   const push = db
+    .select({ dueAt: pushEventDeliveries.dueAt })
+    .from(pushEventDeliveries)
+    .orderBy(pushEventDeliveries.dueAt)
+    .limit(1)
+    .get();
+  const legacyPush = db
     .select({ dueAt: pushDeliveries.dueAt })
     .from(pushDeliveries)
     .orderBy(pushDeliveries.dueAt)
     .limit(1)
     .get();
-  const pushDue = pushRecoveryAt ?? push?.dueAt ?? Number.POSITIVE_INFINITY;
+  const pushDue =
+    pushRecoveryAt ?? Math.min(push?.dueAt ?? Number.POSITIVE_INFINITY, legacyPush?.dueAt ?? Number.POSITIVE_INFINITY);
   const expiryAt = sql<number>`${sql.raw(epochMillis(subscriptions.expiresAt.name))}`;
   const expiry = db
     .select({ expiryAt })
