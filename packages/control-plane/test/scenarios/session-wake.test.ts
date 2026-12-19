@@ -517,11 +517,11 @@ test("a cold send paused at its host lookup while a delete finishes is refused w
     const listsHosts = query.includes('from "hosts" left join "host_guest_protocols"');
     if (listsHosts) lookups += 1;
     if (!listsHosts || lookups !== 2) return statement;
-    const run = statement.run.bind(statement);
-    t.mock.method(statement, "run", async () => {
+    const raw = statement.raw.bind(statement);
+    t.mock.method(statement, "raw", async () => {
       reached.resolve();
       await release.promise;
-      return run();
+      return raw();
     });
     return statement;
   });
