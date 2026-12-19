@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { after, before, test } from "node:test";
+import { SecretSetPageSchema } from "@tumpel/list-schemas";
 import {
   ArbiterSchema,
   ConfigPlanSchema,
@@ -214,7 +215,7 @@ test("tumpel config apply makes the tenant match the file, and a second plan is 
   const described = edited.map((change) => change.description).join("\n");
   assert.match(described, /files: write \.claude\/CLAUDE\.md \(\d+ bytes, sha256 [0-9a-f]{64}\)$/m);
   assert.doesNotMatch(described, /settings\.json/);
-  const sets = SecretSetSchema.array().parse(await getJson("/v1/secret-sets"));
+  const sets = SecretSetPageSchema.parse(await getJson("/v1/secret-sets")).items;
   assert.deepEqual(
     sets.map((set) => [set.name, set.keys.map((key) => [key.kind, key.name])]),
     [["prod", [["ApiKey", "ANTHROPIC_API_KEY"]]]],
@@ -266,9 +267,7 @@ test("a persona created while an apply waits on the tenant breaks the apply's wr
   t.after(() => {
     Tenant.prototype.applyConfig = inherited;
   });
-  const [prod] = SecretSetSchema.array()
-    .parse(await getJson("/v1/secret-sets"))
-    .filter((set) => set.name === "prod");
+  const [prod] = SecretSetPageSchema.parse(await getJson("/v1/secret-sets")).items.filter((set) => set.name === "prod");
   assert.ok(prod);
   const local = { "reviewer/CLAUDE.md": REVIEWER_MEMORY, "reviewer/settings.json": REVIEWER_SETTINGS };
   const applying = request(`${world.origin}/v1/tenant-config/apply`, {
@@ -330,7 +329,7 @@ test("a taken name, a repeated member, two credentials for one provider and dele
   const doubled = await world.postJson("/v1/secret-sets", { name: "doubled", secrets: [key, token] }, bearer);
   assert.equal(doubled.status, 409);
   assert.equal(ProblemSchema.parse(await doubled.json()).title, "Two credentials for one provider");
-  const sets = SecretSetSchema.array().parse(await getJson("/v1/secret-sets"));
+  const sets = SecretSetPageSchema.parse(await getJson("/v1/secret-sets")).items;
   assert.ok(!sets.some((set) => set.name === "repeated" || set.name === "doubled"));
 
   const persona = { name: "Twin", harness: "ClaudeCode", secretSetId, connectorIds: [], files: [] };
@@ -353,7 +352,7 @@ test("a taken name, a repeated member, two credentials for one provider and dele
 });
 
 test("a persona file at a path its harness does not read is refused, a stored file must be in the store, and a read returns every file's bytes", async () => {
-  const [set] = SecretSetSchema.array().parse(await getJson("/v1/secret-sets"));
+  const [set] = SecretSetPageSchema.parse(await getJson("/v1/secret-sets")).items;
   assert.ok(set);
   const content = Buffer.from("{}").toString("base64");
   const base = { name: "Files", harness: "ClaudeCode", secretSetId: set.secretSetId, connectorIds: [] };
@@ -408,7 +407,7 @@ test("a persona file at a path its harness does not read is refused, a stored fi
 });
 
 test("tumpel persona get output without its server fields creates a copy with the same files, and persona list returns every file's bytes", async () => {
-  const [set] = SecretSetSchema.array().parse(await getJson("/v1/secret-sets"));
+  const [set] = SecretSetPageSchema.parse(await getJson("/v1/secret-sets")).items;
   assert.ok(set);
   const large = Buffer.alloc(PersonaFileLimit.InlineFileBytes + 1, "l");
   const largeDigest = sha256(large);
@@ -540,7 +539,7 @@ test("config applies several sets and a legacy file cannot collapse the list", a
   assert.deepEqual(await plan(config, local), []);
   const [stored] = PersonaSchema.array().parse(await getJson("/v1/personas"));
   assert.ok(stored);
-  const sets = SecretSetSchema.array().parse(await getJson("/v1/secret-sets"));
+  const sets = SecretSetPageSchema.parse(await getJson("/v1/secret-sets")).items;
   assert.deepEqual(
     stored.secretSetIds,
     ["extras", "prod"].map((name) => sets.find((set) => set.name === name)?.secretSetId),
@@ -599,7 +598,7 @@ test("config apply creates an arbiter on a set the same apply creates, then dele
     ["Create", "Arbiter", "judge"],
   ]);
   assert.deepEqual(await plan(judged, local), []);
-  const sets = SecretSetSchema.array().parse(await getJson("/v1/secret-sets"));
+  const sets = SecretSetPageSchema.parse(await getJson("/v1/secret-sets")).items;
   const [arbiter] = ArbiterSchema.array().parse(await getJson("/v1/arbiters"));
   assert.equal(arbiter?.secretSetId, sets.find((set) => set.name === "judges")?.secretSetId);
 
@@ -612,7 +611,7 @@ test("config apply creates an arbiter on a set the same apply creates, then dele
 
 test("config apply creates a crew with the persona it names in one apply, and deletes both together", async () => {
   const local = { "reviewer/CLAUDE.md": REVIEWER_MEMORY, "reviewer/settings.json": REVIEWER_SETTINGS };
-  const [prod] = SecretSetSchema.array().parse(await getJson("/v1/secret-sets"));
+  const [prod] = SecretSetPageSchema.parse(await getJson("/v1/secret-sets")).items;
   assert.ok(prod);
   const made = await send("POST", "/v1/arbiters", {
     name: "judge",

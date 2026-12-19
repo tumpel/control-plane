@@ -1,4 +1,5 @@
 import { HostPatchSchema } from "@tumpel/host-schemas";
+import { SecretSetPageSchema } from "@tumpel/list-schemas";
 import {
   alreadyApprovedPage,
   type ConsentClient,
@@ -232,6 +233,7 @@ import {
   type UnreadableSecretSet,
   unreadableSecretSet,
 } from "./secret-members.ts";
+import { SecretSetQuery } from "./secret-set-list.ts";
 import { deleteSnapshots, type SnapshotDeletionMessage } from "./session-archive.ts";
 import { handleSessions, secretUnionConflict } from "./sessions";
 import { settingsOf } from "./settings";
@@ -1009,12 +1011,29 @@ const handlePersonaFileUpload = async (request: Request, _url: URL, env: Env): P
   );
 };
 
-const handleSecretSetsList = async (request: Request, _url: URL, env: Env): Promise<Response> => {
+const handleSecretSetsList = async (request: Request, url: URL, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
-  const { read } = await tenantApi(env.TENANT, caller.tenantId).call("listSecretSets", { tenantId: caller.tenantId });
+  const query = Object.fromEntries(url.searchParams);
+  const limit = query.limit;
+  const parsed = SecretSetQuery.safeParse({
+    ...query,
+    limit: limit !== undefined && /^\d+$/.test(limit) ? Number(limit) : limit,
+  });
+  if (!parsed.success) {
+    return problem(400, {
+      code: "InvalidRequest",
+      title: "Invalid secret set list query",
+      detail: issues(parsed.error),
+      fix: "Check search, order and limit, and use the previous page's cursor as after",
+    });
+  }
+  const { read } = await tenantApi(env.TENANT, caller.tenantId).call("listSecretSets", {
+    tenantId: caller.tenantId,
+    ...parsed.data,
+  });
   if (read.kind === "Unreadable") return unreadable("secretSets.list", read);
-  return json(SecretSetSchema.array().parse(read.secretSets));
+  return json(SecretSetPageSchema.parse({ items: read.secretSets, nextCursor: read.nextCursor }));
 };
 
 const handleSecretSetCreate = async (request: Request, _url: URL, env: Env): Promise<Response> => {

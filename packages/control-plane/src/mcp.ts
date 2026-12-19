@@ -1,4 +1,5 @@
 import { HostPatchSchema } from "@tumpel/host-schemas";
+import { SecretSetListQuerySchema } from "@tumpel/list-schemas";
 import {
   ApiKeyMemberSchema,
   ApiKeyUpdateSchema,
@@ -848,8 +849,8 @@ export const TOOLS: ToolDefinition[] = [
     "tumpel_secret_set_list",
     "GET",
     "/v1/secret-sets",
-    NO_ARGUMENTS,
-    "List the tenant's secret sets with their member names and kinds; values are write-only and never returned.",
+    SecretSetListQuerySchema.strict(),
+    "List secret sets with member names and kinds. Search by set or member name, ignoring case. The default order is CreatedDescending. Pass nextCursor as after to read the next page, keeping the same search and order. The page returns items and nextCursor. A null cursor marks the last page.",
   ),
   rest(
     "tumpel_secret_set_get",
