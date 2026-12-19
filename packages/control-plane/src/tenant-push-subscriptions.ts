@@ -82,7 +82,9 @@ const {
   sessions,
 } = tenantSchema;
 type TenantDb = DurableDb<typeof tenantSchema>;
-const retiredAt = sqlExpression<number | null>`coalesce(${pushSubscriptionRetirements.retiredAt}, ${pushSubscriptions.disabledAt})`;
+const retiredAt = sqlExpression<
+  number | null
+>`coalesce(${pushSubscriptionRetirements.retiredAt}, ${pushSubscriptions.disabledAt})`;
 
 const authContext = (pushSubscriptionId: string): string => `push-subscription/${pushSubscriptionId}/auth`;
 

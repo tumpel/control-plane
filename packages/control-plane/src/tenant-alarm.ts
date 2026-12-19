@@ -76,8 +76,7 @@ export const armTenantAlarm = async (
     .limit(1)
     .get();
   const pushDue =
-    pushRecoveryAt ??
-    Math.min(push?.dueAt ?? Number.POSITIVE_INFINITY, legacyPush?.dueAt ?? Number.POSITIVE_INFINITY);
+    pushRecoveryAt ?? Math.min(push?.dueAt ?? Number.POSITIVE_INFINITY, legacyPush?.dueAt ?? Number.POSITIVE_INFINITY);
   const expiryAt = sql<number>`${sql.raw(epochMillis(subscriptions.expiresAt.name))}`;
   const expiry = db
     .select({ expiryAt })

@@ -262,9 +262,7 @@ test("retries and retirements stored before the fan-out tables still hold after 
     FROM push_event_deliveries d JOIN push_events e ON e.event_id = d.event_id`,
   );
   sql.exec("DELETE FROM push_events");
-  const legacy = sql
-    .exec<{ attempts: number; due_at: number }>("SELECT attempts, due_at FROM push_deliveries")
-    .one();
+  const legacy = sql.exec<{ attempts: number; due_at: number }>("SELECT attempts, due_at FROM push_deliveries").one();
   assert.equal(legacy.attempts, 1);
 
   const retired = await pushes.device("retired");

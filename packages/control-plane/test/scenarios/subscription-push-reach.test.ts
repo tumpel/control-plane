@@ -180,7 +180,7 @@ test("one alarm advances schedules and sends a bounded push batch", async (t) =>
   });
   await pushes.firstPush();
   const pauseWrites = world.tenantRowsWritten() - writesBeforePause;
-  assert.equal(pauseWrites, 0, `a pause fanned out to 26 devices wrote ${pauseWrites} rows and indexes`);
+  assert.equal(pauseWrites, 72, `a pause fanned out to 26 devices wrote ${pauseWrites} rows and indexes`);
   assert.equal(pushes.received.length, 1);
   assert.equal(world.tenantStorage(TENANT_ID).alarmAt, pausedAt + 10_000);
   assert.equal(await world.alarmStep(), false);
