@@ -154,6 +154,11 @@ export interface AnalyticsTable {
 
 const slotBlobs = Array.from({ length: DIMENSION_SLOTS }, (_, slot) => `blob${FIRST_SLOT_BLOB + slot}`);
 
+// The deduplicating subquery names its aggregates apart from the columns they read: Analytics Engine runs on
+// ClickHouse, which substitutes an alias for every same-named column at its level and refuses the expanded query.
+const stamped = (column: string): string => `stamped_${column}`;
+const STAMPED_INTERVAL = "stamped_interval";
+
 const whereOf = (
   table: AnalyticsTable,
   metric: string | undefined,
@@ -183,7 +188,8 @@ const whereOf = (
 
 const groupExpression = (dimension: string): string =>
   slotBlobs.reduceRight(
-    (otherwise, blob) => `if(startsWith(${blob}, ${quoted(`${dimension}=`)}), ${blob}, ${otherwise})`,
+    (otherwise, blob) =>
+      `if(startsWith(${stamped(blob)}, ${quoted(`${dimension}=`)}), ${stamped(blob)}, ${otherwise})`,
     "''",
   );
 
@@ -221,8 +227,8 @@ const dedupedFrom = (
 ): string => {
   const where = whereOf(table, metric, from, to, filter, turns);
   const dataset = sqlName(table.dataset);
-  const stampedColumns = `if(blob3 = '', sum(_sample_interval), argMax(_sample_interval, ${stampedOf})) AS _sample_interval, argMax(blob2, ${stampedOf}) AS blob2, ${slotBlobs
-    .map((blob) => `argMax(${blob}, ${stampedOf}) AS ${blob}`)
+  const stampedColumns = `if(blob3 = '', sum(_sample_interval), argMax(_sample_interval, ${stampedOf})) AS ${STAMPED_INTERVAL}, argMax(blob2, ${stampedOf}) AS ${stamped("blob2")}, ${slotBlobs
+    .map((blob) => `argMax(${blob}, ${stampedOf}) AS ${stamped(blob)}`)
     .join(", ")}`;
   return `(${[
     `SELECT blob1, double2, blob3, blob4, double1, double3, double4, ${stampedColumns}`,
@@ -247,7 +253,7 @@ export const planCatalog = (
   const filter = parseFilter(query.filter);
   if (!filter.ok) return filter;
   const { from, to } = window.value;
-  const sql = `SELECT blob1 AS metric, blob2 AS dimensions FROM ${dedupedFrom(table, undefined, from, to, filter.value)} GROUP BY metric, dimensions ORDER BY metric, dimensions LIMIT ${limits.rowsPerQuery + 1}`;
+  const sql = `SELECT blob1 AS metric, ${stamped("blob2")} AS dimensions FROM ${dedupedFrom(table, undefined, from, to, filter.value)} GROUP BY metric, dimensions ORDER BY metric, dimensions LIMIT ${limits.rowsPerQuery + 1}`;
   return { ok: true, value: { window: window.value, filter: filter.value, sql } };
 };
 
@@ -362,8 +368,8 @@ export const planSeriesQuery = (
     ...groupBy.map((dimension, index) => `${groupExpression(dimension)} AS g${index}`),
     "double3 AS side",
     "double4 AS bin",
-    "sum(_sample_interval) AS weight",
-    "sum(double1 * _sample_interval) AS total",
+    `sum(${STAMPED_INTERVAL}) AS weight`,
+    `sum(double1 * ${STAMPED_INTERVAL}) AS total`,
     "min(double1) AS low",
     "max(double1) AS high",
   ].join(", ");
@@ -564,10 +570,10 @@ export const planTurnQuery = (
     ...(after === undefined
       ? []
       : [
-          `(double2 > ${after.at} OR (double2 = ${after.at} AND (blob3 > ${quoted(after.turnId)} OR (blob3 = ${quoted(after.turnId)} AND (double1 > ${after.value} OR (double1 = ${after.value} AND blob2 > ${quotedCursorText(after.dimensions)}))))))`,
+          `(double2 > ${after.at} OR (double2 = ${after.at} AND (blob3 > ${quoted(after.turnId)} OR (blob3 = ${quoted(after.turnId)} AND (double1 > ${after.value} OR (double1 = ${after.value} AND ${stamped("blob2")} > ${quotedCursorText(after.dimensions)}))))))`,
         ]),
   ];
-  const sql = `SELECT double2 AS at, blob3 AS turnId, blob4 AS sessionId, double1 AS value, blob2 AS dimensions FROM ${dedupedFrom(table, metric, from, to, filter.value, true)} WHERE ${conditions.join(" AND ")} ORDER BY at, turnId, value, dimensions LIMIT ${pageSize + 1}`;
+  const sql = `SELECT double2 AS at, blob3 AS turnId, blob4 AS sessionId, double1 AS value, ${stamped("blob2")} AS dimensions FROM ${dedupedFrom(table, metric, from, to, filter.value, true)} WHERE ${conditions.join(" AND ")} ORDER BY at, turnId, value, dimensions LIMIT ${pageSize + 1}`;
   return { ok: true, value: { offset, sql, pageSize } };
 };
 
