@@ -5,7 +5,10 @@ import {
   ClaudeSetupStartSchema,
   ClaudeSetupTokenWriteSchema,
 } from "@tumpel/schemas";
+import { eq } from "drizzle-orm";
 import { SETUP_CREDENTIALS } from "./claude-setup";
+import { tenants } from "./db/central-schema.ts";
+import { centralDb } from "./db/client.ts";
 import { pinnedEntry } from "./harness-catalog";
 import { listHostRecords } from "./hosts";
 import { issues, json, parseBody, problem } from "./http";
@@ -146,8 +149,12 @@ const writeToken = async (request: Request, env: Env, claudeSetupId: string): Pr
   const body = await parseBody(request, ClaudeSetupTokenWriteSchema, "claudeSetupBoxes.writeToken");
   if (!body.ok) return body.response;
   const { tenantId, value, expiresAt } = body.value;
-  const tenant = await env.DB.prepare("SELECT 1 FROM tenants WHERE tenant_id = ?").bind(tenantId).first();
-  if (tenant === null) return boxTokenRefused(`no Claude setup ${claudeSetupId} takes this token`);
+  const tenant = await centralDb(env.DB)
+    .select({ tenantId: tenants.tenantId })
+    .from(tenants)
+    .where(eq(tenants.tenantId, tenantId))
+    .get();
+  if (tenant === undefined) return boxTokenRefused(`no Claude setup ${claudeSetupId} takes this token`);
   const { stored } = await tenantApi(env.TENANT, tenantId).call("writeClaudeSetupToken", {
     tenantId,
     claudeSetupId,

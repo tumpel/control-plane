@@ -12,15 +12,20 @@ import {
   InvitationPathSchema,
   InvitationSchema,
   MemberPathSchema,
+  PrincipalRoleSchema,
   PrincipalSchema,
   WhoamiSchema,
 } from "@tumpel/schemas";
+import { and, eq, exists, gt, ne, notExists, or } from "drizzle-orm";
 import type { z } from "zod";
 import { randomToken, sha256Hex, TOKEN_PATTERN } from "./crypto";
+import { invitations, memberships, principals, tenants } from "./db/central-schema.ts";
+import { centralDb } from "./db/client.ts";
+import { boundValue, singleRow } from "./db/values.ts";
 import type { PersonCheck } from "./github-handlers.ts";
 import { json, parseBody, problem } from "./http";
 import { newId } from "./id.ts";
-import { type Caller, personCaller, type Role, type Whoami, whoamiOf } from "./identity";
+import { type Caller, membershipRole, personCaller, type Role, type Whoami, whoamiOf } from "./identity";
 import type { Env } from "./index";
 import { htmlPage, INVITATION_ACCEPT_PATH } from "./pages";
 
@@ -51,125 +56,116 @@ export const ownerRequired = (caller: Caller, operation: string): Response | nul
       });
 
 export const listMembers = async (db: D1Database, tenantId: string): Promise<Principal[]> => {
-  const rows = await db
-    .prepare(
-      `SELECT m.tenant_id, m.principal_id, p.email, m.role, p.created_at, p.updated_at FROM memberships m
-      JOIN principals p ON p.principal_id = m.principal_id WHERE m.tenant_id = ? ORDER BY m.created_at, m.principal_id`,
-    )
-    .bind(tenantId)
-    .all<{
-      tenant_id: string;
-      principal_id: string;
-      email: string;
-      role: Role;
-      created_at: number;
-      updated_at: number;
-    }>();
-  return rows.results.map((row) =>
-    PrincipalSchema.parse({
-      principalId: row.principal_id,
-      tenantId: row.tenant_id,
-      email: row.email,
-      role: row.role,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    }),
-  );
+  const rows = await centralDb(db)
+    .select({
+      tenantId: memberships.tenantId,
+      principalId: memberships.principalId,
+      email: principals.email,
+      role: memberships.role,
+      createdAt: principals.createdAt,
+      updatedAt: principals.updatedAt,
+    })
+    .from(memberships)
+    .innerJoin(principals, eq(principals.principalId, memberships.principalId))
+    .where(eq(memberships.tenantId, tenantId))
+    .orderBy(memberships.createdAt, memberships.principalId);
+  return PrincipalSchema.array().parse(rows);
 };
 
 export type Removal = "Removed" | "NotFound" | "LastOwner";
 
-export const removeMember = async (db: D1Database, tenantId: string, principalId: string): Promise<Removal> => {
+export const removeMember = async (binding: D1Database, tenantId: string, principalId: string): Promise<Removal> => {
+  const db = centralDb(binding);
+  const anotherOwner = db
+    .select({ principalId: memberships.principalId })
+    .from(memberships)
+    .where(
+      and(eq(memberships.tenantId, tenantId), eq(memberships.role, "Owner"), ne(memberships.principalId, principalId)),
+    );
   const removed = await db
-    .prepare(
-      `DELETE FROM memberships WHERE tenant_id = ? AND principal_id = ?
-        AND (role <> 'Owner' OR (SELECT count(*) FROM memberships WHERE tenant_id = ? AND role = 'Owner') > 1)
-      RETURNING principal_id`,
+    .delete(memberships)
+    .where(
+      and(
+        eq(memberships.tenantId, tenantId),
+        eq(memberships.principalId, principalId),
+        or(ne(memberships.role, "Owner"), exists(anotherOwner)),
+      ),
     )
-    .bind(tenantId, principalId, tenantId)
-    .all();
-  if (removed.results.length === 1) return "Removed";
-  const kept = await db
-    .prepare("SELECT role FROM memberships WHERE tenant_id = ? AND principal_id = ?")
-    .bind(tenantId, principalId)
-    .first<{ role: Role }>();
-  return kept === null ? "NotFound" : "LastOwner";
+    .returning({ principalId: memberships.principalId });
+  if (removed.length === 1) return "Removed";
+  const kept = await membershipRole(db, tenantId, principalId);
+  return kept === undefined ? "NotFound" : "LastOwner";
 };
 
-interface InvitationRow {
-  invitation_id: string;
-  tenant_id: string;
-  principal_id: string;
-  email: string;
-  role: Role;
-  created_at: number;
-  expires_at: number;
-}
+const invitationFields = {
+  invitationId: invitations.invitationId,
+  tenantId: invitations.tenantId,
+  principalId: invitations.principalId,
+  email: invitations.email,
+  role: invitations.role,
+  createdAt: invitations.createdAt,
+  expiresAt: invitations.expiresAt,
+};
 
-const INVITATION_COLUMNS = "invitation_id, tenant_id, principal_id, email, role, created_at, expires_at";
+type InvitationRow = Omit<typeof invitations.$inferSelect, "tokenSha256">;
 
 const toInvitation = (row: InvitationRow): Invitation =>
-  InvitationSchema.parse({
-    invitationId: row.invitation_id,
-    tenantId: row.tenant_id,
-    principalId: row.principal_id,
-    email: row.email,
-    role: row.role,
-    expiresAt: new Date(row.expires_at).toISOString(),
-    createdAt: row.created_at,
-  });
+  InvitationSchema.parse({ ...row, expiresAt: new Date(row.expiresAt).toISOString() });
 
 export const listInvitations = async (db: D1Database, tenantId: string, now: number): Promise<Invitation[]> => {
-  const rows = await db
-    .prepare(
-      `SELECT ${INVITATION_COLUMNS} FROM invitations WHERE tenant_id = ? AND expires_at > ? ORDER BY created_at, invitation_id`,
-    )
-    .bind(tenantId, now)
-    .all<InvitationRow>();
-  return rows.results.map(toInvitation);
+  const rows = await centralDb(db)
+    .select(invitationFields)
+    .from(invitations)
+    .where(and(eq(invitations.tenantId, tenantId), gt(invitations.expiresAt, now)))
+    .orderBy(invitations.createdAt, invitations.invitationId);
+  return rows.map(toInvitation);
 };
 
 export type Invited = { ok: true; invitation: Invitation; token: string } | { ok: false; member: string };
 
 export const createInvitation = async (
-  db: D1Database,
+  binding: D1Database,
   caller: Caller,
   email: string,
   role: Role,
   now: number,
 ): Promise<Invited> => {
+  const db = centralDb(binding);
   const invited = email.toLowerCase();
   const token = randomToken();
-  const row = await db
-    .prepare(
-      `INSERT INTO invitations (token_sha256, ${INVITATION_COLUMNS}) SELECT ?, ?, ?, ?, ?, ?, ?, ?
-      WHERE NOT EXISTS (SELECT 1 FROM memberships m JOIN principals p ON p.principal_id = m.principal_id
-        WHERE m.tenant_id = ? AND p.email = ?)
-      RETURNING ${INVITATION_COLUMNS}`,
+  const alreadyMember = db
+    .select({ principalId: memberships.principalId })
+    .from(memberships)
+    .innerJoin(principals, eq(principals.principalId, memberships.principalId))
+    .where(and(eq(memberships.tenantId, caller.tenantId), eq(principals.email, invited)));
+  const [row] = await db
+    .insert(invitations)
+    .select(
+      db
+        .select({
+          invitationId: boundValue(newId()),
+          tokenSha256: boundValue(await sha256Hex(token)),
+          tenantId: boundValue(caller.tenantId),
+          principalId: boundValue(caller.principalId),
+          email: boundValue(invited),
+          role: boundValue(role),
+          createdAt: boundValue(now),
+          expiresAt: boundValue(now + INVITATION_TTL_MS),
+        })
+        .from(singleRow)
+        .where(notExists(alreadyMember)),
     )
-    .bind(
-      await sha256Hex(token),
-      newId(),
-      caller.tenantId,
-      caller.principalId,
-      invited,
-      role,
-      now,
-      now + INVITATION_TTL_MS,
-      caller.tenantId,
-      invited,
-    )
-    .first<InvitationRow>();
-  if (row === null) return { ok: false, member: invited };
+    .returning(invitationFields);
+  if (row === undefined) return { ok: false, member: invited };
   return { ok: true, invitation: toInvitation(row), token };
 };
 
 export const revokeInvitation = async (db: D1Database, tenantId: string, invitationId: string): Promise<boolean> => {
-  const revoked = await db
-    .prepare("DELETE FROM invitations WHERE tenant_id = ? AND invitation_id = ? RETURNING invitation_id")
-    .bind(tenantId, invitationId)
-    .all();
-  return revoked.results.length === 1;
+  const revoked = await centralDb(db)
+    .delete(invitations)
+    .where(and(eq(invitations.tenantId, tenantId), eq(invitations.invitationId, invitationId)))
+    .returning({ invitationId: invitations.invitationId });
+  return revoked.length === 1;
 };
 
 export type Acceptance =
@@ -180,9 +176,9 @@ export type Acceptance =
 
 export type Preview = { kind: "Open"; tenantName: string; role: Role } | Exclude<Acceptance, { kind: "Accepted" }>;
 
-const judge = (row: { email: string; expires_at: number } | null, email: string, now: number) => {
-  if (row === null) return { kind: "Unknown" } as const;
-  if (row.expires_at <= now) return { kind: "Expired" } as const;
+const judge = (row: { email: string; expiresAt: number } | undefined, email: string, now: number) => {
+  if (row === undefined) return { kind: "Unknown" } as const;
+  if (row.expiresAt <= now) return { kind: "Expired" } as const;
   if (row.email !== email) return { kind: "OtherEmail", email: row.email } as const;
   return null;
 };
@@ -198,68 +194,87 @@ export const previewInvitation = async (
 ): Promise<Preview> => {
   const tokenHash = await tokenHashOf(token);
   if (tokenHash === null) return { kind: "Unknown" };
-  const row = await db
-    .prepare(
-      `SELECT i.email, i.expires_at, i.role, t.name FROM invitations i JOIN tenants t ON t.tenant_id = i.tenant_id
-      WHERE i.token_sha256 = ?`,
-    )
-    .bind(tokenHash)
-    .first<{ email: string; expires_at: number; role: Role; name: string }>();
-  if (row === null) return { kind: "Unknown" };
-  return judge(row, email, now) ?? { kind: "Open", tenantName: row.name, role: row.role };
+  const row = await centralDb(db)
+    .select({ email: invitations.email, expiresAt: invitations.expiresAt, role: invitations.role, name: tenants.name })
+    .from(invitations)
+    .innerJoin(tenants, eq(tenants.tenantId, invitations.tenantId))
+    .where(eq(invitations.tokenSha256, tokenHash))
+    .get();
+  if (row === undefined) return { kind: "Unknown" };
+  return judge(row, email, now) ?? { kind: "Open", tenantName: row.name, role: PrincipalRoleSchema.parse(row.role) };
 };
 
 export const acceptInvitation = async (
-  db: D1Database,
+  binding: D1Database,
   token: string,
   email: string,
   now: number,
 ): Promise<Acceptance> => {
   const tokenHash = await tokenHashOf(token);
   if (tokenHash === null) return { kind: "Unknown" };
-  const open = "i.token_sha256 = ? AND i.email = ? AND i.expires_at > ?";
-  const [, , spent] = await db.batch<{ invitation_id: string; tenant_id: string }>([
+  const db = centralDb(binding);
+  const byHash = eq(invitations.tokenSha256, tokenHash);
+  const open = and(byHash, eq(invitations.email, email), gt(invitations.expiresAt, now));
+  const [, , [invitation]] = await db.batch([
     db
-      .prepare(
-        `INSERT INTO principals (principal_id, email, created_at, updated_at)
-        SELECT ?, i.email, ?, ? FROM invitations i WHERE ${open} ON CONFLICT (email) DO NOTHING`,
+      .insert(principals)
+      .select(
+        db
+          .select({
+            principalId: boundValue(newId()),
+            email: invitations.email,
+            createdAt: boundValue(now),
+            updatedAt: boundValue(now),
+          })
+          .from(invitations)
+          .where(open),
       )
-      .bind(newId(), now, now, tokenHash, email, now),
+      .onConflictDoNothing({ target: principals.email }),
     db
-      .prepare(
-        `INSERT INTO memberships (tenant_id, principal_id, role, created_at)
-        SELECT i.tenant_id, p.principal_id, i.role, ? FROM invitations i JOIN principals p ON p.email = i.email
-        WHERE ${open} ON CONFLICT DO NOTHING`,
+      .insert(memberships)
+      .select(
+        db
+          .select({
+            tenantId: invitations.tenantId,
+            principalId: principals.principalId,
+            role: invitations.role,
+            createdAt: boundValue(now),
+          })
+          .from(invitations)
+          .innerJoin(principals, eq(principals.email, invitations.email))
+          .where(open),
       )
-      .bind(now, tokenHash, email, now),
+      .onConflictDoNothing(),
     db
-      .prepare(
-        "DELETE FROM invitations WHERE token_sha256 = ? AND email = ? AND expires_at > ? RETURNING invitation_id, tenant_id",
-      )
-      .bind(tokenHash, email, now),
+      .delete(invitations)
+      .where(open)
+      .returning({ invitationId: invitations.invitationId, tenantId: invitations.tenantId }),
   ]);
-  const invitation = spent?.results[0];
   if (invitation !== undefined) {
-    const tenantId = invitation.tenant_id;
+    const { tenantId } = invitation;
     const principal = await db
-      .prepare(
-        "SELECT p.principal_id, m.role FROM principals p JOIN memberships m ON m.principal_id = p.principal_id WHERE p.email = ? AND m.tenant_id = ?",
-      )
-      .bind(email, tenantId)
-      .first<{ principal_id: string; role: Role }>();
-    if (principal === null)
-      throw new Error(`accepting invitation ${invitation.invitation_id} left ${email} no membership`);
+      .select({ principalId: principals.principalId, role: memberships.role })
+      .from(principals)
+      .innerJoin(memberships, eq(memberships.principalId, principals.principalId))
+      .where(and(eq(principals.email, email), eq(memberships.tenantId, tenantId)))
+      .get();
+    if (principal === undefined)
+      throw new Error(`accepting invitation ${invitation.invitationId} left ${email} no membership`);
     return {
       kind: "Accepted",
-      whoami: await whoamiOf(db, personCaller(tenantId, principal.principal_id, principal.role)),
+      whoami: await whoamiOf(
+        binding,
+        personCaller(tenantId, principal.principalId, PrincipalRoleSchema.parse(principal.role)),
+      ),
     };
   }
   const row = await db
-    .prepare("SELECT invitation_id, email, expires_at FROM invitations WHERE token_sha256 = ?")
-    .bind(tokenHash)
-    .first<{ invitation_id: string; email: string; expires_at: number }>();
+    .select({ invitationId: invitations.invitationId, email: invitations.email, expiresAt: invitations.expiresAt })
+    .from(invitations)
+    .where(byHash)
+    .get();
   const refused = judge(row, email, now);
-  if (refused === null) throw new Error(`invitation ${row?.invitation_id} is open and was not spent`);
+  if (refused === null) throw new Error(`invitation ${row?.invitationId} is open and was not spent`);
   return refused;
 };
 

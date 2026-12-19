@@ -88,15 +88,38 @@ export class SqlStorage {
   }
 
   exec(query: string, ...params: unknown[]): Cursor {
-    const before = this.changed();
     const several = params.length === 0 && statements(query) > 1;
-    let rows: Row[] = [];
-    if (several) this.db.exec(query);
-    else rows = this.statement(query).all(...params.map(bindable)) as Row[];
+    const { rows, written, changed } = this.measure(query, several, () => {
+      if (several) {
+        this.db.exec(query);
+        return [];
+      }
+      return this.statement(query).all(...params.map(bindable));
+    });
+    return new Cursor(rows, written, changed);
+  }
+
+  raw(query: string, ...params: unknown[]): unknown[][] {
+    const statement = this.statement(query);
+    statement.setReturnArrays(true);
+    try {
+      return this.measure(query, false, () => statement.all(...params.map(bindable)) as unknown as unknown[][]).rows;
+    } finally {
+      statement.setReturnArrays(false);
+    }
+  }
+
+  private measure<Rows>(
+    query: string,
+    several: boolean,
+    read: () => Rows,
+  ): { rows: Rows; written: number; changed: number } {
+    const before = this.changed();
+    const rows = read();
     const changed = this.changed() - before;
     const written = changed === 0 || several ? changed : changed + this.indexWrites(query);
     this.rowsWritten += written;
-    return new Cursor(rows, written, changed);
+    return { rows, written, changed };
   }
 
   private statement(query: string): StatementSync {
@@ -733,7 +756,7 @@ class D1Statement {
   }
 
   async raw(): Promise<unknown[][]> {
-    return (await this.run()).results.map((row) => Object.values(row));
+    return this.sql.raw(this.query, ...this.params);
   }
 }
 
