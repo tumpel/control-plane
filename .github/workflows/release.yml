@@ -1,0 +1,77 @@
+name: release
+
+on:
+  push:
+    tags: ["v[0-9]*"]
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    if: github.event.created && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify commit passed checks on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "Commit $GITHUB_SHA is not on main; tag a commit on main." >&2
+            exit 1
+          fi
+          runs=$(gh run list \
+            --workflow checks.yml \
+            --branch main \
+            --event push \
+            --commit "$GITHUB_SHA" \
+            --limit 100 \
+            --json databaseId,status,conclusion,headSha,headBranch,event)
+          state=$(jq -r --arg sha "$GITHUB_SHA" '
+            map(select(.headSha == $sha and .headBranch == "main" and .event == "push"))
+            | max_by(.databaseId)
+            | if . == null then "missing"
+              elif .status == "completed" and .conclusion == "success" then "ok"
+              else "\(.status)/\(.conclusion | if . == "" or . == null then "pending" else . end)"
+              end
+          ' <<< "$runs")
+          if [[ "$state" != "ok" ]]; then
+            echo "Checks for main@$GITHUB_SHA have not passed ($state); tag only after checks succeed on main." >&2
+            exit 1
+          fi
+      - name: Check release inputs
+        id: inputs
+        run: |
+          previous=$(git describe --always --tags --first-parent --abbrev=0 --match 'v[0-9]*' --exclude "$GITHUB_REF_NAME" HEAD)
+          if [[ "$previous" != v* ]]; then
+            previous=$(git mktree </dev/null)
+          fi
+          changed=$(git diff --name-only "$previous" HEAD -- \
+            package.json package-lock.json .github/workflows/release.yml npm-scripts/release-bundle.mjs \
+            packages/control-plane packages/dashboard-site \
+            ':(exclude,glob)**/*.md' ':(exclude,glob)packages/*/test/**')
+          if [[ -n "$changed" ]]; then
+            echo "bundle=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-node@v4
+        if: steps.inputs.outputs.bundle == 'true'
+        with:
+          node-version: 22
+          cache: npm
+      - if: steps.inputs.outputs.bundle == 'true'
+        run: npm ci
+      - if: steps.inputs.outputs.bundle == 'true'
+        run: npm run release:bundle -- "$RUNNER_TEMP"
+      - name: Publish the bundle and checksum
+        if: steps.inputs.outputs.bundle == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create --verify-tag --generate-notes -- "$GITHUB_REF_NAME" \
+            "$RUNNER_TEMP/control-plane.tgz" "$RUNNER_TEMP/control-plane.tgz.sha256"
