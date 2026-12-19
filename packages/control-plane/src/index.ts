@@ -729,7 +729,7 @@ const personaWriteRefused = (
       written.reason === "SecretSetIdsRequired"
         ? "Send secretSetIds with the persona's whole list"
         : written.reason === "Forbidden"
-          ? "Attach only secret sets your session created, or ask a person to attach this secret set"
+          ? "Change only secret sets your session created, or ask a person to change this persona's secret sets"
           : "Update the persona's secret sets or their members, then try again",
   });
 };
@@ -1065,6 +1065,14 @@ const handleSecretSetCreate = async (request: Request, _url: URL, env: Env): Pro
     githubUser: githubUser.user,
     now: Date.now(),
   });
+  if ("kind" in created) {
+    return problem(403, {
+      code: "Forbidden",
+      title: "Secret set write forbidden",
+      detail: created.detail,
+      fix: "Start a new turn or ask a person to create the secret set",
+    });
+  }
   if (!created.ok) return conflict("secretSets.create", body.value.name, created.constraint);
   return json(SecretSetSchema.parse(created.value));
 };

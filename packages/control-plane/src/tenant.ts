@@ -112,7 +112,7 @@ import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, sealContext, type TurnSend } from "./tenant-sessions";
 import type { Trigger, TriggerRouteDelta } from "./tenant-triggers.ts";
 import { type DueResend, dueResends, pendingResend, retryResend, takeResend } from "./turn-resend.ts";
-import { uniquely, type Written } from "./unique-write.ts";
+import { uniquely } from "./unique-write.ts";
 import { type SavedCounter, UsageMeter } from "./usage-meter.ts";
 import { webhookSenderName } from "./webhook-sender.ts";
 
@@ -1425,7 +1425,11 @@ export class Tenant extends TenantArbiters {
       .from(secretSets)
       .where(eq(secretSets.secretSetId, secretSetId))
       .get();
-    if (set === undefined) return { kind: "SetNotFound" };
+    if (set === undefined) {
+      return caller.kind === "Turn"
+        ? { kind: "Forbidden", detail: `Secret set ${secretSetId} is not owned by session ${caller.sessionId}.` }
+        : { kind: "SetNotFound" };
+    }
     if (caller.kind !== "Turn") return null;
     const detail = this.secretSetOwnerRefusal(caller, secretSetId, set.name);
     return detail === null ? null : { kind: "Forbidden", detail };
@@ -1434,14 +1438,17 @@ export class Tenant extends TenantArbiters {
   private attachRefusal(
     caller: RequestCaller,
     addedIds: readonly string[],
+    removedIds: readonly string[] = [],
   ): (PersonaWriteRefusal & { reason: "Forbidden" }) | null {
     if (caller.kind !== "Turn") return null;
     const ended = this.turnNotRunningRefusal(caller);
     if (ended !== null) return { ok: false, reason: "Forbidden", detail: ended };
-    if (addedIds.length === 0) return null;
-    for (const set of this.namedSets(addedIds)) {
-      const detail = this.secretSetOwnerRefusal(caller, set.secretSetId, set.name);
-      if (detail !== null) return { ok: false, reason: "Forbidden", detail };
+    for (const ids of [addedIds, removedIds]) {
+      if (ids.length === 0) continue;
+      for (const set of this.namedSets(ids)) {
+        const detail = this.secretSetOwnerRefusal(caller, set.secretSetId, set.name);
+        if (detail !== null) return { ok: false, reason: "Forbidden", detail };
+      }
     }
     return null;
   }
@@ -1487,7 +1494,8 @@ export class Tenant extends TenantArbiters {
         const ids = secretSetIdsOf(current.secretSetIds, patch);
         if (ids === "SecretSetIdsRequired") return this.legacySetRefusal(current);
         const added = ids.filter((id) => !current.secretSetIds.includes(id));
-        const forbidden = this.attachRefusal(caller, added);
+        const removed = current.secretSetIds.filter((id) => !ids.includes(id));
+        const forbidden = this.attachRefusal(caller, added, removed);
         if (forbidden !== null) return forbidden;
         const union = this.secretUnion(this.namedSets(ids));
         if (union.kind !== "Resolved") return { ok: false as const, reason: union.reason, detail: union.detail };
@@ -1695,11 +1703,19 @@ export class Tenant extends TenantArbiters {
     secretSet: SecretSetWrite,
     githubUser: GitHubUser | null,
     now: number,
-  ): Promise<Written<SecretSet>> {
+  ): Promise<TenantResult<"createSecretSet">["written"]> {
+    if (caller.kind === "Turn") {
+      const ended = this.turnNotRunningRefusal(caller);
+      if (ended !== null) return { kind: "Forbidden", detail: ended };
+    }
     const secretSetId = newId();
     const sealed = await this.sealMembers(secretSetId, secretSet.secrets);
     const written = uniquely(() =>
       this.ctx.storage.transactionSync(() => {
+        if (caller.kind === "Turn") {
+          const ended = this.turnNotRunningRefusal(caller);
+          if (ended !== null) return { kind: "Forbidden" as const, detail: ended };
+        }
         this.ctx.storage.sql.exec(
           "INSERT INTO secret_sets (secret_set_id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
           secretSetId,
@@ -1714,9 +1730,11 @@ export class Tenant extends TenantArbiters {
             .run();
         }
         this.writeSecrets(secretSetId, sealed, githubUser, now, 0);
+        return null;
       }),
     );
     if (!written.ok) return written;
+    if (written.value !== null) return written.value;
     return { ok: true, value: this.rewrittenSecretSet(tenantId, secretSetId) };
   }
 

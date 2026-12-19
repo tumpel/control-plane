@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { TenantApiProtocol } from "@tumpel/schemas";
+import { TenantApiProtocol as SecretOwnershipProtocol } from "@tumpel/secret-schemas";
 import { serveTenantRequest, type TenantHandlers, TenantSkew, tenantApi, tenantSkewed } from "../src/tenant-api.ts";
 
 const persona = {
@@ -70,16 +71,18 @@ for (const operation of [
   "setSecretMember",
   "removeSecretMember",
 ]) {
-  test(`the tenant durable object refuses ${operation} at the older Tenant API version`, async () => {
-    assert.deepEqual(await serve({ tenantApiVersion: TenantApiProtocol.Version - 1, operation, input: {} }), {
-      response: {
-        refusal: "TenantApiVersionUnsupported",
-        oldestTenantApiVersion: TenantApiProtocol.Version,
-        tenantApiVersion: TenantApiProtocol.Version,
-      },
-      resets: 0,
+  for (const version of [TenantApiProtocol.Version, SecretOwnershipProtocol.Version - 1]) {
+    test(`the tenant durable object refuses ${operation} at Tenant API version ${version}`, async () => {
+      assert.deepEqual(await serve({ tenantApiVersion: version, operation, input: {} }), {
+        response: {
+          refusal: "TenantApiVersionUnsupported",
+          oldestTenantApiVersion: SecretOwnershipProtocol.Version,
+          tenantApiVersion: SecretOwnershipProtocol.Version,
+        },
+        resets: 0,
+      });
     });
-  });
+  }
 }
 
 test("an unknown operation is refused and resets the stale instance", async () => {

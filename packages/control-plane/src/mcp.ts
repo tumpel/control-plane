@@ -457,14 +457,14 @@ export const TOOLS: ToolDefinition[] = [
     "PUT",
     "/v1/personas/{personaId}",
     PersonaPathSchema.extend(PersonaUpdateSchema.shape),
-    "Replace a persona's name, connectors, box size and files. Send secretSetIds to replace its whole list of secret sets. Leave both secret set fields out to keep the list. A turn attaches only secret sets its own session created. Existing sessions keep their connectors. The harness stays fixed. Omitted files are deleted. boxDiskMib takes from 1024 up to 262144. Omitted boxMemoryMib and boxDiskMib default to 2048 and 131072 MiB, and boxRetention defaults to Auto. maxIdleSeconds, a stored setting for the longest a box may stay idle that turns do not apply yet, keeps its value when omitted; send 0 for no maximum. Name an unchanged file as Stored by its digest and sizeBytes.",
+    "Replace a persona's name, connectors, box size and files. Send secretSetIds to replace its whole list of secret sets. Leave both secret set fields out to keep the list. A turn attaches or removes only secret sets its own session created. Existing sessions keep their connectors. The harness stays fixed. Omitted files are deleted. boxDiskMib takes from 1024 up to 262144. Omitted boxMemoryMib and boxDiskMib default to 2048 and 131072 MiB, and boxRetention defaults to Auto. maxIdleSeconds, a stored setting for the longest a box may stay idle that turns do not apply yet, keeps its value when omitted; send 0 for no maximum. Name an unchanged file as Stored by its digest and sizeBytes.",
   ),
   rest(
     "tumpel_persona_patch",
     "PATCH",
     "/v1/personas/{personaId}",
     PersonaPathSchema.extend(PersonaPatchSchema.shape),
-    "Change only the persona fields you send: name, secretSetIds (the whole list), connectorIds (the whole list; [] for none), boxMemoryMib, boxDiskMib (from 1024 up to 262144), boxRetention or maxIdleSeconds (a stored setting for the longest a box may stay idle, not yet applied to turns; 0 for no maximum). Every field you leave out and every file stay as they are. For a persona with several sets, send secretSetIds when changing the list. A turn attaches only secret sets its own session created. Its harness is fixed at create. tumpel_persona_patch_file changes one file.",
+    "Change only the persona fields you send: name, secretSetIds (the whole list), connectorIds (the whole list; [] for none), boxMemoryMib, boxDiskMib (from 1024 up to 262144), boxRetention or maxIdleSeconds (a stored setting for the longest a box may stay idle, not yet applied to turns; 0 for no maximum). Every field you leave out and every file stay as they are. For a persona with several sets, send secretSetIds when changing the list. A turn attaches or removes only secret sets its own session created. Its harness is fixed at create. tumpel_persona_patch_file changes one file.",
   ),
   rest(
     "tumpel_persona_patch_file",

@@ -185,6 +185,7 @@ import {
   RunningTurnsByHostInputSchema,
   RunningTurnsByHostResultSchema,
   SecretKeySchema,
+  SecretSetForbiddenSchema,
   SecretSetSchema,
   SecretSetUnionRefusedSchema,
   SecretSetUnreadableSchema,
@@ -251,6 +252,7 @@ import {
   WriteClaudeSetupTokenInputSchema,
   WriteClaudeSetupTokenResultSchema,
 } from "@tumpel/schemas";
+import { TenantApiProtocol as SecretOwnershipProtocol } from "@tumpel/secret-schemas";
 import { z } from "zod";
 import { problem } from "./http.ts";
 import { ListSecretSetsInput } from "./secret-set-list.ts";
@@ -354,6 +356,9 @@ const ReadSecretSetKeysResultSchema = z.object({
   ]),
 });
 
+const CreateSecretSetOrForbiddenResultSchema = z.object({
+  written: z.union([...CreateSecretSetResultSchema.shape.written.options, SecretSetForbiddenSchema]),
+});
 const DeleteSecretSetOrArbiterInUseResultSchema = z.object({
   deleted: z.union([
     ...DeleteSecretSetResultSchema.shape.deleted.options,
@@ -508,7 +513,7 @@ export const TENANT_OPERATIONS = {
   supervisorUpdates: { input: SupervisorUpdatesInputSchema, result: SupervisorUpdatesResultSchema },
   listSecretSets: { input: ListSecretSetsInput, result: ListSecretSetsResultSchema },
   getSecretSet: { input: GetSecretSetInputSchema, result: GetSecretSetResultSchema },
-  createSecretSet: { input: CreateSecretSetInputSchema, result: CreateSecretSetResultSchema },
+  createSecretSet: { input: CreateSecretSetInputSchema, result: CreateSecretSetOrForbiddenResultSchema },
   updateSecretSet: { input: UpdateSecretSetInputSchema, result: UpdateSecretSetResultSchema },
   patchSecretSet: { input: PatchSecretSetInputSchema, result: PatchSecretSetResultSchema },
   setSecretMember: { input: SetSecretMemberInputSchema, result: SetSecretMemberResultSchema },
@@ -678,7 +683,9 @@ const CALLER_CHECKED: ReadonlySet<string> = new Set([
 const protocolOf = (operation: string): { Oldest: number; Version: number } => {
   if (operation === "listPrebuilds" || operation === "listLatestPrebuilds") return PrebuildTenantApiProtocol;
   if (operation === "listSecretSets") return { Oldest: TenantApiProtocol.Oldest, Version: ListProtocol.Version };
-  if (CALLER_CHECKED.has(operation)) return { Oldest: TenantApiProtocol.Version, Version: TenantApiProtocol.Version };
+  if (CALLER_CHECKED.has(operation)) {
+    return { Oldest: SecretOwnershipProtocol.Version, Version: SecretOwnershipProtocol.Version };
+  }
   return TenantApiProtocol;
 };
 
