@@ -307,7 +307,7 @@ test("turns page in order and the next page's query starts after the cursor", ()
   const next = value(planTurnQuery(TABLE, "turn.cost", { ...window, cursor: page.cursor, sessionId: "session-1" }, 2));
   assert.ok(
     next.sql.includes(
-      `(double2 > ${T0 + 60_000} OR (double2 = ${T0 + 60_000} AND (blob3 > 'turn-1' OR (blob3 = 'turn-1' AND (double1 > 1 OR (double1 = 1 AND blob2 > '${input}'))))))`,
+      `(double2 > ${T0 + 60_000} OR (double2 = ${T0 + 60_000} AND (blob3 > 'turn-1' OR (blob3 = 'turn-1' AND (double1 > 1 OR (double1 = 1 AND stamped_blob2 > '${input}'))))))`,
     ),
   );
   assert.ok(next.sql.includes("blob4 = 'session-1'"));
@@ -325,4 +325,18 @@ test("a turns cursor round-trips dimension values outside Latin-1", () => {
   const page = turnPage([{ at: T0, turnId: "turn-0", sessionId: "session-1", value: 0, dimensions }], window, plan);
   assert.equal(page.finished, true);
   assert.deepEqual(decodeCursor(page.cursor), { at: T0, turnId: "turn-0", value: 0, dimensions });
+});
+
+test("no metrics query aliases an expression under a dataset column's name", () => {
+  const window = { from: iso(T0), to: iso(T0 + HOUR) };
+  const queries = [
+    value(planCatalog(TABLE, window, METRICS_LIMITS)).sql,
+    value(
+      planSeriesQuery(TABLE, "turn.cost", { ...window, bucket: "Hour", groupBy: ["personaId"] }, T0, METRICS_LIMITS),
+    ).sql,
+    value(planTurnQuery(TABLE, "turn.cost", window)).sql,
+  ];
+  for (const sql of queries) {
+    assert.deepEqual(sql.match(/\bAS (timestamp|index1|_sample_interval|blob\d+|double\d+)\b/g), null);
+  }
 });
