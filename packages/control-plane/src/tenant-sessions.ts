@@ -49,7 +49,7 @@ import type {
   StoredControlMessage,
 } from "./channel/protocol.ts";
 import { ANTIGRAVITY_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
-import { compactorOf, successResultOf } from "./compact.ts";
+import { compactorOf, harnessResultOf } from "./compact.ts";
 import { TURN_TOKEN_PURPOSE, turnToken } from "./connector-oauth.ts";
 import {
   copyPersonaConnectors,
@@ -5669,19 +5669,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
         iso(now),
       );
     }
-    const prebuild = this.hostPrebuild(session.session_id) !== null;
-    if (
-      !prebuild &&
-      successResultOf(HarnessSchema.parse(session.harness)) !== null &&
-      !this.printedResult(turn.turn_id)
-    ) {
-      return this.failTurn(
-        tenantId,
-        turn.turn_id,
-        "HarnessExitedWithoutResult",
-        "the harness exited without printing a successful result, so the turn stopped before it finished; the session's next snapshot keeps the work done so far, so send the turn again to continue it",
-        iso(now),
-      );
+    const incomplete = this.incompleteResult(session, turn.turn_id);
+    if (incomplete !== null) {
+      return this.failTurn(tenantId, turn.turn_id, "HarnessExitedWithoutResult", incomplete, iso(now));
     }
     if (this.snapshotAsked(turn.turn_id)) return;
     if (message.warning !== undefined)
@@ -5717,11 +5707,22 @@ export abstract class TenantSessions extends DurableObject<Env> {
     );
   }
 
-  private printedResult(turnId: string): boolean {
-    const [row] = this.ctx.storage.sql
-      .exec<{ result_printed: number }>("SELECT result_printed FROM turns WHERE turn_id = ?", turnId)
-      .toArray();
-    return row?.result_printed === 1;
+  private incompleteResult(session: SessionRow, turnId: string): string | null {
+    if (
+      this.hostPrebuild(session.session_id) !== null ||
+      harnessResultOf(HarnessSchema.parse(session.harness)) === null
+    )
+      return null;
+    const { turns } = tenantSchema;
+    const result = durableDb(this.ctx.storage, tenantSchema)
+      .select({ printed: turns.resultPrinted, stoppedAtToolCall: turns.stoppedAtToolCall })
+      .from(turns)
+      .where(eq(turns.turnId, turnId))
+      .get();
+    if (result?.stoppedAtToolCall === 1)
+      return "the harness stopped with a tool call open. Send the turn again to continue it.";
+    if (result?.printed === 1) return null;
+    return "the harness exited without printing a successful result, so the turn stopped before it finished; the session's next snapshot keeps the work done so far, so send the turn again to continue it";
   }
 
   private async endTurn(
@@ -5791,12 +5792,27 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const storageKey = chunkKey(tenantId, session.session_id, turn.turn_id, last + 1, lastLineSeq);
     await this.env.STORE.put(storageKey, encodeChunk(lines).body);
     const harness = HarnessSchema.parse(session.harness);
-    const succeeded = successResultOf(harness);
-    if (succeeded !== null && fresh.some((text) => succeeded(parseJson(text)) === true))
-      this.ctx.storage.sql.exec(
-        "UPDATE turns SET result_printed = 1 WHERE turn_id = ? AND result_printed = 0",
-        turn.turn_id,
-      );
+    const readResult = harnessResultOf(harness);
+    if (readResult !== null) {
+      for (const text of fresh.toReversed()) {
+        const result = readResult(parseJson(text));
+        if (result === null) continue;
+        const { turns } = tenantSchema;
+        const resultPrinted = Number(result === "Success");
+        const stoppedAtToolCall = Number(result === "StoppedAtToolCall");
+        durableDb(this.ctx.storage, tenantSchema)
+          .update(turns)
+          .set({ resultPrinted, stoppedAtToolCall })
+          .where(
+            and(
+              eq(turns.turnId, turn.turn_id),
+              or(ne(turns.resultPrinted, resultPrinted), ne(turns.stoppedAtToolCall, stoppedAtToolCall)),
+            ),
+          )
+          .run();
+        break;
+      }
+    }
     this.rememberTail(
       turn.turn_id,
       this.runningTail(tenantId, turn).then((tail) => withChunk(tail, last + 1, lastLineSeq)),
