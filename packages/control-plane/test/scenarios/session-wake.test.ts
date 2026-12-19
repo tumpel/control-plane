@@ -331,14 +331,14 @@ test("archive preserves subscriptions that can wake the session and deletes its 
     ),
     0,
   );
+  assert.equal((await deliverStatus(world, "success")).status, 204);
+  await world.settle();
   assert.equal(
     (await world.db.prepare("SELECT 1 FROM trigger_routes WHERE trigger_id = ?").bind(trigger.triggerId).first()) ??
       null,
     null,
   );
 
-  assert.equal((await deliverStatus(world, "success")).status, 204);
-  await world.settle();
   assert.equal((await world.session(foreman.sessionId)).state, "Archived");
   assert.equal(host2.holds("TurnOffer"), false);
 });

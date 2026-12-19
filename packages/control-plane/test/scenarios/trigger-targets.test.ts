@@ -153,7 +153,7 @@ test("targets are refused past 10 per session and 50 per tenant, and a create wr
   assert.deepEqual(written(full), { tenant: 0, central: 0 });
 });
 
-test("a targeted create is refused for a mismatched persona or model, and deleting the Foreman deletes its triggers and routes", async (t) => {
+test("a targeted create is refused for a mismatched persona or model, and deleting the Foreman deletes its triggers", async (t) => {
   const { world, host, personaId, foreman, token, ownerCreate } = await foremanIdle(t);
   const foremanId = foreman.session.sessionId;
   const mismatch = await tool(world, token, "tumpel_trigger_create", {
@@ -184,12 +184,6 @@ test("a targeted create is refused for a mismatched persona or model, and deleti
   assert.equal(held("trigger_conditions"), 0);
   assert.equal(held("trigger_github_events"), 0);
   assert.equal(held("trigger_session_targets"), 0);
-  for (const triggerId of ids) {
-    assert.equal(
-      (await world.db.prepare("SELECT 1 FROM trigger_routes WHERE trigger_id = ?").bind(triggerId).first()) ?? null,
-      null,
-    );
-  }
   const left = TriggerSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/triggers")).json());
   assert.deepEqual(
     left.map((trigger) => trigger.name),

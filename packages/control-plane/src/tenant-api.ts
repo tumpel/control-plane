@@ -540,7 +540,10 @@ export const TENANT_OPERATIONS = {
   resumeSubscription: { input: ResumeSubscriptionInputSchema, result: ResumeSubscriptionResultSchema },
   deleteSubscription: { input: DeleteSubscriptionInputSchema, result: DeleteSubscriptionResultSchema },
   completeSubscription: { input: CompleteSubscriptionInputSchema, result: CompleteSubscriptionResultSchema },
-  createTrigger: { input: CreateTriggerInputSchema, result: CreateTriggerResultSchema },
+  createTrigger: {
+    input: CreateTriggerInputSchema.extend({ caller: RequestCallerSchema }),
+    result: CreateTriggerResultSchema,
+  },
   listTriggers: { input: ListTriggersInputSchema, result: ListTriggersResultSchema },
   getTrigger: { input: GetTriggerInputSchema, result: GetTriggerResultSchema },
   pauseTrigger: { input: DeleteTriggerInputSchema, result: GetTriggerResultSchema },
@@ -614,24 +617,16 @@ export type TenantOperation = keyof Operations;
 export type TenantInput<O extends TenantOperation> = z.infer<Operations[O]["input"]>;
 export type TenantResult<O extends TenantOperation> = z.infer<Operations[O]["result"]>;
 export type TenantRefusal = z.infer<typeof TenantRefusalSchema>;
-export type TenantRequest = z.infer<typeof EnvelopeSchema>;
+export type TenantRequest = { tenantApiVersion: number; operation: string; input: unknown };
 export type TenantResponse = { result: unknown } | TenantRefusal;
 type Handlers<Operation extends TenantOperation> = {
-  [O in Operation]: (
-    input: TenantInput<O>,
-    caller?: TenantRequest["caller"],
-  ) => TenantResult<O> | Promise<TenantResult<O>>;
+  [O in Operation]: (input: TenantInput<O>) => TenantResult<O> | Promise<TenantResult<O>>;
 };
 export type TenantHandlers = Handlers<Exclude<TenantOperation, "listSecretSets">> & {
   listSecretSets: (input: TenantInput<"listSecretSets">, version: number) => TenantResult<"listSecretSets">;
 };
 
-const EnvelopeSchema = z.object({
-  tenantApiVersion: z.int(),
-  operation: z.string(),
-  input: z.unknown(),
-  caller: RequestCallerSchema.optional(),
-});
+const EnvelopeSchema = z.object({ tenantApiVersion: z.int(), operation: z.string(), input: z.unknown() });
 
 const known = (operation: string): operation is TenantOperation => Object.hasOwn(TENANT_OPERATIONS, operation);
 
@@ -651,11 +646,10 @@ const run = <O extends Exclude<TenantOperation, "listSecretSets">>(
   handlers: Handlers<O>,
   operation: O,
   input: unknown,
-  caller: TenantRequest["caller"],
 ) => {
   const parsed = TENANT_OPERATIONS[operation].input.safeParse(input);
   if (!parsed.success) return invalid(operation, parsed.error);
-  return Promise.resolve(handlers[operation](parsed.data as TenantInput<O>, caller)).then((result) => ({ result }));
+  return Promise.resolve(handlers[operation](parsed.data as TenantInput<O>)).then((result) => ({ result }));
 };
 
 export const serveTenantRequest = async (
@@ -665,7 +659,7 @@ export const serveTenantRequest = async (
 ): Promise<TenantResponse> => {
   const envelope = EnvelopeSchema.safeParse(request);
   if (!envelope.success) return invalid("unknown", envelope.error);
-  const { tenantApiVersion, operation, input, caller } = envelope.data;
+  const { tenantApiVersion, operation, input } = envelope.data;
   const protocol = protocolOf(operation);
   const stale = tenantApiVersion > protocol.Version || !known(operation);
   if (stale) setTimeout(reset, 0);
@@ -682,7 +676,7 @@ export const serveTenantRequest = async (
     if (!parsed.success) return invalid(operation, parsed.error);
     return { result: handlers.listSecretSets(parsed.data, tenantApiVersion) };
   }
-  return run(handlers, operation, input, caller);
+  return run(handlers, operation, input);
 };
 
 type TenantStub = { handle(request: TenantRequest): Promise<TenantResponse> };
@@ -699,14 +693,10 @@ const refused = (tenantId: string, operation: string, refusal: TenantRefusal): E
 };
 
 export const tenantApi = (namespace: { getByName(name: string): TenantStub }, tenantId: string) => ({
-  call: async <O extends TenantOperation>(
-    operation: O,
-    input: TenantInput<O>,
-    caller?: TenantRequest["caller"],
-  ): Promise<TenantResult<O>> => {
+  call: async <O extends TenantOperation>(operation: O, input: TenantInput<O>): Promise<TenantResult<O>> => {
     const response = await namespace
       .getByName(tenantId)
-      .handle({ tenantApiVersion: protocolOf(operation).Version, operation, input, caller });
+      .handle({ tenantApiVersion: protocolOf(operation).Version, operation, input });
     if ("refusal" in response) throw refused(tenantId, operation, TenantRefusalSchema.parse(response));
     const result = TENANT_OPERATIONS[operation].result.safeParse(response.result);
     if (!result.success) {
