@@ -914,7 +914,7 @@ export const TOOLS: ToolDefinition[] = [
     "GET",
     "/v1/sessions",
     SessionListQueryWithLegacyFilters,
-    "List session summaries, most recently updated first by default. Filter by state, hostId, personaId, harness, triggerId, or every tag in tag. Search matches the session name or issue title. startedAfter and startedBefore include their boundary times. lastTurnBefore includes turns that last changed state at or before that time. Set limit (1 to 50). The page returns items and nextCursor. Pass nextCursor as after with the same filters and order to continue. A null cursor marks the final page. Read the last turn's prompt and goal with tumpel_turn_get.",
+    "List session summaries, most recently updated first by default. Filter by state, hostId, personaId, harness, triggerId, or every tag in tag. Search matches the session name or issue title. startedAfter and startedBefore include their boundary times. lastTurnBefore includes turns that last changed state at or before that time. Set limit (1 to 50). The page returns items, nextCursor, and the total matching sessions across all pages. Pass nextCursor as after with the same filters and order to continue. A null cursor marks the final page. Read the last turn's prompt and goal with tumpel_turn_get.",
   ),
   rest(
     "tumpel_session_get",

@@ -87,11 +87,12 @@ test("a cold session list page of 50 on a tenant of 1400 sessions returns 50 row
   const listed = await world.fetch(world.owner, "GET", "/v1/sessions?limit=50&order=CreatedAscending");
   const { rowsReturned, calls } = work();
   assert.equal(listed.status, 200);
-  const page = SessionPageSchema.parse(await listed.json()).items;
+  const { items: page, total } = SessionPageSchema.parse(await listed.json());
+  assert.equal(total, ordered.length);
   assert.deepEqual(
     { rowsReturned, calls },
-    { rowsReturned: 51, calls: {} },
-    "the page returns one row a session and reads no stored object",
+    { rowsReturned: 52, calls: {} },
+    "the page returns one row per candidate and one count row without reading stored objects",
   );
   assert.deepEqual(
     page.map(({ sessionId }) => sessionId),

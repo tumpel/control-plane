@@ -131,7 +131,8 @@ test("sessions.list pages the most recently updated first by default with a curs
   assert.deepEqual(await list(world, `limit=50&order=CreatedAscending&personaId=${otherPersona.personaId}`), [
     fourth.sessionId,
   ]);
-  assert.deepEqual(await list(world, `limit=50&order=CreatedAscending&personaId=${newId()}`), []);
+  const empty = await listPage(world, `limit=50&order=CreatedAscending&personaId=${newId()}`);
+  assert.deepEqual(empty, { items: [], nextCursor: null, total: 0 });
   assert.deepEqual(await list(world, `limit=50&personaId=${defaultPersona}`), [
     third.sessionId,
     first.sessionId,
@@ -185,8 +186,18 @@ test("sessions.list pages the most recently updated first by default with a curs
 
   assert.deepEqual(await list(world, "limit=50&order=CreatedAscending&tag=alpha"), [first.sessionId, third.sessionId]);
   assert.deepEqual(await list(world, "limit=50&tag=alpha"), [third.sessionId, first.sessionId]);
+  const tagged = await mcpPage(world, { limit: 1, tag: ["alpha"] });
   assert.deepEqual(
-    (await mcpPage(world, { limit: 50, tag: ["alpha"] })).items.map(({ sessionId }) => sessionId),
-    [third.sessionId, first.sessionId],
+    tagged.items.map(({ sessionId }) => sessionId),
+    [third.sessionId],
   );
+  assert.equal(tagged.total, 2);
+  assert.ok(tagged.nextCursor);
+  const nextTagged = await listPage(world, `limit=1&tag=alpha&after=${encodeURIComponent(tagged.nextCursor)}`);
+  assert.deepEqual(
+    nextTagged.items.map(({ sessionId }) => sessionId),
+    [first.sessionId],
+  );
+  assert.equal(nextTagged.total, 2);
+  assert.equal(nextTagged.nextCursor, null);
 });

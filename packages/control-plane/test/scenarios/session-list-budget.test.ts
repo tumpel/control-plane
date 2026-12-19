@@ -43,7 +43,11 @@ test("a session list page returns one row a session and reads no stored object a
     assert.equal(listed.status, 200);
     const { items: page } = SessionPageSchema.parse(await listed.json());
     const ids = page.map(({ sessionId }) => sessionId);
-    const plan = queryPlan(world, work.statements);
+    const pageStatements = work.statements.filter(
+      ({ query }) => !query.trimStart().startsWith("SELECT (SELECT count(*)"),
+    );
+    assert.equal(work.statements.length - pageStatements.length, 1);
+    const plan = queryPlan(world, pageStatements);
     const seeks = plan
       .map(({ detail }) => detail)
       .filter((detail) =>
@@ -58,7 +62,7 @@ test("a session list page returns one row a session and reads no stored object a
           detail === "USE TEMP B-TREE FOR ORDER BY",
       )
       .map(({ detail, query }) => `${detail} in ${query.trim().split("\n")[0]}`);
-    return { ids, page, work: { calls, rowsReturned, scans, seeks } };
+    return { ids, page, work: { calls, rowsReturned: rowsReturned - 1, scans, seeks } };
   };
   const ordered = [...sessions.toSorted(), ...added.toSorted()];
 

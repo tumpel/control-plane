@@ -100,6 +100,7 @@ test("sessions.list state filter matches the effective state it returns when a h
     unknownFirst.items.map(({ sessionId }) => sessionId),
     [staleRunning.sessionId],
   );
+  assert.equal(unknownFirst.total, 2);
   assert.ok(unknownFirst.nextCursor);
   const unknownSecond = await listPage(
     world,
@@ -109,6 +110,7 @@ test("sessions.list state filter matches the effective state it returns when a h
     unknownSecond.items.map(({ sessionId }) => sessionId),
     [staleIdle.sessionId],
   );
+  assert.equal(unknownSecond.total, 2);
   assert.equal(unknownSecond.nextCursor, null);
 
   const stoppedPage = await listPage(world, "limit=50&state=Stopped");

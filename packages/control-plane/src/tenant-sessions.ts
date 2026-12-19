@@ -599,6 +599,10 @@ const WAITING_ALLOWANCES = `SELECT MIN(COALESCE(d.box_disk_mib, s.box_disk_mib),
   WHERE t.state = 'Offered' AND t.offer_sent = 0 AND s.state = 'Stopped'
   UNION ALL
   SELECT MIN(box_disk_mib, ${DISK_ALLOWANCE_MIB}) FROM queued_starts WHERE failed_at IS NULL`;
+const SESSION_VIEW_FROM = `FROM sessions AS s
+  JOIN (${TURN_SELECT}) AS t ON t.turn_id = (SELECT v.turn_id FROM turns AS v WHERE v.session_id = s.session_id AND ${NOT_FOLDED("v")} ORDER BY v.created_at DESC, v.turn_id DESC LIMIT 1)
+  LEFT JOIN session_issues AS i ON i.session_id = s.session_id
+  LEFT JOIN session_trigger_origins AS g ON g.session_id = s.session_id`;
 const SESSION_VIEW_SELECT = `SELECT s.session_id, s.name, s.principal_id, s.host_id, s.box_id, s.persona_id, s.repository, s.harness, s.harness_version, s.model, s.state, s.last_line_seq, s.endpoint, COALESCE(m.box_memory_mib, s.box_memory_mib) AS box_memory_mib, COALESCE(d.box_disk_mib, s.box_disk_mib) AS box_disk_mib, COALESCE(r.box_retention, 'Auto') AS box_retention, s.created_at, s.updated_at,
   t.turn_id AS last_turn_id, t.host_id AS last_turn_host_id, t.box_id AS last_turn_box_id, t.prompt AS last_turn_prompt, t.goal AS last_turn_goal, t.warning AS last_turn_warning, t.state AS last_turn_state,
   t.offer_sent AS last_turn_offer_sent, t.line_count AS last_turn_line_count, t.created_at AS last_turn_created_at, t.updated_at AS last_turn_at,
@@ -609,14 +613,11 @@ const SESSION_VIEW_SELECT = `SELECT s.session_id, s.name, s.principal_id, s.host
   CASE WHEN fi.turn_id IS NOT NULL THEN 'Full' WHEN li.turn_id IS NOT NULL THEN 'Layered' END AS image_kind,
   COALESCE(fi.guest_image_digest, li.base_image_digest) AS image_digest, li.harness_layer_digest AS image_harness_layer_digest,
   pl.prebuild_id AS layer_prebuild_id, pl.layer_digest, la.reason AS layer_reason, la.detail AS layer_detail
-  FROM sessions AS s
-  JOIN (${TURN_SELECT}) AS t ON t.turn_id = (SELECT v.turn_id FROM turns AS v WHERE v.session_id = s.session_id AND ${NOT_FOLDED("v")} ORDER BY v.created_at DESC, v.turn_id DESC LIMIT 1)
-  LEFT JOIN session_issues AS i ON i.session_id = s.session_id
+  ${SESSION_VIEW_FROM}
   LEFT JOIN session_box_memory AS m ON m.session_id = s.session_id
   LEFT JOIN session_box_disk AS d ON d.session_id = s.session_id
   LEFT JOIN session_box_retention AS r ON r.session_id = s.session_id
   LEFT JOIN session_origins AS o ON o.session_id = s.session_id
-  LEFT JOIN session_trigger_origins AS g ON g.session_id = s.session_id
   LEFT JOIN turn_full_images AS fi ON fi.turn_id = t.turn_id
   LEFT JOIN turn_layered_images AS li ON li.turn_id = t.turn_id
   LEFT JOIN session_prebuild_layers AS sp ON sp.session_id = s.session_id
@@ -671,11 +672,11 @@ const NONE_STALE: StaleHosts = new Map();
 const UNKNOWN_SESSION_STATES: readonly string[] = ["Starting", "Running", "Idle", "Stopping"];
 const UNKNOWN_SESSION_STATES_SQL = UNKNOWN_SESSION_STATES.map((state) => `'${state}'`).join(", ");
 const STALE_HOST_SQL = "EXISTS (SELECT 1 FROM host_reports AS hr WHERE hr.host_id = s.host_id AND hr.present = 0)";
-const sessionStatePredicate = (state: SessionState | undefined): string => {
-  if (state === undefined) return "?1 IS NULL";
-  if (state === "Unknown") return `?1 = 'Unknown' AND s.state IN (${UNKNOWN_SESSION_STATES_SQL}) AND ${STALE_HOST_SQL}`;
-  if (UNKNOWN_SESSION_STATES.includes(state)) return `s.state = ?1 AND NOT ${STALE_HOST_SQL}`;
-  return "s.state = ?1";
+const sessionStatePredicate = (state: SessionState | null) => {
+  if (state === null) return query`1 = 1`;
+  if (state === "Unknown") return query.raw(`s.state IN (${UNKNOWN_SESSION_STATES_SQL}) AND ${STALE_HOST_SQL}`);
+  if (UNKNOWN_SESSION_STATES.includes(state)) return query`s.state = ${state} AND NOT ${query.raw(STALE_HOST_SQL)}`;
+  return query`s.state = ${state}`;
 };
 type ColdSessionState = "Stopped" | "Suspended" | "Archived";
 type Placed = Pick<SessionRow, "host_id" | "box_id">;
@@ -4852,50 +4853,91 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const byName = order.startsWith("Name");
     const byCreated = order.startsWith("Created");
     const ascending = order.endsWith("Ascending");
-    let keyset: [number | string, string] | [] = [];
-    if (filter.after !== undefined) {
-      const carried = (byName ? /^([a-z]+ [a-z]+|~):(.+)$/ : /^(\d+):(.+)$/).exec(filter.after);
-      if (carried?.[1] === undefined || carried[2] === undefined) return { sessions: null, nextCursor: null };
-      keyset = [byName ? carried[1] : Number(carried[1]), carried[2]];
+    const column = query.raw(byName ? "coalesce(s.name, '~')" : byCreated ? "s.created_at" : "s.updated_at");
+    const queuedColumn = query.raw(byName ? "'~'" : byCreated ? "q.created_at" : "q.updated_at");
+    const direction = query.raw(ascending ? "ASC" : "DESC");
+    const comparison = query.raw(ascending ? ">" : "<");
+    const cursor =
+      filter.after === undefined ? null : (byName ? /^([a-z]+ [a-z]+|~):(.+)$/ : /^(\d+):(.+)$/).exec(filter.after);
+    if (filter.after !== undefined && (cursor?.[1] === undefined || cursor[2] === undefined)) {
+      return { sessions: null, nextCursor: null, total: null };
     }
+    const cursorKey = cursor === null ? null : byName ? cursor[1] : Number(cursor[1]);
+    const placedSeek =
+      cursor === null ? query.empty() : query`AND (${column}, s.session_id) ${comparison} (${cursorKey}, ${cursor[2]})`;
+    const queuedSeek =
+      cursor === null
+        ? query.empty()
+        : query`AND (${queuedColumn}, q.session_id) ${comparison} (${cursorKey}, ${cursor[2]})`;
+
+    const state = filter.state ?? null;
+    const host = filter.hostId ?? null;
+    const lastTurn = filter.lastTurnBefore ?? null;
+    const tags = JSON.stringify(filter.tags ?? []);
+    const trigger = filter.triggerId ?? null;
+    const persona = filter.personaId ?? null;
+    const startedAfter = filter.startedAfter ?? null;
+    const startedBefore = filter.startedBefore ?? null;
+    const title = filter.title?.toLowerCase() ?? null;
+    const harness = filter.harness ?? null;
+    const search = filter.search?.toLowerCase() ?? null;
+    const placedWhere = query`WHERE (${sessionStatePredicate(state)}) AND (${host} IS NULL OR s.host_id = ${host})
+      AND (${lastTurn} IS NULL OR t.updated_at <= ${lastTurn})
+      AND NOT EXISTS (SELECT 1 FROM json_each(${tags}) AS wanted
+        WHERE wanted.value NOT IN (SELECT tag FROM session_tags WHERE session_tags.session_id = s.session_id))
+      AND NOT EXISTS (SELECT 1 FROM prebuild_sessions WHERE prebuild_sessions.session_id = s.session_id)
+      AND (${trigger} IS NULL OR g.trigger_id = ${trigger})
+      AND (${persona} IS NULL OR s.persona_id = ${persona})
+      AND (${startedAfter} IS NULL OR s.created_at >= ${startedAfter})
+      AND (${startedBefore} IS NULL OR s.created_at <= ${startedBefore})
+      AND (${title} IS NULL OR instr(lower(coalesce(s.name, '')), ${title}) > 0 OR instr(lower(coalesce(i.title, '')), ${title}) > 0)
+      AND (${harness} IS NULL OR s.harness = ${harness})
+      AND (${search} IS NULL OR instr(lower(coalesce(s.name, '')), ${search}) > 0 OR instr(lower(coalesce(i.title, '')), ${search}) > 0)`;
+    const queuedFrom =
+      host !== null || (state !== null && state !== "Queued")
+        ? null
+        : query`FROM queued_starts q
+        WHERE (${lastTurn} IS NULL OR q.updated_at <= ${lastTurn})
+        AND NOT EXISTS (SELECT 1 FROM json_each(${tags}) AS wanted
+          WHERE wanted.value NOT IN (SELECT value FROM json_each(q.input, '$.tags')))
+        AND (${trigger} IS NULL OR json_extract(q.input, '$.input.startedBy.triggerId') = ${trigger})
+        AND (${persona} IS NULL OR json_extract(q.input, '$.input.start.personaId') = ${persona})
+        AND (${startedAfter} IS NULL OR q.created_at >= ${startedAfter})
+        AND (${startedBefore} IS NULL OR q.created_at <= ${startedBefore})
+        AND (${title} IS NULL OR instr(lower(coalesce(json_extract(q.input, '$.issue.title'), '')), ${title}) > 0)
+        AND (${harness} IS NULL OR json_extract(q.input, '$.input.harness') = ${harness})
+        AND (${search} IS NULL OR instr(lower(coalesce(json_extract(q.input, '$.issue.title'), '')), ${search}) > 0)`;
+
+    const db = durableDb(this.ctx.storage, {});
     const stale = this.staleHosts();
-    const column = byName ? "coalesce(s.name, '~')" : byCreated ? "s.created_at" : "s.updated_at";
-    const direction = ascending ? "ASC" : "DESC";
-    const placed = this.ctx.storage.sql
-      .exec<SessionViewRow>(
-        `${SESSION_VIEW_SELECT} WHERE (${sessionStatePredicate(filter.state)}) AND (?2 IS NULL OR s.host_id = ?2)
-        AND (?3 IS NULL OR t.updated_at <= ?3)
-        AND NOT EXISTS (SELECT 1 FROM json_each(?4) AS wanted
-          WHERE wanted.value NOT IN (SELECT tag FROM session_tags WHERE session_tags.session_id = s.session_id))
-        AND NOT EXISTS (SELECT 1 FROM prebuild_sessions WHERE prebuild_sessions.session_id = s.session_id)
-        AND (?5 IS NULL OR g.trigger_id = ?5)
-        AND (?6 IS NULL OR s.persona_id = ?6)
-        AND (?7 IS NULL OR s.created_at >= ?7)
-        AND (?8 IS NULL OR s.created_at <= ?8)
-        AND (?9 IS NULL OR instr(lower(coalesce(s.name, '')), ?9) > 0 OR instr(lower(coalesce(i.title, '')), ?9) > 0)
-        AND (?11 IS NULL OR s.harness = ?11)
-        AND (?12 IS NULL OR instr(lower(coalesce(s.name, '')), ?12) > 0 OR instr(lower(coalesce(i.title, '')), ?12) > 0)
-        ${keyset.length === 0 ? "" : `AND (${column}, s.session_id) ${ascending ? ">" : "<"} (?13, ?14)`}
-        ORDER BY ${column} ${direction}, s.session_id ${direction} LIMIT ?10`,
-        filter.state ?? null,
-        filter.hostId ?? null,
-        filter.lastTurnBefore ?? null,
-        JSON.stringify(filter.tags ?? []),
-        filter.triggerId ?? null,
-        filter.personaId ?? null,
-        filter.startedAfter ?? null,
-        filter.startedBefore ?? null,
-        filter.title?.toLowerCase() ?? null,
-        filter.limit + 1,
-        filter.harness ?? null,
-        filter.search?.toLowerCase() ?? null,
-        ...keyset,
-      )
-      .toArray()
+    const placed = db
+      .all<SessionViewRow>(query`
+      ${query.raw(SESSION_VIEW_SELECT)} ${placedWhere} ${placedSeek}
+      ORDER BY ${column} ${direction}, s.session_id ${direction} LIMIT ${filter.limit + 1}
+    `)
       .map((row) => toSession(tenantId, row, stale));
+    const queued =
+      queuedFrom === null
+        ? []
+        : db
+            .all<{ session_id: string }>(query`
+      SELECT q.session_id ${queuedFrom} ${queuedSeek}
+      ORDER BY ${queuedColumn} ${direction}, q.session_id ${direction} LIMIT ${filter.limit + 1}
+    `)
+            .map(({ session_id }) => {
+              const queued = this.queuedRead(tenantId, session_id);
+              if (queued === null) throw new Error(`queued start ${session_id} vanished while it was listed`);
+              return queued.session;
+            });
+    const count = db.get<{ total: number }>(query`
+      SELECT (SELECT count(*) ${query.raw(SESSION_VIEW_FROM)} ${placedWhere})
+        + ${queuedFrom === null ? 0 : query`(SELECT count(*) ${queuedFrom})`} AS total
+    `);
+    if (count === undefined) throw new Error("session count query returned no result");
+
     const key = (session: Session): string | number =>
       byName ? (session.name ?? "~") : byCreated ? session.createdAt : session.updatedAt;
-    const page = [...placed, ...this.listQueued(tenantId, filter, keyset)].sort((a, b) => {
+    const page = [...placed, ...queued].sort((a, b) => {
       const left = key(a);
       const right = key(b);
       const comparison = left === right ? (a.sessionId < b.sessionId ? -1 : 1) : left < right ? -1 : 1;
@@ -4905,49 +4947,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const boundary = rows.at(-1);
     const nextCursor =
       page.length > filter.limit && boundary !== undefined ? `${key(boundary)}:${boundary.sessionId}` : null;
-    return { sessions: rows.map((row) => SessionSummarySchema.parse(row)), nextCursor };
-  }
-
-  private listQueued(tenantId: string, filter: SessionFilter, keyset: [number | string, string] | []): Session[] {
-    if (filter.hostId !== undefined) return [];
-    if (filter.state !== undefined && filter.state !== "Queued") return [];
-    const order = filter.order ?? "UpdatedDescending";
-    const column = order.startsWith("Name") ? "'~'" : order.startsWith("Created") ? "q.created_at" : "q.updated_at";
-    const ascending = order.endsWith("Ascending");
-    const direction = ascending ? "ASC" : "DESC";
-    return this.ctx.storage.sql
-      .exec<{ session_id: string }>(
-        `SELECT q.session_id FROM queued_starts q
-        WHERE (?1 IS NULL OR q.updated_at <= ?1)
-        AND NOT EXISTS (SELECT 1 FROM json_each(?2) AS wanted
-          WHERE wanted.value NOT IN (SELECT value FROM json_each(q.input, '$.tags')))
-        AND (?3 IS NULL OR json_extract(q.input, '$.input.startedBy.triggerId') = ?3)
-        AND (?4 IS NULL OR json_extract(q.input, '$.input.start.personaId') = ?4)
-        AND (?5 IS NULL OR q.created_at >= ?5)
-        AND (?6 IS NULL OR q.created_at <= ?6)
-        AND (?7 IS NULL OR instr(lower(coalesce(json_extract(q.input, '$.issue.title'), '')), ?7) > 0)
-        AND (?9 IS NULL OR json_extract(q.input, '$.input.harness') = ?9)
-        AND (?10 IS NULL OR instr(lower(coalesce(json_extract(q.input, '$.issue.title'), '')), ?10) > 0)
-        ${keyset.length === 0 ? "" : `AND (${column}, q.session_id) ${ascending ? ">" : "<"} (?11, ?12)`}
-        ORDER BY ${column} ${direction}, q.session_id ${direction} LIMIT ?8`,
-        filter.lastTurnBefore ?? null,
-        JSON.stringify(filter.tags ?? []),
-        filter.triggerId ?? null,
-        filter.personaId ?? null,
-        filter.startedAfter ?? null,
-        filter.startedBefore ?? null,
-        filter.title?.toLowerCase() ?? null,
-        filter.limit + 1,
-        filter.harness ?? null,
-        filter.search?.toLowerCase() ?? null,
-        ...keyset,
-      )
-      .toArray()
-      .map(({ session_id }) => {
-        const queued = this.queuedRead(tenantId, session_id);
-        if (queued === null) throw new Error(`queued start ${session_id} vanished while it was listed`);
-        return queued.session;
-      });
+    return { sessions: rows.map((row) => SessionSummarySchema.parse(row)), nextCursor, total: count.total };
   }
 
   protected startTags(_startedBy: SessionStartedBy, tags: string[]): string[] {
