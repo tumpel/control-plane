@@ -4404,8 +4404,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async stopBox(tenantId: string, session: SessionRow): Promise<void> {
     const latest = this.lastRanTurn(session.session_id);
-    if (latest === null)
-      throw new Error(`session ${session.session_id} has no turn that ran, though a start always runs one`);
+    if (latest === null) {
+      this.setSessionState(session.session_id, "Stopped", Date.now());
+      return this.evictionSettled(tenantId, session.session_id);
+    }
     const order = this.snapshotOrTeardown(session.session_id, session.box_id, latest.turn_id);
     if (order === null) return;
     if (order === "Snapshot") return this.requestSnapshot(tenantId, session, latest);
