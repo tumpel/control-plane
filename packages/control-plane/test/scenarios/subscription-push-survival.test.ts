@@ -222,3 +222,99 @@ test("a gone endpoint records later decisions without sending until it is regist
     "re-registering the endpoint clears the stored terminal failure",
   );
 });
+
+test("retries and retirements stored before the fan-out tables still hold after the upgrade", async (t) => {
+  let status = 500;
+  const pushes = await PushService.listen(() => status);
+  const world = await World.open();
+  t.after(async () => {
+    await world.close();
+    await pushes.close();
+  });
+  const host = await world.hostOnline("host-1");
+  host.quiet();
+  const session = await world.startSession({ prompt: "watch the release", tags: ["role:foreman"] });
+  const subscription = await world.subscribe(session, {
+    prompt: "handle release events",
+    goal: "the release is finished",
+    events: ["TurnCompleted"],
+    crewTags: [],
+  });
+  const pending = await pushes.device("pending");
+  await world.call("createPushSubscription", {
+    tenantId: TENANT_ID,
+    principalId: PRINCIPAL_ID,
+    subscription: { ...pending, events: ["TurnCompleted"] },
+    now: Date.now(),
+  });
+  await world.call("pauseSubscription", {
+    tenantId: TENANT_ID,
+    subscriptionId: subscription.subscriptionId,
+    message: "Choose one:\n1. Ship now\n2. Wait for review",
+    now: Date.now(),
+  });
+  assert.equal(pushes.received.length, 1);
+  const sql = world.tenantSql();
+  sql.exec(
+    `INSERT INTO push_deliveries
+      (event_id, push_subscription_id, principal_id, repository, payload, event_created_at, attempts, due_at)
+    SELECT d.event_id, d.push_subscription_id, e.principal_id, e.repository, e.payload, e.event_created_at, d.attempts, d.due_at
+    FROM push_event_deliveries d JOIN push_events e ON e.event_id = d.event_id`,
+  );
+  sql.exec("DELETE FROM push_events");
+  const legacy = sql
+    .exec<{ attempts: number; due_at: number }>("SELECT attempts, due_at FROM push_deliveries")
+    .one();
+  assert.equal(legacy.attempts, 1);
+
+  const retired = await pushes.device("retired");
+  await world.call("createPushSubscription", {
+    tenantId: TENANT_ID,
+    principalId: PRINCIPAL_ID,
+    subscription: { ...retired, events: ["TurnCompleted"] },
+    now: Date.now(),
+  });
+  sql.exec("UPDATE push_subscriptions SET disabled_at = ? WHERE endpoint = ?", Date.now(), retired.endpoint);
+
+  world.tenantStorage(TENANT_ID).alarmAt = null;
+  await world.restartTenant();
+  assert.equal(world.tenantStorage(TENANT_ID).alarmAt, legacy.due_at);
+  status = 201;
+  await world.tick(legacy.due_at - Date.now());
+  assert.equal(await world.alarmStep(), true);
+  assert.deepEqual(
+    pushes.received.map(({ name }) => name),
+    ["pending", "pending"],
+  );
+  assert.deepEqual(sql.exec("SELECT event_id FROM push_deliveries").toArray(), []);
+  assert.deepEqual(sql.exec("SELECT event_id FROM push_event_deliveries").toArray(), []);
+  assert.deepEqual(sql.exec("SELECT event_id FROM push_events").toArray(), []);
+
+  const later = await world.subscribe(session, {
+    prompt: "handle a later decision",
+    goal: "the later decision is finished",
+    events: ["TurnCompleted"],
+    crewTags: [],
+  });
+  await world.call("pauseSubscription", {
+    tenantId: TENANT_ID,
+    subscriptionId: later.subscriptionId,
+    message: "Choose one:\n1. Ship now\n2. Wait for review",
+    now: Date.now(),
+  });
+  assert.deepEqual(
+    pushes.received.map(({ name }) => name),
+    ["pending", "pending", "pending"],
+  );
+
+  await world.call("createPushSubscription", {
+    tenantId: TENANT_ID,
+    principalId: PRINCIPAL_ID,
+    subscription: { ...retired, events: ["TurnCompleted"] },
+    now: Date.now(),
+  });
+  assert.equal(
+    sql.exec("SELECT disabled_at FROM push_subscriptions WHERE endpoint = ?", retired.endpoint).one().disabled_at,
+    null,
+  );
+});

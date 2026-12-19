@@ -3,6 +3,7 @@ import { and, eq, isNull, lt, ne, sql } from "drizzle-orm";
 import { durableDb } from "./db/client.ts";
 import {
   hostDrains,
+  pushDeliveries,
   pushEventDeliveries,
   rateLimitWakeRetries,
   rateLimitWakes,
@@ -68,7 +69,15 @@ export const armTenantAlarm = async (
     .orderBy(pushEventDeliveries.dueAt)
     .limit(1)
     .get();
-  const pushDue = pushRecoveryAt ?? push?.dueAt ?? Number.POSITIVE_INFINITY;
+  const legacyPush = db
+    .select({ dueAt: pushDeliveries.dueAt })
+    .from(pushDeliveries)
+    .orderBy(pushDeliveries.dueAt)
+    .limit(1)
+    .get();
+  const pushDue =
+    pushRecoveryAt ??
+    Math.min(push?.dueAt ?? Number.POSITIVE_INFINITY, legacyPush?.dueAt ?? Number.POSITIVE_INFINITY);
   const expiryAt = sql<number>`${sql.raw(epochMillis(subscriptions.expiresAt.name))}`;
   const expiry = db
     .select({ expiryAt })

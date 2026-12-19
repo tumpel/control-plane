@@ -313,7 +313,6 @@ test("deleting a device with a queued retry drops the payload no other device wa
     );
     ids.push(created.pushSubscriptionId);
   }
-  t.mock.method(console, "error", () => undefined);
   await world.call("pauseSubscription", {
     tenantId: TENANT_ID,
     subscriptionId: subscription.subscriptionId,
@@ -328,4 +327,68 @@ test("deleting a device with a queued retry drops the payload no other device wa
     await world.call("deletePushSubscription", { tenantId: TENANT_ID, principalId: PRINCIPAL_ID, pushSubscriptionId });
     assert.equal(events(), index === 0 ? 1 : 0, `after deleting device ${index + 1} of 2`);
   }
+});
+
+test("a device with more queued events than one statement can bind is removed and transferred", async (t) => {
+  const pushes = await PushService.listen(() => 201);
+  const world = await World.open();
+  t.after(async () => {
+    await world.close();
+    await pushes.close();
+  });
+  const ids: Record<string, string> = {};
+  const devices: Record<string, Awaited<ReturnType<typeof pushes.device>>> = {};
+  for (const name of ["transferred", "deleted"]) {
+    devices[name] = await pushes.device(name);
+    const { subscription: created } = z.object({ subscription: PushSubscriptionSchema }).parse(
+      await world.call("createPushSubscription", {
+        tenantId: TENANT_ID,
+        principalId: PRINCIPAL_ID,
+        subscription: { ...devices[name], events: ["TurnCompleted"] },
+        now: Date.now(),
+      }),
+    );
+    ids[name] = created.pushSubscriptionId;
+  }
+  const sql = world.tenantSql();
+  const later = Date.now() + 3_600_000;
+  for (let eventId = 1_000_000; eventId < 1_000_101; eventId++) {
+    sql.exec(
+      "INSERT INTO push_events (event_id, principal_id, repository, payload, event_created_at) VALUES (?, ?, ?, ?, ?)",
+      eventId,
+      PRINCIPAL_ID,
+      "owner/repo",
+      "{}",
+      Date.now(),
+    );
+    for (const pushSubscriptionId of Object.values(ids)) {
+      sql.exec(
+        "INSERT INTO push_event_deliveries (event_id, push_subscription_id, attempts, due_at) VALUES (?, ?, 0, ?)",
+        eventId,
+        pushSubscriptionId,
+        later,
+      );
+    }
+  }
+  const count = (table: string) => sql.exec(`SELECT event_id FROM ${table}`).toArray().length;
+
+  await world.call("createPushSubscription", {
+    tenantId: TENANT_ID,
+    principalId: "principal-other",
+    subscription: { ...devices.transferred, events: ["TurnCompleted"] },
+    now: Date.now(),
+  });
+  assert.equal(count("push_event_deliveries"), 101);
+  assert.equal(count("push_events"), 101, "the deleted device still waits for every event");
+
+  assert.deepEqual(
+    await world.call("deletePushSubscription", {
+      tenantId: TENANT_ID,
+      principalId: PRINCIPAL_ID,
+      pushSubscriptionId: ids.deleted,
+    }),
+    { deleted: true },
+  );
+  assert.equal(count("push_event_deliveries"), 0);
+  assert.equal(count("push_events"), 0);
 });

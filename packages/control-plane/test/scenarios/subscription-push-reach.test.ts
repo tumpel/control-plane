@@ -140,7 +140,7 @@ test("one alarm advances schedules and sends a bounded push batch", async (t) =>
     events: ["TurnCompleted"],
     crewTags: [],
   });
-  for (let device = 0; device < 17; device++) {
+  for (let device = 0; device < 26; device++) {
     const registration = await pushes.device(`owner-${device}`);
     await world.call("createPushSubscription", {
       tenantId: TENANT_ID,
@@ -171,6 +171,7 @@ test("one alarm advances schedules and sends a bounded push batch", async (t) =>
   const triggerId = created.trigger.triggerId;
 
   const pausedAt = Date.now();
+  const writesBeforePause = world.tenantRowsWritten();
   const pausing = world.call("pauseSubscription", {
     tenantId: TENANT_ID,
     subscriptionId: subscription.subscriptionId,
@@ -178,14 +179,16 @@ test("one alarm advances schedules and sends a bounded push batch", async (t) =>
     now: pausedAt,
   });
   await pushes.firstPush();
+  const pauseWrites = world.tenantRowsWritten() - writesBeforePause;
+  assert.equal(pauseWrites, 0, `a pause fanned out to 26 devices wrote ${pauseWrites} rows and indexes`);
   assert.equal(pushes.received.length, 1);
   assert.equal(world.tenantStorage(TENANT_ID).alarmAt, pausedAt + 10_000);
   assert.equal(await world.alarmStep(), false);
-  assert.equal(world.tenantSql().exec("SELECT event_id FROM push_event_deliveries").toArray().length, 17);
+  assert.equal(world.tenantSql().exec("SELECT event_id FROM push_event_deliveries").toArray().length, 26);
   assert.equal(
     world.tenantSql().exec("SELECT payload FROM push_events").toArray().length,
     1,
-    "seventeen devices share one stored payload",
+    "twenty-six devices share one stored payload",
   );
   await world.tick(runAt - Date.now());
   const alarming = world.alarmFire();
@@ -202,7 +205,7 @@ test("one alarm advances schedules and sends a bounded push batch", async (t) =>
   assert.equal(pushes.received.length, 16);
   assert.equal(await world.alarmStep(), true);
   await world.settle();
-  assert.equal(pushes.received.length, 17);
+  assert.equal(pushes.received.length, 26);
   assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_event_deliveries").toArray(), []);
   assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_events").toArray(), []);
 });
