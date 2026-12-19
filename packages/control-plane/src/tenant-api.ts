@@ -33,7 +33,6 @@ import {
   CreatePushSubscriptionInputSchema,
   CreatePushSubscriptionResultSchema,
   CreateSecretSetInputSchema,
-  CreateSecretSetResultSchema,
   CreateSubscriptionInputSchema,
   CreateSubscriptionResultSchema,
   CreateTriggerInputSchema,
@@ -185,7 +184,6 @@ import {
   RunningTurnsByHostInputSchema,
   RunningTurnsByHostResultSchema,
   SecretKeySchema,
-  SecretSetForbiddenSchema,
   SecretSetSchema,
   SecretSetUnionRefusedSchema,
   SecretSetUnreadableSchema,
@@ -252,7 +250,7 @@ import {
   WriteClaudeSetupTokenInputSchema,
   WriteClaudeSetupTokenResultSchema,
 } from "@tumpel/schemas";
-import { TenantApiProtocol as SecretOwnershipProtocol } from "@tumpel/secret-schemas";
+import { CreateSecretSetResultSchema, TenantApiProtocol as SecretOwnershipProtocol } from "@tumpel/secret-schemas";
 import { z } from "zod";
 import { problem } from "./http.ts";
 import { ListSecretSetsInput } from "./secret-set-list.ts";
@@ -356,9 +354,6 @@ const ReadSecretSetKeysResultSchema = z.object({
   ]),
 });
 
-const CreateSecretSetOrForbiddenResultSchema = z.object({
-  written: z.union([...CreateSecretSetResultSchema.shape.written.options, SecretSetForbiddenSchema]),
-});
 const DeleteSecretSetOrArbiterInUseResultSchema = z.object({
   deleted: z.union([
     ...DeleteSecretSetResultSchema.shape.deleted.options,
@@ -513,7 +508,7 @@ export const TENANT_OPERATIONS = {
   supervisorUpdates: { input: SupervisorUpdatesInputSchema, result: SupervisorUpdatesResultSchema },
   listSecretSets: { input: ListSecretSetsInput, result: ListSecretSetsResultSchema },
   getSecretSet: { input: GetSecretSetInputSchema, result: GetSecretSetResultSchema },
-  createSecretSet: { input: CreateSecretSetInputSchema, result: CreateSecretSetOrForbiddenResultSchema },
+  createSecretSet: { input: CreateSecretSetInputSchema, result: CreateSecretSetResultSchema },
   updateSecretSet: { input: UpdateSecretSetInputSchema, result: UpdateSecretSetResultSchema },
   patchSecretSet: { input: PatchSecretSetInputSchema, result: PatchSecretSetResultSchema },
   setSecretMember: { input: SetSecretMemberInputSchema, result: SetSecretMemberResultSchema },
