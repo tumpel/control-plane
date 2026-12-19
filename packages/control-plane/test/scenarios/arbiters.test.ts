@@ -192,11 +192,13 @@ const stubProvider = (t: TestContext, reply: () => Response): string[] => {
 };
 
 const pointsOf = (world: World): { metric: string | undefined; dimensions: string[]; value: number | undefined }[] =>
-  world.dataPoints.map(({ blobs = [], doubles = [] }) => ({
-    metric: blobs[0],
-    dimensions: blobs.slice(4).filter((slot) => slot !== ""),
-    value: doubles[0],
-  }));
+  world.dataPoints
+    .filter(({ blobs }) => blobs?.[0]?.startsWith("arbiter.") ?? false)
+    .map(({ blobs = [], doubles = [] }) => ({
+      metric: blobs[0],
+      dimensions: blobs.slice(4).filter((slot) => slot !== ""),
+      value: doubles[0],
+    }));
 
 const QUESTION = {
   question: "Does this review pass?",
