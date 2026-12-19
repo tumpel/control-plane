@@ -1,11 +1,12 @@
 import { z } from "zod";
 import { base64Url, type Fetch, fromBase64Url, parseJson } from "./github.ts";
+import { readStreamWithin } from "./http.ts";
 
 export const CALLBACK_PATH = "/connectors/oauth/callback";
 export const STATE_PURPOSE = "tumpel-connector-state-v1";
 export const TURN_TOKEN_PURPOSE = "tumpel-connector-turn-token-v1";
 export const CALLBACK_BUDGET_MS = 600_000;
-export const PHASE_TIMEOUT_MS = 10_000;
+const PHASE_TIMEOUT_MS = 10_000;
 export const REFRESH_MARGIN_MS = 60_000;
 
 export const StateClaimsSchema = z.object({
@@ -34,6 +35,7 @@ export type Discovered = Endpoints & {
   authorizationEndpoint: string;
   registrationEndpoint: string;
   scopes: string[];
+  webhooksDocument?: unknown;
 };
 
 export type Failed<K extends string> = { kind: K; detail: string };
@@ -84,7 +86,7 @@ export const refusedAddress = (raw: string): string | null => {
 
 type Answer = { ok: true; status: number; body: unknown } | { ok: false; detail: string };
 
-const outbound = async (fetcher: Fetch, url: string, init: RequestInit): Promise<Answer> => {
+export const outbound = async (fetcher: Fetch, url: string, init: RequestInit, maxBytes?: number): Promise<Answer> => {
   const refused = refusedAddress(url);
   if (refused !== null) return { ok: false, detail: `the control plane never calls ${refused}` };
   const response = await fetcher(url, {
@@ -99,7 +101,18 @@ const outbound = async (fetcher: Fetch, url: string, init: RequestInit): Promise
   if (response.status >= 300 && response.status < 400) {
     return { ok: false, detail: `${url} answered a redirect, and the control plane follows none` };
   }
-  const text = await response.text();
+  const body =
+    maxBytes === undefined || response.body === null
+      ? response.text()
+      : readStreamWithin(response.body, maxBytes).then((bytes) =>
+          bytes === null ? null : new TextDecoder().decode(bytes),
+        );
+  const text = await body.catch((error: unknown) => ({
+    ok: false as const,
+    detail: `${url} response could not be read: ${error instanceof Error ? error.message : String(error)}`,
+  }));
+  if (text === null) return { ok: false, detail: `${url} response exceeds ${maxBytes} bytes` };
+  if (typeof text !== "string") return text;
   return { ok: true, status: response.status, body: parseJson(text) };
 };
 
@@ -107,6 +120,7 @@ const ResourceMetadataSchema = z.object({
   resource: z.string(),
   authorization_servers: z.array(z.string()).min(1),
   scopes_supported: z.array(z.string()).optional(),
+  webhooks_document: z.unknown().optional(),
 });
 
 const ServerMetadataSchema = z.object({
@@ -202,6 +216,7 @@ export const discover = async (
       tokenEndpoint: metadata.token_endpoint,
       registrationEndpoint: metadata.registration_endpoint,
       scopes,
+      webhooksDocument: resource.value.webhooks_document,
     },
   };
 };

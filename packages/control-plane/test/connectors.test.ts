@@ -9,6 +9,7 @@ import {
   turnToken,
   turnTokenMatches,
 } from "../src/connector-oauth.ts";
+import { discoverConnectorWebhook } from "../src/connector-webhook-discovery.ts";
 import { RESOURCE, SERVER, served } from "./oauth-provider.ts";
 
 test("refusedAddress blocks private, loopback, link-local and local hosts and plain http", () => {
@@ -37,7 +38,10 @@ test("refusedAddress blocks private, loopback, link-local and local hosts and pl
 test("discover pins the resource and issuer and asks offline_access when advertised", async () => {
   const found = await discover(
     served({
-      "https://mcp.example.com/.well-known/oauth-protected-resource/mcp": RESOURCE,
+      "https://mcp.example.com/.well-known/oauth-protected-resource/mcp": {
+        ...RESOURCE,
+        body: { ...RESOURCE.body, webhooks_document: "/openapi.json" },
+      },
       "https://auth.example.com/.well-known/oauth-authorization-server": { status: 200, body: SERVER },
     }),
     "https://mcp.example.com/mcp",
@@ -47,6 +51,120 @@ test("discover pins the resource and issuer and asks offline_access when adverti
   assert.equal(found.discovered.issuer, "https://auth.example.com");
   assert.equal(found.discovered.resource, "https://mcp.example.com/mcp");
   assert.deepEqual(found.discovered.scopes, ["read", "offline_access"]);
+  assert.equal(found.discovered.webhooksDocument, "/openapi.json");
+});
+
+const WEBHOOK_DOCUMENT = {
+  openapi: "3.1.0",
+  webhooks: { "answer.posted": {}, "item.created": {} },
+  "x-webhook-subscription": { create: "register", delete: "remove" },
+  paths: {
+    "/webhooks": { post: { operationId: "register" } },
+    "/webhooks/{id}": { delete: { operationId: "remove" } },
+  },
+};
+
+test("webhook discovery uses the document's event names and resolves its subscription operations", async () => {
+  const found = await discoverConnectorWebhook(
+    async (url, init) => {
+      assert.equal(url, "https://mcp.example.com/api/openapi.json");
+      assert.equal(init.redirect, "manual");
+      return Response.json({ ...WEBHOOK_DOCUMENT, servers: [{ url: "./v2" }] });
+    },
+    "https://mcp.example.com/mcp",
+    "/api/openapi.json",
+  );
+  assert.deepEqual(found, {
+    kind: "Discovered",
+    events: ["answer.posted", "item.created"],
+    create: new URL("https://mcp.example.com/api/v2/webhooks"),
+    deletePath: "/api/v2/webhooks/{id}",
+  });
+});
+
+test("webhook discovery refuses a foreign document, a redirect and a foreign subscription operation", async () => {
+  const resource = "https://mcp.example.com/mcp";
+  const foreign = await discoverConnectorWebhook(
+    async () => assert.fail("the foreign document must not be fetched"),
+    resource,
+    "https://other.example.com/openapi.json",
+  );
+  assert.equal(foreign.kind, "Failed");
+
+  const redirected = await discoverConnectorWebhook(
+    async () => Response.redirect("https://mcp.example.com/elsewhere"),
+    resource,
+    "/openapi.json",
+  );
+  assert.deepEqual(redirected, {
+    kind: "Failed",
+    detail: "https://mcp.example.com/openapi.json answered a redirect, and the control plane follows none",
+  });
+
+  const paths = {
+    ...WEBHOOK_DOCUMENT.paths,
+    "/webhooks/{id}": { delete: { operationId: "remove", servers: [{ url: "https://other.example.com" }] } },
+  };
+  const offOrigin = await discoverConnectorWebhook(
+    async () => Response.json({ ...WEBHOOK_DOCUMENT, paths }),
+    resource,
+    "/openapi.json",
+  );
+  assert.equal(offOrigin.kind, "Failed");
+});
+
+test("webhook discovery stops reading beyond the document bound", async () => {
+  let cancelled = false;
+  const oversized = new ReadableStream<Uint8Array>({
+    pull: (controller) => controller.enqueue(new Uint8Array(128 * 1024)),
+    cancel: () => {
+      cancelled = true;
+    },
+  });
+  const found = await discoverConnectorWebhook(
+    async () => new Response(oversized),
+    "https://mcp.example.com/mcp",
+    "/openapi.json",
+  );
+  assert.deepEqual(found, {
+    kind: "Failed",
+    detail: "https://mcp.example.com/openapi.json response exceeds 262144 bytes",
+  });
+  assert.equal(cancelled, true);
+});
+
+test("webhook discovery reports the cause of failed requests and body reads", async () => {
+  const resource = "https://mcp.example.com/mcp";
+  const request = await discoverConnectorWebhook(
+    async () => Promise.reject(new Error("DNS lookup failed")),
+    resource,
+    "/openapi.json",
+  );
+  assert.deepEqual(request, {
+    kind: "Failed",
+    detail: "https://mcp.example.com/openapi.json did not answer within 10 s: DNS lookup failed",
+  });
+
+  const stream = new ReadableStream<Uint8Array>({
+    start: (controller) => controller.error(new Error("connection closed")),
+  });
+  const body = await discoverConnectorWebhook(async () => new Response(stream), resource, "/openapi.json");
+  assert.deepEqual(body, {
+    kind: "Failed",
+    detail: "https://mcp.example.com/openapi.json response could not be read: connection closed",
+  });
+});
+
+test("webhook discovery treats an empty successful response as an invalid document", async () => {
+  const found = await discoverConnectorWebhook(
+    async () => new Response(null),
+    "https://mcp.example.com/mcp",
+    "/openapi.json",
+  );
+  assert.deepEqual(found, {
+    kind: "Failed",
+    detail: "The webhook document must use OpenAPI 3.1 and name both subscription operations",
+  });
 });
 
 test("discover refuses a server without dynamic client registration", async () => {

@@ -5345,14 +5345,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
       owners === null || target === null
         ? credential.variables
         : withOwnerTokens(credential.variables, owners.value, target);
-    const variables = [...repositoryVariables, ...recallVariables];
+    const variables = [...repositoryVariables, ...recallVariables].filter(({ name }) => name !== "TUMPEL_SESSION_ID");
     const spine = durableDb(this.ctx.storage, tenantSchema)
       .select({ spineItem: tenantSchema.sessionSpineItems.spineItem })
       .from(tenantSchema.sessionSpineItems)
       .where(eq(tenantSchema.sessionSpineItems.sessionId, session.session_id))
       .get();
     if (spine !== undefined) variables.push({ name: "RECALL_SPINE_ITEM", value: spine.spineItem });
-    variables.push({ name: "RECALL_PROVIDER_SESSION_ID", value: session.session_id });
     variables.push({ name: "TUMPEL_SESSION_ID", value: session.session_id });
     if (tumpelMcp) variables.push({ name: "TUMPEL_ENDPOINT", value: session.endpoint });
     if (recall !== undefined) {
