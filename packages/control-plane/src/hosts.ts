@@ -5,12 +5,13 @@ import {
   type HostLabelsPatchSchema,
   MintedEnrolmentTokenSchema,
 } from "@tumpel/schemas";
-import { and, eq, gte, lte, ne, sql } from "drizzle-orm";
+import { and, eq, gt, gte, inArray, lte, ne, type SQL, sql } from "drizzle-orm";
 import type { z } from "zod";
 import { ANTIGRAVITY_GUEST_PROTOCOL, decodeBase64 } from "./channel/protocol.ts";
 import { randomToken, sha256Hex, TOKEN_PATTERN } from "./crypto";
-import { hostGuestProtocols, hosts as hostsTable } from "./db/central-schema.ts";
+import { enrolmentTokens, hostChannelProtocols, hostGuestProtocols, hosts as hostsTable } from "./db/central-schema.ts";
 import { centralDb } from "./db/client.ts";
+import { boundValue, columnDefault } from "./db/values.ts";
 import { type HostEntry, HostEntrySchema, type HostRecord } from "./host-record";
 import { type Refused, refuse } from "./http";
 import { newId } from "./id.ts";
@@ -27,9 +28,6 @@ export type EnrolmentToken = z.infer<typeof EnrolmentTokenSchema>;
 export type HostEnrol = z.infer<typeof HostEnrolSchema>;
 
 export type Outcome<T> = { ok: true; value: T } | Refused;
-
-const HOST_COLUMNS =
-  "host_id, tenant_id, name, state, architecture, cpu_count, memory_bytes, public_key, supervisor_version, created_at, updated_at";
 
 const toHost = (row: typeof hostsTable.$inferSelect): HostEntry =>
   HostEntrySchema.parse({
@@ -51,30 +49,16 @@ const protocolsOf = async (db: D1Database, hostIds: string[]): Promise<Record<st
     hostIds.map((hostId) => [hostId, { ...NO_PROTOCOLS }]),
   );
   if (hostIds.length === 0) return byHost;
-  const marks = hostIds.map(() => "?").join(", ");
-  const [channel, guest] = await db.batch<{ host_id: string; oldest: number; version: number }>([
-    db
-      .prepare(
-        `SELECT host_id, channel_protocol_oldest AS oldest, channel_protocol_version AS version FROM host_channel_protocols WHERE host_id IN (${marks})`,
-      )
-      .bind(...hostIds),
-    db
-      .prepare(
-        `SELECT host_id, guest_protocol_oldest AS oldest, guest_protocol_version AS version FROM host_guest_protocols WHERE host_id IN (${marks})`,
-      )
-      .bind(...hostIds),
+  const central = centralDb(db);
+  const [channel, guest] = await central.batch([
+    central.select().from(hostChannelProtocols).where(inArray(hostChannelProtocols.hostId, hostIds)),
+    central.select().from(hostGuestProtocols).where(inArray(hostGuestProtocols.hostId, hostIds)),
   ]);
-  for (const row of channel?.results ?? []) {
-    byHost[row.host_id] = {
-      ...NO_PROTOCOLS,
-      channelProtocol: { state: "Reported", channelProtocolOldest: row.oldest, channelProtocolVersion: row.version },
-    };
+  for (const { hostId, ...reported } of channel) {
+    byHost[hostId] = { ...NO_PROTOCOLS, channelProtocol: { state: "Reported", ...reported } };
   }
-  for (const row of guest?.results ?? []) {
-    byHost[row.host_id] = {
-      ...(byHost[row.host_id] ?? NO_PROTOCOLS),
-      guestProtocol: { state: "Reported", guestProtocolOldest: row.oldest, guestProtocolVersion: row.version },
-    };
+  for (const { hostId, ...reported } of guest) {
+    byHost[hostId] = { ...(byHost[hostId] ?? NO_PROTOCOLS), guestProtocol: { state: "Reported", ...reported } };
   }
   return byHost;
 };
@@ -91,13 +75,18 @@ export const mintEnrolmentToken = async (
   const token = randomToken();
   const enrolmentTokenId = newId();
   const expiresAt = now + expiresInSeconds * 1000;
-  await db
-    .prepare(
-      `INSERT INTO enrolment_tokens (enrolment_token_id, token_sha256, tenant_id, principal_id, state, expires_at, created_at, updated_at)
-      VALUES (?, ?, ?, ?, 'Unused', ?, ?, ?)`,
-    )
-    .bind(enrolmentTokenId, await sha256Hex(token), caller.tenantId, caller.principalId, expiresAt, now, now)
-    .run();
+  await centralDb(db)
+    .insert(enrolmentTokens)
+    .values({
+      enrolmentTokenId,
+      tokenSha256: await sha256Hex(token),
+      tenantId: caller.tenantId,
+      principalId: caller.principalId,
+      state: "Unused",
+      expiresAt,
+      createdAt: now,
+      updatedAt: now,
+    });
   return MintedEnrolmentTokenSchema.parse({
     enrolmentToken: {
       enrolmentTokenId,
@@ -117,33 +106,24 @@ export const mintEnrolmentToken = async (
   });
 };
 
+const unusedTokens = (token: SQL | undefined, now: number) =>
+  and(token, eq(enrolmentTokens.state, "Unused"), gt(enrolmentTokens.expiresAt, now));
+
 export const listEnrolmentTokens = async (db: D1Database, tenantId: string, now: number): Promise<EnrolmentToken[]> => {
-  const { results } = await db
-    .prepare(
-      `SELECT enrolment_token_id, tenant_id, principal_id, state, expires_at, created_at, updated_at
-      FROM enrolment_tokens WHERE tenant_id = ? AND state = 'Unused' AND expires_at > ? ORDER BY created_at`,
-    )
-    .bind(tenantId, now)
-    .all<{
-      enrolment_token_id: string;
-      tenant_id: string;
-      principal_id: string;
-      state: string;
-      expires_at: number;
-      created_at: number;
-      updated_at: number;
-    }>();
-  return results.map((row) =>
-    EnrolmentTokenSchema.parse({
-      enrolmentTokenId: row.enrolment_token_id,
-      tenantId: row.tenant_id,
-      principalId: row.principal_id,
-      state: row.state,
-      expiresAt: new Date(row.expires_at).toISOString(),
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    }),
-  );
+  const rows = await centralDb(db)
+    .select({
+      enrolmentTokenId: enrolmentTokens.enrolmentTokenId,
+      tenantId: enrolmentTokens.tenantId,
+      principalId: enrolmentTokens.principalId,
+      state: enrolmentTokens.state,
+      expiresAt: enrolmentTokens.expiresAt,
+      createdAt: enrolmentTokens.createdAt,
+      updatedAt: enrolmentTokens.updatedAt,
+    })
+    .from(enrolmentTokens)
+    .where(unusedTokens(eq(enrolmentTokens.tenantId, tenantId), now))
+    .orderBy(enrolmentTokens.createdAt);
+  return rows.map((row) => EnrolmentTokenSchema.parse({ ...row, expiresAt: new Date(row.expiresAt).toISOString() }));
 };
 
 export const revokeEnrolmentToken = async (
@@ -152,14 +132,16 @@ export const revokeEnrolmentToken = async (
   enrolmentTokenId: string,
   now: number,
 ): Promise<Outcome<null>> => {
-  const revoked = await db
-    .prepare(
-      `DELETE FROM enrolment_tokens WHERE tenant_id = ? AND enrolment_token_id = ? AND state = 'Unused' AND expires_at > ?
-      RETURNING enrolment_token_id`,
+  const revoked = await centralDb(db)
+    .delete(enrolmentTokens)
+    .where(
+      unusedTokens(
+        and(eq(enrolmentTokens.tenantId, tenantId), eq(enrolmentTokens.enrolmentTokenId, enrolmentTokenId)),
+        now,
+      ),
     )
-    .bind(tenantId, enrolmentTokenId, now)
-    .all();
-  if (revoked.results.length === 1) return { ok: true, value: null };
+    .returning({ enrolmentTokenId: enrolmentTokens.enrolmentTokenId });
+  if (revoked.length === 1) return { ok: true, value: null };
   return refuse(404, {
     code: "NotFound",
     title: "No such enrolment token",
@@ -186,10 +168,13 @@ export const enrolHost = async (env: Env, body: HostEnrol, now: number): Promise
   });
   if (!TOKEN_PATTERN.test(body.enrolmentToken)) return unknown;
   const tokenHash = await sha256Hex(body.enrolmentToken);
-  const token = await env.DB.prepare("SELECT tenant_id, state, expires_at FROM enrolment_tokens WHERE token_sha256 = ?")
-    .bind(tokenHash)
-    .first<{ tenant_id: string; state: string; expires_at: number }>();
-  if (token === null) return unknown;
+  const db = centralDb(env.DB);
+  const token = await db
+    .select({ tenantId: enrolmentTokens.tenantId, state: enrolmentTokens.state, expiresAt: enrolmentTokens.expiresAt })
+    .from(enrolmentTokens)
+    .where(eq(enrolmentTokens.tokenSha256, tokenHash))
+    .get();
+  if (token === undefined) return unknown;
   const spent = refuse(410, {
     code: "EnrolmentTokenSpent",
     title: "Enrolment token spent",
@@ -197,42 +182,57 @@ export const enrolHost = async (env: Env, body: HostEnrol, now: number): Promise
     fix: mintFix,
   });
   if (token.state === "Spent") return spent;
-  if (token.expires_at <= now) {
+  if (token.expiresAt <= now) {
     return refuse(410, {
       code: "EnrolmentTokenExpired",
       title: "Enrolment token expired",
-      detail: `this enrolment token expired at ${new Date(token.expires_at).toISOString()}`,
+      detail: `this enrolment token expired at ${new Date(token.expiresAt).toISOString()}`,
       fix: mintFix,
     });
   }
   const hostId = newId();
   await env.HOST.get(env.HOST.idFromName(hostId)).register(hostId, body.publicKey);
-  const [inserted] = await env.DB.batch([
-    env.DB.prepare(
-      `INSERT INTO hosts (${HOST_COLUMNS})
-      SELECT ?, tenant_id, ?, 'Enrolled', ?, ?, ?, ?, ?, ?, ?
-      FROM enrolment_tokens WHERE token_sha256 = ? AND state = 'Unused' AND expires_at > ?`,
-    ).bind(
-      hostId,
-      body.name,
-      body.architecture,
-      body.cpuCount,
-      body.memoryBytes,
-      body.publicKey,
-      body.supervisorVersion,
-      now,
-      now,
-      tokenHash,
-      now,
+  const byHash = eq(enrolmentTokens.tokenSha256, tokenHash);
+  const [inserted] = await db.batch([
+    db.insert(hostsTable).select(
+      db
+        .select({
+          hostId: boundValue("hostId", hostId),
+          tenantId: enrolmentTokens.tenantId,
+          name: boundValue("name", body.name),
+          state: boundValue("state", "Enrolled"),
+          architecture: boundValue("architecture", body.architecture),
+          cpuCount: boundValue("cpuCount", body.cpuCount),
+          memoryBytes: boundValue("memoryBytes", body.memoryBytes),
+          publicKey: boundValue("publicKey", body.publicKey),
+          supervisorVersion: boundValue("supervisorVersion", body.supervisorVersion),
+          createdAt: boundValue("createdAt", now),
+          updatedAt: boundValue("updatedAt", now),
+          labels: columnDefault("labels", hostsTable.labels),
+          health: columnDefault("health", hostsTable.health),
+          memoryOversubscriptionPercent: columnDefault(
+            "memoryOversubscriptionPercent",
+            hostsTable.memoryOversubscriptionPercent,
+          ),
+          diskOversubscriptionPercent: columnDefault(
+            "diskOversubscriptionPercent",
+            hostsTable.diskOversubscriptionPercent,
+          ),
+          placement: columnDefault("placement", hostsTable.placement),
+          runtime: columnDefault("runtime", hostsTable.runtime),
+        })
+        .from(enrolmentTokens)
+        .where(unusedTokens(byHash, now)),
     ),
-    env.DB.prepare(
-      "UPDATE enrolment_tokens SET state = 'Spent', updated_at = ? WHERE token_sha256 = ? AND state = 'Unused'",
-    ).bind(now, tokenHash),
+    db
+      .update(enrolmentTokens)
+      .set({ state: "Spent", updatedAt: now })
+      .where(and(byHash, eq(enrolmentTokens.state, "Unused"))),
   ]);
-  if (!inserted?.meta.changes) return spent;
-  const entry = await hostOf(env.DB, token.tenant_id, hostId);
+  if (inserted.meta.changes === 0) return spent;
+  const entry = await hostOf(env.DB, token.tenantId, hostId);
   if (entry === null) throw new Error(`host ${hostId} was enrolled and then not found`);
-  const [host] = await hostRecords(env, token.tenant_id, [entry]);
+  const [host] = await hostRecords(env, token.tenantId, [entry]);
   if (host === undefined) throw new Error(`host ${hostId} was enrolled and then lost its record`);
   return { ok: true, value: host };
 };
@@ -350,6 +350,8 @@ export const hostNotFound = (hostId: string): Refused =>
     fix: "List your hosts and use one of their ids",
   });
 
+const laterThan = (now: number) => sql<number>`MAX(${now}, ${hostsTable.updatedAt} + 1)`;
+
 export const HOST_DRAIN_MS = 4 * 60 * 60 * 1000;
 
 export const revokeHost = async (
@@ -363,12 +365,13 @@ export const revokeHost = async (
   if (entry === null) return hostNotFound(hostId);
   const [host] = await hostRecords(env, tenantId, [entry]);
   if (host === undefined) throw new Error(`host ${hostId} was read and then lost its record`);
-  const revoked = await env.DB.prepare(
-    "UPDATE hosts SET state = 'Revoked', updated_at = MAX(?, updated_at + 1) WHERE host_id = ? AND tenant_id = ? RETURNING updated_at, name",
-  )
-    .bind(now, hostId, tenantId)
-    .first<{ updated_at: number; name: string }>();
-  if (revoked === null) return hostNotFound(hostId);
+  const revoked = await centralDb(env.DB)
+    .update(hostsTable)
+    .set({ state: "Revoked", updatedAt: laterThan(now) })
+    .where(and(eq(hostsTable.hostId, hostId), eq(hostsTable.tenantId, tenantId)))
+    .returning({ updatedAt: hostsTable.updatedAt, name: hostsTable.name })
+    .get();
+  if (revoked === undefined) return hostNotFound(hostId);
   await tenantApi(env.TENANT, tenantId).call("revokeHost", {
     tenantId,
     hostId,
@@ -383,7 +386,7 @@ export const revokeHost = async (
       ...NO_SUPERVISOR_UPDATES,
       ...NO_PROTOCOLS,
       state: "Revoked",
-      updatedAt: revoked.updated_at,
+      updatedAt: revoked.updatedAt,
       presence: "Offline",
     },
   };
@@ -418,14 +421,14 @@ export const setHostLabels = async (
   const host = await hostOf(db, tenantId, hostId);
   if (host === null) return hostNotFound(hostId);
   if (host.state === "Revoked") return hostRevoked(hostId);
-  const labelled = await db
-    .prepare(
-      "UPDATE hosts SET labels = ?, updated_at = MAX(?, updated_at + 1) WHERE host_id = ? AND tenant_id = ? RETURNING updated_at",
-    )
-    .bind(JSON.stringify(labels), now, hostId, tenantId)
-    .first<{ updated_at: number }>();
-  if (labelled === null) throw new Error(`host ${hostId} was read and then not found to label`);
-  return { ok: true, value: { ...host, labels, updatedAt: labelled.updated_at } };
+  const labelled = await centralDb(db)
+    .update(hostsTable)
+    .set({ labels: JSON.stringify(labels), updatedAt: laterThan(now) })
+    .where(and(eq(hostsTable.hostId, hostId), eq(hostsTable.tenantId, tenantId)))
+    .returning({ updatedAt: hostsTable.updatedAt })
+    .get();
+  if (labelled === undefined) throw new Error(`host ${hostId} was read and then not found to label`);
+  return { ok: true, value: { ...host, labels, updatedAt: labelled.updatedAt } };
 };
 
 export const patchHost = async (
@@ -446,7 +449,7 @@ export const patchHost = async (
       diskOversubscriptionPercent: patch.diskOversubscriptionPercent,
       placement: patch.placement,
       runtime: patch.runtime === undefined ? undefined : JSON.stringify({ ...host.runtime, ...patch.runtime }),
-      updatedAt: sql`MAX(${now}, ${hostsTable.updatedAt} + 1)`,
+      updatedAt: laterThan(now),
     })
     .where(
       and(
@@ -522,7 +525,7 @@ export const patchHostLabels = async (
           ORDER BY part, at
         )
       )`,
-      updatedAt: sql`MAX(${now}, ${hostsTable.updatedAt} + 1)`,
+      updatedAt: laterThan(now),
     })
     .where(and(eq(hostsTable.hostId, hostId), eq(hostsTable.tenantId, tenantId), ne(hostsTable.state, "Revoked")))
     .returning()

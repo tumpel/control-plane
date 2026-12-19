@@ -1,6 +1,8 @@
 import { DeployDrainSchema, type ReleaseRolloutSchema } from "@tumpel/schemas";
 import type { z } from "zod";
 import { sameSecret } from "./crypto";
+import { hosts as hostsTable } from "./db/central-schema.ts";
+import { centralDb } from "./db/client.ts";
 import { issues, json, type Problem, problem } from "./http";
 import { bearerOf } from "./identity";
 import type { Env } from "./index";
@@ -66,18 +68,18 @@ export const handleReleaseRollout = async (request: Request, _url: URL, env: Env
     });
   }
   if (!sameSecret(bearerOf(request), drainToken(await object.text()))) return tokenRefused();
-  const { results } = await env.DB.prepare("SELECT DISTINCT tenant_id FROM hosts").all<{ tenant_id: string }>();
+  const results = await centralDb(env.DB).selectDistinct({ tenantId: hostsTable.tenantId }).from(hostsTable);
   const tenants = await Promise.all(
-    results.map(async ({ tenant_id }) => {
-      const tenant = tenantApi(env.TENANT, tenant_id);
+    results.map(async ({ tenantId }) => {
+      const tenant = tenantApi(env.TENANT, tenantId);
       const [{ running }, { usage }] = await Promise.all([
         tenant.call("runningTurnsByHost", {}),
-        tenant.call("listHostUsage", { tenantId: tenant_id }),
+        tenant.call("listHostUsage", { tenantId }),
       ]);
       const heard = usage.filter((report) => report.present);
       const heardIds = new Set(heard.map((report) => report.hostId));
       return {
-        running: running.filter((each) => heardIds.has(each.hostId)).map((each) => ({ ...each, tenantId: tenant_id })),
+        running: running.filter((each) => heardIds.has(each.hostId)).map((each) => ({ ...each, tenantId })),
         protocols: heard.map((report) => report.channelProtocol),
       };
     }),
