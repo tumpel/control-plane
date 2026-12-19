@@ -352,7 +352,7 @@ export const TOOLS: ToolDefinition[] = [
     "POST",
     "/v1/hosts/{hostId}/revoke",
     HostPathSchema,
-    "Revoke a host: its channel closes and it cannot connect again.",
+    "Revoke a host: it takes no new work, its idle sessions move off it, and its running turns get up to four hours to finish and snapshot while it stays connected. Then its channel closes and it cannot connect again, and a session still running on it fails.",
   ),
   rest(
     "tumpel_host_remove",

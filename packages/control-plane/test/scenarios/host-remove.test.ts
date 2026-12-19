@@ -71,18 +71,18 @@ const sendTurn = async (world: World, sessionId: string, prompt: string): Promis
   return TurnSchema.parse(await sent.json()).turnId;
 };
 
-const stops = (world: World, sessionId: string): number =>
+const entered = (world: World, sessionId: string, name: string): number =>
   world
     .tenantSql()
     .exec("SELECT payload FROM events")
     .toArray()
     .map((row) => JSON.parse(String(row.payload)) as { event: string; sessionId?: string })
-    .filter((event) => event.event === "SessionStopped" && event.sessionId === sessionId).length;
+    .filter((event) => event.event === name && event.sessionId === sessionId).length;
 
 const ledgerSent = (world: World, hostId: string): number =>
   Number(world.hostStorage(hostId).sql.exec("SELECT sent FROM ledger").toArray()[0]?.sent ?? 0);
 
-test("removing a host with a running turn and a queued one fails the running turn once, stops the session, and starts the queued turn on another host from the saved snapshot", async (t) => {
+test("removing a host with a running turn and a queued one fails both turns HostRevoked once and fails the session, offering nothing to another host", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
@@ -97,7 +97,6 @@ test("removing a host with a running turn and a queued one fails the running tur
   const queued = await sendTurn(world, session.sessionId, "wait behind the running turn");
   assert.equal((await readTurn(world, queued)).state, "Offered");
   const sentBefore = ledgerSent(world, host.hostId);
-  const stoppedBefore = stops(world, session.sessionId);
   const other = await world.online(world.owner, "host-2", { protocolVersion: 44 });
   other.quiet();
 
@@ -107,19 +106,17 @@ test("removing a host with a running turn and a queued one fails the running tur
   const failed = await readTurn(world, running);
   assert.deepEqual([failed.state, failed.state === "Failed" && failed.reason], ["Failed", "HostRevoked"]);
   assert.deepEqual(failures(world, running), { events: 1, rows: 1 });
-  assert.equal(stops(world, session.sessionId), stoppedBefore + 1);
+  const cancelled = await readTurn(world, queued);
+  assert.deepEqual([cancelled.state, cancelled.state === "Failed" && cancelled.reason], ["Failed", "HostRevoked"]);
+  assert.deepEqual(failures(world, queued), { events: 1, rows: 1 });
+  assert.equal((await world.session(session.sessionId)).state, "Failed");
+  assert.equal(entered(world, session.sessionId, "SessionFailed"), 1);
+  assert.equal(entered(world, session.sessionId, "SessionStopped"), 0);
   assert.equal(ledgerSent(world, host.hostId), sentBefore);
   assert.equal(centralRows(world, host.hostId), 0);
   assert.deepEqual(await listed(world, "/v1/hosts", host.hostId), []);
   assert.deepEqual(await listed(world, "/v1/hosts/usage", host.hostId), []);
-
-  const restoring = await other.next("TurnOffer");
-  assert.deepEqual([restoring.turnId, restoring.snapshots.length], [queued, 1]);
-  const moved = await world.fetch(world.owner, "GET", `/v1/sessions/${session.sessionId}`);
-  const movedSession = SessionSchema.parse(await moved.json());
-  assert.ok("hostId" in movedSession);
-  assert.equal(movedSession.hostId, other.hostId);
-  assert.equal(ledgerSent(world, host.hostId), sentBefore);
+  assert.deepEqual(other.received("TurnOffer"), []);
 });
 
 test("two removals racing on a running turn answer 204 and 404 and fail the turn once", async (t) => {
@@ -142,11 +139,11 @@ test("two removals racing on a running turn answer 204 and 404 and fail the turn
     }
     return list(options);
   });
-  const tenant = world.tenantSteps() as unknown as { forgetHostUsage(...args: unknown[]): Promise<void> };
-  const forget = tenant.forgetHostUsage.bind(tenant);
+  const tenant = world.tenantSteps() as unknown as { revokeHost(...args: unknown[]): Promise<void> };
+  const forget = tenant.revokeHost.bind(tenant);
   const secondForgets = Promise.withResolvers<void>();
   let forgets = 0;
-  t.mock.method(tenant, "forgetHostUsage", (...args: unknown[]) => {
+  t.mock.method(tenant, "revokeHost", (...args: unknown[]) => {
     forgets += 1;
     if (forgets === 2) secondForgets.resolve();
     return forget(...args);
@@ -167,7 +164,7 @@ test("two removals racing on a running turn answer 204 and 404 and fail the turn
   assert.equal(centralRows(world, host.hostId), 0);
 });
 
-test("a held turn behind an unanswered snapshot on a removed host is placed only after its request fails, from the last stored snapshot, and overlapping removals fail each request and turn once", async (t) => {
+test("a held turn behind an unanswered snapshot on a removed host fails HostRevoked with its session, and overlapping removals fail each request and turn once", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
@@ -222,26 +219,6 @@ test("a held turn behind an unanswered snapshot on a removed host is placed only
   assert.equal((await readTurn(world, held)).state, "Offered");
   const other = await world.online(world.owner, "host-2", { protocolVersion: 44 });
   other.quiet();
-  await other.reports({ memoryHeldMib: 2048 });
-
-  const otherChannel = world.hostChannel(other.hostId) as unknown as {
-    send(message: { type: string }): Promise<string>;
-  };
-  const send = otherChannel.send.bind(otherChannel);
-  const failuresAtOffer: string[][] = [];
-  t.mock.method(otherChannel, "send", (message: { type: string }) => {
-    if (message.type === "TurnOffer")
-      failuresAtOffer.push(
-        snapshotIds.flatMap((snapshotId) =>
-          world
-            .tenantSql()
-            .exec("SELECT reason FROM snapshot_failures WHERE snapshot_id = ?", snapshotId)
-            .toArray()
-            .map((row) => String(row.reason)),
-        ),
-      );
-    return send(message);
-  });
   const tailRead = Promise.withResolvers<void>();
   const tail = Promise.withResolvers<void>();
   const list = world.store.list.bind(world.store);
@@ -252,31 +229,20 @@ test("a held turn behind an unanswered snapshot on a removed host is placed only
     }
     return list(options);
   });
-  const tenant = world.tenantSteps() as unknown as {
-    forgetHostUsage(...args: unknown[]): Promise<void>;
-    hostHeartbeat(...args: unknown[]): Promise<void>;
-  };
-  const forget = tenant.forgetHostUsage.bind(tenant);
+  const tenant = world.tenantSteps() as unknown as { revokeHost(...args: unknown[]): Promise<void> };
+  const forget = tenant.revokeHost.bind(tenant);
   const secondForgets = Promise.withResolvers<void>();
   let forgets = 0;
-  t.mock.method(tenant, "forgetHostUsage", (...args: unknown[]) => {
+  t.mock.method(tenant, "revokeHost", (...args: unknown[]) => {
     forgets += 1;
     if (forgets === 2) secondForgets.resolve();
     return forget(...args);
-  });
-  const heartbeat = tenant.hostHeartbeat.bind(tenant);
-  const otherBeat = Promise.withResolvers<void>();
-  t.mock.method(tenant, "hostHeartbeat", async (...args: unknown[]) => {
-    await heartbeat(...args);
-    if (args[1] === other.hostId) otherBeat.resolve();
   });
 
   const first = world.fetch(world.owner, "DELETE", `/v1/hosts/${host.hostId}`);
   let second: Promise<Response> | undefined;
   try {
     await within("the first removal to read the running turn's transcript", tailRead.promise);
-    other.report({ memoryHeldMib: 0 });
-    await within("host-2's heartbeat to land during the removal", otherBeat.promise);
     second = world.fetch(world.owner, "DELETE", `/v1/hosts/${host.hostId}`);
     await within("the second removal to reach the tenant", secondForgets.promise);
   } finally {
@@ -284,13 +250,11 @@ test("a held turn behind an unanswered snapshot on a removed host is placed only
   }
   assert.deepEqual([(await first).status, (await second).status].sort(), [204, 404]);
 
-  const placed = await other.next("TurnOffer");
-  assert.equal(placed.turnId, held);
-  assert.deepEqual(
-    placed.snapshots.map((snapshot) => snapshot.snapshotSeq),
-    [1],
-  );
-  assert.deepEqual(failuresAtOffer, [["NotAnswered"]]);
+  const cancelled = await readTurn(world, held);
+  assert.equal(cancelled.state === "Failed" && cancelled.reason, "HostRevoked");
+  assert.deepEqual(failures(world, held), { events: 1, rows: 1 });
+  assert.equal(await state(), "Failed");
+  assert.deepEqual(other.received("TurnOffer"), []);
   assert.deepEqual(
     snapshotIds.map(
       (snapshotId) =>

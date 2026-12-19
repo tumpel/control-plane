@@ -109,6 +109,7 @@ import { effectiveVersions, HARNESS_CATALOG } from "./harness-catalog";
 import type { HostChannel } from "./host-channel";
 import {
   enrolHost,
+  HOST_DRAIN_MS,
   hostNotFound,
   hostOf,
   hostReads,
@@ -1592,7 +1593,7 @@ const handleHost = async (request: Request, url: URL, env: Env): Promise<Respons
     return removed.ok ? noContent() : refusal(removed);
   }
   if (revoking) {
-    const revoked = await revokeHost(env, caller.tenantId, hostId, Date.now());
+    const revoked = await revokeHost(env, caller.tenantId, hostId, Date.now(), HOST_DRAIN_MS);
     return revoked.ok ? json(revoked.value) : refusal(revoked);
   }
   const host = await hostOf(env.DB, caller.tenantId, hostId);

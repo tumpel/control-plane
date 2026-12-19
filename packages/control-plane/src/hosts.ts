@@ -350,7 +350,15 @@ export const hostNotFound = (hostId: string): Refused =>
     fix: "List your hosts and use one of their ids",
   });
 
-export const revokeHost = async (env: Env, tenantId: string, hostId: string, now: number): Promise<Outcome<Host>> => {
+export const HOST_DRAIN_MS = 4 * 60 * 60 * 1000;
+
+export const revokeHost = async (
+  env: Env,
+  tenantId: string,
+  hostId: string,
+  now: number,
+  drainMs: number,
+): Promise<Outcome<Host>> => {
   const entry = await hostOf(env.DB, tenantId, hostId);
   if (entry === null) return hostNotFound(hostId);
   const [host] = await hostRecords(env, tenantId, [entry]);
@@ -361,8 +369,13 @@ export const revokeHost = async (env: Env, tenantId: string, hostId: string, now
     .bind(now, hostId, tenantId)
     .first<{ updated_at: number; name: string }>();
   if (revoked === null) return hostNotFound(hostId);
-  await env.HOST.get(env.HOST.idFromName(hostId)).revoke("the tenant revoked this host");
-  await tenantApi(env.TENANT, tenantId).call("forgetHostUsage", { hostId, hostName: revoked.name });
+  await tenantApi(env.TENANT, tenantId).call("revokeHost", {
+    tenantId,
+    hostId,
+    hostName: revoked.name,
+    drainUntil: now + drainMs,
+    alreadyRevoked: entry.state === "Revoked",
+  });
   return {
     ok: true,
     value: {
@@ -377,7 +390,7 @@ export const revokeHost = async (env: Env, tenantId: string, hostId: string, now
 };
 
 export const removeHost = async (env: Env, tenantId: string, hostId: string, now: number): Promise<Outcome<null>> => {
-  const revoked = await revokeHost(env, tenantId, hostId, now);
+  const revoked = await revokeHost(env, tenantId, hostId, now, 0);
   if (!revoked.ok) return revoked;
   const deleted = await centralDb(env.DB)
     .delete(hostsTable)

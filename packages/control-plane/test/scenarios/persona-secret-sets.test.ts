@@ -350,8 +350,10 @@ test("a replacement credential file survives a completion carrying the earlier r
     sql.exec("ALTER TABLE queued_starts DROP COLUMN updated_at");
     sql.exec("ALTER TABLE turns DROP COLUMN stopped_at_tool_call");
     sql.exec("DROP TABLE trigger_armers");
+    sql.exec("DROP TABLE session_failures");
+    sql.exec("DROP TABLE host_drains");
     sql.exec(
-      "DELETE FROM __migrations WHERE name IN ('0138_secret_set_revisions', '0139_due_send_attempts', '0140_idle_signals', '0141_change_merges', '0142_push_delivery_retries', '0143_sessions_updated', '0144_queued_starts_updated', '0145_turn_tool_call_stops', '0146_trigger_armers')",
+      "DELETE FROM __migrations WHERE name IN ('0138_secret_set_revisions', '0139_due_send_attempts', '0140_idle_signals', '0141_change_merges', '0142_push_delivery_retries', '0143_sessions_updated', '0144_queued_starts_updated', '0145_turn_tool_call_stops', '0146_trigger_armers', '0147_host_drains')",
     );
     await world.restartTenant();
     await host.says({
