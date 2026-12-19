@@ -849,8 +849,8 @@ export const sendFailure = (
       ...refuse(409, {
         code: "SessionFailed",
         title: "Session failed",
-        detail: `session ${sessionId} could not clone ${session.repository} and takes no more turns; turn ${session.lastTurnId} failed RepositoryCloneFailed`,
-        fix: `Read the failure of turn ${session.lastTurnId}, archive the session, and start a new session on a repository that exists, as https://github.com/owner/name`,
+        detail: `session ${sessionId} failed ${sent.reason} and takes no more turns: ${sent.detail}`,
+        fix: "Archive the session and start a new session to go on",
       }),
     };
   }

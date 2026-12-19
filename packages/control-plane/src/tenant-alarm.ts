@@ -2,6 +2,7 @@ import type { DurableObjectStorage } from "@cloudflare/workers-types/index.ts";
 import { and, eq, isNull, lt, ne, sql } from "drizzle-orm";
 import { durableDb } from "./db/client.ts";
 import {
+  hostDrains,
   pushDeliveries,
   rateLimitWakeRetries,
   rateLimitWakes,
@@ -77,7 +78,14 @@ export const armTenantAlarm = async (
     .orderBy(expiryAt)
     .limit(1)
     .get();
+  const drain = db
+    .select({ revokeAt: hostDrains.revokeAt })
+    .from(hostDrains)
+    .orderBy(hostDrains.revokeAt)
+    .limit(1)
+    .get();
   const at = Math.min(
+    drain === undefined ? Number.POSITIVE_INFINITY : drain.revokeAt,
     resend === undefined ? Number.POSITIVE_INFINITY : Date.parse(resend.resendAt),
     due === undefined ? Number.POSITIVE_INFINITY : Date.parse(due.dueAt),
     wake === undefined ? Number.POSITIVE_INFINITY : Date.parse(wake.wakeAt),

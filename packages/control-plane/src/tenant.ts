@@ -289,6 +289,7 @@ export class Tenant extends TenantArbiters {
     if (this.recoveryHeld) return;
     const tenantId = this.tenantName();
     const now = Date.now();
+    await this.revokeDue(tenantId, now);
     await this.resendDue(tenantId, now);
     await this.wakeDue(tenantId, now);
     this.expireSubscriptions(now);
@@ -752,6 +753,7 @@ export class Tenant extends TenantArbiters {
 
   private async finish(): Promise<void> {
     const tenantId = this.tenantName();
+    await this.advanceDrains(tenantId, Date.now());
     await this.offerDue(tenantId);
     const scheduleDirty = this.takeScheduleAlarmDirty();
     const subscriptionDirty = this.takeSubscriptionAlarmDirty();
@@ -1096,8 +1098,8 @@ export class Tenant extends TenantArbiters {
       await this.hostAdmissionRaised(tenantId, hostId);
       return {};
     },
-    forgetHostUsage: async ({ hostId, hostName }) => {
-      await this.forgetHostUsage(hostId, hostName, Date.now());
+    revokeHost: async ({ tenantId, hostId, hostName, drainUntil, alreadyRevoked }) => {
+      await this.revokeHost(tenantId, hostId, hostName, drainUntil, alreadyRevoked, Date.now());
       return {};
     },
     runningTurnsByHost: () => ({ running: this.runningTurnsByHost() }),
