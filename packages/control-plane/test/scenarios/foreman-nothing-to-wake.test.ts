@@ -113,10 +113,17 @@ test("an idle wake is redelivered when the harness stops at a tool call", async 
   assert.match(retry.prompt, /"event":"SessionIdle"/);
   assert.ok(retry.prompt.includes(foreman.offer.turnId));
 
-  const listed = await world.fetch(world.owner, "GET", "/v1/events?afterEventId=0&event=TurnFailed&event=TurnCompleted");
+  const listed = await world.fetch(
+    world.owner,
+    "GET",
+    "/v1/events?afterEventId=0&event=TurnFailed&event=TurnCompleted",
+  );
   const { events } = EventPageSchema.parse(await listed.json());
   const settled = events.filter((event) => "turnId" in event && event.turnId === wake.turnId);
-  assert.deepEqual(settled.map((event) => event.event), ["TurnFailed"]);
+  assert.deepEqual(
+    settled.map((event) => event.event),
+    ["TurnFailed"],
+  );
 });
 
 test("an idle-wake retry folded into another turn does not wake the foreman again", async (t) => {
