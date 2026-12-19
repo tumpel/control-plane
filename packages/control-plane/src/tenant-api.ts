@@ -293,6 +293,11 @@ const ReadPersonaSecretKeysResultSchema = z.object({
     SecretSetUnionRefusedSchema,
   ]),
 });
+const RevokeHostInputSchema = ForgetHostUsageInputSchema.extend({
+  tenantId: z.string().min(1).max(64),
+  drainUntil: z.int(),
+  alreadyRevoked: z.boolean(),
+});
 const TenantOnlySchema = GetPersonaInputSchema.pick({ tenantId: true });
 const CrewWrittenSchema = z.object({
   written: z.discriminatedUnion("kind", [
@@ -599,7 +604,7 @@ export const TENANT_OPERATIONS = {
   hostHeartbeat: { input: HostHeartbeatInputSchema, result: HostHeartbeatResultSchema },
   hostGone: { input: HostGoneInputSchema, result: HostGoneResultSchema },
   hostAdmissionRaised: { input: HostAdmissionRaisedInputSchema, result: HostAdmissionRaisedResultSchema },
-  forgetHostUsage: { input: ForgetHostUsageInputSchema, result: ForgetHostUsageResultSchema },
+  revokeHost: { input: RevokeHostInputSchema, result: ForgetHostUsageResultSchema },
   runningTurnsByHost: { input: RunningTurnsByHostInputSchema, result: RunningTurnsByHostResultSchema },
   listHostUsage: { input: ListHostUsageInputSchema, result: ListHostUsageResultSchema },
   readUsage: { input: ReadUsageInputSchema, result: ReadUsageResultSchema },

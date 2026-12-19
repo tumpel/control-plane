@@ -241,6 +241,12 @@ export const hostDiskFree = sqliteTable("host_disk_free", {
   diskFloorMib: integer("disk_floor_mib").notNull(),
 });
 
+export const hostDrains = sqliteTable("host_drains", {
+  hostId: text("host_id").primaryKey(),
+  hostName: text("host_name").notNull(),
+  revokeAt: integer("revoke_at").notNull(),
+});
+
 export const hostReports = sqliteTable("host_reports", {
   hostId: text("host_id").primaryKey(),
   boxCapacity: integer("box_capacity").notNull(),

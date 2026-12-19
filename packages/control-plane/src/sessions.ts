@@ -857,13 +857,20 @@ export const sendFailure = (
     };
   }
   if (sent.kind === "Failed") {
+    const turn = "lastTurn" in session ? session.lastTurn : null;
+    const hostId = "hostId" in session ? session.hostId : null;
+    const host = hosts.find((each) => each.hostId === hostId)?.name ?? hostId;
+    const why =
+      turn?.state === "Failed"
+        ? `turn ${turn.turnId} failed ${turn.reason}: ${turn.detail}`
+        : `its host ${host} was revoked before the session moved off it`;
     return {
       kind: sent.kind,
       ...refuse(409, {
         code: "SessionFailed",
         title: "Session failed",
-        detail: `session ${sessionId} could not clone ${session.repository} and takes no more turns; turn ${session.lastTurnId} failed RepositoryCloneFailed`,
-        fix: `Read the failure of turn ${session.lastTurnId}, archive the session, and start a new session on a repository that exists, as https://github.com/owner/name`,
+        detail: `session ${sessionId} failed and takes no more turns; ${why}`,
+        fix: "Archive the session and start a new session to go on",
       }),
     };
   }
