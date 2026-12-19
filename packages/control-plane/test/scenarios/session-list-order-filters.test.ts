@@ -190,3 +190,43 @@ test("sessions.list pages the most recently updated first by default with a curs
     [third.sessionId, first.sessionId],
   );
 });
+
+test("sessions.list continues after the cursor session is archived or deleted", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+
+  const older = await world.startSession({ prompt: "older", tags: [] });
+  const olderOffer = host.takeOffer();
+  await host.claims(olderOffer);
+  await host.finishes(olderOffer);
+  await world.tick(1);
+  const boundary = await world.startSession({ prompt: "boundary", tags: [] });
+  const boundaryOffer = host.takeOffer();
+  await host.claims(boundaryOffer);
+  await host.finishes(boundaryOffer);
+  await world.tick(1);
+
+  const query = "limit=1&state=Idle";
+  const first = await listPage(world, query);
+  assert.deepEqual(
+    first.items.map(({ sessionId }) => sessionId),
+    [boundary.sessionId],
+  );
+  assert.ok(first.nextCursor);
+  const next = `${query}&after=${encodeURIComponent(first.nextCursor)}`;
+
+  const path = `/v1/sessions/${boundary.sessionId}`;
+  const archived = await world.fetch(world.owner, "POST", `${path}/archive`);
+  assert.equal(archived.status, 200, await archived.clone().text());
+  const afterArchive = await listPage(world, next);
+  assert.deepEqual(
+    afterArchive.items.map(({ sessionId }) => sessionId),
+    [older.sessionId],
+  );
+  assert.equal(afterArchive.nextCursor, null);
+
+  const deleted = await world.fetch(world.owner, "DELETE", path);
+  assert.equal(deleted.status, 204, await deleted.clone().text());
+  assert.deepEqual(await listPage(world, next), afterArchive);
+});
