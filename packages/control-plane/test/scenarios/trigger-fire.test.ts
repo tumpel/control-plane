@@ -220,7 +220,10 @@ test("a person who armed a refused trigger receives it on their registered devic
   const trigger = TriggerSchema.parse(await response.json());
   assert.equal((await deliver(world, "status", status("success"))).status, 204);
   await world.settle();
-  assert.deepEqual(pushes.received.map(({ name }) => name), ["owner"]);
+  assert.deepEqual(
+    pushes.received.map(({ name }) => name),
+    ["owner"],
+  );
   const [delivery] = pushes.received;
   assert.ok(delivery);
   assert.match(delivery.notification.body, /lacks missing/);
