@@ -29,14 +29,14 @@ const longestCode = StartRefusalCodeSchema.options.reduce((longest, code) =>
 );
 
 export const widestReference = (events: string[]): string =>
-  events
+  [...events, "TriggerStartRefused"]
     .map((event) =>
       eventReference(
         Number.MAX_SAFE_INTEGER,
         event,
         event === "StartRefused"
           ? { code: longestCode }
-          : event === "CapacityAvailable"
+          : event === "CapacityAvailable" || event === "TriggerStartRefused"
             ? {}
             : { sessionId: "x".repeat(SESSION_ID_MAX) },
       ),

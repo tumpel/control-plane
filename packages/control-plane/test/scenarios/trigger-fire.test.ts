@@ -12,7 +12,7 @@ import { foremanIdle, statusTrigger, tool, turnToken } from "./trigger-fixtures.
 const WEBHOOK_SECRET = "sessions-webhook-secret";
 const CONDITION_VALUES = 4;
 const CLAIM_CENTRAL_ROWS = 3 + CONDITION_VALUES;
-const FIRE_TENANT_ROWS = { idle: 26, busy: 14, stopped: 26 };
+const FIRE_TENANT_ROWS = { idle: 27, busy: 15, stopped: 27 };
 const GONE_TENANT_ROWS = 11;
 const SUBREQUEST_BOUND = 200;
 const HEAD = "4f1c9e2";
@@ -117,6 +117,78 @@ test("a matching status places a stopped Foreman on a fresh box with exactly one
   assert.equal(await routed(trigger.triggerId), false);
   assert.equal(counted.central, CLAIM_CENTRAL_ROWS);
   assert.equal(counted.tenant, FIRE_TENANT_ROWS.stopped);
+});
+
+for (const completeFirst of [true, false]) {
+  test(`a trigger is retired after the Foreman's box stops and subscription ends, with completeFirst=${completeFirst}`, async (t) => {
+    const { world, host, foreman, arm, held, routed, refusals } = await armed(t);
+    const subscription = await world.subscribe(foreman.session, {
+      prompt: "Plan the work.",
+      goal: "Complete the work.",
+      events: ["TurnFailed"],
+      crewTags: [],
+    });
+    const trigger = await arm("wake-until-finished");
+    const complete = async () => {
+      const response = await world.fetch(
+        world.owner,
+        "POST",
+        `/v1/subscriptions/${subscription.subscriptionId}/complete`,
+      );
+      assert.equal(response.status, 200, await response.clone().text());
+    };
+    const stop = async () => {
+      await host.dropsIdleBox(foreman.offer);
+      await world.settle();
+      assert.equal((await world.session(foreman.session.sessionId)).state, "Stopped");
+    };
+    await host.finishes(foreman.offer);
+    await world.settle();
+    await (completeFirst ? complete() : stop());
+    assert.equal(held(trigger.triggerId), 1);
+    await (completeFirst ? stop() : complete());
+    assert.equal(held(trigger.triggerId), 0);
+    assert.equal(await routed(trigger.triggerId), false);
+    assert.equal((await deliver(world, "status", status("success"))).status, 204);
+    assert.equal(refusals(), 0);
+  });
+}
+
+test("a refused trigger send reaches the subscription of the Foreman that armed it", async (t) => {
+  const { world, host, foreman, arm, held, personaId } = await armed(t);
+  const other = await startBox(world, host, personaId, "plan another change", "Warm");
+  for (const session of [foreman.session, other.session]) {
+    await world.subscribe(session, {
+      prompt: "Plan the work.",
+      goal: "Complete the work.",
+      events: ["StartRefused"],
+      crewTags: [],
+    });
+  }
+  const trigger = await arm("wake-with-a-missing-field", {
+    ...statusTrigger("wake-with-a-missing-field", personaId, foreman.session.sessionId),
+    prompt: "use {{missing}}",
+  });
+  await host.finishes(foreman.offer);
+  await host.finishes(other.offer);
+  await world.settle();
+  assert.equal((await deliver(world, "status", status("success"))).status, 204);
+  await world.settle();
+  const delivery = host.takeOffer();
+  assert.equal(delivery.sessionId, foreman.session.sessionId);
+  assert.match(delivery.prompt, /"event":"TriggerStartRefused"/);
+  assert.match(delivery.prompt, /"code":"TriggerFieldMissing"/);
+  assert.match(delivery.prompt, new RegExp(trigger.triggerId));
+  assert.equal(held(trigger.triggerId), 1);
+  const otherTurns = world
+    .tenantSql()
+    .exec(
+      "SELECT turn_id FROM turns WHERE session_id = ? AND turn_id != ?",
+      other.session.sessionId,
+      other.offer.turnId,
+    )
+    .toArray();
+  assert.deepEqual(otherTurns, []);
 });
 
 test("a delivery that loses the claim to a concurrent one commits no turn, and a redelivery commits nothing", async (t) => {
@@ -281,7 +353,7 @@ const archivedWhileSending = (world: World, sessionId: string): void => {
 };
 
 for (const path of ["idle", "stopped"] as const) {
-  test(`an archive that lands while the send to a ${path} Foreman awaits wakes the Foreman on a fresh box and deletes the trigger`, async (t) => {
+  test(`an archive during a trigger send to a ${path} Foreman deletes the trigger and route`, async (t) => {
     const { world, host, foreman, arm, prompts, held, routed, refusals } = await armed(t);
     const trigger = await arm(`wake-${path}-archived`);
     await host.finishes(foreman.offer);
@@ -294,11 +366,8 @@ for (const path of ["idle", "stopped"] as const) {
     if (path === "idle") {
       await host.says({ type: "BoxGone", sessionId: foreman.session.sessionId, boxId: foreman.offer.boxId });
     }
-    const woken = await host.next("TurnOffer");
-    assert.equal(woken.sessionId, foreman.session.sessionId);
-    assert.notEqual(woken.boxId, foreman.offer.boxId);
-    assert.deepEqual(woken.snapshots, []);
-    assert.deepEqual(prompts(), [FILLED]);
+    assert.equal((await world.session(foreman.session.sessionId)).state, "Archived");
+    assert.deepEqual(prompts(), []);
     assert.equal(refusals(), 0);
     assert.equal(held(trigger.triggerId), 0);
     assert.equal(await routed(trigger.triggerId), false);

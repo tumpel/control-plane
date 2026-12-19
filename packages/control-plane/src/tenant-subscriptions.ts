@@ -168,8 +168,12 @@ const eventMatch = (subscription: string, crew: string): string =>
 const MATCHED_EVENTS = `SELECT e.event_id, e.payload, e.created_at FROM events AS e
   LEFT JOIN event_sessions AS es ON es.event_id = e.event_id
   WHERE e.event_id > ?2
-    AND json_extract(e.payload, '$.event') IN (SELECT event FROM subscription_events WHERE subscription_id = ?1)
-    AND ${eventMatch("?1", `es.event_id IS NOT NULL AND (${crewMatch("?1", "es.session_id", "es.tags")})`)}`;
+    AND (
+      (json_extract(e.payload, '$.event') = 'TriggerStartRefused'
+        AND es.session_id = (SELECT session_id FROM subscriptions WHERE subscription_id = ?1))
+      OR (json_extract(e.payload, '$.event') IN (SELECT event FROM subscription_events WHERE subscription_id = ?1)
+        AND ${eventMatch("?1", `es.event_id IS NOT NULL AND (${crewMatch("?1", "es.session_id", "es.tags")})`)})
+    )`;
 
 const iso = (epochMs: number): string => new Date(epochMs).toISOString();
 
@@ -371,6 +375,19 @@ export abstract class TenantSubscriptions extends TenantSessions {
     const due = this.due;
     this.due = new Set();
     if (due === null || due.size > 0) await this.offerHeld(tenantId, due === null ? null : [...due]);
+  }
+
+  protected deliverTriggerRefusal(sessionId: string, eventId: number, now: number): void {
+    const { eventSessions, subscriptions, subscriptionActives } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    db.insert(eventSessions).values({ eventId, sessionId }).run();
+    const active = db
+      .select({ subscriptionId: subscriptions.subscriptionId })
+      .from(subscriptions)
+      .innerJoin(subscriptionActives, eq(subscriptionActives.subscriptionId, subscriptions.subscriptionId))
+      .where(eq(subscriptions.sessionId, sessionId))
+      .all();
+    for (const { subscriptionId } of active) this.deliverIfDue(subscriptionId, now);
   }
 
   protected override appendEvent(event: NewTenantEvent, now: number): number {
