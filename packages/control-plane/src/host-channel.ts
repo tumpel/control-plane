@@ -27,12 +27,13 @@ import { type OfferSent, supportsAntigravityGuest } from "./hosts";
 import { problem } from "./http";
 import type { Env } from "./index";
 import { hostLimitsOf, limitsOf } from "./limits.ts";
+import { metricSink } from "./metrics-sink.ts";
 import {
   builtInRefusal,
-  dataPointsOf,
   kindRefusal,
   METRICS_LIMITS,
   metricBatches,
+  metricPointsOf,
   metricsOf,
   pointCount,
 } from "./metrics-store.ts";
@@ -578,7 +579,8 @@ export class HostChannel extends DurableObject<Env> {
         console.error(`TelemetryRejected: host ${hostId} sent a telemetry batch the control plane refused: ${refusal}`);
         return;
       }
-      for (const point of dataPointsOf(tenantId, batch, METRICS_LIMITS)) this.env.METRICS.writeDataPoint(point);
+      const sink = metricSink(this.env);
+      for (const point of metricPointsOf(tenantId, batch)) sink.write(point);
       return;
     }
     const metrics = this.env.TENANT_METRICS.getByName(tenantId);

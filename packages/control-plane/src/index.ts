@@ -166,6 +166,7 @@ import { bodyBoundOf, freeProfile, limitsOf, pastBound, type TenantLimitsProfile
 import { type Dispatch, mcpEndpoint, mcpRefusal } from "./mcp";
 import { handleMembers, ownerRequired } from "./members";
 import { handleMetrics } from "./metrics";
+import type { MetricSinkEnv } from "./metrics-sink.ts";
 import { handleMistralSignIns } from "./mistral-connections.ts";
 import {
   AUTHORIZATION_SERVER_PATH,
@@ -254,7 +255,7 @@ export { Tenant } from "./tenant";
 export { TenantMetrics } from "./tenant-metrics";
 export { WebhookSender } from "./webhook-sender.ts";
 
-export interface Env extends SignerEnv {
+export interface Env extends SignerEnv, MetricSinkEnv {
   R2_BUCKET_NAME: string;
   R2_ACCESS_KEY_ID?: string;
   R2_SECRET_ACCESS_KEY?: string;
@@ -267,7 +268,6 @@ export interface Env extends SignerEnv {
   WEBHOOKS: DurableObjectNamespace<WebhookSender>;
   HOST: DurableObjectNamespace<HostChannel>;
   TENANT_METRICS: DurableObjectNamespace<TenantMetrics>;
-  METRICS: AnalyticsEngineDataset;
   METRICS_DATASET: string;
   METRICS_ACCOUNT_ID?: string;
   METRICS_READ_TOKEN?: string;

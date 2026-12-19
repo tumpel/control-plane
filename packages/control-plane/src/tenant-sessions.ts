@@ -102,6 +102,7 @@ import {
 import { newId } from "./id.ts";
 import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
+import { metricSink } from "./metrics-sink.ts";
 import { CHANGE_MERGED_METRIC, changeMergedPointOf } from "./metrics-store.ts";
 import { PackCleanup } from "./pack-cleanup.ts";
 import { personaFileKey, sha256Hex } from "./persona-files";
@@ -3577,7 +3578,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         model: row.model,
       },
     });
-    this.env.METRICS.writeDataPoint(point);
+    metricSink(this.env).write(point);
     this.ctx.storage.transactionSync(() => {
       const inserted = db
         .insert(changeMerges)
