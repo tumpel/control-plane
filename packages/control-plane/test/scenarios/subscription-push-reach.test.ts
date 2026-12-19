@@ -181,7 +181,12 @@ test("one alarm advances schedules and sends a bounded push batch", async (t) =>
   assert.equal(pushes.received.length, 1);
   assert.equal(world.tenantStorage(TENANT_ID).alarmAt, pausedAt + 10_000);
   assert.equal(await world.alarmStep(), false);
-  assert.equal(world.tenantSql().exec("SELECT event_id FROM push_deliveries").toArray().length, 17);
+  assert.equal(world.tenantSql().exec("SELECT event_id FROM push_event_deliveries").toArray().length, 17);
+  assert.equal(
+    world.tenantSql().exec("SELECT payload FROM push_events").toArray().length,
+    1,
+    "seventeen devices share one stored payload",
+  );
   await world.tick(runAt - Date.now());
   const alarming = world.alarmFire();
   assert.equal(await alarming, true);
@@ -198,7 +203,8 @@ test("one alarm advances schedules and sends a bounded push batch", async (t) =>
   assert.equal(await world.alarmStep(), true);
   await world.settle();
   assert.equal(pushes.received.length, 17);
-  assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_deliveries").toArray(), []);
+  assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_event_deliveries").toArray(), []);
+  assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_events").toArray(), []);
 });
 
 test("a subscription lives through the last millisecond before its expiry", async (t) => {

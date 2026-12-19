@@ -3,7 +3,7 @@ import { and, eq, isNull, lt, ne, sql } from "drizzle-orm";
 import { durableDb } from "./db/client.ts";
 import {
   hostDrains,
-  pushDeliveries,
+  pushEventDeliveries,
   rateLimitWakeRetries,
   rateLimitWakes,
   snapshotDeletions,
@@ -63,9 +63,9 @@ export const armTenantAlarm = async (
     .limit(1)
     .get();
   const push = db
-    .select({ dueAt: pushDeliveries.dueAt })
-    .from(pushDeliveries)
-    .orderBy(pushDeliveries.dueAt)
+    .select({ dueAt: pushEventDeliveries.dueAt })
+    .from(pushEventDeliveries)
+    .orderBy(pushEventDeliveries.dueAt)
     .limit(1)
     .get();
   const pushDue = pushRecoveryAt ?? push?.dueAt ?? Number.POSITIVE_INFINITY;

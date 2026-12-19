@@ -559,6 +559,32 @@ export const pushDeliveryFailures = sqliteTable(
   (table) => [primaryKey({ columns: [table.pushSubscriptionId, table.eventId] })],
 );
 
+export const pushEventDeliveries = sqliteTable(
+  "push_event_deliveries",
+  {
+    eventId: integer("event_id")
+      .notNull()
+      .references((): AnySQLiteColumn => pushEvents.eventId, { onDelete: "cascade" }),
+    pushSubscriptionId: text("push_subscription_id")
+      .notNull()
+      .references((): AnySQLiteColumn => pushSubscriptions.pushSubscriptionId, { onDelete: "cascade" }),
+    attempts: integer("attempts").notNull(),
+    dueAt: integer("due_at").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.eventId, table.pushSubscriptionId] }),
+    index("push_event_deliveries_due").on(table.dueAt),
+  ],
+);
+
+export const pushEvents = sqliteTable("push_events", {
+  eventId: integer("event_id").notNull().primaryKey(),
+  principalId: text("principal_id").notNull(),
+  repository: text("repository").notNull(),
+  payload: text("payload").notNull(),
+  eventCreatedAt: integer("event_created_at").notNull(),
+});
+
 export const pushSubscriptionEvents = sqliteTable(
   "push_subscription_events",
   {
@@ -569,6 +595,14 @@ export const pushSubscriptionEvents = sqliteTable(
   },
   (table) => [primaryKey({ columns: [table.pushSubscriptionId, table.event] })],
 );
+
+export const pushSubscriptionRetirements = sqliteTable("push_subscription_retirements", {
+  pushSubscriptionId: text("push_subscription_id")
+    .notNull()
+    .primaryKey()
+    .references((): AnySQLiteColumn => pushSubscriptions.pushSubscriptionId, { onDelete: "cascade" }),
+  retiredAt: integer("retired_at").notNull(),
+});
 
 export const pushSubscriptions = sqliteTable(
   "push_subscriptions",
