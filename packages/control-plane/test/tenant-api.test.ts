@@ -3,7 +3,16 @@ import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { TenantApiProtocol } from "@tumpel/schemas";
 import { TenantApiProtocol as SecretOwnershipProtocol } from "@tumpel/secret-schemas";
-import { serveTenantRequest, type TenantHandlers, TenantSkew, tenantApi, tenantSkewed } from "../src/tenant-api.ts";
+import { newId } from "../src/id.ts";
+import {
+  serveTenantRequest,
+  type TenantHandlers,
+  type TenantInput,
+  type TenantRequest,
+  type TenantResponse,
+  tenantApi,
+  tenantSkewed,
+} from "../src/tenant-api.ts";
 
 const persona = {
   personaId: "p1",
@@ -98,15 +107,29 @@ test("an input that fails its schema is refused as invalid", async () => {
   assert.equal(resets, 0);
 });
 
-test("the client turns a refusal from a stale instance into a retryable skew", async () => {
-  const stale = tenantApi(
-    { getByName: () => ({ handle: async () => ({ refusal: "TenantOperationUnknown", operation: "getPersona" }) }) },
-    "t1",
+test("the Worker sends the ownership version and translates a stale receiver's refusal", async (t) => {
+  const tenantId = newId();
+  const input: TenantInput<"createSecretSet"> = {
+    tenantId,
+    caller: { kind: "Turn", sessionId: newId(), turnId: newId() },
+    secretSet: { name: "must-not-write", secrets: [] },
+    githubUser: null,
+    now: 1,
+  };
+  const handle = t.mock.fn(
+    async (_request: TenantRequest): Promise<TenantResponse> => ({
+      refusal: "TenantApiVersionUnsupported",
+      oldestTenantApiVersion: TenantApiProtocol.Oldest,
+      tenantApiVersion: TenantApiProtocol.Version,
+    }),
   );
-  await assert.rejects(stale.call("getPersona", { tenantId: "t1", personaId: "p1" }), TenantSkew);
-  const answered = await stale
-    .call("getPersona", { tenantId: "t1", personaId: "p1" })
+  const answered = await tenantApi({ getByName: () => ({ handle }) }, tenantId)
+    .call("createSecretSet", input)
     .then(() => assert.fail("a stale instance served the call"), tenantSkewed);
+  assert.equal(handle.mock.callCount(), 1);
+  assert.deepEqual(handle.mock.calls[0]?.arguments, [
+    { tenantApiVersion: SecretOwnershipProtocol.Version, operation: "createSecretSet", input },
+  ]);
   assert.equal(answered.status, 503);
   assert.equal(answered.headers.get("retry-after"), "30");
   assert.equal((await answered.json()).code, "DeployInProgress");

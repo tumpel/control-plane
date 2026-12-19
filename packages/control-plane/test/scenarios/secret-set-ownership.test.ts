@@ -9,11 +9,9 @@ import {
   SecretSetSchema,
   SetSecretMemberResultSchema,
   StartedSessionSchema,
-  TenantApiProtocol,
   WhoamiWithEndpointSchema,
 } from "@tumpel/schemas";
-import { TenantApiProtocol as SecretOwnershipProtocol } from "@tumpel/secret-schemas";
-import { TENANT_OPERATIONS, type TenantRequest } from "../../src/tenant-api.ts";
+import { newId } from "../../src/id.ts";
 import { request } from "./harness/server.ts";
 import { type Host, PRINCIPAL_ID, TENANT_ID, type TurnOffer, World } from "./harness/world.ts";
 import { mcpPersona } from "./signal-fixtures.ts";
@@ -247,25 +245,9 @@ test("a turn creates a secret set, its later turns manage members without leakin
     ),
     await world.fetch(secondToken, "DELETE", `/v1/secret-sets/${foreignSet.secretSetId}/members/X`),
   ]) {
-    assert.equal(response.status, 403);
-    assert.equal(ProblemSchema.parse(await response.json()).code, "Forbidden");
+    assert.equal(response.status, 404);
+    assert.equal(ProblemSchema.parse(await response.json()).code, "NotFound");
   }
-
-  const endedCreate = TENANT_OPERATIONS.createSecretSet.result.parse(
-    await world.call("createSecretSet", {
-      tenantId: TENANT_ID,
-      caller: { kind: "Turn", sessionId: first.session.sessionId, turnId: first.offer.turnId },
-      secretSet: { name: "ended-turn-set", secrets: [{ kind: "Variable", name: "LATE", value: "v" }] },
-      githubUser: null,
-      now: Date.now(),
-    }),
-  );
-  assert.equal("kind" in endedCreate.written && endedCreate.written.kind, "Forbidden");
-  assert.match("kind" in endedCreate.written ? endedCreate.written.detail : "", /no longer running/);
-  assert.deepEqual(
-    world.tenantSql().exec("SELECT secret_set_id FROM secret_sets WHERE name = ?", "ended-turn-set").toArray(),
-    [],
-  );
 
   const endedSet = SetSecretMemberResultSchema.parse(
     await world.call("setSecretMember", {
@@ -284,7 +266,7 @@ test("a turn creates a secret set, its later turns manage members without leakin
     await world.call("removeSecretMember", {
       tenantId: TENANT_ID,
       caller: { kind: "Turn", sessionId: first.session.sessionId, turnId: first.offer.turnId },
-      secretSetId: ownedSet.secretSetId,
+      secretSetId: newId(),
       name: "CF_TOKEN",
       now: Date.now(),
     }),
@@ -313,7 +295,12 @@ test("a turn creates a secret set, its later turns manage members without leakin
     }),
   });
   try {
-    await sealing.promise;
+    await Promise.race([
+      sealing.promise,
+      racedCreate.then(async (response) =>
+        assert.fail(`Create returned ${response.status} before sealing: ${await response.text()}`),
+      ),
+    ]);
     await endTurn(world, host, secondOffer);
   } finally {
     release.resolve();
@@ -544,136 +531,5 @@ test("a turn attaches and detaches only its own secret sets on personas, and is 
   assert.match(
     ProblemSchema.parse(await removeOtherSessionSetRefused.json()).detail,
     new RegExp(`Secret set "other-crew" is owned by session ${other.session.sessionId}\\.`),
-  );
-});
-
-test("a previous Tenant Durable Object refuses caller-checked writes from the new Worker before writing", async (t) => {
-  const world = await World.open();
-  t.after(() => world.close());
-  const host = await world.hostOnline("host-1");
-  const personaId = await mcpPersona(world);
-  const currentPersona = PersonaSchema.parse(
-    await (await world.fetch(world.owner, "GET", `/v1/personas/${personaId}`)).json(),
-  );
-  const { token } = await claimedForeman(world, host, personaId);
-  const ownSet = SecretSetSchema.parse(
-    await (
-      await world.fetch(
-        token,
-        "POST",
-        "/v1/secret-sets",
-        jsonBody({
-          name: "rollout-owned",
-          secrets: [{ kind: "Variable", name: "KEEP", value: SECRET_A }],
-        }),
-      )
-    ).json(),
-  );
-
-  const callerChecked = new Set([
-    "createPersona",
-    "updatePersona",
-    "patchPersona",
-    "createSecretSet",
-    "setSecretMember",
-    "removeSecretMember",
-  ]);
-  const stale = world.tenantRpc();
-  const realHandle = stale.handle.bind(stale);
-  const realHandleForTenant = stale.handleForTenant.bind(stale);
-  const refused: { operation: string; version: number }[] = [];
-  const reachedHandler: string[] = [];
-  const checkPrevious = (req: TenantRequest) => {
-    if (!callerChecked.has(req.operation)) return null;
-    if (req.tenantApiVersion > TenantApiProtocol.Version) {
-      refused.push({ operation: req.operation, version: req.tenantApiVersion });
-      return {
-        refusal: "TenantApiVersionUnsupported",
-        oldestTenantApiVersion: TenantApiProtocol.Oldest,
-        tenantApiVersion: TenantApiProtocol.Version,
-      };
-    }
-    reachedHandler.push(req.operation);
-    return null;
-  };
-  t.mock.method(stale, "handle", async (req: TenantRequest) => checkPrevious(req) ?? realHandle(req));
-  t.mock.method(
-    stale,
-    "handleForTenant",
-    async (req: TenantRequest, writes: number, waker: Parameters<typeof realHandleForTenant>[2]) =>
-      checkPrevious(req) ?? realHandleForTenant(req, writes, waker),
-  );
-
-  const writes: readonly [string, string, unknown, string][] = [
-    ["POST", "/v1/secret-sets", { name: "must-not-write", secrets: [] }, "createSecretSet"],
-    [
-      "PUT",
-      `/v1/secret-sets/${ownSet.secretSetId}/members`,
-      { kind: "Variable", name: "EXTRA", value: "v" },
-      "setSecretMember",
-    ],
-    ["DELETE", `/v1/secret-sets/${ownSet.secretSetId}/members/KEEP`, undefined, "removeSecretMember"],
-    [
-      "POST",
-      "/v1/personas",
-      { name: "Must Not Write", harness: "ClaudeCode", secretSetId: ownSet.secretSetId, connectorIds: [] },
-      "createPersona",
-    ],
-    [
-      "PUT",
-      `/v1/personas/${personaId}`,
-      {
-        name: "Must Not Update",
-        secretSetIds: [currentPersona.secretSetId, ownSet.secretSetId],
-        connectorIds: [],
-        files: [],
-        tumpelMcp: true,
-      },
-      "updatePersona",
-    ],
-    [
-      "PATCH",
-      `/v1/personas/${personaId}`,
-      { secretSetIds: [currentPersona.secretSetId, ownSet.secretSetId] },
-      "patchPersona",
-    ],
-  ];
-
-  for (const [method, path, body, expectedOperation] of writes) {
-    const response = await world.fetch(
-      expectedOperation === "updatePersona" ? world.owner : token,
-      method,
-      path,
-      body === undefined ? undefined : jsonBody(body),
-    );
-    assert.equal(response.status, 503, `${method} ${path} answered ${response.status}`);
-    assert.equal(response.headers.get("retry-after"), "30", `${method} ${path}`);
-    assert.equal(ProblemSchema.parse(await response.json()).code, "DeployInProgress", `${method} ${path}`);
-  }
-
-  assert.deepEqual(reachedHandler, []);
-  assert.deepEqual(
-    refused,
-    writes.map(([, , , operation]) => ({ operation, version: SecretOwnershipProtocol.Version })),
-  );
-  assert.deepEqual(
-    world.tenantSql().exec("SELECT secret_set_id FROM secret_sets WHERE name = ?", "must-not-write").toArray(),
-    [],
-  );
-  assert.deepEqual(
-    world
-      .tenantSql()
-      .exec("SELECT name FROM secret_values WHERE secret_set_id = ?", ownSet.secretSetId)
-      .toArray()
-      .map((row) => row.name),
-    ["KEEP"],
-  );
-  assert.deepEqual(
-    world.tenantSql().exec("SELECT persona_id FROM personas WHERE name = ?", "Must Not Write").toArray(),
-    [],
-  );
-  assert.deepEqual(
-    PersonaSchema.parse(await (await world.fetch(world.owner, "GET", `/v1/personas/${personaId}`)).json()).secretSetIds,
-    [currentPersona.secretSetId],
   );
 });

@@ -1395,18 +1395,12 @@ export class Tenant extends TenantArbiters {
 
   private secretSetOwnerRefusal(
     caller: Extract<RequestCaller, { kind: "Turn" }>,
-    secretSetId: string,
     name: string,
+    originSessionId: string | null,
   ): string | null {
-    const { secretSetOrigins } = tenantSchema;
-    const origin = durableDb(this.ctx.storage, tenantSchema)
-      .select({ originSessionId: secretSetOrigins.originSessionId })
-      .from(secretSetOrigins)
-      .where(eq(secretSetOrigins.secretSetId, secretSetId))
-      .get();
-    if (origin === undefined) return `Secret set "${name}" is owned by a person.`;
-    if (origin.originSessionId !== caller.sessionId) {
-      return `Secret set "${name}" is owned by session ${origin.originSessionId}.`;
+    if (originSessionId === null) return `Secret set "${name}" is owned by a person.`;
+    if (originSessionId !== caller.sessionId) {
+      return `Secret set "${name}" is owned by session ${originSessionId}.`;
     }
     return null;
   }
@@ -1414,41 +1408,43 @@ export class Tenant extends TenantArbiters {
   private secretSetWriteRefusal(
     caller: RequestCaller,
     secretSetId: string,
-  ): { kind: "SetNotFound" } | { kind: "Forbidden"; detail: string } | null {
+  ): Extract<TenantResult<"setSecretMember">["set"], { kind: "SetNotFound" | "Forbidden" }> | null {
     if (caller.kind === "Turn") {
       const ended = this.turnNotRunningRefusal(caller);
       if (ended !== null) return { kind: "Forbidden", detail: ended };
     }
-    const { secretSets } = tenantSchema;
+    if (caller.kind !== "Turn") return this.hasSecretSet(secretSetId) ? null : { kind: "SetNotFound" };
+    const { secretSets, secretSetOrigins } = tenantSchema;
     const set = durableDb(this.ctx.storage, tenantSchema)
-      .select({ name: secretSets.name })
+      .select({ name: secretSets.name, originSessionId: secretSetOrigins.originSessionId })
       .from(secretSets)
+      .leftJoin(secretSetOrigins, eq(secretSetOrigins.secretSetId, secretSets.secretSetId))
       .where(eq(secretSets.secretSetId, secretSetId))
       .get();
-    if (set === undefined) {
-      return caller.kind === "Turn"
-        ? { kind: "Forbidden", detail: `Secret set ${secretSetId} is not owned by session ${caller.sessionId}.` }
-        : { kind: "SetNotFound" };
-    }
-    if (caller.kind !== "Turn") return null;
-    const detail = this.secretSetOwnerRefusal(caller, secretSetId, set.name);
+    if (set === undefined) return { kind: "SetNotFound" };
+    const detail = this.secretSetOwnerRefusal(caller, set.name, set.originSessionId);
     return detail === null ? null : { kind: "Forbidden", detail };
   }
 
   private attachRefusal(
     caller: RequestCaller,
-    addedIds: readonly string[],
-    removedIds: readonly string[] = [],
+    changedIds: readonly string[],
   ): (PersonaWriteRefusal & { reason: "Forbidden" }) | null {
     if (caller.kind !== "Turn") return null;
     const ended = this.turnNotRunningRefusal(caller);
     if (ended !== null) return { ok: false, reason: "Forbidden", detail: ended };
-    for (const ids of [addedIds, removedIds]) {
-      if (ids.length === 0) continue;
-      for (const set of this.namedSets(ids)) {
-        const detail = this.secretSetOwnerRefusal(caller, set.secretSetId, set.name);
-        if (detail !== null) return { ok: false, reason: "Forbidden", detail };
-      }
+    if (changedIds.length === 0) return null;
+    const { secretSets, secretSetOrigins } = tenantSchema;
+    const changed = durableDb(this.ctx.storage, tenantSchema)
+      .select({ name: secretSets.name, originSessionId: secretSetOrigins.originSessionId })
+      .from(secretSets)
+      .leftJoin(secretSetOrigins, eq(secretSetOrigins.secretSetId, secretSets.secretSetId))
+      .where(inArray(secretSets.secretSetId, sql`SELECT value FROM json_each(${JSON.stringify(changedIds)})`))
+      .orderBy(secretSets.name)
+      .all();
+    for (const set of changed) {
+      const detail = this.secretSetOwnerRefusal(caller, set.name, set.originSessionId);
+      if (detail !== null) return { ok: false, reason: "Forbidden", detail };
     }
     return null;
   }
@@ -1495,7 +1491,7 @@ export class Tenant extends TenantArbiters {
         if (ids === "SecretSetIdsRequired") return this.legacySetRefusal(current);
         const added = ids.filter((id) => !current.secretSetIds.includes(id));
         const removed = current.secretSetIds.filter((id) => !ids.includes(id));
-        const forbidden = this.attachRefusal(caller, added, removed);
+        const forbidden = this.attachRefusal(caller, [...added, ...removed]);
         if (forbidden !== null) return forbidden;
         const union = this.secretUnion(this.namedSets(ids));
         if (union.kind !== "Resolved") return { ok: false as const, reason: union.reason, detail: union.detail };
