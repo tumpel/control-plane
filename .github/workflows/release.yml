@@ -5,6 +5,7 @@ on:
     tags: ["v[0-9]*"]
 
 permissions:
+  actions: read
   contents: write
 
 jobs:
@@ -17,6 +18,33 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Verify commit passed checks on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "Commit $GITHUB_SHA is not on main; tag a commit on main." >&2
+            exit 1
+          fi
+          runs=$(gh run list \
+            --workflow checks.yml \
+            --branch main \
+            --event push \
+            --commit "$GITHUB_SHA" \
+            --limit 100 \
+            --json databaseId,status,conclusion,headSha,headBranch,event)
+          state=$(jq -r --arg sha "$GITHUB_SHA" '
+            map(select(.headSha == $sha and .headBranch == "main" and .event == "push"))
+            | max_by(.databaseId)
+            | if . == null then "missing"
+              elif .status == "completed" and .conclusion == "success" then "ok"
+              else "\(.status)/\(.conclusion | if . == "" or . == null then "pending" else . end)"
+              end
+          ' <<< "$runs")
+          if [[ "$state" != "ok" ]]; then
+            echo "Checks for main@$GITHUB_SHA have not passed ($state); tag only after checks succeed on main." >&2
+            exit 1
+          fi
       - name: Check release inputs
         id: inputs
         run: |
