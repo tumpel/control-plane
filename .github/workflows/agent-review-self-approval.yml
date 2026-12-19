@@ -1,0 +1,30 @@
+name: agent-review-self-approval
+
+on:
+  pull_request_review:
+    types: [submitted]
+
+permissions:
+  contents: read
+  statuses: write
+
+jobs:
+  agent-review-self-approval:
+    if: github.event.review.state == 'commented' && github.event.review.user.login == github.event.pull_request.user.login
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: npm-scripts
+      - id: verdict
+        run: node npm-scripts/agent-review-self-approval.mjs
+      - if: steps.verdict.outputs.approved == 'true'
+        run: >
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA"
+          -f state=success
+          -f context=agent-review
+          -f description="Approved by the author's own review"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
