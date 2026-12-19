@@ -4,6 +4,7 @@ import { CloseCode, ProblemSchema } from "@tumpel/schemas";
 import { World } from "./harness/world.ts";
 
 const HOST_DRAIN_MS = 4 * 60 * 60 * 1000;
+const DRAIN_HEARTBEAT_MS = 60_000;
 
 test("revoking a host tears down its idle box and lets its running turn finish and snapshot before the channel closes, moving both sessions off the host", async (t) => {
   const world = await World.open();
@@ -44,7 +45,7 @@ test("a turn still running when the drain limit passes fails HostRevoked, and it
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
-  const host = await world.online(world.owner, "box", { protocolVersion: 44 });
+  const host = await world.online(world.owner, "box", { protocolVersion: 44, heartbeatMs: DRAIN_HEARTBEAT_MS });
   const session = await world.startSession({ prompt: "run past the drain limit", tags: [] });
   const offer = host.takeOffer();
   await host.claims(offer);
@@ -110,7 +111,7 @@ test("an idle session whose last snapshot failed asks its box for a snapshot on 
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
-  const host = await world.online(world.owner, "box", { protocolVersion: 44 });
+  const host = await world.online(world.owner, "box", { protocolVersion: 44, heartbeatMs: DRAIN_HEARTBEAT_MS });
   const session = await world.startSession({ prompt: "leave work only on the box", tags: [] });
   const offer = host.takeOffer();
   await host.claims(offer);
@@ -167,7 +168,7 @@ test("a final revoke whose transcript read fails keeps its drain, and the next a
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
-  const host = await world.online(world.owner, "box", { protocolVersion: 44 });
+  const host = await world.online(world.owner, "box", { protocolVersion: 44, heartbeatMs: DRAIN_HEARTBEAT_MS });
   const session = await world.startSession({ prompt: "run past the drain limit", tags: [] });
   const offer = host.takeOffer();
   await host.claims(offer);

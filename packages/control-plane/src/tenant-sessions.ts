@@ -5218,7 +5218,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
             { name: RECALL_ENDPOINT_VARIABLE, value: new URL(recall.url).origin },
           ];
     const turnKey = await keyStoreOf(this.env).signingKey(TURN_TOKEN_PURPOSE);
-    const builtIn = this.tumpelMcp(session.session_id)
+    const tumpelMcp = this.tumpelMcp(session.session_id);
+    const builtIn = tumpelMcp
       ? [{ connector_id: TUMPEL_CONNECTOR_ID, name: TUMPEL_CONNECTOR_ID, url: `${session.endpoint}${MCP_PATH}` }]
       : [];
     const connectors: DispatchConnector[] = await Promise.all(
@@ -5334,6 +5335,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (spine !== undefined) variables.push({ name: "RECALL_SPINE_ITEM", value: spine.spineItem });
     variables.push({ name: "RECALL_PROVIDER_SESSION_ID", value: session.session_id });
     variables.push({ name: "TUMPEL_SESSION_ID", value: session.session_id });
+    if (tumpelMcp) variables.push({ name: "TUMPEL_ENDPOINT", value: session.endpoint });
     if (recall !== undefined) {
       const hostName = guest.host.name.trim();
       const sessionName = session.name?.trim();

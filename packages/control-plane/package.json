@@ -29,6 +29,7 @@
     "@tumpel/pages": "https://github.com/tumpel/dashboard/releases/download/v0.20.0/pages-0.20.0.tgz",
     "@tumpel/prebuild-schemas": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.25/tumpel-schemas-2.0.0-rc.25.tgz",
     "@tumpel/schemas": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.22/tumpel-schemas-2.0.0-rc.22.tgz",
+    "@tumpel/secret-schemas": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.27/tumpel-schemas-2.0.0-rc.27.tgz",
     "cron-parser": "^5.10.7",
     "drizzle-orm": "^0.45.4",
     "standardwebhooks": "^1.4.2",

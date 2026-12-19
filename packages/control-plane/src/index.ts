@@ -229,7 +229,6 @@ import { handleRulings } from "./rulings.ts";
 import {
   keyPrefixMismatch,
   type PersonaSecretFields,
-  type SecretSetKeysRead,
   secretSetIdsOf,
   type UnreadableSecretSet,
   unreadableSecretSet,
@@ -398,10 +397,14 @@ const TURN_WRITES: readonly (readonly [string, RegExp])[] = [
   ["POST", /^\/v1\/triggers\/[^/]+\/(?:pause|resume)$/],
   ["PATCH", /^\/v1\/triggers\/[^/]+$/],
   ["DELETE", /^\/v1\/triggers\/[^/]+$/],
+  ["POST", /^\/v1\/personas$/],
   ["PUT", PERSONA_ROUTE],
   ["PATCH", PERSONA_ROUTE],
   ["DELETE", PERSONA_ROUTE],
   ["POST", /^\/v1\/personas\/[^/]+\/file-patches$/],
+  ["POST", /^\/v1\/secret-sets$/],
+  ["PUT", /^\/v1\/secret-sets\/[^/]+\/members$/],
+  ["DELETE", /^\/v1\/secret-sets\/[^/]+\/members\/[^/]+$/],
   ["POST", /^\/v1\/crews$/],
   ["DELETE", /^\/v1\/crews\/[^/]+$/],
   ["POST", /^\/v1\/arbiters$/],
@@ -449,24 +452,22 @@ const turnBindings = <T extends Bindings>(
   body: T,
   operation: string,
 ):
-  | { ok: true; change: Omit<T, keyof Bindings> & Pick<Bindings, "secretSetId"> }
+  | { ok: true; change: Omit<T, keyof Bindings> & Pick<Bindings, "secretSetId" | "secretSetIds"> }
   | { ok: false; response: Response } => {
   const { secretSetId, secretSetIds, connectorIds, ...change } = body;
-  const kept =
-    (secretSetId === undefined || current.secretSetIds.includes(secretSetId)) &&
-    (secretSetIds === undefined || sameSet(secretSetIds, current.secretSetIds)) &&
-    (connectorIds === undefined || sameSet(connectorIds, current.connectorIds));
-  if (kept) {
-    const legacy = secretSetIdsOf(current.secretSetIds, body) === "SecretSetIdsRequired";
-    return { ok: true, change: legacy ? { ...change, secretSetId } : change };
+  if (connectorIds !== undefined && !sameSet(connectorIds, current.connectorIds)) {
+    return {
+      ok: false,
+      response: personOnly(
+        `${operation} that changes the persona's connectors`,
+        "only a person chooses which connectors a persona's sessions receive",
+      ),
+    };
   }
-  return {
-    ok: false,
-    response: personOnly(
-      `${operation} that changes the persona's secret set or connectors`,
-      "only a person chooses which secrets and connectors a persona's sessions receive",
-    ),
-  };
+  const requested = secretSetIdsOf(current.secretSetIds, body);
+  if (requested === "SecretSetIdsRequired") return { ok: true, change: { ...change, secretSetId } };
+  if (sameSet(requested, current.secretSetIds)) return { ok: true, change };
+  return { ok: true, change: { ...change, secretSetId, secretSetIds } };
 };
 
 const deviceCaller = async (request: Request, env: Env): Promise<Caller | Response> => {
@@ -727,7 +728,9 @@ const personaWriteRefused = (
     fix:
       written.reason === "SecretSetIdsRequired"
         ? "Send secretSetIds with the persona's whole list"
-        : "Update the persona's secret sets or their members, then try again",
+        : written.reason === "Forbidden"
+          ? "Change only secret sets your session created, or ask a person to change this persona's secret sets"
+          : "Update the persona's secret sets or their members, then try again",
   });
 };
 
@@ -736,14 +739,15 @@ const readPersonaKeys = async (
   caller: Caller,
   operation: string,
   secretSetIds: string[],
-): Promise<Parsed<Extract<SecretSetKeysRead, { kind: "Resolved" }>>> => {
+): Promise<Response | null> => {
   const { tenantId } = caller;
   const { read: union } = await tenantApi(env.TENANT, tenantId).call("readSecretSetKeys", { tenantId, secretSetIds });
-  if (union.kind === "Resolved") return { ok: true, value: union };
-  if (union.kind === "NotFound") return { ok: false, response: unknownSecretSet(union.secretSetId) };
-  if (union.kind === "Unreadable") return { ok: false, response: unreadable(operation, union) };
+  if (union.kind === "Resolved") return null;
+  if (union.kind === "NotFound") return unknownSecretSet(union.secretSetId);
+  if (union.kind === "Unreadable") return unreadable(operation, union);
+  if (caller.origin.kind === "Turn") return null;
   const refused = secretUnionConflict(union);
-  return { ok: false, response: problem(refused.status, refused.problem) };
+  return problem(refused.status, refused.problem);
 };
 
 const personaWrite = async (
@@ -758,8 +762,8 @@ const personaWrite = async (
   const held = current?.secretSetIds ?? [];
   const requested = secretSetIdsOf(held, body);
   const secretSetIds = requested === "SecretSetIdsRequired" ? held : requested;
-  const union = await readPersonaKeys(env, caller, operation, secretSetIds);
-  if (!union.ok) return union;
+  const unionRefused = await readPersonaKeys(env, caller, operation, secretSetIds);
+  if (unionRefused !== null) return { ok: false, response: unionRefused };
   const stored = await personaFiles(
     env,
     caller.tenantId,
@@ -795,6 +799,12 @@ const handlePersonaCreate = async (request: Request, _url: URL, env: Env): Promi
   if (!body.ok) return body.response;
   const invalid = invalidPersonaSets(body.value);
   if (invalid !== null) return invalid;
+  if (caller.origin.kind === "Turn" && body.value.connectorIds.length > 0) {
+    return personOnly(
+      "personas.create that attaches connectors",
+      "only a person chooses which connectors a persona's sessions receive",
+    );
+  }
   const { toolIds } = body.value;
   const ownerOnly =
     toolIds === undefined || toolIds.length === 0 ? null : ownerRequired(caller, "personas.create with tools");
@@ -922,6 +932,7 @@ const handlePersona = async (request: Request, url: URL, env: Env): Promise<Resp
     return patchPersona(env, caller, current, "personas.update", {
       ...change,
       secretSetId: kept.change.secretSetId,
+      secretSetIds: kept.change.secretSetIds,
       toolIds: kept.change.toolIds,
     });
   }
@@ -938,8 +949,7 @@ const secretSetRefusal = async (
 ): Promise<Response | null> => {
   const ids = secretSetIdsOf(current.secretSetIds, fields);
   if (ids === "SecretSetIdsRequired" || sameSet(ids, current.secretSetIds)) return null;
-  const union = await readPersonaKeys(env, caller, operation, ids);
-  return union.ok ? null : union.response;
+  return readPersonaKeys(env, caller, operation, ids);
 };
 
 const patchPersona = async (
@@ -981,7 +991,9 @@ const handlePersonaPatch = async (request: Request, url: URL, env: Env): Promise
   if (current === null) return personaNotFound(personaId);
   if (caller.origin.kind === "Turn") {
     const kept = turnBindings(current, patch, "personas.patch");
-    return kept.ok ? patchPersona(env, caller, current, "personas.patch", kept.change) : kept.response;
+    if (!kept.ok) return kept.response;
+    const refused = await secretSetRefusal(env, caller, current, kept.change, "personas.patch");
+    return refused ?? patchPersona(env, caller, current, "personas.patch", kept.change);
   }
   if (patch.connectorIds !== undefined) {
     const refused = await connectorRefusal(env, caller, patch.connectorIds, "personas.patch");
@@ -1053,6 +1065,14 @@ const handleSecretSetCreate = async (request: Request, _url: URL, env: Env): Pro
     githubUser: githubUser.user,
     now: Date.now(),
   });
+  if ("kind" in created) {
+    return problem(403, {
+      code: "Forbidden",
+      title: "Secret set write forbidden",
+      detail: created.detail,
+      fix: "Start a new turn or ask a person to create the secret set",
+    });
+  }
   if (!created.ok) return conflict("secretSets.create", body.value.name, created.constraint);
   return json(SecretSetSchema.parse(created.value));
 };
