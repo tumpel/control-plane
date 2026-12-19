@@ -5,10 +5,10 @@ import {
   CreateTriggerResultSchema,
   GetTriggerResultSchema,
   ScheduleTriggerSourceSchema,
-  SessionSchema,
   TriggerSchema,
   TriggerStartRefusalSchema,
 } from "@tumpel/schemas";
+import { SessionPageSchema } from "@tumpel/session-list-schemas";
 import { z } from "zod";
 import { openSocket, request } from "./harness/server.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
@@ -197,10 +197,10 @@ test("a scheduled start queues on a full host and runs under its origin when cap
     `/v1/sessions?limit=50&state=Queued&triggerId=${created.trigger.triggerId}`,
   );
   assert.equal(listed.status, 200);
-  const [queued] = SessionSchema.array().parse(await listed.json());
+  const [queued] = SessionPageSchema.parse(await listed.json()).items;
   assert.ok(queued);
   assert.equal(queued.state, "Queued");
-  assert.equal(queued.lastTurn.prompt, "run after capacity frees");
+  assert.equal((await world.turn(queued.lastTurn.turnId)).prompt, "run after capacity frees");
   assert.deepEqual(queued.startedBy, {
     kind: "Trigger",
     triggerId: created.trigger.triggerId,

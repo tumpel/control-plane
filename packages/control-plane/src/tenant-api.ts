@@ -1,8 +1,4 @@
-import {
-  TenantApiProtocol as ListProtocol,
-  ListSecretSetsResultSchema,
-  ListSessionsResultSchema as PagedSessionSummariesResultSchema,
-} from "@tumpel/list-schemas";
+import { TenantApiProtocol as ListProtocol, ListSecretSetsResultSchema } from "@tumpel/list-schemas";
 import {
   ListLatestPrebuildsInputSchema,
   ListLatestPrebuildsResultSchema,
@@ -124,8 +120,6 @@ import {
   ListPinsResultSchema,
   ListPushSubscriptionsInputSchema,
   ListPushSubscriptionsResultSchema,
-  ListSessionsInputSchema,
-  ListSessionsResultSchema,
   ListSnapshotsInputSchema,
   ListSnapshotsResultSchema,
   ListSteersInputSchema,
@@ -195,7 +189,6 @@ import {
   SendTurnResultSchema,
   ServeConnectorTokenInputSchema,
   ServeConnectorTokenResultSchema,
-  SessionFilterSchema,
   SetLimitsInputSchema,
   SetLimitsResultSchema,
   SetSecretMemberInputSchema,
@@ -255,13 +248,18 @@ import {
   WriteClaudeSetupTokenResultSchema,
 } from "@tumpel/schemas";
 import { CreateSecretSetResultSchema, TenantApiProtocol as SecretOwnershipProtocol } from "@tumpel/secret-schemas";
+import {
+  ListSessionsInputSchema,
+  ListSessionsResultSchema,
+  SessionFilterSchema,
+  TenantApiProtocol as SessionListProtocol,
+} from "@tumpel/session-list-schemas";
 import { z } from "zod";
 import { problem } from "./http.ts";
 import { ListSecretSetsInput } from "./secret-set-list.ts";
 
 const PrepareOfferInputSchema = PrepareTurnOfferInputSchema.extend({ boxId: StoredTurnOfferSchema.shape.boxId });
 const SessionFilterInput = SessionFilterSchema.extend({
-  personaId: z.string().min(1).max(64).optional(),
   startedAfter: z.int().optional(),
   startedBefore: z.int().optional(),
   title: z.string().min(1).max(128).optional(),
@@ -615,10 +613,6 @@ export const TENANT_OPERATIONS = {
   deleteSession: { input: DeleteSessionInputSchema, result: DeleteSessionResultSchema },
   getSession: { input: GetSessionInputSchema, result: GetSessionResultSchema },
   listSessions: { input: ListSessionsInput, result: ListSessionsResultSchema },
-  listSessionSummaries: {
-    input: ListSessionsInput,
-    result: PagedSessionSummariesResultSchema.pick({ sessions: true }),
-  },
   listTurns: { input: ListTurnsInputSchema, result: ListTurnsResultSchema },
   getTurn: { input: GetTurnInputSchema, result: GetTurnResultSchema },
   listEvents: { input: ListEventsInputSchema, result: ListEventsResultSchema },
@@ -685,6 +679,7 @@ const CALLER_CHECKED: ReadonlySet<string> = new Set([
 
 const protocolOf = (operation: string): { Oldest: number; Version: number } => {
   if (operation === "listPrebuilds" || operation === "listLatestPrebuilds") return PrebuildTenantApiProtocol;
+  if (operation === "listSessions") return SessionListProtocol;
   if (operation === "listSecretSets") return { Oldest: TenantApiProtocol.Oldest, Version: ListProtocol.Version };
   if (CALLER_CHECKED.has(operation)) {
     return { Oldest: SecretOwnershipProtocol.Version, Version: SecretOwnershipProtocol.Version };

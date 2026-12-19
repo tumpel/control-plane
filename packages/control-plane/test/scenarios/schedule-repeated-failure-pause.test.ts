@@ -15,6 +15,7 @@ import {
   TriggerSchema,
   TurnSchema,
 } from "@tumpel/schemas";
+import { SessionPageSchema } from "@tumpel/session-list-schemas";
 import type { z } from "zod";
 import { installApp } from "./harness/github.ts";
 import { openSocket } from "./harness/server.ts";
@@ -172,9 +173,9 @@ test("repeated RepositoryTokenRefused on scheduled turns pauses the subscription
   assert.equal(afterSecondSession.lastTurn.reason, "RepositoryTokenRefused");
   assert.match(afterSecondSession.lastTurn.detail, /422/);
 
-  const listedSessions = SessionSchema.array().parse(
+  const listedSessions = SessionPageSchema.parse(
     await (await world.fetch(world.owner, "GET", "/v1/sessions?limit=50")).json(),
-  );
+  ).items;
   const listed = listedSessions.find((each) => each.sessionId === session.sessionId);
   assert.ok(listed);
   assert.equal(listed.lastTurnState, "Failed");
@@ -494,9 +495,9 @@ test("repeated RepositoryTokenRefused on an untargeted Cron schedule pauses the 
   PausedScheduleSchema.parse(ScheduleTriggerSourceSchema.parse(paused.source).state);
   assert.equal(world.tenantStorage(TENANT_ID).alarmAt, null);
 
-  const startedSessions = SessionSchema.array().parse(
+  const startedSessions = SessionPageSchema.parse(
     await (await world.fetch(world.owner, "GET", `/v1/sessions?limit=50&triggerId=${trigger.triggerId}`)).json(),
-  );
+  ).items;
   assert.equal(startedSessions.length, 2);
   for (const started of startedSessions) {
     assert.equal(started.lastTurnState, "Failed");

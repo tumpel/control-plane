@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { SessionSchema } from "@tumpel/schemas";
+import { SessionPageSchema, SessionSummarySchema } from "@tumpel/session-list-schemas";
 import { z } from "zod";
 import { newId } from "../../src/id.ts";
 import { DIGESTS_PER_PART, sha256, storageKeyOf, storesTree, tree } from "./harness/snapshot-chunks.ts";
@@ -86,10 +87,10 @@ test("a cold session list page of 50 on a tenant of 1400 sessions returns 50 row
   const listed = await world.fetch(world.owner, "GET", "/v1/sessions?limit=50&order=CreatedAscending");
   const { rowsReturned, calls } = work();
   assert.equal(listed.status, 200);
-  const page = SessionSchema.array().parse(await listed.json());
+  const page = SessionPageSchema.parse(await listed.json()).items;
   assert.deepEqual(
     { rowsReturned, calls },
-    { rowsReturned: 50, calls: {} },
+    { rowsReturned: 51, calls: {} },
     "the page returns one row a session and reads no stored object",
   );
   assert.deepEqual(
@@ -106,7 +107,7 @@ test("a cold session list page of 50 on a tenant of 1400 sessions returns 50 row
     ordered.slice(0, 50).map((sessionId) => ({ sessionId, ...expected.get(sessionId), tags: ["crew:copied"] })),
   );
   for (const session of page)
-    assert.deepEqual(session, SessionSchema.parse(await read(`/v1/sessions/${session.sessionId}`)));
+    assert.deepEqual(session, SessionSummarySchema.parse(await read(`/v1/sessions/${session.sessionId}`)));
 });
 
 test("a cleanup run beside 20 open uploads, one naming 16384 packs, reads each draft once and deletes in one call on a restarted tenant", {

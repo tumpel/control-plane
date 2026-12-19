@@ -30,6 +30,7 @@ import {
   TurnSchema,
   type TurnSendSchema,
 } from "@tumpel/schemas";
+import { SessionSummarySchema } from "@tumpel/session-list-schemas";
 import { and, eq, gt, inArray, lte, ne, or, sql as query } from "drizzle-orm";
 import type { z } from "zod";
 import { boundedTo, turnFailureDetail } from "./bounded-detail.ts";
@@ -4838,17 +4839,20 @@ export abstract class TenantSessions extends DurableObject<Env> {
       : toSession(tenantId, row, stale);
   }
 
-  protected async listSessions(tenantId: string, filter: SessionFilter): Promise<Session[] | null> {
-    const byCreated = filter.order === "CreatedAscending";
-    let keyset: [number, string] | [] = [];
+  protected listSessions(tenantId: string, filter: SessionFilter): TenantResult<"listSessions"> {
+    const order = filter.order ?? "UpdatedDescending";
+    const byName = order.startsWith("Name");
+    const byCreated = order.startsWith("Created");
+    const ascending = order.endsWith("Ascending");
+    let keyset: [number | string, string] | [] = [];
     if (filter.after !== undefined) {
-      const carried = /^(\d+):(.+)$/.exec(filter.after);
-      if (carried === null || carried[2] === undefined) return null;
-      keyset = [Number(carried[1]), carried[2]];
+      const carried = (byName ? /^([a-z]+ [a-z]+|~):(.+)$/ : /^(\d+):(.+)$/).exec(filter.after);
+      if (carried?.[1] === undefined || carried[2] === undefined) return { sessions: null, nextCursor: null };
+      keyset = [byName ? carried[1] : Number(carried[1]), carried[2]];
     }
     const stale = this.staleHosts();
-    const column = byCreated ? "s.created_at" : "s.updated_at";
-    const direction = byCreated ? "ASC" : "DESC";
+    const column = byName ? "coalesce(s.name, '~')" : byCreated ? "s.created_at" : "s.updated_at";
+    const direction = ascending ? "ASC" : "DESC";
     const placed = this.ctx.storage.sql
       .exec<SessionViewRow>(
         `${SESSION_VIEW_SELECT} WHERE (?1 IS NULL OR s.state = ?1) AND (?2 IS NULL OR s.host_id = ?2)
@@ -4861,7 +4865,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
         AND (?7 IS NULL OR s.created_at >= ?7)
         AND (?8 IS NULL OR s.created_at <= ?8)
         AND (?9 IS NULL OR instr(lower(coalesce(s.name, '')), ?9) > 0 OR instr(lower(coalesce(i.title, '')), ?9) > 0)
-        ${keyset.length === 0 ? "" : `AND (${column}, s.session_id) ${byCreated ? ">" : "<"} (?11, ?12)`}
+        AND (?11 IS NULL OR s.harness = ?11)
+        AND (?12 IS NULL OR instr(lower(coalesce(s.name, '')), ?12) > 0 OR instr(lower(coalesce(i.title, '')), ?12) > 0)
+        ${keyset.length === 0 ? "" : `AND (${column}, s.session_id) ${ascending ? ">" : "<"} (?13, ?14)`}
         ORDER BY ${column} ${direction}, s.session_id ${direction} LIMIT ?10`,
         filter.state ?? null,
         filter.hostId ?? null,
@@ -4872,27 +4878,35 @@ export abstract class TenantSessions extends DurableObject<Env> {
         filter.startedAfter ?? null,
         filter.startedBefore ?? null,
         filter.title?.toLowerCase() ?? null,
-        filter.limit ?? -1,
+        filter.limit + 1,
+        filter.harness ?? null,
+        filter.search?.toLowerCase() ?? null,
         ...keyset,
       )
       .toArray()
       .map((row) => toSession(tenantId, row, stale));
-    const at = (session: Session) => (byCreated ? session.createdAt : session.updatedAt);
-    return [...placed, ...this.listQueued(tenantId, filter, keyset)]
-      .sort((a, b) =>
-        byCreated
-          ? at(a) - at(b) || (a.sessionId < b.sessionId ? -1 : 1)
-          : at(b) - at(a) || (a.sessionId < b.sessionId ? 1 : -1),
-      )
-      .slice(0, filter.limit);
+    const key = (session: Session): string | number =>
+      byName ? (session.name ?? "~") : byCreated ? session.createdAt : session.updatedAt;
+    const page = [...placed, ...this.listQueued(tenantId, filter, keyset)].sort((a, b) => {
+      const left = key(a);
+      const right = key(b);
+      const comparison = left === right ? (a.sessionId < b.sessionId ? -1 : 1) : left < right ? -1 : 1;
+      return ascending ? comparison : -comparison;
+    });
+    const rows = page.slice(0, filter.limit);
+    const boundary = rows.at(-1);
+    const nextCursor =
+      page.length > filter.limit && boundary !== undefined ? `${key(boundary)}:${boundary.sessionId}` : null;
+    return { sessions: rows.map((row) => SessionSummarySchema.parse(row)), nextCursor };
   }
 
-  private listQueued(tenantId: string, filter: SessionFilter, keyset: [number, string] | []): Session[] {
+  private listQueued(tenantId: string, filter: SessionFilter, keyset: [number | string, string] | []): Session[] {
     if (filter.hostId !== undefined) return [];
     if (filter.state !== undefined && filter.state !== "Queued") return [];
-    const byCreated = filter.order === "CreatedAscending";
-    const column = byCreated ? "q.created_at" : "q.updated_at";
-    const direction = byCreated ? "ASC" : "DESC";
+    const order = filter.order ?? "UpdatedDescending";
+    const column = order.startsWith("Name") ? "'~'" : order.startsWith("Created") ? "q.created_at" : "q.updated_at";
+    const ascending = order.endsWith("Ascending");
+    const direction = ascending ? "ASC" : "DESC";
     return this.ctx.storage.sql
       .exec<{ session_id: string }>(
         `SELECT q.session_id FROM queued_starts q
@@ -4904,7 +4918,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
         AND (?5 IS NULL OR q.created_at >= ?5)
         AND (?6 IS NULL OR q.created_at <= ?6)
         AND (?7 IS NULL OR instr(lower(coalesce(json_extract(q.input, '$.issue.title'), '')), ?7) > 0)
-        ${keyset.length === 0 ? "" : `AND (${column}, q.session_id) ${byCreated ? ">" : "<"} (?9, ?10)`}
+        AND (?9 IS NULL OR json_extract(q.input, '$.input.harness') = ?9)
+        AND (?10 IS NULL OR instr(lower(coalesce(json_extract(q.input, '$.issue.title'), '')), ?10) > 0)
+        ${keyset.length === 0 ? "" : `AND (${column}, q.session_id) ${ascending ? ">" : "<"} (?11, ?12)`}
         ORDER BY ${column} ${direction}, q.session_id ${direction} LIMIT ?8`,
         filter.lastTurnBefore ?? null,
         JSON.stringify(filter.tags ?? []),
@@ -4913,7 +4929,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
         filter.startedAfter ?? null,
         filter.startedBefore ?? null,
         filter.title?.toLowerCase() ?? null,
-        filter.limit,
+        filter.limit + 1,
+        filter.harness ?? null,
+        filter.search?.toLowerCase() ?? null,
         ...keyset,
       )
       .toArray()

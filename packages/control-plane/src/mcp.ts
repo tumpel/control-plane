@@ -102,7 +102,7 @@ import { z } from "zod";
 import manifest from "../package.json";
 import { issues, type Problem, readBoundedJson } from "./http";
 import { MCP_PATH } from "./oauth";
-import { PagedSessionListQuerySchema } from "./sessions";
+import { SessionListQueryWithLegacyFilters } from "./sessions";
 import { PagedPrebuildLatestListQuerySchema, PagedPrebuildListQuerySchema } from "./tenant-api.ts";
 
 const MODERN_VERSION = "2026-07-28";
@@ -913,8 +913,8 @@ export const TOOLS: ToolDefinition[] = [
     "tumpel_session_list",
     "GET",
     "/v1/sessions",
-    PagedSessionListQuerySchema,
-    "List the tenant's sessions, optionally only those in one state, on one host, carrying every tag in tag, started by the trigger triggerId, of the persona personaId, started at or after startedAfter or at or before startedBefore (ISO 8601 times with offset), whose latest turn last changed state at or before lastTurnBefore, or whose name or issue title contains title (case-insensitive). order is UpdatedDescending, the default, for the most recently updated first, or CreatedAscending for the oldest started first; with limit (1 to 50) the list returns at most limit of them, and after set to the last session of a page as its `<key>:<sessionId>` cursor, the session's updatedAt for the default order or its createdAt for CreatedAscending, reads the next page in the same order with the page boundary kept from the first response. A page shorter than limit is the last. Pass compact true to drop the prompt and goal of each session's lastTurn, which keeps a long list small; tumpel_turn_get reads them.",
+    SessionListQueryWithLegacyFilters,
+    "List session summaries, most recently updated first by default. Filter by state, hostId, personaId, harness, triggerId, or every tag in tag. Search matches the session name or issue title. startedAfter and startedBefore include their boundary times. lastTurnBefore includes turns that last changed state at or before that time. Set limit (1 to 50). The page returns items and nextCursor. Pass nextCursor as after with the same filters and order to continue. A null cursor marks the final page. Read the last turn's prompt and goal with tumpel_turn_get.",
   ),
   rest(
     "tumpel_session_get",
