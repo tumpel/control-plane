@@ -122,7 +122,6 @@ test("an account change removes the old owner's retry and its stale alarm", asyn
     subscription: { ...device, events: ["TurnCompleted"] },
     now: Date.now(),
   });
-  t.mock.method(console, "error", () => undefined);
   await world.call("pauseSubscription", {
     tenantId: TENANT_ID,
     subscriptionId: subscription.subscriptionId,
