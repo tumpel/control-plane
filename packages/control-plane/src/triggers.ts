@@ -222,12 +222,11 @@ const create = async (request: Request, env: Env, caller: Caller): Promise<Respo
   if (unusable !== null) return unusable;
   const { tenantId, principalId } = caller;
   const { sessionId, handover } = trigger;
-  const { created } = await tenantApi(env.TENANT, tenantId).call("createTrigger", {
-    tenantId,
-    trigger,
-    principalId,
-    now,
-  });
+  const { created } = await tenantApi(env.TENANT, tenantId).call(
+    "createTrigger",
+    { tenantId, trigger, principalId, now },
+    caller.origin,
+  );
   if (created.kind === "NameTaken") return nameTaken(trigger.name);
   if (created.kind === "PersonaNotFound") return personaNotFound(trigger.personaId);
   if (created.kind === "Created") {

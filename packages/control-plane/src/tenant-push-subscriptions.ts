@@ -15,7 +15,7 @@ import * as tenantSchema from "./db/tenant-schema.ts";
 import { fromBase64, seal, unseal } from "./envelope.ts";
 import { githubRepository } from "./github.ts";
 import type { NewTenantEvent } from "./tenant-events.ts";
-import { TenantTriggers } from "./tenant-triggers.ts";
+import { TenantTriggers, type Trigger } from "./tenant-triggers.ts";
 
 export type PushSubscription = z.infer<typeof PushSubscriptionSchema>;
 type PushSubscriptionCreate = z.infer<typeof CreatePushSubscriptionInputSchema>["subscription"];
@@ -361,7 +361,11 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
       tenantId,
       createdAt: row.eventCreatedAt,
     });
-    if (event.event !== "SubscriptionPaused" && event.event !== "SubscriptionEnded") {
+    if (
+      event.event !== "SubscriptionPaused" &&
+      event.event !== "SubscriptionEnded" &&
+      event.event !== "TriggerStartRefused"
+    ) {
       throw new Error(`push delivery ${row.eventId} holds unsupported event ${event.event}`);
     }
     const repository = githubRepository(row.repository);
@@ -377,34 +381,40 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
         disable: false,
       };
     }
-    const path = `/t/${encodeURIComponent(event.tenantId)}/sessions/${encodeURIComponent(event.sessionId)}`;
+    const tenantPath = `/t/${encodeURIComponent(event.tenantId)}`;
+    const path =
+      event.event === "TriggerStartRefused"
+        ? `${tenantPath}/triggers/${encodeURIComponent(event.triggerId)}`
+        : `${tenantPath}/sessions/${encodeURIComponent(event.sessionId)}`;
     const data =
-      event.event === "SubscriptionPaused"
-        ? {
-            title: `Subscription paused in ${repository.name}`,
-            body:
-              event.reason.kind === "ByRequest"
-                ? event.reason.message
-                : {
-                    DeliveryFailed: "A delivery turn failed. Open the session to decide what to do next.",
-                    CreditExhausted:
-                      "The provider ran out of credit. Add credit to the provider account or change the persona's secret set, then resume the subscription.",
-                    CrewFailing: "Several crew turns failed. Open the session to decide what to do next.",
-                    StartsRefused:
-                      "Crew sessions repeatedly could not start or take a turn. Open the session to decide what to do next.",
-                  }[event.reason.kind],
-            path,
-          }
-        : {
-            title: `Subscription ended in ${repository.name}`,
-            body: {
-              SessionArchived: "The session was archived.",
-              SessionFailed: "The session failed.",
-              Expired: "The subscription expired.",
-              GoalMet: "The subscription reached its goal.",
-            }[event.reason],
-            path,
-          };
+      event.event === "TriggerStartRefused"
+        ? { title: `Trigger send refused in ${repository.name}`, body: boundedTo(512, event.refusal.detail), path }
+        : event.event === "SubscriptionPaused"
+          ? {
+              title: `Subscription paused in ${repository.name}`,
+              body:
+                event.reason.kind === "ByRequest"
+                  ? event.reason.message
+                  : {
+                      DeliveryFailed: "A delivery turn failed. Open the session to decide what to do next.",
+                      CreditExhausted:
+                        "The provider ran out of credit. Add credit to the provider account or change the persona's secret set, then resume the subscription.",
+                      CrewFailing: "Several crew turns failed. Open the session to decide what to do next.",
+                      StartsRefused:
+                        "Crew sessions repeatedly could not start or take a turn. Open the session to decide what to do next.",
+                    }[event.reason.kind],
+              path,
+            }
+          : {
+              title: `Subscription ended in ${repository.name}`,
+              body: {
+                SessionArchived: "The session was archived.",
+                SessionFailed: "The session failed.",
+                Expired: "The subscription expired.",
+                GoalMet: "The subscription reached its goal.",
+              }[event.reason],
+              path,
+            };
     const payload = await buildPushPayload(
       { data: PushNotificationSchema.parse(data), options: { ttl: PUSH_TTL_SECONDS } },
       {
@@ -549,6 +559,27 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
   protected override appendEvent(event: NewTenantEvent, now: number): number {
     const eventId = super.appendEvent(event, now);
     if (event.event !== "SubscriptionPaused" && event.event !== "SubscriptionEnded") return eventId;
+    this.queueEventPushes(event, eventId, now, event.sessionId);
+    return eventId;
+  }
+
+  protected override pushTriggerRefusal(
+    trigger: Trigger,
+    event: Extract<NewTenantEvent, { event: "TriggerStartRefused" }>,
+    eventId: number,
+    now: number,
+  ): void {
+    if (trigger.sessionId !== undefined)
+      this.queueEventPushes(event, eventId, now, trigger.sessionId, trigger.principalId);
+  }
+
+  private queueEventPushes(
+    event: NewTenantEvent,
+    eventId: number,
+    now: number,
+    sessionId: string,
+    principalId?: string,
+  ): void {
     const db = durableDb(this.ctx.storage, tenantSchema);
     const targets = db
       .select({
@@ -563,7 +594,12 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
       )
       .innerJoin(
         sessions,
-        and(eq(sessions.sessionId, event.sessionId), eq(sessions.principalId, pushSubscriptions.principalId)),
+        and(
+          eq(sessions.sessionId, sessionId),
+          principalId === undefined
+            ? eq(sessions.principalId, pushSubscriptions.principalId)
+            : eq(pushSubscriptions.principalId, principalId),
+        ),
       )
       .where(and(eq(pushSubscriptionEvents.event, event.event), isNull(pushSubscriptions.disabledAt)))
       .all();
@@ -583,7 +619,6 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
         .run();
     }
     if (targets.length > 0) this.pushDirty = true;
-    return eventId;
   }
 
   private pushSubscription(tenantId: string, pushSubscriptionId: string): PushSubscription {

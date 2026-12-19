@@ -1261,6 +1261,16 @@ export const suspendedDisks = sqliteTable("suspended_disks", {
   lastUsedAt: integer("last_used_at").notNull(),
 });
 
+export const triggerArmers = sqliteTable("trigger_armers", {
+  triggerId: text("trigger_id")
+    .notNull()
+    .primaryKey()
+    .references((): AnySQLiteColumn => triggers.triggerId, { onDelete: "cascade" }),
+  sessionId: text("session_id")
+    .notNull()
+    .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
+});
+
 export const triggerAtSchedules = sqliteTable("trigger_at_schedules", {
   triggerId: text("trigger_id")
     .primaryKey()
