@@ -105,6 +105,43 @@ export const aliasMismatch = (dashboard, alias) => {
   return `::error::Dashboard ${dashboard.version} was built on ${manifest}, but packages/dashboard-site pins dashboard-openapi to ${alias}. Set dashboard-openapi to ${manifest} and run npm install.`;
 };
 
+export const deployedProtocolBreaks = (controlPlaneRoot, dashboardRoot) => {
+  const read = (root, path) => JSON.parse(readFileSync(join(root, path), "utf8"));
+  const manifest = read(dashboardRoot, "packages/dashboard/package.json");
+  const lock = read(dashboardRoot, "package-lock.json");
+  const packages = ["@tumpel/openapi", "@tumpel/schemas"].map((name) => {
+    const path = [`packages/dashboard/node_modules/${name}`, `node_modules/${name}`].find(
+      (key) => lock.packages[key] !== undefined,
+    );
+    const locked = lock.packages[path];
+    if (
+      typeof locked?.resolved !== "string" ||
+      typeof locked.version !== "string" ||
+      typeof locked.integrity !== "string" ||
+      manifest.devDependencies[name] !== locked.resolved
+    )
+      throw new Error(`Dashboard does not lock ${name} consistently. Pin the release and run npm install.`);
+    const installed = read(dashboardRoot, `${path}/package.json`);
+    if (installed.version !== locked.version)
+      throw new Error(`Dashboard installed ${name} ${installed.version} instead of ${locked.version}. Run npm ci.`);
+    return { version: locked.version, path };
+  });
+  const [openapi, schemas] = packages;
+  if (openapi.version !== schemas.version)
+    throw new Error(
+      `Dashboard uses OpenAPI ${openapi.version} with schemas ${schemas.version}. Pin both to one protocol release.`,
+    );
+  const served = read(controlPlaneRoot, "node_modules/@tumpel/openapi/package.json");
+  return {
+    dashboard: openapi.version,
+    served: served.version,
+    breaks: protocolBreaks(
+      read(dashboardRoot, `${openapi.path}/openapi.json`),
+      read(controlPlaneRoot, "node_modules/@tumpel/openapi/openapi.json"),
+    ),
+  };
+};
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const root = fileURLToPath(new URL("..", import.meta.url));
   const read = (path) => JSON.parse(readFileSync(join(root, path), "utf8"));
