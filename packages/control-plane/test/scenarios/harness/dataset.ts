@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createECDH, createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import {
@@ -39,6 +39,7 @@ import { centralDb, durableDb } from "../../../src/db/client.ts";
 import * as hostSchema from "../../../src/db/host-schema.ts";
 import * as metricsSchema from "../../../src/db/metrics-schema.ts";
 import * as tenantSchema from "../../../src/db/tenant-schema.ts";
+import { importKeyEncryptionKey, seal, wrapDataKey } from "../../../src/envelope.ts";
 import { CLAUDE_CODE_VERSION } from "../../../src/harness-catalog.ts";
 import { seededId } from "../../../src/id.ts";
 import { dataPointOf, type MetricDataPoint } from "../../../src/metrics-sink.ts";
@@ -222,7 +223,7 @@ export type Random = {
   int(min: number, max: number): number;
   pick<T>(items: readonly T[]): T;
   chance(probability: number): boolean;
-  bytes(length: number): Uint8Array;
+  bytes(length: number): Uint8Array<ArrayBuffer>;
   hex(length: number): string;
   id(): string;
 };
@@ -237,7 +238,7 @@ export const seededRandom = (seed: number): Random => {
     return ((mixed ^ (mixed >>> 14)) >>> 0) / 4_294_967_296;
   };
   const int = (min: number, max: number): number => min + Math.floor(next() * (max - min + 1));
-  const bytes = (length: number): Uint8Array => Uint8Array.from({ length }, () => int(0, 255));
+  const bytes = (length: number): Uint8Array<ArrayBuffer> => Uint8Array.from({ length }, () => int(0, 255));
   return {
     next,
     int,
@@ -325,7 +326,7 @@ export type Dataset = {
   known: Known;
 };
 
-type Setting = { profile: Profile; now: number; tenantId: string; principalId: string };
+type Setting = { profile: Profile; now: number; tenantId: string; principalId: string; secretsKek: string };
 
 type HostSeed = typeof central.hosts.$inferInsert & { reported: boolean };
 
@@ -340,7 +341,7 @@ const migrationsBefore = (migrations: readonly Migration[], step: string): Migra
   return migrations.slice(0, at);
 };
 
-export const generate = async ({ profile, now, tenantId, principalId }: Setting): Promise<Dataset> => {
+export const generate = async ({ profile, now, tenantId, principalId, secretsKek }: Setting): Promise<Dataset> => {
   const random = seededRandom(profile.seed);
   const migrate = await imported<Migrate>("durable-migrate.ts", "migrateDurableObject");
   const tenantMigrations = await imported<Migration[]>("tenant-migrations.ts", "TENANT_MIGRATIONS");
@@ -615,8 +616,16 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
   ))
     old.insert(tenantSchema.sessionTags).values(chunk).run();
   await migrate(tenant, tenantMigrations);
+  const dataKey = await crypto.subtle.importKey("raw", random.bytes(32), { name: "AES-GCM" }, true, [
+    "encrypt",
+    "decrypt",
+  ]);
+  const wrapped = await wrapDataKey(await importKeyEncryptionKey(secretsKek), dataKey, random.bytes(12));
+  const sealed = (plaintext: string, context: string): Promise<string> =>
+    seal(dataKey, plaintext, context, random.bytes(12));
 
   const t = durableDb(tenant as never, tenantSchema);
+  t.insert(tenantSchema.dataKeys).values({ dataKeyId: 1, wrapped, createdAt: now }).run();
   const usedNames = new Set(
     t
       .select({ name: tenantSchema.sessions.name })
@@ -1237,7 +1246,11 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
       t.insert(tenantSchema.staticConnectors).values({ connectorId, url }).run();
       if (at % 4 === 0)
         t.insert(tenantSchema.staticConnectorTokens)
-          .values({ connectorId, tokenSealed: random.hex(48), connectedAt: made })
+          .values({
+            connectorId,
+            tokenSealed: await sealed(`static-token-${at}`, `connector/${connectorId}/credential`),
+            connectedAt: made,
+          })
           .run();
       continue;
     }
@@ -1251,7 +1264,15 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
           tokenEndpoint: `https://auth-${at}.acme.test/token`,
           clientId: random.id(),
           resource: url,
-          bundleSealed: random.hex(96),
+          bundleSealed: await sealed(
+            JSON.stringify({
+              kind: "Refreshable",
+              accessToken: `access-${at}`,
+              refreshToken: `refresh-${at}`,
+              expiresAt: now + HOUR_MS,
+            }),
+            `connector/${connectorId}/credential`,
+          ),
           connectedAt: made,
           updatedAt: made,
         })
@@ -1289,7 +1310,7 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
           connectorId,
           registrationId: random.id(),
           deleteUrl: `https://hooks.acme.test/${at}`,
-          secretSealed: random.hex(48),
+          secretSealed: await sealed(`webhook-secret-${at}`, `connector/${connectorId}/webhook-secret`),
         })
         .run();
     else
@@ -1318,7 +1339,7 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
           mistralSignInId,
           signInUrl: "https://console.mistral.ai/sign-in/seeded",
           pollUrl: "https://console.mistral.ai/poll",
-          verifierSealed: random.hex(48),
+          verifierSealed: await sealed(random.hex(43), `mistral-sign-in/${mistralSignInId}/verifier`),
           expiresAt: now + 600_000,
         })
         .run();
@@ -1359,7 +1380,10 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
         .values({
           openrouterAuthorizationId,
           authorizeUrl: "https://openrouter.ai/auth?callback_url=seeded",
-          verifierSealed: random.hex(48),
+          verifierSealed: await sealed(
+            random.hex(43),
+            `openrouter-authorization/${openrouterAuthorizationId}/verifier`,
+          ),
           callbackDueAt: now + 600_000,
         })
         .run();
@@ -1382,15 +1406,24 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
         .run();
   }
 
-  const pushSubscriptions = Array.from({ length: profile.pushSubscriptions }, (_, at) => ({
-    pushSubscriptionId: random.id(),
-    principalId,
-    endpoint: `https://push.scenario.test/send/${random.hex(32)}`,
-    p256dh: Buffer.from(random.bytes(65)).toString("base64url"),
-    authSealed: random.hex(48),
-    createdAt: ago(20),
-    disabledAt: at === profile.pushSubscriptions - 1 ? ago(1) : null,
-  }));
+  const pushSubscriptions: (typeof tenantSchema.pushSubscriptions.$inferInsert)[] = [];
+  for (let at = 0; at < profile.pushSubscriptions; at++) {
+    const pushSubscriptionId = random.id();
+    const device = createECDH("prime256v1");
+    device.setPrivateKey(Buffer.from(random.bytes(32)));
+    pushSubscriptions.push({
+      pushSubscriptionId,
+      principalId,
+      endpoint: `https://push.scenario.test/send/${random.hex(32)}`,
+      p256dh: device.getPublicKey().toString("base64url"),
+      authSealed: await sealed(
+        Buffer.from(random.bytes(16)).toString("base64url"),
+        `push-subscription/${pushSubscriptionId}/auth`,
+      ),
+      createdAt: ago(20),
+      disabledAt: at === profile.pushSubscriptions - 1 ? ago(1) : null,
+    });
+  }
   t.insert(tenantSchema.pushSubscriptions).values(pushSubscriptions).run();
   t.insert(tenantSchema.pushSubscriptionEvents)
     .values(

@@ -10,11 +10,12 @@ const { Runtime } = await import("./runtime.ts");
 const directory = resolve(process.argv[2] ?? ".wrangler/seed");
 const tenantId = process.env.TUMPEL_SEED_TENANT_ID ?? "tenant-dev";
 const principalId = process.env.TUMPEL_SEED_PRINCIPAL_ID ?? "principal-dev";
+const secretsKek = process.env.TUMPEL_SEED_SECRETS_KEK ?? Buffer.alloc(32, 7).toString("base64");
 
 mkdirSync(dirname(directory), { recursive: true });
 mkdirSync(directory);
 const runtime = new Runtime(DATASET_EPOCH);
-const dataset = await generate({ profile: DATASETS.local, now: DATASET_EPOCH, tenantId, principalId });
+const dataset = await generate({ profile: DATASETS.local, now: DATASET_EPOCH, tenantId, principalId, secretsKek });
 runtime.close();
 const written: string[] = [];
 const vacuum = (db: { exec(sql: string): void }, name: string): void => {

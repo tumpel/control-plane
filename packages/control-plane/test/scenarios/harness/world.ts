@@ -112,6 +112,7 @@ type Turn = z.infer<typeof TurnSchema>;
 export type TenantUsage = z.infer<typeof TenantUsageSchema>;
 
 const START = Date.parse("2026-11-21T11:00:00Z");
+const SECRETS_KEK = Buffer.alloc(32, 7).toString("base64");
 export const TENANT_ID = "tenant-scenario";
 export const PRINCIPAL_ID = "principal-scenario";
 
@@ -281,6 +282,7 @@ export class World {
       now: START,
       tenantId: TENANT_ID,
       principalId: PRINCIPAL_ID,
+      secretsKek: SECRETS_KEK,
     }).catch((error: unknown) => {
       runtime.close();
       throw error;
@@ -341,7 +343,7 @@ export class World {
       METRICS_DATASET: "tumpel_metrics_scenario",
       OPENROUTER_ORIGIN: "https://openrouter.scenario.test",
       TUMPEL_SETTINGS: SETTINGS,
-      SECRETS_KEK: Buffer.alloc(32, 7).toString("base64"),
+      SECRETS_KEK,
       R2_BUCKET_NAME: "store",
       R2_ACCESS_KEY_ID: "scenario",
       R2_SECRET_ACCESS_KEY: "scenario",

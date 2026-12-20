@@ -467,6 +467,8 @@ const live = async (t: TestContext) => {
       prompt: "fix the build",
     }),
   );
+  const turn = TurnSchema.parse(await send(world, "GET", `/v1/turns/${started.turn.turnId}`));
+  assert.notEqual(turn.state, "Failed", JSON.stringify(turn));
   return { world, host, started };
 };
 
