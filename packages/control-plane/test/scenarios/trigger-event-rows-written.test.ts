@@ -111,9 +111,7 @@ test("a trigger that is created, changed, fired and deleted, and its events read
     const all = await events("afterEventId=0");
     assert.ok(all.events.length > 0);
     assert.equal(all.lastEventId, tail.lastEventId);
-    const idled = await events(
-      `afterEventId=${beforeIdle}&sessionId=${foreman.session.sessionId}&event=SessionIdle`,
-    );
+    const idled = await events(`afterEventId=${beforeIdle}&sessionId=${foreman.session.sessionId}&event=SessionIdle`);
     assert.deepEqual(
       idled.events.map((event) => (event.event === "SessionIdle" ? event.turnId : event.event)),
       [foreman.offer.turnId],
