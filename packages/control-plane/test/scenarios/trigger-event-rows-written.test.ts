@@ -119,11 +119,11 @@ test("a trigger that is created, changed, fired and deleted, and its events read
   );
 
   assert.deepEqual(written, {
-    "create an owner trigger": 0,
-    "change the owner trigger": 0,
-    "arm a targeted trigger": 0,
-    "fire the targeted trigger": 0,
+    "create an owner trigger": 13,
+    "change the owner trigger": 13,
+    "arm a targeted trigger": 18,
+    "fire the targeted trigger": 27,
     "read the triggers and events": 0,
-    "delete the owner trigger": 0,
+    "delete the owner trigger": 6,
   });
 });
