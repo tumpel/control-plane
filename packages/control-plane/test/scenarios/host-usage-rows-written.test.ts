@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { test } from "node:test";
 import { World } from "./harness/world.ts";
 
@@ -18,5 +19,5 @@ test("changed and repeated host usage reports keep their write counts", async (t
   await world.settle();
   const repeated = world.tenantRowsWritten() - beforeRepeat;
 
-  t.diagnostic(JSON.stringify({ changed, repeated }));
+  assert.deepEqual({ changed, repeated }, { changed: 5, repeated: 0 });
 });
