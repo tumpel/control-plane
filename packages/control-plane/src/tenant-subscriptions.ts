@@ -229,7 +229,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
         create.prompt,
         create.goal,
         create.expiresAt,
-        endOfLog(sql),
+        endOfLog(this.ctx.storage),
         now,
         now,
       );
@@ -268,7 +268,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
           return { kind: "PersonaLacksTumpelMcp", personaId: persona.personaId, personaName: persona.name };
         }
       }
-      const oldest = oldestKept(sql, endOfLog(sql));
+      const oldest = oldestKept(this.ctx.storage, endOfLog(this.ctx.storage));
       if (row.cursor_event_id < oldest - 1) {
         return { kind: "CursorExpired", cursorEventId: row.cursor_event_id, oldestEventId: oldest };
       }

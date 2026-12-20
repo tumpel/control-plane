@@ -13,8 +13,8 @@ export const boundValue = <Value extends string | number>(alias: string, value: 
 
 export const equalsIgnoringCase = (column: Column, value: string): SQL => sql`${column} = ${value} COLLATE NOCASE`;
 
-export const inJsonList = (column: Column, values: readonly string[]): SQL =>
-  sql`${column} IN (SELECT value FROM json_each(${JSON.stringify(values)}))`;
+export const inJsonList = (expression: Column | SQL, values: readonly string[]): SQL =>
+  sql`${expression} IN (SELECT value FROM json_each(${JSON.stringify(values)}))`;
 
 export const jsonEach = (values: readonly string[]): SQL => sql`json_each(${JSON.stringify(values)})`;
 

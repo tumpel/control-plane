@@ -74,7 +74,7 @@ export abstract class TenantWebhooks extends TenantSubscriptions {
     const webhookEndpointId = newId();
     this.ctx.storage.transactionSync(() => {
       db.insert(webhookEndpoints)
-        .values({ webhookEndpointId, url: endpoint.url, startEventId: endOfLog(this.ctx.storage.sql), createdAt: now })
+        .values({ webhookEndpointId, url: endpoint.url, startEventId: endOfLog(this.ctx.storage), createdAt: now })
         .run();
       db.insert(webhookEndpointEvents)
         .select(
