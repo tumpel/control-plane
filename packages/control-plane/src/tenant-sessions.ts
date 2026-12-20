@@ -56,7 +56,7 @@ import {
   sql as query,
   type SQL,
 } from "drizzle-orm";
-import { alias, type SelectedFields } from "drizzle-orm/sqlite-core";
+import { alias } from "drizzle-orm/sqlite-core";
 import type { z } from "zod";
 import { boundedTo, turnFailureDetail } from "./bounded-detail.ts";
 import { HOLDS_CHANNEL_PROTOCOL } from "./channel/control.ts";
@@ -614,7 +614,7 @@ const selectSessions = (db: DurableDb<typeof tenantSchema>) =>
     .leftJoin(sessionBoxDisk, eq(sessionBoxDisk.sessionId, listedSession.sessionId))
     .leftJoin(sessionBoxRetention, eq(sessionBoxRetention.sessionId, listedSession.sessionId));
 
-const selectSessionViewFrom = <Fields extends SelectedFields>(db: DurableDb<typeof tenantSchema>, fields: Fields) => {
+const sessionLatestTurn = (db: DurableDb<typeof tenantSchema>): SQL => {
   const { turnFolds, turns } = tenantSchema;
   const recent = alias(turns, "v");
   const latest = db
@@ -628,13 +628,7 @@ const selectSessionViewFrom = <Fields extends SelectedFields>(db: DurableDb<type
     )
     .orderBy(desc(recent.createdAt), desc(recent.turnId))
     .limit(1);
-  return db
-    .select(fields)
-    .from(listedSession)
-    .$dynamic()
-    .innerJoin(listedTurn, eq(listedTurn.turnId, query`(${latest})`))
-    .leftJoin(listedIssue, eq(listedIssue.sessionId, listedSession.sessionId))
-    .leftJoin(listedTrigger, eq(listedTrigger.sessionId, listedSession.sessionId));
+  return eq(listedTurn.turnId, latest);
 };
 
 const selectSessionView = (db: DurableDb<typeof tenantSchema>) => {
@@ -654,43 +648,48 @@ const selectSessionView = (db: DurableDb<typeof tenantSchema>) => {
     .select({ tags: query<string>`json_group_array(${sessionTags.tag})` })
     .from(sessionTags)
     .where(eq(sessionTags.sessionId, listedSession.sessionId));
-  return selectSessionViewFrom(db, {
-    ...sessionColumns,
-    last_turn_id: listedTurn.turnId,
-    last_turn_host_id: listedTurn.hostId,
-    last_turn_box_id: listedTurn.boxId,
-    last_turn_prompt: listedTurn.prompt,
-    last_turn_goal: turnGoals.goal,
-    last_turn_warning: turnWarnings.warning,
-    last_turn_state: listedTurn.state,
-    last_turn_offer_sent: listedTurn.offerSent,
-    last_turn_line_count: listedTurn.lineCount,
-    last_turn_created_at: listedTurn.createdAt,
-    last_turn_at: listedTurn.updatedAt,
-    last_turn_reason: turnFailures.reason,
-    last_turn_detail: turnFailures.detail,
-    last_turn_failed_at: turnFailures.failedAt,
-    issue_number: listedIssue.issueNumber,
-    issue_title: listedIssue.title,
-    issue_html_url: listedIssue.htmlUrl,
-    issue_branch: listedIssue.branch,
-    tags: query<string>`(${tags})`,
-    origin_session_id: sessionOrigins.originSessionId,
-    origin_turn_id: sessionOrigins.originTurnId,
-    origin_trigger_id: listedTrigger.triggerId,
-    origin_delivery_id: listedTrigger.deliveryId,
-    image_kind: query<
-      string | null
-    >`case when ${turnFullImages.turnId} is not null then 'Full' when ${turnLayeredImages.turnId} is not null then 'Layered' end`,
-    image_digest: query<
-      string | null
-    >`coalesce(${turnFullImages.guestImageDigest}, ${turnLayeredImages.baseImageDigest})`,
-    image_harness_layer_digest: turnLayeredImages.harnessLayerDigest,
-    layer_prebuild_id: prebuildLayers.prebuildId,
-    layer_digest: prebuildLayers.layerDigest,
-    layer_reason: sessionLayerAbsences.reason,
-    layer_detail: sessionLayerAbsences.detail,
-  })
+  return db
+    .select({
+      ...sessionColumns,
+      last_turn_id: listedTurn.turnId,
+      last_turn_host_id: listedTurn.hostId,
+      last_turn_box_id: listedTurn.boxId,
+      last_turn_prompt: listedTurn.prompt,
+      last_turn_goal: turnGoals.goal,
+      last_turn_warning: turnWarnings.warning,
+      last_turn_state: listedTurn.state,
+      last_turn_offer_sent: listedTurn.offerSent,
+      last_turn_line_count: listedTurn.lineCount,
+      last_turn_created_at: listedTurn.createdAt,
+      last_turn_at: listedTurn.updatedAt,
+      last_turn_reason: turnFailures.reason,
+      last_turn_detail: turnFailures.detail,
+      last_turn_failed_at: turnFailures.failedAt,
+      issue_number: listedIssue.issueNumber,
+      issue_title: listedIssue.title,
+      issue_html_url: listedIssue.htmlUrl,
+      issue_branch: listedIssue.branch,
+      tags: query<string>`(${tags})`,
+      origin_session_id: sessionOrigins.originSessionId,
+      origin_turn_id: sessionOrigins.originTurnId,
+      origin_trigger_id: listedTrigger.triggerId,
+      origin_delivery_id: listedTrigger.deliveryId,
+      image_kind: query<
+        string | null
+      >`case when ${turnFullImages.turnId} is not null then 'Full' when ${turnLayeredImages.turnId} is not null then 'Layered' end`,
+      image_digest: query<
+        string | null
+      >`coalesce(${turnFullImages.guestImageDigest}, ${turnLayeredImages.baseImageDigest})`,
+      image_harness_layer_digest: turnLayeredImages.harnessLayerDigest,
+      layer_prebuild_id: prebuildLayers.prebuildId,
+      layer_digest: prebuildLayers.layerDigest,
+      layer_reason: sessionLayerAbsences.reason,
+      layer_detail: sessionLayerAbsences.detail,
+    })
+    .from(listedSession)
+    .innerJoin(listedTurn, sessionLatestTurn(db))
+    .leftJoin(listedIssue, eq(listedIssue.sessionId, listedSession.sessionId))
+    .leftJoin(listedTrigger, eq(listedTrigger.sessionId, listedSession.sessionId))
     .leftJoin(sessionBoxMemory, eq(sessionBoxMemory.sessionId, listedSession.sessionId))
     .leftJoin(sessionBoxDisk, eq(sessionBoxDisk.sessionId, listedSession.sessionId))
     .leftJoin(sessionBoxRetention, eq(sessionBoxRetention.sessionId, listedSession.sessionId))
@@ -5383,7 +5382,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
             return queued.session;
           })
       : [];
-    const placedCount = selectSessionViewFrom(db, { total: count() }).where(placedWhere);
+    const placedCount = db
+      .select({ total: count() })
+      .from(listedSession)
+      .innerJoin(listedTurn, sessionLatestTurn(db))
+      .leftJoin(listedIssue, eq(listedIssue.sessionId, listedSession.sessionId))
+      .leftJoin(listedTrigger, eq(listedTrigger.sessionId, listedSession.sessionId))
+      .where(placedWhere);
     const queuedCount = db.select({ total: count() }).from(queuedStarts).where(queuedWhere);
     const counted = db
       .select({ total: query<number>`${placedCount} + ${includeQueued ? queuedCount : 0}` })
