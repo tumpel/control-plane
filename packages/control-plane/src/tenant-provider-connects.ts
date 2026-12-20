@@ -14,11 +14,9 @@ export type LivePhase = "waits" | "exchanges";
 
 export type ConnectFailure = { reason: string; detail: string };
 
-/** The phase tables of one connect flow, written through these statements. */
 export type ConnectLane = {
   provider: string;
   member: string;
-  /** Deletes the flow's row in the live phase and says whether there was one. */
   deletePhase: (db: ConnectDb, id: string, from: LivePhase) => boolean;
   touch: (db: ConnectDb, id: string, now: number) => void;
   exchangeDueAt: (db: ConnectDb, id: string) => number | undefined;
