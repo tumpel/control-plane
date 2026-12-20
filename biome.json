@@ -28,8 +28,7 @@
       "includes": [
         "packages/control-plane/src/**/*.ts",
         "!packages/control-plane/src/durable-migrate.ts",
-        "!packages/control-plane/src/tenant-sessions.ts",
-        "!packages/control-plane/src/tenant-subscriptions.ts"
+        "!packages/control-plane/src/tenant-sessions.ts"
       ]
     }
   ],
