@@ -1,0 +1,40 @@
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const REVIEWER = "tumpel-dev[bot]";
+const VERDICT_HEADER = /^\W*verdict:\W*(\w+)/i;
+
+export const approves = (review) => {
+  if (review.user.login !== REVIEWER) return false;
+  if (review.state === "APPROVED") return true;
+  if (review.state !== "COMMENTED") return false;
+  const header = (review.body ?? "").trim().split("\n")[0];
+  return /^approved?$/i.test(header.match(VERDICT_HEADER)?.[1] ?? "");
+};
+
+export const latestReview = (reviews, sha) =>
+  reviews.filter((review) => review.commit_id === sha && review.user.login === REVIEWER).at(-1);
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const { GITHUB_REPOSITORY: repository, PULL: pull } = process.env;
+  const gh = (...args) => JSON.parse(execFileSync("gh", ["api", ...args], { encoding: "utf8" }));
+  const mark = (sha, state, description, ...extra) =>
+    gh(
+      `repos/${repository}/statuses/${sha}`,
+      "-f",
+      `state=${state}`,
+      "-f",
+      "context=agent-review",
+      "-f",
+      `description=${description}`,
+      ...extra,
+    );
+  const sha = gh(`repos/${repository}/pulls/${pull}`).head.sha;
+  if (!gh(`repos/${repository}/commits/${sha}/statuses`).some((status) => status.context === "agent-review")) {
+    mark(sha, "pending", "Waiting for agent review");
+  }
+  const review = latestReview(gh("--paginate", "--slurp", `repos/${repository}/pulls/${pull}/reviews`).flat(), sha);
+  if (review && approves(review)) {
+    mark(sha, "success", `Approved by ${REVIEWER}`, "-f", `target_url=${review.html_url}`);
+  }
+}
