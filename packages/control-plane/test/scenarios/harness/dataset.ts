@@ -100,6 +100,9 @@ const OLD_CENTRAL_STEP = "0030";
 const OLD_HOST_STEP = "0002_host_without_tenant";
 const OLD_METRICS_STEP = "0002_metrics_in_analytics_engine";
 const STORED_SESSION_STATES = ["Starting", "Idle", "Running", "Stopping", "Stopped", "Suspended", "Archived", "Failed"];
+const STORED_CONNECTOR_FAILURES = ConnectorAuthorizationFailureReasonSchema.options.filter(
+  (reason) => reason !== "RecallAccountConflict",
+);
 const LIVE_SESSION_STATES = new Set(["Starting", "Running"]);
 const TAGS = ["role:foreman", "crew:neon", "crew:amber", "team.api", "dev", "release-2026.12"];
 const REPOSITORIES = ["https://github.com/acme/app", "https://github.com/acme/api", "https://github.com/acme/infra"];
@@ -1273,7 +1276,7 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
       t.insert(tenantSchema.connectorAuthorizationFailures)
         .values({
           connectorId,
-          reason: cycle(ConnectorAuthorizationFailureReasonSchema.options, failures.connectors++),
+          reason: cycle(STORED_CONNECTOR_FAILURES, failures.connectors++),
           detail: "the authorization server refused the grant",
           failedAt: made + HOUR_MS,
         })
