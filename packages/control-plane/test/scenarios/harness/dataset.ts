@@ -65,7 +65,10 @@ const ProfileSchema = z.object({
   crews: z.number().int().min(2),
   arbiters: z.number().int().min(ArbiterProviderSchema.options.length),
   rulings: z.number().int().min(1),
-  prebuilds: z.number().int().min(PrebuildStateSchema.options.length),
+  prebuilds: z
+    .number()
+    .int()
+    .min(PrebuildStateSchema.options.length - 1),
   claudeSetups: z.number().int().min(3),
   connectors: z.number().int().min(4),
   signIns: z.number().int().min(4),
@@ -103,6 +106,7 @@ const STORED_SESSION_STATES = ["Starting", "Idle", "Running", "Stopping", "Stopp
 const STORED_CONNECTOR_FAILURES = ConnectorAuthorizationFailureReasonSchema.options.filter(
   (reason) => reason !== "RecallAccountConflict",
 );
+const WRITTEN_PREBUILD_STATES = PrebuildStateSchema.options.filter((state) => state !== "Converting");
 const LIVE_SESSION_STATES = new Set(["Starting", "Running"]);
 const TAGS = ["role:foreman", "crew:neon", "crew:amber", "team.api", "dev", "release-2026.12"];
 const REPOSITORIES = ["https://github.com/acme/app", "https://github.com/acme/api", "https://github.com/acme/infra"];
@@ -1163,7 +1167,7 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
       configSource: cycle(PrebuildConfigSourceSchema.options, at),
       headSha: random.hex(40),
       rootfsKey: `rootfs/${random.hex(16)}`,
-      state: cycle(PrebuildStateSchema.options, at),
+      state: cycle(WRITTEN_PREBUILD_STATES, at),
       startedAt: iso(made),
       logUrl: `https://app.scenario.test/prebuilds/${at}/log`,
       createdAt: made,
@@ -1171,7 +1175,7 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
     };
   });
   t.insert(tenantSchema.prebuilds).values(prebuilds).run();
-  const done = prebuilds.filter((prebuild) => prebuild.state === "Done" || prebuild.state === "Converting");
+  const done = prebuilds.filter((prebuild) => prebuild.state === "Done");
   if (done.length > 0)
     t.insert(tenantSchema.prebuildLayers)
       .values(
