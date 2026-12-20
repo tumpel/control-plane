@@ -260,6 +260,9 @@ const chunked = <Row>(rows: Row[]): Row[][] =>
 
 const iso = (at: number): string => new Date(at).toISOString();
 
+const sampleDimensions = (random: Random, hosts: readonly { hostId: string }[]): [string, string][] =>
+  random.chance(0.2) ? [] : [["hostId", random.pick(hosts).hostId]];
+
 const sha256 = (value: string): string => createHash("sha256").update(value).digest("hex");
 
 export type Known = {
@@ -1518,7 +1521,7 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
       metric: random.pick(instruments.filter(({ kind }) => kind === "Sample")).metric,
       at: pointAt(),
       value: random.int(0, 40),
-      dimensions: random.chance(0.2) ? {} : { hostId: random.pick(hosts).hostId },
+      dimensions: Object.fromEntries(sampleDimensions(random, hosts)),
     })),
     turns: Array.from({ length: Math.floor(profile.metricPoints / 2) }, () => {
       const turn = random.pick(turns);
