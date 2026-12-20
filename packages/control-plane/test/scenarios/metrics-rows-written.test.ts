@@ -7,7 +7,10 @@ import { Runtime } from "./harness/runtime.ts";
 register("./harness/hooks.mjs", import.meta.url);
 
 const { TenantMetrics } = (await import(new URL("../../src/tenant-metrics.ts", import.meta.url).href)) as {
-  TenantMetrics: new (ctx: never, env: never) => { record(batch: MetricBatch): Promise<void> };
+  TenantMetrics: new (
+    ctx: never,
+    env: never,
+  ) => { record(batch: MetricBatch): Promise<void>; recordBuiltIn(batch: MetricBatch): Promise<void> };
 };
 
 const START = Date.parse("2026-11-21T19:00:00Z");
@@ -98,4 +101,34 @@ test("an hour of nine boxes' heartbeats and turns writes every point to Analytic
   assert.equal(written.length, points);
   assert.ok(points > (HOUR_MS / HEARTBEAT_MS) * BOXES * HOST_METRICS.length);
   assert.ok(largestCall <= 250);
+});
+
+test("declaring a metric writes one row, and declaring it again or reserving an unchanged built-in writes none", async (t) => {
+  const runtime = new Runtime(START);
+  t.after(() => runtime.close());
+  const tenants = runtime.namespace(TenantMetrics, () => ({
+    METRICS: { writeDataPoint: () => undefined },
+    METRICS_DATASET: "tumpel_metrics",
+  }));
+  const metrics = tenants.getByName("tenant-1");
+  const sql = tenants.instance("tenant-1").ctx.storage.sql;
+  const written = async (send: () => Promise<void>): Promise<number> => {
+    const before = sql.rowsWritten;
+    await send();
+    return sql.rowsWritten - before;
+  };
+  const builtIn = (description: string): MetricBatch => ({
+    instruments: [
+      { metric: "arbiter.ruling.latency", unit: "s", kind: "Sample", description },
+      { metric: "arbiter.ruling.failed", unit: "1", kind: "Sample", description: "Failed rulings" },
+    ],
+    samples: [{ metric: "arbiter.ruling.failed", at: new Date(START).toISOString(), value: 1, dimensions: {} }],
+    turns: [],
+  });
+
+  assert.equal(await written(() => metrics.record(heartbeat(0, 0, START))), INSTRUMENTS.length);
+  assert.equal(await written(() => metrics.record(heartbeat(1, 1, START))), 0);
+  assert.equal(await written(() => metrics.recordBuiltIn(builtIn("Ruling latency"))), 2);
+  assert.equal(await written(() => metrics.recordBuiltIn(builtIn("Ruling latency"))), 0);
+  assert.equal(await written(() => metrics.recordBuiltIn(builtIn("How long a ruling took"))), 1);
 });
