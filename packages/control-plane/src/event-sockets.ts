@@ -1,8 +1,8 @@
+import { TenantEventTypeSchema } from "@tumpel/prebuild-schemas";
 import {
   EventCursorExpiredProblemSchema,
   EventsReadySchema,
   EventsResetSchema,
-  TenantEventTypeSchema,
   TranscriptFollowSetSchema,
 } from "@tumpel/schemas";
 import { z } from "zod";
