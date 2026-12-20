@@ -14,6 +14,9 @@ import { World } from "./harness/world.ts";
 const ORIGIN = "https://builds.example.com";
 
 const connectedSender = async (t: TestContext) => {
+  // The world closes first: closing the provider waits for every open socket, the host's included.
+  const world = await World.open();
+  t.after(() => world.close());
   const provider = await ScenarioServer.listen(async (request) => {
     const path = new URL(request.url).pathname;
     if (path.startsWith("/.well-known/oauth-protected-resource")) {
@@ -34,8 +37,6 @@ const connectedSender = async (t: TestContext) => {
     return Response.json({ id: "wh_1", secret: "whsec_dGVzdC1zaWduaW5nLWtleQ==" }, { status: 201 });
   });
   t.after(() => provider.close());
-  const world = await World.open();
-  t.after(() => world.close());
   const outbound = globalThis.fetch.bind(globalThis);
   t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : input);

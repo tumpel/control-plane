@@ -24,6 +24,9 @@ const webhookSender = async (
   register: (token: string | null) => Promise<Response> | Response,
 ) => {
   const calls: Call[] = [];
+  // The world closes first: closing the provider waits for every open socket, the host's included.
+  const world = await World.open();
+  t.after(() => world.close());
   const provider = await ScenarioServer.listen(async (request) => {
     const path = new URL(request.url).pathname;
     const token = request.headers.get("authorization");
@@ -39,8 +42,6 @@ const webhookSender = async (
     return new Response(null, { status: 204 });
   });
   t.after(() => provider.close());
-  const world = await World.open();
-  t.after(() => world.close());
   const outbound = globalThis.fetch.bind(globalThis);
   t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : input);
@@ -57,18 +58,26 @@ const webhookSender = async (
   );
   assert.equal(created.status, 200, await created.clone().text());
   const connector = ConnectorSchema.parse(await created.json());
-  const setToken = (updatedAt: number, value: string) =>
-    request(`${world.origin}/v1/static-connectors/${connector.connectorId}/token?updatedAt=${updatedAt}`, {
-      method: "PUT",
+  // send does not wait for the scenario to go quiet, so a test can call it while a sender request is held.
+  const send = (method: string, path: string, body?: string) =>
+    request(`${world.origin}${path}`, {
+      method,
       headers: { authorization: `Bearer ${world.owner.token}`, "content-type": "application/json" },
-      body: JSON.stringify({ value }),
+      ...(body === undefined ? {} : { body }),
     });
-  const read = async () => {
-    const response = await world.fetch(world.owner, "GET", `/v1/connectors/${connector.connectorId}`);
+  const setToken = (updatedAt: number, value: string) =>
+    send(
+      "PUT",
+      `/v1/static-connectors/${connector.connectorId}/token?updatedAt=${updatedAt}`,
+      JSON.stringify({ value }),
+    );
+  const parse = async (response: Response) => {
     assert.equal(response.status, 200);
     return ConnectorSchema.parse(await response.json());
   };
-  return { world, calls, connector, setToken, read };
+  const peek = async () => parse(await send("GET", `/v1/connectors/${connector.connectorId}`));
+  const read = async () => parse(await world.fetch(world.owner, "GET", `/v1/connectors/${connector.connectorId}`));
+  return { world, calls, connector, send, setToken, peek, read };
 };
 
 test("a connector that names a webhooks document registers its catalog, and a clear deletes it at the sender", async (t) => {
@@ -133,7 +142,7 @@ test("a registration that succeeds after a newer connect writes nothing and is d
   const earlierHeld = Promise.withResolvers<void>();
   const finishEarlier = Promise.withResolvers<void>();
   t.after(() => finishEarlier.resolve());
-  const { world, calls, connector, setToken, read } = await webhookSender(t, true, async (token) => {
+  const { world, calls, connector, setToken, peek, read } = await webhookSender(t, true, async (token) => {
     if (token === "Bearer later-token") return Response.json({ id: "wh_later", secret: SECRET }, { status: 201 });
     earlierHeld.resolve();
     await finishEarlier.promise;
@@ -142,7 +151,7 @@ test("a registration that succeeds after a newer connect writes nothing and is d
 
   const earlier = setToken(connector.updatedAt, "earlier-token");
   await earlierHeld.promise;
-  const later = await setToken((await read()).updatedAt, "later-token");
+  const later = await setToken((await peek()).updatedAt, "later-token");
   assert.equal(later.status, 200, await later.clone().text());
   finishEarlier.resolve();
   assert.equal((await earlier).status, 200);
@@ -166,7 +175,7 @@ test("a registration that fails after a newer connect writes nothing", async (t)
   const earlierHeld = Promise.withResolvers<void>();
   const finishEarlier = Promise.withResolvers<void>();
   t.after(() => finishEarlier.resolve());
-  const { world, calls, connector, setToken, read } = await webhookSender(t, true, async (token) => {
+  const { world, calls, connector, setToken, peek, read } = await webhookSender(t, true, async (token) => {
     if (token === "Bearer later-token") return Response.json({ id: "wh_later", secret: SECRET }, { status: 201 });
     earlierHeld.resolve();
     await finishEarlier.promise;
@@ -175,7 +184,7 @@ test("a registration that fails after a newer connect writes nothing", async (t)
 
   const earlier = setToken(connector.updatedAt, "earlier-token");
   await earlierHeld.promise;
-  const later = await setToken((await read()).updatedAt, "later-token");
+  const later = await setToken((await peek()).updatedAt, "later-token");
   assert.equal(later.status, 200, await later.clone().text());
   finishEarlier.resolve();
   assert.equal((await earlier).status, 200);
@@ -195,7 +204,7 @@ test("a registration still in flight when the credential is cleared during a run
   const laterHeld = Promise.withResolvers<void>();
   const finishLater = Promise.withResolvers<void>();
   t.after(() => finishLater.resolve());
-  const { world, calls, connector, setToken, read } = await webhookSender(t, true, async (token) => {
+  const { world, calls, connector, send, setToken, peek, read } = await webhookSender(t, true, async (token) => {
     if (token === "Bearer first-token") return Response.json({ id: "wh_first", secret: SECRET }, { status: 201 });
     laterHeld.resolve();
     await finishLater.promise;
@@ -219,10 +228,9 @@ test("a registration still in flight when the credential is cleared during a run
 
   const later = setToken((await read()).updatedAt, "later-token");
   await laterHeld.promise;
-  const cleared = await world.fetch(
-    world.owner,
+  const cleared = await send(
     "DELETE",
-    `/v1/connectors/${connectorId}/credential?updatedAt=${(await read()).updatedAt}`,
+    `/v1/connectors/${connectorId}/credential?updatedAt=${(await peek()).updatedAt}`,
   );
   assert.equal(cleared.status, 200, await cleared.clone().text());
   finishLater.resolve();
