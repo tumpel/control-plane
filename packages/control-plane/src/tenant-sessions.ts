@@ -4571,7 +4571,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .all();
   }
 
-  private recordOfferedLayer(turnId: string, record: LayerRecord, offered: boolean, now: number): void {
+  private recordOfferedLayer(turn: TurnRow, record: LayerRecord, offered: boolean, now: number): void {
+    const current = this.turnRow(turn.turn_id);
+    if (current?.state !== "Offered" || current.host_id !== turn.host_id || current.box_id !== turn.box_id) return;
+    const turnId = turn.turn_id;
     const { turnPrebuildLayers } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     if (!offered || record.layer !== "Prebuild") {
@@ -5485,7 +5488,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const layer = this.offeredLayer(session, prebuild !== null, guest.host, guest.release);
     if (stored.length === 0) this.recordLayer(session.session_id, layer.record, now);
     const offeredLayers = this.boxUnborn(turn) ? layer.restored : [];
-    this.recordOfferedLayer(turnId, layer.record, offeredLayers.length > 0, now);
+    this.recordOfferedLayer(turn, layer.record, offeredLayers.length > 0, now);
     const credentialSeconds = turnCredentialSeconds(settings);
     const snapshots = await this.downloads(stored, credentialSeconds, now);
     const prebuildLayers = await this.layerDownloads(offeredLayers, credentialSeconds, now);

@@ -3493,12 +3493,23 @@ test("a prebuild runs as a turn on a free host, its snapshot is its layer, and t
     () => getJson(`/v1/sessions/${consumer.sessionId}/snapshots`, SnapshotSchema.array()),
     (snapshots) => snapshots.length === 1,
   );
+  host.send({ type: "BoxGone", sessionId: consumer.sessionId, boxId: consumer.boxId });
+  await until(
+    "the consumer's box gone",
+    () => getJson(`/v1/sessions/${consumer.sessionId}`, SessionSchema),
+    (session) => session.state === "Stopped",
+  );
   const sent = await postJson(`/v1/sessions/${consumer.sessionId}/turns`, { prompt: "after my snapshot" }, bearer);
   assert.equal(sent.status, 200, await sent.clone().text());
   const restoring = await host.next("TurnOffer");
+  assert.notEqual(restoring.boxId, consumer.boxId);
   assert.deepEqual(
     restoring.snapshots.map((snapshot) => ({ snapshotId: snapshot.snapshotId, format: snapshot.format })),
     [{ snapshotId: own.snapshotId, format: "Work" }],
+  );
+  assert.deepEqual(
+    restoring.prebuildLayers.map((layer) => layer.snapshotId),
+    [request.snapshotId],
   );
   assert.deepEqual((await getJson(`/v1/sessions/${consumer.sessionId}`, SessionSchema)).prebuildLayer, prebuilt);
 });
