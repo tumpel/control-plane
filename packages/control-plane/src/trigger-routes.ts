@@ -51,7 +51,7 @@ const holdsVersion = (db: CentralDb, { triggerId, tenantId, updatedAt }: Trigger
   );
 
 export const projectRoute = async (binding: D1Database, trigger: Trigger): Promise<void> => {
-  if (trigger.source.kind === "Schedule") return;
+  if (trigger.source.kind !== "GitHub") return;
   const { triggerId, tenantId, updatedAt } = trigger;
   const db = centralDb(binding);
   await db.batch([

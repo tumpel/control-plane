@@ -121,6 +121,14 @@ const sessionMismatch = (sessionId: string, session: { personaId: string; model:
     fix: `Set personaId to ${session.personaId} and model to ${session.model}`,
   });
 
+const connectorNotAttached = (sessionId: string): Response =>
+  problem(403, {
+    code: "Forbidden",
+    title: "Session lacks the connector",
+    detail: `session ${sessionId} does not have the trigger's connector attached, so its events cannot wake it`,
+    fix: "Target a session that has the connector attached",
+  });
+
 const limitReached = (sessionId: string, scope: string): Response =>
   problem(409, {
     code: "TriggerLimitReached",
@@ -151,14 +159,58 @@ const notFound = (triggerId: string): Response =>
 const invalid = (title: string, detail: string, fix: string): Response =>
   problem(400, { code: "InvalidRequest", title, detail, fix });
 
-const sourceRefused = (source: TriggerCreate["source"], operation: string): Response | null =>
-  source.kind === "GitHub" || source.kind === "Schedule"
-    ? null
-    : invalid(
-        "Unsupported trigger source",
-        `${operation} serves GitHub and Schedule triggers, not source ${source.kind}`,
-        "Create the trigger on a GitHub event or a Schedule",
+type ConnectorDraft = Pick<TriggerCreate, "source" | "personaId" | "sessionId">;
+
+const connectorRefused = async (env: Env, caller: Caller, trigger: ConnectorDraft): Promise<Response | null> => {
+  const { source, sessionId } = trigger;
+  if (source.kind !== "Connector") return null;
+  const { tenantId } = caller;
+  const { connectorId, event, repository } = source;
+  const tenant = tenantApi(env.TENANT, tenantId);
+  const { connector } = await tenant.call("getConnector", { tenantId, connectorId, now: Date.now() });
+  if (connector === null) {
+    return problem(404, {
+      code: "NotFound",
+      title: "No such connector",
+      detail: `your tenant has no connector ${connectorId}`,
+      fix: "List your connectors and name one of their ids",
+    });
+  }
+  const events = connector.webhook?.events ?? [];
+  if (!events.includes(event)) {
+    return invalid(
+      "Event outside the catalog",
+      `connector ${connector.name} delivers ${events.length === 0 ? "no webhook events" : events.join(", ")}, not ${event}`,
+      "Read the connector's webhook catalog and name one of its events",
+    );
+  }
+  if (sessionId !== undefined) {
+    if (repository !== undefined) {
+      return invalid(
+        "Targeted trigger takes no repository",
+        `a connector trigger with sessionId wakes session ${sessionId} on its own repository`,
+        "Drop source.repository, or drop sessionId to start a fresh session",
       );
+    }
+    return null;
+  }
+  if (repository === undefined) {
+    return invalid(
+      "Repository missing",
+      "a connector trigger without sessionId starts a fresh session, which needs source.repository",
+      "Set source.repository to the repository every started session runs on",
+    );
+  }
+  const target = startTarget(repository);
+  if (!target.ok) return problem(target.status, target.problem);
+  const { persona } = await tenant.call("getPersona", { tenantId, personaId: trigger.personaId });
+  if (persona === null || persona.connectorIds.includes(connectorId)) return null;
+  return invalid(
+    "Persona lacks the connector",
+    `persona ${persona.name} does not list connector ${connector.name}, so a started session could not report back through it`,
+    "Name a persona that lists the connector, or add the connector to this persona",
+  );
+};
 
 const scheduleRefused = (trigger: ScheduleDraft, now: number): Response | null => {
   const { source, handover, sessionId } = trigger;
@@ -216,7 +268,7 @@ const create = async (request: Request, env: Env, caller: Caller): Promise<Respo
   if (targeted !== null) return targeted;
   const invalidSchedule = scheduleRefused(trigger, now);
   if (invalidSchedule !== null) return invalidSchedule;
-  const refused = sourceRefused(trigger.source, "triggers.create");
+  const refused = await connectorRefused(env, caller, trigger);
   if (refused !== null) return refused;
   const unusable = await unstartable(env, caller, trigger, "triggers.create");
   if (unusable !== null) return unusable;
@@ -240,6 +292,7 @@ const create = async (request: Request, env: Env, caller: Caller): Promise<Respo
     if (created.kind === "NotFound") return targetNotFound(sessionId);
     if (created.kind === "SessionMismatch") return sessionMismatch(sessionId, created);
     if (created.kind === "LimitReached") return limitReached(sessionId, created.scope);
+    if (created.kind === "ConnectorNotAttached") return connectorNotAttached(sessionId);
     return targetEnded(sessionId, created.kind);
   }
   throw new Error(
@@ -254,14 +307,8 @@ const update = async (request: Request, env: Env, caller: Caller, current: Trigg
   if (!body.ok) return body.response;
   const patch = body.value;
   const now = Date.now();
-  if (current.source.kind === "Connector") {
-    return invalid(
-      "Connector trigger is read-only",
-      `triggers.update does not change connector trigger ${current.triggerId} or its source on this version`,
-      "Delete the trigger and create a GitHub or Schedule trigger instead",
-    );
-  }
-  const unsupported = sourceRefused(patch.source ?? current.source, "triggers.update");
+  const changed = current.sessionId === undefined && (patch.source !== undefined || patch.personaId !== undefined);
+  const unsupported = changed ? await connectorRefused(env, caller, { ...current, ...patch }) : null;
   if (unsupported !== null) return unsupported;
   const invalidSchedule = scheduleRefused({ ...current, ...patch }, now);
   if (invalidSchedule !== null) return invalidSchedule;
@@ -280,8 +327,8 @@ const update = async (request: Request, env: Env, caller: Caller, current: Trigg
   if (updated.kind === "NameTaken") return nameTaken(patch.name ?? current.name);
   if (updated.kind === "PersonaNotFound") return personaNotFound(patch.personaId ?? current.personaId);
   if (updated.kind === "Targeted") return targetedImmutable(triggerId);
-  if (updated.trigger.source.kind === "Schedule") {
-    if (current.source.kind !== "Schedule") await dropRoute(env.DB, tenantId, triggerId, updated.trigger.updatedAt);
+  if (updated.trigger.source.kind !== "GitHub") {
+    if (current.source.kind === "GitHub") await dropRoute(env.DB, tenantId, triggerId, updated.trigger.updatedAt);
     return json(updated.trigger);
   }
   await projectRoute(env.DB, updated.trigger);
@@ -306,7 +353,7 @@ const remove = async (env: Env, caller: Caller, triggerId: string): Promise<Resp
     now: Date.now(),
   });
   if (!deleted) return notFound(triggerId);
-  if (trigger.source.kind !== "Schedule") await dropRoute(env.DB, tenantId, triggerId);
+  if (trigger.source.kind === "GitHub") await dropRoute(env.DB, tenantId, triggerId);
   return noContent();
 };
 

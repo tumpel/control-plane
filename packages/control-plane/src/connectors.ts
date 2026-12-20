@@ -192,7 +192,7 @@ const connector = async (
       code: "ConnectorInUse",
       title: "Connector in use",
       detail: `connector ${connectorId} stays while ${deleted.detail}`,
-      fix: "Remove it from every persona that lists it, delete every trigger that fires on it and let running turns finish, then delete it again",
+      fix: "Remove it from every persona that lists it and let running turns finish, then delete it again",
     });
   }
   return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
