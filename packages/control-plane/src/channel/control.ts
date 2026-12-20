@@ -441,6 +441,13 @@ export const welcome = async (
 };
 
 const helloVersion = (connection: ControlConnection, text: string, context: ControlContext): number | Received => {
+  if (connection.phase === "Open" && connection.protocolVersion < CHANNEL_PROTOCOL_OLDEST) {
+    return close(
+      context.port,
+      CloseCode.UnsupportedVersion,
+      `this connection speaks protocol version ${connection.protocolVersion}; this control plane speaks ${CHANNEL_PROTOCOL_OLDEST} to ${CHANNEL_PROTOCOL_NEWEST}, reconnect`,
+    );
+  }
   if (connection.phase === "Open") return connection.protocolVersion;
   const greeting = parseEnvelope(HelloVersionSchema, text);
   if (!greeting.ok) return CHANNEL_PROTOCOL_NEWEST;
