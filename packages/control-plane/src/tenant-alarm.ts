@@ -23,6 +23,7 @@ type AlarmStorage = Pick<DurableObjectStorage, "sql" | "transactionSync" | "getA
 
 export const armTenantAlarm = async (
   storage: AlarmStorage,
+  cleanupAt: number | null,
   sendingTurnId?: string,
   pushRecoveryAt?: number,
 ): Promise<void> => {
@@ -99,6 +100,7 @@ export const armTenantAlarm = async (
     deletion === undefined ? Number.POSITIVE_INFINITY : deletion.retryAt,
     pushDue,
     expiry === undefined ? Number.POSITIVE_INFINITY : expiry.expiryAt,
+    cleanupAt ?? Number.POSITIVE_INFINITY,
   );
   const target = Number.isFinite(at) ? at : null;
   if (target === armed) return;

@@ -11,7 +11,6 @@ test("a heartbeat that names every turn and box the host holds writes no tenant 
   await world.startSession({ prompt: "run while the host reports", tags: [] });
   const offer = host.takeOffer();
   await host.claims(offer);
-  await host.beats({ heldTurnIds: [offer.turnId], heldSessionIds: [offer.sessionId] });
   const start = world.tenantRowsWritten();
 
   for (let beat = 1; beat <= 5; beat++) {

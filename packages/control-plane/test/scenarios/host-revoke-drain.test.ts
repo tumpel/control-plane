@@ -10,7 +10,7 @@ test("revoking a host tears down its idle box and lets its running turn finish a
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
-  const host = await world.online(world.owner, "box", { oversubscribed: true });
+  const host = await world.online(world.owner, "box", { protocolVersion: 44 });
   const idle = await world.startSession({ prompt: "leave a warm box", tags: [] });
   const first = host.takeOffer();
   await host.claims(first);
@@ -45,10 +45,7 @@ test("a turn still running when the drain limit passes fails HostRevoked, and it
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
-  const host = await world.online(world.owner, "box", {
-    oversubscribed: true,
-    heartbeatMs: DRAIN_HEARTBEAT_MS,
-  });
+  const host = await world.online(world.owner, "box", { protocolVersion: 44, heartbeatMs: DRAIN_HEARTBEAT_MS });
   const session = await world.startSession({ prompt: "run past the drain limit", tags: [] });
   const offer = host.takeOffer();
   await host.claims(offer);
@@ -82,7 +79,7 @@ test("revoking a host again fails the idle sessions an earlier revoke left stran
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
-  const host = await world.online(world.owner, "box", { oversubscribed: true });
+  const host = await world.online(world.owner, "box", { protocolVersion: 44 });
   const session = await world.startSession({ prompt: "leave a warm box", tags: [] });
   const offer = host.takeOffer();
   await host.claims(offer);
@@ -114,10 +111,7 @@ test("an idle session whose last snapshot failed asks its box for a snapshot on 
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
-  const host = await world.online(world.owner, "box", {
-    oversubscribed: true,
-    heartbeatMs: DRAIN_HEARTBEAT_MS,
-  });
+  const host = await world.online(world.owner, "box", { protocolVersion: 44, heartbeatMs: DRAIN_HEARTBEAT_MS });
   const session = await world.startSession({ prompt: "leave work only on the box", tags: [] });
   const offer = host.takeOffer();
   await host.claims(offer);
@@ -174,10 +168,7 @@ test("a final revoke whose transcript read fails keeps its drain, and the next a
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
-  const host = await world.online(world.owner, "box", {
-    oversubscribed: true,
-    heartbeatMs: DRAIN_HEARTBEAT_MS,
-  });
+  const host = await world.online(world.owner, "box", { protocolVersion: 44, heartbeatMs: DRAIN_HEARTBEAT_MS });
   const session = await world.startSession({ prompt: "run past the drain limit", tags: [] });
   const offer = host.takeOffer();
   await host.claims(offer);
@@ -217,7 +208,7 @@ test("a removal whose transcript read fails answers 500, keeps its drain armed, 
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
-  const host = await world.online(world.owner, "box", { oversubscribed: true });
+  const host = await world.online(world.owner, "box", { protocolVersion: 44 });
   const session = await world.startSession({ prompt: "run while the host is removed", tags: [] });
   const offer = host.takeOffer();
   await host.claims(offer);

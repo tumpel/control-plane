@@ -116,8 +116,8 @@ const openChannel = async () => {
 const snapshotDone = (snapshotId: string): HostMessage => ({
   type: "SnapshotDone",
   snapshotId,
-  sizeBytes: 10,
-  digest: "a".repeat(64),
+  uploadedBytes: 10,
+  chunkCount: 1,
 });
 
 test("a host frame over the 4 MB bound is refused and the channel stays open for the next frame", async () => {

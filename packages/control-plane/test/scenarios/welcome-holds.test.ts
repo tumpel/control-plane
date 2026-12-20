@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { HostFrameSchema } from "@tumpel/channel-schemas";
-import { BoxMemoryLimit, CloseCode, SnapshotSchema } from "@tumpel/schemas";
-import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
+import { BoxMemoryLimit, ChannelProtocol, CloseCode, HostFrameSchema, SnapshotSchema } from "@tumpel/schemas";
 import { flight } from "./harness/runtime.ts";
-import { failsSnapshot } from "./harness/snapshots.ts";
+import { failsSnapshot } from "./harness/snapshot-chunks.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { type Host, TENANT_ID, type TurnOffer, World } from "./harness/world.ts";
 
@@ -28,10 +26,10 @@ const holdingTwo = async (world: World, protocolVersion: number): Promise<Held> 
   return { host, warm, running };
 };
 
-test(`a channel ${CHANNEL_PROTOCOL_NEWEST} host that reconnects is welcomed with its warm box and its running turn, and none fails at Hello`, async (t) => {
+test(`a channel ${ChannelProtocol.Version} host that reconnects is welcomed with its warm box and its running turn, and none fails at Hello`, async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const { host, warm, running } = await holdingTwo(world, CHANNEL_PROTOCOL_NEWEST);
+  const { host, warm, running } = await holdingTwo(world, ChannelProtocol.Version);
 
   const back = await world.reconnect(host, { carried: { ...host.carried(), turns: [] } });
   await world.settle();
@@ -73,11 +71,11 @@ for (const { when, queued, snapshotFails } of [
   { when: "failed", queued: false, snapshotFails: true },
   { when: "pending, and it was queued at the created_at of the turn before it", queued: true, snapshotFails: false },
 ]) {
-  test(`a Welcome holds a box as not current while the snapshot of its failed latest turn is ${when}`, async (t) => {
+  test(`a channel 47 Welcome holds a box as not current while the snapshot of its failed latest turn is ${when}`, async (t) => {
     const world = await World.open();
     t.after(() => world.close());
     await world.holdsAgentCredentials();
-    const host = await world.online(world.owner, "host-1", { oversubscribed: true });
+    const host = await world.online(world.owner, "host-1", { protocolVersion: 47 });
     host.quiet();
     const session = await world.startSession({ prompt: "finish and take a snapshot", tags: [], boxRetention: "Auto" });
     const first = host.takeOffer();
@@ -124,10 +122,10 @@ for (const { when, queued, snapshotFails } of [
   });
 }
 
-test(`the first heartbeat after a channel ${CHANNEL_PROTOCOL_NEWEST} Welcome fails a turn whose box it leaves out BoxLost`, async (t) => {
+test(`the first heartbeat after a channel ${ChannelProtocol.Version} Welcome fails a turn whose box it leaves out BoxLost`, async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const { host, warm, running } = await holdingTwo(world, CHANNEL_PROTOCOL_NEWEST);
+  const { host, warm, running } = await holdingTwo(world, ChannelProtocol.Version);
   const back = await world.reconnect(host, { carried: { ...host.carried(), turns: [] } });
   await world.settle();
   back.quiet();
@@ -138,10 +136,10 @@ test(`the first heartbeat after a channel ${CHANNEL_PROTOCOL_NEWEST} Welcome fai
   assert.equal((await world.turn(warm.turnId)).state, "Completed");
 });
 
-test(`the first heartbeat after a channel ${CHANNEL_PROTOCOL_NEWEST} Welcome fails a turn it leaves out HostDropped when it names the box`, async (t) => {
+test(`the first heartbeat after a channel ${ChannelProtocol.Version} Welcome fails a turn it leaves out HostDropped when it names the box`, async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const { host, warm, running } = await holdingTwo(world, CHANNEL_PROTOCOL_NEWEST);
+  const { host, warm, running } = await holdingTwo(world, ChannelProtocol.Version);
   const back = await world.reconnect(host, { carried: { ...host.carried(), turns: [] } });
   await world.settle();
   back.quiet();
@@ -151,10 +149,10 @@ test(`the first heartbeat after a channel ${CHANNEL_PROTOCOL_NEWEST} Welcome fai
   assert.equal(reasonOf(await world.turn(running.turnId)), "HostDropped");
 });
 
-test(`a heartbeat queued on the replaced connection leaves the first heartbeat of the new channel ${CHANNEL_PROTOCOL_NEWEST} connection to judge`, async (t) => {
+test(`a heartbeat queued on the replaced connection leaves the first heartbeat of the new channel ${ChannelProtocol.Version} connection to judge`, async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const { host, warm, running } = await holdingTwo(world, CHANNEL_PROTOCOL_NEWEST);
+  const { host, warm, running } = await holdingTwo(world, ChannelProtocol.Version);
   const staleBeat = {
     type: "Heartbeat",
     sentAt: new Date().toISOString(),
@@ -179,10 +177,10 @@ test(`a heartbeat queued on the replaced connection leaves the first heartbeat o
   assert.equal(reasonOf(await world.turn(running.turnId)), "BoxLost");
 });
 
-test(`a channel ${CHANNEL_PROTOCOL_NEWEST} Welcome names a cancelled turn the host has not answered as a pending cancel`, async (t) => {
+test(`a channel ${ChannelProtocol.Version} Welcome names a cancelled turn the host has not answered as a pending cancel`, async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const { host, running } = await holdingTwo(world, CHANNEL_PROTOCOL_NEWEST);
+  const { host, running } = await holdingTwo(world, ChannelProtocol.Version);
   await world.call("stopSession", {
     tenantId: TENANT_ID,
     sessionId: running.sessionId,
@@ -203,7 +201,7 @@ test(`a channel ${CHANNEL_PROTOCOL_NEWEST} Welcome names a cancelled turn the ho
 test("Welcome sends each unanswered snapshot request, cancel and teardown once", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const { host, warm, running } = await holdingTwo(world, CHANNEL_PROTOCOL_NEWEST);
+  const { host, warm, running } = await holdingTwo(world, ChannelProtocol.Version);
   for (const offer of [running, warm]) {
     await world.call("stopSession", {
       tenantId: TENANT_ID,
@@ -259,10 +257,10 @@ test("Welcome sends each unanswered snapshot request, cancel and teardown once",
   assert.equal(failure.one().reason, "BoxNotFound");
 });
 
-test("a Hello rejects a missing, invalid or regressed receive cursor", async (t) => {
+test("a channel 47 Hello rejects a missing, invalid or regressed receive cursor", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const { host } = await holdingTwo(world, CHANNEL_PROTOCOL_NEWEST);
+  const { host } = await holdingTwo(world, ChannelProtocol.Version);
   await host.beats();
   const { received } = host.carried();
   for (const helloReceived of [null, -1, received + 1, received - 1]) {
@@ -276,11 +274,33 @@ test("a Hello rejects a missing, invalid or regressed receive cursor", async (t)
   assert.equal(back.carried().received, received);
 });
 
+test("channel 45 replays a pending snapshot at its original sequence and leaves acked orders alone", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const { host, running } = await holdingTwo(world, 45);
+  await host.completes(running);
+  const snapshot = await host.next("SnapshotRequest");
+  const carried = host.carried();
+  const back = await world.reconnect(host, { carried: { ...carried, received: carried.received - 1 } });
+  await world.settle();
+  back.quiet();
+  assert.deepEqual(snapshotFrames(back), [
+    { type: "Frame", seq: carried.received, ack: carried.sent, message: snapshot },
+  ]);
+  back.take("SnapshotRequest");
+  await back.beats();
+  const again = await world.reconnect(back);
+  again.quiet();
+  assert.deepEqual(snapshotFrames(again), []);
+  await again.says({ type: "BoxGone", sessionId: running.sessionId, boxId: running.boxId });
+  assert.equal(reasonOf(await world.turn(running.turnId)), "SnapshotNotStored");
+});
+
 test("an Off box stops after its host reconnects with SnapshotDone unacked", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", {
-    oversubscribed: true,
+    protocolVersion: ChannelProtocol.Version,
     boxCapacity: 1,
     usage: { ...DEFAULT_USAGE, memoryBudgetMib: BoxMemoryLimit.DefaultMib },
   });
@@ -326,7 +346,7 @@ test("Welcome reissues a received but unanswered Auto snapshot with its original
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
-  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
+  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
   host.quiet();
   const session = await world.startSession({ prompt: "finish and take a snapshot", tags: [], boxRetention: "Auto" });
   const offer = host.takeOffer();
@@ -366,7 +386,7 @@ test("Welcome reissues a received but unanswered Auto snapshot with its original
 test("unsolicited BoxGone after Welcome releases an idle box and fails a running turn", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const { host, warm, running } = await holdingTwo(world, CHANNEL_PROTOCOL_NEWEST);
+  const { host, warm, running } = await holdingTwo(world, ChannelProtocol.Version);
   const back = await world.reconnect(host);
   await world.settle();
   back.quiet();
@@ -383,7 +403,7 @@ test("unsolicited BoxGone after Welcome releases an idle box and fails a running
 test("a reconnect during the first snapshot send sequences the snapshot and cancel once", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const { host, running } = await holdingTwo(world, CHANNEL_PROTOCOL_NEWEST);
+  const { host, running } = await holdingTwo(world, ChannelProtocol.Version);
   const channel = world.hostChannel(host.hostId);
   const send = channel.send.bind(channel);
   const reached = Promise.withResolvers<void>();
@@ -421,7 +441,7 @@ test("a reconnect during the first snapshot send sequences the snapshot and canc
 test("orders stored before Welcome replay once even when the warm session is stopped twice", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const { host, warm, running } = await holdingTwo(world, CHANNEL_PROTOCOL_NEWEST);
+  const { host, warm, running } = await holdingTwo(world, ChannelProtocol.Version);
   await host.beats();
   const { received } = host.carried();
   await host.closesSocket();
@@ -453,7 +473,7 @@ test("orders stored before Welcome replay once even when the warm session is sto
 test("BoxGone before a replayed cold offer is claimed leaves its claim dispatchable", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
+  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
   host.quiet();
   await world.startSession({ prompt: "run after reconnect", tags: [] });
   const old = host.takeOffer();
@@ -477,7 +497,7 @@ test("BoxGone before a warm follow-up is claimed offers it again from the sessio
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
-  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
+  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
   host.quiet();
   const session = await world.startSession({ prompt: "leave a warm box", tags: [], boxRetention: "Warm" });
   const first = host.takeOffer();
@@ -515,7 +535,7 @@ test("BoxGone before a warm follow-up is claimed offers it again from the sessio
 test("a stop across Welcome waits for its snapshot and then sends its teardown", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const { host, running } = await holdingTwo(world, CHANNEL_PROTOCOL_NEWEST);
+  const { host, running } = await holdingTwo(world, ChannelProtocol.Version);
   await world.call("stopSession", {
     tenantId: TENANT_ID,
     sessionId: running.sessionId,
@@ -541,10 +561,10 @@ test("a stop across Welcome waits for its snapshot and then sends its teardown",
   assert.equal(again.holds("SnapshotRequest"), false);
 });
 
-test(`a later heartbeat on channel ${CHANNEL_PROTOCOL_NEWEST} fails a turn it leaves out HostDropped, box or not`, async (t) => {
+test(`a later heartbeat on channel ${ChannelProtocol.Version} fails a turn it leaves out HostDropped, box or not`, async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const { host, warm, running } = await holdingTwo(world, CHANNEL_PROTOCOL_NEWEST);
+  const { host, warm, running } = await holdingTwo(world, ChannelProtocol.Version);
   const back = await world.reconnect(host, { carried: { ...host.carried(), turns: [] } });
   await world.settle();
   back.quiet();
@@ -555,65 +575,81 @@ test(`a later heartbeat on channel ${CHANNEL_PROTOCOL_NEWEST} fails a turn it le
   assert.equal(reasonOf(await world.turn(running.turnId)), "HostDropped");
 });
 
+test(`a channel ${ChannelProtocol.Oldest} host that reconnects gets a Welcome without holds and its Hello judges its turns`, async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const { host, running } = await holdingTwo(world, ChannelProtocol.Oldest);
+
+  const back = await world.reconnect(host, { carried: { ...host.carried(), turns: [] } });
+  await world.settle();
+  back.quiet();
+
+  assert.equal(back.welcomedVersion(), ChannelProtocol.Oldest);
+  assert.equal(back.holdsWelcomed(), undefined);
+  assert.equal(reasonOf(await world.turn(running.turnId)), "HostDropped");
+});
+
 const sinceWelcome = (host: Host) => host.envelopes.slice(host.envelopes.findIndex(({ type }) => type === "Welcome"));
 const snapshotFrames = (host: Host) =>
   sinceWelcome(host)
     .filter((frame) => frame.type === "Frame")
     .filter((frame) => frame.message.type === "SnapshotRequest");
 
-test(`a channel ${CHANNEL_PROTOCOL_NEWEST} host gets a frame sent while its replay is prepared right after the replay, without a gap`, async (t) => {
-  const world = await World.open();
-  t.after(() => world.close());
-  await world.holdsAgentCredentials();
-  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
-  host.quiet();
-  await world.startSession({ prompt: "keep running", tags: [] });
-  const running = host.takeOffer();
-  await host.claims(running);
-  await world.startSession({ prompt: "wait unacknowledged", tags: [] });
-  const waiting = host.takeOffer();
-  const sent = () => Number(world.hostStorage(host.hostId).sql.exec("SELECT sent FROM ledger").one().sent);
-  const replayedThrough = sent();
-  const held = world.holdTenantCall("prepareOffer");
-  const stopped = held.reached.then(async () => {
-    const stopping = world.call("stopSession", {
-      tenantId: TENANT_ID,
-      sessionId: running.sessionId,
-      cancelledBy: "person",
-      now: Date.now(),
+for (const channel of [ChannelProtocol.Version, 44]) {
+  test(`a channel ${channel} host gets a frame sent while its replay is prepared right after the replay, without a gap`, async (t) => {
+    const world = await World.open();
+    t.after(() => world.close());
+    await world.holdsAgentCredentials();
+    const host = await world.online(world.owner, "host-1", { protocolVersion: channel });
+    host.quiet();
+    await world.startSession({ prompt: "keep running", tags: [] });
+    const running = host.takeOffer();
+    await host.claims(running);
+    await world.startSession({ prompt: "wait unacknowledged", tags: [] });
+    const waiting = host.takeOffer();
+    const sent = () => Number(world.hostStorage(host.hostId).sql.exec("SELECT sent FROM ledger").one().sent);
+    const replayedThrough = sent();
+    const held = world.holdTenantCall("prepareOffer");
+    const stopped = held.reached.then(async () => {
+      const stopping = world.call("stopSession", {
+        tenantId: TENANT_ID,
+        sessionId: running.sessionId,
+        cancelledBy: "person",
+        now: Date.now(),
+      });
+      while (sent() === replayedThrough) await new Promise((resolve) => setImmediate(resolve));
+      held.release();
+      await stopping;
     });
-    while (sent() === replayedThrough) await new Promise((resolve) => setImmediate(resolve));
-    held.release();
-    await stopping;
-  });
-  let seenByOld = -1;
-  const back = await world.reconnect(host, {
-    carried: { ...host.carried(), received: replayedThrough - 2 },
-    afterHello: () => (seenByOld = host.envelopes.length),
-  });
-  back.quiet();
-  await stopped;
-  await world.settle();
+    let seenByOld = -1;
+    const back = await world.reconnect(host, {
+      carried: { ...host.carried(), received: replayedThrough - 2 },
+      afterHello: () => (seenByOld = host.envelopes.length),
+    });
+    back.quiet();
+    await stopped;
+    await world.settle();
 
-  assert.equal(host.envelopes.length, seenByOld);
-  assert.equal(host.closure()?.code, CloseCode.Replaced);
-  const frames = sinceWelcome(back).flatMap((envelope) => (envelope.type === "Frame" ? [envelope] : []));
-  assert.deepEqual(
-    frames.map(({ seq, message }) => [seq, message.type, "turnId" in message ? message.turnId : null]),
-    [
-      [replayedThrough - 1, "TurnClaimed", running.turnId],
-      [replayedThrough, "TurnOffer", waiting.turnId],
-      [replayedThrough + 1, "SnapshotRequest", running.turnId],
-      [replayedThrough + 2, "TurnCancel", running.turnId],
-    ],
-  );
-});
+    assert.equal(host.envelopes.length, seenByOld);
+    assert.equal(host.closure()?.code, CloseCode.Replaced);
+    const frames = sinceWelcome(back).flatMap((envelope) => (envelope.type === "Frame" ? [envelope] : []));
+    assert.deepEqual(
+      frames.map(({ seq, message }) => [seq, message.type, "turnId" in message ? message.turnId : null]),
+      [
+        [replayedThrough - 1, "TurnClaimed", running.turnId],
+        [replayedThrough, "TurnOffer", waiting.turnId],
+        [replayedThrough + 1, "SnapshotRequest", running.turnId],
+        [replayedThrough + 2, "TurnCancel", running.turnId],
+      ],
+    );
+  });
+}
 
-test(`a release announced while a channel ${CHANNEL_PROTOCOL_NEWEST} host waits for Welcome does not reach it before Welcome`, async (t) => {
+test(`a release announced while a channel ${ChannelProtocol.Version} host waits for Welcome does not reach it before Welcome`, async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
-  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
+  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
   host.quiet();
   const held = world.holdTenantCall("hostHello");
   const announced = held.reached.then(() => {
@@ -632,11 +668,11 @@ test(`a release announced while a channel ${CHANNEL_PROTOCOL_NEWEST} host waits 
   assert.equal(back.closure(), null);
 });
 
-test(`a channel ${CHANNEL_PROTOCOL_NEWEST} Hello whose tenant call fails leaves its socket without Welcome until a new Hello replaces it`, async (t) => {
+test(`a channel ${ChannelProtocol.Version} Hello whose tenant call fails leaves its socket without Welcome until a new Hello replaces it`, async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
-  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
+  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
   host.quiet();
   const held = world.holdTenantCall("hostHello");
   const lost = held.reached.then(() => held.fail(new Error("the tenant call was lost on the network")));
@@ -658,11 +694,11 @@ test(`a channel ${CHANNEL_PROTOCOL_NEWEST} Hello whose tenant call fails leaves 
   assert.equal(sinceWelcome(back)[0]?.type, "Welcome");
 });
 
-test(`only the host that runs a cancelled turn clears its pending cancel in channel ${CHANNEL_PROTOCOL_NEWEST} holds`, async (t) => {
+test(`only the host that runs a cancelled turn clears its pending cancel in channel ${ChannelProtocol.Version} holds`, async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const { host, running } = await holdingTwo(world, CHANNEL_PROTOCOL_NEWEST);
-  const other = await world.online(world.owner, "host-2", { oversubscribed: true });
+  const { host, running } = await holdingTwo(world, ChannelProtocol.Version);
+  const other = await world.online(world.owner, "host-2", { protocolVersion: ChannelProtocol.Version });
   other.quiet();
   await world.call("stopSession", {
     tenantId: TENANT_ID,
@@ -730,7 +766,7 @@ test("a socket opened before replayedThrough existed still gets the next frame l
   assert.equal(request?.type === "Frame" ? request.seq : null, sent + 1);
 });
 
-test("a Welcome whose replay fails records one fault and leaves no rejection unhandled", async (t) => {
+test("a channel 44 Hello whose replay and tenant call both fail records one fault and leaves no rejection unhandled", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const unhandled: unknown[] = [];
@@ -738,16 +774,19 @@ test("a Welcome whose replay fails records one fault and leaves no rejection unh
   process.on("unhandledRejection", record);
   t.after(() => process.off("unhandledRejection", record));
   await world.holdsAgentCredentials();
-  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
+  const host = await world.online(world.owner, "host-1", { protocolVersion: 44 });
   host.quiet();
   await world.startSession({ prompt: "wait unacknowledged", tags: [] });
   host.takeOffer();
   const replay = world.holdTenantCall("prepareOffer");
-  const lost = replay.reached.then(() => {
+  const hello = world.holdTenantCall("hostHello");
+  const lost = Promise.all([replay.reached, hello.reached]).then(async () => {
     replay.fail(new Error("the replay's tenant call was lost"));
+    await new Promise((resolve) => setImmediate(resolve));
+    hello.fail(new Error("the Hello's tenant call was lost"));
   });
 
-  const back = await world.reconnect(host, { helloReceived: host.carried().received - 1 });
+  const back = await world.reconnect(host);
   back.quiet();
   await lost;
   await world.settle();

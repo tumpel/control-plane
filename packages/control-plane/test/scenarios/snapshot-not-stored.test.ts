@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
-import { failsSnapshot, sha256, snapshotAsked } from "./harness/snapshots.ts";
+import { ChannelProtocol } from "@tumpel/schemas";
+import { failsSnapshot, sha256, snapshotAsked, TENANT_ID } from "./harness/snapshot-chunks.ts";
 import { type Host, UNMETERED, World } from "./harness/world.ts";
 
-const WORK = "the work of the turn";
+const packKey = (packDigest: string): string => `${TENANT_ID}/packs/${packDigest}`;
 
 const asked = async (world: World, host: Host): Promise<{ snapshotId: string; storageKey: string }> => {
   const session = await world.startSession({ prompt: "build the tree", tags: [] });
@@ -13,8 +15,25 @@ const asked = async (world: World, host: Host): Promise<{ snapshotId: string; st
   return snapshotAsked(host, session.sessionId);
 };
 
-const uploads = async (world: World, request: { storageKey: string }): Promise<void> => {
-  await world.store.put(request.storageKey, WORK);
+const namesRoot = async (
+  world: World,
+  host: Host,
+  request: { snapshotId: string; storageKey: string },
+  written: string[],
+): Promise<void> => {
+  const manifest = JSON.stringify({ entries: [] });
+  const digest = createHash("sha256").update(manifest).digest("hex");
+  const root = { digest, packDigest: digest, offset: 0, length: Buffer.byteLength(manifest) };
+  await host.says({
+    type: "SnapshotPacks",
+    snapshotId: request.snapshotId,
+    part: 1,
+    packs: [digest, ...written].map((packDigest) => ({ packDigest, sizeBytes: root.length })),
+    chunks: [root],
+    reusedPackDigests: [],
+  });
+  await world.store.put(packKey(digest), manifest);
+  await world.store.put(request.storageKey, JSON.stringify({ manifest: [root] }));
 };
 
 const harnessFails = (host: Host, turnId: string) =>
@@ -27,13 +46,14 @@ const harnessFails = (host: Host, turnId: string) =>
   });
 
 const done = (host: Host, snapshotId: string) =>
-  host.says({ type: "SnapshotDone", snapshotId, sizeBytes: Buffer.byteLength(WORK), digest: sha256(WORK) });
+  host.says({ type: "SnapshotDone", snapshotId, uploadedBytes: 1, chunkCount: 1 });
 
-test("a SnapshotDone with no object sends one SnapshotNotStored Rejected", async (t) => {
+test("a SnapshotDone with no root sends one SnapshotNotStored Rejected", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
-  const host = await world.hostOnline("host-1");
+  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
   const request = await asked(world, host);
+  await world.store.delete(request.storageKey);
   await done(host, request.snapshotId);
   await world.settle();
 
@@ -42,12 +62,26 @@ test("a SnapshotDone with no object sends one SnapshotNotStored Rejected", async
   ]);
 });
 
+test("a SnapshotDone naming a pack object storage does not hold sends one SnapshotNotStored PackMissing", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
+  const request = await asked(world, host);
+  await namesRoot(world, host, request, [sha256("never uploaded")]);
+  await done(host, request.snapshotId);
+  await world.settle();
+
+  assert.deepEqual(host.received("SnapshotNotStored"), [
+    { type: "SnapshotNotStored", snapshotId: request.snapshotId, reason: "PackMissing" },
+  ]);
+});
+
 test("a SnapshotDone after its request failed sends one SnapshotNotStored RequestNotPending", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
-  const host = await world.hostOnline("host-1");
+  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
   const request = await asked(world, host);
-  await uploads(world, request);
+  await namesRoot(world, host, request, []);
   await failsSnapshot(host, request.snapshotId);
   await done(host, request.snapshotId);
   await world.settle();
@@ -60,9 +94,9 @@ test("a SnapshotDone after its request failed sends one SnapshotNotStored Reques
 test("a stored snapshot sends no SnapshotNotStored, nor does its SnapshotDone sent again", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
-  const host = await world.hostOnline("host-1");
+  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
   const request = await asked(world, host);
-  await uploads(world, request);
+  await namesRoot(world, host, request, []);
   await done(host, request.snapshotId);
   await done(host, request.snapshotId);
   await world.settle();
@@ -70,10 +104,23 @@ test("a stored snapshot sends no SnapshotNotStored, nor does its SnapshotDone se
   assert.deepEqual(host.received("SnapshotNotStored"), []);
 });
 
+test(`a host on channel ${ChannelProtocol.Oldest} gets no SnapshotNotStored for a rejected snapshot and keeps its connection`, async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Oldest });
+  const request = await asked(world, host);
+  await world.store.delete(request.storageKey);
+  await done(host, request.snapshotId);
+  await world.settle();
+
+  assert.deepEqual(host.received("SnapshotNotStored"), []);
+  host.assertOpen("after the rejected snapshot");
+});
+
 test("a late snapshot of an older turn keeps a stopping box until the newer turn's snapshot is stored", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
-  const host = await world.hostOnline("host-1");
+  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
   const session = await world.startSession({ prompt: "build the tree", tags: [] });
   const first = host.takeOffer();
   await host.claims(first);
@@ -88,7 +135,7 @@ test("a late snapshot of an older turn keeps a stopping box until the newer turn
   const stopped = await world.fetch(world.owner, "POST", `/v1/sessions/${session.sessionId}/stop`);
   assert.ok(stopped.ok, `the stop answered ${stopped.status}`);
 
-  await uploads(world, older);
+  await namesRoot(world, host, older, []);
   await done(host, older.snapshotId);
   await world.settle();
 

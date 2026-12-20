@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { PrebuildPageSchema } from "@tumpel/list-schemas";
 import { PrebuildFailureSchema, PrebuildSchema } from "@tumpel/schemas";
 import { z } from "zod";
-import { failsSnapshot, inWorld, snapshotAsked, TENANT_ID } from "./harness/snapshots.ts";
+import { failsSnapshot, inWorld, snapshotAsked, TENANT_ID } from "./harness/snapshot-chunks.ts";
 
 const HeldSchema = z.object({ prebuild: PrebuildSchema.nullable() });
 

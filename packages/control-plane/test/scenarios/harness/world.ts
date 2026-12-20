@@ -599,7 +599,6 @@ export class World {
     name: string,
     key = hostKey(),
     architecture: "Amd64" | "Arm64" = "Amd64",
-    oversubscribed = true,
   ): Promise<{ hostId: string; key: ReturnType<typeof hostKey> }> {
     const minted = await this.fetch(member, "POST", "/v1/enrolment-tokens", JSON.stringify({ expiresInSeconds: 600 }));
     if (minted.status !== 200)
@@ -619,14 +618,7 @@ export class World {
       }),
     });
     if (enrolled.status !== 200) throw new Error(`enrolling answered ${enrolled.status}: ${await enrolled.text()}`);
-    const { hostId } = EnrolledHostSchema.parse(await enrolled.json());
-    if (!oversubscribed) {
-      this.db.sql.exec(
-        "UPDATE hosts SET memory_oversubscription_percent = 0, disk_oversubscription_percent = 0 WHERE host_id = ?",
-        hostId,
-      );
-    }
-    return { hostId, key };
+    return { hostId: EnrolledHostSchema.parse(await enrolled.json()).hostId, key };
   }
 
   async connect(
@@ -653,12 +645,11 @@ export class World {
   async online(
     member: Member,
     name: string,
-    options: Partial<Omit<SupervisorOptions, "store">> & { oversubscribed?: boolean } = {},
+    options: Partial<Omit<SupervisorOptions, "store">> = {},
     architecture: "Amd64" | "Arm64" = "Amd64",
   ): Promise<Supervisor> {
-    const { oversubscribed = false, ...connecting } = options;
-    const { hostId, key } = await this.enrol(member, name, hostKey(), architecture, oversubscribed);
-    const supervisor = await this.connect(hostId, key, connecting);
+    const { hostId, key } = await this.enrol(member, name, hostKey(), architecture);
+    const supervisor = await this.connect(hostId, key, options);
     await this.until(
       `host ${hostId} reporting to its tenant`,
       () =>

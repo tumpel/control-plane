@@ -475,7 +475,7 @@ test("a trigger that changes source during an earlier fire does not abort the al
   assert.equal(second.kind, "Created");
   if (first.kind !== "Created" || second.kind !== "Created") throw new Error("the schedules did not arm");
 
-  const held = world.releases.holdsRead("current.json");
+  const held = world.releases.holdsGet("current.json");
   await world.tick(2 * MINUTE);
   const firing = world.alarmStep();
   try {

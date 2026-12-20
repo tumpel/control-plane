@@ -166,8 +166,6 @@ test("a host becoming Healthy emits one HostDegraded capacity signal", async (t)
     type: "Heartbeat",
     sentAt: new Date(Date.now()).toISOString(),
     usage: { ...DEFAULT_USAGE, diskHeldMib: 100_000 },
-    diskAvailableMib: 500_000,
-    diskFloorMib: 16_384,
     ...host.holding(),
     ack: host.carried().received,
     telemetry: { instruments: [], samples: [], turns: [] },
@@ -206,7 +204,7 @@ for (const presence of ["new host", "reconnect after grace"] as const) {
       FROM events WHERE json_extract(payload, '$.event') = 'CapacityAvailable'`)
       .one();
     assert.deepEqual({ ...signal }, { hostId: arrived.hostId, code: "NoHostAvailable" });
-    assert.equal(world.tenantRowsWritten() - before, presence === "new host" ? 38 : 36);
+    assert.equal(world.tenantRowsWritten() - before, 34);
     await arrived.beats();
     assert.equal(signals(), 1);
   });

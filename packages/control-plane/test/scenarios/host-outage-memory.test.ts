@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { HostSchema, PersonaSchema } from "@tumpel/schemas";
+import { ChannelProtocol, HostSchema, PersonaSchema } from "@tumpel/schemas";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { SETTINGS, World } from "./harness/world.ts";
 
@@ -9,7 +9,7 @@ test("the memory of boxes lost in a host outage is released when the host reconn
   t.after(() => world.close());
   await world.holdsAgentCredentials();
   const usage = { ...DEFAULT_USAGE, memoryBudgetMib: 36130, memoryAvailableMib: 36130 };
-  const host = await world.online(world.owner, "host-1", { oversubscribed: true, usage });
+  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version, usage });
   host.quiet();
   const patched = await world.fetch(
     world.owner,

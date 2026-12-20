@@ -5,7 +5,7 @@ import { World } from "./harness/world.ts";
 test("changed and repeated host usage reports keep their write counts", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "metered");
+  const host = await world.online(world.owner, "metered", { protocolVersion: 52 });
   host.quiet();
   await world.settle();
 
@@ -19,5 +19,5 @@ test("changed and repeated host usage reports keep their write counts", async (t
   await world.settle();
   const repeated = world.tenantRowsWritten() - beforeRepeat;
 
-  assert.deepEqual({ changed, repeated }, { changed: 3, repeated: 0 });
+  assert.deepEqual({ changed, repeated }, { changed: 5, repeated: 0 });
 });

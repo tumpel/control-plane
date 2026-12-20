@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { ChannelProtocol } from "@tumpel/schemas";
 import * as control from "../../src/channel/control.ts";
 import { HostLedger } from "../../src/channel/ledger.ts";
-import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
 import { durableDb } from "../../src/db/client.ts";
 import * as hostSchema from "../../src/db/host-schema.ts";
 import { migratedDatabase, SqlStorage } from "./harness/runtime.ts";
@@ -16,7 +16,7 @@ const channel = () => {
   const sent: unknown[] = [];
   let connection: control.ControlConnection = {
     phase: "Open",
-    protocolVersion: CHANNEL_PROTOCOL_NEWEST,
+    protocolVersion: ChannelProtocol.Oldest,
     cursor: 0,
     replayedThrough: 0,
   };

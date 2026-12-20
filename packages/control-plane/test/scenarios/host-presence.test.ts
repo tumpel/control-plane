@@ -101,7 +101,7 @@ test("a beat whose new metric reaches a metrics store on older code still reache
 test("the host channel skips ten tenant calls for small free disk changes above the floor", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
+  const host = await world.online(world.owner, "host-1", { protocolVersion: 44 });
   host.quiet();
   for (const step of [0, 1]) {
     await world.passes(HEARTBEAT_MS);

@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { SessionSchema, StoredTurnOfferSchema } from "@tumpel/schemas";
+import { ChannelProtocol, SessionSchema, StoredTurnOfferSchema } from "@tumpel/schemas";
 import { SessionPageSchema } from "@tumpel/session-list-schemas";
 import { z } from "zod";
-import { HOLDS_CHANNEL_PROTOCOL } from "../../src/channel/control.ts";
 import { loadedTenant } from "./harness/loaded-tenant.ts";
 import { BUDGETS, queryPlan, TENANT_ID, tracksWork } from "./harness/world.ts";
 
@@ -29,7 +28,7 @@ test("a session list page returns one row a session and reads no stored object a
     },
     diskFree: { state: "NotReported" },
     now: Date.now(),
-    channelProtocol: HOLDS_CHANNEL_PROTOCOL - 1,
+    channelProtocol: ChannelProtocol.Oldest,
   });
   await world.tick(1);
   const added: string[] = [];

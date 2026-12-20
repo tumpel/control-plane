@@ -3,7 +3,7 @@ import { type TestContext, test } from "node:test";
 import { BoxMemoryLimit, ProblemSchema, TurnSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { request } from "./harness/server.ts";
-import { failsSnapshot, SnapshotRequestSchema } from "./harness/snapshots.ts";
+import { failsSnapshot, SnapshotRequestSchema } from "./harness/snapshot-chunks.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { SETTINGS, World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
@@ -435,7 +435,7 @@ test("while a turn is held, a forwarded unchanged heartbeat reads the hosts once
   assert.equal(placements, 1);
   assert.equal(
     exec.mock.calls.reduce((sum, call) => sum + (call.result?.toArray().length ?? 0), 0),
-    12,
+    11,
   );
   assert.equal(host.holds("TurnOffer"), false);
 });

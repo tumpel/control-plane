@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { World } from "./harness/world.ts";
 
 const STEADY_ROWS_BUDGET = 100;
-const TURN_ROWS_BUDGET = 75;
+const TURN_ROWS_BUDGET = 73;
 
 const SESSIONS = 10;
 const LINE_EVERY_MS = 2_000;
@@ -56,7 +56,6 @@ test("one turn from offer to completion writes a fixed number of tenant rows", a
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
-  await host.beats();
   const start = world.tenantRowsWritten();
   const session = await world.startSession({ prompt: "answer in a few lines", tags: [] });
   const offer = host.takeOffer();

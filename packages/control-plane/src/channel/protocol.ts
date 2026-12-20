@@ -11,7 +11,7 @@ import {
   type HostReportedHealthSchema,
   type HostUsageSchema,
   type MetricBatchSchema,
-} from "@tumpel/channel-schemas";
+} from "@tumpel/schemas";
 import { z } from "zod";
 
 export const CHANNEL_PATH = /^\/v1\/hosts\/([^/]+)\/channel$/;
@@ -24,10 +24,8 @@ export const SIZED_SETUP_CHANNEL_PROTOCOL = 45;
 export const TOOLS_CHANNEL_PROTOCOL = 49;
 export const ANTIGRAVITY_CHANNEL_PROTOCOL = 50;
 export const PERSONA_CHANNEL_PROTOCOL = 55;
-export const WORK_SNAPSHOT_CHANNEL_PROTOCOL = 57;
 export const ANTIGRAVITY_GUEST_PROTOCOL = 17;
-export const CHANNEL_PROTOCOL_OLDEST = WORK_SNAPSHOT_CHANNEL_PROTOCOL;
-export const CHANNEL_PROTOCOL_NEWEST = WORK_SNAPSHOT_CHANNEL_PROTOCOL;
+export const CHANNEL_PROTOCOL_NEWEST = PERSONA_CHANNEL_PROTOCOL;
 const DISK_FREE = { diskAvailableMib: true, diskFloorMib: true } as const;
 export const HostEnvelopeBeforeDiskFreeSchema = z.discriminatedUnion("type", [
   HelloSchema.omit(DISK_FREE),
@@ -64,13 +62,11 @@ export type OfferBeforeTools = Omit<OfferBeforePersona, "tools">;
 export type SpokenMessage = ControlMessage | OfferBeforePersona | OfferBeforeTools;
 export type DispatchGrant = TurnOffer["credential"];
 export type SnapshotDownload = TurnOffer["snapshots"][number];
-export type PrebuildLayerDownload = TurnOffer["prebuildLayers"][number];
 export type OfferParts = Pick<
   TurnOffer,
   | "credential"
   | "lastLineSeq"
   | "snapshots"
-  | "prebuildLayers"
   | "personaFiles"
   | "tools"
   | "image"

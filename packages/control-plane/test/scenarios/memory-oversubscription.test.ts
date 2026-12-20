@@ -5,6 +5,7 @@ import {
   PersonaSchema,
   ProblemSchema,
   SecretSetSchema,
+  StartedSessionSchema,
   StartSessionResultSchema,
   TenantEventSchema,
   TurnSchema,
@@ -15,11 +16,11 @@ import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
 
-const startOnHeldHost = async (t: TestContext) => {
+const startOnHeldHost = async (t: TestContext, protocolVersion: number) => {
   const world = await World.open();
   t.after(() => world.close());
   const usage = { ...DEFAULT_USAGE, memoryBudgetMib: 36130, memoryHeldMib: 34816, memoryAvailableMib: 34787 };
-  const host = await world.online(world.owner, "host-1", { oversubscribed: true, usage });
+  const host = await world.online(world.owner, "host-1", { protocolVersion, usage });
   const listed = await world.fetch(world.owner, "GET", "/v1/personas");
   const [persona] = PersonaSchema.array().parse(await listed.json());
   assert.ok(persona);
@@ -128,10 +129,16 @@ const patchRequest = (world: World, hostId: string, memoryOversubscriptionPercen
     body: JSON.stringify({ memoryOversubscriptionPercent }),
   });
 
-const heldOnFullHost = async (t: TestContext, percent: number, memoryHeldMib: number, crew = false) => {
+const heldOnFullHost = async (
+  t: TestContext,
+  percent: number,
+  memoryHeldMib: number,
+  crew = false,
+  hello: { channelProtocolOldest?: undefined } = {},
+) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
+  const host = await world.online(world.owner, "host-1", { protocolVersion: 43, ...hello });
   const patched = await world.fetch(
     world.owner,
     "PATCH",
@@ -162,13 +169,20 @@ const heldOnFullHost = async (t: TestContext, percent: number, memoryHeldMib: nu
   return { world, host, personaId, held, worker, cold };
 };
 
-test("a host admits a 4096 MiB box with 34816 of 36130 MiB held", async (t) => {
-  const { host, started } = await startOnHeldHost(t);
+test("a v43 host admits a 4096 MiB box with 34816 of 36130 MiB held", async (t) => {
+  const { host, started } = await startOnHeldHost(t, 43);
   assert.equal(started.status, 200, await started.clone().text());
   assert.equal(host.takeOffer().boxMemoryMib, 4096);
 });
 
-test("a disk percentage raise appends nothing, and only a raise of a host's memory percentage appends CapacityAvailable and offers the held turn at once", async (t) => {
+test("a v42 host queues a 4096 MiB box with 34816 of 36130 MiB held against its bare budget", async (t) => {
+  const { host, started } = await startOnHeldHost(t, 42);
+  assert.equal(started.status, 200, await started.clone().text());
+  assert.equal(StartedSessionSchema.parse(await started.json()).session.state, "Queued");
+  assert.equal(host.holds("TurnOffer"), false);
+});
+
+test("a disk percentage raise appends nothing, and only a raise of a v43 host's memory percentage appends CapacityAvailable and offers the held turn at once", async (t) => {
   const { world, host, held, worker, cold } = await heldOnFullHost(t, 10, 33000, true);
   assert.ok(cold);
   await world.subscribe(worker.session, {
@@ -219,6 +233,18 @@ test("a disk percentage raise appends nothing, and only a raise of a host's memo
   assert.equal(host.takeOffer().turnId, held.turnId);
 });
 
+test("a memory percentage raise on a v43 host whose Hello left out its oldest channel protocol offers the held turn at once", async (t) => {
+  const { world, host, held } = await heldOnFullHost(t, 10, 33000, false, { channelProtocolOldest: undefined });
+  const raised = await world.fetch(
+    world.owner,
+    "PATCH",
+    `/v1/hosts/${host.hostId}`,
+    JSON.stringify({ memoryOversubscriptionPercent: 25 }),
+  );
+  assert.equal(raised.status, 200, await raised.clone().text());
+  assert.equal(host.takeOffer().turnId, held.turnId);
+});
+
 test("a percentage decrease committed while a held turn's placement reads the release keeps the turn held", async (t) => {
   const { world, host, held } = await heldOnFullHost(t, 25, 36500);
   await world.passes(RELEASE_CACHE_MS + 1);
@@ -240,7 +266,7 @@ test("a heartbeat and a later start's drain racing for one queued start waiting 
   const world = await World.open();
   t.after(() => world.close());
   const usage = { ...DEFAULT_USAGE, memoryBudgetMib: 4000 };
-  const host = await world.online(world.owner, "host-1", { oversubscribed: true, usage });
+  const host = await world.online(world.owner, "host-1", { protocolVersion: 43, usage });
   const zeroed = await world.fetch(
     world.owner,
     "PATCH",
@@ -281,11 +307,11 @@ test("a heartbeat and a later start's drain racing for one queued start waiting 
 test("a setup moved by a heartbeat while the old host's dispatch waits is offered only by its new host", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const usage = { ...DEFAULT_USAGE, memoryBudgetMib: 6100 };
-  const small = await world.online(world.owner, "small", { oversubscribed: true, usage });
+  const usage = { ...DEFAULT_USAGE, memoryBudgetMib: 6000 };
+  const small = await world.online(world.owner, "small", { protocolVersion: 43, usage });
   const busy = await world.online(world.owner, "busy", {
-    oversubscribed: true,
-    usage: { ...usage, memoryHeldMib: usage.memoryBudgetMib },
+    protocolVersion: 43,
+    usage: { ...usage, memoryHeldMib: 6000 },
   });
   for (const host of [small, busy]) {
     const zeroed = await world.fetch(
@@ -300,7 +326,7 @@ test("a setup moved by a heartbeat while the old host's dispatch waits is offere
   const onSmall = small.takeOffer();
   await small.claims(onSmall);
   await small.finishes(onSmall);
-  small.report({ memoryHeldMib: 4096 });
+  small.report({ memoryHeldMib: 2048 });
   await small.beats();
   await world.passes(1);
   busy.report({ memoryHeldMib: 0 });
@@ -309,7 +335,7 @@ test("a setup moved by a heartbeat while the old host's dispatch waits is offere
   const onBusy = busy.takeOffer();
   await busy.claims(onBusy);
   await busy.finishes(onBusy);
-  busy.report({ memoryHeldMib: 4096 });
+  busy.report({ memoryHeldMib: 2048 });
   await busy.beats();
   const created = await world.fetch(
     world.owner,
@@ -327,10 +353,10 @@ test("a setup moved by a heartbeat while the old host's dispatch waits is offere
 
   const entry = gateFirstHostEntry(t, world, /\.offerRoomedSetup \(/);
   const evicting = arrives(t, busy, "BoxTeardown");
-  const raised = patchRequest(world, small.hostId, 3);
+  const raised = patchRequest(world, small.hostId, 1);
   try {
     await entry.reached;
-    small.report({ memoryHeldMib: 4300 });
+    small.report({ memoryHeldMib: 2048 });
     await evicting;
   } finally {
     entry.open();

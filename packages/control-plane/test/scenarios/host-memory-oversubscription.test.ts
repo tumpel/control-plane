@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BoxDiskLimit, BoxMemoryLimit, HostSchema } from "@tumpel/schemas";
-import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
 import { UNMETERED, World } from "./harness/world.ts";
 
-test("a host reads back its oversubscription percent, usage and channel, and a replayed TurnFailed HostOutOfMemory lands", async (t) => {
+test("a v42 host reads back its oversubscription percent, usage and channel, and a replayed TurnFailed HostOutOfMemory lands", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
+  const host = await world.online(world.owner, "host-1", { protocolVersion: 42 });
   host.quiet();
   const readHost = async () => {
     const response = await world.fetch(world.owner, "GET", `/v1/hosts/${host.hostId}`);
@@ -24,7 +23,7 @@ test("a host reads back its oversubscription percent, usage and channel, and a r
   assert.equal(read.memoryOversubscriptionPercent, 25);
   assert.equal(read.presence, "Online");
   assert.deepEqual(read.presence === "Online" && [read.negotiatedChannelProtocol, read.usage], [
-    CHANNEL_PROTOCOL_NEWEST,
+    42,
     {
       loadAverage: 0,
       memoryAvailableMib: 30000,
@@ -54,7 +53,7 @@ test("a host reads back its oversubscription percent, usage and channel, and a r
     () => reconnected.unackedSeqs(),
     (seqs) => seqs.length === 0,
   );
-  assert.equal(reconnected.welcomedVersion(), CHANNEL_PROTOCOL_NEWEST);
+  assert.equal(reconnected.welcomedVersion(), 42);
   const turn = await world.turn(offer.turnId);
   assert.equal(turn.state === "Failed" ? turn.reason : turn.state, "HostOutOfMemory");
 });
