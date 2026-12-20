@@ -29,9 +29,12 @@ export const queryAnalytics = async (env: AnalyticsEnv, sql: string): Promise<Ou
     body: `${sql} FORMAT JSON`,
   });
   if (!response.ok) {
-    throw new Error(
-      `the Analytics Engine SQL API answered ${response.status} to a metrics query: ${(await response.text()).slice(0, 500)}`,
-    );
+    return refuse(500, {
+      code: "UnexpectedFault",
+      title: "Metrics analytics refused the query",
+      detail: `the Analytics Engine SQL API answered ${response.status} to a metrics query: ${(await response.text()).slice(0, 500)}`,
+      fix: "Report this detail to your operator; the metrics query or this worker's analytics token needs a fix",
+    });
   }
   const answer = AnswerSchema.safeParse(await response.json());
   if (!answer.success) {
