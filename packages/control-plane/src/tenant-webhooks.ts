@@ -79,7 +79,10 @@ export abstract class TenantWebhooks extends TenantSubscriptions {
       db.insert(webhookEndpointEvents)
         .select(
           db
-            .select({ webhookEndpointId: boundValue("webhookEndpointId", webhookEndpointId), event: jsonEachValue })
+            .select({
+              webhookEndpointId: boundValue("webhookEndpointId", webhookEndpointId),
+              event: jsonEachValue("event"),
+            })
             .from(jsonEach([...new Set(endpoint.events)])),
         )
         .run();

@@ -290,7 +290,10 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
       db.insert(pushSubscriptionEvents)
         .select(
           db
-            .select({ pushSubscriptionId: boundValue("pushSubscriptionId", pushSubscriptionId), event: jsonEachValue })
+            .select({
+              pushSubscriptionId: boundValue("pushSubscriptionId", pushSubscriptionId),
+              event: jsonEachValue("event"),
+            })
             .from(jsonEach([...new Set([...create.events, "SubscriptionPaused", "SubscriptionEnded"])])),
         )
         .run();
@@ -745,7 +748,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
         db
           .select({
             eventId: boundValue("eventId", eventId),
-            pushSubscriptionId: jsonEachValue,
+            pushSubscriptionId: jsonEachValue("pushSubscriptionId"),
             attempts: boundValue("attempts", 0),
             dueAt: boundValue("dueAt", now),
           })
