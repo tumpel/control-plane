@@ -1,6 +1,9 @@
-import type { SupervisorUpdateLatestFailureSchema, SupervisorUpdateLatestStepSchema } from "@tumpel/schemas";
+import { SupervisorUpdateLatestFailureSchema, SupervisorUpdateLatestStepSchema } from "@tumpel/schemas";
+import { and, eq, inArray } from "drizzle-orm";
 import type { z } from "zod";
 import type { HostMessage } from "./channel/protocol.ts";
+import { type DurableStorage, durableDb } from "./db/client.ts";
+import * as tenantSchema from "./db/tenant-schema.ts";
 
 export type SupervisorUpdateMessage = Extract<HostMessage, { type: "SupervisorUpdateStep" | "SupervisorUpdateFailed" }>;
 type LatestStep = z.infer<typeof SupervisorUpdateLatestStepSchema>;
@@ -10,24 +13,7 @@ export type SupervisorUpdates = { supervisorUpdateStep: LatestStep; supervisorUp
 export const isSupervisorUpdate = (message: HostMessage): message is SupervisorUpdateMessage =>
   message.type === "SupervisorUpdateStep" || message.type === "SupervisorUpdateFailed";
 
-type StepRow = {
-  host_id: string;
-  from_sha256: string;
-  to_sha256: string;
-  release_version: string;
-  boxes_running: number;
-  phase: Extract<LatestStep, { state: "Reported" }>["step"]["phase"];
-  at: string;
-};
-type FailureRow = {
-  host_id: string;
-  from_sha256: string;
-  to_sha256: string;
-  reason: Extract<LatestFailure, { state: "Reported" }>["failure"]["reason"];
-  detail: string;
-  output_tail: string;
-  failed_at: string;
-};
+const { supervisorUpdateLatestFailures: failures, supervisorUpdateLatestSteps: steps } = tenantSchema;
 
 const NOT_REPORTED = { state: "NotReported" } as const;
 
@@ -36,95 +22,94 @@ export const NO_SUPERVISOR_UPDATES: SupervisorUpdates = {
   supervisorUpdateFailure: NOT_REPORTED,
 };
 
-export const recordSupervisorUpdate = (sql: SqlStorage, hostId: string, message: SupervisorUpdateMessage): void => {
+export const recordSupervisorUpdate = (
+  storage: DurableStorage,
+  hostId: string,
+  message: SupervisorUpdateMessage,
+): void => {
+  const db = durableDb(storage, tenantSchema);
   if (message.type === "SupervisorUpdateStep") {
-    sql.exec(
-      `INSERT INTO supervisor_update_latest_steps (host_id, from_sha256, to_sha256, release_version, boxes_running, phase, at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT (host_id) DO UPDATE SET from_sha256 = excluded.from_sha256, to_sha256 = excluded.to_sha256,
-        release_version = excluded.release_version, boxes_running = excluded.boxes_running,
-        phase = excluded.phase, at = excluded.at`,
-      hostId,
-      message.fromSha256,
-      message.toSha256,
-      message.releaseVersion,
-      message.boxesRunning,
-      message.phase,
-      message.at,
-    );
+    const step = {
+      fromSha256: message.fromSha256,
+      toSha256: message.toSha256,
+      releaseVersion: message.releaseVersion,
+      boxesRunning: message.boxesRunning,
+      phase: message.phase,
+      at: message.at,
+    };
+    db.insert(steps)
+      .values({ hostId, ...step })
+      .onConflictDoUpdate({ target: steps.hostId, set: step })
+      .run();
     return;
   }
-  sql.exec(
-    `INSERT INTO supervisor_update_latest_failures (host_id, from_sha256, to_sha256, reason, detail, output_tail, failed_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT (host_id) DO UPDATE SET from_sha256 = excluded.from_sha256, to_sha256 = excluded.to_sha256,
-      reason = excluded.reason, detail = excluded.detail, output_tail = excluded.output_tail,
-      failed_at = excluded.failed_at`,
-    hostId,
-    message.fromSha256,
-    message.toSha256,
-    message.reason,
-    message.detail,
-    JSON.stringify(message.outputTail),
-    message.failedAt,
-  );
+  const failure = {
+    fromSha256: message.fromSha256,
+    toSha256: message.toSha256,
+    reason: message.reason,
+    detail: message.detail,
+    outputTail: JSON.stringify(message.outputTail),
+    failedAt: message.failedAt,
+  };
+  db.insert(failures)
+    .values({ hostId, ...failure })
+    .onConflictDoUpdate({ target: failures.hostId, set: failure })
+    .run();
 };
 
-export const supervisorUpdatesByHost = (sql: SqlStorage, hostIds: string[]): Record<string, SupervisorUpdates> => {
+export const supervisorUpdatesByHost = (
+  storage: DurableStorage,
+  hostIds: string[],
+): Record<string, SupervisorUpdates> => {
+  const db = durableDb(storage, tenantSchema);
   const byHost: Record<string, SupervisorUpdates> = {};
   const of = (hostId: string): SupervisorUpdates => {
     byHost[hostId] ??= { ...NO_SUPERVISOR_UPDATES };
     return byHost[hostId];
   };
-  for (const row of sql
-    .exec<StepRow>(
-      "SELECT host_id, from_sha256, to_sha256, release_version, boxes_running, phase, at FROM supervisor_update_latest_steps WHERE host_id IN (SELECT value FROM json_each(?))",
-      JSON.stringify(hostIds),
-    )
-    .toArray()) {
-    of(row.host_id).supervisorUpdateStep = {
+  for (const row of db.select().from(steps).where(inArray(steps.hostId, hostIds)).all()) {
+    of(row.hostId).supervisorUpdateStep = SupervisorUpdateLatestStepSchema.parse({
       state: "Reported",
       step: {
-        fromSha256: row.from_sha256,
-        toSha256: row.to_sha256,
-        releaseVersion: row.release_version,
-        boxesRunning: row.boxes_running,
+        fromSha256: row.fromSha256,
+        toSha256: row.toSha256,
+        releaseVersion: row.releaseVersion,
+        boxesRunning: row.boxesRunning,
         phase: row.phase,
         at: row.at,
       },
-    };
+    });
   }
-  for (const row of sql
-    .exec<FailureRow>(
-      "SELECT host_id, from_sha256, to_sha256, reason, detail, output_tail, failed_at FROM supervisor_update_latest_failures WHERE host_id IN (SELECT value FROM json_each(?))",
-      JSON.stringify(hostIds),
-    )
-    .toArray()) {
-    of(row.host_id).supervisorUpdateFailure = {
+  for (const row of db.select().from(failures).where(inArray(failures.hostId, hostIds)).all()) {
+    of(row.hostId).supervisorUpdateFailure = SupervisorUpdateLatestFailureSchema.parse({
       state: "Reported",
       failure: {
-        fromSha256: row.from_sha256,
-        toSha256: row.to_sha256,
+        fromSha256: row.fromSha256,
+        toSha256: row.toSha256,
         reason: row.reason,
         detail: row.detail,
-        outputTail: JSON.parse(row.output_tail),
-        failedAt: row.failed_at,
+        outputTail: JSON.parse(row.outputTail),
+        failedAt: row.failedAt,
       },
-    };
+    });
   }
   return byHost;
 };
 
-export const clearSupersededFailure = (sql: SqlStorage, hostId: string): void => {
-  sql.exec(
-    `DELETE FROM supervisor_update_latest_failures WHERE host_id = ?1 AND EXISTS (
-      SELECT 1 FROM supervisor_update_latest_steps
-      WHERE host_id = ?1 AND phase = 'Restarting' AND julianday(supervisor_update_latest_failures.failed_at) < julianday(at))`,
-    hostId,
-  );
+export const clearSupersededFailure = (storage: DurableStorage, hostId: string): void => {
+  const db = durableDb(storage, tenantSchema);
+  const failure = db.select({ failedAt: failures.failedAt }).from(failures).where(eq(failures.hostId, hostId)).get();
+  const restart = db
+    .select({ at: steps.at })
+    .from(steps)
+    .where(and(eq(steps.hostId, hostId), eq(steps.phase, "Restarting")))
+    .get();
+  if (!failure || !restart || !(Date.parse(failure.failedAt) < Date.parse(restart.at))) return;
+  db.delete(failures).where(eq(failures.hostId, hostId)).run();
 };
 
-export const forgetSupervisorUpdates = (sql: SqlStorage, hostId: string): void => {
-  sql.exec("DELETE FROM supervisor_update_latest_steps WHERE host_id = ?", hostId);
-  sql.exec("DELETE FROM supervisor_update_latest_failures WHERE host_id = ?", hostId);
+export const forgetSupervisorUpdates = (storage: DurableStorage, hostId: string): void => {
+  const db = durableDb(storage, tenantSchema);
+  db.delete(steps).where(eq(steps.hostId, hostId)).run();
+  db.delete(failures).where(eq(failures.hostId, hostId)).run();
 };
