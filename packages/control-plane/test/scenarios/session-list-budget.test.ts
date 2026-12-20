@@ -44,7 +44,7 @@ test("a session list page returns one row a session and reads no stored object a
     const { items: page } = SessionPageSchema.parse(await listed.json());
     const ids = page.map(({ sessionId }) => sessionId);
     const countStatements = work.statements.filter(({ query }) =>
-      query.trimStart().startsWith("SELECT (SELECT count(*)"),
+      query.trimStart().toLowerCase().startsWith("select (select count(*)"),
     );
     assert.equal(countStatements.length, 1);
     const countPlan = queryPlan(world, countStatements).map(({ detail }) => detail);
