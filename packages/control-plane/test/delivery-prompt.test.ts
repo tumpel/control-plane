@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { OfferedTurnSchema } from "@tumpel/schemas";
 import { DELIVERY_PROMPT_LIMIT, deliveryPrompt } from "../src/delivery-prompt.ts";
+import { FAILURE_ROUTES } from "../src/turn-failures.ts";
 
 const idle = (eventId: number) => ({
   event_id: eventId,
@@ -9,13 +10,13 @@ const idle = (eventId: number) => ({
   created_at: 1_000,
 });
 
-const failed = (eventId: number, detail: string) => ({
+const failed = (eventId: number, detail: string, reason = "HarnessReportedError") => ({
   event_id: eventId,
   payload: JSON.stringify({
     event: "TurnFailed",
     sessionId: "crew-1",
     turnId: "turn-1",
-    reason: "HarnessReportedError",
+    reason,
     detail,
   }),
   created_at: 1_000,
@@ -33,6 +34,22 @@ test("a delivery prompt holds the plan, then one JSON line per event in order", 
     ].join("\n"),
     lastEventId: 7,
   });
+});
+
+test("a delivery prompt gives each failed turn the class and direction of its reason", () => {
+  const batch = deliveryPrompt("Plan.", "t1", [
+    failed(5, "quota", "PlanLimitReached"),
+    failed(6, "oom", "HarnessOutOfMemory"),
+  ]);
+  assert.ok(batch?.kind === "Batch");
+  const [quota, oom] = batch.prompt
+    .split("\n")
+    .slice(2)
+    .map((line) => JSON.parse(line));
+  assert.equal(quota.class, "QuotaWithReset");
+  assert.equal(quota.direction, FAILURE_ROUTES.PlanLimitReached.direction);
+  assert.equal(oom.class, "RuntimeInstability");
+  assert.match(oom.direction, /boxMemoryMib/);
 });
 
 test("a delivery prompt drops the latest events until the message fits 100,000 characters", () => {

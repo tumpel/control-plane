@@ -1,6 +1,7 @@
 import { StartRefusalCodeSchema, TenantEventSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { storedEvent } from "./bounded-detail.ts";
+import { FAILURE_ROUTES } from "./turn-failures.ts";
 
 export const DELIVERY_BATCH = 100;
 export const DELIVERY_PROMPT_LIMIT = 100000;
@@ -43,6 +44,9 @@ export const widestReference = (events: string[]): string =>
     )
     .reduce((widest, reference) => (reference.length > widest.length ? reference : widest), "");
 
+const eventLine = (event: TenantEvent): string =>
+  JSON.stringify(event.event === "TurnFailed" ? { ...event, ...FAILURE_ROUTES[event.reason] } : event);
+
 export const subscriptionPrompt = (plan: string, goal: string): string =>
   `${plan}\n\nSubscription goal: ${goal}\nCall tumpel_subscription_complete when the goal holds. End this event turn after dispatching or handling the event; crew work continues in later event turns.`;
 
@@ -73,7 +77,7 @@ export const deliveryPrompt = (plan: string, tenantId: string, events: DeliveryE
           ? event.event
           : event.eventId;
     prefix.delete(key);
-    prefix.set(key, JSON.stringify(event));
+    prefix.set(key, eventLine(event));
     const prompt = `${plan}\n\n${[...prefix.values()].join("\n")}`;
     if (prompt.length <= DELIVERY_PROMPT_LIMIT) batch = { kind: "Batch", prompt, lastEventId: event.eventId };
   }
