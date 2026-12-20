@@ -25,11 +25,6 @@ export const tree = (count: number, name = "tree"): Placement[] =>
     length: CHUNK_BYTES,
   }));
 
-export const parts = (chunks: Placement[]): Placement[][] =>
-  Array.from({ length: Math.ceil(chunks.length / DIGESTS_PER_PART) }, (_, at) =>
-    chunks.slice(at * DIGESTS_PER_PART, (at + 1) * DIGESTS_PER_PART),
-  );
-
 export const snapshotAsked = (host: Host, sessionId: string): z.infer<typeof SnapshotRequestSchema> => {
   for (;;) {
     const request = SnapshotRequestSchema.parse(host.take("SnapshotRequest"));

@@ -560,55 +560,53 @@ const snapshotFrames = (host: Host) =>
     .filter((frame) => frame.type === "Frame")
     .filter((frame) => frame.message.type === "SnapshotRequest");
 
-for (const channel of [CHANNEL_PROTOCOL_NEWEST]) {
-  test(`a channel ${channel} host gets a frame sent while its replay is prepared right after the replay, without a gap`, async (t) => {
-    const world = await World.open();
-    t.after(() => world.close());
-    await world.holdsAgentCredentials();
-    const host = await world.online(world.owner, "host-1", { protocolVersion: channel });
-    host.quiet();
-    await world.startSession({ prompt: "keep running", tags: [] });
-    const running = host.takeOffer();
-    await host.claims(running);
-    await world.startSession({ prompt: "wait unacknowledged", tags: [] });
-    const waiting = host.takeOffer();
-    const sent = () => Number(world.hostStorage(host.hostId).sql.exec("SELECT sent FROM ledger").one().sent);
-    const replayedThrough = sent();
-    const held = world.holdTenantCall("prepareOffer");
-    const stopped = held.reached.then(async () => {
-      const stopping = world.call("stopSession", {
-        tenantId: TENANT_ID,
-        sessionId: running.sessionId,
-        cancelledBy: "person",
-        now: Date.now(),
-      });
-      while (sent() === replayedThrough) await new Promise((resolve) => setImmediate(resolve));
-      held.release();
-      await stopping;
+test(`a channel ${CHANNEL_PROTOCOL_NEWEST} host gets a frame sent while its replay is prepared right after the replay, without a gap`, async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  await world.holdsAgentCredentials();
+  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  host.quiet();
+  await world.startSession({ prompt: "keep running", tags: [] });
+  const running = host.takeOffer();
+  await host.claims(running);
+  await world.startSession({ prompt: "wait unacknowledged", tags: [] });
+  const waiting = host.takeOffer();
+  const sent = () => Number(world.hostStorage(host.hostId).sql.exec("SELECT sent FROM ledger").one().sent);
+  const replayedThrough = sent();
+  const held = world.holdTenantCall("prepareOffer");
+  const stopped = held.reached.then(async () => {
+    const stopping = world.call("stopSession", {
+      tenantId: TENANT_ID,
+      sessionId: running.sessionId,
+      cancelledBy: "person",
+      now: Date.now(),
     });
-    let seenByOld = -1;
-    const back = await world.reconnect(host, {
-      carried: { ...host.carried(), received: replayedThrough - 2 },
-      afterHello: () => (seenByOld = host.envelopes.length),
-    });
-    back.quiet();
-    await stopped;
-    await world.settle();
-
-    assert.equal(host.envelopes.length, seenByOld);
-    assert.equal(host.closure()?.code, CloseCode.Replaced);
-    const frames = sinceWelcome(back).flatMap((envelope) => (envelope.type === "Frame" ? [envelope] : []));
-    assert.deepEqual(
-      frames.map(({ seq, message }) => [seq, message.type, "turnId" in message ? message.turnId : null]),
-      [
-        [replayedThrough - 1, "TurnClaimed", running.turnId],
-        [replayedThrough, "TurnOffer", waiting.turnId],
-        [replayedThrough + 1, "SnapshotRequest", running.turnId],
-        [replayedThrough + 2, "TurnCancel", running.turnId],
-      ],
-    );
+    while (sent() === replayedThrough) await new Promise((resolve) => setImmediate(resolve));
+    held.release();
+    await stopping;
   });
-}
+  let seenByOld = -1;
+  const back = await world.reconnect(host, {
+    carried: { ...host.carried(), received: replayedThrough - 2 },
+    afterHello: () => (seenByOld = host.envelopes.length),
+  });
+  back.quiet();
+  await stopped;
+  await world.settle();
+
+  assert.equal(host.envelopes.length, seenByOld);
+  assert.equal(host.closure()?.code, CloseCode.Replaced);
+  const frames = sinceWelcome(back).flatMap((envelope) => (envelope.type === "Frame" ? [envelope] : []));
+  assert.deepEqual(
+    frames.map(({ seq, message }) => [seq, message.type, "turnId" in message ? message.turnId : null]),
+    [
+      [replayedThrough - 1, "TurnClaimed", running.turnId],
+      [replayedThrough, "TurnOffer", waiting.turnId],
+      [replayedThrough + 1, "SnapshotRequest", running.turnId],
+      [replayedThrough + 2, "TurnCancel", running.turnId],
+    ],
+  );
+});
 
 test(`a release announced while a channel ${CHANNEL_PROTOCOL_NEWEST} host waits for Welcome does not reach it before Welcome`, async (t) => {
   const world = await World.open();

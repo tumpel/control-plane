@@ -94,7 +94,11 @@ test("a SnapshotDone whose size object storage does not hold keeps the previous 
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
-  const { sessionId } = await world.startSession({ prompt: "edit a file", tags: [] });
+  const { sessionId } = await world.startSession({ prompt: "edit a file", tags: [], boxRetention: "Warm" });
+  await finishesTurn(host, offered(host));
+  const previous = storageKeyOf(world, sessionId);
+
+  await world.sendTurn(sessionId, "edit another file");
   const offer = offered(host);
   await host.claims(offer as never);
   await host.completes(offer as never);
@@ -104,36 +108,29 @@ test("a SnapshotDone whose size object storage does not hold keeps the previous 
 
   const notStored = z.object({ reason: z.string() }).parse(await host.next("SnapshotNotStored"));
   assert.equal(notStored.reason, "Rejected");
-  assert.equal(world.tenantSql().exec("SELECT 1 FROM snapshots WHERE session_id = ?", sessionId).toArray().length, 0);
+  assert.equal(storageKeyOf(world, sessionId), previous);
+  assert.notEqual(await world.store.head(previous), null, "the previous snapshot's object stays");
 });
 
-test("a cold send offers the session's work snapshot with the newest prebuild layer of its repository", async (t) => {
+test("a prebuild layer stays while a cold resume that offered it is in flight, though the session has its own snapshot", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
   const layer = await prebuildLayer(world, host);
-
   const { sessionId } = await world.startSession({ prompt: "start from the prebuild", tags: [] });
   const first = offered(host);
-  assert.deepEqual(first.snapshots, [], "the first box has no work to restore");
-  assert.deepEqual(
-    first.prebuildLayers.map(({ storageKey, digest }) => ({ storageKey, digest })),
-    [{ storageKey: layer.storageKey, digest: layer.digest }],
-  );
   await finishesTurn(host, first);
   await host.dropsIdleBox(first as never);
-  assert.equal((await world.session(sessionId)).state, "Stopped");
-
-  await world.sendTurn(sessionId, "carry on");
-  const cold = offered(host);
+  await world.sendTurn(sessionId, "resume on a cold box");
+  const resumed = offered(host);
   assert.deepEqual(
-    cold.snapshots.map(({ storageKey, format }) => ({ storageKey, format })),
-    [{ storageKey: storageKeyOf(world, sessionId), format: "Work" }],
-  );
-  assert.deepEqual(
-    cold.prebuildLayers.map(({ storageKey }) => storageKey),
+    resumed.prebuildLayers.map(({ storageKey }) => storageKey),
     [layer.storageKey],
   );
+
+  await world.call("archiveSession", { tenantId: TENANT_ID, sessionId: prebuildSessionId(world), now: Date.now() });
+  await world.tick(0);
+  assert.notEqual(await world.store.head(layer.storageKey), null, "the layer stays for the resume in flight");
 });
 
 test("a Stopped session with an old snapshot restores through RestoreChunks, stores a Work snapshot, and leaves no old key", async (t) => {
@@ -163,6 +160,7 @@ test("a Stopped session with an old snapshot restores through RestoreChunks, sto
   );
   await host.finishes(resumed as never);
 
+  await world.tick(0);
   const stored = storageKeyOf(world, sessionId);
   assert.match(stored, new RegExp(`^${TENANT_ID}/${sessionId}/work/`));
   assert.deepEqual(await listed(world, `${TENANT_ID}/${sessionId}/`), [stored]);
@@ -192,6 +190,7 @@ test("the call that removes a tenant's last old snapshot row deletes its packs p
   await world.sendTurn(second, "resume the second session");
   const resumed = offered(host);
   await finishesTurn(host, resumed);
+  await world.tick(0);
   assert.deepEqual(await listed(world, `${TENANT_ID}/packs/`), []);
 });
 

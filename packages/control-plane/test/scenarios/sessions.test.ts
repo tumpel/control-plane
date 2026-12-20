@@ -3568,6 +3568,17 @@ test("a newer prebuild archives the older one only once no session still restore
     (text) => text === null,
   );
   assert.notEqual(await store.text(newer.request.storageKey), null);
+
+  const later = await postJson(
+    "/v1/sessions",
+    { ...(await sessionStart()), repository, prompt: "start from the newest" },
+    bearer,
+  );
+  assert.equal(later.status, 200, await later.clone().text());
+  assert.deepEqual(
+    (await host.next("TurnOffer")).prebuildLayers.map((layer) => layer.snapshotId),
+    [newer.request.snapshotId],
+  );
 });
 
 test("archiving the current prebuild by hand keeps its root until the session restoring from it stores its own snapshot", async () => {

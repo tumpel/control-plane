@@ -8,7 +8,11 @@ export const LAYER_SNAPSHOT_PATH = "/layer/";
 
 export const legacySnapshot = (storageKey: string): boolean => storageKey.includes(LEGACY_SNAPSHOT_PATH);
 
-export const packsPrefix = (tenantId: string): string => `${tenantId}/packs/`;
+const PACKS_PATH = "/packs/";
+
+export const packsPrefix = (tenantId: string): string => `${tenantId}${PACKS_PATH}`;
+
+export const packsPrefixKey = (storageKey: string): boolean => storageKey.endsWith(PACKS_PATH);
 
 export const packKey = (tenantId: string, packDigest: string): string => `${packsPrefix(tenantId)}${packDigest}`;
 

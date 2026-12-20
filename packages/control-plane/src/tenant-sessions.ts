@@ -166,6 +166,7 @@ import {
   packKey,
   packListKey,
   packsPrefix,
+  packsPrefixKey,
   STORE_DELETE_BATCH,
 } from "./snapshot-keys.ts";
 import { STEER_CONNECTOR_ID, STEER_SETTINGS_PATH, steerSettings } from "./steer.ts";
@@ -4405,7 +4406,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
           sessionId,
           JSON.stringify(IN_FLIGHT),
         )
-        .toArray();
+        .toArray()
+        .concat(this.layerOffered(sessionId));
       const unstored =
         restoring === undefined
           ? sql
@@ -4431,6 +4433,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
           .run();
       }
       this.releaseSnapshots(stored);
+      this.queueLegacyPacks(
+        tenantId,
+        stored.map(({ storage_key }) => storage_key),
+        now,
+      );
       sql.exec("DELETE FROM snapshot_failures WHERE session_id = ?", sessionId);
       sql.exec("DELETE FROM snapshot_requests WHERE session_id = ?", sessionId);
       return { restoring, storageKeys };
@@ -4439,11 +4446,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (discards) await this.host(session.host_id).send({ type: "BoxDiscard", sessionId, boxId: session.box_id });
     if (restoring !== undefined) return { kind: "Archived", session: this.presentSession(tenantId, sessionId) };
     if (storageKeys.length > 0) await this.flushSnapshotDeletions(tenantId, now);
-    await this.dropLegacyPacks(tenantId, storageKeys);
     return { kind: "Archived", session: this.presentSession(tenantId, sessionId) };
   }
 
   protected async deleteSnapshotObjects(storageKey: string): Promise<void> {
+    if (packsPrefixKey(storageKey)) return this.deletePacks(storageKey);
     await this.deleteObjects(await this.objectKeys([{ storage_key: storageKey }]));
   }
 
@@ -4523,11 +4530,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
       stored.snapshot_seq,
     );
     await this.deleteObjects([...(await this.objectKeys(older)), ...(await this.objectKeys(failed))]);
-    this.ctx.storage.transactionSync(() => this.releaseSnapshots(older));
-    await this.dropLegacyPacks(
-      tenantId,
-      older.map(({ storage_key }) => storage_key),
-    );
+    const queued = this.ctx.storage.transactionSync(() => {
+      this.releaseSnapshots(older);
+      return this.queueLegacyPacks(
+        tenantId,
+        older.map(({ storage_key }) => storage_key),
+        now,
+      );
+    });
+    if (queued) await this.flushSnapshotDeletions(tenantId, now);
     await this.archiveSupersededPrebuilds(tenantId, now);
   }
 
@@ -4548,25 +4559,43 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return keys;
   }
 
-  private async dropLegacyPacks(tenantId: string, removed: readonly string[]): Promise<void> {
-    if (!removed.some(legacySnapshot)) return;
-    const { snapshotFailures, snapshotRequests, snapshots } = tenantSchema;
+  private layerOffered(prebuildSessionId: string): { sessionId: string }[] {
+    const { prebuildSessions, prebuilds, sessions, turns } = tenantSchema;
+    return durableDb(this.ctx.storage, tenantSchema)
+      .select({ sessionId: turns.sessionId })
+      .from(prebuildSessions)
+      .innerJoin(prebuilds, eq(prebuilds.prebuildId, prebuildSessions.prebuildId))
+      .innerJoin(sessions, eq(sessions.repository, prebuilds.repository))
+      .innerJoin(turns, eq(turns.sessionId, sessions.sessionId))
+      .where(
+        and(
+          eq(prebuildSessions.sessionId, prebuildSessionId),
+          ne(sessions.sessionId, prebuildSessionId),
+          inArray(turns.state, IN_FLIGHT),
+        ),
+      )
+      .limit(1)
+      .all();
+  }
+
+  private queueLegacyPacks(tenantId: string, removed: readonly string[], now: number): boolean {
+    if (!removed.some(legacySnapshot)) return false;
+    const { snapshotDeletions, snapshots } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
-    const legacy = `%${LEGACY_SNAPSHOT_PATH}%`;
-    const held =
-      db.select({ snapshotId: snapshots.snapshotId }).from(snapshots).where(like(snapshots.storageKey, legacy)).get() ??
-      db
-        .select({ snapshotId: snapshotRequests.snapshotId })
-        .from(snapshotRequests)
-        .where(like(snapshotRequests.storageKey, legacy))
-        .get() ??
-      db
-        .select({ snapshotId: snapshotFailures.snapshotId })
-        .from(snapshotFailures)
-        .where(like(snapshotFailures.storageKey, legacy))
-        .get();
-    if (held !== undefined) return;
-    const prefix = packsPrefix(tenantId);
+    const held = db
+      .select({ snapshotId: snapshots.snapshotId })
+      .from(snapshots)
+      .where(like(snapshots.storageKey, `%${LEGACY_SNAPSHOT_PATH}%`))
+      .get();
+    if (held !== undefined) return false;
+    db.insert(snapshotDeletions)
+      .values({ storageKey: packsPrefix(tenantId), attempts: 0, retryAt: now })
+      .onConflictDoUpdate({ target: snapshotDeletions.storageKey, set: { attempts: 0, retryAt: now } })
+      .run();
+    return true;
+  }
+
+  private async deletePacks(prefix: string): Promise<void> {
     for (;;) {
       const listed = await this.env.STORE.list({ prefix });
       await this.deleteObjects(listed.objects.map(({ key }) => key));
