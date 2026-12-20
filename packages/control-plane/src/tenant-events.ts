@@ -4,12 +4,13 @@ import {
   type ListEventsResultSchema,
   TenantEventSchema,
 } from "@tumpel/schemas";
-import { and, eq, exists, gt, inArray, lt, min, type SQL, sql } from "drizzle-orm";
+import { and, eq, exists, gt, lt, min, type SQL, sql } from "drizzle-orm";
 import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import type { z } from "zod";
 import { storedEvent } from "./bounded-detail.ts";
 import { type DurableStorage, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
+import { inJsonList } from "./db/values.ts";
 
 type TenantEvent = z.infer<typeof TenantEventSchema>;
 
@@ -91,7 +92,7 @@ export const listEvents = (storage: DurableStorage, input: ListEventsInput): Lis
     .where(
       and(
         gt(events.eventId, after),
-        input.events.length === 0 ? undefined : inArray(eventPayload("$.event"), input.events),
+        input.events.length === 0 ? undefined : inJsonList(eventPayload("$.event"), input.events),
         sessionId === null
           ? undefined
           : exists(

@@ -67,6 +67,7 @@ test("a trigger that is created, changed, fired and deleted, and its events read
     assert.ok(created.ok, created.text);
     return TriggerSchema.parse(JSON.parse(created.text));
   });
+  const beforeIdle = (await events("")).lastEventId;
   await host.finishes(foreman.offer);
   await world.settle();
 
@@ -92,6 +93,10 @@ test("a trigger that is created, changed, fired and deleted, and its events read
       204,
     );
   });
+  const woken = host.takeOffer();
+  assert.equal(woken.sessionId, foreman.session.sessionId);
+  assert.notEqual(woken.turnId, foreman.offer.turnId);
+  assert.equal(woken.prompt, "agent-review on 4f1c9e2 reads success");
 
   await measure("read the triggers and events", async () => {
     const listed = TriggerSchema.array().parse(
@@ -106,8 +111,13 @@ test("a trigger that is created, changed, fired and deleted, and its events read
     const all = await events("afterEventId=0");
     assert.ok(all.events.length > 0);
     assert.equal(all.lastEventId, tail.lastEventId);
-    const sessionEvents = await events(`afterEventId=0&sessionId=${foreman.session.sessionId}&event=SessionIdle`);
-    assert.ok(sessionEvents.events.length > 0);
+    const idled = await events(
+      `afterEventId=${beforeIdle}&sessionId=${foreman.session.sessionId}&event=SessionIdle`,
+    );
+    assert.deepEqual(
+      idled.events.map((event) => (event.event === "SessionIdle" ? event.turnId : event.event)),
+      [foreman.offer.turnId],
+    );
     assert.deepEqual(
       (await events(`afterEventId=0&triggerId=${targeted.triggerId}`)).events.map(({ event }) => event),
       [],

@@ -466,11 +466,6 @@ export abstract class TenantTriggers extends TenantWebhooks {
     return { kind: "Drop", triggerId };
   }
 
-  private storedSourceKind(triggerId: string): string | undefined {
-    return this.db().select({ source: triggers.source }).from(triggers).where(eq(triggers.triggerId, triggerId)).get()
-      ?.source;
-  }
-
   protected writeConfigTrigger(
     tenantId: string,
     triggerId: string | null,
@@ -504,7 +499,11 @@ export abstract class TenantTriggers extends TenantWebhooks {
   }
 
   private previousSource(tenantId: string, triggerId: string, name: string): PreviousSource {
-    const stored = this.storedSourceKind(triggerId);
+    const stored = this.db()
+      .select({ source: triggers.source })
+      .from(triggers)
+      .where(eq(triggers.triggerId, triggerId))
+      .get()?.source;
     if (stored === undefined) throw new Error(`trigger ${name} vanished during the apply`);
     if (stored === "GitHub" || stored === "Connector") return { kind: stored };
     const current = this.getTrigger(tenantId, triggerId);
