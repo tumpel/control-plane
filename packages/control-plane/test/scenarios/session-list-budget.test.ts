@@ -50,7 +50,7 @@ test("a session list page returns one row a session and reads no stored object a
     const countPlan = queryPlan(world, countStatements).map(({ detail }) => detail);
     assert.deepEqual(
       countPlan.filter((detail) => /^SCAN (s|q|t|v|sessions|queued_starts|turns)\b/.test(detail)),
-      ["SCAN s", "SCAN q"],
+      ["SCAN s USING COVERING INDEX sqlite_autoindex_sessions_1", "SCAN q"],
     );
     assert.ok(countPlan.includes("SEARCH v USING INDEX turns_session (session_id=?)"));
     const plan = queryPlan(
