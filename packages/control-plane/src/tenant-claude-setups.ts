@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, ne, notInArray, or } from "drizzle-orm";
+import { and, asc, eq, inArray, ne, not, or } from "drizzle-orm";
 import type {
   BootImage,
   HostMessage,
@@ -28,6 +28,7 @@ import {
 import { base64Url, sameSecret } from "./crypto";
 import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
+import { inJsonList } from "./db/values.ts";
 import { seal, unseal } from "./envelope.ts";
 import { type HostRecord, hostOf } from "./hosts";
 import { newId } from "./id.ts";
@@ -488,7 +489,7 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
         and(
           eq(claudeSetups.hostId, hostId),
           inArray(claudeSetups.state, ["AwaitingCode", "Minting"]),
-          notInArray(claudeSetups.claudeSetupId, [...held]),
+          not(inJsonList(claudeSetups.claudeSetupId, held)),
         ),
       )
       .all();

@@ -1,9 +1,10 @@
 import { SupervisorUpdateLatestFailureSchema, SupervisorUpdateLatestStepSchema } from "@tumpel/schemas";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { z } from "zod";
 import type { HostMessage } from "./channel/protocol.ts";
 import { type DurableStorage, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
+import { inJsonList } from "./db/values.ts";
 
 export type SupervisorUpdateMessage = Extract<HostMessage, { type: "SupervisorUpdateStep" | "SupervisorUpdateFailed" }>;
 type LatestStep = z.infer<typeof SupervisorUpdateLatestStepSchema>;
@@ -67,7 +68,7 @@ export const supervisorUpdatesByHost = (
     byHost[hostId] ??= { ...NO_SUPERVISOR_UPDATES };
     return byHost[hostId];
   };
-  for (const row of db.select().from(steps).where(inArray(steps.hostId, hostIds)).all()) {
+  for (const row of db.select().from(steps).where(inJsonList(steps.hostId, hostIds)).all()) {
     of(row.hostId).supervisorUpdateStep = SupervisorUpdateLatestStepSchema.parse({
       state: "Reported",
       step: {
@@ -80,7 +81,7 @@ export const supervisorUpdatesByHost = (
       },
     });
   }
-  for (const row of db.select().from(failures).where(inArray(failures.hostId, hostIds)).all()) {
+  for (const row of db.select().from(failures).where(inJsonList(failures.hostId, hostIds)).all()) {
     of(row.hostId).supervisorUpdateFailure = SupervisorUpdateLatestFailureSchema.parse({
       state: "Reported",
       failure: {
