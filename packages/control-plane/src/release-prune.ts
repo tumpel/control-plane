@@ -1,4 +1,4 @@
-import { ImageReleaseSchema, ReleaseHarnessLayerSchema } from "@tumpel/schemas";
+import { ImageReleaseSchema, ReleaseHarnessLayerSchema, ReleaseManifestSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import {
   basePrefix,
@@ -18,8 +18,11 @@ export const ARTIFACT_GRACE_MS = 24 * 60 * 60 * 1000;
 
 const RELEASE_HISTORY_PREFIX = "releases/";
 const IMAGE_RELEASE_KEY = "images.json";
+const LAYER_LIST_PREFIX = "layer-lists/";
 const ARTIFACT_PREFIXES = ["images/", "kernels/", "layers/", "oci/"];
 const DELETE_BATCH = 1000;
+
+const CommitLayersSchema = ReleaseManifestSchema.pick({ commit: true, harnessLayers: true });
 
 const OciManifestSchema = z.object({
   config: z.object({ digest: z.string() }),
@@ -106,7 +109,11 @@ export const pruneReleases = async (bucket: PrunedBucket, current: ReleaseManife
   if (expired.length === 0) return [];
 
   const releases: Released[] = [current];
-  const [staged, history] = await Promise.all([bucket.get(IMAGE_RELEASE_KEY), listAll(bucket, RELEASE_HISTORY_PREFIX)]);
+  const [staged, history, lists] = await Promise.all([
+    bucket.get(IMAGE_RELEASE_KEY),
+    listAll(bucket, RELEASE_HISTORY_PREFIX),
+    listAll(bucket, LAYER_LIST_PREFIX),
+  ]);
   if (staged !== null) {
     const { images, bases } = ImageReleaseSchema.parse(JSON.parse(await staged.text()));
     releases.push({ images, bases, harnessLayers: [] });
@@ -120,6 +127,10 @@ export const pruneReleases = async (bucket: PrunedBucket, current: ReleaseManife
     const historical = parseRelease(await textOf(bucket, key));
     if (!historical.ok) throw new Error(`${key}: ${historical.detail}`);
     releases.push(historical.manifest);
+  }
+  for (const { key } of lists) {
+    const { harnessLayers } = CommitLayersSchema.parse(JSON.parse(await textOf(bucket, key)));
+    releases.push({ images: [], bases: [], harnessLayers });
   }
 
   const kept = new Set(await releasedKeys(bucket, releases));

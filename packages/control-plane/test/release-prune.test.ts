@@ -131,3 +131,29 @@ test("three releases keep their artifacts when a three-day-old release is replac
   assert.notEqual(await bucket.get(rootfsKey(secondBase)), null);
   assert.notEqual(await bucket.get(rootfsKey(base)), null);
 });
+
+test("publishing an earlier commit built after a later one keeps the later commit's layers, however old", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-01T00:00:00Z") });
+  const bucket = new R2Bucket();
+  const current: ReleaseManifest = { ...CLAUDE_CODE_AMD64_RELEASE, images: [], bases: [] };
+  const [layer] = current.harnessLayers;
+  assert.ok(layer);
+  const layerDir = `layers/ClaudeCode/${layer.harnessVersion}/amd64`;
+  const orphan = { ...layer, layerDigest: "7".repeat(64), manifestDigest: "6".repeat(64) };
+  const later = { ...layer, layerDigest: "8".repeat(64), manifestDigest: "9".repeat(64) };
+  const list = (commit: string, harnessLayer: typeof layer): string =>
+    JSON.stringify({ commit, harnessLayers: [harnessLayer] });
+
+  await bucket.put(`${layerDir}/${orphan.layerDigest}`, "orphan layer");
+  await bucket.put(`${layerDir}/${later.layerDigest}`, "later layer");
+  await bucket.put(`${layerDir}/${later.manifestDigest}`, "later manifest");
+  await bucket.put(`layer-lists/${"b".repeat(40)}.json`, list("b".repeat(40), later));
+  t.mock.timers.tick(1_000);
+  await bucket.put(`layer-lists/${current.commit}.json`, list(current.commit, layer));
+  t.mock.timers.tick(3 * ARTIFACT_GRACE_MS);
+  await recordRelease(bucket, current.releaseVersion, JSON.stringify(current));
+
+  assert.deepEqual(await pruneReleases(bucket, current, Date.now()), [`${layerDir}/${orphan.layerDigest}`]);
+  assert.notEqual(await bucket.get(`${layerDir}/${later.layerDigest}`), null);
+  assert.notEqual(await bucket.get(`${layerDir}/${later.manifestDigest}`), null);
+});
