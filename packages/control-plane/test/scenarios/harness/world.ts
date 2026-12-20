@@ -599,7 +599,7 @@ export class World {
     name: string,
     key = hostKey(),
     architecture: "Amd64" | "Arm64" = "Amd64",
-    oversubscribed = false,
+    oversubscribed = true,
   ): Promise<{ hostId: string; key: ReturnType<typeof hostKey> }> {
     const minted = await this.fetch(member, "POST", "/v1/enrolment-tokens", JSON.stringify({ expiresInSeconds: 600 }));
     if (minted.status !== 200)

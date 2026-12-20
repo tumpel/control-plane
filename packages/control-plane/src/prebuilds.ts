@@ -25,7 +25,12 @@ import {
 } from "./prebuild-inputs.ts";
 import { readRelease } from "./releases";
 import { TEMPLATE_PATH } from "./template-pull-request.ts";
-import { PagedPrebuildLatestListQuerySchema, PagedPrebuildListQuerySchema, tenantApi } from "./tenant-api.ts";
+import {
+  PagedPrebuildLatestListQuerySchema,
+  PagedPrebuildListQuerySchema,
+  type TenantResult,
+  tenantApi,
+} from "./tenant-api.ts";
 import {
   devcontainerMissing,
   type Prebuild,
@@ -203,7 +208,11 @@ const listLatestPrebuilds = async (
   return { items: prebuilds, nextCursor };
 };
 
-export const getPrebuild = async (env: Env, caller: Caller, prebuildId: string): Promise<Outcome<Prebuild>> => {
+export const getPrebuild = async (
+  env: Env,
+  caller: Caller,
+  prebuildId: string,
+): Promise<Outcome<NonNullable<TenantResult<"getPrebuild">["prebuild"]>>> => {
   const { prebuild } = await tenantApi(env.TENANT, caller.tenantId).call("getPrebuild", {
     tenantId: caller.tenantId,
     prebuildId,

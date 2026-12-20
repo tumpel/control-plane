@@ -106,7 +106,7 @@ test("a turn of 201 lines, its telemetry on five heartbeats and a snapshot stays
   t.after(() => world.close());
   const host = await storedHost(world);
   host.quiet();
-  await world.settle();
+  await host.beats();
   const tenant = world.tenantRowsWritten();
   const channel = world.hostRows(host.hostId);
 

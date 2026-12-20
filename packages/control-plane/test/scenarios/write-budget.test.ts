@@ -56,6 +56,7 @@ test("one turn from offer to completion writes a fixed number of tenant rows", a
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
+  await host.beats();
   const start = world.tenantRowsWritten();
   const session = await world.startSession({ prompt: "answer in a few lines", tags: [] });
   const offer = host.takeOffer();

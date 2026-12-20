@@ -158,7 +158,7 @@ test("a setup waiting for an evicted box on a host paused after it was placed is
   const idle = host.takeOffer();
   await host.claims(idle);
   await host.finishes(idle);
-  await host.reports({ memoryHeldMib: 2048 });
+  await host.reports({ memoryHeldMib: 4096 });
   const started = await startSetup(world);
   assert.equal(started.status, 200, await started.clone().text());
   const { claudeSetupId } = ClaudeSetupSchema.parse(await started.json());

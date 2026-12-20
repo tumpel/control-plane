@@ -85,7 +85,7 @@ test("clearing the floor offers capacity once and consumes the wait, and complet
   const { world, host, signals, takeCapacity, floor } = await foremanIdleOnFullHost(t, false, false, true, {});
   const before = world.tenantRowsWritten();
   await floor(DEFAULT_USAGE.memoryAvailableMib);
-  assert.equal(world.tenantRowsWritten() - before, 33);
+  assert.equal(world.tenantRowsWritten() - before, 31);
   assert.equal(signals(), 1);
   const first = takeCapacity();
 
@@ -206,7 +206,7 @@ for (const presence of ["new host", "reconnect after grace"] as const) {
       FROM events WHERE json_extract(payload, '$.event') = 'CapacityAvailable'`)
       .one();
     assert.deepEqual({ ...signal }, { hostId: arrived.hostId, code: "NoHostAvailable" });
-    assert.equal(world.tenantRowsWritten() - before, 38);
+    assert.equal(world.tenantRowsWritten() - before, presence === "new host" ? 38 : 36);
     await arrived.beats();
     assert.equal(signals(), 1);
   });

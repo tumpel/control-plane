@@ -275,8 +275,8 @@ test("a Foreman wakes after HarnessNotInCatalog, resets on a successful retry an
   const { session: crew } = StartedSessionSchema.parse(await retry.json());
   assert.equal(
     world.tenantRowsWritten() - retryBefore,
-    43,
-    "33 for the start and 10 for its queued row and its index entries",
+    44,
+    "33 for the start, 10 for its queued row and index entries, and one for the layer refusal",
   );
   assert.equal(count("CapacityAvailable"), 0);
   assert.equal(counter(), 0);

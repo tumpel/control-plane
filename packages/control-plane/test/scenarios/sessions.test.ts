@@ -2032,6 +2032,7 @@ suite("sessions", () => {
     };
     const hostRows = async (): Promise<number> => world.hostRows(hostId);
     host.quiet();
+    await host.beats();
     const tenantBefore = await tenantRows();
     const hostBefore = await hostRows();
 

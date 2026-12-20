@@ -9,7 +9,10 @@ const BOX = BoxMemoryLimit.DefaultMib;
 test("a turn that evicts the only idle box of a host whose disk budget is under one box disk is offered once the host reports the box gone", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "small", { usage: { ...DEFAULT_USAGE, diskBudgetMib: 20_000 } });
+  const host = await world.online(world.owner, "small", {
+    oversubscribed: true,
+    usage: { ...DEFAULT_USAGE, diskBudgetMib: 20_000 },
+  });
 
   const foreman = await world.startSession({ prompt: "plan the epic", tags: [] });
   const foremanTurn = host.takeOffer();
@@ -45,7 +48,10 @@ test("a turn that evicts the only idle box of a host whose disk budget is under 
 test("a turn that evicts the only idle box of a host still short of disk once the box is gone fails, since its box disk exceeds the whole budget", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "small", { usage: { ...DEFAULT_USAGE, diskBudgetMib: 20_000 } });
+  const host = await world.online(world.owner, "small", {
+    oversubscribed: true,
+    usage: { ...DEFAULT_USAGE, diskBudgetMib: 20_000 },
+  });
 
   const foreman = await world.startSession({ prompt: "plan the epic", tags: [] });
   const foremanTurn = host.takeOffer();

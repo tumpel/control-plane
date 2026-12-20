@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BoxMemoryLimit, CloseCode, HostFrameSchema, SnapshotSchema } from "@tumpel/schemas";
+import { HostFrameSchema } from "@tumpel/channel-schemas";
+import { BoxMemoryLimit, CloseCode, SnapshotSchema } from "@tumpel/schemas";
 import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
 import { flight } from "./harness/runtime.ts";
 import { failsSnapshot } from "./harness/snapshots.ts";
@@ -729,7 +730,7 @@ test("a socket opened before replayedThrough existed still gets the next frame l
   assert.equal(request?.type === "Frame" ? request.seq : null, sent + 1);
 });
 
-test("a Hello whose replay and tenant call both fail records one fault and leaves no rejection unhandled", async (t) => {
+test("a Welcome whose replay fails records one fault and leaves no rejection unhandled", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const unhandled: unknown[] = [];
@@ -742,14 +743,11 @@ test("a Hello whose replay and tenant call both fail records one fault and leave
   await world.startSession({ prompt: "wait unacknowledged", tags: [] });
   host.takeOffer();
   const replay = world.holdTenantCall("prepareOffer");
-  const hello = world.holdTenantCall("hostHello");
-  const lost = Promise.all([replay.reached, hello.reached]).then(async () => {
+  const lost = replay.reached.then(() => {
     replay.fail(new Error("the replay's tenant call was lost"));
-    await new Promise((resolve) => setImmediate(resolve));
-    hello.fail(new Error("the Hello's tenant call was lost"));
   });
 
-  const back = await world.reconnect(host);
+  const back = await world.reconnect(host, { helloReceived: host.carried().received - 1 });
   back.quiet();
   await lost;
   await world.settle();

@@ -114,7 +114,7 @@ test("a miss on a repository the token cannot read rewrites the session's absenc
     0,
   );
 
-  await host.completes(offer);
+  await host.finishes(offer);
   assert.equal((await world.turn(offer.turnId)).state, "Completed");
 });
 

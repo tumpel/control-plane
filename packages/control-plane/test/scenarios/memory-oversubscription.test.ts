@@ -19,7 +19,7 @@ const startOnHeldHost = async (t: TestContext) => {
   const world = await World.open();
   t.after(() => world.close());
   const usage = { ...DEFAULT_USAGE, memoryBudgetMib: 36130, memoryHeldMib: 34816, memoryAvailableMib: 34787 };
-  const host = await world.online(world.owner, "host-1", { usage });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true, usage });
   const listed = await world.fetch(world.owner, "GET", "/v1/personas");
   const [persona] = PersonaSchema.array().parse(await listed.json());
   assert.ok(persona);
@@ -281,11 +281,11 @@ test("a heartbeat and a later start's drain racing for one queued start waiting 
 test("a setup moved by a heartbeat while the old host's dispatch waits is offered only by its new host", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const usage = { ...DEFAULT_USAGE, memoryBudgetMib: 6000 };
+  const usage = { ...DEFAULT_USAGE, memoryBudgetMib: 6100 };
   const small = await world.online(world.owner, "small", { oversubscribed: true, usage });
   const busy = await world.online(world.owner, "busy", {
     oversubscribed: true,
-    usage: { ...usage, memoryHeldMib: 6000 },
+    usage: { ...usage, memoryHeldMib: usage.memoryBudgetMib },
   });
   for (const host of [small, busy]) {
     const zeroed = await world.fetch(
@@ -300,7 +300,7 @@ test("a setup moved by a heartbeat while the old host's dispatch waits is offere
   const onSmall = small.takeOffer();
   await small.claims(onSmall);
   await small.finishes(onSmall);
-  small.report({ memoryHeldMib: 2048 });
+  small.report({ memoryHeldMib: 4096 });
   await small.beats();
   await world.passes(1);
   busy.report({ memoryHeldMib: 0 });
@@ -309,7 +309,7 @@ test("a setup moved by a heartbeat while the old host's dispatch waits is offere
   const onBusy = busy.takeOffer();
   await busy.claims(onBusy);
   await busy.finishes(onBusy);
-  busy.report({ memoryHeldMib: 2048 });
+  busy.report({ memoryHeldMib: 4096 });
   await busy.beats();
   const created = await world.fetch(
     world.owner,
@@ -327,10 +327,10 @@ test("a setup moved by a heartbeat while the old host's dispatch waits is offere
 
   const entry = gateFirstHostEntry(t, world, /\.offerRoomedSetup \(/);
   const evicting = arrives(t, busy, "BoxTeardown");
-  const raised = patchRequest(world, small.hostId, 1);
+  const raised = patchRequest(world, small.hostId, 3);
   try {
     await entry.reached;
-    small.report({ memoryHeldMib: 2048 });
+    small.report({ memoryHeldMib: 4196 });
     await evicting;
   } finally {
     entry.open();

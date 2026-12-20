@@ -98,7 +98,7 @@ test("a Hello past verification when revoke starts finishes first, the frame que
   });
   const beats = t.mock.method(channel, "heartbeat");
 
-  const reconnecting = world.reconnect(host, { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const reconnecting = world.reconnect(host, { helloReceived: host.carried().received - 1 });
   let revoked: Promise<Response>;
   try {
     await within("the Hello to reach the host channel", entered.promise);

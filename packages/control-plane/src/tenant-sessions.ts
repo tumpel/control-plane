@@ -2569,8 +2569,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (code !== null) this.releaseRoom(hostId, code);
   }
 
-  private reportHost(hostId: string, report: HostReport): number {
-    return this.ctx.storage.sql.exec(
+  private reportHost(hostId: string, report: HostReport): void {
+    this.ctx.storage.sql.exec(
       `INSERT INTO host_reports (host_id, box_capacity, channel_protocol, memory_budget_mib, memory_held_mib,
         memory_available_mib, disk_budget_mib, disk_held_mib, load_average, heard_at, created_at, present, suspended_disk_mib)
       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, 1, ?11)
@@ -2601,10 +2601,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       report.usage.loadAverage,
       report.now,
       report.usage.suspendedDiskMib ?? 0,
-    ).rowsWritten;
+    );
   }
 
-  private reportDiskFree(hostId: string, diskFree: HostDiskFree, reportWritten: boolean): number {
+  private reportDiskFree(hostId: string, diskFree: HostDiskFree): number {
     const db = durableDb(this.ctx.storage, tenantSchema);
     const { hostDiskFree } = tenantSchema;
     if (diskFree.state === "NotReported") {
@@ -2621,9 +2621,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .onConflictDoUpdate({
         target: hostDiskFree.hostId,
         set: { diskAvailableMib, diskFloorMib },
-        setWhere: reportWritten
-          ? undefined
-          : or(ne(hostDiskFree.diskFloorMib, diskFloorMib), ne(hostDiskFree.diskAvailableMib, diskAvailableMib)),
+        setWhere: or(ne(hostDiskFree.diskFloorMib, diskFloorMib), ne(hostDiskFree.diskAvailableMib, diskAvailableMib)),
       })
       .returning({ hostId: hostDiskFree.hostId })
       .all().length;
@@ -2703,7 +2701,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const becamePresent = this.becamePresent(heard);
       if (becamePresent) this.appendEvent({ event: "HostOnline", hostId }, report.now);
       const before = becamePresent ? undefined : heard;
-      this.reportDiskFree(hostId, report.diskFree, this.reportHost(hostId, report) > 0);
+      this.reportHost(hostId, report);
+      this.reportDiskFree(hostId, report.diskFree);
       if (before !== undefined) this.headroomChanged(hostId, before);
       if (becamePresent) this.releaseRoom(hostId, "NoHostAvailable");
       clearSupersededFailure(this.ctx.storage, hostId);
@@ -2881,9 +2880,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         report.usage.suspendedDiskMib ?? 0,
       );
       const diskWritten =
-        before?.channel_protocol === report.channelProtocol
-          ? this.reportDiskFree(hostId, report.diskFree, rowsWritten > 0)
-          : 0;
+        before?.channel_protocol === report.channelProtocol ? this.reportDiskFree(hostId, report.diskFree) : 0;
       const written = rowsWritten + diskWritten > 0;
       if (before !== undefined && written) this.headroomChanged(hostId, before);
       const judged = this.judgeHeldTurns(hostId, [...heldTurnIds, ...this.dispatchingOffers], heldSessionIds);
