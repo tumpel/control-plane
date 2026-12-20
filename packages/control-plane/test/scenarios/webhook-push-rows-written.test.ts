@@ -144,17 +144,17 @@ test("a webhook endpoint that fails one delivery and takes the next, and a push 
   );
 
   assert.deepEqual(written, {
-    "create a webhook endpoint for two events": 0,
+    "create a webhook endpoint for two events": 6,
     "read the webhook endpoint and the list": 0,
-    "register the owner's device": 0,
-    "register the owner's device again unchanged": 0,
-    "register a device the push service retires": 0,
+    "register the owner's device": 10,
+    "register the owner's device again unchanged": 14,
+    "register a device the push service retires": 10,
     "list the owner's devices": 0,
-    "pause the subscription, push to both devices and fail the webhook delivery": 0,
-    "end the subscription, push to the owner and deliver both webhook events": 0,
-    "move the owner's device to another principal": 0,
-    "delete the retired device": 0,
-    "delete the webhook endpoint": 0,
+    "pause the subscription, push to both devices and fail the webhook delivery": 33,
+    "end the subscription, push to the owner and deliver both webhook events": 23,
+    "move the owner's device to another principal": 14,
+    "delete the retired device": 9,
+    "delete the webhook endpoint": 4,
     "mark the deleted webhook endpoint failing": 0,
   });
 });
