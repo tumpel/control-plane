@@ -2983,6 +2983,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     });
   }
 
+  private welcomeBeat(hostId: string): boolean {
+    return this.ctx.storage.sql.exec("DELETE FROM host_welcomes WHERE host_id = ?", hostId).rowsWritten > 0;
+  }
+
   private welcomeOrders(hostId: string, holds: BoxHold[]): Promise<BoxOrder[]> {
     const orders: (BoxOrder | Promise<BoxOrder>)[] = [];
     for (const { sessionId, boxId } of holds) {
