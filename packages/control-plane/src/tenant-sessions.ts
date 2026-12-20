@@ -4559,36 +4559,47 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return keys;
   }
 
-  private layerOffered(prebuildSessionId: string): { sessionId: string }[] {
-    const { prebuildSessions, prebuilds, sessions, turns } = tenantSchema;
+  private layerOffered(prebuildSessionId: string): { turnId: string }[] {
+    const { prebuildSessions, turnPrebuildLayers, turns } = tenantSchema;
     return durableDb(this.ctx.storage, tenantSchema)
-      .select({ sessionId: turns.sessionId })
+      .select({ turnId: turns.turnId })
       .from(prebuildSessions)
-      .innerJoin(prebuilds, eq(prebuilds.prebuildId, prebuildSessions.prebuildId))
-      .innerJoin(sessions, eq(sessions.repository, prebuilds.repository))
-      .innerJoin(turns, eq(turns.sessionId, sessions.sessionId))
-      .where(
-        and(
-          eq(prebuildSessions.sessionId, prebuildSessionId),
-          ne(sessions.sessionId, prebuildSessionId),
-          inArray(turns.state, IN_FLIGHT),
-        ),
-      )
+      .innerJoin(turnPrebuildLayers, eq(turnPrebuildLayers.prebuildId, prebuildSessions.prebuildId))
+      .innerJoin(turns, eq(turns.turnId, turnPrebuildLayers.turnId))
+      .where(and(eq(prebuildSessions.sessionId, prebuildSessionId), inArray(turns.state, IN_FLIGHT)))
       .limit(1)
       .all();
   }
 
-  private queueLegacyPacks(tenantId: string, removed: readonly string[], now: number): boolean {
-    if (!removed.some(legacySnapshot)) return false;
-    const { snapshotDeletions, snapshots } = tenantSchema;
+  private recordOfferedLayer(turnId: string, record: LayerRecord, offered: boolean, now: number): void {
+    const { turnPrebuildLayers } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
-    const held = db
+    if (!offered || record.layer !== "Prebuild") {
+      db.delete(turnPrebuildLayers).where(eq(turnPrebuildLayers.turnId, turnId)).run();
+      return;
+    }
+    db.insert(turnPrebuildLayers)
+      .values({ turnId, prebuildId: record.prebuildId, createdAt: now })
+      .onConflictDoUpdate({ target: turnPrebuildLayers.turnId, set: { prebuildId: record.prebuildId, createdAt: now } })
+      .run();
+  }
+
+  private legacySnapshotHeld(): boolean {
+    const { snapshots } = tenantSchema;
+    const held = durableDb(this.ctx.storage, tenantSchema)
       .select({ snapshotId: snapshots.snapshotId })
       .from(snapshots)
       .where(like(snapshots.storageKey, `%${LEGACY_SNAPSHOT_PATH}%`))
       .get();
-    if (held !== undefined) return false;
-    db.insert(snapshotDeletions)
+    return held !== undefined;
+  }
+
+  private queueLegacyPacks(tenantId: string, removed: readonly string[], now: number): boolean {
+    if (!removed.some(legacySnapshot)) return false;
+    if (this.legacySnapshotHeld()) return false;
+    const { snapshotDeletions } = tenantSchema;
+    durableDb(this.ctx.storage, tenantSchema)
+      .insert(snapshotDeletions)
       .values({ storageKey: packsPrefix(tenantId), attempts: 0, retryAt: now })
       .onConflictDoUpdate({ target: snapshotDeletions.storageKey, set: { attempts: 0, retryAt: now } })
       .run();
@@ -4596,6 +4607,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private async deletePacks(prefix: string): Promise<void> {
+    if (this.legacySnapshotHeld()) return;
     for (;;) {
       const listed = await this.env.STORE.list({ prefix });
       await this.deleteObjects(listed.objects.map(({ key }) => key));
@@ -5472,9 +5484,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     this.recordImage(turnId, guest.image, now);
     const layer = this.offeredLayer(session, prebuild !== null, guest.host, guest.release);
     if (stored.length === 0) this.recordLayer(session.session_id, layer.record, now);
+    const offeredLayers = this.boxUnborn(turn) ? layer.restored : [];
+    this.recordOfferedLayer(turnId, layer.record, offeredLayers.length > 0, now);
     const credentialSeconds = turnCredentialSeconds(settings);
     const snapshots = await this.downloads(stored, credentialSeconds, now);
-    const prebuildLayers = await this.layerDownloads(layer.restored, credentialSeconds, now);
+    const prebuildLayers = await this.layerDownloads(offeredLayers, credentialSeconds, now);
     const files =
       prebuild === null ? await this.personaFiles(tenantId, session.persona_id, credentialSeconds, now) : [];
     const inbox =

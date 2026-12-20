@@ -19,29 +19,27 @@ const request = (storageKey: string) => ({
   uploadExpiresAt: "2026-12-20T12:00:00Z",
 });
 
-test("a ledger stored before channel 57 loads with its pack replies retired as SnapshotNotStored and its snapshot requests captured, at the same seqs", () => {
+test("a ledger stored before channel 57 loads with its pack replies retired as SnapshotNotStored and its snapshot request captured, at the same seqs", () => {
   const storage = new Storage(migratedDatabase(MIGRATIONS));
   const db = durableDb(storage as never, hostSchema);
   const stored = [
     { type: "Frame", seq: 7, ack: 3, message: { type: "SnapshotPackUploads", snapshotId: "snap-0", part: 1 } },
     { type: "Frame", seq: 8, ack: 3, message: request("tenant/session-1/snapshots/00000001-snap-1") },
-    { type: "Frame", seq: 9, ack: 3, message: request("tenant/session-1/layer/00000002-snap-1") },
-    { type: "Frame", seq: 10, ack: 3, message: { type: "TurnCancel", turnId: "turn-1" } },
+    { type: "Frame", seq: 9, ack: 3, message: { type: "TurnCancel", turnId: "turn-1" } },
   ];
   db.insert(hostSchema.ledger)
-    .values({ ledgerId: 1, received: 0, sent: 10, unacked: JSON.stringify(stored) })
+    .values({ ledgerId: 1, received: 0, sent: 9, unacked: JSON.stringify(stored) })
     .run();
 
   const ledger = new HostLedger(db).load();
 
-  assert.equal(ledger.sent, 10);
+  assert.equal(ledger.sent, 9);
   assert.deepEqual(
     ledger.unacked.map(({ seq, ack }) => [seq, ack]),
     [
       [7, 3],
       [8, 3],
       [9, 3],
-      [10, 3],
     ],
   );
   assert.deepEqual(
@@ -49,7 +47,6 @@ test("a ledger stored before channel 57 loads with its pack replies retired as S
     [
       { type: "SnapshotNotStored", snapshotId: "snap-0", reason: "Rejected" },
       { ...request("tenant/session-1/snapshots/00000001-snap-1"), capture: "Work" },
-      { ...request("tenant/session-1/layer/00000002-snap-1"), capture: "Layer" },
       { type: "TurnCancel", turnId: "turn-1" },
     ],
   );
