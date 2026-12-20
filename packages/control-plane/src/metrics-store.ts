@@ -1,16 +1,14 @@
 import type { MetricBatchSchema } from "@tumpel/schemas";
-import { count, eq, ne, or, sql } from "drizzle-orm";
 import type { z } from "zod";
-import type { DurableDb } from "./db/client.ts";
-import * as metricsSchema from "./db/metrics-schema.ts";
-import { inJsonList } from "./db/values.ts";
 import type { MetricPoint } from "./metrics-sink.ts";
 
 export type MetricBatch = z.infer<typeof MetricBatchSchema>;
 
-export type MetricsDb = DurableDb<typeof metricsSchema>;
+export type SqlValue = string | number | null;
 
-const instrumentTable = metricsSchema.metric;
+export interface MetricsSql {
+  exec<T extends Record<string, SqlValue>>(query: string, ...bindings: SqlValue[]): { toArray(): T[] };
+}
 
 export interface MetricsLimits {
   dimensionsPerPoint: number;
@@ -97,32 +95,35 @@ export const metricBatches = (batch: MetricBatch, limits: MetricsLimits): Metric
 const BUILT_IN_PREFIX = "arbiter.";
 
 export const declareInstruments = (
-  db: MetricsDb,
+  sql: MetricsSql,
   instruments: MetricBatch["instruments"],
   now: number,
   limits: MetricsLimits,
 ): void => {
   for (const { metric, unit, kind, description } of instruments) {
-    const known = db
-      .select({ metric: instrumentTable.metric })
-      .from(instrumentTable)
-      .where(eq(instrumentTable.metric, metric))
-      .all();
-    if (known.length > 0) continue;
-    const declared = db
-      .select({ count: count() })
-      .from(instrumentTable)
-      .where(ne(sql`substr(${instrumentTable.metric}, 1, ${BUILT_IN_PREFIX.length})`, BUILT_IN_PREFIX))
-      .get();
+    if (sql.exec<{ metric: string }>("SELECT metric FROM metric WHERE metric = ?", metric).toArray().length > 0)
+      continue;
+    const [declared] = sql
+      .exec<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM metric WHERE substr(metric, 1, ?) <> ?",
+        BUILT_IN_PREFIX.length,
+        BUILT_IN_PREFIX,
+      )
+      .toArray();
     if ((declared?.count ?? 0) >= limits.instrumentsPerTenant) {
       throw new Error(
         `metric ${metric} would pass the limit of ${limits.instrumentsPerTenant} metrics per tenant; send points only for the metrics the host already declared`,
       );
     }
-    db.insert(instrumentTable)
-      .values({ metric, unit, kind, description, createdAt: now, updatedAt: now })
-      .onConflictDoNothing({ target: instrumentTable.metric })
-      .run();
+    sql.exec(
+      "INSERT INTO metric (metric, unit, kind, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (metric) DO NOTHING",
+      metric,
+      unit,
+      kind,
+      description,
+      now,
+      now,
+    );
   }
 };
 
@@ -135,26 +136,18 @@ export const builtInRefusal = (batch: MetricBatch): string | null => {
     : `metric ${reserved} is reserved for the control plane's own ${BUILT_IN_PREFIX}* points; give the host's metric another name`;
 };
 
-export const reserveInstruments = (db: MetricsDb, instruments: MetricBatch["instruments"], now: number): void => {
+export const reserveInstruments = (sql: MetricsSql, instruments: MetricBatch["instruments"], now: number): void => {
   for (const { metric, unit, kind, description } of instruments) {
     if (!isBuiltIn(metric)) throw new Error(`metric ${metric} is not a built-in ${BUILT_IN_PREFIX}* metric`);
-    db.insert(instrumentTable)
-      .values({ metric, unit, kind, description, createdAt: now, updatedAt: now })
-      .onConflictDoUpdate({
-        target: instrumentTable.metric,
-        set: {
-          unit: sql`excluded.unit`,
-          kind: sql`excluded.kind`,
-          description: sql`excluded.description`,
-          updatedAt: sql`excluded.updated_at`,
-        },
-        setWhere: or(
-          ne(instrumentTable.unit, sql`excluded.unit`),
-          ne(instrumentTable.kind, sql`excluded.kind`),
-          ne(instrumentTable.description, sql`excluded.description`),
-        ),
-      })
-      .run();
+    sql.exec(
+      "INSERT INTO metric (metric, unit, kind, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (metric) DO UPDATE SET unit = excluded.unit, kind = excluded.kind, description = excluded.description, updated_at = excluded.updated_at WHERE metric.unit <> excluded.unit OR metric.kind <> excluded.kind OR metric.description <> excluded.description",
+      metric,
+      unit,
+      kind,
+      description,
+      now,
+      now,
+    );
   }
 };
 
@@ -176,12 +169,13 @@ export const kindRefusal = (batch: MetricBatch, kindOf: (metric: string) => stri
   return null;
 };
 
-export const declaredKinds = (db: MetricsDb, metrics: string[]): { metric: string; kind: string }[] =>
-  db
-    .select({ metric: instrumentTable.metric, kind: instrumentTable.kind })
-    .from(instrumentTable)
-    .where(inJsonList(instrumentTable.metric, metrics))
-    .all();
+export const declaredKinds = (sql: MetricsSql, metrics: string[]): { metric: string; kind: string }[] =>
+  sql
+    .exec<{ metric: string; kind: string }>(
+      "SELECT metric, kind FROM metric WHERE metric IN (SELECT value FROM json_each(?))",
+      JSON.stringify(metrics),
+    )
+    .toArray();
 
 export const metricsOf = (batch: MetricBatch): string[] => [
   ...new Set([...batch.instruments, ...batch.samples, ...batch.turns].map(({ metric }) => metric)),

@@ -2,8 +2,6 @@ import { DurableObject } from "cloudflare:workers";
 import { MetricBatchSchema } from "@tumpel/schemas";
 import metrics0001 from "../migrations/metrics/0001_metrics.sql";
 import metrics0002 from "../migrations/metrics/0002_metrics_in_analytics_engine.sql";
-import { durableDb } from "./db/client.ts";
-import * as metricsSchema from "./db/metrics-schema.ts";
 import { migrateDurableObject } from "./durable-migrate";
 import type { Outcome } from "./hosts";
 import type { Env } from "./index";
@@ -69,10 +67,10 @@ export class TenantMetrics extends DurableObject<Env> {
     }
     const reserved = builtInRefusal(parsed.data);
     if (reserved !== null) throw new Error(reserved);
-    const db = durableDb(this.ctx.storage, metricsSchema);
+    const sql = this.ctx.storage.sql;
     const kinds = this.ctx.storage.transactionSync(() => {
-      declareInstruments(db, parsed.data.instruments, Date.now(), METRICS_LIMITS);
-      const declared = declaredKinds(db, metricsOf(parsed.data));
+      declareInstruments(sql, parsed.data.instruments, Date.now(), METRICS_LIMITS);
+      const declared = declaredKinds(sql, metricsOf(parsed.data));
       const refusal = kindRefusal(parsed.data, (metric) => declared.find((each) => each.metric === metric)?.kind);
       if (refusal !== null) throw new Error(refusal);
       return declared;
@@ -89,7 +87,7 @@ export class TenantMetrics extends DurableObject<Env> {
     const foreign = metricsOf(parsed).find((metric) => !isBuiltIn(metric));
     if (foreign !== undefined) throw new Error(`recordBuiltIn takes only built-in metrics, and got ${foreign}`);
     if (parsed.turns.length > 0) throw new Error("built-in metrics are Sample points, and the batch holds turn points");
-    reserveInstruments(durableDb(this.ctx.storage, metricsSchema), parsed.instruments, Date.now());
+    reserveInstruments(this.ctx.storage.sql, parsed.instruments, Date.now());
     const sink = metricSink(this.env);
     for (const point of metricPointsOf(this.table().tenantId, parsed)) {
       sink.write(point);
@@ -99,7 +97,7 @@ export class TenantMetrics extends DurableObject<Env> {
   async catalog(query: MetricWindow): Promise<Outcome<MetricCatalog>> {
     const planned = planCatalog(this.table(), query, METRICS_LIMITS);
     if (!planned.ok) return planned;
-    const instruments = instrumentsOf(durableDb(this.ctx.storage, metricsSchema));
+    const instruments = instrumentsOf(this.ctx.storage.sql);
     if (instruments.length === 0) return readCatalog(instruments, [], query, METRICS_LIMITS);
     const rows = await queryAnalytics(this.env, planned.value.sql);
     if (!rows.ok) return rows;
@@ -110,7 +108,7 @@ export class TenantMetrics extends DurableObject<Env> {
     const instrument =
       metric === CHANGE_MERGED_METRIC
         ? { ok: true as const, value: CHANGE_MERGED_INSTRUMENT }
-        : instrumentOrRefusal(metric, instrumentOf(durableDb(this.ctx.storage, metricsSchema), metric));
+        : instrumentOrRefusal(metric, instrumentOf(this.ctx.storage.sql, metric));
     if (!instrument.ok) return instrument;
     const planned = planSeriesQuery(this.table(), metric, query, Date.now(), METRICS_LIMITS);
     if (!planned.ok) return planned;
@@ -120,7 +118,7 @@ export class TenantMetrics extends DurableObject<Env> {
   }
 
   async turns(metric: string, query: MetricTurnQuery): Promise<Outcome<MetricTurnPage>> {
-    const instrument = instrumentOrRefusal(metric, instrumentOf(durableDb(this.ctx.storage, metricsSchema), metric));
+    const instrument = instrumentOrRefusal(metric, instrumentOf(this.ctx.storage.sql, metric));
     if (!instrument.ok) return instrument;
     const planned = planTurnQuery(this.table(), metric, query);
     if (!planned.ok) return planned;
