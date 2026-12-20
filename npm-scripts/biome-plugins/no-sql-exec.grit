@@ -1,20 +1,31 @@
 language js(typescript)
 
 pattern storageSql() {
-  or { `storage.sql`, `$_.storage.sql` }
+  or {
+    `storage.sql`,
+    `$_.storage.sql`
+  }
 }
 
 or {
   storageSql(),
   `sql.raw`,
   `$receiver.exec` where {
-    $receiver <: or { `sql`, `$_.sql` },
+    $receiver <: or {
+      `sql`,
+      `$_.sql`
+    },
     not $receiver <: storageSql()
   },
   `$callee($query, $...)` where {
     $callee <: or {
       `$_.prepare`,
-      `$receiver.exec` where { not $receiver <: or { `sql`, `$_.sql` } }
+      `$receiver.exec` where {
+        not $receiver <: or {
+          `sql`,
+          `$_.sql`
+        }
+      }
     },
     $query <: or {
       JsStringLiteralExpression(),
