@@ -21,12 +21,14 @@ Object.defineProperty(crypto.subtle, "timingSafeEqual", {
 
 class Cursor {
   private readonly rows: Row[];
+  private readonly values: unknown[][];
   readonly rowsWritten: number;
   readonly changed: number;
   readonly rowsReadUnmeasured = 0;
 
-  constructor(rows: Row[], rowsWritten: number, changed: number) {
-    this.rows = rows;
+  constructor(names: string[], values: unknown[][], rowsWritten: number, changed: number) {
+    this.values = values;
+    this.rows = values.map((row) => Object.fromEntries(names.map((name, index) => [name, row[index]])));
     this.rowsWritten = rowsWritten;
     this.changed = changed;
   }
@@ -46,8 +48,7 @@ class Cursor {
   }
 
   raw(): { toArray(): unknown[][] } {
-    const values = this.rows.map((row) => Object.values(row));
-    return { toArray: () => values };
+    return { toArray: () => this.values };
   }
 
   next(): IteratorResult<Row> {
@@ -89,24 +90,26 @@ export class SqlStorage {
 
   exec(query: string, ...params: unknown[]): Cursor {
     const several = params.length === 0 && statements(query) > 1;
-    const { rows, written, changed } = this.measure(query, several, () => {
-      if (several) {
-        this.db.exec(query);
-        return [];
-      }
-      return this.statement(query).all(...params.map(bindable));
-    });
-    return new Cursor(rows, written, changed);
+    if (several) {
+      const { written, changed } = this.measure(query, true, () => this.db.exec(query));
+      return new Cursor([], [], written, changed);
+    }
+    const statement = this.statement(query);
+    const { rows, written, changed } = this.measure(query, false, () => this.arrays(statement, params));
+    return new Cursor(
+      statement.columns().map(({ name }) => name),
+      rows,
+      written,
+      changed,
+    );
   }
 
   raw(query: string, ...params: unknown[]): unknown[][] {
-    const statement = this.statement(query);
-    statement.setReturnArrays(true);
-    try {
-      return this.measure(query, false, () => statement.all(...params.map(bindable)) as unknown as unknown[][]).rows;
-    } finally {
-      statement.setReturnArrays(false);
-    }
+    return this.measure(query, false, () => this.arrays(this.statement(query), params)).rows;
+  }
+
+  private arrays(statement: StatementSync, params: unknown[]): unknown[][] {
+    return statement.all(...params.map(bindable)) as unknown as unknown[][];
   }
 
   private measure<Rows>(
@@ -126,6 +129,7 @@ export class SqlStorage {
     const known = this.prepared.get(query);
     if (known !== undefined) return known;
     const statement = this.db.prepare(query);
+    statement.setReturnArrays(true);
     this.prepared.set(query, statement);
     return statement;
   }
