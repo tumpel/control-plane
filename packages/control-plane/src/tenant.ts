@@ -566,7 +566,7 @@ export class Tenant extends TenantArbiters {
           `UsageLimitReached: tenant ${this.tenantName()} on the ${signal.tier} tier spent its limit of ${signal.limit} ${signal.measure} per ${signal.window.toLowerCase()}; it is refused until ${signal.resetsAt}`,
         );
       }
-      appendEvent(this.ctx.storage.sql, signal, now);
+      appendEvent(this.ctx.storage, signal, now);
       this.eventsAppended = true;
     }
     const saved = meter.saveDue(now);
@@ -770,7 +770,7 @@ export class Tenant extends TenantArbiters {
     this.ctx.waitUntil(this.env.EVENTS.getByName(this.tenantName()).wake());
   }
 
-  private readonly readEvents = (input: ListEventsInput): Listed => listEvents(this.ctx.storage.sql, input);
+  private readonly readEvents = (input: ListEventsInput): Listed => listEvents(this.ctx.storage, input);
 
   private wakeWebhooks(): void {
     const tenantId = this.tenantName();
@@ -1034,7 +1034,7 @@ export class Tenant extends TenantArbiters {
     getTurn: async ({ tenantId, turnId }) => ({ turn: await this.readTurn(tenantId, turnId) }),
     listEvents: (input) => ({ listed: this.readEvents(input) }),
     followEvents: ({ afterEventId }) => {
-      const cursor = eventCursor(this.ctx.storage.sql, afterEventId);
+      const cursor = eventCursor(this.ctx.storage, afterEventId);
       if (cursor.kind === "CursorExpired") return cursor;
       return { kind: "Followed", lastEventId: afterEventId ?? cursor.lastEventId };
     },
