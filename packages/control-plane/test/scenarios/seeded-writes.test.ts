@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { type TestContext, test } from "node:test";
 import {
+  ArbiterSchema,
+  ClaudeSetupSchema,
   ConnectorSchema,
   CrewSchema,
+  DeviceAuthorizationSchema,
   DeviceSchema,
   EnrolmentTokenSchema,
   HarnessPinSchema,
@@ -11,15 +15,22 @@ import {
   InvitationSchema,
   MintedEnrolmentTokenSchema,
   OAuthGrantSchema,
+  PersonaFileUploadSchema,
   PersonaSchema,
   PrincipalSchema,
+  PushSubscriptionSchema,
   RulingSchema,
   SecretSetSchema,
   SessionSchema,
+  StartedSessionSchema,
+  SteerSchema,
   SubscriptionSchema,
   TenantLimitsSchema,
   TriggerSchema,
+  TriggerTestResultSchema,
+  TurnSchema,
   WebhookEndpointSchema,
+  WhoamiSchema,
 } from "@tumpel/schemas";
 import { CLAUDE_CODE_VERSION } from "../../src/harness-catalog.ts";
 import { World } from "./harness/world.ts";
@@ -421,4 +432,258 @@ test("StaticConnectors_create and StaticConnectors_setToken connect a new connec
     ConnectorSchema.parse(await send(world, "GET", `/v1/connectors/${created.connectorId}`)).status.state,
     "Connected",
   );
+});
+
+const live = async (t: TestContext) => {
+  const world = await seeded(t);
+  await world.holdsAgentCredentials();
+  const host = await world.hostOnline("seeded-live");
+  const [personaId = ""] = world.known.personaIds;
+  await send(world, "PATCH", `/v1/personas/${personaId}`, { tumpelMcp: true });
+  const started = StartedSessionSchema.parse(
+    await send(world, "POST", "/v1/sessions", {
+      personaId,
+      repository: "https://github.com/acme/app",
+      model: "opus",
+      prompt: "fix the build",
+    }),
+  );
+  return { world, host, started };
+};
+
+test("Sessions_start starts a session next to the seeded ones and offers its turn to the host", async (t) => {
+  const { world, host, started } = await live(t);
+  assert.equal(host.takeOffer().turnId, started.turn.turnId);
+  const read = SessionSchema.parse(await send(world, "GET", `/v1/sessions/${started.session.sessionId}`));
+  assert.equal(read.lastTurnId, started.turn.turnId);
+});
+
+test("Turns_steer steers a running turn on the seeded world", async (t) => {
+  const { world, host, started } = await live(t);
+  await host.claims(host.takeOffer());
+  const path = `/v1/turns/${started.turn.turnId}/steers`;
+  const steer = SteerSchema.parse(await send(world, "POST", path, { prompt: "run the tests first" }));
+  assert.equal(steer.state, "Pending");
+  const steers = SteerSchema.array().parse(await send(world, "GET", path));
+  assert.deepEqual(
+    steers.map(({ steerId }) => steerId),
+    [steer.steerId],
+  );
+});
+
+test("Turns_cancel cancels an offered turn on the seeded world", async (t) => {
+  const { world, started } = await live(t);
+  const path = `/v1/turns/${started.turn.turnId}`;
+  assert.equal(TurnSchema.parse(await send(world, "POST", `${path}/cancel`)).state, "Failed");
+  const read = TurnSchema.parse(await send(world, "GET", path));
+  assert.equal(read.state === "Failed" && read.reason, "Cancelled");
+});
+
+test("Turns_send sends the next turn of a seeded-world session", async (t) => {
+  const { world, started } = await live(t);
+  const path = `/v1/sessions/${started.session.sessionId}`;
+  await send(world, "POST", `/v1/turns/${started.turn.turnId}/cancel`);
+  const sent = TurnSchema.parse(await send(world, "POST", `${path}/turns`, { prompt: "try again" }));
+  const turns = TurnSchema.array().parse(await send(world, "GET", `${path}/turns`));
+  assert.ok(turns.some(({ turnId, prompt }) => turnId === sent.turnId && prompt === "try again"));
+});
+
+test("Sessions_stop stops an idle seeded-world session", async (t) => {
+  const { world, started } = await live(t);
+  const path = `/v1/sessions/${started.session.sessionId}`;
+  await send(world, "POST", `/v1/turns/${started.turn.turnId}/cancel`);
+  const stopped = SessionSchema.parse(await send(world, "POST", `${path}/stop`));
+  assert.ok(["Stopping", "Stopped"].includes(stopped.state), stopped.state);
+  assert.equal(SessionSchema.parse(await send(world, "GET", path)).state, stopped.state);
+});
+
+test("Subscriptions_create subscribes a seeded-world session to its crew's events", async (t) => {
+  const { world, started } = await live(t);
+  const created = SubscriptionSchema.parse(
+    await send(world, "POST", "/v1/subscriptions", {
+      sessionId: started.session.sessionId,
+      prompt: "hand out the next step",
+      goal: "the epic is merged",
+      events: ["TurnFailed"],
+      crewTags: ["crew:seeded"],
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+    }),
+  );
+  const read = SubscriptionSchema.parse(await send(world, "GET", `/v1/subscriptions/${created.subscriptionId}`));
+  assert.deepEqual(read.crewTags, ["crew:seeded"]);
+});
+
+test("ClaudeSetups_start starts a Claude setup for a seeded secret set", async (t) => {
+  const { world } = await live(t);
+  const secretSetId = world.known.secretSetIds[3];
+  const started = ClaudeSetupSchema.parse(await send(world, "POST", "/v1/claude-setups", { secretSetId }));
+  assert.equal(started.secretSetId, secretSetId);
+  const read = ClaudeSetupSchema.parse(await send(world, "GET", `/v1/claude-setups/${started.claudeSetupId}`));
+  assert.equal(read.status.state, started.status.state);
+});
+
+test("Personas_update replaces a persona written at an older migration step", async (t) => {
+  const world = await seeded(t);
+  const path = `/v1/personas/${world.known.personaIds[0]}`;
+  const persona = PersonaSchema.parse(await send(world, "GET", path));
+  const { secretSetIds, connectorIds, boxMemoryMib, boxDiskMib, boxRetention, tumpelMcp } = persona;
+  const body = {
+    name: "Builder renamed",
+    secretSetIds,
+    connectorIds,
+    boxMemoryMib,
+    boxDiskMib,
+    boxRetention,
+    tumpelMcp,
+    files: [],
+  };
+  assert.equal(PersonaSchema.parse(await send(world, "PUT", path, body)).name, "Builder renamed");
+  assert.equal(PersonaSchema.parse(await send(world, "GET", path)).name, "Builder renamed");
+});
+
+test("Personas_patchFile and Personas_uploadFile add files to a seeded persona", async (t) => {
+  const world = await seeded(t);
+  const path = `/v1/personas/${world.known.personaIds[0]}`;
+  const content = Buffer.from("Review carefully.\n").toString("base64");
+  const patched = PersonaSchema.parse(
+    await send(world, "POST", `${path}/file-patches`, {
+      kind: "Put",
+      file: { source: "Inline", path: ".claude/CLAUDE.md", content },
+    }),
+  );
+  assert.deepEqual(
+    patched.files.map((file) => file.path),
+    [".claude/CLAUDE.md"],
+  );
+  const read = PersonaSchema.parse(await send(world, "GET", path));
+  assert.deepEqual(
+    read.files.map((file) => file.path),
+    [".claude/CLAUDE.md"],
+  );
+  const upload = PersonaFileUploadSchema.parse(
+    await send(world, "POST", "/v1/personas/file-uploads", { digest: "a".repeat(64), sizeBytes: 100_000 }),
+  );
+  assert.equal(upload.digest, "a".repeat(64));
+});
+
+test("SecretSets_update and SecretSets_patch change a seeded secret set", async (t) => {
+  const world = await seeded(t);
+  const path = `/v1/secret-sets/${world.known.secretSetIds[2]}`;
+  const names = (set: unknown): string[] => SecretSetSchema.parse(set).keys.map(({ name }) => name);
+  const replaced = await send(world, "PUT", path, {
+    name: "set-2-renamed",
+    secrets: [{ kind: "Variable", name: "FIRST", value: "one" }],
+  });
+  assert.deepEqual(names(replaced), ["FIRST"]);
+  const patched = await send(world, "PATCH", path, { secrets: [{ kind: "Variable", name: "SECOND", value: "two" }] });
+  assert.deepEqual(names(patched).sort(), ["FIRST", "SECOND"]);
+  const read = SecretSetSchema.parse(await send(world, "GET", path));
+  assert.equal(read.name, "set-2-renamed");
+  assert.deepEqual(names(read).sort(), ["FIRST", "SECOND"]);
+});
+
+test("Arbiters_create, Arbiters_update and Arbiters_delete change the seeded arbiters", async (t) => {
+  const world = await seeded(t);
+  const secretSetId = world.known.secretSetIds[3];
+  const judge = (name: string) => ({ name, provider: "OpenRouter", model: "typesafe/jev-1.14", secretSetId });
+  const created = ArbiterSchema.parse(await send(world, "POST", "/v1/arbiters", judge("judge-new")));
+  const path = `/v1/arbiters/${created.arbiterId}`;
+  assert.equal(ArbiterSchema.parse(await send(world, "PUT", path, judge("judge-renamed"))).name, "judge-renamed");
+  assert.equal(ArbiterSchema.parse(await send(world, "GET", path)).name, "judge-renamed");
+  await send(world, "DELETE", path);
+  await missing(world, path);
+});
+
+test("PushSubscriptions_create and PushSubscriptions_delete change the seeded push subscriptions", async (t) => {
+  const world = await seeded(t);
+  const { publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const jwk = publicKey.export({ format: "jwk" });
+  const p256dh = Buffer.concat([
+    Buffer.from([4]),
+    Buffer.from(jwk.x ?? "", "base64url"),
+    Buffer.from(jwk.y ?? "", "base64url"),
+  ]).toString("base64url");
+  const created = PushSubscriptionSchema.parse(
+    await send(world, "POST", "/v1/push-subscriptions", {
+      endpoint: "https://push.scenario.test/send/new-device",
+      events: ["TurnFailed"],
+      keys: { p256dh, auth: randomBytes(16).toString("base64url") },
+    }),
+  );
+  const ids = async (): Promise<string[]> =>
+    PushSubscriptionSchema.array()
+      .parse(await send(world, "GET", "/v1/push-subscriptions"))
+      .map(({ pushSubscriptionId }) => pushSubscriptionId);
+  assert.ok((await ids()).includes(created.pushSubscriptionId));
+  await send(world, "DELETE", `/v1/push-subscriptions/${created.pushSubscriptionId}`);
+  assert.equal((await ids()).includes(created.pushSubscriptionId), false);
+});
+
+test("Triggers_test matches a draft GitHub trigger against a payload on the seeded world", async (t) => {
+  const world = await seeded(t);
+  const result = TriggerTestResultSchema.parse(
+    await send(world, "POST", "/v1/triggers/test", {
+      kind: "Draft",
+      trigger: {
+        name: "draft",
+        source: { kind: "GitHub", event: "push", conditions: [{ field: "ref", values: ["refs/heads/main"] }] },
+        personaId: world.known.personaIds[0],
+        model: "opus",
+        prompt: "Look at {{repository.full_name}}",
+      },
+      payload: { ref: "refs/heads/main", repository: { full_name: "acme/app" } },
+    }),
+  );
+  assert.equal(result.matched, true);
+  assert.equal(result.prompt, "Look at acme/app");
+});
+
+test("Hosts_enrol enrols a host next to the seeded ones", async (t) => {
+  const world = await seeded(t);
+  const { hostId } = await world.enrol(world.owner, "enrolled-new");
+  const hosts = HostSchema.array().parse(await send(world, "GET", "/v1/hosts"));
+  assert.equal(hosts.length, world.known.hostIds.length + 1);
+  assert.ok(hosts.some((host) => host.hostId === hostId));
+});
+
+test("Tenants_signUp and the device flow sign a new person up on the seeded world", async (t) => {
+  const world = await seeded(t);
+  const { tenantId, token } = await world.signUp("Acme new", "founder@acme.test");
+  const whoami = WhoamiSchema.parse(await send(world, "GET", "/v1/whoami"));
+  assert.equal(whoami.tenant.tenantId, world.known.tenantId);
+  const theirs = await world.fetch({ tenantId, token }, "GET", "/v1/whoami");
+  assert.equal(WhoamiSchema.parse(await theirs.json()).tenant.tenantId, tenantId);
+});
+
+test("DeviceFlow_deny denies a device code on the seeded world", async (t) => {
+  const world = await seeded(t);
+  const started = DeviceAuthorizationSchema.parse(
+    await (await world.postJson("/v1/device/code", { device_name: "unwanted" })).json(),
+  );
+  const denied = await world.postJson(
+    "/v1/device/deny",
+    { userCode: started.user_code },
+    world.browser(`${world.known.principalId}@scenario.test`),
+  );
+  assert.equal(denied.status, 204, await denied.text());
+  await world.passes(started.interval * 1000);
+  const polled = await world.postJson("/v1/device/token", {
+    grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+    device_code: started.device_code,
+  });
+  assert.equal(polled.status, 400);
+  assert.equal((await polled.json()).error, "invalid_grant");
+});
+
+test("Invitations_accept adds an invited person to the seeded members", async (t) => {
+  const world = await seeded(t);
+  const created = InvitationCreatedSchema.parse(
+    await send(world, "POST", "/v1/invitations", { email: "newbie@acme.test", role: "Member" }),
+  );
+  const token = new URL(created.acceptUrl).searchParams.get("token");
+  const accepted = await world.postJson("/v1/invitations/accept", { token }, world.browser("newbie@acme.test"));
+  assert.equal(accepted.status, 200, await accepted.clone().text());
+  assert.equal(WhoamiSchema.parse(await accepted.json()).principal.role, "Member");
+  const members = PrincipalSchema.array().parse(await send(world, "GET", "/v1/members"));
+  assert.ok(members.some(({ email }) => email === "newbie@acme.test"));
 });
