@@ -214,7 +214,9 @@ const stampedOf = [
 
 const identityOf = `format('${slotBlobs.map(() => "{}").join("")}', ${slotBlobs.map(retainedSlotOf).join(", ")})`;
 
-const DEDUP_KEYS = ["blob1", "double2", "blob3", "blob4", "double1", "double3", "double4", identityOf];
+const IDENTITY = "identity";
+
+const DEDUP_KEYS = ["blob1", "double2", "blob3", "blob4", "double1", "double3", "double4", IDENTITY];
 
 const dedupedFrom = (
   table: AnalyticsTable,
@@ -226,7 +228,7 @@ const dedupedFrom = (
 ): string => {
   const where = whereOf(table, metric, from, to, filter, turns);
   const dataset = sqlName(table.dataset);
-  const stampedColumns = `if(blob3 = '', sum(_sample_interval), argMax(_sample_interval, ${stampedOf})) AS ${STAMPED_INTERVAL}, argMax(blob2, ${stampedOf}) AS ${stamped("blob2")}, ${slotBlobs
+  const stampedColumns = `${identityOf} AS ${IDENTITY}, if(blob3 = '', sum(_sample_interval), argMax(_sample_interval, ${stampedOf})) AS ${STAMPED_INTERVAL}, argMax(blob2, ${stampedOf}) AS ${stamped("blob2")}, ${slotBlobs
     .map((blob) => `argMax(${blob}, ${stampedOf}) AS ${stamped(blob)}`)
     .join(", ")}`;
   return `(${[

@@ -340,3 +340,22 @@ test("no metrics query aliases an expression under a dataset column's name", () 
     assert.deepEqual(sql.match(/\bAS (timestamp|index1|_sample_interval|blob\d+|double\d+)\b/g), null);
   }
 });
+
+test("every metrics query groups by column names only, as the Analytics Engine SQL API demands", () => {
+  const window = { from: iso(T0), to: iso(T0 + HOUR) };
+  const queries = [
+    value(planCatalog(TABLE, window, METRICS_LIMITS)).sql,
+    value(
+      planSeriesQuery(TABLE, "turn.cost", { ...window, bucket: "Hour", groupBy: ["personaId"] }, T0, METRICS_LIMITS),
+    ).sql,
+    value(planTurnQuery(TABLE, "turn.cost", window)).sql,
+  ];
+  for (const sql of queries) {
+    for (const [, keys] of sql.matchAll(/GROUP BY (.+?)(?= ORDER BY|\)|$)/g)) {
+      assert.deepEqual(
+        keys.split(", ").filter((key) => !/^\w+$/.test(key)),
+        [],
+      );
+    }
+  }
+});
