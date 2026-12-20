@@ -3749,7 +3749,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .where(
         and(
           inArray(sessions.state, ["Starting", "Running", "Idle", "Stopping"]),
-          sessionId === null ? undefined : ne(sessions.sessionId, sessionId),
+          query`${sessions.sessionId} is not ${sessionId}`,
           hostId === null ? undefined : eq(sessions.hostId, hostId),
         ),
       )
