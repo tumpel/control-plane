@@ -20,7 +20,6 @@ import { TenantTriggers } from "./tenant-triggers.ts";
 export type PushSubscription = z.infer<typeof PushSubscriptionSchema>;
 type PushSubscriptionCreate = z.infer<typeof CreatePushSubscriptionInputSchema>["subscription"];
 
-
 type PushWakeRow = {
   eventId: number;
   pushSubscriptionId: string;
