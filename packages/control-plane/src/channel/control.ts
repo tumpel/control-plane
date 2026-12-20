@@ -435,10 +435,7 @@ export const welcome = async (
   });
   await replayUnacked(context, backlog, connection, queued).catch((error: unknown) => {
     if (replaying.get(context.ledger) === queued) replaying.delete(context.ledger);
-    context.port.close(
-      CloseCode.StoreFailed,
-      `the control plane failed to resend the unacknowledged frames: ${error instanceof Error ? error.message : String(error)}; reconnect to receive them`,
-    );
+    context.port.close(CloseCode.ProtocolError, "the control plane failed to resend unacknowledged frames; reconnect");
     throw error;
   });
 };
