@@ -488,7 +488,7 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
         and(
           eq(claudeSetups.hostId, hostId),
           inArray(claudeSetups.state, ["AwaitingCode", "Minting"]),
-          notInArray(claudeSetups.claudeSetupId, held),
+          notInArray(claudeSetups.claudeSetupId, [...held]),
         ),
       )
       .all();
