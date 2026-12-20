@@ -23,6 +23,7 @@ The control plane is generic. Code never branches on a connector, a provider or 
 - `npm install` installs dependencies.
 - `npm run check` runs every check. `npm run fix` formats.
 - `npm test` runs the TypeScript tests.
+- When you upgrade the protocol or any internal dependency, upgrade the single existing dependency and fix all the code and tests it breaks in the same pull request.
 
 ## Releases
 
