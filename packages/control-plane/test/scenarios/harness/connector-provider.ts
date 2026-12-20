@@ -27,7 +27,9 @@ o6KV/mhWBB+9hm+kGYZ/Xa3q8IcwCgYIKoZIzj0EAwIDRwAwRAIgRwI4jNp+rcpZ
 -----END CERTIFICATE-----`;
 
 export const providerLookup: LookupFunction = (hostname, options, callback) => {
-  if (hostname !== PROVIDER_HOST) {
+  if (hostname !== PROVIDER_HOST && hostname.endsWith(".test")) {
+    callback(Object.assign(new Error(`getaddrinfo ENOTFOUND ${hostname}`), { code: "ENOTFOUND" }), []);
+  } else if (hostname !== PROVIDER_HOST) {
     lookup(hostname, options, callback);
   } else if (options.all === true) {
     callback(null, [{ address: "127.0.0.1", family: 4 }]);

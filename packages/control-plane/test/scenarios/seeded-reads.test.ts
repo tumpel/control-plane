@@ -10,7 +10,7 @@ import {
   TenantMetricCatalogSchema,
 } from "@tumpel/schemas";
 import { SessionPageSchema } from "@tumpel/session-list-schemas";
-import { ANALYTICS_VARS, answersAnalytics } from "./harness/analytics.ts";
+import { ANALYTICS_VARS, answersAnalytics, inTurn } from "./harness/analytics.ts";
 import { type Known, OTHER_TENANT_LIMITS, transcriptLine } from "./harness/dataset.ts";
 import { type Member, TENANT_ID, World } from "./harness/world.ts";
 
@@ -381,7 +381,7 @@ test("Metrics_catalog lists the seeded metrics", async (t) => {
       { metric, dimensions },
     ]),
   );
-  const requests = answersAnalytics(t, [[...series.values()]]);
+  const requests = answersAnalytics(t, inTurn([[...series.values()]]));
   const catalog = TenantMetricCatalogSchema.parse(JSON.parse(await get(world, `/v1/metrics?${window(world.known)}`)));
   assert.ok(requests[0]?.includes(`index1 = '${TENANT_ID}'`));
   assert.ok(requests[0]?.includes(`double2 >= ${pointsFrom}`) && requests[0].includes(`double2 < ${pointsTo}`));
@@ -415,7 +415,10 @@ test("Metrics_query reads hour buckets of a seeded metric", async (t) => {
       high: Math.max(held.high ?? value, value),
     });
   }
-  const requests = answersAnalytics(t, [[...rows.values()]]);
+  const requests = answersAnalytics(
+    t,
+    inTurn([[...rows.values()].map(({ weight = 0, ...row }) => ({ ...row, weight: String(weight) }))]),
+  );
   const set = MetricSeriesSetSchema.parse(
     JSON.parse(await get(world, `/v1/metrics/${sampleMetric}/series?${window(world.known)}&bucket=Hour`)),
   );
@@ -446,7 +449,7 @@ test("Metrics_turns pages the turn points of a seeded metric across the page bou
     }))
     .sort((left, right) => left.at - right.at || left.turnId.localeCompare(right.turnId) || left.value - right.value);
   assert.ok(rows.length > 200, `the seeded world holds ${rows.length} turn points of ${turnMetric}`);
-  const requests = answersAnalytics(t, [rows.slice(0, 201), rows.slice(200)]);
+  const requests = answersAnalytics(t, inTurn([rows.slice(0, 201), rows.slice(200)]));
   const path = `/v1/metrics/${turnMetric}/turns?${window(world.known)}`;
   const first = MetricTurnPageSchema.parse(JSON.parse(await get(world, path)));
   assert.equal(first.points.length, 200);

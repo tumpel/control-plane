@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { MetricSeriesSetSchema, TenantMetricCatalogSchema } from "@tumpel/schemas";
 import type { MetricPoint, MetricSink } from "../../src/metrics-sink.ts";
+import { ANALYTICS_VARS, answersAnalytics } from "./harness/analytics.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 
 const START = Date.parse("2026-11-21T19:00:00Z");
@@ -63,7 +64,7 @@ test("TenantMetrics.record writes each sample and turn point to the configured M
 test("tenant catalog and series only see host points when an operational metric shares the name", async (t) => {
   const world = await World.open({
     start: START,
-    vars: { METRICS_ACCOUNT_ID: "scenario", METRICS_READ_TOKEN: "scenario" },
+    vars: ANALYTICS_VARS,
   });
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -82,25 +83,18 @@ test("tenant catalog and series only see host points when an operational metric 
   await world.settle();
   assert.equal(world.dataPoints.filter(({ blobs }) => blobs?.[0] === metric).length, 2);
 
-  const outbound = globalThis.fetch.bind(globalThis);
-  t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit) => {
-    if (input !== "https://api.cloudflare.com/client/v4/accounts/scenario/analytics_engine/sql") {
-      return outbound(input, init);
-    }
-    const sql = init?.body;
-    assert.ok(typeof sql === "string");
+  answersAnalytics(t, (sql) => {
     const index = /\bindex1 = '([^']+)'/.exec(sql)?.[1];
     const name = /\bblob1 = '([^']+)'/.exec(sql)?.[1];
     assert.ok(index);
     const rows = world.dataPoints.filter(
       ({ indexes, blobs }) => indexes[0] === index && (name === undefined || blobs[0] === name),
     );
-    const data = rows.map(({ blobs: [metric, dimensions], doubles: [value, , side, bin] }) =>
+    return rows.map(({ blobs: [metric, dimensions], doubles: [value, , side, bin] }) =>
       name === undefined
         ? { metric, dimensions }
-        : { bucket: 0, side, bin, weight: 1, total: value, low: value, high: value },
+        : { bucket: 0, side, bin, weight: "1", total: value, low: value, high: value },
     );
-    return Promise.resolve(Response.json({ data }));
   });
 
   const window = new URLSearchParams({
