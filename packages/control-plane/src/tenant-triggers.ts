@@ -1,5 +1,4 @@
 import {
-  type CreateTriggerResultSchema,
   type ScheduleLastRunSchema,
   type ScheduleStateSchema,
   type TriggerCreateSchema,
@@ -22,7 +21,7 @@ import type { Refused } from "./http.ts";
 import { newId } from "./id.ts";
 import { placed, sendFailure, sessionNotFound } from "./sessions.ts";
 import { apiOriginOf } from "./settings.ts";
-import type { TenantInput } from "./tenant-api.ts";
+import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import type { NewTenantEvent } from "./tenant-events.ts";
 import { nextScheduleDue, type ScheduleWhen } from "./tenant-schedules.ts";
 import type { Claim, StartInput, TurnSettled } from "./tenant-sessions.ts";
@@ -39,7 +38,7 @@ type TriggerCreate = z.infer<typeof TriggerCreateSchema>;
 type TriggerPatch = z.infer<typeof TriggerPatchSchema>;
 type TriggerFired = z.infer<typeof TriggerFiredInputSchema>;
 type TriggerStartRefusal = z.infer<typeof TriggerStartRefusalSchema>;
-type Created = z.infer<typeof CreateTriggerResultSchema>["created"];
+type Created = TenantResult<"createTrigger">["created"];
 type Updated = z.infer<typeof UpdateTriggerResultSchema>["updated"];
 type Fired = z.infer<typeof TriggerFiredResultSchema>["fired"];
 type Origin = { kind: "Trigger"; triggerId: string; deliveryId: string };
@@ -50,6 +49,7 @@ const refusalOf = ({ problem }: Refused): TriggerStartRefusal => {
 };
 
 type GitHubSource = Extract<TriggerCreate["source"], { kind: "GitHub" }>;
+type ConnectorSource = Extract<TriggerCreate["source"], { kind: "Connector" }>;
 type ScheduleSource = Extract<TriggerCreate["source"], { kind: "Schedule" }>;
 type StoredSchedule = Extract<Trigger["source"], { kind: "Schedule" }>;
 type PreviousSource = { kind: "GitHub" | "Connector" } | StoredSchedule;
@@ -216,7 +216,6 @@ const {
   sessionTriggerOrigins,
   sessions,
   triggerConditions,
-  triggerGithubEvents,
   triggerScheduleDues,
   triggerScheduleLastRuns,
   triggerSessionTargets,
@@ -399,7 +398,17 @@ export abstract class TenantTriggers extends TenantWebhooks {
     if (session.personaId !== create.personaId || session.model !== create.model) {
       return { kind: "SessionMismatch", personaId: session.personaId, model: session.model };
     }
-    if (create.source.kind === "Schedule") return null;
+    const { source } = create;
+    if (source.kind === "Connector") {
+      const { sessionConnectors } = tenantSchema;
+      const attached = db
+        .select({ sessionId: sessionConnectors.sessionId })
+        .from(sessionConnectors)
+        .where(and(eq(sessionConnectors.sessionId, sessionId), eq(sessionConnectors.connectorId, source.connectorId)))
+        .get();
+      if (attached === undefined) return { kind: "ConnectorNotAttached" };
+    }
+    if (source.kind === "Schedule") return null;
     const held = (where: SQL | undefined): number =>
       db
         .select({ held: count() })
@@ -782,17 +791,8 @@ export abstract class TenantTriggers extends TenantWebhooks {
     return taken !== undefined;
   }
 
-  private storedSource(trigger: TriggerCreate): GitHubSource | ScheduleSource {
-    if (trigger.source.kind !== "GitHub" && trigger.source.kind !== "Schedule") {
-      throw new Error(
-        `the trigger store holds GitHub and Schedule sources, and trigger ${trigger.name} takes source ${trigger.source.kind}`,
-      );
-    }
-    return trigger.source;
-  }
-
   private insertTrigger(triggerId: string, trigger: TriggerCreate, principalId: string, now: number): void {
-    const source = this.storedSource(trigger);
+    const { source } = trigger;
     this.db()
       .insert(triggers)
       .values({
@@ -817,8 +817,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       }
       return;
     }
-    this.db().insert(triggerGithubEvents).values({ triggerId, event: source.event }).run();
-    this.writeConditions(triggerId, source.conditions);
+    this.writeEventRows(triggerId, source);
   }
 
   private replaceTrigger(
@@ -830,7 +829,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     now: number,
     preservePause = false,
   ): void {
-    const source = this.storedSource(trigger);
+    const { source } = trigger;
     const db = this.db();
     db.update(triggers)
       .set({
@@ -845,30 +844,55 @@ export abstract class TenantTriggers extends TenantWebhooks {
       .where(eq(triggers.triggerId, triggerId))
       .run();
     if (metadataOnly) return;
-    const keptPaused =
-      preservePause && previous.kind === "Schedule" && previous.state.kind === "Paused" && source.kind === "Schedule";
-    if (previous.kind === "Schedule") this.clearScheduleRows(triggerId, previous, keptPaused);
-    if (source.kind === "GitHub") {
-      if (previous.kind === "Schedule") {
-        db.delete(tenantSchema.triggerScheduleLastRuns)
-          .where(eq(tenantSchema.triggerScheduleLastRuns.triggerId, triggerId))
-          .run();
-      }
+    if (previous.kind === "GitHub" && source.kind === "GitHub") {
       db.insert(tenantSchema.triggerGithubEvents)
         .values({ triggerId, event: source.event })
         .onConflictDoUpdate({ target: tenantSchema.triggerGithubEvents.triggerId, set: { event: source.event } })
         .run();
-      db.delete(triggerConditions).where(eq(triggerConditions.triggerId, triggerId)).run();
+      db.delete(tenantSchema.triggerConditions).where(eq(tenantSchema.triggerConditions.triggerId, triggerId)).run();
       this.writeConditions(triggerId, source.conditions);
       return;
     }
-    if (previous.kind !== "Schedule") {
-      db.delete(tenantSchema.triggerGithubEvents)
-        .where(eq(tenantSchema.triggerGithubEvents.triggerId, triggerId))
-        .run();
-      db.delete(triggerConditions).where(eq(triggerConditions.triggerId, triggerId)).run();
+    const keptPaused =
+      preservePause && previous.kind === "Schedule" && previous.state.kind === "Paused" && source.kind === "Schedule";
+    if (previous.kind === "Schedule") this.clearScheduleRows(triggerId, previous, keptPaused);
+    else this.clearEventRows(triggerId);
+    if (source.kind === "Schedule") {
+      this.writeScheduleRows(triggerId, source, now, !keptPaused);
+      return;
     }
-    this.writeScheduleRows(triggerId, source, now, !keptPaused);
+    if (previous.kind === "Schedule") {
+      db.delete(tenantSchema.triggerScheduleLastRuns)
+        .where(eq(tenantSchema.triggerScheduleLastRuns.triggerId, triggerId))
+        .run();
+    }
+    this.writeEventRows(triggerId, source);
+  }
+
+  private clearEventRows(triggerId: string): void {
+    const db = this.db();
+    db.delete(tenantSchema.triggerGithubEvents).where(eq(tenantSchema.triggerGithubEvents.triggerId, triggerId)).run();
+    db.delete(tenantSchema.triggerConnectorEvents)
+      .where(eq(tenantSchema.triggerConnectorEvents.triggerId, triggerId))
+      .run();
+    db.delete(tenantSchema.triggerStartRepositories)
+      .where(eq(tenantSchema.triggerStartRepositories.triggerId, triggerId))
+      .run();
+    db.delete(tenantSchema.triggerConditions).where(eq(tenantSchema.triggerConditions.triggerId, triggerId)).run();
+  }
+
+  private writeEventRows(triggerId: string, source: GitHubSource | ConnectorSource): void {
+    const db = this.db();
+    if (source.kind === "GitHub") {
+      db.insert(tenantSchema.triggerGithubEvents).values({ triggerId, event: source.event }).run();
+    } else {
+      const { connectorId, event, repository } = source;
+      db.insert(tenantSchema.triggerConnectorEvents).values({ triggerId, connectorId, event }).run();
+      if (repository !== undefined) {
+        db.insert(tenantSchema.triggerStartRepositories).values({ triggerId, repository }).run();
+      }
+    }
+    this.writeConditions(triggerId, source.conditions);
   }
 
   private scheduleTurnSettled(settled: TurnSettled, now: number): void {

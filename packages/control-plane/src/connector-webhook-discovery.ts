@@ -17,7 +17,7 @@ const DocumentSchema = z.object({
 });
 
 type Discovery =
-  | { kind: "Discovered"; events: string[]; create: URL; deletePath: string }
+  | { kind: "Discovered"; events: string[]; create: URL; remove: URL }
   | { kind: "Failed"; detail: string };
 
 const operationUrl = (
@@ -91,5 +91,28 @@ export const discoverConnectorWebhook = async (
       detail: "Both subscription operations must resolve inside the document to the connector's resource origin",
     };
   }
-  return { kind: "Discovered", events: events.data, create, deletePath: remove.pathname.replace("%7Bid%7D", "{id}") };
+  return { kind: "Discovered", events: events.data, create, remove };
+};
+
+export const registrationDeleteUrl = (remove: URL, id: string): string => {
+  const target = new URL(remove);
+  target.pathname = remove.pathname.replace("%7Bid%7D", encodeURIComponent(id));
+  return target.href;
+};
+
+export const deleteWebhookRegistration = async (
+  fetcher: Fetch,
+  deleteUrl: string,
+  accessToken: string,
+): Promise<void> => {
+  const answer = await outbound(
+    fetcher,
+    deleteUrl,
+    { method: "DELETE", headers: { authorization: `Bearer ${accessToken}` } },
+    MAX_DOCUMENT_BYTES,
+  );
+  if (!answer.ok) throw new Error(`the webhook registration delete at ${deleteUrl} failed: ${answer.detail}`);
+  if (answer.status < 200 || answer.status >= 300) {
+    throw new Error(`the webhook registration delete at ${deleteUrl} returned HTTP ${answer.status}`);
+  }
 };

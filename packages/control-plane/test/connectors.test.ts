@@ -9,7 +9,7 @@ import {
   turnToken,
   turnTokenMatches,
 } from "../src/connector-oauth.ts";
-import { discoverConnectorWebhook } from "../src/connector-webhook-discovery.ts";
+import { discoverConnectorWebhook, registrationDeleteUrl } from "../src/connector-webhook-discovery.ts";
 import { RESOURCE, SERVER, served } from "./oauth-provider.ts";
 
 test("refusedAddress blocks private, loopback, link-local and local hosts and plain http", () => {
@@ -78,8 +78,18 @@ test("webhook discovery uses the document's event names and resolves its subscri
     kind: "Discovered",
     events: ["answer.posted", "item.created"],
     create: new URL("https://mcp.example.com/api/v2/webhooks"),
-    deletePath: "/api/v2/webhooks/{id}",
+    remove: new URL("https://mcp.example.com/api/v2/webhooks/%7Bid%7D"),
   });
+});
+
+test("the registration delete address stays on the connector's origin when the server url holds a //host path", async () => {
+  const found = await discoverConnectorWebhook(
+    async () => Response.json({ ...WEBHOOK_DOCUMENT, servers: [{ url: "https://mcp.example.com//evil.example" }] }),
+    "https://mcp.example.com/mcp",
+    "/openapi.json",
+  );
+  assert.ok(found.kind === "Discovered");
+  assert.equal(registrationDeleteUrl(found.remove, "wh/1"), "https://mcp.example.com//evil.example/webhooks/wh%2F1");
 });
 
 test("webhook discovery refuses a foreign document, a redirect and a foreign subscription operation", async () => {

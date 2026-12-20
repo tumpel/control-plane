@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { ChannelProtocol, CloseCode } from "@tumpel/channel-schemas";
-import { gt, sql } from "drizzle-orm";
+import { and, DrizzleQueryError, eq, gt, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import * as control from "./channel/control.ts";
@@ -19,7 +19,8 @@ import type {
 } from "./channel/protocol.ts";
 import { ANTIGRAVITY_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
 import { sha256Hex } from "./crypto.ts";
-import { type DurableDb, durableDb } from "./db/client.ts";
+import { hostChannelProtocols, hostGuestProtocols, hosts } from "./db/central-schema.ts";
+import { centralDb, type DurableDb, durableDb } from "./db/client.ts";
 import * as hostSchema from "./db/host-schema.ts";
 import { migrateDurableObject } from "./durable-migrate";
 import { HOST_MIGRATIONS } from "./host-migrations.ts";
@@ -46,11 +47,7 @@ import { stampTurnPoints } from "./turn-metrics.ts";
 
 const CLOSE_REASON_LIMIT = 120;
 
-interface HostRow {
-  host_id: string;
-  public_key: string;
-  revoked: number;
-}
+type HostRow = typeof hostSchema.host.$inferSelect;
 
 interface ForwardedBeat {
   digest: string;
@@ -154,11 +151,7 @@ export class HostChannel extends DurableObject<Env> {
   }
 
   register(hostId: string, publicKey: string): void {
-    this.ctx.storage.sql.exec(
-      "INSERT OR IGNORE INTO host (host_id, public_key, revoked) VALUES (?, ?, 0)",
-      hostId,
-      publicKey,
-    );
+    this.db.insert(hostSchema.host).values({ hostId, publicKey, revoked: 0 }).onConflictDoNothing().run();
   }
 
   raiseWake(): void {
@@ -182,7 +175,7 @@ export class HostChannel extends DurableObject<Env> {
   async revoke(reason: string): Promise<void> {
     const host = this.host();
     if (host === null) throw new Error("revoke reached a host object that was never registered");
-    this.ctx.storage.sql.exec("UPDATE host SET revoked = 1");
+    this.db.update(hostSchema.host).set({ revoked: 1 }).run();
     for (const socket of this.ctx.getWebSockets()) {
       control.revoke(this.context(socket, { ...host, revoked: 1 }, null), reason);
     }
@@ -218,7 +211,7 @@ export class HostChannel extends DurableObject<Env> {
       this.attachment(read).connection.phase === "Open" &&
       (spoken?.type === "TurnOffer" || spoken?.type === "ClaudeSetupBoxOffer") &&
       spoken.harness === "Antigravity" &&
-      (await supportsAntigravityGuest(this.env.DB, host.host_id));
+      (await supportsAntigravityGuest(this.env.DB, host.hostId));
     const open = this.openSocket();
     if (onlyOpen && open === undefined) return "Offline";
     if (open === undefined) {
@@ -293,10 +286,10 @@ export class HostChannel extends DurableObject<Env> {
       });
     }
     if (host.revoked === 1) return this.refuseUpgrade();
-    const limits = await hostLimitsOf(this.env.DB, limitsOf(this.env), host.host_id);
+    const limits = await hostLimitsOf(this.env.DB, limitsOf(this.env), host.hostId);
     if (this.revokedMark()) return this.refuseUpgrade();
     if (limits === null)
-      throw new Error(`host ${host.host_id} has a channel but no row in the hosts table; enrol it again`);
+      throw new Error(`host ${host.hostId} has a channel but no row in the hosts table; enrol it again`);
     const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
     this.ctx.acceptWebSocket(server);
     const attachment: Attachment = {
@@ -345,10 +338,10 @@ export class HostChannel extends DurableObject<Env> {
     if ((await this.ctx.storage.getAlarm()) !== null) return;
     const host = this.host();
     if (host === null) throw new Error("a host channel alarm fired on a host object that was never registered");
-    const tenantId = await this.tenantOf(host.host_id);
+    const tenantId = await this.tenantOf(host.hostId);
     await tenantApi(this.env.TENANT, tenantId).call("hostGone", {
       tenantId,
-      hostId: host.host_id,
+      hostId: host.hostId,
       heardAt: new Date(await this.heardAt()).toISOString(),
     });
     for (const socket of this.ctx.getWebSockets()) {
@@ -393,7 +386,7 @@ export class HostChannel extends DurableObject<Env> {
       }
     }
     if (event.kind === "FrameRefused") {
-      console.error(`FrameRefused: host ${host.host_id} frame ${event.seq}: ${event.reason}`);
+      console.error(`FrameRefused: host ${host.hostId} frame ${event.seq}: ${event.reason}`);
       this.recordRefused(operationalIndex(attachment.tenantId ?? this.tenantId), event.frameType, "Protocol", now);
       return;
     }
@@ -401,11 +394,11 @@ export class HostChannel extends DurableObject<Env> {
       this.recordRefused(operationalIndex(attachment.tenantId ?? this.tenantId), event.frameType, "RateLimited", now);
       return;
     }
-    if (event.kind === "Message") return this.take(socket, host.host_id, event.frame, attachment, context);
-    if (event.kind === "Heartbeat") return this.heartbeat(socket, host.host_id, event, now, attachment, context);
+    if (event.kind === "Message") return this.take(socket, host.hostId, event.frame, attachment, context);
+    if (event.kind === "Heartbeat") return this.heartbeat(socket, host.hostId, event, now, attachment, context);
     if (event.kind !== "Welcomed") return;
     const welcomed = event.channelProtocol < control.HOLDS_CHANNEL_PROTOCOL ? control.welcome(null, context) : null;
-    const [, wakeDiskAvailableMib] = await Promise.all([welcomed, this.hello(host.host_id, event, now)]);
+    const [, wakeDiskAvailableMib] = await Promise.all([welcomed, this.hello(host.hostId, event, now)]);
     socket.serializeAttachment({ ...this.attachment(socket), wakeDiskAvailableMib });
   }
 
@@ -422,7 +415,8 @@ export class HostChannel extends DurableObject<Env> {
         handled: { kind: "Stored", reply },
         outcome: reply?.type === "Refused" ? "Refused" : "Stored",
       }),
-      (error: unknown): { handled: Handled; outcome: FrameOutcome } => {
+      (failure: unknown): { handled: Handled; outcome: FrameOutcome } => {
+        const error = failure instanceof DrizzleQueryError ? (failure.cause ?? failure) : failure;
         const unstored = resendable(error);
         const outcome: FrameOutcome = durableObjectReset(error) ? "Reset" : unstored ? "Unstored" : "Refused";
         return {
@@ -535,36 +529,44 @@ export class HostChannel extends DurableObject<Env> {
 
   private async hello(hostId: string, welcomed: control.Welcomed, now: number): Promise<number | undefined> {
     await this.armDeadline(now);
-    const db = this.env.DB;
-    const { channelProtocolOldest, guestProtocol } = welcomed;
+    const db = centralDb(this.env.DB);
+    const {
+      channelProtocolOldest,
+      protocolVersion: channelProtocolVersion,
+      guestProtocol,
+      supervisorVersion,
+    } = welcomed;
     await db.batch([
       db
-        .prepare(
-          "UPDATE hosts SET supervisor_version = ?1, updated_at = MAX(?2, updated_at + 1) WHERE host_id = ?3 AND supervisor_version IS NOT ?1",
-        )
-        .bind(welcomed.supervisorVersion, now, hostId),
+        .update(hosts)
+        .set({ supervisorVersion, updatedAt: sql`max(${now}, ${hosts.updatedAt} + 1)` })
+        .where(and(eq(hosts.hostId, hostId), ne(hosts.supervisorVersion, supervisorVersion))),
       channelProtocolOldest === undefined
-        ? db.prepare("DELETE FROM host_channel_protocols WHERE host_id = ?").bind(hostId)
+        ? db.delete(hostChannelProtocols).where(eq(hostChannelProtocols.hostId, hostId))
         : db
-            .prepare(
-              `INSERT INTO host_channel_protocols (host_id, channel_protocol_oldest, channel_protocol_version) VALUES (?, ?, ?)
-              ON CONFLICT (host_id) DO UPDATE SET channel_protocol_oldest = excluded.channel_protocol_oldest,
-                channel_protocol_version = excluded.channel_protocol_version
-              WHERE host_channel_protocols.channel_protocol_oldest IS NOT excluded.channel_protocol_oldest
-                OR host_channel_protocols.channel_protocol_version IS NOT excluded.channel_protocol_version`,
-            )
-            .bind(hostId, channelProtocolOldest, welcomed.protocolVersion),
+            .insert(hostChannelProtocols)
+            .values({ hostId, channelProtocolOldest, channelProtocolVersion })
+            .onConflictDoUpdate({
+              target: hostChannelProtocols.hostId,
+              set: { channelProtocolOldest, channelProtocolVersion },
+              setWhere: or(
+                ne(hostChannelProtocols.channelProtocolOldest, channelProtocolOldest),
+                ne(hostChannelProtocols.channelProtocolVersion, channelProtocolVersion),
+              ),
+            }),
       guestProtocol === undefined
-        ? db.prepare("DELETE FROM host_guest_protocols WHERE host_id = ?").bind(hostId)
+        ? db.delete(hostGuestProtocols).where(eq(hostGuestProtocols.hostId, hostId))
         : db
-            .prepare(
-              `INSERT INTO host_guest_protocols (host_id, guest_protocol_oldest, guest_protocol_version) VALUES (?, ?, ?)
-              ON CONFLICT (host_id) DO UPDATE SET guest_protocol_oldest = excluded.guest_protocol_oldest,
-                guest_protocol_version = excluded.guest_protocol_version
-              WHERE host_guest_protocols.guest_protocol_oldest IS NOT excluded.guest_protocol_oldest
-                OR host_guest_protocols.guest_protocol_version IS NOT excluded.guest_protocol_version`,
-            )
-            .bind(hostId, guestProtocol.guestProtocolOldest, guestProtocol.guestProtocolVersion),
+            .insert(hostGuestProtocols)
+            .values({ hostId, ...guestProtocol })
+            .onConflictDoUpdate({
+              target: hostGuestProtocols.hostId,
+              set: guestProtocol,
+              setWhere: or(
+                ne(hostGuestProtocols.guestProtocolOldest, guestProtocol.guestProtocolOldest),
+                ne(hostGuestProtocols.guestProtocolVersion, guestProtocol.guestProtocolVersion),
+              ),
+            }),
     ]);
     const tenantId = await this.tenantOf(hostId);
     const { wakeDiskAvailableMib } = await tenantApi(this.env.TENANT, tenantId).call("hostHello", {
@@ -582,12 +584,15 @@ export class HostChannel extends DurableObject<Env> {
 
   private async tenantOf(hostId: string): Promise<string> {
     if (this.tenantId !== undefined) return this.tenantId;
-    const row = await this.env.DB.prepare("SELECT tenant_id FROM hosts WHERE host_id = ?")
-      .bind(hostId)
-      .first<{ tenant_id: string }>();
-    if (row === null) throw new Error(`host ${hostId} has a channel but no row in the hosts table; enrol it again`);
-    this.tenantId = row.tenant_id;
-    return row.tenant_id;
+    const row = await centralDb(this.env.DB)
+      .select({ tenantId: hosts.tenantId })
+      .from(hosts)
+      .where(eq(hosts.hostId, hostId))
+      .get();
+    if (row === undefined)
+      throw new Error(`host ${hostId} has a channel but no row in the hosts table; enrol it again`);
+    this.tenantId = row.tenantId;
+    return row.tenantId;
   }
 
   private async forward(hostId: string, message: HostMessage): Promise<HostReply | null> {
@@ -655,10 +660,7 @@ export class HostChannel extends DurableObject<Env> {
   }
 
   private host(): HostRow | null {
-    const [row] = this.ctx.storage.sql
-      .exec<{ host_id: string; public_key: string; revoked: number }>("SELECT host_id, public_key, revoked FROM host")
-      .toArray();
-    return row ?? null;
+    return this.db.select().from(hostSchema.host).get() ?? null;
   }
 
   private attachment(socket: WebSocket): Attachment {
@@ -699,7 +701,7 @@ export class HostChannel extends DurableObject<Env> {
   private context(socket: WebSocket | null, host: HostRow, attachment: Attachment | null): control.ControlContext {
     return {
       port: this.port(socket),
-      host: { hostId: host.host_id, publicKey: host.public_key, revoked: host.revoked === 1 },
+      host: { hostId: host.hostId, publicKey: host.publicKey, revoked: host.revoked === 1 },
       ledger: this.ledger,
       connection: {
         load: () => (socket === null ? { phase: "Closed" } : this.attachment(socket).connection),
@@ -709,22 +711,22 @@ export class HostChannel extends DurableObject<Env> {
         },
       },
       prepareOffer: async (offer) => {
-        const tenantId = await this.tenantOf(host.host_id);
+        const tenantId = await this.tenantOf(host.hostId);
         const { prepared } = await tenantApi(this.env.TENANT, tenantId).call("prepareOffer", {
           tenantId,
           turnId: offer.turnId,
           boxId: offer.boxId,
-          hostId: host.host_id,
+          hostId: host.hostId,
           now: Date.now(),
         });
         return prepared;
       },
       prepareClaudeSetup: async (stored) => {
-        const tenantId = await this.tenantOf(host.host_id);
+        const tenantId = await this.tenantOf(host.hostId);
         const { prepared } = await tenantApi(this.env.TENANT, tenantId).call("prepareClaudeSetup", {
           tenantId,
           stored,
-          hostId: host.host_id,
+          hostId: host.hostId,
           now: Date.now(),
         });
         return prepared;
@@ -737,7 +739,7 @@ export class HostChannel extends DurableObject<Env> {
         if (refused === null) return null;
         const retryAfter = new Date(refused.retryAfter);
         return {
-          reason: `${rateLimitDetail(host.host_id, refused.framesPerMinute)}, so the control plane recorded nothing of this frame; send no frames until ${retryAfter.toISOString()}`,
+          reason: `${rateLimitDetail(host.hostId, refused.framesPerMinute)}, so the control plane recorded nothing of this frame; send no frames until ${retryAfter.toISOString()}`,
           framesPerMinute: refused.framesPerMinute,
           retryAfter,
         };

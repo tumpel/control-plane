@@ -15,14 +15,30 @@ import {
   TranscriptFollowingSchema,
   TranscriptFollowSchema,
 } from "@tumpel/schemas";
-import { and, asc, desc, eq, exists, getTableColumns, gt, inArray, lt, or, type SQL, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  exists,
+  getTableColumns,
+  getTableName,
+  gt,
+  lt,
+  ne,
+  notInArray,
+  or,
+  type SQL,
+  sql,
+} from "drizzle-orm";
 import type { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import { turnFailureDetail } from "./bounded-detail.ts";
 import type { ConfigWrite } from "./configs.ts";
 import { tenantLimits, tenants } from "./db/central-schema.ts";
-import { centralDb, durableDb } from "./db/client.ts";
+import { centralDb, type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
+import { dropTable, inJsonList, rowId, sqliteMaster } from "./db/values.ts";
 import { migrateDurableObject } from "./durable-migrate";
 import { seal, unseal } from "./envelope.ts";
 import {
@@ -174,28 +190,12 @@ type DueSend = {
 
 type PersonaRow = typeof tenantSchema.personas.$inferSelect & { maxIdleSeconds: number | null };
 
-type PersonaFileRow = {
-  path: string;
-  digest: string;
-  size_bytes: number;
-  created_at: number;
-  updated_at: number;
-};
-
-export const personaFileRows = (sql: SqlStorage, personaId: string): PersonaFileRow[] =>
-  sql
-    .exec<PersonaFileRow>(
-      "SELECT path, digest, size_bytes, created_at, updated_at FROM persona_files WHERE persona_id = ? ORDER BY path",
-      personaId,
-    )
-    .toArray();
-
 const sameList = (left: readonly string[], right: readonly string[]): boolean =>
   left.length === right.length && left.every((each, index) => each === right[index]);
 
 const toPersona = (
   row: PersonaRow,
-  files: PersonaFileRow[],
+  files: StoredPersona["files"],
   connectorIds: string[],
   secretSetIds: string[],
   toolIds: string[],
@@ -214,22 +214,12 @@ const toPersona = (
     boxDiskMib: row.boxDiskMib,
     boxRetention: row.boxRetention,
     tumpelMcp: row.tumpelMcp === 1,
-    files: files.map((file) => ({
-      path: file.path,
-      digest: file.digest,
-      sizeBytes: file.size_bytes,
-      createdAt: file.created_at,
-      updatedAt: file.updated_at,
-    })),
+    files,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   });
 
 type SecretSetRow = typeof tenantSchema.secretSets.$inferSelect;
-type HarnessPinRow = { harness: string; harness_version: string; updated_at: number };
-
-const toPin = (row: HarnessPinRow): HarnessPin =>
-  HarnessPinSchema.parse({ harness: row.harness, harnessVersion: row.harness_version, updatedAt: row.updated_at });
 
 const USAGE_KEY = "usage";
 
@@ -252,6 +242,7 @@ const UNMETERED = new Set(["readUsage", "readLimits", "setLimits"]);
 
 export class Tenant extends TenantArbiters {
   private readonly cursors: { readonly rowsRead: number; readonly rowsWritten: number }[];
+  private readonly tenantDb: DurableDb<typeof tenantSchema>;
   private meter: UsageMeter | undefined;
   private tier: TenantTier;
   private limits: TenantLimitsView;
@@ -263,6 +254,7 @@ export class Tenant extends TenantArbiters {
     const cursors: { readonly rowsRead: number; readonly rowsWritten: number }[] = [];
     super(ctx, env);
     this.ctx = meteredState(this.ctx, cursors);
+    this.tenantDb = durableDb(this.ctx.storage, tenantSchema);
     this.cursors = cursors;
     this.tier = limitsOf(env).defaultTier;
     this.limits = effectiveLimits(limitsOf(env), this.tier, null);
@@ -328,7 +320,8 @@ export class Tenant extends TenantArbiters {
     storage.transactionSync(() => {
       if (!takeResend(storage, turnId)) return;
       const detail = turnFailureDetail(`the resend failed: ${errorOf(error).message}`);
-      storage.sql.exec("UPDATE turn_failures SET detail = ? WHERE turn_id = ?", detail, turnId);
+      const { turnFailures } = tenantSchema;
+      this.tenantDb.update(turnFailures).set({ detail }).where(eq(turnFailures.turnId, turnId)).run();
     });
   }
 
@@ -501,10 +494,14 @@ export class Tenant extends TenantArbiters {
   ): SendRefusedBy {
     return (launch, session, refused) => {
       const record = ({ code, detail }: { code: Parameters<typeof startRefusal>[0]; detail: string }): void => {
-        const crewTags = this.ctx.storage.sql
-          .exec<{ tag: string }>("SELECT tag FROM session_tags WHERE session_id = ? ORDER BY tag", session.session_id)
-          .toArray()
-          .map((row) => row.tag);
+        const { sessionTags } = tenantSchema;
+        const crewTags = this.tenantDb
+          .select({ tag: sessionTags.tag })
+          .from(sessionTags)
+          .where(eq(sessionTags.sessionId, session.session_id))
+          .orderBy(sessionTags.tag)
+          .all()
+          .map(({ tag }) => tag);
         const { persona_id: personaId, model } = session;
         const refusal = startRefusal(code, detail);
         this.recordRefused(
@@ -859,8 +856,8 @@ export class Tenant extends TenantArbiters {
     setStaticToken: async ({ tenantId, connectorId, updatedAt, value, now }) => ({
       written: await this.setStaticToken(tenantId, connectorId, updatedAt, value, now),
     }),
-    clearConnectorCredential: ({ tenantId, connectorId, updatedAt, now }) => ({
-      written: this.clearConnectorCredential(tenantId, connectorId, updatedAt, now),
+    clearConnectorCredential: async ({ tenantId, connectorId, updatedAt, now }) => ({
+      written: await this.clearConnectorCredential(tenantId, connectorId, updatedAt, now),
     }),
     startConnectorAuthorization: async ({
       tenantId,
@@ -1112,25 +1109,27 @@ export class Tenant extends TenantArbiters {
   }
 
   private async sealPlaintext(): Promise<void> {
-    const sql = this.ctx.storage.sql;
-    const [table] = sql
-      .exec<{ name: string }>(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'secret_values_plaintext'",
-      )
-      .toArray();
+    const { secretValuesPlaintext: plaintext, secretValues, secretCredentials } = tenantSchema;
+    const table = this.tenantDb
+      .select({ name: sqliteMaster.name })
+      .from(sqliteMaster)
+      .where(and(eq(sqliteMaster.type, "table"), eq(sqliteMaster.name, getTableName(plaintext))))
+      .get();
     if (table === undefined) return;
-    const rows = sql
-      .exec<PlaintextRow>(
-        "SELECT secret_set_id, name, provider, value, updated_at FROM secret_values_plaintext ORDER BY secret_set_id, name",
-      )
-      .toArray();
+    const rows = this.tenantDb.select().from(plaintext).orderBy(plaintext.secretSetId, plaintext.name).all();
     if (rows.length === 0) {
-      sql.exec("DROP TABLE secret_values_plaintext");
+      this.tenantDb.run(dropTable(plaintext));
       return;
     }
+    const legacy = rows.map(({ secretSetId, name, provider, value, updatedAt }): PlaintextRow => {
+      if (secretSetId === null || name === null || provider === null || value === null || updatedAt === null) {
+        throw new Error("a legacy secret row is missing required fields");
+      }
+      return { secret_set_id: secretSetId, name, provider, value, updated_at: updatedAt };
+    });
     const dataKey = await this.dataKey();
     const sealed: { member: LegacyMember; sealed: string }[] = [];
-    for (const member of legacyMembers(rows)) {
+    for (const member of legacyMembers(legacy)) {
       sealed.push({
         member,
         sealed: await seal(dataKey, member.row.value, sealContext(member.row.secret_set_id, member.name)),
@@ -1138,40 +1137,24 @@ export class Tenant extends TenantArbiters {
     }
     this.ctx.storage.transactionSync(() => {
       for (const { member, sealed: value } of sealed) {
-        sql.exec(
-          "INSERT INTO secret_values (secret_set_id, name, kind, sealed, updated_at) VALUES (?, ?, ?, ?, ?)",
-          member.row.secret_set_id,
-          member.name,
-          member.kind,
-          value,
-          member.row.updated_at,
-        );
-        if (member.kind === "ApiKey") {
-          sql.exec(
-            "INSERT INTO secret_credentials (secret_set_id, name, provider) VALUES (?, ?, ?)",
-            member.row.secret_set_id,
-            member.name,
-            member.row.provider,
-          );
+        const { secret_set_id: secretSetId, updated_at: updatedAt, provider } = member.row;
+        const { name, kind } = member;
+        this.tenantDb.insert(secretValues).values({ secretSetId, name, kind, sealed: value, updatedAt }).run();
+        if (kind === "ApiKey") {
+          this.tenantDb.insert(secretCredentials).values({ secretSetId, name, provider }).run();
         }
       }
-      sql.exec("DROP TABLE secret_values_plaintext");
+      this.tenantDb.run(dropTable(plaintext));
     });
   }
 
   protected open(tenantId: string, now: number): void {
-    const sql = this.ctx.storage.sql;
+    const { personas } = tenantSchema;
     this.ctx.storage.transactionSync(() => {
-      const [existing] = sql.exec<{ persona_id: string }>("SELECT persona_id FROM personas LIMIT 1").toArray();
+      const existing = this.tenantDb.select({ personaId: personas.personaId }).from(personas).limit(1).get();
       if (existing !== undefined) return;
       const secretSetId = newId();
-      sql.exec(
-        "INSERT INTO secret_sets (secret_set_id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
-        secretSetId,
-        DEFAULT_SECRET_SET,
-        now,
-        now,
-      );
+      this.insertSecretSet(secretSetId, DEFAULT_SECRET_SET, now);
       this.insertPersona(
         tenantId,
         newId(),
@@ -1190,29 +1173,45 @@ export class Tenant extends TenantArbiters {
     });
   }
 
+  private personaFileRows(personaId: string): StoredPersona["files"] {
+    const { personaFiles } = tenantSchema;
+    return this.tenantDb
+      .select({
+        path: personaFiles.path,
+        digest: personaFiles.digest,
+        sizeBytes: personaFiles.sizeBytes,
+        createdAt: personaFiles.createdAt,
+        updatedAt: personaFiles.updatedAt,
+      })
+      .from(personaFiles)
+      .where(eq(personaFiles.personaId, personaId))
+      .orderBy(personaFiles.path)
+      .all();
+  }
+
   private persona(row: PersonaRow): StoredPersona {
-    const sql = this.ctx.storage.sql;
-    const connectorIds = sql
-      .exec<{ connector_id: string }>(
-        "SELECT connector_id FROM persona_connectors WHERE persona_id = ? ORDER BY rowid",
-        row.personaId,
-      )
-      .toArray()
-      .map((each) => each.connector_id);
+    const { personaConnectors, personaTools } = tenantSchema;
+    const connectorIds = this.tenantDb
+      .select({ connectorId: personaConnectors.connectorId })
+      .from(personaConnectors)
+      .where(eq(personaConnectors.personaId, row.personaId))
+      .orderBy(rowId(personaConnectors))
+      .all()
+      .map(({ connectorId }) => connectorId);
     const secretSetIds = this.personaSecretSets(row.personaId).map(({ secretSetId }) => secretSetId);
-    const toolIds = sql
-      .exec<{ tool_id: string }>(
-        "SELECT tool_id FROM persona_tools WHERE persona_id = ? ORDER BY position",
-        row.personaId,
-      )
-      .toArray()
-      .map((each) => each.tool_id);
-    return toPersona(row, personaFileRows(sql, row.personaId), connectorIds, secretSetIds, toolIds);
+    const toolIds = this.tenantDb
+      .select({ toolId: personaTools.toolId })
+      .from(personaTools)
+      .where(eq(personaTools.personaId, row.personaId))
+      .orderBy(personaTools.position)
+      .all()
+      .map(({ toolId }) => toolId);
+    return toPersona(row, this.personaFileRows(row.personaId), connectorIds, secretSetIds, toolIds);
   }
 
   private personaRows(where: SQL | undefined): PersonaRow[] {
     const { personas, personaMaxIdle } = tenantSchema;
-    return durableDb(this.ctx.storage, tenantSchema)
+    return this.tenantDb
       .select({ ...getTableColumns(personas), maxIdleSeconds: personaMaxIdle.maxIdleSeconds })
       .from(personas)
       .leftJoin(personaMaxIdle, eq(personaMaxIdle.personaId, personas.personaId))
@@ -1232,50 +1231,46 @@ export class Tenant extends TenantArbiters {
   }
 
   private writeFiles(personaId: string, files: readonly StoredFile[], now: number): void {
-    const sql = this.ctx.storage.sql;
+    const { personaFiles } = tenantSchema;
     const kept = new Set(files.map((file) => file.path));
-    for (const held of personaFileRows(sql, personaId).filter((row) => !kept.has(row.path))) {
-      sql.exec("DELETE FROM persona_files WHERE persona_id = ? AND path = ?", personaId, held.path);
+    for (const held of this.personaFileRows(personaId).filter((row) => !kept.has(row.path))) {
+      this.tenantDb
+        .delete(personaFiles)
+        .where(and(eq(personaFiles.personaId, personaId), eq(personaFiles.path, held.path)))
+        .run();
     }
-    for (const file of files) {
-      sql.exec(
-        `INSERT INTO persona_files (persona_id, path, digest, size_bytes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT (persona_id, path) DO UPDATE SET digest = excluded.digest, size_bytes = excluded.size_bytes, updated_at = excluded.updated_at
-        WHERE persona_files.digest != excluded.digest`,
-        personaId,
-        file.path,
-        file.digest,
-        file.sizeBytes,
-        now,
-        now,
-      );
+    for (const { path, digest, sizeBytes } of files) {
+      this.tenantDb
+        .insert(personaFiles)
+        .values({ personaId, path, digest, sizeBytes, createdAt: now, updatedAt: now })
+        .onConflictDoUpdate({
+          target: [personaFiles.personaId, personaFiles.path],
+          set: { digest, sizeBytes, updatedAt: now },
+          setWhere: ne(personaFiles.digest, digest),
+        })
+        .run();
     }
   }
 
   private writeConnectors(personaId: string, connectorIds: readonly string[]): void {
-    const sql = this.ctx.storage.sql;
-    sql.exec("DELETE FROM persona_connectors WHERE persona_id = ?", personaId);
+    const { personaConnectors } = tenantSchema;
+    this.tenantDb.delete(personaConnectors).where(eq(personaConnectors.personaId, personaId)).run();
     for (const connectorId of connectorIds) {
-      sql.exec("INSERT INTO persona_connectors (persona_id, connector_id) VALUES (?, ?)", personaId, connectorId);
+      this.tenantDb.insert(personaConnectors).values({ personaId, connectorId }).run();
     }
   }
 
   private writeTools(personaId: string, toolIds: readonly string[]): void {
-    const sql = this.ctx.storage.sql;
-    sql.exec("DELETE FROM persona_tools WHERE persona_id = ?", personaId);
+    const { personaTools } = tenantSchema;
+    this.tenantDb.delete(personaTools).where(eq(personaTools.personaId, personaId)).run();
     toolIds.forEach((toolId, position) => {
-      sql.exec(
-        "INSERT INTO persona_tools (persona_id, position, tool_id) VALUES (?, ?, ?)",
-        personaId,
-        position,
-        toolId,
-      );
+      this.tenantDb.insert(personaTools).values({ personaId, position, toolId }).run();
     });
   }
 
   private writeMaxIdle(personaId: string, maxIdleSeconds: number): void {
     const { personaMaxIdle } = tenantSchema;
-    durableDb(this.ctx.storage, tenantSchema)
+    this.tenantDb
       .insert(personaMaxIdle)
       .values({ personaId, maxIdleSeconds })
       .onConflictDoUpdate({ target: personaMaxIdle.personaId, set: { maxIdleSeconds } })
@@ -1284,24 +1279,24 @@ export class Tenant extends TenantArbiters {
 
   private writeSecretSets(personaId: string, ids: readonly string[]): void {
     const { personaSecretSets: bindings } = tenantSchema;
-    const db = durableDb(this.ctx.storage, tenantSchema);
     const held = this.personaSecretSets(personaId).map(({ secretSetId }) => secretSetId);
     for (const id of held.filter((id) => !ids.includes(id))) {
-      db.delete(bindings)
+      this.tenantDb
+        .delete(bindings)
         .where(and(eq(bindings.personaId, personaId), eq(bindings.secretSetId, id)))
         .run();
     }
     for (const secretSetId of ids.filter((id) => !held.includes(id))) {
-      db.insert(bindings).values({ personaId, secretSetId }).run();
+      this.tenantDb.insert(bindings).values({ personaId, secretSetId }).run();
     }
   }
 
   private namedSets(ids: readonly string[]): SecretSetBinding[] {
     const { secretSets } = tenantSchema;
-    return durableDb(this.ctx.storage, tenantSchema)
+    return this.tenantDb
       .select({ secretSetId: secretSets.secretSetId, name: secretSets.name })
       .from(secretSets)
-      .where(inArray(secretSets.secretSetId, ids))
+      .where(inJsonList(secretSets.secretSetId, ids))
       .orderBy(secretSets.name)
       .all();
   }
@@ -1330,7 +1325,7 @@ export class Tenant extends TenantArbiters {
 
   private insertPersona(tenantId: string, personaId: string, persona: PersonaWrite, now: number): void {
     const { personas } = tenantSchema;
-    durableDb(this.ctx.storage, tenantSchema)
+    this.tenantDb
       .insert(personas)
       .values({
         personaId,
@@ -1356,7 +1351,7 @@ export class Tenant extends TenantArbiters {
     const { personaId, tenantId } = current;
     const merged = { ...current, ...patch };
     const { personas } = tenantSchema;
-    durableDb(this.ctx.storage, tenantSchema)
+    this.tenantDb
       .update(personas)
       .set({
         name: merged.name,
@@ -1377,7 +1372,7 @@ export class Tenant extends TenantArbiters {
 
   private turnNotRunningRefusal(caller: Extract<RequestCaller, { kind: "Turn" }>): string | null {
     const { turns } = tenantSchema;
-    const turn = durableDb(this.ctx.storage, tenantSchema)
+    const turn = this.tenantDb
       .select({ sessionId: turns.sessionId, state: turns.state })
       .from(turns)
       .where(eq(turns.turnId, caller.turnId))
@@ -1408,7 +1403,7 @@ export class Tenant extends TenantArbiters {
     }
     if (caller.kind !== "Turn") return this.hasSecretSet(secretSetId) ? null : { kind: "SetNotFound" };
     const { secretSets, secretSetOrigins } = tenantSchema;
-    const set = durableDb(this.ctx.storage, tenantSchema)
+    const set = this.tenantDb
       .select({ name: secretSets.name, originSessionId: secretSetOrigins.originSessionId })
       .from(secretSets)
       .leftJoin(secretSetOrigins, eq(secretSetOrigins.secretSetId, secretSets.secretSetId))
@@ -1428,7 +1423,7 @@ export class Tenant extends TenantArbiters {
     if (ended !== null) return { ok: false, reason: "Forbidden", detail: ended };
     if (changedIds.length === 0) return null;
     const { secretSets, secretSetOrigins } = tenantSchema;
-    const changed = durableDb(this.ctx.storage, tenantSchema)
+    const changed = this.tenantDb
       .select({
         secretSetId: secretSets.secretSetId,
         name: secretSets.name,
@@ -1436,7 +1431,7 @@ export class Tenant extends TenantArbiters {
       })
       .from(secretSets)
       .leftJoin(secretSetOrigins, eq(secretSetOrigins.secretSetId, secretSets.secretSetId))
-      .where(sql`${secretSets.secretSetId} IN (SELECT value FROM json_each(${JSON.stringify(changedIds)}))`)
+      .where(inJsonList(secretSets.secretSetId, changedIds))
       .all();
     const changedById = new Map(changed.map((set) => [set.secretSetId, set]));
     for (const id of changedIds) {
@@ -1526,26 +1521,35 @@ export class Tenant extends TenantArbiters {
   }
 
   protected async deletePersona(tenantId: string, personaId: string): Promise<PersonaDeleted> {
-    const sql = this.ctx.storage.sql;
-    const sessions = sql
-      .exec<{ session_id: string }>(
-        "SELECT session_id FROM sessions WHERE persona_id = ? AND state NOT IN ('Failed', 'Archived') ORDER BY created_at, session_id",
-        personaId,
-      )
-      .toArray()
-      .map((row) => row.session_id);
+    const { sessions: held } = tenantSchema;
+    const sessions = this.tenantDb
+      .select({ sessionId: held.sessionId })
+      .from(held)
+      .where(and(eq(held.personaId, personaId), notInArray(held.state, ["Failed", "Archived"])))
+      .orderBy(held.createdAt, held.sessionId)
+      .all()
+      .map(({ sessionId }) => sessionId);
     if (sessions.length > 0) return { kind: "InUse", sessions };
     const crews = this.crewsHolding(personaId);
     if (crews.length > 0) return { kind: "InCrew", crews };
-    const deleted =
-      sql.exec("DELETE FROM personas WHERE tenant_id = ? AND persona_id = ?", tenantId, personaId).rowsWritten > 0;
-    if (!deleted) return { kind: "NotFound" };
+    if (!this.deletePersonaRow(tenantId, personaId)) return { kind: "NotFound" };
     return { kind: "Deleted" };
+  }
+
+  private deletePersonaRow(tenantId: string, personaId: string): boolean {
+    const { personas } = tenantSchema;
+    return (
+      this.tenantDb
+        .delete(personas)
+        .where(and(eq(personas.tenantId, tenantId), eq(personas.personaId, personaId)))
+        .returning({ personaId: personas.personaId })
+        .all().length > 0
+    );
   }
 
   private readSecretSet(tenantId: string, row: SecretSetRow): Extract<SecretSetRead, { kind: "Found" | "Unreadable" }> {
     const { secretSetId, name, createdAt, updatedAt } = row;
-    const stored = storedKeys(memberRows(this.ctx.storage.sql, secretSetId));
+    const stored = storedKeys(memberRows(this.tenantDb, secretSetId));
     if (stored.kind === "Unreadable") {
       return { kind: "Unreadable", secretSetId, name, member: stored.name, detail: stored.detail };
     }
@@ -1560,7 +1564,7 @@ export class Tenant extends TenantArbiters {
     legacy: boolean,
   ): TenantResult<"listSecretSets">["read"] {
     const { secretSets: sets, secretValues: members } = tenantSchema;
-    const db = durableDb(this.ctx.storage, tenantSchema);
+    const db = this.tenantDb;
     if (legacy) {
       order = "CreatedAscending";
       limit = 10_000;
@@ -1614,11 +1618,7 @@ export class Tenant extends TenantArbiters {
 
   protected getSecretSet(tenantId: string, secretSetId: string): SecretSetRead {
     const { secretSets } = tenantSchema;
-    const row = durableDb(this.ctx.storage, tenantSchema)
-      .select()
-      .from(secretSets)
-      .where(eq(secretSets.secretSetId, secretSetId))
-      .get();
+    const row = this.tenantDb.select().from(secretSets).where(eq(secretSets.secretSetId, secretSetId)).get();
     return row === undefined ? { kind: "NotFound" } : this.readSecretSet(tenantId, row);
   }
 
@@ -1642,16 +1642,13 @@ export class Tenant extends TenantArbiters {
   }
 
   private writeGitHubUser(secretSetId: string, githubUser: GitHubUser | null, now: number): void {
-    const sql = this.ctx.storage.sql;
-    sql.exec("DELETE FROM secret_set_github_users WHERE secret_set_id = ?", secretSetId);
+    const { secretSetGithubUsers } = tenantSchema;
+    this.tenantDb.delete(secretSetGithubUsers).where(eq(secretSetGithubUsers.secretSetId, secretSetId)).run();
     if (githubUser === null) return;
-    sql.exec(
-      "INSERT INTO secret_set_github_users (secret_set_id, github_user_id, login, created_at) VALUES (?, ?, ?, ?)",
-      secretSetId,
-      githubUser.githubUserId,
-      githubUser.login,
-      now,
-    );
+    this.tenantDb
+      .insert(secretSetGithubUsers)
+      .values({ secretSetId, githubUserId: githubUser.githubUserId, login: githubUser.login, createdAt: now })
+      .run();
   }
 
   private writeMember(
@@ -1660,29 +1657,38 @@ export class Tenant extends TenantArbiters {
     now: number,
     revision: number,
   ): void {
-    const sql = this.ctx.storage.sql;
-    sql.exec(
-      "INSERT INTO secret_values (secret_set_id, name, kind, sealed, updated_at, revision) VALUES (?, ?, ?, ?, ?, ?)",
-      secretSetId,
-      member.name,
-      member.kind,
-      sealed,
-      kept?.updatedAt ?? now,
-      kept?.revision ?? revision,
-    );
-    if (member.kind === "Variable") return;
-    sql.exec(
-      "INSERT INTO secret_credentials (secret_set_id, name, provider) VALUES (?, ?, ?)",
-      secretSetId,
-      member.name,
-      member.provider,
-    );
-    if (member.kind === "ApiKey") return;
-    sql.exec(
-      "INSERT INTO secret_expiries (secret_set_id, name, expires_at) VALUES (?, ?, ?)",
-      secretSetId,
-      member.name,
-      member.expiresAt,
+    const { secretValues, secretCredentials, secretExpiries } = tenantSchema;
+    const { name, kind } = member;
+    this.tenantDb
+      .insert(secretValues)
+      .values({
+        secretSetId,
+        name,
+        kind,
+        sealed,
+        updatedAt: kept?.updatedAt ?? now,
+        revision: kept?.revision ?? revision,
+      })
+      .run();
+    if (kind === "Variable") return;
+    this.tenantDb.insert(secretCredentials).values({ secretSetId, name, provider: member.provider }).run();
+    if (kind === "ApiKey") return;
+    this.tenantDb.insert(secretExpiries).values({ secretSetId, name, expiresAt: member.expiresAt }).run();
+  }
+
+  private clearSecretValues(secretSetId: string): void {
+    const { secretValues } = tenantSchema;
+    this.tenantDb.delete(secretValues).where(eq(secretValues.secretSetId, secretSetId)).run();
+  }
+
+  private deleteSecretValue(secretSetId: string, name: string): boolean {
+    const { secretValues } = tenantSchema;
+    return (
+      this.tenantDb
+        .delete(secretValues)
+        .where(and(eq(secretValues.secretSetId, secretSetId), eq(secretValues.name, name)))
+        .returning({ name: secretValues.name })
+        .all().length > 0
     );
   }
 
@@ -1693,9 +1699,13 @@ export class Tenant extends TenantArbiters {
     now: number,
     revision: number,
   ): void {
-    this.ctx.storage.sql.exec("DELETE FROM secret_values WHERE secret_set_id = ?", secretSetId);
+    this.clearSecretValues(secretSetId);
     this.writeGitHubUser(secretSetId, githubUser, now);
     for (const member of secrets) this.writeMember(secretSetId, member, now, revision);
+  }
+
+  private insertSecretSet(secretSetId: string, name: string, now: number): void {
+    this.tenantDb.insert(tenantSchema.secretSets).values({ secretSetId, name, createdAt: now, updatedAt: now }).run();
   }
 
   protected async createSecretSet(
@@ -1717,15 +1727,9 @@ export class Tenant extends TenantArbiters {
           const ended = this.turnNotRunningRefusal(caller);
           if (ended !== null) return { kind: "Forbidden" as const, detail: ended };
         }
-        this.ctx.storage.sql.exec(
-          "INSERT INTO secret_sets (secret_set_id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
-          secretSetId,
-          secretSet.name,
-          now,
-          now,
-        );
+        this.insertSecretSet(secretSetId, secretSet.name, now);
         if (caller.kind === "Turn") {
-          durableDb(this.ctx.storage, tenantSchema)
+          this.tenantDb
             .insert(tenantSchema.secretSetOrigins)
             .values({ secretSetId, originSessionId: caller.sessionId, originTurnId: caller.turnId })
             .run();
@@ -1747,15 +1751,14 @@ export class Tenant extends TenantArbiters {
     now: number,
   ): Promise<SecretSetUpdated> {
     if (!this.hasSecretSet(secretSetId)) return { kind: "SetNotFound" };
-    const plan = planUpdate(memberRows(this.ctx.storage.sql, secretSetId), change.secrets);
+    const plan = planUpdate(memberRows(this.tenantDb, secretSetId), change.secrets);
     if (plan.kind !== "Planned") return plan;
     const sealed = await this.sealPlanned(secretSetId, plan.members);
     const written = uniquely(() =>
       this.ctx.storage.transactionSync(() => {
-        const sql = this.ctx.storage.sql;
         const revision = this.writtenRevision(secretSetId, change.name, now);
         if (revision === undefined) return false;
-        sql.exec("DELETE FROM secret_values WHERE secret_set_id = ?", secretSetId);
+        this.clearSecretValues(secretSetId);
         if (!plan.keepsGitHubUser) this.writeGitHubUser(secretSetId, githubUser, now);
         for (const member of sealed) this.writeMember(secretSetId, member, now, revision);
         return true;
@@ -1775,18 +1778,17 @@ export class Tenant extends TenantArbiters {
   ): Promise<SecretSetUpdated> {
     if (!this.hasSecretSet(secretSetId)) return { kind: "SetNotFound" };
     const listed = patch.secrets ?? [];
-    const plan = planUpdate(memberRows(this.ctx.storage.sql, secretSetId), listed);
+    const plan = planUpdate(memberRows(this.tenantDb, secretSetId), listed);
     if (plan.kind !== "Planned") return plan;
     const sealed = await this.sealPlanned(secretSetId, plan.members);
     const sources = listed.map((member) => member.previousName ?? member.name);
     const token = listed.some((member) => member.name === REPOSITORY_TOKEN || member.previousName === REPOSITORY_TOKEN);
     const written = uniquely(() =>
       this.ctx.storage.transactionSync(() => {
-        const sql = this.ctx.storage.sql;
         const revision = this.writtenRevision(secretSetId, patch.name ?? null, now);
         if (revision === undefined) return false;
         for (const name of sources) {
-          sql.exec("DELETE FROM secret_values WHERE secret_set_id = ? AND name = ?", secretSetId, name);
+          this.deleteSecretValue(secretSetId, name);
         }
         if (token && !plan.keepsGitHubUser) {
           this.writeGitHubUser(secretSetId, githubUser, now);
@@ -1846,8 +1848,7 @@ export class Tenant extends TenantArbiters {
       this.ctx.storage.transactionSync(() => {
         const refused = this.secretSetWriteRefusal(caller, secretSetId);
         if (refused !== null) return refused;
-        const sql = this.ctx.storage.sql;
-        sql.exec("DELETE FROM secret_values WHERE secret_set_id = ? AND name = ?", secretSetId, member.name);
+        this.deleteSecretValue(secretSetId, member.name);
         const revision = this.nextRevision(secretSetId, now);
         for (const each of sealed) this.writeMember(secretSetId, each, now, revision);
         if (member.name === REPOSITORY_TOKEN) this.writeGitHubUser(secretSetId, githubUser, now);
@@ -1868,12 +1869,10 @@ export class Tenant extends TenantArbiters {
     name: string,
     now: number,
   ): SecretMemberRemoved {
-    const sql = this.ctx.storage.sql;
     const outcome = this.ctx.storage.transactionSync(() => {
       const refused = this.secretSetWriteRefusal(caller, secretSetId);
       if (refused !== null) return refused;
-      const deleted = sql.exec("DELETE FROM secret_values WHERE secret_set_id = ? AND name = ?", secretSetId, name);
-      if (deleted.rowsWritten === 0) return { kind: "Done" as const, removed: false };
+      if (!this.deleteSecretValue(secretSetId, name)) return { kind: "Done" as const, removed: false };
       if (name === REPOSITORY_TOKEN) this.writeGitHubUser(secretSetId, null, now);
       this.nextRevision(secretSetId, now);
       return { kind: "Done" as const, removed: true };
@@ -1886,9 +1885,8 @@ export class Tenant extends TenantArbiters {
   }
 
   protected deleteSecretSet(secretSetId: string): SecretSetDeleted {
-    const sql = this.ctx.storage.sql;
     const { personas: persona, personaSecretSets: bindings } = tenantSchema;
-    const personas = durableDb(this.ctx.storage, tenantSchema)
+    const personas = this.tenantDb
       .select({ name: persona.name })
       .from(bindings)
       .innerJoin(persona, eq(persona.personaId, bindings.personaId))
@@ -1899,15 +1897,28 @@ export class Tenant extends TenantArbiters {
     if (personas.length > 0) return { kind: "InUse", personas };
     const arbiters = this.arbitersNaming(secretSetId);
     if (arbiters.length > 0) return { kind: "ArbiterInUse", arbiters };
-    const deleted = sql.exec("DELETE FROM secret_sets WHERE secret_set_id = ?", secretSetId).rowsWritten > 0;
-    return deleted ? { kind: "Deleted" } : { kind: "NotFound" };
+    return this.deleteSecretSetRow(secretSetId) ? { kind: "Deleted" } : { kind: "NotFound" };
+  }
+
+  private deleteSecretSetRow(secretSetId: string): boolean {
+    const { secretSets } = tenantSchema;
+    return (
+      this.tenantDb
+        .delete(secretSets)
+        .where(eq(secretSets.secretSetId, secretSetId))
+        .returning({ secretSetId: secretSets.secretSetId })
+        .all().length > 0
+    );
   }
 
   protected hasSecretSet(secretSetId: string): boolean {
+    const { secretSets } = tenantSchema;
     return (
-      this.ctx.storage.sql
-        .exec<{ secret_set_id: string }>("SELECT secret_set_id FROM secret_sets WHERE secret_set_id = ?", secretSetId)
-        .toArray().length > 0
+      this.tenantDb
+        .select({ secretSetId: secretSets.secretSetId })
+        .from(secretSets)
+        .where(eq(secretSets.secretSetId, secretSetId))
+        .get() !== undefined
     );
   }
 
@@ -1917,16 +1928,9 @@ export class Tenant extends TenantArbiters {
     sealed: Map<string, SealedMember[]>,
     now: number,
   ): TriggerRouteDelta {
-    const sql = this.ctx.storage.sql;
     switch (write.kind) {
       case "CreateSecretSet":
-        sql.exec(
-          "INSERT INTO secret_sets (secret_set_id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
-          write.secretSetId,
-          write.secretSet.name,
-          now,
-          now,
-        );
+        this.insertSecretSet(write.secretSetId, write.secretSet.name, now);
         this.writeSecrets(write.secretSetId, sealedOf(sealed, write.secretSetId), write.githubUser, now, 0);
         return null;
       case "RewriteSecretSet": {
@@ -1936,7 +1940,7 @@ export class Tenant extends TenantArbiters {
         return null;
       }
       case "DeleteSecretSet":
-        sql.exec("DELETE FROM secret_sets WHERE secret_set_id = ?", write.secretSetId);
+        this.deleteSecretSetRow(write.secretSetId);
         return null;
       case "CreatePersona":
         this.insertPersona(tenantId, newId(), write.persona, now);
@@ -1950,7 +1954,7 @@ export class Tenant extends TenantArbiters {
         return null;
       }
       case "DeletePersona":
-        sql.exec("DELETE FROM personas WHERE tenant_id = ? AND persona_id = ?", tenantId, write.personaId);
+        this.deletePersonaRow(tenantId, write.personaId);
         return null;
       case "Pin":
         this.pin(write.pin, now);
@@ -2066,7 +2070,7 @@ export class Tenant extends TenantArbiters {
       ];
       const union = resolveSecretUnion<{ name: string; provider: string | null }>(names, ({ secretSetId }) => {
         const set = changed.get(secretSetId);
-        if (set === undefined) return memberRows(this.ctx.storage.sql, secretSetId);
+        if (set === undefined) return memberRows(this.tenantDb, secretSetId);
         return set.secrets.map((member) => ({
           name: member.name,
           provider: member.kind === "Variable" ? null : member.provider,
@@ -2140,24 +2144,34 @@ export class Tenant extends TenantArbiters {
   }
 
   protected listPins(): HarnessPin[] {
-    return this.ctx.storage.sql
-      .exec<HarnessPinRow>("SELECT harness, harness_version, updated_at FROM harness_pins ORDER BY harness")
-      .toArray()
-      .map(toPin);
+    const { harnessPins } = tenantSchema;
+    return this.tenantDb
+      .select()
+      .from(harnessPins)
+      .orderBy(harnessPins.harness)
+      .all()
+      .map((row) => HarnessPinSchema.parse(row));
   }
 
   protected pin(pin: HarnessPinWrite, now: number): HarnessPin {
-    this.ctx.storage.sql.exec(
-      `INSERT INTO harness_pins (harness, harness_version, updated_at) VALUES (?, ?, ?)
-      ON CONFLICT (harness) DO UPDATE SET harness_version = excluded.harness_version, updated_at = excluded.updated_at`,
-      pin.harness,
-      pin.harnessVersion,
-      now,
-    );
+    const { harnessPins } = tenantSchema;
+    const { harness, harnessVersion } = pin;
+    this.tenantDb
+      .insert(harnessPins)
+      .values({ harness, harnessVersion, updatedAt: now })
+      .onConflictDoUpdate({ target: harnessPins.harness, set: { harnessVersion, updatedAt: now } })
+      .run();
     return { ...pin, updatedAt: now };
   }
 
   protected unpin(harness: string): boolean {
-    return this.ctx.storage.sql.exec("DELETE FROM harness_pins WHERE harness = ?", harness).rowsWritten > 0;
+    const { harnessPins } = tenantSchema;
+    return (
+      this.tenantDb
+        .delete(harnessPins)
+        .where(eq(harnessPins.harness, harness))
+        .returning({ harness: harnessPins.harness })
+        .all().length > 0
+    );
   }
 }

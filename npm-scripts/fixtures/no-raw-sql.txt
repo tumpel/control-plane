@@ -1,0 +1,13 @@
+sql.exec(statement);
+adapter.sql.exec(statement);
+storage.sql.exec("SELECT 1");
+const database = ctx.storage.sql;
+db.prepare("SELECT 1");
+db.prepare(`SELECT ${value}`);
+db.exec("SELECT ?", value);
+db.exec(`SELECT ${value}`);
+sql.raw(statement);
+
+ROUTE.exec(pathname);
+db.select().from(users).where(eq(users.id, id)).all();
+headers.get("content-type");

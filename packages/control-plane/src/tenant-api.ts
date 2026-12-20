@@ -388,6 +388,12 @@ const ApplyConfigOrArbiterInUseResultSchema = z.object({
     }),
   ]),
 });
+const CreateTriggerOrConnectorNotAttachedResultSchema = z.object({
+  created: z.union([
+    ...CreateTriggerResultSchema.shape.created.options,
+    z.object({ kind: z.literal("ConnectorNotAttached") }),
+  ]),
+});
 export const MAX_CONFIG_CHANGES = 5000;
 
 const ApplyConfigWithConfigWritesInputSchema = ApplyConfigInputSchema.extend({
@@ -591,7 +597,7 @@ export const TENANT_OPERATIONS = {
   completeSubscription: { input: CompleteSubscriptionInputSchema, result: CompleteSubscriptionResultSchema },
   createTrigger: {
     input: CreateTriggerInputSchema.extend({ caller: RequestCallerSchema }),
-    result: CreateTriggerResultSchema,
+    result: CreateTriggerOrConnectorNotAttachedResultSchema,
   },
   listTriggers: { input: ListTriggersInputSchema, result: ListTriggersResultSchema },
   getTrigger: { input: GetTriggerInputSchema, result: GetTriggerResultSchema },
