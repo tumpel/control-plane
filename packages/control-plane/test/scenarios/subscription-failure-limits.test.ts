@@ -4,7 +4,7 @@ import { World } from "./harness/world.ts";
 
 const HOUR = 60 * 60_000;
 
-test("a foreman pauses CrewFailing only after the limit of crew failures in a row, and a crew success resets the count", async (t) => {
+test("crew failures never pause the subscription, and the foreman gets each one with its direction", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -23,7 +23,7 @@ test("a foreman pauses CrewFailing only after the limit of crew failures in a ro
   const subscription = await world.subscribe(foreman, {
     prompt: "hand out the next step of the epic",
     goal: "the epic is merged",
-    events: ["SessionFailed"],
+    events: ["TurnFailed"],
     crewTags: ["crew:epic"],
   });
   const foremanTurn = host.takeOffer();
@@ -36,47 +36,37 @@ test("a foreman pauses CrewFailing only after the limit of crew failures in a ro
   });
   let crewTurn = host.takeOffer();
   assert.equal(crewTurn.sessionId, crew.sessionId);
-  const fails = async (
-    reason: "HarnessReportedError" | "PlanLimitReached" | "PoolExhausted" = "HarnessReportedError",
-  ): Promise<void> => {
+  const fails = async (reason: "HarnessExited" | "CreditExhausted"): Promise<string> => {
     await host.claims(crewTurn);
     await host.says({
       type: "TurnFailed",
       turnId: crewTurn.turnId,
       reason,
-      detail: "workspace routing discovery timed out",
+      detail: "the harness stopped",
       failedAt: new Date(Date.now()).toISOString(),
     });
     await host.answersSnapshot(crew.sessionId);
+    const delivery = host.takeOffer();
+    assert.equal(delivery.sessionId, foreman.sessionId);
+    assert.match(delivery.prompt, new RegExp(`"turnId":"${crewTurn.turnId}"`));
+    await host.claims(delivery);
+    await host.finishes(delivery);
     await world.sendTurn(crew.sessionId, "try again");
     crewTurn = host.takeOffer();
-  };
-  const read = async (): Promise<[string, number]> => {
-    const read = await world.subscription(subscription.subscriptionId);
-    return [read.state, read.crewFailuresInARow];
+    assert.equal(crewTurn.sessionId, crew.sessionId);
+    return delivery.prompt;
   };
 
-  for (let failure = 1; failure <= 9; failure++) await fails();
-  assert.deepEqual(await read(), ["Active", 9]);
-  await fails("PlanLimitReached");
-  await fails("PoolExhausted");
-  assert.deepEqual(await read(), ["Active", 9]);
+  for (let failure = 1; failure <= 12; failure++) await fails("HarnessExited");
+  const credit = await fails("CreditExhausted");
+  assert.match(credit, /QuotaWithoutNearReset/);
+  const read = await world.subscription(subscription.subscriptionId);
+  assert.equal(read.state, "Active");
+  assert.equal(read.crewFailuresInARow, 13);
 
   await host.claims(crewTurn);
   await host.finishes(crewTurn);
-  assert.deepEqual(await read(), ["Active", 0]);
-  await world.sendTurn(crew.sessionId, "build part two");
-  crewTurn = host.takeOffer();
-
-  for (let failure = 1; failure <= 9; failure++) await fails();
-  assert.deepEqual(await read(), ["Active", 9]);
-  await fails();
-  const paused = await world.subscription(subscription.subscriptionId);
-  assert.equal(paused.state, "Paused");
-  assert.deepEqual(paused.state === "Paused" && paused.reason, {
-    kind: "CrewFailing",
-  });
-  assert.equal(paused.crewFailuresInARow, 10);
+  assert.equal((await world.subscription(subscription.subscriptionId)).crewFailuresInARow, 0);
 });
 
 test("a foreman pauses DeliveryFailed only after the limit of delivery failures in a row, and a delivered turn resets the count", async (t) => {
