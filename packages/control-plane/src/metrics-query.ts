@@ -9,10 +9,10 @@ import type {
 } from "@tumpel/schemas";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
+import { metric as instrumentTable } from "./db/metrics-schema.ts";
 import type { Problem, ProblemStatus } from "./http.ts";
 import { type HistogramBin, histogramOfBins, histogramQuantile } from "./metrics-histogram.ts";
 import { DIMENSION_SLOTS, FIRST_SLOT_BLOB } from "./metrics-sink.ts";
-import { metric as instrumentTable } from "./db/metrics-schema.ts";
 import { CHANGE_MERGED_METRIC, CHANGE_MERGED_ORIGIN, type MetricsDb, type MetricsLimits } from "./metrics-store.ts";
 
 export type MetricWindow = z.infer<typeof MetricWindowSchema>;
