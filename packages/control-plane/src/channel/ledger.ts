@@ -14,17 +14,24 @@ type PackReply = {
 type UncapturedRequest = Omit<SnapshotRequest, "capture"> & { capture?: undefined };
 type PersistedControlMessage = StoredControlMessage | PackReply | UncapturedRequest;
 
+const PACK_REPLIES: ReadonlySet<string> = new Set<PackReply["type"]>([
+  "SnapshotChunksHeld",
+  "SnapshotChunkCheckHeld",
+  "SnapshotIndexUpload",
+  "SnapshotPackUploads",
+]);
+
+const packReply = (message: PersistedControlMessage): message is PackReply => PACK_REPLIES.has(message.type);
+
 export const currentMessage = (message: PersistedControlMessage): StoredControlMessage => {
-  if (
-    message.type === "SnapshotChunksHeld" ||
-    message.type === "SnapshotChunkCheckHeld" ||
-    message.type === "SnapshotIndexUpload" ||
-    message.type === "SnapshotPackUploads"
-  ) {
+  if (packReply(message)) {
     return { type: "SnapshotNotStored", snapshotId: message.snapshotId, reason: "Rejected" };
   }
-  if (message.type === "SnapshotRequest" && message.capture === undefined) {
-    return { ...message, capture: message.storageKey.includes(LAYER_SNAPSHOT_PATH) ? "Layer" : "Work" };
+  if (message.type === "SnapshotRequest") {
+    return {
+      ...message,
+      capture: message.capture ?? (message.storageKey.includes(LAYER_SNAPSHOT_PATH) ? "Layer" : "Work"),
+    };
   }
   return message;
 };
