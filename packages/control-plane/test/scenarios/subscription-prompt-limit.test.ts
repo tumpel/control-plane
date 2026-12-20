@@ -70,7 +70,11 @@ test("a failed turn delivered by bare reference still carries its class and dire
   await host.answersSnapshot(sessionId);
 
   type RawPage = { events: Record<string, unknown>[] };
-  const listed = await world.fetch(world.owner, "GET", `/v1/events?afterEventId=0&event=TurnFailed&sessionId=${sessionId}`);
+  const listed = await world.fetch(
+    world.owner,
+    "GET",
+    `/v1/events?afterEventId=0&event=TurnFailed&sessionId=${sessionId}`,
+  );
   const eventId = Number(((await listed.json()) as RawPage).events[0]?.eventId);
   const followed = await world.fetch(
     world.owner,
