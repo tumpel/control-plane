@@ -25,23 +25,29 @@ test("the raw SQL plugin reports each prohibited form once", (t) => {
   );
 
   const path = "packages/control-plane/src/fixture.ts";
-  const source = readFileSync(join(ROOT, "npm-scripts/fixtures/no-raw-sql.txt"), "utf8");
   mkdirSync(join(workspace, dirname(path)), { recursive: true });
-  writeFileSync(join(workspace, path), source);
 
-  const { status, stdout, stderr, error } = spawnSync(BIOME, ["lint", "--reporter=json", path], {
-    cwd: workspace,
-    encoding: "utf8",
-  });
-  assert.ifError(error);
-  assert.equal(status, 1, stderr);
-  const { diagnostics } = JSON.parse(stdout);
-  const lines = diagnostics.map(({ category, location }) => {
-    assert.equal(category, "plugin");
-    return source.slice(0, location.span[0]).split("\n").length;
-  });
-  assert.deepEqual(
-    lines.sort((a, b) => a - b),
-    [1, 2, 3, 4, 5, 6, 7, 8, 9],
-  );
+  const [prohibited, allowed] = readFileSync(join(ROOT, "npm-scripts/fixtures/no-raw-sql.txt"), "utf8")
+    .trimEnd()
+    .split("\n\n");
+  for (const [samples, expectedStatus, expectedCategories] of [
+    [prohibited, 1, ["plugin"]],
+    [allowed, 0, []],
+  ]) {
+    for (const source of samples.split("\n")) {
+      writeFileSync(join(workspace, path), `${source}\n`);
+      const { status, stdout, stderr, error } = spawnSync(BIOME, ["lint", "--reporter=json", path], {
+        cwd: workspace,
+        encoding: "utf8",
+      });
+      assert.ifError(error);
+      const { diagnostics } = JSON.parse(stdout);
+      assert.deepEqual(
+        diagnostics.map(({ category }) => category),
+        expectedCategories,
+        source,
+      );
+      assert.equal(status, expectedStatus, stderr || source);
+    }
+  }
 });
