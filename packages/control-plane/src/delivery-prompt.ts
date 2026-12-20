@@ -12,11 +12,7 @@ export type DeliveryEvent = { event_id: number; payload: string; created_at: num
 type TenantEvent = z.infer<typeof TenantEventSchema>;
 type StartRefusalCode = z.infer<typeof StartRefusalCodeSchema>;
 type FailureReference = { sessionId: string; reason: TurnFailureReason } & FailureRoute;
-type EventReference =
-  | FailureReference
-  | { sessionId: string }
-  | { code: StartRefusalCode }
-  | Record<string, never>;
+type EventReference = FailureReference | { sessionId: string } | { code: StartRefusalCode } | Record<string, never>;
 
 export type DeliveryBatch =
   | { kind: "Batch"; prompt: string; lastEventId: number }
@@ -104,14 +100,16 @@ export const deliveryPrompt = (plan: string, tenantId: string, events: DeliveryE
   if (batch !== null) return batch;
   const [first] = parsed;
   if (first === undefined) return null;
+  if (first.event === "TurnFailed") {
+    const routed = `${plan}\n\n${eventReference(first.eventId, first.event, failureReference(first.sessionId, first.reason))}`;
+    if (routed.length <= DELIVERY_PROMPT_LIMIT) return { kind: "Batch", prompt: routed, lastEventId: first.eventId };
+  }
   const context: EventReference =
     first.event === "StartRefused"
       ? { code: first.refusal.code }
-      : first.event === "TurnFailed"
-        ? failureReference(first.sessionId, first.reason)
-        : "sessionId" in first
-          ? { sessionId: first.sessionId }
-          : {};
+      : "sessionId" in first
+        ? { sessionId: first.sessionId }
+        : {};
   const prompt = `${plan}\n\n${eventReference(first.eventId, first.event, context)}`;
   if (prompt.length > DELIVERY_PROMPT_LIMIT) {
     throw new Error(`event ${first.eventId} does not fit even by reference after a plan the create check admitted`);

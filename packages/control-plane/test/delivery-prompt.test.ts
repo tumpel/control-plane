@@ -87,6 +87,22 @@ test("a delivery prompt delivers by reference an event too long to fit on its ow
   assert.ok(batch.prompt.length <= DELIVERY_PROMPT_LIMIT);
 });
 
+test("a delivery prompt still delivers a failed turn by reference after a plan sized to the reference without its route", () => {
+  const reference = JSON.stringify({
+    eventId: 41,
+    event: "TurnFailed",
+    sessionId: "crew-1",
+    tooLongToInline:
+      "read it in full with GET /v1/events?afterEventId=40&event=TurnFailed&sessionId=crew-1 (tumpel_events_list); it is the first event of the page",
+  });
+  const plan = "p".repeat(DELIVERY_PROMPT_LIMIT - reference.length - 2);
+  assert.deepEqual(deliveryPrompt(plan, "t1", [failed(41, "x".repeat(100000))]), {
+    kind: "Batch",
+    prompt: `${plan}\n\n${reference}`,
+    lastEventId: 41,
+  });
+});
+
 const refusal = (eventId: number, code: string, detail = "") => ({
   event_id: eventId,
   created_at: 1_000,
