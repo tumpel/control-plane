@@ -62,7 +62,7 @@ const signingKey = async (credentials: SigV4Credentials, day: string): Promise<A
 
 export const presignUrl = async (
   credentials: SigV4Credentials,
-  method: PresignMethod,
+  method: PresignMethod | "HEAD",
   origin: string,
   segments: string[],
   expiresInSeconds: number,
