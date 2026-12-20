@@ -109,8 +109,8 @@ const targetEnded = (sessionId: string, state: "Archived" | "Failed"): Response 
   problem(409, {
     code: state === "Archived" ? "SessionArchived" : "SessionFailed",
     title: `Session ${state.toLowerCase()}`,
-    detail: `session ${sessionId} is ${state} and takes no more turns, so no trigger can target it`,
-    fix: "Target a session that is still running, or start a new one",
+    detail: `an archived session cannot be targeted by a trigger (session ${sessionId} is ${state.toLowerCase()})`,
+    fix: "Choose another session, or start a new one",
   });
 
 const sessionMismatch = (sessionId: string, session: { personaId: string; model: string }): Response =>
