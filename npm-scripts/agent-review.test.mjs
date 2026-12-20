@@ -1,20 +1,35 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { approves } from "./agent-review.mjs";
+import { approves, latestReview } from "./agent-review.mjs";
 
-test("approves the comment an app posts on its own pull request when its verdict is approve", () => {
-  const bot = { type: "Bot" };
-  assert.equal(approves({ user: bot, state: "commented", body: "Round 1 verdict: approved. No blockers." }), true);
-  assert.equal(approves({ user: bot, state: "commented", body: "**Verdict: APPROVE.** Posted as a comment." }), true);
-  assert.equal(approves({ user: bot, state: "approved", body: "" }), true);
+const reviewer = { login: "tumpel-dev[bot]" };
+
+test("approves the comment the reviewer posts on its own pull request when its verdict header is approve", () => {
+  assert.equal(approves({ user: reviewer, state: "COMMENTED", body: "Verdict: APPROVED\n\nNo blockers." }), true);
+  assert.equal(approves({ user: reviewer, state: "COMMENTED", body: "**Verdict: APPROVE.** Posted as a comment." }), true);
+  assert.equal(approves({ user: reviewer, state: "APPROVED", body: "" }), true);
 });
 
-test("leaves the status alone for changes requested, a plain comment or a human reviewer", () => {
-  const bot = { type: "Bot" };
-  assert.equal(approves({ user: bot, state: "commented", body: "Verdict: changes requested." }), false);
-  assert.equal(approves({ user: bot, state: "commented", body: "I approve of the naming." }), false);
-  assert.equal(approves({ user: bot, state: "commented", body: null }), false);
-  assert.equal(approves({ user: bot, state: "changes_requested", body: "Verdict: approve" }), false);
-  assert.equal(approves({ user: { type: "User" }, state: "commented", body: "Verdict: approve" }), false);
-  assert.equal(approves({ user: { type: "User" }, state: "approved", body: "" }), false);
+test("leaves the status alone for changes requested, a plain comment or another reviewer", () => {
+  assert.equal(approves({ user: reviewer, state: "COMMENTED", body: "Verdict: CHANGES_REQUESTED" }), false);
+  assert.equal(
+    approves({ user: reviewer, state: "COMMENTED", body: "Verdict: CHANGES_REQUESTED\n\n> Verdict: approve" }),
+    false,
+  );
+  assert.equal(approves({ user: reviewer, state: "COMMENTED", body: "I approve. Verdict: approve" }), false);
+  assert.equal(approves({ user: reviewer, state: "COMMENTED", body: null }), false);
+  assert.equal(approves({ user: reviewer, state: "CHANGES_REQUESTED", body: "Verdict: approve" }), false);
+  assert.equal(approves({ user: { login: "other-app[bot]" }, state: "APPROVED", body: "" }), false);
+  assert.equal(approves({ user: { login: "someone" }, state: "COMMENTED", body: "Verdict: approve" }), false);
+});
+
+test("judges the reviewer's last review of the head commit", () => {
+  const reviews = [
+    { user: reviewer, commit_id: "head", state: "APPROVED" },
+    { user: reviewer, commit_id: "head", state: "COMMENTED", body: "Verdict: CHANGES_REQUESTED" },
+    { user: { login: "someone" }, commit_id: "head", state: "APPROVED" },
+    { user: reviewer, commit_id: "old", state: "APPROVED" },
+  ];
+  assert.equal(latestReview(reviews, "head").state, "COMMENTED");
+  assert.equal(latestReview(reviews, "new"), undefined);
 });

@@ -1,31 +1,36 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-const APPROVING_COMMENT = /\bverdict:\W*approved?\b/i;
+const REVIEWER = "tumpel-dev[bot]";
+const VERDICT_HEADER = /^\W*verdict:\W*(\w+)/i;
 
-export const approves = (review) =>
-  review.user.type === "Bot" &&
-  (review.state === "approved" || (review.state === "commented" && APPROVING_COMMENT.test(review.body ?? "")));
+export const approves = (review) => {
+  if (review.user.login !== REVIEWER) return false;
+  if (review.state === "APPROVED") return true;
+  if (review.state !== "COMMENTED") return false;
+  const header = (review.body ?? "").trim().split("\n")[0];
+  return /^approved?$/i.test(header.match(VERDICT_HEADER)?.[1] ?? "");
+};
+
+export const latestReview = (reviews, sha) =>
+  reviews.filter((review) => review.commit_id === sha && review.user.login === REVIEWER).at(-1);
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const { review, repository } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
-  if (approves(review)) {
-    execFileSync(
-      "gh",
-      [
-        "api",
-        `repos/${repository.full_name}/statuses/${review.commit_id}`,
-        "-f",
-        "state=success",
-        "-f",
-        "context=agent-review",
-        "-f",
-        `description=Approved by ${review.user.login}`,
-        "-f",
-        `target_url=${review.html_url}`,
-      ],
-      { stdio: "inherit" },
+  const { GITHUB_REPOSITORY: repository, HEAD_SHA: sha, PULL: pull } = process.env;
+  const gh = (...args) => JSON.parse(execFileSync("gh", ["api", ...args], { encoding: "utf8" }));
+  const review = latestReview(gh("--paginate", "--slurp", `repos/${repository}/pulls/${pull}/reviews`).flat(), sha);
+  const current = gh(`repos/${repository}/commits/${sha}/statuses`).find((status) => status.context === "agent-review");
+  if (review && approves(review) && current?.state !== "success") {
+    gh(
+      `repos/${repository}/statuses/${sha}`,
+      "-f",
+      "state=success",
+      "-f",
+      "context=agent-review",
+      "-f",
+      `description=Approved by ${REVIEWER}`,
+      "-f",
+      `target_url=${review.html_url}`,
     );
   }
 }
