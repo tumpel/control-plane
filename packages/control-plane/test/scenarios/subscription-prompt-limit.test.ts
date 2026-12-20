@@ -51,3 +51,39 @@ test("subscription creation and delivery accept 100000 characters and refuse one
   assert.equal(refused.status, 400);
   assert.equal(ProblemSchema.parse(await refused.json()).title, "Plan and goal too long");
 });
+
+test("a failed turn delivered by bare reference still carries its class and direction when followed", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1");
+  host.quiet();
+  const { sessionId } = await world.startSession({ prompt: "build the crew task", tags: [] });
+  const offer = host.takeOffer();
+  await host.claims(offer);
+  await host.says({
+    type: "TurnFailed",
+    turnId: offer.turnId,
+    reason: "HarnessOutOfMemory",
+    detail: "x".repeat(16384),
+    failedAt: new Date().toISOString(),
+  });
+  await host.answersSnapshot(sessionId);
+
+  type RawPage = { events: Record<string, unknown>[] };
+  const listed = await world.fetch(world.owner, "GET", `/v1/events?afterEventId=0&event=TurnFailed&sessionId=${sessionId}`);
+  const eventId = Number(((await listed.json()) as RawPage).events[0]?.eventId);
+  const followed = await world.fetch(
+    world.owner,
+    "GET",
+    `/v1/events?afterEventId=${eventId - 1}&event=TurnFailed&sessionId=${sessionId}`,
+  );
+  assert.equal(followed.status, 200);
+  const [first] = ((await followed.json()) as RawPage).events;
+  assert.ok(first);
+  assert.equal(first.reason, "HarnessOutOfMemory");
+  assert.equal(first.class, "RuntimeInstability");
+  assert.equal(
+    first.direction,
+    "The box ran out of memory. Resend with lighter work, such as fewer parallel builds, or ask a person for more boxMemoryMib.",
+  );
+});

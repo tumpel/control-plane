@@ -1,6 +1,7 @@
 import {
   type ProblemCodeSchema,
   SubscriptionPausedByRequestSchema,
+  type TenantEventSchema,
   TriggerStartRefusalSchema,
   type TurnFailureReasonSchema,
 } from "@tumpel/schemas";
@@ -10,6 +11,7 @@ import { boundedTo } from "./bounded-detail.ts";
 export type TurnFailureReason = z.infer<typeof TurnFailureReasonSchema>;
 type ProblemCode = z.infer<typeof ProblemCodeSchema>;
 type TriggerStartRefusal = z.infer<typeof TriggerStartRefusalSchema>;
+type TenantEvent = z.infer<typeof TenantEventSchema>;
 
 export const REPEATED_NON_TRANSIENT_FAILURE_LIMIT = 2;
 
@@ -119,6 +121,9 @@ export const FAILURE_ROUTES: Record<TurnFailureReason, FailureRoute> = {
   RateLimited: platform("The host sent too many frames. Send the turn again later."),
   Cancelled: route("Cancelled", "A person cancelled the turn. Do not resend it unless they ask."),
 };
+
+export const routedEvent = (event: TenantEvent) =>
+  event.event === "TurnFailed" ? { ...event, ...FAILURE_ROUTES[event.reason] } : event;
 
 const NON_TRANSIENT_FAILURE_CODES: Partial<Record<TurnFailureReason, ProblemCode>> = {
   RepositoryCloneFailed: "RepositoryUnreadable",
