@@ -103,10 +103,7 @@ test("a webhook endpoint's life and a pause push that reaches one device and ret
   const { subscriptions } = PushListSchema.parse(
     await world.call("listPushSubscriptions", { tenantId: TENANT_ID, principalId: PRINCIPAL_ID }),
   );
-  assert.deepEqual(
-    subscriptions.map(({ status }) => status.delivery).sort(),
-    ["Delivering", "Failed"],
-  );
+  assert.deepEqual(subscriptions.map(({ status }) => status.delivery).sort(), ["Delivering", "Failed"]);
 
   await measure("move the owner's device to another principal", () => registerOwner("principal-other"));
   const [retired] = subscriptions.filter(({ status }) => status.delivery === "Failed");
