@@ -28,6 +28,7 @@ You review one PR for patterns. Code that is not needed goes. Code that is neede
 9. A fix at the call site. Grep every caller of the shared function. When they share the fault, the fix moves into the function.
 10. Hand-written types that TypeSpec generates (`rules/typespec.md`).
 11. A document or config in the wrong place. Propose the smallest place it can live.
+12. A second copy of a package already in the dependency tree: a new npm alias or tarball URL for a package another entry installs, or two releases of one package side by side. This is a blocking finding. Upgrade the single dependency and fix its callers.
 
 ## Tests
 
