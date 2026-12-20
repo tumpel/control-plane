@@ -1,4 +1,4 @@
-import { ChannelProtocol, CloseCode, HostMessageSchema, StoredHostFrameSchema } from "@tumpel/schemas";
+import { ChannelProtocol, CloseCode, HostMessageSchema, StoredHostFrameSchema } from "@tumpel/channel-schemas";
 import {
   ANTIGRAVITY_CHANNEL_PROTOCOL,
   ANTIGRAVITY_GUEST_PROTOCOL,
@@ -7,6 +7,7 @@ import {
   type BoxHold,
   type BoxOrder,
   CHANNEL_PROTOCOL_NEWEST,
+  CHANNEL_PROTOCOL_OLDEST,
   type ControlEnvelope,
   type ControlMessage,
   DISK_FREE_CHANNEL_PROTOCOL,
@@ -63,11 +64,7 @@ export const CONTROL_MESSAGE_VERSIONS: MessageVersions = {
   TurnClaimed: ChannelProtocol.Oldest,
   TurnCancel: ChannelProtocol.Oldest,
   SnapshotRequest: ChannelProtocol.Oldest,
-  SnapshotChunksHeld: ChannelProtocol.Oldest,
-  SnapshotChunkCheckHeld: 40,
-  SnapshotIndexUpload: 40,
   SnapshotNotStored: 42,
-  SnapshotPackUploads: ChannelProtocol.Oldest,
   RestoreDownloads: ChannelProtocol.Oldest,
   BoxTeardown: ChannelProtocol.Oldest,
   BoxDiscard: ChannelProtocol.Oldest,
@@ -182,6 +179,7 @@ export const prepare = async (stored: StoredControlMessage, context: ControlCont
     credential,
     lastLineSeq,
     snapshots,
+    prebuildLayers,
     personaFiles,
     tools,
     image,
@@ -195,6 +193,7 @@ export const prepare = async (stored: StoredControlMessage, context: ControlCont
     credential,
     lastLineSeq,
     snapshots,
+    prebuildLayers,
     personaFiles,
     tools,
     image,
@@ -416,11 +415,11 @@ const helloVersion = (connection: ControlConnection, text: string, context: Cont
   const { protocolVersion, channelProtocolOldest } = greeting.value;
   const oldest = channelProtocolOldest ?? protocolVersion;
   const negotiated = Math.min(protocolVersion, CHANNEL_PROTOCOL_NEWEST);
-  if (negotiated >= Math.max(oldest, ChannelProtocol.Oldest)) return negotiated;
+  if (negotiated >= Math.max(oldest, CHANNEL_PROTOCOL_OLDEST)) return negotiated;
   return close(
     context.port,
     CloseCode.UnsupportedVersion,
-    `${oldest === protocolVersion ? `protocol version ${protocolVersion} is` : `protocol versions ${oldest} to ${protocolVersion} are`} not supported; this control plane speaks ${ChannelProtocol.Oldest} to ${CHANNEL_PROTOCOL_NEWEST}, update the supervisor`,
+    `${oldest === protocolVersion ? `protocol version ${protocolVersion} is` : `protocol versions ${oldest} to ${protocolVersion} are`} not supported; this control plane speaks ${CHANNEL_PROTOCOL_OLDEST} to ${CHANNEL_PROTOCOL_NEWEST}, update the supervisor`,
   );
 };
 

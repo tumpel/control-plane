@@ -16,7 +16,6 @@ import {
   type SessionTagsOverLimitSchema,
   type SessionTagsPatchSchema,
   type SetSessionTagsResultSchema,
-  SnapshotRootSchema,
   SnapshotSchema,
   type StartedSessionFromIssueSchema,
   type StartedSessionSchema,
@@ -31,7 +30,7 @@ import {
   type TurnSendSchema,
 } from "@tumpel/schemas";
 import { SessionSummarySchema } from "@tumpel/session-list-schemas";
-import { and, eq, gt, inArray, lte, ne, or, sql as query } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, like, lte, ne, or, type SQL, sql as query } from "drizzle-orm";
 import type { z } from "zod";
 import { boundedTo, turnFailureDetail } from "./bounded-detail.ts";
 import { HOLDS_CHANNEL_PROTOCOL } from "./channel/control.ts";
@@ -44,6 +43,7 @@ import type {
   HostMessage,
   HostReportedHealth,
   PersonaFileDownload,
+  PrebuildLayerDownload,
   PreparedOffer,
   ReportedUsage,
   SnapshotDownload,
@@ -105,7 +105,6 @@ import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
 import { metricSink } from "./metrics-sink.ts";
 import { CHANGE_MERGED_METRIC, changeMergedPointOf } from "./metrics-store.ts";
-import { PackCleanup } from "./pack-cleanup.ts";
 import { personaFileKey, sha256Hex } from "./persona-files";
 import {
   type BoxSize,
@@ -158,22 +157,17 @@ import { drawSessionName } from "./session-names.ts";
 import { why } from "./sessions.ts";
 import { presenceGraceMs, settingsOf, turnCredentialSeconds } from "./settings";
 import {
-  type DraftPart,
   draftKey,
-  draftPartKey,
   draftPartObjects,
-  draftPartOf,
-  draftParts,
-  draftPrefix,
-  heldPlacements,
   indexKey,
-  MAX_CLOSED_PACKS,
-  MAX_INDEX_BYTES,
-  MAX_PACKS_PER_MANIFEST,
+  LAYER_SNAPSHOT_PATH,
+  LEGACY_SNAPSHOT_PATH,
+  legacySnapshot,
   packKey,
   packListKey,
+  packsPrefix,
   STORE_DELETE_BATCH,
-} from "./snapshot-manifests.ts";
+} from "./snapshot-keys.ts";
 import { STEER_CONNECTOR_ID, STEER_SETTINGS_PATH, steerSettings } from "./steer.ts";
 import { storageFailed } from "./storage.ts";
 import { clearSupersededFailure, forgetSupervisorUpdates, type SupervisorUpdateMessage } from "./supervisor-updates";
@@ -565,7 +559,8 @@ type LayerAbsence = Extract<SessionPrebuildLayer, { layer: "None" }>;
 
 type LayerRecord = { layer: "Prebuild"; prebuildId: string } | LayerAbsence;
 
-type PrebuildLayer = { record: LayerRecord; restored: StoredSnapshotRow[] };
+type LayerSnapshotRow = StoredSnapshotRow & { layer_digest: string };
+type PrebuildLayer = { record: LayerRecord; restored: LayerSnapshotRow[] };
 
 type SnapshotRequestRow = {
   snapshot_id: string;
@@ -639,12 +634,9 @@ const BUDGET_START = (turn: string): string =>
     AND (e.created_at, e.turn_id) < (${turn}.created_at, ${turn}.turn_id)), 0))`;
 const PREBUILD_FIX = "Fix what the detail names, then start the prebuild again with rebuild set";
 
-export type TenantHostMessage = Exclude<HostMessage, SupervisorUpdateMessage | { type: "SnapshotUploadsRenew" }>;
+export type TenantHostMessage = Exclude<HostMessage, SupervisorUpdateMessage>;
 export type SessionHostMessage = Exclude<TenantHostMessage, { type: "ClaudeSetupBoxUrl" | "ClaudeSetupBoxFailed" }>;
-type ChunkAsk = Extract<
-  SessionHostMessage,
-  { type: "SnapshotChunks" | "SnapshotChunkCheck" | "SnapshotIndexAsk" | "SnapshotPacks" | "RestoreChunks" }
->;
+type RestoreChunks = Extract<SessionHostMessage, { type: "RestoreChunks" }>;
 type CloneFailed = Extract<SessionHostMessage, { type: "TurnRepositoryCloneFailed" }>;
 type TurnFailed = Extract<SessionHostMessage, { type: "TurnFailed" }>;
 type TurnClaim = Extract<SessionHostMessage, { type: "TurnClaim" }>;
@@ -652,17 +644,8 @@ type TurnEvent = Extract<
   SessionHostMessage,
   { type: "TurnImageFetching" | "TurnRepositoryReady" | "TurnLines" | "TurnComplete" }
 >;
-type ChunkReply = Extract<
-  StoredControlMessage,
-  {
-    type:
-      | "SnapshotChunksHeld"
-      | "SnapshotChunkCheckHeld"
-      | "SnapshotIndexUpload"
-      | "SnapshotPackUploads"
-      | "RestoreDownloads";
-  }
->;
+type RestoreDownloads = Extract<StoredControlMessage, { type: "RestoreDownloads" }>;
+type SnapshotCapture = Extract<BoxOrder, { type: "SnapshotRequest" }>["capture"];
 type StoredTurnOffer = Extract<StoredControlMessage, { type: "TurnOffer" }>;
 type SnapshotNotStored = Extract<StoredControlMessage, { type: "SnapshotNotStored" }>;
 type Handoff = { hostId: string; offer: StoredTurnOffer };
@@ -686,7 +669,7 @@ export type Refused = { type: "Refused"; reason: string };
 type OfferedTurn = { type: "Offered"; turn: TurnRow; session: SessionRow };
 export type HostReply =
   | Refused
-  | ChunkReply
+  | RestoreDownloads
   | Extract<StoredControlMessage, { type: "BoxDiscard" | "ClaudeSetupBoxDiscard" | "TurnClaimed" | "TurnWithdrawn" }>
   | StoredTurnOffer
   | TurnHandoff;
@@ -1015,14 +998,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private async prebuildStored(
     tenantId: string,
     request: SnapshotRequestRow,
-    sizeBytes: number,
+    { sizeBytes, digest }: Extract<HostMessage, { type: "SnapshotDone" }>,
     now: number,
   ): Promise<void> {
     const prebuild = this.hostPrebuild(request.session_id);
     if (prebuild === null) return;
-    const root = await this.env.STORE.get(request.storage_key);
-    if (root === null) throw new Error(`snapshot root ${request.storage_key} was stored a moment ago and is gone`);
-    const digest = await sha256Hex(new Uint8Array(await root.arrayBuffer()));
     const sql = this.ctx.storage.sql;
     const done = this.ctx.storage.transactionSync(() => {
       const moved = sql.exec(
@@ -1088,43 +1068,55 @@ export abstract class TenantSessions extends DurableObject<Env> {
         `the current release carries no base image for ${PREBUILD_ARCHITECTURE}, the image prebuilds build on; ask the operator to publish a release with one to start from a prebuild`,
       );
     }
-    const sql = this.ctx.storage.sql;
-    const [layer] = sql
-      .exec<StoredSnapshotRow & { prebuild_id: string }>(
-        `SELECT snapshots.snapshot_id, snapshots.snapshot_seq, snapshots.storage_key, prebuilds.prebuild_id FROM prebuilds
-        JOIN prebuild_sessions USING (prebuild_id) JOIN snapshots ON snapshots.session_id = prebuild_sessions.session_id
-        JOIN sessions ON sessions.session_id = prebuild_sessions.session_id
-        WHERE sessions.state != 'Archived' AND prebuilds.repository = ? AND prebuilds.guest_image_digest = ? AND prebuilds.state = 'Done'
-        ORDER BY prebuilds.created_at DESC, snapshots.snapshot_seq DESC LIMIT 1`,
-        session.repository,
-        base.imageDigest,
-      )
-      .toArray();
+    const { prebuildLayers, prebuildSessions, prebuilds, sessions, snapshots } = tenantSchema;
+    const layers = (onImage: SQL | undefined) =>
+      durableDb(this.ctx.storage, tenantSchema)
+        .select({
+          snapshot_id: snapshots.snapshotId,
+          snapshot_seq: snapshots.snapshotSeq,
+          storage_key: snapshots.storageKey,
+          layer_digest: prebuildLayers.layerDigest,
+          prebuild_id: prebuilds.prebuildId,
+        })
+        .from(prebuilds)
+        .innerJoin(prebuildLayers, eq(prebuildLayers.prebuildId, prebuilds.prebuildId))
+        .innerJoin(prebuildSessions, eq(prebuildSessions.prebuildId, prebuilds.prebuildId))
+        .innerJoin(sessions, eq(sessions.sessionId, prebuildSessions.sessionId))
+        .innerJoin(snapshots, eq(snapshots.sessionId, prebuildSessions.sessionId))
+        .where(
+          and(
+            eq(prebuilds.repository, session.repository),
+            eq(prebuilds.state, "Done"),
+            ne(sessions.state, "Archived"),
+            like(snapshots.storageKey, `%${LAYER_SNAPSHOT_PATH}%`),
+            onImage,
+          ),
+        )
+        .orderBy(desc(prebuilds.createdAt), desc(snapshots.snapshotSeq))
+        .limit(1)
+        .get();
+    const layer = layers(eq(prebuilds.guestImageDigest, base.imageDigest));
     if (layer === undefined) {
-      const [other] = sql
-        .exec("SELECT 1 FROM prebuilds WHERE repository = ? AND state = 'Done' LIMIT 1", session.repository)
-        .toArray();
-      if (other === undefined) {
+      if (layers(undefined) === undefined) {
         return none(
           "NoPrebuild",
-          `${session.repository} has no stored prebuild; start a prebuild of it so later sessions start from its layer`,
+          `${session.repository} has no stored prebuild layer; start a prebuild of it so later sessions start from its layer`,
         );
       }
       return none(
         "OtherGuestImage",
-        `every stored prebuild of ${session.repository} is built on another base image than ${base.imageDigest}, the base of the current release; start a prebuild of it again so later sessions start from its layer`,
+        `every stored prebuild layer of ${session.repository} is built on another base image than ${base.imageDigest}, the base of the current release; start a prebuild of it again so later sessions start from its layer`,
       );
     }
     return { record: { layer: "Prebuild", prebuildId: layer.prebuild_id }, restored: [layer] };
   }
 
-  protected readonly cleanup = new PackCleanup();
   private readonly drainsTouched = new Set<string>();
   private readonly deleting = new Map<string, Promise<SessionDeleted>>();
 
   protected async armAlarm(sendingTurnId?: string, pushRecoveryAt?: number): Promise<void> {
     const storage = this.ctx.storage;
-    await armTenantAlarm(storage, await this.cleanup.dueAt(storage), sendingTurnId, pushRecoveryAt);
+    await armTenantAlarm(storage, sendingTurnId, pushRecoveryAt);
   }
 
   protected async flushSnapshotDeletions(tenantId: string, now: number): Promise<boolean> {
@@ -4445,7 +4437,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (discards) await this.host(session.host_id).send({ type: "BoxDiscard", sessionId, boxId: session.box_id });
     if (restoring !== undefined) return { kind: "Archived", session: this.presentSession(tenantId, sessionId) };
     if (storageKeys.length > 0) await this.flushSnapshotDeletions(tenantId, now);
-    await this.cleanup.request(this.ctx.storage, now);
+    await this.dropLegacyPacks(tenantId, storageKeys);
     return { kind: "Archived", session: this.presentSession(tenantId, sessionId) };
   }
 
@@ -4530,7 +4522,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     );
     await this.deleteObjects([...(await this.objectKeys(older)), ...(await this.objectKeys(failed))]);
     this.ctx.storage.transactionSync(() => this.releaseSnapshots(older));
-    if (older.length + failed.length > 0) await this.cleanup.request(this.ctx.storage, now);
+    await this.dropLegacyPacks(
+      tenantId,
+      older.map(({ storage_key }) => storage_key),
+    );
     await this.archiveSupersededPrebuilds(tenantId, now);
   }
 
@@ -4542,17 +4537,39 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async objectKeys(snapshots: { storage_key: string }[]): Promise<string[]> {
     const keys = [];
-    for (const snapshot of snapshots) {
-      const parts = await draftPartObjects(this.env.STORE, snapshot.storage_key);
-      keys.push(
-        snapshot.storage_key,
-        packListKey(snapshot.storage_key),
-        draftKey(snapshot.storage_key),
-        ...parts.map(({ key }) => key),
-        indexKey(snapshot.storage_key),
-      );
+    for (const { storage_key } of snapshots) {
+      keys.push(storage_key);
+      if (!legacySnapshot(storage_key)) continue;
+      const parts = await draftPartObjects(this.env.STORE, storage_key);
+      keys.push(packListKey(storage_key), draftKey(storage_key), ...parts.map(({ key }) => key), indexKey(storage_key));
     }
     return keys;
+  }
+
+  private async dropLegacyPacks(tenantId: string, removed: readonly string[]): Promise<void> {
+    if (!removed.some(legacySnapshot)) return;
+    const { snapshotFailures, snapshotRequests, snapshots } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const legacy = `%${LEGACY_SNAPSHOT_PATH}%`;
+    const held =
+      db.select({ snapshotId: snapshots.snapshotId }).from(snapshots).where(like(snapshots.storageKey, legacy)).get() ??
+      db
+        .select({ snapshotId: snapshotRequests.snapshotId })
+        .from(snapshotRequests)
+        .where(like(snapshotRequests.storageKey, legacy))
+        .get() ??
+      db
+        .select({ snapshotId: snapshotFailures.snapshotId })
+        .from(snapshotFailures)
+        .where(like(snapshotFailures.storageKey, legacy))
+        .get();
+    if (held !== undefined) return;
+    const prefix = packsPrefix(tenantId);
+    for (;;) {
+      const listed = await this.env.STORE.list({ prefix });
+      await this.deleteObjects(listed.objects.map(({ key }) => key));
+      if (!listed.truncated) return;
+    }
   }
 
   private async deleteObjects(keys: string[]): Promise<void> {
@@ -5422,10 +5439,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
       )
       .toArray();
     this.recordImage(turnId, guest.image, now);
-    const restored =
-      stored.length > 0 ? stored : this.firstBox(session, prebuild !== null, guest.host, guest.release, now);
+    const layer = this.offeredLayer(session, prebuild !== null, guest.host, guest.release);
+    if (stored.length === 0) this.recordLayer(session.session_id, layer.record, now);
     const credentialSeconds = turnCredentialSeconds(settings);
-    const snapshots = await this.downloads(restored, credentialSeconds, now);
+    const snapshots = await this.downloads(stored, credentialSeconds, now);
+    const prebuildLayers = await this.layerDownloads(layer.restored, credentialSeconds, now);
     const files =
       prebuild === null ? await this.personaFiles(tenantId, session.persona_id, credentialSeconds, now) : [];
     const inbox =
@@ -5447,6 +5465,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       },
       lastLineSeq: session.last_line_seq,
       snapshots,
+      prebuildLayers,
       personaFiles,
       tools: [],
       image: guest.image,
@@ -5456,25 +5475,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  private firstBox(
-    session: SessionRow,
-    buildsPrebuild: boolean,
-    host: HostEntry,
-    release: ReleaseRead,
-    now: number,
-  ): StoredSnapshotRow[] {
-    const picked: PrebuildLayer = buildsPrebuild
-      ? {
-          record: {
-            layer: "None",
-            reason: "BuildsPrebuild",
-            detail: `the session builds a prebuild of ${session.repository}, so its box starts from the guest image alone`,
-          },
-          restored: [],
-        }
-      : this.prebuildLayer(session, host, release);
-    this.recordLayer(session.session_id, picked.record, now);
-    return picked.restored;
+  private offeredLayer(session: SessionRow, buildsPrebuild: boolean, host: HostEntry, release: ReleaseRead): PrebuildLayer {
+    if (!buildsPrebuild) return this.prebuildLayer(session, host, release);
+    return {
+      record: {
+        layer: "None",
+        reason: "BuildsPrebuild",
+        detail: `the session builds a prebuild of ${session.repository}, so its box starts from the guest image alone`,
+      },
+      restored: [],
+    };
   }
 
   private async personaFiles(
@@ -5510,24 +5520,44 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private async downloads(stored: StoredSnapshotRow[], seconds: number, now: number): Promise<SnapshotDownload[]> {
-    if (stored.length === 0) return [];
+    const downloads: SnapshotDownload[] = [];
+    for (const row of stored) {
+      const format = legacySnapshot(row.storage_key) ? "LegacyRoot" : "Work";
+      downloads.push({ ...(await this.signedDownload(row, seconds, now)), format });
+    }
+    return downloads;
+  }
+
+  private async layerDownloads(
+    layers: LayerSnapshotRow[],
+    seconds: number,
+    now: number,
+  ): Promise<PrebuildLayerDownload[]> {
+    const downloads: PrebuildLayerDownload[] = [];
+    for (const layer of layers) {
+      downloads.push({ ...(await this.signedDownload(layer, seconds, now)), digest: layer.layer_digest });
+    }
+    return downloads;
+  }
+
+  private async signedDownload(
+    row: StoredSnapshotRow,
+    seconds: number,
+    now: number,
+  ): Promise<Omit<SnapshotDownload, "format">> {
     const signer = signerOf(
       this.env,
       this.env.R2_BUCKET_NAME,
       this.env.R2_ACCESS_KEY_ID,
       this.env.R2_SECRET_ACCESS_KEY,
     );
-    const snapshots: SnapshotDownload[] = [];
-    for (const row of stored) {
-      snapshots.push({
-        snapshotId: row.snapshot_id,
-        snapshotSeq: row.snapshot_seq,
-        storageKey: row.storage_key,
-        downloadUrl: await signer.presign("GET", row.storage_key, seconds, new Date(now)),
-        downloadExpiresAt: iso(now + seconds * 1000),
-      });
-    }
-    return snapshots;
+    return {
+      snapshotId: row.snapshot_id,
+      snapshotSeq: row.snapshot_seq,
+      storageKey: row.storage_key,
+      downloadUrl: await signer.presign("GET", row.storage_key, seconds, new Date(now)),
+      downloadExpiresAt: iso(now + seconds * 1000),
+    };
   }
 
   protected async hostEntry(tenantId: string, hostId: string): Promise<HostEntry> {
@@ -5545,10 +5575,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     hostId: string,
     message: SessionHostMessage,
   ): Promise<HostReply | null> {
-    if (message.type === "SnapshotChunks") return this.snapshotChunks(tenantId, hostId, message);
-    if (message.type === "SnapshotChunkCheck") return this.snapshotChunkCheck(tenantId, hostId, message);
-    if (message.type === "SnapshotIndexAsk") return this.snapshotIndexAsk(tenantId, hostId, message);
-    if (message.type === "SnapshotPacks") return this.snapshotPacks(tenantId, hostId, message);
     if (message.type === "RestoreChunks") return this.restoreChunks(tenantId, message);
     if ((message.type === "TurnComplete" || message.type === "TurnFailed") && message.credentialFile !== undefined) {
       const offered = this.offeredTurn(hostId, message);
@@ -5574,29 +5600,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return null;
   }
 
-  private snapshotUploadWindow(
-    tenantId: string,
-    hostId: string,
-    snapshotId: string,
-  ): { request: SnapshotRequestRow; now: number; expiresAt: number; seconds: number } | Refused {
-    const [request] = this.ctx.storage.sql
-      .exec<SnapshotRequestRow & { created_at: number }>(
-        "SELECT snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key, created_at FROM snapshot_requests WHERE snapshot_id = ?",
-        snapshotId,
-      )
-      .toArray();
-    if (request === undefined) return refused(`snapshot ${snapshotId} has no pending upload request`);
-    if (this.sessionRow(request.session_id)?.host_id !== hostId) {
-      return refused(
-        `host ${hostId} sent chunks of snapshot ${snapshotId} of tenant ${tenantId}, which it was not asked for`,
-      );
-    }
-    const now = Date.now();
-    const seconds = this.uploadSecondsLeft(request.created_at, now);
-    if (seconds < 1) return refused(`the upload window for snapshot ${snapshotId} has expired`);
-    return { request, now, expiresAt: this.uploadExpiresAt(request.created_at), seconds };
-  }
-
   private uploadExpiresAt(createdAt: number): number {
     return createdAt + settingsOf(this.env).snapshotDeadlineSeconds * 1000;
   }
@@ -5605,164 +5608,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return Math.floor((this.uploadExpiresAt(createdAt) - now) / 1000);
   }
 
-  private snapshotChunks(
-    tenantId: string,
-    hostId: string,
-    message: Extract<ChunkAsk, { type: "SnapshotChunks" }>,
-  ): ChunkReply | Refused {
-    const window = this.snapshotUploadWindow(tenantId, hostId, message.snapshotId);
-    if ("type" in window) return window;
-    return { type: "SnapshotChunksHeld", snapshotId: message.snapshotId, part: message.part, held: [] };
-  }
-
-  private previousSnapshot(sessionId: string): { storage_key: string } | undefined {
-    const [previous] = this.ctx.storage.sql
-      .exec<{ storage_key: string }>(
-        `SELECT storage_key FROM (
-          SELECT 0 AS source, snapshot_seq, storage_key FROM snapshots WHERE session_id = ?1
-          UNION ALL SELECT 1, snapshots.snapshot_seq, snapshots.storage_key FROM session_prebuild_layers
-          JOIN prebuild_sessions USING (prebuild_id) JOIN snapshots ON snapshots.session_id = prebuild_sessions.session_id
-          WHERE session_prebuild_layers.session_id = ?1
-        ) ORDER BY source, snapshot_seq DESC LIMIT 1`,
-        sessionId,
-      )
-      .toArray();
-    return previous;
-  }
-
-  private async snapshotChunkCheck(
-    tenantId: string,
-    hostId: string,
-    message: Extract<ChunkAsk, { type: "SnapshotChunkCheck" }>,
-  ): Promise<ChunkReply | Refused> {
-    const window = this.snapshotUploadWindow(tenantId, hostId, message.snapshotId);
-    if ("type" in window) return window;
-    const noIndex = refused("the session's previous snapshot has no chunk index, so this snapshot uploads its chunks");
-    const previous = this.previousSnapshot(window.request.session_id);
-    if (previous === undefined) return noIndex;
-    const held = await heldPlacements(this.env.STORE, previous.storage_key, message.digests);
-    if (held.kind === "NoIndex") return noIndex;
-    if (held.kind === "BadHeader") {
-      console.error(`ChunkIndexUnreadable: ${held.detail}`);
-      return noIndex;
-    }
-    if (held.kind !== "Read") {
-      return refused(`host ${hostId} checked chunks of snapshot ${message.snapshotId}, but ${held.detail}`);
-    }
-    return { type: "SnapshotChunkCheckHeld", snapshotId: message.snapshotId, check: message.check, held: held.value };
-  }
-
-  private async snapshotIndexAsk(
-    tenantId: string,
-    hostId: string,
-    message: Extract<ChunkAsk, { type: "SnapshotIndexAsk" }>,
-  ): Promise<ChunkReply | Refused> {
-    if (message.sizeBytes > MAX_INDEX_BYTES) {
-      return refused(
-        `host ${hostId} asked to upload a ${message.sizeBytes}-byte index of snapshot ${message.snapshotId}, above the ${MAX_INDEX_BYTES} of the largest snapshot's index`,
-      );
-    }
-    const window = this.snapshotUploadWindow(tenantId, hostId, message.snapshotId);
-    if ("type" in window) return window;
-    const url = await signerOf(
-      this.env,
-      this.env.R2_BUCKET_NAME,
-      this.env.R2_ACCESS_KEY_ID,
-      this.env.R2_SECRET_ACCESS_KEY,
-    ).presignChecked(
-      indexKey(window.request.storage_key),
-      message.digest,
-      message.sizeBytes,
-      window.seconds,
-      new Date(window.now),
-    );
-    return {
-      type: "SnapshotIndexUpload",
-      snapshotId: message.snapshotId,
-      url,
-      uploadExpiresAt: iso(window.expiresAt),
-    };
-  }
-
-  private async snapshotPacks(
-    tenantId: string,
-    hostId: string,
-    message: Extract<ChunkAsk, { type: "SnapshotPacks" }>,
-  ): Promise<ChunkReply | Refused> {
-    const window = this.snapshotUploadWindow(tenantId, hostId, message.snapshotId);
-    if ("type" in window) return window;
-    const listed = new Set(message.packs.map((pack) => pack.packDigest));
-    const unlisted = message.chunks.find((chunk) => !listed.has(chunk.packDigest));
-    if (unlisted !== undefined) {
-      return refused(
-        `host ${hostId} placed chunk ${unlisted.digest} of snapshot ${message.snapshotId} in pack ${unlisted.packDigest}, which part ${message.part} does not list`,
-      );
-    }
-    const twice = message.reusedPackDigests.find((packDigest) => listed.has(packDigest));
-    if (twice !== undefined) {
-      return refused(
-        `host ${hostId} listed pack ${twice} of snapshot ${message.snapshotId} in part ${message.part} as both written and reused`,
-      );
-    }
-    if (message.part === 1) {
-      const earlier = await draftPartObjects(this.env.STORE, window.request.storage_key);
-      await this.deleteObjects(earlier.map(({ key }) => key));
-    } else {
-      const near = await this.env.STORE.list({
-        prefix: draftPrefix(window.request.storage_key),
-        startAfter: draftPartKey(window.request.storage_key, message.part - 2),
-        limit: 3,
-      });
-      const highest = Math.max(0, ...near.objects.map(({ key }) => draftPartOf(key)));
-      if (message.part !== highest && message.part !== highest + 1) {
-        return refused(
-          `host ${hostId} sent SnapshotPacks part ${message.part} of snapshot ${message.snapshotId}, but the control plane ${highest === 0 ? `holds no part ${message.part - 1}` : `already holds part ${highest}, above part ${message.part}`}, so the snapshot cannot name its packs`,
-        );
-      }
-    }
-    const key = draftPartKey(window.request.storage_key, message.part);
-    const packs = [...new Set([...listed, ...message.reusedPackDigests])];
-    await this.env.STORE.put(key, JSON.stringify({ packs, unproven: packs } satisfies DraftPart));
-    const found = await Promise.all(
-      message.reusedPackDigests.map((packDigest) => this.env.STORE.head(packKey(tenantId, packDigest))),
-    );
-    const lost = message.reusedPackDigests.filter((_, at) => found[at] === null);
-    if (lost.length < message.reusedPackDigests.length) {
-      await this.env.STORE.put(key, JSON.stringify({ packs, unproven: [...listed, ...lost] } satisfies DraftPart));
-    }
-    const signer = signerOf(
-      this.env,
-      this.env.R2_BUCKET_NAME,
-      this.env.R2_ACCESS_KEY_ID,
-      this.env.R2_SECRET_ACCESS_KEY,
-    );
-    const uploads = [];
-    for (const pack of message.packs) {
-      uploads.push({
-        packDigest: pack.packDigest,
-        sizeBytes: pack.sizeBytes,
-        url: await signer.presignChecked(
-          packKey(tenantId, pack.packDigest),
-          pack.packDigest,
-          pack.sizeBytes,
-          window.seconds,
-          new Date(window.now),
-        ),
-      });
-    }
-    return {
-      type: "SnapshotPackUploads",
-      snapshotId: message.snapshotId,
-      part: message.part,
-      uploads,
-      uploadExpiresAt: iso(window.expiresAt),
-    };
-  }
-
   private async restoreChunks(
     tenantId: string,
-    message: Extract<ChunkAsk, { type: "RestoreChunks" }>,
-  ): Promise<ChunkReply | Refused> {
+    message: RestoreChunks,
+  ): Promise<RestoreDownloads> {
     const now = Date.now();
     const seconds = turnCredentialSeconds(settingsOf(this.env));
     const held = [...new Set(message.chunks.map((chunk) => chunk.packDigest))].sort();
@@ -6180,7 +6029,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const now = Date.now();
     const snapshotId = newId();
     const snapshotSeq = (latest?.seq ?? 0) + 1;
-    const storageKey = `${tenantId}/${session.session_id}/snapshots/${String(snapshotSeq).padStart(8, "0")}-${snapshotId}`;
+    const capture: SnapshotCapture = this.hostPrebuild(session.session_id) === null ? "Work" : "Layer";
+    const storageKey = `${tenantId}/${session.session_id}/${capture === "Work" ? "work" : "layer"}/${String(snapshotSeq).padStart(8, "0")}-${snapshotId}`;
     sql.exec(
       "INSERT INTO snapshot_requests (snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
       snapshotId,
@@ -6227,65 +6077,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       storageKey: request.storage_key,
       uploadUrl,
       uploadExpiresAt: iso(this.uploadExpiresAt(createdAt)),
+      capture: request.storage_key.includes(LAYER_SNAPSHOT_PATH) ? "Layer" : "Work",
     };
-  }
-
-  private async snapshotChecked(
-    tenantId: string,
-    hostId: string,
-    request: SnapshotRequestRow,
-  ): Promise<{ kind: "Rejected"; detail: string } | { kind: "Checked"; packs: string[]; unproven: string[] }> {
-    const rejected = async (detail: string) => ({
-      kind: "Rejected" as const,
-      detail: `host ${await this.hostName(tenantId, hostId)} ${detail}`,
-    });
-    const root = await this.env.STORE.get(request.storage_key);
-    if (root === null) {
-      return rejected(
-        `answered SnapshotDone, but object storage holds no root under ${request.storage_key}; check the host's uploads to object storage`,
-      );
-    }
-    const parsed = SnapshotRootSchema.safeParse(await root.json());
-    if (!parsed.success) {
-      return rejected(
-        `stored snapshot root ${request.storage_key}, which is no snapshot root: ${parsed.error.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`).join("; ")}`,
-      );
-    }
-    const parts = await draftParts(this.env.STORE, request.storage_key);
-    if (parts.length === 0) {
-      return rejected(
-        `answered SnapshotDone, but the control plane holds no SnapshotPacks draft for snapshot ${request.snapshot_id}, so it cannot name its packs and the session keeps its previous snapshot`,
-      );
-    }
-    const packs = new Set<string>();
-    const unproven = new Set<string>();
-    for (const part of parts) {
-      for (const packDigest of part.packs) packs.add(packDigest);
-      for (const packDigest of part.unproven) unproven.add(packDigest);
-    }
-    if (packs.size > MAX_PACKS_PER_MANIFEST) {
-      return rejected(
-        `named ${packs.size} packs in the SnapshotPacks parts of snapshot ${request.snapshot_id}, above the ${MAX_PACKS_PER_MANIFEST} the control plane indexes, so the session keeps its previous snapshot`,
-      );
-    }
-    const writable = MAX_CLOSED_PACKS + parts.length + 1;
-    if (unproven.size > writable) {
-      return rejected(
-        `named ${unproven.size} unproven packs in ${parts.length} SnapshotPacks parts of snapshot ${request.snapshot_id}, more than the ${writable} a host can write, so the session keeps its previous snapshot`,
-      );
-    }
-    const unnamed = parsed.data.manifest.find((placement) => !packs.has(placement.packDigest));
-    if (unnamed !== undefined) {
-      return rejected(
-        `stored snapshot ${request.snapshot_id} whose root places its manifest in pack ${unnamed.packDigest}, which no SnapshotPacks part named, so the control plane cannot keep it and the session keeps its previous snapshot; update the supervisor`,
-      );
-    }
-    return { kind: "Checked", packs: [...packs], unproven: [...unproven] };
-  }
-
-  private async unheldPack(tenantId: string, unproven: string[]): Promise<string | undefined> {
-    const found = await Promise.all(unproven.map((packDigest) => this.env.STORE.head(packKey(tenantId, packDigest))));
-    return unproven.find((_, at) => found[at] === null);
   }
 
   private async snapshotOutcome(
@@ -6294,29 +6087,41 @@ export abstract class TenantSessions extends DurableObject<Env> {
     request: SnapshotRequestRow,
     message: Extract<HostMessage, { type: "SnapshotDone" }>,
   ): Promise<
-    | { kind: "Rejected"; reason: "Rejected" | "PackMissing"; detail: string }
+    | { kind: "Rejected"; detail: string }
     | { kind: "Answered" }
     | { kind: "Stored"; now: number; completes: boolean; next: string | null }
   > {
-    const checked = await this.snapshotChecked(tenantId, hostId, request);
-    if (checked.kind === "Rejected") return { ...checked, reason: "Rejected" };
-    const missing = await this.unheldPack(tenantId, checked.unproven);
-    if (missing !== undefined) {
-      return {
-        kind: "Rejected",
-        reason: "PackMissing",
-        detail: `snapshot ${request.snapshot_id} names pack ${missing}, which object storage does not hold, so the session keeps its previous snapshot`,
-      };
+    const rejected = async (detail: string) => ({
+      kind: "Rejected" as const,
+      detail: `host ${await this.hostName(tenantId, hostId)} ${detail}`,
+    });
+    if (legacySnapshot(request.storage_key)) {
+      return rejected(
+        `answered snapshot ${request.snapshot_id}, which was asked for in the pack format before this control plane stored one object per snapshot, so the session keeps its previous snapshot and its next turn snapshots again`,
+      );
+    }
+    const head = await this.env.STORE.head(request.storage_key);
+    if (head === null) {
+      return rejected(
+        `answered SnapshotDone, but object storage holds nothing under ${request.storage_key}; check the host's uploads to object storage`,
+      );
+    }
+    if (head.size !== message.sizeBytes) {
+      return rejected(
+        `answered SnapshotDone with ${message.sizeBytes} bytes, but object storage holds ${head.size} bytes under ${request.storage_key}, so the session keeps its previous snapshot`,
+      );
     }
     const turn = this.turnRow(request.turn_id);
     const ended = turn === null ? null : await this.endedTranscript(tenantId, turn);
     return this.ctx.blockConcurrencyWhile(async () => {
-      const [stillPending] = this.ctx.storage.sql
-        .exec("SELECT 1 FROM snapshot_requests WHERE snapshot_id = ?", request.snapshot_id)
-        .toArray();
+      const { snapshotRequests } = tenantSchema;
+      const stillPending = durableDb(this.ctx.storage, tenantSchema)
+        .select({ snapshotId: snapshotRequests.snapshotId })
+        .from(snapshotRequests)
+        .where(eq(snapshotRequests.snapshotId, request.snapshot_id))
+        .get();
       if (stillPending === undefined) return { kind: "Answered" };
-      await this.env.STORE.put(packListKey(request.storage_key), JSON.stringify(checked.packs));
-      return { kind: "Stored", ...this.storeSnapshot(request, message.uploadedBytes, ended) };
+      return { kind: "Stored", ...this.storeSnapshot(request, message.sizeBytes, ended) };
     });
   }
 
@@ -6403,10 +6208,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.prebuildUnstored(session, outcome.detail);
       await this.snapshotNotStored(tenantId, request, outcome.detail);
       if (session.state === "Stopping") await this.returnToIdle(tenantId, session.session_id);
-      return notStored(outcome.reason);
+      return notStored("Rejected");
     }
     const { now, completes, next } = outcome;
-    await this.prebuildStored(tenantId, request, message.uploadedBytes, now);
+    await this.prebuildStored(tenantId, request, message, now);
     const completed = this.sessionRow(session.session_id);
     if (completes && completed?.state === "Idle" && completed.box_retention === "Off")
       this.setSessionState(completed.session_id, "Stopping", now);
@@ -6420,7 +6225,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private storeSnapshot(
     request: SnapshotRequestRow,
-    uploadedBytes: number,
+    sizeBytes: number,
     ended: EndedTranscript | null,
   ): { now: number; completes: boolean; next: string | null } {
     const sql = this.ctx.storage.sql;
@@ -6437,7 +6242,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         request.turn_id,
         request.snapshot_seq,
         request.storage_key,
-        uploadedBytes,
+        sizeBytes,
         now,
         now,
       );
