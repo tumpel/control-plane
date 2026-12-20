@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { SubscriptionSchema } from "@tumpel/schemas";
-import { z } from "zod";
+import { CreateSubscriptionResultSchema, SubscriptionSchema } from "@tumpel/schemas";
 import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
 
 test("a crew subscription that matches, delivers, pauses, resumes, ends and expires writes main's tenant rows", async (t) => {
@@ -52,24 +51,6 @@ test("a crew subscription that matches, delivers, pauses, resumes, ends and expi
       crewTags: ["crew:epic"],
     }),
   );
-  const expiring = await measure(
-    "create a subscription that expires in a minute",
-    async () =>
-      z.object({ created: z.object({ kind: z.literal("Created"), subscription: SubscriptionSchema }) }).parse(
-        await world.call("createSubscription", {
-          tenantId: TENANT_ID,
-          now: Date.now(),
-          subscription: {
-            sessionId: watcher.sessionId,
-            expiresAt: new Date(Date.now() + 60_000).toISOString(),
-            prompt: "handle release events",
-            goal: "the release is finished",
-            events: ["TurnCompleted"],
-            crewTags: [],
-          },
-        }),
-      ).created.subscription,
-  );
   const path = `/v1/subscriptions/${subscription.subscriptionId}`;
 
   const crew = await world.startSession({ prompt: "build part one", tags: ["crew:epic"] });
@@ -100,6 +81,25 @@ test("a crew subscription that matches, delivers, pauses, resumes, ends and expi
   assert.equal(refusalDelivery.sessionId, foreman.sessionId);
   await host.claims(refusalDelivery);
   await measure("the refusal delivery completes", () => host.finishes(refusalDelivery));
+
+  const expiring = await measure("create a subscription that expires in a minute", async () => {
+    const { created } = CreateSubscriptionResultSchema.parse(
+      await world.call("createSubscription", {
+        tenantId: TENANT_ID,
+        now: Date.now(),
+        subscription: {
+          sessionId: watcher.sessionId,
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          prompt: "handle release events",
+          goal: "the release is finished",
+          events: ["TurnCompleted"],
+          crewTags: [],
+        },
+      }),
+    );
+    if (created.kind !== "Created") assert.fail(created.kind);
+    return created.subscription;
+  });
 
   await measure("read the subscription and the list", async () => {
     assert.equal(SubscriptionSchema.parse(await (await answered("GET", path)).json()).state, "Active");
