@@ -3,7 +3,11 @@ import {
   type WebhookDeliveryStatusSchema,
   WebhookEndpointSchema,
 } from "@tumpel/schemas";
+import { eq } from "drizzle-orm";
 import type { z } from "zod";
+import { type DurableDb, durableDb } from "./db/client.ts";
+import * as tenantSchema from "./db/tenant-schema.ts";
+import { boundValue, jsonEach, jsonEachValue } from "./db/values.ts";
 import { newId } from "./id.ts";
 import { endOfLog, type NewTenantEvent } from "./tenant-events.ts";
 import { TenantSubscriptions } from "./tenant-subscriptions.ts";
@@ -12,72 +16,73 @@ export type WebhookEndpoint = z.infer<typeof WebhookEndpointSchema>;
 type WebhookEndpointCreate = z.infer<typeof CreateWebhookEndpointInputSchema>["endpoint"];
 type WebhookDeliveryStatus = z.infer<typeof WebhookDeliveryStatusSchema>;
 
-type WebhookEndpointRow = {
-  webhook_endpoint_id: string;
-  url: string;
-  start_event_id: number;
-  created_at: number;
-  status: string;
-};
+const { webhookEndpointEvents, webhookEndpoints, webhookFailings } = tenantSchema;
+type TenantDb = DurableDb<typeof tenantSchema>;
 
-const WEBHOOK_ENDPOINT_SELECT = `SELECT w.webhook_endpoint_id, w.url, w.start_event_id, w.created_at,
-  CASE WHEN f.webhook_endpoint_id IS NULL THEN json_object('delivery', 'Delivering')
-    ELSE json_object('delivery', 'Failing', 'detail', f.detail, 'failingSince', f.failing_since) END AS status
-  FROM webhook_endpoints AS w LEFT JOIN webhook_failings AS f USING (webhook_endpoint_id)`;
+const selectWebhookEndpoints = (db: TenantDb) =>
+  db
+    .select({
+      webhookEndpointId: webhookEndpoints.webhookEndpointId,
+      url: webhookEndpoints.url,
+      createdAt: webhookEndpoints.createdAt,
+      detail: webhookFailings.detail,
+      failingSince: webhookFailings.failingSince,
+    })
+    .from(webhookEndpoints)
+    .leftJoin(webhookFailings, eq(webhookFailings.webhookEndpointId, webhookEndpoints.webhookEndpointId));
 
-const toWebhookEndpoint = (sql: SqlStorage, tenantId: string, row: WebhookEndpointRow): WebhookEndpoint =>
+type WebhookEndpointRow = ReturnType<ReturnType<typeof selectWebhookEndpoints>["all"]>[number];
+
+const toWebhookEndpoint = (db: TenantDb, tenantId: string, row: WebhookEndpointRow): WebhookEndpoint =>
   WebhookEndpointSchema.parse({
-    webhookEndpointId: row.webhook_endpoint_id,
+    webhookEndpointId: row.webhookEndpointId,
     tenantId,
     url: row.url,
-    events: sql
-      .exec<{ event: WebhookEndpoint["events"][number] }>(
-        "SELECT event FROM webhook_endpoint_events WHERE webhook_endpoint_id = ? ORDER BY event",
-        row.webhook_endpoint_id,
-      )
-      .toArray()
+    events: db
+      .select({ event: webhookEndpointEvents.event })
+      .from(webhookEndpointEvents)
+      .where(eq(webhookEndpointEvents.webhookEndpointId, row.webhookEndpointId))
+      .orderBy(webhookEndpointEvents.event)
+      .all()
       .map(({ event }) => event),
-    status: JSON.parse(row.status),
-    createdAt: row.created_at,
+    status:
+      row.detail === null
+        ? { delivery: "Delivering" }
+        : { delivery: "Failing", detail: row.detail, failingSince: row.failingSince },
+    createdAt: row.createdAt,
   });
 
 export abstract class TenantWebhooks extends TenantSubscriptions {
   private readonly webhookWakes = new Map<string, number>();
 
   protected listWebhookEndpoints(tenantId: string): WebhookEndpoint[] {
-    const sql = this.ctx.storage.sql;
-    return sql
-      .exec<WebhookEndpointRow>(`${WEBHOOK_ENDPOINT_SELECT} ORDER BY w.created_at, w.webhook_endpoint_id`)
-      .toArray()
-      .map((row) => toWebhookEndpoint(sql, tenantId, row));
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    return selectWebhookEndpoints(db)
+      .orderBy(webhookEndpoints.createdAt, webhookEndpoints.webhookEndpointId)
+      .all()
+      .map((row) => toWebhookEndpoint(db, tenantId, row));
   }
 
   protected getWebhookEndpoint(tenantId: string, webhookEndpointId: string): WebhookEndpoint | null {
-    const sql = this.ctx.storage.sql;
-    const [row] = sql
-      .exec<WebhookEndpointRow>(`${WEBHOOK_ENDPOINT_SELECT} WHERE w.webhook_endpoint_id = ?`, webhookEndpointId)
-      .toArray();
-    return row === undefined ? null : toWebhookEndpoint(sql, tenantId, row);
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const row = selectWebhookEndpoints(db).where(eq(webhookEndpoints.webhookEndpointId, webhookEndpointId)).get();
+    return row === undefined ? null : toWebhookEndpoint(db, tenantId, row);
   }
 
   protected createWebhookEndpoint(tenantId: string, endpoint: WebhookEndpointCreate, now: number): WebhookEndpoint {
-    const sql = this.ctx.storage.sql;
+    const db = durableDb(this.ctx.storage, tenantSchema);
     const webhookEndpointId = newId();
     this.ctx.storage.transactionSync(() => {
-      sql.exec(
-        "INSERT INTO webhook_endpoints (webhook_endpoint_id, url, start_event_id, created_at) VALUES (?, ?, ?, ?)",
-        webhookEndpointId,
-        endpoint.url,
-        endOfLog(sql),
-        now,
-      );
-      for (const event of new Set(endpoint.events)) {
-        sql.exec(
-          "INSERT INTO webhook_endpoint_events (webhook_endpoint_id, event) VALUES (?, ?)",
-          webhookEndpointId,
-          event,
-        );
-      }
+      db.insert(webhookEndpoints)
+        .values({ webhookEndpointId, url: endpoint.url, startEventId: endOfLog(this.ctx.storage.sql), createdAt: now })
+        .run();
+      db.insert(webhookEndpointEvents)
+        .select(
+          db
+            .select({ webhookEndpointId: boundValue("webhookEndpointId", webhookEndpointId), event: jsonEachValue })
+            .from(jsonEach([...new Set(endpoint.events)])),
+        )
+        .run();
     });
     const created = this.getWebhookEndpoint(tenantId, webhookEndpointId);
     if (created === null) throw new Error(`webhook endpoint ${webhookEndpointId} vanished while it was read back`);
@@ -86,39 +91,41 @@ export abstract class TenantWebhooks extends TenantSubscriptions {
 
   protected deleteWebhookEndpoint(webhookEndpointId: string): boolean {
     return (
-      this.ctx.storage.sql.exec("DELETE FROM webhook_endpoints WHERE webhook_endpoint_id = ?", webhookEndpointId)
-        .rowsWritten > 0
+      durableDb(this.ctx.storage, tenantSchema)
+        .delete(webhookEndpoints)
+        .where(eq(webhookEndpoints.webhookEndpointId, webhookEndpointId))
+        .returning({ webhookEndpointId: webhookEndpoints.webhookEndpointId })
+        .all().length > 0
     );
   }
 
   protected setWebhookEndpointStatus(webhookEndpointId: string, status: WebhookDeliveryStatus): void {
-    const sql = this.ctx.storage.sql;
-    const [endpoint] = sql
-      .exec("SELECT 1 FROM webhook_endpoints WHERE webhook_endpoint_id = ?", webhookEndpointId)
-      .toArray();
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const endpoint = db
+      .select({ webhookEndpointId: webhookEndpoints.webhookEndpointId })
+      .from(webhookEndpoints)
+      .where(eq(webhookEndpoints.webhookEndpointId, webhookEndpointId))
+      .get();
     if (endpoint === undefined) return;
     this.ctx.storage.transactionSync(() => {
-      sql.exec("DELETE FROM webhook_failings WHERE webhook_endpoint_id = ?", webhookEndpointId);
+      db.delete(webhookFailings).where(eq(webhookFailings.webhookEndpointId, webhookEndpointId)).run();
       if (status.delivery === "Delivering") return;
-      sql.exec(
-        "INSERT INTO webhook_failings (webhook_endpoint_id, detail, failing_since) VALUES (?, ?, ?)",
-        webhookEndpointId,
-        status.detail,
-        status.failingSince,
-      );
+      db.insert(webhookFailings)
+        .values({ webhookEndpointId, detail: status.detail, failingSince: status.failingSince })
+        .run();
     });
   }
 
   protected override appendEvent(event: NewTenantEvent, now: number): number {
     const eventId = super.appendEvent(event, now);
-    const wakes = this.ctx.storage.sql
-      .exec<{ webhook_endpoint_id: string; start_event_id: number }>(
-        `SELECT w.webhook_endpoint_id, w.start_event_id FROM webhook_endpoints AS w
-        JOIN webhook_endpoint_events AS e USING (webhook_endpoint_id) WHERE e.event = ? ORDER BY w.created_at, w.webhook_endpoint_id`,
-        event.event,
-      )
-      .toArray();
-    for (const wake of wakes) this.webhookWakes.set(wake.webhook_endpoint_id, wake.start_event_id);
+    const wakes = durableDb(this.ctx.storage, tenantSchema)
+      .select({ webhookEndpointId: webhookEndpoints.webhookEndpointId, startEventId: webhookEndpoints.startEventId })
+      .from(webhookEndpoints)
+      .innerJoin(webhookEndpointEvents, eq(webhookEndpointEvents.webhookEndpointId, webhookEndpoints.webhookEndpointId))
+      .where(eq(webhookEndpointEvents.event, event.event))
+      .orderBy(webhookEndpoints.createdAt, webhookEndpoints.webhookEndpointId)
+      .all();
+    for (const wake of wakes) this.webhookWakes.set(wake.webhookEndpointId, wake.startEventId);
     return eventId;
   }
 

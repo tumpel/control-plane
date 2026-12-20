@@ -16,6 +16,10 @@ export const equalsIgnoringCase = (column: Column, value: string): SQL => sql`${
 export const inJsonList = (column: Column, values: readonly string[]): SQL =>
   sql`${column} IN (SELECT value FROM json_each(${JSON.stringify(values)}))`;
 
+export const jsonEach = (values: readonly string[]): SQL => sql`json_each(${JSON.stringify(values)})`;
+
+export const jsonEachValue: SQL<string> = sql<string>`value`;
+
 export const columnDefault = (alias: string, column: Column): SQL.Aliased => {
   if (!is(column.default, SQL)) throw new Error(`column ${column.name} has no SQL default`);
   return column.default.as(alias);
