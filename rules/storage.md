@@ -14,6 +14,6 @@
 
 Drizzle is the only query route. `npm run db:schema` derives `src/db/*-schema.ts` from the migrations, and `npm run lint` fails when a migration changes and its schema file does not. Build a handle with `centralDb(env.DB)` or `durableDb(storage, schema)` from `src/db/client.ts`.
 
-The Biome plugin `npm-scripts/biome-plugins/no-sql-exec.grit` fails `npm run lint` on any `sql.exec` call in `packages/control-plane/src`. The files that still hold raw SQL are excluded from it in `biome.json`. The excluded files are unchecked. The change that removes a file's last `sql.exec` also removes the file from the list. No file joins it.
+The Biome plugin `npm-scripts/biome-plugins/no-sql-exec.grit` blocks `storage.sql`, `sql.exec`, `sql.raw`, and calls to `prepare` or `exec` with a string or template literal in `packages/control-plane/src`. The change that removes a file's last raw query also removes its exclusion in `biome.json`. No file joins the list. A `biome-ignore lint/plugin` comment is a review finding.
 
 A new migration that adds a TEXT or BLOB column carries a `-- bulk-data-reviewed: <reason>` comment, or `npm-scripts/migration-check.mjs` fails `npm run lint`.
