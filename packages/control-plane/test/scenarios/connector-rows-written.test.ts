@@ -67,7 +67,8 @@ test("connector authorize, token refresh, disconnect and delete write main's ten
   });
   assert.equal(session.status, 200, await session.clone().text());
   const { turn } = StartedSessionSchema.parse(await session.json());
-  const offer = host.takeOffer();
+  const offer = host.take("TurnOffer");
+  assert.ok(offer.type === "TurnOffer");
   assert.equal(offer.turnId, turn.turnId);
   await host.claims(offer);
   const use = offer.credential.connectors.find(({ connectorId }) => connectorId === drive.connectorId);
