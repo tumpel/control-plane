@@ -1,9 +1,37 @@
 language js(typescript)
 
-`$receiver.exec` as $found where {
-  $receiver <: or {
-    `sql`,
-    `$_.sql`
+pattern storageSql() {
+  or {
+    `storage.sql`,
+    `$_.storage.sql`
+  }
+}
+
+or {
+  storageSql(),
+  `sql.raw`,
+  `$receiver.exec` where {
+    $receiver <: or {
+      `sql`,
+      `$_.sql`
+    },
+    not $receiver <: storageSql()
   },
-  register_diagnostic(span=$found, message="No hand-written SQL: write the query with Drizzle (rules/storage.md). Files that still hold raw SQL are listed in biome.json and only leave the list.", severity="error")
+  `$callee($query, $...)` where {
+    $callee <: or {
+      `$_.prepare`,
+      `$receiver.exec` where {
+        not $receiver <: or {
+          `sql`,
+          `$_.sql`
+        }
+      }
+    },
+    $query <: or {
+      JsStringLiteralExpression(),
+      JsTemplateExpression() where { $query <: r"(?s)^`.*" }
+    }
+  }
+} as $found where {
+  register_diagnostic(span=$found, message="No hand-written SQL: write the query with Drizzle (rules/storage.md).", severity="error")
 }
