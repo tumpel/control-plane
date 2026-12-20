@@ -43,9 +43,46 @@ type CompletionRow = { completedAt: number };
 type FailureRow = { reason: string; detail: string; failedAt: number };
 
 const LANE: ConnectLane = {
-  name: "openrouter_authorization",
   provider: OPENROUTER_PROVIDER,
   member: OPENROUTER_MEMBER,
+  deletePhase: (db, id, from) => {
+    const ended =
+      from === "waits"
+        ? db
+            .delete(openrouterAuthorizationWaits)
+            .where(eq(openrouterAuthorizationWaits.openrouterAuthorizationId, id))
+            .returning({ id: openrouterAuthorizationWaits.openrouterAuthorizationId })
+            .all()
+        : db
+            .delete(openrouterAuthorizationExchanges)
+            .where(eq(openrouterAuthorizationExchanges.openrouterAuthorizationId, id))
+            .returning({ id: openrouterAuthorizationExchanges.openrouterAuthorizationId })
+            .all();
+    return ended.length > 0;
+  },
+  touch: (db, id, now) => {
+    db.update(openrouterAuthorizations)
+      .set({ updatedAt: now })
+      .where(eq(openrouterAuthorizations.openrouterAuthorizationId, id))
+      .run();
+  },
+  exchangeDueAt: (db, id) =>
+    db
+      .select({ exchangeDueAt: openrouterAuthorizationExchanges.exchangeDueAt })
+      .from(openrouterAuthorizationExchanges)
+      .where(eq(openrouterAuthorizationExchanges.openrouterAuthorizationId, id))
+      .get()?.exchangeDueAt,
+  insertExchange: (db, id, exchangeDueAt) => {
+    db.insert(openrouterAuthorizationExchanges).values({ openrouterAuthorizationId: id, exchangeDueAt }).run();
+  },
+  insertCompletion: (db, id, completedAt) => {
+    db.insert(openrouterAuthorizationCompletions).values({ openrouterAuthorizationId: id, completedAt }).run();
+  },
+  insertFailure: (db, id, failure, failedAt) => {
+    db.insert(openrouterAuthorizationFailures)
+      .values({ openrouterAuthorizationId: id, ...failure, failedAt })
+      .run();
+  },
 };
 
 type Phase =

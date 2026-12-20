@@ -36,9 +36,43 @@ type CompletionRow = typeof mistralSignInCompletions.$inferSelect;
 type FailureRow = typeof mistralSignInFailures.$inferSelect;
 
 const LANE: ConnectLane = {
-  name: "mistral_sign_in",
   provider: MISTRAL_PROVIDER,
   member: MISTRAL_MEMBER,
+  deletePhase: (db, id, from) => {
+    const ended =
+      from === "waits"
+        ? db
+            .delete(mistralSignInWaits)
+            .where(eq(mistralSignInWaits.mistralSignInId, id))
+            .returning({ id: mistralSignInWaits.mistralSignInId })
+            .all()
+        : db
+            .delete(mistralSignInExchanges)
+            .where(eq(mistralSignInExchanges.mistralSignInId, id))
+            .returning({ id: mistralSignInExchanges.mistralSignInId })
+            .all();
+    return ended.length > 0;
+  },
+  touch: (db, id, now) => {
+    db.update(mistralSignIns).set({ updatedAt: now }).where(eq(mistralSignIns.mistralSignInId, id)).run();
+  },
+  exchangeDueAt: (db, id) =>
+    db
+      .select({ exchangeDueAt: mistralSignInExchanges.exchangeDueAt })
+      .from(mistralSignInExchanges)
+      .where(eq(mistralSignInExchanges.mistralSignInId, id))
+      .get()?.exchangeDueAt,
+  insertExchange: (db, id, exchangeDueAt) => {
+    db.insert(mistralSignInExchanges).values({ mistralSignInId: id, exchangeDueAt }).run();
+  },
+  insertCompletion: (db, id, completedAt) => {
+    db.insert(mistralSignInCompletions).values({ mistralSignInId: id, completedAt }).run();
+  },
+  insertFailure: (db, id, failure, failedAt) => {
+    db.insert(mistralSignInFailures)
+      .values({ mistralSignInId: id, ...failure, failedAt })
+      .run();
+  },
 };
 
 type Phase =
