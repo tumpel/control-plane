@@ -33,7 +33,12 @@ test("connector authorize, expiry, disconnect and delete preserve tenant rows wr
     return result;
   };
   const owner = async (method: string, path: string, status: number, body?: unknown) => {
-    const response = await world.fetch(world.owner, method, path, body === undefined ? undefined : JSON.stringify(body));
+    const response = await world.fetch(
+      world.owner,
+      method,
+      path,
+      body === undefined ? undefined : JSON.stringify(body),
+    );
     assert.equal(response.status, status, await response.clone().text());
     return response;
   };

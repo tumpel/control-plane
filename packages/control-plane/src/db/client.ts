@@ -5,10 +5,10 @@ import * as central from "./central-schema.ts";
 
 export const centralDb = (db: D1Database) => drizzleD1(db, { schema: central });
 
-export const durableDb = <Schema extends Record<string, unknown>>(
-  storage: Pick<DurableObjectStorage, "sql" | "transactionSync">,
-  schema: Schema,
-) => drizzleDurable(storage as DurableObjectStorage, { schema });
+export type DurableStorage = Pick<DurableObjectStorage, "sql" | "transactionSync">;
+
+export const durableDb = <Schema extends Record<string, unknown>>(storage: DurableStorage, schema: Schema) =>
+  drizzleDurable(storage as DurableObjectStorage, { schema });
 
 export type CentralDb = ReturnType<typeof centralDb>;
 export type DurableDb<Schema extends Record<string, unknown>> = ReturnType<typeof durableDb<Schema>>;
