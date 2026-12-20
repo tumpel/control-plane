@@ -12,11 +12,16 @@ import {
   ListSecretSetsResultSchema,
 } from "@tumpel/list-schemas";
 import {
+  BaseImageReleasedInputSchema,
+  BaseImageReleasedResultSchema,
+  ListEventsResultSchema,
   ListLatestPrebuildsInputSchema,
   ListPrebuildsInputSchema,
   PrebuildLatestListQuerySchema,
   PrebuildListQuerySchema,
   TenantApiProtocol as PrebuildTenantApiProtocol,
+  StartPrebuildInputSchema,
+  StartPrebuildResultSchema,
 } from "@tumpel/prebuild-schemas";
 import {
   ApplyConfigInputSchema,
@@ -102,8 +107,6 @@ import {
   GetTurnResultSchema,
   GetWebhookEndpointInputSchema,
   GetWebhookEndpointResultSchema,
-  HeldPrebuildInputSchema,
-  HeldPrebuildResultSchema,
   HostAdmissionRaisedInputSchema,
   HostAdmissionRaisedResultSchema,
   HostGoneInputSchema,
@@ -119,7 +122,6 @@ import {
   ListCredentialHandoversInputSchema,
   ListCredentialHandoversResultSchema,
   ListEventsInputSchema,
-  ListEventsResultSchema,
   ListHostUsageInputSchema,
   ListHostUsageResultSchema,
   ListPersonasInputSchema,
@@ -211,8 +213,6 @@ import {
   StartClaudeSetupResultSchema,
   StartConnectorAuthorizationInputSchema,
   StartConnectorAuthorizationResultSchema,
-  StartHostPrebuildInputSchema,
-  StartHostPrebuildResultSchema,
   StartMistralSignInInputSchema,
   StartMistralSignInResultSchema,
   StartOpenRouterAuthorizationInputSchema,
@@ -569,8 +569,8 @@ export const TENANT_OPERATIONS = {
   listPrebuilds: { input: ListPrebuildsInput, result: ListPrebuildsResultSchema },
   listLatestPrebuilds: { input: ListLatestPrebuildsInput, result: ListLatestPrebuildsResultSchema },
   getPrebuild: { input: GetPrebuildInputSchema, result: GetPrebuildResultSchema },
-  heldPrebuild: { input: HeldPrebuildInputSchema, result: HeldPrebuildResultSchema },
-  startHostPrebuild: { input: StartHostPrebuildInputSchema, result: StartHostPrebuildResultSchema },
+  startPrebuild: { input: StartPrebuildInputSchema, result: StartPrebuildResultSchema },
+  baseImageReleased: { input: BaseImageReleasedInputSchema, result: BaseImageReleasedResultSchema },
   getPrebuildFailure: { input: GetPrebuildFailureInputSchema, result: GetPrebuildFailureResultSchema },
   repositoryReadToken: { input: RepositoryReadTokenInputSchema, result: RepositoryReadTokenResultSchema },
   startSession: { input: StartSessionInputSchema, result: StartSessionResultSchema },
@@ -688,8 +688,15 @@ const CALLER_CHECKED: ReadonlySet<string> = new Set([
   "removeSecretMember",
 ]);
 
+const PREBUILD_OPERATIONS: ReadonlySet<string> = new Set([
+  "listPrebuilds",
+  "listLatestPrebuilds",
+  "startPrebuild",
+  "baseImageReleased",
+]);
+
 const protocolOf = (operation: string): { Oldest: number; Version: number } => {
-  if (operation === "listPrebuilds" || operation === "listLatestPrebuilds") return PrebuildTenantApiProtocol;
+  if (PREBUILD_OPERATIONS.has(operation)) return PrebuildTenantApiProtocol;
   if (operation === "listSessions") return SessionListProtocol;
   if (operation === "hostMessage" || operation === "prepareOffer") {
     return { Oldest: ChannelTenantApiProtocol.Version, Version: ChannelTenantApiProtocol.Version };

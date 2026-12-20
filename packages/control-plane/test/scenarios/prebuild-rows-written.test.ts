@@ -2,10 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { PrebuildPageSchema } from "@tumpel/list-schemas";
 import { PrebuildFailureSchema, PrebuildSchema } from "@tumpel/schemas";
-import { z } from "zod";
-import { failsSnapshot, inWorld, snapshotAsked, TENANT_ID } from "./harness/snapshots.ts";
-
-const HeldSchema = z.object({ prebuild: PrebuildSchema.nullable() });
+import { failsSnapshot, inWorld, snapshotAsked } from "./harness/snapshots.ts";
 
 test("a prebuild that stores its layer and one whose upload fails write main's tenant rows", async () => {
   await inWorld(async (world, host) => {
@@ -36,16 +33,11 @@ test("a prebuild that stores its layer and one whose upload fails write main's t
         PrebuildPageSchema.parse(await read("/v1/prebuilds/latest")).items.map(({ prebuildId }) => prebuildId),
         [prebuild.prebuildId],
       );
-      const { repository, inputDigest, guestImageDigest } = prebuild;
-      const held = HeldSchema.parse(
-        await world.call("heldPrebuild", { tenantId: TENANT_ID, key: { repository, inputDigest, guestImageDigest } }),
-      );
-      assert.equal(held.prebuild?.prebuildId, prebuild.prebuildId);
       return prebuild;
     });
     assert.equal(done.status.state, "Done");
 
-    await measure("dispatch the second prebuild", () => world.startPrebuild());
+    await measure("dispatch the second prebuild", () => world.startPrebuild("None"));
     const failing = host.takeOffer();
     await measure("claim the second build turn", () => host.claims(failing));
     await measure("complete the second build turn", () => host.completes(failing));

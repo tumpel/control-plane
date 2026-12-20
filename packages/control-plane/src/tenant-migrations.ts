@@ -155,6 +155,7 @@ import tenant0148 from "../migrations/tenant/0148_secret_set_origins.sql";
 import tenant0149 from "../migrations/tenant/0149_push_fan_out.sql";
 import tenant0150 from "../migrations/tenant/0150_connector_webhooks.sql";
 import tenant0151 from "../migrations/tenant/0151_turn_prebuild_layers.sql";
+import tenant0152 from "../migrations/tenant/0152_prebuild_starts.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -315,4 +316,5 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0149_push_fan_out", sql: tenant0149 },
   { name: "0150_connector_webhooks", sql: tenant0150 },
   { name: "0151_turn_prebuild_layers", sql: tenant0151 },
+  { name: "0152_prebuild_starts", sql: tenant0152 },
 ];

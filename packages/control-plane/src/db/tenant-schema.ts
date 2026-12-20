@@ -526,6 +526,27 @@ export const prebuildLayers = sqliteTable("prebuild_layers", {
   createdAt: integer("created_at").notNull(),
 });
 
+export const prebuildReleaseStarts = sqliteTable("prebuild_release_starts", {
+  prebuildId: text("prebuild_id")
+    .notNull()
+    .primaryKey()
+    .references((): AnySQLiteColumn => prebuilds.prebuildId),
+  releaseVersion: text("release_version").notNull(),
+  supersededPrebuildId: text("superseded_prebuild_id")
+    .notNull()
+    .references((): AnySQLiteColumn => prebuilds.prebuildId),
+  createdAt: integer("created_at").notNull(),
+});
+
+export const prebuildSessionMisses = sqliteTable("prebuild_session_misses", {
+  prebuildId: text("prebuild_id")
+    .notNull()
+    .primaryKey()
+    .references((): AnySQLiteColumn => prebuilds.prebuildId),
+  sessionId: text("session_id").notNull(),
+  createdAt: integer("created_at").notNull(),
+});
+
 export const prebuildSessions = sqliteTable(
   "prebuild_sessions",
   {

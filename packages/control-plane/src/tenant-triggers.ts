@@ -618,7 +618,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     const begun =
       trigger.source.kind === "Schedule"
         ? await this.startSession(tenantId, session, now, this.scheduleClaim(trigger, deliveryId, now))
-        : await this.begin(tenantId, { ...session, hosts: await this.hostRecords(tenantId) }, now);
+        : await this.begin(tenantId, session, now);
     if (begun.kind === "NotFound") {
       const sessionId = this.startedFor(trigger.triggerId, deliveryId);
       return sessionId === null ? { kind: "NotFound" } : { kind: "Repeated", sessionId };
