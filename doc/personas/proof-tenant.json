@@ -1,0 +1,136 @@
+{
+  "personas": [
+    {
+      "name": "proof",
+      "harness": "ClaudeCode",
+      "tumpelMcp": true,
+      "secretSetName": "proof",
+      "connectorNames": [],
+      "files": [
+        { "path": ".claude/settings.json", "from": "proof/settings.json" },
+        { "path": ".claude/CLAUDE.md", "from": "proof-tenant/CLAUDE.md" }
+      ]
+    },
+    {
+      "name": "refused",
+      "harness": "ClaudeCode",
+      "tumpelMcp": false,
+      "secretSetName": "refused",
+      "connectorNames": [],
+      "files": [{ "path": ".claude/settings.json", "from": "proof/settings.json" }]
+    },
+    {
+      "name": "ticket-worker",
+      "harness": "ClaudeCode",
+      "tumpelMcp": false,
+      "secretSetName": "ticket-worker",
+      "connectorNames": [],
+      "files": [
+        { "path": ".claude/settings.json", "from": "ticket-worker/settings.json" },
+        { "path": ".claude/CLAUDE.md", "from": "ticket-worker/CLAUDE.md" }
+      ]
+    },
+    {
+      "name": "vibe",
+      "harness": "MistralAgent",
+      "tumpelMcp": false,
+      "secretSetName": "vibe",
+      "connectorNames": [],
+      "files": [{ "path": ".vibe/config.toml", "from": "vibe/config.toml" }]
+    },
+    {
+      "name": "vibe-refused",
+      "harness": "MistralAgent",
+      "tumpelMcp": false,
+      "secretSetName": "vibe-refused",
+      "connectorNames": [],
+      "files": [{ "path": ".vibe/config.toml", "from": "vibe/config.toml" }]
+    }
+  ],
+  "secretSets": [
+    {
+      "name": "proof",
+      "secrets": [
+        {
+          "kind": "SubscriptionToken",
+          "name": "CLAUDE_CODE_OAUTH_TOKEN",
+          "provider": "Anthropic",
+          "expiresAt": { "env": "PROOF_CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT" },
+          "valueFrom": { "env": "PROOF_CLAUDE_CODE_OAUTH_TOKEN" }
+        },
+        {
+          "kind": "Variable",
+          "name": "GITHUB_TOKEN",
+          "valueFrom": { "env": "PROOF_GITHUB_TOKEN" }
+        }
+      ]
+    },
+    {
+      "name": "refused",
+      "secrets": [
+        {
+          "kind": "ApiKey",
+          "name": "ANTHROPIC_API_KEY",
+          "provider": "Anthropic",
+          "valueFrom": { "env": "PROOF_REFUSED_KEY" }
+        },
+        {
+          "kind": "Variable",
+          "name": "GITHUB_TOKEN",
+          "valueFrom": { "env": "PROOF_GITHUB_TOKEN" }
+        }
+      ]
+    },
+    {
+      "name": "ticket-worker",
+      "secrets": [
+        {
+          "kind": "SubscriptionToken",
+          "name": "CLAUDE_CODE_OAUTH_TOKEN",
+          "provider": "Anthropic",
+          "expiresAt": { "env": "PROOF_CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT" },
+          "valueFrom": { "env": "PROOF_CLAUDE_CODE_OAUTH_TOKEN" }
+        },
+        {
+          "kind": "Variable",
+          "name": "GITHUB_TOKEN",
+          "valueFrom": { "env": "PROOF_GITHUB_TOKEN" }
+        }
+      ]
+    },
+    {
+      "name": "vibe",
+      "secrets": [
+        {
+          "kind": "ApiKey",
+          "name": "MISTRAL_API_KEY",
+          "provider": "Mistral",
+          "valueFrom": { "env": "PROOF_MISTRAL_API_KEY" }
+        },
+        {
+          "kind": "Variable",
+          "name": "GITHUB_TOKEN",
+          "valueFrom": { "env": "PROOF_GITHUB_TOKEN" }
+        }
+      ]
+    },
+    {
+      "name": "vibe-refused",
+      "secrets": [
+        {
+          "kind": "ApiKey",
+          "name": "MISTRAL_API_KEY",
+          "provider": "Mistral",
+          "valueFrom": { "env": "PROOF_REFUSED_KEY" }
+        },
+        {
+          "kind": "Variable",
+          "name": "GITHUB_TOKEN",
+          "valueFrom": { "env": "PROOF_GITHUB_TOKEN" }
+        }
+      ]
+    }
+  ],
+  "harnessPins": [],
+  "hosts": []
+}

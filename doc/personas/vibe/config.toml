@@ -1,0 +1,15 @@
+[[providers]]
+name = "proof"
+api_base = "https://{{PROOF_MODEL_HOST}}/proof-model/v1"
+api_key_env_var = "MISTRAL_API_KEY"
+
+[[models]]
+name = "proof-model"
+provider = "proof"
+alias = "mistral-medium-3.5"
+
+[[providers]]
+name = "mistral"
+api_base = "https://api.mistral.ai/v1"
+backend = "mistral"
+api_key_env_var = "VIBE_PROOF_NO_MISTRAL_KEY"
