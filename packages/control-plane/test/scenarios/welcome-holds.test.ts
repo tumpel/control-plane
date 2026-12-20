@@ -609,6 +609,54 @@ test(`a channel ${CHANNEL_PROTOCOL_NEWEST} host gets a frame sent while its repl
   );
 });
 
+test("a replayed offer whose preparation fails its turn welcomes the host, then withdraws it and offers the queued turn", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  await world.holdsAgentCredentials();
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
+  host.quiet();
+  const session = await world.startSession({ prompt: "wait unacknowledged", tags: [] });
+  const refused = host.takeOffer();
+  const queued = await world.sendTurn(session.sessionId, "run after the refusal");
+  const pin = (version: string) =>
+    world.tenantSql().exec("UPDATE sessions SET harness_version = ? WHERE session_id = ?", version, session.sessionId);
+  const replay = world.holdTenantCall("prepareOffer");
+  const offered = replay.reached.then(async () => {
+    pin("0.0.0-retired");
+    const successor = world.holdTenantCall("prepareOffer");
+    replay.release();
+    await successor.reached;
+    pin(refused.harnessVersion);
+    successor.release();
+  });
+
+  const back = await world.reconnect(host, { helloReceived: host.carried().received - 1 });
+  back.quiet();
+  await offered;
+  await world.settle();
+
+  const frames = () => sinceWelcome(back).flatMap((envelope) => (envelope.type === "Frame" ? [envelope] : []));
+  assert.equal(sinceWelcome(back)[0]?.type, "Welcome");
+  assert.deepEqual(
+    frames().map(({ message }) => [message.type, "turnId" in message ? message.turnId : null]),
+    [
+      ["TurnWithdrawn", refused.turnId],
+      ["TurnOffer", queued.turnId],
+    ],
+  );
+  assert.equal(reasonOf(await world.turn(refused.turnId)), "ImageNotReleased");
+
+  const last = frames().at(-1)?.seq ?? assert.fail("no frame reached the host after Welcome");
+  await world.call("stopSession", {
+    tenantId: TENANT_ID,
+    sessionId: session.sessionId,
+    cancelledBy: "person",
+    now: Date.now(),
+  });
+  await world.settle();
+  assert.equal(frames().find(({ seq }) => seq > last)?.seq, last + 1);
+});
+
 test(`a release announced while a channel ${CHANNEL_PROTOCOL_NEWEST} host waits for Welcome does not reach it before Welcome`, async (t) => {
   const world = await World.open();
   t.after(() => world.close());
