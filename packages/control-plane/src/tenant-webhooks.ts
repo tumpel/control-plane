@@ -68,7 +68,7 @@ export abstract class TenantWebhooks extends TenantSubscriptions {
         "INSERT INTO webhook_endpoints (webhook_endpoint_id, url, start_event_id, created_at) VALUES (?, ?, ?, ?)",
         webhookEndpointId,
         endpoint.url,
-        endOfLog(sql),
+        endOfLog(this.ctx.storage),
         now,
       );
       for (const event of new Set(endpoint.events)) {

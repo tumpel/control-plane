@@ -1255,7 +1255,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   protected appendEvent(event: NewTenantEvent, now: number): number {
     this.eventsAppended = true;
-    return appendEvent(this.ctx.storage.sql, event, now);
+    return appendEvent(this.ctx.storage, event, now);
   }
 
   protected offeredPrompt(harness: string, turn: TurnRow): OfferedPrompt {

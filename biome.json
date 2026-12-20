@@ -33,12 +33,10 @@
         "!packages/control-plane/src/metrics-store.ts",
         "!packages/control-plane/src/supervisor-updates.ts",
         "!packages/control-plane/src/tenant-claude-setups.ts",
-        "!packages/control-plane/src/tenant-events.ts",
         "!packages/control-plane/src/tenant-prebuilds.ts",
         "!packages/control-plane/src/tenant-push-subscriptions.ts",
         "!packages/control-plane/src/tenant-sessions.ts",
         "!packages/control-plane/src/tenant-subscriptions.ts",
-        "!packages/control-plane/src/tenant-triggers.ts",
         "!packages/control-plane/src/tenant-webhooks.ts",
         "!packages/control-plane/src/tenant.ts"
       ]
