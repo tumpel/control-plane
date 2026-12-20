@@ -7,6 +7,7 @@ import { eq } from "drizzle-orm";
 import type { z } from "zod";
 import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
+import { boundValue, jsonEach, jsonEachValue } from "./db/values.ts";
 import { newId } from "./id.ts";
 import { endOfLog, type NewTenantEvent } from "./tenant-events.ts";
 import { TenantSubscriptions } from "./tenant-subscriptions.ts";
@@ -75,9 +76,13 @@ export abstract class TenantWebhooks extends TenantSubscriptions {
       db.insert(webhookEndpoints)
         .values({ webhookEndpointId, url: endpoint.url, startEventId: endOfLog(this.ctx.storage.sql), createdAt: now })
         .run();
-      for (const event of new Set(endpoint.events)) {
-        db.insert(webhookEndpointEvents).values({ webhookEndpointId, event }).run();
-      }
+      db.insert(webhookEndpointEvents)
+        .select(
+          db
+            .select({ webhookEndpointId: boundValue("webhookEndpointId", webhookEndpointId), event: jsonEachValue })
+            .from(jsonEach([...new Set(endpoint.events)])),
+        )
+        .run();
     });
     const created = this.getWebhookEndpoint(tenantId, webhookEndpointId);
     if (created === null) throw new Error(`webhook endpoint ${webhookEndpointId} vanished while it was read back`);

@@ -12,6 +12,7 @@ import { errorOf, retryableStatus } from "./backoff.ts";
 import { boundedTo } from "./bounded-detail.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
+import { boundValue, jsonEach, jsonEachValue } from "./db/values.ts";
 import { fromBase64, seal, unseal } from "./envelope.ts";
 import { githubRepository } from "./github.ts";
 import type { NewTenantEvent } from "./tenant-events.ts";
@@ -48,8 +49,6 @@ const PUSH_RETRIES = 10;
 const PUSH_RETRY_BASE_MS = 30_000;
 const PUSH_ALARM_BATCH = 16;
 const PUSH_SEND_TIMEOUT_MS = 10_000;
-const SQL_PARAMETER_LIMIT = 100;
-const FAN_OUT_ROWS_PER_INSERT = SQL_PARAMETER_LIMIT / 4;
 const PUSH_RETIRED_DETAIL =
   "the push service retired this registration after HTTP 404 or 410; this notification was not sent";
 const {
@@ -269,9 +268,13 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
         this.pushDirty = true;
       }
       db.delete(pushSubscriptionEvents).where(eq(pushSubscriptionEvents.pushSubscriptionId, pushSubscriptionId)).run();
-      for (const event of new Set([...create.events, "SubscriptionPaused", "SubscriptionEnded"])) {
-        db.insert(pushSubscriptionEvents).values({ pushSubscriptionId, event }).run();
-      }
+      db.insert(pushSubscriptionEvents)
+        .select(
+          db
+            .select({ pushSubscriptionId: boundValue("pushSubscriptionId", pushSubscriptionId), event: jsonEachValue })
+            .from(jsonEach([...new Set([...create.events, "SubscriptionPaused", "SubscriptionEnded"])])),
+        )
+        .run();
     });
     return this.pushSubscription(tenantId, pushSubscriptionId);
   }
@@ -718,15 +721,18 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
         eventCreatedAt: now,
       })
       .run();
-    for (let start = 0; start < targets.length; start += FAN_OUT_ROWS_PER_INSERT) {
-      db.insert(pushEventDeliveries)
-        .values(
-          targets
-            .slice(start, start + FAN_OUT_ROWS_PER_INSERT)
-            .map(({ pushSubscriptionId }) => ({ eventId, pushSubscriptionId, attempts: 0, dueAt: now })),
-        )
-        .run();
-    }
+    db.insert(pushEventDeliveries)
+      .select(
+        db
+          .select({
+            eventId: boundValue("eventId", eventId),
+            pushSubscriptionId: jsonEachValue,
+            attempts: boundValue("attempts", 0),
+            dueAt: boundValue("dueAt", now),
+          })
+          .from(jsonEach(targets.map(({ pushSubscriptionId }) => pushSubscriptionId))),
+      )
+      .run();
     this.pushDirty = true;
     return eventId;
   }

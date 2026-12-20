@@ -66,13 +66,6 @@ test("a webhook endpoint's life and a pause push that reaches one device and ret
     setStatus(endpoint.webhookEndpointId, { delivery: "Delivering" }),
   );
 
-  const register = async (principalId: string, name: string) =>
-    world.call("createPushSubscription", {
-      tenantId: TENANT_ID,
-      principalId,
-      subscription: { ...(await pushes.device(name)), events: ["TurnCompleted"] },
-      now: Date.now(),
-    });
   const owner = await pushes.device("owner");
   const registerOwner = (principalId: string) =>
     world.call("createPushSubscription", {
@@ -83,7 +76,15 @@ test("a webhook endpoint's life and a pause push that reaches one device and ret
     });
   await measure("register the owner's device", () => registerOwner(PRINCIPAL_ID));
   await measure("register the owner's device again unchanged", () => registerOwner(PRINCIPAL_ID));
-  await measure("register a device the push service retires", () => register(PRINCIPAL_ID, "retired"));
+  const retiredDevice = await pushes.device("retired");
+  await measure("register a device the push service retires", () =>
+    world.call("createPushSubscription", {
+      tenantId: TENANT_ID,
+      principalId: PRINCIPAL_ID,
+      subscription: { ...retiredDevice, events: ["TurnCompleted"] },
+      now: Date.now(),
+    }),
+  );
   await measure("list the owner's devices", async () => {
     const { subscriptions } = PushListSchema.parse(
       await world.call("listPushSubscriptions", { tenantId: TENANT_ID, principalId: PRINCIPAL_ID }),
