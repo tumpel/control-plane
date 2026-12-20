@@ -2,13 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ConfigPlanSchema } from "@tumpel/schemas";
 import { CLAUDE_CODE_VERSION } from "../../src/harness-catalog.ts";
-import { CLAUDE_CODE_AMD64_RELEASE } from "../release-fixture.ts";
 import { World } from "./harness/world.ts";
 
 test("config apply and secret rotation preserve tenant rows written", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  await world.releases.put("current.json", JSON.stringify(CLAUDE_CODE_AMD64_RELEASE));
   const config = {
     personas: [
       {
@@ -42,7 +40,6 @@ test("config apply and secret rotation preserve tenant rows written", async (t) 
       }),
     );
     assert.equal(response.status, 200, await response.clone().text());
-    await world.settle();
     return {
       rows: world.rowsWritten(world.owner) - before,
       changes: ConfigPlanSchema.parse(await response.json()).changes.map(({ action, resource }) => [action, resource]),
