@@ -1,17 +1,29 @@
-import { sql as query } from "drizzle-orm";
-import { durableDb } from "./db/client.ts";
+import { and, eq, ne } from "drizzle-orm";
+import { type DurableDb, durableDb } from "./db/client.ts";
+import * as tenantSchema from "./db/tenant-schema.ts";
 import { seal } from "./envelope.ts";
 import { EXCHANGE_BUDGET_SECONDS } from "./provider-connect.ts";
 import { TenantClaudeSetups } from "./tenant-claude-setups";
 import { sealContext } from "./tenant-sessions";
 
-export type ConnectLane = {
-  name: "openrouter_authorization" | "mistral_sign_in";
-  provider: string;
-  member: string;
-};
+const { secretCredentials, secretSets, secretValues } = tenantSchema;
+
+export type ConnectDb = DurableDb<typeof tenantSchema>;
 
 export type LivePhase = "waits" | "exchanges";
+
+export type ConnectFailure = { reason: string; detail: string };
+
+export type ConnectLane = {
+  provider: string;
+  member: string;
+  deletePhase: (db: ConnectDb, id: string, from: LivePhase) => boolean;
+  touch: (db: ConnectDb, id: string, now: number) => void;
+  exchangeDueAt: (db: ConnectDb, id: string) => number | undefined;
+  insertExchange: (db: ConnectDb, id: string, exchangeDueAt: number) => void;
+  insertCompletion: (db: ConnectDb, id: string, completedAt: number) => void;
+  insertFailure: (db: ConnectDb, id: string, failure: ConnectFailure, failedAt: number) => void;
+};
 
 export type ConnectKeyStored =
   | { kind: "Stored" }
@@ -20,20 +32,15 @@ export type ConnectKeyStored =
   | { kind: "OtherCredential"; name: string }
   | { kind: "MemberTaken" };
 
-export type ConnectFailure = { reason: string; detail: string };
-
-const table = (lane: ConnectLane, suffix: string) => query.identifier(`${lane.name}${suffix}`);
-
-const idColumn = (lane: ConnectLane) => query.identifier(`${lane.name}_id`);
-
 export abstract class TenantProviderConnects extends TenantClaudeSetups {
+  private connectDb(): ConnectDb {
+    return durableDb(this.ctx.storage, tenantSchema);
+  }
+
   protected endConnectPhase(lane: ConnectLane, id: string, from: LivePhase, now: number): boolean {
-    const db = durableDb(this.ctx.storage, {});
-    const ended = db.all(
-      query`DELETE FROM ${table(lane, `_${from}`)} WHERE ${idColumn(lane)} = ${id} RETURNING ${idColumn(lane)}`,
-    );
-    if (ended.length === 0) return false;
-    db.run(query`UPDATE ${table(lane, "s")} SET updated_at = ${now} WHERE ${idColumn(lane)} = ${id}`);
+    const db = this.connectDb();
+    if (!lane.deletePhase(db, id, from)) return false;
+    lane.touch(db, id, now);
     return true;
   }
 
@@ -56,10 +63,7 @@ export abstract class TenantProviderConnects extends TenantClaudeSetups {
     now: number,
   ): boolean {
     if (!this.endConnectPhase(lane, id, from, now)) return false;
-    durableDb(this.ctx.storage, {}).run(
-      query`INSERT INTO ${table(lane, "_failures")} (${idColumn(lane)}, reason, detail, failed_at)
-        VALUES (${id}, ${failure.reason}, ${failure.detail}, ${now})`,
-    );
+    lane.insertFailure(this.connectDb(), id, failure, now);
     return true;
   }
 
@@ -67,27 +71,30 @@ export abstract class TenantProviderConnects extends TenantClaudeSetups {
     const exchangeDueAt = now + EXCHANGE_BUDGET_SECONDS * 1000;
     return this.ctx.storage.transactionSync(() => {
       if (!this.endConnectPhase(lane, id, "waits", now)) return null;
-      durableDb(this.ctx.storage, {}).run(
-        query`INSERT INTO ${table(lane, "_exchanges")} (${idColumn(lane)}, exchange_due_at) VALUES (${id}, ${exchangeDueAt})`,
-      );
+      lane.insertExchange(this.connectDb(), id, exchangeDueAt);
       return exchangeDueAt;
     });
   }
 
   protected expireConnectExchange(lane: ConnectLane, id: string, reason: string, detail: string, now: number): void {
-    const exchange = durableDb(this.ctx.storage, {}).get<{ exchange_due_at: number }>(
-      query`SELECT exchange_due_at FROM ${table(lane, "_exchanges")} WHERE ${idColumn(lane)} = ${id}`,
-    );
-    if (exchange !== undefined && exchange.exchange_due_at <= now) {
+    const exchangeDueAt = lane.exchangeDueAt(this.connectDb(), id);
+    if (exchangeDueAt !== undefined && exchangeDueAt <= now) {
       this.failConnect(lane, id, "exchanges", reason, detail, now);
     }
   }
 
   protected otherConnectCredential(lane: ConnectLane, secretSetId: string): string | null {
-    const row = durableDb(this.ctx.storage, {}).get<{ name: string }>(
-      query`SELECT name FROM secret_credentials
-        WHERE secret_set_id = ${secretSetId} AND provider = ${lane.provider} AND name != ${lane.member}`,
-    );
+    const row = this.connectDb()
+      .select({ name: secretCredentials.name })
+      .from(secretCredentials)
+      .where(
+        and(
+          eq(secretCredentials.secretSetId, secretSetId),
+          eq(secretCredentials.provider, lane.provider),
+          ne(secretCredentials.name, lane.member),
+        ),
+      )
+      .get();
     return row?.name ?? null;
   }
 
@@ -99,43 +106,46 @@ export abstract class TenantProviderConnects extends TenantClaudeSetups {
     expired: ConnectFailure,
   ): Promise<ConnectKeyStored> {
     const sealed = await seal(await this.dataKey(), key, sealContext(secretSetId, lane.member));
-    const db = durableDb(this.ctx.storage, {});
+    const db = this.connectDb();
     const now = Date.now();
     return this.ctx.storage.transactionSync((): ConnectKeyStored => {
-      const exchange = db.get<{ exchange_due_at: number }>(
-        query`SELECT exchange_due_at FROM ${table(lane, "_exchanges")} WHERE ${idColumn(lane)} = ${id}`,
-      );
-      if (exchange === undefined) return { kind: "Ended" };
-      if (exchange.exchange_due_at <= now) {
+      const exchangeDueAt = lane.exchangeDueAt(db, id);
+      if (exchangeDueAt === undefined) return { kind: "Ended" };
+      if (exchangeDueAt <= now) {
         this.recordConnectFailure(lane, id, "exchanges", expired, now);
         return { kind: "Ended" };
       }
-      const set = db.get(query`SELECT 1 FROM secret_sets WHERE secret_set_id = ${secretSetId}`);
+      const set = db
+        .select({ secretSetId: secretSets.secretSetId })
+        .from(secretSets)
+        .where(eq(secretSets.secretSetId, secretSetId))
+        .get();
       if (set === undefined) return { kind: "NoSecretSet" };
       const other = this.otherConnectCredential(lane, secretSetId);
       if (other !== null) return { kind: "OtherCredential", name: other };
-      const member = db.get<{ kind: string; provider: string | null }>(
-        query`SELECT secret_values.kind, secret_credentials.provider
-          FROM secret_values LEFT JOIN secret_credentials USING (secret_set_id, name)
-          WHERE secret_values.secret_set_id = ${secretSetId} AND secret_values.name = ${lane.member}`,
-      );
+      const member = db
+        .select({ kind: secretValues.kind, provider: secretCredentials.provider })
+        .from(secretValues)
+        .leftJoin(
+          secretCredentials,
+          and(
+            eq(secretCredentials.secretSetId, secretValues.secretSetId),
+            eq(secretCredentials.name, secretValues.name),
+          ),
+        )
+        .where(and(eq(secretValues.secretSetId, secretSetId), eq(secretValues.name, lane.member)))
+        .get();
       if (member !== undefined && (member.kind !== "ApiKey" || member.provider !== lane.provider)) {
         return { kind: "MemberTaken" };
       }
       this.endConnectPhase(lane, id, "exchanges", now);
-      db.run(
-        query`INSERT INTO ${table(lane, "_completions")} (${idColumn(lane)}, completed_at) VALUES (${id}, ${now})`,
-      );
-      db.run(query`DELETE FROM secret_values WHERE secret_set_id = ${secretSetId} AND name = ${lane.member}`);
-      db.run(
-        query`INSERT INTO secret_values (secret_set_id, name, kind, sealed, updated_at)
-          VALUES (${secretSetId}, ${lane.member}, 'ApiKey', ${sealed}, ${now})`,
-      );
-      db.run(
-        query`INSERT INTO secret_credentials (secret_set_id, name, provider)
-          VALUES (${secretSetId}, ${lane.member}, ${lane.provider})`,
-      );
-      db.run(query`UPDATE secret_sets SET updated_at = ${now} WHERE secret_set_id = ${secretSetId}`);
+      lane.insertCompletion(db, id, now);
+      db.delete(secretValues)
+        .where(and(eq(secretValues.secretSetId, secretSetId), eq(secretValues.name, lane.member)))
+        .run();
+      db.insert(secretValues).values({ secretSetId, name: lane.member, kind: "ApiKey", sealed, updatedAt: now }).run();
+      db.insert(secretCredentials).values({ secretSetId, name: lane.member, provider: lane.provider }).run();
+      db.update(secretSets).set({ updatedAt: now }).where(eq(secretSets.secretSetId, secretSetId)).run();
       return { kind: "Stored" };
     });
   }
