@@ -151,7 +151,6 @@ import {
   placeSession,
   pressureOn,
   type ReportedHostUsage,
-  type ReportedPressure,
   refusedAction,
   roomFreed,
   sessionFreesRoom,
@@ -458,34 +457,13 @@ type PendingRow = {
   created_at: number;
 };
 
-type HostReportRow = {
-  host_id: string;
-  box_capacity: number;
-  channel_protocol: number;
-  memory_budget_mib: number;
-  memory_held_mib: number;
-  memory_available_mib: number;
-  disk_budget_mib: number;
-  disk_held_mib: number;
-  suspended_disk_mib: number;
-  load_average: number;
-  reported_health: HostReportedHealth;
-  heard_at: number;
-  present: number;
-  created_at: number;
-  boxes_running: number;
-  boxes_warm: number;
-  boxes_memory_mib: number;
-  boxes_disk_mib: number;
-  boxes_disk_allowance_mib: number;
-  disk_available_mib: number | null;
-  disk_floor_mib: number | null;
-};
-
 const storedDiskFree = ({
   disk_available_mib,
   disk_floor_mib,
-}: Pick<HostReportRow, "disk_available_mib" | "disk_floor_mib">): HostDiskFree =>
+}: {
+  disk_available_mib: number | null;
+  disk_floor_mib: number | null;
+}): HostDiskFree =>
   disk_available_mib === null || disk_floor_mib === null
     ? { state: "NotReported" }
     : { state: "Reported", diskAvailableMib: disk_available_mib, diskFloorMib: disk_floor_mib };
@@ -2758,16 +2736,25 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected abstract offerRoomedSetup(tenantId: string, hostId: string, onShort: "Wait" | "Fail"): Promise<void>;
 
   protected hostHeadroom(hostId: string): (HostHeadroom & HeardReport) | undefined {
-    const row = durableDb(this.ctx.storage, {}).get<
-      Omit<HostHeadroom, keyof ReportedPressure> &
-        HeardReport &
-        Pick<HostReportRow, "memory_available_mib" | "disk_available_mib" | "disk_floor_mib">
-    >(query`
-      SELECT r.reported_health, r.memory_held_mib, r.memory_budget_mib, r.disk_held_mib + r.suspended_disk_mib AS disk_held_mib,
-        r.disk_budget_mib, r.heard_at,
-        r.present, r.channel_protocol, r.memory_available_mib, d.disk_available_mib, d.disk_floor_mib
-      FROM host_reports r LEFT JOIN ${tenantSchema.hostDiskFree} d ON d.host_id = r.host_id
-      WHERE r.host_id = ${hostId}`);
+    const { hostDiskFree, hostReports } = tenantSchema;
+    const row = durableDb(this.ctx.storage, tenantSchema)
+      .select({
+        reported_health: query<HostReportedHealth>`${hostReports.reportedHealth}`,
+        memory_held_mib: hostReports.memoryHeldMib,
+        memory_budget_mib: hostReports.memoryBudgetMib,
+        disk_held_mib: query<number>`${hostReports.diskHeldMib} + ${hostReports.suspendedDiskMib}`,
+        disk_budget_mib: hostReports.diskBudgetMib,
+        heard_at: hostReports.heardAt,
+        present: hostReports.present,
+        channel_protocol: hostReports.channelProtocol,
+        memory_available_mib: hostReports.memoryAvailableMib,
+        disk_available_mib: hostDiskFree.diskAvailableMib,
+        disk_floor_mib: hostDiskFree.diskFloorMib,
+      })
+      .from(hostReports)
+      .leftJoin(hostDiskFree, eq(hostDiskFree.hostId, hostReports.hostId))
+      .where(eq(hostReports.hostId, hostId))
+      .get();
     return row === undefined
       ? undefined
       : { ...row, memoryAvailableMib: row.memory_available_mib, diskFree: storedDiskFree(row) };
@@ -3746,52 +3733,101 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private hostUsageWithout(tenantId: string, sessionId: string | null, hostId: string | null): ReportedHostUsage[] {
     const now = Date.now();
     const absentBefore = now - presenceGraceMs(settingsOf(this.env)) - 1;
-    return durableDb(this.ctx.storage, tenantSchema)
-      .all<HostReportRow>(query`
-        SELECT r.host_id, r.box_capacity, r.channel_protocol, r.memory_budget_mib, r.memory_held_mib,
-          r.memory_available_mib, r.disk_budget_mib, r.disk_held_mib, r.suspended_disk_mib, r.load_average, r.reported_health, r.heard_at,
-          r.present, r.created_at, d.disk_available_mib, d.disk_floor_mib, COALESCE(b.running, 0) AS boxes_running,
-          COALESCE(b.warm, 0) AS boxes_warm, COALESCE(b.memory_mib, 0) AS boxes_memory_mib,
-          COALESCE(b.disk_mib, 0) AS boxes_disk_mib,
-          COALESCE(b.disk_allowance_mib, 0) AS boxes_disk_allowance_mib
-        FROM host_reports r LEFT JOIN (
-          SELECT host_id, SUM(running) AS running, SUM(warm) AS warm, SUM(memory_mib) AS memory_mib, SUM(disk_mib) AS disk_mib,
-            SUM(MIN(disk_mib, ${DISK_ALLOWANCE_MIB})) AS disk_allowance_mib
-          FROM (
-            SELECT s.host_id, s.state IN ('Starting', 'Running') AS running, s.state IN ('Idle', 'Stopping') AS warm,
-              COALESCE(m.box_memory_mib, s.box_memory_mib) AS memory_mib, COALESCE(d.box_disk_mib, s.box_disk_mib) AS disk_mib
-            FROM sessions s LEFT JOIN session_box_memory m ON m.session_id = s.session_id
-              LEFT JOIN session_box_disk d ON d.session_id = s.session_id
-            WHERE s.state IN ('Starting', 'Running', 'Idle', 'Stopping') AND s.session_id IS NOT ${sessionId}
-              AND (${hostId} IS NULL OR s.host_id = ${hostId})
-            UNION ALL
-            SELECT c.host_id, 0, 0, c.box_memory_mib, c.box_disk_mib FROM claude_setups c
-            WHERE c.state IN ('Starting', 'AwaitingCode', 'Minting') AND (${hostId} IS NULL OR c.host_id = ${hostId})
-              AND NOT EXISTS (SELECT 1 FROM claude_setup_waits w WHERE w.claude_setup_id = c.claude_setup_id)
-          ) GROUP BY host_id
-        ) b ON b.host_id = r.host_id
-        LEFT JOIN ${tenantSchema.hostDiskFree} d ON d.host_id = r.host_id
-        WHERE ${hostId} IS NULL OR r.host_id = ${hostId}
-        ORDER BY r.created_at, r.host_id`)
+    const { claudeSetups, claudeSetupWaits, hostDiskFree, hostReports } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const boxes = db
+      .select({
+        hostId: sessions.hostId,
+        running: query<number>`${inArray(sessions.state, ["Starting", "Running"])}`.as("running"),
+        warm: query<number>`${inArray(sessions.state, ["Idle", "Stopping"])}`.as("warm"),
+        memoryMib: query<number>`coalesce(${sessionBoxMemory.boxMemoryMib}, ${sessions.boxMemoryMib})`.as("memory_mib"),
+        diskMib: query<number>`coalesce(${sessionBoxDisk.boxDiskMib}, ${sessions.boxDiskMib})`.as("disk_mib"),
+      })
+      .from(sessions)
+      .leftJoin(sessionBoxMemory, eq(sessionBoxMemory.sessionId, sessions.sessionId))
+      .leftJoin(sessionBoxDisk, eq(sessionBoxDisk.sessionId, sessions.sessionId))
+      .where(
+        and(
+          inArray(sessions.state, ["Starting", "Running", "Idle", "Stopping"]),
+          query`${sessions.sessionId} is not ${sessionId}`,
+          hostId === null ? undefined : eq(sessions.hostId, hostId),
+        ),
+      )
+      .unionAll(
+        db
+          .select({
+            hostId: claudeSetups.hostId,
+            running: query<number>`0`,
+            warm: query<number>`0`,
+            memoryMib: claudeSetups.boxMemoryMib,
+            diskMib: claudeSetups.boxDiskMib,
+          })
+          .from(claudeSetups)
+          .where(
+            and(
+              inArray(claudeSetups.state, ["Starting", "AwaitingCode", "Minting"]),
+              hostId === null ? undefined : eq(claudeSetups.hostId, hostId),
+              notExists(
+                db
+                  .select({ setupId: claudeSetupWaits.claudeSetupId })
+                  .from(claudeSetupWaits)
+                  .where(eq(claudeSetupWaits.claudeSetupId, claudeSetups.claudeSetupId)),
+              ),
+            ),
+          ),
+      )
+      .as("boxes");
+    const totals = db
+      .select({
+        hostId: boxes.hostId,
+        boxesRunning: query<number>`sum(${boxes.running})`.as("boxes_running"),
+        boxesWarm: query<number>`sum(${boxes.warm})`.as("boxes_warm"),
+        memoryMib: query<number>`sum(${boxes.memoryMib})`.as("boxes_memory_mib"),
+        diskMib: query<number>`sum(${boxes.diskMib})`.as("boxes_disk_mib"),
+        diskAllowanceMib: query<number>`sum(min(${boxes.diskMib}, ${DISK_ALLOWANCE_MIB}))`.as(
+          "boxes_disk_allowance_mib",
+        ),
+      })
+      .from(boxes)
+      .groupBy(boxes.hostId)
+      .as("box_totals");
+    return db
+      .select({
+        ...getTableColumns(hostReports),
+        reportedHealth: query<HostReportedHealth>`${hostReports.reportedHealth}`,
+        disk_available_mib: hostDiskFree.diskAvailableMib,
+        disk_floor_mib: hostDiskFree.diskFloorMib,
+        boxesRunning: query<number>`coalesce(${totals.boxesRunning}, 0)`,
+        boxesWarm: query<number>`coalesce(${totals.boxesWarm}, 0)`,
+        boxesMemoryMib: query<number>`coalesce(${totals.memoryMib}, 0)`,
+        boxesDiskMib: query<number>`coalesce(${totals.diskMib}, 0)`,
+        boxesDiskAllowanceMib: query<number>`coalesce(${totals.diskAllowanceMib}, 0)`,
+      })
+      .from(hostReports)
+      .leftJoin(totals, eq(totals.hostId, hostReports.hostId))
+      .leftJoin(hostDiskFree, eq(hostDiskFree.hostId, hostReports.hostId))
+      .where(hostId === null ? undefined : eq(hostReports.hostId, hostId))
+      .orderBy(asc(hostReports.createdAt), asc(hostReports.hostId))
+      .all()
       .map((row) => ({
-        hostId: row.host_id,
+        hostId: row.hostId,
         tenantId,
-        boxCapacity: row.box_capacity,
-        boxesRunning: row.boxes_running,
-        boxesWarm: row.boxes_warm,
-        loadAverage: row.load_average,
-        memoryAvailableMib: row.memory_available_mib,
-        diskBudgetMib: row.disk_budget_mib,
-        diskHeldMib: Math.max(row.disk_held_mib, row.boxes_disk_mib) + row.suspended_disk_mib,
-        diskAllowanceHeldMib: row.boxes_disk_allowance_mib,
-        memoryBudgetMib: row.memory_budget_mib,
-        memoryHeldMib: Math.max(row.memory_held_mib, row.boxes_memory_mib),
+        boxCapacity: row.boxCapacity,
+        boxesRunning: row.boxesRunning,
+        boxesWarm: row.boxesWarm,
+        loadAverage: row.loadAverage,
+        memoryAvailableMib: row.memoryAvailableMib,
+        diskBudgetMib: row.diskBudgetMib,
+        diskHeldMib: Math.max(row.diskHeldMib, row.boxesDiskMib) + row.suspendedDiskMib,
+        diskAllowanceHeldMib: row.boxesDiskAllowanceMib,
+        memoryBudgetMib: row.memoryBudgetMib,
+        memoryHeldMib: Math.max(row.memoryHeldMib, row.boxesMemoryMib),
         diskFree: storedDiskFree(row),
-        reportedHealth: row.reported_health,
-        channelProtocol: row.channel_protocol,
-        createdAt: row.created_at,
+        reportedHealth: row.reportedHealth,
+        channelProtocol: row.channelProtocol,
+        createdAt: row.createdAt,
         present: row.present === 1,
-        updatedAt: row.present === 1 ? now : Math.min(row.heard_at, absentBefore),
+        updatedAt: row.present === 1 ? now : Math.min(row.heardAt, absentBefore),
       }));
   }
 
