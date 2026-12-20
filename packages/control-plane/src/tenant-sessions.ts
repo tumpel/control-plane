@@ -627,6 +627,7 @@ const SNAPSHOT_SELECT = `SELECT * FROM (
 const RECALL_TOKEN_VARIABLE = "CDE_CONNECTOR_RECALL";
 const RECALL_ENDPOINT_VARIABLE = "RECALL_ENDPOINT";
 const BOX_IDLE_SECONDS = 15 * 60;
+const UNTYPED_PERSONA_FILE = "application/octet-stream";
 const IN_FLIGHT = ["Offered", "Running"];
 const BUDGET_START = (turn: string): string =>
   `MAX(${turn}.created_at, COALESCE((SELECT MAX(e.updated_at) FROM turns e WHERE e.session_id = ${turn}.session_id
@@ -4222,6 +4223,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     );
     const settings: PersonaFileDownload = {
       path: STEER_SETTINGS_PATH,
+      mediaType: UNTYPED_PERSONA_FILE,
       digest,
       sizeBytes: bytes.byteLength,
       downloadUrl: await signer.presign("GET", personaFileKey(tenantId, digest), seconds, new Date(now)),
@@ -5515,6 +5517,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     for (const file of files) {
       downloads.push({
         path: file.path,
+        mediaType: UNTYPED_PERSONA_FILE,
         digest: file.digest,
         sizeBytes: file.size_bytes,
         downloadUrl: await signer.presign("GET", personaFileKey(tenantId, file.digest), seconds, new Date(now)),
