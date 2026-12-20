@@ -1,19 +1,33 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:https";
+import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 import { PushSubscriptionSchema, WebhookEndpointSchema } from "@tumpel/schemas";
 import { z } from "zod";
-import { PushService } from "./harness/push.ts";
+import { PUSH_CERT, PUSH_KEY, PushService } from "./harness/push.ts";
 import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
 
 const EndpointSchema = z.object({ endpoint: WebhookEndpointSchema });
 const PushListSchema = z.object({ subscriptions: PushSubscriptionSchema.array() });
 
-test("a webhook endpoint's life and a pause push that reaches one device and retires another write main's tenant rows", async (t) => {
+test("two webhook endpoints, one failing then recovering, and a pause push that reaches one device and retires another write main's tenant rows", async (t) => {
   const pushes = await PushService.listen(({ name }) => (name === "retired" ? 410 : 201));
+  const answers: Record<string, number> = { delivered: 204, failing: 500 };
+  const hooks: string[] = [];
+  const receiver = createServer({ key: PUSH_KEY, cert: PUSH_CERT }, async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    const name = (request.url ?? "").slice(1);
+    hooks.push(`${name} ${z.object({ event: z.string() }).parse(JSON.parse(Buffer.concat(chunks).toString())).event}`);
+    response.writeHead(answers[name] ?? 404);
+    response.end();
+  });
+  await new Promise<void>((resolve) => receiver.listen(0, "127.0.0.1", resolve));
   const world = await World.open();
   t.after(async () => {
     await world.close();
     await pushes.close();
+    await new Promise<void>((resolve) => receiver.close(() => resolve()));
   });
   const host = await world.hostOnline("host-1");
   host.quiet();
@@ -31,48 +45,72 @@ test("a webhook endpoint's life and a pause push that reaches one device and ret
     written[step] = world.tenantRowsWritten() - before;
     return result;
   };
-  const setStatus = (webhookEndpointId: string, status: unknown) =>
-    world.call("setWebhookEndpointStatus", { tenantId: TENANT_ID, webhookEndpointId, status });
-  const failing = { delivery: "Failing", detail: "HTTP 500", failingSince: new Date().toISOString() };
+  const origin = `https://127.0.0.1:${(receiver.address() as AddressInfo).port}`;
+  const getEndpoint = async (webhookEndpointId: string) =>
+    EndpointSchema.parse(await world.call("getWebhookEndpoint", { tenantId: TENANT_ID, webhookEndpointId })).endpoint;
+  const pause = () =>
+    world.call("pauseSubscription", {
+      tenantId: TENANT_ID,
+      subscriptionId: subscription.subscriptionId,
+      message: "Choose one:\n1. Ship now\n2. Wait for review",
+      now: Date.now(),
+    });
+  const resume = () =>
+    world.call("resumeSubscription", {
+      tenantId: TENANT_ID,
+      subscriptionId: subscription.subscriptionId,
+      now: Date.now(),
+    });
 
-  const { endpoint } = EndpointSchema.parse(
+  const { endpoint: delivered } = EndpointSchema.parse(
     await measure("create a webhook endpoint for two events", () =>
       world.call("createWebhookEndpoint", {
         tenantId: TENANT_ID,
-        endpoint: { url: "https://hooks.example.com/tumpel", events: ["TurnCompleted", "SubscriptionPaused"] },
+        endpoint: { url: `${origin}/delivered`, events: ["TurnCompleted", "SubscriptionPaused"] },
         now: Date.now(),
       }),
     ),
   );
-  await measure("read the webhook endpoint and the list", async () => {
-    const { endpoint: got } = EndpointSchema.parse(
-      await world.call("getWebhookEndpoint", { tenantId: TENANT_ID, webhookEndpointId: endpoint.webhookEndpointId }),
-    );
-    assert.deepEqual(got, endpoint);
+  const { endpoint: failing } = EndpointSchema.parse(
+    await measure("create a webhook endpoint for one event", () =>
+      world.call("createWebhookEndpoint", {
+        tenantId: TENANT_ID,
+        endpoint: { url: `${origin}/failing`, events: ["SubscriptionPaused"] },
+        now: Date.now(),
+      }),
+    ),
+  );
+  await measure("read a webhook endpoint and the list", async () => {
+    assert.deepEqual(await getEndpoint(delivered.webhookEndpointId), delivered);
     const { endpoints } = z
       .object({ endpoints: WebhookEndpointSchema.array() })
       .parse(await world.call("listWebhookEndpoints", { tenantId: TENANT_ID }));
-    assert.deepEqual(endpoints, [endpoint]);
+    const byId = (a: { webhookEndpointId: string }, b: { webhookEndpointId: string }) =>
+      a.webhookEndpointId.localeCompare(b.webhookEndpointId);
+    assert.deepEqual(endpoints.sort(byId), [delivered, failing].sort(byId));
   });
-  assert.deepEqual(endpoint.events, ["SubscriptionPaused", "TurnCompleted"]);
-  assert.deepEqual(endpoint.status, { delivery: "Delivering" });
-  await measure("mark the webhook endpoint failing", () => setStatus(endpoint.webhookEndpointId, failing));
-  await measure("mark the webhook endpoint failing again", () => setStatus(endpoint.webhookEndpointId, failing));
-  const { endpoint: failed } = EndpointSchema.parse(
-    await world.call("getWebhookEndpoint", { tenantId: TENANT_ID, webhookEndpointId: endpoint.webhookEndpointId }),
-  );
-  assert.deepEqual(failed.status, failing);
-  await measure("mark the webhook endpoint delivering", () =>
-    setStatus(endpoint.webhookEndpointId, { delivery: "Delivering" }),
-  );
+  assert.deepEqual(delivered.events, ["SubscriptionPaused", "TurnCompleted"]);
+  assert.deepEqual(delivered.status, { delivery: "Delivering" });
 
-  const register = async (principalId: string, name: string) =>
-    world.call("createPushSubscription", {
-      tenantId: TENANT_ID,
-      principalId,
-      subscription: { ...(await pushes.device(name)), events: ["TurnCompleted"] },
-      now: Date.now(),
-    });
+  await measure("pause the subscription; one endpoint takes the event and one fails", pause);
+  assert.deepEqual(hooks.sort(), ["delivered SubscriptionPaused", "failing SubscriptionPaused"]);
+  assert.deepEqual((await getEndpoint(delivered.webhookEndpointId)).status, { delivery: "Delivering" });
+  const failed = (await getEndpoint(failing.webhookEndpointId)).status;
+  assert.ok(failed.delivery === "Failing");
+  assert.equal(failed.detail, "HTTP 500");
+  await resume();
+  answers.failing = 204;
+  await measure("pause again; the failing endpoint takes both events and recovers", pause);
+  assert.deepEqual(hooks.sort(), [
+    "delivered SubscriptionPaused",
+    "delivered SubscriptionPaused",
+    "failing SubscriptionPaused",
+    "failing SubscriptionPaused",
+    "failing SubscriptionPaused",
+  ]);
+  assert.deepEqual((await getEndpoint(failing.webhookEndpointId)).status, { delivery: "Delivering" });
+  await resume();
+
   const owner = await pushes.device("owner");
   const registerOwner = (principalId: string) =>
     world.call("createPushSubscription", {
@@ -83,7 +121,15 @@ test("a webhook endpoint's life and a pause push that reaches one device and ret
     });
   await measure("register the owner's device", () => registerOwner(PRINCIPAL_ID));
   await measure("register the owner's device again unchanged", () => registerOwner(PRINCIPAL_ID));
-  await measure("register a device the push service retires", () => register(PRINCIPAL_ID, "retired"));
+  const retiredDevice = await pushes.device("retired");
+  await measure("register a device the push service retires", () =>
+    world.call("createPushSubscription", {
+      tenantId: TENANT_ID,
+      principalId: PRINCIPAL_ID,
+      subscription: { ...retiredDevice, events: ["TurnCompleted"] },
+      now: Date.now(),
+    }),
+  );
   await measure("list the owner's devices", async () => {
     const { subscriptions } = PushListSchema.parse(
       await world.call("listPushSubscriptions", { tenantId: TENANT_ID, principalId: PRINCIPAL_ID }),
@@ -91,15 +137,9 @@ test("a webhook endpoint's life and a pause push that reaches one device and ret
     assert.equal(subscriptions.length, 2);
   });
 
-  await measure("pause the subscription and push to both devices", () =>
-    world.call("pauseSubscription", {
-      tenantId: TENANT_ID,
-      subscriptionId: subscription.subscriptionId,
-      message: "Choose one:\n1. Ship now\n2. Wait for review",
-      now: Date.now(),
-    }),
-  );
+  await measure("pause the subscription, push to both devices and deliver to both endpoints", pause);
   assert.deepEqual(pushes.received.map(({ name }) => name).sort(), ["owner", "retired"]);
+  assert.equal(hooks.length, 7);
   const { subscriptions } = PushListSchema.parse(
     await world.call("listPushSubscriptions", { tenantId: TENANT_ID, principalId: PRINCIPAL_ID }),
   );
@@ -115,25 +155,25 @@ test("a webhook endpoint's life and a pause push that reaches one device and ret
       pushSubscriptionId: retired.pushSubscriptionId,
     }),
   );
-  await measure("delete the webhook endpoint", () =>
-    world.call("deleteWebhookEndpoint", { tenantId: TENANT_ID, webhookEndpointId: endpoint.webhookEndpointId }),
-  );
-  await measure("mark the deleted webhook endpoint failing", () => setStatus(endpoint.webhookEndpointId, failing));
+  await measure("delete both webhook endpoints", async () => {
+    for (const { webhookEndpointId } of [delivered, failing]) {
+      await world.call("deleteWebhookEndpoint", { tenantId: TENANT_ID, webhookEndpointId });
+    }
+  });
 
   assert.deepEqual(written, {
     "create a webhook endpoint for two events": 0,
-    "read the webhook endpoint and the list": 0,
-    "mark the webhook endpoint failing": 0,
-    "mark the webhook endpoint failing again": 0,
-    "mark the webhook endpoint delivering": 0,
+    "create a webhook endpoint for one event": 0,
+    "read a webhook endpoint and the list": 0,
+    "pause the subscription; one endpoint takes the event and one fails": 0,
+    "pause again; the failing endpoint takes both events and recovers": 0,
     "register the owner's device": 0,
     "register the owner's device again unchanged": 0,
     "register a device the push service retires": 0,
     "list the owner's devices": 0,
-    "pause the subscription and push to both devices": 0,
+    "pause the subscription, push to both devices and deliver to both endpoints": 0,
     "move the owner's device to another principal": 0,
     "delete the retired device": 0,
-    "delete the webhook endpoint": 0,
-    "mark the deleted webhook endpoint failing": 0,
+    "delete both webhook endpoints": 0,
   });
 });

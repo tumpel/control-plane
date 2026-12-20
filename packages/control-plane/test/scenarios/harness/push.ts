@@ -5,7 +5,7 @@ import type { PushNotificationSchema } from "@tumpel/schemas";
 import type { z } from "zod";
 import { decryptPush } from "../../push.ts";
 
-const TLS_KEY = createPrivateKey({
+export const PUSH_KEY = createPrivateKey({
   key: Buffer.from(
     "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgdynz+5rG3bU73ruz1aaUJ6vq/n1jHnb/F3d9QVAsRgShRANCAARkSovDgMmdATixB8GZXnwenNV027ar2Q8AIj6KGhltjm5RIJCjRD/7UHY+63wGm9XwjtokTEGcOArKIbbwOyfG",
     "base64",
@@ -43,7 +43,7 @@ export class PushService {
   }
 
   static async listen(answer: Answer = () => 201): Promise<PushService> {
-    const server = createServer({ key: TLS_KEY, cert: PUSH_CERT });
+    const server = createServer({ key: PUSH_KEY, cert: PUSH_CERT });
     const service = new PushService(server, answer);
     server.on("request", (request, response) => {
       void service.accept(
