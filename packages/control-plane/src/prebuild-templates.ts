@@ -1,5 +1,7 @@
 import {
+  PrebuildTemplateListQuerySchema,
   PrebuildTemplateManifestSchema,
+  PrebuildTemplatePageSchema,
   PrebuildTemplatePullRequestOpenSchema,
   PrebuildTemplatePullRequestQuerySchema,
 } from "@tumpel/schemas";
@@ -23,6 +25,7 @@ import { issues, json, parseBody, problem } from "./http";
 import type { Caller } from "./identity";
 import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
+import { listedPage, listQuery, pagedQuery, textMatches } from "./paging.ts";
 import {
   catalog,
   findVersion,
@@ -189,7 +192,18 @@ export const handlePrebuildTemplates = async (
   if (!list && !pullRequest && !(version !== null && request.method === "GET")) return null;
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
-  if (list) return json(catalog(SHIPPED_TEMPLATES));
+  if (list) {
+    const query = listQuery(url, pagedQuery(PrebuildTemplateListQuerySchema, "IdAscending"), "prebuildTemplates.list");
+    if (!query.ok) return query.response;
+    const templates = catalog(SHIPPED_TEMPLATES).filter((template) =>
+      textMatches(query.value.search, template.prebuildTemplateId),
+    );
+    const page = listedPage(templates, query.value, "IdAscending", ({ prebuildTemplateId }) => ({
+      id: prebuildTemplateId,
+      key: prebuildTemplateId,
+    }));
+    return json(PrebuildTemplatePageSchema.parse(page));
+  }
   if (pullRequest && request.method === "POST") return handleOpen(request, url, env, caller);
   if (pullRequest) return handleRead(url, env, caller);
   const prebuildTemplateId = decodeURIComponent(version?.[1] ?? "");

@@ -16,6 +16,7 @@ export type PersonaFileWrite = NonNullable<z.infer<typeof PersonaCreateSchema>["
 
 export interface StoredFile {
   path: string;
+  mediaType: string;
   digest: string;
   sizeBytes: number;
 }
@@ -64,11 +65,18 @@ const refused = (title: string, detail: string, fix: string): Checked => ({
 
 const decoded = async (write: PersonaFileWrite): Promise<CheckedFile | null> => {
   if (write.source === "Stored") {
-    return { path: write.path, digest: write.digest, sizeBytes: write.sizeBytes, bytes: null };
+    const { path, mediaType, digest, sizeBytes } = write;
+    return { path, mediaType, digest, sizeBytes, bytes: null };
   }
   const bytes = decodeBase64(write.content);
   if (bytes === null) return null;
-  return { path: write.path, digest: await sha256Hex(bytes), sizeBytes: bytes.byteLength, bytes };
+  return {
+    path: write.path,
+    mediaType: write.mediaType,
+    digest: await sha256Hex(bytes),
+    sizeBytes: bytes.byteLength,
+    bytes,
+  };
 };
 
 export const checkFiles = async (
@@ -175,7 +183,10 @@ export const storeFiles = async (
       };
     }
   }
-  return { ok: true, files: files.map(({ path, digest, sizeBytes }) => ({ path, digest, sizeBytes })) };
+  return {
+    ok: true,
+    files: files.map(({ path, mediaType, digest, sizeBytes }) => ({ path, mediaType, digest, sizeBytes })),
+  };
 };
 
 export type PersonaFilePatch = z.infer<typeof PersonaFilePatchSchema>;
@@ -228,7 +239,13 @@ export const patchFiles = async (
   operation: string,
 ): Promise<Patched> => {
   const kept = files.map(
-    ({ path, digest, sizeBytes }): PersonaFileWrite => ({ source: "Stored", path, digest, sizeBytes }),
+    ({ path, mediaType, digest, sizeBytes }): PersonaFileWrite => ({
+      source: "Stored",
+      path,
+      mediaType,
+      digest,
+      sizeBytes,
+    }),
   );
   if (patch.kind === "Put") {
     const { file: put } = patch;
@@ -253,7 +270,13 @@ export const patchFiles = async (
   if (!edited.ok) return { ok: false, status: 422, problem: edited.problem };
   const digest = await sha256Hex(edited.bytes);
   await store.put(personaFileKey(tenantId, digest), edited.bytes);
-  const write: PersonaFileWrite = { source: "Stored", path: patch.path, digest, sizeBytes: edited.bytes.byteLength };
+  const write: PersonaFileWrite = {
+    source: "Stored",
+    path: patch.path,
+    mediaType: current.mediaType,
+    digest,
+    sizeBytes: edited.bytes.byteLength,
+  };
   return { ok: true, files: kept.map((file) => (file.path === patch.path ? write : file)) };
 };
 

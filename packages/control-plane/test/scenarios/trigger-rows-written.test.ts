@@ -11,7 +11,7 @@ test("an Owner's untargeted trigger reads back without a target, its create writ
   await world.holdsAgentCredentials();
   const [persona] = PersonaMetadataListSchema.parse(
     await (await world.fetch(world.owner, "GET", "/v2/personas")).json(),
-  );
+  ).items;
   assert.ok(persona);
 
   const tenantBefore = world.tenantRowsWritten();

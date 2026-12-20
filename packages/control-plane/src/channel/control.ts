@@ -1,4 +1,4 @@
-import { ChannelProtocol, CloseCode, HostMessageSchema, StoredHostFrameSchema } from "@tumpel/channel-schemas";
+import { ChannelProtocol, CloseCode, HostMessageSchema, StoredHostFrameSchema } from "@tumpel/schemas";
 import {
   ANTIGRAVITY_CHANNEL_PROTOCOL,
   ANTIGRAVITY_GUEST_PROTOCOL,

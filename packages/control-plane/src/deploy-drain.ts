@@ -3,6 +3,7 @@ import type { z } from "zod";
 import { sameSecret } from "./crypto";
 import { hosts as hostsTable } from "./db/central-schema.ts";
 import { centralDb } from "./db/client.ts";
+import { everyHostUsage } from "./hosts.ts";
 import { issues, json, type Problem, problem } from "./http";
 import { bearerOf } from "./identity";
 import type { Env } from "./index";
@@ -72,9 +73,9 @@ export const handleReleaseRollout = async (request: Request, _url: URL, env: Env
   const tenants = await Promise.all(
     results.map(async ({ tenantId }) => {
       const tenant = tenantApi(env.TENANT, tenantId);
-      const [{ running }, { usage }] = await Promise.all([
+      const [{ running }, usage] = await Promise.all([
         tenant.call("runningTurnsByHost", {}),
-        tenant.call("listHostUsage", { tenantId }),
+        everyHostUsage(env, tenantId),
       ]);
       const heard = usage.filter((report) => report.present);
       const heardIds = new Set(heard.map((report) => report.hostId));

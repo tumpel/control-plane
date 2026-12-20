@@ -36,6 +36,7 @@ import { newId } from "./id.ts";
 import type { Caller } from "./identity.ts";
 import type { Env } from "./index.ts";
 import { ownerRequired } from "./members.ts";
+import { everyPage } from "./paging.ts";
 import { type PersonaFileWrite, type StoredFile, sha256Hex } from "./persona-files.ts";
 import { keyPrefixMismatch, unreadableSecretSet } from "./secret-members.ts";
 import { everySession } from "./sessions.ts";
@@ -74,8 +75,14 @@ const secretValuesOf = (secretSet: ResolvedSet, values: Map<string, string>): Se
 const fileWrites = (files: PlannedFile[]): PersonaFileWrite[] =>
   files.map(({ file, held }) =>
     !held && file.content !== null
-      ? { source: "Inline", path: file.path, content: file.content }
-      : { source: "Stored", path: file.path, digest: file.digest, sizeBytes: file.sizeBytes },
+      ? { source: "Inline", path: file.path, mediaType: file.mediaType, content: file.content }
+      : {
+          source: "Stored",
+          path: file.path,
+          mediaType: file.mediaType,
+          digest: file.digest,
+          sizeBytes: file.sizeBytes,
+        },
   );
 
 const refusedAt = async (answer: Response, change: ConfigChange, applied: ConfigChange[]): Promise<Response> => {
@@ -306,17 +313,21 @@ const readLive = async (env: Env, tenantId: string, operation: string): Promise<
     ok: true,
     value: {
       personas: resources.personas,
-      connectors: (await api.call("listConnectors", { tenantId, now: Date.now() })).connectors.map(
-        ({ connectorId, name }) => ({
-          connectorId,
-          name,
-        }),
-      ),
+      connectors: (
+        await everyPage(async (after) => {
+          const { connectors, nextCursor } = await api.call("listConnectors", {
+            tenantId,
+            now: Date.now(),
+            ...(after === undefined ? {} : { after }),
+          });
+          return { items: connectors, nextCursor };
+        })
+      ).map(({ connectorId, name }) => ({ connectorId, name })),
       secretSets,
       pins: effectiveVersions((await api.call("listPins", {})).pins),
       hosts: await listHostRecords(env, tenantId),
       sessions: sessions.value,
-      triggers: (await api.call("listTriggers", { tenantId })).triggers,
+      triggers: resources.triggers,
       arbiters: resources.arbiters,
       crews: resources.crews,
     },
@@ -324,13 +335,18 @@ const readLive = async (env: Env, tenantId: string, operation: string): Promise<
 };
 
 const digestFiles = (files: ConfigFileDigest[]): Map<string, SentFile> =>
-  new Map(files.map((file) => [file.from, { digest: file.digest, sizeBytes: file.sizeBytes, content: null }]));
+  new Map(
+    files.map((file) => [
+      file.from,
+      { mediaType: file.mediaType, digest: file.digest, sizeBytes: file.sizeBytes, content: null },
+    ]),
+  );
 
 const writtenFiles = async (files: ApplyRequest["files"], problems: string[]): Promise<Map<string, SentFile>> => {
   const sent = new Map<string, SentFile>();
   for (const file of files) {
     if (file.source === "Stored") {
-      sent.set(file.from, { digest: file.digest, sizeBytes: file.sizeBytes, content: null });
+      sent.set(file.from, { mediaType: file.mediaType, digest: file.digest, sizeBytes: file.sizeBytes, content: null });
       continue;
     }
     const bytes = decodeBase64(file.content);
@@ -338,7 +354,12 @@ const writtenFiles = async (files: ApplyRequest["files"], problems: string[]): P
       problems.push(`the content of ${file.from} is not base64; send the file's bytes base64-encoded`);
       continue;
     }
-    sent.set(file.from, { digest: await sha256Hex(bytes), sizeBytes: bytes.byteLength, content: file.content });
+    sent.set(file.from, {
+      mediaType: file.mediaType,
+      digest: await sha256Hex(bytes),
+      sizeBytes: bytes.byteLength,
+      content: file.content,
+    });
   }
   return sent;
 };

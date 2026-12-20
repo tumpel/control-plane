@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { TenantApiProtocol } from "@tumpel/schemas";
-import { TenantApiProtocol as SecretOwnershipProtocol } from "@tumpel/secret-schemas";
+import { TenantApiProtocol as SecretOwnershipProtocol, TenantApiProtocol } from "@tumpel/schemas";
 import { newId } from "../src/id.ts";
 import {
   serveTenantRequest,

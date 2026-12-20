@@ -9,9 +9,13 @@ import {
   InvitationAcceptSchema,
   InvitationCreatedSchema,
   InvitationCreateSchema,
+  InvitationListQuerySchema,
+  InvitationPageSchema,
   InvitationPathSchema,
   InvitationSchema,
   MemberPathSchema,
+  PrincipalListQuerySchema,
+  PrincipalPageSchema,
   PrincipalRoleSchema,
   PrincipalSchema,
   WhoamiSchema,
@@ -28,6 +32,7 @@ import { newId } from "./id.ts";
 import { type Caller, membershipRole, personCaller, type Role, type Whoami, whoamiOf } from "./identity";
 import type { Env } from "./index";
 import { htmlPage, INVITATION_ACCEPT_PATH } from "./pages";
+import { listedPage, listQuery, orderedBy, pagedQuery, textMatches } from "./paging.ts";
 
 type Principal = z.infer<typeof PrincipalSchema>;
 type Invitation = z.infer<typeof InvitationSchema>;
@@ -436,9 +441,41 @@ export const handleMembers = async (
   if (!known) return null;
   const caller = await routing.authenticate(request, env);
   if (caller instanceof Response) return caller;
-  if (pathname === MEMBERS_PATH) return json(await listMembers(env.DB, caller.tenantId));
+  if (pathname === MEMBERS_PATH) return handleListMembers(url, env, caller);
   if (memberId !== undefined) return handleRemove(env, caller, decodeURIComponent(memberId));
   if (invitationId !== undefined) return handleRevoke(env, caller, decodeURIComponent(invitationId));
   if (method === "POST") return handleCreate(request, url, env, caller);
-  return json(await listInvitations(env.DB, caller.tenantId, Date.now()));
+  return handleListInvitations(url, env, caller);
+};
+
+const handleListMembers = async (url: URL, env: Env, caller: Caller): Promise<Response> => {
+  const query = listQuery(url, pagedQuery(PrincipalListQuerySchema, "CreatedDescending"), "members.list");
+  if (!query.ok) return query.response;
+  const { search, role } = query.value;
+  const members = (await listMembers(env.DB, caller.tenantId)).filter(
+    (member) => (role === undefined || member.role === role) && textMatches(search, member.email),
+  );
+  const page = listedPage(members, query.value, "CreatedDescending", (member, order) => ({
+    id: member.principalId,
+    key: member[orderedBy(order, { Created: "createdAt", Updated: "updatedAt", Email: "email" })],
+  }));
+  return json(PrincipalPageSchema.parse(page));
+};
+
+const handleListInvitations = async (url: URL, env: Env, caller: Caller): Promise<Response> => {
+  const query = listQuery(url, pagedQuery(InvitationListQuerySchema, "CreatedDescending"), "invitations.list");
+  if (!query.ok) return query.response;
+  const { search, role } = query.value;
+  const invitations = (await listInvitations(env.DB, caller.tenantId, Date.now())).filter(
+    (invitation) => (role === undefined || invitation.role === role) && textMatches(search, invitation.email),
+  );
+  const page = listedPage(invitations, query.value, "CreatedDescending", (invitation, order) => ({
+    id: invitation.invitationId,
+    key: order.startsWith("Email")
+      ? invitation.email
+      : order.startsWith("Expires")
+        ? Date.parse(invitation.expiresAt)
+        : invitation.createdAt,
+  }));
+  return json(InvitationPageSchema.parse(page));
 };

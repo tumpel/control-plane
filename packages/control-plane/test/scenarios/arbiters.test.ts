@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
-import { SecretSetPageSchema } from "@tumpel/list-schemas";
 import {
   ArbiterSchema,
   PersonaSchema,
   ProblemSchema,
   RulingMetadataSchema,
   RulingSchema,
+  SecretSetPageSchema,
   SecretSetSchema,
 } from "@tumpel/schemas";
 import { World } from "./harness/world.ts";

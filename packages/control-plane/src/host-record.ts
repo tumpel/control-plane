@@ -1,4 +1,4 @@
-import { HostRecordSchema } from "@tumpel/channel-schemas";
+import { HostRecordSchema } from "@tumpel/schemas";
 import type { z } from "zod";
 
 export { HostRecordSchema };

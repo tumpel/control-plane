@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { SecretSetPageSchema, SecretSetSchema } from "@tumpel/list-schemas";
-import { ProblemSchema } from "@tumpel/schemas";
+import { ProblemSchema, SecretSetPageSchema, SecretSetSchema } from "@tumpel/schemas";
 import { World } from "./harness/world.ts";
 
 test("secret sets filter by set or member name and walk each order with tied timestamps", async (t) => {

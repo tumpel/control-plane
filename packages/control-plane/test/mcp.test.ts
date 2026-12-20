@@ -4,8 +4,6 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { HostSchema } from "@tumpel/channel-schemas";
-import { SecretSetPageSchema } from "@tumpel/list-schemas";
 import {
   ConfigSecretSetSchema,
   ConnectorSchema,
@@ -16,12 +14,14 @@ import {
   EnrolledHostSchema,
   HarnessCatalogEntrySchema,
   HarnessPinSchema,
+  HostSchema,
   MintedEnrolmentTokenSchema,
   OAuthClientSchema,
   OAuthTokenSchema,
   PersonaMetadataListSchema,
   PersonaSchema,
   ProblemSchema,
+  SecretSetPageSchema,
   SecretSetSchema,
   TenantMetricCatalogSchema,
   WhoamiSchema,

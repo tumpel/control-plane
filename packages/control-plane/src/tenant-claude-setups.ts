@@ -33,6 +33,7 @@ import { seal, unseal } from "./envelope.ts";
 import { type HostRecord, hostOf } from "./hosts";
 import { newId } from "./id.ts";
 import { keyStoreOf } from "./key-store.ts";
+import { orderedBy, PAGE_LIMIT, pageItems, TIMESTAMP_ORDER, textMatches } from "./paging.ts";
 import {
   type ImageAvailability,
   keepsPausedWait,
@@ -47,6 +48,7 @@ import { signerOf } from "./presign";
 import { bootFor, bootImage, readRelease } from "./releases";
 import { why } from "./sessions.ts";
 import { settingsOf } from "./settings";
+import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { TenantPrebuilds } from "./tenant-prebuilds";
 import { type HostReply, sealContext, type TenantHostMessage } from "./tenant-sessions";
 
@@ -379,12 +381,33 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
     );
   }
 
-  protected async listClaudeSetups(tenantId: string, secretSetId: string, now: number): Promise<ClaudeSetup[]> {
+  private async runningClaudeSetups(tenantId: string, secretSetId: string, now: number): Promise<ClaudeSetup[]> {
     const running = this.runningClaudeSetupRow(secretSetId);
     if (running === null) return [];
     if (!overdue(running, now)) return [toClaudeSetup(tenantId, running)];
     await this.discardClaudeSetupBox(running, await this.stepClaudeSetup(running, { kind: "Deadline" }, now));
     return [];
+  }
+
+  protected async listClaudeSetups({
+    tenantId,
+    secretSetId,
+    now,
+    search,
+    order = "CreatedDescending",
+    limit = PAGE_LIMIT,
+    after,
+    harness,
+  }: TenantInput<"listClaudeSetups">): Promise<TenantResult<"listClaudeSetups">> {
+    const field = orderedBy(order, TIMESTAMP_ORDER);
+    const setups = (await this.runningClaudeSetups(tenantId, secretSetId, now)).filter(
+      (setup) => (harness === undefined || setup.harness === harness) && textMatches(search, setup.harnessVersion),
+    );
+    const { items, nextCursor } = pageItems(setups, { order, limit, after }, (setup) => ({
+      id: setup.claudeSetupId,
+      key: setup[field],
+    }));
+    return { setups: items, nextCursor };
   }
 
   protected async submitClaudeSetupCode(

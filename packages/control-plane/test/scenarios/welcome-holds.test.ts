@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { HostFrameSchema } from "@tumpel/channel-schemas";
-import { BoxMemoryLimit, CloseCode, SnapshotSchema } from "@tumpel/schemas";
+import { BoxMemoryLimit, CloseCode, HostFrameSchema, SnapshotSchema } from "@tumpel/schemas";
 import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
 import { flight } from "./harness/runtime.ts";
 import { failsSnapshot } from "./harness/snapshots.ts";

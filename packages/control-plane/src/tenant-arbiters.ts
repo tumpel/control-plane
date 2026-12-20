@@ -5,13 +5,14 @@ import {
   type RulingListQuerySchema,
   RulingMetadataSchema,
 } from "@tumpel/schemas";
-import { and, desc, eq, lt, or, type SQL, sql } from "drizzle-orm";
+import { and, desc, eq, type SQL, sql } from "drizzle-orm";
 import type { z } from "zod";
 import { durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { unseal } from "./envelope.ts";
 import { newId } from "./id.ts";
-import type { TenantInput } from "./tenant-api.ts";
+import { keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
+import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { TenantCrews } from "./tenant-crews.ts";
 import { sealContext } from "./tenant-sessions.ts";
 import { uniquely } from "./unique-write.ts";
@@ -34,8 +35,6 @@ type RulingRecord = TenantInput<"recordRuling">["ruling"];
 type RulingMetadata = z.infer<typeof RulingMetadataSchema>;
 type RulingFilter = z.infer<typeof RulingListQuerySchema>;
 export type RulingFound = { ruling: RulingMetadata; arbiterModel: string; documentKey: string };
-
-const RULING_PAGE = 100;
 
 const callerOf = (principalId: string | null, sessionId: string | null, turnId: string | null): unknown =>
   sessionId === null ? { kind: "Person", principalId } : { kind: "Turn", sessionId, turnId };
@@ -104,7 +103,7 @@ const {
 } = tenantSchema;
 
 export abstract class TenantArbiters extends TenantCrews {
-  protected listArbiters(tenantId: string): Arbiter[] {
+  protected allArbiters(tenantId: string): Arbiter[] {
     return durableDb(this.ctx.storage, tenantSchema)
       .select()
       .from(arbiters)
@@ -112,6 +111,40 @@ export abstract class TenantArbiters extends TenantCrews {
       .orderBy(arbiters.name)
       .all()
       .map((row) => ArbiterSchema.parse(row));
+  }
+
+  protected listArbiters({
+    tenantId,
+    search,
+    order = "CreatedDescending",
+    limit = PAGE_LIMIT,
+    after,
+    provider,
+  }: TenantInput<"listArbiters">): TenantResult<"listArbiters"> {
+    const field = orderedBy(order, NAMED_ORDER);
+    const page = keyset(order, arbiters[field], arbiters.arbiterId, after);
+    const rows = durableDb(this.ctx.storage, tenantSchema)
+      .select()
+      .from(arbiters)
+      .where(
+        and(
+          eq(arbiters.tenantId, tenantId),
+          searched(search, arbiters.name, arbiters.model),
+          provider === undefined ? undefined : eq(arbiters.provider, provider),
+          page.where,
+        ),
+      )
+      .orderBy(...page.orderBy)
+      .limit(limit + 1)
+      .all();
+    const { items, nextCursor } = pageOf(
+      rows,
+      limit,
+      order,
+      (row) => ({ id: row.arbiterId, key: row[field] }),
+      (row) => ArbiterSchema.parse(row),
+    );
+    return { arbiters: items, nextCursor };
   }
 
   protected getArbiter(tenantId: string, arbiterId: string): Arbiter | null {
@@ -285,7 +318,11 @@ export abstract class TenantArbiters extends TenantCrews {
     });
   }
 
-  private selectRulings(where: SQL | undefined, limit = 1) {
+  private selectRulings(
+    where: SQL | undefined,
+    limit = 1,
+    orderBy: SQL[] = [desc(rulings.createdAt), desc(rulings.rulingId)],
+  ) {
     return durableDb(this.ctx.storage, tenantSchema)
       .select({
         rulingId: rulings.rulingId,
@@ -323,34 +360,35 @@ export abstract class TenantArbiters extends TenantCrews {
       .leftJoin(rulingOverrules, eq(rulingOverrules.rulingId, rulings.rulingId))
       .leftJoin(rulingOutcomeTurnCallers, eq(rulingOutcomeTurnCallers.rulingId, rulings.rulingId))
       .where(where)
-      .orderBy(desc(rulings.createdAt), desc(rulings.rulingId))
+      .orderBy(...orderBy)
       .limit(limit)
       .all();
   }
 
-  protected listRulings(tenantId: string, filter: RulingFilter): RulingMetadata[] | null {
-    let after: SQL | undefined;
-    if (filter.after !== undefined) {
-      const cursor = durableDb(this.ctx.storage, tenantSchema)
-        .select({ createdAt: rulings.createdAt })
-        .from(rulings)
-        .where(eq(rulings.rulingId, filter.after))
-        .get();
-      if (cursor === undefined) return null;
-      after = or(
-        lt(rulings.createdAt, cursor.createdAt),
-        and(eq(rulings.createdAt, cursor.createdAt), lt(rulings.rulingId, filter.after)),
-      );
-    }
-    return this.selectRulings(
+  protected listRulings(
+    tenantId: string,
+    { search, order = "CreatedDescending", limit = PAGE_LIMIT, after, arbiterId, sessionId }: RulingFilter,
+  ): TenantResult<"listRulings"> {
+    const page = keyset(order, rulings.createdAt, rulings.rulingId, after);
+    const rows = this.selectRulings(
       and(
         eq(arbiters.tenantId, tenantId),
-        filter.arbiterId === undefined ? undefined : eq(rulings.arbiterId, filter.arbiterId),
-        filter.sessionId === undefined ? undefined : eq(rulingTurnCallers.sessionId, filter.sessionId),
-        after,
+        searched(search, rulings.question, rulings.pick),
+        arbiterId === undefined ? undefined : eq(rulings.arbiterId, arbiterId),
+        sessionId === undefined ? undefined : eq(rulingTurnCallers.sessionId, sessionId),
+        page.where,
       ),
-      filter.limit ?? RULING_PAGE,
-    ).map((row) => toRulingMetadata(tenantId, row));
+      limit + 1,
+      page.orderBy,
+    );
+    const { items, nextCursor } = pageOf(
+      rows,
+      limit,
+      order,
+      (row) => ({ id: row.rulingId, key: row.createdAt }),
+      (row) => toRulingMetadata(tenantId, row),
+    );
+    return { rulings: items, nextCursor };
   }
 
   protected getRuling(tenantId: string, rulingId: string): RulingFound | null {

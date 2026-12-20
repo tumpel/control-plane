@@ -1,15 +1,17 @@
 import {
   SubscriptionCreateSchema,
   SubscriptionListQuerySchema,
+  SubscriptionPageSchema,
   SubscriptionPathSchema,
   SubscriptionPauseSchema,
   type SubscriptionPersonaLacksTumpelMcpSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
 import { DELIVERY_PROMPT_LIMIT, subscriptionPrompt, widestReference } from "./delivery-prompt.ts";
-import { issues, json, type Problem, type ProblemStatus, parseBody, problem } from "./http.ts";
+import { json, type Problem, type ProblemStatus, parseBody, problem } from "./http.ts";
 import type { Caller } from "./identity.ts";
 import type { Env } from "./index.ts";
+import { listQuery, pagedQuery } from "./paging.ts";
 import { tenantApi } from "./tenant-api.ts";
 import type { Subscription } from "./tenant-subscriptions.ts";
 
@@ -113,19 +115,15 @@ const create = async (request: Request, env: Env, caller: Caller): Promise<Respo
 };
 
 const list = async (url: URL, env: Env, caller: Caller): Promise<Response> => {
-  const query = SubscriptionListQuerySchema.safeParse(Object.fromEntries(url.searchParams));
-  if (!query.success) {
-    return invalid(
-      "Invalid query",
-      `subscriptions.list refused the query: ${issues(query.error)}`,
-      "Filter by sessionId or by state Active, Paused or Ended",
-    );
-  }
-  const { subscriptions } = await tenantApi(env.TENANT, caller.tenantId).call("listSubscriptions", {
+  const query = listQuery(url, pagedQuery(SubscriptionListQuerySchema, "CreatedDescending"), "subscriptions.list");
+  if (!query.ok) return query.response;
+  const { sessionId, state, ...page } = query.value;
+  const { subscriptions, nextCursor } = await tenantApi(env.TENANT, caller.tenantId).call("listSubscriptions", {
     tenantId: caller.tenantId,
-    filter: query.data,
+    filter: { ...(sessionId === undefined ? {} : { sessionId }), ...(state === undefined ? {} : { state }) },
+    ...page,
   });
-  return json(subscriptions);
+  return json(SubscriptionPageSchema.parse({ items: subscriptions, nextCursor }));
 };
 
 const changed = (

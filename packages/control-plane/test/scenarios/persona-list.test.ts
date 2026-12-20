@@ -9,7 +9,7 @@ test("MCP lists file metadata without content or SQL writes", async (t) => {
   t.after(() => world.close());
   const defaults = await world.fetch(world.owner, "GET", "/v2/personas");
   assert.equal(defaults.status, 200);
-  const [persona] = PersonaMetadataListSchema.parse(await defaults.json());
+  const [persona] = PersonaMetadataListSchema.parse(await defaults.json()).items;
   assert.ok(persona);
   const patched = await world.fetch(
     world.owner,
@@ -41,7 +41,7 @@ test("MCP lists file metadata without content or SQL writes", async (t) => {
   assert.ok(text);
   assert.equal(text.includes('"content"'), false);
   assert.equal(text.includes('"downloadUrl"'), false);
-  const [listed] = PersonaMetadataListSchema.parse(JSON.parse(text));
+  const [listed] = PersonaMetadataListSchema.parse(JSON.parse(text)).items;
   assert.equal(listed?.personaId, persona.personaId);
   assert.equal(listed?.files[0]?.path, ".claude/CLAUDE.md");
 });

@@ -11,7 +11,7 @@ type Sent = { ok: true; persona: z.infer<typeof PersonaSchema> } | { ok: false; 
 const ultra = async (world: World) => {
   const [defaults] = PersonaMetadataListSchema.parse(
     await (await world.fetch(world.owner, "GET", "/v2/personas")).json(),
-  );
+  ).items;
   assert.ok(defaults);
   const connector = ConnectorSchema.parse(
     await (
@@ -161,7 +161,12 @@ test("a file patch keeps a field patch stored after its read and refuses a file 
     );
     assert.deepEqual(await read(), patched);
 
-    const held = patched.files.map(({ path, digest, sizeBytes }) => ({ path, digest, sizeBytes }));
+    const held = patched.files.map(({ path, mediaType, digest, sizeBytes }) => ({
+      path,
+      mediaType,
+      digest,
+      sizeBytes,
+    }));
     const [settings] = held.filter((file) => file.path === ".claude/settings.json");
     assert.ok(settings);
     const files = [...held, { ...settings, path: ".claude.json" }];

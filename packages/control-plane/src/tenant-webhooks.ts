@@ -3,11 +3,13 @@ import {
   type WebhookDeliveryStatusSchema,
   WebhookEndpointSchema,
 } from "@tumpel/schemas";
-import { eq } from "drizzle-orm";
+import { and, eq, exists } from "drizzle-orm";
 import type { z } from "zod";
 import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { newId } from "./id.ts";
+import { CREATED_ORDER, keyset, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
+import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { endOfLog, type NewTenantEvent } from "./tenant-events.ts";
 import { TenantSubscriptions } from "./tenant-subscriptions.ts";
 
@@ -54,12 +56,44 @@ const toWebhookEndpoint = (db: TenantDb, tenantId: string, row: WebhookEndpointR
 export abstract class TenantWebhooks extends TenantSubscriptions {
   private readonly webhookWakes = new Map<string, number>();
 
-  protected listWebhookEndpoints(tenantId: string): WebhookEndpoint[] {
+  protected listWebhookEndpoints({
+    tenantId,
+    search,
+    order = "CreatedDescending",
+    limit = PAGE_LIMIT,
+    after,
+    event,
+  }: TenantInput<"listWebhookEndpoints">): TenantResult<"listWebhookEndpoints"> {
     const db = durableDb(this.ctx.storage, tenantSchema);
-    return selectWebhookEndpoints(db)
-      .orderBy(webhookEndpoints.createdAt, webhookEndpoints.webhookEndpointId)
-      .all()
-      .map((row) => toWebhookEndpoint(db, tenantId, row));
+    const field = orderedBy(order, CREATED_ORDER);
+    const page = keyset(order, webhookEndpoints[field], webhookEndpoints.webhookEndpointId, after);
+    const listens =
+      event === undefined
+        ? undefined
+        : exists(
+            db
+              .select({ event: webhookEndpointEvents.event })
+              .from(webhookEndpointEvents)
+              .where(
+                and(
+                  eq(webhookEndpointEvents.webhookEndpointId, webhookEndpoints.webhookEndpointId),
+                  eq(webhookEndpointEvents.event, event),
+                ),
+              ),
+          );
+    const rows = selectWebhookEndpoints(db)
+      .where(and(searched(search, webhookEndpoints.url), listens, page.where))
+      .orderBy(...page.orderBy)
+      .limit(limit + 1)
+      .all();
+    const { items, nextCursor } = pageOf(
+      rows,
+      limit,
+      order,
+      (row) => ({ id: row.webhookEndpointId, key: row[field] }),
+      (row) => toWebhookEndpoint(db, tenantId, row),
+    );
+    return { endpoints: items, nextCursor };
   }
 
   protected getWebhookEndpoint(tenantId: string, webhookEndpointId: string): WebhookEndpoint | null {

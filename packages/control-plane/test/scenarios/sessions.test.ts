@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, type KeyObject, randomBytes } from "node:crypto";
 import { after, before, suite, test } from "node:test";
-import { SessionPageSchema } from "@tumpel/channel-schemas";
-import { PrebuildPageSchema } from "@tumpel/list-schemas";
 import {
   BoxDiskLimit,
   BoxMemoryLimit,
@@ -19,6 +17,7 @@ import {
   OAuthClientSchema,
   OAuthTokenSchema,
   PersonaSchema,
+  PrebuildPageSchema,
   PrebuildPreviewSchema,
   PrebuildSchema,
   PrebuildTemplateSchema,
@@ -28,6 +27,7 @@ import {
   ReleaseRolloutSchema,
   ReportedHostUsageSchema,
   SecretSetSchema,
+  SessionPageSchema,
   SessionSchema,
   SnapshotSchema,
   StartedSessionFromIssueSchema,

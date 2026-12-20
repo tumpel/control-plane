@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PrebuildPageSchema } from "@tumpel/list-schemas";
-import { ProblemSchema } from "@tumpel/schemas";
+import { PrebuildPageSchema, ProblemSchema } from "@tumpel/schemas";
 import { World } from "./harness/world.ts";
 import { tool } from "./trigger-fixtures.ts";
 
