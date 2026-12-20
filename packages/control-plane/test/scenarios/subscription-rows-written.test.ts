@@ -82,6 +82,7 @@ test("a crew subscription that matches, delivers, pauses, resumes, ends and expi
   await host.claims(refusalDelivery);
   await measure("the refusal delivery completes", () => host.finishes(refusalDelivery));
 
+  const expiresAt = Date.now() + 60_000;
   const expiring = await measure("create a subscription that expires in a minute", async () => {
     const { created } = CreateSubscriptionResultSchema.parse(
       await world.call("createSubscription", {
@@ -89,7 +90,7 @@ test("a crew subscription that matches, delivers, pauses, resumes, ends and expi
         now: Date.now(),
         subscription: {
           sessionId: watcher.sessionId,
-          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          expiresAt: new Date(expiresAt).toISOString(),
           prompt: "handle release events",
           goal: "the release is finished",
           events: ["TurnCompleted"],
@@ -116,7 +117,7 @@ test("a crew subscription that matches, delivers, pauses, resumes, ends and expi
   assert.equal((await world.subscription(subscription.subscriptionId)).state, "Ended");
 
   await measure("expire the other subscription", async () => {
-    await world.tick(60_000);
+    await world.tick(expiresAt - Date.now() + 1);
     assert.equal(await world.alarmStep(), true);
   });
   assert.equal((await world.subscription(expiring.subscriptionId)).state, "Ended");
