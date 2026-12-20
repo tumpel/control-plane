@@ -8,6 +8,7 @@ import {
   CrewSchema,
   DeviceAuthorizationSchema,
   DeviceSchema,
+  EffectiveHarnessVersionSchema,
   EnrolmentTokenSchema,
   HarnessPinSchema,
   HostSchema,
@@ -271,8 +272,12 @@ test("HarnessCatalog_pin and HarnessCatalog_unpin change the seeded pins", async
   );
   assert.equal(pinned.harnessVersion, CLAUDE_CODE_VERSION);
   await send(world, "DELETE", "/v1/harnesses/pins/Codex");
-  const pins = JSON.stringify(await send(world, "GET", "/v1/harnesses/pins"));
-  assert.equal(pins.includes("0.169.1"), false);
+  const pins = EffectiveHarnessVersionSchema.array().parse(await send(world, "GET", "/v1/harnesses/pins"));
+  assert.equal(pins.find(({ harness }) => harness === "Codex")?.pinned, false);
+  assert.deepEqual(
+    pins.find(({ harness }) => harness === "ClaudeCode"),
+    { harness: "ClaudeCode", harnessVersion: CLAUDE_CODE_VERSION, pinned: true },
+  );
 });
 
 test("Hosts_patch pauses placement on a host enrolled before the latest central migrations", async (t) => {
@@ -370,7 +375,11 @@ test("OAuthGrants_revoke revokes a seeded grant", async (t) => {
 
 test("Limits_set stores a custom profile on the seeded tenant", async (t) => {
   const world = await seeded(t);
-  const profile = { writesPerMinute: 60, hostFramesPerMinute: 300, usage: [] };
+  const profile = {
+    writesPerMinute: 60,
+    hostFramesPerMinute: 300,
+    usage: [{ measure: "RowsWritten", window: "Hour", limit: 500_000 }],
+  };
   assert.deepEqual(TenantLimitsSchema.parse(await send(world, "PUT", "/v1/limits", profile)), {
     source: "Custom",
     profile,
@@ -398,21 +407,31 @@ test("WebhookEndpoints_delete removes a seeded endpoint and stops its sender", a
 test("Connectors_update renames a seeded connector", async (t) => {
   const world = await seeded(t);
   const path = `/v1/connectors/${world.known.connectorIds[1]}`;
-  assert.equal(ConnectorSchema.parse(await send(world, "PUT", path, { name: "renamed" })).name, "renamed");
+  const { updatedAt } = ConnectorSchema.parse(await send(world, "GET", path));
+  const renamed = ConnectorSchema.parse(
+    await send(world, "PUT", `${path}?updatedAt=${updatedAt}`, { name: "renamed" }),
+  );
+  assert.equal(renamed.name, "renamed");
   assert.equal(ConnectorSchema.parse(await send(world, "GET", path)).name, "renamed");
 });
 
 test("Connectors_clearCredential clears the token of a seeded static connector", async (t) => {
   const world = await seeded(t);
   const path = `/v1/connectors/${world.known.connectorIds[0]}`;
-  assert.equal(ConnectorSchema.parse(await send(world, "GET", path)).status.state, "Connected");
-  assert.equal(ConnectorSchema.parse(await send(world, "DELETE", `${path}/credential`)).status.state, "NotConnected");
+  const connected = ConnectorSchema.parse(await send(world, "GET", path));
+  assert.equal(connected.status.state, "Connected");
+  const cleared = ConnectorSchema.parse(
+    await send(world, "DELETE", `${path}/credential?updatedAt=${connected.updatedAt}`),
+  );
+  assert.equal(cleared.status.state, "NotConnected");
   assert.equal(ConnectorSchema.parse(await send(world, "GET", path)).status.state, "NotConnected");
 });
 
 test("Connectors_delete removes a seeded connector nothing uses", async (t) => {
   const world = await seeded(t);
-  await send(world, "DELETE", `/v1/connectors/${world.known.connectorIds[2]}`);
+  const path = `/v1/connectors/${world.known.connectorIds[2]}`;
+  const { updatedAt } = ConnectorSchema.parse(await send(world, "GET", path));
+  await send(world, "DELETE", `${path}?updatedAt=${updatedAt}`);
   await missing(world, `/v1/connectors/${world.known.connectorIds[2]}`);
 });
 

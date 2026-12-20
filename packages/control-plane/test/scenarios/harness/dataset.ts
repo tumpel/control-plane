@@ -495,26 +495,6 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
     }));
   });
   await centralRows.insert(central.oauthTokens).values(tokens);
-  await centralRows.insert(central.githubInstallations).values([
-    {
-      installationId: random.int(10_000_000, 99_999_999),
-      tenantId,
-      accountLogin: "acme",
-      status: "Active",
-      createdAt: ago(90),
-      updatedAt: ago(5),
-      accountType: "Organization",
-    },
-    {
-      installationId: random.int(10_000_000, 99_999_999),
-      tenantId,
-      accountLogin: "acme-bot",
-      status: "Suspended",
-      createdAt: ago(90),
-      updatedAt: ago(5),
-      accountType: null,
-    },
-  ]);
   await centralRows.insert(central.tenantLimits).values({
     tenantId: otherTenantId,
     profile: JSON.stringify(OTHER_TENANT_LIMITS),
@@ -1131,7 +1111,11 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
       ),
     )
     .run();
-  const crewTagged = subscriptions.filter((_, at) => at % 2 === 0);
+  const mcpPersonas = new Set(personas.filter(({ tumpelMcp }) => tumpelMcp === 1).map(({ personaId }) => personaId));
+  const crewSessions = new Set(
+    sessions.filter(({ personaId }) => mcpPersonas.has(personaId)).map(({ sessionId }) => sessionId),
+  );
+  const crewTagged = subscriptions.filter(({ sessionId }) => crewSessions.has(sessionId));
   if (crewTagged.length > 0)
     t.insert(tenantSchema.subscriptionCrewTags)
       .values(crewTagged.map(({ subscriptionId }, at) => ({ subscriptionId, tag: `crew:${at}` })))
