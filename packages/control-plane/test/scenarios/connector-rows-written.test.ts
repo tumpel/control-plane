@@ -100,8 +100,10 @@ test("connector authorize, token refresh, disconnect and delete write main's ten
   before = world.tenantRowsWritten();
   const refused = await fetchToken();
   assert.equal(refused.status, 503, await refused.clone().text());
-  assert.equal(world.tenantRowsWritten() - before, 2, "drop the grant the provider refused");
-  assert.equal((await read(drive.connectorId)).status.state, "NotConnected");
+  assert.equal(world.tenantRowsWritten() - before, 4, "drop the refused grant and record RefreshRefused");
+  const { status } = await read(drive.connectorId);
+  assert.ok(status.state === "AuthorizationFailed", JSON.stringify(status));
+  assert.equal(status.reason, "RefreshRefused");
 
   before = world.tenantRowsWritten();
   const notes = await owner("POST", "/v1/static-connectors", { name: "notes", url: "https://notes.example.com/mcp" });
