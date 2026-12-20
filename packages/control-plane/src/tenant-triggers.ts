@@ -61,6 +61,8 @@ type TriggerRow = {
   name: string;
   source: string;
   event: string | null;
+  connector_id: string | null;
+  connector_event: string | null;
   cron_expression: string | null;
   cron_time_zone: string | null;
   at: string | null;
@@ -79,7 +81,8 @@ type TriggerRow = {
   conditions: string;
 };
 
-const TRIGGER_SELECT = `SELECT t.trigger_id, t.name, t.source, g.event AS event, c.expression AS cron_expression,
+const TRIGGER_SELECT = `SELECT t.trigger_id, t.name, t.source, g.event AS event, ce.connector_id AS connector_id,
+  ce.event AS connector_event, c.expression AS cron_expression,
   c.time_zone AS cron_time_zone, a.at AS at, r.repository AS repository, h.session_id AS handover_session_id,
   d.due_at AS due_at, p.paused_at AS paused_at, l.due_at AS last_run_due_at, l.fired_at AS last_run_fired_at,
   t.persona_id, t.model, t.prompt, t.principal_id, t.created_at, t.updated_at,
@@ -87,6 +90,7 @@ const TRIGGER_SELECT = `SELECT t.trigger_id, t.name, t.source, g.event AS event,
     FROM (SELECT position, field, value FROM trigger_conditions WHERE trigger_id = t.trigger_id ORDER BY position, value)) AS conditions
   FROM triggers AS t
   LEFT JOIN trigger_github_events AS g ON g.trigger_id = t.trigger_id
+  LEFT JOIN trigger_connector_events AS ce ON ce.trigger_id = t.trigger_id
   LEFT JOIN trigger_cron_schedules AS c ON c.trigger_id = t.trigger_id
   LEFT JOIN trigger_at_schedules AS a ON a.trigger_id = t.trigger_id
   LEFT JOIN trigger_start_repositories AS r ON r.trigger_id = t.trigger_id
@@ -120,6 +124,21 @@ const scheduleLastRun = (row: TriggerRow): ScheduleLastRun => {
   return { kind: "Ran", dueAt: row.last_run_due_at, firedAt: new Date(row.last_run_fired_at).toISOString() };
 };
 
+const eventSource = (row: TriggerRow) => {
+  const conditions = conditionsOf(JSON.parse(row.conditions));
+  if (row.source === "GitHub" && row.event !== null) return { kind: "GitHub", event: row.event, conditions };
+  if (row.source === "Connector" && row.connector_id !== null && row.connector_event !== null) {
+    return {
+      kind: "Connector",
+      connectorId: row.connector_id,
+      event: row.connector_event,
+      conditions,
+      ...(row.repository !== null ? { repository: row.repository } : {}),
+    };
+  }
+  throw new Error(`trigger ${row.trigger_id} holds source ${row.source}, which the trigger store does not read back`);
+};
+
 const toTrigger = (tenantId: string, row: TriggerRow, sessionId: string | undefined): Trigger => {
   if (row.source === "Schedule") {
     return TriggerSchema.parse({
@@ -143,14 +162,11 @@ const toTrigger = (tenantId: string, row: TriggerRow, sessionId: string | undefi
       ...(row.handover_session_id !== null ? { handover: { sessionId: row.handover_session_id } } : {}),
     });
   }
-  if (row.source !== "GitHub" || row.event === null) {
-    throw new Error(`trigger ${row.trigger_id} holds source ${row.source}, which the trigger store does not read back`);
-  }
   return TriggerSchema.parse({
     triggerId: row.trigger_id,
     tenantId,
     name: row.name,
-    source: { kind: "GitHub", event: row.event, conditions: conditionsOf(JSON.parse(row.conditions)) },
+    source: eventSource(row),
     personaId: row.persona_id,
     model: row.model,
     prompt: row.prompt,
