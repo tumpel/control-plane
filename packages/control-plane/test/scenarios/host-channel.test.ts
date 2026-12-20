@@ -38,7 +38,7 @@ test("a tenant that restarts mid-turn keeps the host channel open, and the turn 
   await host.answersSnapshot(session.sessionId);
   assert.equal((await world.turn(offer.turnId)).state, "Completed");
   assert.deepEqual(
-    (await world.transcript(session.sessionId)).lines.map((line) => line.lineSeq),
+    (await world.transcript(session.sessionId, {})).lines.map((line) => line.lineSeq),
     [1, 2, 3],
   );
 });
@@ -60,7 +60,7 @@ test("a host has each frame acked once stored, so a hibernation between heartbea
   assert.equal(host.closure(), null);
   assert.deepEqual(host.unackedSeqs(), []);
   assert.deepEqual(
-    (await world.transcript(session.sessionId)).lines.map((line) => line.lineSeq),
+    (await world.transcript(session.sessionId, {})).lines.map((line) => line.lineSeq),
     [1, 2],
   );
 });
@@ -99,7 +99,7 @@ test("a host that reconnects with a frame the control plane never received resen
   await reconnected.answersSnapshot(session.sessionId);
   assert.equal((await world.turn(offer.turnId)).state, "Completed");
   assert.deepEqual(
-    (await world.transcript(session.sessionId)).lines.map((line) => line.lineSeq),
+    (await world.transcript(session.sessionId, {})).lines.map((line) => line.lineSeq),
     [1, 2],
   );
 });

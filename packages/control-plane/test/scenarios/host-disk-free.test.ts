@@ -196,7 +196,8 @@ test("a host that advertises a newer channel negotiates down to the newest this 
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", {
-    oversubscribed: true + 1,
+    oversubscribed: true,
+    protocolVersion: CHANNEL_PROTOCOL_NEWEST + 1,
     channelProtocolOldest: CHANNEL_PROTOCOL_NEWEST,
   });
   host.quiet();
