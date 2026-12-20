@@ -6,7 +6,10 @@ const reviewer = { login: "tumpel-dev[bot]" };
 
 test("approves the comment the reviewer posts on its own pull request when its verdict header is approve", () => {
   assert.equal(approves({ user: reviewer, state: "COMMENTED", body: "Verdict: APPROVED\n\nNo blockers." }), true);
-  assert.equal(approves({ user: reviewer, state: "COMMENTED", body: "**Verdict: APPROVE.** Posted as a comment." }), true);
+  assert.equal(
+    approves({ user: reviewer, state: "COMMENTED", body: "**Verdict: APPROVE.** Posted as a comment." }),
+    true,
+  );
   assert.equal(approves({ user: reviewer, state: "APPROVED", body: "" }), true);
 });
 
