@@ -415,9 +415,9 @@ test("Connectors_update renames a seeded connector", async (t) => {
   assert.equal(ConnectorSchema.parse(await send(world, "GET", path)).name, "renamed");
 });
 
-test("Connectors_clearCredential clears the token of a seeded static connector", async (t) => {
+test("Connectors_clearCredential clears the token of a seeded static connector without a webhook", async (t) => {
   const world = await seeded(t);
-  const path = `/v1/connectors/${world.known.connectorIds[0]}`;
+  const path = `/v1/connectors/${world.known.connectorIds[4]}`;
   const connected = ConnectorSchema.parse(await send(world, "GET", path));
   assert.equal(connected.status.state, "Connected");
   const cleared = ConnectorSchema.parse(
@@ -455,7 +455,7 @@ test("StaticConnectors_create and StaticConnectors_setToken connect a new connec
 
 const live = async (t: TestContext) => {
   const world = await seeded(t);
-  await world.holdsAgentCredentials();
+  await world.holdsAgentCredentials(world.known.secretSetIds[0]);
   const host = await world.hostOnline("seeded-live");
   const [personaId = ""] = world.known.personaIds;
   await send(world, "PATCH", `/v1/personas/${personaId}`, { tumpelMcp: true });

@@ -772,11 +772,12 @@ export class World {
     return persona.personaId;
   }
 
-  async holdsAgentCredentials(): Promise<void> {
+  async holdsAgentCredentials(secretSetId?: string): Promise<void> {
     const personas = z
       .object({ personas: z.array(z.object({ secretSetId: z.string() })) })
       .parse(await this.call("listPersonas", { tenantId: TENANT_ID }));
-    const [persona] = personas.personas;
+    const [first] = personas.personas;
+    const persona = secretSetId === undefined ? first : { secretSetId };
     if (persona === undefined) throw new Error("the tenant opened without a default persona");
     const members = [
       { kind: "ApiKey", name: "ANTHROPIC_API_KEY", provider: "Anthropic", value: "sk-ant-scenario" },
