@@ -9,7 +9,7 @@
     "turnsPerSession": 4,
     "events": 250,
     "subscriptions": 12,
-    "triggers": 9,
+    "triggers": 10,
     "crews": 3,
     "arbiters": 2,
     "rulings": 150,
@@ -20,7 +20,7 @@
     "webhookEndpoints": 3,
     "pushSubscriptions": 3,
     "metrics": 4,
-    "metricPoints": 450
+    "metricPoints": 600
   },
   "local": {
     "seed": 2025,

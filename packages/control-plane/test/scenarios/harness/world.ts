@@ -281,6 +281,9 @@ export class World {
       now: START,
       tenantId: TENANT_ID,
       principalId: PRINCIPAL_ID,
+    }).catch((error: unknown) => {
+      runtime.close();
+      throw error;
     });
     const world = new World(runtime, limits ?? LIMITS, "Configured", dataset);
     for (const [key, body] of dataset.objects) await world.store.put(key, body);
@@ -377,28 +380,19 @@ export class World {
     this.origin = this.server.origin;
     this.api = this.tenantApi(env.TENANT, TENANT_ID);
     await this.releases.put("current.json", JSON.stringify(CLAUDE_CODE_AMD64_RELEASE));
-    this.owner = await this.member(TENANT_ID, PRINCIPAL_ID, this.tier, this.dataset !== null);
+    if (this.dataset !== null) {
+      this.owner = { tenantId: TENANT_ID, token: this.dataset.known.ownerToken };
+      await this.call("open", { tenantId: TENANT_ID, now: Date.now() });
+      return;
+    }
+    this.owner = await this.member(TENANT_ID, PRINCIPAL_ID, this.tier);
     await this.call("open", { tenantId: TENANT_ID, now: Date.now() });
     await this.holdsAgentCredentials();
   }
 
-  private async member(tenantId: string, principalId: string, tier: Tier, seeded = false): Promise<Member> {
+  private async member(tenantId: string, principalId: string, tier: Tier): Promise<Member> {
     const now = Date.now();
     const token = randomBytes(32).toString("base64url");
-    if (!seeded) this.joins(tenantId, principalId, tier, now);
-    this.db.sql.exec(
-      "INSERT INTO devices (device_id, token_sha256, tenant_id, principal_id, name, created_at, last_used_at) VALUES (?, ?, ?, ?, 'scenario', ?, ?)",
-      newId(),
-      createHash("sha256").update(token).digest("hex"),
-      tenantId,
-      principalId,
-      now,
-      now,
-    );
-    return { tenantId, token };
-  }
-
-  private joins(tenantId: string, principalId: string, tier: Tier, now: number): void {
     this.db.sql.exec(
       "INSERT INTO tenants (tenant_id, name, tier, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
       tenantId,
@@ -420,6 +414,16 @@ export class World {
       principalId,
       now,
     );
+    this.db.sql.exec(
+      "INSERT INTO devices (device_id, token_sha256, tenant_id, principal_id, name, created_at, last_used_at) VALUES (?, ?, ?, ?, 'scenario', ?, ?)",
+      newId(),
+      createHash("sha256").update(token).digest("hex"),
+      tenantId,
+      principalId,
+      now,
+      now,
+    );
+    return { tenantId, token };
   }
 
   async tenant(name: string, tier: Tier): Promise<Member> {

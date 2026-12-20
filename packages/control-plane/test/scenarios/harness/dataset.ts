@@ -45,6 +45,7 @@ import { dataPointOf, type MetricDataPoint } from "../../../src/metrics-sink.ts"
 import { type MetricBatch, metricPointsOf } from "../../../src/metrics-store.ts";
 import { SESSION_NAME_ADJECTIVES, SESSION_NAME_ANIMALS } from "../../../src/session-names.ts";
 import type { NewTenantEvent } from "../../../src/tenant-events.ts";
+import { chunkKey, encodeChunk } from "../../../src/transcript.ts";
 import { D1Database, migratedDatabase, migrateForward, Storage } from "./runtime.ts";
 
 const ProfileSchema = z.object({
@@ -89,6 +90,12 @@ const CHUNK = 100;
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
 const OLD_TENANT_STEP = "0109_session_names";
+export const DATASET_EPOCH = Date.parse("2026-11-21T11:00:00Z");
+export const OTHER_TENANT_LIMITS = {
+  writesPerMinute: 30,
+  hostFramesPerMinute: 60,
+  usage: [{ measure: "RowsWritten", window: "Day", limit: 50_000 }],
+};
 const OLD_CENTRAL_STEP = "0030";
 const OLD_HOST_STEP = "0002_host_without_tenant";
 const OLD_METRICS_STEP = "0002_metrics_in_analytics_engine";
@@ -256,6 +263,10 @@ const iso = (at: number): string => new Date(at).toISOString();
 const sha256 = (value: string): string => createHash("sha256").update(value).digest("hex");
 
 export type Known = {
+  ownerToken: string;
+  memberPrincipalIds: string[];
+  otherTenantToken: string;
+  transcriptSessionId: string;
   tenantId: string;
   principalId: string;
   otherTenantId: string;
@@ -290,9 +301,12 @@ export type Known = {
   pointsTo: number;
 };
 
+export const transcriptLine = (lineSeq: number): string =>
+  JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: `line ${lineSeq}` }] } });
+
 export type Dataset = {
   db: DatabaseSync;
-  objects: [string, string][];
+  objects: [string, string | Uint8Array][];
   tenant: Storage;
   hosts: Map<string, Storage>;
   metrics: Storage;
@@ -397,6 +411,28 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
     }),
   );
   for (const chunk of chunked(devices)) await centralRows.insert(central.devices).values(chunk);
+  const ownerToken = Buffer.from(random.bytes(32)).toString("base64url");
+  const otherTenantToken = Buffer.from(random.bytes(32)).toString("base64url");
+  await centralRows.insert(central.devices).values([
+    {
+      deviceId: random.id(),
+      tokenSha256: sha256(ownerToken),
+      tenantId,
+      principalId,
+      name: "scenario",
+      createdAt: now - DAY_MS,
+      lastUsedAt: now - 60_000,
+    },
+    {
+      deviceId: random.id(),
+      tokenSha256: sha256(otherTenantToken),
+      tenantId: otherTenantId,
+      principalId,
+      name: "scenario side project",
+      createdAt: now - DAY_MS,
+      lastUsedAt: now - 60_000,
+    },
+  ]);
   const enrolmentTokens = Array.from({ length: profile.hosts + 2 }, (_, at) => {
     const minted = ago(30);
     return {
@@ -471,7 +507,7 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
   ]);
   await centralRows.insert(central.tenantLimits).values({
     tenantId: otherTenantId,
-    profile: JSON.stringify({ writesPerMinute: 30, hostFramesPerMinute: 60, usage: [] }),
+    profile: JSON.stringify(OTHER_TENANT_LIMITS),
     updatedAt: ago(3),
   });
 
@@ -539,7 +575,7 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
       const last = index === count - 1;
       const live = last && LIVE_SESSION_STATES.has(session.state);
       const state = live ? random.pick(["Offered", "Running"]) : random.chance(0.3) ? "Failed" : "Completed";
-      const lineCount = state === "Offered" ? 0 : random.int(1, 400);
+      const lineCount = live ? 0 : random.int(1, 40);
       session.lastLineSeq += lineCount;
       return {
         turnId: random.id(),
@@ -855,7 +891,23 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
         .map(({ crewId }) => ({ crewId, arbiterId: random.pick(arbiters).arbiterId })),
     )
     .run();
-  const objects: [string, string][] = [];
+  const objects: [string, string | Uint8Array][] = [];
+  const lineSeqs = new Map<string, number>();
+  for (const turn of turns) {
+    if (turn.lineCount === 0) continue;
+    const first = (lineSeqs.get(turn.sessionId) ?? 0) + 1;
+    const last = first + turn.lineCount - 1;
+    lineSeqs.set(turn.sessionId, last);
+    const lines = Array.from({ length: turn.lineCount }, (_, at) => ({
+      sessionId: turn.sessionId,
+      lineSeq: first + at,
+      tenantId,
+      turnId: turn.turnId,
+      text: transcriptLine(first + at),
+      createdAt: turn.createdAt + at,
+    }));
+    objects.push([chunkKey(tenantId, turn.sessionId, turn.turnId, first, last), encodeChunk(lines).body]);
+  }
   const rulings = Array.from({ length: profile.rulings }, (_, at) => {
     const arbiter = cycle(arbiters, at);
     const made = ago(30);
@@ -896,6 +948,10 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
   });
   rulings.sort((left, right) => left.createdAt - right.createdAt);
   for (const chunk of chunked(rulings)) t.insert(tenantSchema.rulings).values(chunk).run();
+  for (const chunk of chunked(rulings))
+    t.insert(tenantSchema.rulingArbiterModels)
+      .values(chunk.map(({ rulingId, model }) => ({ rulingId, model })))
+      .run();
   const recorded = rulings.filter((_, at) => at % 3 !== 0);
   for (const chunk of chunked(recorded))
     t.insert(tenantSchema.rulingOutcomes)
@@ -932,10 +988,11 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
   const triggers = Array.from({ length: profile.triggers }, (_, at) => {
     const made = ago(20);
     const github = at < GitHubTriggerEventSchema.options.length;
+    const source = github ? "GitHub" : at === GitHubTriggerEventSchema.options.length ? "Connector" : "Schedule";
     return {
       triggerId: random.id(),
       name: `trigger-${at}`,
-      source: github ? "GitHub" : "Schedule",
+      source,
       personaId: cycle(personas, at).personaId,
       model: "claude-sonnet-5-5",
       prompt: github ? "Look at {{repository.full_name}}" : "Run the nightly review",
@@ -951,7 +1008,8 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
   const githubTriggers = triggers.flatMap((trigger) =>
     trigger.event === null ? [] : [{ ...trigger, event: trigger.event }],
   );
-  const scheduled = triggers.filter((trigger) => trigger.event === null);
+  const scheduled = triggers.filter((trigger) => trigger.source === "Schedule");
+  const connectorTriggers = triggers.filter((trigger) => trigger.source === "Connector");
   t.insert(tenantSchema.triggerGithubEvents)
     .values(githubTriggers.map(({ triggerId, event }) => ({ triggerId, event })))
     .run();
@@ -1010,17 +1068,15 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
         })),
       )
       .run();
-  await centralRows
-    .insert(central.triggerRoutes)
-    .values(
-      githubTriggers.map(({ triggerId, event, updatedAt }) => ({
-        triggerId,
-        tenantId,
-        source: "GitHub",
-        event,
-        updatedAt,
-      })),
-    );
+  await centralRows.insert(central.triggerRoutes).values(
+    githubTriggers.map(({ triggerId, event, updatedAt }) => ({
+      triggerId,
+      tenantId,
+      source: "GitHub",
+      event,
+      updatedAt,
+    })),
+  );
   const routeConditions = conditions.map((condition) => ({ ...condition }));
   if (routeConditions.length > 0) await centralRows.insert(central.triggerRouteConditions).values(routeConditions);
 
@@ -1220,6 +1276,10 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
         })
         .run();
   }
+  for (const [at, { triggerId }] of connectorTriggers.entries())
+    t.insert(tenantSchema.triggerConnectorEvents)
+      .values({ triggerId, connectorId: cycle(connectors, at).connectorId, event: "item.created" })
+      .run();
   const webhooked = connectors.filter((_, at) => at % 3 === 0);
   for (const [at, { connectorId, createdAt: made }] of webhooked.entries()) {
     t.insert(tenantSchema.connectorWebhooks).values({ connectorId, connectedAt: made, updatedAt: made }).run();
@@ -1463,7 +1523,7 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
     turns: Array.from({ length: Math.floor(profile.metricPoints / 2) }, () => {
       const turn = random.pick(turns);
       return {
-        metric: random.pick(instruments.filter(({ kind }) => kind === "Turn")).metric,
+        metric: random.chance(0.8) ? turnMetric : random.pick(instruments.filter(({ kind }) => kind === "Turn")).metric,
         at: pointAt(),
         value: random.int(5, 900),
         dimensions: { harness: "ClaudeCode" },
@@ -1482,6 +1542,7 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
   }
 
   const archived = sessions.find((session) => session.state === "Archived");
+  const transcribed = sessions.find((session) => session.state === "Stopped" && session.lastLineSeq > 0);
   const firstFailed = failed[0];
   const firstSteered = steered[0];
   const firstHandover = handedOver[0];
@@ -1495,7 +1556,8 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
     firstHandover === undefined ||
     firstStop === undefined ||
     firstSnapshot === undefined ||
-    firstFailedPrebuild === undefined
+    firstFailedPrebuild === undefined ||
+    transcribed === undefined
   )
     throw new Error(`profile ${JSON.stringify(profile)} is too small to give every read a seeded row`);
   return {
@@ -1507,6 +1569,10 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
     senders,
     points,
     known: {
+      ownerToken,
+      memberPrincipalIds: principals.slice(1).map((principal) => principal.principalId),
+      otherTenantToken,
+      transcriptSessionId: transcribed.sessionId,
       tenantId,
       principalId,
       otherTenantId,

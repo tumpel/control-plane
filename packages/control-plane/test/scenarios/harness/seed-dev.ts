@@ -1,18 +1,21 @@
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { register } from "node:module";
 import { dirname, join, resolve } from "node:path";
 
 register("./hooks.mjs", import.meta.url);
 
-const { DATASETS, generate } = await import("./dataset.ts");
+const { DATASET_EPOCH, DATASETS, generate } = await import("./dataset.ts");
+const { Runtime } = await import("./runtime.ts");
 
 const directory = resolve(process.argv[2] ?? ".wrangler/seed");
 const tenantId = process.env.TUMPEL_SEED_TENANT_ID ?? "tenant-dev";
 const principalId = process.env.TUMPEL_SEED_PRINCIPAL_ID ?? "principal-dev";
 
-const dataset = await generate({ profile: DATASETS.local, now: Date.now(), tenantId, principalId });
-rmSync(directory, { recursive: true, force: true });
-mkdirSync(directory, { recursive: true });
+mkdirSync(dirname(directory), { recursive: true });
+mkdirSync(directory);
+const runtime = new Runtime(DATASET_EPOCH);
+const dataset = await generate({ profile: DATASETS.local, now: DATASET_EPOCH, tenantId, principalId });
+runtime.close();
 const written: string[] = [];
 const vacuum = (db: { exec(sql: string): void }, name: string): void => {
   const file = join(directory, name);
