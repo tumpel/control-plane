@@ -25,7 +25,7 @@
     },
     {
       "path": "./npm-scripts/biome-plugins/no-sql-exec.grit",
-      "includes": ["packages/control-plane/src/**/*.ts", "!packages/control-plane/src/durable-migrate.ts"]
+      "includes": ["packages/*/src/**/*.ts", "!packages/control-plane/src/durable-migrate.ts"]
     }
   ],
   "formatter": {
