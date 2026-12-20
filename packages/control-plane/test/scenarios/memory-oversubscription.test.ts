@@ -326,16 +326,18 @@ test("a setup moved by a heartbeat while the old host's dispatch waits is offere
   assert.equal(small.holds("ClaudeSetupBoxOffer"), false);
 
   const entry = gateFirstHostEntry(t, world, /\.offerRoomedSetup \(/);
+  const evicting = arrives(t, busy, "BoxTeardown");
   const raised = patchRequest(world, small.hostId, 3);
   try {
     await entry.reached;
     small.report({ memoryHeldMib: 4300 });
-    await busy.next("BoxTeardown");
+    await evicting;
   } finally {
     entry.open();
   }
   assert.equal((await raised).status, 200);
   await world.settle();
+  busy.take("BoxTeardown");
   await busy.dropsIdleBox(onBusy);
   busy.report({ memoryHeldMib: 0 });
   await busy.beats();
