@@ -11,3 +11,8 @@ export const columnDefault = (alias: string, column: Column): SQL.Aliased => {
   if (!is(column.default, SQL)) throw new Error(`column ${column.name} has no SQL default`);
   return column.default.as(alias);
 };
+
+export const jsonValues = (values: readonly (string | number)[]): SQL =>
+  sql`(SELECT value FROM json_each(${JSON.stringify(values)}))`;
+
+export const earlierInstant = (earlier: Column, later: Column): SQL => sql`julianday(${earlier}) < julianday(${later})`;
