@@ -4,14 +4,12 @@ import { armTenantAlarm } from "../src/tenant-alarm.ts";
 import { migratedDatabase, Storage } from "./scenarios/harness/runtime.ts";
 
 const MIGRATIONS = new URL("../migrations/tenant/", import.meta.url);
-const CLEANUP_AT = Date.parse("2026-12-10T10:00:00Z");
-const EARLIER_CLEANUP_AT = Date.parse("2026-12-10T07:00:00Z");
 const RESEND_AT = "2026-12-10T08:00:00Z";
 const EARLIER_DUE_AT = "2026-12-10T07:30:00Z";
 const LATER_DUE_AT = "2026-12-10T09:00:00Z";
 
-const arm = (storage: Storage, cleanupAt: number | null, sendingTurnId?: string): Promise<void> =>
-  armTenantAlarm(storage as unknown as Parameters<typeof armTenantAlarm>[0], cleanupAt, sendingTurnId);
+const arm = (storage: Storage, sendingTurnId?: string): Promise<void> =>
+  armTenantAlarm(storage as unknown as Parameters<typeof armTenantAlarm>[0], sendingTurnId);
 
 const migrated = (): Storage => new Storage(migratedDatabase(MIGRATIONS));
 
@@ -48,30 +46,27 @@ const seeded = (): Storage => {
   return storage;
 };
 
-test("the alarm arms at the earliest of the next resend, the next cleanup and the earliest schedule due", async () => {
+test("the alarm arms at the earliest of the next resend and the earliest schedule due", async () => {
   const storage = seeded();
 
-  await arm(storage, CLEANUP_AT);
+  await arm(storage);
   assert.equal(storage.alarmAt, Date.parse(EARLIER_DUE_AT));
 
   storage.sql.exec("DELETE FROM trigger_schedule_dues WHERE trigger_id = 'trg_morning'");
-  await arm(storage, CLEANUP_AT);
+  await arm(storage);
   assert.equal(storage.alarmAt, Date.parse(RESEND_AT));
 
-  await arm(storage, CLEANUP_AT, "trn_retry");
+  await arm(storage, "trn_retry");
   assert.equal(storage.alarmAt, Date.parse(LATER_DUE_AT));
-
-  await arm(storage, EARLIER_CLEANUP_AT);
-  assert.equal(storage.alarmAt, EARLIER_CLEANUP_AT);
 });
 
 test("the alarm clears when nothing is due", async () => {
   const storage = seeded();
-  await arm(storage, CLEANUP_AT);
+  await arm(storage);
   assert.notEqual(storage.alarmAt, null);
 
   storage.sql.exec("DELETE FROM trigger_schedule_dues");
   storage.sql.exec("DELETE FROM turn_resends");
-  await arm(storage, null);
+  await arm(storage);
   assert.equal(storage.alarmAt, null);
 });

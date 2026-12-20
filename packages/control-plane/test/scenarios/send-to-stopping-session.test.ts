@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BoxDiskLimit, BoxMemoryLimit, ChannelProtocol, PersonaSchema, TriggerSchema } from "@tumpel/schemas";
 import { z } from "zod";
-import { failsSnapshot, SnapshotRequestSchema } from "./harness/snapshot-chunks.ts";
+import { failsSnapshot, SnapshotRequestSchema } from "./harness/snapshots.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 import { statusTrigger } from "./trigger-fixtures.ts";

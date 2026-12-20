@@ -896,12 +896,7 @@ export class R2Bucket {
     key: string,
     options?: { range?: { offset: number; length: number }; onlyIf?: { etagDoesNotMatch?: string } },
   ): Promise<R2ObjectBody | R2Object | null> {
-    const hold = this.hold;
-    if (hold?.key === key) {
-      this.hold = null;
-      hold.reached();
-      await hold.released;
-    }
+    await this.held(key);
     this.gets += 1;
     this.fails("get", key);
     const stored = this.objects.get(key);
@@ -910,11 +905,20 @@ export class R2Bucket {
   }
 
   async head(key: string): Promise<R2ObjectBody | null> {
+    await this.held(key);
     this.fails("head", key);
     return this.read(key, undefined);
   }
 
-  holdsGet(key: string): { reached: Promise<void>; release: () => void } {
+  private async held(key: string): Promise<void> {
+    const hold = this.hold;
+    if (hold?.key !== key) return;
+    this.hold = null;
+    hold.reached();
+    await hold.released;
+  }
+
+  holdsRead(key: string): { reached: Promise<void>; release: () => void } {
     let reached = (): void => undefined;
     let release = (): void => undefined;
     const arrived = new Promise<void>((resolve) => {

@@ -3,7 +3,7 @@ import { type TestContext, test } from "node:test";
 import { BoxMemoryLimit, ProblemSchema, TurnSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { request } from "./harness/server.ts";
-import { failsSnapshot, SnapshotRequestSchema } from "./harness/snapshot-chunks.ts";
+import { failsSnapshot, SnapshotRequestSchema } from "./harness/snapshots.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { SETTINGS, World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";

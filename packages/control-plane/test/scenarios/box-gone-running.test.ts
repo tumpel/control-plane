@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ChannelProtocol } from "@tumpel/schemas";
 import { z } from "zod";
-import { snapshotAsked } from "./harness/snapshot-chunks.ts";
+import { snapshotAsked } from "./harness/snapshots.ts";
 import { UNMETERED, World } from "./harness/world.ts";
 
 const ROWS_PER_BOX_GONE_UNDER_TURN = 23;

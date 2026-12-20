@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BoxMemoryLimit, ChannelProtocol, CloseCode, HostFrameSchema, SnapshotSchema } from "@tumpel/schemas";
 import { flight } from "./harness/runtime.ts";
-import { failsSnapshot } from "./harness/snapshot-chunks.ts";
+import { failsSnapshot } from "./harness/snapshots.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { type Host, TENANT_ID, type TurnOffer, World } from "./harness/world.ts";
 
