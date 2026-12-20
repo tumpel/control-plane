@@ -11,7 +11,6 @@ import {
   type UpdateTriggerResultSchema,
 } from "@tumpel/schemas";
 import { and, count, eq, exists, inArray, isNull, lte, ne, notExists, or, type SQL, sql } from "drizzle-orm";
-import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
 import type { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
 import type { ConfigTrigger } from "./configs.ts";
@@ -57,58 +56,126 @@ type PreviousSource = { kind: "GitHub" | "Connector" } | StoredSchedule;
 type ScheduleState = z.infer<typeof ScheduleStateSchema>;
 type ScheduleLastRun = z.infer<typeof ScheduleLastRunSchema>;
 
-type TriggerRow = {
-  trigger_id: string;
-  name: string;
-  source: string;
-  event: string | null;
-  cron_expression: string | null;
-  cron_time_zone: string | null;
-  at: string | null;
-  repository: string | null;
-  handover_session_id: string | null;
-  due_at: string | null;
-  paused_at: number | null;
-  last_run_due_at: string | null;
-  last_run_fired_at: number | null;
-  persona_id: string;
-  model: string;
-  prompt: string;
-  principal_id: string;
-  created_at: number;
-  updated_at: number;
-  conditions: ConditionRow[];
+const selectTriggerRows = (db: DurableDb<typeof tenantSchema>, where: SQL | undefined) => {
+  const {
+    triggerAtSchedules,
+    triggerConnectorEvents,
+    triggerCronSchedules,
+    triggerGithubEvents,
+    triggerHandovers,
+    triggerScheduleDues,
+    triggerScheduleLastRuns,
+    triggerSchedulePauses,
+    triggerSessionTargets,
+    triggerStartRepositories,
+    triggers,
+  } = tenantSchema;
+  return db
+    .select({
+      triggerId: triggers.triggerId,
+      name: triggers.name,
+      source: triggers.source,
+      event: triggerGithubEvents.event,
+      connectorId: triggerConnectorEvents.connectorId,
+      connectorEvent: triggerConnectorEvents.event,
+      cronExpression: triggerCronSchedules.expression,
+      cronTimeZone: triggerCronSchedules.timeZone,
+      at: triggerAtSchedules.at,
+      repository: triggerStartRepositories.repository,
+      handoverSessionId: triggerHandovers.sessionId,
+      sessionId: triggerSessionTargets.sessionId,
+      dueAt: triggerScheduleDues.dueAt,
+      pausedAt: triggerSchedulePauses.pausedAt,
+      lastRunDueAt: triggerScheduleLastRuns.dueAt,
+      lastRunFiredAt: triggerScheduleLastRuns.firedAt,
+      personaId: triggers.personaId,
+      model: triggers.model,
+      prompt: triggers.prompt,
+      principalId: triggers.principalId,
+      createdAt: triggers.createdAt,
+      updatedAt: triggers.updatedAt,
+    })
+    .from(triggers)
+    .leftJoin(triggerGithubEvents, eq(triggerGithubEvents.triggerId, triggers.triggerId))
+    .leftJoin(triggerConnectorEvents, eq(triggerConnectorEvents.triggerId, triggers.triggerId))
+    .leftJoin(triggerCronSchedules, eq(triggerCronSchedules.triggerId, triggers.triggerId))
+    .leftJoin(triggerAtSchedules, eq(triggerAtSchedules.triggerId, triggers.triggerId))
+    .leftJoin(triggerStartRepositories, eq(triggerStartRepositories.triggerId, triggers.triggerId))
+    .leftJoin(triggerHandovers, eq(triggerHandovers.triggerId, triggers.triggerId))
+    .leftJoin(triggerSessionTargets, eq(triggerSessionTargets.triggerId, triggers.triggerId))
+    .leftJoin(triggerScheduleDues, eq(triggerScheduleDues.triggerId, triggers.triggerId))
+    .leftJoin(triggerSchedulePauses, eq(triggerSchedulePauses.triggerId, triggers.triggerId))
+    .leftJoin(triggerScheduleLastRuns, eq(triggerScheduleLastRuns.triggerId, triggers.triggerId))
+    .where(where)
+    .orderBy(triggers.createdAt, triggers.triggerId)
+    .all();
+};
+
+type TriggerRow = ReturnType<typeof selectTriggerRows>[number];
+
+const readTriggers = (db: DurableDb<typeof tenantSchema>, tenantId: string, triggerId?: string): Trigger[] => {
+  const { triggerConditions, triggers } = tenantSchema;
+  const rows = selectTriggerRows(db, triggerId === undefined ? undefined : eq(triggers.triggerId, triggerId));
+  const stored = db
+    .select()
+    .from(triggerConditions)
+    .where(triggerId === undefined ? undefined : eq(triggerConditions.triggerId, triggerId))
+    .orderBy(triggerConditions.position, triggerConditions.value)
+    .all();
+  const conditions = new Map<string, ConditionRow[]>();
+  for (const row of stored) {
+    const held = conditions.get(row.triggerId);
+    if (held === undefined) conditions.set(row.triggerId, [row]);
+    else held.push(row);
+  }
+  return rows.map((row) => toTrigger(tenantId, row, conditions.get(row.triggerId) ?? []));
 };
 
 const scheduleWhen = (row: TriggerRow): ScheduleWhen => {
-  if (row.cron_expression !== null && row.cron_time_zone !== null && row.at === null) {
-    return { kind: "Cron", expression: row.cron_expression, timeZone: row.cron_time_zone };
+  if (row.cronExpression !== null && row.cronTimeZone !== null && row.at === null) {
+    return { kind: "Cron", expression: row.cronExpression, timeZone: row.cronTimeZone };
   }
-  if (row.at !== null && row.cron_expression === null && row.cron_time_zone === null) return { kind: "At", at: row.at };
+  if (row.at !== null && row.cronExpression === null && row.cronTimeZone === null) return { kind: "At", at: row.at };
   throw new Error(
-    `schedule trigger ${row.trigger_id} holds both a cron and an at time or neither, which the trigger store does not read back`,
+    `schedule trigger ${row.triggerId} holds both a cron and an at time or neither, which the trigger store does not read back`,
   );
 };
 
 const scheduleState = (row: TriggerRow): ScheduleState => {
-  if (row.due_at !== null && row.paused_at === null) return { kind: "Armed", nextRunAt: row.due_at };
-  if (row.due_at === null && row.paused_at !== null) {
-    return { kind: "Paused", pausedAt: new Date(row.paused_at).toISOString() };
+  if (row.dueAt !== null && row.pausedAt === null) return { kind: "Armed", nextRunAt: row.dueAt };
+  if (row.dueAt === null && row.pausedAt !== null) {
+    return { kind: "Paused", pausedAt: new Date(row.pausedAt).toISOString() };
   }
   throw new Error(
-    `schedule trigger ${row.trigger_id} holds both a due time and a pause or neither, which the trigger store does not read back`,
+    `schedule trigger ${row.triggerId} holds both a due time and a pause or neither, which the trigger store does not read back`,
   );
 };
 
 const scheduleLastRun = (row: TriggerRow): ScheduleLastRun => {
-  if (row.last_run_due_at === null || row.last_run_fired_at === null) return { kind: "Never" };
-  return { kind: "Ran", dueAt: row.last_run_due_at, firedAt: new Date(row.last_run_fired_at).toISOString() };
+  if (row.lastRunDueAt === null || row.lastRunFiredAt === null) return { kind: "Never" };
+  return { kind: "Ran", dueAt: row.lastRunDueAt, firedAt: new Date(row.lastRunFiredAt).toISOString() };
 };
 
-const toTrigger = (tenantId: string, row: TriggerRow, sessionId: string | undefined): Trigger => {
+const eventSource = (row: TriggerRow, conditionRows: readonly ConditionRow[]) => {
+  const conditions = conditionsOf(conditionRows);
+  if (row.source === "GitHub" && row.event !== null) return { kind: "GitHub", event: row.event, conditions };
+  if (row.source === "Connector" && row.connectorId !== null && row.connectorEvent !== null) {
+    return {
+      kind: "Connector",
+      connectorId: row.connectorId,
+      event: row.connectorEvent,
+      conditions,
+      ...(row.repository !== null ? { repository: row.repository } : {}),
+    };
+  }
+  throw new Error(`trigger ${row.triggerId} holds source ${row.source}, which the trigger store does not read back`);
+};
+
+const toTrigger = (tenantId: string, row: TriggerRow, conditionRows: readonly ConditionRow[]): Trigger => {
+  const sessionId = row.sessionId ?? undefined;
   if (row.source === "Schedule") {
     return TriggerSchema.parse({
-      triggerId: row.trigger_id,
+      triggerId: row.triggerId,
       tenantId,
       name: row.name,
       source: {
@@ -118,30 +185,27 @@ const toTrigger = (tenantId: string, row: TriggerRow, sessionId: string | undefi
         state: scheduleState(row),
         lastRun: scheduleLastRun(row),
       },
-      personaId: row.persona_id,
+      personaId: row.personaId,
       model: row.model,
       prompt: row.prompt,
-      principalId: row.principal_id,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
+      principalId: row.principalId,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
       sessionId,
-      ...(row.handover_session_id !== null ? { handover: { sessionId: row.handover_session_id } } : {}),
+      ...(row.handoverSessionId !== null ? { handover: { sessionId: row.handoverSessionId } } : {}),
     });
   }
-  if (row.source !== "GitHub" || row.event === null) {
-    throw new Error(`trigger ${row.trigger_id} holds source ${row.source}, which the trigger store does not read back`);
-  }
   return TriggerSchema.parse({
-    triggerId: row.trigger_id,
+    triggerId: row.triggerId,
     tenantId,
     name: row.name,
-    source: { kind: "GitHub", event: row.event, conditions: conditionsOf(row.conditions) },
-    personaId: row.persona_id,
+    source: eventSource(row, conditionRows),
+    personaId: row.personaId,
     model: row.model,
     prompt: row.prompt,
-    principalId: row.principal_id,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
+    principalId: row.principalId,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
     sessionId,
   });
 };
@@ -151,16 +215,11 @@ const {
   sessionTags,
   sessionTriggerOrigins,
   sessions,
-  triggerAtSchedules,
   triggerConditions,
-  triggerCronSchedules,
   triggerGithubEvents,
-  triggerHandovers,
   triggerScheduleDues,
   triggerScheduleLastRuns,
-  triggerSchedulePauses,
   triggerSessionTargets,
-  triggerStartRepositories,
   triggers,
 } = tenantSchema;
 
@@ -243,78 +302,12 @@ export abstract class TenantTriggers extends TenantWebhooks {
     this.scheduleTurnSettled(settled, now);
   }
 
-  private triggerRows(triggerId?: string): TriggerRow[] {
-    const db = this.db();
-    const byTrigger = (column: SQLiteColumn) => eq(column, triggers.triggerId);
-    const rows = db
-      .select({
-        trigger_id: triggers.triggerId,
-        name: triggers.name,
-        source: triggers.source,
-        event: triggerGithubEvents.event,
-        cron_expression: triggerCronSchedules.expression,
-        cron_time_zone: triggerCronSchedules.timeZone,
-        at: triggerAtSchedules.at,
-        repository: triggerStartRepositories.repository,
-        handover_session_id: triggerHandovers.sessionId,
-        due_at: triggerScheduleDues.dueAt,
-        paused_at: triggerSchedulePauses.pausedAt,
-        last_run_due_at: triggerScheduleLastRuns.dueAt,
-        last_run_fired_at: triggerScheduleLastRuns.firedAt,
-        persona_id: triggers.personaId,
-        model: triggers.model,
-        prompt: triggers.prompt,
-        principal_id: triggers.principalId,
-        created_at: triggers.createdAt,
-        updated_at: triggers.updatedAt,
-      })
-      .from(triggers)
-      .leftJoin(triggerGithubEvents, byTrigger(triggerGithubEvents.triggerId))
-      .leftJoin(triggerCronSchedules, byTrigger(triggerCronSchedules.triggerId))
-      .leftJoin(triggerAtSchedules, byTrigger(triggerAtSchedules.triggerId))
-      .leftJoin(triggerStartRepositories, byTrigger(triggerStartRepositories.triggerId))
-      .leftJoin(triggerHandovers, byTrigger(triggerHandovers.triggerId))
-      .leftJoin(triggerScheduleDues, byTrigger(triggerScheduleDues.triggerId))
-      .leftJoin(triggerSchedulePauses, byTrigger(triggerSchedulePauses.triggerId))
-      .leftJoin(triggerScheduleLastRuns, byTrigger(triggerScheduleLastRuns.triggerId))
-      .where(triggerId === undefined ? undefined : eq(triggers.triggerId, triggerId))
-      .orderBy(triggers.createdAt, triggers.triggerId)
-      .all();
-    const conditions = new Map<string, ConditionRow[]>();
-    const held = db
-      .select()
-      .from(triggerConditions)
-      .where(triggerId === undefined ? undefined : eq(triggerConditions.triggerId, triggerId))
-      .orderBy(triggerConditions.position, triggerConditions.value)
-      .all();
-    for (const { triggerId: owner, ...row } of held) {
-      const owned = conditions.get(owner) ?? [];
-      conditions.set(owner, owned);
-      owned.push(row);
-    }
-    return rows.map((row) => ({ ...row, conditions: conditions.get(row.trigger_id) ?? [] }));
-  }
-
   protected listTriggers(tenantId: string): Trigger[] {
-    const targets = new Map(
-      this.db()
-        .select()
-        .from(triggerSessionTargets)
-        .all()
-        .map((target) => [target.triggerId, target.sessionId]),
-    );
-    return this.triggerRows().map((row) => toTrigger(tenantId, row, targets.get(row.trigger_id)));
+    return readTriggers(this.db(), tenantId);
   }
 
   protected getTrigger(tenantId: string, triggerId: string): Trigger | null {
-    const [row] = this.triggerRows(triggerId);
-    if (row === undefined) return null;
-    const target = this.db()
-      .select({ sessionId: triggerSessionTargets.sessionId })
-      .from(triggerSessionTargets)
-      .where(eq(triggerSessionTargets.triggerId, triggerId))
-      .get();
-    return toTrigger(tenantId, row, target?.sessionId);
+    return readTriggers(this.db(), tenantId, triggerId)[0] ?? null;
   }
 
   protected pauseTrigger(tenantId: string, triggerId: string, now: number): Trigger | null {

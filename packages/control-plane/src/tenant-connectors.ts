@@ -78,6 +78,8 @@ const {
   sessionConnectors,
   staticConnectorTokens,
   staticConnectors,
+  triggerConnectorEvents,
+  triggers,
   turns,
 } = tenantSchema;
 
@@ -310,6 +312,15 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
       .all()
       .map((row) => row.name);
     if (listing.length > 0) return { kind: "InUse", detail: `the persona ${listing.join(", ")} lists it` };
+    const firing = db
+      .select({ name: triggers.name })
+      .from(triggers)
+      .innerJoin(triggerConnectorEvents, eq(triggerConnectorEvents.triggerId, triggers.triggerId))
+      .where(eq(triggerConnectorEvents.connectorId, connectorId))
+      .orderBy(triggers.name)
+      .all()
+      .map((row) => row.name);
+    if (firing.length > 0) return { kind: "InUse", detail: `the trigger ${firing.join(", ")} fires on it` };
     const running = this.runningTurnsUsing(connectorId);
     if (running.length > 0) return { kind: "InUse", detail: `the running turn ${running.join(", ")} uses it` };
     const deleted = db

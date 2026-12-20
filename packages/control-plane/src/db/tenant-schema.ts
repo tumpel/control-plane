@@ -125,6 +125,44 @@ export const connectorNames = sqliteTable(
   (table) => [unique().on(table.name)],
 );
 
+export const connectorWebhookEvents = sqliteTable(
+  "connector_webhook_events",
+  {
+    connectorId: text("connector_id")
+      .notNull()
+      .references((): AnySQLiteColumn => connectorWebhooks.connectorId, { onDelete: "cascade" }),
+    event: text("event").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.connectorId, table.event] })],
+);
+
+export const connectorWebhookFailures = sqliteTable("connector_webhook_failures", {
+  connectorId: text("connector_id")
+    .notNull()
+    .primaryKey()
+    .references((): AnySQLiteColumn => connectorWebhooks.connectorId, { onDelete: "cascade" }),
+  detail: text("detail").notNull(),
+});
+
+export const connectorWebhookRegistrations = sqliteTable("connector_webhook_registrations", {
+  connectorId: text("connector_id")
+    .notNull()
+    .primaryKey()
+    .references((): AnySQLiteColumn => connectorWebhooks.connectorId, { onDelete: "cascade" }),
+  registrationId: text("registration_id").notNull(),
+  deleteUrl: text("delete_url").notNull(),
+  secretSealed: text("secret_sealed").notNull(),
+});
+
+export const connectorWebhooks = sqliteTable("connector_webhooks", {
+  connectorId: text("connector_id")
+    .notNull()
+    .primaryKey()
+    .references((): AnySQLiteColumn => connectorNames.connectorId, { onDelete: "cascade" }),
+  connectedAt: integer("connected_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
 export const credentialHandoverHolders = sqliteTable("credential_handover_holders", {
   credentialHandoverId: text("credential_handover_id")
     .notNull()
@@ -1347,6 +1385,21 @@ export const triggerConditions = sqliteTable(
     value: text("value").notNull(),
   },
   (table) => [primaryKey({ columns: [table.triggerId, table.position, table.value] })],
+);
+
+export const triggerConnectorEvents = sqliteTable(
+  "trigger_connector_events",
+  {
+    triggerId: text("trigger_id")
+      .notNull()
+      .primaryKey()
+      .references((): AnySQLiteColumn => triggers.triggerId, { onDelete: "cascade" }),
+    connectorId: text("connector_id")
+      .notNull()
+      .references((): AnySQLiteColumn => connectorNames.connectorId),
+    event: text("event").notNull(),
+  },
+  (table) => [index("trigger_connector_events_connector").on(table.connectorId, table.event)],
 );
 
 export const triggerCronSchedules = sqliteTable("trigger_cron_schedules", {

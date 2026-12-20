@@ -153,6 +153,7 @@ import tenant0146 from "../migrations/tenant/0146_trigger_armers.sql";
 import tenant0147 from "../migrations/tenant/0147_host_drains.sql";
 import tenant0148 from "../migrations/tenant/0148_secret_set_origins.sql";
 import tenant0149 from "../migrations/tenant/0149_push_fan_out.sql";
+import tenant0150 from "../migrations/tenant/0150_connector_webhooks.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -311,4 +312,5 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0147_host_drains", sql: tenant0147 },
   { name: "0148_secret_set_origins", sql: tenant0148 },
   { name: "0149_push_fan_out", sql: tenant0149 },
+  { name: "0150_connector_webhooks", sql: tenant0150 },
 ];
