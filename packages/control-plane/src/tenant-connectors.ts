@@ -353,7 +353,9 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
     if (running.length > 0) return { kind: "InUse", detail: `the running turn ${running.join(", ")} uses it` };
     const deleted = this.ctx.storage.transactionSync(() => {
       const current = and(eq(connectorNames.connectorId, connectorId), eq(connectorNames.updatedAt, updatedAt));
-      if (db.select({ connectorId: connectorNames.connectorId }).from(connectorNames).where(current).get() === undefined) {
+      if (
+        db.select({ connectorId: connectorNames.connectorId }).from(connectorNames).where(current).get() === undefined
+      ) {
         return false;
       }
       db.delete(triggers)

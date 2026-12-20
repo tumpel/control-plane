@@ -11,26 +11,33 @@ import { TenantConnectors } from "./tenant-connectors.ts";
 
 const MAX_ANSWER_BYTES = 256 * 1024;
 const CONNECTOR_WEBHOOK_ROOT = "/v1/connector-webhooks";
-const RegistrationSchema = z.object({ id: z.string().min(1), secret: z.string().regex(/^whsec_[A-Za-z0-9+/]+={0,2}$/) });
+const RegistrationSchema = z.object({
+  id: z.string().min(1),
+  secret: z.string().regex(/^whsec_[A-Za-z0-9+/]+={0,2}$/),
+});
 
 const { connectorWebhookEvents, connectorWebhookFailures, connectorWebhookRegistrations, connectorWebhooks } =
   tenantSchema;
 
 type Registration = { registrationId: string; deleteUrl: string; secretSealed: string };
-type Settled = { events: string[] } & ({ kind: "Registered"; registration: Registration } | { kind: "Failed"; detail: string });
+type Settled = { events: string[] } & (
+  | { kind: "Registered"; registration: Registration }
+  | { kind: "Failed"; detail: string }
+);
 
 const fetcher: Fetch = (url, init) => fetch(url, init);
 
-export const connectorWebhookPath = (tenantId: string, connectorId: string): string =>
+const connectorWebhookPath = (tenantId: string, connectorId: string): string =>
   `${CONNECTOR_WEBHOOK_ROOT}/${encodeURIComponent(tenantId)}/${encodeURIComponent(connectorId)}`;
 
-export const webhookSecretContext = (connectorId: string): string => `connector/${connectorId}/webhook-secret`;
+const webhookSecretContext = (connectorId: string): string => `connector/${connectorId}/webhook-secret`;
 
 export abstract class TenantConnectorWebhooks extends TenantConnectors {
   private async webhookAccessToken(connectorId: string): Promise<string> {
     const served = await this.connectorToken(connectorId, Date.now());
     if (served.kind === "Served") return served.token.accessToken;
-    const detail = served.kind === "RefreshFailed" ? served.detail : `connector ${connectorId} has no usable credential`;
+    const detail =
+      served.kind === "RefreshFailed" ? served.detail : `connector ${connectorId} has no usable credential`;
     throw new Error(`the webhook registration of connector ${connectorId} has no access token because ${detail}`);
   }
 
@@ -100,11 +107,7 @@ export abstract class TenantConnectorWebhooks extends TenantConnectors {
     db.delete(connectorWebhookRegistrations).where(eq(connectorWebhookRegistrations.connectorId, connectorId)).run();
     db.delete(connectorWebhookFailures).where(eq(connectorWebhookFailures.connectorId, connectorId)).run();
     db.delete(connectorWebhookEvents).where(eq(connectorWebhookEvents.connectorId, connectorId)).run();
-    if (settled.events.length > 0) {
-      db.insert(connectorWebhookEvents)
-        .values(settled.events.map((event) => ({ connectorId, event })))
-        .run();
-    }
+    for (const event of settled.events) db.insert(connectorWebhookEvents).values({ connectorId, event }).run();
     if (settled.kind === "Registered") {
       db.insert(connectorWebhookRegistrations)
         .values({ connectorId, ...settled.registration })
@@ -114,5 +117,4 @@ export abstract class TenantConnectorWebhooks extends TenantConnectors {
     }
     return previous?.deleteUrl ?? null;
   }
-
 }
