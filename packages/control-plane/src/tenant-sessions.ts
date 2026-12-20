@@ -5063,7 +5063,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.releaseSnapshots(older);
       return this.queueLegacyPacks(
         tenantId,
-        older.map(({ storage_key }) => storage_key),
+        older.map(({ storageKey }) => storageKey),
         now,
       );
     });
