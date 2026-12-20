@@ -32,6 +32,7 @@ import { TEST_SETTINGS } from "../../timing.ts";
 type BoxRetention = z.infer<typeof BoxRetentionSchema>;
 
 import { ACCESS_AUDIENCE, AccessStub } from "./access.ts";
+import { PROVIDER_CERT, providerLookup } from "./connector-provider.ts";
 import { GitHubStub, installApp } from "./github.ts";
 import { PUSH_CERT } from "./push.ts";
 import {
@@ -214,7 +215,9 @@ export class World {
   readonly releases = new R2Bucket();
   readonly db = new D1Database(migratedDatabase(MIGRATIONS));
   private readonly hosts = new Map<string, Supervisor>();
-  private readonly dispatcher = new Agent({ connect: { ca: [...rootCertificates, PUSH_CERT] } });
+  private readonly dispatcher = new Agent({
+    connect: { ca: [...rootCertificates, PUSH_CERT, PROVIDER_CERT], lookup: providerLookup },
+  });
   readonly dataPoints: MetricDataPoint[] = [];
   readonly analytics = {
     writeDataPoint: (point: World["dataPoints"][number]): void => {

@@ -2473,7 +2473,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     caller?: TenantInput<"sendTurn">["caller"],
     turnId: string = newId(),
   ): TurnRow {
-    const notice = downConnectorNotice(sessionConnectorUses(this.ctx.storage, session.session_id));
+    const notice = downConnectorNotice(sessionConnectorUses(this.ctx.storage.sql, session.session_id));
     const prompt = notice === null ? send.prompt : `${send.prompt}\n\n${notice}`;
     const turn: TurnRow = {
       turn_id: turnId,
@@ -3652,7 +3652,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .values({ sessionId: session.session_id, spineItem: input.start.spineItem })
         .run();
     }
-    copyPersonaConnectors(this.ctx.storage, session.session_id, session.persona_id);
+    copyPersonaConnectors(this.ctx.storage.sql, session.session_id, session.persona_id);
     this.ctx.storage.sql.exec(
       "INSERT INTO session_box_memory (session_id, box_memory_mib) VALUES (?, ?)",
       session.session_id,
@@ -5230,7 +5230,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.failTurn(tenantId, turnId, "CredentialRefused", detail, iso(now));
       return { kind: "Withdrawn" };
     }
-    const uses = sessionConnectorUses(this.ctx.storage, session.session_id).filter((use) => use.usable);
+    const uses = sessionConnectorUses(this.ctx.storage.sql, session.session_id).filter((use) => use.usable);
     const prebuild = this.hostPrebuild(session.session_id);
     const recall =
       session.harness === "ClaudeCode" && prebuild === null
@@ -5969,7 +5969,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         reset !== null && reset > Date.now() && this.nextQueued(turn.session_id) === null && this.resends(turn.turn_id);
       if (resendScheduled) scheduleResend(this.ctx.storage, turn.turn_id, turn.session_id, iso(reset));
       if (emit) this.sessionEntered(turn.session_id, entered, now, turn.turn_id);
-      releaseConnectorCredentials(this.ctx.storage);
+      releaseConnectorCredentials(this.ctx.storage.sql);
       const next = this.takeNextWaiting(turn.session_id, now);
       return { next, resendScheduled };
     });
@@ -6458,7 +6458,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.appendEvent({ event: "TurnCompleted", turnId: request.turn_id, sessionId: request.session_id }, now);
       this.turnSettled({ kind: "Completed", sessionId: request.session_id, turnId: request.turn_id }, now);
       this.sessionEntered(request.session_id, state, now, request.turn_id);
-      releaseConnectorCredentials(this.ctx.storage);
+      releaseConnectorCredentials(sql);
       return this.takeNextWaiting(request.session_id, now);
     });
     if (completes) this.runningTails.delete(request.turn_id);

@@ -1,9 +1,3 @@
-import { and, eq, inArray, notInArray, sql } from "drizzle-orm";
-import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
-import { type DurableStorage, durableDb } from "./db/client.ts";
-import * as tenantSchema from "./db/tenant-schema.ts";
-import { boundValue } from "./db/values.ts";
-
 export type ConnectorUse = {
   connector_id: string;
   name: string;
@@ -15,82 +9,39 @@ export type ConnectorUse = {
 
 export const RECALL_CONNECTOR_NAME = "recall";
 
-const {
-  connectorAuthorizationFailures,
-  connectorDisconnections,
-  connectorNames,
-  oauthConnectorGrants,
-  oauthConnectors,
-  personaConnectors,
-  sessionConnectors,
-  staticConnectorTokens,
-  staticConnectors,
-  turns,
-} = tenantSchema;
+const USE_SELECT = `SELECT n.connector_id, n.name, COALESCE(s.url, o.url) AS url,
+  (d.connector_id IS NULL AND (t.connector_id IS NOT NULL OR g.connector_id IS NOT NULL)) AS usable,
+  f.detail AS failure_detail, d.disconnected_at AS disconnected_at
+  FROM connector_names n
+  LEFT JOIN static_connectors s USING (connector_id)
+  LEFT JOIN oauth_connectors o USING (connector_id)
+  LEFT JOIN static_connector_tokens t USING (connector_id)
+  LEFT JOIN oauth_connector_grants g USING (connector_id)
+  LEFT JOIN connector_disconnections d USING (connector_id)
+  LEFT JOIN connector_authorization_failures f USING (connector_id)`;
 
-export const sessionConnectorUses = (storage: DurableStorage, sessionId: string): ConnectorUse[] => {
-  const db = durableDb(storage, tenantSchema);
-  const byId = (column: SQLiteColumn) => eq(column, connectorNames.connectorId);
-  return db
-    .select({
-      connector_id: connectorNames.connectorId,
-      name: connectorNames.name,
-      url: sql<string>`COALESCE(${staticConnectors.url}, ${oauthConnectors.url})`,
-      usable: sql<number>`(${connectorDisconnections.connectorId} IS NULL AND (${staticConnectorTokens.connectorId} IS NOT NULL OR ${oauthConnectorGrants.connectorId} IS NOT NULL))`,
-      failure_detail: connectorAuthorizationFailures.detail,
-      disconnected_at: connectorDisconnections.disconnectedAt,
-    })
-    .from(connectorNames)
-    .leftJoin(staticConnectors, byId(staticConnectors.connectorId))
-    .leftJoin(oauthConnectors, byId(oauthConnectors.connectorId))
-    .leftJoin(staticConnectorTokens, byId(staticConnectorTokens.connectorId))
-    .leftJoin(oauthConnectorGrants, byId(oauthConnectorGrants.connectorId))
-    .leftJoin(connectorDisconnections, byId(connectorDisconnections.connectorId))
-    .leftJoin(connectorAuthorizationFailures, byId(connectorAuthorizationFailures.connectorId))
-    .where(
-      inArray(
-        connectorNames.connectorId,
-        db
-          .select({ connectorId: sessionConnectors.connectorId })
-          .from(sessionConnectors)
-          .where(eq(sessionConnectors.sessionId, sessionId)),
-      ),
+export const sessionConnectorUses = (sql: SqlStorage, sessionId: string): ConnectorUse[] =>
+  sql
+    .exec<ConnectorUse>(
+      `${USE_SELECT} WHERE n.connector_id IN (SELECT connector_id FROM session_connectors WHERE session_id = ?) ORDER BY n.name`,
+      sessionId,
     )
-    .orderBy(connectorNames.name)
-    .all();
+    .toArray();
+
+export const copyPersonaConnectors = (sql: SqlStorage, sessionId: string, personaId: string): void => {
+  sql.exec(
+    "INSERT INTO session_connectors (session_id, connector_id) SELECT ?, connector_id FROM persona_connectors WHERE persona_id = ?",
+    sessionId,
+    personaId,
+  );
 };
 
-export const copyPersonaConnectors = (storage: DurableStorage, sessionId: string, personaId: string): void => {
-  const db = durableDb(storage, tenantSchema);
-  db.insert(sessionConnectors)
-    .select(
-      db
-        .select({ sessionId: boundValue("session_id", sessionId), connectorId: personaConnectors.connectorId })
-        .from(personaConnectors)
-        .where(eq(personaConnectors.personaId, personaId)),
-    )
-    .run();
-};
+const RELEASED = `connector_id IN (SELECT connector_id FROM connector_disconnections)
+  AND connector_id NOT IN (SELECT sc.connector_id FROM session_connectors sc JOIN turns t ON t.session_id = sc.session_id WHERE t.state = 'Running')`;
 
-export const releaseConnectorCredentials = (storage: DurableStorage): void => {
-  const db = durableDb(storage, tenantSchema);
-  const released = (connectorId: SQLiteColumn) =>
-    and(
-      inArray(
-        connectorId,
-        db.select({ connectorId: connectorDisconnections.connectorId }).from(connectorDisconnections),
-      ),
-      notInArray(
-        connectorId,
-        db
-          .select({ connectorId: sessionConnectors.connectorId })
-          .from(sessionConnectors)
-          .innerJoin(turns, eq(turns.sessionId, sessionConnectors.sessionId))
-          .where(eq(turns.state, "Running")),
-      ),
-    );
-  db.delete(staticConnectorTokens).where(released(staticConnectorTokens.connectorId)).run();
-  db.delete(oauthConnectorGrants).where(released(oauthConnectorGrants.connectorId)).run();
+export const releaseConnectorCredentials = (sql: SqlStorage): void => {
+  sql.exec(`DELETE FROM static_connector_tokens WHERE ${RELEASED}`);
+  sql.exec(`DELETE FROM oauth_connector_grants WHERE ${RELEASED}`);
 };
 
 export const disconnectedDetail = (names: readonly string[]): string =>

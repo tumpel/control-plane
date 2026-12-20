@@ -1,108 +1,128 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ConnectorAuthorizationSchema, ConnectorSchema } from "@tumpel/schemas";
-import { CALLBACK_BUDGET_MS, CALLBACK_PATH } from "../../src/connector-oauth.ts";
-import { RESOURCE, SERVER, served } from "../oauth-provider.ts";
+import { ConnectorAuthorizationSchema, ConnectorSchema, PersonaSchema, StartedSessionSchema } from "@tumpel/schemas";
+import { z } from "zod";
+import { CALLBACK_PATH } from "../../src/connector-oauth.ts";
+import { ConnectorProvider } from "./harness/connector-provider.ts";
 import { World } from "./harness/world.ts";
 
-const PROVIDER = served({
-  "https://mcp.example.com/.well-known/oauth-protected-resource/mcp": RESOURCE,
-  "https://auth.example.com/.well-known/oauth-authorization-server": { status: 200, body: SERVER },
-  "https://auth.example.com/register": { status: 201, body: { client_id: "tumpel-client" } },
-  "https://auth.example.com/token": {
-    status: 200,
-    body: { access_token: "drive-access", refresh_token: "drive-refresh", expires_in: 3600 },
-  },
-});
+const TokenSchema = z.object({ accessToken: z.string() });
 
-test("connector authorize, expiry, disconnect and delete preserve tenant rows written", async (t) => {
-  const outbound = globalThis.fetch.bind(globalThis);
-  t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit) => {
-    const url = input instanceof Request ? input.url : String(input);
-    return url.startsWith("https://mcp.example.com/") || url.startsWith("https://auth.example.com/")
-      ? PROVIDER(url, init ?? {})
-      : outbound(input, init);
-  });
+test("connector authorize, token refresh, disconnect and delete write main's tenant rows", async (t) => {
+  const provider = await ConnectorProvider.listen();
   const world = await World.open();
-  t.after(() => world.close());
-  const written: Record<string, number> = {};
-  const measure = async <Result>(step: string, run: () => Promise<Result>): Promise<Result> => {
-    const before = world.tenantRowsWritten();
-    const result = await run();
-    written[step] = world.tenantRowsWritten() - before;
-    return result;
-  };
-  const owner = async (method: string, path: string, status: number, body?: unknown) => {
-    const response = await world.fetch(
-      world.owner,
-      method,
-      path,
-      body === undefined ? undefined : JSON.stringify(body),
-    );
-    assert.equal(response.status, status, await response.clone().text());
-    return response;
-  };
-  const connector = async (connectorId: string) =>
-    ConnectorSchema.parse(await (await owner("GET", `/v1/connectors/${connectorId}`, 200)).json());
-  const authorize = async (connectorId: string) => {
-    const { updatedAt } = await connector(connectorId);
-    const started = await owner("POST", `/v1/oauth-connectors/${connectorId}/authorize?updatedAt=${updatedAt}`, 200);
-    const state = new URL(ConnectorAuthorizationSchema.parse(await started.json()).authorizeUrl).searchParams.get(
-      "state",
-    );
-    assert.ok(state);
-    return state;
-  };
-  const callback = (state: string) =>
-    world.request(`${CALLBACK_PATH}?code=drive-code&state=${encodeURIComponent(state)}&iss=https://auth.example.com`);
-
-  const drive = await measure("createOAuth", () =>
-    owner("POST", "/v1/oauth-connectors", 200, { name: "drive", url: "https://mcp.example.com/mcp" }),
-  );
-  const { connectorId } = ConnectorSchema.parse(await drive.json());
-  const state = await measure("authorize", () => authorize(connectorId));
-  const connected = await measure("callback", () => callback(state));
-  assert.equal(connected.status, 200, await connected.clone().text());
-  assert.equal((await connector(connectorId)).status.state, "Connected");
-
-  const { updatedAt } = await connector(connectorId);
-  await measure("disconnect", () =>
-    owner("DELETE", `/v1/connectors/${connectorId}/credential?updatedAt=${updatedAt}`, 200),
-  );
-  assert.equal((await connector(connectorId)).status.state, "Disconnected");
-
-  const lapsing = await authorize(connectorId);
-  await world.tick(CALLBACK_BUDGET_MS + 1);
-  const lapsed = await measure("readLapsed", () => connector(connectorId));
-  assert.equal(lapsed.status.state, "Disconnected");
-  const expired = await measure("expiredCallback", () => callback(lapsing));
-  assert.equal(expired.status, 400, await expired.clone().text());
-  assert.match(await expired.text(), /after the 10 minutes an authorization lasts/);
-
-  const notes = await measure("createStatic", () =>
-    owner("POST", "/v1/static-connectors", 200, { name: "notes", url: "https://notes.example.com/mcp" }),
-  );
-  const created = ConnectorSchema.parse(await notes.json());
-  const stored = await measure("setToken", () =>
-    owner("PUT", `/v1/static-connectors/${created.connectorId}/token?updatedAt=${created.updatedAt}`, 200, {
-      value: "notes-token",
-    }),
-  );
-  const current = ConnectorSchema.parse(await stored.json());
-  assert.equal(current.status.state, "Connected");
-  await measure("delete", () =>
-    owner("DELETE", `/v1/connectors/${created.connectorId}?updatedAt=${current.updatedAt}`, 204),
-  );
-
-  assert.deepEqual(written, {
-    createOAuth: 4,
-    authorize: 4,
-    callback: 6,
-    disconnect: 4,
-    readLapsed: 0,
-    expiredCallback: 4,
-    createStatic: 4,
-    setToken: 3,
-    delete: 6,
+  t.after(async () => {
+    await world.close();
+    await provider.close();
   });
+  const host = await world.hostOnline("host-1");
+  const owner = (method: string, path: string, body?: unknown) =>
+    world.fetch(world.owner, method, path, body === undefined ? undefined : JSON.stringify(body));
+  const read = async (connectorId: string) => {
+    const response = await owner("GET", `/v1/connectors/${connectorId}`);
+    assert.equal(response.status, 200, await response.clone().text());
+    return ConnectorSchema.parse(await response.json());
+  };
+
+  let before = world.tenantRowsWritten();
+  const created = await owner("POST", "/v1/oauth-connectors", { name: "drive", url: provider.url });
+  assert.equal(created.status, 200, await created.clone().text());
+  assert.equal(world.tenantRowsWritten() - before, 5, "create an OAuth connector");
+  const drive = ConnectorSchema.parse(await created.json());
+
+  before = world.tenantRowsWritten();
+  const started = await owner("POST", `/v1/oauth-connectors/${drive.connectorId}/authorize?updatedAt=${drive.updatedAt}`);
+  assert.equal(started.status, 200, await started.clone().text());
+  assert.equal(world.tenantRowsWritten() - before, 5, "start an authorization");
+  const state = new URL(ConnectorAuthorizationSchema.parse(await started.json()).authorizeUrl).searchParams.get("state");
+  assert.ok(state);
+
+  provider.token = () => ({
+    status: 200,
+    body: { access_token: "issued-access", refresh_token: "issued-refresh", expires_in: 61 },
+  });
+  before = world.tenantRowsWritten();
+  const connected = await world.request(
+    `${CALLBACK_PATH}?code=drive-code&state=${encodeURIComponent(state)}&iss=${encodeURIComponent(provider.origin)}`,
+  );
+  assert.equal(connected.status, 200, await connected.clone().text());
+  assert.equal(world.tenantRowsWritten() - before, 7, "settle the consent callback");
+  assert.equal((await read(drive.connectorId)).status.state, "Connected");
+
+  const listed = await owner("GET", "/v1/personas");
+  const [persona] = PersonaSchema.array().parse(await listed.json());
+  assert.ok(persona);
+  const attached = await owner("PATCH", `/v1/personas/${persona.personaId}`, { connectorIds: [drive.connectorId] });
+  assert.equal(attached.status, 200, await attached.clone().text());
+  const session = await owner("POST", "/v1/sessions", {
+    personaId: persona.personaId,
+    repository: "https://github.com/acme/app",
+    model: "opus",
+    prompt: "read the drive",
+  });
+  assert.equal(session.status, 200, await session.clone().text());
+  const { turn } = StartedSessionSchema.parse(await session.json());
+  const offer = host.takeOffer();
+  assert.equal(offer.turnId, turn.turnId);
+  await host.claims(offer);
+  const use = offer.credential.connectors.find(({ connectorId }) => connectorId === drive.connectorId);
+  assert.ok(use);
+  const fetchToken = () =>
+    world.request(new URL(use.tokenUrl).pathname, {
+      method: "POST",
+      headers: { authorization: `Bearer ${use.tokenCredential}` },
+    });
+
+  before = world.tenantRowsWritten();
+  const fresh = await fetchToken();
+  assert.equal(fresh.status, 200, await fresh.clone().text());
+  assert.equal(world.tenantRowsWritten() - before, 0, "serve the issued token before it expires");
+  assert.equal(TokenSchema.parse(await fresh.json()).accessToken, "issued-access");
+  assert.equal(provider.tokenRequests.length, 1);
+
+  provider.token = () => ({ status: 200, body: { access_token: "refreshed-access", expires_in: 61 } });
+  await world.passes(61_000);
+  before = world.tenantRowsWritten();
+  const refreshed = await fetchToken();
+  assert.equal(refreshed.status, 200, await refreshed.clone().text());
+  assert.equal(world.tenantRowsWritten() - before, 1, "refresh the token once it expired");
+  assert.equal(TokenSchema.parse(await refreshed.json()).accessToken, "refreshed-access");
+  assert.equal(provider.tokenRequests.at(-1)?.get("refresh_token"), "issued-refresh");
+
+  provider.token = () => ({ status: 400, body: { error: "invalid_grant" } });
+  await world.passes(61_000);
+  before = world.tenantRowsWritten();
+  const refused = await fetchToken();
+  assert.equal(refused.status, 503, await refused.clone().text());
+  assert.equal(world.tenantRowsWritten() - before, 2, "drop the grant the provider refused");
+  assert.equal((await read(drive.connectorId)).status.state, "NotConnected");
+
+  before = world.tenantRowsWritten();
+  const notes = await owner("POST", "/v1/static-connectors", { name: "notes", url: "https://notes.example.com/mcp" });
+  assert.equal(notes.status, 200, await notes.clone().text());
+  assert.equal(world.tenantRowsWritten() - before, 5, "create a static connector");
+  const fresher = ConnectorSchema.parse(await notes.json());
+
+  before = world.tenantRowsWritten();
+  const stored = await owner(
+    "PUT",
+    `/v1/static-connectors/${fresher.connectorId}/token?updatedAt=${fresher.updatedAt}`,
+    { value: "notes-token" },
+  );
+  assert.equal(stored.status, 200, await stored.clone().text());
+  assert.equal(world.tenantRowsWritten() - before, 3, "store a static token");
+  const holding = ConnectorSchema.parse(await stored.json());
+  assert.equal(holding.status.state, "Connected");
+
+  before = world.tenantRowsWritten();
+  const cleared = await owner("DELETE", `/v1/connectors/${holding.connectorId}/credential?updatedAt=${holding.updatedAt}`);
+  assert.equal(cleared.status, 200, await cleared.clone().text());
+  assert.equal(world.tenantRowsWritten() - before, 5, "disconnect the static connector");
+  const disconnected = ConnectorSchema.parse(await cleared.json());
+  assert.equal(disconnected.status.state, "Disconnected");
+
+  before = world.tenantRowsWritten();
+  const deleted = await owner("DELETE", `/v1/connectors/${holding.connectorId}?updatedAt=${disconnected.updatedAt}`);
+  assert.equal(deleted.status, 204, await deleted.clone().text());
+  assert.equal(world.tenantRowsWritten() - before, 3, "delete the static connector");
 });
