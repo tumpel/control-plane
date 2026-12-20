@@ -7,11 +7,13 @@ import type {
   MetricTurnQuerySchema,
   MetricWindowSchema,
 } from "@tumpel/schemas";
+import { eq } from "drizzle-orm";
 import { z } from "zod";
 import type { Problem, ProblemStatus } from "./http.ts";
 import { type HistogramBin, histogramOfBins, histogramQuantile } from "./metrics-histogram.ts";
 import { DIMENSION_SLOTS, FIRST_SLOT_BLOB } from "./metrics-sink.ts";
-import { CHANGE_MERGED_METRIC, CHANGE_MERGED_ORIGIN, type MetricsLimits, type MetricsSql } from "./metrics-store.ts";
+import { metric as instrumentTable } from "./db/metrics-schema.ts";
+import { CHANGE_MERGED_METRIC, CHANGE_MERGED_ORIGIN, type MetricsDb, type MetricsLimits } from "./metrics-store.ts";
 
 export type MetricWindow = z.infer<typeof MetricWindowSchema>;
 export type MetricSeriesQuery = z.infer<typeof MetricSeriesQuerySchema>;
@@ -601,6 +603,13 @@ export const turnPage = (rows: readonly unknown[], query: MetricTurnQuery, plan:
   };
 };
 
+const INSTRUMENT_COLUMNS = {
+  metric: instrumentTable.metric,
+  unit: instrumentTable.unit,
+  kind: instrumentTable.kind,
+  description: instrumentTable.description,
+};
+
 type InstrumentRow = { metric: string; unit: string; kind: string; description: string };
 
 const instrumentOfRow = (row: InstrumentRow): Instrument => ({
@@ -608,11 +617,13 @@ const instrumentOfRow = (row: InstrumentRow): Instrument => ({
   kind: row.kind === "Turn" ? "Turn" : "Sample",
 });
 
-export const instrumentOf = (sql: MetricsSql, metric: string): Instrument | undefined =>
-  sql
-    .exec<InstrumentRow>("SELECT metric, unit, kind, description FROM metric WHERE metric = ?", metric)
-    .toArray()
+export const instrumentOf = (db: MetricsDb, metric: string): Instrument | undefined =>
+  db
+    .select(INSTRUMENT_COLUMNS)
+    .from(instrumentTable)
+    .where(eq(instrumentTable.metric, metric))
+    .all()
     .map(instrumentOfRow)[0];
 
-export const instrumentsOf = (sql: MetricsSql): Instrument[] =>
-  sql.exec<InstrumentRow>("SELECT metric, unit, kind, description FROM metric").toArray().map(instrumentOfRow);
+export const instrumentsOf = (db: MetricsDb): Instrument[] =>
+  db.select(INSTRUMENT_COLUMNS).from(instrumentTable).all().map(instrumentOfRow);

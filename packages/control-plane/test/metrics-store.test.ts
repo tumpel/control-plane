@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { durableDb } from "../src/db/client.ts";
+import * as metricsSchema from "../src/db/metrics-schema.ts";
 import { binOf, histogramOfBins, histogramQuantile } from "../src/metrics-histogram.ts";
 import { dataPointOf, normaliseDimensions } from "../src/metrics-sink.ts";
 import {
@@ -11,7 +13,7 @@ import {
   pointCount,
   reserveInstruments,
 } from "../src/metrics-store.ts";
-import { migratedDatabase, SqlStorage } from "./scenarios/harness/runtime.ts";
+import { migratedDatabase, Storage } from "./scenarios/harness/runtime.ts";
 
 const T0 = Date.parse("2026-11-16T10:00:00+00:00");
 
@@ -125,32 +127,32 @@ test("a histogram of negative and positive bins keeps its quantiles within 5 % o
 });
 
 test("a tenant past its metric limit refuses a new metric name and writes no row, while known metrics still declare", () => {
-  const storage = new SqlStorage(migratedDatabase(new URL("../migrations/metrics/", import.meta.url)));
-  const sql = storage as never;
+  const storage = new Storage(migratedDatabase(new URL("../migrations/metrics/", import.meta.url)));
+  const db = durableDb(storage as never, metricsSchema);
   const limits = { ...METRICS_LIMITS, instrumentsPerTenant: 2 };
-  declareInstruments(sql, INSTRUMENTS, T0, limits);
-  const written = storage.rowsWritten;
+  declareInstruments(db, INSTRUMENTS, T0, limits);
+  const written = storage.sql.rowsWritten;
 
-  declareInstruments(sql, INSTRUMENTS, T0, limits);
+  declareInstruments(db, INSTRUMENTS, T0, limits);
   assert.throws(
     () =>
       declareInstruments(
-        sql,
+        db,
         [{ metric: "host.invented", unit: "1", kind: "Sample", description: "Invented" }],
         T0,
         limits,
       ),
     /limit of 2 metrics per tenant/,
   );
-  assert.equal(storage.rowsWritten, written);
+  assert.equal(storage.sql.rowsWritten, written);
 });
 
 test("the built-in arbiter metrics take none of a tenant's slots for host metrics", () => {
-  const storage = new SqlStorage(migratedDatabase(new URL("../migrations/metrics/", import.meta.url)));
-  const sql = storage as never;
+  const storage = new Storage(migratedDatabase(new URL("../migrations/metrics/", import.meta.url)));
+  const db = durableDb(storage as never, metricsSchema);
   const limits = { ...METRICS_LIMITS, instrumentsPerTenant: 2 };
   reserveInstruments(
-    sql,
+    db,
     [
       { metric: "arbiter.ruling.latency", unit: "s", kind: "Sample", description: "Ruling latency" },
       { metric: "arbiter.ruling.failed", unit: "1", kind: "Sample", description: "Failed rulings" },
@@ -158,10 +160,10 @@ test("the built-in arbiter metrics take none of a tenant's slots for host metric
     T0,
   );
 
-  declareInstruments(sql, INSTRUMENTS, T0, limits);
+  declareInstruments(db, INSTRUMENTS, T0, limits);
 
   assert.deepEqual(
-    storage
+    storage.sql
       .exec("SELECT metric FROM metric ORDER BY metric")
       .toArray()
       .map(({ metric }) => metric),
