@@ -769,7 +769,10 @@ export abstract class TenantSubscriptions extends TenantSessions {
     db.insert(subscriptionRoomSignals)
       .select(
         db
-          .select({ subscriptionId: sql<string>`value`, signalEventId: boundValue("signal_event_id", eventId) })
+          .select({
+            subscriptionId: sql<string>`value`.as("subscription_id"),
+            signalEventId: boundValue("signal_event_id", eventId),
+          })
           .from(sql`json_each(${JSON.stringify(ids)})`)
           .where(sql`true`),
       )
@@ -846,7 +849,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
               db
                 .select({
                   subscriptionId: boundValue("subscription_id", subscriptionId),
-                  architecture: sql<string>`value`,
+                  architecture: sql<string>`value`.as("architecture"),
                   boxMemoryMib: boundValue("box_memory_mib", launch.box.boxMemoryMib),
                   boxDiskMib: boundValue("box_disk_mib", launch.box.boxDiskMib),
                 })
