@@ -128,7 +128,6 @@ export const pruneReleases = async (bucket: PrunedBucket, current: ReleaseManife
     if (!historical.ok) throw new Error(`${key}: ${historical.detail}`);
     releases.push(historical.manifest);
   }
-  // A commit list built after the current release's commit can still be released, however old it is.
   const released = lists.find(({ key }) => key === `${LAYER_LIST_PREFIX}${current.commit}.json`);
   for (const { key, uploaded } of lists) {
     if (released !== undefined && uploaded < released.uploaded) continue;
