@@ -1,17 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BoxMemoryLimit } from "@tumpel/schemas";
+import { BoxDiskLimit, BoxMemoryLimit } from "@tumpel/schemas";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { World } from "./harness/world.ts";
 
 const BOX = BoxMemoryLimit.DefaultMib;
+const DISK_BUDGET = BoxDiskLimit.DefaultMib / 2 + 2048;
 
 test("a turn that evicts the only idle box of a host whose disk budget is under one box disk is offered once the host reports the box gone", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "small", {
     oversubscribed: true,
-    usage: { ...DEFAULT_USAGE, diskBudgetMib: 20_000 },
+    usage: { ...DEFAULT_USAGE, diskBudgetMib: DISK_BUDGET },
   });
 
   const foreman = await world.startSession({ prompt: "plan the epic", tags: [] });
@@ -45,12 +46,12 @@ test("a turn that evicts the only idle box of a host whose disk budget is under 
   assert.deepEqual([resumed.turnId, resumed.sessionId], [sent.turnId, foreman.sessionId]);
 });
 
-test("a turn that evicts the only idle box of a host still short of disk once the box is gone fails, since its box disk exceeds the whole budget", async (t) => {
+test("a turn that evicts the only idle box fails when the host still reports too little disk", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "small", {
     oversubscribed: true,
-    usage: { ...DEFAULT_USAGE, diskBudgetMib: 20_000 },
+    usage: { ...DEFAULT_USAGE, diskBudgetMib: DISK_BUDGET },
   });
 
   const foreman = await world.startSession({ prompt: "plan the epic", tags: [] });

@@ -341,7 +341,7 @@ const tenant = async (guestProtocolVersion?: number, channelProtocolVersion?: nu
   };
 
   const enrol = async (name = "box"): Promise<{ id: string; key: KeyObject }> => {
-    const { hostId, key } = await world.enrol({ tenantId, token: mcpToken }, name);
+    const { hostId, key } = await world.enrol({ tenantId, token: mcpToken }, name, undefined, "Amd64", false);
     return { id: hostId, key: key.privateKey };
   };
 
