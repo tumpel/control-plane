@@ -5,7 +5,7 @@ import { World } from "./harness/world.ts";
 test("changed and repeated host usage reports keep their write counts", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "metered", { protocolVersion: 52 });
+  const host = await world.online(world.owner, "metered");
   host.quiet();
   await world.settle();
 
