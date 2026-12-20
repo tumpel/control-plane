@@ -246,9 +246,14 @@ test("a failed cold tenant lookup refuses and acknowledges the frame or closes f
   host.quiet();
   const prepare = world.db.prepare.bind(world.db);
   let lookupError: Error = new Error("host routing unavailable");
-  t.mock.method(world.db, "prepare", (sql: string) => {
-    if (sql === "SELECT tenant_id FROM hosts WHERE host_id = ?") throw lookupError;
-    return prepare(sql);
+  t.mock.method(world.db, "prepare", (query: string) => {
+    const statement = prepare(query);
+    if (query.startsWith('select "tenant_id" from "hosts" where ')) {
+      t.mock.method(statement, "raw", async () => {
+        throw lookupError;
+      });
+    }
+    return statement;
   });
   world.hibernateHostChannel(host.hostId);
 
