@@ -14,9 +14,9 @@ test("session creation, credential handover, tagging and deletion preserve tenan
   const session = await world.startSession({ prompt: "review the release", tags: ["release"] });
   const { sessionId } = session;
   const offer = host.takeOffer();
-  const { handovers } = z.object({ handovers: CredentialHandoverSchema.array() }).parse(
-    await world.call("listCredentialHandovers", { tenantId: TENANT_ID, sessionId }),
-  );
+  const { handovers } = z
+    .object({ handovers: CredentialHandoverSchema.array() })
+    .parse(await world.call("listCredentialHandovers", { tenantId: TENANT_ID, sessionId }));
   assert.equal(handovers.length, 1);
   assert.equal(handovers[0]?.turnId, offer.turnId);
   t.diagnostic(`create and handover wrote ${world.tenantRowsWritten() - before} rows`);
@@ -33,7 +33,9 @@ test("session creation, credential handover, tagging and deletion preserve tenan
   await host.says({ type: "BoxGone", sessionId, boxId: teardown.boxId });
 
   before = world.tenantRowsWritten();
-  const { deleted } = DeleteSessionResultSchema.parse(await world.call("deleteSession", { tenantId: TENANT_ID, sessionId }));
+  const { deleted } = DeleteSessionResultSchema.parse(
+    await world.call("deleteSession", { tenantId: TENANT_ID, sessionId }),
+  );
   assert.equal(deleted.kind, "Deleted");
   t.diagnostic(`delete wrote ${world.tenantRowsWritten() - before} rows`);
 });
