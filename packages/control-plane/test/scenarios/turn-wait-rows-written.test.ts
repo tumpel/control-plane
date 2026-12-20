@@ -4,7 +4,7 @@ import { BoxMemoryLimit } from "@tumpel/schemas";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { World } from "./harness/world.ts";
 
-test("a turn waits for an idle box to free capacity and is then offered", async (t) => {
+test("a turn waits for capacity and is offered with the same write counts as main", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "full", {
@@ -35,5 +35,5 @@ test("a turn waits for an idle box to free capacity and is then offered", async 
   const release = world.tenantRowsWritten() - beforeRelease;
   const offer = host.takeOffer();
   assert.deepEqual([offer.sessionId, offer.turnId], [session.sessionId, waiting.turnId]);
-  t.diagnostic(JSON.stringify({ wait, release }));
+  assert.deepEqual({ wait, release }, { wait: 14, release: 16 });
 });
