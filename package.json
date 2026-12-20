@@ -10,6 +10,9 @@
   ],
   "scripts": {
     "deploy": "node npm-scripts/deploy.mjs",
+    "proof": "node npm-scripts/proof-env.mjs",
+    "proof:e2e": "node npm-scripts/proof-env.mjs node npm-scripts/e2e-proof.mjs",
+    "churn": "sh npm-scripts/churn.sh",
     "lint": "biome check . && node npm-scripts/queue-check.mjs && node npm-scripts/migration-check.mjs && node npm-scripts/db-schema.mjs --check",
     "fix": "biome check --write .",
     "build": "npm run build --workspaces --if-present",
