@@ -866,8 +866,8 @@ export class Tenant extends TenantArbiters {
     setStaticToken: async ({ tenantId, connectorId, updatedAt, value, now }) => ({
       written: await this.setStaticToken(tenantId, connectorId, updatedAt, value, now),
     }),
-    clearConnectorCredential: ({ tenantId, connectorId, updatedAt, now }) => ({
-      written: this.clearConnectorCredential(tenantId, connectorId, updatedAt, now),
+    clearConnectorCredential: async ({ tenantId, connectorId, updatedAt, now }) => ({
+      written: await this.clearConnectorCredential(tenantId, connectorId, updatedAt, now),
     }),
     startConnectorAuthorization: async ({
       tenantId,

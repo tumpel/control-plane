@@ -3,9 +3,10 @@ import {
   type ConnectorAuthorizationSchema,
   ConnectorSchema,
   ConnectorStatusSchema,
+  type ConnectorWebhookSchema,
   type SetStaticTokenResultSchema,
 } from "@tumpel/schemas";
-import { and, eq, lte, ne } from "drizzle-orm";
+import { and, eq, inArray, lte, ne } from "drizzle-orm";
 import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
 import type { z } from "zod";
 import {
@@ -25,6 +26,7 @@ import {
   singleFlight,
 } from "./connector-oauth.ts";
 import { RECALL_CONNECTOR_NAME, releaseConnectorCredentials } from "./connector-rows.ts";
+import { deleteWebhookRegistration } from "./connector-webhook-discovery.ts";
 import { sha256Hex } from "./crypto.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
@@ -41,6 +43,7 @@ export type ConnectorAuthorization = z.infer<typeof ConnectorAuthorizationSchema
 export type ConnectorAccessToken = z.infer<typeof ConnectorAccessTokenSchema>;
 type ConnectorStatus = z.infer<typeof ConnectorStatusSchema>;
 type FailureReason = Extract<ConnectorStatus, { state: "AuthorizationFailed" }>["reason"];
+type ConnectorWebhook = z.infer<typeof ConnectorWebhookSchema>;
 
 export type ConnectorWritten = z.infer<typeof SetStaticTokenResultSchema>["written"];
 type ConnectorMetadataWritten = Exclude<ConnectorWritten, { kind: "RecallAccountConflict" }>;
@@ -70,6 +73,10 @@ const {
   connectorAuthorizations,
   connectorDisconnections,
   connectorNames,
+  connectorWebhookEvents,
+  connectorWebhookFailures,
+  connectorWebhookRegistrations,
+  connectorWebhooks,
   oauthConnectorGrants,
   oauthConnectors,
   personaConnectors,
@@ -78,6 +85,8 @@ const {
   sessionConnectors,
   staticConnectorTokens,
   staticConnectors,
+  triggerConnectorEvents,
+  triggers,
   turns,
 } = tenantSchema;
 
@@ -104,6 +113,7 @@ const toNameRow = ({ staticUrl, oauthUrl, staticId, ...row }: NameJoinRow): Name
 };
 
 const byConnector = (column: SQLiteColumn) => eq(column, connectorNames.connectorId);
+const byConnectorWebhook = (column: SQLiteColumn) => eq(column, connectorWebhooks.connectorId);
 
 const iso = (epochMs: number): string => new Date(epochMs).toISOString();
 
@@ -203,7 +213,35 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
     return { state: "NotConnected" };
   }
 
+  private connectorWebhook(connectorId: string): ConnectorWebhook | undefined {
+    const db = this.connectorDb();
+    const webhook = db
+      .select({
+        updatedAt: connectorWebhooks.updatedAt,
+        registrationId: connectorWebhookRegistrations.registrationId,
+        detail: connectorWebhookFailures.detail,
+      })
+      .from(connectorWebhooks)
+      .leftJoin(connectorWebhookRegistrations, byConnectorWebhook(connectorWebhookRegistrations.connectorId))
+      .leftJoin(connectorWebhookFailures, byConnectorWebhook(connectorWebhookFailures.connectorId))
+      .where(eq(connectorWebhooks.connectorId, connectorId))
+      .get();
+    if (webhook === undefined) return undefined;
+    const events = db
+      .select({ event: connectorWebhookEvents.event })
+      .from(connectorWebhookEvents)
+      .where(eq(connectorWebhookEvents.connectorId, connectorId))
+      .orderBy(connectorWebhookEvents.event)
+      .all()
+      .map((row) => row.event);
+    const { updatedAt, registrationId, detail } = webhook;
+    if (registrationId !== null && detail === null) return { state: "Registered", events, updatedAt };
+    if (registrationId === null && detail !== null) return { state: "Failed", events, detail, updatedAt };
+    throw new Error(`connector ${connectorId} holds both a webhook registration and a failure or neither`);
+  }
+
   private presentConnector(tenantId: string, row: NameRow, now: number): Connector {
+    const webhook = this.connectorWebhook(row.connectorId);
     return ConnectorSchema.parse({
       auth: row.auth,
       connectorId: row.connectorId,
@@ -211,6 +249,7 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
       name: row.name,
       url: row.url,
       status: this.connectorStatus(row.connectorId, now),
+      ...(webhook === undefined ? {} : { webhook }),
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
     });
@@ -312,12 +351,26 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
     if (listing.length > 0) return { kind: "InUse", detail: `the persona ${listing.join(", ")} lists it` };
     const running = this.runningTurnsUsing(connectorId);
     if (running.length > 0) return { kind: "InUse", detail: `the running turn ${running.join(", ")} uses it` };
-    const deleted = db
-      .delete(connectorNames)
-      .where(and(eq(connectorNames.connectorId, connectorId), eq(connectorNames.updatedAt, updatedAt)))
-      .returning({ connectorId: connectorNames.connectorId })
-      .all();
-    return deleted.length === 0 ? { kind: "Changed" } : { kind: "Deleted" };
+    const deleted = this.ctx.storage.transactionSync(() => {
+      const current = and(eq(connectorNames.connectorId, connectorId), eq(connectorNames.updatedAt, updatedAt));
+      if (db.select({ connectorId: connectorNames.connectorId }).from(connectorNames).where(current).get() === undefined) {
+        return false;
+      }
+      db.delete(triggers)
+        .where(
+          inArray(
+            triggers.triggerId,
+            db
+              .select({ triggerId: triggerConnectorEvents.triggerId })
+              .from(triggerConnectorEvents)
+              .where(eq(triggerConnectorEvents.connectorId, connectorId)),
+          ),
+        )
+        .run();
+      db.delete(connectorNames).where(current).run();
+      return true;
+    });
+    return deleted ? { kind: "Deleted" } : { kind: "Changed" };
   }
 
   private recallAccount(row: NameRow | null, accessToken: string): Promise<RecallAccount> | null {
@@ -341,6 +394,18 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
     account: RecallAccount,
     connectedAt: number,
   ): Promise<void>;
+
+  protected abstract attachConnectorWebhook(tenantId: string, connectorId: string, connectedAt: number): Promise<void>;
+
+  private async attachWebhook(
+    tenantId: string,
+    connectorId: string,
+    account: RecallAccount | null,
+    connectedAt: number,
+  ): Promise<void> {
+    if (account !== null) await this.attachRecallWebhook(tenantId, connectorId, account, connectedAt);
+    else await this.attachConnectorWebhook(tenantId, connectorId, connectedAt);
+  }
 
   protected async setStaticToken(
     tenantId: string,
@@ -368,20 +433,27 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
     });
     if (!set) return { kind: "Changed" };
     const written = this.written(tenantId, connectorId, now);
-    if (account !== null) await this.attachRecallWebhook(tenantId, connectorId, account, connectedAt);
+    await this.attachWebhook(tenantId, connectorId, account, connectedAt);
     return written;
   }
 
-  protected clearConnectorCredential(
+  protected async clearConnectorCredential(
     tenantId: string,
     connectorId: string,
     updatedAt: number,
     now: number,
-  ): ConnectorMetadataWritten {
+  ): Promise<ConnectorMetadataWritten> {
     if (this.connectorRow(connectorId) === null) return { kind: "NotFound" };
     const db = this.connectorDb();
+    const registration = db
+      .select({ deleteUrl: connectorWebhookRegistrations.deleteUrl })
+      .from(connectorWebhookRegistrations)
+      .where(eq(connectorWebhookRegistrations.connectorId, connectorId))
+      .get();
+    const served = registration === undefined ? null : await this.connectorToken(connectorId, now);
     const cleared = this.ctx.storage.transactionSync(() => {
       if (!this.advance(connectorId, updatedAt, now)) return false;
+      db.delete(connectorWebhooks).where(eq(connectorWebhooks.connectorId, connectorId)).run();
       db.delete(connectorAuthorizations).where(eq(connectorAuthorizations.connectorId, connectorId)).run();
       db.insert(connectorDisconnections)
         .values({ connectorId, disconnectedAt: now })
@@ -390,7 +462,11 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
       releaseConnectorCredentials(this.ctx.storage);
       return true;
     });
-    return cleared ? this.written(tenantId, connectorId, now) : { kind: "Changed" };
+    if (!cleared) return { kind: "Changed" };
+    if (registration !== undefined && served?.kind === "Served") {
+      await deleteWebhookRegistration(fetcher, registration.deleteUrl, served.token.accessToken);
+    }
+    return this.written(tenantId, connectorId, now);
   }
 
   protected async startConnectorAuthorization(
@@ -594,7 +670,7 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
         .where(eq(connectorNames.connectorId, connectorId))
         .run();
     });
-    if (account !== null) await this.attachRecallWebhook(claims.tenantId, connectorId, account, connectedAt);
+    await this.attachWebhook(claims.tenantId, connectorId, account, connectedAt);
     return { kind: "Connected", name: row?.name ?? connectorId };
   }
 
@@ -666,7 +742,9 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
           )
           .returning({ connectorId: oauthConnectorGrants.connectorId })
           .all();
-        if (deleted.length === 1) this.failConnectorAuthorization(connectorId, "RefreshRefused", detail, Date.now());
+        if (deleted.length === 0) return;
+        db.delete(connectorWebhooks).where(eq(connectorWebhooks.connectorId, connectorId)).run();
+        this.failConnectorAuthorization(connectorId, "RefreshRefused", detail, Date.now());
       });
       return { kind: "RefreshFailed", detail };
     }

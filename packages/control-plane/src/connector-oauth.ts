@@ -160,6 +160,17 @@ const canonical = (raw: string): string => {
   return `${url.origin}${url.pathname.replace(/\/$/, "")}`;
 };
 
+const WebhookMetadataSchema = z.object({ resource: z.string(), webhooks_document: z.string() });
+
+export const advertisedWebhooksDocument = async (fetcher: Fetch, connectorUrl: string): Promise<string | null> => {
+  const found = await firstDocument(
+    fetcher,
+    wellKnown(connectorUrl, "oauth-protected-resource"),
+    WebhookMetadataSchema,
+  );
+  return found.ok ? found.value.webhooks_document : null;
+};
+
 export const discover = async (
   fetcher: Fetch,
   connectorUrl: string,

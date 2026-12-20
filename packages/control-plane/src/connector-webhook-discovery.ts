@@ -93,3 +93,20 @@ export const discoverConnectorWebhook = async (
   }
   return { kind: "Discovered", events: events.data, create, deletePath: remove.pathname.replace("%7Bid%7D", "{id}") };
 };
+
+export const deleteWebhookRegistration = async (
+  fetcher: Fetch,
+  deleteUrl: string,
+  accessToken: string,
+): Promise<void> => {
+  const answer = await outbound(
+    fetcher,
+    deleteUrl,
+    { method: "DELETE", headers: { authorization: `Bearer ${accessToken}` } },
+    MAX_DOCUMENT_BYTES,
+  );
+  if (!answer.ok) throw new Error(`the webhook registration delete at ${deleteUrl} failed: ${answer.detail}`);
+  if (answer.status < 200 || answer.status >= 300) {
+    throw new Error(`the webhook registration delete at ${deleteUrl} returned HTTP ${answer.status}`);
+  }
+};
