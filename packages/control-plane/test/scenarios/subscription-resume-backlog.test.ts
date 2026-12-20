@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { GetTurnFailureResultSchema, ListEventsResultSchema, SubscriptionSchema } from "@tumpel/schemas";
 import { z } from "zod";
-import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
+import { HOLDS_CHANNEL_PROTOCOL } from "../../src/channel/control.ts";
 import { DELIVERY_PROMPT_LIMIT } from "../../src/delivery-prompt.ts";
 import { BUDGETS, TENANT_ID, World } from "./harness/world.ts";
 
@@ -59,7 +59,7 @@ test("a subscription resumes over a backlog that holds a TurnFailed event stored
     usage: { boxesWarm: 0, loadAverage: 0, memoryAvailableMib: 30000, ...BUDGETS },
     diskFree: { state: "NotReported" },
     now: Date.now(),
-    channelProtocol: CHANNEL_PROTOCOL_NEWEST,
+    channelProtocol: HOLDS_CHANNEL_PROTOCOL - 1,
   });
 
   const resumed = await world.fetch(world.owner, "POST", `${path}/resume`);

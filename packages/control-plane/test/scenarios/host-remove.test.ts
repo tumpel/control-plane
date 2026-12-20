@@ -87,7 +87,7 @@ test("removing a host with a running turn and a queued one fails both turns Host
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   host.quiet();
   const session = await world.startSession({ prompt: "save a snapshot", tags: [] });
   const first = host.takeOffer();
@@ -98,7 +98,7 @@ test("removing a host with a running turn and a queued one fails both turns Host
   const queued = await sendTurn(world, session.sessionId, "wait behind the running turn");
   assert.equal((await readTurn(world, queued)).state, "Offered");
   const sentBefore = ledgerSent(world, host.hostId);
-  const other = await world.online(world.owner, "host-2", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const other = await world.online(world.owner, "host-2", { oversubscribed: true });
   other.quiet();
 
   const removed = await world.fetch(world.owner, "DELETE", `/v1/hosts/${host.hostId}`);
@@ -124,7 +124,7 @@ test("two removals racing on a running turn answer 204 and 404 and fail the turn
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   host.quiet();
   const session = await world.startSession({ prompt: "run while two removals race", tags: [] });
   const offer = host.takeOffer();
@@ -169,7 +169,7 @@ test("a held turn behind an unanswered snapshot on a removed host fails HostRevo
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   host.quiet();
   const running = await world.startSession({ prompt: "run while the host is removed", tags: [] });
   const offer = host.takeOffer();
@@ -218,7 +218,7 @@ test("a held turn behind an unanswered snapshot on a removed host fails HostRevo
   assert.equal(snapshotIds.length, 1);
   assert.equal(await state(), "Stopping");
   assert.equal((await readTurn(world, held)).state, "Offered");
-  const other = await world.online(world.owner, "host-2", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const other = await world.online(world.owner, "host-2", { oversubscribed: true });
   other.quiet();
   const tailRead = Promise.withResolvers<void>();
   const tail = Promise.withResolvers<void>();
@@ -276,7 +276,7 @@ test("a turn offer paused in prepareOffer while its host is removed reaches no s
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   const session = await world.startSession({ prompt: "leave a warm box", tags: [] });
   const first = host.takeOffer();
   await host.claims(first);
@@ -369,7 +369,7 @@ test("a malformed or overlong host id answers 400 with a fixed detail", async (t
 test("removing a host an interrupted revoke left Revoked closes its still open channel and forgets its usage first", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   host.quiet();
   const marked = await world.db
     .prepare("UPDATE hosts SET state = 'Revoked', updated_at = updated_at + 1 WHERE host_id = ?")

@@ -3,7 +3,6 @@ import { randomBytes } from "node:crypto";
 import { mock, test } from "node:test";
 import { HostSchema, ReleaseRolloutSchema, StartSessionResultSchema } from "@tumpel/schemas";
 import { z } from "zod";
-import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { SETTINGS, World } from "./harness/world.ts";
 
@@ -102,7 +101,7 @@ test("a beat whose new metric reaches a metrics store on older code still reache
 test("the host channel skips ten tenant calls for small free disk changes above the floor", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   host.quiet();
   for (const step of [0, 1]) {
     await world.passes(HEARTBEAT_MS);

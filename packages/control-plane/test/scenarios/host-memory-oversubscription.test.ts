@@ -7,7 +7,7 @@ import { UNMETERED, World } from "./harness/world.ts";
 test("a host reads back its oversubscription percent, usage and channel, and a replayed TurnFailed HostOutOfMemory lands", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   host.quiet();
   const readHost = async () => {
     const response = await world.fetch(world.owner, "GET", `/v1/hosts/${host.hostId}`);

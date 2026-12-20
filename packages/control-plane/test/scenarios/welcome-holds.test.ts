@@ -76,7 +76,7 @@ for (const { when, queued, snapshotFails } of [
     const world = await World.open();
     t.after(() => world.close());
     await world.holdsAgentCredentials();
-    const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+    const host = await world.online(world.owner, "host-1", { oversubscribed: true });
     host.quiet();
     const session = await world.startSession({ prompt: "finish and take a snapshot", tags: [], boxRetention: "Auto" });
     const first = host.takeOffer();
@@ -279,7 +279,7 @@ test("an Off box stops after its host reconnects with SnapshotDone unacked", asy
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", {
-    protocolVersion: CHANNEL_PROTOCOL_NEWEST,
+    oversubscribed: true,
     boxCapacity: 1,
     usage: { ...DEFAULT_USAGE, memoryBudgetMib: BoxMemoryLimit.DefaultMib },
   });
@@ -325,7 +325,7 @@ test("Welcome reissues a received but unanswered Auto snapshot with its original
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   host.quiet();
   const session = await world.startSession({ prompt: "finish and take a snapshot", tags: [], boxRetention: "Auto" });
   const offer = host.takeOffer();
@@ -452,7 +452,7 @@ test("orders stored before Welcome replay once even when the warm session is sto
 test("BoxGone before a replayed cold offer is claimed leaves its claim dispatchable", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   host.quiet();
   await world.startSession({ prompt: "run after reconnect", tags: [] });
   const old = host.takeOffer();
@@ -476,7 +476,7 @@ test("BoxGone before a warm follow-up is claimed offers it again from the sessio
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   host.quiet();
   const session = await world.startSession({ prompt: "leave a warm box", tags: [], boxRetention: "Warm" });
   const first = host.takeOffer();
@@ -564,7 +564,7 @@ test(`a channel ${CHANNEL_PROTOCOL_NEWEST} host gets a frame sent while its repl
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   host.quiet();
   await world.startSession({ prompt: "keep running", tags: [] });
   const running = host.takeOffer();
@@ -612,7 +612,7 @@ test(`a release announced while a channel ${CHANNEL_PROTOCOL_NEWEST} host waits 
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   host.quiet();
   const held = world.holdTenantCall("hostHello");
   const announced = held.reached.then(() => {
@@ -635,7 +635,7 @@ test(`a channel ${CHANNEL_PROTOCOL_NEWEST} Hello whose tenant call fails leaves 
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   host.quiet();
   const held = world.holdTenantCall("hostHello");
   const lost = held.reached.then(() => held.fail(new Error("the tenant call was lost on the network")));
@@ -661,7 +661,7 @@ test(`only the host that runs a cancelled turn clears its pending cancel in chan
   const world = await World.open();
   t.after(() => world.close());
   const { host, running } = await holdingTwo(world, CHANNEL_PROTOCOL_NEWEST);
-  const other = await world.online(world.owner, "host-2", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const other = await world.online(world.owner, "host-2", { oversubscribed: true });
   other.quiet();
   await world.call("stopSession", {
     tenantId: TENANT_ID,
@@ -737,7 +737,7 @@ test("a Hello whose replay and tenant call both fail records one fault and leave
   process.on("unhandledRejection", record);
   t.after(() => process.off("unhandledRejection", record));
   await world.holdsAgentCredentials();
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   host.quiet();
   await world.startSession({ prompt: "wait unacknowledged", tags: [] });
   host.takeOffer();

@@ -46,7 +46,7 @@ test("a host's free disk reads back after Hello and Heartbeat, and revoke remove
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", {
-    protocolVersion: CHANNEL_PROTOCOL_NEWEST,
+    oversubscribed: true,
     diskRoom: { diskAvailableMib: 120_000, diskFloorMib: 47_628 },
   });
   host.quiet();
@@ -73,7 +73,7 @@ test("a host's free disk reads back after Hello and Heartbeat, and revoke remove
 test("a Hello past verification when revoke starts finishes first, the frame queued behind it is refused, and revoke removes the report and free disk", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   host.quiet();
   const channel = world.hostChannel(host.hostId) as unknown as Gated;
   const entered = Promise.withResolvers<void>();
@@ -129,7 +129,7 @@ test("a Heartbeat queued behind a revoke leaves the host's unacknowledged frames
   const world = await World.open();
   t.after(() => world.close());
   await world.holdsAgentCredentials();
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   host.quiet();
   await world.startSession({ prompt: "hold an unacknowledged offer", tags: [] });
   const offer = host.takeOffer();
@@ -196,7 +196,7 @@ test("a host that advertises a newer channel negotiates down to the newest this 
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", {
-    protocolVersion: CHANNEL_PROTOCOL_NEWEST + 1,
+    oversubscribed: true + 1,
     channelProtocolOldest: CHANNEL_PROTOCOL_NEWEST,
   });
   host.quiet();
@@ -212,7 +212,7 @@ test("a host that advertises a newer channel negotiates down to the newest this 
 test("the tenant skips duplicate disk writes and stores the changed floor", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   host.quiet();
   const beat = async (diskAvailableMib: number, diskFloorMib: number): Promise<number> => {
     const before = world.tenantRowsWritten();
@@ -221,6 +221,7 @@ test("the tenant skips duplicate disk writes and stores the changed floor", asyn
     return world.tenantRowsWritten() - before;
   };
 
+  await host.beats();
   await world.passes(1_000);
   assert.equal(await beat(400_000, 16_384), 2, "one upsert of the free disk row");
   await world.passes(1_000);

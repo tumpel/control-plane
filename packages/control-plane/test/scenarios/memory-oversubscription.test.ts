@@ -9,7 +9,6 @@ import {
   TenantEventSchema,
   TurnSchema,
 } from "@tumpel/schemas";
-import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
 import { RELEASE_CACHE_MS } from "../../src/releases.ts";
 import { request } from "./harness/server.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
@@ -132,7 +131,7 @@ const patchRequest = (world: World, hostId: string, memoryOversubscriptionPercen
 const heldOnFullHost = async (t: TestContext, percent: number, memoryHeldMib: number, crew = false) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   const patched = await world.fetch(
     world.owner,
     "PATCH",
@@ -241,7 +240,7 @@ test("a heartbeat and a later start's drain racing for one queued start waiting 
   const world = await World.open();
   t.after(() => world.close());
   const usage = { ...DEFAULT_USAGE, memoryBudgetMib: 4000 };
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST, usage });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true, usage });
   const zeroed = await world.fetch(
     world.owner,
     "PATCH",
@@ -283,9 +282,9 @@ test("a setup moved by a heartbeat while the old host's dispatch waits is offere
   const world = await World.open();
   t.after(() => world.close());
   const usage = { ...DEFAULT_USAGE, memoryBudgetMib: 6000 };
-  const small = await world.online(world.owner, "small", { protocolVersion: CHANNEL_PROTOCOL_NEWEST, usage });
+  const small = await world.online(world.owner, "small", { oversubscribed: true, usage });
   const busy = await world.online(world.owner, "busy", {
-    protocolVersion: CHANNEL_PROTOCOL_NEWEST,
+    oversubscribed: true,
     usage: { ...usage, memoryHeldMib: 6000 },
   });
   for (const host of [small, busy]) {

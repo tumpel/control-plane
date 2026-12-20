@@ -196,6 +196,8 @@ test("an unacknowledged offer stays Offered until two heartbeats leave it out af
       type: "Heartbeat",
       sentAt: new Date().toISOString(),
       usage: DEFAULT_USAGE,
+      diskAvailableMib: 500_000,
+      diskFloorMib: 16_384,
       heldTurnIds: [],
       heldSessionIds: host.holding().heldSessionIds,
       heldClaudeSetupIds: [],
@@ -279,7 +281,7 @@ test("a heartbeat that does not name a live Claude setup fails it", async (t) =>
   assert.equal(failed.state === "Failed" ? failed.reason : failed.state, "NoHostOnline");
 });
 
-test("a Hello that does not name a running turn fails it HostDropped", async (t) => {
+test("a reconnect whose first heartbeat does not name a running turn fails it HostDropped", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await quietHost(world);
@@ -288,6 +290,7 @@ test("a Hello that does not name a running turn fails it HostDropped", async (t)
   const back = await world.reconnect(host, { carried: { ...host.carried(), turns: [] } });
   await world.settle();
   back.quiet();
+  await back.beats();
 
   assert.equal(reasonOf(await world.turn(offer.turnId)), "HostDropped");
 });

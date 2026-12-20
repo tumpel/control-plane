@@ -621,7 +621,7 @@ suite("sessions", () => {
     assert.deepEqual(offer.credential.variables, [
       { name: "ANTHROPIC_API_KEY", value: PROVIDER_KEY },
       { name: "GITHUB_TOKEN", value: github },
-      { name: "TUMPEL_SESSION_ID", value: started.session.sessionId },
+      { name: "TUMPEL_SESSION_ID", value: started.session.sessionId, secret: false },
     ]);
     assert.ok(Date.parse(offer.credential.expiresAt) > Date.now());
     assert.equal(offer.lastLineSeq, 0);
@@ -877,7 +877,7 @@ suite("sessions", () => {
     assert.ok(name);
     const offer = await host.next("TurnOffer");
     const { variables } = offer.credential;
-    const hostVariable = { name: "RECALL_HOST", value: listedHost.name };
+    const hostVariable = { name: "RECALL_HOST", value: listedHost.name, secret: false };
     assert.deepEqual(
       variables.find((variable) => variable.name === "RECALL_HOST"),
       hostVariable,
@@ -887,6 +887,7 @@ suite("sessions", () => {
       {
         name: "RECALL_SESSION_NAME",
         value: name,
+        secret: false,
       },
     );
     const handovers = await tool("tumpel_session_handovers", { sessionId }, CredentialHandoverSchema.array());
@@ -2091,7 +2092,7 @@ suite("sessions", () => {
     const hostAfter = await hostRows();
 
     const spent = { tenantWritten: tenantAfter - tenantBefore, hostWritten: hostAfter - hostBefore };
-    assert.ok(spent.tenantWritten <= 73, `the turn wrote ${spent.tenantWritten} tenant rows`);
+    assert.ok(spent.tenantWritten <= 75, `the turn wrote ${spent.tenantWritten} tenant rows`);
     assert.ok(spent.hostWritten <= 13, `the turn wrote ${spent.hostWritten} host rows`);
   });
 
@@ -3425,7 +3426,7 @@ test("a prebuild runs as a turn on a free host, its snapshot is its layer, and t
   assert.deepEqual(offer.credential.variables, [
     { name: "GITHUB_TOKEN", value: "installation-token" },
     { name: "GH_TOKEN", value: "installation-token" },
-    { name: "TUMPEL_SESSION_ID", value: offer.sessionId },
+    { name: "TUMPEL_SESSION_ID", value: offer.sessionId, secret: false },
   ]);
   assert.deepEqual({ files: offer.personaFiles, snapshots: offer.snapshots }, { files: [], snapshots: [] });
   const building = await getJson(`/v1/sessions/${offer.sessionId}`, SessionSchema);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { z } from "zod";
-import { CHANNEL_PROTOCOL_NEWEST } from "../../../src/channel/protocol.ts";
+import { HOLDS_CHANNEL_PROTOCOL } from "../../../src/channel/control.ts";
 import { releasesBoxes } from "./snapshots.ts";
 import { BUDGETS, PRINCIPAL_ID, TENANT_ID, UNMETERED, World } from "./world.ts";
 
@@ -46,7 +46,7 @@ export const loadedTenant = async (t: { after(fn: () => void): void }) => {
     usage: { boxesWarm: 0, loadAverage: 0, memoryAvailableMib: 30000, ...BUDGETS },
     diskFree: { state: "NotReported" },
     now: Date.now(),
-    channelProtocol: CHANNEL_PROTOCOL_NEWEST,
+    channelProtocol: HOLDS_CHANNEL_PROTOCOL - 1,
   });
   const lineSeqs = new Map<string, number>();
   const runTurn = async (sessionId: string, lines: number): Promise<void> => {

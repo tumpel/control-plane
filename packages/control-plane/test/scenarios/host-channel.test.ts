@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { CloseCode } from "@tumpel/schemas";
-import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { World } from "./harness/world.ts";
 
@@ -39,7 +38,7 @@ test("a tenant that restarts mid-turn keeps the host channel open, and the turn 
   await host.answersSnapshot(session.sessionId);
   assert.equal((await world.turn(offer.turnId)).state, "Completed");
   assert.deepEqual(
-    (await world.transcript(session.sessionId, {})).lines.map((line) => line.lineSeq),
+    (await world.transcript(session.sessionId)).lines.map((line) => line.lineSeq),
     [1, 2, 3],
   );
 });
@@ -47,7 +46,7 @@ test("a tenant that restarts mid-turn keeps the host channel open, and the turn 
 test("a host has each frame acked once stored, so a hibernation between heartbeats loses nothing and the next frame lands", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const host = await world.online(world.owner, "host-1");
   const session = await world.startSession({ prompt: "write two lines", tags: [] });
   const offer = host.takeOffer();
   await host.claims(offer);
@@ -61,7 +60,7 @@ test("a host has each frame acked once stored, so a hibernation between heartbea
   assert.equal(host.closure(), null);
   assert.deepEqual(host.unackedSeqs(), []);
   assert.deepEqual(
-    (await world.transcript(session.sessionId, {})).lines.map((line) => line.lineSeq),
+    (await world.transcript(session.sessionId)).lines.map((line) => line.lineSeq),
     [1, 2],
   );
 });
@@ -100,7 +99,7 @@ test("a host that reconnects with a frame the control plane never received resen
   await reconnected.answersSnapshot(session.sessionId);
   assert.equal((await world.turn(offer.turnId)).state, "Completed");
   assert.deepEqual(
-    (await world.transcript(session.sessionId, {})).lines.map((line) => line.lineSeq),
+    (await world.transcript(session.sessionId)).lines.map((line) => line.lineSeq),
     [1, 2],
   );
 });

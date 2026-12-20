@@ -38,8 +38,7 @@ const events = (world: World, sessionId: string): string[] =>
     )
     .map((row) => row.event);
 
-const currentHost = (world: World): Promise<Host> =>
-  world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+const currentHost = (world: World): Promise<Host> => world.online(world.owner, "host-1", { oversubscribed: true });
 
 test("BoxSuspended records the retained disk, BoxGone stops the session, and time never archives it", async (t) => {
   const world = await World.open();
@@ -346,7 +345,7 @@ test("archiving a Suspended session wakes a concurrent turn on another host whil
   const holding = await currentHost(world);
   const { sessionId, boxId } = await idle(world, holding, "archive while suspended");
   await holding.says({ type: "BoxSuspended", sessionId, boxId, diskBytes: 4_294_967_296 });
-  const other = await world.online(world.owner, "host-2", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const other = await world.online(world.owner, "host-2", { oversubscribed: true });
   const channel = world.hostChannel(holding.hostId);
   const send = channel.send.bind(channel);
   const reached = Promise.withResolvers<void>();
@@ -431,7 +430,7 @@ test("a Suspended wake that must evict an idle box keeps its retained placement 
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", {
-    protocolVersion: CHANNEL_PROTOCOL_NEWEST,
+    oversubscribed: true,
     usage: { ...DEFAULT_USAGE, memoryBudgetMib: BoxMemoryLimit.DefaultMib },
   });
   const suspended = await idle(world, host, "suspend first");
@@ -464,7 +463,7 @@ test("a Suspended send that resumes after an archive places as Archived, so a re
   const holding = await currentHost(world);
   const { sessionId, boxId } = await idle(world, holding, "suspend, then race an archive");
   await holding.says({ type: "BoxSuspended", sessionId, boxId, diskBytes: 4_294_967_296 });
-  const other = await world.online(world.owner, "host-2", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const other = await world.online(world.owner, "host-2", { oversubscribed: true });
   other.quiet();
   holding.quiet();
   const prepare = world.db.prepare.bind(world.db);

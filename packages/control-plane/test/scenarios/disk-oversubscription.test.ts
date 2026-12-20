@@ -7,7 +7,6 @@ import {
   TenantEventSchema,
   TurnSchema,
 } from "@tumpel/schemas";
-import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
@@ -64,7 +63,7 @@ for (const { diskOversubscriptionPercent, placed } of CASES) {
 test("a heartbeat sample and an earlier offer still restoring leave too little room above the floor for another box, so a start waits Queued", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST, diskRoom: ROOMY });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true, diskRoom: ROOMY });
   const session = await world.startSession({ prompt: "start work", tags: [] });
   const first = host.takeOffer();
   await host.claims(first);
@@ -107,7 +106,7 @@ test("raising a host's disk percentage with one allowance above the floor append
   t.after(() => world.close());
   const diskRoom = { diskAvailableMib: 47_628 + 8192, diskFloorMib: 47_628 };
   const host = await world.online(world.owner, "host-1", {
-    protocolVersion: CHANNEL_PROTOCOL_NEWEST,
+    oversubscribed: true,
     usage: HELD,
     diskRoom,
   });
@@ -164,7 +163,7 @@ test("free disk rising past a small queued box that waits on memory, then by 716
   const world = await World.open();
   t.after(() => world.close());
   const diskRoom = { diskAvailableMib: 47_628 + 8192 + 4096, diskFloorMib: 47_628 };
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST, diskRoom });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true, diskRoom });
   const waiting = await world.startSession({ prompt: "start work", tags: [] });
   const first = host.takeOffer();
   await host.claims(first);
@@ -228,14 +227,14 @@ test("a turn requeued off a revoked host onto a host short of disk is offered on
   const world = await World.open();
   t.after(() => world.close());
   const revoked = await world.online(world.owner, "host-1", {
-    protocolVersion: CHANNEL_PROTOCOL_NEWEST,
+    oversubscribed: true,
     diskRoom: ROOMY,
   });
   revoked.quiet();
   await world.startSession({ prompt: "wait for the claim", tags: [] });
   const unclaimed = revoked.takeOffer();
   const diskRoom = { diskAvailableMib: 47_628 + 4096, diskFloorMib: 47_628 };
-  const host = await world.online(world.owner, "host-2", { protocolVersion: CHANNEL_PROTOCOL_NEWEST, diskRoom });
+  const host = await world.online(world.owner, "host-2", { oversubscribed: true, diskRoom });
   host.quiet();
   for (let beat = 0; beat < 3; beat++) await host.reports({});
   const revoke = await world.fetch(world.owner, "POST", `/v1/hosts/${revoked.hostId}/revoke`, "{}");
