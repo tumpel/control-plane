@@ -9,6 +9,7 @@ import { and, eq, notExists, sql } from "drizzle-orm";
 import { Webhook, WebhookVerificationError } from "standardwebhooks";
 import { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
+import { TenantConnectorWebhooks } from "./connector-webhooks.ts";
 import { tenants } from "./db/central-schema.ts";
 import { centralDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
@@ -18,7 +19,6 @@ import type { Env } from "./index.ts";
 import { sendFailure } from "./sessions.ts";
 import { apiOriginOf } from "./settings.ts";
 import { tenantApi } from "./tenant-api.ts";
-import { TenantConnectorWebhooks } from "./connector-webhooks.ts";
 import type { RecallAccount } from "./tenant-connectors.ts";
 import type { Claim } from "./tenant-sessions.ts";
 
