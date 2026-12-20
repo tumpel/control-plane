@@ -352,7 +352,10 @@ test("every metrics query groups by column names only, as the Analytics Engine S
   ];
   for (const sql of queries) {
     for (const [, keys] of sql.matchAll(/GROUP BY (.+?)(?= ORDER BY|\)|$)/g)) {
-      assert.deepEqual(keys.split(", ").filter((key) => !/^\w+$/.test(key)), []);
+      assert.deepEqual(
+        keys.split(", ").filter((key) => !/^\w+$/.test(key)),
+        [],
+      );
     }
   }
 });
