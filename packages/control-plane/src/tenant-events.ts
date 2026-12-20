@@ -64,7 +64,10 @@ export const endOfLog = (storage: DurableStorage): number =>
     .get()?.seq ?? 0;
 
 export const oldestKept = (storage: DurableStorage, end: number): number =>
-  durableDb(storage, tenantSchema).select({ oldest: min(events.eventId) }).from(events).get()?.oldest ?? end + 1;
+  durableDb(storage, tenantSchema)
+    .select({ oldest: min(events.eventId) })
+    .from(events)
+    .get()?.oldest ?? end + 1;
 
 export const eventCursor = (storage: DurableStorage, afterEventId: number | null): EventCursor => {
   const lastEventId = endOfLog(storage);

@@ -10,7 +10,7 @@ import {
   TriggerStartRefusalSchema,
   type UpdateTriggerResultSchema,
 } from "@tumpel/schemas";
-import { and, count, eq, inArray, lte, ne, or, type SQL, sql } from "drizzle-orm";
+import { and, count, eq, exists, inArray, isNull, lte, ne, notExists, or, type SQL, sql } from "drizzle-orm";
 import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
 import type { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
@@ -183,17 +183,34 @@ export abstract class TenantTriggers extends TenantWebhooks {
 
   private stoppedForGood(sessionId: string): boolean {
     const { subscriptions, subscriptionEnds } = tenantSchema;
+    const db = this.db();
+    const ofSession = eq(subscriptions.sessionId, sessionId);
+    const ended = eq(subscriptionEnds.subscriptionId, subscriptions.subscriptionId);
     return (
-      this.db().get(sql`SELECT 1 FROM ${sessions}
-      WHERE session_id = ${sessionId} AND state = 'Stopped'
-      AND EXISTS (
-        SELECT 1 FROM ${subscriptions} JOIN ${subscriptionEnds} USING (subscription_id)
-        WHERE subscriptions.session_id = ${sessionId}
-      )
-      AND NOT EXISTS (
-        SELECT 1 FROM ${subscriptions} LEFT JOIN ${subscriptionEnds} USING (subscription_id)
-        WHERE subscriptions.session_id = ${sessionId} AND subscription_ends.subscription_id IS NULL
-      )`) !== undefined
+      db
+        .select({ sessionId: sessions.sessionId })
+        .from(sessions)
+        .where(
+          and(
+            eq(sessions.sessionId, sessionId),
+            eq(sessions.state, "Stopped"),
+            exists(
+              db
+                .select({ subscriptionId: subscriptions.subscriptionId })
+                .from(subscriptions)
+                .innerJoin(subscriptionEnds, ended)
+                .where(ofSession),
+            ),
+            notExists(
+              db
+                .select({ subscriptionId: subscriptions.subscriptionId })
+                .from(subscriptions)
+                .leftJoin(subscriptionEnds, ended)
+                .where(and(ofSession, isNull(subscriptionEnds.subscriptionId))),
+            ),
+          ),
+        )
+        .get() !== undefined
     );
   }
 
@@ -450,11 +467,8 @@ export abstract class TenantTriggers extends TenantWebhooks {
   }
 
   private storedSourceKind(triggerId: string): string | undefined {
-    return this.db()
-      .select({ source: triggers.source })
-      .from(triggers)
-      .where(eq(triggers.triggerId, triggerId))
-      .get()?.source;
+    return this.db().select({ source: triggers.source }).from(triggers).where(eq(triggers.triggerId, triggerId)).get()
+      ?.source;
   }
 
   protected writeConfigTrigger(
