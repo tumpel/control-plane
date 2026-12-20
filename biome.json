@@ -29,8 +29,6 @@
         "packages/control-plane/src/**/*.ts",
         "!packages/control-plane/src/durable-migrate.ts",
         "!packages/control-plane/src/host-channel.ts",
-        "!packages/control-plane/src/metrics-query.ts",
-        "!packages/control-plane/src/metrics-store.ts",
         "!packages/control-plane/src/tenant-events.ts",
         "!packages/control-plane/src/tenant-prebuilds.ts",
         "!packages/control-plane/src/tenant-push-subscriptions.ts",
