@@ -1,4 +1,7 @@
 import { OpenRouterAuthorizationSchema } from "@tumpel/schemas";
+import { eq } from "drizzle-orm";
+import { durableDb } from "./db/client.ts";
+import * as tenantSchema from "./db/tenant-schema.ts";
 import { seal, unseal } from "./envelope.ts";
 import { type Fetch, signState } from "./github.ts";
 import { newId } from "./id.ts";
@@ -23,19 +26,21 @@ import {
 import { pkcePair } from "./provider-connect.ts";
 import { type ConnectLane, type LivePhase, TenantProviderConnects } from "./tenant-provider-connects";
 
-type AuthorizationRow = {
-  openrouter_authorization_id: string;
-  principal_id: string;
-  secret_set_id: string;
-  key_label: string;
-  created_at: number;
-  updated_at: number;
-};
+const {
+  openrouterAuthorizations,
+  openrouterAuthorizationWaits,
+  openrouterAuthorizationExchanges,
+  openrouterAuthorizationCompletions,
+  openrouterAuthorizationFailures,
+  secretCredentials,
+  secretSets,
+} = tenantSchema;
 
-type WaitRow = { authorize_url: string; verifier_sealed: string; callback_due_at: number };
-type ExchangeRow = { exchange_due_at: number };
-type CompletionRow = { completed_at: number };
-type FailureRow = { reason: string; detail: string; failed_at: number };
+type AuthorizationRow = typeof openrouterAuthorizations.$inferSelect;
+type WaitRow = { authorizeUrl: string; verifierSealed: string; callbackDueAt: number };
+type ExchangeRow = { exchangeDueAt: number };
+type CompletionRow = { completedAt: number };
+type FailureRow = { reason: string; detail: string; failedAt: number };
 
 const LANE: ConnectLane = {
   name: "openrouter_authorization",
@@ -65,9 +70,6 @@ export type OpenRouterAuthorizationRead =
 
 export type OpenRouterCallbackSettled = { kind: "Returned"; secretSetId: string } | { kind: "NotFound" };
 
-const SELECT = `SELECT openrouter_authorization_id, principal_id, secret_set_id, key_label, created_at, updated_at
-  FROM openrouter_authorizations`;
-
 const verifierContext = (openRouterAuthorizationId: string): string =>
   `openrouter-authorization/${openRouterAuthorizationId}/verifier`;
 
@@ -79,78 +81,84 @@ const statusOf = (phase: Phase, keyLabel: string): unknown => {
   if (phase.state === "AwaitingCallback") {
     return {
       state: "AwaitingCallback",
-      authorizeUrl: phase.wait.authorize_url,
-      callbackDueAt: iso(phase.wait.callback_due_at),
+      authorizeUrl: phase.wait.authorizeUrl,
+      callbackDueAt: iso(phase.wait.callbackDueAt),
     };
   }
   if (phase.state === "Exchanging") {
-    return { state: "Exchanging", exchangeDueAt: iso(phase.exchange.exchange_due_at) };
+    return { state: "Exchanging", exchangeDueAt: iso(phase.exchange.exchangeDueAt) };
   }
   if (phase.state === "Completed") {
     return {
       state: "Completed",
       keyLabel,
-      completedAt: iso(phase.completion.completed_at),
+      completedAt: iso(phase.completion.completedAt),
     };
   }
   return {
     state: "Failed",
     reason: phase.failure.reason,
     detail: phase.failure.detail,
-    failedAt: iso(phase.failure.failed_at),
+    failedAt: iso(phase.failure.failedAt),
   };
 };
 
 export abstract class TenantOpenRouterAuthorizations extends TenantProviderConnects {
   private openRouterRow(openRouterAuthorizationId: string): AuthorizationRow | null {
-    const [row] = this.ctx.storage.sql
-      .exec<AuthorizationRow>(`${SELECT} WHERE openrouter_authorization_id = ?`, openRouterAuthorizationId)
-      .toArray();
+    const row = durableDb(this.ctx.storage, tenantSchema)
+      .select()
+      .from(openrouterAuthorizations)
+      .where(eq(openrouterAuthorizations.openrouterAuthorizationId, openRouterAuthorizationId))
+      .get();
     return row ?? null;
   }
 
   private openRouterPhase(openRouterAuthorizationId: string): Phase {
-    const sql = this.ctx.storage.sql;
-    const [wait] = sql
-      .exec<WaitRow>(
-        "SELECT authorize_url, verifier_sealed, callback_due_at FROM openrouter_authorization_waits WHERE openrouter_authorization_id = ?",
-        openRouterAuthorizationId,
-      )
-      .toArray();
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const wait = db
+      .select({
+        authorizeUrl: openrouterAuthorizationWaits.authorizeUrl,
+        verifierSealed: openrouterAuthorizationWaits.verifierSealed,
+        callbackDueAt: openrouterAuthorizationWaits.callbackDueAt,
+      })
+      .from(openrouterAuthorizationWaits)
+      .where(eq(openrouterAuthorizationWaits.openrouterAuthorizationId, openRouterAuthorizationId))
+      .get();
     if (wait !== undefined) return { state: "AwaitingCallback", wait };
-    const [exchange] = sql
-      .exec<ExchangeRow>(
-        "SELECT exchange_due_at FROM openrouter_authorization_exchanges WHERE openrouter_authorization_id = ?",
-        openRouterAuthorizationId,
-      )
-      .toArray();
+    const exchange = db
+      .select({ exchangeDueAt: openrouterAuthorizationExchanges.exchangeDueAt })
+      .from(openrouterAuthorizationExchanges)
+      .where(eq(openrouterAuthorizationExchanges.openrouterAuthorizationId, openRouterAuthorizationId))
+      .get();
     if (exchange !== undefined) return { state: "Exchanging", exchange };
-    const [completion] = sql
-      .exec<CompletionRow>(
-        "SELECT completed_at FROM openrouter_authorization_completions WHERE openrouter_authorization_id = ?",
-        openRouterAuthorizationId,
-      )
-      .toArray();
+    const completion = db
+      .select({ completedAt: openrouterAuthorizationCompletions.completedAt })
+      .from(openrouterAuthorizationCompletions)
+      .where(eq(openrouterAuthorizationCompletions.openrouterAuthorizationId, openRouterAuthorizationId))
+      .get();
     if (completion !== undefined) return { state: "Completed", completion };
-    const [failure] = sql
-      .exec<FailureRow>(
-        "SELECT reason, detail, failed_at FROM openrouter_authorization_failures WHERE openrouter_authorization_id = ?",
-        openRouterAuthorizationId,
-      )
-      .toArray();
+    const failure = db
+      .select({
+        reason: openrouterAuthorizationFailures.reason,
+        detail: openrouterAuthorizationFailures.detail,
+        failedAt: openrouterAuthorizationFailures.failedAt,
+      })
+      .from(openrouterAuthorizationFailures)
+      .where(eq(openrouterAuthorizationFailures.openrouterAuthorizationId, openRouterAuthorizationId))
+      .get();
     if (failure !== undefined) return { state: "Failed", failure };
     throw new Error(`OpenRouter authorization ${openRouterAuthorizationId} has no phase row`);
   }
 
   private presentOpenRouterAuthorization(tenantId: string, row: AuthorizationRow): OpenRouterAuthorization {
     return OpenRouterAuthorizationSchema.parse({
-      openRouterAuthorizationId: row.openrouter_authorization_id,
+      openRouterAuthorizationId: row.openrouterAuthorizationId,
       tenantId,
-      principalId: row.principal_id,
-      secretSetId: row.secret_set_id,
-      status: statusOf(this.openRouterPhase(row.openrouter_authorization_id), row.key_label),
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
+      principalId: row.principalId,
+      secretSetId: row.secretSetId,
+      status: statusOf(this.openRouterPhase(row.openrouterAuthorizationId), row.keyLabel),
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
     });
   }
 
@@ -160,10 +168,12 @@ export abstract class TenantOpenRouterAuthorizations extends TenantProviderConne
     input: NewOpenRouterAuthorization,
     now: number,
   ): Promise<OpenRouterAuthorizationStarted> {
-    const sql = this.ctx.storage.sql;
-    const [set] = sql
-      .exec<{ name: string }>("SELECT name FROM secret_sets WHERE secret_set_id = ?", input.secretSetId)
-      .toArray();
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const set = db
+      .select({ name: secretSets.name })
+      .from(secretSets)
+      .where(eq(secretSets.secretSetId, input.secretSetId))
+      .get();
     if (set === undefined) return { kind: "NoSecretSet" };
     const other = this.otherConnectCredential(LANE, input.secretSetId);
     if (other !== null) return { kind: "OtherCredential", name: other };
@@ -183,24 +193,24 @@ export abstract class TenantOpenRouterAuthorizations extends TenantProviderConne
     const sealed = await seal(await this.dataKey(), verifier, verifierContext(openRouterAuthorizationId));
     const dueAt = now + CALLBACK_BUDGET_SECONDS * 1000;
     this.ctx.storage.transactionSync(() => {
-      sql.exec(
-        `INSERT INTO openrouter_authorizations (openrouter_authorization_id, principal_id, secret_set_id, key_label,
-        created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
-        openRouterAuthorizationId,
-        principalId,
-        input.secretSetId,
-        keyLabel,
-        now,
-        now,
-      );
-      sql.exec(
-        `INSERT INTO openrouter_authorization_waits (openrouter_authorization_id, authorize_url, verifier_sealed,
-        callback_due_at) VALUES (?, ?, ?, ?)`,
-        openRouterAuthorizationId,
-        url,
-        sealed,
-        dueAt,
-      );
+      db.insert(openrouterAuthorizations)
+        .values({
+          openrouterAuthorizationId: openRouterAuthorizationId,
+          principalId,
+          secretSetId: input.secretSetId,
+          keyLabel,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run();
+      db.insert(openrouterAuthorizationWaits)
+        .values({
+          openrouterAuthorizationId: openRouterAuthorizationId,
+          authorizeUrl: url,
+          verifierSealed: sealed,
+          callbackDueAt: dueAt,
+        })
+        .run();
     });
     const row = this.openRouterRow(openRouterAuthorizationId);
     if (row === null) throw new Error(`OpenRouter authorization ${openRouterAuthorizationId} vanished once written`);
@@ -213,7 +223,7 @@ export abstract class TenantOpenRouterAuthorizations extends TenantProviderConne
     openRouterAuthorizationId: string,
   ): OpenRouterAuthorizationRead {
     const row = this.openRouterRow(openRouterAuthorizationId);
-    if (row === null || row.principal_id !== principalId) return { kind: "NotFound" };
+    if (row === null || row.principalId !== principalId) return { kind: "NotFound" };
     this.expireOpenRouterAuthorization(row, Date.now());
     const current = this.openRouterRow(openRouterAuthorizationId);
     if (current === null)
@@ -228,21 +238,21 @@ export abstract class TenantOpenRouterAuthorizations extends TenantProviderConne
   ): Promise<OpenRouterCallbackSettled> {
     const row = this.openRouterRow(openRouterAuthorizationId);
     if (row === null) return { kind: "NotFound" };
-    const returned = { kind: "Returned", secretSetId: row.secret_set_id } as const;
+    const returned = { kind: "Returned", secretSetId: row.secretSetId } as const;
     const phase = this.openRouterPhase(openRouterAuthorizationId);
     if (phase.state !== "AwaitingCallback") return returned;
     const fail = (from: LivePhase, reason: OpenRouterAuthorizationFailureReason, detail: string) => {
       this.failConnect(LANE, openRouterAuthorizationId, from, reason, detail, Date.now());
       return returned;
     };
-    if (now >= phase.wait.callback_due_at) {
+    if (now >= phase.wait.callbackDueAt) {
       return fail("waits", "AuthorizationTimedOut", timedOutDetail(openRouterAuthorizationId));
     }
     if (callback.kind === "NoCode") return fail("waits", "NotConnected", notConnectedDetail());
     if (this.beginConnectExchange(LANE, openRouterAuthorizationId, now) === null) {
       throw new Error(`OpenRouter authorization ${openRouterAuthorizationId} lost its wait before its exchange began`);
     }
-    const exchanged = await this.spendOpenRouterCode(row, phase.wait.verifier_sealed, callback.code);
+    const exchanged = await this.spendOpenRouterCode(row, phase.wait.verifierSealed, callback.code);
     if (exchanged.kind === "Refused") return fail("exchanges", "CodeRefused", exchanged.detail);
     if (exchanged.kind === "Failed") return fail("exchanges", "ExchangeFailed", exchanged.detail);
     const stored = await this.storeOpenRouterKey(row, exchanged.key);
@@ -254,7 +264,7 @@ export abstract class TenantOpenRouterAuthorizations extends TenantProviderConne
     const verifier = await unseal(
       await this.dataKey(),
       verifierSealed,
-      verifierContext(row.openrouter_authorization_id),
+      verifierContext(row.openrouterAuthorizationId),
       CONNECT_AGAIN,
     );
     return exchangeCode(fetcher, this.env.OPENROUTER_ORIGIN, { code, verifier });
@@ -264,12 +274,12 @@ export abstract class TenantOpenRouterAuthorizations extends TenantProviderConne
     row: AuthorizationRow,
     key: string,
   ): Promise<{ kind: "Stored" } | { kind: "Ended" } | { kind: "NotStored"; detail: string }> {
-    const id = row.openrouter_authorization_id;
-    const secretSetId = row.secret_set_id;
-    const discarded = `OpenRouter minted the key labelled ${row.key_label} and it was discarded; delete it at https://openrouter.ai/settings/keys`;
+    const id = row.openrouterAuthorizationId;
+    const secretSetId = row.secretSetId;
+    const discarded = `OpenRouter minted the key labelled ${row.keyLabel} and it was discarded; delete it at https://openrouter.ai/settings/keys`;
     const stored = await this.storeConnectKey(LANE, id, secretSetId, key, {
       reason: "ExchangeFailed",
-      detail: exchangeStoppedDetail(id, row.key_label),
+      detail: exchangeStoppedDetail(id, row.keyLabel),
     });
     if (stored.kind === "NoSecretSet") {
       return {
@@ -293,22 +303,22 @@ export abstract class TenantOpenRouterAuthorizations extends TenantProviderConne
   }
 
   private expireOpenRouterAuthorization(row: AuthorizationRow, now: number): void {
-    const id = row.openrouter_authorization_id;
+    const id = row.openrouterAuthorizationId;
     const phase = this.openRouterPhase(id);
-    if (phase.state === "AwaitingCallback" && phase.wait.callback_due_at <= now) {
+    if (phase.state === "AwaitingCallback" && phase.wait.callbackDueAt <= now) {
       this.failConnect(LANE, id, "waits", "AuthorizationTimedOut", timedOutDetail(id), now);
     }
-    this.expireConnectExchange(LANE, id, "ExchangeFailed", exchangeStoppedDetail(id, row.key_label), now);
+    this.expireConnectExchange(LANE, id, "ExchangeFailed", exchangeStoppedDetail(id, row.keyLabel), now);
   }
 
   protected openRouterSecretSets(): string[] {
-    return this.ctx.storage.sql
-      .exec<{ name: string }>(
-        `SELECT secret_sets.name FROM secret_credentials JOIN secret_sets USING (secret_set_id)
-        WHERE secret_credentials.provider = ? ORDER BY secret_sets.name`,
-        OPENROUTER_PROVIDER,
-      )
-      .toArray()
+    return durableDb(this.ctx.storage, tenantSchema)
+      .select({ name: secretSets.name })
+      .from(secretCredentials)
+      .innerJoin(secretSets, eq(secretSets.secretSetId, secretCredentials.secretSetId))
+      .where(eq(secretCredentials.provider, OPENROUTER_PROVIDER))
+      .orderBy(secretSets.name)
+      .all()
       .map((row) => row.name);
   }
 }
