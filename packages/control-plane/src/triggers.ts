@@ -254,6 +254,13 @@ const update = async (request: Request, env: Env, caller: Caller, current: Trigg
   if (!body.ok) return body.response;
   const patch = body.value;
   const now = Date.now();
+  if (current.source.kind === "Connector") {
+    return invalid(
+      "Connector trigger is read-only",
+      `triggers.update does not change connector trigger ${current.triggerId} or its source on this version`,
+      "Delete the trigger and create a GitHub or Schedule trigger instead",
+    );
+  }
   const unsupported = sourceRefused(patch.source ?? current.source, "triggers.update");
   if (unsupported !== null) return unsupported;
   const invalidSchedule = scheduleRefused({ ...current, ...patch }, now);
