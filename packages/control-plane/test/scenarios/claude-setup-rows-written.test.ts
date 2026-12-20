@@ -19,18 +19,17 @@ test("a setup run, a setup deadline and supervisor update reports preserve tenan
     assert.equal(answered.status, 200, await answered.clone().text());
     return ClaudeSetupSchema.parse(await answered.json());
   };
-  const start = async (name: string) => {
+  const secretSet = async (name: string) => {
     const created = await world.fetch(world.owner, "POST", "/v1/secret-sets", JSON.stringify({ name, secrets: [] }));
     assert.equal(created.status, 200, await created.clone().text());
-    const { secretSetId } = SecretSetSchema.parse(await created.json());
-    return measure(`start ${name}`, () =>
-      setup(world.fetch(world.owner, "POST", "/v1/claude-setups", JSON.stringify({ secretSetId }))),
-    );
+    return SecretSetSchema.parse(await created.json()).secretSetId;
   };
-  const read = (step: string, claudeSetupId: string) =>
-    measure(step, () => setup(world.fetch(world.owner, "GET", `/v1/claude-setups/${claudeSetupId}`)));
 
-  const completing = await start("completing");
+  const completingSet = await secretSet("completing");
+  const completing = await measure("start completing", () =>
+    setup(world.fetch(world.owner, "POST", "/v1/claude-setups", JSON.stringify({ secretSetId: completingSet }))),
+  );
+  assert.equal(completing.status.state, "Starting");
   const offer = await measure("offer", () => host.next("ClaudeSetupBoxOffer"));
   assert.equal(offer.claudeSetupId, completing.claudeSetupId);
   await measure("url", () =>
@@ -40,7 +39,10 @@ test("a setup run, a setup deadline and supervisor update reports preserve tenan
       signInUrl: "https://claude.example.test/sign-in",
     }),
   );
-  assert.equal((await read("read awaiting code", completing.claudeSetupId)).status.state, "AwaitingCode");
+  const awaitingCode = await measure("read awaiting code", () =>
+    setup(world.fetch(world.owner, "GET", `/v1/claude-setups/${completing.claudeSetupId}`)),
+  );
+  assert.equal(awaitingCode.status.state, "AwaitingCode");
   const coded = await measure("code", () =>
     setup(
       world.fetch(
@@ -61,14 +63,26 @@ test("a setup run, a setup deadline and supervisor update reports preserve tenan
     }),
   );
   assert.equal(stored.status, 204, await stored.clone().text());
-  assert.equal((await read("read completed", completing.claudeSetupId)).status.state, "Completed");
+  const completed = await measure("read completed", () =>
+    setup(world.fetch(world.owner, "GET", `/v1/claude-setups/${completing.claudeSetupId}`)),
+  );
+  assert.equal(completed.status.state, "Completed");
 
-  const expiring = await start("expiring");
+  const expiringSet = await secretSet("expiring");
+  const expiring = await measure("start expiring", () =>
+    setup(world.fetch(world.owner, "POST", "/v1/claude-setups", JSON.stringify({ secretSetId: expiringSet }))),
+  );
+  assert.equal(expiring.status.state, "Starting");
   const expiringOffer = await host.next("ClaudeSetupBoxOffer");
   await world.tick(expiringOffer.urlSeconds * 1000);
-  const timedOut = await read("read past deadline", expiring.claudeSetupId);
+  const timedOut = await measure("read past deadline", () =>
+    setup(world.fetch(world.owner, "GET", `/v1/claude-setups/${expiring.claudeSetupId}`)),
+  );
   assert.equal(timedOut.status.state === "Failed" && timedOut.status.reason, "SetupUrlMissing");
-  assert.equal((await read("read failed", expiring.claudeSetupId)).status.state, "Failed");
+  const failed = await measure("read failed", () =>
+    setup(world.fetch(world.owner, "GET", `/v1/claude-setups/${expiring.claudeSetupId}`)),
+  );
+  assert.equal(failed.status.state, "Failed");
 
   const readHost = async () => {
     const answered = await world.fetch(world.owner, "GET", `/v1/hosts/${host.hostId}`);
@@ -100,5 +114,23 @@ test("a setup run, a setup deadline and supervisor update reports preserve tenan
   await measure("hello", () => world.reconnect(host));
   assert.equal((await measure("read host again", readHost)).supervisorUpdateFailure.state, "NotReported");
 
-  assert.deepEqual(writes, {});
+  assert.deepEqual(writes, {
+    "start completing": 4,
+    offer: 0,
+    url: 3,
+    "read awaiting code": 0,
+    code: 3,
+    "code offer": 0,
+    token: 11,
+    "read completed": 0,
+    "start expiring": 4,
+    "read past deadline": 3,
+    "read failed": 0,
+    "update failed": 2,
+    "update Staged": 2,
+    "update Restarting": 2,
+    "read host": 0,
+    hello: 0,
+    "read host again": 2,
+  });
 });
