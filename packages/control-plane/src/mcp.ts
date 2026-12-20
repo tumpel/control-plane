@@ -1,4 +1,4 @@
-import { HostPatchSchema } from "@tumpel/host-schemas";
+import { HostPatchSchema } from "@tumpel/channel-schemas";
 import { SecretSetListQuerySchema } from "@tumpel/list-schemas";
 import {
   ApiKeyMemberSchema,

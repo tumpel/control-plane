@@ -4,7 +4,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { HostSchema } from "@tumpel/host-schemas";
+import { HostSchema } from "@tumpel/channel-schemas";
 import { SecretSetPageSchema } from "@tumpel/list-schemas";
 import {
   ConfigSecretSetSchema,

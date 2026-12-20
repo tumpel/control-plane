@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { HostSchema } from "@tumpel/host-schemas";
+import { HostSchema } from "@tumpel/channel-schemas";
 import {
   BoxMemoryLimit,
   CloseCode,

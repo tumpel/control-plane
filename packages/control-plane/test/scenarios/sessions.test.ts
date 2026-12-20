@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, type KeyObject, randomBytes } from "node:crypto";
 import { after, before, suite, test } from "node:test";
+import { SessionPageSchema } from "@tumpel/channel-schemas";
 import { PrebuildPageSchema } from "@tumpel/list-schemas";
 import {
   BoxDiskLimit,
@@ -38,7 +39,6 @@ import {
   TurnSchema,
   WhoamiSchema,
 } from "@tumpel/schemas";
-import { SessionPageSchema } from "@tumpel/session-list-schemas";
 import { z } from "zod";
 import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
 import {
