@@ -31,10 +31,15 @@ test("connector authorize, token refresh, disconnect and delete write main's ten
   const drive = ConnectorSchema.parse(await created.json());
 
   before = world.tenantRowsWritten();
-  const started = await owner("POST", `/v1/oauth-connectors/${drive.connectorId}/authorize?updatedAt=${drive.updatedAt}`);
+  const started = await owner(
+    "POST",
+    `/v1/oauth-connectors/${drive.connectorId}/authorize?updatedAt=${drive.updatedAt}`,
+  );
   assert.equal(started.status, 200, await started.clone().text());
   assert.equal(world.tenantRowsWritten() - before, 5, "start an authorization");
-  const state = new URL(ConnectorAuthorizationSchema.parse(await started.json()).authorizeUrl).searchParams.get("state");
+  const state = new URL(ConnectorAuthorizationSchema.parse(await started.json()).authorizeUrl).searchParams.get(
+    "state",
+  );
   assert.ok(state);
 
   provider.token = () => ({
@@ -115,7 +120,10 @@ test("connector authorize, token refresh, disconnect and delete write main's ten
   assert.equal(holding.status.state, "Connected");
 
   before = world.tenantRowsWritten();
-  const cleared = await owner("DELETE", `/v1/connectors/${holding.connectorId}/credential?updatedAt=${holding.updatedAt}`);
+  const cleared = await owner(
+    "DELETE",
+    `/v1/connectors/${holding.connectorId}/credential?updatedAt=${holding.updatedAt}`,
+  );
   assert.equal(cleared.status, 200, await cleared.clone().text());
   assert.equal(world.tenantRowsWritten() - before, 5, "disconnect the static connector");
   const disconnected = ConnectorSchema.parse(await cleared.json());
