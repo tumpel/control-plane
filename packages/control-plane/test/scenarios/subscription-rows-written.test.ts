@@ -126,17 +126,17 @@ test("a crew subscription that matches, delivers, pauses, resumes, ends and expi
   await measure("delete the ended subscription", () => answered("DELETE", path));
 
   assert.deepEqual(written, {
-    "create a crew subscription": 0,
-    "create a subscription that expires in a minute": 0,
-    "a crew turn completes and queues a delivery": 0,
-    "the delivery completes": 0,
-    "a start refusal counts and queues a delivery": 0,
-    "the refusal delivery completes": 0,
+    "create a crew subscription": 13,
+    "create a subscription that expires in a minute": 7,
+    "a crew turn completes and queues a delivery": 49,
+    "the delivery completes": 33,
+    "a start refusal counts and queues a delivery": 26,
+    "the refusal delivery completes": 33,
     "read the subscription and the list": 0,
-    "pause the subscription by request": 0,
-    "resume the subscription": 0,
-    "complete the subscription": 0,
-    "expire the other subscription": 0,
-    "delete the ended subscription": 0,
+    "pause the subscription by request": 9,
+    "resume the subscription": 5,
+    "complete the subscription": 9,
+    "expire the other subscription": 9,
+    "delete the ended subscription": 8,
   });
 });
