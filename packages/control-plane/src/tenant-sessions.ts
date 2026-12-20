@@ -557,7 +557,7 @@ const snapshotDownloadColumns = {
 
 type StoredSnapshotRow = Pick<typeof snapshotTable.$inferSelect, keyof typeof snapshotDownloadColumns>;
 
-type ImageRow = { kind: string; digest: string; harness_layer_digest: string | null };
+type ImageRow = { kind: string; digest: string | null; harness_layer_digest: string | null };
 
 type LayerAbsence = Extract<SessionPrebuildLayer, { layer: "None" }>;
 
@@ -631,6 +631,7 @@ const selectSessionViewFrom = <Fields extends SelectedFields>(db: DurableDb<type
   return db
     .select(fields)
     .from(listedSession)
+    .$dynamic()
     .innerJoin(listedTurn, eq(listedTurn.turnId, query`(${latest})`))
     .leftJoin(listedIssue, eq(listedIssue.sessionId, listedSession.sessionId))
     .leftJoin(listedTrigger, eq(listedTrigger.sessionId, listedSession.sessionId));
@@ -2450,7 +2451,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
             sessionIds === null ? undefined : inJsonList(candidates.sessionId, sessionIds),
           ),
         )
-        .orderBy(candidates.createdAt, candidates.queued, candidates.ord)
+        .orderBy(candidates.createdAt, asc(candidates.queued), asc(candidates.ord))
         .limit(1)
         .get();
       if (head === undefined) return;
@@ -5416,7 +5417,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     db.insert(sessionTags)
       .select(
         db
-          .select({ sessionId: boundValue("session_id", sessionId), tag: query<string>`value` })
+          .select({ sessionId: boundValue("session_id", sessionId), tag: query<string>`value`.as("tag") })
           .from(query`json_each(${JSON.stringify(tags)})`)
           .where(query`true`),
       )
