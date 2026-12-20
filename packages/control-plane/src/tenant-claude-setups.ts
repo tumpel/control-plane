@@ -1,4 +1,3 @@
-import { and, asc, eq, inArray, ne, notInArray, or } from "drizzle-orm";
 import type {
   BootImage,
   HostMessage,
@@ -26,9 +25,6 @@ import {
   toClaudeSetup,
 } from "./claude-setup.ts";
 import { base64Url, sameSecret } from "./crypto";
-import { type DurableDb, durableDb } from "./db/client.ts";
-import * as tenantSchema from "./db/tenant-schema.ts";
-import { jsonValues } from "./db/values.ts";
 import { seal, unseal } from "./envelope.ts";
 import { type HostRecord, hostOf } from "./hosts";
 import { newId } from "./id.ts";
@@ -53,30 +49,9 @@ import { type HostReply, sealContext, type TenantHostMessage } from "./tenant-se
 type ClaudeSetupDiscard = Extract<HostReply, { type: "ClaudeSetupBoxDiscard" }>;
 
 const BOX_TOKEN_PURPOSE = "tumpel-claude-setup-box-token-v1";
-const { claudeSetups, claudeSetupWaits, secretCredentials, secretSets } = tenantSchema;
-const LIVE_STATES = ["Starting", "AwaitingCode", "Minting"];
-const CLAUDE_SETUP_COLUMNS = {
-  claude_setup_id: claudeSetups.claudeSetupId,
-  principal_id: claudeSetups.principalId,
-  secret_set_id: claudeSetups.secretSetId,
-  host_id: claudeSetups.hostId,
-  box_id: claudeSetups.boxId,
-  harness: claudeSetups.harness,
-  harness_version: claudeSetups.harnessVersion,
-  endpoint: claudeSetups.endpoint,
-  state: claudeSetups.state,
-  phase_due_at: claudeSetups.phaseDueAt,
-  sign_in_url: claudeSetups.signInUrl,
-  user_code: claudeSetups.userCode,
-  reason: claudeSetups.reason,
-  detail: claudeSetups.detail,
-  expires_at: claudeSetups.expiresAt,
-  ended_at: claudeSetups.endedAt,
-  created_at: claudeSetups.createdAt,
-  updated_at: claudeSetups.updatedAt,
-  box_memory_mib: claudeSetups.boxMemoryMib,
-  box_disk_mib: claudeSetups.boxDiskMib,
-};
+const CLAUDE_SETUP_SELECT = `SELECT claude_setup_id, principal_id, secret_set_id, host_id, box_id, harness, harness_version, endpoint, state,
+  phase_due_at, sign_in_url, user_code, reason, detail, expires_at, ended_at, created_at, updated_at, box_memory_mib, box_disk_mib
+  FROM claude_setups`;
 
 export interface NewClaudeSetup {
   principalId: string;
@@ -121,30 +96,11 @@ const codeContext = (claudeSetupId: string): string => `claude-setup/${claudeSet
 type SetupPlacementInputs = { kind: "Read"; image: ImageAvailability; hosts: HostRecord[] };
 
 export abstract class TenantClaudeSetups extends TenantPrebuilds {
-  private setupDb(): DurableDb<typeof tenantSchema> {
-    return durableDb(this.ctx.storage, tenantSchema);
-  }
-
-  private selectClaudeSetups() {
-    return this.setupDb().select(CLAUDE_SETUP_COLUMNS).from(claudeSetups);
-  }
-
   private claudeSetupRow(claudeSetupId: string): ClaudeSetupRow | null {
-    return this.selectClaudeSetups().where(eq(claudeSetups.claudeSetupId, claudeSetupId)).get() ?? null;
-  }
-
-  private secretSetExists(secretSetId: string): boolean {
-    return (
-      this.setupDb()
-        .select({ secretSetId: secretSets.secretSetId })
-        .from(secretSets)
-        .where(eq(secretSets.secretSetId, secretSetId))
-        .get() !== undefined
-    );
-  }
-
-  private holdClaudeSetupWait(claudeSetupId: string): void {
-    this.setupDb().insert(claudeSetupWaits).values({ claudeSetupId }).run();
+    const [row] = this.ctx.storage.sql
+      .exec<ClaudeSetupRow>(`${CLAUDE_SETUP_SELECT} WHERE claude_setup_id = ?`, claudeSetupId)
+      .toArray();
+    return row ?? null;
   }
 
   private async currentClaudeSetupRow(claudeSetupId: string, now: number): Promise<ClaudeSetupRow | null> {
@@ -168,22 +124,21 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
 
   private otherCredential(secretSetId: string, harness: ClaudeSetupHarness): string | null {
     const { provider, member } = SETUP_CREDENTIALS[harness];
-    const row = this.setupDb()
-      .select({ name: secretCredentials.name })
-      .from(secretCredentials)
-      .where(
-        and(
-          eq(secretCredentials.secretSetId, secretSetId),
-          eq(secretCredentials.provider, provider),
-          ne(secretCredentials.name, member),
-        ),
+    const [row] = this.ctx.storage.sql
+      .exec<{ name: string }>(
+        "SELECT name FROM secret_credentials WHERE secret_set_id = ? AND provider = ? AND name != ?",
+        secretSetId,
+        provider,
+        member,
       )
-      .get();
+      .toArray();
     return row?.name ?? null;
   }
 
   protected async startClaudeSetup(tenantId: string, input: NewClaudeSetup, now: number): Promise<ClaudeSetupStarted> {
-    if (!this.secretSetExists(input.secretSetId)) return { kind: "NoSecretSet" };
+    const sql = this.ctx.storage.sql;
+    const [set] = sql.exec("SELECT 1 FROM secret_sets WHERE secret_set_id = ?", input.secretSetId).toArray();
+    if (set === undefined) return { kind: "NoSecretSet" };
     const other = this.otherCredential(input.secretSetId, input.harness);
     if (other !== null) return { kind: "OtherCredential", name: other };
     const inputs = await this.setupPlacementInputs(tenantId, input.harness, input.harnessVersion, now);
@@ -202,26 +157,25 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
         `Claude setup ${claudeSetupId} of secret set ${input.secretSetId} started, and a secret set runs one setup at a time; follow Claude setup ${claudeSetupId}`,
         now,
       );
-    this.setupDb()
-      .insert(claudeSetups)
-      .values({
-        claudeSetupId,
-        principalId: input.principalId,
-        secretSetId: input.secretSetId,
-        hostId: placement.host.hostId,
-        boxId: newId(),
-        harness: input.harness,
-        harnessVersion: input.harnessVersion,
-        endpoint: input.endpoint,
-        state: "Starting",
-        phaseDueAt: dueAt,
-        createdAt: now,
-        updatedAt: now,
-        boxMemoryMib: placement.box.boxMemoryMib,
-        boxDiskMib: placement.box.boxDiskMib,
-      })
-      .run();
-    if (placement.evict.length > 0) this.holdClaudeSetupWait(claudeSetupId);
+    sql.exec(
+      `INSERT INTO claude_setups (claude_setup_id, principal_id, secret_set_id, host_id, box_id, harness, harness_version, endpoint, state, phase_due_at, created_at, updated_at, box_memory_mib, box_disk_mib)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Starting', ?, ?, ?, ?, ?)`,
+      claudeSetupId,
+      input.principalId,
+      input.secretSetId,
+      placement.host.hostId,
+      newId(),
+      input.harness,
+      input.harnessVersion,
+      input.endpoint,
+      dueAt,
+      now,
+      now,
+      placement.box.boxMemoryMib,
+      placement.box.boxDiskMib,
+    );
+    if (placement.evict.length > 0)
+      sql.exec("INSERT INTO claude_setup_waits (claude_setup_id) VALUES (?)", claudeSetupId);
     const row = this.claudeSetupRow(claudeSetupId);
     if (row === null) throw new Error(`Claude setup ${claudeSetupId} was created and then not found`);
     if (running !== null && superseded) {
@@ -248,30 +202,14 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
   }
 
   private claimsWait({ claude_setup_id, host_id, box_id }: ClaudeSetupRow): boolean {
-    const db = this.setupDb();
-    const claimed = db
-      .delete(claudeSetupWaits)
-      .where(
-        and(
-          eq(claudeSetupWaits.claudeSetupId, claude_setup_id),
-          inArray(
-            claudeSetupWaits.claudeSetupId,
-            db
-              .select({ claudeSetupId: claudeSetups.claudeSetupId })
-              .from(claudeSetups)
-              .where(
-                and(
-                  eq(claudeSetups.hostId, host_id),
-                  eq(claudeSetups.boxId, box_id),
-                  eq(claudeSetups.state, "Starting"),
-                ),
-              ),
-          ),
-        ),
-      )
-      .returning({ claudeSetupId: claudeSetupWaits.claudeSetupId })
-      .all();
-    return claimed.length > 0;
+    const { rowsWritten } = this.ctx.storage.sql.exec(
+      `DELETE FROM claude_setup_waits WHERE claude_setup_id = ?1 AND claude_setup_id IN (
+        SELECT claude_setup_id FROM claude_setups WHERE host_id = ?2 AND box_id = ?3 AND state = 'Starting')`,
+      claude_setup_id,
+      host_id,
+      box_id,
+    );
+    return rowsWritten > 0;
   }
 
   private async offerSetupBox(row: ClaudeSetupRow): Promise<void> {
@@ -308,18 +246,16 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
         box_memory_mib: placement.box.boxMemoryMib,
         box_disk_mib: placement.box.boxDiskMib,
       };
-      this.setupDb()
-        .update(claudeSetups)
-        .set({
-          hostId: moved.host_id,
-          boxMemoryMib: moved.box_memory_mib,
-          boxDiskMib: moved.box_disk_mib,
-          updatedAt: now,
-        })
-        .where(eq(claudeSetups.claudeSetupId, moved.claude_setup_id))
-        .run();
+      this.ctx.storage.sql.exec(
+        "UPDATE claude_setups SET host_id = ?, box_memory_mib = ?, box_disk_mib = ?, updated_at = ? WHERE claude_setup_id = ?",
+        moved.host_id,
+        moved.box_memory_mib,
+        moved.box_disk_mib,
+        now,
+        moved.claude_setup_id,
+      );
       if (placement.evict.length === 0) return this.offerSetupBox(moved);
-      this.holdClaudeSetupWait(moved.claude_setup_id);
+      this.ctx.storage.sql.exec("INSERT INTO claude_setup_waits (claude_setup_id) VALUES (?)", moved.claude_setup_id);
       return this.evictBoxes(tenantId, placement.evict, now);
     }
     const unplaced =
@@ -334,15 +270,14 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
 
   protected async failUncarriedSetups(hostId: string, channelProtocol: number, now: number): Promise<void> {
     if (channelProtocol >= SIZED_SETUP_CHANNEL_PROTOCOL) return;
-    const rows = this.selectClaudeSetups()
-      .where(
-        and(
-          eq(claudeSetups.hostId, hostId),
-          eq(claudeSetups.state, "Starting"),
-          or(ne(claudeSetups.boxMemoryMib, SETUP_BOX.boxMemoryMib), ne(claudeSetups.boxDiskMib, SETUP_BOX.boxDiskMib)),
-        ),
+    const rows = this.ctx.storage.sql
+      .exec<ClaudeSetupRow>(
+        `${CLAUDE_SETUP_SELECT} WHERE host_id = ? AND state = 'Starting' AND (box_memory_mib != ? OR box_disk_mib != ?)`,
+        hostId,
+        SETUP_BOX.boxMemoryMib,
+        SETUP_BOX.boxDiskMib,
       )
-      .all();
+      .toArray();
     for (const row of rows) {
       const detail = `host ${hostId} reconnected on channel ${channelProtocol}, which cannot carry the setup's box of ${row.box_memory_mib} MiB of memory and ${row.box_disk_mib} MiB of disk it was placed with; start the setup again`;
       await this.discardClaudeSetupBox(row, await this.failClaudeSetup(row, "NoHostOnline", detail, now, true));
@@ -350,20 +285,14 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
   }
 
   private waitingSetup(hostId: string): ClaudeSetupRow | undefined {
-    return this.selectClaudeSetups()
-      .where(
-        and(
-          eq(claudeSetups.hostId, hostId),
-          eq(claudeSetups.state, "Starting"),
-          inArray(
-            claudeSetups.claudeSetupId,
-            this.setupDb().select({ claudeSetupId: claudeSetupWaits.claudeSetupId }).from(claudeSetupWaits),
-          ),
-        ),
+    const [row] = this.ctx.storage.sql
+      .exec<ClaudeSetupRow>(
+        `${CLAUDE_SETUP_SELECT} WHERE host_id = ? AND state = 'Starting'
+          AND claude_setup_id IN (SELECT claude_setup_id FROM claude_setup_waits) ORDER BY created_at LIMIT 1`,
+        hostId,
       )
-      .orderBy(asc(claudeSetups.createdAt))
-      .limit(1)
-      .get();
+      .toArray();
+    return row;
   }
 
   protected async getClaudeSetup(tenantId: string, claudeSetupId: string, now: number): Promise<ClaudeSetup | null> {
@@ -372,11 +301,13 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
   }
 
   private runningClaudeSetupRow(secretSetId: string): ClaudeSetupRow | null {
-    return (
-      this.selectClaudeSetups()
-        .where(and(eq(claudeSetups.secretSetId, secretSetId), inArray(claudeSetups.state, LIVE_STATES)))
-        .get() ?? null
-    );
+    const [row] = this.ctx.storage.sql
+      .exec<ClaudeSetupRow>(
+        `${CLAUDE_SETUP_SELECT} WHERE secret_set_id = ? AND state IN ('Starting', 'AwaitingCode', 'Minting')`,
+        secretSetId,
+      )
+      .toArray();
+    return row ?? null;
   }
 
   protected async listClaudeSetups(tenantId: string, secretSetId: string, now: number): Promise<ClaudeSetup[]> {
@@ -400,13 +331,15 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
     if (step.kind !== "Advance") return { kind: "NotWaiting", detail: `Claude setup ${claudeSetupId} takes no code` };
     const sealed = await seal(await this.dataKey(), code, codeContext(claudeSetupId));
     const dueAt = now + step.dueInSeconds * 1000;
-    const moved = this.setupDb()
-      .update(claudeSetups)
-      .set({ state: step.state, sealedCode: sealed, phaseDueAt: dueAt, updatedAt: now })
-      .where(and(eq(claudeSetups.claudeSetupId, claudeSetupId), eq(claudeSetups.state, "AwaitingCode")))
-      .returning({ claudeSetupId: claudeSetups.claudeSetupId })
-      .all();
-    if (moved.length === 0) return { kind: "NotWaiting", detail: `Claude setup ${claudeSetupId} already took a code` };
+    const moved = this.ctx.storage.sql.exec(
+      "UPDATE claude_setups SET state = ?, sealed_code = ?, phase_due_at = ?, updated_at = ? WHERE claude_setup_id = ? AND state = 'AwaitingCode'",
+      step.state,
+      sealed,
+      dueAt,
+      now,
+      claudeSetupId,
+    ).rowsWritten;
+    if (moved === 0) return { kind: "NotWaiting", detail: `Claude setup ${claudeSetupId} already took a code` };
     const stored: StoredClaudeSetupCode = { type: "ClaudeSetupBoxCode", claudeSetupId, boxId: row.box_id };
     await this.host(row.host_id).send(stored);
     return { kind: "Coded", setup: this.presentClaudeSetup(tenantId, claudeSetupId) };
@@ -445,8 +378,10 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
       harness === "Codex" && tokenExpiresAt !== undefined
         ? new Date(tokenExpiresAt).toISOString()
         : new Date(now + TOKEN_LIFETIME_MS).toISOString();
+    const sql = this.ctx.storage.sql;
     const written = this.ctx.storage.transactionSync((): TokenWritten => {
-      if (!this.secretSetExists(secretSetId)) {
+      const [set] = sql.exec("SELECT 1 FROM secret_sets WHERE secret_set_id = ?", secretSetId).toArray();
+      if (set === undefined) {
         return {
           kind: "NotStored",
           detail: `secret set ${secretSetId} was deleted while Claude setup ${claudeSetupId} ran`,
@@ -459,13 +394,16 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
           detail: `secret set ${secretSetId} took the ${provider} credential ${other} while Claude setup ${claudeSetupId} ran`,
         };
       }
-      const completed = this.setupDb()
-        .update(claudeSetups)
-        .set({ state: "Completed", expiresAt, sealedCode: null, endedAt: now, updatedAt: now })
-        .where(and(eq(claudeSetups.claudeSetupId, claudeSetupId), eq(claudeSetups.state, state)))
-        .returning({ claudeSetupId: claudeSetups.claudeSetupId })
-        .all();
-      if (completed.length === 0) {
+      const completed = sql.exec(
+        `UPDATE claude_setups SET state = 'Completed', expires_at = ?, sealed_code = NULL, ended_at = ?, updated_at = ?
+        WHERE claude_setup_id = ? AND state = ?`,
+        expiresAt,
+        now,
+        now,
+        claudeSetupId,
+        state,
+      ).rowsWritten;
+      if (completed === 0) {
         return {
           kind: "NotWaiting",
           detail: `Claude setup ${claudeSetupId} ended while its token was sealed and takes no token`,
@@ -484,15 +422,14 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
   }
 
   protected async failUnheldClaudeSetups(hostId: string, held: readonly string[], now: number): Promise<void> {
-    const rows = this.selectClaudeSetups()
-      .where(
-        and(
-          eq(claudeSetups.hostId, hostId),
-          inArray(claudeSetups.state, ["AwaitingCode", "Minting"]),
-          notInArray(claudeSetups.claudeSetupId, jsonValues(held)),
-        ),
+    const rows = this.ctx.storage.sql
+      .exec<ClaudeSetupRow>(
+        `${CLAUDE_SETUP_SELECT} WHERE host_id = ? AND state IN ('AwaitingCode', 'Minting')
+          AND claude_setup_id NOT IN (SELECT value FROM json_each(?))`,
+        hostId,
+        JSON.stringify(held),
       )
-      .all();
+      .toArray();
     const detail = `host ${hostId} reported the boxes it holds and the setup's box was not among them; start the setup again`;
     for (const row of rows)
       await this.discardClaudeSetupBox(row, await this.failClaudeSetup(row, "NoHostOnline", detail, now, true));
@@ -515,15 +452,18 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
     detail: string,
     now: number,
   ): boolean {
-    const db = this.setupDb();
-    const failed = db
-      .update(claudeSetups)
-      .set({ state: "Failed", reason, detail, sealedCode: null, endedAt: now, updatedAt: now })
-      .where(and(eq(claudeSetups.claudeSetupId, row.claude_setup_id), inArray(claudeSetups.state, LIVE_STATES)))
-      .returning({ claudeSetupId: claudeSetups.claudeSetupId })
-      .all();
-    if (failed.length === 0) return false;
-    db.delete(claudeSetupWaits).where(eq(claudeSetupWaits.claudeSetupId, row.claude_setup_id)).run();
+    const sql = this.ctx.storage.sql;
+    const failed = sql.exec(
+      `UPDATE claude_setups SET state = 'Failed', reason = ?, detail = ?, sealed_code = NULL, ended_at = ?, updated_at = ?
+        WHERE claude_setup_id = ? AND state IN ('Starting', 'AwaitingCode', 'Minting')`,
+      reason,
+      detail,
+      now,
+      now,
+      row.claude_setup_id,
+    ).rowsWritten;
+    if (failed === 0) return false;
+    sql.exec("DELETE FROM claude_setup_waits WHERE claude_setup_id = ?", row.claude_setup_id);
     return true;
   }
 
@@ -548,17 +488,15 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
     }
     if (step.kind !== "Advance" || event.kind !== "Url") return null;
     const dueAt = now + step.dueInSeconds * 1000;
-    this.setupDb()
-      .update(claudeSetups)
-      .set({
-        state: step.state,
-        signInUrl: event.signInUrl,
-        userCode: event.userCode,
-        phaseDueAt: dueAt,
-        updatedAt: now,
-      })
-      .where(and(eq(claudeSetups.claudeSetupId, row.claude_setup_id), eq(claudeSetups.state, "Starting")))
-      .run();
+    this.ctx.storage.sql.exec(
+      "UPDATE claude_setups SET state = ?, sign_in_url = ?, user_code = ?, phase_due_at = ?, updated_at = ? WHERE claude_setup_id = ? AND state = 'Starting'",
+      step.state,
+      event.signInUrl,
+      event.userCode,
+      dueAt,
+      now,
+      row.claude_setup_id,
+    );
     return null;
   }
 
@@ -630,13 +568,14 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
     const live = row.state === "Starting" || row.state === "AwaitingCode" || row.state === "Minting";
     if (!live) return withdrawn;
     if (stored.type === "ClaudeSetupBoxCode") {
-      const sealed = this.setupDb()
-        .select({ sealedCode: claudeSetups.sealedCode })
-        .from(claudeSetups)
-        .where(eq(claudeSetups.claudeSetupId, row.claude_setup_id))
-        .get();
-      if (sealed?.sealedCode == null) return withdrawn;
-      const code = await unseal(await this.dataKey(), sealed.sealedCode, codeContext(row.claude_setup_id));
+      const [sealed] = this.ctx.storage.sql
+        .exec<{ sealed_code: string | null }>(
+          "SELECT sealed_code FROM claude_setups WHERE claude_setup_id = ?",
+          row.claude_setup_id,
+        )
+        .toArray();
+      if (sealed?.sealed_code == null) return withdrawn;
+      const code = await unseal(await this.dataKey(), sealed.sealed_code, codeContext(row.claude_setup_id));
       return {
         kind: "Ready",
         message: {

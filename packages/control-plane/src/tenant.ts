@@ -1111,11 +1111,11 @@ export class Tenant extends TenantArbiters {
   };
 
   protected supervisorUpdate(hostId: string, message: SupervisorUpdateMessage): void {
-    recordSupervisorUpdate(this.ctx.storage, hostId, message);
+    recordSupervisorUpdate(this.ctx.storage.sql, hostId, message);
   }
 
   protected supervisorUpdates(hostIds: string[]): Record<string, SupervisorUpdates> {
-    return supervisorUpdatesByHost(this.ctx.storage, hostIds);
+    return supervisorUpdatesByHost(this.ctx.storage.sql, hostIds);
   }
 
   private async sealPlaintext(): Promise<void> {
