@@ -19,12 +19,12 @@ test("session creation, credential handover, tagging and deletion preserve tenan
     .parse(await world.call("listCredentialHandovers", { tenantId: TENANT_ID, sessionId }));
   assert.equal(handovers.length, 1);
   assert.equal(handovers[0]?.turnId, offer.turnId);
-  t.diagnostic(`create and handover wrote ${world.tenantRowsWritten() - before} rows`);
+  assert.equal(world.tenantRowsWritten() - before, 40, "create and handover");
 
   before = world.tenantRowsWritten();
   await world.call("setSessionTags", { tenantId: TENANT_ID, sessionId, tags: ["review", "release"], now: Date.now() });
   assert.deepEqual((await world.session(sessionId)).tags, ["release", "review"]);
-  t.diagnostic(`tag wrote ${world.tenantRowsWritten() - before} rows`);
+  assert.equal(world.tenantRowsWritten() - before, 9, "tag");
 
   await host.claims(offer);
   await host.finishes(offer);
@@ -37,5 +37,5 @@ test("session creation, credential handover, tagging and deletion preserve tenan
     await world.call("deleteSession", { tenantId: TENANT_ID, sessionId }),
   );
   assert.equal(deleted.kind, "Deleted");
-  t.diagnostic(`delete wrote ${world.tenantRowsWritten() - before} rows`);
+  assert.equal(world.tenantRowsWritten() - before, 53, "delete");
 });
