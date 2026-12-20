@@ -844,6 +844,15 @@ export abstract class TenantTriggers extends TenantWebhooks {
       .where(eq(triggers.triggerId, triggerId))
       .run();
     if (metadataOnly) return;
+    if (previous.kind === "GitHub" && source.kind === "GitHub") {
+      db.insert(tenantSchema.triggerGithubEvents)
+        .values({ triggerId, event: source.event })
+        .onConflictDoUpdate({ target: tenantSchema.triggerGithubEvents.triggerId, set: { event: source.event } })
+        .run();
+      db.delete(tenantSchema.triggerConditions).where(eq(tenantSchema.triggerConditions.triggerId, triggerId)).run();
+      this.writeConditions(triggerId, source.conditions);
+      return;
+    }
     const keptPaused =
       preservePause && previous.kind === "Schedule" && previous.state.kind === "Paused" && source.kind === "Schedule";
     if (previous.kind === "Schedule") this.clearScheduleRows(triggerId, previous, keptPaused);
