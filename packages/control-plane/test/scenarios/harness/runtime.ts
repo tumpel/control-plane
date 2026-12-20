@@ -582,6 +582,7 @@ export class Namespace<T extends object> {
   private readonly runtime: Runtime;
   private readonly create: (ctx: DurableObjectState) => T;
   private readonly holds = new Map<string, { gate: Promise<void>; arrived: () => void }>();
+  private readonly seeded = new Map<string, Storage>();
 
   constructor(runtime: Runtime, create: (ctx: DurableObjectState) => T) {
     this.runtime = runtime;
@@ -653,8 +654,14 @@ export class Namespace<T extends object> {
     this.born(name, this.instance(name).ctx);
   }
 
+  seed(name: string, storage: Storage): void {
+    if (this.instances.has(name))
+      throw new Error(`the Durable Object ${name} already runs, so it cannot take seeded storage`);
+    this.seeded.set(name, storage);
+  }
+
   instance(name: string): { object: T; ctx: DurableObjectState } {
-    return this.instances.get(name) ?? this.born(name, new DurableObjectState(name));
+    return this.instances.get(name) ?? this.born(name, new DurableObjectState(name, this.seeded.get(name)));
   }
 
   private born(name: string, ctx: DurableObjectState): { object: T; ctx: DurableObjectState } {
@@ -712,16 +719,23 @@ export class Runtime {
   }
 }
 
-export const migratedDatabase = (directory: URL, before?: string): DatabaseSync => {
-  const db = new DatabaseSync(":memory:", { enableForeignKeyConstraints: false });
-  for (const name of readdirSync(directory)
-    .filter((file) => file.endsWith(".sql") && (before === undefined || file < before))
-    .sort()) {
-    db.exec(readFileSync(new URL(name, directory), "utf8"));
-  }
+const migrations = (directory: URL, from: string, before: string | undefined): string[] =>
+  readdirSync(directory)
+    .filter((file) => file.endsWith(".sql") && file >= from && (before === undefined || file < before))
+    .sort();
+
+const migrate = (db: DatabaseSync, directory: URL, from: string, before: string | undefined): DatabaseSync => {
+  db.exec("PRAGMA foreign_keys = OFF");
+  for (const name of migrations(directory, from, before)) db.exec(readFileSync(new URL(name, directory), "utf8"));
   db.exec("PRAGMA foreign_keys = ON");
   return db;
 };
+
+export const migratedDatabase = (directory: URL, before?: string): DatabaseSync =>
+  migrate(new DatabaseSync(":memory:", { enableForeignKeyConstraints: false }), directory, "", before);
+
+export const migrateForward = (db: DatabaseSync, directory: URL, from: string): DatabaseSync =>
+  migrate(db, directory, from, undefined);
 
 type D1Meta = { changes: number; rows_written: number };
 

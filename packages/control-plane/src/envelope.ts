@@ -86,8 +86,11 @@ export const generateDataKey = (): Promise<CryptoKey> =>
     "decrypt",
   ]);
 
-export const wrapDataKey = async (keyEncryptionKey: CryptoKey, dataKey: CryptoKey): Promise<string> => {
-  const iv = freshIv();
+export const wrapDataKey = async (
+  keyEncryptionKey: CryptoKey,
+  dataKey: CryptoKey,
+  iv: Uint8Array<ArrayBuffer> = freshIv(),
+): Promise<string> => {
   return joined(iv, await crypto.subtle.wrapKey("raw", dataKey, keyEncryptionKey, { name: "AES-GCM", iv }));
 };
 
@@ -109,8 +112,12 @@ export const unwrapDataKey = (keyEncryptionKey: CryptoKey, wrapped: string): Pro
     });
 };
 
-export const seal = async (dataKey: CryptoKey, plaintext: string, context: string): Promise<string> => {
-  const iv = freshIv();
+export const seal = async (
+  dataKey: CryptoKey,
+  plaintext: string,
+  context: string,
+  iv: Uint8Array<ArrayBuffer> = freshIv(),
+): Promise<string> => {
   const body = await crypto.subtle.encrypt(
     { name: "AES-GCM", iv, additionalData: encoder.encode(context) },
     dataKey,

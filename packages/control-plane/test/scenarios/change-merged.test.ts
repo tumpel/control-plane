@@ -9,6 +9,7 @@ import {
   StartedSessionFromIssueSchema,
 } from "@tumpel/schemas";
 import { newId } from "../../src/id.ts";
+import { ANALYTICS_VARS, answersAnalytics } from "./harness/analytics.ts";
 import { INSTALLATION_ID, installApp } from "./harness/github.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 
@@ -69,7 +70,7 @@ const pullRequest = (
 };
 
 const opened = async (t: TestContext) => {
-  const world = await World.open({ vars: { METRICS_ACCOUNT_ID: "scenario", METRICS_READ_TOKEN: "scenario" } });
+  const world = await World.open({ vars: ANALYTICS_VARS });
   t.after(() => world.close());
   await installApp(world.db, TENANT_ID, "acme");
   await world.hostOnline("host-1");
@@ -140,7 +141,6 @@ test("a merged pull request from a session's branch lists one ChangeMerged event
 
   const { blobs, doubles } = point;
   assert.ok(blobs !== undefined && doubles !== undefined);
-  const outbound = globalThis.fetch.bind(globalThis);
   const from = new Date(Date.now() - 7 * day).toISOString().replace("Z", "+00:00");
   const to = new Date(Date.now() + day).toISOString().replace("Z", "+00:00");
   const firstBucket = Math.floor(Date.parse(from) / day) * day;
@@ -149,25 +149,18 @@ test("a merged pull request from a session's branch lists one ChangeMerged event
   const bucket = Math.floor((at - firstBucket) / day);
   const personaSlot = blobs.slice(4).find((slot) => slot.startsWith("personaId="));
   assert.ok(personaSlot);
-  t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit) => {
-    const url = input instanceof Request ? input.url : String(input);
-    if (!url.includes("api.cloudflare.com/client/v4/accounts/") || !url.includes("analytics_engine/sql")) {
-      return outbound(input, init);
-    }
-    const row = {
+  answersAnalytics(t, () => [
+    {
       bucket,
       g0: personaSlot,
       side: doubles[2],
       bin: doubles[3],
-      weight: 1,
+      weight: "1",
       total: doubles[0],
       low: doubles[0],
       high: doubles[0],
-    };
-    return Promise.resolve(
-      new Response(JSON.stringify({ data: [row] }), { status: 200, headers: { "content-type": "application/json" } }),
-    );
-  });
+    },
+  ]);
   const queried = await world.fetch(
     world.owner,
     "GET",

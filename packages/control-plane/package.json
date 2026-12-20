@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "wrangler dev",
     "migrate:local": "wrangler d1 migrations apply DB --local",
+    "seed:dev": "node test/scenarios/harness/seed-dev.ts",
     "typecheck": "tsc --noEmit && tsc --noEmit -p test",
     "test": "node --single-threaded --test --test-timeout=180000 test/*.test.ts test/scenarios/*.test.ts"
   },

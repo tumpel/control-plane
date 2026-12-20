@@ -33,6 +33,7 @@ type BoxRetention = z.infer<typeof BoxRetentionSchema>;
 
 import { ACCESS_AUDIENCE, AccessStub } from "./access.ts";
 import { PROVIDER_CERT, providerLookup } from "./connector-provider.ts";
+import { DATASETS, type Dataset, generate, type Known } from "./dataset.ts";
 import { GitHubStub, installApp } from "./github.ts";
 import { PUSH_CERT } from "./push.ts";
 import {
@@ -111,6 +112,7 @@ type Turn = z.infer<typeof TurnSchema>;
 export type TenantUsage = z.infer<typeof TenantUsageSchema>;
 
 const START = Date.parse("2026-11-21T11:00:00Z");
+const SECRETS_KEK = Buffer.alloc(32, 7).toString("base64");
 export const TENANT_ID = "tenant-scenario";
 export const PRINCIPAL_ID = "principal-scenario";
 
@@ -213,7 +215,7 @@ type TenantSteps = {
 export class World {
   readonly store = new R2Bucket();
   readonly releases = new R2Bucket();
-  readonly db = new D1Database(migratedDatabase(MIGRATIONS));
+  readonly db: D1Database;
   private readonly hosts = new Map<string, Supervisor>();
   private readonly dispatcher = new Agent({
     connect: { ca: [...rootCertificates, PUSH_CERT, PROVIDER_CERT], lookup: providerLookup },
@@ -242,11 +244,15 @@ export class World {
   readonly limits: ScenarioLimits;
   readonly tier: Tier;
   owner!: Member;
+  private readonly dataset: Dataset | null;
 
-  private constructor(runtime: Runtime, limits: ScenarioLimits, tier: Tier) {
+  private constructor(runtime: Runtime, limits: ScenarioLimits, tier: Tier, dataset: Dataset | null = null) {
     this.runtime = runtime;
     this.limits = limits;
     this.tier = tier;
+    this.dataset = dataset;
+    this.db = new D1Database(dataset?.db ?? migratedDatabase(MIGRATIONS));
+    this.dataPoints.push(...(dataset?.points ?? []));
     setGlobalDispatcher(this.dispatcher);
     setLegacyGlobalDispatcher(this.dispatcher);
   }
@@ -263,6 +269,38 @@ export class World {
         throw error;
       });
     return world;
+  }
+
+  static async seeded(
+    seed: number = DATASETS.ci.seed,
+    options: Partial<WorldOptions> & { limits?: ScenarioLimits } = {},
+  ): Promise<World> {
+    const { limits, ...rest } = options;
+    const runtime = new Runtime(START);
+    const dataset = await generate({
+      profile: { ...DATASETS.ci, seed },
+      now: START,
+      tenantId: TENANT_ID,
+      principalId: PRINCIPAL_ID,
+      secretsKek: SECRETS_KEK,
+    }).catch((error: unknown) => {
+      runtime.close();
+      throw error;
+    });
+    const world = new World(runtime, limits ?? LIMITS, "Configured", dataset);
+    for (const [key, body] of dataset.objects) await world.store.put(key, body);
+    await world
+      .boot({ webhookSenders: "Running", vapidKey: "Valid", vars: {}, ...rest })
+      .catch(async (error: unknown) => {
+        await world.close();
+        throw error;
+      });
+    return world;
+  }
+
+  get known(): Known {
+    if (this.dataset === null) throw new Error("this world opened empty; open it with World.seeded to read seeded ids");
+    return this.dataset.known;
   }
 
   get settings(): Settings {
@@ -305,7 +343,7 @@ export class World {
       METRICS_DATASET: "tumpel_metrics_scenario",
       OPENROUTER_ORIGIN: "https://openrouter.scenario.test",
       TUMPEL_SETTINGS: SETTINGS,
-      SECRETS_KEK: Buffer.alloc(32, 7).toString("base64"),
+      SECRETS_KEK,
       R2_BUCKET_NAME: "store",
       R2_ACCESS_KEY_ID: "scenario",
       R2_SECRET_ACCESS_KEY: "scenario",
@@ -332,12 +370,23 @@ export class World {
     };
     this.tenants = this.runtime.namespace(Tenant, () => env);
     this.hostChannels = env.HOST as Namespace<HostChannel>;
+    if (this.dataset !== null) {
+      this.tenants.seed(TENANT_ID, this.dataset.tenant);
+      for (const [hostId, storage] of this.dataset.hosts) this.hostChannels.seed(hostId, storage);
+      (env.TENANT_METRICS as Namespace<object>).seed(TENANT_ID, this.dataset.metrics);
+      for (const [name, storage] of this.dataset.senders) (env.WEBHOOKS as Namespace<object>).seed(name, storage);
+    }
     env.TENANT = this.tenants;
     this.env = env;
     this.server = await ScenarioServer.listen((incoming) => this.worker.fetch(incoming, this.env));
     this.origin = this.server.origin;
     this.api = this.tenantApi(env.TENANT, TENANT_ID);
     await this.releases.put("current.json", JSON.stringify(CLAUDE_CODE_AMD64_RELEASE));
+    if (this.dataset !== null) {
+      this.owner = { tenantId: TENANT_ID, token: this.dataset.known.ownerToken };
+      await this.call("open", { tenantId: TENANT_ID, now: Date.now() });
+      return;
+    }
     this.owner = await this.member(TENANT_ID, PRINCIPAL_ID, this.tier);
     await this.call("open", { tenantId: TENANT_ID, now: Date.now() });
     await this.holdsAgentCredentials();
@@ -723,11 +772,12 @@ export class World {
     return persona.personaId;
   }
 
-  async holdsAgentCredentials(): Promise<void> {
+  async holdsAgentCredentials(secretSetId?: string): Promise<void> {
     const personas = z
       .object({ personas: z.array(z.object({ secretSetId: z.string() })) })
       .parse(await this.call("listPersonas", { tenantId: TENANT_ID }));
-    const [persona] = personas.personas;
+    const [first] = personas.personas;
+    const persona = secretSetId === undefined ? first : { secretSetId };
     if (persona === undefined) throw new Error("the tenant opened without a default persona");
     const members = [
       { kind: "ApiKey", name: "ANTHROPIC_API_KEY", provider: "Anthropic", value: "sk-ant-scenario" },
