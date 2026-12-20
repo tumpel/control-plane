@@ -128,9 +128,7 @@ export const pruneReleases = async (bucket: PrunedBucket, current: ReleaseManife
     if (!historical.ok) throw new Error(`${key}: ${historical.detail}`);
     releases.push(historical.manifest);
   }
-  const released = lists.find(({ key }) => key === `${LAYER_LIST_PREFIX}${current.commit}.json`);
-  for (const { key, uploaded } of lists) {
-    if (released !== undefined && uploaded < released.uploaded) continue;
+  for (const { key } of lists) {
     const { harnessLayers } = CommitLayersSchema.parse(JSON.parse(await textOf(bucket, key)));
     releases.push({ images: [], bases: [], harnessLayers });
   }
