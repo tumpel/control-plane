@@ -51,7 +51,6 @@ const DELIVERY_FAILURE_LIMIT = 3;
 const CARRIER = "COALESCE((SELECT f.head_turn_id FROM turn_folds AS f WHERE f.turn_id = st.turn_id), st.turn_id)";
 type SavedBatch = { kind: "Saved"; prompt: string; lastEventId: number; failedTurnId: string | null };
 const FAILURE_CATEGORIES = {
-  CrewFailing: { column: "crew_failures_in_a_row", limit: 10 },
   StartsRefused: { column: "start_refusals_in_a_row", limit: 10 },
 } as const;
 
@@ -803,13 +802,6 @@ export abstract class TenantSubscriptions extends TenantSessions {
         iso(now),
       );
     }
-    if (reason.kind === "CrewFailing") {
-      sql.exec(
-        "INSERT INTO subscription_crew_failing_pauses (subscription_id, paused_at) VALUES (?, ?)",
-        row.subscription_id,
-        iso(now),
-      );
-    }
     if (reason.kind === "StartsRefused") {
       sql.exec(
         "INSERT INTO subscription_starts_refused_pauses (subscription_id, paused_at) VALUES (?, ?)",
@@ -986,15 +978,12 @@ export abstract class TenantSubscriptions extends TenantSessions {
           subscriptionId,
         );
       }
-      if (event.event === "TurnFailed" && event.reason === "CreditExhausted") {
-        this.pauseCreditExhausted(subscriptionId, event.turnId, now);
-        continue;
-      }
-      if (
-        ((event.event === "TurnFailed" && !capacityFailure(event.reason)) || event.event === "SessionFailed") &&
-        this.countFailure(subscriptionId, "CrewFailing", now)
-      ) {
-        continue;
+      if ((event.event === "TurnFailed" && !capacityFailure(event.reason)) || event.event === "SessionFailed") {
+        sql.exec(
+          "UPDATE subscriptions SET crew_failures_in_a_row = crew_failures_in_a_row + 1, updated_at = ? WHERE subscription_id = ?",
+          now,
+          subscriptionId,
+        );
       }
       if (crew.listed === 1) this.deliverIfDue(subscriptionId, now);
     }
