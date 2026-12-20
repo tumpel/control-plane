@@ -2708,7 +2708,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .where(
         and(
           eq(turns.hostId, hostId),
-          inArray(turns.state, IN_FLIGHT),
+          query`${turns.state} IN ('Offered', 'Running')`,
           not(inJsonList(turns.turnId, heldTurnIds)),
           notInArray(turns.turnId, db.select({ turnId: snapshotRequests.turnId }).from(snapshotRequests)),
         ),
