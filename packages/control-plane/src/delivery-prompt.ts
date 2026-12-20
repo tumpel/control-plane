@@ -1,6 +1,7 @@
-import { StartRefusalCodeSchema, TenantEventSchema } from "@tumpel/schemas";
+import { StartRefusalCodeSchema, TenantEventSchema, TurnFailureReasonSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { storedEvent } from "./bounded-detail.ts";
+import { FAILURE_ROUTES, type FailureRoute, routedEvent, type TurnFailureReason } from "./turn-failures.ts";
 
 export const DELIVERY_BATCH = 100;
 export const DELIVERY_PROMPT_LIMIT = 100000;
@@ -10,7 +11,8 @@ export type DeliveryEvent = { event_id: number; payload: string; created_at: num
 
 type TenantEvent = z.infer<typeof TenantEventSchema>;
 type StartRefusalCode = z.infer<typeof StartRefusalCodeSchema>;
-type EventReference = { sessionId: string } | { code: StartRefusalCode } | Record<string, never>;
+type FailureReference = { sessionId: string; reason: TurnFailureReason } & FailureRoute;
+type EventReference = FailureReference | { sessionId: string } | { code: StartRefusalCode } | Record<string, never>;
 
 export type DeliveryBatch =
   | { kind: "Batch"; prompt: string; lastEventId: number }
@@ -28,20 +30,37 @@ const longestCode = StartRefusalCodeSchema.options.reduce((longest, code) =>
   code.length > longest.length ? code : longest,
 );
 
+const failureReference = (sessionId: string, reason: TurnFailureReason): FailureReference => ({
+  sessionId,
+  reason,
+  ...FAILURE_ROUTES[reason],
+});
+
+const widest = (references: string[]): string =>
+  references.reduce((widest, reference) => (reference.length > widest.length ? reference : widest), "");
+
 export const widestReference = (events: string[]): string =>
-  [...events, "TriggerStartRefused"]
-    .map((event) =>
-      eventReference(
-        Number.MAX_SAFE_INTEGER,
-        event,
-        event === "StartRefused"
-          ? { code: longestCode }
-          : event === "CapacityAvailable" || event === "TriggerStartRefused"
-            ? {}
-            : { sessionId: "x".repeat(SESSION_ID_MAX) },
-      ),
-    )
-    .reduce((widest, reference) => (reference.length > widest.length ? reference : widest), "");
+  widest(
+    [...events, "TriggerStartRefused"].flatMap((event) =>
+      event === "TurnFailed"
+        ? TurnFailureReasonSchema.options.map((reason) =>
+            eventReference(Number.MAX_SAFE_INTEGER, event, failureReference("x".repeat(SESSION_ID_MAX), reason)),
+          )
+        : [
+            eventReference(
+              Number.MAX_SAFE_INTEGER,
+              event,
+              event === "StartRefused"
+                ? { code: longestCode }
+                : event === "CapacityAvailable" || event === "TriggerStartRefused"
+                  ? {}
+                  : { sessionId: "x".repeat(SESSION_ID_MAX) },
+            ),
+          ],
+    ),
+  );
+
+const eventLine = (event: TenantEvent): string => JSON.stringify(routedEvent(event));
 
 export const subscriptionPrompt = (plan: string, goal: string): string =>
   `${plan}\n\nSubscription goal: ${goal}\nCall tumpel_subscription_complete when the goal holds. End this event turn after dispatching or handling the event; crew work continues in later event turns.`;
@@ -73,13 +92,17 @@ export const deliveryPrompt = (plan: string, tenantId: string, events: DeliveryE
           ? event.event
           : event.eventId;
     prefix.delete(key);
-    prefix.set(key, JSON.stringify(event));
+    prefix.set(key, eventLine(event));
     const prompt = `${plan}\n\n${[...prefix.values()].join("\n")}`;
     if (prompt.length <= DELIVERY_PROMPT_LIMIT) batch = { kind: "Batch", prompt, lastEventId: event.eventId };
   }
   if (batch !== null) return batch;
   const [first] = parsed;
   if (first === undefined) return null;
+  if (first.event === "TurnFailed") {
+    const routed = `${plan}\n\n${eventReference(first.eventId, first.event, failureReference(first.sessionId, first.reason))}`;
+    if (routed.length <= DELIVERY_PROMPT_LIMIT) return { kind: "Batch", prompt: routed, lastEventId: first.eventId };
+  }
   const context: EventReference =
     first.event === "StartRefused"
       ? { code: first.refusal.code }

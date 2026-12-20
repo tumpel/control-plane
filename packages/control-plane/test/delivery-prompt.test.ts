@@ -9,13 +9,13 @@ const idle = (eventId: number) => ({
   created_at: 1_000,
 });
 
-const failed = (eventId: number, detail: string) => ({
+const failed = (eventId: number, detail: string, reason = "HarnessReportedError") => ({
   event_id: eventId,
   payload: JSON.stringify({
     event: "TurnFailed",
     sessionId: "crew-1",
     turnId: "turn-1",
-    reason: "HarnessReportedError",
+    reason,
     detail,
   }),
   created_at: 1_000,
@@ -33,6 +33,25 @@ test("a delivery prompt holds the plan, then one JSON line per event in order", 
     ].join("\n"),
     lastEventId: 7,
   });
+});
+
+test("a delivery prompt gives each failed turn the class and direction of its reason", () => {
+  const batch = deliveryPrompt("Plan.", "t1", [
+    failed(5, "quota", "PlanLimitReached"),
+    failed(6, "oom", "HarnessOutOfMemory"),
+  ]);
+  assert.ok(batch?.kind === "Batch");
+  const [quota, oom] = batch.prompt
+    .split("\n")
+    .slice(2)
+    .map((line) => JSON.parse(line));
+  assert.equal(quota.class, "QuotaWithReset");
+  assert.equal(
+    quota.direction,
+    "The provider quota is spent until it resets. Read the turn with tumpel_turn_failure: with resendAt, Tumpel sends it again then, so end your turn; without resendAt, no resend is pending, so move the work to another listed model or send it again after the reset.",
+  );
+  assert.equal(oom.class, "RuntimeInstability");
+  assert.match(oom.direction, /boxMemoryMib/);
 });
 
 test("a delivery prompt drops the latest events until the message fits 100,000 characters", () => {
@@ -56,12 +75,32 @@ test("a delivery prompt delivers by reference an event too long to fit on its ow
       eventId: 41,
       event: "TurnFailed",
       sessionId: "crew-1",
+      reason: "HarnessReportedError",
+      class: "HarnessError",
+      direction:
+        "The harness reported an error. Read the detail; if the provider or model is failing, move the crew member to another listed model or provider.",
       tooLongToInline:
         "read it in full with GET /v1/events?afterEventId=40&event=TurnFailed&sessionId=crew-1 (tumpel_events_list); it is the first event of the page",
     })}`,
     lastEventId: 41,
   });
   assert.ok(batch.prompt.length <= DELIVERY_PROMPT_LIMIT);
+});
+
+test("a delivery prompt still delivers a failed turn by reference after a plan sized to the reference without its route", () => {
+  const reference = JSON.stringify({
+    eventId: 41,
+    event: "TurnFailed",
+    sessionId: "crew-1",
+    tooLongToInline:
+      "read it in full with GET /v1/events?afterEventId=40&event=TurnFailed&sessionId=crew-1 (tumpel_events_list); it is the first event of the page",
+  });
+  const plan = "p".repeat(DELIVERY_PROMPT_LIMIT - reference.length - 2);
+  assert.deepEqual(deliveryPrompt(plan, "t1", [failed(41, "x".repeat(100000))]), {
+    kind: "Batch",
+    prompt: `${plan}\n\n${reference}`,
+    lastEventId: 41,
+  });
 });
 
 const refusal = (eventId: number, code: string, detail = "") => ({

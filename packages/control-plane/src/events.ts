@@ -7,6 +7,7 @@ import { issues, json, problem } from "./http.ts";
 import type { Caller } from "./identity.ts";
 import type { Env } from "./index.ts";
 import { TenantSkew, tenantApi } from "./tenant-api.ts";
+import { routedEvent } from "./turn-failures.ts";
 
 export const EVENTS_PATH = "/v1/events";
 const BEARER_SUBPROTOCOL = "tumpel.bearer";
@@ -45,7 +46,7 @@ const openChannel = (env: Env, subscription: Subscription): Promise<Response> =>
 export const listEvents = async (env: Env, caller: Caller, query: EventQuery): Promise<Response> => {
   const first = await read(env, caller, query, query.afterEventId ?? null);
   if (first.kind === "Expired") return first.response;
-  return json(first.page);
+  return json({ ...first.page, events: first.page.events.map(routedEvent) });
 };
 
 const followInEventChannel = async (env: Env, caller: Caller, query: EventQuery): Promise<Response> => {
