@@ -423,8 +423,8 @@ test("Connectors_clearCredential clears the token of a seeded static connector w
   const cleared = ConnectorSchema.parse(
     await send(world, "DELETE", `${path}/credential?updatedAt=${connected.updatedAt}`),
   );
-  assert.equal(cleared.status.state, "NotConnected");
-  assert.equal(ConnectorSchema.parse(await send(world, "GET", path)).status.state, "NotConnected");
+  assert.equal(cleared.status.state, "Disconnected");
+  assert.equal(ConnectorSchema.parse(await send(world, "GET", path)).status.state, "Disconnected");
 });
 
 test("Connectors_delete removes a seeded connector nothing uses", async (t) => {
@@ -492,30 +492,34 @@ test("Turns_steer steers a running turn on the seeded world", async (t) => {
   );
 });
 
-test("Turns_cancel cancels an offered turn on the seeded world", async (t) => {
-  const { world, started } = await live(t);
-  const path = `/v1/turns/${started.turn.turnId}`;
-  assert.equal(TurnSchema.parse(await send(world, "POST", `${path}/cancel`)).state, "Failed");
-  const read = TurnSchema.parse(await send(world, "GET", path));
+test("Turns_cancel cancels a turn waiting behind the running one on the seeded world", async (t) => {
+  const { world, host, started } = await live(t);
+  await host.claims(host.takeOffer());
+  const path = `/v1/sessions/${started.session.sessionId}`;
+  const waiting = TurnSchema.parse(await send(world, "POST", `${path}/turns`, { prompt: "then this" }));
+  const cancelled = TurnSchema.parse(await send(world, "POST", `/v1/turns/${waiting.turnId}/cancel`));
+  assert.equal(cancelled.state, "Failed");
+  const read = TurnSchema.parse(await send(world, "GET", `/v1/turns/${waiting.turnId}`));
   assert.equal(read.state === "Failed" && read.reason, "Cancelled");
 });
 
-test("Turns_send sends the next turn of a seeded-world session", async (t) => {
-  const { world, started } = await live(t);
+test("Turns_send queues the next turn of a seeded-world session behind the running one", async (t) => {
+  const { world, host, started } = await live(t);
+  await host.claims(host.takeOffer());
   const path = `/v1/sessions/${started.session.sessionId}`;
-  await send(world, "POST", `/v1/turns/${started.turn.turnId}/cancel`);
   const sent = TurnSchema.parse(await send(world, "POST", `${path}/turns`, { prompt: "try again" }));
   const turns = TurnSchema.array().parse(await send(world, "GET", `${path}/turns`));
   assert.ok(turns.some(({ turnId, prompt }) => turnId === sent.turnId && prompt === "try again"));
 });
 
-test("Sessions_stop stops an idle seeded-world session", async (t) => {
-  const { world, started } = await live(t);
+test("Sessions_stop stops a running seeded-world session and cancels its turn", async (t) => {
+  const { world, host, started } = await live(t);
+  await host.claims(host.takeOffer());
   const path = `/v1/sessions/${started.session.sessionId}`;
-  await send(world, "POST", `/v1/turns/${started.turn.turnId}/cancel`);
-  const stopped = SessionSchema.parse(await send(world, "POST", `${path}/stop`));
+  const stopped = SessionSchema.parse(await send(world, "POST", `${path}/stop?cancelTurn=true`));
   assert.ok(["Stopping", "Stopped"].includes(stopped.state), stopped.state);
   assert.equal(SessionSchema.parse(await send(world, "GET", path)).state, stopped.state);
+  assert.equal(TurnSchema.parse(await send(world, "GET", `/v1/turns/${started.turn.turnId}`)).state, "Failed");
 });
 
 test("Subscriptions_create subscribes a seeded-world session to its crew's events", async (t) => {
