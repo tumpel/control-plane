@@ -79,7 +79,7 @@ test("GitHub install, uninstall and trigger route upserts preserve central rows 
 
   const [persona] = PersonaMetadataListSchema.parse(
     await (await world.fetch(world.owner, "GET", "/v2/personas")).json(),
-  );
+  ).items;
   assert.ok(persona);
   const created = await world.fetch(
     world.owner,

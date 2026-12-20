@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { SessionPageSchema } from "@tumpel/channel-schemas";
-import { PersonaSchema, StartedSessionSchema } from "@tumpel/schemas";
+import { PersonaSchema, SessionPageSchema, StartedSessionSchema } from "@tumpel/schemas";
 import { World } from "./harness/world.ts";
 import { tool } from "./trigger-fixtures.ts";
 

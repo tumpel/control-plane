@@ -1,10 +1,11 @@
 import { CrewSchema } from "@tumpel/schemas";
-import { and, asc, eq, or } from "drizzle-orm";
+import { and, asc, eq, inArray, or } from "drizzle-orm";
 import type { z } from "zod";
 import type { ConfigCrew } from "./configs.ts";
 import { durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { newId } from "./id.ts";
+import { keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import { TenantRecallWebhooks } from "./recall-webhooks.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { uniquely } from "./unique-write.ts";
@@ -30,30 +31,73 @@ const toCrew = (row: CrewRow, members: CrewMemberRow[], arbiterId: string | null
   });
 
 export abstract class TenantCrews extends TenantRecallWebhooks {
-  protected listCrews(tenantId: string): Crew[] {
-    const db = durableDb(this.ctx.storage, tenantSchema);
-    const members = db
-      .select({ member: crewMembers })
-      .from(crewMembers)
-      .innerJoin(crews, eq(crews.crewId, crewMembers.crewId))
-      .where(eq(crews.tenantId, tenantId))
-      .orderBy(asc(crewMembers.position))
-      .all()
-      .map(({ member }) => member);
-    return db
+  protected allCrews(tenantId: string): Crew[] {
+    return this.crewsOf(
+      durableDb(this.ctx.storage, tenantSchema)
+        .select({ crew: crews, arbiterId: crewArbiters.arbiterId })
+        .from(crews)
+        .leftJoin(crewArbiters, eq(crewArbiters.crewId, crews.crewId))
+        .where(eq(crews.tenantId, tenantId))
+        .orderBy(asc(crews.createdAt), asc(crews.crewId))
+        .all(),
+    );
+  }
+
+  protected listCrews({
+    tenantId,
+    search,
+    order = "CreatedDescending",
+    limit = PAGE_LIMIT,
+    after,
+    foremanPersonaId,
+  }: TenantInput<"listCrews">): TenantResult<"listCrews"> {
+    const field = orderedBy(order, NAMED_ORDER);
+    const page = keyset(order, crews[field], crews.crewId, after);
+    const rows = durableDb(this.ctx.storage, tenantSchema)
       .select({ crew: crews, arbiterId: crewArbiters.arbiterId })
       .from(crews)
       .leftJoin(crewArbiters, eq(crewArbiters.crewId, crews.crewId))
-      .where(eq(crews.tenantId, tenantId))
-      .orderBy(asc(crews.createdAt), asc(crews.crewId))
-      .all()
-      .map(({ crew, arbiterId }) =>
-        toCrew(
-          crew,
-          members.filter(({ crewId }) => crewId === crew.crewId),
-          arbiterId,
+      .where(
+        and(
+          eq(crews.tenantId, tenantId),
+          searched(search, crews.name),
+          foremanPersonaId === undefined ? undefined : eq(crews.foremanPersonaId, foremanPersonaId),
+          page.where,
         ),
-      );
+      )
+      .orderBy(...page.orderBy)
+      .limit(limit + 1)
+      .all();
+    const kept = this.crewsOf(rows.slice(0, limit));
+    const { nextCursor } = pageOf(
+      rows,
+      limit,
+      order,
+      ({ crew }) => ({ id: crew.crewId, key: crew[field] }),
+      () => null,
+    );
+    return { crews: kept, nextCursor };
+  }
+
+  private crewsOf(rows: { crew: CrewRow; arbiterId: string | null }[]): Crew[] {
+    const members = durableDb(this.ctx.storage, tenantSchema)
+      .select()
+      .from(crewMembers)
+      .where(
+        inArray(
+          crewMembers.crewId,
+          rows.map(({ crew }) => crew.crewId),
+        ),
+      )
+      .orderBy(asc(crewMembers.position))
+      .all();
+    return rows.map(({ crew, arbiterId }) =>
+      toCrew(
+        crew,
+        members.filter(({ crewId }) => crewId === crew.crewId),
+        arbiterId,
+      ),
+    );
   }
 
   protected getCrew(tenantId: string, crewId: string): Crew | null {

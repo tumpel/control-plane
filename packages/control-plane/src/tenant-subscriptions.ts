@@ -8,6 +8,7 @@ import {
   type SubscriptionFilterSchema,
   type SubscriptionPauseReasonSchema,
   SubscriptionSchema,
+  SubscriptionSummarySchema,
 } from "@tumpel/schemas";
 import {
   and,
@@ -35,8 +36,10 @@ import { boundValue, inJsonList } from "./db/values.ts";
 import { DELIVERY_BATCH, type DeliveryBatch, deliveryPrompt, subscriptionPrompt } from "./delivery-prompt.ts";
 import type { HostRecord } from "./hosts";
 import { newId } from "./id.ts";
+import { keyset, orderedBy, PAGE_LIMIT, pageOf, searched, TIMESTAMP_ORDER } from "./paging.ts";
 import { carries, placeOn, pressureOn } from "./placement.ts";
 import { epochMillis } from "./tenant-alarm.ts";
+import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { endOfLog, type NewTenantEvent, oldestKept } from "./tenant-events.ts";
 import {
   type FragmentPrompt,
@@ -181,6 +184,7 @@ const subscriptionStates = (db: SubscriptionDb) => {
 const selectSubscriptions = (
   db: SubscriptionDb,
   filter: Partial<SubscriptionFilter> & { subscriptionId?: string; open?: boolean },
+  listing: SQL | undefined = undefined,
 ) => {
   const { paused, states } = subscriptionStates(db);
   const eventList = db
@@ -212,6 +216,7 @@ const selectSubscriptions = (
         filter.sessionId == null ? undefined : eq(subscriptions.sessionId, filter.sessionId),
         filter.state == null ? undefined : eq(states.state, filter.state),
         filter.open ? ne(states.state, "Ended") : undefined,
+        listing,
       ),
     );
 };
@@ -373,11 +378,35 @@ export abstract class TenantSubscriptions extends TenantSessions {
     return row === null ? null : toSubscription(tenantId, row);
   }
 
-  protected listSubscriptions(tenantId: string, filter: SubscriptionFilter): Subscription[] {
-    return selectSubscriptions(durableDb(this.ctx.storage, tenantSchema), filter)
-      .orderBy(subscriptions.createdAt, subscriptions.subscriptionId)
-      .all()
-      .map((row) => toSubscription(tenantId, row));
+  protected listSubscriptions({
+    tenantId,
+    filter,
+    search,
+    order = "CreatedDescending",
+    limit = PAGE_LIMIT,
+    after,
+  }: TenantInput<"listSubscriptions">): TenantResult<"listSubscriptions"> {
+    const field = orderedBy(order, TIMESTAMP_ORDER);
+    const page = keyset(order, subscriptions[field], subscriptions.subscriptionId, after);
+    const rows = selectSubscriptions(
+      durableDb(this.ctx.storage, tenantSchema),
+      filter,
+      and(searched(search, subscriptions.prompt), page.where),
+    )
+      .orderBy(...page.orderBy)
+      .limit(limit + 1)
+      .all();
+    const { items, nextCursor } = pageOf(
+      rows,
+      limit,
+      order,
+      (row) => ({ id: row.subscriptionId, key: row[field] }),
+      (row) => {
+        const { prompt: _prompt, goal: _goal, ...summary } = toSubscription(tenantId, row);
+        return SubscriptionSummarySchema.parse(summary);
+      },
+    );
+    return { subscriptions: items, nextCursor };
   }
 
   protected createSubscription(tenantId: string, create: SubscriptionCreate, now: number): Created {

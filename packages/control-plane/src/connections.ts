@@ -1,5 +1,7 @@
 import {
   ConnectedConnectionSchema,
+  ConnectionListQuerySchema,
+  ConnectionPageSchema,
   type ConnectionSummarySchema,
   NotConfiguredConnectionSchema,
   NotConnectedConnectionSchema,
@@ -9,6 +11,7 @@ import { installationsOf, storedApp } from "./github-store.ts";
 import { json } from "./http";
 import type { Caller } from "./identity";
 import type { Env } from "./index";
+import { listedPage, listQuery, pagedQuery, textMatches } from "./paging.ts";
 import { tenantApi } from "./tenant-api.ts";
 
 export type ConnectionSummary = z.infer<typeof ConnectionSummarySchema>;
@@ -43,5 +46,14 @@ export const handleConnections = async (
   if (url.pathname !== CONNECTIONS_PATH || request.method !== "GET") return null;
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
-  return json(await listConnections(env, caller));
+  const query = listQuery(url, pagedQuery(ConnectionListQuerySchema, "KindAscending"), "connections.list");
+  if (!query.ok) return query.response;
+  const { search, state } = query.value;
+  const connections = (await listConnections(env, caller)).filter(
+    (connection) =>
+      (state === undefined || connection.state === state) &&
+      textMatches(search, connection.kind, "account" in connection ? connection.account : ""),
+  );
+  const page = listedPage(connections, query.value, "KindAscending", ({ kind }) => ({ id: kind, key: kind }));
+  return json(ConnectionPageSchema.parse(page));
 };

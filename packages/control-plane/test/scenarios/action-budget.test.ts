@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { type TestContext, test } from "node:test";
-import { HostFrameSchema } from "@tumpel/channel-schemas";
-import { SecretSetSchema } from "@tumpel/schemas";
+import { HostFrameSchema, SecretSetSchema } from "@tumpel/schemas";
 import type { z } from "zod";
 import { TENANT_OPERATIONS } from "../../src/tenant-api.ts";
 import { type Known, loadedTenant } from "./harness/loaded-tenant.ts";

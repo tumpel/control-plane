@@ -1,4 +1,4 @@
-import { ListSecretSetsInputSchema, SecretSetListQuerySchema, SecretSetSchema } from "@tumpel/list-schemas";
+import { ListSecretSetsInputSchema, SecretSetListQuerySchema, SecretSetSchema } from "@tumpel/schemas";
 import type { z } from "zod";
 
 type ListQuery = z.infer<typeof SecretSetListQuerySchema>;

@@ -1,6 +1,8 @@
 import {
   TriggerCreateSchema,
   type TriggerFiredInputSchema,
+  TriggerListQuerySchema,
+  TriggerPageSchema,
   TriggerPatchSchema,
   TriggerPathSchema,
   TriggerTestResultSchema,
@@ -12,6 +14,7 @@ import { json, noContent, parseBody, problem } from "./http.ts";
 import type { Caller } from "./identity.ts";
 import type { Env } from "./index.ts";
 import { ownerRequired } from "./members.ts";
+import { listQuery, pagedQuery } from "./paging.ts";
 import { startable, startTarget } from "./sessions.ts";
 import { tenantApi } from "./tenant-api.ts";
 import { scheduleIssue } from "./tenant-schedules.ts";
@@ -422,7 +425,13 @@ export const handleTriggers = async (
   if (listing && method === "POST") return create(request, env, caller);
   if (listing) {
     const { tenantId } = caller;
-    return json((await tenantApi(env.TENANT, tenantId).call("listTriggers", { tenantId })).triggers);
+    const query = listQuery(url, pagedQuery(TriggerListQuerySchema, "CreatedDescending"), "triggers.list");
+    if (!query.ok) return query.response;
+    const { triggers, nextCursor } = await tenantApi(env.TENANT, tenantId).call("listTriggers", {
+      tenantId,
+      ...query.value,
+    });
+    return json(TriggerPageSchema.parse({ items: triggers, nextCursor }));
   }
   const raw = decodeURIComponent(match?.[1] ?? "");
   const path = TriggerPathSchema.safeParse({ triggerId: raw });

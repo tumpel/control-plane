@@ -1,8 +1,15 @@
-import { PushKeySchema, PushSubscriptionCreateSchema, PushSubscriptionPathSchema } from "@tumpel/schemas";
+import {
+  PushKeySchema,
+  PushSubscriptionCreateSchema,
+  PushSubscriptionListQuerySchema,
+  PushSubscriptionPageSchema,
+  PushSubscriptionPathSchema,
+} from "@tumpel/schemas";
 import type { Authenticate } from "./github-handlers.ts";
 import { json, noContent, parseBody, problem } from "./http.ts";
 import type { Caller } from "./identity.ts";
 import type { Env } from "./index.ts";
+import { listQuery, pagedQuery } from "./paging.ts";
 import { tenantApi } from "./tenant-api.ts";
 import { importP256dh } from "./tenant-push-subscriptions.ts";
 
@@ -37,12 +44,19 @@ const pushKey = (env: Env): Response => {
   return json(PushKeySchema.parse({ applicationServerKey: env.VAPID_PUBLIC_KEY }));
 };
 
-const list = async (env: Env, caller: Caller): Promise<Response> => {
-  const { subscriptions } = await tenantApi(env.TENANT, caller.tenantId).call("listPushSubscriptions", {
+const list = async (url: URL, env: Env, caller: Caller): Promise<Response> => {
+  const query = listQuery(
+    url,
+    pagedQuery(PushSubscriptionListQuerySchema, "CreatedDescending"),
+    "pushSubscriptions.list",
+  );
+  if (!query.ok) return query.response;
+  const { subscriptions, nextCursor } = await tenantApi(env.TENANT, caller.tenantId).call("listPushSubscriptions", {
     tenantId: caller.tenantId,
     principalId: caller.principalId,
+    ...query.value,
   });
-  return json(subscriptions);
+  return json(PushSubscriptionPageSchema.parse({ items: subscriptions, nextCursor }));
 };
 
 const create = async (request: Request, env: Env, caller: Caller): Promise<Response> => {
@@ -95,5 +109,5 @@ export const handlePushSubscriptions = async (
   const refused = personRequired(caller, `pushSubscriptions.${operation}`);
   if (refused !== null) return refused;
   if (matched !== undefined) return remove(env, caller, matched);
-  return request.method === "POST" ? create(request, env, caller) : list(env, caller);
+  return request.method === "POST" ? create(request, env, caller) : list(url, env, caller);
 };

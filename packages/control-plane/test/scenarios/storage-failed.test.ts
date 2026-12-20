@@ -8,7 +8,7 @@ const DASHBOARD = "https://app.scenario.test";
 
 const withFailingPersonaFile = async (world: World): Promise<string> => {
   const defaults = await world.fetch(world.owner, "GET", "/v2/personas");
-  const [persona] = PersonaMetadataListSchema.parse(await defaults.json());
+  const [persona] = PersonaMetadataListSchema.parse(await defaults.json()).items;
   assert.ok(persona);
   const patched = await world.fetch(
     world.owner,

@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { ChannelProtocol, CloseCode } from "@tumpel/channel-schemas";
+import { ChannelProtocol, CloseCode } from "@tumpel/schemas";
 import { and, DrizzleQueryError, eq, gt, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { errorOf } from "./backoff.ts";

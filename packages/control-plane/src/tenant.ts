@@ -1,4 +1,3 @@
-import { TenantApiProtocol as ListProtocol } from "@tumpel/list-schemas";
 import {
   BoxDiskLimit,
   BoxMemoryLimit,
@@ -69,6 +68,7 @@ import {
   windowStart,
 } from "./limits.ts";
 import { meteredState } from "./metered-state.ts";
+import { keyset, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
 import type { WriteRateRefusal } from "./rate-limit.ts";
 import { dueWakes, type RateLimitWaker, retryWake, storeWake, takeWake, wakePrompt } from "./rate-limit-wake.ts";
@@ -189,6 +189,8 @@ type DueSend = {
 };
 
 type PersonaRow = typeof tenantSchema.personas.$inferSelect & { maxIdleSeconds: number | null };
+
+const PERSONA_ORDER = { Created: "createdAt", Updated: "updatedAt", Name: "name", Harness: "harness" } as const;
 
 const sameList = (left: readonly string[], right: readonly string[]): boolean =>
   left.length === right.length && left.every((each, index) => each === right[index]);
@@ -772,7 +774,7 @@ export class Tenant extends TenantArbiters {
   }
 
   private readonly operations: TenantHandlers = {
-    listArbiters: ({ tenantId }) => ({ arbiters: this.listArbiters(tenantId) }),
+    listArbiters: (input) => this.listArbiters(input),
     getArbiter: ({ tenantId, arbiterId }) => ({ arbiter: this.getArbiter(tenantId, arbiterId) }),
     createArbiter: ({ tenantId, caller, arbiter, now }) => ({
       written: this.createArbiter(tenantId, caller, arbiter, now),
@@ -783,14 +785,15 @@ export class Tenant extends TenantArbiters {
     deleteArbiter: ({ tenantId, arbiterId }) => ({ deleted: this.deleteArbiter(tenantId, arbiterId) }),
     arbiterKey: async ({ tenantId, arbiterId }) => ({ found: await this.arbiterKey(tenantId, arbiterId) }),
     recordRuling: ({ tenantId, ruling }) => ({ recorded: this.recordRuling(tenantId, ruling) }),
-    listRulings: ({ tenantId, filter }) => ({ rulings: this.listRulings(tenantId, filter) }),
+    listRulings: ({ tenantId, filter }) => this.listRulings(tenantId, filter),
     getRuling: ({ tenantId, rulingId }) => ({ found: this.getRuling(tenantId, rulingId) }),
     recordRulingOutcome: (input) => ({ recorded: this.recordRulingOutcome(input) }),
-    listPersonas: ({ tenantId }) => ({ personas: this.listPersonas(tenantId) }),
+    listPersonas: (input) => this.pagePersonas(input),
     listConfigResources: ({ tenantId }) => ({
       personas: this.listPersonas(tenantId),
-      arbiters: this.listArbiters(tenantId),
-      crews: this.listCrews(tenantId),
+      arbiters: this.allArbiters(tenantId),
+      crews: this.allCrews(tenantId),
+      triggers: this.allTriggers(tenantId),
     }),
     getPersona: ({ tenantId, personaId }) => ({ persona: this.getPersona(tenantId, personaId) }),
     readPersonaSecretKeys: (input) => ({ read: this.#readPersonaSecretKeys(input) }),
@@ -808,7 +811,7 @@ export class Tenant extends TenantArbiters {
       written: this.patchPersonaFiles(tenantId, personaId, expectedFiles, files, now),
     }),
     deletePersona: async ({ tenantId, personaId }) => ({ deleted: await this.deletePersona(tenantId, personaId) }),
-    listCrews: ({ tenantId }) => ({ crews: this.listCrews(tenantId) }),
+    listCrews: (input) => this.listCrews(input),
     getCrew: ({ tenantId, crewId }) => ({ crew: this.getCrew(tenantId, crewId) }),
     createCrew: ({ tenantId, crew, now }) => ({ written: this.writeCrew(tenantId, null, crew, now) }),
     updateCrew: ({ tenantId, crewId, crew, now }) => ({ written: this.writeCrew(tenantId, crewId, crew, now) }),
@@ -822,7 +825,7 @@ export class Tenant extends TenantArbiters {
       return {};
     },
     supervisorUpdates: ({ hostIds }) => ({ byHost: this.supervisorUpdates(hostIds) }),
-    listSecretSets: (input, version) => ({ read: this.listSecretSets(input, version < ListProtocol.Version) }),
+    listSecretSets: (input) => ({ read: this.listSecretSets(input) }),
     getSecretSet: ({ tenantId, secretSetId }) => ({ read: this.getSecretSet(tenantId, secretSetId) }),
     createSecretSet: async ({ tenantId, caller, secretSet, githubUser, now }) => ({
       written: await this.createSecretSet(tenantId, caller, secretSet, githubUser, now),
@@ -841,10 +844,10 @@ export class Tenant extends TenantArbiters {
     }),
     deleteSecretSet: ({ secretSetId }) => ({ deleted: this.deleteSecretSet(secretSetId) }),
     applyConfig: async ({ tenantId, writes, now }) => ({ applied: await this.applyConfig(tenantId, writes, now) }),
-    listPins: () => ({ pins: this.listPins() }),
+    listPins: (input) => this.pagePins(input),
     pin: ({ pin, now }) => ({ pin: this.pin(pin, now) }),
     unpin: ({ harness }) => ({ unpinned: this.unpin(harness) }),
-    listConnectors: ({ tenantId, now }) => ({ connectors: this.listConnectors(tenantId, now) }),
+    listConnectors: (input) => this.pageConnectors(input),
     getConnector: ({ tenantId, connectorId, now }) => ({ connector: this.getConnector(tenantId, connectorId, now) }),
     createConnector: ({ tenantId, auth, name, url, now }) => ({
       written: this.createConnector(tenantId, auth, name, url, now),
@@ -905,9 +908,7 @@ export class Tenant extends TenantArbiters {
     getClaudeSetup: async ({ tenantId, claudeSetupId, now }) => ({
       setup: await this.getClaudeSetup(tenantId, claudeSetupId, now),
     }),
-    listClaudeSetups: async ({ tenantId, secretSetId, now }) => ({
-      setups: await this.listClaudeSetups(tenantId, secretSetId, now),
-    }),
+    listClaudeSetups: (input) => this.listClaudeSetups(input),
     submitClaudeSetupCode: async ({ tenantId, claudeSetupId, code, now }) => ({
       coded: await this.submitClaudeSetupCode(tenantId, claudeSetupId, code, now),
     }),
@@ -952,7 +953,7 @@ export class Tenant extends TenantArbiters {
     steerTurn: async ({ tenantId, turnId, steer, now }) => ({
       sent: await this.steerTurn(tenantId, turnId, steer.prompt, now),
     }),
-    listSteers: ({ tenantId, turnId }) => ({ steers: this.listSteers(tenantId, turnId) }),
+    listSteers: (input) => this.listSteers(input),
     takeSteers: ({ turnId }) => ({ taken: this.takeSteers(turnId) }),
     cancelTurn: ({ tenantId, turnId, cancelledBy, now }) => ({
       cancelled: this.cancelTurn(tenantId, turnId, cancelledBy, now),
@@ -963,7 +964,7 @@ export class Tenant extends TenantArbiters {
     createSubscription: ({ tenantId, subscription, now }) => ({
       created: this.createSubscription(tenantId, subscription, now),
     }),
-    listSubscriptions: ({ tenantId, filter }) => ({ subscriptions: this.listSubscriptions(tenantId, filter) }),
+    listSubscriptions: (input) => this.listSubscriptions(input),
     getSubscription: ({ tenantId, subscriptionId }) => ({
       subscription: this.getSubscription(tenantId, subscriptionId),
     }),
@@ -979,7 +980,7 @@ export class Tenant extends TenantArbiters {
       if (created.kind === "Created") await this.armAlarm();
       return { created };
     },
-    listTriggers: ({ tenantId }) => ({ triggers: this.listTriggers(tenantId) }),
+    listTriggers: (input) => this.listTriggers(input),
     getTrigger: ({ tenantId, triggerId }) => ({ trigger: this.getTrigger(tenantId, triggerId) }),
     pauseTrigger: async ({ tenantId, triggerId, now }) => {
       const trigger = this.pauseTrigger(tenantId, triggerId, now);
@@ -1004,7 +1005,7 @@ export class Tenant extends TenantArbiters {
     triggerFired: async (input) => ({
       fired: await this.triggerFired(input, (trigger) => this.checkTriggerStart(input.tenantId, trigger, input.now)),
     }),
-    recallDelivered: async (input) => ({ accepted: await this.recallDelivered(input) }),
+    connectorDelivered: async (input) => ({ accepted: await this.connectorDelivered(input) }),
     changeMerged: (input) => ({ merged: this.changeMerged(input) }),
     completeSubscription: ({ tenantId, subscriptionId, now }) => ({
       completed: this.completeSubscription(tenantId, subscriptionId, now),
@@ -1020,7 +1021,7 @@ export class Tenant extends TenantArbiters {
     }),
     getSession: async ({ tenantId, sessionId }) => ({ session: await this.readSession(tenantId, sessionId) }),
     listSessions: ({ tenantId, filter }) => this.listSessions(tenantId, filter),
-    listTurns: async ({ tenantId, sessionId }) => ({ turns: await this.listTurns(tenantId, sessionId) }),
+    listTurns: (input) => this.listTurns(input),
     getTurn: async ({ tenantId, turnId }) => ({ turn: await this.readTurn(tenantId, turnId) }),
     listEvents: (input) => ({ listed: this.readEvents(input) }),
     followEvents: ({ afterEventId }) => {
@@ -1030,16 +1031,14 @@ export class Tenant extends TenantArbiters {
     },
     recordStartRefusal: (input) => this.recordStartRefusal(input),
     recordSendRefusal: (input) => this.recordSendRefusal(input),
-    listPushSubscriptions: ({ tenantId, principalId }) => ({
-      subscriptions: this.listPushSubscriptions(tenantId, principalId),
-    }),
+    listPushSubscriptions: (input) => this.listPushSubscriptions(input),
     createPushSubscription: async ({ tenantId, principalId, subscription, now }) => ({
       subscription: await this.createPushSubscription(tenantId, principalId, subscription, now),
     }),
     deletePushSubscription: ({ principalId, pushSubscriptionId }) => ({
       deleted: this.deletePushSubscription(principalId, pushSubscriptionId),
     }),
-    listWebhookEndpoints: ({ tenantId }) => ({ endpoints: this.listWebhookEndpoints(tenantId) }),
+    listWebhookEndpoints: (input) => this.listWebhookEndpoints(input),
     createWebhookEndpoint: ({ tenantId, endpoint, now }) => ({
       endpoint: this.createWebhookEndpoint(tenantId, endpoint, now),
     }),
@@ -1054,11 +1053,9 @@ export class Tenant extends TenantArbiters {
       return {};
     },
     getTurnFailure: async ({ tenantId, turnId }) => ({ failure: await this.getTurnFailure(tenantId, turnId) }),
-    listStopFailures: ({ tenantId, sessionId }) => ({ failures: this.listStopFailures(tenantId, sessionId) }),
-    listSnapshots: ({ tenantId, sessionId }) => ({ snapshots: this.listSnapshots(tenantId, sessionId) }),
-    listCredentialHandovers: ({ tenantId, sessionId }) => ({
-      handovers: this.listCredentialHandovers(tenantId, sessionId),
-    }),
+    listStopFailures: (input) => this.listStopFailures(input),
+    listSnapshots: (input) => this.listSnapshots(input),
+    listCredentialHandovers: (input) => this.listCredentialHandovers(input),
     getSnapshot: ({ tenantId, snapshotId }) => ({ snapshot: this.getSnapshot(tenantId, snapshotId) }),
     transcriptCursor: async ({ tenantId, sessionId, after, turnId }) => ({
       cursor: await this.transcriptCursor(tenantId, sessionId, after, turnId),
@@ -1088,7 +1085,7 @@ export class Tenant extends TenantArbiters {
       return {};
     },
     runningTurnsByHost: () => ({ running: this.runningTurnsByHost() }),
-    listHostUsage: ({ tenantId }) => ({ usage: this.listHostUsage(tenantId) }),
+    listHostUsage: (input) => this.pageHostUsage(input),
     readUsage: () => ({ usage: this.usageMeter().usage(Date.now()) }),
     readLimits: () => ({ limits: this.limits }),
     setLimits: async (input) => ({ limits: await this.setLimits(input) }),
@@ -1178,6 +1175,7 @@ export class Tenant extends TenantArbiters {
     return this.tenantDb
       .select({
         path: personaFiles.path,
+        mediaType: personaFiles.mediaType,
         digest: personaFiles.digest,
         sizeBytes: personaFiles.sizeBytes,
         createdAt: personaFiles.createdAt,
@@ -1209,19 +1207,70 @@ export class Tenant extends TenantArbiters {
     return toPersona(row, this.personaFileRows(row.personaId), connectorIds, secretSetIds, toolIds);
   }
 
-  private personaRows(where: SQL | undefined): PersonaRow[] {
+  private selectPersonas() {
     const { personas, personaMaxIdle } = tenantSchema;
     return this.tenantDb
       .select({ ...getTableColumns(personas), maxIdleSeconds: personaMaxIdle.maxIdleSeconds })
       .from(personas)
-      .leftJoin(personaMaxIdle, eq(personaMaxIdle.personaId, personas.personaId))
-      .where(where)
-      .orderBy(personas.createdAt, personas.personaId)
-      .all();
+      .leftJoin(personaMaxIdle, eq(personaMaxIdle.personaId, personas.personaId));
+  }
+
+  private personaRows(where: SQL | undefined): PersonaRow[] {
+    const { personas } = tenantSchema;
+    return this.selectPersonas().where(where).orderBy(personas.createdAt, personas.personaId).all();
   }
 
   protected listPersonas(tenantId: string): StoredPersona[] {
     return this.personaRows(eq(tenantSchema.personas.tenantId, tenantId)).map((row) => this.persona(row));
+  }
+
+  private pagePersonas({
+    tenantId,
+    search,
+    order = "CreatedDescending",
+    limit = PAGE_LIMIT,
+    after,
+    harness,
+    secretSetId,
+  }: TenantInput<"listPersonas">): TenantResult<"listPersonas"> {
+    const { personas, personaSecretSets } = tenantSchema;
+    const field = orderedBy(order, PERSONA_ORDER);
+    const page = keyset(order, personas[field], personas.personaId, after);
+    const inSet =
+      secretSetId === undefined
+        ? undefined
+        : exists(
+            this.tenantDb
+              .select({ personaId: personaSecretSets.personaId })
+              .from(personaSecretSets)
+              .where(
+                and(
+                  eq(personaSecretSets.personaId, personas.personaId),
+                  eq(personaSecretSets.secretSetId, secretSetId),
+                ),
+              ),
+          );
+    const rows = this.selectPersonas()
+      .where(
+        and(
+          eq(personas.tenantId, tenantId),
+          searched(search, personas.name, personas.harness),
+          harness === undefined ? undefined : eq(personas.harness, harness),
+          inSet,
+          page.where,
+        ),
+      )
+      .orderBy(...page.orderBy)
+      .limit(limit + 1)
+      .all();
+    const { items, nextCursor } = pageOf(
+      rows,
+      limit,
+      order,
+      (row) => ({ id: row.personaId, key: row[field] }),
+      (row) => this.persona(row),
+    );
+    return { personas: items, nextCursor };
   }
 
   protected getPersona(tenantId: string, personaId: string): StoredPersona | null {
@@ -1239,14 +1288,14 @@ export class Tenant extends TenantArbiters {
         .where(and(eq(personaFiles.personaId, personaId), eq(personaFiles.path, held.path)))
         .run();
     }
-    for (const { path, digest, sizeBytes } of files) {
+    for (const { path, mediaType, digest, sizeBytes } of files) {
       this.tenantDb
         .insert(personaFiles)
-        .values({ personaId, path, digest, sizeBytes, createdAt: now, updatedAt: now })
+        .values({ personaId, path, mediaType, digest, sizeBytes, createdAt: now, updatedAt: now })
         .onConflictDoUpdate({
           target: [personaFiles.personaId, personaFiles.path],
-          set: { digest, sizeBytes, updatedAt: now },
-          setWhere: ne(personaFiles.digest, digest),
+          set: { mediaType, digest, sizeBytes, updatedAt: now },
+          setWhere: or(ne(personaFiles.digest, digest), ne(personaFiles.mediaType, mediaType)),
         })
         .run();
     }
@@ -1510,7 +1559,7 @@ export class Tenant extends TenantArbiters {
     now: number,
   ): { ok: true; value: StoredPersona | null } | { ok: false; reason: "FilesChanged" } {
     const key = (held: readonly StoredFile[]) =>
-      JSON.stringify(held.map(({ path, digest, sizeBytes }) => [path, digest, sizeBytes]).sort());
+      JSON.stringify(held.map(({ path, mediaType, digest, sizeBytes }) => [path, mediaType, digest, sizeBytes]).sort());
     return this.ctx.storage.transactionSync(() => {
       const current = this.getPersona(tenantId, personaId);
       if (current === null) return { ok: true, value: null };
@@ -1559,16 +1608,15 @@ export class Tenant extends TenantArbiters {
     };
   }
 
-  private listSecretSets(
-    { tenantId, search, order = DEFAULT_SECRET_SET_ORDER, limit = 100, after }: TenantInput<"listSecretSets">,
-    legacy: boolean,
-  ): TenantResult<"listSecretSets">["read"] {
+  private listSecretSets({
+    tenantId,
+    search,
+    order = DEFAULT_SECRET_SET_ORDER,
+    limit = 100,
+    after,
+  }: TenantInput<"listSecretSets">): TenantResult<"listSecretSets">["read"] {
     const { secretSets: sets, secretValues: members } = tenantSchema;
     const db = this.tenantDb;
-    if (legacy) {
-      order = "CreatedAscending";
-      limit = 10_000;
-    }
     const field = order.startsWith("Name") ? "name" : order.startsWith("Updated") ? "updatedAt" : "createdAt";
     const key = field === "name" ? sql`${sets.name} COLLATE NOCASE` : sets[field];
     const descending = order.endsWith("Descending");
@@ -2151,6 +2199,38 @@ export class Tenant extends TenantArbiters {
       .orderBy(harnessPins.harness)
       .all()
       .map((row) => HarnessPinSchema.parse(row));
+  }
+
+  private pagePins({
+    search,
+    order = "HarnessAscending",
+    limit = PAGE_LIMIT,
+    after,
+    harness,
+  }: TenantInput<"listPins">): TenantResult<"listPins"> {
+    const { harnessPins } = tenantSchema;
+    const page = keyset(order, harnessPins.harness, harnessPins.harness, after);
+    const rows = this.tenantDb
+      .select()
+      .from(harnessPins)
+      .where(
+        and(
+          searched(search, harnessPins.harness, harnessPins.harnessVersion),
+          harness === undefined ? undefined : eq(harnessPins.harness, harness),
+          page.where,
+        ),
+      )
+      .orderBy(...page.orderBy)
+      .limit(limit + 1)
+      .all();
+    const { items, nextCursor } = pageOf(
+      rows,
+      limit,
+      order,
+      (row) => ({ id: row.harness, key: row.harness }),
+      (row) => HarnessPinSchema.parse(row),
+    );
+    return { pins: items, nextCursor };
   }
 
   protected pin(pin: HarnessPinWrite, now: number): HarnessPin {

@@ -11,7 +11,7 @@ import {
   type HostReportedHealthSchema,
   type HostUsageSchema,
   type MetricBatchSchema,
-} from "@tumpel/channel-schemas";
+} from "@tumpel/schemas";
 import { z } from "zod";
 
 export const CHANNEL_PATH = /^\/v1\/hosts\/([^/]+)\/channel$/;

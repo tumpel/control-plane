@@ -1,5 +1,3 @@
-import { HostPatchSchema } from "@tumpel/channel-schemas";
-import { SecretSetPageSchema } from "@tumpel/list-schemas";
 import {
   alreadyApprovedPage,
   type ConsentClient,
@@ -26,31 +24,49 @@ import {
   DeviceAuthorizationSchema,
   DeviceCodeRequestSchema,
   DeviceDecisionSchema,
+  DeviceListQuerySchema,
+  DevicePageSchema,
   DeviceTokenRequestSchema,
   DeviceTokenSchema,
-  EffectiveHarnessVersionSchema,
+  EffectiveHarnessVersionPageSchema,
   EnrolledHostSchema,
+  EnrolmentTokenListQuerySchema,
   EnrolmentTokenMintSchema,
-  HarnessCatalogEntrySchema,
+  EnrolmentTokenPageSchema,
+  HarnessCatalogPageSchema,
+  HarnessListQuerySchema,
   HarnessPathSchema,
   HarnessPinCreateSchema,
+  HarnessPinListQuerySchema,
   HarnessPinSchema,
   HealthSchema,
   HostEnrolSchema,
   HostLabelsPatchSchema,
   HostLabelsSchema,
+  HostListQuerySchema,
+  HostPageSchema,
+  HostPatchSchema,
   HostPathSchema,
+  HostUsageListQuerySchema,
+  HostUsagePageSchema,
   IssuerJwksSchema,
+  MembershipListQuerySchema,
+  MembershipPageSchema,
   OAuthAuthorizationCodeRequestSchema,
   OAuthClientRegistrationSchema,
+  OAuthGrantListQuerySchema,
+  OAuthGrantPageSchema,
   OAuthRefreshTokenRequestSchema,
   OAuthRevocationRequestSchema,
   OpenIdConfigurationSchema,
   PersonaCreateSchema,
+  PersonaFileLimit,
   PersonaFilePatchSchema,
   PersonaFileUploadRequestSchema,
   PersonaFileUploadSchema,
+  PersonaListQuerySchema,
   PersonaMetadataListSchema,
+  PersonaPageSchema,
   PersonaPatchSchema,
   PersonaPathSchema,
   PersonaUpdateSchema,
@@ -59,6 +75,7 @@ import {
   ReleaseSupervisorPathSchema,
   SecretMemberPathSchema,
   SecretSetCreateSchema,
+  SecretSetPageSchema,
   SecretSetPatchSchema,
   SecretSetPathSchema,
   SecretSetSchema,
@@ -215,6 +232,16 @@ import {
   SIGN_UP_PATH,
   wantsHtml,
 } from "./pages";
+import {
+  listedPage,
+  listQuery,
+  NAMED_ORDER,
+  orderedBy,
+  type Position,
+  pagedQuery,
+  TIMESTAMP_ORDER,
+  textMatches,
+} from "./paging.ts";
 import { patchFiles, personaFileKey, readPersona, type StoredPersona, UPLOAD_TTL_SECONDS } from "./persona-files";
 import { freeSlots } from "./placement.ts";
 import { handlePrebuildTemplates } from "./prebuild-templates.ts";
@@ -498,10 +525,20 @@ const handleWhoami = async (request: Request, env: Env): Promise<Response> => {
   return json(WhoamiWithEndpointSchema.parse({ ...(await whoamiOf(env.DB, caller)), endpoint, caller: caller.origin }));
 };
 
-const handleListTenants = async (request: Request, env: Env): Promise<Response> => {
+const handleListTenants = async (request: Request, url: URL, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
-  return json(await listTenants(env.DB, caller));
+  const query = listQuery(url, pagedQuery(MembershipListQuerySchema, "CreatedDescending"), "whoami.listTenants");
+  if (!query.ok) return query.response;
+  const { search, role } = query.value;
+  const memberships = (await listTenants(env.DB, caller)).filter(
+    (membership) => (role === undefined || membership.role === role) && textMatches(search, membership.tenant.name),
+  );
+  const page = listedPage(memberships, query.value, "CreatedDescending", ({ tenant, createdAt }, order) => ({
+    id: tenant.tenantId,
+    key: order.startsWith("Name") ? tenant.name : createdAt,
+  }));
+  return json(MembershipPageSchema.parse(page));
 };
 
 const handleConfigPlan = async (request: Request, _url: URL, env: Env): Promise<Response> => {
@@ -520,10 +557,24 @@ const handleConfigApply = async (request: Request, _url: URL, env: Env): Promise
   return applyConfig(body.value, env, caller);
 };
 
-const handleGrantsList = async (request: Request, env: Env): Promise<Response> => {
+const handleGrantsList = async (request: Request, url: URL, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
-  return json(await listGrants(env.DB, caller, Date.now()));
+  const query = listQuery(url, pagedQuery(OAuthGrantListQuerySchema, "LastIssuedDescending"), "oauthGrants.list");
+  if (!query.ok) return query.response;
+  const grants = (await listGrants(env.DB, caller, Date.now())).filter((grant) =>
+    textMatches(query.value.search, grant.clientName, grant.redirectOrigin),
+  );
+  const page = listedPage(
+    grants,
+    query.value,
+    "LastIssuedDescending",
+    ({ grantId, clientName, lastIssuedAt }, order) => ({
+      id: grantId,
+      key: order.startsWith("ClientName") ? clientName : lastIssuedAt,
+    }),
+  );
+  return json(OAuthGrantPageSchema.parse(page));
 };
 
 const OAUTH_GRANTS_PATH = "/v1/oauth-grants/";
@@ -543,25 +594,48 @@ const handleGrantRevoke = async (request: Request, url: URL, env: Env): Promise<
   return noContent();
 };
 
-const handleDevicesList = async (request: Request, env: Env): Promise<Response> => {
+const handleDevicesList = async (request: Request, url: URL, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
-  return json(await listDevices(env.DB, caller));
+  const query = listQuery(url, pagedQuery(DeviceListQuerySchema, "CreatedDescending"), "devices.list");
+  if (!query.ok) return query.response;
+  const devices = (await listDevices(env.DB, caller)).filter((device) => textMatches(query.value.search, device.name));
+  const page = listedPage(devices, query.value, "CreatedDescending", (device, order) => ({
+    id: device.deviceId,
+    key: device[orderedBy(order, { Created: "createdAt", LastUsed: "lastUsedAt", Name: "name" })],
+  }));
+  return json(DevicePageSchema.parse(page));
 };
 
-const handlePersonasList = async (request: Request, env: Env): Promise<Response> => {
+const personaPage = async (request: Request, url: URL, env: Env, operation: string) => {
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
-  const { personas } = await tenantApi(env.TENANT, caller.tenantId).call("listPersonas", { tenantId: caller.tenantId });
-  const now = Date.now();
-  return json(await Promise.all(personas.map((persona) => readPersona(env, persona, now))));
+  const query = listQuery(url, pagedQuery(PersonaListQuerySchema, "CreatedDescending"), operation);
+  if (!query.ok) return query.response;
+  return tenantApi(env.TENANT, caller.tenantId).call("listPersonas", { tenantId: caller.tenantId, ...query.value });
 };
 
-const handlePersonasListMetadata = async (request: Request, env: Env): Promise<Response> => {
-  const caller = await deviceCaller(request, env);
-  if (caller instanceof Response) return caller;
-  const { personas } = await tenantApi(env.TENANT, caller.tenantId).call("listPersonas", { tenantId: caller.tenantId });
-  return json(PersonaMetadataListSchema.parse(personas));
+const handlePersonasList = async (request: Request, url: URL, env: Env): Promise<Response> => {
+  const page = await personaPage(request, url, env, "personas.list");
+  if (page instanceof Response) return page;
+  return json(
+    PersonaPageSchema.parse({
+      items: page.personas.map((persona) => ({
+        ...persona,
+        files: persona.files.map((file) => ({
+          ...file,
+          source: file.sizeBytes > PersonaFileLimit.InlineFileBytes ? "Stored" : "Inline",
+        })),
+      })),
+      nextCursor: page.nextCursor,
+    }),
+  );
+};
+
+const handlePersonasListMetadata = async (request: Request, url: URL, env: Env): Promise<Response> => {
+  const page = await personaPage(request, url, env, "personas.listMetadata");
+  if (page instanceof Response) return page;
+  return json(PersonaMetadataListSchema.parse({ items: page.personas, nextCursor: page.nextCursor }));
 };
 
 const personaNotFound = (personaId: string): Response =>
@@ -1272,17 +1346,42 @@ const handleSecretMember = async (request: Request, url: URL, env: Env): Promise
   });
 };
 
-const handleHarnessCatalog = async (request: Request, _url: URL, env: Env): Promise<Response> => {
+const harnessPosition = (entry: { harness: string; harnessVersion: string }): Position => ({
+  id: `${entry.harness}@${entry.harnessVersion}`,
+  key: entry.harness,
+});
+
+const handleHarnessCatalog = async (request: Request, url: URL, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
-  return json(HarnessCatalogEntrySchema.array().parse(HARNESS_CATALOG));
+  const query = listQuery(url, pagedQuery(HarnessListQuerySchema, "HarnessAscending"), "harnessCatalog.list");
+  if (!query.ok) return query.response;
+  const { search, harness } = query.value;
+  const entries = HARNESS_CATALOG.filter(
+    (entry) =>
+      (harness === undefined || entry.harness === harness) && textMatches(search, entry.harness, entry.harnessVersion),
+  );
+  return json(HarnessCatalogPageSchema.parse(listedPage(entries, query.value, "HarnessAscending", harnessPosition)));
 };
 
-const handlePinsList = async (request: Request, _url: URL, env: Env): Promise<Response> => {
+const handlePinsList = async (request: Request, url: URL, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
+  const query = listQuery(url, pagedQuery(HarnessPinListQuerySchema, "HarnessAscending"), "harnessCatalog.listPins", {
+    flags: ["pinned"],
+  });
+  if (!query.ok) return query.response;
+  const { search, harness, pinned } = query.value;
   const pins = (await tenantApi(env.TENANT, caller.tenantId).call("listPins", {})).pins;
-  return json(EffectiveHarnessVersionSchema.array().parse(effectiveVersions(pins)));
+  const versions = effectiveVersions(pins).filter(
+    (version) =>
+      (harness === undefined || version.harness === harness) &&
+      (pinned === undefined || version.pinned === pinned) &&
+      textMatches(search, version.harness, version.harnessVersion),
+  );
+  return json(
+    EffectiveHarnessVersionPageSchema.parse(listedPage(versions, query.value, "HarnessAscending", harnessPosition)),
+  );
 };
 
 const handlePin = async (request: Request, _url: URL, env: Env): Promise<Response> => {
@@ -1436,10 +1535,19 @@ const handleMint = async (request: Request, url: URL, env: Env): Promise<Respons
   return json(await mintEnrolmentToken(env.DB, caller, body.value.expiresInSeconds, url.origin, Date.now()));
 };
 
-const handleListEnrolmentTokens = async (request: Request, _url: URL, env: Env): Promise<Response> => {
+const handleListEnrolmentTokens = async (request: Request, url: URL, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
-  return json(await listEnrolmentTokens(env.DB, caller.tenantId, Date.now()));
+  const query = listQuery(url, pagedQuery(EnrolmentTokenListQuerySchema, "CreatedDescending"), "enrolmentTokens.list");
+  if (!query.ok) return query.response;
+  const tokens = (await listEnrolmentTokens(env.DB, caller.tenantId, Date.now())).filter((token) =>
+    textMatches(query.value.search, token.enrolmentTokenId, token.state),
+  );
+  const page = listedPage(tokens, query.value, "CreatedDescending", (token, order) => ({
+    id: token.enrolmentTokenId,
+    key: token[orderedBy(order, TIMESTAMP_ORDER)],
+  }));
+  return json(EnrolmentTokenPageSchema.parse(page));
 };
 
 const ENROLMENT_TOKENS_PATH = "/v1/enrolment-tokens/";
@@ -1459,25 +1567,49 @@ const handleEnrol = async (request: Request, _url: URL, env: Env): Promise<Respo
   return enrolled.ok ? json(EnrolledHostSchema.parse(enrolled.value)) : refusal(enrolled);
 };
 
-const handleListHosts = async (request: Request, _url: URL, env: Env): Promise<Response> => {
+const handleListHosts = async (request: Request, url: URL, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
-  const hosts = (await listHosts(env, caller.tenantId)).map(({ antigravityGuest: _, ...host }) => host);
-  return json(await hostReads(env, caller.tenantId, hosts));
+  const query = listQuery(url, pagedQuery(HostListQuerySchema, "CreatedDescending"), "hosts.list", {
+    lists: ["label"],
+  });
+  if (!query.ok) return query.response;
+  const { search, state, architecture, label = [] } = query.value;
+  const hosts = (await listHosts(env, caller.tenantId))
+    .map(({ antigravityGuest: _, ...host }) => host)
+    .filter(
+      (host) =>
+        (architecture === undefined || host.architecture === architecture) &&
+        label.every((wanted) => host.labels.includes(wanted)) &&
+        textMatches(search, host.hostId, host.name, ...host.labels),
+    );
+  const reads = (await hostReads(env, caller.tenantId, hosts)).filter(
+    (host) => state === undefined || host.state === state,
+  );
+  const page = listedPage(reads, query.value, "CreatedDescending", (host, order) => ({
+    id: host.hostId,
+    key: host[orderedBy(order, NAMED_ORDER)],
+  }));
+  return json(HostPageSchema.parse(page));
 };
 
-const handleListHostUsage = async (request: Request, _url: URL, env: Env): Promise<Response> => {
+const handleListHostUsage = async (request: Request, url: URL, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
-  const [hosts, { usage }] = await Promise.all([
+  const query = listQuery(url, pagedQuery(HostUsageListQuerySchema, "CreatedDescending"), "hosts.listUsage");
+  if (!query.ok) return query.response;
+  const [hosts, { usage, nextCursor }] = await Promise.all([
     listHosts(env, caller.tenantId),
-    tenantApi(env.TENANT, caller.tenantId).call("listHostUsage", { tenantId: caller.tenantId }),
+    tenantApi(env.TENANT, caller.tenantId).call("listHostUsage", { tenantId: caller.tenantId, ...query.value }),
   ]);
   const byHost = new Map(hosts.map((host) => [host.hostId, host]));
   return json(
-    usage.flatMap((row) => {
-      const host = byHost.get(row.hostId);
-      return host === undefined ? [] : [{ ...row, freeSlots: freeSlots(row, host) }];
+    HostUsagePageSchema.parse({
+      items: usage.flatMap((row) => {
+        const host = byHost.get(row.hostId);
+        return host === undefined ? [] : [{ ...row, freeSlots: freeSlots(row, host) }];
+      }),
+      nextCursor,
     }),
   );
 };
@@ -2166,16 +2298,16 @@ const ROUTES: Record<string, Route> = {
   "POST /ops/recovery": handleRecovery,
   [`POST ${SIGN_UP_PATH}`]: handleSignUp,
   "GET /v1/whoami": (request, _url, env) => handleWhoami(request, env),
-  "GET /v1/whoami/tenants": (request, _url, env) => handleListTenants(request, env),
+  "GET /v1/whoami/tenants": handleListTenants,
   "POST /v1/device/code": handleDeviceStart,
   [`POST ${DEVICE_APPROVE_PATH}`]: handleDeviceApprove,
   [`POST ${DEVICE_DENY_PATH}`]: handleDeviceDeny,
-  "GET /v1/devices": (request, _url, env) => handleDevicesList(request, env),
-  "GET /v1/oauth-grants": (request, _url, env) => handleGrantsList(request, env),
+  "GET /v1/devices": handleDevicesList,
+  "GET /v1/oauth-grants": handleGrantsList,
   "POST /v1/tenant-config/plan": handleConfigPlan,
   "POST /v1/tenant-config/apply": handleConfigApply,
-  "GET /v1/personas": (request, _url, env) => handlePersonasList(request, env),
-  "GET /v2/personas": (request, _url, env) => handlePersonasListMetadata(request, env),
+  "GET /v1/personas": handlePersonasList,
+  "GET /v2/personas": handlePersonasListMetadata,
   "POST /v1/personas": handlePersonaCreate,
   "POST /v1/personas/file-uploads": handlePersonaFileUpload,
   "GET /v1/secret-sets": handleSecretSetsList,

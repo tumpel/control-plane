@@ -1,5 +1,7 @@
 import { html, NO_HTML, type Page } from "@tumpel/pages";
 import {
+  ConnectorListQuerySchema,
+  ConnectorPageSchema,
   ConnectorPathSchema,
   ConnectorTokenPathSchema,
   ConnectorUpdateSchema,
@@ -26,6 +28,7 @@ import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
 import { ownerRequired } from "./members";
 import { htmlPage } from "./pages";
+import { listQuery, pagedQuery } from "./paging.ts";
 import { isSteerEvent, STEER_CONNECTOR_ID, STEER_EVENT_HEADER, steerHookOutput } from "./steer.ts";
 import { tenantApi } from "./tenant-api.ts";
 import type { ConnectorCallback, ConnectorWritten } from "./tenant-connectors.ts";
@@ -446,15 +449,16 @@ export const handleConnectors = async (
   if (!listing && !creating && !oneMethod && authorizing === undefined && tokenFor === undefined) return null;
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
-  if (listing)
-    return json(
-      (
-        await tenantApi(env.TENANT, caller.tenantId).call("listConnectors", {
-          tenantId: caller.tenantId,
-          now: Date.now(),
-        })
-      ).connectors,
-    );
+  if (listing) {
+    const query = listQuery(url, pagedQuery(ConnectorListQuerySchema, "CreatedDescending"), "connectors.list");
+    if (!query.ok) return query.response;
+    const { connectors, nextCursor } = await tenantApi(env.TENANT, caller.tenantId).call("listConnectors", {
+      tenantId: caller.tenantId,
+      now: Date.now(),
+      ...query.value,
+    });
+    return json(ConnectorPageSchema.parse({ items: connectors, nextCursor }));
+  }
   if (creating) return create(request, env, caller, pathname === "/v1/static-connectors" ? "Static" : "OAuth");
   const raw = one?.[1] ?? authorizing ?? tokenFor ?? "";
   const connectorId = pathId(raw);

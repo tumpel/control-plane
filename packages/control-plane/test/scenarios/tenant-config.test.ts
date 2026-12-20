@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { after, before, test } from "node:test";
-import { SecretSetPageSchema } from "@tumpel/list-schemas";
 import {
   ArbiterSchema,
   ConfigPlanSchema,
@@ -13,6 +12,7 @@ import {
   PersonaFileLimit,
   PersonaSchema,
   ProblemSchema,
+  SecretSetPageSchema,
   SecretSetSchema,
 } from "@tumpel/schemas";
 import { CLAUDE_CODE_VERSION } from "../../src/harness-catalog.ts";

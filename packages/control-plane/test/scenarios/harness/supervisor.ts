@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, type KeyObject, sign } from "node:crypto";
-import { StoredTurnOfferSchema } from "@tumpel/channel-schemas";
+import { StoredTurnOfferSchema } from "@tumpel/schemas";
 import type { WebSocket } from "ws";
 import { z } from "zod";
 import { HOLDS_CHANNEL_PROTOCOL } from "../../../src/channel/control.ts";

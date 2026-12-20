@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { SessionPageSchema, SessionSummarySchema } from "@tumpel/channel-schemas";
 import {
   BoxMemoryLimit,
   PersonaSchema,
   ProblemSchema,
+  SessionPageSchema,
   SessionSchema,
+  SessionSummarySchema,
   SetSecretMemberResultSchema,
   StartedSessionSchema,
   StartRefusedEventSchema,

@@ -1,27 +1,9 @@
 import {
-  DispatchGrantSchema,
-  HostMessageInputSchema,
-  HostMessageResultSchema,
-  TenantApiProtocol as LatestProtocol,
-  ListLatestPrebuildsInputSchema,
-  ListPrebuildsInputSchema,
-  ListSessionsInputSchema,
-  ListSessionsResultSchema,
-  OfferReadySchema,
-  PrebuildLatestListQuerySchema,
-  PrebuildListQuerySchema,
-  SessionFilterSchema,
-} from "@tumpel/channel-schemas";
-import {
-  ListLatestPrebuildsResultSchema,
-  ListPrebuildsResultSchema,
-  TenantApiProtocol as ListProtocol,
-  ListSecretSetsResultSchema,
-} from "@tumpel/list-schemas";
-import {
   ApplyConfigInputSchema,
   ApplyConfigResultSchema,
   ArbiterCreateSchema,
+  ArbiterListQuerySchema,
+  ArbiterPageSchema,
   ArbiterSchema,
   ArchiveSessionInputSchema,
   ArchiveSessionResultSchema,
@@ -36,6 +18,8 @@ import {
   ConfigWriteSchema,
   ConnectorCallbackInputSchema,
   ConnectorCallbackResultSchema,
+  ConnectorDeliveredInputSchema,
+  ConnectorDeliveredResultSchema,
   CreateConnectorInputSchema,
   CreateConnectorResultSchema,
   CreatePersonaInputSchema,
@@ -43,6 +27,7 @@ import {
   CreatePushSubscriptionInputSchema,
   CreatePushSubscriptionResultSchema,
   CreateSecretSetInputSchema,
+  CreateSecretSetResultSchema,
   CreateSubscriptionInputSchema,
   CreateSubscriptionResultSchema,
   CreateTriggerInputSchema,
@@ -50,6 +35,8 @@ import {
   CreateWebhookEndpointInputSchema,
   CreateWebhookEndpointResultSchema,
   CrewCreateSchema,
+  CrewListQuerySchema,
+  CrewPageSchema,
   CrewPathSchema,
   CrewSchema,
   DeleteConnectorInputSchema,
@@ -68,6 +55,7 @@ import {
   DeleteTriggerResultSchema,
   DeleteWebhookEndpointInputSchema,
   DeleteWebhookEndpointResultSchema,
+  DispatchGrantSchema,
   FollowEventsInputSchema,
   FollowEventsResultSchema,
   ForgetHostUsageInputSchema,
@@ -112,6 +100,8 @@ import {
   HostHeartbeatResultSchema,
   HostHelloInputSchema,
   HostHelloResultSchema,
+  HostMessageInputSchema,
+  HostMessageResultSchema,
   ListClaudeSetupsInputSchema,
   ListClaudeSetupsResultSchema,
   ListConnectorsInputSchema,
@@ -122,12 +112,19 @@ import {
   ListEventsResultSchema,
   ListHostUsageInputSchema,
   ListHostUsageResultSchema,
+  ListLatestPrebuildsInputSchema,
+  ListLatestPrebuildsResultSchema,
   ListPersonasInputSchema,
   ListPersonasResultSchema,
   ListPinsInputSchema,
   ListPinsResultSchema,
+  ListPrebuildsInputSchema,
+  ListPrebuildsResultSchema,
   ListPushSubscriptionsInputSchema,
   ListPushSubscriptionsResultSchema,
+  ListSecretSetsResultSchema,
+  ListSessionsInputSchema,
+  ListSessionsResultSchema,
   ListSnapshotsInputSchema,
   ListSnapshotsResultSchema,
   ListSteersInputSchema,
@@ -142,6 +139,7 @@ import {
   ListTurnsResultSchema,
   ListWebhookEndpointsInputSchema,
   ListWebhookEndpointsResultSchema,
+  OfferReadySchema,
   OfferWithdrawnSchema,
   OpenInputSchema,
   OpenResultSchema,
@@ -162,6 +160,8 @@ import {
   PersonaSecretLimit,
   PinInputSchema,
   PinResultSchema,
+  PrebuildLatestListQuerySchema,
+  PrebuildListQuerySchema,
   PrepareClaudeSetupInputSchema,
   PrepareClaudeSetupResultSchema,
   PrepareOfferInputSchema as PrepareTurnOfferInputSchema,
@@ -169,8 +169,6 @@ import {
   ReadLimitsResultSchema,
   ReadUsageInputSchema,
   ReadUsageResultSchema,
-  RecallDeliveredInputSchema,
-  RecallDeliveredResultSchema,
   RecordSendRefusalInputSchema,
   RecordSendRefusalResultSchema,
   RecordStartRefusalInputSchema,
@@ -187,6 +185,7 @@ import {
   RulingListQuerySchema,
   RulingMetadataSchema,
   RulingOutcomeWriteSchema,
+  RulingPageSchema,
   RunningTurnsByHostInputSchema,
   RunningTurnsByHostResultSchema,
   SecretKeySchema,
@@ -197,6 +196,7 @@ import {
   SendTurnResultSchema,
   ServeConnectorTokenInputSchema,
   ServeConnectorTokenResultSchema,
+  SessionFilterSchema,
   SetLimitsInputSchema,
   SetLimitsResultSchema,
   SetSecretMemberInputSchema,
@@ -241,6 +241,7 @@ import {
   TranscriptCursorResultSchema,
   TriggerFiredInputSchema,
   TriggerFiredResultSchema,
+  TriggerSchema,
   TurnFailureSchema,
   UnknownConnectorsInputSchema,
   UnknownConnectorsResultSchema,
@@ -255,9 +256,9 @@ import {
   WriteClaudeSetupTokenInputSchema,
   WriteClaudeSetupTokenResultSchema,
 } from "@tumpel/schemas";
-import { CreateSecretSetResultSchema, TenantApiProtocol as SecretOwnershipProtocol } from "@tumpel/secret-schemas";
 import { z } from "zod";
 import { problem } from "./http.ts";
+import { pagedQuery } from "./paging.ts";
 import { ListSecretSetsInput } from "./secret-set-list.ts";
 
 const PrepareOfferInputSchema = PrepareTurnOfferInputSchema.extend({ boxId: StoredTurnOfferSchema.shape.boxId });
@@ -446,7 +447,10 @@ const RecordRulingOutcomeInputSchema = GetRulingInputSchema.extend({
 });
 
 export const TENANT_OPERATIONS = {
-  listArbiters: { input: ListArbitersInputSchema, result: z.object({ arbiters: ArbiterSchema.array() }) },
+  listArbiters: {
+    input: ListArbitersInputSchema.extend(ArbiterListQuerySchema.shape),
+    result: z.object({ arbiters: ArbiterSchema.array(), nextCursor: ArbiterPageSchema.shape.nextCursor }),
+  },
   getArbiter: { input: GetArbiterInputSchema, result: z.object({ arbiter: ArbiterSchema.nullable() }) },
   createArbiter: { input: CreateArbiterInputSchema, result: ArbiterWrittenSchema },
   updateArbiter: { input: UpdateArbiterInputSchema, result: ArbiterWrittenSchema },
@@ -463,8 +467,8 @@ export const TENANT_OPERATIONS = {
   arbiterKey: { input: GetArbiterInputSchema, result: ArbiterKeyResultSchema },
   recordRuling: { input: RecordRulingInputSchema, result: z.object({ recorded: z.boolean() }) },
   listRulings: {
-    input: ListArbitersInputSchema.extend({ filter: RulingListQuerySchema }),
-    result: z.object({ rulings: RulingMetadataSchema.array().nullable() }),
+    input: ListArbitersInputSchema.extend({ filter: pagedQuery(RulingListQuerySchema, "CreatedDescending") }),
+    result: z.object({ rulings: RulingMetadataSchema.array(), nextCursor: RulingPageSchema.shape.nextCursor }),
   },
   getRuling: {
     input: GetRulingInputSchema,
@@ -489,6 +493,7 @@ export const TENANT_OPERATIONS = {
       personas: StoredPersonaSchema.array(),
       arbiters: ArbiterSchema.array(),
       crews: CrewSchema.array(),
+      triggers: TriggerSchema.array(),
     }),
   },
   getPersona: { input: GetPersonaInputSchema, result: GetPersonaResultSchema },
@@ -505,7 +510,10 @@ export const TENANT_OPERATIONS = {
   patchPersona: { input: PatchPersonaInputSchema, result: PatchPersonaResultSchema },
   patchPersonaFiles: { input: PatchPersonaFilesInputSchema, result: PatchPersonaFilesResultSchema },
   deletePersona: { input: DeletePersonaInputSchema, result: DeletePersonaInCrewResultSchema },
-  listCrews: { input: TenantOnlySchema, result: z.object({ crews: CrewSchema.array() }) },
+  listCrews: {
+    input: TenantOnlySchema.extend(CrewListQuerySchema.shape),
+    result: z.object({ crews: CrewSchema.array(), nextCursor: CrewPageSchema.shape.nextCursor }),
+  },
   getCrew: { input: TenantOnlySchema.extend(CrewPathSchema.shape), result: z.object({ crew: CrewSchema.nullable() }) },
   createCrew: {
     input: TenantOnlySchema.extend({ crew: CrewCreateSchema, now: z.int() }),
@@ -600,7 +608,7 @@ export const TENANT_OPERATIONS = {
   updateTrigger: { input: UpdateTriggerInputSchema, result: UpdateTriggerResultSchema },
   deleteTrigger: { input: DeleteTriggerInputSchema, result: DeleteTriggerResultSchema },
   triggerFired: { input: TriggerFiredInputSchema, result: TriggerFiredResultSchema },
-  recallDelivered: { input: RecallDeliveredInputSchema, result: RecallDeliveredResultSchema },
+  connectorDelivered: { input: ConnectorDeliveredInputSchema, result: ConnectorDeliveredResultSchema },
   changeMerged: {
     input: ChangeMergedEventSchema.pick({ tenantId: true, repository: true, commitRange: true }).extend({
       pullNumber: z.int().min(1),
@@ -672,7 +680,7 @@ type Handlers<Operation extends TenantOperation> = {
   [O in Operation]: (input: TenantInput<O>) => TenantResult<O> | Promise<TenantResult<O>>;
 };
 export type TenantHandlers = Handlers<Exclude<TenantOperation, "listSecretSets">> & {
-  listSecretSets: (input: TenantInput<"listSecretSets">, version: number) => TenantResult<"listSecretSets">;
+  listSecretSets: (input: TenantInput<"listSecretSets">) => TenantResult<"listSecretSets">;
 };
 
 const EnvelopeSchema = z.object({ tenantApiVersion: z.int(), operation: z.string(), input: z.unknown() });
@@ -688,19 +696,10 @@ const CALLER_CHECKED: ReadonlySet<string> = new Set([
   "removeSecretMember",
 ]);
 
-const protocolOf = (operation: string): { Oldest: number; Version: number } => {
-  if (operation === "listPrebuilds" || operation === "listLatestPrebuilds" || operation === "listSessions") {
-    return LatestProtocol;
-  }
-  if (operation === "hostMessage" || operation === "prepareOffer") {
-    return { Oldest: LatestProtocol.Version, Version: LatestProtocol.Version };
-  }
-  if (operation === "listSecretSets") return { Oldest: TenantApiProtocol.Oldest, Version: ListProtocol.Version };
-  if (CALLER_CHECKED.has(operation)) {
-    return { Oldest: SecretOwnershipProtocol.Version, Version: SecretOwnershipProtocol.Version };
-  }
-  return TenantApiProtocol;
-};
+const protocolOf = (operation: string): { Oldest: number; Version: number } =>
+  operation === "hostMessage" || operation === "prepareOffer" || CALLER_CHECKED.has(operation)
+    ? { Oldest: TenantApiProtocol.Version, Version: TenantApiProtocol.Version }
+    : TenantApiProtocol;
 
 const invalid = (operation: string, error: z.ZodError): TenantRefusal => ({
   refusal: "TenantRequestInvalid",
@@ -740,7 +739,7 @@ export const serveTenantRequest = async (
   if (operation === "listSecretSets") {
     const parsed = ListSecretSetsInput.safeParse(input);
     if (!parsed.success) return invalid(operation, parsed.error);
-    return { result: handlers.listSecretSets(parsed.data, tenantApiVersion) };
+    return { result: handlers.listSecretSets(parsed.data) };
   }
   return run(handlers, operation, input);
 };

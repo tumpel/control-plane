@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
-import { SessionPageSchema } from "@tumpel/channel-schemas";
 import {
   EventPageSchema,
   MetricSeriesSetSchema,
   MetricTurnPageSchema,
   RawTranscriptPageSchema,
   RulingMetadataSchema,
+  SessionPageSchema,
   TenantLimitsSchema,
   TenantMetricCatalogSchema,
 } from "@tumpel/schemas";

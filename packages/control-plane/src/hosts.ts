@@ -1,4 +1,4 @@
-import type { HostPatchSchema, HostSchema } from "@tumpel/channel-schemas";
+import type { HostPatchSchema, HostSchema } from "@tumpel/schemas";
 import {
   EnrolmentTokenSchema,
   type HostEnrolSchema,
@@ -17,9 +17,10 @@ import { type Refused, refuse } from "./http";
 import { newId } from "./id.ts";
 import type { Caller } from "./identity";
 import type { Env } from "./index";
+import { everyPage } from "./paging.ts";
 import { oversubscribes } from "./placement.ts";
 import { NO_SUPERVISOR_UPDATES } from "./supervisor-updates";
-import { tenantApi } from "./tenant-api.ts";
+import { type TenantResult, tenantApi } from "./tenant-api.ts";
 
 export type Host = z.infer<typeof HostSchema>;
 export type { HostEntry, HostRecord };
@@ -291,12 +292,24 @@ export const withReportedHealth = <T extends HostEntry>(
   });
 };
 
+export const everyHostUsage = (
+  env: Pick<Env, "TENANT">,
+  tenantId: string,
+): Promise<TenantResult<"listHostUsage">["usage"]> =>
+  everyPage(async (after) => {
+    const { usage, nextCursor } = await tenantApi(env.TENANT, tenantId).call("listHostUsage", {
+      tenantId,
+      ...(after === undefined ? {} : { after }),
+    });
+    return { items: usage, nextCursor };
+  });
+
 export const hostRecords = async (
   env: Pick<Env, "TENANT" | "TUMPEL_SETTINGS">,
   tenantId: string,
   hosts: HostEntry[],
 ): Promise<HostRecord[]> => {
-  const { usage } = await tenantApi(env.TENANT, tenantId).call("listHostUsage", { tenantId });
+  const usage = await everyHostUsage(env, tenantId);
   return withReportedHealth(hosts, usage);
 };
 
@@ -308,9 +321,9 @@ export const listHostRecords = async (
 export const hostReads = async (env: Env, tenantId: string, hosts: HostEntry[]): Promise<Host[]> => {
   const hostIds = hosts.map((host) => host.hostId);
   const tenant = tenantApi(env.TENANT, tenantId);
-  const [{ byHost: updates }, { usage }, protocols] = await Promise.all([
+  const [{ byHost: updates }, usage, protocols] = await Promise.all([
     tenant.call("supervisorUpdates", { hostIds }),
-    tenant.call("listHostUsage", { tenantId }),
+    everyHostUsage(env, tenantId),
     protocolsOf(env.DB, hostIds),
   ]);
   const reports = new Map(usage.map((report) => [report.hostId, report]));
@@ -477,7 +490,7 @@ export const patchHost = async (
 };
 
 const oversubscribing = async (env: Pick<Env, "TENANT">, tenantId: string, hostId: string): Promise<boolean> => {
-  const { usage } = await tenantApi(env.TENANT, tenantId).call("listHostUsage", { tenantId });
+  const usage = await everyHostUsage(env, tenantId);
   const report = usage.find((each) => each.hostId === hostId);
   return report !== undefined && oversubscribes(report.channelProtocol);
 };

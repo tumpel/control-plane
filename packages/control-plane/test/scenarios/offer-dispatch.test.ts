@@ -42,7 +42,7 @@ test("an unacked offer is resent with the secret set used to build each grant", 
       now: Date.now(),
     }),
   );
-  assert.ok(written.ok);
+  assert.ok("ok" in written && written.ok);
   const { secretSetId } = written.value;
   const patched = PatchPersonaResultSchema.parse(
     await world.call("patchPersona", {

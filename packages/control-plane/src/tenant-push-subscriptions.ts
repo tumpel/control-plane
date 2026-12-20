@@ -5,7 +5,7 @@ import {
   PushSubscriptionSchema,
   TenantEventSchema,
 } from "@tumpel/schemas";
-import { and, desc, eq, inArray, isNull, lte, ne, notExists, sql as sqlExpression } from "drizzle-orm";
+import { and, desc, eq, exists, inArray, isNull, lte, ne, notExists, sql as sqlExpression } from "drizzle-orm";
 import { v5 as uuidV5 } from "uuid";
 import type { z } from "zod";
 import { errorOf, retryableStatus } from "./backoff.ts";
@@ -15,6 +15,8 @@ import * as tenantSchema from "./db/tenant-schema.ts";
 import { inJsonList } from "./db/values.ts";
 import { fromBase64, seal, unseal } from "./envelope.ts";
 import { githubRepository } from "./github.ts";
+import { CREATED_ORDER, keyset, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
+import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import type { NewTenantEvent } from "./tenant-events.ts";
 import { TenantTriggers } from "./tenant-triggers.ts";
 
@@ -230,16 +232,52 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
   private pushDirty = false;
   private pushing: Promise<void> | null = null;
 
-  protected listPushSubscriptions(tenantId: string, principalId: string): PushSubscription[] {
+  protected listPushSubscriptions({
+    tenantId,
+    principalId,
+    search,
+    order = "CreatedDescending",
+    limit = PAGE_LIMIT,
+    after,
+    event,
+  }: TenantInput<"listPushSubscriptions">): TenantResult<"listPushSubscriptions"> {
     const db = durableDb(this.ctx.storage, tenantSchema);
-    return toPushSubscriptions(
-      db,
-      tenantId,
-      selectPushSubscriptions(db)
-        .where(eq(pushSubscriptions.principalId, principalId))
-        .orderBy(pushSubscriptions.createdAt, pushSubscriptions.pushSubscriptionId)
-        .all(),
+    const field = orderedBy(order, CREATED_ORDER);
+    const page = keyset(order, pushSubscriptions[field], pushSubscriptions.pushSubscriptionId, after);
+    const listens =
+      event === undefined
+        ? undefined
+        : exists(
+            db
+              .select({ event: pushSubscriptionEvents.event })
+              .from(pushSubscriptionEvents)
+              .where(
+                and(
+                  eq(pushSubscriptionEvents.pushSubscriptionId, pushSubscriptions.pushSubscriptionId),
+                  eq(pushSubscriptionEvents.event, event),
+                ),
+              ),
+          );
+    const rows = selectPushSubscriptions(db)
+      .where(
+        and(
+          eq(pushSubscriptions.principalId, principalId),
+          searched(search, pushSubscriptions.endpoint),
+          listens,
+          page.where,
+        ),
+      )
+      .orderBy(...page.orderBy)
+      .limit(limit + 1)
+      .all();
+    const { items, nextCursor } = pageOf(
+      toPushSubscriptions(db, tenantId, rows),
+      limit,
+      order,
+      (subscription) => ({ id: subscription.pushSubscriptionId, key: subscription[field] }),
+      (subscription) => subscription,
     );
+    return { subscriptions: items, nextCursor };
   }
 
   protected async createPushSubscription(

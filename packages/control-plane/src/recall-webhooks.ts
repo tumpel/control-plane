@@ -1,7 +1,7 @@
 import {
+  type ConnectorDeliveredInputSchema,
+  ConnectorDeliveryHeadersSchema,
   ConnectorPathSchema,
-  type RecallDeliveredInputSchema,
-  RecallDeliveryHeadersSchema,
   RecallWakeRefusalSchema,
   TenantSchema,
 } from "@tumpel/schemas";
@@ -50,14 +50,14 @@ export const handleRecallWebhook = async (request: Request, url: URL, env: Env):
     .where(eq(tenants.tenantId, tenantId))
     .get();
   if (tenant === undefined) return signatureRefused();
-  const headers = RecallDeliveryHeadersSchema.safeParse({
+  const headers = ConnectorDeliveryHeadersSchema.safeParse({
     webhookId: request.headers.get("webhook-id"),
     timestamp: request.headers.get("webhook-timestamp"),
     signature: request.headers.get("webhook-signature"),
   });
   if (!headers.success) return signatureRefused();
   const body = toBase64(new Uint8Array(await request.arrayBuffer()));
-  const { accepted } = await tenantApi(env.TENANT, tenantId).call("recallDelivered", {
+  const { accepted } = await tenantApi(env.TENANT, tenantId).call("connectorDelivered", {
     tenantId,
     connectorId,
     body,
@@ -159,12 +159,12 @@ export abstract class TenantRecallWebhooks extends TenantConnectorWebhooks {
     return { origin, accountId: account.data.accountId };
   }
 
-  protected async recallDelivered({
+  protected async connectorDelivered({
     tenantId,
     connectorId,
     body,
     headers,
-  }: z.infer<typeof RecallDeliveredInputSchema>): Promise<boolean> {
+  }: z.infer<typeof ConnectorDeliveredInputSchema>): Promise<boolean> {
     const { recallWebhooks } = tenantSchema;
     const registered = durableDb(this.ctx.storage, tenantSchema)
       .select({ secret: recallWebhooks.secret })

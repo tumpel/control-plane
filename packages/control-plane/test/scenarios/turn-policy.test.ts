@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { createECDH, randomBytes } from "node:crypto";
 import { type TestContext, test } from "node:test";
-import { SecretSetPageSchema } from "@tumpel/list-schemas";
 import {
   BoxDiskLimit,
   BoxMemoryLimit,
   ConnectorSchema,
   PersonaSchema,
   ProblemSchema,
+  SecretSetPageSchema,
   SecretSetSchema,
 } from "@tumpel/schemas";
 import { CODEX_VERSION, HARNESS_CATALOG } from "../../src/harness-catalog.ts";

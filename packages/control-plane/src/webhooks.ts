@@ -1,9 +1,16 @@
-import { WebhookEndpointCreateSchema, WebhookEndpointPathSchema, WebhookSigningKeySchema } from "@tumpel/schemas";
+import {
+  WebhookEndpointCreateSchema,
+  WebhookEndpointListQuerySchema,
+  WebhookEndpointPageSchema,
+  WebhookEndpointPathSchema,
+  WebhookSigningKeySchema,
+} from "@tumpel/schemas";
 import { json, noContent, parseBody, problem } from "./http.ts";
 import type { Caller } from "./identity.ts";
 import type { Env } from "./index.ts";
 import { keyStoreOf } from "./key-store.ts";
 import { ownerRequired } from "./members.ts";
+import { listQuery, pagedQuery } from "./paging.ts";
 import { tenantApi } from "./tenant-api.ts";
 import { webhookSenderName } from "./webhook-sender.ts";
 import { webhookPublicKey } from "./webhook-signing.ts";
@@ -58,7 +65,17 @@ export const handleWebhooks = async (
     );
   }
   if (url.pathname === ENDPOINTS_PATH && request.method === "GET") {
-    return json((await tenant.call("listWebhookEndpoints", { tenantId: caller.tenantId })).endpoints);
+    const query = listQuery(
+      url,
+      pagedQuery(WebhookEndpointListQuerySchema, "CreatedDescending"),
+      "webhookEndpoints.list",
+    );
+    if (!query.ok) return query.response;
+    const { endpoints, nextCursor } = await tenant.call("listWebhookEndpoints", {
+      tenantId: caller.tenantId,
+      ...query.value,
+    });
+    return json(WebhookEndpointPageSchema.parse({ items: endpoints, nextCursor }));
   }
   if (url.pathname === ENDPOINTS_PATH) {
     const refused = writeRefused(caller, "webhookEndpoints.create");

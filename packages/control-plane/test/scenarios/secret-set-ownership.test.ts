@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { SecretSetPageSchema } from "@tumpel/list-schemas";
 import {
   PersonaSchema,
   PrepareOfferResultSchema,
   ProblemSchema,
   RemoveSecretMemberResultSchema,
+  SecretSetPageSchema,
   SecretSetSchema,
   SetSecretMemberResultSchema,
   StartedSessionSchema,

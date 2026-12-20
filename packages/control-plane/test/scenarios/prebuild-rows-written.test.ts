@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PrebuildPageSchema } from "@tumpel/list-schemas";
-import { PrebuildFailureSchema, PrebuildSchema } from "@tumpel/schemas";
+import { PrebuildFailureSchema, PrebuildPageSchema, PrebuildSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { failsSnapshot, inWorld, snapshotAsked, TENANT_ID } from "./harness/snapshots.ts";
 

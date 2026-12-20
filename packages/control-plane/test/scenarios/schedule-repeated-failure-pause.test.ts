@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { test } from "node:test";
-import { SessionPageSchema } from "@tumpel/channel-schemas";
 import {
   ArmedScheduleSchema,
   EventFrameSchema,
@@ -10,6 +9,7 @@ import {
   PersonaSchema,
   ScheduleTriggerSourceSchema,
   SecretSetSchema,
+  SessionPageSchema,
   SessionSchema,
   StartedSessionSchema,
   SubscriptionSchema,

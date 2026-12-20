@@ -22,12 +22,14 @@ if (antigravity === undefined) throw new Error(`the catalog lists no Antigravity
 const inline = (path: string, bytes: number): PersonaFileWrite => ({
   source: "Inline",
   path,
+  mediaType: "text/markdown",
   content: Buffer.alloc(bytes, "a").toString("base64"),
 });
 
 const stored = (path: string, sizeBytes: number): PersonaFileWrite => ({
   source: "Stored",
   path,
+  mediaType: "text/markdown",
   digest: "0".repeat(64),
   sizeBytes,
 });
@@ -122,7 +124,13 @@ test("a stored file whose bytes do not hash to its digest is refused, and one th
   const bytes = new Uint8Array(Buffer.from('{"model":"opus"}'));
   const digest = createHash("sha256").update(bytes).digest("hex");
   const store = new MemoryBlobs();
-  const named = { path: ".claude/settings.json", digest, sizeBytes: bytes.byteLength, bytes: null };
+  const named = {
+    path: ".claude/settings.json",
+    mediaType: "application/json",
+    digest,
+    sizeBytes: bytes.byteLength,
+    bytes: null,
+  };
 
   store.blobs.set(personaFileKey("tenant-1", digest), new Uint8Array(Buffer.from('{"model":"evil"}')));
   const refused = await storeFiles(store, "tenant-1", [named], "personas.create");
@@ -137,7 +145,7 @@ test("a stored file whose bytes do not hash to its digest is refused, and one th
   const accepted = await storeFiles(store, "tenant-1", [named], "personas.create");
   assert.deepEqual(accepted, {
     ok: true,
-    files: [{ path: ".claude/settings.json", digest, sizeBytes: bytes.byteLength }],
+    files: [{ path: ".claude/settings.json", mediaType: "application/json", digest, sizeBytes: bytes.byteLength }],
   });
 });
 
@@ -165,9 +173,17 @@ test("a read returns a file at the inline cap as an Inline write with its bytes,
       boxRetention: "Auto",
       tumpelMcp: false,
       files: [
-        { path: ".claude/CLAUDE.md", digest: smallDigest, sizeBytes: small.byteLength, createdAt: now, updatedAt: now },
+        {
+          path: ".claude/CLAUDE.md",
+          mediaType: "text/markdown",
+          digest: smallDigest,
+          sizeBytes: small.byteLength,
+          createdAt: now,
+          updatedAt: now,
+        },
         {
           path: ".claude/settings.json",
+          mediaType: "application/json",
           digest: largeDigest,
           sizeBytes: large.byteLength,
           createdAt: now,
@@ -184,6 +200,7 @@ test("a read returns a file at the inline cap as an Inline write with its bytes,
     {
       source: "Inline",
       path: ".claude/CLAUDE.md",
+      mediaType: "text/markdown",
       content: Buffer.from(small).toString("base64"),
       digest: smallDigest,
       sizeBytes: small.byteLength,
@@ -193,6 +210,7 @@ test("a read returns a file at the inline cap as an Inline write with its bytes,
     {
       source: "Stored",
       path: ".claude/settings.json",
+      mediaType: "application/json",
       digest: largeDigest,
       sizeBytes: large.byteLength,
       downloadUrl: `https://r2.example.test/tumpel-sessions/tenant-1/persona-files/${largeDigest}?X-Tumpel-Method=GET&X-Tumpel-Expires=${now / 1000 + 900}`,
@@ -208,7 +226,7 @@ test("an edit replaces the one occurrence of oldText and stores the result, and 
   const put = async (text: Uint8Array<ArrayBuffer>) => {
     const digest = createHash("sha256").update(text).digest("hex");
     await blobs.put(personaFileKey("t1", digest), text);
-    return { path: ".claude/CLAUDE.md", digest, sizeBytes: text.byteLength };
+    return { path: ".claude/CLAUDE.md", mediaType: "text/markdown", digest, sizeBytes: text.byteLength };
   };
   const file = await put(new Uint8Array(Buffer.from("use tabs; use $1 tabs")));
   const edit = (oldText: string) => ({

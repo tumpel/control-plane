@@ -6,7 +6,7 @@ import {
   type ConnectorWebhookSchema,
   type SetStaticTokenResultSchema,
 } from "@tumpel/schemas";
-import { and, eq, inArray, lte, ne } from "drizzle-orm";
+import { and, eq, inArray, lte, ne, sql } from "drizzle-orm";
 import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
 import type { z } from "zod";
 import {
@@ -34,7 +34,9 @@ import { seal, unseal } from "./envelope.ts";
 import { type Fetch, signState } from "./github.ts";
 import { newId } from "./id.ts";
 import { keyStoreOf } from "./key-store.ts";
+import { keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import { pkcePair } from "./provider-connect.ts";
+import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { TenantMistralSignIns } from "./tenant-mistral-sign-ins";
 import { TUMPEL_CONNECTOR_ID } from "./turn-token.ts";
 
@@ -259,11 +261,34 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
     });
   }
 
-  protected listConnectors(tenantId: string, now: number): Connector[] {
-    return this.selectConnectorNames()
-      .orderBy(connectorNames.name)
-      .all()
-      .map((row) => this.presentConnector(tenantId, toNameRow(row), now));
+  protected pageConnectors({
+    tenantId,
+    now,
+    search,
+    order = "CreatedDescending",
+    limit = PAGE_LIMIT,
+    after,
+  }: TenantInput<"listConnectors">): TenantResult<"listConnectors"> {
+    const field = orderedBy(order, NAMED_ORDER);
+    const page = keyset(order, connectorNames[field], connectorNames.connectorId, after);
+    const rows = this.selectConnectorNames()
+      .where(
+        and(
+          searched(search, connectorNames.name, sql`coalesce(${staticConnectors.url}, ${oauthConnectors.url})`),
+          page.where,
+        ),
+      )
+      .orderBy(...page.orderBy)
+      .limit(limit + 1)
+      .all();
+    const { items, nextCursor } = pageOf(
+      rows,
+      limit,
+      order,
+      (row) => ({ id: row.connectorId, key: row[field] }),
+      (row) => this.presentConnector(tenantId, toNameRow(row), now),
+    );
+    return { connectors: items, nextCursor };
   }
 
   protected getConnector(tenantId: string, connectorId: string, now: number): Connector | null {

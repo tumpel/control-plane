@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { SessionPageSchema } from "@tumpel/channel-schemas";
-import { SessionSchema, StoredTurnOfferSchema } from "@tumpel/schemas";
+import { SessionPageSchema, SessionSchema, StoredTurnOfferSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { HOLDS_CHANNEL_PROTOCOL } from "../../src/channel/control.ts";
 import { loadedTenant } from "./harness/loaded-tenant.ts";

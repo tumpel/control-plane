@@ -1,5 +1,7 @@
 import {
   ArbiterCreateSchema,
+  ArbiterListQuerySchema,
+  ArbiterPageSchema,
   ArbiterPathSchema,
   ArbiterUpdateSchema,
   type MetricBatchSchema,
@@ -13,6 +15,7 @@ import { json, noContent, parseBody, problem } from "./http.ts";
 import { newId } from "./id.ts";
 import type { Caller } from "./identity.ts";
 import type { Env } from "./index.ts";
+import { listQuery, pagedQuery } from "./paging.ts";
 import { settingsOf } from "./settings.ts";
 import { askSystemOne } from "./system-one.ts";
 import { tenantApi } from "./tenant-api.ts";
@@ -276,7 +279,12 @@ export const handleArbiters = async (
   const { tenantId } = caller;
   const tenant = tenantApi(env.TENANT, tenantId);
   if (listing && method === "POST") return create(request, env, caller);
-  if (listing) return json((await tenant.call("listArbiters", { tenantId })).arbiters);
+  if (listing) {
+    const query = listQuery(url, pagedQuery(ArbiterListQuerySchema, "CreatedDescending"), "arbiters.list");
+    if (!query.ok) return query.response;
+    const { arbiters, nextCursor } = await tenant.call("listArbiters", { tenantId, ...query.value });
+    return json(ArbiterPageSchema.parse({ items: arbiters, nextCursor }));
+  }
   const raw = decodeURIComponent(matched ?? ruled ?? "");
   const path = ArbiterPathSchema.safeParse({ arbiterId: raw });
   if (!path.success) return notFound(raw);

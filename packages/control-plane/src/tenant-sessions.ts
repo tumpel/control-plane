@@ -1,7 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { MCP_PATH } from "@tumpel/api/constants";
 import { credentialProblem, type SecretMember } from "@tumpel/api/credentials";
-import { SessionSummarySchema } from "@tumpel/channel-schemas";
 import type { BoxRetentionSchema, ServeConnectorTokenResultSchema } from "@tumpel/schemas";
 import {
   CredentialHandoverSchema,
@@ -14,6 +13,7 @@ import {
   SessionSchema,
   type SessionStartSchema,
   SessionStateSchema,
+  SessionSummarySchema,
   type SessionTagsOverLimitSchema,
   type SessionTagsPatchSchema,
   type SetSessionTagsResultSchema,
@@ -29,6 +29,7 @@ import {
   TurnOfferSchema,
   TurnSchema,
   type TurnSendSchema,
+  TurnSummarySchema,
 } from "@tumpel/schemas";
 import {
   and,
@@ -133,6 +134,17 @@ import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
 import { metricSink } from "./metrics-sink.ts";
 import { CHANGE_MERGED_METRIC, changeMergedPointOf } from "./metrics-store.ts";
+import {
+  CREATED_ORDER,
+  keyset,
+  orderedBy,
+  PAGE_LIMIT,
+  pageItems,
+  pageOf,
+  searched,
+  TIMESTAMP_ORDER,
+  textMatches,
+} from "./paging.ts";
 import { personaFileKey, sha256Hex } from "./persona-files";
 import {
   type BoxSize,
@@ -223,6 +235,14 @@ export type TurnSend = z.infer<typeof TurnSendSchema>;
 export type TurnFailure = z.infer<typeof TurnFailureSchema>;
 type SessionPrebuildLayer = z.infer<typeof SessionPrebuildLayerSchema>;
 type TurnImage = z.infer<typeof TurnImageSchema>;
+type TurnSummary = z.infer<typeof TurnSummarySchema>;
+
+interface HostUsageListing {
+  where: SQL | undefined;
+  orderBy: SQL[];
+  limit: number;
+  now: number;
+}
 export type Snapshot = z.infer<typeof SnapshotSchema>;
 export type CredentialHandover = z.infer<typeof CredentialHandoverSchema>;
 export type SessionStart = z.infer<typeof SessionStartSchema>;
@@ -851,6 +871,9 @@ const turnState = (row: TurnRow, stale: StaleHosts): Record<string, unknown> => 
   if (row.state === "Completed" && row.warning !== null) return { state: row.state, warning: row.warning };
   return { state: row.state };
 };
+
+const turnSummary = ({ prompt: _prompt, goal: _goal, ...summary }: Turn): TurnSummary =>
+  TurnSummarySchema.parse(summary);
 
 const toTurn = (tenantId: string, row: TurnRow, image: TurnImage | null, stale: StaleHosts): Turn =>
   TurnSchema.parse({
@@ -3704,13 +3727,50 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return this.hostUsageWithout(tenantId, null, null);
   }
 
+  protected pageHostUsage({
+    tenantId,
+    search,
+    order = "CreatedDescending",
+    limit = PAGE_LIMIT,
+    after,
+  }: TenantInput<"listHostUsage">): TenantResult<"listHostUsage"> {
+    const { hostReports } = tenantSchema;
+    const field = orderedBy(order, TIMESTAMP_ORDER);
+    const now = Date.now();
+    const absentBefore = now - presenceGraceMs(settingsOf(this.env)) - 1;
+    const key =
+      field === "createdAt"
+        ? hostReports.createdAt
+        : query`case when ${hostReports.present} = 1 then ${now} else min(${hostReports.heardAt}, ${absentBefore}) end`;
+    const page = keyset(order, key, hostReports.hostId, after);
+    const rows = this.hostUsageWithout(tenantId, null, null, {
+      where: and(searched(search, hostReports.hostId), page.where),
+      orderBy: page.orderBy,
+      limit: limit + 1,
+      now,
+    });
+    const { items, nextCursor } = pageOf(
+      rows,
+      limit,
+      order,
+      (row) => ({ id: row.hostId, key: row[field] }),
+      (row) => row,
+    );
+    return { usage: items, nextCursor };
+  }
+
   protected underPressure(hostId: string): boolean {
     const heard = this.hostHeadroom(hostId);
     return heard !== undefined && pressureOn(heard) !== null;
   }
 
-  private hostUsageWithout(tenantId: string, sessionId: string | null, hostId: string | null): ReportedHostUsage[] {
-    const now = Date.now();
+  private hostUsageWithout(
+    tenantId: string,
+    sessionId: string | null,
+    hostId: string | null,
+    listing: HostUsageListing | null = null,
+  ): ReportedHostUsage[] {
+    const now = listing?.now ?? Date.now();
     const absentBefore = now - presenceGraceMs(settingsOf(this.env)) - 1;
     const { claudeSetups, claudeSetupWaits, hostDiskFree, hostReports } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
@@ -3785,8 +3845,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .from(hostReports)
       .leftJoin(totals, eq(totals.hostId, hostReports.hostId))
       .leftJoin(hostDiskFree, eq(hostDiskFree.hostId, hostReports.hostId))
-      .where(hostId === null ? undefined : eq(hostReports.hostId, hostId))
-      .orderBy(asc(hostReports.createdAt), asc(hostReports.hostId))
+      .where(and(hostId === null ? undefined : eq(hostReports.hostId, hostId), listing?.where))
+      .orderBy(...(listing?.orderBy ?? [asc(hostReports.createdAt), asc(hostReports.hostId)]))
+      .limit(listing?.limit ?? -1)
       .all()
       .map((row) => ({
         hostId: row.hostId,
@@ -4655,8 +4716,50 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return { kind: "Sent", steer: { steerId, turnId, prompt, state: "Pending", createdAt: now } };
   }
 
-  protected listSteers(tenantId: string, turnId: string): Steer[] | null {
-    return this.getTurn(tenantId, turnId) === null ? null : this.steerRows(turnId);
+  protected listSteers({
+    tenantId,
+    turnId,
+    search,
+    order = "CreatedDescending",
+    limit = PAGE_LIMIT,
+    after,
+    state,
+  }: TenantInput<"listSteers">): TenantResult<"listSteers"> {
+    if (this.getTurn(tenantId, turnId) === null) return { steers: null, nextCursor: null };
+    const turn = this.turnRow(turnId);
+    const ended = turn !== null && turn.state !== "Running" && turn.state !== "Offered";
+    const { steers } = tenantSchema;
+    const inState =
+      state === undefined
+        ? undefined
+        : state === "Delivered"
+          ? eq(steers.delivered, 1)
+          : (state === "TurnEnded") === ended
+            ? eq(steers.delivered, 0)
+            : query`0`;
+    const field = orderedBy(order, CREATED_ORDER);
+    const page = keyset(order, steers[field], steers.steerId, after);
+    const rows = durableDb(this.ctx.storage, tenantSchema)
+      .select()
+      .from(steers)
+      .where(and(eq(steers.turnId, turnId), searched(search, steers.prompt), inState, page.where))
+      .orderBy(...page.orderBy)
+      .limit(limit + 1)
+      .all();
+    const { items, nextCursor } = pageOf(
+      rows,
+      limit,
+      order,
+      (row) => ({ id: row.steerId, key: row[field] }),
+      ({ steerId, prompt, createdAt, delivered }): Steer => ({
+        steerId,
+        turnId,
+        prompt,
+        state: delivered === 1 ? "Delivered" : ended ? "TurnEnded" : "Pending",
+        createdAt,
+      }),
+    );
+    return { steers: items, nextCursor };
   }
 
   protected takeSteers(turnId: string): SteersTaken {
@@ -5668,13 +5771,55 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return { kind: "Tagged", session: this.tagSession(tenantId, sessionId, tags, now) };
   }
 
-  protected async listTurns(tenantId: string, sessionId: string): Promise<Turn[] | null> {
-    if (this.sessionRow(sessionId) === null) return this.queuedRead(tenantId, sessionId)?.turns ?? null;
-    const rows = await Promise.all(
-      this.turnRows(sessionId).map(async (row) => ({ ...row, line_count: await this.lineCount(tenantId, row) })),
-    );
+  protected async listTurns({
+    tenantId,
+    sessionId,
+    search,
+    order = "CreatedDescending",
+    limit = PAGE_LIMIT,
+    after,
+    state,
+  }: TenantInput<"listTurns">): Promise<TenantResult<"listTurns">> {
+    const field = orderedBy(order, TIMESTAMP_ORDER);
+    if (this.sessionRow(sessionId) === null) {
+      const queued = this.queuedRead(tenantId, sessionId);
+      if (queued === null) return { turns: null, nextCursor: null };
+      const listed = queued.turns.filter(
+        (turn) => (state === undefined || turn.state === state) && textMatches(search, turn.prompt),
+      );
+      const { items, nextCursor } = pageItems(listed, { order, limit, after }, (turn) => ({
+        id: turn.turnId,
+        key: turn[field],
+      }));
+      return { turns: items.map(turnSummary), nextCursor };
+    }
     const stale = this.staleHosts();
-    return rows.map((row) => toTurn(tenantId, row, this.turnImage(row.turn_id), stale));
+    const onStale = inJsonList(turns.hostId, [...stale.keys()]);
+    const inState =
+      state === undefined
+        ? undefined
+        : state === "Unknown"
+          ? and(inArray(turns.state, IN_FLIGHT), onStale)
+          : IN_FLIGHT.includes(state)
+            ? and(eq(turns.state, state), not(onStale))
+            : eq(turns.state, state);
+    const page = keyset(order, turns[field], turns.turnId, after);
+    const rows = this.selectTurns()
+      .where(and(eq(turns.sessionId, sessionId), searched(search, turns.prompt), inState, page.where))
+      .orderBy(...page.orderBy)
+      .limit(limit + 1)
+      .all();
+    const counted = await Promise.all(
+      rows.map(async (row) => ({ ...row, line_count: await this.lineCount(tenantId, row) })),
+    );
+    const { items, nextCursor } = pageOf(
+      counted,
+      limit,
+      order,
+      (row) => ({ id: row.turn_id, key: field === "createdAt" ? row.created_at : row.updated_at }),
+      (row) => turnSummary(toTurn(tenantId, row, this.turnImage(row.turn_id), stale)),
+    );
+    return { turns: items, nextCursor };
   }
 
   private turnRows(sessionId: string): TurnRow[] {
@@ -5792,37 +5937,115 @@ export abstract class TenantSessions extends DurableObject<Env> {
     });
   }
 
-  protected listStopFailures(tenantId: string, sessionId: string): StopFailure[] | null {
-    if (this.sessionRow(sessionId) === null) return null;
+  protected listStopFailures({
+    tenantId,
+    sessionId,
+    search,
+    order = "CreatedDescending",
+    limit = PAGE_LIMIT,
+    after,
+    reason,
+  }: TenantInput<"listStopFailures">): TenantResult<"listStopFailures"> {
+    if (this.sessionRow(sessionId) === null) return { failures: null, nextCursor: null };
     const { stopFailures } = tenantSchema;
-    return durableDb(this.ctx.storage, tenantSchema)
+    const field = orderedBy(order, CREATED_ORDER);
+    const page = keyset(order, stopFailures[field], stopFailures.stopFailureId, after);
+    const rows = durableDb(this.ctx.storage, tenantSchema)
       .select()
       .from(stopFailures)
-      .where(eq(stopFailures.sessionId, sessionId))
-      .orderBy(asc(stopFailures.createdAt), asc(stopFailures.stopFailureId))
-      .all()
-      .map((row) => StopFailureSchema.parse({ ...row, tenantId }));
+      .where(
+        and(
+          eq(stopFailures.sessionId, sessionId),
+          searched(search, stopFailures.detail),
+          reason === undefined ? undefined : eq(stopFailures.reason, reason),
+          page.where,
+        ),
+      )
+      .orderBy(...page.orderBy)
+      .limit(limit + 1)
+      .all();
+    const { items, nextCursor } = pageOf(
+      rows,
+      limit,
+      order,
+      (row) => ({ id: row.stopFailureId, key: row[field] }),
+      (row) => StopFailureSchema.parse({ ...row, tenantId }),
+    );
+    return { failures: items, nextCursor };
   }
 
-  protected listSnapshots(tenantId: string, sessionId: string): Snapshot[] | null {
-    if (this.sessionRow(sessionId) === null) return null;
-    return this.selectSnapshotOutcomes("sessionId", sessionId)
-      .orderBy(({ snapshotSeq }) => asc(snapshotSeq))
-      .all()
-      .map((row) => toSnapshot(tenantId, row));
+  protected listSnapshots({
+    tenantId,
+    sessionId,
+    search,
+    order = "CreatedDescending",
+    limit = PAGE_LIMIT,
+    after,
+    turnId,
+  }: TenantInput<"listSnapshots">): TenantResult<"listSnapshots"> {
+    if (this.sessionRow(sessionId) === null) return { snapshots: null, nextCursor: null };
+    const outcomes = this.selectSnapshotOutcomes("sessionId", sessionId).as("outcomes");
+    const field = orderedBy(order, TIMESTAMP_ORDER);
+    const page = keyset(order, outcomes[field], outcomes.snapshotId, after);
+    const rows = durableDb(this.ctx.storage, tenantSchema)
+      .select()
+      .from(outcomes)
+      .where(
+        and(
+          searched(search, outcomes.snapshotId, outcomes.turnId),
+          turnId === undefined ? undefined : eq(outcomes.turnId, turnId),
+          page.where,
+        ),
+      )
+      .orderBy(...page.orderBy)
+      .limit(limit + 1)
+      .all();
+    const { items, nextCursor } = pageOf(
+      rows,
+      limit,
+      order,
+      (row) => ({ id: row.snapshotId, key: row[field] }),
+      (row) => toSnapshot(tenantId, row),
+    );
+    return { snapshots: items, nextCursor };
   }
 
-  protected listCredentialHandovers(tenantId: string, sessionId: string): CredentialHandover[] | null {
-    if (this.sessionRow(sessionId) === null) return null;
+  protected listCredentialHandovers({
+    tenantId,
+    sessionId,
+    search,
+    order = "CreatedDescending",
+    limit = PAGE_LIMIT,
+    after,
+    turnId,
+  }: TenantInput<"listCredentialHandovers">): TenantResult<"listCredentialHandovers"> {
+    if (this.sessionRow(sessionId) === null) return { handovers: null, nextCursor: null };
     const { credentialHandovers, turns } = tenantSchema;
-    return durableDb(this.ctx.storage, tenantSchema)
+    const field = orderedBy(order, CREATED_ORDER);
+    const page = keyset(order, credentialHandovers[field], credentialHandovers.credentialHandoverId, after);
+    const rows = durableDb(this.ctx.storage, tenantSchema)
       .select({ ...getTableColumns(credentialHandovers), sessionId: turns.sessionId, boxId: turns.boxId })
       .from(credentialHandovers)
       .innerJoin(turns, eq(turns.turnId, credentialHandovers.turnId))
-      .where(eq(turns.sessionId, sessionId))
-      .orderBy(credentialHandovers.createdAt, rowId(credentialHandovers))
-      .all()
-      .map((row) => CredentialHandoverSchema.parse({ ...row, tenantId, variableNames: JSON.parse(row.variableNames) }));
+      .where(
+        and(
+          eq(turns.sessionId, sessionId),
+          searched(search, credentialHandovers.variableNames),
+          turnId === undefined ? undefined : eq(credentialHandovers.turnId, turnId),
+          page.where,
+        ),
+      )
+      .orderBy(...page.orderBy)
+      .limit(limit + 1)
+      .all();
+    const { items, nextCursor } = pageOf(
+      rows,
+      limit,
+      order,
+      (row) => ({ id: row.credentialHandoverId, key: row[field] }),
+      (row) => CredentialHandoverSchema.parse({ ...row, tenantId, variableNames: JSON.parse(row.variableNames) }),
+    );
+    return { handovers: items, nextCursor };
   }
 
   protected getSnapshot(tenantId: string, snapshotId: string): Snapshot | null {
@@ -5837,10 +6060,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       sessionId: snapshotTable.sessionId,
       boxId: snapshotTable.boxId,
       turnId: snapshotTable.turnId,
-      sizeBytes: query<number | null>`${snapshotTable.sizeBytes}`,
-      reason: query<string | null>`null`,
-      detail: query<string | null>`null`,
-      failedAt: query<string | null>`null`,
+      sizeBytes: query<number | null>`${snapshotTable.sizeBytes}`.as("size_bytes"),
+      reason: query<string | null>`null`.as("reason"),
+      detail: query<string | null>`null`.as("detail"),
+      failedAt: query<string | null>`null`.as("failed_at"),
       createdAt: snapshotTable.createdAt,
       updatedAt: snapshotTable.updatedAt,
     };
@@ -6195,7 +6418,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
   ): Promise<PersonaFileDownload[]> {
     const { personaFiles } = tenantSchema;
     const files = durableDb(this.ctx.storage, tenantSchema)
-      .select({ path: personaFiles.path, digest: personaFiles.digest, sizeBytes: personaFiles.sizeBytes })
+      .select({
+        path: personaFiles.path,
+        mediaType: personaFiles.mediaType,
+        digest: personaFiles.digest,
+        sizeBytes: personaFiles.sizeBytes,
+      })
       .from(personaFiles)
       .where(eq(personaFiles.personaId, personaId))
       .orderBy(personaFiles.path)
@@ -6211,7 +6439,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     for (const file of files) {
       downloads.push({
         path: file.path,
-        mediaType: UNTYPED_PERSONA_FILE,
+        mediaType: file.mediaType,
         digest: file.digest,
         sizeBytes: file.sizeBytes,
         downloadUrl: await signer.presign("GET", personaFileKey(tenantId, file.digest), seconds, new Date(now)),

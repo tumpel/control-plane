@@ -1,4 +1,4 @@
-import type { SessionSummarySchema } from "@tumpel/channel-schemas";
+import type { SessionSummarySchema } from "@tumpel/schemas";
 import {
   type ArbiterSchema,
   BoxDiskLimit,
@@ -61,12 +61,14 @@ export interface Live {
 
 export interface LocalFile {
   path: string;
+  mediaType: string;
   digest: string;
   sizeBytes: number;
   content: string | null;
 }
 
 export interface SentFile {
+  mediaType: string;
   digest: string;
   sizeBytes: number;
   content: string | null;
@@ -414,8 +416,11 @@ const planPersonas = (
       );
       continue;
     }
-    const held = new Map(current.files.map((file) => [file.path, file.digest]));
-    const files = local.map((file) => ({ file, held: held.get(file.path) === file.digest }));
+    const held = new Map(current.files.map((file) => [file.path, file]));
+    const files = local.map((file) => {
+      const stored = held.get(file.path);
+      return { file, held: stored?.digest === file.digest && stored.mediaType === file.mediaType };
+    });
     const wanted = new Set(local.map((file) => file.path));
     const removed = [...held.keys()].filter((path) => !wanted.has(path)).sort();
     const tumpelMcp = persona.tumpelMcp ?? false;
