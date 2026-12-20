@@ -1171,7 +1171,7 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
     };
   });
   t.insert(tenantSchema.prebuilds).values(prebuilds).run();
-  const done = prebuilds.filter((prebuild) => prebuild.state === "Done");
+  const done = prebuilds.filter((prebuild) => prebuild.state === "Done" || prebuild.state === "Converting");
   if (done.length > 0)
     t.insert(tenantSchema.prebuildLayers)
       .values(
@@ -1671,6 +1671,7 @@ const buildEvents = (
       subscription,
       triggerId: random.pick(triggers).triggerId,
       deliveryId: random.id(),
+      commitRange: `${random.hex(40)}..${random.hex(40)}`,
       personaId: random.pick(personas).personaId,
       principalId,
       now,
@@ -1691,6 +1692,7 @@ type EventPick = {
   subscription: { subscriptionId: string; sessionId: string; turnId: string };
   triggerId: string;
   deliveryId: string;
+  commitRange: string;
   personaId: string;
   principalId: string;
   now: number;
@@ -1790,7 +1792,7 @@ const eventOf = (type: string, at: number, pick: EventPick): NewTenantEvent => {
       return {
         event: type,
         repository: "https://github.com/acme/app",
-        commitRange: `${at}a1b2c3..${at}d4e5f6`,
+        commitRange: pick.commitRange,
         sessionId,
       };
     default:
