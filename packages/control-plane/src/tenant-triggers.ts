@@ -125,7 +125,7 @@ const scheduleLastRun = (row: TriggerRow): ScheduleLastRun => {
   return { kind: "Ran", dueAt: row.last_run_due_at, firedAt: new Date(row.last_run_fired_at).toISOString() };
 };
 
-const eventSource = (row: TriggerRow): Trigger["source"] => {
+const eventSource = (row: TriggerRow) => {
   const conditions = conditionsOf(JSON.parse(row.conditions));
   if (row.source === "GitHub" && row.event !== null) return { kind: "GitHub", event: row.event, conditions };
   if (row.source === "Connector" && row.connector_id !== null && row.connector_event !== null) {
