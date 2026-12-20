@@ -485,6 +485,36 @@ test("an older channel receives an Antigravity withdrawal on both send and repla
   }
 });
 
+test("a resend whose preparation fails and offers the next turn still welcomes the host", {
+  timeout: 5000,
+}, async () => {
+  const channel = setup();
+  const first = channel.connect();
+  await first.hello();
+  await control.send(first.connection, turnOffer, first.context);
+
+  const second = channel.connect();
+  const prepared = second.context.prepareOffer;
+  let failed = false;
+  second.context.prepareOffer = async () => {
+    if (failed) return prepared();
+    failed = true;
+    await control.send(second.connection, { ...turnOffer, turnId: "turn-2" }, second.context);
+    return { kind: "Withdrawn" };
+  };
+  await second.hello();
+
+  assert.deepEqual(
+    second.sent.map((envelope) =>
+      envelope.type === "Frame"
+        ? [envelope.seq, envelope.message.type, "turnId" in envelope.message && envelope.message.turnId]
+        : envelope.type,
+    ),
+    ["Challenge", "Welcome", [1, "TurnWithdrawn", "turn-1"], [2, "TurnOffer", "turn-2"]],
+  );
+  assert.equal(second.connection.phase === "Open" && second.connection.replayedThrough, 2);
+});
+
 test("a frame whose handling failed stays unacknowledged, so its resend is handled again and the next frame waits for it", async () => {
   const channel = setup();
   const link = channel.connect();

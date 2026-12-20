@@ -282,8 +282,9 @@ const dropAcked = (
 };
 
 const sending = new WeakMap<LedgerStore<StoredControlMessage>, Promise<void>>();
+const replaying = new WeakMap<LedgerStore<StoredControlMessage>, object>();
 
-const inSeqOrder = (context: ControlContext, task: () => Promise<void>): Promise<void> => {
+const inSeqOrder = <T>(context: ControlContext, task: () => Promise<T>): Promise<T> => {
   const turn = (sending.get(context.ledger) ?? Promise.resolve()).then(task);
   sending.set(
     context.ledger,
@@ -308,7 +309,7 @@ export const send = async (
   return inSeqOrder(context, async () => {
     const spoken = prepared ?? (await prepare(message, context));
     const current = context.connection.load();
-    if (current.phase === "Open" && frame.seq > current.replayedThrough)
+    if (current.phase === "Open" && frame.seq > current.replayedThrough && !replaying.has(context.ledger))
       context.port.send({ ...frame, message: spokenAt(spoken, current) });
   });
 };
@@ -389,8 +390,37 @@ const hello = async (
   };
 };
 
-export const welcome = (holds: BoxHold[] | null, context: ControlContext, orders: BoxOrder[] = []): Promise<void> =>
-  inSeqOrder(context, async () => {
+const replayUnacked = async (context: ControlContext, replay: object): Promise<void> => {
+  let through = 0;
+  for (;;) {
+    const connection = context.connection.load();
+    if (connection.phase !== "Open" || replaying.get(context.ledger) !== replay) return;
+    const ledger = context.ledger.load();
+    const pending = { ...ledger, unacked: ledger.unacked.filter((frame) => frame.seq > through) };
+    const resent = await resend(pending, connection.cursor, async (stored) =>
+      spokenAt(await prepare(stored, context), connection),
+    );
+    const caughtUp = await inSeqOrder(context, async () => {
+      const current = context.connection.load();
+      if (current.phase !== "Open" || replaying.get(context.ledger) !== replay) return true;
+      for (const frame of resent) context.port.send(frame);
+      if (context.ledger.load().sent !== ledger.sent) return false;
+      context.connection.save({ ...current, replayedThrough: ledger.sent });
+      replaying.delete(context.ledger);
+      return true;
+    });
+    if (caughtUp) return;
+    through = ledger.sent;
+  }
+};
+
+export const welcome = async (
+  holds: BoxHold[] | null,
+  context: ControlContext,
+  orders: BoxOrder[] = [],
+): Promise<void> => {
+  const replayed = {};
+  await inSeqOrder(context, async () => {
     const connection = context.connection.load();
     if (connection.phase !== "Welcoming") throw new Error(`Welcome reached a connection in phase ${connection.phase}`);
     const stored = context.ledger.load();
@@ -401,12 +431,13 @@ export const welcome = (holds: BoxHold[] | null, context: ControlContext, orders
       if (sequenced !== null) ledger = sequenced.ledger;
     }
     if (ledger !== stored) context.ledger.save(ledger);
-    const resent = await resend(ledger, cursor, async (stored) => spokenAt(await prepare(stored, context), connection));
     const welcomed = { type: "Welcome" as const, hostId: context.host.hostId, protocolVersion };
     context.port.send(holds === null ? welcomed : { ...welcomed, holds });
-    for (const frame of resent) context.port.send(frame);
+    replaying.set(context.ledger, replayed);
     context.connection.save({ ...connection, phase: "Open", replayedThrough: ledger.sent });
   });
+  await replayUnacked(context, replayed);
+};
 
 const helloVersion = (connection: ControlConnection, text: string, context: ControlContext): number | Received => {
   if (connection.phase === "Open") return connection.protocolVersion;
