@@ -1,20 +1,21 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BoxMemoryLimit, PersonaSchema, ProblemSchema, StartedSessionSchema } from "@tumpel/schemas";
+import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { World } from "./harness/world.ts";
 
 const PRESSURES = [
   {
     floor: "memory",
-    protocolVersion: 43,
+    protocolVersion: CHANNEL_PROTOCOL_NEWEST,
     usage: { memoryAvailableMib: 4095 },
     diskRoom: { diskAvailableMib: 500_000, diskFloorMib: 16_384 },
     detail: /host-1 reports 4095 MiB of free memory, under the 4096 MiB floor/,
   },
   {
     floor: "disk",
-    protocolVersion: 44,
+    protocolVersion: CHANNEL_PROTOCOL_NEWEST,
     usage: {},
     diskRoom: { diskAvailableMib: 16_383, diskFloorMib: 16_384 },
     detail: /host-1 reports 16383 MiB of free disk, under its 16384 MiB floor/,

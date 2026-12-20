@@ -30,7 +30,7 @@ import {
   type TurnSendSchema,
 } from "@tumpel/schemas";
 import { SessionSummarySchema } from "@tumpel/session-list-schemas";
-import { and, desc, eq, gt, inArray, like, lte, ne, or, type SQL, sql as query } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, like, lte, ne, or, sql as query, type SQL } from "drizzle-orm";
 import type { z } from "zod";
 import { boundedTo, turnFailureDetail } from "./bounded-detail.ts";
 import { HOLDS_CHANNEL_PROTOCOL } from "./channel/control.ts";
@@ -5475,7 +5475,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  private offeredLayer(session: SessionRow, buildsPrebuild: boolean, host: HostEntry, release: ReleaseRead): PrebuildLayer {
+  private offeredLayer(
+    session: SessionRow,
+    buildsPrebuild: boolean,
+    host: HostEntry,
+    release: ReleaseRead,
+  ): PrebuildLayer {
     if (!buildsPrebuild) return this.prebuildLayer(session, host, release);
     return {
       record: {
@@ -5608,10 +5613,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return Math.floor((this.uploadExpiresAt(createdAt) - now) / 1000);
   }
 
-  private async restoreChunks(
-    tenantId: string,
-    message: RestoreChunks,
-  ): Promise<RestoreDownloads> {
+  private async restoreChunks(tenantId: string, message: RestoreChunks): Promise<RestoreDownloads> {
     const now = Date.now();
     const seconds = turnCredentialSeconds(settingsOf(this.env));
     const held = [...new Set(message.chunks.map((chunk) => chunk.packDigest))].sort();

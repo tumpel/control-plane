@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ChannelProtocol, ClaudeSetupSchema, HostSchema, SecretSetSchema } from "@tumpel/schemas";
+import { ClaudeSetupSchema, HostSchema, SecretSetSchema } from "@tumpel/schemas";
 import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { type Host, queryPlan, SETTINGS, TENANT_ID, type TurnOffer, tracksWork, World } from "./harness/world.ts";
@@ -305,23 +305,6 @@ test("a Hello never fails an offered turn, however often it leaves the turn out"
   twice.quiet();
 
   assert.equal((await world.turn(turnId)).state, "Offered");
-});
-
-test(`a channel ${ChannelProtocol.Oldest} host connects and its heartbeats judge its turns`, async (t) => {
-  const world = await World.open();
-  t.after(() => world.close());
-  const host = await quietHost(world, {
-    protocolVersion: ChannelProtocol.Oldest,
-    channelProtocolOldest: ChannelProtocol.Oldest,
-  });
-  assert.equal(host.welcomedVersion(), ChannelProtocol.Oldest);
-  const offer = await running(world, host);
-
-  await host.beats();
-  assert.equal((await world.turn(offer.turnId)).state, "Running");
-
-  await host.beats({ heldTurnIds: [] });
-  assert.equal(reasonOf(await world.turn(offer.turnId)), "HostDropped");
 });
 
 test(`a channel ${CHANNEL_PROTOCOL_NEWEST} Hello is welcomed on ${CHANNEL_PROTOCOL_NEWEST}, the newest this control plane speaks`, async (t) => {

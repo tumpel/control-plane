@@ -7,6 +7,7 @@ import {
   TenantEventSchema,
   TurnSchema,
 } from "@tumpel/schemas";
+import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
@@ -15,17 +16,15 @@ const HELD = { ...DEFAULT_USAGE, diskBudgetMib: 380_000, diskHeldMib: 360_448 };
 const ROOMY = { diskAvailableMib: 120_000, diskFloorMib: 47_628 };
 
 const CASES = [
-  { protocolVersion: 43, diskOversubscriptionPercent: 0, placed: false },
-  { protocolVersion: 44, diskOversubscriptionPercent: 0, placed: false },
-  { protocolVersion: 44, diskOversubscriptionPercent: 100, placed: true },
-  { protocolVersion: 43, diskOversubscriptionPercent: 100, placed: false },
+  { diskOversubscriptionPercent: 0, placed: false },
+  { diskOversubscriptionPercent: 100, placed: true },
 ];
 
-for (const { protocolVersion, diskOversubscriptionPercent, placed } of CASES) {
-  test(`a 32768 MiB box disk with 360448 of 380000 MiB held at ${diskOversubscriptionPercent}% on a v${protocolVersion} host is ${placed ? "placed" : "queued"}`, async (t) => {
+for (const { diskOversubscriptionPercent, placed } of CASES) {
+  test(`a 32768 MiB box disk with 360448 of 380000 MiB held at ${diskOversubscriptionPercent}% is ${placed ? "placed" : "queued"}`, async (t) => {
     const world = await World.open();
     t.after(() => world.close());
-    const host = await world.online(world.owner, "host-1", { protocolVersion, usage: HELD, diskRoom: ROOMY });
+    const host = await world.online(world.owner, "host-1", { usage: HELD, diskRoom: ROOMY });
     const patched = await world.fetch(
       world.owner,
       "PATCH",
@@ -65,7 +64,7 @@ for (const { protocolVersion, diskOversubscriptionPercent, placed } of CASES) {
 test("a heartbeat sample and an earlier offer still restoring leave too little room above the floor for another box, so a start waits Queued", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: 44, diskRoom: ROOMY });
+  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST, diskRoom: ROOMY });
   const session = await world.startSession({ prompt: "start work", tags: [] });
   const first = host.takeOffer();
   await host.claims(first);
@@ -103,11 +102,15 @@ test("a heartbeat sample and an earlier offer still restoring leave too little r
   assert.equal(host.holds("TurnOffer"), false);
 });
 
-test("raising a v44 host's disk percentage with one allowance above the floor appends CapacityAvailable and offers the turn waiting for disk at the next heartbeat", async (t) => {
+test("raising a host's disk percentage with one allowance above the floor appends CapacityAvailable and offers the turn waiting for disk at the next heartbeat", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const diskRoom = { diskAvailableMib: 47_628 + 8192, diskFloorMib: 47_628 };
-  const host = await world.online(world.owner, "host-1", { protocolVersion: 44, usage: HELD, diskRoom });
+  const host = await world.online(world.owner, "host-1", {
+    protocolVersion: CHANNEL_PROTOCOL_NEWEST,
+    usage: HELD,
+    diskRoom,
+  });
   const patch = (diskOversubscriptionPercent: number) =>
     world.fetch(world.owner, "PATCH", `/v1/hosts/${host.hostId}`, JSON.stringify({ diskOversubscriptionPercent }));
   const personaId = await mcpPersona(world);
@@ -161,7 +164,7 @@ test("free disk rising past a small queued box that waits on memory, then by 716
   const world = await World.open();
   t.after(() => world.close());
   const diskRoom = { diskAvailableMib: 47_628 + 8192 + 4096, diskFloorMib: 47_628 };
-  const host = await world.online(world.owner, "host-1", { protocolVersion: 44, diskRoom });
+  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST, diskRoom });
   const waiting = await world.startSession({ prompt: "start work", tags: [] });
   const first = host.takeOffer();
   await host.claims(first);
@@ -224,12 +227,15 @@ test("free disk rising past a small queued box that waits on memory, then by 716
 test("a turn requeued off a revoked host onto a host short of disk is offered once that host's free disk rises by half an allowance to its threshold", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const revoked = await world.online(world.owner, "host-1", { protocolVersion: 44, diskRoom: ROOMY });
+  const revoked = await world.online(world.owner, "host-1", {
+    protocolVersion: CHANNEL_PROTOCOL_NEWEST,
+    diskRoom: ROOMY,
+  });
   revoked.quiet();
   await world.startSession({ prompt: "wait for the claim", tags: [] });
   const unclaimed = revoked.takeOffer();
   const diskRoom = { diskAvailableMib: 47_628 + 4096, diskFloorMib: 47_628 };
-  const host = await world.online(world.owner, "host-2", { protocolVersion: 44, diskRoom });
+  const host = await world.online(world.owner, "host-2", { protocolVersion: CHANNEL_PROTOCOL_NEWEST, diskRoom });
   host.quiet();
   for (let beat = 0; beat < 3; beat++) await host.reports({});
   const revoke = await world.fetch(world.owner, "POST", `/v1/hosts/${revoked.hostId}/revoke`, "{}");

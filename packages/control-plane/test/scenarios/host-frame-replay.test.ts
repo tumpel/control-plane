@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { ClaudeSetupSchema, SecretSetSchema } from "@tumpel/schemas";
-import { z } from "zod";
 import type { HostMessage } from "./harness/supervisor.ts";
 import { TENANT_ID, UNMETERED, World } from "./harness/world.ts";
 

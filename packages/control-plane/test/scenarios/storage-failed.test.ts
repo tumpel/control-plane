@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ChannelProtocol, FailedTurnSchema, PersonaMetadataListSchema, ProblemSchema } from "@tumpel/schemas";
+import { FailedTurnSchema, PersonaMetadataListSchema, ProblemSchema } from "@tumpel/schemas";
 import { z } from "zod";
+import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
 import { World } from "./harness/world.ts";
 
 const DASHBOARD = "https://app.scenario.test";
@@ -69,7 +70,7 @@ test("a turn whose offer settings put fails answers Failed StorageFailed and is 
 test("a warm box whose replayed offer meets a storage failure is welcomed and its turn fails StorageFailed", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
+  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
   const session = await world.startSession({ prompt: "finish and stay warm", tags: [], boxRetention: "Warm" });
   const first = host.takeOffer();
   await host.claims(first);
@@ -99,7 +100,7 @@ test("a warm box whose replayed offer meets a storage failure is welcomed and it
 test("a replayed offer for the box BoxGone left is withdrawn, and the offer on the turn's new box stands", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: 45 });
+  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
   const session = await world.startSession({ prompt: "finish and stay warm", tags: [], boxRetention: "Warm" });
   const first = host.takeOffer();
   await host.claims(first);

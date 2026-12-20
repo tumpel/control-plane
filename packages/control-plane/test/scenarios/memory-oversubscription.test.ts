@@ -5,22 +5,22 @@ import {
   PersonaSchema,
   ProblemSchema,
   SecretSetSchema,
-  StartedSessionSchema,
   StartSessionResultSchema,
   TenantEventSchema,
   TurnSchema,
 } from "@tumpel/schemas";
+import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
 import { RELEASE_CACHE_MS } from "../../src/releases.ts";
 import { request } from "./harness/server.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
 
-const startOnHeldHost = async (t: TestContext, protocolVersion: number) => {
+const startOnHeldHost = async (t: TestContext) => {
   const world = await World.open();
   t.after(() => world.close());
   const usage = { ...DEFAULT_USAGE, memoryBudgetMib: 36130, memoryHeldMib: 34816, memoryAvailableMib: 34787 };
-  const host = await world.online(world.owner, "host-1", { protocolVersion, usage });
+  const host = await world.online(world.owner, "host-1", { usage });
   const listed = await world.fetch(world.owner, "GET", "/v1/personas");
   const [persona] = PersonaSchema.array().parse(await listed.json());
   assert.ok(persona);
@@ -129,16 +129,10 @@ const patchRequest = (world: World, hostId: string, memoryOversubscriptionPercen
     body: JSON.stringify({ memoryOversubscriptionPercent }),
   });
 
-const heldOnFullHost = async (
-  t: TestContext,
-  percent: number,
-  memoryHeldMib: number,
-  crew = false,
-  hello: { channelProtocolOldest?: undefined } = {},
-) => {
+const heldOnFullHost = async (t: TestContext, percent: number, memoryHeldMib: number, crew = false) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: 43, ...hello });
+  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
   const patched = await world.fetch(
     world.owner,
     "PATCH",
@@ -169,20 +163,13 @@ const heldOnFullHost = async (
   return { world, host, personaId, held, worker, cold };
 };
 
-test("a v43 host admits a 4096 MiB box with 34816 of 36130 MiB held", async (t) => {
-  const { host, started } = await startOnHeldHost(t, 43);
+test("a host admits a 4096 MiB box with 34816 of 36130 MiB held", async (t) => {
+  const { host, started } = await startOnHeldHost(t);
   assert.equal(started.status, 200, await started.clone().text());
   assert.equal(host.takeOffer().boxMemoryMib, 4096);
 });
 
-test("a v42 host queues a 4096 MiB box with 34816 of 36130 MiB held against its bare budget", async (t) => {
-  const { host, started } = await startOnHeldHost(t, 42);
-  assert.equal(started.status, 200, await started.clone().text());
-  assert.equal(StartedSessionSchema.parse(await started.json()).session.state, "Queued");
-  assert.equal(host.holds("TurnOffer"), false);
-});
-
-test("a disk percentage raise appends nothing, and only a raise of a v43 host's memory percentage appends CapacityAvailable and offers the held turn at once", async (t) => {
+test("a disk percentage raise appends nothing, and only a raise of a host's memory percentage appends CapacityAvailable and offers the held turn at once", async (t) => {
   const { world, host, held, worker, cold } = await heldOnFullHost(t, 10, 33000, true);
   assert.ok(cold);
   await world.subscribe(worker.session, {
@@ -233,18 +220,6 @@ test("a disk percentage raise appends nothing, and only a raise of a v43 host's 
   assert.equal(host.takeOffer().turnId, held.turnId);
 });
 
-test("a memory percentage raise on a v43 host whose Hello left out its oldest channel protocol offers the held turn at once", async (t) => {
-  const { world, host, held } = await heldOnFullHost(t, 10, 33000, false, { channelProtocolOldest: undefined });
-  const raised = await world.fetch(
-    world.owner,
-    "PATCH",
-    `/v1/hosts/${host.hostId}`,
-    JSON.stringify({ memoryOversubscriptionPercent: 25 }),
-  );
-  assert.equal(raised.status, 200, await raised.clone().text());
-  assert.equal(host.takeOffer().turnId, held.turnId);
-});
-
 test("a percentage decrease committed while a held turn's placement reads the release keeps the turn held", async (t) => {
   const { world, host, held } = await heldOnFullHost(t, 25, 36500);
   await world.passes(RELEASE_CACHE_MS + 1);
@@ -266,7 +241,7 @@ test("a heartbeat and a later start's drain racing for one queued start waiting 
   const world = await World.open();
   t.after(() => world.close());
   const usage = { ...DEFAULT_USAGE, memoryBudgetMib: 4000 };
-  const host = await world.online(world.owner, "host-1", { protocolVersion: 43, usage });
+  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST, usage });
   const zeroed = await world.fetch(
     world.owner,
     "PATCH",
@@ -308,9 +283,9 @@ test("a setup moved by a heartbeat while the old host's dispatch waits is offere
   const world = await World.open();
   t.after(() => world.close());
   const usage = { ...DEFAULT_USAGE, memoryBudgetMib: 6000 };
-  const small = await world.online(world.owner, "small", { protocolVersion: 43, usage });
+  const small = await world.online(world.owner, "small", { protocolVersion: CHANNEL_PROTOCOL_NEWEST, usage });
   const busy = await world.online(world.owner, "busy", {
-    protocolVersion: 43,
+    protocolVersion: CHANNEL_PROTOCOL_NEWEST,
     usage: { ...usage, memoryHeldMib: 6000 },
   });
   for (const host of [small, busy]) {

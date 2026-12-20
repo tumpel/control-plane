@@ -18,12 +18,7 @@ import {
 } from "../../../src/channel/protocol.ts";
 import { openSocket } from "./server.ts";
 
-const REPLIES = new Set([
-  "RestoreDownloads",
-  "TurnClaimed",
-  "BoxDiscard",
-  "ClaudeSetupBoxDiscard",
-]);
+const REPLIES = new Set(["RestoreDownloads", "TurnClaimed", "BoxDiscard", "ClaudeSetupBoxDiscard"]);
 
 export const GIVE_UP_MS = 60_000;
 export const LINES_PER_BATCH = 200;

@@ -9,6 +9,7 @@ import {
   StartSessionResultSchema,
   TurnSchema,
 } from "@tumpel/schemas";
+import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { World } from "./harness/world.ts";
 
@@ -191,10 +192,10 @@ test("a setup refused beside a paused host and a host short of disk tells the pe
   );
 });
 
-test("a resume whose wake fails after the write is retried, and the retry offers the queued start and the held turn on a v42 host with no heartbeat", async (t) => {
+test("a resume whose wake fails after the write is retried, and the retry offers the queued start and the held turn on a host with no heartbeat", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "only", { protocolVersion: 42 });
+  const host = await world.online(world.owner, "only", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
   const cold = await world.startSession({ prompt: "leave a stopped session", tags: [] });
   const coldOffer = host.takeOffer();
   await host.claims(coldOffer);
@@ -236,10 +237,10 @@ test("a resume whose wake fails after the write is retried, and the retry offers
   );
 });
 
-test("a percentage raise on a v42 host leaves the tenant unwoken, and a resume of the same host wakes it", async (t) => {
+test("a percentage raise on a paused host leaves the tenant unwoken, and a resume of the same host wakes it", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "only", { protocolVersion: 42 });
+  const host = await world.online(world.owner, "only", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
   await pause(world, host.hostId);
   const wakes = t.mock.method(world.tenantOperations(), "hostAdmissionRaised");
   const patch = (body: object) => world.fetch(world.owner, "PATCH", `/v1/hosts/${host.hostId}`, JSON.stringify(body));

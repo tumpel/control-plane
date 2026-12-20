@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { PersonaSchema, StartedSessionSchema } from "@tumpel/schemas";
+import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { World } from "./harness/world.ts";
 
-test("a v52 host's suspended disks queue a default 131072 MiB start one MiB over budget, a heartbeat lowering only them offers it, and they add to that unacknowledged offer so a second start queues", async (t) => {
+test("a host's suspended disks queue a default 131072 MiB start one MiB over budget, a heartbeat lowering only them offers it, and they add to that unacknowledged offer so a second start queues", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", {
-    protocolVersion: 52,
+    protocolVersion: CHANNEL_PROTOCOL_NEWEST,
     usage: { ...DEFAULT_USAGE, diskBudgetMib: 300_000, diskHeldMib: 0, suspendedDiskMib: 168_929 },
     diskRoom: { diskAvailableMib: 1_000_000, diskFloorMib: 47_628 },
   });

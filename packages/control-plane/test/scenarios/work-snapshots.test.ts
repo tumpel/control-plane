@@ -41,7 +41,10 @@ const prebuildLayer = async (world: World, host: Host): Promise<{ storageKey: st
   await host.completes(build as never);
   const request = snapshotAsked(host, build.sessionId);
   assert.equal(request.capture, "Layer");
-  assert.match(request.storageKey, new RegExp(`^${TENANT_ID}/${build.sessionId}/layer/00000001-${request.snapshotId}$`));
+  assert.match(
+    request.storageKey,
+    new RegExp(`^${TENANT_ID}/${build.sessionId}/layer/00000001-${request.snapshotId}$`),
+  );
   const body = "the prebuild's upper as one SquashFS";
   await host.uploadsSnapshot(request, body);
   await releasesBoxes(host);
@@ -101,10 +104,7 @@ test("a SnapshotDone whose size object storage does not hold keeps the previous 
 
   const notStored = z.object({ reason: z.string() }).parse(await host.next("SnapshotNotStored"));
   assert.equal(notStored.reason, "Rejected");
-  assert.equal(
-    world.tenantSql().exec("SELECT 1 FROM snapshots WHERE session_id = ?", sessionId).toArray().length,
-    0,
-  );
+  assert.equal(world.tenantSql().exec("SELECT 1 FROM snapshots WHERE session_id = ?", sessionId).toArray().length, 0);
 });
 
 test("a cold send offers the session's work snapshot with the newest prebuild layer of its repository", async (t) => {

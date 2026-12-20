@@ -40,6 +40,7 @@ import {
 } from "@tumpel/schemas";
 import { SessionPageSchema } from "@tumpel/session-list-schemas";
 import { z } from "zod";
+import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
 import {
   ANTIGRAVITY_VERSION,
   CLAUDE_CODE_VERSION,
@@ -48,7 +49,6 @@ import {
   MISTRAL_VIBE_VERSION,
   PI_VERSION,
 } from "../../src/harness-catalog.ts";
-import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
 import { newId } from "../../src/id.ts";
 import type { ReleaseManifest } from "../../src/releases.ts";
 import { steerSettings } from "../../src/steer.ts";
