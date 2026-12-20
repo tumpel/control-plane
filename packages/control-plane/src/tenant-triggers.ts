@@ -1,5 +1,4 @@
 import {
-  type CreateTriggerResultSchema,
   type ScheduleLastRunSchema,
   type ScheduleStateSchema,
   type TriggerCreateSchema,
@@ -22,7 +21,7 @@ import type { Refused } from "./http.ts";
 import { newId } from "./id.ts";
 import { placed, sendFailure, sessionNotFound } from "./sessions.ts";
 import { apiOriginOf } from "./settings.ts";
-import type { TenantInput } from "./tenant-api.ts";
+import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import type { NewTenantEvent } from "./tenant-events.ts";
 import { nextScheduleDue, type ScheduleWhen } from "./tenant-schedules.ts";
 import type { Claim, StartInput, TurnSettled } from "./tenant-sessions.ts";
@@ -39,7 +38,7 @@ type TriggerCreate = z.infer<typeof TriggerCreateSchema>;
 type TriggerPatch = z.infer<typeof TriggerPatchSchema>;
 type TriggerFired = z.infer<typeof TriggerFiredInputSchema>;
 type TriggerStartRefusal = z.infer<typeof TriggerStartRefusalSchema>;
-type Created = z.infer<typeof CreateTriggerResultSchema>["created"];
+type Created = TenantResult<"createTrigger">["created"];
 type Updated = z.infer<typeof UpdateTriggerResultSchema>["updated"];
 type Fired = z.infer<typeof TriggerFiredResultSchema>["fired"];
 type Origin = { kind: "Trigger"; triggerId: string; deliveryId: string };
@@ -359,7 +358,17 @@ export abstract class TenantTriggers extends TenantWebhooks {
     if (session.personaId !== create.personaId || session.model !== create.model) {
       return { kind: "SessionMismatch", personaId: session.personaId, model: session.model };
     }
-    if (create.source.kind === "Schedule") return null;
+    const { source } = create;
+    if (source.kind === "Connector") {
+      const { sessionConnectors } = tenantSchema;
+      const attached = db
+        .select({ sessionId: sessionConnectors.sessionId })
+        .from(sessionConnectors)
+        .where(and(eq(sessionConnectors.sessionId, sessionId), eq(sessionConnectors.connectorId, source.connectorId)))
+        .get();
+      if (attached === undefined) return { kind: "ConnectorNotAttached" };
+    }
+    if (source.kind === "Schedule") return null;
     const held = (where: SQL | undefined): number =>
       db
         .select({ held: count() })

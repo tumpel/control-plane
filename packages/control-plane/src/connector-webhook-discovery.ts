@@ -17,7 +17,7 @@ const DocumentSchema = z.object({
 });
 
 type Discovery =
-  | { kind: "Discovered"; events: string[]; create: URL; deletePath: string }
+  | { kind: "Discovered"; events: string[]; create: URL; remove: URL }
   | { kind: "Failed"; detail: string };
 
 const operationUrl = (
@@ -91,7 +91,13 @@ export const discoverConnectorWebhook = async (
       detail: "Both subscription operations must resolve inside the document to the connector's resource origin",
     };
   }
-  return { kind: "Discovered", events: events.data, create, deletePath: remove.pathname.replace("%7Bid%7D", "{id}") };
+  return { kind: "Discovered", events: events.data, create, remove };
+};
+
+export const registrationDeleteUrl = (remove: URL, id: string): string => {
+  const target = new URL(remove);
+  target.pathname = remove.pathname.replace("%7Bid%7D", encodeURIComponent(id));
+  return target.href;
 };
 
 export const deleteWebhookRegistration = async (

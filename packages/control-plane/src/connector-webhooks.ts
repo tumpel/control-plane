@@ -1,7 +1,11 @@
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 import { advertisedWebhooksDocument, outbound } from "./connector-oauth.ts";
-import { deleteWebhookRegistration, discoverConnectorWebhook } from "./connector-webhook-discovery.ts";
+import {
+  deleteWebhookRegistration,
+  discoverConnectorWebhook,
+  registrationDeleteUrl,
+} from "./connector-webhook-discovery.ts";
 import { durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { seal } from "./envelope.ts";
@@ -49,7 +53,10 @@ export abstract class TenantConnectorWebhooks extends TenantConnectors {
     const accessToken = await this.webhookAccessToken(connectorId);
     const settled = await this.registerConnectorWebhook(tenantId, connectorId, row.url, advertised, accessToken);
     const replaced = this.ctx.storage.transactionSync(() => {
-      if (this.connectorConnectedAt(connectorId) !== connectedAt) {
+      if (
+        this.connectorConnectedAt(connectorId) !== connectedAt ||
+        this.connectorDisconnectedAt(connectorId) !== undefined
+      ) {
         return settled.kind === "Registered" ? settled.registration.deleteUrl : null;
       }
       return this.storeConnectorWebhook(connectorId, connectedAt, settled);
@@ -66,7 +73,7 @@ export abstract class TenantConnectorWebhooks extends TenantConnectors {
   ): Promise<Settled> {
     const discovered = await discoverConnectorWebhook(fetcher, connectorUrl, advertised);
     if (discovered.kind === "Failed") return { kind: "Failed", events: [], detail: discovered.detail };
-    const { events, create, deletePath } = discovered;
+    const { events, create, remove } = discovered;
     const url = new URL(connectorWebhookPath(tenantId, connectorId), apiOriginOf(this.env)).href;
     const answer = await outbound(
       fetcher,
@@ -88,7 +95,7 @@ export abstract class TenantConnectorWebhooks extends TenantConnectors {
     }
     const { id, secret } = registered.data;
     const secretSealed = await seal(await this.dataKey(), secret, webhookSecretContext(connectorId));
-    const deleteUrl = new URL(deletePath.replace("{id}", encodeURIComponent(id)), create.origin).href;
+    const deleteUrl = registrationDeleteUrl(remove, id);
     return { kind: "Registered", events, registration: { registrationId: id, deleteUrl, secretSealed } };
   }
 

@@ -121,6 +121,14 @@ const sessionMismatch = (sessionId: string, session: { personaId: string; model:
     fix: `Set personaId to ${session.personaId} and model to ${session.model}`,
   });
 
+const connectorNotAttached = (sessionId: string): Response =>
+  problem(403, {
+    code: "Forbidden",
+    title: "Session lacks the connector",
+    detail: `session ${sessionId} does not have the trigger's connector attached, so its events cannot wake it`,
+    fix: "Target a session that has the connector attached",
+  });
+
 const limitReached = (sessionId: string, scope: string): Response =>
   problem(409, {
     code: "TriggerLimitReached",
@@ -184,16 +192,7 @@ const connectorRefused = async (env: Env, caller: Caller, trigger: ConnectorDraf
         "Drop source.repository, or drop sessionId to start a fresh session",
       );
     }
-    const { session } = await tenant.call("getSession", { tenantId, sessionId });
-    if (session === null) return null;
-    const { persona } = await tenant.call("getPersona", { tenantId, personaId: session.personaId });
-    if (persona === null || persona.connectorIds.includes(connectorId)) return null;
-    return problem(403, {
-      code: "Forbidden",
-      title: "Session lacks the connector",
-      detail: `session ${sessionId} does not have connector ${connector.name} attached, so its events cannot wake it`,
-      fix: "Target a session whose persona lists the connector",
-    });
+    return null;
   }
   if (repository === undefined) {
     return invalid(
@@ -293,6 +292,7 @@ const create = async (request: Request, env: Env, caller: Caller): Promise<Respo
     if (created.kind === "NotFound") return targetNotFound(sessionId);
     if (created.kind === "SessionMismatch") return sessionMismatch(sessionId, created);
     if (created.kind === "LimitReached") return limitReached(sessionId, created.scope);
+    if (created.kind === "ConnectorNotAttached") return connectorNotAttached(sessionId);
     return targetEnded(sessionId, created.kind);
   }
   throw new Error(

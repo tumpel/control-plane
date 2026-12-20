@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
-import { ConnectorSchema } from "@tumpel/schemas";
+import { ConnectorSchema, PersonaSchema } from "@tumpel/schemas";
 import { request, ScenarioServer } from "./harness/server.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 
@@ -189,4 +189,56 @@ test("a registration that fails after a newer connect writes nothing", async (t)
   );
   assert.equal((await read()).webhook?.state, "Registered");
   assert.deepEqual(world.tenantSql().exec("SELECT detail FROM connector_webhook_failures").toArray(), []);
+});
+
+test("a registration still in flight when the credential is cleared during a running turn writes nothing", async (t) => {
+  const laterHeld = Promise.withResolvers<void>();
+  const finishLater = Promise.withResolvers<void>();
+  t.after(() => finishLater.resolve());
+  const { world, calls, connector, setToken, read } = await webhookSender(t, true, async (token) => {
+    if (token === "Bearer first-token") return Response.json({ id: "wh_first", secret: SECRET }, { status: 201 });
+    laterHeld.resolve();
+    await finishLater.promise;
+    return Response.json({ id: "wh_later", secret: SECRET }, { status: 201 });
+  });
+  const { connectorId } = connector;
+  const first = await setToken(connector.updatedAt, "first-token");
+  assert.equal(first.status, 200, await first.clone().text());
+  const [persona] = PersonaSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/personas")).json());
+  assert.ok(persona);
+  const listed = await world.fetch(
+    world.owner,
+    "PATCH",
+    `/v1/personas/${persona.personaId}`,
+    JSON.stringify({ connectorIds: [connectorId] }),
+  );
+  assert.equal(listed.status, 200, await listed.clone().text());
+  const host = await world.hostOnline("host-1");
+  await world.startSession({ prompt: "work with the connector", tags: [] });
+  await host.claims(host.takeOffer());
+
+  const later = setToken((await read()).updatedAt, "later-token");
+  await laterHeld.promise;
+  const cleared = await world.fetch(
+    world.owner,
+    "DELETE",
+    `/v1/connectors/${connectorId}/credential?updatedAt=${(await read()).updatedAt}`,
+  );
+  assert.equal(cleared.status, 200, await cleared.clone().text());
+  finishLater.resolve();
+  assert.equal((await later).status, 200);
+
+  assert.deepEqual(
+    calls.map(({ method, path, token }) => [method, path, token]),
+    [
+      ["POST", "/webhooks", "Bearer first-token"],
+      ["POST", "/webhooks", "Bearer later-token"],
+      ["DELETE", "/webhooks/wh_first", "Bearer later-token"],
+      ["DELETE", "/webhooks/wh_later", "Bearer later-token"],
+    ],
+  );
+  const current = await read();
+  assert.equal(current.status.state, "Disconnected");
+  assert.equal(current.webhook, undefined);
+  assert.deepEqual(world.tenantSql().exec("SELECT connector_id FROM connector_webhooks").toArray(), []);
 });

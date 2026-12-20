@@ -170,14 +170,18 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
       .get()?.connectedAt;
   }
 
-  private connectorStatus(connectorId: string, now: number): ConnectorStatus {
-    const db = this.connectorDb();
-    const disconnected = db
+  protected connectorDisconnectedAt(connectorId: string): number | undefined {
+    return this.connectorDb()
       .select({ disconnectedAt: connectorDisconnections.disconnectedAt })
       .from(connectorDisconnections)
       .where(eq(connectorDisconnections.connectorId, connectorId))
-      .get();
-    if (disconnected !== undefined) return { state: "Disconnected", disconnectedAt: iso(disconnected.disconnectedAt) };
+      .get()?.disconnectedAt;
+  }
+
+  private connectorStatus(connectorId: string, now: number): ConnectorStatus {
+    const db = this.connectorDb();
+    const disconnectedAt = this.connectorDisconnectedAt(connectorId);
+    if (disconnectedAt !== undefined) return { state: "Disconnected", disconnectedAt: iso(disconnectedAt) };
     const connectedAt = this.connectorConnectedAt(connectorId);
     if (connectedAt !== undefined) return { state: "Connected", connectedAt: iso(connectedAt) };
     const failure = db

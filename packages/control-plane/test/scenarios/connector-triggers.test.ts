@@ -62,26 +62,6 @@ const connectedSender = async (t: TestContext) => {
   return { world, connectorId, persona };
 };
 
-const connectorTrigger = (
-  name: string,
-  personaId: string,
-  connectorId: string,
-  fields: { event?: string; repository?: string; sessionId?: string },
-) => ({
-  name,
-  source: {
-    kind: "Connector",
-    connectorId,
-    event: fields.event ?? "run.finished",
-    conditions: [{ field: "data.status", values: ["failed"] }],
-    ...(fields.repository === undefined ? {} : { repository: fields.repository }),
-  },
-  personaId,
-  model: "opus",
-  prompt: "run {{data.runId}} failed",
-  ...(fields.sessionId === undefined ? {} : { sessionId: fields.sessionId }),
-});
-
 test("connector triggers are refused unless the connector, its catalog, the session and the persona fit", async (t) => {
   const { world, connectorId, persona } = await connectedSender(t);
   const { personaId } = persona;
@@ -89,33 +69,50 @@ test("connector triggers are refused unless the connector, its catalog, the sess
   await world.hostOnline("host-1");
   const unattached = await world.startSession({ prompt: "work without the connector", tags: [] });
   const create = (body: unknown) => world.fetch(world.owner, "POST", "/v1/triggers", JSON.stringify(body));
+  const draft = { personaId, model: "opus", prompt: "run {{data.runId}} failed" };
+  const runFinished = {
+    kind: "Connector",
+    connectorId,
+    event: "run.finished",
+    conditions: [{ field: "data.status", values: ["failed"] }],
+  };
 
   const refusals: [unknown, number, string, RegExp][] = [
-    [connectorTrigger("unknown", personaId, "missing", { repository }), 404, "NotFound", /no connector missing/],
     [
-      connectorTrigger("outside", personaId, connectorId, { event: "run.started", repository }),
+      { ...draft, name: "unknown", source: { ...runFinished, connectorId: "missing", repository } },
+      404,
+      "NotFound",
+      /no connector missing/,
+    ],
+    [
+      { ...draft, name: "outside", source: { ...runFinished, event: "run.started", repository } },
       400,
       "InvalidRequest",
       /delivers run\.finished, not run\.started/,
     ],
-    [connectorTrigger("bare", personaId, connectorId, {}), 400, "InvalidRequest", /needs source\.repository/],
+    [{ ...draft, name: "bare", source: runFinished }, 400, "InvalidRequest", /needs source\.repository/],
     [
-      connectorTrigger("unlisted", personaId, connectorId, { repository }),
+      { ...draft, name: "unlisted", source: { ...runFinished, repository } },
       400,
       "InvalidRequest",
       /does not list connector builds/,
     ],
     [
-      connectorTrigger("targeted-repository", personaId, connectorId, { repository, sessionId: unattached.sessionId }),
+      {
+        ...draft,
+        name: "targeted-repository",
+        source: { ...runFinished, repository },
+        sessionId: unattached.sessionId,
+      },
       400,
       "InvalidRequest",
       /wakes session .* on its own repository/,
     ],
     [
-      connectorTrigger("unattached", personaId, connectorId, { sessionId: unattached.sessionId }),
+      { ...draft, name: "unattached", source: runFinished, sessionId: unattached.sessionId },
       403,
       "Forbidden",
-      /does not have connector builds attached/,
+      /does not have the trigger's connector attached/,
     ],
   ];
   for (const [body, status, code, detail] of refusals) {
@@ -126,6 +123,58 @@ test("connector triggers are refused unless the connector, its catalog, the sess
     assert.match(problem.detail, detail);
   }
   assert.deepEqual(world.tenantSql().exec("SELECT trigger_id FROM triggers").toArray(), []);
+});
+
+test("a targeted connector trigger follows the session's stored connectors, not its persona's later edits", async (t) => {
+  const { world, connectorId, persona } = await connectedSender(t);
+  const { personaId } = persona;
+  const listConnectors = async (connectorIds: string[]) => {
+    const patched = await world.fetch(
+      world.owner,
+      "PATCH",
+      `/v1/personas/${personaId}`,
+      JSON.stringify({ connectorIds }),
+    );
+    assert.equal(patched.status, 200, await patched.clone().text());
+  };
+  await world.hostOnline("host-1");
+
+  await listConnectors([connectorId]);
+  const kept = await world.startSession({ prompt: "start with the connector", tags: [] });
+  await listConnectors([]);
+  const gained = await world.startSession({ prompt: "start without the connector", tags: [] });
+  await listConnectors([connectorId]);
+
+  const draft = {
+    source: {
+      kind: "Connector",
+      connectorId,
+      event: "run.finished",
+      conditions: [{ field: "data.status", values: ["failed"] }],
+    },
+    personaId,
+    model: "opus",
+    prompt: "run {{data.runId}} failed",
+  };
+  const armed = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/triggers",
+    JSON.stringify({ ...draft, name: "wake-kept", sessionId: kept.sessionId }),
+  );
+  assert.equal(armed.status, 200, await armed.clone().text());
+  assert.equal(TriggerSchema.parse(await armed.json()).sessionId, kept.sessionId);
+
+  const refused = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/triggers",
+    JSON.stringify({ ...draft, name: "wake-gained", sessionId: gained.sessionId }),
+  );
+  const problem = ProblemSchema.parse(await refused.json());
+  assert.equal(refused.status, 403, problem.detail);
+  assert.equal(problem.code, "Forbidden");
+  assert.equal(problem.fix, "Target a session that has the connector attached");
 });
 
 test("an Owner's untargeted connector trigger stays out of trigger routes and out of config apply's deletes", async (t) => {
@@ -144,9 +193,19 @@ test("an Owner's untargeted connector trigger stays out of trigger routes and ou
     world.owner,
     "POST",
     "/v1/triggers",
-    JSON.stringify(
-      connectorTrigger("run-failed", persona.personaId, connectorId, { repository: "https://github.com/acme/app" }),
-    ),
+    JSON.stringify({
+      name: "run-failed",
+      source: {
+        kind: "Connector",
+        connectorId,
+        event: "run.finished",
+        conditions: [{ field: "data.status", values: ["failed"] }],
+        repository: "https://github.com/acme/app",
+      },
+      personaId: persona.personaId,
+      model: "opus",
+      prompt: "run {{data.runId}} failed",
+    }),
   );
   assert.equal(untargeted.status, 200, await untargeted.clone().text());
   const started = TriggerSchema.parse(await untargeted.json());
@@ -161,19 +220,32 @@ test("an Owner's untargeted connector trigger stays out of trigger routes and ou
     world.owner,
     "POST",
     "/v1/triggers",
-    JSON.stringify(connectorTrigger("wake-on-run", persona.personaId, connectorId, { sessionId: attached.sessionId })),
+    JSON.stringify({
+      name: "wake-on-run",
+      source: {
+        kind: "Connector",
+        connectorId,
+        event: "run.finished",
+        conditions: [{ field: "data.status", values: ["failed"] }],
+      },
+      personaId: persona.personaId,
+      model: "opus",
+      prompt: "run {{data.runId}} failed",
+      sessionId: attached.sessionId,
+    }),
   );
   assert.equal(targeted.status, 200, await targeted.clone().text());
-  assert.equal(TriggerSchema.parse(await targeted.json()).sessionId, attached.sessionId);
+  const woken = TriggerSchema.parse(await targeted.json());
+  assert.equal(woken.sessionId, attached.sessionId);
   assert.deepEqual(world.db.sql.exec("SELECT trigger_id FROM trigger_routes").toArray(), []);
 
   const secretSet = SecretSetSchema.parse(
     await (await world.fetch(world.owner, "GET", `/v1/secret-sets/${persona.secretSetId}`)).json(),
   );
-  const planned = await world.fetch(
+  const applied = await world.fetch(
     world.owner,
     "POST",
-    "/v1/tenant-config/plan",
+    "/v1/tenant-config/apply",
     JSON.stringify({
       config: {
         personas: [
@@ -196,10 +268,12 @@ test("an Owner's untargeted connector trigger stays out of trigger routes and ou
       expiryValues: [],
     }),
   );
-  assert.equal(planned.status, 200, await planned.clone().text());
-  const { changes } = ConfigPlanSchema.parse(await planned.json());
+  assert.equal(applied.status, 200, await applied.clone().text());
+  const { changes } = ConfigPlanSchema.parse(await applied.json());
   assert.deepEqual(
     changes.filter((change) => change.resource === "Trigger"),
     [],
   );
+  const kept = TriggerSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/triggers")).json());
+  assert.deepEqual(new Set(kept), new Set([started, woken]));
 });
