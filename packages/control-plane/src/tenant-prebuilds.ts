@@ -1,9 +1,10 @@
 import { PrebuildFailureSchema, PrebuildSchema } from "@tumpel/schemas";
-import { and, asc, desc, eq, gt, inArray, lt, ne, notExists, or, sql as query, type SQL } from "drizzle-orm";
-import { alias, type SQLiteTable } from "drizzle-orm/sqlite-core";
+import { and, asc, desc, eq, gt, inArray, lt, ne, notExists, or, type SQL } from "drizzle-orm";
+import { alias, type SQLiteColumn } from "drizzle-orm/sqlite-core";
 import type { z } from "zod";
 import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
+import { containsIgnoringCase, rowId } from "./db/values.ts";
 import { type GitHubRepository, type Permissions, REPOSITORY_TOKEN, repositoryCredential } from "./github.ts";
 import type { ConfigSource } from "./prebuild-inputs.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
@@ -34,90 +35,81 @@ export interface PrebuildCommit {
 
 const { prebuildFailures, prebuildLayers, prebuildSessions, prebuilds } = tenantSchema;
 
-const rowid = (table: SQLiteTable) => query`${table}.${query.identifier("rowid")}`;
-
-const PREBUILD_COLUMNS = {
-  prebuildId: prebuilds.prebuildId,
-  personaId: prebuilds.personaId,
-  repository: prebuilds.repository,
-  inputDigest: prebuilds.inputDigest,
-  guestImageDigest: prebuilds.guestImageDigest,
-  configSource: prebuilds.configSource,
-  state: prebuilds.state,
-  startedAt: prebuilds.startedAt,
-  logUrl: prebuilds.logUrl,
-  createdAt: prebuilds.createdAt,
-  updatedAt: prebuilds.updatedAt,
-  layerDigest: prebuildLayers.layerDigest,
-  layerSizeBytes: prebuildLayers.layerSizeBytes,
-  layerFinishedAt: prebuildLayers.finishedAt,
-  failurePhase: prebuildFailures.phase,
-  failureFinishedAt: prebuildFailures.finishedAt,
-};
-
 type PrebuildRow = {
-  prebuildId: string;
-  personaId: string;
-  repository: string;
-  inputDigest: string;
-  guestImageDigest: string;
-  configSource: string;
-  state: string;
-  startedAt: string;
-  logUrl: string;
-  createdAt: number;
-  updatedAt: number;
-  layerDigest: string | null;
-  layerSizeBytes: number | null;
-  layerFinishedAt: string | null;
-  failurePhase: string | null;
-  failureFinishedAt: string | null;
+  prebuild: typeof prebuilds.$inferSelect;
+  layer: { digest: string; sizeBytes: number; finishedAt: string } | null;
+  failure: { phase: string; finishedAt: string } | null;
 };
 
-const statusOf = (row: PrebuildRow): unknown => {
-  if (row.state === "Done") {
+const statusOf = ({ prebuild, layer, failure }: PrebuildRow): unknown => {
+  if (prebuild.state === "Done") {
     return {
-      state: row.state,
-      layerDigest: row.layerDigest,
-      layerSizeBytes: row.layerSizeBytes,
-      finishedAt: row.layerFinishedAt,
+      state: prebuild.state,
+      layerDigest: layer?.digest,
+      layerSizeBytes: layer?.sizeBytes,
+      finishedAt: layer?.finishedAt,
     };
   }
-  if (row.state === "Failed") {
-    return { state: row.state, phase: row.failurePhase, finishedAt: row.failureFinishedAt };
+  if (prebuild.state === "Failed") {
+    return { state: prebuild.state, phase: failure?.phase, finishedAt: failure?.finishedAt };
   }
-  return { state: row.state };
+  return { state: prebuild.state };
 };
 
 const toPrebuild = (tenantId: string, row: PrebuildRow): Prebuild =>
   PrebuildSchema.parse({
-    prebuildId: row.prebuildId,
+    prebuildId: row.prebuild.prebuildId,
     tenantId,
-    personaId: row.personaId,
-    repository: row.repository,
-    inputDigest: row.inputDigest,
-    guestImageDigest: row.guestImageDigest,
-    configSource: row.configSource,
+    personaId: row.prebuild.personaId,
+    repository: row.prebuild.repository,
+    inputDigest: row.prebuild.inputDigest,
+    guestImageDigest: row.prebuild.guestImageDigest,
+    configSource: row.prebuild.configSource,
     status: statusOf(row),
-    startedAt: row.startedAt,
-    logUrl: row.logUrl,
-    createdAt: row.createdAt,
-    updatedAt: row.updatedAt,
+    startedAt: row.prebuild.startedAt,
+    logUrl: row.prebuild.logUrl,
+    createdAt: row.prebuild.createdAt,
+    updatedAt: row.prebuild.updatedAt,
   });
 
+const selectPrebuilds = (db: DurableDb<typeof tenantSchema>) =>
+  db
+    .select({
+      prebuild: prebuilds,
+      layer: {
+        digest: prebuildLayers.layerDigest,
+        sizeBytes: prebuildLayers.layerSizeBytes,
+        finishedAt: prebuildLayers.finishedAt,
+      },
+      failure: { phase: prebuildFailures.phase, finishedAt: prebuildFailures.finishedAt },
+    })
+    .from(prebuilds)
+    .leftJoin(prebuildLayers, eq(prebuildLayers.prebuildId, prebuilds.prebuildId))
+    .leftJoin(prebuildFailures, eq(prebuildFailures.prebuildId, prebuilds.prebuildId));
+
+const newer = alias(prebuilds, "newer");
+
+const newerPrebuild = (db: DurableDb<typeof tenantSchema>) =>
+  db
+    .select({ prebuildId: newer.prebuildId })
+    .from(newer)
+    .where(
+      and(
+        eq(newer.repository, prebuilds.repository),
+        or(
+          gt(newer.createdAt, prebuilds.createdAt),
+          and(eq(newer.createdAt, prebuilds.createdAt), gt(rowId(newer), rowId(prebuilds))),
+        ),
+      ),
+    );
+
+const pastCursor = (after: string, column: SQLiteColumn, beyond: typeof gt): SQL | undefined => {
+  const separator = after.indexOf(":");
+  const at = Number(after.slice(0, separator));
+  return or(beyond(column, at), and(eq(column, at), beyond(prebuilds.prebuildId, after.slice(separator + 1))));
+};
+
 export abstract class TenantPrebuilds extends TenantPushSubscriptions {
-  private prebuildDb(): DurableDb<typeof tenantSchema> {
-    return durableDb(this.ctx.storage, tenantSchema);
-  }
-
-  private selectPrebuilds() {
-    return this.prebuildDb()
-      .select(PREBUILD_COLUMNS)
-      .from(prebuilds)
-      .leftJoin(prebuildLayers, eq(prebuildLayers.prebuildId, prebuilds.prebuildId))
-      .leftJoin(prebuildFailures, eq(prebuildFailures.prebuildId, prebuilds.prebuildId));
-  }
-
   protected listPrebuilds(
     {
       tenantId,
@@ -135,60 +127,37 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     const column = prebuilds[key];
     const ascending = order.endsWith("Ascending");
     const direction = ascending ? asc : desc;
-    const beyond = ascending ? gt : lt;
-    const predicates: (SQL | undefined)[] = [];
-    if (latest) {
-      const newer = alias(prebuilds, "newer");
-      predicates.push(
-        notExists(
-          this.prebuildDb()
-            .select({ prebuildId: newer.prebuildId })
-            .from(newer)
-            .where(
-              and(
-                eq(newer.repository, prebuilds.repository),
-                or(
-                  gt(newer.createdAt, prebuilds.createdAt),
-                  and(eq(newer.createdAt, prebuilds.createdAt), gt(rowid(newer), rowid(prebuilds))),
-                ),
-              ),
-            ),
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const rows = selectPrebuilds(db)
+      .where(
+        and(
+          latest ? notExists(newerPrebuild(db)) : undefined,
+          repository === null ? undefined : eq(prebuilds.repository, repository),
+          personaId === undefined ? undefined : eq(prebuilds.personaId, personaId),
+          state === undefined ? undefined : eq(prebuilds.state, state),
+          search === undefined ? undefined : containsIgnoringCase(prebuilds.repository, search),
+          after === undefined ? undefined : pastCursor(after, column, ascending ? gt : lt),
         ),
-      );
-    }
-    if (repository !== null) predicates.push(eq(prebuilds.repository, repository));
-    if (personaId !== undefined) predicates.push(eq(prebuilds.personaId, personaId));
-    if (state !== undefined) predicates.push(eq(prebuilds.state, state));
-    if (search !== undefined) {
-      predicates.push(gt(query`instr(lower(${prebuilds.repository}), ${search.toLowerCase()})`, 0));
-    }
-    if (after !== undefined) {
-      const separator = after.indexOf(":");
-      const value = Number(after.slice(0, separator));
-      const prebuildId = after.slice(separator + 1);
-      predicates.push(
-        or(beyond(column, value), and(eq(column, value), beyond(prebuilds.prebuildId, prebuildId))),
-      );
-    }
-    const rows = this.selectPrebuilds()
-      .where(and(...predicates))
+      )
       .orderBy(direction(column), direction(prebuilds.prebuildId))
       .limit(limit + 1)
       .all();
     const last = rows.length > limit ? rows[limit - 1] : undefined;
     return {
       prebuilds: rows.slice(0, limit).map((row) => toPrebuild(tenantId, row)),
-      nextCursor: last === undefined ? null : `${last[key]}:${last.prebuildId}`,
+      nextCursor: last === undefined ? null : `${last.prebuild[key]}:${last.prebuild.prebuildId}`,
     };
   }
 
   protected getPrebuild(tenantId: string, prebuildId: string): Prebuild | null {
-    const row = this.selectPrebuilds().where(eq(prebuilds.prebuildId, prebuildId)).get();
+    const row = selectPrebuilds(durableDb(this.ctx.storage, tenantSchema))
+      .where(eq(prebuilds.prebuildId, prebuildId))
+      .get();
     return row === undefined ? null : toPrebuild(tenantId, row);
   }
 
   protected heldPrebuild(tenantId: string, key: PrebuildKey): Prebuild | null {
-    const row = this.selectPrebuilds()
+    const row = selectPrebuilds(durableDb(this.ctx.storage, tenantSchema))
       .where(
         and(
           eq(prebuilds.repository, key.repository),
@@ -197,14 +166,14 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
           ne(prebuilds.state, "Failed"),
         ),
       )
-      .orderBy(desc(prebuilds.createdAt), desc(rowid(prebuilds)))
+      .orderBy(desc(prebuilds.createdAt), desc(rowId(prebuilds)))
       .limit(1)
       .get();
     return row === undefined ? null : toPrebuild(tenantId, row);
   }
 
   private writePrebuildCommit(commit: PrebuildCommit, state: string, now: number): void {
-    this.prebuildDb()
+    durableDb(this.ctx.storage, tenantSchema)
       .insert(prebuilds)
       .values({
         prebuildId: commit.prebuildId,
@@ -232,19 +201,16 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     logUrl: string,
     now: number,
   ): Promise<boolean> {
-    const failed = this.ctx.storage.transactionSync(() => {
-      const db = this.prebuildDb();
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    return this.ctx.storage.transactionSync(() => {
       const moved = db
         .update(prebuilds)
         .set({ state: "Failed", updatedAt: now, logUrl })
         .where(and(eq(prebuilds.prebuildId, prebuildId), inArray(prebuilds.state, [...from])))
-        .returning({ prebuildId: prebuilds.prebuildId })
-        .all();
-      if (moved.length === 0) return false;
-      this.appendEvent(
-        { event: "PrebuildFailed", prebuildId, repository: this.prebuildRepository(prebuildId), phase: report.phase },
-        now,
-      );
+        .returning({ repository: prebuilds.repository })
+        .get();
+      if (moved === undefined) return false;
+      this.appendEvent({ event: "PrebuildFailed", prebuildId, repository: moved.repository, phase: report.phase }, now);
       db.insert(prebuildFailures)
         .values({
           prebuildId,
@@ -257,7 +223,6 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
         .run();
       return true;
     });
-    return failed;
   }
 
   protected async startHostPrebuild(
@@ -274,7 +239,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
         "Dispatched",
         now,
       );
-      this.prebuildDb()
+      durableDb(this.ctx.storage, tenantSchema)
         .insert(prebuildSessions)
         .values({ prebuildId: commit.prebuildId, sessionId, createdAt: now })
         .run();
@@ -283,29 +248,26 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       throw new Error(`prebuild ${commit.prebuildId} would carry ${begun.tagCount} tags, and a prebuild inherits none`);
     }
     if (begun.kind !== "Started") return begun;
-    return { kind: "Started", started: this.prebuildOf(tenantId, commit.prebuildId) };
-  }
-
-  private prebuildOf(tenantId: string, prebuildId: string): Prebuild {
-    const prebuild = this.getPrebuild(tenantId, prebuildId);
-    if (prebuild === null) throw new Error(`prebuild ${prebuildId} is gone; this start wrote it a moment ago`);
-    return prebuild;
+    const started = this.getPrebuild(tenantId, commit.prebuildId);
+    if (started === null) throw new Error(`prebuild ${commit.prebuildId} was written and then not found`);
+    return { kind: "Started", started };
   }
 
   protected getPrebuildFailure(tenantId: string, prebuildId: string): PrebuildFailure | null {
-    const row = this.prebuildDb()
-      .select({
-        prebuildId: prebuildFailures.prebuildId,
-        phase: prebuildFailures.phase,
-        detail: prebuildFailures.detail,
-        fix: prebuildFailures.fix,
-        createdAt: prebuildFailures.createdAt,
-      })
+    const row = durableDb(this.ctx.storage, tenantSchema)
+      .select()
       .from(prebuildFailures)
       .where(eq(prebuildFailures.prebuildId, prebuildId))
       .get();
     if (row === undefined) return null;
-    return PrebuildFailureSchema.parse({ ...row, tenantId });
+    return PrebuildFailureSchema.parse({
+      prebuildId: row.prebuildId,
+      tenantId,
+      phase: row.phase,
+      detail: row.detail,
+      fix: row.fix,
+      createdAt: row.createdAt,
+    });
   }
 
   protected async repositoryReadToken(

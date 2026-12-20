@@ -1,6 +1,12 @@
 import { type Column, is, SQL, sql } from "drizzle-orm";
+import type { SQLiteTable } from "drizzle-orm/sqlite-core";
 
 export const singleRow: SQL = sql`(values (1))`;
+
+export const rowId = (table: SQLiteTable): SQL<number> => sql<number>`${table}.rowid`;
+
+export const containsIgnoringCase = (column: Column, value: string): SQL =>
+  sql`instr(lower(${column}), ${value.toLowerCase()}) > 0`;
 
 export const boundValue = <Value extends string | number>(alias: string, value: Value): SQL.Aliased<Value> =>
   sql<Value>`${value}`.as(alias);
