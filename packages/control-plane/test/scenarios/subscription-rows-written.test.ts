@@ -116,6 +116,7 @@ test("a crew subscription that matches, delivers, pauses, resumes, ends and expi
   await measure("complete the subscription", () => answered("POST", `${path}/complete`));
   assert.equal((await world.subscription(subscription.subscriptionId)).state, "Ended");
 
+  host.quiet();
   await measure("expire the other subscription", async () => {
     await world.tick(expiresAt - Date.now() + 1);
     assert.equal(await world.alarmStep(), true);
