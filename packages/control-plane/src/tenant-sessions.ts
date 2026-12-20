@@ -234,12 +234,6 @@ export interface NewSession {
 
 export type StartInput = Omit<NewSession, "hosts">;
 
-export interface PrebuildBegin<T> {
-  architectures: readonly HostArchitecture[];
-  held: () => T | null;
-  record: (sessionId: string) => void;
-}
-
 export type SessionFilter = TenantInput<"listSessions">["filter"];
 type SessionStartedBy = Session["startedBy"];
 type SessionTagsPatch = z.infer<typeof SessionTagsPatchSchema>;
@@ -257,16 +251,6 @@ export interface FailureReport {
 }
 
 export const PREBUILD_ARCHITECTURE = "Amd64";
-
-const PREBUILD_MISSES: ReadonlySet<LayerAbsence["reason"]> = new Set(["NoPrebuild", "OtherGuestImage"]);
-
-export interface MissedSession {
-  sessionId: string;
-  principalId: string;
-  personaId: string;
-  repository: string;
-  endpoint: string;
-}
 
 export type Started<T> =
   | { kind: "Started"; started: T }
@@ -980,8 +964,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private readonly dispatchingOffers = new Set<string>();
 
   protected abstract storedConnectorToken(connectorId: string, now: number): Promise<string | null>;
-
-  protected abstract prebuildMissed(tenantId: string, session: MissedSession, now: number): Promise<void>;
 
   protected abstract failPrebuild(
     prebuildId: string,
@@ -3474,23 +3456,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     tenantId: string,
     input: StartInput & { hosts?: HostRecord[] },
     now: number,
-    architectures?: readonly HostArchitecture[],
   ): Promise<Admitted | StartNotAdmitted> {
     const { start } = input;
     const tags = this.startTags(input.startedBy, start.tags ?? []);
     if (tags.length > SESSION_TAG_LIMIT) return { kind: "TagsOverLimit", tagCount: tags.length };
-    const read = await this.imageAvailability(input.harness, input.harnessVersion, now);
-    if (read.kind === "ReleaseUnreadable") return read;
-    const image =
-      architectures === undefined
-        ? read
-        : {
-            ...read,
-            image: {
-              ...read.image,
-              architectures: read.image.architectures.filter((each) => architectures.includes(each)),
-            },
-          };
+    const image = await this.imageAvailability(input.harness, input.harnessVersion, now);
+    if (image.kind === "ReleaseUnreadable") return image;
     if (await deployDraining(this.env.RELEASES)) return { kind: "Draining" };
     const persona = this.boxSize(start.personaId);
     const box = { boxMemoryMib: persona.boxMemoryMib, boxDiskMib: persona.boxDiskMib };
@@ -3511,31 +3482,18 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  protected begin(tenantId: string, input: StartInput, now: number): Promise<SessionStarted<StartedSession>>;
-  protected begin<T>(
+  protected async begin(
     tenantId: string,
-    input: StartInput,
+    input: NewSession,
     now: number,
-    prebuild: PrebuildBegin<T>,
-  ): Promise<SessionStarted<StartedSession> | { kind: "Held"; held: T }>;
-  protected async begin<T>(
-    tenantId: string,
-    input: StartInput,
-    now: number,
-    prebuild?: PrebuildBegin<T>,
-  ): Promise<SessionStarted<StartedSession> | { kind: "Held"; held: T }> {
-    const admitted = await this.admitStart(tenantId, input, now, prebuild?.architectures);
+    record?: (sessionId: string) => void,
+  ): Promise<SessionStarted<StartedSession>> {
+    const admitted = await this.admitStart(tenantId, input, now);
     if (admitted.kind !== "Admitted") return admitted;
     const { start, placement } = admitted;
     if (placement.kind === "Refused") return { kind: "Unplaced", hosts: placement.hosts };
     const session = startRow(newId(), start, placement.host.hostId, newId(), now);
-    const begun = this.ctx.storage.transactionSync(() => {
-      const held = prebuild?.held() ?? null;
-      if (held !== null) return { kind: "Held" as const, held };
-      return { kind: "Inserted" as const, turn: this.insertStart(session, newId(), start, prebuild?.record) };
-    });
-    if (begun.kind === "Held") return begun;
-    const { turn } = begun;
+    const turn = this.ctx.storage.transactionSync(() => this.insertStart(session, newId(), start, record));
     await this.offerAfter(tenantId, session, turn, placement.evict);
     return {
       kind: "Started",
@@ -5525,24 +5483,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .toArray();
     this.recordImage(turnId, guest.image, now);
     const layer = this.offeredLayer(session, prebuild !== null, guest.host, guest.release);
-    if (stored.length === 0) {
-      this.recordLayer(session.session_id, layer.record, now);
-      if (layer.record.layer === "None" && PREBUILD_MISSES.has(layer.record.reason)) {
-        this.ctx.waitUntil(
-          this.prebuildMissed(
-            tenantId,
-            {
-              sessionId: session.session_id,
-              principalId: session.principal_id,
-              personaId: session.persona_id,
-              repository: session.repository,
-              endpoint: session.endpoint,
-            },
-            now,
-          ),
-        );
-      }
-    }
+    if (stored.length === 0) this.recordLayer(session.session_id, layer.record, now);
     const offeredLayers = this.boxUnborn(turn) ? layer.restored : [];
     this.recordOfferedLayer(turn, layer.record, offeredLayers.length > 0, now);
     const credentialSeconds = turnCredentialSeconds(settings);

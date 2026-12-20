@@ -12,20 +12,11 @@ import {
   ListSecretSetsResultSchema,
 } from "@tumpel/list-schemas";
 import {
-  BaseImageReleasedInputSchema,
-  BaseImageReleasedResultSchema,
-  FollowEventsInputSchema,
-  GetPrebuildInputSchema,
-  GetPrebuildResultSchema,
-  ListEventsInputSchema,
-  ListEventsResultSchema,
   ListLatestPrebuildsInputSchema,
   ListPrebuildsInputSchema,
   PrebuildLatestListQuerySchema,
   PrebuildListQuerySchema,
   TenantApiProtocol as PrebuildTenantApiProtocol,
-  StartPrebuildInputSchema,
-  StartPrebuildResultSchema,
 } from "@tumpel/prebuild-schemas";
 import {
   ApplyConfigInputSchema,
@@ -77,6 +68,7 @@ import {
   DeleteTriggerResultSchema,
   DeleteWebhookEndpointInputSchema,
   DeleteWebhookEndpointResultSchema,
+  FollowEventsInputSchema,
   FollowEventsResultSchema,
   ForgetHostUsageInputSchema,
   ForgetHostUsageResultSchema,
@@ -92,6 +84,8 @@ import {
   GetPersonaResultSchema,
   GetPrebuildFailureInputSchema,
   GetPrebuildFailureResultSchema,
+  GetPrebuildInputSchema,
+  GetPrebuildResultSchema,
   GetSecretSetInputSchema,
   GetSecretSetResultSchema,
   GetSessionInputSchema,
@@ -108,6 +102,8 @@ import {
   GetTurnResultSchema,
   GetWebhookEndpointInputSchema,
   GetWebhookEndpointResultSchema,
+  HeldPrebuildInputSchema,
+  HeldPrebuildResultSchema,
   HostAdmissionRaisedInputSchema,
   HostAdmissionRaisedResultSchema,
   HostGoneInputSchema,
@@ -116,13 +112,14 @@ import {
   HostHeartbeatResultSchema,
   HostHelloInputSchema,
   HostHelloResultSchema,
-  GetPrebuildResultSchema as LegacyGetPrebuildResultSchema,
   ListClaudeSetupsInputSchema,
   ListClaudeSetupsResultSchema,
   ListConnectorsInputSchema,
   ListConnectorsResultSchema,
   ListCredentialHandoversInputSchema,
   ListCredentialHandoversResultSchema,
+  ListEventsInputSchema,
+  ListEventsResultSchema,
   ListHostUsageInputSchema,
   ListHostUsageResultSchema,
   ListPersonasInputSchema,
@@ -214,6 +211,8 @@ import {
   StartClaudeSetupResultSchema,
   StartConnectorAuthorizationInputSchema,
   StartConnectorAuthorizationResultSchema,
+  StartHostPrebuildInputSchema,
+  StartHostPrebuildResultSchema,
   StartMistralSignInInputSchema,
   StartMistralSignInResultSchema,
   StartOpenRouterAuthorizationInputSchema,
@@ -569,12 +568,9 @@ export const TENANT_OPERATIONS = {
   prepareClaudeSetup: { input: PrepareClaudeSetupInputSchema, result: PrepareClaudeSetupResultSchema },
   listPrebuilds: { input: ListPrebuildsInput, result: ListPrebuildsResultSchema },
   listLatestPrebuilds: { input: ListLatestPrebuildsInput, result: ListLatestPrebuildsResultSchema },
-  getPrebuild: {
-    input: GetPrebuildInputSchema,
-    result: z.union([GetPrebuildResultSchema, LegacyGetPrebuildResultSchema]),
-  },
-  startPrebuild: { input: StartPrebuildInputSchema, result: StartPrebuildResultSchema },
-  baseImageReleased: { input: BaseImageReleasedInputSchema, result: BaseImageReleasedResultSchema },
+  getPrebuild: { input: GetPrebuildInputSchema, result: GetPrebuildResultSchema },
+  heldPrebuild: { input: HeldPrebuildInputSchema, result: HeldPrebuildResultSchema },
+  startHostPrebuild: { input: StartHostPrebuildInputSchema, result: StartHostPrebuildResultSchema },
   getPrebuildFailure: { input: GetPrebuildFailureInputSchema, result: GetPrebuildFailureResultSchema },
   repositoryReadToken: { input: RepositoryReadTokenInputSchema, result: RepositoryReadTokenResultSchema },
   startSession: { input: StartSessionInputSchema, result: StartSessionResultSchema },
@@ -692,15 +688,8 @@ const CALLER_CHECKED: ReadonlySet<string> = new Set([
   "removeSecretMember",
 ]);
 
-const PREBUILD_OPERATIONS: ReadonlySet<string> = new Set([
-  "listPrebuilds",
-  "listLatestPrebuilds",
-  "startPrebuild",
-  "baseImageReleased",
-]);
-
 const protocolOf = (operation: string): { Oldest: number; Version: number } => {
-  if (PREBUILD_OPERATIONS.has(operation)) return PrebuildTenantApiProtocol;
+  if (operation === "listPrebuilds" || operation === "listLatestPrebuilds") return PrebuildTenantApiProtocol;
   if (operation === "listSessions") return SessionListProtocol;
   if (operation === "hostMessage" || operation === "prepareOffer") {
     return { Oldest: ChannelTenantApiProtocol.Version, Version: ChannelTenantApiProtocol.Version };

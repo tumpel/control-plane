@@ -1,4 +1,4 @@
-import { type EventPageSchema, EventQuerySchema } from "@tumpel/prebuild-schemas";
+import { type EventPageSchema, EventQuerySchema } from "@tumpel/schemas";
 import type { z } from "zod";
 import { channelUrl } from "./event-channel.ts";
 import { eventCursorExpired, type Subscription } from "./event-sockets.ts";

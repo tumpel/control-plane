@@ -19,32 +19,6 @@ const ISSUES: Record<string, { state: string; title: string; body: string }> = {
   "/repos/acme/app/issues/2": { state: "closed", title: "Done already", body: "" },
 };
 
-const readableRepository = (prefix: string, path: string): { status: number; body: unknown } | null => {
-  if (path === prefix) return { status: 200, body: { default_branch: "main" } };
-  if (path === `${prefix}/commits/main`) {
-    return { status: 200, body: { sha: PREBUILT_HEAD, commit: { tree: { sha: PREBUILT_TREE } } } };
-  }
-  if (path === `${prefix}/git/trees/${PREBUILT_TREE}`) {
-    return {
-      status: 200,
-      body: {
-        tree: [
-          { path: ".devcontainer", type: "tree", sha: PREBUILT_DEVCONTAINER_TREE },
-          { path: "package-lock.json", type: "blob", sha: "7".repeat(40) },
-        ],
-      },
-    };
-  }
-  if (path === `${prefix}/git/trees/${PREBUILT_DEVCONTAINER_TREE}?recursive=1`) {
-    return { status: 200, body: { tree: [{ path: "devcontainer.json", type: "blob", sha: PREBUILT_DEVCONTAINER }] } };
-  }
-  if (path === `${prefix}/git/blobs/${PREBUILT_DEVCONTAINER}`) {
-    const content = Buffer.from('{ "onCreateCommand": "npm ci" }\n').toString("base64");
-    return { status: 200, body: { content, encoding: "base64" } };
-  }
-  return null;
-};
-
 const repository = (method: string, path: string, now: number): { status: number; body: unknown } | null => {
   if (method === "GET" && path === `/app/installations/${INSTALLATION_ID}`) {
     return { status: 200, body: { permissions: { contents: "write", metadata: "read" } } };
@@ -59,8 +33,28 @@ const repository = (method: string, path: string, now: number): { status: number
       },
     };
   }
-  const prebuilt = readableRepository("/repos/prebuilt/app", path);
-  if (prebuilt !== null) return prebuilt;
+  if (path === "/repos/prebuilt/app") return { status: 200, body: { default_branch: "main" } };
+  if (path === "/repos/prebuilt/app/commits/main") {
+    return { status: 200, body: { sha: PREBUILT_HEAD, commit: { tree: { sha: PREBUILT_TREE } } } };
+  }
+  if (path === `/repos/prebuilt/app/git/trees/${PREBUILT_TREE}`) {
+    return {
+      status: 200,
+      body: {
+        tree: [
+          { path: ".devcontainer", type: "tree", sha: PREBUILT_DEVCONTAINER_TREE },
+          { path: "package-lock.json", type: "blob", sha: "7".repeat(40) },
+        ],
+      },
+    };
+  }
+  if (path === `/repos/prebuilt/app/git/trees/${PREBUILT_DEVCONTAINER_TREE}?recursive=1`) {
+    return { status: 200, body: { tree: [{ path: "devcontainer.json", type: "blob", sha: PREBUILT_DEVCONTAINER }] } };
+  }
+  if (path === `/repos/prebuilt/app/git/blobs/${PREBUILT_DEVCONTAINER}`) {
+    const content = Buffer.from('{ "onCreateCommand": "npm ci" }\n').toString("base64");
+    return { status: 200, body: { content, encoding: "base64" } };
+  }
   if (path === "/repos/prebuilt/bare") return { status: 200, body: { default_branch: "main" } };
   if (path === "/repos/prebuilt/bare/commits/main") {
     return { status: 200, body: { sha: PREBUILT_HEAD, commit: { tree: { sha: BARE_TREE } } } };
@@ -97,7 +91,6 @@ const bodyOf = async (request: IncomingMessage): Promise<string> => {
 };
 
 export class GitHubStub {
-  readonly readable = new Set<string>();
   readonly tokenRequests: unknown[] = [];
   readonly dispatches: unknown[] = [];
   answerDispatch = (response: ServerResponse): void => void response.writeHead(204).end();
@@ -132,8 +125,7 @@ export class GitHubStub {
       this.dispatches.push(JSON.parse(body));
       return this.answerDispatch(response);
     }
-    const readable = [...this.readable].map((name) => readableRepository(`/repos/${name}`, path)).find(Boolean);
-    const known = readable ?? repository(request.method ?? "", path, Date.now());
+    const known = repository(request.method ?? "", path, Date.now());
     if (known !== null) {
       const parsed = body === "" ? null : JSON.parse(body);
       if (parsed !== null) this.tokenRequests.push(parsed);

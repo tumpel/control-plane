@@ -5,14 +5,15 @@ import {
   type PrebuildPreviewSchema,
   PrebuildStartSchema,
   PrebuildPreviewRequestSchema as PreviewRequestSchema,
-  ProblemResponseSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
 import { type LifecycleCommand, readDevcontainer } from "./devcontainer.ts";
-import { githubRepository, notARepository, repositoryUrl } from "./github.ts";
+import { type GitHubRepository, githubRepository, notARepository, repositoryUrl } from "./github.ts";
 import { GUEST_TOOLCHAINS } from "./guest-toolchains.ts";
-import type { Outcome } from "./hosts";
+import { HARNESS_CATALOG, type HarnessCatalogEntry, pinnedEntry } from "./harness-catalog";
+import { listHostRecords, type Outcome } from "./hosts";
 import { issues, json, parseBody, problem, queryOf, type Refused } from "./http";
+import { newId } from "./id.ts";
 import type { Caller } from "./identity";
 import type { Env } from "./index";
 import {
@@ -23,21 +24,13 @@ import {
   readDefaultBranch,
   readInputs,
 } from "./prebuild-inputs.ts";
-import { readRelease } from "./releases";
+import { SHIPPED_TEMPLATES } from "./prebuild-templates.ts";
+import { type ReleaseBaseImage, readRelease, releaseUnreadable, rootfsKey } from "./releases";
+import { placed } from "./sessions";
 import { TEMPLATE_PATH } from "./template-pull-request.ts";
-import {
-  PagedPrebuildLatestListQuerySchema,
-  PagedPrebuildListQuerySchema,
-  type TenantResult,
-  tenantApi,
-} from "./tenant-api.ts";
-import {
-  devcontainerMissing,
-  type Prebuild,
-  type PrebuildFailure,
-  personaImage,
-  repositoryUnreadable,
-} from "./tenant-prebuilds";
+import { PagedPrebuildLatestListQuerySchema, PagedPrebuildListQuerySchema, tenantApi } from "./tenant-api.ts";
+import type { Prebuild, PrebuildFailure } from "./tenant-prebuilds";
+import { PREBUILD_ARCHITECTURE } from "./tenant-sessions";
 import { toolchainFindings } from "./toolchain-files.ts";
 
 export type PrebuildStart = z.infer<typeof PrebuildStartSchema>;
@@ -50,6 +43,7 @@ const PREBUILDS_PATH = "/v1/prebuilds";
 const LATEST_PATH = "/v1/prebuilds/latest";
 const PREVIEW_PATH = "/v1/prebuilds/preview";
 const PREBUILD_PATH = /^\/v1\/prebuilds\/([^/]+)(\/failure)?$/;
+const PREBUILD_MODEL = "prebuild";
 
 const ok = <T>(value: T): Outcome<T> => ({ ok: true, value });
 
@@ -69,12 +63,74 @@ const prebuildNotFound = (prebuildId: string): Refused =>
 
 const notGitHub = (repository: string): Refused => refuse(422, notARepository(repository));
 
-const prebuildImage = async (env: Env, caller: Caller, personaId: string, now: number) => {
-  const tenant = tenantApi(env.TENANT, caller.tenantId);
-  const { persona } = await tenant.call("getPersona", { tenantId: caller.tenantId, personaId });
-  const { pins } = await tenant.call("listPins", {});
-  return personaImage(persona, personaId, pins, await readRelease(env.RELEASES, now));
+const baseImage = async (env: Env, now: number): Promise<Outcome<ReleaseBaseImage>> => {
+  const release = await readRelease(env.RELEASES, now);
+  if (release.kind === "Unreadable") return refuse(422, releaseUnreadable(release.detail, "start the prebuild again"));
+  if (release.kind === "Unpublished") {
+    return refuse(409, {
+      code: "NoRelease",
+      title: "No release published",
+      detail: "the release bucket of this stage holds no current.json, so no base image exists to build a prebuild on",
+      fix: "Ask the operator to publish a release with the release workflow, then start the prebuild again",
+    });
+  }
+  const base = release.manifest.bases.find((each) => each.architecture === PREBUILD_ARCHITECTURE);
+  if (base === undefined) {
+    return refuse(422, {
+      code: "ImageNotReleased",
+      title: "No base image in the current release",
+      detail: `release ${release.manifest.releaseVersion} carries no base image for ${PREBUILD_ARCHITECTURE}, the architecture prebuilds build on`,
+      fix: `Ask the operator to publish a release with a ${PREBUILD_ARCHITECTURE} base image, then start the prebuild again`,
+    });
+  }
+  return ok(base);
 };
+
+interface PersonaImage {
+  harness: HarnessCatalogEntry["harness"];
+  harnessVersion: string;
+  image: ReleaseBaseImage;
+}
+
+const personaImage = async (
+  env: Env,
+  caller: Caller,
+  personaId: string,
+  now: number,
+): Promise<Outcome<PersonaImage>> => {
+  const { persona } = await tenantApi(env.TENANT, caller.tenantId).call("getPersona", {
+    tenantId: caller.tenantId,
+    personaId,
+  });
+  if (persona === null) {
+    return refuse(404, {
+      code: "NotFound",
+      title: "No such persona",
+      detail: `your tenant has no persona ${personaId}`,
+      fix: "List your personas and use one of their ids",
+    });
+  }
+  const entry = pinnedEntry((await tenantApi(env.TENANT, caller.tenantId).call("listPins", {})).pins, persona.harness);
+  if (entry === undefined) {
+    return refuse(422, {
+      code: "HarnessNotInCatalog",
+      title: "Harness not in the catalog",
+      detail: `persona ${persona.name} runs ${persona.harness}, of which the catalog has no version your tenant can run; it holds ${HARNESS_CATALOG.map((listed) => `${listed.harness} ${listed.harnessVersion}`).join(", ")}`,
+      fix: "Pin a listed version of that harness, or point the persona at a harness the catalog lists",
+    });
+  }
+  const image = await baseImage(env, now);
+  if (!image.ok) return image;
+  return ok({ harness: entry.harness, harnessVersion: entry.harnessVersion, image: image.value });
+};
+
+export const devcontainerMissing = (target: GitHubRepository): Refused =>
+  refuse(409, {
+    code: "DevcontainerMissing",
+    title: "No devcontainer.json",
+    detail: `${target.owner}/${target.name} holds neither .devcontainer/devcontainer.json nor .devcontainer.json on its default branch, so a prebuild has no commands to run`,
+    fix: `Open a pull request with one of the templates ${[...new Set(SHIPPED_TEMPLATES.map((template) => template.prebuildTemplateId))].join(", ")}, or commit a .devcontainer/devcontainer.json, then try again`,
+  });
 
 export const startPrebuild = async (
   env: Env,
@@ -85,24 +141,64 @@ export const startPrebuild = async (
 ): Promise<Outcome<Prebuild>> => {
   const target = githubRepository(start.repository);
   if (target === null) return notGitHub(start.repository);
-  const { started } = await tenantApi(env.TENANT, caller.tenantId).call("startPrebuild", {
+  const repository = repositoryUrl(target);
+  const tenant = tenantApi(env.TENANT, caller.tenantId);
+  const harness = await personaImage(env, caller, start.personaId, now);
+  if (!harness.ok) return harness;
+  const entry = harness.value;
+  const { read: token } = await tenant.call("repositoryReadToken", {
     tenantId: caller.tenantId,
-    principalId: caller.principalId,
     personaId: start.personaId,
     repository: target,
-    startedBy: { kind: "Person", principalId: caller.principalId },
-    reuse: start.rebuild ? "None" : "Stored",
+    now,
+    permissions: { contents: "read" },
+  });
+  if (token.kind === "Refused") return repositoryUnreadable(token.detail);
+  const fetcher = (url: string, init: RequestInit) => fetch(url, init);
+  const described = await readDefaultBranch(fetcher, env.GITHUB_API_ORIGIN, target, token.token);
+  if (described.kind === "Unreadable") return repositoryUnreadable(described.detail);
+  const inputs = await readInputs(fetcher, env.GITHUB_API_ORIGIN, target, token.token, described.branch);
+  if (inputs.kind === "Unreadable") return repositoryUnreadable(inputs.detail);
+  const key = {
+    repository,
+    inputDigest: await inputDigest(inputs.files),
+    guestImageDigest: entry.image.imageDigest,
+  };
+  if (!start.rebuild) {
+    const { prebuild: held } = await tenant.call("heldPrebuild", { tenantId: caller.tenantId, key });
+    if (held !== null) return ok(held);
+  }
+  if (inputs.configSource === "Default") return devcontainerMissing(target);
+  const prebuildId = newId();
+  const { started } = await tenant.call("startHostPrebuild", {
+    tenantId: caller.tenantId,
+    commit: {
+      prebuildId,
+      personaId: start.personaId,
+      key,
+      configSource: inputs.configSource,
+      defaultBranch: described.branch,
+      headSha: inputs.headSha,
+      rootfsKey: rootfsKey(entry.image),
+    },
+    input: {
+      principalId: caller.principalId,
+      startedBy: { kind: "Person", principalId: caller.principalId },
+      hosts: await listHostRecords(env, caller.tenantId),
+      harness: entry.harness,
+      harnessVersion: entry.harnessVersion,
+      endpoint: apiOrigin,
+      start: {
+        personaId: start.personaId,
+        repository,
+        model: PREBUILD_MODEL,
+        prompt: `Run the setup step of ${repository} at ${inputs.headSha} for prebuild ${prebuildId}`,
+      },
+    },
     apiOrigin,
     now,
   });
-  if (started.kind === "Started") return ok(started.started);
-  if (started.kind === "Held") return ok(started.prebuild);
-  if (started.kind === "Refused") {
-    return refuse(ProblemResponseSchema.shape.statusCode.parse(started.status), started.problem);
-  }
-  throw new Error(
-    `tenant ${caller.tenantId} answered a prebuild start with ${started.kind}, which it folds into Refused`,
-  );
+  return placed(started, entry.harness);
 };
 
 const LIFECYCLE_NAMES: Record<LifecycleCommand, PrebuildPreview["commands"][number]["lifecycle"]> = {
@@ -120,7 +216,7 @@ export const previewPrebuild = async (
 ): Promise<Outcome<PrebuildPreview>> => {
   const target = githubRepository(request.repository);
   if (target === null) return notGitHub(request.repository);
-  const harness = await prebuildImage(env, caller, request.personaId, now);
+  const harness = await personaImage(env, caller, request.personaId, now);
   if (!harness.ok) return harness;
   const { read: token } = await tenantApi(env.TENANT, caller.tenantId).call("repositoryReadToken", {
     tenantId: caller.tenantId,
@@ -181,6 +277,14 @@ export const previewPrebuild = async (
   });
 };
 
+const repositoryUnreadable = (detail: string): Refused =>
+  refuse(409, {
+    code: "RepositoryUnreadable",
+    title: "Repository unreadable",
+    detail,
+    fix: "Give the GitHub App installation or the persona's GITHUB_TOKEN read access to the repository, then start the prebuild again",
+  });
+
 export const listPrebuilds = async (
   env: Env,
   caller: Caller,
@@ -208,11 +312,7 @@ const listLatestPrebuilds = async (
   return { items: prebuilds, nextCursor };
 };
 
-export const getPrebuild = async (
-  env: Env,
-  caller: Caller,
-  prebuildId: string,
-): Promise<Outcome<NonNullable<TenantResult<"getPrebuild">["prebuild"]>>> => {
+export const getPrebuild = async (env: Env, caller: Caller, prebuildId: string): Promise<Outcome<Prebuild>> => {
   const { prebuild } = await tenantApi(env.TENANT, caller.tenantId).call("getPrebuild", {
     tenantId: caller.tenantId,
     prebuildId,

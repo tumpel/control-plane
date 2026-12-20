@@ -745,41 +745,44 @@ export class World {
     }
   }
 
-  async readsRepository(repository = { owner: "acme", name: "app" }): Promise<void> {
-    await installApp(this.db, TENANT_ID, repository.owner);
-    this.github.readable.add(`${repository.owner}/${repository.name}`);
-  }
-
-  async startPrebuild(
-    reuse: "Stored" | "None" = "Stored",
-    repository = { owner: "acme", name: "app" },
-  ): Promise<unknown> {
-    await this.readsRepository(repository);
-    return this.call("startPrebuild", {
+  async startPrebuild(): Promise<void> {
+    const listHosts = await imported<(env: unknown, tenantId: string) => Promise<HostRecord[]>>(
+      "hosts.ts",
+      "listHostRecords",
+    );
+    await installApp(this.db, TENANT_ID, "acme");
+    const personaId = await this.defaultPersona();
+    const prebuildId = newId();
+    const [base] = CLAUDE_CODE_AMD64_RELEASE.bases;
+    if (base === undefined) throw new Error("the release fixture carries no base image");
+    await this.call("startHostPrebuild", {
       tenantId: TENANT_ID,
-      principalId: PRINCIPAL_ID,
-      personaId: await this.defaultPersona(),
-      repository,
-      startedBy: { kind: "Person", principalId: PRINCIPAL_ID },
-      reuse,
+      commit: {
+        prebuildId,
+        personaId,
+        key: { repository: REPOSITORY, inputDigest: "7".repeat(64), guestImageDigest: base.imageDigest },
+        configSource: "RepositoryFile",
+        defaultBranch: "main",
+        headSha: "8".repeat(40),
+        rootfsKey: "rootfs/scenario",
+      },
+      input: {
+        principalId: PRINCIPAL_ID,
+        startedBy: { kind: "Person", principalId: PRINCIPAL_ID },
+        hosts: await listHosts(this.env, TENANT_ID),
+        harness: "ClaudeCode",
+        harnessVersion: CLAUDE_CODE_VERSION,
+        endpoint: "https://api.scenario.test",
+        start: {
+          personaId,
+          repository: REPOSITORY,
+          model: "prebuild",
+          prompt: `Run the setup step for prebuild ${prebuildId}`,
+        },
+      },
       apiOrigin: "https://api.scenario.test",
       now: Date.now(),
     });
-  }
-
-  async publishRelease(release: unknown): Promise<void> {
-    await this.releases.put("current.json", JSON.stringify(release));
-    const body = { object: { key: "current.json" } };
-    const message: QueueMessage = {
-      id: newId(),
-      timestamp: new Date(),
-      body,
-      attempts: 1,
-      ack: () => undefined,
-      retry: () => undefined,
-    };
-    await this.worker.queue({ queue: "releases", messages: [message] }, this.env);
-    await this.settle();
   }
 
   async startSession(start: { prompt: string; tags: string[]; boxRetention?: BoxRetention }): Promise<Session> {

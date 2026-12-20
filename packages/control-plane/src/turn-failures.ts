@@ -1,7 +1,7 @@
-import type { TenantEventSchema } from "@tumpel/prebuild-schemas";
 import {
   type ProblemCodeSchema,
   SubscriptionPausedByRequestSchema,
+  type TenantEventSchema,
   TriggerStartRefusalSchema,
   type TurnFailureReasonSchema,
 } from "@tumpel/schemas";

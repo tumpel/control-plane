@@ -1,12 +1,10 @@
-import { and, eq, ne } from "drizzle-orm";
+import { ne } from "drizzle-orm";
 import { z } from "zod";
 import { hosts } from "./db/central-schema.ts";
 import { centralDb } from "./db/client.ts";
 import type { Env } from "./index";
 import { pruneReleases, recordRelease } from "./release-prune";
 import { CURRENT_RELEASE_KEY, readPublishedRelease } from "./releases";
-import { tenantApi } from "./tenant-api.ts";
-import { PREBUILD_ARCHITECTURE } from "./tenant-sessions";
 
 const ObjectEventSchema = z.object({ object: z.object({ key: z.string() }) });
 
@@ -25,14 +23,6 @@ const enrolledHosts = async (db: D1Database): Promise<string[]> => {
   return rows.map((row) => row.hostId);
 };
 
-const prebuildTenants = async (db: D1Database): Promise<string[]> => {
-  const rows = await centralDb(db)
-    .selectDistinct({ tenantId: hosts.tenantId })
-    .from(hosts)
-    .where(and(ne(hosts.state, "Revoked"), eq(hosts.architecture, PREBUILD_ARCHITECTURE)));
-  return rows.map((row) => row.tenantId);
-};
-
 export const noticeRelease = async (env: Env, bodies: unknown[], now: number): Promise<void> => {
   if (!bodies.map(keyOf).includes(CURRENT_RELEASE_KEY)) return;
   const release = await readPublishedRelease(env.RELEASES);
@@ -42,23 +32,7 @@ export const noticeRelease = async (env: Env, bodies: unknown[], now: number): P
   if (release.kind === "Unreadable") throw new Error(`${release.detail}; publish the release again`);
   const { releaseVersion } = release.manifest;
   await recordRelease(env.RELEASES, releaseVersion, release.stored);
-  const hostIds = await enrolledHosts(env.DB);
-  await Promise.all(
-    hostIds.map((hostId) => env.HOST.get(env.HOST.idFromName(hostId)).releasePublished(releaseVersion)),
-  );
-  const base = release.manifest.bases.find((each) => each.architecture === PREBUILD_ARCHITECTURE);
-  if (base !== undefined) {
-    const tenantIds = await prebuildTenants(env.DB);
-    await Promise.all(
-      tenantIds.map((tenantId) =>
-        tenantApi(env.TENANT, tenantId).call("baseImageReleased", {
-          tenantId,
-          releaseVersion,
-          imageDigest: base.imageDigest,
-          now,
-        }),
-      ),
-    );
-  }
+  const hosts = await enrolledHosts(env.DB);
+  await Promise.all(hosts.map((hostId) => env.HOST.get(env.HOST.idFromName(hostId)).releasePublished(releaseVersion)));
   await pruneReleases(env.RELEASES, release.manifest, now);
 };

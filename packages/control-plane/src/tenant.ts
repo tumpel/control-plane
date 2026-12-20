@@ -74,7 +74,6 @@ import {
   seedRehearsal,
   startRun,
 } from "./recovery.ts";
-import { readRelease } from "./releases";
 import {
   legacySetsDetail,
   type MemberUpdate,
@@ -924,13 +923,10 @@ export class Tenant extends TenantArbiters {
     listPrebuilds: (input) => this.listPrebuilds(input),
     listLatestPrebuilds: (input) => this.listPrebuilds({ ...input, repository: null }, true),
     getPrebuild: ({ tenantId, prebuildId }) => ({ prebuild: this.getPrebuild(tenantId, prebuildId) }),
-    startPrebuild: async (input) => ({
-      started: await this.startPrebuild(input, await readRelease(this.env.RELEASES, input.now)),
+    heldPrebuild: ({ tenantId, key }) => ({ prebuild: this.heldPrebuild(tenantId, key) }),
+    startHostPrebuild: async ({ tenantId, commit, input, apiOrigin, now }) => ({
+      started: await this.startHostPrebuild(tenantId, commit, input, apiOrigin, now),
     }),
-    baseImageReleased: async (input) => {
-      await this.baseImageReleased(input);
-      return {};
-    },
     getPrebuildFailure: ({ tenantId, prebuildId }) => ({ failure: this.getPrebuildFailure(tenantId, prebuildId) }),
     repositoryReadToken: async ({ tenantId, personaId, repository, now, permissions }) => ({
       read: await this.repositoryReadToken(tenantId, personaId, repository, now, permissions),

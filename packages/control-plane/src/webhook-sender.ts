@@ -1,6 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import type { ListEventsResultSchema, TenantEventSchema } from "@tumpel/prebuild-schemas";
-import type { WebhookDeliveryStatusSchema } from "@tumpel/schemas";
+import type { ListEventsResultSchema, TenantEventSchema, WebhookDeliveryStatusSchema } from "@tumpel/schemas";
 import type { z } from "zod";
 import type { Env } from "./index.ts";
 import { keyStoreOf } from "./key-store.ts";

@@ -1,6 +1,5 @@
 import { HostPatchSchema } from "@tumpel/host-schemas";
 import { SecretSetListQuerySchema } from "@tumpel/list-schemas";
-import { EventQuerySchema } from "@tumpel/prebuild-schemas";
 import {
   ApiKeyMemberSchema,
   ApiKeyUpdateSchema,
@@ -27,6 +26,7 @@ import {
   EditPersonaFilePatchSchema,
   EnrolmentTokenMintSchema,
   EnrolmentTokenPathSchema,
+  EventQuerySchema,
   GitHubInstallationPathSchema,
   GitHubRepositoryPathSchema,
   HarnessPathSchema,
