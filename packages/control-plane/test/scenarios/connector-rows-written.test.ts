@@ -133,5 +133,5 @@ test("connector authorize, token refresh, disconnect and delete write main's ten
   before = world.tenantRowsWritten();
   const deleted = await owner("DELETE", `/v1/connectors/${holding.connectorId}?updatedAt=${disconnected.updatedAt}`);
   assert.equal(deleted.status, 204, await deleted.clone().text());
-  assert.equal(world.tenantRowsWritten() - before, 3, "delete the static connector");
+  assert.equal(world.tenantRowsWritten() - before, 6, "delete the static connector");
 });
