@@ -60,7 +60,7 @@ import {
   sessionConnectorUses,
 } from "./connector-rows.ts";
 import { accessTokenExpiry } from "./credential-file.ts";
-import { durableDb } from "./db/client.ts";
+import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { deployDraining, type RunningTurns } from "./deploy-drain";
 import { generateDataKey, seal, unseal } from "./envelope.ts";
@@ -958,18 +958,25 @@ const boxSizeOf = (session: SessionRow): BoxSize => ({
   boxDiskMib: session.box_disk_mib,
 });
 
-export const memberRows = (sql: SqlStorage, secretSetId: string): MemberRow[] =>
-  sql
-    .exec<MemberRow>(
-      `SELECT secret_values.name, secret_values.kind, secret_values.sealed, secret_values.updated_at, secret_values.revision,
-        secret_credentials.provider, secret_expiries.expires_at
-      FROM secret_values
-      LEFT JOIN secret_credentials USING (secret_set_id, name)
-      LEFT JOIN secret_expiries USING (secret_set_id, name)
-      WHERE secret_values.secret_set_id = ? ORDER BY secret_values.name`,
-      secretSetId,
-    )
-    .toArray();
+export const memberRows = (db: DurableDb<typeof tenantSchema>, secretSetId: string): MemberRow[] => {
+  const { secretValues: values, secretCredentials: credentials, secretExpiries: expiries } = tenantSchema;
+  return db
+    .select({
+      name: values.name,
+      kind: values.kind,
+      sealed: values.sealed,
+      updated_at: values.updatedAt,
+      revision: values.revision,
+      provider: credentials.provider,
+      expires_at: expiries.expiresAt,
+    })
+    .from(values)
+    .leftJoin(credentials, and(eq(credentials.secretSetId, values.secretSetId), eq(credentials.name, values.name)))
+    .leftJoin(expiries, and(eq(expiries.secretSetId, values.secretSetId), eq(expiries.name, values.name)))
+    .where(eq(values.secretSetId, secretSetId))
+    .orderBy(values.name)
+    .all();
+};
 
 export const sealContext = (secretSetId: string, name: string): string => `${secretSetId}/${name}`;
 
@@ -1451,7 +1458,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected secretUnion(sets: readonly SecretSetBinding[]): SecretUnion {
-    return resolveSecretUnion(sets, ({ secretSetId }) => memberRows(this.ctx.storage.sql, secretSetId));
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    return resolveSecretUnion(sets, ({ secretSetId }) => memberRows(db, secretSetId));
   }
 
   private cloneFailureDetail(session: SessionRow, hostDetail: string): string {

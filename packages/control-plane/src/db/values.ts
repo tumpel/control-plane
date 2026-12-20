@@ -1,5 +1,9 @@
 import { type Column, is, SQL, sql } from "drizzle-orm";
-import type { SQLiteTable } from "drizzle-orm/sqlite-core";
+import { type SQLiteTable, sqliteTable, text } from "drizzle-orm/sqlite-core";
+
+export const sqliteMaster = sqliteTable("sqlite_master", { name: text("name"), type: text("type") });
+
+export const dropTable = (table: SQLiteTable): SQL => sql`drop table ${table}`;
 
 export const singleRow: SQL = sql`(values (1))`;
 

@@ -57,10 +57,10 @@ test("config apply and secret rotation preserve tenant rows written", async (t) 
     ["Delete", "SecretSet"],
     ["Create", "HarnessPin"],
   ]);
-  t.diagnostic(`config apply writes ${applied.rows} rows`);
+  assert.equal(applied.rows, 26, "config apply");
 
   await world.tick(1_000);
   const rotated = await apply("second-value");
   assert.deepEqual(rotated.changes, [["Rewrite", "SecretSet"]]);
-  t.diagnostic(`secret rotation writes ${rotated.rows} rows`);
+  assert.equal(rotated.rows, 7, "secret rotation");
 });
