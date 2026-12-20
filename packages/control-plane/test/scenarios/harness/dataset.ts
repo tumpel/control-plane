@@ -1159,7 +1159,7 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
       repository: cycle(REPOSITORIES, at),
       defaultBranch: "main",
       inputDigest: random.hex(64),
-      guestImageDigest: `sha256:${random.hex(64)}`,
+      guestImageDigest: random.hex(64),
       configSource: cycle(PrebuildConfigSourceSchema.options, at),
       headSha: random.hex(40),
       rootfsKey: `rootfs/${random.hex(16)}`,
@@ -1177,7 +1177,7 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
       .values(
         done.map(({ prebuildId, updatedAt }) => ({
           prebuildId,
-          layerDigest: `sha256:${random.hex(64)}`,
+          layerDigest: random.hex(64),
           layerSizeBytes: random.int(100, 900) * 1024 ** 2,
           finishedAt: iso(updatedAt),
           createdAt: updatedAt,
@@ -1404,6 +1404,15 @@ export const generate = async ({ profile, now, tenantId, principalId }: Setting)
     disabledAt: at === profile.pushSubscriptions - 1 ? ago(1) : null,
   }));
   t.insert(tenantSchema.pushSubscriptions).values(pushSubscriptions).run();
+  t.insert(tenantSchema.pushSubscriptionEvents)
+    .values(
+      pushSubscriptions.flatMap(({ pushSubscriptionId }, at) =>
+        ["TurnFailed", "SessionIdle", "SubscriptionPaused"]
+          .slice(0, 1 + (at % 3))
+          .map((event) => ({ pushSubscriptionId, event })),
+      ),
+    )
+    .run();
 
   const events = buildEvents(random, profile, {
     now,
@@ -1647,7 +1656,7 @@ const buildEvents = (
   profile: Profile,
   { now, principalId, personas, turns, hosts, prebuilds, subscriptions, triggers }: EventSources,
 ): { eventId: number; payload: string; createdAt: number; sessionId: string | null }[] => {
-  const start = now - 14 * DAY_MS;
+  const start = now - 6 * DAY_MS;
   const step = Math.floor((now - start) / profile.events);
   return Array.from({ length: profile.events }, (_, at) => {
     const type = cycle(TenantEventTypeSchema.options, at);

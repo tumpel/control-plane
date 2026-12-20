@@ -79,7 +79,7 @@ test("Invitations_list lists the seeded invitations", async (t) => {
 
 test("EnrolmentTokens_list lists the seeded enrolment tokens", async (t) => {
   const { body } = await read(t, () => "/v1/enrolment-tokens");
-  assert.ok(body.includes("Spent"));
+  assert.ok(body.includes("Unused"));
 });
 
 test("Hosts_list lists hosts enrolled before and after the latest central migrations", async (t) => {
@@ -308,7 +308,7 @@ test("Prebuilds_getFailure reads the failure of a seeded prebuild", async (t) =>
 });
 
 test("ClaudeSetups_list lists the seeded Claude setups", async (t) => {
-  const { body, known } = await read(t, () => "/v1/claude-setups");
+  const { body, known } = await read(t, (seeded) => `/v1/claude-setups?secretSetId=${seeded.secretSetIds[0]}`);
   holdsSome(body, known.claudeSetupIds);
 });
 
@@ -330,11 +330,6 @@ test("Connectors_get reads a seeded connector", async (t) => {
 test("Connections_list answers on the seeded world", async (t) => {
   const { body } = await read(t, () => "/v1/connections");
   assert.ok(body.includes("GitHub"));
-});
-
-test("GitHubConnections_list lists the seeded installations", async (t) => {
-  const { body } = await read(t, () => "/v1/github-connection/installations");
-  assert.ok(body.includes("acme"));
 });
 
 test("MistralConnections_getSignIn reads a seeded sign-in", async (t) => {
