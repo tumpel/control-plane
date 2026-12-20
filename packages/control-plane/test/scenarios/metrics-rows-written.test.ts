@@ -126,7 +126,7 @@ test("declaring a metric writes one row, and declaring it again or reserving an 
     turns: [],
   });
 
-  assert.equal(await written(() => metrics.record(heartbeat(0, 0, START))), INSTRUMENTS.length);
+  assert.equal(await written(() => metrics.record(heartbeat(0, 0, START))), 16);
   assert.equal(await written(() => metrics.record(heartbeat(1, 1, START))), 0);
   assert.equal(await written(() => metrics.recordBuiltIn(builtIn("Ruling latency"))), 2);
   assert.equal(await written(() => metrics.recordBuiltIn(builtIn("Ruling latency"))), 0);
