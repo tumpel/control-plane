@@ -2694,7 +2694,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.reportDiskFree(hostId, report.diskFree, this.reportHost(hostId, report) > 0);
       if (before !== undefined) this.headroomChanged(hostId, before);
       if (becamePresent) this.releaseRoom(hostId, "NoHostAvailable");
-      clearSupersededFailure(this.ctx.storage.sql, hostId);
+      clearSupersededFailure(this.ctx.storage, hostId);
       this.ctx.storage.sql.exec(
         welcoming
           ? "INSERT OR IGNORE INTO host_welcomes (host_id) VALUES (?)"
@@ -3119,7 +3119,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const sql = this.ctx.storage.sql;
     const { requests, inFlight, ended, waiting } = this.ctx.storage.transactionSync(() => {
       sql.exec("DELETE FROM host_reports WHERE host_id = ?", hostId);
-      forgetSupervisorUpdates(sql, hostId);
+      forgetSupervisorUpdates(this.ctx.storage, hostId);
       const waiting = sql
         .exec<{ box_disk_mib: number }>(
           `SELECT COALESCE(d.box_disk_mib, s.box_disk_mib) AS box_disk_mib FROM turns t JOIN sessions s ON s.session_id = t.session_id
