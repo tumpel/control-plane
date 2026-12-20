@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { ChannelProtocol, CloseCode } from "@tumpel/schemas";
-import { and, eq, gt, ne, or, sql } from "drizzle-orm";
+import { and, DrizzleQueryError, eq, gt, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import * as control from "./channel/control.ts";
@@ -415,7 +415,8 @@ export class HostChannel extends DurableObject<Env> {
         handled: { kind: "Stored", reply },
         outcome: reply?.type === "Refused" ? "Refused" : "Stored",
       }),
-      (error: unknown): { handled: Handled; outcome: FrameOutcome } => {
+      (failure: unknown): { handled: Handled; outcome: FrameOutcome } => {
+        const error = failure instanceof DrizzleQueryError ? (failure.cause ?? failure) : failure;
         const unstored = resendable(error);
         const outcome: FrameOutcome = durableObjectReset(error) ? "Reset" : unstored ? "Unstored" : "Refused";
         return {
