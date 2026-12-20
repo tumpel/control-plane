@@ -24,7 +24,6 @@ const webhookSender = async (
   register: (token: string | null) => Promise<Response> | Response,
 ) => {
   const calls: Call[] = [];
-  // The world closes first: closing the provider waits for every open socket, the host's included.
   const world = await World.open();
   t.after(() => world.close());
   const provider = await ScenarioServer.listen(async (request) => {
@@ -58,7 +57,6 @@ const webhookSender = async (
   );
   assert.equal(created.status, 200, await created.clone().text());
   const connector = ConnectorSchema.parse(await created.json());
-  // send does not wait for the scenario to go quiet, so a test can call it while a sender request is held.
   const send = (method: string, path: string, body?: string) =>
     request(`${world.origin}${path}`, {
       method,

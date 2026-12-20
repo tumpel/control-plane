@@ -14,7 +14,6 @@ import { World } from "./harness/world.ts";
 const ORIGIN = "https://builds.example.com";
 
 const connectedSender = async (t: TestContext) => {
-  // The world closes first: closing the provider waits for every open socket, the host's included.
   const world = await World.open();
   t.after(() => world.close());
   const provider = await ScenarioServer.listen(async (request) => {
