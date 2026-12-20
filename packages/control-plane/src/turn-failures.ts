@@ -15,6 +15,7 @@ export const REPEATED_NON_TRANSIENT_FAILURE_LIMIT = 2;
 
 type FailureClass =
   | "QuotaWithReset"
+  | "QuotaWithoutNearReset"
   | "Capacity"
   | "Credential"
   | "Configuration"
@@ -34,14 +35,14 @@ const SEND_AGAIN = "Tumpel or its host failed, not the turn's work. Send the tur
 export const FAILURE_ROUTES: Record<TurnFailureReason, FailureRoute> = {
   PlanLimitReached: route(
     "QuotaWithReset",
-    "The provider quota is spent until it resets. Tumpel sends the turn again at the reset, or move it to another model now.",
+    "The provider quota is spent until it resets. Read the turn with tumpel_turn_failure: with resendAt, Tumpel sends it again then, so end your turn; without resendAt, no resend is pending, so move the work to another listed model or send it again after the reset.",
   ),
   PoolExhausted: route(
     "Capacity",
     "The host had no room for the box. Send the turn again when CapacityAvailable arrives.",
   ),
   CreditExhausted: route(
-    "Credential",
+    "QuotaWithoutNearReset",
     "The provider account is out of credit. Move the crew member to another listed model or provider.",
   ),
   CredentialRefused: route(
@@ -58,7 +59,7 @@ export const FAILURE_ROUTES: Record<TurnFailureReason, FailureRoute> = {
   ),
   RepositoryTokenRefused: route(
     "Credential",
-    "The turn had no GitHub credential. Tell a person to fix the GitHub installation or the persona's GITHUB_TOKEN.",
+    "The turn had no repository credential. Tell a person to repair the repository connection or the persona's repository credential; the detail names the one involved.",
   ),
   ConnectorDisconnected: route(
     "Credential",

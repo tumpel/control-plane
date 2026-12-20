@@ -1,7 +1,7 @@
-import { StartRefusalCodeSchema, TenantEventSchema } from "@tumpel/schemas";
+import { StartRefusalCodeSchema, TenantEventSchema, TurnFailureReasonSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { storedEvent } from "./bounded-detail.ts";
-import { FAILURE_ROUTES } from "./turn-failures.ts";
+import { FAILURE_ROUTES, type FailureRoute, type TurnFailureReason } from "./turn-failures.ts";
 
 export const DELIVERY_BATCH = 100;
 export const DELIVERY_PROMPT_LIMIT = 100000;
@@ -11,7 +11,12 @@ export type DeliveryEvent = { event_id: number; payload: string; created_at: num
 
 type TenantEvent = z.infer<typeof TenantEventSchema>;
 type StartRefusalCode = z.infer<typeof StartRefusalCodeSchema>;
-type EventReference = { sessionId: string } | { code: StartRefusalCode } | Record<string, never>;
+type FailureReference = { sessionId: string; reason: TurnFailureReason } & FailureRoute;
+type EventReference =
+  | FailureReference
+  | { sessionId: string }
+  | { code: StartRefusalCode }
+  | Record<string, never>;
 
 export type DeliveryBatch =
   | { kind: "Batch"; prompt: string; lastEventId: number }
@@ -29,20 +34,35 @@ const longestCode = StartRefusalCodeSchema.options.reduce((longest, code) =>
   code.length > longest.length ? code : longest,
 );
 
+const failureReference = (sessionId: string, reason: TurnFailureReason): FailureReference => ({
+  sessionId,
+  reason,
+  ...FAILURE_ROUTES[reason],
+});
+
+const widest = (references: string[]): string =>
+  references.reduce((widest, reference) => (reference.length > widest.length ? reference : widest), "");
+
 export const widestReference = (events: string[]): string =>
-  [...events, "TriggerStartRefused"]
-    .map((event) =>
-      eventReference(
-        Number.MAX_SAFE_INTEGER,
-        event,
-        event === "StartRefused"
-          ? { code: longestCode }
-          : event === "CapacityAvailable" || event === "TriggerStartRefused"
-            ? {}
-            : { sessionId: "x".repeat(SESSION_ID_MAX) },
-      ),
-    )
-    .reduce((widest, reference) => (reference.length > widest.length ? reference : widest), "");
+  widest(
+    [...events, "TriggerStartRefused"].flatMap((event) =>
+      event === "TurnFailed"
+        ? TurnFailureReasonSchema.options.map((reason) =>
+            eventReference(Number.MAX_SAFE_INTEGER, event, failureReference("x".repeat(SESSION_ID_MAX), reason)),
+          )
+        : [
+            eventReference(
+              Number.MAX_SAFE_INTEGER,
+              event,
+              event === "StartRefused"
+                ? { code: longestCode }
+                : event === "CapacityAvailable" || event === "TriggerStartRefused"
+                  ? {}
+                  : { sessionId: "x".repeat(SESSION_ID_MAX) },
+            ),
+          ],
+    ),
+  );
 
 const eventLine = (event: TenantEvent): string =>
   JSON.stringify(event.event === "TurnFailed" ? { ...event, ...FAILURE_ROUTES[event.reason] } : event);
@@ -87,9 +107,11 @@ export const deliveryPrompt = (plan: string, tenantId: string, events: DeliveryE
   const context: EventReference =
     first.event === "StartRefused"
       ? { code: first.refusal.code }
-      : "sessionId" in first
-        ? { sessionId: first.sessionId }
-        : {};
+      : first.event === "TurnFailed"
+        ? failureReference(first.sessionId, first.reason)
+        : "sessionId" in first
+          ? { sessionId: first.sessionId }
+          : {};
   const prompt = `${plan}\n\n${eventReference(first.eventId, first.event, context)}`;
   if (prompt.length > DELIVERY_PROMPT_LIMIT) {
     throw new Error(`event ${first.eventId} does not fit even by reference after a plan the create check admitted`);

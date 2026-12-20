@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { OfferedTurnSchema } from "@tumpel/schemas";
 import { DELIVERY_PROMPT_LIMIT, deliveryPrompt } from "../src/delivery-prompt.ts";
-import { FAILURE_ROUTES } from "../src/turn-failures.ts";
 
 const idle = (eventId: number) => ({
   event_id: eventId,
@@ -47,7 +46,10 @@ test("a delivery prompt gives each failed turn the class and direction of its re
     .slice(2)
     .map((line) => JSON.parse(line));
   assert.equal(quota.class, "QuotaWithReset");
-  assert.equal(quota.direction, FAILURE_ROUTES.PlanLimitReached.direction);
+  assert.equal(
+    quota.direction,
+    "The provider quota is spent until it resets. Read the turn with tumpel_turn_failure: with resendAt, Tumpel sends it again then, so end your turn; without resendAt, no resend is pending, so move the work to another listed model or send it again after the reset.",
+  );
   assert.equal(oom.class, "RuntimeInstability");
   assert.match(oom.direction, /boxMemoryMib/);
 });
@@ -73,6 +75,10 @@ test("a delivery prompt delivers by reference an event too long to fit on its ow
       eventId: 41,
       event: "TurnFailed",
       sessionId: "crew-1",
+      reason: "HarnessReportedError",
+      class: "HarnessError",
+      direction:
+        "The harness reported an error. Read the detail; if the provider or model is failing, move the crew member to another listed model or provider.",
       tooLongToInline:
         "read it in full with GET /v1/events?afterEventId=40&event=TurnFailed&sessionId=crew-1 (tumpel_events_list); it is the first event of the page",
     })}`,
