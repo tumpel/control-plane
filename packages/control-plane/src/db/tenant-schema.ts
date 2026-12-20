@@ -1557,18 +1557,6 @@ export const turnGoals = sqliteTable("turn_goals", {
   createdAt: integer("created_at").notNull(),
 });
 
-export const turnPrebuildLayers = sqliteTable(
-  "turn_prebuild_layers",
-  {
-    turnId: text("turn_id")
-      .primaryKey()
-      .references((): AnySQLiteColumn => turns.turnId, { onDelete: "cascade" }),
-    prebuildId: text("prebuild_id").notNull(),
-    createdAt: integer("created_at").notNull(),
-  },
-  (table) => [index("turn_prebuild_layers_prebuild").on(table.prebuildId)],
-);
-
 export const turnLayeredImages = sqliteTable("turn_layered_images", {
   turnId: text("turn_id")
     .primaryKey()
@@ -1577,6 +1565,19 @@ export const turnLayeredImages = sqliteTable("turn_layered_images", {
   harnessLayerDigest: text("harness_layer_digest").notNull(),
   createdAt: integer("created_at").notNull(),
 });
+
+export const turnPrebuildLayers = sqliteTable(
+  "turn_prebuild_layers",
+  {
+    turnId: text("turn_id")
+      .notNull()
+      .primaryKey()
+      .references((): AnySQLiteColumn => turns.turnId, { onDelete: "cascade" }),
+    prebuildId: text("prebuild_id").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [index("turn_prebuild_layers_prebuild").on(table.prebuildId)],
+);
 
 export const turnResends = sqliteTable(
   "turn_resends",
