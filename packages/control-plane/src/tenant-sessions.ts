@@ -693,12 +693,6 @@ const dispatchedTurn = (): SQL | undefined => {
   const { turns } = tenantSchema;
   return or(eq(turns.state, "Running"), and(eq(turns.state, "Offered"), eq(turns.offerSent, 1)));
 };
-const WAITING_ALLOWANCES = `SELECT MIN(COALESCE(d.box_disk_mib, s.box_disk_mib), ${DISK_ALLOWANCE_MIB}) AS allowance_mib
-  FROM turns t JOIN sessions s ON s.session_id = t.session_id
-  LEFT JOIN session_box_disk d ON d.session_id = s.session_id
-  WHERE t.state = 'Offered' AND t.offer_sent = 0 AND s.state = 'Stopped'
-  UNION ALL
-  SELECT MIN(box_disk_mib, ${DISK_ALLOWANCE_MIB}) FROM queued_starts WHERE failed_at IS NULL`;
 const RECALL_TOKEN_VARIABLE = "CDE_CONNECTOR_RECALL";
 const RECALL_ENDPOINT_VARIABLE = "RECALL_ENDPOINT";
 const BOX_IDLE_SECONDS = 15 * 60;
@@ -2015,16 +2009,17 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private reportRefusesOffer(hostId: string): "Refused" | "Degraded" | null {
-    if (this.ctx.storage.sql.exec("SELECT 1 FROM host_drains WHERE host_id = ?", hostId).toArray().length > 0)
-      return "Refused";
-    const [row] = this.ctx.storage.sql
-      .exec<{ reported_health: string; present: number }>(
-        "SELECT reported_health, present FROM host_reports WHERE host_id = ?",
-        hostId,
-      )
-      .toArray();
+    const { hostDrains, hostReports } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const drain = db.select({ hostId: hostDrains.hostId }).from(hostDrains).where(eq(hostDrains.hostId, hostId)).get();
+    if (drain !== undefined) return "Refused";
+    const row = db
+      .select({ reportedHealth: hostReports.reportedHealth, present: hostReports.present })
+      .from(hostReports)
+      .where(eq(hostReports.hostId, hostId))
+      .get();
     if (row === undefined) return null;
-    if (row.reported_health !== "Healthy") return "Refused";
+    if (row.reportedHealth !== "Healthy") return "Refused";
     return row.present === 0 ? "Degraded" : null;
   }
 
@@ -2786,38 +2781,42 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private reportHost(hostId: string, report: HostReport): number {
-    return this.ctx.storage.sql.exec(
-      `INSERT INTO host_reports (host_id, box_capacity, channel_protocol, memory_budget_mib, memory_held_mib,
-        memory_available_mib, disk_budget_mib, disk_held_mib, load_average, heard_at, created_at, present, suspended_disk_mib)
-      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, 1, ?11)
-      ON CONFLICT (host_id) DO UPDATE SET box_capacity = excluded.box_capacity,
-        channel_protocol = excluded.channel_protocol, memory_budget_mib = excluded.memory_budget_mib,
-        memory_held_mib = excluded.memory_held_mib, memory_available_mib = excluded.memory_available_mib,
-        disk_budget_mib = excluded.disk_budget_mib, disk_held_mib = excluded.disk_held_mib,
-        load_average = excluded.load_average, heard_at = excluded.heard_at, present = 1,
-        suspended_disk_mib = excluded.suspended_disk_mib
-      WHERE host_reports.present = 0
-        OR host_reports.box_capacity != excluded.box_capacity
-        OR host_reports.channel_protocol != excluded.channel_protocol
-        OR host_reports.memory_budget_mib != excluded.memory_budget_mib
-        OR host_reports.memory_held_mib != excluded.memory_held_mib
-        OR host_reports.memory_available_mib != excluded.memory_available_mib
-        OR host_reports.disk_budget_mib != excluded.disk_budget_mib
-        OR host_reports.disk_held_mib != excluded.disk_held_mib
-        OR host_reports.load_average != excluded.load_average
-        OR host_reports.suspended_disk_mib != excluded.suspended_disk_mib`,
-      hostId,
-      report.boxCapacity,
-      report.channelProtocol,
-      report.usage.memoryBudgetMib ?? null,
-      report.usage.memoryHeldMib ?? null,
-      report.usage.memoryAvailableMib,
-      report.usage.diskBudgetMib ?? null,
-      report.usage.diskHeldMib,
-      report.usage.loadAverage,
-      report.now,
-      report.usage.suspendedDiskMib ?? 0,
-    ).rowsWritten;
+    const { hostReports } = tenantSchema;
+    const { boxCapacity, channelProtocol, now, usage } = report;
+    const values = {
+      boxCapacity,
+      channelProtocol,
+      memoryBudgetMib: query`${usage.memoryBudgetMib ?? null}`,
+      memoryHeldMib: query`${usage.memoryHeldMib ?? null}`,
+      memoryAvailableMib: usage.memoryAvailableMib,
+      diskBudgetMib: query`${usage.diskBudgetMib ?? null}`,
+      diskHeldMib: usage.diskHeldMib,
+      loadAverage: usage.loadAverage,
+      heardAt: now,
+      present: 1,
+      suspendedDiskMib: usage.suspendedDiskMib ?? 0,
+    };
+    return durableDb(this.ctx.storage, tenantSchema)
+      .insert(hostReports)
+      .values({ hostId, createdAt: now, ...values })
+      .onConflictDoUpdate({
+        target: hostReports.hostId,
+        set: values,
+        setWhere: or(
+          eq(hostReports.present, 0),
+          ne(hostReports.boxCapacity, values.boxCapacity),
+          ne(hostReports.channelProtocol, values.channelProtocol),
+          ne(hostReports.memoryBudgetMib, values.memoryBudgetMib),
+          ne(hostReports.memoryHeldMib, values.memoryHeldMib),
+          ne(hostReports.memoryAvailableMib, values.memoryAvailableMib),
+          ne(hostReports.diskBudgetMib, values.diskBudgetMib),
+          ne(hostReports.diskHeldMib, values.diskHeldMib),
+          ne(hostReports.loadAverage, values.loadAverage),
+          ne(hostReports.suspendedDiskMib, values.suspendedDiskMib),
+        ),
+      })
+      .returning({ hostId: hostReports.hostId })
+      .all().length;
   }
 
   private reportDiskFree(hostId: string, diskFree: HostDiskFree, reportWritten: boolean): number {
@@ -2951,12 +2950,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (before !== undefined) this.headroomChanged(hostId, before);
       if (becamePresent) this.releaseRoom(hostId, "NoHostAvailable");
       clearSupersededFailure(this.ctx.storage, hostId);
-      this.ctx.storage.sql.exec(
-        welcoming
-          ? "INSERT OR IGNORE INTO host_welcomes (host_id) VALUES (?)"
-          : "DELETE FROM host_welcomes WHERE host_id = ?",
-        hostId,
-      );
+      if (welcoming) {
+        const { hostWelcomes } = tenantSchema;
+        durableDb(this.ctx.storage, tenantSchema).insert(hostWelcomes).values({ hostId }).onConflictDoNothing().run();
+      } else {
+        this.welcomeBeat(hostId);
+      }
       return {
         dropped: welcoming ? [] : this.unheldRunningTurns(hostId, heldTurnIds),
         holds: welcoming ? this.holdsOn(hostId) : null,
@@ -3058,7 +3057,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private welcomeBeat(hostId: string): boolean {
-    return this.ctx.storage.sql.exec("DELETE FROM host_welcomes WHERE host_id = ?", hostId).rowsWritten > 0;
+    const { hostWelcomes } = tenantSchema;
+    const row = durableDb(this.ctx.storage, tenantSchema)
+      .delete(hostWelcomes)
+      .where(eq(hostWelcomes.hostId, hostId))
+      .returning({ hostId: hostWelcomes.hostId })
+      .get();
+    return row !== undefined;
   }
 
   private welcomeOrders(hostId: string, holds: BoxHold[]): Promise<BoxOrder[]> {
@@ -3101,21 +3106,42 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected wakeDisk(tenantId: string, hostId: string): number | undefined {
-    const sql = this.ctx.storage.sql;
-    const [waits] = sql.exec(`SELECT 1 FROM (${WAITING_ALLOWANCES}) LIMIT 1`).toArray();
+    const { queuedStarts, sessionBoxDisk, sessions } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const allowances = db
+      .select({
+        allowanceMib:
+          query<number>`min(coalesce(${sessionBoxDisk.boxDiskMib}, ${sessions.boxDiskMib}), ${DISK_ALLOWANCE_MIB})`.as(
+            "allowance_mib",
+          ),
+      })
+      .from(turns)
+      .innerJoin(sessions, eq(sessions.sessionId, turns.sessionId))
+      .leftJoin(sessionBoxDisk, eq(sessionBoxDisk.sessionId, sessions.sessionId))
+      .where(and(eq(turns.state, "Offered"), eq(turns.offerSent, 0), eq(sessions.state, "Stopped")))
+      .unionAll(
+        db
+          .select({
+            allowanceMib: query<number>`min(${queuedStarts.boxDiskMib}, ${DISK_ALLOWANCE_MIB})`,
+          })
+          .from(queuedStarts)
+          .where(isNull(queuedStarts.failedAt)),
+      )
+      .as("waiting_allowances");
+    const waits = db.select({ one: query<number>`1` }).from(allowances).limit(1).get();
     if (waits === undefined) return undefined;
     const [usage] = this.hostUsageWithout(tenantId, null, hostId);
     if (usage === undefined) return undefined;
     const headroom = diskHeadroomMib(usage);
     if (headroom === undefined) return undefined;
-    const waiting = sql
-      .exec<{ allowance_mib: number | null }>(
-        `SELECT MIN(allowance_mib) AS allowance_mib FROM (${WAITING_ALLOWANCES}) WHERE allowance_mib > ?`,
-        headroom,
-      )
-      .one();
-    if (waiting.allowance_mib === null) return undefined;
-    return diskWakeMib(usage, waiting.allowance_mib);
+    const waiting = db
+      .select({ allowanceMib: query<number | null>`min(${allowances.allowanceMib})` })
+      .from(allowances)
+      .where(gt(allowances.allowanceMib, headroom))
+      .get();
+    if (waiting === undefined) throw new Error("waiting disk allowance query returned no result");
+    if (waiting.allowanceMib === null) return undefined;
+    return diskWakeMib(usage, waiting.allowanceMib);
   }
 
   private async wakeDiskShort(tenantId: string, boxDiskMib: number[]): Promise<void> {
@@ -3134,32 +3160,48 @@ export abstract class TenantSessions extends DurableObject<Env> {
     held: { heldTurnIds: string[]; heldSessionIds: string[]; heldClaudeSetupIds: string[] },
   ): Promise<void> {
     const { heldTurnIds, heldSessionIds } = held;
+    const { hostReports } = tenantSchema;
+    const { now, usage } = report;
+    const values = {
+      memoryBudgetMib: query`${usage.memoryBudgetMib ?? null}`,
+      memoryHeldMib: query`${usage.memoryHeldMib ?? null}`,
+      memoryAvailableMib: usage.memoryAvailableMib,
+      diskBudgetMib: query`${usage.diskBudgetMib ?? null}`,
+      diskHeldMib: usage.diskHeldMib,
+      loadAverage: usage.loadAverage,
+      reportedHealth,
+      heardAt: now,
+      present: 1,
+      suspendedDiskMib: usage.suspendedDiskMib ?? 0,
+    };
     const { dropped, lost, waiting } = this.ctx.storage.transactionSync(() => {
       const before = this.hostHeadroom(hostId);
-      const { rowsWritten } = this.ctx.storage.sql.exec(
-        `UPDATE host_reports SET memory_budget_mib = ?2, memory_held_mib = ?3, memory_available_mib = ?4,
-          disk_budget_mib = ?5, disk_held_mib = ?6, load_average = ?7, reported_health = ?8, heard_at = ?9, present = 1,
-          suspended_disk_mib = ?10
-        WHERE host_id = ?1 AND (present = 0 OR memory_budget_mib != ?2 OR memory_held_mib != ?3 OR memory_available_mib != ?4
-          OR disk_budget_mib != ?5 OR disk_held_mib != ?6 OR load_average != ?7 OR reported_health != ?8
-          OR suspended_disk_mib != ?10)`,
-        hostId,
-        report.usage.memoryBudgetMib ?? null,
-        report.usage.memoryHeldMib ?? null,
-        report.usage.memoryAvailableMib,
-        report.usage.diskBudgetMib ?? null,
-        report.usage.diskHeldMib,
-        report.usage.loadAverage,
-        reportedHealth,
-        report.now,
-        report.usage.suspendedDiskMib ?? 0,
-      );
+      const updated = durableDb(this.ctx.storage, tenantSchema)
+        .update(hostReports)
+        .set(values)
+        .where(
+          and(
+            eq(hostReports.hostId, hostId),
+            or(
+              eq(hostReports.present, 0),
+              ne(hostReports.memoryBudgetMib, values.memoryBudgetMib),
+              ne(hostReports.memoryHeldMib, values.memoryHeldMib),
+              ne(hostReports.memoryAvailableMib, values.memoryAvailableMib),
+              ne(hostReports.diskBudgetMib, values.diskBudgetMib),
+              ne(hostReports.diskHeldMib, values.diskHeldMib),
+              ne(hostReports.loadAverage, values.loadAverage),
+              ne(hostReports.reportedHealth, reportedHealth),
+              ne(hostReports.suspendedDiskMib, values.suspendedDiskMib),
+            ),
+          ),
+        )
+        .returning({ hostId: hostReports.hostId })
+        .get();
       const diskWritten =
         before?.channel_protocol === report.channelProtocol
-          ? this.reportDiskFree(hostId, report.diskFree, rowsWritten > 0)
+          ? this.reportDiskFree(hostId, report.diskFree, updated !== undefined)
           : 0;
-      const written = rowsWritten + diskWritten > 0;
-      if (before !== undefined && written) this.headroomChanged(hostId, before);
+      if (before !== undefined && (updated !== undefined || diskWritten > 0)) this.headroomChanged(hostId, before);
       const judged = this.judgeHeldTurns(hostId, [...heldTurnIds, ...this.dispatchingOffers], heldSessionIds);
       const boxless = this.welcomeBeat(hostId)
         ? this.boxlessRunningTurns(judged.dropped, heldSessionIds)
@@ -3313,7 +3355,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const draining = db
       .select({ hostId: hostDrains.hostId })
       .from(hostDrains)
-      .where(inArray(hostDrains.hostId, touched))
+      .where(inJsonList(hostDrains.hostId, touched))
       .all();
     let due = false;
     for (const { hostId } of draining) {
@@ -3476,9 +3518,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const sessionDetail = `host ${host} was revoked before the session moved off it with its work stored in a snapshot; start a new session to go on`;
     const heldDetail = `host ${host} was revoked before the session moved off it, so the session failed and this turn never ran; start a new session to go on`;
     const snapshotDetail = `host ${host} was revoked before it answered the snapshot`;
-    const sql = this.ctx.storage.sql;
+    const { hostReports } = tenantSchema;
     const { requests, inFlight, ended, waiting } = this.ctx.storage.transactionSync(() => {
-      sql.exec("DELETE FROM host_reports WHERE host_id = ?", hostId);
+      db.delete(hostReports).where(eq(hostReports.hostId, hostId)).run();
       forgetSupervisorUpdates(this.ctx.storage, hostId);
 
       const { sessions, sessionBoxDisk } = tenantSchema;
@@ -5585,37 +5627,49 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private turnImage(turnId: string): TurnImage | null {
-    const [row] = this.ctx.storage.sql
-      .exec<ImageRow>(
-        `SELECT 'Full' AS kind, guest_image_digest AS digest, NULL AS harness_layer_digest FROM turn_full_images WHERE turn_id = ?1
-        UNION ALL SELECT 'Layered', base_image_digest, harness_layer_digest FROM turn_layered_images WHERE turn_id = ?1`,
-        turnId,
+    const { turnFullImages, turnLayeredImages } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const row = db
+      .select({
+        kind: boundValue<string>("kind", "Full"),
+        digest: turnFullImages.guestImageDigest,
+        harness_layer_digest: query<string | null>`null`,
+      })
+      .from(turnFullImages)
+      .where(eq(turnFullImages.turnId, turnId))
+      .unionAll(
+        db
+          .select({
+            kind: boundValue<string>("kind", "Layered"),
+            digest: turnLayeredImages.baseImageDigest,
+            harness_layer_digest: turnLayeredImages.harnessLayerDigest,
+          })
+          .from(turnLayeredImages)
+          .where(eq(turnLayeredImages.turnId, turnId)),
       )
-      .toArray();
+      .limit(1)
+      .get();
     return row === undefined ? null : toTurnImage(row);
   }
 
   private recordImage(turnId: string, image: BootImage, now: number): void {
-    const sql = this.ctx.storage.sql;
+    const { turnFullImages, turnLayeredImages } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
     this.ctx.storage.transactionSync(() => {
-      sql.exec("DELETE FROM turn_full_images WHERE turn_id = ?", turnId);
-      sql.exec("DELETE FROM turn_layered_images WHERE turn_id = ?", turnId);
+      db.delete(turnFullImages).where(eq(turnFullImages.turnId, turnId)).run();
+      db.delete(turnLayeredImages).where(eq(turnLayeredImages.turnId, turnId)).run();
       if (image.kind === "Full") {
-        sql.exec(
-          "INSERT INTO turn_full_images (turn_id, guest_image_digest, created_at) VALUES (?, ?, ?)",
-          turnId,
-          image.imageDigest,
-          now,
-        );
+        db.insert(turnFullImages).values({ turnId, guestImageDigest: image.imageDigest, createdAt: now }).run();
         return;
       }
-      sql.exec(
-        "INSERT INTO turn_layered_images (turn_id, base_image_digest, harness_layer_digest, created_at) VALUES (?, ?, ?, ?)",
-        turnId,
-        image.base.imageDigest,
-        image.layer.layer.layerDigest,
-        now,
-      );
+      db.insert(turnLayeredImages)
+        .values({
+          turnId,
+          baseImageDigest: image.base.imageDigest,
+          harnessLayerDigest: image.layer.layer.layerDigest,
+          createdAt: now,
+        })
+        .run();
     });
   }
 
