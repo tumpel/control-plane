@@ -1,5 +1,5 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types/index.ts";
-import { and, eq, isNull, lt, ne, sql } from "drizzle-orm";
+import { and, type Column, eq, isNull, lt, ne, type SQL, sql } from "drizzle-orm";
 import { durableDb } from "./db/client.ts";
 import {
   hostDrains,
@@ -16,8 +16,8 @@ import {
 
 export const MAX_DELETION_SEND_ATTEMPTS = 10;
 
-export const epochMillis = (column: string): string =>
-  `cast((julianday(${column}) - 2440587.5) * 86400000 + 0.5 as integer)`;
+export const epochMillis = (column: Column): SQL<number> =>
+  sql<number>`cast((julianday(${column}) - 2440587.5) * 86400000 + 0.5 as integer)`;
 
 type AlarmStorage = Pick<DurableObjectStorage, "sql" | "transactionSync" | "getAlarm" | "setAlarm" | "deleteAlarm">;
 
@@ -77,7 +77,7 @@ export const armTenantAlarm = async (
     .get();
   const pushDue =
     pushRecoveryAt ?? Math.min(push?.dueAt ?? Number.POSITIVE_INFINITY, legacyPush?.dueAt ?? Number.POSITIVE_INFINITY);
-  const expiryAt = sql<number>`${sql.raw(epochMillis(subscriptions.expiresAt.name))}`;
+  const expiryAt = epochMillis(subscriptions.expiresAt);
   const expiry = db
     .select({ expiryAt })
     .from(subscriptions)
