@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { z } from "zod";
-import { SnapshotRequestSchema } from "./harness/snapshot-chunks.ts";
+import { SnapshotRequestSchema } from "./harness/snapshots.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 
 test("a stop held by snapshots whose upload URLs expired unanswered asks the host again when stopped again, and reaches Stopped when the host holds no such box", async (t) => {

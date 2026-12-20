@@ -1,9 +1,40 @@
 import { eq, sql } from "drizzle-orm";
 import type { DurableDb } from "../db/client.ts";
 import * as hostSchema from "../db/host-schema.ts";
-import { emptyLedger, type Ledger, type LedgerStore, type StoredControlMessage } from "./protocol.ts";
+import { LAYER_SNAPSHOT_PATH } from "../snapshot-keys.ts";
+import { emptyLedger, type Frame, type Ledger, type LedgerStore, type StoredControlMessage } from "./protocol.ts";
 
 const { ledger: hostLedger } = hostSchema;
+
+type SnapshotRequest = Extract<StoredControlMessage, { type: "SnapshotRequest" }>;
+type PackReply = {
+  type: "SnapshotChunksHeld" | "SnapshotChunkCheckHeld" | "SnapshotIndexUpload" | "SnapshotPackUploads";
+  snapshotId: string;
+};
+type UncapturedRequest = Omit<SnapshotRequest, "capture"> & { capture?: undefined };
+type PersistedControlMessage = StoredControlMessage | PackReply | UncapturedRequest;
+
+const PACK_REPLIES: ReadonlySet<string> = new Set<PackReply["type"]>([
+  "SnapshotChunksHeld",
+  "SnapshotChunkCheckHeld",
+  "SnapshotIndexUpload",
+  "SnapshotPackUploads",
+]);
+
+const packReply = (message: PersistedControlMessage): message is PackReply => PACK_REPLIES.has(message.type);
+
+export const currentMessage = (message: PersistedControlMessage): StoredControlMessage => {
+  if (packReply(message)) {
+    return { type: "SnapshotNotStored", snapshotId: message.snapshotId, reason: "Rejected" };
+  }
+  if (message.type === "SnapshotRequest") {
+    return {
+      ...message,
+      capture: message.capture ?? (message.storageKey.includes(LAYER_SNAPSHOT_PATH) ? "Layer" : "Work"),
+    };
+  }
+  return message;
+};
 
 export type HostDb = DurableDb<typeof hostSchema>;
 
@@ -17,7 +48,8 @@ export class HostLedger implements LedgerStore<StoredControlMessage> {
   load(): Ledger<StoredControlMessage> {
     const row = this.#db.select().from(hostLedger).where(eq(hostLedger.ledgerId, 1)).get();
     if (row === undefined) return emptyLedger();
-    return { sent: row.sent, unacked: JSON.parse(row.unacked) };
+    const unacked: Frame<PersistedControlMessage>[] = JSON.parse(row.unacked);
+    return { sent: row.sent, unacked: unacked.map((frame) => ({ ...frame, message: currentMessage(frame.message) })) };
   }
 
   save(ledger: Ledger<StoredControlMessage>): void {

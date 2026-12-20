@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BoxDiskLimit, BoxMemoryLimit, EventPageSchema, StartSessionResultSchema } from "@tumpel/schemas";
 import { GOAL_FOLDS, GOAL_TURN_CAP } from "../../src/harness-catalog.ts";
-import { failsSnapshot, SnapshotRequestSchema } from "./harness/snapshot-chunks.ts";
+import { failsSnapshot, SnapshotRequestSchema } from "./harness/snapshots.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { type TurnOffer, World } from "./harness/world.ts";
 

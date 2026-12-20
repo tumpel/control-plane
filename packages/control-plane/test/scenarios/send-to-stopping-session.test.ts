@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BoxDiskLimit, BoxMemoryLimit, ChannelProtocol, PersonaSchema, TriggerSchema } from "@tumpel/schemas";
+import { BoxDiskLimit, BoxMemoryLimit, PersonaSchema, TriggerSchema } from "@tumpel/schemas";
 import { z } from "zod";
-import { failsSnapshot, SnapshotRequestSchema } from "./harness/snapshot-chunks.ts";
+import { failsSnapshot, SnapshotRequestSchema } from "./harness/snapshots.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 import { statusTrigger } from "./trigger-fixtures.ts";
@@ -83,7 +83,7 @@ test("stopping a stopping session again with cancelTurn cancels the send that wa
 test("a host that reconnects while a send waits for the stop is told to tear the box down with its snapshot current", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: ChannelProtocol.Version });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   const { sessionId } = await world.startSession({
     prompt: "release the box after this turn",
     tags: [],

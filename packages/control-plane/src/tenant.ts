@@ -113,7 +113,6 @@ import {
   type SupervisorUpdates,
   supervisorUpdatesByHost,
 } from "./supervisor-updates";
-import { armTenantAlarm } from "./tenant-alarm.ts";
 import {
   serveTenantRequest,
   type TenantHandlers,
@@ -278,13 +277,7 @@ export class Tenant extends TenantArbiters {
     await this.resendDue(tenantId, now);
     await this.wakeDue(tenantId, now);
     this.expireSubscriptions(now);
-    const storage = this.ctx.storage;
     await this.fireDueSchedules(tenantId, now, (trigger) => this.checkTriggerStart(tenantId, trigger, now));
-    const cleanupAt = await this.cleanup.dueAt(storage);
-    if (cleanupAt !== null && cleanupAt <= now) {
-      await armTenantAlarm(storage, null);
-      await this.cleanup.step(this.ctx, this.env.STORE, tenantId, now);
-    }
     this.takeScheduleAlarmDirty();
     this.takePushDirty();
     this.ctx.waitUntil(this.deliverPushes(tenantId));

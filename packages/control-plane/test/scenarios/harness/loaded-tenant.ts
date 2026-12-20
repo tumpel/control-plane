@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { ChannelProtocol } from "@tumpel/schemas";
 import { z } from "zod";
-import { type Placement, releasesBoxes, storesTree, tree } from "./snapshot-chunks.ts";
+import { HOLDS_CHANNEL_PROTOCOL } from "../../../src/channel/control.ts";
+import { releasesBoxes } from "./snapshots.ts";
 import { BUDGETS, PRINCIPAL_ID, TENANT_ID, UNMETERED, World } from "./world.ts";
 
 export type Known = Record<string, unknown>;
@@ -11,7 +11,6 @@ const TURNS_PER_SESSION = 50;
 const LINES_PER_TURN = 10;
 const LONG_TRANSCRIPT_LINES = 2000;
 const SUBSCRIPTIONS_PER_SESSION = 2;
-const TREE_CHUNKS = 5000;
 const RESULT = '{"type":"result","subtype":"success","is_error":false}';
 
 const camel = (column: string): string => column.replace(/_([a-z0-9])/g, (_, letter: string) => letter.toUpperCase());
@@ -47,10 +46,10 @@ export const loadedTenant = async (t: { after(fn: () => void): void }) => {
     usage: { boxesWarm: 0, loadAverage: 0, memoryAvailableMib: 30000, ...BUDGETS },
     diskFree: { state: "NotReported" },
     now: Date.now(),
-    channelProtocol: ChannelProtocol.Oldest,
+    channelProtocol: HOLDS_CHANNEL_PROTOCOL - 1,
   });
   const lineSeqs = new Map<string, number>();
-  const runTurn = async (sessionId: string, lines: number, chunks: Placement[] | null): Promise<void> => {
+  const runTurn = async (sessionId: string, lines: number): Promise<void> => {
     const offer = host.takeOffer();
     await host.claims(offer);
     const first = lineSeqs.get(sessionId) ?? 0;
@@ -71,8 +70,7 @@ export const loadedTenant = async (t: { after(fn: () => void): void }) => {
       lastLineSeq: last,
       completedAt: new Date(Date.now()).toISOString(),
     });
-    if (chunks === null) await host.answersSnapshot(sessionId);
-    else await storesTree(world, host, sessionId, chunks);
+    await host.answersSnapshot(sessionId);
     await releasesBoxes(host);
   };
   await world.holdsAgentCredentials();
@@ -83,11 +81,10 @@ export const loadedTenant = async (t: { after(fn: () => void): void }) => {
       tags: at === 0 ? ["role:foreman"] : [],
     });
     sessions.push(session.sessionId);
-    await runTurn(session.sessionId, at === 0 ? LONG_TRANSCRIPT_LINES : LINES_PER_TURN, null);
+    await runTurn(session.sessionId, at === 0 ? LONG_TRANSCRIPT_LINES : LINES_PER_TURN);
     for (let turn = 1; turn < TURNS_PER_SESSION; turn++) {
       await world.sendTurn(session.sessionId, `turn ${turn}`);
-      const last = at === 0 && turn === TURNS_PER_SESSION - 1;
-      await runTurn(session.sessionId, LINES_PER_TURN, last ? tree(TREE_CHUNKS) : null);
+      await runTurn(session.sessionId, LINES_PER_TURN);
     }
   }
   for (const [at, sessionId] of sessions.entries()) {

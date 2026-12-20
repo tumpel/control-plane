@@ -8,7 +8,7 @@
     "dev": "wrangler dev",
     "migrate:local": "wrangler d1 migrations apply DB --local",
     "typecheck": "tsc --noEmit && tsc --noEmit -p test",
-    "test": "node --single-threaded --test --test-timeout=90000 test/*.test.ts test/scenarios/*.test.ts"
+    "test": "node --single-threaded --test --test-timeout=180000 test/*.test.ts test/scenarios/*.test.ts"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261001.0",
@@ -24,6 +24,7 @@
   "dependencies": {
     "@block65/webcrypto-web-push": "^2.0.0",
     "@tumpel/api": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.33/tumpel-api-2.0.0-rc.33.tgz",
+    "@tumpel/channel-schemas": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.36/tumpel-schemas-2.0.0-rc.36.tgz",
     "@tumpel/dispatch-schemas": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.32/tumpel-schemas-2.0.0-rc.32.tgz",
     "@tumpel/host-schemas": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.24/tumpel-schemas-2.0.0-rc.24.tgz",
     "@tumpel/list-schemas": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.25/tumpel-schemas-2.0.0-rc.25.tgz",

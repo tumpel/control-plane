@@ -158,7 +158,7 @@ test("a setup waiting for an evicted box on a host paused after it was placed is
   const idle = host.takeOffer();
   await host.claims(idle);
   await host.finishes(idle);
-  await host.reports({ memoryHeldMib: 2048 });
+  await host.reports({ memoryHeldMib: 4096 });
   const started = await startSetup(world);
   assert.equal(started.status, 200, await started.clone().text());
   const { claudeSetupId } = ClaudeSetupSchema.parse(await started.json());
@@ -191,10 +191,10 @@ test("a setup refused beside a paused host and a host short of disk tells the pe
   );
 });
 
-test("a resume whose wake fails after the write is retried, and the retry offers the queued start and the held turn on a v42 host with no heartbeat", async (t) => {
+test("a resume whose wake fails after the write is retried, and the retry offers the queued start and the held turn on a host with no heartbeat", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "only", { protocolVersion: 42 });
+  const host = await world.online(world.owner, "only");
   const cold = await world.startSession({ prompt: "leave a stopped session", tags: [] });
   const coldOffer = host.takeOffer();
   await host.claims(coldOffer);
@@ -234,18 +234,4 @@ test("a resume whose wake fails after the write is retried, and the retry offers
     [host.takeOffer().turnId, host.takeOffer().turnId].sort(),
     [start?.turn.turnId, heldTurn.turnId].sort(),
   );
-});
-
-test("a percentage raise on a v42 host leaves the tenant unwoken, and a resume of the same host wakes it", async (t) => {
-  const world = await World.open();
-  t.after(() => world.close());
-  const host = await world.online(world.owner, "only", { protocolVersion: 42 });
-  await pause(world, host.hostId);
-  const wakes = t.mock.method(world.tenantOperations(), "hostAdmissionRaised");
-  const patch = (body: object) => world.fetch(world.owner, "PATCH", `/v1/hosts/${host.hostId}`, JSON.stringify(body));
-
-  assert.equal((await patch({ memoryOversubscriptionPercent: 60, diskOversubscriptionPercent: 200 })).status, 200);
-  assert.equal(wakes.mock.callCount(), 0);
-  assert.equal((await patch({ placement: "Open" })).status, 200);
-  assert.equal(wakes.mock.callCount(), 1);
 });

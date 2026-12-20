@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { type TestContext, test } from "node:test";
-import { HostFrameSchema, SecretSetSchema } from "@tumpel/schemas";
+import { HostFrameSchema } from "@tumpel/channel-schemas";
+import { SecretSetSchema } from "@tumpel/schemas";
 import type { z } from "zod";
 import { TENANT_OPERATIONS } from "../../src/tenant-api.ts";
 import { type Known, loadedTenant } from "./harness/loaded-tenant.ts";
@@ -162,7 +163,7 @@ test("every Tenant API operation and host frame stays within its budget of rows 
   const members = (defOf(HostFrameSchema.shape.message).getter as () => unknown)();
   for (const option of defOf(members).options as unknown[]) {
     const type = String((defOf((defOf(option).shape as Record<string, unknown>).type).values as unknown[])[0]);
-    if (["TelemetryBatch", "TurnLine", "SnapshotUploadsRenew"].includes(type)) continue;
+    if (["TelemetryBatch", "TurnLine"].includes(type)) continue;
     const operation =
       type === "SupervisorUpdateStep" || type === "SupervisorUpdateFailed" ? "supervisorUpdate" : "hostMessage";
     const message = generate(option, known, "message");

@@ -7,14 +7,12 @@ import { World } from "./harness/world.ts";
 const PRESSURES = [
   {
     floor: "memory",
-    protocolVersion: 43,
     usage: { memoryAvailableMib: 4095 },
     diskRoom: { diskAvailableMib: 500_000, diskFloorMib: 16_384 },
     detail: /host-1 reports 4095 MiB of free memory, under the 4096 MiB floor/,
   },
   {
     floor: "disk",
-    protocolVersion: 44,
     usage: {},
     diskRoom: { diskAvailableMib: 16_383, diskFloorMib: 16_384 },
     detail: /host-1 reports 16383 MiB of free disk, under its 16384 MiB floor/,
@@ -41,11 +39,11 @@ const reserveNoMore = async (world: World, hostId: string): Promise<void> => {
   assert.equal(patched.status, 200, await patched.clone().text());
 };
 
-for (const { floor, protocolVersion, usage, diskRoom, detail } of PRESSURES) {
+for (const { floor, usage, diskRoom, detail } of PRESSURES) {
   test(`a heartbeat under the ${floor} floor queues a start, refuses a warm send and a cold send with PoolExhausted and no turn, and a running turn completes`, async (t) => {
     const world = await World.open();
     t.after(() => world.close());
-    const host = await world.online(world.owner, "host-1", { protocolVersion });
+    const host = await world.online(world.owner, "host-1", { oversubscribed: true });
     const running = await world.startSession({ prompt: "keep running", tags: [] });
     const runningOffer = host.takeOffer();
     await host.claims(runningOffer);
@@ -112,7 +110,7 @@ for (const { floor, protocolVersion, usage, diskRoom, detail } of PRESSURES) {
   test(`a heartbeat under the ${floor} floor that frees memory keeps a held turn Offered and unsent, and one above both floors places it`, async (t) => {
     const world = await World.open();
     t.after(() => world.close());
-    const host = await world.online(world.owner, "host-1", { protocolVersion });
+    const host = await world.online(world.owner, "host-1", { oversubscribed: true });
     const session = await world.startSession({ prompt: "start work", tags: [] });
     const first = host.takeOffer();
     await host.claims(first);
@@ -134,14 +132,14 @@ for (const { floor, protocolVersion, usage, diskRoom, detail } of PRESSURES) {
   test(`a HostUpdating handoff whose only viable host is under the ${floor} floor and needs an eviction is held, and recovery places it with that eviction`, async (t) => {
     const world = await World.open();
     t.after(() => world.close());
-    const frozen = await world.online(world.owner, "frozen", { protocolVersion });
+    const frozen = await world.online(world.owner, "frozen", { oversubscribed: true });
     await reserveNoMore(world, frozen.hostId);
     await world.startSession({ prompt: "leave an idle box", tags: [] });
     const idle = frozen.takeOffer();
     await frozen.claims(idle);
     await frozen.finishes(idle);
     await frozen.reports({ memoryHeldMib: FULL, ...usage }, diskRoom);
-    const updating = await world.online(world.owner, "updating", { protocolVersion });
+    const updating = await world.online(world.owner, "updating", { oversubscribed: true });
     await reserveNoMore(world, updating.hostId);
     const moving = await world.startSession({ prompt: "move with the update", tags: [] });
     const offer = updating.takeOffer();
@@ -168,7 +166,7 @@ for (const { floor, protocolVersion, usage, diskRoom, detail } of PRESSURES) {
   test(`a heartbeat repeating a sample under the ${floor} floor within 30 s writes no tenant row`, async (t) => {
     const world = await World.open();
     t.after(() => world.close());
-    const host = await world.online(world.owner, "host-1", { protocolVersion });
+    const host = await world.online(world.owner, "host-1", { oversubscribed: true });
     host.quiet();
     await host.reports(usage, diskRoom);
     await world.passes(1_000);

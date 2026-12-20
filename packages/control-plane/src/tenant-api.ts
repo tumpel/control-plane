@@ -1,3 +1,9 @@
+import {
+  TenantApiProtocol as ChannelTenantApiProtocol,
+  HostMessageInputSchema,
+  HostMessageResultSchema,
+  OfferReadySchema,
+} from "@tumpel/channel-schemas";
 import { DispatchGrantSchema } from "@tumpel/dispatch-schemas";
 import {
   ListLatestPrebuildsResultSchema,
@@ -106,8 +112,6 @@ import {
   HostHeartbeatResultSchema,
   HostHelloInputSchema,
   HostHelloResultSchema,
-  HostMessageInputSchema,
-  HostMessageResultSchema,
   ListClaudeSetupsInputSchema,
   ListClaudeSetupsResultSchema,
   ListConnectorsInputSchema,
@@ -138,7 +142,6 @@ import {
   ListTurnsResultSchema,
   ListWebhookEndpointsInputSchema,
   ListWebhookEndpointsResultSchema,
-  OfferReadySchema,
   OfferWithdrawnSchema,
   OpenInputSchema,
   OpenResultSchema,
@@ -694,6 +697,9 @@ const CALLER_CHECKED: ReadonlySet<string> = new Set([
 const protocolOf = (operation: string): { Oldest: number; Version: number } => {
   if (operation === "listPrebuilds" || operation === "listLatestPrebuilds") return PrebuildTenantApiProtocol;
   if (operation === "listSessions") return SessionListProtocol;
+  if (operation === "hostMessage" || operation === "prepareOffer") {
+    return { Oldest: ChannelTenantApiProtocol.Version, Version: ChannelTenantApiProtocol.Version };
+  }
   if (operation === "listSecretSets") return { Oldest: TenantApiProtocol.Oldest, Version: ListProtocol.Version };
   if (CALLER_CHECKED.has(operation)) {
     return { Oldest: SecretOwnershipProtocol.Version, Version: SecretOwnershipProtocol.Version };

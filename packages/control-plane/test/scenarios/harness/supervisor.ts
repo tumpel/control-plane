@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, type KeyObject, sign } from "node:crypto";
-import { ChannelProtocol, StoredTurnOfferSchema } from "@tumpel/schemas";
+import { StoredTurnOfferSchema } from "@tumpel/channel-schemas";
 import type { WebSocket } from "ws";
 import { z } from "zod";
 import { HOLDS_CHANNEL_PROTOCOL } from "../../../src/channel/control.ts";
 import {
+  CHANNEL_PROTOCOL_NEWEST,
+  CHANNEL_PROTOCOL_OLDEST,
   ControlEnvelopeSchema,
   DISK_FREE_CHANNEL_PROTOCOL,
   type Hello,
@@ -16,16 +18,7 @@ import {
 } from "../../../src/channel/protocol.ts";
 import { openSocket } from "./server.ts";
 
-const REPLIES = new Set([
-  "SnapshotChunksHeld",
-  "SnapshotChunkCheckHeld",
-  "SnapshotIndexUpload",
-  "SnapshotPackUploads",
-  "RestoreDownloads",
-  "TurnClaimed",
-  "BoxDiscard",
-  "ClaudeSetupBoxDiscard",
-]);
+const REPLIES = new Set(["RestoreDownloads", "TurnClaimed", "BoxDiscard", "ClaudeSetupBoxDiscard"]);
 
 export const GIVE_UP_MS = 60_000;
 export const LINES_PER_BATCH = 200;
@@ -172,8 +165,8 @@ export class Supervisor {
   ): Promise<Supervisor> {
     const side = new Supervisor(clock, origin, hostId, key, {
       boxCapacity: 8,
-      protocolVersion: ChannelProtocol.Oldest,
-      channelProtocolOldest: ChannelProtocol.Oldest,
+      protocolVersion: CHANNEL_PROTOCOL_NEWEST,
+      channelProtocolOldest: CHANNEL_PROTOCOL_OLDEST,
       carried: { received: 0, sent: 0, held: [], turns: [] },
       resend: [],
       usage: DEFAULT_USAGE,
@@ -602,32 +595,21 @@ export class Supervisor {
     });
   }
 
-  async answersSnapshot(sessionId: string): Promise<void> {
-    const store = this.options.store;
+  async answersSnapshot(sessionId: string, body = `the work of ${sessionId}`): Promise<void> {
     const request = z
       .object({ snapshotId: z.string(), sessionId: z.string(), storageKey: z.string() })
       .parse(this.take("SnapshotRequest"));
     if (request.sessionId !== sessionId) throw new Error(`the snapshot asked for is of ${request.sessionId}`);
-    const manifest = JSON.stringify({ entries: [] });
-    const digest = createHash("sha256").update(manifest).digest("hex");
-    await this.says({
-      type: "SnapshotPacks",
-      snapshotId: request.snapshotId,
-      part: 1,
-      packs: [{ packDigest: digest, sizeBytes: manifest.length }],
-      chunks: [{ digest, packDigest: digest, offset: 0, length: manifest.length }],
-      reusedPackDigests: [],
-    });
-    await store.put(`${request.storageKey.split("/")[0]}/packs/${digest}`, manifest);
-    await store.put(
-      request.storageKey,
-      JSON.stringify({ manifest: [{ digest, packDigest: digest, offset: 0, length: manifest.length }] }),
-    );
+    await this.uploadsSnapshot(request, body);
+  }
+
+  async uploadsSnapshot(request: { snapshotId: string; storageKey: string }, body: string): Promise<void> {
+    await this.options.store.put(request.storageKey, body);
     await this.says({
       type: "SnapshotDone",
       snapshotId: request.snapshotId,
-      uploadedBytes: manifest.length,
-      chunkCount: 0,
+      sizeBytes: Buffer.byteLength(body),
+      digest: createHash("sha256").update(body).digest("hex"),
     });
   }
 

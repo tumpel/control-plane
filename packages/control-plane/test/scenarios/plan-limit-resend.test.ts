@@ -29,7 +29,7 @@ test("a plan limit resends the same prompt and model at the reset after a Tenant
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", {
-    protocolVersion: CHANNEL_PROTOCOL_NEWEST,
+    oversubscribed: true,
     channelProtocolOldest: CHANNEL_PROTOCOL_NEWEST,
   });
   host.quiet();
@@ -76,7 +76,7 @@ test("a plan limit resends the same prompt and model at the reset after a Tenant
 test("a drained resend backs off for ten stored retries, then records its last refusal once", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   host.quiet();
   const { sessionId } = await world.startSession({ prompt: "finish through the deploy", tags: [] });
   const first = host.takeOffer();
@@ -164,7 +164,7 @@ test("a drained resend backs off for ten stored retries, then records its last r
 test("a resend restores the session after retention Off tears down its box", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   const { sessionId } = await world.startSession({ prompt: "finish after the reset", tags: [], boxRetention: "Off" });
   const first = host.takeOffer();
   await host.claims(first);
@@ -194,7 +194,7 @@ test("a resend that cannot read its release records the refusal and consumes the
     start: Date.parse("2027-01-01T00:00:00Z"),
   });
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   const { sessionId } = await world.startSession({ prompt: "restore with a release", tags: [], boxRetention: "Off" });
   const first = host.takeOffer();
   await host.claims(first);
@@ -222,7 +222,7 @@ test("a resend that cannot read its release records the refusal and consumes the
 test("a plan limit with a reset at or before the failure has no pending resend", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   for (const offset of [-MINUTE, 0]) {
     const { sessionId } = await world.startSession({ prompt: "report the old reset", tags: [] });
     const turn = host.takeOffer();
@@ -240,7 +240,7 @@ test("a plan limit with a reset at or before the failure has no pending resend",
 test("a queued follow-up runs after a plan-limit failure without scheduling a duplicate resend", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   host.quiet();
   const { sessionId } = await world.startSession({ prompt: "finish the five-hour task", tags: [] });
   const first = host.takeOffer();
@@ -268,7 +268,7 @@ test("a queued follow-up runs after a plan-limit failure without scheduling a du
 test("a queued follow-up runs after retention Off tears the box down on an expired plan reset", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   const { sessionId } = await world.startSession({ prompt: "finish after the reset", tags: [], boxRetention: "Off" });
   const first = host.takeOffer();
   await host.claims(first);
@@ -296,10 +296,8 @@ for (const [action, boxRetention] of [
   test(`${action} cancels the pending plan-limit resend with box retention ${boxRetention}`, async (t) => {
     const world = await World.open({ limits: UNMETERED });
     t.after(() => world.close());
-    const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+    const host = await world.online(world.owner, "host-1", { oversubscribed: true });
     host.quiet();
-    const orphan = `${TENANT_ID}/packs/${"c".repeat(64)}`;
-    await world.store.put(orphan, "orphan pack");
     const { sessionId } = await world.startSession({ prompt: "waiting for a reset", tags: [], boxRetention });
     const first = host.takeOffer();
     await host.claims(first);
@@ -335,107 +333,14 @@ for (const [action, boxRetention] of [
     assert.equal(await world.alarmStep(), action === "stop" || action === "send");
     assert.equal(await world.alarmStep(), false);
     assert.equal(host.received("TurnOffer").length, 0);
-    if (action === "stop" && boxRetention === "Off") {
-      const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${sessionId}/archive`);
-      assert.ok(archived.ok);
-      await world.tick(10 * MINUTE);
-      for (let steps = 0; await world.alarmStep(); steps += 1) assert.ok(steps < 10);
-      assert.equal(await world.store.head(orphan), null);
-    }
   });
 }
 
-test("pack cleanup runs at its own delay while a plan-limit resend waits for its reset", async (t) => {
+test("a throwing resend records its failure and leaves the next resend armed", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   host.quiet();
-  const released = await world.startSession({ prompt: "archive this session", tags: [] });
-  const done = host.takeOffer();
-  await host.claims(done);
-  await host.finishes(done);
-
-  const orphan = `${TENANT_ID}/packs/${"a".repeat(64)}`;
-  await world.store.put(orphan, "orphan pack");
-  const waiting = await world.startSession({ prompt: "send at the reset", tags: [], boxRetention: "Warm" });
-  const limited = host.takeOffer();
-  await host.claims(limited);
-  const reset = Date.now() + 2 * HOUR;
-  await planLimit(host, limited, reset);
-  await host.answersSnapshot(waiting.sessionId);
-
-  await world.tick(HOUR);
-  await host.beats();
-  const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${released.sessionId}/archive`);
-  assert.ok(archived.ok);
-  await world.tick(10 * MINUTE - 1);
-  assert.equal(await world.alarmStep(), false);
-  assert.notEqual(await world.store.head(orphan), null);
-
-  await world.tick(1);
-  assert.ok(await world.alarmStep());
-  for (let steps = 0; await world.alarmStep(); steps += 1) assert.ok(steps < 10);
-  assert.equal(await world.store.head(orphan), null);
-  assert.equal(host.received("TurnOffer").length, 0);
-
-  await world.tick(reset - Date.now() - 1);
-  await host.beats();
-  assert.equal(await world.alarmStep(), false);
-  await world.tick(1);
-  assert.ok(await world.alarmStep());
-  const resent = await host.next("TurnOffer");
-  assert.equal(resent.sessionId, waiting.sessionId);
-  assert.equal(resent.prompt, limited.prompt);
-  assert.equal((await world.turn(resent.turnId)).createdAt, reset);
-});
-
-test("a cleanup fault leaves the next resend armed", async (t) => {
-  const world = await World.open({ limits: UNMETERED });
-  t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
-  const released = await world.startSession({ prompt: "release a snapshot", tags: [] });
-  const done = host.takeOffer();
-  await host.claims(done);
-  await host.finishes(done);
-  const waiting = await world.startSession({ prompt: "resend after the cleanup fault", tags: [] });
-  const limited = host.takeOffer();
-  await host.claims(limited);
-  const reset = Date.now() + 20 * MINUTE;
-  await planLimit(host, limited, reset);
-  await host.answersSnapshot(waiting.sessionId);
-  assert.ok((await world.fetch(world.owner, "POST", `/v1/sessions/${released.sessionId}/archive`)).ok);
-
-  const list = t.mock.method(world.store, "list", async () => {
-    throw new Error("pack listing failed");
-  });
-  await world.tick(10 * MINUTE);
-  await assert.rejects(async () => {
-    for (let steps = 0; await world.alarmStep(); steps += 1) assert.ok(steps < 10);
-  }, /pack listing failed/);
-  list.mock.restore();
-
-  await world.tick(reset - Date.now() - 1);
-  await host.beats();
-  assert.equal(await world.alarmStep(), false);
-  await world.tick(1);
-  assert.ok(await world.alarmStep());
-  assert.equal((await host.next("TurnOffer")).sessionId, waiting.sessionId);
-});
-
-test("a throwing resend records its failure and leaves the next resend and pack cleanup armed", async (t) => {
-  const world = await World.open({ limits: UNMETERED });
-  t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
-  host.quiet();
-  const released = await world.startSession({ prompt: "release cleanup work", tags: [] });
-  const done = host.takeOffer();
-  await host.claims(done);
-  await host.finishes(done);
-  const orphan = `${TENANT_ID}/packs/${"b".repeat(64)}`;
-  await world.store.put(orphan, "orphan pack");
-  await world.tick(HOUR);
-  await host.beats();
-  assert.ok((await world.fetch(world.owner, "POST", `/v1/sessions/${released.sessionId}/archive`)).ok);
 
   const reset = Date.now() + MINUTE;
   const turns: TurnOffer[] = [];
@@ -471,17 +376,12 @@ test("a throwing resend records its failure and leaves the next resend and pack 
 
   assert.ok(await world.alarmStep());
   assert.equal((await host.next("TurnOffer")).sessionId, second.sessionId);
-  assert.notEqual(await world.store.head(orphan), null);
-  await world.tick(9 * MINUTE);
-  assert.ok(await world.alarmStep());
-  for (let steps = 0; await world.alarmStep(); steps += 1) assert.ok(steps < 10);
-  assert.equal(await world.store.head(orphan), null);
 });
 
 test("refused resends record each refusal once with the caller that started or sent the turn", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { protocolVersion: CHANNEL_PROTOCOL_NEWEST });
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   const session = await world.startSession({ prompt: "start work", tags: [] });
   const first = host.takeOffer();
   await host.claims(first);

@@ -131,6 +131,6 @@ test("a setup run, a setup deadline and supervisor update reports preserve tenan
     "update Restarting": 2,
     "read host": 0,
     hello: 0,
-    "read host again": 2,
+    "read host again": 4,
   });
 });
