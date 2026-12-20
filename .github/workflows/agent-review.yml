@@ -5,19 +5,18 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
+  contents: read
+  pull-requests: read
   statuses: write
 
 jobs:
   mark-agent-review-pending:
     runs-on: ubuntu-latest
     steps:
-      - run: |
-          statuses=$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/statuses" --jq '[.[] | select(.context == "agent-review")] | length')
-          [ "$statuses" = 0 ] || exit 0
-          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
-            -f state=pending \
-            -f context=agent-review \
-            -f description="Waiting for agent review"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: node npm-scripts/agent-review.mjs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PULL: ${{ github.event.pull_request.number }}

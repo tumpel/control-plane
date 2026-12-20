@@ -16,21 +16,25 @@ export const latestReview = (reviews, sha) =>
   reviews.filter((review) => review.commit_id === sha && review.user.login === REVIEWER).at(-1);
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const { GITHUB_REPOSITORY: repository, HEAD_SHA: sha, PULL: pull } = process.env;
+  const { GITHUB_REPOSITORY: repository, PULL: pull } = process.env;
   const gh = (...args) => JSON.parse(execFileSync("gh", ["api", ...args], { encoding: "utf8" }));
-  const review = latestReview(gh("--paginate", "--slurp", `repos/${repository}/pulls/${pull}/reviews`).flat(), sha);
-  const current = gh(`repos/${repository}/commits/${sha}/statuses`).find((status) => status.context === "agent-review");
-  if (review && approves(review) && current?.state !== "success") {
+  const mark = (sha, state, description, ...extra) =>
     gh(
       `repos/${repository}/statuses/${sha}`,
       "-f",
-      "state=success",
+      `state=${state}`,
       "-f",
       "context=agent-review",
       "-f",
-      `description=Approved by ${REVIEWER}`,
-      "-f",
-      `target_url=${review.html_url}`,
+      `description=${description}`,
+      ...extra,
     );
+  const sha = gh(`repos/${repository}/pulls/${pull}`).head.sha;
+  if (!gh(`repos/${repository}/commits/${sha}/statuses`).some((status) => status.context === "agent-review")) {
+    mark(sha, "pending", "Waiting for agent review");
+  }
+  const review = latestReview(gh("--paginate", "--slurp", `repos/${repository}/pulls/${pull}/reviews`).flat(), sha);
+  if (review && approves(review)) {
+    mark(sha, "success", `Approved by ${REVIEWER}`, "-f", `target_url=${review.html_url}`);
   }
 }
