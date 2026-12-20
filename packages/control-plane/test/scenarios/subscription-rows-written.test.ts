@@ -34,7 +34,12 @@ test("a crew subscription that matches, delivers, pauses, resumes, ends and expi
     return result;
   };
   const answered = async (method: string, path: string, body?: object): Promise<Response> => {
-    const response = await world.fetch(world.owner, method, path, body === undefined ? undefined : JSON.stringify(body));
+    const response = await world.fetch(
+      world.owner,
+      method,
+      path,
+      body === undefined ? undefined : JSON.stringify(body),
+    );
     assert.ok(response.status < 300, await response.clone().text());
     return response;
   };
@@ -47,10 +52,10 @@ test("a crew subscription that matches, delivers, pauses, resumes, ends and expi
       crewTags: ["crew:epic"],
     }),
   );
-  const expiring = await measure("create a subscription that expires in a minute", async () =>
-    z
-      .object({ created: z.object({ kind: z.literal("Created"), subscription: SubscriptionSchema }) })
-      .parse(
+  const expiring = await measure(
+    "create a subscription that expires in a minute",
+    async () =>
+      z.object({ created: z.object({ kind: z.literal("Created"), subscription: SubscriptionSchema }) }).parse(
         await world.call("createSubscription", {
           tenantId: TENANT_ID,
           now: Date.now(),
@@ -99,10 +104,10 @@ test("a crew subscription that matches, delivers, pauses, resumes, ends and expi
   await measure("read the subscription and the list", async () => {
     assert.equal(SubscriptionSchema.parse(await (await answered("GET", path)).json()).state, "Active");
     const listed = SubscriptionSchema.array().parse(await (await answered("GET", "/v1/subscriptions")).json());
-    assert.deepEqual(listed.map(({ subscriptionId }) => subscriptionId).sort(), [
-      subscription.subscriptionId,
-      expiring.subscriptionId,
-    ].sort());
+    assert.deepEqual(
+      listed.map(({ subscriptionId }) => subscriptionId).sort(),
+      [subscription.subscriptionId, expiring.subscriptionId].sort(),
+    );
   });
 
   await measure("pause the subscription by request", () => answered("POST", `${path}/pause`, { message: "hold on" }));
