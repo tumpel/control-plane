@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { test } from "node:test";
+import { SessionPageSchema } from "@tumpel/channel-schemas";
 import {
   ArmedScheduleSchema,
   EventFrameSchema,
@@ -15,7 +16,6 @@ import {
   TriggerSchema,
   TurnSchema,
 } from "@tumpel/schemas";
-import { SessionPageSchema } from "@tumpel/session-list-schemas";
 import type { z } from "zod";
 import { installApp } from "./harness/github.ts";
 import { openSocket } from "./harness/server.ts";

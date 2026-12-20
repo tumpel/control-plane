@@ -1,6 +1,6 @@
 import { fileURLToPath } from "node:url";
+import { TenantApiProtocol as SessionListProtocol } from "@tumpel/channel-schemas";
 import { TenantApiProtocol } from "@tumpel/schemas";
-import { TenantApiProtocol as SessionListProtocol } from "@tumpel/session-list-schemas";
 import { Miniflare } from "miniflare";
 import { startRemoteProxySession, unstable_readConfig } from "wrangler";
 import { z } from "zod";

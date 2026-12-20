@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { mock, test } from "node:test";
+import { SessionPageSchema } from "@tumpel/channel-schemas";
 import {
   CreateTriggerResultSchema,
   GetTriggerResultSchema,
@@ -8,7 +9,6 @@ import {
   TriggerSchema,
   TriggerStartRefusalSchema,
 } from "@tumpel/schemas";
-import { SessionPageSchema } from "@tumpel/session-list-schemas";
 import { z } from "zod";
 import { openSocket, request } from "./harness/server.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";

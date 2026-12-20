@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { SessionPageSchema, SessionSummarySchema } from "@tumpel/channel-schemas";
 import { SessionSchema } from "@tumpel/schemas";
-import { SessionPageSchema, SessionSummarySchema } from "@tumpel/session-list-schemas";
 import { z } from "zod";
 import { newId } from "../../src/id.ts";
 import { tracksWork, UNMETERED, World } from "./harness/world.ts";

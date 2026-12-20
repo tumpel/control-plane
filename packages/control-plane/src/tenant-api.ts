@@ -1,23 +1,23 @@
 import {
-  TenantApiProtocol as ChannelTenantApiProtocol,
+  DispatchGrantSchema,
   HostMessageInputSchema,
   HostMessageResultSchema,
+  TenantApiProtocol as LatestProtocol,
+  ListLatestPrebuildsInputSchema,
+  ListPrebuildsInputSchema,
+  ListSessionsInputSchema,
+  ListSessionsResultSchema,
   OfferReadySchema,
+  PrebuildLatestListQuerySchema,
+  PrebuildListQuerySchema,
+  SessionFilterSchema,
 } from "@tumpel/channel-schemas";
-import { DispatchGrantSchema } from "@tumpel/dispatch-schemas";
 import {
   ListLatestPrebuildsResultSchema,
   ListPrebuildsResultSchema,
   TenantApiProtocol as ListProtocol,
   ListSecretSetsResultSchema,
 } from "@tumpel/list-schemas";
-import {
-  ListLatestPrebuildsInputSchema,
-  ListPrebuildsInputSchema,
-  PrebuildLatestListQuerySchema,
-  PrebuildListQuerySchema,
-  TenantApiProtocol as PrebuildTenantApiProtocol,
-} from "@tumpel/prebuild-schemas";
 import {
   ApplyConfigInputSchema,
   ApplyConfigResultSchema,
@@ -256,12 +256,6 @@ import {
   WriteClaudeSetupTokenResultSchema,
 } from "@tumpel/schemas";
 import { CreateSecretSetResultSchema, TenantApiProtocol as SecretOwnershipProtocol } from "@tumpel/secret-schemas";
-import {
-  ListSessionsInputSchema,
-  ListSessionsResultSchema,
-  SessionFilterSchema,
-  TenantApiProtocol as SessionListProtocol,
-} from "@tumpel/session-list-schemas";
 import { z } from "zod";
 import { problem } from "./http.ts";
 import { ListSecretSetsInput } from "./secret-set-list.ts";
@@ -695,10 +689,11 @@ const CALLER_CHECKED: ReadonlySet<string> = new Set([
 ]);
 
 const protocolOf = (operation: string): { Oldest: number; Version: number } => {
-  if (operation === "listPrebuilds" || operation === "listLatestPrebuilds") return PrebuildTenantApiProtocol;
-  if (operation === "listSessions") return SessionListProtocol;
+  if (operation === "listPrebuilds" || operation === "listLatestPrebuilds" || operation === "listSessions") {
+    return LatestProtocol;
+  }
   if (operation === "hostMessage" || operation === "prepareOffer") {
-    return { Oldest: ChannelTenantApiProtocol.Version, Version: ChannelTenantApiProtocol.Version };
+    return { Oldest: LatestProtocol.Version, Version: LatestProtocol.Version };
   }
   if (operation === "listSecretSets") return { Oldest: TenantApiProtocol.Oldest, Version: ListProtocol.Version };
   if (CALLER_CHECKED.has(operation)) {

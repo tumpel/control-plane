@@ -1,3 +1,4 @@
+import type { SessionSummarySchema } from "@tumpel/channel-schemas";
 import {
   type ArbiterSchema,
   BoxDiskLimit,
@@ -12,7 +13,6 @@ import {
   type TenantConfigPlanRequestSchema,
   type TriggerSchema,
 } from "@tumpel/schemas";
-import type { SessionSummarySchema } from "@tumpel/session-list-schemas";
 import type { z } from "zod";
 import type { HostRecord } from "./host-record.ts";
 import { problem } from "./http.ts";

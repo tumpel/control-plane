@@ -1,4 +1,5 @@
 import { credentialProblem } from "@tumpel/api/credentials";
+import { SessionListQuerySchema, SessionPageSchema, type SessionSummarySchema } from "@tumpel/channel-schemas";
 import {
   ExpiredCredentialRefusalSchema,
   SessionBaseSchema,
@@ -16,7 +17,6 @@ import {
   TurnPathSchema,
   TurnSendSchema,
 } from "@tumpel/schemas";
-import { SessionListQuerySchema, SessionPageSchema, type SessionSummarySchema } from "@tumpel/session-list-schemas";
 import { validate as isUuid } from "uuid";
 import { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";

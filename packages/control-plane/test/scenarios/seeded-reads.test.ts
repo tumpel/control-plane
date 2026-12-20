@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
+import { SessionPageSchema } from "@tumpel/channel-schemas";
 import {
   EventPageSchema,
   MetricSeriesSetSchema,
@@ -9,7 +10,6 @@ import {
   TenantLimitsSchema,
   TenantMetricCatalogSchema,
 } from "@tumpel/schemas";
-import { SessionPageSchema } from "@tumpel/session-list-schemas";
 import { ANALYTICS_VARS, answersAnalytics, inTurn } from "./harness/analytics.ts";
 import { type Known, OTHER_TENANT_LIMITS, transcriptLine } from "./harness/dataset.ts";
 import { type Member, TENANT_ID, World } from "./harness/world.ts";

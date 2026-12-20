@@ -1,4 +1,4 @@
-import type { HostPatchSchema, HostSchema } from "@tumpel/host-schemas";
+import type { HostPatchSchema, HostSchema } from "@tumpel/channel-schemas";
 import {
   EnrolmentTokenSchema,
   type HostEnrolSchema,

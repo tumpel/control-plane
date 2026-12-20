@@ -1,4 +1,4 @@
-import { HostPatchSchema } from "@tumpel/host-schemas";
+import { HostPatchSchema } from "@tumpel/channel-schemas";
 import { SecretSetPageSchema } from "@tumpel/list-schemas";
 import {
   alreadyApprovedPage,

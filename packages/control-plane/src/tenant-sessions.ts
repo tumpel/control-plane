@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { MCP_PATH } from "@tumpel/api/constants";
 import { credentialProblem, type SecretMember } from "@tumpel/api/credentials";
+import { SessionSummarySchema } from "@tumpel/channel-schemas";
 import type { BoxRetentionSchema, ServeConnectorTokenResultSchema } from "@tumpel/schemas";
 import {
   CredentialHandoverSchema,
@@ -29,7 +30,6 @@ import {
   TurnSchema,
   type TurnSendSchema,
 } from "@tumpel/schemas";
-import { SessionSummarySchema } from "@tumpel/session-list-schemas";
 import {
   and,
   asc,

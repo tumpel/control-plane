@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { SessionPageSchema, SessionSummarySchema } from "@tumpel/channel-schemas";
 import {
   BoxMemoryLimit,
   PersonaSchema,
@@ -11,7 +12,6 @@ import {
   StartSessionResultSchema,
   TurnSchema,
 } from "@tumpel/schemas";
-import { SessionPageSchema, SessionSummarySchema } from "@tumpel/session-list-schemas";
 import { z } from "zod";
 import { CURRENT_RELEASE_KEY, RELEASE_CACHE_MS } from "../../src/releases.ts";
 import { flight } from "./harness/runtime.ts";
