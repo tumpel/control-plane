@@ -8,6 +8,19 @@ A session follows one path: Running, Idle, Suspended, Stopped, Archived. A sessi
 
 Each state is defined by what it holds. Running and Idle keep the box live on the host, so an Idle session still uses RAM. Suspended frees the RAM and keeps the hot disk on the host. Stopped frees the host entirely, and only the remote snapshot survives. Archived keeps only the session record and its transcript. Only the control plane deletes session files.
 
+```mermaid
+stateDiagram-v2
+  [*] --> Running: turn sent
+  Running --> Idle: turn ends
+  Idle --> Suspended: grace event, then idle timer or eviction
+  Suspended --> Stopped: grace event, then suspended timer
+  Stopped --> Archived: grace event, then stopped timer
+  Idle --> Running: turn sent
+  Suspended --> Running: turn sent
+  Stopped --> Running: turn sent
+  Archived --> Running: turn sent
+```
+
 Each step after Idle runs on its own timer, and the tenant sets each one: Idle to Suspended, Suspended to Stopped and Stopped to Archived. The implementation spec picks the defaults. Each session's own alarm fires its next step, so nothing sweeps. Before each step, Tumpel emits an event to the session's crew that names the step and when it happens. That event gives a foreman grace time to step in.
 
 A host that needs the room can evict an Idle session before its idle timer runs out. Eviction moves the session on down the same path, and every step sends its grace event first.
