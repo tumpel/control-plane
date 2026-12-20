@@ -33,6 +33,7 @@ type BoxRetention = z.infer<typeof BoxRetentionSchema>;
 
 import { ACCESS_AUDIENCE, AccessStub } from "./access.ts";
 import { PROVIDER_CERT, providerLookup } from "./connector-provider.ts";
+import { DATASETS, type Dataset, generate, type Known } from "./dataset.ts";
 import { GitHubStub, installApp } from "./github.ts";
 import { PUSH_CERT } from "./push.ts";
 import {
@@ -213,7 +214,7 @@ type TenantSteps = {
 export class World {
   readonly store = new R2Bucket();
   readonly releases = new R2Bucket();
-  readonly db = new D1Database(migratedDatabase(MIGRATIONS));
+  readonly db: D1Database;
   private readonly hosts = new Map<string, Supervisor>();
   private readonly dispatcher = new Agent({
     connect: { ca: [...rootCertificates, PUSH_CERT, PROVIDER_CERT], lookup: providerLookup },
@@ -242,11 +243,15 @@ export class World {
   readonly limits: ScenarioLimits;
   readonly tier: Tier;
   owner!: Member;
+  private readonly dataset: Dataset | null;
 
-  private constructor(runtime: Runtime, limits: ScenarioLimits, tier: Tier) {
+  private constructor(runtime: Runtime, limits: ScenarioLimits, tier: Tier, dataset: Dataset | null = null) {
     this.runtime = runtime;
     this.limits = limits;
     this.tier = tier;
+    this.dataset = dataset;
+    this.db = new D1Database(dataset?.db ?? migratedDatabase(MIGRATIONS));
+    this.dataPoints.push(...(dataset?.points ?? []));
     setGlobalDispatcher(this.dispatcher);
     setLegacyGlobalDispatcher(this.dispatcher);
   }
@@ -263,6 +268,34 @@ export class World {
         throw error;
       });
     return world;
+  }
+
+  static async seeded(
+    seed: number = DATASETS.ci.seed,
+    options: Partial<WorldOptions> & { limits?: ScenarioLimits } = {},
+  ): Promise<World> {
+    const { limits, ...rest } = options;
+    const runtime = new Runtime(START);
+    const dataset = await generate({
+      profile: { ...DATASETS.ci, seed },
+      now: START,
+      tenantId: TENANT_ID,
+      principalId: PRINCIPAL_ID,
+    });
+    const world = new World(runtime, limits ?? LIMITS, "Configured", dataset);
+    for (const [key, body] of dataset.objects) await world.store.put(key, body);
+    await world
+      .boot({ webhookSenders: "Running", vapidKey: "Valid", vars: {}, ...rest })
+      .catch(async (error: unknown) => {
+        await world.close();
+        throw error;
+      });
+    return world;
+  }
+
+  get known(): Known {
+    if (this.dataset === null) throw new Error("this world opened empty; open it with World.seeded to read seeded ids");
+    return this.dataset.known;
   }
 
   get settings(): Settings {
@@ -332,20 +365,40 @@ export class World {
     };
     this.tenants = this.runtime.namespace(Tenant, () => env);
     this.hostChannels = env.HOST as Namespace<HostChannel>;
+    if (this.dataset !== null) {
+      this.tenants.seed(TENANT_ID, this.dataset.tenant);
+      for (const [hostId, storage] of this.dataset.hosts) this.hostChannels.seed(hostId, storage);
+      (env.TENANT_METRICS as Namespace<object>).seed(TENANT_ID, this.dataset.metrics);
+      for (const [name, storage] of this.dataset.senders) (env.WEBHOOKS as Namespace<object>).seed(name, storage);
+    }
     env.TENANT = this.tenants;
     this.env = env;
     this.server = await ScenarioServer.listen((incoming) => this.worker.fetch(incoming, this.env));
     this.origin = this.server.origin;
     this.api = this.tenantApi(env.TENANT, TENANT_ID);
     await this.releases.put("current.json", JSON.stringify(CLAUDE_CODE_AMD64_RELEASE));
-    this.owner = await this.member(TENANT_ID, PRINCIPAL_ID, this.tier);
+    this.owner = await this.member(TENANT_ID, PRINCIPAL_ID, this.tier, this.dataset !== null);
     await this.call("open", { tenantId: TENANT_ID, now: Date.now() });
     await this.holdsAgentCredentials();
   }
 
-  private async member(tenantId: string, principalId: string, tier: Tier): Promise<Member> {
+  private async member(tenantId: string, principalId: string, tier: Tier, seeded = false): Promise<Member> {
     const now = Date.now();
     const token = randomBytes(32).toString("base64url");
+    if (!seeded) this.joins(tenantId, principalId, tier, now);
+    this.db.sql.exec(
+      "INSERT INTO devices (device_id, token_sha256, tenant_id, principal_id, name, created_at, last_used_at) VALUES (?, ?, ?, ?, 'scenario', ?, ?)",
+      newId(),
+      createHash("sha256").update(token).digest("hex"),
+      tenantId,
+      principalId,
+      now,
+      now,
+    );
+    return { tenantId, token };
+  }
+
+  private joins(tenantId: string, principalId: string, tier: Tier, now: number): void {
     this.db.sql.exec(
       "INSERT INTO tenants (tenant_id, name, tier, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
       tenantId,
@@ -367,16 +420,6 @@ export class World {
       principalId,
       now,
     );
-    this.db.sql.exec(
-      "INSERT INTO devices (device_id, token_sha256, tenant_id, principal_id, name, created_at, last_used_at) VALUES (?, ?, ?, ?, 'scenario', ?, ?)",
-      newId(),
-      createHash("sha256").update(token).digest("hex"),
-      tenantId,
-      principalId,
-      now,
-      now,
-    );
-    return { tenantId, token };
   }
 
   async tenant(name: string, tier: Tier): Promise<Member> {

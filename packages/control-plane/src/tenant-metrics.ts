@@ -42,7 +42,7 @@ import {
   reserveInstruments,
 } from "./metrics-store.ts";
 
-const METRICS_MIGRATIONS = [
+export const METRICS_MIGRATIONS = [
   { name: "0001_metrics", sql: metrics0001 },
   { name: "0002_metrics_in_analytics_engine", sql: metrics0002 },
 ];
