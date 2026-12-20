@@ -185,7 +185,9 @@ const connectorRefused = async (env: Env, caller: Caller, trigger: ConnectorDraf
       );
     }
     const { session } = await tenant.call("getSession", { tenantId, sessionId });
-    if (session === null || session.connectorIds.includes(connectorId)) return null;
+    if (session === null) return null;
+    const { persona } = await tenant.call("getPersona", { tenantId, personaId: session.personaId });
+    if (persona === null || persona.connectorIds.includes(connectorId)) return null;
     return problem(403, {
       code: "Forbidden",
       title: "Session lacks the connector",

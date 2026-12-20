@@ -728,16 +728,8 @@ export abstract class TenantTriggers extends TenantWebhooks {
     );
   }
 
-  private storedSource(trigger: TriggerCreate): GitHubSource | ConnectorSource | ScheduleSource {
-    const { source } = trigger;
-    if (source.kind !== "GitHub" && source.kind !== "Connector" && source.kind !== "Schedule") {
-      throw new Error(`the trigger store does not hold source ${source.kind} of trigger ${trigger.name}`);
-    }
-    return source;
-  }
-
   private insertTrigger(triggerId: string, trigger: TriggerCreate, principalId: string, now: number): void {
-    const source = this.storedSource(trigger);
+    const { source } = trigger;
     this.ctx.storage.sql.exec(
       `INSERT INTO triggers (trigger_id, name, source, persona_id, model, prompt, principal_id, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -773,7 +765,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     now: number,
     preservePause = false,
   ): void {
-    const source = this.storedSource(trigger);
+    const { source } = trigger;
     this.ctx.storage.sql.exec(
       `UPDATE triggers SET name = ?, source = ?, persona_id = ?, model = ?, prompt = ?, principal_id = ?, updated_at = MAX(?, updated_at + 1)
       WHERE trigger_id = ?`,
