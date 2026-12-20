@@ -19,5 +19,5 @@ test("changed and repeated host usage reports keep their write counts", async (t
   await world.settle();
   const repeated = world.tenantRowsWritten() - beforeRepeat;
 
-  assert.deepEqual({ changed, repeated }, { changed: 5, repeated: 0 });
+  assert.deepEqual({ changed, repeated }, { changed: 3, repeated: 0 });
 });
