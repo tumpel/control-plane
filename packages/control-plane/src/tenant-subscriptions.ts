@@ -107,73 +107,82 @@ const stateTables = [
   subscriptionStartsRefusedPauses,
 ];
 
-const subscriptionStates = (db: SubscriptionDb) =>
-  unionAll(
-    db
-      .select({
-        subscriptionId: subscriptionActives.subscriptionId,
-        state: sql<Subscription["state"]>`'Active'`.as("state"),
-        variant: sql<string>`json_object('state', 'Active')`.as("variant"),
-      })
-      .from(subscriptionActives),
-    db
-      .select({
-        subscriptionId: subscriptionRequestedPauses.subscriptionId,
-        state: sql<Subscription["state"]>`'Paused'`.as("state"),
-        variant: sql<string>`json_object('state', 'Paused', 'reason',
+const subscriptionStates = (db: SubscriptionDb) => {
+  const paused = db.$with("paused").as(
+    unionAll(
+      db
+        .select({
+          subscriptionId: subscriptionRequestedPauses.subscriptionId,
+          state: sql<Subscription["state"]>`'Paused'`.as("state"),
+          variant: sql<string>`json_object('state', 'Paused', 'reason',
         json_object('kind', 'ByRequest', 'message', ${subscriptionRequestedPauses.message}),
         'pausedAt', ${subscriptionRequestedPauses.pausedAt})`.as("variant"),
-      })
-      .from(subscriptionRequestedPauses),
-    db
-      .select({
-        subscriptionId: subscriptionDeliveryFailedPauses.subscriptionId,
-        state: sql<Subscription["state"]>`'Paused'`.as("state"),
-        variant: sql<string>`json_object('state', 'Paused', 'reason',
+        })
+        .from(subscriptionRequestedPauses),
+      db
+        .select({
+          subscriptionId: subscriptionDeliveryFailedPauses.subscriptionId,
+          state: sql<Subscription["state"]>`'Paused'`.as("state"),
+          variant: sql<string>`json_object('state', 'Paused', 'reason',
         json_object('kind', 'DeliveryFailed', 'turnId', ${subscriptionDeliveryFailedPauses.turnId}),
         'pausedAt', ${subscriptionDeliveryFailedPauses.pausedAt})`.as("variant"),
-      })
-      .from(subscriptionDeliveryFailedPauses),
-    db
-      .select({
-        subscriptionId: subscriptionCreditExhaustedPauses.subscriptionId,
-        state: sql<Subscription["state"]>`'Paused'`.as("state"),
-        variant: sql<string>`json_object('state', 'Paused', 'reason',
+        })
+        .from(subscriptionDeliveryFailedPauses),
+      db
+        .select({
+          subscriptionId: subscriptionCreditExhaustedPauses.subscriptionId,
+          state: sql<Subscription["state"]>`'Paused'`.as("state"),
+          variant: sql<string>`json_object('state', 'Paused', 'reason',
         json_object('kind', 'CreditExhausted', 'turnId', ${subscriptionCreditExhaustedPauses.turnId}),
         'pausedAt', ${subscriptionCreditExhaustedPauses.pausedAt})`.as("variant"),
-      })
-      .from(subscriptionCreditExhaustedPauses),
-    db
-      .select({
-        subscriptionId: subscriptionCrewFailingPauses.subscriptionId,
-        state: sql<Subscription["state"]>`'Paused'`.as("state"),
-        variant: sql<string>`json_object('state', 'Paused', 'reason', json_object('kind', 'CrewFailing'),
+        })
+        .from(subscriptionCreditExhaustedPauses),
+      db
+        .select({
+          subscriptionId: subscriptionCrewFailingPauses.subscriptionId,
+          state: sql<Subscription["state"]>`'Paused'`.as("state"),
+          variant: sql<string>`json_object('state', 'Paused', 'reason', json_object('kind', 'CrewFailing'),
         'pausedAt', ${subscriptionCrewFailingPauses.pausedAt})`.as("variant"),
-      })
-      .from(subscriptionCrewFailingPauses),
-    db
-      .select({
-        subscriptionId: subscriptionStartsRefusedPauses.subscriptionId,
-        state: sql<Subscription["state"]>`'Paused'`.as("state"),
-        variant: sql<string>`json_object('state', 'Paused', 'reason', json_object('kind', 'StartsRefused'),
+        })
+        .from(subscriptionCrewFailingPauses),
+      db
+        .select({
+          subscriptionId: subscriptionStartsRefusedPauses.subscriptionId,
+          state: sql<Subscription["state"]>`'Paused'`.as("state"),
+          variant: sql<string>`json_object('state', 'Paused', 'reason', json_object('kind', 'StartsRefused'),
         'pausedAt', ${subscriptionStartsRefusedPauses.pausedAt})`.as("variant"),
-      })
-      .from(subscriptionStartsRefusedPauses),
-    db
-      .select({
-        subscriptionId: subscriptionEnds.subscriptionId,
-        state: sql<Subscription["state"]>`'Ended'`.as("state"),
-        variant: sql<string>`json_object('state', 'Ended', 'reason', ${subscriptionEnds.reason},
+        })
+        .from(subscriptionStartsRefusedPauses),
+    ),
+  );
+  const states = db.$with("states").as(
+    unionAll(
+      db
+        .select({
+          subscriptionId: subscriptionActives.subscriptionId,
+          state: sql<Subscription["state"]>`'Active'`.as("state"),
+          variant: sql<string>`json_object('state', 'Active')`.as("variant"),
+        })
+        .from(subscriptionActives),
+      db.select({ subscriptionId: paused.subscriptionId, state: paused.state, variant: paused.variant }).from(paused),
+      db
+        .select({
+          subscriptionId: subscriptionEnds.subscriptionId,
+          state: sql<Subscription["state"]>`'Ended'`.as("state"),
+          variant: sql<string>`json_object('state', 'Ended', 'reason', ${subscriptionEnds.reason},
         'endedAt', ${subscriptionEnds.endedAt})`.as("variant"),
-      })
-      .from(subscriptionEnds),
-  ).as("states");
+        })
+        .from(subscriptionEnds),
+    ),
+  );
+  return { paused, states };
+};
 
 const selectSubscriptions = (
   db: SubscriptionDb,
   filter: Partial<SubscriptionFilter> & { subscriptionId?: string; open?: boolean },
 ) => {
-  const states = subscriptionStates(db);
+  const { paused, states } = subscriptionStates(db);
   const eventList = db
     .select({ value: subscriptionEvents.event })
     .from(subscriptionEvents)
@@ -187,6 +196,7 @@ const selectSubscriptions = (
     .orderBy(subscriptionCrewTags.tag)
     .as("subscription_tag_list");
   return db
+    .with(paused, states)
     .select({
       ...getTableColumns(subscriptions),
       state: states.state,
