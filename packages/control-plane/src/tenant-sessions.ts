@@ -87,7 +87,7 @@ import {
 import { accessTokenExpiry } from "./credential-file.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
-import { boundValue, inJsonList, rowId } from "./db/values.ts";
+import { boundValue, inJsonList, rowId, singleRow } from "./db/values.ts";
 import { deployDraining, type RunningTurns } from "./deploy-drain";
 import { generateDataKey, seal, unseal } from "./envelope.ts";
 import { EventAttachmentSchema, sendEvent } from "./event-sockets.ts";
@@ -5385,9 +5385,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       : [];
     const placedCount = selectSessionViewFrom(db, { total: count() }).where(placedWhere);
     const queuedCount = db.select({ total: count() }).from(queuedStarts).where(queuedWhere);
-    const counted = db.get<{ total: number }>(
-      query`SELECT (${placedCount}) + ${includeQueued ? query`(${queuedCount})` : 0} AS total`,
-    );
+    const counted = db
+      .select({ total: query<number>`${placedCount} + ${includeQueued ? queuedCount : 0}` })
+      .from(singleRow)
+      .get();
     if (counted === undefined) throw new Error("session count query returned no result");
     const { total } = counted;
 
