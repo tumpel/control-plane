@@ -618,15 +618,19 @@ test("a replayed offer whose preparation fails its turn welcomes the host, then 
   const session = await world.startSession({ prompt: "wait unacknowledged", tags: [] });
   const refused = host.takeOffer();
   const queued = await world.sendTurn(session.sessionId, "run after the refusal");
-  const pin = (version: string) =>
-    world.tenantSql().exec("UPDATE sessions SET harness_version = ? WHERE session_id = ?", version, session.sessionId);
+  const { persona_id: personaId } = world
+    .tenantSql()
+    .exec("SELECT persona_id FROM sessions WHERE session_id = ?", session.sessionId)
+    .one();
+  const pin = (persona: unknown) =>
+    world.tenantSql().exec("UPDATE sessions SET persona_id = ? WHERE session_id = ?", persona, session.sessionId);
   const replay = world.holdTenantCall("prepareOffer");
   const offered = replay.reached.then(async () => {
-    pin("0.0.0-retired");
+    pin("persona-gone");
     const successor = world.holdTenantCall("prepareOffer");
     replay.release();
     await successor.reached;
-    pin(refused.harnessVersion);
+    pin(personaId);
     successor.release();
   });
 
@@ -644,7 +648,7 @@ test("a replayed offer whose preparation fails its turn welcomes the host, then 
       ["TurnOffer", queued.turnId],
     ],
   );
-  assert.equal(reasonOf(await world.turn(refused.turnId)), "ImageNotReleased");
+  assert.equal(reasonOf(await world.turn(refused.turnId)), "CredentialRefused");
 
   const last = frames().at(-1)?.seq ?? assert.fail("no frame reached the host after Welcome");
   await world.call("stopSession", {
