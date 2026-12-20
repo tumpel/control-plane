@@ -48,6 +48,7 @@ import {
   MISTRAL_VIBE_VERSION,
   PI_VERSION,
 } from "../../src/harness-catalog.ts";
+import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
 import { newId } from "../../src/id.ts";
 import type { ReleaseManifest } from "../../src/releases.ts";
 import { steerSettings } from "../../src/steer.ts";
@@ -180,49 +181,19 @@ const store = objects(() => world.store);
 const releases = objects(() => world.releases);
 
 const snapshotDone = async (
-  sender: Pick<Supervisor, "send" | "next">,
+  sender: Pick<Supervisor, "send">,
   request: { snapshotId: string; storageKey: string },
-  uploadedBytes: number,
+  sizeBytes: number,
 ): Promise<string> => {
-  const { root, pack } = await storePlacedRoot(request.storageKey, []);
+  const work = "w".repeat(sizeBytes);
+  await store.put(request.storageKey, work);
   sender.send({
-    type: "SnapshotPacks",
+    type: "SnapshotDone",
     snapshotId: request.snapshotId,
-    part: 1,
-    packs: [pack],
-    chunks: [],
-    reusedPackDigests: [],
+    sizeBytes,
+    digest: createHash("sha256").update(work).digest("hex"),
   });
-  await sender.next("SnapshotPackUploads");
-  sender.send({ type: "SnapshotDone", snapshotId: request.snapshotId, uploadedBytes, chunkCount: 1 });
-  return root;
-};
-
-const storePlacedRoot = async (
-  storageKey: string,
-  chunks: Placement[],
-): Promise<{ root: string; placement: Placement; pack: { packDigest: string; sizeBytes: number } }> => {
-  const manifest = JSON.stringify({
-    entries: [
-      {
-        kind: "File",
-        path: "f",
-        mode: 420,
-        uid: 0,
-        gid: 0,
-        mtimeSeconds: 0,
-        mtimeNanos: 0,
-        sizeBytes: chunks.length,
-        chunks,
-      },
-    ],
-  });
-  const digest = createHash("sha256").update(manifest).digest("hex");
-  await store.put(`${storageKey.split("/")[0]}/packs/${digest}`, manifest);
-  const placement = { digest, packDigest: digest, offset: 0, length: manifest.length };
-  const root = JSON.stringify({ manifest: [placement] });
-  await store.put(storageKey, root);
-  return { root, placement, pack: { packDigest: digest, sizeBytes: manifest.length } };
+  return work;
 };
 
 const tenantSql = async (tenantId: string, query: string, ...bindings: (string | number)[]): Promise<unknown[]> => {
@@ -251,7 +222,7 @@ const connect = (
   resend: HostMessage[] = [],
   usage: Partial<HostUsage> = {},
   guestProtocolVersion?: number,
-  protocolVersion: number = ChannelProtocol.Oldest,
+  protocolVersion: number = CHANNEL_PROTOCOL_NEWEST,
 ): Promise<HostSide> =>
   world.connect(
     id,
@@ -313,15 +284,6 @@ const connectorToken = async (tenantId: string, email: string): Promise<string> 
 };
 
 const SETTINGS_FILE = '{"permissions":{"defaultMode":"bypassPermissions"}}';
-
-type Placement = { digest: string; packDigest: string; offset: number; length: number };
-
-const CHUNK_BYTES = 10;
-
-const placed = (packs: Record<string, string[]>): Placement[] =>
-  Object.entries(packs).flatMap(([packDigest, digests]) =>
-    digests.map((digest, index) => ({ digest, packDigest, offset: index * CHUNK_BYTES, length: CHUNK_BYTES })),
-  );
 
 const tenant = async (guestProtocolVersion?: number, channelProtocolVersion?: number) => {
   tenants += 1;
@@ -485,66 +447,6 @@ const tenant = async (guestProtocolVersion?: number, channelProtocolVersion?: nu
     await snapshotDone(host, request, 14);
   };
 
-  const storedChunks = async (
-    sessionId: string,
-    digests: string[],
-    packs: Record<string, string[]>,
-    base: Placement[] = [],
-  ): Promise<{
-    request: Extract<ControlMessage, { type: "SnapshotRequest" }>;
-    held: Placement[];
-    uploaded: string[];
-  }> => {
-    const request = await host.next("SnapshotRequest");
-    assert.equal(request.sessionId, sessionId);
-    host.send({ type: "SnapshotChunks", snapshotId: request.snapshotId, part: 1, digests });
-    const answer = await host.next("SnapshotChunksHeld");
-    assert.equal(answer.snapshotId, request.snapshotId);
-    assert.equal(answer.part, 1);
-    const chunks = placed(packs);
-    host.send({
-      type: "SnapshotPacks",
-      snapshotId: request.snapshotId,
-      part: 1,
-      packs: Object.entries(packs).map(([packDigest, held]) => ({ packDigest, sizeBytes: held.length * CHUNK_BYTES })),
-      chunks,
-      reusedPackDigests: [...new Set(base.map((chunk) => chunk.packDigest))].filter(
-        (packDigest) => !(packDigest in packs),
-      ),
-    });
-    const uploads = await host.next("SnapshotPackUploads");
-    assert.equal(uploads.uploadExpiresAt, request.uploadExpiresAt);
-    for (const upload of uploads.uploads) {
-      const url = new URL(upload.url);
-      assert.equal(url.pathname, `/tumpel-sessions/${request.storageKey.split("/")[0]}/packs/${upload.packDigest}`);
-      assert.equal(url.searchParams.get("X-Tumpel-Method"), "PUT");
-      assert.equal(url.searchParams.get("X-Tumpel-Checksum"), Buffer.from(upload.packDigest, "hex").toString("base64"));
-      await store.put(url.pathname.replace("/tumpel-sessions/", ""), "pack bytes");
-    }
-    const { placement, pack } = await storePlacedRoot(request.storageKey, [...base, ...chunks]);
-    host.send({
-      type: "SnapshotPacks",
-      snapshotId: request.snapshotId,
-      part: 2,
-      packs: [pack],
-      chunks: [placement],
-      reusedPackDigests: [],
-    });
-    await host.next("SnapshotPackUploads");
-    host.send({ type: "SnapshotDone", snapshotId: request.snapshotId, uploadedBytes: 64, chunkCount: chunks.length });
-    await until(
-      "a stored snapshot",
-      () => tool("tumpel_snapshot_list", { sessionId }, SnapshotSchema.array()),
-      (snapshots) => snapshots.some((snapshot) => snapshot.outcome.state === "Stored"),
-    );
-    await until(
-      "the snapshotted turn reading Completed",
-      () => tool("tumpel_turn_get", { turnId: request.turnId }, TurnSchema),
-      (turn) => turn.state === "Completed",
-    );
-    return { request, held: answer.held, uploaded: uploads.uploads.map((upload) => upload.packDigest) };
-  };
-
   return {
     tenantId,
     email,
@@ -566,7 +468,6 @@ const tenant = async (guestProtocolVersion?: number, channelProtocolVersion?: nu
     revoke,
     completedTurn,
     storedSnapshot,
-    storedChunks,
   };
 };
 
@@ -1706,21 +1607,8 @@ suite("sessions", () => {
     assert.deepEqual(offer.credential.variables[0], { name: "MISTRAL_API_KEY", value: "vibe-e2e-key" });
   });
 
-  test("Antigravity sign-in asks for an update when the host supports guest protocol 17 but negotiates an older channel", async () => {
-    const { bearer, refused } = await tenant(17);
-    const created = await postJson("/v1/secret-sets", { name: "Antigravity", secrets: [] }, bearer);
-    assert.equal(created.status, 200);
-    const { secretSetId } = SecretSetSchema.parse(await created.json());
-    const problem = await refused("/v1/claude-setups", {
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ secretSetId, harness: "Antigravity" }),
-    });
-    assert.equal(problem.code, "NoHostOnline");
-    assert.match(problem.fix, /Update the supervisor/);
-  });
-
   test("an Antigravity sign-in stores antigravity-oauth-token, and a turn with an unlisted model gets it as a file", async () => {
-    const { bearer, host, hostId, tenantId, getJson, github, tool } = await tenant(17, 50);
+    const { bearer, host, hostId, tenantId, getJson, github, tool } = await tenant(17);
     const rows = () => world.rowsWritten({ tenantId, token: "" }) + world.db.sql.rowsWritten + world.hostRows(hostId);
     const credsFile = (bytes: number) =>
       JSON.stringify({ token: { access_token: "a".repeat(bytes), refresh_token: "fake-refresh" } });
@@ -1803,28 +1691,8 @@ suite("sessions", () => {
     assert.equal(turnState(), 5, "the turn end, its write-back included, writes a fixed count");
   });
 
-  test("an older reconnect receives a setup discard in place of an Antigravity setup offer", async () => {
-    const { bearer, host } = await tenant(17, 50);
-    const created = await postJson("/v1/secret-sets", { name: "Antigravity replay", secrets: [] }, bearer);
-    assert.equal(created.status, 200);
-    const { secretSetId } = SecretSetSchema.parse(await created.json());
-    const started = await postJson("/v1/claude-setups", { secretSetId, harness: "Antigravity" }, bearer);
-    assert.equal(started.status, 200, await started.clone().text());
-    const offer = await host.next("ClaudeSetupBoxOffer");
-
-    const carried = host.carried();
-    const reconnect = await world.reconnect(host, {
-      protocolVersion: 46,
-      carried: { ...carried, received: carried.received - 1 },
-    });
-    const withdrawn = await reconnect.next("ClaudeSetupBoxDiscard");
-    assert.equal(reconnect.welcomedVersion(), 46);
-    assert.equal(withdrawn.claudeSetupId, offer.claudeSetupId);
-    assert.equal(reconnect.received("ClaudeSetupBoxOffer").length, 0);
-  });
-
-  test("Antigravity uses a Gemini API key and withdraws an unacked offer on a channel downgrade", async () => {
-    const { bearer, enrol, getJson, host, hostState, sessionStart, tenantId, tool } = await tenant(17, 50);
+  test("Antigravity uses a Gemini API key and keeps its turns off a host whose guest is older", async () => {
+    const { bearer, enrol, host, hostState, sessionStart, tenantId, tool } = await tenant(17);
     const catalog = await tool("tumpel_harness_list", {}, HarnessCatalogEntrySchema.array());
     const antigravity = catalog.find((entry) => entry.harness === "Antigravity");
     const apiKey = antigravity?.credentials.find((credential) => credential.kind === "ApiKey");
@@ -1853,7 +1721,7 @@ suite("sessions", () => {
     assert.equal(persona.status, 200, await persona.clone().text());
     const { personaId } = PersonaSchema.parse(await persona.json());
     const legacy = await enrol("older-channel");
-    const legacyHost = await connect(legacy.id, legacy.key, undefined, undefined, undefined, undefined, 16, 50);
+    const legacyHost = await connect(legacy.id, legacy.key, undefined, undefined, undefined, undefined, 16);
     await hostState(legacy.id, "Online");
     await host.reports({ memoryAvailableMib: 4095 });
     const queued = await tool(
@@ -1887,21 +1755,6 @@ suite("sessions", () => {
       offer.credential.variables.some(({ name }) => name === "GEMINI_OAUTH_CREDS_JSON"),
       false,
     );
-
-    const carried = host.carried();
-    const reconnect = await world.reconnect(host, {
-      protocolVersion: 49,
-      carried: { ...carried, received: carried.received - 1 },
-    });
-    const withdrawn = await reconnect.next("TurnWithdrawn");
-    assert.equal(reconnect.welcomedVersion(), 49);
-    assert.equal(withdrawn.turnId, offer.turnId);
-    const settled = await until(
-      "the downgraded host's offer to settle",
-      () => getJson(`/v1/turns/${turn.turnId}`, TurnSchema),
-      (read) => read.state === "Failed",
-    );
-    assert.equal(FailedTurnSchema.parse(settled).reason, "HostUpdating");
   });
 
   for (const secrets of [
@@ -2812,174 +2665,6 @@ suite("sessions", () => {
     assert.match(failure.detail, /cancelled the turn/);
   });
 
-  test("a snapshot presigns every pack it writes, even one object storage holds, a restore gets every pack of its tenant it names, and an archive leaves packs to the cleanup run", async () => {
-    const { host, getJson, tool, completedTurn, storedChunks } = await tenant();
-    const [one, two, three] = ["1", "2", "3"].map((digit) => digit.repeat(64)) as [string, string, string];
-    const [packOne, packTwo, packThree] = ["a", "b", "c"].map((digit) => digit.repeat(64)) as [string, string, string];
-    const first = await completedTurn("chunk the first");
-    const { request, held, uploaded } = await storedChunks(first.session.sessionId, [one, two], {
-      [packOne]: [one],
-      [packTwo]: [two],
-    });
-    assert.deepEqual(held, []);
-    assert.deepEqual(uploaded, [packOne, packTwo]);
-    const tenantId = request.storageKey.split("/")[0] ?? "";
-
-    const second = await completedTurn("chunk the second");
-    const shared = await storedChunks(second.session.sessionId, [two, three, three], {
-      [packTwo]: [two],
-      [packThree]: [three],
-    });
-    assert.deepEqual(shared.held, []);
-    assert.deepEqual(shared.uploaded, [packTwo, packThree]);
-
-    await tool("tumpel_turn_send", { sessionId: first.session.sessionId, prompt: "restore me" }, TurnSchema);
-    const restoring = await host.next("TurnOffer");
-    assert.deepEqual(
-      restoring.snapshots.map((snapshot) => snapshot.snapshotId),
-      [request.snapshotId],
-    );
-    host.send({
-      type: "RestoreChunks",
-      turnId: restoring.turnId,
-      part: 1,
-      chunks: [...placed({ [packOne]: [one], [packTwo]: [two], [packThree]: [three] })],
-    });
-    const downloads = await host.next("RestoreDownloads");
-    assert.equal(downloads.turnId, restoring.turnId);
-    assert.equal(downloads.downloadExpiresAt, restoring.snapshots[0]?.downloadExpiresAt);
-    assert.deepEqual(
-      downloads.packs.map((pack) => [
-        pack.packDigest,
-        pack.sizeBytes,
-        new URL(pack.url).searchParams.get("X-Tumpel-Method"),
-      ]),
-      [
-        [packOne, CHUNK_BYTES, "GET"],
-        [packTwo, CHUNK_BYTES, "GET"],
-        [packThree, CHUNK_BYTES, "GET"],
-      ],
-    );
-    host.send({
-      type: "TurnFailed",
-      turnId: restoring.turnId,
-      reason: "BoxBootFailed",
-      detail: "the box did not boot",
-      failedAt: new Date().toISOString(),
-    });
-    await until(
-      "the restore turn reading Failed",
-      () => getJson(`/v1/turns/${restoring.turnId}`, TurnSchema),
-      (turn) => turn.state === "Failed",
-    );
-    const afterRestore = await host.next("SnapshotRequest");
-    assert.equal(afterRestore.turnId, restoring.turnId);
-    host.send({
-      type: "SnapshotFailed",
-      snapshotId: afterRestore.snapshotId,
-      reason: "BoxNotFound",
-      detail: "this host runs no box of the session",
-      failedAt: new Date().toISOString(),
-    });
-
-    await tool(
-      "tumpel_turn_send",
-      { sessionId: second.session.sessionId, prompt: "restore the shared pack" },
-      TurnSchema,
-    );
-    const reusing = await host.next("TurnOffer");
-    host.send({ type: "RestoreChunks", turnId: reusing.turnId, part: 1, chunks: [...placed({ [packTwo]: [two] })] });
-    const reused = await host.next("RestoreDownloads");
-    assert.deepEqual(
-      reused.packs.map((pack) => pack.packDigest),
-      [packTwo],
-    );
-    host.send({
-      type: "TurnFailed",
-      turnId: reusing.turnId,
-      reason: "BoxBootFailed",
-      detail: "the box did not boot",
-      failedAt: new Date().toISOString(),
-    });
-    await until(
-      "the shared restore turn reading Failed",
-      () => getJson(`/v1/turns/${reusing.turnId}`, TurnSchema),
-      (turn) => turn.state === "Failed",
-    );
-    const afterReuse = await host.next("SnapshotRequest");
-    assert.equal(afterReuse.turnId, reusing.turnId);
-    host.send({
-      type: "SnapshotFailed",
-      snapshotId: afterReuse.snapshotId,
-      reason: "BoxNotFound",
-      detail: "this host runs no box of the session",
-      failedAt: new Date().toISOString(),
-    });
-
-    await tool("tumpel_session_stop", { sessionId: first.session.sessionId }, SessionSchema);
-    const atStop = await host.next("SnapshotRequest");
-    assert.equal(atStop.turnId, restoring.turnId);
-    host.send({
-      type: "SnapshotFailed",
-      snapshotId: atStop.snapshotId,
-      reason: "BoxNotFound",
-      detail: "this host runs no box of the session",
-      failedAt: new Date().toISOString(),
-    });
-    await until(
-      "the session reading Stopped",
-      () => tool("tumpel_session_get", { sessionId: first.session.sessionId }, SessionSchema),
-      (session) => session.state === "Stopped",
-    );
-    await tool("tumpel_session_archive", { sessionId: first.session.sessionId }, SessionSchema);
-    assert.notEqual(await store.text(`${tenantId}/packs/${packOne}`), null);
-    assert.notEqual(await store.text(`${tenantId}/packs/${packTwo}`), null);
-    assert.notEqual(await store.text(`${tenantId}/packs/${packThree}`), null);
-
-    const third = await completedTurn("chunk the third");
-    const again = await storedChunks(third.session.sessionId, [one, two], { [packOne]: [one], [packTwo]: [two] });
-    assert.deepEqual(again.held, []);
-    assert.deepEqual(again.uploaded, [packOne, packTwo]);
-  });
-
-  test("a stored snapshot deletes the session's older root and keeps the packs its chunks lie in", async () => {
-    const { host, tool, completedTurn, storedChunks } = await tenant();
-    const [one, two] = ["1", "2"].map((digit) => digit.repeat(64)) as [string, string];
-    const [packOne, packTwo] = ["a", "b"].map((digit) => digit.repeat(64)) as [string, string];
-    const first = await completedTurn("snapshot the first");
-    const { sessionId } = first.session;
-    const older = await storedChunks(sessionId, [one], { [packOne]: [one] });
-    const tenantId = older.request.storageKey.split("/")[0] ?? "";
-
-    await tool("tumpel_turn_send", { sessionId, prompt: "snapshot the second" }, TurnSchema);
-    const offer = await host.next("TurnOffer");
-    const lineSeq = offer.lastLineSeq + 1;
-    host.send({ type: "TurnClaim", turnId: offer.turnId, boxId: offer.boxId });
-    host.send({
-      type: "TurnLines",
-      turnId: offer.turnId,
-      firstLineSeq: lineSeq,
-      lines: ['{"type":"result","subtype":"success","is_error":false}'],
-    });
-    host.send({
-      type: "TurnComplete",
-      turnId: offer.turnId,
-      lastLineSeq: lineSeq,
-      completedAt: new Date().toISOString(),
-    });
-    const newer = await storedChunks(sessionId, [two], { [packTwo]: [two] }, [
-      { digest: one, packDigest: packOne, offset: 0, length: CHUNK_BYTES },
-    ]);
-    assert.deepEqual(newer.held, []);
-    await until(
-      "the older snapshot gone",
-      () => tool("tumpel_snapshot_list", { sessionId }, SnapshotSchema.array()),
-      (snapshots) => snapshots.length === 1 && snapshots[0]?.snapshotId === newer.request.snapshotId,
-    );
-    assert.equal(await store.text(older.request.storageKey), null);
-    assert.notEqual(await store.text(`${tenantId}/packs/${packOne}`), null);
-  });
-
   test("a turn the host reports NotClaimed after its claim is offered again and runs on the next claim", async () => {
     const { bearer, host, getJson, sessionStart } = await tenant();
     const response = await postJson("/v1/sessions", { ...(await sessionStart()), prompt: "claim lost" }, bearer);
@@ -3781,9 +3466,10 @@ test("a prebuild runs as a turn on a free host, its snapshot is its layer, and t
   assert.equal(next.status, 200, await next.clone().text());
   const consumer = await host.next("TurnOffer");
   assert.equal(consumer.prebuildCommitSha, undefined);
+  assert.deepEqual(consumer.snapshots, []);
   assert.deepEqual(
-    consumer.snapshots.map((snapshot) => snapshot.snapshotId),
-    [request.snapshotId],
+    consumer.prebuildLayers.map((layer) => ({ snapshotId: layer.snapshotId, digest: layer.digest })),
+    [{ snapshotId: request.snapshotId, digest: done.status.layerDigest }],
   );
   const prebuilt = { layer: "Prebuild", prebuildId: started.prebuildId, layerDigest: done.status.layerDigest };
   assert.deepEqual((await getJson(`/v1/sessions/${consumer.sessionId}`, SessionSchema)).prebuildLayer, prebuilt);
@@ -3811,8 +3497,12 @@ test("a prebuild runs as a turn on a free host, its snapshot is its layer, and t
   assert.equal(sent.status, 200, await sent.clone().text());
   const restoring = await host.next("TurnOffer");
   assert.deepEqual(
-    restoring.snapshots.map((snapshot) => snapshot.snapshotId),
-    [own.snapshotId],
+    restoring.snapshots.map((snapshot) => ({ snapshotId: snapshot.snapshotId, format: snapshot.format })),
+    [{ snapshotId: own.snapshotId, format: "Work" }],
+  );
+  assert.deepEqual(
+    restoring.prebuildLayers.map((layer) => layer.snapshotId),
+    [request.snapshotId],
   );
   assert.deepEqual((await getJson(`/v1/sessions/${consumer.sessionId}`, SessionSchema)).prebuildLayer, prebuilt);
 });
@@ -3860,7 +3550,7 @@ test("a newer prebuild archives the older one only once no session still restore
   assert.equal(next.status, 200, await next.clone().text());
   const consumer = await host.next("TurnOffer");
   assert.deepEqual(
-    consumer.snapshots.map((snapshot) => snapshot.snapshotId),
+    consumer.prebuildLayers.map((layer) => layer.snapshotId),
     [older.request.snapshotId],
   );
   const newer = await prebuild();
@@ -3908,7 +3598,7 @@ test("archiving the current prebuild by hand keeps its root until the session re
   assert.equal(next.status, 200, await next.clone().text());
   const consumer = await host.next("TurnOffer");
   assert.deepEqual(
-    consumer.snapshots.map((snapshot) => snapshot.snapshotId),
+    consumer.prebuildLayers.map((layer) => layer.snapshotId),
     [request.snapshotId],
   );
   const archived = await postJson(`/v1/sessions/${offer.sessionId}/archive`, {}, bearer);

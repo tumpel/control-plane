@@ -58,52 +58,15 @@ test("every turn, snapshot, restore and teardown frame applied twice has one eff
   await once(world, host.hostId, { type: "TurnComplete", turnId, lastLineSeq: 2, completedAt: FAILED_AT });
 
   const request = await host.next("SnapshotRequest");
-  const manifest = JSON.stringify({ entries: [] });
-  const digest = createHash("sha256").update(manifest).digest("hex");
-  const chunk = { digest, packDigest: digest, offset: 0, length: manifest.length };
-  await once(world, host.hostId, {
-    type: "SnapshotChunks",
-    snapshotId: request.snapshotId,
-    part: 1,
-    digests: [digest],
-  });
-  await once(world, host.hostId, {
-    type: "SnapshotPacks",
-    snapshotId: request.snapshotId,
-    part: 1,
-    packs: [{ packDigest: digest, sizeBytes: manifest.length }],
-    chunks: [chunk],
-    reusedPackDigests: [],
-  });
-  assert.deepEqual(
-    await world.call("hostMessage", {
-      tenantId: TENANT_ID,
-      hostId: host.hostId,
-      message: {
-        type: "SnapshotPacks",
-        snapshotId: request.snapshotId,
-        part: 3,
-        packs: [],
-        chunks: [],
-        reusedPackDigests: [digest],
-      },
-    }),
-    {
-      reply: {
-        type: "Refused",
-        reason: `host ${host.hostId} sent SnapshotPacks part 3 of snapshot ${request.snapshotId}, but the control plane holds no part 2, so the snapshot cannot name its packs`,
-      },
-    },
-  );
-  await world.store.put(`${TENANT_ID}/packs/${digest}`, manifest);
-  await world.store.put(request.storageKey, JSON.stringify({ manifest: [chunk] }));
+  const work = "the work of the turn";
+  await world.store.put(request.storageKey, work);
   await once(world, host.hostId, {
     type: "SnapshotDone",
     snapshotId: request.snapshotId,
-    uploadedBytes: 14,
-    chunkCount: 1,
+    sizeBytes: Buffer.byteLength(work),
+    digest: createHash("sha256").update(work).digest("hex"),
   });
-  assert.equal(await (await world.store.get(`${request.storageKey}.packs`))?.text(), JSON.stringify([digest]));
+  const chunk = { digest: "c".repeat(64), packDigest: "d".repeat(64), offset: 0, length: 14 };
   assert.equal((await world.turn(turnId)).state, "Completed");
   assert.equal((await world.session(session.sessionId)).state, "Idle");
 
@@ -133,50 +96,6 @@ test("every turn, snapshot, restore and teardown frame applied twice has one eff
   assert.equal((await world.session(sessionId)).state, "Idle");
   await once(world, host.hostId, { type: "BoxGone", sessionId, boxId });
   assert.equal((await world.session(sessionId)).state, "Stopped");
-});
-
-test("a snapshot whose parts name more packs than the control plane indexes is refused at its commit", async (t) => {
-  const { world, host } = await opened(t);
-  await world.startSession({ prompt: "too many packs", tags: [] });
-  const offer = host.takeOffer();
-  await host.claims(offer);
-  await host.completes(offer);
-  const request = await host.next("SnapshotRequest");
-  const digestsOf = (part: number): string[] =>
-    Array.from({ length: 500 }, (_, at) => createHash("sha256").update(`${part}/${at}`).digest("hex"));
-  const part = (number: number) =>
-    world.call("hostMessage", {
-      tenantId: TENANT_ID,
-      hostId: host.hostId,
-      message: {
-        type: "SnapshotPacks",
-        snapshotId: request.snapshotId,
-        part: number,
-        packs: [],
-        chunks: [],
-        reusedPackDigests: digestsOf(number),
-      },
-    });
-  for (let number = 1; number <= 33; number++) await part(number);
-  await world.store.put(request.storageKey, JSON.stringify({ manifest: [] }));
-  await once(world, host.hostId, {
-    type: "SnapshotDone",
-    snapshotId: request.snapshotId,
-    uploadedBytes: 0,
-    chunkCount: 0,
-  });
-  const listed = z
-    .object({ snapshots: z.array(z.object({ outcome: z.object({ state: z.string(), detail: z.string() }) })) })
-    .parse(await world.call("listSnapshots", { tenantId: TENANT_ID, sessionId: request.sessionId }));
-  assert.deepEqual(
-    listed.snapshots.map(({ outcome }) => outcome),
-    [
-      {
-        state: "Failed",
-        detail: `host host-1 named 16500 packs in the SnapshotPacks parts of snapshot ${request.snapshotId}, above the 16384 the control plane indexes, so the session keeps its previous snapshot`,
-      },
-    ],
-  );
 });
 
 test("a clone failure, a snapshot failure, a box gone under a turn and a Claude setup's frames applied twice have one effect and the same reply", async (t) => {
