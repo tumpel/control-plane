@@ -5,7 +5,7 @@ import { ArchiveSessionResultSchema, SetSessionTagsResultSchema } from "@tumpel/
 import { createTestHarness, unstable_readConfig } from "wrangler";
 import { z } from "zod";
 
-test("measure tenant rows written by single-session edits", async (t) => {
+test("single-session edits stay within the measured tenant row writes", async (t) => {
   const config = unstable_readConfig({ config: fileURLToPath(new URL("../wrangler.jsonc", import.meta.url)) });
   const server = createTestHarness({
     workers: [
@@ -32,7 +32,8 @@ test("measure tenant rows written by single-session edits", async (t) => {
     .parse(JSON.parse(body));
   assert.equal(measured.tagged.kind, "Tagged");
   assert.deepEqual(measured.tagged.session.tags, ["release", "review"]);
+  assert.equal(measured.tagRows, 9);
   assert.equal(measured.archived.kind, "Archived");
   assert.equal(measured.archived.session.state, "Archived");
-  t.diagnostic(`Set tags wrote ${measured.tagRows} rows. Archive wrote ${measured.archiveRows} rows.`);
+  assert.equal(measured.archiveRows, 8);
 });
