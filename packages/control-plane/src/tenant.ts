@@ -288,7 +288,9 @@ export class Tenant extends TenantArbiters {
     await this.wakeDue(tenantId, now);
     this.expireSubscriptions(now);
     await this.fireDueSchedules(tenantId, now, (trigger) => this.checkTriggerStart(tenantId, trigger, now));
+    await this.takeDueSteps(tenantId, now);
     this.takeScheduleAlarmDirty();
+    this.takeLifecycleAlarmDirty();
     this.takePushDirty();
     this.ctx.waitUntil(this.deliverPushes(tenantId));
     await this.finish();
@@ -751,7 +753,8 @@ export class Tenant extends TenantArbiters {
     const scheduleDirty = this.takeScheduleAlarmDirty();
     const subscriptionDirty = this.takeSubscriptionAlarmDirty();
     const pushDirty = this.takePushDirty();
-    if (scheduleDirty || subscriptionDirty || pushDirty) await this.armAlarm();
+    const lifecycleDirty = this.takeLifecycleAlarmDirty();
+    if (scheduleDirty || subscriptionDirty || pushDirty || lifecycleDirty) await this.armAlarm();
     this.wakeEvents();
     this.wakeWebhooks();
     if (pushDirty) this.ctx.waitUntil(this.deliverPushes(tenantId));

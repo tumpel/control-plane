@@ -25,6 +25,7 @@ import {
   helloBytes,
   type Ledger,
   type LedgerStore,
+  LIFECYCLE_CHANNEL_PROTOCOL,
   type MetricBatch,
   PERSONA_CHANNEL_PROTOCOL,
   type Port,
@@ -215,6 +216,10 @@ const spokenAt = (
     if (message.type === "ClaudeSetupBoxOffer" && message.harness === "Antigravity")
       return { type: "ClaudeSetupBoxDiscard", claudeSetupId: message.claudeSetupId, boxId: message.boxId };
   }
+  if (message.type === "TurnOffer" && protocolVersion >= LIFECYCLE_CHANNEL_PROTOCOL) {
+    const { boxRetention: _retention, idleSeconds: _idle, maxIdleSeconds: _maxIdle, ...offer } = message;
+    return offer;
+  }
   if (message.type === "TurnOffer" && protocolVersion < PERSONA_CHANNEL_PROTOCOL) {
     const { personaId: _persona, personaName: _name, ...offer } = message;
     if (protocolVersion >= TOOLS_CHANNEL_PROTOCOL) return offer;
@@ -246,7 +251,7 @@ const unspoken = (
 const boxOrderKey = (message: StoredControlMessage): string | null => {
   if (message.type === "SnapshotRequest") return `${message.type}:${message.snapshotId}`;
   if (message.type === "TurnCancel") return `${message.type}:${message.turnId}`;
-  if (message.type === "BoxTeardown") return `${message.type}:${message.boxId}`;
+  if (message.type === "BoxTeardown" || message.type === "BoxSuspend") return `${message.type}:${message.boxId}`;
   return null;
 };
 
@@ -410,6 +415,11 @@ const replayUnacked = async (
   });
 };
 
+const holdsAt = (holds: BoxHold[], protocolVersion: number): BoxHold[] =>
+  protocolVersion < LIFECYCLE_CHANNEL_PROTOCOL
+    ? holds
+    : holds.map(({ boxRetention: _retention, idleSeconds: _idle, ...hold }) => hold);
+
 export const welcome = async (
   holds: BoxHold[] | null,
   context: ControlContext,
@@ -428,7 +438,7 @@ export const welcome = async (
     }
     if (ledger !== stored) context.ledger.save(ledger);
     const welcomed = { type: "Welcome" as const, hostId: context.host.hostId, protocolVersion };
-    context.port.send(holds === null ? welcomed : { ...welcomed, holds });
+    context.port.send(holds === null ? welcomed : { ...welcomed, holds: holdsAt(holds, protocolVersion) });
     replaying.set(context.ledger, queued);
     context.connection.save({ ...connection, phase: "Open", replayedThrough: ledger.sent });
     return { backlog: ledger, connection };

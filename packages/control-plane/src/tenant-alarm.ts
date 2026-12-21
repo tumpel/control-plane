@@ -7,6 +7,7 @@ import {
   pushEventDeliveries,
   rateLimitWakeRetries,
   rateLimitWakes,
+  sessionLifecycleDues,
   snapshotDeletions,
   subscriptionEnds,
   subscriptions,
@@ -91,7 +92,14 @@ export const armTenantAlarm = async (
     .orderBy(hostDrains.revokeAt)
     .limit(1)
     .get();
+  const lifecycle = db
+    .select({ dueAt: sessionLifecycleDues.dueAt })
+    .from(sessionLifecycleDues)
+    .orderBy(sessionLifecycleDues.dueAt)
+    .limit(1)
+    .get();
   const at = Math.min(
+    lifecycle === undefined ? Number.POSITIVE_INFINITY : lifecycle.dueAt,
     drain === undefined ? Number.POSITIVE_INFINITY : drain.revokeAt,
     resend === undefined ? Number.POSITIVE_INFINITY : Date.parse(resend.resendAt),
     due === undefined ? Number.POSITIVE_INFINITY : Date.parse(due.dueAt),

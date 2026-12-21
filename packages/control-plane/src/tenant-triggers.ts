@@ -252,18 +252,12 @@ export const TARGETS_PER_TENANT = 50;
 export abstract class TenantTriggers extends TenantWebhooks {
   private scheduleAlarmDirty = false;
 
-  protected override appendEvent(event: NewTenantEvent, now: number): number {
-    if (
-      event.event === "SessionArchived" ||
-      ((event.event === "SessionStopped" || event.event === "SubscriptionEnded") &&
-        this.stoppedForGood(event.sessionId))
-    ) {
-      this.retireTargets(event.sessionId);
-    }
-    return super.appendEvent(event, now);
+  protected override retireSession(sessionId: string, by: "Stop" | "Archive"): void {
+    super.retireSession(sessionId, by);
+    if (by === "Archive" || this.subscriptionsEnded(sessionId)) this.retireTargets(sessionId);
   }
 
-  private stoppedForGood(sessionId: string): boolean {
+  private subscriptionsEnded(sessionId: string): boolean {
     const { subscriptions, subscriptionEnds } = tenantSchema;
     const db = this.db();
     const ofSession = eq(subscriptions.sessionId, sessionId);
@@ -275,7 +269,6 @@ export abstract class TenantTriggers extends TenantWebhooks {
         .where(
           and(
             eq(sessions.sessionId, sessionId),
-            eq(sessions.state, "Stopped"),
             exists(
               db
                 .select({ subscriptionId: subscriptions.subscriptionId })

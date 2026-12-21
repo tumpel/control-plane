@@ -11,7 +11,7 @@ import {
   TenantConfigSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
-import { type Desired, type Live, type Planned, planOf, type SentFile, type Step } from "../src/configs.ts";
+import { changeOf, type Desired, type Live, type Planned, planOf, type SentFile, type Step } from "../src/configs.ts";
 import { StoredPersonaSchema } from "../src/persona-files.ts";
 
 type TenantConfig = z.infer<typeof TenantConfigSchema>;
@@ -60,6 +60,8 @@ const livePersona = (personaId: string, name: string, harness: string, secretSet
     boxDiskMib: BoxDiskLimit.DefaultMib,
     boxRetention: "Auto",
     tumpelMcp: false,
+    sessionLifecycle: {},
+    resolvedSessionLifecycle: { idleSeconds: 300, suspendedSeconds: 300, stoppedSeconds: 300 },
     files,
     createdAt: 1,
     updatedAt: 1,
@@ -144,6 +146,7 @@ const steady = (parts: Partial<Live> = {}): Live => ({
   triggers: [],
   arbiters: [],
   crews: [],
+  sessionLifecycle: {},
   ...parts,
 });
 
@@ -640,6 +643,27 @@ test("a persona's maxIdleSeconds plans an update only when it differs, where a c
   assert.deepEqual(updates(config(), live(600)), [undefined]);
   assert.deepEqual(updates(limited, live()), [600]);
   assert.deepEqual(updates(limited, live(600)), []);
+});
+
+test("the tenant's session lifecycle plans one update when it differs and none when the config leaves it out", () => {
+  const held = steady({ sessionLifecycle: { idleSeconds: 60, suspendedSeconds: 120, stoppedSeconds: 180 } });
+  const changed = { idleSeconds: 30, suspendedSeconds: 120, stoppedSeconds: 180 };
+  const planned = planOf(desired(config({ sessionLifecycle: changed })), held);
+  assert.deepEqual(planned, steps({ kind: "SetSessionLifecycle", timeouts: changed }));
+  assert.ok(planned.ok);
+  assert.deepEqual(planned.steps.map(changeOf), [
+    {
+      action: "Update",
+      resource: "SessionLifecycle",
+      name: "SessionLifecycle",
+      description: "update the session lifecycle timeouts to idleSeconds 30, suspendedSeconds 120, stoppedSeconds 180",
+    },
+  ]);
+  assert.deepEqual(planOf(desired(config()), held), steps());
+  assert.deepEqual(
+    planOf(desired(config({ sessionLifecycle: { idleSeconds: 60, suspendedSeconds: 120, stoppedSeconds: 180 } })), held),
+    steps(),
+  );
 });
 
 test("arbiters plan by name: create, keep, update, delete, stay when left out, and fail naming a missing secret set", () => {

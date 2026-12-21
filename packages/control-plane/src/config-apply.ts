@@ -186,6 +186,7 @@ const writeOf = async (step: Step, prepare: Prepare): Promise<Outcome<ConfigWrit
             boxRetention: step.persona.boxRetention ?? "Auto",
             tumpelMcp: step.persona.tumpelMcp ?? false,
             maxIdleSeconds: step.persona.maxIdleSeconds,
+            sessionLifecycle: step.persona.sessionLifecycle,
             files: files.value,
           },
         },
@@ -209,6 +210,7 @@ const writeOf = async (step: Step, prepare: Prepare): Promise<Outcome<ConfigWrit
             boxRetention: step.persona.boxRetention ?? "Auto",
             tumpelMcp: step.persona.tumpelMcp ?? false,
             maxIdleSeconds: step.persona.maxIdleSeconds ?? 0,
+            sessionLifecycle: step.persona.sessionLifecycle ?? {},
             files: files.value,
           },
         },
@@ -258,6 +260,8 @@ const writeOf = async (step: Step, prepare: Prepare): Promise<Outcome<ConfigWrit
       return { ok: true, value: { kind: "UpdateCrew", crewId: step.crewId, crew: step.crew } };
     case "DeleteCrew":
       return { ok: true, value: { kind: "DeleteCrew", crewId: step.crewId } };
+    case "SetSessionLifecycle":
+      return { ok: true, value: { kind: "SetSessionLifecycle", timeouts: step.timeouts } };
   }
 };
 
@@ -330,6 +334,7 @@ const readLive = async (env: Env, tenantId: string, operation: string): Promise<
       triggers: resources.triggers,
       arbiters: resources.arbiters,
       crews: resources.crews,
+      sessionLifecycle: resources.sessionLifecycle,
     },
   };
 };
