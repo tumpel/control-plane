@@ -1,10 +1,10 @@
-| Field | Value |
-| --- | --- |
-| Status | Draft |
-| Author | Matthijs van Henten |
-| Date | 2026-12-21 |
-| Reviewers | Matthijs van Henten |
-| Related | [Tenets](../adr/000-tenets.md), [ADR 010](../adr/010-bulk-data-out-of-the-database.md), [ADR 011](../adr/011-session-lifecycle.md) |
+| Field     | Value                                                                                                                              |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Status    | Draft                                                                                                                              |
+| Author    | Matthijs van Henten                                                                                                                |
+| Date      | 2026-12-21                                                                                                                         |
+| Reviewers | Matthijs van Henten                                                                                                                |
+| Related   | [Tenets](../adr/000-tenets.md), [ADR 010](../adr/010-bulk-data-out-of-the-database.md), [ADR 011](../adr/011-session-lifecycle.md) |
 
 ## Status
 
@@ -187,13 +187,13 @@ The Caller in the control plane has a `clientId` field.
 
 ## Appendix: Terms used
 
-| Term | Meaning |
-| --- | --- |
-| Client | The credential a request signs in with: a turn's session, a device, a grant or a dashboard sign-in. |
-| Caller | Who sent a request, as the control plane records it. |
-| Rate | A cap on the writes of one client in one minute. |
-| Quota | A usage budget of the whole tenant, per Hour or Day. |
-| Ceiling | The highest value a tenant can set, chosen by the operator. |
-| Edge guard | The Workers Rate Limiting binding that checks every request before the Durable Object. |
-| Tenant Durable Object | The Cloudflare Durable Object that holds one tenant's data. |
-| `TUMPEL_LIMITS` | The deployment config that holds the default limits and the ceiling. |
+| Term                  | Meaning                                                                                             |
+| --------------------- | --------------------------------------------------------------------------------------------------- |
+| Client                | The credential a request signs in with: a turn's session, a device, a grant or a dashboard sign-in. |
+| Caller                | Who sent a request, as the control plane records it.                                                |
+| Rate                  | A cap on the writes of one client in one minute.                                                    |
+| Quota                 | A usage budget of the whole tenant, per Hour or Day.                                                |
+| Ceiling               | The highest value a tenant can set, chosen by the operator.                                         |
+| Edge guard            | The Workers Rate Limiting binding that checks every request before the Durable Object.              |
+| Tenant Durable Object | The Cloudflare Durable Object that holds one tenant's data.                                         |
+| `TUMPEL_LIMITS`       | The deployment config that holds the default limits and the ceiling.                                |
