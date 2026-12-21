@@ -4,6 +4,9 @@ import { fileURLToPath } from "node:url";
 
 const REF = "#/components/schemas/";
 
+// Events the control plane never writes, so no dashboard reads their served shape.
+const UNWRITTEN_EVENTS = new Set(["PrebuildStartRefused"]);
+
 const resolved = (spec, schema) => {
   let nullable = schema.nullable === true;
   let node = schema;
@@ -38,6 +41,7 @@ const schemaBreaks = (pinned, served, pinnedSchema, servedSchema, at, seen) => {
       return [`${where} lost its discriminator ${tag}`];
     if (mapping !== undefined)
       return Object.entries(mapping)
+        .filter(([key]) => !(tag === "event" && UNWRITTEN_EVENTS.has(key)))
         .filter(([key]) => after.node.discriminator?.mapping?.[key] !== undefined)
         .flatMap(([key, ref]) =>
           schemaBreaks(
