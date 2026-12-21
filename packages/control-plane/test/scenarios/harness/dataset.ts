@@ -1779,7 +1779,7 @@ const eventOf = (type: string, at: number, pick: EventPick): NewTenantEvent => {
       return {
         event: type,
         repository: prebuild.repository,
-        startedBy: { kind: "BaseImageRelease", releaseVersion: "v1.0.0", supersededPrebuildId: prebuild.prebuildId },
+        startedBy: { kind: "Push", deliveryId: `delivery-${prebuild.prebuildId}` },
         refusal: { code: "NotFound", detail: "the repository is gone" },
       };
     case "SubscriptionPaused":

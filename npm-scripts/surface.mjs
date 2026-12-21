@@ -96,6 +96,8 @@ const DEVICE_WIRE = "device-code wire the CLI signs in with before it holds a to
 const RELEASE_DOWNLOAD = "release download the installer and the supervisor fetch without sign-in";
 const DELIVERY_CHANNEL = "delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19";
 const TOOLS_LATER = "tool management of #236: served from task 4, CLI in task 7";
+const PREBUILD_REPOSITORIES_UNSERVED =
+  "prebuild repository onboarding the control plane does not serve; prebuild configurations replace it";
 
 const ALLOWLIST = {
   DeviceFlow_approve: BROWSER_ONLY,
@@ -140,6 +142,11 @@ const ALLOWLIST = {
   Tools_list: TOOLS_LATER,
   Tools_listVersions: TOOLS_LATER,
   Tools_patch: TOOLS_LATER,
+  PrebuildRepositories_create: PREBUILD_REPOSITORIES_UNSERVED,
+  PrebuildRepositories_delete: PREBUILD_REPOSITORIES_UNSERVED,
+  PrebuildRepositories_get: PREBUILD_REPOSITORIES_UNSERVED,
+  PrebuildRepositories_list: PREBUILD_REPOSITORIES_UNSERVED,
+  PrebuildRepositories_update: PREBUILD_REPOSITORIES_UNSERVED,
 };
 
 const CLI_ONLY = {
@@ -229,6 +236,16 @@ const MCP_ONLY = {
     tool: "tumpel_ruling_record_outcome",
     reason:
       "the pinned CLI has no tumpel ruling record-outcome yet; it leaves this list when the CLI ships the command",
+  },
+  SessionLifecycle_get: {
+    tool: "tumpel_session_lifecycle_get",
+    reason:
+      "the pinned CLI has no tumpel session-lifecycle get yet; it leaves this list when the CLI ships the command",
+  },
+  SessionLifecycle_set: {
+    tool: "tumpel_session_lifecycle_set",
+    reason:
+      "the pinned CLI has no tumpel session-lifecycle set yet; it leaves this list when the CLI ships the command",
   },
   MistralConnections_getSignIn: {
     tool: "tumpel_mistral_get_sign_in",

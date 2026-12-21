@@ -121,6 +121,8 @@ nothing: the server cannot read your environment, so they return the config entr
 | `SecretSets_removeMember`                | `tumpel_secret_set_remove_member`            | `tumpel secret-set remove-member`            |
 | `SecretSets_setMember`                   | `tumpel_secret_set_set_member`               | `tumpel secret-set set-member`               |
 | `SecretSets_update`                      | `tumpel_secret_set_update`                   | `tumpel secret-set update`                   |
+| `SessionLifecycle_get`                   | `tumpel_session_lifecycle_get`               | `(none)`                                     |
+| `SessionLifecycle_set`                   | `tumpel_session_lifecycle_set`               | `(none)`                                     |
 | `Sessions_archive`                       | `tumpel_session_archive`                     | `tumpel session archive`                     |
 | `Sessions_delete`                        | `tumpel_session_delete`                      | `tumpel session delete`                      |
 | `Sessions_get`                           | `tumpel_session_get`                         | `tumpel session get`                         |
@@ -189,6 +191,8 @@ MCP only: tenant operations with an MCP tool and no CLI command:
 - `Rulings_list`: the pinned CLI has no tumpel ruling list yet; it leaves this list when the CLI ships the command.
 - `Rulings_get`: the pinned CLI has no tumpel ruling get yet; it leaves this list when the CLI ships the command.
 - `Rulings_recordOutcome`: the pinned CLI has no tumpel ruling record-outcome yet; it leaves this list when the CLI ships the command.
+- `SessionLifecycle_get`: the pinned CLI has no tumpel session-lifecycle get yet; it leaves this list when the CLI ships the command.
+- `SessionLifecycle_set`: the pinned CLI has no tumpel session-lifecycle set yet; it leaves this list when the CLI ships the command.
 - `MistralConnections_getSignIn`: the pinned CLI has no tumpel mistral get-sign-in yet; it leaves this list when the CLI ships the command.
 
 Allowlist: operations that are not tenant operations, with no tool or command:
@@ -233,3 +237,8 @@ Allowlist: operations that are not tenant operations, with no tool or command:
 - `Tools_list`: tool management of #236: served from task 4, CLI in task 7.
 - `Tools_listVersions`: tool management of #236: served from task 4, CLI in task 7.
 - `Tools_patch`: tool management of #236: served from task 4, CLI in task 7.
+- `PrebuildRepositories_create`: prebuild repository onboarding the control plane does not serve; prebuild configurations replace it.
+- `PrebuildRepositories_delete`: prebuild repository onboarding the control plane does not serve; prebuild configurations replace it.
+- `PrebuildRepositories_get`: prebuild repository onboarding the control plane does not serve; prebuild configurations replace it.
+- `PrebuildRepositories_list`: prebuild repository onboarding the control plane does not serve; prebuild configurations replace it.
+- `PrebuildRepositories_update`: prebuild repository onboarding the control plane does not serve; prebuild configurations replace it.

@@ -106,6 +106,12 @@ import {
 } from "./secret-members.ts";
 import { DEFAULT_SECRET_SET_ORDER, secretSetCursor } from "./secret-set-list.ts";
 import type { SnapshotDeletionMessage } from "./session-archive.ts";
+import {
+  type LifecycleTimeouts,
+  tenantTimeouts,
+  writePersonaTimeouts,
+  writeTenantTimeouts,
+} from "./session-lifecycle.ts";
 import { checkStart, refusalCode, sendFailure, startRefusal, stranded, unplaced } from "./sessions.ts";
 import {
   recordSupervisorUpdate,
@@ -201,8 +207,10 @@ const toPersona = (
   connectorIds: string[],
   secretSetIds: string[],
   toolIds: string[],
+  lifecycle: Pick<StoredPersona, "sessionLifecycle" | "resolvedSessionLifecycle">,
 ): StoredPersona =>
   StoredPersonaSchema.parse({
+    ...lifecycle,
     connectorIds,
     toolIds,
     maxIdleSeconds: row.maxIdleSeconds ?? undefined,
@@ -794,7 +802,10 @@ export class Tenant extends TenantArbiters {
       arbiters: this.allArbiters(tenantId),
       crews: this.allCrews(tenantId),
       triggers: this.allTriggers(tenantId),
+      sessionLifecycle: tenantTimeouts(this.tenantDb),
     }),
+    readSessionLifecycle: () => ({ lifecycle: this.sessionLifecycleRead() }),
+    setSessionLifecycle: ({ timeouts }) => ({ lifecycle: this.setSessionLifecycle(timeouts) }),
     getPersona: ({ tenantId, personaId }) => ({ persona: this.getPersona(tenantId, personaId) }),
     readPersonaSecretKeys: (input) => ({ read: this.#readPersonaSecretKeys(input) }),
     readSecretSetKeys: ({ secretSetIds }) => ({ read: this.#readSecretSetKeys(secretSetIds) }),
@@ -1205,7 +1216,12 @@ export class Tenant extends TenantArbiters {
       .orderBy(personaTools.position)
       .all()
       .map(({ toolId }) => toolId);
-    return toPersona(row, this.personaFileRows(row.personaId), connectorIds, secretSetIds, toolIds);
+    const sessionLifecycle = this.personaLifecycle(row.personaId);
+    const resolvedSessionLifecycle = this.resolvedLifecycle(row.personaId);
+    return toPersona(row, this.personaFileRows(row.personaId), connectorIds, secretSetIds, toolIds, {
+      sessionLifecycle,
+      resolvedSessionLifecycle,
+    });
   }
 
   private selectPersonas() {
@@ -1401,6 +1417,7 @@ export class Tenant extends TenantArbiters {
     this.writeConnectors(personaId, persona.connectorIds);
     this.writeTools(personaId, persona.toolIds ?? []);
     if (persona.maxIdleSeconds !== undefined) this.writeMaxIdle(personaId, persona.maxIdleSeconds);
+    if (persona.sessionLifecycle !== undefined) writePersonaTimeouts(this.tenantDb, personaId, persona.sessionLifecycle);
   }
 
   private editPersona(current: StoredPersona, patch: PersonaPatch, ids: readonly string[], now: number): void {
@@ -1424,6 +1441,16 @@ export class Tenant extends TenantArbiters {
     if (patch.toolIds !== undefined) this.writeTools(personaId, patch.toolIds);
     if (patch.files !== undefined) this.writeFiles(personaId, patch.files, now);
     if (patch.maxIdleSeconds !== undefined) this.writeMaxIdle(personaId, patch.maxIdleSeconds);
+    if (patch.sessionLifecycle !== undefined) writePersonaTimeouts(this.tenantDb, personaId, patch.sessionLifecycle);
+  }
+
+  private sessionLifecycleRead(): TenantResult<"readSessionLifecycle">["lifecycle"] {
+    return { timeouts: tenantTimeouts(this.tenantDb), resolved: this.resolvedLifecycle(null) };
+  }
+
+  private setSessionLifecycle(timeouts: LifecycleTimeouts): TenantResult<"setSessionLifecycle">["lifecycle"] {
+    writeTenantTimeouts(this.tenantDb, timeouts);
+    return this.sessionLifecycleRead();
   }
 
   private turnNotRunningRefusal(caller: Extract<RequestCaller, { kind: "Turn" }>): string | null {
@@ -2044,6 +2071,9 @@ export class Tenant extends TenantArbiters {
         return null;
       case "DeleteCrew":
         this.deleteCrew(tenantId, write.crewId);
+        return null;
+      case "SetSessionLifecycle":
+        writeTenantTimeouts(this.tenantDb, write.timeouts);
         return null;
     }
   }
