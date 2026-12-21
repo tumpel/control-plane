@@ -34,7 +34,7 @@ import {
   ProblemSchema,
   type WhoamiSchema,
 } from "@tumpel/schemas";
-import type { z } from "zod";
+import { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
 import {
   APP_CREATED_PATH,
@@ -115,6 +115,7 @@ import { keyStoreOf } from "./key-store.ts";
 import { ownerRequired } from "./members";
 import { htmlPage } from "./pages";
 import {
+  CURSOR_ISSUE,
   cursorOf,
   cursorPosition,
   keysOf,
@@ -387,15 +388,19 @@ const issueOffsetOf = (position: Position): number | null =>
     ? position.key
     : null;
 
+const IssueListQuerySchema = GitHubIssueListQuerySchema.strict().transform((query, ctx) => {
+  const position = query.after === undefined ? null : cursorPosition(query.after, query.order ?? "UpdatedDescending");
+  const offset = position === null ? null : issueOffsetOf(position);
+  if (query.after === undefined) return { ...query, offset: 0 };
+  if (offset !== null) return { ...query, offset };
+  ctx.issues.push({ code: "custom", input: query.after, ...CURSOR_ISSUE });
+  return z.NEVER;
+});
+
 const handleIssues = async (caller: Caller, url: URL, env: Env, owner: string, name: string): Promise<Response> => {
-  const query = listQuery(
-    url,
-    pagedQuery(GitHubIssueListQuerySchema, "UpdatedDescending", (position) => issueOffsetOf(position) !== null),
-    "githubConnection.listIssues",
-    {
-      lists: ["label"],
-    },
-  );
+  const query = listQuery(url, IssueListQuerySchema, "githubConnection.listIssues", {
+    lists: ["label"],
+  });
   if (!query.ok) return query.response;
   const target = githubRepository(`${owner}/${name}`);
   if (target === null) {
@@ -421,14 +426,13 @@ const handleIssues = async (caller: Caller, url: URL, env: Env, owner: string, n
         });
   if (minted.kind === "NoToken") return notConnected();
   if (minted.kind !== "Minted") return unreadable(minted.detail);
-  const { search, label = [], order = "UpdatedDescending", limit = PAGE_LIMIT, after } = query.value;
-  const position = after === undefined ? null : cursorPosition(after, order);
+  const { search, label = [], order = "UpdatedDescending", limit = PAGE_LIMIT, offset } = query.value;
   const read = await listOpenIssues(fetcher, env.GITHUB_API_ORIGIN, minted.token, target, {
     sort: order.startsWith("Number") ? "created" : "updated",
     direction: order.endsWith("Ascending") ? "asc" : "desc",
     labels: label,
     search,
-    offset: position === null ? 0 : (issueOffsetOf(position) ?? 0),
+    offset,
     limit,
   });
   if (!read.ok) return unreadable(read.detail);

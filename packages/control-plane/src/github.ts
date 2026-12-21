@@ -232,15 +232,17 @@ export const parseJson = (text: string): unknown => {
 
 const failed = (error: unknown): Error => (error instanceof Error ? error : new Error(String(error)));
 
+interface GitHubRequest {
+  method: "GET" | "POST" | "PUT" | "PATCH";
+  url: string;
+  accept: string;
+  bearer: string | null;
+  body: unknown;
+}
+
 export const callGitHub = async <T>(
   fetcher: Fetch,
-  request: {
-    method: "GET" | "POST" | "PUT" | "PATCH";
-    url: string;
-    accept: string;
-    bearer: string | null;
-    body: unknown;
-  },
+  request: GitHubRequest,
   schema: z.ZodType<T>,
   answerName: string,
 ): Promise<GitHubAnswer<T>> => {
@@ -250,13 +252,7 @@ export const callGitHub = async <T>(
 
 const exchangeGitHub = async <T>(
   fetcher: Fetch,
-  request: {
-    method: "GET" | "POST" | "PUT" | "PATCH";
-    url: string;
-    accept: string;
-    bearer: string | null;
-    body: unknown;
-  },
+  request: GitHubRequest,
   schema: z.ZodType<T>,
   answerName: string,
 ): Promise<GitHubAnswer<{ body: T; headers: Headers }>> => {

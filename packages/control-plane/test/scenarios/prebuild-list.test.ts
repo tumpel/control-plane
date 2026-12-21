@@ -33,11 +33,23 @@ test("prebuilds page by timestamp and ID after applying filters", async (t) => {
       createdAt,
       updatedAt,
     );
+    world.tenantSql().exec(
+      `INSERT INTO sessions (session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version,
+        model, state, last_line_seq, endpoint, created_at, updated_at)
+        VALUES (?, 'principal-builder', 'host', ?, ?, ?, 'ClaudeCode', '2.1.4', 'model', 'Archived', 0, '', ?, ?)`,
+      `session-${id}`,
+      `box-${id}`,
+      personaId,
+      repository,
+      createdAt,
+      updatedAt,
+    );
     world
       .tenantSql()
       .exec(
-        "INSERT INTO prebuild_starters (prebuild_id, principal_id, created_at) VALUES (?, 'principal-builder', ?)",
+        "INSERT INTO prebuild_sessions (prebuild_id, session_id, created_at) VALUES (?, ?, ?)",
         id,
+        `session-${id}`,
         createdAt,
       );
   }
@@ -109,7 +121,7 @@ test("prebuilds page by timestamp and ID after applying filters", async (t) => {
     nextCursor: null,
   });
 
-  world.tenantSql().exec("DELETE FROM prebuild_starters WHERE prebuild_id = 'c'");
+  world.tenantSql().exec("DELETE FROM prebuild_sessions WHERE prebuild_id = 'c'");
   world.tenantSql().exec("DELETE FROM prebuilds WHERE prebuild_id = 'c'");
   assert.deepEqual(await list({ ...filter, after: first.nextCursor }), {
     ids: ["b", "a"],

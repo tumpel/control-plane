@@ -1,5 +1,6 @@
 import { asc, type Column, desc, or, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
+import { fromBase64, toBase64 } from "./envelope.ts";
 import { issues, type Parsed, problem, queryOf } from "./http.ts";
 
 export interface PageQuery {
@@ -34,20 +35,21 @@ export const keysOf = (key: Key | readonly Key[]): readonly Key[] =>
 
 const CursorSchema = z.tuple([z.string(), z.string()], z.union([z.string(), z.number()]));
 
-const fromBase64Url = (text: string): Uint8Array =>
-  Uint8Array.from(atob(text.replaceAll("-", "+").replaceAll("_", "/")), (char) => char.charCodeAt(0));
-
 const parsedCursor = (after: string): unknown => {
   if (!/^[A-Za-z0-9_-]+$/.test(after)) return null;
   try {
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(fromBase64Url(after)));
+    return JSON.parse(
+      new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+        fromBase64(after.replaceAll("-", "+").replaceAll("_", "/")),
+      ),
+    );
   } catch {
     return null;
   }
 };
 
 export const cursorOf = (order: string, { id, key }: Position): string =>
-  btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify([order, id, ...keysOf(key)]))))
+  toBase64(new TextEncoder().encode(JSON.stringify([order, id, ...keysOf(key)])))
     .replaceAll("+", "-")
     .replaceAll("/", "_")
     .replace(/=+$/, "");
@@ -61,7 +63,7 @@ export const cursorPosition = (after: string, order: string): Position | null =>
   return { id, key: key.length === 1 && only !== undefined ? only : key };
 };
 
-const CURSOR_ISSUE = { path: ["after"], message: "Use the next cursor from a page in the same order" };
+export const CURSOR_ISSUE = { path: ["after"], message: "Use the next cursor from a page in the same order" };
 
 export const pagedQuery = <Shape extends z.ZodRawShape>(
   schema: z.ZodObject<Shape>,

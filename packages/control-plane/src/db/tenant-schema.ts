@@ -541,15 +541,6 @@ export const prebuildSessions = sqliteTable(
   (table) => [unique().on(table.sessionId)],
 );
 
-export const prebuildStarters = sqliteTable("prebuild_starters", {
-  prebuildId: text("prebuild_id")
-    .notNull()
-    .primaryKey()
-    .references((): AnySQLiteColumn => prebuilds.prebuildId),
-  principalId: text("principal_id").notNull(),
-  createdAt: integer("created_at").notNull(),
-});
-
 export const prebuilds = sqliteTable(
   "prebuilds",
   {

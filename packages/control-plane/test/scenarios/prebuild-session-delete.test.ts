@@ -1,46 +1,47 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DeleteSessionResultSchema, PrebuildPageSchema, PrebuildSchema } from "@tumpel/schemas";
+import { z } from "zod";
 import { failsSnapshot, inWorld, snapshotAsked, TENANT_ID } from "./harness/snapshots.ts";
-import { PRINCIPAL_ID } from "./harness/world.ts";
 
-test("a prebuild started before or after the starter migration stays readable once its build session is deleted", async () => {
+const HeldSchema = z.object({ prebuild: PrebuildSchema.nullable() });
+
+test("deleting a build session retires its prebuild and the next start builds a new one", async () => {
   await inWorld(async (world, host) => {
-    const read = async (path: string): Promise<unknown> => {
+    const read = async (path: string): Promise<z.infer<typeof PrebuildPageSchema>> => {
       const response = await world.fetch(world.owner, "GET", path);
       assert.equal(response.status, 200, await response.clone().text());
-      return response.json();
-    };
-    const build = async (): Promise<string> => {
-      await world.startPrebuild();
-      const offer = host.takeOffer();
-      await host.claims(offer);
-      await host.completes(offer);
-      await failsSnapshot(host, snapshotAsked(host, offer.sessionId).snapshotId);
-      return offer.sessionId;
-    };
-    const deleted = async (sessionId: string): Promise<void> => {
-      const { deleted } = DeleteSessionResultSchema.parse(
-        await world.call("deleteSession", { tenantId: TENANT_ID, sessionId }),
-      );
-      assert.equal(deleted.kind, "Deleted");
+      return PrebuildPageSchema.parse(await response.json());
     };
 
-    const before = await build();
-    const sql = world.tenantSql();
-    sql.exec("DROP TRIGGER prebuild_sessions_record_starter");
-    sql.exec("DROP TABLE prebuild_starters");
-    sql.exec("DELETE FROM __migrations WHERE name = '0153_prebuild_starters'");
-    await world.restartTenant();
-    await deleted(before);
-    await deleted(await build());
+    await world.startPrebuild();
+    const build = host.takeOffer();
+    await host.claims(build);
+    await host.completes(build);
+    await failsSnapshot(host, snapshotAsked(host, build.sessionId).snapshotId);
+    const [retired] = (await read("/v1/prebuilds")).items;
+    assert.ok(retired);
+    const { repository, inputDigest, guestImageDigest, prebuildId } = retired;
+    const held = async (): Promise<string | undefined> =>
+      HeldSchema.parse(
+        await world.call("heldPrebuild", { tenantId: TENANT_ID, key: { repository, inputDigest, guestImageDigest } }),
+      ).prebuild?.prebuildId;
 
-    assert.deepEqual(world.tenantSql().exec("SELECT prebuild_id FROM prebuild_sessions").toArray(), []);
-    const { items } = PrebuildPageSchema.parse(await read("/v1/prebuilds"));
-    assert.equal(items.length, 2);
-    for (const { prebuildId } of items) {
-      const kept = PrebuildSchema.parse(await read(`/v1/prebuilds/${prebuildId}`));
-      assert.deepEqual(kept.startedBy, { kind: "Person", principalId: PRINCIPAL_ID });
-    }
+    const { deleted } = DeleteSessionResultSchema.parse(
+      await world.call("deleteSession", { tenantId: TENANT_ID, sessionId: build.sessionId }),
+    );
+    assert.equal(deleted.kind, "Deleted");
+
+    assert.equal((await world.fetch(world.owner, "GET", `/v1/prebuilds/${prebuildId}`)).status, 404);
+    assert.deepEqual((await read("/v1/prebuilds")).items, []);
+    assert.deepEqual((await read("/v1/prebuilds/latest")).items, []);
+    assert.equal(await held(), undefined);
+
+    await world.startPrebuild();
+    host.takeOffer();
+    const [rebuilt] = (await read("/v1/prebuilds")).items;
+    assert.ok(rebuilt);
+    assert.notEqual(rebuilt.prebuildId, prebuildId);
+    assert.equal(await held(), rebuilt.prebuildId);
   });
 });

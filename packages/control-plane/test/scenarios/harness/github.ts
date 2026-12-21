@@ -97,7 +97,6 @@ export class GitHubStub {
   answerInstallationToken: ((body: unknown) => { status: number; body: unknown } | null) | null = null;
   beforeInstallationToken = (): Promise<void> => Promise.resolve();
   openIssues: unknown[] = [];
-  readonly issueListReads: string[] = [];
   private readonly userReads = new Map<string, number>();
   private readonly server: Server;
   origin = "";
@@ -145,7 +144,6 @@ export class GitHubStub {
       return answer(response, 200, GITHUB_USER);
     }
     if (path.startsWith("/repos/acme/app/issues?") && (recognised || token === "installation-token")) {
-      this.issueListReads.push(path);
       const query = new URL(path, "http://github.test").searchParams;
       const perPage = Number(query.get("per_page") ?? "30");
       const page = Number(query.get("page") ?? "1");

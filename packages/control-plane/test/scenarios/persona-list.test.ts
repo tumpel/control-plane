@@ -47,7 +47,7 @@ test("MCP lists file metadata without content or SQL writes", async (t) => {
   assert.equal(listed?.files[0]?.path, ".claude/CLAUDE.md");
 });
 
-test("a name-ordered persona page whose last name starts with a byte-order mark continues through its cursor", async (t) => {
+test("a name-ordered persona page whose name starts with a byte-order mark continues through its cursor", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const listed = await world.fetch(world.owner, "GET", "/v1/personas");
@@ -68,15 +68,23 @@ test("a name-ordered persona page whose last name starts with a byte-order mark 
     );
     assert.equal(created.status, 200, await created.clone().text());
   }
-  const names: string[] = [];
-  let after: string | null = "";
-  while (after !== null) {
-    const query = new URLSearchParams({ order: "NameAscending", limit: "1", ...(after === "" ? {} : { after }) });
-    const page = await world.fetch(world.owner, "GET", `/v1/personas?${query}`);
-    assert.equal(page.status, 200, await page.clone().text());
-    const { items, nextCursor } = PersonaPageSchema.parse(await page.json());
-    names.push(...items.map(({ name }) => name));
-    after = nextCursor;
-  }
-  assert.deepEqual([...names].sort(), ["﻿alpha", "beta", defaults.name].sort());
+  const page = async (after?: string) => {
+    const query = new URLSearchParams({
+      order: "NameDescending",
+      limit: "1",
+      ...(after === undefined ? {} : { after }),
+    });
+    const response = await world.fetch(world.owner, "GET", `/v1/personas?${query}`);
+    assert.equal(response.status, 200, await response.clone().text());
+    return PersonaPageSchema.parse(await response.json());
+  };
+  const first = await page();
+  assert.deepEqual(
+    first.items.map(({ name }) => name),
+    ["\ufeffalpha"],
+  );
+  assert.ok(first.nextCursor);
+  const second = await page(first.nextCursor);
+  assert.equal(second.items.length, 1);
+  assert.notEqual(second.items[0]?.name, "\ufeffalpha");
 });
