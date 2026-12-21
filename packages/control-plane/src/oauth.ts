@@ -1,4 +1,3 @@
-import { MCP_PATH } from "@tumpel/api/constants";
 import {
   AuthorizationServerMetadataSchema,
   OAuthClientSchema,
@@ -24,8 +23,6 @@ import { fromBase64 } from "./envelope";
 import type { OAuthErrorCode } from "./http";
 import { type Caller, personCaller } from "./identity";
 
-export { MCP_PATH };
-
 export const AUTHORIZE_PATH = "/oauth/authorize";
 export const CONSENT_PATH = "/oauth/consent";
 export const TOKEN_PATH = "/oauth/token";
@@ -50,9 +47,9 @@ type OAuthClient = z.infer<typeof OAuthClientSchema>;
 type OAuthToken = z.infer<typeof OAuthTokenSchema>;
 type OAuthGrant = z.infer<typeof OAuthGrantSchema>;
 
-export const resourceOf = (origin: string): string => `${origin}${MCP_PATH}`;
+export const resourceOf = (origin: string): string => `${origin}/mcp`;
 
-export const resourceMetadataUrl = (origin: string): string => `${origin}${PROTECTED_RESOURCE_PATH}${MCP_PATH}`;
+export const resourceMetadataUrl = (origin: string): string => `${origin}${PROTECTED_RESOURCE_PATH}/mcp`;
 
 export const protectedResourceMetadata = (origin: string): unknown =>
   ProtectedResourceMetadataSchema.parse({

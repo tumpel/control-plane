@@ -1,6 +1,4 @@
 import { DurableObject } from "cloudflare:workers";
-import { MCP_PATH } from "@tumpel/api/constants";
-import { credentialProblem, type SecretMember } from "@tumpel/api/credentials";
 import type { BoxRetentionSchema, ServeConnectorTokenResultSchema } from "@tumpel/schemas";
 import {
   CredentialHandoverSchema,
@@ -88,6 +86,7 @@ import {
   sessionConnectorUses,
 } from "./connector-rows.ts";
 import { accessTokenExpiry } from "./credential-file.ts";
+import { credentialProblem, type SecretMember } from "./credentials.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { boundValue, inJsonList, rowId, singleRow } from "./db/values.ts";
@@ -6178,7 +6177,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const turnKey = await keyStoreOf(this.env).signingKey(TURN_TOKEN_PURPOSE);
     const tumpelMcp = this.tumpelMcp(session.session_id);
     const builtIn = tumpelMcp
-      ? [{ connector_id: TUMPEL_CONNECTOR_ID, name: TUMPEL_CONNECTOR_ID, url: `${session.endpoint}${MCP_PATH}` }]
+      ? [{ connector_id: TUMPEL_CONNECTOR_ID, name: TUMPEL_CONNECTOR_ID, url: `${session.endpoint}/mcp` }]
       : [];
     const connectors: DispatchConnector[] = await Promise.all(
       [...uses, ...builtIn].map(async (use) => ({
