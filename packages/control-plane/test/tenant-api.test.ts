@@ -4,12 +4,12 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { TenantApiProtocol } from "@tumpel/schemas";
 import { newId } from "../src/id.ts";
 import {
+  REPLACED_WORKER_TENANT_API_VERSION,
   serveTenantRequest,
   type TenantHandlers,
   type TenantInput,
   type TenantRequest,
   type TenantResponse,
-  REPLACED_WORKER_TENANT_API_VERSION,
   tenantApi,
   tenantSkewed,
 } from "../src/tenant-api.ts";

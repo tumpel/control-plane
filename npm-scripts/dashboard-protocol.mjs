@@ -4,7 +4,6 @@ import { fileURLToPath } from "node:url";
 
 const REF = "#/components/schemas/";
 
-// Events the control plane never writes, so no dashboard reads their served shape.
 const UNWRITTEN_EVENTS = new Set(["PrebuildStartRefused"]);
 
 const resolved = (spec, schema) => {

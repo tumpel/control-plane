@@ -389,6 +389,52 @@ test("a person's stop of a session with no open subscription deletes the trigger
   );
 });
 
+test("a person's stop keeps the trigger while a subscription is open and deletes it when that subscription ends", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const personaId = await mcpPersona(world);
+  await installApp(world.db, TENANT_ID, "acme");
+  const session = await world.startSession({ prompt: "arm, stop and end", tags: [] });
+  const subscription = await world.subscribe(session, {
+    prompt: "react to crew completion",
+    goal: "every task is merged",
+    events: ["TurnCompleted"],
+    crewTags: ["crew:stopped"],
+  });
+  const offer = await host.next("TurnOffer");
+  await host.claims(offer);
+  await host.finishes(offer);
+  const created = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/triggers",
+    JSON.stringify(statusTrigger("wake-stopped-foreman", personaId, session.sessionId)),
+  );
+  assert.equal(created.status, 200, await created.clone().text());
+  const trigger = TriggerSchema.parse(await created.json());
+
+  const stopped = await world.fetch(world.owner, "POST", `/v1/sessions/${session.sessionId}/stop`);
+  assert.equal(stopped.status, 200, await stopped.clone().text());
+  assert.equal(
+    Number(
+      world.tenantSql().exec("SELECT COUNT(*) AS held FROM triggers WHERE trigger_id = ?", trigger.triggerId).one()
+        .held,
+    ),
+    1,
+  );
+
+  const completed = await world.fetch(world.owner, "POST", `/v1/subscriptions/${subscription.subscriptionId}/complete`);
+  assert.equal(completed.status, 200, await completed.clone().text());
+  assert.equal(
+    Number(
+      world.tenantSql().exec("SELECT COUNT(*) AS held FROM triggers WHERE trigger_id = ?", trigger.triggerId).one()
+        .held,
+    ),
+    0,
+  );
+});
+
 test("a targeted trigger wakes a Suspended session on the host holding its retained disk and deletes itself once", async (t) => {
   const world = await World.open();
   t.after(() => world.close());

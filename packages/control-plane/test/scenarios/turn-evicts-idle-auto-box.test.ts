@@ -10,6 +10,7 @@ const BOX = BoxMemoryLimit.DefaultMib;
 const DISK = BoxDiskLimit.DefaultMib;
 const MIB = 1024 ** 2;
 const IDLE_SECONDS = 300;
+const SUSPENDED_SECONDS = 300;
 
 test("a start short of disk tears down the host's retained disk and is offered once the host deletes it", async (t) => {
   const world = await World.open();
@@ -48,6 +49,42 @@ test("a start short of disk tears down the host's retained disk and is offered o
     sessionId: retained.sessionId,
     boxId: retained.boxId,
   });
+  assert.equal(host.holds("TurnOffer"), false);
+
+  await host.dropsIdleBox(retained);
+  assert.equal((await world.session(retained.sessionId)).state, "Stopped");
+  host.report({ suspendedDiskMib: 0 });
+  await world.settle();
+
+  const offered = host.takeOffer();
+  assert.deepEqual([offered.sessionId, offered.turnId], [session.sessionId, turn.turnId]);
+});
+
+test("a start short of disk while the lifecycle tears down the host's retained disk waits on that teardown and is offered once the host deletes it", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "full", { usage: { ...DEFAULT_USAGE, diskBudgetMib: DISK } });
+
+  await world.startSession({ prompt: "keep work on the box", tags: [] });
+  const retained = host.takeOffer();
+  await host.claims(retained);
+  await host.finishes(retained);
+  await world.tick(IDLE_SECONDS * 1000);
+  const box = { sessionId: retained.sessionId, boxId: retained.boxId };
+  assert.deepEqual(host.take("BoxSuspend"), { type: "BoxSuspend", ...box });
+  await host.says({ type: "BoxSuspended", ...box, diskBytes: DISK * MIB });
+  host.report({ memoryHeldMib: 0, diskHeldMib: 0, suspendedDiskMib: DISK });
+  await world.settle();
+  await world.tick(SUSPENDED_SECONDS * 1000);
+  assert.deepEqual(host.take("BoxTeardown"), { type: "BoxTeardown", ...box });
+  await host.beats();
+
+  const { started } = StartSessionResultSchema.parse(
+    await world.tryStartSession({ prompt: "start another session", tags: [] }),
+  );
+  assert.equal(started.kind, "Started", JSON.stringify(started));
+  const { session, turn } = started.started;
+  assert.equal(host.holds("BoxTeardown"), false);
   assert.equal(host.holds("TurnOffer"), false);
 
   await host.dropsIdleBox(retained);
@@ -384,6 +421,7 @@ test("two starts on a host short of memory suspend one Idle box before the host 
   assert.equal(host.holds("TurnOffer"), false);
 
   await host.says({ type: "BoxSuspended", ...box, diskBytes: DISK * MIB });
+  assert.equal(host.holds("BoxSuspend"), false, "the other Idle box waits for the host to report the room");
   host.report({ memoryHeldMib: BOX, suspendedDiskMib: DISK });
   await world.settle();
   assert.equal(host.takeOffer().turnId, turnIds[0]);

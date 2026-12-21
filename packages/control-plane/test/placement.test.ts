@@ -370,14 +370,7 @@ test("a host short of disk stops its earliest Suspended disk first, and refuses 
   const disks = [retainedDisk("new", "disk", 2, 40_000), retainedDisk("old", "disk", 1, 40_000)];
   const placement = placeSession([host], [usage], AMD64_IMAGES, () => BOX, [], disks);
   assert.deepEqual(placement.kind === "Placed" && placement.evict.map((each) => each.sessionId), ["old"]);
-  const short = placeSession(
-    [host],
-    [usage],
-    AMD64_IMAGES,
-    () => BOX,
-    [],
-    [retainedDisk("small", "disk", 1, 10_000)],
-  );
+  const short = placeSession([host], [usage], AMD64_IMAGES, () => BOX, [], [retainedDisk("small", "disk", 1, 10_000)]);
   assert.deepEqual(reasons(short), [["disk", "NoDisk"]]);
 });
 

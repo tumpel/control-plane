@@ -172,7 +172,7 @@ const freeShare = (usage: ReportedHostUsage, percent: number): number =>
 
 const withHeld = (usage: ReportedHostUsage, held: readonly HeldBox[]): ReportedHostUsage => ({
   ...usage,
-  boxesWarm: held.filter((each) => each.hostId === usage.hostId).length,
+  boxesWarm: held.filter((each) => each.hostId === usage.hostId && !each.retained).length,
 });
 
 const freeing = (usage: ReportedHostUsage, victims: readonly HeldBox[]): ReportedHostUsage => {
@@ -252,16 +252,13 @@ export const placeOn = (
 const byTurnEnd = (a: HeldBox, b: HeldBox): number =>
   a.lastTurnEndedAt - b.lastTurnEndedAt || a.sessionId.localeCompare(b.sessionId);
 
-export const victimsOn = (hostId: string, held: readonly HeldBox[], retained: readonly HeldBox[]): HeldBox[] => [
+const victimsOn = (hostId: string, held: readonly HeldBox[], retained: readonly HeldBox[]): HeldBox[] => [
   ...held.filter((each) => each.hostId === hostId && each.stopping),
   ...held.filter((each) => each.hostId === hostId && each.evictable).sort(byTurnEnd),
   ...retained.filter((each) => each.hostId === hostId).sort(byTurnEnd),
 ];
 
-// One eviction is in flight per host. While a box on the host is stopping, the placement waits on it
-// and orders nothing new, since ordering a stopping box changes nothing; otherwise it orders the first
-// victim that relieves the shortage.
-export const evictionFor = (evict: readonly HeldBox[], victims: readonly HeldBox[]): HeldBox[] => {
+const evictionFor = (evict: readonly HeldBox[], victims: readonly HeldBox[]): HeldBox[] => {
   const [first] = evict;
   if (first === undefined) return [];
   return [victims.find((each) => each.stopping) ?? first];

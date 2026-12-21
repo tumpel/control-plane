@@ -25,3 +25,7 @@ CREATE TABLE box_suspends (
   session_id TEXT PRIMARY KEY REFERENCES sessions (session_id) ON DELETE CASCADE,
   box_id TEXT NOT NULL
 );
+
+CREATE TABLE person_stops (
+  session_id TEXT PRIMARY KEY REFERENCES sessions (session_id) ON DELETE CASCADE
+);

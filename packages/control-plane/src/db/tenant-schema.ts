@@ -429,6 +429,12 @@ export const pendingDiscards = sqliteTable(
   (table) => [primaryKey({ columns: [table.sessionId, table.hostId, table.boxId] })],
 );
 
+export const personStops = sqliteTable("person_stops", {
+  sessionId: text("session_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
+});
+
 export const personaConnectors = sqliteTable(
   "persona_connectors",
   {

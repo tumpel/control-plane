@@ -146,13 +146,11 @@ import {
 } from "./paging.ts";
 import { personaFileKey, sha256Hex } from "./persona-files";
 import {
-  type AdmissionPolicy,
   type BoxSize,
   DISK_ALLOWANCE_MIB,
   degradedOnly,
   diskHeadroomMib,
   diskWakeMib,
-  evictionFor,
   type HeldBox,
   HOST_PRESSURE_FLOOR_MIB,
   type HostHeadroom,
@@ -171,7 +169,6 @@ import {
   sessionFreesRoom,
   shortOf,
   type Unplaceable,
-  victimsOn,
 } from "./placement";
 import { signerOf } from "./presign";
 import { cancelWakes } from "./rate-limit-wake.ts";
@@ -2125,18 +2122,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (started) await this.stopBox(tenantId, evicted);
   }
 
-  protected async evictForRoom(
-    tenantId: string,
-    hostId: string,
-    policy: AdmissionPolicy,
-    usage: ReportedHostUsage,
-    box: BoxSize,
-  ): Promise<void> {
-    const victims = victimsOn(hostId, this.heldBoxes(), this.retainedDisks());
-    const placed = placeOn(usage, policy, box, victims);
-    if ("evict" in placed) await this.evictBoxes(tenantId, evictionFor(placed.evict, victims), Date.now());
-  }
-
   private async relievePressure(tenantId: string, hostId: string, now: number): Promise<void> {
     const heard = this.hostHeadroom(hostId);
     const kind = heard === undefined ? null : pressureKind(heard);
@@ -2700,8 +2685,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         await this.offer(tenantId, session, turn);
         continue;
       }
-      if (onShort === "Wait") return this.evictForRoom(tenantId, hostId, host, usage, box);
-      if (this.stoppingOn(hostId) || keepsPausedWait(host, usage, box)) return;
+      if (onShort === "Wait" || this.stoppingOn(hostId) || keepsPausedWait(host, usage, box)) return;
       const { sessions } = tenantSchema;
       durableDb(this.ctx.storage, tenantSchema)
         .update(sessions)
@@ -2879,6 +2863,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     db.delete(tenantSchema.sessionLifecycleDues)
       .where(eq(tenantSchema.sessionLifecycleDues.sessionId, session.session_id))
       .run();
+    db.delete(tenantSchema.personStops).where(eq(tenantSchema.personStops.sessionId, session.session_id)).run();
     return turn;
   }
 
@@ -3790,7 +3775,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private selectHeldBoxes(sessionId: string | null, idleOn: string | null): HeldBox[] {
-    const { sessions, sessionBoxMemory, sessionBoxDisk, turns } = tenantSchema;
+    const { sessions, sessionBoxMemory, sessionBoxDisk, suspendedDisks, turns } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const latestEnd = db
       .select({ updatedAt: max(turns.updatedAt) })
@@ -3808,6 +3793,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         hostId: sessions.hostId,
         boxMemoryMib: query<number>`coalesce(${sessionBoxMemory.boxMemoryMib}, ${sessions.boxMemoryMib})`,
         boxDiskMib: query<number>`coalesce(${sessionBoxDisk.boxDiskMib}, ${sessions.boxDiskMib})`,
+        retainedDiskBytes: suspendedDisks.diskBytes,
         evictable: query<number>`${evictable}`,
         stopping: query<number>`${eq(sessions.state, "Stopping")}`,
         lastTurnEndedAt,
@@ -3815,6 +3801,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .from(sessions)
       .leftJoin(sessionBoxMemory, eq(sessionBoxMemory.sessionId, sessions.sessionId))
       .leftJoin(sessionBoxDisk, eq(sessionBoxDisk.sessionId, sessions.sessionId))
+      .leftJoin(
+        suspendedDisks,
+        and(eq(suspendedDisks.sessionId, sessions.sessionId), eq(suspendedDisks.boxId, sessions.boxId)),
+      )
       .where(
         and(
           inArray(sessions.state, ["Idle", "Stopping"]),
@@ -3824,16 +3814,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
       )
       .orderBy(asc(lastTurnEndedAt), asc(sessions.sessionId));
     const held = idleOn === null ? rows.all() : rows.limit(1).all();
-    return held.map((row) => ({
+    return held.map(({ retainedDiskBytes, ...row }) => ({
       ...row,
+      boxMemoryMib: retainedDiskBytes === null ? row.boxMemoryMib : 0,
+      boxDiskMib: retainedDiskBytes === null ? row.boxDiskMib : Math.ceil(retainedDiskBytes / MIB),
       evictable: row.evictable === 1,
       stopping: row.stopping === 1,
-      retained: false,
+      retained: retainedDiskBytes !== null,
     }));
   }
 
-  // A stop failure since the session's last turn that no later snapshot resolved keeps the session out of
-  // automatic eviction until its next turn.
   private unresolvedStopFailure() {
     const { sessions, stopFailures, turns } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
@@ -4002,7 +3992,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private hostUsageRows(sessionId: string | null, hostIds: readonly string[] | null, listing: HostUsageListing | null) {
-    const { claudeSetups, claudeSetupWaits, hostDiskFree, hostReports } = tenantSchema;
+    const { claudeSetups, claudeSetupWaits, hostDiskFree, hostReports, suspendedDisks } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const boxes = db
       .select({
@@ -4020,6 +4010,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
           inArray(sessions.state, ["Starting", "Running", "Idle", "Stopping"]),
           query`${sessions.sessionId} is not ${sessionId}`,
           hostIds === null ? undefined : inJsonList(sessions.hostId, hostIds),
+          notExists(
+            db
+              .select({ sessionId: suspendedDisks.sessionId })
+              .from(suspendedDisks)
+              .where(and(eq(suspendedDisks.sessionId, sessions.sessionId), eq(suspendedDisks.boxId, sessions.boxId))),
+          ),
         ),
       )
       .unionAll(

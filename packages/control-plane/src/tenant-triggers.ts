@@ -254,7 +254,26 @@ export abstract class TenantTriggers extends TenantWebhooks {
 
   protected override retireSession(sessionId: string, by: "Stop" | "Archive"): void {
     super.retireSession(sessionId, by);
-    if (by === "Archive" || !this.subscriptionOpen(sessionId)) this.retireTargets(sessionId);
+    const { personStops } = tenantSchema;
+    if (by === "Archive" || !this.subscriptionOpen(sessionId)) {
+      this.db().delete(personStops).where(eq(personStops.sessionId, sessionId)).run();
+      this.retireTargets(sessionId);
+      return;
+    }
+    this.db().insert(personStops).values({ sessionId }).onConflictDoNothing().run();
+  }
+
+  protected override appendEvent(event: NewTenantEvent, now: number): number {
+    if (event.event === "SubscriptionEnded" && !this.subscriptionOpen(event.sessionId)) {
+      const { personStops } = tenantSchema;
+      const stopped = this.db()
+        .delete(personStops)
+        .where(eq(personStops.sessionId, event.sessionId))
+        .returning({ sessionId: personStops.sessionId })
+        .get();
+      if (stopped !== undefined) this.retireTargets(event.sessionId);
+    }
+    return super.appendEvent(event, now);
   }
 
   private subscriptionOpen(sessionId: string): boolean {

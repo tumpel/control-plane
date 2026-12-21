@@ -721,8 +721,6 @@ const CALLER_CHECKED: ReadonlySet<string> = new Set([
   "removeSecretMember",
 ]);
 
-// The Tenant API version the Worker this release replaces sends. The exact-version operations
-// still serve it while the deploy rolls out. Raise it to the replaced Worker's version on each bump.
 export const REPLACED_WORKER_TENANT_API_VERSION = 90;
 
 const protocolOf = (operation: string): { Oldest: number; Version: number } =>
