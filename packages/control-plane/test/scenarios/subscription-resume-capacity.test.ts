@@ -108,7 +108,7 @@ test("a paused Foreman gets one capacity delivery on resume and none on a second
   const resumed = await resume(path);
   assert.equal(resumed.status, 200);
   assert.equal(SubscriptionSchema.parse(await resumed.json()).state, "Active");
-  assert.equal(world.tenantRowsWritten() - before, 31);
+  assert.equal(world.tenantRowsWritten() - before, 28);
   const { offer, events } = delivery();
   assert.deepEqual(
     events.map(({ event, eventId }) => [event, eventId]),

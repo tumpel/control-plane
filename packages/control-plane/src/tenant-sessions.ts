@@ -2861,9 +2861,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .run();
     }
     cancelResend(this.ctx.storage, session.session_id);
-    db.delete(tenantSchema.sessionLifecycleDues)
-      .where(eq(tenantSchema.sessionLifecycleDues.sessionId, session.session_id))
-      .run();
     db.delete(tenantSchema.personStops).where(eq(tenantSchema.personStops.sessionId, session.session_id)).run();
     return turn;
   }
