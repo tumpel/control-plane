@@ -1,10 +1,10 @@
-| Field     | Value                                                                                         |
-| --------- | --------------------------------------------------------------------------------------------- |
-| Status    | Draft                                                                                         |
-| Author    | Matthijs van Henten                                                                           |
-| Date      | 2026-12-21                                                                                    |
-| Reviewers |                                                                                               |
-| Related   | [ADR 011](https://github.com/tumpel/control-plane/blob/main/doc/adr/011-session-lifecycle.md) |
+| Field | Value |
+| --- | --- |
+| Status | Draft |
+| Author | Matthijs van Henten |
+| Date | 2026-12-21 |
+| Reviewers | |
+| Related | [ADR 011](https://github.com/tumpel/control-plane/blob/main/doc/adr/011-session-lifecycle.md) |
 
 ## Status
 
@@ -19,6 +19,7 @@ Tumpel runs agent sessions on hosts. A session is permanent, and a new turn can 
 Agent sessions keep costing money after their work is done. After a turn ends, a session keeps its host memory, host disk and remote snapshots until a person or a foreman remembers to stop or archive it.
 
 On 2026-11-26 the dev tenant held 1,448 Stopped sessions, and each one kept a live snapshot. No rule moves a Stopped session on. An idle box leaves its host after a fixed 15 minutes, set in code, and a tenant cannot change that.
+
 
 ## Business requirements
 
@@ -132,18 +133,19 @@ The tenant config and the persona both take an optional `sessionLifecycle` of ty
 
 ## Appendix B: Terms and meanings
 
-| Term       | Meaning                                                            |
-| ---------- | ------------------------------------------------------------------ |
-| Session    | A permanent agent conversation, keyed by its transcript.           |
-| Turn       | One prompt to a session and the agent's work on it.                |
-| Box        | The machine on a host that runs one session.                       |
-| Hot disk   | The box's disk, kept on the host after the box leaves memory.      |
-| Snapshot   | A remote copy of the box's disk, taken after every turn (ADR 008). |
-| Transcript | The session's conversation record in remote storage.               |
-| Eviction   | A host freeing a session's memory before its timeout runs out.     |
-| Persona    | A named setup that fixes a session's harness and model.            |
-| Foreman    | An agent that directs a crew's sessions.                           |
+| Term | Meaning |
+| --- | --- |
+| Session | A permanent agent conversation, keyed by its transcript. |
+| Turn | One prompt to a session and the agent's work on it. |
+| Box | The machine on a host that runs one session. |
+| Hot disk | The box's disk, kept on the host after the box leaves memory. |
+| Snapshot | A remote copy of the box's disk, taken after every turn (ADR 008). |
+| Transcript | The session's conversation record in remote storage. |
+| Eviction | A host freeing a session's memory before its timeout runs out. |
+| Persona | A named setup that fixes a session's harness and model. |
+| Foreman | An agent that directs a crew's sessions. |
 
 ## Appendix: Rollout
 
 Sessions that are Idle or Suspended when the lifecycle ships never received a transition, so no timer runs for them. At rollout, an operator moves each of them to its next state once, by hand. That move fires the normal transition and starts the session's timer. The design carries no special case for these sessions.
+

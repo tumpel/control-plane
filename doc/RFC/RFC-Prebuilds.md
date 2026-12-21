@@ -1,6 +1,6 @@
-| Status | Author              | Date       | Reviewers | Related                                                        |
-| ------ | ------------------- | ---------- | --------- | -------------------------------------------------------------- |
-| Draft  | Matthijs van Henten | 2026-12-21 |           | Tenets 1 and 4 in `doc/adr/000-tenets.md`, tumpel/protocol#257 |
+| Status | Author | Date | Reviewers | Related |
+|---|---|---|---|---|
+| Draft | Matthijs van Henten | 2026-12-21 | | Tenets 1 and 4 in `doc/adr/000-tenets.md`, tumpel/protocol#257 |
 
 ## Status
 
@@ -15,6 +15,7 @@ Prebuilds are a build optimization and a cost optimization for Tumpel. By storin
 Every agent session downloads and installs its repository's dependencies from scratch. That costs minutes per session. Every session snapshot also stores the same dependencies again: snapshots average about 160 MB, and the dev bucket holds 157 GB.
 
 Prebuilds don't help today. They only build when a person starts one, so after each release a stored prebuild no longer matches the new image, and sessions fall back to a full install.
+
 
 ## Business requirements
 
@@ -183,16 +184,16 @@ The refusal never blocks the fix. They use the no-prebuild flag, which starts a 
 
 ### Refusals
 
-| When                              | Problem code                  |
-| --------------------------------- | ----------------------------- |
-| Onboarding a repository twice     | `PrebuildConfigurationExists` |
-| No config on the branch           | `DevcontainerMissing`         |
-| No cache key                      | `CacheKeyMissing`             |
-| A config a build refuses          | `PrebuildConfigInvalid`       |
-| A branch that does not exist      | `BranchNotFound`              |
-| Session start while Failing       | `PrebuildFailing`             |
-| Session start while Failed        | `PrebuildFailed`              |
-| Setting the status as a non-Owner | `OwnerRequired`               |
+| When | Problem code |
+|---|---|
+| Onboarding a repository twice | `PrebuildConfigurationExists` |
+| No config on the branch | `DevcontainerMissing` |
+| No cache key | `CacheKeyMissing` |
+| A config a build refuses | `PrebuildConfigInvalid` |
+| A branch that does not exist | `BranchNotFound` |
+| Session start while Failing | `PrebuildFailing` |
+| Session start while Failed | `PrebuildFailed` |
+| Setting the status as a non-Owner | `OwnerRequired` |
 
 Each refusal returns status 409, except `OwnerRequired`, which keeps its existing status. (NFR-2)
 
@@ -682,7 +683,7 @@ sequenceDiagram
 
 ### Appendix C: Changes to the merged contract (protocol#257)
 
-The merged contract changes in these places. Tumpel drops every prebuild repository, prebuild and layer stored under the merged contract.
+The merged contract changes in these places. Tumpel drops every prebuild repository, prebuild and layer stored under the merged contract. It deletes a layer only once no session needs it: no turn that boots from the layer is in flight, and every session that booted from it has its own snapshot. Until then the layer stays, so those sessions keep their work.
 
 1. `PrebuildRepository` becomes `PrebuildConfiguration`, and `/prebuild-repositories` becomes `/prebuild-configurations`. It adds `branch`, `status`, `automaticBuilds` and `rebuildOnBaseImageChange`. `primeOnPush` goes. The list query's `search` becomes an exact `repository` filter.
 2. `create` refuses a branch with no config, no cache key or a config a build refuses, and starts the first build. `update` accepts `branch`.
@@ -703,13 +704,13 @@ The merged contract changes in these places. Tumpel drops every prebuild reposit
 
 ### Appendix D: Alternatives and why they lost
 
-| Alternative                                              | Why not                                                                                       |
-| -------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| A configuration per branch                               | It splits the status across branches and makes discovery harder.                              |
+| Alternative | Why not |
+|---|---|
+| A configuration per branch | It splits the status across branches and makes discovery harder. |
 | A silent fallback to a bare box when the prebuild breaks | Tenet 1 asks for a loud failure. The two failed remit builds slowed sessions with no message. |
-| Saving a session's install as a prebuild                 | That install holds a persona's secrets and runs on an unmerged checkout.                      |
-| Retrying a failed key on every merge                     | A broken config then rebuilds on every merge.                                                 |
-| Unlimited retries of a failing build                     | A flaky build then runs forever.                                                              |
+| Saving a session's install as a prebuild | That install holds a persona's secrets and runs on an unmerged checkout. |
+| Retrying a failed key on every merge | A broken config then rebuilds on every merge. |
+| Unlimited retries of a failing build | A flaky build then runs forever. |
 
 ### Appendix E: Terms used in this RFC
 
@@ -726,3 +727,4 @@ The merged contract changes in these places. Tumpel drops every prebuild reposit
 - No-prebuild flag: a session start choice that skips the prebuild.
 - Failed key: the cache key of the last failed build.
 - Failure limit: the run of failed builds at which a configuration becomes Failed.
+
