@@ -7,12 +7,11 @@ import { Tenant } from "./tenant.ts";
 import type { Rows } from "./usage-meter.ts";
 
 export class SessionEditBaseline extends Tenant {
-  private readonly baselineRows: Rows[];
+  private readonly baselineRows: Rows[] = [];
 
   constructor(ctx: DurableObjectState, env: Env) {
-    const rows: Rows[] = [];
-    super(meteredState(ctx, rows), env);
-    this.baselineRows = rows;
+    super(ctx, env);
+    this.ctx = meteredState(this.ctx, this.baselineRows);
   }
 
   override async fetch(): Promise<Response> {
