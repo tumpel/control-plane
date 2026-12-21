@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { TenantApiProtocol as SecretOwnershipProtocol, TenantApiProtocol } from "@tumpel/schemas";
+import { TenantApiProtocol } from "@tumpel/schemas";
 import { newId } from "../src/id.ts";
 import {
   serveTenantRequest,
@@ -79,13 +79,13 @@ for (const operation of [
   "setSecretMember",
   "removeSecretMember",
 ]) {
-  for (const version of [TenantApiProtocol.Version, SecretOwnershipProtocol.Version - 1]) {
+  for (const version of [TenantApiProtocol.Oldest, TenantApiProtocol.Version - 1]) {
     test(`the tenant durable object refuses ${operation} at Tenant API version ${version}`, async () => {
       assert.deepEqual(await serve({ tenantApiVersion: version, operation, input: {} }), {
         response: {
           refusal: "TenantApiVersionUnsupported",
-          oldestTenantApiVersion: SecretOwnershipProtocol.Version,
-          tenantApiVersion: SecretOwnershipProtocol.Version,
+          oldestTenantApiVersion: TenantApiProtocol.Version,
+          tenantApiVersion: TenantApiProtocol.Version,
         },
         resets: 0,
       });
@@ -127,7 +127,7 @@ test("the Worker sends the ownership version and translates a stale receiver's r
     .then(() => assert.fail("a stale instance served the call"), tenantSkewed);
   assert.equal(handle.mock.callCount(), 1);
   assert.deepEqual(handle.mock.calls[0]?.arguments, [
-    { tenantApiVersion: SecretOwnershipProtocol.Version, operation: "createSecretSet", input },
+    { tenantApiVersion: TenantApiProtocol.Version, operation: "createSecretSet", input },
   ]);
   assert.equal(answered.status, 503);
   assert.equal(answered.headers.get("retry-after"), "30");

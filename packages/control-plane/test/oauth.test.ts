@@ -16,6 +16,7 @@ import {
 import { JSDOM, VirtualConsole } from "jsdom";
 import { createTestHarness, type TestHarness } from "wrangler";
 import type { z } from "zod";
+import { listItems } from "./listed.ts";
 import { TEST_SETTINGS } from "./timing.ts";
 
 const AUDIENCE = "tumpel-oauth";
@@ -382,7 +383,7 @@ test("an Access email with no tenant signs up on the dashboard's consent page an
   const whoami = WhoamiSchema.parse(await (await call("/v1/whoami", { headers: bearer })).json());
   assert.deepEqual([whoami.tenant.name, whoami.principal.email, whoami.principal.role], ["First run", email, "Owner"]);
 
-  const grants = OAuthGrantSchema.array().parse(await (await call("/v1/oauth-grants", { headers: bearer })).json());
+  const grants = listItems(OAuthGrantSchema).parse(await (await call("/v1/oauth-grants", { headers: bearer })).json());
   assert.deepEqual(
     grants.map((grant) => [grant.clientId, grant.redirectOrigin]),
     [[DASHBOARD_CLIENT, DASHBOARD]],
@@ -443,7 +444,7 @@ test("revoking one of the caller's OAuth grants over REST stops every token of t
   const laptop = await dashboardSignIn();
   const bearer = { authorization: `Bearer ${laptop.access_token}` };
   const grantIds = async (): Promise<string[]> =>
-    OAuthGrantSchema.array()
+    listItems(OAuthGrantSchema)
       .parse(await (await call("/v1/oauth-grants", { headers: bearer })).json())
       .map((grant) => grant.grantId);
   const earlier = await grantIds();

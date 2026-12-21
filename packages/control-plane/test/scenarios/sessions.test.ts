@@ -17,6 +17,7 @@ import {
   OAuthClientSchema,
   OAuthTokenSchema,
   PersonaSchema,
+  PersonaSummarySchema,
   PrebuildPageSchema,
   PrebuildPreviewSchema,
   PrebuildSchema,
@@ -37,6 +38,7 @@ import {
   TenantUsageSchema,
   TurnFailureSchema,
   TurnSchema,
+  TurnSummarySchema,
   WhoamiSchema,
 } from "@tumpel/schemas";
 import { z } from "zod";
@@ -53,6 +55,7 @@ import { newId } from "../../src/id.ts";
 import type { ReleaseManifest } from "../../src/releases.ts";
 import { steerSettings } from "../../src/steer.ts";
 import { PrepareOfferResultSchema } from "../../src/tenant-api.ts";
+import { listItems } from "../listed.ts";
 import { CLAUDE_CODE_AMD64_RELEASE } from "../release-fixture.ts";
 import { TEST_SETTINGS } from "../timing.ts";
 import { GITHUB_TOKEN_PREFIX, installApp, PREBUILT_HEAD, storeApp } from "./harness/github.ts";
@@ -366,7 +369,7 @@ const tenant = async (guestProtocolVersion?: number, channelProtocolVersion?: nu
   };
 
   const sessionStart = async (name = "Default") => {
-    const personas = await getJson("/v1/personas", PersonaSchema.array());
+    const personas = await getJson("/v1/personas", listItems(PersonaSummarySchema));
     return {
       repository: "https://github.com/acme/app.git",
       model: "claude-sonnet-5-5",
@@ -379,7 +382,7 @@ const tenant = async (guestProtocolVersion?: number, channelProtocolVersion?: nu
     assert.equal(created.status, 200);
     const { secretSetId } = SecretSetSchema.parse(await created.json());
     const persona = { name, harness: "ClaudeCode", secretSetId, connectorIds: [], files };
-    const personas = await getJson("/v1/personas", PersonaSchema.array());
+    const personas = await getJson("/v1/personas", listItems(PersonaSummarySchema));
     const existing = personas.find((candidate) => candidate.name === name);
     const written = await call(`/v1/personas${existing ? `/${existing.personaId}` : ""}`, {
       method: existing ? "PUT" : "POST",
@@ -410,7 +413,14 @@ const tenant = async (guestProtocolVersion?: number, channelProtocolVersion?: nu
       { kind: "Variable", name: "GITHUB_TOKEN", value: github },
       { kind: "Variable", name: "TUMPEL_SESSION_ID", value: "another-session" },
     ],
-    [{ source: "Inline", path: ".claude/settings.json", content: Buffer.from(SETTINGS_FILE).toString("base64") }],
+    [
+      {
+        source: "Inline",
+        mediaType: "text/plain",
+        path: ".claude/settings.json",
+        content: Buffer.from(SETTINGS_FILE).toString("base64"),
+      },
+    ],
   );
   const enrolled = await enrol();
   const hostId = enrolled.id;
@@ -592,7 +602,7 @@ suite("sessions", () => {
     assert.ok("hostId" in started.session);
     assert.equal(started.session.hostId, hostId);
     assert.equal(started.turn.state, "Offered");
-    const [usage] = await getJson("/v1/hosts/usage", ReportedHostUsageSchema.array());
+    const [usage] = await getJson("/v1/hosts/usage", listItems(ReportedHostUsageSchema));
     assert.deepEqual(
       {
         hostId: usage?.hostId,
@@ -677,7 +687,7 @@ suite("sessions", () => {
     const { turnId } = offer;
     const { sessionId } = started.session;
 
-    const handovers = await tool("tumpel_session_handovers", { sessionId }, CredentialHandoverSchema.array());
+    const handovers = await tool("tumpel_session_handovers", { sessionId }, listItems(CredentialHandoverSchema));
     assert.deepEqual(
       handovers.map(
         ({ sessionId: session, turnId: turn, hostId: host, boxId, variableNames, repositoryCredentialSource }) => ({
@@ -792,7 +802,7 @@ suite("sessions", () => {
 
     const [snapshot] = await until(
       "a stored snapshot",
-      () => tool("tumpel_snapshot_list", { sessionId }, SnapshotSchema.array()),
+      () => tool("tumpel_snapshot_list", { sessionId }, listItems(SnapshotSchema)),
       (snapshots) => snapshots.length === 1,
     );
     assert.deepEqual(
@@ -865,7 +875,7 @@ suite("sessions", () => {
       },
       PersonaSchema,
     );
-    const listed = await tool("tumpel_host_list", {}, HostSchema.array());
+    const listed = await tool("tumpel_host_list", {}, listItems(HostSchema));
     const listedHost = listed.find((entry) => entry.hostId === hostId);
     assert.ok(listedHost);
     const started = await tool(
@@ -890,7 +900,7 @@ suite("sessions", () => {
         secret: false,
       },
     );
-    const handovers = await tool("tumpel_session_handovers", { sessionId }, CredentialHandoverSchema.array());
+    const handovers = await tool("tumpel_session_handovers", { sessionId }, listItems(CredentialHandoverSchema));
     assert.deepEqual(
       handovers.map((handover) => handover.variableNames),
       [
@@ -1119,7 +1129,7 @@ suite("sessions", () => {
       (turn) => turn.lineCount === 3,
     );
     assert.equal(running.state, "Running");
-    const [listed] = await tool("tumpel_turn_list", { sessionId }, TurnSchema.array());
+    const [listed] = await tool("tumpel_turn_list", { sessionId }, listItems(TurnSummarySchema));
     assert.equal(listed?.lineCount, 3);
 
     const result = JSON.stringify({ type: "result", subtype: "success", is_error: false });
@@ -1225,7 +1235,7 @@ suite("sessions", () => {
     assert.ok(superseded.status.state === "Failed" && superseded.status.reason === "Superseded");
     assert.equal((await host.next("ClaudeSetupBoxDiscard")).claudeSetupId, second.claudeSetupId);
     assert.deepEqual(
-      (await getJson(`/v1/claude-setups?secretSetId=${otherSetId}`, ClaudeSetupSchema.array())).map(
+      (await getJson(`/v1/claude-setups?secretSetId=${otherSetId}`, listItems(ClaudeSetupSchema))).map(
         (setup) => setup.claudeSetupId,
       ),
       [third.claudeSetupId],
@@ -1422,7 +1432,7 @@ suite("sessions", () => {
 
   test("the harness list offers a Gemini API key and a Gemini start matches a variable by name", async () => {
     const { bearer, host, tenantId, tool } = await tenant();
-    const catalog = await tool("tumpel_harness_list", {}, HarnessCatalogEntrySchema.array());
+    const catalog = await tool("tumpel_harness_list", {}, listItems(HarnessCatalogEntrySchema));
     const gemini = catalog.find((entry) => entry.harness === "Gemini");
     assert.deepEqual(
       gemini?.credentials.find((credential) => credential.kind === "ApiKey"),
@@ -1694,7 +1704,7 @@ suite("sessions", () => {
 
   test("Antigravity uses a Gemini API key and keeps its turns off a host whose guest is older", async () => {
     const { bearer, enrol, host, hostState, sessionStart, tenantId, tool } = await tenant(17);
-    const catalog = await tool("tumpel_harness_list", {}, HarnessCatalogEntrySchema.array());
+    const catalog = await tool("tumpel_harness_list", {}, listItems(HarnessCatalogEntrySchema));
     const antigravity = catalog.find((entry) => entry.harness === "Antigravity");
     const apiKey = antigravity?.credentials.find((credential) => credential.kind === "ApiKey");
     assert.equal(apiKey?.variable, "GEMINI_API_KEY");
@@ -1838,7 +1848,7 @@ suite("sessions", () => {
     });
     const failed = await until("the setup reading Failed", status, (setup) => setup.status.state === "Failed");
     assert.ok(failed.status.state === "Failed" && failed.status.reason === "SetupTimedOut");
-    assert.deepEqual(await getJson(`/v1/claude-setups?secretSetId=${secretSetId}`, ClaudeSetupSchema.array()), []);
+    assert.deepEqual(await getJson(`/v1/claude-setups?secretSetId=${secretSetId}`, listItems(ClaudeSetupSchema)), []);
   });
 
   test("a Minting setup whose box says nothing lists as the one to resume, and listed or read past the host deadline fails SetupTimedOut and discards its box even when its alarm never fired", async () => {
@@ -1860,7 +1870,7 @@ suite("sessions", () => {
     const coded = await postJson(`/v1/claude-setups/${claudeSetupId}/code`, { code: "silent-code" }, bearer);
     assert.equal(coded.status, 200, await coded.clone().text());
     await host.next("ClaudeSetupBoxCode");
-    const listed = () => getJson(`/v1/claude-setups?secretSetId=${secretSetId}`, ClaudeSetupSchema.array());
+    const listed = () => getJson(`/v1/claude-setups?secretSetId=${secretSetId}`, listItems(ClaudeSetupSchema));
     assert.deepEqual(
       (await listed()).map((setup) => [setup.claudeSetupId, setup.status.state]),
       [[claudeSetupId, "Minting"]],
@@ -1971,7 +1981,7 @@ suite("sessions", () => {
     assert.equal((await tool("tumpel_session_archive", { sessionId }, SessionSchema)).state, "Archived");
     await world.tick(0);
     assert.equal(await store.text(request.storageKey), null);
-    assert.deepEqual(await tool("tumpel_snapshot_list", { sessionId }, SnapshotSchema.array()), []);
+    assert.deepEqual(await tool("tumpel_snapshot_list", { sessionId }, listItems(SnapshotSchema)), []);
     assert.deepEqual(await readAll(sessionId, turnId, 10), [
       { lineSeq: 1, text: '{"type":"result","subtype":"success","is_error":false}' },
     ]);
@@ -1997,7 +2007,7 @@ suite("sessions", () => {
     await snapshotDone(host, warm, 14);
     await until(
       "a stored snapshot",
-      () => tool("tumpel_snapshot_list", { sessionId }, SnapshotSchema.array()),
+      () => tool("tumpel_snapshot_list", { sessionId }, listItems(SnapshotSchema)),
       (snapshots) => snapshots.length === 1,
     );
 
@@ -2020,7 +2030,7 @@ suite("sessions", () => {
     assert.deepEqual(await host.next("BoxDiscard"), { type: "BoxDiscard", sessionId, boxId: offer.boxId });
     await world.tick(0);
     assert.equal(await store.text(warm.storageKey), null);
-    assert.deepEqual(await tool("tumpel_snapshot_list", { sessionId }, SnapshotSchema.array()), []);
+    assert.deepEqual(await tool("tumpel_snapshot_list", { sessionId }, listItems(SnapshotSchema)), []);
   });
 
   test("a turn of 201 lines, 5 telemetry batches and a snapshot stays within its row budget on the tenant and the host", async () => {
@@ -2180,7 +2190,14 @@ suite("sessions", () => {
       "/goal fix the flaky test\n\nDone when: npm test passes three times in a row. Or stop after 20 turns.",
     );
     assert.deepEqual(
-      (await getJson(`/v1/sessions/${sessionId}/turns`, TurnSchema.array())).map((turn) => [turn.prompt, turn.goal]),
+      await Promise.all(
+        (await getJson(`/v1/sessions/${sessionId}/turns?order=CreatedAscending`, listItems(TurnSummarySchema))).map(
+          async ({ turnId }) => {
+            const turn = await getJson(`/v1/turns/${turnId}`, TurnSchema);
+            return [turn.prompt, turn.goal];
+          },
+        ),
+      ),
       [
         ["set up the repository", undefined],
         ["fix the flaky test", "npm test passes three times in a row"],
@@ -2713,7 +2730,9 @@ suite("sessions", () => {
     assert.equal(read.reason, "HarnessExitedWithoutResult");
     assert.match(read.detail, /exited without printing a successful result/);
     assert.deepEqual(await tool("tumpel_turn_get", { turnId: offer.turnId }, TurnSchema), read);
-    assert.deepEqual(await getJson(`/v1/sessions/${session.sessionId}/turns`, TurnSchema.array()), [read]);
+    assert.deepEqual(await getJson(`/v1/sessions/${session.sessionId}/turns`, listItems(TurnSummarySchema)), [
+      TurnSummarySchema.parse(read),
+    ]);
     assert.deepEqual((await getJson(`/v1/sessions/${session.sessionId}`, SessionSchema)).lastTurn, read);
   });
 
@@ -2942,7 +2961,7 @@ suite("sessions", () => {
     const sides = [await connect(first.id, first.key, 32), await connect(second.id, second.key, 32)];
     await until(
       "both equal hosts reading Online",
-      () => getJson("/v1/hosts", HostSchema.array()),
+      () => getJson("/v1/hosts", listItems(HostSchema)),
       (hosts) => [first.id, second.id].every((id) => hosts.find((listed) => listed.hostId === id)?.state === "Online"),
     );
     const start = await sessionStart();
@@ -3051,7 +3070,7 @@ suite("sessions", () => {
 
   test("a persona's box disk reads back, a host without disk room refuses its session by name without a row or an event, and every offer carries it", async () => {
     const { tenantId, bearer, host, getJson } = await tenant();
-    const [persona] = await getJson("/v1/personas", PersonaSchema.array());
+    const [persona] = await getJson("/v1/personas", listItems(PersonaSummarySchema));
     assert.ok(persona);
     host.report({ diskBudgetMib: 200_000 });
     await world.settle();
@@ -3100,7 +3119,7 @@ suite("sessions", () => {
 
   test("a persona created without box memory reads 2048 MiB, takes 512 MiB, and is refused 511 MiB by name", async () => {
     const { bearer, host, getJson, sessionStart } = await tenant();
-    const [persona] = await getJson("/v1/personas", PersonaSchema.array());
+    const [persona] = await getJson("/v1/personas", listItems(PersonaSummarySchema));
     assert.ok(persona);
     assert.equal(persona.boxMemoryMib, 2048);
     const sized = (boxMemoryMib: number) =>
@@ -3242,7 +3261,7 @@ suite("sessions", () => {
     first.report({ ...USAGE, memoryHeldMib: 1024 });
     await until(
       "the first heartbeat of the first connection",
-      () => getJson("/v1/hosts/usage", ReportedHostUsageSchema.array()),
+      () => getJson("/v1/hosts/usage", listItems(ReportedHostUsageSchema)),
       (usages) => usages.find((usage) => usage.hostId === drift.id)?.memoryHeldMib === 1024,
     );
     const snapshotted = async (sessionId: string) => {
@@ -3253,7 +3272,7 @@ suite("sessions", () => {
         `session ${sessionId} reading Idle with snapshot ${request.snapshotId}`,
         async () => ({
           session: await getJson(`/v1/sessions/${sessionId}`, SessionSchema),
-          snapshots: await tool("tumpel_snapshot_list", { sessionId }, SnapshotSchema.array()),
+          snapshots: await tool("tumpel_snapshot_list", { sessionId }, listItems(SnapshotSchema)),
         }),
         ({ session, snapshots }) =>
           session.state === "Idle" && snapshots.some((snapshot) => snapshot.snapshotId === request.snapshotId),
@@ -3475,7 +3494,7 @@ test("a prebuild runs as a turn on a free host, its snapshot is its layer, and t
   await snapshotDone(host, own, 14);
   await until(
     "the consumer's own snapshot stored",
-    () => getJson(`/v1/sessions/${consumer.sessionId}/snapshots`, SnapshotSchema.array()),
+    () => getJson(`/v1/sessions/${consumer.sessionId}/snapshots`, listItems(SnapshotSchema)),
     (snapshots) => snapshots.length === 1,
   );
   host.send({ type: "BoxGone", sessionId: consumer.sessionId, boxId: consumer.boxId });
@@ -3713,7 +3732,7 @@ test("a preview reads a supplied config's commands in run order, refuses a repos
 test("templates list with their versions, an unknown one lists the valid ids, and a pull request on an owner without an installation names Connect GitHub", async () => {
   const { getJson, bearer } = await tenant();
   await storePrebuiltApp();
-  const templates = await getJson("/v1/prebuild-templates", PrebuildTemplateSchema.array());
+  const templates = await getJson("/v1/prebuild-templates", listItems(PrebuildTemplateSchema));
   assert.deepEqual(
     templates.map((template) => template.prebuildTemplateId),
     ["npm", "python", "rust"],

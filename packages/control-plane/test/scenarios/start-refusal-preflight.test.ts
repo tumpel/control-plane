@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PersonaSchema, PrepareOfferResultSchema, ProblemSchema, StartRefusedEventSchema } from "@tumpel/schemas";
+import {
+  PersonaSummarySchema,
+  PrepareOfferResultSchema,
+  ProblemSchema,
+  StartRefusedEventSchema,
+} from "@tumpel/schemas";
 import { z } from "zod";
+import { listItems } from "../listed.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 
 test("person preflight records catalog refusals from the two start routes", async (t) => {
@@ -10,7 +16,7 @@ test("person preflight records catalog refusals from the two start routes", asyn
   await world.holdsAgentCredentials();
   const personas = await world.fetch(world.owner, "GET", "/v1/personas");
   assert.equal(personas.status, 200);
-  const [persona] = PersonaSchema.array().parse(await personas.json());
+  const [persona] = listItems(PersonaSummarySchema).parse(await personas.json());
   assert.ok(persona);
   const sql = world.tenantStorage(TENANT_ID).sql;
   const count = (): number => Number(sql.exec("SELECT COUNT(*) AS count FROM events").one().count);

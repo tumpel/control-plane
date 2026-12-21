@@ -33,12 +33,13 @@ export interface PrebuildCommit {
   logUrl: string;
 }
 
-const { prebuildFailures, prebuildLayers, prebuildSessions, prebuilds } = tenantSchema;
+const { prebuildFailures, prebuildLayers, prebuildSessions, prebuilds, sessions } = tenantSchema;
 
 type PrebuildRow = {
   prebuild: typeof prebuilds.$inferSelect;
   layer: { digest: string; sizeBytes: number; finishedAt: string } | null;
   failure: { phase: string; finishedAt: string } | null;
+  principalId: string;
 };
 
 const statusOf = ({ prebuild, layer, failure }: PrebuildRow): unknown => {
@@ -66,6 +67,7 @@ const toPrebuild = (tenantId: string, row: PrebuildRow): Prebuild =>
     guestImageDigest: row.prebuild.guestImageDigest,
     configSource: row.prebuild.configSource,
     status: statusOf(row),
+    startedBy: { kind: "Person", principalId: row.principalId },
     startedAt: row.prebuild.startedAt,
     logUrl: row.prebuild.logUrl,
     createdAt: row.prebuild.createdAt,
@@ -82,10 +84,13 @@ const selectPrebuilds = (db: DurableDb<typeof tenantSchema>) =>
         finishedAt: prebuildLayers.finishedAt,
       },
       failure: { phase: prebuildFailures.phase, finishedAt: prebuildFailures.finishedAt },
+      principalId: sessions.principalId,
     })
     .from(prebuilds)
     .leftJoin(prebuildLayers, eq(prebuildLayers.prebuildId, prebuilds.prebuildId))
-    .leftJoin(prebuildFailures, eq(prebuildFailures.prebuildId, prebuilds.prebuildId));
+    .leftJoin(prebuildFailures, eq(prebuildFailures.prebuildId, prebuilds.prebuildId))
+    .innerJoin(prebuildSessions, eq(prebuildSessions.prebuildId, prebuilds.prebuildId))
+    .innerJoin(sessions, eq(sessions.sessionId, prebuildSessions.sessionId));
 
 const newer = alias(prebuilds, "newer");
 

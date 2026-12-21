@@ -4,11 +4,12 @@ import { type TestContext, test } from "node:test";
 import {
   EventPageSchema,
   MetricSeriesSetSchema,
-  PersonaSchema,
+  PersonaSummarySchema,
   ProblemSchema,
   StartedSessionFromIssueSchema,
 } from "@tumpel/schemas";
 import { newId } from "../../src/id.ts";
+import { listItems } from "../listed.ts";
 import { ANALYTICS_VARS, answersAnalytics } from "./harness/analytics.ts";
 import { INSTALLATION_ID, installApp } from "./harness/github.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
@@ -74,7 +75,9 @@ const opened = async (t: TestContext) => {
   t.after(() => world.close());
   await installApp(world.db, TENANT_ID, "acme");
   await world.hostOnline("host-1");
-  const [persona] = PersonaSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/personas")).json());
+  const [persona] = listItems(PersonaSummarySchema).parse(
+    await (await world.fetch(world.owner, "GET", "/v1/personas")).json(),
+  );
   assert.ok(persona);
   const tail = EventPageSchema.parse(await (await world.fetch(world.owner, "GET", "/v1/events")).json());
   const mergedPoints = () => world.dataPoints.filter(({ blobs }) => blobs?.[0] === "change.merged");

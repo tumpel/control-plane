@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { SteerSchema } from "@tumpel/schemas";
+import { listItems } from "../listed.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 
 test("a turn can take a steer and complete within main's write counts", async (t) => {
@@ -36,7 +37,7 @@ test("a turn can take a steer and complete within main's write counts", async (t
   assert.deepEqual(taken, { taken: { kind: "Taken", prompts: [prompt] } });
   const listed = await world.fetch(world.owner, "GET", path);
   assert.equal(listed.status, 200, await listed.clone().text());
-  assert.deepEqual(SteerSchema.array().parse(await listed.json()), [{ ...steer, state: "Delivered" }]);
+  assert.deepEqual(listItems(SteerSchema).parse(await listed.json()), [{ ...steer, state: "Delivered" }]);
 
   await measure("complete", () => host.finishes(offer));
   assert.equal((await world.turn(offer.turnId)).state, "Completed");

@@ -16,7 +16,12 @@ const withFailingPersonaFile = async (world: World): Promise<string> => {
     `/v1/personas/${persona.personaId}/file-patches`,
     JSON.stringify({
       kind: "Put",
-      file: { source: "Inline", path: ".claude/CLAUDE.md", content: Buffer.from("Review.\n").toString("base64") },
+      file: {
+        source: "Inline",
+        mediaType: "text/plain",
+        path: ".claude/CLAUDE.md",
+        content: Buffer.from("Review.\n").toString("base64"),
+      },
     }),
   );
   assert.equal(patched.status, 200, await patched.text());
@@ -24,12 +29,12 @@ const withFailingPersonaFile = async (world: World): Promise<string> => {
   return persona.personaId;
 };
 
-test("a persona list whose file get fails answers 503 StorageFailed with CORS", async (t) => {
+test("a persona read whose file get fails answers 503 StorageFailed with CORS", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  await withFailingPersonaFile(world);
+  const personaId = await withFailingPersonaFile(world);
 
-  const response = await world.request("/v1/personas", {
+  const response = await world.request(`/v1/personas/${personaId}`, {
     headers: { authorization: `Bearer ${world.owner.token}`, origin: DASHBOARD },
   });
 

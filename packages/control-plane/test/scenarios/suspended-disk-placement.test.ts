@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PersonaSchema, StartedSessionSchema } from "@tumpel/schemas";
+import { PersonaSchema, PersonaSummarySchema, StartedSessionSchema } from "@tumpel/schemas";
+import { listItems } from "../listed.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { World } from "./harness/world.ts";
 
@@ -20,7 +21,7 @@ test("a host's suspended disks queue a default 131072 MiB start one MiB over bud
   );
   assert.equal(patched.status, 200, await patched.clone().text());
   const listed = await world.fetch(world.owner, "GET", "/v1/personas");
-  const [seeded] = PersonaSchema.array().parse(await listed.json());
+  const [seeded] = listItems(PersonaSummarySchema).parse(await listed.json());
   assert.ok(seeded);
   const created = await world.fetch(
     world.owner,

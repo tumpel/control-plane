@@ -1168,6 +1168,28 @@ export const generate = async ({ profile, now, tenantId, principalId, secretsKek
     };
   });
   t.insert(tenantSchema.prebuilds).values(prebuilds).run();
+  const builder = cycle(hosts, 0);
+  const prebuildStarts = prebuilds.map((prebuild) => ({
+    sessionId: `${prebuild.prebuildId}-build`,
+    principalId,
+    hostId: builder.hostId,
+    boxId: `${prebuild.prebuildId}-box`,
+    personaId: prebuild.personaId,
+    repository: prebuild.repository,
+    harness: "ClaudeCode",
+    harnessVersion: CLAUDE_CODE_VERSION,
+    model: "claude-sonnet-5-5",
+    state: "Archived",
+    lastLineSeq: 0,
+    endpoint: "https://api.scenario.test",
+    createdAt: prebuild.createdAt,
+    updatedAt: prebuild.updatedAt,
+  }));
+  for (const chunk of chunked(prebuildStarts)) t.insert(tenantSchema.sessions).values(chunk).run();
+  for (const chunk of chunked(prebuilds))
+    t.insert(tenantSchema.prebuildSessions)
+      .values(chunk.map(({ prebuildId, createdAt }) => ({ prebuildId, sessionId: `${prebuildId}-build`, createdAt })))
+      .run();
   const done = prebuilds.filter((prebuild) => prebuild.state === "Done");
   if (done.length > 0)
     t.insert(tenantSchema.prebuildLayers)
@@ -1752,6 +1774,13 @@ const eventOf = (type: string, at: number, pick: EventPick): NewTenantEvent => {
         prebuildId: prebuild.prebuildId,
         repository: prebuild.repository,
         phase: cycle(PrebuildFailurePhaseSchema.options, at),
+      };
+    case "PrebuildStartRefused":
+      return {
+        event: type,
+        repository: prebuild.repository,
+        startedBy: { kind: "BaseImageRelease", releaseVersion: "v1.0.0", supersededPrebuildId: prebuild.prebuildId },
+        refusal: { code: "NotFound", detail: "the repository is gone" },
       };
     case "SubscriptionPaused":
       return {

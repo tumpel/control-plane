@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ConnectorAuthorizationSchema, ConnectorSchema, PersonaSchema, StartedSessionSchema } from "@tumpel/schemas";
+import {
+  ConnectorAuthorizationSchema,
+  ConnectorSchema,
+  PersonaSummarySchema,
+  StartedSessionSchema,
+} from "@tumpel/schemas";
 import { z } from "zod";
 import { CALLBACK_PATH } from "../../src/connector-oauth.ts";
+import { listItems } from "../listed.ts";
 import { ConnectorProvider } from "./harness/connector-provider.ts";
 import { World } from "./harness/world.ts";
 
@@ -55,7 +61,7 @@ test("connector authorize, token refresh, disconnect and delete write main's ten
   assert.equal((await read(drive.connectorId)).status.state, "Connected");
 
   const listed = await owner("GET", "/v1/personas");
-  const [persona] = PersonaSchema.array().parse(await listed.json());
+  const [persona] = listItems(PersonaSummarySchema).parse(await listed.json());
   assert.ok(persona);
   const attached = await owner("PATCH", `/v1/personas/${persona.personaId}`, { connectorIds: [drive.connectorId] });
   assert.equal(attached.status, 200, await attached.clone().text());

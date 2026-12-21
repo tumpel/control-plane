@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BoxDiskLimit, BoxMemoryLimit, PersonaSchema, TriggerSchema } from "@tumpel/schemas";
+import { BoxDiskLimit, BoxMemoryLimit, PersonaSummarySchema, TriggerSchema } from "@tumpel/schemas";
 import { z } from "zod";
+import { listItems } from "../listed.ts";
 import { failsSnapshot, SnapshotRequestSchema } from "./harness/snapshots.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
@@ -168,7 +169,9 @@ test("a stop with cancelTurn of a triggered start that waits for an eviction sto
   await failsSnapshot(host, SnapshotRequestSchema.parse(host.take("SnapshotRequest")).snapshotId);
   host.report({ memoryHeldMib: BoxMemoryLimit.DefaultMib, diskHeldMib: BoxDiskLimit.DefaultMib });
   await world.settle();
-  const [persona] = PersonaSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/personas")).json());
+  const [persona] = listItems(PersonaSummarySchema).parse(
+    await (await world.fetch(world.owner, "GET", "/v1/personas")).json(),
+  );
   assert.ok(persona);
   const created = await world.fetch(
     world.owner,

@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { DeleteSessionResultSchema, PushSubscriptionSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { EVENT_RETENTION_MS } from "../../src/tenant-events.ts";
+import { listItems } from "../listed.ts";
 import { PushService } from "./harness/push.ts";
 import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
 
@@ -142,7 +143,7 @@ test("a gone endpoint records later decisions without sending until it is regist
   assert.deepEqual(world.tenantSql().exec("SELECT event_id FROM push_event_deliveries").toArray(), []);
   const response = await world.fetch(world.owner, "GET", "/v1/push-subscriptions");
   assert.equal(response.status, 200);
-  const [failed] = z.array(PushSubscriptionSchema).parse(await response.json());
+  const [failed] = listItems(PushSubscriptionSchema).parse(await response.json());
   assert.ok(failed);
   assert.equal(failed.endpoint, device.endpoint);
   const failure = world

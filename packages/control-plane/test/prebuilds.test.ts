@@ -9,7 +9,7 @@ import {
   DeviceAuthorizationSchema,
   DeviceTokenSchema,
   OpenRouterAuthorizationSchema,
-  PersonaSchema,
+  PersonaSummarySchema,
   PrebuildPageSchema,
   ProblemSchema,
   SecretSetSchema,
@@ -17,6 +17,7 @@ import {
 } from "@tumpel/schemas";
 import { createTestHarness, type TestHarness } from "wrangler";
 import type { z } from "zod";
+import { listItems } from "./listed.ts";
 import { CLAUDE_CODE_AMD64_RELEASE } from "./release-fixture.ts";
 import { pollInterval, TEST_SETTINGS } from "./timing.ts";
 
@@ -143,7 +144,7 @@ after(async () => {
 });
 
 test("a prebuild start refuses before it stores anything: an unreadable repository, a foreign repository, an unknown persona", async () => {
-  const [persona] = await rest(PersonaSchema.array(), "GET", "/v1/personas");
+  const [persona] = await rest(listItems(PersonaSummarySchema), "GET", "/v1/personas");
   assert.ok(persona);
   const start = { repository: REPOSITORY, personaId: persona.personaId, rebuild: false };
   const unreadable = await refused("POST", "/v1/prebuilds", start, 409);
@@ -167,7 +168,7 @@ test("a prebuild start refuses before it stores anything: an unreadable reposito
   assert.equal((await refused("GET", "/v1/prebuilds/missing/failure", undefined, 404)).code, "NotFound");
 });
 
-const ConnectionRows = ConnectionSummarySchema.array();
+const ConnectionRows = listItems(ConnectionSummarySchema);
 
 test("the connection list holds one row per connection kind", async () => {
   assert.deepEqual(await rest(ConnectionRows, "GET", "/v1/connections"), [

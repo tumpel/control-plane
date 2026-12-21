@@ -3,7 +3,7 @@ import { test } from "node:test";
 import {
   CloseCode,
   HostSchema,
-  PersonaSchema,
+  PersonaSummarySchema,
   ProblemSchema,
   ReportedHostUsageSchema,
   SessionSchema,
@@ -13,6 +13,7 @@ import { z } from "zod";
 import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
 import { RELEASE_CACHE_MS } from "../../src/releases.ts";
 import { transcriptPrefix } from "../../src/transcript.ts";
+import { listItems } from "../listed.ts";
 import { openSocket } from "./harness/server.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 
@@ -38,8 +39,7 @@ const listed = async (world: World, path: string, hostId: string): Promise<strin
   const response = await world.fetch(world.owner, "GET", path);
   assert.equal(response.status, 200, await response.clone().text());
   const schema = path === "/v1/hosts" ? HostSchema : ReportedHostUsageSchema;
-  return schema
-    .array()
+  return listItems(schema)
     .parse(await response.json())
     .map((row) => row.hostId)
     .filter((id) => id === hostId);
@@ -175,7 +175,7 @@ test("a held turn behind an unanswered snapshot on a removed host fails HostRevo
   const offer = host.takeOffer();
   await host.claims(offer);
   const listed = await world.fetch(world.owner, "GET", "/v1/personas");
-  const [persona] = PersonaSchema.array().parse(await listed.json());
+  const [persona] = listItems(PersonaSummarySchema).parse(await listed.json());
   assert.ok(persona);
   const started = await world.fetch(
     world.owner,

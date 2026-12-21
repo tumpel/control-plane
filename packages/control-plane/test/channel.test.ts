@@ -581,6 +581,40 @@ test("a live frame newer than the connection's protocol version closes the conne
   );
 });
 
+test("a connection left open on protocol 55 is closed as an unsupported version on its next frame", async () => {
+  const channel = setup();
+  const link = channel.connect();
+  link.connection = { phase: "Open", protocolVersion: 55, cursor: 0, replayedThrough: 0 };
+  await link.deliver(frame(1, 0, snapshotDone("snap-1")));
+  assert.deepEqual(link.closed, {
+    code: CloseCode.UnsupportedVersion,
+    reason: `this connection speaks protocol version 55; this control plane speaks ${CHANNEL_PROTOCOL_OLDEST} to ${CHANNEL_PROTOCOL_NEWEST}, reconnect`,
+  });
+  assert.equal(link.connection.phase, "Closed");
+  assert.deepEqual(
+    link.events.filter((event) => event.kind === "Message"),
+    [],
+  );
+});
+
+test("a connection left open on protocol 55 is closed on an oversized frame, not refused", async () => {
+  const link = setup().connect();
+  link.connection = { phase: "Open", protocolVersion: 55, cursor: 0, replayedThrough: 0 };
+  const line: HostMessage = {
+    type: "TurnLines",
+    turnId: "turn-1",
+    firstLineSeq: 1,
+    lines: ["x".repeat(control.MAX_HOST_FRAME_BYTES)],
+  };
+  await link.deliver(frame(1, 0, line));
+  assert.equal(link.closed?.code, CloseCode.UnsupportedVersion);
+  assert.equal(link.connection.phase, "Closed");
+  assert.deepEqual(
+    link.sent.filter((envelope) => envelope.type === "FrameRefused"),
+    [],
+  );
+});
+
 test("a turn that ended while its offer was unacked is resent as TurnWithdrawn, with no key", async () => {
   const channel = setup();
   const first = channel.connect();

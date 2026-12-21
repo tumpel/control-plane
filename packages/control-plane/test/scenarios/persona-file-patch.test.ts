@@ -36,7 +36,14 @@ const ultra = async (world: World) => {
       boxDiskMib: 65536,
       boxRetention: "Warm",
       tumpelMcp: true,
-      files: [{ source: "Inline", path: ".claude/settings.json", content: Buffer.from("{}").toString("base64") }],
+      files: [
+        {
+          source: "Inline",
+          mediaType: "text/plain",
+          path: ".claude/settings.json",
+          content: Buffer.from("{}").toString("base64"),
+        },
+      ],
     }),
   );
   assert.equal(created.status, 200);
@@ -88,7 +95,7 @@ const stored = (sent: Sent) => {
 
 const put = (path: string, text: string) => ({
   kind: "Put",
-  file: { source: "Inline", path, content: Buffer.from(text).toString("base64") },
+  file: { source: "Inline", mediaType: "text/plain", path, content: Buffer.from(text).toString("base64") },
 });
 
 test("a file Put and Remove over REST and MCP keep every other persona field and file", async (t) => {
@@ -104,6 +111,7 @@ test("a file Put and Remove over REST and MCP keep every other persona field and
       files: [
         {
           source: "Inline",
+          mediaType: "text/plain",
           path: ".claude/CLAUDE.md",
           content: bytes.toString("base64"),
           digest: createHash("sha256").update(bytes).digest("hex"),

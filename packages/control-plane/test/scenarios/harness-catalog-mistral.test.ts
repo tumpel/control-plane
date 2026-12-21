@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { HarnessCatalogEntrySchema } from "@tumpel/schemas";
+import { listItems } from "../listed.ts";
 import { World } from "./harness/world.ts";
 
 test("the harness list carries Mistral Vibe 3.2.0 on a Mistral API key and the amd64 wheel", async (t) => {
@@ -9,7 +10,7 @@ test("the harness list carries Mistral Vibe 3.2.0 on a Mistral API key and the a
 
   const listed = await world.fetch(world.owner, "GET", "/v1/harnesses");
   assert.equal(listed.status, 200);
-  const entries = HarnessCatalogEntrySchema.array().parse(await listed.json());
+  const entries = listItems(HarnessCatalogEntrySchema).parse(await listed.json());
 
   assert.deepEqual(
     entries.find((entry) => entry.harness === "MistralAgent"),

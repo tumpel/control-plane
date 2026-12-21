@@ -486,6 +486,13 @@ export const receive = async (
   if (connection.phase === "Welcoming") {
     return close(context.port, CloseCode.ProtocolError, "the host sent a message before the control plane's Welcome");
   }
+  if (connection.phase === "Open" && connection.protocolVersion < CHANNEL_PROTOCOL_OLDEST) {
+    return close(
+      context.port,
+      CloseCode.UnsupportedVersion,
+      `this connection speaks protocol version ${connection.protocolVersion}; this control plane speaks ${CHANNEL_PROTOCOL_OLDEST} to ${CHANNEL_PROTOCOL_NEWEST}, reconnect`,
+    );
+  }
   const bytes = new TextEncoder().encode(text).byteLength;
   if (bytes > MAX_HOST_FRAME_BYTES) {
     const reason = `a host frame of ${bytes} bytes is over the ${MAX_HOST_FRAME_BYTES}-byte bound the control plane stores; split the message or shorten its text`;

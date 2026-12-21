@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BoxMemoryLimit, CloseCode, HostFrameSchema, SnapshotSchema } from "@tumpel/schemas";
 import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
+import { listItems } from "../listed.ts";
 import { flight } from "./harness/runtime.ts";
 import { failsSnapshot } from "./harness/snapshots.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
@@ -320,7 +321,7 @@ test("an Off box stops after its host reconnects with SnapshotDone unacked", asy
   assert.deepEqual(back.unackedSeqs(), []);
   assert.equal((await world.turn(offer.turnId)).state, "Completed");
   const snapshots = await world.fetch(world.owner, "GET", `/v1/sessions/${session.sessionId}/snapshots`);
-  assert.equal(SnapshotSchema.array().parse(await snapshots.json()).length, 1);
+  assert.equal(listItems(SnapshotSchema).parse(await snapshots.json()).length, 1);
   await back.says({ type: "BoxGone", sessionId: session.sessionId, boxId: teardown.boxId });
   assert.equal((await world.session(session.sessionId)).state, "Stopped");
   const next = await world.startSession({ prompt: "use the released capacity", tags: [] });
@@ -356,7 +357,7 @@ test("Welcome reissues a received but unanswered Auto snapshot with its original
   await back.answersSnapshot(session.sessionId);
   const snapshots = await world.fetch(world.owner, "GET", `/v1/sessions/${session.sessionId}/snapshots`);
   assert.deepEqual(
-    SnapshotSchema.array()
+    listItems(SnapshotSchema)
       .parse(await snapshots.json())
       .map(({ snapshotId }) => snapshotId),
     [snapshot.snapshotId],
