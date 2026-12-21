@@ -17,7 +17,7 @@ import type { Caller } from "./identity.ts";
 import type { Env } from "./index.ts";
 import { listQuery, pagedQuery } from "./paging.ts";
 import { settingsOf } from "./settings.ts";
-import { askSystemOne } from "./system-one.ts";
+import { askSystemOne, systemOneBaseOf } from "./system-one.ts";
 import { tenantApi } from "./tenant-api.ts";
 import type { ArbiterWritten } from "./tenant-arbiters.ts";
 
@@ -176,7 +176,15 @@ const rule = async (request: Request, env: Env, caller: Caller, arbiterId: strin
   const started = Date.now();
   const answered = await askSystemOne(
     (url, init) => fetch(url, init),
-    { provider: arbiter.provider, model: arbiter.model, key: found.key, question, state, choices },
+    {
+      base: systemOneBaseOf(env)[arbiter.provider],
+      provider: arbiter.provider,
+      model: arbiter.model,
+      key: found.key,
+      question,
+      state,
+      choices,
+    },
     settingsOf(env).arbiterCallSeconds,
   );
   const now = Date.now();
