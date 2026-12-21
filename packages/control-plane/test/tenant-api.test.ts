@@ -9,6 +9,7 @@ import {
   type TenantInput,
   type TenantRequest,
   type TenantResponse,
+  REPLACED_WORKER_TENANT_API_VERSION,
   tenantApi,
   tenantSkewed,
 } from "../src/tenant-api.ts";
@@ -81,12 +82,12 @@ for (const operation of [
   "hostMessage",
   "prepareOffer",
 ]) {
-  for (const version of [TenantApiProtocol.Oldest, TenantApiProtocol.Version - 2]) {
+  for (const version of [TenantApiProtocol.Oldest, REPLACED_WORKER_TENANT_API_VERSION - 1]) {
     test(`the tenant durable object refuses ${operation} at Tenant API version ${version}`, async () => {
       assert.deepEqual(await serve({ tenantApiVersion: version, operation, input: {} }), {
         response: {
           refusal: "TenantApiVersionUnsupported",
-          oldestTenantApiVersion: TenantApiProtocol.Version - 1,
+          oldestTenantApiVersion: REPLACED_WORKER_TENANT_API_VERSION,
           tenantApiVersion: TenantApiProtocol.Version,
         },
         resets: 0,
@@ -94,12 +95,37 @@ for (const operation of [
     });
   }
 
-  test(`the tenant durable object still takes ${operation} from a Worker one Tenant API version behind during a deploy`, async () => {
-    const { response, resets } = await serve({ tenantApiVersion: TenantApiProtocol.Version - 1, operation, input: {} });
+  test(`the tenant durable object still takes ${operation} from the replaced Worker during a deploy`, async () => {
+    const { response, resets } = await serve({
+      tenantApiVersion: REPLACED_WORKER_TENANT_API_VERSION,
+      operation,
+      input: {},
+    });
     assert.equal("refusal" in response && response.refusal, "TenantRequestInvalid");
     assert.equal(resets, 0);
   });
 }
+
+test("the tenant durable object serves a real host frame from the replaced Worker", async () => {
+  const frames: TenantInput<"hostMessage">[] = [];
+  const message = { type: "BoxGone", sessionId: "s1", boxId: "b1" } as const;
+  const response = await serveTenantRequest(
+    {
+      tenantApiVersion: REPLACED_WORKER_TENANT_API_VERSION,
+      operation: "hostMessage",
+      input: { tenantId: "t1", hostId: "h1", message },
+    },
+    {
+      hostMessage: (input) => {
+        frames.push(input);
+        return { reply: null };
+      },
+    } as TenantHandlers,
+    () => assert.fail("a frame from the replaced Worker must not reset the instance"),
+  );
+  assert.deepEqual(frames, [{ tenantId: "t1", hostId: "h1", message }]);
+  assert.equal("refusal" in response, false);
+});
 
 test("an unknown operation is refused and resets the stale instance", async () => {
   assert.deepEqual(await serve({ tenantApiVersion: TenantApiProtocol.Version, operation: "listGadgets", input: {} }), {
