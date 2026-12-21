@@ -92,6 +92,14 @@ interface PersonaImage {
   image: ReleaseBaseImage;
 }
 
+const defaultPersonaId = async (env: Env, caller: Caller): Promise<string | null> => {
+  const { personas } = await tenantApi(env.TENANT, caller.tenantId).call("listPersonas", {
+    tenantId: caller.tenantId,
+    limit: 200,
+  });
+  return personas.find((persona) => persona.name === "Default")?.personaId ?? null;
+};
+
 const personaImage = async (
   env: Env,
   caller: Caller,
@@ -143,12 +151,21 @@ export const startPrebuild = async (
   if (target === null) return notGitHub(start.repository);
   const repository = repositoryUrl(target);
   const tenant = tenantApi(env.TENANT, caller.tenantId);
-  const harness = await personaImage(env, caller, start.personaId, now);
+  const personaId = start.personaId ?? (await defaultPersonaId(env, caller));
+  if (personaId === null) {
+    return refuse(404, {
+      code: "NotFound",
+      title: "No such persona",
+      detail: "your tenant has no Default persona",
+      fix: "Create a persona named Default, or pass personaId",
+    });
+  }
+  const harness = await personaImage(env, caller, personaId, now);
   if (!harness.ok) return harness;
   const entry = harness.value;
   const { read: token } = await tenant.call("repositoryReadToken", {
     tenantId: caller.tenantId,
-    personaId: start.personaId,
+    personaId,
     repository: target,
     now,
     permissions: { contents: "read" },
@@ -174,11 +191,11 @@ export const startPrebuild = async (
     tenantId: caller.tenantId,
     commit: {
       prebuildId,
-      personaId: start.personaId,
       key,
       configSource: inputs.configSource,
       defaultBranch: described.branch,
       headSha: inputs.headSha,
+      committedAt: inputs.committedAt,
       rootfsKey: rootfsKey(entry.image),
     },
     input: {
@@ -189,7 +206,7 @@ export const startPrebuild = async (
       harnessVersion: entry.harnessVersion,
       endpoint: apiOrigin,
       start: {
-        personaId: start.personaId,
+        personaId,
         repository,
         model: PREBUILD_MODEL,
         prompt: `Run the setup step of ${repository} at ${inputs.headSha} for prebuild ${prebuildId}`,

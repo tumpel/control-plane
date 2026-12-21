@@ -1200,6 +1200,14 @@ const handleSecretSet = async (request: Request, url: URL, env: Env): Promise<Re
         fix: "Point each of those arbiters at another secret set, or delete them, then delete the secret set",
       });
     }
+    if (deleted.kind === "Onboarded") {
+      return problem(409, {
+        code: "Conflict",
+        title: "Secret set in use",
+        detail: `secret set ${secretSetId} is listed by onboarded repositories ${deleted.prebuildRepositoryIds.join(", ")}`,
+        fix: "Change or offboard those onboardings first, then delete the secret set",
+      });
+    }
     return problem(409, {
       code: "Conflict",
       title: "Secret set in use",

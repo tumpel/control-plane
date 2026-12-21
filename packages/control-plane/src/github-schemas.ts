@@ -208,7 +208,10 @@ export const GitHubIssueRecordsSchema = z.array(GitHubIssueRecordSchema);
 
 export const GitHubCommitSchema = z.object({
   sha: z.string().regex(/^[0-9a-f]{40}$/),
-  commit: z.object({ tree: z.object({ sha: z.string().regex(/^[0-9a-f]{40}$/) }) }),
+  commit: z.object({
+    tree: z.object({ sha: z.string().regex(/^[0-9a-f]{40}$/) }),
+    committer: z.object({ date: z.string() }),
+  }),
 });
 
 export const GitHubReleaseCandidateSchema = z.object({

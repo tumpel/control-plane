@@ -44,6 +44,7 @@ export type Inputs =
       configSource: ConfigSource;
       headSha: string;
       treeSha: string;
+      committedAt: string;
     }
   | { kind: "Unreadable"; detail: string };
 
@@ -133,7 +134,15 @@ export const readInputs = async (
     }
   }
   const configSource = files.some((file) => DEVCONTAINER_CONFIGS.includes(file.path)) ? "RepositoryFile" : "Default";
-  return { kind: "Read", files, toolchainFiles, configSource, headSha, treeSha: head.value.commit.tree.sha };
+  return {
+    kind: "Read",
+    files,
+    toolchainFiles,
+    configSource,
+    headSha,
+    treeSha: head.value.commit.tree.sha,
+    committedAt: head.value.commit.committer.date,
+  };
 };
 
 const BlobSchema = z.object({ content: z.string(), encoding: z.literal("base64") });
