@@ -4,11 +4,7 @@ about: Propose a design. The spec lives in this issue body.
 title: "rfc: "
 ---
 
-<!--
-Describe what and why, not how. Write plain English in short sentences.
-Write no history and no "Decisions" or "Findings" lists. State the design as it is now.
-Set no arbitrary limits. Design no sweeps or polling: lifecycle is event-driven.
--->
+<!-- Follow rules/writing.md and the tenets in rules/architecture.md. No history, no "Decisions" or "Findings" lists, no arbitrary limits, no sweeps. -->
 
 ## Summary
 
@@ -22,11 +18,11 @@ Set no arbitrary limits. Design no sweeps or polling: lifecycle is event-driven.
 
 ### Business requirements
 
-<!-- One testable sentence each: the outcome the business or the user needs. -->
+<!-- Number each requirement. State the outcome the business or the user needs in one testable sentence per requirement. -->
 
 ### Functional requirements
 
-<!-- One testable sentence each: what the system does, not how. -->
+<!-- Number each requirement. State what the system does in one testable sentence per requirement. -->
 
 ## Guide-level explanation
 
@@ -34,7 +30,7 @@ Set no arbitrary limits. Design no sweeps or polling: lifecycle is event-driven.
 
 ## Reference-level explanation
 
-<!-- The exact behaviour, edge cases and failure paths, with state diagrams in mermaid. -->
+<!-- The exact behaviour, edge cases and failure paths, with state diagrams in Mermaid. -->
 
 ## Drawbacks
 
@@ -64,6 +60,6 @@ Set no arbitrary limits. Design no sweeps or polling: lifecycle is event-driven.
 
 ### Appendix B: Sequence diagrams
 
-<!-- One mermaid sequence diagram per main flow, including the failure path that matters most. -->
+<!-- One Mermaid sequence diagram per main flow, including the failure path that matters most. -->
 
 <!-- Add more appendices as needed. -->
