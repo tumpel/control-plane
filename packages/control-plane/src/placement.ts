@@ -259,9 +259,10 @@ export const victimsOn = (hostId: string, held: readonly HeldBox[], retained: re
 ];
 
 // One eviction is in flight per host. While a box on the host is stopping, the placement waits on it
-// and orders nothing new; otherwise it orders the first victim that relieves the shortage.
+// and orders nothing new, since ordering a stopping box changes nothing; otherwise it orders the first
+// victim that relieves the shortage.
 export const evictionFor = (evict: readonly HeldBox[], victims: readonly HeldBox[]): HeldBox[] => {
-  const first = evict.find((each) => each.evictable);
+  const [first] = evict;
   if (first === undefined) return [];
   return [victims.find((each) => each.stopping) ?? first];
 };
