@@ -1420,7 +1420,8 @@ export class Tenant extends TenantArbiters {
     this.writeConnectors(personaId, persona.connectorIds);
     this.writeTools(personaId, persona.toolIds ?? []);
     if (persona.maxIdleSeconds !== undefined) this.writeMaxIdle(personaId, persona.maxIdleSeconds);
-    if (persona.sessionLifecycle !== undefined) writePersonaTimeouts(this.tenantDb, personaId, persona.sessionLifecycle);
+    if (persona.sessionLifecycle !== undefined)
+      writePersonaTimeouts(this.tenantDb, personaId, persona.sessionLifecycle);
   }
 
   private editPersona(current: StoredPersona, patch: PersonaPatch, ids: readonly string[], now: number): void {

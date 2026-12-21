@@ -196,6 +196,7 @@ import { queueSnapshotDeletions } from "./session-archive.ts";
 import {
   isLifecycleStep,
   type LifecycleStep,
+  type LifecycleTimeouts,
   NEXT_STEP,
   personaTimeouts,
   type ResolvedLifecycle,
@@ -1526,7 +1527,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return dirty;
   }
 
-  protected personaLifecycle(personaId: string) {
+  protected personaLifecycle(personaId: string): LifecycleTimeouts {
     return personaTimeouts(durableDb(this.ctx.storage, tenantSchema), personaId);
   }
 
@@ -1544,7 +1545,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const db = durableDb(this.ctx.storage, tenantSchema);
     if (state !== "Stopping") db.delete(boxSuspends).where(eq(boxSuspends.sessionId, sessionId)).run();
     const next = NEXT_STEP[state];
-    if (next === undefined) {
+    if (next === undefined || this.inFlightTurns(sessionId).length > 0) {
       db.delete(sessionLifecycleDues).where(eq(sessionLifecycleDues.sessionId, sessionId)).run();
       return;
     }
@@ -2116,14 +2117,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async relievePressure(tenantId: string, hostId: string, now: number): Promise<void> {
     const heard = this.hostHeadroom(hostId);
-    if (heard === undefined || this.stoppingOn(hostId)) return;
-    const kind = pressureKind(heard);
+    const kind = heard === undefined ? null : pressureKind(heard);
+    if (heard === undefined || kind === null || this.stoppingOn(hostId)) return;
     if (kind === "Disk") {
       const [earliest] = this.retainedDisks(hostId);
       if (earliest === undefined) return;
       return this.evictBoxes(tenantId, [earliest], now);
     }
-    if (kind !== "Memory") return;
     const [oldest] = this.heldBoxes()
       .filter((box) => box.hostId === hostId && box.evictable)
       .sort((a, b) => a.lastTurnEndedAt - b.lastTurnEndedAt || a.sessionId.localeCompare(b.sessionId));
@@ -2133,15 +2133,20 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async evictRunning(tenantId: string, hostId: string, memoryAvailableMib: number, now: number): Promise<void> {
     const { sessions } = tenantSchema;
-    const youngest = durableDb(this.ctx.storage, tenantSchema)
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const youngest = db
       .select({ turnId: turns.turnId, sessionId: turns.sessionId, boxId: turns.boxId })
       .from(turns)
       .innerJoin(
         sessions,
-        and(eq(sessions.sessionId, turns.sessionId), eq(sessions.hostId, turns.hostId), eq(sessions.boxId, turns.boxId)),
+        and(
+          eq(sessions.sessionId, turns.sessionId),
+          eq(sessions.hostId, turns.hostId),
+          eq(sessions.boxId, turns.boxId),
+        ),
       )
       .where(and(eq(turns.hostId, hostId), eq(turns.state, "Running"), eq(sessions.state, "Running")))
-      .orderBy(desc(turnBudgetStart(durableDb(this.ctx.storage, tenantSchema))), desc(turns.turnId))
+      .orderBy(desc(turnBudgetStart(db)), desc(turns.turnId))
       .limit(1)
       .get();
     if (youngest === undefined) return;
@@ -5035,6 +5040,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (session.state === "Archived") return { kind: "Archived" };
     if (session.state === "Stopping") {
       this.retireSession(sessionId, "Stop");
+      durableDb(this.ctx.storage, tenantSchema)
+        .delete(tenantSchema.boxSuspends)
+        .where(eq(tenantSchema.boxSuspends.sessionId, sessionId))
+        .run();
       if (cancelledBy !== null) {
         const detail = `${cancelledBy} stopped the session and cancelled the turn while it waited for the session to stop`;
         this.ctx.storage.transactionSync(() => {
@@ -5258,7 +5267,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .get();
       if (taken === undefined) return null;
       const current = this.sessionRow(sessionId);
-      if (current === null || current.state !== STEP_FROM[step] || this.inFlightTurns(sessionId).length > 0) return null;
+      if (current === null || current.state !== STEP_FROM[step] || this.inFlightTurns(sessionId).length > 0)
+        return null;
       if (step === "Archive") return current;
       this.setSessionState(sessionId, "Stopping", now);
       if (step === "Suspend") this.markSuspend(current);
@@ -6977,8 +6987,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const { next, resendScheduled } = advanced;
     if (resendScheduled) await this.armAlarm();
     this.runningTails.delete(turn.turn_id);
-    if (next !== null) return this.startWaiting(tenantId, turn.session_id, next);
     const settled = this.sessionRow(turn.session_id);
+    if (next !== null && settled?.state !== "Stopping") return this.startWaiting(tenantId, turn.session_id, next);
     if (settled?.state !== "Idle" && settled?.state !== "Stopping") return;
     await this.requestSnapshot(tenantId, settled, turn);
   }
@@ -7368,7 +7378,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (session.state === "Stopping") await this.returnToIdle(tenantId, session.session_id);
       return notStored("Rejected");
     }
-    const { now, completes, next } = outcome;
+    const { now, next } = outcome;
     await this.prebuildStored(tenantId, request, message, now);
     if (next !== null) await this.startWaiting(tenantId, request.sessionId, next);
     if (this.sessionRow(session.session_id)?.state === "Stopping") {

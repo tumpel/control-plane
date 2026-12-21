@@ -661,7 +661,10 @@ test("the tenant's session lifecycle plans one update when it differs and none w
   ]);
   assert.deepEqual(planOf(desired(config()), held), steps());
   assert.deepEqual(
-    planOf(desired(config({ sessionLifecycle: { idleSeconds: 60, suspendedSeconds: 120, stoppedSeconds: 180 } })), held),
+    planOf(
+      desired(config({ sessionLifecycle: { idleSeconds: 60, suspendedSeconds: 120, stoppedSeconds: 180 } })),
+      held,
+    ),
     steps(),
   );
 });

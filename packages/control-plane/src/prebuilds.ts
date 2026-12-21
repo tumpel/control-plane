@@ -96,7 +96,8 @@ const personaRequired = (): Refused =>
   refuse(400, {
     code: "InvalidRequest",
     title: "No persona",
-    detail: "the request names no personaId, and a prebuild runs its setup step with a persona's harness and secret sets",
+    detail:
+      "the request names no personaId, and a prebuild runs its setup step with a persona's harness and secret sets",
     fix: "Send personaId, the id of the persona whose secret sets read the repository",
   });
 
