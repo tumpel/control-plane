@@ -658,7 +658,12 @@ export const startSession = async (
   const checked = await startable(env, caller.tenantId, start.personaId, start.model, "sessions.start", now);
   if (!checked.ok) return recordRefusal(env, caller, { operation: "Start", start }, checked, now);
   const input = await prepareStart(env, caller, { ...start, repository: repository.value }, endpoint, checked.value);
-  const { started } = await tenantOf(env, caller).call("startSession", { tenantId: caller.tenantId, input, now });
+  const { started } = await tenantOf(env, caller).call("startSession", {
+    tenantId: caller.tenantId,
+    input,
+    cache: { kind: "NotOnboarded" },
+    now,
+  });
   return recordRefusal(env, caller, { operation: "Start", start }, placed(started, checked.value.harness), now);
 };
 
@@ -740,6 +745,7 @@ export const startSessionFromIssue = async (
     tenantId: caller.tenantId,
     input,
     issue: { issueNumber: issue.number, title: issue.title, htmlUrl: issue.html_url, branch },
+    cache: { kind: "NotOnboarded" },
     now,
   });
   return recordRefusal(env, caller, { operation: "Start", start }, placed(started, checked.value.harness), now);
