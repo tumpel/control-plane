@@ -256,7 +256,10 @@ import { ListSecretSetsInput } from "./secret-set-list.ts";
 
 const PrepareOfferInputSchema = PrepareTurnOfferInputSchema.extend({ boxId: StoredTurnOfferSchema.shape.boxId });
 export const PrepareOfferResultSchema = z.object({
-  prepared: z.union([OfferReadySchema.extend({ credential: DispatchGrantSchema }), OfferWithdrawnSchema]),
+  prepared: z.union([
+    OfferReadySchema.omit({ prebuildLayers: true }).extend({ credential: DispatchGrantSchema }),
+    OfferWithdrawnSchema,
+  ]),
 });
 const SessionFilterInput = SessionFilterSchema.extend({
   startedAfter: z.int().optional(),
