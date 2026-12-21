@@ -13,5 +13,6 @@
     "types": ["@cloudflare/workers-types"],
     "allowImportingTsExtensions": true
   },
-  "include": ["src", "test/fixtures/*.ts"]
+  "include": ["src"],
+  "exclude": ["src/**/*.test.ts"]
 }
