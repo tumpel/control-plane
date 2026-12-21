@@ -132,7 +132,7 @@ import {
 import { TenantArbiters } from "./tenant-arbiters.ts";
 import { appendEvent, eventCursor, type ListEventsInput, type Listed, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
-import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, sealContext, type TurnSend } from "./tenant-sessions";
+import { memberRows, SESSION_TAG_LIMIT, type NewSession, type SendRefusedBy, sealContext, type TurnSend } from "./tenant-sessions";
 import type { Trigger, TriggerRouteDelta } from "./tenant-triggers.ts";
 import { type DueResend, dueResends, pendingResend, retryResend, takeResend } from "./turn-resend.ts";
 import { uniquely } from "./unique-write.ts";
@@ -943,7 +943,7 @@ export class Tenant extends TenantArbiters {
     getPrebuild: ({ tenantId, prebuildId }) => ({ prebuild: this.getPrebuild(tenantId, prebuildId) }),
     heldPrebuild: ({ tenantId, key }) => ({ prebuild: this.heldPrebuild(tenantId, key) }),
     startHostPrebuild: async ({ tenantId, commit, input, apiOrigin, now }) => ({
-      started: await this.startHostPrebuild(tenantId, commit, input, apiOrigin, now),
+      started: await this.startHostPrebuild(tenantId, commit, input as NewSession, apiOrigin, now),
     }),
     getPrebuildFailure: ({ tenantId, prebuildId }) => ({ failure: this.getPrebuildFailure(tenantId, prebuildId) }),
     repositoryReadToken: async ({ tenantId, personaId, repository, now, permissions }) => ({
