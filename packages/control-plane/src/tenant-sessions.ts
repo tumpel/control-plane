@@ -3330,7 +3330,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     now: number,
   ): Promise<void> {
     await this.releaseUnneededBoxes(hostId, heldSessionIds);
-    const { boxSuspends, sessions, suspendedDisks } = tenantSchema;
+    const { sessions, suspendedDisks } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const gone = db
       .update(sessions)
@@ -3345,12 +3345,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
               .select({ sessionId: suspendedDisks.sessionId })
               .from(suspendedDisks)
               .where(eq(suspendedDisks.sessionId, sessions.sessionId)),
-          ),
-          notExists(
-            db
-              .select({ sessionId: boxSuspends.sessionId })
-              .from(boxSuspends)
-              .where(eq(boxSuspends.sessionId, sessions.sessionId)),
           ),
           or(
             eq(sessions.state, "Idle"),

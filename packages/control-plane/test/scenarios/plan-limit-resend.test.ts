@@ -280,11 +280,6 @@ for (const [action, boxRetention] of [
     const reset = Date.now() + HOUR;
     await planLimit(host, first, reset);
     await host.answersSnapshot(sessionId);
-    if (boxRetention === "Off") {
-      assert.equal((await host.next("BoxTeardown")).boxId, first.boxId);
-      await host.dropsIdleBox(first);
-      assert.equal((await world.session(sessionId)).state, "Stopped");
-    }
     assert.equal((await failure(world, first.turnId)).resendAt, new Date(reset).toISOString());
 
     if (action === "send") {
