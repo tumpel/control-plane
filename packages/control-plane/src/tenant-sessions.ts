@@ -169,13 +169,7 @@ import {
 } from "./placement";
 import { signerOf } from "./presign";
 import { cancelWakes } from "./rate-limit-wake.ts";
-import {
-  bootArchitectures,
-  bootFor,
-  bootImage,
-  type HostArchitecture,
-  readRelease,
-} from "./releases";
+import { bootArchitectures, bootFor, bootImage, type HostArchitecture, readRelease } from "./releases";
 import {
   type HeldMember,
   type MemberRow,
@@ -594,15 +588,8 @@ const sessionLatestTurn = (db: DurableDb<typeof tenantSchema>): SQL => {
 };
 
 const selectSessionView = (db: DurableDb<typeof tenantSchema>) => {
-  const {
-    turnGoals,
-    turnWarnings,
-    turnFailures,
-    sessionTags,
-    sessionOrigins,
-    turnFullImages,
-    turnLayeredImages,
-  } = tenantSchema;
+  const { turnGoals, turnWarnings, turnFailures, sessionTags, sessionOrigins, turnFullImages, turnLayeredImages } =
+    tenantSchema;
   const tags = db
     .select({ tags: query<string>`json_group_array(${sessionTags.tag})` })
     .from(sessionTags)
@@ -3958,10 +3945,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     offerSeconds: number,
     fetchSeconds: number,
     now: number,
-  ): Promise<
-    | { kind: "Released"; image: BootImage; host: HostEntry }
-    | { kind: "NotReleased"; detail: string }
-  > {
+  ): Promise<{ kind: "Released"; image: BootImage; host: HostEntry } | { kind: "NotReleased"; detail: string }> {
     const host = await hostOf(this.env.DB, tenantId, hostId);
     if (host === null)
       throw new Error(
@@ -6227,9 +6211,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const target = githubRepository(session.repository);
     const minted: Minted =
-      target === null
-        ? { kind: "NoToken" }
-        : await this.repositoryToken(tenantId, target, now, AGENT_SCOPE);
+      target === null ? { kind: "NoToken" } : await this.repositoryToken(tenantId, target, now, AGENT_SCOPE);
     const credential = repositoryCredential(dispatch.variables, minted);
     if (credential.kind === "Refused") {
       await this.failTurn(
