@@ -614,6 +614,9 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (event.event === "SessionFailed") {
       for (const row of this.openSubscriptions(event.sessionId)) this.end(row, event.event, now);
     }
+    if (event.event === "SubscriptionPaused" || event.event === "SubscriptionEnded") {
+      if (!this.holdsActiveSubscription(event.sessionId)) this.resumeStoppedTimer(event.sessionId, now);
+    }
     this.matchCrew(event, now);
     if (event.event === "SessionIdle") this.matchOwnIdle(eventId, event, now);
     return eventId;
@@ -1075,6 +1078,18 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (by !== "Archive") return;
     const now = Date.now();
     for (const row of this.openSubscriptions(sessionId)) this.end(row, "SessionArchived", now);
+  }
+
+  protected holdsActiveSubscription(sessionId: string): boolean {
+    return (
+      durableDb(this.ctx.storage, tenantSchema)
+        .select({ present })
+        .from(subscriptions)
+        .innerJoin(subscriptionActives, eq(subscriptionActives.subscriptionId, subscriptions.subscriptionId))
+        .where(eq(subscriptions.sessionId, sessionId))
+        .limit(1)
+        .get() !== undefined
+    );
   }
 
   private openSubscriptions(sessionId: string): SubscriptionRow[] {
