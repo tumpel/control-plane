@@ -134,8 +134,8 @@ import { appendEvent, eventCursor, type ListEventsInput, type Listed, listEvents
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import {
   memberRows,
-  SESSION_TAG_LIMIT,
   type NewSession,
+  SESSION_TAG_LIMIT,
   type SendRefusedBy,
   sealContext,
   type TurnSend,
