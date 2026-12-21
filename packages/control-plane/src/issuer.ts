@@ -15,19 +15,6 @@ export const OPENID_CONFIGURATION_PATH = "/.well-known/openid-configuration";
 export const JWKS_PATH = "/.well-known/jwks.json";
 export const ISSUER_DOCUMENT_HEADERS = { "cache-control": "public, max-age=3600", "access-control-allow-origin": "*" };
 
-export type IssuerSubject = { ok: true; subject: string } | { ok: false; detail: string };
-
-export const issuerSubject = (tenantId: string, personaName: string): IssuerSubject => {
-  const colon = [tenantId, personaName].find((field) => field.includes(":"));
-  if (colon !== undefined) {
-    return {
-      ok: false,
-      detail: `${colon} holds a colon, which would let its token subject match another tenant or persona's trust rule`,
-    };
-  }
-  return { ok: true, subject: `tenant:${tenantId}:persona:${personaName}:job:prebuild` };
-};
-
 export const openIdConfiguration = (issuer: string): z.infer<typeof OpenIdConfigurationSchema> => ({
   issuer,
   jwks_uri: `${issuer}${JWKS_PATH}`,

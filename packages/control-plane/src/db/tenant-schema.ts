@@ -528,65 +528,6 @@ export const personas = sqliteTable(
   (table) => [uniqueIndex("personas_name").on(table.name)],
 );
 
-export const prebuildFailures = sqliteTable("prebuild_failures", {
-  prebuildId: text("prebuild_id")
-    .primaryKey()
-    .references((): AnySQLiteColumn => prebuilds.prebuildId),
-  phase: text("phase").notNull(),
-  detail: text("detail").notNull(),
-  fix: text("fix").notNull(),
-  finishedAt: text("finished_at").notNull(),
-  createdAt: integer("created_at").notNull(),
-});
-
-export const prebuildLayers = sqliteTable("prebuild_layers", {
-  prebuildId: text("prebuild_id")
-    .primaryKey()
-    .references((): AnySQLiteColumn => prebuilds.prebuildId),
-  layerDigest: text("layer_digest").notNull(),
-  layerSizeBytes: integer("layer_size_bytes").notNull(),
-  finishedAt: text("finished_at").notNull(),
-  createdAt: integer("created_at").notNull(),
-});
-
-export const prebuildSessions = sqliteTable(
-  "prebuild_sessions",
-  {
-    prebuildId: text("prebuild_id")
-      .primaryKey()
-      .references((): AnySQLiteColumn => prebuilds.prebuildId),
-    sessionId: text("session_id")
-      .notNull()
-      .references((): AnySQLiteColumn => sessions.sessionId),
-    createdAt: integer("created_at").notNull(),
-  },
-  (table) => [unique().on(table.sessionId)],
-);
-
-export const prebuilds = sqliteTable(
-  "prebuilds",
-  {
-    prebuildId: text("prebuild_id").primaryKey(),
-    personaId: text("persona_id").notNull(),
-    repository: text("repository").notNull(),
-    defaultBranch: text("default_branch").notNull(),
-    inputDigest: text("input_digest").notNull(),
-    guestImageDigest: text("guest_image_digest").notNull(),
-    configSource: text("config_source").notNull(),
-    headSha: text("head_sha").notNull(),
-    rootfsKey: text("rootfs_key").notNull(),
-    state: text("state").notNull(),
-    startedAt: text("started_at").notNull(),
-    logUrl: text("log_url").notNull(),
-    createdAt: integer("created_at").notNull(),
-    updatedAt: integer("updated_at").notNull(),
-  },
-  (table) => [
-    index("prebuilds_by_head").on(table.repository, table.headSha),
-    index("prebuilds_key").on(table.repository, table.inputDigest, table.guestImageDigest, table.createdAt),
-  ],
-);
-
 export const pushDeliveries = sqliteTable(
   "push_deliveries",
   {
@@ -987,15 +928,6 @@ export const sessionIssues = sqliteTable("session_issues", {
   branch: text("branch").notNull(),
 });
 
-export const sessionLayerAbsences = sqliteTable("session_layer_absences", {
-  sessionId: text("session_id")
-    .primaryKey()
-    .references((): AnySQLiteColumn => sessions.sessionId),
-  reason: text("reason").notNull(),
-  detail: text("detail").notNull(),
-  createdAt: integer("created_at").notNull(),
-});
-
 export const sessionLifecycleDues = sqliteTable(
   "session_lifecycle_dues",
   {
@@ -1021,16 +953,6 @@ export const sessionOrigins = sqliteTable("session_origins", {
     .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
   originSessionId: text("origin_session_id").notNull(),
   originTurnId: text("origin_turn_id").notNull(),
-});
-
-export const sessionPrebuildLayers = sqliteTable("session_prebuild_layers", {
-  sessionId: text("session_id")
-    .primaryKey()
-    .references((): AnySQLiteColumn => sessions.sessionId),
-  prebuildId: text("prebuild_id")
-    .notNull()
-    .references((): AnySQLiteColumn => prebuildLayers.prebuildId),
-  createdAt: integer("created_at").notNull(),
 });
 
 export const sessionSpineItems = sqliteTable("session_spine_items", {
@@ -1607,19 +1529,6 @@ export const turnLayeredImages = sqliteTable("turn_layered_images", {
   harnessLayerDigest: text("harness_layer_digest").notNull(),
   createdAt: integer("created_at").notNull(),
 });
-
-export const turnPrebuildLayers = sqliteTable(
-  "turn_prebuild_layers",
-  {
-    turnId: text("turn_id")
-      .notNull()
-      .primaryKey()
-      .references((): AnySQLiteColumn => turns.turnId, { onDelete: "cascade" }),
-    prebuildId: text("prebuild_id").notNull(),
-    createdAt: integer("created_at").notNull(),
-  },
-  (table) => [index("turn_prebuild_layers_prebuild").on(table.prebuildId)],
-);
 
 export const turnResends = sqliteTable(
   "turn_resends",

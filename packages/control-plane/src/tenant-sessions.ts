@@ -104,6 +104,7 @@ import {
   mintInstallationToken,
   mintOwnerTokens,
   type OwnerToken,
+  type Permissions,
   parseJson,
   REPOSITORY_TOKEN,
   type RepositoryCredentialSource,
@@ -296,6 +297,8 @@ type PatchTags = z.infer<typeof PatchSessionTagsResultSchema>["tagged"];
 export const SESSION_TAG_LIMIT = 16;
 
 export type ReleaseUnreadable = { kind: "ReleaseUnreadable"; detail: string };
+
+type ReadToken = { kind: "Token"; token: string } | { kind: "Refused"; detail: string };
 
 export type Started<T> =
   | { kind: "Started"; started: T }
@@ -1670,6 +1673,35 @@ export abstract class TenantSessions extends DurableObject<Env> {
       now,
       scope,
     );
+  }
+
+  protected async repositoryReadToken(
+    tenantId: string,
+    personaId: string,
+    repository: GitHubRepository,
+    now: number,
+    permissions: Permissions,
+  ): Promise<ReadToken> {
+    const persona = this.personaRow(personaId);
+    if (persona === null) throw new Error(`persona ${personaId} is gone; the start checked it a moment ago`);
+    const minted = await this.repositoryToken(tenantId, repository, now, { kind: "Exact", permissions });
+    if (minted.kind === "Minted") return { kind: "Token", token: minted.token };
+    if (minted.kind === "Refused") return minted;
+    const sets = this.personaSecretSets(personaId);
+    const union = this.secretUnion(sets);
+    if (union.kind !== "Resolved") return { kind: "Refused", detail: union.detail };
+    const members = union.members.filter(({ row }) => row.kind === "Variable" && row.name === REPOSITORY_TOKEN);
+    const variables = (await this.unsealMembers(members)).map(({ name, value }) => ({ name, value }));
+    const credential = repositoryCredential(variables, minted);
+    if (credential.kind === "Refused") return credential;
+    const token = credential.variables.find((variable) => variable.name === REPOSITORY_TOKEN)?.value;
+    if (token === undefined) {
+      return {
+        kind: "Refused",
+        detail: `no token reads ${repository.owner}/${repository.name}: the tenant has no GitHub App installation for it and the persona's secret set holds no ${REPOSITORY_TOKEN}; connect GitHub for ${repository.owner}, or add a ${REPOSITORY_TOKEN} that reads the repository to the persona's secret set`,
+      };
+    }
+    return { kind: "Token", token };
   }
 
   private async ownerTokens(
@@ -4023,18 +4055,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  protected async begin(
-    tenantId: string,
-    input: NewSession,
-    now: number,
-    record?: (sessionId: string) => void,
-  ): Promise<SessionStarted<StartedSession>> {
+  protected async begin(tenantId: string, input: NewSession, now: number): Promise<SessionStarted<StartedSession>> {
     const admitted = await this.admitStart(tenantId, input, now);
     if (admitted.kind !== "Admitted") return admitted;
     const { start, placement } = admitted;
     if (placement.kind === "Refused") return { kind: "Unplaced", hosts: placement.hosts };
     const session = startRow(newId(), start, placement.host.hostId, newId(), now);
-    const turn = this.ctx.storage.transactionSync(() => this.insertStart(session, newId(), start, record));
+    const turn = this.ctx.storage.transactionSync(() => this.insertStart(session, newId(), start));
     await this.offerAfter(tenantId, session, turn, placement.evict);
     return {
       kind: "Started",
@@ -6134,7 +6161,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return { kind: "Withdrawn" };
     }
     const uses = sessionConnectorUses(this.ctx.storage, session.session_id).filter((use) => use.usable);
-    const recall = session.harness === "ClaudeCode" ? uses.find((use) => use.name === RECALL_CONNECTOR_NAME) : undefined;
+    const recall =
+      session.harness === "ClaudeCode" ? uses.find((use) => use.name === RECALL_CONNECTOR_NAME) : undefined;
     const recallToken = recall === undefined ? null : await this.storedConnectorToken(recall.connector_id, now);
     const recallVariables =
       recall === undefined || recallToken === null
