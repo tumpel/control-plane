@@ -79,7 +79,7 @@ const ProfileSchema = z.object({
   metricPoints: z.number().int().min(1),
 });
 
-export type Profile = z.infer<typeof ProfileSchema>;
+type Profile = z.infer<typeof ProfileSchema>;
 
 export const DATASETS = z
   .object({ ci: ProfileSchema, local: ProfileSchema })
@@ -95,7 +95,7 @@ const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
 const OLD_TENANT_STEP = "0109_session_names";
 export const DATASET_EPOCH = Date.parse("2026-11-21T11:00:00Z");
-export const OTHER_TENANT_LIMITS = {
+const OTHER_TENANT_LIMITS = {
   writesPerMinute: 30,
   hostFramesPerMinute: 60,
   usage: [{ measure: "RowsWritten", window: "Day", limit: 50_000 }],
@@ -218,7 +218,7 @@ const oldRollup = sqliteTable("rollup", {
   histogram: text("histogram").notNull(),
 });
 
-export type Random = {
+type Random = {
   next(): number;
   int(min: number, max: number): number;
   pick<T>(items: readonly T[]): T;
@@ -228,7 +228,7 @@ export type Random = {
   id(): string;
 };
 
-export const seededRandom = (seed: number): Random => {
+const seededRandom = (seed: number): Random => {
   let state = seed >>> 0;
   const next = (): number => {
     state = (state + 0x6d2b79f5) >>> 0;
@@ -312,7 +312,7 @@ export type Known = {
   pointsTo: number;
 };
 
-export const transcriptLine = (lineSeq: number): string =>
+const transcriptLine = (lineSeq: number): string =>
   JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: `line ${lineSeq}` }] } });
 
 export type Dataset = {
