@@ -43,9 +43,9 @@ const idleForemenOnPressedHost = async (t: TestContext, n: number) => {
 };
 
 for (const [n, refusalBudget] of [
-  [1, 30],
-  [10, 282],
-  [50, 1402],
+  [1, 33],
+  [10, 312],
+  [50, 1552],
 ] as const) {
   test(`a matched refusal offers a delivery to each of ${n} idle Foremen`, async (t) => {
     const { world, host, foremen, cold } = await idleForemenOnPressedHost(t, n);

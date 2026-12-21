@@ -68,7 +68,7 @@ test("after the floor clears, capacity fires only when a waiting box size fits, 
   await world.settle();
   const evicted = { sessionId: foreman.session.sessionId, boxId: foreman.offer.boxId };
   assert.deepEqual(host.take("BoxSuspend"), { type: "BoxSuspend", ...evicted });
-  await host.says({ type: "BoxSuspended", ...evicted, diskBytes: 0 });
+  await host.says({ type: "BoxSuspended", ...evicted, diskBytes: 1024 ** 2 });
   const send = (sessionId: string): Promise<Response> =>
     world.fetch(world.owner, "POST", `/v1/sessions/${sessionId}/turns`, JSON.stringify({ prompt: "resume crew work" }));
   for (const sessionId of [wideSession, deepSession]) {

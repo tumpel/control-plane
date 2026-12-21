@@ -3979,7 +3979,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       loadAverage: row.loadAverage,
       memoryAvailableMib: row.memoryAvailableMib,
       diskBudgetMib: row.diskBudgetMib,
-      diskHeldMib: Math.max(row.diskHeldMib, row.boxesDiskMib) + row.suspendedDiskMib,
+      diskHeldMib: Math.max(row.diskHeldMib, row.boxesDiskMib) + Math.max(row.suspendedDiskMib, row.retainedDiskMib),
       diskAllowanceHeldMib: row.boxesDiskAllowanceMib,
       memoryBudgetMib: row.memoryBudgetMib,
       memoryHeldMib: Math.max(row.memoryHeldMib, row.boxesMemoryMib),
@@ -4057,6 +4057,24 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .from(boxes)
       .groupBy(boxes.hostId)
       .as("box_totals");
+    const retained = db
+      .select({
+        hostId: sessions.hostId,
+        diskMib: query<number>`sum((${suspendedDisks.diskBytes} + ${MIB} - 1) / ${MIB})`.as("retained_disk_mib"),
+      })
+      .from(suspendedDisks)
+      .innerJoin(
+        sessions,
+        and(eq(sessions.sessionId, suspendedDisks.sessionId), eq(sessions.boxId, suspendedDisks.boxId)),
+      )
+      .where(
+        and(
+          inArray(sessions.state, ["Suspended", "Stopping"]),
+          hostIds === null ? undefined : inJsonList(sessions.hostId, hostIds),
+        ),
+      )
+      .groupBy(sessions.hostId)
+      .as("retained_totals");
     return db
       .select({
         ...getTableColumns(hostReports),
@@ -4068,9 +4086,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
         boxesMemoryMib: query<number>`coalesce(${totals.memoryMib}, 0)`,
         boxesDiskMib: query<number>`coalesce(${totals.diskMib}, 0)`,
         boxesDiskAllowanceMib: query<number>`coalesce(${totals.diskAllowanceMib}, 0)`,
+        retainedDiskMib: query<number>`coalesce(${retained.diskMib}, 0)`,
       })
       .from(hostReports)
       .leftJoin(totals, eq(totals.hostId, hostReports.hostId))
+      .leftJoin(retained, eq(retained.hostId, hostReports.hostId))
       .leftJoin(hostDiskFree, eq(hostDiskFree.hostId, hostReports.hostId))
       .where(and(hostIds === null ? undefined : inJsonList(hostReports.hostId, hostIds), listing?.where))
       .orderBy(...(listing?.orderBy ?? [asc(hostReports.createdAt), asc(hostReports.hostId)]))
