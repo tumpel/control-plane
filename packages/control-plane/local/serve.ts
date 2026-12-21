@@ -28,9 +28,8 @@ const harness = createTestHarness({
   ],
 });
 const { url } = await harness.listen();
-const local = harness.getWorker();
-await local.applyD1Migrations("DB");
-const env: LocalEnv = await local.getEnv();
+await harness.getWorker().applyD1Migrations("DB");
+const env = await harness.getWorker<LocalEnv>().getEnv();
 buckets.resolve({ [env.R2_BUCKET_NAME]: env.STORE, [env.RELEASES_BUCKET_NAME]: env.RELEASES });
 worker.resolve(url);
 console.log(`TUMPEL_PROOF_CLIENT_ID=${edge.clientId}`);
