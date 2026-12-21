@@ -106,7 +106,7 @@
     { "tag": "v6", "new_sqlite_classes": ["WebhookSender"] },
     { "tag": "v7", "deleted_classes": ["SessionTimer"] }
   ],
-  "rules": [{ "type": "Text", "globs": ["**/*.sql", "**/*.css", "**/*.sh", "**/*.jsonc"], "fallthrough": true }],
+  "rules": [{ "type": "Text", "globs": ["**/*.sql", "**/*.css", "**/*.sh"], "fallthrough": true }],
   "env": {
     "dev": {
       "limits": { "cpu_ms": 30 },

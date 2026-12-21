@@ -34,7 +34,6 @@ import {
 import { UBUNTU_PACKAGES } from "./guest-packages.mjs";
 import { installNpmNative } from "./harness-layer.mjs";
 import { layerRecipe } from "./harness-recipes.mjs";
-import { bundlePrebuild } from "./prebuild-bundle.mjs";
 import { disabledReason, RELEASE_ARCHITECTURES } from "./release-architectures.mjs";
 
 const OUT = resolve(process.env.TUMPEL_IMAGE_DIR ?? join(homedir(), "development", ".tmp", "tumpel-images"));
@@ -442,7 +441,6 @@ const relinkIntoGuest = (tree, dir) => {
 const installDevTools = async (tree, pins, work) => {
   mkdirSync(join(tree, "opt/tumpel"), { recursive: true });
   writeFileSync(join(tree, "usr/local/sbin/tumpel-cargo-build-config"), CARGO_BUILD_CONFIG, { mode: 0o755 });
-  await bundlePrebuild(join(tree, "opt/tumpel/prebuild.mjs"));
   rmSync(join(tree, "etc/resolv.conf"), { force: true });
   writeFileSync(join(tree, "etc/resolv.conf"), "nameserver 1.1.1.1\nnameserver 9.9.9.9\n");
   const shed = join(tree, "usr/local/bin/shed");
