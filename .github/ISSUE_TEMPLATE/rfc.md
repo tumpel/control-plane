@@ -1,5 +1,5 @@
 ---
-name: RFC
+name: Request for comments
 about: Propose a design. The spec lives in this issue body.
 title: "rfc: "
 ---
