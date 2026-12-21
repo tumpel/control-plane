@@ -145,3 +145,30 @@ test("disk pressure skips a retained disk whose teardown failed and stops the ne
   assert.deepEqual(host.take("BoxTeardown"), { type: "BoxTeardown", ...next });
   assert.equal(host.received("BoxTeardown").length, 0, "the failed disk waits for its next turn");
 });
+
+test("a person's stop while an evicted turn waits for the host holds the snapshot until the host ends the turn, then tears the box down", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
+  host.quiet();
+  const { sessionId } = await world.startSession({ prompt: "run under pressure", tags: [] });
+  const running = host.takeOffer();
+  await host.claims(running);
+  await host.reports(SHORT_OF_MEMORY);
+  assert.deepEqual(host.take("TurnCancel"), { type: "TurnCancel", turnId: running.turnId });
+
+  const stopped = await world.fetch(world.owner, "POST", `/v1/sessions/${sessionId}/stop`);
+  assert.equal(stopped.status, 200, await stopped.clone().text());
+  assert.equal(host.holds("SnapshotRequest"), false, "the snapshot waits until the host ends the turn");
+
+  await host.says({
+    type: "TurnFailed",
+    turnId: running.turnId,
+    reason: "Cancelled",
+    detail: "the host ended the turn",
+    failedAt: new Date().toISOString(),
+  });
+  await host.answersSnapshot(sessionId);
+  assert.deepEqual(host.take("BoxTeardown"), { type: "BoxTeardown", sessionId, boxId: running.boxId });
+  assert.equal(host.received("BoxSuspend").length, 0, "the person's stop tears the box down");
+});

@@ -3853,7 +3853,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
               .select({ snapshotId: snapshotTable.snapshotId })
               .from(snapshotTable)
               .where(
-                and(eq(snapshotTable.sessionId, sessions.sessionId), gt(snapshotTable.updatedAt, stopFailures.createdAt)),
+                and(
+                  eq(snapshotTable.sessionId, sessions.sessionId),
+                  gt(snapshotTable.updatedAt, stopFailures.createdAt),
+                ),
               ),
           ),
         ),
@@ -5103,6 +5106,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
             this.cancelWaiting(sessionId, turnId, "Cancelled", detail, now);
         });
       }
+      if (this.evictionCancelPending(session))
+        return { kind: "Stopping", session: this.presentSession(tenantId, sessionId) };
       const pending = durableDb(this.ctx.storage, tenantSchema)
         .select()
         .from(snapshotRequests)
@@ -6826,8 +6831,27 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .get();
     if (confirmed === undefined || turn.state !== "Failed" || turn.reason !== "Evicted") return;
     const session = this.sessionRow(turn.session_id);
-    if (session?.state !== "Stopping" || session.box_id !== turn.box_id || !this.suspending(session)) return;
+    if (session?.state !== "Stopping" || session.box_id !== turn.box_id) return;
     await this.requestSnapshot(tenantId, session, turn);
+  }
+
+  private evictionCancelPending(session: Pick<SessionRow, "session_id" | "box_id">): boolean {
+    const { turnFailures } = tenantSchema;
+    return (
+      durableDb(this.ctx.storage, tenantSchema)
+        .select({ turnId: turnCancels.turnId })
+        .from(turnCancels)
+        .innerJoin(turns, eq(turns.turnId, turnCancels.turnId))
+        .innerJoin(turnFailures, eq(turnFailures.turnId, turnCancels.turnId))
+        .where(
+          and(
+            eq(turns.sessionId, session.session_id),
+            eq(turns.boxId, session.box_id),
+            eq(turnFailures.reason, "Evicted"),
+          ),
+        )
+        .get() !== undefined
+    );
   }
 
   private uploadExpiresAt(createdAt: number): number {
