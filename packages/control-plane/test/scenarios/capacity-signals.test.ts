@@ -87,7 +87,7 @@ test("clearing the floor offers capacity once and consumes the wait, and complet
   const { world, host, signals, takeCapacity, floor } = await foremanIdleOnFullHost(t, false, false, true, {});
   const before = world.tenantRowsWritten();
   await floor(DEFAULT_USAGE.memoryAvailableMib);
-  assert.equal(world.tenantRowsWritten() - before, 34);
+  assert.equal(world.tenantRowsWritten() - before, 31);
   assert.equal(signals(), 1);
   const first = takeCapacity();
 
@@ -181,7 +181,7 @@ test("a host becoming Healthy emits one HostDegraded capacity signal", async (t)
   host.raw({ ...heartbeat(), health: "Healthy" });
   await world.settle();
   assert.equal(signals(), 1);
-  assert.equal(world.tenantRowsWritten() - before, 34);
+  assert.equal(world.tenantRowsWritten() - before, 31);
   assert.match(takeCapacity().prompt, /"code":"HostDegraded"/);
   await host.beats();
   assert.equal(signals(), 1);
@@ -208,7 +208,7 @@ for (const presence of ["new host", "reconnect after grace"] as const) {
       FROM events WHERE json_extract(payload, '$.event') = 'CapacityAvailable'`)
       .one();
     assert.deepEqual({ ...signal }, { hostId: arrived.hostId, code: "NoHostAvailable" });
-    assert.equal(world.tenantRowsWritten() - before, presence === "new host" ? 41 : 39);
+    assert.equal(world.tenantRowsWritten() - before, presence === "new host" ? 38 : 36);
     await arrived.beats();
     assert.equal(signals(), 1);
   });

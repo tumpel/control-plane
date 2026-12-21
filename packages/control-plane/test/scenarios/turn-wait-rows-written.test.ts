@@ -35,5 +35,5 @@ test("a turn waits for capacity and is offered with the same write counts as mai
   const release = world.tenantRowsWritten() - beforeRelease;
   const offer = host.takeOffer();
   assert.deepEqual([offer.sessionId, offer.turnId], [session.sessionId, waiting.turnId]);
-  assert.deepEqual({ wait, release }, { wait: 22, release: 21 });
+  assert.deepEqual({ wait, release }, { wait: 19, release: 21 });
 });

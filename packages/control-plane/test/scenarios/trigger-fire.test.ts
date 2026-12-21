@@ -13,7 +13,7 @@ import { foremanIdle, statusTrigger, tool, turnToken } from "./trigger-fixtures.
 const WEBHOOK_SECRET = "sessions-webhook-secret";
 const CONDITION_VALUES = 4;
 const CLAIM_CENTRAL_ROWS = 3 + CONDITION_VALUES;
-const FIRE_TENANT_ROWS = { idle: 30, busy: 15, stopped: 30 };
+const FIRE_TENANT_ROWS = { idle: 27, busy: 15, stopped: 27 };
 const GONE_TENANT_ROWS = 11;
 const SUBREQUEST_BOUND = 200;
 const HEAD = "4f1c9e2";

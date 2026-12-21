@@ -131,7 +131,7 @@ test("a trigger that is created, changed, fired and deleted, and its events read
     "create an owner trigger": 13,
     "change the owner trigger": 13,
     "arm a targeted trigger": 18,
-    "fire the targeted trigger": 30,
+    "fire the targeted trigger": 27,
     "read the triggers and events": 0,
     "delete the owner trigger": 6,
   });
