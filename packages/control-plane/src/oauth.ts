@@ -23,7 +23,6 @@ import { fromBase64 } from "./envelope";
 import type { OAuthErrorCode } from "./http";
 import { type Caller, personCaller } from "./identity";
 
-
 export const AUTHORIZE_PATH = "/oauth/authorize";
 export const CONSENT_PATH = "/oauth/consent";
 export const TOKEN_PATH = "/oauth/token";

@@ -1,4 +1,3 @@
-import type { SecretMember } from "./credentials";
 import {
   type ModelProviderSchema,
   type PersonaPatchChangeSchema,
@@ -9,6 +8,7 @@ import {
   type SecretSetUnionRefusedSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
+import type { SecretMember } from "./credentials.ts";
 import { REPOSITORY_TOKEN } from "./github.ts";
 import { issues, type Problem } from "./http.ts";
 import type { TenantResult } from "./tenant-api.ts";

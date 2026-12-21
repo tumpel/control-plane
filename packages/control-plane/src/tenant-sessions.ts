@@ -1,5 +1,4 @@
 import { DurableObject } from "cloudflare:workers";
-import { credentialProblem, type SecretMember } from "./credentials";
 import { SessionSummarySchema } from "@tumpel/channel-schemas";
 import type { BoxRetentionSchema, ServeConnectorTokenResultSchema } from "@tumpel/schemas";
 import {
@@ -86,6 +85,7 @@ import {
   sessionConnectorUses,
 } from "./connector-rows.ts";
 import { accessTokenExpiry } from "./credential-file.ts";
+import { credentialProblem, type SecretMember } from "./credentials.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { boundValue, inJsonList, rowId, singleRow } from "./db/values.ts";

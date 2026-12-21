@@ -1,12 +1,12 @@
+import type { ExpiredCredentialRefusalSchema } from "@tumpel/schemas";
+import type { z } from "zod";
 import {
   type DispatchFile,
   type DispatchVariable,
   modelProvider,
   type SecretKey,
   type SecretMember,
-} from "./credentials";
-import type { ExpiredCredentialRefusalSchema } from "@tumpel/schemas";
-import type { z } from "zod";
+} from "./credentials.ts";
 import type { HarnessCatalogEntry } from "./harness-catalog.ts";
 
 type Catalog = Pick<HarnessCatalogEntry, "credentialChoice" | "credentials">;

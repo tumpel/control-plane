@@ -1,4 +1,4 @@
-import type { DispatchVariableSchema, decode, ProblemSchema, SecretSetCreateSchema } from "@tumpel/schemas";
+import type { DispatchVariableSchema, decode, ProblemSchema, SecretSetCreateSchema } from "@tumpel/channel-schemas";
 import type { z } from "zod";
 
 type Decoded<K extends Parameters<typeof decode>[0]> = Extract<ReturnType<typeof decode<K>>, { success: true }>["data"];
