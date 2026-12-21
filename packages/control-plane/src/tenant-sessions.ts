@@ -152,6 +152,7 @@ import {
   diskHeadroomMib,
   diskWakeMib,
   type HeldBox,
+  HOST_PRESSURE_FLOOR_MIB,
   type HostHeadroom,
   type ImageAvailability,
   keepsPausedWait,
@@ -160,6 +161,7 @@ import {
   type Placement,
   placeOn,
   placeSession,
+  pressureKind,
   pressureOn,
   type ReportedHostUsage,
   refusedAction,
@@ -702,6 +704,7 @@ const RECALL_TOKEN_VARIABLE = "CDE_CONNECTOR_RECALL";
 const RECALL_ENDPOINT_VARIABLE = "RECALL_ENDPOINT";
 const UNTYPED_PERSONA_FILE = "application/octet-stream";
 const IN_FLIGHT = ["Offered", "Running"];
+const MIB = 1024 ** 2;
 
 const earlierInFlight = (db: DurableDb<typeof tenantSchema>): SQL => {
   const earlier = alias(turns, "earlier");
@@ -2103,9 +2106,50 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private async startBoxEviction(tenantId: string, evicted: SessionRow, now: number): Promise<void> {
-    if (evicted.state !== "Idle") return;
-    this.setSessionState(evicted.session_id, "Stopping", now);
+    if (evicted.state !== "Idle" && evicted.state !== "Suspended") return;
+    this.ctx.storage.transactionSync(() => {
+      this.setSessionState(evicted.session_id, "Stopping", now);
+      if (evicted.state === "Idle") this.markSuspend(evicted);
+    });
     await this.stopBox(tenantId, evicted);
+  }
+
+  private async relievePressure(tenantId: string, hostId: string, now: number): Promise<void> {
+    const heard = this.hostHeadroom(hostId);
+    if (heard === undefined || this.stoppingOn(hostId)) return;
+    const kind = pressureKind(heard);
+    if (kind === "Disk") {
+      const [earliest] = this.retainedDisks(hostId);
+      if (earliest === undefined) return;
+      return this.evictBoxes(tenantId, [earliest], now);
+    }
+    if (kind !== "Memory") return;
+    const [oldest] = this.heldBoxes()
+      .filter((box) => box.hostId === hostId && box.evictable)
+      .sort((a, b) => a.lastTurnEndedAt - b.lastTurnEndedAt || a.sessionId.localeCompare(b.sessionId));
+    if (oldest !== undefined) return this.evictBoxes(tenantId, [oldest], now);
+    await this.evictRunning(tenantId, hostId, heard.memoryAvailableMib, now);
+  }
+
+  private async evictRunning(tenantId: string, hostId: string, memoryAvailableMib: number, now: number): Promise<void> {
+    const { sessions } = tenantSchema;
+    const youngest = durableDb(this.ctx.storage, tenantSchema)
+      .select({ turnId: turns.turnId, sessionId: turns.sessionId, boxId: turns.boxId })
+      .from(turns)
+      .innerJoin(
+        sessions,
+        and(eq(sessions.sessionId, turns.sessionId), eq(sessions.hostId, turns.hostId), eq(sessions.boxId, turns.boxId)),
+      )
+      .where(and(eq(turns.hostId, hostId), eq(turns.state, "Running"), eq(sessions.state, "Running")))
+      .orderBy(desc(turnBudgetStart(durableDb(this.ctx.storage, tenantSchema))), desc(turns.turnId))
+      .limit(1)
+      .get();
+    if (youngest === undefined) return;
+    const host = await this.hostName(tenantId, hostId);
+    const detail = `host ${host} ran short of memory with ${memoryAvailableMib} MiB free, under the ${HOST_PRESSURE_FLOOR_MIB} MiB floor, so the control plane evicted the session's box while the turn ran; the next turn resumes from the snapshot of its work`;
+    this.markSuspend({ session_id: youngest.sessionId, box_id: youngest.boxId });
+    await this.failTurn(tenantId, youngest.turnId, "Evicted", detail, iso(now), "Stopping");
+    await this.host(hostId).send({ type: "TurnCancel", turnId: youngest.turnId });
   }
 
   protected waitingTurns(sessionId: string): string[] {
@@ -2299,6 +2343,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         () => boxSizeOf(session),
         held,
         held.filter((each) => each.stopping),
+        this.retainedDisks().filter((each) => each.sessionId !== session.session_id),
       );
     const discarding = this.discardingHosts(session.session_id);
     const open = hosts.filter((host) => !drain.refused.has(host.hostId) && !discarding.has(host.hostId));
@@ -3269,6 +3314,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     await this.loseBoxes(tenantId, hostId, lost, report.now);
     await this.dropTurns(tenantId, hostId, dropped, report.now);
     await this.reconcileHeldSessions(tenantId, hostId, heldSessionIds, report.now);
+    await this.relievePressure(tenantId, hostId, report.now);
     await this.offerHeld(tenantId, null);
   }
 
@@ -3706,14 +3752,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected heldBoxes(sessionId: string | null = null): HeldBox[] {
-    const { sessions, sessionBoxMemory, sessionBoxDisk, sessionBoxRetention, stopFailures, turns } = tenantSchema;
+    const { sessions, sessionBoxMemory, sessionBoxDisk, stopFailures, turns } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const latestEnd = db
       .select({ updatedAt: max(turns.updatedAt) })
       .from(turns)
       .where(eq(turns.sessionId, sessions.sessionId));
     const evictable = and(
-      eq(query`coalesce(${sessionBoxRetention.boxRetention}, 'Auto')`, "Auto"),
       eq(sessions.state, "Idle"),
       not(this.sessionHasTurn(sessions.sessionId, inArray(turns.state, IN_FLIGHT))),
       notExists(
@@ -3752,7 +3797,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .from(sessions)
       .leftJoin(sessionBoxMemory, eq(sessionBoxMemory.sessionId, sessions.sessionId))
       .leftJoin(sessionBoxDisk, eq(sessionBoxDisk.sessionId, sessions.sessionId))
-      .leftJoin(sessionBoxRetention, eq(sessionBoxRetention.sessionId, sessions.sessionId))
       .where(
         and(
           inArray(sessions.state, ["Idle", "Stopping"]),
@@ -3760,7 +3804,36 @@ export abstract class TenantSessions extends DurableObject<Env> {
         ),
       )
       .all()
-      .map((row) => ({ ...row, evictable: row.evictable === 1, stopping: row.stopping === 1 }));
+      .map((row) => ({ ...row, evictable: row.evictable === 1, stopping: row.stopping === 1, retained: false }));
+  }
+
+  protected retainedDisks(hostId: string | null = null): HeldBox[] {
+    const { sessions, suspendedDisks } = tenantSchema;
+    return durableDb(this.ctx.storage, tenantSchema)
+      .select({
+        sessionId: sessions.sessionId,
+        hostId: sessions.hostId,
+        diskBytes: suspendedDisks.diskBytes,
+        retainedAt: suspendedDisks.retainedAt,
+      })
+      .from(sessions)
+      .innerJoin(
+        suspendedDisks,
+        and(eq(suspendedDisks.sessionId, sessions.sessionId), eq(suspendedDisks.boxId, sessions.boxId)),
+      )
+      .where(and(eq(sessions.state, "Suspended"), hostId === null ? undefined : eq(sessions.hostId, hostId)))
+      .orderBy(asc(suspendedDisks.retainedAt), asc(sessions.sessionId))
+      .all()
+      .map(({ sessionId, hostId: held, diskBytes, retainedAt }) => ({
+        sessionId,
+        hostId: held,
+        boxMemoryMib: 0,
+        boxDiskMib: Math.ceil(diskBytes / MIB),
+        evictable: true,
+        stopping: false,
+        retained: true,
+        lastTurnEndedAt: retainedAt,
+      }));
   }
 
   protected async hostRecords(tenantId: string, harness?: string): Promise<HostRecord[]> {
@@ -4097,7 +4170,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const usages = this.listHostUsage(tenantId);
     const fleet = withReportedHealth(await listHosts(this.env, tenantId), usages);
     const hosts = this.harnessHosts(input.harness, fleet, usages);
-    const placement = placeSession(hosts, usages, image.image, () => box, this.heldBoxes());
+    const placement = placeSession(hosts, usages, image.image, () => box, this.heldBoxes(), [], this.retainedDisks());
     const cause = placement.kind === "Refused" ? neverPlaceable(hosts, usages, image.image, box) : null;
     if (cause !== null) return { kind: "NeverPlaceable", cause };
     const { hosts: _hosts, ...rest } = input;
@@ -4604,7 +4677,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const usages = this.listHostUsage(tenantId);
     const place = (candidates: HostRecord[]) =>
-      placeSession(candidates, usages, image.image, () => boxSizeOf(current), this.heldBoxes());
+      placeSession(
+        candidates,
+        usages,
+        image.image,
+        () => boxSizeOf(current),
+        this.heldBoxes(),
+        [],
+        this.retainedDisks().filter((each) => each.sessionId !== sessionId),
+      );
     const discarding = this.discardingHosts(sessionId);
     const open = admitted.filter((host) => !discarding.has(host.hostId));
     const stayable = open.filter((host) => host.hostId === current.host_id && host.state === "Online");
@@ -4684,6 +4765,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       image.image,
       () => boxSizeOf(session),
       this.heldBoxes().filter((each) => each.sessionId !== session.session_id),
+      [],
+      this.retainedDisks().filter((each) => each.sessionId !== session.session_id),
     );
     if (this.holdsTurn(session, turn.turn_id, placement, hosts, usages, image.image, now)) {
       await this.wakeDiskShort(tenantId, [session.box_disk_mib]);
@@ -7036,7 +7119,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         now,
         failure.advancesStreak,
       );
-      if (reason === "Cancelled" && turn.state === "Running")
+      if ((reason === "Cancelled" || reason === "Evicted") && turn.state === "Running")
         durableDb(this.ctx.storage, tenantSchema).insert(turnCancels).values({ turnId }).run();
       const before = this.sessionRow(turn.session_id)?.state;
       const unborn = sessionState === "Idle" && turn.state === "Offered" && this.boxUnborn(turn);

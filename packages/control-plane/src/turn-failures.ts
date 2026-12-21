@@ -120,6 +120,10 @@ export const FAILURE_ROUTES: Record<TurnFailureReason, FailureRoute> = {
   SnapshotNotStored: platform("The turn's work was not saved. Send the turn again."),
   RateLimited: platform("The host sent too many frames. Send the turn again later."),
   Cancelled: route("Cancelled", "A person cancelled the turn. Do not resend it unless they ask."),
+  Evicted: route(
+    "Capacity",
+    "The host ran short of memory, so Tumpel evicted the box while the turn ran and kept a snapshot of its work. Send the turn again when CapacityAvailable arrives.",
+  ),
 };
 
 export const routedEvent = (event: TenantEvent) =>
