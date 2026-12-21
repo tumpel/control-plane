@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { PersonaSchema, StartRefusedEventSchema, TurnFailedEventSchema, TurnFailureSchema } from "@tumpel/schemas";
 import { z } from "zod";
+import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
 import { type Host, PRINCIPAL_ID, TENANT_ID, type TurnOffer, UNMETERED, World } from "./harness/world.ts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
+const IDLE_PAST_RETRIES_SECONDS = 2 * 24 * 60 * 60;
 
 const planLimit = async (host: Host, offer: TurnOffer, reset: number): Promise<void> => {
   await host.says({
@@ -23,6 +25,147 @@ const failure = async (world: World, turnId: string): Promise<z.infer<typeof Tur
   assert.equal(response.status, 200);
   return TurnFailureSchema.parse(await response.json());
 };
+
+test("a plan limit resends the same prompt and model at the reset after a Tenant restart", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1", {
+    oversubscribed: true,
+    channelProtocolOldest: CHANNEL_PROTOCOL_NEWEST,
+  });
+  host.quiet();
+  await world.idlesFor(IDLE_PAST_RETRIES_SECONDS);
+  const { sessionId } = await world.startSession({
+    prompt: "finish the five-hour task",
+    tags: [],
+    boxRetention: "Warm",
+  });
+  const first = host.takeOffer();
+  await host.claims(first);
+  const reset = Date.now() + HOUR;
+  const before = world.tenantRowsWritten();
+  await planLimit(host, first, reset);
+  const written = world.tenantRowsWritten() - before;
+  assert.ok(written <= 27, `one failure and one pending resend wrote ${written} rows`);
+  await host.answersSnapshot(sessionId);
+  assert.equal((await failure(world, first.turnId)).resendAt, new Date(reset).toISOString());
+  await world.restartTenant();
+
+  await world.tick(reset - Date.now() - 1);
+  await host.beats();
+  assert.equal(await world.alarmStep(), false);
+  assert.equal(host.received("TurnOffer").length, 0);
+  await world.tick(1);
+  assert.ok(await world.alarmStep());
+
+  const resent = await host.next("TurnOffer");
+  assert.equal(resent.sessionId, sessionId);
+  assert.notEqual(resent.turnId, first.turnId);
+  assert.equal(resent.model, first.model);
+  assert.equal(resent.prompt, first.prompt);
+  assert.equal((await world.turn(resent.turnId)).createdAt, reset);
+  const original = await failure(world, first.turnId);
+  assert.equal(original.reason, "PlanLimitReached");
+  assert.equal(original.resendAt, undefined);
+
+  await host.claims(resent);
+  const nextReset = Date.now() + HOUR;
+  await planLimit(host, resent, nextReset);
+  assert.equal((await failure(world, resent.turnId)).resendAt, new Date(nextReset).toISOString());
+  assert.equal((await failure(world, first.turnId)).resendAt, undefined);
+});
+
+test("a drained resend backs off for ten stored retries, then records its last refusal once", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
+  host.quiet();
+  await world.idlesFor(IDLE_PAST_RETRIES_SECONDS);
+  const { sessionId } = await world.startSession({ prompt: "finish through the deploy", tags: [] });
+  const first = host.takeOffer();
+  await host.claims(first);
+  const reset = Date.now() + MINUTE;
+  await planLimit(host, first, reset);
+  await host.answersSnapshot(sessionId);
+  const pending = () => ({
+    ...world
+      .tenantSql()
+      .exec<{ attempts: number; resend_at: string }>(
+        "SELECT attempts, resend_at FROM turn_resends WHERE turn_id = ?",
+        first.turnId,
+      )
+      .one(),
+  });
+  assert.deepEqual(pending(), { attempts: 0, resend_at: new Date(reset).toISOString() });
+  await world.releases.put("deploy-drain.json", JSON.stringify({ drainToken: "drain" }));
+
+  await world.tick(reset - Date.now());
+  const initialWrites = world.tenantRowsWritten();
+  const storage = world.tenantStorage(TENANT_ID);
+  const setAlarm = storage.setAlarm.bind(storage);
+  const rejected = t.mock.method(storage, "setAlarm", async (at: number | Date) => {
+    if (new Date(at).getTime() === reset + 30_000) throw new Error("retry alarm refused");
+    return setAlarm(at);
+  });
+  await assert.rejects(world.alarmStep(), /retry alarm refused/);
+  rejected.mock.restore();
+  assert.equal(world.tenantRowsWritten() - initialWrites, 2);
+  assert.deepEqual(pending(), { attempts: 1, resend_at: new Date(reset + 30_000).toISOString() });
+  assert.equal((await failure(world, first.turnId)).detail, "The five-hour plan limit was reached");
+  await world.restartTenant();
+
+  for (let attempt = 1; attempt <= 10; attempt++) {
+    const stored = pending();
+    const due = Date.parse(stored.resend_at);
+    assert.equal(stored.attempts, attempt);
+    if (attempt === 5) await world.restartTenant();
+    if (attempt === 10) {
+      world.tenantSql().exec(`CREATE TRIGGER refuse_start_refused BEFORE INSERT ON events
+        WHEN json_extract(NEW.payload, '$.event') = 'StartRefused'
+        BEGIN SELECT RAISE(ABORT, 'start refusal insert refused'); END`);
+    }
+    await world.tick(due - Date.now() - 1);
+    assert.equal(await world.alarmStep(), false);
+    await world.tick(1);
+    if (attempt === 10) {
+      await assert.rejects(world.alarmStep(), /start refusal insert refused/);
+      assert.deepEqual(pending(), stored);
+      assert.equal((await failure(world, first.turnId)).detail, "The five-hour plan limit was reached");
+      world.tenantSql().exec("DROP TRIGGER refuse_start_refused");
+      await world.restartTenant();
+    }
+    const writes = world.tenantRowsWritten();
+    assert.ok(await world.alarmStep());
+    const written = world.tenantRowsWritten() - writes;
+    if (attempt === 10) assert.ok(written <= 6, `the terminal refusal wrote ${written} rows and indexes`);
+    else assert.equal(written, 2);
+    if (attempt < 10) {
+      assert.deepEqual(pending(), {
+        attempts: attempt + 1,
+        resend_at: new Date(due + 30_000 * 2 ** attempt).toISOString(),
+      });
+    }
+    assert.equal(host.received("TurnOffer").length, 0);
+  }
+
+  assert.equal(world.tenantSql().exec("SELECT 1 FROM turn_resends").toArray().length, 0);
+  assert.equal((await failure(world, first.turnId)).resendAt, undefined);
+  const listed = await world.fetch(world.owner, "GET", "/v1/events?afterEventId=0&event=StartRefused");
+  const { events } = z.object({ events: StartRefusedEventSchema.array() }).parse(await listed.json());
+  assert.deepEqual(
+    events.map((event) => ({ operation: event.operation, refusal: event.refusal })),
+    [
+      {
+        operation: "Send",
+        refusal: {
+          code: "ImageNotReleased",
+          detail: "a deploy of the control plane is in progress, so no new session or turn starts until it ends",
+        },
+      },
+    ],
+  );
+  assert.equal(await world.alarmStep(), false);
+});
 
 test("a resend restores the session after the host drops its box", async (t) => {
   const world = await World.open({ limits: UNMETERED });
@@ -96,6 +239,35 @@ test("a plan limit with a reset at or before the failure has no pending resend",
   }
   assert.equal(await world.alarmStep(), false);
   assert.equal(host.received("TurnOffer").length, 0);
+});
+
+test("a queued follow-up runs after a plan-limit failure without scheduling a duplicate resend", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
+  host.quiet();
+  await world.idlesFor(IDLE_PAST_RETRIES_SECONDS);
+  const { sessionId } = await world.startSession({ prompt: "finish the five-hour task", tags: [] });
+  const first = host.takeOffer();
+  await host.claims(first);
+  const follow = await world.sendTurn(sessionId, "continue past the limit");
+  const reset = Date.now() + HOUR;
+  await planLimit(host, first, reset);
+  const queued = host.takeOffer();
+  assert.equal(queued.sessionId, sessionId);
+  assert.equal(queued.turnId, follow.turnId);
+  assert.equal(world.tenantSql().exec("SELECT 1 FROM turn_resends").toArray().length, 0);
+  assert.equal((await failure(world, first.turnId)).resendAt, undefined);
+  await host.claims(queued);
+  await host.finishes(queued);
+  assert.equal((await world.turn(follow.turnId)).state, "Completed");
+
+  await world.tick(reset - Date.now() - 1);
+  await host.beats();
+  assert.equal(await world.alarmStep(), false);
+  await world.tick(1);
+  assert.equal(await world.alarmStep(), false);
+  assert.equal(host.holds("TurnOffer"), false);
 });
 
 for (const [action, boxRetention] of [

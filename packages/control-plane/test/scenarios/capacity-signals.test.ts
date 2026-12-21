@@ -81,6 +81,39 @@ const foremanIdleOnFullHost = async (
   return { world, host, personaId, crew, extra, refuse, signals, takeCapacity, floor };
 };
 
+test("clearing the floor offers capacity once and consumes the wait, and completion clears the signal", async (t) => {
+  const { world, host, signals, takeCapacity, floor } = await foremanIdleOnFullHost(t, false, false, true, {});
+  const before = world.tenantRowsWritten();
+  await floor(DEFAULT_USAGE.memoryAvailableMib);
+  assert.equal(world.tenantRowsWritten() - before, 34);
+  assert.equal(signals(), 1);
+  const first = takeCapacity();
+
+  await floor(UNDER_FLOOR);
+  const secondBefore = world.tenantRowsWritten();
+  await floor(DEFAULT_USAGE.memoryAvailableMib);
+  assert.equal(world.tenantRowsWritten() - secondBefore, 1);
+  assert.equal(signals(), 1);
+  assert.equal(host.holds("TurnOffer"), false);
+  const sql = world.tenantSql();
+  assert.equal(sql.exec("SELECT COUNT(*) AS count FROM subscription_room_signals").one().count, 1);
+  await host.claims(first);
+  await host.says({
+    type: "TurnFailed",
+    turnId: first.turnId,
+    reason: "NotClaimed",
+    detail: "The host lost the claim reply.",
+    failedAt: new Date(Date.now()).toISOString(),
+  });
+  const reoffered = host.takeOffer();
+  assert.equal(reoffered.turnId, first.turnId);
+  await host.claims(reoffered);
+  assert.equal(sql.exec("SELECT COUNT(*) AS count FROM subscription_room_waits").one().count, 0);
+  assert.equal(sql.exec("SELECT COUNT(*) AS count FROM subscription_room_signals").one().count, 1);
+  await host.finishes(reoffered);
+  assert.equal(sql.exec("SELECT COUNT(*) AS count FROM subscription_room_signals").one().count, 0);
+});
+
 test("clearing the floor needs a wait, and a new refusal allows a later clearing to signal", async (t) => {
   const { host, refuse, signals, takeCapacity, floor } = await foremanIdleOnFullHost(t, false, false, true, {});
   await floor(DEFAULT_USAGE.memoryAvailableMib);

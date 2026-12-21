@@ -393,7 +393,7 @@ test("a folded head handed over to a host that must evict first adds a late send
   assert.equal(full.takeOffer().turnId, tight.turnId);
 });
 
-test("two starts on a host short of memory suspend one Idle box before the host replies", async (t) => {
+test("two starts on a host short of memory suspend one Idle box before the host replies, and the first start is offered once it is suspended", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "full", { usage: { ...DEFAULT_USAGE, memoryBudgetMib: 2 * BOX } });
@@ -410,9 +410,11 @@ test("two starts on a host short of memory suspend one Idle box before the host 
   host.report({ memoryHeldMib: 2 * BOX });
   await world.settle();
 
+  const turnIds: string[] = [];
   for (const prompt of ["first start", "second start"]) {
     const { started } = StartSessionResultSchema.parse(await world.tryStartSession({ prompt, tags: [] }));
     assert.equal(started.kind, "Started", JSON.stringify(started));
+    if (started.kind === "Started") turnIds.push(started.started.turn.turnId);
   }
   const [oldest] = idle;
   assert.ok(oldest);
@@ -420,4 +422,10 @@ test("two starts on a host short of memory suspend one Idle box before the host 
   assert.deepEqual(host.take("BoxSuspend"), { type: "BoxSuspend", ...box });
   assert.equal(host.received("BoxSuspend").length, 0, "the second start waits on the box already stopping");
   assert.equal(host.holds("TurnOffer"), false);
+
+  await host.says({ type: "BoxSuspended", ...box, diskBytes: DISK * MIB });
+  assert.equal(host.holds("BoxSuspend"), false, "the other Idle box waits for the host to report the room");
+  host.report({ memoryHeldMib: BOX, suspendedDiskMib: DISK });
+  await world.settle();
+  assert.equal(host.takeOffer().turnId, turnIds[0]);
 });

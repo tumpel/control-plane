@@ -7,7 +7,7 @@ import { transcriptPrefix } from "../../src/transcript.ts";
 import { INSTALLATION_ID, installApp } from "./harness/github.ts";
 import { request } from "./harness/server.ts";
 import { type Host, SETTINGS, TENANT_ID, World } from "./harness/world.ts";
-import { mcpPersona } from "./signal-fixtures.ts";
+import { mcpPersona, startBox } from "./signal-fixtures.ts";
 import { statusTrigger } from "./trigger-fixtures.ts";
 
 const WEBHOOK_SECRET = "sessions-webhook-secret";
@@ -209,6 +209,41 @@ test("a subscription wakes a Suspended session on the host holding its retained 
   await host1.finishes(delivery);
   assert.equal((await world.session(foreman.sessionId)).state, "Idle");
   assert.ok((await world.subscription(subscription.subscriptionId)).cursorEventId > subscription.cursorEventId);
+});
+
+test("SessionArchived reaches a crew listener while the source session's subscription stays Active", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const personaId = await mcpPersona(world);
+  const listener = await startBox(world, host, personaId, "listen for archives", "Auto", ["role:listener"]);
+  await host.finishes(listener.offer);
+  const source = await startBox(world, host, personaId, "archive this source", "Auto", ["crew:archive-events"]);
+  await host.finishes(source.offer);
+  await world.subscribe(listener.session, {
+    prompt: "react to the source archive",
+    goal: "the archive is handled",
+    events: ["SessionArchived"],
+    crewTags: ["crew:archive-events"],
+  });
+  const sourceSubscription = await world.subscribe(source.session, {
+    prompt: "source subscription",
+    goal: "the source work is done",
+    events: ["TurnCompleted"],
+    crewTags: [],
+  });
+
+  const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${source.session.sessionId}/archive`);
+
+  assert.equal(archived.status, 200, await archived.clone().text());
+  assert.equal((await world.subscription(sourceSubscription.subscriptionId)).state, "Active");
+  assert.equal(host.holds("TurnOffer"), true);
+  const delivery = host.takeOffer();
+  assert.equal(delivery.sessionId, listener.session.sessionId);
+  assert.match(delivery.prompt, /"event":"SessionArchived"/);
+  assert.match(delivery.prompt, new RegExp(`"sessionId":"${source.session.sessionId}"`));
+  await host.claims(delivery);
+  await host.finishes(delivery);
 });
 
 test("a person's archive ends the session's Active and Paused subscriptions and deletes its targeted trigger, so a crew turn wakes nothing", async (t) => {

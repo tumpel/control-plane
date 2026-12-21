@@ -964,11 +964,11 @@ const startRow = (sessionId: string, start: AdmittedStart, hostId: string, boxId
 
 type AttemptTarget = { kind: "Warm" } | { kind: "Placed"; host: HostRecord; boxId: string };
 
-type Drain = { reads: DrainReads | null; refused: Set<string> };
+type Drain = { reads: DrainReads | null; refused: Set<string>; evicts: boolean };
 
 const DISPATCH_ATTEMPTS = 2;
 
-const newDrain = (): Drain => ({ reads: null, refused: new Set() });
+const newDrain = (): Drain => ({ reads: null, refused: new Set(), evicts: true });
 
 const undelivered = (host: string, sent: Exclude<OfferSent, "Sent">): [TurnFailureReason, string] => {
   if (sent === "Incompatible")
@@ -2379,6 +2379,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return null;
     }
     if (placement.evict.length > 0) {
+      if (!drain.evicts) return null;
       await this.evictBoxes(tenantId, placement.evict, now);
       this.drainCommitted(tenantId, drain);
       return null;
@@ -2547,13 +2548,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const next = freed ? null : this.nextQueued(sessionId);
     if (next !== null) await this.runQueued(tenantId, next);
     if (settled === null) return;
-    await this.roomAvailable(tenantId, settled.host_id, freed);
+    await this.roomAvailable(tenantId, settled.host_id, freed, false);
   }
 
-  protected async roomAvailable(tenantId: string, hostId: string, held: boolean): Promise<void> {
+  protected async roomAvailable(tenantId: string, hostId: string, held: boolean, evicts = true): Promise<void> {
     await this.offerRoomed(tenantId, hostId, "Wait");
     await this.offerRoomedSetup(tenantId, hostId, "Wait");
-    if (held) await this.offerHeld(tenantId, null);
+    if (held) await this.offerHeld(tenantId, null, { ...newDrain(), evicts });
   }
 
   protected async offerHeld(tenantId: string, sessionIds: string[] | null, drain: Drain = newDrain()): Promise<void> {
@@ -4306,7 +4307,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     });
     if (!inserted) return { kind: "NotFound" };
     const { hosts, usages } = admitted;
-    await this.offerHeld(tenantId, null, { reads: { hosts, usages, held: this.heldBoxes() }, refused: new Set() });
+    await this.offerHeld(tenantId, null, {
+      reads: { hosts, usages, held: this.heldBoxes() },
+      refused: new Set(),
+      evicts: true,
+    });
     const placed = this.getTurn(tenantId, turnId);
     if (placed !== null)
       return { kind: "Started", started: { session: this.presentSession(tenantId, sessionId), turn: placed } };
