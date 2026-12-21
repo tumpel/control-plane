@@ -14,6 +14,7 @@ const harness = createTestHarness({
         ACCESS_AUD: edge.audience,
         ACCESS_PROOF_COMMON_NAME: edge.clientId,
         API_ORIGIN: edge.origin,
+        DASHBOARD_ORIGIN: "http://dashboard.localhost",
       },
     },
   ],
