@@ -17,6 +17,9 @@ const idleForemenOnPressedHost = async (t: TestContext, n: number) => {
   const cold = await startBox(world, host, personaId, "wait for room", "Auto", ["crew:x"]);
   await host.finishes(cold.offer);
   await host.dropsIdleBox(cold.offer);
+  const victim = await startBox(world, host, personaId, "end before the foremen", "Auto");
+  await host.finishes(victim.offer);
+  await world.tick(1000);
   const foremen = [];
   for (let index = 0; index < n; index++) {
     const foreman = await startBox(world, host, personaId, "plan the work", "Warm");
@@ -31,6 +34,11 @@ const idleForemenOnPressedHost = async (t: TestContext, n: number) => {
   }
   host.report({ memoryAvailableMib: UNDER_FLOOR });
   await world.settle();
+  assert.deepEqual(
+    host.take("BoxSuspend"),
+    { type: "BoxSuspend", sessionId: victim.session.sessionId, boxId: victim.offer.boxId },
+    "memory pressure suspends the Idle box whose turn ended first, and no Foreman's",
+  );
   return { world, host, foremen, cold };
 };
 

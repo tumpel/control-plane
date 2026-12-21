@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BoxDiskLimit, BoxMemoryLimit, PersonaSummarySchema, TriggerSchema } from "@tumpel/schemas";
+import { BoxDiskLimit, PersonaSummarySchema, TriggerSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { listItems } from "../listed.ts";
-import { failsSnapshot, SnapshotRequestSchema } from "./harness/snapshots.ts";
+import { SnapshotRequestSchema } from "./harness/snapshots.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 import { statusTrigger } from "./trigger-fixtures.ts";
+
+const IDLE_SECONDS = 300;
 
 test("a send to a stopping session waits Offered and runs once the session reads Stopped", async (t) => {
   const world = await World.open();
@@ -161,10 +163,13 @@ test("a stop with cancelTurn of a triggered start that waits for an eviction sto
   await world.startSession({ prompt: "keep work on the box", tags: [] });
   const idle = host.takeOffer();
   await host.claims(idle);
-  await host.completes(idle);
-  await failsSnapshot(host, SnapshotRequestSchema.parse(host.take("SnapshotRequest")).snapshotId);
-  await failsSnapshot(host, SnapshotRequestSchema.parse(host.take("SnapshotRequest")).snapshotId);
-  host.report({ memoryHeldMib: BoxMemoryLimit.DefaultMib, diskHeldMib: BoxDiskLimit.DefaultMib });
+  await host.finishes(idle);
+  await world.tick(IDLE_SECONDS * 1000);
+  assert.ok(await world.alarmStep());
+  const retained = { sessionId: idle.sessionId, boxId: idle.boxId };
+  assert.deepEqual(await host.next("BoxSuspend"), { type: "BoxSuspend", ...retained });
+  await host.says({ type: "BoxSuspended", ...retained, diskBytes: BoxDiskLimit.DefaultMib * 1024 ** 2 });
+  host.report({ memoryHeldMib: 0, diskHeldMib: 0, suspendedDiskMib: BoxDiskLimit.DefaultMib });
   await world.settle();
   const [persona] = listItems(PersonaSummarySchema).parse(
     await (await world.fetch(world.owner, "GET", "/v1/personas")).json(),
@@ -208,10 +213,9 @@ test("a stop with cancelTurn of a triggered start that waits for an eviction sto
   await world.call("stopSession", { ...stop, now: Date.now() });
   assert.equal((await world.session(session.sessionId)).state, "Stopped");
 
-  await host.answersSnapshot(idle.sessionId);
-  host.take("BoxTeardown");
+  assert.deepEqual(host.take("BoxTeardown"), { type: "BoxTeardown", ...retained });
   await host.dropsIdleBox(idle);
-  host.report({ memoryHeldMib: 0, diskHeldMib: 0 });
+  host.report({ suspendedDiskMib: 0 });
   await world.settle();
   const resent = await world.sendTurn(session.sessionId, "run after all");
   await world.settle();

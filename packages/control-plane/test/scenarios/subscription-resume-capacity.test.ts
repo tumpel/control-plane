@@ -52,8 +52,15 @@ const fixture = async (t: TestContext) => {
         )
         .one().event_id,
     );
+  const victim = await startBox(world, host, personaId, "make room under pressure", "Auto");
+  await host.finishes(victim.offer);
   host.report({ memoryAvailableMib: UNDER_FLOOR });
   await world.settle();
+  assert.deepEqual(
+    host.take("BoxSuspend"),
+    { type: "BoxSuspend", sessionId: victim.session.sessionId, boxId: victim.offer.boxId },
+    "memory pressure suspends the Idle box before the Running Foreman",
+  );
   const refuse = async (sessionId = cold.session.sessionId): Promise<number> => {
     const refused = await world.fetch(
       world.owner,

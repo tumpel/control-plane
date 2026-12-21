@@ -5,7 +5,7 @@ import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { type Host, type TurnOffer, World } from "./harness/world.ts";
 
 const DISK_BUDGET = BoxDiskLimit.DefaultMib / 2 + 2048;
-const RETAINED_MIB = 8192;
+const RETAINED_MIB = BoxDiskLimit.DefaultMib;
 const IDLE_SECONDS = 60;
 
 const idlesAfter = async (world: World, idleSeconds: number): Promise<void> => {
