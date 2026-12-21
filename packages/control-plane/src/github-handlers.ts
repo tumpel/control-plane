@@ -117,10 +117,12 @@ import { htmlPage } from "./pages";
 import {
   cursorOf,
   cursorPosition,
+  keysOf,
   listedPage,
   listQuery,
   orderedBy,
   PAGE_LIMIT,
+  type Position,
   pagedQuery,
   textMatches,
 } from "./paging.ts";
@@ -347,7 +349,7 @@ const repositoriesOf = async (
 const handleRepositories = async (caller: Caller, url: URL, env: Env): Promise<Response> => {
   const query = listQuery(
     url,
-    pagedQuery(GitHubRepositoryListQuerySchema, "NameAscending", () => 2),
+    pagedQuery(GitHubRepositoryListQuerySchema, "NameAscending", (position) => keysOf(position.key).length === 2),
     "githubConnection.listRepositories",
     { flags: ["private"] },
   );
@@ -375,25 +377,20 @@ const handleRepositories = async (caller: Caller, url: URL, env: Env): Promise<R
   return json(GitHubRepositoryPageSchema.parse(page));
 };
 
-const issuePageOf = (after: string, order: string): number | null => {
-  const position = cursorPosition(after, order);
-  return position !== null && position.id === "page" && Number.isSafeInteger(position.key) && Number(position.key) > 1
-    ? Number(position.key)
-    : null;
-};
+const ISSUE_OFFSET = "offset";
 
-const badIssueCursor = (): Response =>
-  problem(400, {
-    code: "InvalidRequest",
-    title: "Invalid list query",
-    detail: "githubConnection.listIssues refused the query: after: Use the next cursor from a page in the same order",
-    fix: "Pass the previous page's nextCursor as after",
-  });
+const issueOffsetOf = (position: Position): number | null =>
+  position.id === ISSUE_OFFSET &&
+  typeof position.key === "number" &&
+  Number.isSafeInteger(position.key) &&
+  position.key > 0
+    ? position.key
+    : null;
 
 const handleIssues = async (caller: Caller, url: URL, env: Env, owner: string, name: string): Promise<Response> => {
   const query = listQuery(
     url,
-    pagedQuery(GitHubIssueListQuerySchema, "UpdatedDescending"),
+    pagedQuery(GitHubIssueListQuerySchema, "UpdatedDescending", (position) => issueOffsetOf(position) !== null),
     "githubConnection.listIssues",
     {
       lists: ["label"],
@@ -425,22 +422,21 @@ const handleIssues = async (caller: Caller, url: URL, env: Env, owner: string, n
   if (minted.kind === "NoToken") return notConnected();
   if (minted.kind !== "Minted") return unreadable(minted.detail);
   const { search, label = [], order = "UpdatedDescending", limit = PAGE_LIMIT, after } = query.value;
-  const page = after === undefined ? 1 : issuePageOf(after, order);
-  if (page === null) return badIssueCursor();
+  const position = after === undefined ? null : cursorPosition(after, order);
   const read = await listOpenIssues(fetcher, env.GITHUB_API_ORIGIN, minted.token, target, {
     sort: order.startsWith("Number") ? "created" : "updated",
     direction: order.endsWith("Ascending") ? "asc" : "desc",
     labels: label,
-    perPage: limit,
-    page,
+    search,
+    offset: position === null ? 0 : (issueOffsetOf(position) ?? 0),
+    limit,
   });
   if (!read.ok) return unreadable(read.detail);
+  const { issues, nextOffset } = read.value;
   return json(
     GitHubIssuePageSchema.parse({
-      items: read.value.issues
-        .map((issue) => GitHubIssueSchema.parse(issue))
-        .filter((issue) => textMatches(search, issue.title, String(issue.issueNumber))),
-      nextCursor: read.value.more ? cursorOf(order, { id: "page", key: page + 1 }) : null,
+      items: issues.map((issue) => GitHubIssueSchema.parse(issue)),
+      nextCursor: nextOffset === null ? null : cursorOf(order, { id: ISSUE_OFFSET, key: nextOffset }),
     }),
   );
 };

@@ -1,5 +1,5 @@
 import { asc, type Column, desc, or, type SQL, sql } from "drizzle-orm";
-import type { z } from "zod";
+import { z } from "zod";
 import { issues, type Parsed, problem, queryOf } from "./http.ts";
 
 export interface PageQuery {
@@ -29,33 +29,34 @@ const isTextOrder = (order: string): boolean => TEXT_ORDER.test(order);
 
 const isDescending = (order: string): boolean => order.endsWith("Descending");
 
-const keysOf = (key: Key | readonly Key[]): readonly Key[] =>
+export const keysOf = (key: Key | readonly Key[]): readonly Key[] =>
   typeof key === "string" || typeof key === "number" ? [key] : key;
 
-const isKey = (part: Key | null): part is Key => part !== null;
+const CursorSchema = z.tuple([z.string(), z.string()], z.union([z.string(), z.number()]));
 
-const hexOf = (bytes: Uint8Array): string => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+const fromBase64Url = (text: string): Uint8Array =>
+  Uint8Array.from(atob(text.replaceAll("-", "+").replaceAll("_", "/")), (char) => char.charCodeAt(0));
 
-const encodePart = (part: Key): string =>
-  typeof part === "number" ? `n${part}` : `s${hexOf(new TextEncoder().encode(part))}`;
-
-const decodePart = (part: string): Key | null => {
-  if (/^n-?\d{1,16}$/.test(part)) return Number(part.slice(1));
-  if (!/^s(?:[0-9a-f]{2})*$/.test(part)) return null;
-  const bytes = Uint8Array.from(part.slice(1).match(/../g) ?? [], (pair) => Number.parseInt(pair, 16));
-  const text = new TextDecoder().decode(bytes);
-  return hexOf(new TextEncoder().encode(text)) === part.slice(1) ? text : null;
+const parsedCursor = (after: string): unknown => {
+  if (!/^[A-Za-z0-9_-]+$/.test(after)) return null;
+  try {
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(fromBase64Url(after)));
+  } catch {
+    return null;
+  }
 };
 
 export const cursorOf = (order: string, { id, key }: Position): string =>
-  [order, ...[id, ...keysOf(key)].map(encodePart)].join(":");
+  btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify([order, id, ...keysOf(key)]))))
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replace(/=+$/, "");
 
 export const cursorPosition = (after: string, order: string): Position | null => {
-  const [cursorOrder, ...parts] = after.split(":");
-  if (cursorOrder !== order || parts.length < 2) return null;
-  const [id, ...decoded] = parts.map(decodePart);
-  const key = decoded.filter(isKey);
-  if (typeof id !== "string" || key.length !== decoded.length) return null;
+  const cursor = CursorSchema.safeParse(parsedCursor(after));
+  if (!cursor.success) return null;
+  const [cursorOrder, id, ...key] = cursor.data;
+  if (cursorOrder !== order || key.length === 0) return null;
   const [only] = key;
   return { id, key: key.length === 1 && only !== undefined ? only : key };
 };
@@ -65,13 +66,13 @@ const CURSOR_ISSUE = { path: ["after"], message: "Use the next cursor from a pag
 export const pagedQuery = <Shape extends z.ZodRawShape>(
   schema: z.ZodObject<Shape>,
   defaultOrder: string,
-  keyCount: (order: string) => number = () => 1,
+  accepts: (position: Position, order: string) => boolean = (position) => keysOf(position.key).length === 1,
 ) =>
   schema.strict().refine((query: PageQuery) => {
     const { after, order = defaultOrder } = query;
     if (after === undefined) return true;
     const position = cursorPosition(after, order);
-    return position !== null && keysOf(position.key).length === keyCount(order);
+    return position !== null && accepts(position, order);
   }, CURSOR_ISSUE);
 
 export interface QueryShape {

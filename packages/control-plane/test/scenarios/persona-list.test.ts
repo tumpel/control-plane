@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PersonaMetadataListSchema } from "@tumpel/schemas";
+import { PersonaMetadataListSchema, PersonaPageSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { World } from "./harness/world.ts";
 
@@ -45,4 +45,38 @@ test("MCP lists file metadata without content or SQL writes", async (t) => {
   const [listed] = PersonaMetadataListSchema.parse(JSON.parse(text)).items;
   assert.equal(listed?.personaId, persona.personaId);
   assert.equal(listed?.files[0]?.path, ".claude/CLAUDE.md");
+});
+
+test("a name-ordered persona page whose last name starts with a byte-order mark continues through its cursor", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const listed = await world.fetch(world.owner, "GET", "/v1/personas");
+  const [defaults] = PersonaPageSchema.parse(await listed.json()).items;
+  assert.ok(defaults);
+  for (const name of ["﻿alpha", "beta"]) {
+    const created = await world.fetch(
+      world.owner,
+      "POST",
+      "/v1/personas",
+      JSON.stringify({
+        name,
+        harness: "ClaudeCode",
+        secretSetId: defaults.secretSetId,
+        secretSetIds: [defaults.secretSetId],
+        connectorIds: [],
+      }),
+    );
+    assert.equal(created.status, 200, await created.clone().text());
+  }
+  const names: string[] = [];
+  let after: string | null = "";
+  while (after !== null) {
+    const query = new URLSearchParams({ order: "NameAscending", limit: "1", ...(after === "" ? {} : { after }) });
+    const page = await world.fetch(world.owner, "GET", `/v1/personas?${query}`);
+    assert.equal(page.status, 200, await page.clone().text());
+    const { items, nextCursor } = PersonaPageSchema.parse(await page.json());
+    names.push(...items.map(({ name }) => name));
+    after = nextCursor;
+  }
+  assert.deepEqual([...names].sort(), ["﻿alpha", "beta", defaults.name].sort());
 });

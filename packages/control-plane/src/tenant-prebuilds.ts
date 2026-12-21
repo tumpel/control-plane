@@ -243,10 +243,9 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
         "Dispatched",
         now,
       );
-      const db = durableDb(this.ctx.storage, tenantSchema);
-      db.insert(prebuildSessions).values({ prebuildId: commit.prebuildId, sessionId, createdAt: now }).run();
-      db.insert(prebuildStarters)
-        .values({ prebuildId: commit.prebuildId, principalId: input.principalId, createdAt: now })
+      durableDb(this.ctx.storage, tenantSchema)
+        .insert(prebuildSessions)
+        .values({ prebuildId: commit.prebuildId, sessionId, createdAt: now })
         .run();
     });
     if (begun.kind === "TagsOverLimit") {

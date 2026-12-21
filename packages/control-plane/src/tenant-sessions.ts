@@ -3731,8 +3731,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected readHostUsage(tenantId: string, hostIds: readonly string[]): ReportedHostUsage[] {
     const { hostReports } = tenantSchema;
     const now = Date.now();
-    return this.hostUsageRows(null, null, {
-      where: inJsonList(hostReports.hostId, hostIds),
+    return this.hostUsageRows(null, hostIds, {
+      where: undefined,
       orderBy: [asc(hostReports.createdAt), asc(hostReports.hostId)],
       limit: -1,
     }).map((row) => this.toHostUsage(tenantId, row, now));
@@ -3771,7 +3771,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private hostUsageWithout(tenantId: string, sessionId: string | null, hostId: string | null): ReportedHostUsage[] {
     const now = Date.now();
-    return this.hostUsageRows(sessionId, hostId, null).map((row) => this.toHostUsage(tenantId, row, now));
+    return this.hostUsageRows(sessionId, hostId === null ? null : [hostId], null).map((row) =>
+      this.toHostUsage(tenantId, row, now),
+    );
   }
 
   private toHostUsage(
@@ -3802,7 +3804,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  private hostUsageRows(sessionId: string | null, hostId: string | null, listing: HostUsageListing | null) {
+  private hostUsageRows(sessionId: string | null, hostIds: readonly string[] | null, listing: HostUsageListing | null) {
     const { claudeSetups, claudeSetupWaits, hostDiskFree, hostReports } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const boxes = db
@@ -3820,7 +3822,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         and(
           inArray(sessions.state, ["Starting", "Running", "Idle", "Stopping"]),
           query`${sessions.sessionId} is not ${sessionId}`,
-          hostId === null ? undefined : eq(sessions.hostId, hostId),
+          hostIds === null ? undefined : inJsonList(sessions.hostId, hostIds),
         ),
       )
       .unionAll(
@@ -3836,7 +3838,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
           .where(
             and(
               inArray(claudeSetups.state, ["Starting", "AwaitingCode", "Minting"]),
-              hostId === null ? undefined : eq(claudeSetups.hostId, hostId),
+              hostIds === null ? undefined : inJsonList(claudeSetups.hostId, hostIds),
               notExists(
                 db
                   .select({ setupId: claudeSetupWaits.claudeSetupId })
@@ -3876,7 +3878,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .from(hostReports)
       .leftJoin(totals, eq(totals.hostId, hostReports.hostId))
       .leftJoin(hostDiskFree, eq(hostDiskFree.hostId, hostReports.hostId))
-      .where(and(hostId === null ? undefined : eq(hostReports.hostId, hostId), listing?.where))
+      .where(and(hostIds === null ? undefined : inJsonList(hostReports.hostId, hostIds), listing?.where))
       .orderBy(...(listing?.orderBy ?? [asc(hostReports.createdAt), asc(hostReports.hostId)]))
       .limit(listing?.limit ?? -1)
       .all();
@@ -4686,9 +4688,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     });
   }
 
-  private steerProjection(turnId: string): (row: typeof tenantSchema.steers.$inferSelect) => Steer {
-    const turn = this.turnRow(turnId);
-    const ended = turn !== null && turn.state !== "Running" && turn.state !== "Offered";
+  private steerProjection(turnId: string, ended: boolean): (row: typeof tenantSchema.steers.$inferSelect) => Steer {
     return ({ steerId, prompt, createdAt, delivered }) => {
       const state: SteerState = delivered === 1 ? "Delivered" : ended ? "TurnEnded" : "Pending";
       return { steerId, turnId, prompt, state, createdAt };
@@ -4729,10 +4729,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     after,
     state,
   }: TenantInput<"listSteers">): TenantResult<"listSteers"> {
-    if (this.getTurn(tenantId, turnId) === null) return { steers: null, nextCursor: null };
-    const turn = this.turnRow(turnId);
-    const ended = turn !== null && turn.state !== "Running" && turn.state !== "Offered";
-    const steerOf = this.steerProjection(turnId);
+    const turn = this.getTurn(tenantId, turnId);
+    if (turn === null) return { steers: null, nextCursor: null };
+    const ended = turn.state !== "Running" && turn.state !== "Offered";
+    const steerOf = this.steerProjection(turnId, ended);
     const { steers } = tenantSchema;
     const inState =
       state === undefined
@@ -4766,7 +4766,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .where(and(eq(steers.turnId, turnId), eq(steers.delivered, 0)))
         .orderBy(asc(steers.createdAt), asc(steers.steerId))
         .all()
-        .map(this.steerProjection(turnId));
+        .map(this.steerProjection(turnId, false));
       if (pending.length === 0) return { kind: "Taken", prompts: [] };
 
       db.update(steers)
