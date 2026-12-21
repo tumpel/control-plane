@@ -81,7 +81,7 @@ const files = (local: Record<string, string>) => ({
     source: "Inline",
     mediaType: "text/plain",
     from,
-    content: Buffer.from(text).toString("base64"),
+    content: text,
   })),
   digests: Object.entries(local).map(([from, text]) => ({
     from,
@@ -358,7 +358,7 @@ test("a taken name, a repeated member, two credentials for one provider and dele
 test("a persona file at a path its harness does not read is refused, a stored file must be in the store, and a read returns every file's bytes", async () => {
   const [set] = SecretSetPageSchema.parse(await getJson("/v1/secret-sets")).items;
   assert.ok(set);
-  const content = Buffer.from("{}").toString("base64");
+  const content = "{}";
   const base = { name: "Files", harness: "ClaudeCode", secretSetId: set.secretSetId, connectorIds: [] };
   const misplaced = await world.postJson(
     "/v1/personas",
@@ -407,7 +407,7 @@ test("a persona file at a path its harness does not read is refused, a stored fi
       source: "Inline",
       mediaType: "text/plain",
       path: ".claude/CLAUDE.md",
-      content: Buffer.from(REVIEWER_MEMORY).toString("base64"),
+      content: REVIEWER_MEMORY,
     },
     {
       source: "Stored",
@@ -420,7 +420,7 @@ test("a persona file at a path its harness does not read is refused, a stored fi
   assert.equal(both.status, 200);
   const [memory, settings] = PersonaSchema.parse(await getJson(`/v1/personas/${persona.personaId}`)).files;
   assert.ok(memory?.source === "Inline");
-  assert.equal(memory.content, Buffer.from(REVIEWER_MEMORY).toString("base64"));
+  assert.equal(memory.content, REVIEWER_MEMORY);
   assert.ok(settings?.source === "Stored");
   const download = new URL(settings.downloadUrl);
   assert.equal(download.searchParams.get("X-Tumpel-Method"), "GET");
@@ -447,7 +447,7 @@ test("tumpel persona get output without its server fields creates a copy with th
           source: "Inline",
           mediaType: "text/plain",
           path: ".claude/CLAUDE.md",
-          content: Buffer.from(REVIEWER_MEMORY).toString("base64"),
+          content: REVIEWER_MEMORY,
         },
         {
           source: "Stored",
@@ -466,7 +466,7 @@ test("tumpel persona get output without its server fields creates a copy with th
   const original = PersonaSchema.parse(await getJson(`/v1/personas/${personaId}`));
   const [memory] = original.files;
   assert.ok(memory?.source === "Inline");
-  assert.equal(Buffer.from(memory.content, "base64").toString(), REVIEWER_MEMORY);
+  assert.equal(memory.content, REVIEWER_MEMORY);
 
   const { personaId: _id, tenantId: _tenant, createdAt: _created, updatedAt: _updated, ...written } = original;
   const copy = {
@@ -541,7 +541,7 @@ test("secret-set set-member writes one member from stdin and keeps the rest, and
         source: "Inline",
         mediaType: "text/plain",
         path: ".claude/CLAUDE.md",
-        content: Buffer.from(REVIEWER_MEMORY).toString("base64"),
+        content: REVIEWER_MEMORY,
       },
     ],
   };

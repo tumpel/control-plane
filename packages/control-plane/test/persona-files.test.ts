@@ -6,10 +6,12 @@ import { ANTIGRAVITY_VERSION, CLAUDE_CODE_VERSION, catalogEntry } from "../src/h
 import {
   type BlobStore,
   checkFiles,
+  inlineSent,
   type PersonaFileWrite,
   patchFiles,
   personaFileKey,
   readPersona,
+  selectsUtf8,
   storeFiles,
 } from "../src/persona-files.ts";
 
@@ -23,7 +25,7 @@ const inline = (path: string, bytes: number): PersonaFileWrite => ({
   source: "Inline",
   path,
   mediaType: "text/markdown",
-  content: Buffer.alloc(bytes, "a").toString("base64"),
+  content: "a".repeat(bytes),
 });
 
 const stored = (path: string, sizeBytes: number): PersonaFileWrite => ({
@@ -201,7 +203,7 @@ test("a read returns a file at the inline cap as an Inline write with its bytes,
       source: "Inline",
       path: ".claude/CLAUDE.md",
       mediaType: "text/markdown",
-      content: Buffer.from(small).toString("base64"),
+      content: "s".repeat(PersonaFileLimit.InlineFileBytes),
       digest: smallDigest,
       sizeBytes: small.byteLength,
       createdAt: now,
@@ -251,4 +253,118 @@ test("an edit replaces the one occurrence of oldText and stores the result, and 
   const notText = await patchFiles(blobs, "t1", [binary], edit("a"), "test");
   assert.ok(!notText.ok);
   assert.equal(notText.problem.title, "Persona file is not text");
+});
+
+test("a text file's inline content is its UTF-8 text, so abcd stores the four bytes 61 62 63 64 through a persona write and a read returns the text", async () => {
+  const checked = await checkFiles(
+    claudeCode,
+    [{ source: "Inline", path: ".claude/CLAUDE.md", mediaType: "text/plain", content: "abcd" }],
+    "test",
+  );
+  assert.ok(checked.ok);
+  const store = new MemoryBlobs();
+  const kept = await storeFiles(store, "tenant-1", checked.files, "test");
+  assert.ok(kept.ok);
+  const [file] = kept.files;
+  assert.ok(file !== undefined);
+  assert.deepEqual([...(store.blobs.get(personaFileKey("tenant-1", file.digest)) ?? [])], [0x61, 0x62, 0x63, 0x64]);
+  assert.equal(file.sizeBytes, 4);
+
+  const now = Date.parse("2026-11-17T12:00:00Z");
+  const persona = await readPersona(
+    { STORE: store, R2_BUCKET_NAME: "tumpel-sessions", R2_STUB_ORIGIN: "https://r2.example.test" },
+    {
+      personaId: "persona-1",
+      connectorIds: [],
+      toolIds: [],
+      tenantId: "tenant-1",
+      name: "Reviewer",
+      harness: "ClaudeCode",
+      secretSetId: "set-1",
+      secretSetIds: ["set-1"],
+      boxRetention: "Auto",
+      tumpelMcp: false,
+      files: [{ ...file, createdAt: now, updatedAt: now }],
+      createdAt: now,
+      updatedAt: now,
+    },
+    now,
+  );
+  assert.deepEqual(
+    persona.files.map((read) => (read.source === "Inline" ? read.content : null)),
+    ["abcd"],
+  );
+});
+
+test("config apply reads a text file's inline content as UTF-8 text, so abcd is the four bytes 61 62 63 64", async () => {
+  assert.deepEqual(await inlineSent("text/plain", "abcd"), {
+    mediaType: "text/plain",
+    digest: createHash("sha256")
+      .update(Buffer.from([0x61, 0x62, 0x63, 0x64]))
+      .digest("hex"),
+    sizeBytes: 4,
+    content: "abcd",
+  });
+  assert.equal(await inlineSent("application/octet-stream", "not base64!"), null);
+});
+
+test("an application/octet-stream file round-trips its base64 through a write and a read", async () => {
+  const bytes = Buffer.from([0x00, 0xff, 0x10, 0x80]);
+  const content = bytes.toString("base64");
+  const checked = await checkFiles(
+    claudeCode,
+    [{ source: "Inline", path: ".claude/CLAUDE.md", mediaType: "application/octet-stream", content }],
+    "test",
+  );
+  assert.ok(checked.ok);
+  const store = new MemoryBlobs();
+  const kept = await storeFiles(store, "tenant-1", checked.files, "test");
+  assert.ok(kept.ok);
+  const [file] = kept.files;
+  assert.ok(file !== undefined);
+  assert.deepEqual([...(store.blobs.get(personaFileKey("tenant-1", file.digest)) ?? [])], [...bytes]);
+
+  const now = Date.parse("2026-11-17T12:00:00Z");
+  const persona = await readPersona(
+    { STORE: store, R2_BUCKET_NAME: "tumpel-sessions", R2_STUB_ORIGIN: "https://r2.example.test" },
+    {
+      personaId: "persona-1",
+      connectorIds: [],
+      toolIds: [],
+      tenantId: "tenant-1",
+      name: "Reviewer",
+      harness: "ClaudeCode",
+      secretSetId: "set-1",
+      secretSetIds: ["set-1"],
+      boxRetention: "Auto",
+      tumpelMcp: false,
+      files: [{ ...file, createdAt: now, updatedAt: now }],
+      createdAt: now,
+      updatedAt: now,
+    },
+    now,
+  );
+  assert.deepEqual(
+    persona.files.map((read) => (read.source === "Inline" ? read.content : null)),
+    [content],
+  );
+});
+
+test("the media type selects UTF-8 for text, json and xml families and the listed application types, case-insensitively", () => {
+  for (const mediaType of [
+    "text/plain",
+    "Text/Markdown",
+    "application/json",
+    "application/vnd.api+json",
+    "image/svg+xml",
+    "application/xml",
+    "application/yaml",
+    "application/toml",
+    "application/javascript; charset=utf-8",
+  ]) {
+    assert.equal(selectsUtf8(mediaType), true, mediaType);
+  }
+  for (const mediaType of ["application/octet-stream", "image/png", "application/zip", "application/jsonl"]) {
+    assert.equal(selectsUtf8(mediaType), false, mediaType);
+  }
 });

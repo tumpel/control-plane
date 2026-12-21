@@ -163,7 +163,7 @@ const sent = (content: string): SentFile => ({
   mediaType: "text/markdown",
   digest: createHash("sha256").update(content).digest("hex"),
   sizeBytes: Buffer.byteLength(content),
-  content: Buffer.from(content).toString("base64"),
+  content,
 });
 
 const heldFile = (path: string, content: string) => ({

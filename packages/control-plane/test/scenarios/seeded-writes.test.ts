@@ -573,7 +573,7 @@ test("Personas_update replaces a persona written at an older migration step", as
 test("Personas_patchFile and Personas_uploadFile add files to a seeded persona", async (t) => {
   const world = await seeded(t);
   const path = `/v1/personas/${world.known.personaIds[0]}`;
-  const content = Buffer.from("Review carefully.\n").toString("base64");
+  const content = "Review carefully.\n";
   const patched = PersonaSchema.parse(
     await send(world, "POST", `${path}/file-patches`, {
       kind: "Put",

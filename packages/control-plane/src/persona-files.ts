@@ -58,6 +58,52 @@ export const sha256Hex = async (bytes: Uint8Array<ArrayBuffer>): Promise<string>
     .map((byte) => byte.toString(16).padStart(2, "0"))
     .join("");
 
+const UTF8_APPLICATION_TYPES: ReadonlySet<string> = new Set([
+  "application/javascript",
+  "application/ecmascript",
+  "application/yaml",
+  "application/toml",
+  "application/csv",
+  "application/x-www-form-urlencoded",
+]);
+
+export const selectsUtf8 = (mediaType: string): boolean => {
+  const essence = (mediaType.split(";")[0] ?? "").trim().toLowerCase();
+  const slash = essence.indexOf("/");
+  if (slash < 0) return false;
+  const type = essence.slice(0, slash);
+  const subtype = essence.slice(slash + 1);
+  return (
+    type === "text" ||
+    subtype === "json" ||
+    subtype === "xml" ||
+    subtype.endsWith("+json") ||
+    subtype.endsWith("+xml") ||
+    UTF8_APPLICATION_TYPES.has(essence)
+  );
+};
+
+export const inlineEncoding = (mediaType: string): string => (selectsUtf8(mediaType) ? "plain UTF-8 text" : "base64");
+
+export const decodeInline = (mediaType: string, content: string): Uint8Array<ArrayBuffer> | null => {
+  if (!selectsUtf8(mediaType)) return decodeBase64(content);
+  return content.isWellFormed() ? new Uint8Array(new TextEncoder().encode(content)) : null;
+};
+
+export const encodeInline = (mediaType: string, bytes: Uint8Array<ArrayBuffer>): string =>
+  selectsUtf8(mediaType)
+    ? new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes)
+    : encodeBase64(bytes);
+
+export const inlineSent = async (
+  mediaType: string,
+  content: string,
+): Promise<{ mediaType: string; digest: string; sizeBytes: number; content: string } | null> => {
+  const bytes = decodeInline(mediaType, content);
+  if (bytes === null) return null;
+  return { mediaType, digest: await sha256Hex(bytes), sizeBytes: bytes.byteLength, content };
+};
+
 const refused = (title: string, detail: string, fix: string): Checked => ({
   ok: false,
   problem: { code: "InvalidRequest", title, detail, fix },
@@ -68,7 +114,7 @@ const decoded = async (write: PersonaFileWrite): Promise<CheckedFile | null> => 
     const { path, mediaType, digest, sizeBytes } = write;
     return { path, mediaType, digest, sizeBytes, bytes: null };
   }
-  const bytes = decodeBase64(write.content);
+  const bytes = decodeInline(write.mediaType, write.content);
   if (bytes === null) return null;
   return {
     path: write.path,
@@ -110,9 +156,9 @@ export const checkFiles = async (
     const file = await decoded(write);
     if (file === null) {
       return refused(
-        "Persona file is not base64",
-        `${operation} sends ${write.path} with content that is not base64`,
-        "Send the file's bytes base64-encoded in content",
+        "Persona file content does not match its media type",
+        `${operation} sends ${write.path} as ${write.mediaType}, whose content must be ${inlineEncoding(write.mediaType)}, and it is not`,
+        `Send a ${write.mediaType} file as ${inlineEncoding(write.mediaType)} in content`,
       );
     }
     if (file.bytes !== null && file.sizeBytes > PersonaFileLimit.InlineFileBytes) {
@@ -298,7 +344,7 @@ const fileRead = async (
   }
   const held = await env.STORE.get(key);
   if (held === null) throw new Error(`the store holds no bytes for ${file.path} under digest ${file.digest}`);
-  return { ...file, source: "Inline", content: encodeBase64(new Uint8Array(await held.arrayBuffer())) };
+  return { ...file, source: "Inline", content: encodeInline(file.mediaType, new Uint8Array(await held.arrayBuffer())) };
 };
 
 export const readPersona = async (env: PersonaReadEnv, persona: StoredPersona, now: number): Promise<Persona> =>

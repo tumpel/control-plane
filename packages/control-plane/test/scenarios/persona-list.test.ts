@@ -21,7 +21,7 @@ test("MCP lists file metadata without content or SQL writes", async (t) => {
         source: "Inline",
         mediaType: "text/plain",
         path: ".claude/CLAUDE.md",
-        content: Buffer.from("Review carefully.\n").toString("base64"),
+        content: "Review carefully.\n",
       },
     }),
   );

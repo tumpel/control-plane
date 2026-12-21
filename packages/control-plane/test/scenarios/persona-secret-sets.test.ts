@@ -112,7 +112,7 @@ test("a legacy persona keeps one set and a multi-set persona projects its first 
       source: "Inline",
       mediaType: "text/plain",
       path: ".claude/CLAUDE.md",
-      content: Buffer.from("Review.").toString("base64"),
+      content: "Review.",
     },
   });
   assert.deepEqual(PersonaSchema.parse(await accepted(file)).secretSetIds, persona.secretSetIds);

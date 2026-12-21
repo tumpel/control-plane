@@ -92,7 +92,7 @@ const inlineFile = (text: string) => ({
   source: "Inline",
   mediaType: "text/plain",
   path: ".claude/CLAUDE.md",
-  content: Buffer.from(text).toString("base64"),
+  content: text,
 });
 
 type Row = { method: string; path: string | (() => Promise<string>); body?: unknown; person: number; detail?: RegExp };

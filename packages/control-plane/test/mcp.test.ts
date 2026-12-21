@@ -329,7 +329,7 @@ test("every MCP tool answers what its REST operation answers, and no secret valu
         source: "Inline",
         mediaType: "text/plain",
         path: ".claude/CLAUDE.md",
-        content: Buffer.from("Review").toString("base64"),
+        content: "Review",
       },
     ],
   });
@@ -348,7 +348,7 @@ test("every MCP tool answers what its REST operation answers, and no secret valu
         source: "Inline",
         mediaType: "text/plain",
         path: ".claude/CLAUDE.md",
-        content: Buffer.from("Review closely").toString("base64"),
+        content: "Review closely",
       },
     ],
   });

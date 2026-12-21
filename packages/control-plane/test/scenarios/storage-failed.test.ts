@@ -20,7 +20,7 @@ const withFailingPersonaFile = async (world: World): Promise<string> => {
         source: "Inline",
         mediaType: "text/plain",
         path: ".claude/CLAUDE.md",
-        content: Buffer.from("Review.\n").toString("base64"),
+        content: "Review.\n",
       },
     }),
   );

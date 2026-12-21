@@ -39,7 +39,7 @@ test("config apply and secret rotation preserve tenant rows written", async (t) 
             source: "Inline",
             mediaType: "text/plain",
             from: "review.md",
-            content: Buffer.from("Review the diff.").toString("base64"),
+            content: "Review the diff.",
           },
         ],
         secretValues: [{ env: "REVIEW_TOKEN", value }],

@@ -418,7 +418,7 @@ const tenant = async (guestProtocolVersion?: number, channelProtocolVersion?: nu
         source: "Inline",
         mediaType: "text/plain",
         path: ".claude/settings.json",
-        content: Buffer.from(SETTINGS_FILE).toString("base64"),
+        content: SETTINGS_FILE,
       },
     ],
   );
