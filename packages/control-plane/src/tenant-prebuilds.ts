@@ -24,11 +24,12 @@ export interface PrebuildKey {
 
 export interface PrebuildCommit {
   prebuildId: string;
-  personaId: string;
+  personaId?: string;
   key: PrebuildKey;
   configSource: ConfigSource;
   defaultBranch: string;
   headSha: string;
+  committedAt: string;
   rootfsKey: string;
   logUrl: string;
 }
@@ -186,7 +187,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       .insert(prebuilds)
       .values({
         prebuildId: commit.prebuildId,
-        personaId: commit.personaId,
+        personaId: commit.personaId ?? "",
         repository: commit.key.repository,
         defaultBranch: commit.defaultBranch,
         inputDigest: commit.key.inputDigest,

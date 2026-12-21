@@ -206,7 +206,6 @@ export const startPrebuild = async (
       harnessVersion: entry.harnessVersion,
       endpoint: apiOrigin,
       start: {
-        personaId,
         repository,
         model: PREBUILD_MODEL,
         prompt: `Run the setup step of ${repository} at ${inputs.headSha} for prebuild ${prebuildId}`,
@@ -233,11 +232,20 @@ export const previewPrebuild = async (
 ): Promise<Outcome<PrebuildPreview>> => {
   const target = githubRepository(request.repository);
   if (target === null) return notGitHub(request.repository);
-  const harness = await personaImage(env, caller, request.personaId, now);
+  const personaId = request.personaId ?? (await defaultPersonaId(env, caller));
+  if (personaId === null) {
+    return refuse(404, {
+      code: "NotFound",
+      title: "No such persona",
+      detail: "your tenant has no Default persona",
+      fix: "Create a persona named Default, or pass personaId",
+    });
+  }
+  const harness = await personaImage(env, caller, personaId, now);
   if (!harness.ok) return harness;
   const { read: token } = await tenantApi(env.TENANT, caller.tenantId).call("repositoryReadToken", {
     tenantId: caller.tenantId,
-    personaId: request.personaId,
+    personaId,
     repository: target,
     now,
     permissions: { contents: "read" },
