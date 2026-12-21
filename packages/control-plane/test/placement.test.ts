@@ -357,6 +357,47 @@ test("a v44 host refuses a box disk above its disk reservation limit while it ho
   assert.deepEqual(reasons(evicting), [["small", "NoDisk"]]);
 });
 
+const retainedDisk = (sessionId: string, hostId: string, retainedAt: number, boxDiskMib: number) => ({
+  ...heldBox(sessionId, hostId, true, retainedAt),
+  boxMemoryMib: 0,
+  boxDiskMib,
+  retained: true,
+});
+
+test("a host short of disk stops its earliest Suspended disk first, and refuses NoDisk when every disk it can stop leaves it short", () => {
+  const host = { ...HOST, hostId: "disk", name: "disk" };
+  const usage = usageOf("disk", { diskBudgetMib: 100_000, diskHeldMib: 100_000 });
+  const disks = [retainedDisk("new", "disk", 2, 40_000), retainedDisk("old", "disk", 1, 40_000)];
+  const placement = placeSession([host], [usage], AMD64_IMAGES, () => BOX, [], [], disks);
+  assert.deepEqual(placement.kind === "Placed" && placement.evict.map((each) => each.sessionId), ["old"]);
+  const short = placeSession(
+    [host],
+    [usage],
+    AMD64_IMAGES,
+    () => BOX,
+    [],
+    [],
+    [retainedDisk("small", "disk", 1, 10_000)],
+  );
+  assert.deepEqual(reasons(short), [["disk", "NoDisk"]]);
+});
+
+test("a host still short of memory after evicting every Idle box refuses MemoryFull, since a Suspended disk frees no memory", () => {
+  const host = { ...HOST, hostId: "memory", name: "memory" };
+  const usage = usageOf("memory", { memoryBudgetMib: 6144, memoryHeldMib: 6144 });
+  const box = { ...BOX, boxMemoryMib: 2048 };
+  const placement = placeSession(
+    [host],
+    [usage],
+    AMD64_IMAGES,
+    () => box,
+    [{ ...heldBox("idle", "memory", true, 1), boxMemoryMib: 1024 }],
+    [],
+    [retainedDisk("suspended", "memory", 1, 40_000)],
+  );
+  assert.deepEqual(reasons(placement), [["memory", "MemoryFull"]]);
+});
+
 test("a stopping box makes room only when it is passed as coming, and is never evicted", () => {
   const hosts = [{ ...HOST, hostId: "full", name: "full" }];
   const usages = [usageOf("full", { memoryBudgetMib: ONE_BOX, memoryHeldMib: ONE_BOX })];
