@@ -1,9 +1,15 @@
+import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { createTestHarness } from "wrangler";
 import { listenAccessEdge } from "./access-edge.ts";
+import { type Bucket, listenBlockStore } from "./block-store.ts";
+
+type LocalEnv = { STORE: Bucket; RELEASES: Bucket; R2_BUCKET_NAME: string; RELEASES_BUCKET_NAME: string };
 
 const worker = Promise.withResolvers<URL>();
+const buckets = Promise.withResolvers<Record<string, Bucket>>();
 const edge = await listenAccessEdge(worker.promise);
+const blockStore = await listenBlockStore(buckets.promise);
 const harness = createTestHarness({
   root: fileURLToPath(new URL("..", import.meta.url)),
   workers: [
@@ -15,12 +21,17 @@ const harness = createTestHarness({
         ACCESS_PROOF_COMMON_NAME: edge.clientId,
         API_ORIGIN: edge.origin,
         DASHBOARD_ORIGIN: "http://dashboard.localhost",
+        R2_STUB_ORIGIN: blockStore,
       },
+      secrets: { SECRETS_KEK: randomBytes(32).toString("base64") },
     },
   ],
 });
 const { url } = await harness.listen();
-await harness.getWorker().applyD1Migrations("DB");
+const local = harness.getWorker();
+await local.applyD1Migrations("DB");
+const env: LocalEnv = await local.getEnv();
+buckets.resolve({ [env.R2_BUCKET_NAME]: env.STORE, [env.RELEASES_BUCKET_NAME]: env.RELEASES });
 worker.resolve(url);
 console.log(`TUMPEL_PROOF_CLIENT_ID=${edge.clientId}`);
 console.log(`TUMPEL_PROOF_CLIENT_SECRET=${edge.clientSecret}`);
