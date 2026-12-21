@@ -7055,6 +7055,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return row !== undefined;
   }
 
+  private snapshotLive(turnId: string, now: number): boolean {
+    return durableDb(this.ctx.storage, tenantSchema)
+      .select({ createdAt: snapshotRequests.createdAt })
+      .from(snapshotRequests)
+      .where(eq(snapshotRequests.turnId, turnId))
+      .all()
+      .some(({ createdAt }) => this.uploadSecondsLeft(createdAt, now) >= 1);
+  }
+
   private async snapshotNotStored(
     tenantId: string,
     request: SnapshotRequestRow,
@@ -7119,7 +7128,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const settled = this.sessionRow(turn.session_id);
     if (next !== null && settled?.state !== "Stopping") return this.startWaiting(tenantId, turn.session_id, next);
     if (cancel !== undefined || (settled?.state !== "Idle" && settled?.state !== "Stopping")) return;
-    if (this.snapshotAsked(turn.turn_id)) return;
+    if (this.snapshotLive(turn.turn_id, now)) return;
     await this.requestSnapshot(tenantId, settled, turn);
   }
 
