@@ -10,7 +10,7 @@ import {
   TriggerSummarySchema,
   type UpdateTriggerResultSchema,
 } from "@tumpel/schemas";
-import { and, count, eq, exists, inArray, isNull, lte, ne, notExists, or, type SQL, sql } from "drizzle-orm";
+import { and, count, eq, inArray, isNull, lte, ne, or, type SQL, sql } from "drizzle-orm";
 import type { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
 import type { ConfigTrigger } from "./configs.ts";
@@ -252,46 +252,39 @@ export const TARGETS_PER_TENANT = 50;
 export abstract class TenantTriggers extends TenantWebhooks {
   private scheduleAlarmDirty = false;
 
+  protected override retireSession(sessionId: string, by: "Stop" | "Archive"): void {
+    super.retireSession(sessionId, by);
+    const { personStops } = tenantSchema;
+    if (by === "Archive" || !this.subscriptionOpen(sessionId)) {
+      this.db().delete(personStops).where(eq(personStops.sessionId, sessionId)).run();
+      this.retireTargets(sessionId);
+      return;
+    }
+    this.db().insert(personStops).values({ sessionId }).onConflictDoNothing().run();
+  }
+
   protected override appendEvent(event: NewTenantEvent, now: number): number {
-    if (
-      event.event === "SessionArchived" ||
-      ((event.event === "SessionStopped" || event.event === "SubscriptionEnded") &&
-        this.stoppedForGood(event.sessionId))
-    ) {
-      this.retireTargets(event.sessionId);
+    if (event.event === "SubscriptionEnded" && !this.subscriptionOpen(event.sessionId)) {
+      const { personStops } = tenantSchema;
+      const stopped = this.db()
+        .delete(personStops)
+        .where(eq(personStops.sessionId, event.sessionId))
+        .returning({ sessionId: personStops.sessionId })
+        .get();
+      if (stopped !== undefined) this.retireTargets(event.sessionId);
     }
     return super.appendEvent(event, now);
   }
 
-  private stoppedForGood(sessionId: string): boolean {
+  private subscriptionOpen(sessionId: string): boolean {
     const { subscriptions, subscriptionEnds } = tenantSchema;
-    const db = this.db();
-    const ofSession = eq(subscriptions.sessionId, sessionId);
-    const ended = eq(subscriptionEnds.subscriptionId, subscriptions.subscriptionId);
     return (
-      db
-        .select({ sessionId: sessions.sessionId })
-        .from(sessions)
-        .where(
-          and(
-            eq(sessions.sessionId, sessionId),
-            eq(sessions.state, "Stopped"),
-            exists(
-              db
-                .select({ subscriptionId: subscriptions.subscriptionId })
-                .from(subscriptions)
-                .innerJoin(subscriptionEnds, ended)
-                .where(ofSession),
-            ),
-            notExists(
-              db
-                .select({ subscriptionId: subscriptions.subscriptionId })
-                .from(subscriptions)
-                .leftJoin(subscriptionEnds, ended)
-                .where(and(ofSession, isNull(subscriptionEnds.subscriptionId))),
-            ),
-          ),
-        )
+      this.db()
+        .select({ subscriptionId: subscriptions.subscriptionId })
+        .from(subscriptions)
+        .leftJoin(subscriptionEnds, eq(subscriptionEnds.subscriptionId, subscriptions.subscriptionId))
+        .where(and(eq(subscriptions.sessionId, sessionId), isNull(subscriptionEnds.subscriptionId)))
+        .limit(1)
         .get() !== undefined
     );
   }

@@ -46,7 +46,6 @@ import {
   DeletePushSubscriptionInputSchema,
   DeletePushSubscriptionResultSchema,
   DeleteSecretSetInputSchema,
-  DeleteSecretSetResultSchema,
   DeleteSessionInputSchema,
   DeleteSessionResultSchema,
   DeleteSubscriptionInputSchema,
@@ -167,6 +166,8 @@ import {
   PrepareOfferInputSchema as PrepareTurnOfferInputSchema,
   ReadLimitsInputSchema,
   ReadLimitsResultSchema,
+  ReadSessionLifecycleInputSchema,
+  ReadSessionLifecycleResultSchema,
   ReadUsageInputSchema,
   ReadUsageResultSchema,
   RecordSendRefusalInputSchema,
@@ -189,6 +190,9 @@ import {
   RunningTurnsByHostInputSchema,
   RunningTurnsByHostResultSchema,
   SecretKeySchema,
+  SecretSetDeletedSchema,
+  SecretSetInUseSchema,
+  SecretSetNotFoundSchema,
   SecretSetSchema,
   SecretSetUnionRefusedSchema,
   SecretSetUnreadableSchema,
@@ -197,10 +201,13 @@ import {
   ServeConnectorTokenInputSchema,
   ServeConnectorTokenResultSchema,
   SessionFilterSchema,
+  SessionLifecycleTimeoutsSchema,
   SetLimitsInputSchema,
   SetLimitsResultSchema,
   SetSecretMemberInputSchema,
   SetSecretMemberResultSchema,
+  SetSessionLifecycleInputSchema,
+  SetSessionLifecycleResultSchema,
   SetSessionTagsInputSchema,
   SetSessionTagsResultSchema,
   SetStaticTokenInputSchema,
@@ -279,6 +286,14 @@ export const PagedPrebuildListQuerySchema = PrebuildListQuerySchema.extend({ aft
 export const PagedPrebuildLatestListQuerySchema = PrebuildLatestListQuerySchema.extend({ after: prebuildAfter });
 const ListPrebuildsInput = ListPrebuildsInputSchema.extend({ after: prebuildAfter });
 const ListLatestPrebuildsInput = ListLatestPrebuildsInputSchema.extend({ after: prebuildAfter });
+const StartHostPrebuildInput = StartHostPrebuildInputSchema.extend({
+  commit: StartHostPrebuildInputSchema.shape.commit
+    .omit({ committedAt: true })
+    .extend({ personaId: StoredPersonaSchema.shape.personaId }),
+  input: StartSessionInputSchema.shape.input,
+});
+const StartSessionInput = StartSessionInputSchema.omit({ cache: true });
+const StartSessionFromIssueInput = StartSessionFromIssueInputSchema.omit({ cache: true });
 const ReadPersonaSecretKeysInputSchema = GetPersonaInputSchema.pick({ tenantId: true, personaId: true });
 const ReadSecretSetKeysInputSchema = ReadPersonaSecretKeysInputSchema.pick({ tenantId: true }).extend({
   secretSetIds: StoredPersonaSchema.shape.secretSetIds,
@@ -368,7 +383,9 @@ const ReadSecretSetKeysResultSchema = z.object({
 
 const DeleteSecretSetOrArbiterInUseResultSchema = z.object({
   deleted: z.union([
-    ...DeleteSecretSetResultSchema.shape.deleted.options,
+    SecretSetDeletedSchema,
+    SecretSetNotFoundSchema,
+    SecretSetInUseSchema,
     z.object({ kind: z.literal("ArbiterInUse"), arbiters: ArbiterSchema.shape.name.array().min(1) }),
   ]),
 });
@@ -498,6 +515,7 @@ export const TENANT_OPERATIONS = {
       arbiters: ArbiterSchema.array(),
       crews: CrewSchema.array(),
       triggers: TriggerSchema.array(),
+      sessionLifecycle: SessionLifecycleTimeoutsSchema,
     }),
   },
   getPersona: { input: GetPersonaInputSchema, result: GetPersonaResultSchema },
@@ -582,11 +600,11 @@ export const TENANT_OPERATIONS = {
   listLatestPrebuilds: { input: ListLatestPrebuildsInput, result: ListLatestPrebuildsResultSchema },
   getPrebuild: { input: GetPrebuildInputSchema, result: GetPrebuildResultSchema },
   heldPrebuild: { input: HeldPrebuildInputSchema, result: HeldPrebuildResultSchema },
-  startHostPrebuild: { input: StartHostPrebuildInputSchema, result: StartHostPrebuildResultSchema },
+  startHostPrebuild: { input: StartHostPrebuildInput, result: StartHostPrebuildResultSchema },
   getPrebuildFailure: { input: GetPrebuildFailureInputSchema, result: GetPrebuildFailureResultSchema },
   repositoryReadToken: { input: RepositoryReadTokenInputSchema, result: RepositoryReadTokenResultSchema },
-  startSession: { input: StartSessionInputSchema, result: StartSessionResultSchema },
-  startSessionFromIssue: { input: StartSessionFromIssueInputSchema, result: StartSessionFromIssueResultSchema },
+  startSession: { input: StartSessionInput, result: StartSessionResultSchema },
+  startSessionFromIssue: { input: StartSessionFromIssueInput, result: StartSessionFromIssueResultSchema },
   sendTurn: { input: SendTurnInputSchema, result: SendTurnSentSchema },
   stopSession: { input: StopSessionInputSchema, result: StopSessionResultSchema },
   cancelTurn: { input: CancelTurnInputSchema, result: CancelTurnResultSchema },
@@ -670,6 +688,8 @@ export const TENANT_OPERATIONS = {
   readUsage: { input: ReadUsageInputSchema, result: ReadUsageResultSchema },
   readLimits: { input: ReadLimitsInputSchema, result: ReadLimitsResultSchema },
   setLimits: { input: SetLimitsInputSchema, result: SetLimitsResultSchema },
+  readSessionLifecycle: { input: ReadSessionLifecycleInputSchema, result: ReadSessionLifecycleResultSchema },
+  setSessionLifecycle: { input: SetSessionLifecycleInputSchema, result: SetSessionLifecycleResultSchema },
   prepareOffer: { input: PrepareOfferInputSchema, result: PrepareOfferResultSchema },
   hostMessage: { input: HostMessageInputSchema, result: HostMessageResultSchema },
 } as const;
@@ -701,9 +721,11 @@ const CALLER_CHECKED: ReadonlySet<string> = new Set([
   "removeSecretMember",
 ]);
 
+export const REPLACED_WORKER_TENANT_API_VERSION = 90;
+
 const protocolOf = (operation: string): { Oldest: number; Version: number } =>
   operation === "hostMessage" || operation === "prepareOffer" || CALLER_CHECKED.has(operation)
-    ? { Oldest: TenantApiProtocol.Version, Version: TenantApiProtocol.Version }
+    ? { Oldest: REPLACED_WORKER_TENANT_API_VERSION, Version: TenantApiProtocol.Version }
     : TenantApiProtocol;
 
 const invalid = (operation: string, error: z.ZodError): TenantRefusal => ({

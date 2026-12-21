@@ -42,5 +42,5 @@ test("a turn can take a steer and complete within main's write counts", async (t
   await measure("complete", () => host.finishes(offer));
   assert.equal((await world.turn(offer.turnId)).state, "Completed");
   assert.equal((await world.session(session.sessionId)).state, "Idle");
-  assert.deepEqual(written, { start: 37, claim: 11, "queue a steer": 3, "deliver the steer": 1, complete: 25 });
+  assert.deepEqual(written, { start: 37, claim: 11, "queue a steer": 3, "deliver the steer": 1, complete: 28 });
 });

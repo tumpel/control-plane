@@ -40,7 +40,7 @@ const events = (world: World, sessionId: string): string[] =>
 
 const currentHost = (world: World): Promise<Host> => world.online(world.owner, "host-1", { oversubscribed: true });
 
-test("BoxSuspended records the retained disk, BoxGone stops the session, and time never archives it", async (t) => {
+test("BoxSuspended records the retained disk, a person's stop tears it down, and BoxGone stops the session", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await currentHost(world);
@@ -78,8 +78,8 @@ test("BoxSuspended records the retained disk, BoxGone stops the session, and tim
   );
   const stopped = await world.fetch(world.owner, "POST", `/v1/sessions/${sessionId}/stop`);
   assert.equal(stopped.status, 200, await stopped.clone().text());
-  assert.equal(SessionSchema.parse(await stopped.json()).state, "Suspended");
-  assert.equal(host.received("BoxTeardown").length, 0);
+  assert.equal(SessionSchema.parse(await stopped.json()).state, "Stopping");
+  assert.deepEqual(host.take("BoxTeardown"), { type: "BoxTeardown", sessionId, boxId });
 
   await host.says({ type: "BoxGone", sessionId, boxId });
 
@@ -109,14 +109,14 @@ test("BoxSuspended records the retained disk, BoxGone stops the session, and tim
   assert.equal((await readSession(world, sessionId)).state, "Stopped");
 });
 
-test("SuspendedDiskEvicted archives and acks before queued snapshot deletion", async (t) => {
+test("SuspendedDiskEvicted stops the session and keeps its snapshot, transcript and subscription", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await currentHost(world);
   const { sessionId, boxId } = await idle(world, host, "evict my retained disk");
   await host.says({ type: "BoxSuspended", sessionId, boxId, diskBytes: 8_589_934_592 });
   const subscription = await world.subscribe(await world.session(sessionId), {
-    prompt: "keep delivering after archive",
+    prompt: "keep delivering after the eviction",
     goal: "disk eviction preserves the subscription",
     events: ["TurnCompleted"],
     crewTags: [],
@@ -126,34 +126,24 @@ test("SuspendedDiskEvicted archives and acks before queued snapshot deletion", a
     .exec<{ storage_key: string }>("SELECT storage_key FROM snapshots WHERE session_id = ?", sessionId)
     .one();
   const transcript = `${TENANT_ID}/transcripts/${sessionId}/`;
-  assert.notEqual(await world.store.head(storageKey), null);
-  assert.ok((await world.store.list({ prefix: transcript })).objects.length > 0);
 
   const seq = host.send({ type: "SuspendedDiskEvicted", sessionId, boxId, diskBytes: 8_589_934_592 });
   await host.acks(seq);
   await world.settle();
 
-  assert.equal((await readSession(world, sessionId)).state, "Archived");
+  assert.equal((await readSession(world, sessionId)).state, "Stopped");
   assert.deepEqual(
     world.tenantSql().exec("SELECT * FROM suspended_disks WHERE session_id = ?", sessionId).toArray(),
     [],
   );
   assert.deepEqual(
-    events(world, sessionId).filter((event) => event === "SessionArchived"),
-    ["SessionArchived"],
+    events(world, sessionId).filter((event) => event === "SessionStopped"),
+    ["SessionStopped"],
   );
   assert.equal((await world.subscription(subscription.subscriptionId)).state, "Active");
-  assert.equal(world.deletionSends.length, 1);
-  assert.equal(world.deletionDeliveries.length, 0);
-  assert.notEqual(await world.store.head(storageKey), null, "the frame ack preceded object storage deletion");
-
+  assert.equal(world.deletionSends.length, 0);
   await world.tick(0);
-
-  assert.equal(await world.store.head(storageKey), null);
-  assert.deepEqual(
-    world.deletionDeliveries.map((delivery) => delivery.outcome),
-    ["Acked"],
-  );
+  assert.notEqual(await world.store.head(storageKey), null);
   assert.ok((await world.store.list({ prefix: transcript })).objects.length > 0, "the transcript stays readable");
 });
 
@@ -189,7 +179,7 @@ test("explicit archive of a suspended session queues deletion instead of waiting
   );
 });
 
-test("an eviction keeps its deletion intent when the queue send fails and retries from the tenant alarm", async (t) => {
+test("an archive keeps its deletion intent when the queue send fails and retries from the tenant alarm", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await currentHost(world);
@@ -201,9 +191,8 @@ test("an eviction keeps its deletion intent when the queue send fails and retrie
     .one();
   world.failNextDeletionSend();
 
-  const seq = host.send({ type: "SuspendedDiskEvicted", sessionId, boxId, diskBytes: 4_294_967_296 });
-  await host.acks(seq);
-  await world.settle();
+  const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${sessionId}/archive`);
+  assert.equal(archived.status, 200, await archived.clone().text());
 
   assert.equal((await readSession(world, sessionId)).state, "Archived");
   assert.equal(world.deletionSends.length, 0);

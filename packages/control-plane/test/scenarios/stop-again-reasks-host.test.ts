@@ -63,7 +63,6 @@ test("a stop reissues an acknowledged snapshot request that has no answer", asyn
   const { sessionId } = await world.startSession({
     prompt: "release the box after this turn",
     tags: [],
-    boxRetention: "Off",
   });
   const offer = host.takeOffer();
   await host.claims(offer);
@@ -75,6 +74,7 @@ test("a stop reissues an acknowledged snapshot request that has no answer", asyn
     failedAt: new Date(Date.now()).toISOString(),
   });
   const request = await host.next("SnapshotRequest");
+  await world.call("stopSession", { tenantId: TENANT_ID, sessionId, cancelledBy: null, now: Date.now() });
   await host.beats();
   assert.equal((await world.session(sessionId)).state, "Stopping");
 
@@ -99,7 +99,6 @@ test("a snapshot answer during a replay leaves no fresh request for a stopped bo
   const { sessionId } = await world.startSession({
     prompt: "release the box after this turn",
     tags: [],
-    boxRetention: "Off",
   });
   const offer = host.takeOffer();
   await host.claims(offer);
@@ -111,6 +110,7 @@ test("a snapshot answer during a replay leaves no fresh request for a stopped bo
     failedAt: new Date(Date.now()).toISOString(),
   });
   const request = await host.next("SnapshotRequest");
+  await world.call("stopSession", { tenantId: TENANT_ID, sessionId, cancelledBy: null, now: Date.now() });
   await host.beats();
   assert.equal((await world.session(sessionId)).state, "Stopping");
 

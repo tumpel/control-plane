@@ -1,35 +1,44 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { z } from "zod";
-import { World } from "./harness/world.ts";
+import { type Host, World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
 
 const HEARTBEAT_MS = 10_000;
+const UNDER_FLOOR = 4095;
 
 test("a host send that breaks the socket leaves the caller and the delivery turn alone, and the reconnected host runs the same turn", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const personaId = await mcpPersona(world);
   const firstHost = await world.hostOnline("host-1");
-  const first = await startBox(world, firstHost, personaId, "plan the first work", "Warm");
-  await firstHost.finishes(first.offer);
   const crew = await startBox(world, firstHost, personaId, "build the work", "Warm");
   await firstHost.finishes(crew.offer);
+  await world.tick(1000);
+  const first = await startBox(world, firstHost, personaId, "plan the first work", "Warm");
+  await firstHost.finishes(first.offer);
   const cold = await startBox(world, firstHost, personaId, "wait for room", "Auto", ["crew:x"]);
   await firstHost.finishes(cold.offer);
   await firstHost.dropsIdleBox(cold.offer);
-  const box = Number(
-    world.tenantSql().exec("SELECT box_memory_mib FROM personas WHERE persona_id = ?", personaId).one().box_memory_mib,
-  );
-  firstHost.report({ memoryBudgetMib: 2 * box });
-  await world.settle();
+  const pressure = async (host: Host, victim: { session: { sessionId: string }; offer: { boxId: string } }) => {
+    host.report({ memoryAvailableMib: UNDER_FLOOR });
+    await world.settle();
+    assert.deepEqual(
+      host.take("BoxSuspend"),
+      { type: "BoxSuspend", sessionId: victim.session.sessionId, boxId: victim.offer.boxId },
+      "memory pressure suspends the Idle box whose turn ended first, and no Foreman's",
+    );
+  };
+  await pressure(firstHost, crew);
   const secondHost = await world.hostOnline("host-2");
+  const spare = await startBox(world, secondHost, personaId, "end before the second work", "Warm");
+  await secondHost.finishes(spare.offer);
+  await world.tick(1000);
   const second = await startBox(world, secondHost, personaId, "plan the second work", "Warm");
   await secondHost.finishes(second.offer);
-  secondHost.report({ memoryBudgetMib: box });
-  await world.settle();
+  await pressure(secondHost, spare);
   const pressed = await world.hostOnline("host-3");
-  pressed.report({ memoryAvailableMib: 4095 });
+  pressed.report({ memoryAvailableMib: UNDER_FLOOR });
   await world.settle();
 
   const subscription = {

@@ -4,7 +4,7 @@ import { z } from "zod";
 import { snapshotAsked } from "./harness/snapshots.ts";
 import { UNMETERED, World } from "./harness/world.ts";
 
-const ROWS_PER_BOX_GONE_UNDER_TURN = 23;
+const ROWS_PER_BOX_GONE_UNDER_TURN = 26;
 const HOST_REPORT = "host host-1 answered BoxGone for box";
 
 test("a BoxGone for the box of a Running session fails its snapshot and its turn with the host's report", async (t) => {

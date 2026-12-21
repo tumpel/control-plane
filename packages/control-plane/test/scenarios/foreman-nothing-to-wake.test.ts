@@ -229,6 +229,7 @@ test("a plan-limit failure of a subscribed foreman still resends the original pr
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
   host.quiet();
+  await world.idlesFor((2 * HOUR) / 1000);
   const personaId = await mcpPersona(world);
   const foreman = await startBox(world, host, personaId, "plan the work", "Warm");
   await world.subscribe(foreman.session, {

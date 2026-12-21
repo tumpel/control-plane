@@ -2103,7 +2103,7 @@ suite("sessions", () => {
     const hostAfter = await hostRows();
 
     const spent = { tenantWritten: tenantAfter - tenantBefore, hostWritten: hostAfter - hostBefore };
-    assert.ok(spent.tenantWritten <= 75, `the turn wrote ${spent.tenantWritten} tenant rows`);
+    assert.ok(spent.tenantWritten <= 76, `the turn wrote ${spent.tenantWritten} tenant rows`);
     assert.ok(spent.hostWritten <= 13, `the turn wrote ${spent.hostWritten} host rows`);
   });
 
@@ -3215,10 +3215,12 @@ suite("sessions", () => {
     return { session: started.session, offer };
   };
 
-  const releasedBox = async (side: HostSide, sessionId: string, boxId: string) => {
+  const releasedBox = async (side: HostSide, sessionId: string, boxId: string, bearer: Record<string, string>) => {
     const request = await side.next("SnapshotRequest");
     assert.equal(request.sessionId, sessionId);
     await snapshotDone(side, request, 14);
+    const stopped = await postJson(`/v1/sessions/${sessionId}/stop`, {}, bearer);
+    assert.equal(stopped.status, 200, await stopped.clone().text());
     const teardown = await side.next("BoxTeardown");
     assert.deepEqual(teardown, { type: "BoxTeardown", sessionId, boxId });
   };
@@ -3246,27 +3248,7 @@ suite("sessions", () => {
     assert.notEqual((await host.next("TurnOffer")).boxId, idle.offer.boxId);
   });
 
-  test("an Off session releases its box after each turn and its next turn boots a fresh box on the same host", async () => {
-    const { bearer, host, getJson, sessionStart } = await tenant();
-    const off = await idleTurn(host, { ...(await sessionStart()), prompt: "once", boxRetention: "Off" }, bearer);
-    const { sessionId } = off.session;
-    assert.equal(off.session.boxRetention, "Off");
-    await releasedBox(host, sessionId, off.offer.boxId);
-    assert.equal((await getJson(`/v1/sessions/${sessionId}`, SessionSchema)).state, "Stopping");
-    host.send({ type: "BoxGone", sessionId, boxId: off.offer.boxId });
-    await until(
-      "the Off session reading Stopped",
-      () => getJson(`/v1/sessions/${sessionId}`, SessionSchema),
-      (session) => session.state === "Stopped",
-    );
-    const sent = await postJson(`/v1/sessions/${sessionId}/turns`, { prompt: "again" }, bearer);
-    assert.equal(sent.status, 200, await sent.clone().text());
-    const offer = await host.next("TurnOffer");
-    assert.equal(offer.sessionId, sessionId);
-    assert.notEqual(offer.boxId, off.offer.boxId);
-  });
-
-  test("an Off session whose teardown fails returns to Idle with no snapshot, and the first heartbeat after a reconnect discards the boxes a host still holds for Stopped and archived sessions and keeps Warm and Auto boxes", async () => {
+  test("a stopped session whose teardown fails returns to Idle with no snapshot, and the first heartbeat after a reconnect discards the boxes a host still holds for Stopped and archived sessions and keeps Warm and Auto boxes", async () => {
     const { bearer, hostId, revoke, getJson, tool, enrol, sessionStart, hostState } = await tenant();
     await revoke(hostId);
     const drift = await enrol("drift");
@@ -3293,12 +3275,8 @@ suite("sessions", () => {
       );
     };
 
-    const stopped = await idleTurn(
-      first,
-      { ...(await sessionStart()), prompt: "stopped", boxRetention: "Off" },
-      bearer,
-    );
-    await releasedBox(first, stopped.session.sessionId, stopped.offer.boxId);
+    const stopped = await idleTurn(first, { ...(await sessionStart()), prompt: "stopped" }, bearer);
+    await releasedBox(first, stopped.session.sessionId, stopped.offer.boxId, bearer);
     first.send({ type: "BoxGone", sessionId: stopped.session.sessionId, boxId: stopped.offer.boxId });
     await until(
       "the stopped session reading Stopped",
@@ -3306,8 +3284,8 @@ suite("sessions", () => {
       (session) => session.state === "Stopped",
     );
 
-    const off = await idleTurn(first, { ...(await sessionStart()), prompt: "off", boxRetention: "Off" }, bearer);
-    await releasedBox(first, off.session.sessionId, off.offer.boxId);
+    const off = await idleTurn(first, { ...(await sessionStart()), prompt: "off" }, bearer);
+    await releasedBox(first, off.session.sessionId, off.offer.boxId, bearer);
     first.send({
       type: "BoxTeardownFailed",
       sessionId: off.session.sessionId,
@@ -3317,7 +3295,7 @@ suite("sessions", () => {
       failedAt: new Date().toISOString(),
     });
     await until(
-      "the Off session reading Idle after its failed teardown",
+      "the session reading Idle after its failed teardown",
       () => getJson(`/v1/sessions/${off.session.sessionId}`, SessionSchema),
       (session) => session.state === "Idle",
     );

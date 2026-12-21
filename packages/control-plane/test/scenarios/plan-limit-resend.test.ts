@@ -7,6 +7,7 @@ import { type Host, PRINCIPAL_ID, TENANT_ID, type TurnOffer, UNMETERED, World } 
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
+const IDLE_PAST_RETRIES_SECONDS = 2 * 24 * 60 * 60;
 
 const planLimit = async (host: Host, offer: TurnOffer, reset: number): Promise<void> => {
   await host.says({
@@ -33,6 +34,7 @@ test("a plan limit resends the same prompt and model at the reset after a Tenant
     channelProtocolOldest: CHANNEL_PROTOCOL_NEWEST,
   });
   host.quiet();
+  await world.idlesFor(IDLE_PAST_RETRIES_SECONDS);
   const { sessionId } = await world.startSession({
     prompt: "finish the five-hour task",
     tags: [],
@@ -44,7 +46,7 @@ test("a plan limit resends the same prompt and model at the reset after a Tenant
   const before = world.tenantRowsWritten();
   await planLimit(host, first, reset);
   const written = world.tenantRowsWritten() - before;
-  assert.ok(written <= 24, `one failure and one pending resend wrote ${written} rows`);
+  assert.ok(written <= 27, `one failure and one pending resend wrote ${written} rows`);
   await host.answersSnapshot(sessionId);
   assert.equal((await failure(world, first.turnId)).resendAt, new Date(reset).toISOString());
   await world.restartTenant();
@@ -78,6 +80,7 @@ test("a drained resend backs off for ten stored retries, then records its last r
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   host.quiet();
+  await world.idlesFor(IDLE_PAST_RETRIES_SECONDS);
   const { sessionId } = await world.startSession({ prompt: "finish through the deploy", tags: [] });
   const first = host.takeOffer();
   await host.claims(first);
@@ -98,8 +101,8 @@ test("a drained resend backs off for ten stored retries, then records its last r
 
   await world.tick(reset - Date.now());
   const initialWrites = world.tenantRowsWritten();
-  const rejected = t.mock.method(world.tenantStorage(TENANT_ID), "setAlarm", async (_at: number | Date) => {
-    throw new Error("retry alarm refused");
+  const rejected = t.mock.method(world.tenantStorage(TENANT_ID), "setAlarm", async (at: number | Date) => {
+    if (new Date(at).getTime() === reset + 30_000) throw new Error("retry alarm refused");
   });
   await assert.rejects(world.alarmStep(), /retry alarm refused/);
   rejected.mock.restore();
@@ -161,17 +164,16 @@ test("a drained resend backs off for ten stored retries, then records its last r
   assert.equal(await world.alarmStep(), false);
 });
 
-test("a resend restores the session after retention Off tears down its box", async (t) => {
+test("a resend restores the session after the host drops its box", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", { oversubscribed: true });
-  const { sessionId } = await world.startSession({ prompt: "finish after the reset", tags: [], boxRetention: "Off" });
+  const { sessionId } = await world.startSession({ prompt: "finish after the reset", tags: [] });
   const first = host.takeOffer();
   await host.claims(first);
   const reset = Date.now() + MINUTE;
   await planLimit(host, first, reset);
   await host.answersSnapshot(sessionId);
-  assert.equal((await host.next("BoxTeardown")).boxId, first.boxId);
   await host.dropsIdleBox(first);
   assert.equal((await world.session(sessionId)).state, "Stopped");
   assert.equal((await failure(world, first.turnId)).resendAt, new Date(reset).toISOString());
@@ -195,13 +197,12 @@ test("a resend that cannot read its release records the refusal and consumes the
   });
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", { oversubscribed: true });
-  const { sessionId } = await world.startSession({ prompt: "restore with a release", tags: [], boxRetention: "Off" });
+  const { sessionId } = await world.startSession({ prompt: "restore with a release", tags: [] });
   const first = host.takeOffer();
   await host.claims(first);
   const reset = Date.now() + MINUTE;
   await planLimit(host, first, reset);
   await host.answersSnapshot(sessionId);
-  assert.equal((await host.next("BoxTeardown")).boxId, first.boxId);
   await host.dropsIdleBox(first);
   assert.equal((await world.session(sessionId)).state, "Stopped");
   await world.releases.put("current.json", "{");
@@ -242,6 +243,7 @@ test("a queued follow-up runs after a plan-limit failure without scheduling a du
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   host.quiet();
+  await world.idlesFor(IDLE_PAST_RETRIES_SECONDS);
   const { sessionId } = await world.startSession({ prompt: "finish the five-hour task", tags: [] });
   const first = host.takeOffer();
   await host.claims(first);
@@ -265,30 +267,8 @@ test("a queued follow-up runs after a plan-limit failure without scheduling a du
   assert.equal(host.holds("TurnOffer"), false);
 });
 
-test("a queued follow-up runs after retention Off tears the box down on an expired plan reset", async (t) => {
-  const world = await World.open({ limits: UNMETERED });
-  t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
-  const { sessionId } = await world.startSession({ prompt: "finish after the reset", tags: [], boxRetention: "Off" });
-  const first = host.takeOffer();
-  await host.claims(first);
-  const follow = await world.sendTurn(sessionId, "continue after the limit");
-  await planLimit(host, first, Date.now());
-  await host.answersSnapshot(sessionId);
-  assert.equal((await host.next("BoxTeardown")).boxId, first.boxId);
-  await host.dropsIdleBox(first);
-  const queued = await host.next("TurnOffer");
-  assert.equal(queued.sessionId, sessionId);
-  assert.equal(queued.turnId, follow.turnId);
-  assert.notEqual(queued.boxId, first.boxId);
-  assert.equal(queued.snapshots?.length, 1);
-  assert.equal(world.tenantSql().exec("SELECT 1 FROM turn_resends").toArray().length, 0);
-  assert.equal((await failure(world, first.turnId)).resendAt, undefined);
-});
-
 for (const [action, boxRetention] of [
   ["stop", "Auto"],
-  ["stop", "Off"],
   ["archive", "Auto"],
   ["delete", "Auto"],
   ["send", "Auto"],
@@ -304,11 +284,6 @@ for (const [action, boxRetention] of [
     const reset = Date.now() + HOUR;
     await planLimit(host, first, reset);
     await host.answersSnapshot(sessionId);
-    if (boxRetention === "Off") {
-      assert.equal((await host.next("BoxTeardown")).boxId, first.boxId);
-      await host.dropsIdleBox(first);
-      assert.equal((await world.session(sessionId)).state, "Stopped");
-    }
     assert.equal((await failure(world, first.turnId)).resendAt, new Date(reset).toISOString());
 
     if (action === "send") {

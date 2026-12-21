@@ -742,6 +742,11 @@ export class World {
     return fired;
   }
 
+  async idlesFor(idleSeconds: number): Promise<void> {
+    const response = await this.fetch(this.owner, "PUT", "/v1/session-lifecycle", JSON.stringify({ idleSeconds }));
+    assert.equal(response.status, 200, await response.clone().text());
+  }
+
   hostOnline(name: string): Promise<Host> {
     return this.online(this.owner, name);
   }

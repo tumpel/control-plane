@@ -18,6 +18,7 @@ import type { HostRecord } from "./host-record.ts";
 import { problem } from "./http.ts";
 import type { StoredPersona } from "./persona-files.ts";
 import { legacySetsDetail } from "./secret-members.ts";
+import { type LifecycleTimeouts, sameTimeouts } from "./session-lifecycle.ts";
 import { MAX_CONFIG_CHANGES, type TenantInput } from "./tenant-api.ts";
 import { scheduleIssue } from "./tenant-schedules.ts";
 import { conditionRows } from "./trigger-match.ts";
@@ -57,6 +58,7 @@ export interface Live {
   triggers: Trigger[];
   arbiters: Arbiter[];
   crews: Crew[];
+  sessionLifecycle: LifecycleTimeouts;
 }
 
 export interface LocalFile {
@@ -112,7 +114,8 @@ export type Step =
   | { kind: "DeleteArbiter"; arbiterId: string; name: string }
   | { kind: "CreateCrew"; crew: ConfigCrew }
   | { kind: "UpdateCrew"; crewId: string; crew: ConfigCrew }
-  | { kind: "DeleteCrew"; crewId: string; name: string };
+  | { kind: "DeleteCrew"; crewId: string; name: string }
+  | { kind: "SetSessionLifecycle"; timeouts: LifecycleTimeouts };
 
 export const TRIGGER_STEPS: readonly Step["kind"][] = ["CreateTrigger", "UpdateTrigger", "DeleteTrigger"];
 
@@ -170,6 +173,15 @@ const describeCrew = (crew: ConfigCrew): string => {
   const members = crew.members.map((member) => `${member.personaName} on ${member.model}`).join(", ");
   const picker = crew.picker.kind === "Arbiter" ? `arbiter ${crew.picker.arbiterName}` : "the foreman";
   return `with foreman ${crew.foremanPersonaName} and members ${members}, picked by ${picker}`;
+};
+
+const describeTimeouts = (timeouts: LifecycleTimeouts): string => {
+  const set = [
+    timeouts.idleSeconds === undefined ? [] : [`idleSeconds ${timeouts.idleSeconds}`],
+    timeouts.suspendedSeconds === undefined ? [] : [`suspendedSeconds ${timeouts.suspendedSeconds}`],
+    timeouts.stoppedSeconds === undefined ? [] : [`stoppedSeconds ${timeouts.stoppedSeconds}`],
+  ].flat();
+  return set.length === 0 ? "the defaults" : set.join(", ");
 };
 
 export const changeOf = (step: Step): ConfigChange => {
@@ -314,6 +326,13 @@ export const changeOf = (step: Step): ConfigChange => {
         name: step.name,
         description: `delete crew ${step.name} (${step.crewId})`,
       };
+    case "SetSessionLifecycle":
+      return {
+        action: "Update",
+        resource: "SessionLifecycle",
+        name: "SessionLifecycle",
+        description: `update the session lifecycle timeouts to ${describeTimeouts(step.timeouts)}`,
+      };
   }
 };
 
@@ -435,6 +454,7 @@ const planPersonas = (
       (persona.boxRetention ?? "Auto") === current.boxRetention &&
       tumpelMcp === current.tumpelMcp &&
       (persona.maxIdleSeconds ?? 0) === (current.maxIdleSeconds ?? 0) &&
+      (persona.sessionLifecycle === undefined || sameTimeouts(persona.sessionLifecycle, current.sessionLifecycle)) &&
       removed.length === 0 &&
       files.every((file) => file.held);
     if (!unchanged) {
@@ -593,6 +613,11 @@ const planTriggers = (config: TenantConfig, live: Live, steps: Step[], problems:
   for (const trigger of untargeted.filter((each) => !wanted.has(each.name))) {
     steps.push({ kind: "DeleteTrigger", triggerId: trigger.triggerId, name: trigger.name });
   }
+};
+
+const planSessionLifecycle = (config: TenantConfig, live: Live, steps: Step[]): void => {
+  if (config.sessionLifecycle === undefined || sameTimeouts(config.sessionLifecycle, live.sessionLifecycle)) return;
+  steps.push({ kind: "SetSessionLifecycle", timeouts: config.sessionLifecycle });
 };
 
 const planArbiters = (config: TenantConfig, live: Live, steps: Step[], problems: string[]): void => {
@@ -851,6 +876,7 @@ export const planOf = (desired: Desired, live: Live, now: number = Date.now()): 
   planPins(config.harnessPins, live.pins, steps);
   planHosts(config.hosts, live.hosts, steps, problems);
   planTriggers(config, live, steps, problems, now);
+  planSessionLifecycle(config, live, steps);
   if (steps.length > MAX_CONFIG_CHANGES) {
     problems.push(
       `the config makes ${steps.length} changes, over the ${MAX_CONFIG_CHANGES} one apply can make; split it into several applies of at most ${MAX_CONFIG_CHANGES} changes each, such as one that leaves the arbiters list out and a later one that adds it back`,

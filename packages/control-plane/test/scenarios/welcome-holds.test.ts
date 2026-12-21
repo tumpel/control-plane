@@ -44,8 +44,6 @@ test(`a channel ${CHANNEL_PROTOCOL_NEWEST} host that reconnects is welcomed with
       {
         sessionId: warm.sessionId,
         boxId: warm.boxId,
-        boxRetention: "Warm",
-        idleSeconds: warm.idleSeconds,
         snapshotCurrent: true,
         turnId: undefined,
         cancelPending: undefined,
@@ -53,8 +51,6 @@ test(`a channel ${CHANNEL_PROTOCOL_NEWEST} host that reconnects is welcomed with
       {
         sessionId: running.sessionId,
         boxId: running.boxId,
-        boxRetention: "Auto",
-        idleSeconds: running.idleSeconds,
         snapshotCurrent: false,
         turnId: running.turnId,
         cancelPending: false,
@@ -276,7 +272,7 @@ test("a Hello rejects a missing, invalid or regressed receive cursor", async (t)
   assert.equal(back.carried().received, received);
 });
 
-test("an Off box stops after its host reconnects with SnapshotDone unacked", async (t) => {
+test("a box stopped after its host reconnects with SnapshotDone unacked is torn down once the replayed snapshot settles", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", {
@@ -285,7 +281,7 @@ test("an Off box stops after its host reconnects with SnapshotDone unacked", asy
     usage: { ...DEFAULT_USAGE, memoryBudgetMib: BoxMemoryLimit.DefaultMib },
   });
   host.quiet();
-  const session = await world.startSession({ prompt: "finish and release this box", tags: [], boxRetention: "Off" });
+  const session = await world.startSession({ prompt: "finish and release this box", tags: [] });
   const offer = host.takeOffer();
   await host.claims(offer);
   await host.completes(offer);
@@ -310,6 +306,8 @@ test("an Off box stops after its host reconnects with SnapshotDone unacked", asy
     snapshotFrames(back).map(({ seq, message }) => [seq, message]),
     [[received + 1, original.message]],
   );
+  const stopped = await world.fetch(world.owner, "POST", `/v1/sessions/${session.sessionId}/stop`);
+  assert.equal(stopped.status, 200, await stopped.clone().text());
   const teardown = await back.next("BoxTeardown");
   assert.equal(teardown.boxId, offer.boxId);
   assert.deepEqual(back.unackedSeqs(), []);

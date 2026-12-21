@@ -131,10 +131,10 @@ test("a crew subscription that matches, delivers, pauses, resumes, ends and expi
   assert.deepEqual(written, {
     "create a crew subscription": 13,
     "create a subscription that expires in a minute": 7,
-    "a crew turn completes and queues a delivery": 49,
-    "the delivery completes": 33,
+    "a crew turn completes and queues a delivery": 52,
+    "the delivery completes": 36,
     "a start refusal counts and queues a delivery": 26,
-    "the refusal delivery completes": 33,
+    "the refusal delivery completes": 36,
     "read the subscription and the list": 0,
     "pause the subscription by request": 9,
     "resume the subscription": 5,

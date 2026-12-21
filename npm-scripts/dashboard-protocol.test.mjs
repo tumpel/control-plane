@@ -32,6 +32,31 @@ test("an operation that answers a new schema without a required field is a break
   assert.deepEqual(protocolBreaks(pinned, served), ["POST /v1/invitations 200: acceptUrl removed"]);
 });
 
+test("a response that becomes a union is a break only when one of its members drops what the pinned schema reads", () => {
+  const served = spec("@tumpel/openapi");
+  const created = served.components.schemas.InvitationCreated;
+  const { acceptUrl, ...legacy } = created.properties;
+  served.components.schemas.InvitationCreatedNext = {
+    ...created,
+    properties: { ...created.properties, sentAt: { type: "string" } },
+  };
+  served.components.schemas.InvitationCreatedLegacy = {
+    type: "object",
+    required: created.required.filter((field) => field !== "acceptUrl"),
+    properties: legacy,
+  };
+  const answer = (members) => {
+    served.paths["/v1/invitations"].post.responses["200"].content["application/json"].schema = {
+      anyOf: members.map((name) => ({ $ref: `#/components/schemas/${name}` })),
+    };
+    return protocolBreaks(pinned, served);
+  };
+  assert.deepEqual(answer(["InvitationCreatedNext", "InvitationCreated"]), []);
+  assert.deepEqual(answer(["InvitationCreatedNext", "InvitationCreatedLegacy"]), [
+    "POST /v1/invitations 200: acceptUrl removed",
+  ]);
+});
+
 test("a pinned operation the served protocol drops is a break", () => {
   const served = spec("@tumpel/openapi");
   delete served.paths["/v1/invitations"].post;

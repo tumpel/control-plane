@@ -52,6 +52,7 @@ export interface HeldBox extends BoxSize {
   hostId: string;
   evictable: boolean;
   stopping: boolean;
+  retained: boolean;
   lastTurnEndedAt: number;
 }
 
@@ -67,11 +68,18 @@ export const HOST_PRESSURE_FLOOR_MIB = 4096;
 
 export type ReportedPressure = Pick<ReportedHostUsage, "memoryAvailableMib" | "diskFree">;
 
-export const pressureOn = ({ memoryAvailableMib, diskFree }: ReportedPressure): string | null => {
-  if (memoryAvailableMib < HOST_PRESSURE_FLOOR_MIB)
-    return `${memoryAvailableMib} MiB of free memory, under the ${HOST_PRESSURE_FLOOR_MIB} MiB floor`;
-  if (diskFree.state === "Reported" && diskFree.diskAvailableMib < diskFree.diskFloorMib)
-    return `${diskFree.diskAvailableMib} MiB of free disk, under its ${diskFree.diskFloorMib} MiB floor`;
+export const pressureKind = ({ memoryAvailableMib, diskFree }: ReportedPressure): "Memory" | "Disk" | null => {
+  if (memoryAvailableMib < HOST_PRESSURE_FLOOR_MIB) return "Memory";
+  if (diskFree.state === "Reported" && diskFree.diskAvailableMib < diskFree.diskFloorMib) return "Disk";
+  return null;
+};
+
+export const pressureOn = (pressure: ReportedPressure): string | null => {
+  const kind = pressureKind(pressure);
+  if (kind === "Memory")
+    return `${pressure.memoryAvailableMib} MiB of free memory, under the ${HOST_PRESSURE_FLOOR_MIB} MiB floor`;
+  if (kind === "Disk" && pressure.diskFree.state === "Reported")
+    return `${pressure.diskFree.diskAvailableMib} MiB of free disk, under its ${pressure.diskFree.diskFloorMib} MiB floor`;
   return null;
 };
 
@@ -164,17 +172,25 @@ const freeShare = (usage: ReportedHostUsage, percent: number): number =>
 
 const withHeld = (usage: ReportedHostUsage, held: readonly HeldBox[]): ReportedHostUsage => ({
   ...usage,
-  boxesWarm: held.filter((each) => each.hostId === usage.hostId).length,
+  boxesWarm: held.filter((each) => each.hostId === usage.hostId && !each.retained).length,
 });
 
-const freeing = (usage: ReportedHostUsage, victims: readonly HeldBox[]): ReportedHostUsage => ({
-  ...usage,
-  boxesWarm: usage.boxesWarm - victims.length,
-  memoryHeldMib: usage.memoryHeldMib - victims.reduce((sum, each) => sum + each.boxMemoryMib, 0),
-  diskHeldMib: usage.diskHeldMib - victims.reduce((sum, each) => sum + each.boxDiskMib, 0),
-  diskAllowanceHeldMib:
-    usage.diskAllowanceHeldMib - victims.reduce((sum, each) => sum + diskAllowanceMib(each.boxDiskMib), 0),
-});
+const freeing = (usage: ReportedHostUsage, victims: readonly HeldBox[]): ReportedHostUsage => {
+  const suspended = victims.filter((each) => !each.retained);
+  const deleted = victims.filter((each) => each.retained).reduce((sum, each) => sum + each.boxDiskMib, 0);
+  return {
+    ...usage,
+    boxesWarm: usage.boxesWarm - suspended.length,
+    memoryHeldMib: usage.memoryHeldMib - suspended.reduce((sum, each) => sum + each.boxMemoryMib, 0),
+    diskHeldMib: usage.diskHeldMib - deleted,
+    diskAllowanceHeldMib:
+      usage.diskAllowanceHeldMib - suspended.reduce((sum, each) => sum + diskAllowanceMib(each.boxDiskMib), 0),
+    diskFree:
+      usage.diskFree.state === "Reported"
+        ? { ...usage.diskFree, diskAvailableMib: usage.diskFree.diskAvailableMib + deleted }
+        : usage.diskFree,
+  };
+};
 
 const diskHeld = ({ diskBudgetMib, diskHeldMib }: ReportedHostUsage): number =>
   diskHeldMib === 0 ? 0 : Math.min(diskHeldMib / Math.max(diskBudgetMib, 1), 1);
@@ -219,11 +235,33 @@ export const placeOn = (
   if (usage === undefined || !usage.present) return { reason: "NotOnline" };
   if (usage.reportedHealth !== "Healthy") return { reason: "NotHealthy" };
   if (pressureOn(usage) !== null) return { reason: "UnderPressure" };
-  for (let count = 0; count <= victims.length; count++) {
-    const evict = victims.slice(0, count);
-    if (shortOf(freeing(usage, evict), policy, box) === null) return { evict };
+  const evict: HeldBox[] = [];
+  for (;;) {
+    const short = shortOf(freeing(usage, evict), policy, box);
+    if (short === null) return { evict };
+    const left = victims.filter((each) => !evict.includes(each));
+    const next =
+      short === "Memory"
+        ? left.find((each) => !each.retained)
+        : (left.find((each) => each.retained) ?? left.find((each) => !each.retained));
+    if (next === undefined) return { reason: shortOf(usage, policy, box) === "Disk" ? "NoDisk" : "MemoryFull" };
+    evict.push(next);
   }
-  return { reason: shortOf(usage, policy, box) === "Disk" ? "NoDisk" : "MemoryFull" };
+};
+
+const byTurnEnd = (a: HeldBox, b: HeldBox): number =>
+  a.lastTurnEndedAt - b.lastTurnEndedAt || a.sessionId.localeCompare(b.sessionId);
+
+const victimsOn = (hostId: string, held: readonly HeldBox[], retained: readonly HeldBox[]): HeldBox[] => [
+  ...held.filter((each) => each.hostId === hostId && each.stopping),
+  ...held.filter((each) => each.hostId === hostId && each.evictable).sort(byTurnEnd),
+  ...retained.filter((each) => each.hostId === hostId).sort(byTurnEnd),
+];
+
+const evictionFor = (evict: readonly HeldBox[], victims: readonly HeldBox[]): HeldBox[] => {
+  const [first] = evict;
+  if (first === undefined) return [];
+  return [victims.find((each) => each.stopping) ?? first];
 };
 
 const assess = (
@@ -347,7 +385,7 @@ export const placeSession = (
   image: ImageAvailability,
   sizeOn: SizeOn,
   held: readonly HeldBox[],
-  coming: readonly HeldBox[] = [],
+  retained: readonly HeldBox[] = [],
 ): Placement => {
   const byHost = new Map(usages.map((usage) => [usage.hostId, withHeld(usage, held)]));
   const assessed = hosts.map((host) => assess(host, byHost, image, sizeOn));
@@ -356,22 +394,18 @@ export const placeSession = (
     .sort((a, b) => busyness(a) - busyness(b) || boxSlots(b.usage) - boxSlots(a.usage));
   if (best !== undefined)
     return { kind: "Placed", host: best.host, evict: [], box: sizeOn(best.usage.channelProtocol) };
-  const evictable = held
-    .filter((each) => each.evictable)
-    .sort((a, b) => a.lastTurnEndedAt - b.lastTurnEndedAt || a.sessionId.localeCompare(b.sessionId));
-  const incoming = [...coming, ...evictable];
-  for (const hostId of new Set(incoming.map((each) => each.hostId))) {
+  const order = [
+    ...held.filter((each) => each.stopping),
+    ...held.filter((each) => each.evictable).sort(byTurnEnd),
+    ...[...retained].sort(byTurnEnd),
+  ];
+  for (const hostId of new Set(order.map((each) => each.hostId))) {
     const short = assessed.find((each) => each.host.hostId === hostId);
     if (short?.kind !== "Unplaceable" || (short.reason !== "MemoryFull" && short.reason !== "NoDisk")) continue;
     const box = sizeOn(short.usage.channelProtocol);
-    const placed = placeOn(
-      short.usage,
-      short.host,
-      box,
-      incoming.filter((each) => each.hostId === hostId),
-    );
-    if ("evict" in placed)
-      return { kind: "Placed", host: short.host, evict: placed.evict.filter((each) => each.evictable), box };
+    const victims = victimsOn(hostId, held, retained);
+    const placed = placeOn(short.usage, short.host, box, victims);
+    if ("evict" in placed) return { kind: "Placed", host: short.host, evict: evictionFor(placed.evict, victims), box };
   }
   return { kind: "Refused", hosts: assessed.filter((each): each is Unplaceable => each.kind === "Unplaceable") };
 };

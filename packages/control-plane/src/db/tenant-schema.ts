@@ -29,6 +29,13 @@ export const arbiters = sqliteTable(
   (table) => [unique().on(table.name)],
 );
 
+export const boxSuspends = sqliteTable("box_suspends", {
+  sessionId: text("session_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
+  boxId: text("box_id").notNull(),
+});
+
 export const changeMerges = sqliteTable(
   "change_merges",
   {
@@ -422,6 +429,12 @@ export const pendingDiscards = sqliteTable(
   (table) => [primaryKey({ columns: [table.sessionId, table.hostId, table.boxId] })],
 );
 
+export const personStops = sqliteTable("person_stops", {
+  sessionId: text("session_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
+});
+
 export const personaConnectors = sqliteTable(
   "persona_connectors",
   {
@@ -476,6 +489,15 @@ export const personaSecretSets = sqliteTable(
     index("persona_secret_sets_by_set").on(table.secretSetId, table.personaId),
   ],
 );
+
+export const personaSessionLifecycle = sqliteTable("persona_session_lifecycle", {
+  personaId: text("persona_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => personas.personaId, { onDelete: "cascade" }),
+  idleSeconds: integer("idle_seconds"),
+  suspendedSeconds: integer("suspended_seconds"),
+  stoppedSeconds: integer("stopped_seconds"),
+});
 
 export const personaTools = sqliteTable(
   "persona_tools",
@@ -972,6 +994,25 @@ export const sessionLayerAbsences = sqliteTable("session_layer_absences", {
   reason: text("reason").notNull(),
   detail: text("detail").notNull(),
   createdAt: integer("created_at").notNull(),
+});
+
+export const sessionLifecycleDues = sqliteTable(
+  "session_lifecycle_dues",
+  {
+    sessionId: text("session_id")
+      .primaryKey()
+      .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
+    step: text("step").notNull(),
+    dueAt: integer("due_at").notNull(),
+  },
+  (table) => [index("session_lifecycle_dues_due_at").on(table.dueAt)],
+);
+
+export const sessionLifecycleTimeouts = sqliteTable("session_lifecycle_timeouts", {
+  singleton: integer("singleton").primaryKey(),
+  idleSeconds: integer("idle_seconds"),
+  suspendedSeconds: integer("suspended_seconds"),
+  stoppedSeconds: integer("stopped_seconds"),
 });
 
 export const sessionOrigins = sqliteTable("session_origins", {

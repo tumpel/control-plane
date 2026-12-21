@@ -81,6 +81,8 @@ import {
   SecretSetSchema,
   SecretSetUpdateSchema,
   SecretValueSchema,
+  SessionLifecycleReadSchema,
+  SessionLifecycleTimeoutsSchema,
   SignUpSchema,
   TenantConfigApplySchema,
   TenantConfigPlanRequestSchema,
@@ -886,6 +888,7 @@ const personaWrite = async (
       boxRetention: body.boxRetention ?? "Auto",
       tumpelMcp: body.tumpelMcp ?? false,
       maxIdleSeconds: body.maxIdleSeconds,
+      sessionLifecycle: body.sessionLifecycle,
       files: stored.value,
     },
   };
@@ -1406,6 +1409,30 @@ const handleLimitsRead = async (request: Request, _url: URL, env: Env): Promise<
   if (caller instanceof Response) return caller;
   const { limits } = await tenantApi(env.TENANT, caller.tenantId).call("readLimits", { tenantId: caller.tenantId });
   return json(TenantLimitsSchema.parse(limits));
+};
+
+const handleSessionLifecycleRead = async (request: Request, _url: URL, env: Env): Promise<Response> => {
+  const caller = await deviceCaller(request, env);
+  if (caller instanceof Response) return caller;
+  const { lifecycle } = await tenantApi(env.TENANT, caller.tenantId).call("readSessionLifecycle", {
+    tenantId: caller.tenantId,
+  });
+  return json(SessionLifecycleReadSchema.parse(lifecycle));
+};
+
+const handleSessionLifecycleSet = async (request: Request, _url: URL, env: Env): Promise<Response> => {
+  const caller = await deviceCaller(request, env);
+  if (caller instanceof Response) return caller;
+  const refused = ownerRequired(caller, "sessionLifecycle.set");
+  if (refused !== null) return refused;
+  const body = await parseBody(request, SessionLifecycleTimeoutsSchema, "sessionLifecycle.set");
+  if (!body.ok) return body.response;
+  const { lifecycle } = await tenantApi(env.TENANT, caller.tenantId).call("setSessionLifecycle", {
+    tenantId: caller.tenantId,
+    timeouts: body.value,
+    now: Date.now(),
+  });
+  return json(SessionLifecycleReadSchema.parse(lifecycle));
 };
 
 const aboveFreeTier = (detail: string): Response =>
@@ -2320,6 +2347,8 @@ const ROUTES: Record<string, Route> = {
   "PUT /v1/harnesses/pins": handlePin,
   "GET /v1/limits": handleLimitsRead,
   "PUT /v1/limits": handleLimitsSet,
+  "GET /v1/session-lifecycle": handleSessionLifecycleRead,
+  "PUT /v1/session-lifecycle": handleSessionLifecycleSet,
   "POST /v1/device/token": (request, _url, env) => handleDeviceToken(request, env),
   "POST /v1/enrolment-tokens": handleMint,
   "GET /v1/enrolment-tokens": handleListEnrolmentTokens,

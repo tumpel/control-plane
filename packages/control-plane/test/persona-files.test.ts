@@ -172,6 +172,8 @@ test("a read returns a file at the inline cap as an Inline write with its bytes,
       secretSetIds: ["set-1"],
       boxRetention: "Auto",
       tumpelMcp: false,
+      sessionLifecycle: {},
+      resolvedSessionLifecycle: { idleSeconds: 300, suspendedSeconds: 300, stoppedSeconds: 300 },
       files: [
         {
           path: ".claude/CLAUDE.md",

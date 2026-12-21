@@ -92,6 +92,15 @@ interface PersonaImage {
   image: ReleaseBaseImage;
 }
 
+const personaRequired = (): Refused =>
+  refuse(400, {
+    code: "InvalidRequest",
+    title: "No persona",
+    detail:
+      "the request names no personaId, and a prebuild runs its setup step with a persona's harness and secret sets",
+    fix: "Send personaId, the id of the persona whose secret sets read the repository",
+  });
+
 const personaImage = async (
   env: Env,
   caller: Caller,
@@ -142,13 +151,15 @@ export const startPrebuild = async (
   const target = githubRepository(start.repository);
   if (target === null) return notGitHub(start.repository);
   const repository = repositoryUrl(target);
+  const { personaId } = start;
+  if (personaId === undefined) return personaRequired();
   const tenant = tenantApi(env.TENANT, caller.tenantId);
-  const harness = await personaImage(env, caller, start.personaId, now);
+  const harness = await personaImage(env, caller, personaId, now);
   if (!harness.ok) return harness;
   const entry = harness.value;
   const { read: token } = await tenant.call("repositoryReadToken", {
     tenantId: caller.tenantId,
-    personaId: start.personaId,
+    personaId,
     repository: target,
     now,
     permissions: { contents: "read" },
@@ -174,7 +185,7 @@ export const startPrebuild = async (
     tenantId: caller.tenantId,
     commit: {
       prebuildId,
-      personaId: start.personaId,
+      personaId,
       key,
       configSource: inputs.configSource,
       defaultBranch: described.branch,
@@ -189,7 +200,7 @@ export const startPrebuild = async (
       harnessVersion: entry.harnessVersion,
       endpoint: apiOrigin,
       start: {
-        personaId: start.personaId,
+        personaId,
         repository,
         model: PREBUILD_MODEL,
         prompt: `Run the setup step of ${repository} at ${inputs.headSha} for prebuild ${prebuildId}`,
@@ -216,11 +227,13 @@ export const previewPrebuild = async (
 ): Promise<Outcome<PrebuildPreview>> => {
   const target = githubRepository(request.repository);
   if (target === null) return notGitHub(request.repository);
-  const harness = await personaImage(env, caller, request.personaId, now);
+  const { personaId } = request;
+  if (personaId === undefined) return personaRequired();
+  const harness = await personaImage(env, caller, personaId, now);
   if (!harness.ok) return harness;
   const { read: token } = await tenantApi(env.TENANT, caller.tenantId).call("repositoryReadToken", {
     tenantId: caller.tenantId,
-    personaId: request.personaId,
+    personaId,
     repository: target,
     now,
     permissions: { contents: "read" },

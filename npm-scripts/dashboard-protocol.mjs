@@ -4,6 +4,8 @@ import { fileURLToPath } from "node:url";
 
 const REF = "#/components/schemas/";
 
+const UNWRITTEN_EVENTS = new Set(["PrebuildStartRefused"]);
+
 const resolved = (spec, schema) => {
   let nullable = schema.nullable === true;
   let node = schema;
@@ -20,6 +22,11 @@ const schemaBreaks = (pinned, served, pinnedSchema, servedSchema, at, seen) => {
   const where = at === "" ? "the body" : at;
   if (after.nullable && !before.nullable) return [`${where} may now be null`];
   if (seen.get(before.node)?.has(after.node)) return [];
+  const servedMembers = after.node.oneOf ?? after.node.anyOf;
+  if (servedMembers !== undefined && (before.node.oneOf ?? before.node.anyOf) === undefined)
+    return [
+      ...new Set(servedMembers.flatMap((member) => schemaBreaks(pinned, served, pinnedSchema, member, at, new Map()))),
+    ];
   seen.set(before.node, (seen.get(before.node) ?? new Set()).add(after.node));
   if (before.node.type !== after.node.type)
     return [`${where} changed type from ${before.node.type} to ${after.node.type}`];
@@ -33,6 +40,7 @@ const schemaBreaks = (pinned, served, pinnedSchema, servedSchema, at, seen) => {
       return [`${where} lost its discriminator ${tag}`];
     if (mapping !== undefined)
       return Object.entries(mapping)
+        .filter(([key]) => !(tag === "event" && UNWRITTEN_EVENTS.has(key)))
         .filter(([key]) => after.node.discriminator?.mapping?.[key] !== undefined)
         .flatMap(([key, ref]) =>
           schemaBreaks(

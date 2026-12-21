@@ -201,7 +201,6 @@ test("a held turn behind an unanswered snapshot on a removed host fails HostRevo
   await sendTurn(world, snapshotting.sessionId, "change more before the removal");
   const unsaved = await host.next("TurnOffer");
   await host.claims(unsaved);
-  const held = await sendTurn(world, snapshotting.sessionId, "wait for the snapshot");
   await host.completes(unsaved);
   await host.says({
     type: "TurnFailed",
@@ -210,6 +209,9 @@ test("a held turn behind an unanswered snapshot on a removed host fails HostRevo
     detail: "the harness exited before the snapshot was stored",
     failedAt: new Date(Date.now()).toISOString(),
   });
+  const stopped = await world.fetch(world.owner, "POST", `/v1/sessions/${snapshotting.sessionId}/stop`);
+  assert.equal(stopped.status, 200, await stopped.clone().text());
+  const held = await sendTurn(world, snapshotting.sessionId, "wait for the snapshot");
   const snapshotIds = world
     .tenantSql()
     .exec("SELECT snapshot_id FROM snapshot_requests WHERE session_id = ?", snapshotting.sessionId)

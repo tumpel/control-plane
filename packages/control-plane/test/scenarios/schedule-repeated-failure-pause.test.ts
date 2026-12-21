@@ -23,7 +23,8 @@ import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 
 const MINUTE = 60_000;
-const FAILURE_PAUSE_ROWS = 66;
+const DAY_SECONDS = 24 * 60 * 60;
+const FAILURE_PAUSE_ROWS = 80;
 const ACCESS_DENIED_422 =
   "There is at least one repository that does not exist or is not accessible to the parent installation";
 type Trigger = z.infer<typeof TriggerSchema>;
@@ -73,6 +74,7 @@ test("repeated RepositoryTokenRefused on scheduled turns pauses the subscription
   t.after(() => world.close());
   await installApp(world.db, TENANT_ID, "acme");
   const host = await world.hostOnline("host-1");
+  await world.idlesFor(DAY_SECONDS);
   const personaId = await appOnlyPersona(world, "supervisor");
 
   const startedResponse = await world.fetch(
@@ -194,7 +196,12 @@ test("repeated RepositoryTokenRefused on scheduled turns pauses the subscription
     await (await world.fetch(world.owner, "GET", `/v1/triggers/${trigger.triggerId}`)).json(),
   );
   PausedScheduleSchema.parse(ScheduleTriggerSourceSchema.parse(pausedTrigger.source).state);
-  assert.equal(world.tenantStorage(TENANT_ID).alarmAt, Date.parse(pausedSub.expiresAt));
+  const lifecycleDues = world
+    .tenantSql()
+    .exec<{ due_at: number }>("SELECT due_at FROM session_lifecycle_dues")
+    .toArray()
+    .map((row) => row.due_at);
+  assert.equal(world.tenantStorage(TENANT_ID).alarmAt, Math.min(Date.parse(pausedSub.expiresAt), ...lifecycleDues));
 
   const pausedEvents = EventPageSchema.parse(
     await (
@@ -493,7 +500,8 @@ test("repeated RepositoryTokenRefused on an untargeted Cron schedule pauses the 
     await (await world.fetch(world.owner, "GET", `/v1/triggers/${trigger.triggerId}`)).json(),
   );
   PausedScheduleSchema.parse(ScheduleTriggerSourceSchema.parse(paused.source).state);
-  assert.equal(world.tenantStorage(TENANT_ID).alarmAt, null);
+  const lifecycleDue = world.tenantSql().exec("SELECT min(due_at) AS due FROM session_lifecycle_dues").one().due;
+  assert.equal(world.tenantStorage(TENANT_ID).alarmAt, lifecycleDue);
 
   const startedSessions = SessionPageSchema.parse(
     await (await world.fetch(world.owner, "GET", `/v1/sessions?limit=50&triggerId=${trigger.triggerId}`)).json(),

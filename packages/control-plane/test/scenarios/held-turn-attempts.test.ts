@@ -62,10 +62,7 @@ test("two drains at once with room for one box place one of two held turns", asy
   }
   const personaId = sessions[0]?.personaId;
   assert.ok(personaId);
-  for (const prompt of ["hold one box", "hold another box"]) {
-    const warm = await startBox(world, host, personaId, prompt, "Warm");
-    await host.finishes(warm.offer);
-  }
+  for (const prompt of ["hold one box", "hold another box"]) await startBox(world, host, personaId, prompt, "Auto");
   host.report({ memoryBudgetMib: 2 * BOX });
   await world.settle();
   const held: string[] = [];
@@ -123,7 +120,11 @@ test("held turns that need an eviction evict one box once and the older turn run
   other.report({ memoryHeldMib: FULL - 1 });
   await world.settle();
 
-  const evictions = [...host.received("SnapshotRequest"), ...host.received("BoxTeardown")];
+  const evictions = [
+    ...host.received("SnapshotRequest"),
+    ...host.received("BoxTeardown"),
+    ...host.received("BoxSuspend"),
+  ];
   assert.equal(evictions.length, 1);
   assert.equal((await world.session(auto.session.sessionId)).state, "Stopping");
   for (const turnId of held) {

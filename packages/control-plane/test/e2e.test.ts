@@ -290,7 +290,7 @@ test("a signed-in owner signs up, logs a device in, and is the same principal ov
     "It creates a new trigger if it still waits, and deletes its other triggers for that pull request once it is done.",
     "When a session arms a trigger from a turn, its active subscription receives a refused send.",
     "Read other trigger refusals with tumpel_events_list.",
-    "Archiving the target or stopping it after its subscription ends deletes its triggers.",
+    "Archiving the target ends its subscriptions and deletes its triggers. Stopping it keeps its open subscriptions and its triggers, and deletes the triggers once no subscription is open.",
     "It gives each trigger a unique name, such as wake-<session>-pr-<n>-<event>.",
   ]) {
     assert.ok(instructions.includes(sentence), sentence);
