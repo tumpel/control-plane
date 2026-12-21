@@ -86,15 +86,22 @@ export const readParams = async (request: Request): Promise<Record<string, unkno
 export const issues = (error: z.ZodError): string =>
   error.issues.map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`).join("; ");
 
-export const queryOf = (url: URL, numeric: string[], flags: string[] = []): Record<string, unknown> =>
+export const queryOf = (
+  url: URL,
+  numeric: readonly string[],
+  flags: readonly string[] = [],
+  lists: readonly string[] = [],
+): Record<string, unknown> =>
   Object.fromEntries(
     [...url.searchParams].map(([name, value]) => [
       name,
-      numeric.includes(name) && /^\d+$/.test(value)
-        ? Number(value)
-        : flags.includes(name) && (value === "true" || value === "false")
-          ? value === "true"
-          : value,
+      lists.includes(name)
+        ? url.searchParams.getAll(name)
+        : numeric.includes(name) && /^\d+$/.test(value)
+          ? Number(value)
+          : flags.includes(name) && (value === "true" || value === "false")
+            ? value === "true"
+            : value,
     ]),
   );
 

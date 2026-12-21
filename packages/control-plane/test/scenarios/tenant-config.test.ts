@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { after, before, test } from "node:test";
-import { SecretSetPageSchema } from "@tumpel/list-schemas";
 import {
   ArbiterSchema,
   ConfigPlanSchema,
@@ -12,10 +11,13 @@ import {
   MintedEnrolmentTokenSchema,
   PersonaFileLimit,
   PersonaSchema,
+  PersonaSummarySchema,
   ProblemSchema,
+  SecretSetPageSchema,
   SecretSetSchema,
 } from "@tumpel/schemas";
 import { CLAUDE_CODE_VERSION } from "../../src/harness-catalog.ts";
+import { listItems } from "../listed.ts";
 import { CLAUDE_CODE_AMD64_RELEASE } from "../release-fixture.ts";
 import { request } from "./harness/server.ts";
 import { World } from "./harness/world.ts";
@@ -77,11 +79,13 @@ const send = (method: string, path: string, body: unknown): Promise<Response> =>
 const files = (local: Record<string, string>) => ({
   inline: Object.entries(local).map(([from, text]) => ({
     source: "Inline",
+    mediaType: "text/plain",
     from,
     content: Buffer.from(text).toString("base64"),
   })),
   digests: Object.entries(local).map(([from, text]) => ({
     from,
+    mediaType: "text/plain",
     digest: sha256(text),
     sizeBytes: Buffer.byteLength(text),
   })),
@@ -196,7 +200,7 @@ test("tumpel config apply makes the tenant match the file, and a second plan is 
     [["Rewrite", "SecretSet", "prod"]],
   );
 
-  const personas = PersonaSchema.array().parse(await getJson("/v1/personas"));
+  const personas = listItems(PersonaSummarySchema).parse(await getJson("/v1/personas"));
   assert.deepEqual(
     personas.map((persona) => [persona.name, persona.harness, persona.files.map((held) => [held.path, held.digest])]),
     [
@@ -221,7 +225,7 @@ test("tumpel config apply makes the tenant match the file, and a second plan is 
     [["prod", [["ApiKey", "ANTHROPIC_API_KEY"]]]],
   );
   assert.ok(!JSON.stringify(sets).includes(SECRET));
-  const versions = EffectiveHarnessVersionSchema.array().parse(await getJson("/v1/harnesses/pins"));
+  const versions = listItems(EffectiveHarnessVersionSchema).parse(await getJson("/v1/harnesses/pins"));
   assert.deepEqual(
     versions.filter((row) => row.pinned).map((pin) => [pin.harness, pin.harnessVersion]),
     [["ClaudeCode", CLAUDE_CODE_VERSION]],
@@ -358,7 +362,7 @@ test("a persona file at a path its harness does not read is refused, a stored fi
   const base = { name: "Files", harness: "ClaudeCode", secretSetId: set.secretSetId, connectorIds: [] };
   const misplaced = await world.postJson(
     "/v1/personas",
-    { ...base, files: [{ source: "Inline", path: ".bashrc", content }] },
+    { ...base, files: [{ source: "Inline", mediaType: "text/plain", path: ".bashrc", content }] },
     bearer,
   );
   assert.equal(misplaced.status, 422);
@@ -366,7 +370,7 @@ test("a persona file at a path its harness does not read is refused, a stored fi
 
   const created = await world.postJson(
     "/v1/personas",
-    { ...base, files: [{ source: "Inline", path: ".claude/settings.json", content }] },
+    { ...base, files: [{ source: "Inline", mediaType: "text/plain", path: ".claude/settings.json", content }] },
     bearer,
   );
   assert.equal(created.status, 200);
@@ -376,14 +380,22 @@ test("a persona file at a path its harness does not read is refused, a stored fi
   assert.equal(held.digest, sha256("{}"));
   const put = (files: unknown[]) => send("PUT", `/v1/personas/${persona.personaId}`, { ...base, files });
   const kept = await put([
-    { source: "Stored", path: ".claude/CLAUDE.md", digest: held.digest, sizeBytes: held.sizeBytes },
+    {
+      source: "Stored",
+      mediaType: "text/plain",
+      path: ".claude/CLAUDE.md",
+      digest: held.digest,
+      sizeBytes: held.sizeBytes,
+    },
   ]);
   assert.equal(kept.status, 200);
   assert.deepEqual(
     PersonaSchema.parse(await kept.json()).files.map((file) => [file.path, file.digest]),
     [[".claude/CLAUDE.md", held.digest]],
   );
-  const missing = await put([{ source: "Stored", path: ".claude/CLAUDE.md", digest: "f".repeat(64), sizeBytes: 2 }]);
+  const missing = await put([
+    { source: "Stored", mediaType: "text/plain", path: ".claude/CLAUDE.md", digest: "f".repeat(64), sizeBytes: 2 },
+  ]);
   assert.equal(missing.status, 422);
   assert.equal(ProblemSchema.parse(await missing.json()).title, "Persona file not uploaded");
 
@@ -391,8 +403,19 @@ test("a persona file at a path its harness does not read is refused, a stored fi
   const largeDigest = sha256(large);
   await world.store.put(`${tenant}/persona-files/${largeDigest}`, large);
   const both = await put([
-    { source: "Inline", path: ".claude/CLAUDE.md", content: Buffer.from(REVIEWER_MEMORY).toString("base64") },
-    { source: "Stored", path: ".claude/settings.json", digest: largeDigest, sizeBytes: large.byteLength },
+    {
+      source: "Inline",
+      mediaType: "text/plain",
+      path: ".claude/CLAUDE.md",
+      content: Buffer.from(REVIEWER_MEMORY).toString("base64"),
+    },
+    {
+      source: "Stored",
+      mediaType: "text/plain",
+      path: ".claude/settings.json",
+      digest: largeDigest,
+      sizeBytes: large.byteLength,
+    },
   ]);
   assert.equal(both.status, 200);
   const [memory, settings] = PersonaSchema.parse(await getJson(`/v1/personas/${persona.personaId}`)).files;
@@ -406,7 +429,7 @@ test("a persona file at a path its harness does not read is refused, a stored fi
   assert.equal(sha256(Buffer.from(await blob.arrayBuffer())), settings.digest);
 });
 
-test("tumpel persona get output without its server fields creates a copy with the same files, and persona list returns every file's bytes", async () => {
+test("tumpel persona get output without its server fields creates a copy with the same files, and persona list names each file's digest", async () => {
   const [set] = SecretSetPageSchema.parse(await getJson("/v1/secret-sets")).items;
   assert.ok(set);
   const large = Buffer.alloc(PersonaFileLimit.InlineFileBytes + 1, "l");
@@ -420,8 +443,19 @@ test("tumpel persona get output without its server fields creates a copy with th
       secretSetId: set.secretSetId,
       connectorIds: [],
       files: [
-        { source: "Inline", path: ".claude/CLAUDE.md", content: Buffer.from(REVIEWER_MEMORY).toString("base64") },
-        { source: "Stored", path: ".claude/settings.json", digest: largeDigest, sizeBytes: large.byteLength },
+        {
+          source: "Inline",
+          mediaType: "text/plain",
+          path: ".claude/CLAUDE.md",
+          content: Buffer.from(REVIEWER_MEMORY).toString("base64"),
+        },
+        {
+          source: "Stored",
+          mediaType: "text/plain",
+          path: ".claude/settings.json",
+          digest: largeDigest,
+          sizeBytes: large.byteLength,
+        },
       ],
     },
     bearer,
@@ -440,8 +474,14 @@ test("tumpel persona get output without its server fields creates a copy with th
     name: "Copy",
     files: written.files.map((file) =>
       file.source === "Inline"
-        ? { source: file.source, path: file.path, content: file.content }
-        : { source: file.source, path: file.path, digest: file.digest, sizeBytes: file.sizeBytes },
+        ? { source: file.source, path: file.path, mediaType: file.mediaType, content: file.content }
+        : {
+            source: file.source,
+            path: file.path,
+            mediaType: file.mediaType,
+            digest: file.digest,
+            sizeBytes: file.sizeBytes,
+          },
     ),
   };
   const copied = await world.postJson("/v1/personas", copy, bearer);
@@ -455,10 +495,11 @@ test("tumpel persona get output without its server fields creates a copy with th
   );
 
   const [listedMemory] =
-    PersonaSchema.array()
+    listItems(PersonaSummarySchema)
       .parse(await getJson("/v1/personas"))
       .find((persona) => persona.personaId === personaId)?.files ?? [];
-  assert.deepEqual(listedMemory, memory);
+  const { content: _content, ...memorySummary } = memory;
+  assert.deepEqual(listedMemory, memorySummary);
 });
 
 test("secret-set set-member writes one member from stdin and keeps the rest, and remove-member drops one", async () => {
@@ -495,7 +536,14 @@ test("secret-set set-member writes one member from stdin and keeps the rest, and
     harness: "ClaudeCode",
     secretSetId,
     connectorIds: [],
-    files: [{ source: "Inline", path: ".claude/CLAUDE.md", content: Buffer.from(REVIEWER_MEMORY).toString("base64") }],
+    files: [
+      {
+        source: "Inline",
+        mediaType: "text/plain",
+        path: ".claude/CLAUDE.md",
+        content: Buffer.from(REVIEWER_MEMORY).toString("base64"),
+      },
+    ],
   };
   const persona = await world.postJson("/v1/personas", base, bearer);
   assert.equal(persona.status, 200);
@@ -537,7 +585,7 @@ test("config applies several sets and a legacy file cannot collapse the list", a
   };
   await apply(config, local, SECRET);
   assert.deepEqual(await plan(config, local), []);
-  const [stored] = PersonaSchema.array().parse(await getJson("/v1/personas"));
+  const [stored] = listItems(PersonaSummarySchema).parse(await getJson("/v1/personas"));
   assert.ok(stored);
   const sets = SecretSetPageSchema.parse(await getJson("/v1/secret-sets")).items;
   assert.deepEqual(
@@ -558,7 +606,10 @@ test("config applies several sets and a legacy file cannot collapse the list", a
   assert.equal(patched.status, 409);
   assert.equal(ProblemSchema.parse(await patched.json()).detail, problem.detail);
   assert.ok(ProblemSchema.parse(await planned.json()).detail.includes(problem.detail));
-  assert.deepEqual(PersonaSchema.array().parse(await getJson("/v1/personas"))[0]?.secretSetIds, stored.secretSetIds);
+  assert.deepEqual(
+    listItems(PersonaSummarySchema).parse(await getJson("/v1/personas"))[0]?.secretSetIds,
+    stored.secretSetIds,
+  );
 });
 
 test("config apply writes a persona's maxIdleSeconds, writes 0 when the config drops it, and each fresh plan is empty", async () => {
@@ -570,7 +621,7 @@ test("config apply writes a persona's maxIdleSeconds, writes 0 when the config d
   const limited = { ...FIXTURE, personas: [{ ...reviewer, secretSetNames: [secretSetName], maxIdleSeconds: 600 }] };
   await apply(limited, local, SECRET);
   assert.deepEqual(await plan(limited, local), []);
-  const read = async () => PersonaSchema.array().parse(await getJson("/v1/personas"))[0]?.maxIdleSeconds;
+  const read = async () => listItems(PersonaSummarySchema).parse(await getJson("/v1/personas"))[0]?.maxIdleSeconds;
   assert.equal(await read(), 600);
   await apply(unlimited, local, SECRET);
   assert.deepEqual(await plan(unlimited, local), []);
@@ -599,14 +650,14 @@ test("config apply creates an arbiter on a set the same apply creates, then dele
   ]);
   assert.deepEqual(await plan(judged, local), []);
   const sets = SecretSetPageSchema.parse(await getJson("/v1/secret-sets")).items;
-  const [arbiter] = ArbiterSchema.array().parse(await getJson("/v1/arbiters"));
+  const [arbiter] = listItems(ArbiterSchema).parse(await getJson("/v1/arbiters"));
   assert.equal(arbiter?.secretSetId, sets.find((set) => set.name === "judges")?.secretSetId);
 
   assert.deepEqual(await changed({ ...kept, arbiters: [] }), [
     ["Delete", "Arbiter", "judge"],
     ["Delete", "SecretSet", "judges"],
   ]);
-  assert.deepEqual(await getJson("/v1/arbiters"), []);
+  assert.deepEqual(await getJson("/v1/arbiters"), { items: [], nextCursor: null });
 });
 
 test("config apply creates a crew with the persona it names in one apply, and deletes both together", async () => {
@@ -642,10 +693,10 @@ test("config apply creates a crew with the persona it names in one apply, and de
     ],
   );
   assert.deepEqual(await plan(config, local), []);
-  const personas = PersonaSchema.array().parse(await getJson("/v1/personas"));
+  const personas = listItems(PersonaSummarySchema).parse(await getJson("/v1/personas"));
   const id = (name: string) => personas.find((persona) => persona.name === name)?.personaId;
   assert.deepEqual(
-    CrewSchema.array()
+    listItems(CrewSchema)
       .parse(await getJson("/v1/crews"))
       .map(({ name, foremanPersonaId, members, picker }) => [name, foremanPersonaId, members, picker]),
     [
@@ -667,7 +718,7 @@ test("config apply creates a crew with the persona it names in one apply, and de
       ["Delete", "Persona", "Fixer"],
     ],
   );
-  assert.deepEqual(await getJson("/v1/crews"), []);
+  assert.deepEqual(await getJson("/v1/crews"), { items: [], nextCursor: null });
 });
 
 test("config apply creates an arbiter and the crew it picks in one apply, and refuses to drop an arbiter a crew still picks", async () => {
@@ -699,7 +750,7 @@ test("config apply creates an arbiter and the crew it picks in one apply, and re
     assert.equal(refused.status, 422);
     assert.match(ProblemSchema.parse(await refused.json()).detail, /crew "review" names arbiter "referee"/);
   }
-  const arbiters = ArbiterSchema.array().parse(await getJson("/v1/arbiters"));
+  const arbiters = listItems(ArbiterSchema).parse(await getJson("/v1/arbiters"));
   assert.ok(arbiters.some(({ name }) => name === "referee"));
 
   assert.deepEqual(
@@ -754,12 +805,12 @@ test("a crew created while an apply waits keeps its picker and aborts the arbite
   assert.match(problem.detail, /crew review/);
   assert.match(problem.detail, /nothing was changed$/);
   assert.ok(
-    ArbiterSchema.array()
+    listItems(ArbiterSchema)
       .parse(await getJson("/v1/arbiters"))
       .some(({ name }) => name === "judge"),
   );
   assert.deepEqual(
-    CrewSchema.array()
+    listItems(CrewSchema)
       .parse(await getJson("/v1/crews"))
       .map(({ name }) => name),
     ["review"],

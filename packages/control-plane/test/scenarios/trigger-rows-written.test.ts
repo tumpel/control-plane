@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PersonaMetadataListSchema, TriggerSchema } from "@tumpel/schemas";
+import { PersonaMetadataListSchema, TriggerSchema, TriggerSummarySchema } from "@tumpel/schemas";
+import { listItems } from "../listed.ts";
 import { World } from "./harness/world.ts";
 
 const CONDITION_VALUES = 4;
@@ -11,7 +12,7 @@ test("an Owner's untargeted trigger reads back without a target, its create writ
   await world.holdsAgentCredentials();
   const [persona] = PersonaMetadataListSchema.parse(
     await (await world.fetch(world.owner, "GET", "/v2/personas")).json(),
-  );
+  ).items;
   assert.ok(persona);
 
   const tenantBefore = world.tenantRowsWritten();
@@ -47,9 +48,11 @@ test("an Owner's untargeted trigger reads back without a target, its create writ
   const got = TriggerSchema.parse(
     await (await world.fetch(world.owner, "GET", `/v1/triggers/${trigger.triggerId}`)).json(),
   );
-  const listed = TriggerSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/triggers")).json());
+  const listed = listItems(TriggerSummarySchema).parse(
+    await (await world.fetch(world.owner, "GET", "/v1/triggers")).json(),
+  );
   assert.deepEqual(got, trigger);
-  assert.deepEqual(listed, [trigger]);
+  assert.deepEqual(listed, [TriggerSummarySchema.parse(trigger)]);
   assert.equal(world.tenantRowsWritten() - tenantRead, 0);
   assert.equal(world.db.sql.rowsWritten - centralRead, 0);
 });

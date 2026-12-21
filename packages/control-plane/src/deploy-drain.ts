@@ -3,6 +3,7 @@ import type { z } from "zod";
 import { sameSecret } from "./crypto";
 import { hosts as hostsTable } from "./db/central-schema.ts";
 import { centralDb } from "./db/client.ts";
+import { hostUsageOf } from "./hosts.ts";
 import { issues, json, type Problem, problem } from "./http";
 import { bearerOf } from "./identity";
 import type { Env } from "./index";
@@ -68,13 +69,17 @@ export const handleReleaseRollout = async (request: Request, _url: URL, env: Env
     });
   }
   if (!sameSecret(bearerOf(request), drainToken(await object.text()))) return tokenRefused();
-  const results = await centralDb(env.DB).selectDistinct({ tenantId: hostsTable.tenantId }).from(hostsTable);
+  const rows = await centralDb(env.DB)
+    .select({ tenantId: hostsTable.tenantId, hostId: hostsTable.hostId })
+    .from(hostsTable);
+  const fleets = new Map<string, string[]>();
+  for (const { tenantId, hostId } of rows) fleets.set(tenantId, [...(fleets.get(tenantId) ?? []), hostId]);
   const tenants = await Promise.all(
-    results.map(async ({ tenantId }) => {
+    [...fleets].map(async ([tenantId, hostIds]) => {
       const tenant = tenantApi(env.TENANT, tenantId);
-      const [{ running }, { usage }] = await Promise.all([
+      const [{ running }, usage] = await Promise.all([
         tenant.call("runningTurnsByHost", {}),
-        tenant.call("listHostUsage", { tenantId }),
+        hostUsageOf(env, tenantId, hostIds),
       ]);
       const heard = usage.filter((report) => report.present);
       const heardIds = new Set(heard.map((report) => report.hostId));

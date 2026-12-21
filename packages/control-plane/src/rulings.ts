@@ -1,10 +1,17 @@
-import { RulingListQuerySchema, RulingOutcomeWriteSchema, RulingPathSchema, RulingSchema } from "@tumpel/schemas";
+import {
+  RulingListQuerySchema,
+  RulingOutcomeWriteSchema,
+  RulingPageSchema,
+  RulingPathSchema,
+  RulingSchema,
+} from "@tumpel/schemas";
 import type { z } from "zod";
 import { recordPoints } from "./arbiters.ts";
 import type { Authenticate } from "./github-handlers.ts";
-import { issues, json, parseBody, problem } from "./http.ts";
+import { json, parseBody, problem } from "./http.ts";
 import type { Caller } from "./identity.ts";
 import type { Env } from "./index.ts";
+import { listQuery, pagedQuery } from "./paging.ts";
 import { tenantApi } from "./tenant-api.ts";
 import type { RulingFound } from "./tenant-arbiters.ts";
 
@@ -28,27 +35,13 @@ const documentOf = async (env: Env, { ruling, documentKey }: RulingFound): Promi
 };
 
 const list = async (env: Env, { tenantId }: Caller, url: URL): Promise<Response> => {
-  const { limit, ...rest } = Object.fromEntries(url.searchParams);
-  const query = RulingListQuerySchema.safeParse({
-    ...rest,
-    ...(limit === undefined ? {} : { limit: /^\d+$/.test(limit) ? Number(limit) : limit }),
+  const query = listQuery(url, pagedQuery(RulingListQuerySchema, "CreatedDescending"), "rulings.list");
+  if (!query.ok) return query.response;
+  const { rulings, nextCursor } = await tenantApi(env.TENANT, tenantId).call("listRulings", {
+    tenantId,
+    filter: query.value,
   });
-  if (!query.success) {
-    return problem(400, {
-      code: "InvalidRequest",
-      title: "Invalid query",
-      detail: `rulings.list refused the query: ${issues(query.error)}`,
-      fix: "Send query parameters that match the operation's schema in typespec",
-    });
-  }
-  const { rulings } = await tenantApi(env.TENANT, tenantId).call("listRulings", { tenantId, filter: query.data });
-  if (rulings !== null) return json(rulings);
-  return problem(400, {
-    code: "InvalidRequest",
-    title: "No such ruling to page after",
-    detail: `after names ${query.data.after}, which is no ruling of your tenant`,
-    fix: "Send after as the rulingId of the last ruling of the previous page, or leave it out for the first page",
-  });
+  return json(RulingPageSchema.parse({ items: rulings, nextCursor }));
 };
 
 const recordOutcome = async (request: Request, env: Env, caller: Caller, found: RulingFound): Promise<Response> => {

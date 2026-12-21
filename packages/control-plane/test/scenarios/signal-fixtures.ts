@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { type BoxRetentionSchema, PersonaSchema, StartedSessionSchema } from "@tumpel/schemas";
+import { type BoxRetentionSchema, PersonaSummarySchema, StartedSessionSchema } from "@tumpel/schemas";
 import type { z } from "zod";
+import { listItems } from "../listed.ts";
 import type { Host, TurnOffer, World } from "./harness/world.ts";
 
 export const mcpPersona = async (world: World): Promise<string> => {
   const listed = await world.fetch(world.owner, "GET", "/v1/personas");
   assert.equal(listed.status, 200);
-  const [persona] = PersonaSchema.array().parse(await listed.json());
+  const [persona] = listItems(PersonaSummarySchema).parse(await listed.json());
   assert.ok(persona);
   const enabled = await world.fetch(
     world.owner,

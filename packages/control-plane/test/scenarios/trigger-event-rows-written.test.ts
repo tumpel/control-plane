@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { test } from "node:test";
-import { EventPageSchema, TriggerSchema } from "@tumpel/schemas";
+import { EventPageSchema, TriggerSchema, TriggerSummarySchema } from "@tumpel/schemas";
 import { newId } from "../../src/id.ts";
+import { listItems } from "../listed.ts";
 import { INSTALLATION_ID, installApp } from "./harness/github.ts";
 import { TENANT_ID } from "./harness/world.ts";
 import { foremanIdle, statusTrigger, tool } from "./trigger-fixtures.ts";
@@ -99,7 +100,7 @@ test("a trigger that is created, changed, fired and deleted, and its events read
   assert.equal(woken.prompt, "agent-review on 4f1c9e2 reads success");
 
   await measure("read the triggers and events", async () => {
-    const listed = TriggerSchema.array().parse(
+    const listed = listItems(TriggerSummarySchema).parse(
       await (await answered(world.fetch(world.owner, "GET", "/v1/triggers"))).json(),
     );
     assert.deepEqual(

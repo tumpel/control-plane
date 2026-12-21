@@ -1,19 +1,31 @@
 import { credentialProblem } from "@tumpel/api/credentials";
-import { SessionListQuerySchema, SessionPageSchema, type SessionSummarySchema } from "@tumpel/channel-schemas";
 import {
+  CredentialHandoverListQuerySchema,
+  CredentialHandoverPageSchema,
   ExpiredCredentialRefusalSchema,
   SessionBaseSchema,
+  SessionListQuerySchema,
+  SessionPageSchema,
   SessionPathSchema,
   SessionStartFromIssueSchema,
   SessionStartSchema,
   SessionStopQuerySchema,
+  type SessionSummarySchema,
   SessionTagsPatchSchema,
   SessionTagsSchema,
+  SnapshotListQuerySchema,
+  SnapshotPageSchema,
   StartRefusalSchema,
   SteerCreateSchema,
+  SteerListQuerySchema,
+  SteerPageSchema,
   type SteerSchema,
+  StopFailureListQuerySchema,
+  StopFailurePageSchema,
   TranscriptQuerySchema,
   type TurnCredentialRefusedSchema,
+  TurnListQuerySchema,
+  TurnPageSchema,
   TurnPathSchema,
   TurnSendSchema,
 } from "@tumpel/schemas";
@@ -36,6 +48,7 @@ import { type HostRecord, hostOf, listHostRecords, type Outcome } from "./hosts.
 import { issues, json, noContent, type Parsed, parseBody, problem, queryOf, type Refused, refuse } from "./http.ts";
 import { type Caller, whoamiOf } from "./identity.ts";
 import type { Env } from "./index.ts";
+import { listQuery, pagedQuery } from "./paging.ts";
 import {
   degradedOnly,
   diskShortDetail,
@@ -52,7 +65,6 @@ import { type PersonaSecretRead, type SecretSetUnionRefused, unreadableSecretSet
 import { settingsOf } from "./settings.ts";
 import { type TenantResult, tenantApi } from "./tenant-api.ts";
 import {
-  type CredentialHandover,
   type NewSession,
   SESSION_TAG_LIMIT,
   type Session,
@@ -62,7 +74,6 @@ import {
   type Snapshot,
   type StartedSession,
   type StartedSessionFromIssue,
-  type StopFailure,
   type Turn,
   type TurnFailure,
   type TurnSend,
@@ -1007,9 +1018,24 @@ export const deleteSession = async (env: Env, caller: Caller, sessionId: string)
   });
 };
 
-export const listTurns = async (env: Env, caller: Caller, sessionId: string): Promise<Outcome<Turn[]>> => {
-  const { turns } = await tenantOf(env, caller).call("listTurns", { tenantId: caller.tenantId, sessionId });
-  return turns === null ? sessionNotFound(sessionId) : ok(turns);
+const TurnQuerySchema = pagedQuery(TurnListQuerySchema, "CreatedDescending");
+const SteerQuerySchema = pagedQuery(SteerListQuerySchema, "CreatedDescending");
+const StopFailureQuerySchema = pagedQuery(StopFailureListQuerySchema, "CreatedDescending");
+const SnapshotQuerySchema = pagedQuery(SnapshotListQuerySchema, "CreatedDescending");
+const CredentialHandoverQuerySchema = pagedQuery(CredentialHandoverListQuerySchema, "CreatedDescending");
+
+export const listTurns = async (
+  env: Env,
+  caller: Caller,
+  sessionId: string,
+  query: z.infer<typeof TurnQuerySchema>,
+): Promise<Outcome<z.infer<typeof TurnPageSchema>>> => {
+  const { turns, nextCursor } = await tenantOf(env, caller).call("listTurns", {
+    tenantId: caller.tenantId,
+    sessionId,
+    ...query,
+  });
+  return turns === null ? sessionNotFound(sessionId) : ok(TurnPageSchema.parse({ items: turns, nextCursor }));
 };
 
 export const getTurn = async (env: Env, caller: Caller, turnId: string): Promise<Outcome<Turn>> => {
@@ -1066,9 +1092,18 @@ export const steerTurn = async (
   });
 };
 
-export const listSteers = async (env: Env, caller: Caller, turnId: string): Promise<Outcome<Steer[]>> => {
-  const { steers } = await tenantOf(env, caller).call("listSteers", { tenantId: caller.tenantId, turnId });
-  return steers === null ? turnNotFound(turnId) : ok(steers);
+export const listSteers = async (
+  env: Env,
+  caller: Caller,
+  turnId: string,
+  query: z.infer<typeof SteerQuerySchema>,
+): Promise<Outcome<z.infer<typeof SteerPageSchema>>> => {
+  const { steers, nextCursor } = await tenantOf(env, caller).call("listSteers", {
+    tenantId: caller.tenantId,
+    turnId,
+    ...query,
+  });
+  return steers === null ? turnNotFound(turnId) : ok(SteerPageSchema.parse({ items: steers, nextCursor }));
 };
 
 export const getTurnFailure = async (env: Env, caller: Caller, turnId: string): Promise<Outcome<TurnFailure>> => {
@@ -1185,26 +1220,48 @@ export const listStopFailures = async (
   env: Env,
   caller: Caller,
   sessionId: string,
-): Promise<Outcome<StopFailure[]>> => {
-  const { failures } = await tenantOf(env, caller).call("listStopFailures", { tenantId: caller.tenantId, sessionId });
-  return failures === null ? sessionNotFound(sessionId) : ok(failures);
+  query: z.infer<typeof StopFailureQuerySchema>,
+): Promise<Outcome<z.infer<typeof StopFailurePageSchema>>> => {
+  const { failures, nextCursor } = await tenantOf(env, caller).call("listStopFailures", {
+    tenantId: caller.tenantId,
+    sessionId,
+    ...query,
+  });
+  return failures === null
+    ? sessionNotFound(sessionId)
+    : ok(StopFailurePageSchema.parse({ items: failures, nextCursor }));
 };
 
-export const listSnapshots = async (env: Env, caller: Caller, sessionId: string): Promise<Outcome<Snapshot[]>> => {
-  const { snapshots } = await tenantOf(env, caller).call("listSnapshots", { tenantId: caller.tenantId, sessionId });
-  return snapshots === null ? sessionNotFound(sessionId) : ok(snapshots);
+export const listSnapshots = async (
+  env: Env,
+  caller: Caller,
+  sessionId: string,
+  query: z.infer<typeof SnapshotQuerySchema>,
+): Promise<Outcome<z.infer<typeof SnapshotPageSchema>>> => {
+  const { snapshots, nextCursor } = await tenantOf(env, caller).call("listSnapshots", {
+    tenantId: caller.tenantId,
+    sessionId,
+    ...query,
+  });
+  return snapshots === null
+    ? sessionNotFound(sessionId)
+    : ok(SnapshotPageSchema.parse({ items: snapshots, nextCursor }));
 };
 
 export const listCredentialHandovers = async (
   env: Env,
   caller: Caller,
   sessionId: string,
-): Promise<Outcome<CredentialHandover[]>> => {
-  const { handovers } = await tenantOf(env, caller).call("listCredentialHandovers", {
+  query: z.infer<typeof CredentialHandoverQuerySchema>,
+): Promise<Outcome<z.infer<typeof CredentialHandoverPageSchema>>> => {
+  const { handovers, nextCursor } = await tenantOf(env, caller).call("listCredentialHandovers", {
     tenantId: caller.tenantId,
     sessionId,
+    ...query,
   });
-  return handovers === null ? sessionNotFound(sessionId) : ok(handovers);
+  return handovers === null
+    ? sessionNotFound(sessionId)
+    : ok(CredentialHandoverPageSchema.parse({ items: handovers, nextCursor }));
 };
 
 export const getSnapshot = async (env: Env, caller: Caller, snapshotId: string): Promise<Outcome<Snapshot>> => {
@@ -1291,10 +1348,22 @@ const sessionRoute = async (
     const deleted = await deleteSession(env, caller, sessionId);
     return deleted.ok ? noContent() : answer(deleted);
   }
-  if (action === "/turns") return answer(await listTurns(env, caller, sessionId));
-  if (action === "/snapshots") return answer(await listSnapshots(env, caller, sessionId));
-  if (action === "/credential-handovers") return answer(await listCredentialHandovers(env, caller, sessionId));
-  if (action === "/stop-failures") return answer(await listStopFailures(env, caller, sessionId));
+  if (action === "/turns") {
+    const query = listQuery(url, TurnQuerySchema, "sessions.listTurns");
+    return query.ok ? answer(await listTurns(env, caller, sessionId, query.value)) : query.response;
+  }
+  if (action === "/snapshots") {
+    const query = listQuery(url, SnapshotQuerySchema, "sessions.listSnapshots");
+    return query.ok ? answer(await listSnapshots(env, caller, sessionId, query.value)) : query.response;
+  }
+  if (action === "/credential-handovers") {
+    const query = listQuery(url, CredentialHandoverQuerySchema, "sessions.listCredentialHandovers");
+    return query.ok ? answer(await listCredentialHandovers(env, caller, sessionId, query.value)) : query.response;
+  }
+  if (action === "/stop-failures") {
+    const query = listQuery(url, StopFailureQuerySchema, "sessions.listStopFailures");
+    return query.ok ? answer(await listStopFailures(env, caller, sessionId, query.value)) : query.response;
+  }
   if (action === "/transcript") {
     const query = TranscriptQuerySchema.safeParse(queryOf(url, ["after", "limit", "maxBytes"], ["compact"]));
     if (!query.success) return invalidQuery("sessions.readTranscript", query.error);
@@ -1360,7 +1429,10 @@ export const handleSessions = async (
       if (!body.ok) return body.response;
       return answer(await steerTurn(env, caller, path.data.turnId, body.value.prompt, Date.now()));
     }
-    if (turn[2] === "/steers") return answer(await listSteers(env, caller, path.data.turnId));
+    if (turn[2] === "/steers") {
+      const query = listQuery(url, SteerQuerySchema, "turns.listSteers");
+      return query.ok ? answer(await listSteers(env, caller, path.data.turnId, query.value)) : query.response;
+    }
     return answer(await getTurn(env, caller, path.data.turnId));
   }
   return answer(await getSnapshot(env, caller, decodeURIComponent(snapshot?.[1] ?? "")));

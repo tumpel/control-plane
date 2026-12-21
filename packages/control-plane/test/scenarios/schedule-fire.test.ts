@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { mock, test } from "node:test";
-import { SessionPageSchema } from "@tumpel/channel-schemas";
 import {
   CreateTriggerResultSchema,
   GetTriggerResultSchema,
   ScheduleTriggerSourceSchema,
+  SessionPageSchema,
   TriggerSchema,
   TriggerStartRefusalSchema,
 } from "@tumpel/schemas";

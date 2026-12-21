@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { SecretSetPageSchema } from "@tumpel/list-schemas";
 import {
   PersonaSchema,
   PrepareOfferResultSchema,
   ProblemSchema,
   RemoveSecretMemberResultSchema,
+  SecretSetPageSchema,
   SecretSetSchema,
   SetSecretMemberResultSchema,
   StartedSessionSchema,
@@ -94,7 +94,7 @@ test("whoami returns the caller origin and tumpelMcp turns receive TUMPEL_ENDPOI
   const secondVars = await offerVariables(world, host, secondOffer);
   assert.deepEqual(
     secondVars.find(({ name }) => name === "TUMPEL_ENDPOINT"),
-    { name: "TUMPEL_ENDPOINT", value: world.origin },
+    { name: "TUMPEL_ENDPOINT", value: world.origin, secret: false },
   );
   await host.claims(secondOffer);
   await host.finishes(secondOffer);
@@ -103,7 +103,7 @@ test("whoami returns the caller origin and tumpelMcp turns receive TUMPEL_ENDPOI
   const thirdVars = await offerVariables(world, host, thirdOffer);
   assert.deepEqual(
     thirdVars.find(({ name }) => name === "TUMPEL_ENDPOINT"),
-    { name: "TUMPEL_ENDPOINT", value: world.origin },
+    { name: "TUMPEL_ENDPOINT", value: world.origin, secret: false },
   );
 });
 

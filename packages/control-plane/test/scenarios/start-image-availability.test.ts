@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PersonaSchema, ProblemSchema, StartRefusedEventSchema } from "@tumpel/schemas";
+import { PersonaSummarySchema, ProblemSchema, StartRefusedEventSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { CLAUDE_CODE_VERSION } from "../../src/harness-catalog.ts";
 import { CURRENT_RELEASE_KEY, RELEASE_CACHE_MS } from "../../src/releases.ts";
+import { listItems } from "../listed.ts";
 import { CLAUDE_CODE_AMD64_RELEASE } from "../release-fixture.ts";
 import { World } from "./harness/world.ts";
 
@@ -14,7 +15,7 @@ test("a pinned start distinguishes a missing image from an image for another arc
   await world.hostOnline("host-1");
   const personas = await world.fetch(world.owner, "GET", "/v1/personas");
   assert.equal(personas.status, 200);
-  const [persona] = PersonaSchema.array().parse(await personas.json());
+  const [persona] = listItems(PersonaSummarySchema).parse(await personas.json());
   assert.ok(persona);
   await world.call("pin", {
     pin: { harness: "ClaudeCode", harnessVersion: CLAUDE_CODE_VERSION },

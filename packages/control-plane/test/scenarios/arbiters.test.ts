@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
-import { SecretSetPageSchema } from "@tumpel/list-schemas";
 import {
   ArbiterSchema,
   PersonaSchema,
+  PersonaSummarySchema,
   ProblemSchema,
   RulingMetadataSchema,
+  RulingPageSchema,
   RulingSchema,
+  SecretSetPageSchema,
   SecretSetSchema,
 } from "@tumpel/schemas";
+import { listItems } from "../listed.ts";
 import { World } from "./harness/world.ts";
 import { mcpPersona } from "./signal-fixtures.ts";
 import { claimedForeman, tool } from "./trigger-fixtures.ts";
@@ -18,7 +21,7 @@ test("a person creates, reads, lists, replaces and deletes an arbiter, a taken n
   t.after(() => world.close());
   const send = (method: string, path: string, body?: unknown) =>
     world.fetch(world.owner, method, path, body === undefined ? undefined : JSON.stringify(body));
-  const [persona] = PersonaSchema.array().parse(await (await send("GET", "/v1/personas")).json());
+  const [persona] = listItems(PersonaSummarySchema).parse(await (await send("GET", "/v1/personas")).json());
   assert.ok(persona);
   const madeSet = await send("POST", "/v1/secret-sets", { name: "typesafe", secrets: [] });
   assert.equal(madeSet.status, 200, await madeSet.clone().text());
@@ -40,7 +43,7 @@ test("a person creates, reads, lists, replaces and deletes an arbiter, a taken n
   );
   const path = `/v1/arbiters/${arbiter.arbiterId}`;
   assert.deepEqual(ArbiterSchema.parse(await (await send("GET", path)).json()), arbiter);
-  assert.deepEqual(ArbiterSchema.array().parse(await (await send("GET", "/v1/arbiters")).json()), [arbiter]);
+  assert.deepEqual(listItems(ArbiterSchema).parse(await (await send("GET", "/v1/arbiters")).json()), [arbiter]);
 
   const replaced = await send("PUT", path, {
     name: "jev",
@@ -125,7 +128,7 @@ test("a turn names only a secret set of its session's persona on create and upda
   assert.equal(deleted.ok, true, deleted.text);
   const listed = await tool(world, token, "tumpel_arbiter_list", {});
   assert.deepEqual(
-    ArbiterSchema.array()
+    listItems(ArbiterSchema)
       .parse(JSON.parse(listed.text))
       .map(({ name }) => name),
     ["person"],
@@ -135,7 +138,9 @@ test("a turn names only a secret set of its session's persona on create and upda
 test("a config apply that would delete a secret set an arbiter names is refused Conflict naming the arbiter and changes nothing", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const [persona] = PersonaSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/personas")).json());
+  const [persona] = listItems(PersonaSummarySchema).parse(
+    await (await world.fetch(world.owner, "GET", "/v1/personas")).json(),
+  );
   assert.ok(persona);
   const created = await world.fetch(
     world.owner,
@@ -165,7 +170,9 @@ test("a config apply that would delete a secret set an arbiter names is refused 
   const refusal = ProblemSchema.parse(await applied.json());
   assert.equal(refusal.code, "Conflict");
   assert.match(refusal.detail, new RegExp(`secret set ${persona.secretSetId}, which arbiter judge names`));
-  const personas = PersonaSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/personas")).json());
+  const personas = listItems(PersonaSummarySchema).parse(
+    await (await world.fetch(world.owner, "GET", "/v1/personas")).json(),
+  );
   assert.deepEqual(
     personas.map(({ personaId }) => personaId),
     [persona.personaId],
@@ -546,7 +553,7 @@ test("a turn records Overruled with a chosen key and reads it back, a key outsid
   assert.equal(first.outcome.kind === "Recorded" && first.outcome.recordedBy.kind, "Person");
   assert.deepEqual(world.tenantSql().exec("SELECT ruling_id FROM ruling_overrules").toArray(), []);
   assert.deepEqual(world.tenantSql().exec("SELECT ruling_id FROM ruling_outcome_turn_callers").toArray(), []);
-  const listed = RulingMetadataSchema.array().parse(
+  const listed = listItems(RulingMetadataSchema).parse(
     JSON.parse((await tool(world, token, "tumpel_ruling_list", { sessionId: session.sessionId })).text),
   );
   assert.deepEqual(
@@ -583,12 +590,16 @@ test("rulings list newest first, and after pages toward older rulings", async (t
   const older = await rule();
   await world.tick(1000);
   const newer = await rule();
-  const page = async (query: string) =>
-    RulingMetadataSchema.array()
-      .parse(await (await world.fetch(world.owner, "GET", `/v1/rulings?${query}`)).json())
-      .map(({ rulingId }) => rulingId);
+  const page = async (query: string) => {
+    const { items, nextCursor } = RulingPageSchema.parse(
+      await (await world.fetch(world.owner, "GET", `/v1/rulings?${query}`)).json(),
+    );
+    return { rulingIds: items.map(({ rulingId }) => rulingId), nextCursor };
+  };
 
-  assert.deepEqual(await page("limit=1"), [newer]);
-  assert.deepEqual(await page(`limit=1&after=${newer}`), [older]);
-  assert.deepEqual(await page(`limit=1&after=${older}`), []);
+  const first = await page("limit=1");
+  assert.deepEqual(first.rulingIds, [newer]);
+  assert.ok(first.nextCursor);
+  const second = await page(`limit=1&after=${encodeURIComponent(first.nextCursor)}`);
+  assert.deepEqual(second, { rulingIds: [older], nextCursor: null });
 });

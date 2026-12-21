@@ -11,7 +11,7 @@ type Sent = { ok: true; persona: z.infer<typeof PersonaSchema> } | { ok: false; 
 const ultra = async (world: World) => {
   const [defaults] = PersonaMetadataListSchema.parse(
     await (await world.fetch(world.owner, "GET", "/v2/personas")).json(),
-  );
+  ).items;
   assert.ok(defaults);
   const connector = ConnectorSchema.parse(
     await (
@@ -36,7 +36,14 @@ const ultra = async (world: World) => {
       boxDiskMib: 65536,
       boxRetention: "Warm",
       tumpelMcp: true,
-      files: [{ source: "Inline", path: ".claude/settings.json", content: Buffer.from("{}").toString("base64") }],
+      files: [
+        {
+          source: "Inline",
+          mediaType: "text/plain",
+          path: ".claude/settings.json",
+          content: Buffer.from("{}").toString("base64"),
+        },
+      ],
     }),
   );
   assert.equal(created.status, 200);
@@ -88,7 +95,7 @@ const stored = (sent: Sent) => {
 
 const put = (path: string, text: string) => ({
   kind: "Put",
-  file: { source: "Inline", path, content: Buffer.from(text).toString("base64") },
+  file: { source: "Inline", mediaType: "text/plain", path, content: Buffer.from(text).toString("base64") },
 });
 
 test("a file Put and Remove over REST and MCP keep every other persona field and file", async (t) => {
@@ -104,6 +111,7 @@ test("a file Put and Remove over REST and MCP keep every other persona field and
       files: [
         {
           source: "Inline",
+          mediaType: "text/plain",
           path: ".claude/CLAUDE.md",
           content: bytes.toString("base64"),
           digest: createHash("sha256").update(bytes).digest("hex"),
@@ -161,7 +169,12 @@ test("a file patch keeps a field patch stored after its read and refuses a file 
     );
     assert.deepEqual(await read(), patched);
 
-    const held = patched.files.map(({ path, digest, sizeBytes }) => ({ path, digest, sizeBytes }));
+    const held = patched.files.map(({ path, mediaType, digest, sizeBytes }) => ({
+      path,
+      mediaType,
+      digest,
+      sizeBytes,
+    }));
     const [settings] = held.filter((file) => file.path === ".claude/settings.json");
     assert.ok(settings);
     const files = [...held, { ...settings, path: ".claude.json" }];

@@ -45,6 +45,7 @@ import {
   withRepositoryToken,
 } from "../src/github.ts";
 import { GitHubInstallStateSchema, GitHubManifestStateSchema } from "../src/github-schemas.ts";
+import { listItems } from "./listed.ts";
 import { TEST_SETTINGS } from "./timing.ts";
 
 type Call = { url: string; init: RequestInit };
@@ -569,21 +570,29 @@ test("the installation's repositories are read page by page until total_count, a
   assert.match(refused.detail, /GET https:\/\/api.github.com\/installation\/repositories with 401: Bad credentials/);
 });
 
-test("a repository's open issues are one page of the 100 last updated, without pull requests", async () => {
+test("a repository's open issues resume at an offset inside a GitHub page, send the filters, and drop pull requests", async () => {
   const page = Array.from({ length: 100 }, (_, index) => gitHubIssue(index + 1, index % 10 === 0));
   const { fetcher, calls } = answering([[200, page]]);
-  const listed = await listOpenIssues(fetcher, "https://api.github.com", "ghs_repo", {
-    owner: "octo",
-    name: "widgets",
-  });
+  const listed = await listOpenIssues(
+    fetcher,
+    "https://api.github.com",
+    "ghs_repo",
+    { owner: "octo", name: "widgets" },
+    { sort: "updated", direction: "desc", labels: ["bug", "p1"], search: undefined, offset: 150, limit: 100 },
+  );
   assert.ok(listed.ok);
   assert.deepEqual(
     calls.map((call) => call.url),
-    ["https://api.github.com/repos/octo/widgets/issues?state=open&sort=updated&direction=desc&per_page=100"],
+    [
+      "https://api.github.com/repos/octo/widgets/issues?state=open&sort=updated&direction=desc&per_page=100&page=2&labels=bug%2Cp1",
+    ],
   );
-  assert.equal(listed.value.length, 90);
-  assert.ok(listed.value.every((issue) => issue.htmlUrl.includes("/issues/")));
-  assert.deepEqual(GitHubIssueSchema.parse(listed.value.at(-1)), {
+  assert.equal(listed.value.nextOffset, null);
+  assert.deepEqual(
+    listed.value.issues.map(({ issueNumber }) => issueNumber),
+    page.slice(50).flatMap((issue, index) => ((index + 50) % 10 === 0 ? [] : [issue.number])),
+  );
+  assert.deepEqual(GitHubIssueSchema.parse(listed.value.issues.at(-1)), {
     issueNumber: 100,
     title: "issue 100",
     htmlUrl: "https://github.com/octo/widgets/issues/100",
@@ -974,9 +983,11 @@ test("the installation list names each account type, reading it once from GitHub
   await env.DB.prepare(insert).bind(140, tenantId, "untyped", null, 1, 1).run();
   await env.DB.prepare(insert).bind(141, tenantId, "typedorg", "Organization", 2, 2).run();
 
-  const listed = await call("/v1/github-connection/installations", { headers: await bearerFor(LISTER, tenantId) });
+  const listed = await call("/v1/github-connection/installations?order=CreatedAscending", {
+    headers: await bearerFor(LISTER, tenantId),
+  });
   assert.equal(listed.status, 200);
-  const installations = GitHubInstallationSchema.array().parse(await listed.json());
+  const installations = listItems(GitHubInstallationSchema).parse(await listed.json());
   assert.deepEqual(
     installations.map(({ installationId, accountType }) => [installationId, accountType]),
     [

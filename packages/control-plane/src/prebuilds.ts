@@ -1,4 +1,4 @@
-import type { PrebuildPageSchema } from "@tumpel/list-schemas";
+import type { PrebuildPageSchema } from "@tumpel/schemas";
 import {
   PrebuildPathSchema,
   type PrebuildPreviewRequestSchema,

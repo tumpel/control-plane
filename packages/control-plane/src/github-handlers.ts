@@ -19,16 +19,22 @@ import {
 } from "@tumpel/pages";
 import {
   GitHubConnectionSchema,
+  GitHubInstallationListQuerySchema,
+  GitHubInstallationPageSchema,
   GitHubInstallationSchema,
   type GitHubInstallRefusalSchema,
   GitHubInstallStartSchema,
+  GitHubIssueListQuerySchema,
+  GitHubIssuePageSchema,
   GitHubIssueSchema,
+  GitHubRepositoryListQuerySchema,
+  GitHubRepositoryPageSchema,
   GitHubRepositorySchema,
   GitHubTriggerEventSchema,
   ProblemSchema,
   type WhoamiSchema,
 } from "@tumpel/schemas";
-import type { z } from "zod";
+import { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
 import {
   APP_CREATED_PATH,
@@ -108,6 +114,19 @@ import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
 import { ownerRequired } from "./members";
 import { htmlPage } from "./pages";
+import {
+  CURSOR_ISSUE,
+  cursorOf,
+  cursorPosition,
+  keysOf,
+  listedPage,
+  listQuery,
+  orderedBy,
+  PAGE_LIMIT,
+  type Position,
+  pagedQuery,
+  textMatches,
+} from "./paging.ts";
 import { tenantApi } from "./tenant-api.ts";
 import { fireTriggers } from "./triggers.ts";
 
@@ -175,17 +194,49 @@ const typed = async (env: Env, app: AppKey, installation: StoredInstallation): P
   };
 };
 
-const handleList = async (caller: Caller, url: URL, env: Env): Promise<Response> => {
+const typedInstallations = async (
+  caller: Caller,
+  url: URL,
+  env: Env,
+): Promise<
+  { ok: true; installations: z.infer<typeof GitHubInstallationSchema>[] } | { ok: false; response: Response }
+> => {
   const installations = await installationsOf(env.DB, caller.tenantId);
   if (installations.every((installation) => installation.accountType !== null)) {
-    return json(installations.map((installation) => GitHubInstallationSchema.parse(installation)));
+    return {
+      ok: true,
+      installations: installations.map((installation) => GitHubInstallationSchema.parse(installation)),
+    };
   }
   const app = await appKey(env.DB, keyStoreOf(env));
-  if (app === null) return appMissing(url.origin);
+  if (app === null) return { ok: false, response: appMissing(url.origin) };
   const answers = await Promise.all(installations.map((installation) => typed(env, app, installation)));
   const refused = answers.find((answer) => !answer.ok);
-  if (refused !== undefined && !refused.ok) return refused.response;
-  return json(answers.flatMap((answer) => (answer.ok ? [answer.installation] : [])));
+  if (refused !== undefined && !refused.ok) return refused;
+  return { ok: true, installations: answers.flatMap((answer) => (answer.ok ? [answer.installation] : [])) };
+};
+
+const handleList = async (caller: Caller, url: URL, env: Env): Promise<Response> => {
+  const query = listQuery(
+    url,
+    pagedQuery(GitHubInstallationListQuerySchema, "CreatedDescending"),
+    "githubConnection.listInstallations",
+  );
+  if (!query.ok) return query.response;
+  const read = await typedInstallations(caller, url, env);
+  if (!read.ok) return read.response;
+  const { search, status, accountType } = query.value;
+  const installations = read.installations.filter(
+    (installation) =>
+      (status === undefined || installation.status === status) &&
+      (accountType === undefined || installation.accountType === accountType) &&
+      textMatches(search, installation.accountLogin),
+  );
+  const page = listedPage(installations, query.value, "CreatedDescending", (installation, order) => ({
+    id: String(installation.installationId),
+    key: installation[orderedBy(order, { Created: "createdAt", Updated: "updatedAt", AccountLogin: "accountLogin" })],
+  }));
+  return json(GitHubInstallationPageSchema.parse(page));
 };
 
 const returnRefused = (operation: string, detail: string, env: Env): Response =>
@@ -269,9 +320,6 @@ const unreadable = (detail: string): Response =>
     fix: "Check the repositories the installation covers on GitHub, then list again; see https://www.githubstatus.com if GitHub keeps failing",
   });
 
-const listed = <T>(answer: GitHubAnswer<T[]>, schema: z.ZodType<T>): Response =>
-  answer.ok ? json(answer.value.map((item) => schema.parse(item))) : unreadable(answer.detail);
-
 type Access = { ok: true; app: AppKey; installations: StoredInstallation[] } | { ok: false; response: Response };
 
 const installationAccess = async (caller: Caller, url: URL, env: Env): Promise<Access> => {
@@ -300,19 +348,60 @@ const repositoriesOf = async (
 };
 
 const handleRepositories = async (caller: Caller, url: URL, env: Env): Promise<Response> => {
+  const query = listQuery(
+    url,
+    pagedQuery(GitHubRepositoryListQuerySchema, "NameAscending", (position) => keysOf(position.key).length === 2),
+    "githubConnection.listRepositories",
+    { flags: ["private"] },
+  );
+  if (!query.ok) return query.response;
   const access = await installationAccess(caller, url, env);
   if (!access.ok) return access.response;
   const active = access.installations.filter((installation) => installation.status === "Active");
   const answers = await Promise.all(active.map((installation) => repositoriesOf(access.app, env, installation)));
   const refused = answers.find((answer) => !answer.ok);
   if (refused !== undefined && !refused.ok) return unreadable(refused.detail);
-  return listed(
-    { ok: true, value: answers.flatMap((answer) => (answer.ok ? answer.value : [])) },
-    GitHubRepositorySchema,
-  );
+  const { search, owner, private: hidden } = query.value;
+  const repositories = answers
+    .flatMap((answer) => (answer.ok ? answer.value : []))
+    .map((repository) => GitHubRepositorySchema.parse(repository))
+    .filter(
+      (repository) =>
+        (owner === undefined || repository.owner.toLowerCase() === owner.toLowerCase()) &&
+        (hidden === undefined || repository.private === hidden) &&
+        textMatches(search, `${repository.owner}/${repository.name}`),
+    );
+  const page = listedPage(repositories, query.value, "NameAscending", (repository) => ({
+    id: `${repository.owner}/${repository.name}`,
+    key: [repository.owner, repository.name],
+  }));
+  return json(GitHubRepositoryPageSchema.parse(page));
 };
 
+const ISSUE_OFFSET = "offset";
+
+const issueOffsetOf = (position: Position): number | null =>
+  position.id === ISSUE_OFFSET &&
+  typeof position.key === "number" &&
+  Number.isSafeInteger(position.key) &&
+  position.key > 0
+    ? position.key
+    : null;
+
+const IssueListQuerySchema = GitHubIssueListQuerySchema.strict().transform((query, ctx) => {
+  const position = query.after === undefined ? null : cursorPosition(query.after, query.order ?? "UpdatedDescending");
+  const offset = position === null ? null : issueOffsetOf(position);
+  if (query.after === undefined) return { ...query, offset: 0 };
+  if (offset !== null) return { ...query, offset };
+  ctx.issues.push({ code: "custom", input: query.after, ...CURSOR_ISSUE });
+  return z.NEVER;
+});
+
 const handleIssues = async (caller: Caller, url: URL, env: Env, owner: string, name: string): Promise<Response> => {
+  const query = listQuery(url, IssueListQuerySchema, "githubConnection.listIssues", {
+    lists: ["label"],
+  });
+  if (!query.ok) return query.response;
   const target = githubRepository(`${owner}/${name}`);
   if (target === null) {
     return problem(404, {
@@ -337,7 +426,23 @@ const handleIssues = async (caller: Caller, url: URL, env: Env, owner: string, n
         });
   if (minted.kind === "NoToken") return notConnected();
   if (minted.kind !== "Minted") return unreadable(minted.detail);
-  return listed(await listOpenIssues(fetcher, env.GITHUB_API_ORIGIN, minted.token, target), GitHubIssueSchema);
+  const { search, label = [], order = "UpdatedDescending", limit = PAGE_LIMIT, offset } = query.value;
+  const read = await listOpenIssues(fetcher, env.GITHUB_API_ORIGIN, minted.token, target, {
+    sort: order.startsWith("Number") ? "created" : "updated",
+    direction: order.endsWith("Ascending") ? "asc" : "desc",
+    labels: label,
+    search,
+    offset,
+    limit,
+  });
+  if (!read.ok) return unreadable(read.detail);
+  const { issues, nextOffset } = read.value;
+  return json(
+    GitHubIssuePageSchema.parse({
+      items: issues.map((issue) => GitHubIssueSchema.parse(issue)),
+      nextCursor: nextOffset === null ? null : cursorOf(order, { id: ISSUE_OFFSET, key: nextOffset }),
+    }),
+  );
 };
 
 export const handleGitHubConnection = async (

@@ -3,11 +3,13 @@ import { type TestContext, test } from "node:test";
 import {
   ConfigPlanSchema,
   ConnectorSchema,
-  PersonaSchema,
+  PersonaSummarySchema,
   ProblemSchema,
   SecretSetSchema,
   TriggerSchema,
+  TriggerSummarySchema,
 } from "@tumpel/schemas";
+import { listItems } from "../listed.ts";
 import { ScenarioServer } from "./harness/server.ts";
 import { World } from "./harness/world.ts";
 
@@ -57,7 +59,9 @@ const connectedSender = async (t: TestContext) => {
     JSON.stringify({ value: "builds-token" }),
   );
   assert.equal(connected.status, 200, await connected.clone().text());
-  const [persona] = PersonaSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/personas")).json());
+  const [persona] = listItems(PersonaSummarySchema).parse(
+    await (await world.fetch(world.owner, "GET", "/v1/personas")).json(),
+  );
   assert.ok(persona);
   return { world, connectorId, persona };
 };
@@ -274,6 +278,8 @@ test("an Owner's untargeted connector trigger stays out of trigger routes and ou
     changes.filter((change) => change.resource === "Trigger"),
     [],
   );
-  const kept = TriggerSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/triggers")).json());
-  assert.deepEqual(new Set(kept), new Set([started, woken]));
+  const kept = listItems(TriggerSummarySchema).parse(
+    await (await world.fetch(world.owner, "GET", "/v1/triggers")).json(),
+  );
+  assert.deepEqual(new Set(kept), new Set([started, woken].map((each) => TriggerSummarySchema.parse(each))));
 });

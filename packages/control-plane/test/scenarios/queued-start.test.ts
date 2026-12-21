@@ -1,19 +1,21 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { SessionPageSchema, SessionSummarySchema } from "@tumpel/channel-schemas";
 import {
   BoxMemoryLimit,
   PersonaSchema,
   ProblemSchema,
+  SessionPageSchema,
   SessionSchema,
+  SessionSummarySchema,
   SetSecretMemberResultSchema,
   StartedSessionSchema,
   StartRefusedEventSchema,
   StartSessionResultSchema,
-  TurnSchema,
+  TurnSummarySchema,
 } from "@tumpel/schemas";
 import { z } from "zod";
 import { CURRENT_RELEASE_KEY, RELEASE_CACHE_MS } from "../../src/releases.ts";
+import { listItems } from "../listed.ts";
 import { flight } from "./harness/runtime.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
@@ -79,14 +81,15 @@ test("a send to a queued start answers an Offered turn that every read agrees on
   assert.ok(started.kind === "Started");
   const { session, turn } = started.started;
 
+  await world.tick(1);
   const sent = await world.sendTurn(session.sessionId, "second");
   const read = await world.session(session.sessionId);
   assert.equal(read.state, "Queued");
   assert.equal(read.lastTurnId, sent.turnId);
   assert.equal((await world.turn(sent.turnId)).state, "Offered");
-  const turns = await world.fetch(world.owner, "GET", `/v1/sessions/${session.sessionId}/turns`);
+  const turns = await world.fetch(world.owner, "GET", `/v1/sessions/${session.sessionId}/turns?order=CreatedAscending`);
   assert.deepEqual(
-    TurnSchema.array()
+    listItems(TurnSummarySchema)
       .parse(await turns.json())
       .map((each) => [each.turnId, each.state]),
     [

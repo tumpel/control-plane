@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, type KeyObject, sign } from "node:crypto";
 import { test } from "node:test";
-import { CloseCode } from "@tumpel/channel-schemas";
+import { CloseCode } from "@tumpel/schemas";
 import * as control from "../src/channel/control.ts";
 import { refusal, resendable } from "../src/channel/failure.ts";
 import {

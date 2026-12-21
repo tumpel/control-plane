@@ -449,6 +449,7 @@ export const personaFiles = sqliteTable(
     sizeBytes: integer("size_bytes").notNull(),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
+    mediaType: text("media_type").notNull().default(sql`'application/octet-stream'`),
   },
   (table) => [primaryKey({ columns: [table.personaId, table.path] })],
 );

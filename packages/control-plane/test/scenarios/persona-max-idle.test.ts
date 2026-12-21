@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PersonaSchema, ProblemSchema, StartedSessionSchema } from "@tumpel/schemas";
+import { PersonaSchema, PersonaSummarySchema, ProblemSchema, StartedSessionSchema } from "@tumpel/schemas";
+import { listItems } from "../listed.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 
 test("a persona stores maxIdleSeconds only when sent, keeps it through an update and a patch without it, reads 0 after a patch to 0, refuses -1 and drops the row on delete", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const [existing] = PersonaSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/personas")).json());
+  const [existing] = listItems(PersonaSummarySchema).parse(
+    await (await world.fetch(world.owner, "GET", "/v1/personas")).json(),
+  );
   assert.ok(existing);
   const sql = world.tenantStorage(TENANT_ID).sql;
   const rows = (personaId: string) =>
@@ -87,7 +90,9 @@ test("a turn offer carries the persona's maxIdleSeconds above zero from each nex
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
-  const [existing] = PersonaSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/personas")).json());
+  const [existing] = listItems(PersonaSummarySchema).parse(
+    await (await world.fetch(world.owner, "GET", "/v1/personas")).json(),
+  );
   assert.ok(existing);
   const created = await world.fetch(
     world.owner,

@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   PersonaSchema,
+  PersonaSummarySchema,
   ReportedHostUsageSchema,
   StartedSessionSchema,
   TenantEventSchema,
   TurnSchema,
 } from "@tumpel/schemas";
+import { listItems } from "../listed.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
@@ -33,7 +35,7 @@ for (const { diskOversubscriptionPercent, placed } of CASES) {
     assert.equal(patched.status, 200, await patched.clone().text());
     const listed = await world.fetch(world.owner, "GET", "/v1/personas");
     assert.equal(listed.status, 200);
-    const [persona] = PersonaSchema.array().parse(await listed.json());
+    const [persona] = listItems(PersonaSummarySchema).parse(await listed.json());
     assert.ok(persona);
     const { personaId } = persona;
     const sized = await world.fetch(
@@ -74,7 +76,7 @@ test("a heartbeat sample and an earlier offer still restoring leave too little r
   host.report({}, { diskAvailableMib: 47_628 + 8192 + 4096, diskFloorMib: 47_628 });
   await world.settle();
   const usage = await world.fetch(world.owner, "GET", "/v1/hosts/usage");
-  assert.deepEqual(ReportedHostUsageSchema.array().parse(await usage.json())[0]?.diskFree, {
+  assert.deepEqual(listItems(ReportedHostUsageSchema).parse(await usage.json())[0]?.diskFree, {
     state: "Reported",
     diskAvailableMib: 59_916,
     diskFloorMib: 47_628,
@@ -182,7 +184,7 @@ test("free disk rising past a small queued box that waits on memory, then by 716
   assert.equal(sent.status, 200, await sent.clone().text());
   const held = TurnSchema.parse(await sent.json());
   const listed = await world.fetch(world.owner, "GET", "/v1/personas");
-  const [persona] = PersonaSchema.array().parse(await listed.json());
+  const [persona] = listItems(PersonaSummarySchema).parse(await listed.json());
   assert.ok(persona);
   const created = await world.fetch(
     world.owner,

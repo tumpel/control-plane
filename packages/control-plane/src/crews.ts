@@ -1,8 +1,15 @@
-import { CrewCreateSchema, CrewPathSchema, CrewUpdateSchema } from "@tumpel/schemas";
+import {
+  CrewCreateSchema,
+  CrewListQuerySchema,
+  CrewPageSchema,
+  CrewPathSchema,
+  CrewUpdateSchema,
+} from "@tumpel/schemas";
 import type { z } from "zod";
 import { json, noContent, parseBody, problem } from "./http.ts";
 import type { Caller } from "./identity.ts";
 import type { Env } from "./index.ts";
+import { listQuery, pagedQuery } from "./paging.ts";
 import { type TenantResult, tenantApi } from "./tenant-api.ts";
 
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
@@ -85,7 +92,10 @@ export const handleCrews = async (
   const { tenantId } = caller;
   const tenant = tenantApi(env.TENANT, tenantId);
   if (url.pathname === CREWS_PATH && request.method === "GET") {
-    return json((await tenant.call("listCrews", { tenantId })).crews);
+    const query = listQuery(url, pagedQuery(CrewListQuerySchema, "CreatedDescending"), "crews.list");
+    if (!query.ok) return query.response;
+    const { crews, nextCursor } = await tenant.call("listCrews", { tenantId, ...query.value });
+    return json(CrewPageSchema.parse({ items: crews, nextCursor }));
   }
   if (url.pathname === CREWS_PATH) {
     const body = await parseBody(request, CrewCreateSchema, "crews.create");

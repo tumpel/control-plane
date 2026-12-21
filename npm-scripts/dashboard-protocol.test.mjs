@@ -73,7 +73,6 @@ test("an optional field the served protocol removes is a break on every response
   delete served.components.schemas.Persona.properties.boxDiskMib;
   assert.deepEqual(protocolBreaks(pinned, served), [
     "POST /v1/personas 200: boxDiskMib removed",
-    "GET /v1/personas 200: [].boxDiskMib removed",
     "GET /v1/personas/{personaId} 200: boxDiskMib removed",
     "PUT /v1/personas/{personaId} 200: boxDiskMib removed",
     "PATCH /v1/personas/{personaId} 200: boxDiskMib removed",

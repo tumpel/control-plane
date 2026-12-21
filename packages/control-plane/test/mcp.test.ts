@@ -4,8 +4,6 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { HostSchema } from "@tumpel/channel-schemas";
-import { SecretSetPageSchema } from "@tumpel/list-schemas";
 import {
   ConfigSecretSetSchema,
   ConnectorSchema,
@@ -16,12 +14,14 @@ import {
   EnrolledHostSchema,
   HarnessCatalogEntrySchema,
   HarnessPinSchema,
+  HostSchema,
   MintedEnrolmentTokenSchema,
   OAuthClientSchema,
   OAuthTokenSchema,
   PersonaMetadataListSchema,
   PersonaSchema,
   ProblemSchema,
+  SecretSetPageSchema,
   SecretSetSchema,
   TenantMetricCatalogSchema,
   WhoamiSchema,
@@ -29,6 +29,7 @@ import {
 import { createTestHarness, type TestHarness } from "wrangler";
 import type { z } from "zod";
 import { CLAUDE_CODE_VERSION } from "../src/harness-catalog.ts";
+import { listItems } from "./listed.ts";
 import { CLAUDE_CODE_AMD64_RELEASE } from "./release-fixture.ts";
 import { pollInterval, TEST_SETTINGS } from "./timing.ts";
 
@@ -261,35 +262,37 @@ test("every MCP tool answers what its REST operation answers, and no secret valu
   assert.deepEqual(await rest(HostSchema, "GET", `/v1/hosts/${hostId}`), hostRenamed);
 
   assert.deepEqual(
-    await toolJson(HarnessCatalogEntrySchema.array(), "tumpel_harness_list"),
-    await rest(HarnessCatalogEntrySchema.array(), "GET", "/v1/harnesses"),
+    await toolJson(listItems(HarnessCatalogEntrySchema), "tumpel_harness_list"),
+    await rest(listItems(HarnessCatalogEntrySchema), "GET", "/v1/harnesses"),
   );
-  const [entry] = await rest(HarnessCatalogEntrySchema.array(), "GET", "/v1/harnesses");
+  const entry = (await rest(listItems(HarnessCatalogEntrySchema), "GET", "/v1/harnesses")).find(
+    ({ harness }) => harness === "ClaudeCode",
+  );
   assert.ok(entry);
   const pinned = await toolJson(HarnessPinSchema, "tumpel_harness_pin", {
     harness: entry.harness,
     harnessVersion: entry.harnessVersion,
   });
   assert.deepEqual(
-    await toolJson(EffectiveHarnessVersionSchema.array(), "tumpel_harness_list_pins"),
-    await rest(EffectiveHarnessVersionSchema.array(), "GET", "/v1/harnesses/pins"),
+    await toolJson(listItems(EffectiveHarnessVersionSchema), "tumpel_harness_list_pins"),
+    await rest(listItems(EffectiveHarnessVersionSchema), "GET", "/v1/harnesses/pins"),
   );
   assert.deepEqual(
-    (await rest(EffectiveHarnessVersionSchema.array(), "GET", "/v1/harnesses/pins")).filter((row) => row.pinned),
+    (await rest(listItems(EffectiveHarnessVersionSchema), "GET", "/v1/harnesses/pins")).filter((row) => row.pinned),
     [{ harness: pinned.harness, harnessVersion: pinned.harnessVersion, pinned: true }],
   );
   const unreleased = await send("PUT", "/v1/harnesses/pins", { harness: "Codex", harnessVersion: "0.169.1" }, bearer);
   assert.equal(unreleased.status, 422);
   assert.equal(ProblemSchema.parse(await unreleased.json()).code, "ImageNotReleased");
   await toolDone("tumpel_harness_unpin", { harness: entry.harness });
-  assert.deepEqual(await rest(EffectiveHarnessVersionSchema.array(), "GET", "/v1/harnesses/pins"), [
+  assert.deepEqual(await rest(listItems(EffectiveHarnessVersionSchema), "GET", "/v1/harnesses/pins"), [
+    { harness: "Antigravity", harnessVersion: "1.5.28", pinned: false },
     { harness: "ClaudeCode", harnessVersion: CLAUDE_CODE_VERSION, pinned: false },
     { harness: "Codex", harnessVersion: "0.169.1", pinned: false },
-    { harness: "OpenCode", harnessVersion: "1.19.5", pinned: false },
-    { harness: "PiDev", harnessVersion: "1.5.2", pinned: false },
     { harness: "Gemini", harnessVersion: "0.71.1", pinned: false },
     { harness: "MistralAgent", harnessVersion: "3.2.0", pinned: false },
-    { harness: "Antigravity", harnessVersion: "1.5.28", pinned: false },
+    { harness: "OpenCode", harnessVersion: "1.19.5", pinned: false },
+    { harness: "PiDev", harnessVersion: "1.5.2", pinned: false },
   ]);
 
   const window = { from: "2026-11-16T00:00:00+02:00", to: "2026-11-17T00:00:00+02:00" };
@@ -321,7 +324,14 @@ test("every MCP tool answers what its REST operation answers, and no secret valu
     harness: "ClaudeCode",
     secretSetId: secretSet.secretSetId,
     connectorIds: [],
-    files: [{ source: "Inline", path: ".claude/CLAUDE.md", content: Buffer.from("Review").toString("base64") }],
+    files: [
+      {
+        source: "Inline",
+        mediaType: "text/plain",
+        path: ".claude/CLAUDE.md",
+        content: Buffer.from("Review").toString("base64"),
+      },
+    ],
   });
   assert.deepEqual(persona, await rest(PersonaSchema, "GET", `/v1/personas/${persona.personaId}`));
   assert.deepEqual(
@@ -333,7 +343,14 @@ test("every MCP tool answers what its REST operation answers, and no secret valu
     name: "Reviewer",
     secretSetId: secretSet.secretSetId,
     connectorIds: [],
-    files: [{ source: "Inline", path: ".claude/CLAUDE.md", content: Buffer.from("Review closely").toString("base64") }],
+    files: [
+      {
+        source: "Inline",
+        mediaType: "text/plain",
+        path: ".claude/CLAUDE.md",
+        content: Buffer.from("Review closely").toString("base64"),
+      },
+    ],
   });
   assert.notEqual(updated.files[0]?.digest, persona.files[0]?.digest);
   const renamed = await toolJson(PersonaSchema, "tumpel_persona_patch", {
@@ -437,10 +454,10 @@ test("every MCP tool answers what its REST operation answers, and no secret valu
   });
   assert.equal(disconnected.status.state, "Disconnected");
   assert.deepEqual(
-    await toolJson(ConnectorSchema.array(), "tumpel_connector_list"),
-    await rest(ConnectorSchema.array(), "GET", "/v1/connectors"),
+    await toolJson(listItems(ConnectorSchema), "tumpel_connector_list"),
+    await rest(listItems(ConnectorSchema), "GET", "/v1/connectors"),
   );
-  assert.equal(JSON.stringify(await rest(ConnectorSchema.array(), "GET", "/v1/connectors")).includes(SECRET), false);
+  assert.equal(JSON.stringify(await rest(listItems(ConnectorSchema), "GET", "/v1/connectors")).includes(SECRET), false);
   await toolJson(PersonaSchema, "tumpel_persona_update", {
     personaId: persona.personaId,
     name: "Reviewer",
@@ -542,8 +559,8 @@ test("every MCP tool answers what its REST operation answers, and no secret valu
     nextCursor: null,
   });
 
-  const devices = await toolJson(DeviceSchema.array(), "tumpel_devices_list");
-  assert.deepEqual(devices, await rest(DeviceSchema.array(), "GET", "/v1/devices"));
+  const devices = await toolJson(listItems(DeviceSchema), "tumpel_devices_list");
+  assert.deepEqual(devices, await rest(listItems(DeviceSchema), "GET", "/v1/devices"));
   const [device] = devices;
   assert.ok(device);
   await toolDone("tumpel_devices_revoke", { deviceId: device.deviceId });

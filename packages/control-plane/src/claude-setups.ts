@@ -1,6 +1,7 @@
 import {
   ClaudeSetupCodeSubmitSchema,
   ClaudeSetupListQuerySchema,
+  ClaudeSetupPageSchema,
   ClaudeSetupPathSchema,
   ClaudeSetupStartSchema,
   ClaudeSetupTokenWriteSchema,
@@ -11,9 +12,10 @@ import { tenants } from "./db/central-schema.ts";
 import { centralDb } from "./db/client.ts";
 import { pinnedEntry } from "./harness-catalog";
 import { listHostRecords } from "./hosts";
-import { issues, json, parseBody, problem } from "./http";
+import { json, parseBody, problem } from "./http";
 import type { Caller } from "./identity";
 import type { Env } from "./index";
+import { listQuery, pagedQuery } from "./paging.ts";
 import { degradedOnly, placementRefusals } from "./placement";
 import { releaseUnreadable } from "./releases";
 import { placeableFix, why } from "./sessions.ts";
@@ -125,21 +127,14 @@ const start = async (request: Request, url: URL, env: Env, caller: Caller): Prom
 };
 
 const list = async (url: URL, env: Env, caller: Caller): Promise<Response> => {
-  const query = ClaudeSetupListQuerySchema.safeParse(Object.fromEntries(url.searchParams));
-  if (!query.success) {
-    return problem(400, {
-      code: "InvalidRequest",
-      title: "Invalid query",
-      detail: `claudeSetups.list refused the query: ${issues(query.error)}`,
-      fix: "Name the secretSetId of one of your secret sets",
-    });
-  }
-  const { setups } = await tenantApi(env.TENANT, caller.tenantId).call("listClaudeSetups", {
+  const query = listQuery(url, pagedQuery(ClaudeSetupListQuerySchema, "CreatedDescending"), "claudeSetups.list");
+  if (!query.ok) return query.response;
+  const { setups, nextCursor } = await tenantApi(env.TENANT, caller.tenantId).call("listClaudeSetups", {
     tenantId: caller.tenantId,
-    secretSetId: query.data.secretSetId,
     now: Date.now(),
+    ...query.value,
   });
-  return json(setups);
+  return json(ClaudeSetupPageSchema.parse({ items: setups, nextCursor }));
 };
 
 const writeToken = async (request: Request, env: Env, claudeSetupId: string): Promise<Response> => {

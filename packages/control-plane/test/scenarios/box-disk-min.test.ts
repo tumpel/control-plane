@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PersonaSchema, ProblemSchema, StartedSessionSchema, TurnSchema } from "@tumpel/schemas";
+import { PersonaSchema, PersonaSummarySchema, ProblemSchema, StartedSessionSchema, TurnSchema } from "@tumpel/schemas";
+import { listItems } from "../listed.ts";
 import type { TurnOffer } from "./harness/supervisor.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 
@@ -8,7 +9,7 @@ test("a persona takes a box disk from 1024 to 262144 MiB through create, PUT and
   const world = await World.open();
   t.after(() => world.close());
   const listed = await world.fetch(world.owner, "GET", "/v1/personas");
-  const [existing] = PersonaSchema.array().parse(await listed.json());
+  const [existing] = listItems(PersonaSummarySchema).parse(await listed.json());
   assert.ok(existing);
   const create = (name: string, boxDiskMib: number) =>
     world.fetch(
@@ -67,7 +68,7 @@ test("a session of a 1024 MiB persona boots a 1024 MiB disk, keeps it after the 
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1");
   const listed = await world.fetch(world.owner, "GET", "/v1/personas");
-  const [persona] = PersonaSchema.array().parse(await listed.json());
+  const [persona] = listItems(PersonaSummarySchema).parse(await listed.json());
   assert.ok(persona);
   const size = async (boxDiskMib: number) => {
     const patched = await world.fetch(

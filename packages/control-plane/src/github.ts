@@ -22,6 +22,7 @@ import {
   GitHubUserTokenSchema,
 } from "./github-schemas.ts";
 import type { Problem } from "./http.ts";
+import { textMatches } from "./paging.ts";
 
 export type GitHubAppManifest = z.infer<typeof GitHubAppManifestSchema>;
 export type GitHubAppConversion = z.infer<typeof GitHubAppConversionSchema>;
@@ -231,18 +232,30 @@ export const parseJson = (text: string): unknown => {
 
 const failed = (error: unknown): Error => (error instanceof Error ? error : new Error(String(error)));
 
+interface GitHubRequest {
+  method: "GET" | "POST" | "PUT" | "PATCH";
+  url: string;
+  accept: string;
+  bearer: string | null;
+  body: unknown;
+}
+
 export const callGitHub = async <T>(
   fetcher: Fetch,
-  request: {
-    method: "GET" | "POST" | "PUT" | "PATCH";
-    url: string;
-    accept: string;
-    bearer: string | null;
-    body: unknown;
-  },
+  request: GitHubRequest,
   schema: z.ZodType<T>,
   answerName: string,
 ): Promise<GitHubAnswer<T>> => {
+  const answer = await exchangeGitHub(fetcher, request, schema, answerName);
+  return answer.ok ? { ok: true, value: answer.value.body } : answer;
+};
+
+const exchangeGitHub = async <T>(
+  fetcher: Fetch,
+  request: GitHubRequest,
+  schema: z.ZodType<T>,
+  answerName: string,
+): Promise<GitHubAnswer<{ body: T; headers: Headers }>> => {
   const { method, url, accept, bearer, body } = request;
   const path = url.replace(/\?.*$/, "");
   const headers: Record<string, string> = {
@@ -280,7 +293,7 @@ export const callGitHub = async <T>(
     };
   }
   const parsed = schema.safeParse(parseJson(text));
-  if (parsed.success) return { ok: true, value: parsed.data };
+  if (parsed.success) return { ok: true, value: { body: parsed.data, headers: response.headers } };
   return {
     ok: false,
     status: response.status,
@@ -571,41 +584,70 @@ export const listInstallationRepositories = async (
 const issuesUrl = (api: string, target: GitHubRepository): string =>
   `${api}/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.name)}/issues`;
 
+export interface IssueListRequest {
+  sort: "updated" | "created";
+  direction: "asc" | "desc";
+  labels: readonly string[];
+  search: string | undefined;
+  offset: number;
+  limit: number;
+}
+
+export interface IssueList {
+  issues: GitHubIssueSummary[];
+  nextOffset: number | null;
+}
+
+const ISSUE_READS_PER_PAGE = 10;
+
+const hasNextPage = (headers: Headers): boolean =>
+  (headers.get("link") ?? "").split(",").some((link) => /;\s*rel="next"/.test(link));
+
 export const listOpenIssues = async (
   fetcher: Fetch,
   api: string,
   token: string,
   target: GitHubRepository,
-): Promise<GitHubAnswer<GitHubIssueSummary[]>> => {
-  const answer = await callGitHub(
-    fetcher,
-    {
-      method: "GET",
-      url: `${issuesUrl(api, target)}?state=open&sort=updated&direction=desc&per_page=${PAGE_SIZE}`,
-      accept: API_MEDIA_TYPE,
-      bearer: token,
-      body: null,
-    },
-    GitHubIssueRecordsSchema,
-    "GitHubIssue[]",
-  );
-  if (!answer.ok) return answer;
-  return {
-    ok: true,
-    value: answer.value.flatMap((issue) =>
-      issue.pull_request === undefined
-        ? [
-            {
-              issueNumber: issue.number,
-              title: issue.title,
-              htmlUrl: issue.html_url,
-              labels: issue.labels.map((label) => label.name),
-              updatedAt: issue.updated_at,
-            },
-          ]
-        : [],
-    ),
-  };
+  { sort, direction, labels, search, offset, limit }: IssueListRequest,
+): Promise<GitHubAnswer<IssueList>> => {
+  const issues: GitHubIssueSummary[] = [];
+  let position = offset;
+  for (let read = 0; read < ISSUE_READS_PER_PAGE; read += 1) {
+    const query = new URLSearchParams({
+      state: "open",
+      sort,
+      direction,
+      per_page: String(PAGE_SIZE),
+      page: String(Math.floor(position / PAGE_SIZE) + 1),
+    });
+    if (labels.length > 0) query.set("labels", labels.join(","));
+    const answer = await exchangeGitHub(
+      fetcher,
+      { method: "GET", url: `${issuesUrl(api, target)}?${query}`, accept: API_MEDIA_TYPE, bearer: token, body: null },
+      GitHubIssueRecordsSchema,
+      "GitHubIssue[]",
+    );
+    if (!answer.ok) return answer;
+    const records = answer.value.body;
+    const more = hasNextPage(answer.value.headers);
+    const pageEnd = position - (position % PAGE_SIZE) + records.length;
+    for (const issue of records.slice(position % PAGE_SIZE)) {
+      position += 1;
+      if (issue.pull_request !== undefined || !textMatches(search, issue.title, String(issue.number))) continue;
+      issues.push({
+        issueNumber: issue.number,
+        title: issue.title,
+        htmlUrl: issue.html_url,
+        labels: issue.labels.map((label) => label.name),
+        updatedAt: issue.updated_at,
+      });
+      if (issues.length === limit)
+        return { ok: true, value: { issues, nextOffset: position === pageEnd && !more ? null : position } };
+    }
+    if (!more) return { ok: true, value: { issues, nextOffset: null } };
+    position = pageEnd;
+  }
+  return { ok: true, value: { issues, nextOffset: position } };
 };
 
 export const readIssue = (

@@ -159,6 +159,7 @@ const resolved = (set: ConfigSecretSet) => ({
 });
 
 const sent = (content: string): SentFile => ({
+  mediaType: "text/markdown",
   digest: createHash("sha256").update(content).digest("hex"),
   sizeBytes: Buffer.byteLength(content),
   content: Buffer.from(content).toString("base64"),
@@ -166,6 +167,7 @@ const sent = (content: string): SentFile => ({
 
 const heldFile = (path: string, content: string) => ({
   path,
+  mediaType: "text/markdown",
   digest: sent(content).digest,
   sizeBytes: Buffer.byteLength(content),
   createdAt: 1,

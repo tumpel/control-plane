@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
-import { ConnectorSchema, PersonaSchema } from "@tumpel/schemas";
+import { ConnectorSchema, PersonaSummarySchema } from "@tumpel/schemas";
+import { listItems } from "../listed.ts";
 import { request, ScenarioServer } from "./harness/server.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 
@@ -211,7 +212,9 @@ test("a registration still in flight when the credential is cleared during a run
   const { connectorId } = connector;
   const first = await setToken(connector.updatedAt, "first-token");
   assert.equal(first.status, 200, await first.clone().text());
-  const [persona] = PersonaSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/personas")).json());
+  const [persona] = listItems(PersonaSummarySchema).parse(
+    await (await world.fetch(world.owner, "GET", "/v1/personas")).json(),
+  );
   assert.ok(persona);
   const listed = await world.fetch(
     world.owner,

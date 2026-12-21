@@ -8,6 +8,7 @@ import {
   ListTriggersResultSchema,
   ScheduleTriggerSourceSchema,
   TriggerSchema,
+  TriggerSummarySchema,
   UpdateTriggerResultSchema,
 } from "@tumpel/schemas";
 import { z } from "zod";
@@ -79,7 +80,7 @@ test("a Cron schedule stores its next run in its time zone, arms the alarm at it
   );
   assert.deepEqual(read, trigger);
   const { triggers } = ListTriggersResultSchema.parse(await world.call("listTriggers", { tenantId: TENANT_ID }));
-  assert.deepEqual(triggers, [trigger]);
+  assert.deepEqual(triggers, [TriggerSummarySchema.parse(trigger)]);
 
   const { updated } = UpdateTriggerResultSchema.parse(
     await world.call("updateTrigger", {
@@ -225,7 +226,7 @@ test("a session's wake-ups take no targeted cap in either direction and leave ro
   const { triggers } = ListTriggersResultSchema.parse(await world.call("listTriggers", { tenantId: TENANT_ID }));
   assert.deepEqual(
     new Map(triggers.map((each) => [each.triggerId, each])),
-    new Map([...wakeUps, ...gitHubs].map((each) => [each.triggerId, each])),
+    new Map([...wakeUps, ...gitHubs].map((each) => [each.triggerId, TriggerSummarySchema.parse(each)])),
   );
 });
 

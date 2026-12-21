@@ -7,6 +7,7 @@ import {
   type TriggerPatchSchema,
   TriggerSchema,
   TriggerStartRefusalSchema,
+  TriggerSummarySchema,
   type UpdateTriggerResultSchema,
 } from "@tumpel/schemas";
 import { and, count, eq, exists, inArray, isNull, lte, ne, notExists, or, type SQL, sql } from "drizzle-orm";
@@ -15,10 +16,12 @@ import { boundedTo } from "./bounded-detail.ts";
 import type { ConfigTrigger } from "./configs.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
+import { inJsonList } from "./db/values.ts";
 import type { HarnessCatalogEntry } from "./harness-catalog.ts";
 import type { Outcome } from "./hosts.ts";
 import type { Refused } from "./http.ts";
 import { newId } from "./id.ts";
+import { keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import { placed, sendFailure, sessionNotFound } from "./sessions.ts";
 import { apiOriginOf } from "./settings.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
@@ -56,7 +59,16 @@ type PreviousSource = { kind: "GitHub" | "Connector" } | StoredSchedule;
 type ScheduleState = z.infer<typeof ScheduleStateSchema>;
 type ScheduleLastRun = z.infer<typeof ScheduleLastRunSchema>;
 
-const selectTriggerRows = (db: DurableDb<typeof tenantSchema>, where: SQL | undefined) => {
+interface TriggerListing {
+  orderBy: SQL[];
+  limit: number;
+}
+
+const selectTriggerRows = (
+  db: DurableDb<typeof tenantSchema>,
+  where: SQL | undefined,
+  listing: TriggerListing | null = null,
+) => {
   const {
     triggerAtSchedules,
     triggerConnectorEvents,
@@ -107,19 +119,31 @@ const selectTriggerRows = (db: DurableDb<typeof tenantSchema>, where: SQL | unde
     .leftJoin(triggerSchedulePauses, eq(triggerSchedulePauses.triggerId, triggers.triggerId))
     .leftJoin(triggerScheduleLastRuns, eq(triggerScheduleLastRuns.triggerId, triggers.triggerId))
     .where(where)
-    .orderBy(triggers.createdAt, triggers.triggerId)
+    .orderBy(...(listing?.orderBy ?? [triggers.createdAt, triggers.triggerId]))
+    .limit(listing?.limit ?? -1)
     .all();
 };
 
 type TriggerRow = ReturnType<typeof selectTriggerRows>[number];
 
-const readTriggers = (db: DurableDb<typeof tenantSchema>, tenantId: string, triggerId?: string): Trigger[] => {
-  const { triggerConditions, triggers } = tenantSchema;
-  const rows = selectTriggerRows(db, triggerId === undefined ? undefined : eq(triggers.triggerId, triggerId));
+const readTriggers = (db: DurableDb<typeof tenantSchema>, tenantId: string, triggerId?: string): Trigger[] =>
+  triggersOf(
+    db,
+    tenantId,
+    selectTriggerRows(db, triggerId === undefined ? undefined : eq(tenantSchema.triggers.triggerId, triggerId)),
+  );
+
+const triggersOf = (db: DurableDb<typeof tenantSchema>, tenantId: string, rows: TriggerRow[]): Trigger[] => {
+  const { triggerConditions } = tenantSchema;
   const stored = db
     .select()
     .from(triggerConditions)
-    .where(triggerId === undefined ? undefined : eq(triggerConditions.triggerId, triggerId))
+    .where(
+      inJsonList(
+        triggerConditions.triggerId,
+        rows.map((row) => row.triggerId),
+      ),
+    )
     .orderBy(triggerConditions.position, triggerConditions.value)
     .all();
   const conditions = new Map<string, ConditionRow[]>();
@@ -301,7 +325,45 @@ export abstract class TenantTriggers extends TenantWebhooks {
     this.scheduleTurnSettled(settled, now);
   }
 
-  protected listTriggers(tenantId: string): Trigger[] {
+  protected listTriggers({
+    tenantId,
+    search,
+    order = "CreatedDescending",
+    limit = PAGE_LIMIT,
+    after,
+    personaId,
+    sessionId,
+  }: TenantInput<"listTriggers">): TenantResult<"listTriggers"> {
+    const { triggers, triggerSessionTargets } = tenantSchema;
+    const db = this.db();
+    const field = orderedBy(order, NAMED_ORDER);
+    const page = keyset(order, triggers[field], triggers.triggerId, after);
+    const rows = selectTriggerRows(
+      db,
+      and(
+        searched(search, triggers.name, triggers.prompt),
+        personaId === undefined ? undefined : eq(triggers.personaId, personaId),
+        sessionId === undefined ? undefined : eq(triggerSessionTargets.sessionId, sessionId),
+        page.where,
+      ),
+      { orderBy: page.orderBy, limit: limit + 1 },
+    );
+    const { items, nextCursor } = pageOf(
+      rows,
+      limit,
+      order,
+      (row) => ({ id: row.triggerId, key: row[field] }),
+      (row) => row,
+    );
+    return {
+      triggers: triggersOf(db, tenantId, items).map(({ prompt: _prompt, ...summary }) =>
+        TriggerSummarySchema.parse(summary),
+      ),
+      nextCursor,
+    };
+  }
+
+  protected allTriggers(tenantId: string): Trigger[] {
     return readTriggers(this.db(), tenantId);
   }
 

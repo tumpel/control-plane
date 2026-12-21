@@ -96,6 +96,7 @@ export class GitHubStub {
   answerDispatch = (response: ServerResponse): void => void response.writeHead(204).end();
   answerInstallationToken: ((body: unknown) => { status: number; body: unknown } | null) | null = null;
   beforeInstallationToken = (): Promise<void> => Promise.resolve();
+  openIssues: unknown[] = [];
   private readonly userReads = new Map<string, number>();
   private readonly server: Server;
   origin = "";
@@ -141,6 +142,20 @@ export class GitHubStub {
     if (path === "/user" && recognised) {
       this.userReads.set(token, this.reads(token) + 1);
       return answer(response, 200, GITHUB_USER);
+    }
+    if (path.startsWith("/repos/acme/app/issues?") && (recognised || token === "installation-token")) {
+      const query = new URL(path, "http://github.test").searchParams;
+      const perPage = Number(query.get("per_page") ?? "30");
+      const page = Number(query.get("page") ?? "1");
+      const more = page * perPage < this.openIssues.length;
+      response.writeHead(200, {
+        "content-type": "application/json",
+        ...(more
+          ? { link: `<${this.origin}${path.replace(/([?&])page=\d+/, `$1page=${page + 1}`)}>; rel="next"` }
+          : {}),
+      });
+      response.end(JSON.stringify(this.openIssues.slice((page - 1) * perPage, page * perPage)));
+      return;
     }
     const issue = ISSUES[path];
     if (issue === undefined || (!recognised && token !== "installation-token"))

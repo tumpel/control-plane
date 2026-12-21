@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { createECDH, randomBytes } from "node:crypto";
 import { type TestContext, test } from "node:test";
-import { SecretSetPageSchema } from "@tumpel/list-schemas";
 import {
   BoxDiskLimit,
   BoxMemoryLimit,
   ConnectorSchema,
   PersonaSchema,
   ProblemSchema,
+  SecretSetPageSchema,
   SecretSetSchema,
 } from "@tumpel/schemas";
 import { CODEX_VERSION, HARNESS_CATALOG } from "../../src/harness-catalog.ts";
@@ -90,6 +90,7 @@ const endTurn = async (world: World, host: Host, offer: TurnOffer): Promise<void
 
 const inlineFile = (text: string) => ({
   source: "Inline",
+  mediaType: "text/plain",
   path: ".claude/CLAUDE.md",
   content: Buffer.from(text).toString("base64"),
 });
@@ -173,7 +174,7 @@ test("a turn token is refused 403 on every person-only operation over REST, and 
   assert.equal(accepted.status, 200, await accepted.clone().text());
   const member = (await accepted.json()).principal.principalId;
   await world.device(TENANT_ID, `${PRINCIPAL_ID}@scenario.test`);
-  const devices = await (await owner("GET", "/v1/devices")).json();
+  const devices = (await (await owner("GET", "/v1/devices")).json()).items;
   const device = devices.find((each: { name: string }) => each.name !== "scenario").deviceId;
   await installApp(world.db, TENANT_ID, "prebuilt");
   world.db.sql.exec(
@@ -194,7 +195,7 @@ test("a turn token is refused 403 on every person-only operation over REST, and 
     Date.now(),
     Date.now() + 3_600_000,
   );
-  const [template] = await (await owner("GET", "/v1/prebuild-templates")).json();
+  const [template] = (await (await owner("GET", "/v1/prebuild-templates")).json()).items;
   const archived = await world.startSession({ prompt: "short work", tags: [] });
   const done = host.takeOffer();
   await host.claims(done);
@@ -420,8 +421,9 @@ test("a turn can replace persona files and gets 403 if it changes the secret set
   );
   assert.equal(filed.status, 200, await filed.clone().text());
   const persona = await filed.json();
-  const files = persona.files.map((file: { path: string; digest: string; sizeBytes: number }) => ({
+  const files = persona.files.map((file: { path: string; mediaType: string; digest: string; sizeBytes: number }) => ({
     source: "Stored",
+    mediaType: file.mediaType,
     path: file.path,
     digest: file.digest,
     sizeBytes: file.sizeBytes,

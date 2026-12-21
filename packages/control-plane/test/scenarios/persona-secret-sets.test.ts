@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   PatchPersonaResultSchema,
   PersonaSchema,
+  PersonaSummarySchema,
   ProblemSchema,
   SecretSetSchema,
   type SecretValueSchema,
@@ -15,6 +16,7 @@ import type { z } from "zod";
 import { CODEX_VERSION } from "../../src/harness-catalog.ts";
 import { newId } from "../../src/id.ts";
 import { RELEASE_CACHE_MS } from "../../src/releases.ts";
+import { listItems } from "../listed.ts";
 import { CLAUDE_CODE_AMD64_RELEASE } from "../release-fixture.ts";
 import { GITHUB_TOKEN_PREFIX, GITHUB_USER } from "./harness/github.ts";
 import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
@@ -37,7 +39,7 @@ const secretSet = async (world: World, name: string, secrets: Secret[]): Promise
 };
 
 const defaultPersona = async (world: World) => {
-  const [persona] = PersonaSchema.array().parse(await (await request(world, "GET", "/v1/personas")).json());
+  const [persona] = listItems(PersonaSummarySchema).parse(await (await request(world, "GET", "/v1/personas")).json());
   assert.ok(persona);
   return persona;
 };
@@ -106,7 +108,12 @@ test("a legacy persona keeps one set and a multi-set persona projects its first 
 
   const file = await request(world, "POST", `${path}/file-patches`, {
     kind: "Put",
-    file: { source: "Inline", path: ".claude/CLAUDE.md", content: Buffer.from("Review.").toString("base64") },
+    file: {
+      source: "Inline",
+      mediaType: "text/plain",
+      path: ".claude/CLAUDE.md",
+      content: Buffer.from("Review.").toString("base64"),
+    },
   });
   assert.deepEqual(PersonaSchema.parse(await accepted(file)).secretSetIds, persona.secretSetIds);
   await conflict(await request(world, "DELETE", `/v1/secret-sets/${defaults.secretSetId}`), /Review/);
@@ -362,8 +369,9 @@ test("a replacement credential file survives a completion carrying the earlier r
     sql.exec("DROP TABLE connector_webhook_registrations");
     sql.exec("DROP TABLE connector_webhooks");
     sql.exec("DROP TABLE turn_prebuild_layers");
+    sql.exec("ALTER TABLE persona_files DROP COLUMN media_type");
     sql.exec(
-      "DELETE FROM __migrations WHERE name IN ('0138_secret_set_revisions', '0139_due_send_attempts', '0140_idle_signals', '0141_change_merges', '0142_push_delivery_retries', '0143_sessions_updated', '0144_queued_starts_updated', '0145_turn_tool_call_stops', '0146_trigger_armers', '0147_host_drains', '0148_secret_set_origins', '0149_push_fan_out', '0150_connector_webhooks', '0151_turn_prebuild_layers')",
+      "DELETE FROM __migrations WHERE name IN ('0138_secret_set_revisions', '0139_due_send_attempts', '0140_idle_signals', '0141_change_merges', '0142_push_delivery_retries', '0143_sessions_updated', '0144_queued_starts_updated', '0145_turn_tool_call_stops', '0146_trigger_armers', '0147_host_drains', '0148_secret_set_origins', '0149_push_fan_out', '0150_connector_webhooks', '0151_turn_prebuild_layers', '0152_persona_file_media_type')",
     );
     await world.restartTenant();
     await host.says({

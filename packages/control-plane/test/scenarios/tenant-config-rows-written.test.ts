@@ -34,7 +34,14 @@ test("config apply and secret rotation preserve tenant rows written", async (t) 
       "/v1/tenant-config/apply",
       JSON.stringify({
         config,
-        files: [{ source: "Inline", from: "review.md", content: Buffer.from("Review the diff.").toString("base64") }],
+        files: [
+          {
+            source: "Inline",
+            mediaType: "text/plain",
+            from: "review.md",
+            content: Buffer.from("Review the diff.").toString("base64"),
+          },
+        ],
         secretValues: [{ env: "REVIEW_TOKEN", value }],
         expiryValues: [],
       }),

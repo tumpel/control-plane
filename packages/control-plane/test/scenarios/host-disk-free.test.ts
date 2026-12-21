@@ -2,12 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { CloseCode, ReportedHostUsageSchema } from "@tumpel/schemas";
 import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
+import { listItems } from "../listed.ts";
 import { World } from "./harness/world.ts";
 
 const reported = async (world: World, hostId: string) => {
   const response = await world.fetch(world.owner, "GET", "/v1/hosts/usage");
   assert.equal(response.status, 200, await response.clone().text());
-  const usage = ReportedHostUsageSchema.array()
+  const usage = listItems(ReportedHostUsageSchema)
     .parse(await response.json())
     .find((row) => row.hostId === hostId);
   assert.ok(usage, `host ${hostId} has no reported usage`);

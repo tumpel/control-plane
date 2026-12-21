@@ -16,6 +16,7 @@ import {
   WhoamiSchema,
 } from "@tumpel/schemas";
 import { createTestHarness, type TestHarness } from "wrangler";
+import { listItems } from "./listed.ts";
 import { TEST_SETTINGS } from "./timing.ts";
 
 const AUDIENCE = "tumpel-members";
@@ -199,7 +200,7 @@ test("an invitation binds to its email exactly, is spent once, and the invitee t
   assert.equal(otherPage.status, 403);
   assert.equal((await refusal(await accept(CAROL, token), 403)).code, "Forbidden");
   assert.equal((await refusal(await accept("bob@example.test.evil", token), 403)).code, "Forbidden");
-  const open = InvitationSchema.array().parse(await (await call("/v1/invitations", { headers: owner })).json());
+  const open = listItems(InvitationSchema).parse(await (await call("/v1/invitations", { headers: owner })).json());
   assert.deepEqual(
     open.map((each) => [each.email, each.role]),
     [[BOB, "Member"]],
@@ -222,7 +223,9 @@ test("an invitation binds to its email exactly, is spent once, and the invitee t
     [bobco, acme],
   );
   bob = await bearerFor(BOB, acme);
-  const tenants = MembershipSchema.array().parse(await (await call("/v1/whoami/tenants", { headers: bob })).json());
+  const tenants = listItems(MembershipSchema).parse(
+    await (await call("/v1/whoami/tenants?order=CreatedAscending", { headers: bob })).json(),
+  );
   assert.deepEqual(
     tenants.map((membership) => [membership.tenant.name, membership.role]),
     [
@@ -232,7 +235,9 @@ test("an invitation binds to its email exactly, is spent once, and the invitee t
   );
   const whoami = WhoamiSchema.parse(await (await call("/v1/whoami", { headers: bob })).json());
   assert.deepEqual([whoami.tenant.tenantId, whoami.principal.role], [acme, "Member"]);
-  const members = PrincipalSchema.array().parse(await (await call("/v1/members", { headers: bob })).json());
+  const members = listItems(PrincipalSchema).parse(
+    await (await call("/v1/members?order=CreatedAscending", { headers: bob })).json(),
+  );
   assert.deepEqual(
     members.map((member) => [member.email, member.role]),
     [
@@ -241,7 +246,7 @@ test("an invitation binds to its email exactly, is spent once, and the invitee t
     ],
   );
   assert.deepEqual(
-    InvitationSchema.array().parse(await (await call("/v1/invitations", { headers: owner })).json()),
+    listItems(InvitationSchema).parse(await (await call("/v1/invitations", { headers: owner })).json()),
     [],
   );
 });
@@ -309,7 +314,7 @@ test("the last Owner stays, and a removed member's token answers 401", async () 
 
   assert.equal((await send("DELETE", `/v1/members/${bobPrincipalId}`, null, owner)).status, 204);
   assert.equal((await refusal(await call("/v1/whoami", { headers: bob }), 401)).code, "SignedOut");
-  const tenants = MembershipSchema.array().parse(
+  const tenants = listItems(MembershipSchema).parse(
     await (await call("/v1/whoami/tenants", { headers: await bearerFor(BOB, bobco) })).json(),
   );
   assert.deepEqual(

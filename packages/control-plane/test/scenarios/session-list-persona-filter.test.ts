@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { SessionPageSchema } from "@tumpel/channel-schemas";
-import { PersonaSchema, StartedSessionSchema } from "@tumpel/schemas";
+import { PersonaSchema, PersonaSummarySchema, SessionPageSchema, StartedSessionSchema } from "@tumpel/schemas";
+import { listItems } from "../listed.ts";
 import { World } from "./harness/world.ts";
 import { tool } from "./trigger-fixtures.ts";
 
@@ -9,7 +9,7 @@ test("session list keeps only the sessions of one persona, placed and queued ali
   const world = await World.open();
   t.after(() => world.close());
   const listed = await world.fetch(world.owner, "GET", "/v1/personas");
-  const [builder] = PersonaSchema.array().parse(await listed.json());
+  const [builder] = listItems(PersonaSummarySchema).parse(await listed.json());
   assert.ok(builder);
   const created = await world.fetch(
     world.owner,
