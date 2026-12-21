@@ -443,7 +443,12 @@ export const checkStart = (check: StartCheck): StartChecked | CheckFailure => {
     };
   }
   const support = credential?.credential.modelSupport;
-  if (credential !== undefined && check.model !== null && support?.kind === "Listed" && !support.models.includes(check.model)) {
+  if (
+    credential !== undefined &&
+    check.model !== null &&
+    support?.kind === "Listed" &&
+    !support.models.includes(check.model)
+  ) {
     return {
       kind: "ModelUnsupported",
       ...refuse(422, {

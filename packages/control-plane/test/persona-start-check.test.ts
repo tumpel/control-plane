@@ -31,7 +31,9 @@ const tokenUntil = (expiresAt: string): StartCheck["union"] => ({
   kind: "Resolved",
   persona,
   names: ["claude"],
-  members: [{ kind: "SubscriptionToken", name: "CLAUDE_CODE_OAUTH_TOKEN", provider: "Anthropic", expiresAt, updatedAt: 0 }],
+  members: [
+    { kind: "SubscriptionToken", name: "CLAUDE_CODE_OAUTH_TOKEN", provider: "Anthropic", expiresAt, updatedAt: 0 },
+  ],
 });
 
 test("an expired subscription token is refused with the problem a session start returns", () => {
