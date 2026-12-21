@@ -299,7 +299,8 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
       if (this.claimsWait(row)) await this.offerSetupBox(row);
       return;
     }
-    if (onShort === "Wait" || this.stoppingOn(hostId) || keepsPausedWait(host, usage, box)) return;
+    if (onShort === "Wait") return this.evictForRoom(tenantId, hostId, host, usage, box);
+    if (this.stoppingOn(hostId) || keepsPausedWait(host, usage, box)) return;
     const inputs = await this.setupPlacementInputs(tenantId, row.harness, row.harness_version, now);
     const placement = inputs.kind === "ReleaseUnreadable" ? inputs : this.placeSetupBox(tenantId, inputs, now);
     if (!this.claimsWait(row)) return;

@@ -235,11 +235,35 @@ export const placeOn = (
   if (usage === undefined || !usage.present) return { reason: "NotOnline" };
   if (usage.reportedHealth !== "Healthy") return { reason: "NotHealthy" };
   if (pressureOn(usage) !== null) return { reason: "UnderPressure" };
-  for (let count = 0; count <= victims.length; count++) {
-    const evict = victims.slice(0, count);
-    if (shortOf(freeing(usage, evict), policy, box) === null) return { evict };
+  const evict: HeldBox[] = [];
+  for (;;) {
+    const short = shortOf(freeing(usage, evict), policy, box);
+    if (short === null) return { evict };
+    const left = victims.filter((each) => !evict.includes(each));
+    const next =
+      short === "Memory"
+        ? left.find((each) => !each.retained)
+        : (left.find((each) => each.retained) ?? left.find((each) => !each.retained));
+    if (next === undefined) return { reason: shortOf(usage, policy, box) === "Disk" ? "NoDisk" : "MemoryFull" };
+    evict.push(next);
   }
-  return { reason: shortOf(usage, policy, box) === "Disk" ? "NoDisk" : "MemoryFull" };
+};
+
+const byTurnEnd = (a: HeldBox, b: HeldBox): number =>
+  a.lastTurnEndedAt - b.lastTurnEndedAt || a.sessionId.localeCompare(b.sessionId);
+
+export const victimsOn = (hostId: string, held: readonly HeldBox[], retained: readonly HeldBox[]): HeldBox[] => [
+  ...held.filter((each) => each.hostId === hostId && each.stopping),
+  ...held.filter((each) => each.hostId === hostId && each.evictable).sort(byTurnEnd),
+  ...retained.filter((each) => each.hostId === hostId).sort(byTurnEnd),
+];
+
+// One eviction is in flight per host. While a box on the host is stopping, the placement waits on it
+// and orders nothing new; otherwise it orders the first victim that relieves the shortage.
+export const evictionFor = (evict: readonly HeldBox[], victims: readonly HeldBox[]): HeldBox[] => {
+  const first = evict.find((each) => each.evictable);
+  if (first === undefined) return [];
+  return [victims.find((each) => each.stopping) ?? first];
 };
 
 const assess = (
@@ -363,7 +387,6 @@ export const placeSession = (
   image: ImageAvailability,
   sizeOn: SizeOn,
   held: readonly HeldBox[],
-  coming: readonly HeldBox[] = [],
   retained: readonly HeldBox[] = [],
 ): Placement => {
   const byHost = new Map(usages.map((usage) => [usage.hostId, withHeld(usage, held)]));
@@ -373,30 +396,13 @@ export const placeSession = (
     .sort((a, b) => busyness(a) - busyness(b) || boxSlots(b.usage) - boxSlots(a.usage));
   if (best !== undefined)
     return { kind: "Placed", host: best.host, evict: [], box: sizeOn(best.usage.channelProtocol) };
-  const evictable = held
-    .filter((each) => each.evictable)
-    .sort((a, b) => a.lastTurnEndedAt - b.lastTurnEndedAt || a.sessionId.localeCompare(b.sessionId));
-  const disks = [...retained].sort(
-    (a, b) => a.lastTurnEndedAt - b.lastTurnEndedAt || a.sessionId.localeCompare(b.sessionId),
-  );
-  const incoming = [...coming, ...evictable, ...disks];
-  for (const hostId of new Set(incoming.map((each) => each.hostId))) {
+  for (const hostId of new Set([...held, ...retained].map((each) => each.hostId))) {
     const short = assessed.find((each) => each.host.hostId === hostId);
     if (short?.kind !== "Unplaceable" || (short.reason !== "MemoryFull" && short.reason !== "NoDisk")) continue;
     const box = sizeOn(short.usage.channelProtocol);
-    const placed = placeOn(
-      short.usage,
-      short.host,
-      box,
-      incoming.filter((each) => each.hostId === hostId),
-    );
-    if ("evict" in placed)
-      return {
-        kind: "Placed",
-        host: short.host,
-        evict: placed.evict.some((each) => each.evictable) ? placed.evict.slice(0, 1) : [],
-        box,
-      };
+    const victims = victimsOn(hostId, held, retained);
+    const placed = placeOn(short.usage, short.host, box, victims);
+    if ("evict" in placed) return { kind: "Placed", host: short.host, evict: evictionFor(placed.evict, victims), box };
   }
   return { kind: "Refused", hosts: assessed.filter((each): each is Unplaceable => each.kind === "Unplaceable") };
 };

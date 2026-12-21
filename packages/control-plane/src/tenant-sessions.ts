@@ -146,11 +146,13 @@ import {
 } from "./paging.ts";
 import { personaFileKey, sha256Hex } from "./persona-files";
 import {
+  type AdmissionPolicy,
   type BoxSize,
   DISK_ALLOWANCE_MIB,
   degradedOnly,
   diskHeadroomMib,
   diskWakeMib,
+  evictionFor,
   type HeldBox,
   HOST_PRESSURE_FLOOR_MIB,
   type HostHeadroom,
@@ -169,6 +171,7 @@ import {
   sessionFreesRoom,
   shortOf,
   type Unplaceable,
+  victimsOn,
 } from "./placement";
 import { signerOf } from "./presign";
 import { cancelWakes } from "./rate-limit-wake.ts";
@@ -2113,11 +2116,25 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async startBoxEviction(tenantId: string, evicted: SessionRow, now: number): Promise<void> {
     if (evicted.state !== "Idle" && evicted.state !== "Suspended") return;
-    this.ctx.storage.transactionSync(() => {
+    const started = this.ctx.storage.transactionSync(() => {
+      if (this.stoppingOn(evicted.host_id)) return false;
       this.setSessionState(evicted.session_id, "Stopping", now);
       if (evicted.state === "Idle") this.markSuspend(evicted);
+      return true;
     });
-    await this.stopBox(tenantId, evicted);
+    if (started) await this.stopBox(tenantId, evicted);
+  }
+
+  protected async evictForRoom(
+    tenantId: string,
+    hostId: string,
+    policy: AdmissionPolicy,
+    usage: ReportedHostUsage,
+    box: BoxSize,
+  ): Promise<void> {
+    const victims = victimsOn(hostId, this.heldBoxes(), this.retainedDisks());
+    const placed = placeOn(usage, policy, box, victims);
+    if ("evict" in placed) await this.evictBoxes(tenantId, evictionFor(placed.evict, victims), Date.now());
   }
 
   private async relievePressure(tenantId: string, hostId: string, now: number): Promise<void> {
@@ -2360,7 +2377,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
         image.image,
         () => boxSizeOf(session),
         held,
-        held.filter((each) => each.stopping),
         this.retainedDisks().filter((each) => each.sessionId !== session.session_id),
       );
     const discarding = this.discardingHosts(session.session_id);
@@ -2684,7 +2700,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
         await this.offer(tenantId, session, turn);
         continue;
       }
-      if (onShort === "Wait" || this.stoppingOn(hostId) || keepsPausedWait(host, usage, box)) return;
+      if (onShort === "Wait") return this.evictForRoom(tenantId, hostId, host, usage, box);
+      if (this.stoppingOn(hostId) || keepsPausedWait(host, usage, box)) return;
       const { sessions } = tenantSchema;
       durableDb(this.ctx.storage, tenantSchema)
         .update(sessions)
@@ -4199,7 +4216,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const usages = this.listHostUsage(tenantId);
     const fleet = withReportedHealth(await listHosts(this.env, tenantId), usages);
     const hosts = this.harnessHosts(input.harness, fleet, usages);
-    const placement = placeSession(hosts, usages, image.image, () => box, this.heldBoxes(), [], this.retainedDisks());
+    const placement = placeSession(hosts, usages, image.image, () => box, this.heldBoxes(), this.retainedDisks());
     const cause = placement.kind === "Refused" ? neverPlaceable(hosts, usages, image.image, box) : null;
     if (cause !== null) return { kind: "NeverPlaceable", cause };
     const { hosts: _hosts, ...rest } = input;
@@ -4712,7 +4729,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
         image.image,
         () => boxSizeOf(current),
         this.heldBoxes(),
-        [],
         this.retainedDisks().filter((each) => each.sessionId !== sessionId),
       );
     const discarding = this.discardingHosts(sessionId);
@@ -4794,7 +4810,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       image.image,
       () => boxSizeOf(session),
       this.heldBoxes().filter((each) => each.sessionId !== session.session_id),
-      [],
       this.retainedDisks().filter((each) => each.sessionId !== session.session_id),
     );
     if (this.holdsTurn(session, turn.turn_id, placement, hosts, usages, image.image, now)) {
