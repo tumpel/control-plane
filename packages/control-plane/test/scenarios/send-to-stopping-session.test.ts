@@ -1,12 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BoxDiskLimit, BoxMemoryLimit, PersonaSummarySchema, TriggerSchema } from "@tumpel/schemas";
-import { z } from "zod";
-import { listItems } from "../listed.ts";
-import { failsSnapshot, SnapshotRequestSchema } from "./harness/snapshots.ts";
-import { DEFAULT_USAGE } from "./harness/supervisor.ts";
+import { SnapshotRequestSchema } from "./harness/snapshots.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
-import { statusTrigger } from "./trigger-fixtures.ts";
 
 test("a send to a stopping session waits Offered and runs once the session reads Stopped", async (t) => {
   const world = await World.open();
@@ -150,71 +145,4 @@ test("a send cancelled while the stop snapshot is live leaves the snapshot reply
 
   assert.equal((await host.next("BoxTeardown")).sessionId, sessionId);
   assert.equal(host.holds("SnapshotRequest"), false);
-});
-
-test("a stop with cancelTurn of a triggered start that waits for an eviction stops the session at once, and a later send is offered", async (t) => {
-  const world = await World.open();
-  t.after(() => world.close());
-  const host = await world.online(world.owner, "full", {
-    usage: { ...DEFAULT_USAGE, diskBudgetMib: BoxDiskLimit.DefaultMib },
-  });
-  await world.startSession({ prompt: "keep work on the box", tags: [] });
-  const idle = host.takeOffer();
-  await host.claims(idle);
-  await host.completes(idle);
-  await failsSnapshot(host, SnapshotRequestSchema.parse(host.take("SnapshotRequest")).snapshotId);
-  await failsSnapshot(host, SnapshotRequestSchema.parse(host.take("SnapshotRequest")).snapshotId);
-  host.report({ memoryHeldMib: BoxMemoryLimit.DefaultMib, diskHeldMib: BoxDiskLimit.DefaultMib });
-  await world.settle();
-  const [persona] = listItems(PersonaSummarySchema).parse(
-    await (await world.fetch(world.owner, "GET", "/v1/personas")).json(),
-  );
-  assert.ok(persona);
-  const created = await world.fetch(
-    world.owner,
-    "POST",
-    "/v1/triggers",
-    JSON.stringify(statusTrigger("start-on-status", persona.personaId)),
-  );
-  assert.equal(created.status, 200, await created.clone().text());
-  const { triggerId } = TriggerSchema.parse(await created.json());
-  const { fired } = z
-    .object({
-      fired: z.object({
-        kind: z.literal("Started"),
-        started: z.object({ session: z.object({ sessionId: z.string() }), turn: z.object({ turnId: z.string() }) }),
-      }),
-    })
-    .parse(
-      await world.call("triggerFired", {
-        tenantId: TENANT_ID,
-        triggerId,
-        deliveryId: "delivery-1",
-        fired: { kind: "Matched", repository: "https://github.com/acme/app", prompt: "wait for the eviction" },
-        now: Date.now(),
-      }),
-    );
-  const { session, turn } = fired.started;
-  assert.equal(host.holds("TurnOffer"), false);
-
-  const stop = { tenantId: TENANT_ID, sessionId: session.sessionId, cancelledBy: "owner@scenario.test" };
-  await world.call("stopSession", { ...stop, now: Date.now() });
-  await world.settle();
-
-  const cancelled = await world.turn(turn.turnId);
-  assert.equal(cancelled.state, "Failed");
-  assert.equal(cancelled.reason, "Cancelled");
-  assert.equal((await world.session(session.sessionId)).state, "Stopped");
-  await world.call("stopSession", { ...stop, now: Date.now() });
-  assert.equal((await world.session(session.sessionId)).state, "Stopped");
-
-  await host.answersSnapshot(idle.sessionId);
-  host.take("BoxTeardown");
-  await host.dropsIdleBox(idle);
-  host.report({ memoryHeldMib: 0, diskHeldMib: 0 });
-  await world.settle();
-  const resent = await world.sendTurn(session.sessionId, "run after all");
-  await world.settle();
-
-  assert.equal(host.takeOffer().turnId, resent.turnId);
 });

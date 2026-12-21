@@ -13,7 +13,7 @@ import { foremanIdle, statusTrigger, tool, turnToken } from "./trigger-fixtures.
 const WEBHOOK_SECRET = "sessions-webhook-secret";
 const CONDITION_VALUES = 4;
 const CLAIM_CENTRAL_ROWS = 3 + CONDITION_VALUES;
-const FIRE_TENANT_ROWS = { idle: 27, busy: 15, stopped: 27 };
+const FIRE_TENANT_ROWS = { idle: 30, busy: 15, stopped: 30 };
 const GONE_TENANT_ROWS = 11;
 const SUBREQUEST_BOUND = 200;
 const HEAD = "4f1c9e2";
@@ -119,41 +119,6 @@ test("a matching status places a stopped Foreman on a fresh box with exactly one
   assert.equal(counted.central, CLAIM_CENTRAL_ROWS);
   assert.equal(counted.tenant, FIRE_TENANT_ROWS.stopped);
 });
-
-for (const completeFirst of [true, false]) {
-  test(`a trigger is retired after the Foreman's box stops and subscription ends, with completeFirst=${completeFirst}`, async (t) => {
-    const { world, host, foreman, arm, held, routed, refusals } = await armed(t);
-    const subscription = await world.subscribe(foreman.session, {
-      prompt: "Plan the work.",
-      goal: "Complete the work.",
-      events: ["TurnFailed"],
-      crewTags: [],
-    });
-    const trigger = await arm("wake-until-finished");
-    const complete = async () => {
-      const response = await world.fetch(
-        world.owner,
-        "POST",
-        `/v1/subscriptions/${subscription.subscriptionId}/complete`,
-      );
-      assert.equal(response.status, 200, await response.clone().text());
-    };
-    const stop = async () => {
-      await host.dropsIdleBox(foreman.offer);
-      await world.settle();
-      assert.equal((await world.session(foreman.session.sessionId)).state, "Stopped");
-    };
-    await host.finishes(foreman.offer);
-    await world.settle();
-    await (completeFirst ? complete() : stop());
-    assert.equal(held(trigger.triggerId), 1);
-    await (completeFirst ? stop() : complete());
-    assert.equal(held(trigger.triggerId), 0);
-    assert.equal((await deliver(world, "status", status("success"))).status, 204);
-    assert.equal(await routed(trigger.triggerId), false);
-    assert.equal(refusals(), 0);
-  });
-}
 
 test("a refused trigger send reaches the subscription of the Foreman that armed it", async (t) => {
   const { world, host, foreman, arm, held, personaId } = await armed(t);

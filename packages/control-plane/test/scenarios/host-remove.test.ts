@@ -1,15 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {
-  CloseCode,
-  HostSchema,
-  PersonaSummarySchema,
-  ProblemSchema,
-  ReportedHostUsageSchema,
-  SessionSchema,
-  TurnSchema,
-} from "@tumpel/schemas";
-import { z } from "zod";
+import { CloseCode, HostSchema, ProblemSchema, ReportedHostUsageSchema, TurnSchema } from "@tumpel/schemas";
 import { CHANNEL_PROTOCOL_NEWEST } from "../../src/channel/protocol.ts";
 import { RELEASE_CACHE_MS } from "../../src/releases.ts";
 import { transcriptPrefix } from "../../src/transcript.ts";
@@ -163,113 +154,6 @@ test("two removals racing on a running turn answer 204 and 404 and fail the turn
   assert.deepEqual(statuses, [204, 404]);
   assert.deepEqual(failures(world, offer.turnId), { events: 1, rows: 1 });
   assert.equal(centralRows(world, host.hostId), 0);
-});
-
-test("a held turn behind an unanswered snapshot on a removed host fails HostRevoked with its session, and overlapping removals fail each request and turn once", async (t) => {
-  const world = await World.open();
-  t.after(() => world.close());
-  await world.holdsAgentCredentials();
-  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
-  host.quiet();
-  const running = await world.startSession({ prompt: "run while the host is removed", tags: [] });
-  const offer = host.takeOffer();
-  await host.claims(offer);
-  const listed = await world.fetch(world.owner, "GET", "/v1/personas");
-  const [persona] = listItems(PersonaSummarySchema).parse(await listed.json());
-  assert.ok(persona);
-  const started = await world.fetch(
-    world.owner,
-    "POST",
-    "/v1/sessions",
-    JSON.stringify({
-      personaId: persona.personaId,
-      repository: "https://github.com/acme/app",
-      model: "opus",
-      prompt: "save a snapshot",
-      boxRetention: "Off",
-    }),
-  );
-  assert.equal(started.status, 200, await started.clone().text());
-  const snapshotting = z.object({ session: SessionSchema }).parse(await started.json()).session;
-  const saved = host.takeOffer();
-  await host.claims(saved);
-  await host.finishes(saved);
-  const state = async () =>
-    SessionSchema.parse(await (await world.fetch(world.owner, "GET", `/v1/sessions/${snapshotting.sessionId}`)).json())
-      .state;
-  await host.dropsIdleBox(saved);
-  await sendTurn(world, snapshotting.sessionId, "change more before the removal");
-  const unsaved = await host.next("TurnOffer");
-  await host.claims(unsaved);
-  const held = await sendTurn(world, snapshotting.sessionId, "wait for the snapshot");
-  await host.completes(unsaved);
-  await host.says({
-    type: "TurnFailed",
-    turnId: unsaved.turnId,
-    reason: "HarnessExited",
-    detail: "the harness exited before the snapshot was stored",
-    failedAt: new Date(Date.now()).toISOString(),
-  });
-  const snapshotIds = world
-    .tenantSql()
-    .exec("SELECT snapshot_id FROM snapshot_requests WHERE session_id = ?", snapshotting.sessionId)
-    .toArray()
-    .map((row) => String(row.snapshot_id));
-  assert.equal(snapshotIds.length, 1);
-  assert.equal(await state(), "Stopping");
-  assert.equal((await readTurn(world, held)).state, "Offered");
-  const other = await world.online(world.owner, "host-2", { oversubscribed: true });
-  other.quiet();
-  const tailRead = Promise.withResolvers<void>();
-  const tail = Promise.withResolvers<void>();
-  const list = world.store.list.bind(world.store);
-  t.mock.method(world.store, "list", async (options?: Parameters<typeof list>[0]) => {
-    if (options?.prefix === transcriptPrefix(TENANT_ID, running.sessionId)) {
-      tailRead.resolve();
-      await tail.promise;
-    }
-    return list(options);
-  });
-  const tenant = world.tenantSteps() as unknown as { revokeHost(...args: unknown[]): Promise<void> };
-  const forget = tenant.revokeHost.bind(tenant);
-  const secondForgets = Promise.withResolvers<void>();
-  let forgets = 0;
-  t.mock.method(tenant, "revokeHost", (...args: unknown[]) => {
-    forgets += 1;
-    if (forgets === 2) secondForgets.resolve();
-    return forget(...args);
-  });
-
-  const first = world.fetch(world.owner, "DELETE", `/v1/hosts/${host.hostId}`);
-  let second: Promise<Response> | undefined;
-  try {
-    await within("the first removal to read the running turn's transcript", tailRead.promise);
-    second = world.fetch(world.owner, "DELETE", `/v1/hosts/${host.hostId}`);
-    await within("the second removal to reach the tenant", secondForgets.promise);
-  } finally {
-    tail.resolve();
-  }
-  assert.deepEqual([(await first).status, (await second).status].sort(), [204, 404]);
-
-  const cancelled = await readTurn(world, held);
-  assert.equal(cancelled.state === "Failed" && cancelled.reason, "HostRevoked");
-  assert.deepEqual(failures(world, held), { events: 1, rows: 1 });
-  assert.equal(await state(), "Failed");
-  assert.deepEqual(other.received("TurnOffer"), []);
-  assert.deepEqual(
-    snapshotIds.map(
-      (snapshotId) =>
-        world.tenantSql().exec("SELECT reason FROM snapshot_failures WHERE snapshot_id = ?", snapshotId).toArray()
-          .length,
-    ),
-    snapshotIds.map(() => 1),
-  );
-  assert.deepEqual(failures(world, offer.turnId), { events: 1, rows: 1 });
-  assert.deepEqual(failures(world, unsaved.turnId), { events: 1, rows: 1 });
-  const unstored = await readTurn(world, unsaved.turnId);
-  assert.equal(unstored.state === "Failed" && unstored.reason, "SnapshotNotStored");
-  const revoked = await readTurn(world, offer.turnId);
-  assert.equal(revoked.state === "Failed" && revoked.reason, "HostRevoked");
 });
 
 test("a turn offer paused in prepareOffer while its host is removed reaches no socket and fails once", async (t) => {

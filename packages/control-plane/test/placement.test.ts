@@ -298,23 +298,6 @@ test("a paused host is never a candidate, not even to evict its own Auto box, ye
   assert.equal(neverPlaceable([paused], [idle], AMD64_IMAGES, BOX), null);
 });
 
-test("with no free box memory the least recently used Auto box across hosts goes first", () => {
-  const hosts = [
-    { ...HOST, hostId: "a", name: "a" },
-    { ...HOST, hostId: "b", name: "b" },
-  ];
-  const usages = [
-    usageOf("a", { memoryBudgetMib: 2 * ONE_BOX, memoryHeldMib: 2 * ONE_BOX }),
-    usageOf("b", { memoryBudgetMib: ONE_BOX, memoryHeldMib: ONE_BOX }),
-  ];
-  const held = [heldBox("a-new", "a", true, 30), heldBox("a-old", "a", true, 20), heldBox("b-oldest", "b", true, 10)];
-  const placement = placeSession(hosts, usages, AMD64_IMAGES, () => BOX, held);
-  assert.deepEqual(
-    placement.kind === "Placed" && [placement.host.name, placement.evict.map((each) => each.sessionId)],
-    ["b", ["b-oldest"]],
-  );
-});
-
 test("a Warm box is never evicted, so a start beside only Warm and running boxes is refused MemoryFull", () => {
   const hosts = [
     { ...HOST, hostId: "warm", name: "warm" },

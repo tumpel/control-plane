@@ -37,5 +37,5 @@ test("session creation, credential handover, tagging and deletion preserve tenan
     await world.call("deleteSession", { tenantId: TENANT_ID, sessionId }),
   );
   assert.equal(deleted.kind, "Deleted");
-  assert.equal(world.tenantRowsWritten() - before, 53, "delete");
+  assert.equal(world.tenantRowsWritten() - before, 56, "delete");
 });

@@ -8,16 +8,19 @@ const DISK_BUDGET = BoxDiskLimit.DefaultMib / 2 + 2048;
 const RETAINED_MIB = 8192;
 const IDLE_SECONDS = 60;
 
-const suspends = async (world: World, host: Host, offer: TurnOffer): Promise<void> => {
-  const timeouts = await world.fetch(
-    world.owner,
-    "PUT",
-    "/v1/session-lifecycle",
-    JSON.stringify({ idleSeconds: IDLE_SECONDS }),
-  );
+const idlesAfter = async (world: World, idleSeconds: number): Promise<void> => {
+  const timeouts = await world.fetch(world.owner, "PUT", "/v1/session-lifecycle", JSON.stringify({ idleSeconds }));
   assert.equal(timeouts.status, 200, await timeouts.clone().text());
+};
+
+const suspends = async (world: World, host: Host, offer: TurnOffer): Promise<void> => {
   await world.tick(IDLE_SECONDS * 1000);
-  assert.deepEqual(host.take("BoxSuspend"), { type: "BoxSuspend", sessionId: offer.sessionId, boxId: offer.boxId });
+  assert.ok(await world.alarmStep());
+  assert.deepEqual(await host.next("BoxSuspend"), {
+    type: "BoxSuspend",
+    sessionId: offer.sessionId,
+    boxId: offer.boxId,
+  });
   await host.says({
     type: "BoxSuspended",
     sessionId: offer.sessionId,
@@ -34,6 +37,7 @@ test("a turn that tears down the only retained disk of a host whose disk budget 
     oversubscribed: true,
     usage: { ...DEFAULT_USAGE, diskBudgetMib: DISK_BUDGET },
   });
+  await idlesAfter(world, IDLE_SECONDS);
 
   const foreman = await world.startSession({ prompt: "plan the epic", tags: [] });
   const foremanTurn = host.takeOffer();
@@ -74,6 +78,7 @@ test("a turn that tears down the only retained disk fails when the disk budget f
     oversubscribed: true,
     usage: { ...DEFAULT_USAGE, diskBudgetMib: DISK_BUDGET },
   });
+  await idlesAfter(world, IDLE_SECONDS);
 
   const foreman = await world.startSession({ prompt: "plan the epic", tags: [] });
   const foremanTurn = host.takeOffer();

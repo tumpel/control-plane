@@ -165,7 +165,7 @@ test("timeouts of 60, 120 and 180 seconds walk a session from Idle to Archived 6
   await world.tick(1);
   let before = world.tenantRowsWritten();
   assert.ok(await world.alarmStep());
-  assert.deepEqual(host.take("BoxSuspend"), { type: "BoxSuspend", sessionId, boxId });
+  assert.deepEqual(await host.next("BoxSuspend"), { type: "BoxSuspend", sessionId, boxId });
   assert.equal(await state(world, sessionId), "Stopping");
   await host.says({ type: "BoxSuspended", sessionId, boxId, diskBytes: 1_073_741_824 });
   let written = world.tenantRowsWritten() - before;
@@ -176,7 +176,7 @@ test("timeouts of 60, 120 and 180 seconds walk a session from Idle to Archived 6
   await world.tick(120 * SECOND);
   before = world.tenantRowsWritten();
   assert.ok(await world.alarmStep());
-  assert.deepEqual(host.take("BoxTeardown"), { type: "BoxTeardown", sessionId, boxId });
+  assert.deepEqual(await host.next("BoxTeardown"), { type: "BoxTeardown", sessionId, boxId });
   await host.says({ type: "BoxGone", sessionId, boxId });
   written = world.tenantRowsWritten() - before;
   assert.ok(written <= STEP_ROWS_BOUND, `the Stop step wrote ${written} rows, over ${STEP_ROWS_BOUND}`);
@@ -200,7 +200,7 @@ test("a send between the Suspend step and the host's reply waits, then wakes the
   const { sessionId, boxId } = await idle(world, host, "suspend me");
   await world.tick(60 * SECOND);
   assert.ok(await world.alarmStep());
-  host.take("BoxSuspend");
+  await host.next("BoxSuspend");
 
   const sent = await world.sendTurn(sessionId, "carry on");
   assert.equal(host.received("TurnOffer").length, 0);
@@ -240,11 +240,11 @@ test("a Suspend step resent after the host reconnects settles the session once",
 const archive = async (world: World, host: Host, sessionId: string, boxId: string): Promise<void> => {
   await world.tick(SECOND);
   assert.ok(await world.alarmStep());
-  assert.equal(boxOf(host.take("BoxSuspend")), boxId);
+  assert.equal(boxOf(await host.next("BoxSuspend")), boxId);
   await host.says({ type: "BoxSuspended", sessionId, boxId, diskBytes: 1_073_741_824 });
   await world.tick(SECOND);
   assert.ok(await world.alarmStep());
-  assert.equal(boxOf(host.take("BoxTeardown")), boxId);
+  assert.equal(boxOf(await host.next("BoxTeardown")), boxId);
   await host.says({ type: "BoxGone", sessionId, boxId });
   await world.tick(SECOND);
   assert.ok(await world.alarmStep());

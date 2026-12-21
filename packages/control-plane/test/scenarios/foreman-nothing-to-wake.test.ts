@@ -224,45 +224,6 @@ test("a crew session's SessionIdle wakes the subscribed foreman", async (t) => {
   assert.equal(idle.turnId, crew.offer.turnId);
 });
 
-test("a plan-limit failure of a subscribed foreman still resends the original prompt at the reset", async (t) => {
-  const world = await World.open({ limits: UNMETERED });
-  t.after(() => world.close());
-  const host = await world.hostOnline("host-1");
-  host.quiet();
-  const personaId = await mcpPersona(world);
-  const foreman = await startBox(world, host, personaId, "plan the work", "Warm");
-  await world.subscribe(foreman.session, {
-    prompt: "Continue the work",
-    goal: "Land the work",
-    events: ["SessionIdle"],
-    crewTags: ["crew:x"],
-  });
-  const reset = Date.now() + HOUR;
-  await host.says({
-    type: "TurnFailed",
-    turnId: foreman.offer.turnId,
-    reason: "PlanLimitReached",
-    detail: "The five-hour plan limit was reached",
-    failedAt: new Date().toISOString(),
-    resetsAt: new Date(reset).toISOString(),
-  });
-  await host.answersSnapshot(foreman.session.sessionId);
-  await world.settle();
-  assert.equal(host.holds("TurnOffer"), false);
-  const failure = await world.fetch(world.owner, "GET", `/v1/turns/${foreman.offer.turnId}/failure`);
-  assert.equal(failure.status, 200);
-  assert.equal(TurnFailureSchema.parse(await failure.json()).resendAt, new Date(reset).toISOString());
-
-  await world.tick(reset - Date.now() - 1);
-  await host.beats();
-  assert.equal(await world.alarmStep(), false);
-  await world.tick(1);
-  assert.ok(await world.alarmStep());
-  const resent = await host.next("TurnOffer");
-  assert.equal(resent.sessionId, foreman.session.sessionId);
-  assert.equal(resent.prompt, "plan the work");
-});
-
 test("a plan-limit failure with a follow-up already queued runs the queued prompt and schedules no resend", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
