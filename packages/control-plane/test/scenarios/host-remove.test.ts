@@ -217,7 +217,7 @@ test("a held turn behind an unanswered snapshot on a removed host fails HostRevo
     .exec("SELECT snapshot_id FROM snapshot_requests WHERE session_id = ?", snapshotting.sessionId)
     .toArray()
     .map((row) => String(row.snapshot_id));
-  assert.equal(snapshotIds.length, 2);
+  assert.equal(snapshotIds.length, 1);
   assert.equal(await state(), "Stopping");
   assert.equal((await readTurn(world, held)).state, "Offered");
   const other = await world.online(world.owner, "host-2", { oversubscribed: true });

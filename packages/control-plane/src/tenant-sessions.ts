@@ -7119,6 +7119,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const settled = this.sessionRow(turn.session_id);
     if (next !== null && settled?.state !== "Stopping") return this.startWaiting(tenantId, turn.session_id, next);
     if (cancel !== undefined || (settled?.state !== "Idle" && settled?.state !== "Stopping")) return;
+    if (this.snapshotAsked(turn.turn_id)) return;
     await this.requestSnapshot(tenantId, settled, turn);
   }
 
