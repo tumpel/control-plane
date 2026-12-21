@@ -161,17 +161,16 @@ test("a drained resend backs off for ten stored retries, then records its last r
   assert.equal(await world.alarmStep(), false);
 });
 
-test("a resend restores the session after retention Off tears down its box", async (t) => {
+test("a resend restores the session after the host drops its box", async (t) => {
   const world = await World.open({ limits: UNMETERED });
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", { oversubscribed: true });
-  const { sessionId } = await world.startSession({ prompt: "finish after the reset", tags: [], boxRetention: "Off" });
+  const { sessionId } = await world.startSession({ prompt: "finish after the reset", tags: [] });
   const first = host.takeOffer();
   await host.claims(first);
   const reset = Date.now() + MINUTE;
   await planLimit(host, first, reset);
   await host.answersSnapshot(sessionId);
-  assert.equal((await host.next("BoxTeardown")).boxId, first.boxId);
   await host.dropsIdleBox(first);
   assert.equal((await world.session(sessionId)).state, "Stopped");
   assert.equal((await failure(world, first.turnId)).resendAt, new Date(reset).toISOString());
@@ -195,13 +194,12 @@ test("a resend that cannot read its release records the refusal and consumes the
   });
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", { oversubscribed: true });
-  const { sessionId } = await world.startSession({ prompt: "restore with a release", tags: [], boxRetention: "Off" });
+  const { sessionId } = await world.startSession({ prompt: "restore with a release", tags: [] });
   const first = host.takeOffer();
   await host.claims(first);
   const reset = Date.now() + MINUTE;
   await planLimit(host, first, reset);
   await host.answersSnapshot(sessionId);
-  assert.equal((await host.next("BoxTeardown")).boxId, first.boxId);
   await host.dropsIdleBox(first);
   assert.equal((await world.session(sessionId)).state, "Stopped");
   await world.releases.put("current.json", "{");
@@ -265,30 +263,8 @@ test("a queued follow-up runs after a plan-limit failure without scheduling a du
   assert.equal(host.holds("TurnOffer"), false);
 });
 
-test("a queued follow-up runs after retention Off tears the box down on an expired plan reset", async (t) => {
-  const world = await World.open({ limits: UNMETERED });
-  t.after(() => world.close());
-  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
-  const { sessionId } = await world.startSession({ prompt: "finish after the reset", tags: [], boxRetention: "Off" });
-  const first = host.takeOffer();
-  await host.claims(first);
-  const follow = await world.sendTurn(sessionId, "continue after the limit");
-  await planLimit(host, first, Date.now());
-  await host.answersSnapshot(sessionId);
-  assert.equal((await host.next("BoxTeardown")).boxId, first.boxId);
-  await host.dropsIdleBox(first);
-  const queued = await host.next("TurnOffer");
-  assert.equal(queued.sessionId, sessionId);
-  assert.equal(queued.turnId, follow.turnId);
-  assert.notEqual(queued.boxId, first.boxId);
-  assert.equal(queued.snapshots?.length, 1);
-  assert.equal(world.tenantSql().exec("SELECT 1 FROM turn_resends").toArray().length, 0);
-  assert.equal((await failure(world, first.turnId)).resendAt, undefined);
-});
-
 for (const [action, boxRetention] of [
   ["stop", "Auto"],
-  ["stop", "Off"],
   ["archive", "Auto"],
   ["delete", "Auto"],
   ["send", "Auto"],

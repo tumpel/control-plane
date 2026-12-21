@@ -31,8 +31,6 @@ test("a foreman whose idle box the host dropped gets the next crew event as a tu
   assert.equal(crewTurn.sessionId, crew.sessionId);
   await host.claims(crewTurn);
 
-  assert.equal(foremanTurn.idleSeconds, 15 * 60);
-  await world.passes(foremanTurn.idleSeconds * 1000);
   await host.dropsIdleBox(foremanTurn);
   assert.equal((await world.session(foreman.sessionId)).state, "Stopped");
 

@@ -15,7 +15,6 @@ test("a send to a stopping session waits Offered and runs once the session reads
   const { sessionId } = await world.startSession({
     prompt: "release the box after this turn",
     tags: [],
-    boxRetention: "Off",
   });
   const offer = host.takeOffer();
   await host.claims(offer);
@@ -26,6 +25,7 @@ test("a send to a stopping session waits Offered and runs once the session reads
     detail: "the harness was killed: out of memory",
     failedAt: new Date(Date.now()).toISOString(),
   });
+  await world.call("stopSession", { tenantId: TENANT_ID, sessionId, cancelledBy: null, now: Date.now() });
   const request = SnapshotRequestSchema.parse(await host.next("SnapshotRequest"));
   assert.equal((await world.session(sessionId)).state, "Stopping");
 
@@ -52,7 +52,6 @@ test("stopping a stopping session again with cancelTurn cancels the send that wa
   const { sessionId } = await world.startSession({
     prompt: "release the box after this turn",
     tags: [],
-    boxRetention: "Off",
   });
   const offer = host.takeOffer();
   await host.claims(offer);
@@ -63,6 +62,7 @@ test("stopping a stopping session again with cancelTurn cancels the send that wa
     detail: "the harness was killed: out of memory",
     failedAt: new Date(Date.now()).toISOString(),
   });
+  await world.call("stopSession", { tenantId: TENANT_ID, sessionId, cancelledBy: null, now: Date.now() });
   await host.next("SnapshotRequest");
   const resent = await world.sendTurn(sessionId, "resend the work");
 
@@ -88,7 +88,6 @@ test("a host that reconnects while a send waits for the stop is told to tear the
   const { sessionId } = await world.startSession({
     prompt: "release the box after this turn",
     tags: [],
-    boxRetention: "Off",
   });
   const offer = host.takeOffer();
   await host.claims(offer);
@@ -99,6 +98,7 @@ test("a host that reconnects while a send waits for the stop is told to tear the
     detail: "the harness was killed: out of memory",
     failedAt: new Date(Date.now()).toISOString(),
   });
+  await world.call("stopSession", { tenantId: TENANT_ID, sessionId, cancelledBy: null, now: Date.now() });
   const resent = await world.sendTurn(sessionId, "resend the work");
   await host.answersSnapshot(sessionId);
   const teardown = await host.next("BoxTeardown");
@@ -124,7 +124,6 @@ test("a send cancelled while the stop snapshot is live leaves the snapshot reply
   const { sessionId } = await world.startSession({
     prompt: "release the box after this turn",
     tags: [],
-    boxRetention: "Off",
   });
   const offer = host.takeOffer();
   await host.claims(offer);
@@ -135,6 +134,7 @@ test("a send cancelled while the stop snapshot is live leaves the snapshot reply
     detail: "the harness was killed: out of memory",
     failedAt: new Date(Date.now()).toISOString(),
   });
+  await world.call("stopSession", { tenantId: TENANT_ID, sessionId, cancelledBy: null, now: Date.now() });
   const resent = await world.sendTurn(sessionId, "resend the work");
   await world.call("cancelTurn", {
     tenantId: TENANT_ID,
