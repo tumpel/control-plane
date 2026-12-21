@@ -1689,7 +1689,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     });
     if (session === null) return;
     if (step === "Archive") {
-      await this.archiveSession(tenantId, sessionId, now);
+      await this.archiveSession(tenantId, sessionId, now, "Timer");
       return;
     }
     if (step === "Suspend") return this.stopBox(tenantId, session);
@@ -5164,7 +5164,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return { kind: "Stopping", session: this.presentSession(tenantId, sessionId) };
   }
 
-  protected async archiveSession(tenantId: string, sessionId: string, now: number): Promise<Archive> {
+  protected retireTargets(_sessionId: string): void {
+    return;
+  }
+
+  protected async archiveSession(
+    tenantId: string,
+    sessionId: string,
+    now: number,
+    by: "Request" | "Timer" = "Request",
+  ): Promise<Archive> {
     const session = this.sessionRow(sessionId);
     if (session === null) return this.dropQueuedStart(tenantId, sessionId, "Archived", now);
     if (!["Idle", "Suspended", "Stopped", "Failed", "Archived"].includes(session.state)) {
@@ -5179,8 +5188,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
         if (this.survivesArchive(turnId)) continue;
         this.cancelWaiting(sessionId, turnId, "Cancelled", detail, now);
       }
-      cancelResend(this.ctx.storage, sessionId);
-      cancelWakes(this.ctx.storage, sessionId);
+      if (by === "Request") {
+        cancelResend(this.ctx.storage, sessionId);
+        cancelWakes(this.ctx.storage, sessionId);
+        this.retireTargets(sessionId);
+      }
       if (discards) {
         durableDb(this.ctx.storage, tenantSchema)
           .insert(tenantSchema.pendingDiscards)

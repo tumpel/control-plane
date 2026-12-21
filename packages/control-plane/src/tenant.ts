@@ -950,9 +950,11 @@ export class Tenant extends TenantArbiters {
         this.sendRefused(caller, hosts, now),
       ),
     }),
-    stopSession: async ({ tenantId, sessionId, cancelledBy, now }) => ({
-      stopped: await this.stopSession(tenantId, sessionId, cancelledBy, now),
-    }),
+    stopSession: async ({ tenantId, sessionId, cancelledBy, now }) => {
+      const stopped = await this.stopSession(tenantId, sessionId, cancelledBy, now);
+      if (stopped.kind === "Stopping") this.retireStoppedTargets(stopped.session.sessionId);
+      return { stopped };
+    },
     steerTurn: async ({ tenantId, turnId, steer, now }) => ({
       sent: await this.steerTurn(tenantId, turnId, steer.prompt, now),
     }),

@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ConfigPlanSchema, ProblemSchema, SessionLifecycleTimersSchema } from "@tumpel/schemas";
+import { ConfigPlanSchema, ProblemSchema, SessionLifecycleTimersSchema, TriggerSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { TENANT_ID, World } from "./harness/world.ts";
+import { mcpPersona, startBox } from "./signal-fixtures.ts";
+import { statusTrigger } from "./trigger-fixtures.ts";
 
 const TIMERS = { idleSeconds: 60, suspendedSeconds: 120, stoppedSeconds: 180 };
 const EMPTY_CONFIG = { personas: [], secretSets: [], harnessPins: [], hosts: [] };
@@ -263,4 +265,44 @@ test("sessions that sat still before the lifecycle join it through the alarm, 10
   assert.deepEqual(notices(world, "old-000"), [
     { step: "Archive", dueAt: new Date(Date.now() + 300_000).toISOString() },
   ]);
+});
+
+test("a Stopped session keeps its targeted trigger when its last subscription ends and through a timed archive, and a person's archive retires it", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-1");
+  const personaId = await mcpPersona(world);
+  const crew = await startBox(world, host, personaId, "build the change", "Auto");
+  await host.finishes(crew.offer);
+  const subscription = await world.subscribe(crew.session, {
+    prompt: "own subscription",
+    goal: "the change is built",
+    events: ["TurnCompleted"],
+    crewTags: [],
+  });
+  const created = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/triggers",
+    JSON.stringify(statusTrigger("wake-crew", personaId, crew.session.sessionId)),
+  );
+  assert.equal(created.status, 200, await created.clone().text());
+  const { triggerId } = TriggerSchema.parse(await created.json());
+  const triggerStatus = async (): Promise<number> =>
+    (await world.fetch(world.owner, "GET", `/v1/triggers/${triggerId}`)).status;
+
+  await host.dropsIdleBox(crew.offer);
+  assert.equal((await world.session(crew.session.sessionId)).state, "Stopped");
+  const completed = await world.fetch(world.owner, "POST", `/v1/subscriptions/${subscription.subscriptionId}/complete`);
+  assert.equal(completed.status, 200, await completed.clone().text());
+  assert.equal(await triggerStatus(), 200);
+
+  await world.passes(300_000);
+  await world.alarmStep();
+  assert.equal((await world.session(crew.session.sessionId)).state, "Archived");
+  assert.equal(await triggerStatus(), 200);
+
+  const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${crew.session.sessionId}/archive`);
+  assert.equal(archived.status, 200, await archived.clone().text());
+  assert.equal(await triggerStatus(), 404);
 });

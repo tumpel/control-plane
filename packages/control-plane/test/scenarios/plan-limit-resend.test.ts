@@ -197,6 +197,32 @@ test("a resend restores the session after the host drops its box", async (t) => 
   assert.equal((await world.turn(resent.turnId)).createdAt, reset);
 });
 
+test("a timed archive keeps the plan-limit resend, which wakes the archived session at a reset past the archive deadline", async (t) => {
+  const world = await World.open({ limits: UNMETERED });
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
+  const { sessionId } = await world.startSession({ prompt: "finish after the reset", tags: [] });
+  const first = host.takeOffer();
+  await host.claims(first);
+  const reset = Date.now() + 400_000;
+  await planLimit(host, first, reset);
+  await host.answersSnapshot(sessionId);
+  await host.dropsIdleBox(first);
+  assert.equal((await world.session(sessionId)).state, "Stopped");
+
+  await world.passes(300_000);
+  assert.ok(await world.alarmStep());
+  assert.equal((await world.session(sessionId)).state, "Archived");
+  assert.equal((await failure(world, first.turnId)).resendAt, new Date(reset).toISOString());
+
+  await world.passes(reset - Date.now());
+  assert.ok(await world.alarmStep());
+  const resent = await host.next("TurnOffer");
+  assert.equal(resent.sessionId, sessionId);
+  assert.equal(resent.prompt, first.prompt);
+  assert.equal(resent.snapshots?.length, 0);
+});
+
 test("a resend that cannot read its release records the refusal and consumes the row", async (t) => {
   const world = await World.open({
     limits: UNMETERED,
@@ -285,7 +311,6 @@ for (const [action, boxRetention] of [
   test(`${action} cancels the pending plan-limit resend with box retention ${boxRetention}`, async (t) => {
     const world = await World.open({ limits: UNMETERED });
     t.after(() => world.close());
-    await holdTimers(world);
     await holdTimers(world);
     const host = await world.online(world.owner, "host-1", { oversubscribed: true });
     host.quiet();
