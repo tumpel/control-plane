@@ -175,7 +175,7 @@ test("a folded head re-offered after NotClaimed and a handover carries the ident
   assert.equal([...requeued.prompt.matchAll(/"event":"TurnCompleted"/g)].length, 1);
 });
 
-test("archive keeps a requeued person turn carrying a folded delivery, and room runs the original event once", async (t) => {
+test("a person's archive ends the subscription but keeps a requeued person turn carrying a folded delivery, and room runs it once", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -218,7 +218,7 @@ test("archive keeps a requeued person turn carrying a folded delivery, and room 
   assert.equal(archived.status, 200, await archived.clone().text());
   assert.equal((await world.session(foreman.session.sessionId)).state, "Archived");
   assert.equal((await world.turn(person.turnId)).state, "Offered");
-  assert.equal((await world.subscription(subscription.subscriptionId)).state, "Active");
+  assert.equal((await world.subscription(subscription.subscriptionId)).state, "Ended");
 
   await other.reports({ memoryHeldMib: 0 });
   const restored = other.takeOffer();

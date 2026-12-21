@@ -394,7 +394,12 @@ export const placeSession = (
     .sort((a, b) => busyness(a) - busyness(b) || boxSlots(b.usage) - boxSlots(a.usage));
   if (best !== undefined)
     return { kind: "Placed", host: best.host, evict: [], box: sizeOn(best.usage.channelProtocol) };
-  for (const hostId of new Set([...held, ...retained].map((each) => each.hostId))) {
+  const order = [
+    ...held.filter((each) => each.stopping),
+    ...held.filter((each) => each.evictable).sort(byTurnEnd),
+    ...[...retained].sort(byTurnEnd),
+  ];
+  for (const hostId of new Set(order.map((each) => each.hostId))) {
     const short = assessed.find((each) => each.host.hostId === hostId);
     if (short?.kind !== "Unplaceable" || (short.reason !== "MemoryFull" && short.reason !== "NoDisk")) continue;
     const box = sizeOn(short.usage.channelProtocol);

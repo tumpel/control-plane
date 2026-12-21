@@ -211,7 +211,7 @@ test("a subscription wakes a Suspended session on the host holding its retained 
   assert.ok((await world.subscription(subscription.subscriptionId)).cursorEventId > subscription.cursorEventId);
 });
 
-test("SessionArchived reaches a crew listener while the source session's subscription stays Active", async (t) => {
+test("SessionArchived reaches a crew listener while the person's archive ends the source session's own subscription", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -236,7 +236,7 @@ test("SessionArchived reaches a crew listener while the source session's subscri
   const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${source.session.sessionId}/archive`);
 
   assert.equal(archived.status, 200, await archived.clone().text());
-  assert.equal((await world.subscription(sourceSubscription.subscriptionId)).state, "Active");
+  assert.equal((await world.subscription(sourceSubscription.subscriptionId)).state, "Ended");
   assert.equal(host.holds("TurnOffer"), true);
   const delivery = host.takeOffer();
   assert.equal(delivery.sessionId, listener.session.sessionId);

@@ -197,7 +197,7 @@ test("a cancelling stop of a held delivery queues no replacement, and the next c
   assert.match(delivery.prompt, new RegExp(`"sessionId":"${second.session.sessionId}"`));
 });
 
-test("archiving a subscriber keeps its held delivery and offers the original event once room frees", async (t) => {
+test("a person's archive of a subscriber fails its held delivery and ends its subscription, so freed room offers nothing", async (t) => {
   const { world, host, foreman, subscription, crew, turnsOf } = await subscriberOnFullHost(t);
   await host.finishes(crew.offer);
   const [, held] = turnsOf(foreman.session.sessionId);
@@ -207,23 +207,15 @@ test("archiving a subscriber keeps its held delivery and offers the original eve
   assert.equal((await world.session(foreman.session.sessionId)).state, "Archived");
   assert.deepEqual(
     turnsOf(foreman.session.sessionId).map((turn) => turn.state),
-    ["Completed", "Offered"],
+    ["Completed", "Failed"],
   );
-  assert.equal((await world.subscription(subscription.subscriptionId)).state, "Active");
-  assert.equal((await world.subscription(subscription.subscriptionId)).deliveryFailuresInARow, 0);
+  assert.equal((await world.subscription(subscription.subscriptionId)).state, "Ended");
 
   host.report({ memoryHeldMib: 0 });
   await world.settle();
-  const delivery = host.takeOffer();
-  assert.equal(delivery.turnId, held?.turn_id);
-  assert.equal(delivery.sessionId, foreman.session.sessionId);
-  assert.match(delivery.prompt, new RegExp(`"sessionId":"${crew.session.sessionId}"`));
-  await host.claims(delivery);
-  await host.finishes(delivery);
-  assert.equal((await world.turn(delivery.turnId)).state, "Completed");
-  assert.ok((await world.subscription(subscription.subscriptionId)).cursorEventId > subscription.cursorEventId);
   await host.beats();
   assert.equal(host.holds("TurnOffer"), false);
+  assert.equal((await world.session(foreman.session.sessionId)).state, "Archived");
 });
 
 test("a delivery held while its only host is stale is offered once when the host heartbeats again on the same socket", async (t) => {
