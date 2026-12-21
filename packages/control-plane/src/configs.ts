@@ -10,6 +10,8 @@ import {
   PersonaFileLimit,
   type SecretSetSchema,
   type SecretValueSchema,
+  type SessionLifecycleTimersSchema,
+  type SessionLifecycleTimersUpdateSchema,
   type TenantConfigPlanRequestSchema,
   type TriggerSchema,
 } from "@tumpel/schemas";
@@ -20,7 +22,6 @@ import type { StoredPersona } from "./persona-files.ts";
 import { legacySetsDetail } from "./secret-members.ts";
 import { MAX_CONFIG_CHANGES, type TenantInput } from "./tenant-api.ts";
 import { scheduleIssue } from "./tenant-schedules.ts";
-import type { SessionLifecycleTimers, SessionLifecycleTimersUpdate } from "./tenant-sessions.ts";
 import { conditionRows } from "./trigger-match.ts";
 
 export type PlanRequest = z.infer<typeof TenantConfigPlanRequestSchema>;
@@ -43,6 +44,8 @@ export type SecretMember = z.infer<typeof SecretValueSchema>;
 export type Member = SecretKey | SecretMember;
 type Pin = z.infer<typeof EffectiveHarnessVersionSchema>;
 type SessionSummary = z.infer<typeof SessionSummarySchema>;
+type SessionLifecycleTimers = z.infer<typeof SessionLifecycleTimersSchema>;
+type SessionLifecycleTimersUpdate = z.infer<typeof SessionLifecycleTimersUpdateSchema>;
 export type ConfigWrite = TenantInput<"applyConfig">["writes"][number];
 
 export const configSetNames = (persona: ConfigPersona): string[] =>

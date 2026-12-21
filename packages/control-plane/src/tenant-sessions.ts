@@ -757,8 +757,8 @@ type TurnHandoff = Handoff & { type: "TurnHandoff" };
 type StaleHosts = ReadonlyMap<string, number>;
 const NONE_STALE: StaleHosts = new Map();
 const UNKNOWN_SESSION_STATES: readonly string[] = ["Starting", "Running", "Idle", "Stopping"];
-export type SessionLifecycleTimers = z.infer<typeof SessionLifecycleTimersSchema>;
-export type SessionLifecycleTimersUpdate = z.infer<typeof SessionLifecycleTimersUpdateSchema>;
+type SessionLifecycleTimers = z.infer<typeof SessionLifecycleTimersSchema>;
+type SessionLifecycleTimersUpdate = z.infer<typeof SessionLifecycleTimersUpdateSchema>;
 type SessionLifecycleStep = z.infer<typeof SessionLifecycleStepSchema>;
 type TimedState = "Idle" | "Suspended" | "Stopped";
 

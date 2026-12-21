@@ -193,7 +193,7 @@ test("a crew session walks Idle to Archived on its own timers, and its crew hear
   assert.match(delivery.prompt, new RegExp(`"sessionId":"${crew.sessionId}"`));
 
   await world.sendTurn(crew.sessionId, "wake from the archive");
-  const woken = host.takeOffer();
+  const woken = await host.next("TurnOffer");
   assert.equal(woken.sessionId, crew.sessionId);
   assert.notEqual(woken.boxId, work.boxId);
   assert.equal(woken.snapshots.length, 0);
