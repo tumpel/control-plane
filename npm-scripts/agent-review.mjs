@@ -45,7 +45,15 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     );
   const sha = gh(`repos/${repository}/pulls/${pull}`).head.sha;
   const reviews = gh("--paginate", "--slurp", `repos/${repository}/pulls/${pull}/reviews`).flat();
-  if (docsOnly(gh("--paginate", "--slurp", `repos/${repository}/pulls/${pull}/files`).flat())) {
+  const files = execFileSync(
+    "gh",
+    ["api", "--paginate", "--jq", ".[] | {filename, previous_filename}", `repos/${repository}/pulls/${pull}/files`],
+    { encoding: "utf8" },
+  )
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+  if (docsOnly(files)) {
     const approval = humanApproval(reviews, sha);
     if (approval) {
       mark(sha, "success", `Docs approved by ${approval.user.login}`, "-f", `target_url=${approval.html_url}`);
