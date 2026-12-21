@@ -241,8 +241,9 @@ interface HostUsageListing {
   where: SQL | undefined;
   orderBy: SQL[];
   limit: number;
-  now: number;
 }
+
+const HOST_USAGE_ORDER = { Created: "createdAt", Updated: "heardAt" } as const;
 export type Snapshot = z.infer<typeof SnapshotSchema>;
 export type CredentialHandover = z.infer<typeof CredentialHandoverSchema>;
 export type SessionStart = z.infer<typeof SessionStartSchema>;
@@ -3727,6 +3728,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return this.hostUsageWithout(tenantId, null, null);
   }
 
+  protected readHostUsage(tenantId: string, hostIds: readonly string[]): ReportedHostUsage[] {
+    const { hostReports } = tenantSchema;
+    const now = Date.now();
+    return this.hostUsageRows(null, null, {
+      where: inJsonList(hostReports.hostId, hostIds),
+      orderBy: [asc(hostReports.createdAt), asc(hostReports.hostId)],
+      limit: -1,
+    }).map((row) => this.toHostUsage(tenantId, row, now));
+  }
+
   protected pageHostUsage({
     tenantId,
     search,
@@ -3735,26 +3746,20 @@ export abstract class TenantSessions extends DurableObject<Env> {
     after,
   }: TenantInput<"listHostUsage">): TenantResult<"listHostUsage"> {
     const { hostReports } = tenantSchema;
-    const field = orderedBy(order, TIMESTAMP_ORDER);
-    const now = Date.now();
-    const absentBefore = now - presenceGraceMs(settingsOf(this.env)) - 1;
-    const key =
-      field === "createdAt"
-        ? hostReports.createdAt
-        : query`case when ${hostReports.present} = 1 then ${now} else min(${hostReports.heardAt}, ${absentBefore}) end`;
-    const page = keyset(order, key, hostReports.hostId, after);
-    const rows = this.hostUsageWithout(tenantId, null, null, {
+    const key = orderedBy(order, HOST_USAGE_ORDER);
+    const page = keyset(order, hostReports[key], hostReports.hostId, after);
+    const rows = this.hostUsageRows(null, null, {
       where: and(searched(search, hostReports.hostId), page.where),
       orderBy: page.orderBy,
       limit: limit + 1,
-      now,
     });
+    const now = Date.now();
     const { items, nextCursor } = pageOf(
       rows,
       limit,
       order,
-      (row) => ({ id: row.hostId, key: row[field] }),
-      (row) => row,
+      (row) => ({ id: row.hostId, key: row[key] }),
+      (row) => this.toHostUsage(tenantId, row, now),
     );
     return { usage: items, nextCursor };
   }
@@ -3764,14 +3769,40 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return heard !== undefined && pressureOn(heard) !== null;
   }
 
-  private hostUsageWithout(
+  private hostUsageWithout(tenantId: string, sessionId: string | null, hostId: string | null): ReportedHostUsage[] {
+    const now = Date.now();
+    return this.hostUsageRows(sessionId, hostId, null).map((row) => this.toHostUsage(tenantId, row, now));
+  }
+
+  private toHostUsage(
     tenantId: string,
-    sessionId: string | null,
-    hostId: string | null,
-    listing: HostUsageListing | null = null,
-  ): ReportedHostUsage[] {
-    const now = listing?.now ?? Date.now();
+    row: ReturnType<TenantSessions["hostUsageRows"]>[number],
+    now: number,
+  ): ReportedHostUsage {
     const absentBefore = now - presenceGraceMs(settingsOf(this.env)) - 1;
+    return {
+      hostId: row.hostId,
+      tenantId,
+      boxCapacity: row.boxCapacity,
+      boxesRunning: row.boxesRunning,
+      boxesWarm: row.boxesWarm,
+      loadAverage: row.loadAverage,
+      memoryAvailableMib: row.memoryAvailableMib,
+      diskBudgetMib: row.diskBudgetMib,
+      diskHeldMib: Math.max(row.diskHeldMib, row.boxesDiskMib) + row.suspendedDiskMib,
+      diskAllowanceHeldMib: row.boxesDiskAllowanceMib,
+      memoryBudgetMib: row.memoryBudgetMib,
+      memoryHeldMib: Math.max(row.memoryHeldMib, row.boxesMemoryMib),
+      diskFree: storedDiskFree(row),
+      reportedHealth: row.reportedHealth,
+      channelProtocol: row.channelProtocol,
+      createdAt: row.createdAt,
+      present: row.present === 1,
+      updatedAt: row.present === 1 ? now : Math.min(row.heardAt, absentBefore),
+    };
+  }
+
+  private hostUsageRows(sessionId: string | null, hostId: string | null, listing: HostUsageListing | null) {
     const { claudeSetups, claudeSetupWaits, hostDiskFree, hostReports } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const boxes = db
@@ -3848,27 +3879,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .where(and(hostId === null ? undefined : eq(hostReports.hostId, hostId), listing?.where))
       .orderBy(...(listing?.orderBy ?? [asc(hostReports.createdAt), asc(hostReports.hostId)]))
       .limit(listing?.limit ?? -1)
-      .all()
-      .map((row) => ({
-        hostId: row.hostId,
-        tenantId,
-        boxCapacity: row.boxCapacity,
-        boxesRunning: row.boxesRunning,
-        boxesWarm: row.boxesWarm,
-        loadAverage: row.loadAverage,
-        memoryAvailableMib: row.memoryAvailableMib,
-        diskBudgetMib: row.diskBudgetMib,
-        diskHeldMib: Math.max(row.diskHeldMib, row.boxesDiskMib) + row.suspendedDiskMib,
-        diskAllowanceHeldMib: row.boxesDiskAllowanceMib,
-        memoryBudgetMib: row.memoryBudgetMib,
-        memoryHeldMib: Math.max(row.memoryHeldMib, row.boxesMemoryMib),
-        diskFree: storedDiskFree(row),
-        reportedHealth: row.reportedHealth,
-        channelProtocol: row.channelProtocol,
-        createdAt: row.createdAt,
-        present: row.present === 1,
-        updatedAt: row.present === 1 ? now : Math.min(row.heardAt, absentBefore),
-      }));
+      .all();
   }
 
   private unsnapshottedTurns(sessionId: string): string[] {
@@ -4675,20 +4686,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     });
   }
 
-  private steerRows(turnId: string): Steer[] {
+  private steerProjection(turnId: string): (row: typeof tenantSchema.steers.$inferSelect) => Steer {
     const turn = this.turnRow(turnId);
     const ended = turn !== null && turn.state !== "Running" && turn.state !== "Offered";
-    const { steers } = tenantSchema;
-    return durableDb(this.ctx.storage, tenantSchema)
-      .select()
-      .from(steers)
-      .where(eq(steers.turnId, turnId))
-      .orderBy(asc(steers.createdAt), asc(steers.steerId))
-      .all()
-      .map(({ steerId, prompt, createdAt, delivered }) => {
-        const state: SteerState = delivered === 1 ? "Delivered" : ended ? "TurnEnded" : "Pending";
-        return { steerId, turnId, prompt, state, createdAt };
-      });
+    return ({ steerId, prompt, createdAt, delivered }) => {
+      const state: SteerState = delivered === 1 ? "Delivered" : ended ? "TurnEnded" : "Pending";
+      return { steerId, turnId, prompt, state, createdAt };
+    };
   }
 
   protected async steerTurn(tenantId: string, turnId: string, prompt: string, now: number): Promise<SteerSent> {
@@ -4728,6 +4732,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (this.getTurn(tenantId, turnId) === null) return { steers: null, nextCursor: null };
     const turn = this.turnRow(turnId);
     const ended = turn !== null && turn.state !== "Running" && turn.state !== "Offered";
+    const steerOf = this.steerProjection(turnId);
     const { steers } = tenantSchema;
     const inState =
       state === undefined
@@ -4746,31 +4751,25 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .orderBy(...page.orderBy)
       .limit(limit + 1)
       .all();
-    const { items, nextCursor } = pageOf(
-      rows,
-      limit,
-      order,
-      (row) => ({ id: row.steerId, key: row[field] }),
-      ({ steerId, prompt, createdAt, delivered }): Steer => ({
-        steerId,
-        turnId,
-        prompt,
-        state: delivered === 1 ? "Delivered" : ended ? "TurnEnded" : "Pending",
-        createdAt,
-      }),
-    );
+    const { items, nextCursor } = pageOf(rows, limit, order, (row) => ({ id: row.steerId, key: row[field] }), steerOf);
     return { steers: items, nextCursor };
   }
 
   protected takeSteers(turnId: string): SteersTaken {
     return this.ctx.storage.transactionSync(() => {
       if (this.turnRow(turnId)?.state !== "Running") return { kind: "Closed" };
-      const pending = this.steerRows(turnId).filter((steer) => steer.state === "Pending");
+      const { steers } = tenantSchema;
+      const db = durableDb(this.ctx.storage, tenantSchema);
+      const pending = db
+        .select()
+        .from(steers)
+        .where(and(eq(steers.turnId, turnId), eq(steers.delivered, 0)))
+        .orderBy(asc(steers.createdAt), asc(steers.steerId))
+        .all()
+        .map(this.steerProjection(turnId));
       if (pending.length === 0) return { kind: "Taken", prompts: [] };
 
-      const { steers } = tenantSchema;
-      durableDb(this.ctx.storage, tenantSchema)
-        .update(steers)
+      db.update(steers)
         .set({ delivered: 1 })
         .where(
           inJsonList(

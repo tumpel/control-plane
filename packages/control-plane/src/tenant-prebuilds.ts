@@ -33,7 +33,7 @@ export interface PrebuildCommit {
   logUrl: string;
 }
 
-const { prebuildFailures, prebuildLayers, prebuildSessions, prebuilds, sessions } = tenantSchema;
+const { prebuildFailures, prebuildLayers, prebuildSessions, prebuildStarters, prebuilds } = tenantSchema;
 
 type PrebuildRow = {
   prebuild: typeof prebuilds.$inferSelect;
@@ -84,13 +84,12 @@ const selectPrebuilds = (db: DurableDb<typeof tenantSchema>) =>
         finishedAt: prebuildLayers.finishedAt,
       },
       failure: { phase: prebuildFailures.phase, finishedAt: prebuildFailures.finishedAt },
-      principalId: sessions.principalId,
+      principalId: prebuildStarters.principalId,
     })
     .from(prebuilds)
     .leftJoin(prebuildLayers, eq(prebuildLayers.prebuildId, prebuilds.prebuildId))
     .leftJoin(prebuildFailures, eq(prebuildFailures.prebuildId, prebuilds.prebuildId))
-    .innerJoin(prebuildSessions, eq(prebuildSessions.prebuildId, prebuilds.prebuildId))
-    .innerJoin(sessions, eq(sessions.sessionId, prebuildSessions.sessionId));
+    .innerJoin(prebuildStarters, eq(prebuildStarters.prebuildId, prebuilds.prebuildId));
 
 const newer = alias(prebuilds, "newer");
 
@@ -244,9 +243,10 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
         "Dispatched",
         now,
       );
-      durableDb(this.ctx.storage, tenantSchema)
-        .insert(prebuildSessions)
-        .values({ prebuildId: commit.prebuildId, sessionId, createdAt: now })
+      const db = durableDb(this.ctx.storage, tenantSchema);
+      db.insert(prebuildSessions).values({ prebuildId: commit.prebuildId, sessionId, createdAt: now }).run();
+      db.insert(prebuildStarters)
+        .values({ prebuildId: commit.prebuildId, principalId: input.principalId, createdAt: now })
         .run();
     });
     if (begun.kind === "TagsOverLimit") {

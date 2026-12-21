@@ -1086,6 +1086,7 @@ export class Tenant extends TenantArbiters {
     },
     runningTurnsByHost: () => ({ running: this.runningTurnsByHost() }),
     listHostUsage: (input) => this.pageHostUsage(input),
+    readHostUsage: ({ tenantId, hostIds }) => ({ usage: this.readHostUsage(tenantId, hostIds) }),
     readUsage: () => ({ usage: this.usageMeter().usage(Date.now()) }),
     readLimits: () => ({ limits: this.limits }),
     setLimits: async (input) => ({ limits: await this.setLimits(input) }),
@@ -1235,7 +1236,13 @@ export class Tenant extends TenantArbiters {
   }: TenantInput<"listPersonas">): TenantResult<"listPersonas"> {
     const { personas, personaSecretSets } = tenantSchema;
     const field = orderedBy(order, PERSONA_ORDER);
-    const page = keyset(order, personas[field], personas.personaId, after);
+    const byHarness = field === "harness";
+    const page = keyset(
+      order,
+      byHarness ? [personas.harness, personas.name] : personas[field],
+      personas.personaId,
+      after,
+    );
     const inSet =
       secretSetId === undefined
         ? undefined
@@ -1267,7 +1274,7 @@ export class Tenant extends TenantArbiters {
       rows,
       limit,
       order,
-      (row) => ({ id: row.personaId, key: row[field] }),
+      (row) => ({ id: row.personaId, key: byHarness ? [row.harness, row.name] : row[field] }),
       (row) => this.persona(row),
     );
     return { personas: items, nextCursor };

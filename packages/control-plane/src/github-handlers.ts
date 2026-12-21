@@ -114,7 +114,16 @@ import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
 import { ownerRequired } from "./members";
 import { htmlPage } from "./pages";
-import { listedPage, listQuery, orderedBy, pagedQuery, textMatches } from "./paging.ts";
+import {
+  cursorOf,
+  cursorPosition,
+  listedPage,
+  listQuery,
+  orderedBy,
+  PAGE_LIMIT,
+  pagedQuery,
+  textMatches,
+} from "./paging.ts";
 import { tenantApi } from "./tenant-api.ts";
 import { fireTriggers } from "./triggers.ts";
 
@@ -338,7 +347,7 @@ const repositoriesOf = async (
 const handleRepositories = async (caller: Caller, url: URL, env: Env): Promise<Response> => {
   const query = listQuery(
     url,
-    pagedQuery(GitHubRepositoryListQuerySchema, "NameAscending"),
+    pagedQuery(GitHubRepositoryListQuerySchema, "NameAscending", () => 2),
     "githubConnection.listRepositories",
     { flags: ["private"] },
   );
@@ -361,10 +370,25 @@ const handleRepositories = async (caller: Caller, url: URL, env: Env): Promise<R
     );
   const page = listedPage(repositories, query.value, "NameAscending", (repository) => ({
     id: `${repository.owner}/${repository.name}`,
-    key: repository.name,
+    key: [repository.owner, repository.name],
   }));
   return json(GitHubRepositoryPageSchema.parse(page));
 };
+
+const issuePageOf = (after: string, order: string): number | null => {
+  const position = cursorPosition(after, order);
+  return position !== null && position.id === "page" && Number.isSafeInteger(position.key) && Number(position.key) > 1
+    ? Number(position.key)
+    : null;
+};
+
+const badIssueCursor = (): Response =>
+  problem(400, {
+    code: "InvalidRequest",
+    title: "Invalid list query",
+    detail: "githubConnection.listIssues refused the query: after: Use the next cursor from a page in the same order",
+    fix: "Pass the previous page's nextCursor as after",
+  });
 
 const handleIssues = async (caller: Caller, url: URL, env: Env, owner: string, name: string): Promise<Response> => {
   const query = listQuery(
@@ -400,21 +424,25 @@ const handleIssues = async (caller: Caller, url: URL, env: Env, owner: string, n
         });
   if (minted.kind === "NoToken") return notConnected();
   if (minted.kind !== "Minted") return unreadable(minted.detail);
-  const read = await listOpenIssues(fetcher, env.GITHUB_API_ORIGIN, minted.token, target);
+  const { search, label = [], order = "UpdatedDescending", limit = PAGE_LIMIT, after } = query.value;
+  const page = after === undefined ? 1 : issuePageOf(after, order);
+  if (page === null) return badIssueCursor();
+  const read = await listOpenIssues(fetcher, env.GITHUB_API_ORIGIN, minted.token, target, {
+    sort: order.startsWith("Number") ? "created" : "updated",
+    direction: order.endsWith("Ascending") ? "asc" : "desc",
+    labels: label,
+    perPage: limit,
+    page,
+  });
   if (!read.ok) return unreadable(read.detail);
-  const { search, label = [] } = query.value;
-  const issues = read.value
-    .map((issue) => GitHubIssueSchema.parse(issue))
-    .filter(
-      (issue) =>
-        label.every((wanted) => issue.labels.includes(wanted)) &&
-        textMatches(search, issue.title, String(issue.issueNumber)),
-    );
-  const page = listedPage(issues, query.value, "UpdatedDescending", (issue, order) => ({
-    id: String(issue.issueNumber),
-    key: order.startsWith("Number") ? issue.issueNumber : Date.parse(issue.updatedAt),
-  }));
-  return json(GitHubIssuePageSchema.parse(page));
+  return json(
+    GitHubIssuePageSchema.parse({
+      items: read.value.issues
+        .map((issue) => GitHubIssueSchema.parse(issue))
+        .filter((issue) => textMatches(search, issue.title, String(issue.issueNumber))),
+      nextCursor: read.value.more ? cursorOf(order, { id: "page", key: page + 1 }) : null,
+    }),
+  );
 };
 
 export const handleGitHubConnection = async (

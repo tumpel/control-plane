@@ -1,6 +1,6 @@
 import { asc, type Column, desc, or, type SQL, sql } from "drizzle-orm";
 import type { z } from "zod";
-import { issues, type Parsed, problem } from "./http.ts";
+import { issues, type Parsed, problem, queryOf } from "./http.ts";
 
 export interface PageQuery {
   search?: string | undefined;
@@ -14,9 +14,11 @@ export interface Page<Item> {
   nextCursor: string | null;
 }
 
+export type Key = string | number;
+
 export interface Position {
   id: string;
-  key: string | number;
+  key: Key | readonly Key[];
 }
 
 export const PAGE_LIMIT = 100;
@@ -27,21 +29,49 @@ const isTextOrder = (order: string): boolean => TEXT_ORDER.test(order);
 
 const isDescending = (order: string): boolean => order.endsWith("Descending");
 
-export const cursorOf = (order: string, { id, key }: Position): string => `${order}:${encodeURIComponent(id)}:${key}`;
+const keysOf = (key: Key | readonly Key[]): readonly Key[] =>
+  typeof key === "string" || typeof key === "number" ? [key] : key;
+
+const isKey = (part: Key | null): part is Key => part !== null;
+
+const hexOf = (bytes: Uint8Array): string => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+
+const encodePart = (part: Key): string =>
+  typeof part === "number" ? `n${part}` : `s${hexOf(new TextEncoder().encode(part))}`;
+
+const decodePart = (part: string): Key | null => {
+  if (/^n-?\d{1,16}$/.test(part)) return Number(part.slice(1));
+  if (!/^s(?:[0-9a-f]{2})*$/.test(part)) return null;
+  const bytes = Uint8Array.from(part.slice(1).match(/../g) ?? [], (pair) => Number.parseInt(pair, 16));
+  const text = new TextDecoder().decode(bytes);
+  return hexOf(new TextEncoder().encode(text)) === part.slice(1) ? text : null;
+};
+
+export const cursorOf = (order: string, { id, key }: Position): string =>
+  [order, ...[id, ...keysOf(key)].map(encodePart)].join(":");
 
 export const cursorPosition = (after: string, order: string): Position | null => {
-  const [, cursorOrder, id, key] = /^([^:]+):((?:[^:%]|%[0-9A-F]{2})+):(.+)$/s.exec(after) ?? [];
-  if (cursorOrder !== order || id === undefined || key === undefined) return null;
-  if (isTextOrder(order)) return { id: decodeURIComponent(id), key };
-  return /^-?\d{1,16}$/.test(key) ? { id: decodeURIComponent(id), key: Number(key) } : null;
+  const [cursorOrder, ...parts] = after.split(":");
+  if (cursorOrder !== order || parts.length < 2) return null;
+  const [id, ...decoded] = parts.map(decodePart);
+  const key = decoded.filter(isKey);
+  if (typeof id !== "string" || key.length !== decoded.length) return null;
+  const [only] = key;
+  return { id, key: key.length === 1 && only !== undefined ? only : key };
 };
 
 const CURSOR_ISSUE = { path: ["after"], message: "Use the next cursor from a page in the same order" };
 
-export const pagedQuery = <Shape extends z.ZodRawShape>(schema: z.ZodObject<Shape>, defaultOrder: string) =>
+export const pagedQuery = <Shape extends z.ZodRawShape>(
+  schema: z.ZodObject<Shape>,
+  defaultOrder: string,
+  keyCount: (order: string) => number = () => 1,
+) =>
   schema.strict().refine((query: PageQuery) => {
     const { after, order = defaultOrder } = query;
-    return after === undefined || cursorPosition(after, order) !== null;
+    if (after === undefined) return true;
+    const position = cursorPosition(after, order);
+    return position !== null && keysOf(position.key).length === keyCount(order);
   }, CURSOR_ISSUE);
 
 export interface QueryShape {
@@ -55,15 +85,7 @@ export const listQuery = <Output>(
   operation: string,
   { flags = [], lists = [] }: QueryShape = {},
 ): Parsed<Output> => {
-  const raw: Record<string, unknown> = {};
-  for (const name of new Set(url.searchParams.keys())) {
-    const value = url.searchParams.get(name) ?? "";
-    if (lists.includes(name)) raw[name] = url.searchParams.getAll(name);
-    else if (name === "limit" && /^\d+$/.test(value)) raw[name] = Number(value);
-    else if (flags.includes(name) && (value === "true" || value === "false")) raw[name] = value === "true";
-    else raw[name] = value;
-  }
-  const parsed = schema.safeParse(raw);
+  const parsed = schema.safeParse(queryOf(url, ["limit"], flags, lists));
   if (parsed.success) return { ok: true, value: parsed.data };
   return {
     ok: false,
@@ -81,17 +103,32 @@ export interface Keyset {
   orderBy: SQL[];
 }
 
-export const keyset = (order: string, key: Column | SQL, id: Column | SQL, after: string | undefined): Keyset => {
-  const sortKey = isTextOrder(order) ? sql`${key} COLLATE NOCASE` : sql`${key}`;
+export const keyset = (
+  order: string,
+  key: Column | SQL | readonly (Column | SQL)[],
+  id: Column | SQL,
+  after: string | undefined,
+): Keyset => {
+  const sortKeys = (Array.isArray(key) ? key : [key]).map((each: Column | SQL) =>
+    isTextOrder(order) ? sql`${each} COLLATE NOCASE` : sql`${each}`,
+  );
   const sort = isDescending(order) ? desc : asc;
   const position = after === undefined ? null : cursorPosition(after, order);
-  const where =
+  const columns = sql.join([...sortKeys, sql`${id}`], sql`, `);
+  const values =
     position === null
+      ? null
+      : sql.join(
+          [...keysOf(position.key), position.id].map((value) => sql`${value}`),
+          sql`, `,
+        );
+  const where =
+    values === null
       ? undefined
       : isDescending(order)
-        ? sql`(${sortKey}, ${id}) < (${position.key}, ${position.id})`
-        : sql`(${sortKey}, ${id}) > (${position.key}, ${position.id})`;
-  return { where, orderBy: [sort(sortKey), sort(id)] };
+        ? sql`(${columns}) < (${values})`
+        : sql`(${columns}) > (${values})`;
+  return { where, orderBy: [...sortKeys.map((each) => sort(each)), sort(id)] };
 };
 
 export const searched = (search: string | undefined, ...fields: (Column | SQL)[]): SQL | undefined =>
@@ -124,8 +161,15 @@ const compareKeys = (left: string | number, right: string | number): number => {
   return a < b ? -1 : a > b ? 1 : 0;
 };
 
-const comparePositions = (left: Position, right: Position): number =>
-  compareKeys(left.key, right.key) || compareKeys(left.id, right.id);
+const comparePositions = (left: Position, right: Position): number => {
+  const leftKeys = [...keysOf(left.key), left.id];
+  const rightKeys = [...keysOf(right.key), right.id];
+  for (const [at, part] of leftKeys.entries()) {
+    const compared = compareKeys(part, rightKeys[at] ?? "");
+    if (compared !== 0) return compared;
+  }
+  return 0;
+};
 
 export const pageItems = <Item>(
   items: readonly Item[],

@@ -61,12 +61,12 @@ test("a prebuild that stores its layer and one whose upload fails write main's t
     assert.equal(failure.phase, "Upload");
 
     assert.deepEqual(written, {
-      "dispatch the first prebuild": 32,
+      "dispatch the first prebuild": 34,
       "claim the first build turn": 12,
       "complete the first build turn": 4,
       "store the first layer": 22,
       "read the stored prebuild": 0,
-      "dispatch the second prebuild": 32,
+      "dispatch the second prebuild": 34,
       "claim the second build turn": 12,
       "complete the second build turn": 4,
       "fail the second layer upload": 31,

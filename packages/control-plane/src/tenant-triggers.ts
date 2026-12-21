@@ -16,6 +16,7 @@ import { boundedTo } from "./bounded-detail.ts";
 import type { ConfigTrigger } from "./configs.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
+import { inJsonList } from "./db/values.ts";
 import type { HarnessCatalogEntry } from "./harness-catalog.ts";
 import type { Outcome } from "./hosts.ts";
 import type { Refused } from "./http.ts";
@@ -138,7 +139,7 @@ const triggersOf = (db: DurableDb<typeof tenantSchema>, tenantId: string, rows: 
     .select()
     .from(triggerConditions)
     .where(
-      inArray(
+      inJsonList(
         triggerConditions.triggerId,
         rows.map((row) => row.triggerId),
       ),
@@ -348,13 +349,18 @@ export abstract class TenantTriggers extends TenantWebhooks {
       { orderBy: page.orderBy, limit: limit + 1 },
     );
     const { items, nextCursor } = pageOf(
-      triggersOf(db, tenantId, rows),
+      rows,
       limit,
       order,
-      (trigger) => ({ id: trigger.triggerId, key: trigger[field] }),
-      ({ prompt: _prompt, ...summary }) => TriggerSummarySchema.parse(summary),
+      (row) => ({ id: row.triggerId, key: row[field] }),
+      (row) => row,
     );
-    return { triggers: items, nextCursor };
+    return {
+      triggers: triggersOf(db, tenantId, items).map(({ prompt: _prompt, ...summary }) =>
+        TriggerSummarySchema.parse(summary),
+      ),
+      nextCursor,
+    };
   }
 
   protected allTriggers(tenantId: string): Trigger[] {

@@ -570,21 +570,29 @@ test("the installation's repositories are read page by page until total_count, a
   assert.match(refused.detail, /GET https:\/\/api.github.com\/installation\/repositories with 401: Bad credentials/);
 });
 
-test("a repository's open issues are one page of the 100 last updated, without pull requests", async () => {
+test("a repository's open issues are read one GitHub page at a time, without pull requests, and say when GitHub holds more", async () => {
   const page = Array.from({ length: 100 }, (_, index) => gitHubIssue(index + 1, index % 10 === 0));
-  const { fetcher, calls } = answering([[200, page]]);
-  const listed = await listOpenIssues(fetcher, "https://api.github.com", "ghs_repo", {
-    owner: "octo",
-    name: "widgets",
-  });
-  assert.ok(listed.ok);
+  const { fetcher, calls } = answering([
+    [200, page],
+    [200, page.slice(0, 3)],
+  ]);
+  const target = { owner: "octo", name: "widgets" };
+  const request = { sort: "updated", direction: "desc", labels: ["bug", "p1"], perPage: 100 } as const;
+  const listed = await listOpenIssues(fetcher, "https://api.github.com", "ghs_repo", target, { ...request, page: 2 });
+  const last = await listOpenIssues(fetcher, "https://api.github.com", "ghs_repo", target, { ...request, page: 3 });
+  assert.ok(listed.ok && last.ok);
   assert.deepEqual(
     calls.map((call) => call.url),
-    ["https://api.github.com/repos/octo/widgets/issues?state=open&sort=updated&direction=desc&per_page=100"],
+    [2, 3].map(
+      (at) =>
+        `https://api.github.com/repos/octo/widgets/issues?state=open&sort=updated&direction=desc&per_page=100&page=${at}&labels=bug%2Cp1`,
+    ),
   );
-  assert.equal(listed.value.length, 90);
-  assert.ok(listed.value.every((issue) => issue.htmlUrl.includes("/issues/")));
-  assert.deepEqual(GitHubIssueSchema.parse(listed.value.at(-1)), {
+  assert.equal(listed.value.more, true);
+  assert.equal(last.value.more, false);
+  assert.equal(listed.value.issues.length, 90);
+  assert.ok(listed.value.issues.every((issue) => issue.htmlUrl.includes("/issues/")));
+  assert.deepEqual(GitHubIssueSchema.parse(listed.value.issues.at(-1)), {
     issueNumber: 100,
     title: "issue 100",
     htmlUrl: "https://github.com/octo/widgets/issues/100",

@@ -571,17 +571,33 @@ export const listInstallationRepositories = async (
 const issuesUrl = (api: string, target: GitHubRepository): string =>
   `${api}/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.name)}/issues`;
 
+export interface IssuePageRequest {
+  sort: "updated" | "created";
+  direction: "asc" | "desc";
+  labels: readonly string[];
+  perPage: number;
+  page: number;
+}
+
+export interface IssuePage {
+  issues: GitHubIssueSummary[];
+  more: boolean;
+}
+
 export const listOpenIssues = async (
   fetcher: Fetch,
   api: string,
   token: string,
   target: GitHubRepository,
-): Promise<GitHubAnswer<GitHubIssueSummary[]>> => {
+  { sort, direction, labels, perPage, page }: IssuePageRequest,
+): Promise<GitHubAnswer<IssuePage>> => {
+  const search = new URLSearchParams({ state: "open", sort, direction, per_page: String(perPage), page: String(page) });
+  if (labels.length > 0) search.set("labels", labels.join(","));
   const answer = await callGitHub(
     fetcher,
     {
       method: "GET",
-      url: `${issuesUrl(api, target)}?state=open&sort=updated&direction=desc&per_page=${PAGE_SIZE}`,
+      url: `${issuesUrl(api, target)}?${search}`,
       accept: API_MEDIA_TYPE,
       bearer: token,
       body: null,
@@ -592,19 +608,22 @@ export const listOpenIssues = async (
   if (!answer.ok) return answer;
   return {
     ok: true,
-    value: answer.value.flatMap((issue) =>
-      issue.pull_request === undefined
-        ? [
-            {
-              issueNumber: issue.number,
-              title: issue.title,
-              htmlUrl: issue.html_url,
-              labels: issue.labels.map((label) => label.name),
-              updatedAt: issue.updated_at,
-            },
-          ]
-        : [],
-    ),
+    value: {
+      issues: answer.value.flatMap((issue) =>
+        issue.pull_request === undefined
+          ? [
+              {
+                issueNumber: issue.number,
+                title: issue.title,
+                htmlUrl: issue.html_url,
+                labels: issue.labels.map((label) => label.name),
+                updatedAt: issue.updated_at,
+              },
+            ]
+          : [],
+      ),
+      more: answer.value.length === perPage,
+    },
   };
 };
 

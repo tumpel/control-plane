@@ -338,6 +338,10 @@ const RevokeHostInputSchema = ForgetHostUsageInputSchema.extend({
   alreadyRevoked: z.boolean(),
 });
 const TenantOnlySchema = GetPersonaInputSchema.pick({ tenantId: true });
+const ReadHostUsageInputSchema = TenantOnlySchema.extend({
+  hostIds: z.array(z.string().min(1).max(64)).max(10000),
+});
+const ReadHostUsageResultSchema = ListHostUsageResultSchema.pick({ usage: true });
 const CrewWrittenSchema = z.object({
   written: z.discriminatedUnion("kind", [
     z.object({ kind: z.literal("Written"), crew: CrewSchema }),
@@ -662,6 +666,7 @@ export const TENANT_OPERATIONS = {
   revokeHost: { input: RevokeHostInputSchema, result: ForgetHostUsageResultSchema },
   runningTurnsByHost: { input: RunningTurnsByHostInputSchema, result: RunningTurnsByHostResultSchema },
   listHostUsage: { input: ListHostUsageInputSchema, result: ListHostUsageResultSchema },
+  readHostUsage: { input: ReadHostUsageInputSchema, result: ReadHostUsageResultSchema },
   readUsage: { input: ReadUsageInputSchema, result: ReadUsageResultSchema },
   readLimits: { input: ReadLimitsInputSchema, result: ReadLimitsResultSchema },
   setLimits: { input: SetLimitsInputSchema, result: SetLimitsResultSchema },

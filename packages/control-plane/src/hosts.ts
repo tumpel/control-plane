@@ -17,7 +17,6 @@ import { type Refused, refuse } from "./http";
 import { newId } from "./id.ts";
 import type { Caller } from "./identity";
 import type { Env } from "./index";
-import { everyPage } from "./paging.ts";
 import { oversubscribes } from "./placement.ts";
 import { NO_SUPERVISOR_UPDATES } from "./supervisor-updates";
 import { type TenantResult, tenantApi } from "./tenant-api.ts";
@@ -292,24 +291,23 @@ export const withReportedHealth = <T extends HostEntry>(
   });
 };
 
-export const everyHostUsage = (
+export const hostUsageOf = async (
   env: Pick<Env, "TENANT">,
   tenantId: string,
-): Promise<TenantResult<"listHostUsage">["usage"]> =>
-  everyPage(async (after) => {
-    const { usage, nextCursor } = await tenantApi(env.TENANT, tenantId).call("listHostUsage", {
-      tenantId,
-      ...(after === undefined ? {} : { after }),
-    });
-    return { items: usage, nextCursor };
-  });
+  hostIds: string[],
+): Promise<TenantResult<"readHostUsage">["usage"]> =>
+  (await tenantApi(env.TENANT, tenantId).call("readHostUsage", { tenantId, hostIds })).usage;
 
 export const hostRecords = async (
   env: Pick<Env, "TENANT" | "TUMPEL_SETTINGS">,
   tenantId: string,
   hosts: HostEntry[],
 ): Promise<HostRecord[]> => {
-  const usage = await everyHostUsage(env, tenantId);
+  const usage = await hostUsageOf(
+    env,
+    tenantId,
+    hosts.map((host) => host.hostId),
+  );
   return withReportedHealth(hosts, usage);
 };
 
@@ -323,7 +321,7 @@ export const hostReads = async (env: Env, tenantId: string, hosts: HostEntry[]):
   const tenant = tenantApi(env.TENANT, tenantId);
   const [{ byHost: updates }, usage, protocols] = await Promise.all([
     tenant.call("supervisorUpdates", { hostIds }),
-    everyHostUsage(env, tenantId),
+    hostUsageOf(env, tenantId, hostIds),
     protocolsOf(env.DB, hostIds),
   ]);
   const reports = new Map(usage.map((report) => [report.hostId, report]));
@@ -490,8 +488,7 @@ export const patchHost = async (
 };
 
 const oversubscribing = async (env: Pick<Env, "TENANT">, tenantId: string, hostId: string): Promise<boolean> => {
-  const usage = await everyHostUsage(env, tenantId);
-  const report = usage.find((each) => each.hostId === hostId);
+  const [report] = await hostUsageOf(env, tenantId, [hostId]);
   return report !== undefined && oversubscribes(report.channelProtocol);
 };
 

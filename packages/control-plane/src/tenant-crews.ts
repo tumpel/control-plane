@@ -1,9 +1,10 @@
 import { CrewSchema } from "@tumpel/schemas";
-import { and, asc, eq, inArray, or } from "drizzle-orm";
+import { and, asc, eq, or } from "drizzle-orm";
 import type { z } from "zod";
 import type { ConfigCrew } from "./configs.ts";
 import { durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
+import { inJsonList } from "./db/values.ts";
 import { newId } from "./id.ts";
 import { keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import { TenantRecallWebhooks } from "./recall-webhooks.ts";
@@ -84,7 +85,7 @@ export abstract class TenantCrews extends TenantRecallWebhooks {
       .select()
       .from(crewMembers)
       .where(
-        inArray(
+        inJsonList(
           crewMembers.crewId,
           rows.map(({ crew }) => crew.crewId),
         ),

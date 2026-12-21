@@ -607,10 +607,12 @@ const handleDevicesList = async (request: Request, url: URL, env: Env): Promise<
   return json(DevicePageSchema.parse(page));
 };
 
+const personaCursorKeys = (order: string): number => (order.startsWith("Harness") ? 2 : 1);
+
 const personaPage = async (request: Request, url: URL, env: Env, operation: string) => {
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
-  const query = listQuery(url, pagedQuery(PersonaListQuerySchema, "CreatedDescending"), operation);
+  const query = listQuery(url, pagedQuery(PersonaListQuerySchema, "CreatedDescending", personaCursorKeys), operation);
   if (!query.ok) return query.response;
   return tenantApi(env.TENANT, caller.tenantId).call("listPersonas", { tenantId: caller.tenantId, ...query.value });
 };
