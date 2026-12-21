@@ -2,9 +2,9 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 
 export type MistralReply = { status: number; body: unknown; location?: string; cut?: boolean };
-export type MistralRequest = { method: string; path: string; body: unknown };
+type MistralRequest = { method: string; path: string; body: unknown };
 
-export const SIGN_IN_LIFETIME_MS = 600_000;
+const SIGN_IN_LIFETIME_MS = 600_000;
 export const PROCESS_ID = "0b8c3e7a-5d1f-4a5e-9c2b-7f6e1d3a9b40";
 export const EXCHANGE_TOKEN = "exchange-token-recorded-1";
 export const MINTED_KEY = "mistral-minted-key-recorded-1";

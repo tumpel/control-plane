@@ -85,12 +85,12 @@ type QueueMessage = {
   ack(): void;
   retry(options?: { delaySeconds?: number }): void;
 };
-export type DeletionSend = { body: unknown; sentAt: number };
-export type DeletionDelivery = { body: unknown; outcome: "Acked" | { retryDelaySeconds: number | undefined } };
+type DeletionSend = { body: unknown; sentAt: number };
+type DeletionDelivery = { body: unknown; outcome: "Acked" | { retryDelaySeconds: number | undefined } };
 const SESSION_ARCHIVE_QUEUE = "tumpel-session-archive-scenario";
 type Tier = "Free" | "Configured";
 type Limit = { measure: string; window: string; limit: number };
-export type ScenarioLimits = {
+type ScenarioLimits = {
   defaultTier: Tier;
   freeTenantsPerAccount: number;
   configured: Limit[];
@@ -116,7 +116,7 @@ const SECRETS_KEK = Buffer.alloc(32, 7).toString("base64");
 export const TENANT_ID = "tenant-scenario";
 export const PRINCIPAL_ID = "principal-scenario";
 
-export type WorldOptions = {
+type WorldOptions = {
   webhookSenders: "Running" | "Unreachable";
   vapidKey: "Valid" | "Unreadable";
   vars: Record<string, unknown>;
@@ -169,17 +169,6 @@ export const queryPlan = (world: World, statements: Statement[]): { detail: stri
       .all(...(params as (string | number | null)[]))
       .map((row) => ({ detail: String(row.detail), query })),
   );
-
-export const cleanupSteps = async (t: TestContext, world: World): Promise<Work[]> => {
-  const steps: Work[] = [];
-  for (;;) {
-    const work = tracksWork(t, world);
-    const fired = await world.alarmStep();
-    const step = work();
-    if (!fired) return steps;
-    steps.push(step);
-  }
-};
 
 export const SETTINGS = TEST_SETTINGS;
 export const BUDGETS = { memoryBudgetMib: 30000, memoryHeldMib: 0, diskBudgetMib: 10_000_000, diskHeldMib: 0 };

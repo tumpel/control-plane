@@ -3,8 +3,8 @@ import { z } from "zod";
 import { type Host, UNMETERED, World } from "./world.ts";
 
 export const TENANT_ID = "tenant-scenario";
-export const DIGESTS_PER_PART = 500;
-export const CHUNK_BYTES = 65_536;
+const DIGESTS_PER_PART = 500;
+const CHUNK_BYTES = 65_536;
 
 export type Placement = { digest: string; packDigest: string; offset: number; length: number };
 export const SnapshotRequestSchema = z.object({
@@ -68,8 +68,7 @@ export const storageKeyOf = (world: World, sessionId: string): string =>
         .one(),
     ).storage_key;
 
-export const legacyKeyOf = (sessionId: string, name: string): string =>
-  `${TENANT_ID}/${sessionId}/snapshots/00000001-${name}`;
+const legacyKeyOf = (sessionId: string, name: string): string => `${TENANT_ID}/${sessionId}/snapshots/00000001-${name}`;
 
 export const storesLegacySnapshot = async (world: World, sessionId: string, chunks: Placement[]): Promise<string> => {
   const current = storageKeyOf(world, sessionId);

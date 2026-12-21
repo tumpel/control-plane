@@ -26,7 +26,7 @@ ZskS6IATrUKTfTeyDuTha9kNZQ==
 -----END CERTIFICATE-----`;
 
 type Browser = { pair: CryptoKeyPair; auth: string };
-export type ReceivedPush = { name: string; notification: z.infer<typeof PushNotificationSchema> };
+type ReceivedPush = { name: string; notification: z.infer<typeof PushNotificationSchema> };
 type Answer = (received: ReceivedPush) => number | Promise<number>;
 
 export class PushService {

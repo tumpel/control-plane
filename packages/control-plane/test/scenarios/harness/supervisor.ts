@@ -24,7 +24,7 @@ export const GIVE_UP_MS = 60_000;
 export const LINES_PER_BATCH = 200;
 const STEP_MS = 50;
 
-export type Clock = {
+type Clock = {
   settle(): Promise<void>;
   tick(ms: number): Promise<void>;
 };
@@ -35,12 +35,12 @@ type ControlEnvelope = z.infer<typeof ControlEnvelopeSchema>;
 export type ControlMessage = Extract<ControlEnvelope, { type: "Frame" }>["message"];
 export type HostMessage = { type: string } & Record<string, unknown>;
 export type TurnOffer = z.infer<typeof StoredTurnOfferSchema>;
-export type Carried = { received: number; sent: number; held: string[]; turns: string[] };
-export type Holding = { heldTurnIds: string[]; heldSessionIds: string[]; heldClaudeSetupIds: string[] };
+type Carried = { received: number; sent: number; held: string[]; turns: string[] };
+type Holding = { heldTurnIds: string[]; heldSessionIds: string[]; heldClaudeSetupIds: string[] };
 type SentFrame = { type: "Frame"; seq: number; ack: number; message: HostMessage };
 export type Closed = { code: number; reason: string; wasClean: boolean };
 
-export type DiskRoom = { diskAvailableMib: number; diskFloorMib: number };
+type DiskRoom = { diskAvailableMib: number; diskFloorMib: number };
 const diskFreeOn = (version: number | null, room: DiskRoom) =>
   (version ?? 0) >= DISK_FREE_CHANNEL_PROTOCOL ? room : {};
 

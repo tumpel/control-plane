@@ -183,7 +183,7 @@ export class SqlStorage {
   }
 }
 
-export class AbortError extends Error {}
+class AbortError extends Error {}
 
 export class Storage {
   sql: SqlStorage;
@@ -342,7 +342,7 @@ export class Link {
   readonly toClient = new Direction();
 }
 
-export type Wire = {
+type Wire = {
   send(data: string | Buffer): void;
   close(code: number, reason: string): void;
   terminate(): void;

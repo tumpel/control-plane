@@ -5,10 +5,10 @@ import { generateDataKey, seal } from "../../../src/envelope.ts";
 import { workersSecretKeyStore } from "../../../src/key-store.ts";
 import type { D1Database } from "./runtime.ts";
 
-export const GITHUB_USER = { id: 4242, login: "ticket-worker" };
+const GITHUB_USER = { id: 4242, login: "ticket-worker" };
 export const GITHUB_TOKEN_PREFIX = "ghp-e2e-";
 export const INSTALLATION_ID = 77;
-export const PREBUILT_HEAD = "5".repeat(40);
+const PREBUILT_HEAD = "5".repeat(40);
 const PREBUILT_TREE = "6".repeat(40);
 const PREBUILT_DEVCONTAINER_TREE = "9".repeat(40);
 const PREBUILT_DEVCONTAINER = "8".repeat(40);
