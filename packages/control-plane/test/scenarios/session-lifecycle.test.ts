@@ -159,6 +159,8 @@ test("a crew session walks Idle to Archived on its own timers, and its crew hear
   await world.passes(120_000);
   await world.alarmStep();
   assert.deepEqual(host.take("BoxTeardown"), { type: "BoxTeardown", sessionId: crew.sessionId, boxId: work.boxId });
+  await host.says({ type: "BoxSuspended", sessionId: crew.sessionId, boxId: work.boxId, diskBytes: 4_294_967_296 });
+  assert.equal((await world.session(crew.sessionId)).state, "Stopping");
   await host.says({ type: "BoxGone", sessionId: crew.sessionId, boxId: work.boxId });
   assert.equal((await world.session(crew.sessionId)).state, "Stopped");
   assert.equal(

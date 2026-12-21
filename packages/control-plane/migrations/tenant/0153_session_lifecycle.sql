@@ -23,3 +23,8 @@ CREATE TABLE session_lifecycle_claims (
 );
 
 CREATE INDEX sessions_state_updated ON sessions (state, updated_at);
+
+CREATE TABLE session_lifecycle_start (
+  start_key INTEGER PRIMARY KEY CHECK (start_key = 1),
+  started_at INTEGER NOT NULL
+);

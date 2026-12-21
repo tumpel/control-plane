@@ -17,7 +17,7 @@ const seeded = (): Storage => {
   const storage = migrated();
   storage.sql.exec(
     `INSERT INTO sessions (session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state, last_line_seq, endpoint, created_at, updated_at)
-    VALUES ('ses_foreman', 'prn_owner', 'hst_one', 'box_one', 'prs_reviewer', 'https://github.com/acme/app', 'ClaudeCode', '2.1.4', 'opus', 'Idle', 1, '', 1, 1)`,
+    VALUES ('ses_foreman', 'prn_owner', 'hst_one', 'box_one', 'prs_reviewer', 'https://github.com/acme/app', 'ClaudeCode', '2.1.4', 'opus', 'Running', 1, '', 1, 1)`,
   );
   storage.sql.exec(
     `INSERT INTO turns (turn_id, session_id, box_id, prompt, state, line_count, created_at, updated_at)
@@ -69,4 +69,31 @@ test("the alarm clears when nothing is due", async () => {
   storage.sql.exec("DELETE FROM turn_resends");
   await arm(storage);
   assert.equal(storage.alarmAt, null);
+});
+
+test("the alarm arms at a still session's timer only when the session last changed before the lifecycle started", async () => {
+  const storage = migrated();
+  const insert = (sessionId: string, updatedAt: number) =>
+    storage.sql.exec(
+      `INSERT INTO sessions (session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state, last_line_seq, endpoint, created_at, updated_at)
+      VALUES (?, 'prn_owner', 'hst_one', ?, 'prs_reviewer', 'https://github.com/acme/app', 'ClaudeCode', '2.1.4', 'opus', 'Stopped', 1, '', ?, ?)`,
+      sessionId,
+      `box_${sessionId}`,
+      updatedAt,
+      updatedAt,
+    );
+  insert("ses_after", 5_000);
+  await arm(storage);
+  assert.equal(storage.alarmAt, null);
+
+  storage.sql.exec("INSERT INTO session_lifecycle_start (start_key, started_at) VALUES (1, 4000)");
+  await arm(storage);
+  assert.equal(storage.alarmAt, null);
+
+  insert("ses_before", 3_000);
+  storage.sql.exec(
+    "INSERT INTO session_lifecycle_timers (timers_key, idle_seconds, suspended_seconds, stopped_seconds, updated_at) VALUES (1, 60, 120, 180, 1)",
+  );
+  await arm(storage);
+  assert.equal(storage.alarmAt, 3_000 + 180_000);
 });

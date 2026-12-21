@@ -70,7 +70,12 @@ test("a turn suspends the only idle box of a host short of memory and is offered
   });
   assert.equal(host.holds("TurnOffer"), false, "the turn waits for the suspended box's report");
 
-  await host.says({ type: "BoxSuspended", sessionId: reviewer.sessionId, boxId: reviewer.boxId, diskBytes: 8192 * 1024 * 1024 });
+  await host.says({
+    type: "BoxSuspended",
+    sessionId: reviewer.sessionId,
+    boxId: reviewer.boxId,
+    diskBytes: 8192 * 1024 * 1024,
+  });
   assert.equal((await world.session(reviewer.sessionId)).state, "Suspended");
   host.report({ memoryHeldMib: 0, diskHeldMib: 8192 });
   await host.beats();

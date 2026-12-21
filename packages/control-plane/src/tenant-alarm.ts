@@ -9,6 +9,7 @@ import {
   rateLimitWakes,
   sessionLifecycleClaims,
   sessionLifecycleDues,
+  sessionLifecycleStart,
   sessionLifecycleTimers,
   sessions,
   snapshotDeletions,
@@ -28,7 +29,45 @@ type AlarmStorage = Pick<DurableObjectStorage, "sql" | "transactionSync" | "getA
 
 export const DEFAULT_LIFECYCLE_SECONDS = 300;
 
+type LifecycleState = "Idle" | "Suspended" | "Stopped";
+
+export const lifecycleStartedAt = (storage: Pick<DurableObjectStorage, "sql" | "transactionSync">): number | null =>
+  durableDb(storage, {}).select({ startedAt: sessionLifecycleStart.startedAt }).from(sessionLifecycleStart).get()
+    ?.startedAt ?? null;
+
+export const legacySession = (
+  storage: Pick<DurableObjectStorage, "sql" | "transactionSync">,
+  state: LifecycleState,
+  startedAt: number,
+): SQL | undefined => {
+  const db = durableDb(storage, {});
+  return and(
+    eq(sessions.state, state),
+    lt(sessions.updatedAt, startedAt),
+    notExists(
+      db
+        .select({ sessionId: sessionLifecycleDues.sessionId })
+        .from(sessionLifecycleDues)
+        .where(eq(sessionLifecycleDues.sessionId, sessions.sessionId)),
+    ),
+    notExists(
+      db
+        .select({ sessionId: sessionLifecycleClaims.sessionId })
+        .from(sessionLifecycleClaims)
+        .where(eq(sessionLifecycleClaims.sessionId, sessions.sessionId)),
+    ),
+    notExists(
+      db
+        .select({ turnId: turns.turnId })
+        .from(turns)
+        .where(and(eq(turns.sessionId, sessions.sessionId), inArray(turns.state, ["Offered", "Running"]))),
+    ),
+  );
+};
+
 const olderSessionDueAt = (storage: AlarmStorage): number => {
+  const startedAt = lifecycleStartedAt(storage);
+  if (startedAt === null) return Number.POSITIVE_INFINITY;
   const db = durableDb(storage, {});
   const timers = db.select().from(sessionLifecycleTimers).get();
   const seconds = {
@@ -41,29 +80,7 @@ const olderSessionDueAt = (storage: AlarmStorage): number => {
     const oldest = db
       .select({ updatedAt: sessions.updatedAt })
       .from(sessions)
-      .where(
-        and(
-          eq(sessions.state, state),
-          notExists(
-            db
-              .select({ sessionId: sessionLifecycleDues.sessionId })
-              .from(sessionLifecycleDues)
-              .where(eq(sessionLifecycleDues.sessionId, sessions.sessionId)),
-          ),
-          notExists(
-            db
-              .select({ sessionId: sessionLifecycleClaims.sessionId })
-              .from(sessionLifecycleClaims)
-              .where(eq(sessionLifecycleClaims.sessionId, sessions.sessionId)),
-          ),
-          notExists(
-            db
-              .select({ turnId: turns.turnId })
-              .from(turns)
-              .where(and(eq(turns.sessionId, sessions.sessionId), inArray(turns.state, ["Offered", "Running"]))),
-          ),
-        ),
-      )
+      .where(legacySession(storage, state, startedAt))
       .orderBy(sessions.updatedAt)
       .limit(1)
       .get();

@@ -266,6 +266,7 @@ export class Tenant extends TenantArbiters {
       await this.holdDataKey();
       await this.sealPlaintext();
       await this.openMeter();
+      this.startLifecycle(Date.now());
       await this.armAlarm();
     });
   }

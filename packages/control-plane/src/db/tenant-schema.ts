@@ -994,6 +994,11 @@ export const sessionLifecycleDues = sqliteTable(
   (table) => [index("session_lifecycle_dues_due").on(table.dueAt)],
 );
 
+export const sessionLifecycleStart = sqliteTable("session_lifecycle_start", {
+  startKey: integer("start_key").primaryKey(),
+  startedAt: integer("started_at").notNull(),
+});
+
 export const sessionLifecycleTimers = sqliteTable("session_lifecycle_timers", {
   timersKey: integer("timers_key").primaryKey(),
   idleSeconds: integer("idle_seconds").notNull(),

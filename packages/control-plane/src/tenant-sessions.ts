@@ -217,7 +217,7 @@ import {
 import { STEER_CONNECTOR_ID, STEER_SETTINGS_PATH, steerSettings } from "./steer.ts";
 import { storageFailed } from "./storage.ts";
 import { clearSupersededFailure, forgetSupervisorUpdates, type SupervisorUpdateMessage } from "./supervisor-updates";
-import { armTenantAlarm, DEFAULT_LIFECYCLE_SECONDS } from "./tenant-alarm.ts";
+import { armTenantAlarm, DEFAULT_LIFECYCLE_SECONDS, legacySession, lifecycleStartedAt } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { appendEvent, type NewTenantEvent } from "./tenant-events.ts";
 import {
@@ -1598,6 +1598,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .values({ timersKey: 1, ...values })
       .onConflictDoUpdate({ target: timers.timersKey, set: values })
       .run();
+    this.lifecycleAlarmDirty = true;
     return values;
   }
 
@@ -1696,9 +1697,20 @@ export abstract class TenantSessions extends DurableObject<Env> {
     await this.host(session.host_id).send({ type: "BoxTeardown", sessionId, boxId: session.box_id });
   }
 
+  protected startLifecycle(now: number): void {
+    durableDb(this.ctx.storage, tenantSchema)
+      .insert(tenantSchema.sessionLifecycleStart)
+      .values({ startKey: 1, startedAt: now })
+      .onConflictDoNothing()
+      .run();
+  }
+
   private enrolOlderSessions(now: number): void {
-    const { sessionLifecycleDues: dues, sessionLifecycleClaims: claims, sessions, turns } = tenantSchema;
-    const db = durableDb(this.ctx.storage, tenantSchema);
+    const { sessionLifecycleDues: dues, sessions } = tenantSchema;
+    const startedAt = lifecycleStartedAt(this.ctx.storage);
+    if (startedAt === null)
+      throw new Error("the tenant took a lifecycle step before it recorded when the lifecycle started");
+    const db = durableDb(this.ctx.storage, {});
     const timers = this.lifecycleTimers();
     let left = LIFECYCLE_ENROLMENTS_PER_ALARM;
     for (const state of ["Idle", "Suspended", "Stopped"] as const) {
@@ -1708,17 +1720,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .select({ sessionId: sessions.sessionId })
         .from(sessions)
         .where(
-          and(
-            eq(sessions.state, state),
-            lte(sessions.updatedAt, now - timers[timer] * 1000),
-            notExists(
-              db.select({ sessionId: dues.sessionId }).from(dues).where(eq(dues.sessionId, sessions.sessionId)),
-            ),
-            notExists(
-              db.select({ sessionId: claims.sessionId }).from(claims).where(eq(claims.sessionId, sessions.sessionId)),
-            ),
-            not(this.sessionHasTurn(sessions.sessionId, inArray(turns.state, IN_FLIGHT))),
-          ),
+          and(legacySession(this.ctx.storage, state, startedAt), lte(sessions.updatedAt, now - timers[timer] * 1000)),
         )
         .orderBy(asc(sessions.updatedAt), asc(sessions.sessionId))
         .limit(left)
@@ -5530,6 +5532,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       );
     }
     if (session.state === "Suspended" || session.state === "Archived") return null;
+    if (session.state === "Stopping" && this.lifecycleClaim(session.session_id) === "Stop") return null;
     if (session.state !== "Idle" && session.state !== "Stopping") {
       return refused(
         `host ${hostId} answered BoxSuspended for box ${message.boxId} while session ${message.sessionId} was ${session.state}`,
