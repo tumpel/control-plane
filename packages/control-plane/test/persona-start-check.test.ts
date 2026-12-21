@@ -1,13 +1,24 @@
 import assert from "node:assert/strict";
 import { register } from "node:module";
 import { test } from "node:test";
-import type { StartCheck } from "../src/sessions.ts";
 
 register("./scenarios/harness/hooks.mjs", import.meta.url);
 
-const { checkStart, personaStartCheck }: typeof import("../src/sessions.ts") = await import(
-  new URL("../src/sessions.ts", import.meta.url).href
-);
+type Checked = { ok: true } | { ok: false; status: number; problem: unknown };
+
+interface Sessions {
+  checkStart: (check: {
+    personaId: string;
+    pins: readonly { harness: string; harnessVersion: string }[];
+    union: unknown;
+    model: string | null;
+    operation: string;
+    now: number;
+  }) => Checked;
+  personaStartCheck: (checked: Checked) => unknown;
+}
+
+const { checkStart, personaStartCheck }: Sessions = await import(new URL("../src/sessions.ts", import.meta.url).href);
 
 const NOW = Date.parse("2026-12-21T12:00:00Z");
 
@@ -27,7 +38,7 @@ const persona = {
   updatedAt: 0,
 };
 
-const tokenUntil = (expiresAt: string): StartCheck["union"] => ({
+const tokenUntil = (expiresAt: string) => ({
   kind: "Resolved",
   persona,
   names: ["claude"],
