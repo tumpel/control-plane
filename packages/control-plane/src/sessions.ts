@@ -1,4 +1,3 @@
-import { credentialProblem } from "@tumpel/api/credentials";
 import {
   CredentialHandoverListQuerySchema,
   CredentialHandoverPageSchema,
@@ -34,6 +33,7 @@ import { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
 import { compactorOf } from "./compact.ts";
 import { DISCONNECTED_FIX, disconnectedDetail } from "./connector-rows.ts";
+import { credentialProblem } from "./credentials.ts";
 import { deployInProgress } from "./deploy-drain.ts";
 import { githubRepository, notARepository, readIssue, repositoryUrl } from "./github.ts";
 import {

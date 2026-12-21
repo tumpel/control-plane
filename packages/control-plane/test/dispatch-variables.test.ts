@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { SecretMember } from "@tumpel/api/credentials";
+import type { SecretMember } from "../src/credentials.ts";
 import { dispatchVariables } from "../src/harness-credentials.ts";
 
 const claudeCode = {
