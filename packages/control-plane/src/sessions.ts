@@ -2,6 +2,8 @@ import {
   CredentialHandoverListQuerySchema,
   CredentialHandoverPageSchema,
   ExpiredCredentialRefusalSchema,
+  PersonaPathSchema,
+  PersonaStartCheckSchema,
   SessionBaseSchema,
   SessionListQuerySchema,
   SessionPageSchema,
@@ -386,7 +388,7 @@ export interface StartCheck {
   personaId: string;
   pins: readonly { harness: string; harnessVersion: string }[];
   union: PersonaSecretRead;
-  model: string;
+  model: string | null;
   operation: string;
   now: number;
 }
@@ -404,7 +406,11 @@ type StartFailure =
 
 type StartReply<T> = Accepted<T> | StartFailure;
 
-export const checkStart = (check: StartCheck): Accepted<HarnessCatalogEntry> | CheckFailure => {
+type PersonaStartCheck = z.infer<typeof PersonaStartCheckSchema>;
+
+type StartChecked = Accepted<HarnessCatalogEntry> & { expiresAt: string | null };
+
+export const checkStart = (check: StartCheck): StartChecked | CheckFailure => {
   const { union, personaId } = check;
   if (union.kind === "PersonaNotFound") return { ...personaNotFound(personaId), kind: union.kind };
   if (union.kind === "SecretSetUnionRefused") return secretUnionConflict(union);
@@ -437,7 +443,7 @@ export const checkStart = (check: StartCheck): Accepted<HarnessCatalogEntry> | C
     };
   }
   const support = credential?.credential.modelSupport;
-  if (credential !== undefined && support?.kind === "Listed" && !support.models.includes(check.model)) {
+  if (credential !== undefined && check.model !== null && support?.kind === "Listed" && !support.models.includes(check.model)) {
     return {
       kind: "ModelUnsupported",
       ...refuse(422, {
@@ -448,7 +454,14 @@ export const checkStart = (check: StartCheck): Accepted<HarnessCatalogEntry> | C
       }),
     };
   }
-  return ok(entry);
+  const member = credential?.member;
+  return { ...ok(entry), expiresAt: member?.kind === "SubscriptionToken" ? member.expiresAt : null };
+};
+
+export const personaStartCheck = (checked: StartChecked | CheckFailure): PersonaStartCheck | null => {
+  if (checked.ok) return { result: { kind: "Ready", expiresAt: checked.expiresAt } };
+  if (checked.kind === "PersonaNotFound") return null;
+  return { result: { kind: "Refused", problem: checked.problem } };
 };
 
 export const startable = async (
@@ -1370,6 +1383,34 @@ const sessionRoute = async (
     return answer(await readTranscript(env, caller, sessionId, query.data));
   }
   return answer(await getSession(env, caller, sessionId));
+};
+
+const START_CHECK_PATH = /^\/v1\/personas\/([^/]+)\/start-check$/;
+const StartCheckQuerySchema = z.object({ model: SessionStartSchema.shape.model.optional() });
+
+export const handlePersonaStartCheck = async (
+  request: Request,
+  url: URL,
+  env: Env,
+  authenticate: Authenticate,
+): Promise<Response | null> => {
+  const [, matched] = START_CHECK_PATH.exec(url.pathname) ?? [];
+  if (matched === undefined || request.method !== "GET") return null;
+  const caller = await authenticate(request, env);
+  if (caller instanceof Response) return caller;
+  const raw = decodeURIComponent(matched);
+  const path = PersonaPathSchema.safeParse({ personaId: raw });
+  if (!path.success) return answer(personaNotFound(raw));
+  const query = StartCheckQuerySchema.safeParse(queryOf(url, []));
+  if (!query.success) return invalidQuery("personas.startCheck", query.error);
+  const { personaId } = path.data;
+  const { checked } = await tenantOf(env, caller).call("checkPersonaStart", {
+    tenantId: caller.tenantId,
+    personaId,
+    model: query.data.model ?? null,
+    now: Date.now(),
+  });
+  return checked === null ? answer(personaNotFound(personaId)) : json(PersonaStartCheckSchema.parse(checked));
 };
 
 export const handleSessions = async (

@@ -264,7 +264,7 @@ import {
 } from "./secret-members.ts";
 import { SecretSetQuery } from "./secret-set-list.ts";
 import { deleteSnapshots, type SnapshotDeletionMessage } from "./session-archive.ts";
-import { handleSessions, secretUnionConflict } from "./sessions";
+import { handlePersonaStartCheck, handleSessions, secretUnionConflict } from "./sessions";
 import { settingsOf } from "./settings";
 import { handleSubscriptions } from "./subscriptions.ts";
 import type { PersonaPatch, PersonaWrite, Tenant } from "./tenant";
@@ -2379,6 +2379,7 @@ const routeRequest = async (request: Request, url: URL, env: Env): Promise<Respo
   if (resource) return resource;
   const sessions =
     (await handleSessions(request, url, env, deviceCaller)) ??
+    (await handlePersonaStartCheck(request, url, env, deviceCaller)) ??
     (await handleSubscriptions(request, url, env, deviceCaller)) ??
     (await handlePushSubscriptions(request, url, env, deviceCaller)) ??
     (await handleArbiters(request, url, env, deviceCaller)) ??

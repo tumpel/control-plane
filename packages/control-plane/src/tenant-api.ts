@@ -150,6 +150,7 @@ import {
   PatchPersonaFilesInputSchema,
   PatchPersonaFilesResultSchema,
   PatchPersonaInputSchema,
+  PersonaStartCheckSchema,
   PatchPersonaResultSchema,
   PatchSecretSetInputSchema,
   PatchSecretSetResultSchema,
@@ -197,6 +198,7 @@ import {
   ServeConnectorTokenInputSchema,
   ServeConnectorTokenResultSchema,
   SessionFilterSchema,
+  SessionStartSchema,
   SetLimitsInputSchema,
   SetLimitsResultSchema,
   SetSecretMemberInputSchema,
@@ -504,6 +506,10 @@ export const TENANT_OPERATIONS = {
   readPersonaSecretKeys: {
     input: ReadPersonaSecretKeysInputSchema,
     result: ReadPersonaSecretKeysResultSchema,
+  },
+  checkPersonaStart: {
+    input: ReadPersonaSecretKeysInputSchema.extend({ model: SessionStartSchema.shape.model.nullable(), now: z.int() }),
+    result: z.object({ checked: PersonaStartCheckSchema.nullable() }),
   },
   readSecretSetKeys: {
     input: ReadSecretSetKeysInputSchema,

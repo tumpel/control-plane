@@ -96,6 +96,7 @@ const DEVICE_WIRE = "device-code wire the CLI signs in with before it holds a to
 const RELEASE_DOWNLOAD = "release download the installer and the supervisor fetch without sign-in";
 const DELIVERY_CHANNEL = "delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19";
 const TOOLS_LATER = "tool management of #236: served from task 4, CLI in task 7";
+const PREBUILD_REPOSITORIES_LATER = "onboarded prebuild repositories of #607, not served yet";
 
 const ALLOWLIST = {
   DeviceFlow_approve: BROWSER_ONLY,
@@ -140,6 +141,11 @@ const ALLOWLIST = {
   Tools_list: TOOLS_LATER,
   Tools_listVersions: TOOLS_LATER,
   Tools_patch: TOOLS_LATER,
+  PrebuildRepositories_create: PREBUILD_REPOSITORIES_LATER,
+  PrebuildRepositories_delete: PREBUILD_REPOSITORIES_LATER,
+  PrebuildRepositories_get: PREBUILD_REPOSITORIES_LATER,
+  PrebuildRepositories_list: PREBUILD_REPOSITORIES_LATER,
+  PrebuildRepositories_update: PREBUILD_REPOSITORIES_LATER,
 };
 
 const CLI_ONLY = {
@@ -233,6 +239,10 @@ const MCP_ONLY = {
   MistralConnections_getSignIn: {
     tool: "tumpel_mistral_get_sign_in",
     reason: "the pinned CLI has no tumpel mistral get-sign-in yet; it leaves this list when the CLI ships the command",
+  },
+  Personas_startCheck: {
+    tool: "tumpel_persona_start_check",
+    reason: "the pinned CLI has no tumpel persona start-check yet; it leaves this list when the CLI ships the command",
   },
 };
 

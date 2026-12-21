@@ -21,10 +21,10 @@ export type CredentialRefusal = z.infer<typeof ExpiredCredentialRefusalSchema>;
 export const harnessCredentialOf = <T extends Member>(
   entry: Catalog,
   members: readonly T[],
-  model: string,
+  model: string | null,
   now: number,
 ): { kind: "Matched"; credential: Catalog["credentials"][number]; member: T } | CredentialRefusal | undefined => {
-  const provider = entry.credentialChoice === "ModelProvider" ? modelProvider(model) : null;
+  const provider = entry.credentialChoice === "ModelProvider" && model !== null ? modelProvider(model) : null;
   for (const credential of entry.credentials) {
     if (provider !== null && credential.provider !== provider) continue;
     const named = members.find(

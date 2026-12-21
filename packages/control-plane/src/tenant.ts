@@ -106,7 +106,15 @@ import {
 } from "./secret-members.ts";
 import { DEFAULT_SECRET_SET_ORDER, secretSetCursor } from "./secret-set-list.ts";
 import type { SnapshotDeletionMessage } from "./session-archive.ts";
-import { checkStart, refusalCode, sendFailure, startRefusal, stranded, unplaced } from "./sessions.ts";
+import {
+  checkStart,
+  personaStartCheck,
+  refusalCode,
+  sendFailure,
+  startRefusal,
+  stranded,
+  unplaced,
+} from "./sessions.ts";
 import {
   recordSupervisorUpdate,
   type SupervisorUpdateMessage,
@@ -797,6 +805,18 @@ export class Tenant extends TenantArbiters {
     }),
     getPersona: ({ tenantId, personaId }) => ({ persona: this.getPersona(tenantId, personaId) }),
     readPersonaSecretKeys: (input) => ({ read: this.#readPersonaSecretKeys(input) }),
+    checkPersonaStart: ({ tenantId, personaId, model, now }) => ({
+      checked: personaStartCheck(
+        checkStart({
+          personaId,
+          pins: this.listPins(),
+          union: this.#readPersonaSecretKeys({ tenantId, personaId }),
+          model,
+          operation: "personas.startCheck",
+          now,
+        }),
+      ),
+    }),
     readSecretSetKeys: ({ secretSetIds }) => ({ read: this.#readSecretSetKeys(secretSetIds) }),
     createPersona: ({ tenantId, caller, persona, now }) => ({
       written: this.createPersona(tenantId, caller, persona, now),

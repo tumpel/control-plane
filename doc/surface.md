@@ -97,6 +97,7 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Personas_listMetadata`                  | `tumpel_persona_list`                        | `(none)`                                     |
 | `Personas_patch`                         | `tumpel_persona_patch`                       | `tumpel persona patch`                       |
 | `Personas_patchFile`                     | `tumpel_persona_patch_file`                  | `tumpel persona patch-file`                  |
+| `Personas_startCheck`                    | `tumpel_persona_start_check`                 | `(none)`                                     |
 | `Personas_update`                        | `tumpel_persona_update`                      | `tumpel persona update`                      |
 | `Personas_uploadFile`                    | `tumpel_persona_upload_file`                 | `tumpel persona upload-file`                 |
 | `Prebuilds_get`                          | `tumpel_prebuild_get`                        | `tumpel prebuild get`                        |
@@ -190,6 +191,7 @@ MCP only: tenant operations with an MCP tool and no CLI command:
 - `Rulings_get`: the pinned CLI has no tumpel ruling get yet; it leaves this list when the CLI ships the command.
 - `Rulings_recordOutcome`: the pinned CLI has no tumpel ruling record-outcome yet; it leaves this list when the CLI ships the command.
 - `MistralConnections_getSignIn`: the pinned CLI has no tumpel mistral get-sign-in yet; it leaves this list when the CLI ships the command.
+- `Personas_startCheck`: the pinned CLI has no tumpel persona start-check yet; it leaves this list when the CLI ships the command.
 
 Allowlist: operations that are not tenant operations, with no tool or command:
 
@@ -233,3 +235,8 @@ Allowlist: operations that are not tenant operations, with no tool or command:
 - `Tools_list`: tool management of #236: served from task 4, CLI in task 7.
 - `Tools_listVersions`: tool management of #236: served from task 4, CLI in task 7.
 - `Tools_patch`: tool management of #236: served from task 4, CLI in task 7.
+- `PrebuildRepositories_create`: onboarded prebuild repositories of #607, not served yet.
+- `PrebuildRepositories_delete`: onboarded prebuild repositories of #607, not served yet.
+- `PrebuildRepositories_get`: onboarded prebuild repositories of #607, not served yet.
+- `PrebuildRepositories_list`: onboarded prebuild repositories of #607, not served yet.
+- `PrebuildRepositories_update`: onboarded prebuild repositories of #607, not served yet.

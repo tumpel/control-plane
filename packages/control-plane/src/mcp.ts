@@ -482,6 +482,13 @@ export const TOOLS: ToolDefinition[] = [
     "Read one persona. secretSetIds lists every set. secretSetId gives the first set by name.",
   ),
   rest(
+    "tumpel_persona_start_check",
+    "GET",
+    "/v1/personas/{personaId}/start-check",
+    PersonaPathSchema.extend({ model: SessionStartSchema.shape.model.optional() }),
+    "Tell whether a session of the persona would start now, with the same check tumpel_session_start runs. Returns result Ready with expiresAt, when the subscription token it would use expires (null when its credential has no expiry), or Refused with the problem a start would return now. Without model, any credential the harness accepts counts. Refused NotFound when the tenant has no such persona.",
+  ),
+  rest(
     "tumpel_persona_update",
     "PUT",
     "/v1/personas/{personaId}",
