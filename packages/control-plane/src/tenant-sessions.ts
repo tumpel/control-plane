@@ -3934,11 +3934,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const { hostReports } = tenantSchema;
     const field = orderedBy(order, TIMESTAMP_ORDER);
     const now = Date.now();
-    const absentBefore = now - presenceGraceMs(settingsOf(this.env)) - 1;
-    const key =
-      field === "createdAt"
-        ? hostReports.createdAt
-        : query`case when ${hostReports.present} = 1 then ${now} else min(${hostReports.heardAt}, ${absentBefore}) end`;
+    const key = field === "createdAt" ? hostReports.createdAt : hostReports.heardAt;
     const page = keyset(order, key, hostReports.hostId, after);
     const rows = this.hostUsageWithout(tenantId, null, null, {
       where: and(searched(search, hostReports.hostId), page.where),
@@ -3946,11 +3942,28 @@ export abstract class TenantSessions extends DurableObject<Env> {
       limit: limit + 1,
       now,
     });
+    const heard = new Map(
+      durableDb(this.ctx.storage, tenantSchema)
+        .select({ hostId: hostReports.hostId, heardAt: hostReports.heardAt })
+        .from(hostReports)
+        .where(
+          inArray(
+            hostReports.hostId,
+            rows.map((row) => row.hostId),
+          ),
+        )
+        .all()
+        .map((row) => [row.hostId, row.heardAt]),
+    );
     const { items, nextCursor } = pageOf(
       rows,
       limit,
       order,
-      (row) => ({ id: row.hostId, key: row[field] }),
+      (row) => {
+        const heardAt = heard.get(row.hostId);
+        if (heardAt === undefined) throw new Error(`host ${row.hostId} was listed with no host report`);
+        return { id: row.hostId, key: field === "createdAt" ? row.createdAt : heardAt };
+      },
       (row) => row,
     );
     return { usage: items, nextCursor };
