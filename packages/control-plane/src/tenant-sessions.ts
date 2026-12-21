@@ -5751,7 +5751,17 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private async returnToIdle(tenantId: string, sessionId: string): Promise<void> {
-    this.setSessionState(sessionId, "Idle", Date.now());
+    const { sessionLifecycleDues, suspendedDisks } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    this.ctx.storage.transactionSync(() => {
+      const retained = db
+        .select({ sessionId: suspendedDisks.sessionId })
+        .from(suspendedDisks)
+        .where(eq(suspendedDisks.sessionId, sessionId))
+        .get();
+      this.setSessionState(sessionId, retained === undefined ? "Idle" : "Suspended", Date.now());
+      db.delete(sessionLifecycleDues).where(eq(sessionLifecycleDues.sessionId, sessionId)).run();
+    });
     await this.evictionSettled(tenantId, sessionId);
   }
 

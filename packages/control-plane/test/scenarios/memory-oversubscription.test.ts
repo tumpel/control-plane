@@ -256,7 +256,7 @@ test("a heartbeat and a later start's drain racing for one queued start waiting 
   host.report({ memoryHeldMib: 2048 });
   await host.beats();
   const waiting = await world.startSession({ prompt: "needs the room", tags: [] });
-  host.take("BoxTeardown");
+  host.take("BoxSuspend");
   await host.dropsIdleBox(idle);
   assert.equal(host.holds("TurnOffer"), false);
 
@@ -322,12 +322,12 @@ test("a setup moved by a heartbeat while the old host's dispatch waits is offere
   const started = await world.fetch(world.owner, "POST", "/v1/claude-setups", JSON.stringify({ secretSetId }));
   assert.equal(started.status, 200, await started.clone().text());
   const { claudeSetupId } = ClaudeSetupSchema.parse(await started.json());
-  small.take("BoxTeardown");
+  small.take("BoxSuspend");
   await small.dropsIdleBox(onSmall);
   assert.equal(small.holds("ClaudeSetupBoxOffer"), false);
 
   const entry = gateFirstHostEntry(t, world, /\.offerRoomedSetup \(/);
-  const evicting = arrives(t, busy, "BoxTeardown");
+  const evicting = arrives(t, busy, "BoxSuspend");
   const raised = patchRequest(world, small.hostId, 3);
   try {
     await entry.reached;
@@ -338,7 +338,7 @@ test("a setup moved by a heartbeat while the old host's dispatch waits is offere
   }
   assert.equal((await raised).status, 200);
   await world.settle();
-  busy.take("BoxTeardown");
+  busy.take("BoxSuspend");
   await busy.dropsIdleBox(onBusy);
   busy.report({ memoryHeldMib: 0 });
   await busy.beats();

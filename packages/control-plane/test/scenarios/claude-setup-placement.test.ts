@@ -44,7 +44,7 @@ test("a setup box short of memory evicts an idle Auto box and is offered once th
 
   assert.equal(started.status, 200, await started.clone().text());
   const { claudeSetupId } = ClaudeSetupSchema.parse(await started.json());
-  assert.deepEqual(host.take("BoxTeardown"), { type: "BoxTeardown", sessionId: idle.sessionId, boxId: idle.boxId });
+  assert.deepEqual(host.take("BoxSuspend"), { type: "BoxSuspend", sessionId: idle.sessionId, boxId: idle.boxId });
   assert.equal(host.holds("ClaudeSetupBoxOffer"), false);
   await host.dropsIdleBox(idle);
   assert.equal(host.holds("ClaudeSetupBoxOffer"), false, "the host has not yet reported the evicted box's memory free");
@@ -68,7 +68,7 @@ test("a setup box still short of memory once its evicted box is gone fails NoHos
 
   const started = await startSetup(world);
   const { claudeSetupId } = ClaudeSetupSchema.parse(await started.json());
-  host.take("BoxTeardown");
+  host.take("BoxSuspend");
   await host.dropsIdleBox(idle);
   await host.beats();
 
@@ -98,7 +98,7 @@ test("a setup box still short of memory once its evicted box is gone moves to an
 
   const started = await startSetup(world);
   const { claudeSetupId } = ClaudeSetupSchema.parse(await started.json());
-  small.take("BoxTeardown");
+  small.take("BoxSuspend");
   await small.dropsIdleBox(idle);
   busy.report({ memoryHeldMib: 0 });
   await busy.beats();

@@ -26,7 +26,7 @@ test("a turn waits for capacity and is offered with the same write counts as mai
   const waiting = await world.sendTurn(session.sessionId, "resume the epic");
   await world.settle();
   const wait = world.tenantRowsWritten() - beforeWait;
-  assert.deepEqual(host.take("BoxTeardown"), { type: "BoxTeardown", sessionId: crew.sessionId, boxId: crew.boxId });
+  assert.deepEqual(host.take("BoxSuspend"), { type: "BoxSuspend", sessionId: crew.sessionId, boxId: crew.boxId });
   assert.equal(host.holds("TurnOffer"), false);
 
   const beforeRelease = world.tenantRowsWritten();

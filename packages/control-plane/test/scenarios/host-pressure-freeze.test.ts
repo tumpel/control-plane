@@ -61,6 +61,11 @@ for (const { floor, usage, diskRoom, detail } of PRESSURES) {
     assert.equal((await world.session(cold.sessionId)).state, "Stopped");
 
     await host.reports(usage, diskRoom);
+    if (floor === "memory") {
+      const warmBox = { sessionId: warm.sessionId, boxId: warmOffer.boxId };
+      assert.deepEqual(host.take("BoxSuspend"), { type: "BoxSuspend", ...warmBox });
+      await host.says({ type: "BoxSuspended", ...warmBox, diskBytes: 1_073_741_824 });
+    }
     const turns = turnCount(world);
 
     const [persona] = listItems(PersonaSummarySchema).parse(
@@ -142,6 +147,8 @@ for (const { floor, usage, diskRoom, detail } of PRESSURES) {
     await frozen.claims(idle);
     await frozen.finishes(idle);
     await frozen.reports({ memoryHeldMib: FULL, ...usage }, diskRoom);
+    const idleBox = { type: "BoxSuspend", sessionId: idle.sessionId, boxId: idle.boxId };
+    if (floor === "memory") assert.deepEqual(frozen.take("BoxSuspend"), idleBox);
     const updating = await world.online(world.owner, "updating", { oversubscribed: true });
     await reserveNoMore(world, updating.hostId);
     const moving = await world.startSession({ prompt: "move with the update", tags: [] });
@@ -160,7 +167,7 @@ for (const { floor, usage, diskRoom, detail } of PRESSURES) {
     assert.equal(frozen.holds("TurnOffer"), false);
 
     await frozen.reports({ memoryHeldMib: FULL, ...RECOVERED }, RECOVERED_DISK);
-    assert.deepEqual(frozen.take("BoxTeardown"), { type: "BoxTeardown", sessionId: idle.sessionId, boxId: idle.boxId });
+    if (floor === "disk") assert.deepEqual(frozen.take("BoxSuspend"), idleBox);
     await frozen.dropsIdleBox(idle);
     await frozen.reports({ memoryHeldMib: FULL - BoxMemoryLimit.DefaultMib });
     assert.equal(frozen.takeOffer().turnId, offer.turnId);
