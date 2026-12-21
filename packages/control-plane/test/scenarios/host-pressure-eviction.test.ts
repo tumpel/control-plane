@@ -54,7 +54,24 @@ test("memory pressure suspends the Idle session whose turn ended earliest, one a
   assert.match("detail" in evicted ? evicted.detail : "", /ran short of memory with 1000 MiB free/);
   assert.deepEqual(host.take("TurnCancel"), { type: "TurnCancel", turnId: running.turnId });
   assert.equal(await state(world, sessionId), "Stopping");
+  assert.equal(host.holds("SnapshotRequest"), false, "the snapshot waits until the host ends the turn");
 
+  await host.says({
+    type: "TurnFailed",
+    turnId: running.turnId,
+    reason: "Cancelled",
+    detail: "the host ended the turn",
+    failedAt: new Date().toISOString(),
+  });
+  assert.equal((await world.turn(running.turnId)).state, "Failed");
+  await host.says({
+    type: "TurnFailed",
+    turnId: running.turnId,
+    reason: "Cancelled",
+    detail: "the host ended the turn",
+    failedAt: new Date().toISOString(),
+  });
+  assert.equal(host.received("SnapshotRequest").length, 1, "a repeated TurnFailed asks for no second snapshot");
   await host.answersSnapshot(sessionId);
   assert.deepEqual(host.take("BoxSuspend"), { type: "BoxSuspend", sessionId, boxId: running.boxId });
   await host.says({ type: "BoxSuspended", sessionId, boxId: running.boxId, diskBytes: DISK_BYTES });

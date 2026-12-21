@@ -398,6 +398,42 @@ test("a host still short of memory after evicting every Idle box refuses MemoryF
   assert.deepEqual(reasons(placement), [["memory", "MemoryFull"]]);
 });
 
+test("a host that needs two Idle boxes for room evicts only the oldest, and evicts none while a box on it is stopping", () => {
+  const host = { ...HOST, hostId: "budget", name: "budget" };
+  const usage = usageOf("budget", { memoryBudgetMib: 6144, memoryHeldMib: 6144 });
+  const box = { ...BOX, boxMemoryMib: 4096 };
+  const held = [
+    { ...heldBox("auto-new", "budget", true, 3), boxMemoryMib: 2048 },
+    { ...heldBox("auto-old", "budget", true, 2), boxMemoryMib: 2048 },
+  ];
+  const placement = placeSession([host], [usage], AMD64_IMAGES, () => box, held);
+  assert.deepEqual(placement.kind === "Placed" && placement.evict.map((each) => each.sessionId), ["auto-old"]);
+
+  const stopping = { ...heldBox("stopping", "budget", false, 1), boxMemoryMib: 2048, stopping: true };
+  const waiting = placeSession([host], [usage], AMD64_IMAGES, () => box, [stopping, ...held], [stopping]);
+  assert.deepEqual(waiting.kind === "Placed" && waiting.evict.map((each) => each.sessionId), ["stopping"]);
+});
+
+test("suspending an Idle box frees its memory but not its disk, so a host short of disk refuses NoDisk", () => {
+  const host = { ...HOST, hostId: "disk", name: "disk" };
+  const usage = usageOf("disk", { diskBudgetMib: 65_536, diskHeldMib: 65_536 });
+  const placement = placeSession([host], [usage], AMD64_IMAGES, () => BOX, [heldBox("idle", "disk", true, 1)]);
+  assert.deepEqual(reasons(placement), [["disk", "NoDisk"]]);
+});
+
+test("stopping a Suspended disk adds its size to the reported free disk, so a host just under its floor makes room", () => {
+  const host = { ...HOST, hostId: "floor", name: "floor" };
+  const usage = usageOf("floor", {
+    channelProtocol: 58,
+    diskHeldMib: 10_000,
+    diskFree: { state: "Reported", diskAvailableMib: 16_384 + 8191, diskFloorMib: 16_384 },
+  });
+  assert.deepEqual(reasons(placeSession([host], [usage], AMD64_IMAGES, () => BOX, [])), [["floor", "NoDisk"]]);
+  const disks = [retainedDisk("suspended", "floor", 1, 10_000)];
+  const placement = placeSession([host], [usage], AMD64_IMAGES, () => BOX, [], [], disks);
+  assert.deepEqual(placement.kind === "Placed" && placement.evict.map((each) => each.sessionId), ["suspended"]);
+});
+
 test("a stopping box makes room only when it is passed as coming, and is never evicted", () => {
   const hosts = [{ ...HOST, hostId: "full", name: "full" }];
   const usages = [usageOf("full", { memoryBudgetMib: ONE_BOX, memoryHeldMib: ONE_BOX })];

@@ -1070,6 +1070,13 @@ export abstract class TenantSubscriptions extends TenantSessions {
     return subscription;
   }
 
+  protected override retireSession(sessionId: string, by: "Stop" | "Archive"): void {
+    super.retireSession(sessionId, by);
+    if (by !== "Archive") return;
+    const now = Date.now();
+    for (const row of this.openSubscriptions(sessionId)) this.end(row, "SessionArchived", now);
+  }
+
   private openSubscriptions(sessionId: string): SubscriptionRow[] {
     return selectSubscriptions(durableDb(this.ctx.storage, tenantSchema), { sessionId, open: true }).all();
   }

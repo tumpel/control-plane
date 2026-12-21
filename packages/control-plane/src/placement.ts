@@ -176,15 +176,15 @@ const withHeld = (usage: ReportedHostUsage, held: readonly HeldBox[]): ReportedH
 });
 
 const freeing = (usage: ReportedHostUsage, victims: readonly HeldBox[]): ReportedHostUsage => {
-  const live = victims.filter((each) => !each.retained);
+  const suspended = victims.filter((each) => !each.retained);
   const deleted = victims.filter((each) => each.retained).reduce((sum, each) => sum + each.boxDiskMib, 0);
   return {
     ...usage,
-    boxesWarm: usage.boxesWarm - live.length,
-    memoryHeldMib: usage.memoryHeldMib - live.reduce((sum, each) => sum + each.boxMemoryMib, 0),
-    diskHeldMib: usage.diskHeldMib - victims.reduce((sum, each) => sum + each.boxDiskMib, 0),
+    boxesWarm: usage.boxesWarm - suspended.length,
+    memoryHeldMib: usage.memoryHeldMib - suspended.reduce((sum, each) => sum + each.boxMemoryMib, 0),
+    diskHeldMib: usage.diskHeldMib - deleted,
     diskAllowanceHeldMib:
-      usage.diskAllowanceHeldMib - live.reduce((sum, each) => sum + diskAllowanceMib(each.boxDiskMib), 0),
+      usage.diskAllowanceHeldMib - suspended.reduce((sum, each) => sum + diskAllowanceMib(each.boxDiskMib), 0),
     diskFree:
       usage.diskFree.state === "Reported"
         ? { ...usage.diskFree, diskAvailableMib: usage.diskFree.diskAvailableMib + deleted }
@@ -391,7 +391,12 @@ export const placeSession = (
       incoming.filter((each) => each.hostId === hostId),
     );
     if ("evict" in placed)
-      return { kind: "Placed", host: short.host, evict: placed.evict.filter((each) => each.evictable), box };
+      return {
+        kind: "Placed",
+        host: short.host,
+        evict: placed.evict.some((each) => each.evictable) ? placed.evict.slice(0, 1) : [],
+        box,
+      };
   }
   return { kind: "Refused", hosts: assessed.filter((each): each is Unplaceable => each.kind === "Unplaceable") };
 };

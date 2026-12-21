@@ -723,7 +723,7 @@ const CALLER_CHECKED: ReadonlySet<string> = new Set([
 
 const protocolOf = (operation: string): { Oldest: number; Version: number } =>
   operation === "hostMessage" || operation === "prepareOffer" || CALLER_CHECKED.has(operation)
-    ? { Oldest: TenantApiProtocol.Version, Version: TenantApiProtocol.Version }
+    ? { Oldest: TenantApiProtocol.Version - 1, Version: TenantApiProtocol.Version }
     : TenantApiProtocol;
 
 const invalid = (operation: string, error: z.ZodError): TenantRefusal => ({

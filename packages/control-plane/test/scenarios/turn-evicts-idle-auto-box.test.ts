@@ -8,21 +8,32 @@ import { type TurnOffer, World } from "./harness/world.ts";
 
 const BOX = BoxMemoryLimit.DefaultMib;
 const DISK = BoxDiskLimit.DefaultMib;
+const MIB = 1024 ** 2;
+const IDLE_SECONDS = 300;
 
-test("a start short of disk snapshots and evicts an idle Auto box whose last snapshot failed", async (t) => {
+test("a start short of disk tears down the host's retained disk and is offered once the host deletes it", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "full", { usage: { ...DEFAULT_USAGE, diskBudgetMib: DISK } });
 
   await world.startSession({ prompt: "keep work on the box", tags: [] });
-  const idle = host.takeOffer();
-  await host.claims(idle);
-  await host.completes(idle);
-  await failsSnapshot(host, SnapshotRequestSchema.parse(host.take("SnapshotRequest")).snapshotId);
-  await failsSnapshot(host, SnapshotRequestSchema.parse(host.take("SnapshotRequest")).snapshotId);
-  assert.equal(host.holds("SnapshotRequest"), false);
-  assert.equal((await world.session(idle.sessionId)).state, "Idle");
-  host.report({ memoryHeldMib: BOX, diskHeldMib: DISK });
+  const retained = host.takeOffer();
+  await host.claims(retained);
+  await host.finishes(retained);
+  await world.tick(IDLE_SECONDS * 1000);
+  assert.deepEqual(host.take("BoxSuspend"), {
+    type: "BoxSuspend",
+    sessionId: retained.sessionId,
+    boxId: retained.boxId,
+  });
+  await host.says({
+    type: "BoxSuspended",
+    sessionId: retained.sessionId,
+    boxId: retained.boxId,
+    diskBytes: DISK * MIB,
+  });
+  assert.equal((await world.session(retained.sessionId)).state, "Suspended");
+  host.report({ memoryHeldMib: 0, diskHeldMib: 0, suspendedDiskMib: DISK });
   await world.settle();
 
   const { started } = StartSessionResultSchema.parse(
@@ -31,27 +42,27 @@ test("a start short of disk snapshots and evicts an idle Auto box whose last sna
   assert.equal(started.kind, "Started", JSON.stringify(started));
   const { session, turn } = started.started;
 
-  assert.equal((await world.session(idle.sessionId)).state, "Stopping");
-  assert.equal(host.holds("SnapshotRequest"), true);
-  assert.equal(host.holds("BoxTeardown"), false);
-  assert.equal(host.holds("TurnOffer"), false);
-  await host.answersSnapshot(idle.sessionId);
-  assert.deepEqual(host.take("BoxSuspend"), { type: "BoxSuspend", sessionId: idle.sessionId, boxId: idle.boxId });
+  assert.equal((await world.session(retained.sessionId)).state, "Stopping");
+  assert.deepEqual(host.take("BoxTeardown"), {
+    type: "BoxTeardown",
+    sessionId: retained.sessionId,
+    boxId: retained.boxId,
+  });
   assert.equal(host.holds("TurnOffer"), false);
 
-  await host.dropsIdleBox(idle);
-  assert.equal((await world.session(idle.sessionId)).state, "Stopped");
-  host.report({ memoryHeldMib: 0, diskHeldMib: 0 });
+  await host.dropsIdleBox(retained);
+  assert.equal((await world.session(retained.sessionId)).state, "Stopped");
+  host.report({ suspendedDiskMib: 0 });
   await world.settle();
 
   const offered = host.takeOffer();
   assert.deepEqual([offered.sessionId, offered.turnId], [session.sessionId, turn.turnId]);
 });
 
-test("a failed eviction snapshot leaves the box Idle and keeps the start queued until the evicted box's BoxGone frees room", async (t) => {
+test("a failed eviction snapshot leaves the box Idle and keeps the start queued until the host suspends the evicted box", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "full", { usage: { ...DEFAULT_USAGE, diskBudgetMib: DISK } });
+  const host = await world.online(world.owner, "full", { usage: { ...DEFAULT_USAGE, memoryBudgetMib: BOX } });
 
   await world.startSession({ prompt: "keep work on the box", tags: [] });
   const idle = host.takeOffer();
@@ -61,7 +72,7 @@ test("a failed eviction snapshot leaves the box Idle and keeps the start queued 
   await failsSnapshot(host, SnapshotRequestSchema.parse(host.take("SnapshotRequest")).snapshotId);
   assert.equal(host.holds("SnapshotRequest"), false);
   assert.equal((await world.session(idle.sessionId)).state, "Idle");
-  host.report({ memoryHeldMib: BOX, diskHeldMib: DISK });
+  host.report({ memoryHeldMib: BOX });
   await world.settle();
 
   const { started } = StartSessionResultSchema.parse(
@@ -85,8 +96,9 @@ test("a failed eviction snapshot leaves the box Idle and keeps the start queued 
 
   await host.answersSnapshot(idle.sessionId);
   assert.deepEqual(host.take("BoxSuspend"), { type: "BoxSuspend", sessionId: idle.sessionId, boxId: idle.boxId });
-  await host.dropsIdleBox(idle);
-  host.report({ memoryHeldMib: 0, diskHeldMib: 0 });
+  await host.says({ type: "BoxSuspended", sessionId: idle.sessionId, boxId: idle.boxId, diskBytes: DISK * MIB });
+  assert.equal((await world.session(idle.sessionId)).state, "Suspended");
+  host.report({ memoryHeldMib: 0, suspendedDiskMib: DISK });
   await world.settle();
 
   const offered = host.takeOffer();

@@ -78,19 +78,27 @@ for (const operation of [
   "createSecretSet",
   "setSecretMember",
   "removeSecretMember",
+  "hostMessage",
+  "prepareOffer",
 ]) {
-  for (const version of [TenantApiProtocol.Oldest, TenantApiProtocol.Version - 1]) {
+  for (const version of [TenantApiProtocol.Oldest, TenantApiProtocol.Version - 2]) {
     test(`the tenant durable object refuses ${operation} at Tenant API version ${version}`, async () => {
       assert.deepEqual(await serve({ tenantApiVersion: version, operation, input: {} }), {
         response: {
           refusal: "TenantApiVersionUnsupported",
-          oldestTenantApiVersion: TenantApiProtocol.Version,
+          oldestTenantApiVersion: TenantApiProtocol.Version - 1,
           tenantApiVersion: TenantApiProtocol.Version,
         },
         resets: 0,
       });
     });
   }
+
+  test(`the tenant durable object still takes ${operation} from a Worker one Tenant API version behind during a deploy`, async () => {
+    const { response, resets } = await serve({ tenantApiVersion: TenantApiProtocol.Version - 1, operation, input: {} });
+    assert.equal("refusal" in response && response.refusal, "TenantRequestInvalid");
+    assert.equal(resets, 0);
+  });
 }
 
 test("an unknown operation is refused and resets the stale instance", async () => {

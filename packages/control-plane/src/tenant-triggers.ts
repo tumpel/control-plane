@@ -10,7 +10,7 @@ import {
   TriggerSummarySchema,
   type UpdateTriggerResultSchema,
 } from "@tumpel/schemas";
-import { and, count, eq, exists, inArray, isNull, lte, ne, notExists, or, type SQL, sql } from "drizzle-orm";
+import { and, count, eq, inArray, isNull, lte, ne, or, type SQL, sql } from "drizzle-orm";
 import type { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
 import type { ConfigTrigger } from "./configs.ts";
@@ -254,37 +254,18 @@ export abstract class TenantTriggers extends TenantWebhooks {
 
   protected override retireSession(sessionId: string, by: "Stop" | "Archive"): void {
     super.retireSession(sessionId, by);
-    if (by === "Archive" || this.subscriptionsEnded(sessionId)) this.retireTargets(sessionId);
+    if (by === "Archive" || !this.subscriptionOpen(sessionId)) this.retireTargets(sessionId);
   }
 
-  private subscriptionsEnded(sessionId: string): boolean {
+  private subscriptionOpen(sessionId: string): boolean {
     const { subscriptions, subscriptionEnds } = tenantSchema;
-    const db = this.db();
-    const ofSession = eq(subscriptions.sessionId, sessionId);
-    const ended = eq(subscriptionEnds.subscriptionId, subscriptions.subscriptionId);
     return (
-      db
-        .select({ sessionId: sessions.sessionId })
-        .from(sessions)
-        .where(
-          and(
-            eq(sessions.sessionId, sessionId),
-            exists(
-              db
-                .select({ subscriptionId: subscriptions.subscriptionId })
-                .from(subscriptions)
-                .innerJoin(subscriptionEnds, ended)
-                .where(ofSession),
-            ),
-            notExists(
-              db
-                .select({ subscriptionId: subscriptions.subscriptionId })
-                .from(subscriptions)
-                .leftJoin(subscriptionEnds, ended)
-                .where(and(ofSession, isNull(subscriptionEnds.subscriptionId))),
-            ),
-          ),
-        )
+      this.db()
+        .select({ subscriptionId: subscriptions.subscriptionId })
+        .from(subscriptions)
+        .leftJoin(subscriptionEnds, eq(subscriptionEnds.subscriptionId, subscriptions.subscriptionId))
+        .where(and(eq(subscriptions.sessionId, sessionId), isNull(subscriptionEnds.subscriptionId)))
+        .limit(1)
         .get() !== undefined
     );
   }
