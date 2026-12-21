@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  PersonaSchema,
+  PersonaSummarySchema,
   PrepareOfferResultSchema,
   ProblemSchema,
   StartedSessionSchema,
@@ -9,6 +9,7 @@ import {
 } from "@tumpel/schemas";
 import { z } from "zod";
 import { RELEASE_CACHE_MS } from "../../src/releases.ts";
+import { listItems } from "../listed.ts";
 import { GITHUB_TOKEN_PREFIX, installApp } from "./harness/github.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { type Host, type Member, PRINCIPAL_ID, SETTINGS, TENANT_ID, type TurnOffer, World } from "./harness/world.ts";
@@ -119,7 +120,7 @@ test("a busy Foreman records a refused start and skips prebuilds, unreadable rel
 
   const personas = await world.fetch(world.owner, "GET", "/v1/personas");
   assert.equal(personas.status, 200);
-  const persona = PersonaSchema.array()
+  const persona = listItems(PersonaSummarySchema)
     .parse(await personas.json())
     .find((each) => each.personaId === personaId);
   assert.ok(persona);

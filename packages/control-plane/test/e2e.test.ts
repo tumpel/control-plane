@@ -12,11 +12,13 @@ import {
   OAuthErrorSchema,
   OAuthTokenSchema,
   PersonaSchema,
+  PersonaSummarySchema,
   ProblemSchema,
   WhoamiSchema,
 } from "@tumpel/schemas";
 import { createTestHarness, type TestHarness } from "wrangler";
 import { z } from "zod";
+import { listItems } from "./listed.ts";
 import { pollInterval, TEST_SETTINGS } from "./timing.ts";
 
 const AUDIENCE = "tumpel-e2e";
@@ -187,14 +189,14 @@ test("a signed-in owner signs up, logs a device in, and is the same principal ov
   const devices = await call("/v1/devices", { headers: bearer });
   assert.equal(devices.status, 200);
   assert.deepEqual(
-    DeviceSchema.array()
+    listItems(DeviceSchema)
       .parse(await devices.json())
       .map((listed) => [listed.deviceId, listed.name]),
     [[device.deviceId, "e2e laptop"]],
   );
   const listedPersonas = await call("/v1/personas", { headers: bearer });
   assert.equal(listedPersonas.status, 200);
-  const personas = PersonaSchema.array().parse(await listedPersonas.json());
+  const personas = listItems(PersonaSummarySchema).parse(await listedPersonas.json());
   assert.deepEqual(
     personas.map((persona) => [persona.tenantId, persona.name]),
     [[owner.tenant.tenantId, "Default"]],

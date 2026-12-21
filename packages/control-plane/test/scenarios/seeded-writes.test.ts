@@ -18,6 +18,7 @@ import {
   OAuthGrantSchema,
   PersonaFileUploadSchema,
   PersonaSchema,
+  PersonaSummarySchema,
   PrincipalSchema,
   PushSubscriptionSchema,
   RulingSchema,
@@ -30,10 +31,12 @@ import {
   TriggerSchema,
   TriggerTestResultSchema,
   TurnSchema,
+  TurnSummarySchema,
   WebhookEndpointSchema,
   WhoamiSchema,
 } from "@tumpel/schemas";
 import { CLAUDE_CODE_VERSION } from "../../src/harness-catalog.ts";
+import { listItems } from "../listed.ts";
 import { World } from "./harness/world.ts";
 
 const seeded = async (t: TestContext): Promise<World> => {
@@ -63,7 +66,7 @@ test("Personas_create adds a persona next to the seeded ones", async (t) => {
   const created = PersonaSchema.parse(
     await send(world, "POST", "/v1/personas", { name: "seeded-new", harness: "Codex", secretSetId, connectorIds: [] }),
   );
-  const listed = PersonaSchema.array().parse(await send(world, "GET", "/v1/personas"));
+  const listed = listItems(PersonaSummarySchema).parse(await send(world, "GET", "/v1/personas"));
   assert.deepEqual(listed.find(({ personaId }) => personaId === created.personaId)?.name, "seeded-new");
   assert.equal(listed.length, world.known.personaIds.length + 1);
 });
@@ -272,7 +275,7 @@ test("HarnessCatalog_pin and HarnessCatalog_unpin change the seeded pins", async
   );
   assert.equal(pinned.harnessVersion, CLAUDE_CODE_VERSION);
   await send(world, "DELETE", "/v1/harnesses/pins/Codex");
-  const pins = EffectiveHarnessVersionSchema.array().parse(await send(world, "GET", "/v1/harnesses/pins"));
+  const pins = listItems(EffectiveHarnessVersionSchema).parse(await send(world, "GET", "/v1/harnesses/pins"));
   assert.equal(pins.find(({ harness }) => harness === "Codex")?.pinned, false);
   assert.deepEqual(
     pins.find(({ harness }) => harness === "ClaudeCode"),
@@ -317,7 +320,7 @@ test("EnrolmentTokens_mint and EnrolmentTokens_revoke change the seeded enrolmen
     await send(world, "POST", "/v1/enrolment-tokens", { expiresInSeconds: 600 }),
   );
   const ids = async (): Promise<string[]> =>
-    EnrolmentTokenSchema.array()
+    listItems(EnrolmentTokenSchema)
       .parse(await send(world, "GET", "/v1/enrolment-tokens"))
       .map(({ enrolmentTokenId }) => enrolmentTokenId);
   assert.ok((await ids()).includes(minted.enrolmentToken.enrolmentTokenId));
@@ -331,7 +334,7 @@ test("Invitations_create and Invitations_revoke change the seeded invitations", 
     await send(world, "POST", "/v1/invitations", { email: "new-member@acme.test", role: "Member" }),
   );
   const emails = async (): Promise<string[]> =>
-    InvitationSchema.array()
+    listItems(InvitationSchema)
       .parse(await send(world, "GET", "/v1/invitations"))
       .map(({ email }) => email);
   assert.ok((await emails()).includes("new-member@acme.test"));
@@ -343,7 +346,7 @@ test("Members_remove removes a seeded member", async (t) => {
   const world = await seeded(t);
   const principalId = world.known.memberPrincipalIds[1];
   await send(world, "DELETE", `/v1/members/${principalId}`);
-  const members = PrincipalSchema.array().parse(await send(world, "GET", "/v1/members"));
+  const members = listItems(PrincipalSchema).parse(await send(world, "GET", "/v1/members"));
   assert.equal(
     members.some((member) => member.principalId === principalId),
     false,
@@ -352,21 +355,21 @@ test("Members_remove removes a seeded member", async (t) => {
 
 test("Devices_revoke revokes a seeded device of the owner", async (t) => {
   const world = await seeded(t);
-  const devices = DeviceSchema.array().parse(await send(world, "GET", "/v1/devices"));
+  const devices = listItems(DeviceSchema).parse(await send(world, "GET", "/v1/devices"));
   const laptop = devices.find(({ name }) => name.includes("laptop"));
   assert.ok(laptop);
   await send(world, "DELETE", `/v1/devices/${laptop.deviceId}`);
-  const left = DeviceSchema.array().parse(await send(world, "GET", "/v1/devices"));
+  const left = listItems(DeviceSchema).parse(await send(world, "GET", "/v1/devices"));
   assert.equal(left.length, devices.length - 1);
 });
 
 test("OAuthGrants_revoke revokes a seeded grant", async (t) => {
   const world = await seeded(t);
-  const grants = OAuthGrantSchema.array().parse(await send(world, "GET", "/v1/oauth-grants"));
+  const grants = listItems(OAuthGrantSchema).parse(await send(world, "GET", "/v1/oauth-grants"));
   const [grant] = grants;
   assert.ok(grant);
   await send(world, "DELETE", `/v1/oauth-grants/${grant.grantId}`);
-  const left = OAuthGrantSchema.array().parse(await send(world, "GET", "/v1/oauth-grants"));
+  const left = listItems(OAuthGrantSchema).parse(await send(world, "GET", "/v1/oauth-grants"));
   assert.equal(
     left.some(({ grantId }) => grantId === grant.grantId),
     false,
@@ -485,7 +488,7 @@ test("Turns_steer steers a running turn on the seeded world", async (t) => {
   const path = `/v1/turns/${started.turn.turnId}/steers`;
   const steer = SteerSchema.parse(await send(world, "POST", path, { prompt: "run the tests first" }));
   assert.equal(steer.state, "Pending");
-  const steers = SteerSchema.array().parse(await send(world, "GET", path));
+  const steers = listItems(SteerSchema).parse(await send(world, "GET", path));
   assert.deepEqual(
     steers.map(({ steerId }) => steerId),
     [steer.steerId],
@@ -508,8 +511,9 @@ test("Turns_send queues the next turn of a seeded-world session behind the runni
   await host.claims(host.takeOffer());
   const path = `/v1/sessions/${started.session.sessionId}`;
   const sent = TurnSchema.parse(await send(world, "POST", `${path}/turns`, { prompt: "try again" }));
-  const turns = TurnSchema.array().parse(await send(world, "GET", `${path}/turns`));
-  assert.ok(turns.some(({ turnId, prompt }) => turnId === sent.turnId && prompt === "try again"));
+  const turns = listItems(TurnSummarySchema).parse(await send(world, "GET", `${path}/turns`));
+  assert.ok(turns.some(({ turnId }) => turnId === sent.turnId));
+  assert.equal(TurnSchema.parse(await send(world, "GET", `/v1/turns/${sent.turnId}`)).prompt, "try again");
 });
 
 test("Sessions_stop stops a running seeded-world session and cancels its turn", async (t) => {
@@ -573,7 +577,7 @@ test("Personas_patchFile and Personas_uploadFile add files to a seeded persona",
   const patched = PersonaSchema.parse(
     await send(world, "POST", `${path}/file-patches`, {
       kind: "Put",
-      file: { source: "Inline", path: ".claude/CLAUDE.md", content },
+      file: { source: "Inline", mediaType: "text/plain", path: ".claude/CLAUDE.md", content },
     }),
   );
   assert.deepEqual(
@@ -636,7 +640,7 @@ test("PushSubscriptions_create and PushSubscriptions_delete change the seeded pu
     }),
   );
   const ids = async (): Promise<string[]> =>
-    PushSubscriptionSchema.array()
+    listItems(PushSubscriptionSchema)
       .parse(await send(world, "GET", "/v1/push-subscriptions"))
       .map(({ pushSubscriptionId }) => pushSubscriptionId);
   assert.ok((await ids()).includes(created.pushSubscriptionId));
@@ -666,7 +670,7 @@ test("Triggers_test matches a draft GitHub trigger against a payload on the seed
 test("Hosts_enrol enrols a host next to the seeded ones", async (t) => {
   const world = await seeded(t);
   const { hostId } = await world.enrol(world.owner, "enrolled-new");
-  const hosts = HostSchema.array().parse(await send(world, "GET", "/v1/hosts"));
+  const hosts = listItems(HostSchema).parse(await send(world, "GET", "/v1/hosts"));
   assert.equal(hosts.length, world.known.hostIds.length + 1);
   assert.ok(hosts.some((host) => host.hostId === hostId));
 });
@@ -709,6 +713,6 @@ test("Invitations_accept adds an invited person to the seeded members", async (t
   const accepted = await world.postJson("/v1/invitations/accept", { token }, world.browser("newbie@acme.test"));
   assert.equal(accepted.status, 200, await accepted.clone().text());
   assert.equal(WhoamiSchema.parse(await accepted.json()).principal.role, "Member");
-  const members = PrincipalSchema.array().parse(await send(world, "GET", "/v1/members"));
+  const members = listItems(PrincipalSchema).parse(await send(world, "GET", "/v1/members"));
   assert.ok(members.some(({ email }) => email === "newbie@acme.test"));
 });

@@ -1,8 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PersonaSchema, SecretSetSchema, SessionPageSchema, StartedSessionSchema } from "@tumpel/schemas";
+import {
+  PersonaSchema,
+  PersonaSummarySchema,
+  SecretSetSchema,
+  SessionPageSchema,
+  StartedSessionSchema,
+} from "@tumpel/schemas";
 import type { z } from "zod";
 import { newId } from "../../src/id.ts";
+import { listItems } from "../listed.ts";
 import { World } from "./harness/world.ts";
 import { tool } from "./trigger-fixtures.ts";
 
@@ -90,7 +97,7 @@ test("sessions.list pages the most recently updated first by default with a curs
   const badOrder = await world.fetch(world.owner, "GET", "/v1/sessions?limit=50&order=Sideways");
   assert.equal(badOrder.status, 400);
 
-  const defaultPersona = PersonaSchema.array()
+  const defaultPersona = listItems(PersonaSummarySchema)
     .parse(await (await world.fetch(world.owner, "GET", "/v1/personas")).json())
     .map((persona) => persona.personaId)
     .at(0);

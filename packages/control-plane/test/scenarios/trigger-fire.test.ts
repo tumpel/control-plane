@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { type TestContext, test } from "node:test";
-import { TriggerSchema, WhoamiWithEndpointSchema } from "@tumpel/schemas";
+import { TriggerSchema, TriggerSummarySchema, WhoamiWithEndpointSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { newId } from "../../src/id.ts";
+import { listItems } from "../listed.ts";
 import { INSTALLATION_ID, installApp } from "./harness/github.ts";
 import { TENANT_ID, type World } from "./harness/world.ts";
 import { startBox } from "./signal-fixtures.ts";
@@ -652,7 +653,7 @@ test("a fresh Foreman follows its pull request through checks, review, push and 
   );
   const remaining = await tool(world, member, "tumpel_trigger_list", {});
   assert.ok(remaining.ok, remaining.text);
-  assert.deepEqual(TriggerSchema.array().parse(JSON.parse(remaining.text)), []);
+  assert.deepEqual(listItems(TriggerSummarySchema).parse(JSON.parse(remaining.text)), []);
   assert.deepEqual(host.received("TurnOffer"), []);
   await end(merged);
 });

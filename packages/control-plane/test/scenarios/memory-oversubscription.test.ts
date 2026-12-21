@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
 import {
   ClaudeSetupSchema,
-  PersonaSchema,
+  PersonaSummarySchema,
   ProblemSchema,
   SecretSetSchema,
   StartSessionResultSchema,
@@ -10,6 +10,7 @@ import {
   TurnSchema,
 } from "@tumpel/schemas";
 import { RELEASE_CACHE_MS } from "../../src/releases.ts";
+import { listItems } from "../listed.ts";
 import { request } from "./harness/server.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { World } from "./harness/world.ts";
@@ -21,7 +22,7 @@ const startOnHeldHost = async (t: TestContext) => {
   const usage = { ...DEFAULT_USAGE, memoryBudgetMib: 36130, memoryHeldMib: 34816, memoryAvailableMib: 34787 };
   const host = await world.online(world.owner, "host-1", { oversubscribed: true, usage });
   const listed = await world.fetch(world.owner, "GET", "/v1/personas");
-  const [persona] = PersonaSchema.array().parse(await listed.json());
+  const [persona] = listItems(PersonaSummarySchema).parse(await listed.json());
   assert.ok(persona);
   const sized = await world.fetch(
     world.owner,

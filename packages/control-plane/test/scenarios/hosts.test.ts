@@ -12,6 +12,7 @@ import {
   ReportedHostUsageSchema,
 } from "@tumpel/schemas";
 import { z } from "zod";
+import { listItems } from "../listed.ts";
 import { hostKey } from "./harness/supervisor.ts";
 import { LIMITS, type Member, SETTINGS, World } from "./harness/world.ts";
 
@@ -89,7 +90,7 @@ test("a host enrols with a one-time token, holds its channel, reads Degraded whe
   const supervisor = await world.connect(host.hostId, key);
   await reads(host.hostId, "Online");
   assert.deepEqual(
-    HostSchema.array()
+    listItems(HostSchema)
       .parse(await getJson("/v1/hosts"))
       .filter((row) => row.hostId === host.hostId)
       .map((row) => row.state),
@@ -114,7 +115,7 @@ test("a host enrols with a one-time token, holds its channel, reads Degraded whe
   assert.equal((await supervisor.closed()).code, CloseCode.Revoked);
   assert.equal((await readHost(host.hostId)).state, "Revoked");
   assert.deepEqual(
-    ReportedHostUsageSchema.array()
+    listItems(ReportedHostUsageSchema)
       .parse(await getJson("/v1/hosts/usage"))
       .filter((row) => row.hostId === host.hostId),
     [],
@@ -167,7 +168,7 @@ test("host runtime patches retain omitted overrides and read back for that host 
   const host = await readHost(hostId);
   assert.equal(host.name, "larger");
   assert.deepEqual(host.runtime, expected);
-  const listed = HostSchema.array().parse(await getJson("/v1/hosts"));
+  const listed = listItems(HostSchema).parse(await getJson("/v1/hosts"));
   assert.deepEqual(listed.find((row) => row.hostId === hostId)?.runtime, expected);
   assert.equal(listed.find((row) => row.hostId === other.hostId)?.runtime, undefined);
 });
@@ -178,7 +179,7 @@ test("host usage reports no free slots when the memory reservation is full", asy
     memoryBudgetMib: BoxMemoryLimit.DefaultMib,
     memoryHeldMib: BoxMemoryLimit.DefaultMib,
   });
-  const usage = HostUsageReadSchema.array()
+  const usage = listItems(HostUsageReadSchema)
     .parse(await getJson("/v1/hosts/usage"))
     .find((row) => row.hostId === supervisor.hostId);
   assert.ok(usage);
@@ -327,7 +328,7 @@ test("the tenant lists its open enrolment tokens without their values, and a rev
   const body = await listed.text();
   assert.equal(body.includes(minted.token), false, "the listing carries a token value");
   assert.deepEqual(
-    EnrolmentTokenSchema.array()
+    listItems(EnrolmentTokenSchema)
       .parse(JSON.parse(body))
       .filter((token) => token.enrolmentTokenId === tokenId)
       .map((token) => token.state),
@@ -340,7 +341,7 @@ test("the tenant lists its open enrolment tokens without their values, and a rev
   assert.equal(again.status, 404);
   assert.equal(ProblemSchema.parse(await again.json()).code, "NotFound");
   assert.equal(
-    EnrolmentTokenSchema.array()
+    listItems(EnrolmentTokenSchema)
       .parse(await getJson("/v1/enrolment-tokens"))
       .some((token) => token.enrolmentTokenId === tokenId),
     false,

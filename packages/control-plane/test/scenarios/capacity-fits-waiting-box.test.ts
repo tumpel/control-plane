@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PersonaSchema, ProblemSchema } from "@tumpel/schemas";
+import { PersonaSchema, PersonaSummarySchema, ProblemSchema } from "@tumpel/schemas";
+import { listItems } from "../listed.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { SETTINGS, World } from "./harness/world.ts";
 import { mcpPersona, startBox } from "./signal-fixtures.ts";
@@ -13,7 +14,7 @@ test("after the floor clears, capacity fires only when a waiting box size fits, 
   const host = await world.hostOnline("host-1");
   const listed = await world.fetch(world.owner, "GET", "/v1/personas");
   assert.equal(listed.status, 200);
-  const [defaultPersona] = PersonaSchema.array().parse(await listed.json());
+  const [defaultPersona] = listItems(PersonaSummarySchema).parse(await listed.json());
   assert.ok(defaultPersona);
   const { personaId } = defaultPersona;
   const sized = await world.fetch(

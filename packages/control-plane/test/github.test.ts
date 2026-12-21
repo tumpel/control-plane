@@ -45,6 +45,7 @@ import {
   withRepositoryToken,
 } from "../src/github.ts";
 import { GitHubInstallStateSchema, GitHubManifestStateSchema } from "../src/github-schemas.ts";
+import { listItems } from "./listed.ts";
 import { TEST_SETTINGS } from "./timing.ts";
 
 type Call = { url: string; init: RequestInit };
@@ -974,9 +975,11 @@ test("the installation list names each account type, reading it once from GitHub
   await env.DB.prepare(insert).bind(140, tenantId, "untyped", null, 1, 1).run();
   await env.DB.prepare(insert).bind(141, tenantId, "typedorg", "Organization", 2, 2).run();
 
-  const listed = await call("/v1/github-connection/installations", { headers: await bearerFor(LISTER, tenantId) });
+  const listed = await call("/v1/github-connection/installations?order=CreatedAscending", {
+    headers: await bearerFor(LISTER, tenantId),
+  });
   assert.equal(listed.status, 200);
-  const installations = GitHubInstallationSchema.array().parse(await listed.json());
+  const installations = listItems(GitHubInstallationSchema).parse(await listed.json());
   assert.deepEqual(
     installations.map(({ installationId, accountType }) => [installationId, accountType]),
     [

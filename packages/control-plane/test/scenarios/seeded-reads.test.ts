@@ -5,7 +5,7 @@ import {
   MetricSeriesSetSchema,
   MetricTurnPageSchema,
   RawTranscriptPageSchema,
-  RulingMetadataSchema,
+  RulingPageSchema,
   SessionPageSchema,
   TenantLimitsSchema,
   TenantMetricCatalogSchema,
@@ -165,16 +165,17 @@ test("Arbiters_get reads a seeded arbiter", async (t) => {
 test("Rulings_list pages through more rulings than one page holds", async (t) => {
   const world = await seeded(t);
   const newest = world.known.rulingIds.toReversed();
-  const first = RulingMetadataSchema.array().parse(JSON.parse(await get(world, "/v1/rulings")));
+  const first = RulingPageSchema.parse(JSON.parse(await get(world, "/v1/rulings")));
   assert.deepEqual(
-    first.map(({ rulingId }) => rulingId),
+    first.items.map(({ rulingId }) => rulingId),
     newest.slice(0, 100),
   );
-  const next = RulingMetadataSchema.array().parse(
-    JSON.parse(await get(world, `/v1/rulings?after=${first.at(-1)?.rulingId}`)),
+  assert.ok(first.nextCursor);
+  const next = RulingPageSchema.parse(
+    JSON.parse(await get(world, `/v1/rulings?after=${encodeURIComponent(first.nextCursor)}`)),
   );
   assert.deepEqual(
-    next.map(({ rulingId }) => rulingId),
+    next.items.map(({ rulingId }) => rulingId),
     newest.slice(100, 200),
   );
 });

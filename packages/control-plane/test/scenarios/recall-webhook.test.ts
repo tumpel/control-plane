@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
-import { ConnectorSchema, EventPageSchema, PersonaSchema, TurnSchema } from "@tumpel/schemas";
+import { ConnectorSchema, EventPageSchema, PersonaSummarySchema, TurnSummarySchema } from "@tumpel/schemas";
 import { Webhook } from "standardwebhooks";
+import { listItems } from "../listed.ts";
 import { request, ScenarioServer } from "./harness/server.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 
@@ -126,7 +127,7 @@ test("overlapping and replayed recall deliveries send one turn and record one fa
       }));
   });
   const personas = await world.fetch(world.owner, "GET", "/v1/personas");
-  const [persona] = PersonaSchema.array().parse(await personas.json());
+  const [persona] = listItems(PersonaSummarySchema).parse(await personas.json());
   assert.ok(persona);
   const attached = await world.fetch(
     world.owner,
@@ -189,7 +190,7 @@ test("overlapping and replayed recall deliveries send one turn and record one fa
   assert.match(wakeOffer.prompt, /^recall: item\.noted /);
   const turns = await world.fetch(world.owner, "GET", `/v1/sessions/${active.sessionId}/turns`);
   assert.deepEqual(
-    TurnSchema.array()
+    listItems(TurnSummarySchema)
       .parse(await turns.json())
       .map(({ turnId }) => turnId)
       .sort(),
@@ -197,7 +198,7 @@ test("overlapping and replayed recall deliveries send one turn and record one fa
   );
   const failedTurns = await world.fetch(world.owner, "GET", `/v1/sessions/${failed.sessionId}/turns`);
   assert.deepEqual(
-    TurnSchema.array()
+    listItems(TurnSummarySchema)
       .parse(await failedTurns.json())
       .map(({ turnId }) => turnId),
     [failedOffer.turnId],

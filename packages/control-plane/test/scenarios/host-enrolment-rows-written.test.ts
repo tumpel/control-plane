@@ -7,6 +7,7 @@ import {
   ProblemSchema,
   ReleaseRolloutSchema,
 } from "@tumpel/schemas";
+import { listItems } from "../listed.ts";
 import { hostKey } from "./harness/supervisor.ts";
 import { World } from "./harness/world.ts";
 
@@ -21,7 +22,7 @@ test("enrolment, token expiry, labels, revoke and the deploy drain preserve cent
     return MintedEnrolmentTokenSchema.parse(await minted.json());
   };
   const openTokens = async () =>
-    EnrolmentTokenSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/enrolment-tokens")).json());
+    listItems(EnrolmentTokenSchema).parse(await (await world.fetch(world.owner, "GET", "/v1/enrolment-tokens")).json());
   const enrol = (enrolmentToken: string) =>
     world.postJson("/v1/hosts/enrol", {
       enrolmentToken,

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CreateSubscriptionResultSchema, SubscriptionSchema } from "@tumpel/schemas";
+import { CreateSubscriptionResultSchema, SubscriptionSchema, SubscriptionSummarySchema } from "@tumpel/schemas";
+import { listItems } from "../listed.ts";
 import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
 
 test("a crew subscription that matches, delivers, pauses, resumes, ends and expires writes main's tenant rows", async (t) => {
@@ -104,7 +105,9 @@ test("a crew subscription that matches, delivers, pauses, resumes, ends and expi
 
   await measure("read the subscription and the list", async () => {
     assert.equal(SubscriptionSchema.parse(await (await answered("GET", path)).json()).state, "Active");
-    const listed = SubscriptionSchema.array().parse(await (await answered("GET", "/v1/subscriptions")).json());
+    const listed = listItems(SubscriptionSummarySchema).parse(
+      await (await answered("GET", "/v1/subscriptions")).json(),
+    );
     assert.deepEqual(
       listed.map(({ subscriptionId }) => subscriptionId).sort(),
       [subscription.subscriptionId, expiring.subscriptionId].sort(),

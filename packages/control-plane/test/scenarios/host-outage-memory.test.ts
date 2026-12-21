@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { HostSchema, PersonaSchema } from "@tumpel/schemas";
+import { HostSchema, PersonaSummarySchema } from "@tumpel/schemas";
+import { listItems } from "../listed.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { SETTINGS, World } from "./harness/world.ts";
 
@@ -18,7 +19,9 @@ test("the memory of boxes lost in a host outage is released when the host reconn
     JSON.stringify({ memoryOversubscriptionPercent: 0 }),
   );
   assert.equal(patched.status, 200, await patched.clone().text());
-  const [persona] = PersonaSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/personas")).json());
+  const [persona] = listItems(PersonaSummarySchema).parse(
+    await (await world.fetch(world.owner, "GET", "/v1/personas")).json(),
+  );
   assert.ok(persona);
   const sized = await world.fetch(
     world.owner,

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ConnectorSchema, PersonaSchema, PrepareOfferResultSchema, StartedSessionSchema } from "@tumpel/schemas";
+import { listItems } from "../listed.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 import { mcpPersona } from "./signal-fixtures.ts";
 
@@ -100,7 +101,7 @@ test("a disconnected connector is left out of a turn instead of refusing it", as
 
   const listed = await world.fetch(world.owner, "GET", "/v1/connectors");
   assert.equal(listed.status, 200);
-  const connector = ConnectorSchema.array()
+  const connector = listItems(ConnectorSchema)
     .parse(await listed.json())
     .find((each) => each.connectorId === connectorId);
   assert.ok(connector);

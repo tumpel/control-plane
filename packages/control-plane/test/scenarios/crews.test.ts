@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ArbiterSchema, CrewSchema, PersonaSchema, ProblemSchema } from "@tumpel/schemas";
+import { ArbiterSchema, CrewSchema, PersonaSchema, PersonaSummarySchema, ProblemSchema } from "@tumpel/schemas";
+import { listItems } from "../listed.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 
 test("a crew is created, read, listed, replaced and deleted with its members in order, and refuses a repeated pair, an unknown persona, an unknown arbiter and a taken name without writing", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const [foreman] = PersonaSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/personas")).json());
+  const [foreman] = listItems(PersonaSummarySchema).parse(
+    await (await world.fetch(world.owner, "GET", "/v1/personas")).json(),
+  );
   assert.ok(foreman);
   const made = await world.fetch(
     world.owner,
@@ -40,7 +43,9 @@ test("a crew is created, read, listed, replaced and deleted with its members in 
   assert.deepEqual(crew.picker, { kind: "Foreman" });
   const path = `/v1/crews/${crew.crewId}`;
   assert.deepEqual(CrewSchema.parse(await (await world.fetch(world.owner, "GET", path)).json()), crew);
-  assert.deepEqual(CrewSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/crews")).json()), [crew]);
+  assert.deepEqual(listItems(CrewSchema).parse(await (await world.fetch(world.owner, "GET", "/v1/crews")).json()), [
+    crew,
+  ]);
 
   const replaced = await world.fetch(
     world.owner,
@@ -105,7 +110,9 @@ test("a crew is created, read, listed, replaced and deleted with its members in 
 test("deleting a persona a crew names as member or foreman is refused Conflict naming the crews, and succeeds once the crews are gone", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const [existing] = PersonaSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/personas")).json());
+  const [existing] = listItems(PersonaSummarySchema).parse(
+    await (await world.fetch(world.owner, "GET", "/v1/personas")).json(),
+  );
   assert.ok(existing);
   const persona = async (name: string) => {
     const made = await world.fetch(
@@ -160,7 +167,9 @@ test("deleting a persona a crew names as member or foreman is refused Conflict n
 test("a crew round-trips the Arbiter picker and back to Foreman, a missing arbiter writes nothing, and deleting a named arbiter is refused Conflict naming the crews", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const [foreman] = PersonaSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/personas")).json());
+  const [foreman] = listItems(PersonaSummarySchema).parse(
+    await (await world.fetch(world.owner, "GET", "/v1/personas")).json(),
+  );
   assert.ok(foreman);
   const send = (method: string, target: string, body?: object) =>
     world.fetch(world.owner, method, target, body === undefined ? undefined : JSON.stringify(body));
@@ -207,7 +216,7 @@ test("a crew round-trips the Arbiter picker and back to Foreman, a missing arbit
     assert.deepEqual(CrewSchema.parse(await replaced.json()).picker, { kind: "Foreman" });
   }
   assert.deepEqual(
-    CrewSchema.array()
+    listItems(CrewSchema)
       .parse(await (await send("GET", "/v1/crews")).json())
       .map(({ picker }) => picker),
     [{ kind: "Foreman" }, { kind: "Foreman" }],

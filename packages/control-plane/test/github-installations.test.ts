@@ -13,6 +13,7 @@ import {
   SecretSetSchema,
   TenantApiProtocol,
   TriggerSchema,
+  TriggerSummarySchema,
   UpdateTriggerResultSchema,
   WhoamiSchema,
 } from "@tumpel/schemas";
@@ -22,6 +23,7 @@ import { linkInstallation } from "../src/github-store.ts";
 import { newId } from "../src/id.ts";
 import { workersSecretKeyStore } from "../src/key-store.ts";
 import { dropRoute, projectRoute } from "../src/trigger-routes.ts";
+import { listItems } from "./listed.ts";
 import { pollInterval, TEST_SETTINGS } from "./timing.ts";
 
 const ACCESS_AUD = "tumpel-github-installations-e2e";
@@ -170,8 +172,8 @@ const signedDelivery = async (event: string, payload: unknown) => {
 };
 
 const installations = async () =>
-  GitHubInstallationSchema.array().parse(
-    await (await send("GET", "/v1/github-connection/installations", undefined, bearer)).json(),
+  listItems(GitHubInstallationSchema).parse(
+    await (await send("GET", "/v1/github-connection/installations?order=CreatedAscending", undefined, bearer)).json(),
   );
 
 test("a tenant holds an installation per account, a suspension changes only that one, and an uninstall drops only that one", async () => {
@@ -280,8 +282,11 @@ test("a trigger drops a delivery it does not match and records why a matched one
 test("a stale route starts nothing its trigger rejects and is repaired, and an older projection never replaces a newer one", async () => {
   const env = await server.getWorker<{ DB: Parameters<typeof projectRoute>[0] }>().getEnv();
   const listed = await send("GET", "/v1/triggers", undefined, bearer);
-  const [trigger] = TriggerSchema.array().parse(await listed.json());
-  assert.ok(trigger);
+  const [summary] = listItems(TriggerSummarySchema).parse(await listed.json());
+  assert.ok(summary);
+  const trigger = TriggerSchema.parse(
+    await (await send("GET", `/v1/triggers/${summary.triggerId}`, undefined, bearer)).json(),
+  );
   const conditions = () =>
     env.DB.prepare("SELECT COUNT(*) AS held FROM trigger_route_conditions WHERE trigger_id = ?")
       .bind(trigger.triggerId)
@@ -326,8 +331,13 @@ test("two trigger writes in one millisecond get increasing versions, so the olde
   const env = await server
     .getWorker<{ DB: Parameters<typeof projectRoute>[0]; TENANT: { getByName(name: string): Handle } }>()
     .getEnv();
-  const [trigger] = TriggerSchema.array().parse(await (await send("GET", "/v1/triggers", undefined, bearer)).json());
-  assert.ok(trigger);
+  const [summary] = listItems(TriggerSummarySchema).parse(
+    await (await send("GET", "/v1/triggers", undefined, bearer)).json(),
+  );
+  assert.ok(summary);
+  const trigger = TriggerSchema.parse(
+    await (await send("GET", `/v1/triggers/${summary.triggerId}`, undefined, bearer)).json(),
+  );
   const update = async (event: "push" | "status") => {
     const { result } = await env.TENANT.getByName(tenantId).handle({
       tenantApiVersion: TenantApiProtocol.Version,

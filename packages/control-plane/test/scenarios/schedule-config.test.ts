@@ -8,8 +8,10 @@ import {
   ProblemSchema,
   ScheduleTriggerSourceSchema,
   TriggerSchema,
+  TriggerSummarySchema,
 } from "@tumpel/schemas";
 import { dropRoute } from "../../src/trigger-routes.ts";
+import { listItems } from "../listed.ts";
 import { World } from "./harness/world.ts";
 
 const SECRET = "sk-ant-schedule-test";
@@ -93,7 +95,7 @@ test("config plan and apply create, change while preserving pause and last run, 
   const listTriggers = async () => {
     const response = await world.request("/v1/triggers", { headers: bearer });
     assert.equal(response.status, 200);
-    return TriggerSchema.array().parse(await response.json());
+    return listItems(TriggerSummarySchema).parse(await response.json());
   };
 
   const first = baseConfig([cronTrigger("5 11 * * *", "Plan the day")]);
@@ -169,7 +171,10 @@ test("config plan and apply create, change while preserving pause and last run, 
   const [stillPaused] = await listTriggers();
   assert.ok(stillPaused);
   assert.equal(stillPaused.triggerId, created.triggerId);
-  assert.equal(stillPaused.prompt, "Plan the morning");
+  const stillPausedRead = TriggerSchema.parse(
+    await (await world.request(`/v1/triggers/${stillPaused.triggerId}`, { headers: bearer })).json(),
+  );
+  assert.equal(stillPausedRead.prompt, "Plan the morning");
   const stillPausedSource = ScheduleTriggerSourceSchema.parse(stillPaused.source);
   assert.deepEqual(stillPausedSource.when, { kind: "Cron", expression: "30 9 * * *", timeZone: "UTC" });
   assert.deepEqual(stillPausedSource.state, pausedState);
@@ -256,7 +261,9 @@ test("config apply re-projects declared webhook routes and drops converted route
   await apply(baseConfig([githubTrigger("unchanged-gh"), githubTrigger("morning-briefing")]), [
     { env: "TUMPEL_E2E_ANTHROPIC_KEY", value: SECRET },
   ]);
-  const listed = TriggerSchema.array().parse(await (await world.request("/v1/triggers", { headers: bearer })).json());
+  const listed = listItems(TriggerSummarySchema).parse(
+    await (await world.request("/v1/triggers", { headers: bearer })).json(),
+  );
   const unchanged = listed.find((trigger) => trigger.name === "unchanged-gh");
   const morning = listed.find((trigger) => trigger.name === "morning-briefing");
   assert.ok(unchanged);

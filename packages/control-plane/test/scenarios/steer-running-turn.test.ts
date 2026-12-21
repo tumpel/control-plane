@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { StartedSessionSchema, SteerSchema } from "@tumpel/schemas";
+import { listItems } from "../listed.ts";
 import { World } from "./harness/world.ts";
 import { mcpPersona } from "./signal-fixtures.ts";
 
@@ -26,7 +27,7 @@ test("a steer on a running turn is stored Pending in one row and two index entri
   const listSteers = async () => {
     const response = await world.fetch(world.owner, "GET", `/v1/turns/${offer.turnId}/steers`);
     assert.equal(response.status, 200);
-    return SteerSchema.array().parse(await response.json());
+    return listItems(SteerSchema).parse(await response.json());
   };
 
   const beforeSteer = world.tenantRowsWritten();

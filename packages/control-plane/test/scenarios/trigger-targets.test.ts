@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PersonaSchema, ProblemSchema, SecretSetSchema, TriggerSchema } from "@tumpel/schemas";
+import {
+  PersonaSummarySchema,
+  ProblemSchema,
+  SecretSetSchema,
+  TriggerSchema,
+  TriggerSummarySchema,
+} from "@tumpel/schemas";
+import { listItems } from "../listed.ts";
 import type { World } from "./harness/world.ts";
 import { startBox } from "./signal-fixtures.ts";
 import { foremanIdle, statusTrigger, tool } from "./trigger-fixtures.ts";
@@ -10,7 +17,9 @@ const TARGETED_CREATE_TENANT_ROWS = 5 + 2 * CONDITION_VALUES + 3;
 const TARGETED_CREATE_CENTRAL_ROWS = 3 + 2 * CONDITION_VALUES;
 
 const configApply = async (world: World, triggerNames: string[]) => {
-  const [persona] = PersonaSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/personas")).json());
+  const [persona] = listItems(PersonaSummarySchema).parse(
+    await (await world.fetch(world.owner, "GET", "/v1/personas")).json(),
+  );
   assert.ok(persona);
   const secretSet = SecretSetSchema.parse(
     await (await world.fetch(world.owner, "GET", `/v1/secret-sets/${persona.secretSetId}`)).json(),
@@ -52,7 +61,9 @@ test("a Foreman's turn token creates, reads and deletes only triggers that targe
   const trigger = TriggerSchema.parse(JSON.parse(created.text));
   assert.equal(trigger.sessionId, foremanId);
   const listed = await tool(world, token, "tumpel_trigger_list", {});
-  assert.deepEqual(TriggerSchema.array().parse(JSON.parse(listed.text)), [trigger]);
+  assert.deepEqual(listItems(TriggerSummarySchema).parse(JSON.parse(listed.text)), [
+    TriggerSummarySchema.parse(trigger),
+  ]);
   const got = await tool(world, token, "tumpel_trigger_get", { triggerId: trigger.triggerId });
   assert.deepEqual(TriggerSchema.parse(JSON.parse(got.text)), trigger);
 
@@ -184,7 +195,9 @@ test("a targeted create is refused for a mismatched persona or model, and deleti
   assert.equal(held("trigger_conditions"), 0);
   assert.equal(held("trigger_github_events"), 0);
   assert.equal(held("trigger_session_targets"), 0);
-  const left = TriggerSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/triggers")).json());
+  const left = listItems(TriggerSummarySchema).parse(
+    await (await world.fetch(world.owner, "GET", "/v1/triggers")).json(),
+  );
   assert.deepEqual(
     left.map((trigger) => trigger.name),
     ["owner-review"],
@@ -202,7 +215,7 @@ test("an Owner's config apply keeps the Foreman's armed trigger, and a config tr
   assert.ok(created.ok, created.text);
   const armed = TriggerSchema.parse(JSON.parse(created.text));
   const listed = async () =>
-    TriggerSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/triggers")).json());
+    listItems(TriggerSummarySchema).parse(await (await world.fetch(world.owner, "GET", "/v1/triggers")).json());
 
   const applied = await world.fetch(
     world.owner,
@@ -211,7 +224,7 @@ test("an Owner's config apply keeps the Foreman's armed trigger, and a config tr
     JSON.stringify(await configApply(world, [])),
   );
   assert.equal(applied.status, 200, await applied.clone().text());
-  assert.deepEqual(await listed(), [armed]);
+  assert.deepEqual(await listed(), [TriggerSummarySchema.parse(armed)]);
 
   const colliding = await world.fetch(
     world.owner,
@@ -228,7 +241,7 @@ test("an Owner's config apply keeps the Foreman's armed trigger, and a config tr
       `has the name of targeted trigger ${armed.triggerId}, which waits for session ${foreman.session.sessionId}`,
     ),
   );
-  assert.deepEqual(await listed(), [armed]);
+  assert.deepEqual(await listed(), [TriggerSummarySchema.parse(armed)]);
 });
 
 test("a targeted create is refused for an unknown, failed or archived session without writing rows", async (t) => {

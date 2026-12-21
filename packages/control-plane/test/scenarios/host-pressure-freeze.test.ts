@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BoxMemoryLimit, PersonaSchema, ProblemSchema, StartedSessionSchema } from "@tumpel/schemas";
+import { BoxMemoryLimit, PersonaSummarySchema, ProblemSchema, StartedSessionSchema } from "@tumpel/schemas";
+import { listItems } from "../listed.ts";
 import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { World } from "./harness/world.ts";
 
@@ -62,7 +63,9 @@ for (const { floor, usage, diskRoom, detail } of PRESSURES) {
     await host.reports(usage, diskRoom);
     const turns = turnCount(world);
 
-    const [persona] = PersonaSchema.array().parse(await (await world.fetch(world.owner, "GET", "/v1/personas")).json());
+    const [persona] = listItems(PersonaSummarySchema).parse(
+      await (await world.fetch(world.owner, "GET", "/v1/personas")).json(),
+    );
     assert.ok(persona);
     const started = await world.fetch(
       world.owner,

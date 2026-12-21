@@ -7,7 +7,9 @@ import {
   ProblemSchema,
   ResumeSubscriptionResultSchema,
   SubscriptionSchema,
+  SubscriptionSummarySchema,
 } from "@tumpel/schemas";
+import { listItems } from "../listed.ts";
 import { PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
 
 test("crew subscriptions require persona MCP at creation and while Active or Paused", async (t) => {
@@ -54,7 +56,7 @@ test("crew subscriptions require persona MCP at creation and while Active or Pau
   assert.equal(world.tenantRowsWritten() - directWritten, 0);
   const listed = await world.fetch(world.owner, "GET", "/v1/subscriptions");
   assert.equal(listed.status, 200);
-  assert.deepEqual(SubscriptionSchema.array().parse(await listed.json()), []);
+  assert.deepEqual(listItems(SubscriptionSummarySchema).parse(await listed.json()), []);
 
   const withoutCrewWritten = world.tenantRowsWritten();
   const withoutCrew = await world.fetch(
@@ -138,7 +140,13 @@ test("crew subscriptions require persona MCP at creation and while Active or Pau
     name: persona.name,
     secretSetIds: persona.secretSetIds,
     connectorIds: persona.connectorIds,
-    files: persona.files.map(({ path, digest, sizeBytes }) => ({ source: "Stored", path, digest, sizeBytes })),
+    files: persona.files.map(({ path, mediaType, digest, sizeBytes }) => ({
+      source: "Stored",
+      path,
+      mediaType,
+      digest,
+      sizeBytes,
+    })),
     tumpelMcp: false,
   };
   const replaceWritten = world.tenantRowsWritten();

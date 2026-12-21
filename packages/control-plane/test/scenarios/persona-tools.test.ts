@@ -6,7 +6,7 @@ import { TENANT_ID, World } from "./harness/world.ts";
 test("an existing persona reads back no tools, an Owner naming a tool is refused NotFound, and a Member changing the list by PATCH, PUT or create is refused OwnerRequired", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const [listed] = await (await world.fetch(world.owner, "GET", "/v1/personas")).json();
+  const [listed] = (await (await world.fetch(world.owner, "GET", "/v1/personas")).json()).items;
   const read = await world.fetch(world.owner, "GET", `/v1/personas/${listed.personaId}`);
   const persona = PersonaSchema.parse(await read.json());
   assert.deepEqual(persona.toolIds, []);
