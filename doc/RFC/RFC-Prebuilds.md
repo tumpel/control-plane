@@ -99,7 +99,6 @@ The work touches the dashboard, session start, the merge and release triggers, a
 
 - **NFR-1. Cheap merge checks.** Tumpel decides whether a merge needs a build without booting a box. A merge with unchanged key files costs no box time.
 - **NFR-2. Named refusals.** Every refusal names its reason and carries a problem code, so a developer or an agent can act on it.
-- **NFR-3. Released clients.** Released clients keep working while the persona fields go away. The client compatibility rules govern that rollout.
 
 ## Operational requirements
 
@@ -683,7 +682,7 @@ sequenceDiagram
 
 ### Appendix C: Changes to the merged contract (protocol#257)
 
-The merged contract changes in these places.
+The merged contract changes in these places. Tumpel drops every prebuild repository, prebuild and layer stored under the merged contract. It deletes a layer only once no session needs it: no turn that boots from the layer is in flight, and every session that booted from it has its own snapshot. Until then the layer stays, so those sessions keep their work.
 
 1. `PrebuildRepository` becomes `PrebuildConfiguration`, and `/prebuild-repositories` becomes `/prebuild-configurations`. It adds `branch`, `status`, `automaticBuilds` and `rebuildOnBaseImageChange`. `primeOnPush` goes. The list query's `search` becomes an exact `repository` filter.
 2. `create` refuses a branch with no config, no cache key or a config a build refuses, and starts the first build. `update` accepts `branch`.
@@ -692,9 +691,9 @@ The merged contract changes in these places.
 5. The key drops the config file as a mandatory input. `PrebuildCacheKey`'s description, `Prebuild.inputDigest` and the preview's `keyFiles` cover only the files `cacheKey.files` matches. `Prebuild` carries the two-part `key`.
 6. `PrebuildStartedBy` drops `SessionMiss`, renames `Push` to `Merge`, and adds `Onboarding` and `BaseImageRelease`. A tenant operation for a released base image returns, and starts builds for configurations with the rebuild setting on.
 7. The preview and the template pull request take a branch, so onboarding checks and fixes the branch it builds from.
-8. The prebuild contract uses the configuration's secret sets and names no persona. The deprecated `personaId` fields leave the read model in a rollout that keeps released clients working, as the client compatibility rules require.
+8. The prebuild contract uses the configuration's secret sets and names no persona. The `personaId` fields go.
 9. `SessionStart` and `SessionStartFromIssue` gain `noPrebuild`.
-10. `SessionPrebuildLayer` adds `Hit` and `Miss`. `PrebuildLayerAbsence` drops `NoCacheKey`, `ConfigInvalid` and `PrebuildRunning`, and adds `Pending`, `Inactive`, `NoPrebuildYet` and `NoPrebuildRequested`. `FullImageBoot` stays for existing reads.
+10. `SessionPrebuildLayer` adds `Hit` and `Miss`. `PrebuildLayerAbsence` drops `NoCacheKey`, `ConfigInvalid` and `PrebuildRunning`, and adds `Pending`, `Inactive`, `NoPrebuildYet` and `NoPrebuildRequested`. `FullImageBoot` goes.
 11. `SessionCacheInput` goes. The Worker no longer reads a key at the default branch for a session. The box compares its checkout's input digest with the newest prebuild's, and the session reads back the result.
 12. A boot of a prebuild whose base image is gone fails the turn with a reason that names it, and moves the configuration to Failing with `BaseImageGone`.
 13. `PrimePrebuildInput` runs only with automatic builds on. It uses the two-part key, skips a match with the newest prebuild's key or the stored failed key, and skips Inactive and Failed.
