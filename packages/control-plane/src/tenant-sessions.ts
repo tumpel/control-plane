@@ -4060,7 +4060,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const retained = db
       .select({
         hostId: sessions.hostId,
-        diskMib: query<number>`sum((${suspendedDisks.diskBytes} + ${MIB} - 1) / ${MIB})`.as("retained_disk_mib"),
+        diskMib: query<number>`sum(cast((${suspendedDisks.diskBytes} + ${MIB} - 1) / ${MIB} as integer))`.as(
+          "retained_disk_mib",
+        ),
       })
       .from(suspendedDisks)
       .innerJoin(

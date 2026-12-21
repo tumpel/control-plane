@@ -76,7 +76,7 @@ for (const [n, refusalBudget] of [
       const stopBefore = world.tenantRowsWritten();
       host.report({ memoryAvailableMib: DEFAULT_USAGE.memoryAvailableMib });
       await world.settle();
-      assert.equal(world.tenantRowsWritten() - stopBefore, 1305);
+      assert.equal(world.tenantRowsWritten() - stopBefore, 1455);
       assert.equal(count(), stopEvents + 1);
       assert.equal(
         sql

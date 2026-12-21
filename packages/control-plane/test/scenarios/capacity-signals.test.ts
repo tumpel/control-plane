@@ -29,8 +29,10 @@ const foremanIdleOnFullHost = async (
     events: ["StartRefused", "CapacityAvailable", "TurnCompleted"],
     crewTags: ["crew:x"],
   });
+  await world.tick(1000);
   const crew = await startBox(world, host, personaId, "build the work", auto ? "Auto" : "Warm");
   if (!runningBox) await host.finishes(crew.offer);
+  await world.tick(1000);
   const extra = extraBox ? await startBox(world, host, personaId, "build another box", "Warm") : null;
   if (extra !== null) await host.finishes(extra.offer);
   const box = Number(
