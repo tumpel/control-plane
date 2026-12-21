@@ -177,6 +177,7 @@ const withHeld = (usage: ReportedHostUsage, held: readonly HeldBox[]): ReportedH
 
 const freeing = (usage: ReportedHostUsage, victims: readonly HeldBox[]): ReportedHostUsage => {
   const live = victims.filter((each) => !each.retained);
+  const deleted = victims.filter((each) => each.retained).reduce((sum, each) => sum + each.boxDiskMib, 0);
   return {
     ...usage,
     boxesWarm: usage.boxesWarm - live.length,
@@ -184,6 +185,10 @@ const freeing = (usage: ReportedHostUsage, victims: readonly HeldBox[]): Reporte
     diskHeldMib: usage.diskHeldMib - victims.reduce((sum, each) => sum + each.boxDiskMib, 0),
     diskAllowanceHeldMib:
       usage.diskAllowanceHeldMib - live.reduce((sum, each) => sum + diskAllowanceMib(each.boxDiskMib), 0),
+    diskFree:
+      usage.diskFree.state === "Reported"
+        ? { ...usage.diskFree, diskAvailableMib: usage.diskFree.diskAvailableMib + deleted }
+        : usage.diskFree,
   };
 };
 

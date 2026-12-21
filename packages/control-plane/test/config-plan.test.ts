@@ -669,6 +669,25 @@ test("the tenant's session lifecycle plans one update when it differs and none w
   );
 });
 
+test("a persona's session lifecycle plans an update when the config sends other timeouts or {} and keeps them when it leaves them out", () => {
+  const held = steady({
+    personas: [{ ...livePersona("p1", "Default", "ClaudeCode", "s1"), sessionLifecycle: { idleSeconds: 30 } }],
+  });
+  const updates = (sessionLifecycle?: { idleSeconds?: number }) => {
+    const sent = persona("Default", "ClaudeCode", "prod");
+    const planned = planOf(
+      desired(config({ personas: [sessionLifecycle === undefined ? sent : { ...sent, sessionLifecycle }] })),
+      held,
+    );
+    assert.ok(planned.ok);
+    return planned.steps.flatMap((step) => (step.kind === "UpdatePersona" ? [step.persona.sessionLifecycle] : []));
+  };
+  assert.deepEqual(updates(), []);
+  assert.deepEqual(updates({ idleSeconds: 30 }), []);
+  assert.deepEqual(updates({ idleSeconds: 60 }), [{ idleSeconds: 60 }]);
+  assert.deepEqual(updates({}), [{}]);
+});
+
 test("arbiters plan by name: create, keep, update, delete, stay when left out, and fail naming a missing secret set", () => {
   const judge = { name: "judge", provider: "OpenRouter" as const, model: "typesafe/jev-1.14", secretSetName: "prod" };
   const held = {

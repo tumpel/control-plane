@@ -9,7 +9,9 @@ import {
   SessionSchema,
 } from "@tumpel/schemas";
 import { z } from "zod";
-import { type Host, type Member, PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
+import { type Host, LIMITS, type Member, PRINCIPAL_ID, TENANT_ID, World } from "./harness/world.ts";
+import { mcpPersona } from "./signal-fixtures.ts";
+import { claimedForeman } from "./trigger-fixtures.ts";
 
 const SECOND = 1000;
 const STEP_ROWS_BOUND = 24;
@@ -130,6 +132,21 @@ test("a new tenant reads 300 seconds for each timeout, an Owner sets them, a Mem
   assert.deepEqual(await lifecycle(world), { timeouts: applied, resolved: applied });
   assert.deepEqual(await planned(world, config, "apply"), []);
   assert.deepEqual(await lifecycle(world), { timeouts: applied, resolved: applied });
+
+  const memberApply = await world.fetch(
+    reader,
+    "POST",
+    "/v1/tenant-config/apply",
+    JSON.stringify({
+      config: { ...config, sessionLifecycle: { idleSeconds: 5 } },
+      files: [],
+      secretValues: [],
+      expiryValues: [],
+    }),
+  );
+  assert.equal(memberApply.status, 403);
+  assert.equal(ProblemSchema.parse(await memberApply.json()).code, "OwnerRequired");
+  assert.deepEqual(await lifecycle(world), { timeouts: applied, resolved: applied });
 });
 
 test("timeouts of 60, 120 and 180 seconds walk a session from Idle to Archived 60, 180 and 360 seconds after its turn ends, each step within its row bound", async (t) => {
@@ -239,51 +256,61 @@ test("a rate-limit wake and a schedule trigger each wake a session the lifecycle
   t.after(() => world.close());
   await setLifecycle(world, { idleSeconds: 1, suspendedSeconds: 1, stoppedSeconds: 1 });
   const host = await world.hostOnline("host-1");
-  const { sessionId, boxId } = await idle(world, host, "archive me");
-  const { personaId } = await world.session(sessionId);
-  const started = Date.now();
+  const personaId = await mcpPersona(world);
+  const foreman = await claimedForeman(world, host, personaId);
+  const { sessionId } = foreman.session;
+  const profile = {
+    writesPerMinute: 1,
+    hostFramesPerMinute: LIMITS.hostFramesPerMinute,
+    usage: [{ measure: "RowsWritten", window: "Hour", limit: 1_000_000 }],
+  };
+  assert.equal((await world.fetch(world.owner, "PUT", "/v1/limits", JSON.stringify(profile))).status, 200);
+  await world.tick(60 * SECOND - (Date.now() % (60 * SECOND)));
+  const spent = JSON.stringify({ name: "spend-the-window", secrets: [] });
+  assert.equal((await world.fetch(world.owner, "POST", "/v1/secret-sets", spent)).status, 200);
+  const wakeAt = Date.now() + 60 * SECOND;
+  const start = JSON.stringify({
+    personaId,
+    repository: "https://github.com/acme/app",
+    model: "opus",
+    prompt: "build",
+  });
+  assert.equal((await world.fetch(foreman.token, "POST", "/v1/sessions", start)).status, 429);
+  await host.finishes(foreman.offer);
+  const triggerAt = wakeAt + 60 * SECOND;
   const { created } = CreateTriggerResultSchema.parse(
     await world.call("createTrigger", {
       tenantId: TENANT_ID,
       caller: { kind: "Person", principalId: PRINCIPAL_ID },
       trigger: {
         name: "wake-archived",
-        source: { kind: "Schedule", when: { kind: "At", at: new Date(started + 90 * SECOND).toISOString() } },
+        source: { kind: "Schedule", when: { kind: "At", at: new Date(triggerAt).toISOString() } },
         personaId,
         model: "opus",
         prompt: "wake from the archive",
         sessionId,
       },
       principalId: PRINCIPAL_ID,
-      now: started,
+      now: Date.now(),
     }),
   );
   assert.equal(created.kind, "Created");
-  world
-    .tenantSql()
-    .exec(
-      "INSERT INTO rate_limit_wakes (session_id, wake_at, action, refused_at) VALUES (?, ?, ?, ?)",
-      sessionId,
-      new Date(started + 30 * SECOND).toISOString(),
-      "POST /v1/sessions",
-      new Date(started).toISOString(),
-    );
 
-  await archive(world, host, sessionId, boxId);
+  await archive(world, host, sessionId, foreman.offer.boxId);
   assert.equal(world.tenantSql().exec("SELECT trigger_id FROM triggers").toArray().length, 1);
   assert.equal(world.tenantSql().exec("SELECT session_id FROM rate_limit_wakes").toArray().length, 1);
 
-  await world.tick(started + 30 * SECOND - Date.now());
+  await world.tick(wakeAt - Date.now());
   assert.ok(await world.alarmStep());
   const woken = await host.next("TurnOffer");
   assert.equal(woken.sessionId, sessionId);
-  assert.notEqual(woken.boxId, boxId);
+  assert.notEqual(woken.boxId, foreman.offer.boxId);
   assert.match(woken.prompt, /^Tumpel refused your POST \/v1\/sessions at /);
   await host.claims(woken);
   await host.finishes(woken);
   await archive(world, host, sessionId, woken.boxId);
 
-  await world.tick(started + 90 * SECOND - Date.now());
+  await world.tick(triggerAt - Date.now());
   assert.ok(await world.alarmStep());
   const triggered = await host.next("TurnOffer");
   assert.equal(triggered.sessionId, sessionId);

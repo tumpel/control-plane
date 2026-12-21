@@ -210,7 +210,7 @@ const writeOf = async (step: Step, prepare: Prepare): Promise<Outcome<ConfigWrit
             boxRetention: step.persona.boxRetention ?? "Auto",
             tumpelMcp: step.persona.tumpelMcp ?? false,
             maxIdleSeconds: step.persona.maxIdleSeconds ?? 0,
-            sessionLifecycle: step.persona.sessionLifecycle ?? {},
+            sessionLifecycle: step.persona.sessionLifecycle,
             files: files.value,
           },
         },
@@ -454,8 +454,10 @@ export const applyConfig = async (body: ApplyRequest, env: Env, caller: Caller):
   if (!planned.ok) return refusedPlan(planned, "Apply");
   const missing = missingValues(planned.steps, values);
   if (missing.length > 0) return stopped(missing);
-  const touchesTriggers = planned.steps.some((step) => TRIGGER_STEPS.includes(step.kind));
-  const forbidden = touchesTriggers ? (turnRefused(caller, OPERATION) ?? ownerRequired(caller, OPERATION)) : null;
+  const ownerOnly = planned.steps.some(
+    (step) => TRIGGER_STEPS.includes(step.kind) || step.kind === "SetSessionLifecycle",
+  );
+  const forbidden = ownerOnly ? (turnRefused(caller, OPERATION) ?? ownerRequired(caller, OPERATION)) : null;
   if (forbidden !== null) return forbidden;
   const writes = await prepared(planned.steps, live.value, body.config, values, env, caller);
   if (!writes.ok) return writes.response;

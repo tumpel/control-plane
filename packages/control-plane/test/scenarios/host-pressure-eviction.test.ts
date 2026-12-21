@@ -80,3 +80,24 @@ test("disk pressure stops the Suspended session suspended earliest and deletes i
   assert.equal(await state(world, first.sessionId), "Stopped");
   assert.equal(await state(world, second.sessionId), "Suspended");
 });
+
+test("a legacy SuspendedDiskEvicted settles a retained disk whose teardown is Stopping, and a repeat after Stopped changes nothing", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
+  host.quiet();
+  const retained = await idle(world, host, "suspend then evict");
+  await host.says({ type: "BoxSuspended", ...retained, diskBytes: DISK_BYTES });
+  const stopped = await world.fetch(world.owner, "POST", `/v1/sessions/${retained.sessionId}/stop`);
+  assert.equal(stopped.status, 200, await stopped.clone().text());
+  assert.deepEqual(host.take("BoxTeardown"), { type: "BoxTeardown", ...retained });
+
+  await host.says({ type: "SuspendedDiskEvicted", ...retained, diskBytes: DISK_BYTES });
+  assert.equal(await state(world, retained.sessionId), "Stopped");
+  const due = () => world.tenantSql().exec("SELECT step, due_at FROM session_lifecycle_dues").toArray();
+  const settled = due();
+  await world.tick(SECOND);
+  await host.says({ type: "SuspendedDiskEvicted", ...retained, diskBytes: DISK_BYTES });
+  assert.equal(await state(world, retained.sessionId), "Stopped");
+  assert.deepEqual(due(), settled);
+});

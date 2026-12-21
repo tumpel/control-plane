@@ -454,7 +454,7 @@ const planPersonas = (
       (persona.boxRetention ?? "Auto") === current.boxRetention &&
       tumpelMcp === current.tumpelMcp &&
       (persona.maxIdleSeconds ?? 0) === (current.maxIdleSeconds ?? 0) &&
-      sameTimeouts(persona.sessionLifecycle ?? {}, current.sessionLifecycle) &&
+      (persona.sessionLifecycle === undefined || sameTimeouts(persona.sessionLifecycle, current.sessionLifecycle)) &&
       removed.length === 0 &&
       files.every((file) => file.held);
     if (!unchanged) {
