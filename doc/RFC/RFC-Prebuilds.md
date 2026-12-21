@@ -390,7 +390,6 @@ The Prebuild draft shows changed fields only. Its build log, start time, config 
 
 ```typespec
 model Prebuild {
-  // changed and new fields
   prebuildConfigurationId: EntityId;
   branch: ShortText;
   headSha: ShortText;
@@ -426,13 +425,11 @@ Both session start models accept the flag, and a session reads back how its box 
 
 ```typespec
 model SessionStart is Create<SessionBase> {
-  // existing fields stay
   @doc("Boot the bare base image and skip the prebuild in every status; false when left out.")
   noPrebuild?: boolean;
 }
 
 model SessionStartFromIssue {
-  // existing fields stay
   @doc("Boot the bare base image and skip the prebuild in every status; false when left out.")
   noPrebuild?: boolean;
 }
@@ -466,7 +463,6 @@ union SessionPrebuildLayer {
 }
 
 enum PrebuildLayerAbsence {
-  // new members
   NotOnboarded: "NotOnboarded",
   Pending: "Pending",
   Inactive: "Inactive",
@@ -504,7 +500,6 @@ interface PrebuildConfigurations {
 }
 
 enum ProblemCode {
-  // new members
   PrebuildConfigurationExists: "PrebuildConfigurationExists",
   BranchNotFound: "BranchNotFound",
   PrebuildFailing: "PrebuildFailing",
