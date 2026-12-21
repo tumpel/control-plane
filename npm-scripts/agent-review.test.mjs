@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { approves, latestReview } from "./agent-review.mjs";
+import { approves, docsOnly, humanApproval, latestReview } from "./agent-review.mjs";
 
 const reviewer = { login: "tumpel-dev[bot]" };
 
@@ -35,4 +35,24 @@ test("judges the reviewer's last review of the head commit", () => {
   ];
   assert.equal(latestReview(reviews, "head").state, "COMMENTED");
   assert.equal(latestReview(reviews, "new"), undefined);
+});
+
+test("counts a pull request as docs only when every file, old name included, is under doc or markdown", () => {
+  assert.equal(docsOnly([{ filename: "doc/adr/011.md" }, { filename: "AGENTS.md" }, { filename: "doc/a.svg" }]), true);
+  assert.equal(docsOnly([{ filename: "doc/a.md" }, { filename: "src/a.ts" }]), false);
+  assert.equal(docsOnly([{ filename: "doc/a.ts", previous_filename: "src/a.ts" }]), false);
+});
+
+test("takes a maintainer's approval of the head commit as the human review", () => {
+  const human = { login: "someone", type: "User" };
+  const bot = { login: "tumpel-dev[bot]", type: "Bot" };
+  const reviews = [
+    { user: human, author_association: "COLLABORATOR", commit_id: "old", state: "APPROVED" },
+    { user: human, author_association: "NONE", commit_id: "head", state: "APPROVED" },
+    { user: bot, author_association: "NONE", commit_id: "head", state: "APPROVED" },
+    { user: human, author_association: "MEMBER", commit_id: "head", state: "COMMENTED" },
+  ];
+  assert.equal(humanApproval(reviews, "head"), undefined);
+  reviews.push({ user: human, author_association: "OWNER", commit_id: "head", state: "APPROVED" });
+  assert.equal(humanApproval(reviews, "head").author_association, "OWNER");
 });

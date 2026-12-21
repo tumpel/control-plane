@@ -3,6 +3,20 @@ import { fileURLToPath } from "node:url";
 
 const REVIEWER = "tumpel-dev[bot]";
 const VERDICT_HEADER = /^\W*verdict:\W*(\w+)/i;
+const DOC = /^doc\/|\.md$/;
+const MAINTAINER = ["OWNER", "MEMBER", "COLLABORATOR"];
+
+export const docsOnly = (files) =>
+  files.every((file) => [file.filename, file.previous_filename ?? file.filename].every((name) => DOC.test(name)));
+
+export const humanApproval = (reviews, sha) =>
+  reviews.find(
+    (review) =>
+      review.commit_id === sha &&
+      review.state === "APPROVED" &&
+      review.user.type !== "Bot" &&
+      MAINTAINER.includes(review.author_association),
+  );
 
 export const approves = (review) => {
   if (review.user.login !== REVIEWER) return false;
@@ -30,11 +44,19 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       ...extra,
     );
   const sha = gh(`repos/${repository}/pulls/${pull}`).head.sha;
-  if (!gh(`repos/${repository}/commits/${sha}/statuses`).some((status) => status.context === "agent-review")) {
-    mark(sha, "pending", "Waiting for agent review");
-  }
-  const review = latestReview(gh("--paginate", "--slurp", `repos/${repository}/pulls/${pull}/reviews`).flat(), sha);
-  if (review && approves(review)) {
-    mark(sha, "success", `Approved by ${REVIEWER}`, "-f", `target_url=${review.html_url}`);
+  const reviews = gh("--paginate", "--slurp", `repos/${repository}/pulls/${pull}/reviews`).flat();
+  if (docsOnly(gh("--paginate", "--slurp", `repos/${repository}/pulls/${pull}/files`).flat())) {
+    const approval = humanApproval(reviews, sha);
+    if (approval) {
+      mark(sha, "success", `Docs approved by ${approval.user.login}`, "-f", `target_url=${approval.html_url}`);
+    }
+  } else {
+    if (!gh(`repos/${repository}/commits/${sha}/statuses`).some((status) => status.context === "agent-review")) {
+      mark(sha, "pending", "Waiting for agent review");
+    }
+    const review = latestReview(reviews, sha);
+    if (review && approves(review)) {
+      mark(sha, "success", `Approved by ${REVIEWER}`, "-f", `target_url=${review.html_url}`);
+    }
   }
 }
