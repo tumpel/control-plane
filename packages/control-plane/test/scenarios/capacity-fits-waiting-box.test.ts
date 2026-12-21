@@ -100,11 +100,8 @@ test("after the floor clears, capacity fires only when a waiting box size fits, 
 
   const retried = await send(wideSession);
   assert.equal(retried.status, 200, await retried.clone().text());
-  const crewBox = { sessionId: crew.session.sessionId, boxId: crew.offer.boxId };
-  assert.deepEqual(await host.next("BoxSuspend"), { type: "BoxSuspend", ...crewBox });
-  await host.says({ type: "BoxSuspended", ...crewBox, diskBytes: 1024 ** 2 });
-  host.report({ memoryHeldMib: 0 });
-  await host.beats();
+  assert.equal(host.holds("BoxSuspend"), false, "suspending the crew box keeps the disk the wide box lacks");
+  await host.dropsIdleBox(crew.offer);
   const offer = await host.next("TurnOffer");
   assert.equal(offer.boxMemoryMib, 4_096);
   assert.equal(signals(), 1);

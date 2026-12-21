@@ -61,6 +61,33 @@ test("a start short of disk tears down the host's retained disk and is offered o
   assert.deepEqual([offered.sessionId, offered.turnId], [session.sessionId, turn.turnId]);
 });
 
+test("a start before the host reports a suspended box counts its disk once and is offered beside it", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "full", { usage: { ...DEFAULT_USAGE, diskBudgetMib: 2 * DISK } });
+
+  await world.startSession({ prompt: "keep work on the box", tags: [] });
+  const retained = host.takeOffer();
+  await host.claims(retained);
+  await host.finishes(retained);
+  host.report({ diskHeldMib: DISK });
+  await world.settle();
+  await world.tick(IDLE_SECONDS * 1000);
+  assert.ok(await world.alarmStep());
+  const box = { sessionId: retained.sessionId, boxId: retained.boxId };
+  assert.deepEqual(await host.next("BoxSuspend"), { type: "BoxSuspend", ...box });
+  await host.says({ type: "BoxSuspended", ...box, diskBytes: DISK * MIB });
+
+  const { started } = StartSessionResultSchema.parse(
+    await world.tryStartSession({ prompt: "start another session", tags: [] }),
+  );
+  assert.equal(started.kind, "Started", JSON.stringify(started));
+  const { turn } = started.started;
+  assert.equal(host.holds("BoxTeardown"), false);
+  assert.equal(host.takeOffer().turnId, turn.turnId);
+  assert.equal((await world.session(retained.sessionId)).state, "Suspended");
+});
+
 test("a start short of disk while the lifecycle tears down the host's retained disk waits on that teardown and is offered once the host deletes it", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
@@ -424,8 +451,6 @@ test("two starts on a host short of memory suspend one Idle box before the host 
   assert.equal(host.holds("TurnOffer"), false);
 
   await host.says({ type: "BoxSuspended", ...box, diskBytes: DISK * MIB });
-  assert.equal(host.holds("BoxSuspend"), false, "the other Idle box waits for the host to report the room");
-  host.report({ memoryHeldMib: BOX, suspendedDiskMib: DISK });
-  await world.settle();
+  assert.equal(host.holds("BoxSuspend"), false, "the host's last report still counts the suspended box");
   assert.equal(host.takeOffer().turnId, turnIds[0]);
 });

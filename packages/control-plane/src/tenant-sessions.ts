@@ -3976,10 +3976,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
       loadAverage: row.loadAverage,
       memoryAvailableMib: row.memoryAvailableMib,
       diskBudgetMib: row.diskBudgetMib,
-      diskHeldMib: Math.max(row.diskHeldMib, row.boxesDiskMib) + Math.max(row.suspendedDiskMib, row.retainedDiskMib),
+      diskHeldMib:
+        Math.max(row.diskHeldMib - row.unreportedDiskMib, row.boxesDiskMib) +
+        Math.max(row.suspendedDiskMib, row.retainedDiskMib),
       diskAllowanceHeldMib: row.boxesDiskAllowanceMib,
       memoryBudgetMib: row.memoryBudgetMib,
-      memoryHeldMib: Math.max(row.memoryHeldMib, row.boxesMemoryMib),
+      memoryHeldMib: Math.max(row.memoryHeldMib - row.unreportedMemoryMib, row.boxesMemoryMib),
       diskFree: storedDiskFree(row),
       reportedHealth: row.reportedHealth,
       channelProtocol: row.channelProtocol,
@@ -4054,18 +4056,27 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .from(boxes)
       .groupBy(boxes.hostId)
       .as("box_totals");
+    const boxMemory = query`coalesce(${sessionBoxMemory.boxMemoryMib}, ${sessions.boxMemoryMib})`;
+    const boxDisk = query`coalesce(${sessionBoxDisk.boxDiskMib}, ${sessions.boxDiskMib})`;
+    const unreported = (mib: SQL): SQL<number> =>
+      query<number>`sum(case when ${suspendedDisks.retainedAt} >= ${hostReports.heardAt} then ${mib} else 0 end)`;
     const retained = db
       .select({
         hostId: sessions.hostId,
         diskMib: query<number>`sum(cast((${suspendedDisks.diskBytes} + ${MIB} - 1) / ${MIB} as integer))`.as(
           "retained_disk_mib",
         ),
+        unreportedMemoryMib: unreported(boxMemory).as("unreported_memory_mib"),
+        unreportedDiskMib: unreported(boxDisk).as("unreported_disk_mib"),
       })
       .from(suspendedDisks)
       .innerJoin(
         sessions,
         and(eq(sessions.sessionId, suspendedDisks.sessionId), eq(sessions.boxId, suspendedDisks.boxId)),
       )
+      .innerJoin(hostReports, eq(hostReports.hostId, sessions.hostId))
+      .leftJoin(sessionBoxMemory, eq(sessionBoxMemory.sessionId, sessions.sessionId))
+      .leftJoin(sessionBoxDisk, eq(sessionBoxDisk.sessionId, sessions.sessionId))
       .where(
         and(
           inArray(sessions.state, ["Suspended", "Stopping"]),
@@ -4086,6 +4097,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
         boxesDiskMib: query<number>`coalesce(${totals.diskMib}, 0)`,
         boxesDiskAllowanceMib: query<number>`coalesce(${totals.diskAllowanceMib}, 0)`,
         retainedDiskMib: query<number>`coalesce(${retained.diskMib}, 0)`,
+        unreportedMemoryMib: query<number>`coalesce(${retained.unreportedMemoryMib}, 0)`,
+        unreportedDiskMib: query<number>`coalesce(${retained.unreportedDiskMib}, 0)`,
       })
       .from(hostReports)
       .leftJoin(totals, eq(totals.hostId, hostReports.hostId))
@@ -7055,13 +7068,21 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return row !== undefined;
   }
 
-  private snapshotLive(turnId: string, now: number): boolean {
-    return durableDb(this.ctx.storage, tenantSchema)
-      .select({ createdAt: snapshotRequests.createdAt })
+  private snapshotLive(turn: Pick<TurnRow, "session_id" | "turn_id">): boolean {
+    const createdAfter = Date.now() + 1000 - settingsOf(this.env).snapshotDeadlineSeconds * 1000;
+    const row = durableDb(this.ctx.storage, tenantSchema)
+      .select({ snapshotId: snapshotRequests.snapshotId })
       .from(snapshotRequests)
-      .where(eq(snapshotRequests.turnId, turnId))
-      .all()
-      .some(({ createdAt }) => this.uploadSecondsLeft(createdAt, now) >= 1);
+      .where(
+        and(
+          eq(snapshotRequests.sessionId, turn.session_id),
+          eq(snapshotRequests.turnId, turn.turn_id),
+          gte(snapshotRequests.createdAt, createdAfter),
+        ),
+      )
+      .limit(1)
+      .get();
+    return row !== undefined;
   }
 
   private async snapshotNotStored(
@@ -7128,7 +7149,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const settled = this.sessionRow(turn.session_id);
     if (next !== null && settled?.state !== "Stopping") return this.startWaiting(tenantId, turn.session_id, next);
     if (cancel !== undefined || (settled?.state !== "Idle" && settled?.state !== "Stopping")) return;
-    if (this.snapshotLive(turn.turn_id, now)) return;
+    if (this.snapshotLive(turn)) return;
     await this.requestSnapshot(tenantId, settled, turn);
   }
 
