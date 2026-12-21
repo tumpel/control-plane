@@ -22,11 +22,11 @@ Prebuilds don't help today. They only build when a person starts one, so after e
 - **BR-1. Reuse dependencies.** As a developer, I want to reuse dependencies across sessions, so my sessions start faster and cost less.
 - **BR-2. Hear about breakage.** As a developer, I need to hear at session start that a repository's prebuild is broken, so the fix lands before more sessions pay for it.
 - **BR-3. See the state.** As a tenant member, I want to see whether a repository has a prebuild and whether it works, so I know what my session starts from.
-- **BR-4. Always a way in.** As a developer, I expect to start a clean session on any repository, so a broken prebuild never blocks its own fix.
-- **BR-5. Survive releases.** As a developer, I count on a prebuild to outlive a new release, so I don't rebuild after every release.
+- **BR-4. Always a way in.** As an Owner, I want to be able to start sessions without a prebuild, so a failing prebuild never blocks creating new changes, for example to fix a prebuild.
+- **BR-5. Survive releases.** As a developer, I count on a prebuild to outlive new releases, so I don't rebuild after every release.
 - **BR-6. Choose what builds.** As a tenant Owner, I want to choose which repositories get prebuilds, from which branch and with which secrets, so builds use the right code and credentials.
-- **BR-7. Fresh without effort.** As an Owner, I need prebuilds to rebuild when the dependencies or the base image change, so nobody starts them by hand.
-- **BR-8. Stay in control.** As the Owner of a tenant, I expect to pause, rebuild or remove prebuilds, so I control builds and storage.
+- **BR-7. Fresh without effort.** As an Owner, I need prebuilds to rebuild when the dependencies or base image change, so nobody starts them by hand.
+- **BR-8. Stay in control.** As an Owner, I expect to pause, rebuild or remove prebuilds, so I control builds and storage.
 - **BR-9. Act on a refusal.** As an agent, I want a refusal to name the reason and the way out, so I can retry without the prebuild.
 
 ## Proposal
@@ -71,7 +71,7 @@ The work touches the dashboard, session start, the merge and release triggers, a
 - **FR-18. Sessions keep their work.** Nothing a session installs ends up in a prebuild.
 - **FR-19. Checkout branch.** The branch a session checks out never picks its prebuild and never changes the status.
 - **FR-20. Refused session.** A developer who starts a session while the status is Failing or Failed gets a refusal that names the reason.
-- **FR-21. No-prebuild flag.** The no-prebuild flag starts a session on the plain base image, on any repository and in any status.
+- **FR-21. No-prebuild flag.** The no-prebuild flag always starts a session, on the plain base image, on any repository and in every status, Failing and Failed included.
 - **FR-22. Plain start.** A session on a repository with no configuration, or with a Pending or Inactive one, boots the plain base image.
 - **FR-23. Lost base image.** A session whose prebuild sits on a base image that is no longer stored fails to start and says why.
 
@@ -80,7 +80,7 @@ The work touches the dashboard, session start, the merge and release triggers, a
 - **FR-24. Five statuses.** Anyone in the tenant sees one of five statuses for a configuration: Pending, Active, Inactive, Failing or Failed.
 - **FR-25. Failing.** A failed build, or a session that finds its base image gone, moves the status to Failing with the reason.
 - **FR-26. Failure run.** Every failed build counts towards a run of failures, including builds an Owner started.
-- **FR-27. Failed.** The tenth failure in a row moves the status to Failed. A Failed configuration starts no automatic builds.
+- **FR-27. Failed.** The failure that brings the run to the tenant's failure limit moves the status to Failed. A Failed configuration starts no automatic builds.
 - **FR-28. Reset.** A successful build or an Owner's activate resets the run.
 - **FR-29. Owner sets status.** Only an Owner sets the status, and only to Active or Inactive.
 - **FR-30. Activate builds.** Setting Active starts a build, even when the key files have not changed.
@@ -91,6 +91,10 @@ The work touches the dashboard, session start, the merge and release triggers, a
 
 - **FR-33. Latest only.** A new successful prebuild deletes every older prebuild of the repository.
 - **FR-34. Offboarding.** Offboarding deletes the configuration and every prebuild it owns.
+
+### Tenant limits
+
+- **FR-35. Tenant limits.** An Owner can change the tenant's prebuild limits: the failures in a row that make a configuration Failed, the base images Tumpel keeps, and the secret sets one configuration can attach. Each limit has a built-in default, which applies until an Owner changes it.
 
 ## Non-functional requirements
 
@@ -111,7 +115,7 @@ Arm64 layers, until the release carries Arm64 base images.
 
 ## Design
 
-A repository's configuration owns its prebuilds. Its one status says whether that cache works, and every build, session start and refusal reads it.
+A repository's configuration owns its prebuilds. A repository has one configuration, because its status is a fact about the repository. The branch only says where builds come from. That one status says whether the cache works, and every build, session start and refusal reads it.
 
 ```mermaid
 stateDiagram-v2
@@ -121,8 +125,8 @@ stateDiagram-v2
   Active --> Active: build succeeds, Owner activates
   Active --> Failing: build fails, config breaks, base image gone
   Failing --> Active: build succeeds
-  Failing --> Failing: build fails, 1 to 9 in a row
-  Failing --> Failed: 10th failure in a row
+  Failing --> Failing: build fails, run below the failure limit
+  Failing --> Failed: run reaches the failure limit
   Failing --> Active: Owner activates
   Failed --> Active: Owner activates
   Inactive --> Active: Owner activates
@@ -145,7 +149,7 @@ The status tells everyone what a session gets. (FR-24 to FR-28)
 - Active: Tumpel builds, and sessions boot the newest prebuild.
 - Inactive: Tumpel neither builds nor boots a prebuild. It keeps the newest one.
 - Failing: a build failed, the config broke or was removed, the cache key went missing, or a boot found the base image gone. Tumpel stores the reason and any failed key.
-- Failed: ten builds failed in a row. Automatic builds stop.
+- Failed: the builds that failed in a row reached the tenant's failure limit. Automatic builds stop.
 
 ### Onboarding
 
@@ -157,15 +161,19 @@ The key decides whether a session can skip the install. Tumpel computes it as a 
 
 ### Base images
 
-A prebuild keeps working across releases. A session boots the prebuild on the base image it was built on. Tumpel keeps the three newest base images and removes older ones. When a prebuild's image is gone, the boot fails and names the missing image. The status moves to Failing. (BR-5, FR-23, FR-25)
+A prebuild keeps working across releases. A session boots the prebuild on the base image it was built on, so a new release blocks nothing. Tumpel keeps the newest base images up to the tenant's limit and removes older ones. When a prebuild's image is gone, the boot fails and names the missing image. That failed boot signals that the prebuild is out of date, and the status moves to Failing. (BR-5, FR-23, FR-25)
 
 ### Session start
 
-A developer gets the fastest start the prebuild allows. An unchanged lockfile skips the install. A pull request that changes the lockfile installs on top in its own session. An Active repository without a successful prebuild boots the base image. A session without a prebuild reports why. A refusal carries the failed key when one exists, and its fix names the no-prebuild flag. Both a plain start and a start from an issue accept the flag. (FR-15 to FR-22)
+A developer gets the fastest start the prebuild allows. An unchanged lockfile skips the install. A pull request that changes the lockfile installs on top in its own session. Tumpel saves nothing from that install. Every prebuild comes from a build with the configuration's secret sets. A session's install holds a persona's secrets and runs on an unmerged checkout. An Active repository without a successful prebuild boots the base image. A session without a prebuild reports why. A refusal carries the failed key when one exists, and its fix names the no-prebuild flag. Both a plain start and a start from an issue accept the flag, and the flag works in every status. (BR-4, FR-15 to FR-22)
 
 ### Builds
 
-Builds run only when they can produce something new. Tumpel ignores merges while a configuration is Inactive or Failed. A merge that finds the config missing, the cache key missing or the config refused sets Failing with that reason. It boots no box. With automatic builds off, a Failing configuration waits for an Owner. A new base image rebuilds every Active, Pending or Failing configuration that has the rebuild setting on. Setting Active attempts one build of the branch head. When that config cannot build, the activate sets Failing without booting a box. (FR-10 to FR-14, FR-30)
+Builds run only when they can produce something new. Tumpel ignores merges while a configuration is Inactive or Failed. A merge that finds the config missing, the cache key missing or the config refused sets Failing with that reason. It boots no box. With automatic builds off, a Failing configuration waits for an Owner. A new base image rebuilds every Active, Pending or Failing configuration that has the rebuild setting on. Setting Active attempts one build of the branch head. When that config cannot build, the activate sets Failing without booting a box. The stored failed key stops a broken config from rebuilding on every merge. The failure limit stops a flaky build from running forever. (FR-10 to FR-14, FR-26 to FR-28, FR-30)
+
+### Tenant limits
+
+Every tenant runs under three prebuild limits. Their built-in defaults are ten failures in a row before Failed, three kept base images, and 100 secret sets per configuration. An Owner changes them in the tenant's prebuild settings. Builds, base image cleanup and configuration writes read the tenant's current values. (FR-27, FR-35)
 
 ### When it breaks
 
@@ -173,7 +181,7 @@ Someone merges a config that a build refuses, and the status turns Failing. The 
 
 > This repository's prebuild is failing: the devcontainer config names an image. Fix the config, or start with no prebuild.
 
-They start without the prebuild, fix the config and merge. With automatic builds on, the new key starts a build. Otherwise an Owner sets Active. A successful build returns the configuration to Active. (FR-20, FR-21, FR-25)
+The refusal never blocks the fix. They use the no-prebuild flag, which starts a session in every status, then fix the config and merge. With automatic builds on, the new key starts a build. Otherwise an Owner sets Active. A successful build returns the configuration to Active. (BR-4, FR-20, FR-21, FR-25)
 
 ### Refusals
 
@@ -190,30 +198,25 @@ They start without the prebuild, fix the config and merge. With automatic builds
 
 Each refusal returns status 409, except `OwnerRequired`, which keeps its existing status. (NFR-2)
 
-## Decisions
-
-- **One configuration per repository.** The status is a fact about the repository. The branch only says where builds come from.
-- **Refuse sessions while the cache is broken.** Tenet 1 says a failure fails once, loudly, with a reason. A broken prebuild stops work until someone fixes it or opts out.
-- **Boot on the prebuild's own base image.** A new release blocks nothing. Once that base image is gone, the failed boot signals that the prebuild is out of date.
-- **Save nothing on a session miss.** Every prebuild comes from a build with the configuration's secret sets. A session's install holds a persona's secrets and runs on an unmerged checkout.
-- **Remember the failed key and cap failures at ten.** The stored failed key stops a broken config from rebuilding on every merge. The cap stops a flaky build from running forever.
-- **A manual activate always builds.** Tenet 4 allows a prebuild only on a cache miss. That rule governs automatic builds, because an Owner who sets Active asks for a build.
-
 ## Costs
 
-A Failing status blocks every session on the repository without the flag, including sessions that triggers start. The cost is interrupted work. In return, nobody misses a broken prebuild.
+A Failing status refuses every session on the repository that lacks the no-prebuild flag. That includes sessions that triggers start. The cost is interrupted work until someone starts again with the flag. Tumpel always accepts the flag, so a broken prebuild never stops a new change or its own fix. In return, nobody misses a broken prebuild.
 
 A long-lived branch with a changed lockfile pays the full install on every session until a build covers its key.
 
-With base image rebuilds off, a repository boots an older base image until a merge or an activate builds. Three releases later, its sessions fail and the configuration turns Failing.
+With base image rebuilds off, a repository boots an older base image until a merge or an activate builds. Once the tenant's kept base images are all newer, three releases by default, its sessions fail and the configuration turns Failing.
 
-Keeping three base images costs storage for images that only older prebuilds use.
+Every kept base image costs storage for an image that only older prebuilds use. The default keeps three.
 
 ## FAQ
 
 ### Can a broken prebuild stop me from fixing it?
 
-Start the session with the no-prebuild flag. It boots the bare base image in every status, including Failing and Failed.
+No. Start the session with the no-prebuild flag. It always starts, on the bare base image, in every status, including Failing and Failed.
+
+### Why refuse a session instead of booting without the prebuild?
+
+Tenet 1 says a failure fails once, loudly, with a reason. A broken prebuild stops work until someone fixes it or opts out through the no-prebuild flag.
 
 ### What happens when my pull request changes the lockfile?
 
@@ -221,11 +224,15 @@ Your session installs on top, with its own secrets, and Tumpel saves nothing. Af
 
 ### Why does setting Active build when the key already matches?
 
-Setting Active is an explicit request for a build. Tenet 4's cache-miss rule governs automatic builds only.
+Setting Active is an explicit request for a build. Tenet 4 allows a prebuild only on a cache miss, and that rule governs automatic builds only.
 
 ### What happens to prebuilds after Tumpel releases a new base image?
 
-When base image rebuilds are on, the release starts a build. With it off, sessions keep booting the old base image. After three newer releases, those boots fail and the configuration becomes Failing.
+When base image rebuilds are on, the release starts a build. With it off, sessions keep booting the old base image. Once Tumpel drops that image, three releases later by default, those boots fail and turn the configuration Failing.
+
+### Can a tenant change the failure limit or the number of kept base images?
+
+Yes. An Owner sets the failure limit, the kept base images and the secret set limit for the tenant. The built-in defaults apply until then.
 
 ### How does this compare with GitHub Actions caching?
 
@@ -272,8 +279,7 @@ model PrebuildConfiguration {
   @visibility(Lifecycle.Read) updatedAt: int64;
 }
 
-@doc("Inherited from the onboarding shape in the merged contract, bound included.")
-@maxItems(100)
+@doc("Bounded by the tenant's maxSecretSets setting.")
 model PrebuildSecretSetIds is EntityId[];
 
 model PrebuildConfigurationCreate {
@@ -356,15 +362,17 @@ model PrebuildConfigurationFailing {
   @doc("The key of the failed build, when a key is available.")
   failedKey: PrebuildKey | null;
 
-  @doc("Failed builds in a row.")
-  @minValue(0) @maxValue(9) failedBuilds: int32;
+  @doc("Failed builds in a row, below the tenant's failure limit.")
+  @minValue(0) failedBuilds: int32;
 }
 
 model PrebuildConfigurationFailed {
   state: PrebuildConfigurationState.Failed;
   detail: Detail;
   failedKey: PrebuildKey;
-  @minValue(10) @maxValue(10) failedBuilds: int32;
+
+  @doc("Failed builds in a row: the tenant's failure limit when the run reached it.")
+  failedBuilds: int32;
 }
 
 @discriminated(#{ envelope: "none", discriminatorPropertyName: "state" })
@@ -383,6 +391,24 @@ enum PrebuildConfigurationStatusChoice {
 
 model PrebuildConfigurationStatusSet {
   status: PrebuildConfigurationStatusChoice;
+}
+
+@doc("A tenant's prebuild limits. Each one reads its built-in default until an Owner changes it.")
+model PrebuildSettings {
+  @doc("Failed builds in a row that move a configuration to Failed.")
+  @minValue(1) failureLimit: int32 = 10;
+
+  @doc("Newest base images Tumpel keeps for the tenant's prebuilds.")
+  @minValue(1) keptBaseImages: int32 = 3;
+
+  @doc("Secret sets one configuration can attach.")
+  @minValue(0) maxSecretSets: int32 = 100;
+}
+
+model PrebuildSettingsPatch {
+  @minValue(1) failureLimit?: int32;
+  @minValue(1) keptBaseImages?: int32;
+  @minValue(0) maxSecretSets?: int32;
 }
 ```
 
@@ -499,6 +525,16 @@ interface PrebuildConfigurations {
   @delete delete(...PrebuildConfigurationPath): NoContentResponse | ProblemResponse;
 }
 
+@route("/prebuild-settings")
+interface PrebuildSettingsOperations {
+  @doc("Reads the tenant's prebuild limits.")
+  @get get(): PrebuildSettings | ProblemResponse;
+
+  @doc("Changes the tenant's prebuild limits, for an Owner.")
+  @patch(#{ implicitOptionality: false })
+  update(@body body: PrebuildSettingsPatch): PrebuildSettings | ProblemResponse;
+}
+
 enum ProblemCode {
   PrebuildConfigurationExists: "PrebuildConfigurationExists",
   BranchNotFound: "BranchNotFound",
@@ -595,10 +631,10 @@ sequenceDiagram
       alt build succeeds
         H-->>T: layer stored
         T->>T: set Active, delete older layers
-      else failure 1 to 9 in a row
+      else failure below the failure limit
         H-->>T: failure
         T->>T: store failed key, set Failing
-      else failure 10 in a row
+      else failure reaches the failure limit
         H-->>T: failure
         T->>T: store failed key, set Failed
       end
@@ -665,6 +701,7 @@ The merged contract changes in these places.
 13. `PrimePrebuildInput` runs only with automatic builds on. It uses the two-part key, skips a match with the newest prebuild's key or the stored failed key, and skips Inactive and Failed.
 14. `ProblemCode` adds `PrebuildConfigurationExists` in place of `PrebuildRepositoryExists`, plus `BranchNotFound`, `PrebuildFailing` and `PrebuildFailed`. `PrebuildStartRefused` carries `Merge` or `BaseImageRelease` as `startedBy`.
 15. The tenant API onboarding operations follow the rename. They add `setPrebuildConfigurationStatus`. `DeleteSecretSetResult` keeps `SecretSetOnboarded`, which lists configurations.
+16. A new `PrebuildSettings` holds the tenant's failure limit, kept base images and secret set limit, with defaults of 10, 3 and 100. `PrebuildSecretSetIds` drops its `@maxItems(100)`, and the failure counts drop their fixed bounds.
 
 ### Appendix D: Alternatives and why they lost
 
@@ -690,4 +727,5 @@ The merged contract changes in these places.
 - Owner: the tenant role that onboards repositories and sets their prebuild status.
 - No-prebuild flag: a session start choice that skips the prebuild.
 - Failed key: the cache key of the last failed build.
+- Failure limit: the run of failed builds at which a configuration becomes Failed.
 
