@@ -86,10 +86,18 @@ test("a persona stores maxIdleSeconds only when sent, keeps it through an update
   assert.deepEqual(rows(personaId), []);
 });
 
-test("a turn offer carries the persona's maxIdleSeconds above zero from each next turn, none for 0 or a persona without it, and a Warm session stays Warm through Suspended and Stopped", async (t) => {
-  const world = await World.open();
-  t.after(() => world.close());
-  const host = await world.hostOnline("host-1");
+const startOn = async (world: World, personaId: string): Promise<string> => {
+  const started = await world.fetch(
+    world.owner,
+    "POST",
+    "/v1/sessions",
+    JSON.stringify({ personaId, repository: "https://github.com/acme/app", model: "opus", prompt: "plan", tags: [] }),
+  );
+  assert.equal(started.status, 200, await started.clone().text());
+  return StartedSessionSchema.parse(await started.json()).session.sessionId;
+};
+
+const timedPersona = async (world: World): Promise<string> => {
   const [existing] = listItems(PersonaSummarySchema).parse(
     await (await world.fetch(world.owner, "GET", "/v1/personas")).json(),
   );
@@ -98,66 +106,44 @@ test("a turn offer carries the persona's maxIdleSeconds above zero from each nex
     world.owner,
     "POST",
     "/v1/personas",
-    JSON.stringify({ name: "foreman", harness: "ClaudeCode", secretSetId: existing.secretSetId, connectorIds: [] }),
-  );
-  assert.equal(created.status, 200, await created.clone().text());
-  const { personaId } = PersonaSchema.parse(await created.json());
-  const started = await world.fetch(
-    world.owner,
-    "POST",
-    "/v1/sessions",
     JSON.stringify({
-      personaId,
-      repository: "https://github.com/acme/app",
-      model: "opus",
-      prompt: "plan",
-      boxRetention: "Warm",
-      tags: [],
+      name: "foreman",
+      harness: "ClaudeCode",
+      secretSetId: existing.secretSetId,
+      connectorIds: [],
+      boxRetention: "Off",
+      maxIdleSeconds: 600,
+      sessionLifecycle: { idleSeconds: 45 },
     }),
   );
-  assert.equal(started.status, 200, await started.clone().text());
-  const { sessionId } = StartedSessionSchema.parse(await started.json()).session;
-  const turn = async (prompt: string) => {
-    const sent = await world.fetch(world.owner, "POST", `/v1/sessions/${sessionId}/turns`, JSON.stringify({ prompt }));
-    assert.equal(sent.status, 200, await sent.clone().text());
-    const offer = await host.next("TurnOffer");
-    await host.claims(offer);
-    await host.finishes(offer);
-    return offer;
-  };
-  const patch = async (maxIdleSeconds: number) => {
-    const patched = await world.fetch(
-      world.owner,
-      "PATCH",
-      `/v1/personas/${personaId}`,
-      JSON.stringify({ maxIdleSeconds }),
-    );
-    assert.equal(patched.status, 200, await patched.clone().text());
-  };
+  assert.equal(created.status, 200, await created.clone().text());
+  return PersonaSchema.parse(await created.json()).personaId;
+};
 
-  const first = await host.next("TurnOffer");
-  assert.equal(first.boxRetention, "Warm");
-  assert.equal("maxIdleSeconds" in first, false);
-  await host.claims(first);
-  await host.finishes(first);
+test("an offer to a host below channel 58 names Warm with the session's idle timeout and no maxIdleSeconds whatever the persona stores, and the box stays after the turn", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-57", { protocolVersion: 57 });
+  const sessionId = await startOn(world, await timedPersona(world));
 
-  await patch(600);
-  const limited = await turn("limited");
-  assert.equal(limited.boxRetention, "Warm");
-  assert.equal(limited.maxIdleSeconds, 600);
-  assert.equal(limited.idleSeconds, 900);
-
-  await host.says({ type: "BoxSuspended", sessionId, boxId: limited.boxId, diskBytes: 4_294_967_296 });
-  assert.equal((await world.session(sessionId)).state, "Suspended");
-  const woken = await turn("wake");
-  assert.equal(woken.boxRetention, "Warm");
-  assert.equal(woken.maxIdleSeconds, 600);
+  const offer = await host.next("TurnOffer");
+  assert.equal(offer.boxRetention, "Warm");
+  assert.equal(offer.idleSeconds, 45);
+  assert.equal("maxIdleSeconds" in offer, false);
+  await host.claims(offer);
+  await host.finishes(offer);
   assert.equal((await world.session(sessionId)).state, "Idle");
+  assert.equal(host.received("BoxTeardown").length, 0);
+});
 
-  await host.says({ type: "BoxGone", sessionId, boxId: woken.boxId });
-  assert.equal((await world.session(sessionId)).state, "Stopped");
-  await patch(0);
-  const rebooted = await turn("reboot");
-  assert.equal(rebooted.boxRetention, "Warm");
-  assert.equal("maxIdleSeconds" in rebooted, false);
+test("an offer to a host on channel 58 names no box mode and no idle times", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.hostOnline("host-58");
+  await startOn(world, await timedPersona(world));
+
+  const offer = await host.next("TurnOffer");
+  assert.equal("boxRetention" in offer, false);
+  assert.equal("idleSeconds" in offer, false);
+  assert.equal("maxIdleSeconds" in offer, false);
 });
