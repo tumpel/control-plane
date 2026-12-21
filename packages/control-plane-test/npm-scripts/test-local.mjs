@@ -17,7 +17,9 @@ const printed = await new Promise((resolve, reject) => {
     variables[match[1]] = match[2];
     if (match[1] === READY) resolve(variables);
   });
-  server.once("exit", (code) => reject(new Error(`the local control plane exited with ${code} before it printed ${READY}`)));
+  server.once("exit", (code) =>
+    reject(new Error(`the local control plane exited with ${code} before it printed ${READY}`)),
+  );
 });
 
 const suite = spawn(process.execPath, ["--test", "--test-timeout=60000", "test/**/*.test.ts"], {
