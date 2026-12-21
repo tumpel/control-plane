@@ -118,3 +118,30 @@ test("a legacy SuspendedDiskEvicted settles a retained disk whose teardown is St
   assert.equal(await state(world, retained.sessionId), "Stopped");
   assert.deepEqual(due(), settled);
 });
+
+test("disk pressure skips a retained disk whose teardown failed and stops the next one", async (t) => {
+  const world = await World.open();
+  t.after(() => world.close());
+  const host = await world.online(world.owner, "host-1", { oversubscribed: true });
+  host.quiet();
+  const failed = await idle(world, host, "teardown fails");
+  const next = await idle(world, host, "suspended next");
+  await host.says({ type: "BoxSuspended", ...failed, diskBytes: DISK_BYTES });
+  await world.tick(SECOND);
+  await host.says({ type: "BoxSuspended", ...next, diskBytes: DISK_BYTES });
+
+  await host.reports({}, { diskAvailableMib: 1000, diskFloorMib: 4096 });
+  assert.deepEqual(host.take("BoxTeardown"), { type: "BoxTeardown", ...failed });
+  await host.says({
+    type: "BoxTeardownFailed",
+    ...failed,
+    reason: "BoxDirty",
+    detail: "the box is busy",
+    failedAt: new Date().toISOString(),
+  });
+  assert.equal(await state(world, failed.sessionId), "Suspended");
+
+  await host.reports({}, { diskAvailableMib: 1000, diskFloorMib: 4096 });
+  assert.deepEqual(host.take("BoxTeardown"), { type: "BoxTeardown", ...next });
+  assert.equal(host.received("BoxTeardown").length, 0, "the failed disk waits for its next turn");
+});

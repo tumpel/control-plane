@@ -3790,7 +3790,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private selectHeldBoxes(sessionId: string | null, idleOn: string | null): HeldBox[] {
-    const { sessions, sessionBoxMemory, sessionBoxDisk, stopFailures, turns } = tenantSchema;
+    const { sessions, sessionBoxMemory, sessionBoxDisk, turns } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const latestEnd = db
       .select({ updatedAt: max(turns.updatedAt) })
@@ -3799,28 +3799,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const evictable = and(
       eq(sessions.state, "Idle"),
       not(this.sessionHasTurn(sessions.sessionId, inArray(turns.state, IN_FLIGHT))),
-      notExists(
-        db
-          .select({ failureId: stopFailures.stopFailureId })
-          .from(stopFailures)
-          .where(
-            and(
-              eq(stopFailures.sessionId, sessions.sessionId),
-              query`${stopFailures.createdAt} >= coalesce((${latestEnd}), 0)`,
-              notExists(
-                db
-                  .select({ snapshotId: snapshotTable.snapshotId })
-                  .from(snapshotTable)
-                  .where(
-                    and(
-                      eq(snapshotTable.sessionId, sessions.sessionId),
-                      gt(snapshotTable.updatedAt, stopFailures.createdAt),
-                    ),
-                  ),
-              ),
-            ),
-          ),
-      ),
+      notExists(this.unresolvedStopFailure()),
     );
     const lastTurnEndedAt = query<number>`coalesce((${latestEnd}), ${sessions.updatedAt})`;
     const rows = db
@@ -3853,6 +3832,34 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }));
   }
 
+  // A stop failure since the session's last turn that no later snapshot resolved keeps the session out of
+  // automatic eviction until its next turn.
+  private unresolvedStopFailure() {
+    const { sessions, stopFailures, turns } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const latestEnd = db
+      .select({ updatedAt: max(turns.updatedAt) })
+      .from(turns)
+      .where(eq(turns.sessionId, sessions.sessionId));
+    return db
+      .select({ failureId: stopFailures.stopFailureId })
+      .from(stopFailures)
+      .where(
+        and(
+          eq(stopFailures.sessionId, sessions.sessionId),
+          query`${stopFailures.createdAt} >= coalesce((${latestEnd}), 0)`,
+          notExists(
+            db
+              .select({ snapshotId: snapshotTable.snapshotId })
+              .from(snapshotTable)
+              .where(
+                and(eq(snapshotTable.sessionId, sessions.sessionId), gt(snapshotTable.updatedAt, stopFailures.createdAt)),
+              ),
+          ),
+        ),
+      );
+  }
+
   protected retainedDisks(earliestOn: string | null = null): HeldBox[] {
     const { sessions, suspendedDisks } = tenantSchema;
     const rows = durableDb(this.ctx.storage, tenantSchema)
@@ -3867,7 +3874,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
         suspendedDisks,
         and(eq(suspendedDisks.sessionId, sessions.sessionId), eq(suspendedDisks.boxId, sessions.boxId)),
       )
-      .where(and(eq(sessions.state, "Suspended"), earliestOn === null ? undefined : eq(sessions.hostId, earliestOn)))
+      .where(
+        and(
+          eq(sessions.state, "Suspended"),
+          notExists(this.unresolvedStopFailure()),
+          earliestOn === null ? undefined : eq(sessions.hostId, earliestOn),
+        ),
+      )
       .orderBy(asc(suspendedDisks.retainedAt), asc(sessions.sessionId));
     const retained = earliestOn === null ? rows.all() : rows.limit(1).all();
     return retained.map(({ sessionId, hostId: held, diskBytes, retainedAt }) => ({
