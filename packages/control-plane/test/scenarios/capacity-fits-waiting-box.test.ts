@@ -86,23 +86,25 @@ test("after the floor clears, capacity fires only when a waiting box size fits, 
 
   host.report({ memoryAvailableMib: DEFAULT_USAGE.memoryAvailableMib });
   await world.settle();
-  assert.equal(signals(), 0);
+  assert.equal(signals(), 1, "evicting the Idle crew box makes the wide box fit");
+  const capacity = host.takeOffer();
+  assert.equal(capacity.sessionId, foreman.session.sessionId);
+  assert.match(capacity.prompt, /"event":"CapacityAvailable"/);
+  await host.claims(capacity);
   host.report({ memoryHeldMib: 512 });
   await world.settle();
   host.report({ memoryHeldMib: 0 });
   await world.settle();
-  assert.equal(signals(), 0);
-  assert.equal(host.holds("TurnOffer"), false);
-
-  await host.dropsIdleBox(crew.offer);
   assert.equal(signals(), 1);
-  const capacity = host.takeOffer();
-  assert.equal(capacity.sessionId, foreman.session.sessionId);
-  assert.match(capacity.prompt, /"event":"CapacityAvailable"/);
   assert.equal(host.holds("TurnOffer"), false);
 
   const retried = await send(wideSession);
   assert.equal(retried.status, 200, await retried.clone().text());
+  const crewBox = { sessionId: crew.session.sessionId, boxId: crew.offer.boxId };
+  assert.deepEqual(host.take("BoxSuspend"), { type: "BoxSuspend", ...crewBox });
+  await host.says({ type: "BoxSuspended", ...crewBox, diskBytes: 1024 ** 2 });
+  host.report({ memoryHeldMib: 0 });
+  await host.beats();
   const offer = host.takeOffer();
   assert.equal(offer.boxMemoryMib, 4_096);
   assert.equal(signals(), 1);
