@@ -763,7 +763,6 @@ type SessionLifecycleStep = z.infer<typeof SessionLifecycleStepSchema>;
 type TimedState = "Idle" | "Suspended" | "Stopped";
 
 export const LIFECYCLE_STEPS_PER_ALARM = 50;
-export const LIFECYCLE_ENROLMENTS_PER_ALARM = 100;
 
 const TIMED: Record<TimedState, { step: SessionLifecycleStep; timer: keyof SessionLifecycleTimersUpdate }> = {
   Idle: { step: "Suspend", timer: "idleSeconds" },
@@ -1712,9 +1711,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       throw new Error("the tenant took a lifecycle step before it recorded when the lifecycle started");
     const db = durableDb(this.ctx.storage, {});
     const timers = this.lifecycleTimers();
-    let left = LIFECYCLE_ENROLMENTS_PER_ALARM;
     for (const state of ["Idle", "Suspended", "Stopped"] as const) {
-      if (left === 0) return;
       const { step, timer } = TIMED[state];
       const enrolled = db
         .select({ sessionId: sessions.sessionId })
@@ -1722,15 +1719,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .where(
           and(legacySession(this.ctx.storage, state, startedAt), lte(sessions.updatedAt, now - timers[timer] * 1000)),
         )
-        .orderBy(asc(sessions.updatedAt), asc(sessions.sessionId))
-        .limit(left)
         .all();
       const dueAt = iso(now + timers[timer] * 1000);
       for (const { sessionId } of enrolled) {
         db.insert(dues).values({ sessionId, step, dueAt }).run();
         this.appendEvent({ event: "SessionStepScheduled", sessionId, step, dueAt }, now);
       }
-      left -= enrolled.length;
       if (enrolled.length > 0) this.lifecycleAlarmDirty = true;
     }
   }
@@ -3936,35 +3930,18 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const now = Date.now();
     const key = field === "createdAt" ? hostReports.createdAt : hostReports.heardAt;
     const page = keyset(order, key, hostReports.hostId, after);
-    const rows = this.hostUsageWithout(tenantId, null, null, {
+    const rows = this.hostUsageRows(tenantId, null, null, {
       where: and(searched(search, hostReports.hostId), page.where),
       orderBy: page.orderBy,
       limit: limit + 1,
       now,
     });
-    const heard = new Map(
-      durableDb(this.ctx.storage, tenantSchema)
-        .select({ hostId: hostReports.hostId, heardAt: hostReports.heardAt })
-        .from(hostReports)
-        .where(
-          inArray(
-            hostReports.hostId,
-            rows.map((row) => row.hostId),
-          ),
-        )
-        .all()
-        .map((row) => [row.hostId, row.heardAt]),
-    );
     const { items, nextCursor } = pageOf(
       rows,
       limit,
       order,
-      (row) => {
-        const heardAt = heard.get(row.hostId);
-        if (heardAt === undefined) throw new Error(`host ${row.hostId} was listed with no host report`);
-        return { id: row.hostId, key: field === "createdAt" ? row.createdAt : heardAt };
-      },
-      (row) => row,
+      ({ usage, heardAt }) => ({ id: usage.hostId, key: field === "createdAt" ? usage.createdAt : heardAt }),
+      ({ usage }) => usage,
     );
     return { usage: items, nextCursor };
   }
@@ -3980,6 +3957,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
     hostId: string | null,
     listing: HostUsageListing | null = null,
   ): ReportedHostUsage[] {
+    return this.hostUsageRows(tenantId, sessionId, hostId, listing).map(({ usage }) => usage);
+  }
+
+  private hostUsageRows(
+    tenantId: string,
+    sessionId: string | null,
+    hostId: string | null,
+    listing: HostUsageListing | null,
+  ): { usage: ReportedHostUsage; heardAt: number }[] {
     const now = listing?.now ?? Date.now();
     const absentBefore = now - presenceGraceMs(settingsOf(this.env)) - 1;
     const { claudeSetups, claudeSetupWaits, hostDiskFree, hostReports } = tenantSchema;
@@ -4060,24 +4046,27 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .limit(listing?.limit ?? -1)
       .all()
       .map((row) => ({
-        hostId: row.hostId,
-        tenantId,
-        boxCapacity: row.boxCapacity,
-        boxesRunning: row.boxesRunning,
-        boxesWarm: row.boxesWarm,
-        loadAverage: row.loadAverage,
-        memoryAvailableMib: row.memoryAvailableMib,
-        diskBudgetMib: row.diskBudgetMib,
-        diskHeldMib: Math.max(row.diskHeldMib, row.boxesDiskMib) + row.suspendedDiskMib,
-        diskAllowanceHeldMib: row.boxesDiskAllowanceMib,
-        memoryBudgetMib: row.memoryBudgetMib,
-        memoryHeldMib: Math.max(row.memoryHeldMib, row.boxesMemoryMib),
-        diskFree: storedDiskFree(row),
-        reportedHealth: row.reportedHealth,
-        channelProtocol: row.channelProtocol,
-        createdAt: row.createdAt,
-        present: row.present === 1,
-        updatedAt: row.present === 1 ? now : Math.min(row.heardAt, absentBefore),
+        heardAt: row.heardAt,
+        usage: {
+          hostId: row.hostId,
+          tenantId,
+          boxCapacity: row.boxCapacity,
+          boxesRunning: row.boxesRunning,
+          boxesWarm: row.boxesWarm,
+          loadAverage: row.loadAverage,
+          memoryAvailableMib: row.memoryAvailableMib,
+          diskBudgetMib: row.diskBudgetMib,
+          diskHeldMib: Math.max(row.diskHeldMib, row.boxesDiskMib) + row.suspendedDiskMib,
+          diskAllowanceHeldMib: row.boxesDiskAllowanceMib,
+          memoryBudgetMib: row.memoryBudgetMib,
+          memoryHeldMib: Math.max(row.memoryHeldMib, row.boxesMemoryMib),
+          diskFree: storedDiskFree(row),
+          reportedHealth: row.reportedHealth,
+          channelProtocol: row.channelProtocol,
+          createdAt: row.createdAt,
+          present: row.present === 1,
+          updatedAt: row.present === 1 ? now : Math.min(row.heardAt, absentBefore),
+        },
       }));
   }
 
@@ -5179,10 +5168,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return { kind: "Stopping", session: this.presentSession(tenantId, sessionId) };
   }
 
-  protected retireTargets(_sessionId: string): void {
-    return;
-  }
-
   protected async archiveSession(
     tenantId: string,
     sessionId: string,
@@ -5206,7 +5191,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (by === "Request") {
         cancelResend(this.ctx.storage, sessionId);
         cancelWakes(this.ctx.storage, sessionId);
-        this.retireTargets(sessionId);
       }
       if (discards) {
         durableDb(this.ctx.storage, tenantSchema)
@@ -5545,7 +5529,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       );
     }
     if (session.state === "Suspended" || session.state === "Archived") return null;
-    if (session.state === "Stopping" && this.lifecycleClaim(session.session_id) === "Stop") return null;
+    if (session.state === "Stopping" && this.lifecycleClaim(session.session_id) !== "Suspend") return null;
     if (session.state !== "Idle" && session.state !== "Stopping") {
       return refused(
         `host ${hostId} answered BoxSuspended for box ${message.boxId} while session ${message.sessionId} was ${session.state}`,

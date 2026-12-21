@@ -953,7 +953,6 @@ export class Tenant extends TenantArbiters {
     }),
     stopSession: async ({ tenantId, sessionId, cancelledBy, now }) => {
       const stopped = await this.stopSession(tenantId, sessionId, cancelledBy, now);
-      if (stopped.kind === "Stopping") this.retireStoppedTargets(stopped.session.sessionId);
       return { stopped };
     },
     steerTurn: async ({ tenantId, turnId, steer, now }) => ({
@@ -964,9 +963,11 @@ export class Tenant extends TenantArbiters {
     cancelTurn: ({ tenantId, turnId, cancelledBy, now }) => ({
       cancelled: this.cancelTurn(tenantId, turnId, cancelledBy, now),
     }),
-    archiveSession: async ({ tenantId, sessionId, now }) => ({
-      archived: await this.archiveSession(tenantId, sessionId, now),
-    }),
+    archiveSession: async ({ tenantId, sessionId, now }) => {
+      const archived = await this.archiveSession(tenantId, sessionId, now);
+      if (archived.kind === "Archived") this.retireTargets(archived.session.sessionId);
+      return { archived };
+    },
     createSubscription: ({ tenantId, subscription, now }) => ({
       created: this.createSubscription(tenantId, subscription, now),
     }),

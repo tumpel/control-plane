@@ -239,34 +239,47 @@ test("a send during a Suspend step waits for BoxSuspended, and a timer change le
   ]);
 });
 
-test("sessions that sat still before the lifecycle join it through the alarm, 100 a firing", async (t) => {
+const enrolOld = async (count: number): Promise<{ written: number; enrolled: number; again: number }> => {
   const world = await World.open();
-  t.after(() => world.close());
-  const long = Date.now() - 86_400_000;
-  for (let index = 0; index < 250; index += 1) {
-    world
-      .tenantSql()
-      .exec(
-        "INSERT INTO sessions (session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state, last_line_seq, endpoint, created_at, updated_at) VALUES (?, 'principal', 'host', ?, 'persona', 'https://github.com/acme/app', 'ClaudeCode', '2.0.0', 'opus', 'Stopped', 0, 'https://api.scenario.test', ?, ?)",
-        `old-${String(index).padStart(3, "0")}`,
-        `box-${index}`,
-        long,
-        long + index,
-      );
+  try {
+    const long = Date.now() - 86_400_000;
+    for (let index = 0; index < count; index += 1) {
+      world
+        .tenantSql()
+        .exec(
+          "INSERT INTO sessions (session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state, last_line_seq, endpoint, created_at, updated_at) VALUES (?, 'principal', 'host', ?, 'persona', 'https://github.com/acme/app', 'ClaudeCode', '2.0.0', 'opus', 'Stopped', 0, 'https://api.scenario.test', ?, ?)",
+          `old-${String(index).padStart(3, "0")}`,
+          `box-${index}`,
+          long,
+          long + index,
+        );
+    }
+    await world.restartTenant();
+    const enrolled = (): number =>
+      world.tenantSql().exec("SELECT session_id FROM session_lifecycle_dues WHERE step = 'Archive'").toArray().length;
+    const before = world.tenantRowsWritten();
+    assert.equal(await world.alarmStep(), true);
+    const written = world.tenantRowsWritten() - before;
+    const first = enrolled();
+    assert.deepEqual(notices(world, "old-000"), [
+      { step: "Archive", dueAt: new Date(Date.now() + 300_000).toISOString() },
+    ]);
+    await world.alarmStep();
+    assert.equal(notices(world, "old-000").length, 1);
+    return { written, enrolled: first, again: enrolled() };
+  } finally {
+    await world.close();
   }
-  await world.restartTenant();
-  const enrolled = (): number =>
-    world.tenantSql().exec("SELECT session_id FROM session_lifecycle_dues WHERE step = 'Archive'").toArray().length;
+};
 
-  assert.equal(await world.alarmStep(), true);
-  assert.equal(enrolled(), 100);
-  assert.equal(await world.alarmStep(), true);
-  assert.equal(enrolled(), 200);
-  assert.equal(await world.alarmStep(), true);
-  assert.equal(enrolled(), 250);
-  assert.deepEqual(notices(world, "old-000"), [
-    { step: "Archive", dueAt: new Date(Date.now() + 300_000).toISOString() },
-  ]);
+test("sessions that sat still before the lifecycle all join it in one alarm firing, at a fixed number of rows each, and only once", async () => {
+  const one = await enrolOld(1);
+  const two = await enrolOld(2);
+  const many = await enrolOld(250);
+  assert.deepEqual([one.enrolled, two.enrolled, many.enrolled, many.again], [1, 2, 250, 250]);
+  const perSession = two.written - one.written;
+  assert.ok(perSession > 0);
+  assert.equal(many.written, one.written + 249 * perSession);
 });
 
 test("a Stopped session keeps its targeted trigger when its last subscription ends and through a timed archive, and a person's archive retires it", async (t) => {

@@ -121,7 +121,7 @@ test("a matching status places a stopped Foreman on a fresh box with exactly one
 });
 
 for (const completeFirst of [true, false]) {
-  test(`a trigger is retired after the Foreman's box stops and subscription ends, with completeFirst=${completeFirst}`, async (t) => {
+  test(`a trigger survives the Foreman's box stopping and its subscription ending until an explicit archive, with completeFirst=${completeFirst}`, async (t) => {
     const { world, host, foreman, arm, held, routed, refusals } = await armed(t);
     const subscription = await world.subscribe(foreman.session, {
       prompt: "Plan the work.",
@@ -148,6 +148,9 @@ for (const completeFirst of [true, false]) {
     await (completeFirst ? complete() : stop());
     assert.equal(held(trigger.triggerId), 1);
     await (completeFirst ? stop() : complete());
+    assert.equal(held(trigger.triggerId), 1);
+    const archived = await world.fetch(world.owner, "POST", `/v1/sessions/${foreman.session.sessionId}/archive`);
+    assert.equal(archived.status, 200, await archived.clone().text());
     assert.equal(held(trigger.triggerId), 0);
     assert.equal((await deliver(world, "status", status("success"))).status, 204);
     assert.equal(await routed(trigger.triggerId), false);

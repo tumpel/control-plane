@@ -10,7 +10,7 @@ import {
   TriggerSummarySchema,
   type UpdateTriggerResultSchema,
 } from "@tumpel/schemas";
-import { and, count, eq, exists, inArray, isNull, lte, ne, notExists, or, type SQL, sql } from "drizzle-orm";
+import { and, count, eq, inArray, lte, ne, or, type SQL, sql } from "drizzle-orm";
 import type { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
 import type { ConfigTrigger } from "./configs.ts";
@@ -251,43 +251,7 @@ export const TARGETS_PER_TENANT = 50;
 export abstract class TenantTriggers extends TenantWebhooks {
   private scheduleAlarmDirty = false;
 
-  protected retireStoppedTargets(sessionId: string): void {
-    if (this.subscriptionsEnded(sessionId)) this.retireTargets(sessionId);
-  }
-
-  private subscriptionsEnded(sessionId: string): boolean {
-    const { subscriptions, subscriptionEnds } = tenantSchema;
-    const db = this.db();
-    const ofSession = eq(subscriptions.sessionId, sessionId);
-    const ended = eq(subscriptionEnds.subscriptionId, subscriptions.subscriptionId);
-    return (
-      db
-        .select({ sessionId: sessions.sessionId })
-        .from(sessions)
-        .where(
-          and(
-            eq(sessions.sessionId, sessionId),
-            exists(
-              db
-                .select({ subscriptionId: subscriptions.subscriptionId })
-                .from(subscriptions)
-                .innerJoin(subscriptionEnds, ended)
-                .where(ofSession),
-            ),
-            notExists(
-              db
-                .select({ subscriptionId: subscriptions.subscriptionId })
-                .from(subscriptions)
-                .leftJoin(subscriptionEnds, ended)
-                .where(and(ofSession, isNull(subscriptionEnds.subscriptionId))),
-            ),
-          ),
-        )
-        .get() !== undefined
-    );
-  }
-
-  protected override retireTargets(sessionId: string): void {
+  protected retireTargets(sessionId: string): void {
     const db = this.db();
     const deleted = db
       .delete(triggers)
