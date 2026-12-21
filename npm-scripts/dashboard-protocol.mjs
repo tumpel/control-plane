@@ -20,6 +20,11 @@ const schemaBreaks = (pinned, served, pinnedSchema, servedSchema, at, seen) => {
   const where = at === "" ? "the body" : at;
   if (after.nullable && !before.nullable) return [`${where} may now be null`];
   if (seen.get(before.node)?.has(after.node)) return [];
+  const servedMembers = after.node.oneOf ?? after.node.anyOf;
+  if (servedMembers !== undefined && (before.node.oneOf ?? before.node.anyOf) === undefined)
+    return [
+      ...new Set(servedMembers.flatMap((member) => schemaBreaks(pinned, served, pinnedSchema, member, at, new Map()))),
+    ];
   seen.set(before.node, (seen.get(before.node) ?? new Set()).add(after.node));
   if (before.node.type !== after.node.type)
     return [`${where} changed type from ${before.node.type} to ${after.node.type}`];
