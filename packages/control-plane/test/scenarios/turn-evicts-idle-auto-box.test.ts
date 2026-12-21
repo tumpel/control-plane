@@ -9,10 +9,10 @@ import { type TurnOffer, World } from "./harness/world.ts";
 const BOX = BoxMemoryLimit.DefaultMib;
 const DISK = BoxDiskLimit.DefaultMib;
 
-test("a start short of disk snapshots and evicts an idle Auto box whose last snapshot failed", async (t) => {
+test("a start short of memory snapshots and evicts an idle Auto box whose last snapshot failed", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "full", { usage: { ...DEFAULT_USAGE, diskBudgetMib: DISK } });
+  const host = await world.online(world.owner, "full", { usage: { ...DEFAULT_USAGE, memoryBudgetMib: BOX } });
 
   await world.startSession({ prompt: "keep work on the box", tags: [] });
   const idle = host.takeOffer();
@@ -51,7 +51,7 @@ test("a start short of disk snapshots and evicts an idle Auto box whose last sna
 test("a failed eviction snapshot leaves the box Idle and keeps the start queued until the Idle Auto box's teardown within BOX_IDLE_SECONDS, reported by BoxGone, frees room", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
-  const host = await world.online(world.owner, "full", { usage: { ...DEFAULT_USAGE, diskBudgetMib: DISK } });
+  const host = await world.online(world.owner, "full", { usage: { ...DEFAULT_USAGE, memoryBudgetMib: BOX } });
 
   await world.startSession({ prompt: "keep work on the box", tags: [] });
   const idle = host.takeOffer();

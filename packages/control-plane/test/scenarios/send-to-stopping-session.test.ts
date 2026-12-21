@@ -159,7 +159,7 @@ test("a stop with cancelTurn of a triggered start that waits for an eviction sto
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.online(world.owner, "full", {
-    usage: { ...DEFAULT_USAGE, diskBudgetMib: BoxDiskLimit.DefaultMib },
+    usage: { ...DEFAULT_USAGE, memoryBudgetMib: BoxMemoryLimit.DefaultMib },
   });
   await world.startSession({ prompt: "keep work on the box", tags: [] });
   const idle = host.takeOffer();

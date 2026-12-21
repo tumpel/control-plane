@@ -171,7 +171,6 @@ const freeing = (usage: ReportedHostUsage, victims: readonly HeldBox[]): Reporte
   ...usage,
   boxesWarm: usage.boxesWarm - victims.length,
   memoryHeldMib: usage.memoryHeldMib - victims.reduce((sum, each) => sum + each.boxMemoryMib, 0),
-  diskHeldMib: usage.diskHeldMib - victims.reduce((sum, each) => sum + each.boxDiskMib, 0),
   diskAllowanceHeldMib:
     usage.diskAllowanceHeldMib - victims.reduce((sum, each) => sum + diskAllowanceMib(each.boxDiskMib), 0),
 });
