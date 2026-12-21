@@ -888,6 +888,7 @@ const personaWrite = async (
       boxRetention: body.boxRetention ?? "Auto",
       tumpelMcp: body.tumpelMcp ?? false,
       maxIdleSeconds: body.maxIdleSeconds,
+      sessionLifecycle: body.sessionLifecycle,
       files: stored.value,
     },
   };
