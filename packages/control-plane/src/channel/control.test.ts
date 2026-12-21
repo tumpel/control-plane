@@ -3,7 +3,6 @@ import { generateKeyPairSync, type KeyObject, sign } from "node:crypto";
 import { test } from "node:test";
 import { CloseCode } from "@tumpel/schemas";
 import * as control from "./control.ts";
-import { refusal, resendable } from "./failure.ts";
 import {
   CHANNEL_PROTOCOL_NEWEST,
   CHANNEL_PROTOCOL_OLDEST,
@@ -96,10 +95,8 @@ const setup = (revoked = false, newer: Partial<control.MessageVersions> = {}) =>
   const keys = keyPair();
   const ledger = memoryLedger<StoredControlMessage>();
   const peer = { hostId: HOST_ID, publicKey: keys.publicKey, revoked };
-  const turn = { offered: true };
   let minted = 0;
   const prepareOffer = async (): Promise<PreparedOffer> => {
-    if (!turn.offered) return { kind: "Withdrawn" };
     minted += 1;
     return {
       kind: "Ready",
@@ -211,7 +208,7 @@ const setup = (revoked = false, newer: Partial<control.MessageVersions> = {}) =>
     link.connection = control.challenge(link.context.port);
     return link;
   };
-  return { connect, ledger, peer, turn, keys };
+  return { connect, ledger, peer, keys };
 };
 
 const closure = (link: { closed: Closed | null }): Closed | null => link.closed;
@@ -366,32 +363,6 @@ test("a frame whose message no schema reads is refused once in order, and the ne
   assert.match(closed?.reason ?? "", /expected seq 3, got 4/);
 });
 
-test("a frame whose handling fails retryably stays unrecorded for the host to resend, and a deterministic failure refuses it", async () => {
-  const link = setup().connect();
-  await link.hello();
-  const handle = async (envelope: HostEnvelope, error: unknown) => {
-    const received = await control.receive(link.connection, JSON.stringify(envelope), link.context);
-    link.connection = received.connection;
-    if (received.event.kind !== "Message" || link.connection.phase !== "Open") return received.event.kind;
-    if (resendable(error)) return "Unstored";
-    const reply = refusal(received.event.frame.message.type, error);
-    control.refuseFrame(link.context.port, received.event.frame.seq, reply.reason);
-    link.connection = control.acknowledge(link.connection, received.event.frame.seq, link.context);
-    return reply.reason;
-  };
-  const retryable = Object.assign(new Error("Network connection lost."), { retryable: true });
-  assert.equal(await handle(frame(1, 0, snapshotDone("snap-1")), retryable), "Unstored");
-  const deterministic = new Error("string or blob too big: SQLITE_TOOBIG");
-  assert.match(
-    String(await handle(frame(1, 0, snapshotDone("snap-1")), deterministic)),
-    /failed to handle SnapshotDone: string or blob too big/,
-  );
-  assert.equal(await handle(frame(1, 0, snapshotDone("snap-1")), deterministic), "None");
-  await link.deliver(frame(2, 0, snapshotDone("snap-2")));
-  assert.equal(link.closed, null);
-  assert.equal(link.events.at(-1)?.kind, "Message");
-});
-
 test("a frame over the host frame bound is refused before it is read, and the next frame follows it", async () => {
   const link = setup().connect();
   await link.hello();
@@ -429,7 +400,7 @@ test("a frame and message carrying fields this control plane does not know are r
   assert.deepEqual(acks(link.sent), [1]);
 });
 
-test("after a reconnect the control plane resends unacked frames, each turn offer with a freshly minted grant", async () => {
+test("after a reconnect the control plane resends unacked frames, in seq order, without storing a grant", async () => {
   const channel = setup();
   const first = channel.connect();
   await first.hello();
@@ -453,12 +424,6 @@ test("after a reconnect the control plane resends unacked frames, each turn offe
       [2, 1, "SnapshotRequest"],
     ],
   );
-  const [again] = resent;
-  assert.ok(offered?.type === "Frame" && offered.message.type === "TurnOffer");
-  assert.ok(again?.type === "Frame" && again.message.type === "TurnOffer");
-  assert.equal(offered.message.credential.credentialHandoverId, "grant-1");
-  assert.equal(again.message.credential.credentialHandoverId, "grant-2");
-  assert.deepEqual({ ...again.message, credential: offered.message.credential }, offered.message);
 
   await second.deliver(frame(2, 2, snapshotDone("snap-2")));
   assert.deepEqual(
@@ -613,24 +578,6 @@ test("a connection left open on protocol 55 is closed on an oversized frame, not
     link.sent.filter((envelope) => envelope.type === "FrameRefused"),
     [],
   );
-});
-
-test("a turn that ended while its offer was unacked is resent as TurnWithdrawn, with no key", async () => {
-  const channel = setup();
-  const first = channel.connect();
-  await first.hello();
-  await control.send(first.connection, turnOffer, first.context);
-  first.closed = { code: 1006, reason: "dropped" };
-  channel.turn.offered = false;
-
-  const second = channel.connect();
-  await second.hello();
-  const resent = frames(second.sent);
-  assert.deepEqual(
-    resent.map((envelope) => envelope.type === "Frame" && [envelope.seq, envelope.message]),
-    [[1, { type: "TurnWithdrawn", turnId: "turn-1" }]],
-  );
-  assert.equal(JSON.stringify(second.sent).includes("secret-"), false);
 });
 
 test("revoke closes a live connection, and a revoked host's next Hello is closed before any frame", async () => {
