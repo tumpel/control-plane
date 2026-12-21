@@ -1,4 +1,4 @@
-import type { DispatchVariable } from "@tumpel/api/credentials";
+import type { DispatchVariable } from "./credentials";
 import type { GitHubIssueSchema, GitHubRepositorySchema, RepositoryCredentialSourceSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import {

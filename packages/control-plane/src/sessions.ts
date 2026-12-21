@@ -1,4 +1,4 @@
-import { credentialProblem } from "@tumpel/api/credentials";
+import { credentialProblem } from "./credentials";
 import { SessionListQuerySchema, SessionPageSchema, type SessionSummarySchema } from "@tumpel/channel-schemas";
 import {
   ExpiredCredentialRefusalSchema,

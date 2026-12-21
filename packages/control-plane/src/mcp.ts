@@ -101,7 +101,6 @@ import {
 import { z } from "zod";
 import manifest from "../package.json";
 import { issues, type Problem, readBoundedJson } from "./http";
-import { MCP_PATH } from "./oauth";
 import { SessionListQueryWithLegacyFilters } from "./sessions";
 import { PagedPrebuildLatestListQuerySchema, PagedPrebuildListQuerySchema } from "./tenant-api.ts";
 
@@ -1435,7 +1434,7 @@ export const mcpEndpoint = async (request: Request, authorize: Authorize): Promi
     return refuse(
       null,
       INVALID_REQUEST,
-      `${MCP_PATH} answers a POST; it opens no stream of its own and keeps no session`,
+      `/mcp answers a POST; it opens no stream of its own and keeps no session`,
       405,
     );
   }

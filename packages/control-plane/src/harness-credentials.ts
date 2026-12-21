@@ -4,7 +4,7 @@ import {
   modelProvider,
   type SecretKey,
   type SecretMember,
-} from "@tumpel/api/credentials";
+} from "./credentials";
 import type { ExpiredCredentialRefusalSchema } from "@tumpel/schemas";
 import type { z } from "zod";
 import type { HarnessCatalogEntry } from "./harness-catalog.ts";

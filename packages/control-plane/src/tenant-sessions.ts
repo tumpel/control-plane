@@ -1,6 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { MCP_PATH } from "@tumpel/api/constants";
-import { credentialProblem, type SecretMember } from "@tumpel/api/credentials";
+import { credentialProblem, type SecretMember } from "./credentials";
 import { SessionSummarySchema } from "@tumpel/channel-schemas";
 import type { BoxRetentionSchema, ServeConnectorTokenResultSchema } from "@tumpel/schemas";
 import {
@@ -5956,7 +5955,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const turnKey = await keyStoreOf(this.env).signingKey(TURN_TOKEN_PURPOSE);
     const tumpelMcp = this.tumpelMcp(session.session_id);
     const builtIn = tumpelMcp
-      ? [{ connector_id: TUMPEL_CONNECTOR_ID, name: TUMPEL_CONNECTOR_ID, url: `${session.endpoint}${MCP_PATH}` }]
+      ? [{ connector_id: TUMPEL_CONNECTOR_ID, name: TUMPEL_CONNECTOR_ID, url: `${session.endpoint}/mcp` }]
       : [];
     const connectors: DispatchConnector[] = await Promise.all(
       [...uses, ...builtIn].map(async (use) => ({

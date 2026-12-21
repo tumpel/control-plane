@@ -1,4 +1,4 @@
-import type { SecretMember } from "@tumpel/api/credentials";
+import type { SecretMember } from "./credentials";
 import {
   type ModelProviderSchema,
   type PersonaPatchChangeSchema,

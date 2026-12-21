@@ -182,7 +182,6 @@ import {
   forgetAuthorization,
   grantCode,
   listGrants,
-  MCP_PATH,
   PROTECTED_RESOURCE_PATH,
   pendingAuthorization,
   protectedResourceMetadata,
@@ -1868,7 +1867,7 @@ const mcpCaller = async (request: Request, env: Env): Promise<Caller | Response>
     return mcpRefusal(403, {
       code: "Forbidden",
       title: "Origin refused",
-      detail: `${MCP_PATH} answers ${[own, ...CONNECTOR_ORIGINS].join(", ")} and this request declared the origin ${origin}`,
+      detail: `/mcp answers ${[own, ...CONNECTOR_ORIGINS].join(", ")} and this request declared the origin ${origin}`,
       fix: "Call it from one of those origins; a client that is not a browser sends no Origin header",
     });
   }
@@ -1879,7 +1878,7 @@ const mcpCaller = async (request: Request, env: Env): Promise<Caller | Response>
       {
         code: "SignedOut",
         title: "Not signed in",
-        detail: `no bearer token reached ${MCP_PATH}`,
+        detail: `no bearer token reached /mcp`,
         fix: "Add tumpel as a custom connector, which registers itself and takes you through the sign-in",
       },
       { "www-authenticate": `Bearer resource_metadata="${metadata}", scope="${SCOPE}"` },
@@ -2112,7 +2111,7 @@ const wellKnown = (pathname: string): ((origin: string) => unknown) | null => {
     [PROTECTED_RESOURCE_PATH, protectedResourceMetadata],
     [AUTHORIZATION_SERVER_PATH, authorizationServerMetadata],
   ] as const) {
-    if (pathname === path || pathname === `${path}${MCP_PATH}`) return document;
+    if (pathname === path || pathname === `${path}/mcp`) return document;
   }
   return null;
 };
@@ -2195,8 +2194,8 @@ const ROUTES: Record<string, Route> = {
   "GET /v1/releases/rollout": handleReleaseRollout,
   "GET /v1/releases/install.sh": handleInstallScript,
   [`GET ${DEVICE_PAGE}`]: handleDevicePage,
-  [`POST ${MCP_PATH}`]: (request, _url, env) => handleMcp(request, env),
-  [`GET ${MCP_PATH}`]: (request, _url, env) => handleMcp(request, env),
+  [`POST /mcp`]: (request, _url, env) => handleMcp(request, env),
+  [`GET /mcp`]: (request, _url, env) => handleMcp(request, env),
   [`POST ${REGISTER_PATH}`]: (request, _url, env) => handleRegister(request, env),
   [`GET ${AUTHORIZE_PATH}`]: handleAuthorize,
   [`GET ${CONSENT_PATH}`]: handleConsent,
