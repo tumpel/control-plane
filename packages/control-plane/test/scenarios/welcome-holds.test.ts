@@ -52,7 +52,7 @@ test(`a channel ${CHANNEL_PROTOCOL_NEWEST} host that reconnects is welcomed with
       {
         sessionId: running.sessionId,
         boxId: running.boxId,
-        boxRetention: "Auto",
+        boxRetention: "Warm",
         idleSeconds: running.idleSeconds,
         snapshotCurrent: false,
         turnId: running.turnId,
@@ -284,10 +284,16 @@ test("an Off box stops after its host reconnects with SnapshotDone unacked", asy
     usage: { ...DEFAULT_USAGE, memoryBudgetMib: BoxMemoryLimit.DefaultMib },
   });
   host.quiet();
-  const session = await world.startSession({ prompt: "finish and release this box", tags: [], boxRetention: "Off" });
+  const session = await world.startSession({ prompt: "finish and release this box", tags: [] });
   const offer = host.takeOffer();
   await host.claims(offer);
   await host.completes(offer);
+  await world.call("stopSession", {
+    tenantId: TENANT_ID,
+    sessionId: session.sessionId,
+    cancelledBy: null,
+    now: Date.now(),
+  });
   const [original] = snapshotFrames(host);
   assert.ok(original);
   const raw = host.raw.bind(host);

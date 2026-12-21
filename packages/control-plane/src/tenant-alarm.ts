@@ -1,5 +1,5 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types/index.ts";
-import { and, type Column, eq, isNull, lt, ne, type SQL, sql } from "drizzle-orm";
+import { and, type Column, eq, inArray, isNull, lt, ne, notExists, type SQL, sql } from "drizzle-orm";
 import { durableDb } from "./db/client.ts";
 import {
   hostDrains,
@@ -7,11 +7,16 @@ import {
   pushEventDeliveries,
   rateLimitWakeRetries,
   rateLimitWakes,
+  sessionLifecycleClaims,
+  sessionLifecycleDues,
+  sessionLifecycleTimers,
+  sessions,
   snapshotDeletions,
   subscriptionEnds,
   subscriptions,
   triggerScheduleDues,
   turnResends,
+  turns,
 } from "./db/tenant-schema.ts";
 
 export const MAX_DELETION_SEND_ATTEMPTS = 10;
@@ -20,6 +25,52 @@ export const epochMillis = (column: Column): SQL<number> =>
   sql<number>`cast((julianday(${column}) - 2440587.5) * 86400000 + 0.5 as integer)`;
 
 type AlarmStorage = Pick<DurableObjectStorage, "sql" | "transactionSync" | "getAlarm" | "setAlarm" | "deleteAlarm">;
+
+export const DEFAULT_LIFECYCLE_SECONDS = 300;
+
+const olderSessionDueAt = (storage: AlarmStorage): number => {
+  const db = durableDb(storage, {});
+  const timers = db.select().from(sessionLifecycleTimers).get();
+  const seconds = {
+    Idle: timers?.idleSeconds ?? DEFAULT_LIFECYCLE_SECONDS,
+    Suspended: timers?.suspendedSeconds ?? DEFAULT_LIFECYCLE_SECONDS,
+    Stopped: timers?.stoppedSeconds ?? DEFAULT_LIFECYCLE_SECONDS,
+  };
+  let at = Number.POSITIVE_INFINITY;
+  for (const state of ["Idle", "Suspended", "Stopped"] as const) {
+    const oldest = db
+      .select({ updatedAt: sessions.updatedAt })
+      .from(sessions)
+      .where(
+        and(
+          eq(sessions.state, state),
+          notExists(
+            db
+              .select({ sessionId: sessionLifecycleDues.sessionId })
+              .from(sessionLifecycleDues)
+              .where(eq(sessionLifecycleDues.sessionId, sessions.sessionId)),
+          ),
+          notExists(
+            db
+              .select({ sessionId: sessionLifecycleClaims.sessionId })
+              .from(sessionLifecycleClaims)
+              .where(eq(sessionLifecycleClaims.sessionId, sessions.sessionId)),
+          ),
+          notExists(
+            db
+              .select({ turnId: turns.turnId })
+              .from(turns)
+              .where(and(eq(turns.sessionId, sessions.sessionId), inArray(turns.state, ["Offered", "Running"]))),
+          ),
+        ),
+      )
+      .orderBy(sessions.updatedAt)
+      .limit(1)
+      .get();
+    if (oldest !== undefined) at = Math.min(at, oldest.updatedAt + seconds[state] * 1000);
+  }
+  return at;
+};
 
 export const armTenantAlarm = async (
   storage: AlarmStorage,
@@ -85,6 +136,12 @@ export const armTenantAlarm = async (
     .orderBy(expiryAt)
     .limit(1)
     .get();
+  const lifecycle = db
+    .select({ dueAt: sessionLifecycleDues.dueAt })
+    .from(sessionLifecycleDues)
+    .orderBy(sessionLifecycleDues.dueAt)
+    .limit(1)
+    .get();
   const drain = db
     .select({ revokeAt: hostDrains.revokeAt })
     .from(hostDrains)
@@ -99,6 +156,8 @@ export const armTenantAlarm = async (
     deletion === undefined ? Number.POSITIVE_INFINITY : deletion.retryAt,
     pushDue,
     expiry === undefined ? Number.POSITIVE_INFINITY : expiry.expiryAt,
+    lifecycle === undefined ? Number.POSITIVE_INFINITY : Date.parse(lifecycle.dueAt),
+    olderSessionDueAt(storage),
   );
   const target = Number.isFinite(at) ? at : null;
   if (target === armed) return;

@@ -48,7 +48,10 @@ test("a BoxGone for the box of a Running session fails its snapshot and its turn
     events.some((event) => event.event === "TurnFailed" && event.detail?.includes(HOST_REPORT) === true),
     `the session's events hold no TurnFailed with the host's report: ${JSON.stringify(events)}`,
   );
-  assert.equal(events.at(-1)?.event, "SessionStopped");
+  assert.deepEqual(
+    events.slice(-2).map((event) => event.event),
+    ["SessionStopped", "SessionStepScheduled"],
+  );
   assert.equal(failure.length, 1);
   assert.equal(failure[0]?.reason, "BoxNotFound");
   assert.ok(failure[0]?.detail.startsWith(`${HOST_REPORT} ${offer.boxId}`), failure[0]?.detail);

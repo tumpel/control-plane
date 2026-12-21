@@ -264,6 +264,7 @@ import {
 } from "./secret-members.ts";
 import { SecretSetQuery } from "./secret-set-list.ts";
 import { deleteSnapshots, type SnapshotDeletionMessage } from "./session-archive.ts";
+import { handleSessionLifecycle } from "./session-lifecycle.ts";
 import { handleSessions, secretUnionConflict } from "./sessions";
 import { settingsOf } from "./settings";
 import { handleSubscriptions } from "./subscriptions.ts";
@@ -2383,6 +2384,7 @@ const routeRequest = async (request: Request, url: URL, env: Env): Promise<Respo
     (await handleTriggers(request, url, env, deviceCaller)) ??
     (await handleWebhooks(request, url, env, deviceCaller)) ??
     (await handleCrews(request, url, env, deviceCaller)) ??
+    (await handleSessionLifecycle(request, url, env, deviceCaller)) ??
     (await handleEvents(request, url, env, deviceCaller));
   if (sessions) return sessions;
   const prebuilds =

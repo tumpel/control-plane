@@ -974,6 +974,34 @@ export const sessionLayerAbsences = sqliteTable("session_layer_absences", {
   createdAt: integer("created_at").notNull(),
 });
 
+export const sessionLifecycleClaims = sqliteTable("session_lifecycle_claims", {
+  sessionId: text("session_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
+  step: text("step").notNull(),
+  claimedAt: integer("claimed_at").notNull(),
+});
+
+export const sessionLifecycleDues = sqliteTable(
+  "session_lifecycle_dues",
+  {
+    sessionId: text("session_id")
+      .primaryKey()
+      .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
+    step: text("step").notNull(),
+    dueAt: text("due_at").notNull(),
+  },
+  (table) => [index("session_lifecycle_dues_due").on(table.dueAt)],
+);
+
+export const sessionLifecycleTimers = sqliteTable("session_lifecycle_timers", {
+  timersKey: integer("timers_key").primaryKey(),
+  idleSeconds: integer("idle_seconds").notNull(),
+  suspendedSeconds: integer("suspended_seconds").notNull(),
+  stoppedSeconds: integer("stopped_seconds").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
 export const sessionOrigins = sqliteTable("session_origins", {
   sessionId: text("session_id")
     .primaryKey()
@@ -1048,6 +1076,7 @@ export const sessions = sqliteTable(
     name: text("name"),
   },
   (table) => [
+    index("sessions_state_updated").on(table.state, table.updatedAt),
     index("sessions_updated").on(table.updatedAt, table.sessionId),
     uniqueIndex("sessions_live_name").on(table.name).where(sql`state != 'Archived'`),
     index("sessions_host_state").on(table.hostId, table.state),

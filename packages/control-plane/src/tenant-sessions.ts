@@ -1,7 +1,13 @@
 import { DurableObject } from "cloudflare:workers";
 import { MCP_PATH } from "@tumpel/api/constants";
 import { credentialProblem, type SecretMember } from "@tumpel/api/credentials";
-import type { BoxRetentionSchema, ServeConnectorTokenResultSchema } from "@tumpel/schemas";
+import type {
+  BoxRetentionSchema,
+  ServeConnectorTokenResultSchema,
+  SessionLifecycleStepSchema,
+  SessionLifecycleTimersSchema,
+  SessionLifecycleTimersUpdateSchema,
+} from "@tumpel/schemas";
 import {
   CredentialHandoverSchema,
   HarnessSchema,
@@ -211,7 +217,7 @@ import {
 import { STEER_CONNECTOR_ID, STEER_SETTINGS_PATH, steerSettings } from "./steer.ts";
 import { storageFailed } from "./storage.ts";
 import { clearSupersededFailure, forgetSupervisorUpdates, type SupervisorUpdateMessage } from "./supervisor-updates";
-import { armTenantAlarm } from "./tenant-alarm.ts";
+import { armTenantAlarm, DEFAULT_LIFECYCLE_SECONDS } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { appendEvent, type NewTenantEvent } from "./tenant-events.ts";
 import {
@@ -428,6 +434,8 @@ type SessionViewRow = SessionRow & {
   layer_digest: string | null;
   layer_reason: string | null;
   layer_detail: string | null;
+  next_step: SessionLifecycleStep | null;
+  next_due_at: string | null;
 };
 
 type PersonaRow = {
@@ -621,6 +629,7 @@ const selectSessionView = (db: DurableDb<typeof tenantSchema>) => {
     sessionPrebuildLayers,
     prebuildLayers,
     sessionLayerAbsences,
+    sessionLifecycleDues,
   } = tenantSchema;
   const tags = db
     .select({ tags: query<string>`json_group_array(${sessionTags.tag})` })
@@ -663,6 +672,8 @@ const selectSessionView = (db: DurableDb<typeof tenantSchema>) => {
       layer_digest: prebuildLayers.layerDigest,
       layer_reason: sessionLayerAbsences.reason,
       layer_detail: sessionLayerAbsences.detail,
+      next_step: query<SessionLifecycleStep | null>`${sessionLifecycleDues.step}`,
+      next_due_at: sessionLifecycleDues.dueAt,
     })
     .from(listedSession)
     .innerJoin(listedTurn, sessionLatestTurn(db))
@@ -679,7 +690,8 @@ const selectSessionView = (db: DurableDb<typeof tenantSchema>) => {
     .leftJoin(turnLayeredImages, eq(turnLayeredImages.turnId, listedTurn.turnId))
     .leftJoin(sessionPrebuildLayers, eq(sessionPrebuildLayers.sessionId, listedSession.sessionId))
     .leftJoin(prebuildLayers, eq(prebuildLayers.prebuildId, sessionPrebuildLayers.prebuildId))
-    .leftJoin(sessionLayerAbsences, eq(sessionLayerAbsences.sessionId, listedSession.sessionId));
+    .leftJoin(sessionLayerAbsences, eq(sessionLayerAbsences.sessionId, listedSession.sessionId))
+    .leftJoin(sessionLifecycleDues, eq(sessionLifecycleDues.sessionId, listedSession.sessionId));
 };
 
 const ON_HOST = ["Starting", "Running", "Idle", "Stopping", "Suspended"];
@@ -745,6 +757,24 @@ type TurnHandoff = Handoff & { type: "TurnHandoff" };
 type StaleHosts = ReadonlyMap<string, number>;
 const NONE_STALE: StaleHosts = new Map();
 const UNKNOWN_SESSION_STATES: readonly string[] = ["Starting", "Running", "Idle", "Stopping"];
+export type SessionLifecycleTimers = z.infer<typeof SessionLifecycleTimersSchema>;
+export type SessionLifecycleTimersUpdate = z.infer<typeof SessionLifecycleTimersUpdateSchema>;
+type SessionLifecycleStep = z.infer<typeof SessionLifecycleStepSchema>;
+type TimedState = "Idle" | "Suspended" | "Stopped";
+
+export const LIFECYCLE_STEPS_PER_ALARM = 50;
+export const LIFECYCLE_ENROLMENTS_PER_ALARM = 100;
+
+const TIMED: Record<TimedState, { step: SessionLifecycleStep; timer: keyof SessionLifecycleTimersUpdate }> = {
+  Idle: { step: "Suspend", timer: "idleSeconds" },
+  Suspended: { step: "Stop", timer: "suspendedSeconds" },
+  Stopped: { step: "Archive", timer: "stoppedSeconds" },
+};
+
+const STEP_FROM: Record<SessionLifecycleStep, TimedState> = { Suspend: "Idle", Stop: "Suspended", Archive: "Stopped" };
+
+const isTimed = (state: string): state is TimedState => Object.hasOwn(TIMED, state);
+
 type ColdSessionState = "Stopped" | "Suspended" | "Archived";
 type Placed = Pick<SessionRow, "host_id" | "box_id">;
 const isCold = (state: string): state is ColdSessionState =>
@@ -843,6 +873,9 @@ const toSession = (tenantId: string, row: SessionViewRow, stale: StaleHosts): Se
     model: row.model,
     boxRetention: row.box_retention,
     ...(heardAt === undefined ? { state: row.state } : { state: "Unknown", heardAt: iso(heardAt) }),
+    ...(heardAt === undefined && row.next_step !== null && isTimed(row.state)
+      ? { next: { step: row.next_step, dueAt: row.next_due_at } }
+      : {}),
     lastTurnId: row.last_turn_id,
     lastTurnState: lastTurn.state,
     lastTurnAt: new Date(row.last_turn_at).toISOString(),
@@ -1508,6 +1541,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private sessionEntered(sessionId: string, state: SessionState, now: number, turnId?: string): void {
+    this.announceState(sessionId, state, now, turnId);
+    this.scheduleStep(sessionId, state, now);
+  }
+
+  private announceState(sessionId: string, state: SessionState, now: number, turnId?: string): void {
     this.touchDrain(sessionId);
     if (state === "Idle") {
       const settled = turnId ?? this.latestTurn(sessionId, null)?.turn_id;
@@ -1524,6 +1562,175 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const session = this.sessionRow(sessionId);
     if (session === null) throw new Error(`session ${sessionId} vanished before its capacity signal`);
     this.releaseRoom(session.host_id, code);
+  }
+
+  protected lifecycleTimers(): SessionLifecycleTimers {
+    const { sessionLifecycleTimers: timers } = tenantSchema;
+    const row = durableDb(this.ctx.storage, tenantSchema)
+      .select({
+        idleSeconds: timers.idleSeconds,
+        suspendedSeconds: timers.suspendedSeconds,
+        stoppedSeconds: timers.stoppedSeconds,
+        updatedAt: timers.updatedAt,
+      })
+      .from(timers)
+      .get();
+    return (
+      row ?? {
+        idleSeconds: DEFAULT_LIFECYCLE_SECONDS,
+        suspendedSeconds: DEFAULT_LIFECYCLE_SECONDS,
+        stoppedSeconds: DEFAULT_LIFECYCLE_SECONDS,
+        updatedAt: 0,
+      }
+    );
+  }
+
+  protected setLifecycleTimers(set: SessionLifecycleTimersUpdate, now: number): SessionLifecycleTimers {
+    const { sessionLifecycleTimers: timers } = tenantSchema;
+    const values = {
+      idleSeconds: set.idleSeconds,
+      suspendedSeconds: set.suspendedSeconds,
+      stoppedSeconds: set.stoppedSeconds,
+      updatedAt: now,
+    };
+    durableDb(this.ctx.storage, tenantSchema)
+      .insert(timers)
+      .values({ timersKey: 1, ...values })
+      .onConflictDoUpdate({ target: timers.timersKey, set: values })
+      .run();
+    return values;
+  }
+
+  private lifecycleAlarmDirty = false;
+
+  protected takeLifecycleAlarmDirty(): boolean {
+    const dirty = this.lifecycleAlarmDirty;
+    this.lifecycleAlarmDirty = false;
+    return dirty;
+  }
+
+  private scheduleStep(sessionId: string, state: string, now: number): void {
+    const { sessionLifecycleDues: dues, sessionLifecycleClaims: claims } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    if (state !== "Stopping") db.delete(claims).where(eq(claims.sessionId, sessionId)).run();
+    const timed = isTimed(state) && this.inFlightTurns(sessionId).length === 0 ? TIMED[state] : null;
+    const dueAt = timed === null ? null : iso(now + this.lifecycleTimers()[timed.timer] * 1000);
+    const held = db
+      .select({ step: dues.step, dueAt: dues.dueAt })
+      .from(dues)
+      .where(eq(dues.sessionId, sessionId))
+      .get();
+    if (timed !== null && held?.step === timed.step && held.dueAt === dueAt) return;
+    db.delete(dues).where(eq(dues.sessionId, sessionId)).run();
+    if (timed === null || dueAt === null) return;
+    const { step } = timed;
+    db.insert(dues).values({ sessionId, step, dueAt }).run();
+    this.appendEvent({ event: "SessionStepScheduled", sessionId, step, dueAt }, now);
+    this.lifecycleAlarmDirty = true;
+  }
+
+  protected lifecycleClaim(sessionId: string): SessionLifecycleStep | null {
+    const { sessionLifecycleClaims: claims } = tenantSchema;
+    const row = durableDb(this.ctx.storage, tenantSchema)
+      .select({ step: query<SessionLifecycleStep>`${claims.step}` })
+      .from(claims)
+      .where(eq(claims.sessionId, sessionId))
+      .get();
+    return row?.step ?? null;
+  }
+
+  private claimStep(sessionId: string, step: SessionLifecycleStep, now: number): void {
+    const { sessionLifecycleDues: dues, sessionLifecycleClaims: claims } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    db.delete(dues).where(eq(dues.sessionId, sessionId)).run();
+    db.insert(claims).values({ sessionId, step, claimedAt: now }).run();
+  }
+
+  protected async takeLifecycleSteps(tenantId: string, now: number): Promise<void> {
+    const { sessionLifecycleDues: dues } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const due = db
+      .select({ sessionId: dues.sessionId, step: query<SessionLifecycleStep>`${dues.step}` })
+      .from(dues)
+      .where(lte(dues.dueAt, iso(now)))
+      .orderBy(asc(dues.dueAt), asc(dues.sessionId))
+      .limit(LIFECYCLE_STEPS_PER_ALARM)
+      .all();
+    for (const { sessionId, step } of due) await this.takeLifecycleStep(tenantId, sessionId, step, now);
+    this.enrolOlderSessions(now);
+    if (due.length > 0) this.lifecycleAlarmDirty = true;
+  }
+
+  private async takeLifecycleStep(
+    tenantId: string,
+    sessionId: string,
+    step: SessionLifecycleStep,
+    now: number,
+  ): Promise<void> {
+    const { sessionLifecycleDues: dues, sessionLifecycleClaims: claims } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const session = this.ctx.storage.transactionSync(() => {
+      const taken = db
+        .delete(dues)
+        .where(and(eq(dues.sessionId, sessionId), lte(dues.dueAt, iso(now))))
+        .returning({ sessionId: dues.sessionId })
+        .get();
+      if (taken === undefined) return null;
+      const current = this.sessionRow(sessionId);
+      if (current === null) throw new Error(`session ${sessionId} has a due ${step} step and no session row`);
+      if (current.state !== STEP_FROM[step]) {
+        throw new Error(
+          `session ${sessionId} is ${current.state} with a due ${step} step, which only a ${STEP_FROM[step]} session takes`,
+        );
+      }
+      db.insert(claims).values({ sessionId, step, claimedAt: now }).run();
+      if (step !== "Archive") this.setSessionState(sessionId, "Stopping", now);
+      return current;
+    });
+    if (session === null) return;
+    if (step === "Archive") {
+      await this.archiveSession(tenantId, sessionId, now);
+      return;
+    }
+    if (step === "Suspend") return this.stopBox(tenantId, session);
+    await this.host(session.host_id).send({ type: "BoxTeardown", sessionId, boxId: session.box_id });
+  }
+
+  private enrolOlderSessions(now: number): void {
+    const { sessionLifecycleDues: dues, sessionLifecycleClaims: claims, sessions, turns } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const timers = this.lifecycleTimers();
+    let left = LIFECYCLE_ENROLMENTS_PER_ALARM;
+    for (const state of ["Idle", "Suspended", "Stopped"] as const) {
+      if (left === 0) return;
+      const { step, timer } = TIMED[state];
+      const enrolled = db
+        .select({ sessionId: sessions.sessionId })
+        .from(sessions)
+        .where(
+          and(
+            eq(sessions.state, state),
+            lte(sessions.updatedAt, now - timers[timer] * 1000),
+            notExists(
+              db.select({ sessionId: dues.sessionId }).from(dues).where(eq(dues.sessionId, sessions.sessionId)),
+            ),
+            notExists(
+              db.select({ sessionId: claims.sessionId }).from(claims).where(eq(claims.sessionId, sessions.sessionId)),
+            ),
+            not(this.sessionHasTurn(sessions.sessionId, inArray(turns.state, IN_FLIGHT))),
+          ),
+        )
+        .orderBy(asc(sessions.updatedAt), asc(sessions.sessionId))
+        .limit(left)
+        .all();
+      const dueAt = iso(now + timers[timer] * 1000);
+      for (const { sessionId } of enrolled) {
+        db.insert(dues).values({ sessionId, step, dueAt }).run();
+        this.appendEvent({ event: "SessionStepScheduled", sessionId, step, dueAt }, now);
+      }
+      left -= enrolled.length;
+      if (enrolled.length > 0) this.lifecycleAlarmDirty = true;
+    }
   }
 
   protected personaRow(personaId: string): PersonaRow | null {
@@ -2035,7 +2242,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async startBoxEviction(tenantId: string, evicted: SessionRow, now: number): Promise<void> {
     if (evicted.state !== "Idle") return;
-    this.setSessionState(evicted.session_id, "Stopping", now);
+    this.ctx.storage.transactionSync(() => {
+      this.claimStep(evicted.session_id, "Suspend", now);
+      this.appendEvent(
+        { event: "SessionStepScheduled", sessionId: evicted.session_id, step: "Suspend", dueAt: iso(now) },
+        now,
+      );
+      this.setSessionState(evicted.session_id, "Stopping", now);
+    });
     await this.stopBox(tenantId, evicted);
   }
 
@@ -2122,8 +2336,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return false;
   }
 
-  protected turnSettled(_settled: TurnSettled, _now: number): void {
-    return;
+  protected turnSettled(settled: TurnSettled, now: number): void {
+    const session = this.sessionRow(settled.sessionId);
+    if (session === null || !isTimed(session.state)) return;
+    this.scheduleStep(settled.sessionId, session.state, now);
   }
 
   private failQueued(turnId: string, reason: TurnFailureReason, fullDetail: string, now: number): null {
@@ -2652,12 +2868,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
   ): { kind: "Composed"; offer: StoredTurnOffer } | { kind: "Uncomposable"; cause: string } {
     if (prompt.kind === "Uncomposable") return prompt;
     const prebuild = this.hostPrebuild(session.session_id);
-    const { personaMaxIdle } = tenantSchema;
-    const maxIdle = durableDb(this.ctx.storage, tenantSchema)
-      .select({ maxIdleSeconds: personaMaxIdle.maxIdleSeconds })
-      .from(personaMaxIdle)
-      .where(and(eq(personaMaxIdle.personaId, session.persona_id), gt(personaMaxIdle.maxIdleSeconds, 0)))
-      .get();
     const offer: StoredTurnOffer = {
       type: "TurnOffer",
       turnId: turn.turn_id,
@@ -2670,10 +2880,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
       prompt: prompt.prompt,
       boxMemoryMib: session.box_memory_mib,
       boxDiskMib: session.box_disk_mib,
-      boxRetention: session.box_retention,
+      boxRetention: "Warm",
       turnSeconds: settingsOf(this.env).turnTotalBudgetSeconds,
       idleSeconds: BOX_IDLE_SECONDS,
-      ...(maxIdle === undefined ? {} : { maxIdleSeconds: maxIdle.maxIdleSeconds }),
       ...(prebuild === null ? {} : { prebuildCommitSha: prebuild.head_sha }),
     };
     return { kind: "Composed", offer };
@@ -2709,6 +2918,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
 
     const db = durableDb(this.ctx.storage, tenantSchema);
+    db.delete(tenantSchema.sessionLifecycleDues)
+      .where(eq(tenantSchema.sessionLifecycleDues.sessionId, turn.session_id))
+      .run();
     db.insert(turns)
       .values({
         turnId: turn.turn_id,
@@ -2997,7 +3209,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private holdsOn(hostId: string): BoxHold[] {
     const budgetMs = settingsOf(this.env).turnTotalBudgetSeconds * 1000;
-    const { sessions, sessionBoxRetention } = tenantSchema;
+    const { sessions } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const held = alias(turns, "held");
     const latest = db
@@ -3020,12 +3232,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
         sessionId: sessions.sessionId,
         boxId: sessions.boxId,
         turnId: turns.turnId,
-        boxRetention: query<SessionRow["box_retention"]>`coalesce(${sessionBoxRetention.boxRetention}, 'Auto')`,
         cancelPending: isNotNull(turnCancels.turnId).mapWith(Boolean),
         budgetStart: turnBudgetStart(db),
       })
       .from(sessions)
-      .leftJoin(sessionBoxRetention, eq(sessionBoxRetention.sessionId, sessions.sessionId))
       .leftJoin(turns, eq(turns.turnId, latest))
       .leftJoin(turnCancels, eq(turnCancels.turnId, turns.turnId))
       .where(and(eq(sessions.hostId, hostId), inArray(sessions.state, ["Starting", "Running", "Idle", "Stopping"])))
@@ -3037,7 +3247,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const hold: BoxHold = {
         sessionId: row.sessionId,
         boxId: row.boxId,
-        boxRetention: row.boxRetention,
+        boxRetention: "Warm",
         idleSeconds: BOX_IDLE_SECONDS,
         snapshotCurrent: latest === null || this.snapshotHeld(row.sessionId, latest.turn_id),
       };
@@ -3214,7 +3424,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     heldSessionIds: string[],
     now: number,
   ): Promise<void> {
-    await this.releaseUnneededBoxes(tenantId, hostId, heldSessionIds, now);
+    await this.releaseUnneededBoxes(hostId, heldSessionIds);
     const { sessions } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const gone = db
@@ -3254,31 +3464,18 @@ export abstract class TenantSessions extends DurableObject<Env> {
     await this.offerRoomedSetup(tenantId, hostId, "Fail");
   }
 
-  private async releaseUnneededBoxes(
-    tenantId: string,
-    hostId: string,
-    heldSessionIds: string[],
-    now: number,
-  ): Promise<void> {
+  private async releaseUnneededBoxes(hostId: string, heldSessionIds: string[]): Promise<void> {
     const unneeded = selectSessions(durableDb(this.ctx.storage, tenantSchema))
       .where(
         and(
           eq(listedSession.hostId, hostId),
           inJsonList(listedSession.sessionId, heldSessionIds),
-          or(
-            inArray(listedSession.state, ["Stopped", "Archived"]),
-            and(eq(listedSession.state, "Idle"), eq(sessionRetention, "Off")),
-          ),
+          inArray(listedSession.state, ["Stopped", "Archived"]),
         ),
       )
       .all();
     for (const session of unneeded) {
-      if (session.state !== "Idle") {
-        await this.host(hostId).send({ type: "BoxDiscard", sessionId: session.session_id, boxId: session.box_id });
-        continue;
-      }
-      this.setSessionState(session.session_id, "Stopping", now);
-      await this.stopBox(tenantId, session);
+      await this.host(hostId).send({ type: "BoxDiscard", sessionId: session.session_id, boxId: session.box_id });
     }
   }
 
@@ -3643,14 +3840,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected heldBoxes(sessionId: string | null = null): HeldBox[] {
-    const { sessions, sessionBoxMemory, sessionBoxDisk, sessionBoxRetention, stopFailures, turns } = tenantSchema;
+    const { sessions, sessionBoxMemory, sessionBoxDisk, stopFailures, turns } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const latestEnd = db
       .select({ updatedAt: max(turns.updatedAt) })
       .from(turns)
       .where(eq(turns.sessionId, sessions.sessionId));
     const evictable = and(
-      eq(query`coalesce(${sessionBoxRetention.boxRetention}, 'Auto')`, "Auto"),
       eq(sessions.state, "Idle"),
       not(this.sessionHasTurn(sessions.sessionId, inArray(turns.state, IN_FLIGHT))),
       notExists(
@@ -3689,7 +3885,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .from(sessions)
       .leftJoin(sessionBoxMemory, eq(sessionBoxMemory.sessionId, sessions.sessionId))
       .leftJoin(sessionBoxDisk, eq(sessionBoxDisk.sessionId, sessions.sessionId))
-      .leftJoin(sessionBoxRetention, eq(sessionBoxRetention.sessionId, sessions.sessionId))
       .where(
         and(
           inArray(sessions.state, ["Idle", "Stopping"]),
@@ -4969,7 +5164,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return { kind: "Stopping", session: this.presentSession(tenantId, sessionId) };
   }
 
-  protected async archiveSession(tenantId: string, sessionId: string, now: number, diskGone = false): Promise<Archive> {
+  protected async archiveSession(tenantId: string, sessionId: string, now: number): Promise<Archive> {
     const session = this.sessionRow(sessionId);
     if (session === null) return this.dropQueuedStart(tenantId, sessionId, "Archived", now);
     if (!["Idle", "Suspended", "Stopped", "Failed", "Archived"].includes(session.state)) {
@@ -4978,7 +5173,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const db = durableDb(this.ctx.storage, tenantSchema);
     const { prebuildSessions, sessionPrebuildLayers, sessions, turns } = tenantSchema;
     const detail = "the session was archived while the turn waited for a box, so the turn never ran";
-    const discards = session.state === "Idle" || (session.state === "Suspended" && !diskGone);
+    const discards = session.state === "Idle" || session.state === "Suspended";
     const { restoring, storageKeys } = this.ctx.storage.transactionSync(() => {
       for (const turnId of this.waitingTurns(sessionId)) {
         if (this.survivesArchive(turnId)) continue;
@@ -5274,7 +5469,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     sessionId: string,
     boxId: string,
     turnId: string,
-  ): Extract<BoxOrder, { type: "BoxTeardown" }> | "Snapshot" | null {
+  ): Extract<BoxOrder, { type: "BoxTeardown" | "BoxSuspend" }> | "Snapshot" | null {
     const pending = durableDb(this.ctx.storage, tenantSchema)
       .select({ snapshotId: snapshotRequests.snapshotId })
       .from(snapshotRequests)
@@ -5282,7 +5477,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .limit(1)
       .get();
     if (pending !== undefined) return null;
-    return this.snapshotHeld(sessionId, turnId) ? { type: "BoxTeardown", sessionId, boxId } : "Snapshot";
+    if (!this.snapshotHeld(sessionId, turnId)) return "Snapshot";
+    return { type: this.lifecycleClaim(sessionId) === "Suspend" ? "BoxSuspend" : "BoxTeardown", sessionId, boxId };
   }
 
   private snapshotHeld(sessionId: string, turnId: string): boolean {
@@ -5371,10 +5567,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
         `host ${hostId} evicted box ${message.boxId} while session ${message.sessionId} was ${session.state}`,
       );
     }
-    const archived = await this.archiveSession(tenantId, session.session_id, Date.now(), true);
-    if (archived.kind !== "Archived") {
-      throw new Error(`session ${session.session_id} could not be archived after its suspended disk was evicted`);
-    }
+    if (session.state === "Archived") return null;
+    this.ctx.storage.transactionSync(() => {
+      durableDb(this.ctx.storage, tenantSchema)
+        .delete(tenantSchema.suspendedDisks)
+        .where(eq(tenantSchema.suspendedDisks.sessionId, session.session_id))
+        .run();
+      this.setSessionState(session.session_id, "Stopped", Date.now());
+    });
     return null;
   }
 
@@ -5430,7 +5630,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     if (session.state !== "Stopping") return null;
     this.recordStopFailure(session.session_id, message.reason, message.detail, message.failedAt);
-    await this.returnToIdle(tenantId, session.session_id);
+    if (this.lifecycleClaim(session.session_id) !== "Stop")
+      return this.returnToIdle(tenantId, session.session_id).then(() => null);
+    this.setSessionState(session.session_id, "Suspended", Date.now());
     return null;
   }
 
@@ -6769,14 +6971,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const { next, resendScheduled } = advanced;
     if (resendScheduled) await this.armAlarm();
     this.runningTails.delete(turn.turn_id);
-    const session = this.sessionRow(turn.session_id);
-    const release = session?.state === "Idle" && session.box_retention === "Off";
-    if (release) this.setSessionState(session.session_id, "Stopping", now);
-    if (next !== null && !release) return this.startWaiting(tenantId, turn.session_id, next);
+    if (next !== null) return this.startWaiting(tenantId, turn.session_id, next);
     const settled = this.sessionRow(turn.session_id);
     if (settled?.state !== "Idle" && settled?.state !== "Stopping") return;
-    if (release) await this.stopBox(tenantId, settled);
-    else await this.requestSnapshot(tenantId, settled, turn);
+    await this.requestSnapshot(tenantId, settled, turn);
   }
 
   private async appendLines(
@@ -7164,11 +7362,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (session.state === "Stopping") await this.returnToIdle(tenantId, session.session_id);
       return notStored("Rejected");
     }
-    const { now, completes, next } = outcome;
+    const { now, next } = outcome;
     await this.prebuildStored(tenantId, request, message, now);
-    const completed = this.sessionRow(session.session_id);
-    if (completes && completed?.state === "Idle" && completed.box_retention === "Off")
-      this.setSessionState(completed.session_id, "Stopping", now);
     if (next !== null) await this.startWaiting(tenantId, request.sessionId, next);
     if (this.sessionRow(session.session_id)?.state === "Stopping") {
       await this.stopBox(tenantId, session);

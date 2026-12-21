@@ -121,6 +121,8 @@ nothing: the server cannot read your environment, so they return the config entr
 | `SecretSets_removeMember`                | `tumpel_secret_set_remove_member`            | `tumpel secret-set remove-member`            |
 | `SecretSets_setMember`                   | `tumpel_secret_set_set_member`               | `tumpel secret-set set-member`               |
 | `SecretSets_update`                      | `tumpel_secret_set_update`                   | `tumpel secret-set update`                   |
+| `SessionLifecycle_get`                   | `tumpel_session_lifecycle_get`               | `(none)`                                     |
+| `SessionLifecycle_set`                   | `tumpel_session_lifecycle_set`               | `(none)`                                     |
 | `Sessions_archive`                       | `tumpel_session_archive`                     | `tumpel session archive`                     |
 | `Sessions_delete`                        | `tumpel_session_delete`                      | `tumpel session delete`                      |
 | `Sessions_get`                           | `tumpel_session_get`                         | `tumpel session get`                         |
@@ -169,6 +171,8 @@ CLI only: tenant operations with a CLI command and no MCP tool:
 
 MCP only: tenant operations with an MCP tool and no CLI command:
 
+- `SessionLifecycle_get`: the pinned CLI has no tumpel session-lifecycle get yet; it leaves this list when the CLI ships the command.
+- `SessionLifecycle_set`: the pinned CLI has no tumpel session-lifecycle set yet; it leaves this list when the CLI ships the command.
 - `Crews_create`: the pinned CLI has no tumpel crew create yet; it leaves this list when the CLI ships the command.
 - `Crews_list`: the pinned CLI has no tumpel crew list yet; it leaves this list when the CLI ships the command.
 - `Crews_get`: the pinned CLI has no tumpel crew get yet; it leaves this list when the CLI ships the command.

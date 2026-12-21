@@ -20,6 +20,7 @@ import type { StoredPersona } from "./persona-files.ts";
 import { legacySetsDetail } from "./secret-members.ts";
 import { MAX_CONFIG_CHANGES, type TenantInput } from "./tenant-api.ts";
 import { scheduleIssue } from "./tenant-schedules.ts";
+import type { SessionLifecycleTimers, SessionLifecycleTimersUpdate } from "./tenant-sessions.ts";
 import { conditionRows } from "./trigger-match.ts";
 
 export type PlanRequest = z.infer<typeof TenantConfigPlanRequestSchema>;
@@ -57,6 +58,7 @@ export interface Live {
   triggers: Trigger[];
   arbiters: Arbiter[];
   crews: Crew[];
+  sessionLifecycle: SessionLifecycleTimers;
 }
 
 export interface LocalFile {
@@ -112,7 +114,8 @@ export type Step =
   | { kind: "DeleteArbiter"; arbiterId: string; name: string }
   | { kind: "CreateCrew"; crew: ConfigCrew }
   | { kind: "UpdateCrew"; crewId: string; crew: ConfigCrew }
-  | { kind: "DeleteCrew"; crewId: string; name: string };
+  | { kind: "DeleteCrew"; crewId: string; name: string }
+  | { kind: "SetSessionLifecycle"; timers: SessionLifecycleTimersUpdate };
 
 export const TRIGGER_STEPS: readonly Step["kind"][] = ["CreateTrigger", "UpdateTrigger", "DeleteTrigger"];
 
@@ -313,6 +316,13 @@ export const changeOf = (step: Step): ConfigChange => {
         resource: "Crew",
         name: step.name,
         description: `delete crew ${step.name} (${step.crewId})`,
+      };
+    case "SetSessionLifecycle":
+      return {
+        action: "Update",
+        resource: "SessionLifecycle",
+        name: "SessionLifecycle",
+        description: `set the session lifecycle timers to Idle ${step.timers.idleSeconds}s, Suspended ${step.timers.suspendedSeconds}s and Stopped ${step.timers.stoppedSeconds}s`,
       };
   }
 };
@@ -723,6 +733,17 @@ const planCrews = (config: TenantConfig, live: Live, steps: Step[], problems: st
   }
 };
 
+const planSessionLifecycle = (config: TenantConfig, live: Live, steps: Step[]): void => {
+  const wanted = config.sessionLifecycle;
+  if (wanted === undefined) return;
+  const held = live.sessionLifecycle;
+  const same =
+    wanted.idleSeconds === held.idleSeconds &&
+    wanted.suspendedSeconds === held.suspendedSeconds &&
+    wanted.stoppedSeconds === held.stoppedSeconds;
+  if (!same) steps.push({ kind: "SetSessionLifecycle", timers: wanted });
+};
+
 export interface Desired {
   config: TenantConfig;
   files: Map<string, SentFile>;
@@ -851,6 +872,7 @@ export const planOf = (desired: Desired, live: Live, now: number = Date.now()): 
   planPins(config.harnessPins, live.pins, steps);
   planHosts(config.hosts, live.hosts, steps, problems);
   planTriggers(config, live, steps, problems, now);
+  planSessionLifecycle(config, live, steps);
   if (steps.length > MAX_CONFIG_CHANGES) {
     problems.push(
       `the config makes ${steps.length} changes, over the ${MAX_CONFIG_CHANGES} one apply can make; split it into several applies of at most ${MAX_CONFIG_CHANGES} changes each, such as one that leaves the arbiters list out and a later one that adds it back`,

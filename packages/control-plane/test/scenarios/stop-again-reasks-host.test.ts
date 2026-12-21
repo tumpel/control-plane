@@ -61,9 +61,8 @@ test("a stop reissues an acknowledged snapshot request that has no answer", asyn
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
   const { sessionId } = await world.startSession({
-    prompt: "release the box after this turn",
+    prompt: "stop the box after this turn",
     tags: [],
-    boxRetention: "Off",
   });
   const offer = host.takeOffer();
   await host.claims(offer);
@@ -74,6 +73,7 @@ test("a stop reissues an acknowledged snapshot request that has no answer", asyn
     detail: "ECONNRESET: The socket connection was closed unexpectedly",
     failedAt: new Date(Date.now()).toISOString(),
   });
+  await world.call("stopSession", { tenantId: TENANT_ID, sessionId, cancelledBy: null, now: Date.now() });
   const request = await host.next("SnapshotRequest");
   await host.beats();
   assert.equal((await world.session(sessionId)).state, "Stopping");
@@ -97,9 +97,8 @@ test("a snapshot answer during a replay leaves no fresh request for a stopped bo
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
   const { sessionId } = await world.startSession({
-    prompt: "release the box after this turn",
+    prompt: "stop the box after this turn",
     tags: [],
-    boxRetention: "Off",
   });
   const offer = host.takeOffer();
   await host.claims(offer);
@@ -110,6 +109,7 @@ test("a snapshot answer during a replay leaves no fresh request for a stopped bo
     detail: "ECONNRESET: The socket connection was closed unexpectedly",
     failedAt: new Date(Date.now()).toISOString(),
   });
+  await world.call("stopSession", { tenantId: TENANT_ID, sessionId, cancelledBy: null, now: Date.now() });
   const request = await host.next("SnapshotRequest");
   await host.beats();
   assert.equal((await world.session(sessionId)).state, "Stopping");

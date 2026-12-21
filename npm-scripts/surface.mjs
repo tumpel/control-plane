@@ -149,6 +149,16 @@ const CLI_ONLY = {
 };
 
 const MCP_ONLY = {
+  SessionLifecycle_get: {
+    tool: "tumpel_session_lifecycle_get",
+    reason:
+      "the pinned CLI has no tumpel session-lifecycle get yet; it leaves this list when the CLI ships the command",
+  },
+  SessionLifecycle_set: {
+    tool: "tumpel_session_lifecycle_set",
+    reason:
+      "the pinned CLI has no tumpel session-lifecycle set yet; it leaves this list when the CLI ships the command",
+  },
   Crews_create: {
     tool: "tumpel_crew_create",
     reason: "the pinned CLI has no tumpel crew create yet; it leaves this list when the CLI ships the command",

@@ -7,14 +7,16 @@ import { DEFAULT_USAGE } from "./harness/supervisor.ts";
 import { TENANT_ID, World } from "./harness/world.ts";
 import { statusTrigger } from "./trigger-fixtures.ts";
 
+const stop = (world: World, sessionId: string): Promise<unknown> =>
+  world.call("stopSession", { tenantId: TENANT_ID, sessionId, cancelledBy: "owner@scenario.test", now: Date.now() });
+
 test("a send to a stopping session waits Offered and runs once the session reads Stopped", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
   const { sessionId } = await world.startSession({
-    prompt: "release the box after this turn",
+    prompt: "stop the box after this turn",
     tags: [],
-    boxRetention: "Off",
   });
   const offer = host.takeOffer();
   await host.claims(offer);
@@ -25,6 +27,7 @@ test("a send to a stopping session waits Offered and runs once the session reads
     detail: "the harness was killed: out of memory",
     failedAt: new Date(Date.now()).toISOString(),
   });
+  await stop(world, sessionId);
   const request = SnapshotRequestSchema.parse(await host.next("SnapshotRequest"));
   assert.equal((await world.session(sessionId)).state, "Stopping");
 
@@ -49,9 +52,8 @@ test("stopping a stopping session again with cancelTurn cancels the send that wa
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
   const { sessionId } = await world.startSession({
-    prompt: "release the box after this turn",
+    prompt: "stop the box after this turn",
     tags: [],
-    boxRetention: "Off",
   });
   const offer = host.takeOffer();
   await host.claims(offer);
@@ -62,6 +64,7 @@ test("stopping a stopping session again with cancelTurn cancels the send that wa
     detail: "the harness was killed: out of memory",
     failedAt: new Date(Date.now()).toISOString(),
   });
+  await stop(world, sessionId);
   await host.next("SnapshotRequest");
   const resent = await world.sendTurn(sessionId, "resend the work");
 
@@ -85,9 +88,8 @@ test("a host that reconnects while a send waits for the stop is told to tear the
   t.after(() => world.close());
   const host = await world.online(world.owner, "host-1", { oversubscribed: true });
   const { sessionId } = await world.startSession({
-    prompt: "release the box after this turn",
+    prompt: "stop the box after this turn",
     tags: [],
-    boxRetention: "Off",
   });
   const offer = host.takeOffer();
   await host.claims(offer);
@@ -98,6 +100,7 @@ test("a host that reconnects while a send waits for the stop is told to tear the
     detail: "the harness was killed: out of memory",
     failedAt: new Date(Date.now()).toISOString(),
   });
+  await stop(world, sessionId);
   const resent = await world.sendTurn(sessionId, "resend the work");
   await host.answersSnapshot(sessionId);
   const teardown = await host.next("BoxTeardown");
@@ -121,9 +124,8 @@ test("a send cancelled while the stop snapshot is live leaves the snapshot reply
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
   const { sessionId } = await world.startSession({
-    prompt: "release the box after this turn",
+    prompt: "stop the box after this turn",
     tags: [],
-    boxRetention: "Off",
   });
   const offer = host.takeOffer();
   await host.claims(offer);
@@ -134,6 +136,7 @@ test("a send cancelled while the stop snapshot is live leaves the snapshot reply
     detail: "the harness was killed: out of memory",
     failedAt: new Date(Date.now()).toISOString(),
   });
+  await stop(world, sessionId);
   const resent = await world.sendTurn(sessionId, "resend the work");
   await world.call("cancelTurn", {
     tenantId: TENANT_ID,
@@ -206,7 +209,7 @@ test("a stop with cancelTurn of a triggered start that waits for an eviction sto
   assert.equal((await world.session(session.sessionId)).state, "Stopped");
 
   await host.answersSnapshot(idle.sessionId);
-  host.take("BoxTeardown");
+  host.take("BoxSuspend");
   await host.dropsIdleBox(idle);
   host.report({ memoryHeldMib: 0, diskHeldMib: 0 });
   await world.settle();

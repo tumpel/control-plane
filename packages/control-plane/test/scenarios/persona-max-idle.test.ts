@@ -83,7 +83,7 @@ test("a persona stores maxIdleSeconds only when sent, keeps it through an update
   assert.deepEqual(rows(personaId), []);
 });
 
-test("a turn offer carries the persona's maxIdleSeconds above zero from each next turn, none for 0 or a persona without it, and a Warm session stays Warm through Suspended and Stopped", async (t) => {
+test("every turn offer names Warm and carries no maxIdleSeconds, whatever the persona and the start name", async (t) => {
   const world = await World.open();
   t.after(() => world.close());
   const host = await world.hostOnline("host-1");
@@ -106,7 +106,7 @@ test("a turn offer carries the persona's maxIdleSeconds above zero from each nex
       repository: "https://github.com/acme/app",
       model: "opus",
       prompt: "plan",
-      boxRetention: "Warm",
+      boxRetention: "Off",
       tags: [],
     }),
   );
@@ -136,17 +136,19 @@ test("a turn offer carries the persona's maxIdleSeconds above zero from each nex
   await host.claims(first);
   await host.finishes(first);
 
+  assert.equal((await world.session(sessionId)).state, "Idle");
+
   await patch(600);
   const limited = await turn("limited");
   assert.equal(limited.boxRetention, "Warm");
-  assert.equal(limited.maxIdleSeconds, 600);
+  assert.equal("maxIdleSeconds" in limited, false);
   assert.equal(limited.idleSeconds, 900);
 
   await host.says({ type: "BoxSuspended", sessionId, boxId: limited.boxId, diskBytes: 4_294_967_296 });
   assert.equal((await world.session(sessionId)).state, "Suspended");
   const woken = await turn("wake");
   assert.equal(woken.boxRetention, "Warm");
-  assert.equal(woken.maxIdleSeconds, 600);
+  assert.equal("maxIdleSeconds" in woken, false);
   assert.equal((await world.session(sessionId)).state, "Idle");
 
   await host.says({ type: "BoxGone", sessionId, boxId: woken.boxId });

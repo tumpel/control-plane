@@ -284,6 +284,8 @@ const refusalMatch = (
 ): SQL => sql`(${eq(refusalCaller, session)} OR (${not(activeSubscriptionFor(db, refusalCaller))}
   AND ${not(unsharedCrewTag(db, subscriptionId, refusalTags))}))`;
 
+const CREW_EVENTS_PAST_OWN_SUBSCRIPTION: string[] = ["SessionArchived", "SessionStepScheduled"];
+
 const turnPending = sql`${turns.state} IN ('Offered', 'Running')`;
 const carrier = (db: SubscriptionDb): SQL =>
   sql`coalesce((${db
@@ -309,7 +311,7 @@ const matchedEvents = (db: SubscriptionDb, subscriptionId: string, cursor: numbe
   const crew = and(
     sql`${eventSessions.eventId} IS NOT NULL`,
     ne(eventSessions.sessionId, session),
-    or(eq(eventName, "SessionArchived"), not(activeSubscriptionFor(db, eventSessions.sessionId))),
+    or(inArray(eventName, CREW_EVENTS_PAST_OWN_SUBSCRIPTION), not(activeSubscriptionFor(db, eventSessions.sessionId))),
     not(
       unsharedCrewTag(
         db,
@@ -1312,7 +1314,9 @@ export abstract class TenantSubscriptions extends TenantSessions {
         and(
           ne(subscriptions.sessionId, event.sessionId),
           subscriptionIsOpen(db),
-          event.event === "SessionArchived" ? undefined : not(activeSubscriptionFor(db, event.sessionId)),
+          CREW_EVENTS_PAST_OWN_SUBSCRIPTION.includes(event.event)
+            ? undefined
+            : not(activeSubscriptionFor(db, event.sessionId)),
           not(unsharedCrewTag(db, subscriptions.subscriptionId, tag)),
         ),
       )

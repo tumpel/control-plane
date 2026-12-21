@@ -91,6 +91,7 @@ import {
   SecretSetPathSchema,
   SecretVariableMemberSchema,
   SecretVariableUpdateSchema,
+  SessionLifecycleTimersUpdateSchema,
   SessionPathSchema,
   SessionStartFromIssueSchema,
   SessionStartSchema,
@@ -446,6 +447,20 @@ export const TOOLS: ToolDefinition[] = [
     "/v1/limits",
     TenantLimitsSetSchema,
     "Set the limits the tenant runs under, Owner only: pass {reset: true} to drop the tenant's own profile and run under the preset of its tier, or every field of a profile (writesPerMinute, hostFramesPerMinute, usage). Refused InvalidRequest past the deployment's ceiling. A Free tenant may set values at or below the Free preset only; anything higher is refused AboveFreeTier. This tool never changes the tier; only the operator of the deployment moves a tenant between tiers. A host takes a new frame limit when it next connects.",
+  ),
+  rest(
+    "tumpel_session_lifecycle_get",
+    "GET",
+    "/v1/session-lifecycle",
+    NO_ARGUMENTS,
+    "Read the tenant's session lifecycle timers. Returns {idleSeconds, suspendedSeconds, stoppedSeconds, updatedAt}: how long a session with no turn in flight stays Idle before it is suspended, Suspended before it is stopped, and Stopped before it is archived. A tenant that never set them reads 300 for each.",
+  ),
+  rest(
+    "tumpel_session_lifecycle_set",
+    "PUT",
+    "/v1/session-lifecycle",
+    SessionLifecycleTimersUpdateSchema,
+    "Set the tenant's session lifecycle timers, Owner only: pass idleSeconds, suspendedSeconds and stoppedSeconds, each from 1 to 2147483647. A step already announced keeps its time; the new timers apply from each session's next state. Returns the stored timers.",
   ),
   rest(
     "tumpel_release_current",

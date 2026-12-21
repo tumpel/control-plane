@@ -28,8 +28,8 @@ test("a turn that evicts the only idle box of a host whose disk budget is under 
   host.report({ memoryHeldMib: BOX, diskHeldMib: 8192 });
 
   const sent = await world.sendTurn(foreman.sessionId, "resume the epic");
-  assert.deepEqual(host.take("BoxTeardown"), {
-    type: "BoxTeardown",
+  assert.deepEqual(host.take("BoxSuspend"), {
+    type: "BoxSuspend",
     sessionId: reviewer.sessionId,
     boxId: reviewer.boxId,
   });
@@ -67,7 +67,7 @@ test("a turn that evicts the only idle box fails when the disk budget falls belo
   host.report({ memoryHeldMib: BOX, diskHeldMib: 8192 });
 
   const sent = await world.sendTurn(foreman.sessionId, "resume the epic");
-  host.take("BoxTeardown");
+  host.take("BoxSuspend");
   await host.dropsIdleBox(reviewer);
 
   host.report({ memoryHeldMib: 0, diskHeldMib: 0, diskBudgetMib: DISK_BUDGET - 4096 });

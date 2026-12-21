@@ -36,7 +36,7 @@ test("a start short of disk snapshots and evicts an idle Auto box whose last sna
   assert.equal(host.holds("BoxTeardown"), false);
   assert.equal(host.holds("TurnOffer"), false);
   await host.answersSnapshot(idle.sessionId);
-  assert.deepEqual(host.take("BoxTeardown"), { type: "BoxTeardown", sessionId: idle.sessionId, boxId: idle.boxId });
+  assert.deepEqual(host.take("BoxSuspend"), { type: "BoxSuspend", sessionId: idle.sessionId, boxId: idle.boxId });
   assert.equal(host.holds("TurnOffer"), false);
 
   await host.dropsIdleBox(idle);
@@ -84,7 +84,7 @@ test("a failed eviction snapshot leaves the box Idle and keeps the start queued 
   assert.equal((await world.session(idle.sessionId)).state, "Stopping");
 
   await host.answersSnapshot(idle.sessionId);
-  assert.deepEqual(host.take("BoxTeardown"), { type: "BoxTeardown", sessionId: idle.sessionId, boxId: idle.boxId });
+  assert.deepEqual(host.take("BoxSuspend"), { type: "BoxSuspend", sessionId: idle.sessionId, boxId: idle.boxId });
   await host.dropsIdleBox(idle);
   host.report({ memoryHeldMib: 0, diskHeldMib: 0 });
   await world.settle();
@@ -122,7 +122,7 @@ test("a turn to a session with no box, on a host whose memory idle Auto boxes of
   const before = world.tenantRowsWritten();
   const sent = await world.sendTurn(foreman.sessionId, "resume the epic");
 
-  assert.deepEqual(host.take("BoxTeardown"), { type: "BoxTeardown", sessionId: oldest.sessionId, boxId: oldest.boxId });
+  assert.deepEqual(host.take("BoxSuspend"), { type: "BoxSuspend", sessionId: oldest.sessionId, boxId: oldest.boxId });
   assert.equal(host.holds("BoxTeardown"), false);
   assert.equal(host.holds("TurnOffer"), false, "the turn waits until the evicted box is gone");
   assert.deepEqual(
@@ -167,7 +167,7 @@ test("a Stopping box the host drops without a BoxGone becomes Stopped on its nex
   if (oldest === undefined) throw new Error("three crews started");
 
   const sent = await world.sendTurn(foreman.sessionId, "resume the epic");
-  assert.deepEqual(host.take("BoxTeardown"), { type: "BoxTeardown", sessionId: oldest.sessionId, boxId: oldest.boxId });
+  assert.deepEqual(host.take("BoxSuspend"), { type: "BoxSuspend", sessionId: oldest.sessionId, boxId: oldest.boxId });
   assert.equal((await world.session(oldest.sessionId)).state, "Stopping");
 
   await host.beats({ heldSessionIds: host.holding().heldSessionIds.filter((id) => id !== oldest.sessionId) });
@@ -218,7 +218,7 @@ test("a turn held for an eviction folds nothing, a send behind it stays cancella
   await host.finishes(crew);
 
   const head = await world.sendTurn(foreman.sessionId, "resume the epic");
-  assert.deepEqual(host.take("BoxTeardown"), { type: "BoxTeardown", sessionId: crew.sessionId, boxId: crew.boxId });
+  assert.deepEqual(host.take("BoxSuspend"), { type: "BoxSuspend", sessionId: crew.sessionId, boxId: crew.boxId });
   await world.passes(1);
   const cancelled = await world.sendTurn(foreman.sessionId, "never mind");
   await world.passes(1);
@@ -268,7 +268,7 @@ test("a folded head handed over to a host that must evict first adds a late send
     detail: "the supervisor is updating",
     failedAt: new Date().toISOString(),
   });
-  assert.deepEqual(full.take("BoxTeardown"), { type: "BoxTeardown", sessionId: crew.sessionId, boxId: crew.boxId });
+  assert.deepEqual(full.take("BoxSuspend"), { type: "BoxSuspend", sessionId: crew.sessionId, boxId: crew.boxId });
   assert.equal(full.holds("TurnOffer"), false, "the turn waits until the evicted box is gone");
   await world.passes(1);
   const late = await world.sendTurn(foreman.sessionId, "and tag it");

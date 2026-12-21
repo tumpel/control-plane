@@ -144,6 +144,7 @@ const steady = (parts: Partial<Live> = {}): Live => ({
   triggers: [],
   arbiters: [],
   crews: [],
+  sessionLifecycle: { idleSeconds: 300, suspendedSeconds: 300, stoppedSeconds: 300, updatedAt: 0 },
   ...parts,
 });
 
@@ -873,4 +874,17 @@ test("a crew orders its writes around the personas it names, and dropping a pers
       'crew "web" names persona "Fixer", which the config does not hold; add it to personas or name one that is there',
     ),
   );
+});
+
+test("the session lifecycle timers plan one update when they differ and stay when equal or left out", () => {
+  const live = steady();
+  const timerSteps = (planned: Planned): Step[] =>
+    planned.ok ? planned.steps.filter((step) => step.kind === "SetSessionLifecycle") : [];
+  const timers = { idleSeconds: 60, suspendedSeconds: 120, stoppedSeconds: 180 };
+  const held = { idleSeconds: 300, suspendedSeconds: 300, stoppedSeconds: 300 };
+  assert.deepEqual(timerSteps(planOf(desired(config({ sessionLifecycle: timers })), live)), [
+    { kind: "SetSessionLifecycle", timers },
+  ]);
+  assert.deepEqual(timerSteps(planOf(desired(config({ sessionLifecycle: held })), live)), []);
+  assert.deepEqual(timerSteps(planOf(desired(config()), live)), []);
 });

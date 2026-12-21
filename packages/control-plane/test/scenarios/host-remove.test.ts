@@ -186,7 +186,6 @@ test("a held turn behind an unanswered snapshot on a removed host fails HostRevo
       repository: "https://github.com/acme/app",
       model: "opus",
       prompt: "save a snapshot",
-      boxRetention: "Off",
     }),
   );
   assert.equal(started.status, 200, await started.clone().text());
@@ -209,6 +208,12 @@ test("a held turn behind an unanswered snapshot on a removed host fails HostRevo
     reason: "HarnessExited",
     detail: "the harness exited before the snapshot was stored",
     failedAt: new Date(Date.now()).toISOString(),
+  });
+  await world.call("stopSession", {
+    tenantId: TENANT_ID,
+    sessionId: snapshotting.sessionId,
+    cancelledBy: null,
+    now: Date.now(),
   });
   const snapshotIds = world
     .tenantSql()

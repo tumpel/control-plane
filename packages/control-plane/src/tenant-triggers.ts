@@ -252,10 +252,14 @@ export abstract class TenantTriggers extends TenantWebhooks {
   private scheduleAlarmDirty = false;
 
   protected override appendEvent(event: NewTenantEvent, now: number): number {
+    const timed =
+      (event.event === "SessionArchived" || event.event === "SessionStopped") &&
+      this.lifecycleClaim(event.sessionId) !== null;
     if (
-      event.event === "SessionArchived" ||
-      ((event.event === "SessionStopped" || event.event === "SubscriptionEnded") &&
-        this.stoppedForGood(event.sessionId))
+      !timed &&
+      (event.event === "SessionArchived" ||
+        ((event.event === "SessionStopped" || event.event === "SubscriptionEnded") &&
+          this.stoppedForGood(event.sessionId)))
     ) {
       this.retireTargets(event.sessionId);
     }
