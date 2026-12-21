@@ -1,6 +1,6 @@
-| Status | Author | Date | Reviewers | Related |
-|---|---|---|---|---|
-| Draft | Matthijs van Henten | 2026-12-21 | | Tenets 1 and 4 in `doc/adr/000-tenets.md`, tumpel/protocol#257 |
+| Status | Author              | Date       | Reviewers | Related                                                        |
+| ------ | ------------------- | ---------- | --------- | -------------------------------------------------------------- |
+| Draft  | Matthijs van Henten | 2026-12-21 |           | Tenets 1 and 4 in `doc/adr/000-tenets.md`, tumpel/protocol#257 |
 
 ## Status
 
@@ -15,7 +15,6 @@ Prebuilds are a build optimization and a cost optimization for Tumpel. By storin
 Every agent session downloads and installs its repository's dependencies from scratch. That costs minutes per session. Every session snapshot also stores the same dependencies again: snapshots average about 160 MB, and the dev bucket holds 157 GB.
 
 Prebuilds don't help today. They only build when a person starts one, so after each release a stored prebuild no longer matches the new image, and sessions fall back to a full install.
-
 
 ## Business requirements
 
@@ -100,7 +99,6 @@ The work touches the dashboard, session start, the merge and release triggers, a
 
 - **NFR-1. Cheap merge checks.** Tumpel decides whether a merge needs a build without booting a box. A merge with unchanged key files costs no box time.
 - **NFR-2. Named refusals.** Every refusal names its reason and carries a problem code, so a developer or an agent can act on it.
-- **NFR-3. Released clients.** Released clients keep working while the persona fields go away. The client compatibility rules govern that rollout.
 
 ## Operational requirements
 
@@ -185,16 +183,16 @@ The refusal never blocks the fix. They use the no-prebuild flag, which starts a 
 
 ### Refusals
 
-| When | Problem code |
-|---|---|
-| Onboarding a repository twice | `PrebuildConfigurationExists` |
-| No config on the branch | `DevcontainerMissing` |
-| No cache key | `CacheKeyMissing` |
-| A config a build refuses | `PrebuildConfigInvalid` |
-| A branch that does not exist | `BranchNotFound` |
-| Session start while Failing | `PrebuildFailing` |
-| Session start while Failed | `PrebuildFailed` |
-| Setting the status as a non-Owner | `OwnerRequired` |
+| When                              | Problem code                  |
+| --------------------------------- | ----------------------------- |
+| Onboarding a repository twice     | `PrebuildConfigurationExists` |
+| No config on the branch           | `DevcontainerMissing`         |
+| No cache key                      | `CacheKeyMissing`             |
+| A config a build refuses          | `PrebuildConfigInvalid`       |
+| A branch that does not exist      | `BranchNotFound`              |
+| Session start while Failing       | `PrebuildFailing`             |
+| Session start while Failed        | `PrebuildFailed`              |
+| Setting the status as a non-Owner | `OwnerRequired`               |
 
 Each refusal returns status 409, except `OwnerRequired`, which keeps its existing status. (NFR-2)
 
@@ -684,7 +682,7 @@ sequenceDiagram
 
 ### Appendix C: Changes to the merged contract (protocol#257)
 
-The merged contract changes in these places.
+The merged contract changes in these places. Tumpel drops every prebuild repository, prebuild and layer stored under the merged contract.
 
 1. `PrebuildRepository` becomes `PrebuildConfiguration`, and `/prebuild-repositories` becomes `/prebuild-configurations`. It adds `branch`, `status`, `automaticBuilds` and `rebuildOnBaseImageChange`. `primeOnPush` goes. The list query's `search` becomes an exact `repository` filter.
 2. `create` refuses a branch with no config, no cache key or a config a build refuses, and starts the first build. `update` accepts `branch`.
@@ -693,9 +691,9 @@ The merged contract changes in these places.
 5. The key drops the config file as a mandatory input. `PrebuildCacheKey`'s description, `Prebuild.inputDigest` and the preview's `keyFiles` cover only the files `cacheKey.files` matches. `Prebuild` carries the two-part `key`.
 6. `PrebuildStartedBy` drops `SessionMiss`, renames `Push` to `Merge`, and adds `Onboarding` and `BaseImageRelease`. A tenant operation for a released base image returns, and starts builds for configurations with the rebuild setting on.
 7. The preview and the template pull request take a branch, so onboarding checks and fixes the branch it builds from.
-8. The prebuild contract uses the configuration's secret sets and names no persona. The deprecated `personaId` fields leave the read model in a rollout that keeps released clients working, as the client compatibility rules require.
+8. The prebuild contract uses the configuration's secret sets and names no persona. The `personaId` fields go.
 9. `SessionStart` and `SessionStartFromIssue` gain `noPrebuild`.
-10. `SessionPrebuildLayer` adds `Hit` and `Miss`. `PrebuildLayerAbsence` drops `NoCacheKey`, `ConfigInvalid` and `PrebuildRunning`, and adds `Pending`, `Inactive`, `NoPrebuildYet` and `NoPrebuildRequested`. `FullImageBoot` stays for existing reads.
+10. `SessionPrebuildLayer` adds `Hit` and `Miss`. `PrebuildLayerAbsence` drops `NoCacheKey`, `ConfigInvalid` and `PrebuildRunning`, and adds `Pending`, `Inactive`, `NoPrebuildYet` and `NoPrebuildRequested`. `FullImageBoot` goes.
 11. `SessionCacheInput` goes. The Worker no longer reads a key at the default branch for a session. The box compares its checkout's input digest with the newest prebuild's, and the session reads back the result.
 12. A boot of a prebuild whose base image is gone fails the turn with a reason that names it, and moves the configuration to Failing with `BaseImageGone`.
 13. `PrimePrebuildInput` runs only with automatic builds on. It uses the two-part key, skips a match with the newest prebuild's key or the stored failed key, and skips Inactive and Failed.
@@ -705,13 +703,13 @@ The merged contract changes in these places.
 
 ### Appendix D: Alternatives and why they lost
 
-| Alternative | Why not |
-|---|---|
-| A configuration per branch | It splits the status across branches and makes discovery harder. |
+| Alternative                                              | Why not                                                                                       |
+| -------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| A configuration per branch                               | It splits the status across branches and makes discovery harder.                              |
 | A silent fallback to a bare box when the prebuild breaks | Tenet 1 asks for a loud failure. The two failed remit builds slowed sessions with no message. |
-| Saving a session's install as a prebuild | That install holds a persona's secrets and runs on an unmerged checkout. |
-| Retrying a failed key on every merge | A broken config then rebuilds on every merge. |
-| Unlimited retries of a failing build | A flaky build then runs forever. |
+| Saving a session's install as a prebuild                 | That install holds a persona's secrets and runs on an unmerged checkout.                      |
+| Retrying a failed key on every merge                     | A broken config then rebuilds on every merge.                                                 |
+| Unlimited retries of a failing build                     | A flaky build then runs forever.                                                              |
 
 ### Appendix E: Terms used in this RFC
 
@@ -728,4 +726,3 @@ The merged contract changes in these places.
 - No-prebuild flag: a session start choice that skips the prebuild.
 - Failed key: the cache key of the last failed build.
 - Failure limit: the run of failed builds at which a configuration becomes Failed.
-
