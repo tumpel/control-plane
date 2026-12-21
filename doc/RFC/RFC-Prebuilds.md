@@ -12,13 +12,10 @@ Prebuilds are a build optimization and a cost optimization for Tumpel. By storin
 
 ## Problem statement
 
-In a sample of session starts on dev, every session reported `prebuildLayer: None` with the reason `OtherGuestImage`. Each of those sessions cloned the repository and ran the install from scratch.
+Every agent session downloads and installs its repository's dependencies from scratch. That costs minutes per session. Every session snapshot also stores the same dependencies again: snapshots average about 160 MB, and the dev bucket holds 157 GB.
 
-Only a person can start a prebuild. After a release with a new base image, every stored layer stays unused until someone starts each prebuild again.
+Prebuilds don't help today. They only build when a person starts one, so after each release a stored prebuild no longer matches the new image, and sessions fall back to a full install.
 
-Two prebuilds for remit failed in the Build phase, because their devcontainer config named an image. Sessions on those repositories kept starting. They were slower, and no message said why.
-
-Tumpel keeps no list of the repositories that want a prebuild. It records neither the branch each one builds from nor whether its last build worked.
 
 ## Business requirements
 

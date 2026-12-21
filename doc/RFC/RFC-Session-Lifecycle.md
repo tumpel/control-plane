@@ -16,7 +16,10 @@ Tumpel runs agent sessions on hosts. A session is permanent, and a new turn can 
 
 ## Problem statement
 
-Each resource a session holds between turns costs money for as long as the session holds it. A host has limited memory and disk, and it evicts sessions when memory runs short. An unused session keeps its resources until a rule frees them.
+Agent sessions keep costing money after their work is done. After a turn ends, a session keeps its host memory, host disk and remote snapshots until a person or a foreman remembers to stop or archive it.
+
+On 2026-11-26 the dev tenant held 1,448 Stopped sessions, and each one kept a live snapshot. No rule moves a Stopped session on. An idle box leaves its host after a fixed 15 minutes, set in code, and a tenant cannot change that.
+
 
 ## Business requirements
 
