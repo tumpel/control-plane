@@ -39,11 +39,11 @@ import { credentialProblem } from "./credentials.ts";
 import { deployInProgress } from "./deploy-drain.ts";
 import { githubRepository, notARepository, readIssue, repositoryUrl } from "./github.ts";
 import {
+  defaultEntry,
   GOAL_FOLDS,
   GOAL_TURN_CAP,
   HARNESS_CATALOG,
   type HarnessCatalogEntry,
-  pinnedEntry,
 } from "./harness-catalog.ts";
 import { type CredentialRefusal, harnessCredentialOf, unsupportedModel } from "./harness-credentials.ts";
 import { type HostRecord, hostOf, listHostRecords, type Outcome } from "./hosts.ts";
@@ -271,7 +271,7 @@ const unpausedFix = (hosts: Unplaceable[], box: "Session" | "Setup", retry: stri
   }
   const { harness, harnessVersion, architectures } = lacking;
   if (architectures.length === 0) {
-    return `Pin a harness version the current release carries, or ask the operator, who publishes releases, for one that carries a ${harness} ${harnessVersion} guest image, then ${retry}`;
+    return `Ask the operator, who publishes releases, for one that carries a ${harness} ${harnessVersion} guest image, then ${retry}`;
   }
   return `Start the supervisor on an ${architectures.join(" or ")} host, or enrol a new one, then ${retry}`;
 };
@@ -388,7 +388,6 @@ const personaNotFound = (personaId: string): Refused =>
 
 export interface StartCheck {
   personaId: string;
-  pins: readonly { harness: string; harnessVersion: string }[];
   union: PersonaSecretRead;
   model: string | null;
   operation: string;
@@ -424,15 +423,15 @@ export const checkStart = (check: StartCheck): Accepted<HarnessCatalogEntry> | C
     return { kind: "SecretSetUnreadable", ...refuse(409, unreadableSecretSet(check.operation, union)) };
   }
   const { persona } = union;
-  const entry = pinnedEntry(check.pins, persona.harness);
+  const entry = defaultEntry(persona.harness);
   if (entry === undefined) {
     return {
       kind: "Catalog",
       ...refuse(422, {
         code: "HarnessNotInCatalog",
         title: "Harness not in the catalog",
-        detail: `persona ${persona.name} runs ${persona.harness}, of which the catalog has no version your tenant can run; it holds ${HARNESS_CATALOG.map((listed) => `${listed.harness} ${listed.harnessVersion}`).join(", ")}`,
-        fix: "Pin a listed version of that harness, or point the persona at a harness the catalog lists",
+        detail: `persona ${persona.name} runs ${persona.harness}, which the catalog does not list; it holds ${HARNESS_CATALOG.map((listed) => `${listed.harness} ${listed.harnessVersion}`).join(", ")}`,
+        fix: "Start with a persona on a harness the catalog lists",
       }),
     };
   }
@@ -474,8 +473,7 @@ export const startable = async (
 ): Promise<Accepted<HarnessCatalogEntry> | CheckFailure> => {
   const tenant = tenantApi(env.TENANT, tenantId);
   const { read: union } = await tenant.call("readPersonaSecretKeys", { tenantId, personaId });
-  const { pins } = await tenant.call("listPins", {});
-  return checkStart({ personaId, pins, union, model: model ?? null, operation, now });
+  return checkStart({ personaId, union, model: model ?? null, operation, now });
 };
 
 export const startTarget = (repository: string): Outcome<string> => {

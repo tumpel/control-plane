@@ -1,9 +1,8 @@
-import { type EffectiveHarnessVersionSchema, HarnessCatalogEntrySchema } from "@tumpel/schemas";
+import { HarnessCatalogEntrySchema } from "@tumpel/schemas";
 import type { z } from "zod";
 import { compactorOf } from "./compact.ts";
 
 export type HarnessCatalogEntry = z.infer<typeof HarnessCatalogEntrySchema>;
-export type EffectiveHarnessVersion = z.infer<typeof EffectiveHarnessVersionSchema>;
 
 export const CLAUDE_CODE_VERSION = "2.1.355";
 export const CODEX_VERSION = "0.169.1";
@@ -446,29 +445,5 @@ export const HARNESS_CATALOG: readonly HarnessCatalogEntry[] = HarnessCatalogEnt
   },
 ]);
 
-export const catalogEntry = (harness: string, harnessVersion: string): HarnessCatalogEntry | undefined =>
-  HARNESS_CATALOG.find((entry) => entry.harness === harness && entry.harnessVersion === harnessVersion);
-
-export const inCatalog = (harness: string, harnessVersion: string): boolean =>
-  catalogEntry(harness, harnessVersion) !== undefined;
-
 export const defaultEntry = (harness: string): HarnessCatalogEntry | undefined =>
   HARNESS_CATALOG.find((entry) => entry.harness === harness);
-
-export const pinnedEntry = (
-  pins: readonly { harness: string; harnessVersion: string }[],
-  harness: string,
-): HarnessCatalogEntry | undefined => {
-  const pinned = pins.find((pin) => pin.harness === harness);
-  return pinned === undefined ? defaultEntry(harness) : catalogEntry(harness, pinned.harnessVersion);
-};
-
-export const effectiveVersions = (
-  pins: readonly { harness: string; harnessVersion: string }[],
-): EffectiveHarnessVersion[] =>
-  HARNESS_CATALOG.filter((entry) => defaultEntry(entry.harness) === entry).map((entry) => {
-    const pinned = pins.find((pin) => pin.harness === entry.harness);
-    return pinned === undefined
-      ? { harness: entry.harness, harnessVersion: entry.harnessVersion, pinned: false }
-      : { harness: entry.harness, harnessVersion: pinned.harnessVersion, pinned: true };
-  });

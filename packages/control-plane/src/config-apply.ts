@@ -15,7 +15,6 @@ import {
   type ConfigWrite,
   changeOf,
   configSetNames,
-  type HarnessPinCreate,
   type Live,
   type Planned,
   type PlannedFile,
@@ -26,10 +25,8 @@ import {
   type SentFile,
   type Step,
   stopped,
-  type TenantConfig,
   TRIGGER_STEPS,
 } from "./configs.ts";
-import { effectiveVersions } from "./harness-catalog.ts";
 import { hostOf, listHostRecords, setHostLabels } from "./hosts.ts";
 import { json, type Problem, problem } from "./http.ts";
 import { newId } from "./id.ts";
@@ -43,7 +40,7 @@ import type { ConfigApplied } from "./tenant.ts";
 import { type TenantResult, tenantApi } from "./tenant-api.ts";
 import { dropRoute, projectRoute } from "./trigger-routes.ts";
 import { turnRefused } from "./triggers.ts";
-import { personaFiles, pinRefusal, repositoryTokenUser } from "./write-checks.ts";
+import { personaFiles, repositoryTokenUser } from "./write-checks.ts";
 
 type ApplyRequest = z.infer<typeof TenantConfigApplySchema>;
 type ConfigChange = ReturnType<typeof changeOf>;
@@ -106,7 +103,6 @@ interface Prepare {
   values: Map<string, string>;
   setIds: Map<string, string>;
   connectorIds: Map<string, string>;
-  pins: HarnessPinCreate[];
 }
 
 const connectorIdsOf = (prepare: Prepare, names: readonly string[]): string[] =>
@@ -129,7 +125,6 @@ const checkedFiles = (prepare: Prepare, persona: ConfigPersona, files: PlannedFi
     {
       harness: persona.harness,
       files: fileWrites(files),
-      pins: prepare.pins,
     },
     OPERATION,
   );
@@ -217,14 +212,6 @@ const writeOf = async (step: Step, prepare: Prepare): Promise<Outcome<ConfigWrit
     }
     case "DeletePersona":
       return { ok: true, value: { kind: "DeletePersona", personaId: step.personaId } };
-    case "CreatePin":
-    case "UpdatePin": {
-      const refused = await pinRefusal(prepare.env, prepare.tenantId, step.pin);
-      if (refused !== null) return { ok: false, response: refused };
-      return { ok: true, value: { kind: "Pin", pin: step.pin } };
-    }
-    case "DeletePin":
-      return { ok: true, value: { kind: "Unpin", harness: step.harness } };
     case "LabelHost": {
       const refused = await labelRefusal(prepare, step.host.hostId);
       if (refused !== null) return { ok: false, response: refused };
@@ -267,7 +254,6 @@ const writeOf = async (step: Step, prepare: Prepare): Promise<Outcome<ConfigWrit
 const prepared = async (
   steps: Step[],
   live: Live,
-  config: TenantConfig,
   values: Map<string, string>,
   env: Env,
   caller: Caller,
@@ -280,7 +266,6 @@ const prepared = async (
     values,
     setIds: new Map(live.secretSets.map((set) => [set.name, set.secretSetId])),
     connectorIds: new Map(live.connectors.map((connector) => [connector.name, connector.connectorId])),
-    pins: config.harnessPins ?? live.pins,
   };
   for (const step of steps) {
     if (step.kind === "CreateSecretSet") prepare.setIds.set(step.secretSet.name, newId());
@@ -325,7 +310,6 @@ const readLive = async (env: Env, tenantId: string, operation: string): Promise<
         })
       ).map(({ connectorId, name }) => ({ connectorId, name })),
       secretSets,
-      pins: effectiveVersions((await api.call("listPins", {})).pins),
       hosts: await listHostRecords(env, tenantId),
       openSessions: resources.openSessions,
       triggers: resources.triggers,
@@ -465,7 +449,7 @@ export const applyConfig = async (body: ApplyRequest, env: Env, caller: Caller):
   );
   const forbidden = ownerOnly ? (turnRefused(caller, OPERATION) ?? ownerRequired(caller, OPERATION)) : null;
   if (forbidden !== null) return forbidden;
-  const writes = await prepared(planned.steps, live.value, body.config, values, env, caller);
+  const writes = await prepared(planned.steps, live.value, values, env, caller);
   if (!writes.ok) return writes.response;
   const { applied: result } = await tenantApi(env.TENANT, tenantId).call("applyConfig", {
     tenantId,

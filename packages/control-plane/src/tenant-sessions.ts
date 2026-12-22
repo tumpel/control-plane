@@ -126,14 +126,7 @@ import {
   withOwnerTokens,
 } from "./github.ts";
 import { appKey, installationOn, installationsOf, storeBotUserId, storedApp } from "./github-store.ts";
-import {
-  defaultEntry,
-  GOAL_FOLDS,
-  GOAL_TURN_CAP,
-  type HarnessCatalogEntry,
-  MODEL_SETTINGS,
-  pinnedEntry,
-} from "./harness-catalog";
+import { defaultEntry, GOAL_FOLDS, GOAL_TURN_CAP, type HarnessCatalogEntry, MODEL_SETTINGS } from "./harness-catalog";
 import {
   type CredentialRefusal,
   dispatchVariables,
@@ -258,7 +251,6 @@ import {
 import { STEER_CONNECTOR_ID, STEER_SETTINGS_PATH, steerSettings } from "./steer.ts";
 import { storageFailed } from "./storage.ts";
 import { clearSupersededFailure, forgetSupervisorUpdates, type SupervisorUpdateMessage } from "./supervisor-updates";
-import type { HarnessPin } from "./tenant.ts";
 import { armTenantAlarm } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { appendEvent, type NewTenantEvent } from "./tenant-events.ts";
@@ -1138,8 +1130,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected readonly refusedTurns = new Map<string, Set<string>>();
 
   protected abstract storedConnectorToken(connectorId: string, now: number): Promise<string | null>;
-
-  protected abstract listPins(): HarnessPin[];
 
   protected abstract setupBuild(sessionId: string): SetupBuild | null;
 
@@ -4383,7 +4373,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private bootEntry(harness: string): HarnessCatalogEntry {
-    const entry = pinnedEntry(this.listPins(), harness) ?? defaultEntry(harness);
+    const entry = defaultEntry(harness);
     if (entry === undefined) throw new Error(`the harness catalog lists no ${harness}`);
     return entry;
   }
@@ -4427,14 +4417,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (base !== null && released?.kind !== "Layered") {
       return {
         kind: "NotReleased",
-        detail: `the current release carries no ${wanted} harness layer for ${host.architecture}, so the prebuild of ${session.repository} cannot boot on its base image; pin a harness version the current release layers, or start the session with noPrebuild`,
+        detail: `the current release carries no ${wanted} harness layer for ${host.architecture}, so the prebuild of ${session.repository} cannot boot on its base image; ask the operator to publish a release that carries it, or start the session with noPrebuild`,
       };
     }
     const boot = base === null || released?.kind !== "Layered" ? released : { ...released, base };
     if (boot === undefined) {
       return {
         kind: "NotReleased",
-        detail: `the current release carries no ${wanted} guest image for ${host.architecture}, the architecture of host ${host.name}; pin a harness version the current release carries for ${host.architecture}, then send the turn again`,
+        detail: `the current release carries no ${wanted} guest image for ${host.architecture}, the architecture of host ${host.name}; ask the operator to publish a release that carries it, then send the turn again`,
       };
     }
     const signer = signerOf(

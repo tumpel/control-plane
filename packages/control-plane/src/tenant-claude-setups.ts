@@ -622,7 +622,7 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
     }
     const boot = bootFor(release, row.harness, row.harness_version, host.architecture);
     if (boot === undefined) {
-      return `the current release carries no ${row.harness} ${row.harness_version} guest image for ${host.architecture}, the architecture of host ${host.name} (${hostId}); pin a harness version the current release carries, then start the Claude setup again`;
+      return `the current release carries no ${row.harness} ${row.harness_version} guest image for ${host.architecture}, the architecture of host ${host.name} (${hostId}); ask the operator to publish a release that carries it, then start the Claude setup again`;
     }
     const signer = signerOf(
       this.env,

@@ -117,7 +117,7 @@ export const imageNotReleased = (
   code: "ImageNotReleased",
   title: "No guest image for this harness version",
   detail: `the published release carries no ${harness} ${harnessVersion} guest image`,
-  fix: `Pin a harness version the current release carries, or ask the operator to publish the guest image, then ${retry}`,
+  fix: `Ask the operator to publish a release that carries the guest image, then ${retry}`,
 });
 
 export type ReleasedBoot =

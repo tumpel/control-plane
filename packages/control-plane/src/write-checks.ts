@@ -1,20 +1,12 @@
-import type { HarnessPinCreateSchema } from "@tumpel/schemas";
-import type { z } from "zod";
 import { type GitHubUser, REPOSITORY_TOKEN, tokenUser } from "./github.ts";
-import { inCatalog, pinnedEntry } from "./harness-catalog.ts";
-import { listHosts } from "./hosts.ts";
+import { defaultEntry } from "./harness-catalog.ts";
 import { problem } from "./http.ts";
 import type { Env } from "./index.ts";
 import { checkFiles, type PersonaFileWrite, type StoredFile, storeFiles } from "./persona-files.ts";
-import { bootArchitectures, readRelease, releaseUnreadable } from "./releases.ts";
-import type { HarnessPinWrite } from "./tenant.ts";
-
-type HarnessPinCreate = z.infer<typeof HarnessPinCreateSchema>;
 
 interface PersonaCheck {
   harness: string;
   files: PersonaFileWrite[];
-  pins: HarnessPinCreate[];
 }
 
 export const personaFiles = async (
@@ -23,15 +15,15 @@ export const personaFiles = async (
   check: PersonaCheck,
   operation: string,
 ): Promise<{ ok: true; value: StoredFile[] } | { ok: false; response: Response }> => {
-  const entry = pinnedEntry(check.pins, check.harness);
+  const entry = defaultEntry(check.harness);
   if (entry === undefined) {
     return {
       ok: false,
       response: problem(422, {
         code: "HarnessNotInCatalog",
         title: "Harness not in the catalog",
-        detail: `${operation} names ${check.harness}, of which the catalog holds no version your tenant can run`,
-        fix: "Name a harness the harness catalog lists, or pin one of its listed versions",
+        detail: `${operation} names ${check.harness}, which the catalog does not list`,
+        fix: "Name a harness the harness catalog lists",
       }),
     };
   }
@@ -62,39 +54,6 @@ export const repositoryTokenUser = async (
       fix: `Write a ${REPOSITORY_TOKEN} that GitHub accepts; the box commits as its GitHub user`,
     }),
   };
-};
-
-const unreleasedPin = async (
-  env: Env,
-  tenantId: string,
-  harness: string,
-  harnessVersion: string,
-): Promise<Response | null> => {
-  const architectures = [...new Set((await listHosts(env, tenantId)).map((host) => host.architecture))];
-  if (architectures.length === 0) return null;
-  const release = await readRelease(env.RELEASES, Date.now());
-  if (release.kind === "Unpublished") return noRelease();
-  if (release.kind === "Unreadable") return problem(422, releaseUnreadable(release.detail, "pin the version again"));
-  const carried = bootArchitectures(release, harness, harnessVersion);
-  if (architectures.some((architecture) => carried.includes(architecture))) return null;
-  return problem(422, {
-    code: "ImageNotReleased",
-    title: "Harness version not in the current release",
-    detail: `release ${release.manifest.releaseVersion} carries no ${harness} ${harnessVersion} guest image for ${architectures.join(" or ")}, the architectures of your tenant's hosts`,
-    fix: "Pin a version the current release carries for one of those architectures, or ask the operator, who publishes releases, for one that carries it",
-  });
-};
-
-export const pinRefusal = async (env: Env, tenantId: string, pin: HarnessPinWrite): Promise<Response | null> => {
-  if (!inCatalog(pin.harness, pin.harnessVersion)) {
-    return problem(422, {
-      code: "HarnessNotInCatalog",
-      title: "Harness version not in the catalog",
-      detail: `the catalog has no ${pin.harness} ${pin.harnessVersion}`,
-      fix: "Pin a version the harness catalog lists",
-    });
-  }
-  return unreleasedPin(env, tenantId, pin.harness, pin.harnessVersion);
 };
 
 export const noRelease = (): Response =>

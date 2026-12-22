@@ -5,7 +5,6 @@ import {
   type ConfigChangeSchema,
   type ConfigSecretSetSchema,
   type CrewSchema,
-  type EffectiveHarnessVersionSchema,
   PersonaFileLimit,
   type SecretSetSchema,
   type SecretValueSchema,
@@ -34,13 +33,11 @@ type ConfigArbiter = NonNullable<TenantConfig["arbiters"]>[number];
 export type ConfigCrew = NonNullable<TenantConfig["crews"]>[number];
 type Crew = z.infer<typeof CrewSchema>;
 type Arbiter = z.infer<typeof ArbiterSchema>;
-export type HarnessPinCreate = NonNullable<TenantConfig["harnessPins"]>[number];
 type ConfigChange = z.infer<typeof ConfigChangeSchema>;
 type SecretSet = z.infer<typeof SecretSetSchema>;
 type SecretKey = SecretSet["keys"][number];
 export type SecretMember = z.infer<typeof SecretValueSchema>;
 export type Member = SecretKey | SecretMember;
-type Pin = z.infer<typeof EffectiveHarnessVersionSchema>;
 export type ConfigWrite = TenantInput<"applyConfig">["writes"][number];
 
 export const configSetNames = (persona: ConfigPersona): string[] =>
@@ -50,7 +47,6 @@ export interface Live {
   personas: StoredPersona[];
   connectors: { connectorId: string; name: string }[];
   secretSets: SecretSet[];
-  pins: Pin[];
   hosts: HostRecord[];
   openSessions: { sessionId: string; personaId: string }[];
   triggers: Trigger[];
@@ -101,9 +97,6 @@ export type Step =
   | { kind: "UpdateSecretSet"; secretSetId: string; secretSet: ResolvedSet }
   | { kind: "RewriteSecretSet"; secretSetId: string; secretSet: ResolvedSet }
   | { kind: "DeleteSecretSet"; secretSetId: string; name: string }
-  | { kind: "CreatePin"; pin: HarnessPinCreate }
-  | { kind: "UpdatePin"; pin: HarnessPinCreate; from: string }
-  | { kind: "DeletePin"; harness: string }
   | { kind: "LabelHost"; host: ConfigHost }
   | { kind: "CreateTrigger"; trigger: ConfigTrigger }
   | { kind: "UpdateTrigger"; triggerId: string; trigger: ConfigTrigger }
@@ -236,27 +229,6 @@ export const changeOf = (step: Step): ConfigChange => {
         resource: "SecretSet",
         name: step.name,
         description: `delete secret set ${step.name} (${step.secretSetId})`,
-      };
-    case "CreatePin":
-      return {
-        action: "Create",
-        resource: "HarnessPin",
-        name: step.pin.harness,
-        description: `create pin ${step.pin.harness} ${step.pin.harnessVersion}`,
-      };
-    case "UpdatePin":
-      return {
-        action: "Update",
-        resource: "HarnessPin",
-        name: step.pin.harness,
-        description: `update pin ${step.pin.harness} ${step.from} -> ${step.pin.harnessVersion}`,
-      };
-    case "DeletePin":
-      return {
-        action: "Delete",
-        resource: "HarnessPin",
-        name: step.harness,
-        description: `delete pin ${step.harness}`,
       };
     case "LabelHost":
       return {
@@ -503,22 +475,6 @@ const planSecretSetDeletes = (
       continue;
     }
     steps.push({ kind: "DeleteSecretSet", secretSetId: secretSet.secretSetId, name: secretSet.name });
-  }
-};
-
-const planPins = (desired: TenantConfig["harnessPins"], live: Pin[], steps: Step[]): void => {
-  if (desired === undefined) return;
-  const pinned = new Map(live.filter((pin) => pin.pinned).map((pin) => [pin.harness, pin]));
-  for (const pin of desired) {
-    const current = pinned.get(pin.harness);
-    if (current === undefined) steps.push({ kind: "CreatePin", pin });
-    else if (current.harnessVersion !== pin.harnessVersion) {
-      steps.push({ kind: "UpdatePin", pin, from: current.harnessVersion });
-    }
-  }
-  const wanted = new Set(desired.map((pin) => pin.harness));
-  for (const pin of live.filter((each) => each.pinned && !wanted.has(each.harness))) {
-    steps.push({ kind: "DeletePin", harness: pin.harness });
   }
 };
 
@@ -826,12 +782,6 @@ export const planOf = (desired: Desired, live: Live, now: number = Date.now()): 
   }
   checkUnique(
     problems,
-    "the pin of harness",
-    (config.harnessPins ?? []).map((pin) => pin.harness),
-    "pin each harness once",
-  );
-  checkUnique(
-    problems,
     "the trigger",
     (config.triggers ?? []).map((trigger) => trigger.name),
     rename,
@@ -888,7 +838,6 @@ export const planOf = (desired: Desired, live: Live, now: number = Date.now()): 
   planPersonaDeletes(config.personas, live, steps, problems);
   planArbiterDeletes(config, live, steps);
   planSecretSetDeletes(sets, live.secretSets, live.onboardedSecretSetIds, steps, problems);
-  planPins(config.harnessPins, live.pins, steps);
   planHosts(config.hosts, live.hosts, steps, problems);
   planTriggers(config, live, steps, problems, now);
   planSessionLifecycle(config, live, steps);

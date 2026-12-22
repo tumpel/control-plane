@@ -1,8 +1,6 @@
 import {
   BoxDiskLimit,
   BoxMemoryLimit,
-  type HarnessPinCreateSchema,
-  HarnessPinSchema,
   type PersonaPatchChangeSchema,
   type RecordSendRefusalResultSchema,
   type RecordStartRefusalResultSchema,
@@ -148,8 +146,6 @@ export type SecretSetWrite = z.infer<typeof SecretSetCreateSchema>;
 export type SecretSetChange = z.infer<typeof SecretSetUpdateSchema>;
 export type PersonaPatch = z.infer<typeof PersonaPatchChangeSchema>;
 export type SecretSetPatch = z.infer<typeof SecretSetPatchSchema>;
-export type HarnessPin = z.infer<typeof HarnessPinSchema>;
-export type HarnessPinWrite = z.infer<typeof HarnessPinCreateSchema>;
 
 export type ConfigApplied = TenantResult<"applyConfig">["applied"];
 
@@ -308,7 +304,6 @@ export class Tenant extends TenantArbiters {
   private checkTriggerStart(tenantId: string, trigger: Trigger, now: number): Outcome<HarnessCatalogEntry> {
     return checkStart({
       personaId: trigger.personaId,
-      pins: this.listPins(),
       union: this.#readPersonaSecretKeys({ tenantId, personaId: trigger.personaId }),
       model: trigger.model ?? null,
       operation: "triggers.fire",
@@ -876,9 +871,6 @@ export class Tenant extends TenantArbiters {
     }),
     deleteSecretSet: ({ secretSetId }) => ({ deleted: this.deleteSecretSet(secretSetId) }),
     applyConfig: async ({ tenantId, writes, now }) => ({ applied: await this.applyConfig(tenantId, writes, now) }),
-    listPins: (input) => this.pagePins(input),
-    pin: ({ pin, now }) => ({ pin: this.pin(pin, now) }),
-    unpin: ({ harness }) => ({ unpinned: this.unpin(harness) }),
     listConnectors: (input) => this.pageConnectors(input),
     getConnector: ({ tenantId, connectorId, now }) => ({ connector: this.getConnector(tenantId, connectorId, now) }),
     createConnector: ({ tenantId, auth, name, url, now }) => ({
@@ -2108,12 +2100,6 @@ export class Tenant extends TenantArbiters {
       case "DeletePersona":
         this.deletePersonaRow(tenantId, write.personaId);
         return null;
-      case "Pin":
-        this.pin(write.pin, now);
-        return null;
-      case "Unpin":
-        this.unpin(write.harness);
-        return null;
       case "CreateTrigger":
         return this.writeConfigTrigger(tenantId, null, write.trigger, write.principalId, now);
       case "UpdateTrigger":
@@ -2304,69 +2290,5 @@ export class Tenant extends TenantArbiters {
       await this.armAlarm();
     }
     return { kind: "Applied", projectedTriggers, droppedRoutes };
-  }
-
-  protected listPins(): HarnessPin[] {
-    const { harnessPins } = tenantSchema;
-    return this.tenantDb
-      .select()
-      .from(harnessPins)
-      .orderBy(harnessPins.harness)
-      .all()
-      .map((row) => HarnessPinSchema.parse(row));
-  }
-
-  private pagePins({
-    search,
-    order = "HarnessAscending",
-    limit = PAGE_LIMIT,
-    after,
-    harness,
-  }: TenantInput<"listPins">): TenantResult<"listPins"> {
-    const { harnessPins } = tenantSchema;
-    const page = keyset(order, harnessPins.harness, harnessPins.harness, after);
-    const rows = this.tenantDb
-      .select()
-      .from(harnessPins)
-      .where(
-        and(
-          searched(search, harnessPins.harness, harnessPins.harnessVersion),
-          harness === undefined ? undefined : eq(harnessPins.harness, harness),
-          page.where,
-        ),
-      )
-      .orderBy(...page.orderBy)
-      .limit(limit + 1)
-      .all();
-    const { items, nextCursor } = pageOf(
-      rows,
-      limit,
-      order,
-      (row) => ({ id: row.harness, key: row.harness }),
-      (row) => HarnessPinSchema.parse(row),
-    );
-    return { pins: items, nextCursor };
-  }
-
-  protected pin(pin: HarnessPinWrite, now: number): HarnessPin {
-    const { harnessPins } = tenantSchema;
-    const { harness, harnessVersion } = pin;
-    this.tenantDb
-      .insert(harnessPins)
-      .values({ harness, harnessVersion, updatedAt: now })
-      .onConflictDoUpdate({ target: harnessPins.harness, set: { harnessVersion, updatedAt: now } })
-      .run();
-    return { ...pin, updatedAt: now };
-  }
-
-  protected unpin(harness: string): boolean {
-    const { harnessPins } = tenantSchema;
-    return (
-      this.tenantDb
-        .delete(harnessPins)
-        .where(eq(harnessPins.harness, harness))
-        .returning({ harness: harnessPins.harness })
-        .all().length > 0
-    );
   }
 }

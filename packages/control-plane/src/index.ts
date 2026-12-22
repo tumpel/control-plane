@@ -28,17 +28,12 @@ import {
   DevicePageSchema,
   DeviceTokenRequestSchema,
   DeviceTokenSchema,
-  EffectiveHarnessVersionPageSchema,
   EnrolledHostSchema,
   EnrolmentTokenListQuerySchema,
   EnrolmentTokenMintSchema,
   EnrolmentTokenPageSchema,
   HarnessCatalogPageSchema,
   HarnessListQuerySchema,
-  HarnessPathSchema,
-  HarnessPinCreateSchema,
-  HarnessPinListQuerySchema,
-  HarnessPinSchema,
   HealthSchema,
   HostEnrolSchema,
   HostLabelsPatchSchema,
@@ -125,7 +120,7 @@ import type { EventChannel } from "./event-channel.ts";
 import { handleEvents } from "./events.ts";
 import { WEBHOOK_PATH as GITHUB_WEBHOOK_PATH, REPOSITORY_TOKEN } from "./github.ts";
 import { handleGitHubConnection, handleGitHubPage, handleGitHubWebhook } from "./github-handlers.ts";
-import { effectiveVersions, HARNESS_CATALOG } from "./harness-catalog";
+import { HARNESS_CATALOG } from "./harness-catalog";
 import type { HostChannel } from "./host-channel";
 import {
   enrolHost,
@@ -277,7 +272,7 @@ import { handleTriggers } from "./triggers.ts";
 import { TURN_TOKEN_SIGNING_PURPOSE } from "./turn-token.ts";
 import type { WebhookSender } from "./webhook-sender.ts";
 import { handleWebhooks } from "./webhooks.ts";
-import { noRelease, personaFiles, pinRefusal, repositoryTokenUser } from "./write-checks.ts";
+import { noRelease, personaFiles, repositoryTokenUser } from "./write-checks.ts";
 
 export { EventChannel } from "./event-channel.ts";
 export { HostChannel } from "./host-channel";
@@ -874,7 +869,6 @@ const personaWrite = async (
     {
       harness: body.harness,
       files: body.files ?? [],
-      pins: (await tenantApi(env.TENANT, caller.tenantId).call("listPins", {})).pins,
     },
     operation,
   );
@@ -1381,40 +1375,6 @@ const handleHarnessCatalog = async (request: Request, url: URL, env: Env): Promi
   return json(HarnessCatalogPageSchema.parse(listedPage(entries, query.value, "HarnessAscending", harnessPosition)));
 };
 
-const handlePinsList = async (request: Request, url: URL, env: Env): Promise<Response> => {
-  const caller = await deviceCaller(request, env);
-  if (caller instanceof Response) return caller;
-  const query = listQuery(url, pagedQuery(HarnessPinListQuerySchema, "HarnessAscending"), "harnessCatalog.listPins", {
-    flags: ["pinned"],
-  });
-  if (!query.ok) return query.response;
-  const { search, harness, pinned } = query.value;
-  const pins = (await tenantApi(env.TENANT, caller.tenantId).call("listPins", {})).pins;
-  const versions = effectiveVersions(pins).filter(
-    (version) =>
-      (harness === undefined || version.harness === harness) &&
-      (pinned === undefined || version.pinned === pinned) &&
-      textMatches(search, version.harness, version.harnessVersion),
-  );
-  return json(
-    EffectiveHarnessVersionPageSchema.parse(listedPage(versions, query.value, "HarnessAscending", harnessPosition)),
-  );
-};
-
-const handlePin = async (request: Request, _url: URL, env: Env): Promise<Response> => {
-  const caller = await deviceCaller(request, env);
-  if (caller instanceof Response) return caller;
-  const body = await parseBody(request, HarnessPinCreateSchema, "harnessCatalog.pin");
-  if (!body.ok) return body.response;
-  const refused = await pinRefusal(env, caller.tenantId, body.value);
-  if (refused !== null) return refused;
-  const { pin: pinned } = await tenantApi(env.TENANT, caller.tenantId).call("pin", {
-    pin: body.value,
-    now: Date.now(),
-  });
-  return json(HarnessPinSchema.parse(pinned));
-};
-
 const handleLimitsRead = async (request: Request, _url: URL, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
@@ -1526,27 +1486,6 @@ const handleLimitsSet = async (request: Request, _url: URL, env: Env): Promise<R
     now,
   });
   return json(TenantLimitsSchema.parse(limits));
-};
-
-const PIN_PATH = /^\/v1\/harnesses\/pins\/([^/]+)$/;
-
-const handleUnpin = async (request: Request, url: URL, env: Env): Promise<Response | null> => {
-  const matched = PIN_PATH.exec(url.pathname)?.[1];
-  if (matched === undefined || request.method !== "DELETE") return null;
-  const caller = await deviceCaller(request, env);
-  if (caller instanceof Response) return caller;
-  const raw = decodeURIComponent(matched);
-  const path = HarnessPathSchema.safeParse({ harness: raw });
-  const unpinned =
-    path.success &&
-    (await tenantApi(env.TENANT, caller.tenantId).call("unpin", { harness: path.data.harness })).unpinned;
-  if (unpinned) return noContent();
-  return problem(404, {
-    code: "NotFound",
-    title: "No such pin",
-    detail: `your tenant has no pin for harness ${raw}`,
-    fix: "List your harness pins and name one of them",
-  });
 };
 
 const DEVICES_PATH = "/v1/devices/";
@@ -2354,8 +2293,6 @@ const ROUTES: Record<string, Route> = {
   "GET /v1/secret-sets": handleSecretSetsList,
   "POST /v1/secret-sets": handleSecretSetCreate,
   "GET /v1/harnesses": handleHarnessCatalog,
-  "GET /v1/harnesses/pins": handlePinsList,
-  "PUT /v1/harnesses/pins": handlePin,
   "GET /v1/limits": handleLimitsRead,
   "PUT /v1/limits": handleLimitsSet,
   "GET /v1/session-lifecycle": handleSessionLifecycleRead,
@@ -2414,8 +2351,7 @@ const routeRequest = async (request: Request, url: URL, env: Env): Promise<Respo
     (await handlePersona(request, url, env)) ??
     (await handleSecretSetPatch(request, url, env)) ??
     (await handleSecretSet(request, url, env)) ??
-    (await handleSecretMember(request, url, env)) ??
-    (await handleUnpin(request, url, env));
+    (await handleSecretMember(request, url, env));
   if (resource) return resource;
   const sessions =
     (await handleSessions(request, url, env, deviceCaller, !connectorTokens.has(request))) ??

@@ -19,7 +19,7 @@ import { readBranchConfig } from "./branch-config.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { CONTENTS_READ, githubRepository } from "./github.ts";
-import { HARNESS_CATALOG, pinnedEntry } from "./harness-catalog.ts";
+import { HARNESS_CATALOG } from "./harness-catalog.ts";
 import type { HostRecord, Outcome } from "./hosts.ts";
 import { newId, prebuildConfigurationIdOf } from "./id.ts";
 import { type PrebuildBase, readPrebuildBase } from "./prebuild-base.ts";
@@ -715,8 +715,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
   ): Promise<void> {
     const id = row.prebuildConfigurationId;
     const refuse = (code: ProblemCode, detail: string): void => this.refuseKeyRead(id, startedBy, code, detail);
-    const [first] = HARNESS_CATALOG;
-    const entry = first === undefined ? undefined : pinnedEntry(this.listPins(), first.harness);
+    const [entry] = HARNESS_CATALOG;
     if (entry === undefined)
       return refuse("HarnessNotInCatalog", "the harness catalog lists no harness to boot a setup box with");
     const hosts = await this.layerHosts(tenantId);

@@ -10,7 +10,7 @@ import { eq } from "drizzle-orm";
 import { SETUP_CREDENTIALS } from "./claude-setup";
 import { tenants } from "./db/central-schema.ts";
 import { centralDb } from "./db/client.ts";
-import { pinnedEntry } from "./harness-catalog";
+import { defaultEntry } from "./harness-catalog";
 import { listHostRecords } from "./hosts";
 import { json, parseBody, problem } from "./http";
 import type { Caller } from "./identity";
@@ -60,13 +60,13 @@ const start = async (request: Request, url: URL, env: Env, caller: Caller): Prom
   const tenant = tenantApi(env.TENANT, caller.tenantId);
   const harness = body.value.harness ?? "ClaudeCode";
   const { name, provider } = SETUP_CREDENTIALS[harness];
-  const entry = pinnedEntry((await tenant.call("listPins", {})).pins, harness);
+  const entry = defaultEntry(harness);
   if (entry === undefined) {
     return problem(422, {
       code: "HarnessNotInCatalog",
       title: `${name} not in the catalog`,
-      detail: `the catalog holds no ${name} version your tenant can run`,
-      fix: `Pin a ${harness} version the harness catalog lists, then ${START_AGAIN}`,
+      detail: `the catalog holds no ${name}`,
+      fix: `Name a harness the harness catalog lists, then ${START_AGAIN}`,
     });
   }
   const now = Date.now();
