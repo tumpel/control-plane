@@ -39,7 +39,12 @@ import {
   type TurnRow,
   type TurnSettled,
 } from "./tenant-sessions.ts";
-import { capacityFailure, nonTransientPauseMessage, REPEATED_NON_TRANSIENT_FAILURE_LIMIT } from "./turn-failures.ts";
+import {
+  capacityFailure,
+  DELIVERY_CANCELLED,
+  nonTransientPauseMessage,
+  REPEATED_NON_TRANSIENT_FAILURE_LIMIT,
+} from "./turn-failures.ts";
 import { wakingSessions } from "./wake-records.ts";
 
 export type Subscription = z.infer<typeof SubscriptionSchema>;
@@ -660,13 +665,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     for (const { turnId, phase } of this.deliveriesOf(row)) {
       if (phase !== "Waiting") continue;
       this.records.updateTurn(turnId, { details: { subscription: undefined } });
-      this.cancelWaiting(
-        row.sessionId,
-        turnId,
-        "Cancelled",
-        "the subscription that queued this turn was paused, completed, ended or deleted, so the turn never ran",
-        now,
-      );
+      this.cancelWaiting(row.sessionId, turnId, "Cancelled", DELIVERY_CANCELLED, now);
     }
   }
 
