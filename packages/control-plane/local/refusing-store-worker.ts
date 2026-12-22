@@ -112,8 +112,15 @@ export class RecoveredTenant extends LiveTenant {
     return this.stored;
   }
 
-  finishExport(): Promise<never> {
+  finishExport(): void {
     this.letExport();
+  }
+
+  stopped(): Promise<never> {
     return Promise.race<never>([]);
+  }
+
+  seedRefusal(): Promise<string> {
+    return this.recoveryRehearsalSeed(1).then(() => "none", String);
   }
 }

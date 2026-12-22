@@ -12,12 +12,13 @@ type Recovered = {
   become(oldest: Migration[], rows: string, newest: Migration[]): Promise<void>;
   restart(): Promise<void>;
   firstPart(): Promise<string>;
-  finishExport(): Promise<never>;
+  finishExport(): Promise<void>;
+  stopped(): Promise<never>;
+  seedRefusal(): Promise<string>;
   recoveryStart(at: string, fault: "None"): Promise<StartOutcome>;
   recoveryStatus(): Promise<{ held: boolean; runs: RunPhase[] }>;
   recoveryRead(at: string, runId: string, part: string): Promise<ReadOutcome>;
   recoveryRollForward(runId: string): Promise<StartedRun>;
-  recoveryRehearsalSeed(rows: number): Promise<Record<string, number>>;
 };
 type Env = { TENANT: { getByName(name: string): Recovered }; STORE: R2Bucket };
 
@@ -118,8 +119,11 @@ for (const [point, release] of Object.entries({
 }))
   test(`a run to a point ${point} exports every row of every table as it was, and brings the tenant back unchanged`, async () => {
     const { rows, started } = await heldAtStart(point, release);
-    await assert.rejects(env.TENANT.getByName(started.restoreBookmark).recoveryRehearsalSeed(1));
-    await assert.rejects(env.TENANT.getByName(started.restoreBookmark).finishExport());
+    const held = env.TENANT.getByName(started.restoreBookmark);
+    assert.match(await held.seedRefusal(), /is held at the recovery restore point/);
+    const stopped = assert.rejects(held.stopped());
+    await held.finishExport();
+    await stopped;
 
     const present = env.TENANT.getByName(await nextSession());
     const run = (await present.recoveryStatus()).runs.at(-1);
@@ -139,7 +143,9 @@ test("a run aborted after its first part brings the tenant back, says it is inco
   const { started } = await heldAtStart("cut off", migrations);
   const held = env.TENANT.getByName(started.restoreBookmark);
   const part = await held.firstPart();
+  const stopped = assert.rejects(held.stopped());
   await held.recoveryRollForward(started.runId);
+  await stopped;
 
   const present = env.TENANT.getByName(await nextSession());
   const status = await present.recoveryStatus();
