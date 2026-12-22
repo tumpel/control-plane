@@ -257,7 +257,7 @@ export abstract class TenantRecallWebhooks extends TenantConnectorWebhooks {
       const targets = pending();
       const hosts = targets.length === 0 ? [] : await this.hostRecords(tenantId);
       const prompt = recallPrompt(event);
-      for (const { sessionId, principalId } of targets) {
+      for (const { sessionId } of targets) {
         const now = Date.now();
         const record = (refusal?: Record<string, unknown>): boolean => {
           const details = this.records.session(sessionId)?.details;
@@ -267,15 +267,7 @@ export abstract class TenantRecallWebhooks extends TenantConnectorWebhooks {
           return true;
         };
         const claim: Claim = () => (record() ? null : { kind: "NotFound" });
-        const sent = await this.sendTurn(
-          tenantId,
-          sessionId,
-          { prompt },
-          { kind: "Person", principalId },
-          hosts,
-          now,
-          claim,
-        );
+        const sent = await this.sendTurn(tenantId, sessionId, { prompt }, { kind: "ControlPlane" }, hosts, now, claim);
         if (sent.kind === "Sent") continue;
         const session = await this.readSession(tenantId, sessionId);
         if (session === null) continue;

@@ -648,9 +648,9 @@ export abstract class TenantSubscriptions extends TenantSessions {
         return null;
     }
     const session = this.records.presentSession(row.sessionId);
-    const turn = this.newTurn(session, session.hostId, session.boxId, { prompt: row.prompt }, now);
-    this.records.updateTurn(turn.turn_id, {
-      details: { subscription: { subscriptionId, composed: false, lastEventId: 0 } },
+    const turn = this.newTurn(session, session.hostId, session.boxId, { prompt: row.prompt }, now, {
+      kind: "Subscription",
+      subscriptionId,
     });
     this.due?.add(row.sessionId);
     return turn.turn_id;
