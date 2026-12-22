@@ -268,6 +268,7 @@ export const crewMembers = sqliteTable(
     model: text("model").notNull(),
     description: text("description").notNull(),
     position: integer("position").notNull(),
+    modelNamed: integer("model_named").notNull().default(sql`1`),
   },
   (table) => [
     primaryKey({ columns: [table.crewId, table.personaId, table.model] }),
@@ -748,6 +749,18 @@ export const pushSubscriptions = sqliteTable(
   ],
 );
 
+export const queuedStartDeliveries = sqliteTable(
+  "queued_start_deliveries",
+  {
+    sessionId: text("session_id")
+      .primaryKey()
+      .references((): AnySQLiteColumn => queuedStarts.sessionId, { onDelete: "cascade" }),
+    triggerId: text("trigger_id").notNull(),
+    deliveryId: text("delivery_id").notNull(),
+  },
+  (table) => [unique().on(table.triggerId, table.deliveryId)],
+);
+
 export const queuedStartSends = sqliteTable(
   "queued_start_sends",
   {
@@ -1165,6 +1178,7 @@ export const sessions = sqliteTable(
     boxMemoryMib: integer("box_memory_mib").notNull().default(sql`4096`),
     boxDiskMib: integer("box_disk_mib").notNull().default(sql`32768`),
     name: text("name"),
+    modelSource: text("model_source").notNull().default(sql`'Call'`),
   },
   (table) => [
     index("sessions_updated").on(table.updatedAt, table.sessionId),
@@ -1617,6 +1631,7 @@ export const triggers = sqliteTable(
     principalId: text("principal_id").notNull(),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
+    modelNamed: integer("model_named").notNull().default(sql`1`),
   },
   (table) => [unique().on(table.name)],
 );
@@ -1692,6 +1707,7 @@ export const turnModels = sqliteTable("turn_models", {
     .primaryKey()
     .references((): AnySQLiteColumn => turns.turnId, { onDelete: "cascade" }),
   model: text("model").notNull(),
+  modelSource: text("model_source").notNull().default(sql`'Call'`),
 });
 
 export const turnResends = sqliteTable(

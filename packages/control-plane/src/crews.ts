@@ -33,7 +33,9 @@ const repeatedMember = ({ members }: CrewBody): string => {
   );
   if (repeated === undefined)
     throw new Error("crew members were refused as repeated, and no persona and model pair repeats");
-  return `persona ${repeated.personaId} on model ${repeated.model}`;
+  return repeated.model === undefined
+    ? `persona ${repeated.personaId} without a model`
+    : `persona ${repeated.personaId} on model ${repeated.model}`;
 };
 
 const answer = (

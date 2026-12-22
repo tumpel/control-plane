@@ -116,12 +116,12 @@ const targetEnded = (sessionId: string, state: "Archived" | "Failed"): Response 
     fix: "Choose another session, or start a new one",
   });
 
-const sessionMismatch = (sessionId: string, session: { personaId: string; model: string }): Response =>
+const sessionMismatch = (sessionId: string, session: { personaId: string; model?: string | undefined }): Response =>
   problem(400, {
     code: "InvalidRequest",
     title: "Trigger differs from its session",
-    detail: `session ${sessionId} runs persona ${session.personaId} with model ${session.model}, and a trigger targeting it must name the same`,
-    fix: `Set personaId to ${session.personaId} and model to ${session.model}`,
+    detail: `session ${sessionId} runs persona ${session.personaId}${session.model === undefined ? "" : ` with model ${session.model}`}, and a trigger targeting it must match`,
+    fix: `Set personaId to ${session.personaId}${session.model === undefined ? "" : ` and model to ${session.model}, or leave out model`}`,
   });
 
 const connectorNotAttached = (sessionId: string): Response =>

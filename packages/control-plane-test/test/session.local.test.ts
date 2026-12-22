@@ -6,6 +6,7 @@ import { apiUrl, done, must } from "@tumpel/control-plane-seed/client";
 import { startRun } from "@tumpel/control-plane-seed/run";
 import { profile, seed } from "@tumpel/control-plane-seed/seed";
 import type { components, paths } from "@tumpel/openapi/paths";
+import { GuestProtocol } from "@tumpel/schemas";
 import createClient from "openapi-fetch";
 import { type ControlMessage, enrolTestHost } from "./test-host.ts";
 
@@ -18,11 +19,11 @@ const channel = host.dial();
 after(() => channel.close());
 await channel.welcome;
 
-const storeSnapshot = async () => {
-  const snapshot = await channel.next("SnapshotRequest");
+const storeSnapshot = async (on = channel) => {
+  const snapshot = await on.next("SnapshotRequest");
   const bytes = Buffer.from("ct snapshot");
   assert.equal((await fetch(snapshot.uploadUrl, { method: "PUT", body: bytes })).status, 200);
-  await channel.send({
+  await on.send({
     type: "SnapshotDone",
     snapshotId: snapshot.snapshotId,
     sizeBytes: bytes.byteLength,
@@ -32,19 +33,19 @@ const storeSnapshot = async () => {
 
 type TurnOffer = Extract<ControlMessage, { type: "TurnOffer" }>;
 
-const claimTurn = async (): Promise<TurnOffer> => {
-  const offer = await channel.next("TurnOffer");
-  await channel.send({ type: "TurnClaim", turnId: offer.turnId, boxId: offer.boxId });
-  await channel.next("TurnClaimed");
+const claimTurn = async (on = channel): Promise<TurnOffer> => {
+  const offer = await on.next("TurnOffer");
+  await on.send({ type: "TurnClaim", turnId: offer.turnId, boxId: offer.boxId });
+  await on.next("TurnClaimed");
   return offer;
 };
 
-const completeTurn = async (offer: TurnOffer): Promise<void> => {
+const completeTurn = async (offer: TurnOffer, on = channel): Promise<void> => {
   const lines = [
     JSON.stringify({ type: "result", subtype: "success", is_error: false, stop_reason: "end_turn", result: "Done" }),
   ];
-  await channel.send({ type: "TurnLines", turnId: offer.turnId, firstLineSeq: offer.lastLineSeq + 1, lines });
-  await channel.send({
+  await on.send({ type: "TurnLines", turnId: offer.turnId, firstLineSeq: offer.lastLineSeq + 1, lines });
+  await on.send({
     type: "TurnComplete",
     turnId: offer.turnId,
     lastLineSeq: offer.lastLineSeq + lines.length,
@@ -52,9 +53,15 @@ const completeTurn = async (offer: TurnOffer): Promise<void> => {
   });
 };
 
-const finishTurn = async (offer: TurnOffer): Promise<void> => {
-  await completeTurn(offer);
-  await storeSnapshot();
+const finishTurn = async (offer: TurnOffer, on = channel): Promise<void> => {
+  await completeTurn(offer, on);
+  await storeSnapshot(on);
+};
+
+const runTurn = async (on = channel): Promise<TurnOffer> => {
+  const offer = await claimTurn(on);
+  await finishTurn(offer, on);
+  return offer;
 };
 
 test("a session runs its turn on the test host, snapshots its box and ends archived", async () => {
@@ -225,11 +232,6 @@ test("turns that wait behind another each run on the model they were sent with",
     );
   }
 
-  const runTurn = async () => {
-    const offer = await claimTurn();
-    await finishTurn(offer);
-    return offer;
-  };
   const first = await runTurn();
   const second = await runTurn();
   const fourth = await runTurn();
@@ -242,6 +244,78 @@ test("turns that wait behind another each run on the model they were sent with",
   must(await run.api.POST("/v1/sessions/{sessionId}/archive", session), "POST /v1/sessions/{sessionId}/archive");
   await channel.next("BoxDiscard");
   await channel.send({ type: "BoxGone", sessionId, boxId: fourth.boxId });
+});
+
+test("a turn sent without a model runs the persona's model until a send names one", async () => {
+  const { personaId = "", name = "" } = personas.agent ?? {};
+  must(
+    await run.api.PUT("/v1/personas/{personaId}", {
+      params: { path: { personaId } },
+      body: {
+        name,
+        connectorIds: [],
+        files: [
+          {
+            source: "Inline",
+            path: ".claude/settings.json",
+            mediaType: "application/json",
+            content: Buffer.from(JSON.stringify({ model: "sonnet" })).toString("base64"),
+          },
+        ],
+      },
+    }),
+    "PUT /v1/personas/{personaId}",
+  );
+  const started = must(
+    await run.api.POST("/v1/sessions", {
+      body: { personaId, repository: "ct-owner/sandbox", prompt: "First", tags: [run.prefix.slice(0, -1)] },
+    }),
+    "POST /v1/sessions",
+  ).session;
+  run.ledger.record("Session", started.sessionId);
+  const session = { params: { path: { sessionId: started.sessionId } } };
+  must(
+    await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt: "Second" } }),
+    "POST /v1/sessions/{sessionId}/turns",
+  );
+  must(
+    await run.api.PUT("/v1/personas/{personaId}", {
+      params: { path: { personaId } },
+      body: {
+        name,
+        connectorIds: [],
+        files: [
+          {
+            source: "Inline",
+            path: ".claude/settings.json",
+            mediaType: "application/json",
+            content: Buffer.from(JSON.stringify({ model: "opus" })).toString("base64"),
+          },
+        ],
+      },
+    }),
+    "PUT /v1/personas/{personaId}",
+  );
+  const first = await runTurn();
+  const second = await runTurn();
+  must(
+    await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt: "Third", model: "haiku" } }),
+    "POST /v1/sessions/{sessionId}/turns",
+  );
+  const third = await runTurn();
+  must(
+    await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt: "Fourth" } }),
+    "POST /v1/sessions/{sessionId}/turns",
+  );
+  const fourth = await runTurn();
+  assert.deepEqual(
+    [started.model, first.model, second.model, third.model, fourth.model],
+    ["sonnet", "sonnet", "opus", "haiku", "haiku"],
+  );
+
+  must(await run.api.POST("/v1/sessions/{sessionId}/archive", session), "POST /v1/sessions/{sessionId}/archive");
+  await channel.next("BoxDiscard");
+  await channel.send({ type: "BoxGone", sessionId: started.sessionId, boxId: fourth.boxId });
 });
 
 test("a turn edits sessions in bulk and reads one outcome per distinct session in request order", async () => {
@@ -318,6 +392,98 @@ test("a turn edits sessions in bulk and reads one outcome per distinct session i
   );
   await channel.next("BoxDiscard");
   await channel.send({ type: "BoxGone", sessionId: running.sessionId, boxId: running.boxId });
+});
+
+test("a start and a warm session that nobody names a model for both wait for a newer host and run there", async () => {
+  const { personaId = "", name = "" } = personas.agent ?? {};
+  must(
+    await run.api.PUT("/v1/personas/{personaId}", {
+      params: { path: { personaId } },
+      body: {
+        name,
+        connectorIds: [],
+        files: [
+          {
+            source: "Inline",
+            path: ".claude/settings.json",
+            mediaType: "application/json",
+            content: Buffer.from(JSON.stringify({ model: "sonnet" })).toString("base64"),
+          },
+        ],
+      },
+    }),
+    "PUT /v1/personas/{personaId}",
+  );
+  const warm = must(
+    await run.api.POST("/v1/sessions", {
+      body: { personaId, repository: "ct-owner/sandbox", prompt: "First", tags: [run.prefix.slice(0, -1)] },
+    }),
+    "POST /v1/sessions",
+  ).session;
+  run.ledger.record("Session", warm.sessionId);
+  const before = await runTurn();
+  assert.equal(before.model, "sonnet");
+  must(
+    await run.api.PUT("/v1/personas/{personaId}", {
+      params: { path: { personaId } },
+      body: { name, connectorIds: [], files: [] },
+    }),
+    "PUT /v1/personas/{personaId}",
+  );
+  must(
+    await run.api.POST("/v1/sessions/{sessionId}/turns", {
+      params: { path: { sessionId: warm.sessionId } },
+      body: { prompt: "Second" },
+    }),
+    "POST /v1/sessions/{sessionId}/turns",
+  );
+  const queued = must(
+    await run.api.POST("/v1/sessions", {
+      body: { personaId, repository: "ct-owner/sandbox", prompt: "Only", tags: [run.prefix.slice(0, -1)] },
+    }),
+    "POST /v1/sessions",
+  ).session;
+  run.ledger.record("Session", queued.sessionId);
+  assert.deepEqual({ state: queued.state, model: queued.model }, { state: "Queued", model: undefined });
+
+  const newer = await enrolTestHost(run, "Open", "newer-host");
+  const newest = newer.dial(undefined, {
+    guestProtocolOldest: GuestProtocol.Oldest,
+    guestProtocolVersion: GuestProtocol.Version,
+  });
+  after(() => newest.close());
+  const suspend = await channel.next("BoxSuspend");
+  assert.deepEqual(
+    { sessionId: suspend.sessionId, boxId: suspend.boxId },
+    { sessionId: warm.sessionId, boxId: before.boxId },
+  );
+  await channel.send({ type: "BoxSuspended", sessionId: suspend.sessionId, boxId: suspend.boxId, diskBytes: 1024 });
+  const offers = [await runTurn(newest), await runTurn(newest)];
+  assert.deepEqual(
+    new Map(offers.map((offer) => [offer.sessionId, "model" in offer])),
+    new Map([
+      [queued.sessionId, false],
+      [warm.sessionId, false],
+    ]),
+  );
+  const discard = await channel.next("BoxDiscard");
+  assert.deepEqual(
+    { sessionId: discard.sessionId, boxId: discard.boxId },
+    { sessionId: warm.sessionId, boxId: before.boxId },
+  );
+
+  for (const { sessionId, boxId } of offers) {
+    must(
+      await run.api.POST("/v1/sessions/{sessionId}/archive", { params: { path: { sessionId } } }),
+      "POST /v1/sessions/{sessionId}/archive",
+    );
+    await newest.next("BoxDiscard");
+    await newest.send({ type: "BoxGone", sessionId, boxId });
+  }
+  must(
+    await run.api.POST("/v1/hosts/{hostId}/revoke", { params: { path: { hostId: newer.hostId } } }),
+    "POST /v1/hosts/{hostId}/revoke",
+  );
 });
 
 test("a host short of memory frees the next idle box when the oldest one cannot store its snapshot", async () => {

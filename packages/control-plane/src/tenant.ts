@@ -318,7 +318,7 @@ export class Tenant extends TenantArbiters {
       personaId: trigger.personaId,
       pins: this.listPins(),
       union: this.#readPersonaSecretKeys({ tenantId, personaId: trigger.personaId }),
-      model: trigger.model,
+      model: trigger.model ?? null,
       operation: "triggers.fire",
       now,
     });
@@ -530,7 +530,8 @@ export class Tenant extends TenantArbiters {
           .orderBy(sessionTags.tag)
           .all()
           .map(({ tag }) => tag);
-        const { persona_id: personaId, model } = session;
+        const { persona_id: personaId } = session;
+        const model = this.calledModel(session.session_id);
         const refusal = startRefusal(code, detail);
         this.recordRefused(
           { event: "StartRefused", operation: "Send", refusal, personaId, model, caller, crewTags },
@@ -555,7 +556,8 @@ export class Tenant extends TenantArbiters {
       take?.();
       return { kind: "NotFound" };
     }
-    const { personaId, model, tags: crewTags } = session;
+    const { personaId, tags: crewTags } = session;
+    const model = this.calledModel(sessionId);
     this.recordRefused(
       { event: "StartRefused", operation: "Send", refusal, personaId, model, caller, crewTags },
       null,

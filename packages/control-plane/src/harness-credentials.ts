@@ -22,10 +22,10 @@ export type ModelRefusal = z.infer<typeof ModelUnsupportedCredentialRefusalSchem
 export const harnessCredentialOf = <T extends Member>(
   entry: Catalog,
   members: readonly T[],
-  model: string,
+  model: string | null,
   now: number,
 ): { kind: "Matched"; credential: Catalog["credentials"][number]; member: T } | CredentialRefusal | undefined => {
-  const provider = entry.credentialChoice === "ModelProvider" ? modelProvider(model) : null;
+  const provider = model !== null && entry.credentialChoice === "ModelProvider" ? modelProvider(model) : null;
   for (const credential of entry.credentials) {
     if (provider !== null && credential.provider !== provider) continue;
     const named = members.find(
@@ -50,11 +50,12 @@ export const harnessCredentialOf = <T extends Member>(
 };
 
 export const unsupportedModel = (
-  matched: { credential: Catalog["credentials"][number]; member: Member } | undefined,
+  matched: ReturnType<typeof harnessCredentialOf>,
   model: string,
 ): ModelRefusal | null => {
-  const support = matched?.credential.modelSupport;
-  if (matched === undefined || support?.kind !== "Listed" || support.models.includes(model)) return null;
+  if (matched?.kind !== "Matched") return null;
+  const support = matched.credential.modelSupport;
+  if (support.kind !== "Listed" || support.models.includes(model)) return null;
   return {
     kind: "ModelUnsupported",
     model,
@@ -67,7 +68,7 @@ export const unsupportedModel = (
 export const dispatchVariables = (
   entry: Catalog,
   members: readonly SecretMember[],
-  model: string,
+  model: string | null,
   now: number,
 ):
   | {

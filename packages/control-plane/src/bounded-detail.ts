@@ -12,9 +12,11 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 export const storedEvent = (payload: string): Record<string, unknown> => {
   const event: unknown = JSON.parse(payload);
   if (!isRecord(event)) throw new Error(`a stored event payload is not a JSON object: ${payload.slice(0, 200)}`);
-  const { detail, refusal } = event;
+  const { model, modelNamed, ...rest } = event;
+  const { detail, refusal } = rest;
   return {
-    ...event,
+    ...rest,
+    ...(model === undefined || modelNamed === false ? {} : { model }),
     ...(typeof detail === "string" ? { detail: boundedTo(TurnFailedEventSchema.shape.detail.maxLength, detail) } : {}),
     ...(isRecord(refusal) && typeof refusal.detail === "string"
       ? { refusal: { ...refusal, detail: boundedTo(TriggerStartRefusalSchema.shape.detail.maxLength, refusal.detail) } }

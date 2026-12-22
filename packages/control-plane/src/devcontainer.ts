@@ -104,7 +104,7 @@ const withoutTrailingCommas = (text: string): string =>
 
 type Parsed = { ok: true; value: unknown } | { ok: false; message: string };
 
-const parseJsonc = (text: string): Parsed => {
+export const parseJsonc = (text: string): Parsed => {
   try {
     return { ok: true, value: JSON.parse(withoutTrailingCommas(withoutComments(text))) };
   } catch (error) {
@@ -112,7 +112,7 @@ const parseJsonc = (text: string): Parsed => {
   }
 };
 
-const isObject = (value: unknown): value is Record<string, unknown> =>
+export const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
 const isStringMap = (value: unknown): value is Record<string, string> =>
