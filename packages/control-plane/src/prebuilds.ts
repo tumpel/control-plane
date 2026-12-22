@@ -13,9 +13,8 @@ import type { Outcome } from "./hosts";
 import { issues, json, parseBody, problem, queryOf, type Refused } from "./http";
 import type { Caller } from "./identity";
 import type { Env } from "./index";
-import { PREBUILD_ARCHITECTURE } from "./prebuild-rules.ts";
+import { readPrebuildBase } from "./prebuild-base.ts";
 import { installationToken, SHIPPED_TEMPLATES, targetBranch } from "./prebuild-templates.ts";
-import { baseToolchains, type ReleaseBaseImage, readRelease, releaseUnreadable } from "./releases";
 import { TEMPLATE_PATH } from "./template-pull-request.ts";
 import { PagedPrebuildListQuerySchema, type TenantResult, tenantApi } from "./tenant-api.ts";
 
@@ -47,29 +46,6 @@ const prebuildNotFound = (prebuildId: string): Refused =>
   });
 
 const notGitHub = (repository: string): Refused => refuse(422, notARepository(repository));
-
-export const amd64Base = async (env: Env, now: number): Promise<Outcome<ReleaseBaseImage>> => {
-  const release = await readRelease(env.RELEASES, now);
-  if (release.kind === "Unreadable") return refuse(422, releaseUnreadable(release.detail, "try again"));
-  if (release.kind === "Unpublished") {
-    return refuse(409, {
-      code: "NoRelease",
-      title: "No release published",
-      detail: "the release bucket of this stage holds no current.json, so no base image exists to build a prebuild on",
-      fix: "Ask the operator to publish a release with the release workflow, then try again",
-    });
-  }
-  const base = release.manifest.bases.find((each) => each.architecture === PREBUILD_ARCHITECTURE);
-  if (base === undefined) {
-    return refuse(422, {
-      code: "ImageNotReleased",
-      title: "No base image in the current release",
-      detail: `release ${release.manifest.releaseVersion} carries no base image for ${PREBUILD_ARCHITECTURE}, the architecture prebuilds build on`,
-      fix: `Ask the operator to publish a release with a ${PREBUILD_ARCHITECTURE} base image, then try again`,
-    });
-  }
-  return ok(base);
-};
 
 const templateIds = (): string =>
   [...new Set(SHIPPED_TEMPLATES.map((template) => template.prebuildTemplateId))].join(", ");
@@ -121,11 +97,18 @@ const readPreview = async (
   supplied: Supplied,
   now: number,
 ): Promise<Outcome<PrebuildPreview>> => {
-  const base = await amd64Base(env, now);
+  const base = await readPrebuildBase(env.RELEASES, now);
   if (!base.ok) return base;
-  const toolchains = await baseToolchains(env.RELEASES, base.value);
   const fetcher = (url: string, init: RequestInit) => fetch(url, init);
-  const config = await readBranchConfig(fetcher, env.GITHUB_API_ORIGIN, target, token, branch, supplied, toolchains);
+  const config = await readBranchConfig(
+    fetcher,
+    env.GITHUB_API_ORIGIN,
+    target,
+    token,
+    branch,
+    supplied,
+    base.value.toolchains,
+  );
   if (config.kind === "BranchNotFound") return branchNotFound(config.detail);
   if (config.kind === "Truncated") return treeTruncated(config.detail);
   if (config.kind === "Unreadable") return repositoryUnreadable(config.detail);
