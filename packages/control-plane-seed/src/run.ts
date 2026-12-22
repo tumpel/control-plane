@@ -4,15 +4,7 @@ import { type Api, done, must, signIn } from "./client.ts";
 
 export const RUN_PREFIX = "ct-";
 
-export type Kind =
-  | "Device"
-  | "SecretSet"
-  | "Persona"
-  | "EnrolmentToken"
-  | "Host"
-  | "Session"
-  | "WebhookEndpoint"
-  | "GitHubInstallation";
+export type Kind = "Device" | "SecretSet" | "Persona" | "Host" | "Session" | "WebhookEndpoint" | "GitHubInstallation";
 
 type Answer = Promise<{ error?: unknown; response: Response }>;
 
@@ -28,11 +20,6 @@ const REMOVE: Record<Kind, { asked: string; remove: (api: Api, id: string) => An
   Persona: {
     asked: "DELETE /v1/personas/{personaId}",
     remove: (api, personaId) => api.DELETE("/v1/personas/{personaId}", { params: { path: { personaId } } }),
-  },
-  EnrolmentToken: {
-    asked: "DELETE /v1/enrolment-tokens/{enrolmentTokenId}",
-    remove: (api, enrolmentTokenId) =>
-      api.DELETE("/v1/enrolment-tokens/{enrolmentTokenId}", { params: { path: { enrolmentTokenId } } }),
   },
   Host: {
     asked: "DELETE /v1/hosts/{hostId}",

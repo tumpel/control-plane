@@ -1,6 +1,6 @@
 import { generateKeyPairSync, sign } from "node:crypto";
-import { createServer, type IncomingHttpHeaders, request } from "node:http";
-import type { AddressInfo } from "node:net";
+import { createServer, type IncomingHttpHeaders, type IncomingMessage, request } from "node:http";
+import type { AddressInfo, Socket } from "node:net";
 import { newId } from "../src/id.ts";
 
 const AUDIENCE = "tumpel-local";
@@ -94,6 +94,41 @@ export const listenAccessEdge = async (upstream: Promise<URL>): Promise<AccessEd
         },
       );
       incoming.pipe(forwarded);
+    });
+  });
+  server.on("upgrade", (incoming: IncomingMessage, socket: Socket, head: Buffer) => {
+    const path = incoming.url ?? "";
+    const headers = edgeHeaders(incoming.headers);
+    if (!path.startsWith("/") || path.startsWith("//") || headers === null) {
+      socket.end("HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n");
+      return;
+    }
+    upstream.then((target) => {
+      const forwarded = request({
+        hostname: target.hostname,
+        port: target.port,
+        path,
+        method: incoming.method,
+        headers,
+      });
+      const statusHead = (status: number, message: string, raw: string[]): string => {
+        const lines: string[] = [];
+        for (let at = 0; at < raw.length; at += 2) lines.push(`${raw[at]}: ${raw[at + 1]}`);
+        return `HTTP/1.1 ${status} ${message}\r\n${lines.join("\r\n")}\r\n\r\n`;
+      };
+      forwarded.on("upgrade", (answer, upstreamSocket, upstreamHead) => {
+        socket.write(statusHead(101, "Switching Protocols", answer.rawHeaders));
+        socket.write(upstreamHead);
+        upstreamSocket.write(head);
+        upstreamSocket.pipe(socket).pipe(upstreamSocket);
+        socket.once("close", () => upstreamSocket.destroy());
+        upstreamSocket.once("close", () => socket.destroy());
+      });
+      forwarded.on("response", (answer) => {
+        socket.write(statusHead(answer.statusCode ?? 502, answer.statusMessage ?? "", answer.rawHeaders));
+        answer.pipe(socket);
+      });
+      forwarded.end();
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
