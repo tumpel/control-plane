@@ -1630,8 +1630,10 @@ const handleInstallScript = async (_request: Request, url: URL, env: Env): Promi
   const release = await readPublishedRelease(env.RELEASES);
   if (release.kind === "Unpublished") return noRelease();
   if (release.kind === "Unreadable") return unreadableRelease(release.detail);
-  const checksums = release.manifest.clis.map(({ architecture, sha256 }) => `${architecture} ${sha256}`).join("\n");
-  const script = installScript.replaceAll("@TUMPEL_ORIGIN@", url.origin).replaceAll("@TUMPEL_CLI_SHA256S@", checksums);
+  const clis = release.manifest.clis
+    .map(({ architecture, sha256, downloadUrl }) => `${architecture} ${sha256} ${downloadUrl}`)
+    .join("\n");
+  const script = installScript.replaceAll("@TUMPEL_ORIGIN@", url.origin).replaceAll("@TUMPEL_CLIS@", clis);
   return new Response(script, {
     headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
   });

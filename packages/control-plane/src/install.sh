@@ -12,14 +12,16 @@ main() {
 
   [ "$(uname -s)" = Linux ] || fail "tumpel runs on Linux, and this machine runs $(uname -s). Run this command on a Linux machine."
 
-  checksums="@TUMPEL_CLI_SHA256S@"
+  clis="@TUMPEL_CLIS@"
   case "$(uname -m)" in
     x86_64) architecture=Amd64 ;;
     aarch64) architecture=Arm64 ;;
     *) fail "tumpel has no build for $(uname -m) processors. Run this command on an x86_64 Linux machine." ;;
   esac
-  expected=$(printf '%s\n' "$checksums" | sed -n "s/^$architecture //p")
-  [ -n "$expected" ] || fail "the current release has no tumpel CLI for $(uname -m) machines. Run this command on an x86_64 Linux machine."
+  cli=$(printf '%s\n' "$clis" | sed -n "s/^$architecture //p")
+  [ -n "$cli" ] || fail "the current release has no tumpel CLI for $(uname -m) machines. Run this command on an x86_64 Linux machine."
+  expected=${cli%% *}
+  url=${cli#* }
 
   command -v curl >/dev/null 2>&1 || fail "curl is not installed. Install curl, then run this command again."
   command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is not installed. Install coreutils, then run this command again."
@@ -28,8 +30,8 @@ main() {
   download="$dir/.tumpel-download.$$"
   trap 'rm -f "$download"' EXIT
 
-  curl -fsSL "$origin/v1/releases/cli/$architecture" -o "$download" ||
-    fail "could not download the tumpel CLI from $origin. Check your network connection, then run this command again."
+  curl -fsSL "$url" -o "$download" ||
+    fail "could not download the tumpel CLI from $url. Check your network connection, then run this command again."
 
   actual=$(sha256sum "$download" | cut -d ' ' -f 1)
   [ "$actual" = "$expected" ] ||

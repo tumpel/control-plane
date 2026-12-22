@@ -169,22 +169,23 @@ test("a release keeps the rebuild an Owner asked for while it waits", async () =
   assert.deepEqual(running, [{ started_by: '{"kind":"Person","principalId":"principal"}' }]);
 });
 
-test("a host that asks right after a release is published gets that release and its supervisor", async () => {
+test("a release published right after another is the one its host, its supervisor download and its install script get", async () => {
   const release = localRelease();
   const [supervisor] = release.supervisors;
-  const publishSupervisor = (version: string) => {
-    const supervisors = [{ ...supervisor, downloadUrl: `https://releases.example/${version}` }];
-    const manifest = { ...release, releaseVersion: version, supervisors };
-    return env.RELEASES.put(CURRENT_RELEASE_KEY, new TextEncoder().encode(JSON.stringify(manifest)));
-  };
-  const ask = async (): Promise<unknown[]> => {
+  const [cli] = release.clis;
+  for (const [releaseVersion, supervisorUrl, cliUrl] of [
+    ["0.1.0", "https://releases.example/supervisor-1", "https://releases.example/cli-1"],
+    ["0.2.0", "https://releases.example/supervisor-2", "https://releases.example/cli-2"],
+  ]) {
+    const supervisors = [{ ...supervisor, downloadUrl: supervisorUrl }];
+    const clis = [{ ...cli, downloadUrl: cliUrl }];
+    const manifest = JSON.stringify({ ...release, releaseVersion, supervisors, clis });
+    await env.RELEASES.put(CURRENT_RELEASE_KEY, new TextEncoder().encode(manifest));
     const current = await worker.fetch("http://api.localhost/v1/releases/current");
-    const { releaseVersion } = (await current.json()) as { releaseVersion: string };
+    assert.equal(await current.text(), manifest);
     const download = await worker.fetch("http://api.localhost/v1/releases/supervisor/Amd64", { redirect: "manual" });
-    return [releaseVersion, download.headers.get("location")];
-  };
-  await publishSupervisor("0.1.0");
-  assert.deepEqual(await ask(), ["0.1.0", "https://releases.example/0.1.0"]);
-  await publishSupervisor("0.2.0");
-  assert.deepEqual(await ask(), ["0.2.0", "https://releases.example/0.2.0"]);
+    assert.equal(download.headers.get("location"), supervisorUrl);
+    const script = await worker.fetch("http://api.localhost/v1/releases/install.sh");
+    assert.ok((await script.text()).includes(`clis="Amd64 ${cli?.sha256} ${cliUrl}"`));
+  }
 });
