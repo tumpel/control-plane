@@ -58,7 +58,6 @@ import type { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import { boundedTo, turnFailureDetail } from "./bounded-detail.ts";
 import { HOLDS_CHANNEL_PROTOCOL, preparedOffer } from "./channel/control.ts";
-import { predatesAskedSnapshots } from "./channel/failure.ts";
 import type {
   BootImage,
   BoxHold,
@@ -725,17 +724,6 @@ type StaleHosts = ReadonlyMap<string, number>;
 const NONE_STALE: StaleHosts = new Map();
 type ColdSessionState = "Stopped" | "Suspended" | "Archived";
 
-type TurnEnding = [
-  tenantId: string,
-  turnId: string,
-  reason: TurnFailureReason,
-  detail: string,
-  failedAt: string,
-  sessionState?: "Idle" | "Failed" | "Stopping" | ColdSessionState,
-  resetsAt?: string,
-  advancesStreak?: boolean,
-  cancels?: boolean,
-];
 type Placed = Pick<SessionRow, "host_id" | "box_id">;
 const lastResult = (readResult: ReadHarnessResult, lines: readonly unknown[]): HarnessResult | null => {
   for (const line of lines.toReversed()) {
@@ -3136,7 +3124,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       present: 1,
       suspendedDiskMib: usage.suspendedDiskMib ?? 0,
     };
-    const { dropped, lost, waiting } = this.records.transaction(() => {
+    const { dropped: unheld, waiting } = this.records.transaction(() => {
       const before = this.hostHeadroom(hostId);
       const updated = durableDb(this.ctx.storage, tenantSchema)
         .update(hostReports)
@@ -3164,23 +3152,20 @@ export abstract class TenantSessions extends DurableObject<Env> {
         before?.channel_protocol === report.channelProtocol ? this.reportDiskFree(hostId, report.diskFree) : 0;
       if (before !== undefined && (updated !== undefined || diskWritten > 0)) this.headroomChanged(hostId, before);
       if (before !== undefined) this.recordHeldBoxes(hostId, [...heldSessionIds, ...beat.heldClaudeSetupIds]);
-      const judged = this.judgeHeldTurns(hostId, [...heldTurnIds, ...this.dispatchingOffers.keys()], heldSessionIds);
-      const boxless = this.welcomeBeat(hostId)
-        ? this.boxlessRunningTurns(judged.dropped, heldSessionIds)
-        : new Set<string>();
-      return {
-        dropped: judged.dropped.filter((turnId) => !boxless.has(turnId)),
-        lost: [...boxless],
-        waiting: judged.waiting,
-      };
+      return this.judgeHeldTurns(hostId, [...heldTurnIds, ...this.dispatchingOffers.keys()], heldSessionIds);
     });
     await this.wakeDiskShort(tenantId, waiting);
-    const orders = dropped.length + lost.length === 0 ? [] : await this.ordersOut(hostId);
+    const orders = unheld.length === 0 ? [] : await this.ordersOut(hostId);
     for (const order of orders) if (!heldSessionIds.includes(order.sessionId)) this.adopt(order);
-    const unasked = (turnIds: string[]): string[] =>
-      turnIds.filter((turnId) => !orders.some((order) => order.turnId === turnId));
-    await this.loseBoxes(tenantId, hostId, unasked(lost), report.now);
-    await this.dropTurns(tenantId, hostId, unasked(dropped), report.now);
+    const dropped = unheld.filter((turnId) => !orders.some((order) => order.turnId === turnId));
+    const boxless = this.welcomeBeat(hostId) ? this.boxlessRunningTurns(dropped, heldSessionIds) : new Set<string>();
+    await this.loseBoxes(tenantId, hostId, [...boxless], report.now);
+    await this.dropTurns(
+      tenantId,
+      hostId,
+      dropped.filter((turnId) => !boxless.has(turnId)),
+      report.now,
+    );
     await this.reconcileHeldSessions(tenantId, hostId, heldSessionIds, report.now);
     await this.relievePressure(tenantId, hostId, report.now);
     await this.offerHeld(tenantId, null);
@@ -3786,12 +3771,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async ordersOut(hostId: string): Promise<SnapshotRequest[]> {
     if (this.unheldRunningTurns(hostId, []).length === 0) return [];
-    const asked = await this.host(hostId)
-      .askedSnapshots()
-      .catch((error: unknown): SnapshotRequest[] => {
-        if (predatesAskedSnapshots(error)) return [];
-        throw error;
-      });
+    const asked = await this.host(hostId).askedSnapshots();
     return asked.filter(
       (request) => this.records.turn(request.turnId)?.hostId === hostId && this.askedByHostOnly(request),
     );
@@ -6566,7 +6546,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (turn.state === "Failed" && turn.reason === "RepositoryCloneFailed") return discard;
     if (!IN_FLIGHT.includes(turn.state)) return null;
     const detail = this.cloneFailureDetail(session, message.detail);
-    await this.failTurn(tenantId, turn.turn_id, "RepositoryCloneFailed", detail, message.failedAt, "Failed");
+    await this.endFailedTurn(tenantId, turn.turn_id, "RepositoryCloneFailed", detail, message.failedAt, "Failed");
     return discard;
   }
 
@@ -6612,7 +6592,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
       message.reason === "CredentialRefused"
         ? this.refusedSetDetail(session, turn.turn_id, hostId, message.detail)
         : message.detail;
-    await this.failTurn(tenantId, turn.turn_id, message.reason, detail, message.failedAt, "Idle", message.resetsAt);
+    await this.endFailedTurn(
+      tenantId,
+      turn.turn_id,
+      message.reason,
+      detail,
+      message.failedAt,
+      "Idle",
+      message.resetsAt,
+    );
     return null;
   }
 
@@ -6663,7 +6651,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return this.appendLines(tenantId, session, turn, message.firstLineSeq, message.lines, now);
     const held = await this.lastLineSeq(tenantId, session, turn);
     if (message.lastLineSeq !== held) {
-      return this.failTurn(
+      return this.endFailedTurn(
         tenantId,
         turn.turn_id,
         "TranscriptGap",
@@ -6673,7 +6661,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const incomplete = await this.incompleteResult(tenantId, session, turn);
     if (incomplete !== null) {
-      return this.failTurn(tenantId, turn.turn_id, "HarnessExitedWithoutResult", incomplete, iso(now));
+      return this.endFailedTurn(tenantId, turn.turn_id, "HarnessExitedWithoutResult", incomplete, iso(now));
     }
     if (this.snapshotAsked(turn.turn_id)) return;
 
@@ -6800,7 +6788,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const lastLineSeq = firstLineSeq + texts.length - 1;
     if (lastLineSeq <= last) return;
     if (firstLineSeq > last + 1) {
-      return this.failTurn(
+      return this.endFailedTurn(
         tenantId,
         turn.turn_id,
         "TranscriptGap",
@@ -6875,7 +6863,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
   }
 
-  private async failTurn(...ending: TurnEnding): Promise<void> {
+  private async failTurn(...ending: Parameters<TenantSessions["endFailedTurn"]>): Promise<void> {
     const [, turnId] = ending;
     await this.adoptOrderOf(turnId);
     await this.endFailedTurn(...ending);

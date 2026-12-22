@@ -17,7 +17,7 @@ export class HostChannel extends LiveHostChannel {
   });
   private readonly askStarts = Promise.withResolvers<void>();
   private readonly askEnds = Promise.withResolvers<void>();
-  private holdsAsk = false;
+  private onAsk = (): Promise<void> => Promise.resolve();
 
   override async webSocketClose(socket: WebSocket): Promise<void> {
     await super.webSocketClose(socket);
@@ -30,10 +30,7 @@ export class HostChannel extends LiveHostChannel {
 
   override async askedSnapshots(): ReturnType<LiveHostChannel["askedSnapshots"]> {
     const asked = await super.askedSnapshots();
-    if (!this.holdsAsk) return asked;
-    this.holdsAsk = false;
-    this.askStarts.resolve();
-    await this.askEnds.promise;
+    await this.onAsk();
     return asked;
   }
 
@@ -41,15 +38,19 @@ export class HostChannel extends LiveHostChannel {
     this.ctx.abort("the host object restarted");
   }
 
-  runPreviousRelease(previous: boolean): void {
-    for (const { prototype, askedSnapshots } of ASKS) {
-      if (previous) Reflect.deleteProperty(prototype, "askedSnapshots");
-      else prototype.askedSnapshots = askedSnapshots;
-    }
+  refuseAsk(): void {
+    this.onAsk = () => {
+      this.onAsk = () => Promise.resolve();
+      return Promise.reject(new Error("the host object did not answer"));
+    };
   }
 
   holdAsk(): void {
-    this.holdsAsk = true;
+    this.onAsk = () => {
+      this.onAsk = () => Promise.resolve();
+      this.askStarts.resolve();
+      return this.askEnds.promise;
+    };
   }
 
   askStarted(): Promise<void> {
@@ -74,11 +75,6 @@ export class HostChannel extends LiveHostChannel {
     await this.alarm();
   }
 }
-
-const ASKS = [HostChannel, LiveHostChannel].map(({ prototype }) => ({
-  prototype,
-  askedSnapshots: prototype.askedSnapshots,
-}));
 
 export class TenantMetrics extends LiveTenantMetrics {
   private readonly batches: unknown[] = [];

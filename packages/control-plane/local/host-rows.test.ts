@@ -17,7 +17,7 @@ type HostStub = {
   askSnapshot(order: object, request: SnapshotRequest): Promise<string>;
   askedSnapshots(): Promise<SnapshotRequest[]>;
   restart(): Promise<void>;
-  runPreviousRelease(previous: boolean): Promise<void>;
+  refuseAsk(): Promise<void>;
   holdAsk(): Promise<void>;
   askStarted(): Promise<void>;
   finishAsk(): Promise<void>;
@@ -557,15 +557,12 @@ test("a snapshot that arrives while a stop takes over its order is stored", asyn
   assert.deepEqual(await ended("crossed-stop"), { state: "Failed", reason: "SnapshotNotStored", stored: 1, failed: 0 });
 });
 
-test("a turn that hits its plan limit is sent again at the reset when its host object still runs the previous release", async (t) => {
+test("a turn that hits its plan limit keeps its reason and is sent again at the reset while its host object cannot be asked", async (t) => {
   await enrol("limited");
   await runTurn("limited", "limited");
   const channel = await dial("limited");
   t.after(channel.close);
-  const host = env.HOST.getByName("limited");
-  t.after(() => host.runPreviousRelease(false));
-  await host.runPreviousRelease(true);
-  await assert.rejects(async () => host.askedSnapshots(), /does not implement the method/);
+  await env.HOST.getByName("limited").refuseAsk();
   const resetsAt = new Date((await pass("limited", 0)) + 3_600_000).toISOString();
   await channel.send({
     type: "TurnFailed",
@@ -582,6 +579,18 @@ test("a turn that hits its plan limit is sent again at the reset when its host o
     "SELECT json_extract(details, '$.resend.resendAt') AS resendAt FROM session_records WHERE session_id = 'limited'",
   );
   assert.equal(resendAt, resetsAt);
+});
+
+test("a heartbeat that could not ask the host object is repeated, and the turn still ends BoxLost after a Welcome", async (t) => {
+  await enrol("unanswered");
+  await runTurn("unanswered", "unanswered");
+  const channel = await dial("unanswered");
+  t.after(channel.close);
+  await env.HOST.getByName("unanswered").refuseAsk();
+  const first = channel.beat(IDLE);
+  channel.beat(IDLE);
+  await first;
+  assert.deepEqual(await ended("unanswered"), { state: "Failed", reason: "BoxLost", stored: 0, failed: 0 });
 });
 
 test("an eviction and a revoke during a snapshot end the turn SnapshotNotStored", async (t) => {
