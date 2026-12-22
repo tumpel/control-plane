@@ -885,8 +885,11 @@ test("a turn waits while its host has no slot, and a host that refused it gets i
   await channel.next("BoxDiscard");
   const next = await start("Wait for the failed box");
   const refusedNext = await refuse();
-  await channel.send({ type: "BoxGone", sessionId: unclonable.sessionId, boxId: cloning.boxId });
+  const receivedNext = channel.received();
   await channel.beat(empty);
+  await channel.beat(empty);
+  assert.equal(channel.received(), receivedNext);
+  await channel.send({ type: "BoxGone", sessionId: unclonable.sessionId, boxId: cloning.boxId });
   const ranNext = await runTurn(channel);
   assert.equal(ranNext.turnId, refusedNext);
   await archive(next.sessionId, ranNext.boxId);

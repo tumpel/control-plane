@@ -3473,13 +3473,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .run();
   }
 
-  private releaseHeldBox(hostId: string, sessionId: string): void {
+  private forgetHeldBox(hostId: string, sessionId: string): void {
     const { hostHeldBoxes } = tenantSchema;
     durableDb(this.ctx.storage, tenantSchema)
       .delete(hostHeldBoxes)
       .where(and(eq(hostHeldBoxes.hostId, hostId), eq(hostHeldBoxes.holderId, sessionId)))
       .run();
-    this.releaseRoom(hostId, "PoolExhausted");
   }
 
   private async reconcileHeldSessions(
@@ -5938,7 +5937,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const now = Date.now();
     const disks = tenantSchema.suspendedDisks;
     this.ctx.storage.transactionSync(() => {
-      this.releaseHeldBox(hostId, session.session_id);
+      this.forgetHeldBox(hostId, session.session_id);
       this.setSessionState(session.session_id, "Suspended", now);
       durableDb(this.ctx.storage, {})
         .insert(disks)
@@ -6009,7 +6008,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     message: Extract<HostMessage, { type: "BoxGone" | "BoxTeardownFailed" }>,
   ): Promise<Refused | null> {
     const { pendingDiscards } = tenantSchema;
-    if (message.type === "BoxGone") this.releaseHeldBox(hostId, message.sessionId);
+    if (message.type === "BoxGone") {
+      this.forgetHeldBox(hostId, message.sessionId);
+      this.releaseRoom(hostId, "PoolExhausted");
+    }
     const discarded =
       message.type === "BoxGone" &&
       durableDb(this.ctx.storage, tenantSchema)
@@ -6049,13 +6051,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
         )
         .run();
     }
-    if (session.box_id !== message.boxId) return null;
     if (message.type === "BoxGone") {
-      if (["Starting", "Running", "Idle", "Stopping", "Suspended"].includes(session.state))
-        await this.boxGone(tenantId, hostId, session);
+      const held = ["Starting", "Running", "Idle", "Stopping", "Suspended"].includes(session.state);
+      if (held && session.box_id === message.boxId) await this.boxGone(tenantId, hostId, session);
+      else await this.roomAvailable(tenantId, hostId, true, false);
       return null;
     }
-    if (session.state !== "Stopping") return null;
+    if (session.box_id !== message.boxId || session.state !== "Stopping") return null;
     this.recordStopFailure(session.session_id, message.reason, message.detail, message.failedAt);
     await this.returnToIdle(tenantId, session.session_id);
     return null;
