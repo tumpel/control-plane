@@ -170,8 +170,11 @@ const describeTriggerSource = (source: ConfigTrigger["source"]): string => {
   return `Schedule at ${source.when.at}`;
 };
 
+const describeMember = ({ personaName, model }: ConfigCrew["members"][number]): string =>
+  model === undefined ? personaName : `${personaName} on ${model}`;
+
 const describeCrew = (crew: ConfigCrew): string => {
-  const members = crew.members.map((member) => `${member.personaName} on ${member.model}`).join(", ");
+  const members = crew.members.map(describeMember).join(", ");
   const picker = crew.picker.kind === "Arbiter" ? `arbiter ${crew.picker.arbiterName}` : "the foreman";
   return `with foreman ${crew.foremanPersonaName} and members ${members}, picked by ${picker}`;
 };
@@ -545,7 +548,7 @@ const planHosts = (desired: ConfigHost[], live: HostRecord[], steps: Step[], pro
 type ShapeTrigger = {
   source: Trigger["source"] | ConfigTrigger["source"];
   personaName: string;
-  model: string;
+  model?: string | undefined;
   prompt: string;
 };
 
@@ -745,7 +748,7 @@ const planCrews = (config: TenantConfig, live: Live, steps: Step[], problems: st
     checkUnique(
       problems,
       `in crew ${JSON.stringify(crew.name)} the member`,
-      crew.members.map((member) => `${member.personaName} on ${member.model}`),
+      crew.members.map(describeMember),
       "list each persona and model pair once",
     );
     if (missing.length > 0 || unknownArbiter) continue;

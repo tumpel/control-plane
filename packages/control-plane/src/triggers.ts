@@ -15,6 +15,7 @@ import type { Caller } from "./identity.ts";
 import type { Env } from "./index.ts";
 import { ownerRequired } from "./members.ts";
 import { listQuery, pagedQuery } from "./paging.ts";
+import { UNNAMED_MODEL } from "./persona-model.ts";
 import { startable, startTarget } from "./sessions.ts";
 import { tenantApi } from "./tenant-api.ts";
 import { scheduleIssue } from "./tenant-schedules.ts";
@@ -120,8 +121,8 @@ const sessionMismatch = (sessionId: string, session: { personaId: string; model:
   problem(400, {
     code: "InvalidRequest",
     title: "Trigger differs from its session",
-    detail: `session ${sessionId} runs persona ${session.personaId} with model ${session.model}, and a trigger targeting it must name the same`,
-    fix: `Set personaId to ${session.personaId} and model to ${session.model}`,
+    detail: `session ${sessionId} runs persona ${session.personaId}${session.model === UNNAMED_MODEL ? "" : ` with model ${session.model}`}, and a trigger targeting it must match`,
+    fix: `Set personaId to ${session.personaId}${session.model === UNNAMED_MODEL ? "" : ` and model to ${session.model}, or leave out model`}`,
   });
 
 const connectorNotAttached = (sessionId: string): Response =>

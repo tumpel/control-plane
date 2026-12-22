@@ -50,6 +50,7 @@ import { issues, json, noContent, type Parsed, parseBody, problem, queryOf, type
 import { type Caller, whoamiOf } from "./identity.ts";
 import type { Env } from "./index.ts";
 import { listQuery, pagedQuery } from "./paging.ts";
+import { settingsModel } from "./persona-model.ts";
 import {
   degradedOnly,
   diskShortDetail,
@@ -387,7 +388,7 @@ export interface StartCheck {
   personaId: string;
   pins: readonly { harness: string; harnessVersion: string }[];
   union: PersonaSecretRead;
-  model: string;
+  model: string | null;
   operation: string;
   now: number;
 }
@@ -445,15 +446,15 @@ export const checkStart = (check: StartCheck): Accepted<HarnessCatalogEntry> | C
       ),
     };
   }
-  const unsupported = unsupportedModel(credential, check.model);
+  const unsupported = check.model === null ? null : unsupportedModel(credential, check.model);
   if (unsupported !== null) {
     return {
       kind: "ModelUnsupported",
       ...refuse(422, {
         code: "InvalidRequest",
         title: "Model not listed for the credential",
-        detail: `persona ${persona.name} runs ${persona.harness} with ${unsupported.name}, which takes only ${unsupported.allowed.join(", ")}; ${check.model} is not one of them`,
-        fix: "Start again with one of the listed models",
+        detail: `persona ${persona.name} runs ${persona.harness} with ${unsupported.name}, which takes only ${unsupported.allowed.join(", ")}; ${unsupported.model} is not one of them`,
+        fix: "Name one of the listed models, in the request or in the persona's harness settings file, then start again",
       }),
     };
   }
@@ -464,13 +465,18 @@ export const startable = async (
   env: Env,
   tenantId: string,
   personaId: string,
-  model: string,
+  named: string | undefined,
   operation: string,
   now: number,
 ): Promise<Accepted<HarnessCatalogEntry> | CheckFailure> => {
   const tenant = tenantApi(env.TENANT, tenantId);
   const { read: union } = await tenant.call("readPersonaSecretKeys", { tenantId, personaId });
   const { pins } = await tenant.call("listPins", {});
+  const followed =
+    named === undefined && "persona" in union
+      ? await settingsModel(env.STORE, tenantId, union.persona.harness, union.persona.files)
+      : null;
+  const model = named ?? followed;
   return checkStart({ personaId, pins, union, model, operation, now });
 };
 
@@ -749,7 +755,7 @@ export const startSessionFromIssue = async (
     {
       personaId: start.personaId,
       repository: repositoryUrl(target),
-      model: start.model,
+      ...(start.model === undefined ? {} : { model: start.model }),
       prompt,
       tags: start.tags,
       ...(start.noPrebuild === undefined ? {} : { noPrebuild: start.noPrebuild }),

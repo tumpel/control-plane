@@ -70,6 +70,7 @@ import {
 import { meteredState } from "./metered-state.ts";
 import { keyset, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
+import { namedModel } from "./persona-model.ts";
 import type { WriteRateRefusal } from "./rate-limit.ts";
 import { dueWakes, type RateLimitWaker, retryWake, storeWake, takeWake, wakePrompt } from "./rate-limit-wake.ts";
 import {
@@ -298,12 +299,22 @@ export class Tenant extends TenantArbiters {
     if (!(await this.flushSnapshotDeletions(tenantId, now))) await this.armAlarm();
   }
 
-  private checkTriggerStart(tenantId: string, trigger: Trigger, now: number): Outcome<HarnessCatalogEntry> {
+  private async checkTriggerStart(
+    tenantId: string,
+    trigger: Trigger,
+    now: number,
+  ): Promise<Outcome<HarnessCatalogEntry>> {
+    const { personaId } = trigger;
+    const union = this.#readPersonaSecretKeys({ tenantId, personaId });
+    const followed =
+      trigger.model === undefined && "persona" in union
+        ? namedModel(await this.followedModel(tenantId, personaId, union.persona.harness))
+        : null;
     return checkStart({
-      personaId: trigger.personaId,
+      personaId,
       pins: this.listPins(),
-      union: this.#readPersonaSecretKeys({ tenantId, personaId: trigger.personaId }),
-      model: trigger.model,
+      union,
+      model: trigger.model ?? followed,
       operation: "triggers.fire",
       now,
     });
@@ -515,7 +526,8 @@ export class Tenant extends TenantArbiters {
           .orderBy(sessionTags.tag)
           .all()
           .map(({ tag }) => tag);
-        const { persona_id: personaId, model } = session;
+        const { persona_id: personaId } = session;
+        const model = this.calledModel(session.session_id);
         const refusal = startRefusal(code, detail);
         this.recordRefused(
           { event: "StartRefused", operation: "Send", refusal, personaId, model, caller, crewTags },
@@ -540,7 +552,8 @@ export class Tenant extends TenantArbiters {
       take?.();
       return { kind: "NotFound" };
     }
-    const { personaId, model, tags: crewTags } = session;
+    const { personaId, tags: crewTags } = session;
+    const model = this.calledModel(sessionId);
     this.recordRefused(
       { event: "StartRefused", operation: "Send", refusal, personaId, model, caller, crewTags },
       null,

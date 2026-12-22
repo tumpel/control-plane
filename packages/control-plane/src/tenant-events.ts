@@ -11,6 +11,7 @@ import { storedEvent } from "./bounded-detail.ts";
 import { type DurableStorage, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { inJsonList } from "./db/values.ts";
+import { UNNAMED_MODEL } from "./persona-model.ts";
 
 type TenantEvent = z.infer<typeof TenantEventSchema>;
 
@@ -33,7 +34,12 @@ export const appendEvent = (storage: DurableStorage, event: NewTenantEvent, now:
   const db = durableDb(storage, tenantSchema);
   const row = db
     .insert(events)
-    .values({ payload: JSON.stringify(event), createdAt: now })
+    .values({
+      payload: JSON.stringify(
+        event.event === "StartRefused" ? { ...event, model: event.model ?? UNNAMED_MODEL } : event,
+      ),
+      createdAt: now,
+    })
     .returning({ eventId: events.eventId })
     .get();
   if (row === undefined) throw new Error(`the events table returned no id for a ${event.event} event`);

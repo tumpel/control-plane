@@ -37,6 +37,7 @@ import { DELIVERY_BATCH, type DeliveryBatch, deliveryPrompt, subscriptionPrompt 
 import type { HostRecord } from "./hosts";
 import { newId } from "./id.ts";
 import { keyset, orderedBy, PAGE_LIMIT, pageOf, searched, TIMESTAMP_ORDER } from "./paging.ts";
+import type { ModelSource } from "./persona-model.ts";
 import { carries, placeOn, pressureOn } from "./placement.ts";
 import { epochMillis } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
@@ -1111,6 +1112,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
           boxId: sessions.boxId,
           principalId: sessions.principalId,
           model: sessions.model,
+          modelSource: sql<ModelSource>`${sessions.modelSource}`,
         },
         prompt: subscriptions.prompt,
         cursorEventId: subscriptions.cursorEventId,
@@ -1125,7 +1127,12 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (!row.saved && matchedEvents(db, subscriptionId, row.cursorEventId).limit(1).get() === undefined) return null;
     if (row.session === null) throw new Error(`subscription ${subscriptionId} lost its session while it queued a turn`);
     const turn = this.newTurn(
-      { session_id: row.sessionId, principal_id: row.session.principalId, model: row.session.model },
+      {
+        session_id: row.sessionId,
+        principal_id: row.session.principalId,
+        model: row.session.model,
+        model_source: row.session.modelSource,
+      },
       row.session.hostId,
       row.session.boxId,
       { prompt: row.prompt },

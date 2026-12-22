@@ -76,6 +76,18 @@ export const GOAL_FOLDS: ReadonlyMap<string, GoalFold> = new Map([
   ],
 ]);
 
+export type ModelSettings = { path: string; keys: readonly string[] };
+
+export const MODEL_SETTINGS: ReadonlyMap<string, ModelSettings> = new Map([
+  ["ClaudeCode", { path: ".claude/settings.json", keys: ["model"] }],
+  ["Codex", { path: ".codex/config.toml", keys: ["model"] }],
+  ["OpenCode", { path: ".config/opencode/opencode.json", keys: ["model"] }],
+  ["PiDev", { path: ".pi/agent/settings.json", keys: ["defaultProvider", "defaultModel"] }],
+  ["Gemini", { path: ".gemini/settings.json", keys: ["model.name"] }],
+  ["MistralAgent", { path: ".vibe/config.toml", keys: ["active_model"] }],
+  ["Antigravity", { path: ".gemini/antigravity-cli/settings.json", keys: ["model"] }],
+]);
+
 const codexProvider = (id: string, settings: Record<string, string | boolean>): string[] => {
   const fields = Object.entries({
     ...settings,
