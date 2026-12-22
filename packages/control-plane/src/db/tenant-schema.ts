@@ -1114,6 +1114,13 @@ export const sessionConnectors = sqliteTable(
   ],
 );
 
+export const sessionDiskImages = sqliteTable("session_disk_images", {
+  sessionId: text("session_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => sessionRecords.sessionId, { onDelete: "cascade" }),
+  image: text("image").notNull(),
+});
+
 export const sessionFailures = sqliteTable("session_failures", {
   sessionId: text("session_id")
     .primaryKey()

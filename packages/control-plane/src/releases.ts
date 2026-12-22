@@ -1,5 +1,10 @@
-import { type HostArchitectureSchema, ReleaseManifestSchema } from "@tumpel/schemas";
-import type { z } from "zod";
+import {
+  type HostArchitectureSchema,
+  ReleaseBaseImageSchema,
+  ReleaseImageSchema,
+  ReleaseManifestSchema,
+} from "@tumpel/schemas";
+import { z } from "zod";
 import type { BootImage } from "./channel/protocol.ts";
 import { issues, type Problem } from "./http.ts";
 import type { Signer } from "./presign.ts";
@@ -41,6 +46,17 @@ export const basePrefix = (base: ReleaseBaseImage): string => `images/base/${arc
 export const rootfsKey = (base: ReleaseBaseImage): string => `${basePrefix(base)}/${base.imageDigest}`;
 
 export const baseManifestKey = (base: ReleaseBaseImage): string => `${basePrefix(base)}/${base.manifestDigest}`;
+
+export const DiskImageSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("Layered"), base: ReleaseBaseImageSchema }),
+  z.object({ kind: z.literal("Full"), image: ReleaseImageSchema }),
+]);
+export type DiskImage = z.infer<typeof DiskImageSchema>;
+
+export const diskImageKeys = (disk: DiskImage): string[] =>
+  disk.kind === "Full"
+    ? [imageKey(disk.image), kernelKey(disk.image), manifestKey(disk.image)]
+    : [rootfsKey(disk.base), kernelKey(disk.base), baseManifestKey(disk.base)];
 
 export const layerPrefix = (layer: ReleaseHarnessLayer): string =>
   `layers/${layer.harness}/${layer.harnessVersion}/${arch(layer.architecture)}`;
@@ -140,6 +156,12 @@ export const bootFor = (
   if (base !== undefined && layer !== undefined) return { kind: "Layered", base, layer };
   const image = release.manifest.images.find(boots);
   return image === undefined ? undefined : { kind: "Full", image };
+};
+
+export const bootOnDisk = (released: ReleasedBoot | undefined, disk: DiskImage | null): ReleasedBoot | undefined => {
+  if (disk === null) return released;
+  if (disk.kind === "Full") return disk;
+  return released?.kind === "Layered" ? { ...released, base: disk.base } : undefined;
 };
 
 export const bootArchitectures = (

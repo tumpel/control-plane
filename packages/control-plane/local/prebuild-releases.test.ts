@@ -10,7 +10,14 @@ import { claimTurn, finishTurn, runTurn, storeSnapshot, type TurnOffer } from ".
 import { linkInstallation, storeApp } from "../src/github-store.ts";
 import { CLAUDE_CODE_VERSION } from "../src/harness-catalog.ts";
 import { keyStoreOf } from "../src/key-store.ts";
-import { baseManifestKey, CURRENT_RELEASE_KEY, kernelKey, RELEASE_CACHE_MS, rootfsKey } from "../src/releases.ts";
+import {
+  baseManifestKey,
+  CURRENT_RELEASE_KEY,
+  kernelKey,
+  RELEASE_CACHE_MS,
+  type ReleaseBaseImage,
+  rootfsKey,
+} from "../src/releases.ts";
 import { type Bucket, listenBlockStore } from "./block-store.ts";
 import { listenGitHubStub } from "./github-stub.ts";
 import { localBaseManifest, localRelease } from "./release.ts";
@@ -19,7 +26,7 @@ type LocalEnv = {
   DB: D1Database;
   STORE: Bucket;
   R2_BUCKET_NAME: string;
-  RELEASES: Bucket;
+  RELEASES: Bucket & { delete(key: string): Promise<void> };
   HOST: { getByName(name: string): { pass(ms: number, hostId: string): Promise<number> } };
   TENANT: { getByName(name: string): { handle(request: object): Promise<object>; ring(): Promise<void> } };
 };
@@ -66,7 +73,7 @@ const builds = (): Promise<unknown[]> =>
     FROM prebuild_records JOIN prebuild_configurations USING (prebuild_configuration_id)
     ORDER BY base, repository`);
 
-const publish = async (releaseVersion: string, imageDigest: string): Promise<object | undefined> => {
+const publish = async (releaseVersion: string, imageDigest: string): Promise<ReleaseBaseImage | undefined> => {
   const put = (key: string, value: object) => env.RELEASES.put(key, new TextEncoder().encode(JSON.stringify(value)));
   const release = localRelease();
   const bases = release.bases.map((base) => ({ ...base, imageDigest }));
@@ -90,11 +97,14 @@ const call = async (operation: string, input: object): Promise<unknown> => {
   return answer.result;
 };
 
-const release = async (releaseVersion: string, imageDigest: string): Promise<void> => {
+const release = async (releaseVersion: string, imageDigest: string): Promise<ReleaseBaseImage> => {
   const baseImage = await publish(releaseVersion, imageDigest);
   await env.HOST.getByName("host").pass(RELEASE_CACHE_MS, "host");
+  await host.beat({ sessionIds: [], turnIds: [] });
   await call("baseImageReleased", { releaseVersion, baseImage });
   await env.TENANT.getByName("tenant").ring();
+  assert.ok(baseImage);
+  return baseImage;
 };
 
 const finishBuild = async (): Promise<void> => {
@@ -236,12 +246,14 @@ const wake = async (offer: TurnOffer): Promise<TurnOffer> => {
   assert.equal(woken.sessionId, offer.sessionId);
   await host.send({ type: "TurnClaim", turnId: woken.turnId, boxId: woken.boxId, retainedDisk: true });
   await host.next("TurnClaimed");
+  await host.send({ type: "TurnRepositoryReady", turnId: woken.turnId });
   await finishTurn(woken, host);
   return woken;
 };
 
 const archive = async ({ sessionId, boxId }: TurnOffer): Promise<void> => {
   await call("archiveSession", { sessionId });
+  await host.next("BoxDiscard");
   await host.send({ type: "BoxGone", sessionId, boxId });
 };
 
@@ -271,4 +283,76 @@ test("a suspended session wakes on its prebuild's base image after the tenant dr
   const woken = await wake(first);
   await archive(woken);
   assert.equal(bootedOn(woken), "b".repeat(64));
+});
+
+test("a suspended session whose base image left the release bucket restores its snapshot on the current one", async () => {
+  const pruned = await release("0.0.8", "e".repeat(64));
+  await start(true);
+  const first = await claimTurn(host);
+  assert.equal(bootedOn(first), pruned.imageDigest);
+  await suspend(first);
+
+  await release("0.0.9", "f".repeat(64));
+  await env.RELEASES.delete(rootfsKey(pruned));
+  await call("sendTurn", { sessionId: first.sessionId, send: { prompt: "Next" }, hosts: [], caller });
+  const { sessionId, boxId } = await host.next("BoxDiscard");
+  assert.deepEqual({ sessionId, boxId }, { sessionId: first.sessionId, boxId: first.boxId });
+  await host.send({ type: "BoxGone", sessionId, boxId });
+
+  const restored = await runTurn(host);
+  await archive(restored);
+  assert.deepEqual(
+    { on: bootedOn(restored), prompt: restored.prompt, snapshots: restored.snapshots.length },
+    { on: "f".repeat(64), prompt: "Next", snapshots: 1 },
+  );
+});
+
+test("a dropped base image fails a fresh boot and sets the configuration Failing", async () => {
+  const sessionId = await start(false);
+  await host.next("TurnWithdrawn");
+  assert.deepEqual(
+    await store(`SELECT json_extract(details, '$.failure.reason') AS reason FROM turn_records
+      WHERE session_id = '${sessionId}'`),
+    [{ reason: "BaseImageGone" }],
+  );
+  assert.deepEqual(
+    await store(`SELECT state, reason FROM prebuild_configurations
+      JOIN prebuild_configuration_failures USING (prebuild_configuration_id) WHERE repository = 'local-user/sandbox'`),
+    [{ state: "Failing", reason: "BaseImageGone" }],
+  );
+});
+
+test("under Failing a trigger that starts a session is refused, and one that targets a session runs on the plain base image", async () => {
+  const [failed] = await store(
+    "SELECT session_id AS sessionId FROM turn_records WHERE json_extract(details, '$.failure.reason') = 'BaseImageGone'",
+  );
+  const fire = async (name: string, target: object): Promise<{ kind: string; refusal?: { code: string } }> => {
+    const { created } = (await call("createTrigger", {
+      caller,
+      principalId: "principal",
+      trigger: {
+        name,
+        source: { kind: "GitHub", event: "push", conditions: [] },
+        personaId,
+        model: "haiku",
+        prompt: name,
+        ...target,
+      },
+    })) as { created: { trigger: { triggerId: string } } };
+    const { fired } = (await call("triggerFired", {
+      triggerId: created.trigger.triggerId,
+      deliveryId: name,
+      fired: { kind: "Matched", repository: "local-user/sandbox", prompt: name },
+    })) as { fired: { kind: string; refusal?: { code: string } } };
+    return fired;
+  };
+  const starting = await fire("starting", {});
+  assert.deepEqual([starting.kind, starting.refusal?.code], ["Refused", "PrebuildFailing"]);
+
+  assert.equal((await fire("targeting", failed as object)).kind, "Sent");
+  const offer = await runTurn(host);
+  assert.deepEqual(
+    { on: bootedOn(offer), prompt: offer.prompt, layers: offer.prebuildLayers },
+    { on: "f".repeat(64), prompt: "targeting", layers: [] },
+  );
 });
