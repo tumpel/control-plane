@@ -5,10 +5,10 @@ import { parseArgs } from "node:util";
 const USAGE = `usage: npm run recovery -- <preflight|run|read|status|roll-forward|rehearse> --endpoint <origin> --tenant <id> --token-file <path> [--at <iso>] [--run-id <id>] [--table <name>] [--fault None|CrashAfterRollback|SkipRollForward] [--rows <n>]
 
 preflight     resolves the bookmark for --at, writes a new probe key under recovery/<tenant>/, reads every table digest; restores nothing
-run           saves the current bookmark to R2, restores --at, exports every table as it was then, sealed with the tenant's key, and rolls forward; the tenant answers nothing else meanwhile. Waits for the end and fails unless the export is complete and the digest identical
+run           saves the current bookmark to R2, restores --at, exports every table as it was then, sealed with the tenant's key, and rolls forward; the tenant refuses every call that writes meanwhile. Checks for the end at most 10 times in about 17 minutes, and fails unless the export is complete and the digest identical. A run that takes longer goes on: read it with status
 read          prints the rows of --table from the complete export of --run-id, one JSON object per line, opened: they can hold secrets
 status        reads the tenant's recovery runs, its current bookmark and every table digest
-roll-forward  restores the saved bookmark of the unfinished run --run-id (the abort plan)
+roll-forward  restores the saved bookmark of the unfinished run --run-id (the abort plan) and waits like run
 rehearse      on a rehearsal tenant: writes --rows rows, drops the tables, then runs preflight and run with --fault`;
 
 const { positionals, values } = parseArgs({
@@ -31,7 +31,8 @@ if (!command || !values.endpoint || !values.tenant || !values["token-file"]) {
 }
 const token = readFileSync(values["token-file"], "utf8").trim();
 const tenantId = values.tenant;
-const WAIT_MS = 3000;
+const STATUS_CHECKS = 10;
+const FIRST_WAIT_MS = 1000;
 const REHEARSAL_GAP_MS = 15000;
 
 const call = async (body) => {
@@ -62,19 +63,27 @@ const runOf = ({ status }, runId) => {
   return run;
 };
 
+const unwatched = (runId, reason) =>
+  new Error(
+    `stopped watching run ${runId}: ${reason}. This does not mean that its export failed: the run goes on without this command. Read how it ends with the status command`,
+  );
+
 const settledRun = async (runId) => {
-  for (;;) {
-    await pause(WAIT_MS);
+  console.log(`watching run ${runId}; it goes on if this command stops, and the status command shows how it ends`);
+  for (let check = 0; check < STATUS_CHECKS; check += 1) {
+    await pause(FIRST_WAIT_MS * 2 ** check);
     const result = await call({ mode: "Status" });
-    if (result.status >= 500) {
-      show("the tenant is restarting", result);
+    if (result.status === 503) {
+      show("the tenant cannot answer yet", result);
       continue;
     }
-    if (result.status !== 200) throw new Error(`status answered ${result.status}: ${JSON.stringify(result.body)}`);
+    if (result.status !== 200)
+      throw unwatched(runId, `status answered ${result.status}: ${JSON.stringify(result.body)}`);
     const run = runOf(result.body, runId);
     if (run.phase === "Finished" || run.phase === "Incomplete") return run;
     console.log(JSON.stringify({ step: "waiting", runId, phase: run.phase }));
   }
+  throw unwatched(runId, `it had not ended after ${STATUS_CHECKS} checks`);
 };
 
 const at = () => {
@@ -106,12 +115,12 @@ const runOnce = async (atIso) => {
 const readTable = async (runId, table) => {
   const status = await call({ mode: "Status" });
   if (status.status !== 200) throw new Error(`status answered ${status.status}: ${JSON.stringify(status.body)}`);
-  const { phase, exported } = runOf(status.body, runId);
+  const { phase, started, exported } = runOf(status.body, runId);
   if (phase !== "Finished") throw new Error(`run ${runId} is ${phase} and has no complete export; start a new run`);
   if (exported.rows[table] === undefined) throw new Error(`run ${runId} found no table ${table} at its point in time`);
   let lines = 0;
   for (const part of exported.parts.filter((key) => key.includes(`/${table}-`))) {
-    const { status: code, body } = await call({ mode: "Read", runId, part });
+    const { status: code, body } = await call({ mode: "Read", at: started.at, runId, part });
     if (code !== 200) throw new Error(`read of ${part} answered ${code}: ${JSON.stringify(body)}`);
     process.stdout.write(body.rows);
     lines += body.rows.split("\n").length - 1;
@@ -129,8 +138,7 @@ switch (command) {
     break;
   case "roll-forward":
     required("roll-forward", await call({ mode: "RollForward", runId: values["run-id"] }));
-    await pause(WAIT_MS);
-    required("status", await call({ mode: "Status" }));
+    show("settled", await settledRun(values["run-id"]));
     break;
   case "read":
     await readTable(values["run-id"], values.table);

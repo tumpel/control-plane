@@ -23,6 +23,7 @@ export class Tenant extends LiveTenant {
 
 export class RecoveredTenant extends LiveTenant {
   private readonly letExport: () => void;
+  private readonly stored: Promise<string>;
 
   constructor(ctx: DurableObjectState, env: TenantEnv & { TENANT_ID: string }) {
     const { STORE } = env;
@@ -31,23 +32,44 @@ export class RecoveredTenant extends LiveTenant {
     const exporting = new Promise<void>((resolve) => {
       letExport = resolve;
     });
+    let firstStored: ((key: string) => void) | null = null;
+    const stored = new Promise<string>((resolve) => {
+      firstStored = resolve;
+    });
     Object.defineProperty(ctx, "id", { value: { name: env.TENANT_ID } });
     Object.assign(ctx.storage, {
       getCurrentBookmark: async () => bookmark,
       getBookmarkForTime: async (time: Date) => `${bookmark} at ${time.toISOString()}`,
       onNextSessionRestoreBookmark: (next: string) => STORE.put("next-session", next),
     });
+    const openScheduled = async (): Promise<void> => {
+      const next = await (await STORE.get("next-session"))?.text();
+      if (next !== undefined && next !== bookmark) ctx.abort(`the tenant opens next at ${next}, not at ${bookmark}`);
+    };
+    let scheduled: Promise<void> | null = null;
     const waiting = new Proxy(STORE, {
-      get: (store, name) =>
-        name === "put"
+      get: (store, name) => {
+        if (name === "get")
+          return async (key: string) => {
+            scheduled ??= openScheduled();
+            await scheduled;
+            return store.get(key);
+          };
+        return name === "put"
           ? async (key: string, value: string) => {
-              if (key.endsWith(".sealed")) await exporting;
-              return store.put(key, value);
+              const first = key.endsWith(".sealed") ? firstStored : null;
+              if (first !== null) firstStored = null;
+              else if (key.endsWith(".sealed")) await exporting;
+              const object = await store.put(key, value);
+              first?.(key);
+              return object;
             }
-          : Reflect.get(store, name).bind(store),
+          : Reflect.get(store, name).bind(store);
+      },
     });
     super(ctx, { ...env, STORE: waiting });
     this.letExport = letExport;
+    this.stored = stored;
   }
 
   async become(oldest: Migration[], rows: string, newest: Migration[]): Promise<void> {
@@ -59,6 +81,10 @@ export class RecoveredTenant extends LiveTenant {
 
   restart(): void {
     this.ctx.abort("the test restarts the tenant");
+  }
+
+  firstPart(): Promise<string> {
+    return this.stored;
   }
 
   finishExport(): Promise<never> {

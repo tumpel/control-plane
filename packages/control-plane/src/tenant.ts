@@ -63,6 +63,7 @@ import {
   exportRun,
   type Preflight,
   preflight,
+  type ReadOutcome,
   type RecoveryFault,
   type RunPhase,
   readPart,
@@ -600,7 +601,7 @@ export class Tenant extends TenantArbiters {
   private heldRefusal(): Error | null {
     return this.recoveryHeld
       ? new Error(
-          `tenant ${this.tenantName()} is held at the recovery restore point; only recovery operations run until the roll-forward finishes`,
+          `tenant ${this.tenantName()} is held at the recovery restore point; only the recovery modes Status, Read and RollForward run until the tenant is back`,
         )
       : null;
   }
@@ -626,7 +627,7 @@ export class Tenant extends TenantArbiters {
   }
 
   async recoveryPreflight(at: string): Promise<Preflight> {
-    await this.recoveryRefused();
+    await this.recoveryWriteRefused();
     return preflight(this.ctx.storage, this.env.STORE, this.tenantName(), at, new Date());
   }
 
@@ -641,7 +642,7 @@ export class Tenant extends TenantArbiters {
   }
 
   async recoveryStart(at: string, fault: RecoveryFault): Promise<StartOutcome> {
-    await this.recoveryRefused();
+    await this.recoveryWriteRefused();
     if (fault !== "None") await this.rehearsalOnly();
     const outcome = await this.ctx.blockConcurrencyWhile(() =>
       startRun(this.ctx.storage, this.env.STORE, this.tenantName(), at, fault, new Date()),
@@ -657,9 +658,9 @@ export class Tenant extends TenantArbiters {
     return started;
   }
 
-  async recoveryRead(runId: string, part: string): Promise<string> {
+  async recoveryRead(at: string, runId: string, part: string): Promise<ReadOutcome> {
     await this.recoveryRefused();
-    return readPart(this.env.STORE, this.tenantName(), runId, part, await this.dataKey());
+    return readPart(this.env.STORE, { tenantId: this.tenantName(), at, runId }, part, await this.dataKey());
   }
 
   async recoveryRehearsalSeed(rows: number): Promise<Record<string, number>> {
@@ -672,8 +673,14 @@ export class Tenant extends TenantArbiters {
     dropRehearsal(this.ctx.storage);
   }
 
-  private async rehearsalOnly(): Promise<void> {
+  private async recoveryWriteRefused(): Promise<void> {
     await this.recoveryRefused();
+    const held = this.heldRefusal();
+    if (held !== null) throw held;
+  }
+
+  private async rehearsalOnly(): Promise<void> {
+    await this.recoveryWriteRefused();
     if (!recoveryConfig(this.env.TUMPEL_RECOVERY).rehearsalTenants.includes(this.tenantName())) {
       throw new Error(`tenant ${this.tenantName()} is not a recovery rehearsal tenant`);
     }

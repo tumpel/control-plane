@@ -34,7 +34,7 @@ export const RecoveryRequestSchema = z.discriminatedUnion("mode", [
   z.object({ mode: z.literal("Run"), tenantId, at, fault: RecoveryFaultSchema }).strict(),
   z.object({ mode: z.literal("Status"), tenantId }).strict(),
   z.object({ mode: z.literal("RollForward"), tenantId, runId }).strict(),
-  z.object({ mode: z.literal("Read"), tenantId, runId, part: z.string() }).strict(),
+  z.object({ mode: z.literal("Read"), tenantId, at, runId, part: z.string() }).strict(),
   z.object({ mode: z.literal("RehearsalSeed"), tenantId, rows: z.int().min(1).max(5000) }).strict(),
   z.object({ mode: z.literal("RehearsalDrop"), tenantId }).strict(),
 ]);
@@ -327,19 +327,22 @@ export const exportRun = async (
   await bucket.put(`${runPrefix(started)}exported.json`, JSON.stringify(exported));
 };
 
+export type ReadOutcome = { ok: true; rows: string } | { ok: false; refusal: string };
+
 export const readPart = async (
   bucket: RecoveryBucket,
-  tenant: string,
-  runId: string,
+  run: Pick<StartedRun, "tenantId" | "at" | "runId">,
   part: string,
   dataKey: CryptoKey,
-): Promise<string> => {
-  const run = (await readRuns(bucket, tenant)).find(({ started }) => started.runId === runId);
-  if (run?.phase !== "Finished") throw new Error(`recovery run ${runId} has no complete export; start a new run`);
-  const object = run.exported.parts.includes(part) ? await bucket.get(part) : null;
-  if (object === null) throw new Error(`recovery run ${runId} holds no part ${part}; read its parts with mode Status`);
+): Promise<ReadOutcome> => {
+  const exported = await readJson<ExportedRun>(bucket, `${runPrefix(run)}exported.json`);
+  const finished = await readJson<FinishedRun>(bucket, `${runPrefix(run)}finished.json`);
+  if (exported === null || finished === null)
+    return { ok: false, refusal: `recovery run ${run.runId} to ${run.at} has no complete export` };
+  const object = exported.parts.includes(part) ? await bucket.get(part) : null;
+  if (object === null) return { ok: false, refusal: `recovery run ${run.runId} holds no part ${part}` };
   const sealed = new Uint8Array(await object.arrayBuffer());
-  return unsealBytes(dataKey, sealed, part, "start a new recovery run");
+  return { ok: true, rows: await unsealBytes(dataKey, sealed, part, "start a new recovery run") };
 };
 
 export type Boot =

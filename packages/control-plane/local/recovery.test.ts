@@ -6,15 +6,18 @@ import { fileURLToPath } from "node:url";
 import type { R2Bucket } from "@cloudflare/workers-types/index.ts";
 import { createTestHarness, unstable_readConfig } from "wrangler";
 import type { Migration } from "../src/durable-migrate.ts";
-import type { RunPhase, StartedRun, StartOutcome } from "../src/recovery.ts";
+import type { ReadOutcome, RunPhase, StartedRun, StartOutcome } from "../src/recovery.ts";
 
 type Recovered = {
   become(oldest: Migration[], rows: string, newest: Migration[]): Promise<void>;
   restart(): Promise<void>;
+  firstPart(): Promise<string>;
   finishExport(): Promise<never>;
   recoveryStart(at: string, fault: "None"): Promise<StartOutcome>;
   recoveryStatus(): Promise<{ held: boolean; runs: RunPhase[] }>;
-  recoveryRead(runId: string, part: string): Promise<string>;
+  recoveryRead(at: string, runId: string, part: string): Promise<ReadOutcome>;
+  recoveryRollForward(runId: string): Promise<StartedRun>;
+  recoveryRehearsalSeed(rows: number): Promise<Record<string, number>>;
 };
 type Env = { TENANT: { getByName(name: string): Recovered }; STORE: R2Bucket };
 
@@ -47,7 +50,7 @@ const harness = createTestHarness({
         vars: {
           ...config.vars,
           TENANT_ID,
-          TUMPEL_RECOVERY: { tenants: [TENANT_ID], rehearsalTenants: [] },
+          TUMPEL_RECOVERY: { tenants: [], rehearsalTenants: [TENANT_ID] },
           SECRETS_KEK: randomBytes(32).toString("base64"),
         },
       },
@@ -79,6 +82,7 @@ const heldAtStart = async (
   present: string,
   release: Migration[],
 ): Promise<{ rows: Map<string, string[]>; started: StartedRun }> => {
+  await env.STORE.delete("next-session");
   await env.TENANT.getByName(present).become(beforeCopy, ROWS, migrations);
   await exec(present, "DELETE FROM turn_records; DELETE FROM event_pages");
   await restart(present);
@@ -114,6 +118,7 @@ for (const [point, release] of Object.entries({
 }))
   test(`a run to a point ${point} exports every row of every table as it was, and brings the tenant back unchanged`, async () => {
     const { rows, started } = await heldAtStart(point, release);
+    await assert.rejects(env.TENANT.getByName(started.restoreBookmark).recoveryRehearsalSeed(1));
     await assert.rejects(env.TENANT.getByName(started.restoreBookmark).finishExport());
 
     const present = env.TENANT.getByName(await nextSession());
@@ -123,19 +128,26 @@ for (const [point, release] of Object.entries({
     const exported = new Map<string, string[]>();
     for (const table of Object.keys(run.exported.rows)) {
       const parts = run.exported.parts.filter((key) => key.includes(`/${table}-`));
-      const texts = await Promise.all(parts.map((part) => present.recoveryRead(started.runId, part)));
-      exported.set(table, texts.join("").split("\n").slice(0, -1).sort());
+      const reads = await Promise.all(parts.map((part) => present.recoveryRead(started.at, started.runId, part)));
+      const text = reads.map((read) => (read.ok ? read.rows : assert.fail(read.refusal))).join("");
+      exported.set(table, text.split("\n").slice(0, -1).sort());
     }
     assert.deepEqual(exported, rows);
   });
 
-test("a run cut off during its export brings the tenant back, says it is incomplete and gives out no part", async () => {
+test("a run aborted after its first part brings the tenant back, says it is incomplete and refuses to read that part", async () => {
   const { started } = await heldAtStart("cut off", migrations);
-  await restart(started.restoreBookmark);
+  const held = env.TENANT.getByName(started.restoreBookmark);
+  const part = await held.firstPart();
+  await held.recoveryRollForward(started.runId);
 
   const present = env.TENANT.getByName(await nextSession());
-  const { held, runs } = await present.recoveryStatus();
-  assert.deepEqual([held, runs.at(-1)?.phase], [false, "Incomplete"]);
-  const part = `recovery/${TENANT_ID}/${started.at.slice(0, 10)}/${started.runId}/turn_records-0001.jsonl.sealed`;
-  await assert.rejects(present.recoveryRead(started.runId, part));
+  const status = await present.recoveryStatus();
+  assert.deepEqual([status.held, status.runs.at(-1)?.phase], [false, "Incomplete"]);
+  assert.notEqual(await env.STORE.head(part), null);
+  const read = await present.recoveryRead(started.at, started.runId, part);
+  assert.equal(
+    read.ok ? read.rows : read.refusal,
+    `recovery run ${started.runId} to ${started.at} has no complete export`,
+  );
 });

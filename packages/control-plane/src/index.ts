@@ -91,6 +91,7 @@ import { and, eq, sql } from "drizzle-orm";
 import type { z } from "zod";
 import { accessVerifier, type Verification, type Verify } from "./access";
 import { handleArbiters } from "./arbiters.ts";
+import { durableObjectReset } from "./channel/failure.ts";
 import { CHANNEL_PATH } from "./channel/protocol.ts";
 import { handleClaudeSetups } from "./claude-setups";
 import { applyConfig, planConfig } from "./config-apply.ts";
@@ -2233,6 +2234,21 @@ const wellKnown = (pathname: string): ((origin: string) => unknown) | null => {
   return null;
 };
 
+const recoveryRestarting = (error: unknown): Response => {
+  if (!durableObjectReset(error)) throw error;
+  return problem(
+    503,
+    {
+      code: "StorageFailed",
+      title: "The tenant is restarting",
+      detail:
+        "the tenant restarted while it read its recovery runs, as it does when a run goes back in time and returns",
+      fix: "Read the status again in a few seconds",
+    },
+    { "retry-after": "5" },
+  );
+};
+
 const handleRecovery = async (request: Request, _url: URL, env: Env): Promise<Response> => {
   const caller = await deviceCaller(request, env);
   if (caller instanceof Response) return caller;
@@ -2265,11 +2281,21 @@ const handleRecovery = async (request: Request, _url: URL, env: Env): Promise<Re
       return json({ started: outcome.started });
     }
     case "Status":
-      return json({ status: await tenant.recoveryStatus() });
+      return tenant.recoveryStatus().then((status) => json({ status }), recoveryRestarting);
     case "RollForward":
       return json({ started: await tenant.recoveryRollForward(parsed.value.runId) });
-    case "Read":
-      return json({ rows: await tenant.recoveryRead(parsed.value.runId, parsed.value.part) });
+    case "Read": {
+      const outcome = await tenant.recoveryRead(parsed.value.at, parsed.value.runId, parsed.value.part);
+      if (!outcome.ok) {
+        return problem(409, {
+          code: "Conflict",
+          title: "The recovery export was not read",
+          detail: outcome.refusal,
+          fix: "Read the tenant's runs with mode Status, then ask for a listed part of a finished run",
+        });
+      }
+      return json({ rows: outcome.rows });
+    }
     case "RehearsalSeed":
       return json(await tenant.recoveryRehearsalSeed(parsed.value.rows));
     case "RehearsalDrop":
