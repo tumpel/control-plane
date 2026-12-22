@@ -961,11 +961,24 @@ export const setSessionTags = async (
   now: number,
 ): Promise<Outcome<Session>> => {
   const tenant = tenantOf(env, caller);
-  const { session } = await tenant.call("getSession", { tenantId: caller.tenantId, sessionId });
-  if (session === null) return sessionNotFound(sessionId);
-  if (session.state === "Archived") return sessionArchived(sessionId, "tags");
-  const { tagged } = await tenant.call("setSessionTags", { tenantId: caller.tenantId, sessionId, tags, now });
-  return tagged.kind === "Tagged" ? ok(tagged.session) : sessionNotFound(sessionId);
+  const { results } = await tenant.call("setBulkSessionTags", {
+    tenantId: caller.tenantId,
+    sessionIds: [sessionId],
+    tags,
+    now,
+  });
+  const result = results[0];
+  if (result === undefined) throw new Error(`Tag replacement omitted session ${sessionId}`);
+  return sessionTagOutcome(sessionId, result.tagged);
+};
+
+const sessionTagOutcome = (
+  sessionId: string,
+  tagged: TenantResult<"setBulkSessionTags">["results"][number]["tagged"],
+): Outcome<Session> => {
+  if (tagged.kind === "Tagged") return ok(tagged.session);
+  if (tagged.kind === "Archived") return sessionArchived(sessionId, "tags");
+  return sessionNotFound(sessionId);
 };
 
 const bulkSessionEdit = async (
@@ -983,9 +996,10 @@ const bulkSessionEdit = async (
     });
     return {
       results: results.map(({ sessionId, tagged }) => {
-        if (tagged.kind === "Tagged") return { kind: "Edited", sessionId, session: tagged.session };
-        const refusal = tagged.kind === "Archived" ? sessionArchived(sessionId, "tags") : sessionNotFound(sessionId);
-        return { kind: "Refused", sessionId, problem: refusal.problem };
+        const outcome = sessionTagOutcome(sessionId, tagged);
+        return outcome.ok
+          ? { kind: "Edited", sessionId, session: outcome.value }
+          : { kind: "Refused", sessionId, problem: outcome.problem };
       }),
     };
   }

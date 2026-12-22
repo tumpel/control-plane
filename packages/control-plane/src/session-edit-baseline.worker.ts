@@ -1,26 +1,40 @@
+import { BulkSessionEditResultSchema, type BulkSessionEditSchema } from "@tumpel/schemas";
+import { eq } from "drizzle-orm";
+import type { z } from "zod";
+import initialMigration from "../migrations/0001_init.sql";
+import tierMigration from "../migrations/0025_tenant_tier.sql";
+import limitsMigration from "../migrations/0027_tenant_limits.sql";
 import { durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
+
+export { EventChannel } from "./event-channel.ts";
+
 import { newId } from "./id.ts";
+import { personCaller } from "./identity.ts";
 import type { Env } from "./index.ts";
 import { meteredState } from "./metered-state.ts";
+import { rateLimited, type WriteRateRefusal } from "./rate-limit.ts";
+import type { RateLimitWaker } from "./rate-limit-wake.ts";
+import { handleSessions } from "./sessions.ts";
 import { Tenant } from "./tenant.ts";
+import type { TenantRequest, TenantResponse } from "./tenant-api.ts";
 import type { Rows } from "./usage-meter.ts";
 
 export class SessionEditBaseline extends Tenant {
   private readonly baselineRows: Rows[] = [];
+  private requestWrites = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.ctx = meteredState(this.ctx, this.baselineRows);
   }
 
-  override async fetch(): Promise<Response> {
-    const tenantId = this.ctx.id.name;
-    if (tenantId === undefined) throw new Error("The scenario tenant needs a name");
+  seed(snapshot = false): string {
     const now = Date.now();
     const sessionId = newId();
     const hostId = newId();
     const boxId = newId();
+    const turnId = newId();
     const db = durableDb(this.ctx.storage, tenantSchema);
     db.insert(tenantSchema.sessions)
       .values({
@@ -42,7 +56,7 @@ export class SessionEditBaseline extends Tenant {
       .run();
     db.insert(tenantSchema.turns)
       .values({
-        turnId: newId(),
+        turnId,
         sessionId,
         hostId,
         boxId,
@@ -54,20 +68,106 @@ export class SessionEditBaseline extends Tenant {
       })
       .run();
     db.insert(tenantSchema.sessionTags).values({ sessionId, tag: "release" }).run();
+    if (snapshot) {
+      const snapshotId = newId();
+      db.insert(tenantSchema.snapshots)
+        .values({
+          snapshotId,
+          sessionId,
+          boxId,
+          turnId,
+          snapshotSeq: 1,
+          storageKey: `${this.ctx.id.name}/${sessionId}/work/00000001-${snapshotId}`,
+          sizeBytes: 10,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run();
+    }
+    return sessionId;
+  }
 
-    this.baselineRows.length = 0;
+  override async handleForTenant(
+    request: TenantRequest,
+    writes: number,
+    waker: RateLimitWaker | null = null,
+  ): Promise<TenantResponse | WriteRateRefusal> {
+    this.requestWrites += writes;
+    return super.handleForTenant(request, writes, waker);
+  }
+
+  takeMeasurements(): { rows: number; writes: number } {
+    const rows = this.baselineRows.splice(0).reduce((total, cursor) => total + cursor.rowsWritten, 0);
+    const writes = this.requestWrites;
+    this.requestWrites = 0;
+    return { rows, writes };
+  }
+
+  snapshotCount(sessionId: string): number {
+    const { snapshots } = tenantSchema;
+    return durableDb(this.ctx.storage, tenantSchema).$count(snapshots, eq(snapshots.sessionId, sessionId));
+  }
+
+  override async fetch(): Promise<Response> {
+    const tenantId = this.ctx.id.name;
+    if (tenantId === undefined) throw new Error("The scenario tenant needs a name");
+    const sessionId = this.seed();
+    const now = Date.now();
+    this.takeMeasurements();
     const tagged = this.setSessionTags(tenantId, sessionId, ["release", "review"], now + 1);
-    const tagRows = this.baselineRows.reduce((total, cursor) => total + cursor.rowsWritten, 0);
+    const { rows: tagRows } = this.takeMeasurements();
 
-    this.baselineRows.length = 0;
     const archived = await this.archiveSession(tenantId, sessionId, now + 2);
-    const archiveRows = this.baselineRows.reduce((total, cursor) => total + cursor.rowsWritten, 0);
+    const { rows: archiveRows } = this.takeMeasurements();
     return Response.json({ tagged, tagRows, archived, archiveRows });
   }
 }
 
+type ScenarioEnv = Omit<Env, "TENANT"> & { TENANT: DurableObjectNamespace<SessionEditBaseline> };
+
+const measureBulkEdits = async (env: ScenarioEnv, tenantId: string): Promise<Response> => {
+  const statements = [initialMigration, tierMigration, limitsMigration]
+    .map((migration) => migration.replaceAll(/^--.*$/gm, ""))
+    .flatMap((migration) =>
+      migration
+        .split(";")
+        .map((statement) => statement.trim())
+        .filter(Boolean),
+    );
+  await env.DB.batch(statements.map((statement) => env.DB.prepare(statement)));
+  const tenant = env.TENANT.getByName(tenantId);
+  const first = await tenant.seed(true);
+  const second = await tenant.seed();
+  const missing = newId();
+  const caller = personCaller(tenantId, newId(), "Member");
+  const submit = async (edit: z.infer<typeof BulkSessionEditSchema>["edit"]) => {
+    await tenant.takeMeasurements();
+    const request = new Request("https://baseline.test/v1/sessions/bulk-edit", {
+      method: "POST",
+      body: JSON.stringify({ sessionIds: [first, missing, second, first], edit }),
+    });
+    const response = await handleSessions(
+      request,
+      new URL(request.url),
+      rateLimited(env, undefined),
+      async () => caller,
+    );
+    if (response?.status !== 200) throw new Error(`Bulk edit failed: ${await response?.text()}`);
+    return {
+      result: BulkSessionEditResultSchema.parse(await response.json()),
+      ...(await tenant.takeMeasurements()),
+    };
+  };
+  const tagged = await submit({ kind: "SetTags", tags: ["release", "review"] });
+  const archived = await submit({ kind: "Archive" });
+  const snapshots = await tenant.snapshotCount(first);
+  return Response.json({ first, second, missing, tagged, archived, snapshots });
+};
+
 export default {
   fetch(request, env): Promise<Response> {
-    return env.TENANT.getByName(newId()).fetch(request);
+    const tenantId = newId();
+    if (new URL(request.url).pathname === "/bulk") return measureBulkEdits(env, tenantId);
+    return env.TENANT.getByName(tenantId).fetch(request);
   },
-} satisfies ExportedHandler<Env>;
+} satisfies ExportedHandler<ScenarioEnv>;
