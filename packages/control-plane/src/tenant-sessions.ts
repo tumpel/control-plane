@@ -2373,9 +2373,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private waitingHeads(sessionIds: string[] | null): { turnId: string; createdAt: number }[] {
     const { queuedStarts } = tenantSchema;
     const placed = this.waitingSessions(sessionIds).flatMap((session) => {
+      if (session.state !== "Idle" && !isCold(session.state)) return [];
       const [head] = this.inFlightOf(session);
-      if (head?.state !== "Offered" || head.offer_sent === 1) return [];
-      return session.state === "Idle" || isCold(session.state)
+      return head?.state === "Offered" && head.offer_sent === 0
         ? [{ turnId: head.turn_id, createdAt: head.created_at }]
         : [];
     });
@@ -2671,19 +2671,17 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private inFlightOn(hostId: string): TurnRow[] {
     return this.records
-      .openSessions()
+      .openSessions(hostId)
       .flatMap((session) => this.inFlightOf(session))
       .filter((turn) => turn.host_id === hostId);
   }
 
-  private unheldTurns(hostId: string, heldTurnIds: string[]): TurnRow[] {
-    return this.inFlightOn(hostId).filter(
-      (turn) => turn.details.snapshotRequests.length === 0 && !heldTurnIds.includes(turn.turn_id),
-    );
+  private unheldTurns(turns: TurnRow[], heldTurnIds: string[]): TurnRow[] {
+    return turns.filter((turn) => turn.details.snapshotRequests.length === 0 && !heldTurnIds.includes(turn.turn_id));
   }
 
   private unheldRunningTurns(hostId: string, heldTurnIds: string[]): string[] {
-    return this.unheldTurns(hostId, heldTurnIds)
+    return this.unheldTurns(this.inFlightOn(hostId), heldTurnIds)
       .filter((turn) => turn.state === "Running")
       .map((turn) => turn.turn_id);
   }
@@ -2693,12 +2691,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     heldTurnIds: string[],
     heldSessionIds: string[],
   ): { dropped: string[]; waiting: number[] } {
-    for (const turn of this.inFlightOn(hostId)) {
+    const turns = this.inFlightOn(hostId);
+    for (const turn of turns) {
       if (heldTurnIds.includes(turn.turn_id)) this.records.updateTurn(turn.turn_id, { unheldHeartbeats: 0 });
     }
     const dropped: string[] = [];
     const waiting: number[] = [];
-    for (const turn of this.unheldTurns(hostId, heldTurnIds)) {
+    for (const turn of this.unheldTurns(turns, heldTurnIds)) {
       if (turn.state === "Running") dropped.push(turn.turn_id);
       else if (this.records.presentTurn(turn.turn_id).unheldHeartbeats === 1) {
         const warm = this.boxTurnBefore(turn) && heldSessionIds.includes(turn.session_id);
@@ -2965,8 +2964,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     heldSessionIds: string[],
     now: number,
   ): Promise<void> {
-    await this.releaseUnneededBoxes(hostId, heldSessionIds);
-    const onHost = this.records.openSessions(hostId).filter(({ sessionId }) => !heldSessionIds.includes(sessionId));
+    const open = this.records.openSessions(hostId);
+    const onHost = open.filter(({ sessionId }) => !heldSessionIds.includes(sessionId));
     this.records.transaction(() => {
       for (const session of onHost) {
         const kept = session.details.suspendedBox !== undefined;
@@ -2976,6 +2975,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       }
     });
     const requests = onHost.flatMap((session) => this.openRequests(session));
+    await this.releaseUnneededBoxes(hostId, open, heldSessionIds);
     if (requests.length > 0) {
       const host = await this.hostName(tenantId, hostId);
       const detail = `host ${host} reported the boxes it holds and the box of this snapshot was not among them, so the snapshot is gone`;
@@ -2985,10 +2985,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     await this.offerRoomedSetup(tenantId, hostId, "Fail");
   }
 
-  private async releaseUnneededBoxes(hostId: string, heldSessionIds: string[]): Promise<void> {
-    const unneeded = this.records
-      .sessions(heldSessionIds)
-      .filter(({ hostId: on, state }) => on === hostId && (state === "Stopped" || state === "Archived"));
+  private async releaseUnneededBoxes(hostId: string, open: SessionRecord[], heldSessionIds: string[]): Promise<void> {
+    const held = open.filter(({ sessionId }) => heldSessionIds.includes(sessionId));
+    const closed = heldSessionIds.filter((sessionId) => !held.some((session) => session.sessionId === sessionId));
+    const unneeded = [...held, ...this.records.sessions(closed)].filter(
+      ({ hostId: on, state }) => on === hostId && (state === "Stopped" || state === "Archived"),
+    );
     for (const { sessionId, boxId } of unneeded) await this.host(hostId).send({ type: "BoxDiscard", sessionId, boxId });
   }
 
@@ -5157,7 +5159,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const buildSessions = db.select({ sessionId: configurationPrebuilds.sessionId }).from(configurationPrebuilds);
     const builds = new Set(buildSessions.all().map(({ sessionId }) => sessionId));
     const stale = this.staleHosts();
-    const matches = ({ session, lastTurn: last }: SessionView): boolean => {
+    const matches = (session: SessionRecord): boolean => {
       const { details } = session;
       const shown =
         UNKNOWN_SESSION_STATES.includes(session.state) && stale.has(session.hostId) ? "Unknown" : session.state;
@@ -5166,7 +5168,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return (
         (state === undefined || shown === state) &&
         (host === undefined || session.hostId === host) &&
-        (lastTurn === undefined || last.updated_at <= lastTurn) &&
+        (lastTurn === undefined || this.presentTurnRow(session.lastTurnId).updated_at <= lastTurn) &&
         (filter.tags ?? []).every((tag) => details.tags.includes(tag)) &&
         (trigger === undefined || details.trigger?.triggerId === trigger) &&
         (persona === undefined || session.personaId === persona) &&
@@ -5229,8 +5231,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
     const open = this.records
       .openSessions()
-      .map((session) => this.sessionView(session))
-      .filter(matches);
+      .filter(matches)
+      .map((session) => this.sessionView(session));
     const closedIds = db
       .select({ sessionId: sessionRecords.sessionId })
       .from(sessionRecords)
