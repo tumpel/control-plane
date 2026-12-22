@@ -44,7 +44,7 @@ import {
   type HarnessCatalogEntry,
   pinnedEntry,
 } from "./harness-catalog.ts";
-import { type CredentialRefusal, harnessCredentialOf } from "./harness-credentials.ts";
+import { type CredentialRefusal, harnessCredentialOf, unsupportedModel } from "./harness-credentials.ts";
 import { type HostRecord, hostOf, listHostRecords, type Outcome } from "./hosts.ts";
 import { issues, json, noContent, type Parsed, parseBody, problem, queryOf, type Refused, refuse } from "./http.ts";
 import { type Caller, whoamiOf } from "./identity.ts";
@@ -445,14 +445,14 @@ export const checkStart = (check: StartCheck): Accepted<HarnessCatalogEntry> | C
       ),
     };
   }
-  const support = credential?.credential.modelSupport;
-  if (credential !== undefined && support?.kind === "Listed" && !support.models.includes(check.model)) {
+  const unsupported = unsupportedModel(credential, check.model);
+  if (unsupported !== null) {
     return {
       kind: "ModelUnsupported",
       ...refuse(422, {
         code: "InvalidRequest",
         title: "Model not listed for the credential",
-        detail: `persona ${persona.name} runs ${persona.harness} with ${credential.member.name}, which takes only ${support.models.join(", ")}; ${check.model} is not one of them`,
+        detail: `persona ${persona.name} runs ${persona.harness} with ${unsupported.name}, which takes only ${unsupported.allowed.join(", ")}; ${check.model} is not one of them`,
         fix: "Start again with one of the listed models",
       }),
     };
@@ -591,7 +591,7 @@ export type SendFailure =
         | "ConnectorDisconnected";
     })
   | (Refused<PlacementRefusalCode> & { kind: "Unplaced" })
-  | (Refused & { kind: "CredentialRefused" })
+  | (Refused & { kind: "CredentialRefused" | "ModelUnsupported" })
   | (Refused & { kind: "SecretSetUnionRefused" });
 
 export const refusalCode = (reply: StartFailure | SendFailure): z.infer<typeof StartRefusalSchema>["code"] | null => {
@@ -927,14 +927,16 @@ export const sendFailure = (
   if (sent.kind === "ConnectorDisconnected") return { kind: sent.kind, ...connectorDisconnected(sent.names) };
   if (sent.kind === "SecretSetUnionRefused") return secretUnionConflict(sent);
   if (sent.kind === "Stopping") throw new Error(`session ${sessionId} refused a send as Stopping, which waits instead`);
+  const owner = `the secret set of persona ${sent.personaId}`;
+  if (sent.refusal.kind === "ModelUnsupported") {
+    return {
+      kind: sent.refusal.kind,
+      ...refuse(422, credentialProblem(sent.refusal, owner, session.harness, "send again")),
+    };
+  }
   return {
     kind: sent.kind,
-    ...credentialRefused(
-      ExpiredCredentialRefusalSchema.parse(sent.refusal),
-      `the secret set of persona ${sent.personaId}`,
-      session.harness,
-      "send again",
-    ),
+    ...credentialRefused(ExpiredCredentialRefusalSchema.parse(sent.refusal), owner, session.harness, "send again"),
   };
 };
 
