@@ -5546,8 +5546,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected async readTurn(tenantId: string, turnId: string): Promise<Turn | null> {
     const row = this.turnRow(turnId);
     if (row === null) return this.queuedTurn(tenantId, turnId);
+    const session = this.records.presentSession(row.session_id);
     const read = { ...row, line_count: await this.lineCount(tenantId, row) };
-    return toTurn(tenantId, read, this.records.presentSession(row.session_id), this.staleHosts());
+    return toTurn(tenantId, read, session, this.staleHosts());
   }
 
   private presentTurn(tenantId: string, turnId: string): Turn {
