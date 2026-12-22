@@ -6,10 +6,11 @@ import type { D1Database } from "@cloudflare/workers-types/index.ts";
 import { GuestProtocol, TenantApiProtocol } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
 import { type Channel, dial } from "../../control-plane-test/test/channel.ts";
-import { runTurn, storeSnapshot } from "../../control-plane-test/test/turns.ts";
+import { claimTurn, finishTurn, runTurn, storeSnapshot, type TurnOffer } from "../../control-plane-test/test/turns.ts";
 import { linkInstallation, storeApp } from "../src/github-store.ts";
+import { CLAUDE_CODE_VERSION } from "../src/harness-catalog.ts";
 import { keyStoreOf } from "../src/key-store.ts";
-import { baseManifestKey, CURRENT_RELEASE_KEY } from "../src/releases.ts";
+import { baseManifestKey, CURRENT_RELEASE_KEY, kernelKey, RELEASE_CACHE_MS, rootfsKey } from "../src/releases.ts";
 import { type Bucket, listenBlockStore } from "./block-store.ts";
 import { listenGitHubStub } from "./github-stub.ts";
 import { localBaseManifest, localRelease } from "./release.ts";
@@ -19,6 +20,7 @@ type LocalEnv = {
   STORE: Bucket;
   R2_BUCKET_NAME: string;
   RELEASES: Bucket;
+  HOST: { getByName(name: string): { pass(ms: number, hostId: string): Promise<number> } };
   TENANT: { getByName(name: string): { handle(request: object): Promise<object>; ring(): Promise<void> } };
 };
 
@@ -54,6 +56,7 @@ const harness = createTestHarness({
 const worker = harness.getWorker();
 let env: LocalEnv;
 let host: Channel;
+let personaId: string;
 
 const store = async (statement: string): Promise<unknown[]> =>
   (await worker.getDurableObjectStorage("TENANT", { name: "tenant" })).exec(statement);
@@ -67,12 +70,16 @@ const publish = async (releaseVersion: string, imageDigest: string): Promise<obj
   const put = (key: string, value: object) => env.RELEASES.put(key, new TextEncoder().encode(JSON.stringify(value)));
   const release = localRelease();
   const bases = release.bases.map((base) => ({ ...base, imageDigest }));
-  for (const base of bases) await put(baseManifestKey(base), { ...localBaseManifest(), imageDigest });
+  for (const base of bases) {
+    await put(baseManifestKey(base), { ...localBaseManifest(), imageDigest });
+    await put(rootfsKey(base), {});
+    await put(kernelKey(base), {});
+  }
   await put(CURRENT_RELEASE_KEY, { ...release, releaseVersion, bases });
   return bases[0];
 };
 
-const call = async (operation: string, input: object): Promise<void> => {
+const call = async (operation: string, input: object): Promise<unknown> => {
   const request = {
     tenantApiVersion: TenantApiProtocol.Version,
     operation,
@@ -80,10 +87,12 @@ const call = async (operation: string, input: object): Promise<void> => {
   };
   const answer = await env.TENANT.getByName("tenant").handle(request);
   assert.ok("result" in answer, JSON.stringify(answer));
+  return answer.result;
 };
 
 const release = async (releaseVersion: string, imageDigest: string): Promise<void> => {
   const baseImage = await publish(releaseVersion, imageDigest);
+  await env.HOST.getByName("host").pass(RELEASE_CACHE_MS, "host");
   await call("baseImageReleased", { releaseVersion, baseImage });
   await env.TENANT.getByName("tenant").ring();
 };
@@ -94,6 +103,35 @@ const finishBuild = async (): Promise<void> => {
   const { sessionId, boxId } = await host.next("BoxTeardown");
   await host.send({ type: "BoxGone", sessionId, boxId });
 };
+
+const caller = { kind: "Person", principalId: "principal" };
+
+const start = async (noPrebuild: boolean): Promise<string> => {
+  const { started } = (await call("startSession", {
+    input: {
+      principalId: "principal",
+      startedBy: caller,
+      hosts: [],
+      harness: "ClaudeCode",
+      harnessVersion: CLAUDE_CODE_VERSION,
+      endpoint: "http://api.localhost",
+      start: { personaId, repository: "local-user/sandbox", model: "haiku", prompt: "First", noPrebuild },
+    },
+  })) as { started: { started: { session: { sessionId: string } } } };
+  return started.started.session.sessionId;
+};
+
+const suspend = async (offer: TurnOffer): Promise<void> => {
+  await finishTurn(offer, host);
+  await store(`UPDATE session_records SET details = json_set(details, '$.due.dueAt', 1)
+    WHERE session_id = '${offer.sessionId}'`);
+  await env.TENANT.getByName("tenant").ring();
+  const { sessionId, boxId } = await host.next("BoxSuspend");
+  await host.send({ type: "BoxSuspended", sessionId, boxId, diskBytes: 1 });
+};
+
+const bootedOn = ({ image }: TurnOffer): string =>
+  image.kind === "Layered" ? image.base.imageDigest : image.imageDigest;
 
 before(async () => {
   const { url } = await harness.listen();
@@ -116,6 +154,29 @@ before(async () => {
   const guestProtocol = { guestProtocolOldest: GuestProtocol.Oldest, guestProtocolVersion: GuestProtocol.Version };
   host = dial({ origin: url.href, hostId: "host", key: keys.privateKey, guestProtocol });
   await host.welcome;
+  const { written: secretSet } = (await call("createSecretSet", {
+    caller,
+    secretSet: {
+      name: "agent",
+      secrets: [{ kind: "ApiKey", name: "ANTHROPIC_API_KEY", provider: "Anthropic", value: "sk-ant-local" }],
+    },
+    githubUser: null,
+  })) as { written: { value: { secretSetId: string } } };
+  const { written: persona } = (await call("createPersona", {
+    caller,
+    persona: {
+      name: "agent",
+      harness: "ClaudeCode",
+      secretSetIds: [secretSet.value.secretSetId],
+      connectorIds: [],
+      boxMemoryMib: 2048,
+      boxDiskMib: 1024,
+      boxRetention: "Auto",
+      tumpelMcp: false,
+      files: [],
+    },
+  })) as { written: { value: { personaId: string } } };
+  personaId = persona.value.personaId;
 });
 
 after(async () => {
@@ -167,4 +228,47 @@ test("a release keeps the rebuild an Owner asked for while it waits", async () =
   await release("0.0.5", "b".repeat(64));
   const running = await store("SELECT started_by FROM prebuild_records WHERE state <> 'Done'");
   assert.deepEqual(running, [{ started_by: '{"kind":"Person","principalId":"principal"}' }]);
+});
+
+const wake = async (offer: TurnOffer): Promise<TurnOffer> => {
+  await call("sendTurn", { sessionId: offer.sessionId, send: { prompt: "Next" }, hosts: [], caller });
+  const woken = await host.next("TurnOffer");
+  assert.equal(woken.sessionId, offer.sessionId);
+  await host.send({ type: "TurnClaim", turnId: woken.turnId, boxId: woken.boxId, retainedDisk: true });
+  await host.next("TurnClaimed");
+  await finishTurn(woken, host);
+  return woken;
+};
+
+const archive = async ({ sessionId, boxId }: TurnOffer): Promise<void> => {
+  await call("archiveSession", { sessionId });
+  await host.send({ type: "BoxGone", sessionId, boxId });
+};
+
+test("a suspended session wakes on the base image its disk was booted on after a newer release", async () => {
+  await finishBuild();
+  await store("UPDATE prebuild_configurations SET rebuild_on_base_image_change = 0");
+  const [booted, newer] = ["b".repeat(64), "c".repeat(64)];
+  await start(true);
+  const first = await claimTurn(host);
+  assert.equal(bootedOn(first), booted);
+  await suspend(first);
+
+  await release("0.0.6", newer);
+  const woken = await wake(first);
+  await archive(woken);
+  assert.equal(bootedOn(woken), booted);
+});
+
+test("a suspended session wakes on its prebuild's base image after the tenant dropped it", async () => {
+  await start(false);
+  const first = await claimTurn(host);
+  assert.deepEqual([bootedOn(first), first.prebuildLayers.length], ["b".repeat(64), 1]);
+  await suspend(first);
+
+  await call("updatePrebuildSettings", { patch: { keptBaseImages: 1 } });
+  await release("0.0.7", "d".repeat(64));
+  const woken = await wake(first);
+  await archive(woken);
+  assert.equal(bootedOn(woken), "b".repeat(64));
 });
