@@ -50,6 +50,9 @@ console.log(`TUMPEL_PROOF_TENANT_ID=${await derivedId("tenant", edge.clientId)}`
 console.log(`TUMPEL_API_URL=${edge.origin}`);
 
 const stop = (): void => {
+  for (const { level, message } of harness.getLogs()) {
+    if (level === "error" || level === "warn") process.stderr.write(`[worker ${level}] ${message}\n`);
+  }
   harness.close().then(() => process.exit(0));
 };
 process.once("SIGTERM", stop);
