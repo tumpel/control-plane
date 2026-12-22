@@ -31,23 +31,25 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const { GITHUB_REPOSITORY: repository, SHA: sha } = process.env;
   const run = (command, ...args) => execFileSync(command, args, { encoding: "utf8", maxBuffer: Infinity });
   const gh = (...args) => JSON.parse(run("gh", "api", ...args));
-  const open = gh("--paginate", "--slurp", `repos/${repository}/pulls?state=open&per_page=100`).flat();
-  const [pull, other] = open.filter((candidate) => candidate.head.sha === sha);
-  if (pull) {
+  const list = (path) => gh("--paginate", "--slurp", `repos/${repository}/${path}`).flat();
+  const judge = (pull) => {
     run("git", "fetch", "--quiet", "origin", sha);
     const diff = run("git", "diff", "--name-only", "--no-renames", "-z", `origin/${pull.base.ref}...${sha}`);
-    const [verdict, reviewer] = docsOnly(diff.split("\0").filter(Boolean))
-      ? [humanVerdict, "a maintainer's approval"]
-      : [agentVerdict, "agent review"];
-    const reviews = gh("--paginate", "--slurp", `repos/${repository}/pulls/${pull.number}/reviews`).flat();
-    const review = other ? undefined : latestVerdict(reviews, sha, verdict);
-    const state = review ? verdict(review) : "pending";
-    const statuses = gh(`repos/${repository}/commits/${sha}/statuses`);
-    const current = statuses.find((status) => status.context === "agent-review");
+    const docs = docsOnly(diff.split("\0").filter(Boolean));
+    const verdict = docs ? humanVerdict : agentVerdict;
+    const review = latestVerdict(list(`pulls/${pull.number}/reviews`), sha, verdict);
+    if (!review) return ["pending", `Waiting for ${docs ? "a maintainer's approval" : "agent review"}`, pull.html_url];
+    const state = verdict(review);
+    const outcome = state === "success" ? "Approved by" : "Changes requested by";
+    return [state, `${outcome} ${review.user.login}`, review.html_url];
+  };
+  const [pull, other] = list("pulls?state=open&per_page=100").filter((open) => open.head.sha === sha);
+  if (pull) {
+    const [state, description, url] = other
+      ? ["pending", "Several open pull requests share this commit", pull.html_url]
+      : judge(pull);
+    const current = list(`commits/${sha}/statuses?per_page=100`).find((status) => status.context === "agent-review");
     if (!keeps(current, state)) {
-      const waiting = other ? "Several open pull requests share this commit" : `Waiting for ${reviewer}`;
-      const outcome = state === "success" ? "Approved by" : "Changes requested by";
-      const description = review ? `${outcome} ${review.user.login}` : waiting;
       gh(
         `repos/${repository}/statuses/${sha}`,
         "-f",
@@ -57,7 +59,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         "-f",
         `description=${description}`,
         "-f",
-        `target_url=${review?.html_url ?? pull.html_url}`,
+        `target_url=${url}`,
       );
     }
   }
