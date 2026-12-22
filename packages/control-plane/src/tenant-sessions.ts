@@ -81,6 +81,7 @@ import type {
 import {
   ANTIGRAVITY_CHANNEL_PROTOCOL,
   PREBUILD_CHANNEL_PROTOCOL,
+  RETAINED_DISK_CHANNEL_PROTOCOL,
   UNNAMED_MODEL_CHANNEL_PROTOCOL,
 } from "./channel/protocol.ts";
 import { SETUP_BOX } from "./claude-setup.ts";
@@ -6013,7 +6014,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
   }
 
-  private ranBox(session: SessionRow, boxId: string, hostId: string): boolean {
+  private ranBox(session: Pick<SessionRow, "session_id">, boxId: string, hostId: string): boolean {
     return (
       durableDb(this.ctx.storage, tenantSchema)
         .select({ turnId: turns.turnId })
@@ -7357,15 +7358,24 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return { type: "TurnWithdrawn", turnId: turn.turn_id };
     }
     const now = Date.now();
+    const reportsDisk = (this.hostHeadroom(hostId)?.channel_protocol ?? 0) >= RETAINED_DISK_CHANNEL_PROTOCOL;
     this.ctx.storage.transactionSync(() => {
-      const { sessions } = tenantSchema;
+      const { sessions, suspendedDisks } = tenantSchema;
       const db = durableDb(this.ctx.storage, tenantSchema);
       db.update(turns).set({ state: "Running", updatedAt: now }).where(eq(turns.turnId, turn.turn_id)).run();
       db.update(sessions)
         .set({ state: "Running", updatedAt: now })
         .where(eq(sessions.sessionId, turn.session_id))
         .run();
-      this.recordBoot(turn, message.retainedDisk === true, now);
+      const suspended = db
+        .delete(suspendedDisks)
+        .where(eq(suspendedDisks.sessionId, turn.session_id))
+        .returning({ boxId: suspendedDisks.boxId })
+        .get();
+      const retained = reportsDisk
+        ? message.retainedDisk === true
+        : suspended !== undefined && this.ranBox(turn, suspended.boxId, hostId);
+      this.recordBoot(turn, retained, now);
       this.appendEvent({ event: "TurnStarted", turnId: turn.turn_id, sessionId: turn.session_id }, now);
       this.prebuildBuilding(turn.session_id, now);
     });

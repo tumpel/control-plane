@@ -535,7 +535,38 @@ test("an Owner creates the GitHub App, installs it on an account and lists the r
   );
 });
 
-test("a woken session keeps its prebuild reading on its retained disk and reads the offered boot on a fresh one", async () => {
+test("a woken session keeps its Hit on its retained disk and reads the offered boot on a fresh one", async () => {
+  const layerHost = async (name: string) => {
+    const { hostId, dial } = await enrolTestHost(run, "Open", name);
+    const on = dial(undefined, {
+      guestProtocolOldest: GuestProtocol.Oldest,
+      guestProtocolVersion: GuestProtocol.Version,
+    });
+    after(() => on.close());
+    await on.welcome;
+    return { on, path: { params: { path: { hostId } } } };
+  };
+  const place = async (placement: "Open" | "Paused") =>
+    must(
+      await run.api.PATCH("/v1/hosts/{hostId}", { params: { path: { hostId: host.hostId } }, body: { placement } }),
+      "PATCH /v1/hosts/{hostId}",
+    );
+  await place("Paused");
+
+  const builder = await layerHost("build-host");
+  const repository = "local-user/sandbox";
+  const { prebuildConfigurationId } = must(
+    await run.api.POST("/v1/prebuild-configurations", {
+      body: { repository, branch: "main", secretSetIds: [], automaticBuilds: false, rebuildOnBaseImageChange: false },
+    }),
+    "POST /v1/prebuild-configurations",
+  );
+  run.ledger.record("PrebuildConfiguration", prebuildConfigurationId);
+  await runTurn(builder.on);
+  must(await run.api.POST("/v1/hosts/{hostId}/revoke", builder.path), "POST /v1/hosts/{hostId}/revoke");
+  const [prebuild] = must(await run.api.GET("/v1/prebuilds"), "GET /v1/prebuilds").items;
+  if (prebuild === undefined) assert.fail("the build left no prebuild");
+
   const persona = must(
     await run.api.POST("/v1/personas", {
       body: {
@@ -549,7 +580,7 @@ test("a woken session keeps its prebuild reading on its retained disk and reads 
     "POST /v1/personas",
   );
   run.ledger.record("Persona", persona.personaId);
-  const repository = "local-user/sandbox";
+  const { on, path: waking } = await layerHost("wake-host");
   const { sessionId } = must(
     await run.api.POST("/v1/sessions", {
       body: {
@@ -564,32 +595,36 @@ test("a woken session keeps its prebuild reading on its retained disk and reads 
   ).session;
   run.ledger.record("Session", sessionId);
   const session = { params: { path: { sessionId } } };
-  const reading = async () => {
-    const { prebuildLayer } = must(await run.api.GET("/v1/sessions/{sessionId}", session), "GET session");
-    const read = SessionPrebuildLayerSchema.parse(prebuildLayer);
-    return read.layer === "None" ? read.reason : read.layer;
-  };
+  const reading = async () =>
+    SessionPrebuildLayerSchema.parse(
+      must(await run.api.GET("/v1/sessions/{sessionId}", session), "GET /v1/sessions/{sessionId}").prebuildLayer,
+    );
   const suspendAndSend = async (offer: TurnOffer, prompt: string): Promise<TurnOffer> => {
-    await finishTurn(offer);
-    const { boxId } = await channel.next("BoxSuspend");
-    await channel.send({ type: "BoxSuspended", sessionId, boxId, diskBytes: 1 });
+    await finishTurn(offer, on);
+    const { boxId } = await on.next("BoxSuspend");
+    await on.send({ type: "BoxSuspended", sessionId, boxId, diskBytes: 1 });
     must(
       await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt } }),
       "POST /v1/sessions/{sessionId}/turns",
     );
-    return channel.next("TurnOffer");
+    return on.next("TurnOffer");
   };
 
-  const first = await claimTurn();
-  assert.equal(await reading(), "NotOnboarded");
+  const first = await claimTurn(on);
+  await on.send({
+    type: "TurnRepositoryReady",
+    turnId: first.turnId,
+    prebuildInputDigest: prebuild.key.inputDigest,
+  });
+  const [layer] = first.prebuildLayers;
+  const hit = { layer: "Hit", prebuildId: prebuild.prebuildId, layerDigest: layer?.digest };
+  assert.deepEqual(await reading(), hit);
 
-  const { prebuildConfigurationId } = must(
-    await run.api.POST("/v1/prebuild-configurations", {
-      body: { repository, branch: "main", secretSetIds: [], automaticBuilds: false, rebuildOnBaseImageChange: false },
-    }),
-    "POST /v1/prebuild-configurations",
-  );
-  run.ledger.record("PrebuildConfiguration", prebuildConfigurationId);
+  const woken = await suspendAndSend(first, "Second");
+  await on.send({ type: "TurnClaim", turnId: woken.turnId, boxId: woken.boxId, retainedDisk: true });
+  await on.next("TurnClaimed");
+  assert.deepEqual(await reading(), hit);
+
   must(
     await run.api.PUT("/v1/prebuild-configurations/{prebuildConfigurationId}/status", {
       params: { path: { prebuildConfigurationId } },
@@ -597,23 +632,20 @@ test("a woken session keeps its prebuild reading on its retained disk and reads 
     }),
     "PUT /v1/prebuild-configurations/{prebuildConfigurationId}/status",
   );
-
-  const woken = await suspendAndSend(first, "Second");
-  await channel.send({ type: "TurnClaim", turnId: woken.turnId, boxId: woken.boxId, retainedDisk: true });
-  await channel.next("TurnClaimed");
-  assert.equal(await reading(), "NotOnboarded");
-
   const fresh = await suspendAndSend(woken, "Third");
-  assert.equal(await reading(), "NotOnboarded");
-  await channel.send({ type: "TurnClaim", turnId: fresh.turnId, boxId: fresh.boxId });
-  await channel.next("TurnClaimed");
-  assert.equal(await reading(), "Inactive");
+  assert.deepEqual(await reading(), hit);
+  await on.send({ type: "TurnClaim", turnId: fresh.turnId, boxId: fresh.boxId });
+  await on.next("TurnClaimed");
+  const absent = await reading();
+  assert.equal(absent.layer === "None" ? absent.reason : absent.layer, "Inactive");
 
-  await finishTurn(fresh);
+  await finishTurn(fresh, on);
   must(await run.api.POST("/v1/sessions/{sessionId}/archive", session), "POST /v1/sessions/{sessionId}/archive");
-  const discard = await channel.next("BoxDiscard");
+  const discard = await on.next("BoxDiscard");
   assert.deepEqual({ sessionId: discard.sessionId, boxId: discard.boxId }, { sessionId, boxId: fresh.boxId });
-  await channel.send({ type: "BoxGone", sessionId, boxId: fresh.boxId });
+  await on.send({ type: "BoxGone", sessionId, boxId: fresh.boxId });
+  must(await run.api.POST("/v1/hosts/{hostId}/revoke", waking), "POST /v1/hosts/{hostId}/revoke");
+  await place("Open");
 });
 
 test("a host short of memory frees the next idle box when the oldest one cannot store its snapshot", async () => {
