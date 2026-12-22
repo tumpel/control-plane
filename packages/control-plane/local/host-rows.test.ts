@@ -17,6 +17,7 @@ type HostStub = {
   askSnapshot(order: object, request: SnapshotRequest): Promise<string>;
   askedSnapshots(): Promise<SnapshotRequest[]>;
   restart(): Promise<void>;
+  runPreviousRelease(previous: boolean): Promise<void>;
   holdAsk(): Promise<void>;
   askStarted(): Promise<void>;
   finishAsk(): Promise<void>;
@@ -86,23 +87,23 @@ const SESSION_DETAILS = JSON.stringify({
 });
 const TURN_DETAILS = JSON.stringify({ ...emptyTurnDetails, model: "model", modelSource: "Call" });
 
-const session = (sessionId: string, hostId: string, state: string): string =>
-  `INSERT INTO session_records (session_id, is_open, state, entered_at, principal_id, persona_id, repository, harness, harness_version,
+const session = (sessionId: string, hostId: string, state: string, openTurnId?: string): string => {
+  const details =
+    openTurnId === undefined
+      ? SESSION_DETAILS
+      : JSON.stringify({ ...JSON.parse(SESSION_DETAILS), newestTurnId: openTurnId, openTurnIds: [openTurnId] });
+  return `INSERT INTO session_records (session_id, is_open, state, entered_at, principal_id, persona_id, repository, harness, harness_version,
      model, host_id, box_id, box_memory_mib, box_disk_mib, last_turn_id, last_turn_state, last_turn_at, created_at, updated_at, details)
    VALUES ('${sessionId}', ${state === "Archived" ? 0 : 1}, '${state}', 1, 'principal', 'persona', 'https://github.com/a/b', 'ClaudeCode', '1',
-     'model', '${hostId}', 'box', 4096, 20480, 'turn', 'Completed', 1, 1, 1, '${SESSION_DETAILS}')`;
+     'model', '${hostId}', 'box', 4096, 20480, '${openTurnId ?? "turn"}', '${openTurnId === undefined ? "Completed" : "Open"}', 1, 1, 1, '${details}')`;
+};
 
 const runTurn = async (turnId: string, hostId: string, details: object = {}): Promise<void> => {
-  await store(session(turnId, hostId, "Running"));
+  await store(session(turnId, hostId, "Running", turnId));
   await store(
     `INSERT INTO turn_records (turn_id, session_id, is_open, state, phase, phase_at, host_id, box_id, created_at, updated_at, prompt, details)
      VALUES ('${turnId}', '${turnId}', 1, 'Running', 'Working', 1, '${hostId}', 'box', 1, 1, 'prompt',
        '${JSON.stringify({ ...JSON.parse(TURN_DETAILS), ...details })}')`,
-  );
-  await store(
-    `UPDATE session_records SET last_turn_id = '${turnId}', last_turn_state = 'Open',
-       details = json_set(details, '$.newestTurnId', '${turnId}', '$.openTurnIds', json_array('${turnId}'))
-     WHERE session_id = '${turnId}'`,
   );
 };
 
@@ -554,6 +555,33 @@ test("a snapshot that arrives while a stop takes over its order is stored", asyn
   await answered;
   assert.equal((await channel.next("BoxTeardown")).sessionId, "crossed-stop");
   assert.deepEqual(await ended("crossed-stop"), { state: "Failed", reason: "SnapshotNotStored", stored: 1, failed: 0 });
+});
+
+test("a turn that hits its plan limit is sent again at the reset when its host object still runs the previous release", async (t) => {
+  await enrol("limited");
+  await runTurn("limited", "limited");
+  const channel = await dial("limited");
+  t.after(channel.close);
+  const host = env.HOST.getByName("limited");
+  t.after(() => host.runPreviousRelease(false));
+  await host.runPreviousRelease(true);
+  await assert.rejects(async () => host.askedSnapshots(), /does not implement the method/);
+  const resetsAt = new Date((await pass("limited", 0)) + 3_600_000).toISOString();
+  await channel.send({
+    type: "TurnFailed",
+    turnId: "limited",
+    reason: "PlanLimitReached",
+    detail: "limit reached",
+    failedAt,
+    resetsAt,
+  });
+  assert.deepEqual(await ended("limited"), { state: "Failed", reason: "PlanLimitReached", stored: 0, failed: 0 });
+  const { resendAt } = await rowsIn(
+    "TENANT",
+    "tenant",
+    "SELECT json_extract(details, '$.resend.resendAt') AS resendAt FROM session_records WHERE session_id = 'limited'",
+  );
+  assert.equal(resendAt, resetsAt);
 });
 
 test("an eviction and a revoke during a snapshot end the turn SnapshotNotStored", async (t) => {

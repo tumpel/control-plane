@@ -58,6 +58,7 @@ import type { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import { boundedTo, turnFailureDetail } from "./bounded-detail.ts";
 import { HOLDS_CHANNEL_PROTOCOL, preparedOffer } from "./channel/control.ts";
+import { predatesAskedSnapshots } from "./channel/failure.ts";
 import type {
   BootImage,
   BoxHold,
@@ -723,6 +724,18 @@ type TurnHandoff = Handoff & { type: "TurnHandoff" };
 type StaleHosts = ReadonlyMap<string, number>;
 const NONE_STALE: StaleHosts = new Map();
 type ColdSessionState = "Stopped" | "Suspended" | "Archived";
+
+type TurnEnding = [
+  tenantId: string,
+  turnId: string,
+  reason: TurnFailureReason,
+  detail: string,
+  failedAt: string,
+  sessionState?: "Idle" | "Failed" | "Stopping" | ColdSessionState,
+  resetsAt?: string,
+  advancesStreak?: boolean,
+  cancels?: boolean,
+];
 type Placed = Pick<SessionRow, "host_id" | "box_id">;
 const lastResult = (readResult: ReadHarnessResult, lines: readonly unknown[]): HarnessResult | null => {
   for (const line of lines.toReversed()) {
@@ -2911,7 +2924,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (turnIds.length === 0) return;
     const host = await this.hostName(tenantId, hostId);
     for (const turnId of turnIds)
-      await this.failTurn(
+      await this.endFailedTurn(
         tenantId,
         turnId,
         "HostDropped",
@@ -3053,7 +3066,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (turnIds.length === 0) return;
     const host = await this.hostName(tenantId, hostId);
     for (const turnId of turnIds)
-      await this.failTurn(
+      await this.endFailedTurn(
         tenantId,
         turnId,
         "BoxLost",
@@ -3465,7 +3478,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     for (const { turnId, unanswered } of inFlight) {
       const reason = unanswered ? "SnapshotNotStored" : "HostRevoked";
       const detail = unanswered ? `${snapshotDetail}, so the session failed; start a new session to go on` : turnDetail;
-      await this.failTurn(tenantId, turnId, reason, detail, iso(now), "Failed");
+      await this.endFailedTurn(tenantId, turnId, reason, detail, iso(now), "Failed");
     }
     db.delete(hostDrains).where(eq(hostDrains.hostId, hostId)).run();
     await this.offerHeld(tenantId, null);
@@ -3773,7 +3786,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async ordersOut(hostId: string): Promise<SnapshotRequest[]> {
     if (this.unheldRunningTurns(hostId, []).length === 0) return [];
-    const asked = await this.host(hostId).askedSnapshots();
+    const asked = await this.host(hostId)
+      .askedSnapshots()
+      .catch((error: unknown): SnapshotRequest[] => {
+        if (predatesAskedSnapshots(error)) return [];
+        throw error;
+      });
     return asked.filter(
       (request) => this.records.turn(request.turnId)?.hostId === hostId && this.askedByHostOnly(request),
     );
@@ -5377,7 +5395,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const detail = `host ${host} answered BoxGone for box ${session.box_id} while the session was ${session.state}, so the box and the work it held since the last snapshot are gone`;
       await this.snapshotsGone(tenantId, requests, detail, "Stopped", now);
       for (const { turn_id: turnId } of unasked)
-        await this.failTurn(tenantId, turnId, "BoxLost", `${detail}; send the turn again`, iso(now), "Stopped");
+        await this.endFailedTurn(tenantId, turnId, "BoxLost", `${detail}; send the turn again`, iso(now), "Stopped");
     }
     const current = this.sessionRow(session.session_id);
     if (current?.box_id !== session.box_id || current.host_id !== hostId || current.state === "Archived") return;
@@ -6710,7 +6728,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     detail: string,
     sessionState: "Idle" | "Stopped" = "Idle",
   ): Promise<void> {
-    await this.failTurn(
+    await this.endFailedTurn(
       tenantId,
       request.turnId,
       "SnapshotNotStored",
@@ -6857,7 +6875,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
   }
 
-  private async failTurn(
+  private async failTurn(...ending: TurnEnding): Promise<void> {
+    const [, turnId] = ending;
+    await this.adoptOrderOf(turnId);
+    await this.endFailedTurn(...ending);
+  }
+
+  private async endFailedTurn(
     tenantId: string,
     turnId: string,
     reason: TurnFailureReason,
@@ -6868,7 +6892,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     advancesStreak?: boolean,
     cancels = false,
   ): Promise<void> {
-    await this.adoptOrderOf(turnId);
     const turn = this.turnRow(turnId);
     if (turn === null || !IN_FLIGHT.includes(turn.state)) return;
     const streak = advancesStreak ?? reasonAdvancesStreak(reason);

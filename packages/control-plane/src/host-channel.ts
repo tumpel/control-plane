@@ -193,12 +193,8 @@ export class HostChannel extends DurableObject<Env> {
     return this.deliver(message, prepared);
   }
 
-  async askSnapshot(
-    order: Extract<BoxOrder, { type: "SnapshotRequest" }>,
-    request: SnapshotRequest,
-  ): Promise<OfferSent> {
-    const asked = this.ledger.load().asked.some(({ snapshotId }) => snapshotId === request.snapshotId);
-    return asked && !this.revokedMark() ? "Sent" : this.deliver(order, undefined, request);
+  askSnapshot(order: Extract<BoxOrder, { type: "SnapshotRequest" }>, request: SnapshotRequest): Promise<OfferSent> {
+    return this.deliver(order, undefined, request);
   }
 
   async askedSnapshots(): Promise<SnapshotRequest[]> {

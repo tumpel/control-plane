@@ -287,6 +287,7 @@ const sequenceMessage = (
 ): { ledger: Ledger<StoredControlMessage>; frame: Frame<StoredControlMessage> } | null => {
   const key = boxOrderKey(message);
   if (key !== null && ledger.unacked.some((frame) => boxOrderKey(frame.message) === key)) return null;
+  if (ledger.asked.some(({ snapshotId }) => snapshotId === request?.snapshotId)) return null;
   const others = askedAfter(ledger.asked, message);
   return sequence({ ...ledger, asked: request === undefined ? others : [...others, request] }, message, cursor);
 };
