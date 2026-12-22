@@ -64,7 +64,7 @@ export type HostMessage = HostFrame["message"];
 export type ControlMessage = ControlFrame["message"];
 export type BoxOrder = Extract<
   ControlMessage,
-  { type: "SnapshotRequest" | "TurnCancel" | "BoxTeardown" | "BoxSuspend" }
+  { type: "SnapshotRequest" | "TurnCancel" | "BoxTeardown" | "BoxSuspend" | "BoxDiscard" }
 >;
 export type TurnLines = Extract<HostMessage, { type: "TurnLines" }>;
 export type TurnOffer = Extract<ControlMessage, { type: "TurnOffer" }>;

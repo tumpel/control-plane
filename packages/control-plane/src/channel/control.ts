@@ -259,7 +259,8 @@ const unspoken = (
 const boxOrderKey = (message: StoredControlMessage): string | null => {
   if (message.type === "SnapshotRequest") return `${message.type}:${message.snapshotId}`;
   if (message.type === "TurnCancel") return `${message.type}:${message.turnId}`;
-  if (message.type === "BoxTeardown" || message.type === "BoxSuspend") return `${message.type}:${message.boxId}`;
+  if (message.type === "BoxTeardown" || message.type === "BoxSuspend" || message.type === "BoxDiscard")
+    return `${message.type}:${message.boxId}`;
   return null;
 };
 

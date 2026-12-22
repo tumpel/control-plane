@@ -760,11 +760,124 @@ test("a woken session keeps its Hit on its retained disk and reads the offered b
 
   await finishTurn(fresh, on);
   must(await run.api.POST("/v1/sessions/{sessionId}/archive", session), "POST /v1/sessions/{sessionId}/archive");
-  const discard = await on.next("BoxDiscard");
-  assert.deepEqual({ sessionId: discard.sessionId, boxId: discard.boxId }, { sessionId, boxId: fresh.boxId });
-  await on.send({ type: "BoxGone", sessionId, boxId: fresh.boxId });
+  for (const boxId of [woken.boxId, fresh.boxId]) {
+    const discard = await on.next("BoxDiscard");
+    assert.deepEqual({ sessionId: discard.sessionId, boxId: discard.boxId }, { sessionId, boxId });
+    await on.send({ type: "BoxGone", sessionId, boxId });
+  }
   must(await run.api.POST("/v1/hosts/{hostId}/revoke", waking), "POST /v1/hosts/{hostId}/revoke");
   await place("Open");
+});
+
+test("a session finds its newest work on a host that refused its wake and lost the first discard", async (t) => {
+  const revoke = async (hostId: string) =>
+    must(
+      await run.api.POST("/v1/hosts/{hostId}/revoke", { params: { path: { hostId } } }),
+      "POST /v1/hosts/{hostId}/revoke",
+    );
+  const place = async (hostId: string, placement: "Open" | "Paused") =>
+    must(
+      await run.api.PATCH("/v1/hosts/{hostId}", { params: { path: { hostId } }, body: { placement } }),
+      "PATCH /v1/hosts/{hostId}",
+    );
+  t.after(() => place(host.hostId, "Open"));
+  await place(host.hostId, "Paused");
+  const first = await enrolTestHost(run, "Open", "refusing-host");
+  t.after(() => revoke(first.hostId));
+  const second = await enrolTestHost(run, "Paused", "other-host");
+  t.after(() => revoke(second.hostId));
+  const before = first.dial();
+  after(() => before.close());
+  const other = second.dial();
+  after(() => other.close());
+  await Promise.all([before.welcome, other.welcome]);
+
+  const persona = must(
+    await run.api.POST("/v1/personas", {
+      body: {
+        name: `${run.prefix}refused`,
+        harness: "ClaudeCode",
+        secretSetId: secretSets.agent?.secretSetId ?? "",
+        connectorIds: [],
+        sessionLifecycle: { idleSeconds: 1, suspendedSeconds: 3600, stoppedSeconds: 3600 },
+      },
+    }),
+    "POST /v1/personas",
+  );
+  run.ledger.record("Persona", persona.personaId);
+  const { sessionId } = must(
+    await run.api.POST("/v1/sessions", {
+      body: {
+        personaId: persona.personaId,
+        repository: "ct-owner/sandbox",
+        model: "haiku",
+        prompt: "First",
+        tags: [run.prefix.slice(0, -1)],
+      },
+    }),
+    "POST /v1/sessions",
+  ).session;
+  run.ledger.record("Session", sessionId);
+  const session = { params: { path: { sessionId } } };
+  const send = async (prompt: string) =>
+    must(
+      await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt } }),
+      "POST /v1/sessions/{sessionId}/turns",
+    );
+  const suspend = async (on: typeof channel, boxId: string) => {
+    await on.next("BoxSuspend");
+    await on.send({ type: "BoxSuspended", sessionId, boxId, diskBytes: 1 });
+  };
+  const refuse = async (on: typeof channel, reason: "PoolExhausted" | "HostUpdating") => {
+    const { turnId } = await on.next("TurnOffer");
+    const failedAt = new Date().toISOString();
+    await on.send({ type: "TurnFailed", turnId, reason, detail: "this host took no turn", failedAt });
+  };
+
+  const kept = await runTurn(before);
+  await suspend(before, kept.boxId);
+  await send("Refused");
+  await place(first.hostId, "Paused");
+  await place(second.hostId, "Open");
+  await refuse(before, "PoolExhausted");
+  await send("Newer");
+  const newer = await other.next("TurnOffer");
+  const lost = await before.next("BoxDiscard");
+  assert.equal(lost.boxId, kept.boxId);
+
+  before.close();
+  const again = first.dial(undefined, undefined, before.received());
+  after(() => again.close());
+  const resent = await again.next("BoxDiscard");
+  assert.equal(resent.boxId, kept.boxId);
+  await again.send({ type: "BoxGone", sessionId, boxId: kept.boxId });
+
+  await other.send({ type: "TurnClaim", turnId: newer.turnId, boxId: newer.boxId });
+  await finishTurn(newer, other);
+  await suspend(other, newer.boxId);
+  const [stored] = must(
+    await run.api.GET("/v1/sessions/{sessionId}/snapshots", {
+      params: { path: { sessionId }, query: { turnId: newer.turnId } },
+    }),
+    "GET /v1/sessions/{sessionId}/snapshots",
+  ).items;
+
+  await place(first.hostId, "Open");
+  await send("Returned");
+  await refuse(other, "HostUpdating");
+  const left = await other.next("BoxDiscard");
+  assert.equal(left.boxId, newer.boxId);
+  const returned = await claimTurn(again);
+  assert.equal(returned.snapshots.at(-1)?.snapshotId, stored?.snapshotId ?? "no snapshot of the newer turn");
+
+  await finishTurn(returned, again);
+  await suspend(again, returned.boxId);
+  await send("Refused again");
+  await refuse(again, "PoolExhausted");
+  must(await run.api.POST("/v1/sessions/{sessionId}/archive", session), "POST /v1/sessions/{sessionId}/archive");
+  const archived = await again.next("BoxDiscard");
+  assert.equal(archived.boxId, returned.boxId);
+  await again.send({ type: "BoxGone", sessionId, boxId: returned.boxId });
 });
 
 test("a host short of memory frees the next idle box when the oldest one cannot store its snapshot", async () => {
