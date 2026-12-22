@@ -1,0 +1,32 @@
+[
+  {
+    "prebuildTemplateId": "npm",
+    "prebuildTemplateVersion": 1,
+    "digest": "de38901f46808d7dc995917cede58004402856d01c9f69a2f1dfb3f4488b70a0"
+  },
+  {
+    "prebuildTemplateId": "python",
+    "prebuildTemplateVersion": 1,
+    "digest": "d6feb20ddb2929cb2c335425dcb7fafa83343dc67cc254930a5c5fdc11ead010"
+  },
+  {
+    "prebuildTemplateId": "rust",
+    "prebuildTemplateVersion": 1,
+    "digest": "e3c5af21f5b77a09c6812f8f58c7d1a53c0784c36e2fef19234a171a1707ec92"
+  },
+  {
+    "prebuildTemplateId": "npm",
+    "prebuildTemplateVersion": 2,
+    "digest": "e5de5a928e584f7d24ba55ba719efd0f7de83fbb60995762cd1b48c0f58d9e64"
+  },
+  {
+    "prebuildTemplateId": "python",
+    "prebuildTemplateVersion": 2,
+    "digest": "5b355c7b9d579958a25038a6fc3e322c785a587f7fe7ce74e6a49dda930cae3c"
+  },
+  {
+    "prebuildTemplateId": "rust",
+    "prebuildTemplateVersion": 2,
+    "digest": "ddfa5b1a818af82412b027b5c9c3cf5575fe01bfd6441a044a65f1ed4aee0e13"
+  }
+]

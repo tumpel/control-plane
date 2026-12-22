@@ -357,6 +357,8 @@ export type Permissions = Readonly<Record<string, "read" | "write">>;
 
 export type TokenScope = { kind: "Exact"; permissions: Permissions } | { kind: "Granted"; needs: Permissions };
 
+export const CONTENTS_READ: TokenScope = { kind: "Exact", permissions: { contents: "read" } };
+
 export const AGENT_SCOPE: TokenScope = { kind: "Granted", needs: AGENT_PERMISSIONS };
 
 export const grantedNeeds = (needs: Permissions, granted: Record<string, string>): Permissions =>

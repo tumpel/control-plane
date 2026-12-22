@@ -84,6 +84,53 @@ export const claudeSetups = sqliteTable(
   ],
 );
 
+export const configurationPrebuildFailures = sqliteTable("configuration_prebuild_failures", {
+  prebuildId: text("prebuild_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => configurationPrebuilds.prebuildId, { onDelete: "cascade" }),
+  phase: text("phase").notNull(),
+  detail: text("detail").notNull(),
+  fix: text("fix").notNull(),
+  finishedAt: text("finished_at").notNull(),
+});
+
+export const configurationPrebuildLayers = sqliteTable(
+  "configuration_prebuild_layers",
+  {
+    prebuildId: text("prebuild_id")
+      .primaryKey()
+      .references((): AnySQLiteColumn => configurationPrebuilds.prebuildId, { onDelete: "cascade" }),
+    storageKey: text("storage_key").notNull(),
+    layerDigest: text("layer_digest").notNull(),
+    layerSizeBytes: integer("layer_size_bytes").notNull(),
+    finishedAt: text("finished_at").notNull(),
+  },
+  (table) => [unique().on(table.storageKey)],
+);
+
+export const configurationPrebuilds = sqliteTable(
+  "configuration_prebuilds",
+  {
+    prebuildId: text("prebuild_id").primaryKey(),
+    prebuildConfigurationId: text("prebuild_configuration_id")
+      .notNull()
+      .references((): AnySQLiteColumn => prebuildConfigurations.prebuildConfigurationId, { onDelete: "cascade" }),
+    sessionId: text("session_id")
+      .notNull()
+      .references((): AnySQLiteColumn => sessions.sessionId),
+    branch: text("branch").notNull(),
+    headSha: text("head_sha").notNull(),
+    inputDigest: text("input_digest").notNull(),
+    guestImageDigest: text("guest_image_digest").notNull(),
+    state: text("state").notNull(),
+    startedBy: text("started_by").notNull(),
+    startedAt: text("started_at").notNull(),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [unique().on(table.sessionId)],
+);
+
 export const connectorAuthorizationFailures = sqliteTable("connector_authorization_failures", {
   connectorId: text("connector_id")
     .primaryKey()
@@ -528,6 +575,84 @@ export const personas = sqliteTable(
   (table) => [uniqueIndex("personas_name").on(table.name)],
 );
 
+export const prebuildBaseImages = sqliteTable("prebuild_base_images", {
+  imageDigest: text("image_digest").primaryKey(),
+  kernelDigest: text("kernel_digest").notNull(),
+  manifestDigest: text("manifest_digest").notNull(),
+  releasedAt: integer("released_at").notNull(),
+});
+
+export const prebuildConfigurationFailedKeys = sqliteTable("prebuild_configuration_failed_keys", {
+  prebuildConfigurationId: text("prebuild_configuration_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => prebuildConfigurationFailures.prebuildConfigurationId, { onDelete: "cascade" }),
+  inputDigest: text("input_digest").notNull(),
+  guestImageDigest: text("guest_image_digest").notNull(),
+});
+
+export const prebuildConfigurationFailures = sqliteTable("prebuild_configuration_failures", {
+  prebuildConfigurationId: text("prebuild_configuration_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => prebuildConfigurations.prebuildConfigurationId, { onDelete: "cascade" }),
+  reason: text("reason").notNull(),
+  detail: text("detail").notNull(),
+  createdAt: integer("created_at").notNull(),
+});
+
+export const prebuildConfigurationSecretSets = sqliteTable(
+  "prebuild_configuration_secret_sets",
+  {
+    prebuildConfigurationId: text("prebuild_configuration_id")
+      .notNull()
+      .references((): AnySQLiteColumn => prebuildConfigurations.prebuildConfigurationId, { onDelete: "cascade" }),
+    secretSetId: text("secret_set_id")
+      .notNull()
+      .references((): AnySQLiteColumn => secretSets.secretSetId),
+    position: integer("position").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.prebuildConfigurationId, table.secretSetId] }),
+    unique().on(table.prebuildConfigurationId, table.position),
+  ],
+);
+
+export const prebuildConfigurations = sqliteTable(
+  "prebuild_configurations",
+  {
+    prebuildConfigurationId: text("prebuild_configuration_id").primaryKey(),
+    repository: text("repository").notNull(),
+    branch: text("branch").notNull(),
+    automaticBuilds: integer("automatic_builds").notNull(),
+    rebuildOnBaseImageChange: integer("rebuild_on_base_image_change").notNull(),
+    state: text("state").notNull(),
+    failedBuilds: integer("failed_builds").notNull(),
+    principalId: text("principal_id").notNull(),
+    onboardedAt: text("onboarded_at").notNull(),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [unique().on(table.repository)],
+);
+
+export const prebuildKeyReads = sqliteTable(
+  "prebuild_key_reads",
+  {
+    prebuildConfigurationId: text("prebuild_configuration_id")
+      .primaryKey()
+      .references((): AnySQLiteColumn => prebuildConfigurations.prebuildConfigurationId, { onDelete: "cascade" }),
+    startedBy: text("started_by").notNull(),
+    dueAt: integer("due_at").notNull(),
+  },
+  (table) => [index("prebuild_key_reads_due_at").on(table.dueAt)],
+);
+
+export const prebuildSettings = sqliteTable("prebuild_settings", {
+  singleton: integer("singleton").primaryKey(),
+  failureLimit: integer("failure_limit").notNull(),
+  keptBaseImages: integer("kept_base_images").notNull(),
+  maxSecretSets: integer("max_secret_sets").notNull(),
+});
+
 export const pushDeliveries = sqliteTable(
   "push_deliveries",
   {
@@ -953,6 +1078,30 @@ export const sessionOrigins = sqliteTable("session_origins", {
     .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
   originSessionId: text("origin_session_id").notNull(),
   originTurnId: text("origin_turn_id").notNull(),
+});
+
+export const sessionPrebuildAbsences = sqliteTable("session_prebuild_absences", {
+  sessionId: text("session_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
+  reason: text("reason").notNull(),
+  detail: text("detail").notNull(),
+  createdAt: integer("created_at").notNull(),
+});
+
+export const sessionPrebuildBoots = sqliteTable("session_prebuild_boots", {
+  sessionId: text("session_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
+  prebuildId: text("prebuild_id").notNull(),
+  layerDigest: text("layer_digest").notNull(),
+  keyInputDigest: text("key_input_digest").notNull(),
+});
+
+export const sessionPrebuildOptOuts = sqliteTable("session_prebuild_opt_outs", {
+  sessionId: text("session_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
 });
 
 export const sessionSpineItems = sqliteTable("session_spine_items", {

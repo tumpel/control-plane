@@ -108,6 +108,7 @@ const setup = (revoked = false, newer: Partial<control.MessageVersions> = {}) =>
       },
       lastLineSeq: 0,
       snapshots: [],
+      prebuildLayers: [],
       personaFiles: [],
       tools: [],
       image: {
