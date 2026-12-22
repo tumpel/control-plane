@@ -13,5 +13,10 @@
     "allowImportingTsExtensions": true
   },
   "include": ["src/**/*.test.ts", "local/**/*.ts"],
-  "exclude": ["local/clocked-worker.ts", "local/migrated-object.ts", "local/refusing-store-worker.ts"]
+  "exclude": [
+    "local/call-depth-worker.ts",
+    "local/clocked-worker.ts",
+    "local/migrated-object.ts",
+    "local/refusing-store-worker.ts"
+  ]
 }

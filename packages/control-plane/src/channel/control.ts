@@ -174,12 +174,7 @@ const verifies = async (publicKey: string, signature: string, bytes: Uint8Array<
   return crypto.subtle.verify({ name: "Ed25519" }, imported, signed, bytes);
 };
 
-export const prepare = async (stored: StoredControlMessage, context: ControlContext): Promise<ControlMessage> => {
-  if (stored.type === "ClaudeSetupBoxOffer" || stored.type === "ClaudeSetupBoxCode") {
-    return (await context.prepareClaudeSetup(stored)).message;
-  }
-  if (stored.type !== "TurnOffer") return stored;
-  const prepared = await context.prepareOffer(stored);
+export const preparedOffer = (stored: StoredOffer, prepared: PreparedOffer): ControlMessage => {
   if (prepared.kind === "Withdrawn") return { type: "TurnWithdrawn", turnId: stored.turnId };
   const {
     harnessVersion,
@@ -210,6 +205,14 @@ export const prepare = async (stored: StoredControlMessage, context: ControlCont
     personaId,
     personaName,
   };
+};
+
+export const prepare = async (stored: StoredControlMessage, context: ControlContext): Promise<ControlMessage> => {
+  if (stored.type === "ClaudeSetupBoxOffer" || stored.type === "ClaudeSetupBoxCode") {
+    return (await context.prepareClaudeSetup(stored)).message;
+  }
+  if (stored.type !== "TurnOffer") return stored;
+  return preparedOffer(stored, await context.prepareOffer(stored));
 };
 
 const spokenAt = (

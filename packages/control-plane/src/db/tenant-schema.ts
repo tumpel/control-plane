@@ -467,6 +467,11 @@ export const oauthConnectors = sqliteTable("oauth_connectors", {
   url: text("url").notNull(),
 });
 
+export const offerTries = sqliteTable("offer_tries", {
+  turnId: text("turn_id").primaryKey(),
+  failedTries: integer("failed_tries").notNull(),
+});
+
 export const openrouterAuthorizationCompletions = sqliteTable("openrouter_authorization_completions", {
   openrouterAuthorizationId: text("openrouter_authorization_id")
     .primaryKey()
