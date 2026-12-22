@@ -43,6 +43,7 @@ const memoryLedger = <M>(): LedgerStore<M> & { current: Ledger<M> } => {
   const store = {
     current: emptyLedger<M>(),
     load: () => structuredClone(store.current),
+    sent: () => store.current.sent,
     save: (ledger: Ledger<M>) => {
       store.current = structuredClone(ledger);
     },

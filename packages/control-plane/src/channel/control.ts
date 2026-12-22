@@ -538,7 +538,7 @@ export const receive = async (
   if (envelope.type === "Hello") {
     return close(context.port, CloseCode.ProtocolError, "Hello arrived twice on one connection");
   }
-  const { sent } = context.ledger.load();
+  const sent = envelope.ack > connection.acked ? context.ledger.sent() : connection.acked;
   if (envelope.ack > sent) {
     return close(
       context.port,
