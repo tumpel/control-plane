@@ -13,6 +13,7 @@ export type AccessEdge = {
   audience: string;
   clientId: string;
   clientSecret: string;
+  close: () => void;
 };
 
 export const listenAccessEdge = async (upstream: Promise<URL>): Promise<AccessEdge> => {
@@ -86,5 +87,5 @@ export const listenAccessEdge = async (upstream: Promise<URL>): Promise<AccessEd
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address() as AddressInfo;
   origin = `http://127.0.0.1:${address.port}`;
-  return { origin, audience: AUDIENCE, clientId, clientSecret };
+  return { origin, audience: AUDIENCE, clientId, clientSecret, close: () => server.close() };
 };
