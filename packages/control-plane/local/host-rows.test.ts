@@ -186,7 +186,7 @@ test("two heartbeats after a wake requeue an offer the host never took", async (
   channel.close();
 });
 
-test("a turn whose harness printed its result before a restart completes after it with the whole cost of its lines, or none when an older release stored some", async () => {
+test("a turn whose harness printed its result before a restart completes after it with its checkout and the whole cost of its lines, or no cost when an older release stored some", async () => {
   await enrol("results");
   const printed = JSON.stringify({ ...JSON.parse(TURN_DETAILS), result: "Success" });
   const handover = { hostId: "results", variableNames: ["GITHUB_TOKEN", "ANTHROPIC_API_KEY"], createdAt: 1 };
@@ -205,7 +205,18 @@ test("a turn whose harness printed its result before a restart completes after i
     );
   }
   await env.STORE.put(chunkKey("tenant", "crossed", "crossed", 1, 1), "stored without a cost");
+  const layer = { prebuildId: "prebuild", layerDigest: `sha256:${"1".repeat(64)}`, keyInputDigest: "2".repeat(64) };
+  await store(
+    `UPDATE turn_records SET details = json_set(details, '$.offeredBoot', json('${JSON.stringify({ kind: "Layer", layer })}'))
+     WHERE turn_id = 'sent'`,
+  );
+  await store(
+    `UPDATE session_records SET retained_disk_bytes = 1,
+       details = json_set(details, '$.suspendedBox', json('{"boxId":"box","retainedAt":1,"lastUsedAt":1}'))
+     WHERE session_id = 'sent'`,
+  );
   const { send, next, close } = await dial("results");
+  await send({ type: "TurnRepositoryReady", turnId: "sent", prebuildInputDigest: layer.keyInputDigest });
   const result = (costUSD: number): string =>
     JSON.stringify({
       type: "result",
@@ -236,6 +247,16 @@ test("a turn whose harness printed its result before a restart completes after i
     ended[turnId] = { state: turn?.state, cost: turn?.cost };
   }
   close();
+  assert.deepEqual(
+    await rowsIn(
+      "TENANT",
+      "tenant",
+      `SELECT retained_disk_bytes AS bytes, json_extract(details, '$.suspendedBox') AS kept,
+         json_extract(details, '$.prebuildBoot') AS layer, json_extract(details, '$.checkoutDigest') AS digest
+       FROM session_records WHERE session_id = 'sent'`,
+    ),
+    { bytes: 0, kept: null, layer: JSON.stringify(layer), digest: layer.keyInputDigest },
+  );
   assert.deepEqual(ended, {
     copied: { state: "Completed", cost: undefined },
     sent: { state: "Completed", cost: { costBasis: "Billed", costMicroUsd: 2_000_000 } },

@@ -47,11 +47,20 @@ export type StoredChunk = {
   size: number;
 };
 
-export type ResultChunk = StoredChunk & { result: HarnessResult | undefined; cost: ReportedCost };
+export type ResultChunk = StoredChunk & {
+  result: HarnessResult | undefined;
+  cost: ReportedCost;
+  checkoutDigest: string | undefined;
+};
 
-export const resultMetadata = (harnessResult: HarnessResult | null, cost: ReportedCost): Record<string, string> => ({
+export const resultMetadata = (
+  harnessResult: HarnessResult | null,
+  cost: ReportedCost,
+  checkoutDigest: string | undefined,
+): Record<string, string> => ({
   ...(harnessResult === null ? {} : { harnessResult }),
   cost: String(cost),
+  ...(checkoutDigest === undefined ? {} : { checkoutDigest }),
 });
 
 const STORED_CHUNK = /^(\d+)-(\d+)-(.+)\.jsonl$/;
@@ -72,6 +81,7 @@ export const chunksAfter = async (store: R2Bucket, prefix: string, after: number
         ...storedChunk(prefix, object),
         result: HarnessResultSchema.optional().parse(object.customMetadata?.harnessResult),
         cost: ReportedCostSchema.parse(object.customMetadata?.cost ?? "Unknown"),
+        checkoutDigest: object.customMetadata?.checkoutDigest,
       })),
     );
     const last = listed.objects.at(-1);

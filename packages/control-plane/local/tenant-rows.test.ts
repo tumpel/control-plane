@@ -317,12 +317,26 @@ test("a list without its total reads no archived session for another state, and 
   }
 });
 
-test("a read of one session and a list read the running turn of each once", async () => {
+test("a read of one session and a list read the running turn of each once, and not the turns that wait behind it", async () => {
   await call("getSession", { sessionId: "running-1" });
   const { read: one } = await rowsOf("getSession");
   await call("listSessions", { filter: { tags: ["running-crew-0"], limit: 20, withTotal: false } });
   const { read: listed } = await rowsOf("listSessions");
   assert.ok(one <= 6 && listed <= 129, `one session read ${one} rows, a list of 7 running ones ${listed}`);
+
+  await storeSessions("busy", 1, "Running", "Running");
+  await store(`
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20)
+    INSERT INTO turn_records (${TURN_COLUMNS})
+    SELECT 'waits-' || i, session_id, 1, 'Offered', 'Waiting', i, 0, host_id, box_id, 0, i, i, 'prompt', '${TURN_DETAILS}'
+    FROM n, session_records WHERE session_id = 'busy-1'`);
+  await store(`
+    UPDATE session_records SET details = json_set(details, '$.openTurnIds',
+      (SELECT json_group_array(turn_id) FROM (SELECT 'turn-busy-1' AS turn_id UNION ALL SELECT turn_id FROM turn_records WHERE turn_id LIKE 'waits-%')))
+    WHERE session_id = 'busy-1'`);
+  await call("getSession", { sessionId: "busy-1" });
+  assert.equal((await rowsOf("getSession")).read, one);
+  await store("DELETE FROM session_records WHERE session_id = 'busy-1'");
 });
 
 test("a list by name pages through named and archived sessions in both directions and repeats none", async () => {

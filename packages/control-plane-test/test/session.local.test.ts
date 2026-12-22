@@ -898,7 +898,7 @@ test("an Owner installs the GitHub App, and an event that fires a trigger while 
   await channel.send({ type: "BoxGone", sessionId: queued.sessionId, boxId: offer.boxId });
 });
 
-test("a turn that boots a prebuild or a retained disk writes 10 rows, and its session reads what the box booted", async () => {
+test("a turn that boots a prebuild or a retained disk writes 9 rows, and its session reads what the box booted", async () => {
   const layerHost = async (name: string) => {
     const { hostId, dial } = await enrolTestHost(run, "Open", name);
     const on = dial(undefined, {
@@ -994,9 +994,8 @@ test("a turn that boots a prebuild or a retained disk writes 10 rows, and its se
   const [layer] = first.prebuildLayers;
   const hit = { layer: "Hit", prebuildId: prebuild.prebuildId, layerDigest: layer?.digest };
   assert.deepEqual(await reading(), hit);
-  const checkedOut = await rowsOf(sessionId);
-  assert.deepEqual(checkedOut, ["turn_records"]);
-  assert.equal([...sent, ...offered, ...claimed, ...checkedOut, ...ended].length, 10);
+  assert.deepEqual(await rowsOf(sessionId), []);
+  assert.equal([...sent, ...offered, ...claimed, ...ended].length, 9);
 
   const woken = await suspendAndSend(first, "Second");
   assert.deepEqual(await rowsOf(sessionId), [...sent, ...offered]);
@@ -1006,7 +1005,7 @@ test("a turn that boots a prebuild or a retained disk writes 10 rows, and its se
   assert.deepEqual(await reading(), hit);
   await on.send({ type: "TurnRepositoryReady", turnId: woken.turnId });
   await on.beat({ sessionIds: [sessionId], turnIds: [woken.turnId] });
-  assert.deepEqual(await rowsOf(sessionId), ["session_records"]);
+  assert.deepEqual(await rowsOf(sessionId), []);
 
   must(
     await run.api.PUT("/v1/prebuild-configurations/{prebuildConfigurationId}/status", {
@@ -1022,14 +1021,13 @@ test("a turn that boots a prebuild or a retained disk writes 10 rows, and its se
   const absent = await reading();
   assert.equal(absent.layer === "None" ? absent.reason : absent.layer, "Inactive");
 
+  await on.send({ type: "TurnRepositoryReady", turnId: fresh.turnId });
   await finishTurn(fresh, on);
   must(await run.api.POST("/v1/sessions/{sessionId}/archive", session), "POST /v1/sessions/{sessionId}/archive");
   assert.deepEqual(await reading(), absent);
-  for (const boxId of [woken.boxId, fresh.boxId]) {
-    const discard = await on.next("BoxDiscard");
-    assert.deepEqual({ sessionId: discard.sessionId, boxId: discard.boxId }, { sessionId, boxId });
-    await on.send({ type: "BoxGone", sessionId, boxId });
-  }
+  const discard = await on.next("BoxDiscard");
+  assert.deepEqual({ sessionId: discard.sessionId, boxId: discard.boxId }, { sessionId, boxId: fresh.boxId });
+  await on.send({ type: "BoxGone", sessionId, boxId: fresh.boxId });
   must(await run.api.POST("/v1/hosts/{hostId}/revoke", waking), "POST /v1/hosts/{hostId}/revoke");
   await place("Open");
 });

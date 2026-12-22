@@ -226,6 +226,7 @@ const TurnStateSchema = z.enum(["Offered", "Running", "Completed", "Failed"]);
 const TurnPhaseSchema = z.enum(["Waiting", "Offered", "Working", "Snapshotting", "Ended"]);
 
 type Boot = z.infer<typeof BootSchema>;
+type Checkout = { digest: string | undefined };
 export type SessionDetails = z.infer<typeof SessionDetailsSchema>;
 export type TurnDetails = z.infer<typeof TurnDetailsSchema>;
 export type PrebuildDetails = z.infer<typeof PrebuildDetailsSchema>;
@@ -387,8 +388,13 @@ const bootedBy = (turn: TurnRecord): SessionPatch => {
   };
 };
 
-export const withBoot = (session: SessionRecord, running: TurnRecord | null): SessionRecord =>
-  running === null ? session : patched(session, bootedBy(running));
+const checkedOut = ({ prebuildBoot, checkoutDigest }: SessionDetails, { digest }: Checkout): SessionPatch => ({
+  retainedDiskBytes: 0,
+  details: {
+    suspendedBox: undefined,
+    checkoutDigest: prebuildBoot === undefined ? undefined : (digest ?? checkoutDigest),
+  },
+});
 
 export const isHead = (turn: TurnRecord): boolean => turn.details.foldedInto === undefined;
 
@@ -467,6 +473,7 @@ class Unit {
 export class TenantRecords {
   private readonly storage: () => DurableStorage;
   private unit: Unit | null = null;
+  readonly checkouts = new Map<string, Checkout>();
 
   constructor(storage: () => DurableStorage) {
     this.storage = storage;
@@ -870,8 +877,24 @@ export class TenantRecords {
     return this.turns(session.details.openTurnIds);
   }
 
-  runningTurn(session: SessionRecord): TurnRecord | null {
-    return this.openTurns(session).find(({ state }) => state === "Running") ?? null;
+  runningTurn({ details }: SessionRecord): TurnRecord | null {
+    const row = this.db()
+      .select(getTableColumns(turnRecords))
+      .from(turnRecords)
+      .innerJoin(
+        sql`json_each(${JSON.stringify(details.openTurnIds)}) AS open_turn`,
+        sql`open_turn.value = ${turnRecords.turnId}`,
+      )
+      .where(eq(turnRecords.state, "Running"))
+      .limit(1)
+      .get();
+    return row === undefined ? null : this.holdTurn(row.turnId, toTurnRecord(row)).current;
+  }
+
+  ranBy(session: SessionRecord, running: TurnRecord): SessionRecord {
+    const booted = patched(session, bootedBy(running));
+    const checkout = this.checkouts.get(running.turnId);
+    return checkout === undefined ? booted : patched(booted, checkedOut(booted.details, checkout));
   }
 
   turnIn(sessionId: string, turnId: string): TurnRecord | null {
@@ -1071,7 +1094,7 @@ export class TenantRecords {
       const before = held.current;
       if (before === null) throw new Error(`turn ${turnId} has no row to update`);
       const stopsRunning = before.state === "Running" && patch.state !== undefined && patch.state !== "Running";
-      if (stopsRunning) this.updateSession(before.sessionId, bootedBy(before));
+      if (stopsRunning) this.updateSession(before.sessionId, this.ranBy(this.presentSession(before.sessionId), before));
       const settled = stopsRunning ? { boot: toBoot({}), details: { offeredBoot: undefined } } : {};
       const next = patched(patched(before, settled), patch);
       const phase = phaseOf(next);

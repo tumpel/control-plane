@@ -277,7 +277,6 @@ import {
   type TurnRecord,
   toBoot,
   UNKNOWN_SESSION_STATES,
-  withBoot,
 } from "./tenant-records.ts";
 import {
   chunkKey,
@@ -593,6 +592,7 @@ type RunningTail = {
   last: number;
   result: HarnessResult | null;
   cost: ReportedCost;
+  checkoutDigest: string | undefined;
 };
 
 type EndedTranscript = { lineCount: number; lastLineSeq: number; cost: ReportedCost };
@@ -606,7 +606,13 @@ type SnapshotStored = {
 
 const withChunk = (
   tail: RunningTail,
-  { firstLineSeq: first, lastLineSeq: last, result, cost }: Omit<ResultChunk, "storageKey" | "turnId" | "size">,
+  {
+    firstLineSeq: first,
+    lastLineSeq: last,
+    result,
+    cost,
+    checkoutDigest,
+  }: Omit<ResultChunk, "storageKey" | "turnId" | "size">,
 ): RunningTail => ({
   span:
     tail.span === null
@@ -615,6 +621,7 @@ const withChunk = (
   last: Math.max(tail.last, last),
   result: result ?? tail.result,
   cost: addCost(tail.cost, cost),
+  checkoutDigest: checkoutDigest ?? tail.checkoutDigest,
 });
 
 const sumOf = <Each>(each: readonly Each[], amount: (one: Each) => number): number =>
@@ -1123,12 +1130,21 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return toTurnRow(turn, this.offeringTurns.has(turn.turnId));
   }
 
+  private forgetRun(turnId: string): void {
+    this.runningTails.delete(turnId);
+    this.records.checkouts.delete(turnId);
+  }
+
   private rememberTail(turnId: string, tail: Promise<RunningTail>): Promise<RunningTail> {
     this.runningTails.set(turnId, tail);
     const forget = (): void => {
       if (this.runningTails.get(turnId) === tail) this.runningTails.delete(turnId);
     };
-    tail.then(undefined, forget);
+    const recall = ({ span, checkoutDigest }: RunningTail): void => {
+      if (span !== null && !this.records.checkouts.has(turnId))
+        this.records.checkouts.set(turnId, { digest: checkoutDigest });
+    };
+    tail.then(recall, forget);
     return tail;
   }
 
@@ -1149,6 +1165,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       last: session.last_line_seq,
       result: turn.details.result ?? null,
       cost: "None",
+      checkoutDigest: undefined,
     };
     for (const chunk of chunks) {
       tail =
@@ -5417,7 +5434,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private sessionView(session: SessionRecord, running = this.records.runningTurn(session)): SessionView {
     return {
-      session: withBoot(session, running),
+      session: running === null ? session : this.records.ranBy(session, running),
       lastTurn: this.presentTurnRow(session.lastTurnId),
       updatedAt: seenAt(session, running),
     };
@@ -6577,6 +6594,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return { type: "TurnWithdrawn", turnId: turn.turn_id };
     }
     const now = Date.now();
+    this.forgetRun(turn.turn_id);
     this.records.transaction(() => {
       this.records.updateTurn(turn.turn_id, {
         state: "Running",
@@ -6623,22 +6641,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     { prebuildInputDigest }: Extract<TurnEvent, { type: "TurnRepositoryReady" }>,
   ): void {
     if (!IN_FLIGHT.includes(turn.state) || turn.box_id !== session.box_id) return;
-    this.records.transaction(() => {
-      this.releaseDisk(session.session_id);
-      const held = this.records.presentTurn(turn.turn_id);
-      const { offeredBoot } = held.details;
-      if (held.state === "Running" && offeredBoot !== undefined) {
-        if (offeredBoot.kind === "Layer" && prebuildInputDigest !== undefined)
-          this.records.updateTurn(held.turnId, {
-            boot: toBoot({ ...bootOf(held), checkoutDigest: prebuildInputDigest }),
-          });
-        return;
-      }
-      const { prebuildBoot, checkoutDigest } = this.records.presentSession(session.session_id).details;
-      this.records.updateSession(session.session_id, {
-        details: { checkoutDigest: prebuildBoot === undefined ? undefined : (prebuildInputDigest ?? checkoutDigest) },
-      });
-    });
+    this.records.checkouts.set(turn.turn_id, { digest: prebuildInputDigest });
   }
 
   protected releaseConnectors(): void {
@@ -6720,7 +6723,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (cancels) await this.host(turn.host_id).send({ type: "TurnCancel", turnId: turn.turn_id });
     const { next, resendScheduled, request } = advanced;
     if (resendScheduled) await this.armAlarm();
-    this.runningTails.delete(turn.turn_id);
+    this.forgetRun(turn.turn_id);
     if (request !== null) return this.sendSnapshotRequest(turn.host_id, request);
     if (next !== null) await this.startWaiting(tenantId, turn.session_id, next);
   }
@@ -6771,13 +6774,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
       parts: compactor !== null && json.ok ? compactor(json.value) : null,
     }));
     const cost = reportedCost(read.flatMap(({ parts }) => parts ?? []));
+    const checkoutDigest = this.records.checkouts.get(turn.turn_id)?.digest;
     await this.env.STORE.put(storageKey, encodeChunk(lines).body, {
-      customMetadata: resultMetadata(result, cost),
+      customMetadata: resultMetadata(result, cost, checkoutDigest),
     });
     this.rememberTail(
       turn.turn_id,
       this.runningTail(tenantId, turn).then((tail) =>
-        withChunk(tail, { firstLineSeq: last + 1, lastLineSeq, result: result ?? undefined, cost }),
+        withChunk(tail, { firstLineSeq: last + 1, lastLineSeq, result: result ?? undefined, cost, checkoutDigest }),
       ),
     );
 
@@ -7117,7 +7121,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.releaseConnectors();
       return this.takeNextWaiting(request.sessionId, now);
     });
-    if (completes) this.runningTails.delete(turnId);
+    if (completes) this.forgetRun(turnId);
     this.touchDrain(request.sessionId);
     return { now, completes, next, queued: layered || forgotten.undeleted.length > 0 };
   }
