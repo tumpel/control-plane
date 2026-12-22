@@ -2267,6 +2267,18 @@ const handleRecovery = async (request: Request, _url: URL, env: Env): Promise<Re
       return json({ status: await tenant.recoveryStatus() });
     case "RollForward":
       return json({ started: await tenant.recoveryRollForward(parsed.value.runId) });
+    case "Read": {
+      const outcome = await tenant.recoveryRead(parsed.value.at, parsed.value.runId, parsed.value.part);
+      if (!outcome.ok) {
+        return problem(409, {
+          code: "Conflict",
+          title: "The recovery export was not read",
+          detail: outcome.refusal,
+          fix: "Read the tenant's runs with mode Status, then ask for a listed part of a finished run",
+        });
+      }
+      return json({ rows: outcome.rows });
+    }
     case "RehearsalSeed":
       return json(await tenant.recoveryRehearsalSeed(parsed.value.rows));
     case "RehearsalDrop":

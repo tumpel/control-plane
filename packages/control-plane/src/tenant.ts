@@ -57,13 +57,18 @@ import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./pers
 import type { WriteRateRefusal } from "./rate-limit.ts";
 import { dueWakes, type RateLimitWaker, retryWake, storeWake, takeWake, wakePrompt } from "./rate-limit-wake.ts";
 import {
+  type Boot,
+  closeRun,
   type Digest,
   digestStorage,
   dropRehearsal,
+  exportRun,
   type Preflight,
   preflight,
+  type ReadOutcome,
   type RecoveryFault,
   type RunPhase,
+  readPart,
   readRuns,
   recoveryBoot,
   recoveryConfig,
@@ -103,7 +108,7 @@ import {
   type SupervisorUpdates,
   supervisorUpdatesByHost,
 } from "./supervisor-updates";
-import { armLaterTenantAlarm, PLATFORM_ALARM_RETRY_LIMIT } from "./tenant-alarm.ts";
+import { armLaterTenantAlarm, PLATFORM_ALARM_RETRY_LIMIT, ringTenantAlarm } from "./tenant-alarm.ts";
 import {
   serveTenantRequest,
   type TenantHandlers,
@@ -260,12 +265,16 @@ export class Tenant extends TenantArbiters {
     this.tier = limitsOf(env).defaultTier;
     this.limits = effectiveLimits(limitsOf(env), this.tier, null);
     this.opened = this.ctx.blockConcurrencyWhile(async () => {
-      if (await this.recoveryHolds()) return;
+      const boot = await this.recoveryOpens();
+      if (this.recoveryHeld) return;
       await migrateDurableObject(this.ctx.storage, TENANT_MIGRATIONS);
       await this.holdDataKey();
       await this.sealPlaintext();
       await this.openMeter();
       await this.armAlarm();
+      if (boot.kind !== "Finished") return;
+      await ringTenantAlarm(this.ctx.storage, Date.now());
+      await closeRun(this.ctx.storage, this.env.STORE, boot.run);
     });
   }
 
@@ -573,19 +582,34 @@ export class Tenant extends TenantArbiters {
     return tenantId !== undefined && recoveryEnabled(recoveryConfig(this.env.TUMPEL_RECOVERY), tenantId);
   }
 
-  private async recoveryHolds(): Promise<boolean> {
-    if (!this.recoveryOn()) return false;
+  private async recoveryOpens(): Promise<Boot> {
+    if (!this.recoveryOn()) return { kind: "NoRun" };
     const boot = await recoveryBoot(this.ctx.storage, this.env.STORE, this.tenantName());
     if (boot.kind === "RestartIntoSaved")
-      this.ctx.abort(`recovery ${boot.run.runId} exported; restarting into its saved bookmark`);
-    this.recoveryHeld = boot.kind === "HeldAtRestore";
-    return this.recoveryHeld;
+      this.ctx.abort(`recovery ${boot.run.runId} stopped before its export; restarting into its saved bookmark`);
+    this.recoveryHeld = boot.kind === "HeldAtRestore" || boot.kind === "ExportAtRestore";
+    if (boot.kind === "ExportAtRestore") this.ctx.waitUntil(this.exportAndReturn(boot.run));
+    return boot;
+  }
+
+  private async exportAndReturn(run: StartedRun): Promise<void> {
+    const outcome = await Promise.resolve()
+      .then(() => this.dataKey())
+      .then((dataKey) => exportRun(this.ctx.storage, this.env.STORE, run, dataKey))
+      .then(
+        () => "exported",
+        (error: unknown) => `did not finish its export: ${error}`,
+      );
+    this.ctx.abort(`recovery ${run.runId} ${outcome}; restarting into its saved bookmark`);
   }
 
   private heldRefusal(): Error | null {
     return this.recoveryHeld
-      ? new Error(
-          `tenant ${this.tenantName()} is held at the recovery restore point; only recovery operations run until the roll-forward finishes`,
+      ? Object.assign(
+          new Error(
+            `tenant ${this.tenantName()} is held at the recovery restore point; only the recovery modes Status, Read and RollForward run until the tenant is back`,
+          ),
+          { retryable: true },
         )
       : null;
   }
@@ -596,22 +620,22 @@ export class Tenant extends TenantArbiters {
   }
 
   async recoveryPreflight(at: string): Promise<Preflight> {
-    await this.recoveryRefused();
+    await this.recoveryWriteRefused();
     return preflight(this.ctx.storage, this.env.STORE, this.tenantName(), at, new Date());
   }
 
-  async recoveryStatus(): Promise<{ held: boolean; currentBookmark: string; digest: Digest; runs: RunPhase[] }> {
+  async recoveryStatus(): Promise<{ held: boolean; currentBookmark: string; digest: Digest | null; runs: RunPhase[] }> {
     await this.recoveryRefused();
     return {
       held: this.recoveryHeld,
       currentBookmark: await this.ctx.storage.getCurrentBookmark(),
-      digest: await digestStorage(this.ctx.storage),
+      digest: this.recoveryHeld ? null : await digestStorage(this.ctx.storage),
       runs: await readRuns(this.env.STORE, this.tenantName()),
     };
   }
 
   async recoveryStart(at: string, fault: RecoveryFault): Promise<StartOutcome> {
-    await this.recoveryRefused();
+    await this.recoveryWriteRefused();
     if (fault !== "None") await this.rehearsalOnly();
     const outcome = await this.ctx.blockConcurrencyWhile(() =>
       startRun(this.ctx.storage, this.env.STORE, this.tenantName(), at, fault, new Date()),
@@ -627,6 +651,11 @@ export class Tenant extends TenantArbiters {
     return started;
   }
 
+  async recoveryRead(at: string, runId: string, part: string): Promise<ReadOutcome> {
+    await this.recoveryRefused();
+    return readPart(this.env.STORE, { tenantId: this.tenantName(), at, runId }, part, await this.dataKey());
+  }
+
   async recoveryRehearsalSeed(rows: number): Promise<Record<string, number>> {
     await this.rehearsalOnly();
     return seedRehearsal(this.ctx.storage, rows, Date.now());
@@ -637,8 +666,14 @@ export class Tenant extends TenantArbiters {
     dropRehearsal(this.ctx.storage);
   }
 
-  private async rehearsalOnly(): Promise<void> {
+  private async recoveryWriteRefused(): Promise<void> {
     await this.recoveryRefused();
+    const held = this.heldRefusal();
+    if (held !== null) throw held;
+  }
+
+  private async rehearsalOnly(): Promise<void> {
+    await this.recoveryWriteRefused();
     if (!recoveryConfig(this.env.TUMPEL_RECOVERY).rehearsalTenants.includes(this.tenantName())) {
       throw new Error(`tenant ${this.tenantName()} is not a recovery rehearsal tenant`);
     }

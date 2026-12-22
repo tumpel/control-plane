@@ -1,12 +1,12 @@
 import type { R2Bucket, R2Conditional, SqlStorage } from "@cloudflare/workers-types/index.ts";
-import { sql } from "drizzle-orm";
+import { type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import { sha256Hex } from "./crypto.ts";
 import { durableDb } from "./db/client.ts";
+import { sealBytes, unsealBytes } from "./envelope.ts";
 
-export const RECOVERY_TABLES = ["transcript_pending", "transcript_chunks"] as const;
-const EXPORT_ROWS_PER_PART = 1000;
-const DIGEST_ROWS_PER_CHUNK = 1000;
+const ROWS_PER_PAGE = 100;
+const CHARS_PER_PART = 4_000_000;
 const MARKER_PREFIX = "__recovery/";
 
 export const RecoveryConfigSchema = z
@@ -25,6 +25,7 @@ export type RecoveryFault = z.infer<typeof RecoveryFaultSchema>;
 
 const tenantId = z.uuid();
 const at = z.iso.datetime();
+const runId = z.string().regex(/^run-\d{8}T\d{6}Z$/);
 
 export const PITR_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -32,7 +33,8 @@ export const RecoveryRequestSchema = z.discriminatedUnion("mode", [
   z.object({ mode: z.literal("Preflight"), tenantId, at }).strict(),
   z.object({ mode: z.literal("Run"), tenantId, at, fault: RecoveryFaultSchema }).strict(),
   z.object({ mode: z.literal("Status"), tenantId }).strict(),
-  z.object({ mode: z.literal("RollForward"), tenantId, runId: z.string().regex(/^run-\d{8}T\d{6}Z$/) }).strict(),
+  z.object({ mode: z.literal("RollForward"), tenantId, runId }).strict(),
+  z.object({ mode: z.literal("Read"), tenantId, at, runId, part: z.string() }).strict(),
   z.object({ mode: z.literal("RehearsalSeed"), tenantId, rows: z.int().min(1).max(5000) }).strict(),
   z.object({ mode: z.literal("RehearsalDrop"), tenantId }).strict(),
 ]);
@@ -72,13 +74,13 @@ export type FinishedRun = {
   bookmark: string;
   after: Digest;
   identical: boolean;
-  exported: boolean;
 };
 
 export type RunPhase =
   | { phase: "Started"; started: StartedRun }
   | { phase: "Exported"; started: StartedRun; exported: ExportedRun }
-  | { phase: "Finished"; started: StartedRun; exported: ExportedRun | null; finished: FinishedRun };
+  | { phase: "Finished"; started: StartedRun; exported: ExportedRun; finished: FinishedRun }
+  | { phase: "Incomplete"; started: StartedRun; finished: FinishedRun };
 
 const hexOf = (bytes: Uint8Array): string => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 
@@ -98,30 +100,52 @@ const userTables = (db: Db): string[] =>
     .all<{ name: string }>(sql`SELECT name FROM sqlite_master WHERE type = 'table' AND ${USER_OBJECTS} ORDER BY name`)
     .map((row) => row.name);
 
-type RowBatch = { rowid: number; row: Record<string, unknown> }[];
+const keyOf = (db: Db, name: string): SQL => {
+  const primaryKey = db.all<{ name: string }>(
+    sql`SELECT info.name FROM pragma_table_list(${name}) AS list JOIN pragma_table_info(${name}) AS info WHERE list.wr = 1 AND info.pk > 0 ORDER BY info.pk`,
+  );
+  const columns = primaryKey.length === 0 ? [{ name: "rowid" }] : primaryKey;
+  return sql.join(
+    columns.map((column) => sql.identifier(column.name)),
+    sql`, `,
+  );
+};
 
-const tableBatch = (db: Db, name: string, afterRowId: number, limit: number): RowBatch =>
-  db
-    .all<Record<string, unknown> & { __rowid: number | bigint }>(
-      sql`SELECT rowid AS __rowid, * FROM ${sql.identifier(name)} WHERE rowid > ${afterRowId} ORDER BY rowid LIMIT ${limit}`,
-    )
-    .map(({ __rowid, ...row }) => ({ rowid: Number(__rowid), row }));
+function* tableRows(db: Db, name: string): Generator<Record<string, unknown>> {
+  const key = keyOf(db, name);
+  let after = sql`true`;
+  for (;;) {
+    const page = db.all<Record<string, unknown> & { __key: string }>(
+      sql`SELECT json_array(${key}) AS __key, * FROM ${sql.identifier(name)} WHERE ${after} ORDER BY ${key} LIMIT ${ROWS_PER_PAGE}`,
+    );
+    for (const { __key, ...row } of page) yield row;
+    const last = page.at(-1);
+    if (last === undefined) return;
+    const values = (JSON.parse(last.__key) as (string | number)[]).map((value) => sql`${value}`);
+    after = sql`(${key}) > (${sql.join(values, sql`, `)})`;
+  }
+}
+
+function* tableParts(db: Db, name: string): Generator<{ rows: number; text: string }> {
+  let part = { rows: 0, text: "" };
+  for (const row of tableRows(db, name)) {
+    part.rows += 1;
+    part.text += `${JSON.stringify(row, (_column, value: unknown) => encoded(value))}\n`;
+    if (part.text.length < CHARS_PER_PART) continue;
+    yield part;
+    part = { rows: 0, text: "" };
+  }
+  if (part.rows > 0) yield part;
+}
 
 const tableDigest = async (db: Db, name: string): Promise<TableDigest> => {
-  const chunks: string[] = [];
+  const parts: string[] = [];
   let rows = 0;
-  let afterRowId = 0;
-  for (;;) {
-    const batch = tableBatch(db, name, afterRowId, DIGEST_ROWS_PER_CHUNK);
-    if (batch.length === 0) break;
-    const lines = batch.map(({ row }) =>
-      JSON.stringify(Object.entries(row).map(([column, value]) => [column, encoded(value)])),
-    );
-    chunks.push(await sha256Hex(lines.join("\n")));
-    rows += batch.length;
-    afterRowId = batch[batch.length - 1]?.rowid ?? afterRowId;
+  for (const part of tableParts(db, name)) {
+    parts.push(await sha256Hex(part.text));
+    rows += part.rows;
   }
-  return { name, rows, sha256: await sha256Hex(chunks.join("\n")) };
+  return { name, rows, sha256: await sha256Hex(parts.join("\n")) };
 };
 
 export const digestStorage = async (storage: RecoveryStorage): Promise<Digest> => {
@@ -188,23 +212,20 @@ export const readRuns = async (bucket: RecoveryBucket, tenant: string): Promise<
     if (started === null) throw new Error(`recovery run record ${key} vanished while it was read`);
     const exported = await readJson<ExportedRun>(bucket, `${prefix}exported.json`);
     const finished = await readJson<FinishedRun>(bucket, `${prefix}finished.json`);
-    if (finished !== null) runs.push({ phase: "Finished", started, exported, finished });
+    if (finished !== null && exported !== null) runs.push({ phase: "Finished", started, exported, finished });
+    else if (finished !== null) runs.push({ phase: "Incomplete", started, finished });
     else if (exported !== null) runs.push({ phase: "Exported", started, exported });
     else runs.push({ phase: "Started", started });
   }
   return runs;
 };
 
-export type ActiveRun = { phase: "Started" | "Exported"; started: StartedRun };
+export type ActiveRun = { started: StartedRun };
 
 const ACTIVE_KEY = (tenant: string): string => `${recoveryPrefix(tenant)}active.json`;
 
 const readActive = async (bucket: RecoveryBucket, tenant: string): Promise<ActiveRun | null> =>
   readJson<ActiveRun>(bucket, ACTIVE_KEY(tenant));
-
-const writeActive = async (bucket: RecoveryBucket, tenant: string, active: ActiveRun): Promise<void> => {
-  await bucket.put(ACTIVE_KEY(tenant), JSON.stringify(active));
-};
 
 export type Preflight = {
   tenantId: string;
@@ -277,47 +298,59 @@ export const startRun = async (
     before,
   };
   await putNew(bucket, `${runPrefix(started)}started.json`, JSON.stringify(started));
-  await writeActive(bucket, tenant, { phase: "Started", started });
+  await bucket.put(ACTIVE_KEY(tenant), JSON.stringify({ started } satisfies ActiveRun));
   await storage.onNextSessionRestoreBookmark(restoreBookmark);
   return { ok: true, started };
 };
 
-const exportTables = async (
+export const exportRun = async (
   storage: RecoveryStorage,
   bucket: RecoveryBucket,
-  tenant: string,
-  active: ActiveRun,
+  started: StartedRun,
+  dataKey: CryptoKey,
 ): Promise<void> => {
-  const started = active.started;
   const db = rawDb(storage);
   const rows: Record<string, number> = {};
   const parts: string[] = [];
-  for (const table of RECOVERY_TABLES) {
-    let afterRowId = 0;
-    let part = 1;
-    for (;;) {
-      const batch = tableBatch(db, table, afterRowId, EXPORT_ROWS_PER_PART);
-      if (batch.length === 0 && part > 1) break;
-      const key = `${runPrefix(started)}${table}-${String(part).padStart(4, "0")}.jsonl`;
-      const lines = batch.map(({ row }) => JSON.stringify(row));
-      await bucket.put(key, lines.length === 0 ? "" : `${lines.join("\n")}\n`);
+  for (const table of userTables(db)) {
+    rows[table] = 0;
+    let number = 0;
+    for (const part of tableParts(db, table)) {
+      number += 1;
+      const key = `${runPrefix(started)}${table}-${String(number).padStart(4, "0")}.jsonl.sealed`;
+      await bucket.put(key, await sealBytes(dataKey, part.text, key));
       parts.push(key);
-      if (batch.length === 0) break;
-      rows[table] = (rows[table] ?? 0) + batch.length;
-      afterRowId = batch[batch.length - 1]?.rowid ?? afterRowId;
-      part += 1;
+      rows[table] += part.rows;
     }
   }
   const exported: ExportedRun = { rows, parts, exportedAt: new Date().toISOString() };
   await bucket.put(`${runPrefix(started)}exported.json`, JSON.stringify(exported));
-  await writeActive(bucket, tenant, { phase: "Exported", started });
+};
+
+export type ReadOutcome = { ok: true; rows: string } | { ok: false; refusal: string };
+
+export const readPart = async (
+  bucket: RecoveryBucket,
+  run: Pick<StartedRun, "tenantId" | "at" | "runId">,
+  part: string,
+  dataKey: CryptoKey,
+): Promise<ReadOutcome> => {
+  const exported = await readJson<ExportedRun>(bucket, `${runPrefix(run)}exported.json`);
+  const finished = await readJson<FinishedRun>(bucket, `${runPrefix(run)}finished.json`);
+  if (exported === null || finished === null)
+    return { ok: false, refusal: `recovery run ${run.runId} to ${run.at} has no complete export` };
+  const object = exported.parts.includes(part) ? await bucket.get(part) : null;
+  if (object === null) return { ok: false, refusal: `recovery run ${run.runId} holds no part ${part}` };
+  const sealed = new Uint8Array(await object.arrayBuffer());
+  return { ok: true, rows: await unsealBytes(dataKey, sealed, part, "start a new recovery run") };
 };
 
 export type Boot =
   | { kind: "NoRun" }
   | { kind: "Finished"; run: StartedRun }
   | { kind: "RestartIntoSaved"; run: StartedRun }
-  | { kind: "HeldAtRestore"; run: StartedRun };
+  | { kind: "HeldAtRestore"; run: StartedRun }
+  | { kind: "ExportAtRestore"; run: StartedRun };
 
 export const recoveryBoot = async (storage: RecoveryStorage, bucket: RecoveryBucket, tenant: string): Promise<Boot> => {
   const active = await readActive(bucket, tenant);
@@ -325,11 +358,7 @@ export const recoveryBoot = async (storage: RecoveryStorage, bucket: RecoveryBuc
   const started = active.started;
   const marker = `${MARKER_PREFIX}${started.runId}`;
   const finishedKey = `${runPrefix(started)}finished.json`;
-  if ((await readJson<FinishedRun>(bucket, finishedKey)) !== null) {
-    await storage.delete(marker);
-    await bucket.delete(ACTIVE_KEY(tenant));
-    return { kind: "Finished", run: started };
-  }
+  if ((await readJson<FinishedRun>(bucket, finishedKey)) !== null) return { kind: "Finished", run: started };
   if ((await storage.get<string>(marker)) !== undefined) {
     const after = await digestStorage(storage);
     const finished: FinishedRun = {
@@ -337,18 +366,23 @@ export const recoveryBoot = async (storage: RecoveryStorage, bucket: RecoveryBuc
       bookmark: await storage.getCurrentBookmark(),
       after,
       identical: sameDigest(started.before, after),
-      exported: active.phase === "Exported",
     };
     await putNew(bucket, finishedKey, JSON.stringify(finished));
-    await storage.delete(marker);
-    await bucket.delete(ACTIVE_KEY(tenant));
     return { kind: "Finished", run: started };
   }
   if (started.fault === "SkipRollForward") return { kind: "HeldAtRestore", run: started };
   await storage.onNextSessionRestoreBookmark(started.savedBookmark);
   if (started.fault === "CrashAfterRollback") return { kind: "RestartIntoSaved", run: started };
-  if (active.phase === "Started") await exportTables(storage, bucket, tenant, active);
-  return { kind: "RestartIntoSaved", run: started };
+  return { kind: "ExportAtRestore", run: started };
+};
+
+export const closeRun = async (
+  storage: RecoveryStorage,
+  bucket: RecoveryBucket,
+  { tenantId, runId }: StartedRun,
+): Promise<void> => {
+  await storage.delete(`${MARKER_PREFIX}${runId}`);
+  await bucket.delete(ACTIVE_KEY(tenantId));
 };
 
 export const rollForward = async (storage: RecoveryStorage, bucket: RecoveryBucket, tenant: string, runId: string) => {
