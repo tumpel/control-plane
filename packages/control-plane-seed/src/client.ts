@@ -33,10 +33,18 @@ export const done = (answer: Answer<unknown>, asked: string): void => {
   }
 };
 
-export const signIn = async (deviceName: string): Promise<Api> => {
-  const clientId = fromEnv("TUMPEL_PROOF_CLIENT_ID");
-  const clientSecret = fromEnv("TUMPEL_PROOF_CLIENT_SECRET");
-  const tenantId = fromEnv("TUMPEL_PROOF_TENANT_ID");
+export type Approver = { tenantId: string; headers: Record<string, string> };
+
+const proofApprover = (): Approver => ({
+  tenantId: fromEnv("TUMPEL_PROOF_TENANT_ID"),
+  headers: {
+    "cf-access-client-id": fromEnv("TUMPEL_PROOF_CLIENT_ID"),
+    "cf-access-client-secret": fromEnv("TUMPEL_PROOF_CLIENT_SECRET"),
+  },
+});
+
+export const signIn = async (deviceName: string, approver = proofApprover()): Promise<Api> => {
+  const { tenantId, headers } = approver;
   const started = must(
     await api.POST("/v1/device/code", { body: { device_name: deviceName } }),
     "POST /v1/device/code",
@@ -44,7 +52,7 @@ export const signIn = async (deviceName: string): Promise<Api> => {
   done(
     await api.POST("/v1/device/approve", {
       body: { userCode: started.user_code, tenantId },
-      headers: { "cf-access-client-id": clientId, "cf-access-client-secret": clientSecret },
+      headers,
     }),
     "POST /v1/device/approve",
   );
