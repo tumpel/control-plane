@@ -85,6 +85,7 @@ const isAttachment = (value: unknown): value is AttachmentBeforePresence & Parti
   typeof value === "object" && value !== null && "connection" in value && "boxCapacity" in value && "frames" in value;
 
 const HEARD_AT_KEY = "heardAt";
+const CLOSED_AT_KEY = "closedAt";
 const METRIC_KIND_PREFIX = "metricKind:";
 const STORAGE_KEYS_PER_CALL = 128;
 
@@ -340,22 +341,34 @@ export class HostChannel extends DurableObject<Env> {
 
   private async closed(socket: WebSocket): Promise<void> {
     const { heardAt } = this.attachment(socket);
-    if (heardAt !== null) await this.ctx.storage.put(HEARD_AT_KEY, heardAt);
+    if (heardAt !== null) await this.ctx.storage.put(CLOSED_AT_KEY, heardAt);
+  }
+
+  private async arm(heardAt: number): Promise<void> {
+    const checkpoint = this.ctx.storage.put(HEARD_AT_KEY, heardAt);
+    const armed = this.ctx.storage.setAlarm(heardAt + this.graceMs());
+    await Promise.all([checkpoint, armed]);
+  }
+
+  private async checkpoint(): Promise<number> {
+    const heardAt = await this.ctx.storage.get<number>(HEARD_AT_KEY);
+    if (heardAt === undefined)
+      throw new Error("a host channel alarm fired before the channel heard a Hello or Heartbeat");
+    return heardAt;
   }
 
   private async silent(armedAt: number): Promise<void> {
     if ((await this.ctx.storage.getAlarm()) !== null) return;
     const now = Date.now();
-    const closedAt = (await this.ctx.storage.get<number>(HEARD_AT_KEY)) ?? 0;
-    const heardAt = Math.max(
-      closedAt,
+    const checkpoint = await this.checkpoint();
+    const reportedAt = Math.max(
+      (await this.ctx.storage.get<number>(CLOSED_AT_KEY)) ?? 0,
       ...this.ctx.getWebSockets().map((socket) => this.attachment(socket).heardAt ?? 0),
     );
-    if (heardAt < armedAt) {
-      await this.ctx.storage.put(HEARD_AT_KEY, now);
-      return this.ctx.storage.setAlarm(now + this.graceMs());
-    }
-    if (heardAt + this.graceMs() > now) return this.ctx.storage.setAlarm(heardAt + this.graceMs());
+    const socketLost = reportedAt < checkpoint;
+    if (socketLost && checkpoint >= armedAt) return this.ctx.storage.setAlarm(now + this.graceMs());
+    const heardAt = Math.max(checkpoint, reportedAt);
+    if (heardAt + this.graceMs() > now) return this.arm(heardAt);
     return this.gone(heardAt);
   }
 
@@ -376,7 +389,7 @@ export class HostChannel extends DurableObject<Env> {
   private async heard(socket: WebSocket, now: number): Promise<void> {
     const attachment = this.attachment(socket);
     socket.serializeAttachment({ ...attachment, heardAt: now });
-    if (attachment.heardAt === null) await this.ctx.storage.setAlarm(now + this.graceMs());
+    if (attachment.heardAt === null) await this.arm(now);
   }
 
   private async handle(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
@@ -396,7 +409,7 @@ export class HostChannel extends DurableObject<Env> {
     if (event.kind === "Welcomed") {
       for (const other of this.ctx.getWebSockets()) {
         if (other === socket) continue;
-        other.serializeAttachment({ ...this.attachment(other), connection: { phase: "Closed" } });
+        other.serializeAttachment({ ...this.attachment(other), connection: { phase: "Closed" }, heardAt: null });
         other.close(CloseCode.Replaced, "a newer connection from this host replaced this one");
       }
     }
