@@ -1,13 +1,14 @@
 import type { D1Database } from "@cloudflare/workers-types/index.ts";
 import type { TriggerSchema } from "@tumpel/schemas";
-import { and, eq, exists, lte } from "drizzle-orm";
+import { and, eq, exists, lte, sql } from "drizzle-orm";
+import type { BatchItem } from "drizzle-orm/batch";
 import type { z } from "zod";
 import { triggerRouteConditions, triggerRoutes } from "./db/central-schema.ts";
 import { type CentralDb, centralDb } from "./db/client.ts";
-import { boundValue, singleRow } from "./db/values.ts";
+import { boundValue, inJsonList, singleRow } from "./db/values.ts";
 import { type ConditionRow, conditionRows, conditionsOf, matches } from "./trigger-match.ts";
 
-type Trigger = z.infer<typeof TriggerSchema>;
+type Trigger = Pick<z.infer<typeof TriggerSchema>, "triggerId" | "tenantId" | "source" | "updatedAt">;
 
 export const matchedTriggers = async (
   db: D1Database,
@@ -26,7 +27,12 @@ export const matchedTriggers = async (
     .from(triggerRoutes)
     .leftJoin(triggerRouteConditions, eq(triggerRouteConditions.triggerId, triggerRoutes.triggerId))
     .where(and(eq(triggerRoutes.tenantId, tenantId), eq(triggerRoutes.source, source), eq(triggerRoutes.event, event)))
-    .orderBy(triggerRoutes.triggerId, triggerRouteConditions.position, triggerRouteConditions.value);
+    .orderBy(
+      triggerRoutes.updatedAt,
+      triggerRoutes.triggerId,
+      triggerRouteConditions.position,
+      triggerRouteConditions.value,
+    );
   const byTrigger = new Map<string, ConditionRow[]>();
   for (const { triggerId, position, field, value } of rows) {
     const conditions = byTrigger.get(triggerId) ?? [];
@@ -50,11 +56,10 @@ const holdsVersion = (db: CentralDb, { triggerId, tenantId, updatedAt }: Trigger
       ),
   );
 
-export const projectRoute = async (binding: D1Database, trigger: Trigger): Promise<void> => {
-  if (trigger.source.kind !== "GitHub") return;
+const projection = (db: CentralDb, trigger: Trigger): BatchItem<"sqlite">[] => {
+  if (trigger.source.kind !== "GitHub") return [];
   const { triggerId, tenantId, updatedAt } = trigger;
-  const db = centralDb(binding);
-  await db.batch([
+  return [
     db
       .insert(triggerRoutes)
       .values({ triggerId, tenantId, source: trigger.source.kind, event: trigger.source.event, updatedAt })
@@ -79,7 +84,26 @@ export const projectRoute = async (binding: D1Database, trigger: Trigger): Promi
           .where(holdsVersion(db, trigger)),
       ),
     ),
-  ]);
+  ];
+};
+
+export const projectRoutes = async (binding: D1Database, triggers: readonly Trigger[]): Promise<void> => {
+  const db = centralDb(binding);
+  const [first, ...rest] = triggers.flatMap((trigger) => projection(db, trigger));
+  if (first !== undefined) await db.batch([first, ...rest]);
+};
+
+export const projectRoute = (binding: D1Database, trigger: Trigger): Promise<void> => projectRoutes(binding, [trigger]);
+
+export const dropRoutes = async (
+  binding: D1Database,
+  tenantId: string,
+  triggerIds: readonly string[],
+): Promise<void> => {
+  if (triggerIds.length === 0) return;
+  const db = centralDb(binding);
+  const named = inJsonList(triggerRoutes.triggerId, [...triggerIds]);
+  await db.batch([db.delete(triggerRoutes).where(and(sql`+${triggerRoutes.tenantId} = ${tenantId}`, named))]);
 };
 
 export const dropRoute = async (

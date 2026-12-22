@@ -416,7 +416,7 @@ const PERSONA_ROUTE = /^\/v1\/personas\/[^/]+$/;
 const TURN_WRITES: readonly (readonly [string, RegExp])[] = [
   ["POST", /^\/v1\/sessions(?:\/(?:from-issue|bulk-edit))?$/],
   ["POST", /^\/v1\/sessions\/[^/]+\/(?:turns|stop|archive)$/],
-  ["PUT", /^\/v1\/sessions\/[^/]+\/tags$/],
+  ["PUT", /^\/v1\/sessions\/[^/]+\/(?:tags|wake-triggers\/[^/]+)$/],
   ["PATCH", /^\/v1\/sessions\/[^/]+\/tags$/],
   ["POST", /^\/v1\/turns\/[^/]+\/(?:cancel|steers)$/],
   ["POST", /^\/v1\/subscriptions$/],
