@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
-import { after, before, test } from "node:test";
+import { after, before, describe, test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { createTestHarness, unstable_readConfig } from "wrangler";
+import { createTestHarness, unstable_readConfig, type WorkerHandle } from "wrangler";
 import { type Channel, dial as dialHost } from "../../control-plane-test/test/channel.ts";
 
 type HostStub = {
@@ -15,26 +15,12 @@ type LocalEnv = {
   HOST: { getByName(name: string): HostStub };
 };
 
-const GRACE_MS = 2000;
 const IDLE = { sessionIds: [], turnIds: [] };
 const root = fileURLToPath(new URL("..", import.meta.url));
 const { TUMPEL_SETTINGS } = unstable_readConfig({ config: `${root}/wrangler.jsonc` }).vars;
-const harness = createTestHarness({
-  root,
-  workers: [
-    {
-      configPath: "wrangler.jsonc",
-      vars: {
-        DASHBOARD_ORIGIN: "http://dashboard.localhost",
-        TUMPEL_SETTINGS: { ...(TUMPEL_SETTINGS as object), heartbeatDeadlineSeconds: GRACE_MS / 1000 },
-      },
-      secrets: { SECRETS_KEK: randomBytes(32).toString("base64") },
-    },
-  ],
-});
-const worker = harness.getWorker();
 const keys = generateKeyPairSync("ed25519");
 const publicKey = Buffer.from(keys.publicKey.export({ format: "jwk" }).x ?? "", "base64url").toString("base64");
+let worker: WorkerHandle;
 let env: LocalEnv;
 let origin: string;
 
@@ -73,132 +59,156 @@ const dial = async (hostId: string, received = 0): Promise<Channel> => {
   return channel;
 };
 
-before(async () => {
-  origin = (await harness.listen()).url.href;
-  await worker.applyD1Migrations("DB");
-  env = (await worker.getEnv()) as LocalEnv;
-  await env.DB.prepare(
-    "INSERT INTO tenants (tenant_id, name, created_at, updated_at) VALUES ('tenant', 't', 1, 1)",
-  ).run();
-});
-
-after(() => harness.close());
-
-test("the host object writes one row per message it sends and two when it arms its alarm, and none for a heartbeat, a wake or an acknowledgement", async () => {
-  await enrol("rows");
-  await store(session("session", "rows", "Archived"));
-  const host = env.HOST.getByName("rows");
-  const written = async (step: () => Promise<unknown>): Promise<number> => {
-    const start = await rowsWritten("rows");
-    await step();
-    return (await rowsWritten("rows")) - start;
-  };
-
-  let channel: Channel | undefined;
-  const hello = await written(async () => {
-    channel = await dial("rows");
-    await channel.beat(IDLE);
+const serve = (graceMs: number): void => {
+  const harness = createTestHarness({
+    root,
+    workers: [
+      {
+        configPath: "wrangler.jsonc",
+        vars: {
+          DASHBOARD_ORIGIN: "http://dashboard.localhost",
+          TUMPEL_SETTINGS: { ...(TUMPEL_SETTINGS as object), heartbeatDeadlineSeconds: graceMs / 1000 },
+        },
+        secrets: { SECRETS_KEK: randomBytes(32).toString("base64") },
+      },
+    ],
   });
-  assert.ok(channel);
-  const { beat, next, send, close } = channel;
-  const heartbeat = await written(() => beat(IDLE));
-  const wake = await written(() => host.raiseWake());
-  const message = await written(async () => {
-    await host.send({ type: "BoxDiscard", sessionId: "session", boxId: "box" });
-    await next("BoxDiscard");
+  before(async () => {
+    origin = (await harness.listen()).url.href;
+    worker = harness.getWorker();
+    await worker.applyD1Migrations("DB");
+    env = (await worker.getEnv()) as LocalEnv;
+    await env.DB.prepare(
+      "INSERT INTO tenants (tenant_id, name, created_at, updated_at) VALUES ('tenant', 't', 1, 1)",
+    ).run();
   });
-  const acknowledgement = await written(() => beat(IDLE));
-  const frame = await written(() => send({ type: "BoxGone", sessionId: "session", boxId: "box" }));
-  const alarm = await written(async () => {
-    await setTimeout(GRACE_MS / 2);
-    await beat(IDLE);
-    await setTimeout(GRACE_MS * 0.75);
+  after(() => harness.close());
+};
+
+describe("a host channel with a grace of an hour", () => {
+  serve(3_600_000);
+
+  test("the host object writes two rows when it sets its alarm on a Hello and one per message it sends, and none for a heartbeat, a wake or an acknowledgement", async () => {
+    await enrol("rows");
+    await store(session("session", "rows", "Archived"));
+    const host = env.HOST.getByName("rows");
+    const written = async (step: () => Promise<unknown>): Promise<number> => {
+      const start = await rowsWritten("rows");
+      await step();
+      return (await rowsWritten("rows")) - start;
+    };
+
+    let channel: Channel | undefined;
+    const hello = await written(async () => {
+      channel = await dial("rows");
+      await channel.beat(IDLE);
+    });
+    assert.ok(channel);
+    const { beat, next, send, close } = channel;
+    const heartbeat = await written(() => beat(IDLE));
+    const wake = await written(() => host.raiseWake());
+    const message = await written(async () => {
+      await host.send({ type: "BoxDiscard", sessionId: "session", boxId: "box" });
+      await next("BoxDiscard");
+    });
+    const acknowledgement = await written(() => beat(IDLE));
+    const frame = await written(() => send({ type: "BoxGone", sessionId: "session", boxId: "box" }));
+    assert.deepEqual(
+      { hello, heartbeat, wake, message, acknowledgement, frame },
+      { hello: 2, heartbeat: 0, wake: 0, message: 1, acknowledgement: 0, frame: 0 },
+    );
+    close();
   });
-  assert.deepEqual(
-    { hello, heartbeat, wake, message, acknowledgement, frame, alarm },
-    { hello: 2, heartbeat: 0, wake: 0, message: 1, acknowledgement: 0, frame: 0, alarm: 2 },
-  );
-  close();
-});
 
-test("a host that reconnects after a restart receives only the messages it has not acknowledged", async () => {
-  await enrol("acked");
-  await store(session("first", "acked", "Archived"));
-  await store(session("second", "acked", "Archived"));
-  const first = await dial("acked");
-  await first.beat({ sessionIds: ["first"], turnIds: [] });
-  assert.equal((await first.next("BoxDiscard")).sessionId, "first");
-  await first.beat(IDLE);
-  await worker.evictDurableObject("HOST", { name: "acked", webSockets: "close" });
+  test("a host that reconnects after a restart receives only the messages it has not acknowledged", async () => {
+    await enrol("acked");
+    await store(session("first", "acked", "Archived"));
+    await store(session("second", "acked", "Archived"));
+    const first = await dial("acked");
+    await first.beat({ sessionIds: ["first"], turnIds: [] });
+    assert.equal((await first.next("BoxDiscard")).sessionId, "first");
+    await first.beat({ sessionIds: ["second"], turnIds: [] });
+    await first.next("BoxDiscard");
+    await worker.evictDurableObject("HOST", { name: "acked", webSockets: "close" });
 
-  const second = await dial("acked", 1);
-  await second.beat({ sessionIds: ["second"], turnIds: [] });
-  assert.equal((await second.next("BoxDiscard")).sessionId, "second");
-  second.close();
-});
+    const second = await dial("acked", 1);
+    assert.equal((await second.next("BoxDiscard")).sessionId, "second");
+    second.close();
+  });
 
-test("two heartbeats after a wake requeue an offer the host never took", async () => {
-  await enrol("wake");
-  await store(session("lost", "wake", "Running"));
-  const channel = await dial("wake");
-  for (let beat = 0; beat < 3; beat += 1) await channel.beat(IDLE);
-  await store(
-    `INSERT INTO turns (turn_id, session_id, box_id, prompt, state, line_count, created_at, updated_at, host_id, offer_sent)
+  test("two heartbeats after a wake requeue an offer the host never took", async () => {
+    await enrol("wake");
+    await store(session("lost", "wake", "Running"));
+    const channel = await dial("wake");
+    for (let beat = 0; beat < 3; beat += 1) await channel.beat(IDLE);
+    await store(
+      `INSERT INTO turns (turn_id, session_id, box_id, prompt, state, line_count, created_at, updated_at, host_id, offer_sent)
      VALUES ('lost', 'lost', 'box', 'prompt', 'Offered', 0, 1, 1, 'wake', 1)`,
-  );
-  const offer = (): Promise<Record<string, unknown>> =>
-    rowsIn("TENANT", "tenant", "SELECT offer_sent, unheld_heartbeats FROM turns WHERE turn_id = 'lost'");
+    );
+    const offer = (): Promise<Record<string, unknown>> =>
+      rowsIn("TENANT", "tenant", "SELECT offer_sent, unheld_heartbeats FROM turns WHERE turn_id = 'lost'");
 
-  await channel.beat(IDLE);
-  assert.deepEqual(await offer(), { offer_sent: 1, unheld_heartbeats: 0 });
-  await env.HOST.getByName("wake").raiseWake();
-  await channel.beat(IDLE);
-  assert.deepEqual(await offer(), { offer_sent: 1, unheld_heartbeats: 1 });
-  await channel.beat(IDLE);
-  assert.equal((await offer()).offer_sent, 0);
-  channel.close();
+    await channel.beat(IDLE);
+    assert.deepEqual(await offer(), { offer_sent: 1, unheld_heartbeats: 0 });
+    await env.HOST.getByName("wake").raiseWake();
+    await channel.beat(IDLE);
+    assert.deepEqual(await offer(), { offer_sent: 1, unheld_heartbeats: 1 });
+    await channel.beat(IDLE);
+    assert.equal((await offer()).offer_sent, 0);
+    channel.close();
+  });
 });
 
-test("a host stays present while it beats and through a restart, and is gone one grace after its last heartbeat", async () => {
-  await enrol("presence");
-  const first = await dial("presence");
-  for (let beat = 0; beat < 6; beat += 1) {
-    await first.beat(IDLE);
-    await setTimeout(GRACE_MS / 4);
-  }
-  assert.equal(await present("presence"), 1);
+describe("a host channel with a grace of two seconds", () => {
+  const GRACE_MS = 2000;
+  serve(GRACE_MS);
 
-  await worker.evictDurableObject("HOST", { name: "presence", webSockets: "close" });
-  await setTimeout(GRACE_MS * 0.6);
-  assert.equal(await present("presence"), 1);
+  test("a host stays present while it beats and through a restart, and is gone one grace after its last heartbeat", async () => {
+    await enrol("presence");
+    const first = await dial("presence");
+    for (let beat = 0; beat < 6; beat += 1) {
+      await first.beat(IDLE);
+      await setTimeout(GRACE_MS / 4);
+    }
+    assert.equal(await present("presence"), 1);
 
-  const second = await dial("presence");
-  await setTimeout(GRACE_MS / 2);
-  const heardAt = Date.now();
-  await second.beat(IDLE);
-  second.close();
-  await setTimeout(GRACE_MS * 0.75);
-  assert.equal(await present("presence"), 1);
-  await setTimeout(GRACE_MS * 0.75);
-  const report = await rowsIn(
-    "TENANT",
-    "tenant",
-    "SELECT present, heard_at FROM host_reports WHERE host_id = 'presence'",
-  );
-  assert.equal(report.present, 0);
-  assert.ok(Math.abs(Number(report.heard_at) - heardAt) < GRACE_MS / 4);
-});
+    await worker.evictDurableObject("HOST", { name: "presence", webSockets: "close" });
+    await setTimeout(GRACE_MS * 0.6);
+    assert.equal(await present("presence"), 1);
 
-test("a host that never returns after a restart is gone, last heard when it last reported", async () => {
-  await enrol("lost");
-  const channel = await dial("lost");
-  await channel.beat(IDLE);
-  const heardAt = Date.now();
-  await worker.evictDurableObject("HOST", { name: "lost", webSockets: "close" });
-  await setTimeout(GRACE_MS * 1.5);
-  assert.equal(await present("lost"), 1);
-  await setTimeout(GRACE_MS);
-  const report = await rowsIn("TENANT", "tenant", "SELECT present, heard_at FROM host_reports WHERE host_id = 'lost'");
-  assert.equal(report.present, 0);
-  assert.ok(Number(report.heard_at) <= heardAt);
+    const second = await dial("presence");
+    await setTimeout(GRACE_MS / 2);
+    const heardAt = Date.now();
+    await second.beat(IDLE);
+    second.close();
+    await setTimeout(GRACE_MS * 0.75);
+    assert.equal(await present("presence"), 1);
+    await setTimeout(GRACE_MS * 0.75);
+    const report = await rowsIn(
+      "TENANT",
+      "tenant",
+      "SELECT present, heard_at FROM host_reports WHERE host_id = 'presence'",
+    );
+    assert.equal(report.present, 0);
+    assert.ok(Math.abs(Number(report.heard_at) - heardAt) < GRACE_MS / 4);
+  });
+
+  test("a host that beats after its alarm was set and loses its socket in a restart keeps a full grace, then is gone", async () => {
+    await enrol("lost");
+    const channel = await dial("lost");
+    await setTimeout(GRACE_MS / 2);
+    await channel.beat(IDLE);
+    const heardAt = Date.now();
+    await worker.evictDurableObject("HOST", { name: "lost", webSockets: "close" });
+    await setTimeout(GRACE_MS * 0.75);
+    assert.equal(await present("lost"), 1);
+    await setTimeout(GRACE_MS * 1.25);
+    const report = await rowsIn(
+      "TENANT",
+      "tenant",
+      "SELECT present, heard_at FROM host_reports WHERE host_id = 'lost'",
+    );
+    assert.equal(report.present, 0);
+    assert.ok(Number(report.heard_at) <= heardAt);
+  });
 });
