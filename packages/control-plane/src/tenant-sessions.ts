@@ -2577,9 +2577,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
           eq(turns.hostId, hostId),
           eq(turns.state, "Offered"),
           eq(turns.offerSent, 0),
-          eq(sessions.hostId, turns.hostId),
+          eq(withoutIndex(sessions.hostId), hostId),
           eq(sessions.boxId, turns.boxId),
-          inArray(sessions.state, ["Starting", "Running"]),
+          inArray(withoutIndex(sessions.state), ["Starting", "Running"]),
           not(earlierInFlight(db)),
         ),
       )
@@ -3315,7 +3315,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .select(getTableColumns(snapshotRequests))
       .from(snapshotRequests)
       .innerJoin(sessions, eq(sessions.sessionId, snapshotRequests.sessionId))
-      .where(and(eq(withoutIndex(sessions.hostId), hostId), not(inJsonList(snapshotRequests.sessionId, heldSessionIds))))
+      .where(
+        and(eq(withoutIndex(sessions.hostId), hostId), not(inJsonList(snapshotRequests.sessionId, heldSessionIds))),
+      )
       .all();
     if (requests.length > 0) {
       const host = await this.hostName(tenantId, hostId);
@@ -5905,8 +5907,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (lastTurn !== undefined) select.innerJoin(listedTurn, sessionLatestTurn(db));
       if (title !== undefined || search !== undefined)
         select.leftJoin(listedIssue, eq(listedIssue.sessionId, listedSession.sessionId));
-      if (trigger !== undefined)
-        select.innerJoin(listedTrigger, eq(listedTrigger.sessionId, listedSession.sessionId));
+      if (trigger !== undefined) select.innerJoin(listedTrigger, eq(listedTrigger.sessionId, listedSession.sessionId));
       return select;
     };
     const includeQueued = host === undefined && (state === undefined || state === "Queued");

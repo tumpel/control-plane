@@ -1,3 +1,4 @@
+import { countCursor } from "./operation-rows.ts";
 import type { Rows } from "./usage-meter.ts";
 
 const meteredStorage = (storage: DurableObjectStorage, cursors: Rows[]): DurableObjectStorage =>
@@ -14,6 +15,7 @@ const meteredStorage = (storage: DurableObjectStorage, cursors: Rows[]): Durable
           return (query: string, ...bindings: unknown[]) => {
             const cursor = inner.exec(query, ...bindings);
             cursors.push(cursor);
+            countCursor(cursor);
             return cursor;
           };
         },
