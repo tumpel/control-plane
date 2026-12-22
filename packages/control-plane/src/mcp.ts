@@ -688,14 +688,14 @@ export const TOOLS: ToolDefinition[] = [
     "POST",
     "/v1/tenant-config/plan",
     TenantConfigPlanRequestSchema,
-    "Plan the changes that make the tenant match a tenant config, and change nothing. Send the config, the sha256 digest and sizeBytes of each persona file by its from path, the expiresAt of each expiry variable, and in secretValues the names of the variables apply will send, never their values; an empty list keeps every kept secret set as it is, and any other list must name every variable the config names. A persona, secret set or pin the config leaves out is deleted. Returns each change with its action, resource, name and description.",
+    "Plan the changes that make the tenant match a tenant config, and change nothing. Send the config, the sha256 digest and sizeBytes of each persona file by its from path, the expiresAt of each expiry variable, and in secretValues the names of the variables apply will send, never their values; an empty list keeps every kept secret set as it is, and any other list must name every variable the config names. A persona or secret set the config leaves out is deleted. Without harnessPins the pins stay as they are; with it, a pin it leaves out is deleted. Returns each change with its action, resource, name and description.",
   ),
   rest(
     "tumpel_config_apply",
     "POST",
     "/v1/tenant-config/apply",
     NO_SECRET_VALUES,
-    "Replace the tenant config with this one, all of it or nothing: every change of tumpel_config_plan is checked first, then written in one transaction, so a refused change leaves the tenant as it was; whatever the config leaves out is deleted, and host labels are written after that commit. Secret values never pass through MCP, so secretValues must be empty: a secret set the config keeps keeps its values, and a config that creates or updates a secret set is refused for the missing values, which arrive through the dashboard, the OAuth connections or tumpel config apply on the CLI. Send each persona file Inline (base64 content) or Stored by digest.",
+    "Replace the tenant config with this one, all of it or nothing: every change of tumpel_config_plan is checked first, then written in one transaction, so a refused change leaves the tenant as it was; whatever its lists leave out is deleted, and host labels are written after that commit. Secret values never pass through MCP, so secretValues must be empty: a secret set the config keeps keeps its values, and a config that creates or updates a secret set is refused for the missing values, which arrive through the dashboard, the OAuth connections or tumpel config apply on the CLI. Send each persona file Inline (base64 content) or Stored by digest.",
   ),
   rest(
     "tumpel_prebuild_configuration_create",

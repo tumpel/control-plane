@@ -414,6 +414,7 @@ const DeleteSecretSetOrArbiterInUseResultSchema = z.object({
 const ApplyConfigOrArbiterInUseResultSchema = z.object({
   applied: z.union([
     ...ApplyConfigResultSchema.shape.applied.options,
+    z.object({ kind: z.literal("PersonaInUse"), personaId: z.string(), sessions: z.string().array().min(1) }),
     z.object({
       kind: z.literal("ArbiterInUse"),
       secretSetId: ArbiterSchema.shape.secretSetId,
@@ -539,6 +540,7 @@ export const TENANT_OPERATIONS = {
       triggers: TriggerSchema.array(),
       sessionLifecycle: SessionLifecycleTimeoutsSchema,
       onboardedSecretSetIds: SecretSetSchema.shape.secretSetId.array(),
+      openSessions: z.object({ sessionId: z.string(), personaId: z.string() }).array(),
     }),
   },
   getPersona: { input: GetPersonaInputSchema, result: GetPersonaResultSchema },
