@@ -33,7 +33,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const gh = (...args) => JSON.parse(run("gh", "api", ...args));
   const list = (path) => gh("--paginate", "--slurp", `repos/${repository}/${path}`).flat();
   const judge = (pull) => {
-    run("git", "fetch", "--quiet", "origin", sha);
+    run("git", "fetch", "--quiet", "origin", "main", sha);
     const diff = run("git", "diff", "--name-only", "--no-renames", "-z", `origin/main...${sha}`);
     const docs = docsOnly(diff.split("\0").filter(Boolean));
     const verdict = docs ? humanVerdict : agentVerdict;
