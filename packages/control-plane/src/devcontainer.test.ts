@@ -118,3 +118,15 @@ test("containerEnv references resolve against the base environment, then the fal
     EMPTY: "[]",
   });
 });
+
+test("the cache key comes from customizations.tumpel.prebuild, and a malformed one is a finding", () => {
+  const config = (prebuild: unknown) => JSON.stringify({ customizations: { tumpel: { prebuild } } });
+  assert.deepEqual(readDevcontainer(config({ cacheKey: { files: ["Cargo.lock"] } }), PATH).cacheKey, ["Cargo.lock"]);
+  assert.equal(readDevcontainer("{}", PATH).cacheKey, null);
+  const malformed = readDevcontainer(config({ cacheKey: { files: [] } }), PATH);
+  assert.equal(malformed.cacheKey, null);
+  assert.deepEqual(
+    malformed.findings.map((finding) => finding.field),
+    ["customizations.tumpel.prebuild"],
+  );
+});

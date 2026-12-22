@@ -7,14 +7,14 @@ import {
 } from "@tumpel/schemas";
 import npmDevcontainer1 from "../templates/npm/1/devcontainer.jsonc";
 import npmManifest1 from "../templates/npm/1/template.json";
-import pythonDevcontainer1 from "../templates/python/1/devcontainer.jsonc";
-import pythonManifest1 from "../templates/python/1/template.json";
-import rustDevcontainer1 from "../templates/rust/1/devcontainer.jsonc";
-import rustManifest1 from "../templates/rust/1/template.json";
 import npmDevcontainer2 from "../templates/npm/2/devcontainer.jsonc";
 import npmManifest2 from "../templates/npm/2/template.json";
+import pythonDevcontainer1 from "../templates/python/1/devcontainer.jsonc";
+import pythonManifest1 from "../templates/python/1/template.json";
 import pythonDevcontainer2 from "../templates/python/2/devcontainer.jsonc";
 import pythonManifest2 from "../templates/python/2/template.json";
+import rustDevcontainer1 from "../templates/rust/1/devcontainer.jsonc";
+import rustManifest1 from "../templates/rust/1/template.json";
 import rustDevcontainer2 from "../templates/rust/2/devcontainer.jsonc";
 import rustManifest2 from "../templates/rust/2/template.json";
 import recordedVersions from "../templates/versions.json";
@@ -32,6 +32,7 @@ import type { Caller } from "./identity";
 import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
 import { listedPage, listQuery, pagedQuery, textMatches } from "./paging.ts";
+import { readDefaultBranch } from "./prebuild-inputs.ts";
 import {
   catalog,
   findVersion,
@@ -39,7 +40,6 @@ import {
   RecordedVersionsSchema,
   type VersionLookup,
 } from "./template-catalog.ts";
-import { readDefaultBranch } from "./prebuild-inputs.ts";
 import { openTemplatePullRequest, readTemplatePullRequest } from "./template-pull-request.ts";
 
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
@@ -104,7 +104,12 @@ export const branchProblem = (detail: string): Response =>
     fix: "Name a branch the repository has, or leave the branch out to use its default branch",
   });
 
-export const targetBranch = async (env: Env, token: string, target: GitHubRepository, branch?: string): Promise<Branch> => {
+export const targetBranch = async (
+  env: Env,
+  token: string,
+  target: GitHubRepository,
+  branch?: string,
+): Promise<Branch> => {
   if (branch !== undefined) return { ok: true, branch };
   const described = await readDefaultBranch((input, init) => fetch(input, init), env.GITHUB_API_ORIGIN, target, token);
   if (described.kind === "Unreadable") return { ok: false, response: gitHubRefused(described.detail) };

@@ -400,7 +400,13 @@ type CheckFailure =
 type StartFailure =
   | CheckFailure
   | (Refused & {
-      kind: "ConnectorDisconnected" | "TagsOverLimit" | "Draining" | "ReleaseUnreadable" | "PrebuildFailing" | "PrebuildFailed";
+      kind:
+        | "ConnectorDisconnected"
+        | "TagsOverLimit"
+        | "Draining"
+        | "ReleaseUnreadable"
+        | "PrebuildFailing"
+        | "PrebuildFailed";
     })
   | (Refused<PlacementRefusalCode> & { kind: "Unplaced" })
   | (Refused<"NoHostAvailable" | "ImageNotReleased"> & { kind: "NeverPlaceable" });

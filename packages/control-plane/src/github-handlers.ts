@@ -51,7 +51,6 @@ import {
   type GitHubAnswer,
   type GitHubInstallationRecord,
   githubRepository,
-  repositoryUrl,
   installationSettings,
   installedBy,
   installUrl,
@@ -66,6 +65,7 @@ import {
   type RecordedInstaller,
   readInstallation,
   readState,
+  repositoryUrl,
   STATE_KEY_PURPOSE,
   STATE_TTL_MS,
   signState,
@@ -85,11 +85,11 @@ import {
   GitHubManifestStateSchema,
   GitHubMergedCandidateSchema,
   GitHubMergedPullRequestSchema,
+  GitHubPushSchema,
   GitHubReleaseCandidateSchema,
   GitHubReleaseRunSchema,
   GitHubSetupActionSchema,
   GitHubSetupCallbackSchema,
-  GitHubPushSchema,
   GitHubTriggerDeliverySchema,
 } from "./github-schemas.ts";
 import {

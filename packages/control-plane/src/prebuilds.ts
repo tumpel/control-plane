@@ -140,7 +140,10 @@ const readPreview = async (
   if (tree.kind === "Truncated") return treeTruncated(tree.detail);
   if (tree.kind === "Unreadable") return repositoryUnreadable(tree.detail);
   const repositoryFile = configFile(tree.files);
-  const read = async (file: InputFile) => ({ ...(await readBlobText(fetcher, api, target, token, file)), path: file.path });
+  const read = async (file: InputFile) => ({
+    ...(await readBlobText(fetcher, api, target, token, file)),
+    path: file.path,
+  });
   const config =
     supplied !== null
       ? { kind: "Text" as const, ...supplied }

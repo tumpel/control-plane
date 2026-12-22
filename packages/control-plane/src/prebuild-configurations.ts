@@ -10,13 +10,15 @@ import { issues, json, noContent, parseBody, problem, queryOf } from "./http";
 import type { Caller } from "./identity";
 import type { Env } from "./index";
 import { ownerRequired } from "./members.ts";
-import { answer, checkOnboarding } from "./prebuilds.ts";
-import { branchProblem, installationToken } from "./prebuild-templates.ts";
 import { readBranchTree } from "./prebuild-inputs.ts";
+import { branchProblem, installationToken } from "./prebuild-templates.ts";
+import { answer, checkOnboarding } from "./prebuilds.ts";
 import { PagedPrebuildConfigurationListQuerySchema, type TenantResult, tenantApi } from "./tenant-api.ts";
 
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
-type Written = TenantResult<"updatePrebuildConfiguration">["updated"] | TenantResult<"createPrebuildConfiguration">["created"];
+type Written =
+  | TenantResult<"updatePrebuildConfiguration">["updated"]
+  | TenantResult<"createPrebuildConfiguration">["created"];
 
 const CONFIGURATIONS_PATH = "/v1/prebuild-configurations";
 const CONFIGURATION_PATH = /^\/v1\/prebuild-configurations\/([^/]+)(\/status)?$/;

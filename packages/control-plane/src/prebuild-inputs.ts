@@ -38,9 +38,7 @@ const byteOrder = (a: string, b: string): number => {
 };
 
 export const inputDigest = async (files: readonly InputFile[]): Promise<string> => {
-  const lines = [...files]
-    .sort((a, b) => byteOrder(a.path, b.path))
-    .map((file) => `${file.path}\0${file.blobSha}\n`);
+  const lines = [...files].sort((a, b) => byteOrder(a.path, b.path)).map((file) => `${file.path}\0${file.blobSha}\n`);
   return hex(await crypto.subtle.digest("SHA-256", encoder.encode(lines.join(""))));
 };
 

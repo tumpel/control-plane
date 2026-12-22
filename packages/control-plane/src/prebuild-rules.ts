@@ -37,7 +37,10 @@ export const failedRun = (failedBuilds: number, failureLimit: number): { state: 
   return { state: run >= failureLimit ? "Failed" : "Failing", run };
 };
 
-export const droppedBases = <T extends { imageDigest: string; releasedAt: number }>(bases: readonly T[], kept: number): T[] =>
+export const droppedBases = <T extends { imageDigest: string; releasedAt: number }>(
+  bases: readonly T[],
+  kept: number,
+): T[] =>
   [...bases]
     .sort((left, right) => right.releasedAt - left.releasedAt || left.imageDigest.localeCompare(right.imageDigest))
     .slice(kept);

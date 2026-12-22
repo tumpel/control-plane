@@ -9,6 +9,7 @@ import {
   type PrebuildFailurePhaseSchema,
   RequestCallerSchema,
   type SessionIssueSchema,
+  SessionPrebuildLayerSchema,
   SessionSchema,
   type SessionStartSchema,
   SessionStateSchema,
@@ -16,12 +17,11 @@ import {
   type SessionTagsOverLimitSchema,
   type SessionTagsPatchSchema,
   type SetSessionTagsResultSchema,
-  SessionPrebuildLayerSchema,
   SnapshotSchema,
-  type StartPrebuildFailedSchema,
-  type StartPrebuildFailingSchema,
   type StartedSessionFromIssueSchema,
   type StartedSessionSchema,
+  type StartPrebuildFailedSchema,
+  type StartPrebuildFailingSchema,
   type SteerSchema,
   StopFailureSchema,
   TranscriptLineSchema,
@@ -79,6 +79,7 @@ import type {
   StoredControlMessage,
 } from "./channel/protocol.ts";
 import { ANTIGRAVITY_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
+import { SETUP_BOX } from "./claude-setup.ts";
 import { compactorOf, harnessResultOf } from "./compact.ts";
 import { TURN_TOKEN_PURPOSE, turnToken } from "./connector-oauth.ts";
 import {
@@ -100,8 +101,8 @@ import { type FoldCandidate, foldPrompts } from "./fold-prompt.ts";
 import {
   AGENT_SCOPE,
   botLogin,
-  CONTENTS_READ,
   botUserId,
+  CONTENTS_READ,
   type CommitIdentity,
   commitIdentity,
   type GitHubAnswer,
@@ -133,7 +134,6 @@ import {
   takesPrebuildLayers,
   withReportedHealth,
 } from "./hosts";
-import { bootChoice, type LayerAbsence, PREBUILD_ARCHITECTURE } from "./prebuild-rules.ts";
 import { newId } from "./id.ts";
 import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
@@ -176,6 +176,7 @@ import {
   shortOf,
   type Unplaceable,
 } from "./placement";
+import { bootChoice, type LayerAbsence, PREBUILD_ARCHITECTURE } from "./prebuild-rules.ts";
 import { signerOf } from "./presign";
 import { cancelWakes } from "./rate-limit-wake.ts";
 import {
@@ -228,7 +229,6 @@ import {
 } from "./snapshot-keys.ts";
 import { STEER_CONNECTOR_ID, STEER_SETTINGS_PATH, steerSettings } from "./steer.ts";
 import { storageFailed } from "./storage.ts";
-import { SETUP_BOX } from "./claude-setup.ts";
 import { clearSupersededFailure, forgetSupervisorUpdates, type SupervisorUpdateMessage } from "./supervisor-updates";
 import { armTenantAlarm } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
@@ -1518,7 +1518,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private boxSize(personaId: string): PersonaRow {
     const persona = this.personaRow(personaId);
     if (persona !== null) return persona;
-    if (this.setupOwner(personaId)) return { name: SETUP_PERSONA_NAME, ...SETUP_BOX, boxRetention: "Warm", tumpelMcp: false };
+    if (this.setupOwner(personaId))
+      return { name: SETUP_PERSONA_NAME, ...SETUP_BOX, boxRetention: "Warm", tumpelMcp: false };
     throw new Error(`persona ${personaId} is gone, so its box size is unknown`);
   }
 
@@ -4168,15 +4169,21 @@ export abstract class TenantSessions extends DurableObject<Env> {
     tenantId: string,
     input: NewSession,
     now: number,
-    eligible: ReadonlySet<string>,
-    record: (sessionId: string) => void,
+    eligible: ReadonlySet<string> | null = null,
+    record?: (sessionId: string) => void,
   ): Promise<SessionStarted<StartedSession>> {
     const admitted = await this.admitStart(tenantId, input, now, eligible);
     if (admitted.kind !== "Admitted") return admitted;
     const { start, placement } = admitted;
     if (placement.kind === "Refused") return { kind: "Unplaced", hosts: placement.hosts };
     const session = startRow(newId(), start, placement.host.hostId, newId(), now);
-    const turn = this.ctx.storage.transactionSync(() => this.insertStart(session, newId(), start, record));
+    const stored = this.ctx.storage.transactionSync(() => {
+      const refused = this.prebuildStartRefusal(input.start.repository, input.start.noPrebuild === true);
+      if (refused !== null) return { kind: "Refused" as const, refused };
+      return { kind: "Stored" as const, turn: this.insertStart(session, newId(), start, record) };
+    });
+    if (stored.kind === "Refused") return stored.refused;
+    const { turn } = stored;
     await this.offerAfter(tenantId, session, turn, placement.evict);
     return {
       kind: "Started",
@@ -6384,9 +6391,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
         ? { kind: "NoToken" }
         : await this.repositoryToken(tenantId, target, now, build === null ? AGENT_SCOPE : CONTENTS_READ);
     if (build !== null && minted.kind !== "Minted") {
-      const reason = minted.kind === "Refused" || minted.kind === "Outside" ? minted.detail : "no installation covers it";
+      const reason =
+        minted.kind === "Refused" || minted.kind === "Outside" ? minted.detail : "no installation covers it";
       const detail = `a prebuild clones ${session.repository} with an installation token of the stage's GitHub App that reads its contents, and none was minted: ${reason}; connect GitHub for the repository's owner, then set the configuration Active`;
-      await this.failTurn(tenantId, turnId, "RepositoryTokenRefused", detail, iso(now), "Idle", undefined, minted.kind !== "Refused");
+      await this.failTurn(
+        tenantId,
+        turnId,
+        "RepositoryTokenRefused",
+        detail,
+        iso(now),
+        "Idle",
+        undefined,
+        minted.kind !== "Refused",
+      );
       return { kind: "Withdrawn" };
     }
     const credential = repositoryCredential(dispatch.variables, minted);
@@ -6511,12 +6528,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
             },
           ]
         : [];
-    const files =
-      build === null ? await this.personaFiles(tenantId, session.persona_id, credentialSeconds, now) : [];
+    const files = build === null ? await this.personaFiles(tenantId, session.persona_id, credentialSeconds, now) : [];
     const inbox =
-      build === null
-        ? await this.steerInbox(tenantId, session, turnId, files, turnKey, credentialSeconds, now)
-        : null;
+      build === null ? await this.steerInbox(tenantId, session, turnId, files, turnKey, credentialSeconds, now) : null;
     const personaFiles = inbox === null ? files : inbox.personaFiles;
     if (inbox !== null) connectors.push(inbox.connector);
     return {
@@ -6553,7 +6567,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .where(eq(tenantSchema.sessionPrebuildOptOuts.sessionId, session.session_id))
         .get() !== undefined;
     const config = db
-      .select({ prebuildConfigurationId: prebuildConfigurations.prebuildConfigurationId, state: prebuildConfigurations.state })
+      .select({
+        prebuildConfigurationId: prebuildConfigurations.prebuildConfigurationId,
+        state: prebuildConfigurations.state,
+      })
       .from(prebuildConfigurations)
       .where(eq(prebuildConfigurations.repository, session.repository))
       .get();
@@ -6571,7 +6588,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
               manifestDigest: prebuildBaseImages.manifestDigest,
             })
             .from(configurationPrebuilds)
-            .innerJoin(configurationPrebuildLayers, eq(configurationPrebuildLayers.prebuildId, configurationPrebuilds.prebuildId))
+            .innerJoin(
+              configurationPrebuildLayers,
+              eq(configurationPrebuildLayers.prebuildId, configurationPrebuilds.prebuildId),
+            )
             .leftJoin(prebuildBaseImages, eq(prebuildBaseImages.imageDigest, configurationPrebuilds.guestImageDigest))
             .where(
               and(
@@ -6592,9 +6612,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
       hostTakesLayers: newest !== undefined && amd64 && (await takesPrebuildLayers(this.env.DB, host.hostId)),
     });
     if (choice.kind === "Plain") {
-      return { kind: "Plain", reason: choice.reason, detail: absenceDetail(choice.reason, session.repository, host.name) };
+      return {
+        kind: "Plain",
+        reason: choice.reason,
+        detail: absenceDetail(choice.reason, session.repository, host.name),
+      };
     }
-    if (newest === undefined || config === undefined) throw new Error(`session ${session.session_id} boots a prebuild it has none of`);
+    if (newest === undefined || config === undefined)
+      throw new Error(`session ${session.session_id} boots a prebuild it has none of`);
     if (choice.kind === "BaseImageGone" || newest.kernelDigest === null || newest.manifestDigest === null) {
       return {
         kind: "BaseImageGone",
@@ -6630,7 +6655,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
         db.insert(sessionPrebuildBoots).values({ sessionId, prebuildId, layerDigest, keyInputDigest }).run();
         return;
       }
-      db.insert(sessionPrebuildAbsences).values({ sessionId, reason: boot.reason, detail: boot.detail, createdAt: now }).run();
+      db.insert(sessionPrebuildAbsences)
+        .values({ sessionId, reason: boot.reason, detail: boot.detail, createdAt: now })
+        .run();
     });
   }
 
@@ -7177,7 +7204,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
       };
     });
     const phase = turn.state === "Offered" ? "Dispatch" : "Build";
-    await this.prebuildBuildFailed(turn.session_id, phase, `turn ${turnId} failed ${failure.reason}: ${failure.detail}`, now);
+    await this.prebuildBuildFailed(
+      turn.session_id,
+      phase,
+      `turn ${turnId} failed ${failure.reason}: ${failure.detail}`,
+      now,
+    );
   }
 
   private boxUnborn(turn: TurnRow): boolean {

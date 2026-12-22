@@ -245,35 +245,43 @@ const MCP_ONLY = {
   },
   PrebuildConfigurations_create: {
     tool: "tumpel_prebuild_configuration_create",
-    reason: "the pinned CLI has no tumpel prebuild-configuration create yet; it leaves this list when the CLI ships the command",
+    reason:
+      "the pinned CLI has no tumpel prebuild-configuration create yet; it leaves this list when the CLI ships the command",
   },
   PrebuildConfigurations_list: {
     tool: "tumpel_prebuild_configuration_list",
-    reason: "the pinned CLI has no tumpel prebuild-configuration list yet; it leaves this list when the CLI ships the command",
+    reason:
+      "the pinned CLI has no tumpel prebuild-configuration list yet; it leaves this list when the CLI ships the command",
   },
   PrebuildConfigurations_get: {
     tool: "tumpel_prebuild_configuration_get",
-    reason: "the pinned CLI has no tumpel prebuild-configuration get yet; it leaves this list when the CLI ships the command",
+    reason:
+      "the pinned CLI has no tumpel prebuild-configuration get yet; it leaves this list when the CLI ships the command",
   },
   PrebuildConfigurations_update: {
     tool: "tumpel_prebuild_configuration_update",
-    reason: "the pinned CLI has no tumpel prebuild-configuration update yet; it leaves this list when the CLI ships the command",
+    reason:
+      "the pinned CLI has no tumpel prebuild-configuration update yet; it leaves this list when the CLI ships the command",
   },
   PrebuildConfigurations_setStatus: {
     tool: "tumpel_prebuild_configuration_set_status",
-    reason: "the pinned CLI has no tumpel prebuild-configuration set-status yet; it leaves this list when the CLI ships the command",
+    reason:
+      "the pinned CLI has no tumpel prebuild-configuration set-status yet; it leaves this list when the CLI ships the command",
   },
   PrebuildConfigurations_delete: {
     tool: "tumpel_prebuild_configuration_delete",
-    reason: "the pinned CLI has no tumpel prebuild-configuration delete yet; it leaves this list when the CLI ships the command",
+    reason:
+      "the pinned CLI has no tumpel prebuild-configuration delete yet; it leaves this list when the CLI ships the command",
   },
   PrebuildSettingsOperations_get: {
     tool: "tumpel_prebuild_settings_get",
-    reason: "the pinned CLI has no tumpel prebuild-settings get yet; it leaves this list when the CLI ships the command",
+    reason:
+      "the pinned CLI has no tumpel prebuild-settings get yet; it leaves this list when the CLI ships the command",
   },
   PrebuildSettingsOperations_update: {
     tool: "tumpel_prebuild_settings_set",
-    reason: "the pinned CLI has no tumpel prebuild-settings set yet; it leaves this list when the CLI ships the command",
+    reason:
+      "the pinned CLI has no tumpel prebuild-settings set yet; it leaves this list when the CLI ships the command",
   },
   MistralConnections_getSignIn: {
     tool: "tumpel_mistral_get_sign_in",

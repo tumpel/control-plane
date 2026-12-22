@@ -40,11 +40,13 @@ test("cache key globs match within a segment, across segments with **, and ! rem
   assert.deepEqual(paths(["*.lock"]), ["Cargo.lock"]);
 });
 
-const github = (commit: Response, tree: unknown): Fetch => async (url) => {
-  if (url.endsWith("/repos/acme/app/commits/trunk")) return commit;
-  if (url.includes(`/git/trees/${ROOT}`)) return Response.json(tree);
-  return Response.json({ message: "Not Found" }, { status: 404 });
-};
+const github =
+  (commit: Response, tree: unknown): Fetch =>
+  async (url) => {
+    if (url.endsWith("/repos/acme/app/commits/trunk")) return commit;
+    if (url.includes(`/git/trees/${ROOT}`)) return Response.json(tree);
+    return Response.json({ message: "Not Found" }, { status: 404 });
+  };
 
 test("a branch tree lists every blob of the branch head", async () => {
   const fetcher = github(Response.json({ sha: HEAD, commit: { tree: { sha: ROOT } } }), {
@@ -68,7 +70,10 @@ test("a branch tree lists every blob of the branch head", async () => {
 
 test("a missing branch and a truncated tree each read as their own outcome", async () => {
   const missing = github(Response.json({ message: "No commit found" }, { status: 422 }), {});
-  assert.equal((await readBranchTree(missing, "https://api.github.com", TARGET, "token", "trunk")).kind, "BranchNotFound");
+  assert.equal(
+    (await readBranchTree(missing, "https://api.github.com", TARGET, "token", "trunk")).kind,
+    "BranchNotFound",
+  );
   const truncated = github(Response.json({ sha: HEAD, commit: { tree: { sha: ROOT } } }), {
     truncated: true,
     tree: [],

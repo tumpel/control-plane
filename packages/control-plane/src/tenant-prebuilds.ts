@@ -1,9 +1,9 @@
 import {
   PrebuildConfigurationSchema,
   PrebuildConfigurationStateSchema,
-  PrebuildFailureSchema,
+  PrebuildFailingReasonSchema,
   type PrebuildFailurePhaseSchema,
-  type PrebuildFailingReasonSchema,
+  PrebuildFailureSchema,
   PrebuildSchema,
   type PrebuildSettingsSchema,
   PrebuildStartedBySchema,
@@ -15,12 +15,12 @@ import { and, asc, desc, eq, gt, inArray, lt, lte, ne, notExists, or, type SQL }
 import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
 import type { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
-import { durableDb } from "./db/client.ts";
+import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { readDevcontainer } from "./devcontainer.ts";
 import { CONTENTS_READ, githubRepository } from "./github.ts";
 import { HARNESS_CATALOG, pinnedEntry } from "./harness-catalog.ts";
-import { takesPrebuildLayers } from "./hosts.ts";
+import { type HostRecord, takesPrebuildLayers } from "./hosts.ts";
 import { newId, prebuildConfigurationIdOf } from "./id.ts";
 import { configFile, inputDigest, keyFiles, readBlobText, readBranchTree } from "./prebuild-inputs.ts";
 import {
@@ -32,15 +32,15 @@ import {
   type PrebuildKey,
   type PrebuildStartedBy,
   pushWritesRead,
-  releaseWritesRead,
   RUNNING_BUILD_STATES,
+  releaseWritesRead,
   startRefusal,
 } from "./prebuild-rules.ts";
 import { baseHoldKey } from "./release-prune.ts";
 import { readRelease } from "./releases.ts";
 import { apiOriginOf, settingsOf } from "./settings.ts";
-import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import type { HarnessPin } from "./tenant.ts";
+import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { TenantPushSubscriptions } from "./tenant-push-subscriptions.ts";
 import type { SetupBuild } from "./tenant-sessions.ts";
 
@@ -88,7 +88,7 @@ const pastCursor = (after: string, column: SQLiteColumn, id: SQLiteColumn, beyon
 export abstract class TenantPrebuilds extends TenantPushSubscriptions {
   protected abstract listPins(): HarnessPin[];
 
-  private prebuildDb() {
+  private prebuildDb(): DurableDb<typeof tenantSchema> {
     return durableDb(this.ctx.storage, tenantSchema);
   }
 
@@ -164,7 +164,8 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       this.newestBuild(id, states)?.prebuildId ?? null;
     const status = (): unknown => {
       if (row.state === "Pending") return { state: "Pending", prebuildId: newestId(null) };
-      if (row.state === "Active" || row.state === "Inactive") return { state: row.state, prebuildId: newestId(["Done"]) };
+      if (row.state === "Active" || row.state === "Inactive")
+        return { state: row.state, prebuildId: newestId(["Done"]) };
       if (failure === undefined) throw new Error(`prebuild configuration ${id} is ${row.state} with no failure row`);
       if (row.state === "Failing") {
         return {
@@ -192,7 +193,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     });
   }
 
-  private secretSetRefusal(secretSetIds: readonly string[]): SecretSetRefusal | null {
+  private configurationSecretSetRefusal(secretSetIds: readonly string[]): SecretSetRefusal | null {
     const known = new Set(
       this.prebuildDb()
         .select({ secretSetId: secretSets.secretSetId })
@@ -208,7 +209,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     return null;
   }
 
-  private writeSecretSets(prebuildConfigurationId: string, secretSetIds: readonly string[]): void {
+  private writeConfigurationSecretSets(prebuildConfigurationId: string, secretSetIds: readonly string[]): void {
     const db = this.prebuildDb();
     db.delete(configSets).where(eq(configSets.prebuildConfigurationId, prebuildConfigurationId)).run();
     for (const [position, secretSetId] of [...new Set(secretSetIds)].entries()) {
@@ -232,8 +233,9 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     const prebuildConfigurationId = prebuildConfigurationIdOf(repository);
     const created = this.ctx.storage.transactionSync(() => {
       const existing = this.configOfRepository(repository);
-      if (existing !== null) return { kind: "Exists" as const, prebuildConfiguration: this.presentConfiguration(existing) };
-      const refused = this.secretSetRefusal(secretSetIds);
+      if (existing !== null)
+        return { kind: "Exists" as const, prebuildConfiguration: this.presentConfiguration(existing) };
+      const refused = this.configurationSecretSetRefusal(secretSetIds);
       if (refused !== null) return refused;
       this.prebuildDb()
         .insert(configs)
@@ -251,17 +253,18 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
           updatedAt: now,
         })
         .run();
-      this.writeSecretSets(prebuildConfigurationId, secretSetIds);
+      this.writeConfigurationSecretSets(prebuildConfigurationId, secretSetIds);
       this.writeKeyRead(prebuildConfigurationId, { kind: "Onboarding", principalId }, now);
-      return this.written(prebuildConfigurationId);
+      return this.writtenConfiguration(prebuildConfigurationId);
     });
     if (created.kind === "Written") await this.armAlarm();
     return created;
   }
 
-  private written(prebuildConfigurationId: string): Written {
+  private writtenConfiguration(prebuildConfigurationId: string): Written {
     const row = this.configRow(prebuildConfigurationId);
-    if (row === null) throw new Error(`prebuild configuration ${prebuildConfigurationId} was written and then not found`);
+    if (row === null)
+      throw new Error(`prebuild configuration ${prebuildConfigurationId} was written and then not found`);
     return { kind: "Written", prebuildConfiguration: this.presentConfiguration(row) };
   }
 
@@ -309,9 +312,9 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     return this.ctx.storage.transactionSync(() => {
       if (this.configRow(prebuildConfigurationId) === null) return { kind: "NotFound" as const };
       if (patch.secretSetIds !== undefined) {
-        const refused = this.secretSetRefusal(patch.secretSetIds);
+        const refused = this.configurationSecretSetRefusal(patch.secretSetIds);
         if (refused !== null) return refused;
-        this.writeSecretSets(prebuildConfigurationId, patch.secretSetIds);
+        this.writeConfigurationSecretSets(prebuildConfigurationId, patch.secretSetIds);
       }
       this.prebuildDb()
         .update(configs)
@@ -325,11 +328,16 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
         })
         .where(eq(configs.prebuildConfigurationId, prebuildConfigurationId))
         .run();
-      return this.written(prebuildConfigurationId);
+      return this.writtenConfiguration(prebuildConfigurationId);
     });
   }
 
-  private setConfigState(prebuildConfigurationId: string, state: ConfigurationState, failedBuilds: number, now: number) {
+  private setConfigState(
+    prebuildConfigurationId: string,
+    state: ConfigurationState,
+    failedBuilds: number,
+    now: number,
+  ): void {
     this.prebuildDb()
       .update(configs)
       .set({ state, failedBuilds, updatedAt: now })
@@ -355,7 +363,10 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     db.insert(configFailures)
       .values({ prebuildConfigurationId, reason, detail: boundedTo(DETAIL_MAX, detail), createdAt: now })
       .run();
-    if (key !== null) db.insert(failedKeys).values({ prebuildConfigurationId, ...key }).run();
+    if (key !== null)
+      db.insert(failedKeys)
+        .values({ prebuildConfigurationId, ...key })
+        .run();
   }
 
   protected setPrebuildConfigurationFailing(
@@ -392,13 +403,13 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
         this.clearFailure(prebuildConfigurationId);
         this.setConfigState(prebuildConfigurationId, "Active", 0, now);
         this.writeKeyRead(prebuildConfigurationId, { kind: "Person", principalId }, now);
-        return { ...this.written(prebuildConfigurationId), running: null };
+        return { ...this.writtenConfiguration(prebuildConfigurationId), running: null };
       }
       const running = this.takeRunningBuild(prebuildConfigurationId);
       this.prebuildDb().delete(keyReads).where(eq(keyReads.prebuildConfigurationId, prebuildConfigurationId)).run();
       this.clearFailure(prebuildConfigurationId);
       this.setConfigState(prebuildConfigurationId, "Inactive", 0, now);
-      return { ...this.written(prebuildConfigurationId), running };
+      return { ...this.writtenConfiguration(prebuildConfigurationId), running };
     });
     if (outcome.running !== null) await this.stopSession(tenantId, outcome.running.sessionId, "an Owner", now);
     await this.armAlarm();
@@ -538,14 +549,18 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     const refusal = startRefusal(PrebuildConfigurationStateSchema.parse(row.state), noPrebuild);
     if (refusal === null) return null;
     const id = row.prebuildConfigurationId;
-    const failure = this.prebuildDb().select().from(configFailures).where(eq(configFailures.prebuildConfigurationId, id)).get();
+    const failure = this.prebuildDb()
+      .select()
+      .from(configFailures)
+      .where(eq(configFailures.prebuildConfigurationId, id))
+      .get();
     if (failure === undefined) throw new Error(`prebuild configuration ${id} is ${row.state} with no failure row`);
     const failedKey = this.failedKey(id);
     if (refusal.kind === "PrebuildFailing") {
       return {
         kind: "PrebuildFailing",
         prebuildConfigurationId: id,
-        reason: failure.reason as FailingReason,
+        reason: PrebuildFailingReasonSchema.parse(failure.reason),
         detail: failure.detail,
         failedKey,
       };
@@ -597,11 +612,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     );
   }
 
-  private async takeKeyRead(
-    tenantId: string,
-    read: typeof keyReads.$inferSelect,
-    now: number,
-  ): Promise<void> {
+  private async takeKeyRead(tenantId: string, read: typeof keyReads.$inferSelect, now: number): Promise<void> {
     const id = read.prebuildConfigurationId;
     const startedBy = PrebuildStartedBySchema.parse(JSON.parse(read.startedBy));
     const row = this.ctx.storage.transactionSync(() => {
@@ -621,11 +632,15 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     }
     const base = release.manifest.bases.find((each) => each.architecture === PREBUILD_ARCHITECTURE);
     if (base === undefined) {
-      refuse("ImageNotReleased", `release ${release.manifest.releaseVersion} carries no ${PREBUILD_ARCHITECTURE} base image`);
+      refuse(
+        "ImageNotReleased",
+        `release ${release.manifest.releaseVersion} carries no ${PREBUILD_ARCHITECTURE} base image`,
+      );
       return;
     }
     const target = githubRepository(row.repository);
-    if (target === null) throw new Error(`prebuild configuration ${id} holds ${row.repository}, which is not on GitHub`);
+    if (target === null)
+      throw new Error(`prebuild configuration ${id} holds ${row.repository}, which is not on GitHub`);
     const minted = await this.repositoryToken(tenantId, target, now, CONTENTS_READ);
     if (minted.kind !== "Minted") {
       const reason = minted.kind === "NoToken" ? "no GitHub App installation of the tenant covers it" : minted.detail;
@@ -657,13 +672,16 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     }
     const key = { inputDigest: await inputDigest(matched), guestImageDigest: base.imageDigest };
     const newest = this.newestBuild(id, ["Done"]);
-    const newestKey = newest === null ? null : { inputDigest: newest.inputDigest, guestImageDigest: newest.guestImageDigest };
+    const newestKey =
+      newest === null ? null : { inputDigest: newest.inputDigest, guestImageDigest: newest.guestImageDigest };
     if (!keyReadBuilds(startedBy, key, newestKey, this.failedKey(id))) return;
     await this.startBuild(tenantId, row, key, tree.headSha, startedBy, base, now);
   }
 
   private failKeyRead(prebuildConfigurationId: string, reason: FailingReason, detail: string, now: number): void {
-    this.ctx.storage.transactionSync(() => this.setPrebuildConfigurationFailing(prebuildConfigurationId, reason, detail, now));
+    this.ctx.storage.transactionSync(() =>
+      this.setPrebuildConfigurationFailing(prebuildConfigurationId, reason, detail, now),
+    );
   }
 
   private async startBuild(
@@ -679,8 +697,9 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     const refuse = (code: ProblemCode, detail: string): void => this.refuseKeyRead(id, startedBy, code, detail);
     const [first] = HARNESS_CATALOG;
     const entry = first === undefined ? undefined : pinnedEntry(this.listPins(), first.harness);
-    if (entry === undefined) return refuse("HarnessNotInCatalog", "the harness catalog lists no harness to boot a setup box with");
-    const hosts = [];
+    if (entry === undefined)
+      return refuse("HarnessNotInCatalog", "the harness catalog lists no harness to boot a setup box with");
+    const hosts: HostRecord[] = [];
     for (const host of await this.hostRecords(tenantId)) {
       if (host.architecture === PREBUILD_ARCHITECTURE && (await takesPrebuildLayers(this.env.DB, host.hostId))) {
         hosts.push(host);
@@ -692,7 +711,10 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
         `no ${PREBUILD_ARCHITECTURE} host of the tenant runs a supervisor that builds prebuilds; update a host's supervisor`,
       );
     }
-    if (this.prebuildDb().select().from(baseImages).where(eq(baseImages.imageDigest, base.imageDigest)).get() === undefined) {
+    if (
+      this.prebuildDb().select().from(baseImages).where(eq(baseImages.imageDigest, base.imageDigest)).get() ===
+      undefined
+    ) {
       await this.holdBase(tenantId, base);
       this.prebuildDb()
         .insert(baseImages)
@@ -719,6 +741,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
           personaId: id,
           repository: row.repository,
           model: SETUP_MODEL,
+          noPrebuild: true,
           prompt: `Run the setup step of ${row.repository} at ${headSha} for prebuild ${prebuildId}`,
         },
       },
@@ -749,7 +772,11 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
   protected setupBuild(sessionId: string): SetupBuild | null {
     const db = this.prebuildDb();
     const row = db
-      .select({ prebuildId: builds.prebuildId, headSha: builds.headSha, prebuildConfigurationId: builds.prebuildConfigurationId })
+      .select({
+        prebuildId: builds.prebuildId,
+        headSha: builds.headSha,
+        prebuildConfigurationId: builds.prebuildConfigurationId,
+      })
       .from(builds)
       .where(eq(builds.sessionId, sessionId))
       .get();
@@ -804,7 +831,12 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       const older = db
         .select({ prebuildId: builds.prebuildId })
         .from(builds)
-        .where(and(eq(builds.prebuildConfigurationId, build.prebuildConfigurationId), ne(builds.prebuildId, build.prebuildId)))
+        .where(
+          and(
+            eq(builds.prebuildConfigurationId, build.prebuildConfigurationId),
+            ne(builds.prebuildId, build.prebuildId),
+          ),
+        )
         .all()
         .map(({ prebuildId }) => prebuildId);
       this.queueLayerDeletions(older, now);
@@ -850,9 +882,18 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       if (row === null) throw new Error(`prebuild ${build.prebuildId} has no configuration`);
       const run = failedRun(row.failedBuilds, this.prebuildSettingsOf().failureLimit);
       const key = { inputDigest: build.inputDigest, guestImageDigest: build.guestImageDigest };
-      this.writeFailure(build.prebuildConfigurationId, "BuildFailed", `prebuild ${build.prebuildId} failed in ${phase}: ${detail}`, key, now);
+      this.writeFailure(
+        build.prebuildConfigurationId,
+        "BuildFailed",
+        `prebuild ${build.prebuildId} failed in ${phase}: ${detail}`,
+        key,
+        now,
+      );
       this.setConfigState(build.prebuildConfigurationId, run.state, run.run, now);
-      this.appendEvent({ event: "PrebuildFailed", prebuildId: build.prebuildId, repository: row.repository, phase }, now);
+      this.appendEvent(
+        { event: "PrebuildFailed", prebuildId: build.prebuildId, repository: row.repository, phase },
+        now,
+      );
       return true;
     });
     if (failed) await this.armAlarm();
