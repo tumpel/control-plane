@@ -5744,17 +5744,47 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .run();
   }
 
+  private replaceTags(sessionIds: string[], tags: string[], now: number): void {
+    this.writeTags(sessionIds, tags);
+    const { sessions } = tenantSchema;
+    durableDb(this.ctx.storage, tenantSchema)
+      .update(sessions)
+      .set({ updatedAt: now })
+      .where(inJsonList(sessions.sessionId, sessionIds))
+      .run();
+  }
+
   private tagSession(tenantId: string, sessionId: string, tags: string[], now: number): Session {
-    this.ctx.storage.transactionSync(() => {
-      this.writeTags([sessionId], tags);
-      const { sessions } = tenantSchema;
-      durableDb(this.ctx.storage, tenantSchema)
-        .update(sessions)
-        .set({ updatedAt: now })
-        .where(eq(sessions.sessionId, sessionId))
-        .run();
-    });
+    this.ctx.storage.transactionSync(() => this.replaceTags([sessionId], tags, now));
     return this.presentSession(tenantId, sessionId);
+  }
+
+  protected setBulkSessionTags({
+    tenantId,
+    sessionIds,
+    tags,
+    now,
+  }: TenantInput<"setBulkSessionTags">): TenantResult<"setBulkSessionTags"> {
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const ids = [...new Set(sessionIds)];
+    return this.ctx.storage.transactionSync(() => {
+      const selected = db
+        .select({ sessionId: sessions.sessionId, state: sessions.state })
+        .from(sessions)
+        .where(inJsonList(sessions.sessionId, ids))
+        .all();
+      const states = new Map(selected.map(({ sessionId, state }) => [sessionId, state]));
+      const editable = selected.filter(({ state }) => state !== "Archived").map(({ sessionId }) => sessionId);
+      if (editable.length > 0) this.replaceTags(editable, tags, now);
+      return {
+        results: ids.map((sessionId) => {
+          const state = states.get(sessionId);
+          if (state === undefined) return { sessionId, tagged: { kind: "NotFound" } };
+          if (state === "Archived") return { sessionId, tagged: { kind: "Archived" } };
+          return { sessionId, tagged: { kind: "Tagged", session: this.presentSession(tenantId, sessionId) } };
+        }),
+      };
+    });
   }
 
   protected setSessionTags(tenantId: string, sessionId: string, tags: string[], now: number): SetTags {

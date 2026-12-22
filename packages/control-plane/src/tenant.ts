@@ -1019,6 +1019,7 @@ export class Tenant extends TenantArbiters {
     setSessionTags: ({ tenantId, sessionId, tags, now }) => ({
       tagged: this.setSessionTags(tenantId, sessionId, tags, now),
     }),
+    setBulkSessionTags: (input) => this.setBulkSessionTags(input),
     patchSessionTags: ({ tenantId, sessionId, patch, now }) => ({
       tagged: this.patchSessionTags(tenantId, sessionId, patch, now),
     }),

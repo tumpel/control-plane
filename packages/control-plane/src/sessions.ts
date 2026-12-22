@@ -1,4 +1,6 @@
 import {
+  type BulkSessionEditResultSchema,
+  BulkSessionEditSchema,
   CredentialHandoverListQuerySchema,
   CredentialHandoverPageSchema,
   ExpiredCredentialRefusalSchema,
@@ -966,6 +968,39 @@ export const setSessionTags = async (
   return tagged.kind === "Tagged" ? ok(tagged.session) : sessionNotFound(sessionId);
 };
 
+const bulkSessionEdit = async (
+  env: Env,
+  caller: Caller,
+  { sessionIds, edit }: z.infer<typeof BulkSessionEditSchema>,
+  now: number,
+): Promise<z.infer<typeof BulkSessionEditResultSchema>> => {
+  if (edit.kind === "SetTags") {
+    const { results } = await tenantOf(env, caller).call("setBulkSessionTags", {
+      tenantId: caller.tenantId,
+      sessionIds,
+      tags: edit.tags,
+      now,
+    });
+    return {
+      results: results.map(({ sessionId, tagged }) => {
+        if (tagged.kind === "Tagged") return { kind: "Edited", sessionId, session: tagged.session };
+        const refusal = tagged.kind === "Archived" ? sessionArchived(sessionId, "tags") : sessionNotFound(sessionId);
+        return { kind: "Refused", sessionId, problem: refusal.problem };
+      }),
+    };
+  }
+  const results: z.infer<typeof BulkSessionEditResultSchema>["results"] = [];
+  for (const sessionId of new Set(sessionIds)) {
+    const outcome = await archiveSession(env, caller, sessionId, now);
+    results.push(
+      outcome.ok
+        ? { kind: "Edited", sessionId, session: outcome.value }
+        : { kind: "Refused", sessionId, problem: outcome.problem },
+    );
+  }
+  return { results };
+};
+
 export const patchSessionTags = async (
   env: Env,
   caller: Caller,
@@ -1284,6 +1319,7 @@ const SESSION_GETS = ["", "/turns", "/transcript", "/snapshots", "/credential-ha
 const SESSION_POSTS = ["/turns", "/stop", "/archive"];
 const SESSION_TAG_METHODS = ["PUT", "PATCH"];
 const FROM_ISSUE_PATH = "/v1/sessions/from-issue";
+const BULK_EDIT_PATH = "/v1/sessions/bulk-edit";
 const TURN_PATH = /^\/v1\/turns\/([^/]+)(\/failure|\/cancel|\/steers)?$/;
 const SNAPSHOT_PATH = /^\/v1\/snapshots\/([^/]+)$/;
 
@@ -1377,6 +1413,7 @@ export const handleSessions = async (
   const posting = request.method === "POST";
   const routed =
     (pathname === FROM_ISSUE_PATH && posting) ||
+    (pathname === BULK_EDIT_PATH && posting) ||
     (pathname === "/v1/sessions" && (posting || request.method === "GET")) ||
     (session !== null &&
       (posting ? SESSION_POSTS : request.method === "GET" ? SESSION_GETS : []).includes(session[2] ?? "")) ||
@@ -1388,6 +1425,11 @@ export const handleSessions = async (
   if (!routed) return null;
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
+  if (pathname === BULK_EDIT_PATH && posting) {
+    const body = await parseBody(request, BulkSessionEditSchema, "sessions.bulkEdit");
+    if (!body.ok) return body.response;
+    return json(await bulkSessionEdit(env, caller, body.value, Date.now()));
+  }
   if (pathname === FROM_ISSUE_PATH) {
     const body = await parseBody(request, SessionStartFromIssueSchema, "sessions.startFromIssue");
     if (!body.ok) return body.response;
