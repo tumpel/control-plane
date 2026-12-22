@@ -127,6 +127,67 @@ test("a session runs its turn on the test host, snapshots its box and ends archi
   await channel.send({ type: "BoxGone", sessionId, boxId: offer.boxId });
 });
 
+test("a start writes one row per name and tag, a warm turn writes 9 rows, and a repeated claim writes none", async () => {
+  const rowsOf = async (sessionId: string): Promise<string[]> => {
+    const counter = new URL(process.env.TUMPEL_ROW_COUNTER ?? "");
+    counter.searchParams.set("sessionId", sessionId);
+    return (await fetch(counter)).json();
+  };
+  await rowsOf(run.prefix);
+  const started = must(
+    await run.api.POST("/v1/sessions", {
+      body: {
+        personaId: personas.agent?.personaId ?? "",
+        repository: "ct-owner/sandbox",
+        model: "haiku",
+        prompt: "First",
+        tags: [run.prefix.slice(0, -1), "rows-a", "rows-b"],
+      },
+    }),
+    "POST /v1/sessions",
+  );
+  const { sessionId } = started.session;
+  run.ledger.record("Session", sessionId);
+  const session = { params: { path: { sessionId } } };
+  const first = await channel.next("TurnOffer");
+  const tag = "session_record_tags";
+  assert.deepEqual(await rowsOf(sessionId), [
+    ...["session_records", "session_record_names", tag, tag, tag, "turn_records"],
+    "turn_records",
+  ]);
+  await channel.send({ type: "TurnClaim", turnId: first.turnId, boxId: first.boxId });
+  await channel.next("TurnClaimed");
+  await finishTurn(first);
+  await rowsOf(sessionId);
+
+  must(
+    await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt: "Second" } }),
+    "POST /v1/sessions/{sessionId}/turns",
+  );
+  const offer = await channel.next("TurnOffer");
+  const send = ["session_records", "turn_records"];
+  const offered = ["turn_records"];
+  assert.deepEqual(await rowsOf(sessionId), [...send, ...offered]);
+
+  const claim = { type: "TurnClaim", turnId: offer.turnId, boxId: offer.boxId } as const;
+  await channel.send(claim);
+  await channel.next("TurnClaimed");
+  assert.deepEqual(await rowsOf(sessionId), ["turn_records", "event_pages"]);
+  await channel.send(claim);
+  await channel.next("TurnClaimed");
+  assert.deepEqual(await rowsOf(sessionId), []);
+
+  await completeTurn(offer);
+  await storeSnapshot();
+  const harnessDone = ["turn_records"];
+  const ended = ["session_records", "turn_records", "event_pages"];
+  assert.deepEqual(await rowsOf(sessionId), [...harnessDone, ...ended]);
+
+  done(await run.api.POST("/v1/sessions/{sessionId}/archive", session), "POST /v1/sessions/{sessionId}/archive");
+  await channel.next("BoxDiscard");
+  await channel.send({ type: "BoxGone", sessionId, boxId: offer.boxId });
+});
+
 test("a stopped session takes its scheduled turn from its snapshot, and is archived after its last trigger goes", async () => {
   const persona = must(
     await run.api.POST("/v1/personas", {
