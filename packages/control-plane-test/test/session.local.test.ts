@@ -757,9 +757,9 @@ test("a session finds its newest work on a host that refused its wake and lost t
 
   const kept = await runTurn(before);
   await suspend(before, kept.boxId);
+  await send("Refused");
   await place(first.hostId, "Paused");
   await place(second.hostId, "Open");
-  await send("Refused");
   await refuse(before, "PoolExhausted");
   await send("Newer");
   const newer = await other.next("TurnOffer");
