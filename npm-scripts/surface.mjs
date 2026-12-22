@@ -98,7 +98,6 @@ const DISCOVERY = "OAuth and OpenID discovery document a client reads before it 
 const DEVICE_WIRE = "device-code wire the CLI signs in with before it holds a token";
 const RELEASE_DOWNLOAD = "release download the installer and the supervisor fetch without sign-in";
 const DELIVERY_CHANNEL = "delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19";
-const BULK_EDIT_LATER = "bulk session edits of #621, which the control plane does not serve yet; #632 serves them";
 const TOOLS_LATER = "tool management of #236: served from task 4, CLI in task 7";
 
 const ALLOWLIST = {
@@ -138,7 +137,6 @@ const ALLOWLIST = {
   PushSubscriptions_create: DELIVERY_CHANNEL,
   PushSubscriptions_delete: DELIVERY_CHANNEL,
   PushSubscriptions_list: DELIVERY_CHANNEL,
-  Sessions_bulkEdit: BULK_EDIT_LATER,
   Tools_create: TOOLS_LATER,
   Tools_createVersion: TOOLS_LATER,
   Tools_get: TOOLS_LATER,
@@ -244,6 +242,10 @@ const MCP_ONLY = {
     tool: "tumpel_session_lifecycle_set",
     reason:
       "the pinned CLI has no tumpel session-lifecycle set yet; it leaves this list when the CLI ships the command",
+  },
+  Sessions_bulkEdit: {
+    tool: "tumpel_session_bulk_edit",
+    reason: "the pinned CLI has no tumpel session bulk-edit yet; it leaves this list when the CLI ships the command",
   },
   PrebuildConfigurations_create: {
     tool: "tumpel_prebuild_configuration_create",
