@@ -681,6 +681,9 @@ const unresolved = ({ lastTurnAt, details }: SessionRecord, failedAt: number): b
 const stopFailed = (session: SessionRecord): boolean =>
   session.details.stopFailures.some(({ createdAt }) => unresolved(session, createdAt));
 
+const evictionFailed = (session: SessionRecord): boolean =>
+  stopFailed(session) || session.details.snapshotFailures.some(({ createdAt }) => unresolved(session, createdAt));
+
 const seenAt = (session: SessionRecord, running: TurnRecord | null): number =>
   Math.max(session.updatedAt, running?.updatedAt ?? 0);
 
@@ -2097,15 +2100,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private async relievePressure(tenantId: string, hostId: string, now: number): Promise<void> {
     const heard = this.hostHeadroom(hostId);
     const kind = heard === undefined ? null : pressureKind(heard);
-    if (heard === undefined || kind === null || this.stoppingOn(hostId)) return;
+    const deteriorated = heard?.reported_health === "Deteriorated";
+    if (heard === undefined || (kind === null && !deteriorated) || this.stoppingOn(hostId)) return;
     if (kind === "Disk") {
       const [earliest] = this.retainedDisks(hostId);
-      if (earliest === undefined) return;
-      return this.evictBoxes(tenantId, [earliest], now);
+      if (earliest !== undefined) return this.evictBoxes(tenantId, [earliest], now);
+      if (!deteriorated) return;
     }
     const oldest = this.oldestIdleBox(hostId);
     if (oldest !== undefined) return this.evictBoxes(tenantId, [oldest], now);
-    await this.evictRunning(tenantId, hostId, heard.memoryAvailableMib, now);
+    if (kind === "Memory") await this.evictRunning(tenantId, hostId, heard.memoryAvailableMib, now);
   }
 
   private async evictRunning(tenantId: string, hostId: string, memoryAvailableMib: number, now: number): Promise<void> {
@@ -2297,7 +2301,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const now = Date.now();
     const runs = await this.offerModel(tenantId, turnId, session, turn ?? session);
     if (runs === null) return null;
-    if (session.state === "Idle") {
+    const leaves = session.state === "Idle" && this.hostHeadroom(session.host_id)?.reported_health === "Deteriorated";
+    if (session.state === "Idle" && !leaves) {
       if (drain.refused.has(session.host_id) || this.reportRefusesOffer(session.host_id) === "Refused") return null;
       if (session.harness === "Antigravity") {
         const { hosts, usages } = await this.drainReads(tenantId, drain);
@@ -2311,17 +2316,18 @@ export abstract class TenantSessions extends DurableObject<Env> {
         return this.leaveHost(tenantId, session.session_id, runs, drain, now);
       return this.commitAttempt(tenantId, session, turnId, runs, { kind: "Warm" }, drain, now);
     }
-    if (!isCold(session.state)) return null;
+    if (!leaves && !isCold(session.state)) return null;
     const image = await this.imageAvailability(session.harness, this.bootEntry(session.harness).harnessVersion, now);
     const { hosts: fleet, usages, held } = await this.drainReads(tenantId, drain);
     const hosts = this.harnessHosts(session.harness, fleet, usages);
     const currentState = this.sessionRow(session.session_id)?.state;
     const waits =
       queued === null
-        ? this.turnRow(turnId)?.state === "Offered" && currentState !== undefined && isCold(currentState)
+        ? this.turnRow(turnId)?.state === "Offered" && currentState !== undefined && (leaves || isCold(currentState))
         : this.queuedAttempt(turnId) !== null;
     if (!waits) return null;
     if (image.kind === "ReleaseUnreadable") {
+      if (!isCold(session.state)) return null;
       if (queued !== null) return this.failQueued(turnId, "ImageNotReleased", image.detail, now);
       await this.failTurn(tenantId, turnId, "ImageNotReleased", image.detail, iso(now), session.state);
       return null;
@@ -2339,6 +2345,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
         ? null
         : place(open.filter((host) => host.hostId === session.host_id && host.state === "Online"));
     const placement = stays?.kind === "Placed" && stays.evict.length === 0 ? stays : place(open);
+    if (!isCold(session.state)) {
+      if (placement.kind === "Refused" || placement.evict.length > 0) return null;
+      return this.leaveHost(tenantId, session.session_id, runs, drain, now);
+    }
     if (this.holdsTurn(session, turnId, placement, hosts, usages, image.image, now)) return null;
     if (placement.kind === "Refused") {
       const detail = `no host of your tenant can ever take this box: ${placement.hosts.map(why).join(", ")}; ${refusedAction(placement.hosts, "send the turn again")}`;
@@ -2367,7 +2377,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const { hosts, usages } = await this.drainReads(tenantId, drain);
     if (this.takingHosts(runs, hosts, usages).length === 0) return null;
     const session = this.records.session(sessionId);
-    if (session?.state !== "Idle" || stopFailed(session)) return null;
+    if (session?.state !== "Idle" || evictionFailed(session)) return null;
     await this.startBoxEviction(tenantId, toSessionRow(session), now);
     this.drainCommitted(tenantId, drain);
     return null;
@@ -3495,11 +3505,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
           hostId: session.hostId,
           boxMemoryMib: kept === null ? session.boxMemoryMib : 0,
           boxDiskMib: kept === null ? session.boxDiskMib : Math.ceil(kept.bytes / MIB),
-          evictable:
-            session.state === "Idle" &&
-            this.inFlightOf(session).length === 0 &&
-            !stopFailed(session) &&
-            !session.details.snapshotFailures.some(({ createdAt }) => unresolved(session, createdAt)),
+          evictable: session.state === "Idle" && this.inFlightOf(session).length === 0 && !evictionFailed(session),
           stopping: session.state === "Stopping",
           retained: kept !== null,
           lastTurnEndedAt: session.lastTurnAt,
@@ -5386,6 +5392,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.setSessionState(sessionId, retained ? "Suspended" : "Idle", Date.now());
       this.records.updateSession(sessionId, { details: { due: undefined } });
     });
+    await this.host(this.records.presentSession(sessionId).hostId).raiseWake();
     await this.evictionSettled(tenantId, sessionId);
   }
 
