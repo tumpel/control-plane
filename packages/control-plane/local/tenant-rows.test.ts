@@ -577,7 +577,7 @@ const failTurn = async (sessionId: string): Promise<number> => {
   return (await rowsOf("hostMessage")).written;
 };
 
-test("a crew event that queues a delivery adds a row for the subscription, one for its session and one for the turn it is named on", async () => {
+test("a crew event that queues a delivery adds a row for the subscription, one for its session and one for the turn", async () => {
   await storeSessions("foreman", 1, "Running", "Running");
   await storeSessions("alone", 1, "Running", "Running");
   await storeSessions("crew", 1, "Running", "Running");
