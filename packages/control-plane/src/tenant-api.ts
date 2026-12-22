@@ -414,6 +414,7 @@ const DeleteSecretSetOrArbiterInUseResultSchema = z.object({
 const ApplyConfigOrArbiterInUseResultSchema = z.object({
   applied: z.union([
     ...ApplyConfigResultSchema.shape.applied.options,
+    z.object({ kind: z.literal("PersonaInUse"), personaId: z.string(), sessions: z.string().array().min(1) }),
     z.object({
       kind: z.literal("ArbiterInUse"),
       secretSetId: ArbiterSchema.shape.secretSetId,

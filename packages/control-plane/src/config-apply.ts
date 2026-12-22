@@ -407,6 +407,14 @@ const refusedPlan = (planned: Extract<Planned, { ok: false }>, action: "Plan" | 
 const committed = (applied: ConfigApplied): Response | null => {
   if (applied.kind === "Applied") return null;
   if (applied.kind === "PersonaRefused") return configPersonaConflict(applied.detail, applied.reason);
+  if (applied.kind === "PersonaInUse") {
+    return problem(409, {
+      code: "Conflict",
+      title: "Persona in use",
+      detail: `${OPERATION} would delete persona ${applied.personaId}, which session ${applied.sessions.join(", ")} uses; nothing was changed`,
+      fix: "Archive those sessions or keep the persona in the config, then apply again",
+    });
+  }
   if (applied.kind === "InCrew") {
     return problem(409, {
       code: "Conflict",
