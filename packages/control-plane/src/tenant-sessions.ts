@@ -183,6 +183,7 @@ import {
   bootArchitectures,
   bootFor,
   bootImage,
+  carriedVersion,
   type HostArchitecture,
   type ReleaseBaseImage,
   readRelease,
@@ -4092,7 +4093,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private async guestImage(
     tenantId: string,
     session: SessionRow,
-    harnessVersions: string[],
+    bootVersion: string | null,
     hostId: string,
     offerSeconds: number,
     fetchSeconds: number,
@@ -4115,8 +4116,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       };
     }
     const harnessVersion =
-      harnessVersions.find((each) => bootFor(release, session.harness, each, host.architecture) !== undefined) ??
-      harnessVersions.join(" or ");
+      bootVersion ?? carriedVersion(release, session.harness, host.architecture) ?? session.harness_version;
     const released = bootFor(release, session.harness, harnessVersion, host.architecture);
     if (base !== null && released?.kind !== "Layered") {
       return {
@@ -6334,7 +6334,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (session.harness === "Antigravity" && !(await this.antigravityHost(hostId))) return { kind: "Withdrawn" };
     const entry = this.bootEntry(session.harness);
     const boots = this.boxUnborn(turn);
-    const harnessVersions = boots ? [entry.harnessVersion] : [session.harness_version, entry.harnessVersion];
+    const bootVersion = boots ? entry.harnessVersion : null;
     const build = this.setupBuild(session.session_id);
     const persona = this.personaRow(session.persona_id);
     if (persona === null && build === null) {
@@ -6399,7 +6399,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const plain = await this.guestImage(
       tenantId,
       session,
-      harnessVersions,
+      bootVersion,
       hostId,
       settings.turnOfferTtlSeconds,
       settings.turnImageFetchBudgetSeconds,
@@ -6429,7 +6429,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         : await this.guestImage(
             tenantId,
             session,
-            harnessVersions,
+            bootVersion,
             hostId,
             settings.turnOfferTtlSeconds,
             settings.turnImageFetchBudgetSeconds,
@@ -6567,6 +6567,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .limit(1)
       .all();
     this.recordImage(turnId, guest.image, now);
+    if (boot !== null) this.recordBoot(session.session_id, boot, now);
     const credentialSeconds = turnCredentialSeconds(settings);
     const snapshots = await this.downloads(stored, credentialSeconds, now);
     const prebuildLayers =
@@ -6587,7 +6588,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       build === null ? await this.steerInbox(tenantId, session, turnId, files, turnKey, credentialSeconds, now) : null;
     const personaFiles = inbox === null ? files : inbox.personaFiles;
     if (inbox !== null) connectors.push(inbox.connector);
-    if (boot !== null) this.recordBoot(session.session_id, guest.harnessVersion, boot, now);
     return {
       kind: "Ready",
       harnessVersion: guest.harnessVersion,
@@ -6714,16 +6714,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  private recordBoot(
-    sessionId: string,
-    harnessVersion: string,
-    boot: Exclude<BootDecision, { kind: "BaseImageGone" }>,
-    now: number,
-  ): void {
-    const { sessions, sessionPrebuildBoots, sessionPrebuildAbsences } = tenantSchema;
+  private recordBoot(sessionId: string, boot: Exclude<BootDecision, { kind: "BaseImageGone" }>, now: number): void {
+    const { sessionPrebuildBoots, sessionPrebuildAbsences } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     this.ctx.storage.transactionSync(() => {
-      db.update(sessions).set({ harnessVersion }).where(eq(sessions.sessionId, sessionId)).run();
       db.delete(sessionPrebuildBoots).where(eq(sessionPrebuildBoots.sessionId, sessionId)).run();
       db.delete(sessionPrebuildAbsences).where(eq(sessionPrebuildAbsences.sessionId, sessionId)).run();
       if (boot.kind === "Layer") {
@@ -6979,20 +6973,24 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const matches = turn.host_id === hostId && turn.box_id === message.boxId;
     if (matches && turn.state === "Running") return { type: "TurnClaimed", turnId: turn.turn_id };
+    const session = this.sessionRow(turn.session_id);
     if (!matches || turn.state !== "Offered" || turn.offer_sent !== 1) {
-      const session = this.sessionRow(turn.session_id);
       if (session?.box_id !== message.boxId || session.state === "Stopped" || session.state === "Archived") {
         await this.host(hostId).send({ type: "BoxDiscard", sessionId: turn.session_id, boxId: message.boxId });
       }
       return { type: "TurnWithdrawn", turnId: turn.turn_id };
     }
     const now = Date.now();
+    const booted =
+      session !== null && this.boxUnborn(turn)
+        ? { harnessVersion: this.bootEntry(session.harness).harnessVersion }
+        : {};
     this.ctx.storage.transactionSync(() => {
       const { sessions } = tenantSchema;
       const db = durableDb(this.ctx.storage, tenantSchema);
       db.update(turns).set({ state: "Running", updatedAt: now }).where(eq(turns.turnId, turn.turn_id)).run();
       db.update(sessions)
-        .set({ state: "Running", updatedAt: now })
+        .set({ state: "Running", updatedAt: now, ...booted })
         .where(eq(sessions.sessionId, turn.session_id))
         .run();
       this.appendEvent({ event: "TurnStarted", turnId: turn.turn_id, sessionId: turn.session_id }, now);

@@ -143,6 +143,17 @@ export const bootFor = (
   return image === undefined ? undefined : { kind: "Full", image };
 };
 
+export const carriedVersion = (
+  release: ReleaseRead,
+  harness: string,
+  architecture: HostArchitecture,
+): string | undefined =>
+  release.kind === "Published"
+    ? [...release.manifest.harnessLayers, ...release.manifest.images].find(
+        (each) => each.harness === harness && each.architecture === architecture,
+      )?.harnessVersion
+    : undefined;
+
 export const bootArchitectures = (
   release: ReleaseRead,
   harness: string,
