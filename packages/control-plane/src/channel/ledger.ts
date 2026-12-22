@@ -51,6 +51,11 @@ export class HostLedger implements LedgerStore<StoredControlMessage> {
     return { sent: row.sent, unacked: unacked.map((frame) => ({ ...frame, message: currentMessage(frame.message) })) };
   }
 
+  sent(): number {
+    const row = this.#db.select({ sent: hostLedger.sent }).from(hostLedger).where(eq(hostLedger.ledgerId, 1)).get();
+    return row?.sent ?? 0;
+  }
+
   save(ledger: Ledger<StoredControlMessage>): void {
     const { sent } = ledger;
     const unacked = JSON.stringify(ledger.unacked);

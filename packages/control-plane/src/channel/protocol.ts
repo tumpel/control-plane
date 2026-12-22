@@ -127,6 +127,7 @@ export interface Ledger<M> {
 
 export interface LedgerStore<M> {
   load(): Ledger<M>;
+  sent(): number;
   save(ledger: Ledger<M>): void;
 }
 

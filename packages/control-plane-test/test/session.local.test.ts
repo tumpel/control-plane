@@ -8,7 +8,8 @@ import { profile, seed } from "@tumpel/control-plane-seed/seed";
 import type { components, paths } from "@tumpel/openapi/paths";
 import { GuestProtocol, SessionPrebuildLayerSchema } from "@tumpel/schemas";
 import createClient from "openapi-fetch";
-import { type ControlMessage, enrolTestHost } from "./test-host.ts";
+import type { ControlMessage } from "./channel.ts";
+import { enrolTestHost } from "./test-host.ts";
 
 const run = await startRun(import.meta.filename);
 after(() => run.ledger.clear(run.api));
