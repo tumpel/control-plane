@@ -689,6 +689,109 @@ test("a woken session keeps its Hit on its retained disk and reads the offered b
   await place("Open");
 });
 
+for (const reason of ["PoolExhausted", "HostUpdating"] as const) {
+  test(`a session whose wake was refused ${reason} finds the work of the other host when it returns`, async () => {
+    const enrol = async (name: string) => {
+      const { hostId, dial } = await enrolTestHost(run, "Paused", `${name}-${reason}`);
+      const on = dial();
+      after(() => on.close());
+      await on.welcome;
+      return { on, hostId };
+    };
+    const place = async (hostId: string, placement: "Open" | "Paused") =>
+      must(
+        await run.api.PATCH("/v1/hosts/{hostId}", { params: { path: { hostId } }, body: { placement } }),
+        "PATCH /v1/hosts/{hostId}",
+      );
+    const first = await enrol("first");
+    const second = await enrol("second");
+    await place(host.hostId, "Paused");
+    await place(first.hostId, "Open");
+
+    const persona = must(
+      await run.api.POST("/v1/personas", {
+        body: {
+          name: `${run.prefix}refused-${reason}`,
+          harness: "ClaudeCode",
+          secretSetId: secretSets.agent?.secretSetId ?? "",
+          connectorIds: [],
+          sessionLifecycle: { idleSeconds: 1, suspendedSeconds: 3600, stoppedSeconds: 3600 },
+        },
+      }),
+      "POST /v1/personas",
+    );
+    run.ledger.record("Persona", persona.personaId);
+    const { sessionId } = must(
+      await run.api.POST("/v1/sessions", {
+        body: {
+          personaId: persona.personaId,
+          repository: "ct-owner/sandbox",
+          model: "haiku",
+          prompt: "First",
+          tags: [run.prefix.slice(0, -1)],
+        },
+      }),
+      "POST /v1/sessions",
+    ).session;
+    run.ledger.record("Session", sessionId);
+    const session = { params: { path: { sessionId } } };
+    const send = async (prompt: string) =>
+      must(
+        await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt } }),
+        "POST /v1/sessions/{sessionId}/turns",
+      );
+    const runAndSuspend = async (on: typeof channel): Promise<TurnOffer> => {
+      const offer = await runTurn(on);
+      const { boxId } = await on.next("BoxSuspend");
+      await on.send({ type: "BoxSuspended", sessionId, boxId, diskBytes: 1 });
+      return offer;
+    };
+
+    const kept = await runAndSuspend(first.on);
+    await send("Refused");
+    const refused = await first.on.next("TurnOffer");
+    await place(first.hostId, "Paused");
+    await place(second.hostId, "Open");
+    await first.on.send({
+      type: "TurnFailed",
+      turnId: refused.turnId,
+      reason,
+      detail: "this host took no turn",
+      failedAt: new Date().toISOString(),
+    });
+    if (reason === "PoolExhausted") await send("Newer");
+    const newer = await runAndSuspend(second.on);
+
+    await place(second.hostId, "Paused");
+    await place(first.hostId, "Open");
+    const discarded = first.on.next("BoxDiscard");
+    const returned = first.on.next("TurnOffer");
+    await send("Returned");
+    const before = await Promise.race([discarded, returned]);
+    assert.deepEqual({ type: before.type, boxId: before.boxId }, { type: "BoxDiscard", boxId: kept.boxId });
+    await first.on.send({ type: "BoxGone", sessionId, boxId: kept.boxId });
+    const back = await returned;
+    const [stored] = must(
+      await run.api.GET("/v1/sessions/{sessionId}/snapshots", {
+        params: { path: { sessionId }, query: { turnId: newer.turnId } },
+      }),
+      "GET /v1/sessions/{sessionId}/snapshots",
+    ).items;
+    assert.equal(back.snapshots.at(-1)?.snapshotId, stored?.snapshotId ?? "no snapshot of the newer turn");
+
+    await first.on.send({ type: "TurnClaim", turnId: back.turnId, boxId: back.boxId });
+    await finishTurn(back, first.on);
+    must(await run.api.POST("/v1/sessions/{sessionId}/archive", session), "POST /v1/sessions/{sessionId}/archive");
+    await first.on.send({ type: "BoxGone", sessionId, boxId: back.boxId });
+    for (const { hostId } of [first, second])
+      must(
+        await run.api.POST("/v1/hosts/{hostId}/revoke", { params: { path: { hostId } } }),
+        "POST /v1/hosts/{hostId}/revoke",
+      );
+    await place(host.hostId, "Open");
+  });
+}
+
 test("a host short of memory frees the next idle box when the oldest one cannot store its snapshot", async () => {
   const start = async (prompt: string) => {
     const { session } = must(
