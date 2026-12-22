@@ -683,9 +683,11 @@ test("a woken session keeps its Hit on its retained disk and reads the offered b
 
   await finishTurn(fresh, on);
   must(await run.api.POST("/v1/sessions/{sessionId}/archive", session), "POST /v1/sessions/{sessionId}/archive");
-  const discard = await on.next("BoxDiscard");
-  assert.deepEqual({ sessionId: discard.sessionId, boxId: discard.boxId }, { sessionId, boxId: fresh.boxId });
-  await on.send({ type: "BoxGone", sessionId, boxId: fresh.boxId });
+  for (const boxId of [woken.boxId, fresh.boxId]) {
+    const discard = await on.next("BoxDiscard");
+    assert.deepEqual({ sessionId: discard.sessionId, boxId: discard.boxId }, { sessionId, boxId });
+    await on.send({ type: "BoxGone", sessionId, boxId });
+  }
   must(await run.api.POST("/v1/hosts/{hostId}/revoke", waking), "POST /v1/hosts/{hostId}/revoke");
   await place("Open");
 });
