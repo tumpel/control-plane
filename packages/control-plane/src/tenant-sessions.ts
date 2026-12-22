@@ -1891,7 +1891,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async dispatchOffer(tenantId: string, turnId: string, hostId: string, offer: StoredTurnOffer): Promise<void> {
     const sent = await this.sendOffer(tenantId, turnId, hostId, offer);
-    if (sent !== null) await this.offerSettled(tenantId, turnId, { host_id: hostId, box_id: offer.boxId }, sent);
+    await this.offerSettled(tenantId, turnId, { host_id: hostId, box_id: offer.boxId }, sent);
   }
 
   private async sendOffer(
@@ -1899,7 +1899,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     turnId: string,
     hostId: string,
     offer: StoredTurnOffer,
-  ): Promise<OfferSent | null> {
+  ): Promise<OfferSent> {
     const { boxId } = offer;
     const preparing = this.tryPrepareOffer(tenantId, turnId, hostId, boxId, Date.now());
     this.dispatchingOffers.set(turnId, { hostId, boxId, preparing });
@@ -1907,8 +1907,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const prepared = await preparing;
       if (prepared.kind !== "Failed") return await this.host(hostId).send(offer, preparedOffer(offer, prepared));
       if ((await this.host(hostId).raiseWake()) === false) return "Offline";
-      await this.failUnprepared(tenantId, turnId, hostId, boxId, prepared);
-      return null;
+      const withdrawn = await this.failUnprepared(tenantId, turnId, hostId, boxId, prepared);
+      return await this.host(hostId).send(offer, preparedOffer(offer, withdrawn));
     } finally {
       this.dispatchingOffers.delete(turnId);
     }
@@ -5812,8 +5812,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const live = dispatching?.hostId === hostId && dispatching.boxId === boxId ? dispatching.preparing : null;
     const prepared = await (live ?? this.tryPrepareOffer(tenantId, turnId, hostId, boxId, now));
     if (prepared.kind !== "Failed") return prepared;
-    await this.failUnprepared(tenantId, turnId, hostId, boxId, prepared);
-    return { kind: "Withdrawn" };
+    return this.failUnprepared(tenantId, turnId, hostId, boxId, prepared);
   }
 
   private async tryPrepareOffer(
@@ -5838,9 +5837,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
     hostId: string,
     boxId: string,
     { reason, detail, advancesStreak }: Unprepared,
-  ): Promise<void> {
-    if (!this.awaitsClaim(this.turnRow(turnId), hostId, boxId)) return;
-    await this.failTurn(tenantId, turnId, reason, detail, iso(Date.now()), "Idle", undefined, advancesStreak);
+  ): Promise<PreparedOffer> {
+    if (this.awaitsClaim(this.turnRow(turnId), hostId, boxId))
+      await this.failTurn(tenantId, turnId, reason, detail, iso(Date.now()), "Idle", undefined, advancesStreak);
+    return { kind: "Withdrawn" };
   }
 
   private awaitsClaim(turn: TurnRow | null, hostId: string, boxId: string): turn is TurnRow {
