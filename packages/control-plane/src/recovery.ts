@@ -358,11 +358,7 @@ export const recoveryBoot = async (storage: RecoveryStorage, bucket: RecoveryBuc
   const started = active.started;
   const marker = `${MARKER_PREFIX}${started.runId}`;
   const finishedKey = `${runPrefix(started)}finished.json`;
-  if ((await readJson<FinishedRun>(bucket, finishedKey)) !== null) {
-    await storage.delete(marker);
-    await bucket.delete(ACTIVE_KEY(tenant));
-    return { kind: "Finished", run: started };
-  }
+  if ((await readJson<FinishedRun>(bucket, finishedKey)) !== null) return { kind: "Finished", run: started };
   if ((await storage.get<string>(marker)) !== undefined) {
     const after = await digestStorage(storage);
     const finished: FinishedRun = {
@@ -372,14 +368,21 @@ export const recoveryBoot = async (storage: RecoveryStorage, bucket: RecoveryBuc
       identical: sameDigest(started.before, after),
     };
     await putNew(bucket, finishedKey, JSON.stringify(finished));
-    await storage.delete(marker);
-    await bucket.delete(ACTIVE_KEY(tenant));
     return { kind: "Finished", run: started };
   }
   if (started.fault === "SkipRollForward") return { kind: "HeldAtRestore", run: started };
   await storage.onNextSessionRestoreBookmark(started.savedBookmark);
   if (started.fault === "CrashAfterRollback") return { kind: "RestartIntoSaved", run: started };
   return { kind: "ExportAtRestore", run: started };
+};
+
+export const closeRun = async (
+  storage: RecoveryStorage,
+  bucket: RecoveryBucket,
+  { tenantId, runId }: StartedRun,
+): Promise<void> => {
+  await storage.delete(`${MARKER_PREFIX}${runId}`);
+  await bucket.delete(ACTIVE_KEY(tenantId));
 };
 
 export const rollForward = async (storage: RecoveryStorage, bucket: RecoveryBucket, tenant: string, runId: string) => {

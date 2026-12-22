@@ -57,6 +57,8 @@ import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./pers
 import type { WriteRateRefusal } from "./rate-limit.ts";
 import { dueWakes, type RateLimitWaker, retryWake, storeWake, takeWake, wakePrompt } from "./rate-limit-wake.ts";
 import {
+  type Boot,
+  closeRun,
   type Digest,
   digestStorage,
   dropRehearsal,
@@ -106,7 +108,7 @@ import {
   type SupervisorUpdates,
   supervisorUpdatesByHost,
 } from "./supervisor-updates";
-import { armLaterTenantAlarm, PLATFORM_ALARM_RETRY_LIMIT } from "./tenant-alarm.ts";
+import { armLaterTenantAlarm, PLATFORM_ALARM_RETRY_LIMIT, ringTenantAlarm } from "./tenant-alarm.ts";
 import {
   serveTenantRequest,
   type TenantHandlers,
@@ -263,12 +265,16 @@ export class Tenant extends TenantArbiters {
     this.tier = limitsOf(env).defaultTier;
     this.limits = effectiveLimits(limitsOf(env), this.tier, null);
     this.opened = this.ctx.blockConcurrencyWhile(async () => {
-      if (await this.recoveryHolds()) return;
+      const boot = await this.recoveryOpens();
+      if (this.recoveryHeld) return;
       await migrateDurableObject(this.ctx.storage, TENANT_MIGRATIONS);
       await this.holdDataKey();
       await this.sealPlaintext();
       await this.openMeter();
       await this.armAlarm();
+      if (boot.kind !== "Finished") return;
+      await ringTenantAlarm(this.ctx.storage, Date.now());
+      await closeRun(this.ctx.storage, this.env.STORE, boot.run);
     });
   }
 
@@ -576,14 +582,14 @@ export class Tenant extends TenantArbiters {
     return tenantId !== undefined && recoveryEnabled(recoveryConfig(this.env.TUMPEL_RECOVERY), tenantId);
   }
 
-  private async recoveryHolds(): Promise<boolean> {
-    if (!this.recoveryOn()) return false;
+  private async recoveryOpens(): Promise<Boot> {
+    if (!this.recoveryOn()) return { kind: "NoRun" };
     const boot = await recoveryBoot(this.ctx.storage, this.env.STORE, this.tenantName());
     if (boot.kind === "RestartIntoSaved")
       this.ctx.abort(`recovery ${boot.run.runId} stopped before its export; restarting into its saved bookmark`);
     this.recoveryHeld = boot.kind === "HeldAtRestore" || boot.kind === "ExportAtRestore";
     if (boot.kind === "ExportAtRestore") this.ctx.waitUntil(this.exportAndReturn(boot.run));
-    return this.recoveryHeld;
+    return boot;
   }
 
   private async exportAndReturn(run: StartedRun): Promise<void> {
@@ -599,8 +605,11 @@ export class Tenant extends TenantArbiters {
 
   private heldRefusal(): Error | null {
     return this.recoveryHeld
-      ? new Error(
-          `tenant ${this.tenantName()} is held at the recovery restore point; only the recovery modes Status, Read and RollForward run until the tenant is back`,
+      ? Object.assign(
+          new Error(
+            `tenant ${this.tenantName()} is held at the recovery restore point; only the recovery modes Status, Read and RollForward run until the tenant is back`,
+          ),
+          { retryable: true },
         )
       : null;
   }

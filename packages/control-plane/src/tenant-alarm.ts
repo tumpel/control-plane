@@ -128,6 +128,8 @@ export const armTenantAlarm = async (
   await storage.setAlarm(target);
 };
 
+export const ringTenantAlarm = (storage: AlarmStorage, now: number): Promise<void> => storage.setAlarm(now);
+
 export const armLaterTenantAlarm = async (
   storage: AlarmStorage,
   sessionDueTimes: readonly number[],
