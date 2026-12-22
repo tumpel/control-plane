@@ -8,6 +8,7 @@ const watched: Record<string, { inserted: string; updated: string }> = {
   session_record_names: { inserted: "NEW.session_id", updated: "NEW.session_id" },
   session_record_tags: { inserted: "NEW.session_id", updated: "NEW.session_id" },
   turn_records: { inserted: "NEW.session_id", updated: "NEW.session_id" },
+  session_disk_images: { inserted: "NEW.session_id", updated: "NEW.session_id" },
   queued_starts: { inserted: "NEW.session_id", updated: "NEW.session_id" },
   event_pages: { inserted: "NEW.events", updated: "substr(NEW.events, length(OLD.events))" },
 };

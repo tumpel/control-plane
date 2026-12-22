@@ -99,18 +99,19 @@ test("a session runs its turn on the test host, snapshots its box and ends archi
   await channel.send({ type: "BoxGone", sessionId, boxId: offer.boxId });
 });
 
-test("a start writes one row per name and tag, a warm turn writes 9 rows, and a repeated claim writes none", async () => {
-  const personaId = personas.agent?.personaId ?? "";
+const rowsOf = async (sessionId: string): Promise<string[]> => {
   const { tenantId } = must(
-    await run.api.GET("/v1/personas/{personaId}", { params: { path: { personaId } } }),
+    await run.api.GET("/v1/personas/{personaId}", { params: { path: { personaId: personas.agent?.personaId ?? "" } } }),
     "GET /v1/personas/{personaId}",
   );
-  const rowsOf = async (sessionId: string): Promise<string[]> => {
-    const counter = new URL(process.env.TUMPEL_ROW_COUNTER ?? "");
-    counter.searchParams.set("tenantId", tenantId);
-    counter.searchParams.set("sessionId", sessionId);
-    return (await fetch(counter)).json();
-  };
+  const counter = new URL(process.env.TUMPEL_ROW_COUNTER ?? "");
+  counter.searchParams.set("tenantId", tenantId);
+  counter.searchParams.set("sessionId", sessionId);
+  return (await fetch(counter)).json();
+};
+
+test("a start writes one row per name and tag, a warm turn writes 9 rows, and a repeated claim writes none", async () => {
+  const personaId = personas.agent?.personaId ?? "";
   await rowsOf(run.prefix);
   const started = must(
     await run.api.POST("/v1/sessions", {
@@ -896,7 +897,7 @@ test("an Owner installs the GitHub App, and an event that fires a trigger while 
   await channel.send({ type: "BoxGone", sessionId: queued.sessionId, boxId: offer.boxId });
 });
 
-test("a woken session keeps its Hit on its retained disk and reads the offered boot on a fresh one", async () => {
+test("a cold turn writes 10 rows when its checkout is stored and 9 otherwise, and its session reads what the box booted", async () => {
   const layerHost = async (name: string) => {
     const { hostId, dial } = await enrolTestHost(run, "Open", name);
     const on = dial(undefined, {
@@ -960,10 +961,17 @@ test("a woken session keeps its Hit on its retained disk and reads the offered b
     SessionPrebuildLayerSchema.parse(
       must(await run.api.GET("/v1/sessions/{sessionId}", session), "GET /v1/sessions/{sessionId}").prebuildLayer,
     );
+  const sent = ["session_records", "turn_records"];
+  const offered = ["turn_records"];
+  const claimed = ["turn_records", "event_pages"];
+  const ended = ["turn_records", "session_records", "turn_records", "event_pages"];
   const suspendAndSend = async (offer: TurnOffer, prompt: string): Promise<TurnOffer> => {
     await finishTurn(offer, on);
     const { boxId } = await on.next("BoxSuspend");
+    assert.deepEqual((await rowsOf(sessionId)).slice(0, ended.length), ended);
     await on.send({ type: "BoxSuspended", sessionId, boxId, diskBytes: 1 });
+    await on.beat({ sessionIds: [], turnIds: [] });
+    await rowsOf(sessionId);
     must(
       await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt } }),
       "POST /v1/sessions/{sessionId}/turns",
@@ -971,7 +979,34 @@ test("a woken session keeps its Hit on its retained disk and reads the offered b
     return on.next("TurnOffer");
   };
 
-  const first = await claimTurn(on);
+  const states = async () => {
+    const query = { tag: [run.prefix.slice(0, -1)], state: "Running" as const };
+    const { items } = must(await run.api.GET("/v1/sessions", { params: { query } }), "GET /v1/sessions");
+    const read = must(await run.api.GET("/v1/sessions/{sessionId}", session), "GET /v1/sessions/{sessionId}");
+    return [read.state, (await statusOf(sessionId)).state, items.some((each) => each.sessionId === sessionId)];
+  };
+
+  const starting = await on.next("TurnOffer");
+  assert.deepEqual(await states(), ["Starting", "Starting", false]);
+  await rowsOf(sessionId);
+  await on.send({ type: "TurnClaim", turnId: starting.turnId, boxId: starting.boxId });
+  await on.next("TurnClaimed");
+  assert.deepEqual(await rowsOf(sessionId), claimed);
+  assert.deepEqual(await states(), ["Running", "Running", true]);
+
+  const failedAt = new Date().toISOString();
+  await on.send({
+    type: "TurnFailed",
+    turnId: starting.turnId,
+    reason: "NotClaimed",
+    detail: "no answer to the claim",
+    failedAt,
+  });
+  const first = await on.next("TurnOffer");
+  assert.deepEqual(await states(), ["Running", "Running", true]);
+  await on.send({ type: "TurnClaim", turnId: first.turnId, boxId: first.boxId });
+  await on.next("TurnClaimed");
+  await rowsOf(sessionId);
   await on.send({
     type: "TurnRepositoryReady",
     turnId: first.turnId,
@@ -980,11 +1015,19 @@ test("a woken session keeps its Hit on its retained disk and reads the offered b
   const [layer] = first.prebuildLayers;
   const hit = { layer: "Hit", prebuildId: prebuild.prebuildId, layerDigest: layer?.digest };
   assert.deepEqual(await reading(), hit);
+  const checkedOut = await rowsOf(sessionId);
+  assert.deepEqual(checkedOut, ["turn_records"]);
+  assert.equal([...sent, ...offered, ...claimed, ...checkedOut, ...ended].length, 10);
 
   const woken = await suspendAndSend(first, "Second");
+  assert.deepEqual(await rowsOf(sessionId), [...sent, ...offered]);
   await on.send({ type: "TurnClaim", turnId: woken.turnId, boxId: woken.boxId, retainedDisk: true });
   await on.next("TurnClaimed");
+  assert.deepEqual(await rowsOf(sessionId), claimed);
   assert.deepEqual(await reading(), hit);
+  await on.send({ type: "TurnRepositoryReady", turnId: woken.turnId });
+  await on.beat({ sessionIds: [sessionId], turnIds: [woken.turnId] });
+  assert.deepEqual(await rowsOf(sessionId), ["session_records"]);
 
   must(
     await run.api.PUT("/v1/prebuild-configurations/{prebuildConfigurationId}/status", {
@@ -999,8 +1042,12 @@ test("a woken session keeps its Hit on its retained disk and reads the offered b
   await on.next("TurnClaimed");
   const absent = await reading();
   assert.equal(absent.layer === "None" ? absent.reason : absent.layer, "Inactive");
-
+  await on.send({ type: "TurnRepositoryReady", turnId: fresh.turnId });
   await finishTurn(fresh, on);
+  await on.next("BoxSuspend");
+  const plain = (await rowsOf(sessionId)).slice(0, 9);
+  assert.deepEqual(plain, [...sent, ...offered, ...claimed, ...ended]);
+  assert.deepEqual(await reading(), absent);
   must(await run.api.POST("/v1/sessions/{sessionId}/archive", session), "POST /v1/sessions/{sessionId}/archive");
   for (const boxId of [woken.boxId, fresh.boxId]) {
     const discard = await on.next("BoxDiscard");

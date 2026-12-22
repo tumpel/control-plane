@@ -287,19 +287,29 @@ const archive = async ({ sessionId, boxId }: TurnOffer): Promise<void> => {
   await host.send({ type: "BoxGone", sessionId, boxId });
 };
 
-test("a suspended session wakes on the base image its disk was booted on after a newer release", async () => {
+test("a suspended session wakes on the base image its disk was booted on after a newer release, also when the last release stored that image", async () => {
   await finishBuild();
   await store("UPDATE prebuild_configurations SET rebuild_on_base_image_change = 0");
   const [booted, newer] = ["b".repeat(64), "c".repeat(64)];
-  await start(true);
-  const first = await claimTurn(host);
-  assert.equal(bootedOn(first), booted);
-  await suspend(first);
+  const suspended: TurnOffer[] = [];
+  for (const _ of ["this release", "last release"]) {
+    await start(true);
+    const first = await claimTurn(host);
+    assert.equal(bootedOn(first), booted);
+    await suspend(first);
+    suspended.push(first);
+  }
+  const storedBefore = suspended.at(-1)?.sessionId;
+  await store(`INSERT INTO session_disk_images SELECT session_id, json_extract(boot, '$.disk') FROM session_records
+    WHERE session_id = '${storedBefore}'`);
+  await store(`UPDATE session_records SET boot = '{}' WHERE session_id = '${storedBefore}'`);
 
   await release("0.0.6", newer);
-  const woken = await wake(first);
-  await archive(woken);
-  assert.equal(bootedOn(woken), booted);
+  for (const first of suspended) {
+    const woken = await wake(first);
+    await archive(woken);
+    assert.equal(bootedOn(woken), booted);
+  }
 });
 
 test("a suspended session wakes on its prebuild's base image after the tenant dropped it", async () => {
