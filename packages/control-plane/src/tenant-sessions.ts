@@ -152,6 +152,7 @@ import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
 import { metricSink } from "./metrics-sink.ts";
 import { CHANGE_MERGED_METRIC, changeMergedPointOf } from "./metrics-store.ts";
+import { reportingRows } from "./operation-rows.ts";
 import {
   CREATED_ORDER,
   keyset,
@@ -2157,15 +2158,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.failTurn(tenantId, turnId, "ImageNotReleased", image.detail, iso(now), session.state);
       return null;
     }
+    const retained = this.retainedDisks().filter((each) => each.sessionId !== session.session_id);
     const place = (candidates: HostRecord[]) =>
-      placeSession(
-        candidates,
-        usages,
-        image.image,
-        () => boxSizeOf(session),
-        held,
-        this.retainedDisks().filter((each) => each.sessionId !== session.session_id),
-      );
+      placeSession(candidates, usages, image.image, () => boxSizeOf(session), held, retained);
     const discarding = this.discardingHosts(session.session_id);
     const open = this.takingHosts(runs, hosts, usages).filter(
       (host) => !drain.refused.has(host.hostId) && !discarding.has(host.hostId),
@@ -5549,7 +5544,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (!storageFailed(error)) throw error;
       if (this.awaitsClaim(this.turnRow(turnId), hostId, boxId)) {
         const detail = `object storage failed while the control plane prepared the turn's offer: ${error.message}; send the turn again`;
-        this.ctx.waitUntil(this.failTurn(tenantId, turnId, "StorageFailed", detail, iso(now)));
+        this.ctx.waitUntil(
+          reportingRows(this.env, tenantId, { operation: "failTurn" }, () =>
+            this.failTurn(tenantId, turnId, "StorageFailed", detail, iso(now)),
+          ),
+        );
       }
       return { kind: "Withdrawn" };
     });
