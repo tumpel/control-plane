@@ -224,8 +224,8 @@ export const enrolHost = async (env: Env, body: HostEnrol, now: number): Promise
             hostsTable.diskOversubscriptionPercent,
           ),
           placement: columnDefault("placement", hostsTable.placement),
-          weight: columnDefault("weight", hostsTable.weight),
           runtime: columnDefault("runtime", hostsTable.runtime),
+          weight: columnDefault("weight", hostsTable.weight),
         })
         .from(enrolmentTokens)
         .where(unusedTokens(byHash, now)),
