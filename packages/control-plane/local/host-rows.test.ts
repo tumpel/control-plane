@@ -540,6 +540,37 @@ test("a session stopped during a snapshot after a tenant restart stores the snap
   assert.deepEqual(await ended("stopped"), { state: "Failed", reason: "SnapshotNotStored", stored: 1, failed: 0 });
 });
 
+test("an eviction and a stop that could not ask the host object change nothing, and the next stop tears the box down", async (t) => {
+  await enrol("refused");
+  await runTurn("refused", "refused");
+  await store(
+    `INSERT INTO turn_records (turn_id, session_id, is_open, state, phase, phase_at, host_id, box_id, created_at, updated_at, prompt, details)
+     VALUES ('queued', 'refused', 1, 'Offered', 'Waiting', 1, 'refused', 'box', 2, 2, 'prompt',
+       json_set('${TURN_DETAILS}', '$.previousTurnId', 'refused'))`,
+  );
+  await store(
+    `UPDATE session_records SET last_turn_id = 'queued',
+       details = json_set(details, '$.newestTurnId', 'queued', '$.openTurnIds', json_array('refused', 'queued'))
+     WHERE session_id = 'refused'`,
+  );
+  const states = async (): Promise<unknown[]> => [(await turnRow("refused")).state, (await turnRow("queued")).state];
+  const channel = await dial("refused");
+  t.after(channel.close);
+  const request = await askSnapshot("refused", channel);
+  const host = env.HOST.getByName("refused");
+  await host.refuseAsk();
+  channel.beat({ sessionIds: ["refused"], turnIds: ["refused"] }, 1);
+  await host.askStarted();
+  await host.refuseAsk();
+  await assert.rejects(stopSession("refused"));
+  assert.deepEqual(await states(), ["Running", "Offered"]);
+
+  await stopSession("refused");
+  assert.deepEqual(await states(), ["Failed", "Failed"]);
+  await answerSnapshot(request, channel);
+  assert.equal((await channel.next("BoxTeardown")).sessionId, "refused");
+});
+
 test("a snapshot that arrives while a stop takes over its order is stored", async (t) => {
   await enrol("crossed-stop");
   await runTurn("crossed-stop", "crossed-stop");

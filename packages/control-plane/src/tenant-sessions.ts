@@ -2121,6 +2121,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .sort((a, b) => b.updated_at - a.updated_at || (a.turn_id < b.turn_id ? 1 : -1));
     if (youngest === undefined) return;
     const host = await this.hostName(tenantId, hostId);
+    await this.adoptOrderOf(youngest.session_id);
     const detail = `host ${host} ran short of memory with ${memoryAvailableMib} MiB free, under the ${HOST_PRESSURE_FLOOR_MIB} MiB floor, so the control plane evicted the session's box while the turn ran; the next turn resumes from the snapshot of its work`;
     this.markSuspend(youngest);
     await this.failTurn(
@@ -2912,7 +2913,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (turnIds.length === 0) return;
     const host = await this.hostName(tenantId, hostId);
     for (const turnId of turnIds)
-      await this.endFailedTurn(
+      await this.failTurn(
         tenantId,
         turnId,
         "HostDropped",
@@ -3054,7 +3055,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (turnIds.length === 0) return;
     const host = await this.hostName(tenantId, hostId);
     for (const turnId of turnIds)
-      await this.endFailedTurn(
+      await this.failTurn(
         tenantId,
         turnId,
         "BoxLost",
@@ -3463,7 +3464,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     for (const { turnId, unanswered } of inFlight) {
       const reason = unanswered ? "SnapshotNotStored" : "HostRevoked";
       const detail = unanswered ? `${snapshotDetail}, so the session failed; start a new session to go on` : turnDetail;
-      await this.endFailedTurn(tenantId, turnId, reason, detail, iso(now), "Failed");
+      await this.failTurn(tenantId, turnId, reason, detail, iso(now), "Failed");
     }
     db.delete(hostDrains).where(eq(hostDrains.hostId, hostId)).run();
     await this.offerHeld(tenantId, null);
@@ -3800,11 +3801,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     });
   }
 
-  private async adoptOrderOf(turnId: string): Promise<void> {
-    const turn = this.turnRow(turnId);
-    if (turn?.state !== "Running" || turn.details.snapshotRequests.length > 0) return;
-    const orders = await this.ordersOut(turn.host_id);
-    for (const order of orders) if (order.turnId === turnId) this.adopt(order);
+  private async adoptOrderOf(sessionId: string): Promise<void> {
+    const running = this.inFlightTurns(sessionId).find((turn) => turn.state === "Running");
+    if (running === undefined || running.details.snapshotRequests.length > 0) return;
+    const orders = await this.ordersOut(running.host_id);
+    for (const order of orders) if (order.turnId === running.turn_id) this.adopt(order);
   }
 
   private settleSnapshotRequests(session: SessionRow, from: string, to: string, failedAt: string): void {
@@ -4919,6 +4920,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     cancelledBy: string | null,
     now: number,
   ): Promise<Stop> {
+    if (cancelledBy !== null) await this.adoptOrderOf(sessionId);
     const session = this.sessionRow(sessionId);
     if (session === null) return this.dropQueuedStart(tenantId, sessionId, "Stopping", now);
     if (session.state === "Archived") return { kind: "Archived" };
@@ -5363,7 +5365,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.boxUnborn(offered)
     )
       return;
-    for (const { turn_id: turnId } of this.inFlightTurns(session.session_id)) await this.adoptOrderOf(turnId);
+    await this.adoptOrderOf(session.session_id);
     const requests = this.boxSnapshotRequests(session.session_id, session.box_id);
     const unasked = this.inFlightTurns(session.session_id).filter(
       (turn) =>
@@ -5375,7 +5377,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const detail = `host ${host} answered BoxGone for box ${session.box_id} while the session was ${session.state}, so the box and the work it held since the last snapshot are gone`;
       await this.snapshotsGone(tenantId, requests, detail, "Stopped", now);
       for (const { turn_id: turnId } of unasked)
-        await this.endFailedTurn(tenantId, turnId, "BoxLost", `${detail}; send the turn again`, iso(now), "Stopped");
+        await this.failTurn(tenantId, turnId, "BoxLost", `${detail}; send the turn again`, iso(now), "Stopped");
     }
     const current = this.sessionRow(session.session_id);
     if (current?.box_id !== session.box_id || current.host_id !== hostId || current.state === "Archived") return;
@@ -6546,7 +6548,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (turn.state === "Failed" && turn.reason === "RepositoryCloneFailed") return discard;
     if (!IN_FLIGHT.includes(turn.state)) return null;
     const detail = this.cloneFailureDetail(session, message.detail);
-    await this.endFailedTurn(tenantId, turn.turn_id, "RepositoryCloneFailed", detail, message.failedAt, "Failed");
+    await this.failTurn(tenantId, turn.turn_id, "RepositoryCloneFailed", detail, message.failedAt, "Failed");
     return discard;
   }
 
@@ -6592,15 +6594,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       message.reason === "CredentialRefused"
         ? this.refusedSetDetail(session, turn.turn_id, hostId, message.detail)
         : message.detail;
-    await this.endFailedTurn(
-      tenantId,
-      turn.turn_id,
-      message.reason,
-      detail,
-      message.failedAt,
-      "Idle",
-      message.resetsAt,
-    );
+    await this.failTurn(tenantId, turn.turn_id, message.reason, detail, message.failedAt, "Idle", message.resetsAt);
     return null;
   }
 
@@ -6651,7 +6645,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return this.appendLines(tenantId, session, turn, message.firstLineSeq, message.lines, now);
     const held = await this.lastLineSeq(tenantId, session, turn);
     if (message.lastLineSeq !== held) {
-      return this.endFailedTurn(
+      return this.failTurn(
         tenantId,
         turn.turn_id,
         "TranscriptGap",
@@ -6661,7 +6655,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const incomplete = await this.incompleteResult(tenantId, session, turn);
     if (incomplete !== null) {
-      return this.endFailedTurn(tenantId, turn.turn_id, "HarnessExitedWithoutResult", incomplete, iso(now));
+      return this.failTurn(tenantId, turn.turn_id, "HarnessExitedWithoutResult", incomplete, iso(now));
     }
     if (this.snapshotAsked(turn.turn_id)) return;
 
@@ -6716,7 +6710,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     detail: string,
     sessionState: "Idle" | "Stopped" = "Idle",
   ): Promise<void> {
-    await this.endFailedTurn(
+    await this.failTurn(
       tenantId,
       request.turnId,
       "SnapshotNotStored",
@@ -6788,7 +6782,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const lastLineSeq = firstLineSeq + texts.length - 1;
     if (lastLineSeq <= last) return;
     if (firstLineSeq > last + 1) {
-      return this.endFailedTurn(
+      return this.failTurn(
         tenantId,
         turn.turn_id,
         "TranscriptGap",
@@ -6863,13 +6857,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
   }
 
-  private async failTurn(...ending: Parameters<TenantSessions["endFailedTurn"]>): Promise<void> {
-    const [, turnId] = ending;
-    await this.adoptOrderOf(turnId);
-    await this.endFailedTurn(...ending);
-  }
-
-  private async endFailedTurn(
+  private async failTurn(
     tenantId: string,
     turnId: string,
     reason: TurnFailureReason,

@@ -41,6 +41,7 @@ export class HostChannel extends LiveHostChannel {
   refuseAsk(): void {
     this.onAsk = () => {
       this.onAsk = () => Promise.resolve();
+      this.askStarts.resolve();
       return Promise.reject(new Error("the host object did not answer"));
     };
   }
