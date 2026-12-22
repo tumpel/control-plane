@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
-import { ChannelProtocol, GuestProtocol } from "@tumpel/schemas";
+import { BaseLayout, ChannelProtocol, GuestProtocol } from "@tumpel/schemas";
 import { HARNESS_CATALOG } from "../src/harness-catalog.ts";
 import type { ReleaseManifest } from "../src/releases.ts";
 
 const digest = (of: string): string => createHash("sha256").update(of).digest("hex");
 const DOWNLOADS = "https://github.com/tumpel/supervisor/releases/download/local";
+
+export const LOCAL_NODE_VERSION = "26.1.0";
 
 export const localRelease = (): ReleaseManifest => ({
   releaseVersion: "0.0.0-local",
@@ -55,4 +57,18 @@ export const localRelease = (): ReleaseManifest => ({
       manifestDigest: digest("base manifest"),
     },
   ],
+});
+
+export const localBaseManifest = () => ({
+  imageDigest: digest("base image"),
+  kernelUrl: `${DOWNLOADS}/kernel`,
+  kernelDigest: digest("kernel"),
+  baseRootfsUrl: `${DOWNLOADS}/rootfs`,
+  baseRootfsDigest: digest("rootfs"),
+  baseLayoutVersion: BaseLayout.Version,
+  components: [
+    { name: "node", version: LOCAL_NODE_VERSION },
+    { name: "rust", version: "1.90.0" },
+    { name: "cpython", version: "3.14.0" },
+  ].map(({ name, version }) => ({ name, version, url: `${DOWNLOADS}/${name}`, digest: digest(name) })),
 });

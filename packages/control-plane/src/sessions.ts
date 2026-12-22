@@ -1226,6 +1226,7 @@ export const readTranscript = async (
   caller: Caller,
   sessionId: string,
   query: TranscriptQuery,
+  withParts: boolean,
 ): Promise<Outcome<TranscriptPage>> => {
   const compact = query.compact ?? false;
   const maxBytes = query.maxBytes ?? DEFAULT_PAGE_BYTES;
@@ -1267,6 +1268,7 @@ export const readTranscript = async (
         compactor,
         limit,
         maxBytes,
+        withParts,
       );
       if (!paged.ok) return unreadable(paged.lineSeq);
       page = paged.page;
@@ -1378,6 +1380,7 @@ const sessionRoute = async (
   caller: Caller,
   segment: string,
   action: string | undefined,
+  withParts: boolean,
 ): Promise<Response> => {
   const tooLong = malformedSessionReference("the session reference in the path is longer than 64 characters");
   if (segment.length > SESSION_SEGMENT_MAX) return answer(tooLong);
@@ -1441,7 +1444,7 @@ const sessionRoute = async (
   if (action === "/transcript") {
     const query = TranscriptQuerySchema.safeParse(queryOf(url, ["after", "limit", "maxBytes"], ["compact"]));
     if (!query.success) return invalidQuery("sessions.readTranscript", query.error);
-    return answer(await readTranscript(env, caller, sessionId, query.data));
+    return answer(await readTranscript(env, caller, sessionId, query.data, withParts));
   }
   return answer(await getSession(env, caller, sessionId));
 };
@@ -1451,6 +1454,7 @@ export const handleSessions = async (
   url: URL,
   env: Env,
   authenticate: Authenticate,
+  withParts: boolean,
 ): Promise<Response | null> => {
   const { pathname } = url;
   const session = SESSION_PATH.exec(pathname);
@@ -1496,7 +1500,7 @@ export const handleSessions = async (
     return answer(await listSessions(env, caller, query.data));
   }
   if (session?.[1] !== undefined) {
-    return sessionRoute(request, url, env, caller, session[1], session[2]);
+    return sessionRoute(request, url, env, caller, session[1], session[2], withParts);
   }
   if (turn?.[1] !== undefined) {
     const raw = decodeURIComponent(turn[1]);

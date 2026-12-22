@@ -9,6 +9,8 @@ import npmDevcontainer1 from "../templates/npm/1/devcontainer.jsonc";
 import npmManifest1 from "../templates/npm/1/template.json";
 import npmDevcontainer2 from "../templates/npm/2/devcontainer.jsonc";
 import npmManifest2 from "../templates/npm/2/template.json";
+import npmDevcontainer3 from "../templates/npm/3/devcontainer.jsonc";
+import npmManifest3 from "../templates/npm/3/template.json";
 import pythonDevcontainer1 from "../templates/python/1/devcontainer.jsonc";
 import pythonManifest1 from "../templates/python/1/template.json";
 import pythonDevcontainer2 from "../templates/python/2/devcontainer.jsonc";
@@ -51,6 +53,7 @@ const FILES: Record<string, { devcontainer: string; manifest: unknown }> = {
   "npm/2": { devcontainer: npmDevcontainer2, manifest: npmManifest2 },
   "python/2": { devcontainer: pythonDevcontainer2, manifest: pythonManifest2 },
   "rust/2": { devcontainer: rustDevcontainer2, manifest: rustManifest2 },
+  "npm/3": { devcontainer: npmDevcontainer3, manifest: npmManifest3 },
 };
 
 const shippedVersion = (recorded: {
