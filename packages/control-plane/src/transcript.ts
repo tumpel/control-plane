@@ -6,7 +6,7 @@ import {
   type TranscriptPageSchema,
   type TranscriptStoredSchema,
 } from "@tumpel/schemas";
-import type { z } from "zod";
+import { z } from "zod";
 import { type Compactor, type CompactPart, compactText, type HarnessResult, HarnessResultSchema } from "./compact.ts";
 
 export type TranscriptLine = z.infer<typeof TranscriptLineSchema>;
@@ -39,10 +39,15 @@ export type StoredChunk = {
   size: number;
 };
 
-export type ResultChunk = StoredChunk & { result: HarnessResult | undefined };
+export type ResultChunk = StoredChunk & { result: HarnessResult | undefined; costMicroUsd: number | undefined };
 
-export const resultMetadata = (harnessResult: HarnessResult | null): Record<string, string> =>
-  harnessResult === null ? {} : { harnessResult };
+export const resultMetadata = (
+  harnessResult: HarnessResult | null,
+  costMicroUsd: number | undefined,
+): Record<string, string> => ({
+  ...(harnessResult === null ? {} : { harnessResult }),
+  ...(costMicroUsd === undefined ? {} : { costMicroUsd: String(costMicroUsd) }),
+});
 
 const STORED_CHUNK = /^(\d+)-(\d+)-(.+)\.jsonl$/;
 
@@ -61,6 +66,7 @@ export const chunksAfter = async (store: R2Bucket, prefix: string, after: number
       ...listed.objects.map((object) => ({
         ...storedChunk(prefix, object),
         result: HarnessResultSchema.optional().parse(object.customMetadata?.harnessResult),
+        costMicroUsd: z.coerce.number().optional().parse(object.customMetadata?.costMicroUsd),
       })),
     );
     const last = listed.objects.at(-1);

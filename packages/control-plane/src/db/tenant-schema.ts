@@ -1895,6 +1895,8 @@ export const turnRecords = sqliteTable("turn_records", {
   updatedAt: integer("updated_at").notNull(),
   prompt: text("prompt").notNull(),
   details: text("details").notNull(),
+  costBasis: text("cost_basis").notNull().default(sql`'NotReported'`),
+  costMicroUsd: integer("cost_micro_usd").notNull().default(sql`0`),
 });
 
 export const turnResends = sqliteTable(
