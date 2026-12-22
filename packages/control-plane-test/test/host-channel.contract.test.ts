@@ -45,10 +45,11 @@ test("a host read names why the host is not healthy until a heartbeat without th
     return { reportedHealth, reportedHealthDetail };
   };
   const held = { sessionIds: [], turnIds: [] };
-  const healthDetail = "cannot open /dev/kvm; run tumpel-supervisor install on the host";
 
-  await channel.beat(held, undefined, { health: "Deteriorated", healthDetail });
-  assert.deepEqual(await read(), { reportedHealth: "Deteriorated", reportedHealthDetail: healthDetail });
+  for (const healthDetail of ["cannot open /dev/kvm (Permission denied)", "cannot open /dev/kvm (No such device)"]) {
+    await channel.beat(held, undefined, { health: "Deteriorated", healthDetail });
+    assert.deepEqual(await read(), { reportedHealth: "Deteriorated", reportedHealthDetail: healthDetail });
+  }
 
   await channel.beat(held, undefined, { health: "Healthy" });
   assert.deepEqual(await read(), { reportedHealth: "Healthy", reportedHealthDetail: undefined });
