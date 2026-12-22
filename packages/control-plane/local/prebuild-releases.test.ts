@@ -14,10 +14,19 @@ import type { D1Database } from "@cloudflare/workers-types/index.ts";
 import { GuestProtocol, TenantApiProtocol } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
 import { type Channel, dial } from "../../control-plane-test/test/channel.ts";
-import { runTurn, storeSnapshot } from "../../control-plane-test/test/turns.ts";
+import { claimTurn, finishTurn, runTurn, storeSnapshot, type TurnOffer } from "../../control-plane-test/test/turns.ts";
 import { linkInstallation, storeApp } from "../src/github-store.ts";
+import { ANTIGRAVITY_VERSION, CLAUDE_CODE_VERSION } from "../src/harness-catalog.ts";
 import { keyStoreOf } from "../src/key-store.ts";
-import { baseManifestKey, CURRENT_RELEASE_KEY } from "../src/releases.ts";
+import {
+  baseManifestKey,
+  CURRENT_RELEASE_KEY,
+  diskImageKeys,
+  kernelKey,
+  RELEASE_CACHE_MS,
+  type ReleaseBaseImage,
+  rootfsKey,
+} from "../src/releases.ts";
 import { type Bucket, listenBlockStore } from "./block-store.ts";
 import { listenGitHubStub } from "./github-stub.ts";
 import { localBaseManifest, localRelease } from "./release.ts";
@@ -26,7 +35,8 @@ type LocalEnv = {
   DB: D1Database;
   STORE: Bucket;
   R2_BUCKET_NAME: string;
-  RELEASES: Bucket;
+  RELEASES: Bucket & { delete(key: string): Promise<void> };
+  HOST: { getByName(name: string): { pass(ms: number, hostId: string): Promise<number> } };
   TENANT: { getByName(name: string): { handle(request: object): Promise<object>; ring(): Promise<void> } };
 };
 
@@ -62,6 +72,23 @@ const harness = createTestHarness({
 const worker = harness.getWorker();
 let env: LocalEnv;
 let host: Channel;
+let origin: string;
+const personaIds = { ClaudeCode: "", Antigravity: "" };
+
+const enrol = async (hostId: string, architecture: "Amd64" | "Arm64"): Promise<void> => {
+  await env.DB.prepare(
+    `INSERT INTO hosts (host_id, tenant_id, name, state, architecture, cpu_count, memory_bytes, public_key, supervisor_version, created_at, updated_at)
+     VALUES ('${hostId}', 'tenant', '${hostId}', 'Enrolled', '${architecture}', 8, 68719476736, '${publicKey}', '1', 1, 1)`,
+  ).run();
+  await (await worker.getDurableObjectStorage("HOST", { name: hostId })).exec(
+    `INSERT INTO host (host_id, public_key, revoked) VALUES ('${hostId}', '${publicKey}', 0)`,
+  );
+};
+
+const connect = (hostId: string): Channel => {
+  const guestProtocol = { guestProtocolOldest: GuestProtocol.Oldest, guestProtocolVersion: GuestProtocol.Version };
+  return dial({ origin, hostId, key: keys.privateKey, guestProtocol });
+};
 
 const store = async (statement: string): Promise<unknown[]> =>
   (await worker.getDurableObjectStorage("TENANT", { name: "tenant" })).exec(statement);
@@ -71,16 +98,20 @@ const builds = (): Promise<unknown[]> =>
     FROM prebuild_records JOIN prebuild_configurations USING (prebuild_configuration_id)
     ORDER BY base, repository`);
 
-const publish = async (releaseVersion: string, imageDigest: string): Promise<object | undefined> => {
+const publish = async (releaseVersion: string, imageDigest: string): Promise<ReleaseBaseImage | undefined> => {
   const put = (key: string, value: object) => env.RELEASES.put(key, new TextEncoder().encode(JSON.stringify(value)));
   const release = localRelease();
   const bases = release.bases.map((base) => ({ ...base, imageDigest }));
-  for (const base of bases) await put(baseManifestKey(base), { ...localBaseManifest(), imageDigest });
+  for (const base of bases) {
+    await put(baseManifestKey(base), { ...localBaseManifest(), imageDigest });
+    await put(rootfsKey(base), {});
+    await put(kernelKey(base), {});
+  }
   await put(CURRENT_RELEASE_KEY, { ...release, releaseVersion, bases });
   return bases[0];
 };
 
-const call = async (operation: string, input: object): Promise<void> => {
+const call = async (operation: string, input: object): Promise<unknown> => {
   const request = {
     tenantApiVersion: TenantApiProtocol.Version,
     operation,
@@ -88,12 +119,17 @@ const call = async (operation: string, input: object): Promise<void> => {
   };
   const answer = await env.TENANT.getByName("tenant").handle(request);
   assert.ok("result" in answer, JSON.stringify(answer));
+  return answer.result;
 };
 
-const release = async (releaseVersion: string, imageDigest: string): Promise<void> => {
+const release = async (releaseVersion: string, imageDigest: string): Promise<ReleaseBaseImage> => {
   const baseImage = await publish(releaseVersion, imageDigest);
+  await env.HOST.getByName("host").pass(RELEASE_CACHE_MS, "host");
+  await host.beat({ sessionIds: [], turnIds: [] });
   await call("baseImageReleased", { releaseVersion, baseImage });
   await env.TENANT.getByName("tenant").ring();
+  assert.ok(baseImage);
+  return baseImage;
 };
 
 const finishBuild = async (): Promise<void> => {
@@ -103,6 +139,41 @@ const finishBuild = async (): Promise<void> => {
   await host.send({ type: "BoxGone", sessionId, boxId });
 };
 
+const caller = { kind: "Person", principalId: "principal" };
+
+const start = async (noPrebuild: boolean, harness: "ClaudeCode" | "Antigravity" = "ClaudeCode"): Promise<string> => {
+  const { started } = (await call("startSession", {
+    input: {
+      principalId: "principal",
+      startedBy: caller,
+      hosts: [],
+      harness,
+      harnessVersion: harness === "ClaudeCode" ? CLAUDE_CODE_VERSION : ANTIGRAVITY_VERSION,
+      endpoint: "http://api.localhost",
+      start: {
+        personaId: personaIds[harness],
+        repository: "local-user/sandbox",
+        model: "haiku",
+        prompt: "First",
+        noPrebuild,
+      },
+    },
+  })) as { started: { started: { session: { sessionId: string } } } };
+  return started.started.session.sessionId;
+};
+
+const suspend = async (offer: TurnOffer): Promise<void> => {
+  await finishTurn(offer, host);
+  await store(`UPDATE session_records SET details = json_set(details, '$.due.dueAt', 1)
+    WHERE session_id = '${offer.sessionId}'`);
+  await env.TENANT.getByName("tenant").ring();
+  const { sessionId, boxId } = await host.next("BoxSuspend");
+  await host.send({ type: "BoxSuspended", sessionId, boxId, diskBytes: 1 });
+};
+
+const bootedOn = ({ image }: TurnOffer): string =>
+  image.kind === "Layered" ? image.base.imageDigest : image.imageDigest;
+
 before(async () => {
   const { url } = await harness.listen();
   await worker.applyD1Migrations("DB");
@@ -110,20 +181,42 @@ before(async () => {
   buckets.resolve({ [env.R2_BUCKET_NAME]: env.STORE });
   await env.DB.batch([
     env.DB.prepare("INSERT INTO tenants (tenant_id, name, created_at, updated_at) VALUES ('tenant', 't', 1, 1)"),
-    env.DB.prepare(
-      `INSERT INTO hosts (host_id, tenant_id, name, state, architecture, cpu_count, memory_bytes, public_key, supervisor_version, created_at, updated_at)
-       VALUES ('host', 'tenant', 'host', 'Enrolled', 'Amd64', 8, 68719476736, '${publicKey}', '1', 1, 1)`,
-    ),
   ]);
-  await (await worker.getDurableObjectStorage("HOST", { name: "host" })).exec(
-    `INSERT INTO host (host_id, public_key, revoked) VALUES ('host', '${publicKey}', 0)`,
-  );
+  await enrol("host", "Amd64");
   const app = await (await fetch(`${gitHub}/app-manifests/code/conversions`, { method: "POST" })).json();
   await storeApp(env.DB, keyStoreOf({ SECRETS_KEK }), app, null, 1);
   await linkInstallation(env.DB, "tenant", { id: 2001, account: { id: 1001, login: "local-user", type: "User" } }, 1);
-  const guestProtocol = { guestProtocolOldest: GuestProtocol.Oldest, guestProtocolVersion: GuestProtocol.Version };
-  host = dial({ origin: url.href, hostId: "host", key: keys.privateKey, guestProtocol });
+  origin = url.href;
+  host = connect("host");
   await host.welcome;
+  const { written: secretSet } = (await call("createSecretSet", {
+    caller,
+    secretSet: {
+      name: "agent",
+      secrets: [
+        { kind: "ApiKey", name: "ANTHROPIC_API_KEY", provider: "Anthropic", value: "sk-ant-local" },
+        { kind: "ApiKey", name: "GEMINI_API_KEY", provider: "Google", value: "AIza-local" },
+      ],
+    },
+    githubUser: null,
+  })) as { written: { value: { secretSetId: string } } };
+  for (const harness of ["ClaudeCode", "Antigravity"] as const) {
+    const { written: persona } = (await call("createPersona", {
+      caller,
+      persona: {
+        name: harness,
+        harness,
+        secretSetIds: [secretSet.value.secretSetId],
+        connectorIds: [],
+        boxMemoryMib: 2048,
+        boxDiskMib: 1024,
+        boxRetention: "Auto",
+        tumpelMcp: false,
+        files: [],
+      },
+    })) as { written: { value: { personaId: string } } };
+    personaIds[harness] = persona.value.personaId;
+  }
 });
 
 after(async () => {
@@ -175,6 +268,165 @@ test("a release keeps the rebuild an Owner asked for while it waits", async () =
   await release("0.0.5", "b".repeat(64));
   const running = await store("SELECT started_by FROM prebuild_records WHERE state <> 'Done'");
   assert.deepEqual(running, [{ started_by: '{"kind":"Person","principalId":"principal"}' }]);
+});
+
+const wake = async (offer: TurnOffer): Promise<TurnOffer> => {
+  await call("sendTurn", { sessionId: offer.sessionId, send: { prompt: "Next" }, hosts: [], caller });
+  const woken = await host.next("TurnOffer");
+  assert.equal(woken.sessionId, offer.sessionId);
+  await host.send({ type: "TurnClaim", turnId: woken.turnId, boxId: woken.boxId, retainedDisk: true });
+  await host.next("TurnClaimed");
+  await host.send({ type: "TurnRepositoryReady", turnId: woken.turnId });
+  await finishTurn(woken, host);
+  return woken;
+};
+
+const archive = async ({ sessionId, boxId }: TurnOffer): Promise<void> => {
+  await call("archiveSession", { sessionId });
+  await host.next("BoxDiscard");
+  await host.send({ type: "BoxGone", sessionId, boxId });
+};
+
+test("a suspended session wakes on the base image its disk was booted on after a newer release", async () => {
+  await finishBuild();
+  await store("UPDATE prebuild_configurations SET rebuild_on_base_image_change = 0");
+  const [booted, newer] = ["b".repeat(64), "c".repeat(64)];
+  await start(true);
+  const first = await claimTurn(host);
+  assert.equal(bootedOn(first), booted);
+  await suspend(first);
+
+  await release("0.0.6", newer);
+  const woken = await wake(first);
+  await archive(woken);
+  assert.equal(bootedOn(woken), booted);
+});
+
+test("a suspended session wakes on its prebuild's base image after the tenant dropped it", async () => {
+  await start(false);
+  const first = await claimTurn(host);
+  assert.deepEqual([bootedOn(first), first.prebuildLayers.length], ["b".repeat(64), 1]);
+  await suspend(first);
+
+  await call("updatePrebuildSettings", { patch: { keptBaseImages: 1 } });
+  await release("0.0.7", "d".repeat(64));
+  const woken = await wake(first);
+  await archive(woken);
+  assert.equal(bootedOn(woken), "b".repeat(64));
+});
+
+for (const [index, harness] of (["ClaudeCode", "Antigravity"] as const).entries()) {
+  test(`a suspended ${harness} session whose base image left the release bucket restores its snapshot on the current one`, async () => {
+    const pruned = await release(`0.0.8${index}`, `${index}`.repeat(64));
+    await start(true, harness);
+    const first = await claimTurn(host);
+    assert.equal(bootedOn(first), pruned.imageDigest);
+    await suspend(first);
+
+    await release(`0.0.9${index}`, "f".repeat(64));
+    await env.RELEASES.delete(rootfsKey(pruned));
+    await call("sendTurn", { sessionId: first.sessionId, send: { prompt: "Next" }, hosts: [], caller });
+    const { sessionId, boxId } = await host.next("BoxDiscard");
+    assert.deepEqual({ sessionId, boxId }, { sessionId: first.sessionId, boxId: first.boxId });
+    const withdrawn = await host.next("TurnWithdrawn");
+    await host.send({ type: "BoxGone", sessionId, boxId });
+
+    const restored = await runTurn(host);
+    await archive(restored);
+    assert.deepEqual(
+      { on: bootedOn(restored), turnId: restored.turnId, snapshots: restored.snapshots.length },
+      { on: "f".repeat(64), turnId: withdrawn.turnId, snapshots: 1 },
+    );
+  });
+}
+
+test("a session that comes back from a host of another architecture boots an image of its own host", async () => {
+  await start(true);
+  const first = await claimTurn(host);
+  await suspend(first);
+
+  const release = localRelease();
+  const armImages = release.images.map((image) => ({ ...image, architecture: "Arm64" as const }));
+  const bases = release.bases.map((base) => ({ ...base, imageDigest: "f".repeat(64) }));
+  const manifest = { ...release, bases, images: [...release.images, ...armImages], releaseVersion: "0.0.10" };
+  await env.RELEASES.put(CURRENT_RELEASE_KEY, new TextEncoder().encode(JSON.stringify(manifest)));
+  const [armImage] = armImages.filter(({ harness }) => harness === "ClaudeCode");
+  assert.ok(armImage);
+  for (const key of diskImageKeys({ kind: "Full", image: armImage })) await env.RELEASES.put(key, new Uint8Array());
+  await env.HOST.getByName("host").pass(RELEASE_CACHE_MS, "host");
+  await host.beat({ sessionIds: [], turnIds: [] });
+  await enrol("arm-host", "Arm64");
+  const arm = connect("arm-host");
+  await arm.welcome;
+
+  const refuse = async (on: Channel, reason: "HostUpdating" | "PoolExhausted"): Promise<TurnOffer> => {
+    const offer = await on.next("TurnOffer");
+    const failedAt = new Date(NOW).toISOString();
+    await on.send({ type: "TurnFailed", turnId: offer.turnId, reason, detail: reason, failedAt });
+    return offer;
+  };
+  await call("sendTurn", { sessionId: first.sessionId, send: { prompt: "Next" }, hosts: [], caller });
+  await refuse(host, "HostUpdating");
+  assert.equal(bootedOn(await refuse(arm, "PoolExhausted")), armImage.imageDigest);
+  for (const _ of ["kept", "refused"]) {
+    const { sessionId, boxId } = await host.next("BoxDiscard");
+    await host.send({ type: "BoxGone", sessionId, boxId });
+  }
+  const returned = await runTurn(host);
+  arm.close();
+  await env.DB.prepare("UPDATE hosts SET placement = 'Paused' WHERE host_id = 'arm-host'").run();
+  await archive(returned);
+  assert.equal(bootedOn(returned), "f".repeat(64));
+});
+
+test("a dropped base image fails a fresh boot and sets the configuration Failing", async () => {
+  const sessionId = await start(false);
+  const { turnId } = await host.next("TurnWithdrawn");
+  assert.deepEqual(
+    await store(`SELECT turn_id AS turnId, json_extract(details, '$.failure.reason') AS reason FROM turn_records
+      WHERE session_id = '${sessionId}'`),
+    [{ turnId, reason: "BaseImageGone" }],
+  );
+  assert.deepEqual(
+    await store(`SELECT state, reason FROM prebuild_configurations
+      JOIN prebuild_configuration_failures USING (prebuild_configuration_id) WHERE repository = 'local-user/sandbox'`),
+    [{ state: "Failing", reason: "BaseImageGone" }],
+  );
+});
+
+test("under Failing a trigger that starts a session is refused, and one that targets a session runs on the plain base image", async () => {
+  const [failed] = await store(
+    "SELECT session_id AS sessionId FROM turn_records WHERE json_extract(details, '$.failure.reason') = 'BaseImageGone'",
+  );
+  const fire = async (name: string, target: object): Promise<{ kind: string; refusal?: { code: string } }> => {
+    const { created } = (await call("createTrigger", {
+      caller,
+      principalId: "principal",
+      trigger: {
+        name,
+        source: { kind: "GitHub", event: "push", conditions: [] },
+        personaId: personaIds.ClaudeCode,
+        model: "haiku",
+        prompt: name,
+        ...target,
+      },
+    })) as { created: { trigger: { triggerId: string } } };
+    const { fired } = (await call("triggerFired", {
+      triggerId: created.trigger.triggerId,
+      deliveryId: name,
+      fired: { kind: "Matched", repository: "local-user/sandbox", prompt: name },
+    })) as { fired: { kind: string; refusal?: { code: string } } };
+    return fired;
+  };
+  const starting = await fire("starting", {});
+  assert.deepEqual([starting.kind, starting.refusal?.code], ["Refused", "PrebuildFailing"]);
+
+  assert.equal((await fire("targeting", failed as object)).kind, "Sent");
+  const offer = await runTurn(host);
+  assert.deepEqual(
+    { on: bootedOn(offer), prompt: offer.prompt, layers: offer.prebuildLayers },
+    { on: "f".repeat(64), prompt: "targeting", layers: [] },
+  );
 });
 
 test("a release published right after another is the one its host and its supervisor download get", async () => {
