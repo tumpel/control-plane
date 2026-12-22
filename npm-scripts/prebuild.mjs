@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -11,7 +11,7 @@ import {
   SETUP_COMMANDS,
   START_COMMANDS,
 } from "../packages/control-plane/src/devcontainer.ts";
-import { inputDigest, keyFiles } from "../packages/control-plane/src/input-digest.ts";
+import { inputDigest, keyMatcher } from "../packages/control-plane/src/input-digest.ts";
 
 const USAGE = `usage:
   prebuild.mjs run
@@ -91,6 +91,7 @@ const checkout = (workspace) => {
 
 const matchedPaths = (workspace, patterns) =>
   new Promise((resolveList) => {
+    const matches = keyMatcher(patterns);
     const matched = new Set();
     let pending = "";
     const listing = spawn("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
@@ -101,7 +102,7 @@ const matchedPaths = (workspace, patterns) =>
     listing.stdout.on("data", (chunk) => {
       const entries = (pending + chunk).split("\0");
       pending = entries.pop();
-      for (const path of entries) if (keyFiles([{ path, blobSha: "" }], patterns).length > 0) matched.add(path);
+      for (const path of entries) if (matches(path)) matched.add(path);
     });
     listing.on("error", (error) => die(`git ls-files could not run (${error.message}) in ${workspace}`));
     listing.on("close", (code) => {
@@ -110,17 +111,36 @@ const matchedPaths = (workspace, patterns) =>
     });
   });
 
-const blobSha = (path) => {
-  const stat = lstatSync(path, { throwIfNoEntry: false });
+const worktreeStat = (path) => {
+  try {
+    return lstatSync(path, { throwIfNoEntry: false });
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOTDIR") return undefined;
+    throw error;
+  }
+};
+
+const blobSha = (workspace, path) => {
+  const absolute = join(workspace, path);
+  const stat = worktreeStat(absolute);
   if (stat === undefined || stat.isDirectory()) return undefined;
-  const content = stat.isSymbolicLink() ? readlinkSync(path, { encoding: "buffer" }) : readFileSync(path);
-  return createHash("sha1").update(`blob ${content.length}\0`).update(content).digest("hex");
+  if (stat.isSymbolicLink()) {
+    const link = readlinkSync(absolute, { encoding: "buffer" });
+    return createHash("sha1").update(`blob ${link.length}\0`).update(link).digest("hex");
+  }
+  const hashed = spawnSync("git", ["hash-object", `--path=${path}`, "--", absolute], {
+    cwd: workspace,
+    encoding: "utf8",
+  });
+  if (hashed.error !== undefined) die(`git hash-object could not run (${hashed.error.message}) in ${workspace}`);
+  if (hashed.status !== 0) die(`git hash-object on ${path} in ${workspace} exited with ${hashed.status}`);
+  return hashed.stdout.trim();
 };
 
 const checkoutDigest = async (workspace, devcontainer) => {
   const paths = await matchedPaths(workspace, devcontainer.cacheKey ?? []);
   const files = paths.flatMap((path) => {
-    const sha = blobSha(join(workspace, path));
+    const sha = blobSha(workspace, path);
     return sha === undefined ? [] : [{ path, blobSha: sha }];
   });
   return inputDigest(files);

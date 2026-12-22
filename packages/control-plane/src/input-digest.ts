@@ -40,16 +40,21 @@ const globPattern = (glob: string): RegExp => {
   return new RegExp(`^${source}$`);
 };
 
-export const keyFiles = (files: readonly InputFile[], patterns: readonly string[]): InputFile[] => {
-  const matched = new Set<string>();
-  for (const pattern of patterns) {
+export const keyMatcher = (patterns: readonly string[]): ((path: string) => boolean) => {
+  const globs = patterns.map((pattern): { removes: boolean; glob: RegExp } => {
     const removes = pattern.startsWith("!");
-    const glob = globPattern(removes ? pattern.slice(1) : pattern);
-    for (const file of files) {
-      if (!glob.test(file.path)) continue;
-      if (removes) matched.delete(file.path);
-      else matched.add(file.path);
+    return { removes, glob: globPattern(removes ? pattern.slice(1) : pattern) };
+  });
+  return (path: string): boolean => {
+    let matched = false;
+    for (const { removes, glob } of globs) {
+      if (glob.test(path)) matched = !removes;
     }
-  }
-  return files.filter((file) => matched.has(file.path)).sort((a, b) => byteOrder(a.path, b.path));
+    return matched;
+  };
+};
+
+export const keyFiles = (files: readonly InputFile[], patterns: readonly string[]): InputFile[] => {
+  const matches = keyMatcher(patterns);
+  return files.filter((file) => matches(file.path)).sort((a, b) => byteOrder(a.path, b.path));
 };

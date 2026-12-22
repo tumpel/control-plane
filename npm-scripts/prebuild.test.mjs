@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -24,6 +24,9 @@ const prebuild = (root, step) => {
 
 const read = (workspace, file) => readFileSync(join(workspace, file), "utf8").trim();
 
+const blob = (workspace, file) =>
+  spawnSync("git", ["rev-parse", `HEAD:${file}`], { cwd: workspace, encoding: "utf8" }).stdout.trim();
+
 test("start skips the install on the recorded digest and installs again once the lockfile changes", async () => {
   const root = mkdtempSync(join(tmpdir(), "prebuild-"));
   const workspace = join(root, "root/workspace");
@@ -34,20 +37,30 @@ test("start skips the install on the recorded digest and installs again once the
     JSON.stringify({
       onCreateCommand: "echo install >> installs.log",
       postStartCommand: "echo start >> starts.log",
-      customizations: { tumpel: { prebuild: { cacheKey: { files: ["package-lock.json"] } } } },
+      customizations: { tumpel: { prebuild: { cacheKey: { files: ["package-lock.json", "app.lock"] } } } },
     }),
   );
   writeFileSync(join(workspace, ".gitignore"), "*.log\n");
+  writeFileSync(join(workspace, ".gitattributes"), "*.lock text eol=crlf\n");
   writeFileSync(join(workspace, "package-lock.json"), "{}");
+  writeFileSync(join(workspace, "app.lock"), "lock\r\n");
   git(workspace, "add", ".");
   git(workspace, "commit", "--quiet", "-m", "setup");
 
   prebuild(root, "run");
   assert.equal(read(workspace, "installs.log"), "install");
   const recorded = read(workspace, ".git/tumpel-prebuild-input");
-  const lockBlob = spawnSync("git", ["rev-parse", "HEAD:package-lock.json"], { cwd: workspace, encoding: "utf8" });
-  assert.equal(recorded, await inputDigest([{ path: "package-lock.json", blobSha: lockBlob.stdout.trim() }]));
+  assert.equal(
+    recorded,
+    await inputDigest([
+      { path: "app.lock", blobSha: blob(workspace, "app.lock") },
+      { path: "package-lock.json", blobSha: blob(workspace, "package-lock.json") },
+    ]),
+  );
 
+  rmSync(join(workspace, "app.lock"));
+  git(workspace, "checkout", "--", "app.lock");
+  assert.ok(readFileSync(join(workspace, "app.lock"), "utf8").includes("\r\n"));
   writeFileSync(join(workspace, "README.md"), "unrelated");
   git(workspace, "add", "README.md");
   git(workspace, "commit", "--quiet", "-m", "readme");
@@ -63,4 +76,35 @@ test("start skips the install on the recorded digest and installs again once the
   const changed = read(workspace, ".git/tumpel-prebuild-digest");
   assert.match(changed, /^[0-9a-f]{64}$/);
   assert.notEqual(changed, recorded);
+});
+
+test("start treats a key whose parent directory a restored edit replaced with a file as absent", async () => {
+  const root = mkdtempSync(join(tmpdir(), "prebuild-"));
+  const workspace = join(root, "root/workspace");
+  mkdirSync(join(workspace, "config"), { recursive: true });
+  git(workspace, "init", "--quiet");
+  writeFileSync(
+    join(workspace, ".devcontainer/devcontainer.json"),
+    JSON.stringify({
+      onCreateCommand: "echo install >> installs.log",
+      postStartCommand: "echo start >> starts.log",
+      customizations: { tumpel: { prebuild: { cacheKey: { files: ["config/package-lock.json"] } } } },
+    }),
+  );
+  writeFileSync(join(workspace, ".gitignore"), "*.log\n");
+  writeFileSync(join(workspace, "config/package-lock.json"), "{}");
+  git(workspace, "add", ".");
+  git(workspace, "commit", "--quiet", "-m", "setup");
+
+  prebuild(root, "run");
+  const recorded = read(workspace, ".git/tumpel-prebuild-input");
+
+  rmSync(join(workspace, "config"), { recursive: true });
+  writeFileSync(join(workspace, "config"), "restored edit");
+  prebuild(root, "start");
+  assert.equal(read(workspace, "installs.log"), "install\ninstall");
+  assert.equal(read(workspace, "starts.log"), "start");
+  const digest = read(workspace, ".git/tumpel-prebuild-digest");
+  assert.equal(digest, await inputDigest([]));
+  assert.notEqual(digest, recorded);
 });
