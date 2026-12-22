@@ -28,10 +28,18 @@ test("a merge with a new key builds", () => {
   assert.equal(keyReadBuilds(merge, changed, key, key), true);
 });
 
-test("onboarding, activate and release reads build on an unchanged key", () => {
+test("onboarding and activate reads build on an unchanged key", () => {
   assert.equal(keyReadBuilds({ kind: "Onboarding", principalId: "p" }, key, key, key), true);
   assert.equal(keyReadBuilds({ kind: "Person", principalId: "p" }, key, key, key), true);
-  assert.equal(keyReadBuilds({ kind: "BaseImageRelease", releaseVersion: "1.0.0" }, key, key, key), true);
+});
+
+test("a release builds unless the newest prebuild has its key", () => {
+  const release = { kind: "BaseImageRelease", releaseVersion: "1.0.0" } as const;
+  const newBase = { ...key, guestImageDigest: "d".repeat(64) };
+  assert.equal(keyReadBuilds(release, key, key, null), false);
+  assert.equal(keyReadBuilds(release, newBase, key, null), true);
+  assert.equal(keyReadBuilds(release, changed, key, null), true);
+  assert.equal(keyReadBuilds(release, key, null, key), true);
 });
 
 test("a push writes a read only with automatic builds on and the status not Inactive or Failed", () => {

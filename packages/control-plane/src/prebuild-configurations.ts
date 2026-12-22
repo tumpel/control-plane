@@ -63,7 +63,7 @@ const written = (result: Written, prebuildConfigurationId: string): Response => 
 const create = async (request: Request, url: URL, env: Env, caller: Caller): Promise<Response> => {
   const body = await parseBody(request, PrebuildConfigurationCreateSchema, "prebuildConfigurations.create");
   if (!body.ok) return body.response;
-  const checked = await checkOnboarding(env, caller, url, body.value.repository, body.value.branch, Date.now());
+  const checked = await checkOnboarding(env, caller, url, body.value.repository, body.value.branch);
   if (!checked.ok) return answer(checked);
   const { created } = await tenantApi(env.TENANT, caller.tenantId).call("createPrebuildConfiguration", {
     tenantId: caller.tenantId,

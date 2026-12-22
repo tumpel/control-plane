@@ -527,8 +527,9 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
         .from(configs)
         .where(and(eq(configs.rebuildOnBaseImageChange, 1), inArray(configs.state, [...REBUILT_STATES])))
         .all();
+      const startedBy = JSON.stringify({ kind: "BaseImageRelease", releaseVersion } satisfies PrebuildStartedBy);
       for (const { prebuildConfigurationId } of rebuilt) {
-        this.writeKeyRead(prebuildConfigurationId, { kind: "BaseImageRelease", releaseVersion }, now);
+        db.insert(keyReads).values({ prebuildConfigurationId, startedBy, dueAt: now }).onConflictDoNothing().run();
       }
       return { dropped, written: rebuilt.length };
     });
@@ -590,7 +591,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       .orderBy(asc(keyReads.dueAt))
       .all();
     if (due.length === 0) return;
-    const base = await readPrebuildBase(this.env.RELEASES, now);
+    const base = await readPrebuildBase(this.env.RELEASES);
     for (const read of due) await this.takeKeyRead(tenantId, read, base, now);
   }
 
