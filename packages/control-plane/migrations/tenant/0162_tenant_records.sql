@@ -413,14 +413,19 @@ SELECT
       SELECT json_group_array(tag ORDER BY tag) FROM subscription_crew_tags WHERE subscription_id = u.subscription_id
     )),
     'pause', CASE
-      WHEN requested.subscription_id IS NOT NULL THEN
-        json_object('kind', 'ByRequest', 'message', requested.message, 'pausedAt', requested.paused_at)
-      WHEN undelivered.subscription_id IS NOT NULL THEN
-        json_object('kind', 'DeliveryFailed', 'turnId', undelivered.turn_id, 'pausedAt', undelivered.paused_at)
-      WHEN credit.subscription_id IS NOT NULL THEN
-        json_object('kind', 'CreditExhausted', 'turnId', credit.turn_id, 'pausedAt', credit.paused_at)
-      WHEN failing.subscription_id IS NOT NULL THEN json_object('kind', 'CrewFailing', 'pausedAt', failing.paused_at)
-      WHEN refused.subscription_id IS NOT NULL THEN json_object('kind', 'StartsRefused', 'pausedAt', refused.paused_at)
+      WHEN requested.subscription_id IS NOT NULL THEN json_object(
+        'reason', json_object('kind', 'ByRequest', 'message', requested.message), 'pausedAt', requested.paused_at
+      )
+      WHEN undelivered.subscription_id IS NOT NULL THEN json_object(
+        'reason', json_object('kind', 'DeliveryFailed', 'turnId', undelivered.turn_id), 'pausedAt', undelivered.paused_at
+      )
+      WHEN credit.subscription_id IS NOT NULL THEN json_object(
+        'reason', json_object('kind', 'CreditExhausted', 'turnId', credit.turn_id), 'pausedAt', credit.paused_at
+      )
+      WHEN failing.subscription_id IS NOT NULL THEN
+        json_object('reason', json_object('kind', 'CrewFailing'), 'pausedAt', failing.paused_at)
+      WHEN refused.subscription_id IS NOT NULL THEN
+        json_object('reason', json_object('kind', 'StartsRefused'), 'pausedAt', refused.paused_at)
     END,
     'end', CASE WHEN ended.subscription_id IS NOT NULL THEN
       json_object('reason', ended.reason, 'endedAt', ended.ended_at)
@@ -430,6 +435,12 @@ SELECT
     ),
     'idleSignalEventId', (
       SELECT signal_event_id FROM subscription_idle_signals WHERE subscription_id = u.subscription_id
+    ),
+    'failedDeliveryTurnId', (
+      SELECT d.turn_id FROM subscription_turns d
+      LEFT JOIN turn_folds fold ON fold.turn_id = d.turn_id
+      JOIN turns carrier ON carrier.turn_id = coalesce(fold.head_turn_id, d.turn_id)
+      WHERE d.subscription_id = u.subscription_id AND d.composed = 1 AND carrier.state = 'Failed'
     ),
     'crewFailuresInARow', u.crew_failures_in_a_row,
     'deliveryFailuresInARow', u.delivery_failures_in_a_row,
@@ -574,3 +585,4 @@ FROM configuration_prebuilds p;
 
 CREATE INDEX session_records_open ON session_records (host_id, session_id) WHERE is_open = 1;
 CREATE INDEX session_records_closed ON session_records (updated_at, session_id) WHERE is_open = 0;
+CREATE INDEX subscription_records_open ON subscription_records (session_id) WHERE state != 'Ended';

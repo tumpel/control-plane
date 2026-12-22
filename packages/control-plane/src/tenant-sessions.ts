@@ -1018,9 +1018,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected sessionDueTimes(sendingTurnId?: string): number[] {
+    const awaiting = this.awaitingSessions();
     return this.records.openSessions().flatMap((session) => {
       const { resend, rateLimitWakes } = session.details;
-      const step = this.dueStep(session);
+      const step = this.dueStep(session, awaiting);
       return [
         ...(resend === undefined || resend.turnId === sendingTurnId ? [] : [Date.parse(resend.resendAt)]),
         ...rateLimitWakes.map(({ dueAt, wakeAt }) => Date.parse(dueAt ?? wakeAt)),
@@ -1274,18 +1275,21 @@ export abstract class TenantSessions extends DurableObject<Env> {
     this.lifecycleAlarmDirty ||= NEXT_STEP[state] !== undefined;
   }
 
-  private dueStep(session: SessionRecord): { step: LifecycleStep; dueAt: number } | null {
+  private dueStep(
+    session: SessionRecord,
+    awaiting: ReadonlySet<string>,
+  ): { step: LifecycleStep; dueAt: number } | null {
     const next = NEXT_STEP[session.state];
     if (next === undefined || session.details.staysAfterFailure || this.inFlightOf(session).length > 0) return null;
-    if (next.step === "Archive" && this.awaitsTurn(session.sessionId)) return null;
+    if (next.step === "Archive" && awaiting.has(session.sessionId)) return null;
     const seconds = this.resolvedLifecycle(session.personaId)[next.timeout];
     return { step: next.step, dueAt: session.enteredAt + seconds * 1000 };
   }
 
-  protected abstract awaitsTurn(sessionId: string): boolean;
+  protected abstract awaitingSessions(): Set<string>;
 
   protected restartStoppedTimer(sessionId: string, now: number): void {
-    if (this.sessionRow(sessionId)?.state === "Stopped" && !this.awaitsTurn(sessionId))
+    if (this.sessionRow(sessionId)?.state === "Stopped" && !this.awaitingSessions().has(sessionId))
       this.restartStep(sessionId, now);
   }
 
@@ -4052,12 +4056,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private recordProgress(sessionId: string): void {
-    const { subscriptions } = tenantSchema;
-    durableDb(this.ctx.storage, tenantSchema)
-      .update(subscriptions)
-      .set({ startRefusalsInARow: 0 })
-      .where(and(eq(subscriptions.sessionId, sessionId), gt(subscriptions.startRefusalsInARow, 0)))
-      .run();
+    for (const { subscriptionId } of this.records.openSubscriptions(sessionId))
+      this.records.updateSubscription(subscriptionId, { details: { startRefusalsInARow: 0 } });
   }
 
   private claimed(sessionId: string, claim: Claim | null): SendRefusal | null {
@@ -4710,10 +4710,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected async takeDueSteps(tenantId: string, now: number): Promise<void> {
+    const awaiting = this.awaitingSessions();
     const due = this.records
       .openSessions()
       .flatMap((session) => {
-        const next = this.dueStep(session);
+        const next = this.dueStep(session, awaiting);
         return next === null || next.dueAt > now ? [] : [{ sessionId: session.sessionId, ...next }];
       })
       .sort((a, b) => a.dueAt - b.dueAt);
@@ -4723,7 +4724,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private async takeStep(tenantId: string, sessionId: string, step: LifecycleStep, now: number): Promise<void> {
     const session = this.records.transaction(() => {
       const current = this.records.session(sessionId);
-      const next = current === null ? null : this.dueStep(current);
+      const next = current === null ? null : this.dueStep(current, this.awaitingSessions());
       if (current === null || next?.step !== step || next.dueAt > now) return null;
       if (step === "Archive") return toSessionRow(current);
       this.setSessionState(sessionId, "Stopping", now);
@@ -4767,35 +4768,17 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (archived.kind !== "Archived") return archived;
     const db = durableDb(this.ctx.storage, tenantSchema);
     await deleteTranscript(this.env.STORE, transcriptPrefix(tenantId, sessionId));
+    const { wakeTriggers } = tenantSchema;
     const deleted = this.records.transaction(() => {
-      const gone = db
-        .delete(tenantSchema.triggers)
-        .where(
-          or(
-            inArray(
-              tenantSchema.triggers.triggerId,
-              db
-                .select({ triggerId: tenantSchema.triggerSessionTargets.triggerId })
-                .from(tenantSchema.triggerSessionTargets)
-                .where(eq(tenantSchema.triggerSessionTargets.sessionId, sessionId)),
-            ),
-            inArray(
-              tenantSchema.triggers.triggerId,
-              db
-                .select({ triggerId: tenantSchema.triggerHandovers.triggerId })
-                .from(tenantSchema.triggerHandovers)
-                .where(eq(tenantSchema.triggerHandovers.sessionId, sessionId)),
-            ),
-          ),
-        )
-        .returning({ triggerId: tenantSchema.triggers.triggerId, source: tenantSchema.triggers.source })
+      const triggered = db
+        .select({ triggerId: wakeTriggers.triggerId })
+        .from(wakeTriggers)
+        .where(eq(wakeTriggers.sessionId, sessionId))
         .all();
       this.records.deleteSession(sessionId);
-      return gone;
+      return triggered;
     });
-    if (deleted.length > 0) await this.armAlarm();
-    const triggerIds = deleted.filter((gone) => gone.source !== "Schedule").map((gone) => gone.triggerId);
-    return { kind: "Deleted", triggerIds };
+    return { kind: "Deleted", triggerIds: deleted.map(({ triggerId }) => triggerId) };
   }
 
   private async collectSnapshots(tenantId: string, stored: SnapshotRequest, now: number): Promise<void> {
@@ -5157,8 +5140,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const title = filter.title?.toLowerCase();
     const harness = filter.harness;
     const search = filter.search?.toLowerCase();
-    const { configurationPrebuilds } = tenantSchema;
-    const buildSessions = db.select({ sessionId: configurationPrebuilds.sessionId }).from(configurationPrebuilds);
+    const { prebuildRecords } = tenantSchema;
+    const buildSessions = db.select({ sessionId: prebuildRecords.sessionId }).from(prebuildRecords);
     const builds = new Set(buildSessions.all().map(({ sessionId }) => sessionId));
     const stale = this.staleHosts();
     const matches = (session: SessionRecord): boolean => {
@@ -5871,8 +5854,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     buildsPrebuild: boolean,
     host: HostEntry,
   ): Promise<BootDecision> {
-    const { prebuildConfigurations, configurationPrebuilds, configurationPrebuildLayers, prebuildBaseImages } =
-      tenantSchema;
+    const { prebuildConfigurations, prebuildRecords, prebuildBaseImages } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const config = db
       .select({
@@ -5887,27 +5869,23 @@ export abstract class TenantSessions extends DurableObject<Env> {
         ? undefined
         : db
             .select({
-              prebuildId: configurationPrebuilds.prebuildId,
-              keyInputDigest: configurationPrebuilds.inputDigest,
-              baseDigest: configurationPrebuilds.guestImageDigest,
-              layerDigest: configurationPrebuildLayers.layerDigest,
-              storageKey: configurationPrebuildLayers.storageKey,
+              prebuildId: prebuildRecords.prebuildId,
+              keyInputDigest: prebuildRecords.inputDigest,
+              baseDigest: prebuildRecords.guestImageDigest,
+              layerDigest: query<string>`json_extract(${prebuildRecords.details}, '$.layer.layerDigest')`,
+              storageKey: query<string>`json_extract(${prebuildRecords.details}, '$.layer.storageKey')`,
               kernelDigest: prebuildBaseImages.kernelDigest,
               manifestDigest: prebuildBaseImages.manifestDigest,
             })
-            .from(configurationPrebuilds)
-            .innerJoin(
-              configurationPrebuildLayers,
-              eq(configurationPrebuildLayers.prebuildId, configurationPrebuilds.prebuildId),
-            )
-            .leftJoin(prebuildBaseImages, eq(prebuildBaseImages.imageDigest, configurationPrebuilds.guestImageDigest))
+            .from(prebuildRecords)
+            .leftJoin(prebuildBaseImages, eq(prebuildBaseImages.imageDigest, prebuildRecords.guestImageDigest))
             .where(
               and(
-                eq(configurationPrebuilds.prebuildConfigurationId, config.prebuildConfigurationId),
-                eq(configurationPrebuilds.state, "Done"),
+                eq(prebuildRecords.prebuildConfigurationId, config.prebuildConfigurationId),
+                eq(prebuildRecords.state, "Done"),
               ),
             )
-            .orderBy(desc(configurationPrebuilds.createdAt))
+            .orderBy(desc(prebuildRecords.createdAt))
             .limit(1)
             .get();
     const amd64 = host.architecture === PREBUILD_ARCHITECTURE;

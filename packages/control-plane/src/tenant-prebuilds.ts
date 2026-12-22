@@ -13,7 +13,7 @@ import {
 } from "@tumpel/schemas";
 import { and, asc, desc, eq, gt, inArray, lt, lte, ne, notExists, or, type SQL } from "drizzle-orm";
 import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
-import type { z } from "zod";
+import { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
 import { readBranchConfig } from "./branch-config.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
@@ -53,26 +53,42 @@ type FailurePhase = z.infer<typeof PrebuildFailurePhaseSchema>;
 type BaseImage = z.infer<typeof ReleaseBaseImageSchema>;
 type ProblemCode = z.infer<typeof ProblemCodeSchema>;
 type ConfigRow = typeof tenantSchema.prebuildConfigurations.$inferSelect;
-type BuildRow = typeof tenantSchema.configurationPrebuilds.$inferSelect;
+type BuildRow = typeof tenantSchema.prebuildRecords.$inferSelect;
 type Written = { kind: "Written"; prebuildConfiguration: PrebuildConfiguration };
 type SecretSetRefusal =
   | { kind: "SecretSetNotFound"; secretSetIds: string[] }
   | { kind: "SecretSetLimit"; maxSecretSets: number };
 
 const {
-  configurationPrebuildFailures: buildFailures,
-  configurationPrebuildLayers: buildLayers,
-  configurationPrebuilds: builds,
   prebuildBaseImages: baseImages,
   prebuildConfigurationFailedKeys: failedKeys,
   prebuildConfigurationFailures: configFailures,
   prebuildConfigurationSecretSets: configSets,
   prebuildConfigurations: configs,
   prebuildKeyReads: keyReads,
+  prebuildRecords: builds,
   prebuildSettings: settingsTable,
   secretSets,
   snapshotDeletions,
 } = tenantSchema;
+
+export const PrebuildDetailsSchema = z.strictObject({
+  layer: z
+    .strictObject({
+      storageKey: z.string(),
+      layerDigest: z.string(),
+      layerSizeBytes: z.number(),
+      finishedAt: z.string(),
+    })
+    .optional(),
+  failure: z
+    .strictObject({ phase: z.string(), detail: z.string(), fix: z.string(), finishedAt: z.string() })
+    .optional(),
+});
+type PrebuildDetails = z.infer<typeof PrebuildDetailsSchema>;
+
+const detailsOf = ({ details }: Pick<BuildRow, "details">): PrebuildDetails =>
+  PrebuildDetailsSchema.parse(JSON.parse(details));
 
 const DETAIL_MAX = ProblemSchema.shape.detail.maxLength;
 const SETUP_MODEL = "prebuild";
@@ -417,13 +433,13 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
   private queueLayerDeletions(prebuildIds: readonly string[], now: number): void {
     if (prebuildIds.length === 0) return;
     const db = this.prebuildDb();
-    const keys = db
-      .select({ storageKey: buildLayers.storageKey })
-      .from(buildLayers)
-      .where(inArray(buildLayers.prebuildId, [...prebuildIds]))
+    const older = db
+      .select({ details: builds.details })
+      .from(builds)
+      .where(inArray(builds.prebuildId, [...prebuildIds]))
       .all();
     const retryAt = now + turnCredentialSeconds(settingsOf(this.env)) * 1000;
-    for (const { storageKey } of keys) {
+    for (const { storageKey } of older.flatMap((build) => detailsOf(build).layer ?? [])) {
       db.insert(snapshotDeletions)
         .values({ storageKey, attempts: 0, retryAt })
         .onConflictDoUpdate({ target: snapshotDeletions.storageKey, set: { attempts: 0, retryAt } })
@@ -766,6 +782,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
             startedAt: iso(now),
             createdAt: now,
             updatedAt: now,
+            details: "{}",
           })
           .run(),
       () => {
@@ -833,22 +850,19 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     now: number,
   ): boolean {
     const db = this.prebuildDb();
+    const layer = {
+      storageKey: stored.storageKey,
+      layerDigest: stored.digest,
+      layerSizeBytes: stored.sizeBytes,
+      finishedAt: iso(now),
+    };
     const build = db
       .update(builds)
-      .set({ state: "Done", updatedAt: now })
+      .set({ state: "Done", updatedAt: now, details: JSON.stringify({ layer } satisfies PrebuildDetails) })
       .where(and(eq(builds.sessionId, sessionId), inArray(builds.state, RUNNING_BUILD_STATES)))
       .returning()
       .get();
     if (build === undefined) return false;
-    db.insert(buildLayers)
-      .values({
-        prebuildId: build.prebuildId,
-        storageKey: stored.storageKey,
-        layerDigest: stored.digest,
-        layerSizeBytes: stored.sizeBytes,
-        finishedAt: iso(now),
-      })
-      .run();
     const snapshots = this.records
       .presentSession(sessionId)
       .details.snapshots.filter(({ storageKey }) => storageKey !== stored.storageKey);
@@ -872,23 +886,19 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
   }
 
   protected recordBuildFailure(sessionId: string, phase: FailurePhase, detail: string, now: number): boolean {
-    const db = this.prebuildDb();
-    const build = db
+    const failure = {
+      phase,
+      detail: boundedTo(DETAIL_MAX, detail),
+      fix: "Read the build log, fix what it names, then set the configuration Active",
+      finishedAt: iso(now),
+    };
+    const build = this.prebuildDb()
       .update(builds)
-      .set({ state: "Failed", updatedAt: now })
+      .set({ state: "Failed", updatedAt: now, details: JSON.stringify({ failure } satisfies PrebuildDetails) })
       .where(and(eq(builds.sessionId, sessionId), inArray(builds.state, RUNNING_BUILD_STATES)))
       .returning()
       .get();
     if (build === undefined) return false;
-    db.insert(buildFailures)
-      .values({
-        prebuildId: build.prebuildId,
-        phase,
-        detail: boundedTo(DETAIL_MAX, detail),
-        fix: "Read the build log, fix what it names, then set the configuration Active",
-        finishedAt: iso(now),
-      })
-      .run();
     const row = this.configRow(build.prebuildConfigurationId);
     if (row === null) throw new Error(`prebuild ${build.prebuildId} has no configuration`);
     const run = failedRun(row.failedBuilds, this.prebuildSettingsOf().failureLimit);
@@ -901,9 +911,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
   }
 
   private presentPrebuild(tenantId: string, build: BuildRow, repository: string): Prebuild {
-    const db = this.prebuildDb();
-    const layer = db.select().from(buildLayers).where(eq(buildLayers.prebuildId, build.prebuildId)).get();
-    const failure = db.select().from(buildFailures).where(eq(buildFailures.prebuildId, build.prebuildId)).get();
+    const { layer, failure } = detailsOf(build);
     const status =
       build.state === "Done"
         ? {
@@ -976,15 +984,10 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
   }
 
   protected getPrebuildFailure(tenantId: string, prebuildId: string): PrebuildFailure | null {
-    const row = this.prebuildDb().select().from(buildFailures).where(eq(buildFailures.prebuildId, prebuildId)).get();
-    if (row === undefined) return null;
-    return PrebuildFailureSchema.parse({
-      prebuildId,
-      tenantId,
-      phase: row.phase,
-      detail: row.detail,
-      fix: row.fix,
-      createdAt: Date.parse(row.finishedAt),
-    });
+    const row = this.prebuildDb().select().from(builds).where(eq(builds.prebuildId, prebuildId)).get();
+    const failure = row === undefined ? undefined : detailsOf(row).failure;
+    if (failure === undefined) return null;
+    const { finishedAt, ...problem } = failure;
+    return PrebuildFailureSchema.parse({ prebuildId, tenantId, ...problem, createdAt: Date.parse(finishedAt) });
   }
 }

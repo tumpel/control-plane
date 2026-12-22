@@ -88,6 +88,7 @@ const {
   staticConnectors,
   triggerConnectorEvents,
   triggers,
+  wakeTriggers,
 } = tenantSchema;
 
 type NameRow = {
@@ -388,7 +389,8 @@ export abstract class TenantConnectors extends TenantMistralSignIns {
         .select({ triggerId: triggerConnectorEvents.triggerId })
         .from(triggerConnectorEvents)
         .where(eq(triggerConnectorEvents.connectorId, connectorId));
-      this.removeTriggers(inArray(triggers.triggerId, listening));
+      this.removeWakes(eq(sql`json_extract(${wakeTriggers.details}, '$.connectorId')`, connectorId));
+      db.delete(triggers).where(inArray(triggers.triggerId, listening)).run();
       db.delete(connectorNames).where(current).run();
       return true;
     });

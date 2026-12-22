@@ -1,18 +1,20 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types/index.ts";
-import { and, type Column, eq, gt, inArray, isNull, lt, notExists, type SQL, type SQLWrapper, sql } from "drizzle-orm";
+import { and, type Column, eq, gt, inArray, lt, notExists, type SQL, type SQLWrapper, sql } from "drizzle-orm";
 import { durableDb } from "./db/client.ts";
+import * as tenantSchema from "./db/tenant-schema.ts";
 import {
-  configurationPrebuilds,
   hostDrains,
   prebuildKeyReads,
+  prebuildRecords,
   pushDeliveries,
   pushEventDeliveries,
   snapshotDeletions,
-  subscriptionEnds,
-  subscriptions,
+  subscriptionRecords,
   triggerScheduleDues,
+  wakeSchedules,
 } from "./db/tenant-schema.ts";
 import { RUNNING_BUILD_STATES } from "./prebuild-rules.ts";
+import { startsSession } from "./wake-records.ts";
 
 export const MAX_DELETION_SEND_ATTEMPTS = 10;
 export const PLATFORM_ALARM_RETRY_LIMIT = 6;
@@ -25,15 +27,22 @@ type AlarmStorage = Pick<DurableObjectStorage, "sql" | "transactionSync" | "getA
 type DueBounds = { sessionDueTimes: readonly number[]; pushRecoveryAt?: number | undefined; after?: number };
 
 const earliestDueAt = (storage: AlarmStorage, { sessionDueTimes, pushRecoveryAt, after }: DueBounds): number | null => {
-  const db = durableDb(storage, {});
+  const db = durableDb(storage, tenantSchema);
   const isLater = (dueAt: SQLWrapper): SQL | undefined => (after === undefined ? undefined : gt(dueAt, after));
   const isLaterText = (dueAt: SQLWrapper): SQL | undefined =>
     after === undefined ? undefined : gt(dueAt, new Date(after).toISOString());
   const due = db
     .select({ dueAt: triggerScheduleDues.dueAt })
     .from(triggerScheduleDues)
-    .where(isLaterText(triggerScheduleDues.dueAt))
+    .where(and(startsSession(db, triggerScheduleDues.triggerId), isLaterText(triggerScheduleDues.dueAt)))
     .orderBy(triggerScheduleDues.dueAt)
+    .limit(1)
+    .get();
+  const wake = db
+    .select({ dueAt: wakeSchedules.dueAt })
+    .from(wakeSchedules)
+    .where(and(eq(wakeSchedules.state, "Armed"), isLaterText(wakeSchedules.dueAt)))
+    .orderBy(wakeSchedules.dueAt)
     .limit(1)
     .get();
   const deletion = db
@@ -59,12 +68,11 @@ const earliestDueAt = (storage: AlarmStorage, { sessionDueTimes, pushRecoveryAt,
     .get();
   const pushDue =
     pushRecoveryAt ?? Math.min(push?.dueAt ?? Number.POSITIVE_INFINITY, legacyPush?.dueAt ?? Number.POSITIVE_INFINITY);
-  const expiryAt = epochMillis(subscriptions.expiresAt);
+  const expiryAt = epochMillis(subscriptionRecords.expiresAt);
   const expiry = db
     .select({ expiryAt })
-    .from(subscriptions)
-    .leftJoin(subscriptionEnds, eq(subscriptionEnds.subscriptionId, subscriptions.subscriptionId))
-    .where(and(isNull(subscriptionEnds.subscriptionId), isLater(expiryAt)))
+    .from(subscriptionRecords)
+    .where(and(sql`${subscriptionRecords.state} != 'Ended'`, isLater(expiryAt)))
     .orderBy(expiryAt)
     .limit(1)
     .get();
@@ -82,12 +90,12 @@ const earliestDueAt = (storage: AlarmStorage, { sessionDueTimes, pushRecoveryAt,
       and(
         notExists(
           db
-            .select({ prebuildId: configurationPrebuilds.prebuildId })
-            .from(configurationPrebuilds)
+            .select({ prebuildId: prebuildRecords.prebuildId })
+            .from(prebuildRecords)
             .where(
               and(
-                eq(configurationPrebuilds.prebuildConfigurationId, prebuildKeyReads.prebuildConfigurationId),
-                inArray(configurationPrebuilds.state, RUNNING_BUILD_STATES),
+                eq(prebuildRecords.prebuildConfigurationId, prebuildKeyReads.prebuildConfigurationId),
+                inArray(prebuildRecords.state, RUNNING_BUILD_STATES),
               ),
             ),
         ),
@@ -102,6 +110,7 @@ const earliestDueAt = (storage: AlarmStorage, { sessionDueTimes, pushRecoveryAt,
     ...sessionDueTimes.filter((dueAt) => after === undefined || dueAt > after),
     drain === undefined ? Number.POSITIVE_INFINITY : drain.revokeAt,
     due === undefined ? Number.POSITIVE_INFINITY : Date.parse(due.dueAt),
+    wake === undefined ? Number.POSITIVE_INFINITY : Date.parse(wake.dueAt),
     deletion === undefined ? Number.POSITIVE_INFINITY : deletion.retryAt,
     pushDue,
     expiry === undefined ? Number.POSITIVE_INFINITY : expiry.expiryAt,

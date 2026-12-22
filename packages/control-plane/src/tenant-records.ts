@@ -1,10 +1,13 @@
 import {
   BoxRetentionSchema,
+  HostArchitectureSchema,
   RepositoryCredentialSourceSchema,
   RequestCallerSchema,
   SessionIssueSchema,
   SessionStateSchema,
   StopFailureSchema,
+  SubscriptionPauseReasonSchema,
+  SubscriptionSchema,
   TurnFailureSchema,
   TurnImageSchema,
 } from "@tumpel/schemas";
@@ -14,7 +17,16 @@ import { type DurableStorage, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { inJsonList } from "./db/values.ts";
 
-const { eventPages, sessionRecordNames, sessionRecords, sessionRecordTags, triggerFirings, turnRecords } = tenantSchema;
+const {
+  eventPages,
+  sessionRecordNames,
+  sessionRecords,
+  sessionRecordTags,
+  subscriptionRecords,
+  subscriptionRecordTags,
+  triggerFirings,
+  turnRecords,
+} = tenantSchema;
 
 const ModelSourceSchema = z.enum(["Call", "Persona", "Harness"]);
 const TriggerFiringSchema = z.strictObject({ triggerId: z.string(), deliveryId: z.string() });
@@ -156,11 +168,38 @@ export const TurnDetailsSchema = z.strictObject({
   snapshotRequests: z.array(SnapshotRequestSchema),
 });
 
+export const SubscriptionDetailsSchema = z.strictObject({
+  events: z.array(z.string()),
+  crewTags: z.array(z.string()),
+  pause: z.strictObject({ reason: SubscriptionPauseReasonSchema, pausedAt: z.string() }).optional(),
+  end: z.strictObject({ reason: z.string(), endedAt: z.string() }).optional(),
+  roomSignalEventId: z.number().optional(),
+  idleSignalEventId: z.number().optional(),
+  failedDeliveryTurnId: z.string().optional(),
+  crewFailuresInARow: z.number(),
+  deliveryFailuresInARow: z.number(),
+  startRefusalsInARow: z.number(),
+  sessionFailure: z
+    .strictObject({ reason: FailureReasonSchema, failureCount: z.number(), updatedAt: z.number() })
+    .optional(),
+  roomWait: z
+    .strictObject({
+      sized: z.boolean(),
+      hostIds: z.array(z.string()),
+      sizes: z.array(
+        z.strictObject({ architecture: HostArchitectureSchema, boxMemoryMib: z.number(), boxDiskMib: z.number() }),
+      ),
+    })
+    .optional(),
+});
+
+const SubscriptionStateSchema = z.enum(SubscriptionSchema.options.map((option) => option.shape.state.value));
 const TurnStateSchema = z.enum(["Offered", "Running", "Completed", "Failed"]);
 const TurnPhaseSchema = z.enum(["Waiting", "Offered", "Working", "Snapshotting", "Ended"]);
 
 export type SessionDetails = z.infer<typeof SessionDetailsSchema>;
 export type TurnDetails = z.infer<typeof TurnDetailsSchema>;
+export type SubscriptionDetails = z.infer<typeof SubscriptionDetailsSchema>;
 export type TriggerFiring = z.infer<typeof TriggerFiringSchema>;
 export type StoredSnapshot = z.infer<typeof StoredSnapshotSchema>;
 export type FailedSnapshot = z.infer<typeof FailedSnapshotSchema>;
@@ -168,6 +207,7 @@ export type SnapshotRequest = z.infer<typeof SnapshotRequestSchema> & { sessionI
 
 type SessionColumns = Omit<typeof sessionRecords.$inferSelect, "details" | "state">;
 type TurnColumns = Omit<typeof turnRecords.$inferSelect, "details" | "state" | "phase">;
+type SubscriptionColumns = Omit<typeof subscriptionRecords.$inferSelect, "details" | "state">;
 
 export type SessionRecord = SessionColumns & { state: z.infer<typeof SessionStateSchema>; details: SessionDetails };
 export type TurnRecord = TurnColumns & {
@@ -176,12 +216,19 @@ export type TurnRecord = TurnColumns & {
   details: TurnDetails;
 };
 
+export type SubscriptionRecord = SubscriptionColumns & {
+  state: z.infer<typeof SubscriptionStateSchema>;
+  details: SubscriptionDetails;
+};
+
 type Patch<Row extends { details: object }> = {
   [Column in Exclude<keyof Row, "details">]?: Row[Column];
 } & { details?: { [Field in keyof Row["details"]]?: Row["details"][Field] | undefined } };
 
 export type SessionPatch = Patch<Omit<SessionRecord, "sessionId" | "isOpen">>;
 export type TurnPatch = Patch<Omit<TurnRecord, "turnId" | "sessionId" | "isOpen">>;
+
+export type SubscriptionPatch = Patch<Omit<SubscriptionRecord, "subscriptionId" | "sessionId">>;
 
 export type NewSessionRecord = Omit<
   SessionRecord,
@@ -257,6 +304,12 @@ const toTurnRecord = (row: typeof turnRecords.$inferSelect): TurnRecord => ({
   details: TurnDetailsSchema.parse(JSON.parse(row.details)),
 });
 
+export const toSubscriptionRecord = (row: typeof subscriptionRecords.$inferSelect): SubscriptionRecord => ({
+  ...row,
+  state: SubscriptionStateSchema.parse(row.state),
+  details: SubscriptionDetailsSchema.parse(JSON.parse(row.details)),
+});
+
 const patched = <Row extends { details: object }>(row: Row, patch: { details?: object }): Row => ({
   ...row,
   ...patch,
@@ -294,6 +347,7 @@ type Held<Row> = { stored: Row | null; current: Row | null };
 class Unit {
   readonly sessions = new Map<string, Held<SessionRecord>>();
   readonly turns = new Map<string, Held<TurnRecord>>();
+  readonly subscriptions = new Map<string, Held<SubscriptionRecord>>();
   readonly events: StoredEvent[] = [];
   lastEventId: number | null = null;
 }
@@ -329,6 +383,7 @@ export class TenantRecords {
     if (unit === null) return;
     for (const held of unit.sessions.values()) this.writeSession(held);
     for (const held of unit.turns.values()) this.writeTurn(held);
+    for (const held of unit.subscriptions.values()) this.writeSubscription(held);
     this.writeEvents(unit);
   }
 
@@ -374,6 +429,25 @@ export class TenantRecords {
       const changed = changedColumns(stored, current);
       if (Object.keys(changed).length > 0)
         db.update(turnRecords).set(changed).where(eq(turnRecords.turnId, current.turnId)).run();
+    }
+    held.stored = current;
+  }
+
+  private writeSubscription(held: Held<SubscriptionRecord>): void {
+    const { stored, current } = held;
+    if (current === null || stored === current) return;
+    const db = this.db();
+    const { subscriptionId } = current;
+    if (stored === null) {
+      db.insert(subscriptionRecords)
+        .values({ ...current, details: JSON.stringify(current.details) })
+        .run();
+      for (const tag of current.details.crewTags)
+        db.insert(subscriptionRecordTags).values({ tag, subscriptionId }).run();
+    } else {
+      const changed = changedColumns(stored, current);
+      if (Object.keys(changed).length > 0)
+        db.update(subscriptionRecords).set(changed).where(eq(subscriptionRecords.subscriptionId, subscriptionId)).run();
     }
     held.stored = current;
   }
@@ -438,10 +512,27 @@ export class TenantRecords {
         .orderBy(asc(eventPages.firstEventId))
         .limit(1)
         .get();
-      if (page === undefined) return;
+      if (page === undefined) break;
       for (const event of eventsIn(page)) if (event.eventId > eventId) yield event;
       after = page.lastEventId;
     }
+    yield* this.unwritten(eventId);
+  }
+
+  private unwritten(eventId: number): StoredEvent[] {
+    return (this.unit?.events ?? []).filter((event) => event.eventId > eventId);
+  }
+
+  hasEventAfter(eventId: number, matches: (event: StoredEvent) => boolean): boolean {
+    if (this.unwritten(eventId).some(matches)) return true;
+    for (const event of this.eventsAfter(eventId)) if (matches(event)) return true;
+    return false;
+  }
+
+  addressEvent(eventId: number, sessionId: string): void {
+    const event = this.held().events.find((each) => each.eventId === eventId);
+    if (event === undefined) throw new Error(`event ${eventId} was written before it was addressed to ${sessionId}`);
+    Object.assign(event, { sessionId, tags: [] });
   }
 
   appendEvent(event: Omit<StoredEvent, "eventId">): number {
@@ -596,6 +687,65 @@ export class TenantRecords {
     return this.turns(session.details.openTurnIds);
   }
 
+  subscription(subscriptionId: string): SubscriptionRecord | null {
+    const held = this.unit?.subscriptions.get(subscriptionId);
+    if (held !== undefined) return held.current;
+    const row = this.db()
+      .select()
+      .from(subscriptionRecords)
+      .where(eq(subscriptionRecords.subscriptionId, subscriptionId))
+      .get();
+    return this.holdSubscription(subscriptionId, row === undefined ? null : toSubscriptionRecord(row)).current;
+  }
+
+  private holdSubscription(subscriptionId: string, stored: SubscriptionRecord | null): Held<SubscriptionRecord> {
+    const held = this.unit?.subscriptions.get(subscriptionId) ?? { stored, current: stored };
+    this.unit?.subscriptions.set(subscriptionId, held);
+    return held;
+  }
+
+  openSubscriptions(sessionId?: string): SubscriptionRecord[] {
+    const stored = this.db()
+      .select()
+      .from(subscriptionRecords)
+      .where(
+        and(
+          sql`${subscriptionRecords.state} != 'Ended'`,
+          sessionId === undefined ? undefined : eq(subscriptionRecords.sessionId, sessionId),
+        ),
+      )
+      .all()
+      .map((row) => this.holdSubscription(row.subscriptionId, toSubscriptionRecord(row)));
+    const held = new Set([...stored, ...(this.unit?.subscriptions.values() ?? [])]);
+    return [...held]
+      .flatMap(({ current }) => (current === null || current.state === "Ended" ? [] : [current]))
+      .filter((subscription) => sessionId === undefined || subscription.sessionId === sessionId)
+      .sort((a, b) => a.createdAt - b.createdAt || (a.subscriptionId < b.subscriptionId ? -1 : 1));
+  }
+
+  insertSubscription(subscription: SubscriptionRecord): void {
+    this.transaction(() => {
+      this.held().subscriptions.set(subscription.subscriptionId, { stored: null, current: subscription });
+    });
+  }
+
+  updateSubscription(subscriptionId: string, patch: SubscriptionPatch): SubscriptionRecord {
+    return this.transaction(() => {
+      const current = this.subscription(subscriptionId);
+      if (current === null) throw new Error(`subscription ${subscriptionId} has no row to update`);
+      const next = patched(current, patch);
+      this.holdSubscription(subscriptionId, current).current = next;
+      return next;
+    });
+  }
+
+  deleteSubscription(subscriptionId: string): void {
+    this.transaction(() => {
+      this.db().delete(subscriptionRecords).where(eq(subscriptionRecords.subscriptionId, subscriptionId)).run();
+      this.held().subscriptions.set(subscriptionId, { stored: null, current: null });
+    });
+  }
+
   insertSession(session: NewSessionRecord): SessionRecord {
     return this.transaction(() => {
       const current: SessionRecord = {
@@ -629,9 +779,11 @@ export class TenantRecords {
       this.write();
       const db = this.db();
       db.delete(sessionRecords).where(eq(sessionRecords.sessionId, sessionId)).run();
-      const { sessions, turns } = this.held();
+      const { sessions, turns, subscriptions } = this.held();
       sessions.set(sessionId, { stored: null, current: null });
       for (const turnId of session.details.turnIds) turns.set(turnId, { stored: null, current: null });
+      for (const [subscriptionId, { current }] of subscriptions)
+        if (current?.sessionId === sessionId) subscriptions.set(subscriptionId, { stored: null, current: null });
     });
   }
 

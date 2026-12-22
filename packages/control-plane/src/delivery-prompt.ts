@@ -1,13 +1,12 @@
 import { StartRefusalCodeSchema, TenantEventSchema, TurnFailureReasonSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { storedEvent } from "./bounded-detail.ts";
+import type { StoredEvent } from "./tenant-records.ts";
 import { FAILURE_ROUTES, type FailureRoute, routedEvent, type TurnFailureReason } from "./turn-failures.ts";
 
 export const DELIVERY_BATCH = 100;
 export const DELIVERY_PROMPT_LIMIT = 100000;
 const SESSION_ID_MAX = 64;
-
-export type DeliveryEvent = { event_id: number; payload: string; created_at: number };
 
 type TenantEvent = z.infer<typeof TenantEventSchema>;
 type StartRefusalCode = z.infer<typeof StartRefusalCodeSchema>;
@@ -65,19 +64,14 @@ const eventLine = (event: TenantEvent): string => JSON.stringify(routedEvent(eve
 export const subscriptionPrompt = (plan: string, goal: string): string =>
   `${plan}\n\nSubscription goal: ${goal}\nCall tumpel_subscription_complete when the goal holds. End this event turn after dispatching or handling the event; crew work continues in later event turns.`;
 
-export const deliveryPrompt = (plan: string, tenantId: string, events: DeliveryEvent[]): DeliveryBatch | null => {
+export const deliveryPrompt = (plan: string, tenantId: string, events: StoredEvent[]): DeliveryBatch | null => {
   const parsed: TenantEvent[] = [];
-  for (const row of events) {
-    const event = TenantEventSchema.safeParse({
-      ...storedEvent(JSON.parse(row.payload)),
-      eventId: row.event_id,
-      tenantId,
-      createdAt: row.created_at,
-    });
+  for (const { payload, eventId, createdAt } of events) {
+    const event = TenantEventSchema.safeParse({ ...storedEvent(payload), eventId, tenantId, createdAt });
     if (!event.success) {
       return {
         kind: "Malformed",
-        cause: `stored event ${row.event_id} does not match the event schema: ${z.prettifyError(event.error)}`,
+        cause: `stored event ${eventId} does not match the event schema: ${z.prettifyError(event.error)}`,
       };
     }
     parsed.push(event.data);

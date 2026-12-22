@@ -1474,20 +1474,24 @@ export const subscriptionRecordTags = sqliteTable(
   (table) => [primaryKey({ columns: [table.tag, table.subscriptionId] })],
 );
 
-export const subscriptionRecords = sqliteTable("subscription_records", {
-  subscriptionId: text("subscription_id").notNull().primaryKey(),
-  sessionId: text("session_id")
-    .notNull()
-    .references((): AnySQLiteColumn => sessionRecords.sessionId, { onDelete: "cascade" }),
-  state: text("state").notNull(),
-  cursorEventId: integer("cursor_event_id").notNull(),
-  expiresAt: text("expires_at").notNull(),
-  createdAt: integer("created_at").notNull(),
-  updatedAt: integer("updated_at").notNull(),
-  prompt: text("prompt").notNull(),
-  goal: text("goal").notNull(),
-  details: text("details").notNull(),
-});
+export const subscriptionRecords = sqliteTable(
+  "subscription_records",
+  {
+    subscriptionId: text("subscription_id").notNull().primaryKey(),
+    sessionId: text("session_id")
+      .notNull()
+      .references((): AnySQLiteColumn => sessionRecords.sessionId, { onDelete: "cascade" }),
+    state: text("state").notNull(),
+    cursorEventId: integer("cursor_event_id").notNull(),
+    expiresAt: text("expires_at").notNull(),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+    prompt: text("prompt").notNull(),
+    goal: text("goal").notNull(),
+    details: text("details").notNull(),
+  },
+  (table) => [index("subscription_records_open").on(table.sessionId).where(sql`state != 'Ended'`)],
+);
 
 export const subscriptionRequestedPauses = sqliteTable("subscription_requested_pauses", {
   subscriptionId: text("subscription_id")
