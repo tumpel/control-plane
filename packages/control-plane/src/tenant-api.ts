@@ -215,6 +215,9 @@ import {
   ServeConnectorTokenResultSchema,
   SessionFilterSchema,
   SessionLifecycleTimeoutsSchema,
+  SessionStatusPageSchema,
+  SessionStatusQuerySchema,
+  SessionViewSchema,
   SetBulkSessionTagsInputSchema,
   SetBulkSessionTagsResultSchema,
   SetLimitsInputSchema,
@@ -247,6 +250,7 @@ import {
   StopSessionResultSchema,
   StoredPersonaSchema,
   StoredTurnOfferSchema,
+  StoredWakeTriggerSetSchema,
   SubmitClaudeSetupCodeInputSchema,
   SubmitClaudeSetupCodeResultSchema,
   SupervisorUpdateInputSchema,
@@ -261,6 +265,7 @@ import {
   TranscriptCursorResultSchema,
   TriggerFiredInputSchema,
   TriggerFiredResultSchema,
+  TriggerLimitScopeSchema,
   TriggerSchema,
   TurnFailureSchema,
   UnknownConnectorsInputSchema,
@@ -275,6 +280,7 @@ import {
   UpdateSecretSetResultSchema,
   UpdateTriggerInputSchema,
   UpdateTriggerResultSchema,
+  WakeTriggerSchema,
   WriteClaudeSetupTokenInputSchema,
   WriteClaudeSetupTokenResultSchema,
 } from "@tumpel/schemas";
@@ -297,6 +303,7 @@ const SessionFilterInput = SessionFilterSchema.extend({
   startedAfter: z.int().optional(),
   startedBefore: z.int().optional(),
   title: z.string().min(1).max(128).optional(),
+  withTotal: z.boolean().optional(),
 });
 const ListSessionsInput = ListSessionsInputSchema.extend({ filter: SessionFilterInput });
 const listAfter = PrebuildListQuerySchema.shape.after
@@ -309,6 +316,7 @@ export const PagedPrebuildConfigurationListQuerySchema = PrebuildConfigurationLi
 });
 const ListPrebuildsInput = ListPrebuildsInputSchema.extend({ after: listAfter });
 const ListPrebuildConfigurationsInput = ListPrebuildConfigurationsInputSchema.extend({ after: listAfter });
+export const PagedSessionStatusQuerySchema = SessionStatusQuerySchema.extend({ after: listAfter });
 const StartSessionInput = StartSessionInputSchema;
 const StartSessionFromIssueInput = StartSessionFromIssueInputSchema;
 const ReadPersonaSecretKeysInputSchema = GetPersonaInputSchema.pick({ tenantId: true, personaId: true });
@@ -427,6 +435,27 @@ const CreateTriggerOrConnectorNotAttachedResultSchema = z.object({
   created: z.union([
     ...CreateTriggerResultSchema.shape.created.options,
     z.object({ kind: z.literal("ConnectorNotAttached") }),
+  ]),
+});
+const SetWakeTriggersInputSchema = GetSessionInputSchema.extend({
+  triggers: WakeTriggerSchema.extend({ triggerId: GetTriggerInputSchema.shape.triggerId }).array().max(10),
+  wakeName: StoredWakeTriggerSetSchema.shape.wakeName,
+  principalId: z.string().min(1).max(64),
+  caller: RequestCallerSchema,
+  now: z.int(),
+});
+const ReadSessionViewResultSchema = z.object({ view: SessionViewSchema.nullable() });
+const RefusedPlaceSchema = z.int().min(1);
+const SetWakeTriggersResultSchema = z.object({
+  set: z.discriminatedUnion("kind", [
+    z.object({
+      kind: z.literal("Set"),
+      triggers: StoredWakeTriggerSetSchema.shape.triggers,
+      removedTriggerIds: z.string().array(),
+    }),
+    z.object({ kind: z.enum(["NotFound", "Archived", "Failed"]) }),
+    z.object({ kind: z.literal("LimitReached"), scope: TriggerLimitScopeSchema, place: RefusedPlaceSchema }),
+    z.object({ kind: z.enum(["ConnectorNotAttached", "NameTaken"]), place: RefusedPlaceSchema }),
   ]),
 });
 export const MAX_CONFIG_CHANGES = 5000;
@@ -668,6 +697,7 @@ export const TENANT_OPERATIONS = {
     result: CreateTriggerOrConnectorNotAttachedResultSchema,
   },
   listTriggers: { input: ListTriggersInputSchema, result: ListTriggersResultSchema },
+  setWakeTriggers: { input: SetWakeTriggersInputSchema, result: SetWakeTriggersResultSchema },
   getTrigger: { input: GetTriggerInputSchema, result: GetTriggerResultSchema },
   pauseTrigger: { input: DeleteTriggerInputSchema, result: GetTriggerResultSchema },
   resumeTrigger: { input: DeleteTriggerInputSchema, result: GetTriggerResultSchema },
@@ -699,6 +729,11 @@ export const TENANT_OPERATIONS = {
   getSession: { input: GetSessionInputSchema, result: GetSessionResultSchema },
   getBulkSessions: { input: GetBulkSessionsInputSchema, result: GetBulkSessionsResultSchema },
   listSessions: { input: ListSessionsInput, result: ListSessionsResultSchema },
+  listSessionStatuses: {
+    input: TenantOnlySchema.extend(PagedSessionStatusQuerySchema.shape),
+    result: SessionStatusPageSchema,
+  },
+  readSessionView: { input: GetSessionInputSchema, result: ReadSessionViewResultSchema },
   listTurns: { input: ListTurnsInputSchema, result: ListTurnsResultSchema },
   getTurn: { input: GetTurnInputSchema, result: GetTurnResultSchema },
   listEvents: { input: ListEventsInputSchema, result: ListEventsResultSchema },
