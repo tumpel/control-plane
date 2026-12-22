@@ -26,10 +26,7 @@ const toolCall = (name: string, input: Record<string, unknown>): CompactPart => 
   return called(name, typeof first === "string" ? first : JSON.stringify(first));
 };
 
-const report = (label: "result" | "step" | "error", text: string): CompactPart => ({
-  kind: "Report",
-  text: `[${label}] ${text}`,
-});
+const failure = (text: string): CompactPart => ({ kind: "Report", text: `[error] ${oneLine(text)}` });
 
 const partText = (part: CompactPart): string => {
   if (part.kind !== "ToolCall") return part.text;
@@ -44,9 +41,18 @@ interface Tokens {
   output: number;
 }
 
-const tokens = ({ input, cacheRead, output }: Tokens): string => `${input} in, ${cacheRead} cache read, ${output} out`;
+const used = (label: "result" | "step", { input, cacheRead, output }: Tokens, cost?: number): CompactPart => {
+  const text = `[${label}] ${input} in, ${cacheRead} cache read, ${output} out`;
+  if (cost === undefined) return { kind: "Report", text, usage: {} };
+  return {
+    kind: "Report",
+    text: `${text}, $${cost.toFixed(6)}`,
+    usage: { costMicroUsd: Math.round(cost * 1_000_000) },
+  };
+};
 
-const dollars = (cost: number): string => `$${cost.toFixed(6)}`;
+const sumOf = <Item>(items: readonly Item[], pick: (item: Item) => number): number =>
+  items.reduce((total, item) => total + pick(item), 0);
 
 const ClaudeCodeAssistantSchema = z.object({
   type: z.literal("assistant"),
@@ -61,10 +67,36 @@ const ClaudeCodeAssistantSchema = z.object({
   }),
 });
 
+const ClaudeCodeResultSchema = z.object({
+  type: z.literal("result"),
+  model_usage_since_last_result: z.record(
+    z.string(),
+    z.object({
+      inputTokens: z.number(),
+      outputTokens: z.number(),
+      cacheReadInputTokens: z.number(),
+      costUSD: z.number().optional(),
+    }),
+  ),
+});
+
+const ClaudeCodeLineSchema = z.discriminatedUnion("type", [ClaudeCodeAssistantSchema, ClaudeCodeResultSchema]);
+
 const compactClaudeCode = (line: unknown): CompactPart[] => {
-  const assistant = ClaudeCodeAssistantSchema.safeParse(line);
-  if (!assistant.success) return [];
-  return assistant.data.message.content.flatMap((block): CompactPart[] => {
+  const parsed = ClaudeCodeLineSchema.safeParse(line);
+  if (!parsed.success) return [];
+  if (parsed.data.type === "result") {
+    const models = Object.values(parsed.data.model_usage_since_last_result);
+    const total = {
+      input: sumOf(models, (model) => model.inputTokens),
+      cacheRead: sumOf(models, (model) => model.cacheReadInputTokens),
+      output: sumOf(models, (model) => model.outputTokens),
+    };
+    const costs = models.flatMap(({ costUSD }) => (costUSD === undefined ? [] : [costUSD]));
+    const priced = models.length > 0 && costs.length === models.length;
+    return [used("result", total, priced ? sumOf(costs, (cost) => cost) : undefined)];
+  }
+  return parsed.data.message.content.flatMap((block): CompactPart[] => {
     if ("text" in block) return said(block.text);
     if ("name" in block) return [toolCall(block.name, block.input)];
     return [];
@@ -110,10 +142,18 @@ const compactPi = (line: unknown): CompactPart[] => {
   if (!parsed.success) return [];
   if (parsed.data.type === "agent_end") {
     const usages = parsed.data.messages.flatMap((message) => ("usage" in message ? [message.usage] : []));
-    const sum = (pick: (usage: z.infer<typeof PiUsageSchema>) => number): number =>
-      usages.reduce((total, usage) => total + pick(usage), 0);
-    const total = { input: sum((u) => u.input), cacheRead: sum((u) => u.cacheRead), output: sum((u) => u.output) };
-    return [report("result", `${tokens(total)}, ${dollars(sum((u) => u.cost.total))}`)];
+    const total = {
+      input: sumOf(usages, (usage) => usage.input),
+      cacheRead: sumOf(usages, (usage) => usage.cacheRead),
+      output: sumOf(usages, (usage) => usage.output),
+    };
+    return [
+      used(
+        "result",
+        total,
+        sumOf(usages, (usage) => usage.cost.total),
+      ),
+    ];
   }
   const { message } = parsed.data;
   if (!("content" in message)) return [];
@@ -122,7 +162,7 @@ const compactPi = (line: unknown): CompactPart[] => {
     if ("arguments" in block) return [toolCall(block.name, block.arguments)];
     return [];
   });
-  return "errorMessage" in message ? [...parts, report("error", oneLine(message.errorMessage))] : parts;
+  return "errorMessage" in message ? [...parts, failure(message.errorMessage)] : parts;
 };
 
 const OpenCodeLineSchema = z.discriminatedUnion("type", [
@@ -155,10 +195,10 @@ const compactOpenCode = (line: unknown): CompactPart[] => {
       return [toolCall(event.part.tool, event.part.state.input)];
     case "step_finish": {
       const { input, output, cache } = event.part.tokens;
-      return [report("step", `${tokens({ input, cacheRead: cache.read, output })}, ${dollars(event.part.cost)}`)];
+      return [used("step", { input, cacheRead: cache.read, output }, event.part.cost)];
     }
     case "error":
-      return [report("error", oneLine("data" in event.error ? event.error.data.message : event.error.name))];
+      return [failure("data" in event.error ? event.error.data.message : event.error.name)];
   }
 };
 
@@ -216,12 +256,12 @@ const compactCodex = (line: unknown): CompactPart[] => {
       return compactCodexItem(event.item);
     case "turn.completed": {
       const { input_tokens, cached_input_tokens, output_tokens } = event.usage;
-      return [report("result", tokens({ input: input_tokens, cacheRead: cached_input_tokens, output: output_tokens }))];
+      return [used("result", { input: input_tokens, cacheRead: cached_input_tokens, output: output_tokens })];
     }
     case "turn.failed":
-      return [report("error", oneLine(event.error.message))];
+      return [failure(event.error.message)];
     case "error":
-      return [report("error", oneLine(event.message))];
+      return [failure(event.message)];
   }
 };
 

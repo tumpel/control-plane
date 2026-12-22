@@ -43,7 +43,7 @@ import { presenceGraceMs, settingsOf } from "./settings.ts";
 import { isSupervisorUpdate } from "./supervisor-updates";
 import { tenantApi } from "./tenant-api.ts";
 import type { HostReply } from "./tenant-sessions";
-import { stampTurnPoints } from "./turn-metrics.ts";
+import { costBasisOf, costPoints, stampTurnPoints } from "./turn-metrics.ts";
 
 const CLOSE_REASON_LIMIT = 120;
 
@@ -631,7 +631,11 @@ export class HostChannel extends DurableObject<Env> {
       ...point,
       dimensions: { ...point.dimensions, hostId },
     });
-    const batch = { instruments, samples: samples.map(signed), turns: stampTurnPoints(turns, hostId) };
+    const batch = {
+      instruments,
+      samples: samples.map(signed),
+      turns: stampTurnPoints(turns, hostId, await this.costBases(tenantId, turns)),
+    };
     const reserved = builtInRefusal(batch);
     if (reserved !== null) {
       console.error(`TelemetryRejected: host ${hostId} sent a telemetry batch the control plane refused: ${reserved}`);
@@ -663,6 +667,22 @@ export class HostChannel extends DurableObject<Env> {
         );
       }
     }
+  }
+
+  private async costBases(
+    tenantId: string,
+    turns: MetricBatch["turns"],
+  ): Promise<Parameters<typeof stampTurnPoints>[2]> {
+    const tenant = tenantApi(this.env.TENANT, tenantId);
+    const bases = await Promise.all(
+      costPoints(turns).map(async ({ turnId, sessionId, dimensions }) => {
+        const { handovers } = await tenant.call("listCredentialHandovers", { tenantId, sessionId, turnId, limit: 1 });
+        const [handover] = handovers ?? [];
+        const costBasis = costBasisOf(dimensions.harness ?? "", handover?.variableNames ?? []);
+        return costBasis === undefined ? [] : [[turnId, costBasis] as const];
+      }),
+    );
+    return new Map(bases.flat());
   }
 
   private async knownKinds(metrics: string[]): Promise<Map<string, string>> {
