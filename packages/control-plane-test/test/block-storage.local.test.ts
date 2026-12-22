@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
-import { signIn } from "./sign-in.ts";
+import { signIn } from "@tumpel/control-plane-seed/client";
 
 test("a persona file uploads to a presigned URL and reads back from the presigned URL its persona names", async () => {
   const device = await signIn("block storage test");
