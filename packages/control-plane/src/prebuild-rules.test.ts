@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   bootChoice,
+  checkoutLayer,
   droppedBases,
   failedRun,
   keyReadBuilds,
@@ -108,6 +109,21 @@ test("a dropped base fails the boot", () => {
 
 test("a host below the layer protocols boots plain and reads HostOutdated", () => {
   assert.deepEqual(bootChoice({ ...active, hostTakesLayers: false }), { kind: "Plain", reason: "HostOutdated" });
+});
+
+test("a checkout on the prebuild's key reads Hit, and one with changed key files reads Miss with its digest", () => {
+  const booted = { prebuildId: "prebuild-1", layerDigest: "e".repeat(64), keyInputDigest: key.inputDigest };
+  assert.deepEqual(checkoutLayer(booted, key.inputDigest), {
+    layer: "Hit",
+    prebuildId: "prebuild-1",
+    layerDigest: "e".repeat(64),
+  });
+  assert.deepEqual(checkoutLayer(booted, changed.inputDigest), {
+    layer: "Miss",
+    prebuildId: "prebuild-1",
+    layerDigest: "e".repeat(64),
+    inputDigest: changed.inputDigest,
+  });
 });
 
 test("restored key files leave Failing only when the newest prebuild sits on the current base", () => {

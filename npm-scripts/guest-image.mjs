@@ -19,7 +19,9 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { BaseImageManifestSchema, BaseLayout } from "@tumpel/schemas";
+import { build } from "esbuild";
 import {
   CARGO_BUILD_CONFIG,
   FNM_DIR,
@@ -441,6 +443,17 @@ const relinkIntoGuest = (tree, dir) => {
 const installDevTools = async (tree, pins, work) => {
   mkdirSync(join(tree, "opt/tumpel"), { recursive: true });
   writeFileSync(join(tree, "usr/local/sbin/tumpel-cargo-build-config"), CARGO_BUILD_CONFIG, { mode: 0o755 });
+  const prebuild = join(tree, "opt/tumpel/prebuild.mjs");
+  const entry = join(dirname(fileURLToPath(import.meta.url)), "prebuild.mjs");
+  await build({
+    entryPoints: [entry],
+    outfile: prebuild,
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    target: "node22",
+  });
+  chmodSync(prebuild, 0o755);
   rmSync(join(tree, "etc/resolv.conf"), { force: true });
   writeFileSync(join(tree, "etc/resolv.conf"), "nameserver 1.1.1.1\nnameserver 9.9.9.9\n");
   const shed = join(tree, "usr/local/bin/shed");

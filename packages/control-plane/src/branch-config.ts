@@ -1,16 +1,8 @@
 import { type Devcontainer, type Finding, readDevcontainer } from "./devcontainer.ts";
 import type { Fetch, GitHubRepository } from "./github.ts";
 import { GUEST_TOOLCHAINS } from "./guest-toolchains.ts";
-import {
-  configFile,
-  gitBlobSha,
-  type InputFile,
-  inputDigest,
-  keyFiles,
-  readBlobText,
-  readBranchTree,
-  TOOLCHAIN_FILES,
-} from "./prebuild-inputs.ts";
+import { type InputFile, inputDigest, keyFiles } from "./input-digest.ts";
+import { configFile, gitBlobSha, readBlobText, readBranchTree, TOOLCHAIN_FILES } from "./prebuild-inputs.ts";
 import { TEMPLATE_PATH } from "./template-pull-request.ts";
 import { toolchainFindings } from "./toolchain-files.ts";
 

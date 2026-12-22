@@ -3,6 +3,8 @@ import type {
   PrebuildKeySchema,
   PrebuildLayerAbsenceSchema,
   PrebuildStartedBySchema,
+  SessionPrebuildHitSchema,
+  SessionPrebuildMissSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
 
@@ -10,6 +12,7 @@ export type ConfigurationState = z.infer<typeof PrebuildConfigurationStateSchema
 export type PrebuildKey = z.infer<typeof PrebuildKeySchema>;
 export type PrebuildStartedBy = z.infer<typeof PrebuildStartedBySchema>;
 export type LayerAbsence = z.infer<typeof PrebuildLayerAbsenceSchema>;
+type CheckoutLayer = z.infer<typeof SessionPrebuildHitSchema> | z.infer<typeof SessionPrebuildMissSchema>;
 
 export const PREBUILD_ARCHITECTURE = "Amd64";
 export const RUNNING_BUILD_STATES = ["Dispatched", "Building", "Converting"];
@@ -97,3 +100,13 @@ export const bootChoice = ({
   if (!newest.baseKept) return { kind: "BaseImageGone" };
   return { kind: "Layer" };
 };
+
+type BootedLayer = { prebuildId: string; layerDigest: string; keyInputDigest: string };
+
+export const checkoutLayer = (
+  { prebuildId, layerDigest, keyInputDigest }: BootedLayer,
+  checkoutDigest: string,
+): CheckoutLayer =>
+  checkoutDigest === keyInputDigest
+    ? { layer: "Hit", prebuildId, layerDigest }
+    : { layer: "Miss", prebuildId, layerDigest, inputDigest: checkoutDigest };
