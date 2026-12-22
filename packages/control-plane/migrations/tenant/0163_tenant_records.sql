@@ -111,7 +111,7 @@ CREATE TABLE wake_schedules (
   details TEXT NOT NULL CHECK (json_valid(details))
 ) WITHOUT ROWID;
 
-CREATE TABLE trigger_reused_names ( -- until the old wakes leave triggers, whose names are unique
+CREATE TABLE trigger_names ( -- of the triggers that start a session, while the old wakes still hold theirs in triggers
   trigger_id TEXT PRIMARY KEY REFERENCES triggers (trigger_id) ON DELETE CASCADE,
   name TEXT NOT NULL UNIQUE
 ) WITHOUT ROWID;
@@ -271,6 +271,21 @@ INSERT INTO session_record_tags
 SELECT tag, session_id FROM session_tags;
 
 INSERT INTO turn_records
+WITH ordered AS (
+  SELECT
+    turn_id,
+    session_id,
+    row_number() OVER own AS place,
+    lag(turn_id) OVER own AS previous_turn_id,
+    state IN ('Offered', 'Running') OR turn_id IN (SELECT turn_id FROM credential_handovers) AS hands_over
+  FROM turns WINDOW own AS (PARTITION BY session_id ORDER BY created_at, rowid)
+),
+placed AS (
+  SELECT *, max(CASE WHEN hands_over THEN place END) OVER (
+    PARTITION BY session_id ORDER BY place ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+  ) AS handover_place
+  FROM ordered
+)
 SELECT
   t.turn_id,
   t.session_id,
@@ -293,6 +308,7 @@ SELECT
   t.prompt,
   json_patch('{}', json_object(
     'previousTurnId', placed.previous_turn_id,
+    'previousHandoverTurnId', handed.turn_id,
     'model', coalesce(own.model, s.model),
     'modelSource', coalesce(own.model_source, s.model_source),
     'goal', goal.goal,
@@ -353,9 +369,8 @@ SELECT
   ))
 FROM turns t
 JOIN sessions s ON s.session_id = t.session_id
-JOIN (
-  SELECT turn_id, lag(turn_id) OVER (PARTITION BY session_id ORDER BY created_at, rowid) AS previous_turn_id FROM turns
-) placed ON placed.turn_id = t.turn_id
+JOIN placed ON placed.turn_id = t.turn_id
+LEFT JOIN ordered handed ON handed.session_id = placed.session_id AND handed.place = placed.handover_place
 LEFT JOIN turn_models own ON own.turn_id = t.turn_id
 LEFT JOIN turn_goals goal ON goal.turn_id = t.turn_id
 LEFT JOIN turn_callers caller ON caller.turn_id = t.turn_id
@@ -556,6 +571,10 @@ LEFT JOIN trigger_handovers handover ON handover.trigger_id = g.trigger_id
 LEFT JOIN trigger_schedule_pauses pause ON pause.trigger_id = g.trigger_id
 LEFT JOIN trigger_schedule_last_runs last ON last.trigger_id = g.trigger_id
 WHERE g.source = 'Schedule' AND (target.trigger_id IS NOT NULL OR handover.trigger_id IS NOT NULL);
+
+INSERT INTO trigger_names
+SELECT trigger_id, name FROM triggers
+WHERE trigger_id NOT IN (SELECT trigger_id FROM trigger_session_targets UNION SELECT trigger_id FROM trigger_handovers);
 
 INSERT INTO trigger_firings
 SELECT trigger_id, delivery_id FROM session_trigger_origins

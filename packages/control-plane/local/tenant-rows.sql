@@ -70,7 +70,8 @@ INSERT INTO turn_resends (turn_id, session_id, resend_at, attempts) VALUES ('i1'
 INSERT INTO turn_trigger_origins VALUES ('s1', 'cron', '2026-12-22T09:00:00.000Z');
 INSERT INTO credential_handovers (credential_handover_id, turn_id, host_id, variable_names, created_at, repository_credential_source) VALUES
   ('o1', 'r1', 'h1', '["A","B"]', 101, 'GitHubApp'),
-  ('o2', 'r1', 'h2', '[]', 102, 'None');
+  ('o2', 'r1', 'h2', '[]', 102, 'None'),
+  ('o3', 'i1', 'h1', '["C"]', 201, 'None');
 INSERT INTO credential_handover_holders VALUES ('o1', 'set1', 'TOKEN', 90, 4);
 INSERT INTO snapshot_requests VALUES ('n3', 'running', 'b1', 'r3', 3, 't/running/work/3', 175), ('n9', 'stopping', 'b4', 't1', 1, 't/stopping/work/1', 485);
 INSERT INTO snapshots VALUES ('n1', 'running', 'b1', 'r1', 1, 't/running/work/1', 1024, 150, 150), ('n8', 'suspended', 'b3', 's0', 1, 't/suspended/work/1', 7, 301, 302);

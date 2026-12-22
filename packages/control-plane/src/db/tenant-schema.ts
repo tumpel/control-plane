@@ -1707,8 +1707,8 @@ export const triggerHandovers = sqliteTable(
   (table) => [index("trigger_handovers_session").on(table.sessionId)],
 );
 
-export const triggerReusedNames = sqliteTable(
-  "trigger_reused_names",
+export const triggerNames = sqliteTable(
+  "trigger_names",
   {
     triggerId: text("trigger_id")
       .notNull()

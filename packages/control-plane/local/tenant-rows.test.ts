@@ -570,6 +570,13 @@ test("the name of a wake is taken while it waits, and free once it is gone altho
   assert.equal(((await call("updateTrigger", rename)).updated as { kind: string }).kind, "Updated");
   assert.equal(((await apply("applied")) as { kind: string }).kind, "Applied");
   for (const name of names) assert.equal((await create(starting(name))).kind, "NameTaken");
+  const stored = await store(`
+    SELECT t.name FROM triggers t JOIN trigger_names n USING (trigger_id) WHERE n.name IN ('created', 'renamed', 'applied')`);
+  for (const { name } of stored as { name: string }[]) {
+    assert.ok(!names.includes(name), `the old wake lost the name ${name}`);
+    assert.equal((await create(starting(name))).kind, "Created");
+  }
+  assert.equal((await create(starting(other.trigger?.triggerId ?? ""))).kind, "Created");
   const { triggers } = await call("listTriggers", { order: "NameAscending" });
   assert.deepEqual(
     (triggers as { name: string }[]).map(({ name }) => name).filter((name) => names.includes(name)),
@@ -685,5 +692,120 @@ test("a crew and a work item add no row to a subscription, and the crew's list h
       { subscriptionId: newer.subscriptionId, crewId: "crew", goal: "goal 2", spineItem },
       { subscriptionId: older.subscriptionId, crewId: "crew", goal: "goal 1", spineItem },
     ],
+  );
+});
+
+test("a snapshot whose replaced object cannot be deleted still ends its turn, and queues the object for deletion", async () => {
+  await storeSessions("replaces", 2, "Running", "Running");
+  const longestKey = 1024;
+  const replaced = ["tenant/replaces-1/work/1", `tenant/replaces-2/work/${"1".repeat(longestKey)}`];
+  const written: number[] = [];
+  for (const [at, storageKey] of replaced.entries()) {
+    const sessionId = `replaces-${at + 1}`;
+    const snapshot = { boxId: `box-${sessionId}`, createdAt: 1 };
+    const older = { ...snapshot, snapshotId: `${sessionId}-old`, turnId: "turn", snapshotSeq: 1, storageKey };
+    const asked = {
+      ...snapshot,
+      snapshotId: `${sessionId}-new`,
+      snapshotSeq: 2,
+      storageKey: `tenant/${sessionId}/work/2`,
+    };
+    await env.STORE.put(asked.storageKey, "snapshot");
+    await store(`
+      UPDATE turn_records SET phase = 'Snapshotting',
+        details = json_set(details, '$.snapshotRequests', json('${JSON.stringify([asked])}'))
+      WHERE session_id = '${sessionId}'`);
+    await store(`
+      UPDATE session_records SET details = json_set(details, '$.snapshots',
+        json('${JSON.stringify([{ ...older, sizeBytes: 8, updatedAt: 1 }])}'))
+      WHERE session_id = '${sessionId}'`);
+    points.length = 0;
+    const message = { type: "SnapshotDone", snapshotId: asked.snapshotId, sizeBytes: 8, digest: "0".repeat(64) };
+    await call("hostMessage", { hostId: "host", message });
+    written.push((await rowsOf("hostMessage")).written);
+  }
+
+  assert.deepEqual(
+    await store(`
+      SELECT t.state AS turn, s.state AS session, json_extract(s.details, '$.snapshots[1].snapshotId') AS snapshot
+      FROM turn_records t JOIN session_records s USING (session_id) WHERE session_id LIKE 'replaces-%' ORDER BY session_id`),
+    [
+      { turn: "Completed", session: "Idle", snapshot: "replaces-1-new" },
+      { turn: "Completed", session: "Idle", snapshot: "replaces-2-new" },
+    ],
+  );
+  const [deleted = 0, undeleted = 0] = written;
+  assert.ok(undeleted > deleted, `${undeleted} rows hold no queued deletion beside the ${deleted} of the end`);
+});
+
+test("a page of a long session's turns or handovers reads about its own rows, and one turn's handovers read that turn", async () => {
+  await storeSessions("long", 1, "Idle", "Completed");
+  const handover = { hostId: "host", variableNames: ["TOKEN"], repositoryCredentialSource: "None" };
+  await store(`
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+    INSERT INTO turn_records
+    SELECT 'long-' || i, 'long-1', 0, 'Completed', 'Ended', i, 0, 'host', 'box-long-1', 1, i, i, 'prompt',
+      json_patch('${TURN_DETAILS}', json_object(
+        'previousTurnId', iif(i > 1, 'long-' || (i - 1), NULL),
+        'previousHandoverTurnId', iif(i > 100, 'long-' || ((i - 1) / 100 * 100), NULL),
+        'handovers', iif(i % 100 = 0,
+          json_array(json_patch('${JSON.stringify(handover)}', json_object('credentialHandoverId', 'handover-' || i, 'createdAt', i))),
+          json_array())))
+    FROM n`);
+  await store(`
+    UPDATE turn_records SET created_at = 401, details = json_set(details, '$.previousTurnId', 'long-400',
+      '$.previousHandoverTurnId', 'long-400') WHERE turn_id = 'turn-long-1'`);
+  const page = async (
+    operation: string,
+    input: object,
+  ): Promise<{ turnIds: string[]; after: unknown; read: number }> => {
+    points.length = 0;
+    const { turns, handovers, nextCursor } = await call(operation, { sessionId: "long-1", ...input });
+    const { read } = await rowsOf(operation);
+    const listed = (turns ?? handovers) as { turnId: string }[];
+    return { turnIds: listed.map(({ turnId }) => turnId), after: nextCursor, read };
+  };
+
+  const newest = await page("listTurns", { limit: 3 });
+  const next = await page("listTurns", { limit: 3, after: newest.after });
+  const oldest = await page("listTurns", { limit: 2, order: "CreatedAscending" });
+  const handed = await page("listCredentialHandovers", { limit: 3 });
+  const last = await page("listCredentialHandovers", { limit: 3, after: handed.after });
+  const ofOne = await page("listCredentialHandovers", { turnId: "long-200" });
+  assert.deepEqual(
+    [newest, next, oldest, handed, last, ofOne].map(({ turnIds }) => turnIds),
+    [
+      ["turn-long-1", "long-400", "long-399"],
+      ["long-398", "long-397", "long-396"],
+      ["long-1", "long-2"],
+      ["long-400", "long-300", "long-200"],
+      ["long-100"],
+      ["long-200"],
+    ],
+  );
+  const reads = [newest, next, handed, last, ofOne].map(({ read }) => read);
+  assert.ok(Math.max(...reads) <= 100, `pages of a session of 401 turns read ${reads.join(", ")} rows`);
+});
+
+test("a turn names the newest earlier turn that carries credentials or still can, past one that ended without any", async () => {
+  await storeSessions("handing", 1, "Running", "Running");
+  const send = async (): Promise<string> => {
+    const { sent } = await call("sendTurn", {
+      sessionId: "handing-1",
+      send: { prompt: "prompt" },
+      hosts: [],
+      now: Date.now(),
+      caller: { kind: "Person", principalId: "principal" },
+    });
+    return (sent as { turn: { turnId: string } }).turn.turnId;
+  };
+  const cancelled = await send();
+  await call("cancelTurn", { turnId: cancelled, cancelledBy: "principal", now: Date.now() });
+  const waiting = await send();
+  assert.deepEqual(
+    await store(`
+      SELECT json_extract(details, '$.previousTurnId') AS previous, json_extract(details, '$.previousHandoverTurnId') AS handover
+      FROM turn_records WHERE turn_id = '${waiting}'`),
+    [{ previous: cancelled, handover: "turn-handing-1" }],
   );
 });

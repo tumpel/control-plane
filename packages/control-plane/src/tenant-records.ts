@@ -11,10 +11,10 @@ import {
   TurnFailureSchema,
   TurnImageSchema,
 } from "@tumpel/schemas";
-import { and, asc, desc, eq, gt, gte, lt, type SQL, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gt, gte, lt, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import { HarnessResultSchema } from "./compact.ts";
-import { type DurableStorage, durableDb } from "./db/client.ts";
+import { type DurableDb, type DurableStorage, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { inJsonList } from "./db/values.ts";
 
@@ -122,6 +122,7 @@ export const SessionDetailsSchema = z.strictObject({
 
 export const TurnDetailsSchema = z.strictObject({
   previousTurnId: z.string().optional(),
+  previousHandoverTurnId: z.string().optional(),
   model: z.string(),
   modelSource: ModelSourceSchema,
   goal: z.string().optional(),
@@ -360,6 +361,27 @@ type EventPage = typeof eventPages.$inferSelect;
 
 const isFull = ({ firstEventId, lastEventId, events }: EventPage, entry: string): boolean =>
   lastEventId - firstEventId + 1 >= EVENTS_PER_PAGE || events.length + entry.length > EVENT_PAGE_BYTES;
+
+type TurnLink = "previousTurnId" | "previousHandoverTurnId";
+
+const turnsBack = (
+  db: DurableDb<typeof tenantSchema>,
+  sessionId: string,
+  { along, from }: { along: TurnLink; from: string | undefined },
+) =>
+  db.$with("back", getTableColumns(turnRecords)).as(sql`
+    SELECT * FROM ${turnRecords} WHERE turn_id = ${from ?? null} AND session_id = ${sessionId}
+    UNION ALL
+    SELECT earlier.* FROM back
+    JOIN ${turnRecords} AS earlier ON earlier.turn_id = json_extract(back.details, ${`$.${along}`})`);
+
+export type TurnQuery = {
+  along: TurnLink;
+  from: string | undefined;
+  where?: (turn: ReturnType<typeof turnsBack>) => SQL | undefined;
+  orderBy?: (turn: ReturnType<typeof turnsBack>) => SQL[];
+  limit: number;
+};
 
 type Held<Row> = { stored: Row | null; current: Row | null };
 
@@ -732,6 +754,32 @@ export class TenantRecords {
     return this.turns(session.details.openTurnIds);
   }
 
+  turnIn(sessionId: string, turnId: string): TurnRecord | null {
+    const turn = this.turn(turnId);
+    return turn?.sessionId === sessionId ? turn : null;
+  }
+
+  turnHistory(sessionId: string, { along, from, where, orderBy, limit }: TurnQuery): TurnRecord[] {
+    const db = this.db();
+    const turns = turnsBack(db, sessionId, { along, from });
+    return db
+      .with(turns)
+      .select()
+      .from(turns)
+      .where(where?.(turns))
+      .orderBy(...(orderBy?.(turns) ?? []))
+      .limit(limit)
+      .all()
+      .map(toTurnRecord);
+  }
+
+  linesBefore({ sessionId, details }: TurnRecord): number {
+    const db = this.db();
+    const turns = turnsBack(db, sessionId, { along: "previousTurnId", from: details.previousTurnId });
+    const lines = sql<number>`coalesce(sum(${turns.lineCount}), 0)`;
+    return db.with(turns).select({ lines }).from(turns).get()?.lines ?? 0;
+  }
+
   subscription(subscriptionId: string): SubscriptionRecord | null {
     const held = this.unit?.subscriptions.get(subscriptionId);
     if (held !== undefined) return held.current;
@@ -839,9 +887,12 @@ export class TenantRecords {
   insertTurn(turn: NewTurnRecord): TurnRecord {
     return this.transaction(() => {
       const { newestTurnId, openTurnIds } = this.presentSession(turn.sessionId).details;
+      const previous = newestTurnId === undefined ? null : this.presentTurn(newestTurnId);
+      const handsOver = previous !== null && (previous.isOpen === 1 || previous.details.handovers.length > 0);
+      const previousHandoverTurnId = handsOver ? newestTurnId : previous?.details.previousHandoverTurnId;
       const current: TurnRecord = {
         ...turn,
-        details: { ...turn.details, previousTurnId: newestTurnId },
+        details: { ...turn.details, previousTurnId: newestTurnId, previousHandoverTurnId },
         isOpen: 1,
         state: "Offered",
         phase: "Waiting",

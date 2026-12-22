@@ -118,7 +118,7 @@ test("a start writes one row per name and tag, a warm turn writes 9 rows, and a 
   ]);
   await channel.send({ type: "TurnClaim", turnId: first.turnId, boxId: first.boxId });
   await channel.next("TurnClaimed");
-  await finishTurn(first);
+  await finishTurn(first, channel);
   await rowsOf(sessionId);
 
   must(
@@ -138,8 +138,8 @@ test("a start writes one row per name and tag, a warm turn writes 9 rows, and a 
   await channel.next("TurnClaimed");
   assert.deepEqual(await rowsOf(sessionId), []);
 
-  await completeTurn(offer);
-  await storeSnapshot();
+  await completeTurn(offer, channel);
+  await storeSnapshot(channel);
   const harnessDone = ["turn_records"];
   const ended = ["session_records", "turn_records", "event_pages"];
   assert.deepEqual(await rowsOf(sessionId), [...harnessDone, ...ended]);
@@ -148,7 +148,7 @@ test("a start writes one row per name and tag, a warm turn writes 9 rows, and a 
     await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt: "Third" } }),
     "POST /v1/sessions/{sessionId}/turns",
   );
-  const failing = await claimTurn();
+  const failing = await claimTurn(channel);
   await rowsOf(sessionId);
   await channel.send({
     type: "TurnFailed",
@@ -158,7 +158,16 @@ test("a start writes one row per name and tag, a warm turn writes 9 rows, and a 
     failedAt: new Date().toISOString(),
   });
   assert.deepEqual(await rowsOf(sessionId), ended);
-  await storeSnapshot();
+  await storeSnapshot(channel);
+
+  const handovers = must(
+    await run.api.GET("/v1/sessions/{sessionId}/credential-handovers", session),
+    "GET /v1/sessions/{sessionId}/credential-handovers",
+  );
+  assert.deepEqual(
+    handovers.items.map(({ turnId }) => turnId),
+    [failing.turnId, offer.turnId, first.turnId],
+  );
 
   done(await run.api.POST("/v1/sessions/{sessionId}/archive", session), "POST /v1/sessions/{sessionId}/archive");
   await channel.next("BoxDiscard");

@@ -361,6 +361,7 @@ test("the copy carries every value of the tables it replaces and leaves them as 
     assert.notEqual(before.get(table)?.length, 0, `${table} holds rows`);
     assert.deepEqual(read(db, now), read(db, was), table);
   }
+  assert.deepEqual(read(db, "SELECT trigger_id, name FROM trigger_names"), ['["tenant","nightly"]']);
   assert.deepEqual(
     read(db, "SELECT trigger_id, delivery_id FROM trigger_firings WHERE trigger_id = 'hook'"),
     read(db, "SELECT trigger_id, delivery_id FROM queued_start_deliveries"),
@@ -389,6 +390,13 @@ test("the copy gives a session its turns in order, the open ones, and its newest
   assert.deepEqual(read(db, `SELECT turn_id, ${previous} FROM turn_records r WHERE ${previous} IS NOT NULL`), [
     '["i2","i1"]',
     '["i3","i2"]',
+    '["r2","r3"]',
+    '["r3","r1"]',
+  ]);
+  const handedOver = at("previousHandoverTurnId");
+  assert.deepEqual(read(db, `SELECT turn_id, ${handedOver} FROM turn_records r WHERE ${handedOver} IS NOT NULL`), [
+    '["i2","i1"]',
+    '["i3","i1"]',
     '["r2","r3"]',
     '["r3","r1"]',
   ]);

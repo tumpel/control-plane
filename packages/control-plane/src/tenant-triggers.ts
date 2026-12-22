@@ -10,7 +10,7 @@ import {
   TriggerSummarySchema,
   type UpdateTriggerResultSchema,
 } from "@tumpel/schemas";
-import { and, count, eq, lte, type SQL, sql } from "drizzle-orm";
+import { and, count, eq, lte, ne, type SQL, sql } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/sqlite-core";
 import type { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
@@ -83,15 +83,13 @@ type ScheduleLastRun = z.infer<typeof ScheduleLastRunSchema>;
 
 type ScheduleFailure = NonNullable<WakeSchedule["details"]["failure"]>;
 
-const triggerName = sql<string>`coalesce(${tenantSchema.triggerReusedNames.name}, ${tenantSchema.triggers.name})`;
-
 const selectTriggerRows = (db: DurableDb<typeof tenantSchema>, triggerId: string | undefined) => {
   const {
     triggerAtSchedules,
     triggerConnectorEvents,
     triggerCronSchedules,
     triggerGithubEvents,
-    triggerReusedNames,
+    triggerNames,
     triggerScheduleDues,
     triggerScheduleLastRuns,
     triggerSchedulePauses,
@@ -101,7 +99,7 @@ const selectTriggerRows = (db: DurableDb<typeof tenantSchema>, triggerId: string
   return db
     .select({
       triggerId: triggers.triggerId,
-      name: triggerName,
+      name: triggerNames.name,
       source: triggers.source,
       event: triggerGithubEvents.event,
       connectorId: triggerConnectorEvents.connectorId,
@@ -123,7 +121,7 @@ const selectTriggerRows = (db: DurableDb<typeof tenantSchema>, triggerId: string
       updatedAt: triggers.updatedAt,
     })
     .from(triggers)
-    .leftJoin(triggerReusedNames, eq(triggerReusedNames.triggerId, triggers.triggerId))
+    .innerJoin(triggerNames, eq(triggerNames.triggerId, triggers.triggerId))
     .leftJoin(triggerGithubEvents, eq(triggerGithubEvents.triggerId, triggers.triggerId))
     .leftJoin(triggerConnectorEvents, eq(triggerConnectorEvents.triggerId, triggers.triggerId))
     .leftJoin(triggerCronSchedules, eq(triggerCronSchedules.triggerId, triggers.triggerId))
@@ -132,12 +130,7 @@ const selectTriggerRows = (db: DurableDb<typeof tenantSchema>, triggerId: string
     .leftJoin(triggerScheduleDues, eq(triggerScheduleDues.triggerId, triggers.triggerId))
     .leftJoin(triggerSchedulePauses, eq(triggerSchedulePauses.triggerId, triggers.triggerId))
     .leftJoin(triggerScheduleLastRuns, eq(triggerScheduleLastRuns.triggerId, triggers.triggerId))
-    .where(
-      and(
-        startsSession(db, triggers.triggerId),
-        triggerId === undefined ? undefined : eq(triggers.triggerId, triggerId),
-      ),
-    )
+    .where(triggerId === undefined ? undefined : eq(triggers.triggerId, triggerId))
     .orderBy(triggers.createdAt, triggers.triggerId)
     .all();
 };
@@ -245,7 +238,7 @@ const toTrigger = (tenantId: string, row: TriggerRow, conditionRows: readonly Co
 const {
   personas,
   triggerConditions,
-  triggerReusedNames,
+  triggerNames,
   triggerScheduleDues,
   triggerScheduleFailures,
   triggerScheduleLastRuns,
@@ -348,7 +341,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     const starting = db
       .select({
         triggerId: triggers.triggerId,
-        name: triggerName.as("name"),
+        name: sql<string>`${triggerNames.name}`.as("name"),
         prompt: sql<string>`${triggers.prompt}`.as("prompt"),
         personaId: sql<string>`${triggers.personaId}`.as("persona_id"),
         sessionId: sql<string | null>`NULL`.as("session_id"),
@@ -356,8 +349,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
         updatedAt: triggers.updatedAt,
       })
       .from(triggers)
-      .leftJoin(triggerReusedNames, eq(triggerReusedNames.triggerId, triggers.triggerId))
-      .where(startsSession(db, triggers.triggerId));
+      .innerJoin(triggerNames, eq(triggerNames.triggerId, triggers.triggerId));
     const waking = db
       .select({
         triggerId: wakeTriggers.triggerId,
@@ -886,20 +878,18 @@ export abstract class TenantTriggers extends TenantWebhooks {
     return this.db().select().from(listed).where(eq(listed.name, name)).get() !== undefined;
   }
 
-  private copiedWakeHolds(name: string): boolean {
-    const db = this.db();
-    const held = and(eq(triggers.name, name), sql`NOT (${startsSession(db, triggers.triggerId)})`);
-    return db.select().from(triggers).where(held).get() !== undefined;
+  private nameForLastRelease(triggerId: string, name: string): string {
+    const holder = and(eq(triggers.name, name), ne(triggers.triggerId, triggerId));
+    return this.db().select().from(triggers).where(holder).get() === undefined ? name : newId();
   }
 
   private insertTrigger(triggerId: string, trigger: TriggerCreate, principalId: string, now: number): void {
     const { source } = trigger;
-    const reused = this.copiedWakeHolds(trigger.name);
     this.db()
       .insert(triggers)
       .values({
         triggerId,
-        name: reused ? triggerId : trigger.name,
+        name: this.nameForLastRelease(triggerId, trigger.name),
         source: source.kind,
         personaId: trigger.personaId,
         model: trigger.model ?? UNNAMED_MODEL,
@@ -910,7 +900,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
         updatedAt: now,
       })
       .run();
-    if (reused) this.db().insert(triggerReusedNames).values({ triggerId, name: trigger.name }).run();
+    this.db().insert(triggerNames).values({ triggerId, name: trigger.name }).run();
     if (source.kind === "Schedule") {
       this.writeScheduleRows(triggerId, source, now);
       return;
@@ -929,12 +919,10 @@ export abstract class TenantTriggers extends TenantWebhooks {
   ): void {
     const { source } = trigger;
     const db = this.db();
-    const reused = this.copiedWakeHolds(trigger.name);
-    db.delete(triggerReusedNames).where(eq(triggerReusedNames.triggerId, triggerId)).run();
-    if (reused) db.insert(triggerReusedNames).values({ triggerId, name: trigger.name }).run();
+    db.update(triggerNames).set({ name: trigger.name }).where(eq(triggerNames.triggerId, triggerId)).run();
     db.update(triggers)
       .set({
-        name: reused ? triggerId : trigger.name,
+        name: this.nameForLastRelease(triggerId, trigger.name),
         source: source.kind,
         personaId: trigger.personaId,
         model: trigger.model ?? UNNAMED_MODEL,
