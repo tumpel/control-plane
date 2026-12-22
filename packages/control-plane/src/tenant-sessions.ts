@@ -3381,7 +3381,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     hostId: string,
     report: HostReport,
     reportedHealth: HostReportedHealth,
-    held: { heldTurnIds: string[]; heldSessionIds: string[]; heldClaudeSetupIds: string[] },
+    held: {
+      reportedHealthDetail?: string;
+      heldTurnIds: string[];
+      heldSessionIds: string[];
+      heldClaudeSetupIds: string[];
+    },
   ): Promise<void> {
     const { heldTurnIds, heldSessionIds } = held;
     const { hostReports } = tenantSchema;
@@ -3424,6 +3429,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const diskWritten =
         before?.channel_protocol === report.channelProtocol ? this.reportDiskFree(hostId, report.diskFree) : 0;
       if (before !== undefined && (updated !== undefined || diskWritten > 0)) this.headroomChanged(hostId, before);
+      if (before !== undefined) this.reportHealthDetail(hostId, held.reportedHealthDetail);
       if (before !== undefined) this.recordHeldBoxes(hostId, [...heldSessionIds, ...held.heldClaudeSetupIds]);
       const judged = this.judgeHeldTurns(hostId, [...heldTurnIds, ...this.dispatchingOffers], heldSessionIds);
       const boxless = this.welcomeBeat(hostId)
@@ -3441,6 +3447,23 @@ export abstract class TenantSessions extends DurableObject<Env> {
     await this.reconcileHeldSessions(tenantId, hostId, heldSessionIds, report.now);
     await this.relievePressure(tenantId, hostId, report.now);
     await this.offerHeld(tenantId, null);
+  }
+
+  private reportHealthDetail(hostId: string, detail: string | undefined): void {
+    const { hostHealthDetails } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    if (detail === undefined) {
+      db.delete(hostHealthDetails).where(eq(hostHealthDetails.hostId, hostId)).run();
+      return;
+    }
+    db.insert(hostHealthDetails)
+      .values({ hostId, detail })
+      .onConflictDoUpdate({
+        target: hostHealthDetails.hostId,
+        set: { detail },
+        setWhere: ne(hostHealthDetails.detail, detail),
+      })
+      .run();
   }
 
   private recordHeldBoxes(hostId: string, holderIds: string[]): void {
@@ -4152,6 +4175,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       memoryHeldMib: Math.max(row.memoryHeldMib - row.unreportedMemoryMib, row.boxesMemoryMib),
       diskFree: storedDiskFree(row),
       reportedHealth: row.reportedHealth,
+      ...(row.reportedHealthDetail === null ? {} : { reportedHealthDetail: row.reportedHealthDetail }),
       channelProtocol: row.channelProtocol,
       createdAt: row.createdAt,
       present: row.present === 1,
@@ -4160,7 +4184,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private hostUsageRows(sessionId: string | null, hostIds: readonly string[] | null, listing: HostUsageListing | null) {
-    const { claudeSetups, claudeSetupWaits, hostDiskFree, hostHeldBoxes, hostReports, suspendedDisks } = tenantSchema;
+    const {
+      claudeSetups,
+      claudeSetupWaits,
+      hostDiskFree,
+      hostHealthDetails,
+      hostHeldBoxes,
+      hostReports,
+      suspendedDisks,
+    } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const liveSetup = inArray(claudeSetups.state, ["Starting", "AwaitingCode", "Minting"]);
     const boxes = db
@@ -4300,6 +4332,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .select({
         ...getTableColumns(hostReports),
         reportedHealth: query<HostReportedHealth>`${hostReports.reportedHealth}`,
+        reportedHealthDetail: hostHealthDetails.detail,
         disk_available_mib: hostDiskFree.diskAvailableMib,
         disk_floor_mib: hostDiskFree.diskFloorMib,
         boxesRunning: query<number>`coalesce(${totals.boxesRunning}, 0)`,
@@ -4314,6 +4347,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .from(hostReports)
       .leftJoin(totals, eq(totals.hostId, hostReports.hostId))
       .leftJoin(retained, eq(retained.hostId, hostReports.hostId))
+      .leftJoin(hostHealthDetails, eq(hostHealthDetails.hostId, hostReports.hostId))
       .leftJoin(hostDiskFree, eq(hostDiskFree.hostId, hostReports.hostId))
       .where(and(hostIds === null ? undefined : inJsonList(hostReports.hostId, hostIds), listing?.where))
       .orderBy(...(listing?.orderBy ?? [asc(hostReports.createdAt), asc(hostReports.hostId)]))

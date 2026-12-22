@@ -21,12 +21,14 @@ const DISK = { diskAvailableMib: 200_000, diskFloorMib: 16_384 };
 
 export type Held = { sessionIds: string[]; turnIds: string[]; claudeSetupIds?: string[] };
 
+export type Health = Pick<Extract<HostEnvelope, { type: "Heartbeat" }>, "health" | "healthDetail">;
+
 export type Channel = {
   welcome: Promise<Extract<ControlEnvelope, { type: "Welcome" }>>;
   closed: Promise<{ code: number; reason: string }>;
   next<T extends ControlMessage["type"]>(type: T): Promise<Extract<ControlMessage, { type: T }>>;
   send(message: HostMessage): Promise<void>;
-  beat(held: Held, memoryAvailableMib?: number): Promise<void>;
+  beat(held: Held, memoryAvailableMib?: number, health?: Health): Promise<void>;
   received(): number;
   close(): void;
 };
@@ -112,7 +114,11 @@ export const dial = ({ origin, hostId, key, guestProtocol, received = 0 }: Diall
       write({ type: "Frame", seq: sent, ack: cursor, message });
       return frame.promise;
     },
-    beat: ({ sessionIds, turnIds, claudeSetupIds = [] }, memoryAvailableMib = USAGE.memoryAvailableMib) => {
+    beat: (
+      { sessionIds, turnIds, claudeSetupIds = [] },
+      memoryAvailableMib = USAGE.memoryAvailableMib,
+      health = {},
+    ) => {
       const answered = Promise.withResolvers<void>();
       beats.push(answered);
       write({
@@ -124,6 +130,7 @@ export const dial = ({ origin, hostId, key, guestProtocol, received = 0 }: Diall
         heldClaudeSetupIds: claudeSetupIds,
         ack: cursor,
         telemetry: { instruments: [], samples: [], turns: [] },
+        ...health,
         ...DISK,
       });
       return answered.promise;

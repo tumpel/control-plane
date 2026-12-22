@@ -292,7 +292,11 @@ const assess = (
   const placed = placeOn(usage, host, box, []);
   if ("reason" in placed && placed.reason === "NotOnline") return { kind: "Unplaceable", host, reason: "NotOnline" };
   if ("reason" in placed && placed.reason === "NotHealthy")
-    return { kind: "Unplaceable", host: { ...host, reportedHealth: usage.reportedHealth }, reason: "NotHealthy" };
+    return {
+      kind: "Unplaceable",
+      host: { ...host, reportedHealth: usage.reportedHealth, reportedHealthDetail: usage.reportedHealthDetail },
+      reason: "NotHealthy",
+    };
   if (!image.architectures.includes(host.architecture)) return { kind: "Unplaceable", host, reason: "NoImage", image };
   if ("reason" in placed && (placed.reason === "UnderPressure" || placed.reason === "Full"))
     return { kind: "Unplaceable", host, reason: placed.reason, usage };

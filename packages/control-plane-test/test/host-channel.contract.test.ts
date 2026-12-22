@@ -31,3 +31,26 @@ test("a host whose Hello verifies comes online, and revoking it closes its chann
   const revoked = must(await run.api.GET("/v1/hosts/{hostId}", path), "GET /v1/hosts/{hostId}");
   assert.equal(revoked.state, "Revoked");
 });
+
+test("a host read names why the host is not healthy until a heartbeat without the reason", async () => {
+  const host = await enrolTestHost(run, "Paused");
+  const channel = host.dial();
+  await channel.welcome;
+  const read = async () => {
+    const path = { params: { path: { hostId: host.hostId } } };
+    const { reportedHealth, reportedHealthDetail } = must(
+      await run.api.GET("/v1/hosts/{hostId}", path),
+      "GET /v1/hosts/{hostId}",
+    );
+    return { reportedHealth, reportedHealthDetail };
+  };
+  const held = { sessionIds: [], turnIds: [] };
+  const healthDetail = "cannot open /dev/kvm; run tumpel-supervisor install on the host";
+
+  await channel.beat(held, undefined, { health: "Deteriorated", healthDetail });
+  assert.deepEqual(await read(), { reportedHealth: "Deteriorated", reportedHealthDetail: healthDetail });
+
+  await channel.beat(held, undefined, { health: "Healthy" });
+  assert.deepEqual(await read(), { reportedHealth: "Healthy", reportedHealthDetail: undefined });
+  channel.close();
+});
