@@ -3769,17 +3769,17 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return durableDb(this.ctx.storage, tenantSchema)
       .select({ failureId: stopFailures.stopFailureId })
       .from(stopFailures)
-      .where(this.unresolved(stopFailures.sessionId, stopFailures.createdAt, gte));
+      .where(this.unresolved(stopFailures.sessionId, stopFailures.createdAt));
   }
 
   private unresolvedSnapshotFailure() {
     return durableDb(this.ctx.storage, tenantSchema)
       .select({ failureId: snapshotFailures.snapshotId })
       .from(snapshotFailures)
-      .where(this.unresolved(snapshotFailures.sessionId, snapshotFailures.createdAt, gt));
+      .where(this.unresolved(snapshotFailures.sessionId, snapshotFailures.createdAt));
   }
 
-  private unresolved(failedSessionId: Column, failedAt: Column, since: typeof gt): SQL | undefined {
+  private unresolved(failedSessionId: Column, failedAt: Column): SQL | undefined {
     const { sessions, turns } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const latestEnd = db
@@ -3788,7 +3788,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .where(eq(turns.sessionId, sessions.sessionId));
     return and(
       eq(failedSessionId, sessions.sessionId),
-      since(failedAt, query`coalesce((${latestEnd}), 0)`),
+      gte(failedAt, query`coalesce((${latestEnd}), 0)`),
       notExists(
         db
           .select({ snapshotId: snapshotTable.snapshotId })

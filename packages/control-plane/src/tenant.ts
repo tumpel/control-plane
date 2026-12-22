@@ -184,6 +184,7 @@ type SealedMember = { member: MemberUpdate; sealed: string; kept?: { updatedAt: 
 
 const DEFAULT_PERSONA = { name: "Default", harness: "ClaudeCode" } as const;
 const DEFAULT_SECRET_SET = "Default";
+const ALARM_RETRY_MS = 30_000;
 const DUE_SEND_RETRIES = 10;
 const DUE_SEND_RETRY_BASE_MS = 30_000;
 
@@ -191,7 +192,7 @@ type DueSend = {
   attempts: number;
   take: () => boolean;
   retry: (at: string) => void;
-  sendFailed: (error: unknown) => Promise<void>;
+  sendFailed?: (error: unknown) => void;
 };
 
 type PersonaRow = typeof tenantSchema.personas.$inferSelect & { maxIdleSeconds: number | null };
@@ -281,8 +282,15 @@ export class Tenant extends TenantArbiters {
   async alarm(): Promise<void> {
     await this.opened;
     if (this.recoveryHeld) return;
-    const tenantId = this.tenantName();
-    const now = Date.now();
+    try {
+      await this.takeDue(this.tenantName(), Date.now());
+    } catch (error) {
+      await this.ctx.storage.setAlarm(Date.now() + ALARM_RETRY_MS);
+      throw error;
+    }
+  }
+
+  private async takeDue(tenantId: string, now: number): Promise<void> {
     await this.takeDueSteps(tenantId, now);
     await this.revokeDue(tenantId, now);
     await this.resendDue(tenantId, now);
@@ -319,7 +327,7 @@ export class Tenant extends TenantArbiters {
       await this.armAlarm(resend.turnId);
       hosts ??= this.hostRecords(tenantId);
       await hosts.then(
-        (records) => this.resend(tenantId, resend, records, now, async (error) => this.resendFailed(resend, error)),
+        (records) => this.resend(tenantId, resend, records, now, (error) => this.resendFailed(resend, error)),
         (error: unknown) => {
           this.resendFailed(resend, error);
           throw error;
@@ -343,7 +351,7 @@ export class Tenant extends TenantArbiters {
     { turnId, sessionId, prompt, goal, caller: storedCaller, principalId, attempts }: DueResend,
     hosts: TenantInput<"sendTurn">["hosts"],
     now: number,
-    sendFailed: DueSend["sendFailed"],
+    sendFailed: (error: unknown) => void,
   ): Promise<void> {
     const storage = this.ctx.storage;
     const caller = this.resendCaller(turnId, sessionId, principalId, storedCaller);
@@ -364,15 +372,10 @@ export class Tenant extends TenantArbiters {
     for (const wake of due) {
       const caller = { kind: "Person" as const, principalId: wake.principalId };
       const send = { prompt: wakePrompt(wake) };
-      const take = () => takeWake(storage, wake);
       await this.sendDue(tenantId, wake.sessionId, send, caller, hosts, now, {
         attempts: wake.attempts,
-        take,
+        take: () => takeWake(storage, wake),
         retry: (at) => retryWake(storage, wake, at),
-        sendFailed: async (error) => {
-          const refusal = startRefusal("ImageNotReleased", `the wake-up failed: ${errorOf(error).message}`);
-          await this.recordSendRefusal({ tenantId, caller, sessionId: wake.sessionId, now, refusal }, take);
-        },
       });
     }
   }
@@ -387,8 +390,9 @@ export class Tenant extends TenantArbiters {
     due: DueSend,
   ): Promise<void> {
     const record = this.sendRefused(caller, hosts, now, due.take);
+    const sendFailed = due.sendFailed;
     let recording = false;
-    const sent = await this.sendTurn(
+    const attempting = this.sendTurn(
       tenantId,
       sessionId,
       send,
@@ -400,10 +404,14 @@ export class Tenant extends TenantArbiters {
         recording = true;
         record(launch, session, refusal);
       },
-    ).catch(async (error: unknown) => {
-      if (!recording) await due.sendFailed(error);
-      throw error;
-    });
+    );
+    const sent =
+      sendFailed === undefined
+        ? await attempting
+        : await attempting.catch((error: unknown) => {
+            if (!recording) sendFailed(error);
+            throw error;
+          });
     if (sent.kind === "Sent" || sent.kind === "Stranded" || sent.kind === "Unplaced") return;
     const temporary = sent.kind === "Draining" || sent.kind === "ConnectorDisconnected";
     if (temporary && due.attempts < DUE_SEND_RETRIES) {
