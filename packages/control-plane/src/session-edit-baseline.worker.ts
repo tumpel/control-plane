@@ -105,7 +105,11 @@ export class SessionEditBaseline extends Tenant {
 
   snapshotCount(sessionId: string): number {
     const { snapshots } = tenantSchema;
-    return durableDb(this.ctx.storage, tenantSchema).$count(snapshots, eq(snapshots.sessionId, sessionId));
+    return durableDb(this.ctx.storage, tenantSchema)
+      .select({ snapshotId: snapshots.snapshotId })
+      .from(snapshots)
+      .where(eq(snapshots.sessionId, sessionId))
+      .all().length;
   }
 
   override async fetch(): Promise<Response> {
@@ -123,7 +127,7 @@ export class SessionEditBaseline extends Tenant {
   }
 }
 
-type ScenarioEnv = Omit<Env, "TENANT"> & { TENANT: DurableObjectNamespace<SessionEditBaseline> };
+type ScenarioEnv = Env & { TENANT: DurableObjectNamespace<SessionEditBaseline> };
 
 const measureBulkEdits = async (env: ScenarioEnv, tenantId: string): Promise<Response> => {
   const statements = [initialMigration, tierMigration, limitsMigration]
@@ -135,7 +139,8 @@ const measureBulkEdits = async (env: ScenarioEnv, tenantId: string): Promise<Res
         .filter(Boolean),
     );
   await env.DB.batch(statements.map((statement) => env.DB.prepare(statement)));
-  const tenant = env.TENANT.getByName(tenantId);
+  const baseline: DurableObjectNamespace<SessionEditBaseline> = env.TENANT;
+  const tenant = baseline.getByName(tenantId);
   const first = await tenant.seed(true);
   const second = await tenant.seed();
   const missing = newId();
