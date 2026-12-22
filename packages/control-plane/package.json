@@ -24,7 +24,7 @@
   "dependencies": {
     "@block65/webcrypto-web-push": "^2.0.0",
     "@tumpel/pages": "https://github.com/tumpel/dashboard/releases/download/v0.41.0/pages-0.41.0.tgz",
-    "@tumpel/schemas": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.70/tumpel-schemas-2.0.0-rc.70.tgz",
+    "@tumpel/schemas": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.76/tumpel-schemas-2.0.0-rc.76.tgz",
     "cron-parser": "^5.10.7",
     "drizzle-orm": "^0.45.4",
     "smol-toml": "^1.9.1",

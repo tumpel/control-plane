@@ -192,7 +192,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     });
   }
 
-  private configurationSecretSetRefusal(secretSetIds: readonly string[]): SecretSetRefusal | null {
+  private configurationSecretSetRefusal(secretSetIds: readonly string[], attached = 0): SecretSetRefusal | null {
     const known = new Set(
       this.prebuildDb()
         .select({ secretSetId: secretSets.secretSetId })
@@ -204,7 +204,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     const missing = secretSetIds.filter((secretSetId) => !known.has(secretSetId));
     if (missing.length > 0) return { kind: "SecretSetNotFound", secretSetIds: missing };
     const { maxSecretSets } = this.prebuildSettingsOf();
-    if (secretSetIds.length > maxSecretSets) return { kind: "SecretSetLimit", maxSecretSets };
+    if (attached + secretSetIds.length > maxSecretSets) return { kind: "SecretSetLimit", maxSecretSets };
     return null;
   }
 
@@ -329,6 +329,58 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
         .run();
       return this.writtenConfiguration(prebuildConfigurationId);
     });
+  }
+
+  protected attachPrebuildConfigurationSecretSet({
+    prebuildConfigurationId,
+    secretSetId,
+    now,
+  }: TenantInput<"attachPrebuildConfigurationSecretSet">): TenantResult<"attachPrebuildConfigurationSecretSet">["attached"] {
+    return this.records.transaction(() => {
+      if (this.configRow(prebuildConfigurationId) === null) return { kind: "NotFound" as const };
+      const db = this.prebuildDb();
+      const attached = db
+        .select({ secretSetId: configSets.secretSetId, position: configSets.position })
+        .from(configSets)
+        .where(eq(configSets.prebuildConfigurationId, prebuildConfigurationId))
+        .orderBy(asc(configSets.position))
+        .all();
+      if (!attached.some((set) => set.secretSetId === secretSetId)) {
+        const refused = this.configurationSecretSetRefusal([secretSetId], attached.length);
+        if (refused !== null) return refused;
+        const position = (attached.at(-1)?.position ?? -1) + 1;
+        db.insert(configSets).values({ prebuildConfigurationId, secretSetId, position }).run();
+        this.touchConfiguration(prebuildConfigurationId, now);
+      }
+      return this.writtenConfiguration(prebuildConfigurationId);
+    });
+  }
+
+  protected detachPrebuildConfigurationSecretSet({
+    prebuildConfigurationId,
+    secretSetId,
+    now,
+  }: TenantInput<"detachPrebuildConfigurationSecretSet">): TenantResult<"detachPrebuildConfigurationSecretSet">["detached"] {
+    return this.records.transaction(() => {
+      if (this.configRow(prebuildConfigurationId) === null) return { kind: "NotFound" as const };
+      const detached = this.prebuildDb()
+        .delete(configSets)
+        .where(
+          and(eq(configSets.prebuildConfigurationId, prebuildConfigurationId), eq(configSets.secretSetId, secretSetId)),
+        )
+        .returning({ secretSetId: configSets.secretSetId })
+        .all();
+      if (detached.length > 0) this.touchConfiguration(prebuildConfigurationId, now);
+      return this.writtenConfiguration(prebuildConfigurationId);
+    });
+  }
+
+  private touchConfiguration(prebuildConfigurationId: string, now: number): void {
+    this.prebuildDb()
+      .update(configs)
+      .set({ updatedAt: now })
+      .where(eq(configs.prebuildConfigurationId, prebuildConfigurationId))
+      .run();
   }
 
   private setConfigState(

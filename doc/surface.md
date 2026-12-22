@@ -4,7 +4,7 @@ Tenant operations have an MCP tool and a CLI command backed by the same REST han
 
 Naming: an operation `Group_op` is the tool `tumpel_<noun>_<verb>` and the command
 `tumpel <noun> <verb>`, where the verb is `op` in kebab-case and the noun comes from the group:
-Identity `(none)`, Devices `devices`, Members `member`, Invitations `invitation`, EnrolmentTokens `host`, Hosts `host`, HarnessCatalog `harness`, Releases `release`, Personas `persona`, Crews `crew`, SecretSets `secret-set`, GitHubConnections `github`, Sessions `session`, Turns `turn`, Transcripts `transcript`, Snapshots `snapshot`, Prebuilds `prebuild`, PrebuildTemplates `prebuild-template`, PrebuildConfigurations `prebuild-configuration`, PrebuildSettingsOperations `prebuild-settings`, Connections `connection`, GitHubActionsConnections `github-actions`, CircleCIConnections `circleci`, CircleCIProjects `circleci project`, NamespaceConnections `namespace`, TenantConfigs `config`, OAuthGrants `oauth-grant`, ClaudeSetups `claude-setup`, OpenRouterConnections `openrouter`, MistralConnections `mistral`, Connectors `connector`, Events `events`, StaticConnectors `connector`, OAuthConnectors `connector`, Subscriptions `subscription`, Triggers `trigger`, Arbiters `arbiter`, Rulings `ruling`.
+Identity `(none)`, Devices `devices`, Members `member`, Invitations `invitation`, EnrolmentTokens `host`, Hosts `host`, HarnessCatalog `harness`, Releases `release`, Personas `persona`, Crews `crew`, SecretSets `secret-set`, GitHubConnections `github`, Sessions `session`, Turns `turn`, Transcripts `transcript`, Snapshots `snapshot`, Prebuilds `prebuild`, PrebuildTemplates `prebuild-template`, PrebuildConfigurations `prebuild-configuration`, PrebuildConfigurationSecretSets `prebuild-secret-set`, PrebuildSettingsOperations `prebuild-settings`, Connections `connection`, GitHubActionsConnections `github-actions`, CircleCIConnections `circleci`, CircleCIProjects `circleci project`, NamespaceConnections `namespace`, TenantConfigs `config`, OAuthGrants `oauth-grant`, ClaudeSetups `claude-setup`, OpenRouterConnections `openrouter`, MistralConnections `mistral`, Connectors `connector`, Events `events`, StaticConnectors `connector`, OAuthConnectors `connector`, Subscriptions `subscription`, Triggers `trigger`, Arbiters `arbiter`, Rulings `ruling`.
 `EnrolmentTokens_mint`, `_list` and `_revoke` take the verbs `mint-token`, `list-tokens` and `revoke-token`,
 `Turns_getFailure` and `Prebuilds_getFailure` the verb `failure`, `PrebuildSettingsOperations_update` the verb `set`,
 `StaticConnectors_create` and `OAuthConnectors_create`
@@ -103,6 +103,8 @@ nothing: the server cannot read your environment, so they return the config entr
 | `PrebuildConfigurations_list`            | `tumpel_prebuild_configuration_list`         | `(none)`                                     |
 | `PrebuildConfigurations_setStatus`       | `tumpel_prebuild_configuration_set_status`   | `(none)`                                     |
 | `PrebuildConfigurations_update`          | `tumpel_prebuild_configuration_update`       | `(none)`                                     |
+| `PrebuildConfigurationSecretSets_attach` | `tumpel_prebuild_secret_set_attach`          | `(none)`                                     |
+| `PrebuildConfigurationSecretSets_detach` | `tumpel_prebuild_secret_set_detach`          | `(none)`                                     |
 | `Prebuilds_get`                          | `tumpel_prebuild_get`                        | `tumpel prebuild get`                        |
 | `Prebuilds_getFailure`                   | `tumpel_prebuild_failure`                    | `tumpel prebuild failure`                    |
 | `Prebuilds_list`                         | `tumpel_prebuild_list`                       | `tumpel prebuild list`                       |
@@ -205,6 +207,8 @@ MCP only: tenant operations with an MCP tool and no CLI command:
 - `PrebuildConfigurations_update`: the pinned CLI has no tumpel prebuild-configuration update yet; it leaves this list when the CLI ships the command.
 - `PrebuildConfigurations_setStatus`: the pinned CLI has no tumpel prebuild-configuration set-status yet; it leaves this list when the CLI ships the command.
 - `PrebuildConfigurations_delete`: the pinned CLI has no tumpel prebuild-configuration delete yet; it leaves this list when the CLI ships the command.
+- `PrebuildConfigurationSecretSets_attach`: the pinned CLI has no tumpel prebuild-secret-set attach yet; it leaves this list when the CLI ships the command.
+- `PrebuildConfigurationSecretSets_detach`: the pinned CLI has no tumpel prebuild-secret-set detach yet; it leaves this list when the CLI ships the command.
 - `PrebuildSettingsOperations_get`: the pinned CLI has no tumpel prebuild-settings get yet; it leaves this list when the CLI ships the command.
 - `PrebuildSettingsOperations_update`: the pinned CLI has no tumpel prebuild-settings set yet; it leaves this list when the CLI ships the command.
 - `MistralConnections_getSignIn`: the pinned CLI has no tumpel mistral get-sign-in yet; it leaves this list when the CLI ships the command.

@@ -9,6 +9,8 @@ import {
   ArchiveBulkSessionsResultSchema,
   ArchiveSessionInputSchema,
   ArchiveSessionResultSchema,
+  AttachPrebuildConfigurationSecretSetInputSchema,
+  AttachPrebuildConfigurationSecretSetResultSchema,
   BaseImageReleasedInputSchema,
   BaseImageReleasedResultSchema,
   CancelTurnInputSchema,
@@ -62,6 +64,8 @@ import {
   DeleteTriggerResultSchema,
   DeleteWebhookEndpointInputSchema,
   DeleteWebhookEndpointResultSchema,
+  DetachPrebuildConfigurationSecretSetInputSchema,
+  DetachPrebuildConfigurationSecretSetResultSchema,
   DispatchGrantSchema,
   FollowEventsInputSchema,
   FollowEventsResultSchema,
@@ -630,6 +634,14 @@ export const TENANT_OPERATIONS = {
   updatePrebuildConfiguration: {
     input: UpdatePrebuildConfigurationInputSchema,
     result: UpdatePrebuildConfigurationResultSchema,
+  },
+  attachPrebuildConfigurationSecretSet: {
+    input: AttachPrebuildConfigurationSecretSetInputSchema,
+    result: AttachPrebuildConfigurationSecretSetResultSchema,
+  },
+  detachPrebuildConfigurationSecretSet: {
+    input: DetachPrebuildConfigurationSecretSetInputSchema,
+    result: DetachPrebuildConfigurationSecretSetResultSchema,
   },
   setPrebuildConfigurationStatus: {
     input: SetPrebuildConfigurationStatusInputSchema,

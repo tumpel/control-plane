@@ -704,6 +704,20 @@ export const TOOLS: ToolDefinition[] = [
     "Change a prebuild configuration's branch, secret sets, automaticBuilds or rebuildOnBaseImageChange, Owner only. A field left out keeps its value. Refused BranchNotFound, NotFound for an unknown secret set and InvalidRequest above the tenant's maxSecretSets.",
   ),
   rest(
+    "tumpel_prebuild_secret_set_attach",
+    "PUT",
+    "/v1/prebuild-configurations/{prebuildConfigurationId}/secret-sets/{secretSetId}",
+    PrebuildConfigurationPathSchema.extend(SecretSetPathSchema.shape),
+    "Attach one secret set to a prebuild configuration and keep every other set, Owner only. An attached set changes nothing. Refused NotFound for an unknown configuration or secret set and InvalidRequest above the tenant's maxSecretSets.",
+  ),
+  rest(
+    "tumpel_prebuild_secret_set_detach",
+    "DELETE",
+    "/v1/prebuild-configurations/{prebuildConfigurationId}/secret-sets/{secretSetId}",
+    PrebuildConfigurationPathSchema.extend(SecretSetPathSchema.shape),
+    "Detach one secret set from a prebuild configuration and keep every other set, Owner only. A set that is not attached changes nothing. Refused NotFound for an unknown configuration.",
+  ),
+  rest(
     "tumpel_prebuild_configuration_set_status",
     "PUT",
     "/v1/prebuild-configurations/{prebuildConfigurationId}/status",
