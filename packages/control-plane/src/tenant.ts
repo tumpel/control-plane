@@ -1977,9 +1977,10 @@ export class Tenant extends TenantArbiters {
       })
       .from(queuedStarts)
       .all();
-    return [...this.records.openSessions().filter(({ state }) => !["Failed", "Archived"].includes(state)), ...queued].map(
-      ({ sessionId, personaId }) => ({ sessionId, personaId }),
-    );
+    return [
+      ...this.records.openSessions().filter(({ state }) => !["Failed", "Archived"].includes(state)),
+      ...queued,
+    ].map(({ sessionId, personaId }) => ({ sessionId, personaId }));
   }
 
   private onboardedSecretSetIds(): string[] {

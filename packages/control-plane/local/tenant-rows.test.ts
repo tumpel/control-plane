@@ -279,6 +279,22 @@ test("a list by tag reads that tag's sessions and pages them newest first", asyn
   assert.ok(read > 0 && read <= 200, `a list by tag read ${read} rows`);
 });
 
+test("a list in ascending order pages through the open sessions and repeats none", async () => {
+  const filter = { tags: ["running-crew-0"], order: "CreatedAscending", limit: 4 };
+  const pages: string[][] = [];
+  let after: unknown;
+  do {
+    const { sessions, nextCursor } = await call("listSessions", { filter: { ...filter, after } });
+    await rowsOf("listSessions");
+    pages.push((sessions as { sessionId: string }[]).map(({ sessionId }) => sessionId));
+    after = nextCursor ?? undefined;
+  } while (after !== undefined);
+  assert.deepEqual(pages, [
+    ["running-1", "running-2", "running-3", "running-4"],
+    ["running-5", "running-6", "running-7"],
+  ]);
+});
+
 test("an operation reads the open subscriptions, not the ended ones, and expires a paused one", async () => {
   const details = {
     events: ["TurnCompleted"],
@@ -466,6 +482,59 @@ test("a wake trigger writes two rows when it is created and one more than a send
   const send = 2;
   assert.deepEqual(await fire("first"), { kind: "Sent", written: 1 + send });
   assert.deepEqual(await fire("second"), { kind: "NotFound", written: 0 });
+});
+
+test("the name of a wake is taken while it waits, and free once it is gone although the old table still holds it", async () => {
+  const caller = { kind: "Person", principalId: "principal" };
+  const create = async (trigger: object): Promise<{ kind: string; trigger?: { triggerId: string } }> => {
+    const answer = await call("createTrigger", { trigger, principalId: "principal", caller, now: Date.now() });
+    return answer.created as { kind: string; trigger?: { triggerId: string } };
+  };
+  const starting = (name: string): object => ({ ...wakeOf(name), sessionId: undefined });
+  const apply = async (name: string): Promise<unknown> => {
+    const write = {
+      kind: "CreateTrigger",
+      trigger: { ...starting(name), personaName: "persona" },
+      principalId: "principal",
+    };
+    return (await call("applyConfig", { writes: [write], now: Date.now() })).applied;
+  };
+  const names = ["created", "renamed", "applied"];
+  await storeOldSession("running-3");
+  for (const name of names) {
+    const wake = await create({ ...wakeOf(name), sessionId: "running-3" });
+    const triggerId = wake.trigger?.triggerId ?? "";
+    await store(`
+      INSERT INTO triggers (trigger_id, name, source, persona_id, model, prompt, principal_id, created_at, updated_at)
+      VALUES ('${triggerId}', '${name}', 'GitHub', 'persona', 'model', 'prompt', 'principal', 1, 1)`);
+    await store(`INSERT INTO trigger_session_targets (trigger_id, session_id) VALUES ('${triggerId}', 'running-3')`);
+    assert.equal((await create(starting(name))).kind, "NameTaken");
+    assert.deepEqual(await apply(name), { kind: "Conflict", constraint: "triggers.name" });
+    await call("deleteTrigger", { triggerId, now: Date.now() });
+  }
+
+  assert.equal((await create(starting("created"))).kind, "Created");
+  const other = await create(starting("other"));
+  const rename = {
+    triggerId: other.trigger?.triggerId,
+    patch: { name: "renamed" },
+    principalId: "principal",
+    now: Date.now(),
+  };
+  assert.equal(((await call("updateTrigger", rename)).updated as { kind: string }).kind, "Updated");
+  assert.equal(((await apply("applied")) as { kind: string }).kind, "Applied");
+  assert.deepEqual(await store("SELECT count(*) AS held FROM trigger_session_targets WHERE session_id = 'running-3'"), [
+    { held: 3 },
+  ]);
+});
+
+test("an archived session whose turn still waits does not keep its persona", async () => {
+  await store(`
+    INSERT INTO personas (persona_id, tenant_id, name, harness, created_at, updated_at)
+    VALUES ('retired', 'tenant', 'retired', 'ClaudeCode', 1, 1)`);
+  await storeSessions("waiting", 1, "Archived", "Offered");
+  await store("UPDATE session_records SET is_open = 1, persona_id = 'retired' WHERE session_id = 'waiting-1'");
+  assert.deepEqual((await call("deletePersona", { personaId: "retired" })).deleted, { kind: "Deleted" });
 });
 
 test("event ids keep rising after every older page expired, and readers go on by position", async () => {

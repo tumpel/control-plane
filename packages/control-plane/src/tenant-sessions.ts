@@ -5276,6 +5276,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const compare = (left: [string | number, string], right: [string | number, string]): number => {
       const [leftKey, leftId] = left;
       const [rightKey, rightId] = right;
+      if (leftKey === rightKey && leftId === rightId) return 0;
       const comparison = leftKey === rightKey ? (leftId < rightId ? -1 : 1) : leftKey < rightKey ? -1 : 1;
       return ascending ? comparison : -comparison;
     };
