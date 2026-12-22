@@ -1501,22 +1501,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     db.insert(secretExpiries).values({ secretSetId, name, expiresAt }).run();
   }
 
-  private handoverTo(turnId: string, hostId: string) {
-    return this.records.turn(turnId)?.details.handovers.findLast((handover) => handover.hostId === hostId);
-  }
-
   private handoverHolder(turnId: string, hostId: string): CredentialHolder | undefined {
-    return this.handoverTo(turnId, hostId)?.holder;
-  }
-
-  protected listHandedVariables({
-    hostId,
-    turnIds,
-  }: TenantInput<"listHandedVariables">): TenantResult<"listHandedVariables">["handed"] {
-    return turnIds.flatMap((turnId) => {
-      const handover = this.handoverTo(turnId, hostId);
-      return handover === undefined ? [] : [{ turnId, variableNames: handover.variableNames }];
-    });
+    return this.records.turn(turnId)?.details.handovers.findLast((handover) => handover.hostId === hostId)?.holder;
   }
 
   private async storeCredentialFile(

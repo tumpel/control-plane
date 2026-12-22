@@ -8,7 +8,6 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { TenantApiProtocol } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
-import { dial } from "../../control-plane-test/test/channel.ts";
 import { CURRENT_RELEASE_KEY } from "../src/releases.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
 import { localRelease } from "./release.ts";
@@ -69,7 +68,6 @@ const harness = createTestHarness({
         services: [{ binding: "METRICS", service: "metrics-recorder" }],
         vars: {
           ...config.vars,
-          DASHBOARD_ORIGIN: "http://dashboard.localhost",
           MISTRAL_CONSOLE_ORIGIN: origin,
           R2_ACCOUNT_ID: "account",
           R2_ACCESS_KEY_ID: "key",
@@ -93,7 +91,6 @@ const harness = createTestHarness({
 });
 const worker = harness.getWorker();
 let env: LocalEnv;
-let controlPlane: string;
 
 const call = async (operation: string, input: object): Promise<Record<string, unknown>> => {
   const request = { tenantApiVersion: TenantApiProtocol.Version, operation, input: { tenantId: "tenant", ...input } };
@@ -190,7 +187,7 @@ const storeOldSession = (sessionId: string): Promise<unknown> =>
     FROM session_records WHERE session_id = '${sessionId}'`);
 
 before(async () => {
-  controlPlane = (await harness.listen()).url.href;
+  await harness.listen();
   await worker.applyD1Migrations("DB");
   env = (await worker.getEnv()) as LocalEnv;
   await env.RELEASES.put(CURRENT_RELEASE_KEY, new TextEncoder().encode(JSON.stringify(localRelease())));
@@ -795,50 +792,4 @@ test("a turn names the newest earlier turn that carries credentials or still can
       FROM turn_records WHERE turn_id = '${waiting}'`),
     [{ previous: cancelled, handover: "turn-handing-1" }],
   );
-});
-
-test("a heartbeat's turn cost takes its basis from the credential its own host was handed, after the turn moved to another host", async () => {
-  const keys = generateKeyPairSync("ed25519");
-  const publicKey = Buffer.from(keys.publicKey.export({ format: "jwk" }).x ?? "", "base64url").toString("base64");
-  await env.DB.prepare(
-    "INSERT INTO tenants (tenant_id, name, created_at, updated_at) VALUES ('moved', 'm', 1, 1)",
-  ).run();
-  await env.DB.prepare(
-    `INSERT INTO hosts (host_id, tenant_id, name, state, architecture, cpu_count, memory_bytes, public_key, supervisor_version, created_at, updated_at)
-     VALUES ('first', 'moved', 'first', 'Enrolled', 'Amd64', 8, 68719476736, '${publicKey}', '1', 1, 1)`,
-  ).run();
-  const first = await worker.getDurableObjectStorage("HOST", { name: "first" });
-  await first.exec(`INSERT INTO host (host_id, public_key, revoked) VALUES ('first', '${publicKey}', 0)`);
-  const tenant = await worker.getDurableObjectStorage("TENANT", { name: "moved" });
-  await tenant.exec(`
-    INSERT INTO session_records (session_id, is_open, state, entered_at, principal_id, persona_id, repository, harness, harness_version, model, host_id, box_id, box_memory_mib, box_disk_mib, last_turn_id, last_turn_state, last_turn_at, created_at, updated_at, details)
-    VALUES ('session', 1, 'Idle', 1, 'principal', 'persona', 'https://github.com/a/b', 'ClaudeCode', '1', 'model', 'second', 'box', 4096, 20480, 'turn', 'Completed', 1, 1, 1, '${DETAILS}')`);
-  await tenant.exec(`
-    INSERT INTO turn_records (turn_id, session_id, is_open, state, phase, phase_at, host_id, box_id, created_at, updated_at, prompt, details)
-    VALUES ('turn', 'session', 0, 'Completed', 'Ended', 1, 'second', 'box', 1, 1, 'prompt', json_set('${TURN_DETAILS}', '$.handovers', json('[
-      {"credentialHandoverId": "1", "hostId": "first", "variableNames": ["CLAUDE_CODE_OAUTH_TOKEN"], "createdAt": 1, "repositoryCredentialSource": "None"},
-      {"credentialHandoverId": "2", "hostId": "second", "variableNames": ["ANTHROPIC_API_KEY"], "createdAt": 2, "repositoryCredentialSource": "None"}
-    ]')))`);
-  const costs = (): unknown[] =>
-    points.filter(({ blobs }) => blobs[0] === "turn.cost").map(({ blobs }) => JSON.parse(blobs[1]));
-
-  const channel = dial({ origin: controlPlane, hostId: "first", key: keys.privateKey });
-  await channel.welcome;
-  await channel.beat({ sessionIds: [], turnIds: [] }, undefined, {
-    instruments: [{ metric: "turn.cost", unit: "USD", kind: "Turn", description: "What a turn cost." }],
-    samples: [],
-    turns: [
-      {
-        metric: "turn.cost",
-        at: "2026-12-22T12:00:00+01:00",
-        value: 61937,
-        turnId: "turn",
-        sessionId: "session",
-        dimensions: { harness: "ClaudeCode" },
-      },
-    ],
-  });
-  while (costs().length === 0) await once(requests, "/points");
-  assert.deepEqual(costs(), [{ harness: "ClaudeCode", hostId: "first", costBasis: "NotBilled" }]);
-  channel.close();
 });

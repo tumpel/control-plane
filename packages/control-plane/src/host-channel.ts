@@ -140,6 +140,7 @@ const reachedWakeDisk = (wakeDiskAvailableMib: number | undefined, diskFree: Hos
 export class HostChannel extends DurableObject<Env> {
   private tenantId: string | undefined;
   private inbound: Promise<void> = Promise.resolve();
+  private recording: Promise<void> = Promise.resolve();
   private readonly db: DurableDb<typeof hostSchema>;
   private readonly ledger: HostLedger;
 
@@ -470,7 +471,9 @@ export class HostChannel extends DurableObject<Env> {
     if (attachment.connection.phase !== "Open") return;
     await this.heard(socket, now);
     const tenantId = await this.tenantOf(hostId);
-    this.ctx.waitUntil(this.telemetry(tenantId, hostId, beat.telemetry));
+    const recorded = this.recording.then(() => this.telemetry(tenantId, hostId, beat.telemetry));
+    this.recording = recorded.catch(() => undefined);
+    this.ctx.waitUntil(recorded);
     const heldTurnIds = [...beat.heldTurnIds];
     const ledger = control.unackedLedger(attachment.connection, context);
     for (const { message } of ledger.unacked) {
@@ -676,14 +679,7 @@ export class HostChannel extends DurableObject<Env> {
   ): Promise<Map<string, string[]>> {
     const turnIds = costTurnIds(turns);
     if (turnIds.length === 0) return new Map();
-    const { handed } = await tenantApi(this.env.TENANT, tenantId)
-      .call("listHandedVariables", { hostId, turnIds })
-      .catch((error: unknown) => {
-        console.error(
-          `CostBasisUnknown: the turn costs host ${hostId} sent keep the basis they came with: ${error instanceof Error ? error.message : String(error)}`,
-        );
-        return { handed: [] };
-      });
+    const { handed } = await tenantApi(this.env.TENANT, tenantId).call("listHandedVariables", { hostId, turnIds });
     return new Map(handed.map(({ turnId, variableNames }) => [turnId, variableNames]));
   }
 
