@@ -8,8 +8,11 @@ const MAINTAINER = ["OWNER", "MEMBER", "COLLABORATOR"];
 const VERDICT = { APPROVED: "success", CHANGES_REQUESTED: "failure" };
 
 export const touchedFiles = (range, cwd) => {
-  const args = ["log", "--format=", "--name-only", "--no-renames", "--remerge-diff", "-z", range];
-  return execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: Infinity }).split("\0").filter(Boolean);
+  const log = (...merges) => {
+    const args = ["log", "--format=", "--name-only", "--no-renames", "-z", ...merges, range];
+    return execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: Infinity }).split("\0").filter(Boolean);
+  };
+  return [...log("--remerge-diff"), ...log("--min-parents=3", "-m")];
 };
 
 export const docsOnly = (files) => files.every((file) => DOC.test(file));

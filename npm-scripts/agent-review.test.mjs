@@ -97,4 +97,14 @@ test("counts every commit main lacks, so main moving never turns a docs-only hea
   git("checkout", "-qb", "dropping", "docs~1");
   git("merge", "-q", "--no-edit", "-s", "ours", "main");
   assert.deepEqual(touchedFiles("main..dropping", cwd), ["b.ts", "docs.md"]);
+
+  git("branch", "one", "docs");
+  git("checkout", "-qb", "two", "main");
+  commit("two.md", "docs");
+  git("checkout", "-qb", "three", "main");
+  commit("three.md", "docs");
+  git("merge", "-q", "--no-commit", "one", "two");
+  commit("b.ts", "hidden");
+  assert.equal(git("log", "-1", "--format=%p").toString().trim().split(" ").length, 3);
+  assert.ok(touchedFiles("main..three", cwd).includes("b.ts"));
 });
