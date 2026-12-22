@@ -13,6 +13,12 @@
     "types": ["@cloudflare/workers-types"],
     "allowImportingTsExtensions": true
   },
-  "include": ["src", "local/clocked-worker.ts", "local/migrated-object.ts", "local/refusing-store-worker.ts"],
+  "include": [
+    "src",
+    "local/clocked-worker.ts",
+    "local/compared-object.ts",
+    "local/migrated-object.ts",
+    "local/refusing-store-worker.ts"
+  ],
   "exclude": ["src/**/*.test.ts"]
 }

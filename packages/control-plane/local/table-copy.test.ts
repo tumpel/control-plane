@@ -48,7 +48,7 @@ const copied = async (name: string, change = ""): Promise<Compared> => {
 
 before(async () => {
   await harness.listen();
-  objects = (await worker.getEnv<{ OBJECT: typeof objects }>()).OBJECT;
+  objects = ((await worker.getEnv()) as { OBJECT: typeof objects }).OBJECT;
 });
 
 after(() => harness.close());
