@@ -28,8 +28,7 @@ export const STEP_FROM: Readonly<Record<LifecycleStep, string>> = {
 export const stepDue = (
   step: LifecycleStep,
   session: { state: string; turnInFlight: boolean; subscribed: boolean },
-): boolean =>
-  session.state === STEP_FROM[step] && !session.turnInFlight && !(step === "Archive" && session.subscribed);
+): boolean => session.state === STEP_FROM[step] && !session.turnInFlight && !(step === "Archive" && session.subscribed);
 
 export const isLifecycleStep = (step: string): step is LifecycleStep => Object.hasOwn(STEP_FROM, step);
 
