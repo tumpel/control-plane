@@ -317,14 +317,7 @@ type IdentityAnswer =
   | { kind: "Identity"; identity: CommitIdentity }
   | { kind: "Refused"; detail: string; nonTransient: boolean };
 
-export interface NewSession {
-  principalId: string;
-  startedBy: Session["startedBy"];
-  harness: Session["harness"];
-  harnessVersion: string;
-  endpoint: string;
-  start: SessionStart;
-}
+export type NewSession = Omit<TenantInput<"startSession">["input"], "hosts">;
 
 export type SessionFilter = TenantInput<"listSessions">["filter"];
 type SessionStartedBy = Session["startedBy"];
@@ -5473,15 +5466,17 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const { queuedStarts, queuedStartSends } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     if (cancelsStart) this.deleteCancelledStart(turn.sessionId);
-    db.delete(queuedStartSends).where(eq(queuedStartSends.turnId, turnId)).run();
-    const latest = db
-      .select({ createdAt: max(queuedStartSends.createdAt) })
-      .from(queuedStartSends)
-      .where(eq(queuedStartSends.sessionId, queuedStarts.sessionId));
-    db.update(queuedStarts)
-      .set({ updatedAt: query`coalesce((${latest}), ${queuedStarts.createdAt})` })
-      .where(eq(queuedStarts.sessionId, turn.sessionId))
-      .run();
+    else {
+      db.delete(queuedStartSends).where(eq(queuedStartSends.turnId, turnId)).run();
+      const latest = db
+        .select({ createdAt: max(queuedStartSends.createdAt) })
+        .from(queuedStartSends)
+        .where(eq(queuedStartSends.sessionId, queuedStarts.sessionId));
+      db.update(queuedStarts)
+        .set({ updatedAt: query`coalesce((${latest}), ${queuedStarts.createdAt})` })
+        .where(eq(queuedStarts.sessionId, turn.sessionId))
+        .run();
+    }
     const cancelled = { ...turn, state: "Failed", reason: "Cancelled", detail, failedAt: iso(now), updatedAt: now };
     return { kind: "Cancelled", turn: TurnSchema.parse(cancelled) };
   }
