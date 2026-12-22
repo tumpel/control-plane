@@ -13,7 +13,7 @@ import {
 } from "@tumpel/schemas";
 import { and, asc, desc, eq, gt, inArray, lt, lte, ne, notExists, or, type SQL } from "drizzle-orm";
 import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
-import { z } from "zod";
+import type { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
 import { readBranchConfig } from "./branch-config.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
@@ -42,6 +42,7 @@ import { readRelease } from "./releases.ts";
 import { apiOriginOf, settingsOf, turnCredentialSeconds } from "./settings.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { TenantPushSubscriptions } from "./tenant-push-subscriptions.ts";
+import { type PrebuildDetails, PrebuildDetailsSchema } from "./tenant-records.ts";
 import type { SetupBuild } from "./tenant-sessions.ts";
 
 type PrebuildConfiguration = z.infer<typeof PrebuildConfigurationSchema>;
@@ -71,21 +72,6 @@ const {
   secretSets,
   snapshotDeletions,
 } = tenantSchema;
-
-export const PrebuildDetailsSchema = z.strictObject({
-  layer: z
-    .strictObject({
-      storageKey: z.string(),
-      layerDigest: z.string(),
-      layerSizeBytes: z.number(),
-      finishedAt: z.string(),
-    })
-    .optional(),
-  failure: z
-    .strictObject({ phase: z.string(), detail: z.string(), fix: z.string(), finishedAt: z.string() })
-    .optional(),
-});
-type PrebuildDetails = z.infer<typeof PrebuildDetailsSchema>;
 
 const detailsOf = ({ details }: Pick<BuildRow, "details">): PrebuildDetails =>
   PrebuildDetailsSchema.parse(JSON.parse(details));

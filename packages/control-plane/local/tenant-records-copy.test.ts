@@ -2,7 +2,14 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { EventPageSchema, SessionDetailsSchema, TurnDetailsSchema } from "../src/tenant-records.ts";
+import {
+  EventPageSchema,
+  PrebuildDetailsSchema,
+  SessionDetailsSchema,
+  SubscriptionDetailsSchema,
+  TurnDetailsSchema,
+} from "../src/tenant-records.ts";
+import { WakeScheduleDetailsSchema, WakeTriggerDetailsSchema } from "../src/wake-records.ts";
 
 const migrations = new URL("../migrations/tenant/", import.meta.url);
 const COPY = "0162_tenant_records.sql";
@@ -38,7 +45,7 @@ const subscription = (path: string): string => `subscription_records r, json_eac
 const at = (path: string): string => `json_extract(r.details, '$.${path}')`;
 const item = (path: string): string => `json_extract(e.value, '$.${path}')`;
 const pause = (kind: string): string =>
-  `FROM subscription_records r WHERE state = 'Paused' AND ${at("pause.kind")} = '${kind}'`;
+  `FROM subscription_records r WHERE state = 'Paused' AND ${at("pause.reason.kind")} = '${kind}'`;
 const wakes = `(SELECT trigger_id, session_id, name, source, event, created_at, updated_at, details FROM wake_triggers
   UNION ALL SELECT trigger_id, session_id, name, 'Schedule', '', created_at, updated_at, details FROM wake_schedules) r`;
 
@@ -232,13 +239,13 @@ const replaced: Record<string, { was?: string; now: string }> = {
   subscription_crew_tags: { now: "SELECT subscription_id, tag FROM subscription_record_tags" },
   subscription_actives: { now: "SELECT subscription_id FROM subscription_records WHERE state = 'Active'" },
   subscription_requested_pauses: {
-    now: `SELECT subscription_id, ${at("pause.message")}, ${at("pause.pausedAt")} ${pause("ByRequest")}`,
+    now: `SELECT subscription_id, ${at("pause.reason.message")}, ${at("pause.pausedAt")} ${pause("ByRequest")}`,
   },
   subscription_delivery_failed_pauses: {
-    now: `SELECT subscription_id, ${at("pause.turnId")}, ${at("pause.pausedAt")} ${pause("DeliveryFailed")}`,
+    now: `SELECT subscription_id, ${at("pause.reason.turnId")}, ${at("pause.pausedAt")} ${pause("DeliveryFailed")}`,
   },
   subscription_credit_exhausted_pauses: {
-    now: `SELECT subscription_id, ${at("pause.turnId")}, ${at("pause.pausedAt")} ${pause("CreditExhausted")}`,
+    now: `SELECT subscription_id, ${at("pause.reason.turnId")}, ${at("pause.pausedAt")} ${pause("CreditExhausted")}`,
   },
   subscription_crew_failing_pauses: { now: `SELECT subscription_id, ${at("pause.pausedAt")} ${pause("CrewFailing")}` },
   subscription_starts_refused_pauses: {
@@ -390,6 +397,17 @@ test("the copy gives a session its turns in order, the open ones, and its newest
   ]);
 });
 
+test("the copy names the failed turn whose events a subscription sends again, also when another turn took it over", () => {
+  const db = databaseBefore(COPY);
+  db.exec(readFileSync(new URL("./tenant-rows.sql", import.meta.url), "utf8"));
+  copy(db);
+  const failed = at("failedDeliveryTurnId");
+  assert.deepEqual(
+    read(db, `SELECT subscription_id, ${failed} FROM subscription_records r WHERE ${failed} IS NOT NULL`),
+    ['["undelivered","i2"]'],
+  );
+});
+
 test("the runtime reads every JSON column the copy wrote", () => {
   const db = databaseBefore(COPY);
   db.exec(readFileSync(new URL("./tenant-rows.sql", import.meta.url), "utf8"));
@@ -398,6 +416,10 @@ test("the runtime reads every JSON column the copy wrote", () => {
     { query: "SELECT details AS json FROM session_records", schema: SessionDetailsSchema },
     { query: "SELECT details AS json FROM turn_records", schema: TurnDetailsSchema },
     { query: "SELECT events AS json FROM event_pages", schema: EventPageSchema },
+    { query: "SELECT details AS json FROM subscription_records", schema: SubscriptionDetailsSchema },
+    { query: "SELECT details AS json FROM wake_triggers", schema: WakeTriggerDetailsSchema },
+    { query: "SELECT details AS json FROM wake_schedules", schema: WakeScheduleDetailsSchema },
+    { query: "SELECT details AS json FROM prebuild_records", schema: PrebuildDetailsSchema },
   ];
   for (const { query, schema } of columns)
     for (const { json } of db.prepare(query).all()) schema.parse(JSON.parse(String(json)));

@@ -193,12 +193,26 @@ export const SubscriptionDetailsSchema = z.strictObject({
     .optional(),
 });
 
+export const PrebuildDetailsSchema = z.strictObject({
+  layer: z
+    .strictObject({
+      storageKey: z.string(),
+      layerDigest: z.string(),
+      layerSizeBytes: z.number(),
+      finishedAt: z.string(),
+    })
+    .optional(),
+  failure: z
+    .strictObject({ phase: z.string(), detail: z.string(), fix: z.string(), finishedAt: z.string() })
+    .optional(),
+});
 const SubscriptionStateSchema = z.enum(SubscriptionSchema.options.map((option) => option.shape.state.value));
 const TurnStateSchema = z.enum(["Offered", "Running", "Completed", "Failed"]);
 const TurnPhaseSchema = z.enum(["Waiting", "Offered", "Working", "Snapshotting", "Ended"]);
 
 export type SessionDetails = z.infer<typeof SessionDetailsSchema>;
 export type TurnDetails = z.infer<typeof TurnDetailsSchema>;
+export type PrebuildDetails = z.infer<typeof PrebuildDetailsSchema>;
 export type SubscriptionDetails = z.infer<typeof SubscriptionDetailsSchema>;
 export type TriggerFiring = z.infer<typeof TriggerFiringSchema>;
 export type StoredSnapshot = z.infer<typeof StoredSnapshotSchema>;

@@ -61,6 +61,9 @@ const harness = createTestHarness({
       configPath: "wrangler.jsonc",
       vars: { MISTRAL_CONSOLE_ORIGIN: origin },
       secrets: {
+        R2_ACCOUNT_ID: "account",
+        R2_ACCESS_KEY_ID: "key",
+        R2_SECRET_ACCESS_KEY: "secret",
         SECRETS_KEK: randomBytes(32).toString("base64"),
         VAPID_PUBLIC_KEY: vapid.publicKey.subarray(-65).toString("base64url"),
         VAPID_PRIVATE_KEY: vapid.privateKey,
@@ -159,6 +162,14 @@ const storeSessions = async (
     FROM session_records WHERE session_id LIKE '${prefix}-%'`);
 };
 
+const subscribe = async (sessionId: string, event: string, crewTags: string[]): Promise<string> => {
+  const now = Date.now();
+  const expiresAt = new Date(now + 3_600_000).toISOString();
+  const subscription = { sessionId, prompt: "prompt", goal: "goal", events: [event], crewTags, expiresAt };
+  const { created } = await call("createSubscription", { subscription, now });
+  return (created as { subscription: { subscriptionId: string } }).subscription.subscriptionId;
+};
+
 const storeOldSession = (sessionId: string): Promise<unknown> =>
   store(`
     INSERT INTO sessions (session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state,
@@ -183,6 +194,11 @@ before(async () => {
     `INSERT INTO host_reports (host_id, box_capacity, channel_protocol, memory_budget_mib, memory_held_mib, memory_available_mib, disk_budget_mib, disk_held_mib, load_average, heard_at, created_at, present)
      SELECT value, 50, 60, 65536, 65536, 60000, 2000000, 0, 1, 1, 1, 1 FROM json_each('["host", "other-host"]')`,
   );
+  await store(`
+    INSERT INTO personas (persona_id, tenant_id, name, harness, tumpel_mcp, created_at, updated_at)
+    VALUES ('persona', 'tenant', 'persona', 'ClaudeCode', 1, 1, 1)`);
+  const host = await worker.getDurableObjectStorage("HOST", { name: "host" });
+  await host.exec("INSERT INTO host (host_id, public_key, revoked) VALUES ('host', 'key', 0)");
   await storeSessions("archived", ARCHIVED, "Archived", "Completed");
   await storeSessions("running", HELD, "Running", "Running");
   await storeSessions("elsewhere", ELSEWHERE, "Running", "Running", "other-host");
@@ -191,6 +207,41 @@ before(async () => {
 after(async () => {
   await harness.close();
   server.close();
+});
+
+test("a suspend writes its session twice and one event, and an archive writes its session, one event, the box to discard and the snapshots to delete", async () => {
+  await storeSessions("suspending", 1, "Idle", "Completed");
+  const snapshot = {
+    snapshotId: "kept",
+    boxId: "box-suspending-1",
+    turnId: "turn-suspending-1",
+    snapshotSeq: 1,
+    storageKey: "tenant/suspending-1/work/1",
+    sizeBytes: 8,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  await store(`
+    UPDATE session_records SET details = json_set(details, '$.snapshots', json('${JSON.stringify([snapshot])}'))
+    WHERE session_id = 'suspending-1'`);
+  await subscribe("elsewhere-1", "TurnCompleted", []);
+  const due = await rowsOf("alarm");
+  await call("hostMessage", {
+    hostId: "host",
+    message: { type: "BoxSuspended", sessionId: "suspending-1", boxId: "box-suspending-1", diskBytes: 4096 },
+  });
+  const suspended = await rowsOf("hostMessage");
+  await call("archiveSession", { sessionId: "suspending-1", now: Date.now() });
+  const archived = await rowsOf("archiveSession");
+  const event = 1;
+  const suspend = 1 + 1 + event;
+  const session = 2;
+  const discard = 1;
+  const queuedDeletion = 3;
+  assert.equal(due.written + suspended.written, suspend);
+  assert.equal(archived.written, session + event + discard + queuedDeletion);
+  await rowsOf("alarm");
+  points.length = 0;
 });
 
 test("a heartbeat reads the open sessions and the waiting turns, not the archived sessions", async () => {
@@ -226,6 +277,30 @@ test("a list by tag reads that tag's sessions and pages them newest first", asyn
   ]);
   assert.deepEqual([first.total, second.total, second.nextCursor], [8, 8, null]);
   assert.ok(read > 0 && read <= 200, `a list by tag read ${read} rows`);
+});
+
+test("an operation reads the open subscriptions, not the ended ones, and expires a paused one", async () => {
+  const details = {
+    events: ["TurnCompleted"],
+    crewTags: [],
+    pause: { reason: { kind: "ByRequest", message: "paused" }, pausedAt: "2026-01-01T00:00:00Z" },
+    crewFailuresInARow: 0,
+    deliveryFailuresInARow: 0,
+    startRefusalsInARow: 0,
+  };
+  await store(`
+    INSERT INTO subscription_records
+    SELECT 'subscription-' || session_id, session_id, iif(state = 'Archived', 'Ended', 'Paused'), 0, '2026-01-01T00:00:00Z', 1, 1,
+      'prompt', 'goal', '${JSON.stringify(details)}'
+    FROM session_records WHERE session_id = 'running-1' OR (session_id LIKE 'archived-%' AND created_at <= 200)`);
+
+  const { subscription } = await call("getSubscription", { subscriptionId: "subscription-running-1" });
+  await call("readUsage", {});
+  const { read } = await rowsOf("readUsage");
+
+  const { state, reason } = subscription as { state: string; reason: string };
+  assert.deepEqual({ state, reason }, { state: "Ended", reason: "Expired" });
+  assert.ok(read > 0 && read <= 20, `an operation with no open subscription read ${read} rows`);
 });
 
 const heldSignIn = async (): Promise<() => Promise<{ read: number; written: number }>> => {
@@ -268,7 +343,6 @@ test("operations that interleave and finish in the order they started each repor
 });
 
 test("a push delivery reports its rows once it has stored the outcome of its request", async () => {
-  await storeOldSession("running-1");
   const now = Date.now();
   await call("createPushSubscription", {
     principalId: "principal",
@@ -282,18 +356,7 @@ test("a push delivery reports its rows once it has stored the outcome of its req
     },
     now,
   });
-  const { created } = await call("createSubscription", {
-    subscription: {
-      sessionId: "running-1",
-      prompt: "prompt",
-      goal: "goal",
-      events: ["TurnCompleted"],
-      crewTags: [],
-      expiresAt: new Date(now + 3_600_000).toISOString(),
-    },
-    now,
-  });
-  const { subscriptionId } = (created as { subscription: { subscriptionId: string } }).subscription;
+  const subscriptionId = await subscribe("running-1", "TurnCompleted", []);
   await call("pauseSubscription", { subscriptionId, message: "paused", now });
 
   const delivery = await rowsOf("deliverPushes");
@@ -333,10 +396,74 @@ test("a stored snapshot deletes the one it replaces, unless the old table still 
   for (const index of [1, 2]) {
     const message = { type: "SnapshotDone", snapshotId: `new-${index}`, sizeBytes: 8, digest: "0".repeat(64) };
     await call("hostMessage", { hostId: "host", message });
+    await rowsOf("hostMessage");
   }
   const stored = await env.STORE.list({ prefix: "tenant/replacing-" });
   assert.deepEqual(
     stored.objects.map((object) => object.key),
     [key(1, 1), key(1, 2), key(2, 2)],
   );
+});
+
+const failTurn = async (sessionId: string): Promise<number> => {
+  const failure = { reason: "HarnessExited", detail: "the harness exited", failedAt: new Date().toISOString() };
+  await call("hostMessage", {
+    hostId: "host",
+    message: { type: "TurnFailed", turnId: `turn-${sessionId}`, ...failure },
+  });
+  return (await rowsOf("hostMessage")).written;
+};
+
+test("a crew event that queues a delivery adds a row for the subscription, one for its session and one for the turn", async () => {
+  await storeSessions("foreman", 1, "Running", "Running");
+  await storeSessions("alone", 1, "Running", "Running");
+  await storeSessions("crew", 1, "Running", "Running");
+  await subscribe("foreman-1", "TurnFailed", ["crew-crew-0"]);
+
+  const alone = await failTurn("alone-1");
+  const delivering = await failTurn("crew-1");
+  assert.equal(delivering - alone, 3);
+});
+
+const wakeOf = (name: string) => ({
+  name,
+  source: { kind: "GitHub", event: "status", conditions: [{ field: "state", values: ["success"] }] },
+  sessionId: "running-2",
+  personaId: "persona",
+  prompt: "prompt",
+});
+
+test("a wake trigger writes two rows when it is created and one more than a send when it fires, and its row in the old table fires nothing", async () => {
+  const created: number[] = [];
+  let triggerId = "";
+  for (const name of ["status", "checks", "review"]) {
+    const answer = await call("createTrigger", {
+      trigger: wakeOf(name),
+      principalId: "principal",
+      caller: { kind: "Person", principalId: "principal" },
+      now: Date.now(),
+    });
+    triggerId = (answer.created as { trigger: { triggerId: string } }).trigger.triggerId;
+    created.push((await rowsOf("createTrigger")).written);
+  }
+  assert.deepEqual(created, [2, 2, 2]);
+
+  await storeOldSession("running-2");
+  await store(`
+    INSERT INTO triggers (trigger_id, name, source, persona_id, model, prompt, principal_id, created_at, updated_at)
+    SELECT trigger_id, name, source, 'persona', 'model', 'prompt', 'principal', created_at, updated_at FROM wake_triggers
+    WHERE trigger_id = '${triggerId}'`);
+  await store(`INSERT INTO trigger_session_targets (trigger_id, session_id) VALUES ('${triggerId}', 'running-2')`);
+  const fire = async (deliveryId: string): Promise<{ kind: unknown; written: number }> => {
+    const { fired } = await call("triggerFired", {
+      triggerId,
+      deliveryId,
+      fired: { kind: "Matched", prompt: "prompt", repository: "https://github.com/a/b" },
+      now: Date.now(),
+    });
+    return { kind: (fired as { kind: string }).kind, written: (await rowsOf("triggerFired")).written };
+  };
+  const send = 2;
+  assert.deepEqual(await fire("first"), { kind: "Sent", written: 1 + send });
+  assert.deepEqual(await fire("second"), { kind: "NotFound", written: 0 });
 });

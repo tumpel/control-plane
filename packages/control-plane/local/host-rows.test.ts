@@ -4,6 +4,7 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createTestHarness, unstable_readConfig } from "wrangler";
 import { type Channel, dial as dialHost } from "../../control-plane-test/test/channel.ts";
+import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
 
 type HostStub = {
   closeHandled(): Promise<void>;
@@ -54,9 +55,19 @@ const rowsWritten = async (hostId: string, step: () => Promise<unknown>): Promis
 
 const store = (statement: string): Promise<unknown> => rowsIn("TENANT", "tenant", statement);
 
+const SESSION_DETAILS = JSON.stringify({
+  ...emptySessionDetails,
+  endpoint: "http://api.localhost",
+  modelSource: "Call",
+  boxRetention: "Auto",
+});
+const TURN_DETAILS = JSON.stringify({ ...emptyTurnDetails, model: "model", modelSource: "Call" });
+
 const session = (sessionId: string, hostId: string, state: string): string =>
-  `INSERT INTO sessions (session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state, last_line_seq, endpoint, created_at, updated_at)
-   VALUES ('${sessionId}', 'principal', '${hostId}', 'box', 'persona', 'https://github.com/a/b', 'ClaudeCode', '1', 'model', '${state}', 0, 'http://api.localhost', 1, 1)`;
+  `INSERT INTO session_records (session_id, is_open, state, entered_at, principal_id, persona_id, repository, harness, harness_version,
+     model, host_id, box_id, box_memory_mib, box_disk_mib, last_turn_id, last_turn_state, last_turn_at, created_at, updated_at, details)
+   VALUES ('${sessionId}', ${state === "Archived" ? 0 : 1}, '${state}', 1, 'principal', 'persona', 'https://github.com/a/b', 'ClaudeCode', '1',
+     'model', '${hostId}', 'box', 4096, 20480, 'turn', 'Completed', 1, 1, 1, '${SESSION_DETAILS}')`;
 
 const report = (hostId: string): Promise<Record<string, unknown>> =>
   rowsIn("TENANT", "tenant", `SELECT present, heard_at FROM host_reports WHERE host_id = '${hostId}'`);
@@ -142,19 +153,26 @@ test("two heartbeats after a wake requeue an offer the host never took", async (
   const channel = await dial("wake");
   for (let beat = 0; beat < 3; beat += 1) await channel.beat(IDLE);
   await store(
-    `INSERT INTO turns (turn_id, session_id, box_id, prompt, state, line_count, created_at, updated_at, host_id, offer_sent)
-   VALUES ('lost', 'lost', 'box', 'prompt', 'Offered', 0, 1, 1, 'wake', 1)`,
+    `INSERT INTO turn_records (turn_id, session_id, is_open, state, phase, phase_at, host_id, box_id, created_at, updated_at, prompt, details)
+     VALUES ('lost', 'lost', 1, 'Offered', 'Offered', 1, 'wake', 'box', 1, 1, 'prompt', '${TURN_DETAILS}')`,
+  );
+  await store(
+    `UPDATE session_records SET last_turn_id = 'lost', last_turn_state = 'Open',
+       details = json_set(details, '$.turnIds', json_array('lost'), '$.openTurnIds', json_array('lost'))
+     WHERE session_id = 'lost'`,
   );
   const offer = (): Promise<Record<string, unknown>> =>
-    rowsIn("TENANT", "tenant", "SELECT offer_sent, unheld_heartbeats FROM turns WHERE turn_id = 'lost'");
+    rowsIn("TENANT", "tenant", "SELECT phase, unheld_heartbeats FROM turn_records WHERE turn_id = 'lost'");
 
   await channel.beat(IDLE);
-  assert.deepEqual(await offer(), { offer_sent: 1, unheld_heartbeats: 0 });
+  assert.deepEqual(await offer(), { phase: "Offered", unheld_heartbeats: 0 });
   await env.HOST.getByName("wake").raiseWake();
   await channel.beat(IDLE);
-  assert.deepEqual(await offer(), { offer_sent: 1, unheld_heartbeats: 1 });
+  assert.deepEqual(await offer(), { phase: "Offered", unheld_heartbeats: 1 });
   await channel.beat(IDLE);
-  assert.equal((await offer()).offer_sent, 0);
+  const requeued =
+    "SELECT json_extract(details, '$.failure.offered') AS offered FROM turn_records WHERE turn_id = 'lost'";
+  assert.equal((await rowsIn("TENANT", "tenant", requeued)).offered, 0);
   channel.close();
 });
 

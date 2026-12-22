@@ -111,7 +111,7 @@ INSERT INTO subscription_room_waits VALUES ('active', 1);
 INSERT INTO subscription_room_signals VALUES ('active', 9);
 INSERT INTO subscription_room_wait_hosts VALUES ('active', 'h2'), ('active', 'h1');
 INSERT INTO subscription_room_wait_sizes VALUES ('active', 'Amd64', 2048, 1024), ('active', 'Arm64', 4096, 2048);
-INSERT INTO subscription_turns VALUES ('r3', 'active', 1, 6);
+INSERT INTO subscription_turns VALUES ('r3', 'active', 1, 6), ('i2', 'undelivered', 1, 4);
 INSERT INTO subscription_idle_wake_turns VALUES ('r1', 'active');
 
 INSERT INTO triggers (trigger_id, name, source, persona_id, model, prompt, principal_id, created_at, updated_at, model_named) VALUES
