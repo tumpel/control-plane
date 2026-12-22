@@ -25,7 +25,6 @@ import {
   type SentFile,
   type Step,
   stopped,
-  type TenantConfig,
   TRIGGER_STEPS,
 } from "./configs.ts";
 import { hostOf, listHostRecords, setHostLabels } from "./hosts.ts";
