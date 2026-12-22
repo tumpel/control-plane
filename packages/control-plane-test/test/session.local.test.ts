@@ -5,7 +5,7 @@ import { setTimeout } from "node:timers/promises";
 import { apiUrl, done, fromEnv, must } from "@tumpel/control-plane-seed/client";
 import { profile, seed } from "@tumpel/control-plane-seed/seed";
 import type { components, paths } from "@tumpel/openapi/paths";
-import { GuestProtocol, SessionPrebuildLayerSchema, TurnSenderSchema } from "@tumpel/schemas";
+import { GuestProtocol, SessionPrebuildLayerSchema, TurnPageSchema, TurnSchema } from "@tumpel/schemas";
 import createClient from "openapi-fetch";
 import { accessCookie, startOwnTenantRun } from "./own-tenant.ts";
 import { enrolTestHost } from "./test-host.ts";
@@ -286,10 +286,10 @@ test("a stopped session takes its scheduled turn from its snapshot, and is archi
   );
 
   const session = { params: { path: { sessionId } } };
-  const turns = must(await run.api.GET("/v1/sessions/{sessionId}/turns", session), "GET turns").items;
-  const senders = turns.map(({ sender }) => TurnSenderSchema.parse(sender));
+  const turns = must(await run.api.GET("/v1/sessions/{sessionId}/turns", session), "GET turns");
+  const senders = TurnPageSchema.parse(turns).items.map(({ sender }) => sender);
   assert.deepEqual(
-    senders.map((sender) => (sender.kind === "Trigger" ? sender.triggerId : sender.kind)),
+    senders.map((sender) => (sender?.kind === "Trigger" ? sender.triggerId : sender?.kind)),
     [first.triggerId, "Person"],
   );
   await setTimeout(2000);
@@ -484,9 +484,11 @@ test("a crew's work reads its goal and work item, and stays without a crew once 
   run.ledger.record("Session", worker.sessionId);
   const worked = await runTurn(channel);
   const delivery = await runTurn(channel);
-  const delivered = must(
-    await run.api.GET("/v1/turns/{turnId}", { params: { path: { turnId: delivery.turnId } } }),
-    "GET /v1/turns/{turnId}",
+  const delivered = TurnSchema.parse(
+    must(
+      await run.api.GET("/v1/turns/{turnId}", { params: { path: { turnId: delivery.turnId } } }),
+      "GET /v1/turns/{turnId}",
+    ),
   );
   assert.deepEqual([delivered.sessionId, delivered.sender], [sessionId, { kind: "Subscription", subscriptionId }]);
   must(
@@ -539,12 +541,14 @@ test("a turn edits sessions in bulk and reads one outcome per distinct session i
   const { accessToken }: components["schemas"]["ConnectorAccessToken"] = await traded.json();
   const turn = createClient<paths>({ baseUrl: apiUrl, headers: { authorization: `Bearer ${accessToken}` } });
 
-  const { sender } = must(
-    await turn.POST("/v1/sessions/{sessionId}/turns", {
-      params: { path: { sessionId: idle.sessionId } },
-      body: { prompt: "Continue" },
-    }),
-    "POST /v1/sessions/{sessionId}/turns",
+  const { sender } = TurnSchema.parse(
+    must(
+      await turn.POST("/v1/sessions/{sessionId}/turns", {
+        params: { path: { sessionId: idle.sessionId } },
+        body: { prompt: "Continue" },
+      }),
+      "POST /v1/sessions/{sessionId}/turns",
+    ),
   );
   assert.deepEqual(sender, { kind: "Turn", sessionId: running.sessionId, turnId: running.turnId });
   await runTurn(channel);
