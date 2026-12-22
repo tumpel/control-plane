@@ -2917,9 +2917,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     hostId: string,
     report: HostReport,
     reportedHealth: HostReportedHealth,
-    held: { heldTurnIds: string[]; heldSessionIds: string[]; heldClaudeSetupIds: string[] },
+    beat: {
+      reportedHealthDetail?: string;
+      heldTurnIds: string[];
+      heldSessionIds: string[];
+      heldClaudeSetupIds: string[];
+    },
   ): Promise<void> {
-    const { heldTurnIds, heldSessionIds } = held;
+    const { heldTurnIds, heldSessionIds, reportedHealthDetail } = beat;
     const { hostReports } = tenantSchema;
     const { now, usage } = report;
     const values = {
@@ -2930,6 +2935,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       diskHeldMib: usage.diskHeldMib,
       loadAverage: usage.loadAverage,
       reportedHealth,
+      details: JSON.stringify({ reportedHealthDetail }),
       heardAt: now,
       present: 1,
       suspendedDiskMib: usage.suspendedDiskMib ?? 0,
@@ -2951,6 +2957,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
               ne(hostReports.diskHeldMib, values.diskHeldMib),
               ne(hostReports.loadAverage, values.loadAverage),
               ne(hostReports.reportedHealth, reportedHealth),
+              ne(hostReports.details, values.details),
               ne(hostReports.suspendedDiskMib, values.suspendedDiskMib),
             ),
           ),
@@ -2960,7 +2967,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const diskWritten =
         before?.channel_protocol === report.channelProtocol ? this.reportDiskFree(hostId, report.diskFree) : 0;
       if (before !== undefined && (updated !== undefined || diskWritten > 0)) this.headroomChanged(hostId, before);
-      if (before !== undefined) this.recordHeldBoxes(hostId, [...heldSessionIds, ...held.heldClaudeSetupIds]);
+      if (before !== undefined) this.recordHeldBoxes(hostId, [...heldSessionIds, ...beat.heldClaudeSetupIds]);
       const judged = this.judgeHeldTurns(hostId, [...heldTurnIds, ...this.dispatchingOffers], heldSessionIds);
       const boxless = this.welcomeBeat(hostId)
         ? this.boxlessRunningTurns(judged.dropped, heldSessionIds)
@@ -3464,6 +3471,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       memoryHeldMib: Math.max(row.memoryHeldMib - row.unreportedMemoryMib, row.boxesMemoryMib),
       diskFree: storedDiskFree(row),
       reportedHealth: row.reportedHealth,
+      ...(row.reportedHealthDetail === null ? {} : { reportedHealthDetail: row.reportedHealthDetail }),
       channelProtocol: row.channelProtocol,
       createdAt: row.createdAt,
       present: row.present === 1,
@@ -3532,6 +3540,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .select({
         ...getTableColumns(hostReports),
         reportedHealth: query<HostReportedHealth>`${hostReports.reportedHealth}`,
+        reportedHealthDetail: query<string | null>`json_extract(${hostReports.details}, '$.reportedHealthDetail')`,
         disk_available_mib: hostDiskFree.diskAvailableMib,
         disk_floor_mib: hostDiskFree.diskFloorMib,
       })

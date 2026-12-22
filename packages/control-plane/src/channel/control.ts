@@ -135,6 +135,7 @@ export type ControlEvent =
       usage: ReportedUsage;
       diskFree: HostDiskFree;
       reportedHealth: HostReportedHealth;
+      reportedHealthDetail: string | undefined;
       heldTurnIds: string[];
       heldSessionIds: string[];
       heldClaudeSetupIds: string[];
@@ -555,6 +556,7 @@ export const receive = async (
         usage: envelope.usage,
         diskFree: diskFreeOf(envelope),
         reportedHealth: envelope.health ?? "Healthy",
+        reportedHealthDetail: envelope.healthDetail,
         heldTurnIds: envelope.heldTurnIds,
         heldSessionIds: envelope.heldSessionIds,
         heldClaudeSetupIds: envelope.heldClaudeSetupIds,
