@@ -5055,7 +5055,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private queueLegacyPacks(tenantId: string, removed: readonly string[], now: number): boolean {
     if (!removed.some(legacySnapshot)) return false;
-    if (this.records.holdsSnapshotUnder(LEGACY_SNAPSHOT_PATH)) return false;
     this.queueDeletions([packsPrefix(tenantId)], now);
     return true;
   }

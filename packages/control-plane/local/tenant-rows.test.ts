@@ -19,7 +19,8 @@ type TenantAnswer = { result: Record<string, unknown> };
 type TenantStub = {
   handle(request: object): Promise<TenantAnswer>;
   refuseNextDelete(): Promise<void>;
-  deleteSnapshot(deletion: { tenantId: string; storageKey: string }): Promise<void>;
+  nextDeletion(storageKey: string): Promise<void>;
+  deleteTriggerInNextStart(triggerId: string): Promise<void>;
 };
 type LocalEnv = {
   DB: D1Database;
@@ -576,8 +577,9 @@ test("the packs of old snapshots stay while a session still wakes from one", asy
   }
   await env.STORE.put("tenant/packs/one", "pack");
   const packsAfterArchive = async (sessionId: string): Promise<string[]> => {
+    const handled = env.TENANT.getByName("tenant").nextDeletion("tenant/packs/");
     await call("archiveSession", { sessionId, now: Date.now() });
-    await env.TENANT.getByName("tenant").deleteSnapshot({ tenantId: "tenant", storageKey: "tenant/packs/" });
+    await handled;
     return (await env.STORE.list({ prefix: "tenant/packs/" })).objects.map(({ key }) => key);
   };
 
@@ -690,7 +692,7 @@ test("a wake trigger writes two rows when it is created and one more than a send
   assert.deepEqual(await fire("second"), { kind: "NotFound", written: 0 });
 });
 
-test("a delivery starts one session while its trigger lives, and its record goes with the trigger", async () => {
+test("a delivery starts one session while its trigger lives, none once it is deleted, and its record goes with the trigger", async () => {
   const startOf = (name: string): object => ({ ...wakeOf(name), sessionId: undefined });
   const create = async (trigger: object): Promise<string> => {
     const caller = { kind: "Person", principalId: "principal" };
@@ -714,6 +716,7 @@ test("a delivery starts one session while its trigger lives, and its record goes
   const { secretSetId } = (written as { value: { secretSetId: string } }).value;
   await store(`INSERT INTO persona_secret_sets (persona_id, secret_set_id) VALUES ('persona', '${secretSetId}')`);
   const [push, status] = [await create(startOf("push")), await create(startOf("status-start"))];
+  const deleted = await create(startOf("deleted while it fires"));
   const at = new Date(Date.now() + 3_600_000).toISOString();
   const source = { kind: "Schedule", when: { kind: "At", at }, repository: "https://github.com/a/b" };
   const once = await create({ ...startOf("once"), source });
@@ -727,6 +730,8 @@ test("a delivery starts one session while its trigger lives, and its record goes
     ],
     ["Started", "Repeated", "Started", "Started"],
   );
+  await env.TENANT.getByName("tenant").deleteTriggerInNextStart(deleted);
+  assert.equal(await fire(deleted, "three", Date.now()), "NotFound");
   await call("deleteTrigger", { triggerId: status, now: Date.now() });
   assert.deepEqual(await store("SELECT * FROM trigger_firings"), [{ trigger_id: push, delivery_id: "one" }]);
 });

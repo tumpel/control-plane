@@ -4,6 +4,29 @@ export * from "../src/index.ts";
 export { default } from "../src/index.ts";
 
 export class Tenant extends LiveTenant {
+  private readonly deleted = new Map<string, () => void>();
+
+  nextDeletion(storageKey: string): Promise<void> {
+    return new Promise((resolve) => this.deleted.set(storageKey, resolve));
+  }
+
+  override async deleteSnapshot(deletion: Parameters<LiveTenant["deleteSnapshot"]>[0]): Promise<void> {
+    await super.deleteSnapshot(deletion);
+    this.deleted.get(deletion.storageKey)?.();
+  }
+
+  deleteTriggerInNextStart(triggerId: string): void {
+    const { env } = this;
+    const RELEASES = new Proxy(env.RELEASES, {
+      get: (releases, name) => {
+        this.env = env;
+        this.deleteTrigger(triggerId);
+        return Reflect.get(releases, name).bind(releases);
+      },
+    });
+    this.env = { ...env, RELEASES };
+  }
+
   refuseNextDelete(): void {
     const { env } = this;
     const { STORE } = env;
