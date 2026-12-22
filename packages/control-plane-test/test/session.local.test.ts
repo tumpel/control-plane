@@ -39,6 +39,7 @@ test("a session runs its turn on the test host, snapshots its box and ends archi
   const lines = [
     JSON.stringify({ type: "user", text: "Say hello" }),
     JSON.stringify({ type: "assistant", text: "Hello" }),
+    JSON.stringify({ type: "result", subtype: "success", is_error: false, stop_reason: "end_turn", result: "Hello" }),
   ];
   await channel.send({ type: "TurnLines", turnId: offer.turnId, firstLineSeq: offer.lastLineSeq + 1, lines });
   await channel.send({
