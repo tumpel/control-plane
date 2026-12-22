@@ -5,10 +5,9 @@ import {
   ArbiterListQuerySchema,
   ArbiterPageSchema,
   ArbiterSchema,
-  ArchiveBulkSessionsInputSchema,
-  ArchiveBulkSessionsResultSchema,
   ArchiveSessionInputSchema,
   ArchiveSessionResultSchema,
+  BulkSessionIdsSchema,
   CancelTurnInputSchema,
   CancelTurnResultSchema,
   ChangeMergedEventSchema,
@@ -61,8 +60,6 @@ import {
   FollowEventsResultSchema,
   ForgetHostUsageInputSchema,
   ForgetHostUsageResultSchema,
-  GetBulkSessionsInputSchema,
-  GetBulkSessionsResultSchema,
   GetClaudeSetupInputSchema,
   GetClaudeSetupResultSchema,
   GetConnectorInputSchema,
@@ -194,6 +191,7 @@ import {
   ServeConnectorTokenResultSchema,
   SessionFilterSchema,
   SessionLifecycleTimeoutsSchema,
+  SessionSchema,
   SetBulkSessionTagsInputSchema,
   SetBulkSessionTagsResultSchema,
   SetLimitsInputSchema,
@@ -273,6 +271,16 @@ const SessionFilterInput = SessionFilterSchema.extend({
   title: z.string().min(1).max(128).optional(),
 });
 const ListSessionsInput = ListSessionsInputSchema.extend({ filter: SessionFilterInput });
+const ArchiveBulkSessionsInputSchema = ArchiveSessionInputSchema.omit({ sessionId: true }).extend(
+  BulkSessionIdsSchema.shape,
+);
+const ArchiveBulkSessionsResultSchema = z.object({
+  results: ArchiveSessionResultSchema.extend({ sessionId: ArchiveSessionInputSchema.shape.sessionId }).array().max(50),
+});
+const GetBulkSessionsInputSchema = ArchiveSessionInputSchema.pick({ tenantId: true }).extend(
+  BulkSessionIdsSchema.shape,
+);
+const GetBulkSessionsResultSchema = z.object({ sessions: SessionSchema.array().max(50) });
 const ReadPersonaSecretKeysInputSchema = GetPersonaInputSchema.pick({ tenantId: true, personaId: true });
 const ReadSecretSetKeysInputSchema = ReadPersonaSecretKeysInputSchema.pick({ tenantId: true }).extend({
   secretSetIds: StoredPersonaSchema.shape.secretSetIds,
