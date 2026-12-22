@@ -176,7 +176,7 @@ import {
   shortOf,
   type Unplaceable,
 } from "./placement";
-import { bootChoice, type LayerAbsence, PREBUILD_ARCHITECTURE } from "./prebuild-rules.ts";
+import { bootChoice, checkoutLayer, type LayerAbsence, PREBUILD_ARCHITECTURE } from "./prebuild-rules.ts";
 import { signerOf } from "./presign";
 import { cancelWakes } from "./rate-limit-wake.ts";
 import {
@@ -481,6 +481,10 @@ type SessionViewRow = SessionRow & {
   image_harness_layer_digest: string | null;
   layer_reason: string | null;
   layer_detail: string | null;
+  layer_prebuild_id: string | null;
+  layer_digest: string | null;
+  layer_key_input_digest: string | null;
+  layer_checkout_digest: string | null;
 };
 
 type PersonaRow = {
@@ -659,6 +663,8 @@ const selectSessionView = (db: DurableDb<typeof tenantSchema>) => {
     turnFullImages,
     turnLayeredImages,
     sessionPrebuildAbsences,
+    sessionPrebuildBoots,
+    sessionPrebuildCheckouts,
   } = tenantSchema;
   const tags = db
     .select({ tags: query<string>`json_group_array(${sessionTags.tag})` })
@@ -699,6 +705,10 @@ const selectSessionView = (db: DurableDb<typeof tenantSchema>) => {
       image_harness_layer_digest: turnLayeredImages.harnessLayerDigest,
       layer_reason: sessionPrebuildAbsences.reason,
       layer_detail: sessionPrebuildAbsences.detail,
+      layer_prebuild_id: sessionPrebuildBoots.prebuildId,
+      layer_digest: sessionPrebuildBoots.layerDigest,
+      layer_key_input_digest: sessionPrebuildBoots.keyInputDigest,
+      layer_checkout_digest: sessionPrebuildCheckouts.inputDigest,
     })
     .from(listedSession)
     .innerJoin(listedTurn, sessionLatestTurn(db))
@@ -713,7 +723,9 @@ const selectSessionView = (db: DurableDb<typeof tenantSchema>) => {
     .leftJoin(sessionOrigins, eq(sessionOrigins.sessionId, listedSession.sessionId))
     .leftJoin(turnFullImages, eq(turnFullImages.turnId, listedTurn.turnId))
     .leftJoin(turnLayeredImages, eq(turnLayeredImages.turnId, listedTurn.turnId))
-    .leftJoin(sessionPrebuildAbsences, eq(sessionPrebuildAbsences.sessionId, listedSession.sessionId));
+    .leftJoin(sessionPrebuildAbsences, eq(sessionPrebuildAbsences.sessionId, listedSession.sessionId))
+    .leftJoin(sessionPrebuildBoots, eq(sessionPrebuildBoots.sessionId, listedSession.sessionId))
+    .leftJoin(sessionPrebuildCheckouts, eq(sessionPrebuildCheckouts.sessionId, sessionPrebuildBoots.sessionId));
 };
 
 const ON_HOST = ["Starting", "Running", "Idle", "Stopping", "Suspended"];
@@ -872,13 +884,28 @@ const toSession = (tenantId: string, row: SessionViewRow, stale: StaleHosts): Se
     lastTurnAt: new Date(row.last_turn_at).toISOString(),
     lastTurn,
     lastTurnImage: lastTurnImage ?? undefined,
-    prebuildLayer:
-      row.layer_reason === null
-        ? undefined
-        : SessionPrebuildLayerSchema.parse({ layer: "None", reason: row.layer_reason, detail: row.layer_detail }),
+    prebuildLayer: prebuildLayerOf(row),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   });
+};
+
+const prebuildLayerOf = (row: SessionRow): z.infer<typeof SessionPrebuildLayerSchema> | undefined => {
+  if (row.layer_reason !== null)
+    return SessionPrebuildLayerSchema.parse({ layer: "None", reason: row.layer_reason, detail: row.layer_detail });
+  if (
+    row.layer_checkout_digest === null ||
+    row.layer_prebuild_id === null ||
+    row.layer_digest === null ||
+    row.layer_key_input_digest === null
+  )
+    return undefined;
+  const booted = {
+    prebuildId: row.layer_prebuild_id,
+    layerDigest: row.layer_digest,
+    keyInputDigest: row.layer_key_input_digest,
+  };
+  return checkoutLayer(booted, row.layer_checkout_digest);
 };
 
 const unknownTurnDetail = (hostId: string, heardAt: number): string =>
@@ -6955,7 +6982,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async turnEvent(tenantId: string, { turn, session }: OfferedTurn, message: TurnEvent): Promise<void> {
     const now = Date.now();
-    if (message.type === "TurnImageFetching" || message.type === "TurnRepositoryReady") return;
+    if (message.type === "TurnRepositoryReady") return this.recordCheckout(session.session_id, message);
+    if (message.type === "TurnImageFetching") return;
     if (turn.state !== "Running") return;
     if (message.type === "TurnLines")
       return this.appendLines(tenantId, session, turn, message.firstLineSeq, message.lines, now);
@@ -6982,6 +7010,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .run();
     }
     await this.requestSnapshot(tenantId, session, turn);
+  }
+
+  private recordCheckout(
+    sessionId: string,
+    { prebuildInputDigest }: Extract<TurnEvent, { type: "TurnRepositoryReady" }>,
+  ): void {
+    if (prebuildInputDigest === undefined) return;
+    const { sessionPrebuildCheckouts } = tenantSchema;
+    durableDb(this.ctx.storage, tenantSchema)
+      .insert(sessionPrebuildCheckouts)
+      .values({ sessionId, inputDigest: prebuildInputDigest })
+      .onConflictDoUpdate({ target: sessionPrebuildCheckouts.sessionId, set: { inputDigest: prebuildInputDigest } })
+      .run();
   }
 
   private snapshotAsked(turnId: string): boolean {
