@@ -690,11 +690,17 @@ test("a woken session keeps its Hit on its retained disk and reads the offered b
 });
 
 for (const reason of ["PoolExhausted", "HostUpdating"] as const) {
-  test(`a session whose wake was refused ${reason} finds the work of the other host when it returns`, async () => {
+  test(`a session whose wake was refused ${reason} finds the work of the other host when it returns`, async (t) => {
     const enrol = async (name: string) => {
       const { hostId, dial } = await enrolTestHost(run, "Paused", `${name}-${reason}`);
       const on = dial();
       after(() => on.close());
+      t.after(async () =>
+        must(
+          await run.api.POST("/v1/hosts/{hostId}/revoke", { params: { path: { hostId } } }),
+          "POST /v1/hosts/{hostId}/revoke",
+        ),
+      );
       await on.welcome;
       return { on, hostId };
     };
@@ -705,6 +711,7 @@ for (const reason of ["PoolExhausted", "HostUpdating"] as const) {
       );
     const first = await enrol("first");
     const second = await enrol("second");
+    t.after(() => place(host.hostId, "Open"));
     await place(host.hostId, "Paused");
     await place(first.hostId, "Open");
 
@@ -740,14 +747,10 @@ for (const reason of ["PoolExhausted", "HostUpdating"] as const) {
         await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt } }),
         "POST /v1/sessions/{sessionId}/turns",
       );
-    const runAndSuspend = async (on: typeof channel): Promise<TurnOffer> => {
-      const offer = await runTurn(on);
-      const { boxId } = await on.next("BoxSuspend");
-      await on.send({ type: "BoxSuspended", sessionId, boxId, diskBytes: 1 });
-      return offer;
-    };
 
-    const kept = await runAndSuspend(first.on);
+    const kept = await runTurn(first.on);
+    await first.on.next("BoxSuspend");
+    await first.on.send({ type: "BoxSuspended", sessionId, boxId: kept.boxId, diskBytes: 1 });
     await send("Refused");
     const refused = await first.on.next("TurnOffer");
     await place(first.hostId, "Paused");
@@ -760,17 +763,18 @@ for (const reason of ["PoolExhausted", "HostUpdating"] as const) {
       failedAt: new Date().toISOString(),
     });
     if (reason === "PoolExhausted") await send("Newer");
-    const newer = await runAndSuspend(second.on);
+    const newer = await runTurn(second.on);
+    const suspend = second.on.next("BoxSuspend");
+    const before = await Promise.race([first.on.next("BoxDiscard"), suspend]);
+    assert.deepEqual({ type: before.type, boxId: before.boxId }, { type: "BoxDiscard", boxId: kept.boxId });
+    await first.on.send({ type: "BoxGone", sessionId, boxId: kept.boxId });
+    await suspend;
+    await second.on.send({ type: "BoxSuspended", sessionId, boxId: newer.boxId, diskBytes: 1 });
 
     await place(second.hostId, "Paused");
     await place(first.hostId, "Open");
-    const discarded = first.on.next("BoxDiscard");
-    const returned = first.on.next("TurnOffer");
     await send("Returned");
-    const before = await Promise.race([discarded, returned]);
-    assert.deepEqual({ type: before.type, boxId: before.boxId }, { type: "BoxDiscard", boxId: kept.boxId });
-    await first.on.send({ type: "BoxGone", sessionId, boxId: kept.boxId });
-    const back = await returned;
+    const back = await first.on.next("TurnOffer");
     const [stored] = must(
       await run.api.GET("/v1/sessions/{sessionId}/snapshots", {
         params: { path: { sessionId }, query: { turnId: newer.turnId } },
@@ -783,12 +787,6 @@ for (const reason of ["PoolExhausted", "HostUpdating"] as const) {
     await finishTurn(back, first.on);
     must(await run.api.POST("/v1/sessions/{sessionId}/archive", session), "POST /v1/sessions/{sessionId}/archive");
     await first.on.send({ type: "BoxGone", sessionId, boxId: back.boxId });
-    for (const { hostId } of [first, second])
-      must(
-        await run.api.POST("/v1/hosts/{hostId}/revoke", { params: { path: { hostId } } }),
-        "POST /v1/hosts/{hostId}/revoke",
-      );
-    await place(host.hostId, "Open");
   });
 }
 
