@@ -315,7 +315,7 @@ export const emptyTurnDetails = {
   snapshotRequests: [],
 } satisfies Partial<TurnDetails>;
 
-const toSessionRecord = (row: typeof sessionRecords.$inferSelect): SessionRecord => ({
+export const toSessionRecord = (row: typeof sessionRecords.$inferSelect): SessionRecord => ({
   ...row,
   state: SessionStateSchema.parse(row.state),
   details: SessionDetailsSchema.parse(JSON.parse(row.details)),

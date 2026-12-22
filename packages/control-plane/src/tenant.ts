@@ -103,13 +103,7 @@ import {
   type SupervisorUpdates,
   supervisorUpdatesByHost,
 } from "./supervisor-updates";
-import {
-  type TableCopyList,
-  type TableCopyPage,
-  type TableCopySource,
-  tableCopyList,
-  tableCopyPage,
-} from "./table-copy.ts";
+import { type TableCopyList, type TableCopyPage, tableCopyList, tableCopyPage } from "./table-copy.ts";
 import { armLaterTenantAlarm, PLATFORM_ALARM_RETRY_LIMIT } from "./tenant-alarm.ts";
 import {
   serveTenantRequest,
@@ -591,19 +585,19 @@ export class Tenant extends TenantArbiters {
     if (!this.recoveryOn()) throw new Error(`recovery is not enabled for tenant ${this.tenantName()}`);
   }
 
-  private async tableCopySource(): Promise<TableCopySource> {
+  private async tableCopyDb(): Promise<DurableDb<typeof tenantSchema>> {
     await this.opened;
     const held = this.heldRefusal();
     if (held !== null) throw held;
-    return { db: durableDb(this.ctx.storage, tenantSchema), records: this.records };
+    return durableDb(this.ctx.storage, tenantSchema);
   }
 
   async tableCopyList(): Promise<TableCopyList> {
-    return tableCopyList(await this.tableCopySource());
+    return tableCopyList(await this.tableCopyDb());
   }
 
   async tableCopyPage(table: string, after: string): Promise<TableCopyPage | null> {
-    return tableCopyPage(await this.tableCopySource(), table, after);
+    return tableCopyPage(await this.tableCopyDb(), table, after);
   }
 
   async recoveryPreflight(at: string): Promise<Preflight> {

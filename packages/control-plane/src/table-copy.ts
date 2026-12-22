@@ -11,9 +11,9 @@ import {
   type SessionRecord,
   StoredEventSchema,
   type SubscriptionRecord,
-  type TenantRecords,
   type TriggerFiring,
   type TurnRecord,
+  toSessionRecord,
   toSubscriptionRecord,
   toTurnRecord,
 } from "./tenant-records.ts";
@@ -58,10 +58,7 @@ export type TableCopyList = {
 };
 export type TableCopyPage = Page & { table: string };
 
-export type TableCopySource = {
-  db: DurableDb<typeof schema>;
-  records: TenantRecords;
-};
+type TenantDb = DurableDb<typeof schema>;
 
 const canonical = (value: unknown): string =>
   JSON.stringify(value, (_key, each: unknown) =>
@@ -102,8 +99,7 @@ const fills = (template: string, prompt: string): boolean => {
   );
 };
 
-const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Compared[] } => {
-  const { db, records } = source;
+const comparedTables = (db: TenantDb): { copiedAt: number; tables: Compared[] } => {
   const { appliedAt: copiedAt } = db.get<{ appliedAt: number }>(
     sql`SELECT applied_at AS "appliedAt" FROM __migrations WHERE name = ${COPY_MIGRATION}`,
   );
@@ -111,6 +107,21 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
     sql`SELECT coalesce(max(event_id), 0) AS "lastEventId" FROM events`,
   );
   const since = (at: number | string | undefined): boolean => at !== undefined && new Date(at).getTime() > copiedAt;
+  const { sessionRecords, sessions, subscriptionRecords, subscriptions, turnRecords, turns } = schema;
+  const sessionsOf = (ids: string[]): SessionRecord[] =>
+    db.select().from(sessionRecords).where(inJsonList(sessionRecords.sessionId, ids)).all().map(toSessionRecord);
+  const turnsOf = (ids: string[]): TurnRecord[] =>
+    db.select().from(turnRecords).where(inJsonList(turnRecords.turnId, ids)).all().map(toTurnRecord);
+  const subscriptionsOf = (ids: string[]): SubscriptionRecord[] =>
+    db
+      .select()
+      .from(subscriptionRecords)
+      .where(inJsonList(subscriptionRecords.subscriptionId, ids))
+      .all()
+      .map(toSubscriptionRecord);
+  const sessionOf = (sessionId: string): SessionRecord | undefined => sessionsOf([sessionId])[0];
+  const turnOf = (turnId: string | undefined): TurnRecord | undefined =>
+    turnId === undefined ? undefined : turnsOf([turnId])[0];
   const oldSession = (sessionId: string) =>
     db.select().from(schema.sessions).where(eq(schema.sessions.sessionId, sessionId)).get();
 
@@ -134,7 +145,7 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
           const held = owners.get(id);
           if (held === undefined) {
             const sessionId = owner.sessionOf?.(id) ?? undefined;
-            const lost = sessionId !== undefined && records.session(sessionId) === null;
+            const lost = sessionId !== undefined && sessionOf(sessionId) === undefined;
             if (owner.sessionOf !== undefined && (sessionId === undefined || oldSession(sessionId) === undefined))
               result.later.push({ ...finding, reasons: ["OwnerGoneBeforeCopy"] });
             else if (lost) result.different.push({ ...finding, missingSession: sessionId });
@@ -147,14 +158,14 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
           }
           const fields = differing(was, place(held, was), ["row", owner.key]);
           if (fields.length === 0) continue;
-          const rules = later.filter((rule) => rule.holds(held, was));
           const covers = (rule: Rule<Now, Old["$inferSelect"] & Row>, field: string): boolean =>
             rule.fields?.includes(field) ?? true;
+          const rules = later.filter((rule) => fields.some((field) => covers(rule, field)) && rule.holds(held, was));
           const unexplained = fields.filter((field) => !rules.some((rule) => covers(rule, field)));
           if (unexplained.length > 0) result.different.push({ ...finding, fields: unexplained });
           else {
-            const reasons = rules.filter((rule) => fields.some((field) => covers(rule, field)));
-            result.later.push({ ...finding, fields, reasons: [...new Set(reasons.map(({ reason }) => reason))] });
+            const reasons = [...new Set(rules.map(({ reason }) => reason))];
+            result.later.push({ ...finding, fields, reasons });
           }
         }
         return result;
@@ -200,12 +211,9 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
     },
   });
 
-  const { sessions, subscriptionRecords, subscriptions, turnRecords, turns } = schema;
-  const turnsOf = (ids: string[]): TurnRecord[] =>
-    db.select().from(turnRecords).where(inJsonList(turnRecords.turnId, ids)).all().map(toTurnRecord);
   const inSession = into<SessionRecord>({
     key: "sessionId",
-    load: (ids) => records.sessions(ids).map((session) => [session.sessionId, session]),
+    load: (ids) => sessionsOf(ids).map((session) => [session.sessionId, session]),
     sessionOf: (id) => id,
   });
   const inTurn = into<TurnRecord>({
@@ -215,13 +223,7 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
   });
   const inSubscription = into<SubscriptionRecord>({
     key: "subscriptionId",
-    load: (ids) =>
-      db
-        .select()
-        .from(subscriptionRecords)
-        .where(inJsonList(subscriptionRecords.subscriptionId, ids))
-        .all()
-        .map((row) => [row.subscriptionId, toSubscriptionRecord(row)]),
+    load: (ids) => subscriptionsOf(ids).map((subscription) => [subscription.subscriptionId, subscription]),
     sessionOf: (id) => db.select().from(subscriptions).where(eq(subscriptions.subscriptionId, id)).get()?.sessionId,
   });
 
@@ -334,7 +336,8 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
       if (wake === undefined) return undefined;
       if (wake.target === null)
         return wake.at !== null && fired({ triggerId: id, deliveryId: wake.at }) ? "WakeFired" : undefined;
-      const session = records.presentSession(wake.target);
+      const session = sessionOf(wake.target);
+      if (session === undefined) return undefined;
       if (archivedSince.holds(session)) return "SessionArchived";
       const sent = promptsSince(session).filter((prompt) => fills(wake.prompt, prompt));
       return sent.length >= goneWith(wake.target, wake.prompt) ? "WakeFired" : undefined;
@@ -348,14 +351,12 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
     const held = and(eq(hostHeldBoxes.hostId, hostId), eq(hostHeldBoxes.holderId, sessionId));
     return hostHeard(hostId) && db.select().from(hostHeldBoxes).where(held).get() === undefined;
   };
-  const turnOf = (turnId: string | undefined): TurnRecord | null =>
-    turnId === undefined ? null : records.turn(turnId);
   const oldTurn = (turnId: string) => db.select().from(turns).where(eq(turns.turnId, turnId)).get();
   const placedSince = ({ hostId, details }: TurnRecord): boolean =>
     details.handovers.some((handover) => handover.hostId === hostId && since(handover.createdAt));
   const lastRuns = ({ details }: SessionRecord): TurnRecord[] => {
     const newest = turnOf(details.newestTurnId);
-    return [newest, turnOf(newest?.details.previousHandoverTurnId)].filter((turn) => turn !== null);
+    return [newest, turnOf(newest?.details.previousHandoverTurnId)].filter((turn) => turn !== undefined);
   };
   const placedTurn = (session: SessionRecord): TurnRecord | undefined =>
     lastRuns(session).find(
@@ -743,7 +744,7 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
       later: [
         {
           reason: "SessionStateChanged",
-          holds: ({ sessionId }) => since(records.session(sessionId)?.enteredAt),
+          holds: ({ sessionId }) => since(sessionOf(sessionId)?.enteredAt),
         },
         { reason: "BoxGone", holds: ({ hostId, sessionId }) => boxGone(hostId, sessionId) },
         {
@@ -779,7 +780,8 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
           reason: "SnapshotAnswered",
           fields: [ROW],
           holds: ({ sessionId }, was) => {
-            const session = records.presentSession(sessionId);
+            const session = sessionOf(sessionId);
+            if (session === undefined) return false;
             const { snapshots, snapshotFailures } = session.details;
             return (
               [...snapshots, ...snapshotFailures].some(({ snapshotId }) => snapshotId === was.snapshotId) ||
@@ -798,8 +800,8 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
           reason: "DeliveryCancelled",
           fields: [ROW],
           holds: ({ updatedAt }, { subscriptionId }) => {
-            const subscription = records.subscription(subscriptionId);
-            return since(updatedAt) && subscription !== null && pausedSince.holds(subscription);
+            const [subscription] = subscriptionsOf([subscriptionId]);
+            return since(updatedAt) && subscription !== undefined && pausedSince.holds(subscription);
           },
         },
       ],
@@ -869,7 +871,7 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
         {
           reason: "TurnRanOn",
           fields: [ROW],
-          holds: ({ sessionId }) => since(records.presentSession(sessionId).lastTurnAt),
+          holds: ({ sessionId }) => since(sessionOf(sessionId)?.lastTurnAt),
         },
         { ...pausedSince, fields: [ROW] },
       ],
@@ -983,13 +985,13 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
     addedTo(schema.turnRecords, schema.turnRecords.turnId, {
       writtenAt: schema.turnRecords.updatedAt,
       follows: (turnId) => {
-        const turn = records.presentTurn(turnId);
-        const { previousTurnId } = turn.details;
+        const turn = turnOf(turnId);
+        const previousTurnId = turn?.details.previousTurnId;
         if (previousTurnId !== undefined && oldTurn(previousTurnId) === undefined) return true;
         const newestBefore = db
           .select()
           .from(turns)
-          .where(eq(turns.sessionId, turn.sessionId))
+          .where(eq(turns.sessionId, turn?.sessionId ?? ""))
           .orderBy(desc(turns.createdAt), desc(rowId(turns)))
           .limit(1)
           .get();
@@ -1027,15 +1029,15 @@ const comparedTables = (source: TableCopySource): { copiedAt: number; tables: Co
   return { copiedAt, tables };
 };
 
-export const tableCopyList = (source: TableCopySource): TableCopyList => {
-  const { copiedAt, tables } = comparedTables(source);
+export const tableCopyList = (db: TenantDb): TableCopyList => {
+  const { copiedAt, tables } = comparedTables(db);
   return {
     copiedAt,
     tables: tables.map(({ table, side, leftBehind }) => ({ table: getTableName(table), side, leftBehind })),
   };
 };
 
-export const tableCopyPage = (source: TableCopySource, table: string, after: string): TableCopyPage | null => {
-  const compared = comparedTables(source).tables.find((each) => getTableName(each.table) === table);
+export const tableCopyPage = (db: TenantDb, table: string, after: string): TableCopyPage | null => {
+  const compared = comparedTables(db).tables.find((each) => getTableName(each.table) === table);
   return compared === undefined ? null : { table, ...compared.page(after) };
 };
