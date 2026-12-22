@@ -366,7 +366,7 @@ export const TOOLS: ToolDefinition[] = [
     "GET",
     "/v1/hosts/usage",
     HostUsageListQuerySchema,
-    "List the box slots and last reported usage of each host of the tenant that has connected since it enrolled and is not revoked. Returns hostId, boxCapacity, boxesRunning (the tenant's Offered and Running turns on the host), boxesWarm (its Idle and Stopping boxes), freeSlots (the smaller of its unused box slots and the default-size boxes that still fit its memory and disk reservation limits), loadAverage, memoryAvailableMib, the disk and memory budgets and what boxes hold of them, with the memory of boxes offered since its last report counted as held, and updatedAt, when the last Hello or Heartbeat arrived.",
+    "List the box slots and last reported usage of each host of the tenant that has connected since it enrolled and is not revoked. Returns hostId, boxCapacity, boxesRunning (its boxes that run a turn or a Claude setup, and any other box the host still holds), boxesWarm (its Idle and Stopping boxes), freeSlots (the smaller of its unused box slots and the default-size boxes that still fit its memory and disk reservation limits), loadAverage, memoryAvailableMib, the disk and memory budgets and what boxes hold of them, with the memory of boxes offered since its last report counted as held, and updatedAt, when the last Hello or Heartbeat arrived.",
   ),
   rest(
     "tumpel_host_get",

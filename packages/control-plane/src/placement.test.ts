@@ -236,9 +236,17 @@ test("free slots use the smaller of box capacity and default box reservation hea
   assert.equal(freeSlots(firstBox, HOST), 1);
 });
 
-test("a host is refused only when the box's memory does not fit its budget, whatever its box slots", () => {
-  const usage = (hostId: string, memoryHeldMib: number) =>
-    usageOf(hostId, { boxCapacity: 2, boxesRunning: 5, memoryBudgetMib: 10_240, memoryHeldMib });
+test("a host whose slots are all held takes a box only once an idle one goes", () => {
+  const full = usageOf(HOST.hostId, { boxCapacity: 2, boxesRunning: 1, boxesWarm: 1 });
+  const place = (evictable: boolean) =>
+    placeSession([HOST], [full], AMD64_IMAGES, () => BOX, [heldBox("idle", HOST.hostId, evictable, 1)]);
+  assert.deepEqual(reasons(place(false)), [[HOST.name, "Full"]]);
+  const making = place(true);
+  assert.deepEqual(making.kind === "Placed" && making.evict.map(({ sessionId }) => sessionId), ["idle"]);
+});
+
+test("a host is refused when the box's memory does not fit its budget", () => {
+  const usage = (hostId: string, memoryHeldMib: number) => usageOf(hostId, { memoryBudgetMib: 10_240, memoryHeldMib });
   const fits = { ...HOST, hostId: "fits", name: "fits" };
   const tight = { ...HOST, hostId: "tight", name: "tight" };
   const box = { boxMemoryMib: 2048, boxDiskMib: BoxDiskLimit.DefaultMib };

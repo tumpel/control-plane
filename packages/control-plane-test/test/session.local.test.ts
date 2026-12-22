@@ -858,6 +858,49 @@ test("a woken session keeps its Hit on its retained disk and reads the offered b
   await place("Open");
 });
 
+test("a turn the host has no slot for waits, and one it refuses for lack of room runs once after a box is freed", async () => {
+  await channel.beat({ sessionIds: ["first-box", "second-box"], turnIds: [] });
+  const { session } = must(
+    await run.api.POST("/v1/sessions", {
+      body: {
+        personaId: personas.agent?.personaId ?? "",
+        repository: "ct-owner/sandbox",
+        model: "haiku",
+        prompt: "Wait for a slot",
+        tags: [run.prefix.slice(0, -1)],
+      },
+    }),
+    "POST /v1/sessions",
+  );
+  run.ledger.record("Session", session.sessionId);
+  assert.equal(session.state, "Queued");
+
+  await channel.beat({ sessionIds: ["first-box"], turnIds: [] });
+  const refused = await channel.next("TurnOffer");
+  await channel.send({
+    type: "TurnFailed",
+    turnId: refused.turnId,
+    reason: "PoolExhausted",
+    detail: "all 2 TAP devices of this host are held by boxes",
+    failedAt: new Date().toISOString(),
+  });
+  const path = { params: { path: { sessionId: session.sessionId } } };
+  const turns = async () =>
+    must(await run.api.GET("/v1/sessions/{sessionId}/turns", path), "GET /v1/sessions/{sessionId}/turns").items.map(
+      ({ turnId, state }) => ({ turnId, state }),
+    );
+  assert.deepEqual(await turns(), [{ turnId: refused.turnId, state: "Offered" }]);
+
+  await channel.beat({ sessionIds: [], turnIds: [] });
+  const ran = await runTurn();
+  assert.deepEqual(await turns(), [{ turnId: ran.turnId, state: "Completed" }]);
+  assert.equal(ran.turnId, refused.turnId);
+
+  must(await run.api.POST("/v1/sessions/{sessionId}/archive", path), "POST /v1/sessions/{sessionId}/archive");
+  await channel.next("BoxDiscard");
+  await channel.send({ type: "BoxGone", sessionId: session.sessionId, boxId: ran.boxId });
+});
+
 test("a session finds its newest work on a host that refused its wake and lost the first discard", async (t) => {
   const refusedWake = await startOwnTenantRun("refused-wake");
   const { api, ledger, prefix } = refusedWake;
@@ -916,16 +959,18 @@ test("a session finds its newest work on a host that refused its wake and lost t
     const { turnId } = await on.next("TurnOffer");
     const failedAt = new Date().toISOString();
     await on.send({ type: "TurnFailed", turnId, reason, detail: "this host took no turn", failedAt });
+    return turnId;
   };
 
   const kept = await runTurn(before);
   await suspend(before, kept.boxId);
-  await send("Refused");
+  await send("Newer");
   await place(first.hostId, "Paused");
   await place(second.hostId, "Open");
-  await refuse(before, "PoolExhausted");
-  await send("Newer");
+  const refused = await refuse(before, "PoolExhausted");
+  await other.beat({ sessionIds: [], turnIds: [] });
   const newer = await other.next("TurnOffer");
+  assert.equal(newer.turnId, refused);
   const lost = await before.next("BoxDiscard");
   assert.equal(lost.boxId, kept.boxId);
 
