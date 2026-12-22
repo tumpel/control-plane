@@ -1118,6 +1118,14 @@ export const sessionPrebuildCheckouts = sqliteTable("session_prebuild_checkouts"
   inputDigest: text("input_digest").notNull(),
 });
 
+export const sessionPrebuildOffers = sqliteTable("session_prebuild_offers", {
+  sessionId: text("session_id")
+    .primaryKey()
+    .references((): AnySQLiteColumn => sessions.sessionId, { onDelete: "cascade" }),
+  turnId: text("turn_id").notNull(),
+  choice: text("choice").notNull(),
+});
+
 export const sessionPrebuildOptOuts = sqliteTable("session_prebuild_opt_outs", {
   sessionId: text("session_id")
     .primaryKey()

@@ -359,6 +359,7 @@ type BootDecision =
   | { kind: "Layer"; layer: BootLayer }
   | { kind: "Plain"; reason: LayerAbsence; detail: string }
   | { kind: "BaseImageGone"; prebuildConfigurationId: string; detail: string };
+type OfferedBoot = Exclude<BootDecision, { kind: "BaseImageGone" }>;
 
 const SETUP_PERSONA_NAME = "prebuild setup";
 
@@ -6926,7 +6927,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .limit(1)
       .all();
     this.recordImage(turnId, guest.image, now);
-    if (boot !== null) this.recordBoot(session.session_id, guest.harnessVersion, boot, now);
+    if (boot !== null) this.offerBoot(session.session_id, turnId, guest.harnessVersion, boot);
     const credentialSeconds = turnCredentialSeconds(settings);
     const snapshots = await this.downloads(stored, credentialSeconds, now);
     const prebuildLayers =
@@ -7073,27 +7074,37 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  private recordBoot(
-    sessionId: string,
-    harnessVersion: string,
-    boot: Exclude<BootDecision, { kind: "BaseImageGone" }>,
-    now: number,
-  ): void {
-    const { sessions, sessionPrebuildBoots, sessionPrebuildAbsences } = tenantSchema;
+  private offerBoot(sessionId: string, turnId: string, harnessVersion: string, boot: OfferedBoot): void {
+    const { sessions, sessionPrebuildOffers } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
-    this.ctx.storage.transactionSync(() => {
-      db.update(sessions).set({ harnessVersion }).where(eq(sessions.sessionId, sessionId)).run();
-      db.delete(sessionPrebuildBoots).where(eq(sessionPrebuildBoots.sessionId, sessionId)).run();
-      db.delete(sessionPrebuildAbsences).where(eq(sessionPrebuildAbsences.sessionId, sessionId)).run();
-      if (boot.kind === "Layer") {
-        const { prebuildId, layerDigest, keyInputDigest } = boot.layer;
-        db.insert(sessionPrebuildBoots).values({ sessionId, prebuildId, layerDigest, keyInputDigest }).run();
-        return;
-      }
-      db.insert(sessionPrebuildAbsences)
-        .values({ sessionId, reason: boot.reason, detail: boot.detail, createdAt: now })
-        .run();
-    });
+    const offered = { turnId, choice: JSON.stringify(boot) };
+    db.update(sessions).set({ harnessVersion }).where(eq(sessions.sessionId, sessionId)).run();
+    db.insert(sessionPrebuildOffers)
+      .values({ sessionId, ...offered })
+      .onConflictDoUpdate({ target: sessionPrebuildOffers.sessionId, set: offered })
+      .run();
+  }
+
+  private recordBoot({ session_id: sessionId, turn_id: turnId }: TurnRow, retainedDisk: boolean, now: number): void {
+    const { sessionPrebuildOffers, sessionPrebuildBoots, sessionPrebuildAbsences } = tenantSchema;
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const offered = db
+      .delete(sessionPrebuildOffers)
+      .where(and(eq(sessionPrebuildOffers.sessionId, sessionId), eq(sessionPrebuildOffers.turnId, turnId)))
+      .returning({ choice: sessionPrebuildOffers.choice })
+      .get();
+    if (offered === undefined || retainedDisk) return;
+    const boot: OfferedBoot = JSON.parse(offered.choice);
+    db.delete(sessionPrebuildBoots).where(eq(sessionPrebuildBoots.sessionId, sessionId)).run();
+    db.delete(sessionPrebuildAbsences).where(eq(sessionPrebuildAbsences.sessionId, sessionId)).run();
+    if (boot.kind === "Layer") {
+      const { prebuildId, layerDigest, keyInputDigest } = boot.layer;
+      db.insert(sessionPrebuildBoots).values({ sessionId, prebuildId, layerDigest, keyInputDigest }).run();
+      return;
+    }
+    db.insert(sessionPrebuildAbsences)
+      .values({ sessionId, reason: boot.reason, detail: boot.detail, createdAt: now })
+      .run();
   }
 
   private async personaFiles(
@@ -7354,6 +7365,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .set({ state: "Running", updatedAt: now })
         .where(eq(sessions.sessionId, turn.session_id))
         .run();
+      this.recordBoot(turn, message.retainedDisk === true, now);
       this.appendEvent({ event: "TurnStarted", turnId: turn.turn_id, sessionId: turn.session_id }, now);
       this.prebuildBuilding(turn.session_id, now);
     });
@@ -7397,9 +7409,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     session: SessionRow,
     { prebuildInputDigest }: Extract<TurnEvent, { type: "TurnRepositoryReady" }>,
   ): void {
-    if (prebuildInputDigest === undefined || !IN_FLIGHT.includes(turn.state) || turn.box_id !== session.box_id) return;
-    const { sessionPrebuildBoots, sessionPrebuildCheckouts } = tenantSchema;
+    if (!IN_FLIGHT.includes(turn.state) || turn.box_id !== session.box_id) return;
+    const { sessionPrebuildBoots, sessionPrebuildCheckouts, suspendedDisks } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
+    db.delete(suspendedDisks).where(eq(suspendedDisks.sessionId, session.session_id)).run();
+    if (prebuildInputDigest === undefined) return;
     db.insert(sessionPrebuildCheckouts)
       .select(
         db
