@@ -111,7 +111,7 @@ const timedOut = (
     return {
       kind: "Fail",
       reason: "SetupUrlMissing",
-      detail: `the box of Claude setup ${claudeSetupId} printed no sign-in URL within claudeSetupUrlBudgetSeconds ${budgets.claudeSetupUrlBudgetSeconds}; check that the host fetched the pinned ${SETUP_CREDENTIALS[harness].name} image and can reach its sign-in page, then ${START_AGAIN}`,
+      detail: `the box of Claude setup ${claudeSetupId} printed no sign-in URL within claudeSetupUrlBudgetSeconds ${budgets.claudeSetupUrlBudgetSeconds}; check that the host fetched the current release's ${SETUP_CREDENTIALS[harness].name} image and can reach its sign-in page, then ${START_AGAIN}`,
     };
   }
   if (phase === "AwaitingCode" && harness === "Codex") {
