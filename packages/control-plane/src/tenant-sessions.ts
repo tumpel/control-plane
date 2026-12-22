@@ -367,6 +367,13 @@ type BootDecision =
   | { kind: "Layer"; layer: BootLayer }
   | { kind: "Plain"; reason: LayerAbsence; detail: string }
   | { kind: "BaseImageGone"; prebuildConfigurationId: string; detail: string };
+type OfferedBoot = Exclude<BootDecision, { kind: "BaseImageGone" }>;
+
+const offeredBoot = (boot: OfferedBoot): TurnDetails["offeredBoot"] => {
+  if (boot.kind === "Plain") return boot;
+  const { prebuildId, layerDigest, keyInputDigest } = boot.layer;
+  return { kind: "Layer", layer: { prebuildId, layerDigest, keyInputDigest } };
+};
 
 const SETUP_PERSONA_NAME = "prebuild setup";
 
@@ -5784,6 +5791,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         unheldHeartbeats: 0,
         details: {
           image: bootedImage(guest.image),
+          offeredBoot: boot === null ? undefined : offeredBoot(boot),
           handovers: [
             ...handovers,
             {
@@ -5806,7 +5814,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
           ],
         },
       });
-      if (boot !== null) this.recordBoot(session.session_id, guest.harnessVersion, boot, now);
+      if (boot !== null) this.records.updateSession(session.session_id, { harnessVersion: guest.harnessVersion });
       return true;
     });
     if (!handedOver) return { kind: "Withdrawn" };
@@ -5951,24 +5959,17 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
   }
 
-  private recordBoot(
-    sessionId: string,
-    harnessVersion: string,
-    boot: Exclude<BootDecision, { kind: "BaseImageGone" }>,
-    now: number,
-  ): void {
-    const layer = boot.kind === "Layer" ? boot.layer : undefined;
+  private recordBoot({ turn_id: turnId, session_id: sessionId }: TurnRow, retainedDisk: boolean, now: number): void {
+    const { offeredBoot: boot } = this.records.presentTurn(turnId).details;
+    if (boot === undefined) return;
+    this.records.updateTurn(turnId, { details: { offeredBoot: undefined } });
+    if (retainedDisk) return;
     this.records.updateSession(sessionId, {
-      harnessVersion,
       details: {
-        prebuildBoot: layer && {
-          prebuildId: layer.prebuildId,
-          layerDigest: layer.layerDigest,
-          keyInputDigest: layer.keyInputDigest,
-        },
-        checkoutDigest: undefined,
+        prebuildBoot: boot.kind === "Layer" ? boot.layer : undefined,
         prebuildAbsence:
           boot.kind === "Plain" ? { reason: boot.reason, detail: boot.detail, createdAt: now } : undefined,
+        checkoutDigest: undefined,
       },
     });
   }
@@ -6216,6 +6217,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.records.updateTurn(turn.turn_id, { state: "Running", updatedAt: now });
       if (this.records.presentSession(turn.session_id).state !== "Running")
         this.records.updateSession(turn.session_id, { state: "Running", updatedAt: now });
+      this.recordBoot(turn, message.retainedDisk === true, now);
       this.appendEvent({ event: "TurnStarted", turnId: turn.turn_id, sessionId: turn.session_id }, now);
       this.prebuildBuilding(turn.session_id, now);
     });
@@ -6253,9 +6255,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
     session: SessionRow,
     { prebuildInputDigest }: Extract<TurnEvent, { type: "TurnRepositoryReady" }>,
   ): void {
-    if (prebuildInputDigest === undefined || !IN_FLIGHT.includes(turn.state) || turn.box_id !== session.box_id) return;
-    if (this.records.presentSession(session.session_id).details.prebuildBoot === undefined) return;
-    this.records.updateSession(session.session_id, { details: { checkoutDigest: prebuildInputDigest } });
+    if (!IN_FLIGHT.includes(turn.state) || turn.box_id !== session.box_id) return;
+    const { prebuildBoot, checkoutDigest } = this.records.presentSession(session.session_id).details;
+    this.records.updateSession(session.session_id, {
+      retainedDiskBytes: 0,
+      details: {
+        suspendedBox: undefined,
+        checkoutDigest: prebuildBoot === undefined ? undefined : (prebuildInputDigest ?? checkoutDigest),
+      },
+    });
   }
 
   protected releaseConnectors(): void {

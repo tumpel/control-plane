@@ -304,6 +304,14 @@ SELECT
         'kind', 'Layered', 'baseImageDigest', layered.base_image_digest, 'harnessLayerDigest', layered.harness_layer_digest
       )
     END,
+    'offeredBoot', CASE json_extract(offer.choice, '$.kind')
+      WHEN 'Layer' THEN json_object('kind', 'Layer', 'layer', json_object(
+        'prebuildId', json_extract(offer.choice, '$.layer.prebuildId'),
+        'layerDigest', json_extract(offer.choice, '$.layer.layerDigest'),
+        'keyInputDigest', json_extract(offer.choice, '$.layer.keyInputDigest')
+      ))
+      ELSE json(offer.choice)
+    END,
     'failure', CASE WHEN failure.turn_id IS NOT NULL THEN json_object(
       'reason', failure.reason, 'detail', failure.detail, 'failedAt', failure.failed_at, 'createdAt', failure.created_at,
       'offered', json(CASE t.offer_sent WHEN 1 THEN 'true' ELSE 'false' END)
@@ -346,6 +354,7 @@ LEFT JOIN turn_callers caller ON caller.turn_id = t.turn_id
 LEFT JOIN turn_warnings warning ON warning.turn_id = t.turn_id
 LEFT JOIN turn_full_images whole ON whole.turn_id = t.turn_id
 LEFT JOIN turn_layered_images layered ON layered.turn_id = t.turn_id
+LEFT JOIN session_prebuild_offers offer ON offer.turn_id = t.turn_id
 LEFT JOIN turn_failures failure ON failure.turn_id = t.turn_id
 LEFT JOIN turn_folds fold ON fold.turn_id = t.turn_id
 LEFT JOIN turn_cancels cancel ON cancel.turn_id = t.turn_id AND s.state != 'Archived'

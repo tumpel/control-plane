@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
 const migrations = new URL("../migrations/tenant/", import.meta.url);
-const COPY = "0161_tenant_records.sql";
+const COPY = "0162_tenant_records.sql";
 
 const databaseBefore = (migration: string): DatabaseSync => {
   const db = new DatabaseSync(":memory:");
@@ -102,6 +102,21 @@ const replaced: Record<string, { was?: string; now: string }> = {
   session_prebuild_checkouts: {
     now: `SELECT session_id, ${at("checkoutDigest")} FROM session_records r WHERE ${at("checkoutDigest")} IS NOT NULL`,
   },
+  session_prebuild_offers: {
+    was: `SELECT session_id, turn_id, ${[
+      "kind",
+      "layer.prebuildId",
+      "layer.layerDigest",
+      "layer.keyInputDigest",
+      "reason",
+      "detail",
+    ]
+      .map((path) => `json_extract(choice, '$.${path}')`)
+      .join(", ")} FROM session_prebuild_offers`,
+    now: `SELECT session_id, turn_id, ${at("offeredBoot.kind")}, ${at("offeredBoot.layer.prebuildId")},
+      ${at("offeredBoot.layer.layerDigest")}, ${at("offeredBoot.layer.keyInputDigest")}, ${at("offeredBoot.reason")},
+      ${at("offeredBoot.detail")} FROM turn_records r WHERE ${at("offeredBoot")} IS NOT NULL`,
+  },
   session_lifecycle_dues: {
     was: "SELECT session_id, updated_at FROM sessions WHERE session_id IN (SELECT session_id FROM session_lifecycle_dues)",
     now: "SELECT session_id, entered_at FROM session_records WHERE state = 'Idle'",
@@ -147,7 +162,11 @@ const replaced: Record<string, { was?: string; now: string }> = {
       WHERE ${at("resend")} IS NOT NULL`,
   },
   turn_folds: { now: `SELECT e.value, r.turn_id FROM ${turn("foldedTurnIds")}` },
-  turn_cancels: { now: `SELECT turn_id FROM turn_records r WHERE is_open = 1 AND ${at("cancelRequested")}` },
+  turn_cancels: {
+    was: `SELECT turn_id FROM turn_cancels JOIN turns USING (turn_id) JOIN sessions s USING (session_id)
+      WHERE s.state != 'Archived'`,
+    now: `SELECT turn_id FROM turn_records r WHERE is_open = 1 AND ${at("cancelRequested")}`,
+  },
   turn_callers: { now: `SELECT turn_id, ${at("caller")} FROM turn_records r WHERE ${at("caller")} IS NOT NULL` },
   turn_goals: {
     was: "SELECT turn_id, goal FROM turn_goals",
@@ -348,9 +367,10 @@ test("the copy gives a session its turns in order, the open ones, and its newest
     read(
       db,
       `SELECT session_id, is_open, last_turn_id, last_turn_state, ${at("turnIds")}, ${at("openTurnIds")} FROM session_records r
-        WHERE session_id IN ('running', 'idle', 'stopping', 'archived')`,
+        WHERE session_id IN ('running', 'idle', 'stopping', 'archived', 'archived with a turn')`,
     ),
     [
+      '["archived with a turn",1,"w1","Open","[\\"w1\\"]","[\\"w1\\"]"]',
       '["archived",0,"a1","Completed","[\\"a1\\"]","[]"]',
       '["idle",1,"i1","Failed","[\\"i1\\",\\"i2\\",\\"i3\\"]","[]"]',
       '["running",1,"r2","Open","[\\"r1\\",\\"r3\\",\\"r2\\"]","[\\"r3\\",\\"r2\\"]"]',
@@ -362,6 +382,7 @@ test("the copy gives a session its turns in order, the open ones, and its newest
     '["r3","Snapshotting",175]',
     '["s1","Offered",390]',
     '["t1","Ended",480]',
+    '["w1","Waiting",96]',
   ]);
   assert.deepEqual(read(db, "SELECT name, session_id FROM session_record_names WHERE name = 'brave otter'"), [
     '["brave otter","running"]',

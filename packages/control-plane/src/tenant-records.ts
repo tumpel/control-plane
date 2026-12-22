@@ -51,6 +51,12 @@ const SnapshotRequestSchema = z.strictObject({
   createdAt: z.number(),
 });
 
+const PrebuildBootSchema = z.strictObject({
+  prebuildId: z.string(),
+  layerDigest: z.string(),
+  keyInputDigest: z.string(),
+});
+
 const SessionDetailsSchema = z.strictObject({
   name: z.string().optional(),
   endpoint: z.string(),
@@ -71,9 +77,7 @@ const SessionDetailsSchema = z.strictObject({
   suspendedBox: z.strictObject({ boxId: z.string(), retainedAt: z.number(), lastUsedAt: z.number() }).optional(),
   prebuildOptOut: z.boolean(),
   prebuildAbsence: z.strictObject({ reason: z.string(), detail: z.string(), createdAt: z.number() }).optional(),
-  prebuildBoot: z
-    .strictObject({ prebuildId: z.string(), layerDigest: z.string(), keyInputDigest: z.string() })
-    .optional(),
+  prebuildBoot: PrebuildBootSchema.optional(),
   checkoutDigest: z.string().optional(),
   snapshots: z.array(StoredSnapshotSchema),
   snapshotFailures: z.array(FailedSnapshotSchema),
@@ -108,6 +112,12 @@ const TurnDetailsSchema = z.strictObject({
   caller: RequestCallerSchema.optional(),
   warning: z.string().optional(),
   image: TurnImageSchema.optional(),
+  offeredBoot: z
+    .discriminatedUnion("kind", [
+      z.strictObject({ kind: z.literal("Layer"), layer: PrebuildBootSchema }),
+      z.strictObject({ kind: z.literal("Plain"), reason: z.string(), detail: z.string() }),
+    ])
+    .optional(),
   failure: z
     .strictObject({
       reason: FailureReasonSchema,

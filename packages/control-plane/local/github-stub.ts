@@ -1,4 +1,4 @@
-import { generateKeyPairSync, verify } from "node:crypto";
+import { createHash, generateKeyPairSync, verify } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { newId } from "../src/id.ts";
@@ -7,6 +7,16 @@ const APP = { id: 1, slug: "tumpel-local", clientId: "Iv1.tumpel-local", botId: 
 const USER = { id: 1001, login: "local-user", type: "User" };
 const INSTALLATION = { id: 2001, account: USER, permissions: { metadata: "read", contents: "write" } };
 const REPOSITORY = { name: "sandbox", owner: { login: USER.login }, default_branch: "main", private: false };
+const REPOSITORY_ROUTE = `GET /repos/${USER.login}/${REPOSITORY.name}`;
+const DEVCONTAINER = JSON.stringify({
+  onCreateCommand: "npm ci",
+  customizations: { tumpel: { prebuild: { cacheKey: { files: ["package-lock.json"] } } } },
+});
+const sha = (of: string): string => createHash("sha1").update(of).digest("hex");
+const TREE = [
+  { path: ".devcontainer/devcontainer.json", type: "blob", sha: sha(DEVCONTAINER) },
+  { path: "package-lock.json", type: "blob", sha: sha("package-lock.json") },
+];
 
 const reply = (outgoing: ServerResponse, status: number, body: unknown): void => {
   outgoing.writeHead(status, { "content-type": "application/json" });
@@ -68,6 +78,15 @@ export const listenGitHubStub = async (): Promise<string> => {
     if (route === "GET /installation/repositories" && bearer(incoming, installationToken)) {
       const html_url = `https://github.com/${USER.login}/${REPOSITORY.name}`;
       return reply(outgoing, 200, { total_count: 1, repositories: [{ ...REPOSITORY, html_url }] });
+    }
+    if (route === `${REPOSITORY_ROUTE}/commits/${REPOSITORY.default_branch}` && bearer(incoming, installationToken)) {
+      return reply(outgoing, 200, { sha: sha("commit"), commit: { tree: { sha: sha("tree") } } });
+    }
+    if (route === `${REPOSITORY_ROUTE}/git/trees/${sha("tree")}` && bearer(incoming, installationToken)) {
+      return reply(outgoing, 200, { tree: TREE, truncated: false });
+    }
+    if (route === `${REPOSITORY_ROUTE}/git/blobs/${sha(DEVCONTAINER)}` && bearer(incoming, installationToken)) {
+      return reply(outgoing, 200, { content: Buffer.from(DEVCONTAINER).toString("base64"), encoding: "base64" });
     }
     reply(outgoing, 404, { message: `the GitHub stub does not answer ${route}` });
   };

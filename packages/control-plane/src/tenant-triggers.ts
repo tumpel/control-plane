@@ -245,14 +245,8 @@ const toTrigger = (tenantId: string, row: TriggerRow, conditionRows: readonly Co
   });
 };
 
-const {
-  personas,
-  triggerConditions,
-  triggerScheduleDues,
-  triggerScheduleLastRuns,
-  triggerSessionTargets,
-  triggers,
-} = tenantSchema;
+const { personas, triggerConditions, triggerScheduleDues, triggerScheduleLastRuns, triggerSessionTargets, triggers } =
+  tenantSchema;
 
 export const TARGETS_PER_SESSION = 10;
 export const TARGETS_PER_TENANT = 50;

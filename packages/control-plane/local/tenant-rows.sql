@@ -10,6 +10,7 @@ INSERT INTO sessions (session_id, name, principal_id, host_id, box_id, persona_i
   ('stopping', NULL, 'p2', 'h2', 'b4', 'agent', 'https://github.com/o/r', 'ClaudeCode', '2.0', 'haiku', 'Call', 'Stopping', 0, 'https://api.example', 400, 490),
   ('failed', 'odd "wren"', 'p2', 'h2', 'b5', 'agent', 'https://github.com/o/r', 'ClaudeCode', '2.0', 'haiku', 'Call', 'Failed', 0, 'https://api.example', 500, 590),
   ('archived', 'brave otter', 'p1', 'h1', 'b6', 'agent', 'https://github.com/o/r', 'ClaudeCode', '2.0', 'haiku', 'Call', 'Archived', 9, 'https://api.example', 50, 90),
+  ('archived with a turn', 'shy finch', 'p1', 'h1', 'b8', 'agent', 'https://github.com/o/r', 'ClaudeCode', '2.0', 'haiku', 'Call', 'Archived', 0, 'https://api.example', 70, 96),
   ('build', 'keen lynx', 'p1', 'h1', 'b7', 'pc1', 'https://github.com/o/r', 'ClaudeCode', '2.0', 'haiku', 'Call', 'Stopped', 9, 'https://api.example', 60, 95);
 INSERT INTO session_box_memory VALUES ('running', 2048), ('idle', 8192);
 INSERT INTO session_box_disk VALUES ('running', 131072), ('idle', 2048);
@@ -26,6 +27,9 @@ INSERT INTO session_prebuild_opt_outs VALUES ('idle');
 INSERT INTO session_prebuild_absences VALUES ('idle', 'NoPrebuildRequested', 'the start asked for none', 201);
 INSERT INTO session_prebuild_boots VALUES ('running', 'pb1', 'sha256:layer', 'sha256:key');
 INSERT INTO session_prebuild_checkouts VALUES ('running', 'sha256:checkout');
+INSERT INTO session_prebuild_offers VALUES
+  ('suspended', 's1', '{"kind":"Layer","layer":{"prebuildId":"pb1","layerDigest":"sha256:layer","keyInputDigest":"sha256:key","storageKey":"layer","base":{"architecture":"Amd64","imageDigest":"sha256:image","kernelDigest":"sha256:kernel","manifestDigest":"sha256:manifest"}}}'),
+  ('running', 'r2', '{"kind":"Plain","reason":"NoPrebuildRequested","detail":"the start asked for none"}');
 INSERT INTO session_lifecycle_dues VALUES ('idle', 'Suspend', 300290);
 INSERT INTO session_connectors VALUES ('running', 'c2'), ('running', 'c1');
 INSERT INTO session_tags VALUES ('running', 'pr-123'), ('running', 'crew:a'), ('archived', 'crew:a');
@@ -46,6 +50,7 @@ INSERT INTO turns (turn_id, session_id, host_id, box_id, prompt, state, line_cou
   ('t1', 'stopping', 'h2', 'b4', 'Only', 'Failed', 0, 1, 0, 0, 0, 400, 480),
   ('f1', 'failed', 'h2', 'b5', 'Only', 'Failed', 0, 1, 0, 0, 0, 500, 580),
   ('a1', 'archived', 'h1', 'b6', 'Only', 'Completed', 9, 1, 0, 1, 0, 50, 80),
+  ('w1', 'archived with a turn', 'h1', 'b8', 'Only', 'Offered', 0, 0, 0, 0, 0, 70, 96),
   ('b1', 'build', 'h1', 'b7', 'Set up', 'Completed', 9, 1, 0, 1, 0, 60, 94);
 INSERT INTO turn_failures VALUES
   ('i1', 'idle', 'PlanLimitReached', 'the plan limit', '2026-12-22T08:00:00.000Z', 280),
@@ -54,7 +59,7 @@ INSERT INTO turn_failures VALUES
   ('t1', 'stopping', 'Evicted', 'short of memory', '2026-12-22T08:00:00.000Z', 480),
   ('f1', 'failed', 'HostRevoked', 'the host was revoked', '2026-12-22T08:00:00.000Z', 580);
 INSERT INTO turn_folds VALUES ('i3', 'i1'), ('i2', 'i1');
-INSERT INTO turn_cancels VALUES ('t1');
+INSERT INTO turn_cancels VALUES ('t1'), ('a1');
 INSERT INTO turn_callers VALUES ('r3', '{"kind":"Turn","sessionId":"idle","turnId":"i1"}'), ('i1', '{"kind":"Person","principalId":"p2"}');
 INSERT INTO turn_goals VALUES ('r3', 'All tests pass', 160);
 INSERT INTO turn_warnings VALUES ('r1', 'the connector linear is not connected', 100);
