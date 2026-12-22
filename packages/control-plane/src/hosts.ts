@@ -251,6 +251,24 @@ export const supportsAntigravityGuest = async (db: D1Database, hostId: string): 
     .where(and(eq(hostGuestProtocols.hostId, hostId), antigravityGuestRange))
     .get()) !== undefined;
 
+const LAYER_CHANNEL_PROTOCOL = 59;
+const LAYER_GUEST_PROTOCOL = 22;
+
+export const takesPrebuildLayers = async (db: D1Database, hostId: string): Promise<boolean> =>
+  (await centralDb(db)
+    .select({ hostId: hostGuestProtocols.hostId })
+    .from(hostGuestProtocols)
+    .innerJoin(hostChannelProtocols, eq(hostChannelProtocols.hostId, hostGuestProtocols.hostId))
+    .where(
+      and(
+        eq(hostGuestProtocols.hostId, hostId),
+        gte(hostChannelProtocols.channelProtocolVersion, LAYER_CHANNEL_PROTOCOL),
+        gte(hostGuestProtocols.guestProtocolVersion, LAYER_GUEST_PROTOCOL),
+        lte(hostGuestProtocols.guestProtocolOldest, LAYER_GUEST_PROTOCOL),
+      ),
+    )
+    .get()) !== undefined;
+
 export const listHosts = async (env: Pick<Env, "DB">, tenantId: string) => {
   const rows = await centralDb(env.DB)
     .select({ host: hostsTable, guest: hostGuestProtocols.guestProtocolVersion })

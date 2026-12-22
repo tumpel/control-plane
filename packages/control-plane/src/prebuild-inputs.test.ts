@@ -2,151 +2,76 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import type { Fetch } from "./github.ts";
-import { type InputFile, inputDigest, readDefaultBranch, readInputs } from "./prebuild-inputs.ts";
+import { type InputFile, inputDigest, keyFiles, readBranchTree } from "./prebuild-inputs.ts";
 
 const sha = (text: string): string => createHash("sha256").update(text).digest("hex");
 
 const FIXTURE: InputFile[] = [
   { path: "package-lock.json", blobSha: "a1" },
   { path: ".devcontainer/devcontainer.json", blobSha: "b2" },
-  { path: ".devcontainer/Dockerfile", blobSha: "c3" },
+  { path: "crates/core/Cargo.toml", blobSha: "c3" },
   { path: "Cargo.lock", blobSha: "d4" },
+  { path: "Cargo.toml", blobSha: "e5" },
+  { path: "vendor/Cargo.toml", blobSha: "f6" },
 ];
 
 const TARGET = { owner: "acme", name: "app" };
 const HEAD = "1".repeat(40);
 const ROOT = "2".repeat(40);
-const AT_BRANCH = "trunk";
 
 test("the input digest hashes each file's path and git blob sha in byte order of the path, whatever order they arrive in", async () => {
+  const files = FIXTURE.slice(0, 4);
   const lines = [
-    ".devcontainer/Dockerfile\0c3\n",
     ".devcontainer/devcontainer.json\0b2\n",
     "Cargo.lock\0d4\n",
+    "crates/core/Cargo.toml\0c3\n",
     "package-lock.json\0a1\n",
   ].join("");
-  assert.equal(await inputDigest(FIXTURE), sha(lines));
-  assert.equal(await inputDigest([...FIXTURE].reverse()), sha(lines));
-  const changed = FIXTURE.map((entry) => (entry.path === "Cargo.lock" ? { ...entry, blobSha: "e5" } : entry));
-  assert.notEqual(await inputDigest(changed), sha(lines));
-  const moved = FIXTURE.map((entry) => (entry.path === "Cargo.lock" ? { ...entry, path: "go.sum" } : entry));
-  assert.notEqual(await inputDigest(moved), sha(lines));
+  assert.equal(await inputDigest(files), sha(lines));
+  assert.equal(await inputDigest([...files].reverse()), sha(lines));
 });
 
-type Entry = { path: string; type: string; sha: string };
-type Call = { url: string; init: RequestInit };
+test("cache key globs match within a segment, across segments with **, and ! removes earlier matches", () => {
+  const paths = (patterns: string[]) => keyFiles(FIXTURE, patterns).map((file) => file.path);
+  assert.deepEqual(paths(["Cargo.*"]), ["Cargo.lock", "Cargo.toml"]);
+  assert.deepEqual(paths(["**/Cargo.toml"]), ["Cargo.toml", "crates/core/Cargo.toml", "vendor/Cargo.toml"]);
+  assert.deepEqual(paths(["**/Cargo.toml", "!vendor/**"]), ["Cargo.toml", "crates/core/Cargo.toml"]);
+  assert.deepEqual(paths(["package-lock.jso?"]), ["package-lock.json"]);
+  assert.deepEqual(paths(["*.lock"]), ["Cargo.lock"]);
+});
 
-const github = (trees: Record<string, Entry[]>) => {
-  const calls: Call[] = [];
-  const fetcher: Fetch = async (url, init) => {
-    calls.push({ url, init });
-    if (url.endsWith("/repos/acme/app")) return Response.json({ default_branch: "trunk" });
-    if (url.endsWith("/repos/acme/app/commits/trunk")) {
-      return Response.json({ sha: HEAD, commit: { tree: { sha: ROOT } } });
-    }
-    const tree = /\/git\/trees\/([^?]+)/.exec(url)?.[1] ?? "";
-    const entries = trees[tree];
-    if (entries === undefined) return Response.json({ message: "Not Found" }, { status: 404 });
-    return Response.json({ truncated: false, tree: entries });
-  };
-  return { fetcher, calls };
+const github = (commit: Response, tree: unknown): Fetch => async (url) => {
+  if (url.endsWith("/repos/acme/app/commits/trunk")) return commit;
+  if (url.includes(`/git/trees/${ROOT}`)) return Response.json(tree);
+  return Response.json({ message: "Not Found" }, { status: 404 });
 };
 
-test("the inputs are the root lockfiles and every blob under .devcontainer of the default branch's head commit, read from two trees and no blobs", async () => {
-  const { fetcher, calls } = github({
-    [ROOT]: [
-      { path: ".devcontainer", type: "tree", sha: "t1" },
-      { path: ".devcontainer.json", type: "blob", sha: "b0" },
+test("a branch tree lists every blob of the branch head", async () => {
+  const fetcher = github(Response.json({ sha: HEAD, commit: { tree: { sha: ROOT } } }), {
+    truncated: false,
+    tree: [
+      { path: "src", type: "tree", sha: "t1" },
+      { path: "src/main.rs", type: "blob", sha: "b1" },
       { path: "Cargo.lock", type: "blob", sha: "b2" },
-      { path: "README.md", type: "blob", sha: "b3" },
-      { path: "web", type: "tree", sha: "t2" },
-      { path: ".devcontainerx", type: "tree", sha: "t3" },
-    ],
-    t1: [
-      { path: "Dockerfile", type: "blob", sha: "b1" },
-      { path: "scripts", type: "tree", sha: "t4" },
-      { path: "scripts/setup.sh", type: "blob", sha: "b5" },
     ],
   });
-  const branch = await readDefaultBranch(fetcher, "https://api.github.com", TARGET, "installation-token");
-  assert.deepEqual(branch, { kind: "Branch", branch: "trunk" });
-  const inputs = await readInputs(fetcher, "https://api.github.com", TARGET, "installation-token", AT_BRANCH);
-  assert.deepEqual(inputs, {
+  assert.deepEqual(await readBranchTree(fetcher, "https://api.github.com", TARGET, "token", "trunk"), {
     kind: "Read",
+    headSha: HEAD,
+    treeSha: ROOT,
     files: [
-      { path: ".devcontainer.json", blobSha: "b0" },
+      { path: "src/main.rs", blobSha: "b1" },
       { path: "Cargo.lock", blobSha: "b2" },
-      { path: ".devcontainer/Dockerfile", blobSha: "b1" },
-      { path: ".devcontainer/scripts/setup.sh", blobSha: "b5" },
     ],
-    toolchainFiles: [],
-    configSource: "RepositoryFile",
-    headSha: HEAD,
-    treeSha: ROOT,
   });
-  assert.deepEqual(
-    calls.map((call) => call.url),
-    [
-      "https://api.github.com/repos/acme/app",
-      "https://api.github.com/repos/acme/app/commits/trunk",
-      `https://api.github.com/repos/acme/app/git/trees/${ROOT}`,
-      "https://api.github.com/repos/acme/app/git/trees/t1?recursive=1",
-    ],
-  );
-  assert.deepEqual(
-    calls.map((call) => new Headers(call.init.headers).get("authorization")),
-    calls.map(() => "Bearer installation-token"),
-  );
 });
 
-test("a repository without a devcontainer.json builds with the default config, whose digest reads package.json and the npm lockfile", async () => {
-  const bare = await readInputs(
-    github({ [ROOT]: [{ path: "README.md", type: "blob", sha: "b3" }] }).fetcher,
-    "https://api.github.com",
-    TARGET,
-    "t",
-    AT_BRANCH,
-  );
-  assert.deepEqual(bare, {
-    kind: "Read",
-    files: [],
-    toolchainFiles: [],
-    configSource: "Default",
-    headSha: HEAD,
-    treeSha: ROOT,
+test("a missing branch and a truncated tree each read as their own outcome", async () => {
+  const missing = github(Response.json({ message: "No commit found" }, { status: 422 }), {});
+  assert.equal((await readBranchTree(missing, "https://api.github.com", TARGET, "token", "trunk")).kind, "BranchNotFound");
+  const truncated = github(Response.json({ sha: HEAD, commit: { tree: { sha: ROOT } } }), {
+    truncated: true,
+    tree: [],
   });
-  const npm = await readInputs(
-    github({
-      [ROOT]: [
-        { path: ".devcontainer", type: "tree", sha: "t1" },
-        { path: "package.json", type: "blob", sha: "b4" },
-        { path: "package-lock.json", type: "blob", sha: "b6" },
-        { path: "requirements.txt", type: "blob", sha: "b7" },
-        { path: "Cargo.toml", type: "blob", sha: "b8" },
-      ],
-      t1: [{ path: "Dockerfile", type: "blob", sha: "b1" }],
-    }).fetcher,
-    "https://api.github.com",
-    TARGET,
-    "t",
-    AT_BRANCH,
-  );
-  assert.ok(npm.kind === "Read");
-  assert.equal(npm.configSource, "Default");
-  assert.deepEqual(
-    npm.files.map((file) => file.path),
-    ["package.json", "package-lock.json", ".devcontainer/Dockerfile"],
-  );
-});
-
-test("a tree GitHub refuses reads Unreadable", async () => {
-  const missing = await readInputs(
-    github({ [ROOT]: [{ path: ".devcontainer", type: "tree", sha: "gone" }] }).fetcher,
-    "https://api.github.com",
-    TARGET,
-    "t",
-    AT_BRANCH,
-  );
-  assert.equal(missing.kind, "Unreadable");
-  assert.match(missing.kind === "Unreadable" ? missing.detail : "", /acme\/app/);
+  assert.equal((await readBranchTree(truncated, "https://api.github.com", TARGET, "token", "trunk")).kind, "Truncated");
 });

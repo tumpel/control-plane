@@ -1,3 +1,5 @@
+import { PrebuildCustomizationSchema } from "@tumpel/schemas";
+
 export const DEVCONTAINER_PATHS = [".devcontainer/devcontainer.json", ".devcontainer.json"];
 export const SETUP_COMMANDS = ["onCreateCommand", "updateContentCommand", "postCreateCommand"] as const;
 export const START_COMMANDS = ["postStartCommand"] as const;
@@ -28,6 +30,7 @@ export interface Devcontainer {
   findings: Finding[];
   commands: Command[];
   containerEnv: Record<string, string>;
+  cacheKey: string[] | null;
 }
 
 const UNSUPPORTED: Record<string, Omit<Finding, "field">> = {
@@ -154,9 +157,24 @@ const commandsOf = (lifecycle: LifecycleCommand, label: string, value: unknown, 
 const isUnsupported = (field: string, value: unknown): boolean =>
   value !== undefined && !(field === "features" && isObject(value) && Object.keys(value).length === 0);
 
+const CUSTOMIZATION_FIELD = "customizations.tumpel.prebuild";
+
+const prebuildCustomization = (config: Record<string, unknown>): unknown => {
+  const customizations = config.customizations;
+  if (!isObject(customizations)) return undefined;
+  const tumpel = customizations.tumpel;
+  if (!isObject(tumpel)) return undefined;
+  return tumpel.prebuild;
+};
+
 export const checkDevcontainer = (config: unknown, source: string): Devcontainer => {
   if (!isObject(config))
-    return { findings: [invalid(source, `${source} is not a JSON object`)], commands: [], containerEnv: {} };
+    return {
+      findings: [invalid(source, `${source} is not a JSON object`)],
+      commands: [],
+      containerEnv: {},
+      cacheKey: null,
+    };
   const unsupported = Object.entries(UNSUPPORTED)
     .filter(([field]) => isUnsupported(field, config[field]))
     .map(([field, { code, detail, fix }]): Finding => ({ code, field, detail: `${source} ${detail}`, fix }));
@@ -166,10 +184,27 @@ export const checkDevcontainer = (config: unknown, source: string): Devcontainer
     ? []
     : [invalid("containerEnv", `containerEnv in ${source} is not an object of strings`)];
   const lifecycle = [...SETUP_COMMANDS, ...START_COMMANDS].map((name) => commandsOf(name, name, config[name], source));
+  const prebuild = prebuildCustomization(config);
+  const customization = prebuild === undefined ? null : PrebuildCustomizationSchema.safeParse(prebuild);
+  const customizationFindings =
+    customization === null || customization.success
+      ? []
+      : [
+          invalid(
+            CUSTOMIZATION_FIELD,
+            `${CUSTOMIZATION_FIELD} in ${source} does not match the prebuild customization: ${customization.error.issues.map((issue) => `${issue.path.join(".") || "value"}: ${issue.message}`).join("; ")}`,
+          ),
+        ];
   return {
-    findings: [...unsupported, ...containerEnvFindings, ...lifecycle.flatMap((entry) => entry.findings)],
+    findings: [
+      ...unsupported,
+      ...containerEnvFindings,
+      ...lifecycle.flatMap((entry) => entry.findings),
+      ...customizationFindings,
+    ],
     commands: lifecycle.flatMap((entry) => entry.commands),
     containerEnv: isStringMap(containerEnv) ? containerEnv : {},
+    cacheKey: customization?.success === true ? customization.data.cacheKey.files : null,
   };
 };
 
@@ -180,6 +215,7 @@ export const readDevcontainer = (text: string, path: string): Devcontainer => {
       findings: [invalid(path, `${path} is not JSON with comments (${parsed.message})`)],
       commands: [],
       containerEnv: {},
+      cacheKey: null,
     };
   return checkDevcontainer(parsed.value, path);
 };

@@ -11,6 +11,12 @@ import pythonDevcontainer1 from "../templates/python/1/devcontainer.jsonc";
 import pythonManifest1 from "../templates/python/1/template.json";
 import rustDevcontainer1 from "../templates/rust/1/devcontainer.jsonc";
 import rustManifest1 from "../templates/rust/1/template.json";
+import npmDevcontainer2 from "../templates/npm/2/devcontainer.jsonc";
+import npmManifest2 from "../templates/npm/2/template.json";
+import pythonDevcontainer2 from "../templates/python/2/devcontainer.jsonc";
+import pythonManifest2 from "../templates/python/2/template.json";
+import rustDevcontainer2 from "../templates/rust/2/devcontainer.jsonc";
+import rustManifest2 from "../templates/rust/2/template.json";
 import recordedVersions from "../templates/versions.json";
 import {
   type GitHubRepository,
@@ -33,6 +39,7 @@ import {
   RecordedVersionsSchema,
   type VersionLookup,
 } from "./template-catalog.ts";
+import { readDefaultBranch } from "./prebuild-inputs.ts";
 import { openTemplatePullRequest, readTemplatePullRequest } from "./template-pull-request.ts";
 
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
@@ -41,6 +48,9 @@ const FILES: Record<string, { devcontainer: string; manifest: unknown }> = {
   "npm/1": { devcontainer: npmDevcontainer1, manifest: npmManifest1 },
   "python/1": { devcontainer: pythonDevcontainer1, manifest: pythonManifest1 },
   "rust/1": { devcontainer: rustDevcontainer1, manifest: rustManifest1 },
+  "npm/2": { devcontainer: npmDevcontainer2, manifest: npmManifest2 },
+  "python/2": { devcontainer: pythonDevcontainer2, manifest: pythonManifest2 },
+  "rust/2": { devcontainer: rustDevcontainer2, manifest: rustManifest2 },
 };
 
 const shippedVersion = (recorded: {
@@ -84,7 +94,24 @@ const gitHubRefused = (detail: string): Response =>
 
 type Token = { ok: true; target: GitHubRepository; token: string } | { ok: false; response: Response };
 
-const installationToken = async (
+type Branch = { ok: true; branch: string } | { ok: false; response: Response };
+
+export const branchProblem = (detail: string): Response =>
+  problem(409, {
+    code: "BranchNotFound",
+    title: "No such branch",
+    detail,
+    fix: "Name a branch the repository has, or leave the branch out to use its default branch",
+  });
+
+export const targetBranch = async (env: Env, token: string, target: GitHubRepository, branch?: string): Promise<Branch> => {
+  if (branch !== undefined) return { ok: true, branch };
+  const described = await readDefaultBranch((input, init) => fetch(input, init), env.GITHUB_API_ORIGIN, target, token);
+  if (described.kind === "Unreadable") return { ok: false, response: gitHubRefused(described.detail) };
+  return { ok: true, branch: described.branch };
+};
+
+export const installationToken = async (
   env: Env,
   caller: Caller,
   url: URL,
@@ -130,19 +157,30 @@ const handleOpen = async (request: Request, url: URL, env: Env, caller: Caller):
     pull_requests: "write",
   });
   if (!token.ok) return token.response;
+  const branch = await targetBranch(env, token.token, token.target, body.value.branch);
+  if (!branch.ok) return branch.response;
   const opened = await openTemplatePullRequest(
     (input, init) => fetch(input, init),
     env.GITHUB_API_ORIGIN,
     token.token,
     token.target,
-    { template: found.version, replace: body.value.replace },
+    { template: found.version, replace: body.value.replace, branch: branch.branch },
   );
   if (opened.kind === "Refused") return gitHubRefused(opened.detail);
+  if (opened.kind === "BranchNotFound") return branchProblem(opened.detail);
+  if (opened.kind === "OtherBase") {
+    return problem(409, {
+      code: "Conflict",
+      title: "Template pull request targets another branch",
+      detail: `pull request ${opened.pullRequest.url} from ${opened.pullRequest.branch} targets ${opened.pullRequest.baseBranch}, not ${branch.branch}`,
+      fix: `Merge or close pull request ${opened.pullRequest.url}, then try again`,
+    });
+  }
   if (opened.kind === "Exists") {
     return problem(409, {
       code: "DevcontainerExists",
-      title: "Repository has a devcontainer.json",
-      detail: `${token.target.owner}/${token.target.name} already holds ${opened.path} on its default branch`,
+      title: "Branch has a devcontainer.json",
+      detail: `${token.target.owner}/${token.target.name} already holds ${opened.path} on branch ${branch.branch}`,
       fix: `Edit ${opened.path} in a session, or ask again with replace to swap it for the template`,
     });
   }
@@ -159,20 +197,26 @@ const handleRead = async (url: URL, env: Env, caller: Caller): Promise<Response>
       fix: "Name the repository, such as ?repository=https://github.com/acme/app",
     });
   }
-  const token = await installationToken(env, caller, url, query.data.repository, { pull_requests: "read" });
+  const token = await installationToken(env, caller, url, query.data.repository, {
+    contents: "read",
+    pull_requests: "read",
+  });
   if (!token.ok) return token.response;
+  const branch = await targetBranch(env, token.token, token.target, query.data.branch);
+  if (!branch.ok) return branch.response;
   const read = await readTemplatePullRequest(
     (input, init) => fetch(input, init),
     env.GITHUB_API_ORIGIN,
     token.token,
     token.target,
+    branch.branch,
   );
   if (read.kind === "Refused") return gitHubRefused(read.detail);
   if (read.kind === "None") {
     return problem(404, {
       code: "NotFound",
       title: "No template pull request",
-      detail: `${token.target.owner}/${token.target.name} has no pull request from the branch tumpel/prebuild-template`,
+      detail: `${token.target.owner}/${token.target.name} has no template pull request to branch ${branch.branch}`,
       fix: "Open a pull request with a template first",
     });
   }

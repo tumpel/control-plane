@@ -248,6 +248,34 @@ import {
   UpdateTriggerResultSchema,
   WriteClaudeSetupTokenInputSchema,
   WriteClaudeSetupTokenResultSchema,
+  BaseImageReleasedInputSchema,
+  BaseImageReleasedResultSchema,
+  CreatePrebuildConfigurationInputSchema,
+  CreatePrebuildConfigurationResultSchema,
+  DeletePrebuildConfigurationInputSchema,
+  DeletePrebuildConfigurationResultSchema,
+  GetPrebuildConfigurationInputSchema,
+  GetPrebuildConfigurationResultSchema,
+  GetPrebuildFailureInputSchema,
+  GetPrebuildFailureResultSchema,
+  GetPrebuildInputSchema,
+  GetPrebuildResultSchema,
+  GetPrebuildSettingsInputSchema,
+  GetPrebuildSettingsResultSchema,
+  ListPrebuildConfigurationsInputSchema,
+  ListPrebuildConfigurationsResultSchema,
+  ListPrebuildsInputSchema,
+  ListPrebuildsResultSchema,
+  PrebuildConfigurationListQuerySchema,
+  PrebuildListQuerySchema,
+  PrebuildPushedInputSchema,
+  PrebuildPushedResultSchema,
+  SetPrebuildConfigurationStatusInputSchema,
+  SetPrebuildConfigurationStatusResultSchema,
+  UpdatePrebuildConfigurationInputSchema,
+  UpdatePrebuildConfigurationResultSchema,
+  UpdatePrebuildSettingsInputSchema,
+  UpdatePrebuildSettingsResultSchema,
 } from "@tumpel/schemas";
 import { z } from "zod";
 import { problem } from "./http.ts";
@@ -267,8 +295,16 @@ const SessionFilterInput = SessionFilterSchema.extend({
   title: z.string().min(1).max(128).optional(),
 });
 const ListSessionsInput = ListSessionsInputSchema.extend({ filter: SessionFilterInput });
-const StartSessionInput = StartSessionInputSchema.omit({ cache: true });
-const StartSessionFromIssueInput = StartSessionFromIssueInputSchema.omit({ cache: true });
+const listAfter = PrebuildListQuerySchema.shape.after
+  .unwrap()
+  .regex(/^\d{1,15}:[\s\S]{1,64}$/, "use the nextCursor from the previous page")
+  .optional();
+export const PagedPrebuildListQuerySchema = PrebuildListQuerySchema.extend({ after: listAfter });
+export const PagedPrebuildConfigurationListQuerySchema = PrebuildConfigurationListQuerySchema.extend({ after: listAfter });
+const ListPrebuildsInput = ListPrebuildsInputSchema.extend({ after: listAfter });
+const ListPrebuildConfigurationsInput = ListPrebuildConfigurationsInputSchema.extend({ after: listAfter });
+const StartSessionInput = StartSessionInputSchema;
+const StartSessionFromIssueInput = StartSessionFromIssueInputSchema;
 const ReadPersonaSecretKeysInputSchema = GetPersonaInputSchema.pick({ tenantId: true, personaId: true });
 const ReadSecretSetKeysInputSchema = ReadPersonaSecretKeysInputSchema.pick({ tenantId: true }).extend({
   secretSetIds: StoredPersonaSchema.shape.secretSetIds,
@@ -571,6 +607,34 @@ export const TENANT_OPERATIONS = {
   submitClaudeSetupCode: { input: SubmitClaudeSetupCodeInputSchema, result: SubmitClaudeSetupCodeResultSchema },
   writeClaudeSetupToken: { input: WriteClaudeSetupTokenInputSchema, result: WriteClaudeSetupTokenResultSchema },
   prepareClaudeSetup: { input: PrepareClaudeSetupInputSchema, result: PrepareClaudeSetupResultSchema },
+  listPrebuilds: { input: ListPrebuildsInput, result: ListPrebuildsResultSchema },
+  getPrebuild: { input: GetPrebuildInputSchema, result: GetPrebuildResultSchema },
+  getPrebuildFailure: { input: GetPrebuildFailureInputSchema, result: GetPrebuildFailureResultSchema },
+  createPrebuildConfiguration: {
+    input: CreatePrebuildConfigurationInputSchema,
+    result: CreatePrebuildConfigurationResultSchema,
+  },
+  listPrebuildConfigurations: {
+    input: ListPrebuildConfigurationsInput,
+    result: ListPrebuildConfigurationsResultSchema,
+  },
+  getPrebuildConfiguration: { input: GetPrebuildConfigurationInputSchema, result: GetPrebuildConfigurationResultSchema },
+  updatePrebuildConfiguration: {
+    input: UpdatePrebuildConfigurationInputSchema,
+    result: UpdatePrebuildConfigurationResultSchema,
+  },
+  setPrebuildConfigurationStatus: {
+    input: SetPrebuildConfigurationStatusInputSchema,
+    result: SetPrebuildConfigurationStatusResultSchema,
+  },
+  deletePrebuildConfiguration: {
+    input: DeletePrebuildConfigurationInputSchema,
+    result: DeletePrebuildConfigurationResultSchema,
+  },
+  getPrebuildSettings: { input: GetPrebuildSettingsInputSchema, result: GetPrebuildSettingsResultSchema },
+  updatePrebuildSettings: { input: UpdatePrebuildSettingsInputSchema, result: UpdatePrebuildSettingsResultSchema },
+  prebuildPushed: { input: PrebuildPushedInputSchema, result: PrebuildPushedResultSchema },
+  baseImageReleased: { input: BaseImageReleasedInputSchema, result: BaseImageReleasedResultSchema },
   repositoryReadToken: { input: RepositoryReadTokenInputSchema, result: RepositoryReadTokenResultSchema },
   startSession: { input: StartSessionInput, result: StartSessionResultSchema },
   startSessionFromIssue: { input: StartSessionFromIssueInput, result: StartSessionFromIssueResultSchema },

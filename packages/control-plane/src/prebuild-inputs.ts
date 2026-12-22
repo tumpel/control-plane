@@ -1,33 +1,11 @@
-import type { PrebuildConfigSourceSchema } from "@tumpel/schemas";
 import { z } from "zod";
 import { callGitHub, type Fetch, type GitHubRepository } from "./github.ts";
 import { GitHubCommitSchema } from "./github-schemas.ts";
 
 export const DEVCONTAINER_DIRECTORY = ".devcontainer";
 export const DEVCONTAINER_FILE = ".devcontainer.json";
-export const LOCKFILES = [
-  "package-lock.json",
-  "npm-shrinkwrap.json",
-  "yarn.lock",
-  "pnpm-lock.yaml",
-  "bun.lock",
-  "bun.lockb",
-  "Cargo.lock",
-  "go.sum",
-  "uv.lock",
-  "poetry.lock",
-  "Pipfile.lock",
-  "Gemfile.lock",
-  "composer.lock",
-  "mix.lock",
-  "pubspec.lock",
-  "flake.lock",
-];
-export const MANIFESTS = ["package.json"];
 export const TOOLCHAIN_FILES = ["rust-toolchain.toml", ".nvmrc", ".python-version"];
 export const DEVCONTAINER_CONFIGS = [`${DEVCONTAINER_DIRECTORY}/devcontainer.json`, DEVCONTAINER_FILE];
-
-export type ConfigSource = z.infer<typeof PrebuildConfigSourceSchema>;
 
 const API_MEDIA_TYPE = "application/vnd.github+json";
 
@@ -36,30 +14,22 @@ export interface InputFile {
   blobSha: string;
 }
 
-export type Inputs =
-  | {
-      kind: "Read";
-      files: InputFile[];
-      toolchainFiles: InputFile[];
-      configSource: ConfigSource;
-      headSha: string;
-      treeSha: string;
-    }
+export type BranchTree =
+  | { kind: "Read"; headSha: string; treeSha: string; files: InputFile[] }
+  | { kind: "BranchNotFound"; detail: string }
+  | { kind: "Truncated"; detail: string }
   | { kind: "Unreadable"; detail: string };
 
 export type DefaultBranch = { kind: "Branch"; branch: string } | { kind: "Unreadable"; detail: string };
-
-const countsAtRoot = (path: string): boolean =>
-  path === DEVCONTAINER_FILE || LOCKFILES.includes(path) || MANIFESTS.includes(path);
 
 const encoder = new TextEncoder();
 
 const hex = (digest: ArrayBuffer): string =>
   [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 
-const byteOrder = (a: InputFile, b: InputFile): number => {
-  const left = encoder.encode(a.path);
-  const right = encoder.encode(b.path);
+const byteOrder = (a: string, b: string): number => {
+  const left = encoder.encode(a);
+  const right = encoder.encode(b);
   for (let index = 0; index < Math.min(left.length, right.length); index += 1) {
     const difference = (left[index] ?? 0) - (right[index] ?? 0);
     if (difference !== 0) return difference;
@@ -68,13 +38,50 @@ const byteOrder = (a: InputFile, b: InputFile): number => {
 };
 
 export const inputDigest = async (files: readonly InputFile[]): Promise<string> => {
-  const lines = [...files].sort(byteOrder).map((file) => `${file.path}\0${file.blobSha}\n`);
+  const lines = [...files]
+    .sort((a, b) => byteOrder(a.path, b.path))
+    .map((file) => `${file.path}\0${file.blobSha}\n`);
   return hex(await crypto.subtle.digest("SHA-256", encoder.encode(lines.join(""))));
 };
+
+const globPattern = (glob: string): RegExp => {
+  let source = "";
+  for (let index = 0; index < glob.length; index += 1) {
+    const char = glob[index] ?? "";
+    if (glob.startsWith("**/", index)) {
+      source += "(?:.*/)?";
+      index += 2;
+    } else if (glob.startsWith("**", index)) {
+      source += ".*";
+      index += 1;
+    } else if (char === "*") source += "[^/]*";
+    else if (char === "?") source += "[^/]";
+    else source += char.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  }
+  return new RegExp(`^${source}$`);
+};
+
+export const keyFiles = (files: readonly InputFile[], patterns: readonly string[]): InputFile[] => {
+  const matched = new Set<string>();
+  for (const pattern of patterns) {
+    const removes = pattern.startsWith("!");
+    const glob = globPattern(removes ? pattern.slice(1) : pattern);
+    for (const file of files) {
+      if (!glob.test(file.path)) continue;
+      if (removes) matched.delete(file.path);
+      else matched.add(file.path);
+    }
+  }
+  return files.filter((file) => matched.has(file.path)).sort((a, b) => byteOrder(a.path, b.path));
+};
+
+export const configFile = (files: readonly InputFile[]): InputFile | undefined =>
+  DEVCONTAINER_CONFIGS.flatMap((path) => files.filter((file) => file.path === path))[0];
 
 const RepositorySchema = z.object({ default_branch: z.string().min(1) });
 const TreeSchema = z.object({
   tree: z.array(z.object({ path: z.string(), type: z.string(), sha: z.string() })),
+  truncated: z.boolean(),
 });
 
 const read = <T>(fetcher: Fetch, url: string, token: string, schema: z.ZodType<T>, name: string) =>
@@ -99,41 +106,45 @@ export const readDefaultBranch = async (
   return { kind: "Branch", branch: described.value.default_branch };
 };
 
-export const readInputs = async (
+const MISSING_REF = [404, 422];
+
+export const readBranchTree = async (
   fetcher: Fetch,
   api: string,
   target: GitHubRepository,
   token: string,
-  ref: string,
-): Promise<Inputs> => {
+  branch: string,
+): Promise<BranchTree> => {
   const base = repositoryBase(api, target);
-  const head = await read(fetcher, `${base}/commits/${encodeURIComponent(ref)}`, token, GitHubCommitSchema, "commit");
-  if (!head.ok) return unreadable(target, head.detail);
-  const headSha = head.value.sha;
-  const root = await read(fetcher, `${base}/git/trees/${head.value.commit.tree.sha}`, token, TreeSchema, "git tree");
-  if (!root.ok) return unreadable(target, root.detail);
-  const files: InputFile[] = root.value.tree
-    .filter((entry) => entry.type === "blob" && countsAtRoot(entry.path))
-    .map((entry) => ({ path: entry.path, blobSha: entry.sha }));
-  const toolchainFiles: InputFile[] = root.value.tree
-    .filter((entry) => entry.type === "blob" && TOOLCHAIN_FILES.includes(entry.path))
-    .map((entry) => ({ path: entry.path, blobSha: entry.sha }));
-  const devcontainer = root.value.tree.find((entry) => entry.type === "tree" && entry.path === DEVCONTAINER_DIRECTORY);
-  if (devcontainer !== undefined) {
-    const subtree = await read(
-      fetcher,
-      `${base}/git/trees/${devcontainer.sha}?recursive=1`,
-      token,
-      TreeSchema,
-      "git tree",
-    );
-    if (!subtree.ok) return unreadable(target, subtree.detail);
-    for (const entry of subtree.value.tree) {
-      if (entry.type === "blob") files.push({ path: `${DEVCONTAINER_DIRECTORY}/${entry.path}`, blobSha: entry.sha });
-    }
+  const head = await read(
+    fetcher,
+    `${base}/commits/${encodeURIComponent(branch)}`,
+    token,
+    GitHubCommitSchema,
+    "commit",
+  );
+  if (!head.ok && MISSING_REF.includes(head.status)) {
+    return { kind: "BranchNotFound", detail: `${target.owner}/${target.name} has no branch ${branch}` };
   }
-  const configSource = files.some((file) => DEVCONTAINER_CONFIGS.includes(file.path)) ? "RepositoryFile" : "Default";
-  return { kind: "Read", files, toolchainFiles, configSource, headSha, treeSha: head.value.commit.tree.sha };
+  if (!head.ok) return unreadable(target, head.detail);
+  const tree = await read(
+    fetcher,
+    `${base}/git/trees/${head.value.commit.tree.sha}?recursive=1`,
+    token,
+    TreeSchema,
+    "git tree",
+  );
+  if (!tree.ok) return unreadable(target, tree.detail);
+  if (tree.value.truncated) {
+    return {
+      kind: "Truncated",
+      detail: `GitHub truncated the tree of ${target.owner}/${target.name} at ${head.value.sha}, so its key files cannot be listed`,
+    };
+  }
+  const files = tree.value.tree
+    .filter((entry) => entry.type === "blob")
+    .map((entry) => ({ path: entry.path, blobSha: entry.sha }));
+  return { kind: "Read", headSha: head.value.sha, treeSha: head.value.commit.tree.sha, files };
 };
 
 const BlobSchema = z.object({ content: z.string(), encoding: z.literal("base64") });

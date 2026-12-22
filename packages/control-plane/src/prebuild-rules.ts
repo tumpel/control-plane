@@ -1,0 +1,90 @@
+import type {
+  PrebuildConfigurationStateSchema,
+  PrebuildKeySchema,
+  PrebuildLayerAbsenceSchema,
+  PrebuildStartedBySchema,
+} from "@tumpel/schemas";
+import type { z } from "zod";
+
+export type ConfigurationState = z.infer<typeof PrebuildConfigurationStateSchema>;
+export type PrebuildKey = z.infer<typeof PrebuildKeySchema>;
+export type PrebuildStartedBy = z.infer<typeof PrebuildStartedBySchema>;
+export type LayerAbsence = z.infer<typeof PrebuildLayerAbsenceSchema>;
+
+export const PREBUILD_ARCHITECTURE = "Amd64";
+
+const sameKey = (left: PrebuildKey | null, right: PrebuildKey): boolean =>
+  left !== null && left.inputDigest === right.inputDigest && left.guestImageDigest === right.guestImageDigest;
+
+export const keyReadBuilds = (
+  startedBy: PrebuildStartedBy,
+  key: PrebuildKey,
+  newest: PrebuildKey | null,
+  failed: PrebuildKey | null,
+): boolean => startedBy.kind !== "Merge" || !(sameKey(newest, key) || sameKey(failed, key));
+
+export type ReadTrigger = { automaticBuilds: boolean; rebuildOnBaseImageChange: boolean; state: ConfigurationState };
+
+export const pushWritesRead = ({ automaticBuilds, state }: ReadTrigger): boolean =>
+  automaticBuilds && state !== "Inactive" && state !== "Failed";
+
+export const releaseWritesRead = ({ rebuildOnBaseImageChange, state }: ReadTrigger): boolean =>
+  rebuildOnBaseImageChange && (state === "Active" || state === "Pending" || state === "Failing");
+
+export const failedRun = (failedBuilds: number, failureLimit: number): { state: "Failing" | "Failed"; run: number } => {
+  const run = failedBuilds + 1;
+  return { state: run >= failureLimit ? "Failed" : "Failing", run };
+};
+
+export const droppedBases = <T extends { imageDigest: string; releasedAt: number }>(bases: readonly T[], kept: number): T[] =>
+  [...bases]
+    .sort((left, right) => right.releasedAt - left.releasedAt || left.imageDigest.localeCompare(right.imageDigest))
+    .slice(kept);
+
+export type StartRefusal = { kind: "PrebuildFailing" } | { kind: "PrebuildFailed" } | null;
+
+export const startRefusal = (state: ConfigurationState | null, noPrebuild: boolean): StartRefusal => {
+  if (noPrebuild) return null;
+  if (state === "Failing") return { kind: "PrebuildFailing" };
+  if (state === "Failed") return { kind: "PrebuildFailed" };
+  return null;
+};
+
+export type BootInputs = {
+  optedOut: boolean;
+  buildsPrebuild: boolean;
+  state: ConfigurationState | null;
+  newest: { baseKept: boolean } | null;
+  hostArchitecture: string;
+  hostTakesLayers: boolean;
+};
+
+export type BootChoice = { kind: "Layer" } | { kind: "Plain"; reason: LayerAbsence } | { kind: "BaseImageGone" };
+
+const plain = (reason: LayerAbsence): BootChoice => ({ kind: "Plain", reason });
+
+const STATE_ABSENCE: Readonly<Record<Exclude<ConfigurationState, "Active">, LayerAbsence>> = {
+  Pending: "Pending",
+  Inactive: "Inactive",
+  Failing: "Failing",
+  Failed: "Failed",
+};
+
+export const bootChoice = ({
+  optedOut,
+  buildsPrebuild,
+  state,
+  newest,
+  hostArchitecture,
+  hostTakesLayers,
+}: BootInputs): BootChoice => {
+  if (buildsPrebuild) return plain("BuildsPrebuild");
+  if (optedOut) return plain("NoPrebuildRequested");
+  if (state === null) return plain("NotOnboarded");
+  if (state !== "Active") return plain(STATE_ABSENCE[state]);
+  if (newest === null) return plain("NoPrebuildYet");
+  if (hostArchitecture !== PREBUILD_ARCHITECTURE) return plain("HostNotAmd64");
+  if (!hostTakesLayers) return plain("HostOutdated");
+  if (!newest.baseKept) return { kind: "BaseImageGone" };
+  return { kind: "Layer" };
+};
