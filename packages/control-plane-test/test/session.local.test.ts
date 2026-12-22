@@ -3,15 +3,15 @@ import { createHash } from "node:crypto";
 import { after, test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { apiUrl, done, must } from "@tumpel/control-plane-seed/client";
-import { startRun } from "@tumpel/control-plane-seed/run";
 import { profile, seed } from "@tumpel/control-plane-seed/seed";
 import type { components, paths } from "@tumpel/openapi/paths";
 import { GuestProtocol, SessionPrebuildLayerSchema } from "@tumpel/schemas";
 import createClient from "openapi-fetch";
 import type { ControlMessage } from "./channel.ts";
+import { accessCookie, startOwnTenantRun } from "./own-tenant.ts";
 import { enrolTestHost } from "./test-host.ts";
 
-const run = await startRun(import.meta.filename);
+const run = await startOwnTenantRun(import.meta.filename);
 after(() => run.ledger.clear(run.api));
 
 const { personas, secretSets } = await seed(run, profile("session"));
@@ -609,8 +609,7 @@ test("a start and a warm session that nobody names a model for both wait for a n
 
 test("an Owner creates the GitHub App, installs it on an account and lists the repositories it covers", async () => {
   const { principal } = must(await run.api.GET("/v1/whoami"), "GET /v1/whoami");
-  const signedIn = await fetch(new URL(`/cdn-cgi/access/sign-in?email=${encodeURIComponent(principal.email)}`, apiUrl));
-  const [cookie = ""] = signedIn.headers.getSetCookie().map((header) => header.split(";")[0]);
+  const cookie = await accessCookie(principal.email);
   const page = (path: string): Promise<Response> => fetch(new URL(path, apiUrl), { headers: { cookie } });
 
   const missing = must(await run.api.GET("/v1/github-connection"), "GET /v1/github-connection");
@@ -770,22 +769,17 @@ test("a woken session keeps its Hit on its retained disk and reads the offered b
 });
 
 test("a session finds its newest work on a host that refused its wake and lost the first discard", async (t) => {
-  const revoke = async (hostId: string) =>
-    must(
-      await run.api.POST("/v1/hosts/{hostId}/revoke", { params: { path: { hostId } } }),
-      "POST /v1/hosts/{hostId}/revoke",
-    );
+  const refusedWake = await startOwnTenantRun("refused-wake");
+  const { api, ledger, prefix } = refusedWake;
+  t.after(() => ledger.clear(api));
+  const { secretSets } = await seed(refusedWake, { ...profile("session"), personas: {} });
   const place = async (hostId: string, placement: "Open" | "Paused") =>
     must(
-      await run.api.PATCH("/v1/hosts/{hostId}", { params: { path: { hostId } }, body: { placement } }),
+      await api.PATCH("/v1/hosts/{hostId}", { params: { path: { hostId } }, body: { placement } }),
       "PATCH /v1/hosts/{hostId}",
     );
-  t.after(() => place(host.hostId, "Open"));
-  await place(host.hostId, "Paused");
-  const first = await enrolTestHost(run, "Open", "refusing-host");
-  t.after(() => revoke(first.hostId));
-  const second = await enrolTestHost(run, "Paused", "other-host");
-  t.after(() => revoke(second.hostId));
+  const first = await enrolTestHost(refusedWake, "Open", "refusing-host");
+  const second = await enrolTestHost(refusedWake, "Paused", "other-host");
   const before = first.dial();
   after(() => before.close());
   const other = second.dial();
@@ -793,9 +787,9 @@ test("a session finds its newest work on a host that refused its wake and lost t
   await Promise.all([before.welcome, other.welcome]);
 
   const persona = must(
-    await run.api.POST("/v1/personas", {
+    await api.POST("/v1/personas", {
       body: {
-        name: `${run.prefix}refused`,
+        name: `${prefix}refused`,
         harness: "ClaudeCode",
         secretSetId: secretSets.agent?.secretSetId ?? "",
         connectorIds: [],
@@ -804,24 +798,24 @@ test("a session finds its newest work on a host that refused its wake and lost t
     }),
     "POST /v1/personas",
   );
-  run.ledger.record("Persona", persona.personaId);
+  ledger.record("Persona", persona.personaId);
   const { sessionId } = must(
-    await run.api.POST("/v1/sessions", {
+    await api.POST("/v1/sessions", {
       body: {
         personaId: persona.personaId,
         repository: "ct-owner/sandbox",
         model: "haiku",
         prompt: "First",
-        tags: [run.prefix.slice(0, -1)],
+        tags: [prefix.slice(0, -1)],
       },
     }),
     "POST /v1/sessions",
   ).session;
-  run.ledger.record("Session", sessionId);
+  ledger.record("Session", sessionId);
   const session = { params: { path: { sessionId } } };
   const send = async (prompt: string) =>
     must(
-      await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt } }),
+      await api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt } }),
       "POST /v1/sessions/{sessionId}/turns",
     );
   const suspend = async (on: typeof channel, boxId: string) => {
@@ -856,7 +850,7 @@ test("a session finds its newest work on a host that refused its wake and lost t
   await finishTurn(newer, other);
   await suspend(other, newer.boxId);
   const [stored] = must(
-    await run.api.GET("/v1/sessions/{sessionId}/snapshots", {
+    await api.GET("/v1/sessions/{sessionId}/snapshots", {
       params: { path: { sessionId }, query: { turnId: newer.turnId } },
     }),
     "GET /v1/sessions/{sessionId}/snapshots",
@@ -874,7 +868,7 @@ test("a session finds its newest work on a host that refused its wake and lost t
   await suspend(again, returned.boxId);
   await send("Refused again");
   await refuse(again, "PoolExhausted");
-  must(await run.api.POST("/v1/sessions/{sessionId}/archive", session), "POST /v1/sessions/{sessionId}/archive");
+  must(await api.POST("/v1/sessions/{sessionId}/archive", session), "POST /v1/sessions/{sessionId}/archive");
   const archived = await again.next("BoxDiscard");
   assert.equal(archived.boxId, returned.boxId);
   await again.send({ type: "BoxGone", sessionId, boxId: returned.boxId });

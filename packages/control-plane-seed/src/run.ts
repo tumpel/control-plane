@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { basename } from "node:path";
-import { type Api, done, must, signIn } from "./client.ts";
+import { type Api, type Approver, done, must, signIn } from "./client.ts";
 
 export const RUN_PREFIX = "ct-";
 
@@ -93,10 +93,10 @@ export const scopePrefix = (file: string): string =>
 
 export type Run = { prefix: string; api: Api; ledger: Ledger };
 
-export const startRun = async (file: string): Promise<Run> => {
+export const startRun = async (file: string, approver?: Approver): Promise<Run> => {
   const prefix = scopePrefix(file);
   const deviceName = `${prefix}device`;
-  const api = await signIn(deviceName);
+  const api = await signIn(deviceName, approver);
   const ledger = new Ledger();
   const devices = must(await api.GET("/v1/devices", { params: { query: { search: deviceName } } }), "GET /v1/devices");
   const device = devices.items.find(({ name }) => name === deviceName);
