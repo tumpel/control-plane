@@ -255,7 +255,7 @@ test("a turn sent without a model runs the persona's model until a send names on
             source: "Inline",
             path: ".claude/settings.json",
             mediaType: "application/json",
-            content: JSON.stringify({ model: "sonnet" }),
+            content: Buffer.from(JSON.stringify({ model: "sonnet" })).toString("base64"),
           },
         ],
       },
@@ -285,7 +285,7 @@ test("a turn sent without a model runs the persona's model until a send names on
             source: "Inline",
             path: ".claude/settings.json",
             mediaType: "application/json",
-            content: JSON.stringify({ model: "opus" }),
+            content: Buffer.from(JSON.stringify({ model: "opus" })).toString("base64"),
           },
         ],
       },
@@ -397,7 +397,7 @@ test("a start and a warm session that nobody names a model for both wait for a n
             source: "Inline",
             path: ".claude/settings.json",
             mediaType: "application/json",
-            content: JSON.stringify({ model: "sonnet" }),
+            content: Buffer.from(JSON.stringify({ model: "sonnet" })).toString("base64"),
           },
         ],
       },
@@ -455,6 +455,11 @@ test("a start and a warm session that nobody names a model for both wait for a n
       [queued.sessionId, false],
       [warm.sessionId, false],
     ]),
+  );
+  const discard = await channel.next("BoxDiscard");
+  assert.deepEqual(
+    { sessionId: discard.sessionId, boxId: discard.boxId },
+    { sessionId: warm.sessionId, boxId: before.boxId },
   );
 
   for (const { sessionId, boxId } of offers) {

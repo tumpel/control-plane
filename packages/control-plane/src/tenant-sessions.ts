@@ -2578,6 +2578,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return { prompt: this.fold(session.harness, ran, true), turn: ran };
     });
     if (committed === null) return null;
+    if (session.state === "Suspended" && hostId !== session.host_id) {
+      await this.host(session.host_id).send({
+        type: "BoxDiscard",
+        sessionId: session.session_id,
+        boxId: session.box_id,
+      });
+    }
     await this.host(hostId).raiseWake();
     this.drainCommitted(tenantId, drain);
     return this.dispatchAttempt(tenantId, moved, committed.turn, committed.prompt, previous, session, drain);
@@ -5045,6 +5052,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const waiting = this.sendWaiting(tenantId, current, send, caller, now, claim, onCreated);
       if (waiting.kind !== "Sent") return waiting;
       this.holdsTurn(current, waiting.turn.turnId, placement, undiscarded, usages, image.image, now);
+      if (!isCold(current.state)) {
+        await this.host(current.host_id).send({ type: "BoxDiscard", sessionId, boxId: current.box_id });
+      }
       await this.wakeDiskShort(tenantId, [current.box_disk_mib]);
       return waiting;
     }
@@ -5061,7 +5071,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     });
     if ("kind" in turn) return turn;
     await this.offerAfter(tenantId, { ...current, host_id: hostId, box_id: boxId }, turn, placement.evict, current);
-    if (!isCold(current.state)) {
+    if (!isCold(current.state) || (current.state === "Suspended" && hostId !== current.host_id)) {
       await this.host(current.host_id).send({ type: "BoxDiscard", sessionId, boxId: current.box_id });
     }
     return { kind: "Sent", turn: this.presentTurn(tenantId, turn.turn_id) };
