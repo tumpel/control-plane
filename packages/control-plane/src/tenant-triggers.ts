@@ -465,7 +465,6 @@ export abstract class TenantTriggers extends TenantWebhooks {
     const triggerId = newId();
     const wokenId = sessionId ?? handover?.sessionId;
     if (wokenId === undefined) {
-      if (this.startingNameTaken(create.name)) return { kind: "NameTaken" };
       this.records.transaction(() => this.insertTrigger(triggerId, create, principalId, now));
     } else {
       const armedBySessionId = sessionId !== undefined && caller.kind === "Turn" ? caller.sessionId : undefined;
@@ -542,7 +541,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     if (current.sessionId !== undefined || current.handover !== undefined) return { kind: "Targeted" };
     if (patch.personaId !== undefined && !this.personaHeld(patch.personaId)) return { kind: "PersonaNotFound" };
     const { name = current.name } = patch;
-    if (name !== current.name && this.startingNameTaken(name)) return { kind: "NameTaken" };
+    if (name !== current.name && this.triggerNameTaken(name)) return { kind: "NameTaken" };
     const writtenAt = Math.max(now, Date.now());
     this.records.transaction(() =>
       this.replaceTrigger(
@@ -876,20 +875,22 @@ export abstract class TenantTriggers extends TenantWebhooks {
     return held !== undefined;
   }
 
-  private triggerNameTaken(name: string): boolean {
+  protected triggerNameTaken(name: string): boolean {
     const listed = this.listedTriggers();
     return this.db().select().from(listed).where(eq(listed.name, name)).get() !== undefined;
   }
 
-  private startingNameTaken(name: string): boolean {
-    return (
-      this.triggerNameTaken(name) ||
-      this.db().select().from(triggers).where(eq(triggers.name, name)).get() !== undefined
-    );
+  private takeNameOfCopiedWake(name: string): void {
+    const db = this.db();
+    db.update(triggers)
+      .set({ name: triggers.triggerId })
+      .where(and(eq(triggers.name, name), sql`NOT (${startsSession(db, triggers.triggerId)})`))
+      .run();
   }
 
   private insertTrigger(triggerId: string, trigger: TriggerCreate, principalId: string, now: number): void {
     const { source } = trigger;
+    this.takeNameOfCopiedWake(trigger.name);
     this.db()
       .insert(triggers)
       .values({
@@ -923,6 +924,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
   ): void {
     const { source } = trigger;
     const db = this.db();
+    this.takeNameOfCopiedWake(trigger.name);
     db.update(triggers)
       .set({
         name: trigger.name,

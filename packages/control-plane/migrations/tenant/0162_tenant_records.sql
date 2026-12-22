@@ -377,14 +377,15 @@ FROM (
   SELECT
     e.event_id,
     e.created_at,
-    (row_number() OVER (ORDER BY e.event_id) - 1) / 100 AS page,
+    (row_number() OVER (ORDER BY e.event_id) - 1) / 100 AS hundred,
+    sum(octet_length(e.payload)) OVER (ORDER BY e.event_id) / 262144 AS quarter_mib,
     json_patch(
       json_object('eventId', e.event_id, 'createdAt', e.created_at, 'payload', json(e.payload)),
       json_object('sessionId', held.session_id, 'tags', json(held.tags))
     ) AS entry
   FROM events e LEFT JOIN event_sessions held ON held.event_id = e.event_id
 )
-GROUP BY page;
+GROUP BY hundred, quarter_mib;
 
 INSERT INTO event_pages
 SELECT seq, seq, 0, '[]' FROM sqlite_sequence

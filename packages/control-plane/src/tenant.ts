@@ -1977,7 +1977,7 @@ export class Tenant extends TenantArbiters {
       })
       .from(queuedStarts)
       .all();
-    return [...this.records.openSessions().filter(({ state }) => state !== "Failed"), ...queued].map(
+    return [...this.records.openSessions().filter(({ state }) => !["Failed", "Archived"].includes(state)), ...queued].map(
       ({ sessionId, personaId }) => ({ sessionId, personaId }),
     );
   }
@@ -2238,6 +2238,9 @@ export class Tenant extends TenantArbiters {
       if (write.kind !== "DeleteSecretSet") continue;
       const arbiters = this.arbitersNaming(write.secretSetId, moved);
       if (arbiters.length > 0) return { kind: "ArbiterInUse", secretSetId: write.secretSetId, arbiters };
+    }
+    if (writes.some((write) => write.kind === "CreateTrigger" && this.triggerNameTaken(write.trigger.name))) {
+      return { kind: "Conflict", constraint: "triggers.name" };
     }
     const refused = this.configBindingRefusal(tenantId, writes);
     if (refused !== null) return refused;
