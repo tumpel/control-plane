@@ -10,7 +10,7 @@ import * as tenantSchema from "./db/tenant-schema.ts";
 import { newId } from "./id.ts";
 import { CREATED_ORDER, keyset, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
-import { endOfLog, type NewTenantEvent } from "./tenant-events.ts";
+import type { NewTenantEvent } from "./tenant-events.ts";
 import { TenantSubscriptions } from "./tenant-subscriptions.ts";
 
 export type WebhookEndpoint = z.infer<typeof WebhookEndpointSchema>;
@@ -105,9 +105,9 @@ export abstract class TenantWebhooks extends TenantSubscriptions {
   protected createWebhookEndpoint(tenantId: string, endpoint: WebhookEndpointCreate, now: number): WebhookEndpoint {
     const db = durableDb(this.ctx.storage, tenantSchema);
     const webhookEndpointId = newId();
-    this.ctx.storage.transactionSync(() => {
+    this.records.transaction(() => {
       db.insert(webhookEndpoints)
-        .values({ webhookEndpointId, url: endpoint.url, startEventId: endOfLog(this.ctx.storage), createdAt: now })
+        .values({ webhookEndpointId, url: endpoint.url, startEventId: this.records.lastEventId(), createdAt: now })
         .run();
       for (const event of new Set(endpoint.events)) {
         db.insert(webhookEndpointEvents).values({ webhookEndpointId, event }).run();
@@ -136,7 +136,7 @@ export abstract class TenantWebhooks extends TenantSubscriptions {
       .where(eq(webhookEndpoints.webhookEndpointId, webhookEndpointId))
       .get();
     if (endpoint === undefined) return;
-    this.ctx.storage.transactionSync(() => {
+    this.records.transaction(() => {
       db.delete(webhookFailings).where(eq(webhookFailings.webhookEndpointId, webhookEndpointId)).run();
       if (status.delivery === "Delivering") return;
       db.insert(webhookFailings)

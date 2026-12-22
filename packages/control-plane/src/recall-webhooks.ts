@@ -5,7 +5,7 @@ import {
   RecallWakeRefusalSchema,
   TenantSchema,
 } from "@tumpel/schemas";
-import { and, eq, notExists, sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { Webhook, WebhookVerificationError } from "standardwebhooks";
 import { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
@@ -20,6 +20,7 @@ import { sendFailure } from "./sessions.ts";
 import { apiOriginOf } from "./settings.ts";
 import { tenantApi } from "./tenant-api.ts";
 import type { RecallAccount } from "./tenant-connectors.ts";
+import type { SessionDetails, SessionRecord } from "./tenant-records.ts";
 import type { Claim } from "./tenant-sessions.ts";
 
 const RECALL_WEBHOOK_ROOT = "/v1/recall/webhook";
@@ -151,6 +152,9 @@ const recallPrompt = (event: RecallWorkEvent): string => {
   return `recall: ${type}${subject} by ${actor.kind} ${JSON.stringify(actor.id)} (event ${seq}). Read it with recall_work_item / recall_inbox_thread and act if it concerns you.`;
 };
 
+const wokenBy = ({ recallWakes }: SessionDetails, connectorId: string, seq: number): boolean =>
+  recallWakes.some((wake) => wake.connectorId === connectorId && wake.seq === seq);
+
 export abstract class TenantRecallWebhooks extends TenantConnectorWebhooks {
   protected async readRecallAccount(origin: string, accessToken: string): Promise<RecallAccount> {
     const response = await recallRequest(new URL("/v2/me", origin), accessToken, "GET");
@@ -206,7 +210,7 @@ export abstract class TenantRecallWebhooks extends TenantConnectorWebhooks {
     const registration = await registerRecallWebhook(account.origin, accessToken, callback.href);
     const { recallWebhooks } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
-    const removed = this.ctx.storage.transactionSync(() => {
+    const removed = this.records.transaction(() => {
       if (this.connectorConnectedAt(connectorId) !== connectedAt) return registration.id;
       const previous = db
         .select({ webhookId: recallWebhooks.webhookId })
@@ -227,7 +231,7 @@ export abstract class TenantRecallWebhooks extends TenantConnectorWebhooks {
   }
 
   protected async catchUpRecall(tenantId: string, connectorId: string): Promise<void> {
-    const { recallWebhooks, recallWakes, sessionConnectors, sessions } = tenantSchema;
+    const { recallWebhooks } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const connector = this.connectorRow(connectorId);
     if (connector === null) return;
@@ -244,50 +248,25 @@ export abstract class TenantRecallWebhooks extends TenantConnectorWebhooks {
       const ids = event.sessions.flatMap(({ providerSessionId }) =>
         providerSessionId === undefined ? [] : [providerSessionId],
       );
-      const pending = db
-        .select({ sessionId: sessions.sessionId, principalId: sessions.principalId })
-        .from(sessions)
-        .innerJoin(sessionConnectors, eq(sessionConnectors.sessionId, sessions.sessionId))
-        .where(
-          and(
-            eq(sessionConnectors.connectorId, connectorId),
-            sql`${sessions.sessionId} IN (SELECT value FROM json_each(${JSON.stringify(ids)}))`,
-            notExists(
-              db
-                .select({ seq: recallWakes.seq })
-                .from(recallWakes)
-                .where(
-                  and(
-                    eq(recallWakes.connectorId, connectorId),
-                    eq(recallWakes.seq, event.seq),
-                    eq(recallWakes.sessionId, sessions.sessionId),
-                  ),
-                ),
-            ),
-          ),
-        );
-      const targets = pending.all();
+      const pending = (): SessionRecord[] =>
+        this.records
+          .sessions(ids)
+          .filter(
+            ({ details }) => details.connectorIds.includes(connectorId) && !wokenBy(details, connectorId, event.seq),
+          );
+      const targets = pending();
       const hosts = targets.length === 0 ? [] : await this.hostRecords(tenantId);
       const prompt = recallPrompt(event);
       for (const { sessionId, principalId } of targets) {
         const now = Date.now();
-        const key = { connectorId, seq: event.seq, sessionId };
-        const target = () =>
-          db
-            .select({ state: sessions.state })
-            .from(sessions)
-            .innerJoin(sessionConnectors, eq(sessionConnectors.sessionId, sessions.sessionId))
-            .where(and(eq(sessionConnectors.connectorId, connectorId), eq(sessions.sessionId, sessionId)))
-            .get();
-        const record = (refusal: string | null): boolean =>
-          db
-            .insert(recallWakes)
-            .values({ ...key, refusal })
-            .onConflictDoNothing()
-            .returning({ seq: recallWakes.seq })
-            .get() !== undefined;
-        const claim: Claim = () =>
-          target() === undefined ? { kind: "NotFound" } : record(null) ? null : { kind: "NotFound" };
+        const record = (refusal?: Record<string, unknown>): boolean => {
+          const details = this.records.session(sessionId)?.details;
+          if (!details?.connectorIds.includes(connectorId) || wokenBy(details, connectorId, event.seq)) return false;
+          const wake = { connectorId, seq: event.seq, ...(refusal === undefined ? {} : { refusal }) };
+          this.records.updateSession(sessionId, { details: { recallWakes: [...details.recallWakes, wake] } });
+          return true;
+        };
+        const claim: Claim = () => (record() ? null : { kind: "NotFound" });
         const sent = await this.sendTurn(
           tenantId,
           sessionId,
@@ -305,18 +284,16 @@ export abstract class TenantRecallWebhooks extends TenantConnectorWebhooks {
           code,
           detail: boundedTo(RecallWakeRefusalSchema.shape.detail.maxLength, `${detail}. ${fix}`),
         };
-        this.ctx.storage.transactionSync(() => {
-          if (target() === undefined || !record(JSON.stringify(refusal))) return;
+        this.records.transaction(() => {
+          if (!record(refusal)) return;
           this.appendEvent({ event: "RecallWakeRefused", sessionId, seq: event.seq, type: event.type, refusal }, now);
         });
       }
-      const advanced = db
-        .update(recallWebhooks)
+      if (pending().length > 0) return;
+      db.update(recallWebhooks)
         .set({ cursor: sql`MAX(${recallWebhooks.cursor}, ${event.seq})` })
-        .where(and(eq(recallWebhooks.connectorId, connectorId), notExists(pending)))
-        .returning({ cursor: recallWebhooks.cursor })
-        .get();
-      if (advanced === undefined) return;
+        .where(eq(recallWebhooks.connectorId, connectorId))
+        .run();
     }
   }
 }

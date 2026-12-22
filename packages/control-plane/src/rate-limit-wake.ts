@@ -1,115 +1,52 @@
-import type { DurableObjectStorage } from "@cloudflare/workers-types/index.ts";
-import { and, eq, lte, notExists, notInArray, sql } from "drizzle-orm";
-import { durableDb } from "./db/client.ts";
-import { rateLimitWakeRetries, rateLimitWakes, sessions, turnFailures, turns } from "./db/tenant-schema.ts";
+import type { SessionDetails, TenantRecords } from "./tenant-records.ts";
 
 export type RateLimitWaker = { sessionId: string; turnId: string; action: string };
 
-export type DueWake = {
-  sessionId: string;
-  wakeAt: string;
-  action: string;
-  refusedAt: string;
-  principalId: string;
-  attempts: number;
-};
+export type DueWake = SessionDetails["rateLimitWakes"][number] & { sessionId: string; principalId: string };
 
 export const storeWake = (
-  storage: DurableObjectStorage,
+  records: TenantRecords,
   { sessionId, turnId, action }: RateLimitWaker,
   refusedAt: string,
   wakeAt: string,
 ): void => {
-  const db = durableDb(storage, {});
-  const cancelled = db
-    .select({ turnId: turnFailures.turnId })
-    .from(turnFailures)
-    .innerJoin(turns, eq(turns.turnId, turnFailures.turnId))
-    .where(and(eq(turns.turnId, turnId), eq(turns.state, "Failed"), eq(turnFailures.reason, "Cancelled")));
-  db.insert(rateLimitWakes)
-    .select(
-      db
-        .select({
-          sessionId: sessions.sessionId,
-          wakeAt: sql<string>`${wakeAt}`.as("wake_at"),
-          action: sql<string>`${action}`.as("action"),
-          refusedAt: sql<string>`${refusedAt}`.as("refused_at"),
-          attempts: sql<number>`0`.as("attempts"),
-        })
-        .from(sessions)
-        .where(
-          and(
-            eq(sessions.sessionId, sessionId),
-            notInArray(sessions.state, ["Stopping", "Archived"]),
-            notExists(cancelled),
-          ),
-        ),
+  const session = records.session(sessionId);
+  if (session === null || session.state === "Stopping" || session.state === "Archived") return;
+  if (records.turn(turnId)?.details.failure?.reason === "Cancelled") return;
+  const { rateLimitWakes } = session.details;
+  if (rateLimitWakes.some((wake) => wake.wakeAt === wakeAt)) return;
+  const wakes = [...rateLimitWakes, { wakeAt, action, refusedAt, attempts: 0 }];
+  records.updateSession(sessionId, { details: { rateLimitWakes: wakes } });
+};
+
+const dueAtOf = ({ dueAt, wakeAt }: DueWake): string => dueAt ?? wakeAt;
+
+export const dueWakes = (records: TenantRecords, now: string): DueWake[] =>
+  records
+    .openSessions()
+    .flatMap(({ sessionId, principalId, details }) =>
+      details.rateLimitWakes.map((wake) => ({ ...wake, sessionId, principalId })),
     )
-    .onConflictDoNothing()
-    .run();
+    .filter((wake) => dueAtOf(wake) <= now)
+    .sort((a, b) => (dueAtOf(a) < dueAtOf(b) ? -1 : 1));
+
+const replaceWake = (
+  records: TenantRecords,
+  wake: DueWake,
+  replace: (held: SessionDetails["rateLimitWakes"][number]) => SessionDetails["rateLimitWakes"],
+): boolean => {
+  const wakes = records.session(wake.sessionId)?.details.rateLimitWakes ?? [];
+  if (!wakes.some(({ wakeAt }) => wakeAt === wake.wakeAt)) return false;
+  const rateLimitWakes = wakes.flatMap((held) => (held.wakeAt === wake.wakeAt ? replace(held) : [held]));
+  records.updateSession(wake.sessionId, { details: { rateLimitWakes } });
+  return true;
 };
 
-export const dueWakes = (storage: DurableObjectStorage, now: string): DueWake[] => {
-  const dueAt = sql<string>`coalesce(${rateLimitWakeRetries.dueAt}, ${rateLimitWakes.wakeAt})`;
-  return durableDb(storage, {})
-    .select({
-      sessionId: rateLimitWakes.sessionId,
-      wakeAt: rateLimitWakes.wakeAt,
-      action: rateLimitWakes.action,
-      refusedAt: rateLimitWakes.refusedAt,
-      principalId: sessions.principalId,
-      attempts: rateLimitWakes.attempts,
-    })
-    .from(rateLimitWakes)
-    .innerJoin(sessions, eq(sessions.sessionId, rateLimitWakes.sessionId))
-    .leftJoin(
-      rateLimitWakeRetries,
-      and(
-        eq(rateLimitWakeRetries.sessionId, rateLimitWakes.sessionId),
-        eq(rateLimitWakeRetries.wakeAt, rateLimitWakes.wakeAt),
-      ),
-    )
-    .where(lte(dueAt, now))
-    .orderBy(dueAt, rateLimitWakes.wakeAt)
-    .all();
+export const retryWake = (records: TenantRecords, wake: DueWake, dueAt: string): void => {
+  replaceWake(records, wake, (held) => [{ ...held, attempts: wake.attempts + 1, dueAt }]);
 };
 
-export const retryWake = (storage: DurableObjectStorage, wake: DueWake, dueAt: string): void => {
-  const db = durableDb(storage, {});
-  storage.transactionSync(() => {
-    const retried = db
-      .update(rateLimitWakes)
-      .set({ attempts: wake.attempts + 1 })
-      .where(
-        and(
-          eq(rateLimitWakes.sessionId, wake.sessionId),
-          eq(rateLimitWakes.wakeAt, wake.wakeAt),
-          eq(rateLimitWakes.attempts, wake.attempts),
-        ),
-      )
-      .returning({ sessionId: rateLimitWakes.sessionId })
-      .get();
-    if (retried === undefined) return;
-    db.insert(rateLimitWakeRetries)
-      .values({ sessionId: wake.sessionId, wakeAt: wake.wakeAt, dueAt })
-      .onConflictDoUpdate({
-        target: [rateLimitWakeRetries.sessionId, rateLimitWakeRetries.wakeAt],
-        set: { dueAt },
-      })
-      .run();
-  });
-};
-
-export const takeWake = (storage: DurableObjectStorage, { sessionId, wakeAt }: DueWake): boolean =>
-  durableDb(storage, {})
-    .delete(rateLimitWakes)
-    .where(and(eq(rateLimitWakes.sessionId, sessionId), eq(rateLimitWakes.wakeAt, wakeAt)))
-    .returning({ sessionId: rateLimitWakes.sessionId })
-    .get() !== undefined;
-
-export const cancelWakes = (storage: DurableObjectStorage, sessionId: string): void => {
-  durableDb(storage, {}).delete(rateLimitWakes).where(eq(rateLimitWakes.sessionId, sessionId)).run();
-};
+export const takeWake = (records: TenantRecords, wake: DueWake): boolean => replaceWake(records, wake, () => []);
 
 export const wakePrompt = ({ action, refusedAt, wakeAt }: DueWake): string =>
   `Tumpel refused your ${action} at ${refusedAt} because the tenant sent more writing requests in a minute than its limit allows, and nothing of it was written. The window reset at ${wakeAt}, so send it again now.`;

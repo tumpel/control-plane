@@ -1,0 +1,1025 @@
+import {
+  BoxRetentionSchema,
+  HostArchitectureSchema,
+  RepositoryCredentialSourceSchema,
+  RequestCallerSchema,
+  SessionIssueSchema,
+  SessionStateSchema,
+  StopFailureSchema,
+  SubscriptionPauseReasonSchema,
+  SubscriptionSchema,
+  TurnFailureSchema,
+  TurnImageSchema,
+} from "@tumpel/schemas";
+import { and, asc, desc, eq, getTableColumns, gt, gte, lt, type SQL, sql } from "drizzle-orm";
+import { z } from "zod";
+import { HarnessResultSchema } from "./compact.ts";
+import { type DurableDb, type DurableStorage, durableDb } from "./db/client.ts";
+import * as tenantSchema from "./db/tenant-schema.ts";
+import { inJsonList } from "./db/values.ts";
+
+const {
+  eventPages,
+  sessionRecordNames,
+  sessionRecords,
+  sessionRecordTags,
+  subscriptionRecords,
+  subscriptionRecordTags,
+  triggerFirings,
+  turnRecords,
+} = tenantSchema;
+
+const ModelSourceSchema = z.enum(["Call", "Persona", "Harness"]);
+const LifecycleStepSchema = z.enum(["Suspend", "Stop", "Archive"]);
+const TriggerFiringSchema = z.strictObject({ triggerId: z.string(), deliveryId: z.string() });
+const FailureReasonSchema = TurnFailureSchema.shape.reason;
+
+const StoredSnapshotSchema = z.strictObject({
+  snapshotId: z.string(),
+  boxId: z.string(),
+  turnId: z.string(),
+  snapshotSeq: z.number(),
+  storageKey: z.string(),
+  sizeBytes: z.number(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+  replaced: z.boolean().optional(),
+});
+
+const FailedSnapshotSchema = z.strictObject({
+  snapshotId: z.string(),
+  boxId: z.string(),
+  turnId: z.string(),
+  snapshotSeq: z.number(),
+  storageKey: z.string(),
+  reason: z.string(),
+  detail: z.string(),
+  failedAt: z.string(),
+  createdAt: z.number(),
+});
+
+const SnapshotRequestSchema = z.strictObject({
+  snapshotId: z.string(),
+  boxId: z.string(),
+  snapshotSeq: z.number(),
+  storageKey: z.string(),
+  createdAt: z.number(),
+});
+
+const HandoverSchema = z.strictObject({
+  credentialHandoverId: z.string(),
+  hostId: z.string(),
+  variableNames: z.array(z.string()),
+  createdAt: z.number(),
+  repositoryCredentialSource: RepositoryCredentialSourceSchema,
+  holder: z
+    .strictObject({
+      secretSetId: z.string(),
+      memberName: z.string(),
+      memberUpdatedAt: z.number(),
+      memberRevision: z.number(),
+    })
+    .optional(),
+});
+
+const PrebuildBootSchema = z.strictObject({
+  prebuildId: z.string(),
+  layerDigest: z.string(),
+  keyInputDigest: z.string(),
+});
+
+export const SessionDetailsSchema = z.strictObject({
+  name: z.string().optional(),
+  endpoint: z.string(),
+  modelSource: ModelSourceSchema,
+  boxRetention: BoxRetentionSchema,
+  tags: z.array(z.string()),
+  connectorIds: z.array(z.string()),
+  newestTurnId: z.string().optional(),
+  openTurnIds: z.array(z.string()),
+  issue: z.strictObject(SessionIssueSchema.omit({ sessionId: true }).shape).optional(),
+  origin: z.strictObject({ sessionId: z.string(), turnId: z.string() }).optional(),
+  trigger: TriggerFiringSchema.optional(),
+  spineItem: z.string().optional(),
+  failure: z.strictObject({ reason: FailureReasonSchema, detail: z.string() }).optional(),
+  suspendingBoxId: z.string().optional(),
+  stoppedByPerson: z.boolean(),
+  due: z.strictObject({ step: LifecycleStepSchema, dueAt: z.number() }).optional(),
+  suspendedBox: z.strictObject({ boxId: z.string(), retainedAt: z.number(), lastUsedAt: z.number() }).optional(),
+  prebuildOptOut: z.boolean(),
+  prebuildAbsence: z.strictObject({ reason: z.string(), detail: z.string(), createdAt: z.number() }).optional(),
+  prebuildBoot: PrebuildBootSchema.optional(),
+  checkoutDigest: z.string().optional(),
+  snapshots: z.array(StoredSnapshotSchema),
+  snapshotFailures: z.array(FailedSnapshotSchema),
+  stopFailures: z.array(
+    z.strictObject({
+      stopFailureId: z.string(),
+      reason: StopFailureSchema.shape.reason,
+      detail: z.string(),
+      failedAt: z.string(),
+      createdAt: z.number(),
+    }),
+  ),
+  resend: z.strictObject({ turnId: z.string(), resendAt: z.string(), attempts: z.number() }).optional(),
+  recallWakes: z.array(
+    z.strictObject({ connectorId: z.string(), seq: z.number(), refusal: z.record(z.string(), z.unknown()).optional() }),
+  ),
+  rateLimitWakes: z.array(
+    z.strictObject({
+      wakeAt: z.string(),
+      action: z.string(),
+      refusedAt: z.string(),
+      attempts: z.number(),
+      dueAt: z.string().optional(),
+    }),
+  ),
+});
+
+export const TurnDetailsSchema = z.strictObject({
+  previousTurnId: z.string().optional(),
+  previousHandoverTurnId: z.string().optional(),
+  model: z.string(),
+  modelSource: ModelSourceSchema,
+  goal: z.string().optional(),
+  caller: RequestCallerSchema.optional(),
+  warning: z.string().optional(),
+  image: TurnImageSchema.optional(),
+  offeredBoot: z
+    .discriminatedUnion("kind", [
+      z.strictObject({ kind: z.literal("Layer"), layer: PrebuildBootSchema }),
+      z.strictObject({ kind: z.literal("Plain"), reason: z.string(), detail: z.string() }),
+    ])
+    .optional(),
+  failure: z
+    .strictObject({
+      reason: FailureReasonSchema,
+      detail: z.string(),
+      failedAt: z.string(),
+      createdAt: z.number(),
+      offered: z.boolean(),
+    })
+    .optional(),
+  foldedInto: z.string().optional(),
+  foldedTurnIds: z.array(z.string()),
+  cancelRequested: z.boolean(),
+  trigger: TriggerFiringSchema.optional(),
+  subscription: z
+    .strictObject({ subscriptionId: z.string(), composed: z.boolean(), lastEventId: z.number() })
+    .optional(),
+  idleWakeSubscriptionId: z.string().optional(),
+  handovers: z.array(HandoverSchema),
+  snapshotRequests: z.array(SnapshotRequestSchema),
+  result: HarnessResultSchema.optional(),
+});
+
+export const SubscriptionDetailsSchema = z.strictObject({
+  events: z.array(z.string()),
+  crewTags: z.array(z.string()),
+  spineItem: z.string().optional(),
+  pause: z.strictObject({ reason: SubscriptionPauseReasonSchema, pausedAt: z.string() }).optional(),
+  end: z.strictObject({ reason: z.string(), endedAt: z.string() }).optional(),
+  roomSignalEventId: z.number().optional(),
+  idleSignalEventId: z.number().optional(),
+  failedDeliveryTurnId: z.string().optional(),
+  crewFailuresInARow: z.number(),
+  deliveryFailuresInARow: z.number(),
+  startRefusalsInARow: z.number(),
+  sessionFailure: z
+    .strictObject({ reason: FailureReasonSchema, failureCount: z.number(), updatedAt: z.number() })
+    .optional(),
+  roomWait: z
+    .strictObject({
+      sized: z.boolean(),
+      hostIds: z.array(z.string()),
+      sizes: z.array(
+        z.strictObject({ architecture: HostArchitectureSchema, boxMemoryMib: z.number(), boxDiskMib: z.number() }),
+      ),
+    })
+    .optional(),
+});
+
+export const PrebuildDetailsSchema = z.strictObject({
+  layer: z
+    .strictObject({
+      storageKey: z.string(),
+      layerDigest: z.string(),
+      layerSizeBytes: z.number(),
+      finishedAt: z.string(),
+    })
+    .optional(),
+  failure: z
+    .strictObject({ phase: z.string(), detail: z.string(), fix: z.string(), finishedAt: z.string() })
+    .optional(),
+});
+const SubscriptionStateSchema = z.enum(SubscriptionSchema.options.map((option) => option.shape.state.value));
+const TurnStateSchema = z.enum(["Offered", "Running", "Completed", "Failed"]);
+const TurnPhaseSchema = z.enum(["Waiting", "Offered", "Working", "Snapshotting", "Ended"]);
+
+export type SessionDetails = z.infer<typeof SessionDetailsSchema>;
+export type TurnDetails = z.infer<typeof TurnDetailsSchema>;
+export type PrebuildDetails = z.infer<typeof PrebuildDetailsSchema>;
+export type SubscriptionDetails = z.infer<typeof SubscriptionDetailsSchema>;
+export type TriggerFiring = z.infer<typeof TriggerFiringSchema>;
+export type StoredSnapshot = z.infer<typeof StoredSnapshotSchema>;
+export type FailedSnapshot = z.infer<typeof FailedSnapshotSchema>;
+export type SnapshotRequest = z.infer<typeof SnapshotRequestSchema> & { sessionId: string; turnId: string };
+
+type SessionColumns = Omit<typeof sessionRecords.$inferSelect, "details" | "state">;
+type TurnColumns = Omit<typeof turnRecords.$inferSelect, "details" | "state" | "phase">;
+type SubscriptionColumns = Omit<typeof subscriptionRecords.$inferSelect, "details" | "state">;
+
+export type SessionRecord = SessionColumns & { state: z.infer<typeof SessionStateSchema>; details: SessionDetails };
+export type TurnRecord = TurnColumns & {
+  state: z.infer<typeof TurnStateSchema>;
+  phase: z.infer<typeof TurnPhaseSchema>;
+  details: TurnDetails;
+};
+
+export type SubscriptionRecord = SubscriptionColumns & {
+  state: z.infer<typeof SubscriptionStateSchema>;
+  details: SubscriptionDetails;
+};
+
+type Patch<Row extends { details: object }> = {
+  [Column in Exclude<keyof Row, "details">]?: Row[Column];
+} & { details?: { [Field in keyof Row["details"]]?: Row["details"][Field] | undefined } };
+
+export type SessionPatch = Patch<Omit<SessionRecord, "sessionId" | "isOpen" | "enteredAt">>;
+export type TurnPatch = Patch<Omit<TurnRecord, "turnId" | "sessionId" | "isOpen">>;
+
+export type SubscriptionPatch = Patch<Omit<SubscriptionRecord, "subscriptionId" | "sessionId">>;
+
+export type NewSessionRecord = Omit<
+  SessionRecord,
+  "isOpen" | "enteredAt" | "retainedDiskBytes" | "lastTurnId" | "lastTurnState" | "lastTurnAt"
+>;
+export type NewTurnRecord = Pick<TurnRecord, "turnId" | "sessionId" | "hostId" | "boxId" | "prompt" | "createdAt"> & {
+  details: TurnDetails;
+};
+
+export type StoredEvent = {
+  eventId: number;
+  createdAt: number;
+  payload: Record<string, unknown>;
+  sessionId?: string;
+  tags?: string[];
+};
+
+export type EventFilter = {
+  names?: readonly string[];
+  sessionId?: string | undefined;
+  triggerId?: string | undefined;
+};
+
+export const StoredEventSchema = z.strictObject({
+  eventId: z.number(),
+  createdAt: z.number(),
+  payload: z.record(z.string(), z.unknown()),
+  sessionId: z.string().optional(),
+  tags: z.array(z.string()).optional(),
+});
+
+export const EVENT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const EVENTS_PER_PAGE = 100;
+const EVENT_PAGE_BYTES = 256 * 1024;
+
+const IN_FLIGHT: readonly string[] = ["Offered", "Running"];
+
+export const inFlight = (turn: Pick<TurnRecord, "state">): boolean => IN_FLIGHT.includes(turn.state);
+
+export const reachedHost = ({ phase, state, details }: TurnRecord): boolean =>
+  phase !== "Waiting" && (state !== "Failed" || details.failure?.offered === true);
+
+export const emptySessionDetails = {
+  tags: [],
+  connectorIds: [],
+  openTurnIds: [],
+  stoppedByPerson: false,
+  prebuildOptOut: false,
+  snapshots: [],
+  snapshotFailures: [],
+  stopFailures: [],
+  recallWakes: [],
+  rateLimitWakes: [],
+} satisfies Partial<SessionDetails>;
+
+export const emptyTurnDetails = {
+  foldedTurnIds: [],
+  cancelRequested: false,
+  handovers: [],
+  snapshotRequests: [],
+} satisfies Partial<TurnDetails>;
+
+const toSessionRecord = (row: typeof sessionRecords.$inferSelect): SessionRecord => ({
+  ...row,
+  state: SessionStateSchema.parse(row.state),
+  details: SessionDetailsSchema.parse(JSON.parse(row.details)),
+});
+
+const toTurnRecord = (row: typeof turnRecords.$inferSelect): TurnRecord => ({
+  ...row,
+  state: TurnStateSchema.parse(row.state),
+  phase: TurnPhaseSchema.parse(row.phase),
+  details: TurnDetailsSchema.parse(JSON.parse(row.details)),
+});
+
+export const toSubscriptionRecord = (row: typeof subscriptionRecords.$inferSelect): SubscriptionRecord => ({
+  ...row,
+  state: SubscriptionStateSchema.parse(row.state),
+  details: SubscriptionDetailsSchema.parse(JSON.parse(row.details)),
+});
+
+const patched = <Row extends { details: object }>(row: Row, patch: { details?: object }): Row => ({
+  ...row,
+  ...patch,
+  details: { ...row.details, ...patch.details },
+});
+
+const changedColumns = <Row extends { details: object }>(before: Row, after: Row): Record<string, unknown> => {
+  const details = JSON.stringify(after.details);
+  return {
+    ...Object.fromEntries(
+      Object.entries(after).filter(([column, value]) => column !== "details" && value !== Reflect.get(before, column)),
+    ),
+    ...(details === JSON.stringify(before.details) ? {} : { details }),
+  };
+};
+
+const liveName = (session: SessionRecord | null): string | undefined =>
+  session === null || session.state === "Archived" ? undefined : session.details.name;
+
+export const isHead = (turn: TurnRecord): boolean => turn.details.foldedInto === undefined;
+
+const phaseOf = ({ state, phase, details }: TurnRecord): TurnRecord["phase"] => {
+  if (state === "Offered") return phase === "Offered" ? "Offered" : "Waiting";
+  if (state === "Running") return details.snapshotRequests.length > 0 ? "Snapshotting" : "Working";
+  return "Ended";
+};
+
+type EventPage = typeof eventPages.$inferSelect;
+
+const isFull = ({ firstEventId, lastEventId, events }: EventPage, entry: string): boolean =>
+  lastEventId - firstEventId + 1 >= EVENTS_PER_PAGE || events.length + entry.length > EVENT_PAGE_BYTES;
+
+const turnsBack = (db: DurableDb<typeof tenantSchema>, sessionId: string, from: string | undefined) =>
+  db.$with("back", getTableColumns(turnRecords)).as(sql`
+    SELECT * FROM ${turnRecords} WHERE turn_id = ${from ?? null} AND session_id = ${sessionId}
+    UNION ALL
+    SELECT earlier.* FROM back
+    JOIN ${turnRecords} AS earlier ON earlier.turn_id = json_extract(back.details, '$.previousTurnId')`);
+
+const handoversBack = (
+  db: DurableDb<typeof tenantSchema>,
+  sessionId: string,
+  { from, alone }: { from: string | undefined; alone: boolean },
+) => {
+  const columns = {
+    turnId: sql<string>`turn_id`.as("turn_id"),
+    boxId: sql<string>`box_id`.as("box_id"),
+    details: sql<string>`details`.as("details"),
+    createdAt: sql<number>`created_at`.as("created_at"),
+    isTurn: sql<number>`is_turn`.as("is_turn"),
+    credentialHandoverId: sql<string | null>`credential_handover_id`.as("credential_handover_id"),
+  };
+  return db.$with("back", columns).as(sql`
+    SELECT turn_id, box_id, details, ${Number.MAX_SAFE_INTEGER} AS created_at, 1 AS is_turn, NULL AS credential_handover_id
+    FROM ${turnRecords} WHERE turn_id = ${from ?? null} AND session_id = ${sessionId}
+    UNION ALL
+    SELECT earlier.turn_id, earlier.box_id, earlier.details,
+      coalesce((SELECT min(json_extract(value, '$.createdAt')) FROM json_each(back.details, '$.handovers')), back.created_at), 1, NULL
+    FROM back JOIN ${turnRecords} AS earlier ON earlier.turn_id = json_extract(back.details, '$.previousHandoverTurnId')
+    WHERE back.is_turn AND NOT ${Number(alone)}
+    UNION ALL
+    SELECT back.turn_id, back.box_id, handover.value, json_extract(handover.value, '$.createdAt'), 0,
+      json_extract(handover.value, '$.credentialHandoverId')
+    FROM back JOIN json_each(back.details, '$.handovers') AS handover
+    WHERE back.is_turn
+    ORDER BY created_at DESC, is_turn DESC, credential_handover_id DESC`);
+};
+
+export type HandoverQuery = {
+  from: string | undefined;
+  alone: boolean;
+  where: (handover: ReturnType<typeof handoversBack>) => SQL | undefined;
+  orderBy: (handover: ReturnType<typeof handoversBack>) => SQL[];
+  limit: number;
+};
+
+export type TurnQuery = {
+  from: string | undefined;
+  where?: (turn: ReturnType<typeof turnsBack>) => SQL | undefined;
+  orderBy?: (turn: ReturnType<typeof turnsBack>) => SQL[];
+  limit: number;
+};
+
+type Held<Row> = { stored: Row | null; current: Row | null };
+
+class Unit {
+  readonly sessions = new Map<string, Held<SessionRecord>>();
+  readonly turns = new Map<string, Held<TurnRecord>>();
+  readonly subscriptions = new Map<string, Held<SubscriptionRecord>>();
+  readonly events: StoredEvent[] = [];
+  lastEventId: number | null = null;
+}
+
+export class TenantRecords {
+  private readonly storage: () => DurableStorage;
+  private unit: Unit | null = null;
+
+  constructor(storage: () => DurableStorage) {
+    this.storage = storage;
+  }
+
+  private db() {
+    return durableDb(this.storage(), tenantSchema);
+  }
+
+  transaction<Result>(run: () => Result): Result {
+    if (this.unit !== null) return run();
+    this.unit = new Unit();
+    try {
+      return this.storage().transactionSync(() => {
+        const result = run();
+        this.write();
+        return result;
+      });
+    } finally {
+      this.unit = null;
+    }
+  }
+
+  write(): void {
+    const { unit } = this;
+    if (unit === null) return;
+    for (const held of unit.sessions.values()) this.writeSession(held);
+    for (const held of unit.turns.values()) this.writeTurn(held);
+    for (const held of unit.subscriptions.values()) this.writeSubscription(held);
+    this.writeEvents(unit);
+  }
+
+  private writeSession(held: Held<SessionRecord>): void {
+    const { stored, current } = held;
+    if (current === null || stored === current) return;
+    const db = this.db();
+    const { sessionId } = current;
+    if (stored === null) {
+      db.insert(sessionRecords)
+        .values({ ...current, details: JSON.stringify(current.details) })
+        .run();
+    } else {
+      const changed = changedColumns(stored, current);
+      if (Object.keys(changed).length > 0)
+        db.update(sessionRecords).set(changed).where(eq(sessionRecords.sessionId, sessionId)).run();
+    }
+    held.stored = current;
+    const before = liveName(stored);
+    const name = liveName(current);
+    if (before !== name) {
+      if (before !== undefined) db.delete(sessionRecordNames).where(eq(sessionRecordNames.name, before)).run();
+      if (name !== undefined) db.insert(sessionRecordNames).values({ name, sessionId }).run();
+    }
+    const tags = stored?.details.tags ?? [];
+    for (const tag of tags.filter((each) => !current.details.tags.includes(each)))
+      db.delete(sessionRecordTags)
+        .where(and(eq(sessionRecordTags.tag, tag), eq(sessionRecordTags.sessionId, sessionId)))
+        .run();
+    for (const tag of current.details.tags.filter((each) => !tags.includes(each)))
+      db.insert(sessionRecordTags).values({ tag, sessionId }).run();
+  }
+
+  private writeTurn(held: Held<TurnRecord>): void {
+    const { stored, current } = held;
+    if (current === null || stored === current) return;
+    const db = this.db();
+    if (stored === null) {
+      db.insert(turnRecords)
+        .values({ ...current, details: JSON.stringify(current.details) })
+        .run();
+    } else {
+      const changed = changedColumns(stored, current);
+      if (Object.keys(changed).length > 0)
+        db.update(turnRecords).set(changed).where(eq(turnRecords.turnId, current.turnId)).run();
+    }
+    held.stored = current;
+  }
+
+  private writeSubscription(held: Held<SubscriptionRecord>): void {
+    const { stored, current } = held;
+    if (current === null || stored === current) return;
+    const db = this.db();
+    const { subscriptionId } = current;
+    if (stored === null) {
+      db.insert(subscriptionRecords)
+        .values({ ...current, details: JSON.stringify(current.details) })
+        .run();
+      for (const tag of current.details.crewTags)
+        db.insert(subscriptionRecordTags).values({ tag, subscriptionId }).run();
+    } else {
+      const changed = changedColumns(stored, current);
+      if (Object.keys(changed).length > 0)
+        db.update(subscriptionRecords).set(changed).where(eq(subscriptionRecords.subscriptionId, subscriptionId)).run();
+    }
+    held.stored = current;
+  }
+
+  private writeEvents(unit: Unit): void {
+    const events = unit.events.splice(0);
+    const last = events.at(-1);
+    if (last === undefined) return;
+    const db = this.db();
+    let page = this.newestPage();
+    const pages = new Map<number, EventPage>();
+    for (const event of events) {
+      const entry = JSON.stringify(event);
+      const { eventId, createdAt } = event;
+      if (page === undefined || isFull(page, entry))
+        page = { firstEventId: eventId, lastEventId: eventId, createdAt, events: "[]" };
+      const joined = page.events === "[]" ? `[${entry}]` : `${page.events.slice(0, -1)},${entry}]`;
+      page = { ...page, lastEventId: eventId, createdAt, events: joined };
+      pages.set(page.firstEventId, page);
+    }
+    for (const { firstEventId, ...grown } of pages.values())
+      db.insert(eventPages)
+        .values({ firstEventId, ...grown })
+        .onConflictDoUpdate({ target: eventPages.firstEventId, set: grown })
+        .run();
+    db.delete(eventPages)
+      .where(
+        and(lt(eventPages.createdAt, last.createdAt - EVENT_RETENTION_MS), lt(eventPages.lastEventId, last.eventId)),
+      )
+      .run();
+  }
+
+  private newestPage(): EventPage | undefined {
+    return this.db().select().from(eventPages).orderBy(desc(eventPages.firstEventId)).limit(1).get();
+  }
+
+  lastEventId(): number {
+    if (this.unit !== null && this.unit.lastEventId !== null) return this.unit.lastEventId;
+    return (
+      this.db()
+        .select({ lastEventId: eventPages.lastEventId })
+        .from(eventPages)
+        .orderBy(desc(eventPages.firstEventId))
+        .limit(1)
+        .get()?.lastEventId ?? 0
+    );
+  }
+
+  oldestEventId(): number | undefined {
+    return this.eventPage(0, {}, 1)[0]?.eventId ?? this.unit?.events[0]?.eventId;
+  }
+
+  eventPage(afterEventId: number, { names = [], sessionId, triggerId }: EventFilter, limit: number): StoredEvent[] {
+    const entry = (path: string): SQL => sql`json_extract(entry.value, ${path})`;
+    return this.db()
+      .select({ event: sql<string>`entry.value` })
+      .from(eventPages)
+      .innerJoin(sql`json_each(${eventPages.events}) AS entry`, sql`true`)
+      .where(
+        and(
+          gt(eventPages.lastEventId, afterEventId),
+          gt(entry("$.eventId"), afterEventId),
+          gte(entry("$.createdAt"), this.eventsKeptSince()),
+          names.length === 0 ? undefined : inJsonList(entry("$.payload.event"), names),
+          sessionId === undefined ? undefined : eq(entry("$.sessionId"), sessionId),
+          triggerId === undefined ? undefined : eq(entry("$.payload.triggerId"), triggerId),
+        ),
+      )
+      .orderBy(asc(eventPages.firstEventId), sql`entry.key`)
+      .limit(limit)
+      .all()
+      .map(({ event }) => StoredEventSchema.parse(JSON.parse(event)));
+  }
+
+  private eventsKeptSince(): number {
+    const newest =
+      this.unit?.events.at(-1) ??
+      this.db()
+        .select({ createdAt: eventPages.createdAt })
+        .from(eventPages)
+        .orderBy(desc(eventPages.firstEventId))
+        .limit(1)
+        .get();
+    return (newest?.createdAt ?? 0) - EVENT_RETENTION_MS;
+  }
+
+  *eventsAfter(eventId: number, names: readonly string[]): Generator<StoredEvent> {
+    for (let after = eventId; ; ) {
+      const page = this.eventPage(after, { names }, EVENTS_PER_PAGE);
+      yield* page;
+      const last = page.at(-1);
+      if (last === undefined || page.length < EVENTS_PER_PAGE) break;
+      after = last.eventId;
+    }
+    yield* this.unwritten(eventId);
+  }
+
+  private unwritten(eventId: number): StoredEvent[] {
+    return (this.unit?.events ?? []).filter((event) => event.eventId > eventId);
+  }
+
+  hasEventAfter(eventId: number, names: readonly string[], matches: (event: StoredEvent) => boolean): boolean {
+    if (this.unwritten(eventId).some(matches)) return true;
+    for (const event of this.eventsAfter(eventId, names)) if (matches(event)) return true;
+    return false;
+  }
+
+  addressEvent(eventId: number, sessionId: string): void {
+    const event = this.held().events.find((each) => each.eventId === eventId);
+    if (event === undefined) throw new Error(`event ${eventId} was written before it was addressed to ${sessionId}`);
+    Object.assign(event, { sessionId, tags: [] });
+  }
+
+  appendEvent(event: Omit<StoredEvent, "eventId">): number {
+    return this.transaction(() => {
+      const unit = this.held();
+      const eventId = this.lastEventId() + 1;
+      unit.lastEventId = eventId;
+      unit.events.push({ eventId, ...event });
+      return eventId;
+    });
+  }
+
+  private held(): Unit {
+    if (this.unit === null) throw new Error("a record changes outside a transaction");
+    return this.unit;
+  }
+
+  private heldSession(sessionId: string): Held<SessionRecord> {
+    const held = this.unit?.sessions.get(sessionId);
+    if (held !== undefined) return held;
+    const row = this.db().select().from(sessionRecords).where(eq(sessionRecords.sessionId, sessionId)).get();
+    return this.holdSession(sessionId, row === undefined ? null : toSessionRecord(row));
+  }
+
+  private holdSession(sessionId: string, stored: SessionRecord | null): Held<SessionRecord> {
+    const held = this.unit?.sessions.get(sessionId) ?? { stored, current: stored };
+    this.unit?.sessions.set(sessionId, held);
+    return held;
+  }
+
+  private heldTurn(turnId: string): Held<TurnRecord> {
+    const held = this.unit?.turns.get(turnId);
+    if (held !== undefined) return held;
+    const row = this.db().select().from(turnRecords).where(eq(turnRecords.turnId, turnId)).get();
+    return this.holdTurn(turnId, row === undefined ? null : toTurnRecord(row));
+  }
+
+  private holdTurn(turnId: string, stored: TurnRecord | null): Held<TurnRecord> {
+    const held = this.unit?.turns.get(turnId) ?? { stored, current: stored };
+    this.unit?.turns.set(turnId, held);
+    return held;
+  }
+
+  session(sessionId: string): SessionRecord | null {
+    return this.heldSession(sessionId).current;
+  }
+
+  presentSession(sessionId: string): SessionRecord {
+    const session = this.session(sessionId);
+    if (session === null) throw new Error(`session ${sessionId} has no row`);
+    return session;
+  }
+
+  turn(turnId: string): TurnRecord | null {
+    return this.heldTurn(turnId).current;
+  }
+
+  presentTurn(turnId: string): TurnRecord {
+    const turn = this.turn(turnId);
+    if (turn === null) throw new Error(`turn ${turnId} has no row`);
+    return turn;
+  }
+
+  sessions(sessionIds: readonly string[]): SessionRecord[] {
+    return this.db()
+      .select()
+      .from(sessionRecords)
+      .where(inJsonList(sessionRecords.sessionId, sessionIds))
+      .all()
+      .flatMap((row) => this.holdSession(row.sessionId, toSessionRecord(row)).current ?? []);
+  }
+
+  sessionNamed(name: string): SessionRecord | null {
+    const named = this.db()
+      .select({ sessionId: sessionRecordNames.sessionId })
+      .from(sessionRecordNames)
+      .where(eq(sessionRecordNames.name, name))
+      .get();
+    return named === undefined ? null : this.session(named.sessionId);
+  }
+
+  onBranch(repository: string, branch: string): SessionRecord[] {
+    return this.found(
+      and(
+        eq(sessionRecords.repository, repository),
+        eq(sql`json_extract(${sessionRecords.details}, '$.issue.branch')`, branch),
+      ),
+    );
+  }
+
+  startedBy({ triggerId, deliveryId }: TriggerFiring): string | null {
+    const [started] = this.found(
+      and(
+        eq(sql`json_extract(${sessionRecords.details}, '$.trigger.triggerId')`, triggerId),
+        eq(sql`json_extract(${sessionRecords.details}, '$.trigger.deliveryId')`, deliveryId),
+      ),
+    );
+    return started?.sessionId ?? null;
+  }
+
+  withSnapshot(snapshotId: string): SessionRecord | null {
+    const [session] = this.found(
+      sql`${snapshotId} IN (
+        SELECT json_extract(value, '$.snapshotId') FROM json_each(${sessionRecords.details}, '$.snapshots')
+        UNION ALL
+        SELECT json_extract(value, '$.snapshotId') FROM json_each(${sessionRecords.details}, '$.snapshotFailures')
+      )`,
+    );
+    return session ?? null;
+  }
+
+  private found(where: SQL | undefined): SessionRecord[] {
+    return this.db()
+      .select()
+      .from(sessionRecords)
+      .where(where)
+      .orderBy(asc(sessionRecords.createdAt), asc(sessionRecords.sessionId))
+      .all()
+      .map(toSessionRecord);
+  }
+
+  fired({ triggerId, deliveryId }: TriggerFiring): boolean {
+    const key = and(eq(triggerFirings.triggerId, triggerId), eq(triggerFirings.deliveryId, deliveryId));
+    return this.db().select().from(triggerFirings).where(key).get() !== undefined;
+  }
+
+  fire(firing: TriggerFiring): boolean {
+    return this.db().insert(triggerFirings).values(firing).onConflictDoNothing().returning().get() !== undefined;
+  }
+
+  openSessions(hostId?: string): SessionRecord[] {
+    const stored = this.db()
+      .select()
+      .from(sessionRecords)
+      .where(
+        and(sql`${sessionRecords.isOpen} = 1`, hostId === undefined ? undefined : eq(sessionRecords.hostId, hostId)),
+      )
+      .orderBy(sessionRecords.hostId, sessionRecords.sessionId)
+      .all()
+      .map((row) => this.holdSession(row.sessionId, toSessionRecord(row)));
+    const held = new Set([...stored, ...(this.unit?.sessions.values() ?? [])]);
+    return [...held].flatMap(({ current }) =>
+      current !== null && current.isOpen === 1 && (hostId === undefined || current.hostId === hostId) ? [current] : [],
+    );
+  }
+
+  turns(turnIds: readonly string[]): TurnRecord[] {
+    return turnIds.map((turnId) => this.presentTurn(turnId));
+  }
+
+  openTurns(session: SessionRecord): TurnRecord[] {
+    return this.turns(session.details.openTurnIds);
+  }
+
+  turnIn(sessionId: string, turnId: string): TurnRecord | null {
+    const turn = this.turn(turnId);
+    return turn?.sessionId === sessionId ? turn : null;
+  }
+
+  turnHistory(sessionId: string, { from, where, orderBy, limit }: TurnQuery): TurnRecord[] {
+    const db = this.db();
+    const turns = turnsBack(db, sessionId, from);
+    return db
+      .with(turns)
+      .select()
+      .from(turns)
+      .where(where?.(turns))
+      .orderBy(...(orderBy?.(turns) ?? []))
+      .limit(limit)
+      .all()
+      .map(toTurnRecord);
+  }
+
+  handoverHistory(sessionId: string, { from, alone, where, orderBy, limit }: HandoverQuery) {
+    const db = this.db();
+    const handovers = handoversBack(db, sessionId, { from, alone });
+    return db
+      .with(handovers)
+      .select({ turnId: handovers.turnId, boxId: handovers.boxId, details: handovers.details })
+      .from(handovers)
+      .where(and(eq(handovers.isTurn, 0), where(handovers)))
+      .orderBy(...orderBy(handovers))
+      .limit(limit)
+      .all()
+      .map(({ details, ...turn }) => ({ ...turn, ...HandoverSchema.parse(JSON.parse(details)) }));
+  }
+
+  linesBefore({ sessionId, details }: TurnRecord): number {
+    const db = this.db();
+    const turns = turnsBack(db, sessionId, details.previousTurnId);
+    const lines = sql<number>`coalesce(sum(${turns.lineCount}), 0)`;
+    return db.with(turns).select({ lines }).from(turns).get()?.lines ?? 0;
+  }
+
+  subscription(subscriptionId: string): SubscriptionRecord | null {
+    const held = this.unit?.subscriptions.get(subscriptionId);
+    if (held !== undefined) return held.current;
+    const row = this.db()
+      .select()
+      .from(subscriptionRecords)
+      .where(eq(subscriptionRecords.subscriptionId, subscriptionId))
+      .get();
+    return this.holdSubscription(subscriptionId, row === undefined ? null : toSubscriptionRecord(row)).current;
+  }
+
+  private holdSubscription(subscriptionId: string, stored: SubscriptionRecord | null): Held<SubscriptionRecord> {
+    const held = this.unit?.subscriptions.get(subscriptionId) ?? { stored, current: stored };
+    this.unit?.subscriptions.set(subscriptionId, held);
+    return held;
+  }
+
+  openSubscriptions(sessionId?: string): SubscriptionRecord[] {
+    const stored = this.db()
+      .select()
+      .from(subscriptionRecords)
+      .where(
+        and(
+          sql`${subscriptionRecords.state} != 'Ended'`,
+          sessionId === undefined ? undefined : eq(subscriptionRecords.sessionId, sessionId),
+        ),
+      )
+      .all()
+      .map((row) => this.holdSubscription(row.subscriptionId, toSubscriptionRecord(row)));
+    const held = new Set([...stored, ...(this.unit?.subscriptions.values() ?? [])]);
+    return [...held]
+      .flatMap(({ current }) => (current === null || current.state === "Ended" ? [] : [current]))
+      .filter((subscription) => sessionId === undefined || subscription.sessionId === sessionId)
+      .sort((a, b) => a.createdAt - b.createdAt || (a.subscriptionId < b.subscriptionId ? -1 : 1));
+  }
+
+  insertSubscription(subscription: SubscriptionRecord): void {
+    this.transaction(() => {
+      this.held().subscriptions.set(subscription.subscriptionId, { stored: null, current: subscription });
+    });
+  }
+
+  updateSubscription(subscriptionId: string, patch: SubscriptionPatch): SubscriptionRecord {
+    return this.transaction(() => {
+      const current = this.subscription(subscriptionId);
+      if (current === null) throw new Error(`subscription ${subscriptionId} has no row to update`);
+      const next = patched(current, patch);
+      this.holdSubscription(subscriptionId, current).current = next;
+      return next;
+    });
+  }
+
+  deleteSubscription(subscriptionId: string): void {
+    this.transaction(() => {
+      this.db().delete(subscriptionRecords).where(eq(subscriptionRecords.subscriptionId, subscriptionId)).run();
+      this.held().subscriptions.set(subscriptionId, { stored: null, current: null });
+    });
+  }
+
+  insertSession(session: NewSessionRecord): SessionRecord {
+    return this.transaction(() => {
+      const current: SessionRecord = {
+        ...session,
+        isOpen: 1,
+        enteredAt: session.updatedAt,
+        retainedDiskBytes: 0,
+        lastTurnId: "",
+        lastTurnState: "Open",
+        lastTurnAt: session.createdAt,
+      };
+      this.held().sessions.set(session.sessionId, { stored: null, current });
+      return current;
+    });
+  }
+
+  updateSession(sessionId: string, patch: SessionPatch): SessionRecord {
+    return this.transaction(() => {
+      const held = this.heldSession(sessionId);
+      if (held.current === null) throw new Error(`session ${sessionId} has no row to update`);
+      const next = patched(held.current, patch);
+      held.current = {
+        ...next,
+        isOpen: Number(next.state !== "Archived" || next.details.openTurnIds.length > 0),
+        enteredAt: next.state === held.current.state ? next.enteredAt : (patch.updatedAt ?? Date.now()),
+      };
+      return held.current;
+    });
+  }
+
+  deleteSession(sessionId: string): void {
+    this.transaction(() => {
+      if (this.session(sessionId) === null) return;
+      this.write();
+      const db = this.db();
+      db.delete(sessionRecords).where(eq(sessionRecords.sessionId, sessionId)).run();
+      const { sessions, turns, subscriptions } = this.held();
+      sessions.set(sessionId, { stored: null, current: null });
+      for (const [turnId, { current }] of turns)
+        if (current?.sessionId === sessionId) turns.set(turnId, { stored: null, current: null });
+      for (const [subscriptionId, { current }] of subscriptions)
+        if (current?.sessionId === sessionId) subscriptions.set(subscriptionId, { stored: null, current: null });
+    });
+  }
+
+  insertTurn(turn: NewTurnRecord): TurnRecord {
+    return this.transaction(() => {
+      const { newestTurnId, openTurnIds } = this.presentSession(turn.sessionId).details;
+      const previous = newestTurnId === undefined ? null : this.presentTurn(newestTurnId);
+      const handsOver = previous !== null && (previous.isOpen === 1 || previous.details.handovers.length > 0);
+      const previousHandoverTurnId = handsOver ? newestTurnId : previous?.details.previousHandoverTurnId;
+      const current: TurnRecord = {
+        ...turn,
+        details: { ...turn.details, previousTurnId: newestTurnId, previousHandoverTurnId },
+        isOpen: 1,
+        state: "Offered",
+        phase: "Waiting",
+        phaseAt: turn.createdAt,
+        unheldHeartbeats: 0,
+        lineCount: 0,
+        updatedAt: turn.createdAt,
+      };
+      this.held().turns.set(turn.turnId, { stored: null, current });
+      this.updateSession(turn.sessionId, {
+        lastTurnId: turn.turnId,
+        lastTurnState: "Open",
+        lastTurnAt: turn.createdAt,
+        details: { newestTurnId: turn.turnId, openTurnIds: [...openTurnIds, turn.turnId] },
+      });
+      return current;
+    });
+  }
+
+  updateTurn(turnId: string, patch: TurnPatch): TurnRecord {
+    return this.transaction(() => {
+      const held = this.heldTurn(turnId);
+      const before = held.current;
+      if (before === null) throw new Error(`turn ${turnId} has no row to update`);
+      const next = patched(before, patch);
+      const phase = phaseOf(next);
+      const { snapshotRequests, cancelRequested } = next.details;
+      const current: TurnRecord = {
+        ...next,
+        phase,
+        phaseAt: phase === before.phase ? next.phaseAt : (patch.phaseAt ?? Date.now()),
+        isOpen: Number(phase !== "Ended" || snapshotRequests.length > 0 || cancelRequested),
+      };
+      held.current = current;
+      this.followTurn(before, current);
+      return current;
+    });
+  }
+
+  private followTurn(before: TurnRecord, turn: TurnRecord): void {
+    const session = this.presentSession(turn.sessionId);
+    if (before.isOpen !== turn.isOpen) {
+      const { openTurnIds } = session.details;
+      this.updateSession(turn.sessionId, {
+        details: {
+          openTurnIds:
+            turn.isOpen === 1
+              ? this.inTurnOrder(session, [...openTurnIds, turn.turnId])
+              : openTurnIds.filter((turnId) => turnId !== turn.turnId),
+        },
+      });
+    }
+    if (session.lastTurnId !== turn.turnId || inFlight(turn)) return;
+    const last = turn.details.foldedInto === undefined ? turn : this.newestTurn(session, isHead);
+    if (last === null) throw new Error(`every turn of session ${turn.sessionId} was folded into another`);
+    this.updateSession(turn.sessionId, {
+      lastTurnId: last.turnId,
+      lastTurnState: inFlight(last) ? "Open" : last.state,
+      lastTurnAt: last.updatedAt,
+    });
+  }
+
+  private inTurnOrder(session: SessionRecord, turnIds: readonly string[]): string[] {
+    const ordered: string[] = [];
+    for (const { turnId } of this.newestFirst(session)) {
+      if (turnIds.includes(turnId)) ordered.unshift(turnId);
+      if (ordered.length === turnIds.length) break;
+    }
+    return ordered;
+  }
+
+  *newestFirst(session: SessionRecord, beforeTurnId?: string): Generator<TurnRecord> {
+    let turnId =
+      beforeTurnId === undefined ? session.details.newestTurnId : this.presentTurn(beforeTurnId).details.previousTurnId;
+    while (turnId !== undefined) {
+      const turn = this.presentTurn(turnId);
+      yield turn;
+      turnId = turn.details.previousTurnId;
+    }
+  }
+
+  newestTurn(session: SessionRecord, matches: (turn: TurnRecord) => boolean): TurnRecord | null {
+    for (const turn of this.newestFirst(session)) if (matches(turn)) return turn;
+    return null;
+  }
+}

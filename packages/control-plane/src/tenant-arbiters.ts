@@ -99,7 +99,6 @@ const {
   secretCredentials,
   secretSets,
   secretValues,
-  sessions,
 } = tenantSchema;
 
 export abstract class TenantArbiters extends TenantCrews {
@@ -165,11 +164,12 @@ export abstract class TenantArbiters extends TenantCrews {
       .get();
     if (set === undefined) return { kind: "SecretSetNotFound" };
     if (caller.kind !== "Turn") return null;
+    const session = this.records.session(caller.sessionId);
+    if (session === null) return { kind: "SecretSetNotOwned" };
     const owned = db
       .select({ secretSetId: personaSecretSets.secretSetId })
-      .from(sessions)
-      .innerJoin(personaSecretSets, eq(personaSecretSets.personaId, sessions.personaId))
-      .where(and(eq(sessions.sessionId, caller.sessionId), eq(personaSecretSets.secretSetId, secretSetId)))
+      .from(personaSecretSets)
+      .where(and(eq(personaSecretSets.personaId, session.personaId), eq(personaSecretSets.secretSetId, secretSetId)))
       .get();
     return owned === undefined ? { kind: "SecretSetNotOwned" } : null;
   }
@@ -198,7 +198,7 @@ export abstract class TenantArbiters extends TenantCrews {
   protected createArbiter(tenantId: string, caller: RequestCaller, arbiter: ArbiterWrite, now: number): ArbiterWritten {
     const arbiterId = newId();
     const written = uniquely(() =>
-      this.ctx.storage.transactionSync(() => {
+      this.records.transaction(() => {
         const refused = this.secretSetRefusal(caller, arbiter.secretSetId);
         if (refused !== null) return refused;
         this.insertArbiter(tenantId, arbiterId, arbiter, now);
@@ -216,7 +216,7 @@ export abstract class TenantArbiters extends TenantCrews {
     now: number,
   ): ArbiterWritten {
     const written = uniquely(() =>
-      this.ctx.storage.transactionSync(() => {
+      this.records.transaction(() => {
         const current = this.getArbiter(tenantId, arbiterId);
         if (current === null) return { kind: "NotFound" as const };
         const refused = this.secretSetRefusal(caller, arbiter.secretSetId);
@@ -284,7 +284,7 @@ export abstract class TenantArbiters extends TenantCrews {
   }
 
   protected recordRuling(tenantId: string, ruling: RulingRecord): boolean {
-    return this.ctx.storage.transactionSync(() => {
+    return this.records.transaction(() => {
       if (this.getArbiter(tenantId, ruling.arbiterId) === null) return false;
       const db = durableDb(this.ctx.storage, tenantSchema);
       const { rulingId, caller, cost, document } = ruling;
@@ -405,7 +405,7 @@ export abstract class TenantArbiters extends TenantCrews {
     outcome,
     now,
   }: TenantInput<"recordRulingOutcome">): { ruling: RulingMetadata; changed: boolean } | null {
-    return this.ctx.storage.transactionSync(() => {
+    return this.records.transaction(() => {
       const current = this.getRuling(tenantId, rulingId)?.ruling;
       if (current === undefined) return null;
       if (current.outcome.kind === "Recorded" && sameOutcome(current.outcome, caller, outcome)) {

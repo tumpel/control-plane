@@ -229,7 +229,7 @@ export abstract class TenantOpenRouterAuthorizations extends TenantProviderConne
     });
     const sealed = await seal(await this.dataKey(), verifier, verifierContext(openRouterAuthorizationId));
     const dueAt = now + CALLBACK_BUDGET_SECONDS * 1000;
-    this.ctx.storage.transactionSync(() => {
+    this.records.transaction(() => {
       db.insert(openrouterAuthorizations)
         .values({
           openrouterAuthorizationId: openRouterAuthorizationId,

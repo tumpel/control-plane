@@ -9,9 +9,7 @@ export const turnFailureDetail = (detail: string): string =>
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-export const storedEvent = (payload: string): Record<string, unknown> => {
-  const event: unknown = JSON.parse(payload);
-  if (!isRecord(event)) throw new Error(`a stored event payload is not a JSON object: ${payload.slice(0, 200)}`);
+export const storedEvent = (event: Record<string, unknown>): Record<string, unknown> => {
   const { model, modelNamed, ...rest } = event;
   const { detail, refusal } = rest;
   return {

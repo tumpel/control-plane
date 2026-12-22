@@ -6,7 +6,7 @@
   "compatibility_flags": ["nodejs_als"],
   "workers_dev": false,
   "observability": { "enabled": true },
-  "limits": { "cpu_ms": 30 },
+  "limits": { "cpu_ms": 10000 },
   "d1_databases": [
     {
       "binding": "DB",
@@ -113,7 +113,7 @@
   "rules": [{ "type": "Text", "globs": ["**/*.sql", "**/*.css", "**/*.sh", "**/*.jsonc"], "fallthrough": true }],
   "env": {
     "dev": {
-      "limits": { "cpu_ms": 30 },
+      "limits": { "cpu_ms": 10000 },
       "d1_databases": [
         {
           "binding": "DB",

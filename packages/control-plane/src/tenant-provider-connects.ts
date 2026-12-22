@@ -52,7 +52,7 @@ export abstract class TenantProviderConnects extends TenantClaudeSetups {
     detail: string,
     now: number,
   ): boolean {
-    return this.ctx.storage.transactionSync(() => this.recordConnectFailure(lane, id, from, { reason, detail }, now));
+    return this.records.transaction(() => this.recordConnectFailure(lane, id, from, { reason, detail }, now));
   }
 
   private recordConnectFailure(
@@ -69,7 +69,7 @@ export abstract class TenantProviderConnects extends TenantClaudeSetups {
 
   protected beginConnectExchange(lane: ConnectLane, id: string, now: number): number | null {
     const exchangeDueAt = now + EXCHANGE_BUDGET_SECONDS * 1000;
-    return this.ctx.storage.transactionSync(() => {
+    return this.records.transaction(() => {
       if (!this.endConnectPhase(lane, id, "waits", now)) return null;
       lane.insertExchange(this.connectDb(), id, exchangeDueAt);
       return exchangeDueAt;
@@ -108,7 +108,7 @@ export abstract class TenantProviderConnects extends TenantClaudeSetups {
     const sealed = await seal(await this.dataKey(), key, sealContext(secretSetId, lane.member));
     const db = this.connectDb();
     const now = Date.now();
-    return this.ctx.storage.transactionSync((): ConnectKeyStored => {
+    return this.records.transaction((): ConnectKeyStored => {
       const exchangeDueAt = lane.exchangeDueAt(db, id);
       if (exchangeDueAt === undefined) return { kind: "Ended" };
       if (exchangeDueAt <= now) {
