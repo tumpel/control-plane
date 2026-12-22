@@ -1,13 +1,14 @@
 import type { D1Database } from "@cloudflare/workers-types/index.ts";
 import type { TriggerSchema } from "@tumpel/schemas";
-import { and, eq, exists, lte } from "drizzle-orm";
+import { and, eq, exists, lte, sql } from "drizzle-orm";
+import type { BatchItem } from "drizzle-orm/batch";
 import type { z } from "zod";
 import { triggerRouteConditions, triggerRoutes } from "./db/central-schema.ts";
 import { type CentralDb, centralDb } from "./db/client.ts";
-import { boundValue, singleRow } from "./db/values.ts";
+import { boundValue, inJsonList, singleRow } from "./db/values.ts";
 import { type ConditionRow, conditionRows, conditionsOf, matches } from "./trigger-match.ts";
 
-type Trigger = z.infer<typeof TriggerSchema>;
+type Trigger = Pick<z.infer<typeof TriggerSchema>, "triggerId" | "tenantId" | "source" | "updatedAt">;
 
 export const matchedTriggers = async (
   db: D1Database,
@@ -50,11 +51,10 @@ const holdsVersion = (db: CentralDb, { triggerId, tenantId, updatedAt }: Trigger
       ),
   );
 
-export const projectRoute = async (binding: D1Database, trigger: Trigger): Promise<void> => {
-  if (trigger.source.kind !== "GitHub") return;
+const projection = (db: CentralDb, trigger: Trigger): BatchItem<"sqlite">[] => {
+  if (trigger.source.kind !== "GitHub") return [];
   const { triggerId, tenantId, updatedAt } = trigger;
-  const db = centralDb(binding);
-  await db.batch([
+  return [
     db
       .insert(triggerRoutes)
       .values({ triggerId, tenantId, source: trigger.source.kind, event: trigger.source.event, updatedAt })
@@ -79,7 +79,36 @@ export const projectRoute = async (binding: D1Database, trigger: Trigger): Promi
           .where(holdsVersion(db, trigger)),
       ),
     ),
-  ]);
+  ];
+};
+
+const run = async (db: CentralDb, [first, ...rest]: BatchItem<"sqlite">[]): Promise<void> => {
+  if (first !== undefined) await db.batch([first, ...rest]);
+};
+
+export const projectRoute = async (binding: D1Database, trigger: Trigger): Promise<void> => {
+  const db = centralDb(binding);
+  await run(db, projection(db, trigger));
+};
+
+export const replaceRoutes = async (
+  binding: D1Database,
+  tenantId: string,
+  dropped: readonly string[],
+  projected: readonly Trigger[],
+): Promise<void> => {
+  const db = centralDb(binding);
+  const drops =
+    dropped.length === 0
+      ? []
+      : [
+          db
+            .delete(triggerRoutes)
+            .where(
+              and(sql`+${triggerRoutes.tenantId} = ${tenantId}`, inJsonList(triggerRoutes.triggerId, [...dropped])),
+            ),
+        ];
+  await run(db, [...drops, ...projected.flatMap((trigger) => projection(db, trigger))]);
 };
 
 export const dropRoute = async (

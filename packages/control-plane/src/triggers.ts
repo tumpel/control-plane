@@ -1,4 +1,5 @@
 import {
+  StoredWakeTriggerSetSchema,
   TriggerCreateSchema,
   type TriggerFiredInputSchema,
   TriggerListQuerySchema,
@@ -7,20 +8,21 @@ import {
   TriggerPathSchema,
   TriggerTestResultSchema,
   TriggerTestSchema,
+  WakeTriggerSetSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
 import type { Refused } from "./http.ts";
-import { json, noContent, parseBody, problem } from "./http.ts";
+import { issues, json, noContent, parseBody, problem } from "./http.ts";
 import type { Caller } from "./identity.ts";
 import type { Env } from "./index.ts";
 import { ownerRequired } from "./members.ts";
 import { listQuery, pagedQuery } from "./paging.ts";
-import { startable, startTarget } from "./sessions.ts";
-import { tenantApi } from "./tenant-api.ts";
+import { referencedSession, startable, startTarget } from "./sessions.ts";
+import { type TenantResult, tenantApi } from "./tenant-api.ts";
 import { scheduleIssue } from "./tenant-schedules.ts";
 import { TARGETS_PER_SESSION, TARGETS_PER_TENANT, type Trigger } from "./tenant-triggers.ts";
 import { fillPrompt, matches, verdicts } from "./trigger-match.ts";
-import { dropRoute, matchedTriggers, projectRoute } from "./trigger-routes.ts";
+import { dropRoute, matchedTriggers, projectRoute, replaceRoutes } from "./trigger-routes.ts";
 
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
 type TriggerCreate = z.infer<typeof TriggerCreateSchema>;
@@ -28,6 +30,7 @@ type Fired = z.infer<typeof TriggerFiredInputSchema>["fired"];
 
 const TRIGGERS_PATH = "/v1/triggers";
 const TEST_PATH = "/v1/triggers/test";
+const WAKES_PATH = /^\/v1\/sessions\/([^/]+)\/wake-triggers\/([^/]+)$/;
 const TRIGGER_PATH = /^\/v1\/triggers\/([^/]+)(\/pause|\/resume)?$/;
 
 type GitHubSource = Extract<Trigger["source"], { kind: "GitHub" }>;
@@ -78,12 +81,13 @@ const writeRefused = (caller: Caller, operation: string): Response | null =>
   turnRefused(caller, operation) ?? ownerRequired(caller, operation);
 
 type ScheduleDraft = Pick<TriggerCreate, "source" | "prompt" | "sessionId" | "handover">;
+type TargetDraft = { sessionId?: string | undefined } & Partial<Pick<TriggerCreate, "source" | "handover">>;
 
-const triggerRefused = (caller: Caller, trigger: ScheduleDraft, operation: string): Response | null => {
+const triggerRefused = (caller: Caller, trigger: TargetDraft, operation: string): Response | null => {
   if (caller.origin.kind !== "Turn") return ownerRequired(caller, operation);
   const own = caller.origin.sessionId;
   if (trigger.sessionId === own) return null;
-  if (trigger.source.kind === "Schedule" && trigger.handover?.sessionId === own) return null;
+  if (trigger.source?.kind === "Schedule" && trigger.handover?.sessionId === own) return null;
   return problem(403, {
     code: "Forbidden",
     title: "Only your own session",
@@ -303,6 +307,94 @@ const create = async (request: Request, env: Env, caller: Caller): Promise<Respo
   );
 };
 
+type WakeTriggers = z.infer<typeof WakeTriggerSetSchema>["triggers"];
+type WakeRefused = Extract<TenantResult<"setWakeTriggers">["set"], { place: number }>;
+
+const wakeRefused = (sessionId: string, refused: WakeRefused, wakes: WakeTriggers): Response => {
+  const { kind, place } = refused;
+  const at = `trigger ${place} of the list`;
+  if (kind === "LimitReached") {
+    const [limit, holder] =
+      refused.scope === "Session" ? [TARGETS_PER_SESSION, `session ${sessionId}`] : [TARGETS_PER_TENANT, "your tenant"];
+    return problem(409, {
+      code: "TriggerLimitReached",
+      title: "Too many targeted triggers",
+      detail: `${at} would give ${holder} more than ${limit} targeted triggers, the most it may have`,
+      fix: "Send fewer triggers, or delete targeted triggers you no longer wait on, then send this list again",
+    });
+  }
+  if (kind === "ConnectorNotAttached") {
+    return problem(403, {
+      code: "Forbidden",
+      title: "Session lacks the connector",
+      detail: `${at} listens to a connector that session ${sessionId} does not have attached, so its events cannot wake it`,
+      fix: "Drop that trigger, or target a session that has the connector attached",
+    });
+  }
+  if (kind === "EventNotDelivered") {
+    return invalid(
+      "Event outside the catalog",
+      `${at} listens to ${wakes[place - 1]?.source.event}, which its connector does not deliver`,
+      "Read the connector's webhook catalog and name one of its events",
+    );
+  }
+  return problem(409, {
+    code: "Conflict",
+    title: "Trigger name taken",
+    detail: `${at} takes a name that another trigger of your tenant already has`,
+    fix: "Choose another wake name, or delete the other trigger",
+  });
+};
+
+const setWakes = async (
+  request: Request,
+  env: Env,
+  caller: Caller,
+  segment: string,
+  raw: string,
+): Promise<Response> => {
+  const operation = "wakeTriggers.set";
+  const wakeName = StoredWakeTriggerSetSchema.shape.wakeName.safeParse(raw);
+  if (!wakeName.success) {
+    return invalid(
+      "Not a wake name",
+      `${operation} refused the wake name in the path: ${issues(wakeName.error)}`,
+      "Use 1 to 40 lower-case letters, digits and hyphens, such as pr-123",
+    );
+  }
+  const reference = await referencedSession(env, caller, segment);
+  if (!reference.ok) return problem(reference.status, reference.problem);
+  const { sessionId } = reference.value;
+  const refused = triggerRefused(caller, { sessionId }, operation);
+  if (refused !== null) return refused;
+  const body = await parseBody(request, WakeTriggerSetSchema, operation);
+  if (!body.ok) return body.response;
+  const { triggers } = body.value;
+  const placed = triggers.findIndex(({ source }) => source.kind === "Connector" && source.repository !== undefined);
+  if (placed !== -1) {
+    return invalid(
+      "Targeted trigger takes no repository",
+      `trigger ${placed + 1} of the list names a repository, and it wakes session ${sessionId} on its own repository`,
+      "Drop source.repository",
+    );
+  }
+  const { tenantId, principalId, origin } = caller;
+  const { set } = await tenantApi(env.TENANT, tenantId).call("setWakeTriggers", {
+    tenantId,
+    sessionId,
+    wakeName: wakeName.data,
+    triggers,
+    principalId,
+    caller: origin,
+    now: Date.now(),
+  });
+  if ("place" in set) return wakeRefused(sessionId, set, triggers);
+  if (set.kind === "NotFound") return targetNotFound(sessionId);
+  if (set.kind !== "Set") return targetEnded(sessionId, set.kind);
+  await replaceRoutes(env.DB, tenantId, set.removedTriggerIds, set.triggers);
+  return json(StoredWakeTriggerSetSchema.parse({ wakeName: wakeName.data, triggers: set.triggers }));
+};
+
 const update = async (request: Request, env: Env, caller: Caller, current: Trigger): Promise<Response> => {
   const refused = writeRefused(caller, "triggers.update");
   if (refused !== null) return refused;
@@ -418,9 +510,12 @@ export const handleTriggers = async (
   const action = match?.[2];
   const single =
     match !== null && (action === undefined ? ["GET", "PATCH", "DELETE"].includes(method) : method === "POST");
-  if (!listing && !testing && !single) return null;
+  const [, session, wakeName] = (method === "PUT" && WAKES_PATH.exec(pathname)) || [];
+  const setting = session !== undefined && wakeName !== undefined;
+  if (!listing && !testing && !single && !setting) return null;
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
+  if (setting) return setWakes(request, env, caller, session, wakeName);
   if (testing) return test(request, env, caller);
   if (listing && method === "POST") return create(request, env, caller);
   if (listing) {

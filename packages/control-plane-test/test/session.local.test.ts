@@ -22,6 +22,18 @@ await channel.welcome;
 
 const INSTALLATION_ID = 2001;
 
+const statusesOf = async () =>
+  must(
+    await run.api.GET("/v1/session-statuses", { params: { query: { tag: [run.prefix.slice(0, -1)], limit: 50 } } }),
+    "GET /v1/session-statuses",
+  ).items;
+
+const statusOf = async (sessionId: string) => {
+  const status = (await statusesOf()).find((each) => each.sessionId === sessionId);
+  if (status === undefined) assert.fail(`session ${sessionId} has no status`);
+  return status;
+};
+
 test("a session runs its turn on the test host, snapshots its box and ends archived", async () => {
   const started = must(
     await run.api.POST("/v1/sessions", {
@@ -323,7 +335,35 @@ test("turns that wait behind another each run on the model they were sent with",
     );
   }
 
-  const first = await runTurn(channel);
+  const setWakes = (triggers: components["schemas"]["WakeTrigger"][]) =>
+    run.api.PUT("/v1/sessions/{sessionId}/wake-triggers/{wakeName}", {
+      params: { path: { sessionId, wakeName: "pr-1" } },
+      body: { triggers },
+    });
+  const event = { event: "status" as const, conditions: [] };
+  const set = must(await setWakes([{ source: { kind: "GitHub", ...event }, prompt: "Read it" }]), "PUT wake-triggers");
+  const refused = await setWakes([{ source: { kind: "Connector", connectorId: "none", ...event }, prompt: "Read it" }]);
+  const wakes = must(
+    await run.api.GET("/v1/triggers", { params: { query: { sessionId, limit: 10 } } }),
+    "GET /v1/triggers",
+  );
+  assert.deepEqual([refused.response.status, wakes.items], [403, set.triggers]);
+  const view = must(await run.api.GET("/v1/sessions/{sessionId}/view", session), "GET /v1/sessions/{sessionId}/view");
+  assert.deepEqual([view.session.sessionId, view.turns.items.length, view.triggers], [sessionId, 4, wakes]);
+  const uncounted = must(
+    await run.api.GET("/v1/sessions", { params: { query: { limit: 1, withTotal: false } } }),
+    "GET /v1/sessions",
+  );
+  assert.deepEqual([uncounted.items[0]?.sessionId, uncounted.total], [sessionId, undefined]);
+
+  const first = await claimTurn(channel);
+  const status = await statusOf(sessionId);
+  const running = must(await run.api.GET("/v1/sessions/{sessionId}", session), "GET /v1/sessions/{sessionId}");
+  assert.deepEqual(
+    [status.label, status.state, status.lastTurn.turnId, status.lastTurn.state, status.waitingTurns],
+    [running.name, "Running", running.lastTurn.turnId, "Offered", 3],
+  );
+  await finishTurn(first, channel);
   const second = await runTurn(channel);
   const fourth = await runTurn(channel);
   assert.deepEqual([first.model, second.model, fourth.model], ["haiku", "sonnet", "opus"]);
@@ -331,6 +371,16 @@ test("turns that wait behind another each run on the model they were sent with",
   assert.equal(fourth.prompt, "Fourth");
   const read = must(await run.api.GET("/v1/sessions/{sessionId}", session), "GET /v1/sessions/{sessionId}");
   assert.equal(read.model, "opus");
+
+  const idle = await statusOf(sessionId);
+  must(
+    await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt: "Fifth" } }),
+    "POST /v1/sessions/{sessionId}/turns",
+  );
+  const resumed = await statusOf(sessionId);
+  assert.deepEqual([idle.state, resumed.state, resumed.waitingTurns], ["Idle", "Running", 0]);
+  assert.ok(Date.parse(resumed.enteredAt) > Date.parse(idle.enteredAt));
+  await runTurn(channel);
 
   must(await run.api.POST("/v1/sessions/{sessionId}/archive", session), "POST /v1/sessions/{sessionId}/archive");
   await channel.next("BoxDiscard");
@@ -504,6 +554,16 @@ test("a turn edits sessions in bulk and reads one outcome per distinct session i
   const { accessToken }: components["schemas"]["ConnectorAccessToken"] = await traded.json();
   const turn = createClient<paths>({ baseUrl: apiUrl, headers: { authorization: `Bearer ${accessToken}` } });
 
+  const setNone = async (sessionId: string) => {
+    const path = { sessionId, wakeName: "pr-1" };
+    const set = await turn.PUT("/v1/sessions/{sessionId}/wake-triggers/{wakeName}", {
+      params: { path },
+      body: { triggers: [] },
+    });
+    return set.response.status;
+  };
+  assert.deepEqual([await setNone(running.sessionId), await setNone(idle.sessionId)], [200, 403]);
+
   const unknown = "00000000-0000-4000-8000-000000000000";
   const sessionIds = [idle.sessionId, unknown, running.sessionId, idle.sessionId];
   const tags = [run.prefix.slice(0, -1), "ct-bulk"];
@@ -601,6 +661,13 @@ test("a start and a warm session that nobody names a model for both wait for a n
   ).session;
   run.ledger.record("Session", queued.sessionId);
   assert.deepEqual({ state: queued.state, model: queued.model }, { state: "Queued", model: undefined });
+  assert.deepEqual(
+    (await statusesOf()).map(({ sessionId, state }) => ({ sessionId, state })),
+    [
+      { sessionId: queued.sessionId, state: "Queued" },
+      { sessionId: warm.sessionId, state: "Idle" },
+    ],
+  );
 
   const newer = await enrolTestHost(run, "Open", "newer-host");
   const newest = newer.dial(undefined, {

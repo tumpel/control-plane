@@ -992,6 +992,7 @@ export class Tenant extends TenantArbiters {
       if (created.kind === "Created") await this.armAlarm();
       return { created };
     },
+    setWakeTriggers: (input) => ({ set: this.setWakeTriggers(input) }),
     listTriggers: (input) => this.listTriggers(input),
     getTrigger: ({ tenantId, triggerId }) => ({ trigger: this.getTrigger(tenantId, triggerId) }),
     pauseTrigger: async ({ tenantId, triggerId, now }) => {
@@ -1031,7 +1032,9 @@ export class Tenant extends TenantArbiters {
     }),
     getSession: async ({ tenantId, sessionId }) => ({ session: await this.readSession(tenantId, sessionId) }),
     getBulkSessions: ({ tenantId, sessionIds }) => ({ sessions: this.readBulkSessions(tenantId, sessionIds) }),
+    readSessionView: async (input) => ({ view: await this.readSessionView(input) }),
     listSessions: ({ tenantId, filter }) => this.listSessions(tenantId, filter),
+    listSessionStatuses: (input) => this.listSessionStatuses(input),
     listTurns: (input) => this.listTurns(input),
     getTurn: async ({ tenantId, turnId }) => ({ turn: await this.readTurn(tenantId, turnId) }),
     listEvents: (input) => ({ listed: this.readEvents(input) }),

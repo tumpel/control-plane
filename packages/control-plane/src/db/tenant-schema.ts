@@ -1243,6 +1243,7 @@ export const sessionRecords = sqliteTable(
     details: text("details").notNull(),
   },
   (table) => [
+    index("session_records_closed_created").on(table.createdAt, table.sessionId).where(sql`is_open = 0`),
     index("session_records_closed").on(table.updatedAt, table.sessionId).where(sql`is_open = 0`),
     index("session_records_open").on(table.hostId, table.sessionId).where(sql`is_open = 1`),
   ],
@@ -1985,7 +1986,10 @@ export const wakeSchedules = sqliteTable(
     updatedAt: integer("updated_at").notNull(),
     details: text("details").notNull(),
   },
-  (table) => [unique().on(table.name)],
+  (table) => [
+    index("wake_schedules_session").on(table.sessionId, table.createdAt, table.triggerId),
+    unique().on(table.name),
+  ],
 );
 
 export const wakeTriggers = sqliteTable(

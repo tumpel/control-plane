@@ -286,7 +286,11 @@ const EVENT_PAGE_BYTES = 256 * 1024;
 
 const IN_FLIGHT: readonly string[] = ["Offered", "Running"];
 
-export const inFlight = (turn: Pick<TurnRecord, "state">): boolean => IN_FLIGHT.includes(turn.state);
+const NO_LIMIT = -1;
+
+export const UNKNOWN_SESSION_STATES: readonly string[] = ["Starting", "Running", "Idle", "Stopping"];
+
+export const inFlight = ({ state }: { state: string }): boolean => IN_FLIGHT.includes(state);
 
 export const reachedHost = ({ phase, state, details }: TurnRecord): boolean =>
   phase !== "Waiting" && (state !== "Failed" || details.failure?.offered === true);
@@ -368,43 +372,6 @@ const turnsBack = (db: DurableDb<typeof tenantSchema>, sessionId: string, from: 
     UNION ALL
     SELECT earlier.* FROM back
     JOIN ${turnRecords} AS earlier ON earlier.turn_id = json_extract(back.details, '$.previousTurnId')`);
-
-const handoversBack = (
-  db: DurableDb<typeof tenantSchema>,
-  sessionId: string,
-  { from, alone }: { from: string | undefined; alone: boolean },
-) => {
-  const columns = {
-    turnId: sql<string>`turn_id`.as("turn_id"),
-    boxId: sql<string>`box_id`.as("box_id"),
-    details: sql<string>`details`.as("details"),
-    createdAt: sql<number>`created_at`.as("created_at"),
-    isTurn: sql<number>`is_turn`.as("is_turn"),
-    credentialHandoverId: sql<string | null>`credential_handover_id`.as("credential_handover_id"),
-  };
-  return db.$with("back", columns).as(sql`
-    SELECT turn_id, box_id, details, ${Number.MAX_SAFE_INTEGER} AS created_at, 1 AS is_turn, NULL AS credential_handover_id
-    FROM ${turnRecords} WHERE turn_id = ${from ?? null} AND session_id = ${sessionId}
-    UNION ALL
-    SELECT earlier.turn_id, earlier.box_id, earlier.details,
-      coalesce((SELECT min(json_extract(value, '$.createdAt')) FROM json_each(back.details, '$.handovers')), back.created_at), 1, NULL
-    FROM back JOIN ${turnRecords} AS earlier ON earlier.turn_id = json_extract(back.details, '$.previousHandoverTurnId')
-    WHERE back.is_turn AND NOT ${Number(alone)}
-    UNION ALL
-    SELECT back.turn_id, back.box_id, handover.value, json_extract(handover.value, '$.createdAt'), 0,
-      json_extract(handover.value, '$.credentialHandoverId')
-    FROM back JOIN json_each(back.details, '$.handovers') AS handover
-    WHERE back.is_turn
-    ORDER BY created_at DESC, is_turn DESC, credential_handover_id DESC`);
-};
-
-export type HandoverQuery = {
-  from: string | undefined;
-  alone: boolean;
-  where: (handover: ReturnType<typeof handoversBack>) => SQL | undefined;
-  orderBy: (handover: ReturnType<typeof handoversBack>) => SQL[];
-  limit: number;
-};
 
 export type TurnQuery = {
   from: string | undefined;
@@ -741,12 +708,17 @@ export class TenantRecords {
     return session ?? null;
   }
 
-  private found(where: SQL | undefined): SessionRecord[] {
+  found(
+    where: SQL | undefined,
+    orderBy: SQL[] = [asc(sessionRecords.createdAt), asc(sessionRecords.sessionId)],
+    limit = NO_LIMIT,
+  ): SessionRecord[] {
     return this.db()
       .select()
       .from(sessionRecords)
       .where(where)
-      .orderBy(asc(sessionRecords.createdAt), asc(sessionRecords.sessionId))
+      .orderBy(...orderBy)
+      .limit(limit)
       .all()
       .map(toSessionRecord);
   }
@@ -801,20 +773,6 @@ export class TenantRecords {
       .limit(limit)
       .all()
       .map(toTurnRecord);
-  }
-
-  handoverHistory(sessionId: string, { from, alone, where, orderBy, limit }: HandoverQuery) {
-    const db = this.db();
-    const handovers = handoversBack(db, sessionId, { from, alone });
-    return db
-      .with(handovers)
-      .select({ turnId: handovers.turnId, boxId: handovers.boxId, details: handovers.details })
-      .from(handovers)
-      .where(and(eq(handovers.isTurn, 0), where(handovers)))
-      .orderBy(...orderBy(handovers))
-      .limit(limit)
-      .all()
-      .map(({ details, ...turn }) => ({ ...turn, ...HandoverSchema.parse(JSON.parse(details)) }));
   }
 
   linesBefore({ sessionId, details }: TurnRecord): number {
@@ -931,9 +889,7 @@ export class TenantRecords {
   insertTurn(turn: NewTurnRecord): TurnRecord {
     return this.transaction(() => {
       const { newestTurnId, openTurnIds } = this.presentSession(turn.sessionId).details;
-      const previous = newestTurnId === undefined ? null : this.presentTurn(newestTurnId);
-      const handsOver = previous !== null && (previous.isOpen === 1 || previous.details.handovers.length > 0);
-      const previousHandoverTurnId = handsOver ? newestTurnId : previous?.details.previousHandoverTurnId;
+      const previousHandoverTurnId = this.newestHandoverTurn(newestTurnId);
       const current: TurnRecord = {
         ...turn,
         details: { ...turn.details, previousTurnId: newestTurnId, previousHandoverTurnId },
@@ -954,6 +910,12 @@ export class TenantRecords {
       });
       return current;
     });
+  }
+
+  newestHandoverTurn(from: string | undefined): string | undefined {
+    for (const { turnId, isOpen, details } of this.handoverTurns(from))
+      if (isOpen === 1 || details.handovers.length > 0) return turnId;
+    return undefined;
   }
 
   updateTurn(turnId: string, patch: TurnPatch): TurnRecord {
@@ -1015,6 +977,14 @@ export class TenantRecords {
       const turn = this.presentTurn(turnId);
       yield turn;
       turnId = turn.details.previousTurnId;
+    }
+  }
+
+  *handoverTurns(from: string | undefined): Generator<TurnRecord> {
+    for (let turnId = from; turnId !== undefined; ) {
+      const turn = this.presentTurn(turnId);
+      yield turn;
+      turnId = turn.details.previousHandoverTurnId;
     }
   }
 
