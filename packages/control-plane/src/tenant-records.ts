@@ -29,6 +29,7 @@ const StoredSnapshotSchema = z.strictObject({
   sizeBytes: z.number(),
   createdAt: z.number(),
   updatedAt: z.number(),
+  replaced: z.boolean().optional(),
 });
 
 const FailedSnapshotSchema = z.strictObject({

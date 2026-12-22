@@ -914,7 +914,9 @@ export abstract class TenantTriggers extends TenantWebhooks {
 
   private scheduleTurnSettled(settled: TurnSettled, now: number): void {
     const db = this.db();
-    const { details } = this.records.presentSession(settled.sessionId);
+    const session = this.records.session(settled.sessionId);
+    if (session === null) return;
+    const { details } = session;
     const turn = this.records.turn(settled.turnId);
     const settledTurns = turn === null ? [] : [turn, ...this.records.turns(turn.details.foldedTurnIds)];
     const origins = [
