@@ -326,18 +326,22 @@ test("a list by name pages through named and archived sessions in both direction
     "INSERT INTO session_record_tags (tag, session_id) SELECT 'named', session_id FROM session_records WHERE session_id LIKE 'named-%'",
   );
   const listed = async (order: string): Promise<string[]> => {
-    const ids: string[] = [];
+    const rows: string[] = [];
     let after: unknown;
     do {
       const filter = { tags: ["named"], order, limit: 1, withTotal: false, after };
       const { sessions, nextCursor } = await call("listSessions", { filter });
       await rowsOf("listSessions");
-      ids.push(...(sessions as { sessionId: string }[]).map(({ sessionId }) => sessionId));
+      rows.push(
+        ...(sessions as { sessionId: string; name: string }[]).map(({ sessionId, name }) => `${sessionId} ${name}`),
+      );
       after = nextCursor ?? undefined;
     } while (after !== undefined);
-    return ids;
+    return rows;
   };
-  const ascending = ["named-5", "named-3", "named-1", "named-2", "named-4", "named-6"];
+  const live = ["named-5 calm b", "named-3 calm d", "named-1 calm f"];
+  const archived = ["named-2 calm e", "named-4 calm c", "named-6 calm a"];
+  const ascending = [...live, ...archived];
   assert.deepEqual(await listed("NameAscending"), ascending);
   assert.deepEqual(await listed("NameDescending"), ascending.toReversed());
   await store("DELETE FROM session_records WHERE session_id LIKE 'named-%'");
@@ -577,11 +581,14 @@ test("a crew event that queues a delivery adds a row for the subscription, one f
   await storeSessions("foreman", 1, "Running", "Running");
   await storeSessions("alone", 1, "Running", "Running");
   await storeSessions("crew", 1, "Running", "Running");
-  await subscribe("foreman-1", "TurnFailed", ["crew-crew-0"]);
+  const subscriptionId = await subscribe("foreman-1", "TurnFailed", ["crew-crew-0"]);
 
   const alone = await failTurn("alone-1");
   const delivering = await failTurn("crew-1");
   assert.equal(delivering - alone, 3);
+  const { turns } = await call("listTurns", { sessionId: "foreman-1", limit: 1 });
+  assert.deepEqual((turns as { sender: unknown }[])[0]?.sender, { kind: "Subscription", subscriptionId });
+  points.length = 0;
 });
 
 const wakeOf = (name: string) => ({
@@ -693,6 +700,21 @@ test("a set of wake triggers writes two rows per new one and one per dropped one
 
   const emptied = await set("pr-1", []);
   assert.deepEqual([emptied.set.triggers, emptied.written], [[], 3]);
+});
+
+test("a turn stored without a sender names who started the session only when it is the first", async () => {
+  await storeSessions("older", 1, "Idle", "Completed");
+  const origin = { sessionId: "running-1", turnId: "turn-running-1" };
+  await store(`
+    UPDATE session_records SET details = json_set(details, '$.origin', json('${JSON.stringify(origin)}'))
+    WHERE session_id = 'older-1'`);
+  const senderNow = async (): Promise<unknown> =>
+    ((await call("getTurn", { turnId: "turn-older-1" })) as { turn: { sender?: unknown } }).turn.sender;
+  assert.deepEqual(await senderNow(), { kind: "Turn", ...origin });
+  await store(`
+    UPDATE turn_records SET details = json_set(details, '$.previousTurnId', 'turn-older-0') WHERE turn_id = 'turn-older-1'`);
+  assert.equal(await senderNow(), undefined);
+  points.length = 0;
 });
 
 test("the view of a session with 1,004 turns reads the newest and equals the first page of each list, however few carried credentials", async () => {
@@ -1017,15 +1039,18 @@ test("a page of a long session's turns or handovers reads about its own rows, an
 
 test("a turn names the newest earlier turn that carries credentials or still can, past any that ended without", async () => {
   await storeSessions("handing", 1, "Running", "Running");
+  const caller = { kind: "Turn", sessionId: "running-1", turnId: "turn-running-1" };
   const send = async (): Promise<string> => {
     const { sent } = await call("sendTurn", {
       sessionId: "handing-1",
       send: { prompt: "prompt" },
       hosts: [],
       now: Date.now(),
-      caller: { kind: "Person", principalId: "principal" },
+      caller: { principalId: "principal", ...caller },
     });
-    return (sent as { turn: { turnId: string } }).turn.turnId;
+    const { turn } = sent as { turn: { turnId: string; sender: unknown } };
+    assert.deepEqual(turn.sender, caller);
+    return turn.turnId;
   };
   const cancelled = [await send(), await send()];
   for (const turnId of cancelled) await call("cancelTurn", { turnId, cancelledBy: "principal", now: Date.now() });
