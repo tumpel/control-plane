@@ -286,7 +286,11 @@ const EVENT_PAGE_BYTES = 256 * 1024;
 
 const IN_FLIGHT: readonly string[] = ["Offered", "Running"];
 
-export const inFlight = (turn: Pick<TurnRecord, "state">): boolean => IN_FLIGHT.includes(turn.state);
+const NO_LIMIT = -1;
+
+export const UNKNOWN_SESSION_STATES: readonly string[] = ["Starting", "Running", "Idle", "Stopping"];
+
+export const inFlight = ({ state }: { state: string }): boolean => IN_FLIGHT.includes(state);
 
 export const reachedHost = ({ phase, state, details }: TurnRecord): boolean =>
   phase !== "Waiting" && (state !== "Failed" || details.failure?.offered === true);
@@ -346,7 +350,7 @@ const changedColumns = <Row extends { details: object }>(before: Row, after: Row
   };
 };
 
-const liveName = (session: SessionRecord | null): string | undefined =>
+export const liveName = (session: SessionRecord | null): string | undefined =>
   session === null || session.state === "Archived" ? undefined : session.details.name;
 
 export const isHead = (turn: TurnRecord): boolean => turn.details.foldedInto === undefined;
@@ -741,12 +745,17 @@ export class TenantRecords {
     return session ?? null;
   }
 
-  private found(where: SQL | undefined): SessionRecord[] {
+  found(
+    where: SQL | undefined,
+    orderBy: SQL[] = [asc(sessionRecords.createdAt), asc(sessionRecords.sessionId)],
+    limit = NO_LIMIT,
+  ): SessionRecord[] {
     return this.db()
       .select()
       .from(sessionRecords)
       .where(where)
-      .orderBy(asc(sessionRecords.createdAt), asc(sessionRecords.sessionId))
+      .orderBy(...orderBy)
+      .limit(limit)
       .all()
       .map(toSessionRecord);
   }
@@ -833,6 +842,17 @@ export class TenantRecords {
       .limit(limit)
       .all()
       .map(({ details, ...turn }) => ({ ...turn, ...HandoverSchema.parse(JSON.parse(details)) }));
+  }
+
+  newestHandovers({ details }: SessionRecord, limit: number) {
+    const found: ({ turnId: string; boxId: string } & TurnDetails["handovers"][number])[] = [];
+    for (const { turnId, boxId, details: turn } of this.handoverTurns(details.newestTurnId)) {
+      found.push(...turn.handovers.map((handover) => ({ turnId, boxId, ...handover })).toReversed());
+      const lastOfPage = found[limit - 1];
+      const oldest = found.at(-1);
+      if (lastOfPage !== undefined && oldest !== undefined && lastOfPage.createdAt > oldest.createdAt) break;
+    }
+    return found;
   }
 
   linesBefore({ sessionId, details }: TurnRecord): number {
@@ -949,9 +969,7 @@ export class TenantRecords {
   insertTurn(turn: NewTurnRecord): TurnRecord {
     return this.transaction(() => {
       const { newestTurnId, openTurnIds } = this.presentSession(turn.sessionId).details;
-      const previous = newestTurnId === undefined ? null : this.presentTurn(newestTurnId);
-      const handsOver = previous !== null && (previous.isOpen === 1 || previous.details.handovers.length > 0);
-      const previousHandoverTurnId = handsOver ? newestTurnId : previous?.details.previousHandoverTurnId;
+      const previousHandoverTurnId = this.newestHandoverTurn(newestTurnId);
       const current: TurnRecord = {
         ...turn,
         details: { ...turn.details, previousTurnId: newestTurnId, previousHandoverTurnId },
@@ -972,6 +990,12 @@ export class TenantRecords {
       });
       return current;
     });
+  }
+
+  newestHandoverTurn(from: string | undefined): string | undefined {
+    for (const { turnId, isOpen, details } of this.handoverTurns(from))
+      if (isOpen === 1 || details.handovers.length > 0) return turnId;
+    return undefined;
   }
 
   updateTurn(turnId: string, patch: TurnPatch): TurnRecord {
@@ -1033,6 +1057,14 @@ export class TenantRecords {
       const turn = this.presentTurn(turnId);
       yield turn;
       turnId = turn.details.previousTurnId;
+    }
+  }
+
+  private *handoverTurns(from: string | undefined): Generator<TurnRecord> {
+    for (let turnId = from; turnId !== undefined; ) {
+      const turn = this.presentTurn(turnId);
+      yield turn;
+      turnId = turn.details.previousHandoverTurnId;
     }
   }
 

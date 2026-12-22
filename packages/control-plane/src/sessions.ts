@@ -11,9 +11,11 @@ import {
   SessionPathSchema,
   SessionStartFromIssueSchema,
   SessionStartSchema,
+  type SessionStatusPageSchema,
   SessionStopQuerySchema,
   SessionTagsPatchSchema,
   SessionTagsSchema,
+  type SessionViewSchema,
   SnapshotListQuerySchema,
   SnapshotPageSchema,
   StartRefusalSchema,
@@ -66,7 +68,7 @@ import {
 import { imageNotReleased, releaseUnreadable } from "./releases.ts";
 import { type PersonaSecretRead, type SecretSetUnionRefused, unreadableSecretSet } from "./secret-members.ts";
 import { settingsOf } from "./settings.ts";
-import { type TenantInput, type TenantResult, tenantApi } from "./tenant-api.ts";
+import { PagedSessionStatusQuerySchema, type TenantInput, type TenantResult, tenantApi } from "./tenant-api.ts";
 import {
   SESSION_TAG_LIMIT,
   type Session,
@@ -117,7 +119,7 @@ const malformedPersonaId: z.core.$ZodErrorMap = (issue) =>
     : undefined;
 const STARTED_RANGE = z.string().datetime({ offset: true });
 
-export const SessionListQueryWithLegacyFilters = SessionListQuerySchema.omit({ withTotal: true }).extend({
+export const SessionListQueryWithLegacyFilters = SessionListQuerySchema.extend({
   hostId: HOST_ID.clone({
     ...HOST_ID.def,
     error: malformedHostId,
@@ -775,6 +777,22 @@ export const getSession = async (env: Env, caller: Caller, sessionId: string): P
   return session === null ? sessionNotFound(sessionId) : ok(session);
 };
 
+const readSessionView = async (
+  env: Env,
+  caller: Caller,
+  sessionId: string,
+): Promise<Outcome<z.infer<typeof SessionViewSchema>>> => {
+  const { view } = await tenantOf(env, caller).call("readSessionView", { tenantId: caller.tenantId, sessionId });
+  return view === null ? sessionNotFound(sessionId) : ok(view);
+};
+
+const listSessionStatuses = async (
+  env: Env,
+  caller: Caller,
+  query: z.infer<typeof PagedSessionStatusQuerySchema>,
+): Promise<Outcome<z.infer<typeof SessionStatusPageSchema>>> =>
+  ok(await tenantOf(env, caller).call("listSessionStatuses", { tenantId: caller.tenantId, ...query }));
+
 export const listSessions = async (
   env: Env,
   caller: Caller,
@@ -794,11 +812,13 @@ export const listSessions = async (
   if (query.after !== undefined) filter.after = query.after;
   if (query.search !== undefined) filter.search = query.search;
   if (query.harness !== undefined) filter.harness = query.harness;
+  if (query.withTotal !== undefined) filter.withTotal = query.withTotal;
   const { sessions, nextCursor, total } = await tenantOf(env, caller).call("listSessions", {
     tenantId: caller.tenantId,
     filter,
   });
   if (sessions !== null) {
+    if (query.withTotal === false) return ok(SessionPageSchema.parse({ items: sessions, nextCursor }));
     if (total === null) throw new Error("session list returned no count for a valid cursor");
     return ok(SessionPageSchema.parse({ items: sessions, nextCursor, total }));
   }
@@ -1364,16 +1384,39 @@ const answer = <T>(outcome: Outcome<T>): Response =>
   outcome.ok ? json(outcome.value) : problem(outcome.status, outcome.problem);
 
 const SESSION_PATH =
-  /^\/v1\/sessions\/([^/]+)(\/turns|\/transcript|\/snapshots|\/credential-handovers|\/stop-failures|\/stop|\/archive|\/tags)?$/;
-const SESSION_GETS = ["", "/turns", "/transcript", "/snapshots", "/credential-handovers", "/stop-failures"];
+  /^\/v1\/sessions\/([^/]+)(\/view|\/turns|\/transcript|\/snapshots|\/credential-handovers|\/stop-failures|\/stop|\/archive|\/tags)?$/;
+const SESSION_GETS = ["", "/view", "/turns", "/transcript", "/snapshots", "/credential-handovers", "/stop-failures"];
 const SESSION_POSTS = ["/turns", "/stop", "/archive"];
 const SESSION_TAG_METHODS = ["PUT", "PATCH"];
 const FROM_ISSUE_PATH = "/v1/sessions/from-issue";
 const BULK_EDIT_PATH = "/v1/sessions/bulk-edit";
+const STATUSES_PATH = "/v1/session-statuses";
 const TURN_PATH = /^\/v1\/turns\/([^/]+)(\/failure|\/cancel|\/steers)?$/;
 const SNAPSHOT_PATH = /^\/v1\/snapshots\/([^/]+)$/;
 
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
+
+export const referencedSession = async (
+  env: Env,
+  caller: Caller,
+  segment: string,
+): Promise<Outcome<{ sessionId: string; session: Session | null }>> => {
+  const tooLong = malformedSessionReference("the session reference in the path is longer than 64 characters");
+  if (segment.length > SESSION_SEGMENT_MAX) return tooLong;
+  const raw = decodedSegment(segment);
+  if (raw === null) return malformedSessionReference("the session reference in the path is not valid percent-encoding");
+  const path = SessionPathSchema.safeParse({ sessionId: raw });
+  if (!path.success) return tooLong;
+  const named = SessionNameSchema.safeParse(raw.toLowerCase());
+  if (named.success) {
+    const read = await getSession(env, caller, named.data);
+    return read.ok ? ok({ sessionId: read.value.sessionId, session: read.value }) : read;
+  }
+  if (isUuid(raw)) return ok({ sessionId: path.data.sessionId, session: null });
+  return malformedSessionReference(
+    "the session reference in the path is neither a session id nor a session name of two words of letters joined by one space",
+  );
+};
 
 const sessionRoute = async (
   request: Request,
@@ -1384,24 +1427,10 @@ const sessionRoute = async (
   action: string | undefined,
   withParts: boolean,
 ): Promise<Response> => {
-  const tooLong = malformedSessionReference("the session reference in the path is longer than 64 characters");
-  if (segment.length > SESSION_SEGMENT_MAX) return answer(tooLong);
-  const raw = decodedSegment(segment);
-  if (raw === null)
-    return answer(malformedSessionReference("the session reference in the path is not valid percent-encoding"));
-  const path = SessionPathSchema.safeParse({ sessionId: raw });
-  if (!path.success) return answer(tooLong);
-  const named = SessionNameSchema.safeParse(raw.toLowerCase());
-  if (!isUuid(raw) && !named.success) {
-    return answer(
-      malformedSessionReference(
-        "the session reference in the path is neither a session id nor a session name of two words of letters joined by one space",
-      ),
-    );
-  }
-  const read = named.success ? await getSession(env, caller, named.data) : null;
-  if (read !== null && (!read.ok || (action === undefined && request.method === "GET"))) return answer(read);
-  const sessionId = read === null ? path.data.sessionId : read.value.sessionId;
+  const reference = await referencedSession(env, caller, segment);
+  if (!reference.ok) return answer(reference);
+  const { sessionId, session } = reference.value;
+  if (session !== null && action === undefined && request.method === "GET") return json(session);
   if (action === "/turns" && request.method === "POST") {
     const body = await parseBody(request, TurnSendSchema, "sessions.sendTurn");
     if (!body.ok) return body.response;
@@ -1427,6 +1456,7 @@ const sessionRoute = async (
     const deleted = await deleteSession(env, caller, sessionId);
     return deleted.ok ? noContent() : answer(deleted);
   }
+  if (action === "/view") return answer(await readSessionView(env, caller, sessionId));
   if (action === "/turns") {
     const query = listQuery(url, TurnQuerySchema, "sessions.listTurns");
     return query.ok ? answer(await listTurns(env, caller, sessionId, query.value)) : query.response;
@@ -1467,6 +1497,7 @@ export const handleSessions = async (
     (pathname === FROM_ISSUE_PATH && posting) ||
     (pathname === BULK_EDIT_PATH && posting) ||
     (pathname === "/v1/sessions" && (posting || request.method === "GET")) ||
+    (pathname === STATUSES_PATH && request.method === "GET") ||
     (session !== null &&
       (posting ? SESSION_POSTS : request.method === "GET" ? SESSION_GETS : []).includes(session[2] ?? "")) ||
     (session?.[2] === "/tags" && SESSION_TAG_METHODS.includes(request.method)) ||
@@ -1495,11 +1526,15 @@ export const handleSessions = async (
   if (pathname === "/v1/sessions") {
     const tag = url.searchParams.getAll("tag");
     const query = SessionListQueryWithLegacyFilters.safeParse({
-      ...queryOf(url, ["limit"]),
+      ...queryOf(url, ["limit"], ["withTotal"]),
       ...(tag.length > 0 ? { tag } : {}),
     });
     if (!query.success) return invalidQuery("sessions.list", query.error);
     return answer(await listSessions(env, caller, query.data));
+  }
+  if (pathname === STATUSES_PATH) {
+    const query = listQuery(url, PagedSessionStatusQuerySchema, "sessionStatuses.list", { lists: ["tag"] });
+    return query.ok ? answer(await listSessionStatuses(env, caller, query.value)) : query.response;
   }
   if (session?.[1] !== undefined) {
     return sessionRoute(request, url, env, caller, session[1], session[2], withParts);

@@ -4,7 +4,7 @@ Tenant operations have an MCP tool and a CLI command backed by the same REST han
 
 Naming: an operation `Group_op` is the tool `tumpel_<noun>_<verb>` and the command
 `tumpel <noun> <verb>`, where the verb is `op` in kebab-case and the noun comes from the group:
-Identity `(none)`, Devices `devices`, Members `member`, Invitations `invitation`, EnrolmentTokens `host`, Hosts `host`, HarnessCatalog `harness`, Releases `release`, Personas `persona`, Crews `crew`, SecretSets `secret-set`, GitHubConnections `github`, Sessions `session`, Turns `turn`, Transcripts `transcript`, Snapshots `snapshot`, Prebuilds `prebuild`, PrebuildTemplates `prebuild-template`, PrebuildConfigurations `prebuild-configuration`, PrebuildSettingsOperations `prebuild-settings`, Connections `connection`, GitHubActionsConnections `github-actions`, CircleCIConnections `circleci`, CircleCIProjects `circleci project`, NamespaceConnections `namespace`, TenantConfigs `config`, OAuthGrants `oauth-grant`, ClaudeSetups `claude-setup`, OpenRouterConnections `openrouter`, MistralConnections `mistral`, Connectors `connector`, Events `events`, StaticConnectors `connector`, OAuthConnectors `connector`, Subscriptions `subscription`, Triggers `trigger`, Arbiters `arbiter`, Rulings `ruling`.
+Identity `(none)`, Devices `devices`, Members `member`, Invitations `invitation`, EnrolmentTokens `host`, Hosts `host`, HarnessCatalog `harness`, Releases `release`, Personas `persona`, Crews `crew`, SecretSets `secret-set`, GitHubConnections `github`, Sessions `session`, SessionStatuses `session`, SessionViews `session`, WakeTriggers `session`, Turns `turn`, Transcripts `transcript`, Snapshots `snapshot`, Prebuilds `prebuild`, PrebuildTemplates `prebuild-template`, PrebuildConfigurations `prebuild-configuration`, PrebuildSettingsOperations `prebuild-settings`, Connections `connection`, GitHubActionsConnections `github-actions`, CircleCIConnections `circleci`, CircleCIProjects `circleci project`, NamespaceConnections `namespace`, TenantConfigs `config`, OAuthGrants `oauth-grant`, ClaudeSetups `claude-setup`, OpenRouterConnections `openrouter`, MistralConnections `mistral`, Connectors `connector`, Events `events`, StaticConnectors `connector`, OAuthConnectors `connector`, Subscriptions `subscription`, Triggers `trigger`, Arbiters `arbiter`, Rulings `ruling`.
 `EnrolmentTokens_mint`, `_list` and `_revoke` take the verbs `mint-token`, `list-tokens` and `revoke-token`,
 `Turns_getFailure` and `Prebuilds_getFailure` the verb `failure`, `PrebuildSettingsOperations_update` the verb `set`,
 `StaticConnectors_create` and `OAuthConnectors_create`
@@ -139,6 +139,8 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Sessions_start`                         | `tumpel_session_start`                       | `tumpel session start`                       |
 | `Sessions_startFromIssue`                | `tumpel_session_start_from_issue`            | `tumpel session start-from-issue`            |
 | `Sessions_stop`                          | `tumpel_session_stop`                        | `tumpel session stop`                        |
+| `SessionStatuses_list`                   | `tumpel_session_statuses`                    | `(none)`                                     |
+| `SessionViews_read`                      | `tumpel_session_view`                        | `(none)`                                     |
 | `Snapshots_get`                          | `tumpel_snapshot_get`                        | `tumpel snapshot get`                        |
 | `Snapshots_list`                         | `tumpel_snapshot_list`                       | `tumpel snapshot list`                       |
 | `StaticConnectors_create`                | `tumpel_connector_create_static`             | `tumpel connector create-static`             |
@@ -168,6 +170,7 @@ nothing: the server cannot read your environment, so they return the config entr
 | `Turns_listSteers`                       | `tumpel_turn_list_steers`                    | `tumpel turn list-steers`                    |
 | `Turns_send`                             | `tumpel_turn_send`                           | `tumpel turn send`                           |
 | `Turns_steer`                            | `tumpel_turn_steer`                          | `tumpel turn steer`                          |
+| `WakeTriggers_set`                       | `tumpel_session_set_wake_triggers`           | `(none)`                                     |
 
 CLI only: tenant operations with a CLI command and no MCP tool:
 
@@ -184,6 +187,9 @@ MCP only: tenant operations with an MCP tool and no CLI command:
 - `Hosts_remove`: the pinned CLI has no tumpel host remove yet; it leaves this list when the CLI ships the command.
 - `Hosts_patch`: the pinned CLI has no tumpel host patch yet; it leaves this list when the CLI ships the command.
 - `Personas_listMetadata`: MCP lists persona and file metadata through GET /v2/personas; the pinned CLI keeps the full v1 list.
+- `SessionStatuses_list`: the pinned CLI has no tumpel session statuses yet; it leaves this list when the CLI ships the command.
+- `SessionViews_read`: the pinned CLI has no tumpel session view yet; it leaves this list when the CLI ships the command.
+- `WakeTriggers_set`: the pinned CLI has no tumpel session set-wake-triggers yet; it leaves this list when the CLI ships the command.
 - `Triggers_pause`: the pinned CLI has no tumpel trigger pause yet; it leaves this list when the CLI ships the command.
 - `Triggers_resume`: the pinned CLI has no tumpel trigger resume yet; it leaves this list when the CLI ships the command.
 - `MistralConnections_signIn`: the pinned CLI has no tumpel mistral sign-in yet; it leaves this list when the CLI ships the command.
@@ -245,9 +251,6 @@ Allowlist: operations that are not tenant operations, with no tool or command:
 - `PushSubscriptions_create`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
 - `PushSubscriptions_delete`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
 - `PushSubscriptions_list`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
-- `SessionStatuses_list`: session contract of tumpel/protocol#286: its build order serves it, with a tool and a command, after the copy release.
-- `SessionViews_read`: session contract of tumpel/protocol#286: its build order serves it, with a tool and a command, after the copy release.
-- `WakeTriggers_set`: session contract of tumpel/protocol#286: its build order serves it, with a tool and a command, after the copy release.
 - `Tools_create`: tool management of #236: served from task 4, CLI in task 7.
 - `Tools_createVersion`: tool management of #236: served from task 4, CLI in task 7.
 - `Tools_get`: tool management of #236: served from task 4, CLI in task 7.
