@@ -274,7 +274,11 @@ test("a compact line splits into what the assistant wrote, each tool call and ea
   const text = (value: string): CompactPart => ({ kind: "Text", text: value });
   const call = (tool: string, argument: string): CompactPart => ({ kind: "ToolCall", tool, argument });
   const report = (value: string): CompactPart => ({ kind: "Report", text: value });
-  const used = (value: string, usage: { costMicroUsd?: number }): CompactPart => ({ ...report(value), usage });
+  const used = (value: string, usage: { costMicroUsd?: number }): CompactPart => ({
+    kind: "Report",
+    text: value,
+    usage,
+  });
   assert.deepEqual(PI_TURN.flatMap(compactorFor("PiDev")), [
     call("read", "package.json"),
     call("bash", "ls && git status -s"),
