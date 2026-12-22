@@ -131,6 +131,7 @@ nothing: the server cannot read your environment, so they return the config entr
 | `SessionLifecycle_get`                   | `tumpel_session_lifecycle_get`               | `(none)`                                     |
 | `SessionLifecycle_set`                   | `tumpel_session_lifecycle_set`               | `(none)`                                     |
 | `Sessions_archive`                       | `tumpel_session_archive`                     | `tumpel session archive`                     |
+| `Sessions_bulkEdit`                      | `tumpel_session_bulk_edit`                   | `(none)`                                     |
 | `Sessions_delete`                        | `tumpel_session_delete`                      | `tumpel session delete`                      |
 | `Sessions_get`                           | `tumpel_session_get`                         | `tumpel session get`                         |
 | `Sessions_list`                          | `tumpel_session_list`                        | `tumpel session list`                        |
@@ -200,6 +201,7 @@ MCP only: tenant operations with an MCP tool and no CLI command:
 - `Rulings_recordOutcome`: the pinned CLI has no tumpel ruling record-outcome yet; it leaves this list when the CLI ships the command.
 - `SessionLifecycle_get`: the pinned CLI has no tumpel session-lifecycle get yet; it leaves this list when the CLI ships the command.
 - `SessionLifecycle_set`: the pinned CLI has no tumpel session-lifecycle set yet; it leaves this list when the CLI ships the command.
+- `Sessions_bulkEdit`: the pinned CLI has no tumpel session bulk-edit yet; it leaves this list when the CLI ships the command.
 - `PrebuildConfigurations_create`: the pinned CLI has no tumpel prebuild-configuration create yet; it leaves this list when the CLI ships the command.
 - `PrebuildConfigurations_list`: the pinned CLI has no tumpel prebuild-configuration list yet; it leaves this list when the CLI ships the command.
 - `PrebuildConfigurations_get`: the pinned CLI has no tumpel prebuild-configuration get yet; it leaves this list when the CLI ships the command.
@@ -246,7 +248,6 @@ Allowlist: operations that are not tenant operations, with no tool or command:
 - `PushSubscriptions_create`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
 - `PushSubscriptions_delete`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
 - `PushSubscriptions_list`: delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19.
-- `Sessions_bulkEdit`: bulk session edits of #621, which the control plane does not serve yet; #632 serves them.
 - `Tools_create`: tool management of #236: served from task 4, CLI in task 7.
 - `Tools_createVersion`: tool management of #236: served from task 4, CLI in task 7.
 - `Tools_get`: tool management of #236: served from task 4, CLI in task 7.

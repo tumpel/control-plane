@@ -1,5 +1,18 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types/index.ts";
-import { and, type Column, eq, inArray, isNull, lt, ne, notExists, type SQL, sql } from "drizzle-orm";
+import {
+  and,
+  type Column,
+  eq,
+  gt,
+  inArray,
+  isNull,
+  lt,
+  ne,
+  notExists,
+  type SQL,
+  type SQLWrapper,
+  sql,
+} from "drizzle-orm";
 import { durableDb } from "./db/client.ts";
 import {
   configurationPrebuilds,
@@ -19,29 +32,36 @@ import {
 import { RUNNING_BUILD_STATES } from "./prebuild-rules.ts";
 
 export const MAX_DELETION_SEND_ATTEMPTS = 10;
+export const PLATFORM_ALARM_RETRY_LIMIT = 6;
 
 export const epochMillis = (column: Column): SQL<number> =>
   sql<number>`cast((julianday(${column}) - 2440587.5) * 86400000 + 0.5 as integer)`;
 
 type AlarmStorage = Pick<DurableObjectStorage, "sql" | "transactionSync" | "getAlarm" | "setAlarm" | "deleteAlarm">;
 
-export const armTenantAlarm = async (
-  storage: AlarmStorage,
-  sendingTurnId?: string,
-  pushRecoveryAt?: number,
-): Promise<void> => {
-  const armed = await storage.getAlarm();
+type DueBounds = { sendingTurnId?: string | undefined; pushRecoveryAt?: number | undefined; after?: number };
+
+const earliestDueAt = (storage: AlarmStorage, { sendingTurnId, pushRecoveryAt, after }: DueBounds): number | null => {
   const db = durableDb(storage, {});
+  const isLater = (dueAt: SQLWrapper): SQL | undefined => (after === undefined ? undefined : gt(dueAt, after));
+  const isLaterText = (dueAt: SQLWrapper): SQL | undefined =>
+    after === undefined ? undefined : gt(dueAt, new Date(after).toISOString());
   const resend = db
     .select({ resendAt: turnResends.resendAt })
     .from(turnResends)
-    .where(sendingTurnId === undefined ? undefined : ne(turnResends.turnId, sendingTurnId))
+    .where(
+      and(
+        sendingTurnId === undefined ? undefined : ne(turnResends.turnId, sendingTurnId),
+        isLaterText(turnResends.resendAt),
+      ),
+    )
     .orderBy(turnResends.resendAt)
     .limit(1)
     .get();
   const due = db
     .select({ dueAt: triggerScheduleDues.dueAt })
     .from(triggerScheduleDues)
+    .where(isLaterText(triggerScheduleDues.dueAt))
     .orderBy(triggerScheduleDues.dueAt)
     .limit(1)
     .get();
@@ -56,25 +76,28 @@ export const armTenantAlarm = async (
         eq(rateLimitWakeRetries.wakeAt, rateLimitWakes.wakeAt),
       ),
     )
+    .where(isLaterText(wakeAt))
     .orderBy(wakeAt)
     .limit(1)
     .get();
   const deletion = db
     .select({ retryAt: snapshotDeletions.retryAt })
     .from(snapshotDeletions)
-    .where(lt(snapshotDeletions.attempts, MAX_DELETION_SEND_ATTEMPTS))
+    .where(and(lt(snapshotDeletions.attempts, MAX_DELETION_SEND_ATTEMPTS), isLater(snapshotDeletions.retryAt)))
     .orderBy(snapshotDeletions.retryAt)
     .limit(1)
     .get();
   const push = db
     .select({ dueAt: pushEventDeliveries.dueAt })
     .from(pushEventDeliveries)
+    .where(isLater(pushEventDeliveries.dueAt))
     .orderBy(pushEventDeliveries.dueAt)
     .limit(1)
     .get();
   const legacyPush = db
     .select({ dueAt: pushDeliveries.dueAt })
     .from(pushDeliveries)
+    .where(isLater(pushDeliveries.dueAt))
     .orderBy(pushDeliveries.dueAt)
     .limit(1)
     .get();
@@ -85,19 +108,21 @@ export const armTenantAlarm = async (
     .select({ expiryAt })
     .from(subscriptions)
     .leftJoin(subscriptionEnds, eq(subscriptionEnds.subscriptionId, subscriptions.subscriptionId))
-    .where(isNull(subscriptionEnds.subscriptionId))
+    .where(and(isNull(subscriptionEnds.subscriptionId), isLater(expiryAt)))
     .orderBy(expiryAt)
     .limit(1)
     .get();
   const drain = db
     .select({ revokeAt: hostDrains.revokeAt })
     .from(hostDrains)
+    .where(isLater(hostDrains.revokeAt))
     .orderBy(hostDrains.revokeAt)
     .limit(1)
     .get();
   const lifecycle = db
     .select({ dueAt: sessionLifecycleDues.dueAt })
     .from(sessionLifecycleDues)
+    .where(isLater(sessionLifecycleDues.dueAt))
     .orderBy(sessionLifecycleDues.dueAt)
     .limit(1)
     .get();
@@ -105,16 +130,19 @@ export const armTenantAlarm = async (
     .select({ dueAt: prebuildKeyReads.dueAt })
     .from(prebuildKeyReads)
     .where(
-      notExists(
-        db
-          .select({ prebuildId: configurationPrebuilds.prebuildId })
-          .from(configurationPrebuilds)
-          .where(
-            and(
-              eq(configurationPrebuilds.prebuildConfigurationId, prebuildKeyReads.prebuildConfigurationId),
-              inArray(configurationPrebuilds.state, RUNNING_BUILD_STATES),
+      and(
+        notExists(
+          db
+            .select({ prebuildId: configurationPrebuilds.prebuildId })
+            .from(configurationPrebuilds)
+            .where(
+              and(
+                eq(configurationPrebuilds.prebuildConfigurationId, prebuildKeyReads.prebuildConfigurationId),
+                inArray(configurationPrebuilds.state, RUNNING_BUILD_STATES),
+              ),
             ),
-          ),
+        ),
+        isLater(prebuildKeyReads.dueAt),
       ),
     )
     .orderBy(prebuildKeyReads.dueAt)
@@ -131,8 +159,22 @@ export const armTenantAlarm = async (
     pushDue,
     expiry === undefined ? Number.POSITIVE_INFINITY : expiry.expiryAt,
   );
-  const target = Number.isFinite(at) ? at : null;
+  return Number.isFinite(at) ? at : null;
+};
+
+export const armTenantAlarm = async (
+  storage: AlarmStorage,
+  sendingTurnId?: string,
+  pushRecoveryAt?: number,
+): Promise<void> => {
+  const armed = await storage.getAlarm();
+  const target = earliestDueAt(storage, { sendingTurnId, pushRecoveryAt });
   if (target === armed) return;
   if (target === null) return storage.deleteAlarm();
   await storage.setAlarm(target);
+};
+
+export const armLaterTenantAlarm = async (storage: AlarmStorage, now: number): Promise<void> => {
+  const target = earliestDueAt(storage, { after: now });
+  if (target !== null) await storage.setAlarm(target);
 };

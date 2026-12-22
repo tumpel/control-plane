@@ -16,7 +16,6 @@ import {
   SessionSummarySchema,
   type SessionTagsOverLimitSchema,
   type SessionTagsPatchSchema,
-  type SetSessionTagsResultSchema,
   SnapshotSchema,
   type StartedSessionFromIssueSchema,
   type StartedSessionSchema,
@@ -310,7 +309,6 @@ export type StartInput = Omit<NewSession, "hosts">;
 export type SessionFilter = TenantInput<"listSessions">["filter"];
 type SessionStartedBy = Session["startedBy"];
 type SessionTagsPatch = z.infer<typeof SessionTagsPatchSchema>;
-type SetTags = z.infer<typeof SetSessionTagsResultSchema>["tagged"];
 type PatchTags = z.infer<typeof PatchSessionTagsResultSchema>["tagged"];
 
 export const SESSION_TAG_LIMIT = 16;
@@ -3725,6 +3723,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       eq(sessions.state, "Idle"),
       not(this.sessionHasTurn(sessions.sessionId, inArray(turns.state, IN_FLIGHT))),
       notExists(this.unresolvedStopFailure()),
+      notExists(this.unresolvedSnapshotFailure()),
     );
     const lastTurnEndedAt = query<number>`coalesce((${latestEnd}), ${sessions.updatedAt})`;
     const rows = db
@@ -3765,32 +3764,37 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private unresolvedStopFailure() {
-    const { sessions, stopFailures, turns } = tenantSchema;
+    const { stopFailures } = tenantSchema;
+    return durableDb(this.ctx.storage, tenantSchema)
+      .select({ failureId: stopFailures.stopFailureId })
+      .from(stopFailures)
+      .where(this.unresolved(stopFailures.sessionId, stopFailures.createdAt));
+  }
+
+  private unresolvedSnapshotFailure() {
+    return durableDb(this.ctx.storage, tenantSchema)
+      .select({ failureId: snapshotFailures.snapshotId })
+      .from(snapshotFailures)
+      .where(this.unresolved(snapshotFailures.sessionId, snapshotFailures.createdAt));
+  }
+
+  private unresolved(failedSessionId: Column, failedAt: Column): SQL | undefined {
+    const { sessions, turns } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     const latestEnd = db
       .select({ updatedAt: max(turns.updatedAt) })
       .from(turns)
       .where(eq(turns.sessionId, sessions.sessionId));
-    return db
-      .select({ failureId: stopFailures.stopFailureId })
-      .from(stopFailures)
-      .where(
-        and(
-          eq(stopFailures.sessionId, sessions.sessionId),
-          query`${stopFailures.createdAt} >= coalesce((${latestEnd}), 0)`,
-          notExists(
-            db
-              .select({ snapshotId: snapshotTable.snapshotId })
-              .from(snapshotTable)
-              .where(
-                and(
-                  eq(snapshotTable.sessionId, sessions.sessionId),
-                  gt(snapshotTable.updatedAt, stopFailures.createdAt),
-                ),
-              ),
-          ),
-        ),
-      );
+    return and(
+      eq(failedSessionId, sessions.sessionId),
+      gte(failedAt, query`coalesce((${latestEnd}), 0)`),
+      notExists(
+        db
+          .select({ snapshotId: snapshotTable.snapshotId })
+          .from(snapshotTable)
+          .where(and(eq(snapshotTable.sessionId, sessions.sessionId), gt(snapshotTable.updatedAt, failedAt))),
+      ),
+    );
   }
 
   protected retainedDisks(earliestOn: string | null = null): HeldBox[] {
@@ -4421,7 +4425,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     db.insert(sessionBoxDisk).values({ sessionId, boxDiskMib: session.box_disk_mib }).run();
     db.insert(sessionBoxRetention).values({ sessionId, boxRetention: session.box_retention }).run();
     if (input.start.noPrebuild === true) db.insert(tenantSchema.sessionPrebuildOptOuts).values({ sessionId }).run();
-    this.writeTags(sessionId, tags);
+    this.writeTags([sessionId], tags);
     if (input.startedBy.kind === "Turn") {
       this.recordProgress(input.startedBy.sessionId);
       db.insert(sessionOrigins)
@@ -5783,6 +5787,20 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return this.getSession(tenantId, sessionId, this.staleHosts());
   }
 
+  protected readBulkSessions(tenantId: string, sessionIds: string[]): Session[] {
+    const stale = this.staleHosts();
+    const rows = selectSessionView(durableDb(this.ctx.storage, tenantSchema))
+      .where(inJsonList(listedSession.sessionId, sessionIds))
+      .all();
+    const placed = new Map(rows.map((row) => [row.session_id, toSession(tenantId, row, stale)]));
+    const found: Session[] = [];
+    for (const sessionId of new Set(sessionIds)) {
+      const session = placed.get(sessionId) ?? this.queuedRead(tenantId, sessionId)?.session;
+      if (session !== undefined) found.push(session);
+    }
+    return found;
+  }
+
   private getSession(tenantId: string, sessionId: string, stale: StaleHosts = NONE_STALE): Session | null {
     const db = durableDb(this.ctx.storage, tenantSchema);
     const lookup = alias(sessions, "lookup");
@@ -5957,37 +5975,63 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return tags;
   }
 
-  private writeTags(sessionId: string, tags: string[]): void {
+  private writeTags(sessionIds: string[], tags: string[]): void {
     const { sessionTags } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
-    db.delete(sessionTags).where(eq(sessionTags.sessionId, sessionId)).run();
+    db.delete(sessionTags).where(inJsonList(sessionTags.sessionId, sessionIds)).run();
     db.insert(sessionTags)
       .select(
         db
-          .select({ sessionId: boundValue("session_id", sessionId), tag: query<string>`value`.as("tag") })
-          .from(query`json_each(${JSON.stringify(tags)})`)
+          .select({ sessionId: query<string>`ids.value`.as("session_id"), tag: query<string>`tags.value`.as("tag") })
+          .from(query`json_each(${JSON.stringify(sessionIds)}) as ids`)
+          .crossJoin(query`json_each(${JSON.stringify(tags)}) as tags`)
           .where(query`true`),
       )
       .onConflictDoNothing()
       .run();
   }
 
+  private replaceTags(sessionIds: string[], tags: string[], now: number): void {
+    this.writeTags(sessionIds, tags);
+    const { sessions } = tenantSchema;
+    durableDb(this.ctx.storage, tenantSchema)
+      .update(sessions)
+      .set({ updatedAt: now })
+      .where(inJsonList(sessions.sessionId, sessionIds))
+      .run();
+  }
+
   private tagSession(tenantId: string, sessionId: string, tags: string[], now: number): Session {
-    this.ctx.storage.transactionSync(() => {
-      this.writeTags(sessionId, tags);
-      const { sessions } = tenantSchema;
-      durableDb(this.ctx.storage, tenantSchema)
-        .update(sessions)
-        .set({ updatedAt: now })
-        .where(eq(sessions.sessionId, sessionId))
-        .run();
-    });
+    this.ctx.storage.transactionSync(() => this.replaceTags([sessionId], tags, now));
     return this.presentSession(tenantId, sessionId);
   }
 
-  protected setSessionTags(tenantId: string, sessionId: string, tags: string[], now: number): SetTags {
-    if (this.sessionRow(sessionId) === null) return { kind: "NotFound" };
-    return { kind: "Tagged", session: this.tagSession(tenantId, sessionId, tags, now) };
+  protected setBulkSessionTags({
+    tenantId,
+    sessionIds,
+    tags,
+    now,
+  }: TenantInput<"setBulkSessionTags">): TenantResult<"setBulkSessionTags"> {
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const ids = [...new Set(sessionIds)];
+    return this.ctx.storage.transactionSync(() => {
+      const selected = db
+        .select({ sessionId: sessions.sessionId, state: sessions.state })
+        .from(sessions)
+        .where(inJsonList(sessions.sessionId, ids))
+        .all();
+      const states = new Map(selected.map(({ sessionId, state }) => [sessionId, state]));
+      const editable = selected.filter(({ state }) => state !== "Archived").map(({ sessionId }) => sessionId);
+      if (editable.length > 0) this.replaceTags(editable, tags, now);
+      return {
+        results: ids.map((sessionId) => {
+          const state = states.get(sessionId);
+          if (state === undefined) return { sessionId, tagged: { kind: "NotFound" } };
+          if (state === "Archived") return { sessionId, tagged: { kind: "Archived" } };
+          return { sessionId, tagged: { kind: "Tagged", session: this.presentSession(tenantId, sessionId) } };
+        }),
+      };
+    });
   }
 
   protected patchSessionTags(tenantId: string, sessionId: string, patch: SessionTagsPatch, now: number): PatchTags {

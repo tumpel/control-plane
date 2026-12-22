@@ -119,6 +119,7 @@ import {
   type SupervisorUpdates,
   supervisorUpdatesByHost,
 } from "./supervisor-updates";
+import { armLaterTenantAlarm, PLATFORM_ALARM_RETRY_LIMIT } from "./tenant-alarm.ts";
 import {
   serveTenantRequest,
   type TenantHandlers,
@@ -278,17 +279,18 @@ export class Tenant extends TenantArbiters {
     });
   }
 
-  async alarm(): Promise<void> {
+  async alarm(alarmInfo?: AlarmInvocationInfo): Promise<void> {
     await this.opened;
     if (this.recoveryHeld) return;
     const tenantId = this.tenantName();
     const now = Date.now();
+    if (alarmInfo?.retryCount === PLATFORM_ALARM_RETRY_LIMIT) await armLaterTenantAlarm(this.ctx.storage, now);
+    await this.takeDueSteps(tenantId, now);
     await this.revokeDue(tenantId, now);
     await this.resendDue(tenantId, now);
     await this.wakeDue(tenantId, now);
     this.expireSubscriptions(now);
     await this.fireDueSchedules(tenantId, now, (trigger) => this.checkTriggerStart(tenantId, trigger, now));
-    await this.takeDueSteps(tenantId, now);
     await this.takeDueKeyReads(tenantId, now);
     this.takeScheduleAlarmDirty();
     this.takeLifecycleAlarmDirty();
@@ -984,6 +986,13 @@ export class Tenant extends TenantArbiters {
     archiveSession: async ({ tenantId, sessionId, now }) => ({
       archived: await this.archiveSession(tenantId, sessionId, now),
     }),
+    archiveBulkSessions: async ({ tenantId, sessionIds, now }) => {
+      const results: TenantResult<"archiveBulkSessions">["results"] = [];
+      for (const sessionId of new Set(sessionIds)) {
+        results.push({ sessionId, archived: await this.archiveSession(tenantId, sessionId, now) });
+      }
+      return { results };
+    },
     createSubscription: ({ tenantId, subscription, now }) => ({
       created: this.createSubscription(tenantId, subscription, now),
     }),
@@ -1033,9 +1042,7 @@ export class Tenant extends TenantArbiters {
     completeSubscription: ({ tenantId, subscriptionId, now }) => ({
       completed: this.completeSubscription(tenantId, subscriptionId, now),
     }),
-    setSessionTags: ({ tenantId, sessionId, tags, now }) => ({
-      tagged: this.setSessionTags(tenantId, sessionId, tags, now),
-    }),
+    setBulkSessionTags: (input) => this.setBulkSessionTags(input),
     patchSessionTags: ({ tenantId, sessionId, patch, now }) => ({
       tagged: this.patchSessionTags(tenantId, sessionId, patch, now),
     }),
@@ -1043,6 +1050,7 @@ export class Tenant extends TenantArbiters {
       deleted: await this.deleteSession(tenantId, sessionId, Date.now()),
     }),
     getSession: async ({ tenantId, sessionId }) => ({ session: await this.readSession(tenantId, sessionId) }),
+    getBulkSessions: ({ tenantId, sessionIds }) => ({ sessions: this.readBulkSessions(tenantId, sessionIds) }),
     listSessions: ({ tenantId, filter }) => this.listSessions(tenantId, filter),
     listTurns: (input) => this.listTurns(input),
     getTurn: async ({ tenantId, turnId }) => ({ turn: await this.readTurn(tenantId, turnId) }),
