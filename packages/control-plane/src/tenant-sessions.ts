@@ -259,6 +259,7 @@ import { armTenantAlarm } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { type NewTenantEvent, storedPayload } from "./tenant-events.ts";
 import {
+  bootOf,
   emptySessionDetails,
   emptyTurnDetails,
   type FailedSnapshot,
@@ -274,7 +275,9 @@ import {
   type TriggerFiring,
   type TurnDetails,
   type TurnRecord,
+  toBoot,
   UNKNOWN_SESSION_STATES,
+  withBoot,
 } from "./tenant-records.ts";
 import {
   chunkKey,
@@ -677,6 +680,9 @@ const unresolved = ({ lastTurnAt, details }: SessionRecord, failedAt: number): b
 
 const stopFailed = (session: SessionRecord): boolean =>
   session.details.stopFailures.some(({ createdAt }) => unresolved(session, createdAt));
+
+const seenAt = (session: SessionRecord, running: TurnRecord | null): number =>
+  Math.max(session.updatedAt, running?.updatedAt ?? 0);
 
 const snapshotHeld = (session: SessionRecord, turnId: string): boolean =>
   session.details.snapshots.some((snapshot) => snapshot.turnId === turnId);
@@ -4589,25 +4595,26 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return ran === null ? undefined : { hostId: ran.hostId, boxId };
   }
 
-  private storeDiskImage(sessionId: string, disk: DiskImage): void {
+  private forgetOldDiskImage(sessionId: string): void {
     const { sessionDiskImages } = tenantSchema;
-    const image = JSON.stringify(disk);
     durableDb(this.ctx.storage, tenantSchema)
-      .insert(sessionDiskImages)
-      .values({ sessionId, image })
-      .onConflictDoUpdate({ target: sessionDiskImages.sessionId, set: { image } })
+      .delete(sessionDiskImages)
+      .where(eq(sessionDiskImages.sessionId, sessionId))
       .run();
   }
 
-  private async diskImage(sessionId: string): Promise<DiskImage | null> {
+  private async diskImage(sessionId: string, keptBoxId: string): Promise<DiskImage | null> {
     const { sessionDiskImages } = tenantSchema;
     const stored = durableDb(this.ctx.storage, tenantSchema)
       .select({ image: sessionDiskImages.image })
       .from(sessionDiskImages)
       .where(eq(sessionDiskImages.sessionId, sessionId))
       .get();
-    if (stored === undefined) return null;
-    const disk = DiskImageSchema.parse(JSON.parse(stored.image));
+    const { disk, boxId } =
+      stored === undefined
+        ? bootOf(this.records.presentSession(sessionId))
+        : { disk: DiskImageSchema.parse(JSON.parse(stored.image)), boxId: keptBoxId };
+    if (disk === undefined || boxId !== keptBoxId) return null;
     const objects = await Promise.all(diskImageKeys(disk).map((key) => this.env.RELEASES.head(key)));
     return objects.includes(null) ? null : disk;
   }
@@ -5401,13 +5408,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return found;
   }
 
-  private sessionView(session: SessionRecord, updatedAt = this.updatedAtOf(session)): SessionView {
-    return { session, lastTurn: this.presentTurnRow(session.lastTurnId), updatedAt };
-  }
-
-  private updatedAtOf(session: SessionRecord): number {
-    const running = this.inFlightOf(session).find((turn) => turn.state === "Running");
-    return Math.max(session.updatedAt, running?.updated_at ?? 0);
+  private sessionView(session: SessionRecord, running = this.records.runningTurn(session)): SessionView {
+    return {
+      session: withBoot(session, running),
+      lastTurn: this.presentTurnRow(session.lastTurnId),
+      updatedAt: seenAt(session, running),
+    };
   }
 
   private getSession(tenantId: string, sessionId: string, stale: StaleHosts = NONE_STALE): Session | null {
@@ -5611,9 +5617,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
     const placed = [...open, ...closed].map((session): Listed => {
       const { sessionId, createdAt } = session;
-      const updatedAt = this.updatedAtOf(session);
-      const read = () => toSession(tenantId, this.sessionView(session, updatedAt), stale);
-      return { sessionId, name: liveName(session), createdAt, updatedAt, read };
+      const running = this.records.runningTurn(session);
+      const read = () => toSession(tenantId, this.sessionView(session, running), stale);
+      return { sessionId, name: liveName(session), createdAt, updatedAt: seenAt(session, running), read };
     });
     const page = [...placed, ...queued]
       .filter(
@@ -5988,7 +5994,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return { kind: "Failed", reason: "CredentialRefused", detail };
     }
     const kept = this.keptDisk(session.session_id);
-    const disk = kept?.hostId === hostId ? await this.diskImage(session.session_id) : null;
+    const disk = kept?.hostId === hostId ? await this.diskImage(session.session_id, kept.boxId) : null;
     if (kept?.hostId === hostId && disk === null) return this.dropDisk(session, turnId, kept);
     const uses =
       build === null ? connectorUses(this.ctx.storage, session.details.connectorIds).filter((use) => use.usable) : [];
@@ -6148,6 +6154,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.records.updateTurn(turnId, {
         phase: "Offered",
         unheldHeartbeats: 0,
+        boot: toBoot(boot === null ? {} : { disk: guest.disk }),
         details: {
           image: bootedImage(guest.image),
           offeredBoot: boot === null ? undefined : offeredBoot(boot),
@@ -6175,7 +6182,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         },
       });
       if (boot !== null) this.records.updateSession(session.session_id, { harnessVersion: guest.harnessVersion });
-      if (boot !== null && disk === null) this.storeDiskImage(session.session_id, guest.disk);
+      if (boot !== null && disk === null) this.forgetOldDiskImage(session.session_id);
       return true;
     });
     if (!handedOver) return { kind: "Withdrawn" };
@@ -6313,21 +6320,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
         base,
       },
     };
-  }
-
-  private recordBoot({ turn_id: turnId, session_id: sessionId }: TurnRow, retainedDisk: boolean, now: number): void {
-    const { offeredBoot: boot } = this.records.presentTurn(turnId).details;
-    if (boot === undefined) return;
-    this.records.updateTurn(turnId, { details: { offeredBoot: undefined } });
-    if (retainedDisk) return;
-    this.records.updateSession(sessionId, {
-      details: {
-        prebuildBoot: boot.kind === "Layer" ? boot.layer : undefined,
-        prebuildAbsence:
-          boot.kind === "Plain" ? { reason: boot.reason, detail: boot.detail, createdAt: now } : undefined,
-        checkoutDigest: undefined,
-      },
-    });
   }
 
   private async personaFiles(
@@ -6579,10 +6571,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const now = Date.now();
     this.records.transaction(() => {
-      this.records.updateTurn(turn.turn_id, { state: "Running", updatedAt: now });
+      this.records.updateTurn(turn.turn_id, {
+        state: "Running",
+        updatedAt: now,
+        details: message.retainedDisk === true ? { offeredBoot: undefined } : {},
+      });
       if (this.records.presentSession(turn.session_id).state !== "Running")
         this.records.updateSession(turn.session_id, { state: "Running", updatedAt: now });
-      this.recordBoot(turn, message.retainedDisk === true, now);
       this.appendEvent({ event: "TurnStarted", turnId: turn.turn_id, sessionId: turn.session_id }, now);
       this.prebuildBuilding(turn.session_id, now);
     });
@@ -6621,13 +6616,21 @@ export abstract class TenantSessions extends DurableObject<Env> {
     { prebuildInputDigest }: Extract<TurnEvent, { type: "TurnRepositoryReady" }>,
   ): void {
     if (!IN_FLIGHT.includes(turn.state) || turn.box_id !== session.box_id) return;
-    const { prebuildBoot, checkoutDigest } = this.records.presentSession(session.session_id).details;
-    this.records.updateSession(session.session_id, {
-      retainedDiskBytes: 0,
-      details: {
-        suspendedBox: undefined,
-        checkoutDigest: prebuildBoot === undefined ? undefined : (prebuildInputDigest ?? checkoutDigest),
-      },
+    this.records.transaction(() => {
+      this.releaseDisk(session.session_id);
+      const held = this.records.presentTurn(turn.turn_id);
+      const { offeredBoot } = held.details;
+      if (held.state === "Running" && offeredBoot !== undefined) {
+        if (offeredBoot.kind === "Layer" && prebuildInputDigest !== undefined)
+          this.records.updateTurn(held.turnId, {
+            boot: toBoot({ ...bootOf(held), checkoutDigest: prebuildInputDigest }),
+          });
+        return;
+      }
+      const { prebuildBoot, checkoutDigest } = this.records.presentSession(session.session_id).details;
+      this.records.updateSession(session.session_id, {
+        details: { checkoutDigest: prebuildBoot === undefined ? undefined : (prebuildInputDigest ?? checkoutDigest) },
+      });
     });
   }
 
