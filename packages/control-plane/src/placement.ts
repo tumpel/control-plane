@@ -201,7 +201,7 @@ const busyness = ({ host, usage }: Candidate): number =>
   (usage.memoryAvailableMib * MIB) / host.memoryBytes +
   diskHeld(usage);
 
-const weighted = (candidate: Candidate): number => (busyness(candidate) + 2) / (candidate.host.weight ?? 1);
+const weighted = (candidate: Candidate): number => busyness(candidate) - (candidate.host.weight ?? 0) * 0.4;
 
 export const shortOf = (
   usage: ReportedHostUsage,

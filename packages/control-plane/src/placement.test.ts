@@ -116,15 +116,16 @@ test("a loaded host with much free box memory loses to an idle host with little"
   );
 });
 
-test("the busier of two hosts loses, and wins once its weight is 2", () => {
-  const fast: Host = { ...HOST, hostId: "fast", name: "fast", cpuCount: 14 };
-  const slow: Host = { ...HOST, hostId: "slow", name: "slow" };
+test("a busy host loses to an idle one, and goes first once its weight is 10 or the idle one's is -10", () => {
+  const busy: Host = { ...HOST, hostId: "busy", name: "busy" };
+  const idle: Host = { ...HOST, hostId: "idle", name: "idle" };
   const usages = [
-    usageOf("fast", { loadAverage: 7, memoryHeldMib: 5120, memoryAvailableMib: 4096 }),
-    usageOf("slow", { loadAverage: 1, memoryHeldMib: 4096, memoryAvailableMib: 6144 }),
+    usageOf("busy", { loadAverage: 3.5, memoryHeldMib: 6144, memoryAvailableMib: 4096, diskHeldMib: 150_000 }),
+    usageOf("idle", { memoryAvailableMib: 8192 }),
   ];
-  assert.equal(placed(placeSession([fast, slow], usages, AMD64_IMAGES, () => BOX, [])), "slow");
-  assert.equal(placed(placeSession([{ ...fast, weight: 2 }, slow], usages, AMD64_IMAGES, () => BOX, [])), "fast");
+  assert.equal(placed(placeSession([busy, idle], usages, AMD64_IMAGES, () => BOX, [])), "idle");
+  assert.equal(placed(placeSession([{ ...busy, weight: 10 }, idle], usages, AMD64_IMAGES, () => BOX, [])), "busy");
+  assert.equal(placed(placeSession([busy, { ...idle, weight: -10 }], usages, AMD64_IMAGES, () => BOX, [])), "busy");
 });
 
 test("a tenant whose hosts' box memory is all held is refused with each host's reason", () => {
