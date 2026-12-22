@@ -4,6 +4,7 @@ import { createTestHarness } from "wrangler";
 import { derivedId } from "../src/id.ts";
 import { listenAccessEdge } from "./access-edge.ts";
 import { type Bucket, listenBlockStore } from "./block-store.ts";
+import { listenGitHubStub } from "./github-stub.ts";
 
 type LocalEnv = { STORE: Bucket; RELEASES: Bucket; R2_BUCKET_NAME: string; RELEASES_BUCKET_NAME: string };
 
@@ -11,6 +12,7 @@ const worker = Promise.withResolvers<URL>();
 const buckets = Promise.withResolvers<Record<string, Bucket>>();
 const edge = await listenAccessEdge(worker.promise);
 const blockStore = await listenBlockStore(buckets.promise);
+const gitHub = await listenGitHubStub();
 const harness = createTestHarness({
   root: fileURLToPath(new URL("..", import.meta.url)),
   workers: [
@@ -23,6 +25,8 @@ const harness = createTestHarness({
         API_ORIGIN: edge.origin,
         DASHBOARD_ORIGIN: "http://dashboard.localhost",
         R2_STUB_ORIGIN: blockStore,
+        GITHUB_API_ORIGIN: gitHub,
+        GITHUB_WEB_ORIGIN: gitHub,
       },
       secrets: { SECRETS_KEK: randomBytes(32).toString("base64") },
     },

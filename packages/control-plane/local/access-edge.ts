@@ -6,6 +6,8 @@ import { newId } from "../src/id.ts";
 const AUDIENCE = "tumpel-local";
 const KID = "local-edge";
 const CERTS_PATH = "/cdn-cgi/access/certs";
+const SIGN_IN_PATH = "/cdn-cgi/access/sign-in";
+const COOKIE = "CF_Authorization";
 const TOKEN_SECONDS = 600;
 
 export type AccessEdge = {
@@ -23,7 +25,7 @@ export const listenAccessEdge = async (upstream: Promise<URL>): Promise<AccessEd
   const clientSecret = newId();
   let origin = "";
 
-  const assertion = (commonName: string): string => {
+  const assertion = (subject: { common_name: string } | { email: string }): string => {
     const now = Math.floor(Date.now() / 1000);
     const encode = (value: unknown): string => Buffer.from(JSON.stringify(value)).toString("base64url");
     const header = encode({ alg: "RS256", kid: KID, typ: "JWT" });
@@ -31,8 +33,8 @@ export const listenAccessEdge = async (upstream: Promise<URL>): Promise<AccessEd
       type: "app",
       iss: origin,
       aud: [AUDIENCE],
-      common_name: commonName,
       sub: "",
+      ...subject,
       iat: now,
       nbf: now,
       exp: now + TOKEN_SECONDS,
@@ -50,9 +52,13 @@ export const listenAccessEdge = async (upstream: Promise<URL>): Promise<AccessEd
       ...forwarded
     } = incoming;
     const pinned = { ...forwarded, host: new URL(origin).host };
+    const person = new RegExp(`(?:^|;\\s*)${COOKIE}=([^;]+)`).exec(incoming.cookie ?? "")?.[1];
+    if (id === undefined && secret === undefined && person !== undefined) {
+      return { ...pinned, "cf-access-jwt-assertion": person };
+    }
     if (id === undefined && secret === undefined) return pinned;
     if (id !== clientId || secret !== clientSecret) return null;
-    return { ...pinned, "cf-access-jwt-assertion": assertion(clientId) };
+    return { ...pinned, "cf-access-jwt-assertion": assertion({ common_name: clientId }) };
   };
 
   const server = createServer((incoming, outgoing) => {
@@ -62,6 +68,12 @@ export const listenAccessEdge = async (upstream: Promise<URL>): Promise<AccessEd
       return;
     }
     const path = incoming.url ?? "";
+    if (incoming.method === "GET" && path.startsWith(`${SIGN_IN_PATH}?`)) {
+      const email = new URLSearchParams(path.slice(SIGN_IN_PATH.length + 1)).get("email") ?? "";
+      outgoing.writeHead(204, { "set-cookie": `${COOKIE}=${assertion({ email })}; Path=/; HttpOnly` });
+      outgoing.end();
+      return;
+    }
     if (!path.startsWith("/") || path.startsWith("//")) {
       outgoing.writeHead(400, { "content-type": "text/plain" });
       outgoing.end(`the Access edge forwards only paths to the Worker, not ${path}`);
