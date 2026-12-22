@@ -58,7 +58,7 @@ export const unsupportedModel = (
   return {
     kind: "ModelUnsupported",
     model,
-    name: matched.member.name,
+    name: String(matched.member.name),
     credentialKind: matched.credential.kind,
     allowed: support.models,
   };
