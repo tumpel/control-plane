@@ -201,6 +201,8 @@ const busyness = ({ host, usage }: Candidate): number =>
   (usage.memoryAvailableMib * MIB) / host.memoryBytes +
   diskHeld(usage);
 
+const weighted = (candidate: Candidate): number => busyness(candidate) - (candidate.host.weight ?? 0) * 0.4;
+
 export const shortOf = (
   usage: ReportedHostUsage,
   policy: AdmissionPolicy,
@@ -391,7 +393,7 @@ export const placeSession = (
   const assessed = hosts.map((host) => assess(host, byHost, image, sizeOn));
   const [best] = assessed
     .filter((each): each is Candidate => each.kind === "Candidate")
-    .sort((a, b) => busyness(a) - busyness(b) || boxSlots(b.usage) - boxSlots(a.usage));
+    .sort((a, b) => weighted(a) - weighted(b) || boxSlots(b.usage) - boxSlots(a.usage));
   if (best !== undefined)
     return { kind: "Placed", host: best.host, evict: [], box: sizeOn(best.usage.channelProtocol) };
   const order = [
