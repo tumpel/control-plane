@@ -710,7 +710,10 @@ export type HostReply =
 
 const refused = (reason: string): Refused => ({ type: "Refused", reason });
 
-const startedByOf = ({ principalId, details: { trigger, origin } }: SessionRecord): SessionStartedBy => {
+const startedByOf = ({
+  principalId,
+  details: { trigger, origin },
+}: SessionRecord): Exclude<SessionStartedBy, { kind: "Prebuild" }> => {
   if (trigger !== undefined) return { kind: "Trigger", ...trigger };
   if (origin !== undefined) return { kind: "Turn", ...origin };
   return { kind: "Person", principalId };
@@ -725,7 +728,7 @@ const toSession = (
   stale: StaleHosts,
 ): Session => {
   const { details, state } = session;
-  const lastTurn = toTurn(tenantId, last, stale);
+  const lastTurn = toTurn(tenantId, last, session, stale);
   const heardAt = UNKNOWN_SESSION_STATES.includes(state) ? stale.get(session.hostId) : undefined;
   return SessionSchema.parse({
     sessionId: session.sessionId,
@@ -798,19 +801,23 @@ const sentDetails = (sender: SentBy): Partial<TurnDetails> => {
   return {};
 };
 
-export const senderOf = ({ subscription, trigger, caller }: TurnDetails): TurnSender | undefined => {
+const senderOf = (
+  { subscription, trigger, caller, previousTurnId }: TurnDetails,
+  session: SessionRecord,
+): TurnSender | undefined => {
   if (subscription !== undefined) return { kind: "Subscription", subscriptionId: subscription.subscriptionId };
   if (trigger !== undefined) return { kind: "Trigger", ...trigger };
-  return caller;
+  if (caller !== undefined || previousTurnId !== undefined) return caller;
+  return startedByOf(session);
 };
 
-const toTurn = (tenantId: string, row: TurnRow, stale: StaleHosts): Turn =>
+const toTurn = (tenantId: string, row: TurnRow, session: SessionRecord, stale: StaleHosts): Turn =>
   TurnSchema.parse({
     turnId: row.turn_id,
     tenantId,
     sessionId: row.session_id,
     boxId: row.box_id,
-    sender: senderOf(row.details),
+    sender: senderOf(row.details, session),
     prompt: row.prompt,
     ...(row.goal === null ? {} : { goal: row.goal }),
     ...turnState(row, stale),
@@ -2479,12 +2486,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
   }
 
-  protected resendCaller(turn: TurnRecord): TenantInput<"sendTurn">["caller"] {
-    if (turn.details.caller !== undefined) return turn.details.caller;
-    const { principalId, details } = this.records.presentSession(turn.sessionId);
-    if (details.origin !== undefined && turn.details.previousTurnId === undefined)
-      return { kind: "Turn", ...details.origin };
-    return { kind: "Person", principalId };
+  protected resentBy(turn: TurnRecord): { sender: SentBy; caller: TenantInput<"sendTurn">["caller"] } {
+    const session = this.records.presentSession(turn.sessionId);
+    const sender = senderOf(turn.details, session) ?? { kind: "ControlPlane" };
+    const caller =
+      sender.kind === "Person" || sender.kind === "Turn"
+        ? sender
+        : { kind: "Person" as const, principalId: session.principalId };
+    return { sender, caller };
   }
 
   protected stoppingOn(hostId: string): boolean {
@@ -3819,7 +3828,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       kind: "Started",
       started: {
         session: this.presentSession(tenantId, session.session_id),
-        turn: toTurn(tenantId, turn, NONE_STALE),
+        turn: toTurn(tenantId, turn, this.records.presentSession(turn.session_id), NONE_STALE),
       },
     };
   }
@@ -4184,7 +4193,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return this.newTurn(current, session.host_id, session.box_id, send, now, sender);
     });
     if ("kind" in turn) return turn;
-    return { kind: "Sent", turn: toTurn(tenantId, turn, NONE_STALE) };
+    return { kind: "Sent", turn: toTurn(tenantId, turn, this.records.presentSession(turn.session_id), NONE_STALE) };
   }
 
   private sendQueued(
@@ -5528,7 +5537,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     );
     const items = await Promise.all(
       rows.map(async (row) =>
-        turnSummary(toTurn(tenantId, { ...row, line_count: await this.lineCount(tenantId, row) }, stale)),
+        turnSummary(toTurn(tenantId, { ...row, line_count: await this.lineCount(tenantId, row) }, session, stale)),
       ),
     );
     return { turns: items, nextCursor };
@@ -5538,7 +5547,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const row = this.turnRow(turnId);
     if (row === null) return this.queuedTurn(tenantId, turnId);
     const read = { ...row, line_count: await this.lineCount(tenantId, row) };
-    return toTurn(tenantId, read, this.staleHosts());
+    return toTurn(tenantId, read, this.records.presentSession(row.session_id), this.staleHosts());
   }
 
   private presentTurn(tenantId: string, turnId: string): Turn {
@@ -5549,7 +5558,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private getTurn(tenantId: string, turnId: string, stale: StaleHosts = NONE_STALE): Turn | null {
     const row = this.turnRow(turnId);
-    return row === null ? null : toTurn(tenantId, row, stale);
+    return row === null ? null : toTurn(tenantId, row, this.records.presentSession(row.session_id), stale);
   }
 
   private staleHosts(): StaleHosts {

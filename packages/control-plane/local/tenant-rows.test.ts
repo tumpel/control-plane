@@ -695,6 +695,21 @@ test("a set of wake triggers writes two rows per new one and one per dropped one
   assert.deepEqual([emptied.set.triggers, emptied.written], [[], 3]);
 });
 
+test("a turn stored without a sender names who started the session only when it is the first", async () => {
+  await storeSessions("older", 1, "Idle", "Completed");
+  const origin = { sessionId: "running-1", turnId: "turn-running-1" };
+  await store(`
+    UPDATE session_records SET details = json_set(details, '$.origin', json('${JSON.stringify(origin)}'))
+    WHERE session_id = 'older-1'`);
+  const senderNow = async (): Promise<unknown> =>
+    ((await call("getTurn", { turnId: "turn-older-1" })) as { turn: { sender?: unknown } }).turn.sender;
+  assert.deepEqual(await senderNow(), { kind: "Turn", ...origin });
+  await store(`
+    UPDATE turn_records SET details = json_set(details, '$.previousTurnId', 'turn-older-0') WHERE turn_id = 'turn-older-1'`);
+  assert.equal(await senderNow(), undefined);
+  points.length = 0;
+});
+
 test("the view of a session with 1,004 turns reads the newest and equals the first page of each list, however few carried credentials", async () => {
   await storeSessions("viewed", 2, "Idle", "Completed");
   for (const [sessionId, carriesEach] of [

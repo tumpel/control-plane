@@ -121,7 +121,6 @@ import {
   type SendRefusedBy,
   type SentBy,
   sealContext,
-  senderOf,
   type TurnSend,
 } from "./tenant-sessions";
 import type { Trigger, TriggerRouteDelta } from "./tenant-triggers.ts";
@@ -343,8 +342,9 @@ export class Tenant extends TenantArbiters {
     const { turn, attempts } = resend;
     const { goal } = turn.details;
     const send = { prompt: turn.prompt, ...(goal === undefined ? {} : { goal }) };
-    await this.sendDue(tenantId, turn.sessionId, send, this.resendCaller(turn), hosts, now, {
-      sender: senderOf(turn.details) ?? { kind: "ControlPlane" },
+    const { sender, caller } = this.resentBy(turn);
+    await this.sendDue(tenantId, turn.sessionId, send, caller, hosts, now, {
+      sender,
       attempts,
       take: () => takeResend(this.records, turn),
       retry: (at) => retryResend(this.records, resend, at),
