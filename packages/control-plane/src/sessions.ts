@@ -1002,14 +1002,6 @@ export const deleteSession = async (env: Env, caller: Caller, sessionId: string)
     return ok(null);
   }
   if (deleted.kind === "NotFound") return sessionNotFound(sessionId);
-  if (deleted.state === "Archived") {
-    return refuse(409, {
-      code: "SessionNotStopped",
-      title: "Session snapshot in use",
-      detail: `a turn of another session is restoring from the prebuild that session ${sessionId} built, so its snapshot stays until that restore ends`,
-      fix: `Wait for that turn to start running, then delete session ${sessionId} again`,
-    });
-  }
   return refuse(409, {
     code: "SessionNotStopped",
     title: "Session not stopped",

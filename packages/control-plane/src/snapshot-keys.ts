@@ -4,8 +4,6 @@ export const STORE_DELETE_BATCH = 1000;
 
 export const LEGACY_SNAPSHOT_PATH = "/snapshots/";
 
-export const LAYER_SNAPSHOT_PATH = "/layer/";
-
 export const legacySnapshot = (storageKey: string): boolean => storageKey.includes(LEGACY_SNAPSHOT_PATH);
 
 const PACKS_PATH = "/packs/";

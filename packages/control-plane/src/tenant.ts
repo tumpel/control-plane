@@ -932,14 +932,6 @@ export class Tenant extends TenantArbiters {
     prepareClaudeSetup: async ({ tenantId, stored, hostId, now }) => ({
       prepared: await this.prepareClaudeSetup(tenantId, stored, hostId, now),
     }),
-    listPrebuilds: (input) => this.listPrebuilds(input),
-    listLatestPrebuilds: (input) => this.listPrebuilds({ ...input, repository: null }, true),
-    getPrebuild: ({ tenantId, prebuildId }) => ({ prebuild: this.getPrebuild(tenantId, prebuildId) }),
-    heldPrebuild: ({ tenantId, key }) => ({ prebuild: this.heldPrebuild(tenantId, key) }),
-    startHostPrebuild: async ({ tenantId, commit, input, apiOrigin, now }) => ({
-      started: await this.startHostPrebuild(tenantId, commit, input, apiOrigin, now),
-    }),
-    getPrebuildFailure: ({ tenantId, prebuildId }) => ({ failure: this.getPrebuildFailure(tenantId, prebuildId) }),
     repositoryReadToken: async ({ tenantId, personaId, repository, now, permissions }) => ({
       read: await this.repositoryReadToken(tenantId, personaId, repository, now, permissions),
     }),

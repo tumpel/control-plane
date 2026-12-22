@@ -1,7 +1,6 @@
 import { eq, sql } from "drizzle-orm";
 import type { DurableDb } from "../db/client.ts";
 import * as hostSchema from "../db/host-schema.ts";
-import { LAYER_SNAPSHOT_PATH } from "../snapshot-keys.ts";
 import { emptyLedger, type Frame, type Ledger, type LedgerStore, type StoredControlMessage } from "./protocol.ts";
 
 const { ledger: hostLedger } = hostSchema;
@@ -30,7 +29,7 @@ export const currentMessage = (message: PersistedControlMessage): StoredControlM
   if (message.type === "SnapshotRequest") {
     return {
       ...message,
-      capture: message.capture ?? (message.storageKey.includes(LAYER_SNAPSHOT_PATH) ? "Layer" : "Work"),
+      capture: message.capture ?? "Work",
     };
   }
   return message;

@@ -68,13 +68,11 @@ export type OfferBeforeTools = Omit<OfferBeforePersona, "tools">;
 export type SpokenMessage = ControlMessage | OfferBeforePersona | OfferBeforeTools;
 export type DispatchGrant = TurnOffer["credential"];
 export type SnapshotDownload = TurnOffer["snapshots"][number];
-export type PrebuildLayerDownload = TurnOffer["prebuildLayers"][number];
 export type OfferParts = Pick<
   TurnOffer,
   | "credential"
   | "lastLineSeq"
   | "snapshots"
-  | "prebuildLayers"
   | "personaFiles"
   | "tools"
   | "image"
@@ -86,7 +84,7 @@ export type OfferParts = Pick<
 export type PersonaFileDownload = TurnOffer["personaFiles"][number];
 export type DispatchConnector = TurnOffer["credential"]["connectors"][number];
 export type BootImage = TurnOffer["image"];
-export type StoredOffer = Omit<TurnOffer, keyof OfferParts>;
+export type StoredOffer = Omit<TurnOffer, keyof OfferParts | "prebuildLayers">;
 export type ClaudeSetupBoxOffer = Extract<ControlMessage, { type: "ClaudeSetupBoxOffer" }>;
 export type ClaudeSetupBoxCode = Extract<ControlMessage, { type: "ClaudeSetupBoxCode" }>;
 export type StoredClaudeSetupOffer = Pick<ClaudeSetupBoxOffer, "type" | "claudeSetupId" | "boxId">;

@@ -246,8 +246,6 @@ import {
 } from "./paging.ts";
 import { patchFiles, personaFileKey, readPersona, type StoredPersona, UPLOAD_TTL_SECONDS } from "./persona-files";
 import { freeSlots } from "./placement.ts";
-import { handlePrebuildTemplates } from "./prebuild-templates.ts";
-import { handlePrebuilds } from "./prebuilds";
 import { type SignerEnv, signerOf } from "./presign";
 import { requestFailed } from "./problems.ts";
 import { handlePushSubscriptions } from "./push-subscriptions.ts";
@@ -444,7 +442,6 @@ const TURN_WRITES: readonly (readonly [string, RegExp])[] = [
   ["POST", /^\/v1\/arbiters\/[^/]+\/rulings$/],
   ["PUT", /^\/v1\/rulings\/[^/]+\/outcome$/],
   ["POST", /^\/v1\/tenant-config\/plan$/],
-  ["POST", /^\/v1\/prebuilds\/preview$/],
 ];
 
 const PERSON_READS =
@@ -2417,10 +2414,6 @@ const routeRequest = async (request: Request, url: URL, env: Env): Promise<Respo
     (await handleCrews(request, url, env, deviceCaller)) ??
     (await handleEvents(request, url, env, deviceCaller));
   if (sessions) return sessions;
-  const prebuilds =
-    (await handlePrebuilds(request, url, env, deviceCaller)) ??
-    (await handlePrebuildTemplates(request, url, env, deviceCaller));
-  if (prebuilds) return prebuilds;
   const metrics = await handleMetrics(request, url, env, deviceCaller);
   if (metrics) return metrics;
   const claudeSetups = await handleClaudeSetups(request, url, env, deviceCaller);
