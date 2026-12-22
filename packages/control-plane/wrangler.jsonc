@@ -45,6 +45,8 @@
     "GITHUB_WEB_ORIGIN": "https://github.com",
     "OPENROUTER_ORIGIN": "https://openrouter.ai",
     "MISTRAL_CONSOLE_ORIGIN": "https://console.mistral.ai",
+    "SYSTEM_ONE_BASE": { "TypeSafe": "https://api.typesafe.ai", "OpenRouter": "https://openrouter.ai/api" },
+    "ANALYTICS_API_ORIGIN": "https://api.cloudflare.com",
     "TUMPEL_LIMITS": {
       "defaultTier": "Configured",
       "freeTenantsPerAccount": 1,
@@ -150,6 +152,8 @@
         "GITHUB_WEB_ORIGIN": "https://github.com",
         "OPENROUTER_ORIGIN": "https://openrouter.ai",
         "MISTRAL_CONSOLE_ORIGIN": "https://console.mistral.ai",
+        "SYSTEM_ONE_BASE": { "TypeSafe": "https://api.typesafe.ai", "OpenRouter": "https://openrouter.ai/api" },
+        "ANALYTICS_API_ORIGIN": "https://api.cloudflare.com",
         "TUMPEL_LIMITS": {
           "defaultTier": "Configured",
           "freeTenantsPerAccount": 1,

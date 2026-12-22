@@ -55,6 +55,7 @@ const main = async () => {
     const now = Date.now();
     const window = { from: iso(now - HOUR), to: iso(now + HOUR) };
     const env = {
+      ANALYTICS_API_ORIGIN: config.vars.ANALYTICS_API_ORIGIN,
       METRICS_ACCOUNT_ID: process.env.METRICS_ACCOUNT_ID,
       METRICS_READ_TOKEN: process.env.METRICS_READ_TOKEN,
     };

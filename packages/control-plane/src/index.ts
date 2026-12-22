@@ -324,6 +324,8 @@ export interface Env extends SignerEnv, MetricSinkEnv {
   GITHUB_WEB_ORIGIN: string;
   OPENROUTER_ORIGIN: string;
   MISTRAL_CONSOLE_ORIGIN: string;
+  SYSTEM_ONE_BASE: unknown;
+  ANALYTICS_API_ORIGIN: string;
   VAPID_PUBLIC_KEY: string;
   VAPID_PRIVATE_KEY: string;
   VAPID_SUBJECT: string;

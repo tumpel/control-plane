@@ -86,6 +86,29 @@
           }
         }
       }
+    },
+    {
+      "includes": ["packages/control-plane-test/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "@tumpel/control-plane": "The suite reaches the control plane over HTTP only; use the generated client."
+                },
+                "patterns": [
+                  {
+                    "group": ["@tumpel/control-plane/**", "**/control-plane/**"],
+                    "message": "The suite reaches the control plane over HTTP only; use the generated client."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
     }
   ],
   "javascript": {

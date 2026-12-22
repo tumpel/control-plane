@@ -3,6 +3,7 @@ import { refuse } from "./http.ts";
 import type { Outcome } from "./metrics-query.ts";
 
 export interface AnalyticsEnv {
+  ANALYTICS_API_ORIGIN: string;
   METRICS_ACCOUNT_ID?: string;
   METRICS_READ_TOKEN?: string;
 }
@@ -23,7 +24,7 @@ export const queryAnalytics = async (env: AnalyticsEnv, sql: string): Promise<Ou
       fix: "Contact your operator; this worker's analytics secrets are provisioned through tumpel/infra",
     });
   }
-  const response = await fetch(`https://api.cloudflare.com/client/v4/accounts/${accountId}/analytics_engine/sql`, {
+  const response = await fetch(`${env.ANALYTICS_API_ORIGIN}/client/v4/accounts/${accountId}/analytics_engine/sql`, {
     method: "POST",
     headers: { authorization: `Bearer ${token}` },
     body: `${sql} FORMAT JSON`,
