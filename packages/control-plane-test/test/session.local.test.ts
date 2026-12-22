@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { after, test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { apiUrl, done, must } from "@tumpel/control-plane-seed/client";
@@ -7,9 +6,9 @@ import { profile, seed } from "@tumpel/control-plane-seed/seed";
 import type { components, paths } from "@tumpel/openapi/paths";
 import { GuestProtocol, SessionPrebuildLayerSchema } from "@tumpel/schemas";
 import createClient from "openapi-fetch";
-import type { ControlMessage } from "./channel.ts";
 import { accessCookie, startOwnTenantRun } from "./own-tenant.ts";
 import { enrolTestHost } from "./test-host.ts";
+import { claimTurn, completeTurn, finishTurn, runTurn, storeSnapshot, type TurnOffer } from "./turns.ts";
 
 const run = await startOwnTenantRun(import.meta.filename);
 after(() => run.ledger.clear(run.api));
@@ -21,51 +20,6 @@ after(() => channel.close());
 await channel.welcome;
 
 const INSTALLATION_ID = 2001;
-
-const storeSnapshot = async (on = channel) => {
-  const snapshot = await on.next("SnapshotRequest");
-  const bytes = Buffer.from("ct snapshot");
-  assert.equal((await fetch(snapshot.uploadUrl, { method: "PUT", body: bytes })).status, 200);
-  await on.send({
-    type: "SnapshotDone",
-    snapshotId: snapshot.snapshotId,
-    sizeBytes: bytes.byteLength,
-    digest: createHash("sha256").update(bytes).digest("hex"),
-  });
-};
-
-type TurnOffer = Extract<ControlMessage, { type: "TurnOffer" }>;
-
-const claimTurn = async (on = channel): Promise<TurnOffer> => {
-  const offer = await on.next("TurnOffer");
-  await on.send({ type: "TurnClaim", turnId: offer.turnId, boxId: offer.boxId });
-  await on.next("TurnClaimed");
-  return offer;
-};
-
-const completeTurn = async (offer: TurnOffer, on = channel): Promise<void> => {
-  const lines = [
-    JSON.stringify({ type: "result", subtype: "success", is_error: false, stop_reason: "end_turn", result: "Done" }),
-  ];
-  await on.send({ type: "TurnLines", turnId: offer.turnId, firstLineSeq: offer.lastLineSeq + 1, lines });
-  await on.send({
-    type: "TurnComplete",
-    turnId: offer.turnId,
-    lastLineSeq: offer.lastLineSeq + lines.length,
-    completedAt: new Date().toISOString(),
-  });
-};
-
-const finishTurn = async (offer: TurnOffer, on = channel): Promise<void> => {
-  await completeTurn(offer, on);
-  await storeSnapshot(on);
-};
-
-const runTurn = async (on = channel): Promise<TurnOffer> => {
-  const offer = await claimTurn(on);
-  await finishTurn(offer, on);
-  return offer;
-};
 
 test("a session runs its turn on the test host, snapshots its box and ends archived", async () => {
   const started = must(
@@ -101,7 +55,7 @@ test("a session runs its turn on the test host, snapshots its box and ends archi
     completedAt: new Date().toISOString(),
   });
 
-  await storeSnapshot();
+  await storeSnapshot(channel);
 
   const turn = must(
     await run.api.GET("/v1/turns/{turnId}", { params: { path: { turnId: offer.turnId } } }),
@@ -219,7 +173,7 @@ test("a stopped session takes its scheduled turn from its snapshot, and is archi
       lastLineSeq: offer.lastLineSeq + lines.length,
       completedAt: new Date().toISOString(),
     });
-    await storeSnapshot();
+    await storeSnapshot(channel);
     const { boxId } = await channel.next("BoxSuspend");
     await channel.send({ type: "BoxSuspended", sessionId, boxId, diskBytes: 1 });
     await channel.next("BoxTeardown");
@@ -276,9 +230,9 @@ test("turns that wait behind another each run on the model they were sent with",
     );
   }
 
-  const first = await runTurn();
-  const second = await runTurn();
-  const fourth = await runTurn();
+  const first = await runTurn(channel);
+  const second = await runTurn(channel);
+  const fourth = await runTurn(channel);
   assert.deepEqual([first.model, second.model, fourth.model], ["haiku", "sonnet", "opus"]);
   assert.match(second.prompt, /Second[\s\S]*Third/);
   assert.equal(fourth.prompt, "Fourth");
@@ -340,18 +294,18 @@ test("a turn sent without a model runs the persona's model until a send names on
     }),
     "PUT /v1/personas/{personaId}",
   );
-  const first = await runTurn();
-  const second = await runTurn();
+  const first = await runTurn(channel);
+  const second = await runTurn(channel);
   must(
     await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt: "Third", model: "haiku" } }),
     "POST /v1/sessions/{sessionId}/turns",
   );
-  const third = await runTurn();
+  const third = await runTurn(channel);
   must(
     await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt: "Fourth" } }),
     "POST /v1/sessions/{sessionId}/turns",
   );
-  const fourth = await runTurn();
+  const fourth = await runTurn(channel);
   assert.deepEqual(
     [started.model, first.model, second.model, third.model, fourth.model],
     ["sonnet", "sonnet", "opus", "haiku", "haiku"],
@@ -373,7 +327,7 @@ test("a crew's work reads its goal and work item, and stays without a crew once 
   ).session;
   run.ledger.record("Session", sessionId);
   const session = { params: { path: { sessionId } } };
-  const { boxId } = await runTurn();
+  const { boxId } = await runTurn(channel);
   const read = must(await run.api.GET("/v1/sessions/{sessionId}", session), "GET /v1/sessions/{sessionId}");
   assert.equal(read.spineItem, spineItem);
 
@@ -441,10 +395,10 @@ test("a turn edits sessions in bulk and reads one outcome per distinct session i
       "POST /v1/sessions",
     );
     run.ledger.record("Session", session.sessionId);
-    return claimTurn();
+    return claimTurn(channel);
   };
   const idle = await start("Finish");
-  await finishTurn(idle);
+  await finishTurn(idle, channel);
   const running = await start("Keep running");
 
   const connector = running.credential.connectors.find(({ connectorId }) => connectorId === "tumpel");
@@ -494,7 +448,7 @@ test("a turn edits sessions in bulk and reads one outcome per distinct session i
   await channel.next("BoxDiscard");
   await channel.send({ type: "BoxGone", sessionId: idle.sessionId, boxId: idle.boxId });
 
-  await finishTurn(running);
+  await finishTurn(running, channel);
   must(
     await run.api.POST("/v1/sessions/{sessionId}/archive", { params: { path: { sessionId: running.sessionId } } }),
     "POST /v1/sessions/{sessionId}/archive",
@@ -530,7 +484,7 @@ test("a start and a warm session that nobody names a model for both wait for a n
     "POST /v1/sessions",
   ).session;
   run.ledger.record("Session", warm.sessionId);
-  const before = await runTurn();
+  const before = await runTurn(channel);
   assert.equal(before.model, "sonnet");
   must(
     await run.api.PUT("/v1/personas/{personaId}", {
@@ -877,13 +831,13 @@ test("a host short of memory frees the next idle box when the oldest one cannot 
       "POST /v1/sessions",
     );
     run.ledger.record("Session", session.sessionId);
-    const offer = await claimTurn();
+    const offer = await claimTurn(channel);
     assert.equal(offer.sessionId, session.sessionId);
     return offer;
   };
 
   const oldest = await start("Oldest");
-  await completeTurn(oldest);
+  await completeTurn(oldest, channel);
   for (const attempt of ["the turn's snapshot", "the snapshot of the failed turn"]) {
     const asked = await channel.next("SnapshotRequest");
     assert.equal(asked.sessionId, oldest.sessionId, attempt);
@@ -897,7 +851,7 @@ test("a host short of memory frees the next idle box when the oldest one cannot 
   }
 
   const next = await start("Next");
-  await finishTurn(next);
+  await finishTurn(next, channel);
 
   channel.beat({ sessionIds: [oldest.sessionId, next.sessionId], turnIds: [] }, 1024);
   const suspend = await channel.next("BoxSuspend");

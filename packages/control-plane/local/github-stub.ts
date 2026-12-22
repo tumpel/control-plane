@@ -9,6 +9,7 @@ const USER = { id: 1001, login: "local-user", type: "User" };
 const INSTALLATION = { id: 2001, account: USER, permissions: { metadata: "read", contents: "write" } };
 const REPOSITORY = { name: "sandbox", owner: { login: USER.login }, default_branch: "main", private: false };
 const REPOSITORY_ROUTE = `GET /repos/${USER.login}/${REPOSITORY.name}`;
+const SAME_FILES_ROUTE = `GET /repos/${USER.login}/workshop`;
 const DEVCONTAINER = JSON.stringify({
   onCreateCommand: "npm ci",
   customizations: { tumpel: { prebuild: { cacheKey: { files: ["package-lock.json"] } } } },
@@ -50,7 +51,8 @@ export const listenGitHubStub = async (): Promise<string> => {
     incoming.headers.authorization === `Bearer ${token}`;
 
   const answer = async (incoming: IncomingMessage, outgoing: ServerResponse): Promise<void> => {
-    const route = `${incoming.method} ${new URL(incoming.url ?? "/", origin).pathname}`;
+    const asked = `${incoming.method} ${new URL(incoming.url ?? "/", origin).pathname}`;
+    const route = asked.replace(SAME_FILES_ROUTE, REPOSITORY_ROUTE);
     if (/^POST \/app-manifests\/[^/]+\/conversions$/.test(route)) {
       return reply(outgoing, 201, {
         id: APP.id,
@@ -102,6 +104,7 @@ export const listenGitHubStub = async (): Promise<string> => {
     incoming.resume().once("end", () => answer(incoming, outgoing));
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  server.unref();
   origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   return origin;
 };
