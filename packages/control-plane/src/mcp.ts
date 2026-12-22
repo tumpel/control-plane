@@ -69,6 +69,18 @@ import {
   PersonaPatchSchema,
   PersonaPathSchema,
   PersonaUpdateSchema,
+  PrebuildConfigurationCreateSchema,
+  PrebuildConfigurationPatchSchema,
+  PrebuildConfigurationPathSchema,
+  PrebuildConfigurationStatusSetSchema,
+  PrebuildPathSchema,
+  PrebuildPreviewOfSuppliedSchema,
+  PrebuildPreviewSourceSchema,
+  PrebuildSettingsPatchSchema,
+  PrebuildTemplateListQuerySchema,
+  PrebuildTemplatePullRequestOpenSchema,
+  PrebuildTemplatePullRequestQuerySchema,
+  PrebuildTemplateVersionPathSchema,
   PrincipalListQuerySchema,
   ProblemSchema,
   PutPersonaFilePatchSchema,
@@ -119,6 +131,7 @@ import { z } from "zod";
 import manifest from "../package.json";
 import { issues, type Problem, readBoundedJson } from "./http";
 import { SessionListQueryWithLegacyFilters } from "./sessions";
+import { PagedPrebuildConfigurationListQuerySchema, PagedPrebuildListQuerySchema } from "./tenant-api.ts";
 
 const MODERN_VERSION = "2026-07-28";
 const LATEST_LEGACY = "2025-11-25";
@@ -685,6 +698,128 @@ export const TOOLS: ToolDefinition[] = [
     "Replace the tenant config with this one, all of it or nothing: every change of tumpel_config_plan is checked first, then written in one transaction, so a refused change leaves the tenant as it was; whatever the config leaves out is deleted, and host labels are written after that commit. Secret values never pass through MCP, so secretValues must be empty: a secret set the config keeps keeps its values, and a config that creates or updates a secret set is refused for the missing values, which arrive through the dashboard, the OAuth connections or tumpel config apply on the CLI. Send each persona file Inline (base64 content) or Stored by digest.",
   ),
   rest(
+    "tumpel_prebuild_configuration_create",
+    "POST",
+    "/v1/prebuild-configurations",
+    PrebuildConfigurationCreateSchema.extend({
+      repository: PrebuildConfigurationCreateSchema.shape.repository.describe(REPOSITORY_FORMAT),
+    }),
+    "Onboard a repository for prebuilds, Owner only, and start its first build. branch defaults to the default branch. The branch's devcontainer.json must set customizations.tumpel.prebuild.cacheKey.files. Returns the configuration Pending. Refused PrebuildConfigurationExists with the stored configuration, BranchNotFound, DevcontainerMissing, CacheKeyMissing, PrebuildConfigInvalid naming each blocker, RepositoryTreeTruncated or RepositoryUnreadable, and nothing is stored.",
+  ),
+  rest(
+    "tumpel_prebuild_configuration_list",
+    "GET",
+    "/v1/prebuild-configurations",
+    PagedPrebuildConfigurationListQuerySchema,
+    "List the tenant's prebuild configurations, newest first, each with its status. Pass repository to find one repository's configuration: the page holds it or nothing. Pass nextCursor as after with the same filters and order. A null cursor marks the final page.",
+  ),
+  rest(
+    "tumpel_prebuild_configuration_get",
+    "GET",
+    "/v1/prebuild-configurations/{prebuildConfigurationId}",
+    PrebuildConfigurationPathSchema,
+    "Read one prebuild configuration; status.state is Pending, Active, Inactive, Failing with its reason and failed key, or Failed.",
+  ),
+  rest(
+    "tumpel_prebuild_configuration_update",
+    "PATCH",
+    "/v1/prebuild-configurations/{prebuildConfigurationId}",
+    PrebuildConfigurationPathSchema.extend(PrebuildConfigurationPatchSchema.shape),
+    "Change a prebuild configuration's branch, secret sets, automaticBuilds or rebuildOnBaseImageChange, Owner only. A field left out keeps its value. Refused BranchNotFound, NotFound for an unknown secret set and InvalidRequest above the tenant's maxSecretSets.",
+  ),
+  rest(
+    "tumpel_prebuild_configuration_set_status",
+    "PUT",
+    "/v1/prebuild-configurations/{prebuildConfigurationId}/status",
+    PrebuildConfigurationPathSchema.extend(PrebuildConfigurationStatusSetSchema.shape),
+    "Set a prebuild configuration Active, which resets its failure run and builds the branch head now, or Inactive, which stops any running build and keeps the newest prebuild. Owner only.",
+  ),
+  rest(
+    "tumpel_prebuild_configuration_delete",
+    "DELETE",
+    "/v1/prebuild-configurations/{prebuildConfigurationId}",
+    PrebuildConfigurationPathSchema,
+    "Offboard a repository, Owner only: stop any running build and delete its configuration, its prebuilds and their layers.",
+  ),
+  rest(
+    "tumpel_prebuild_settings_get",
+    "GET",
+    "/v1/prebuild-settings",
+    NO_ARGUMENTS,
+    "Read the tenant's prebuild limits: failureLimit, keptBaseImages and maxSecretSets.",
+  ),
+  rest(
+    "tumpel_prebuild_settings_set",
+    "PATCH",
+    "/v1/prebuild-settings",
+    PrebuildSettingsPatchSchema,
+    "Change the tenant's prebuild limits, Owner only. A field left out keeps its value. A lower keptBaseImages takes effect at the next release. Returns all three limits.",
+  ),
+  rest(
+    "tumpel_prebuild_list",
+    "GET",
+    "/v1/prebuilds",
+    PagedPrebuildListQuerySchema,
+    "List prebuilds newest first: each configuration's running build, its newest successful one and the Failed builds since. Filter by repository or state. Pass nextCursor as after with the same filters and order. A null cursor marks the final page.",
+  ),
+  rest(
+    "tumpel_prebuild_get",
+    "GET",
+    "/v1/prebuilds/{prebuildId}",
+    PrebuildPathSchema,
+    "Read one prebuild; status.state is Dispatched, Building, Converting, Done with the layer, or Failed with the phase. logUrl is its build log.",
+  ),
+  rest(
+    "tumpel_prebuild_failure",
+    "GET",
+    "/v1/prebuilds/{prebuildId}/failure",
+    PrebuildPathSchema,
+    "Read why a Failed prebuild failed. Returns {phase, detail, fix}.",
+  ),
+  rest(
+    "tumpel_prebuild_preview",
+    "POST",
+    "/v1/prebuilds/preview",
+    PrebuildPreviewOfSuppliedSchema.extend({
+      source: PrebuildPreviewSourceSchema,
+      repository: PrebuildPreviewOfSuppliedSchema.shape.repository.describe(REPOSITORY_FORMAT),
+      devcontainer: PrebuildPreviewOfSuppliedSchema.shape.devcontainer.optional(),
+    }),
+    "Show what a prebuild of a repository's branch would run, without starting one: the commands in run order, containerEnv, the key files, the input digest and findings, each a problem a build would refuse or fail on with its fix. branch defaults to the default branch. source RepositoryFile reads the branch's devcontainer.json; source Supplied reads devcontainer, the text of a devcontainer.json such as a template's, as if the branch held it.",
+  ),
+  rest(
+    "tumpel_prebuild_template_list",
+    "GET",
+    "/v1/prebuild-templates",
+    PrebuildTemplateListQuerySchema,
+    "List the devcontainer.json templates a prebuild can start from, such as npm, rust and python, each with its versions newest first, what each version installs and the toolchain versions it pins.",
+  ),
+  rest(
+    "tumpel_prebuild_template_get",
+    "GET",
+    "/v1/prebuild-templates/{prebuildTemplateId}/versions/{prebuildTemplateVersion}",
+    PrebuildTemplateVersionPathSchema,
+    "Read one template version with its devcontainer.json text and the sha256 of that text. Refused PrebuildTemplateNotFound, listing the valid ids or versions.",
+  ),
+  rest(
+    "tumpel_prebuild_template_open_pull_request",
+    "POST",
+    "/v1/prebuild-templates/pull-request",
+    PrebuildTemplatePullRequestOpenSchema.extend({
+      repository: PrebuildTemplatePullRequestOpenSchema.shape.repository.describe(REPOSITORY_FORMAT),
+    }),
+    "Open a pull request, through the tenant's GitHub App installation, that adds a template version as .devcontainer/devcontainer.json to a branch, the default branch when branch is left out; an open pull request for that branch is updated and returned. Refused DevcontainerExists, naming the file, when the branch already holds a devcontainer.json and replace is false. Returns the pull request's url, number and state.",
+  ),
+  rest(
+    "tumpel_prebuild_template_get_pull_request",
+    "GET",
+    "/v1/prebuild-templates/pull-request",
+    PrebuildTemplatePullRequestQuerySchema.extend({
+      repository: PrebuildTemplatePullRequestQuerySchema.shape.repository.describe(REPOSITORY_FORMAT),
+    }),
+    "Read the newest template pull request to a branch, the default branch when branch is left out: its url, number and state Open, Merged or Closed. Once it reads Merged, onboard the repository. Refused NotFound when there is none.",
+  ),
+  rest(
     "tumpel_connection_list",
     "GET",
     "/v1/connections",
@@ -863,7 +998,7 @@ export const TOOLS: ToolDefinition[] = [
     "POST",
     "/v1/sessions",
     SessionStartSchema.extend({ repository: SessionStartSchema.shape.repository.describe(REPOSITORY_FORMAT) }),
-    "Start a session with its first prompt. If no host can take the box now, the start returns a Queued session that runs once one can. If no host can ever take the box, the start is refused NoHostAvailable. The session runs its persona's harness at the pinned version with the persona's files and secret set. The harness list suggests models. The harness resolves the model and authenticates with the environment it receives. boxRetention, Off, Warm or Auto, decides what happens to the session's box after each turn and defaults to the persona's. tags, up to 16, group the session for tumpel_session_list. Returns {session, turn}. The turn is Offered: accepted, not started or confirmed. Check back later with tumpel_turn_get for Running, Completed or Failed. For a long job that needs many sessions, give a session a goal and a subscription with tumpel_subscription_create.",
+    "Start a session with its first prompt. noPrebuild boots the plain base image on every box the session boots; without it a start is refused PrebuildFailing or PrebuildFailed while the repository's prebuild configuration is Failing or Failed. If no host can take the box now, the start returns a Queued session that runs once one can. If no host can ever take the box, the start is refused NoHostAvailable. The session runs its persona's harness at the pinned version with the persona's files and secret set. The harness list suggests models. The harness resolves the model and authenticates with the environment it receives. boxRetention, Off, Warm or Auto, decides what happens to the session's box after each turn and defaults to the persona's. tags, up to 16, group the session for tumpel_session_list. Returns {session, turn}. The turn is Offered: accepted, not started or confirmed. Check back later with tumpel_turn_get for Running, Completed or Failed. For a long job that needs many sessions, give a session a goal and a subscription with tumpel_subscription_create.",
   ),
   rest(
     "tumpel_session_start_from_issue",

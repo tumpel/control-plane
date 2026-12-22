@@ -7,7 +7,7 @@ import {
 } from "@tumpel/schemas";
 import { and, eq, gt, gte, inArray, lte, ne, type SQL, sql } from "drizzle-orm";
 import type { z } from "zod";
-import { ANTIGRAVITY_GUEST_PROTOCOL, decodeBase64 } from "./channel/protocol.ts";
+import { ANTIGRAVITY_GUEST_PROTOCOL, decodeBase64, PREBUILD_GUEST_PROTOCOL } from "./channel/protocol.ts";
 import { randomToken, sha256Hex, TOKEN_PATTERN } from "./crypto";
 import { enrolmentTokens, hostChannelProtocols, hostGuestProtocols, hosts as hostsTable } from "./db/central-schema.ts";
 import { centralDb } from "./db/client.ts";
@@ -249,6 +249,19 @@ export const supportsAntigravityGuest = async (db: D1Database, hostId: string): 
     .select({ hostId: hostGuestProtocols.hostId })
     .from(hostGuestProtocols)
     .where(and(eq(hostGuestProtocols.hostId, hostId), antigravityGuestRange))
+    .get()) !== undefined;
+
+export const takesPrebuildGuest = async (db: D1Database, hostId: string): Promise<boolean> =>
+  (await centralDb(db)
+    .select({ hostId: hostGuestProtocols.hostId })
+    .from(hostGuestProtocols)
+    .where(
+      and(
+        eq(hostGuestProtocols.hostId, hostId),
+        gte(hostGuestProtocols.guestProtocolVersion, PREBUILD_GUEST_PROTOCOL),
+        lte(hostGuestProtocols.guestProtocolOldest, PREBUILD_GUEST_PROTOCOL),
+      ),
+    )
     .get()) !== undefined;
 
 export const listHosts = async (env: Pick<Env, "DB">, tenantId: string) => {
