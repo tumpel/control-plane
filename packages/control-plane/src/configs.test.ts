@@ -235,6 +235,12 @@ const cases: { name: string; desired: Desired; live: Live; planned: Planned }[] 
     planned: steps(),
   },
   {
+    name: "a config without the pin list keeps the tenant's pins",
+    desired: desired({ ...config(), harnessPins: undefined }),
+    live: steady(),
+    planned: steps(),
+  },
+  {
     name: "a config that differs plans creates, updates and deletes in dependency order",
     desired: desired(differs),
     live: steady({

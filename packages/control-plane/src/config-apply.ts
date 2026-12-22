@@ -281,7 +281,7 @@ const prepared = async (
     values,
     setIds: new Map(live.secretSets.map((set) => [set.name, set.secretSetId])),
     connectorIds: new Map(live.connectors.map((connector) => [connector.name, connector.connectorId])),
-    pins: config.harnessPins,
+    pins: config.harnessPins ?? live.pins,
   };
   for (const step of steps) {
     if (step.kind === "CreateSecretSet") prepare.setIds.set(step.secretSet.name, newId());

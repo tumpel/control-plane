@@ -35,7 +35,7 @@ type ConfigArbiter = NonNullable<TenantConfig["arbiters"]>[number];
 export type ConfigCrew = NonNullable<TenantConfig["crews"]>[number];
 type Crew = z.infer<typeof CrewSchema>;
 type Arbiter = z.infer<typeof ArbiterSchema>;
-export type HarnessPinCreate = TenantConfig["harnessPins"][number];
+export type HarnessPinCreate = NonNullable<TenantConfig["harnessPins"]>[number];
 type ConfigChange = z.infer<typeof ConfigChangeSchema>;
 type SecretSet = z.infer<typeof SecretSetSchema>;
 type SecretKey = SecretSet["keys"][number];
@@ -508,7 +508,8 @@ const planSecretSetDeletes = (
   }
 };
 
-const planPins = (desired: HarnessPinCreate[], live: Pin[], steps: Step[]): void => {
+const planPins = (desired: TenantConfig["harnessPins"], live: Pin[], steps: Step[]): void => {
+  if (desired === undefined) return;
   const pinned = new Map(live.filter((pin) => pin.pinned).map((pin) => [pin.harness, pin]));
   for (const pin of desired) {
     const current = pinned.get(pin.harness);
@@ -828,7 +829,7 @@ export const planOf = (desired: Desired, live: Live, now: number = Date.now()): 
   checkUnique(
     problems,
     "the pin of harness",
-    config.harnessPins.map((pin) => pin.harness),
+    (config.harnessPins ?? []).map((pin) => pin.harness),
     "pin each harness once",
   );
   checkUnique(

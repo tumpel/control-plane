@@ -118,7 +118,7 @@ const malformedPersonaId: z.core.$ZodErrorMap = (issue) =>
     : undefined;
 const STARTED_RANGE = z.string().datetime({ offset: true });
 
-export const SessionListQueryWithLegacyFilters = SessionListQuerySchema.extend({
+export const SessionListQueryWithLegacyFilters = SessionListQuerySchema.omit({ withTotal: true }).extend({
   hostId: HOST_ID.clone({
     ...HOST_ID.def,
     error: malformedHostId,

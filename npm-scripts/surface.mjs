@@ -99,6 +99,7 @@ const DEVICE_WIRE = "device-code wire the CLI signs in with before it holds a to
 const RELEASE_DOWNLOAD = "release download the installer and the supervisor fetch without sign-in";
 const DELIVERY_CHANNEL = "delivery channels, not tenant config; no MCP/CLI by ruling 2026-11-19";
 const TOOLS_LATER = "tool management of #236: served from task 4, CLI in task 7";
+const NEW_TABLES_LATER = "tenant tables of tumpel/protocol#286: served, with a tool and a command, on the new tables";
 
 const ALLOWLIST = {
   DeviceFlow_approve: BROWSER_ONLY,
@@ -137,6 +138,9 @@ const ALLOWLIST = {
   PushSubscriptions_create: DELIVERY_CHANNEL,
   PushSubscriptions_delete: DELIVERY_CHANNEL,
   PushSubscriptions_list: DELIVERY_CHANNEL,
+  SessionStatuses_list: NEW_TABLES_LATER,
+  SessionViews_read: NEW_TABLES_LATER,
+  WakeTriggers_set: NEW_TABLES_LATER,
   Tools_create: TOOLS_LATER,
   Tools_createVersion: TOOLS_LATER,
   Tools_get: TOOLS_LATER,
