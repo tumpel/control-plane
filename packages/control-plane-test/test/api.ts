@@ -4,7 +4,9 @@ import createClient from "openapi-fetch";
 export const fromEnv = (name: string): string => {
   const value = process.env[name];
   if (value === undefined || value === "") {
-    throw new Error(`${name} is unset; npm test starts a local control plane and sets it`);
+    throw new Error(
+      `${name} is unset; npm test starts a local control plane and sets it, and npm run test:contract needs it set to the target's origin`,
+    );
   }
   return value;
 };

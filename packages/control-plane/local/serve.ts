@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { createTestHarness } from "wrangler";
+import { derivedId } from "../src/id.ts";
 import { listenAccessEdge } from "./access-edge.ts";
 import { type Bucket, listenBlockStore } from "./block-store.ts";
 
@@ -34,6 +35,7 @@ buckets.resolve({ [env.R2_BUCKET_NAME]: env.STORE, [env.RELEASES_BUCKET_NAME]: e
 worker.resolve(url);
 console.log(`TUMPEL_PROOF_CLIENT_ID=${edge.clientId}`);
 console.log(`TUMPEL_PROOF_CLIENT_SECRET=${edge.clientSecret}`);
+console.log(`TUMPEL_PROOF_TENANT_ID=${await derivedId("tenant", edge.clientId)}`);
 console.log(`TUMPEL_API_URL=${edge.origin}`);
 
 const stop = (): void => {

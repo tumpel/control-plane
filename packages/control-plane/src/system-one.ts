@@ -1,6 +1,6 @@
 import {
   type ArbiterChoiceSchema,
-  type ArbiterProviderSchema,
+  ArbiterProviderSchema,
   type ChoiceProbabilitySchema,
   type RulingCostSchema,
   RulingSchema,
@@ -14,9 +14,7 @@ type ArbiterChoice = z.infer<typeof ArbiterChoiceSchema>;
 type ChoiceProbability = z.infer<typeof ChoiceProbabilitySchema>;
 type RulingCost = z.infer<typeof RulingCostSchema>;
 
-const SystemOneBaseSchema = z.object({ TypeSafe: z.url(), OpenRouter: z.url() }) satisfies z.ZodType<
-  Record<ArbiterProvider, string>
->;
+const SystemOneBaseSchema = z.record(ArbiterProviderSchema, z.url());
 
 export const systemOneBaseOf = (env: { SYSTEM_ONE_BASE: unknown }): Record<ArbiterProvider, string> => {
   const parsed = SystemOneBaseSchema.safeParse(env.SYSTEM_ONE_BASE);

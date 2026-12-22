@@ -48,15 +48,22 @@ export const listenAccessEdge = async (upstream: Promise<URL>): Promise<AccessEd
       "cf-access-jwt-assertion": _forged,
       ...forwarded
     } = incoming;
-    if (id === undefined && secret === undefined) return forwarded;
+    const pinned = { ...forwarded, host: new URL(origin).host };
+    if (id === undefined && secret === undefined) return pinned;
     if (id !== clientId || secret !== clientSecret) return null;
-    return { ...forwarded, "cf-access-jwt-assertion": assertion(clientId) };
+    return { ...pinned, "cf-access-jwt-assertion": assertion(clientId) };
   };
 
   const server = createServer((incoming, outgoing) => {
     if (incoming.method === "GET" && incoming.url === CERTS_PATH) {
       outgoing.writeHead(200, { "content-type": "application/json" });
       outgoing.end(JSON.stringify({ keys: [jwk] }));
+      return;
+    }
+    const path = incoming.url ?? "";
+    if (!path.startsWith("/") || path.startsWith("//")) {
+      outgoing.writeHead(400, { "content-type": "text/plain" });
+      outgoing.end(`the Access edge forwards only paths to the Worker, not ${path}`);
       return;
     }
     const headers = edgeHeaders(incoming.headers);
@@ -67,8 +74,7 @@ export const listenAccessEdge = async (upstream: Promise<URL>): Promise<AccessEd
     }
     upstream.then((target) => {
       const forwarded = request(
-        new URL(incoming.url ?? "/", target),
-        { method: incoming.method, headers },
+        { hostname: target.hostname, port: target.port, path, method: incoming.method, headers },
         (answer) => {
           outgoing.writeHead(answer.statusCode ?? 502, answer.headers);
           answer.pipe(outgoing);

@@ -1,21 +1,16 @@
-import { createHash } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
 import type { paths } from "@tumpel/openapi/paths";
 import createClient, { type Client } from "openapi-fetch";
 import { api, apiUrl, fromEnv } from "./api.ts";
 
-const proofTenantId = (clientId: string): string => {
-  const hex = createHash("sha256").update(`tenant:${clientId}`).digest("hex");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
-};
-
 export const signIn = async (deviceName: string): Promise<Client<paths>> => {
   const clientId = fromEnv("TUMPEL_PROOF_CLIENT_ID");
   const clientSecret = fromEnv("TUMPEL_PROOF_CLIENT_SECRET");
+  const tenantId = fromEnv("TUMPEL_PROOF_TENANT_ID");
   const started = await api.POST("/v1/device/code", { body: { device_name: deviceName } });
   if (started.data === undefined) throw new Error(`POST /v1/device/code answered ${started.response.status}`);
   const approved = await api.POST("/v1/device/approve", {
-    body: { userCode: started.data.user_code, tenantId: proofTenantId(clientId) },
+    body: { userCode: started.data.user_code, tenantId },
     headers: { "cf-access-client-id": clientId, "cf-access-client-secret": clientSecret },
   });
   if (approved.error !== undefined) {

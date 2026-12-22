@@ -6,7 +6,8 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node npm-scripts/test-local.mjs"
+    "test": "node npm-scripts/test-local.mjs",
+    "test:contract": "node --test --test-timeout=60000 \"test/**/*.contract.test.ts\""
   },
   "devDependencies": {
     "@tumpel/openapi": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.53/tumpel-openapi-2.0.0-rc.53.tgz",

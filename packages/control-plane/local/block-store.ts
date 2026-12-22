@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { buffer } from "node:stream/consumers";
@@ -36,16 +35,7 @@ const answer = async (
     outgoing.end(Buffer.from(await held.arrayBuffer()));
     return;
   }
-  const body = await buffer(incoming);
-  const length = url.searchParams.get("X-Tumpel-Length");
-  if (length !== null && Number(length) !== body.byteLength) {
-    return refuse(outgoing, 400, `${key} is presigned for ${length} bytes, not ${body.byteLength}`);
-  }
-  const checksum = url.searchParams.get("X-Tumpel-Checksum");
-  if (checksum !== null && checksum !== createHash("sha256").update(body).digest("base64")) {
-    return refuse(outgoing, 400, `the bytes of ${key} do not match the SHA-256 checksum it is presigned for`);
-  }
-  await bucket.put(key, body);
+  await bucket.put(key, await buffer(incoming));
   outgoing.writeHead(200);
   outgoing.end();
 };
