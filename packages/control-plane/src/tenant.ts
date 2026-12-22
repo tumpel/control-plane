@@ -986,6 +986,13 @@ export class Tenant extends TenantArbiters {
     archiveSession: async ({ tenantId, sessionId, now }) => ({
       archived: await this.archiveSession(tenantId, sessionId, now),
     }),
+    archiveBulkSessions: async ({ tenantId, sessionIds, now }) => {
+      const results: TenantResult<"archiveBulkSessions">["results"] = [];
+      for (const sessionId of new Set(sessionIds)) {
+        results.push({ sessionId, archived: await this.archiveSession(tenantId, sessionId, now) });
+      }
+      return { results };
+    },
     createSubscription: ({ tenantId, subscription, now }) => ({
       created: this.createSubscription(tenantId, subscription, now),
     }),
@@ -1035,9 +1042,7 @@ export class Tenant extends TenantArbiters {
     completeSubscription: ({ tenantId, subscriptionId, now }) => ({
       completed: this.completeSubscription(tenantId, subscriptionId, now),
     }),
-    setSessionTags: ({ tenantId, sessionId, tags, now }) => ({
-      tagged: this.setSessionTags(tenantId, sessionId, tags, now),
-    }),
+    setBulkSessionTags: (input) => this.setBulkSessionTags(input),
     patchSessionTags: ({ tenantId, sessionId, patch, now }) => ({
       tagged: this.patchSessionTags(tenantId, sessionId, patch, now),
     }),
@@ -1045,6 +1050,7 @@ export class Tenant extends TenantArbiters {
       deleted: await this.deleteSession(tenantId, sessionId, Date.now()),
     }),
     getSession: async ({ tenantId, sessionId }) => ({ session: await this.readSession(tenantId, sessionId) }),
+    getBulkSessions: ({ tenantId, sessionIds }) => ({ sessions: this.readBulkSessions(tenantId, sessionIds) }),
     listSessions: ({ tenantId, filter }) => this.listSessions(tenantId, filter),
     listTurns: (input) => this.listTurns(input),
     getTurn: async ({ tenantId, turnId }) => ({ turn: await this.readTurn(tenantId, turnId) }),

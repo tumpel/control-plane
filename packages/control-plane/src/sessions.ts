@@ -1,4 +1,6 @@
 import {
+  type BulkSessionEditResultSchema,
+  BulkSessionEditSchema,
   CredentialHandoverListQuerySchema,
   CredentialHandoverPageSchema,
   ExpiredCredentialRefusalSchema,
@@ -980,11 +982,21 @@ export const archiveSession = async (
   const tenant = tenantOf(env, caller);
   const { session } = await tenant.call("getSession", { tenantId: caller.tenantId, sessionId });
   if (session === null) return sessionNotFound(sessionId);
-  if (session.state === "Idle" || session.state === "Unknown") {
-    const offline = await hostOffline(env, caller, session, "archive the session again");
-    if (offline !== null) return offline;
-  }
+  const offline = await archiveHostRefusal(env, caller, session);
+  if (offline !== null) return offline;
   const { archived } = await tenant.call("archiveSession", { tenantId: caller.tenantId, sessionId, now });
+  return sessionArchiveOutcome(sessionId, archived);
+};
+
+const archiveHostRefusal = (env: Env, caller: Caller, session: Session): Promise<Refused | null> =>
+  session.state === "Idle" || session.state === "Unknown"
+    ? hostOffline(env, caller, session, "archive the session again")
+    : Promise.resolve(null);
+
+const sessionArchiveOutcome = (
+  sessionId: string,
+  archived: TenantResult<"archiveSession">["archived"],
+): Outcome<Session> => {
   if (archived.kind === "Archived") return ok(archived.session);
   if (archived.kind === "NotFound") return sessionNotFound(sessionId);
   return refuse(409, {
@@ -1003,12 +1015,66 @@ export const setSessionTags = async (
   now: number,
 ): Promise<Outcome<Session>> => {
   const tenant = tenantOf(env, caller);
-  const { session } = await tenant.call("getSession", { tenantId: caller.tenantId, sessionId });
-  if (session === null) return sessionNotFound(sessionId);
-  if (session.state === "Archived") return sessionArchived(sessionId, "tags");
-  const { tagged } = await tenant.call("setSessionTags", { tenantId: caller.tenantId, sessionId, tags, now });
-  return tagged.kind === "Tagged" ? ok(tagged.session) : sessionNotFound(sessionId);
+  const { results } = await tenant.call("setBulkSessionTags", {
+    tenantId: caller.tenantId,
+    sessionIds: [sessionId],
+    tags,
+    now,
+  });
+  const result = results[0];
+  if (result === undefined) throw new Error(`Tag replacement omitted session ${sessionId}`);
+  return sessionTagOutcome(sessionId, result.tagged);
 };
+
+const sessionTagOutcome = (
+  sessionId: string,
+  tagged: TenantResult<"setBulkSessionTags">["results"][number]["tagged"],
+): Outcome<Session> => {
+  if (tagged.kind === "Tagged") return ok(tagged.session);
+  if (tagged.kind === "Archived") return sessionArchived(sessionId, "tags");
+  return sessionNotFound(sessionId);
+};
+
+const bulkSessionEdit = async (
+  env: Env,
+  caller: Caller,
+  { sessionIds, edit }: z.infer<typeof BulkSessionEditSchema>,
+  now: number,
+): Promise<z.infer<typeof BulkSessionEditResultSchema>> => {
+  const tenant = tenantOf(env, caller);
+  const { tenantId } = caller;
+  if (edit.kind === "SetTags") {
+    const { results } = await tenant.call("setBulkSessionTags", { tenantId, sessionIds, tags: edit.tags, now });
+    return {
+      results: results.map(({ sessionId, tagged }) => bulkOutcome(sessionId, sessionTagOutcome(sessionId, tagged))),
+    };
+  }
+  const { sessions } = await tenant.call("getBulkSessions", { tenantId, sessionIds });
+  const outcomes = new Map<string, Outcome<Session>>();
+  const eligible = [];
+  for (const session of sessions) {
+    const offline = await archiveHostRefusal(env, caller, session);
+    if (offline === null) eligible.push(session.sessionId);
+    else outcomes.set(session.sessionId, offline);
+  }
+  if (eligible.length > 0) {
+    const { results } = await tenant.call("archiveBulkSessions", { tenantId, sessionIds: eligible, now });
+    for (const { sessionId, archived } of results) outcomes.set(sessionId, sessionArchiveOutcome(sessionId, archived));
+  }
+  return {
+    results: [...new Set(sessionIds)].map((sessionId) =>
+      bulkOutcome(sessionId, outcomes.get(sessionId) ?? sessionNotFound(sessionId)),
+    ),
+  };
+};
+
+const bulkOutcome = (
+  sessionId: string,
+  outcome: Outcome<Session>,
+): z.infer<typeof BulkSessionEditResultSchema>["results"][number] =>
+  outcome.ok
+    ? { kind: "Edited", sessionId, session: outcome.value }
+    : { kind: "Refused", sessionId, problem: outcome.problem };
 
 export const patchSessionTags = async (
   env: Env,
@@ -1336,6 +1402,7 @@ const SESSION_GETS = ["", "/turns", "/transcript", "/snapshots", "/credential-ha
 const SESSION_POSTS = ["/turns", "/stop", "/archive"];
 const SESSION_TAG_METHODS = ["PUT", "PATCH"];
 const FROM_ISSUE_PATH = "/v1/sessions/from-issue";
+const BULK_EDIT_PATH = "/v1/sessions/bulk-edit";
 const TURN_PATH = /^\/v1\/turns\/([^/]+)(\/failure|\/cancel|\/steers)?$/;
 const SNAPSHOT_PATH = /^\/v1\/snapshots\/([^/]+)$/;
 
@@ -1429,6 +1496,7 @@ export const handleSessions = async (
   const posting = request.method === "POST";
   const routed =
     (pathname === FROM_ISSUE_PATH && posting) ||
+    (pathname === BULK_EDIT_PATH && posting) ||
     (pathname === "/v1/sessions" && (posting || request.method === "GET")) ||
     (session !== null &&
       (posting ? SESSION_POSTS : request.method === "GET" ? SESSION_GETS : []).includes(session[2] ?? "")) ||
@@ -1440,6 +1508,11 @@ export const handleSessions = async (
   if (!routed) return null;
   const caller = await authenticate(request, env);
   if (caller instanceof Response) return caller;
+  if (pathname === BULK_EDIT_PATH && posting) {
+    const body = await parseBody(request, BulkSessionEditSchema, "sessions.bulkEdit");
+    if (!body.ok) return body.response;
+    return json(await bulkSessionEdit(env, caller, body.value, Date.now()));
+  }
   if (pathname === FROM_ISSUE_PATH) {
     const body = await parseBody(request, SessionStartFromIssueSchema, "sessions.startFromIssue");
     if (!body.ok) return body.response;

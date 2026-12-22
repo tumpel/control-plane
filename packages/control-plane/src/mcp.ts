@@ -5,6 +5,7 @@ import {
   ArbiterListQuerySchema,
   ArbiterPathSchema,
   ArbiterUpdateSchema,
+  BulkSessionEditSchema,
   ClaudeSetupListQuerySchema,
   ClaudeSetupPathSchema,
   ClaudeSetupStartSchema,
@@ -1034,6 +1035,13 @@ export const TOOLS: ToolDefinition[] = [
     "/v1/sessions/{sessionId}/archive",
     SessionPathSchema,
     "Archive an Idle, Suspended, Stopped or Failed session: discard an Idle or Suspended session's box without a snapshot, delete its snapshots and the triggers that target it, end its open subscriptions, and keep its transcript readable and its tags; a later send wakes it on a fresh box. Archiving an Archived session returns it as it is. Refused while a turn runs or the session stops, and while an Idle session's host is offline. Returns the archived session.",
+  ),
+  rest(
+    "tumpel_session_bulk_edit",
+    "POST",
+    "/v1/sessions/bulk-edit",
+    BulkSessionEditSchema,
+    "Archive or replace tags on up to 50 sessions in one write request. Each distinct session ID gets one edited session or refusal in request order.",
   ),
   rest(
     "tumpel_subscription_create",
