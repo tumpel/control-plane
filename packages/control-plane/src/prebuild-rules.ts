@@ -101,11 +101,6 @@ export const bootChoice = ({
   return { kind: "Layer" };
 };
 
-type LastBox = { hostId: string; boxId: string; retainedBoxId: string | null };
-
-export const wakesOnDisk = (last: LastBox | null, hostId: string): boolean =>
-  last !== null && last.boxId === last.retainedBoxId && last.hostId === hostId;
-
 type BootedLayer = { prebuildId: string; layerDigest: string; keyInputDigest: string };
 
 export const checkoutLayer = (

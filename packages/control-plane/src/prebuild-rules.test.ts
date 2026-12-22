@@ -10,7 +10,6 @@ import {
   releaseWritesRead,
   restoresActive,
   startRefusal,
-  wakesOnDisk,
 } from "./prebuild-rules.ts";
 
 const key = { inputDigest: "a".repeat(64), guestImageDigest: "b".repeat(64) };
@@ -110,15 +109,6 @@ test("a dropped base fails the boot", () => {
 
 test("a host below the layer protocols boots plain and reads HostOutdated", () => {
   assert.deepEqual(bootChoice({ ...active, hostTakesLayers: false }), { kind: "Plain", reason: "HostOutdated" });
-});
-
-test("a box wakes on its disk only while the host that ran it last still retains that disk", () => {
-  const suspended = { hostId: "host-1", boxId: "box-1", retainedBoxId: "box-1" };
-  assert.equal(wakesOnDisk(suspended, "host-1"), true);
-  assert.equal(wakesOnDisk(suspended, "host-2"), false);
-  assert.equal(wakesOnDisk({ ...suspended, retainedBoxId: null }, "host-1"), false);
-  assert.equal(wakesOnDisk({ ...suspended, boxId: "box-2" }, "host-1"), false);
-  assert.equal(wakesOnDisk(null, "host-1"), false);
 });
 
 test("a checkout on the prebuild's key reads Hit, and one with changed key files reads Miss with its digest", () => {

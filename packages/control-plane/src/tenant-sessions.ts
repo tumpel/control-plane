@@ -181,7 +181,7 @@ import {
   shortOf,
   type Unplaceable,
 } from "./placement";
-import { bootChoice, checkoutLayer, type LayerAbsence, PREBUILD_ARCHITECTURE, wakesOnDisk } from "./prebuild-rules.ts";
+import { bootChoice, checkoutLayer, type LayerAbsence, PREBUILD_ARCHITECTURE } from "./prebuild-rules.ts";
 import { signerOf } from "./presign";
 import { cancelWakes } from "./rate-limit-wake.ts";
 import {
@@ -5575,6 +5575,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     message: Extract<HostMessage, { type: "SuspendedDiskEvicted" }>,
   ): Promise<Refused | null> {
     const session = this.sessionRow(message.sessionId);
+    if (
+      session !== null &&
+      session.box_id !== message.boxId &&
+      this.ranBox(session, message.boxId, hostId) &&
+      (await this.wokenDiskLost(tenantId, hostId, session, message.boxId))
+    )
+      return null;
     if (session === null || session.host_id !== hostId || session.box_id !== message.boxId) {
       return refused(
         `host ${hostId} evicted box ${message.boxId} of session ${message.sessionId} of tenant ${tenantId}, which is not its current box on that host`,
@@ -5652,7 +5659,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
         )
         .run();
     }
-    if (session.box_id !== message.boxId) return null;
+    if (session.box_id !== message.boxId) {
+      if (message.type === "BoxGone") await this.wokenDiskLost(tenantId, hostId, session, message.boxId);
+      return null;
+    }
     if (message.type === "BoxGone") {
       if (["Starting", "Running", "Idle", "Stopping", "Suspended"].includes(session.state))
         await this.boxGone(tenantId, hostId, session);
@@ -6490,9 +6500,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.failTurn(tenantId, turnId, "ImageNotReleased", plain.detail, iso(now));
       return { kind: "Withdrawn" };
     }
-    const wokenBoxId = boots ? this.wokenBox(turn, hostId) : null;
-    const boot =
-      boots && wokenBoxId === null ? await this.chooseBoot(tenantId, session, build !== null, plain.host) : null;
+    const boot = boots ? await this.chooseBoot(tenantId, session, build !== null, plain.host) : null;
     if (boot?.kind === "BaseImageGone") {
       this.ctx.storage.transactionSync(() =>
         this.setPrebuildConfigurationFailing(boot.prebuildConfigurationId, "BaseImageGone", boot.detail, now),
@@ -6505,8 +6513,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.failTurn(tenantId, turnId, "BaseImageGone", detail, iso(now));
       return { kind: "Withdrawn" };
     }
-    const wokenBase = wokenBoxId === null ? null : this.keptBaseOf(session.session_id, wokenBoxId);
-    const base = boot?.kind === "Layer" ? boot.layer.base : (build?.base ?? wokenBase);
+    const base = boot?.kind === "Layer" ? boot.layer.base : (build?.base ?? null);
     const guest =
       base === null
         ? plain
@@ -6659,7 +6666,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .where(eq(sessions.sessionId, session.session_id))
         .run();
     }
-    if (boot !== null) this.recordBoot(session.session_id, boot, now);
+    if (boot !== null && !this.retainsDisk(session.session_id, hostId)) this.recordBoot(session.session_id, boot, now);
     const credentialSeconds = turnCredentialSeconds(settings);
     const snapshots = await this.downloads(stored, credentialSeconds, now);
     const prebuildLayers =
@@ -6711,44 +6718,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (await takesPrebuildGuest(this.env.DB, report.hostId)) hostIds.add(report.hostId);
     }
     return hostIds;
-  }
-
-  private wokenBox(turn: TurnRow, hostId: string): string | null {
-    const { turns, turnFolds, suspendedDisks } = tenantSchema;
-    const db = durableDb(this.ctx.storage, tenantSchema);
-    const last =
-      db
-        .select({ hostId: turns.hostId, boxId: turns.boxId, retainedBoxId: suspendedDisks.boxId })
-        .from(turns)
-        .leftJoin(suspendedDisks, eq(suspendedDisks.sessionId, turns.sessionId))
-        .where(
-          and(
-            eq(turns.sessionId, turn.session_id),
-            ne(turns.turnId, turn.turn_id),
-            ne(turns.state, "Offered"),
-            notInArray(turns.turnId, db.select({ turnId: turnFolds.turnId }).from(turnFolds)),
-          ),
-        )
-        .orderBy(desc(turns.createdAt), desc(rowId(turns)))
-        .limit(1)
-        .get() ?? null;
-    return last !== null && wakesOnDisk(last, hostId) ? last.boxId : null;
-  }
-
-  private keptBaseOf(sessionId: string, boxId: string): ReleaseBaseImage | null {
-    const { turns, turnLayeredImages, prebuildBaseImages } = tenantSchema;
-    const booted = durableDb(this.ctx.storage, tenantSchema)
-      .select({ base: getTableColumns(prebuildBaseImages) })
-      .from(turns)
-      .innerJoin(turnLayeredImages, eq(turnLayeredImages.turnId, turns.turnId))
-      .leftJoin(prebuildBaseImages, eq(prebuildBaseImages.imageDigest, turnLayeredImages.baseImageDigest))
-      .where(and(eq(turns.sessionId, sessionId), eq(turns.boxId, boxId)))
-      .orderBy(asc(turns.createdAt), asc(rowId(turns)))
-      .limit(1)
-      .get();
-    if (booted === undefined || booted.base === null) return null;
-    const { imageDigest, kernelDigest, manifestDigest } = booted.base;
-    return { architecture: PREBUILD_ARCHITECTURE, imageDigest, kernelDigest, manifestDigest };
   }
 
   private async chooseBoot(
@@ -6842,6 +6811,34 @@ export abstract class TenantSessions extends DurableObject<Env> {
         },
       },
     };
+  }
+
+  private retainsDisk(sessionId: string, hostId: string): boolean {
+    const { suspendedDisks } = tenantSchema;
+    return (
+      durableDb(this.ctx.storage, tenantSchema)
+        .select({ sessionId: suspendedDisks.sessionId })
+        .from(suspendedDisks)
+        .innerJoin(turns, and(eq(turns.sessionId, suspendedDisks.sessionId), eq(turns.boxId, suspendedDisks.boxId)))
+        .where(and(eq(suspendedDisks.sessionId, sessionId), eq(turns.hostId, hostId)))
+        .limit(1)
+        .get() !== undefined
+    );
+  }
+
+  private async wokenDiskLost(tenantId: string, hostId: string, session: SessionRow, boxId: string): Promise<boolean> {
+    const { suspendedDisks } = tenantSchema;
+    const lost = durableDb(this.ctx.storage, tenantSchema)
+      .delete(suspendedDisks)
+      .where(and(eq(suspendedDisks.sessionId, session.session_id), eq(suspendedDisks.boxId, boxId)))
+      .returning({ sessionId: suspendedDisks.sessionId })
+      .get();
+    if (lost === undefined) return false;
+    const host = session.host_id === hostId ? await hostOf(this.env.DB, tenantId, hostId) : null;
+    if (host === null) return true;
+    const boot = await this.chooseBoot(tenantId, session, false, host);
+    if (boot.kind !== "BaseImageGone") this.recordBoot(session.session_id, boot, Date.now());
+    return true;
   }
 
   private recordBoot(sessionId: string, boot: Exclude<BootDecision, { kind: "BaseImageGone" }>, now: number): void {
@@ -7162,9 +7159,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     session: SessionRow,
     { prebuildInputDigest }: Extract<TurnEvent, { type: "TurnRepositoryReady" }>,
   ): void {
-    if (prebuildInputDigest === undefined || !IN_FLIGHT.includes(turn.state) || turn.box_id !== session.box_id) return;
-    const { sessionPrebuildBoots, sessionPrebuildCheckouts } = tenantSchema;
+    if (!IN_FLIGHT.includes(turn.state) || turn.box_id !== session.box_id) return;
+    const { sessionPrebuildBoots, sessionPrebuildCheckouts, suspendedDisks } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
+    db.delete(suspendedDisks)
+      .where(and(eq(suspendedDisks.sessionId, session.session_id), ne(suspendedDisks.boxId, turn.box_id)))
+      .run();
+    if (prebuildInputDigest === undefined) return;
     db.insert(sessionPrebuildCheckouts)
       .select(
         db
