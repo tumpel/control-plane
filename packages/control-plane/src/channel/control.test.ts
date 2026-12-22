@@ -15,6 +15,8 @@ import {
   type LedgerStore,
   type PreparedOffer,
   type StoredControlMessage,
+  UNNAMED_MODEL_CHANNEL_PROTOCOL,
+  UNNAMED_MODEL_GUEST_PROTOCOL,
 } from "./protocol.ts";
 
 const NO_TELEMETRY = { instruments: [], samples: [], turns: [] };
@@ -175,6 +177,7 @@ const setup = (revoked = false, newer: Partial<control.MessageVersions> = {}) =>
         privateKey: KeyObject = keys.privateKey,
         protocolVersion: number = CHANNEL_PROTOCOL_OLDEST,
         resendFrom = 1,
+        guestProtocol?: { guestProtocolOldest: number; guestProtocolVersion: number },
       ) => {
         const [challenge] = sent;
         assert.equal(challenge?.type, "Challenge");
@@ -189,6 +192,7 @@ const setup = (revoked = false, newer: Partial<control.MessageVersions> = {}) =>
           ...DISK_ROOM,
           heldTurnIds: [],
           resendFrom,
+          ...(guestProtocol === undefined ? {} : { guestProtocol }),
           received: ledger.current.unacked[0] === undefined ? ledger.current.sent : ledger.current.unacked[0].seq - 1,
         } as HostEnvelope);
       },
@@ -449,6 +453,28 @@ test("an older channel receives an Antigravity withdrawal on both send and repla
     const [frame] = frames(link.sent);
     assert.deepEqual(frame?.message, { type: "TurnWithdrawn", turnId: turnOffer.turnId });
   }
+});
+
+test("an offer without a model reaches only a host whose channel and guest take one", async () => {
+  const { model: _model, ...unnamed } = turnOffer as Extract<StoredControlMessage, { type: "TurnOffer" }>;
+  const guest = {
+    guestProtocolOldest: UNNAMED_MODEL_GUEST_PROTOCOL,
+    guestProtocolVersion: UNNAMED_MODEL_GUEST_PROTOCOL,
+  };
+  const received = async (protocolVersion: number, guestProtocol?: typeof guest) => {
+    const link = setup().connect();
+    await link.hello(undefined, protocolVersion, 1, guestProtocol);
+    await control.send(link.connection, unnamed, link.context);
+    return frames(link.sent)[0]?.message.type;
+  };
+  assert.deepEqual(
+    [
+      await received(UNNAMED_MODEL_CHANNEL_PROTOCOL, guest),
+      await received(UNNAMED_MODEL_CHANNEL_PROTOCOL),
+      await received(UNNAMED_MODEL_CHANNEL_PROTOCOL - 1, guest),
+    ],
+    ["TurnOffer", "TurnWithdrawn", "TurnWithdrawn"],
+  );
 });
 
 test("a frame whose handling failed stays unacknowledged, so its resend is handled again and the next frame waits for it", async () => {

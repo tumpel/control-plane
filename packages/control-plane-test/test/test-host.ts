@@ -32,12 +32,13 @@ export type Channel = {
   close(): void;
 };
 
-export type TestHost = { hostId: string; dial(key?: KeyObject): Channel };
+export type TestHost = { hostId: string; dial(key?: KeyObject, guest?: GuestRange): Channel };
+type GuestRange = { guestProtocolOldest: number; guestProtocolVersion: number };
 
 const helloBytes = (nonce: string, hostId: string): Buffer =>
   Buffer.concat([Buffer.from(HELLO_CONTEXT), Buffer.of(0), Buffer.from(nonce), Buffer.of(0), Buffer.from(hostId)]);
 
-const dial = (hostId: string, key: KeyObject): Channel => {
+const dial = (hostId: string, key: KeyObject, guestProtocol?: GuestRange): Channel => {
   const url = new URL(`/v1/hosts/${hostId}/channel`, apiUrl);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   const socket = new WebSocket(url);
@@ -64,6 +65,7 @@ const dial = (hostId: string, key: KeyObject): Channel => {
         heldTurnIds: [],
         resendFrom: 1,
         received: 0,
+        ...(guestProtocol === undefined ? {} : { guestProtocol }),
         ...DISK,
       });
       return;
@@ -124,7 +126,7 @@ const dial = (hostId: string, key: KeyObject): Channel => {
   };
 };
 
-export const enrolTestHost = async (run: Run, placement: "Open" | "Paused"): Promise<TestHost> => {
+export const enrolTestHost = async (run: Run, placement: "Open" | "Paused", name = "host"): Promise<TestHost> => {
   const keys = generateKeyPairSync("ed25519");
   const publicKey = Buffer.from(keys.publicKey.export({ format: "jwk" }).x ?? "", "base64url").toString("base64");
   const { token } = must(
@@ -134,7 +136,7 @@ export const enrolTestHost = async (run: Run, placement: "Open" | "Paused"): Pro
   const { hostId } = must(
     await run.api.POST("/v1/hosts/enrol", {
       body: {
-        name: `${run.prefix}host`,
+        name: `${run.prefix}${name}`,
         architecture: "Amd64",
         cpuCount: 4,
         memoryBytes: 17_179_869_184,
@@ -152,5 +154,5 @@ export const enrolTestHost = async (run: Run, placement: "Open" | "Paused"): Pro
       "PATCH /v1/hosts/{hostId}",
     );
   }
-  return { hostId, dial: (key = keys.privateKey) => dial(hostId, key) };
+  return { hostId, dial: (key = keys.privateKey, guest) => dial(hostId, key, guest) };
 };

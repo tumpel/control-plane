@@ -4905,13 +4905,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
         this.retainedDisks().filter((each) => each.sessionId !== sessionId),
       );
     const discarding = this.discardingHosts(sessionId);
-    const open = this.takingHosts(runs, admitted, usages).filter((host) => !discarding.has(host.hostId));
+    const undiscarded = admitted.filter((host) => !discarding.has(host.hostId));
+    const open = this.takingHosts(runs, undiscarded, usages);
     const stayable = open.filter((host) => host.hostId === current.host_id && host.state === "Online");
     const stays =
       current.state !== "Archived" && !this.staleHosts().has(current.host_id) && stayable.length > 0
         ? place(stayable)
         : null;
     const placement = stays?.kind === "Placed" && stays.evict.length === 0 ? stays : place(open);
+    const awaitsNewerHost =
+      placement.kind === "Refused" && runs.model_source === "Harness" && place(undiscarded).kind === "Placed";
     const held =
       placement.kind === "Refused" &&
       isCold(current.state) &&
@@ -4925,14 +4928,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
       ) ||
         !placement.hosts.some(({ reason }) => reason === "UnderPressure")) &&
       this.fitsSomeHost(admitted, usages, image.image, boxSizeOf(current));
-    if (placement.kind === "Refused" && !held) {
+    if (placement.kind === "Refused" && !held && !awaitsNewerHost) {
       const unplaced: Extract<Sent, { kind: "Unplaced" }> = { kind: "Unplaced", hosts: placement.hosts };
       onRefused({ box: boxSizeOf(current), architectures: image.image.architectures }, current, unplaced);
       return unplaced;
     }
     if (placement.kind === "Refused") {
       const waiting = this.sendWaiting(tenantId, current, send, caller, now, claim, onCreated);
-      if (waiting.kind === "Sent") await this.wakeDiskShort(tenantId, [current.box_disk_mib]);
+      if (waiting.kind !== "Sent") return waiting;
+      if (!isCold(current.state)) {
+        this.setSessionState(sessionId, "Stopped", now);
+        await this.host(current.host_id).send({ type: "BoxDiscard", sessionId, boxId: current.box_id });
+      }
+      await this.wakeDiskShort(tenantId, [current.box_disk_mib]);
       return waiting;
     }
     if (current.state === "Suspended" && placement.evict.length > 0) {
