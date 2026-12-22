@@ -1,0 +1,7 @@
+{
+  "secretSets": {
+    "openrouter": { "secrets": [] },
+    "mistral": { "secrets": [] }
+  },
+  "personas": {}
+}

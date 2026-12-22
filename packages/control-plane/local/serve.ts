@@ -1,9 +1,14 @@
 import { randomBytes } from "node:crypto";
+import { writeSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createTestHarness } from "wrangler";
 import { derivedId } from "../src/id.ts";
+import { CURRENT_RELEASE_KEY } from "../src/releases.ts";
 import { listenAccessEdge } from "./access-edge.ts";
 import { type Bucket, listenBlockStore } from "./block-store.ts";
+import { listenGitHubStub } from "./github-stub.ts";
+import { listenProviderStub } from "./provider-stub.ts";
+import { localRelease } from "./release.ts";
 
 type LocalEnv = { STORE: Bucket; RELEASES: Bucket; R2_BUCKET_NAME: string; RELEASES_BUCKET_NAME: string };
 
@@ -11,6 +16,8 @@ const worker = Promise.withResolvers<URL>();
 const buckets = Promise.withResolvers<Record<string, Bucket>>();
 const edge = await listenAccessEdge(worker.promise);
 const blockStore = await listenBlockStore(buckets.promise);
+const gitHub = await listenGitHubStub();
+const providers = await listenProviderStub();
 const harness = createTestHarness({
   root: fileURLToPath(new URL("..", import.meta.url)),
   workers: [
@@ -23,6 +30,10 @@ const harness = createTestHarness({
         API_ORIGIN: edge.origin,
         DASHBOARD_ORIGIN: "http://dashboard.localhost",
         R2_STUB_ORIGIN: blockStore,
+        GITHUB_API_ORIGIN: gitHub,
+        GITHUB_WEB_ORIGIN: gitHub,
+        OPENROUTER_ORIGIN: providers,
+        MISTRAL_CONSOLE_ORIGIN: providers,
       },
       secrets: { SECRETS_KEK: randomBytes(32).toString("base64") },
     },
@@ -31,12 +42,20 @@ const harness = createTestHarness({
 const { url } = await harness.listen();
 await harness.getWorker().applyD1Migrations("DB");
 const env = await harness.getWorker<LocalEnv>().getEnv();
+await env.RELEASES.put(CURRENT_RELEASE_KEY, new TextEncoder().encode(JSON.stringify(localRelease())));
 buckets.resolve({ [env.R2_BUCKET_NAME]: env.STORE, [env.RELEASES_BUCKET_NAME]: env.RELEASES });
 worker.resolve(url);
 console.log(`TUMPEL_PROOF_CLIENT_ID=${edge.clientId}`);
 console.log(`TUMPEL_PROOF_CLIENT_SECRET=${edge.clientSecret}`);
 console.log(`TUMPEL_PROOF_TENANT_ID=${await derivedId("tenant", edge.clientId)}`);
 console.log(`TUMPEL_API_URL=${edge.origin}`);
+
+setInterval(() => {
+  for (const { level, message } of harness.getLogs()) {
+    if (level === "error" || level === "warn") writeSync(2, `[worker ${level}] ${message}\n`);
+  }
+  harness.clearLogs();
+}, 1000).unref();
 
 const stop = (): void => {
   harness.close().then(() => process.exit(0));

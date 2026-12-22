@@ -1,0 +1,13 @@
+{
+  "secretSets": {
+    "agent": {
+      "secrets": [
+        { "kind": "ApiKey", "name": "ANTHROPIC_API_KEY", "provider": "Anthropic", "valuePrefix": "sk-ant-" },
+        { "kind": "Variable", "name": "GITHUB_TOKEN" }
+      ]
+    }
+  },
+  "personas": {
+    "agent": { "harness": "ClaudeCode", "secretSet": "agent" }
+  }
+}
