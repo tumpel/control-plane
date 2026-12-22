@@ -8,14 +8,15 @@ import type { Migration } from "../src/durable-migrate.ts";
 type Row = Record<string, unknown>;
 
 const COPY = "0165_tenant_records.sql";
+const DROP = "0170_drop_old_tenant_tables.sql";
 const directory = new URL("../migrations/tenant/", import.meta.url);
 const local = (file: string): string => readFileSync(new URL(file, import.meta.url), "utf8");
-const copyRelease = readdirSync(directory)
-  .filter((name) => name.endsWith(".sql") && name <= COPY)
+const dropRelease = readdirSync(directory)
+  .filter((name) => name.endsWith(".sql"))
   .sort()
   .map((name) => ({ name, sql: readFileSync(new URL(name, directory), "utf8") }));
-const dropRelease = [...copyRelease, { name: "drop.sql", sql: local("tenant-records-drop.sql") }];
-const before163 = copyRelease.slice(0, -1);
+const copyRelease = dropRelease.filter(({ name }) => name < DROP);
+const beforeCopy = dropRelease.filter(({ name }) => name < COPY);
 const NEWEST_ROWS = local("tenant-rows.sql");
 
 const OLDER_ROWS = `
@@ -136,7 +137,7 @@ test("an upgrade that skips the copy release ends with the schema and rows of on
 });
 
 test("a copy that fails half way leaves the old rows and no new table, and the next open finishes it", async () => {
-  await migrate("fails", before163);
+  await migrate("fails", beforeCopy);
   await exec("fails", NEWEST_ROWS);
   const dues = await exec("fails", "DELETE FROM trigger_schedule_dues RETURNING trigger_id, due_at");
   const [schema, rows] = [await schemaOf("fails"), await rowsOf("fails")];

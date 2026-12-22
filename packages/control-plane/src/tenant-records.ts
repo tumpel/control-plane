@@ -26,7 +26,9 @@ const {
   subscriptionRecords,
   subscriptionRecordTags,
   triggerFirings,
+  triggers,
   turnRecords,
+  wakeSchedules,
 } = tenantSchema;
 
 const ModelSourceSchema = z.enum(["Call", "Persona", "Harness"]);
@@ -315,13 +317,13 @@ export const emptyTurnDetails = {
   snapshotRequests: [],
 } satisfies Partial<TurnDetails>;
 
-export const toSessionRecord = (row: typeof sessionRecords.$inferSelect): SessionRecord => ({
+const toSessionRecord = (row: typeof sessionRecords.$inferSelect): SessionRecord => ({
   ...row,
   state: SessionStateSchema.parse(row.state),
   details: SessionDetailsSchema.parse(JSON.parse(row.details)),
 });
 
-export const toTurnRecord = (row: typeof turnRecords.$inferSelect): TurnRecord => ({
+const toTurnRecord = (row: typeof turnRecords.$inferSelect): TurnRecord => ({
   ...row,
   state: TurnStateSchema.parse(row.state),
   phase: TurnPhaseSchema.parse(row.phase),
@@ -745,6 +747,14 @@ export class TenantRecords {
     return session ?? null;
   }
 
+  holdsSnapshotUnder(path: string): boolean {
+    const held = sql`EXISTS (
+      SELECT 1 FROM json_each(${sessionRecords.details}, '$.snapshots')
+      WHERE instr(json_extract(value, '$.storageKey'), ${path}) > 0 AND json_extract(value, '$.replaced') IS NOT 1
+    )`;
+    return this.found(held, undefined, 1).length > 0;
+  }
+
   found(
     where: SQL | undefined,
     orderBy: SQL[] = [asc(sessionRecords.createdAt), asc(sessionRecords.sessionId)],
@@ -765,8 +775,20 @@ export class TenantRecords {
     return this.db().select().from(triggerFirings).where(key).get() !== undefined;
   }
 
-  fire(firing: TriggerFiring): boolean {
-    return this.db().insert(triggerFirings).values(firing).onConflictDoNothing().returning().get() !== undefined;
+  fire({ triggerId, deliveryId }: TriggerFiring): void {
+    const db = this.db();
+    const held = db
+      .select({ triggerId: triggers.triggerId })
+      .from(triggers)
+      .where(eq(triggers.triggerId, triggerId))
+      .unionAll(
+        db
+          .select({ triggerId: wakeSchedules.triggerId })
+          .from(wakeSchedules)
+          .where(eq(wakeSchedules.triggerId, triggerId)),
+      )
+      .get();
+    if (held !== undefined) db.insert(triggerFirings).values({ triggerId, deliveryId }).run();
   }
 
   openSessions(hostId?: string): SessionRecord[] {

@@ -103,7 +103,6 @@ import {
   type SupervisorUpdates,
   supervisorUpdatesByHost,
 } from "./supervisor-updates";
-import { type TableCopyList, type TableCopyPage, tableCopyList, tableCopyPage } from "./table-copy.ts";
 import { armLaterTenantAlarm, PLATFORM_ALARM_RETRY_LIMIT } from "./tenant-alarm.ts";
 import {
   serveTenantRequest,
@@ -594,21 +593,6 @@ export class Tenant extends TenantArbiters {
   private async recoveryRefused(): Promise<void> {
     await this.opened;
     if (!this.recoveryOn()) throw new Error(`recovery is not enabled for tenant ${this.tenantName()}`);
-  }
-
-  private async tableCopyDb(): Promise<DurableDb<typeof tenantSchema>> {
-    await this.opened;
-    const held = this.heldRefusal();
-    if (held !== null) throw held;
-    return durableDb(this.ctx.storage, tenantSchema);
-  }
-
-  async tableCopyList(): Promise<TableCopyList> {
-    return tableCopyList(await this.tableCopyDb());
-  }
-
-  async tableCopyPage(table: string, after: string): Promise<TableCopyPage | null> {
-    return tableCopyPage(await this.tableCopyDb(), table, after);
   }
 
   async recoveryPreflight(at: string): Promise<Preflight> {
@@ -2257,7 +2241,7 @@ export class Tenant extends TenantArbiters {
       const arbiters = this.arbitersNaming(write.secretSetId, moved);
       if (arbiters.length > 0) return { kind: "ArbiterInUse", secretSetId: write.secretSetId, arbiters };
     }
-    if (writes.some((write) => write.kind === "CreateTrigger" && this.startingNameTaken(write.trigger.name))) {
+    if (writes.some((write) => write.kind === "CreateTrigger" && this.triggerNameTaken(write.trigger.name))) {
       return { kind: "Conflict", constraint: "triggers.name" };
     }
     const refused = this.configBindingRefusal(tenantId, writes);

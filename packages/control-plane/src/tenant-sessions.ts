@@ -44,7 +44,6 @@ import {
   inArray,
   isNotNull,
   isNull,
-  like,
   lt,
   lte,
   max,
@@ -3927,9 +3926,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const claimStart = (): StartPrebuildRefused | "Superseded" | null => {
       const refused = this.prebuildStartRefusal(input.start.repository, input.start.noPrebuild === true);
       if (refused !== null) return refused;
-      if (this.deliveryStarted(input.startedBy)) return "Superseded";
+      const { startedBy } = input;
+      if (startedBy.kind === "Trigger" && this.records.fired(startedBy)) return "Superseded";
       if (claim !== null && claim() !== null) return "Superseded";
-      return this.claimDelivery(input.startedBy) ? null : "Superseded";
+      if (startedBy.kind === "Trigger") this.records.fire(startedBy);
+      return null;
     };
     let refused: StartPrebuildRefused | "Superseded" | null = null;
     if (placement.kind === "Placed" && placement.evict.length === 0 && this.waitingHeads(null).length === 0) {
@@ -3960,18 +3961,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     await this.wakeDiskShort(tenantId, [queued.box.boxDiskMib]);
     const session = this.presentSession(tenantId, sessionId);
     return { kind: "Started", started: { session, turn: session.lastTurn } };
-  }
-
-  private deliveryStarted(startedBy: SessionStartedBy): boolean {
-    if (startedBy.kind !== "Trigger") return false;
-    const { triggerId, deliveryId } = startedBy;
-    return this.records.fired({ triggerId, deliveryId });
-  }
-
-  private claimDelivery(startedBy: SessionStartedBy): boolean {
-    if (startedBy.kind !== "Trigger") return true;
-    const { triggerId, deliveryId } = startedBy;
-    return this.records.fire({ triggerId, deliveryId });
   }
 
   private insertQueuedStart(sessionId: string, turnId: string, queued: QueuedStart, now: number): void {
@@ -4918,8 +4907,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const keys = [...this.openRequests(archived), ...snapshotFailures, ...archived.details.snapshots]
         .map(({ storageKey }) => storageKey)
         .filter((storageKey) => storageKey !== "");
-      const named = this.oldTableNames(sessionId, keys);
-      const storageKeys = [...new Set(keys)].filter((storageKey) => !named.has(storageKey));
+      const storageKeys = [...new Set(keys)];
       for (const { turnId, state } of this.records.openTurns(archived)) {
         if (state !== "Offered")
           this.records.updateTurn(turnId, { details: { snapshotRequests: [], cancelRequested: false } });
@@ -5025,7 +5013,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
             ({ snapshotSeq, storageKey }) => snapshotSeq < stored.snapshotSeq && storageKey !== "",
           );
     const failedKeys = failed.map(({ storageKey }) => storageKey);
-    const undeleted = await this.deleteUnnamed(stored.sessionId, [...replaced, ...failedKeys]);
+    const undeleted = await this.deleteReplaced([...replaced, ...failedKeys]);
     const queued = this.records.transaction(() => {
       this.queueDeletions(undeleted, now);
       return this.queueLegacyPacks(tenantId, replaced, now) || undeleted.length > 0;
@@ -5038,14 +5026,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return snapshots.filter(({ replaced }) => replaced === true).map(({ storageKey }) => storageKey);
   }
 
-  private async deleteUnnamed(sessionId: string, storageKeys: string[]): Promise<string[]> {
-    const named = this.oldTableNames(sessionId, storageKeys);
-    const unnamed = storageKeys.filter((storageKey) => !named.has(storageKey));
-    return this.objectKeys(unnamed.map((storageKey) => ({ storageKey })))
+  private async deleteReplaced(storageKeys: string[]): Promise<string[]> {
+    return this.objectKeys(storageKeys.map((storageKey) => ({ storageKey })))
       .then((keys) => this.deleteObjects(keys))
       .then(
         () => [],
-        () => unnamed,
+        () => storageKeys,
       );
   }
 
@@ -5055,16 +5041,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     for (const storageKey of storageKeys) {
       db.insert(snapshotDeletions).values({ storageKey, attempts: 0, retryAt: now }).onConflictDoNothing().run();
     }
-  }
-
-  private oldTableNames(sessionId: string, storageKeys: string[]): Set<string> {
-    const { snapshots } = tenantSchema;
-    const named = durableDb(this.ctx.storage, tenantSchema)
-      .select({ storageKey: snapshots.storageKey })
-      .from(snapshots)
-      .where(and(eq(snapshots.sessionId, sessionId), inJsonList(snapshots.storageKey, storageKeys)))
-      .all();
-    return new Set(named.map(({ storageKey }) => storageKey));
   }
 
   private async objectKeys(snapshots: { storageKey: string }[]): Promise<string[]> {
@@ -5078,25 +5054,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return keys;
   }
 
-  private legacySnapshotHeld(): boolean {
-    const { snapshots } = tenantSchema;
-    const held = durableDb(this.ctx.storage, tenantSchema)
-      .select({ snapshotId: snapshots.snapshotId })
-      .from(snapshots)
-      .where(like(snapshots.storageKey, `%${LEGACY_SNAPSHOT_PATH}%`))
-      .get();
-    return held !== undefined;
-  }
-
   private queueLegacyPacks(tenantId: string, removed: readonly string[], now: number): boolean {
     if (!removed.some(legacySnapshot)) return false;
-    if (this.legacySnapshotHeld()) return false;
+    if (this.records.holdsSnapshotUnder(LEGACY_SNAPSHOT_PATH)) return false;
     this.queueDeletions([packsPrefix(tenantId)], now);
     return true;
   }
 
   private async deletePacks(prefix: string): Promise<void> {
-    if (this.legacySnapshotHeld()) return;
+    if (this.records.holdsSnapshotUnder(LEGACY_SNAPSHOT_PATH)) return;
     for (;;) {
       const listed = await this.env.STORE.list({ prefix });
       await this.deleteObjects(listed.objects.map(({ key }) => key));
@@ -6933,7 +6899,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const turn = this.turnRow(request.turnId);
     const ended = turn === null ? null : await this.endedTranscript(tenantId, turn);
     const replaced = this.replacedSnapshots(request.sessionId);
-    const undeleted = await this.deleteUnnamed(request.sessionId, replaced);
+    const undeleted = await this.deleteReplaced(replaced);
     return this.ctx.blockConcurrencyWhile(async () => {
       if (!this.requestPending(request)) return { kind: "Answered" };
       const forgotten = { replaced, undeleted };

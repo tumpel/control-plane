@@ -35,8 +35,7 @@
     "release:update-dashboard": "node npm-scripts/update-dashboard.mjs",
     "db:schema": "node npm-scripts/db-schema.mjs",
     "dashboard:protocol": "node npm-scripts/dashboard-protocol.mjs",
-    "recovery": "node npm-scripts/recovery.mjs",
-    "table-copy": "node npm-scripts/table-copy.mjs"
+    "recovery": "node npm-scripts/recovery.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.0",

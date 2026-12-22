@@ -1,6 +1,5 @@
 import { ScheduleWhenSchema, TriggerSchema, TurnFailureSchema } from "@tumpel/schemas";
-import { and, eq, notExists, type SQL, sql } from "drizzle-orm";
-import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
+import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { DurableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
@@ -8,7 +7,7 @@ import { conditionsOf } from "./trigger-match.ts";
 
 type TenantDb = DurableDb<typeof tenantSchema>;
 
-const { triggerHandovers, triggerSessionTargets, wakeSchedules, wakeTriggers } = tenantSchema;
+const { wakeSchedules, wakeTriggers } = tenantSchema;
 
 const wakeShape = {
   prompt: z.string(),
@@ -93,12 +92,6 @@ export const wakingSessions = (db: TenantDb): Set<string> => {
     .all();
   return new Set([...triggered, ...scheduled].map(({ sessionId }) => sessionId));
 };
-
-export const startsSession = (db: TenantDb, triggerId: SQLiteColumn): SQL | undefined =>
-  and(
-    notExists(db.select().from(triggerSessionTargets).where(eq(triggerSessionTargets.triggerId, triggerId))),
-    notExists(db.select().from(triggerHandovers).where(eq(triggerHandovers.triggerId, triggerId))),
-  );
 
 const sharedFields = ({ triggerId, name, createdAt, updatedAt, details }: WakeTrigger | WakeSchedule) => {
   const { personaId, model, prompt, principalId } = details;

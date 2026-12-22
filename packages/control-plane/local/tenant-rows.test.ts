@@ -15,7 +15,11 @@ import { dropRoutes } from "../src/trigger-routes.ts";
 import { localRelease } from "./release.ts";
 
 type TenantAnswer = { result: Record<string, unknown> };
-type TenantStub = { handle(request: object): Promise<TenantAnswer>; refuseNextDelete(): Promise<void> };
+type TenantStub = {
+  handle(request: object): Promise<TenantAnswer>;
+  refuseNextDelete(): Promise<void>;
+  deleteSnapshot(deletion: { tenantId: string; storageKey: string }): Promise<void>;
+};
 type LocalEnv = {
   DB: D1Database;
   STORE: {
@@ -182,14 +186,6 @@ const subscribe = async (sessionId: string, event: string, crewTags: string[]): 
   const { created } = await call("createSubscription", { subscription, now });
   return (created as { subscription: { subscriptionId: string } }).subscription.subscriptionId;
 };
-
-const storeOldSession = (sessionId: string): Promise<unknown> =>
-  store(`
-    INSERT INTO sessions (session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state,
-      last_line_seq, endpoint, created_at, updated_at)
-    SELECT session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state,
-      last_line_seq, 'http://api.localhost', created_at, updated_at
-    FROM session_records WHERE session_id = '${sessionId}'`);
 
 before(async () => {
   await harness.listen();
@@ -486,44 +482,51 @@ test("a push delivery reports its rows once it has stored the outcome of its req
   assert.ok(delivery.written >= 2, `the delivery stored two updates and reported ${delivery.written} rows`);
 });
 
-test("a stored snapshot deletes the one it replaces, unless the old table still names it", async () => {
-  await storeSessions("replacing", 2, "Idle", "Completed");
-  const key = (index: number, snapshotSeq: number): string => `tenant/replacing-${index}/work/${snapshotSeq}`;
-  for (const index of [1, 2]) {
-    for (const snapshotSeq of [1, 2]) await env.STORE.put(key(index, snapshotSeq), "snapshot");
-    const snapshot = { boxId: `box-replacing-${index}`, createdAt: 1 };
-    const older = {
-      ...snapshot,
-      turnId: "turn",
-      snapshotSeq: 1,
-      storageKey: key(index, 1),
-      sizeBytes: 8,
-      updatedAt: 1,
-    };
-    const asked = { ...snapshot, snapshotId: `new-${index}`, snapshotSeq: 2, storageKey: key(index, 2) };
-    await store(`
-      UPDATE turn_records SET is_open = 1, details = json_set(details, '$.snapshotRequests', json('${JSON.stringify([asked])}'))
-      WHERE session_id = 'replacing-${index}'`);
-    await store(`
-      UPDATE session_records SET details = json_set(details, '$.openTurnIds', json_array(last_turn_id),
-        '$.snapshots', json('${JSON.stringify([{ snapshotId: `old-${index}`, ...older }])}'))
-      WHERE session_id = 'replacing-${index}'`);
-  }
-  await storeOldSession("replacing-1");
+test("a stored snapshot deletes the one it replaces", async () => {
+  await storeSessions("replacing", 1, "Idle", "Completed");
+  const key = (snapshotSeq: number): string => `tenant/replacing-1/work/${snapshotSeq}`;
+  for (const snapshotSeq of [1, 2]) await env.STORE.put(key(snapshotSeq), "snapshot");
+  const snapshot = { boxId: "box-replacing-1", createdAt: 1 };
+  const older = { ...snapshot, snapshotId: "old", turnId: "turn", snapshotSeq: 1, storageKey: key(1), sizeBytes: 8 };
+  const asked = { ...snapshot, snapshotId: "new", snapshotSeq: 2, storageKey: key(2) };
   await store(`
-    INSERT INTO snapshots (snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key, size_bytes, created_at, updated_at)
-    VALUES ('old-1', 'replacing-1', 'box-replacing-1', 'turn', 1, '${key(1, 1)}', 8, 1, 1)`);
+    UPDATE turn_records SET is_open = 1, details = json_set(details, '$.snapshotRequests', json('${JSON.stringify([asked])}'))
+    WHERE session_id = 'replacing-1'`);
+  await store(`
+    UPDATE session_records SET details = json_set(details, '$.openTurnIds', json_array(last_turn_id),
+      '$.snapshots', json('${JSON.stringify([{ ...older, updatedAt: 1 }])}'))
+    WHERE session_id = 'replacing-1'`);
 
-  for (const index of [1, 2]) {
-    const message = { type: "SnapshotDone", snapshotId: `new-${index}`, sizeBytes: 8, digest: "0".repeat(64) };
-    await call("hostMessage", { hostId: "host", message });
-    await rowsOf("hostMessage");
-  }
-  const stored = await env.STORE.list({ prefix: "tenant/replacing-" });
+  const message = { type: "SnapshotDone", snapshotId: "new", sizeBytes: 8, digest: "0".repeat(64) };
+  await call("hostMessage", { hostId: "host", message });
+  await rowsOf("hostMessage");
+  const { objects } = await env.STORE.list({ prefix: "tenant/replacing-" });
   assert.deepEqual(
-    stored.objects.map((object) => object.key),
-    [key(1, 1), key(1, 2), key(2, 2)],
+    objects.map((object) => object.key),
+    [key(2)],
   );
+});
+
+test("the packs of old snapshots stay while a session still wakes from one", async () => {
+  await storeSessions("packed", 2, "Suspended", "Completed");
+  for (const index of [1, 2]) {
+    const storageKey = `tenant/packed-${index}/snapshots/1`;
+    const snapshot = { snapshotId: `packed-${index}`, boxId: "box", turnId: "turn", snapshotSeq: 1, storageKey };
+    await env.STORE.put(storageKey, "snapshot");
+    await store(`
+      UPDATE session_records SET details = json_set(details, '$.snapshots',
+        json('${JSON.stringify([{ ...snapshot, sizeBytes: 8, createdAt: 1, updatedAt: 1 }])}'))
+      WHERE session_id = 'packed-${index}'`);
+  }
+  await env.STORE.put("tenant/packs/one", "pack");
+  const packsAfterArchive = async (sessionId: string): Promise<string[]> => {
+    await call("archiveSession", { sessionId, now: Date.now() });
+    await env.TENANT.getByName("tenant").deleteSnapshot({ tenantId: "tenant", storageKey: "tenant/packs/" });
+    return (await env.STORE.list({ prefix: "tenant/packs/" })).objects.map(({ key }) => key);
+  };
+
+  assert.deepEqual(await packsAfterArchive("packed-1"), ["tenant/packs/one"]);
+  assert.deepEqual(await packsAfterArchive("packed-2"), []);
 });
 
 test("a snapshot whose replaced object is still there deletes it when the host answers again", async () => {
@@ -602,7 +605,7 @@ const wakeOf = (name: string) => ({
   prompt: "prompt",
 });
 
-test("a wake trigger writes two rows when it is created and one more than a send when it fires, and its row in the old table fires nothing", async () => {
+test("a wake trigger writes two rows when it is created and one more than a send when it fires", async () => {
   const created: number[] = [];
   let triggerId = "";
   for (const name of ["status", "checks", "review"]) {
@@ -617,12 +620,6 @@ test("a wake trigger writes two rows when it is created and one more than a send
   }
   assert.deepEqual(created, [2, 2, 2]);
 
-  await storeOldSession("running-2");
-  await store(`
-    INSERT INTO triggers (trigger_id, name, source, persona_id, model, prompt, principal_id, created_at, updated_at)
-    SELECT trigger_id, name, source, 'persona', 'model', 'prompt', 'principal', created_at, updated_at FROM wake_triggers
-    WHERE trigger_id = '${triggerId}'`);
-  await store(`INSERT INTO trigger_session_targets (trigger_id, session_id) VALUES ('${triggerId}', 'running-2')`);
   const fire = async (deliveryId: string): Promise<{ kind: unknown; written: number }> => {
     const { fired } = await call("triggerFired", {
       triggerId,
@@ -635,6 +632,29 @@ test("a wake trigger writes two rows when it is created and one more than a send
   const send = 2;
   assert.deepEqual(await fire("first"), { kind: "Sent", written: 1 + send });
   assert.deepEqual(await fire("second"), { kind: "NotFound", written: 0 });
+});
+
+test("a delivery starts one session while its trigger lives, and a schedule that fires once leaves no record of it", async () => {
+  const create = async (trigger: object): Promise<string> => {
+    const caller = { kind: "Person", principalId: "principal" };
+    const answer = await call("createTrigger", { trigger, principalId: "principal", caller, now: Date.now() });
+    return (answer.created as { trigger: { triggerId: string } }).trigger.triggerId;
+  };
+  const fire = async (triggerId: string, deliveryId: string, now: number): Promise<string> => {
+    const matched = { kind: "Matched", prompt: "prompt", repository: "https://github.com/a/b" };
+    const { fired } = await call("triggerFired", { triggerId, deliveryId, fired: matched, now });
+    return (fired as { kind: string }).kind;
+  };
+  const push = await create({ ...wakeOf("push"), sessionId: undefined });
+  const at = new Date(Date.now() + 3_600_000).toISOString();
+  const source = { kind: "Schedule", when: { kind: "At", at }, repository: "https://github.com/a/b" };
+  const once = await create({ ...wakeOf("once"), sessionId: undefined, source });
+
+  assert.deepEqual(
+    [await fire(push, "one", Date.now()), await fire(push, "one", Date.now()), await fire(once, at, Date.parse(at))],
+    ["Started", "Repeated", "Started"],
+  );
+  assert.deepEqual(await store("SELECT * FROM trigger_firings"), [{ trigger_id: push, delivery_id: "one" }]);
 });
 
 test("a set of wake triggers writes two rows per new one and one per dropped one, a repeat writes none and a refused one changes nothing", async () => {
@@ -795,35 +815,6 @@ test("replacing trigger routes reads the dropped ones, not every route of the te
   const read = results.reduce((rows, { meta }) => rows + meta.rows_read, 0);
   assert.equal(left, 97);
   assert.ok(read > 0 && read <= 40, `dropping three routes read ${read} rows`);
-});
-
-test("a trigger that starts sessions cannot take a name the old table holds for a wake that is gone, and a new wake can", async () => {
-  const create = async (trigger: object): Promise<{ kind: string; trigger?: { triggerId: string } }> => {
-    const caller = { kind: "Person", principalId: "principal" };
-    const answer = await call("createTrigger", { trigger, principalId: "principal", caller, now: Date.now() });
-    return answer.created as { kind: string; trigger?: { triggerId: string } };
-  };
-  const starting = (name: string): object => ({ ...wakeOf(name), sessionId: undefined });
-  await storeOldSession("running-3");
-  const wake = { ...wakeOf("held"), sessionId: "running-3" };
-  const triggerId = (await create(wake)).trigger?.triggerId;
-  await store(`
-    INSERT INTO triggers (trigger_id, name, source, persona_id, model, prompt, principal_id, created_at, updated_at)
-    VALUES ('${triggerId}', 'held', 'GitHub', 'persona', 'model', 'prompt', 'principal', 1, 1)`);
-  await store(`INSERT INTO trigger_session_targets (trigger_id, session_id) VALUES ('${triggerId}', 'running-3')`);
-  await call("deleteTrigger", { triggerId, now: Date.now() });
-
-  assert.equal((await create(starting("held"))).kind, "NameTaken");
-  const other = await create(starting("other"));
-  const rename = { triggerId: other.trigger?.triggerId, patch: { name: "held" }, principalId: "principal" };
-  assert.deepEqual((await call("updateTrigger", { ...rename, now: Date.now() })).updated, { kind: "NameTaken" });
-  const { sessionId: _sessionId, personaId: _personaId, ...fields } = wakeOf("held");
-  const write = { kind: "CreateTrigger", trigger: { ...fields, personaName: "persona" }, principalId: "principal" };
-  assert.deepEqual((await call("applyConfig", { writes: [write], now: Date.now() })).applied, {
-    kind: "Conflict",
-    constraint: "triggers.name",
-  });
-  assert.equal((await create(wake)).kind, "Created");
 });
 
 test("an archived session whose turn still waits does not keep its persona", async () => {
