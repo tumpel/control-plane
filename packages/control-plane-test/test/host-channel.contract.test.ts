@@ -40,12 +40,12 @@ test("a host read names why the host is not healthy until a heartbeat leaves the
   const held = { sessionIds: [], turnIds: [] };
   const healthDetail = "cannot open /dev/kvm; run tumpel-supervisor install on the host";
 
-  await channel.beat(held, undefined, { health: "Deteriorated", healthDetail });
+  await channel.beat(held, undefined, undefined, { health: "Deteriorated", healthDetail });
   const refused = must(await run.api.GET("/v1/hosts/{hostId}", path), "GET /v1/hosts/{hostId}");
   assert.equal(refused.reportedHealth, "Deteriorated");
   assert.equal(refused.reportedHealthDetail, healthDetail);
 
-  await channel.beat(held, undefined, { health: "Deteriorated" });
+  await channel.beat(held, undefined, undefined, { health: "Deteriorated" });
   const unexplained = must(await run.api.GET("/v1/hosts/{hostId}", path), "GET /v1/hosts/{hostId}");
   assert.equal(unexplained.reportedHealth, "Deteriorated");
   assert.equal(unexplained.reportedHealthDetail, undefined);

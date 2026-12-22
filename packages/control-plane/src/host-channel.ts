@@ -43,7 +43,7 @@ import { presenceGraceMs, settingsOf } from "./settings.ts";
 import { isSupervisorUpdate } from "./supervisor-updates";
 import { tenantApi } from "./tenant-api.ts";
 import type { HostReply } from "./tenant-sessions";
-import { stampTurnPoints } from "./turn-metrics.ts";
+import { costTurnIds, stampTurnPoints } from "./turn-metrics.ts";
 
 const CLOSE_REASON_LIMIT = 120;
 
@@ -141,6 +141,7 @@ const reachedWakeDisk = (wakeDiskAvailableMib: number | undefined, diskFree: Hos
 export class HostChannel extends DurableObject<Env> {
   private tenantId: string | undefined;
   private inbound: Promise<void> = Promise.resolve();
+  private recording: Promise<void> = Promise.resolve();
   private readonly db: DurableDb<typeof hostSchema>;
   private readonly ledger: HostLedger;
 
@@ -471,7 +472,9 @@ export class HostChannel extends DurableObject<Env> {
     if (attachment.connection.phase !== "Open") return;
     await this.heard(socket, now);
     const tenantId = await this.tenantOf(hostId);
-    await this.telemetry(tenantId, hostId, beat.telemetry);
+    const recorded = this.recording.then(() => this.telemetry(tenantId, hostId, beat.telemetry));
+    this.recording = recorded.catch(() => undefined);
+    this.ctx.waitUntil(recorded);
     const heldTurnIds = [...beat.heldTurnIds];
     const ledger = control.unackedLedger(attachment.connection, context);
     for (const { message } of ledger.unacked) {
@@ -633,7 +636,11 @@ export class HostChannel extends DurableObject<Env> {
       ...point,
       dimensions: { ...point.dimensions, hostId },
     });
-    const batch = { instruments, samples: samples.map(signed), turns: stampTurnPoints(turns, hostId) };
+    const batch = {
+      instruments,
+      samples: samples.map(signed),
+      turns: stampTurnPoints(turns, hostId, await this.handedVariables(tenantId, hostId, turns)),
+    };
     const reserved = builtInRefusal(batch);
     if (reserved !== null) {
       console.error(`TelemetryRejected: host ${hostId} sent a telemetry batch the control plane refused: ${reserved}`);
@@ -665,6 +672,17 @@ export class HostChannel extends DurableObject<Env> {
         );
       }
     }
+  }
+
+  private async handedVariables(
+    tenantId: string,
+    hostId: string,
+    turns: MetricBatch["turns"],
+  ): Promise<Map<string, string[]>> {
+    const turnIds = costTurnIds(turns);
+    if (turnIds.length === 0) return new Map();
+    const { handed } = await tenantApi(this.env.TENANT, tenantId).call("listHandedVariables", { hostId, turnIds });
+    return new Map(handed.map(({ turnId, variableNames }) => [turnId, variableNames]));
   }
 
   private async knownKinds(metrics: string[]): Promise<Map<string, string>> {

@@ -28,7 +28,7 @@ export type Channel = {
   closed: Promise<{ code: number; reason: string }>;
   next<T extends ControlMessage["type"]>(type: T): Promise<Extract<ControlMessage, { type: T }>>;
   send(message: HostMessage): Promise<void>;
-  beat(held: Held, memoryAvailableMib?: number, health?: Health): Promise<void>;
+  beat(held: Held, memoryAvailableMib?: number, telemetry?: Schemas["MetricBatch"], health?: Health): Promise<void>;
   received(): number;
   close(): void;
 };
@@ -117,6 +117,7 @@ export const dial = ({ origin, hostId, key, guestProtocol, received = 0 }: Diall
     beat: (
       { sessionIds, turnIds, claudeSetupIds = [] },
       memoryAvailableMib = USAGE.memoryAvailableMib,
+      telemetry = { instruments: [], samples: [], turns: [] },
       health = {},
     ) => {
       const answered = Promise.withResolvers<void>();
@@ -129,7 +130,7 @@ export const dial = ({ origin, hostId, key, guestProtocol, received = 0 }: Diall
         heldTurnIds: turnIds,
         heldClaudeSetupIds: claudeSetupIds,
         ack: cursor,
-        telemetry: { instruments: [], samples: [], turns: [] },
+        telemetry,
         ...health,
         ...DISK,
       });
