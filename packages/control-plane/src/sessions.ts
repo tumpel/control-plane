@@ -60,14 +60,14 @@ import {
   placementRefusals,
   pressureOn,
   reservationLimit,
+  slotsHeldDetail,
   type Unplaceable,
 } from "./placement.ts";
 import { imageNotReleased, releaseUnreadable } from "./releases.ts";
 import { type PersonaSecretRead, type SecretSetUnionRefused, unreadableSecretSet } from "./secret-members.ts";
 import { settingsOf } from "./settings.ts";
-import { type TenantResult, tenantApi } from "./tenant-api.ts";
+import { type TenantInput, type TenantResult, tenantApi } from "./tenant-api.ts";
 import {
-  type NewSession,
   SESSION_TAG_LIMIT,
   type Session,
   type SessionFilter,
@@ -226,6 +226,7 @@ export const why = (refused: Unplaceable): string => {
   if (refused.reason === "UnderPressure") {
     return `${named} reports ${pressureOn(refused.usage)}, so it takes no new box until a report shows it above the floor`;
   }
+  if (refused.reason === "Full") return `${named} ${slotsHeldDetail(refused.usage)}`;
   if (refused.reason === "NoDisk") {
     return `${named} ${diskShortDetail(refused.usage, refused.host.diskOversubscriptionPercent, refused.boxDiskMib)}`;
   }
@@ -235,7 +236,9 @@ export const why = (refused: Unplaceable): string => {
 const capitalized = (text: string): string => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
 
 const roomless = (hosts: readonly Unplaceable[]): boolean =>
-  hosts.some(({ reason }) => reason === "MemoryFull" || reason === "UnderPressure" || reason === "Paused");
+  hosts.some(
+    ({ reason }) => reason === "Full" || reason === "MemoryFull" || reason === "UnderPressure" || reason === "Paused",
+  );
 
 const resumable = (hosts: readonly Unplaceable[], fix: string): string =>
   hosts.some(({ reason }) => reason === "Paused")
@@ -246,7 +249,7 @@ const roomFix = (hosts: readonly Unplaceable[], box: "Session" | "Setup", retry:
   const full = fullUsages(hosts);
   return full.length > 0
     ? capitalized(memoryAction(full, box, retry))
-    : `Wait for the host's running boxes to free memory or disk, or enrol another host, then ${retry}`;
+    : `Wait for the host's running boxes to free a slot, memory or disk, or enrol another host, then ${retry}`;
 };
 
 export const placeableFix = (hosts: Unplaceable[], box: "Session" | "Setup", retry: string): string =>
@@ -486,7 +489,7 @@ const prepareStart = async (
   start: SessionStart,
   endpoint: string,
   checked: HarnessCatalogEntry,
-): Promise<NewSession> => ({
+): Promise<TenantInput<"startSession">["input"]> => ({
   principalId: caller.principalId,
   startedBy: caller.origin,
   hosts: await listHostRecords(env, caller.tenantId),
