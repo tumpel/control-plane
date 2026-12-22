@@ -45,5 +45,6 @@ export const listenBlockStore = async (buckets: Promise<Record<string, Bucket>>)
     buckets.then((ready) => answer(ready, incoming, outgoing));
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  server.unref();
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 };
