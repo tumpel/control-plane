@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { type Compactor, type CompactPart, compactorOf, compactText, harnessResultOf } from "./compact.ts";
 
-const compactorFor = (harness: "Codex" | "OpenCode" | "PiDev"): Compactor => {
+const compactorFor = (harness: "ClaudeCode" | "Codex" | "OpenCode" | "PiDev"): Compactor => {
   const compactor = compactorOf(harness);
   assert.ok(compactor);
   return compactor;
@@ -238,6 +238,46 @@ test("a Codex turn keeps each tool call once when it starts, the agent's text, t
   ]);
 });
 
+test("a Claude Code result reports what its models used since the previous result, and no cost once one is unpriced", () => {
+  const priced = {
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    total_cost_usd: 1.18320415,
+    model_usage_since_last_result: {
+      "claude-sonnet-5-6": {
+        inputTokens: 8,
+        outputTokens: 723,
+        cacheReadInputTokens: 382112,
+        costUSD: 0.061937200000000005,
+      },
+      "claude-haiku-5-5": {
+        inputTokens: 2,
+        outputTokens: 3,
+        cacheReadInputTokens: 19916,
+        costUSD: 0.00023326,
+      },
+    },
+  };
+  const unpriced = {
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    model_usage_since_last_result: {
+      "claude-haiku-5-5": { inputTokens: 2, outputTokens: 3, cacheReadInputTokens: 19916, costUSD: 0.00023326 },
+      "qwen/qwen3-coder": { inputTokens: 5, outputTokens: 7, cacheReadInputTokens: 0 },
+    },
+  };
+  assert.deepEqual([priced, unpriced].flatMap(compactorFor("ClaudeCode")), [
+    {
+      kind: "Report",
+      text: "[result] 10 in, 402028 cache read, 726 out, $0.062170",
+      usage: { costMicroUsd: 62170 },
+    },
+    { kind: "Report", text: "[result] 7 in, 19916 cache read, 10 out", usage: {} },
+  ]);
+});
+
 test("a compact line splits into what the assistant wrote, each tool call and each report, in order", () => {
   const text = (value: string): CompactPart => ({ kind: "Text", text: value });
   const call = (tool: string, argument: string): CompactPart => ({ kind: "ToolCall", tool, argument });
@@ -246,12 +286,16 @@ test("a compact line splits into what the assistant wrote, each tool call and ea
     call("read", "package.json"),
     call("bash", "ls && git status -s"),
     text("Done. Draft PR opened: https://github.com/mvhenten/recall/pull/169"),
-    report("[result] 1609 in, 5440 cache read, 314 out, $0.001016"),
+    {
+      kind: "Report",
+      text: "[result] 1609 in, 5440 cache read, 314 out, $0.001016",
+      usage: { costMicroUsd: 1016 },
+    },
   ]);
   assert.deepEqual(OPENCODE_TURN.flatMap(compactorFor("OpenCode")), [
     text("Reading the package file."),
     call("bash", "npm test"),
-    report("[step] 1521 in, 2048 cache read, 120 out, $0.000420"),
+    { kind: "Report", text: "[step] 1521 in, 2048 cache read, 120 out, $0.000420", usage: { costMicroUsd: 420 } },
     report("[error] qwen/qwen3-coderx is not a valid model ID"),
     report("[error] UnknownError"),
   ]);
@@ -260,7 +304,7 @@ test("a compact line splits into what the assistant wrote, each tool call and ea
     call("tumpel.whoami", ""),
     call("file_change", "update package.json, add npm-scripts/doctor.mjs"),
     text("Added the doctor script."),
-    report("[result] 10 in, 4 cache read, 3 out"),
+    { kind: "Report", text: "[result] 10 in, 4 cache read, 3 out", usage: {} },
     report("[error] unexpected status 401 Unauthorized"),
     report("[error] stream disconnected before completion"),
   ]);

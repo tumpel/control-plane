@@ -15,6 +15,7 @@ type HostStub = {
 type LocalEnv = {
   DB: { prepare(query: string): { run(): Promise<unknown> } };
   HOST: { getByName(name: string): HostStub };
+  TENANT_METRICS: { getByName(name: string): { recorded(count: number): Promise<unknown[]> } };
 };
 
 const GRACE_MS = 90_000;
@@ -206,6 +207,57 @@ test("a turn whose harness printed its result before a restart completes after i
     assert.equal((await next("SnapshotRequest")).turnId, turnId);
   }
   close();
+});
+
+test("a turn cost takes its basis from the credential its own host was handed, and the next heartbeat's points wait for it", {
+  timeout: 10_000,
+}, async (t) => {
+  await enrol("first");
+  await store(session("moved", "second", "Idle"));
+  const handovers = [
+    { hostId: "first", variableNames: ["CLAUDE_CODE_OAUTH_TOKEN"] },
+    { hostId: "second", variableNames: ["ANTHROPIC_API_KEY"] },
+  ].map((handover, at) => ({
+    ...handover,
+    credentialHandoverId: `handover-${at}`,
+    createdAt: at,
+    repositoryCredentialSource: "None",
+  }));
+  await store(
+    `INSERT INTO turn_records (turn_id, session_id, is_open, state, phase, phase_at, host_id, box_id, created_at, updated_at, prompt, details)
+     VALUES ('moved', 'moved', 0, 'Completed', 'Ended', 1, 'second', 'box', 1, 1, 'prompt',
+       '${JSON.stringify({ ...JSON.parse(TURN_DETAILS), handovers })}')`,
+  );
+  const { beat, close } = await dial("first");
+  t.after(close);
+  const at = "2026-12-22T12:00:00+01:00";
+  const costs = {
+    instruments: [{ metric: "turn.cost", unit: "USD", kind: "Turn" as const, description: "What a turn cost." }],
+    samples: [],
+    turns: [
+      {
+        metric: "turn.cost",
+        at,
+        value: 61937,
+        turnId: "moved",
+        sessionId: "moved",
+        dimensions: { harness: "ClaudeCode" },
+      },
+    ],
+  };
+  const load = {
+    instruments: [{ metric: "host.load", unit: "1", kind: "Sample" as const, description: "The host's load." }],
+    samples: [{ metric: "host.load", at, value: 1, dimensions: {} }],
+    turns: [],
+  };
+  await Promise.all([beat(IDLE, undefined, costs), beat(IDLE, undefined, load)]);
+  assert.deepEqual(await env.TENANT_METRICS.getByName("tenant").recorded(2), [
+    {
+      ...costs,
+      turns: [{ ...costs.turns[0], dimensions: { harness: "ClaudeCode", hostId: "first", costBasis: "NotBilled" } }],
+    },
+    { ...load, samples: [{ ...load.samples[0], dimensions: { hostId: "first" } }] },
+  ]);
 });
 
 test("a heartbeat moves the alarm once in 100 seconds, and a host that never returns after a restart is gone one grace after its last heartbeat", async () => {

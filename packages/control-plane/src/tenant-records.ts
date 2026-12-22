@@ -762,6 +762,24 @@ export class TenantRecords {
     return turnIds.map((turnId) => this.presentTurn(turnId));
   }
 
+  handedVariables(hostId: string, turnIds: readonly string[]) {
+    const handover = sql`json_each(${turnRecords.details}, '$.handovers')`;
+    return this.db()
+      .select({
+        turnId: turnRecords.turnId,
+        latest: sql`max(json_each.key)`,
+        variableNames: sql<string>`json_extract(json_each.value, '$.variableNames')`.mapWith((names): string[] =>
+          HandoverSchema.shape.variableNames.parse(JSON.parse(names)),
+        ),
+      })
+      .from(turnRecords)
+      .innerJoin(handover, sql`json_extract(json_each.value, '$.hostId') = ${hostId}`)
+      .where(inJsonList(turnRecords.turnId, turnIds))
+      .groupBy(turnRecords.turnId)
+      .all()
+      .map(({ turnId, variableNames }) => ({ turnId, variableNames }));
+  }
+
   openTurns(session: SessionRecord): TurnRecord[] {
     return this.turns(session.details.openTurnIds);
   }
