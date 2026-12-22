@@ -98,7 +98,9 @@ export type StoredControlMessage =
   | StoredOffer
   | StoredClaudeSetupOffer
   | StoredClaudeSetupCode;
-export type PreparedOffer = ({ kind: "Ready" } & OfferParts) | { kind: "Withdrawn" };
+export type PreparedOffer =
+  | ({ kind: "Ready" } & OfferParts & Pick<TurnOffer, "harnessVersion">)
+  | { kind: "Withdrawn" };
 export type PreparedClaudeSetup =
   | { kind: "Ready"; message: ClaudeSetupBoxOffer | ClaudeSetupBoxCode }
   | { kind: "Withdrawn"; message: Extract<ControlMessage, { type: "ClaudeSetupBoxDiscard" }> };

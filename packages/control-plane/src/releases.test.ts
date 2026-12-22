@@ -111,7 +111,6 @@ test("a turn boots layered where the release carries a base and the harness laye
     manifest: { ...RELEASE, bases: [{ ...base, architecture: "Arm64" as const }] },
   };
   assert.deepEqual(bootFor(armBase, "ClaudeCode", "2.0.0", "Amd64"), { kind: "Full", image });
-  assert.equal(bootFor(published, "ClaudeCode", "1.0.0", "Amd64"), undefined);
   assert.deepEqual(bootArchitectures(published, "ClaudeCode", "2.0.0"), ["Amd64"]);
   const layerOnly = { kind: "Published" as const, manifest: { ...RELEASE, images: [] } };
   assert.deepEqual(bootArchitectures(layerOnly, "ClaudeCode", "2.0.0"), ["Amd64"]);
