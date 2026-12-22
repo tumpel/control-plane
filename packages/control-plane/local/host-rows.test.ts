@@ -30,7 +30,12 @@ const harness = createTestHarness({
         triggers: { crons: [] },
       },
       vars: { DASHBOARD_ORIGIN: "http://dashboard.localhost" },
-      secrets: { SECRETS_KEK: randomBytes(32).toString("base64") },
+      secrets: {
+        R2_ACCOUNT_ID: "account",
+        R2_ACCESS_KEY_ID: "key",
+        R2_SECRET_ACCESS_KEY: "secret",
+        SECRETS_KEK: randomBytes(32).toString("base64"),
+      },
     },
   ],
 });
@@ -158,7 +163,7 @@ test("two heartbeats after a wake requeue an offer the host never took", async (
   );
   await store(
     `UPDATE session_records SET last_turn_id = 'lost', last_turn_state = 'Open',
-       details = json_set(details, '$.turnIds', json_array('lost'), '$.openTurnIds', json_array('lost'))
+       details = json_set(details, '$.newestTurnId', 'lost', '$.openTurnIds', json_array('lost'))
      WHERE session_id = 'lost'`,
   );
   const offer = (): Promise<Record<string, unknown>> =>
@@ -174,6 +179,33 @@ test("two heartbeats after a wake requeue an offer the host never took", async (
     "SELECT json_extract(details, '$.failure.offered') AS offered FROM turn_records WHERE turn_id = 'lost'";
   assert.equal((await rowsIn("TENANT", "tenant", requeued)).offered, 0);
   channel.close();
+});
+
+test("a turn whose harness printed its result before a restart completes after it, also when the copy carried the result", async () => {
+  await enrol("results");
+  const printed = JSON.stringify({ ...JSON.parse(TURN_DETAILS), result: "Success" });
+  for (const [turnId, details] of Object.entries({ copied: printed, sent: TURN_DETAILS })) {
+    await store(session(turnId, "results", "Running"));
+    await store(
+      `INSERT INTO turn_records (turn_id, session_id, is_open, state, phase, phase_at, host_id, box_id, created_at, updated_at, prompt, details)
+       VALUES ('${turnId}', '${turnId}', 1, 'Running', 'Working', 1, 'results', 'box', 1, 1, 'prompt', '${details}')`,
+    );
+    await store(
+      `UPDATE session_records SET last_turn_id = '${turnId}', last_turn_state = 'Open',
+         details = json_set(details, '$.newestTurnId', '${turnId}', '$.openTurnIds', json_array('${turnId}'))
+       WHERE session_id = '${turnId}'`,
+    );
+  }
+  const { send, next, close } = await dial("results");
+  const lines = [JSON.stringify({ type: "result", subtype: "success", is_error: false })];
+  await send({ type: "TurnLines", turnId: "sent", firstLineSeq: 1, lines });
+  await worker.evictDurableObject("TENANT", { name: "tenant" });
+
+  for (const [turnId, lastLineSeq] of Object.entries({ copied: 0, sent: 1 })) {
+    await send({ type: "TurnComplete", turnId, lastLineSeq, completedAt: new Date().toISOString() });
+    assert.equal((await next("SnapshotRequest")).turnId, turnId);
+  }
+  close();
 });
 
 test("a heartbeat moves the alarm once in 100 seconds, and a host that never returns after a restart is gone one grace after its last heartbeat", async () => {

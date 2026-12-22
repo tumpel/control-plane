@@ -229,6 +229,7 @@ import {
   personaTimeouts,
   type ResolvedLifecycle,
   resolveLifecycle,
+  stepDue,
   tenantTimeouts,
 } from "./session-lifecycle.ts";
 import { drawSessionName } from "./session-names.ts";
@@ -273,10 +274,11 @@ import {
 import {
   chunkKey,
   chunksAfter,
-  decodeLines,
   deleteTranscript,
   encodeChunk,
   firstChunkAfter,
+  type ResultChunk,
+  resultMetadata,
   type TranscriptCursor,
   type TranscriptLine,
   transcriptBatchFrame,
@@ -570,16 +572,20 @@ export type HostReport = {
 
 type TurnSpan = { first: number; last: number };
 
-type RunningTail = { span: TurnSpan | null; last: number };
+type RunningTail = { span: TurnSpan | null; last: number; result: HarnessResult | null };
 
 type EndedTranscript = { lineCount: number; lastLineSeq: number };
 
-const withChunk = (tail: RunningTail, first: number, last: number): RunningTail => ({
+const withChunk = (
+  tail: RunningTail,
+  { firstLineSeq: first, lastLineSeq: last, result }: Pick<ResultChunk, "firstLineSeq" | "lastLineSeq" | "result">,
+): RunningTail => ({
   span:
     tail.span === null
       ? { first, last }
       : { first: Math.min(tail.span.first, first), last: Math.max(tail.span.last, last) },
   last: Math.max(tail.last, last),
+  result: result ?? tail.result,
 });
 
 const sumOf = <Each>(each: readonly Each[], amount: (one: Each) => number): number =>
@@ -972,8 +978,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected eventsAppended = false;
   private lifecycleAlarmDirty = false;
   private readonly runningTails = new Map<string, Promise<RunningTail>>();
-  private readonly collected = new Set<string>();
-  private readonly harnessResults = new Map<string, HarnessResult>();
   private readonly dispatchingOffers = new Set<string>();
   private readonly offeringTurns = new Set<string>();
   protected readonly records = new TenantRecords(() => this.ctx.storage);
@@ -1071,12 +1075,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
       transcriptPrefix(tenantId, turn.session_id),
       session.last_line_seq,
     );
-    let tail: RunningTail = { span: null, last: session.last_line_seq };
+    let tail: RunningTail = { span: null, last: session.last_line_seq, result: turn.details.result ?? null };
     for (const chunk of chunks) {
       tail =
         chunk.turnId === turn.turn_id
-          ? withChunk(tail, chunk.firstLineSeq, chunk.lastLineSeq)
-          : { span: tail.span, last: Math.max(tail.last, chunk.lastLineSeq) };
+          ? withChunk(tail, chunk)
+          : { ...tail, last: Math.max(tail.last, chunk.lastLineSeq) };
     }
     return tail;
   }
@@ -1265,26 +1269,25 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private restartStep(sessionId: string, now: number): void {
-    const { state, details } = this.records.presentSession(sessionId);
+    const session = this.records.presentSession(sessionId);
+    const { state, personaId, details } = session;
+    const next = NEXT_STEP[state];
+    const due =
+      next === undefined || this.inFlightOf(session).length > 0
+        ? undefined
+        : { step: next.step, dueAt: now + this.resolvedLifecycle(personaId)[next.timeout] * 1000 };
     this.records.updateSession(sessionId, {
-      enteredAt: now,
-      details: {
-        staysAfterFailure: false,
-        suspendingBoxId: state === "Stopping" ? details.suspendingBoxId : undefined,
-      },
+      details: { due, suspendingBoxId: state === "Stopping" ? details.suspendingBoxId : undefined },
     });
-    this.lifecycleAlarmDirty ||= NEXT_STEP[state] !== undefined;
+    this.lifecycleAlarmDirty ||= due !== undefined;
   }
 
-  private dueStep(
-    session: SessionRecord,
-    awaiting: ReadonlySet<string>,
-  ): { step: LifecycleStep; dueAt: number } | null {
-    const next = NEXT_STEP[session.state];
-    if (next === undefined || session.details.staysAfterFailure || this.inFlightOf(session).length > 0) return null;
-    if (next.step === "Archive" && awaiting.has(session.sessionId)) return null;
-    const seconds = this.resolvedLifecycle(session.personaId)[next.timeout];
-    return { step: next.step, dueAt: session.enteredAt + seconds * 1000 };
+  private dueStep(session: SessionRecord, awaiting: ReadonlySet<string>): NonNullable<SessionDetails["due"]> | null {
+    const { state, sessionId, details } = session;
+    const { due } = details;
+    if (due === undefined) return null;
+    const turnInFlight = this.inFlightOf(session).length > 0;
+    return stepDue(due.step, { state, turnInFlight, awaitsTurn: awaiting.has(sessionId) }) ? due : null;
   }
 
   protected abstract awaitingSessions(): Set<string>;
@@ -2469,7 +2472,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected resendCaller(turn: TurnRecord): TenantInput<"sendTurn">["caller"] {
     if (turn.details.caller !== undefined) return turn.details.caller;
     const { principalId, details } = this.records.presentSession(turn.sessionId);
-    if (details.origin !== undefined && details.turnIds[0] === turn.turnId) return { kind: "Turn", ...details.origin };
+    if (details.origin !== undefined && turn.details.previousTurnId === undefined)
+      return { kind: "Turn", ...details.origin };
     return { kind: "Person", principalId };
   }
 
@@ -4699,8 +4703,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       }
       const archived = this.records.presentSession(sessionId);
       const { snapshotFailures } = archived.details;
-      const snapshots = archived.details.snapshots.filter(({ snapshotId }) => !this.collected.delete(snapshotId));
-      const keys = [...this.openRequests(archived), ...snapshotFailures, ...snapshots]
+      const keys = [...this.openRequests(archived), ...snapshotFailures, ...archived.details.snapshots]
         .map(({ storageKey }) => storageKey)
         .filter((storageKey) => storageKey !== "");
       const named = this.oldTableNames(keys);
@@ -4804,20 +4807,28 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return { kind: "Deleted", triggerIds: deleted.map(({ triggerId }) => triggerId) };
   }
 
-  private async collectSnapshots(tenantId: string, stored: SnapshotRequest, now: number): Promise<void> {
+  private async deleteReplaced(sessionId: string): Promise<{ snapshotId: string; storageKey: string }[]> {
+    const { snapshots } = this.records.presentSession(sessionId).details;
+    const replaced = snapshots.filter((snapshot) => snapshot.replaced === true);
+    const kept = this.oldTableNames(replaced.map(({ storageKey }) => storageKey));
+    const keys = await this.objectKeys(replaced.filter(({ storageKey }) => !kept.has(storageKey)));
+    if (keys.length > 0) await this.deleteObjects(keys);
+    return replaced;
+  }
+
+  private async collectSnapshots(
+    tenantId: string,
+    stored: { sessionId: string; snapshotSeq: number },
+    now: number,
+  ): Promise<void> {
     const session = this.records.session(stored.sessionId);
     if (session === null || this.openRequests(session).length > 0) return;
-    const { snapshots, snapshotFailures } = session.details;
-    const older = snapshots.filter(({ replaced }) => replaced === true);
-    const failed = snapshotFailures.filter(
+    const failed = session.details.snapshotFailures.filter(
       ({ snapshotSeq, storageKey }) => snapshotSeq < stored.snapshotSeq && storageKey !== "",
     );
-    const kept = this.oldTableNames(older.map(({ storageKey }) => storageKey));
-    const removed = older.filter(({ storageKey }) => !kept.has(storageKey));
-    const keys = [...(await this.objectKeys(removed)), ...(await this.objectKeys(failed))];
-    if (keys.length > 0) await this.deleteObjects(keys);
-    for (const { snapshotId } of older) this.collected.add(snapshotId);
-    const keysRemoved = removed.map(({ storageKey }) => storageKey);
+    const failedKeys = await this.objectKeys(failed);
+    if (failedKeys.length > 0) await this.deleteObjects(failedKeys);
+    const keysRemoved = (await this.deleteReplaced(stored.sessionId)).map(({ storageKey }) => storageKey);
     if (this.records.transaction(() => this.queueLegacyPacks(tenantId, keysRemoved, now)))
       await this.flushSnapshotDeletions(tenantId, now);
   }
@@ -5090,7 +5101,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     this.records.transaction(() => {
       const retained = this.records.presentSession(sessionId).details.suspendedBox !== undefined;
       this.setSessionState(sessionId, retained ? "Suspended" : "Idle", Date.now());
-      this.records.updateSession(sessionId, { details: { staysAfterFailure: true } });
+      this.records.updateSession(sessionId, { details: { due: undefined } });
     });
     await this.evictionSettled(tenantId, sessionId);
   }
@@ -5378,7 +5389,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private turnRows(sessionId: string): TurnRow[] {
-    return this.records.turns(this.records.presentSession(sessionId).details.turnIds).map((turn) => this.turnOf(turn));
+    return [...this.records.newestFirst(this.records.presentSession(sessionId))]
+      .toReversed()
+      .map((turn) => this.turnOf(turn));
   }
 
   protected async readTurn(tenantId: string, turnId: string): Promise<Turn | null> {
@@ -5487,8 +5500,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }: TenantInput<"listCredentialHandovers">): TenantResult<"listCredentialHandovers"> {
     const session = this.records.session(sessionId);
     if (session === null) return { handovers: null, nextCursor: null };
-    const listed = this.records
-      .turns(turnId === undefined ? session.details.turnIds : session.details.turnIds.filter((id) => id === turnId))
+    const listed = [...this.records.newestFirst(session)]
+      .filter((turn) => turnId === undefined || turn.turnId === turnId)
+      .toReversed()
       .flatMap((turn) => turn.details.handovers.map((handover) => ({ turn, handover })))
       .filter(({ handover }) => textMatches(search, JSON.stringify(handover.variableNames)));
     const field = orderedBy(order, CREATED_ORDER);
@@ -6237,7 +6251,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         iso(now),
       );
     }
-    const incomplete = await this.incompleteResult(tenantId, session, turn.turn_id);
+    const incomplete = await this.incompleteResult(tenantId, session, turn);
     if (incomplete !== null) {
       return this.failTurn(tenantId, turn.turn_id, "HarnessExitedWithoutResult", incomplete, iso(now));
     }
@@ -6296,34 +6310,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     );
   }
 
-  private async incompleteResult(tenantId: string, session: SessionRow, turnId: string): Promise<string | null> {
+  private async incompleteResult(tenantId: string, session: SessionRow, turn: TurnRow): Promise<string | null> {
     if (this.setupBuild(session.session_id) !== null) return null;
-    const readResult = harnessResultOf(HarnessSchema.parse(session.harness));
-    if (readResult === null) return null;
-    const result = this.harnessResults.get(turnId) ?? (await this.storedResult(tenantId, session, turnId, readResult));
+    if (harnessResultOf(HarnessSchema.parse(session.harness)) === null) return null;
+    const { result } = await this.runningTail(tenantId, turn);
     if (result === "StoppedAtToolCall")
       return "the harness stopped with a tool call open. Send the turn again to continue it.";
     if (result === "Success") return null;
     return "the harness exited without printing a successful result, so the turn stopped before it finished; the session's next snapshot keeps the work done so far, so send the turn again to continue it";
-  }
-
-  private async storedResult(
-    tenantId: string,
-    session: SessionRow,
-    turnId: string,
-    readResult: ReadHarnessResult,
-  ): Promise<HarnessResult | null> {
-    const prefix = transcriptPrefix(tenantId, session.session_id);
-    const chunks = await chunksAfter(this.env.STORE, prefix, session.last_line_seq);
-    for (const { storageKey, turnId: printedBy } of chunks.toReversed()) {
-      if (printedBy !== turnId) continue;
-      const chunk = await this.env.STORE.get(storageKey);
-      if (chunk === null) throw new Error(`transcript object ${storageKey} vanished while turn ${turnId} ended`);
-      const texts = decodeLines(await chunk.text()).map(({ text }) => text);
-      const result = lastResult(readResult, texts);
-      if (result !== null) return result;
-    }
-    return null;
   }
 
   private async endTurn(
@@ -6362,7 +6356,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const { next, resendScheduled, request } = advanced;
     if (resendScheduled) await this.armAlarm();
     this.runningTails.delete(turn.turn_id);
-    this.harnessResults.delete(turn.turn_id);
     if (request !== null) return this.sendSnapshotRequest(turn.host_id, request);
     if (next !== null) await this.startWaiting(tenantId, turn.session_id, next);
   }
@@ -6398,14 +6391,15 @@ export abstract class TenantSessions extends DurableObject<Env> {
       }),
     );
     const storageKey = chunkKey(tenantId, session.session_id, turn.turn_id, last + 1, lastLineSeq);
-    await this.env.STORE.put(storageKey, encodeChunk(lines).body);
     const harness = HarnessSchema.parse(session.harness);
     const readResult = harnessResultOf(harness);
     const result = readResult === null ? null : lastResult(readResult, fresh);
-    if (result !== null) this.harnessResults.set(turn.turn_id, result);
+    await this.env.STORE.put(storageKey, encodeChunk(lines).body, { customMetadata: resultMetadata(result) });
     this.rememberTail(
       turn.turn_id,
-      this.runningTail(tenantId, turn).then((tail) => withChunk(tail, last + 1, lastLineSeq)),
+      this.runningTail(tenantId, turn).then((tail) =>
+        withChunk(tail, { firstLineSeq: last + 1, lastLineSeq, result: result ?? undefined }),
+      ),
     );
 
     const sockets = this.ctx.getWebSockets();
@@ -6612,10 +6606,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
       );
     }
     const turn = this.turnRow(request.turnId);
-    const ended = turn === null ? null : await this.endedTranscript(tenantId, turn);
+    const [ended, deleted] = await Promise.all([
+      turn === null ? null : this.endedTranscript(tenantId, turn),
+      this.deleteReplaced(request.sessionId),
+    ]);
+    const deletedIds = new Set(deleted.map(({ snapshotId }) => snapshotId));
     return this.ctx.blockConcurrencyWhile(async () => {
       if (!this.requestPending(request)) return { kind: "Answered" };
-      return { kind: "Stored", ...this.storeSnapshot(request, message.sizeBytes, message.digest, ended) };
+      return { kind: "Stored", ...this.storeSnapshot(request, message.sizeBytes, message.digest, ended, deletedIds) };
     });
   }
 
@@ -6650,11 +6648,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
       await this.host(hostId).send({ type: "SnapshotNotStored", snapshotId: message.snapshotId, reason });
       return null;
     };
-    const answered = (): Promise<null> | null => {
+    const answered = async (): Promise<null> => {
       const stored = this.records
         .openSessions()
-        .some(({ details }) => details.snapshots.some(({ snapshotId }) => snapshotId === message.snapshotId));
-      return stored ? null : notStored("RequestNotPending");
+        .flatMap(({ sessionId, details }) => details.snapshots.map((snapshot) => ({ ...snapshot, sessionId })))
+        .find(({ snapshotId }) => snapshotId === message.snapshotId);
+      if (stored === undefined) return notStored("RequestNotPending");
+      await this.collectSnapshots(tenantId, stored, Date.now());
+      return null;
     };
     const request = this.records
       .openSessions()
@@ -6712,6 +6713,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     sizeBytes: number,
     digest: string,
     ended: EndedTranscript | null,
+    deletedIds: ReadonlySet<string>,
   ): { now: number; completes: boolean; next: string | null; layered: boolean } {
     const { sessionId, turnId, createdAt: _askedAt, ...snapshot } = request;
     const now = Date.now();
@@ -6722,7 +6724,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const session = this.records.presentSession(sessionId);
       const replaces = this.openRequests(session).length === 0;
       const snapshots = session.details.snapshots
-        .filter(({ snapshotId }) => !this.collected.delete(snapshotId))
+        .filter(({ snapshotId }) => !deletedIds.has(snapshotId))
         .map((held) => (replaces && held.snapshotSeq < snapshot.snapshotSeq ? { ...held, replaced: true } : held));
       const stored = { ...snapshot, turnId, sizeBytes, createdAt: now, updatedAt: now };
       this.records.updateSession(sessionId, { details: { snapshots: [...snapshots, stored] } });
@@ -6740,10 +6742,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.releaseConnectors();
       return this.takeNextWaiting(request.sessionId, now);
     });
-    if (completes) {
-      this.runningTails.delete(turnId);
-      this.harnessResults.delete(turnId);
-    }
+    if (completes) this.runningTails.delete(turnId);
     this.touchDrain(request.sessionId);
     return { now, completes, next, layered };
   }

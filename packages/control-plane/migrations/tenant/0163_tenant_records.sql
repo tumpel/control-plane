@@ -111,6 +111,11 @@ CREATE TABLE wake_schedules (
   details TEXT NOT NULL CHECK (json_valid(details))
 ) WITHOUT ROWID;
 
+CREATE TABLE trigger_reused_names ( -- until the old wakes leave triggers, whose names are unique
+  trigger_id TEXT PRIMARY KEY REFERENCES triggers (trigger_id) ON DELETE CASCADE,
+  name TEXT NOT NULL UNIQUE
+) WITHOUT ROWID;
+
 CREATE TABLE trigger_firings (
   trigger_id TEXT NOT NULL,
   delivery_id TEXT NOT NULL,
@@ -172,9 +177,7 @@ SELECT
     'connectorIds', json((
       SELECT json_group_array(connector_id ORDER BY connector_id) FROM session_connectors WHERE session_id = s.session_id
     )),
-    'turnIds', json((
-      SELECT json_group_array(turn_id ORDER BY created_at, rowid) FROM turns WHERE session_id = s.session_id
-    )),
+    'newestTurnId', (SELECT turn_id FROM turns WHERE session_id = s.session_id ORDER BY created_at DESC, rowid DESC LIMIT 1),
     'openTurnIds', json((
       SELECT json_group_array(t.turn_id ORDER BY t.created_at, t.rowid) FROM turns t
       WHERE t.session_id = s.session_id AND (
@@ -201,12 +204,7 @@ SELECT
     )),
     'suspendingBoxId', (SELECT box_id FROM box_suspends WHERE session_id = s.session_id),
     'stoppedByPerson', json(CASE WHEN EXISTS (SELECT 1 FROM person_stops WHERE session_id = s.session_id) THEN 'true' ELSE 'false' END),
-    'staysAfterFailure', json(CASE
-      WHEN s.state IN ('Idle', 'Suspended')
-        AND NOT EXISTS (SELECT 1 FROM session_lifecycle_dues WHERE session_id = s.session_id)
-        AND NOT EXISTS (SELECT 1 FROM turns WHERE session_id = s.session_id AND state IN ('Offered', 'Running'))
-      THEN 'true' ELSE 'false'
-    END),
+    'due', json((SELECT json_object('step', step, 'dueAt', due_at) FROM session_lifecycle_dues WHERE session_id = s.session_id)),
     'suspendedBox', CASE WHEN disk.box_id IS NOT NULL THEN
       json_object('boxId', disk.box_id, 'retainedAt', disk.retained_at, 'lastUsedAt', disk.last_used_at)
     END,
@@ -294,6 +292,7 @@ SELECT
   t.updated_at,
   t.prompt,
   json_patch('{}', json_object(
+    'previousTurnId', placed.previous_turn_id,
     'model', coalesce(own.model, s.model),
     'modelSource', coalesce(own.model_source, s.model_source),
     'goal', goal.goal,
@@ -345,10 +344,18 @@ SELECT
       LEFT JOIN credential_handover_holders o ON o.credential_handover_id = h.credential_handover_id
       WHERE h.turn_id = t.turn_id
     )),
-    'snapshotRequests', json(coalesce(request.requests, '[]'))
+    'snapshotRequests', json(coalesce(request.requests, '[]')),
+    'result', CASE
+      WHEN t.state != 'Running' THEN NULL
+      WHEN t.stopped_at_tool_call = 1 THEN 'StoppedAtToolCall'
+      WHEN t.result_printed = 1 THEN 'Success'
+    END
   ))
 FROM turns t
 JOIN sessions s ON s.session_id = t.session_id
+JOIN (
+  SELECT turn_id, lag(turn_id) OVER (PARTITION BY session_id ORDER BY created_at, rowid) AS previous_turn_id FROM turns
+) placed ON placed.turn_id = t.turn_id
 LEFT JOIN turn_models own ON own.turn_id = t.turn_id
 LEFT JOIN turn_goals goal ON goal.turn_id = t.turn_id
 LEFT JOIN turn_callers caller ON caller.turn_id = t.turn_id

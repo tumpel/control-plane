@@ -11,8 +11,9 @@ import {
   TurnFailureSchema,
   TurnImageSchema,
 } from "@tumpel/schemas";
-import { and, asc, desc, eq, gt, lt, type SQL, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, lt, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
+import { HarnessResultSchema } from "./compact.ts";
 import { type DurableStorage, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
 import { inJsonList } from "./db/values.ts";
@@ -29,6 +30,7 @@ const {
 } = tenantSchema;
 
 const ModelSourceSchema = z.enum(["Call", "Persona", "Harness"]);
+const LifecycleStepSchema = z.enum(["Suspend", "Stop", "Archive"]);
 const TriggerFiringSchema = z.strictObject({ triggerId: z.string(), deliveryId: z.string() });
 const FailureReasonSchema = TurnFailureSchema.shape.reason;
 
@@ -77,7 +79,7 @@ export const SessionDetailsSchema = z.strictObject({
   boxRetention: BoxRetentionSchema,
   tags: z.array(z.string()),
   connectorIds: z.array(z.string()),
-  turnIds: z.array(z.string()),
+  newestTurnId: z.string().optional(),
   openTurnIds: z.array(z.string()),
   issue: z.strictObject(SessionIssueSchema.omit({ sessionId: true }).shape).optional(),
   origin: z.strictObject({ sessionId: z.string(), turnId: z.string() }).optional(),
@@ -86,7 +88,7 @@ export const SessionDetailsSchema = z.strictObject({
   failure: z.strictObject({ reason: FailureReasonSchema, detail: z.string() }).optional(),
   suspendingBoxId: z.string().optional(),
   stoppedByPerson: z.boolean(),
-  staysAfterFailure: z.boolean(),
+  due: z.strictObject({ step: LifecycleStepSchema, dueAt: z.number() }).optional(),
   suspendedBox: z.strictObject({ boxId: z.string(), retainedAt: z.number(), lastUsedAt: z.number() }).optional(),
   prebuildOptOut: z.boolean(),
   prebuildAbsence: z.strictObject({ reason: z.string(), detail: z.string(), createdAt: z.number() }).optional(),
@@ -119,6 +121,7 @@ export const SessionDetailsSchema = z.strictObject({
 });
 
 export const TurnDetailsSchema = z.strictObject({
+  previousTurnId: z.string().optional(),
   model: z.string(),
   modelSource: ModelSourceSchema,
   goal: z.string().optional(),
@@ -166,6 +169,7 @@ export const TurnDetailsSchema = z.strictObject({
     }),
   ),
   snapshotRequests: z.array(SnapshotRequestSchema),
+  result: HarnessResultSchema.optional(),
 });
 
 export const SubscriptionDetailsSchema = z.strictObject({
@@ -240,7 +244,7 @@ type Patch<Row extends { details: object }> = {
   [Column in Exclude<keyof Row, "details">]?: Row[Column];
 } & { details?: { [Field in keyof Row["details"]]?: Row["details"][Field] | undefined } };
 
-export type SessionPatch = Patch<Omit<SessionRecord, "sessionId" | "isOpen">>;
+export type SessionPatch = Patch<Omit<SessionRecord, "sessionId" | "isOpen" | "enteredAt">>;
 export type TurnPatch = Patch<Omit<TurnRecord, "turnId" | "sessionId" | "isOpen">>;
 
 export type SubscriptionPatch = Patch<Omit<SubscriptionRecord, "subscriptionId" | "sessionId">>;
@@ -261,17 +265,19 @@ export type StoredEvent = {
   tags?: string[];
 };
 
-export const EventPageSchema = z.array(
-  z.strictObject({
-    eventId: z.number(),
-    createdAt: z.number(),
-    payload: z.record(z.string(), z.unknown()),
-    sessionId: z.string().optional(),
-    tags: z.array(z.string()).optional(),
-  }),
-);
+export type EventFilter = {
+  names?: readonly string[];
+  sessionId?: string | undefined;
+  triggerId?: string | undefined;
+};
 
-const eventsIn = ({ events }: { events: string }): StoredEvent[] => EventPageSchema.parse(JSON.parse(events));
+export const StoredEventSchema = z.strictObject({
+  eventId: z.number(),
+  createdAt: z.number(),
+  payload: z.record(z.string(), z.unknown()),
+  sessionId: z.string().optional(),
+  tags: z.array(z.string()).optional(),
+});
 
 export const EVENT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const EVENTS_PER_PAGE = 100;
@@ -287,10 +293,8 @@ export const reachedHost = ({ phase, state, details }: TurnRecord): boolean =>
 export const emptySessionDetails = {
   tags: [],
   connectorIds: [],
-  turnIds: [],
   openTurnIds: [],
   stoppedByPerson: false,
-  staysAfterFailure: false,
   prebuildOptOut: false,
   snapshots: [],
   snapshotFailures: [],
@@ -512,24 +516,50 @@ export class TenantRecords {
   }
 
   oldestEventId(): number | undefined {
-    const pages = this.db().select({ events: eventPages.events }).from(eventPages);
-    const oldest = pages.orderBy(asc(eventPages.firstEventId)).limit(1).get();
-    return oldest === undefined ? undefined : eventsIn(oldest)[0]?.eventId;
+    return this.eventPage(0, {}, 1)[0]?.eventId ?? this.unit?.events[0]?.eventId;
   }
 
-  *eventsAfter(eventId: number): Generator<StoredEvent> {
-    const db = this.db();
-    for (let after = eventId; ; ) {
-      const page = db
-        .select()
+  eventPage(afterEventId: number, { names = [], sessionId, triggerId }: EventFilter, limit: number): StoredEvent[] {
+    const entry = (path: string): SQL => sql`json_extract(entry.value, ${path})`;
+    return this.db()
+      .select({ event: sql<string>`entry.value` })
+      .from(eventPages)
+      .innerJoin(sql`json_each(${eventPages.events}) AS entry`, sql`true`)
+      .where(
+        and(
+          gt(eventPages.lastEventId, afterEventId),
+          gt(entry("$.eventId"), afterEventId),
+          gte(entry("$.createdAt"), this.eventsKeptSince()),
+          names.length === 0 ? undefined : inJsonList(entry("$.payload.event"), names),
+          sessionId === undefined ? undefined : eq(entry("$.sessionId"), sessionId),
+          triggerId === undefined ? undefined : eq(entry("$.payload.triggerId"), triggerId),
+        ),
+      )
+      .orderBy(asc(eventPages.firstEventId), sql`entry.key`)
+      .limit(limit)
+      .all()
+      .map(({ event }) => StoredEventSchema.parse(JSON.parse(event)));
+  }
+
+  private eventsKeptSince(): number {
+    const newest =
+      this.unit?.events.at(-1) ??
+      this.db()
+        .select({ createdAt: eventPages.createdAt })
         .from(eventPages)
-        .where(gt(eventPages.lastEventId, after))
-        .orderBy(asc(eventPages.firstEventId))
+        .orderBy(desc(eventPages.firstEventId))
         .limit(1)
         .get();
-      if (page === undefined) break;
-      for (const event of eventsIn(page)) if (event.eventId > eventId) yield event;
-      after = page.lastEventId;
+    return (newest?.createdAt ?? 0) - EVENT_RETENTION_MS;
+  }
+
+  *eventsAfter(eventId: number, names: readonly string[]): Generator<StoredEvent> {
+    for (let after = eventId; ; ) {
+      const page = this.eventPage(after, { names }, EVENTS_PER_PAGE);
+      yield* page;
+      const last = page.at(-1);
+      if (last === undefined || page.length < EVENTS_PER_PAGE) break;
+      after = last.eventId;
     }
     yield* this.unwritten(eventId);
   }
@@ -538,9 +568,9 @@ export class TenantRecords {
     return (this.unit?.events ?? []).filter((event) => event.eventId > eventId);
   }
 
-  hasEventAfter(eventId: number, matches: (event: StoredEvent) => boolean): boolean {
+  hasEventAfter(eventId: number, names: readonly string[], matches: (event: StoredEvent) => boolean): boolean {
     if (this.unwritten(eventId).some(matches)) return true;
-    for (const event of this.eventsAfter(eventId)) if (matches(event)) return true;
+    for (const event of this.eventsAfter(eventId, names)) if (matches(event)) return true;
     return false;
   }
 
@@ -782,21 +812,25 @@ export class TenantRecords {
       const held = this.heldSession(sessionId);
       if (held.current === null) throw new Error(`session ${sessionId} has no row to update`);
       const next = patched(held.current, patch);
-      held.current = { ...next, isOpen: Number(next.state !== "Archived" || next.details.openTurnIds.length > 0) };
+      held.current = {
+        ...next,
+        isOpen: Number(next.state !== "Archived" || next.details.openTurnIds.length > 0),
+        enteredAt: next.state === held.current.state ? next.enteredAt : (patch.updatedAt ?? Date.now()),
+      };
       return held.current;
     });
   }
 
   deleteSession(sessionId: string): void {
     this.transaction(() => {
-      const session = this.session(sessionId);
-      if (session === null) return;
+      if (this.session(sessionId) === null) return;
       this.write();
       const db = this.db();
       db.delete(sessionRecords).where(eq(sessionRecords.sessionId, sessionId)).run();
       const { sessions, turns, subscriptions } = this.held();
       sessions.set(sessionId, { stored: null, current: null });
-      for (const turnId of session.details.turnIds) turns.set(turnId, { stored: null, current: null });
+      for (const [turnId, { current }] of turns)
+        if (current?.sessionId === sessionId) turns.set(turnId, { stored: null, current: null });
       for (const [subscriptionId, { current }] of subscriptions)
         if (current?.sessionId === sessionId) subscriptions.set(subscriptionId, { stored: null, current: null });
     });
@@ -804,8 +838,10 @@ export class TenantRecords {
 
   insertTurn(turn: NewTurnRecord): TurnRecord {
     return this.transaction(() => {
+      const { newestTurnId, openTurnIds } = this.presentSession(turn.sessionId).details;
       const current: TurnRecord = {
         ...turn,
+        details: { ...turn.details, previousTurnId: newestTurnId },
         isOpen: 1,
         state: "Offered",
         phase: "Waiting",
@@ -815,12 +851,11 @@ export class TenantRecords {
         updatedAt: turn.createdAt,
       };
       this.held().turns.set(turn.turnId, { stored: null, current });
-      const { turnIds, openTurnIds } = this.presentSession(turn.sessionId).details;
       this.updateSession(turn.sessionId, {
         lastTurnId: turn.turnId,
         lastTurnState: "Open",
         lastTurnAt: turn.createdAt,
-        details: { turnIds: [...turnIds, turn.turnId], openTurnIds: [...openTurnIds, turn.turnId] },
+        details: { newestTurnId: turn.turnId, openTurnIds: [...openTurnIds, turn.turnId] },
       });
       return current;
     });
@@ -849,11 +884,14 @@ export class TenantRecords {
   private followTurn(before: TurnRecord, turn: TurnRecord): void {
     const session = this.presentSession(turn.sessionId);
     if (before.isOpen !== turn.isOpen) {
-      const open = new Set(session.details.openTurnIds);
-      if (turn.isOpen === 1) open.add(turn.turnId);
-      else open.delete(turn.turnId);
+      const { openTurnIds } = session.details;
       this.updateSession(turn.sessionId, {
-        details: { openTurnIds: session.details.turnIds.filter((turnId) => open.has(turnId)) },
+        details: {
+          openTurnIds:
+            turn.isOpen === 1
+              ? this.inTurnOrder(session, [...openTurnIds, turn.turnId])
+              : openTurnIds.filter((turnId) => turnId !== turn.turnId),
+        },
       });
     }
     if (session.lastTurnId !== turn.turnId || inFlight(turn)) return;
@@ -866,9 +904,23 @@ export class TenantRecords {
     });
   }
 
-  *newestFirst({ details: { turnIds } }: SessionRecord, beforeTurnId?: string): Generator<TurnRecord> {
-    const end = beforeTurnId === undefined ? turnIds.length : turnIds.indexOf(beforeTurnId);
-    for (const turnId of turnIds.slice(0, end).toReversed()) yield this.presentTurn(turnId);
+  private inTurnOrder(session: SessionRecord, turnIds: readonly string[]): string[] {
+    const ordered: string[] = [];
+    for (const { turnId } of this.newestFirst(session)) {
+      if (turnIds.includes(turnId)) ordered.unshift(turnId);
+      if (ordered.length === turnIds.length) break;
+    }
+    return ordered;
+  }
+
+  *newestFirst(session: SessionRecord, beforeTurnId?: string): Generator<TurnRecord> {
+    let turnId =
+      beforeTurnId === undefined ? session.details.newestTurnId : this.presentTurn(beforeTurnId).details.previousTurnId;
+    while (turnId !== undefined) {
+      const turn = this.presentTurn(turnId);
+      yield turn;
+      turnId = turn.details.previousTurnId;
+    }
   }
 
   newestTurn(session: SessionRecord, matches: (turn: TurnRecord) => boolean): TurnRecord | null {

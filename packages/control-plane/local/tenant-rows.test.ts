@@ -142,14 +142,14 @@ const storeSessions = async (
   hostId = "host",
 ): Promise<void> => {
   const { isOpen, phase, last } = LAST_TURNS[turnState];
-  const turnIds = "json_array('turn-' || session_id)";
   await store(`
     WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${count}),
       named AS (SELECT i, '${prefix}-' || i AS session_id FROM n)
     INSERT INTO session_records
     SELECT session_id, ${state === "Archived" ? 0 : 1}, '${state}', i, 'principal', 'persona', 'https://github.com/a/b', 'ClaudeCode',
       '1', 'model', '${hostId}', 'box-' || session_id, 4096, 20480, 0, 0, 'turn-' || session_id, '${last}', i, i, i,
-      json_set('${DETAILS}', '$.turnIds', ${turnIds}, '$.openTurnIds', ${isOpen === 1 ? turnIds : "json_array()"},
+      json_set('${DETAILS}', '$.newestTurnId', 'turn-' || session_id,
+        '$.openTurnIds', ${isOpen === 1 ? "json_array('turn-' || session_id)" : "json_array()"},
         '$.tags', json_array('${prefix}-crew-' || (i / 8)))
     FROM named`);
   await store(`
@@ -222,7 +222,8 @@ test("a suspend writes its session twice and one event, and an archive writes it
     updatedAt: 1,
   };
   await store(`
-    UPDATE session_records SET details = json_set(details, '$.snapshots', json('${JSON.stringify([snapshot])}'))
+    UPDATE session_records SET details = json_set(details, '$.snapshots', json('${JSON.stringify([snapshot])}'),
+      '$.due', json_object('step', 'Suspend', 'dueAt', 1))
     WHERE session_id = 'suspending-1'`);
   await subscribe("elsewhere-1", "TurnCompleted", []);
   const due = await rowsOf("alarm");
@@ -421,6 +422,51 @@ test("a stored snapshot deletes the one it replaces, unless the old table still 
   );
 });
 
+test("a snapshot whose replaced object is still there deletes it when the host answers again", async () => {
+  await storeSessions("repeated", 1, "Idle", "Completed");
+  const [replaced, stored] = [1, 2].map((snapshotSeq) => ({
+    snapshotId: `repeated-${snapshotSeq}`,
+    boxId: "box-repeated-1",
+    turnId: "turn-repeated-1",
+    snapshotSeq,
+    storageKey: `tenant/repeated-1/work/${snapshotSeq}`,
+    sizeBytes: 8,
+    createdAt: 1,
+    updatedAt: 1,
+    replaced: snapshotSeq === 1,
+  }));
+  await env.STORE.put("tenant/repeated-1/work/1", "snapshot");
+  await env.STORE.put("tenant/repeated-1/work/2", "snapshot");
+  await store(`
+    UPDATE session_records SET details = json_set(details, '$.snapshots', json('${JSON.stringify([replaced, stored])}'))
+    WHERE session_id = 'repeated-1'`);
+
+  const message = { type: "SnapshotDone", snapshotId: "repeated-2", sizeBytes: 8, digest: "0".repeat(64) };
+  await call("hostMessage", { hostId: "host", message });
+  await rowsOf("hostMessage");
+  const { objects } = await env.STORE.list({ prefix: "tenant/repeated-1/" });
+  assert.deepEqual(
+    objects.map(({ key }) => key),
+    ["tenant/repeated-1/work/2"],
+  );
+});
+
+test("a stopped session is archived at the due time it holds, however long ago it stopped", async () => {
+  await storeSessions("resting", 2, "Stopped", "Completed");
+  const inAnHour = Date.now() + 3_600_000;
+  for (const [sessionId, dueAt] of Object.entries({ "resting-1": 1, "resting-2": inAnHour }))
+    await store(`
+      UPDATE session_records SET details = json_set(details, '$.due', json_object('step', 'Archive', 'dueAt', ${dueAt}))
+      WHERE session_id = '${sessionId}'`);
+  points.length = 0;
+  await subscribe("elsewhere-2", "TurnCompleted", []);
+  await rowsOf("alarm");
+  assert.deepEqual(await store("SELECT session_id, state FROM session_records WHERE session_id LIKE 'resting-%'"), [
+    { session_id: "resting-1", state: "Archived" },
+    { session_id: "resting-2", state: "Stopped" },
+  ]);
+});
+
 const failTurn = async (sessionId: string): Promise<number> => {
   const failure = { reason: "HarnessExited", detail: "the harness exited", failedAt: new Date().toISOString() };
   await call("hostMessage", {
@@ -523,9 +569,18 @@ test("the name of a wake is taken while it waits, and free once it is gone altho
   };
   assert.equal(((await call("updateTrigger", rename)).updated as { kind: string }).kind, "Updated");
   assert.equal(((await apply("applied")) as { kind: string }).kind, "Applied");
-  assert.deepEqual(await store("SELECT count(*) AS held FROM trigger_session_targets WHERE session_id = 'running-3'"), [
-    { held: 3 },
-  ]);
+  for (const name of names) assert.equal((await create(starting(name))).kind, "NameTaken");
+  const { triggers } = await call("listTriggers", { order: "NameAscending" });
+  assert.deepEqual(
+    (triggers as { name: string }[]).map(({ name }) => name).filter((name) => names.includes(name)),
+    names.toSorted(),
+  );
+  const old = await store(`
+    SELECT name FROM triggers JOIN trigger_session_targets USING (trigger_id) WHERE session_id = 'running-3' ORDER BY name`);
+  assert.deepEqual(
+    old.map((row) => (row as { name: string }).name),
+    names.toSorted(),
+  );
 });
 
 test("an archived session whose turn still waits does not keep its persona", async () => {
@@ -558,6 +613,34 @@ test("event ids keep rising after every older page expired, and readers go on by
   assert.deepEqual((await call("listEvents", { ...filter, afterEventId: 9_999 })).listed, {
     kind: "CursorExpired",
     oldestEventId: 10_001,
+  });
+});
+
+test("a page that holds expired events gives readers only the kept ones, and a filter only its own", async () => {
+  const day = 24 * 60 * 60 * 1000;
+  const now = Date.now();
+  const ages = [10, 6, 5, 2];
+  const page = ages.map((age, index) => ({
+    eventId: 20_001 + index,
+    createdAt: now - age * day,
+    payload: { event: "SessionStopped", sessionId: `paged-${(index % 2) + 1}` },
+    sessionId: `paged-${(index % 2) + 1}`,
+    tags: [],
+  }));
+  await store("DELETE FROM event_pages");
+  await store(`INSERT INTO event_pages VALUES (20001, 20004, ${now - 2 * day}, '${JSON.stringify(page)}')`);
+
+  const filter = { events: [], sessionId: null, triggerId: null };
+  const read = async (input: object): Promise<number[]> => {
+    const { listed } = await call("listEvents", { ...filter, afterEventId: 20_001, ...input });
+    return (listed as { page: { events: { eventId: number }[] } }).page.events.map(({ eventId }) => eventId);
+  };
+  assert.deepEqual(await read({}), [20_002, 20_003, 20_004]);
+  assert.deepEqual(await read({ sessionId: "paged-1" }), [20_003]);
+  assert.deepEqual(await read({ events: ["SessionIdle"] }), []);
+  assert.deepEqual((await call("listEvents", { ...filter, afterEventId: 20_000 })).listed, {
+    kind: "CursorExpired",
+    oldestEventId: 20_002,
   });
 });
 

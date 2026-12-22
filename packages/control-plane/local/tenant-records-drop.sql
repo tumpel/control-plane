@@ -6,6 +6,9 @@ WHERE storage_key NOT IN (
 DELETE FROM triggers WHERE trigger_id IN (
   SELECT trigger_id FROM trigger_session_targets UNION SELECT trigger_id FROM trigger_handovers
 );
+UPDATE triggers SET name = (SELECT name FROM trigger_reused_names WHERE trigger_id = triggers.trigger_id)
+WHERE trigger_id IN (SELECT trigger_id FROM trigger_reused_names);
+DROP TABLE trigger_reused_names;
 DROP TRIGGER queued_starts_failed_delete;
 
 DROP TABLE session_box_memory;

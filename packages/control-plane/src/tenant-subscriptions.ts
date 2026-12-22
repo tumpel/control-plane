@@ -105,6 +105,8 @@ const inCrew = (
   (event.name === "SessionArchived" || !subscribed.has(event.sessionId)) &&
   carriesTags(subscription, event.tags);
 
+const listened = ({ details: { events } }: SubscriptionRecord): string[] => [...events, "TriggerStartRefused"];
+
 const reaches = (
   subscription: SubscriptionRecord,
   { eventId, payload, sessionId, tags = [] }: StoredEvent,
@@ -587,7 +589,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     }
     const subscribed = this.subscribedSessions();
     const events: StoredEvent[] = [];
-    for (const event of this.records.eventsAfter(row.cursorEventId)) {
+    for (const event of this.records.eventsAfter(row.cursorEventId, listened(row))) {
       if (reaches(row, event, subscribed)) events.push(event);
       if (events.length === DELIVERY_BATCH) break;
     }
@@ -641,7 +643,8 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (row.state !== "Active" || this.deliveriesOf(row).length > 0) return null;
     if (row.details.failedDeliveryTurnId === undefined) {
       const subscribed = this.subscribedSessions();
-      if (!this.records.hasEventAfter(row.cursorEventId, (event) => reaches(row, event, subscribed))) return null;
+      if (!this.records.hasEventAfter(row.cursorEventId, listened(row), (event) => reaches(row, event, subscribed)))
+        return null;
     }
     const session = this.records.presentSession(row.sessionId);
     const turn = this.newTurn(session, session.hostId, session.boxId, { prompt: row.prompt }, now);

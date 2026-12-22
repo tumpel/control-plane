@@ -83,12 +83,15 @@ type ScheduleLastRun = z.infer<typeof ScheduleLastRunSchema>;
 
 type ScheduleFailure = NonNullable<WakeSchedule["details"]["failure"]>;
 
+const triggerName = sql<string>`coalesce(${tenantSchema.triggerReusedNames.name}, ${tenantSchema.triggers.name})`;
+
 const selectTriggerRows = (db: DurableDb<typeof tenantSchema>, triggerId: string | undefined) => {
   const {
     triggerAtSchedules,
     triggerConnectorEvents,
     triggerCronSchedules,
     triggerGithubEvents,
+    triggerReusedNames,
     triggerScheduleDues,
     triggerScheduleLastRuns,
     triggerSchedulePauses,
@@ -98,7 +101,7 @@ const selectTriggerRows = (db: DurableDb<typeof tenantSchema>, triggerId: string
   return db
     .select({
       triggerId: triggers.triggerId,
-      name: triggers.name,
+      name: triggerName,
       source: triggers.source,
       event: triggerGithubEvents.event,
       connectorId: triggerConnectorEvents.connectorId,
@@ -120,6 +123,7 @@ const selectTriggerRows = (db: DurableDb<typeof tenantSchema>, triggerId: string
       updatedAt: triggers.updatedAt,
     })
     .from(triggers)
+    .leftJoin(triggerReusedNames, eq(triggerReusedNames.triggerId, triggers.triggerId))
     .leftJoin(triggerGithubEvents, eq(triggerGithubEvents.triggerId, triggers.triggerId))
     .leftJoin(triggerConnectorEvents, eq(triggerConnectorEvents.triggerId, triggers.triggerId))
     .leftJoin(triggerCronSchedules, eq(triggerCronSchedules.triggerId, triggers.triggerId))
@@ -241,6 +245,7 @@ const toTrigger = (tenantId: string, row: TriggerRow, conditionRows: readonly Co
 const {
   personas,
   triggerConditions,
+  triggerReusedNames,
   triggerScheduleDues,
   triggerScheduleFailures,
   triggerScheduleLastRuns,
@@ -310,13 +315,13 @@ export abstract class TenantTriggers extends TenantWebhooks {
   }: TenantInput<"listTriggers">): TenantResult<"listTriggers"> {
     const field = orderedBy(order, NAMED_ORDER);
     const listed = this.listedTriggers();
-    const page = keyset(order, listed[field], listed.triggerId, after);
+    const page = keyset(order, sql`${listed[field]}`, listed.triggerId, after);
     const rows = this.db()
       .select()
       .from(listed)
       .where(
         and(
-          searched(search, listed.name, sql`${listed.prompt}`),
+          searched(search, sql`${listed.name}`, sql`${listed.prompt}`),
           personaId === undefined ? undefined : eq(listed.personaId, personaId),
           sessionId === undefined ? undefined : eq(listed.sessionId, sessionId),
           page.where,
@@ -343,7 +348,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     const starting = db
       .select({
         triggerId: triggers.triggerId,
-        name: triggers.name,
+        name: triggerName.as("name"),
         prompt: sql<string>`${triggers.prompt}`.as("prompt"),
         personaId: sql<string>`${triggers.personaId}`.as("persona_id"),
         sessionId: sql<string | null>`NULL`.as("session_id"),
@@ -351,11 +356,12 @@ export abstract class TenantTriggers extends TenantWebhooks {
         updatedAt: triggers.updatedAt,
       })
       .from(triggers)
+      .leftJoin(triggerReusedNames, eq(triggerReusedNames.triggerId, triggers.triggerId))
       .where(startsSession(db, triggers.triggerId));
     const waking = db
       .select({
         triggerId: wakeTriggers.triggerId,
-        name: wakeTriggers.name,
+        name: sql<string>`${wakeTriggers.name}`.as("name"),
         prompt: sql<string>`json_extract(${wakeTriggers.details}, '$.prompt')`.as("prompt"),
         personaId: sql<string>`json_extract(${wakeTriggers.details}, '$.personaId')`.as("persona_id"),
         sessionId: sql<string | null>`${wakeTriggers.sessionId}`.as("session_id"),
@@ -366,7 +372,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     const scheduled = db
       .select({
         triggerId: wakeSchedules.triggerId,
-        name: wakeSchedules.name,
+        name: sql<string>`${wakeSchedules.name}`.as("name"),
         prompt: sql<string>`json_extract(${wakeSchedules.details}, '$.prompt')`.as("prompt"),
         personaId: sql<string>`json_extract(${wakeSchedules.details}, '$.personaId')`.as("persona_id"),
         sessionId: sql<string | null>`CASE WHEN ${wakesSession} THEN ${wakeSchedules.sessionId} END`.as("session_id"),
@@ -880,22 +886,20 @@ export abstract class TenantTriggers extends TenantWebhooks {
     return this.db().select().from(listed).where(eq(listed.name, name)).get() !== undefined;
   }
 
-  private takeNameOfCopiedWake(name: string): void {
+  private copiedWakeHolds(name: string): boolean {
     const db = this.db();
-    db.update(triggers)
-      .set({ name: triggers.triggerId })
-      .where(and(eq(triggers.name, name), sql`NOT (${startsSession(db, triggers.triggerId)})`))
-      .run();
+    const held = and(eq(triggers.name, name), sql`NOT (${startsSession(db, triggers.triggerId)})`);
+    return db.select().from(triggers).where(held).get() !== undefined;
   }
 
   private insertTrigger(triggerId: string, trigger: TriggerCreate, principalId: string, now: number): void {
     const { source } = trigger;
-    this.takeNameOfCopiedWake(trigger.name);
+    const reused = this.copiedWakeHolds(trigger.name);
     this.db()
       .insert(triggers)
       .values({
         triggerId,
-        name: trigger.name,
+        name: reused ? triggerId : trigger.name,
         source: source.kind,
         personaId: trigger.personaId,
         model: trigger.model ?? UNNAMED_MODEL,
@@ -906,6 +910,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
         updatedAt: now,
       })
       .run();
+    if (reused) this.db().insert(triggerReusedNames).values({ triggerId, name: trigger.name }).run();
     if (source.kind === "Schedule") {
       this.writeScheduleRows(triggerId, source, now);
       return;
@@ -924,10 +929,12 @@ export abstract class TenantTriggers extends TenantWebhooks {
   ): void {
     const { source } = trigger;
     const db = this.db();
-    this.takeNameOfCopiedWake(trigger.name);
+    const reused = this.copiedWakeHolds(trigger.name);
+    db.delete(triggerReusedNames).where(eq(triggerReusedNames.triggerId, triggerId)).run();
+    if (reused) db.insert(triggerReusedNames).values({ triggerId, name: trigger.name }).run();
     db.update(triggers)
       .set({
-        name: trigger.name,
+        name: reused ? triggerId : trigger.name,
         source: source.kind,
         personaId: trigger.personaId,
         model: trigger.model ?? UNNAMED_MODEL,
@@ -998,7 +1005,9 @@ export abstract class TenantTriggers extends TenantWebhooks {
     const settledTurns = turn === null ? [] : [turn, ...this.records.turns(turn.details.foldedTurnIds)];
     const origins = [
       ...settledTurns.flatMap(({ details: { trigger } }) => trigger ?? []),
-      ...(details.trigger !== undefined && details.turnIds[0] === settled.turnId ? [details.trigger] : []),
+      ...(details.trigger !== undefined && turn !== null && turn.details.previousTurnId === undefined
+        ? [details.trigger]
+        : []),
     ].map(({ triggerId }) => triggerId);
     for (const triggerId of new Set(origins)) {
       if (!this.scheduleArmed(triggerId)) continue;

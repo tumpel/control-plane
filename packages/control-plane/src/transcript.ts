@@ -7,7 +7,7 @@ import {
   type TranscriptStoredSchema,
 } from "@tumpel/schemas";
 import type { z } from "zod";
-import { type Compactor, type CompactPart, compactText } from "./compact.ts";
+import { type Compactor, type CompactPart, compactText, type HarnessResult, HarnessResultSchema } from "./compact.ts";
 
 export type TranscriptLine = z.infer<typeof TranscriptLineSchema>;
 export type TranscriptPage = z.infer<typeof TranscriptPageSchema>;
@@ -39,6 +39,11 @@ export type StoredChunk = {
   size: number;
 };
 
+export type ResultChunk = StoredChunk & { result: HarnessResult | undefined };
+
+export const resultMetadata = (harnessResult: HarnessResult | null): Record<string, string> =>
+  harnessResult === null ? {} : { harnessResult };
+
 const STORED_CHUNK = /^(\d+)-(\d+)-(.+)\.jsonl$/;
 
 const storedChunk = (prefix: string, { key: storageKey, size }: { key: string; size: number }): StoredChunk => {
@@ -48,11 +53,16 @@ const storedChunk = (prefix: string, { key: storageKey, size }: { key: string; s
   return { storageKey, lastLineSeq: Number(match[1]), firstLineSeq: Number(match[2]), turnId: match[3], size };
 };
 
-export const chunksAfter = async (store: R2Bucket, prefix: string, after: number): Promise<StoredChunk[]> => {
-  const chunks: StoredChunk[] = [];
+export const chunksAfter = async (store: R2Bucket, prefix: string, after: number): Promise<ResultChunk[]> => {
+  const chunks: ResultChunk[] = [];
   for (let startAfter = keysEndingAfter(prefix, after); ; ) {
-    const listed = await store.list({ prefix, startAfter });
-    chunks.push(...listed.objects.map((object) => storedChunk(prefix, object)));
+    const listed = await store.list({ prefix, startAfter, include: ["customMetadata"] });
+    chunks.push(
+      ...listed.objects.map((object) => ({
+        ...storedChunk(prefix, object),
+        result: HarnessResultSchema.optional().parse(object.customMetadata?.harnessResult),
+      })),
+    );
     const last = listed.objects.at(-1);
     if (!listed.truncated || last === undefined) return chunks;
     startAfter = last.key;

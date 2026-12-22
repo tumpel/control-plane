@@ -15,7 +15,6 @@ type Envelope = "eventId" | "tenantId" | "createdAt";
 export type NewTenantEvent = TenantEvent extends infer E ? (E extends TenantEvent ? Omit<E, Envelope> : never) : never;
 export type ListEventsInput = z.infer<typeof ListEventsInputSchema>;
 export type Listed = z.infer<typeof ListEventsResultSchema>["listed"];
-type Page = Extract<Listed, { kind: "Read" }>["page"];
 type EventCursor = z.infer<typeof FollowEventsResultSchema>;
 
 export { EVENT_RETENTION_MS } from "./tenant-records.ts";
@@ -40,19 +39,16 @@ export const listEvents = (records: TenantRecords, input: ListEventsInput): List
   const cursor = eventCursor(records, after);
   if (cursor.kind === "CursorExpired") return { kind: "CursorExpired", oldestEventId: cursor.oldestEventId };
   if (after === null) return { kind: "Read", page: { events: [], lastEventId: cursor.lastEventId } };
-  const { sessionId, triggerId } = input;
-  const names: readonly unknown[] = input.events;
-  const matches = ({ payload, sessionId: about }: StoredEvent): boolean =>
-    (names.length === 0 || names.includes(payload.event)) &&
-    (sessionId === null || about === sessionId) &&
-    (triggerId === null || payload.triggerId === triggerId);
-  const events: Page["events"] = [];
-  for (const event of records.eventsAfter(after)) {
-    if (!matches(event)) continue;
-    events.push(tenantEvent(input.tenantId, event));
-    if (events.length === PAGE_SIZE) return { kind: "Read", page: { events, lastEventId: event.eventId } };
-  }
-  return { kind: "Read", page: { events, lastEventId: Math.max(cursor.lastEventId, after) } };
+  const filter = {
+    names: input.events,
+    sessionId: input.sessionId ?? undefined,
+    triggerId: input.triggerId ?? undefined,
+  };
+  const stored = records.eventPage(after, filter, PAGE_SIZE);
+  const last = stored.at(-1);
+  const lastEventId =
+    stored.length === PAGE_SIZE && last !== undefined ? last.eventId : Math.max(cursor.lastEventId, after);
+  return { kind: "Read", page: { events: stored.map((event) => tenantEvent(input.tenantId, event)), lastEventId } };
 };
 
 export const tenantEvent = (tenantId: string, { payload, eventId, createdAt }: StoredEvent): TenantEvent =>

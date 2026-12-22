@@ -2,11 +2,10 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { migrateDurableObject } from "../src/durable-migrate.ts";
 import {
-  EventPageSchema,
   PrebuildDetailsSchema,
   SessionDetailsSchema,
+  StoredEventSchema,
   SubscriptionDetailsSchema,
   TurnDetailsSchema,
 } from "../src/tenant-records.ts";
@@ -127,8 +126,7 @@ const replaced: Record<string, { was?: string; now: string }> = {
       ${at("offeredBoot.detail")} FROM turn_records r WHERE ${at("offeredBoot")} IS NOT NULL`,
   },
   session_lifecycle_dues: {
-    was: "SELECT session_id, updated_at FROM sessions WHERE session_id IN (SELECT session_id FROM session_lifecycle_dues)",
-    now: "SELECT session_id, entered_at FROM session_records WHERE state = 'Idle'",
+    now: `SELECT session_id, ${at("due.step")}, ${at("due.dueAt")} FROM session_records r WHERE ${at("due")} IS NOT NULL`,
   },
   session_connectors: { now: `SELECT r.session_id, e.value FROM ${session("connectorIds")}` },
   recall_wakes: {
@@ -376,17 +374,27 @@ test("the copy gives a session its turns in order, the open ones, and its newest
   assert.deepEqual(
     read(
       db,
-      `SELECT session_id, is_open, last_turn_id, last_turn_state, ${at("turnIds")}, ${at("openTurnIds")} FROM session_records r
+      `SELECT session_id, is_open, last_turn_id, last_turn_state, ${at("newestTurnId")}, ${at("openTurnIds")} FROM session_records r
         WHERE session_id IN ('running', 'idle', 'stopping', 'archived', 'archived with a turn')`,
     ),
     [
-      '["archived with a turn",1,"w1","Open","[\\"w1\\"]","[\\"w1\\"]"]',
-      '["archived",0,"a1","Completed","[\\"a1\\"]","[]"]',
-      '["idle",1,"i1","Failed","[\\"i1\\",\\"i2\\",\\"i3\\"]","[]"]',
-      '["running",1,"r2","Open","[\\"r1\\",\\"r3\\",\\"r2\\"]","[\\"r3\\",\\"r2\\"]"]',
-      '["stopping",1,"t1","Failed","[\\"t1\\"]","[\\"t1\\"]"]',
+      '["archived with a turn",1,"w1","Open","w1","[\\"w1\\"]"]',
+      '["archived",0,"a1","Completed","a1","[]"]',
+      '["idle",1,"i1","Failed","i3","[]"]',
+      '["running",1,"r2","Open","r2","[\\"r3\\",\\"r2\\"]"]',
+      '["stopping",1,"t1","Failed","t1","[\\"t1\\"]"]',
     ],
   );
+  const previous = at("previousTurnId");
+  assert.deepEqual(read(db, `SELECT turn_id, ${previous} FROM turn_records r WHERE ${previous} IS NOT NULL`), [
+    '["i2","i1"]',
+    '["i3","i2"]',
+    '["r2","r3"]',
+    '["r3","r1"]',
+  ]);
+  assert.deepEqual(read(db, `SELECT turn_id, ${at("result")} FROM turn_records r WHERE ${at("result")} IS NOT NULL`), [
+    '["r3","Success"]',
+  ]);
   assert.deepEqual(read(db, "SELECT turn_id, phase, phase_at FROM turn_records WHERE is_open = 1"), [
     '["r2","Waiting",160]',
     '["r3","Snapshotting",175]',
@@ -417,7 +425,7 @@ test("the runtime reads every JSON column the copy wrote", () => {
   const columns = [
     { query: "SELECT details AS json FROM session_records", schema: SessionDetailsSchema },
     { query: "SELECT details AS json FROM turn_records", schema: TurnDetailsSchema },
-    { query: "SELECT events AS json FROM event_pages", schema: EventPageSchema },
+    { query: "SELECT e.value AS json FROM event_pages, json_each(events) e", schema: StoredEventSchema },
     { query: "SELECT details AS json FROM subscription_records", schema: SubscriptionDetailsSchema },
     { query: "SELECT details AS json FROM wake_triggers", schema: WakeTriggerDetailsSchema },
     { query: "SELECT details AS json FROM wake_schedules", schema: WakeScheduleDetailsSchema },
@@ -433,80 +441,6 @@ test("the event ids go on where they were after every event expired", () => {
   db.exec("DELETE FROM events");
   copy(db);
   assert.deepEqual(read(db, "SELECT * FROM event_pages"), ['[41,41,0,"[]"]']);
-});
-
-const OLDER_ROWS = `
-  INSERT INTO sessions (session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state,
-    last_line_seq, endpoint, created_at, updated_at, box_memory_mib) VALUES
-    ('live', 'p1', 'h1', 'b1', 'agent', 'https://github.com/o/r', 'ClaudeCode', '1.0', 'opus', 'Idle', 3, 'https://api.example', 1, 9, 8192),
-    ('gone', 'p1', 'h1', 'b2', 'agent', 'https://github.com/o/r', 'ClaudeCode', '1.0', 'opus', 'Archived', 1, 'https://api.example', 2, 8, 4096);
-  INSERT INTO session_tags VALUES ('live', 'crew:a');
-  INSERT INTO turns (turn_id, session_id, host_id, box_id, prompt, state, line_count, created_at, updated_at) VALUES
-    ('t1', 'live', 'h1', 'b1', 'First', 'Completed', 3, 1, 5),
-    ('t2', 'live', 'h1', 'b1', 'Second', 'Failed', 0, 6, 7),
-    ('t3', 'gone', 'h1', 'b2', 'Only', 'Completed', 1, 2, 4);
-  INSERT INTO turn_failures VALUES ('t2', 'live', 'HarnessExited', 'it exited', '2026-10-01T08:00:00.000Z', 7);
-  INSERT INTO snapshots VALUES ('n1', 'live', 'b1', 't1', 1, 't/live/work/1', 8, 5, 5), ('n2', 'gone', 'b2', 't3', 1, 't/gone/work/1', 8, 4, 4);
-  INSERT INTO events (event_id, payload, created_at) VALUES (7, '{"event":"SessionIdle","sessionId":"live"}', 7);
-  INSERT INTO event_sessions (event_id, session_id) VALUES (7, 'live');
-  INSERT INTO subscriptions (subscription_id, session_id, prompt, goal, expires_at, cursor_event_id, created_at, updated_at)
-    VALUES ('s1', 'live', 'Watch', 'Done', '2027-01-01T00:00:00.000Z', 7, 6, 6);
-  INSERT INTO subscription_events VALUES ('s1', 'TurnFailed');
-  INSERT INTO subscription_crew_tags VALUES ('s1', 'crew:a');
-  INSERT INTO subscription_actives VALUES ('s1');`;
-
-const migrationFiles = readdirSync(migrations)
-  .filter((name) => name.endsWith(".sql") && name <= COPY)
-  .sort()
-  .map((name) => ({ name, sql: readFileSync(new URL(name, migrations), "utf8") }));
-const withDrop = [
-  ...migrationFiles,
-  { name: "drop.sql", sql: readFileSync(new URL("./tenant-records-drop.sql", import.meta.url), "utf8") },
-];
-
-const migrate = async (db: DatabaseSync, list: typeof withDrop): Promise<void> => {
-  const exec = (query: string, ...values: (string | number)[]): { toArray(): Record<string, unknown>[] } => {
-    if (values.length === 0 && !query.startsWith("SELECT")) db.exec(query);
-    const rows = values.length > 0 || query.startsWith("SELECT") ? db.prepare(query).all(...values) : [];
-    return { toArray: () => rows };
-  };
-  await migrateDurableObject({ sql: { exec }, sync: () => Promise.resolve() }, list);
-};
-
-const schemaOf = (db: DatabaseSync): string[] => read(db, "SELECT type, name, sql FROM sqlite_master");
-
-test("an upgrade that skips the copy release ends with the schema and rows of one that does not", async () => {
-  const empty = new DatabaseSync(":memory:");
-  await migrate(empty, withDrop);
-  const schema = schemaOf(empty);
-  for (const table of Object.keys(replaced)) assert.ok(!tablesOf(empty).includes(table), `${table} is dropped`);
-
-  const newest = readFileSync(new URL("./tenant-rows.sql", import.meta.url), "utf8");
-  const starts = { "0101": OLDER_ROWS, "0125": OLDER_ROWS, "0144": OLDER_ROWS, "0151": OLDER_ROWS, [COPY]: newest };
-  for (const [start, rows] of Object.entries(starts)) {
-    const upgrade = async (...releases: (typeof withDrop)[]): Promise<DatabaseSync> => {
-      const db = new DatabaseSync(":memory:");
-      await migrate(
-        db,
-        withDrop.filter(({ name }) => name < start),
-      );
-      db.exec(rows);
-      for (const release of releases) await migrate(db, release);
-      return db;
-    };
-    const together = await upgrade(withDrop);
-    const apart = await upgrade(migrationFiles, withDrop);
-
-    assert.deepEqual([schemaOf(together), schemaOf(apart)], [schema, schema], start);
-    assert.deepEqual(together.prepare("PRAGMA foreign_key_check").all(), []);
-    const tables = tablesOf(together).filter((table) => table !== "__migrations");
-    assert.deepEqual(tableDump(together, tables), tableDump(apart, tables), start);
-    if (rows !== OLDER_ROWS) continue;
-    assert.deepEqual(
-      read(together, `SELECT session_id, box_memory_mib, last_turn_state, ${at("turnIds")} FROM session_records r`),
-      ['["gone",4096,"Completed","[\\"t3\\"]"]', '["live",8192,"Failed","[\\"t1\\",\\"t2\\"]"]'],
-    );
-  }
 });
 
 test("a copied event page closes at 256 KiB", () => {

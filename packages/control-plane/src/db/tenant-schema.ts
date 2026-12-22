@@ -1707,6 +1707,18 @@ export const triggerHandovers = sqliteTable(
   (table) => [index("trigger_handovers_session").on(table.sessionId)],
 );
 
+export const triggerReusedNames = sqliteTable(
+  "trigger_reused_names",
+  {
+    triggerId: text("trigger_id")
+      .notNull()
+      .primaryKey()
+      .references((): AnySQLiteColumn => triggers.triggerId, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+  },
+  (table) => [unique().on(table.name)],
+);
+
 export const triggerScheduleDues = sqliteTable(
   "trigger_schedule_dues",
   {
