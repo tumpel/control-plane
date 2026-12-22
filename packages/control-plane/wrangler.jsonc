@@ -149,6 +149,7 @@
         "RELEASES_BUCKET_NAME": "tumpel-releases-dev",
         "SESSION_ARCHIVE_QUEUE": "tumpel-session-archive-dev",
         "METRICS_DATASET": "tumpel_metrics_dev",
+        "TUMPEL_TABLE_COPY": true,
         "GITHUB_API_ORIGIN": "https://api.github.com",
         "GITHUB_WEB_ORIGIN": "https://github.com",
         "OPENROUTER_ORIGIN": "https://openrouter.ai",
