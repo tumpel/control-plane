@@ -161,9 +161,12 @@ test("a stopped session takes its scheduled turn from its snapshot, and is archi
     await run.api.DELETE("/v1/triggers/{triggerId}", { params: { path: { triggerId: last.triggerId } } }),
     "DELETE /v1/triggers/{triggerId}",
   );
-  while (must(await run.api.GET("/v1/sessions/{sessionId}", session), "GET session").state !== "Archived") {
-    await setTimeout(100);
+  let state = "Stopped";
+  for (let attempt = 1; attempt <= 10 && state !== "Archived"; attempt += 1) {
+    await setTimeout(attempt * 100);
+    state = must(await run.api.GET("/v1/sessions/{sessionId}", session), "GET session").state;
   }
+  assert.equal(state, "Archived");
 });
 
 test("turns that wait behind another each run on the model they were sent with", async () => {

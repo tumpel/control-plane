@@ -255,14 +255,14 @@ const activeSubscriptionFor = (db: SubscriptionDb, session: SQLWrapper | string)
   );
 };
 
-const liveTriggersFor = (db: SubscriptionDb, session: string) =>
+export const liveTargets = (db: SubscriptionDb, where: SQL) =>
   db
-    .select({ present })
+    .select({ sessionId: triggerSessionTargets.sessionId })
     .from(triggerSessionTargets)
     .innerJoin(triggers, eq(triggers.triggerId, triggerSessionTargets.triggerId))
     .where(
       and(
-        eq(triggerSessionTargets.sessionId, session),
+        where,
         or(
           ne(triggers.source, "Schedule"),
           and(
@@ -611,7 +611,8 @@ export abstract class TenantSubscriptions extends TenantSessions {
 
   protected awaitsTurn(sessionId: string): boolean {
     const db = durableDb(this.ctx.storage, tenantSchema);
-    return this.subscribed(sessionId) || liveTriggersFor(db, sessionId).get() !== undefined;
+    const targeted = liveTargets(db, eq(triggerSessionTargets.sessionId, sessionId));
+    return this.subscribed(sessionId) || targeted.get() !== undefined;
   }
 
   protected override startTags(startedBy: Session["startedBy"], tags: string[]): string[] {
@@ -694,7 +695,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
                 ),
               ),
           ),
-          notExists(liveTriggersFor(db, event.sessionId)),
+          notExists(liveTargets(db, eq(triggerSessionTargets.sessionId, event.sessionId))),
           notExists(
             db
               .select({ present })
