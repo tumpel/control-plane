@@ -19,7 +19,7 @@ const USAGE = {
 };
 const DISK = { diskAvailableMib: 200_000, diskFloorMib: 16_384 };
 
-export type Held = { sessionIds: string[]; turnIds: string[] };
+export type Held = { sessionIds: string[]; turnIds: string[]; claudeSetupIds?: string[] };
 
 export type Channel = {
   welcome: Promise<Extract<ControlEnvelope, { type: "Welcome" }>>;
@@ -112,7 +112,7 @@ export const dial = ({ origin, hostId, key, guestProtocol, received = 0 }: Diall
       write({ type: "Frame", seq: sent, ack: cursor, message });
       return frame.promise;
     },
-    beat: ({ sessionIds, turnIds }, memoryAvailableMib = USAGE.memoryAvailableMib) => {
+    beat: ({ sessionIds, turnIds, claudeSetupIds = [] }, memoryAvailableMib = USAGE.memoryAvailableMib) => {
       const answered = Promise.withResolvers<void>();
       beats.push(answered);
       write({
@@ -121,7 +121,7 @@ export const dial = ({ origin, hostId, key, guestProtocol, received = 0 }: Diall
         usage: { ...USAGE, memoryAvailableMib },
         heldSessionIds: sessionIds,
         heldTurnIds: turnIds,
-        heldClaudeSetupIds: [],
+        heldClaudeSetupIds: claudeSetupIds,
         ack: cursor,
         telemetry: { instruments: [], samples: [], turns: [] },
         ...DISK,

@@ -36,6 +36,18 @@ export const boxSuspends = sqliteTable("box_suspends", {
   boxId: text("box_id").notNull(),
 });
 
+export const cancelledStartDeliveries = sqliteTable(
+  "cancelled_start_deliveries",
+  {
+    sessionId: text("session_id").primaryKey(),
+    triggerId: text("trigger_id")
+      .notNull()
+      .references((): AnySQLiteColumn => triggers.triggerId, { onDelete: "cascade" }),
+    deliveryId: text("delivery_id").notNull(),
+  },
+  (table) => [unique().on(table.triggerId, table.deliveryId)],
+);
+
 export const changeMerges = sqliteTable(
   "change_merges",
   {
@@ -340,6 +352,17 @@ export const hostDrains = sqliteTable("host_drains", {
   revokeAt: integer("revoke_at").notNull(),
   settlesAs: text("settles_as").notNull(),
 });
+
+export const hostHeldBoxes = sqliteTable(
+  "host_held_boxes",
+  {
+    hostId: text("host_id")
+      .notNull()
+      .references((): AnySQLiteColumn => hostReports.hostId, { onDelete: "cascade" }),
+    holderId: text("holder_id").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.hostId, table.holderId] })],
+);
 
 export const hostReports = sqliteTable("host_reports", {
   hostId: text("host_id").primaryKey(),
