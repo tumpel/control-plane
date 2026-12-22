@@ -356,3 +356,23 @@ test("under Failing a trigger that starts a session is refused, and one that tar
     { on: "f".repeat(64), prompt: "targeting", layers: [] },
   );
 });
+
+test("a host that asks right after a release is published gets that release and its supervisor", async () => {
+  const release = localRelease();
+  const [supervisor] = release.supervisors;
+  const publishSupervisor = (version: string) => {
+    const supervisors = [{ ...supervisor, downloadUrl: `https://releases.example/${version}` }];
+    const manifest = { ...release, releaseVersion: version, supervisors };
+    return env.RELEASES.put(CURRENT_RELEASE_KEY, new TextEncoder().encode(JSON.stringify(manifest)));
+  };
+  const ask = async (): Promise<unknown[]> => {
+    const current = await worker.fetch("http://api.localhost/v1/releases/current");
+    const { releaseVersion } = (await current.json()) as { releaseVersion: string };
+    const download = await worker.fetch("http://api.localhost/v1/releases/supervisor/Amd64", { redirect: "manual" });
+    return [releaseVersion, download.headers.get("location")];
+  };
+  await publishSupervisor("0.1.0");
+  assert.deepEqual(await ask(), ["0.1.0", "https://releases.example/0.1.0"]);
+  await publishSupervisor("0.2.0");
+  assert.deepEqual(await ask(), ["0.2.0", "https://releases.example/0.2.0"]);
+});
