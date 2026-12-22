@@ -811,7 +811,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       .orderBy(asc(configSets.position))
       .all();
     const { imageDigest, kernelDigest, manifestDigest, ...build } = row;
-    const base =
+    const base: SetupBuild["base"] =
       kernelDigest === null || manifestDigest === null
         ? null
         : { architecture: PREBUILD_ARCHITECTURE, imageDigest, kernelDigest, manifestDigest };
