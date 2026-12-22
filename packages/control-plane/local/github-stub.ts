@@ -33,7 +33,7 @@ export const listenGitHubStub = async (): Promise<string> => {
   const bearer = (incoming: IncomingMessage, token: string): boolean =>
     incoming.headers.authorization === `Bearer ${token}`;
 
-  const answer = (incoming: IncomingMessage, outgoing: ServerResponse): void => {
+  const answer = async (incoming: IncomingMessage, outgoing: ServerResponse): Promise<void> => {
     const route = `${incoming.method} ${new URL(incoming.url ?? "/", origin).pathname}`;
     if (/^POST \/app-manifests\/[^/]+\/conversions$/.test(route)) {
       return reply(outgoing, 201, {
