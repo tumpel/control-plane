@@ -225,6 +225,7 @@ export const enrolHost = async (env: Env, body: HostEnrol, now: number): Promise
           ),
           placement: columnDefault("placement", hostsTable.placement),
           runtime: columnDefault("runtime", hostsTable.runtime),
+          weight: columnDefault("weight", hostsTable.weight),
         })
         .from(enrolmentTokens)
         .where(unusedTokens(byHash, now)),
@@ -474,6 +475,7 @@ export const patchHost = async (
       memoryOversubscriptionPercent: patch.memoryOversubscriptionPercent,
       diskOversubscriptionPercent: patch.diskOversubscriptionPercent,
       placement: patch.placement,
+      weight: patch.weight,
       runtime: patch.runtime === undefined ? undefined : JSON.stringify({ ...host.runtime, ...patch.runtime }),
       updatedAt: laterThan(now),
     })
