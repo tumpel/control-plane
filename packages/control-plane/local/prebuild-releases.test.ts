@@ -199,16 +199,19 @@ test("an install script installs the CLI of the release it was served from after
   t.after(() => downloads.close());
   const directory = await mkdtemp(join(tmpdir(), "tumpel-install-"));
   t.after(() => rm(directory, { recursive: true }));
+  const origin = `http://127.0.0.1:${(downloads.address() as AddressInfo).port}`;
   const release = localRelease();
-  const publishCli = async (path: string): Promise<void> => {
-    const downloadUrl = `http://127.0.0.1:${(downloads.address() as AddressInfo).port}${path}`;
-    const sha256 = createHash("sha256").update(`binary of ${path}`).digest("hex");
-    const clis = release.clis.map((cli) => ({ ...cli, sha256, downloadUrl }));
-    await env.RELEASES.put(CURRENT_RELEASE_KEY, new TextEncoder().encode(JSON.stringify({ ...release, clis })));
+  const [cli] = release.clis;
+  const sha256 = (binary: string): string => createHash("sha256").update(binary).digest("hex");
+  const first = {
+    ...cli,
+    downloadUrl: `${origin}/first?'$(false)$&`,
+    sha256: sha256("binary of /first?'$(false)$&"),
   };
-  await publishCli("/first?'$(false)$&");
+  await env.RELEASES.put(CURRENT_RELEASE_KEY, new TextEncoder().encode(JSON.stringify({ ...release, clis: [first] })));
   const script = await (await worker.fetch("http://api.localhost/v1/releases/install.sh")).text();
-  await publishCli("/second");
+  const second = { ...cli, downloadUrl: `${origin}/second`, sha256: sha256("binary of /second") };
+  await env.RELEASES.put(CURRENT_RELEASE_KEY, new TextEncoder().encode(JSON.stringify({ ...release, clis: [second] })));
   await promisify(execFile)("sh", ["-c", script], {
     env: { PATH: process.env.PATH, TUMPEL_INSTALL_DIR: directory },
   });
