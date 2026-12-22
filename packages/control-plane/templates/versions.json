@@ -28,5 +28,10 @@
     "prebuildTemplateId": "rust",
     "prebuildTemplateVersion": 2,
     "digest": "ddfa5b1a818af82412b027b5c9c3cf5575fe01bfd6441a044a65f1ed4aee0e13"
+  },
+  {
+    "prebuildTemplateId": "npm",
+    "prebuildTemplateVersion": 3,
+    "digest": "e5de5a928e584f7d24ba55ba719efd0f7de83fbb60995762cd1b48c0f58d9e64"
   }
 ]

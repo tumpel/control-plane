@@ -2,6 +2,7 @@ import { createHash, generateKeyPairSync, verify } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { newId } from "../src/id.ts";
+import { LOCAL_NODE_VERSION } from "./release.ts";
 
 const APP = { id: 1, slug: "tumpel-local", clientId: "Iv1.tumpel-local", botId: 900 };
 const USER = { id: 1001, login: "local-user", type: "User" };
@@ -13,8 +14,13 @@ const DEVCONTAINER = JSON.stringify({
   customizations: { tumpel: { prebuild: { cacheKey: { files: ["package-lock.json"] } } } },
 });
 const sha = (of: string): string => createHash("sha1").update(of).digest("hex");
+const BLOBS: Record<string, string> = {
+  [sha(DEVCONTAINER)]: DEVCONTAINER,
+  [sha(LOCAL_NODE_VERSION)]: LOCAL_NODE_VERSION,
+};
 const TREE = [
   { path: ".devcontainer/devcontainer.json", type: "blob", sha: sha(DEVCONTAINER) },
+  { path: ".nvmrc", type: "blob", sha: sha(LOCAL_NODE_VERSION) },
   { path: "package-lock.json", type: "blob", sha: sha("package-lock.json") },
 ];
 
@@ -85,8 +91,9 @@ export const listenGitHubStub = async (): Promise<string> => {
     if (route === `${REPOSITORY_ROUTE}/git/trees/${sha("tree")}` && bearer(incoming, installationToken)) {
       return reply(outgoing, 200, { tree: TREE, truncated: false });
     }
-    if (route === `${REPOSITORY_ROUTE}/git/blobs/${sha(DEVCONTAINER)}` && bearer(incoming, installationToken)) {
-      return reply(outgoing, 200, { content: Buffer.from(DEVCONTAINER).toString("base64"), encoding: "base64" });
+    const blob = BLOBS[route.replace(`${REPOSITORY_ROUTE}/git/blobs/`, "")];
+    if (blob !== undefined && bearer(incoming, installationToken)) {
+      return reply(outgoing, 200, { content: Buffer.from(blob).toString("base64"), encoding: "base64" });
     }
     reply(outgoing, 404, { message: `the GitHub stub does not answer ${route}` });
   };
