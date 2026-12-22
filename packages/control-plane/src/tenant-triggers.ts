@@ -29,6 +29,7 @@ import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import type { NewTenantEvent } from "./tenant-events.ts";
 import { nextScheduleDue, type ScheduleWhen } from "./tenant-schedules.ts";
 import type { Claim, StartInput, TurnSettled } from "./tenant-sessions.ts";
+import { liveTargets } from "./tenant-subscriptions.ts";
 import { TenantWebhooks } from "./tenant-webhooks.ts";
 import { type ConditionRow, conditionRows, conditionsOf } from "./trigger-match.ts";
 import { REPEATED_NON_TRANSIENT_FAILURE_LIMIT, triggerFailureRefusal } from "./turn-failures.ts";
@@ -294,20 +295,11 @@ export abstract class TenantTriggers extends TenantWebhooks {
   }
 
   private retireTargets(sessionId: string): void {
-    const db = this.db();
-    const deleted = db
-      .delete(triggers)
-      .where(
-        inArray(
-          triggers.triggerId,
-          db
-            .select({ triggerId: triggerSessionTargets.triggerId })
-            .from(triggerSessionTargets)
-            .where(eq(triggerSessionTargets.sessionId, sessionId)),
-        ),
-      )
-      .returning({ source: triggers.source })
-      .all();
+    const targets = this.db()
+      .select({ triggerId: triggerSessionTargets.triggerId })
+      .from(triggerSessionTargets)
+      .where(eq(triggerSessionTargets.sessionId, sessionId));
+    const deleted = this.removeTriggers(inArray(triggers.triggerId, targets));
     if (deleted.some(({ source }) => source === "Schedule")) this.scheduleAlarmDirty = true;
   }
 
@@ -393,6 +385,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
           .where(eq(tenantSchema.triggerScheduleDues.triggerId, triggerId))
           .run();
         db.insert(tenantSchema.triggerSchedulePauses).values({ triggerId, pausedAt: now }).run();
+        if (current.sessionId !== undefined) this.restartStoppedTimer(current.sessionId, now);
       } else {
         db.delete(tenantSchema.triggerSchedulePauses)
           .where(eq(tenantSchema.triggerSchedulePauses.triggerId, triggerId))
@@ -517,19 +510,19 @@ export abstract class TenantTriggers extends TenantWebhooks {
   }
 
   protected deleteTrigger(triggerId: string): boolean {
-    return this.removeTrigger(triggerId) !== undefined;
+    return this.removeTriggers(eq(triggers.triggerId, triggerId)).length > 0;
   }
 
-  private removeTrigger(triggerId: string): { source: string } | undefined {
-    return this.db()
-      .delete(triggers)
-      .where(eq(triggers.triggerId, triggerId))
-      .returning({ source: triggers.source })
-      .get();
+  protected removeTriggers(where: SQL): { source: string }[] {
+    const db = this.db();
+    const targeted = liveTargets(db, where).all();
+    const removed = db.delete(triggers).where(where).returning({ source: triggers.source }).all();
+    for (const { sessionId } of targeted) this.restartStoppedTimer(sessionId, Date.now());
+    return removed;
   }
 
   protected deleteConfigTrigger(triggerId: string): TriggerRouteDelta {
-    const removed = this.removeTrigger(triggerId);
+    const [removed] = this.removeTriggers(eq(triggers.triggerId, triggerId));
     if (removed === undefined || removed.source === "Schedule") return null;
     return { kind: "Drop", triggerId };
   }
@@ -807,18 +800,19 @@ export abstract class TenantTriggers extends TenantWebhooks {
     now: number,
     remove: boolean,
   ): boolean {
-    const claimed = this.db()
+    const db = this.db();
+    const due = and(eq(triggerScheduleDues.triggerId, triggerId), eq(triggerScheduleDues.dueAt, deliveryId));
+    if (remove || source.when.kind === "At") {
+      const claimed = db.select({ triggerId: triggerScheduleDues.triggerId }).from(triggerScheduleDues).where(due);
+      return this.removeTriggers(inArray(triggers.triggerId, claimed)).length > 0;
+    }
+    const claimed = db
       .delete(triggerScheduleDues)
-      .where(and(eq(triggerScheduleDues.triggerId, triggerId), eq(triggerScheduleDues.dueAt, deliveryId)))
+      .where(due)
       .returning({ triggerId: triggerScheduleDues.triggerId })
       .get();
     if (claimed === undefined) return false;
-    if (remove || source.when.kind === "At") {
-      this.deleteTrigger(triggerId);
-      return true;
-    }
-    this.db()
-      .insert(triggerScheduleDues)
+    db.insert(triggerScheduleDues)
       .values({ triggerId, dueAt: nextScheduleDue(source.when, now) })
       .run();
     return true;
@@ -1043,6 +1037,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
           .where(eq(tenantSchema.triggers.triggerId, triggerId))
           .run();
         this.scheduleAlarmDirty = true;
+        this.restartStoppedTimer(settled.sessionId, now);
         this.appendEvent(
           {
             event: "TriggerStartRefused",

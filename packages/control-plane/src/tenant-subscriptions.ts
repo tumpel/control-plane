@@ -256,6 +256,34 @@ const activeSubscriptionFor = (db: SubscriptionDb, session: SQLWrapper | string)
   );
 };
 
+export const liveTargets = (db: SubscriptionDb, where: SQL) =>
+  db
+    .select({ sessionId: triggerSessionTargets.sessionId })
+    .from(triggerSessionTargets)
+    .innerJoin(triggers, eq(triggers.triggerId, triggerSessionTargets.triggerId))
+    .where(
+      and(
+        where,
+        or(
+          ne(triggers.source, "Schedule"),
+          and(
+            exists(
+              db
+                .select({ present })
+                .from(triggerScheduleDues)
+                .where(eq(triggerScheduleDues.triggerId, triggers.triggerId)),
+            ),
+            notExists(
+              db
+                .select({ present })
+                .from(triggerSchedulePauses)
+                .where(eq(triggerSchedulePauses.triggerId, triggers.triggerId)),
+            ),
+          ),
+        ),
+      ),
+    );
+
 const listedEvents = (db: SubscriptionDb, subscriptionId: string | typeof subscriptions.subscriptionId) =>
   db
     .select({ event: subscriptionEvents.event })
@@ -582,6 +610,12 @@ export abstract class TenantSubscriptions extends TenantSessions {
     );
   }
 
+  protected awaitsTurn(sessionId: string): boolean {
+    const db = durableDb(this.ctx.storage, tenantSchema);
+    const targeted = liveTargets(db, eq(triggerSessionTargets.sessionId, sessionId));
+    return this.subscribed(sessionId) || targeted.get() !== undefined;
+  }
+
   protected override startTags(startedBy: Session["startedBy"], tags: string[]): string[] {
     if (startedBy.kind !== "Turn") return [...new Set(tags)].sort();
     return [...new Set([...this.crewTagsOf(startedBy.sessionId), ...tags])].sort();
@@ -662,34 +696,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
                 ),
               ),
           ),
-          notExists(
-            db
-              .select({ present })
-              .from(triggerSessionTargets)
-              .innerJoin(triggers, eq(triggers.triggerId, triggerSessionTargets.triggerId))
-              .where(
-                and(
-                  eq(triggerSessionTargets.sessionId, event.sessionId),
-                  or(
-                    ne(triggers.source, "Schedule"),
-                    and(
-                      exists(
-                        db
-                          .select({ present })
-                          .from(triggerScheduleDues)
-                          .where(eq(triggerScheduleDues.triggerId, triggers.triggerId)),
-                      ),
-                      notExists(
-                        db
-                          .select({ present })
-                          .from(triggerSchedulePauses)
-                          .where(eq(triggerSchedulePauses.triggerId, triggers.triggerId)),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-          ),
+          notExists(liveTargets(db, eq(triggerSessionTargets.sessionId, event.sessionId))),
           notExists(
             db
               .select({ present })
@@ -1080,7 +1087,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
   }
 
   private lastActiveGone(row: SubscriptionRow, now: number): void {
-    if (row.state === "Active" && !this.subscribed(row.sessionId)) this.restartStoppedTimer(row.sessionId, now);
+    if (row.state === "Active") this.restartStoppedTimer(row.sessionId, now);
   }
 
   private openSubscriptions(sessionId: string): SubscriptionRow[] {
