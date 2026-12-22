@@ -137,7 +137,6 @@ export const checkOnboarding = async (
   url: URL,
   repository: string,
   branch: string | undefined,
-  now: number,
 ): Promise<Outcome<OnboardingCheck> | { ok: false; response: Response }> => {
   const token = await installationToken(env, caller, url, repository, { contents: "read" });
   if (!token.ok) return token;
@@ -169,7 +168,6 @@ export const previewPrebuild = async (
   caller: Caller,
   url: URL,
   request: PrebuildPreviewRequest,
-  now: number,
 ): Promise<Outcome<PrebuildPreview> | { ok: false; response: Response }> => {
   const token = await installationToken(env, caller, url, request.repository, { contents: "read" });
   if (!token.ok) return token;
@@ -242,7 +240,7 @@ export const handlePrebuilds = async (
   if (preview) {
     const body = await parseBody(request, PreviewRequestSchema, "prebuilds.preview");
     if (!body.ok) return body.response;
-    return answer(await previewPrebuild(env, caller, url, body.value, Date.now()));
+    return answer(await previewPrebuild(env, caller, url, body.value));
   }
   if (collection) {
     const query = PagedPrebuildListQuerySchema.safeParse(queryOf(url, ["limit"]));
