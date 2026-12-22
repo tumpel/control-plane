@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { inputDigest } from "../packages/control-plane/src/input-digest.ts";
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "prebuild.mjs");
 
@@ -23,7 +24,7 @@ const prebuild = (root, step) => {
 
 const read = (workspace, file) => readFileSync(join(workspace, file), "utf8").trim();
 
-test("start skips the install on the recorded digest and installs again once the lockfile changes", () => {
+test("start skips the install on the recorded digest and installs again once the lockfile changes", async () => {
   const root = mkdtempSync(join(tmpdir(), "prebuild-"));
   const workspace = join(root, "root/workspace");
   mkdirSync(join(workspace, ".devcontainer"), { recursive: true });
@@ -44,7 +45,8 @@ test("start skips the install on the recorded digest and installs again once the
   prebuild(root, "run");
   assert.equal(read(workspace, "installs.log"), "install");
   const recorded = read(workspace, ".git/tumpel-prebuild-input");
-  assert.match(recorded, /^[0-9a-f]{64}$/);
+  const lockBlob = spawnSync("git", ["rev-parse", "HEAD:package-lock.json"], { cwd: workspace, encoding: "utf8" });
+  assert.equal(recorded, await inputDigest([{ path: "package-lock.json", blobSha: lockBlob.stdout.trim() }]));
 
   writeFileSync(join(workspace, "README.md"), "unrelated");
   git(workspace, "add", "README.md");

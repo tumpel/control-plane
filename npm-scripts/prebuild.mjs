@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-import { spawn, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
   DEVCONTAINER_PATHS,
@@ -88,28 +89,41 @@ const checkout = (workspace) => {
     );
 };
 
-const git = (workspace, args, input) => {
-  const result = spawnSync("git", args, { cwd: workspace, input, encoding: "utf8", maxBuffer: Infinity });
-  if (result.error) die(`git ${args.join(" ")} could not run (${result.error.message}) in ${workspace}`);
-  if (result.status !== 0) die(`git ${args.join(" ")} in ${workspace} failed: ${result.stderr.trim()}`);
-  return result.stdout;
+const matchedPaths = (workspace, patterns) =>
+  new Promise((resolveList) => {
+    const matched = new Set();
+    let pending = "";
+    const listing = spawn("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+      cwd: workspace,
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    listing.stdout.setEncoding("utf8");
+    listing.stdout.on("data", (chunk) => {
+      const entries = (pending + chunk).split("\0");
+      pending = entries.pop();
+      for (const path of entries) if (keyFiles([{ path, blobSha: "" }], patterns).length > 0) matched.add(path);
+    });
+    listing.on("error", (error) => die(`git ls-files could not run (${error.message}) in ${workspace}`));
+    listing.on("close", (code) => {
+      if (code !== 0) die(`git ls-files in ${workspace} exited with ${code}`);
+      resolveList([...matched]);
+    });
+  });
+
+const blobSha = (path) => {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (stat === undefined || stat.isDirectory()) return undefined;
+  const content = stat.isSymbolicLink() ? readlinkSync(path, { encoding: "buffer" }) : readFileSync(path);
+  return createHash("sha1").update(`blob ${content.length}\0`).update(content).digest("hex");
 };
 
 const checkoutDigest = async (workspace, devcontainer) => {
-  const paths = git(workspace, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
-    .split("\0")
-    .filter((path) => path !== "" && existsSync(join(workspace, path)));
-  const matched = keyFiles(
-    [...new Set(paths)].map((path) => ({ path, blobSha: "" })),
-    devcontainer.cacheKey ?? [],
-  ).map(({ path }) => path);
-  const blobShas =
-    matched.length === 0
-      ? []
-      : git(workspace, ["hash-object", "--stdin-paths"], `${matched.join("\n")}\n`)
-          .trim()
-          .split("\n");
-  return inputDigest(matched.map((path, index) => ({ path, blobSha: blobShas[index] })));
+  const paths = await matchedPaths(workspace, devcontainer.cacheKey ?? []);
+  const files = paths.flatMap((path) => {
+    const sha = blobSha(join(workspace, path));
+    return sha === undefined ? [] : [{ path, blobSha: sha }];
+  });
+  return inputDigest(files);
 };
 
 const workspaceOf = () => {

@@ -7020,19 +7020,18 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (prebuildInputDigest === undefined || !IN_FLIGHT.includes(turn.state) || turn.box_id !== session.box_id) return;
     const { sessionPrebuildBoots, sessionPrebuildCheckouts } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
-    const sessionId = session.session_id;
-    this.ctx.storage.transactionSync(() => {
-      const booted = db
-        .select({ sessionId: sessionPrebuildBoots.sessionId })
-        .from(sessionPrebuildBoots)
-        .where(eq(sessionPrebuildBoots.sessionId, sessionId))
-        .get();
-      if (booted === undefined) return;
-      db.insert(sessionPrebuildCheckouts)
-        .values({ sessionId, inputDigest: prebuildInputDigest })
-        .onConflictDoUpdate({ target: sessionPrebuildCheckouts.sessionId, set: { inputDigest: prebuildInputDigest } })
-        .run();
-    });
+    db.insert(sessionPrebuildCheckouts)
+      .select(
+        db
+          .select({
+            sessionId: sessionPrebuildBoots.sessionId,
+            inputDigest: boundValue("input_digest", prebuildInputDigest),
+          })
+          .from(sessionPrebuildBoots)
+          .where(eq(sessionPrebuildBoots.sessionId, session.session_id)),
+      )
+      .onConflictDoUpdate({ target: sessionPrebuildCheckouts.sessionId, set: { inputDigest: prebuildInputDigest } })
+      .run();
   }
 
   private snapshotAsked(turnId: string): boolean {
