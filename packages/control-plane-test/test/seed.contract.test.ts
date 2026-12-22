@@ -9,7 +9,7 @@ after(() => run.ledger.clear(run.api));
 
 test("a seeded profile reads back under the run prefix and its ledger removes every record", async () => {
   const seeded = { ...run, ledger: new Ledger() };
-  const { personas, secretSets } = await seed(seeded, profile("session"));
+  const { personas, secretSets } = await seed(seeded, profile("persona"));
   const listed = async () => ({
     personas: must(
       await run.api.GET("/v1/personas", { params: { query: { search: run.prefix } } }),
@@ -29,7 +29,7 @@ test("a seeded profile reads back under the run prefix and its ledger removes ev
   assert.deepEqual(before.personas[0]?.personaId, personas.agent?.personaId);
   assert.deepEqual(
     before.secretSets.map(({ name, keys }) => ({ name, keys: keys.map((key) => key.name).toSorted() })),
-    [{ name: `${run.prefix}agent`, keys: ["ANTHROPIC_API_KEY", "GITHUB_TOKEN"] }],
+    [{ name: `${run.prefix}agent`, keys: ["ANTHROPIC_API_KEY"] }],
   );
 
   await seeded.ledger.clear(run.api);

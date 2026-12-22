@@ -49,7 +49,8 @@ export const listenGitHubStub = async (): Promise<string> => {
     }
     if (route === `GET /users/${APP.slug}[bot]`) return reply(outgoing, 200, { id: APP.botId });
     if (route === "POST /login/oauth/access_token") return reply(outgoing, 200, { access_token: userToken });
-    if (route === "GET /user" && bearer(incoming, userToken)) return reply(outgoing, 200, USER);
+    if (route === "GET /user" && incoming.headers.authorization?.startsWith("Bearer "))
+      return reply(outgoing, 200, USER);
     if (route === "GET /user/installations" && bearer(incoming, userToken)) {
       return reply(outgoing, 200, { installations: [INSTALLATION] });
     }

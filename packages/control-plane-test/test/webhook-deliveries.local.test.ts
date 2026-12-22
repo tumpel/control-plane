@@ -15,7 +15,7 @@ after(() => run.ledger.clear(run.api));
 type Delivery = { body: string; signature: string };
 
 test("a webhook endpoint receives the tenant's StartRefused event, signed with the tenant's webhook key", async () => {
-  const { personas } = await seed(run, profile("session"));
+  const { personas } = await seed(run, profile("persona"));
   const personaId = personas.agent?.personaId ?? "";
   const delivered = Promise.withResolvers<Delivery>();
   const receiver = createServer(
