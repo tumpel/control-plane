@@ -38,7 +38,6 @@ import { REPEATED_NON_TRANSIENT_FAILURE_LIMIT, triggerFailureRefusal } from "./t
 import {
   insertWakeSchedule,
   insertWakeTrigger,
-  startsSession,
   triggerOfSchedule,
   triggerOfWake,
   updateWakeSchedule,
@@ -177,12 +176,7 @@ const selectTriggerRows = (db: DurableDb<typeof tenantSchema>, triggerId: string
     .leftJoin(triggerScheduleDues, eq(triggerScheduleDues.triggerId, triggers.triggerId))
     .leftJoin(triggerSchedulePauses, eq(triggerSchedulePauses.triggerId, triggers.triggerId))
     .leftJoin(triggerScheduleLastRuns, eq(triggerScheduleLastRuns.triggerId, triggers.triggerId))
-    .where(
-      and(
-        startsSession(db, triggers.triggerId),
-        triggerId === undefined ? undefined : eq(triggers.triggerId, triggerId),
-      ),
-    )
+    .where(triggerId === undefined ? undefined : eq(triggers.triggerId, triggerId))
     .orderBy(triggers.createdAt, triggers.triggerId)
     .all();
 };
@@ -414,8 +408,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
         createdAt: triggers.createdAt,
         updatedAt: triggers.updatedAt,
       })
-      .from(triggers)
-      .where(startsSession(db, triggers.triggerId));
+      .from(triggers);
     return unionAll(starting, ...this.wakeArms()).as("listed");
   }
 
@@ -535,8 +528,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       if (refused !== null) return refused;
     }
     const wokenId = sessionId ?? handover?.sessionId;
-    const taken = wokenId === undefined ? this.startingNameTaken(create.name) : this.triggerNameTaken(create.name);
-    if (taken) return { kind: "NameTaken" };
+    if (this.triggerNameTaken(create.name)) return { kind: "NameTaken" };
     const triggerId = newId();
     if (wokenId === undefined) {
       this.records.transaction(() => this.insertTrigger(triggerId, create, principalId, now));
@@ -686,7 +678,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     if (current.sessionId !== undefined || current.handover !== undefined) return { kind: "Targeted" };
     if (patch.personaId !== undefined && !this.personaHeld(patch.personaId)) return { kind: "PersonaNotFound" };
     const { name = current.name } = patch;
-    if (name !== current.name && this.startingNameTaken(name)) return { kind: "NameTaken" };
+    if (name !== current.name && this.triggerNameTaken(name)) return { kind: "NameTaken" };
     const writtenAt = Math.max(now, Date.now());
     this.records.transaction(() =>
       this.replaceTrigger(
@@ -709,11 +701,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
 
   private removeStarting(triggerId: string): { source: string } | undefined {
     const db = this.db();
-    return db
-      .delete(triggers)
-      .where(and(eq(triggers.triggerId, triggerId), startsSession(db, triggers.triggerId)))
-      .returning({ source: triggers.source })
-      .get();
+    return db.delete(triggers).where(eq(triggers.triggerId, triggerId)).returning({ source: triggers.source }).get();
   }
 
   protected deleteConfigTrigger(triggerId: string): TriggerRouteDelta {
@@ -780,7 +768,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       ...db
         .select({ triggerId: triggerScheduleDues.triggerId, dueAt: triggerScheduleDues.dueAt })
         .from(triggerScheduleDues)
-        .where(and(lte(triggerScheduleDues.dueAt, dueBy), startsSession(db, triggerScheduleDues.triggerId)))
+        .where(lte(triggerScheduleDues.dueAt, dueBy))
         .all(),
       ...db
         .select({ triggerId: wakeSchedules.triggerId, dueAt: wakeSchedules.dueAt })
@@ -1012,14 +1000,9 @@ export abstract class TenantTriggers extends TenantWebhooks {
     return held !== undefined;
   }
 
-  private triggerNameTaken(name: string): boolean {
+  protected triggerNameTaken(name: string): boolean {
     const listed = this.listedTriggers();
     return this.db().select().from(listed).where(eq(listed.name, name)).get() !== undefined;
-  }
-
-  protected startingNameTaken(name: string): boolean {
-    const held = this.db().select().from(triggers).where(eq(triggers.name, name)).get();
-    return held !== undefined || this.triggerNameTaken(name);
   }
 
   private insertTrigger(triggerId: string, trigger: TriggerCreate, principalId: string, now: number): void {
@@ -1165,7 +1148,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     const db = this.db();
     const wake = wakeSchedule(db, triggerId);
     if (wake !== null) return wake.state === "Armed";
-    const due = and(eq(triggerScheduleDues.triggerId, triggerId), startsSession(db, triggerScheduleDues.triggerId));
+    const due = eq(triggerScheduleDues.triggerId, triggerId);
     return db.select().from(triggerScheduleDues).where(due).get() !== undefined;
   }
 

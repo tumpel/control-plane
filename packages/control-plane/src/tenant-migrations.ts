@@ -174,6 +174,7 @@ import tenant0167 from "../migrations/tenant/0167_crew_read_indexes.sql";
 import tenant0168 from "../migrations/tenant/0168_session_disk_images.sql";
 import tenant0169 from "../migrations/tenant/0169_turn_costs.sql";
 import tenant0170 from "../migrations/tenant/0170_offer_tries.sql";
+import tenant0171 from "../migrations/tenant/0171_leave_old_tenant_tables.sql";
 import type { Migration } from "./durable-migrate";
 
 export const TENANT_MIGRATIONS: readonly Migration[] = [
@@ -353,4 +354,5 @@ export const TENANT_MIGRATIONS: readonly Migration[] = [
   { name: "0168_session_disk_images", sql: tenant0168 },
   { name: "0169_turn_costs", sql: tenant0169 },
   { name: "0170_offer_tries", sql: tenant0170 },
+  { name: "0171_leave_old_tenant_tables", sql: tenant0171 },
 ];
