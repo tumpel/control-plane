@@ -14,7 +14,6 @@ import {
   wakeSchedules,
 } from "./db/tenant-schema.ts";
 import { RUNNING_BUILD_STATES } from "./prebuild-rules.ts";
-import { startsSession } from "./wake-records.ts";
 
 export const MAX_DELETION_SEND_ATTEMPTS = 10;
 export const PLATFORM_ALARM_RETRY_LIMIT = 6;
@@ -34,7 +33,7 @@ const earliestDueAt = (storage: AlarmStorage, { sessionDueTimes, pushRecoveryAt,
   const due = db
     .select({ dueAt: triggerScheduleDues.dueAt })
     .from(triggerScheduleDues)
-    .where(and(startsSession(db, triggerScheduleDues.triggerId), isLaterText(triggerScheduleDues.dueAt)))
+    .where(isLaterText(triggerScheduleDues.dueAt))
     .orderBy(triggerScheduleDues.dueAt)
     .limit(1)
     .get();

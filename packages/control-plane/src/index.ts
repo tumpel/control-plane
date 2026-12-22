@@ -305,7 +305,6 @@ export interface Env extends SignerEnv, MetricSinkEnv {
   TUMPEL_SETTINGS: unknown;
   TUMPEL_LIMITS: unknown;
   TUMPEL_RECOVERY?: unknown;
-  TUMPEL_TABLE_COPY?: boolean;
   TENANT_READ_RATE: RateLimit;
   TENANT_WRITE_RATE: RateLimit;
   WEBHOOK_RATE: RateLimit;
@@ -2304,39 +2303,10 @@ const handleRecovery = async (request: Request, _url: URL, env: Env): Promise<Re
   }
 };
 
-const noSuchRoute = (request: Request, url: URL): Response =>
-  problem(404, {
-    code: "NotFound",
-    title: "No such route",
-    detail: `No route for ${request.method} ${url.pathname}`,
-    fix: "Call /healthz or an operation of the tumpel contract in typespec",
-  });
-
-const handleTableCopy = async (request: Request, url: URL, env: Env): Promise<Response> => {
-  if (env.TUMPEL_TABLE_COPY !== true) return noSuchRoute(request, url);
-  const caller = await deviceCaller(request, env);
-  if (caller instanceof Response) return caller;
-  const refused = ownerRequired(caller, "ops.tableCopy");
-  if (refused !== null) return refused;
-  const tenant = env.TENANT.getByName(caller.tenantId);
-  const table = url.searchParams.get("table");
-  if (table === null) return json(await tenant.tableCopyList());
-  const page = await tenant.tableCopyPage(table, url.searchParams.get("after") ?? "");
-  return page === null
-    ? problem(404, {
-        code: "NotFound",
-        title: "No such table",
-        detail: `${table} is not one of the compared tables`,
-        fix: "Call GET /ops/table-copy without a table to list them",
-      })
-    : json(page);
-};
-
 type Route = (request: Request, url: URL, env: Env) => Promise<Response>;
 
 const ROUTES: Record<string, Route> = {
   "POST /ops/recovery": handleRecovery,
-  "GET /ops/table-copy": handleTableCopy,
   [`POST ${SIGN_UP_PATH}`]: handleSignUp,
   "GET /v1/whoami": (request, _url, env) => handleWhoami(request, env),
   "GET /v1/whoami/tenants": handleListTenants,
@@ -2463,7 +2433,12 @@ const routeRequest = async (request: Request, url: URL, env: Env): Promise<Respo
   if (wantsHtml(request)) {
     return htmlPage(env, url, 404, (links) => noSuchPage(links, url.pathname));
   }
-  return noSuchRoute(request, url);
+  return problem(404, {
+    code: "NotFound",
+    title: "No such route",
+    detail: `No route for ${request.method} ${url.pathname}`,
+    fix: "Call /healthz or an operation of the tumpel contract in typespec",
+  });
 };
 
 const dispatch = (request: Request, url: URL, env: Env): Promise<Response> =>

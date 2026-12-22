@@ -7,6 +7,31 @@ export { default } from "../src/index.ts";
 type TenantEnv = ConstructorParameters<typeof LiveTenant>[1];
 
 export class Tenant extends LiveTenant {
+  private readonly deleted = new Map<string, () => void>();
+
+  nextDeletion(storageKey: string): Promise<void> {
+    return new Promise((resolve) => this.deleted.set(storageKey, resolve));
+  }
+
+  override async deleteSnapshot(deletion: Parameters<LiveTenant["deleteSnapshot"]>[0]): Promise<void> {
+    await super.deleteSnapshot(deletion);
+    this.deleted.get(deletion.storageKey)?.();
+  }
+
+  deleteTriggerInNextStart(triggerId: string): void {
+    const { env } = this;
+    const { RELEASES: releases } = env;
+    const get = async (key: string): Promise<R2ObjectBody | null> => {
+      this.env = env;
+      this.deleteTrigger(triggerId);
+      return releases.get(key);
+    };
+    const RELEASES = new Proxy(releases, {
+      get: (bucket, name) => (name === "get" ? get : Reflect.get(bucket, name).bind(bucket)),
+    });
+    this.env = { ...env, RELEASES };
+  }
+
   refuseNextDelete(): void {
     const { env } = this;
     const { STORE } = env;
