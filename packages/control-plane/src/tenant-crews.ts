@@ -7,6 +7,7 @@ import * as tenantSchema from "./db/tenant-schema.ts";
 import { inJsonList } from "./db/values.ts";
 import { newId } from "./id.ts";
 import { keyset, NAMED_ORDER, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
+import { UNNAMED_MODEL } from "./persona-model.ts";
 import { TenantRecallWebhooks } from "./recall-webhooks.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { uniquely } from "./unique-write.ts";
@@ -25,7 +26,11 @@ const toCrew = (row: CrewRow, members: CrewMemberRow[], arbiterId: string | null
     tenantId: row.tenantId,
     name: row.name,
     foremanPersonaId: row.foremanPersonaId,
-    members: members.map(({ personaId, model, description }) => ({ personaId, model, description })),
+    members: members.map(({ personaId, model, modelNamed, description }) => ({
+      personaId,
+      model: modelNamed === 1 ? model : undefined,
+      description,
+    })),
     picker: arbiterId === null ? { kind: "Foreman" } : { kind: "Arbiter", arbiterId },
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -176,7 +181,16 @@ export abstract class TenantCrews extends TenantRecallWebhooks {
     }
     if (picker.kind === "Arbiter") db.insert(crewArbiters).values({ crewId: id, arbiterId: picker.arbiterId }).run();
     crew.members.forEach(({ personaId, model, description }, position) => {
-      db.insert(crewMembers).values({ crewId: id, personaId, model, description, position }).run();
+      db.insert(crewMembers)
+        .values({
+          crewId: id,
+          personaId,
+          model: model ?? UNNAMED_MODEL,
+          modelNamed: Number(model !== undefined),
+          description,
+          position,
+        })
+        .run();
     });
     return id;
   }
@@ -204,7 +218,7 @@ export abstract class TenantCrews extends TenantRecallWebhooks {
         foremanPersonaId: personaId(crew.foremanPersonaName),
         members: crew.members.map(({ personaName, model, description }) => ({
           personaId: personaId(personaName),
-          model,
+          ...(model === undefined ? {} : { model }),
           description,
         })),
         picker:

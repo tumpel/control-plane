@@ -43,12 +43,16 @@ import {
   type StoredOffer,
   sequence,
   TOOLS_CHANNEL_PROTOCOL,
+  UNNAMED_MODEL_CHANNEL_PROTOCOL,
+  UNNAMED_MODEL_GUEST_PROTOCOL,
 } from "./protocol.ts";
+
+type Abilities = { antigravity?: boolean; unnamedModel?: boolean };
 
 export type ControlConnection =
   | { phase: "AwaitingHello"; nonce: string }
-  | { phase: "Welcoming"; protocolVersion: number; cursor: number; antigravity?: boolean }
-  | { phase: "Open"; protocolVersion: number; cursor: number; replayedThrough: number; antigravity?: boolean }
+  | ({ phase: "Welcoming"; protocolVersion: number; cursor: number } & Abilities)
+  | ({ phase: "Open"; protocolVersion: number; cursor: number; replayedThrough: number } & Abilities)
   | { phase: "Closed" };
 
 export type OpenConnection = Extract<ControlConnection, { phase: "Open" }>;
@@ -218,6 +222,8 @@ const spokenAt = (
     if (message.type === "ClaudeSetupBoxOffer" && message.harness === "Antigravity")
       return { type: "ClaudeSetupBoxDiscard", claudeSetupId: message.claudeSetupId, boxId: message.boxId };
   }
+  if (message.type === "TurnOffer" && message.model === undefined && connection.unnamedModel !== true)
+    return { type: "TurnWithdrawn", turnId: message.turnId };
   if (message.type === "TurnOffer" && protocolVersion >= LIFECYCLE_CHANNEL_PROTOCOL) {
     const { boxRetention: _retention, idleSeconds: _idle, maxIdleSeconds: _maxIdle, ...offer } = message;
     return offer;
@@ -373,17 +379,20 @@ const hello = async (
     if (refused !== null) return refused;
   }
   const guest = envelope.guestProtocol;
-  const antigravity =
-    channelProtocol >= ANTIGRAVITY_CHANNEL_PROTOCOL &&
+  const speaks = (channelNeeded: number, guestNeeded: number): boolean =>
+    channelProtocol >= channelNeeded &&
     guest !== undefined &&
-    guest.guestProtocolOldest <= ANTIGRAVITY_GUEST_PROTOCOL &&
-    guest.guestProtocolVersion >= ANTIGRAVITY_GUEST_PROTOCOL;
+    guest.guestProtocolOldest <= guestNeeded &&
+    guest.guestProtocolVersion >= guestNeeded;
+  const antigravity = speaks(ANTIGRAVITY_CHANNEL_PROTOCOL, ANTIGRAVITY_GUEST_PROTOCOL);
+  const unnamedModel = speaks(UNNAMED_MODEL_CHANNEL_PROTOCOL, UNNAMED_MODEL_GUEST_PROTOCOL);
   return {
     connection: {
       phase: "Welcoming",
       protocolVersion: channelProtocol,
       cursor: envelope.resendFrom - 1,
       ...(antigravity ? { antigravity } : {}),
+      ...(unnamedModel ? { unnamedModel } : {}),
     },
     event: {
       kind: "Welcomed",

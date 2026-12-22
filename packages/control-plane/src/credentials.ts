@@ -151,7 +151,7 @@ export const credentialProblem = (
       code: "ModelUnsupported",
       title: "Model not supported by the harness",
       detail: `${harness} does not run model ${refusal.model} with ${refusal.credentialKind} ${refusal.name} of ${owner}; it runs ${refusal.allowed.join(", ")}`,
-      fix: `Name one of those models, then ${retry}`,
+      fix: `Name one of those models, in the request or in the persona's harness settings file, then ${retry}`,
     };
   }
   return {
