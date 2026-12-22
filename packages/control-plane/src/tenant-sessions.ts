@@ -2113,7 +2113,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const host = await this.hostName(tenantId, hostId);
     const detail = `host ${host} ran short of memory with ${memoryAvailableMib} MiB free, under the ${HOST_PRESSURE_FLOOR_MIB} MiB floor, so the control plane evicted the session's box while the turn ran; the next turn resumes from the snapshot of its work`;
     this.markSuspend(youngest);
-    const cancel = () => this.host(hostId).send({ type: "TurnCancel", turnId: youngest.turn_id });
     await this.failTurn(
       tenantId,
       youngest.turn_id,
@@ -2123,7 +2122,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       "Stopping",
       undefined,
       undefined,
-      cancel,
+      true,
     );
   }
 
@@ -6715,7 +6714,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     tenantId: string,
     turn: TurnRow,
     now: number,
-    cancel: (() => Promise<unknown>) | undefined,
+    cancels: boolean,
     record: (ended: EndedTranscript) => { entered: SessionState; emit: boolean; resetsAt: string | undefined },
   ): Promise<void> {
     const ended = await this.endedTranscript(tenantId, turn);
@@ -6737,14 +6736,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
       const next = this.takeNextWaiting(turn.session_id, now);
       const settled = this.records.presentSession(turn.session_id);
       const snapshots =
-        cancel === undefined &&
-        (settled.state === "Stopping" || (settled.state === "Idle" && next === null)) &&
+        ((settled.state === "Stopping" && !cancels) || (settled.state === "Idle" && next === null)) &&
         !this.snapshotLive(turn.turn_id);
       const request = snapshots ? this.addSnapshotRequest(tenantId, settled.sessionId, turn.turn_id) : null;
       return { next, resendScheduled, request };
     });
     if (advanced === null) return;
-    if (cancel !== undefined) await cancel();
+    if (cancels) await this.host(turn.host_id).send({ type: "TurnCancel", turnId: turn.turn_id });
     const { next, resendScheduled, request } = advanced;
     if (resendScheduled) await this.armAlarm();
     this.runningTails.delete(turn.turn_id);
@@ -6768,8 +6766,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
         tenantId,
         turn.turn_id,
         "TranscriptGap",
-        `the turn sent lines from lineSeq ${firstLineSeq}, but the control plane holds lines up to ${last}; the lines in between were lost on the channel, so send the turn again`,
+        `the turn sent lines from lineSeq ${firstLineSeq}, but the control plane holds lines up to ${last}; the lines in between were lost on the channel, so the control plane stopped the turn; send the turn again to continue from the work it did`,
         iso(now),
+        "Idle",
+        undefined,
+        undefined,
+        true,
       );
     }
     const fresh = texts.slice(last + 1 - firstLineSeq);
@@ -6844,7 +6846,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     sessionState: "Idle" | "Failed" | "Stopping" | ColdSessionState = "Idle",
     resetsAt?: string,
     advancesStreak?: boolean,
-    cancel?: () => Promise<unknown>,
+    cancels = false,
   ): Promise<void> {
     const turn = this.turnRow(turnId);
     if (turn === null || !IN_FLIGHT.includes(turn.state)) return;
@@ -6871,7 +6873,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       : { reason, detail, advancesStreak: streak };
     const now = Date.now();
     let buildFailed = false;
-    await this.endTurn(tenantId, turn, now, cancel, (ended) => {
+    await this.endTurn(tenantId, turn, now, cancels, (ended) => {
       this.recordTurnFailure(
         turn.session_id,
         turnId,
@@ -6882,7 +6884,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         now,
         failure.advancesStreak,
       );
-      if ((reason === "Cancelled" || reason === "Evicted") && turn.state === "Running")
+      if ((reason === "Cancelled" || cancels) && turn.state === "Running")
         this.records.updateTurn(turnId, { details: { cancelRequested: true } });
       const before = this.sessionRow(turn.session_id)?.state;
       const unborn = sessionState === "Idle" && turn.state === "Offered" && this.boxUnborn(turn);
