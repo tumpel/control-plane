@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { createECDH, generateKeyPairSync, randomBytes } from "node:crypto";
+import { EventEmitter, once } from "node:events";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { text } from "node:stream/consumers";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { TenantApiProtocol } from "@tumpel/schemas";
@@ -14,7 +18,7 @@ type LocalEnv = {
   RELEASES: { put(key: string, value: Uint8Array): Promise<unknown> };
   TENANT: { getByName(name: string): TenantStub };
 };
-type Usage = { counters: { measure: string; used: number }[] };
+type Point = { blobs: [metric: string, dimensions: string]; doubles: [value: number] };
 
 const ARCHIVED = 5000;
 const HELD = 14;
@@ -24,9 +28,47 @@ const SESSION_COLUMNS =
 const TURN_COLUMNS =
   "turn_id, session_id, box_id, prompt, state, line_count, created_at, updated_at, host_id, offer_sent";
 
+const points: Point[] = [];
+const requests = new EventEmitter();
+const server = createServer(async (incoming, outgoing) => {
+  const body = await text(incoming);
+  if (incoming.url === "/points") {
+    points.push(JSON.parse(body));
+    outgoing.end();
+  }
+  requests.emit(incoming.url ?? "", outgoing);
+});
+await once(server.listen(0, "127.0.0.1"), "listening");
+const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+const vapid = generateKeyPairSync("ec", {
+  namedCurve: "P-256",
+  publicKeyEncoding: { type: "spki", format: "der" },
+  privateKeyEncoding: { type: "pkcs8", format: "pem" },
+});
 const harness = createTestHarness({
   root: fileURLToPath(new URL("..", import.meta.url)),
-  workers: [{ configPath: "wrangler.jsonc", secrets: { SECRETS_KEK: randomBytes(32).toString("base64") } }],
+  workers: [
+    {
+      configPath: "wrangler.jsonc",
+      vars: { MISTRAL_CONSOLE_ORIGIN: origin },
+      secrets: {
+        SECRETS_KEK: randomBytes(32).toString("base64"),
+        VAPID_PUBLIC_KEY: vapid.publicKey.subarray(-65).toString("base64url"),
+        VAPID_PRIVATE_KEY: vapid.privateKey,
+        VAPID_SUBJECT: "mailto:push@localhost",
+      },
+      bindingOverrides: { METRICS: "metrics-recorder" },
+    },
+    {
+      config: {
+        name: "metrics-recorder",
+        main: "local/metrics-recorder.ts",
+        compatibility_date: "2026-10-01",
+        vars: { RECORDER_ORIGIN: origin },
+      },
+    },
+  ],
 });
 const worker = harness.getWorker();
 let env: LocalEnv;
@@ -38,17 +80,21 @@ const call = async (operation: string, input: object): Promise<Record<string, un
   return answer.result;
 };
 
-const store = async (statement: string): Promise<void> => {
-  await (await worker.getDurableObjectStorage("TENANT", { name: "tenant" })).exec(statement);
+const store = async (statement: string): Promise<unknown[]> =>
+  (await worker.getDurableObjectStorage("TENANT", { name: "tenant" })).exec(statement);
+
+const reported = async (metric: string, operation: string): Promise<number> => {
+  const at = points.findIndex(({ blobs }) => blobs[0] === metric && JSON.parse(blobs[1]).operation === operation);
+  const [point] = at === -1 ? [] : points.splice(at, 1);
+  if (point !== undefined) return point.doubles[0];
+  await once(requests, "/points");
+  return reported(metric, operation);
 };
 
-const rowsRead = async (): Promise<number> => {
-  await call("readUsage", {});
-  const { counters } = (await call("readUsage", {})).usage as Usage;
-  const counter = counters.find(({ measure }) => measure === "RowsRead");
-  assert.ok(counter);
-  return counter.used;
-};
+const rowsOf = async (operation: string): Promise<{ read: number; written: number }> => ({
+  read: await reported("controlplane.operation.rowsRead", operation),
+  written: await reported("controlplane.operation.rowsWritten", operation),
+});
 
 const heartbeat = (): Promise<unknown> =>
   call("hostHeartbeat", {
@@ -109,28 +155,33 @@ before(async () => {
   await store(turnsOf("elsewhere", "Running", 1));
 });
 
-after(() => harness.close());
+after(async () => {
+  await harness.close();
+  server.close();
+});
 
 test("a heartbeat reads the open sessions and the waiting turns, not the archived sessions", async () => {
   await heartbeat();
-  const start = await rowsRead();
+  await rowsOf("hostHeartbeat");
   await heartbeat();
-  const idle = (await rowsRead()) - start;
-  assert.ok(idle <= 200, `a heartbeat with nothing waiting read ${idle} rows`);
+  const idle = await rowsOf("hostHeartbeat");
+  assert.ok(idle.read > 0 && idle.read <= 200, `a heartbeat with nothing waiting read ${idle.read} rows`);
 
   await store(sessionsNamed("waiting", 4, "Stopped"));
   await store(turnsOf("waiting", "Offered", 0));
-  const queued = await rowsRead();
   await heartbeat();
-  const waiting = (await rowsRead()) - queued;
-  assert.ok(waiting <= 1500, `a heartbeat with four turns waiting read ${waiting} rows`);
+  const waiting = await rowsOf("hostHeartbeat");
+  assert.ok(
+    waiting.read > idle.read && waiting.read <= 1500,
+    `a heartbeat with four turns waiting read ${waiting.read} rows`,
+  );
 });
 
 test("a list by tag reads that tag's sessions and pages them newest first", async () => {
-  const start = await rowsRead();
   const first = await call("listSessions", { filter: { tags: ["crew-100"], limit: 5 } });
-  const read = (await rowsRead()) - start;
+  const { read } = await rowsOf("listSessions");
   const second = await call("listSessions", { filter: { tags: ["crew-100"], limit: 5, after: first.nextCursor } });
+  await rowsOf("listSessions");
 
   const ids = [first, second].map(({ sessions }) =>
     (sessions as { sessionId: string }[]).map(({ sessionId }) => sessionId),
@@ -140,5 +191,66 @@ test("a list by tag reads that tag's sessions and pages them newest first", asyn
     ["archived-802", "archived-801", "archived-800"],
   ]);
   assert.deepEqual([first.total, second.total, second.nextCursor], [8, 8, null]);
-  assert.ok(read <= 200, `a list by tag read ${read} rows`);
+  assert.ok(read > 0 && read <= 200, `a list by tag read ${read} rows`);
+});
+
+test("operations that interleave each report their own rows", async () => {
+  await store("INSERT INTO secret_sets (secret_set_id, name, created_at, updated_at) VALUES ('set', 'set', 1, 1)");
+  const asked = once(requests, "/api/vibe/sign-in");
+  const signingIn = call("startMistralSignIn", {
+    principalId: "principal",
+    input: { secretSetId: "set" },
+    now: Date.now(),
+  });
+  const [mistral] = await asked;
+  await call("listSessions", { filter: { order: "CreatedDescending", limit: 5 } });
+  const list = await rowsOf("listSessions");
+  mistral.end(
+    JSON.stringify({
+      process_id: "process",
+      sign_in_url: `${origin}/vibe/sign-in/process`,
+      poll_url: `${origin}/api/vibe/sign-in/process`,
+      expires_at: new Date(Date.now() + 600_000).toISOString(),
+    }),
+  );
+  await signingIn;
+  const signIn = await rowsOf("startMistralSignIn");
+
+  assert.ok(list.read >= ARCHIVED, `the list counts every session and reported ${list.read} rows read`);
+  assert.ok(signIn.read > 0 && signIn.read < ARCHIVED, `the sign-in reported ${signIn.read} rows read`);
+  assert.ok(signIn.written >= 2, `the sign-in stored two rows and reported ${signIn.written}`);
+});
+
+test("a push delivery reports its rows once it has stored the outcome of its request", async () => {
+  const now = Date.now();
+  await call("createPushSubscription", {
+    principalId: "principal",
+    subscription: {
+      endpoint: "https://push.invalid/device",
+      events: ["SubscriptionPaused"],
+      keys: {
+        p256dh: createECDH("prime256v1").generateKeys("base64url"),
+        auth: randomBytes(16).toString("base64url"),
+      },
+    },
+    now,
+  });
+  const { created } = await call("createSubscription", {
+    subscription: {
+      sessionId: "running-1",
+      prompt: "prompt",
+      goal: "goal",
+      events: ["TurnCompleted"],
+      crewTags: [],
+      expiresAt: new Date(now + 3_600_000).toISOString(),
+    },
+    now,
+  });
+  const { subscriptionId } = (created as { subscription: { subscriptionId: string } }).subscription;
+  await call("pauseSubscription", { subscriptionId, message: "paused", now });
+
+  const delivery = await rowsOf("deliverPushes");
+  const [stored] = await store("SELECT attempts FROM push_event_deliveries");
+  assert.equal((stored as { attempts: number }).attempts, 1);
+  assert.ok(delivery.written >= 2, `the delivery stored two updates and reported ${delivery.written} rows`);
 });

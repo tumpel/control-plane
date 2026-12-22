@@ -30,7 +30,7 @@ import {
   type SQL,
   sql,
 } from "drizzle-orm";
-import { z } from "zod";
+import type { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import { turnFailureDetail } from "./bounded-detail.ts";
 import type { ConfigWrite } from "./configs.ts";
@@ -68,8 +68,7 @@ import {
   windowStart,
 } from "./limits.ts";
 import { meteredState } from "./metered-state.ts";
-import { operationalIndex, writeOperationalMetric } from "./metrics-sink.ts";
-import { countingRows } from "./operation-rows.ts";
+import { reportingRows } from "./operation-rows.ts";
 import { keyset, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import { type StoredFile, type StoredPersona, StoredPersonaSchema } from "./persona-files";
 import type { WriteRateRefusal } from "./rate-limit.ts";
@@ -251,13 +250,6 @@ const storedLimitsOf = async (db: D1Database, tenantId: string, fallback: Tenant
 
 type WriteWindow = { start: number; writes: number };
 
-const HostMessageTypeSchema = z.object({ message: z.object({ type: z.string() }) });
-
-const operationDimensions = ({ operation, input }: TenantRequest): Record<string, string> => {
-  const sent = operation === "hostMessage" ? HostMessageTypeSchema.safeParse(input) : undefined;
-  return sent?.success ? { operation, message: sent.data.message.type } : { operation };
-};
-
 const UNMETERED = new Set(["readUsage", "readLimits", "setLimits"]);
 
 export class Tenant extends TenantArbiters {
@@ -291,7 +283,7 @@ export class Tenant extends TenantArbiters {
   async alarm(alarmInfo?: AlarmInvocationInfo): Promise<void> {
     await this.opened;
     if (this.recoveryHeld) return;
-    await this.reportingRows({ operation: "alarm" }, () => this.runAlarm(alarmInfo));
+    await reportingRows(this.env, this.tenantName(), { operation: "alarm" }, () => this.runAlarm(alarmInfo));
   }
 
   private async runAlarm(alarmInfo: AlarmInvocationInfo | undefined): Promise<void> {
@@ -747,21 +739,27 @@ export class Tenant extends TenantArbiters {
     return this.serve(request, operation);
   }
 
-  private reportingRows<Result>(dimensions: Record<string, string>, operation: () => Promise<Result>): Promise<Result> {
-    return countingRows(operation, ({ rowsRead, rowsWritten }) => {
-      const point = { index: operationalIndex(this.tenantName()), at: Date.now(), dimensions };
-      writeOperationalMetric(this.env, { ...point, metric: "controlplane.operation.rowsRead", value: rowsRead });
-      writeOperationalMetric(this.env, { ...point, metric: "controlplane.operation.rowsWritten", value: rowsWritten });
-    });
-  }
-
   private serve(request: TenantRequest, operation: string | null): Promise<TenantResponse> {
-    return this.reportingRows(operationDimensions(request), () => this.runOperation(request, operation));
+    const dimensions: Record<string, string> = { operation: request.operation };
+    const handlers: TenantHandlers = {
+      ...this.operations,
+      hostMessage: (input) => {
+        dimensions.message = input.message.type;
+        return this.operations.hostMessage(input);
+      },
+    };
+    return reportingRows(this.env, this.tenantName(), dimensions, () =>
+      this.runOperation(request, operation, handlers),
+    );
   }
 
-  private async runOperation(request: TenantRequest, operation: string | null): Promise<TenantResponse> {
+  private async runOperation(
+    request: TenantRequest,
+    operation: string | null,
+    handlers: TenantHandlers,
+  ): Promise<TenantResponse> {
     this.expireSubscriptions(Date.now());
-    const response = await serveTenantRequest(request, this.operations, () =>
+    const response = await serveTenantRequest(request, handlers, () =>
       this.ctx.abort("Tenant API reset onto the deployed code"),
     );
     await this.meterUsage(operation);

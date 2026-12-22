@@ -9,8 +9,6 @@ export const singleRow: SQL = sql`(values (1))`;
 
 export const rowId = (table: SQLiteTable): SQL<number> => sql<number>`${table}.rowid`;
 
-export const withoutIndex = (column: Column): SQL => sql`+${column}`;
-
 export const containsIgnoringCase = (column: Column, value: string): SQL =>
   sql`instr(lower(${column}), ${value.toLowerCase()}) > 0`;
 

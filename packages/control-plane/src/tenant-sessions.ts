@@ -97,7 +97,7 @@ import { accessTokenExpiry } from "./credential-file.ts";
 import { credentialProblem, type SecretMember } from "./credentials.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
-import { boundValue, inJsonList, rowId, singleRow, withoutIndex } from "./db/values.ts";
+import { boundValue, inJsonList, rowId, singleRow } from "./db/values.ts";
 import { deployDraining, type RunningTurns } from "./deploy-drain";
 import { generateDataKey, seal, unseal } from "./envelope.ts";
 import { EventAttachmentSchema, sendEvent } from "./event-sockets.ts";
@@ -157,6 +157,7 @@ import type { Env } from "./index";
 import { keyStoreOf } from "./key-store.ts";
 import { metricSink } from "./metrics-sink.ts";
 import { CHANGE_MERGED_METRIC, changeMergedPointOf } from "./metrics-store.ts";
+import { reportingRows } from "./operation-rows.ts";
 import {
   CREATED_ORDER,
   keyset,
@@ -2734,15 +2735,16 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return db
       .select({ turn_id: turns.turnId })
       .from(turns)
-      .innerJoin(sessions, eq(sessions.sessionId, turns.sessionId))
+      .crossJoin(sessions)
       .where(
         and(
+          eq(sessions.sessionId, turns.sessionId),
           eq(turns.hostId, hostId),
           eq(turns.state, "Offered"),
           eq(turns.offerSent, 0),
-          eq(withoutIndex(sessions.hostId), hostId),
+          eq(sessions.hostId, turns.hostId),
           eq(sessions.boxId, turns.boxId),
-          inArray(withoutIndex(sessions.state), ["Starting", "Running"]),
+          inArray(sessions.state, ["Starting", "Running"]),
           not(earlierInFlight(db)),
         ),
       )
@@ -3491,9 +3493,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const requests = db
       .select(getTableColumns(snapshotRequests))
       .from(snapshotRequests)
-      .innerJoin(sessions, eq(sessions.sessionId, snapshotRequests.sessionId))
+      .crossJoin(sessions)
       .where(
-        and(eq(withoutIndex(sessions.hostId), hostId), not(inJsonList(snapshotRequests.sessionId, heldSessionIds))),
+        and(
+          eq(sessions.sessionId, snapshotRequests.sessionId),
+          eq(sessions.hostId, hostId),
+          not(inJsonList(snapshotRequests.sessionId, heldSessionIds)),
+        ),
       )
       .all();
     if (requests.length > 0) {
@@ -3506,17 +3512,20 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private async releaseUnneededBoxes(hostId: string, heldSessionIds: string[]): Promise<void> {
-    const unneeded = selectSessions(durableDb(this.ctx.storage, tenantSchema))
+    const unneeded = durableDb(this.ctx.storage, tenantSchema)
+      .selectDistinct({ sessionId: sessions.sessionId, boxId: sessions.boxId })
+      .from(query`json_each(${JSON.stringify(heldSessionIds)}) as held`)
+      .crossJoin(sessions)
       .where(
         and(
-          eq(withoutIndex(listedSession.hostId), hostId),
-          inJsonList(listedSession.sessionId, heldSessionIds),
-          inArray(withoutIndex(listedSession.state), ["Stopped", "Archived"]),
+          eq(sessions.sessionId, query`held.value`),
+          eq(sessions.hostId, hostId),
+          inArray(sessions.state, ["Stopped", "Archived"]),
         ),
       )
       .all();
-    for (const session of unneeded) {
-      await this.host(hostId).send({ type: "BoxDiscard", sessionId: session.session_id, boxId: session.box_id });
+    for (const { sessionId, boxId } of unneeded) {
+      await this.host(hostId).send({ type: "BoxDiscard", sessionId, boxId });
     }
   }
 
@@ -4203,28 +4212,29 @@ export abstract class TenantSessions extends DurableObject<Env> {
       query<number>`sum(case when ${suspendedDisks.retainedAt} >= ${hostReports.heardAt} then ${mib} else 0 end)`;
     const retained = db
       .select({
-        hostId: sessions.hostId,
+        hostId: hostReports.hostId,
         diskMib: query<number>`sum(cast((${suspendedDisks.diskBytes} + ${MIB} - 1) / ${MIB} as integer))`.as(
           "retained_disk_mib",
         ),
         unreportedMemoryMib: unreported(boxMemory).as("unreported_memory_mib"),
         unreportedDiskMib: unreported(boxDisk).as("unreported_disk_mib"),
       })
-      .from(suspendedDisks)
+      .from(hostReports)
+      .crossJoin(sessions)
       .innerJoin(
-        sessions,
-        and(eq(sessions.sessionId, suspendedDisks.sessionId), eq(sessions.boxId, suspendedDisks.boxId)),
+        suspendedDisks,
+        and(eq(suspendedDisks.sessionId, sessions.sessionId), eq(suspendedDisks.boxId, sessions.boxId)),
       )
-      .innerJoin(hostReports, eq(hostReports.hostId, sessions.hostId))
       .leftJoin(sessionBoxMemory, eq(sessionBoxMemory.sessionId, sessions.sessionId))
       .leftJoin(sessionBoxDisk, eq(sessionBoxDisk.sessionId, sessions.sessionId))
       .where(
         and(
+          eq(sessions.hostId, hostReports.hostId),
           inArray(sessions.state, ["Suspended", "Stopping"]),
-          hostIds === null ? this.onReportedHost(sessions.hostId) : inJsonList(sessions.hostId, hostIds),
+          hostIds === null ? undefined : inJsonList(hostReports.hostId, hostIds),
         ),
       )
-      .groupBy(sessions.hostId)
+      .groupBy(hostReports.hostId)
       .as("retained_totals");
     return db
       .select({
@@ -6680,7 +6690,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (!storageFailed(error)) throw error;
       if (pending(this.turnRow(turnId))) {
         const detail = `object storage failed while the control plane prepared the turn's offer: ${error.message}; send the turn again`;
-        this.ctx.waitUntil(this.failTurn(tenantId, turnId, "StorageFailed", detail, iso(now)));
+        this.ctx.waitUntil(
+          reportingRows(this.env, tenantId, { operation: "failTurn" }, () =>
+            this.failTurn(tenantId, turnId, "StorageFailed", detail, iso(now)),
+          ),
+        );
       }
       return { kind: "Withdrawn" };
     });

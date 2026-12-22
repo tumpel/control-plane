@@ -15,6 +15,7 @@ import * as tenantSchema from "./db/tenant-schema.ts";
 import { inJsonList } from "./db/values.ts";
 import { fromBase64, seal, unseal } from "./envelope.ts";
 import { githubRepository } from "./github.ts";
+import { reportingRows } from "./operation-rows.ts";
 import { CREATED_ORDER, keyset, orderedBy, PAGE_LIMIT, pageOf, searched } from "./paging.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import type { NewTenantEvent } from "./tenant-events.ts";
@@ -370,7 +371,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
       }
       await this.armAlarm();
     };
-    this.pushing = deliver();
+    this.pushing = reportingRows(this.env, tenantId, { operation: "deliverPushes" }, deliver);
     return this.pushing;
   }
 
