@@ -96,7 +96,9 @@ const statusOf = (row: OpenRow, turns: readonly TurnRow[], silentSince: Readonly
     return heardAt === undefined ? { state, at: iso(at) } : { state: "Unknown", at: iso(Math.max(at, heardAt)) };
   };
   const { sessionId, name, hostId, personaId, repository, tags, lastTurnId } = row;
-  const session = shown(row.state, row.enteredAt, UNKNOWN_SESSION_STATES.includes(row.state) ? hostId : null);
+  const claimed = row.state === "Starting" ? turns.find(({ state }) => state === "Running") : undefined;
+  const { state, enteredAt } = claimed === undefined ? row : { state: claimed.state, enteredAt: claimed.updatedAt };
+  const session = shown(state, enteredAt, UNKNOWN_SESSION_STATES.includes(state) ? hostId : null);
   const last = turns.find(({ turnId }) => turnId === lastTurnId);
   const lastTurn =
     last === undefined

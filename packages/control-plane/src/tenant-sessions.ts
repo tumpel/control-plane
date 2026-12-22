@@ -261,6 +261,7 @@ import { armTenantAlarm } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import { type NewTenantEvent, storedPayload } from "./tenant-events.ts";
 import {
+  bootOf,
   emptySessionDetails,
   emptyTurnDetails,
   type FailedSnapshot,
@@ -276,6 +277,7 @@ import {
   type TriggerFiring,
   type TurnDetails,
   type TurnRecord,
+  toBoot,
   UNKNOWN_SESSION_STATES,
 } from "./tenant-records.ts";
 import {
@@ -1106,7 +1108,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private sessionRow(sessionId: string): SessionRow | null {
     const session = this.records.session(sessionId);
-    return session === null ? null : toSessionRow(session);
+    return session === null ? null : { ...toSessionRow(session), state: this.records.stateOf(session) };
   }
 
   private turnOf(turn: TurnRecord): TurnRow {
@@ -2029,7 +2031,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private async evictRunning(tenantId: string, hostId: string, memoryAvailableMib: number, now: number): Promise<void> {
     const [youngest] = this.records
       .openSessions(hostId)
-      .filter((session) => session.state === "Running")
+      .filter((session) => this.records.stateOf(session) === "Running")
       .flatMap((session) => this.runningTurn(session) ?? [])
       .sort((a, b) => b.updated_at - a.updated_at || (a.turn_id < b.turn_id ? 1 : -1));
     if (youngest === undefined) return;
@@ -4515,13 +4517,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return ran === null ? undefined : { hostId: ran.hostId, boxId };
   }
 
-  private storeDiskImage(sessionId: string, disk: DiskImage): void {
+  private forgetOldDiskImage(sessionId: string): void {
     const { sessionDiskImages } = tenantSchema;
-    const image = JSON.stringify(disk);
     durableDb(this.ctx.storage, tenantSchema)
-      .insert(sessionDiskImages)
-      .values({ sessionId, image })
-      .onConflictDoUpdate({ target: sessionDiskImages.sessionId, set: { image } })
+      .delete(sessionDiskImages)
+      .where(eq(sessionDiskImages.sessionId, sessionId))
       .run();
   }
 
@@ -4532,8 +4532,11 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .from(sessionDiskImages)
       .where(eq(sessionDiskImages.sessionId, sessionId))
       .get();
-    if (stored === undefined) return null;
-    const disk = DiskImageSchema.parse(JSON.parse(stored.image));
+    const { disk } =
+      stored === undefined
+        ? bootOf(this.records.presentSession(sessionId))
+        : { disk: DiskImageSchema.parse(JSON.parse(stored.image)) };
+    if (disk === undefined) return null;
     const objects = await Promise.all(diskImageKeys(disk).map((key) => this.env.RELEASES.head(key)));
     return objects.includes(null) ? null : disk;
   }
@@ -5357,7 +5360,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private sessionView(session: SessionRecord, updatedAt = this.updatedAtOf(session)): SessionView {
-    return { session, lastTurn: this.presentTurnRow(session.lastTurnId), updatedAt };
+    return { session: this.records.asClaimed(session), lastTurn: this.presentTurnRow(session.lastTurnId), updatedAt };
   }
 
   private updatedAtOf(session: SessionRecord): number {
@@ -5453,8 +5456,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const stale = this.staleHosts();
     const matches = (session: SessionRecord): boolean => {
       const { details } = session;
-      const shown =
-        UNKNOWN_SESSION_STATES.includes(session.state) && stale.has(session.hostId) ? "Unknown" : session.state;
+      const held = this.records.stateOf(session);
+      const shown = UNKNOWN_SESSION_STATES.includes(held) && stale.has(session.hostId) ? "Unknown" : held;
       const titled = (text: string): boolean =>
         [details.name, details.issue?.title].some((held) => held?.toLowerCase().includes(text));
       return (
@@ -6111,6 +6114,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.records.updateTurn(turnId, {
         phase: "Offered",
         unheldHeartbeats: 0,
+        boot: toBoot(boot === null ? {} : { disk: guest.disk }),
         details: {
           image: bootedImage(guest.image),
           offeredBoot: boot === null ? undefined : offeredBoot(boot),
@@ -6138,7 +6142,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         },
       });
       if (boot !== null) this.records.updateSession(session.session_id, { harnessVersion: guest.harnessVersion });
-      if (boot !== null && disk === null) this.storeDiskImage(session.session_id, guest.disk);
+      if (boot !== null && disk === null) this.forgetOldDiskImage(session.session_id);
       return true;
     });
     if (!handedOver) return { kind: "Withdrawn" };
@@ -6276,21 +6280,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
         base,
       },
     };
-  }
-
-  private recordBoot({ turn_id: turnId, session_id: sessionId }: TurnRow, retainedDisk: boolean, now: number): void {
-    const { offeredBoot: boot } = this.records.presentTurn(turnId).details;
-    if (boot === undefined) return;
-    this.records.updateTurn(turnId, { details: { offeredBoot: undefined } });
-    if (retainedDisk) return;
-    this.records.updateSession(sessionId, {
-      details: {
-        prebuildBoot: boot.kind === "Layer" ? boot.layer : undefined,
-        prebuildAbsence:
-          boot.kind === "Plain" ? { reason: boot.reason, detail: boot.detail, createdAt: now } : undefined,
-        checkoutDigest: undefined,
-      },
-    });
   }
 
   private async personaFiles(
@@ -6542,10 +6531,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const now = Date.now();
     this.records.transaction(() => {
-      this.records.updateTurn(turn.turn_id, { state: "Running", updatedAt: now });
-      if (this.records.presentSession(turn.session_id).state !== "Running")
+      this.records.updateTurn(turn.turn_id, {
+        state: "Running",
+        updatedAt: now,
+        details: message.retainedDisk === true ? { offeredBoot: undefined } : {},
+      });
+      if (this.sessionRow(turn.session_id)?.state !== "Running")
         this.records.updateSession(turn.session_id, { state: "Running", updatedAt: now });
-      this.recordBoot(turn, message.retainedDisk === true, now);
       this.appendEvent({ event: "TurnStarted", turnId: turn.turn_id, sessionId: turn.session_id }, now);
       this.prebuildBuilding(turn.session_id, now);
     });
@@ -6584,13 +6576,21 @@ export abstract class TenantSessions extends DurableObject<Env> {
     { prebuildInputDigest }: Extract<TurnEvent, { type: "TurnRepositoryReady" }>,
   ): void {
     if (!IN_FLIGHT.includes(turn.state) || turn.box_id !== session.box_id) return;
-    const { prebuildBoot, checkoutDigest } = this.records.presentSession(session.session_id).details;
-    this.records.updateSession(session.session_id, {
-      retainedDiskBytes: 0,
-      details: {
-        suspendedBox: undefined,
-        checkoutDigest: prebuildBoot === undefined ? undefined : (prebuildInputDigest ?? checkoutDigest),
-      },
+    this.records.transaction(() => {
+      this.releaseDisk(session.session_id);
+      const held = this.records.presentTurn(turn.turn_id);
+      const { offeredBoot } = held.details;
+      if (held.state === "Running" && offeredBoot !== undefined) {
+        if (offeredBoot.kind === "Layer" && prebuildInputDigest !== undefined)
+          this.records.updateTurn(held.turnId, {
+            boot: toBoot({ ...bootOf(held), checkoutDigest: prebuildInputDigest }),
+          });
+        return;
+      }
+      const { prebuildBoot, checkoutDigest } = this.records.presentSession(session.session_id).details;
+      this.records.updateSession(session.session_id, {
+        details: { checkoutDigest: prebuildBoot === undefined ? undefined : (prebuildInputDigest ?? checkoutDigest) },
+      });
     });
   }
 

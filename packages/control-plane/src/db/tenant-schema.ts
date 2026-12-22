@@ -1249,6 +1249,7 @@ export const sessionRecords = sqliteTable(
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
     details: text("details").notNull(),
+    boot: text("boot").notNull().default(sql`'{}'`),
   },
   (table) => [
     index("session_records_closed_created").on(table.createdAt, table.sessionId).where(sql`is_open = 0`),
@@ -1904,6 +1905,7 @@ export const turnRecords = sqliteTable("turn_records", {
   details: text("details").notNull(),
   costBasis: text("cost_basis").notNull().default(sql`'NotReported'`),
   costMicroUsd: integer("cost_micro_usd").notNull().default(sql`0`),
+  boot: text("boot").notNull().default(sql`'{}'`),
 });
 
 export const turnResends = sqliteTable(
