@@ -10,7 +10,7 @@ import {
   TriggerSummarySchema,
   type UpdateTriggerResultSchema,
 } from "@tumpel/schemas";
-import { and, count, eq, inArray, isNull, lte, ne, or, type SQL, sql } from "drizzle-orm";
+import { and, count, eq, inArray, isNull, lte, ne, type SQL, sql } from "drizzle-orm";
 import type { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
 import type { ConfigTrigger } from "./configs.ts";
@@ -264,24 +264,17 @@ export abstract class TenantTriggers extends TenantWebhooks {
 
   protected override retireSession(sessionId: string, by: "Stop" | "Archive"): void {
     super.retireSession(sessionId, by);
-    const { personStops } = tenantSchema;
-    if (by === "Archive" || !this.subscriptionOpen(sessionId)) {
-      this.db().delete(personStops).where(eq(personStops.sessionId, sessionId)).run();
-      this.retireTargets(sessionId);
-      return;
-    }
-    this.db().insert(personStops).values({ sessionId }).onConflictDoNothing().run();
+    const stoppedByPerson = by === "Stop" && this.subscriptionOpen(sessionId);
+    this.records.updateSession(sessionId, { details: { stoppedByPerson } });
+    if (!stoppedByPerson) this.retireTargets(sessionId);
   }
 
   protected override appendEvent(event: NewTenantEvent, now: number): number {
     if (event.event === "SubscriptionEnded" && !this.subscriptionOpen(event.sessionId)) {
-      const { personStops } = tenantSchema;
-      const stopped = this.db()
-        .delete(personStops)
-        .where(eq(personStops.sessionId, event.sessionId))
-        .returning({ sessionId: personStops.sessionId })
-        .get();
-      if (stopped !== undefined) this.retireTargets(event.sessionId);
+      if (this.records.presentSession(event.sessionId).details.stoppedByPerson) {
+        this.records.updateSession(event.sessionId, { details: { stoppedByPerson: false } });
+        this.retireTargets(event.sessionId);
+      }
     }
     return super.appendEvent(event, now);
   }
@@ -381,7 +374,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     if ((pause && source.state.kind === "Paused") || (!pause && source.state.kind === "Armed")) return current;
     const db = this.db();
     const dueAt = pause ? null : nextScheduleDue(source.when, now);
-    this.ctx.storage.transactionSync(() => {
+    this.records.transaction(() => {
       db.delete(tenantSchema.triggerScheduleFailures)
         .where(eq(tenantSchema.triggerScheduleFailures.triggerId, triggerId))
         .run();
@@ -419,12 +412,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     if (!this.personaHeld(create.personaId)) return { kind: "PersonaNotFound" };
     const { sessionId, handover } = create;
     if (handover !== undefined) {
-      const held = this.db()
-        .select({ sessionId: sessions.sessionId })
-        .from(sessions)
-        .where(eq(sessions.sessionId, handover.sessionId))
-        .get();
-      if (held === undefined) return { kind: "NotFound" };
+      if (this.records.session(handover.sessionId) === null) return { kind: "NotFound" };
     }
     if (sessionId !== undefined) {
       const refused = this.targetRefused(sessionId, create);
@@ -432,7 +420,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     }
     if (this.triggerNameTaken(create.name, null)) return { kind: "NameTaken" };
     const triggerId = newId();
-    this.ctx.storage.transactionSync(() => {
+    this.records.transaction(() => {
       this.insertTrigger(triggerId, create, principalId, now);
       if (sessionId !== undefined) this.db().insert(triggerSessionTargets).values({ triggerId, sessionId }).run();
       if (sessionId !== undefined && caller.kind === "Turn") {
@@ -444,33 +432,18 @@ export abstract class TenantTriggers extends TenantWebhooks {
 
   private targetRefused(sessionId: string, create: TriggerCreate): Exclude<Created, { kind: "Created" }> | null {
     const db = this.db();
-    const session = db
-      .select({
-        state: sessions.state,
-        personaId: sessions.personaId,
-        model: sessions.model,
-        modelSource: sessions.modelSource,
-      })
-      .from(sessions)
-      .where(eq(sessions.sessionId, sessionId))
-      .get();
-    if (session === undefined) return { kind: "NotFound" };
+    const session = this.records.session(sessionId);
+    if (session === null) return { kind: "NotFound" };
     if (session.state === "Archived") return { kind: "Archived" };
     if (session.state === "Failed") return { kind: "Failed" };
-    const model = session.modelSource === "Harness" ? undefined : session.model;
+    const model = session.details.modelSource === "Harness" ? undefined : session.model;
     const otherModel = model !== undefined && create.model !== undefined && create.model !== model;
     if (session.personaId !== create.personaId || otherModel) {
       return { kind: "SessionMismatch", personaId: session.personaId, model };
     }
     const { source } = create;
     if (source.kind === "Connector") {
-      const { sessionConnectors } = tenantSchema;
-      const attached = db
-        .select({ sessionId: sessionConnectors.sessionId })
-        .from(sessionConnectors)
-        .where(and(eq(sessionConnectors.sessionId, sessionId), eq(sessionConnectors.connectorId, source.connectorId)))
-        .get();
-      if (attached === undefined) return { kind: "ConnectorNotAttached" };
+      if (!session.details.connectorIds.includes(source.connectorId)) return { kind: "ConnectorNotAttached" };
     }
     if (source.kind === "Schedule") return null;
     const held = (where: SQL | undefined): number =>
@@ -501,7 +474,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     if (patch.personaId !== undefined && !this.personaHeld(patch.personaId)) return { kind: "PersonaNotFound" };
     if (patch.name !== undefined && this.triggerNameTaken(patch.name, triggerId)) return { kind: "NameTaken" };
     const writtenAt = Math.max(now, Date.now());
-    this.ctx.storage.transactionSync(() =>
+    this.records.transaction(() =>
       this.replaceTrigger(
         triggerId,
         { ...current, ...patch },
@@ -638,11 +611,11 @@ export abstract class TenantTriggers extends TenantWebhooks {
   private repeatedFire(trigger: Trigger, deliveryId: string, now: number): Fired | null {
     const { source } = trigger;
     if (source.kind !== "Schedule") {
-      const sessionId = this.startedFor(trigger.triggerId, deliveryId);
+      const sessionId = this.startedFor({ triggerId: trigger.triggerId, deliveryId });
       return sessionId === null ? null : { kind: "Repeated", sessionId };
     }
-    return this.ctx.storage.transactionSync<Fired | null>(() => {
-      const sessionId = this.startedFor(trigger.triggerId, deliveryId);
+    return this.records.transaction<Fired | null>(() => {
+      const sessionId = this.startedFor({ triggerId: trigger.triggerId, deliveryId });
       const delivered = source.lastRun.kind === "Ran" && Date.parse(source.lastRun.dueAt) >= Date.parse(deliveryId);
       if (sessionId === null && !delivered) return null;
       this.consumeScheduleDue(trigger.triggerId, source, deliveryId, now, false);
@@ -670,16 +643,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
       throw new Error(`schedule trigger ${trigger.triggerId} starts a session without a repository`);
     }
     const handover = trigger.handover;
-    const tags =
-      handover === undefined
-        ? []
-        : this.db()
-            .select({ tag: sessionTags.tag })
-            .from(sessionTags)
-            .where(eq(sessionTags.sessionId, handover.sessionId))
-            .orderBy(sessionTags.tag)
-            .all()
-            .map((row) => row.tag);
+    const tags = handover === undefined ? [] : (this.records.session(handover.sessionId)?.details.tags ?? []);
     const prompt =
       handover === undefined
         ? basePrompt
@@ -703,7 +667,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
         ? await this.startSession(tenantId, session, now, this.scheduleClaim(trigger, deliveryId, now))
         : await this.begin(tenantId, { ...session, hosts: await this.hostRecords(tenantId) }, now);
     if (begun.kind === "NotFound") {
-      const sessionId = this.startedFor(trigger.triggerId, deliveryId);
+      const sessionId = this.startedFor({ triggerId: trigger.triggerId, deliveryId });
       return sessionId === null ? { kind: "NotFound" } : { kind: "Repeated", sessionId };
     }
     const started = placed(begun, entry.harness);
@@ -723,12 +687,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     const scheduleClaim =
       trigger.source.kind === "Schedule" ? this.scheduleClaim(trigger, origin.deliveryId, now) : null;
     const claim: Claim = () => {
-      const session = this.db()
-        .select({ state: sessions.state })
-        .from(sessions)
-        .where(eq(sessions.sessionId, sessionId))
-        .get();
-      if (session === undefined) return { kind: "NotFound" };
+      if (this.records.session(sessionId) === null) return { kind: "NotFound" };
       if (scheduleClaim !== null) {
         const refused = scheduleClaim();
         taken = refused !== null;
@@ -741,10 +700,8 @@ export abstract class TenantTriggers extends TenantWebhooks {
     const hosts = await this.hostRecords(tenantId);
     const record = (turnId: string): void => {
       if (trigger.source.kind !== "Schedule" || trigger.source.when.kind !== "Cron") return;
-      this.db()
-        .insert(tenantSchema.turnTriggerOrigins)
-        .values({ turnId, triggerId: origin.triggerId, deliveryId: origin.deliveryId })
-        .run();
+      const { triggerId, deliveryId } = origin;
+      this.records.updateTurn(turnId, { details: { trigger: { triggerId, deliveryId } } });
     };
     const sent = await this.sendTurn(tenantId, sessionId, { prompt }, caller, hosts, now, claim, undefined, record);
     if (sent.kind === "Sent") return { kind: "Sent", sessionId, turnId: sent.turn.turnId };
@@ -763,7 +720,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     now: number,
     remove = false,
   ): Fired {
-    const recorded = this.ctx.storage.transactionSync(() => {
+    const recorded = this.records.transaction(() => {
       const { triggerArmers } = tenantSchema;
       const db = this.db();
       const held = db
@@ -965,31 +922,14 @@ export abstract class TenantTriggers extends TenantWebhooks {
 
   private scheduleTurnSettled(settled: TurnSettled, now: number): void {
     const db = this.db();
-    const folded = db
-      .select({ turnId: tenantSchema.turnFolds.turnId })
-      .from(tenantSchema.turnFolds)
-      .where(eq(tenantSchema.turnFolds.headTurnId, settled.turnId));
-    const turnOrigins = db
-      .select({ triggerId: tenantSchema.turnTriggerOrigins.triggerId })
-      .from(tenantSchema.turnTriggerOrigins)
-      .where(
-        or(
-          eq(tenantSchema.turnTriggerOrigins.turnId, settled.turnId),
-          inArray(tenantSchema.turnTriggerOrigins.turnId, folded),
-        ),
-      );
-    const firstTurn = db
-      .select({ turnId: tenantSchema.turns.turnId })
-      .from(tenantSchema.turns)
-      .where(eq(tenantSchema.turns.sessionId, settled.sessionId))
-      .orderBy(tenantSchema.turns.createdAt, sql`rowid`)
-      .limit(1);
-    const sessionOrigins = db
-      .select({ triggerId: tenantSchema.sessionTriggerOrigins.triggerId })
-      .from(tenantSchema.sessionTriggerOrigins)
-      .where(
-        and(eq(tenantSchema.sessionTriggerOrigins.sessionId, settled.sessionId), eq(sql`${settled.turnId}`, firstTurn)),
-      );
+    const { details } = this.records.presentSession(settled.sessionId);
+    const turn = this.records.turn(settled.turnId);
+    const settledTurns = turn === null ? [] : [turn, ...this.records.turns(turn.details.foldedTurnIds)];
+    const origins = [
+      ...settledTurns.flatMap(({ details: { trigger } }) => trigger ?? []),
+      ...(details.trigger !== undefined && details.turnIds[0] === settled.turnId ? [details.trigger] : []),
+    ].map(({ triggerId }) => triggerId);
+    if (origins.length === 0) return;
     const triggerIds = db
       .selectDistinct({ triggerId: tenantSchema.triggers.triggerId })
       .from(tenantSchema.triggers)
@@ -997,15 +937,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
         tenantSchema.triggerScheduleDues,
         eq(tenantSchema.triggerScheduleDues.triggerId, tenantSchema.triggers.triggerId),
       )
-      .where(
-        and(
-          eq(tenantSchema.triggers.source, "Schedule"),
-          or(
-            inArray(tenantSchema.triggers.triggerId, turnOrigins),
-            inArray(tenantSchema.triggers.triggerId, sessionOrigins),
-          ),
-        ),
-      )
+      .where(and(eq(tenantSchema.triggers.source, "Schedule"), inArray(tenantSchema.triggers.triggerId, origins)))
       .all()
       .map(({ triggerId }) => triggerId);
     if (triggerIds.length === 0) return;

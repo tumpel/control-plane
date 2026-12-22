@@ -72,7 +72,6 @@ const {
   prebuildSettings: settingsTable,
   secretSets,
   snapshotDeletions,
-  snapshots,
 } = tenantSchema;
 
 const DETAIL_MAX = ProblemSchema.shape.detail.maxLength;
@@ -229,7 +228,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
   ): Promise<TenantResult<"createPrebuildConfiguration">["created"]> {
     const { repository, branch, secretSetIds, principalId, now } = input;
     const prebuildConfigurationId = prebuildConfigurationIdOf(repository);
-    const created = this.ctx.storage.transactionSync(() => {
+    const created = this.records.transaction(() => {
       const existing = this.configOfRepository(repository);
       if (existing !== null)
         return { kind: "Exists" as const, prebuildConfiguration: this.presentConfiguration(existing) };
@@ -307,7 +306,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     patch,
     now,
   }: TenantInput<"updatePrebuildConfiguration">): TenantResult<"updatePrebuildConfiguration">["updated"] {
-    return this.ctx.storage.transactionSync(() => {
+    return this.records.transaction(() => {
       if (this.configRow(prebuildConfigurationId) === null) return { kind: "NotFound" as const };
       if (patch.secretSetIds !== undefined) {
         const refused = this.configurationSecretSetRefusal(patch.secretSetIds);
@@ -395,7 +394,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
   }: TenantInput<"setPrebuildConfigurationStatus">): Promise<
     TenantResult<"setPrebuildConfigurationStatus">["updated"]
   > {
-    const outcome = this.ctx.storage.transactionSync(() => {
+    const outcome = this.records.transaction(() => {
       if (this.configRow(prebuildConfigurationId) === null) return { kind: "NotFound" as const, running: null };
       if (status === "Active") {
         this.clearFailure(prebuildConfigurationId);
@@ -438,7 +437,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     now,
   }: TenantInput<"deletePrebuildConfiguration">): Promise<boolean> {
     const db = this.prebuildDb();
-    const outcome = this.ctx.storage.transactionSync(() => {
+    const outcome = this.records.transaction(() => {
       if (this.configRow(prebuildConfigurationId) === null) return null;
       const running = this.takeRunningBuild(prebuildConfigurationId);
       const prebuildIds = db
@@ -483,7 +482,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     deliveryId,
     now,
   }: TenantInput<"prebuildPushed">): Promise<boolean> {
-    const queued = this.ctx.storage.transactionSync(() => {
+    const queued = this.records.transaction(() => {
       const row = this.configOfRepository(repository);
       if (row === null || row.branch !== branch) return false;
       const trigger = {
@@ -508,7 +507,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
     const db = this.prebuildDb();
     if (db.select({ id: configs.prebuildConfigurationId }).from(configs).limit(1).get() === undefined) return 0;
     await this.holdBase(tenantId, baseImage);
-    const { dropped, written } = this.ctx.storage.transactionSync(() => {
+    const { dropped, written } = this.records.transaction(() => {
       db.insert(baseImages)
         .values({
           imageDigest: baseImage.imageDigest,
@@ -627,7 +626,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
   private async takeKeyRead(tenantId: string, read: typeof keyReads.$inferSelect, now: number): Promise<void> {
     const id = read.prebuildConfigurationId;
     const startedBy = PrebuildStartedBySchema.parse(JSON.parse(read.startedBy));
-    const row = this.ctx.storage.transactionSync(() => {
+    const row = this.records.transaction(() => {
       const taken = this.prebuildDb()
         .delete(keyReads)
         .where(and(eq(keyReads.prebuildConfigurationId, id), eq(keyReads.dueAt, read.dueAt)))
@@ -685,7 +684,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       return;
     }
     if (!restoresActive(PrebuildConfigurationStateSchema.parse(row.state), key, newestKey)) return;
-    this.ctx.storage.transactionSync(() => {
+    this.records.transaction(() => {
       if (!this.unchanged(row)) return;
       this.clearFailure(id);
       this.setConfigState(id, "Active", 0, now);
@@ -693,7 +692,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
   }
 
   private failKeyRead(row: ConfigRow, reason: FailingReason, detail: string, now: number): void {
-    this.ctx.storage.transactionSync(() => {
+    this.records.transaction(() => {
       if (!this.unchanged(row)) return;
       this.setPrebuildConfigurationFailing(row.prebuildConfigurationId, reason, detail, now);
     });
@@ -850,7 +849,10 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
         finishedAt: iso(now),
       })
       .run();
-    db.delete(snapshots).where(eq(snapshots.storageKey, stored.storageKey)).run();
+    const snapshots = this.records
+      .presentSession(sessionId)
+      .details.snapshots.filter(({ storageKey }) => storageKey !== stored.storageKey);
+    this.records.updateSession(sessionId, { details: { snapshots } });
     const older = db
       .select({ prebuildId: builds.prebuildId })
       .from(builds)

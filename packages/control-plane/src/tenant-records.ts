@@ -176,10 +176,9 @@ export type NewSessionRecord = Omit<
   SessionRecord,
   "isOpen" | "enteredAt" | "retainedDiskBytes" | "lastTurnId" | "lastTurnState" | "lastTurnAt"
 >;
-export type NewTurnRecord = Pick<
-  TurnRecord,
-  "turnId" | "sessionId" | "hostId" | "boxId" | "prompt" | "createdAt"
-> & { details: TurnDetails };
+export type NewTurnRecord = Pick<TurnRecord, "turnId" | "sessionId" | "hostId" | "boxId" | "prompt" | "createdAt"> & {
+  details: TurnDetails;
+};
 
 export type StoredEvent = {
   eventId: number;
@@ -257,9 +256,7 @@ const changedColumns = <Row extends { details: object }>(before: Row, after: Row
   const details = JSON.stringify(after.details);
   return {
     ...Object.fromEntries(
-      Object.entries(after).filter(
-        ([column, value]) => column !== "details" && value !== Reflect.get(before, column),
-      ),
+      Object.entries(after).filter(([column, value]) => column !== "details" && value !== Reflect.get(before, column)),
     ),
     ...(details === JSON.stringify(before.details) ? {} : { details }),
   };
@@ -392,7 +389,9 @@ export class TenantRecords {
         .onConflictDoUpdate({ target: eventPages.firstEventId, set: grown })
         .run();
     db.delete(eventPages)
-      .where(and(lt(eventPages.createdAt, last.createdAt - EVENT_RETENTION_MS), lt(eventPages.lastEventId, last.eventId)))
+      .where(
+        and(lt(eventPages.createdAt, last.createdAt - EVENT_RETENTION_MS), lt(eventPages.lastEventId, last.eventId)),
+      )
       .run();
   }
 

@@ -69,7 +69,7 @@ export const deliveryPrompt = (plan: string, tenantId: string, events: DeliveryE
   const parsed: TenantEvent[] = [];
   for (const row of events) {
     const event = TenantEventSchema.safeParse({
-      ...storedEvent(row.payload),
+      ...storedEvent(JSON.parse(row.payload)),
       eventId: row.event_id,
       tenantId,
       createdAt: row.created_at,

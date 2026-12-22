@@ -127,7 +127,7 @@ export abstract class TenantCrews extends TenantRecallWebhooks {
   protected writeCrew(tenantId: string, crewId: string | null, crew: CrewWrite, now: number): CrewWritten {
     const db = durableDb(this.ctx.storage, tenantSchema);
     const written = uniquely(() =>
-      this.ctx.storage.transactionSync((): CrewWritten => {
+      this.records.transaction((): CrewWritten => {
         const named = new Set([crew.foremanPersonaId, ...crew.members.map(({ personaId }) => personaId)]);
         const missing = [...named].find(
           (personaId) =>

@@ -307,7 +307,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
     const authSealed = unchanged
       ? existing.authSealed
       : await seal(dataKey, create.keys.auth, authContext(pushSubscriptionId));
-    this.ctx.storage.transactionSync(() => {
+    this.records.transaction(() => {
       const previous = db
         .select({ principalId: tenantSchema.pushSubscriptions.principalId })
         .from(tenantSchema.pushSubscriptions)
@@ -336,7 +336,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
 
   protected deletePushSubscription(principalId: string, pushSubscriptionId: string): boolean {
     const db = durableDb(this.ctx.storage, tenantSchema);
-    const deleted = this.ctx.storage.transactionSync(() => {
+    const deleted = this.records.transaction(() => {
       const owned = db
         .select({ pushSubscriptionId: pushSubscriptions.pushSubscriptionId })
         .from(pushSubscriptions)
@@ -382,7 +382,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
 
   private adoptLegacyPushes(now: number): void {
     const db = durableDb(this.ctx.storage, tenantSchema);
-    this.ctx.storage.transactionSync(() => {
+    this.records.transaction(() => {
       const due = db
         .select({ eventId: pushDeliveries.eventId, pushSubscriptionId: pushDeliveries.pushSubscriptionId })
         .from(pushDeliveries)
@@ -458,7 +458,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
       .limit(PUSH_ALARM_BATCH)
       .all();
     if (rows.length === 0) return;
-    this.ctx.storage.transactionSync(() => {
+    this.records.transaction(() => {
       for (const row of rows) {
         db.update(pushEventDeliveries)
           .set({ dueAt: now + PUSH_SEND_TIMEOUT_MS })
@@ -641,7 +641,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
   private retryPush(tenantId: string, row: PushWakeRow, detail: string, failedAt: number): void {
     const attempts = row.attempts + 1;
     const bounded = boundedTo(PushNotificationSchema.shape.body.maxLength, detail);
-    const updated = this.ctx.storage.transactionSync(() => {
+    const updated = this.records.transaction(() => {
       const db = durableDb(this.ctx.storage, tenantSchema);
       const current = db
         .select({ pushSubscriptionId: pushSubscriptions.pushSubscriptionId })
@@ -669,7 +669,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
   private failPush(row: PushWakeRow, detail: string, failedAt: number, retire = false): void {
     const bounded = boundedTo(PushNotificationSchema.shape.body.maxLength, detail);
     const db = durableDb(this.ctx.storage, tenantSchema);
-    const failed = this.ctx.storage.transactionSync(() => {
+    const failed = this.records.transaction(() => {
       const current = db
         .select({
           pushSubscriptionId: pushSubscriptions.pushSubscriptionId,
@@ -723,7 +723,7 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
   }
 
   private completePush(row: PushWakeRow): void {
-    this.ctx.storage.transactionSync(() => {
+    this.records.transaction(() => {
       const db = durableDb(this.ctx.storage, tenantSchema);
       const current = db
         .select({ pushSubscriptionId: pushSubscriptions.pushSubscriptionId })
@@ -741,12 +741,8 @@ export abstract class TenantPushSubscriptions extends TenantTriggers {
     const eventId = super.appendEvent(event, now);
     if (event.event !== "SubscriptionPaused" && event.event !== "SubscriptionEnded") return eventId;
     const db = durableDb(this.ctx.storage, tenantSchema);
-    const session = db
-      .select({ principalId: sessions.principalId, repository: sessions.repository })
-      .from(sessions)
-      .where(eq(sessions.sessionId, event.sessionId))
-      .get();
-    if (session === undefined) return eventId;
+    const session = this.records.session(event.sessionId);
+    if (session === null) return eventId;
     const targets = db
       .select({ pushSubscriptionId: pushSubscriptions.pushSubscriptionId })
       .from(pushSubscriptions)

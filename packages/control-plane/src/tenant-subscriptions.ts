@@ -41,7 +41,7 @@ import type { ModelSource } from "./persona-model.ts";
 import { carries, placeOn, pressureOn } from "./placement.ts";
 import { epochMillis } from "./tenant-alarm.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
-import { endOfLog, type NewTenantEvent, oldestKept } from "./tenant-events.ts";
+import type { NewTenantEvent } from "./tenant-events.ts";
 import {
   type FragmentPrompt,
   type Launch,
@@ -456,7 +456,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
       }
     }
     const subscriptionId = newId();
-    this.ctx.storage.transactionSync(() => {
+    this.records.transaction(() => {
       db.insert(subscriptions)
         .values({
           subscriptionId,
@@ -464,7 +464,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
           prompt: create.prompt,
           goal: create.goal,
           expiresAt: create.expiresAt,
-          cursorEventId: endOfLog(this.ctx.storage),
+          cursorEventId: this.records.lastEventId(),
           createdAt: now,
           updatedAt: now,
         })
@@ -482,7 +482,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (row === null) return { kind: "NotFound" };
     if (row.state === "Ended") return { kind: "Ended", subscription: toSubscription(tenantId, row) };
     if (row.state === "Active") {
-      this.ctx.storage.transactionSync(() => this.pause(row, { kind: "ByRequest", message }, now));
+      this.records.transaction(() => this.pause(row, { kind: "ByRequest", message }, now));
     }
     return { kind: "Changed", subscription: this.presentSubscription(tenantId, subscriptionId) };
   }
@@ -500,11 +500,11 @@ export abstract class TenantSubscriptions extends TenantSessions {
           return { kind: "PersonaLacksTumpelMcp", personaId: persona.personaId, personaName: persona.name };
         }
       }
-      const oldest = oldestKept(this.ctx.storage, endOfLog(this.ctx.storage));
+      const oldest = this.records.oldestEventId() ?? this.records.lastEventId() + 1;
       if (row.cursorEventId < oldest - 1) {
         return { kind: "CursorExpired", cursorEventId: row.cursorEventId, oldestEventId: oldest };
       }
-      this.ctx.storage.transactionSync(() => {
+      this.records.transaction(() => {
         this.clearState(subscriptionId);
         db.delete(subscriptionSessionFailures)
           .where(eq(subscriptionSessionFailures.subscriptionId, subscriptionId))
@@ -529,14 +529,14 @@ export abstract class TenantSubscriptions extends TenantSessions {
     const row = this.subscriptionRow(subscriptionId);
     if (row === null) return { kind: "NotFound" };
     if (row.state === "Ended") return { kind: "Ended", subscription: toSubscription(tenantId, row) };
-    this.ctx.storage.transactionSync(() => this.end(row, "GoalMet", now));
+    this.records.transaction(() => this.end(row, "GoalMet", now));
     return { kind: "Changed", subscription: this.presentSubscription(tenantId, subscriptionId) };
   }
 
   protected deleteSubscription(subscriptionId: string, now: number): boolean {
     const row = this.subscriptionRow(subscriptionId);
     if (row === null) return false;
-    this.ctx.storage.transactionSync(() => {
+    this.records.transaction(() => {
       this.cancelDelivery(row, now);
       durableDb(this.ctx.storage, tenantSchema)
         .delete(subscriptions)
@@ -581,7 +581,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     for (const { subscriptionId } of due) {
       const row = this.subscriptionRow(subscriptionId);
       if (row === null) throw new Error(`subscription ${subscriptionId} vanished while it expired`);
-      this.ctx.storage.transactionSync(() => this.end(row, "Expired", now));
+      this.records.transaction(() => this.end(row, "Expired", now));
     }
   }
 
@@ -763,7 +763,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (sized === null || sized === undefined) return;
     const hosts = sized === 1 ? await this.hostRecords(tenantId) : [];
     const now = Date.now();
-    this.ctx.storage.transactionSync(() => {
+    this.records.transaction(() => {
       for (const [hostId, code] of released) this.releaseHost(tenantId, hosts, hostId, code, now);
     });
   }
@@ -836,7 +836,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     now: number,
     take?: () => boolean,
   ): void {
-    this.ctx.storage.transactionSync(() => {
+    this.records.transaction(() => {
       if (take !== undefined && !take()) return;
       this.routeRefusal(this.appendEvent(event, now), event, launch, now);
     });
@@ -1134,12 +1134,7 @@ export abstract class TenantSubscriptions extends TenantSessions {
     if (!row.saved && matchedEvents(db, subscriptionId, row.cursorEventId).limit(1).get() === undefined) return null;
     if (row.session === null) throw new Error(`subscription ${subscriptionId} lost its session while it queued a turn`);
     const turn = this.newTurn(
-      {
-        session_id: row.sessionId,
-        principal_id: row.session.principalId,
-        model: row.session.model,
-        model_source: row.session.modelSource,
-      },
+      this.records.presentSession(row.sessionId),
       row.session.hostId,
       row.session.boxId,
       { prompt: row.prompt },

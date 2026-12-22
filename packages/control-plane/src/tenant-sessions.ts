@@ -7,7 +7,6 @@ import {
   PrebuildConfigurationStateSchema,
   type PrebuildFailingReasonSchema,
   type PrebuildFailurePhaseSchema,
-  RequestCallerSchema,
   type SessionIssueSchema,
   SessionPrebuildLayerSchema,
   SessionSchema,
@@ -26,7 +25,7 @@ import {
   TranscriptLineSchema,
   TurnFailedEventSchema,
   TurnFailureSchema,
-  TurnImageSchema,
+  type TurnImageSchema,
   TurnOfferSchema,
   TurnSchema,
   type TurnSendSchema,
@@ -35,12 +34,9 @@ import {
 import {
   and,
   asc,
-  type Column,
   count,
-  countDistinct,
   desc,
   eq,
-  exists,
   getTableColumns,
   gt,
   gte,
@@ -52,7 +48,6 @@ import {
   lte,
   max,
   ne,
-  not,
   notExists,
   notInArray,
   or,
@@ -87,17 +82,17 @@ import { SETUP_BOX } from "./claude-setup.ts";
 import { compactorOf, type HarnessResult, harnessResultOf, type ReadHarnessResult } from "./compact.ts";
 import { TURN_TOKEN_PURPOSE, turnToken } from "./connector-oauth.ts";
 import {
+  connectorUses,
   downConnectorNotice,
+  personaConnectorIds,
   RECALL_CONNECTOR_NAME,
   releaseConnectorCredentials,
-  personaConnectorIds,
-  connectorUses,
 } from "./connector-rows.ts";
 import { accessTokenExpiry } from "./credential-file.ts";
 import { credentialProblem, type SecretMember } from "./credentials.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
-import { boundValue, inJsonList, rowId, singleRow } from "./db/values.ts";
+import { inJsonList, rowId, singleRow } from "./db/values.ts";
 import { deployDraining, type RunningTurns } from "./deploy-drain";
 import { generateDataKey, seal, unseal } from "./envelope.ts";
 import { EventAttachmentSchema, sendEvent } from "./event-sockets.ts";
@@ -227,14 +222,12 @@ import {
 } from "./secret-members.ts";
 import { queueSnapshotDeletions } from "./session-archive.ts";
 import {
-  isLifecycleStep,
   type LifecycleStep,
   type LifecycleTimeouts,
   NEXT_STEP,
   personaTimeouts,
   type ResolvedLifecycle,
   resolveLifecycle,
-  stepDue,
   tenantTimeouts,
 } from "./session-lifecycle.ts";
 import { drawSessionName } from "./session-names.ts";
@@ -712,7 +705,11 @@ const startedByOf = ({ principalId, details: { trigger, origin } }: SessionRecor
 
 type SessionView = { session: SessionRecord; lastTurn: TurnRow; updatedAt: number };
 
-const toSession = (tenantId: string, { session, lastTurn: last, updatedAt }: SessionView, stale: StaleHosts): Session => {
+const toSession = (
+  tenantId: string,
+  { session, lastTurn: last, updatedAt }: SessionView,
+  stale: StaleHosts,
+): Session => {
   const { details, state } = session;
   const lastTurn = toTurn(tenantId, last, stale);
   const heardAt = UNKNOWN_SESSION_STATES.includes(state) ? stale.get(session.hostId) : undefined;
@@ -778,11 +775,7 @@ const turnState = (row: TurnRow, stale: StaleHosts): Record<string, unknown> => 
 const turnSummary = ({ prompt: _prompt, goal: _goal, ...summary }: Turn): TurnSummary =>
   TurnSummarySchema.parse(summary);
 
-const toTurn = (
-  tenantId: string,
-  row: TurnRow,
-  stale: StaleHosts,
-): Turn =>
+const toTurn = (tenantId: string, row: TurnRow, stale: StaleHosts): Turn =>
   TurnSchema.parse({
     turnId: row.turn_id,
     tenantId,
@@ -1140,6 +1133,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   protected appendEvent(event: NewTenantEvent, now: number): number {
+    return this.recordEvent(event, now);
+  }
+
+  protected recordEvent(event: NewTenantEvent, now: number): number {
     this.eventsAppended = true;
     const sessionId = "sessionId" in event ? event.sessionId : undefined;
     return this.records.appendEvent({
@@ -2432,7 +2429,10 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .filter((session) => session.state === "Starting" || session.state === "Running")
       .flatMap((session) => {
         const [head] = this.inFlightOf(session);
-        return head?.state === "Offered" && head.offer_sent === 0 && head.host_id === hostId && head.box_id === session.boxId
+        return head?.state === "Offered" &&
+          head.offer_sent === 0 &&
+          head.host_id === hostId &&
+          head.box_id === session.boxId
           ? [head]
           : [];
       })
@@ -3247,7 +3247,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
   }
 
   private selectHeldBoxes(sessionId: string | null, idleOn: string | null): HeldBox[] {
-    const sessions = sessionId === null ? this.records.openSessions(idleOn ?? undefined) : this.records.sessions([sessionId]);
+    const sessions =
+      sessionId === null ? this.records.openSessions(idleOn ?? undefined) : this.records.sessions([sessionId]);
     return sessions
       .filter(({ state }) => state === "Idle" || state === "Stopping")
       .map((session) => {
@@ -4992,8 +4993,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
     if (message.type === "BoxGone") {
       for (const turn of this.records.openTurns(this.records.presentSession(session.session_id))) {
-        if (turn.boxId === message.boxId)
-          this.records.updateTurn(turn.turnId, { details: { cancelRequested: false } });
+        if (turn.boxId === message.boxId) this.records.updateTurn(turn.turnId, { details: { cancelRequested: false } });
       }
     }
     if (session.box_id !== message.boxId) return null;
@@ -5014,7 +5014,13 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private async boxGone(tenantId: string, hostId: string, session: SessionRow): Promise<void> {
     const [offered] = this.inFlightTurns(session.session_id);
-    if (offered?.state === "Offered" && offered.box_id === session.box_id && offered.offer_sent === 1 && this.boxUnborn(offered)) return;
+    if (
+      offered?.state === "Offered" &&
+      offered.box_id === session.box_id &&
+      offered.offer_sent === 1 &&
+      this.boxUnborn(offered)
+    )
+      return;
     const requests = this.boxSnapshotRequests(session.session_id, session.box_id);
     const unasked = this.inFlightTurns(session.session_id).filter(
       (turn) =>
@@ -5038,8 +5044,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
           turn.host_id === hostId &&
           turn.box_id === session.box_id,
       );
-      for (const turn of reoffered)
-        this.records.updateTurn(turn.turn_id, { phase: "Waiting", unheldHeartbeats: 0 });
+      for (const turn of reoffered) this.records.updateTurn(turn.turn_id, { phase: "Waiting", unheldHeartbeats: 0 });
       if (this.records.presentSession(session.session_id).details.suspendedBox?.boxId === session.box_id)
         this.releaseDisk(session.session_id);
       if (current.state !== "Stopped") this.setSessionState(session.session_id, "Stopped", now);
@@ -5155,10 +5160,14 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const title = filter.title?.toLowerCase();
     const harness = filter.harness;
     const search = filter.search?.toLowerCase();
+    const { configurationPrebuilds } = tenantSchema;
+    const buildSessions = db.select({ sessionId: configurationPrebuilds.sessionId }).from(configurationPrebuilds);
+    const builds = new Set(buildSessions.all().map(({ sessionId }) => sessionId));
     const stale = this.staleHosts();
     const matches = ({ session, lastTurn: last }: SessionView): boolean => {
       const { details } = session;
-      const shown = UNKNOWN_SESSION_STATES.includes(session.state) && stale.has(session.hostId) ? "Unknown" : session.state;
+      const shown =
+        UNKNOWN_SESSION_STATES.includes(session.state) && stale.has(session.hostId) ? "Unknown" : session.state;
       const titled = (text: string): boolean =>
         [details.name, details.issue?.title].some((held) => held?.toLowerCase().includes(text));
       return (
@@ -5173,17 +5182,20 @@ export abstract class TenantSessions extends DurableObject<Env> {
         (title === undefined || titled(title)) &&
         (harness === undefined || session.harness === harness) &&
         (search === undefined || titled(search)) &&
-        !this.buildsPrebuild(session.sessionId)
+        !builds.has(session.sessionId)
       );
     };
     const inDetails = (path: string): SQL => query`json_extract(${sessionRecords.details}, ${path})`;
     const titledIn = (text: string): SQL => query`(instr(lower(coalesce(${inDetails("$.name")}, '')), ${text}) > 0
       or instr(lower(coalesce(${inDetails("$.issue.title")}, '')), ${text}) > 0)`;
-    const { configurationPrebuilds, sessionRecordTags } = tenantSchema;
+    const { sessionRecordTags } = tenantSchema;
     const tagged = (filter.tags ?? []).map((tag) =>
       inArray(
         sessionRecords.sessionId,
-        db.select({ sessionId: sessionRecordTags.sessionId }).from(sessionRecordTags).where(eq(sessionRecordTags.tag, tag)),
+        db
+          .select({ sessionId: sessionRecordTags.sessionId })
+          .from(sessionRecordTags)
+          .where(eq(sessionRecordTags.tag, tag)),
       ),
     );
     const closedWhere = and(
@@ -5192,10 +5204,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       host === undefined ? undefined : eq(sessionRecords.hostId, host),
       lastTurn === undefined ? undefined : lte(sessionRecords.lastTurnAt, lastTurn),
       ...tagged,
-      notInArray(
-        sessionRecords.sessionId,
-        db.select({ sessionId: configurationPrebuilds.sessionId }).from(configurationPrebuilds),
-      ),
+      notInArray(sessionRecords.sessionId, buildSessions),
       trigger === undefined ? undefined : eq(inDetails("$.trigger.triggerId"), trigger),
       persona === undefined ? undefined : eq(sessionRecords.personaId, persona),
       startedAfter === undefined ? undefined : gte(sessionRecords.createdAt, startedAfter),
@@ -5801,9 +5810,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return true;
     });
     if (!handedOver) return { kind: "Withdrawn" };
-    const stored = session.details.snapshots
-      .toSorted((a, b) => b.snapshotSeq - a.snapshotSeq)
-      .slice(0, 1);
+    const stored = session.details.snapshots.toSorted((a, b) => b.snapshotSeq - a.snapshotSeq).slice(0, 1);
     const credentialSeconds = turnCredentialSeconds(settings);
     const snapshots = await this.downloads(stored, credentialSeconds, now);
     const prebuildLayers =
@@ -5960,7 +5967,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
           keyInputDigest: layer.keyInputDigest,
         },
         checkoutDigest: undefined,
-        prebuildAbsence: boot.kind === "Plain" ? { reason: boot.reason, detail: boot.detail, createdAt: now } : undefined,
+        prebuildAbsence:
+          boot.kind === "Plain" ? { reason: boot.reason, detail: boot.detail, createdAt: now } : undefined,
       },
     });
   }
@@ -6288,8 +6296,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (this.setupBuild(session.session_id) !== null) return null;
     const readResult = harnessResultOf(HarnessSchema.parse(session.harness));
     if (readResult === null) return null;
-    const result =
-      this.harnessResults.get(turnId) ?? (await this.storedResult(tenantId, session, turnId, readResult));
+    const result = this.harnessResults.get(turnId) ?? (await this.storedResult(tenantId, session, turnId, readResult));
     if (result === "StoppedAtToolCall")
       return "the harness stopped with a tool call open. Send the turn again to continue it.";
     if (result === "Success") return null;
@@ -6608,12 +6615,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     });
   }
 
-  private recordSnapshotFailure(
-    request: SnapshotRequest,
-    reason: string,
-    detail: string,
-    failedAt: string,
-  ): boolean {
+  private recordSnapshotFailure(request: SnapshotRequest, reason: string, detail: string, failedAt: string): boolean {
     return this.records.transaction(() => this.writeSnapshotFailure(request, reason, detail, failedAt));
   }
 

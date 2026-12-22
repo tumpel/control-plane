@@ -52,7 +52,7 @@ export abstract class TenantConnectorWebhooks extends TenantConnectors {
     if (advertised === null) return;
     const accessToken = await this.webhookAccessToken(connectorId);
     const settled = await this.registerConnectorWebhook(tenantId, connectorId, row.url, advertised, accessToken);
-    const replaced = this.ctx.storage.transactionSync(() => {
+    const replaced = this.records.transaction(() => {
       if (
         this.connectorConnectedAt(connectorId) !== connectedAt ||
         this.connectorDisconnectedAt(connectorId) !== undefined

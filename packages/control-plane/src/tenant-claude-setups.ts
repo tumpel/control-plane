@@ -468,7 +468,7 @@ export abstract class TenantClaudeSetups extends TenantPrebuilds {
       harness === "Codex" && tokenExpiresAt !== undefined
         ? new Date(tokenExpiresAt).toISOString()
         : new Date(now + TOKEN_LIFETIME_MS).toISOString();
-    const written = this.ctx.storage.transactionSync((): TokenWritten => {
+    const written = this.records.transaction((): TokenWritten => {
       if (!this.secretSetExists(secretSetId)) {
         return {
           kind: "NotStored",

@@ -196,7 +196,7 @@ export abstract class TenantMistralSignIns extends TenantOpenRouterAuthorization
     if (started.kind === "Unavailable") return { kind: "MistralUnavailable" };
     const mistralSignInId = newId();
     const sealed = await seal(await this.dataKey(), verifier, verifierContext(mistralSignInId));
-    this.ctx.storage.transactionSync(() => {
+    this.records.transaction(() => {
       db.insert(mistralSignIns)
         .values({
           mistralSignInId,
