@@ -60,10 +60,12 @@ import {
   type Digest,
   digestStorage,
   dropRehearsal,
+  exportRun,
   type Preflight,
   preflight,
   type RecoveryFault,
   type RunPhase,
+  readPart,
   readRuns,
   recoveryBoot,
   recoveryConfig,
@@ -578,9 +580,21 @@ export class Tenant extends TenantArbiters {
     if (!this.recoveryOn()) return false;
     const boot = await recoveryBoot(this.ctx.storage, this.env.STORE, this.tenantName());
     if (boot.kind === "RestartIntoSaved")
-      this.ctx.abort(`recovery ${boot.run.runId} exported; restarting into its saved bookmark`);
-    this.recoveryHeld = boot.kind === "HeldAtRestore";
+      this.ctx.abort(`recovery ${boot.run.runId} stopped before its export; restarting into its saved bookmark`);
+    this.recoveryHeld = boot.kind === "HeldAtRestore" || boot.kind === "ExportAtRestore";
+    if (boot.kind === "ExportAtRestore") this.ctx.waitUntil(this.exportAndReturn(boot.run));
     return this.recoveryHeld;
+  }
+
+  private async exportAndReturn(run: StartedRun): Promise<void> {
+    const outcome = await Promise.resolve()
+      .then(() => this.dataKey())
+      .then((dataKey) => exportRun(this.ctx.storage, this.env.STORE, run, dataKey))
+      .then(
+        () => "exported",
+        (error: unknown) => `did not finish its export: ${error}`,
+      );
+    this.ctx.abort(`recovery ${run.runId} ${outcome}; restarting into its saved bookmark`);
   }
 
   private heldRefusal(): Error | null {
@@ -616,12 +630,12 @@ export class Tenant extends TenantArbiters {
     return preflight(this.ctx.storage, this.env.STORE, this.tenantName(), at, new Date());
   }
 
-  async recoveryStatus(): Promise<{ held: boolean; currentBookmark: string; digest: Digest; runs: RunPhase[] }> {
+  async recoveryStatus(): Promise<{ held: boolean; currentBookmark: string; digest: Digest | null; runs: RunPhase[] }> {
     await this.recoveryRefused();
     return {
       held: this.recoveryHeld,
       currentBookmark: await this.ctx.storage.getCurrentBookmark(),
-      digest: await digestStorage(this.ctx.storage),
+      digest: this.recoveryHeld ? null : await digestStorage(this.ctx.storage),
       runs: await readRuns(this.env.STORE, this.tenantName()),
     };
   }
@@ -641,6 +655,11 @@ export class Tenant extends TenantArbiters {
     const started = await rollForward(this.ctx.storage, this.env.STORE, this.tenantName(), runId);
     this.restartSoon(`recovery ${runId} rolling forward to its saved bookmark`);
     return started;
+  }
+
+  async recoveryRead(runId: string, part: string): Promise<string> {
+    await this.recoveryRefused();
+    return readPart(this.env.STORE, this.tenantName(), runId, part, await this.dataKey());
   }
 
   async recoveryRehearsalSeed(rows: number): Promise<Record<string, number>> {

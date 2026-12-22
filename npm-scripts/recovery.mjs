@@ -2,10 +2,11 @@
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 
-const USAGE = `usage: npm run recovery -- <preflight|run|status|roll-forward|rehearse> --endpoint <origin> --tenant <id> --token-file <path> [--at <iso>] [--run-id <id>] [--fault None|CrashAfterRollback|SkipRollForward] [--rows <n>]
+const USAGE = `usage: npm run recovery -- <preflight|run|read|status|roll-forward|rehearse> --endpoint <origin> --tenant <id> --token-file <path> [--at <iso>] [--run-id <id>] [--table <name>] [--fault None|CrashAfterRollback|SkipRollForward] [--rows <n>]
 
 preflight     resolves the bookmark for --at, writes a new probe key under recovery/<tenant>/, reads every table digest; restores nothing
-run           saves the current bookmark to R2, restores --at, exports every table as it was then, rolls forward, then reads the run once and fails unless it finished with an identical digest and a completed export
+run           saves the current bookmark to R2, restores --at, exports every table as it was then, sealed with the tenant's key, and rolls forward; the tenant answers nothing else meanwhile. Waits for the end and fails unless the export is complete and the digest identical
+read          prints the rows of --table from the complete export of --run-id, one JSON object per line, opened: they can hold secrets
 status        reads the tenant's recovery runs, its current bookmark and every table digest
 roll-forward  restores the saved bookmark of the unfinished run --run-id (the abort plan)
 rehearse      on a rehearsal tenant: writes --rows rows, drops the tables, then runs preflight and run with --fault`;
@@ -18,6 +19,7 @@ const { positionals, values } = parseArgs({
     "token-file": { type: "string" },
     at: { type: "string" },
     "run-id": { type: "string" },
+    table: { type: "string" },
     fault: { type: "string", default: "None" },
     rows: { type: "string", default: "25" },
   },
@@ -52,13 +54,27 @@ const required = (label, result) => {
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const statusRun = async (runId) => {
-  const result = required("status", await call({ mode: "Status" }));
-  const run = result.status.runs.find((each) => each.started.runId === runId);
+const runOf = ({ status }, runId) => {
+  const run = status.runs.find((each) => each.started.runId === runId);
   if (run === undefined) {
     throw new Error(`run ${runId} is not in the tenant's recovery runs; read them with the status command`);
   }
   return run;
+};
+
+const settledRun = async (runId) => {
+  for (;;) {
+    await pause(WAIT_MS);
+    const result = await call({ mode: "Status" });
+    if (result.status >= 500) {
+      show("the tenant is restarting", result);
+      continue;
+    }
+    if (result.status !== 200) throw new Error(`status answered ${result.status}: ${JSON.stringify(result.body)}`);
+    const run = runOf(result.body, runId);
+    if (run.phase === "Finished" || run.phase === "Incomplete") return run;
+    console.log(JSON.stringify({ step: "waiting", runId, phase: run.phase }));
+  }
 };
 
 const at = () => {
@@ -70,26 +86,38 @@ const REHEARSAL_TABLES = ["transcript_pending", "transcript_chunks"];
 
 const runOnce = async (atIso) => {
   const { started } = required("run", await call({ mode: "Run", at: atIso, fault: values.fault }));
-  const run = await statusRun(started.runId);
-  const summary =
-    run.phase === "Finished"
-      ? {
-          runId: started.runId,
-          phase: run.phase,
-          identical: run.finished.identical,
-          exported: run.finished.exported,
-          rows: run.exported?.rows ?? null,
-        }
-      : { runId: started.runId, phase: run.phase };
-  console.log(JSON.stringify(summary, null, 2));
-  if (run.phase !== "Finished") {
-    throw new Error(`run ${started.runId} is ${run.phase}, not finished; watch it with the status command`);
+  if (values.fault === "SkipRollForward") {
+    console.log(
+      `held at the restore point; the abort plan is: npm run recovery -- roll-forward --run-id ${started.runId}`,
+    );
+    return { started, run: null };
   }
-  if (!run.finished.identical)
-    throw new Error(`run ${started.runId} ended with a digest that differs from before the run`);
-  if (!run.finished.exported && values.fault !== "CrashAfterRollback")
-    throw new Error(`run ${started.runId} finished without a completed export; the recovered JSONL is missing`);
+  const run = await settledRun(started.runId);
+  const { phase, finished, exported } = run;
+  show("settled", { runId: started.runId, phase, identical: finished.identical, rows: exported?.rows });
+  if (phase === "Incomplete" && values.fault !== "CrashAfterRollback")
+    throw new Error(
+      `run ${started.runId} is incomplete: its export was cut off, so its files are not a copy of the tenant; the tenant is back in the present`,
+    );
+  if (!finished.identical) throw new Error(`run ${started.runId} ended with a digest that differs from before the run`);
   return { started, run };
+};
+
+const readTable = async (runId, table) => {
+  const status = await call({ mode: "Status" });
+  if (status.status !== 200) throw new Error(`status answered ${status.status}: ${JSON.stringify(status.body)}`);
+  const { phase, exported } = runOf(status.body, runId);
+  if (phase !== "Finished") throw new Error(`run ${runId} is ${phase} and has no complete export; start a new run`);
+  if (exported.rows[table] === undefined) throw new Error(`run ${runId} found no table ${table} at its point in time`);
+  let lines = 0;
+  for (const part of exported.parts.filter((key) => key.includes(`/${table}-`))) {
+    const { status: code, body } = await call({ mode: "Read", runId, part });
+    if (code !== 200) throw new Error(`read of ${part} answered ${code}: ${JSON.stringify(body)}`);
+    process.stdout.write(body.rows);
+    lines += body.rows.split("\n").length - 1;
+  }
+  if (lines !== exported.rows[table])
+    throw new Error(`run ${runId} holds ${lines} rows of ${table}, expected ${exported.rows[table]}`);
 };
 
 switch (command) {
@@ -104,6 +132,9 @@ switch (command) {
     await pause(WAIT_MS);
     required("status", await call({ mode: "Status" }));
     break;
+  case "read":
+    await readTable(values["run-id"], values.table);
+    break;
   case "run":
     required("preflight", await call({ mode: "Preflight", at: at() }));
     await runOnce(at());
@@ -116,18 +147,12 @@ switch (command) {
     await pause(REHEARSAL_GAP_MS);
     required("drop", await call({ mode: "RehearsalDrop" }));
     const preflighted = required("preflight", await call({ mode: "Preflight", at: restorePoint }));
-    if (values.fault === "SkipRollForward") {
-      const { started } = required("run", await call({ mode: "Run", at: restorePoint, fault: values.fault }));
-      console.log(
-        `held at the restore point; the abort plan is: npm run recovery -- roll-forward --run-id ${started.runId}`,
-      );
-      break;
-    }
     const { started, run } = await runOnce(restorePoint);
+    if (run === null) break;
     const rows = Number(values.rows);
-    if (run.phase === "Finished" && run.finished.exported) {
+    if (run.phase === "Finished") {
       for (const table of REHEARSAL_TABLES) {
-        const exported = run.exported?.rows?.[table] ?? 0;
+        const exported = run.exported.rows[table];
         if (exported !== rows)
           throw new Error(`run ${started.runId} exported ${exported} ${table} rows, expected ${rows}`);
       }

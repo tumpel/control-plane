@@ -12,17 +12,17 @@ export const toBase64 = (bytes: Uint8Array): string => {
 export const fromBase64 = (text: string): Uint8Array<ArrayBuffer> =>
   Uint8Array.from(atob(text), (char) => char.charCodeAt(0));
 
-const joined = (iv: Uint8Array, body: ArrayBuffer): string => {
+const joined = (iv: Uint8Array, body: ArrayBuffer): Uint8Array<ArrayBuffer> => {
   const bytes = new Uint8Array(iv.byteLength + body.byteLength);
   bytes.set(iv, 0);
   bytes.set(new Uint8Array(body), iv.byteLength);
-  return toBase64(bytes);
+  return bytes;
 };
 
-const split = (sealed: string): { iv: Uint8Array<ArrayBuffer>; body: Uint8Array<ArrayBuffer> } => {
-  const bytes = fromBase64(sealed);
-  return { iv: bytes.slice(0, IV_BYTES), body: bytes.slice(IV_BYTES) };
-};
+const split = (bytes: Uint8Array<ArrayBuffer>): { iv: Uint8Array<ArrayBuffer>; body: Uint8Array<ArrayBuffer> } => ({
+  iv: bytes.slice(0, IV_BYTES),
+  body: bytes.slice(IV_BYTES),
+});
 
 const freshIv = (): Uint8Array<ArrayBuffer> => crypto.getRandomValues(new Uint8Array(IV_BYTES));
 
@@ -91,14 +91,14 @@ export const wrapDataKey = async (
   dataKey: CryptoKey,
   iv: Uint8Array<ArrayBuffer> = freshIv(),
 ): Promise<string> => {
-  return joined(iv, await crypto.subtle.wrapKey("raw", dataKey, keyEncryptionKey, { name: "AES-GCM", iv }));
+  return toBase64(joined(iv, await crypto.subtle.wrapKey("raw", dataKey, keyEncryptionKey, { name: "AES-GCM", iv })));
 };
 
 export const newDataKey = async (keyEncryptionKey: CryptoKey): Promise<string> =>
   wrapDataKey(keyEncryptionKey, await generateDataKey());
 
 export const unwrapDataKey = (keyEncryptionKey: CryptoKey, wrapped: string): Promise<CryptoKey> => {
-  const { iv, body } = split(wrapped);
+  const { iv, body } = split(fromBase64(wrapped));
   return crypto.subtle
     .unwrapKey("raw", body, keyEncryptionKey, { name: "AES-GCM", iv }, { name: "AES-GCM" }, false, [
       "encrypt",
@@ -112,12 +112,12 @@ export const unwrapDataKey = (keyEncryptionKey: CryptoKey, wrapped: string): Pro
     });
 };
 
-export const seal = async (
+export const sealBytes = async (
   dataKey: CryptoKey,
   plaintext: string,
   context: string,
   iv: Uint8Array<ArrayBuffer> = freshIv(),
-): Promise<string> => {
+): Promise<Uint8Array<ArrayBuffer>> => {
   const body = await crypto.subtle.encrypt(
     { name: "AES-GCM", iv, additionalData: encoder.encode(context) },
     dataKey,
@@ -126,13 +126,20 @@ export const seal = async (
   return joined(iv, body);
 };
 
+export const seal = async (
+  dataKey: CryptoKey,
+  plaintext: string,
+  context: string,
+  iv: Uint8Array<ArrayBuffer> = freshIv(),
+): Promise<string> => toBase64(await sealBytes(dataKey, plaintext, context, iv));
+
 const RESEAL_SECRET_SET = "write the secret set again";
 
-export const unseal = async (
+export const unsealBytes = async (
   dataKey: CryptoKey,
-  sealed: string,
+  sealed: Uint8Array<ArrayBuffer>,
   context: string,
-  fix: string = RESEAL_SECRET_SET,
+  fix: string,
 ): Promise<string> => {
   const { iv, body } = split(sealed);
   const plaintext = await crypto.subtle
@@ -142,3 +149,10 @@ export const unseal = async (
     });
   return decoder.decode(plaintext);
 };
+
+export const unseal = (
+  dataKey: CryptoKey,
+  sealed: string,
+  context: string,
+  fix: string = RESEAL_SECRET_SET,
+): Promise<string> => unsealBytes(dataKey, fromBase64(sealed), context, fix);

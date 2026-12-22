@@ -2268,6 +2268,8 @@ const handleRecovery = async (request: Request, _url: URL, env: Env): Promise<Re
       return json({ status: await tenant.recoveryStatus() });
     case "RollForward":
       return json({ started: await tenant.recoveryRollForward(parsed.value.runId) });
+    case "Read":
+      return json({ rows: await tenant.recoveryRead(parsed.value.runId, parsed.value.part) });
     case "RehearsalSeed":
       return json(await tenant.recoveryRehearsalSeed(parsed.value.rows));
     case "RehearsalDrop":
