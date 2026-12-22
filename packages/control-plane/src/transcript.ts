@@ -197,7 +197,6 @@ export const pageOf = (
 ): PageRead => {
   const encoder = new TextEncoder();
   const bytesOf = (line: PageLine): number => {
-    if (maxBytes === Infinity) return 0;
     if (compact === null) return encodeLine(line).byteLength;
     return encoder.encode(line.text).byteLength;
   };

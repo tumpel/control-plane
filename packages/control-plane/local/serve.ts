@@ -3,7 +3,7 @@ import { writeSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createTestHarness } from "wrangler";
 import { derivedId } from "../src/id.ts";
-import { baseManifestKey, CURRENT_RELEASE_KEY } from "../src/releases.ts";
+import { baseManifestKey, CURRENT_RELEASE_KEY, kernelKey, rootfsKey } from "../src/releases.ts";
 import { listenAccessEdge } from "./access-edge.ts";
 import { type Bucket, listenBlockStore } from "./block-store.ts";
 import { listenGitHubStub } from "./github-stub.ts";
@@ -45,8 +45,11 @@ await harness.getWorker().applyD1Migrations("DB");
 const env = await harness.getWorker<LocalEnv>().getEnv();
 const release = localRelease();
 await env.RELEASES.put(CURRENT_RELEASE_KEY, new TextEncoder().encode(JSON.stringify(release)));
-for (const base of release.bases)
+for (const base of release.bases) {
   await env.RELEASES.put(baseManifestKey(base), new TextEncoder().encode(JSON.stringify(localBaseManifest())));
+  await env.RELEASES.put(rootfsKey(base), new Uint8Array());
+  await env.RELEASES.put(kernelKey(base), new Uint8Array());
+}
 buckets.resolve({ [env.R2_BUCKET_NAME]: env.STORE, [env.RELEASES_BUCKET_NAME]: env.RELEASES });
 worker.resolve(url);
 const rowCounter = await listenRowCounter((tenantId) =>
