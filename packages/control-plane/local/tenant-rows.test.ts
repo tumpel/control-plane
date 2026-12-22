@@ -144,6 +144,9 @@ const LAST_TURNS = {
   Offered: { isOpen: 1, phase: "Waiting", last: "Open" },
 };
 
+const TURN_COLUMNS =
+  "turn_id, session_id, is_open, state, phase, phase_at, unheld_heartbeats, host_id, box_id, line_count, created_at, updated_at, prompt, details";
+
 const storeSessions = async (
   prefix: string,
   count: number,
@@ -166,9 +169,9 @@ const storeSessions = async (
     INSERT INTO session_record_tags (tag, session_id)
     SELECT json_extract(details, '$.tags[0]'), session_id FROM session_records WHERE session_id LIKE '${prefix}-%'`);
   await store(`
-    INSERT INTO turn_records
+    INSERT INTO turn_records (${TURN_COLUMNS})
     SELECT last_turn_id, session_id, ${isOpen}, '${turnState}', '${phase}', created_at, 0, host_id, box_id, 0, created_at, updated_at,
-      'prompt', '${TURN_DETAILS}', 'NotReported', 0
+      'prompt', '${TURN_DETAILS}'
     FROM session_records WHERE session_id LIKE '${prefix}-%'`);
 };
 
@@ -703,14 +706,14 @@ test("the view of a session with 1,004 turns reads the newest and equals the fir
   ] as const) {
     await store(`
       WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1003)
-      INSERT INTO turn_records
+      INSERT INTO turn_records (${TURN_COLUMNS})
       SELECT '${sessionId}-' || i, session_id, 0, 'Completed', 'Ended', i, 0, host_id, box_id, 0, i, i, 'prompt',
         json_patch('${TURN_DETAILS}', json_object(
           'previousTurnId', iif(i > 1, '${sessionId}-' || (i - 1), NULL),
           'previousHandoverTurnId', iif(i > ${carriesEach}, '${sessionId}-' || ((i - 1) / ${carriesEach} * ${carriesEach}), NULL),
           'handovers', iif(i % ${carriesEach} = 0, json_array(json_object(
             'credentialHandoverId', '${sessionId}-handover-' || i, 'hostId', host_id, 'variableNames', json_array('TOKEN'),
-            'createdAt', i, 'repositoryCredentialSource', 'None')), json_array()))), 'NotReported', 0
+            'createdAt', i, 'repositoryCredentialSource', 'None')), json_array())))
       FROM n, session_records WHERE session_id = '${sessionId}'`);
     await store(`
       UPDATE turn_records SET created_at = 1004, details = json_set(details, '$.previousTurnId', '${sessionId}-1003',
@@ -961,14 +964,14 @@ test("a page of a long session's turns or handovers reads about its own rows, an
   const handover = { hostId: "host", variableNames: ["TOKEN"], repositoryCredentialSource: "None" };
   await store(`
     WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400)
-    INSERT INTO turn_records
+    INSERT INTO turn_records (${TURN_COLUMNS})
     SELECT 'long-' || i, 'long-1', 0, 'Completed', 'Ended', i, 0, 'host', 'box-long-1', 1, i, i, 'prompt',
       json_patch('${TURN_DETAILS}', json_object(
         'previousTurnId', iif(i > 1, 'long-' || (i - 1), NULL),
         'previousHandoverTurnId', iif(i > 100, 'long-' || ((i - 1) / 100 * 100), NULL),
         'handovers', iif(i % 100 = 0,
           json_array(json_patch('${JSON.stringify(handover)}', json_object('credentialHandoverId', 'handover-' || (1000 - i), 'createdAt', max(i, 300)))),
-          json_array()))), 'NotReported', 0
+          json_array())))
     FROM n`);
   await store(`
     UPDATE turn_records SET created_at = 401, details = json_set(details, '$.previousTurnId', 'long-400',

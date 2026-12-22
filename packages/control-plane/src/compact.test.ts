@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type Compactor, type CompactPart, compactorOf, compactText, harnessResultOf } from "./compact.ts";
+import {
+  addCost,
+  type Compactor,
+  type CompactPart,
+  compactorOf,
+  compactText,
+  harnessResultOf,
+  reportedCost,
+} from "./compact.ts";
 
 const compactorFor = (harness: "ClaudeCode" | "Codex" | "OpenCode" | "PiDev"): Compactor => {
   const compactor = compactorOf(harness);
@@ -340,4 +348,23 @@ test("a harness's successful result is the line that ends its run well, never an
   const openCodeStop = { type: "step_finish", part: { reason: "stop", cost: 0, tokens: openCodeTokens } };
   assert.deepEqual(succeeded("OpenCode", [...OPENCODE_TURN, openCodeStop]), [openCodeStop]);
   assert.equal(harnessResultOf("MistralAgent"), null);
+});
+
+test("the costs a turn's lines report add up, and an unread or impossible cost leaves the whole sum unknown", () => {
+  const report = (costMicroUsd: number): CompactPart => ({ kind: "Report", text: "", usage: { costMicroUsd } });
+  assert.equal(
+    reportedCost([
+      { kind: "Text", text: "" },
+      { kind: "Report", text: "", usage: {} },
+    ]),
+    "None",
+  );
+  assert.equal(reportedCost([report(1), report(2)]), 3);
+  for (const impossible of [Infinity, Number.MAX_SAFE_INTEGER + 1, -1])
+    assert.equal(reportedCost([report(1), report(impossible)]), "Unknown");
+  assert.equal(addCost(Number.MAX_SAFE_INTEGER, 1), "Unknown");
+  assert.deepEqual(
+    [addCost("Unknown", 1), addCost(1, "Unknown"), addCost("Unknown", "None"), addCost("None", 1)],
+    ["Unknown", "Unknown", "Unknown", 1],
+  );
 });

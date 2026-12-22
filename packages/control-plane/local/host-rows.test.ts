@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { TenantApiProtocol } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
 import { type Channel, dial as dialHost } from "../../control-plane-test/test/channel.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
+import { chunkKey } from "../src/transcript.ts";
 
 type HostStub = {
   closeHandled(): Promise<void>;
@@ -16,6 +18,11 @@ type LocalEnv = {
   DB: { prepare(query: string): { run(): Promise<unknown> } };
   STORE: { put(key: string, value: string): Promise<unknown> };
   HOST: { getByName(name: string): HostStub };
+  TENANT: {
+    getByName(name: string): {
+      handle(request: object): Promise<{ result?: { turn: { state: string; cost?: object } } }>;
+    };
+  };
   TENANT_METRICS: { getByName(name: string): { recorded(count: number): Promise<unknown[]> } };
 };
 
@@ -183,10 +190,13 @@ test("two heartbeats after a wake requeue an offer the host never took", async (
   channel.close();
 });
 
-test("a turn whose harness printed its result before a restart completes after it, also when the copy carried the result", async () => {
+test("a turn whose harness printed its result before a restart completes after it with the whole cost of its lines, or none when an older release stored some", async () => {
   await enrol("results");
   const printed = JSON.stringify({ ...JSON.parse(TURN_DETAILS), result: "Success" });
-  for (const [turnId, details] of Object.entries({ copied: printed, sent: TURN_DETAILS })) {
+  const handover = { hostId: "results", variableNames: ["GITHUB_TOKEN", "ANTHROPIC_API_KEY"], createdAt: 1 };
+  const handovers = [{ ...handover, credentialHandoverId: "handover", repositoryCredentialSource: "None" }];
+  const priced = JSON.stringify({ ...JSON.parse(TURN_DETAILS), handovers });
+  for (const [turnId, details] of Object.entries({ copied: printed, sent: priced, crossed: priced })) {
     await store(session(turnId, "results", "Running"));
     await store(
       `INSERT INTO turn_records (turn_id, session_id, is_open, state, phase, phase_at, host_id, box_id, created_at, updated_at, prompt, details)
@@ -198,26 +208,8 @@ test("a turn whose harness printed its result before a restart completes after i
        WHERE session_id = '${turnId}'`,
     );
   }
+  await env.STORE.put(chunkKey("tenant", "crossed", "crossed", 1, 1), "stored without a cost");
   const { send, next, close } = await dial("results");
-  const lines = [JSON.stringify({ type: "result", subtype: "success", is_error: false })];
-  await send({ type: "TurnLines", turnId: "sent", firstLineSeq: 1, lines });
-  await worker.evictDurableObject("TENANT", { name: "tenant" });
-
-  for (const [turnId, lastLineSeq] of Object.entries({ copied: 0, sent: 1 })) {
-    await send({ type: "TurnComplete", turnId, lastLineSeq, completedAt: new Date().toISOString() });
-    assert.equal((await next("SnapshotRequest")).turnId, turnId);
-  }
-  close();
-});
-
-test("a turn ends with the sum of the costs in its lines and the basis of its credential, past a resent frame and a restart, and names no cost its credential does not report", async () => {
-  await enrol("costs");
-  const variables = {
-    billed: "ANTHROPIC_API_KEY",
-    unbilled: "CLAUDE_CODE_OAUTH_TOKEN",
-    unreported: "ANTHROPIC_AUTH_TOKEN",
-  };
-  const { send, next, close } = await dial("costs");
   const result = (costUSD: number): string =>
     JSON.stringify({
       type: "result",
@@ -225,47 +217,38 @@ test("a turn ends with the sum of the costs in its lines and the basis of its cr
       is_error: false,
       model_usage_since_last_result: { model: { inputTokens: 1, outputTokens: 2, cacheReadInputTokens: 3, costUSD } },
     });
-  for (const [turnId, variable] of Object.entries(variables)) {
-    const handover = { hostId: "costs", variableNames: ["GITHUB_TOKEN", variable], createdAt: 1 };
-    const handovers = [{ ...handover, credentialHandoverId: turnId, repositoryCredentialSource: "None" }];
-    await store(session(turnId, "costs", "Running"));
-    await store(
-      `INSERT INTO turn_records (turn_id, session_id, is_open, state, phase, phase_at, host_id, box_id, created_at, updated_at, prompt, details)
-       VALUES ('${turnId}', '${turnId}', 1, 'Running', 'Working', 1, 'costs', 'box', 1, 1, 'prompt',
-         '${JSON.stringify({ ...JSON.parse(TURN_DETAILS), handovers })}')`,
-    );
-    await store(
-      `UPDATE session_records SET last_turn_id = '${turnId}', last_turn_state = 'Open',
-         details = json_set(details, '$.newestTurnId', '${turnId}', '$.openTurnIds', json_array('${turnId}'))
-       WHERE session_id = '${turnId}'`,
-    );
-    const first = { type: "TurnLines" as const, turnId, firstLineSeq: 1, lines: [result(1.85)] };
-    await send(first);
-    await send(first);
-    await worker.evictDurableObject("TENANT", { name: "tenant" });
-    await send({ type: "TurnLines", turnId, firstLineSeq: 2, lines: ['{"type":"system"}', result(0.15)] });
-    await send({ type: "TurnComplete", turnId, lastLineSeq: 3, completedAt: new Date().toISOString() });
-    const { snapshotId } = await next("SnapshotRequest");
+  const first = { type: "TurnLines" as const, turnId: "sent", firstLineSeq: 1, lines: [result(1.85)] };
+  await send(first);
+  await send(first);
+  await send({ type: "TurnLines", turnId: "sent", firstLineSeq: 2, lines: ['{"type":"system"}', result(0.15)] });
+  await send({ type: "TurnLines", turnId: "crossed", firstLineSeq: 2, lines: [result(0.15)] });
+  await worker.evictDurableObject("TENANT", { name: "tenant" });
+
+  const ended: Record<string, unknown> = {};
+  for (const [turnId, lastLineSeq] of Object.entries({ copied: 0, sent: 3, crossed: 2 })) {
+    await send({ type: "TurnComplete", turnId, lastLineSeq, completedAt: new Date().toISOString() });
+    const request = await next("SnapshotRequest");
+    assert.equal(request.turnId, turnId);
     const { key } = await rowsIn(
       "TENANT",
       "tenant",
       `SELECT json_extract(details, '$.snapshotRequests[0].storageKey') AS key FROM turn_records WHERE turn_id = '${turnId}'`,
     );
     await env.STORE.put(String(key), "snapshot");
-    await send({ type: "SnapshotDone", snapshotId, sizeBytes: 8, digest: "0".repeat(64) });
+    await send({ type: "SnapshotDone", snapshotId: request.snapshotId, sizeBytes: 8, digest: "0".repeat(64) });
+    const { result } = await env.TENANT.getByName("tenant").handle({
+      tenantApiVersion: TenantApiProtocol.Version,
+      operation: "getTurn",
+      input: { tenantId: "tenant", turnId },
+    });
+    ended[turnId] = { state: result?.turn.state, cost: result?.turn.cost };
   }
   close();
-  const ended = (turnId: string): Promise<Record<string, unknown>> =>
-    rowsIn(
-      "TENANT",
-      "tenant",
-      `SELECT state, cost_basis, cost_micro_usd FROM turn_records WHERE turn_id = '${turnId}'`,
-    );
-  assert.deepEqual(await Promise.all(Object.keys(variables).map(ended)), [
-    { state: "Completed", cost_basis: "Billed", cost_micro_usd: 2_000_000 },
-    { state: "Completed", cost_basis: "NotBilled", cost_micro_usd: 2_000_000 },
-    { state: "Completed", cost_basis: "NotReported", cost_micro_usd: 0 },
-  ]);
+  assert.deepEqual(ended, {
+    copied: { state: "Completed", cost: undefined },
+    sent: { state: "Completed", cost: { costBasis: "Billed", costMicroUsd: 2_000_000 } },
+    crossed: { state: "Completed", cost: undefined },
+  });
 });
 
 test("a turn cost takes its basis from the credential its own host was handed, and the next heartbeat's points wait for it", {
