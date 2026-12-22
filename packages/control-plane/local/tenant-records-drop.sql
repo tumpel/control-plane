@@ -1,12 +1,12 @@
+-- if the release before 0171 ran again after it, it left in storage the snapshots that the old table names
 INSERT OR IGNORE INTO snapshot_deletions (storage_key, attempts, retry_at)
-SELECT storage_key, 0, 0 FROM snapshots
+SELECT storage_key, 0, 1 FROM snapshots
 WHERE storage_key NOT IN (
   SELECT json_extract(e.value, '$.storageKey') FROM session_records r, json_each(r.details, '$.snapshots') e
+  UNION ALL
+  SELECT json_extract(details, '$.layer.storageKey') FROM prebuild_records
+  WHERE json_extract(details, '$.layer') IS NOT NULL
 );
-DELETE FROM triggers WHERE trigger_id IN (
-  SELECT trigger_id FROM trigger_session_targets UNION SELECT trigger_id FROM trigger_handovers
-);
-DROP TRIGGER queued_starts_failed_delete;
 
 DROP TABLE session_box_memory;
 DROP TABLE session_box_disk;
