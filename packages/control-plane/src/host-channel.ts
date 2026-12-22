@@ -8,6 +8,7 @@ import { durableObjectReset, refusal, resendable } from "./channel/failure.ts";
 import { admit, type FrameWindow, openWindow, rateLimitDetail } from "./channel/frame-rate.ts";
 import { HostLedger } from "./channel/ledger.ts";
 import type {
+  AskedSnapshot,
   BoxHold,
   BoxOrder,
   ControlEnvelope,
@@ -232,6 +233,10 @@ export class HostChannel extends DurableObject<Env> {
         return "Incompatible";
     }
     return "Sent";
+  }
+
+  askedSnapshots(): AskedSnapshot[] {
+    return this.ledger.load().asked;
   }
 
   private revokedMark(): boolean {

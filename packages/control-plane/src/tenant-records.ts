@@ -69,6 +69,8 @@ const SnapshotRequestSchema = z.strictObject({
   createdAt: z.number(),
 });
 
+const PlannedSnapshotSchema = SnapshotRequestSchema.pick({ snapshotId: true, snapshotSeq: true, storageKey: true });
+
 const HandoverSchema = z.strictObject({
   credentialHandoverId: z.string(),
   hostId: z.string(),
@@ -233,6 +235,7 @@ export type SubscriptionDetails = z.infer<typeof SubscriptionDetailsSchema>;
 export type TriggerFiring = z.infer<typeof TriggerFiringSchema>;
 export type StoredSnapshot = z.infer<typeof StoredSnapshotSchema>;
 export type FailedSnapshot = z.infer<typeof FailedSnapshotSchema>;
+export type PlannedSnapshot = z.infer<typeof PlannedSnapshotSchema>;
 export type SnapshotRequest = z.infer<typeof SnapshotRequestSchema> & { sessionId: string; turnId: string };
 
 type SessionColumns = Omit<typeof sessionRecords.$inferSelect, "details" | "state">;
@@ -367,6 +370,11 @@ export const bootOf = ({ boot }: { boot: string }): Boot => BootSchema.parse(JSO
 
 export const toBoot = (boot: Boot): string => JSON.stringify(boot);
 
+export const NO_PLAN = "{}";
+
+export const plannedOf = ({ state, plannedSnapshot }: TurnRecord): PlannedSnapshot | null =>
+  state !== "Running" || plannedSnapshot === NO_PLAN ? null : PlannedSnapshotSchema.parse(JSON.parse(plannedSnapshot));
+
 const bootedBy = (turn: TurnRecord): SessionPatch => {
   const { disk, checkoutDigest } = bootOf(turn);
   const { offeredBoot } = turn.details;
@@ -467,6 +475,7 @@ class Unit {
 export class TenantRecords {
   private readonly storage: () => DurableStorage;
   private unit: Unit | null = null;
+  readonly askedSnapshots = new Map<string, Map<string, number>>();
 
   constructor(storage: () => DurableStorage) {
     this.storage = storage;
@@ -870,8 +879,42 @@ export class TenantRecords {
     return this.turns(session.details.openTurnIds);
   }
 
-  runningTurn(session: SessionRecord): TurnRecord | null {
-    return this.openTurns(session).find(({ state }) => state === "Running") ?? null;
+  runningTurn({ details }: SessionRecord): TurnRecord | null {
+    const row = this.db()
+      .select(getTableColumns(turnRecords))
+      .from(turnRecords)
+      .innerJoin(
+        sql`json_each(${JSON.stringify(details.openTurnIds)}) AS open_turn`,
+        sql`open_turn.value = ${turnRecords.turnId}`,
+      )
+      .where(eq(turnRecords.state, "Running"))
+      .limit(1)
+      .get();
+    return row === undefined ? null : this.holdTurn(row.turnId, toTurnRecord(row)).current;
+  }
+
+  openRequests(turn: TurnRecord): TurnDetails["snapshotRequests"] {
+    const { snapshotRequests } = turn.details;
+    const planned = plannedOf(turn);
+    if (planned === null || snapshotRequests.some(({ snapshotId }) => snapshotId === planned.snapshotId))
+      return snapshotRequests;
+    const asked = this.askedSnapshots.get(turn.hostId);
+    if (asked === undefined)
+      throw new Error(
+        `turn ${turn.turnId} plans snapshot ${planned.snapshotId}, and nobody asked host ${turn.hostId} whether its order went out`,
+      );
+    const createdAt = asked.get(planned.snapshotId);
+    if (createdAt === undefined) return snapshotRequests;
+    return [...snapshotRequests, { ...planned, boxId: turn.boxId, createdAt }];
+  }
+
+  endRequest({ turnId, snapshotId }: SnapshotRequest): void {
+    const turn = this.presentTurn(turnId);
+    const { snapshotRequests } = turn.details;
+    this.updateTurn(turnId, {
+      ...(plannedOf(turn)?.snapshotId === snapshotId ? { plannedSnapshot: NO_PLAN } : {}),
+      details: { snapshotRequests: snapshotRequests.filter((request) => request.snapshotId !== snapshotId) },
+    });
   }
 
   turnIn(sessionId: string, turnId: string): TurnRecord | null {
@@ -1046,6 +1089,7 @@ export class TenantRecords {
         costBasis: "NotReported",
         costMicroUsd: 0,
         boot: toBoot({}),
+        plannedSnapshot: NO_PLAN,
         updatedAt: turn.createdAt,
       };
       this.held().turns.set(turn.turnId, { stored: null, current });
@@ -1072,7 +1116,13 @@ export class TenantRecords {
       if (before === null) throw new Error(`turn ${turnId} has no row to update`);
       const stopsRunning = before.state === "Running" && patch.state !== undefined && patch.state !== "Running";
       if (stopsRunning) this.updateSession(before.sessionId, bootedBy(before));
-      const settled = stopsRunning ? { boot: toBoot({}), details: { offeredBoot: undefined } } : {};
+      const settled = stopsRunning
+        ? {
+            boot: toBoot({}),
+            plannedSnapshot: NO_PLAN,
+            details: { offeredBoot: undefined, snapshotRequests: this.openRequests(before) },
+          }
+        : {};
       const next = patched(patched(before, settled), patch);
       const phase = phaseOf(next);
       const { snapshotRequests, cancelRequested } = next.details;

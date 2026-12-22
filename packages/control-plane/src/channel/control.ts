@@ -2,6 +2,7 @@ import { ChannelProtocol, CloseCode, HostMessageSchema, StoredHostFrameSchema } 
 import {
   ANTIGRAVITY_CHANNEL_PROTOCOL,
   ANTIGRAVITY_GUEST_PROTOCOL,
+  type AskedSnapshot,
   acked,
   arrival,
   type BoxHold,
@@ -268,6 +269,14 @@ const boxOrderKey = (message: StoredControlMessage): string | null => {
   return null;
 };
 
+const askedAfter = (asked: AskedSnapshot[], message: StoredControlMessage): AskedSnapshot[] => {
+  if (!("boxId" in message)) return asked;
+  const others = asked.filter(({ boxId }) => boxId !== message.boxId);
+  if (message.type !== "SnapshotRequest") return others;
+  const { snapshotId, boxId, uploadExpiresAt } = message;
+  return [...others, { snapshotId, boxId, uploadExpiresAt }];
+};
+
 const sequenceMessage = (
   ledger: Ledger<StoredControlMessage>,
   message: StoredControlMessage,
@@ -275,7 +284,14 @@ const sequenceMessage = (
 ): { ledger: Ledger<StoredControlMessage>; frame: Frame<StoredControlMessage> } | null => {
   const key = boxOrderKey(message);
   if (key !== null && ledger.unacked.some((frame) => boxOrderKey(frame.message) === key)) return null;
-  return sequence(ledger, message, cursor);
+  return sequence({ ...ledger, asked: askedAfter(ledger.asked, message) }, message, cursor);
+};
+
+const withOpenAsked = (ledger: Ledger<StoredControlMessage>): Ledger<StoredControlMessage> => {
+  const asked = ledger.asked.filter(({ snapshotId }) =>
+    ledger.unacked.some(({ message }) => message.type === "SnapshotRequest" && message.snapshotId === snapshotId),
+  );
+  return asked.length === ledger.asked.length ? ledger : { ...ledger, asked };
 };
 
 export const unackedLedger = (connection: ControlConnection, context: ControlContext): Ledger<StoredControlMessage> =>
@@ -452,6 +468,7 @@ export const welcome = async (
       const sequenced = sequenceMessage(ledger, order, cursor);
       if (sequenced !== null) ledger = sequenced.ledger;
     }
+    if (holds !== null) ledger = withOpenAsked(ledger);
     if (ledger !== stored) context.ledger.save(ledger);
     const welcomed = { type: "Welcome" as const, hostId: context.host.hostId, protocolVersion };
     context.port.send(holds === null ? welcomed : { ...welcomed, holds: holdsAt(holds, protocolVersion) });

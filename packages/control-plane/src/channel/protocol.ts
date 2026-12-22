@@ -120,9 +120,16 @@ export interface Frame<M> {
   message: M;
 }
 
+export interface AskedSnapshot {
+  snapshotId: string;
+  boxId: string;
+  uploadExpiresAt: string;
+}
+
 export interface Ledger<M> {
   sent: number;
   unacked: Frame<M>[];
+  asked: AskedSnapshot[];
 }
 
 export interface LedgerStore<M> {
@@ -131,7 +138,7 @@ export interface LedgerStore<M> {
   save(ledger: Ledger<M>): void;
 }
 
-export const emptyLedger = <M>(): Ledger<M> => ({ sent: 0, unacked: [] });
+export const emptyLedger = <M>(): Ledger<M> => ({ sent: 0, unacked: [], asked: [] });
 
 const HELLO_CONTEXT = "tumpel-channel-hello-v1";
 

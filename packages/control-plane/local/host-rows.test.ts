@@ -133,10 +133,25 @@ test("the host object writes two rows when it sets its alarm on a Hello and one 
     await next("BoxDiscard");
   });
   const acknowledgement = await written(() => beat(IDLE));
+  const order = await written(async () => {
+    await host.send({
+      type: "SnapshotRequest",
+      snapshotId: "snapshot",
+      sessionId: "session",
+      boxId: "box",
+      turnId: "turn",
+      snapshotSeq: 1,
+      storageKey: "snapshot",
+      uploadUrl: "https://storage.localhost/snapshot",
+      uploadExpiresAt: "2100-01-01T00:00:00.000Z",
+      capture: "Work",
+    });
+    await next("SnapshotRequest");
+  });
   const frame = await written(() => send({ type: "BoxGone", sessionId: "session", boxId: "box" }));
   assert.deepEqual(
-    { hello, heartbeat, wake, message, acknowledgement, frame },
-    { hello: 2, heartbeat: 0, wake: 0, message: 1, acknowledgement: 0, frame: 0 },
+    { hello, heartbeat, wake, message, acknowledgement, order, frame },
+    { hello: 2, heartbeat: 0, wake: 0, message: 1, acknowledgement: 0, order: 1, frame: 0 },
   );
   close();
 });
