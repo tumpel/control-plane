@@ -10,8 +10,8 @@ const NOW = 10 * DAY_MS;
 const base = (digit: string) => ({
   architecture: "Amd64" as const,
   imageDigest: digit.repeat(64),
-  kernelDigest: "k".repeat(64),
-  manifestDigest: `${digit}m`.repeat(32),
+  kernelDigest: "e".repeat(64),
+  manifestDigest: `${digit}f`.repeat(32),
 });
 
 const CURRENT: ReleaseManifest = {
