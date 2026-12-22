@@ -89,7 +89,7 @@ import { accessTokenExpiry } from "./credential-file.ts";
 import { credentialProblem, type SecretMember } from "./credentials.ts";
 import { type DurableDb, durableDb } from "./db/client.ts";
 import * as tenantSchema from "./db/tenant-schema.ts";
-import { inJsonList, rowId, singleRow } from "./db/values.ts";
+import { boundValue, inJsonList, rowId, singleRow } from "./db/values.ts";
 import { deployDraining, type RunningTurns } from "./deploy-drain";
 import { generateDataKey, seal, unseal } from "./envelope.ts";
 import { EventAttachmentSchema, sendEvent } from "./event-sockets.ts";
