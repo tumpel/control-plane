@@ -34,6 +34,7 @@ import {
   REBUILT_STATES,
   RUNNING_BUILD_STATES,
   releaseWritesRead,
+  restoresActive,
   startRefusal,
 } from "./prebuild-rules.ts";
 import { baseHoldKey } from "./release-prune.ts";
@@ -686,7 +687,7 @@ export abstract class TenantPrebuilds extends TenantPushSubscriptions {
       await this.startBuild(tenantId, row, key, config.headSha, startedBy, base, now);
       return;
     }
-    if (newestKey === null || newestKey.inputDigest !== key.inputDigest || row.state !== "Failing") return;
+    if (!restoresActive(PrebuildConfigurationStateSchema.parse(row.state), key, newestKey)) return;
     this.ctx.storage.transactionSync(() => {
       if (!this.unchanged(row)) return;
       this.clearFailure(id);

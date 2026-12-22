@@ -7,6 +7,7 @@ import {
   keyReadBuilds,
   pushWritesRead,
   releaseWritesRead,
+  restoresActive,
   startRefusal,
 } from "./prebuild-rules.ts";
 
@@ -107,4 +108,12 @@ test("a dropped base fails the boot", () => {
 
 test("a host below the layer protocols boots plain and reads HostOutdated", () => {
   assert.deepEqual(bootChoice({ ...active, hostTakesLayers: false }), { kind: "Plain", reason: "HostOutdated" });
+});
+
+test("restored key files leave Failing only when the newest prebuild sits on the current base", () => {
+  assert.equal(restoresActive("Failing", key, key), true);
+  assert.equal(restoresActive("Failing", key, { ...key, guestImageDigest: "d".repeat(64) }), false);
+  assert.equal(restoresActive("Failing", changed, key), false);
+  assert.equal(restoresActive("Active", key, key), false);
+  assert.equal(restoresActive("Failing", key, null), false);
 });

@@ -181,6 +181,14 @@ const handleOpen = async (request: Request, url: URL, env: Env, caller: Caller):
       fix: `Merge or close pull request ${opened.pullRequest.url}, then try again`,
     });
   }
+  if (opened.kind === "Edited") {
+    return problem(409, {
+      code: "Conflict",
+      title: "Template branch has edits",
+      detail: `${token.target.owner}/${token.target.name} has commits on ${opened.branch} that Tumpel did not write, and a new template commit would overwrite them`,
+      fix: `Merge or close the pull request from ${opened.branch}, or delete that branch, then try again`,
+    });
+  }
   if (opened.kind === "Exists") {
     return problem(409, {
       code: "DevcontainerExists",

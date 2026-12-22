@@ -12,8 +12,6 @@ export type PrebuildStartedBy = z.infer<typeof PrebuildStartedBySchema>;
 export type LayerAbsence = z.infer<typeof PrebuildLayerAbsenceSchema>;
 
 export const PREBUILD_ARCHITECTURE = "Amd64";
-export const LAYER_CHANNEL_PROTOCOL = 59;
-export const LAYER_GUEST_PROTOCOL = 22;
 export const RUNNING_BUILD_STATES = ["Dispatched", "Building", "Converting"];
 
 const sameKey = (left: PrebuildKey | null, right: PrebuildKey): boolean =>
@@ -25,6 +23,9 @@ export const keyReadBuilds = (
   newest: PrebuildKey | null,
   failed: PrebuildKey | null,
 ): boolean => startedBy.kind !== "Merge" || !(sameKey(newest, key) || sameKey(failed, key));
+
+export const restoresActive = (state: ConfigurationState, key: PrebuildKey, newest: PrebuildKey | null): boolean =>
+  state === "Failing" && sameKey(newest, key);
 
 export type ReadTrigger = { automaticBuilds: boolean; rebuildOnBaseImageChange: boolean; state: ConfigurationState };
 

@@ -26,9 +26,11 @@ export const ANTIGRAVITY_CHANNEL_PROTOCOL = 50;
 export const PERSONA_CHANNEL_PROTOCOL = 55;
 export const WORK_SNAPSHOT_CHANNEL_PROTOCOL = 57;
 export const LIFECYCLE_CHANNEL_PROTOCOL = 58;
+export const PREBUILD_CHANNEL_PROTOCOL = 59;
 export const ANTIGRAVITY_GUEST_PROTOCOL = 17;
+export const PREBUILD_GUEST_PROTOCOL = 22;
 export const CHANNEL_PROTOCOL_OLDEST = WORK_SNAPSHOT_CHANNEL_PROTOCOL;
-export const CHANNEL_PROTOCOL_NEWEST = LIFECYCLE_CHANNEL_PROTOCOL;
+export const CHANNEL_PROTOCOL_NEWEST = PREBUILD_CHANNEL_PROTOCOL;
 const DISK_FREE = { diskAvailableMib: true, diskFloorMib: true } as const;
 export const HostEnvelopeBeforeDiskFreeSchema = z.discriminatedUnion("type", [
   HelloSchema.omit(DISK_FREE),

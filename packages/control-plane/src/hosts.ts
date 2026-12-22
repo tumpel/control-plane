@@ -7,7 +7,7 @@ import {
 } from "@tumpel/schemas";
 import { and, eq, gt, gte, inArray, lte, ne, type SQL, sql } from "drizzle-orm";
 import type { z } from "zod";
-import { ANTIGRAVITY_GUEST_PROTOCOL, decodeBase64 } from "./channel/protocol.ts";
+import { ANTIGRAVITY_GUEST_PROTOCOL, decodeBase64, PREBUILD_GUEST_PROTOCOL } from "./channel/protocol.ts";
 import { randomToken, sha256Hex, TOKEN_PATTERN } from "./crypto";
 import { enrolmentTokens, hostChannelProtocols, hostGuestProtocols, hosts as hostsTable } from "./db/central-schema.ts";
 import { centralDb } from "./db/client.ts";
@@ -18,7 +18,6 @@ import { newId } from "./id.ts";
 import type { Caller } from "./identity";
 import type { Env } from "./index";
 import { oversubscribes } from "./placement.ts";
-import { LAYER_GUEST_PROTOCOL } from "./prebuild-rules.ts";
 import { NO_SUPERVISOR_UPDATES } from "./supervisor-updates";
 import { type TenantResult, tenantApi } from "./tenant-api.ts";
 
@@ -259,8 +258,8 @@ export const takesPrebuildGuest = async (db: D1Database, hostId: string): Promis
     .where(
       and(
         eq(hostGuestProtocols.hostId, hostId),
-        gte(hostGuestProtocols.guestProtocolVersion, LAYER_GUEST_PROTOCOL),
-        lte(hostGuestProtocols.guestProtocolOldest, LAYER_GUEST_PROTOCOL),
+        gte(hostGuestProtocols.guestProtocolVersion, PREBUILD_GUEST_PROTOCOL),
+        lte(hostGuestProtocols.guestProtocolOldest, PREBUILD_GUEST_PROTOCOL),
       ),
     )
     .get()) !== undefined;

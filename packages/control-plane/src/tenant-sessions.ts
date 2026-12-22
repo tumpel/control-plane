@@ -78,7 +78,7 @@ import type {
   SnapshotDownload,
   StoredControlMessage,
 } from "./channel/protocol.ts";
-import { ANTIGRAVITY_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
+import { ANTIGRAVITY_CHANNEL_PROTOCOL, PREBUILD_CHANNEL_PROTOCOL } from "./channel/protocol.ts";
 import { SETUP_BOX } from "./claude-setup.ts";
 import { compactorOf, harnessResultOf } from "./compact.ts";
 import { TURN_TOKEN_PURPOSE, turnToken } from "./connector-oauth.ts";
@@ -176,7 +176,7 @@ import {
   shortOf,
   type Unplaceable,
 } from "./placement";
-import { bootChoice, LAYER_CHANNEL_PROTOCOL, type LayerAbsence, PREBUILD_ARCHITECTURE } from "./prebuild-rules.ts";
+import { bootChoice, type LayerAbsence, PREBUILD_ARCHITECTURE } from "./prebuild-rules.ts";
 import { signerOf } from "./presign";
 import { cancelWakes } from "./rate-limit-wake.ts";
 import {
@@ -6573,7 +6573,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
   protected async layerHostIds(tenantId: string): Promise<Set<string>> {
     const hostIds = new Set<string>();
     for (const report of this.listHostUsage(tenantId)) {
-      if (report.channelProtocol < LAYER_CHANNEL_PROTOCOL) continue;
+      if (report.channelProtocol < PREBUILD_CHANNEL_PROTOCOL) continue;
       if (await takesPrebuildGuest(this.env.DB, report.hostId)) hostIds.add(report.hostId);
     }
     return hostIds;

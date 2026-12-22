@@ -12,7 +12,8 @@ const API_MEDIA_TYPE = "application/vnd.github+json";
 const SHA = z.string().regex(/^[0-9a-f]{40}$/);
 const ShaSchema = z.object({ sha: SHA });
 const RefSchema = z.object({ object: z.object({ sha: SHA }) });
-const CommitSchema = z.object({ sha: SHA, tree: z.object({ sha: SHA }) });
+const CommitSchema = z.object({ sha: SHA, tree: z.object({ sha: SHA }), message: z.string() });
+const COMMIT_PREFIX = "chore: add the tumpel ";
 const PullSchema = z.object({
   number: z.number().int().min(1),
   html_url: z.url(),
@@ -29,6 +30,7 @@ export type Opened =
   | { kind: "Exists"; path: string }
   | { kind: "BranchNotFound"; detail: string }
   | { kind: "OtherBase"; pullRequest: PrebuildTemplatePullRequest }
+  | { kind: "Edited"; branch: string }
   | { kind: "Refused"; detail: string };
 
 const hex = (digest: ArrayBuffer): string =>
@@ -78,7 +80,7 @@ const describe = (template: PrebuildTemplateVersion, replaced: string[]) => {
   const name = `${template.prebuildTemplateId} prebuild template, version ${template.prebuildTemplateVersion}`;
   return {
     title: `chore: add the tumpel ${name}`,
-    message: `chore: add the tumpel ${name}`,
+    message: `${COMMIT_PREFIX}${name}`,
     body: [
       `Adds the tumpel ${name} as ${TEMPLATE_PATH}. ${template.summary}`,
       ...(replaced.length > 0 ? [`It replaces the existing ${replaced.join(" and ")}.`] : []),
@@ -122,8 +124,9 @@ export const openTemplatePullRequest = async (
   if (!ref.ok && ref.status !== 404) return { kind: "Refused", detail: ref.detail };
   const parent = ref.ok
     ? await call(fetcher, token, "GET", `${base}/git/commits/${ref.value.object.sha}`, null, CommitSchema, "git commit")
-    : { ok: true as const, value: { sha: inputs.headSha, tree: { sha: inputs.treeSha } } };
+    : { ok: true as const, value: { sha: inputs.headSha, tree: { sha: inputs.treeSha }, message: COMMIT_PREFIX } };
   if (!parent.ok) return { kind: "Refused", detail: parent.detail };
+  if (!parent.value.message.startsWith(COMMIT_PREFIX)) return { kind: "Edited", branch };
   const tree = await call(
     fetcher,
     token,
