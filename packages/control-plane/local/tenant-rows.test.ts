@@ -319,6 +319,14 @@ test("a list without its total reads no archived session for another state, and 
   }
 });
 
+test("a read of one session and a list read the running turn of each once", async () => {
+  await call("getSession", { sessionId: "running-1" });
+  const { read: one } = await rowsOf("getSession");
+  await call("listSessions", { filter: { tags: ["running-crew-0"], limit: 20, withTotal: false } });
+  const { read: listed } = await rowsOf("listSessions");
+  assert.ok(one <= 6 && listed <= 129, `one session read ${one} rows, a list of 7 running ones ${listed}`);
+});
+
 test("a list by name pages through named and archived sessions in both directions and repeats none", async () => {
   await storeSessions("named", 6, "Idle", "Completed");
   await store(`

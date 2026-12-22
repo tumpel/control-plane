@@ -350,6 +350,24 @@ for (const [index, harness] of (["ClaudeCode", "Antigravity"] as const).entries(
   });
 }
 
+test("a suspended session whose stored image belongs to an earlier box restores its snapshot on the current image", async () => {
+  await start(true);
+  const first = await claimTurn(host);
+  await suspend(first);
+  await store(`UPDATE session_records SET boot = json_set(boot, '$.boxId', 'earlier-box')
+    WHERE session_id = '${first.sessionId}'`);
+
+  await release("0.0.92", "e".repeat(64));
+  await call("sendTurn", { sessionId: first.sessionId, send: { prompt: "Next" }, hosts: [], caller });
+  const { sessionId, boxId } = await host.next("BoxDiscard");
+  assert.deepEqual({ sessionId, boxId }, { sessionId: first.sessionId, boxId: first.boxId });
+  await host.next("TurnWithdrawn");
+  await host.send({ type: "BoxGone", sessionId, boxId });
+  const restored = await runTurn(host);
+  await archive(restored);
+  assert.deepEqual([bootedOn(restored), restored.snapshots.length], ["e".repeat(64), 1]);
+});
+
 test("a session that comes back from a host of another architecture boots an image of its own host", async () => {
   await start(true);
   const first = await claimTurn(host);

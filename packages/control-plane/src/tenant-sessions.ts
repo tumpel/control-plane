@@ -278,6 +278,7 @@ import {
   type TurnRecord,
   toBoot,
   UNKNOWN_SESSION_STATES,
+  withBoot,
 } from "./tenant-records.ts";
 import {
   chunkKey,
@@ -680,6 +681,9 @@ const unresolved = ({ lastTurnAt, details }: SessionRecord, failedAt: number): b
 
 const stopFailed = (session: SessionRecord): boolean =>
   session.details.stopFailures.some(({ createdAt }) => unresolved(session, createdAt));
+
+const seenAt = (session: SessionRecord, running: TurnRecord | null): number =>
+  Math.max(session.updatedAt, running?.updatedAt ?? 0);
 
 const snapshotHeld = (session: SessionRecord, turnId: string): boolean =>
   session.details.snapshots.some((snapshot) => snapshot.turnId === turnId);
@@ -4610,18 +4614,18 @@ export abstract class TenantSessions extends DurableObject<Env> {
       .run();
   }
 
-  private async diskImage(sessionId: string): Promise<DiskImage | null> {
+  private async diskImage(sessionId: string, keptBoxId: string): Promise<DiskImage | null> {
     const { sessionDiskImages } = tenantSchema;
     const stored = durableDb(this.ctx.storage, tenantSchema)
       .select({ image: sessionDiskImages.image })
       .from(sessionDiskImages)
       .where(eq(sessionDiskImages.sessionId, sessionId))
       .get();
-    const { disk } =
+    const { disk, boxId } =
       stored === undefined
         ? bootOf(this.records.presentSession(sessionId))
-        : { disk: DiskImageSchema.parse(JSON.parse(stored.image)) };
-    if (disk === undefined) return null;
+        : { disk: DiskImageSchema.parse(JSON.parse(stored.image)), boxId: keptBoxId };
+    if (disk === undefined || boxId !== keptBoxId) return null;
     const objects = await Promise.all(diskImageKeys(disk).map((key) => this.env.RELEASES.head(key)));
     return objects.includes(null) ? null : disk;
   }
@@ -5439,13 +5443,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return found;
   }
 
-  private sessionView(session: SessionRecord, updatedAt = this.updatedAtOf(session)): SessionView {
-    return { session: this.records.withBoot(session), lastTurn: this.presentTurnRow(session.lastTurnId), updatedAt };
-  }
-
-  private updatedAtOf(session: SessionRecord): number {
-    const running = this.inFlightOf(session).find((turn) => turn.state === "Running");
-    return Math.max(session.updatedAt, running?.updated_at ?? 0);
+  private sessionView(session: SessionRecord, running = this.records.runningTurn(session)): SessionView {
+    return {
+      session: withBoot(session, running),
+      lastTurn: this.presentTurnRow(session.lastTurnId),
+      updatedAt: seenAt(session, running),
+    };
   }
 
   private getSession(tenantId: string, sessionId: string, stale: StaleHosts = NONE_STALE): Session | null {
@@ -5649,9 +5652,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     };
     const placed = [...open, ...closed].map((session): Listed => {
       const { sessionId, createdAt } = session;
-      const updatedAt = this.updatedAtOf(session);
-      const read = () => toSession(tenantId, this.sessionView(session, updatedAt), stale);
-      return { sessionId, name: liveName(session), createdAt, updatedAt, read };
+      const running = this.records.runningTurn(session);
+      const read = () => toSession(tenantId, this.sessionView(session, running), stale);
+      return { sessionId, name: liveName(session), createdAt, updatedAt: seenAt(session, running), read };
     });
     const page = [...placed, ...queued]
       .filter(
@@ -6026,7 +6029,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       return { kind: "Failed", reason: "CredentialRefused", detail };
     }
     const kept = this.keptDisk(session.session_id);
-    const disk = kept?.hostId === hostId ? await this.diskImage(session.session_id) : null;
+    const disk = kept?.hostId === hostId ? await this.diskImage(session.session_id, kept.boxId) : null;
     if (kept?.hostId === hostId && disk === null) return this.dropDisk(session, turnId, kept);
     const uses =
       build === null ? connectorUses(this.ctx.storage, session.details.connectorIds).filter((use) => use.usable) : [];

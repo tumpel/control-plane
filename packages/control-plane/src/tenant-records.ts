@@ -175,6 +175,7 @@ export const TurnDetailsSchema = z.strictObject({
 });
 
 const BootSchema = z.strictObject({
+  boxId: z.string().optional(),
   disk: DiskImageSchema.optional(),
   checkoutDigest: z.string().optional(),
 });
@@ -368,7 +369,7 @@ const bootedBy = (turn: TurnRecord): SessionPatch => {
   const { disk, checkoutDigest } = bootOf(turn);
   const { offeredBoot } = turn.details;
   return {
-    ...(disk === undefined ? {} : { boot: toBoot({ disk }) }),
+    ...(disk === undefined ? {} : { boot: toBoot({ disk, boxId: turn.boxId }) }),
     ...(offeredBoot === undefined
       ? {}
       : {
@@ -383,6 +384,9 @@ const bootedBy = (turn: TurnRecord): SessionPatch => {
         }),
   };
 };
+
+export const withBoot = (session: SessionRecord, running: TurnRecord | null): SessionRecord =>
+  running === null ? session : patched(session, bootedBy(running));
 
 export const isHead = (turn: TurnRecord): boolean => turn.details.foldedInto === undefined;
 
@@ -842,9 +846,8 @@ export class TenantRecords {
     return this.turns(session.details.openTurnIds);
   }
 
-  withBoot(session: SessionRecord): SessionRecord {
-    const running = this.openTurns(session).find(({ state }) => state === "Running");
-    return running === undefined ? session : patched(session, bootedBy(running));
+  runningTurn(session: SessionRecord): TurnRecord | null {
+    return this.openTurns(session).find(({ state }) => state === "Running") ?? null;
   }
 
   turnIn(sessionId: string, turnId: string): TurnRecord | null {
