@@ -1,4 +1,4 @@
--- if the release before 0171 ran again after it, it left in storage the snapshots that the old table names
+-- if the release before 0171 ran again after it, it left in storage snapshots and packs that only the old table names
 INSERT OR IGNORE INTO snapshot_deletions (storage_key, attempts, retry_at)
 SELECT storage_key, 0, 1 FROM snapshots
 WHERE storage_key NOT IN (
@@ -7,6 +7,11 @@ WHERE storage_key NOT IN (
   SELECT json_extract(details, '$.layer.storageKey') FROM prebuild_records
   WHERE json_extract(details, '$.layer') IS NOT NULL
 );
+
+-- the delete of a tenant's packs waits while a session still wakes from a snapshot in the pack format
+INSERT OR IGNORE INTO snapshot_deletions (storage_key, attempts, retry_at)
+SELECT DISTINCT substr(storage_key, 1, instr(storage_key, '/')) || 'packs/', 0, 1 FROM snapshots
+WHERE storage_key LIKE '%/snapshots/%';
 
 DROP TABLE session_box_memory;
 DROP TABLE session_box_disk;
