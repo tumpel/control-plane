@@ -5392,6 +5392,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
       this.setSessionState(sessionId, retained ? "Suspended" : "Idle", Date.now());
       this.records.updateSession(sessionId, { details: { due: undefined } });
     });
+    await this.host(this.records.presentSession(sessionId).hostId).raiseWake();
     await this.evictionSettled(tenantId, sessionId);
   }
 
