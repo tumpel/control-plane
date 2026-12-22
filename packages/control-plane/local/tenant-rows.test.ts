@@ -390,6 +390,25 @@ test("a push delivery reports its rows once it has stored the outcome of its req
   assert.ok(delivery.written >= 2, `the delivery stored two updates and reported ${delivery.written} rows`);
 });
 
+test("a secret set attached to or detached from a prebuild configuration writes its own row, and a repeat writes none", async () => {
+  await store(`
+    INSERT INTO prebuild_configurations (prebuild_configuration_id, repository, branch, automatic_builds, rebuild_on_base_image_change,
+      state, failed_builds, principal_id, onboarded_at, created_at, updated_at)
+    VALUES ('configuration', 'https://github.com/a/b', 'main', 0, 0, 'Inactive', 0, 'principal', '2026-01-01T00:00:00Z', 1, 1)`);
+  await store(`
+    INSERT INTO secret_sets (secret_set_id, name, created_at, updated_at) SELECT value, value, 1, 1 FROM json_each('["maps", "cloud"]')`);
+  await store("INSERT INTO prebuild_configuration_secret_sets VALUES ('configuration', 'maps', 0)");
+  const change = async (operation: string, secretSetId: string): Promise<number> => {
+    await call(operation, { prebuildConfigurationId: "configuration", secretSetId, now: Date.now() });
+    return (await rowsOf(operation)).written;
+  };
+  const attach = "attachPrebuildConfigurationSecretSet";
+  const detach = "detachPrebuildConfigurationSecretSet";
+  const written = [];
+  for (const operation of [attach, attach, detach, detach]) written.push(await change(operation, "cloud"));
+  assert.deepEqual(written, [4, 0, 2, 0]);
+});
+
 test("a stored snapshot deletes the one it replaces, unless the old table still names it", async () => {
   await storeSessions("replacing", 2, "Idle", "Completed");
   const key = (index: number, snapshotSeq: number): string => `tenant/replacing-${index}/work/${snapshotSeq}`;
