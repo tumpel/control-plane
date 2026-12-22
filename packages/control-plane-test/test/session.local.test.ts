@@ -347,7 +347,7 @@ test("turns that wait behind another each run on the model they were sent with",
     await run.api.GET("/v1/triggers", { params: { query: { sessionId, limit: 10 } } }),
     "GET /v1/triggers",
   );
-  assert.deepEqual([refused.response.status, wakes.items], [403, set.triggers]);
+  assert.deepEqual([refused.response.status, wakes.items], [404, set.triggers]);
   const view = must(await run.api.GET("/v1/sessions/{sessionId}/view", session), "GET /v1/sessions/{sessionId}/view");
   assert.deepEqual([view.session.sessionId, view.turns.items.length, view.triggers], [sessionId, 4, wakes]);
   const uncounted = must(
@@ -848,6 +848,35 @@ test("an Owner installs the GitHub App, and an event that fires a trigger while 
     await run.api.DELETE("/v1/triggers/{triggerId}", { params: { path: { triggerId } } }),
     "DELETE /v1/triggers/{triggerId}",
   );
+
+  const wakeOnOpened = async (prompt: string) =>
+    must(
+      await run.api.PUT("/v1/sessions/{sessionId}/wake-triggers/{wakeName}", {
+        params: { path: { sessionId: queued.sessionId, wakeName: "pr-7" } },
+        body: {
+          triggers: [
+            {
+              source: { kind: "GitHub", event: "pull_request", conditions: [{ field: "action", values: ["opened"] }] },
+              prompt,
+            },
+          ],
+        },
+      }),
+      "PUT wake-triggers",
+    );
+  const eventsAfter = async (query: { afterEventId?: number; event?: "TriggerStartRefused"[] }) =>
+    must(await run.api.GET("/v1/events", { params: { query } }), "GET /v1/events");
+  await wakeOnOpened("Read {{absent}}");
+  const { lastEventId } = await eventsAfter({});
+  const rounds = Array.from({ length: 8 }, (_, round) => `replaced-${round}`);
+  for (const round of rounds) await Promise.all([wakeOnOpened(`Read {{absent}} ${round}`), deliver(round)]);
+  const { events } = await eventsAfter({ afterEventId: lastEventId, event: ["TriggerStartRefused"] });
+  const heard = new Set(events.map((event) => ("deliveryId" in event ? event.deliveryId : "")));
+  assert.deepEqual(
+    rounds.filter((round) => !heard.has(`${run.prefix}${round}`)),
+    [],
+  );
+
   must(await run.api.POST("/v1/sessions/{sessionId}/archive", stopped), "POST /v1/sessions/{sessionId}/archive");
   must(
     await run.api.POST("/v1/sessions/{sessionId}/archive", { params: { path: { sessionId: queued.sessionId } } }),

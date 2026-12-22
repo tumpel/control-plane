@@ -27,7 +27,12 @@ export const matchedTriggers = async (
     .from(triggerRoutes)
     .leftJoin(triggerRouteConditions, eq(triggerRouteConditions.triggerId, triggerRoutes.triggerId))
     .where(and(eq(triggerRoutes.tenantId, tenantId), eq(triggerRoutes.source, source), eq(triggerRoutes.event, event)))
-    .orderBy(triggerRoutes.triggerId, triggerRouteConditions.position, triggerRouteConditions.value);
+    .orderBy(
+      triggerRoutes.updatedAt,
+      triggerRoutes.triggerId,
+      triggerRouteConditions.position,
+      triggerRouteConditions.value,
+    );
   const byTrigger = new Map<string, ConditionRow[]>();
   for (const { triggerId, position, field, value } of rows) {
     const conditions = byTrigger.get(triggerId) ?? [];
@@ -82,33 +87,23 @@ const projection = (db: CentralDb, trigger: Trigger): BatchItem<"sqlite">[] => {
   ];
 };
 
-const run = async (db: CentralDb, [first, ...rest]: BatchItem<"sqlite">[]): Promise<void> => {
+export const projectRoutes = async (binding: D1Database, triggers: readonly Trigger[]): Promise<void> => {
+  const db = centralDb(binding);
+  const [first, ...rest] = triggers.flatMap((trigger) => projection(db, trigger));
   if (first !== undefined) await db.batch([first, ...rest]);
 };
 
-export const projectRoute = async (binding: D1Database, trigger: Trigger): Promise<void> => {
-  const db = centralDb(binding);
-  await run(db, projection(db, trigger));
-};
+export const projectRoute = (binding: D1Database, trigger: Trigger): Promise<void> => projectRoutes(binding, [trigger]);
 
-export const replaceRoutes = async (
+export const dropRoutes = async (
   binding: D1Database,
   tenantId: string,
-  dropped: readonly string[],
-  projected: readonly Trigger[],
+  triggerIds: readonly string[],
 ): Promise<void> => {
+  if (triggerIds.length === 0) return;
   const db = centralDb(binding);
-  const drops =
-    dropped.length === 0
-      ? []
-      : [
-          db
-            .delete(triggerRoutes)
-            .where(
-              and(sql`+${triggerRoutes.tenantId} = ${tenantId}`, inJsonList(triggerRoutes.triggerId, [...dropped])),
-            ),
-        ];
-  await run(db, [...drops, ...projected.flatMap((trigger) => projection(db, trigger))]);
+  const named = inJsonList(triggerRoutes.triggerId, [...triggerIds]);
+  await db.batch([db.delete(triggerRoutes).where(and(sql`+${triggerRoutes.tenantId} = ${tenantId}`, named))]);
 };
 
 export const dropRoute = async (

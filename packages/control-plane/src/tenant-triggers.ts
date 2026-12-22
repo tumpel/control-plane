@@ -11,9 +11,8 @@ import {
   TriggerSummarySchema,
   type UpdateTriggerResultSchema,
 } from "@tumpel/schemas";
-import { and, count, eq, lte, type SQL, sql } from "drizzle-orm";
+import { and, eq, lte, type SQL, sql } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/sqlite-core";
-import { v5 } from "uuid";
 import type { z } from "zod";
 import { boundedTo } from "./bounded-detail.ts";
 import type { ConfigTrigger } from "./configs.ts";
@@ -30,6 +29,7 @@ import { placed, sendFailure, sessionNotFound } from "./sessions.ts";
 import { apiOriginOf } from "./settings.ts";
 import type { TenantInput, TenantResult } from "./tenant-api.ts";
 import type { NewTenantEvent } from "./tenant-events.ts";
+import type { SessionRecord } from "./tenant-records.ts";
 import { nextScheduleDue, type ScheduleWhen } from "./tenant-schedules.ts";
 import type { Claim, NewSession, TurnSettled } from "./tenant-sessions.ts";
 import { TenantWebhooks } from "./tenant-webhooks.ts";
@@ -67,8 +67,6 @@ type Origin = { kind: "Trigger"; triggerId: string; deliveryId: string };
 type WakeSet = TenantResult<"setWakeTriggers">["set"];
 type WakeDraft = TenantInput<"setWakeTriggers">["triggers"][number];
 
-const WAKE_TRIGGER_NAMESPACE = v5("tumpel:wake-trigger", v5.URL);
-
 type SessionView = z.infer<typeof SessionViewSchema>;
 
 const SESSION_VIEW_LIMIT = 20;
@@ -98,7 +96,12 @@ const wakeOf = (
 const contentOf = ({ name, source, event, details }: Omit<WakeTrigger, "triggerId">): string =>
   JSON.stringify([name, source, event, WakeTriggerDetailsSchema.parse(details)]);
 
-const limitOf = (wanted: number, ofSession: number, ofTenant: number): WakeSet | null => {
+type PlacedRefusal = { kind: "ConnectorNotAttached"; place: number } | Extract<WakeSet, { kind: "LimitReached" }>;
+
+const endedState = ({ state }: SessionRecord): { kind: "Archived" | "Failed" } | null =>
+  state === "Archived" || state === "Failed" ? { kind: state } : null;
+
+const limitOf = (wanted: number, ofSession: number, ofTenant: number): PlacedRefusal | null => {
   if (ofSession + wanted > TARGETS_PER_SESSION)
     return { kind: "LimitReached", scope: "Session", place: TARGETS_PER_SESSION - ofSession + 1 };
   if (ofTenant + wanted > TARGETS_PER_TENANT)
@@ -285,7 +288,6 @@ const toTrigger = (tenantId: string, row: TriggerRow, conditionRows: readonly Co
 };
 
 const {
-  connectorWebhookEvents,
   personas,
   triggerConditions,
   triggerScheduleDues,
@@ -582,34 +584,32 @@ export abstract class TenantTriggers extends TenantWebhooks {
   }: TenantInput<"setWakeTriggers">): WakeSet {
     const session = this.records.session(sessionId);
     if (session === null) return { kind: "NotFound" };
-    if (session.state === "Archived" || session.state === "Failed") return { kind: session.state };
-    const { personaId, details } = session;
-    const undelivered = this.undeliveredWake(wanted, details.connectorIds);
-    if (undelivered !== null) return undelivered;
+    const ended = endedState(session);
+    if (ended !== null) return ended;
 
     const db = this.db();
-    const { triggerId, name } = wakeTriggers;
-    const held = db
-      .select({ triggerId, name, sessionId: wakeTriggers.sessionId, wakeName: wakeTriggers.wakeName })
-      .from(wakeTriggers)
-      .all();
+    const held = this.heldWakes();
     const replaces = (wake: { sessionId: string; wakeName: string }): boolean =>
       wake.sessionId === sessionId && wake.wakeName === wakeName;
     const others = held.filter((wake) => !replaces(wake));
-    const ofSession = others.filter((wake) => wake.sessionId === sessionId);
-    const full = limitOf(wanted.length, ofSession.length, others.length);
-    if (full !== null) return full;
+    const untargeted = this.wakesRefused(
+      session,
+      wanted.map(({ source }) => source),
+      others,
+    );
+    if (untargeted !== null) return untargeted;
 
     const armedBySessionId = caller.kind === "Turn" ? caller.sessionId : undefined;
-    const wakes = wanted.map(({ source, prompt }, index) => {
-      const wake = wakeOf(
+    const { personaId } = session;
+    const wakes = wanted.map(({ triggerId, source, prompt }, index) => ({
+      ...wakeOf(
         { sessionId, wakeName, name: `wake-${sessionId}-${wakeName}-${index + 1}` },
         source,
         { principalId, armedBySessionId, prompt, personaId, model: undefined },
         now,
-      );
-      return { ...wake, triggerId: v5(`${now}:${contentOf(wake)}`, WAKE_TRIGGER_NAMESPACE) };
-    });
+      ),
+      triggerId,
+    }));
     const listed = this.listedTriggers();
     const named = db
       .select({ triggerId: listed.triggerId, name: listed.name })
@@ -631,7 +631,7 @@ export abstract class TenantTriggers extends TenantWebhooks {
     const removedTriggerIds = replaced.filter((id) => set.every((wake) => wake.triggerId !== id));
     this.records.transaction(() => {
       if (removedTriggerIds.length > 0) {
-        db.delete(wakeTriggers).where(inJsonList(triggerId, removedTriggerIds)).run();
+        db.delete(wakeTriggers).where(inJsonList(wakeTriggers.triggerId, removedTriggerIds)).run();
       }
       for (const wake of set) if (!replaced.includes(wake.triggerId)) insertWakeTrigger(db, wake);
       if (removedTriggerIds.length > 0) this.restartStoppedTimer(sessionId, now);
@@ -639,44 +639,39 @@ export abstract class TenantTriggers extends TenantWebhooks {
     return { kind: "Set", triggers: set.map((wake) => summaryOf(triggerOfWake(tenantId, wake))), removedTriggerIds };
   }
 
-  private undeliveredWake(wanted: readonly WakeDraft[], attached: readonly string[]): WakeSet | null {
-    for (const [index, { source }] of wanted.entries()) {
-      if (source.kind !== "Connector") continue;
-      const place = index + 1;
-      if (!attached.includes(source.connectorId)) return { kind: "ConnectorNotAttached", place };
-      const { connectorId, event } = connectorWebhookEvents;
-      const delivered = this.db()
-        .select({ event })
-        .from(connectorWebhookEvents)
-        .where(and(eq(connectorId, source.connectorId), eq(event, source.event)))
-        .get();
-      if (delivered === undefined) return { kind: "EventNotDelivered", place };
-    }
-    return null;
+  private heldWakes() {
+    const { triggerId, sessionId, wakeName } = wakeTriggers;
+    return this.db().select({ triggerId, sessionId, wakeName }).from(wakeTriggers).all();
+  }
+
+  private wakesRefused(
+    { sessionId, details }: SessionRecord,
+    sources: readonly TriggerCreate["source"][],
+    others: readonly { sessionId: string }[],
+  ): PlacedRefusal | null {
+    const unattached = sources.findIndex(
+      (source) => source.kind === "Connector" && !details.connectorIds.includes(source.connectorId),
+    );
+    if (unattached !== -1) return { kind: "ConnectorNotAttached", place: unattached + 1 };
+    const ofSession = others.filter((wake) => wake.sessionId === sessionId);
+    return limitOf(sources.length, ofSession.length, others.length);
   }
 
   private targetRefused(sessionId: string, create: TriggerCreate): Exclude<Created, { kind: "Created" }> | null {
     const session = this.records.session(sessionId);
     if (session === null) return { kind: "NotFound" };
-    if (session.state === "Archived") return { kind: "Archived" };
-    if (session.state === "Failed") return { kind: "Failed" };
+    const ended = endedState(session);
+    if (ended !== null) return ended;
     const model = session.details.modelSource === "Harness" ? undefined : session.model;
     const otherModel = model !== undefined && create.model !== undefined && create.model !== model;
     if (session.personaId !== create.personaId || otherModel) {
       return { kind: "SessionMismatch", personaId: session.personaId, model };
     }
-    const { source } = create;
-    if (source.kind === "Connector") {
-      if (!session.details.connectorIds.includes(source.connectorId)) return { kind: "ConnectorNotAttached" };
-    }
-    if (source.kind === "Schedule") return null;
-    const held = (where?: SQL): number =>
-      this.db().select({ held: count() }).from(wakeTriggers).where(where).get()?.held ?? 0;
-    if (held(eq(wakeTriggers.sessionId, sessionId)) >= TARGETS_PER_SESSION) {
-      return { kind: "LimitReached", scope: "Session" };
-    }
-    if (held() >= TARGETS_PER_TENANT) return { kind: "LimitReached", scope: "Tenant" };
-    return null;
+    if (create.source.kind === "Schedule") return null;
+    const refused = this.wakesRefused(session, [create.source], this.heldWakes());
+    if (refused === null) return null;
+    const { place: _place, ...refusal } = refused;
+    return refusal;
   }
 
   protected updateTrigger(

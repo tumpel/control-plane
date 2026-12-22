@@ -5619,28 +5619,34 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const session = this.records.session(sessionId);
     if (session === null) return { handovers: null, nextCursor: null };
     const field = orderedBy(order, CREATED_ORDER);
-    const isNewestPage = order === "CreatedDescending" && after === undefined;
-    const turns =
-      turnId === undefined
-        ? this.records.handoverTurns(session, isNewestPage ? limit + 2 : 0)
-        : [this.records.turnIn(sessionId, turnId)].filter((turn) => turn !== null);
-    const before = after === undefined ? Infinity : Number(cursorPosition(after, order)?.key);
-    const listed: (TurnDetails["handovers"][number] & Pick<TurnRecord, "turnId" | "boxId">)[] = [];
-    let past = 0;
-    for (const { turnId, boxId, details } of turns) {
-      const matching = details.handovers
-        .filter(({ variableNames }) => textMatches(search, JSON.stringify(variableNames)))
-        .toReversed();
-      const newest = matching[0]?.createdAt ?? Infinity;
-      const oldest = listed.at(-1)?.createdAt ?? 0;
-      if (order === "CreatedDescending" && past > limit && newest < oldest) break;
-      listed.push(...matching.map((handover) => ({ ...handover, turnId, boxId })));
-      past += matching.filter(({ createdAt }) => createdAt < before).length;
-    }
-    const { items, nextCursor } = pageItems(listed, { order, limit, after }, (handover) => ({
+    const position = (handover: { credentialHandoverId: string; createdAt: number }) => ({
       id: handover.credentialHandoverId,
       key: handover[field],
-    }));
+    });
+    const isNewestPage =
+      order === "CreatedDescending" && after === undefined && search === undefined && turnId === undefined;
+    const { items, nextCursor } = isNewestPage
+      ? pageItems(this.records.newestHandovers(session, limit), { order, limit }, position)
+      : pageOf(
+          this.records.handoverHistory(sessionId, {
+            from: turnId ?? session.details.newestTurnId,
+            alone: turnId !== undefined,
+            where: (handover) =>
+              and(
+                searched(search, query`json_extract(${handover.details}, '$.variableNames')`),
+                keyset(order, query`${handover[field]}`, query`${handover.credentialHandoverId}`, after).where,
+              ),
+            orderBy: (handover) =>
+              order === "CreatedDescending"
+                ? []
+                : keyset(order, query`${handover[field]}`, query`${handover.credentialHandoverId}`, after).orderBy,
+            limit: limit + 1,
+          }),
+          limit,
+          order,
+          position,
+          (handover) => handover,
+        );
     const handovers = items.map(({ holder: _holder, ...handover }) =>
       CredentialHandoverSchema.parse({ ...handover, sessionId, tenantId }),
     );

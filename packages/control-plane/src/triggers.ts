@@ -10,9 +10,9 @@ import {
   TriggerTestSchema,
   WakeTriggerSetSchema,
 } from "@tumpel/schemas";
+import { v5 } from "uuid";
 import type { z } from "zod";
-import type { Refused } from "./http.ts";
-import { issues, json, noContent, parseBody, problem } from "./http.ts";
+import { issues, json, noContent, parseBody, problem, type Refused, refuse } from "./http.ts";
 import type { Caller } from "./identity.ts";
 import type { Env } from "./index.ts";
 import { ownerRequired } from "./members.ts";
@@ -22,7 +22,7 @@ import { type TenantResult, tenantApi } from "./tenant-api.ts";
 import { scheduleIssue } from "./tenant-schedules.ts";
 import { TARGETS_PER_SESSION, TARGETS_PER_TENANT, type Trigger } from "./tenant-triggers.ts";
 import { fillPrompt, matches, verdicts } from "./trigger-match.ts";
-import { dropRoute, matchedTriggers, projectRoute, replaceRoutes } from "./trigger-routes.ts";
+import { dropRoute, dropRoutes, matchedTriggers, projectRoute, projectRoutes } from "./trigger-routes.ts";
 
 type Authenticate = (request: Request, env: Env) => Promise<Caller | Response>;
 type TriggerCreate = z.infer<typeof TriggerCreateSchema>;
@@ -31,6 +31,8 @@ type Fired = z.infer<typeof TriggerFiredInputSchema>["fired"];
 const TRIGGERS_PATH = "/v1/triggers";
 const TEST_PATH = "/v1/triggers/test";
 const WAKES_PATH = /^\/v1\/sessions\/([^/]+)\/wake-triggers\/([^/]+)$/;
+const WAKE_TRIGGER_NAMESPACE = v5("tumpel:wake-trigger", v5.URL);
+const ROUTE_LEAD_MS = 60_000;
 const TRIGGER_PATH = /^\/v1\/triggers\/([^/]+)(\/pause|\/resume)?$/;
 
 type GitHubSource = Extract<Trigger["source"], { kind: "GitHub" }>;
@@ -128,8 +130,8 @@ const sessionMismatch = (sessionId: string, session: { personaId: string; model?
     fix: `Set personaId to ${session.personaId}${session.model === undefined ? "" : ` and model to ${session.model}, or leave out model`}`,
   });
 
-const connectorNotAttached = (sessionId: string): Response =>
-  problem(403, {
+const connectorNotAttached = (sessionId: string): Refused =>
+  refuse(403, {
     code: "Forbidden",
     title: "Session lacks the connector",
     detail: `session ${sessionId} does not have the trigger's connector attached, so its events cannot wake it`,
@@ -163,20 +165,29 @@ const notFound = (triggerId: string): Response =>
     fix: "List your triggers with tumpel trigger list and use one of their ids",
   });
 
-const invalid = (title: string, detail: string, fix: string): Response =>
-  problem(400, { code: "InvalidRequest", title, detail, fix });
+const invalidRequest = (title: string, detail: string, fix: string): Refused =>
+  refuse(400, { code: "InvalidRequest", title, detail, fix });
+
+const answer = ({ status, problem: refused }: Refused): Response => problem(status, refused);
+
+const invalid = (title: string, detail: string, fix: string): Response => answer(invalidRequest(title, detail, fix));
 
 type ConnectorDraft = Pick<TriggerCreate, "source" | "personaId" | "sessionId">;
+type HeldConnector = NonNullable<TenantResult<"getConnector">["connector"]>;
+type ConnectorSource = Extract<TriggerCreate["source"], { kind: "Connector" }>;
 
-const connectorRefused = async (env: Env, caller: Caller, trigger: ConnectorDraft): Promise<Response | null> => {
-  const { source, sessionId } = trigger;
-  if (source.kind !== "Connector") return null;
-  const { tenantId } = caller;
-  const { connectorId, event, repository } = source;
-  const tenant = tenantApi(env.TENANT, tenantId);
-  const { connector } = await tenant.call("getConnector", { tenantId, connectorId, now: Date.now() });
+const deliveringConnector = async (
+  env: Env,
+  { tenantId }: Caller,
+  { connectorId, event }: ConnectorSource,
+): Promise<Refused | { ok: true; value: HeldConnector }> => {
+  const { connector } = await tenantApi(env.TENANT, tenantId).call("getConnector", {
+    tenantId,
+    connectorId,
+    now: Date.now(),
+  });
   if (connector === null) {
-    return problem(404, {
+    return refuse(404, {
       code: "NotFound",
       title: "No such connector",
       detail: `your tenant has no connector ${connectorId}`,
@@ -184,23 +195,43 @@ const connectorRefused = async (env: Env, caller: Caller, trigger: ConnectorDraf
     });
   }
   const events = connector.webhook?.events ?? [];
-  if (!events.includes(event)) {
-    return invalid(
-      "Event outside the catalog",
-      `connector ${connector.name} delivers ${events.length === 0 ? "no webhook events" : events.join(", ")}, not ${event}`,
-      "Read the connector's webhook catalog and name one of its events",
-    );
-  }
+  if (events.includes(event)) return { ok: true, value: connector };
+  return invalidRequest(
+    "Event outside the catalog",
+    `connector ${connector.name} delivers ${events.length === 0 ? "no webhook events" : events.join(", ")}, not ${event}`,
+    "Read the connector's webhook catalog and name one of its events",
+  );
+};
+
+const wakeSourceRefused = async (
+  env: Env,
+  caller: Caller,
+  sessionId: string,
+  source: TriggerCreate["source"],
+): Promise<Refused | null> => {
+  if (source.kind !== "Connector") return null;
+  const connector = await deliveringConnector(env, caller, source);
+  if (!connector.ok) return connector;
+  if (source.repository === undefined) return null;
+  return invalidRequest(
+    "Targeted trigger takes no repository",
+    `a connector trigger with sessionId wakes session ${sessionId} on its own repository`,
+    "Drop source.repository, or drop sessionId to start a fresh session",
+  );
+};
+
+const connectorRefused = async (env: Env, caller: Caller, trigger: ConnectorDraft): Promise<Response | null> => {
+  const { source, sessionId } = trigger;
   if (sessionId !== undefined) {
-    if (repository !== undefined) {
-      return invalid(
-        "Targeted trigger takes no repository",
-        `a connector trigger with sessionId wakes session ${sessionId} on its own repository`,
-        "Drop source.repository, or drop sessionId to start a fresh session",
-      );
-    }
-    return null;
+    const refused = await wakeSourceRefused(env, caller, sessionId, source);
+    return refused === null ? null : answer(refused);
   }
+  if (source.kind !== "Connector") return null;
+  const delivering = await deliveringConnector(env, caller, source);
+  if (!delivering.ok) return answer(delivering);
+  const connector = delivering.value;
+  const { tenantId } = caller;
+  const { connectorId, repository } = source;
   if (repository === undefined) {
     return invalid(
       "Repository missing",
@@ -210,7 +241,10 @@ const connectorRefused = async (env: Env, caller: Caller, trigger: ConnectorDraf
   }
   const target = startTarget(repository);
   if (!target.ok) return problem(target.status, target.problem);
-  const { persona } = await tenant.call("getPersona", { tenantId, personaId: trigger.personaId });
+  const { persona } = await tenantApi(env.TENANT, tenantId).call("getPersona", {
+    tenantId,
+    personaId: trigger.personaId,
+  });
   if (persona === null || persona.connectorIds.includes(connectorId)) return null;
   return invalid(
     "Persona lacks the connector",
@@ -299,7 +333,7 @@ const create = async (request: Request, env: Env, caller: Caller): Promise<Respo
     if (created.kind === "NotFound") return targetNotFound(sessionId);
     if (created.kind === "SessionMismatch") return sessionMismatch(sessionId, created);
     if (created.kind === "LimitReached") return limitReached(sessionId, created.scope);
-    if (created.kind === "ConnectorNotAttached") return connectorNotAttached(sessionId);
+    if (created.kind === "ConnectorNotAttached") return answer(connectorNotAttached(sessionId));
     return targetEnded(sessionId, created.kind);
   }
   throw new Error(
@@ -307,10 +341,12 @@ const create = async (request: Request, env: Env, caller: Caller): Promise<Respo
   );
 };
 
-type WakeTriggers = z.infer<typeof WakeTriggerSetSchema>["triggers"];
 type WakeRefused = Extract<TenantResult<"setWakeTriggers">["set"], { place: number }>;
 
-const wakeRefused = (sessionId: string, refused: WakeRefused, wakes: WakeTriggers): Response => {
+const inList = (place: number, { status, problem: refused }: Refused): Response =>
+  problem(status, { ...refused, detail: `trigger ${place} of the list was refused: ${refused.detail}` });
+
+const wakeRefused = (sessionId: string, refused: WakeRefused): Response => {
   const { kind, place } = refused;
   const at = `trigger ${place} of the list`;
   if (kind === "LimitReached") {
@@ -323,21 +359,7 @@ const wakeRefused = (sessionId: string, refused: WakeRefused, wakes: WakeTrigger
       fix: "Send fewer triggers, or delete targeted triggers you no longer wait on, then send this list again",
     });
   }
-  if (kind === "ConnectorNotAttached") {
-    return problem(403, {
-      code: "Forbidden",
-      title: "Session lacks the connector",
-      detail: `${at} listens to a connector that session ${sessionId} does not have attached, so its events cannot wake it`,
-      fix: "Drop that trigger, or target a session that has the connector attached",
-    });
-  }
-  if (kind === "EventNotDelivered") {
-    return invalid(
-      "Event outside the catalog",
-      `${at} listens to ${wakes[place - 1]?.source.event}, which its connector does not deliver`,
-      "Read the connector's webhook catalog and name one of its events",
-    );
-  }
+  if (kind === "ConnectorNotAttached") return inList(place, connectorNotAttached(sessionId));
   return problem(409, {
     code: "Conflict",
     title: "Trigger name taken",
@@ -370,28 +392,35 @@ const setWakes = async (
   const body = await parseBody(request, WakeTriggerSetSchema, operation);
   if (!body.ok) return body.response;
   const { triggers } = body.value;
-  const placed = triggers.findIndex(({ source }) => source.kind === "Connector" && source.repository !== undefined);
-  if (placed !== -1) {
-    return invalid(
-      "Targeted trigger takes no repository",
-      `trigger ${placed + 1} of the list names a repository, and it wakes session ${sessionId} on its own repository`,
-      "Drop source.repository",
-    );
+  for (const [index, { source }] of triggers.entries()) {
+    const undeliverable = await wakeSourceRefused(env, caller, sessionId, source);
+    if (undeliverable !== null) return inList(index + 1, undeliverable);
   }
   const { tenantId, principalId, origin } = caller;
+  const now = Date.now();
+  const wanted = triggers.map((wake, index) => {
+    const content = JSON.stringify([now, sessionId, wakeName.data, index, wake]);
+    return { ...wake, triggerId: v5(content, WAKE_TRIGGER_NAMESPACE) };
+  });
+  await projectRoutes(
+    env.DB,
+    wanted.map(({ triggerId, source }) => ({ triggerId, tenantId, source, updatedAt: now })),
+  );
   const { set } = await tenantApi(env.TENANT, tenantId).call("setWakeTriggers", {
     tenantId,
     sessionId,
     wakeName: wakeName.data,
-    triggers,
+    triggers: wanted,
     principalId,
     caller: origin,
-    now: Date.now(),
+    now,
   });
-  if ("place" in set) return wakeRefused(sessionId, set, triggers);
+  const armed = new Set(set.kind === "Set" ? set.triggers.map(({ triggerId }) => triggerId) : []);
+  const unused = wanted.map(({ triggerId }) => triggerId).filter((triggerId) => !armed.has(triggerId));
+  await dropRoutes(env.DB, tenantId, [...(set.kind === "Set" ? set.removedTriggerIds : []), ...unused]);
+  if ("place" in set) return wakeRefused(sessionId, set);
   if (set.kind === "NotFound") return targetNotFound(sessionId);
   if (set.kind !== "Set") return targetEnded(sessionId, set.kind);
-  await replaceRoutes(env.DB, tenantId, set.removedTriggerIds, set.triggers);
   return json(StoredWakeTriggerSetSchema.parse({ wakeName: wakeName.data, triggers: set.triggers }));
 };
 
@@ -563,23 +592,36 @@ export interface Delivery {
   payload: unknown;
 }
 
-export const fireTriggers = async (env: Env, delivery: Delivery): Promise<void> => {
+const fireTrigger = async (env: Env, delivery: Delivery, triggerId: string): Promise<{ isGone: boolean }> => {
   const { tenantId, deliveryId } = delivery;
   const tenant = tenantApi(env.TENANT, tenantId);
-  for (const triggerId of await matchedTriggers(env.DB, tenantId, "GitHub", delivery.event, delivery.payload)) {
-    const { trigger } = await tenant.call("getTrigger", { tenantId, triggerId });
-    if (trigger === null) {
-      await dropRoute(env.DB, tenantId, triggerId);
-      continue;
+  const { trigger } = await tenant.call("getTrigger", { tenantId, triggerId });
+  if (trigger === null) {
+    await dropRoute(env.DB, tenantId, triggerId, Date.now() - ROUTE_LEAD_MS);
+    return { isGone: true };
+  }
+  const { source } = trigger;
+  if (source.kind !== "GitHub" || source.event !== delivery.event || !matches(source.conditions, delivery.payload)) {
+    await projectRoute(env.DB, trigger);
+    return { isGone: false };
+  }
+  const fired = matchedOf(trigger, source, delivery.payload, delivery.repository);
+  const answered = await tenant.call("triggerFired", { tenantId, triggerId, deliveryId, fired, now: Date.now() });
+  const { kind } = answered.fired;
+  if (kind === "Sent" || kind === "Gone" || kind === "NotFound") await dropRoute(env.DB, tenantId, triggerId);
+  return { isGone: kind === "NotFound" };
+};
+
+export const fireTriggers = async (env: Env, delivery: Delivery): Promise<void> => {
+  const { tenantId, event, payload } = delivery;
+  const tried = new Set<string>();
+  for (let isStale = true; isStale; ) {
+    const matched = await matchedTriggers(env.DB, tenantId, "GitHub", event, payload);
+    isStale = false;
+    for (const triggerId of matched.filter((each) => !tried.has(each))) {
+      tried.add(triggerId);
+      const { isGone } = await fireTrigger(env, delivery, triggerId);
+      isStale ||= isGone;
     }
-    const { source } = trigger;
-    if (source.kind !== "GitHub" || source.event !== delivery.event || !matches(source.conditions, delivery.payload)) {
-      await projectRoute(env.DB, trigger);
-      continue;
-    }
-    const fired = matchedOf(trigger, source, delivery.payload, delivery.repository);
-    const answer = await tenant.call("triggerFired", { tenantId, triggerId, deliveryId, fired, now: Date.now() });
-    const { kind } = answer.fired;
-    if (kind === "Sent" || kind === "Gone" || kind === "NotFound") await dropRoute(env.DB, tenantId, triggerId);
   }
 };

@@ -11,7 +11,7 @@ import { TenantApiProtocol } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
 import { CURRENT_RELEASE_KEY } from "../src/releases.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
-import { replaceRoutes } from "../src/trigger-routes.ts";
+import { dropRoutes } from "../src/trigger-routes.ts";
 import { localRelease } from "./release.ts";
 
 type TenantAnswer = { result: Record<string, unknown> };
@@ -640,11 +640,13 @@ test("a set of wake triggers writes two rows per new one and one per dropped one
     },
     prompt: `read ${field}`,
   });
+  let sets = 0;
   const set = async (wakeName: string, triggers: object[]) => {
+    sets += 1;
     const answer = await call("setWakeTriggers", {
       sessionId,
       wakeName,
-      triggers,
+      triggers: triggers.map((trigger, index) => ({ ...trigger, triggerId: `wake-${sets}-${index + 1}` })),
       principalId: "principal",
       caller: { kind: "Turn", principalId: "principal", sessionId, turnId: "turn" },
       now: Date.now(),
@@ -675,18 +677,15 @@ test("a set of wake triggers writes two rows per new one and one per dropped one
   assert.deepEqual((await call("listTriggers", { sessionId, order: "NameAscending" })).triggers, replaced.set.triggers);
   await rowsOf("listTriggers");
 
-  await store(`INSERT INTO connector_names VALUES ('connector', 'connector', 1, 1)`);
-  await store(`INSERT INTO connector_webhooks VALUES ('connector', 1, 1)`);
-  await store(`INSERT INTO connector_webhook_events VALUES ('connector', 'issue.created')`);
   await store(`
     UPDATE session_records SET details = json_set(details, '$.connectorIds', json_array('connector'))
     WHERE session_id = '${sessionId}'`);
-  const connectorWake = (event: string) => ({
-    source: { kind: "Connector", connectorId: "connector", event, conditions: [] },
+  const connectorWake = (connectorId: string) => ({
+    source: { kind: "Connector", connectorId, event: "issue.created", conditions: [] },
     prompt: "read it",
   });
-  const undelivered = await set("pr-3", [connectorWake("issue.created"), connectorWake("issue.closed")]);
-  assert.deepEqual([undelivered.set, undelivered.written], [{ kind: "EventNotDelivered", place: 2 }, 0]);
+  const unattached = await set("pr-3", [connectorWake("connector"), connectorWake("other")]);
+  assert.deepEqual([unattached.set, unattached.written], [{ kind: "ConnectorNotAttached", place: 2 }, 0]);
 
   await store(`UPDATE wake_triggers SET name = 'wake-${sessionId}-pr-4-2' WHERE name = 'wake-${sessionId}-pr-1-3'`);
   const taken = await set("pr-4", ["sha", "label"].map(wake));
@@ -753,24 +752,6 @@ test("the view of a session with 1,004 turns reads the newest and equals the fir
     [undefined, 20, 0, 20, HELD, 1],
   );
   assert.equal((await viewed("viewed-2")).credentialHandovers?.items.length, 10);
-
-  const handed = async (input: object): Promise<{ turnIds: string[]; after: unknown; read: number }> => {
-    points.length = 0;
-    const { handovers, nextCursor } = await call("listCredentialHandovers", { sessionId, limit: 100, ...input });
-    const { read } = await rowsOf("listCredentialHandovers");
-    return { turnIds: (handovers as { turnId: string }[]).map(({ turnId }) => turnId), after: nextCursor, read };
-  };
-  const oldestFirst = Array.from({ length: 1003 }, (_, index) => `${sessionId}-${index + 1}`);
-  const first = await handed({ limit: 20 });
-  assert.ok(first.read <= 30, `the first page of handovers read ${first.read} rows`);
-  const walked = [...first.turnIds];
-  for (let { after } = first; after !== null; ) {
-    const older = await handed({ after });
-    walked.push(...older.turnIds);
-    after = older.after;
-  }
-  assert.deepEqual(walked, oldestFirst.toReversed());
-  assert.deepEqual((await handed({ order: "CreatedAscending" })).turnIds, oldestFirst.slice(0, 100));
   points.length = 0;
 });
 
@@ -784,7 +765,7 @@ test("replacing trigger routes reads the dropped ones, not every route of the te
     return results;
   };
   const counted = { prepare: (query: string) => env.DB.prepare(query), batch } as D1Database;
-  await replaceRoutes(counted, "tenant", ["route-1", "route-2", "route-3"], []);
+  await dropRoutes(counted, "tenant", ["route-1", "route-2", "route-3"]);
   const left = await env.DB.prepare("SELECT count(*) AS routes FROM trigger_routes").first("routes");
   const read = results.reduce((rows, { meta }) => rows + meta.rows_read, 0);
   assert.equal(left, 97);
@@ -1008,19 +989,29 @@ test("a page of a long session's turns or handovers reads about its own rows, an
   const oldest = await page("listTurns", { limit: 2, order: "CreatedAscending" });
   const handed = await page("listCredentialHandovers", { limit: 3 });
   const last = await page("listCredentialHandovers", { limit: 3, after: handed.after });
+  const newestHanded = await page("listCredentialHandovers", { limit: 1 });
+  const ascending = { limit: 3, order: "CreatedAscending" };
+  const oldestHanded = await page("listCredentialHandovers", ascending);
+  const lastAscending = await page("listCredentialHandovers", { ...ascending, after: oldestHanded.after });
   const ofOne = await page("listCredentialHandovers", { turnId: "long-200" });
   assert.deepEqual(
-    [newest, next, oldest, handed, last, ofOne].map(({ turnIds }) => turnIds),
+    [newest, next, oldest, handed, last, newestHanded, oldestHanded, lastAscending, ofOne].map(
+      ({ turnIds }) => turnIds,
+    ),
     [
       ["turn-long-1", "long-400", "long-399"],
       ["long-398", "long-397", "long-396"],
       ["long-1", "long-2"],
       ["long-400", "long-100", "long-200"],
       ["long-300"],
+      ["long-400"],
+      ["long-300", "long-200", "long-100"],
+      ["long-400"],
       ["long-200"],
     ],
   );
-  const reads = [newest, next, handed, last, ofOne].map(({ read }) => read);
+  assert.equal(handed.read - newestHanded.read, 2);
+  const reads = [newest, next, handed, last, oldestHanded, lastAscending, ofOne].map(({ read }) => read);
   assert.ok(Math.max(...reads) <= 100, `pages of a session of 401 turns read ${reads.join(", ")} rows`);
 });
 

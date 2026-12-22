@@ -280,7 +280,7 @@ import {
   UpdateSecretSetResultSchema,
   UpdateTriggerInputSchema,
   UpdateTriggerResultSchema,
-  WakeTriggerSetSchema,
+  WakeTriggerSchema,
   WriteClaudeSetupTokenInputSchema,
   WriteClaudeSetupTokenResultSchema,
 } from "@tumpel/schemas";
@@ -438,7 +438,7 @@ const CreateTriggerOrConnectorNotAttachedResultSchema = z.object({
   ]),
 });
 const SetWakeTriggersInputSchema = GetSessionInputSchema.extend({
-  ...WakeTriggerSetSchema.shape,
+  triggers: WakeTriggerSchema.extend({ triggerId: GetTriggerInputSchema.shape.triggerId }).array().max(10),
   wakeName: StoredWakeTriggerSetSchema.shape.wakeName,
   principalId: z.string().min(1).max(64),
   caller: RequestCallerSchema,
@@ -455,7 +455,7 @@ const SetWakeTriggersResultSchema = z.object({
     }),
     z.object({ kind: z.enum(["NotFound", "Archived", "Failed"]) }),
     z.object({ kind: z.literal("LimitReached"), scope: TriggerLimitScopeSchema, place: RefusedPlaceSchema }),
-    z.object({ kind: z.enum(["ConnectorNotAttached", "EventNotDelivered", "NameTaken"]), place: RefusedPlaceSchema }),
+    z.object({ kind: z.enum(["ConnectorNotAttached", "NameTaken"]), place: RefusedPlaceSchema }),
   ]),
 });
 export const MAX_CONFIG_CHANGES = 5000;
