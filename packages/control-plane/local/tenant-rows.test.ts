@@ -7,13 +7,13 @@ import { text } from "node:stream/consumers";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { TenantApiProtocol } from "@tumpel/schemas";
-import { createTestHarness } from "wrangler";
+import { createTestHarness, unstable_readConfig } from "wrangler";
 import { CURRENT_RELEASE_KEY } from "../src/releases.ts";
 import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
 import { localRelease } from "./release.ts";
 
 type TenantAnswer = { result: Record<string, unknown> };
-type TenantStub = { handle(request: object): Promise<TenantAnswer> };
+type TenantStub = { handle(request: object): Promise<TenantAnswer>; refuseNextDelete(): Promise<void> };
 type LocalEnv = {
   DB: { prepare(query: string): { run(): Promise<unknown> } };
   STORE: {
@@ -54,22 +54,30 @@ const vapid = generateKeyPairSync("ec", {
   publicKeyEncoding: { type: "spki", format: "der" },
   privateKeyEncoding: { type: "pkcs8", format: "pem" },
 });
+const root = fileURLToPath(new URL("..", import.meta.url));
+const config = unstable_readConfig({ config: `${root}/wrangler.jsonc` });
 const harness = createTestHarness({
-  root: fileURLToPath(new URL("..", import.meta.url)),
+  root,
   workers: [
     {
-      configPath: "wrangler.jsonc",
-      vars: { MISTRAL_CONSOLE_ORIGIN: origin },
-      secrets: {
-        R2_ACCOUNT_ID: "account",
-        R2_ACCESS_KEY_ID: "key",
-        R2_SECRET_ACCESS_KEY: "secret",
-        SECRETS_KEK: randomBytes(32).toString("base64"),
-        VAPID_PUBLIC_KEY: vapid.publicKey.subarray(-65).toString("base64url"),
-        VAPID_PRIVATE_KEY: vapid.privateKey,
-        VAPID_SUBJECT: "mailto:push@localhost",
+      config: {
+        ...config,
+        main: "local/refusing-store-worker.ts",
+        triggers: { crons: [] },
+        analytics_engine_datasets: [],
+        services: [{ binding: "METRICS", service: "metrics-recorder" }],
+        vars: {
+          ...config.vars,
+          MISTRAL_CONSOLE_ORIGIN: origin,
+          R2_ACCOUNT_ID: "account",
+          R2_ACCESS_KEY_ID: "key",
+          R2_SECRET_ACCESS_KEY: "secret",
+          SECRETS_KEK: randomBytes(32).toString("base64"),
+          VAPID_PUBLIC_KEY: vapid.publicKey.subarray(-65).toString("base64url"),
+          VAPID_PRIVATE_KEY: vapid.privateKey,
+          VAPID_SUBJECT: "mailto:push@localhost",
+        },
       },
-      bindingOverrides: { METRICS: "metrics-recorder" },
     },
     {
       config: {
@@ -530,64 +538,33 @@ test("a wake trigger writes two rows when it is created and one more than a send
   assert.deepEqual(await fire("second"), { kind: "NotFound", written: 0 });
 });
 
-test("the name of a wake is taken while it waits, and free once it is gone although the old table still holds it", async () => {
-  const caller = { kind: "Person", principalId: "principal" };
+test("a trigger that starts sessions cannot take a name the old table holds for a wake that is gone, and a new wake can", async () => {
   const create = async (trigger: object): Promise<{ kind: string; trigger?: { triggerId: string } }> => {
+    const caller = { kind: "Person", principalId: "principal" };
     const answer = await call("createTrigger", { trigger, principalId: "principal", caller, now: Date.now() });
     return answer.created as { kind: string; trigger?: { triggerId: string } };
   };
   const starting = (name: string): object => ({ ...wakeOf(name), sessionId: undefined });
-  const apply = async (name: string): Promise<unknown> => {
-    const write = {
-      kind: "CreateTrigger",
-      trigger: { ...starting(name), personaName: "persona" },
-      principalId: "principal",
-    };
-    return (await call("applyConfig", { writes: [write], now: Date.now() })).applied;
-  };
-  const names = ["created", "renamed", "applied"];
   await storeOldSession("running-3");
-  for (const name of names) {
-    const wake = await create({ ...wakeOf(name), sessionId: "running-3" });
-    const triggerId = wake.trigger?.triggerId ?? "";
-    await store(`
-      INSERT INTO triggers (trigger_id, name, source, persona_id, model, prompt, principal_id, created_at, updated_at)
-      VALUES ('${triggerId}', '${name}', 'GitHub', 'persona', 'model', 'prompt', 'principal', 1, 1)`);
-    await store(`INSERT INTO trigger_session_targets (trigger_id, session_id) VALUES ('${triggerId}', 'running-3')`);
-    assert.equal((await create(starting(name))).kind, "NameTaken");
-    assert.deepEqual(await apply(name), { kind: "Conflict", constraint: "triggers.name" });
-    await call("deleteTrigger", { triggerId, now: Date.now() });
-  }
+  const wake = { ...wakeOf("held"), sessionId: "running-3" };
+  const triggerId = (await create(wake)).trigger?.triggerId;
+  await store(`
+    INSERT INTO triggers (trigger_id, name, source, persona_id, model, prompt, principal_id, created_at, updated_at)
+    VALUES ('${triggerId}', 'held', 'GitHub', 'persona', 'model', 'prompt', 'principal', 1, 1)`);
+  await store(`INSERT INTO trigger_session_targets (trigger_id, session_id) VALUES ('${triggerId}', 'running-3')`);
+  await call("deleteTrigger", { triggerId, now: Date.now() });
 
-  assert.equal((await create(starting("created"))).kind, "Created");
+  assert.equal((await create(starting("held"))).kind, "NameTaken");
   const other = await create(starting("other"));
-  const rename = {
-    triggerId: other.trigger?.triggerId,
-    patch: { name: "renamed" },
-    principalId: "principal",
-    now: Date.now(),
-  };
-  assert.equal(((await call("updateTrigger", rename)).updated as { kind: string }).kind, "Updated");
-  assert.equal(((await apply("applied")) as { kind: string }).kind, "Applied");
-  for (const name of names) assert.equal((await create(starting(name))).kind, "NameTaken");
-  const stored = await store(`
-    SELECT t.name FROM triggers t JOIN trigger_names n USING (trigger_id) WHERE n.name IN ('created', 'renamed', 'applied')`);
-  for (const { name } of stored as { name: string }[]) {
-    assert.ok(!names.includes(name), `the old wake lost the name ${name}`);
-    assert.equal((await create(starting(name))).kind, "Created");
-  }
-  assert.equal((await create(starting(other.trigger?.triggerId ?? ""))).kind, "Created");
-  const { triggers } = await call("listTriggers", { order: "NameAscending" });
-  assert.deepEqual(
-    (triggers as { name: string }[]).map(({ name }) => name).filter((name) => names.includes(name)),
-    names.toSorted(),
-  );
-  const old = await store(`
-    SELECT name FROM triggers JOIN trigger_session_targets USING (trigger_id) WHERE session_id = 'running-3' ORDER BY name`);
-  assert.deepEqual(
-    old.map((row) => (row as { name: string }).name),
-    names.toSorted(),
-  );
+  const rename = { triggerId: other.trigger?.triggerId, patch: { name: "held" }, principalId: "principal" };
+  assert.deepEqual((await call("updateTrigger", { ...rename, now: Date.now() })).updated, { kind: "NameTaken" });
+  const { sessionId: _sessionId, personaId: _personaId, ...fields } = wakeOf("held");
+  const write = { kind: "CreateTrigger", trigger: { ...fields, personaName: "persona" }, principalId: "principal" };
+  assert.deepEqual((await call("applyConfig", { writes: [write], now: Date.now() })).applied, {
+    kind: "Conflict",
+    constraint: "triggers.name",
+  });
+  assert.equal((await create(wake)).kind, "Created");
 });
 
 test("an archived session whose turn still waits does not keep its persona", async () => {
@@ -695,47 +672,54 @@ test("a crew and a work item add no row to a subscription, and the crew's list h
   );
 });
 
-test("a snapshot whose replaced object cannot be deleted still ends its turn, and queues the object for deletion", async () => {
-  await storeSessions("replaces", 2, "Running", "Running");
-  const longestKey = 1024;
-  const replaced = ["tenant/replaces-1/work/1", `tenant/replaces-2/work/${"1".repeat(longestKey)}`];
-  const written: number[] = [];
-  for (const [at, storageKey] of replaced.entries()) {
-    const sessionId = `replaces-${at + 1}`;
-    const snapshot = { boxId: `box-${sessionId}`, createdAt: 1 };
-    const older = { ...snapshot, snapshotId: `${sessionId}-old`, turnId: "turn", snapshotSeq: 1, storageKey };
-    const asked = {
-      ...snapshot,
-      snapshotId: `${sessionId}-new`,
-      snapshotSeq: 2,
-      storageKey: `tenant/${sessionId}/work/2`,
-    };
-    await env.STORE.put(asked.storageKey, "snapshot");
+test("a refused delete of a replaced snapshot still ends the turn, and leaves the key queued with the retries it had", async () => {
+  await storeSessions("refused", 3, "Running", "Running");
+  const nextYear = Date.now() + 365 * 24 * 60 * 60 * 1000;
+  await store(`INSERT INTO snapshot_deletions VALUES ('tenant/refused-3/work/1', 3, ${nextYear})`);
+  await store("CREATE TABLE queued_deletions (storage_key TEXT NOT NULL)");
+  await store(`
+    CREATE TRIGGER queued_deletion AFTER INSERT ON snapshot_deletions
+    BEGIN INSERT INTO queued_deletions VALUES (NEW.storage_key); END`);
+  const replacedBefore = { "refused-1": false, "refused-2": true, "refused-3": false };
+  for (const [sessionId, replaced] of Object.entries(replacedBefore)) {
+    const snapshot = (snapshotSeq: number) => ({
+      snapshotId: `${sessionId}-${snapshotSeq}`,
+      boxId: `box-${sessionId}`,
+      snapshotSeq,
+      storageKey: `tenant/${sessionId}/work/${snapshotSeq}`,
+      createdAt: 1,
+    });
+    const older = { ...snapshot(1), turnId: "turn", sizeBytes: 8, updatedAt: 1, replaced };
+    for (const { storageKey } of [older, snapshot(2)]) await env.STORE.put(storageKey, "snapshot");
     await store(`
       UPDATE turn_records SET phase = 'Snapshotting',
-        details = json_set(details, '$.snapshotRequests', json('${JSON.stringify([asked])}'))
+        details = json_set(details, '$.snapshotRequests', json('${JSON.stringify([snapshot(2)])}'))
       WHERE session_id = '${sessionId}'`);
     await store(`
-      UPDATE session_records SET details = json_set(details, '$.snapshots',
-        json('${JSON.stringify([{ ...older, sizeBytes: 8, updatedAt: 1 }])}'))
+      UPDATE session_records SET details = json_set(details, '$.snapshots', json('${JSON.stringify([older])}'))
       WHERE session_id = '${sessionId}'`);
-    points.length = 0;
-    const message = { type: "SnapshotDone", snapshotId: asked.snapshotId, sizeBytes: 8, digest: "0".repeat(64) };
+    await env.TENANT.getByName("tenant").refuseNextDelete();
+    const message = { type: "SnapshotDone", snapshotId: `${sessionId}-2`, sizeBytes: 8, digest: "0".repeat(64) };
     await call("hostMessage", { hostId: "host", message });
-    written.push((await rowsOf("hostMessage")).written);
   }
 
   assert.deepEqual(
     await store(`
-      SELECT t.state AS turn, s.state AS session, json_extract(s.details, '$.snapshots[1].snapshotId') AS snapshot
-      FROM turn_records t JOIN session_records s USING (session_id) WHERE session_id LIKE 'replaces-%' ORDER BY session_id`),
-    [
-      { turn: "Completed", session: "Idle", snapshot: "replaces-1-new" },
-      { turn: "Completed", session: "Idle", snapshot: "replaces-2-new" },
-    ],
+      SELECT t.state AS turn, s.state AS session, json_extract(s.details, '$.snapshots[#-1].snapshotId') AS snapshot
+      FROM turn_records t JOIN session_records s USING (session_id) WHERE session_id LIKE 'refused-%' ORDER BY session_id`),
+    Object.keys(replacedBefore).map((sessionId) => ({
+      turn: "Completed",
+      session: "Idle",
+      snapshot: `${sessionId}-2`,
+    })),
   );
-  const [deleted = 0, undeleted = 0] = written;
-  assert.ok(undeleted > deleted, `${undeleted} rows hold no queued deletion beside the ${deleted} of the end`);
+  assert.deepEqual(await store("SELECT storage_key FROM queued_deletions"), [
+    { storage_key: "tenant/refused-1/work/1" },
+    { storage_key: "tenant/refused-2/work/1" },
+  ]);
+  assert.deepEqual(await store("SELECT * FROM snapshot_deletions WHERE storage_key LIKE 'tenant/refused-%'"), [
+    { storage_key: "tenant/refused-3/work/1", attempts: 3, retry_at: nextYear },
+  ]);
 });
 
 test("a page of a long session's turns or handovers reads about its own rows, and one turn's handovers read that turn", async () => {
@@ -749,7 +733,7 @@ test("a page of a long session's turns or handovers reads about its own rows, an
         'previousTurnId', iif(i > 1, 'long-' || (i - 1), NULL),
         'previousHandoverTurnId', iif(i > 100, 'long-' || ((i - 1) / 100 * 100), NULL),
         'handovers', iif(i % 100 = 0,
-          json_array(json_patch('${JSON.stringify(handover)}', json_object('credentialHandoverId', 'handover-' || i, 'createdAt', i))),
+          json_array(json_patch('${JSON.stringify(handover)}', json_object('credentialHandoverId', 'handover-' || (1000 - i), 'createdAt', max(i, 300)))),
           json_array())))
     FROM n`);
   await store(`
@@ -778,8 +762,8 @@ test("a page of a long session's turns or handovers reads about its own rows, an
       ["turn-long-1", "long-400", "long-399"],
       ["long-398", "long-397", "long-396"],
       ["long-1", "long-2"],
-      ["long-400", "long-300", "long-200"],
-      ["long-100"],
+      ["long-400", "long-100", "long-200"],
+      ["long-300"],
       ["long-200"],
     ],
   );

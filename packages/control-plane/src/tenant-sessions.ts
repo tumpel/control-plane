@@ -581,8 +581,7 @@ type SnapshotStored = {
   now: number;
   completes: boolean;
   next: string | null;
-  layered: boolean;
-  dropped: StoredSnapshot[];
+  queued: boolean;
 };
 
 const withChunk = (
@@ -4811,45 +4810,46 @@ export abstract class TenantSessions extends DurableObject<Env> {
   private async collectSnapshots(
     tenantId: string,
     stored: { sessionId: string; snapshotSeq: number },
-    dropped: readonly StoredSnapshot[],
     now: number,
   ): Promise<void> {
     const session = this.records.session(stored.sessionId);
-    const replaced = [
-      ...dropped,
-      ...(session?.details.snapshots ?? []).filter((snapshot) => snapshot.replaced === true),
-    ];
+    const replaced = this.replacedSnapshots(stored.sessionId);
     const failed =
       session === null || this.openRequests(session).length > 0
         ? []
         : session.details.snapshotFailures.filter(
             ({ snapshotSeq, storageKey }) => snapshotSeq < stored.snapshotSeq && storageKey !== "",
           );
-    const collected = [...replaced, ...failed].map(({ storageKey }) => storageKey);
-    const named = this.oldTableNames(stored.sessionId, collected);
-    const storageKeys = collected.filter((storageKey) => !named.has(storageKey));
-    const deleted = await this.objectKeys(storageKeys.map((storageKey) => ({ storageKey })))
-      .then((keys) => this.deleteObjects(keys))
-      .then(
-        () => true,
-        () => false,
-      );
+    const failedKeys = failed.map(({ storageKey }) => storageKey);
+    const undeleted = await this.deleteUnnamed(stored.sessionId, [...replaced, ...failedKeys]);
     const queued = this.records.transaction(() => {
-      if (!deleted) this.queueDeletions(storageKeys, now);
-      const removed = replaced.map(({ storageKey }) => storageKey);
-      return this.queueLegacyPacks(tenantId, removed, now) || !deleted;
+      this.queueDeletions(undeleted, now);
+      return this.queueLegacyPacks(tenantId, replaced, now) || undeleted.length > 0;
     });
     if (queued) await this.flushSnapshotDeletions(tenantId, now);
+  }
+
+  private replacedSnapshots(sessionId: string): string[] {
+    const { snapshots = [] } = this.records.session(sessionId)?.details ?? {};
+    return snapshots.filter(({ replaced }) => replaced === true).map(({ storageKey }) => storageKey);
+  }
+
+  private async deleteUnnamed(sessionId: string, storageKeys: string[]): Promise<string[]> {
+    const named = this.oldTableNames(sessionId, storageKeys);
+    const unnamed = storageKeys.filter((storageKey) => !named.has(storageKey));
+    return this.objectKeys(unnamed.map((storageKey) => ({ storageKey })))
+      .then((keys) => this.deleteObjects(keys))
+      .then(
+        () => [],
+        () => unnamed,
+      );
   }
 
   private queueDeletions(storageKeys: readonly string[], now: number): void {
     const { snapshotDeletions } = tenantSchema;
     const db = durableDb(this.ctx.storage, tenantSchema);
     for (const storageKey of storageKeys) {
-      db.insert(snapshotDeletions)
-        .values({ storageKey, attempts: 0, retryAt: now })
-        .onConflictDoUpdate({ target: snapshotDeletions.storageKey, set: { attempts: 0, retryAt: now } })
-        .run();
+      db.insert(snapshotDeletions).values({ storageKey, attempts: 0, retryAt: now }).onConflictDoNothing().run();
     }
   }
 
@@ -5103,7 +5103,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
 
   private ranBox(session: SessionRow, boxId: string, hostId: string): boolean {
     const ran = this.records.turnHistory(session.session_id, {
-      along: "previousTurnId",
       from: session.details.newestTurnId,
       where: (turn) => and(eq(turn.boxId, boxId), eq(turn.hostId, hostId)),
       limit: 1,
@@ -5396,7 +5395,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const position = after === undefined ? null : cursorPosition(after, order);
     const newestFirst = order === "CreatedDescending";
     const listed = this.records.turnHistory(sessionId, {
-      along: "previousTurnId",
       from: newestFirst && position !== null ? this.records.turn(position.id)?.details.previousTurnId : newestTurnId,
       where: (turn) => {
         const unknown = and(inJsonList(turn.state, IN_FLIGHT), inJsonList(turn.hostId, [...stale.keys()]));
@@ -5532,31 +5530,28 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const session = this.records.session(sessionId);
     if (session === null) return { handovers: null, nextCursor: null };
     const field = orderedBy(order, CREATED_ORDER);
-    const held = (name: string): SQL => query`json_extract(handover.value, ${`$.${name}`})`;
-    const page = keyset(order, held(field), held("credentialHandoverId"), after);
-    const matches = and(searched(search, held("variableNames")), page.where) ?? query`true`;
-    const turns =
-      turnId === undefined
-        ? this.records.turnHistory(sessionId, {
-            along: "previousHandoverTurnId",
-            from: session.details.newestTurnId,
-            where: ({ details }) =>
-              query`EXISTS (SELECT 1 FROM json_each(${details}, '$.handovers') AS handover WHERE ${matches})`,
-            orderBy: ({ createdAt }) => (order === "CreatedDescending" ? [] : [asc(createdAt)]),
-            limit: limit + 1,
-          })
-        : [this.records.turnIn(sessionId, turnId) ?? []].flat();
-    const listed = turns
-      .flatMap((turn) => turn.details.handovers.map((handover) => ({ turn, handover })))
-      .filter(({ handover }) => textMatches(search, JSON.stringify(handover.variableNames)));
-    const { items: handovers, nextCursor } = pageItems(listed, { order, limit, after }, ({ handover }) => ({
-      id: handover.credentialHandoverId,
-      key: handover[field],
-    }));
-    const items = handovers.map(({ turn, handover: { holder: _holder, ...handover } }) =>
-      CredentialHandoverSchema.parse({ ...handover, turnId: turn.turnId, sessionId, boxId: turn.boxId, tenantId }),
+    const listed = this.records.handoverHistory(sessionId, {
+      from: turnId ?? session.details.newestTurnId,
+      alone: turnId !== undefined,
+      where: (handover) =>
+        and(
+          searched(search, query`json_extract(${handover.details}, '$.variableNames')`),
+          keyset(order, query`${handover[field]}`, query`${handover.credentialHandoverId}`, after).where,
+        ),
+      orderBy: (handover) =>
+        order === "CreatedDescending"
+          ? []
+          : keyset(order, query`${handover[field]}`, query`${handover.credentialHandoverId}`, after).orderBy,
+      limit: limit + 1,
+    });
+    const { items: handovers, nextCursor } = pageOf(
+      listed,
+      limit,
+      order,
+      (handover) => ({ id: handover.credentialHandoverId, key: handover[field] }),
+      ({ holder: _holder, ...handover }) => CredentialHandoverSchema.parse({ ...handover, sessionId, tenantId }),
     );
-    return { handovers: items, nextCursor };
+    return { handovers, nextCursor };
   }
 
   protected getSnapshot(tenantId: string, snapshotId: string): Snapshot | null {
@@ -6646,9 +6641,12 @@ export abstract class TenantSessions extends DurableObject<Env> {
     }
     const turn = this.turnRow(request.turnId);
     const ended = turn === null ? null : await this.endedTranscript(tenantId, turn);
+    const replaced = this.replacedSnapshots(request.sessionId);
+    const undeleted = await this.deleteUnnamed(request.sessionId, replaced);
     return this.ctx.blockConcurrencyWhile(async () => {
       if (!this.requestPending(request)) return { kind: "Answered" };
-      return { kind: "Stored", ...this.storeSnapshot(request, message.sizeBytes, message.digest, ended) };
+      const forgotten = { replaced, undeleted };
+      return { kind: "Stored", ...this.storeSnapshot(request, message.sizeBytes, message.digest, ended, forgotten) };
     });
   }
 
@@ -6689,7 +6687,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
         .flatMap(({ sessionId, details }) => details.snapshots.map((snapshot) => ({ ...snapshot, sessionId })))
         .find(({ snapshotId }) => snapshotId === message.snapshotId);
       if (stored === undefined) return notStored("RequestNotPending");
-      await this.collectSnapshots(tenantId, stored, [], Date.now());
+      await this.collectSnapshots(tenantId, stored, Date.now());
       return null;
     };
     const request = this.records
@@ -6730,8 +6728,8 @@ export abstract class TenantSessions extends DurableObject<Env> {
       if (session.state === "Stopping") await this.returnToIdle(tenantId, session.session_id);
       return notStored("Rejected");
     }
-    const { now, next, layered, dropped } = outcome;
-    if (layered) {
+    const { now, next, queued } = outcome;
+    if (queued) {
       await this.armAlarm();
       await this.flushSnapshotDeletions(tenantId, now);
     }
@@ -6739,7 +6737,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     if (this.sessionRow(session.session_id)?.state === "Stopping") {
       await this.stopBox(tenantId, session);
     }
-    await this.collectSnapshots(tenantId, request, dropped, now);
+    await this.collectSnapshots(tenantId, request, now);
     return null;
   }
 
@@ -6748,18 +6746,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
     sizeBytes: number,
     digest: string,
     ended: EndedTranscript | null,
+    forgotten: { replaced: string[]; undeleted: string[] },
   ): SnapshotStored {
     const { sessionId, turnId, createdAt: _askedAt, ...snapshot } = request;
     const now = Date.now();
     const completes = this.turnRow(turnId)?.state === "Running";
     let layered = false;
-    const { snapshots: held } = this.records.presentSession(sessionId).details;
-    const dropped = held.filter(({ replaced }) => replaced === true);
     const next = this.records.transaction(() => {
       this.endRequest(request);
       const replaces = this.openRequests(this.records.presentSession(sessionId)).length === 0;
-      const snapshots = held
-        .filter(({ replaced }) => replaced !== true)
+      this.queueDeletions(forgotten.undeleted, now);
+      const snapshots = this.records
+        .presentSession(sessionId)
+        .details.snapshots.filter(({ storageKey }) => !forgotten.replaced.includes(storageKey))
         .map((older) => (replaces && older.snapshotSeq < snapshot.snapshotSeq ? { ...older, replaced: true } : older));
       const stored = { ...snapshot, turnId, sizeBytes, createdAt: now, updatedAt: now };
       this.records.updateSession(sessionId, { details: { snapshots: [...snapshots, stored] } });
@@ -6779,6 +6778,6 @@ export abstract class TenantSessions extends DurableObject<Env> {
     });
     if (completes) this.runningTails.delete(turnId);
     this.touchDrain(request.sessionId);
-    return { now, completes, next, layered, dropped };
+    return { now, completes, next, queued: layered || forgotten.undeleted.length > 0 };
   }
 }

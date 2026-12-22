@@ -66,6 +66,22 @@ const SnapshotRequestSchema = z.strictObject({
   createdAt: z.number(),
 });
 
+const HandoverSchema = z.strictObject({
+  credentialHandoverId: z.string(),
+  hostId: z.string(),
+  variableNames: z.array(z.string()),
+  createdAt: z.number(),
+  repositoryCredentialSource: RepositoryCredentialSourceSchema,
+  holder: z
+    .strictObject({
+      secretSetId: z.string(),
+      memberName: z.string(),
+      memberUpdatedAt: z.number(),
+      memberRevision: z.number(),
+    })
+    .optional(),
+});
+
 const PrebuildBootSchema = z.strictObject({
   prebuildId: z.string(),
   layerDigest: z.string(),
@@ -152,23 +168,7 @@ export const TurnDetailsSchema = z.strictObject({
     .strictObject({ subscriptionId: z.string(), composed: z.boolean(), lastEventId: z.number() })
     .optional(),
   idleWakeSubscriptionId: z.string().optional(),
-  handovers: z.array(
-    z.strictObject({
-      credentialHandoverId: z.string(),
-      hostId: z.string(),
-      variableNames: z.array(z.string()),
-      createdAt: z.number(),
-      repositoryCredentialSource: RepositoryCredentialSourceSchema,
-      holder: z
-        .strictObject({
-          secretSetId: z.string(),
-          memberName: z.string(),
-          memberUpdatedAt: z.number(),
-          memberRevision: z.number(),
-        })
-        .optional(),
-    }),
-  ),
+  handovers: z.array(HandoverSchema),
   snapshotRequests: z.array(SnapshotRequestSchema),
   result: HarnessResultSchema.optional(),
 });
@@ -362,21 +362,51 @@ type EventPage = typeof eventPages.$inferSelect;
 const isFull = ({ firstEventId, lastEventId, events }: EventPage, entry: string): boolean =>
   lastEventId - firstEventId + 1 >= EVENTS_PER_PAGE || events.length + entry.length > EVENT_PAGE_BYTES;
 
-type TurnLink = "previousTurnId" | "previousHandoverTurnId";
-
-const turnsBack = (
-  db: DurableDb<typeof tenantSchema>,
-  sessionId: string,
-  { along, from }: { along: TurnLink; from: string | undefined },
-) =>
+const turnsBack = (db: DurableDb<typeof tenantSchema>, sessionId: string, from: string | undefined) =>
   db.$with("back", getTableColumns(turnRecords)).as(sql`
     SELECT * FROM ${turnRecords} WHERE turn_id = ${from ?? null} AND session_id = ${sessionId}
     UNION ALL
     SELECT earlier.* FROM back
-    JOIN ${turnRecords} AS earlier ON earlier.turn_id = json_extract(back.details, ${`$.${along}`})`);
+    JOIN ${turnRecords} AS earlier ON earlier.turn_id = json_extract(back.details, '$.previousTurnId')`);
+
+const handoversBack = (
+  db: DurableDb<typeof tenantSchema>,
+  sessionId: string,
+  { from, alone }: { from: string | undefined; alone: boolean },
+) => {
+  const columns = {
+    turnId: sql<string>`turn_id`.as("turn_id"),
+    boxId: sql<string>`box_id`.as("box_id"),
+    details: sql<string>`details`.as("details"),
+    createdAt: sql<number>`created_at`.as("created_at"),
+    isTurn: sql<number>`is_turn`.as("is_turn"),
+    credentialHandoverId: sql<string | null>`credential_handover_id`.as("credential_handover_id"),
+  };
+  return db.$with("back", columns).as(sql`
+    SELECT turn_id, box_id, details, ${Number.MAX_SAFE_INTEGER} AS created_at, 1 AS is_turn, NULL AS credential_handover_id
+    FROM ${turnRecords} WHERE turn_id = ${from ?? null} AND session_id = ${sessionId}
+    UNION ALL
+    SELECT earlier.turn_id, earlier.box_id, earlier.details,
+      coalesce((SELECT min(json_extract(value, '$.createdAt')) FROM json_each(back.details, '$.handovers')), back.created_at), 1, NULL
+    FROM back JOIN ${turnRecords} AS earlier ON earlier.turn_id = json_extract(back.details, '$.previousHandoverTurnId')
+    WHERE back.is_turn AND NOT ${Number(alone)}
+    UNION ALL
+    SELECT back.turn_id, back.box_id, handover.value, json_extract(handover.value, '$.createdAt'), 0,
+      json_extract(handover.value, '$.credentialHandoverId')
+    FROM back JOIN json_each(back.details, '$.handovers') AS handover
+    WHERE back.is_turn
+    ORDER BY created_at DESC, is_turn DESC, credential_handover_id DESC`);
+};
+
+export type HandoverQuery = {
+  from: string | undefined;
+  alone: boolean;
+  where: (handover: ReturnType<typeof handoversBack>) => SQL | undefined;
+  orderBy: (handover: ReturnType<typeof handoversBack>) => SQL[];
+  limit: number;
+};
 
 export type TurnQuery = {
-  along: TurnLink;
   from: string | undefined;
   where?: (turn: ReturnType<typeof turnsBack>) => SQL | undefined;
   orderBy?: (turn: ReturnType<typeof turnsBack>) => SQL[];
@@ -759,9 +789,9 @@ export class TenantRecords {
     return turn?.sessionId === sessionId ? turn : null;
   }
 
-  turnHistory(sessionId: string, { along, from, where, orderBy, limit }: TurnQuery): TurnRecord[] {
+  turnHistory(sessionId: string, { from, where, orderBy, limit }: TurnQuery): TurnRecord[] {
     const db = this.db();
-    const turns = turnsBack(db, sessionId, { along, from });
+    const turns = turnsBack(db, sessionId, from);
     return db
       .with(turns)
       .select()
@@ -773,9 +803,23 @@ export class TenantRecords {
       .map(toTurnRecord);
   }
 
+  handoverHistory(sessionId: string, { from, alone, where, orderBy, limit }: HandoverQuery) {
+    const db = this.db();
+    const handovers = handoversBack(db, sessionId, { from, alone });
+    return db
+      .with(handovers)
+      .select({ turnId: handovers.turnId, boxId: handovers.boxId, details: handovers.details })
+      .from(handovers)
+      .where(and(eq(handovers.isTurn, 0), where(handovers)))
+      .orderBy(...orderBy(handovers))
+      .limit(limit)
+      .all()
+      .map(({ details, ...turn }) => ({ ...turn, ...HandoverSchema.parse(JSON.parse(details)) }));
+  }
+
   linesBefore({ sessionId, details }: TurnRecord): number {
     const db = this.db();
-    const turns = turnsBack(db, sessionId, { along: "previousTurnId", from: details.previousTurnId });
+    const turns = turnsBack(db, sessionId, details.previousTurnId);
     const lines = sql<number>`coalesce(sum(${turns.lineCount}), 0)`;
     return db.with(turns).select({ lines }).from(turns).get()?.lines ?? 0;
   }

@@ -111,11 +111,6 @@ CREATE TABLE wake_schedules (
   details TEXT NOT NULL CHECK (json_valid(details))
 ) WITHOUT ROWID;
 
-CREATE TABLE trigger_names ( -- of the triggers that start a session, while the old wakes still hold theirs in triggers
-  trigger_id TEXT PRIMARY KEY REFERENCES triggers (trigger_id) ON DELETE CASCADE,
-  name TEXT NOT NULL UNIQUE
-) WITHOUT ROWID;
-
 CREATE TABLE trigger_firings (
   trigger_id TEXT NOT NULL,
   delivery_id TEXT NOT NULL,
@@ -571,10 +566,6 @@ LEFT JOIN trigger_handovers handover ON handover.trigger_id = g.trigger_id
 LEFT JOIN trigger_schedule_pauses pause ON pause.trigger_id = g.trigger_id
 LEFT JOIN trigger_schedule_last_runs last ON last.trigger_id = g.trigger_id
 WHERE g.source = 'Schedule' AND (target.trigger_id IS NOT NULL OR handover.trigger_id IS NOT NULL);
-
-INSERT INTO trigger_names
-SELECT trigger_id, name FROM triggers
-WHERE trigger_id NOT IN (SELECT trigger_id FROM trigger_session_targets UNION SELECT trigger_id FROM trigger_handovers);
 
 INSERT INTO trigger_firings
 SELECT trigger_id, delivery_id FROM session_trigger_origins

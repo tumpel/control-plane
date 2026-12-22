@@ -60,7 +60,7 @@ const store = async (statement: string): Promise<unknown[]> =>
 
 const builds = (): Promise<unknown[]> =>
   store(`SELECT repository, guest_image_digest AS base, json_extract(started_by, '$.kind') AS startedBy
-    FROM configuration_prebuilds JOIN prebuild_configurations USING (prebuild_configuration_id)
+    FROM prebuild_records JOIN prebuild_configurations USING (prebuild_configuration_id)
     ORDER BY base, repository`);
 
 const publish = async (releaseVersion: string, imageDigest: string): Promise<object | undefined> => {
@@ -165,6 +165,6 @@ test("a release keeps the rebuild an Owner asked for while it waits", async () =
   );
   await call("setPrebuildConfigurationStatus", { ...(sandbox as object), status: "Active", principalId: "principal" });
   await release("0.0.5", "b".repeat(64));
-  const running = await store("SELECT started_by FROM configuration_prebuilds WHERE state <> 'Done'");
+  const running = await store("SELECT started_by FROM prebuild_records WHERE state <> 'Done'");
   assert.deepEqual(running, [{ started_by: '{"kind":"Person","principalId":"principal"}' }]);
 });

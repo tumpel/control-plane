@@ -361,7 +361,6 @@ test("the copy carries every value of the tables it replaces and leaves them as 
     assert.notEqual(before.get(table)?.length, 0, `${table} holds rows`);
     assert.deepEqual(read(db, now), read(db, was), table);
   }
-  assert.deepEqual(read(db, "SELECT trigger_id, name FROM trigger_names"), ['["tenant","nightly"]']);
   assert.deepEqual(
     read(db, "SELECT trigger_id, delivery_id FROM trigger_firings WHERE trigger_id = 'hook'"),
     read(db, "SELECT trigger_id, delivery_id FROM queued_start_deliveries"),

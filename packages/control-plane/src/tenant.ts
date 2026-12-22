@@ -2240,7 +2240,7 @@ export class Tenant extends TenantArbiters {
       const arbiters = this.arbitersNaming(write.secretSetId, moved);
       if (arbiters.length > 0) return { kind: "ArbiterInUse", secretSetId: write.secretSetId, arbiters };
     }
-    if (writes.some((write) => write.kind === "CreateTrigger" && this.triggerNameTaken(write.trigger.name))) {
+    if (writes.some((write) => write.kind === "CreateTrigger" && this.startingNameTaken(write.trigger.name))) {
       return { kind: "Conflict", constraint: "triggers.name" };
     }
     const refused = this.configBindingRefusal(tenantId, writes);
