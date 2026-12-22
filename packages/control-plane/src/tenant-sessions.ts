@@ -5522,9 +5522,9 @@ export abstract class TenantSessions extends DurableObject<Env> {
     const db = durableDb(this.ctx.storage, tenantSchema);
     const detail = "the session was archived while the turn waited for a box, so the turn never ran";
     const kept = this.keptDisk(sessionId);
-    const discards = kept === undefined ? [] : [kept];
-    if ((session.state === "Idle" || session.state === "Suspended") && kept?.boxId !== session.box_id)
-      discards.push({ hostId: session.host_id, boxId: session.box_id });
+    const holdsBox = session.state === "Idle" || session.state === "Suspended";
+    const discards = holdsBox ? [{ hostId: session.host_id, boxId: session.box_id }] : [];
+    if (kept !== undefined && !(holdsBox && kept.boxId === session.box_id)) discards.push(kept);
     const storageKeys = this.ctx.storage.transactionSync(() => {
       for (const turnId of this.waitingTurns(sessionId)) {
         if (this.survivesArchive(turnId)) continue;
