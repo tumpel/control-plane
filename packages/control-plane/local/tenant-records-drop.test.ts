@@ -23,18 +23,20 @@ const read = (db: DatabaseSync, query: string): unknown[] =>
     .all()
     .map((row) => Object.values(row).join(" "));
 
-test("the drop queues the snapshots and packs only the old table names, and none that a session or a prebuild uses", () => {
+test("the drop queues the snapshots and packs only the old table names, none that a session or a prebuild uses, and all at a time an alarm takes", () => {
   const db = databaseBeforeDrop();
   db.exec(`
+    INSERT INTO snapshot_deletions VALUES ('t/build/work/9', 0, 0);
     INSERT INTO snapshots VALUES
       ('n4', 'running', 'b1', 'r1', 4, 't/running/snapshots/4', 1, 1, 1),
       ('n5', 'build', 'b7', 'b1', 5, 't/build/layer/1', 1, 1, 1);
     UPDATE session_records SET details = json_set(details, '$.snapshots', json('[]')) WHERE session_id = 'running'`);
   db.exec(sqlOf(DROP));
   assert.deepEqual(read(db, "SELECT * FROM snapshot_deletions ORDER BY storage_key"), [
-    "t/packs/ 0 0",
-    "t/running/snapshots/4 0 0",
-    "t/running/work/1 0 0",
+    "t/build/work/9 0 1",
+    "t/packs/ 0 1",
+    "t/running/snapshots/4 0 1",
+    "t/running/work/1 0 1",
   ]);
 });
 

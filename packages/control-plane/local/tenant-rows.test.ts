@@ -74,6 +74,7 @@ const harness = createTestHarness({
         services: [{ binding: "METRICS", service: "metrics-recorder" }],
         vars: {
           ...config.vars,
+          API_ORIGIN: "http://api.localhost",
           MISTRAL_CONSOLE_ORIGIN: origin,
           R2_ACCOUNT_ID: "account",
           R2_ACCESS_KEY_ID: "key",
@@ -634,7 +635,8 @@ test("a wake trigger writes two rows when it is created and one more than a send
   assert.deepEqual(await fire("second"), { kind: "NotFound", written: 0 });
 });
 
-test("a delivery starts one session while its trigger lives, and a schedule that fires once leaves no record of it", async () => {
+test("a delivery starts one session while its trigger lives, and its record goes with the trigger", async () => {
+  const startOf = (name: string): object => ({ ...wakeOf(name), sessionId: undefined });
   const create = async (trigger: object): Promise<string> => {
     const caller = { kind: "Person", principalId: "principal" };
     const answer = await call("createTrigger", { trigger, principalId: "principal", caller, now: Date.now() });
@@ -645,15 +647,32 @@ test("a delivery starts one session while its trigger lives, and a schedule that
     const { fired } = await call("triggerFired", { triggerId, deliveryId, fired: matched, now });
     return (fired as { kind: string }).kind;
   };
-  const push = await create({ ...wakeOf("push"), sessionId: undefined });
+  const { written } = await call("createSecretSet", {
+    caller: { kind: "Person", principalId: "principal" },
+    secretSet: {
+      name: "starts",
+      secrets: [{ kind: "ApiKey", name: "ANTHROPIC_API_KEY", provider: "Anthropic", value: "sk-ant-local" }],
+    },
+    githubUser: null,
+    now: Date.now(),
+  });
+  const { secretSetId } = (written as { value: { secretSetId: string } }).value;
+  await store(`INSERT INTO persona_secret_sets (persona_id, secret_set_id) VALUES ('persona', '${secretSetId}')`);
+  const [push, status] = [await create(startOf("push")), await create(startOf("status-start"))];
   const at = new Date(Date.now() + 3_600_000).toISOString();
   const source = { kind: "Schedule", when: { kind: "At", at }, repository: "https://github.com/a/b" };
-  const once = await create({ ...wakeOf("once"), sessionId: undefined, source });
+  const once = await create({ ...startOf("once"), source });
 
   assert.deepEqual(
-    [await fire(push, "one", Date.now()), await fire(push, "one", Date.now()), await fire(once, at, Date.parse(at))],
-    ["Started", "Repeated", "Started"],
+    [
+      await fire(push, "one", Date.now()),
+      await fire(push, "one", Date.now()),
+      await fire(status, "two", Date.now()),
+      await fire(once, at, Date.parse(at)),
+    ],
+    ["Started", "Repeated", "Started", "Started"],
   );
+  await call("deleteTrigger", { triggerId: status, now: Date.now() });
   assert.deepEqual(await store("SELECT * FROM trigger_firings"), [{ trigger_id: push, delivery_id: "one" }]);
 });
 

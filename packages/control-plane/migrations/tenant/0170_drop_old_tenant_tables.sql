@@ -1,5 +1,5 @@
 INSERT OR IGNORE INTO snapshot_deletions (storage_key, attempts, retry_at)
-SELECT storage_key, 0, 0 FROM snapshots
+SELECT storage_key, 0, 1 FROM snapshots
 WHERE storage_key NOT IN (
   SELECT json_extract(e.value, '$.storageKey') FROM session_records r, json_each(r.details, '$.snapshots') e
   UNION ALL
@@ -9,8 +9,11 @@ WHERE storage_key NOT IN (
 
 -- the delete of a tenant's packs waits while a session still wakes from a snapshot in the pack format
 INSERT OR IGNORE INTO snapshot_deletions (storage_key, attempts, retry_at)
-SELECT DISTINCT substr(storage_key, 1, instr(storage_key, '/')) || 'packs/', 0, 0 FROM snapshots
+SELECT DISTINCT substr(storage_key, 1, instr(storage_key, '/')) || 'packs/', 0, 1 FROM snapshots
 WHERE storage_key LIKE '%/snapshots/%';
+
+-- an alarm takes no time of 0, so a deletion that 0154 queued at 0 keeps the tenant from opening
+UPDATE snapshot_deletions SET retry_at = 1 WHERE retry_at = 0;
 
 DELETE FROM triggers WHERE trigger_id IN (
   SELECT trigger_id FROM trigger_session_targets UNION SELECT trigger_id FROM trigger_handovers
