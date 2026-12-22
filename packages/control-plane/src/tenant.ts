@@ -184,7 +184,6 @@ type SealedMember = { member: MemberUpdate; sealed: string; kept?: { updatedAt: 
 
 const DEFAULT_PERSONA = { name: "Default", harness: "ClaudeCode" } as const;
 const DEFAULT_SECRET_SET = "Default";
-const ALARM_RETRY_MS = 30_000;
 const DUE_SEND_RETRIES = 10;
 const DUE_SEND_RETRY_BASE_MS = 30_000;
 
@@ -282,15 +281,8 @@ export class Tenant extends TenantArbiters {
   async alarm(): Promise<void> {
     await this.opened;
     if (this.recoveryHeld) return;
-    try {
-      await this.takeDue(this.tenantName(), Date.now());
-    } catch (error) {
-      await this.ctx.storage.setAlarm(Date.now() + ALARM_RETRY_MS);
-      throw error;
-    }
-  }
-
-  private async takeDue(tenantId: string, now: number): Promise<void> {
+    const tenantId = this.tenantName();
+    const now = Date.now();
     await this.takeDueSteps(tenantId, now);
     await this.revokeDue(tenantId, now);
     await this.resendDue(tenantId, now);
