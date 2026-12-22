@@ -42,7 +42,7 @@ export const generator = (seed: string): (() => string) => {
 
 export type Seeded = {
   secretSets: Record<string, Schemas["SecretSet"]>;
-  personas: Record<string, Schemas["Persona"]>;
+  personas: Record<string, Pick<Schemas["Persona"], "personaId" | "name">>;
 };
 
 export const seed = async (run: Run, wanted: Profile): Promise<Seeded> => {
@@ -75,7 +75,7 @@ export const seed = async (run: Run, wanted: Profile): Promise<Seeded> => {
       "POST /v1/personas",
     );
     run.ledger.record("Persona", created.personaId);
-    personas[key] = created;
+    personas[key] = { personaId: created.personaId, name: created.name };
   }
   return { secretSets, personas };
 };
