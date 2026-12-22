@@ -183,7 +183,6 @@ import {
   bootArchitectures,
   bootFor,
   bootImage,
-  carriedVersion,
   type HostArchitecture,
   type ReleaseBaseImage,
   readRelease,
@@ -4115,20 +4114,19 @@ export abstract class TenantSessions extends DurableObject<Env> {
         detail: `the published release is unreadable: ${release.detail}; ask the operator to publish a release with the release workflow, then send the turn again`,
       };
     }
-    const harnessVersion =
-      bootVersion ?? carriedVersion(release, session.harness, host.architecture) ?? session.harness_version;
-    const released = bootFor(release, session.harness, harnessVersion, host.architecture);
+    const released = bootFor(release, session.harness, bootVersion, host.architecture);
+    const wanted = bootVersion === null ? session.harness : `${session.harness} ${bootVersion}`;
     if (base !== null && released?.kind !== "Layered") {
       return {
         kind: "NotReleased",
-        detail: `the current release carries no ${session.harness} ${harnessVersion} harness layer for ${host.architecture}, so the prebuild of ${session.repository} cannot boot on its base image; pin a harness version the current release layers, or start the session with noPrebuild`,
+        detail: `the current release carries no ${wanted} harness layer for ${host.architecture}, so the prebuild of ${session.repository} cannot boot on its base image; pin a harness version the current release layers, or start the session with noPrebuild`,
       };
     }
     const boot = base === null || released?.kind !== "Layered" ? released : { ...released, base };
     if (boot === undefined) {
       return {
         kind: "NotReleased",
-        detail: `the current release carries no ${session.harness} ${harnessVersion} guest image for ${host.architecture}, the architecture of host ${host.name}; pin a harness version the current release carries for ${host.architecture}, then send the turn again`,
+        detail: `the current release carries no ${wanted} guest image for ${host.architecture}, the architecture of host ${host.name}; pin a harness version the current release carries for ${host.architecture}, then send the turn again`,
       };
     }
     const signer = signerOf(
@@ -4140,7 +4138,7 @@ export abstract class TenantSessions extends DurableObject<Env> {
     return {
       kind: "Released",
       image: await bootImage(signer, boot, offerSeconds + fetchSeconds, fetchSeconds, now),
-      harnessVersion,
+      harnessVersion: (boot.kind === "Layered" ? boot.layer : boot.image).harnessVersion,
       host,
     };
   }
