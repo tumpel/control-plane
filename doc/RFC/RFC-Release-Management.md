@@ -69,7 +69,7 @@ The work touches the release workflows of control plane and dashboard, the contr
 
 - NFR-1. CI computes every version from the commit history. Nobody types a version or pushes a release tag.
 - NFR-2. Published releases drive every step. No workflow or agent polls for a release.
-- NFR-3. A tenant migration only adds tables and columns ([rule 12](../../rules/data-modeling.md)), so the last control plane runs after a rollback.
+- NFR-3. A tenant migration only adds tables and columns ([rule 13](../../rules/data-modeling.md)), so the last control plane runs after a rollback.
 - NFR-4. Agents never deploy. CI deploys every release and every rollback.
 
 ## Operational requirements
@@ -118,7 +118,7 @@ Clients tolerate unknown values ([client compatibility](../../rules/client-compa
 
 ### Point of no return
 
-The point of no return is the first release that destroys data or state an older release needs. A migration that drops a table is one. Rule 12 keeps an ordinary release clear of one. A change that needs one names it in its release order. It ships the destructive step as its own release, after the release that stops using the data is proven on dev. (FR-14, NFR-3)
+The point of no return is the first release that destroys data or state an older release needs. A migration that drops a table is one. Rule 13 keeps an ordinary release clear of one. A change that needs one names it in its release order. It ships the destructive step as its own release, after the release that stops using the data is proven on dev. (FR-14, NFR-3)
 
 ### Rollback
 
