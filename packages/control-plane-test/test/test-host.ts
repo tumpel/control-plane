@@ -27,7 +27,7 @@ export type Channel = {
   welcome: Promise<Extract<ControlEnvelope, { type: "Welcome" }>>;
   closed: Promise<{ code: number; reason: string }>;
   next<T extends ControlMessage["type"]>(type: T): Promise<Extract<ControlMessage, { type: T }>>;
-  send(message: HostMessage): void;
+  send(message: HostMessage): Promise<void>;
   beat(held: Held): void;
   close(): void;
 };
@@ -47,6 +47,7 @@ const dial = (hostId: string, key: KeyObject): Channel => {
   const waiting: { type: string; resolve: (message: ControlMessage) => void }[] = [];
   let received = 0;
   let sent = 0;
+  const unacked = new Map<number, PromiseWithResolvers<void>>();
   const write = (envelope: HostEnvelope): void => socket.send(JSON.stringify(envelope));
 
   socket.addEventListener("message", (event) => {
@@ -68,6 +69,18 @@ const dial = (hostId: string, key: KeyObject): Channel => {
       return;
     }
     if (envelope.type === "Welcome") welcome.resolve(envelope);
+    if (envelope.type === "Ack") {
+      for (const [seq, frame] of unacked) {
+        if (seq > envelope.seq) continue;
+        frame.resolve();
+        unacked.delete(seq);
+      }
+    }
+    if (envelope.type === "FrameRefused" || envelope.type === "FrameRateLimited") {
+      unacked
+        .get(envelope.seq)
+        ?.reject(new Error(`the control plane refused frame ${envelope.seq}: ${envelope.reason}`));
+    }
     if (envelope.type !== "Frame") return;
     received = envelope.seq;
     const waiter = waiting.findIndex(({ type }) => type === envelope.message.type);
@@ -90,7 +103,10 @@ const dial = (hostId: string, key: KeyObject): Channel => {
       }),
     send: (message) => {
       sent += 1;
+      const frame = Promise.withResolvers<void>();
+      unacked.set(sent, frame);
       write({ type: "Frame", seq: sent, ack: received, message });
+      return frame.promise;
     },
     beat: ({ sessionIds, turnIds }) =>
       write({

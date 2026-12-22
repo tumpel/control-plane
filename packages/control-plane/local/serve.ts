@@ -2,10 +2,12 @@ import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { createTestHarness } from "wrangler";
 import { derivedId } from "../src/id.ts";
+import { CURRENT_RELEASE_KEY } from "../src/releases.ts";
 import { listenAccessEdge } from "./access-edge.ts";
 import { type Bucket, listenBlockStore } from "./block-store.ts";
 import { listenGitHubStub } from "./github-stub.ts";
 import { listenProviderStub } from "./provider-stub.ts";
+import { localRelease } from "./release.ts";
 
 type LocalEnv = { STORE: Bucket; RELEASES: Bucket; R2_BUCKET_NAME: string; RELEASES_BUCKET_NAME: string };
 
@@ -39,6 +41,7 @@ const harness = createTestHarness({
 const { url } = await harness.listen();
 await harness.getWorker().applyD1Migrations("DB");
 const env = await harness.getWorker<LocalEnv>().getEnv();
+await env.RELEASES.put(CURRENT_RELEASE_KEY, new TextEncoder().encode(JSON.stringify(localRelease())));
 buckets.resolve({ [env.R2_BUCKET_NAME]: env.STORE, [env.RELEASES_BUCKET_NAME]: env.RELEASES });
 worker.resolve(url);
 console.log(`TUMPEL_PROOF_CLIENT_ID=${edge.clientId}`);
