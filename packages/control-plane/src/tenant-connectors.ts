@@ -84,12 +84,10 @@ const {
   personaConnectors,
   personas,
   recallWebhooks,
-  sessionConnectors,
   staticConnectorTokens,
   staticConnectors,
   triggerConnectorEvents,
   triggers,
-  turns,
 } = tenantSchema;
 
 type NameRow = {

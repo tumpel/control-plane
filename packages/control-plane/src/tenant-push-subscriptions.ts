@@ -63,7 +63,6 @@ const {
   pushSubscriptionEvents,
   pushSubscriptionRetirements,
   pushSubscriptions,
-  sessions,
 } = tenantSchema;
 type TenantDb = DurableDb<typeof tenantSchema>;
 const retiredAt = sqlExpression<

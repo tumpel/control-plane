@@ -1,7 +1,7 @@
 -- bulk-data-reviewed: the wide rows hold the same metadata as the tables they replace, and an event page closes at 100 events or 256 KiB
 CREATE TABLE session_records (
   session_id TEXT PRIMARY KEY,
-  is_open INTEGER NOT NULL CHECK (is_open IN (0, 1)), -- 0 once Archived
+  is_open INTEGER NOT NULL CHECK (is_open IN (0, 1)), -- 0 once Archived with no open turn
   state TEXT NOT NULL,
   entered_at INTEGER NOT NULL,
   principal_id TEXT NOT NULL,
@@ -178,7 +178,7 @@ SELECT
       SELECT json_group_array(t.turn_id ORDER BY t.created_at, t.rowid) FROM turns t
       WHERE t.session_id = s.session_id AND (
         t.state IN ('Offered', 'Running')
-        OR EXISTS (SELECT 1 FROM turn_cancels WHERE turn_id = t.turn_id)
+        OR (s.state != 'Archived' AND EXISTS (SELECT 1 FROM turn_cancels WHERE turn_id = t.turn_id))
         OR EXISTS (SELECT 1 FROM snapshot_requests WHERE session_id = t.session_id AND turn_id = t.turn_id)
       )
     )),
@@ -263,6 +263,8 @@ LEFT JOIN (
   FROM recall_wakes GROUP BY session_id
 ) recall ON recall.session_id = s.session_id;
 
+UPDATE session_records SET is_open = 1 WHERE is_open = 0 AND json_array_length(details, '$.openTurnIds') > 0;
+
 INSERT INTO session_record_names
 SELECT name, session_id FROM sessions WHERE name IS NOT NULL AND state != 'Archived';
 
@@ -346,7 +348,7 @@ LEFT JOIN turn_full_images whole ON whole.turn_id = t.turn_id
 LEFT JOIN turn_layered_images layered ON layered.turn_id = t.turn_id
 LEFT JOIN turn_failures failure ON failure.turn_id = t.turn_id
 LEFT JOIN turn_folds fold ON fold.turn_id = t.turn_id
-LEFT JOIN turn_cancels cancel ON cancel.turn_id = t.turn_id
+LEFT JOIN turn_cancels cancel ON cancel.turn_id = t.turn_id AND s.state != 'Archived'
 LEFT JOIN turn_trigger_origins origin ON origin.turn_id = t.turn_id
 LEFT JOIN subscription_turns delivery ON delivery.turn_id = t.turn_id
 LEFT JOIN subscription_idle_wake_turns idle ON idle.turn_id = t.turn_id

@@ -247,8 +247,6 @@ const toTrigger = (tenantId: string, row: TriggerRow, conditionRows: readonly Co
 
 const {
   personas,
-  sessionTags,
-  sessions,
   triggerConditions,
   triggerScheduleDues,
   triggerScheduleLastRuns,

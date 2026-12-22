@@ -99,7 +99,6 @@ const {
   secretCredentials,
   secretSets,
   secretValues,
-  sessions,
 } = tenantSchema;
 
 export abstract class TenantArbiters extends TenantCrews {
