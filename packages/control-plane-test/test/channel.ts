@@ -27,6 +27,7 @@ export type Channel = {
   next<T extends ControlMessage["type"]>(type: T): Promise<Extract<ControlMessage, { type: T }>>;
   send(message: HostMessage): Promise<void>;
   beat(held: Held, memoryAvailableMib?: number): Promise<void>;
+  received(): number;
   close(): void;
 };
 
@@ -127,6 +128,7 @@ export const dial = ({ origin, hostId, key, guestProtocol, received = 0 }: Diall
       });
       return answered.promise;
     },
+    received: () => cursor,
     close: () => socket.close(),
   };
 };
