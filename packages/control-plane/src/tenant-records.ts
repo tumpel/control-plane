@@ -321,7 +321,7 @@ const toSessionRecord = (row: typeof sessionRecords.$inferSelect): SessionRecord
   details: SessionDetailsSchema.parse(JSON.parse(row.details)),
 });
 
-const toTurnRecord = (row: typeof turnRecords.$inferSelect): TurnRecord => ({
+export const toTurnRecord = (row: typeof turnRecords.$inferSelect): TurnRecord => ({
   ...row,
   state: TurnStateSchema.parse(row.state),
   phase: TurnPhaseSchema.parse(row.phase),

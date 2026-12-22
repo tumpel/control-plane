@@ -2272,10 +2272,30 @@ const handleRecovery = async (request: Request, _url: URL, env: Env): Promise<Re
   }
 };
 
+const handleTableCopy = async (request: Request, url: URL, env: Env): Promise<Response> => {
+  const caller = await deviceCaller(request, env);
+  if (caller instanceof Response) return caller;
+  const refused = ownerRequired(caller, "ops.tableCopy");
+  if (refused !== null) return refused;
+  const tenant = env.TENANT.getByName(caller.tenantId);
+  const table = url.searchParams.get("table");
+  if (table === null) return json(await tenant.tableCopyList());
+  const page = await tenant.tableCopyPage(table, url.searchParams.get("after") ?? "");
+  return page === null
+    ? problem(404, {
+        code: "NotFound",
+        title: "No such table",
+        detail: `${table} is not one of the compared tables`,
+        fix: "Call GET /ops/table-copy without a table to list them",
+      })
+    : json(page);
+};
+
 type Route = (request: Request, url: URL, env: Env) => Promise<Response>;
 
 const ROUTES: Record<string, Route> = {
   "POST /ops/recovery": handleRecovery,
+  "GET /ops/table-copy": handleTableCopy,
   [`POST ${SIGN_UP_PATH}`]: handleSignUp,
   "GET /v1/whoami": (request, _url, env) => handleWhoami(request, env),
   "GET /v1/whoami/tenants": handleListTenants,
