@@ -6,7 +6,7 @@ import { apiUrl, done, must } from "@tumpel/control-plane-seed/client";
 import { startRun } from "@tumpel/control-plane-seed/run";
 import { profile, seed } from "@tumpel/control-plane-seed/seed";
 import type { components, paths } from "@tumpel/openapi/paths";
-import { GuestProtocol } from "@tumpel/schemas";
+import { GuestProtocol, SessionPrebuildLayerSchema } from "@tumpel/schemas";
 import createClient from "openapi-fetch";
 import { type ControlMessage, enrolTestHost } from "./test-host.ts";
 
@@ -18,6 +18,8 @@ const host = await enrolTestHost(run, "Open");
 const channel = host.dial();
 after(() => channel.close());
 await channel.welcome;
+
+const INSTALLATION_ID = 2001;
 
 const storeSnapshot = async (on = channel) => {
   const snapshot = await on.next("SnapshotRequest");
@@ -484,6 +486,166 @@ test("a start and a warm session that nobody names a model for both wait for a n
     await run.api.POST("/v1/hosts/{hostId}/revoke", { params: { path: { hostId: newer.hostId } } }),
     "POST /v1/hosts/{hostId}/revoke",
   );
+});
+
+test("an Owner creates the GitHub App, installs it on an account and lists the repositories it covers", async () => {
+  const { principal } = must(await run.api.GET("/v1/whoami"), "GET /v1/whoami");
+  const signedIn = await fetch(new URL(`/cdn-cgi/access/sign-in?email=${encodeURIComponent(principal.email)}`, apiUrl));
+  const [cookie = ""] = signedIn.headers.getSetCookie().map((header) => header.split(";")[0]);
+  const page = (path: string): Promise<Response> => fetch(new URL(path, apiUrl), { headers: { cookie } });
+
+  const missing = must(await run.api.GET("/v1/github-connection"), "GET /v1/github-connection");
+  assert.equal(missing.app.state, "AppMissing");
+  const setup = await page("/github/app/setup");
+  assert.equal(setup.status, 200);
+  const manifestState = /action="[^"]*\?state=([^"&]+)"/.exec(await setup.text())?.[1] ?? "";
+  const created = await page(`/github/app/created?code=manifest-code&state=${manifestState}`);
+  assert.equal(created.status, 200, await created.text());
+  const ready = must(await run.api.GET("/v1/github-connection"), "GET /v1/github-connection");
+  assert.deepEqual(ready.app, { state: "Ready", appSlug: "tumpel-local" });
+
+  const started = must(await run.api.POST("/v1/github-connection/start"), "POST /v1/github-connection/start");
+  const installState = new URL(started.installUrl).searchParams.get("state") ?? "";
+  const installed = await page(
+    `/github/app/installed?${new URLSearchParams({ installation_id: String(INSTALLATION_ID), setup_action: "install", code: "user-code", state: installState })}`,
+  );
+  run.ledger.record("GitHubInstallation", String(INSTALLATION_ID));
+  assert.equal(installed.status, 200, await installed.text());
+
+  const installations = must(
+    await run.api.GET("/v1/github-connection/installations"),
+    "GET /v1/github-connection/installations",
+  );
+  assert.deepEqual(
+    installations.items.map(({ installationId, accountLogin, accountType, status }) => ({
+      installationId,
+      accountLogin,
+      accountType,
+      status,
+    })),
+    [{ installationId: INSTALLATION_ID, accountLogin: "local-user", accountType: "User", status: "Active" }],
+  );
+  const repositories = must(
+    await run.api.GET("/v1/github-connection/repositories"),
+    "GET /v1/github-connection/repositories",
+  );
+  assert.deepEqual(
+    repositories.items.map(({ owner, name, defaultBranch }) => ({ owner, name, defaultBranch })),
+    [{ owner: "local-user", name: "sandbox", defaultBranch: "main" }],
+  );
+});
+
+test("a woken session keeps its Hit on its retained disk and reads the offered boot on a fresh one", async () => {
+  const layerHost = async (name: string) => {
+    const { hostId, dial } = await enrolTestHost(run, "Open", name);
+    const on = dial(undefined, {
+      guestProtocolOldest: GuestProtocol.Oldest,
+      guestProtocolVersion: GuestProtocol.Version,
+    });
+    after(() => on.close());
+    await on.welcome;
+    return { on, path: { params: { path: { hostId } } } };
+  };
+  const place = async (placement: "Open" | "Paused") =>
+    must(
+      await run.api.PATCH("/v1/hosts/{hostId}", { params: { path: { hostId: host.hostId } }, body: { placement } }),
+      "PATCH /v1/hosts/{hostId}",
+    );
+  await place("Paused");
+
+  const builder = await layerHost("build-host");
+  const repository = "local-user/sandbox";
+  const { prebuildConfigurationId } = must(
+    await run.api.POST("/v1/prebuild-configurations", {
+      body: { repository, branch: "main", secretSetIds: [], automaticBuilds: false, rebuildOnBaseImageChange: false },
+    }),
+    "POST /v1/prebuild-configurations",
+  );
+  run.ledger.record("PrebuildConfiguration", prebuildConfigurationId);
+  await runTurn(builder.on);
+  must(await run.api.POST("/v1/hosts/{hostId}/revoke", builder.path), "POST /v1/hosts/{hostId}/revoke");
+  const [prebuild] = must(await run.api.GET("/v1/prebuilds"), "GET /v1/prebuilds").items;
+  if (prebuild === undefined) assert.fail("the build left no prebuild");
+
+  const persona = must(
+    await run.api.POST("/v1/personas", {
+      body: {
+        name: `${run.prefix}waking`,
+        harness: "ClaudeCode",
+        secretSetId: secretSets.agent?.secretSetId ?? "",
+        connectorIds: [],
+        sessionLifecycle: { idleSeconds: 1, suspendedSeconds: 3600, stoppedSeconds: 3600 },
+      },
+    }),
+    "POST /v1/personas",
+  );
+  run.ledger.record("Persona", persona.personaId);
+  const { on, path: waking } = await layerHost("wake-host");
+  const { sessionId } = must(
+    await run.api.POST("/v1/sessions", {
+      body: {
+        personaId: persona.personaId,
+        repository,
+        model: "haiku",
+        prompt: "First",
+        tags: [run.prefix.slice(0, -1)],
+      },
+    }),
+    "POST /v1/sessions",
+  ).session;
+  run.ledger.record("Session", sessionId);
+  const session = { params: { path: { sessionId } } };
+  const reading = async () =>
+    SessionPrebuildLayerSchema.parse(
+      must(await run.api.GET("/v1/sessions/{sessionId}", session), "GET /v1/sessions/{sessionId}").prebuildLayer,
+    );
+  const suspendAndSend = async (offer: TurnOffer, prompt: string): Promise<TurnOffer> => {
+    await finishTurn(offer, on);
+    const { boxId } = await on.next("BoxSuspend");
+    await on.send({ type: "BoxSuspended", sessionId, boxId, diskBytes: 1 });
+    must(
+      await run.api.POST("/v1/sessions/{sessionId}/turns", { ...session, body: { prompt } }),
+      "POST /v1/sessions/{sessionId}/turns",
+    );
+    return on.next("TurnOffer");
+  };
+
+  const first = await claimTurn(on);
+  await on.send({
+    type: "TurnRepositoryReady",
+    turnId: first.turnId,
+    prebuildInputDigest: prebuild.key.inputDigest,
+  });
+  const [layer] = first.prebuildLayers;
+  const hit = { layer: "Hit", prebuildId: prebuild.prebuildId, layerDigest: layer?.digest };
+  assert.deepEqual(await reading(), hit);
+
+  const woken = await suspendAndSend(first, "Second");
+  await on.send({ type: "TurnClaim", turnId: woken.turnId, boxId: woken.boxId, retainedDisk: true });
+  await on.next("TurnClaimed");
+  assert.deepEqual(await reading(), hit);
+
+  must(
+    await run.api.PUT("/v1/prebuild-configurations/{prebuildConfigurationId}/status", {
+      params: { path: { prebuildConfigurationId } },
+      body: { status: "Inactive" },
+    }),
+    "PUT /v1/prebuild-configurations/{prebuildConfigurationId}/status",
+  );
+  const fresh = await suspendAndSend(woken, "Third");
+  assert.deepEqual(await reading(), hit);
+  await on.send({ type: "TurnClaim", turnId: fresh.turnId, boxId: fresh.boxId });
+  await on.next("TurnClaimed");
+  const absent = await reading();
+  assert.equal(absent.layer === "None" ? absent.reason : absent.layer, "Inactive");
+
+  await finishTurn(fresh, on);
+  must(await run.api.POST("/v1/sessions/{sessionId}/archive", session), "POST /v1/sessions/{sessionId}/archive");
+  const discard = await on.next("BoxDiscard");
+  assert.deepEqual({ sessionId: discard.sessionId, boxId: discard.boxId }, { sessionId, boxId: fresh.boxId });
+  await on.send({ type: "BoxGone", sessionId, boxId: fresh.boxId });
+  must(await run.api.POST("/v1/hosts/{hostId}/revoke", waking), "POST /v1/hosts/{hostId}/revoke");
+  await place("Open");
 });
 
 test("a host short of memory frees the next idle box when the oldest one cannot store its snapshot", async () => {

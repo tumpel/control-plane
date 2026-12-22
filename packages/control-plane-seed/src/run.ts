@@ -4,7 +4,15 @@ import { type Api, done, must, signIn } from "./client.ts";
 
 export const RUN_PREFIX = "ct-";
 
-export type Kind = "Device" | "SecretSet" | "Persona" | "Host" | "Session" | "WebhookEndpoint" | "GitHubInstallation";
+export type Kind =
+  | "Device"
+  | "SecretSet"
+  | "Persona"
+  | "Host"
+  | "Session"
+  | "WebhookEndpoint"
+  | "GitHubInstallation"
+  | "PrebuildConfiguration";
 
 type Answer = Promise<{ error?: unknown; response: Response }>;
 
@@ -39,6 +47,13 @@ const REMOVE: Record<Kind, { asked: string; remove: (api: Api, id: string) => An
     remove: (api, installationId) =>
       api.DELETE("/v1/github-connection/installations/{installationId}", {
         params: { path: { installationId: Number(installationId) } },
+      }),
+  },
+  PrebuildConfiguration: {
+    asked: "DELETE /v1/prebuild-configurations/{prebuildConfigurationId}",
+    remove: (api, prebuildConfigurationId) =>
+      api.DELETE("/v1/prebuild-configurations/{prebuildConfigurationId}", {
+        params: { path: { prebuildConfigurationId } },
       }),
   },
 };
