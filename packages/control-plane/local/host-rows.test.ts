@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { after, before, test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { ChannelProtocol } from "@tumpel/schemas";
 import { createTestHarness, unstable_readConfig } from "wrangler";
-import { helloBytes } from "../src/channel/protocol.ts";
+import { type Channel, dial as dialHost } from "../../control-plane-test/test/channel.ts";
 
 type HostStub = {
   raiseWake(): Promise<void>;
@@ -15,15 +14,9 @@ type LocalEnv = {
   DB: { prepare(query: string): { run(): Promise<unknown> } };
   HOST: { getByName(name: string): HostStub };
 };
-type Envelope = { type: string; seq: number; nonce: string };
-type Channel = {
-  next(type: string): Promise<Envelope>;
-  beat(heldSessionIds?: string[]): Promise<Envelope>;
-  frame(message: object): Promise<Envelope>;
-  close(): void;
-};
 
 const GRACE_MS = 2000;
+const IDLE = { sessionIds: [], turnIds: [] };
 const root = fileURLToPath(new URL("..", import.meta.url));
 const { TUMPEL_SETTINGS } = unstable_readConfig({ config: `${root}/wrangler.jsonc` }).vars;
 const harness = createTestHarness({
@@ -43,7 +36,7 @@ const worker = harness.getWorker();
 const keys = generateKeyPairSync("ed25519");
 const publicKey = Buffer.from(keys.publicKey.export({ format: "jwk" }).x ?? "", "base64url").toString("base64");
 let env: LocalEnv;
-let origin: URL;
+let origin: string;
 
 const rowsIn = async (object: "HOST" | "TENANT", name: string, query: string): Promise<Record<string, unknown>> => {
   const [row] = await (await worker.getDurableObjectStorage(object, { name })).exec(query);
@@ -75,79 +68,13 @@ const enrol = async (hostId: string): Promise<void> => {
 };
 
 const dial = async (hostId: string, received = 0): Promise<Channel> => {
-  const url = new URL(`/v1/hosts/${hostId}/channel`, origin);
-  url.protocol = "ws:";
-  const socket = new WebSocket(url);
-  const inbox: Envelope[] = [];
-  let arrived = Promise.withResolvers<void>();
-  let sent = 0;
-  let cursor = received;
-  const report = {
-    usage: {
-      loadAverage: 0,
-      memoryAvailableMib: 16_384,
-      memoryBudgetMib: 16_384,
-      memoryHeldMib: 0,
-      diskBudgetMib: 200_000,
-      diskHeldMib: 0,
-    },
-    diskAvailableMib: 200_000,
-    diskFloorMib: 16_384,
-    heldTurnIds: [],
-  };
-  const write = (envelope: object): void => socket.send(JSON.stringify(envelope));
-  const next = async (type: string): Promise<Envelope> => {
-    const index = inbox.findIndex((envelope) => envelope.type === type);
-    const [envelope] = index === -1 ? [] : inbox.splice(index, 1);
-    if (envelope !== undefined) return envelope;
-    await arrived.promise;
-    return next(type);
-  };
-  socket.addEventListener("message", ({ data }) => {
-    const envelope: Envelope = JSON.parse(String(data));
-    if (envelope.type === "Frame") cursor = envelope.seq;
-    inbox.push(envelope);
-    arrived.resolve();
-    arrived = Promise.withResolvers<void>();
-  });
-  const { nonce } = await next("Challenge");
-  write({
-    type: "Hello",
-    hostId,
-    protocolVersion: ChannelProtocol.Version,
-    supervisorVersion: "1",
-    signature: sign(null, helloBytes(nonce, hostId), keys.privateKey).toString("base64"),
-    boxCapacity: 2,
-    resendFrom: 1,
-    received,
-    ...report,
-  });
-  await next("Welcome");
-  return {
-    next,
-    beat: (heldSessionIds = []) => {
-      write({
-        type: "Heartbeat",
-        sentAt: new Date().toISOString(),
-        heldSessionIds,
-        heldClaudeSetupIds: [],
-        ack: cursor,
-        telemetry: { instruments: [], samples: [], turns: [] },
-        ...report,
-      });
-      return next("Heartbeat");
-    },
-    frame: (message) => {
-      sent += 1;
-      write({ type: "Frame", seq: sent, ack: cursor, message });
-      return next("Ack");
-    },
-    close: () => socket.close(),
-  };
+  const channel = dialHost({ origin, hostId, key: keys.privateKey, received });
+  await channel.welcome;
+  return channel;
 };
 
 before(async () => {
-  origin = (await harness.listen()).url;
+  origin = (await harness.listen()).url.href;
   await worker.applyD1Migrations("DB");
   env = (await worker.getEnv()) as LocalEnv;
   await env.DB.prepare(
@@ -157,44 +84,56 @@ before(async () => {
 
 after(() => harness.close());
 
-test("the host object writes one row per message it sends, and none for a heartbeat, a wake or an acknowledgement", async () => {
+test("the host object writes one row per message it sends and two when it arms its alarm, and none for a heartbeat, a wake or an acknowledgement", async () => {
   await enrol("rows");
+  await store(session("session", "rows", "Archived"));
   const host = env.HOST.getByName("rows");
-  const channel = await dial("rows");
-  await channel.beat();
   const written = async (step: () => Promise<unknown>): Promise<number> => {
     const start = await rowsWritten("rows");
     await step();
     return (await rowsWritten("rows")) - start;
   };
 
-  const heartbeat = await written(() => channel.beat());
+  let channel: Channel | undefined;
+  const hello = await written(async () => {
+    channel = await dial("rows");
+    await channel.beat(IDLE);
+  });
+  assert.ok(channel);
+  const { beat, next, send, close } = channel;
+  const heartbeat = await written(() => beat(IDLE));
   const wake = await written(() => host.raiseWake());
   const message = await written(async () => {
     await host.send({ type: "BoxDiscard", sessionId: "session", boxId: "box" });
-    await channel.next("Frame");
+    await next("BoxDiscard");
   });
-  const acknowledgement = await written(() => channel.beat());
-  const frame = await written(() => channel.frame({ type: "BoxGone", sessionId: "session", boxId: "box" }));
+  const acknowledgement = await written(() => beat(IDLE));
+  const frame = await written(() => send({ type: "BoxGone", sessionId: "session", boxId: "box" }));
+  const alarm = await written(async () => {
+    await setTimeout(GRACE_MS / 2);
+    await beat(IDLE);
+    await setTimeout(GRACE_MS * 0.75);
+  });
   assert.deepEqual(
-    { heartbeat, wake, message, acknowledgement, frame },
-    { heartbeat: 0, wake: 0, message: 1, acknowledgement: 0, frame: 0 },
+    { hello, heartbeat, wake, message, acknowledgement, frame, alarm },
+    { hello: 2, heartbeat: 0, wake: 0, message: 1, acknowledgement: 0, frame: 0, alarm: 2 },
   );
-  channel.close();
+  close();
 });
 
 test("a host that reconnects after a restart receives only the messages it has not acknowledged", async () => {
   await enrol("acked");
-  await store(session("archived", "acked", "Archived"));
+  await store(session("first", "acked", "Archived"));
+  await store(session("second", "acked", "Archived"));
   const first = await dial("acked");
-  await first.beat(["archived"]);
-  assert.equal((await first.next("Frame")).seq, 1);
-  await first.beat();
+  await first.beat({ sessionIds: ["first"], turnIds: [] });
+  assert.equal((await first.next("BoxDiscard")).sessionId, "first");
+  await first.beat(IDLE);
   await worker.evictDurableObject("HOST", { name: "acked", webSockets: "close" });
 
   const second = await dial("acked", 1);
-  await second.beat(["archived"]);
-  assert.equal((await second.next("Frame")).seq, 2);
+  await second.beat({ sessionIds: ["second"], turnIds: [] });
+  assert.equal((await second.next("BoxDiscard")).sessionId, "second");
   second.close();
 });
 
@@ -202,7 +141,7 @@ test("two heartbeats after a wake requeue an offer the host never took", async (
   await enrol("wake");
   await store(session("lost", "wake", "Running"));
   const channel = await dial("wake");
-  for (let beat = 0; beat < 3; beat += 1) await channel.beat();
+  for (let beat = 0; beat < 3; beat += 1) await channel.beat(IDLE);
   await store(
     `INSERT INTO turns (turn_id, session_id, box_id, prompt, state, line_count, created_at, updated_at, host_id, offer_sent)
      VALUES ('lost', 'lost', 'box', 'prompt', 'Offered', 0, 1, 1, 'wake', 1)`,
@@ -210,12 +149,12 @@ test("two heartbeats after a wake requeue an offer the host never took", async (
   const offer = (): Promise<Record<string, unknown>> =>
     rowsIn("TENANT", "tenant", "SELECT offer_sent, unheld_heartbeats FROM turns WHERE turn_id = 'lost'");
 
-  await channel.beat();
+  await channel.beat(IDLE);
   assert.deepEqual(await offer(), { offer_sent: 1, unheld_heartbeats: 0 });
   await env.HOST.getByName("wake").raiseWake();
-  await channel.beat();
+  await channel.beat(IDLE);
   assert.deepEqual(await offer(), { offer_sent: 1, unheld_heartbeats: 1 });
-  await channel.beat();
+  await channel.beat(IDLE);
   assert.equal((await offer()).offer_sent, 0);
   channel.close();
 });
@@ -224,7 +163,7 @@ test("a host stays present while it beats and through a restart, and is gone one
   await enrol("presence");
   const first = await dial("presence");
   for (let beat = 0; beat < 6; beat += 1) {
-    await first.beat();
+    await first.beat(IDLE);
     await setTimeout(GRACE_MS / 4);
   }
   assert.equal(await present("presence"), 1);
@@ -236,7 +175,7 @@ test("a host stays present while it beats and through a restart, and is gone one
   const second = await dial("presence");
   await setTimeout(GRACE_MS / 2);
   const heardAt = Date.now();
-  await second.beat();
+  await second.beat(IDLE);
   second.close();
   await setTimeout(GRACE_MS * 0.75);
   assert.equal(await present("presence"), 1);
@@ -248,4 +187,18 @@ test("a host stays present while it beats and through a restart, and is gone one
   );
   assert.equal(report.present, 0);
   assert.ok(Math.abs(Number(report.heard_at) - heardAt) < GRACE_MS / 4);
+});
+
+test("a host that never returns after a restart is gone, last heard when it last reported", async () => {
+  await enrol("lost");
+  const channel = await dial("lost");
+  await channel.beat(IDLE);
+  const heardAt = Date.now();
+  await worker.evictDurableObject("HOST", { name: "lost", webSockets: "close" });
+  await setTimeout(GRACE_MS * 1.5);
+  assert.equal(await present("lost"), 1);
+  await setTimeout(GRACE_MS);
+  const report = await rowsIn("TENANT", "tenant", "SELECT present, heard_at FROM host_reports WHERE host_id = 'lost'");
+  assert.equal(report.present, 0);
+  assert.ok(Number(report.heard_at) <= heardAt);
 });
