@@ -4,21 +4,21 @@ import { OfferedTurnSchema } from "@tumpel/schemas";
 import { DELIVERY_PROMPT_LIMIT, deliveryPrompt } from "./delivery-prompt.ts";
 
 const idle = (eventId: number) => ({
-  event_id: eventId,
-  payload: JSON.stringify({ event: "SessionIdle", sessionId: "crew-1", turnId: `turn-${eventId}` }),
-  created_at: 1_000,
+  eventId,
+  payload: { event: "SessionIdle", sessionId: "crew-1", turnId: `turn-${eventId}` },
+  createdAt: 1_000,
 });
 
 const failed = (eventId: number, detail: string, reason = "HarnessReportedError") => ({
-  event_id: eventId,
-  payload: JSON.stringify({
+  eventId,
+  payload: {
     event: "TurnFailed",
     sessionId: "crew-1",
     turnId: "turn-1",
     reason,
     detail,
-  }),
-  created_at: 1_000,
+  },
+  createdAt: 1_000,
 });
 
 test("a delivery prompt holds the plan, then one JSON line per event in order", () => {
@@ -85,9 +85,9 @@ test("a delivery prompt still delivers a failed turn by reference after a plan s
 });
 
 const refusal = (eventId: number, code: string, detail = "") => ({
-  event_id: eventId,
-  created_at: 1_000,
-  payload: JSON.stringify({
+  eventId,
+  createdAt: 1_000,
+  payload: {
     event: "StartRefused",
     operation: "Start",
     refusal: { code, detail },
@@ -95,13 +95,13 @@ const refusal = (eventId: number, code: string, detail = "") => ({
     model: "opus",
     caller: { kind: "Person", principalId: "person" },
     crewTags: ["crew:x"],
-  }),
+  },
 });
 
 const capacity = (eventId: number) => ({
-  event_id: eventId,
-  created_at: 1_000,
-  payload: JSON.stringify({ event: "CapacityAvailable", hostId: "host-1", code: "PoolExhausted" }),
+  eventId,
+  createdAt: 1_000,
+  payload: { event: "CapacityAvailable", hostId: "host-1", code: "PoolExhausted" },
 });
 
 test("delivery keeps the latest refusal by code and capacity signal within the longest fitting prefix", () => {

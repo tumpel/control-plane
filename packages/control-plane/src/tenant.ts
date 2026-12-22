@@ -12,22 +12,7 @@ import {
   TranscriptFollowingSchema,
   TranscriptFollowSchema,
 } from "@tumpel/schemas";
-import {
-  and,
-  asc,
-  desc,
-  eq,
-  exists,
-  getTableColumns,
-  getTableName,
-  gt,
-  lt,
-  ne,
-  notInArray,
-  or,
-  type SQL,
-  sql,
-} from "drizzle-orm";
+import { and, asc, desc, eq, exists, getTableColumns, getTableName, gt, lt, ne, or, type SQL, sql } from "drizzle-orm";
 import type { z } from "zod";
 import { errorOf } from "./backoff.ts";
 import { turnFailureDetail } from "./bounded-detail.ts";
@@ -128,7 +113,7 @@ import {
   type TenantResult,
 } from "./tenant-api.ts";
 import { TenantArbiters } from "./tenant-arbiters.ts";
-import { appendEvent, eventCursor, type ListEventsInput, type Listed, listEvents } from "./tenant-events.ts";
+import { eventCursor, type ListEventsInput, type Listed, listEvents } from "./tenant-events.ts";
 import { TENANT_MIGRATIONS } from "./tenant-migrations";
 import { memberRows, SESSION_TAG_LIMIT, type SendRefusedBy, sealContext, type TurnSend } from "./tenant-sessions";
 import type { Trigger, TriggerRouteDelta } from "./tenant-triggers.ts";
@@ -285,7 +270,8 @@ export class Tenant extends TenantArbiters {
   private async runAlarm(alarmInfo: AlarmInvocationInfo | undefined): Promise<void> {
     const tenantId = this.tenantName();
     const now = Date.now();
-    if (alarmInfo?.retryCount === PLATFORM_ALARM_RETRY_LIMIT) await armLaterTenantAlarm(this.ctx.storage, now);
+    if (alarmInfo?.retryCount === PLATFORM_ALARM_RETRY_LIMIT)
+      await armLaterTenantAlarm(this.ctx.storage, this.sessionDueTimes(), now);
     await this.takeDueSteps(tenantId, now);
     await this.revokeDue(tenantId, now);
     await this.resendDue(tenantId, now);
@@ -293,7 +279,6 @@ export class Tenant extends TenantArbiters {
     this.expireSubscriptions(now);
     await this.fireDueSchedules(tenantId, now, (trigger) => this.checkTriggerStart(tenantId, trigger, now));
     await this.takeDueKeyReads(tenantId, now);
-    this.takeScheduleAlarmDirty();
     this.takeLifecycleAlarmDirty();
     this.takePushDirty();
     this.ctx.waitUntil(this.deliverPushes(tenantId));
@@ -312,13 +297,12 @@ export class Tenant extends TenantArbiters {
   }
 
   private async resendDue(tenantId: string, now: number): Promise<void> {
-    const storage = this.ctx.storage;
-    const due = dueResends(storage, new Date(now).toISOString());
+    const due = dueResends(this.records, new Date(now).toISOString());
     if (due.length === 0) return;
     let hosts: Promise<TenantInput<"sendTurn">["hosts"]> | undefined;
     for (const resend of due) {
-      if (pendingResend(storage, resend.turnId) === undefined) continue;
-      await this.armAlarm(resend.turnId);
+      if (!pendingResend(this.records, resend.turn)) continue;
+      await this.armAlarm(resend.turn.turnId);
       hosts ??= this.hostRecords(tenantId);
       await hosts.then(
         (records) => this.resend(tenantId, resend, records, now, (error) => this.resendFailed(resend, error)),
@@ -330,37 +314,36 @@ export class Tenant extends TenantArbiters {
     }
   }
 
-  private resendFailed({ turnId }: DueResend, error: unknown): void {
-    const storage = this.ctx.storage;
-    storage.transactionSync(() => {
-      if (!takeResend(storage, turnId)) return;
+  private resendFailed({ turn }: DueResend, error: unknown): void {
+    this.records.transaction(() => {
+      if (!takeResend(this.records, turn)) return;
+      const { failure } = turn.details;
+      if (failure === undefined) throw new Error(`turn ${turn.turnId} waited for its resend without a failure`);
       const detail = turnFailureDetail(`the resend failed: ${errorOf(error).message}`);
-      const { turnFailures } = tenantSchema;
-      this.tenantDb.update(turnFailures).set({ detail }).where(eq(turnFailures.turnId, turnId)).run();
+      this.records.updateTurn(turn.turnId, { details: { failure: { ...failure, detail } } });
     });
   }
 
   private async resend(
     tenantId: string,
-    { turnId, sessionId, prompt, goal, caller: storedCaller, principalId, attempts }: DueResend,
+    resend: DueResend,
     hosts: TenantInput<"sendTurn">["hosts"],
     now: number,
     sendFailed: (error: unknown) => void,
   ): Promise<void> {
-    const storage = this.ctx.storage;
-    const caller = this.resendCaller(turnId, sessionId, principalId, storedCaller);
-    const send = { prompt, ...(goal === null ? {} : { goal }) };
-    await this.sendDue(tenantId, sessionId, send, caller, hosts, now, {
+    const { turn, attempts } = resend;
+    const { goal } = turn.details;
+    const send = { prompt: turn.prompt, ...(goal === undefined ? {} : { goal }) };
+    await this.sendDue(tenantId, turn.sessionId, send, this.resendCaller(turn), hosts, now, {
       attempts,
-      take: () => takeResend(storage, turnId),
-      retry: (at) => retryResend(storage, turnId, attempts, at),
+      take: () => takeResend(this.records, turn),
+      retry: (at) => retryResend(this.records, resend, at),
       sendFailed,
     });
   }
 
   private async wakeDue(tenantId: string, now: number): Promise<void> {
-    const storage = this.ctx.storage;
-    const due = dueWakes(storage, new Date(now).toISOString());
+    const due = dueWakes(this.records, new Date(now).toISOString());
     if (due.length === 0) return;
     const hosts = await this.hostRecords(tenantId);
     for (const wake of due) {
@@ -368,8 +351,8 @@ export class Tenant extends TenantArbiters {
       const send = { prompt: wakePrompt(wake) };
       await this.sendDue(tenantId, wake.sessionId, send, caller, hosts, now, {
         attempts: wake.attempts,
-        take: () => takeWake(storage, wake),
-        retry: (at) => retryWake(storage, wake, at),
+        take: () => takeWake(this.records, wake),
+        retry: (at) => retryWake(this.records, wake, at),
       });
     }
   }
@@ -471,7 +454,7 @@ export class Tenant extends TenantArbiters {
     if (this.writeWindow.writes + writes > writesPerMinute) {
       const resetsAt = new Date(windowEnd("Minute", now)).toISOString();
       if (waker !== null) {
-        storeWake(this.ctx.storage, waker, new Date(now).toISOString(), resetsAt);
+        storeWake(this.records, waker, new Date(now).toISOString(), resetsAt);
         await this.armAlarm();
       }
       return {
@@ -509,14 +492,7 @@ export class Tenant extends TenantArbiters {
   ): SendRefusedBy {
     return (launch, session, refused) => {
       const record = ({ code, detail }: { code: Parameters<typeof startRefusal>[0]; detail: string }): void => {
-        const { sessionTags } = tenantSchema;
-        const crewTags = this.tenantDb
-          .select({ tag: sessionTags.tag })
-          .from(sessionTags)
-          .where(eq(sessionTags.sessionId, session.session_id))
-          .orderBy(sessionTags.tag)
-          .all()
-          .map(({ tag }) => tag);
+        const crewTags = this.records.presentSession(session.session_id).details.tags;
         const { persona_id: personaId } = session;
         const model = this.calledModel(session.session_id);
         const refusal = startRefusal(code, detail);
@@ -573,8 +549,7 @@ export class Tenant extends TenantArbiters {
           `UsageLimitReached: tenant ${this.tenantName()} on the ${signal.tier} tier spent its limit of ${signal.limit} ${signal.measure} per ${signal.window.toLowerCase()}; it is refused until ${signal.resetsAt}`,
         );
       }
-      appendEvent(this.ctx.storage, signal, now);
-      this.eventsAppended = true;
+      this.recordEvent(signal, now);
     }
     const saved = meter.saveDue(now);
     if (saved !== null) await this.ctx.storage.put(USAGE_KEY, saved);
@@ -761,11 +736,10 @@ export class Tenant extends TenantArbiters {
     const tenantId = this.tenantName();
     await this.advanceDrains(tenantId, Date.now());
     await this.offerDue(tenantId);
-    const scheduleDirty = this.takeScheduleAlarmDirty();
     const subscriptionDirty = this.takeSubscriptionAlarmDirty();
     const pushDirty = this.takePushDirty();
     const lifecycleDirty = this.takeLifecycleAlarmDirty();
-    if (scheduleDirty || subscriptionDirty || pushDirty || lifecycleDirty) await this.armAlarm();
+    if (subscriptionDirty || pushDirty || lifecycleDirty) await this.armAlarm();
     this.wakeEvents();
     this.wakeWebhooks();
     if (pushDirty) this.ctx.waitUntil(this.deliverPushes(tenantId));
@@ -784,7 +758,7 @@ export class Tenant extends TenantArbiters {
     this.ctx.waitUntil(this.env.EVENTS.getByName(this.tenantName()).wake());
   }
 
-  private readonly readEvents = (input: ListEventsInput): Listed => listEvents(this.ctx.storage, input);
+  private readonly readEvents = (input: ListEventsInput): Listed => listEvents(this.records, input);
 
   private wakeWebhooks(): void {
     const tenantId = this.tenantName();
@@ -1062,7 +1036,7 @@ export class Tenant extends TenantArbiters {
     getTurn: async ({ tenantId, turnId }) => ({ turn: await this.readTurn(tenantId, turnId) }),
     listEvents: (input) => ({ listed: this.readEvents(input) }),
     followEvents: ({ afterEventId }) => {
-      const cursor = eventCursor(this.ctx.storage, afterEventId);
+      const cursor = eventCursor(this.records, afterEventId);
       if (cursor.kind === "CursorExpired") return cursor;
       return { kind: "Followed", lastEventId: afterEventId ?? cursor.lastEventId };
     },
@@ -1171,7 +1145,7 @@ export class Tenant extends TenantArbiters {
         sealed: await seal(dataKey, member.row.value, sealContext(member.row.secret_set_id, member.name)),
       });
     }
-    this.ctx.storage.transactionSync(() => {
+    this.records.transaction(() => {
       for (const { member, sealed: value } of sealed) {
         const { secret_set_id: secretSetId, updated_at: updatedAt, provider } = member.row;
         const { name, kind } = member;
@@ -1186,7 +1160,7 @@ export class Tenant extends TenantArbiters {
 
   protected open(tenantId: string, now: number): void {
     const { personas } = tenantSchema;
-    this.ctx.storage.transactionSync(() => {
+    this.records.transaction(() => {
       const existing = this.tenantDb.select({ personaId: personas.personaId }).from(personas).limit(1).get();
       if (existing !== undefined) return;
       const secretSetId = newId();
@@ -1482,12 +1456,7 @@ export class Tenant extends TenantArbiters {
   }
 
   private turnNotRunningRefusal(caller: Extract<RequestCaller, { kind: "Turn" }>): string | null {
-    const { turns } = tenantSchema;
-    const turn = this.tenantDb
-      .select({ sessionId: turns.sessionId, state: turns.state })
-      .from(turns)
-      .where(eq(turns.turnId, caller.turnId))
-      .get();
+    const turn = this.records.turn(caller.turnId);
     if (turn?.state === "Running" && turn.sessionId === caller.sessionId) return null;
     return `Turn ${caller.turnId} is no longer running.`;
   }
@@ -1562,7 +1531,7 @@ export class Tenant extends TenantArbiters {
   ): TenantResult<"createPersona">["written"] {
     const personaId = newId();
     const written = uniquely(() =>
-      this.ctx.storage.transactionSync(() => {
+      this.records.transaction(() => {
         const forbidden = this.attachRefusal(caller, persona.secretSetIds);
         if (forbidden !== null) return forbidden;
         const union = this.secretUnion(this.namedSets(persona.secretSetIds));
@@ -1585,7 +1554,7 @@ export class Tenant extends TenantArbiters {
     now: number,
   ): TenantResult<"patchPersona">["written"] {
     const written = uniquely(() =>
-      this.ctx.storage.transactionSync(() => {
+      this.records.transaction(() => {
         const current = this.getPersona(tenantId, personaId);
         if (current === null) return { ok: true as const, value: null };
         const { toolIds } = patch;
@@ -1622,7 +1591,7 @@ export class Tenant extends TenantArbiters {
   ): { ok: true; value: StoredPersona | null } | { ok: false; reason: "FilesChanged" } {
     const key = (held: readonly StoredFile[]) =>
       JSON.stringify(held.map(({ path, mediaType, digest, sizeBytes }) => [path, mediaType, digest, sizeBytes]).sort());
-    return this.ctx.storage.transactionSync(() => {
+    return this.records.transaction(() => {
       const current = this.getPersona(tenantId, personaId);
       if (current === null) return { ok: true, value: null };
       if (key(current.files) !== key(expectedFiles)) return { ok: false, reason: "FilesChanged" };
@@ -1632,13 +1601,10 @@ export class Tenant extends TenantArbiters {
   }
 
   protected async deletePersona(tenantId: string, personaId: string): Promise<PersonaDeleted> {
-    const { sessions: held } = tenantSchema;
-    const sessions = this.tenantDb
-      .select({ sessionId: held.sessionId })
-      .from(held)
-      .where(and(eq(held.personaId, personaId), notInArray(held.state, ["Failed", "Archived"])))
-      .orderBy(held.createdAt, held.sessionId)
-      .all()
+    const sessions = this.records
+      .openSessions()
+      .filter((session) => session.personaId === personaId && !["Failed", "Archived"].includes(session.state))
+      .sort((a, b) => a.createdAt - b.createdAt || (a.sessionId < b.sessionId ? -1 : 1))
       .map(({ sessionId }) => sessionId);
     if (sessions.length > 0) return { kind: "InUse", sessions };
     const crews = this.crewsHolding(personaId);
@@ -1832,7 +1798,7 @@ export class Tenant extends TenantArbiters {
     const secretSetId = newId();
     const sealed = await this.sealMembers(secretSetId, secretSet.secrets);
     const written = uniquely(() =>
-      this.ctx.storage.transactionSync(() => {
+      this.records.transaction(() => {
         if (caller.kind === "Turn") {
           const ended = this.turnNotRunningRefusal(caller);
           if (ended !== null) return { kind: "Forbidden" as const, detail: ended };
@@ -1865,7 +1831,7 @@ export class Tenant extends TenantArbiters {
     if (plan.kind !== "Planned") return plan;
     const sealed = await this.sealPlanned(secretSetId, plan.members);
     const written = uniquely(() =>
-      this.ctx.storage.transactionSync(() => {
+      this.records.transaction(() => {
         const revision = this.writtenRevision(secretSetId, change.name, now);
         if (revision === undefined) return false;
         this.clearSecretValues(secretSetId);
@@ -1894,7 +1860,7 @@ export class Tenant extends TenantArbiters {
     const sources = listed.map((member) => member.previousName ?? member.name);
     const token = listed.some((member) => member.name === REPOSITORY_TOKEN || member.previousName === REPOSITORY_TOKEN);
     const written = uniquely(() =>
-      this.ctx.storage.transactionSync(() => {
+      this.records.transaction(() => {
         const revision = this.writtenRevision(secretSetId, patch.name ?? null, now);
         if (revision === undefined) return false;
         for (const name of sources) {
@@ -1955,7 +1921,7 @@ export class Tenant extends TenantArbiters {
     if (precheck !== null) return precheck;
     const sealed = await this.sealMembers(secretSetId, [member]);
     const written = uniquely(() =>
-      this.ctx.storage.transactionSync(() => {
+      this.records.transaction(() => {
         const refused = this.secretSetWriteRefusal(caller, secretSetId);
         if (refused !== null) return refused;
         this.deleteSecretValue(secretSetId, member.name);
@@ -1979,7 +1945,7 @@ export class Tenant extends TenantArbiters {
     name: string,
     now: number,
   ): SecretMemberRemoved {
-    const outcome = this.ctx.storage.transactionSync(() => {
+    const outcome = this.records.transaction(() => {
       const refused = this.secretSetWriteRefusal(caller, secretSetId);
       if (refused !== null) return refused;
       if (!this.deleteSecretValue(secretSetId, name)) return { kind: "Done" as const, removed: false };
@@ -1995,20 +1961,18 @@ export class Tenant extends TenantArbiters {
   }
 
   private openSessions(): { sessionId: string; personaId: string }[] {
-    const { sessions, queuedStarts } = tenantSchema;
-    return this.tenantDb
-      .select({ sessionId: sessions.sessionId, personaId: sessions.personaId })
-      .from(sessions)
-      .where(notInArray(sessions.state, ["Failed", "Archived"]))
-      .unionAll(
-        this.tenantDb
-          .select({
-            sessionId: queuedStarts.sessionId,
-            personaId: sql<string>`json_extract(${queuedStarts.input}, '$.input.start.personaId')`,
-          })
-          .from(queuedStarts),
-      )
+    const { queuedStarts } = tenantSchema;
+    const queued = this.tenantDb
+      .select({
+        sessionId: queuedStarts.sessionId,
+        personaId: sql<string>`json_extract(${queuedStarts.input}, '$.input.start.personaId')`,
+      })
+      .from(queuedStarts)
       .all();
+    return [
+      ...this.records.openSessions().filter(({ state }) => !["Failed", "Archived"].includes(state)),
+      ...queued,
+    ].map(({ sessionId, personaId }) => ({ sessionId, personaId }));
   }
 
   private onboardedSecretSetIds(): string[] {
@@ -2262,12 +2226,15 @@ export class Tenant extends TenantArbiters {
       const arbiters = this.arbitersNaming(write.secretSetId, moved);
       if (arbiters.length > 0) return { kind: "ArbiterInUse", secretSetId: write.secretSetId, arbiters };
     }
+    if (writes.some((write) => write.kind === "CreateTrigger" && this.startingNameTaken(write.trigger.name))) {
+      return { kind: "Conflict", constraint: "triggers.name" };
+    }
     const refused = this.configBindingRefusal(tenantId, writes);
     if (refused !== null) return refused;
     const projectedTriggers: Trigger[] = [];
     const droppedRoutes: { triggerId: string; updatedAt?: number }[] = [];
     const written = uniquely(() =>
-      this.ctx.storage.transactionSync(() => {
+      this.records.transaction(() => {
         for (const write of writes) {
           const delta = this.writeConfig(tenantId, write, sealed, now);
           if (delta?.kind === "Project") projectedTriggers.push(delta.trigger);

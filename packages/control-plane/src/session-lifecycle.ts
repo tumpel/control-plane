@@ -19,7 +19,7 @@ export const NEXT_STEP: Readonly<Record<string, { step: LifecycleStep; timeout: 
   Stopped: { step: "Archive", timeout: "stoppedSeconds" },
 };
 
-export const STEP_FROM: Readonly<Record<LifecycleStep, string>> = {
+const STEP_FROM: Readonly<Record<LifecycleStep, string>> = {
   Suspend: "Idle",
   Stop: "Suspended",
   Archive: "Stopped",
@@ -29,8 +29,6 @@ export const stepDue = (
   step: LifecycleStep,
   session: { state: string; turnInFlight: boolean; awaitsTurn: boolean },
 ): boolean => session.state === STEP_FROM[step] && !session.turnInFlight && !(step === "Archive" && session.awaitsTurn);
-
-export const isLifecycleStep = (step: string): step is LifecycleStep => Object.hasOwn(STEP_FROM, step);
 
 const timeoutsOf = (row: TimeoutColumns | undefined): LifecycleTimeouts => {
   if (row === undefined) return {};

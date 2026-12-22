@@ -9,6 +9,7 @@ import { type Bucket, listenBlockStore } from "./block-store.ts";
 import { listenGitHubStub } from "./github-stub.ts";
 import { listenProviderStub } from "./provider-stub.ts";
 import { localBaseManifest, localRelease } from "./release.ts";
+import { listenRowCounter } from "./row-counter.ts";
 
 type LocalEnv = { STORE: Bucket; RELEASES: Bucket; R2_BUCKET_NAME: string; RELEASES_BUCKET_NAME: string };
 
@@ -48,6 +49,10 @@ for (const base of release.bases)
   await env.RELEASES.put(baseManifestKey(base), new TextEncoder().encode(JSON.stringify(localBaseManifest())));
 buckets.resolve({ [env.R2_BUCKET_NAME]: env.STORE, [env.RELEASES_BUCKET_NAME]: env.RELEASES });
 worker.resolve(url);
+const rowCounter = await listenRowCounter((tenantId) =>
+  harness.getWorker().getDurableObjectStorage("TENANT", { name: tenantId }),
+);
+console.log(`TUMPEL_ROW_COUNTER=${rowCounter}`);
 console.log(`TUMPEL_PROOF_CLIENT_ID=${edge.clientId}`);
 console.log(`TUMPEL_PROOF_CLIENT_SECRET=${edge.clientSecret}`);
 console.log(`TUMPEL_PROOF_TENANT_ID=${await derivedId("tenant", edge.clientId)}`);

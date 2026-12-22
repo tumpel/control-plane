@@ -7,14 +7,19 @@ import { text } from "node:stream/consumers";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { TenantApiProtocol } from "@tumpel/schemas";
-import { createTestHarness } from "wrangler";
+import { createTestHarness, unstable_readConfig } from "wrangler";
 import { CURRENT_RELEASE_KEY } from "../src/releases.ts";
+import { emptySessionDetails, emptyTurnDetails } from "../src/tenant-records.ts";
 import { localRelease } from "./release.ts";
 
 type TenantAnswer = { result: Record<string, unknown> };
-type TenantStub = { handle(request: object): Promise<TenantAnswer> };
+type TenantStub = { handle(request: object): Promise<TenantAnswer>; refuseNextDelete(): Promise<void> };
 type LocalEnv = {
   DB: { prepare(query: string): { run(): Promise<unknown> } };
+  STORE: {
+    put(key: string, value: string): Promise<unknown>;
+    list(options: { prefix: string }): Promise<{ objects: { key: string }[] }>;
+  };
   RELEASES: { put(key: string, value: Uint8Array): Promise<unknown> };
   TENANT: { getByName(name: string): TenantStub };
 };
@@ -23,10 +28,13 @@ type Point = { blobs: [metric: string, dimensions: string]; doubles: [value: num
 const ARCHIVED = 5000;
 const HELD = 14;
 const ELSEWHERE = 26;
-const SESSION_COLUMNS =
-  "session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state, last_line_seq, endpoint, created_at, updated_at";
-const TURN_COLUMNS =
-  "turn_id, session_id, box_id, prompt, state, line_count, created_at, updated_at, host_id, offer_sent";
+const DETAILS = JSON.stringify({
+  ...emptySessionDetails,
+  endpoint: "http://api.localhost",
+  modelSource: "Call",
+  boxRetention: "Auto",
+});
+const TURN_DETAILS = JSON.stringify({ ...emptyTurnDetails, model: "model", modelSource: "Call" });
 
 const points: Point[] = [];
 const requests = new EventEmitter();
@@ -46,19 +54,30 @@ const vapid = generateKeyPairSync("ec", {
   publicKeyEncoding: { type: "spki", format: "der" },
   privateKeyEncoding: { type: "pkcs8", format: "pem" },
 });
+const root = fileURLToPath(new URL("..", import.meta.url));
+const config = unstable_readConfig({ config: `${root}/wrangler.jsonc` });
 const harness = createTestHarness({
-  root: fileURLToPath(new URL("..", import.meta.url)),
+  root,
   workers: [
     {
-      configPath: "wrangler.jsonc",
-      vars: { MISTRAL_CONSOLE_ORIGIN: origin },
-      secrets: {
-        SECRETS_KEK: randomBytes(32).toString("base64"),
-        VAPID_PUBLIC_KEY: vapid.publicKey.subarray(-65).toString("base64url"),
-        VAPID_PRIVATE_KEY: vapid.privateKey,
-        VAPID_SUBJECT: "mailto:push@localhost",
+      config: {
+        ...config,
+        main: "local/refusing-store-worker.ts",
+        triggers: { crons: [] },
+        analytics_engine_datasets: [],
+        services: [{ binding: "METRICS", service: "metrics-recorder" }],
+        vars: {
+          ...config.vars,
+          MISTRAL_CONSOLE_ORIGIN: origin,
+          R2_ACCOUNT_ID: "account",
+          R2_ACCESS_KEY_ID: "key",
+          R2_SECRET_ACCESS_KEY: "secret",
+          SECRETS_KEK: randomBytes(32).toString("base64"),
+          VAPID_PUBLIC_KEY: vapid.publicKey.subarray(-65).toString("base64url"),
+          VAPID_PRIVATE_KEY: vapid.privateKey,
+          VAPID_SUBJECT: "mailto:push@localhost",
+        },
       },
-      bindingOverrides: { METRICS: "metrics-recorder" },
     },
     {
       config: {
@@ -117,16 +136,55 @@ const heartbeat = (): Promise<unknown> =>
     heldTurnIds: Array.from({ length: HELD }, (_, index) => `turn-running-${index + 1}`),
   });
 
-const sessionsNamed = (prefix: string, count: number, state: string, hostId = "host"): string => `
-  WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${count})
-  INSERT INTO sessions (${SESSION_COLUMNS})
-  SELECT '${prefix}-' || i, 'principal', '${hostId}', 'box-${prefix}-' || i, 'persona', 'https://github.com/a/b', 'ClaudeCode', '1',
-    'model', '${state}', 0, 'http://api.localhost', i, i FROM n`;
+const LAST_TURNS = {
+  Completed: { isOpen: 0, phase: "Ended", last: "Completed" },
+  Running: { isOpen: 1, phase: "Working", last: "Open" },
+  Offered: { isOpen: 1, phase: "Waiting", last: "Open" },
+};
 
-const turnsOf = (prefix: string, state: string, offerSent: number): string => `
-  INSERT INTO turns (${TURN_COLUMNS})
-  SELECT 'turn-' || session_id, session_id, box_id, 'prompt', '${state}', 0, created_at, updated_at, host_id, ${offerSent}
-  FROM sessions WHERE session_id LIKE '${prefix}-%'`;
+const storeSessions = async (
+  prefix: string,
+  count: number,
+  state: string,
+  turnState: keyof typeof LAST_TURNS,
+  hostId = "host",
+): Promise<void> => {
+  const { isOpen, phase, last } = LAST_TURNS[turnState];
+  await store(`
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${count}),
+      named AS (SELECT i, '${prefix}-' || i AS session_id FROM n)
+    INSERT INTO session_records
+    SELECT session_id, ${state === "Archived" ? 0 : 1}, '${state}', i, 'principal', 'persona', 'https://github.com/a/b', 'ClaudeCode',
+      '1', 'model', '${hostId}', 'box-' || session_id, 4096, 20480, 0, 0, 'turn-' || session_id, '${last}', i, i, i,
+      json_set('${DETAILS}', '$.newestTurnId', 'turn-' || session_id,
+        '$.openTurnIds', ${isOpen === 1 ? "json_array('turn-' || session_id)" : "json_array()"},
+        '$.tags', json_array('${prefix}-crew-' || (i / 8)))
+    FROM named`);
+  await store(`
+    INSERT INTO session_record_tags (tag, session_id)
+    SELECT json_extract(details, '$.tags[0]'), session_id FROM session_records WHERE session_id LIKE '${prefix}-%'`);
+  await store(`
+    INSERT INTO turn_records
+    SELECT last_turn_id, session_id, ${isOpen}, '${turnState}', '${phase}', created_at, 0, host_id, box_id, 0, created_at, updated_at,
+      'prompt', '${TURN_DETAILS}'
+    FROM session_records WHERE session_id LIKE '${prefix}-%'`);
+};
+
+const subscribe = async (sessionId: string, event: string, crewTags: string[]): Promise<string> => {
+  const now = Date.now();
+  const expiresAt = new Date(now + 3_600_000).toISOString();
+  const subscription = { sessionId, prompt: "prompt", goal: "goal", events: [event], crewTags, expiresAt };
+  const { created } = await call("createSubscription", { subscription, now });
+  return (created as { subscription: { subscriptionId: string } }).subscription.subscriptionId;
+};
+
+const storeOldSession = (sessionId: string): Promise<unknown> =>
+  store(`
+    INSERT INTO sessions (session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state,
+      last_line_seq, endpoint, created_at, updated_at)
+    SELECT session_id, principal_id, host_id, box_id, persona_id, repository, harness, harness_version, model, state,
+      last_line_seq, 'http://api.localhost', created_at, updated_at
+    FROM session_records WHERE session_id = '${sessionId}'`);
 
 before(async () => {
   await harness.listen();
@@ -144,20 +202,55 @@ before(async () => {
     `INSERT INTO host_reports (host_id, box_capacity, channel_protocol, memory_budget_mib, memory_held_mib, memory_available_mib, disk_budget_mib, disk_held_mib, load_average, heard_at, created_at, present)
      SELECT value, 50, 60, 65536, 65536, 60000, 2000000, 0, 1, 1, 1, 1 FROM json_each('["host", "other-host"]')`,
   );
-  await store(sessionsNamed("archived", ARCHIVED, "Archived"));
-  await store(turnsOf("archived", "Completed", 1));
-  await store(
-    "INSERT INTO session_tags (session_id, tag) SELECT session_id, 'crew-' || (created_at / 8) FROM sessions",
-  );
-  await store(sessionsNamed("running", HELD, "Running"));
-  await store(turnsOf("running", "Running", 1));
-  await store(sessionsNamed("elsewhere", ELSEWHERE, "Running", "other-host"));
-  await store(turnsOf("elsewhere", "Running", 1));
+  await store(`
+    INSERT INTO personas (persona_id, tenant_id, name, harness, tumpel_mcp, created_at, updated_at)
+    VALUES ('persona', 'tenant', 'persona', 'ClaudeCode', 1, 1, 1)`);
+  const host = await worker.getDurableObjectStorage("HOST", { name: "host" });
+  await host.exec("INSERT INTO host (host_id, public_key, revoked) VALUES ('host', 'key', 0)");
+  await storeSessions("archived", ARCHIVED, "Archived", "Completed");
+  await storeSessions("running", HELD, "Running", "Running");
+  await storeSessions("elsewhere", ELSEWHERE, "Running", "Running", "other-host");
 });
 
 after(async () => {
   await harness.close();
   server.close();
+});
+
+test("a suspend writes its session twice and one event, and an archive writes its session, one event, the box to discard and the snapshots to delete", async () => {
+  await storeSessions("suspending", 1, "Idle", "Completed");
+  const snapshot = {
+    snapshotId: "kept",
+    boxId: "box-suspending-1",
+    turnId: "turn-suspending-1",
+    snapshotSeq: 1,
+    storageKey: "tenant/suspending-1/work/1",
+    sizeBytes: 8,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  await store(`
+    UPDATE session_records SET details = json_set(details, '$.snapshots', json('${JSON.stringify([snapshot])}'),
+      '$.due', json_object('step', 'Suspend', 'dueAt', 1))
+    WHERE session_id = 'suspending-1'`);
+  await subscribe("elsewhere-1", "TurnCompleted", []);
+  const due = await rowsOf("alarm");
+  await call("hostMessage", {
+    hostId: "host",
+    message: { type: "BoxSuspended", sessionId: "suspending-1", boxId: "box-suspending-1", diskBytes: 4096 },
+  });
+  const suspended = await rowsOf("hostMessage");
+  await call("archiveSession", { sessionId: "suspending-1", now: Date.now() });
+  const archived = await rowsOf("archiveSession");
+  const event = 1;
+  const suspend = 1 + 1 + event;
+  const session = 2;
+  const discard = 1;
+  const queuedDeletion = 3;
+  assert.equal(due.written + suspended.written, suspend);
+  assert.equal(archived.written, session + event + discard + queuedDeletion);
+  await rowsOf("alarm");
+  points.length = 0;
 });
 
 test("a heartbeat reads the open sessions and the waiting turns, not the archived sessions", async () => {
@@ -167,8 +260,7 @@ test("a heartbeat reads the open sessions and the waiting turns, not the archive
   const idle = await rowsOf("hostHeartbeat");
   assert.ok(idle.read > 0 && idle.read <= 200, `a heartbeat with nothing waiting read ${idle.read} rows`);
 
-  await store(sessionsNamed("waiting", 4, "Stopped"));
-  await store(turnsOf("waiting", "Offered", 0));
+  await storeSessions("waiting", 4, "Stopped", "Offered");
   await heartbeat();
   const waiting = await rowsOf("hostHeartbeat");
   assert.ok(
@@ -178,9 +270,11 @@ test("a heartbeat reads the open sessions and the waiting turns, not the archive
 });
 
 test("a list by tag reads that tag's sessions and pages them newest first", async () => {
-  const first = await call("listSessions", { filter: { tags: ["crew-100"], limit: 5 } });
+  const first = await call("listSessions", { filter: { tags: ["archived-crew-100"], limit: 5 } });
   const { read } = await rowsOf("listSessions");
-  const second = await call("listSessions", { filter: { tags: ["crew-100"], limit: 5, after: first.nextCursor } });
+  const second = await call("listSessions", {
+    filter: { tags: ["archived-crew-100"], limit: 5, after: first.nextCursor },
+  });
   await rowsOf("listSessions");
 
   const ids = [first, second].map(({ sessions }) =>
@@ -192,6 +286,46 @@ test("a list by tag reads that tag's sessions and pages them newest first", asyn
   ]);
   assert.deepEqual([first.total, second.total, second.nextCursor], [8, 8, null]);
   assert.ok(read > 0 && read <= 200, `a list by tag read ${read} rows`);
+});
+
+test("a list in ascending order pages through the open sessions and repeats none", async () => {
+  const filter = { tags: ["running-crew-0"], order: "CreatedAscending", limit: 4 };
+  const pages: string[][] = [];
+  let after: unknown;
+  do {
+    const { sessions, nextCursor } = await call("listSessions", { filter: { ...filter, after } });
+    await rowsOf("listSessions");
+    pages.push((sessions as { sessionId: string }[]).map(({ sessionId }) => sessionId));
+    after = nextCursor ?? undefined;
+  } while (after !== undefined);
+  assert.deepEqual(pages, [
+    ["running-1", "running-2", "running-3", "running-4"],
+    ["running-5", "running-6", "running-7"],
+  ]);
+});
+
+test("an operation reads the open subscriptions, not the ended ones, and expires a paused one", async () => {
+  const details = {
+    events: ["TurnCompleted"],
+    crewTags: [],
+    pause: { reason: { kind: "ByRequest", message: "paused" }, pausedAt: "2026-01-01T00:00:00Z" },
+    crewFailuresInARow: 0,
+    deliveryFailuresInARow: 0,
+    startRefusalsInARow: 0,
+  };
+  await store(`
+    INSERT INTO subscription_records
+    SELECT 'subscription-' || session_id, session_id, NULL, iif(state = 'Archived', 'Ended', 'Paused'), 0, '2026-01-01T00:00:00Z', 1, 1,
+      'prompt', 'goal', '${JSON.stringify(details)}'
+    FROM session_records WHERE session_id = 'running-1' OR (session_id LIKE 'archived-%' AND created_at <= 200)`);
+
+  const { subscription } = await call("getSubscription", { subscriptionId: "subscription-running-1" });
+  await call("readUsage", {});
+  const { read } = await rowsOf("readUsage");
+
+  const { state, reason } = subscription as { state: string; reason: string };
+  assert.deepEqual({ state, reason }, { state: "Ended", reason: "Expired" });
+  assert.ok(read > 0 && read <= 20, `an operation with no open subscription read ${read} rows`);
 });
 
 const heldSignIn = async (): Promise<() => Promise<{ read: number; written: number }>> => {
@@ -247,18 +381,7 @@ test("a push delivery reports its rows once it has stored the outcome of its req
     },
     now,
   });
-  const { created } = await call("createSubscription", {
-    subscription: {
-      sessionId: "running-1",
-      prompt: "prompt",
-      goal: "goal",
-      events: ["TurnCompleted"],
-      crewTags: [],
-      expiresAt: new Date(now + 3_600_000).toISOString(),
-    },
-    now,
-  });
-  const { subscriptionId } = (created as { subscription: { subscriptionId: string } }).subscription;
+  const subscriptionId = await subscribe("running-1", "TurnCompleted", []);
   await call("pauseSubscription", { subscriptionId, message: "paused", now });
 
   const delivery = await rowsOf("deliverPushes");
@@ -267,11 +390,247 @@ test("a push delivery reports its rows once it has stored the outcome of its req
   assert.ok(delivery.written >= 2, `the delivery stored two updates and reported ${delivery.written} rows`);
 });
 
+test("a stored snapshot deletes the one it replaces, unless the old table still names it", async () => {
+  await storeSessions("replacing", 2, "Idle", "Completed");
+  const key = (index: number, snapshotSeq: number): string => `tenant/replacing-${index}/work/${snapshotSeq}`;
+  for (const index of [1, 2]) {
+    for (const snapshotSeq of [1, 2]) await env.STORE.put(key(index, snapshotSeq), "snapshot");
+    const snapshot = { boxId: `box-replacing-${index}`, createdAt: 1 };
+    const older = {
+      ...snapshot,
+      turnId: "turn",
+      snapshotSeq: 1,
+      storageKey: key(index, 1),
+      sizeBytes: 8,
+      updatedAt: 1,
+    };
+    const asked = { ...snapshot, snapshotId: `new-${index}`, snapshotSeq: 2, storageKey: key(index, 2) };
+    await store(`
+      UPDATE turn_records SET is_open = 1, details = json_set(details, '$.snapshotRequests', json('${JSON.stringify([asked])}'))
+      WHERE session_id = 'replacing-${index}'`);
+    await store(`
+      UPDATE session_records SET details = json_set(details, '$.openTurnIds', json_array(last_turn_id),
+        '$.snapshots', json('${JSON.stringify([{ snapshotId: `old-${index}`, ...older }])}'))
+      WHERE session_id = 'replacing-${index}'`);
+  }
+  await storeOldSession("replacing-1");
+  await store(`
+    INSERT INTO snapshots (snapshot_id, session_id, box_id, turn_id, snapshot_seq, storage_key, size_bytes, created_at, updated_at)
+    VALUES ('old-1', 'replacing-1', 'box-replacing-1', 'turn', 1, '${key(1, 1)}', 8, 1, 1)`);
+
+  for (const index of [1, 2]) {
+    const message = { type: "SnapshotDone", snapshotId: `new-${index}`, sizeBytes: 8, digest: "0".repeat(64) };
+    await call("hostMessage", { hostId: "host", message });
+    await rowsOf("hostMessage");
+  }
+  const stored = await env.STORE.list({ prefix: "tenant/replacing-" });
+  assert.deepEqual(
+    stored.objects.map((object) => object.key),
+    [key(1, 1), key(1, 2), key(2, 2)],
+  );
+});
+
+test("a snapshot whose replaced object is still there deletes it when the host answers again", async () => {
+  await storeSessions("repeated", 1, "Idle", "Completed");
+  const [replaced, stored] = [1, 2].map((snapshotSeq) => ({
+    snapshotId: `repeated-${snapshotSeq}`,
+    boxId: "box-repeated-1",
+    turnId: "turn-repeated-1",
+    snapshotSeq,
+    storageKey: `tenant/repeated-1/work/${snapshotSeq}`,
+    sizeBytes: 8,
+    createdAt: 1,
+    updatedAt: 1,
+    replaced: snapshotSeq === 1,
+  }));
+  await env.STORE.put("tenant/repeated-1/work/1", "snapshot");
+  await env.STORE.put("tenant/repeated-1/work/2", "snapshot");
+  await store(`
+    UPDATE session_records SET details = json_set(details, '$.snapshots', json('${JSON.stringify([replaced, stored])}'))
+    WHERE session_id = 'repeated-1'`);
+
+  const message = { type: "SnapshotDone", snapshotId: "repeated-2", sizeBytes: 8, digest: "0".repeat(64) };
+  await call("hostMessage", { hostId: "host", message });
+  await rowsOf("hostMessage");
+  const { objects } = await env.STORE.list({ prefix: "tenant/repeated-1/" });
+  assert.deepEqual(
+    objects.map(({ key }) => key),
+    ["tenant/repeated-1/work/2"],
+  );
+});
+
+test("a stopped session is archived at the due time it holds, however long ago it stopped", async () => {
+  await storeSessions("resting", 2, "Stopped", "Completed");
+  const inAnHour = Date.now() + 3_600_000;
+  for (const [sessionId, dueAt] of Object.entries({ "resting-1": 1, "resting-2": inAnHour }))
+    await store(`
+      UPDATE session_records SET details = json_set(details, '$.due', json_object('step', 'Archive', 'dueAt', ${dueAt}))
+      WHERE session_id = '${sessionId}'`);
+  points.length = 0;
+  await subscribe("elsewhere-2", "TurnCompleted", []);
+  await rowsOf("alarm");
+  assert.deepEqual(await store("SELECT session_id, state FROM session_records WHERE session_id LIKE 'resting-%'"), [
+    { session_id: "resting-1", state: "Archived" },
+    { session_id: "resting-2", state: "Stopped" },
+  ]);
+});
+
+const failTurn = async (sessionId: string): Promise<number> => {
+  const failure = { reason: "HarnessExited", detail: "the harness exited", failedAt: new Date().toISOString() };
+  await call("hostMessage", {
+    hostId: "host",
+    message: { type: "TurnFailed", turnId: `turn-${sessionId}`, ...failure },
+  });
+  return (await rowsOf("hostMessage")).written;
+};
+
+test("a crew event that queues a delivery adds a row for the subscription, one for its session and one for the turn", async () => {
+  await storeSessions("foreman", 1, "Running", "Running");
+  await storeSessions("alone", 1, "Running", "Running");
+  await storeSessions("crew", 1, "Running", "Running");
+  await subscribe("foreman-1", "TurnFailed", ["crew-crew-0"]);
+
+  const alone = await failTurn("alone-1");
+  const delivering = await failTurn("crew-1");
+  assert.equal(delivering - alone, 3);
+});
+
+const wakeOf = (name: string) => ({
+  name,
+  source: { kind: "GitHub", event: "status", conditions: [{ field: "state", values: ["success"] }] },
+  sessionId: "running-2",
+  personaId: "persona",
+  prompt: "prompt",
+});
+
+test("a wake trigger writes two rows when it is created and one more than a send when it fires, and its row in the old table fires nothing", async () => {
+  const created: number[] = [];
+  let triggerId = "";
+  for (const name of ["status", "checks", "review"]) {
+    const answer = await call("createTrigger", {
+      trigger: wakeOf(name),
+      principalId: "principal",
+      caller: { kind: "Person", principalId: "principal" },
+      now: Date.now(),
+    });
+    triggerId = (answer.created as { trigger: { triggerId: string } }).trigger.triggerId;
+    created.push((await rowsOf("createTrigger")).written);
+  }
+  assert.deepEqual(created, [2, 2, 2]);
+
+  await storeOldSession("running-2");
+  await store(`
+    INSERT INTO triggers (trigger_id, name, source, persona_id, model, prompt, principal_id, created_at, updated_at)
+    SELECT trigger_id, name, source, 'persona', 'model', 'prompt', 'principal', created_at, updated_at FROM wake_triggers
+    WHERE trigger_id = '${triggerId}'`);
+  await store(`INSERT INTO trigger_session_targets (trigger_id, session_id) VALUES ('${triggerId}', 'running-2')`);
+  const fire = async (deliveryId: string): Promise<{ kind: unknown; written: number }> => {
+    const { fired } = await call("triggerFired", {
+      triggerId,
+      deliveryId,
+      fired: { kind: "Matched", prompt: "prompt", repository: "https://github.com/a/b" },
+      now: Date.now(),
+    });
+    return { kind: (fired as { kind: string }).kind, written: (await rowsOf("triggerFired")).written };
+  };
+  const send = 2;
+  assert.deepEqual(await fire("first"), { kind: "Sent", written: 1 + send });
+  assert.deepEqual(await fire("second"), { kind: "NotFound", written: 0 });
+});
+
+test("a trigger that starts sessions cannot take a name the old table holds for a wake that is gone, and a new wake can", async () => {
+  const create = async (trigger: object): Promise<{ kind: string; trigger?: { triggerId: string } }> => {
+    const caller = { kind: "Person", principalId: "principal" };
+    const answer = await call("createTrigger", { trigger, principalId: "principal", caller, now: Date.now() });
+    return answer.created as { kind: string; trigger?: { triggerId: string } };
+  };
+  const starting = (name: string): object => ({ ...wakeOf(name), sessionId: undefined });
+  await storeOldSession("running-3");
+  const wake = { ...wakeOf("held"), sessionId: "running-3" };
+  const triggerId = (await create(wake)).trigger?.triggerId;
+  await store(`
+    INSERT INTO triggers (trigger_id, name, source, persona_id, model, prompt, principal_id, created_at, updated_at)
+    VALUES ('${triggerId}', 'held', 'GitHub', 'persona', 'model', 'prompt', 'principal', 1, 1)`);
+  await store(`INSERT INTO trigger_session_targets (trigger_id, session_id) VALUES ('${triggerId}', 'running-3')`);
+  await call("deleteTrigger", { triggerId, now: Date.now() });
+
+  assert.equal((await create(starting("held"))).kind, "NameTaken");
+  const other = await create(starting("other"));
+  const rename = { triggerId: other.trigger?.triggerId, patch: { name: "held" }, principalId: "principal" };
+  assert.deepEqual((await call("updateTrigger", { ...rename, now: Date.now() })).updated, { kind: "NameTaken" });
+  const { sessionId: _sessionId, personaId: _personaId, ...fields } = wakeOf("held");
+  const write = { kind: "CreateTrigger", trigger: { ...fields, personaName: "persona" }, principalId: "principal" };
+  assert.deepEqual((await call("applyConfig", { writes: [write], now: Date.now() })).applied, {
+    kind: "Conflict",
+    constraint: "triggers.name",
+  });
+  assert.equal((await create(wake)).kind, "Created");
+});
+
+test("an archived session whose turn still waits does not keep its persona", async () => {
+  await store(`
+    INSERT INTO personas (persona_id, tenant_id, name, harness, created_at, updated_at)
+    VALUES ('retired', 'tenant', 'retired', 'ClaudeCode', 1, 1)`);
+  await storeSessions("left", 1, "Archived", "Offered");
+  await store("UPDATE session_records SET is_open = 1, persona_id = 'retired' WHERE session_id = 'left-1'");
+  assert.deepEqual((await call("deletePersona", { personaId: "retired" })).deleted, { kind: "Deleted" });
+});
+
+test("event ids keep rising after every older page expired, and readers go on by position", async () => {
+  const expired = Array.from({ length: 100 }, (_, index) => ({
+    eventId: 9_901 + index,
+    createdAt: 1,
+    payload: { event: "HostOnline", hostId: "host" },
+  }));
+  await store("DELETE FROM event_pages");
+  await store(`INSERT INTO event_pages VALUES (9901, 10000, 1, '${JSON.stringify(expired)}')`);
+  await storeSessions("paged", 2, "Stopped", "Completed");
+  for (const sessionId of ["paged-1", "paged-2"]) await call("archiveSession", { sessionId, now: Date.now() });
+
+  assert.deepEqual(await store("SELECT first_event_id, last_event_id FROM event_pages"), [
+    { first_event_id: 10_001, last_event_id: 10_002 },
+  ]);
+  const filter = { events: [], sessionId: null, triggerId: null };
+  const { listed } = await call("listEvents", { ...filter, afterEventId: 10_001 });
+  const { page } = listed as { page: { events: { eventId: number }[]; lastEventId: number } };
+  assert.deepEqual([page.events.map(({ eventId }) => eventId), page.lastEventId], [[10_002], 10_002]);
+  assert.deepEqual((await call("listEvents", { ...filter, afterEventId: 9_999 })).listed, {
+    kind: "CursorExpired",
+    oldestEventId: 10_001,
+  });
+});
+
+test("a page that holds expired events gives readers only the kept ones, and a filter only its own", async () => {
+  const day = 24 * 60 * 60 * 1000;
+  const now = Date.now();
+  const ages = [10, 6, 5, 2];
+  const page = ages.map((age, index) => ({
+    eventId: 20_001 + index,
+    createdAt: now - age * day,
+    payload: { event: "SessionStopped", sessionId: `paged-${(index % 2) + 1}` },
+    sessionId: `paged-${(index % 2) + 1}`,
+    tags: [],
+  }));
+  await store("DELETE FROM event_pages");
+  await store(`INSERT INTO event_pages VALUES (20001, 20004, ${now - 2 * day}, '${JSON.stringify(page)}')`);
+
+  const filter = { events: [], sessionId: null, triggerId: null };
+  const read = async (input: object): Promise<number[]> => {
+    const { listed } = await call("listEvents", { ...filter, afterEventId: 20_001, ...input });
+    return (listed as { page: { events: { eventId: number }[] } }).page.events.map(({ eventId }) => eventId);
+  };
+  assert.deepEqual(await read({}), [20_002, 20_003, 20_004]);
+  assert.deepEqual(await read({ sessionId: "paged-1" }), [20_003]);
+  assert.deepEqual(await read({ events: ["SessionIdle"] }), []);
+  assert.deepEqual((await call("listEvents", { ...filter, afterEventId: 20_000 })).listed, {
+    kind: "CursorExpired",
+    oldestEventId: 20_002,
+  });
+});
+
 test("a crew and a work item add no row to a subscription, and the crew's list holds only its own work", async () => {
   points.length = 0;
   const now = Date.now();
-  await store(`INSERT INTO personas (persona_id, tenant_id, name, harness, created_at, updated_at)
-    VALUES ('persona', 'tenant', 'persona', 'ClaudeCode', 1, 1)`);
   await store(`INSERT INTO crews (crew_id, tenant_id, name, foreman_persona_id, created_at, updated_at)
     SELECT value, 'tenant', value, 'persona', 1, 1 FROM json_each('["crew", "other-crew"]')`);
   const spineItem = "https://github.com/a/b/issues/1";
@@ -310,5 +669,127 @@ test("a crew and a work item add no row to a subscription, and the crew's list h
       { subscriptionId: newer.subscriptionId, crewId: "crew", goal: "goal 2", spineItem },
       { subscriptionId: older.subscriptionId, crewId: "crew", goal: "goal 1", spineItem },
     ],
+  );
+});
+
+test("a refused delete of a replaced snapshot still ends the turn, and leaves the key queued with the retries it had", async () => {
+  await storeSessions("refused", 3, "Running", "Running");
+  const nextYear = Date.now() + 365 * 24 * 60 * 60 * 1000;
+  await store(`INSERT INTO snapshot_deletions VALUES ('tenant/refused-3/work/1', 3, ${nextYear})`);
+  await store("CREATE TABLE queued_deletions (storage_key TEXT NOT NULL)");
+  await store(`
+    CREATE TRIGGER queued_deletion AFTER INSERT ON snapshot_deletions
+    BEGIN INSERT INTO queued_deletions VALUES (NEW.storage_key); END`);
+  const replacedBefore = { "refused-1": false, "refused-2": true, "refused-3": false };
+  for (const [sessionId, replaced] of Object.entries(replacedBefore)) {
+    const snapshot = (snapshotSeq: number) => ({
+      snapshotId: `${sessionId}-${snapshotSeq}`,
+      boxId: `box-${sessionId}`,
+      snapshotSeq,
+      storageKey: `tenant/${sessionId}/work/${snapshotSeq}`,
+      createdAt: 1,
+    });
+    const older = { ...snapshot(1), turnId: "turn", sizeBytes: 8, updatedAt: 1, replaced };
+    for (const { storageKey } of [older, snapshot(2)]) await env.STORE.put(storageKey, "snapshot");
+    await store(`
+      UPDATE turn_records SET phase = 'Snapshotting',
+        details = json_set(details, '$.snapshotRequests', json('${JSON.stringify([snapshot(2)])}'))
+      WHERE session_id = '${sessionId}'`);
+    await store(`
+      UPDATE session_records SET details = json_set(details, '$.snapshots', json('${JSON.stringify([older])}'))
+      WHERE session_id = '${sessionId}'`);
+    await env.TENANT.getByName("tenant").refuseNextDelete();
+    const message = { type: "SnapshotDone", snapshotId: `${sessionId}-2`, sizeBytes: 8, digest: "0".repeat(64) };
+    await call("hostMessage", { hostId: "host", message });
+  }
+
+  assert.deepEqual(
+    await store(`
+      SELECT t.state AS turn, s.state AS session, json_extract(s.details, '$.snapshots[#-1].snapshotId') AS snapshot
+      FROM turn_records t JOIN session_records s USING (session_id) WHERE session_id LIKE 'refused-%' ORDER BY session_id`),
+    Object.keys(replacedBefore).map((sessionId) => ({
+      turn: "Completed",
+      session: "Idle",
+      snapshot: `${sessionId}-2`,
+    })),
+  );
+  assert.deepEqual(await store("SELECT storage_key FROM queued_deletions"), [
+    { storage_key: "tenant/refused-1/work/1" },
+    { storage_key: "tenant/refused-2/work/1" },
+  ]);
+  assert.deepEqual(await store("SELECT * FROM snapshot_deletions WHERE storage_key LIKE 'tenant/refused-%'"), [
+    { storage_key: "tenant/refused-3/work/1", attempts: 3, retry_at: nextYear },
+  ]);
+});
+
+test("a page of a long session's turns or handovers reads about its own rows, and one turn's handovers read that turn", async () => {
+  await storeSessions("long", 1, "Idle", "Completed");
+  const handover = { hostId: "host", variableNames: ["TOKEN"], repositoryCredentialSource: "None" };
+  await store(`
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+    INSERT INTO turn_records
+    SELECT 'long-' || i, 'long-1', 0, 'Completed', 'Ended', i, 0, 'host', 'box-long-1', 1, i, i, 'prompt',
+      json_patch('${TURN_DETAILS}', json_object(
+        'previousTurnId', iif(i > 1, 'long-' || (i - 1), NULL),
+        'previousHandoverTurnId', iif(i > 100, 'long-' || ((i - 1) / 100 * 100), NULL),
+        'handovers', iif(i % 100 = 0,
+          json_array(json_patch('${JSON.stringify(handover)}', json_object('credentialHandoverId', 'handover-' || (1000 - i), 'createdAt', max(i, 300)))),
+          json_array())))
+    FROM n`);
+  await store(`
+    UPDATE turn_records SET created_at = 401, details = json_set(details, '$.previousTurnId', 'long-400',
+      '$.previousHandoverTurnId', 'long-400') WHERE turn_id = 'turn-long-1'`);
+  const page = async (
+    operation: string,
+    input: object,
+  ): Promise<{ turnIds: string[]; after: unknown; read: number }> => {
+    points.length = 0;
+    const { turns, handovers, nextCursor } = await call(operation, { sessionId: "long-1", ...input });
+    const { read } = await rowsOf(operation);
+    const listed = (turns ?? handovers) as { turnId: string }[];
+    return { turnIds: listed.map(({ turnId }) => turnId), after: nextCursor, read };
+  };
+
+  const newest = await page("listTurns", { limit: 3 });
+  const next = await page("listTurns", { limit: 3, after: newest.after });
+  const oldest = await page("listTurns", { limit: 2, order: "CreatedAscending" });
+  const handed = await page("listCredentialHandovers", { limit: 3 });
+  const last = await page("listCredentialHandovers", { limit: 3, after: handed.after });
+  const ofOne = await page("listCredentialHandovers", { turnId: "long-200" });
+  assert.deepEqual(
+    [newest, next, oldest, handed, last, ofOne].map(({ turnIds }) => turnIds),
+    [
+      ["turn-long-1", "long-400", "long-399"],
+      ["long-398", "long-397", "long-396"],
+      ["long-1", "long-2"],
+      ["long-400", "long-100", "long-200"],
+      ["long-300"],
+      ["long-200"],
+    ],
+  );
+  const reads = [newest, next, handed, last, ofOne].map(({ read }) => read);
+  assert.ok(Math.max(...reads) <= 100, `pages of a session of 401 turns read ${reads.join(", ")} rows`);
+});
+
+test("a turn names the newest earlier turn that carries credentials or still can, past one that ended without any", async () => {
+  await storeSessions("handing", 1, "Running", "Running");
+  const send = async (): Promise<string> => {
+    const { sent } = await call("sendTurn", {
+      sessionId: "handing-1",
+      send: { prompt: "prompt" },
+      hosts: [],
+      now: Date.now(),
+      caller: { kind: "Person", principalId: "principal" },
+    });
+    return (sent as { turn: { turnId: string } }).turn.turnId;
+  };
+  const cancelled = await send();
+  await call("cancelTurn", { turnId: cancelled, cancelledBy: "principal", now: Date.now() });
+  const waiting = await send();
+  assert.deepEqual(
+    await store(`
+      SELECT json_extract(details, '$.previousTurnId') AS previous, json_extract(details, '$.previousHandoverTurnId') AS handover
+      FROM turn_records WHERE turn_id = '${waiting}'`),
+    [{ previous: cancelled, handover: "turn-handing-1" }],
   );
 });
